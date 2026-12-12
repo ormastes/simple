@@ -3015,16 +3015,22 @@ impl<'a> MirLowerer<'a> {
                 // native struct keys hash and compare by address, so copying a
                 // read-only key makes `d[k]` miss (Stage 2 SIGSEGV; see
                 // doc/08_tracking/bug/stage2_for_keys_struct_key_copy_misses_dict_2026-12-12.md).
-                // The per-iteration `AggregateCopy` is shallow
-                // and the copy's fields are released at iteration end, so
-                // copying a read-only or merely escaping binding left the
-                // source element's array fields dangling: the Stage 2 compiler
-                // segfaulted in `mir_unproven_call_origin_sites_v1`
+                // The copy is a BORROWED-FIELDS copy, like a site-G
+                // `val w = v`: it owns its outer block and the nested value
+                // blocks `deep_fields` copied, and shares every array/text
+                // word with the source element. It is never released here, so
+                // nothing frees a shared field through it (pinned by
+                // tests/for_in_struct_copy_release_jit.rs). Escape-only
+                // bindings stay uncopied for IDENTITY, not lifetime: a struct
+                // dict key hashes by address, so a copied `k` that reaches
+                // `d[k]` (directly, or returned to a caller) misses. Both
+                // Stage 2 SEGVs were that miss
                 // (doc/08_tracking/bug/seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12.md).
                 let elide_for_struct_copy = !self.copies_as_value_struct(element_ty)
                     || !pattern_local.is_some_and(|p| {
-                        super::array_move::stmts_assign_local(body, p)
-                            || super::array_move::stmts_call_method_on_local(body, p)
+                        let may_be_value_struct = |ty: crate::hir::TypeId| self.may_copy_as_value_struct(ty);
+                        super::array_move::stmts_write_through_local(body, p, &may_be_value_struct)
+                            || super::array_move::stmts_call_method_on_local(body, p, &may_be_value_struct)
                     });
 
                 // Load current index and get element
@@ -3447,6 +3453,7 @@ impl<'a> MirLowerer<'a> {
     pub(super) fn emit_block_array_releases(&mut self, stmts: &[HirStmt]) -> MirLowerResult<()> {
         self.emit_block_struct_releases(stmts)?;
         self.emit_block_string_final_drops(stmts)?;
+        self.emit_capture_snapshot_frees(stmts)?;
         if !self.block_array_release || self.block_release_ready.is_empty() {
             return Ok(());
         }
@@ -3482,6 +3489,27 @@ impl<'a> MirLowerer<'a> {
                 if self.array_move_sites.string_final_drop_locals.contains(local_index) {
                     self.emit_string_local_drop(*local_index)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Todo 1139: the end of the statement list declaring an only-called
+    /// `val f = \..` releases that closure's creation snapshots.
+    fn emit_capture_snapshot_frees(&mut self, stmts: &[HirStmt]) -> MirLowerResult<()> {
+        if self.capture_snapshot_frees.is_empty() {
+            return Ok(());
+        }
+        for stmt in stmts {
+            let HirStmt::Let { value: Some(value), .. } = stmt else {
+                continue;
+            };
+            let HirExprKind::Lambda { body, .. } = &value.kind else {
+                continue;
+            };
+            let key = &**body as *const HirExpr as usize;
+            for allocation in self.capture_snapshot_frees.remove(&key).unwrap_or_default() {
+                self.emit_capture_free(allocation, None)?;
             }
         }
         Ok(())
@@ -4027,10 +4055,22 @@ impl<'a> MirLowerer<'a> {
     /// computed, and it is never one of these arrays.
     fn emit_exit_array_releases(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
         self.emit_exit_struct_releases(stmt)?;
+        let key = stmt as *const HirStmt as usize;
+        if !self.capture_snapshot_frees.is_empty() {
+            if let Some(bodies) = self.capture_plan.exit_bodies.get(&key) {
+                // Other paths can still reach this list's fallthrough. Only
+                // fallthrough consumes the compile-time cleanup registration.
+                let frees: Vec<_> = bodies.iter()
+                    .filter_map(|body| self.capture_snapshot_frees.get(body))
+                    .flatten().copied().collect();
+                for allocation in frees {
+                    self.emit_capture_free(allocation, None)?;
+                }
+            }
+        }
         if !self.block_array_release || self.block_release_ready.is_empty() {
             return Ok(());
         }
-        let key = stmt as *const HirStmt as usize;
         let Some(locals) = self.array_move_sites.exit_release_locals.get(&key).cloned() else {
             return Ok(());
         };

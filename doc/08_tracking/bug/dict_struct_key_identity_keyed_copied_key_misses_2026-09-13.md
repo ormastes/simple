@@ -160,3 +160,36 @@ identity-keying (seed-vs-source discrepancy, flagged for seedfix) and the C
 runtime (`runtime_native.c`, outside the P3 tools lane's src/app|src/lib .spl
 scope). Hazard remains live on those two lanes.
 
+
+## 2026-12-12 — by-value C fix attempted and WITHDRAWN; still open (P1)
+
+Root cause on the C lane: `rt_core_dict_hash` ends with
+`rt_core_dict_mix((uint64_t)k)` and `rt_core_dict_key_eq` compares raw
+`rt_alloc` blocks by identity, so a field-by-field struct copy misses
+(`d[copy]` -> nil) and `d[copy] = v` stores a duplicate key.
+
+PR #16430's first commit hashed and compared raw TAG_HEAP blocks by value. An
+independent review found that this broke classes. A class instance is allocated exactly like a struct (Cranelift adapter
+`AggregateKind.Struct` -> `rt_alloc` + tag 1; seed `objects.rs` /
+`closures_structs.rs` likewise), so two distinct field-equal class objects
+merged into one entry and a mutated class key became unreachable. The runtime
+records **no** struct-vs-class discriminator: `rt_struct_alloc_typed`'s id is
+`struct_runtime_type_id(name)`, a name hash with no kind, emitted only when a
+module uses struct type tests, and a struct copy is an untyped `rt_alloc`
+block that carries no id at all. The by-value code was therefore reverted, and
+the identity keying is now documented at the end of `rt_core_dict_hash`.
+
+Backend note: the sanctioned bootstrap defaults to `--backend=llvm` for
+Stage 2+. The pure-Simple LLVM lowering (`aggregate_intrinsics.spl`) yields an
+UNTAGGED struct pointer, which a TAG_HEAP-gated fix would not have touched.
+Nothing here claims to fix the Stage 2 SEGV class; that SEGV was addressed at
+its call site (`seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12.md`).
+
+Guard: `src/runtime/test/rt_dict_struct_key_hash_selfcheck.c` asserts class
+identity (two field-equal objects stay two entries; a mutated key stays
+reachable) and REPORTS the struct-copy miss as a known gap (G1 miss, G2 len=2).
+It passes on the base and on this branch, and gets 3 FAILs against the
+withdrawn by-value commit. Closing the bug needs todo 1221: a codegen-recorded
+struct-only marker. Caveats to carry into that design: a struct key mutated
+after insert becomes unreachable (the same as array keys), and a NaN field
+never compares equal under `rt_native_eq`.

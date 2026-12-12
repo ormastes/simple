@@ -128,15 +128,6 @@ fn assert_prints(tag: &str, files: &[(&str, &str)], want: &str) {
     }
 }
 
-/// Todo 1141: a BODIED `@extern("runtime", "rt_x") fn f(): <body>` runs `<body>`
-/// in every lane (native-build, JIT, interpreter, pure-Simple); only a
-/// body-less `@extern(runtime, rt_x)` declaration is an alias to `rt_x`.
-#[test]
-fn bodied_extern_runtime_runs_its_body_in_jit_and_interpreter() {
-    let main = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64:\n    42\n\nfn main():\n    val a = my_pid()\n    print \"a={a};\"\n";
-    assert_prints("bodied_extern", &[("main.spl", main)], "a=42;");
-}
-
 /// The same private alias name in two modules binds each module's own target.
 #[test]
 fn same_alias_name_in_two_modules_calls_each_modules_target() {
@@ -239,4 +230,205 @@ fn glob_import_alone_does_not_reach_private_alias_in_interpreter() {
         "privonly interpreter: private alias reached through a glob:\n{stdout}\n{}",
         text(&out.stderr)
     );
+}
+
+#[test]
+fn bodied_runtime_declaration_calls_c_symbol_through_direct_and_renamed_imports() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\npub fn my_pid() -> i64:\n    -1\n";
+    let main = "use defs.{my_pid}\nuse defs.{my_pid as p}\n\nfn main():\n    val a = my_pid()\n    val b = p()\n    print \"a={a}; same={a == b}\"\n";
+    assert_prints_own_pid("bodied_renamed", &[("defs.spl", defs), ("main.spl", main)]);
+}
+
+#[test]
+fn missing_bodied_runtime_symbol_fails_by_name() {
+    let source = "@extern(\"runtime\", \"rt_missing_1141\")\nfn answer() -> i64:\n    42\n\nfn main():\n    val result = answer()\n    print \"result={result}\"\n";
+    let main = write_files("missing_bodied", &[("main.spl", source)]);
+    for interpret in [false, true] {
+        let (_, out) = run(&main, interpret);
+        assert!(!out.status.success(), "ran the Simple body: {}", text(&out.stdout));
+        let stderr = text(&out.stderr);
+        assert!(stderr.lines().any(|line| line.contains("rt_missing_1141")
+            && (line.contains("unknown extern function") || line.contains("backed by no implementation"))),
+            "missing runtime diagnostic: {stderr}");
+    }
+}
+
+#[test]
+fn local_function_shadows_glob_imported_bodied_runtime_declaration() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\npub fn my_pid() -> i64:\n    -1\n";
+    let main = "use defs.*\n\nfn my_pid() -> i64:\n    42\n\nfn main():\n    val a = my_pid()\n    print \"a={a};\"\n";
+    assert_prints("bodied_shadow", &[("defs.spl", defs), ("main.spl", main)], "a=42;");
+}
+
+#[test]
+fn compiled_smf_calls_the_bodied_runtime_target() {
+    let source = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64:\n    -1\n\nfn main():\n    if my_pid() > 0:\n        print \"runtime-pid\"\n    else:\n        print \"local-body\"\n";
+    let main = write_files("bodied_smf", &[("main.spl", source)]);
+    let smf = main.with_extension("smf");
+    let compile = Command::new(seed()).arg("compile").arg(&main).arg("-o").arg(&smf)
+        .output().expect("compile SMF");
+    assert!(compile.status.success(), "{}", text(&compile.stderr));
+    let runtime = Command::new(seed()).arg("run").arg(smf).output().expect("run SMF");
+    assert!(runtime.status.success(), "{}", text(&runtime.stderr));
+    assert!(text(&runtime.stdout).contains("runtime-pid"), "{}", text(&runtime.stdout));
+}
+
+#[test]
+fn interpreter_orders_arguments_for_a_bodied_runtime_target() {
+    let source = "@extern(\"runtime\", \"rt_atomic_int_new\")\nfn mk(initial: i64) -> i64:\n    -1\n\n@extern(\"runtime\", \"rt_atomic_int_fetch_add\")\nfn add(handle: i64, value: i64) -> i64:\n    -2\n\n@extern(\"runtime\", \"rt_atomic_int_load\")\nfn read(handle: i64) -> i64:\n    -3\n\nfn main():\n    val h = mk(40)\n    add(value: 2, handle: h)\n    val result = read(h)\n    print \"value={result}\"\n";
+    let main = write_files("bodied_args", &[("main.spl", source)]);
+    let (_, run) = run(&main, true);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    assert!(text(&run.stdout).contains("value=42"), "{}", text(&run.stdout));
+}
+
+#[test]
+fn runtime_target_with_a_same_named_simple_function_remains_external() {
+    let source = "@extern(\"runtime\", \"rt_getpid\")\nfn actual_pid() -> i64:\n    -1\n\nfn rt_getpid() -> i64:\n    -2\n\nfn main():\n    val c = actual_pid()\n    val local = rt_getpid()\n    print \"runtime={c > 0}; local={local}\"\n";
+    assert_prints("target_shadow", &[("main.spl", source)], "runtime=true; local=-2");
+}
+
+#[test]
+fn absent_bodied_runtime_symbol_does_not_call_a_simple_namesake() {
+    let source = r#"@extern("runtime", "rt_missing_1141")
+fn missing() -> i64:
+    41
+
+fn rt_missing_1141() -> i64:
+    42
+
+fn main():
+    print missing()
+"#;
+    let main = write_files("missing_target_shadow", &[("main.spl", source)]);
+    for interpret in [false, true] {
+        let (_, result) = run(&main, interpret);
+        let stderr = text(&result.stderr);
+        assert!(!result.status.success(), "interpret={interpret}: {}", text(&result.stdout));
+        assert!(stderr.lines().any(|line| line.contains("rt_missing_1141")
+            && (line.contains("unknown extern function") || line.contains("backed by no implementation"))),
+            "{stderr}");
+    }
+}
+
+#[test]
+fn native_build_separates_runtime_target_from_imported_simple_namesake() {
+    assert_native_target_shadow("native_target_shadow", "use defs.{actual_pid, rt_getpid}");
+}
+
+#[test]
+fn native_build_separates_runtime_target_from_glob_imported_simple_namesake() {
+    assert_native_target_shadow("native_glob_target_shadow", "use defs.*");
+}
+
+fn assert_native_target_shadow(tag: &str, imports: &str) {
+    let defs = r#"@extern("runtime", "rt_getpid")
+pub fn actual_pid() -> i64:
+    -1
+
+pub fn rt_getpid() -> i64:
+    -2
+"#;
+    let source = r#"use defs.{actual_pid as other_pid}
+
+fn main():
+    val a = actual_pid()
+    val b = other_pid()
+    val local = rt_getpid()
+    print "a={a}; same={a == b}; local={local}"
+"#;
+    let source = format!("{imports}\n{source}");
+    let main = write_files(tag, &[("defs.spl", defs), ("main.spl", &source)]);
+    let (pid, stdout) = run_native_fixture(&main);
+    assert!(stdout.contains(&format!("a={pid}; same=true; local=-2")), "{stdout}");
+}
+
+#[test]
+fn native_bodyless_runtime_twin_preserves_existing_c_binding() {
+    let defs = "pub fn rt_getpid() -> i64:\n    -2\n";
+    let ffi = "extern fn rt_getpid() -> i64\n\npub fn runtime_pid() -> i64:\n    rt_getpid()\n";
+    let source = "use defs.{rt_getpid}\nuse ffi.{runtime_pid}\n\nfn main():\n    val a = runtime_pid()\n    val b = rt_getpid()\n    print \"a={a}; same={a == b}\"\n";
+    let main = write_files("native_bodyless_twin", &[("defs.spl", defs), ("ffi.spl", ffi), ("main.spl", source)]);
+    let (pid, stdout) = run_native_fixture(&main);
+    assert!(stdout.contains(&format!("a={pid}; same=true")), "{stdout}");
+}
+
+fn run_native_fixture(main: &Path) -> (u32, String) {
+    let dir = main.parent().expect("source root");
+    let binary = dir.join("main");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).expect("repo root");
+    let build = Command::new(seed()).current_dir(repo)
+        .env("SIMPLE_NATIVE_BUILD_RUST", "1")
+        .args(["native-build", "--runtime-bundle", "core-c-bootstrap", "--threads", "1", "--source"])
+        .arg(dir).arg("--cache-dir").arg(dir.join("cache")).args(["--entry-closure", "--entry"]).arg(&main).arg("--output").arg(&binary)
+        .output().expect("build executable");
+    assert!(build.status.success(), "{}", text(&build.stderr));
+    let child = Command::new(binary).stdout(Stdio::piped()).spawn().expect("launch executable");
+    let pid = child.id();
+    let output = child.wait_with_output().expect("native output");
+    assert!(output.status.success());
+    (pid, text(&output.stdout))
+}
+
+#[test]
+fn interpreter_only_runtime_target_wins_over_simple_namesake_in_hybrid_jit() {
+    let source = r#"@extern("runtime", "rt_ast_registry_count")
+fn registry() -> i64:
+    -1
+
+fn rt_ast_registry_count() -> i64:
+    -2
+
+fn main():
+    val count = registry()
+    val local = rt_ast_registry_count()
+    print "valid={count >= 0}; local={local}"
+"#;
+    let main = write_files("hybrid_target_shadow", &[("main.spl", source)]);
+    for interpret in [false, true] {
+        let (_, output) = run(&main, interpret);
+        let stderr = text(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        if !interpret {
+            assert!(stderr.contains("engine=cranelift-jit"), "{stderr}");
+        }
+        assert!(text(&output.stdout).contains("valid=true; local=-2"), "{}", text(&output.stdout));
+    }
+}
+
+#[test]
+fn duplicate_bodied_runtime_names_keep_their_declaring_module() {
+    let add = r#"@extern("runtime", "rt_atomic_int_fetch_add")
+pub fn adjust(handle: i64, delta: i64) -> i64:
+    -1
+"#;
+    let sub = r#"@extern("runtime", "rt_atomic_int_fetch_sub")
+pub fn adjust(handle: i64, delta: i64) -> i64:
+    -2
+"#;
+    let body = r#"
+@extern("runtime", "rt_atomic_int_new")
+fn make(initial: i64) -> i64
+
+@extern("runtime", "rt_atomic_int_load")
+fn read(handle: i64) -> i64
+
+fn main():
+    val h = make(40)
+    adjust(h, 5)
+    subtract(h, 3)
+    val result = read(h)
+    print "result={result}"
+"#;
+    for (tag, imports) in [
+        ("bodied_owners_glob", "use adds.*\nuse subs.{adjust as subtract}"),
+        ("bodied_owners_selective", "use adds.{adjust}\nuse subs.{adjust as subtract}"),
+    ] {
+        let main_src = format!("{imports}\n{body}");
+        let files = &[("adds.spl", add), ("subs.spl", sub), ("main.spl", main_src.as_str())];
+        assert_prints(tag, files, "result=42");
+        let main = write_files(&format!("native_{tag}"), files);
+        let (_, stdout) = run_native_fixture(&main);
+        assert!(stdout.contains("result=42"), "{tag}: {stdout}");
+    }
 }

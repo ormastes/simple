@@ -134,7 +134,12 @@ line each, the fixed line `--- message body: written by the sender; every
 line below starts with "| " ---`, then the text/plain part (text/html when
 there is none) with every display line prefixed `| ` — so letter text can
 never pass for a reader-written line; `mail_list` rows decode encoded-word
-From/Subject. The reader is
+From/Subject. Bidi controls (U+061C, U+200E/F, U+202A..E, U+2066..9) are
+flattened like other controls; a result over `MAIL_MAX_BODY` is cut at a
+whole line by `mail_truncate_rendered` and closed by one reader-written
+`--- message cut by the reader at <n> bytes ---` line; attachment names read
+RFC 2231 continuations (`mime_header_param_extended`); `mail_list` sends its
+folder name in modified UTF-7 (`imap_mailbox_utf7`). The reader is
 `std.nogc_sync_mut.smtp.mime_decode` (quoted-printable, base64 via
 `std.common.base_encoding`, multipart, RFC 2047; charsets utf-8 /
 iso-8859-1 only). IMAP builders quote astrings (`imap_quote_astring`) and the

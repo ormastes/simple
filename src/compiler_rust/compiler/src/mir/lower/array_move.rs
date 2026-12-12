@@ -177,7 +177,8 @@ pub(super) fn expr_mentions_local(e: &HirExpr, target_idx: usize) -> bool {
 
 /// The local a storage place is rooted at: `xs` for `xs`, `self` for
 /// `self.a.items`. None for a global-rooted path or anything that is not a
-/// place (a call result, a literal).
+/// place (a call result, a literal). This is the one root walker for a chain
+/// made only of `FieldAccess` nodes; it never walks through `Index`.
 fn place_root_local(e: &HirExpr) -> Option<usize> {
     match &e.kind {
         HirExprKind::Local(idx) => Some(*idx),
@@ -1116,6 +1117,7 @@ fn is_non_escaping_runtime_call(name: &str) -> bool {
             | "rt_struct_type_id"
             | "rt_try_is_absent"
             | "rt_value_as_float"
+            | "rt_float_array_numeric_input"
             | "rt_value_as_int"
             | "rt_value_as_bool"
             | "rt_value_is_float"
@@ -4282,6 +4284,31 @@ struct ExitReleaseWalk<'x> {
     denied: HashSet<usize>,
 }
 
+/// Locals declared before each exit in precisely the lists it leaves.
+pub(super) fn exit_release_sites(
+    body: &[HirStmt],
+    released: &HashSet<usize>,
+    exit_ok: &HashSet<usize>,
+    moves: &HashMap<usize, usize>,
+) -> (HashMap<usize, Vec<usize>>, HashSet<usize>) {
+    let mut walk = ExitReleaseWalk {
+        released,
+        exit_ok,
+        moves,
+        scopes: Vec::new(),
+        exits: HashMap::new(),
+        denied: HashSet::new(),
+    };
+    walk.list(body, false);
+    if !walk.denied.is_empty() {
+        for locals in walk.exits.values_mut() {
+            locals.retain(|idx| !walk.denied.contains(idx));
+        }
+        walk.exits.retain(|_, locals| !locals.is_empty());
+    }
+    (walk.exits, walk.denied)
+}
+
 impl ExitReleaseWalk<'_> {
     fn list(&mut self, stmts: &[HirStmt], loop_body: bool) {
         // An inlined sspec example (`rt_bdd_it_start_rv` .. `rt_bdd_it_end`
@@ -4400,7 +4427,9 @@ impl ExitReleaseWalk<'_> {
     fn expr(&mut self, e: &HirExpr) {
         match &e.kind {
             HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => self.list(stmts, false),
-            HirExprKind::Lambda { .. } => {}
+            HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. } => {}
             _ => {
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
@@ -4560,27 +4589,8 @@ impl Analysis<'_> {
         }
         let mut moves = HashMap::new();
         field_store_moves_in_stmts(&func.body, &out, &exit_ok, &mut moves);
-        let mut exits = ExitReleaseWalk {
-            released: &out,
-            exit_ok: &exit_ok,
-            moves: &moves,
-            scopes: Vec::new(),
-            exits: HashMap::new(),
-            denied: HashSet::new(),
-        };
-        exits.list(&func.body, false);
-        let ExitReleaseWalk {
-            exits: mut exit_sites,
-            denied,
-            ..
-        } = exits;
-        if !denied.is_empty() {
-            out.retain(|idx| !denied.contains(idx));
-            for locals in exit_sites.values_mut() {
-                locals.retain(|idx| !denied.contains(idx));
-            }
-        }
-        exit_sites.retain(|_, locals| !locals.is_empty());
+        let (exit_sites, denied) = exit_release_sites(&func.body, &out, &exit_ok, &moves);
+        out.retain(|idx| !denied.contains(idx));
         moves.retain(|_, idx| out.contains(idx));
         let push_copy_lets = scan
             .push_copies
@@ -5143,11 +5153,26 @@ fn collect_locals_expr(e: &HirExpr, out: &mut HashSet<usize>) {
 
 /// Every local mentioned (read, written, captured, bound) by `stmt`.
 pub(super) fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
+    uses_stmt(stmt, out, true);
+}
+
+pub(super) fn collect_local_uses_expr(e: &HirExpr, out: &mut Vec<usize>) {
+    uses_expr(e, out, true);
+}
+
+/// Like `collect_local_uses_stmt`, but a lambda's capture list does not
+/// count: only what its body names. A capture-all lambda (`\: ..`) lists
+/// every local in scope, yet its body can reach a local only by naming it.
+pub(super) fn collect_local_mentions_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
+    uses_stmt(stmt, out, false);
+}
+
+fn uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>, captures_count: bool) {
     match stmt {
         HirStmt::Let { local_index, value, .. } => {
             out.push(*local_index);
             if let Some(v) = value {
-                collect_local_uses_expr(v, out);
+                uses_expr(v, out, captures_count);
             }
         }
         HirStmt::If {
@@ -5156,13 +5181,13 @@ pub(super) fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
             else_block,
             ..
         } => {
-            collect_local_uses_expr(condition, out);
+            uses_expr(condition, out, captures_count);
             for s in then_block {
-                collect_local_uses_stmt(s, out);
+                uses_stmt(s, out, captures_count);
             }
             if let Some(b) = else_block {
                 for s in b {
-                    collect_local_uses_stmt(s, out);
+                    uses_stmt(s, out, captures_count);
                 }
             }
         }
@@ -5172,17 +5197,17 @@ pub(super) fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
             body,
             ..
         } => {
-            collect_local_uses_expr(condition, out);
+            uses_expr(condition, out, captures_count);
             for c in invariants {
-                collect_local_uses_expr(&c.condition, out);
+                uses_expr(&c.condition, out, captures_count);
             }
             for s in body {
-                collect_local_uses_stmt(s, out);
+                uses_stmt(s, out, captures_count);
             }
         }
         HirStmt::Loop { body, .. } | HirStmt::Defer { body } => {
             for s in body {
-                collect_local_uses_stmt(s, out);
+                uses_stmt(s, out, captures_count);
             }
         }
         HirStmt::For {
@@ -5195,23 +5220,23 @@ pub(super) fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
             if let Some(idx) = pattern_local {
                 out.push(*idx);
             }
-            collect_local_uses_expr(iterable, out);
+            uses_expr(iterable, out, captures_count);
             for c in invariants {
-                collect_local_uses_expr(&c.condition, out);
+                uses_expr(&c.condition, out, captures_count);
             }
             for s in body {
-                collect_local_uses_stmt(s, out);
+                uses_stmt(s, out, captures_count);
             }
         }
         _ => {
             for e in stmt_direct_exprs(stmt) {
-                collect_local_uses_expr(e, out);
+                uses_expr(e, out, captures_count);
             }
         }
     }
 }
 
-fn collect_local_uses_expr(e: &HirExpr, out: &mut Vec<usize>) {
+fn uses_expr(e: &HirExpr, out: &mut Vec<usize>, captures_count: bool) {
     match &e.kind {
         HirExprKind::Local(idx) => out.push(*idx),
         HirExprKind::Lambda {
@@ -5220,25 +5245,27 @@ fn collect_local_uses_expr(e: &HirExpr, out: &mut Vec<usize>) {
             param_local_indices,
             ..
         } => {
-            out.extend(captures.iter().copied());
+            if captures_count {
+                out.extend(captures.iter().copied());
+            }
             out.extend(param_local_indices.iter().copied());
-            collect_local_uses_expr(body, out);
+            uses_expr(body, out, captures_count);
         }
         HirExprKind::LetIn { local_idx, value, body } => {
             out.push(*local_idx);
-            collect_local_uses_expr(value, out);
-            collect_local_uses_expr(body, out);
+            uses_expr(value, out, captures_count);
+            uses_expr(body, out, captures_count);
         }
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
             for s in stmts {
-                collect_local_uses_stmt(s, out);
+                uses_stmt(s, out, captures_count);
             }
         }
         _ => {
             let mut children = Vec::new();
             expr_children(e, &mut children);
             for child in children {
-                collect_local_uses_expr(child, out);
+                uses_expr(child, out, captures_count);
             }
         }
     }
@@ -5406,7 +5433,7 @@ fn expr_param_escapes(e: &HirExpr, p: usize, ex: &EscapeExempt) -> bool {
         return false;
     }
     match &e.kind {
-        HirExprKind::FieldAccess { .. } if field_chain_root(e) == Some(p) => false,
+        HirExprKind::FieldAccess { .. } if place_root_local(e) == Some(p) => false,
         HirExprKind::Local(idx) => *idx == p,
         HirExprKind::Yield(_) | HirExprKind::Await(_) => true,
         // An address, raw pointer or cast may point INTO the outer block; a
@@ -5430,15 +5457,6 @@ fn expr_param_escapes(e: &HirExpr, p: usize, ex: &EscapeExempt) -> bool {
             expr_children(e, &mut children);
             children.into_iter().any(|c| expr_param_escapes(c, p, ex))
         }
-    }
-}
-
-/// The local at the root of a chain made only of `FieldAccess` nodes.
-fn field_chain_root(e: &HirExpr) -> Option<usize> {
-    match &e.kind {
-        HirExprKind::Local(idx) => Some(*idx),
-        HirExprKind::FieldAccess { receiver, .. } => field_chain_root(receiver),
-        _ => None,
     }
 }
 
@@ -5484,29 +5502,100 @@ fn expr_assigns_local(e: &HirExpr, p: usize) -> bool {
     }
 }
 
-/// True when any statement in `stmts` calls a method on local `p` or one of
-/// its field chains (`v.bump()`, `v.inner.bump()`). The seed has no
-/// `me`/read-only marker on a method at MIR time, so every such call counts as
-/// a possible write through the receiver.
-pub(super) fn stmts_call_method_on_local(stmts: &[HirStmt], p: usize) -> bool {
+/// True when any statement in `stmts` writes through the local `p`: an
+/// assignment whose target is a `FieldAccess` chain rooted at `p` (`v = ...`,
+/// `v.x = ...`, `v.inner.x = ...`; compound forms desugar to these). A mere
+/// mention of `p` inside another place's target, such as `m[v] = x` using `v`
+/// as a key, does not write `p`.
+///
+/// An `Index` target (`v.arr[i] = x`, `v.pts[i].x = 1`) does not write `p`:
+/// the per-iteration copy is shallow, so it shares the indexed buffer with
+/// the source element and protects nothing. The one exception is an `Index`
+/// whose receiver `may_be_value_struct` (a value struct with an index-set
+/// operator, or an unknown type): that is a write into the receiver's own
+/// storage, so the walk continues through it.
+pub(super) fn stmts_write_through_local(
+    stmts: &[HirStmt],
+    p: usize,
+    may_be_value_struct: &dyn Fn(TypeId) -> bool,
+) -> bool {
     stmts.iter().any(|stmt| {
+        if let HirStmt::Assign { target, .. } = stmt {
+            if write_root_local(target, may_be_value_struct) == Some(p) {
+                return true;
+            }
+        }
         child_stmt_lists(stmt)
             .into_iter()
-            .any(|list| stmts_call_method_on_local(list, p))
-            || stmt_direct_exprs(stmt).into_iter().any(|e| expr_calls_method_on_local(e, p))
+            .any(|list| stmts_write_through_local(list, p, may_be_value_struct))
+            || stmt_direct_exprs(stmt)
+                .into_iter()
+                .any(|e| expr_writes_through_local(e, p, may_be_value_struct))
     })
 }
 
-fn expr_calls_method_on_local(e: &HirExpr, p: usize) -> bool {
+fn expr_writes_through_local(e: &HirExpr, p: usize, may_be_value_struct: &dyn Fn(TypeId) -> bool) -> bool {
     match &e.kind {
-        HirExprKind::MethodCall { receiver, .. } if field_chain_root(receiver) == Some(p) => true,
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-            stmts_call_method_on_local(stmts, p)
+            stmts_write_through_local(stmts, p, may_be_value_struct)
         }
         _ => {
             let mut children = Vec::new();
             expr_children(e, &mut children);
-            children.into_iter().any(|c| expr_calls_method_on_local(c, p))
+            children
+                .into_iter()
+                .any(|c| expr_writes_through_local(c, p, may_be_value_struct))
+        }
+    }
+}
+
+/// Root local of an assignment target: [`place_root_local`], extended through
+/// an `Index` only when the indexed receiver may be a value struct.
+fn write_root_local(e: &HirExpr, may_be_value_struct: &dyn Fn(TypeId) -> bool) -> Option<usize> {
+    match &e.kind {
+        HirExprKind::Index { receiver, .. } if may_be_value_struct(receiver.ty) => {
+            write_root_local(receiver, may_be_value_struct)
+        }
+        HirExprKind::FieldAccess { receiver, .. } => write_root_local(receiver, may_be_value_struct),
+        _ => place_root_local(e),
+    }
+}
+
+/// True when any statement in `stmts` calls a method on local `p` itself or on
+/// a field chain of it whose type `is_value_struct` (`v.bump()`,
+/// `v.inner.bump()`). The caller passes a conservative predicate that also
+/// answers true for `ANY`, erased generic and unresolved types. The seed has no `me`/read-only marker on a method at MIR
+/// time, so every such call counts as a possible write through the receiver.
+/// A call on an array/text/dict field (`v.items.len()`) does not count: the
+/// shallow per-iteration copy would share that field anyway.
+pub(super) fn stmts_call_method_on_local(stmts: &[HirStmt], p: usize, is_value_struct: &dyn Fn(TypeId) -> bool) -> bool {
+    stmts.iter().any(|stmt| {
+        child_stmt_lists(stmt)
+            .into_iter()
+            .any(|list| stmts_call_method_on_local(list, p, is_value_struct))
+            || stmt_direct_exprs(stmt)
+                .into_iter()
+                .any(|e| expr_calls_method_on_local(e, p, is_value_struct))
+    })
+}
+
+fn expr_calls_method_on_local(e: &HirExpr, p: usize, is_value_struct: &dyn Fn(TypeId) -> bool) -> bool {
+    match &e.kind {
+        HirExprKind::MethodCall { receiver, .. }
+            if matches!(receiver.kind, HirExprKind::Local(i) if i == p)
+                || (place_root_local(receiver) == Some(p) && is_value_struct(receiver.ty)) =>
+        {
+            true
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_call_method_on_local(stmts, p, is_value_struct)
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children
+                .into_iter()
+                .any(|c| expr_calls_method_on_local(c, p, is_value_struct))
         }
     }
 }
@@ -5530,7 +5619,7 @@ pub(super) fn is_bdd_example_start(stmt: &HirStmt) -> bool {
 
 /// Some statement list in `stmts` (nested ones and expression blocks
 /// included) opens an inlined sspec example (`is_bdd_example_start`).
-fn stmts_have_bdd_example(stmts: &[HirStmt]) -> bool {
+pub(super) fn stmts_have_bdd_example(stmts: &[HirStmt]) -> bool {
     stmts.iter().any(|s| {
         is_bdd_example_start(s)
             || child_stmt_lists(s).into_iter().any(stmts_have_bdd_example)

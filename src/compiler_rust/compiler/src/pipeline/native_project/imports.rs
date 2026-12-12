@@ -18,6 +18,7 @@ pub(crate) struct ImportMapResult {
     /// Set of raw names with multiple definitions
     pub ambiguous: std::collections::HashSet<String>,
     /// raw name -> all mangled names (for per-module `use` statement resolution)
+    pub runtime_shadow_exports: std::collections::HashSet<String>,
     pub all_mangled: std::collections::HashMap<String, Vec<String>>,
     /// module_prefix -> (func_name -> actual_mangled_name) for re-exported functions.
     pub re_exports: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
@@ -895,6 +896,8 @@ pub(crate) fn build_import_map(
 ) -> ImportMapResult {
     use std::collections::{HashMap, HashSet};
 
+    let mut runtime_shadow_exports = std::collections::HashSet::new();
+    let mut owner_sets = OwnerSets::new();
     let mut raw_to_mangled: HashMap<String, Vec<String>> = HashMap::new();
     let mut struct_defs: HashMap<String, Vec<(String, simple_parser::Type)>> = HashMap::new();
     let mut unique_struct_owners: HashMap<String, String> = HashMap::new();
@@ -965,6 +968,7 @@ pub(crate) fn build_import_map(
 
     enum ItemSummary {
         Function {
+            bodied_runtime: bool,
             name: String,
             mangled: String,
             arity: usize,
@@ -1031,6 +1035,7 @@ pub(crate) fn build_import_map(
     }
 
     struct ModuleSummary {
+        runtime_shadow_exports: Vec<String>,
         prefix: String,
         items: Vec<ItemSummary>,
         decl_rows: Vec<InterfaceDeclRow>,
@@ -1093,6 +1098,7 @@ pub(crate) fn build_import_map(
             });
             let Some(ast) = ast else {
                 return ModuleSummary {
+                    runtime_shadow_exports: Vec::new(),
                     prefix,
                     items: Vec::new(),
                     decl_rows: Vec::new(),
@@ -1101,6 +1107,20 @@ pub(crate) fn build_import_map(
                 };
             };
 
+            // Only a real Simple definition beside a bodied runtime binding needs
+            // disambiguation from the C target. Other bodyless ABI twins keep
+            // their established native resolution.
+            let runtime_targets: std::collections::HashSet<_> = ast.items.iter().filter_map(|node| {
+                let simple_parser::ast::Node::Function(f) = node else { return None };
+                if f.body.statements.is_empty() { return None; }
+                crate::hir::lower::module_lowering::ast_extern_runtime_target(f)
+            }).collect();
+            let runtime_shadow_exports = ast.items.iter().filter_map(|node| {
+                let simple_parser::ast::Node::Function(f) = node else { return None };
+                (runtime_targets.contains(&f.name) && !f.body.statements.is_empty()
+                    && crate::hir::lower::module_lowering::ast_function_abi_override(f).is_none())
+                    .then(|| format!("{prefix}__{}", f.name))
+            }).collect();
             let own_consts = crate::hir::lower::module_lowering::const_literal_census(&ast.items);
             let mut items = Vec::new();
             let mut decl_rows: Vec<InterfaceDeclRow> = Vec::new();
@@ -1150,16 +1170,15 @@ pub(crate) fn build_import_map(
                             Some(crate::hir::lower::module_lowering::AstFnAbiOverride::ExternRuntime(_))
                         ) || !f.body.statements.is_empty()
                         {
+                            let bodied_runtime = !f.body.statements.is_empty() && matches!(abi_override,
+                                Some(crate::hir::lower::module_lowering::AstFnAbiOverride::ExternRuntime(_)));
                             let mangled = match abi_override {
                                 Some(crate::hir::lower::module_lowering::AstFnAbiOverride::ExternRuntime(sym))
-                                    if f.body.statements.is_empty() =>
-                                {
-                                    sym
-                                }
-                                Some(crate::hir::lower::module_lowering::AstFnAbiOverride::Export(sym)) => sym,
+                                | Some(crate::hir::lower::module_lowering::AstFnAbiOverride::Export(sym)) => sym,
                                 _ => format!("{}__{}", prefix, f.name),
                             };
                             items.push(ItemSummary::Function {
+                                bodied_runtime,
                                 name: f.name.clone(),
                                 mangled,
                                 arity: f.params.len(),
@@ -1168,6 +1187,7 @@ pub(crate) fn build_import_map(
                             });
                         } else if let Some((k, v)) = interface_defaults {
                             items.push(ItemSummary::Function {
+                                bodied_runtime: false,
                                 name: String::new(),
                                 mangled: String::new(),
                                 arity: 0,
@@ -1443,6 +1463,7 @@ pub(crate) fn build_import_map(
             }
 
             ModuleSummary {
+                runtime_shadow_exports,
                 prefix,
                 items,
                 decl_rows,
@@ -1485,6 +1506,7 @@ pub(crate) fn build_import_map(
     };
 
     for ((path, _, canonical_path), summary) in unique_files.iter().zip(summaries) {
+        runtime_shadow_exports.extend(summary.runtime_shadow_exports);
         let prefix = summary.prefix;
         module_uses.insert(prefix.clone(), summary.uses);
         // `path` is the exact declaration identity used by the resolver in
@@ -1496,12 +1518,19 @@ pub(crate) fn build_import_map(
         for item in summary.items {
             match item {
                 ItemSummary::Function {
+                    bodied_runtime,
                     name,
                     mangled,
                     arity,
                     interface_defaults,
                     return_type,
                 } => {
+                    if bodied_runtime {
+                        // A bare C symbol has no module segment. Preserve the
+                        // provider for selective, glob and forwarded imports.
+                        owner_sets.entry(prefix.clone()).or_default()
+                            .entry(name.clone()).or_default().insert(mangled.clone());
+                    }
                     if let Some((key, defaults)) = interface_defaults {
                         interface_param_defaults.insert(key, defaults);
                     }
@@ -1862,7 +1891,6 @@ pub(crate) fn build_import_map(
             .map(|owners| owners.iter().cloned().collect())
             .unwrap_or_default()
     }
-    let mut owner_sets = OwnerSets::new();
     for _ in 0..=metadata.len() {
         let mut changed = false;
         for prepared in &prepared_imports {
@@ -2121,6 +2149,7 @@ pub(crate) fn build_import_map(
     }).collect();
     interface_param_defaults.extend(mangled_method_defaults.iter().map(|(k, v)| (k.clone(), v.clone())));
     ImportMapResult {
+        runtime_shadow_exports,
         method_param_defaults,
         inherited_default_symbols,
         interface_param_defaults,

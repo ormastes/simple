@@ -167,6 +167,7 @@ pub use collections::{
     rt_typed_words_u64_store_known_data_at, rt_typed_words_u64_unchecked, rt_typed_words_i64_at,
     rt_typed_words_i64_push, rt_typed_words_i64_set, rt_typed_words_byte_write_trap, rt_trap_index_oob, rt_trap_div_zero,
     rt_trap_negative_exponent,
+    rt_float_array_extend, rt_float_array_numeric_input,
     rt_array_new_with_cap_f64, rt_typed_f64_at, rt_typed_f64_push, rt_typed_f64_set, rt_typed_f64_store_type_trap,
 };
 pub use collections::note_user_threads_started;
@@ -257,7 +258,7 @@ pub use hpcollections::{
 
 // Re-export object SFFI functions
 pub use objects::{
-    declared_variant_discriminant, enum_display_name, hash_variant_discriminant, register_enum_display_name, register_enum_variants, rt_closure_boundary_facts, rt_closure_func_ptr, rt_closure_set_boundary_facts, rt_closure_get_capture, rt_closure_new, rt_closure_release, rt_closure_release_fresh, rt_closure_unscoped,
+    declared_variant_discriminant, enum_display_name, hash_variant_discriminant, register_enum_display_name, register_enum_variants, rt_closure_borrows_text, rt_closure_new_text_borrow, rt_closure_boundary_facts, rt_closure_func_ptr, rt_closure_set_boundary_facts, rt_closure_get_capture, rt_closure_new, rt_closure_release, rt_closure_release_fresh, rt_closure_unscoped,
     rt_closure_retain, rt_closure_set_capture, closure_pin_stats,
     rt_enum_check_discriminant, rt_enum_check_variant, rt_enum_discriminant, rt_enum_id, rt_enum_new, rt_enum_new_none, rt_enum_payload, rt_enum_box_free, rt_enum_release_fresh, rt_float_release_fresh, rt_float_unscoped_token, rt_is_none_variant, rt_enum_register_name, rt_enum_register_renderer, enum_renderer,
     rt_try_is_absent,

@@ -146,6 +146,19 @@ fn core_lexer_note_brace_warning(reason: text, line: i64, col: i64):
     )
     core_lexer_brace_warnings_dirty = true
 
+# W-STR-BRACE-002 (seed parity: strings.rs BRACE_ESCAPE_WARNING_CODE): a
+# `{{` / `}}` escape in a plain "..." literal collapses to one brace — the
+# documented escape, but a silent brace loss for JSON/CSS payloads. `brace` is
+# the single brace character; the message names the doubled escape.
+fn core_lexer_note_brace_escape_warning(brace: text, line: i64, col: i64):
+    val q = char_from_code(34)
+    core_lexer_brace_warnings.push(
+        "W-STR-BRACE-002: `" + brace + brace + "` brace escape in string literal at line " + str(line) + " column " + str(col) +
+        " collapses to a single `" + brace + "`; for literal brace text (JSON/CSS) use a raw string r" + q + "..." + q +
+        " or a triple-quoted " + q + q + q + "..." + q + q + q + " string"
+    )
+    core_lexer_brace_warnings_dirty = true
+
 pub fn core_lexer_brace_warnings_reset():
     core_lexer_brace_warnings = []
     core_lexer_brace_warnings_dirty = false
@@ -1179,6 +1192,8 @@ impl CoreLexer:
         var parts: [text] = []
         var done: bool = false
         var has_nul: bool = false
+        # W-STR-BRACE-002 is reported once per literal (first escape only).
+        var brace_escape_warned: bool = false
 
         while true:
             if done:
@@ -1299,6 +1314,9 @@ impl CoreLexer:
                     self.advance()
                     if la_next == "{{":
                         self.advance()
+                        if not brace_escape_warned:
+                            core_lexer_note_brace_escape_warning(char_from_code(123), brace_line, brace_col)
+                            brace_escape_warned = true
                     elif la_next == "\\":
                         core_lexer_note_brace_warning("followed by an escape", brace_line, brace_col)
                     elif la_is_quote:
@@ -1359,6 +1377,15 @@ impl CoreLexer:
                         parts.push(self.advance())
                 elif not la_literal_brace:
                     parts.push(self.advance())
+            elif c == "}}" and self.peek_next() == "}}" and not self.cur_no_interp:
+                # `}}` escape: kept doubled for the interpolation pass, which
+                # collapses it to one `}` (documented escape). Advise r"..."
+                # / """...""" for literal brace payloads (W-STR-BRACE-002).
+                if not brace_escape_warned:
+                    core_lexer_note_brace_escape_warning(c, self.line, self.col)
+                    brace_escape_warned = true
+                parts.push(self.advance())
+                parts.push(self.advance())
             else:
                 parts.push(self.advance())
         val result: text = parts.join("")

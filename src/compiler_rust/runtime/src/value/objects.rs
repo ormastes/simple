@@ -196,6 +196,26 @@ pub extern "C" fn rt_closure_new(func_ptr: *const u8, capture_count: u32) -> Run
     }
 }
 
+/// Construct a closure whose compiled entry proves the text argument is only read.
+#[no_mangle]
+pub extern "C" fn rt_closure_new_text_borrow(func_ptr: *const u8, capture_count: u32, word: i64) -> RuntimeValue {
+    let value = rt_closure_new(func_ptr, capture_count);
+    if let Some(closure) = get_typed_ptr_mut::<RuntimeClosure>(value, HeapObjectType::Closure) {
+        unsafe { (*closure).reserved = (word as u32) << 16 };
+    }
+    value
+}
+
+/// Query before the call, while its closure is live. The requested word includes
+/// the complete arity and one position, so extra and missing arguments refuse.
+#[no_mangle]
+pub extern "C" fn rt_closure_borrows_text(closure: RuntimeValue, requested: i64) -> i64 {
+    let Some(ptr) = get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure) else { return 0; };
+    let word = unsafe { ((*ptr).reserved >> 16) as i64 };
+    let mask = (1 << CLOSURE_FACTS_ARITY_SHIFT) - 1;
+    i64::from(word & !mask == requested & !mask && word & requested & mask != 0)
+}
+
 /// Set a captured variable in a closure
 #[no_mangle]
 pub extern "C" fn rt_closure_set_capture(closure: RuntimeValue, index: u32, value: RuntimeValue) -> bool {
@@ -244,7 +264,7 @@ pub extern "C" fn rt_closure_set_boundary_facts(closure: RuntimeValue, facts: i6
         return 0;
     };
     unsafe {
-        (*clos).reserved = (facts as u64 & 0xFFFF) as u32;
+        (*clos).reserved = ((*clos).reserved & 0xFFFF_0000) | (facts as u32 & 0xFFFF);
     }
     1
 }
@@ -253,7 +273,7 @@ pub extern "C" fn rt_closure_set_boundary_facts(closure: RuntimeValue, facts: i6
 /// without facts or a value that is not a closure.
 #[no_mangle]
 pub extern "C" fn rt_closure_boundary_facts(closure: RuntimeValue) -> i64 {
-    get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure).map_or(0, |p| unsafe { (*p).reserved as i64 })
+    get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure).map_or(0, |p| unsafe { ((*p).reserved & 0xFFFF) as i64 })
 }
 
 /// Layout of the boundary-facts word (the compiler's
@@ -793,17 +813,11 @@ pub extern "C" fn rt_enum_box_free(value: RuntimeValue) -> i64 {
     1
 }
 
-/// Todo 1124: the ownership token of a float box, taken right after the box
-/// is made: `value` itself when it is a registered `HeapFloat` and no
-/// transient scope or session is live (so nothing but the compiler's
-/// `rt_float_release_fresh(token)` can free it), else 0, which that release
-/// refuses. A box made while a scope is live may be freed by the scope's end
-/// mid-block and its address reused by another float; a release-time check
-/// cannot tell the two apart, so the decision is taken at creation.
+/// An ownership token captured at a float's producer. Only a box born outside
+/// scope/session ownership is eligible. Promotion does not grant a fresh token.
 #[no_mangle]
 pub extern "C" fn rt_float_unscoped_token(value: RuntimeValue) -> RuntimeValue {
-    let is_float = value.is_heap() && value.heap_type() == Some(HeapObjectType::Float);
-    if is_float && !super::collections::transient_or_session_heap_live() {
+    if value.is_heap() && super::heap::is_fresh_releasable_float(value.as_heap_ptr()) {
         value
     } else {
         RuntimeValue::from_raw(0)
@@ -825,7 +839,7 @@ pub extern "C" fn rt_float_release_fresh(value: RuntimeValue) -> i64 {
         return 0;
     }
     let ptr = value.as_heap_ptr();
-    if !super::heap::unregister_heap_ptr_checked_typed(ptr, HeapObjectType::Float) {
+    if !super::heap::unregister_fresh_float(ptr) {
         return 0;
     }
     unsafe {

@@ -614,7 +614,14 @@ pub(crate) fn compile_closure_create<M: Module>(
 
     let _ = capture_offsets;
     let count_val = builder.ins().iconst(types::I32, captures.len() as i64);
-    let closure_val = call_runtime_2(ctx, builder, "rt_closure_new", fn_addr, count_val);
+    let text_word = boxed_id.and_then(|_| ctx.func.lambda_boundary_facts.get(func_name))
+        .map_or(0, |facts| facts.borrowed_text_word);
+    let closure_val = if text_word != 0 {
+        let word = builder.ins().iconst(types::I64, i64::from(text_word));
+        call_runtime_3(ctx, builder, "rt_closure_new_text_borrow", fn_addr, count_val, word)
+    } else {
+        call_runtime_2(ctx, builder, "rt_closure_new", fn_addr, count_val)
+    };
     if facts_word != 0 {
         let word = builder.ins().iconst(types::I64, facts_word);
         call_runtime_2(ctx, builder, "rt_closure_set_boundary_facts", closure_val, word);

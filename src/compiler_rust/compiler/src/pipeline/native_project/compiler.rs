@@ -793,6 +793,7 @@ pub(crate) fn compile_file_to_object(
     // first-wins pick in codegen (bug
     // x64_freestanding_cfg_multivariant_misdispatch).
     super::discovery::strip_inactive_cfg_arch_fns(&mut ast, effective_target().arch);
+    crate::pipeline::inexact_array_literal::report(&ast, source, file_path);
     // Same rule as the module loader: a nested fn / lambda must not assign a
     // captured enclosing local (closures are read-only by value).
     if let Some(write) = simple_parser::capture_write_check::find_captured_local_writes(&ast).into_iter().next() {
@@ -919,6 +920,14 @@ pub(crate) fn compile_file_to_object(
     )
     .map_err(|e| format!("{}: mir: {e}", file_path.display()))?;
     drop(hir);
+    if !imports.runtime_shadow_exports.is_empty() {
+        let declared: std::collections::HashSet<_> = mir.functions.iter().map(|f| &f.name).collect();
+        let shadows: std::collections::HashMap<_, _> = use_map.iter()
+            .filter(|(name, symbol)| !declared.contains(name) && !mir.extern_fn_names.contains(*name)
+                && imports.runtime_shadow_exports.contains(*symbol))
+            .map(|(name, symbol)| (name.clone(), symbol.clone())).collect();
+        crate::mir::extern_alias::rewrite_symbol_references(&mut mir, &shadows, &Default::default());
+    }
     phase_timer.mark("mir");
     qualify_native_struct_layouts(
         &mut mir,
@@ -1149,6 +1158,22 @@ pub(crate) fn compile_file_to_object(
     phase_timer.mark("mir_post");
     let mut mir = mir;
     super::mangle::apply_abi_symbol_overrides(&mut mir, false);
+    // Cranelift declares definitions directly. Give the isolated HIR definition
+    // its public native spelling, which the project's import inventory records.
+    let runtime_targets: Vec<_> = mir.functions.iter()
+        .filter_map(crate::mir::extern_alias::bodied_runtime_symbol).map(str::to_owned).collect();
+    for target_name in runtime_targets {
+        let isolated = crate::interpreter::flatten_owner_mangled_name("<entry>", &target_name);
+        if let Some(def) = mir.functions.iter_mut().find(|f| f.name == isolated && !f.blocks.is_empty()) {
+            if def.attributes.iter().any(|a| a.starts_with("export_c_name=")) { continue; }
+            let link_name = if no_mangle || def.attributes.iter().any(|a| a == "export" || a == "global") {
+                target_name
+            } else {
+                format!("{module_prefix}__{target_name}")
+            };
+            def.attributes.push(format!("export_c_name={link_name}"));
+        }
+    }
     let target = effective_target();
     let mut codegen =
         Codegen::for_target_with_opt_level_and_cpu(target, opt_level, native_build_cpu_for_target(target))

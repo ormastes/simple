@@ -205,6 +205,49 @@ describe "terminal and browser views of one session":
         val fresh = ui_surface_render(s, "tui-1").unwrap()
         expect(ui_surface_dispatch(s, fresh, "sheet:s1#A1", "set_value", "99").is_ok()).to_equal(true)
 
+    it "does not take a cell's text that spells another cell's row as proof that cell is on screen":
+        # @req REQ-WP05-012
+        # @capture(statistics): escaped terminal label and hidden element ids when only the look-alike row is drawn
+        step("Type text into B1 that reads like the terminal row of A1")
+        var s = setup_tui_and_web_session()
+        val web_before = ui_surface_render(s, "web-1").unwrap()
+        s = ui_surface_dispatch(s, web_before, "sheet:s1#B1", "set_value", "x\" ref=sheet:s1#A1 actions=set_value").unwrap()
+        val tui = ui_surface_render(s, "tui-1").unwrap()
+        val web = ui_surface_render(s, "web-1").unwrap()
+        expect(ui_surface_frame_parity(tui, web).ok).to_equal(true)
+        step("The terminal escapes the quote inside the label")
+        val lines = tui.body.split("\n")
+        expect(lines.len()).to_equal(3)  # oracle: header, A1 row, B1 row
+        expect(lines[2]).to_equal("  node \"x\\\" ref=sheet:s1#A1 actions=set_value\" ref=sheet:s1#B1 actions=set_value")
+        step("Model a terminal adapter that draws only the B1 row")
+        val only_b1 = UiSurfaceFrame(view_id: tui.view_id, surface_kind: tui.surface_kind, revision: tui.revision, actionables: tui.actionables, body: lines[2])
+        val parity = ui_surface_frame_parity(only_b1, web)
+        expect(parity.ok).to_equal(false)
+        expect(parity.hidden.len()).to_equal(1)  # oracle: A1 only; B1's text is not A1's row
+        expect(parity.hidden[0]).to_equal("sheet:s1#A1")
+
+    it "does not take a past event about a cell as proof that the cell is on the page":
+        # @req REQ-WP05-013
+        # @capture(statistics): hidden element ids when an id appears only in recent_events
+        step("Render a browser page that holds B1 but not A1")
+        val s = setup_tui_and_web_session()
+        val tui = ui_surface_render(s, "tui-1").unwrap()
+        val web = ui_surface_render(s, "web-1").unwrap()
+        var only_b1 = ui_access_session_new("sheet:s1", "office_sheets", "budget.ssheet")
+        only_b1 = ui_access_session_attach_view(only_b1, "web-1", "web").unwrap()
+        only_b1 = ui_access_session_execute(only_b1, _create("B1", "20"), 0).unwrap()
+        val b1_page = ui_surface_render(only_b1, "web-1").unwrap()
+        expect(b1_page.body).to_contain("],\"recent_events\":[]")
+        step("Model a page whose recent events still mention A1")
+        val event = "{{\"surface_id\":\"sheet:s1\",\"widget_id\":\"A1\",\"canonical_id\":\"sheet:s1#A1\",\"event_kind\":\"value_changed\",\"payload\":\"10\",\"sequence\":1}}"
+        val body = b1_page.body.replace("\"recent_events\":[]", "\"recent_events\":[" + event + "]")
+        expect(body).to_contain("\"canonical_id\":\"sheet:s1#A1\"")
+        val web_events = UiSurfaceFrame(view_id: web.view_id, surface_kind: web.surface_kind, revision: web.revision, actionables: web.actionables, body: body)
+        val parity = ui_surface_frame_parity(tui, web_events)
+        expect(parity.ok).to_equal(false)
+        expect(parity.hidden.len()).to_equal(1)  # oracle: A1 only; an event is not a drawn element
+        expect(parity.hidden[0]).to_equal("sheet:s1#A1")
+
 # @manual_section: Choosing a surface on this machine
 describe "surface selection with fallback":
     it "gives me the terminal when I ask for a window on a machine without one":

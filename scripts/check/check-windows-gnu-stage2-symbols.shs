@@ -2,6 +2,8 @@
 # Verify the TODO #1155 Win32 surface in a MinGW Stage 2 executable and its
 # native-all link input. The Windows GNU runtime-authority verifier admits the
 # archive before the CI build. This check binds the result to both artifacts.
+# Exit 3 means valid evidence with missing executable symbols. The receipt
+# records the missing names so the CLI can be retained for diagnosis.
 set -eu
 export LC_ALL=C
 
@@ -37,16 +39,15 @@ llvm_tool() {
     if [ -x "$1/$2.exe" ]; then printf '%s\n' "$1/$2.exe"; else printf '%s\n' "$1/$2"; fi
 }
 
-check_symbols() (
+find_missing_symbols() (
     subject=$1
     timeout 120 "$nm" --defined-only --extern-only --format=posix "$subject" \
         > "$work/nm.txt" 2> "$work/nm.err" || fail "llvm-nm failed for $subject: $(head -1 "$work/nm.err")"
     [ ! -s "$work/nm.err" ] || fail "llvm-nm warned for $subject: $(head -1 "$work/nm.err")"
     awk '$2 == "T" && $3 ~ /^[[:xdigit:]]+$/ { print $1 }' "$work/nm.txt" |
         sort -u > "$work/defined.txt"
-    missing=$(comm -23 "$work/required.txt" "$work/defined.txt")
-    [ -z "$missing" ] || fail "missing external Win32 functions in $subject:
-$missing"
+    [ -s "$work/defined.txt" ] || fail "no external text symbols found in $subject"
+    comm -23 "$work/required.txt" "$work/defined.txt" > "$2"
 )
 
 main() {
@@ -90,8 +91,12 @@ main() {
         grep -q 'IMAGE_FILE_EXECUTABLE_IMAGE' "$work/headers.txt" || fail 'Stage 2 image must be an AMD64 PE executable'
 
     printf '%s\n' "$required_symbols" | sort -u > "$work/required.txt"
-    check_symbols "$archive"
-    check_symbols "$exe"
+    find_missing_symbols "$archive" "$work/archive-missing.txt"
+    [ ! -s "$work/archive-missing.txt" ] || fail "missing external Win32 functions in $archive:
+$(cat "$work/archive-missing.txt")"
+    find_missing_symbols "$exe" "$work/executable-missing.txt"
+    status=pass
+    [ ! -s "$work/executable-missing.txt" ] || status=incomplete
     [ "$(sha_of "$archive")" = "$archive_sha" ] &&
         [ "$(sha_of "$exe")" = "$exe_sha" ] &&
         [ "$(sha_of "$authority")" = "$authority_sha" ] &&
@@ -99,15 +104,23 @@ main() {
 
     receipt_tmp=$(mktemp "$output.tmp.XXXXXXXX")
     {
-        printf 'schema: "windows-gnu-stage2-symbol-census/v1"\nstatus: pass\nsource_revision: "%s"\n' "$source_sha"
+        printf 'schema: "windows-gnu-stage2-symbol-census/v1"\nstatus: %s\nsource_revision: "%s"\n' "$status" "$source_sha"
         printf 'target: "x86_64-pc-windows-gnu"\n'
         printf 'archive_sha256: "%s"\nexecutable_sha256: "%s"\n' "$archive_sha" "$exe_sha"
         printf 'archive_authority_sha256: "%s"\nlink_log_sha256: "%s"\n' "$authority_sha" "$link_log_sha"
         printf '\nverified_external_functions |name|\n'
-        sed 's/^/    /' "$work/required.txt"
+        comm -23 "$work/required.txt" "$work/executable-missing.txt" | sed 's/^/    /'
+        if [ "$status" = incomplete ]; then
+            printf '\nmissing_executable_external_functions |name|\n'
+            sed 's/^/    /' "$work/executable-missing.txt"
+        fi
     } > "$receipt_tmp"
     mv "$receipt_tmp" "$output"
     receipt_tmp=
+    if [ "$status" = incomplete ]; then
+        echo "INCOMPLETE — Stage 2 executable lacks $(wc -l < "$work/executable-missing.txt" | tr -d ' ') of 11 Win32 functions; see $output"
+        exit 3
+    fi
     echo 'PASS — 11 Win32 external functions in both Windows GNU Stage 2 link artifacts'
 }
 
@@ -157,8 +170,24 @@ EOF
 
     expect_failure 0000000000000000000000000000000000000000 'archive source revision mismatch'
     sed '$d' "$archive.nm" > "$exe.nm"
-    expect_failure "$revision" 'missing external Win32 functions'
+    result=0
+    run_case "$revision" || result=$?
+    [ "$result" -eq 3 ] && grep -qx 'status: incomplete' "$receipt" &&
+        grep -A1 -F 'missing_executable_external_functions |name|' "$receipt" | grep -qx '    rt_win32_window_resize' ||
+        fail 'missing executable symbol must leave an incomplete receipt and exit 3'
+    rm "$receipt"
+    printf 'rt_set_args T 0 1\n' > "$exe.nm"
+    result=0
+    run_case "$revision" || result=$?
+    [ "$result" -eq 3 ] && grep -q 'lacks 11 of 11' "$fixture/result" ||
+        fail 'a symbol-bearing executable may omit all optional Win32 functions'
+    rm "$receipt"
+    : > "$exe.nm"
+    expect_failure "$revision" 'no external text symbols found'
     cp "$archive.nm" "$exe.nm"
+    sed '$d' "$exe.nm" > "$archive.nm"
+    expect_failure "$revision" 'missing external Win32 functions in'
+    cp "$exe.nm" "$archive.nm"
     printf 'Runtime retention source: other/libsimple_native_all.a defined=11\n' > "$log"
     expect_failure "$revision" 'link log does not identify the checked archive'
     printf 'Runtime retention source: %s defined=11\n' "$archive" > "$log"

@@ -1731,7 +1731,7 @@ impl ExecCore {
                  JIT refused it)",
                 path.display()
             );
-            reject_option_vs_bare_eq_in_interpreted_code(&ast.items, path)?;
+            reject_static_type_errors_in_interpreted_code(&ast.items, path)?;
             // From here on the program itself runs: a failure is its verdict,
             // never a reason to fall back and run it again.
             mark_program_started();
@@ -1928,7 +1928,7 @@ impl ExecCore {
         // LAST fallback in the run chain, so a miss here is what actually
         // reaches the user as "no output, exit 0".
         Self::reject_silent_no_op_module(&module.items)?;
-        reject_option_vs_bare_eq_in_interpreted_code(&module.items, path)?;
+        reject_static_type_errors_in_interpreted_code(&module.items, path)?;
 
         // Owned: the flattened entry module is freed once registration is
         // done instead of staying alive for the whole of `main`.
@@ -1962,13 +1962,13 @@ pub fn exempt_tool_entry_from_option_eq_precheck(path: &Path) {
 /// lowered: a spec's module-level examples, a script's top-level statements,
 /// and every module under `SIMPLE_EXECUTION_MODE=interpret`. Type-check that
 /// code the way `simple run` would, by lowering a copy with the entry
-/// synthesized, so every lane refuses the same comparisons. Only the
-/// Optional-vs-bare verdict is acted on: other lowering errors stay the
-/// interpreter's business, as before.
+/// synthesized, so every lane refuses the same comparisons. Literal range errors use
+/// the same lowering pass: an interpreter coercion would lose the offending
+/// value. Other lowering errors stay the interpreter's business.
 /// Only this file's own bodies are lowered; its imports give types through the
 /// module resolver, so a violation inside an imported helper file is not seen
 /// here (lowering the flattened import closure cost ~+0.1 s per spec).
-fn reject_option_vs_bare_eq_in_interpreted_code(items: &[simple_parser::ast::Node], path: &Path) -> Result<(), String> {
+fn reject_static_type_errors_in_interpreted_code(items: &[simple_parser::ast::Node], path: &Path) -> Result<(), String> {
     if OPTION_EQ_PRECHECK_EXEMPT_TOOL
         .get()
         .is_some_and(|tool| *tool == path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
@@ -1991,8 +1991,16 @@ fn reject_option_vs_bare_eq_in_interpreted_code(items: &[simple_parser::ast::Nod
     let _ = simple_compiler::hir::take_dropped_unsupported_exprs();
     let _ = simple_compiler::hir::take_private_ref_violations();
     match lowered {
-        Err(e) if e.to_string().contains(simple_compiler::hir::OPTION_VS_BARE_EQ_MARKER) => {
-            Err(format!("HIR lowering error: {e} [in {}]", path.display()))
+        Err(e) => {
+            let message = e.to_string();
+            if message.contains(simple_compiler::hir::OPTION_VS_BARE_EQ_MARKER)
+                || (message.contains(simple_compiler::hir::LOWERING_TYPE_ERROR_TAG)
+                    && message.contains("literal") && message.contains("out of range for"))
+            {
+                Err(format!("HIR lowering error: {message} [in {}]", path.display()))
+            } else {
+                Ok(())
+            }
         }
         _ => Ok(()),
     }

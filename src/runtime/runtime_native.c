@@ -13660,6 +13660,24 @@ void rt_typed_f64_store_type_trap(void) {
     exit(70);
 }
 
+/* Convert a tagged input at a statically floating assignment boundary.
+ * Keep the signedness of wide boxes and round directly to the target width. */
+double rt_float_array_numeric_input(int64_t value, int64_t bits) {
+    if (rt_core_is_float(value)) {
+        double f = rt_core_as_float(value);
+        return bits == 32 ? (double)(float)f : f;
+    }
+    RtCoreUInt* u = rt_core_as_heap_uint(value);
+    if (u) return bits == 32 ? (double)(float)u->value : (double)u->value;
+    RtCoreWideInt* wide = rt_core_as_heap_int(value);
+    if (wide || rt_core_is_int(value)) {
+        int64_t i = wide ? wide->value : rt_core_as_int(value);
+        return bits == 32 ? (double)(float)i : (double)i;
+    }
+    fprintf(stderr, "Runtime error: expected a numeric value for a floating array element.\n");
+    exit(70);
+}
+
 /* A packed [f64] source extended into a [u64] destination (reachable only
  * through any/unsafe): a float is not converted into an integer word, so this
  * is a type error, reported before the destination changes. Twin of the Rust
@@ -15355,15 +15373,20 @@ int64_t rt_at(int64_t receiver, int64_t index) {
     return rt_string_char_at(receiver, index);
 }
 
-static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, uint8_t returns_native_i64) {
+static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, uint8_t flags, uint16_t text_word) {
     if (!func_ptr || capture_count < 0) return rt_core_nil();
     size_t count = (size_t)capture_count;
-    if (count > (SIZE_MAX - sizeof(RtCoreClosure)) / sizeof(int64_t)) return rt_core_nil();
+    size_t extra = text_word ? sizeof(text_word) : 0;
+    if (count > (SIZE_MAX - sizeof(RtCoreClosure) - extra) / sizeof(int64_t)) return rt_core_nil();
     RtCoreClosure* closure =
-        (RtCoreClosure*)rt_observed_calloc_v1(1, sizeof(RtCoreClosure) + count * sizeof(int64_t));
+        (RtCoreClosure*)rt_observed_calloc_v1(1, sizeof(RtCoreClosure) + count * sizeof(int64_t) + extra);
     if (!closure) return rt_core_nil();
     closure->kind = RT_VALUE_HEAP_CLOSURE;
-    closure->returns_native_i64_v1 = returns_native_i64;
+    closure->returns_native_i64_v1 = flags;
+    if (text_word) {
+        closure->returns_native_i64_v1 |= 2;
+        memcpy(&closure->captures[count], &text_word, sizeof(text_word));
+    }
     closure->func_ptr = func_ptr;
     closure->capture_count = capture_count;
     if (!rt_core_register_closure(closure)) {
@@ -15374,13 +15397,27 @@ static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, u
 }
 
 int64_t rt_closure_new(int64_t func_ptr, int64_t capture_count) {
-    return rt_core_closure_create(func_ptr, capture_count, 0);
+    return rt_core_closure_create(func_ptr, capture_count, 0, 0);
+}
+
+/* Keep existing closure and capture offsets. Only closures carrying a proof
+ * allocate the trailing word, which is never enumerated as a capture. */
+int64_t rt_closure_new_text_borrow(int64_t func_ptr, int64_t capture_count, int64_t word) {
+    return rt_core_closure_create(func_ptr, capture_count, 0, (uint16_t)word);
+}
+
+int64_t rt_closure_borrows_text(int64_t value, int64_t requested) {
+    RtCoreClosure* closure = rt_core_as_closure(value);
+    if (!closure || !(closure->returns_native_i64_v1 & 2)) return 0;
+    uint16_t word;
+    memcpy(&word, &closure->captures[closure->capture_count], sizeof(word));
+    return (word & ~0x7ff) == (requested & ~0x7ff) && (word & requested & 0x7ff) != 0;
 }
 
 /* Only a producer that emits (original_closure) -> raw i64 may opt in. */
 int64_t rt_core_closure_new_native_i64_0_v1(int64_t func_ptr, int64_t capture_count, int64_t pool_abi) {
     if (pool_abi != 1) return rt_core_nil();
-    return rt_core_closure_create(func_ptr, capture_count, 1);
+    return rt_core_closure_create(func_ptr, capture_count, 1, 0);
 }
 
 int64_t rt_closure_returns_native_i64_0_v1(int64_t closure_value) {
@@ -16805,6 +16842,16 @@ static uint64_t rt_core_dict_hash(RtCoreDict* d, int64_t k, int inserting) {
             return rt_core_dict_array_hash(a, 0);
         }
     }
+    /* Struct AND class values reach here as raw rt_alloc blocks tagged
+     * TAG_HEAP, and nothing the runtime records tells them apart: codegen
+     * allocates both through the same path, rt_struct_alloc_typed's type id is
+     * a name hash with no struct/class kind, and a struct copy is an untyped
+     * rt_alloc block. Hashing by value would merge distinct field-equal class
+     * objects (visited sets, memo tables), so these keys stay IDENTITY-keyed,
+     * consistent with rt_core_dict_key_eq. A copied struct key therefore
+     * misses; value semantics needs a codegen-recorded struct-only marker.
+     * See dict_struct_key_identity_keyed_copied_key_misses_2026-09-13 and
+     * src/runtime/test/rt_dict_struct_key_hash_selfcheck.c. */
     return rt_core_dict_mix((uint64_t)k);
 }
 
@@ -27140,6 +27187,59 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
     for (i = 0; i < n; i++) {
         if (!rt_array_push(d, rt_array_get(s, i))) return 0;
     }
+    return 1;
+}
+
+/* Checked floating destination for source-level extend; the generic bulk ABI
+ * above also serves raw-copy callers and has no destination precision. */
+int8_t rt_float_array_extend(SplArray* dst, SplArray* src, int64_t bits, int64_t word_hint) {
+    RtCoreArray* d = rt_core_array_ptr(dst);
+    RtCoreArray* s = rt_core_array_ptr(src);
+    if (!d || !s || (bits != 32 && bits != 64) ||
+        (d->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_TUPLE)) ||
+        ((d->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) && !(d->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)) ||
+        (s->flags & RT_CORE_ARRAY_FLAG_TUPLE)) {
+        fprintf(stderr, "Runtime error: floating array extend expects an array argument and a floating destination.\n");
+        exit(70);
+    }
+    int64_t n = s->len, first = d->len;
+    if (first < 0 || n < 0 || first > PTRDIFF_MAX / 8 || n > PTRDIFF_MAX / 8 - first) return 0;
+    if (!n) return 1;
+    int src_floats = (s->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
+    int src_words = (s->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
+    int src_bytes = (s->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
+    if (!src_floats && !src_words && !src_bytes) {
+        for (int64_t i = 0; i < n; i++)
+            (void)rt_float_array_numeric_input(((const int64_t*)s->data)[i], bits);
+    }
+    if (!rt_core_array_reserve(dst, first + n)) return 0;
+    int dst_floats = (d->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
+    if (src_floats && dst_floats && bits == 64) {
+        memmove((double*)d->data + first, s->data, (size_t)n * sizeof(double));
+    } else {
+        for (int64_t i = 0; i < n; i++) {
+            double value;
+            if (src_floats) {
+                value = ((const double*)s->data)[i];
+                if (bits == 32) value = (double)(float)value;
+            } else if (src_bytes) {
+                value = ((const uint8_t*)s->data)[i];
+            } else if (src_words && word_hint < 0) {
+                int64_t word = ((const int64_t*)s->data)[i];
+                value = bits == 32 ? (double)(float)word : (double)word;
+            } else if (src_words) {
+                /* Native signed-word arrays keep tagged signed boxes. A
+                 * physically packed source without a static hint is u64. */
+                uint64_t word = ((const uint64_t*)s->data)[i];
+                value = bits == 32 ? (double)(float)word : (double)word;
+            } else {
+                value = rt_float_array_numeric_input(((const int64_t*)s->data)[i], bits);
+            }
+            if (dst_floats) ((double*)d->data)[first + i] = value;
+            else ((int64_t*)d->data)[first + i] = rt_value_float(value);
+        }
+    }
+    d->len = first + n;
     return 1;
 }
 

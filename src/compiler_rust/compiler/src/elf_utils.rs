@@ -502,6 +502,8 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_typed_f64_at" => value::rt_typed_f64_at as *const () as usize,
         "rt_typed_f64_set" => value::rt_typed_f64_set as *const () as usize,
         "rt_typed_f64_push" => value::rt_typed_f64_push as *const () as usize,
+        "rt_float_array_extend" => value::rt_float_array_extend as *const () as usize,
+        "rt_float_array_numeric_input" => value::rt_float_array_numeric_input as *const () as usize,
         "rt_typed_f64_store_type_trap" => value::rt_typed_f64_store_type_trap as *const () as usize,
         "rt_typed_words_i64_at" => value::rt_typed_words_i64_at as *const () as usize,
         "rt_typed_words_i64_set" => value::rt_typed_words_i64_set as *const () as usize,
@@ -752,6 +754,8 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_closure_release_fresh" => simple_runtime::rt_closure_release_fresh as *const () as usize,
         "rt_closure_unscoped" => simple_runtime::rt_closure_unscoped as *const () as usize,
         "rt_closure_boundary_facts" => simple_runtime::rt_closure_boundary_facts as *const () as usize,
+        "rt_closure_new_text_borrow" => simple_runtime::rt_closure_new_text_borrow as *const () as usize,
+        "rt_closure_borrows_text" => simple_runtime::rt_closure_borrows_text as *const () as usize,
 
         // Raw memory allocation
         "rt_alloc" => simple_runtime::rt_alloc as *const () as usize,

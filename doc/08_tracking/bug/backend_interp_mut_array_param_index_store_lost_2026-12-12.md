@@ -139,7 +139,8 @@ argument natively (`try_jit_execute` falls back), so it is covered.
 Evidence on the seed (`bin/local/simple`, sha256 `c51f041049ac5486`):
 `test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl` red
 5/24 before the fix (the 5 are guard cases), then green; with the review
-probes folded in, 32/32. Known gaps, all differing from the seed:
+probes folded in, 32/32. Known gaps as first measured (on the seed `run` lane, which is not
+the interpreter oracle; superseded by "Residual gaps re-measured" below):
 
 - two `mut` params bound to the same caller variable are last-wins
   (`two(z, z)` keeps only `b`'s fork; the seed merges the forks);
@@ -155,3 +156,104 @@ back (seed `bin/local/simple run` prints 9 for `val a = [1, 2]; set0(a)`). A sel
 confirm. Interim inline for `70.backend/linker/macho/export_trie.spl`
 (`_macho_trie_insert` returns its node array) and `hosted_image.spl`
 (dead-strip marks `live` in the caller).
+
+## Residual gaps re-measured and partly closed (2026-12-12, lane sub4-copyout-residual)
+
+**Oracle correction.** The gap list above was measured with the seed's `run`
+lane, which never reaches `write_back_mutable_arguments`
+(`SIMPLE_DEBUG_WBMA=1 bin/local/simple run` prints no `[wbma-enter]`). The
+seed INTERPRETER was measured through `simple test` with every probe in a
+top-level fn (an `it` body is itself a lambda, which skews captures), with
+`[wbma-enter] func=two|set0|setg|twop|twod|run1|fw|nm` lines confirmed for the probe functions themselves. Where the two seed lanes disagree, the interpreter
+is the parity target. Results (seed `c51f041049ac5486`):
+
+| gap | seed `run` | seed interpreter | backend interp now |
+|---|---|---|---|
+| `two(z, z)` index stores on both `mut [T]` | 78 | 78 (merged) | 78 (was 18) |
+| push through both aliases | [1,7,8] | [1,7,8] | [1,7,8] (was index error) |
+| same index on both aliases | 82 | 82 (later wins) | 82 |
+| struct `mut P` aliases | 78 | 18 (last-wins) | 18 |
+| field place `two(h.d, h.d)` | 78 | 18 (last-wins) | 18 |
+| dict aliases | 2 keys | 1 key (last-wins) | 1 key |
+| `set0(rows[g])`, callee sets module `g = 1` | rows[0] | rows[0] (93) | rows[0] (was skipped, 13) |
+| tuple field `set0(t.0)` | 9 | 1 (not written) | 1 |
+| closure `\: set0(a)` capture | 9 | 1 (not written) | 1 |
+| closure in `mut` fn `\: set0(xs)` | 9 | 1 | 1 |
+| `__add__(mut o)` via `+` / `+=` | SEGV (even with no `mut`) | 21 (no copy-out) | 21 (`+=` was `invalid operands for +`) |
+
+Fixes in `src/compiler/70.backend/backend/`:
+- `copyout_merge_aliases` (interpreter_calls): a bare caller variable bound
+  to >= 2 published `mut` params, and to no other argument, with an Array
+  caller value, is merged like the seed's `merge_aliased_mut_array_group`
+  (tail append / per-index diff, later param wins / replace) and stored once.
+  Other alias groups keep per-param last-wins, as in the seed.
+- `copyout_pin_arg_at` / `copyout_pin_place` / `copyout_pin_index`
+  (interpreter_control), called INSIDE each arg-eval loop right after that
+  argument is evaluated (Call arm, StaticMethod, InstanceMethod, UFCS incl. its
+  receiver, StaticCall, trait method): a module-level index variable on the
+  argument's Field/Index chain is rewritten to a literal of its current
+  Int/Text value, so the store lands where the argument pointed when it was
+  evaluated, even when a LATER argument changes the index
+  (`set0(rows[g], bump())`, bump sets g = 1: seed 93; the first cut of this
+  lane pinned after all arguments and gave 19, overwriting rows[1] with a
+  mutated copy of rows[0]; red 19 -> green 93). Only Field/Index arguments
+  reach the pin walk; a non-place argument costs one match. On the Call arm
+  the first Field/Index argument consults `copyout_pin_gate` once: a
+  same-module user fn with no eligible `mut` param skips pinning. A pin costs a
+  binding lookup per index variable on the chain plus, for a module-level
+  index, a copied HirExpr per pinned chain node and a copied argument list. The
+  unresolved user-method site (arguments evaluated elsewhere) pins only when
+  every argument is a literal/variable/Field-Index chain over such indices
+  (`copyout_pin_args_if_pure`), else fails closed (module-indexed place left
+  unwritten). Receiver pins at InstanceMethod / trait / user-method sites were
+  dropped: their param 0 is `self`, never published.
+- `apply_assign_op` now takes `ctx` and dispatches a struct/class user dunder
+  (`eval_binop_dunder`), so `v += a` works like `v + a`; dunders never copy out.
+
+Remaining, stated rather than closed:
+
+- **Open gaps vs the seed `run` lane** (decision D1: the seed interpreter is
+  the parity target): tuple-field places (run writes back, 9; backend 1),
+  closure captures (run writes the outer variable, 9; backend 1), and struct /
+  dict / field-place aliases (run merges, 78 / 2 keys; backend last-wins, 18 /
+  1 key).
+- **gap 4, lambda forwarding** (`val f = \ys: set0(ys); f(a)`): BOTH seed
+  lanes give 9; the backend interpreter gives 1 and the spec pins 1, because
+  lambda params are never `mut` and only `mut` params write back (next item).
+- **non-`mut` write-back, by policy:** the seed interpreter ALSO
+writes back non-`mut` container params (`nm(xs)` with `xs[0] = 9` -> caller
+sees 9; a lambda `\ys: set0(ys)` forwards the write, 9). The backend
+interpreter keeps "only `mut` params write back" (spec case "does not write a
+non-mut param back to the caller", 19; lambda forwarding, 1). Changing that is
+an owner/Fable decision, not part of this fix. Decision D2: keep mut-only write-back. The seed `run` SEGV on any user
+`__add__` is a separate seed defect.
+- **Seed static-method index places:** `K.put(rows[0], 5)` with a `mut`
+  first param leaves the caller unchanged on the seed interpreter (13, with or
+  without a later index-changing argument); the backend interpreter writes it
+  back (93). Pre-existing since #16276, not introduced here; recorded only.
+
+Evidence (first cut): `interpreter_mut_param_copyout_spec.spl` red 7/47 (3 module-index,
+3 alias-merge, 1 `+=` dunder; the other 8 new cases were green guards from the
+start) -> green 49/49 (a `+=` dunder guard and a two-iteration loop re-pin
+guard, 99, added after the red run). The old 33-case spec on the new code is
+32/1, the one failure being the intentionally flipped 13 -> 93 expectation. Wall/RSS on seed
+`c51f041049ac5486`, 8G scope: the original 33-case spec 18.22 s / 880 MB
+before, 18.70 s and 18.57 s / 880 MB on the new code (noise); the full 49-case
+spec 24.78 s / 880 MB. The 33-case timing does not exercise the pin walk on
+ordinary indexed-argument calls, so its cost there is unmeasured (one match
+per argument plus a binding lookup per module-level index name). `mut_param_sift_sweep_spec.spl` 11/11 before and after
+(5.64 s -> 5.99 s, 886 MB).
+
+Review round (Fable F1-F6): per-argument pinning red 19 -> green 93 (new
+case); spec green 50/50 after the rebase (see the commit). 20k-call loop
+`rd(rows[j])` (local index, non-mut `rd`) / `rd(rows[g])` (module index)
+through `InterpreterBackendImpl` on the seed, one run each, host load average
+30-55 (so dominated by noise): before (6cd00097c8d) 105.7 s / 69.4 s, after
+105.7 -> 91.0 s and 69.4 -> 72.9 s, max RSS 877 MB both (one after-run
+reported 279 MB, the same runner-path artefact seen once before). No
+measurable change at this noise level.
+
+**Stage 2 guard:** re-run the "re-pins a module-level index on every
+execution of the same call site" case (99) and the later-argument case (93)
+on the Stage 2 binary; they catch a copy-and-assign pin that aliases the HIR
+node. Still verification_pending a Stage 2 rebuild.

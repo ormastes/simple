@@ -157,13 +157,12 @@ fn collect_fn_abi_attributes(f: &ast::FunctionDef, attributes: &mut Vec<String>)
                 }
             }
             AstFnAbiOverride::ExternRuntime(sym) => {
-                // Todo 1141: only a body-less declaration is an alias to `sym`;
-                // a bodied `@extern("runtime", ...)` keeps its body in every lane.
-                if f.body.statements.is_empty() {
-                    let entry = format!("extern_runtime_name={sym}");
-                    if !attributes.contains(&entry) {
-                        attributes.push(entry);
-                    }
+                if !f.body.statements.is_empty() {
+                    attributes.push("extern_runtime_bodied".to_string());
+                }
+                let entry = format!("extern_runtime_name={sym}");
+                if !attributes.contains(&entry) {
+                    attributes.push(entry);
                 }
             }
         }
@@ -637,6 +636,10 @@ impl Lowerer {
     /// literal holding one. An optional value (`[u8]?` in either spelling)
     /// is looked at through its payload. A flat literal is not: its
     /// elements take the slot's type.
+    pub(crate) fn array_argument_needs_slot_check(&self, value: &HirExpr) -> bool {
+        matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }) || self.is_u8_array_value(value)
+    }
+
     pub(crate) fn is_u8_array_value(&self, value: &HirExpr) -> bool {
         if is_numeric_type(value.ty) || value.ty == TypeId::ANY {
             return false;
@@ -653,18 +656,32 @@ impl Lowerer {
     /// a slot known only from its AST spelling (a callee declared later in the
     /// file, a method or trait row).
     pub(crate) fn reject_u8_array_into(&self, want: &WordArraySlot, value: &HirExpr, slot: &str) -> LowerResult<()> {
-        if want.depth == 0 || want.leaf == TypeId::U8 || !is_numeric_type(want.leaf) {
+        if want.depth == 0 || !is_numeric_type(want.leaf) {
             return Ok(());
         }
-        if let HirExprKind::Array(items) = &value.kind {
-            // A literal's scalar elements take the slot's type; its rows do not.
+        let narrow = matches!(want.leaf, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32);
+        // The literal's scalar elements take the slot's type. Nested arrays
+        // must also retain the declared element representation.
+        let check_element = |item: &HirExpr| {
             if want.depth > 1 {
                 let row = WordArraySlot { name: String::new(), depth: want.depth - 1, leaf: want.leaf };
-                for item in items {
-                    self.reject_u8_array_into(&row, item, slot)?;
-                }
+                self.reject_u8_array_into(&row, item, slot)
+            } else {
+                self.reject_out_of_range_literal(want.leaf, item, slot)
             }
-            return Ok(());
+        };
+        match &value.kind {
+            HirExprKind::Array(items) => {
+                if narrow || want.depth > 1 {
+                    for item in items {
+                        check_element(item)?;
+                    }
+                }
+                return Ok(());
+            }
+            HirExprKind::ArrayRepeat { value, .. } => return check_element(value),
+            _ if want.leaf == TypeId::U8 => return Ok(()),
+            _ => {}
         }
         let value_ty = self.option_payload(value.ty).unwrap_or(value.ty);
         if self.array_shape(value_ty) != (want.depth, TypeId::U8) {
@@ -1860,8 +1877,8 @@ impl Lowerer {
             }
         }
         // A bare name that is the implicit return value of a function whose
-        // declared return is a narrowable payload type (struct, or a non-Option
-        // enum — the same kinds `narrow_optional_local` narrows to) is a slot
+        // declared return is a narrowable payload type (struct, tuple, or a
+        // non-Option enum — the same kinds `narrow_optional_local` narrows to) is a slot
         // write, not an Option use: a presence guard still narrows it and the
         // tail returns the payload. Any other return type (scalars included)
         // keeps the Option view, so `validate_declared_return_type` still
@@ -1870,7 +1887,7 @@ impl Lowerer {
         if declared_return_type.is_some_and(|ty| {
             !self.is_optional_source_type(ty)
                 && match self.module.types.get(ty) {
-                    Some(HirType::Struct { .. }) => true,
+                    Some(HirType::Struct { .. } | HirType::Tuple(_)) => true,
                     Some(HirType::Enum { name, .. }) => name != "Option",
                     _ => false,
                 }
@@ -1923,15 +1940,15 @@ impl Lowerer {
             // only for a free, non-flatten-owned function, which is what
             // `declared_function_value_types` keys. A same-named method must
             // not replace a free function's result.
-            let result = Self::unannotated_body_result(&body);
+            let result = self.unannotated_body_result(&body, &ctx);
             let emitted = match owner_type {
                 Some(_) => func_name.clone(),
                 None => self.flatten_emitted_symbol(fn_flatten_owner.as_deref(), &f.name),
             };
-            self.unannotated_fn_results.insert(emitted, result);
-            if owner_type.is_none() && fn_flatten_owner.is_none() {
-                self.unannotated_fn_results.insert(f.name.clone(), result);
+            if owner_type.is_none() && fn_flatten_owner.is_none() && emitted != f.name {
+                self.unannotated_fn_results.insert(f.name.clone(), result.clone());
             }
+            self.unannotated_fn_results.insert(emitted, result);
         }
 
         // Implicit-return counterpart of the `Node::Return` bool coercion in

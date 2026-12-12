@@ -136,3 +136,82 @@ export). Also, `get_or_generate_smf` with a caller-supplied `output` outside
 `build/smf` writes its row beside that SMF, where the interpret cache never
 looks. Close when one traced product path writes a row that admits.
 Tracked as todo 1213 (`doc/08_tracking/todo/todo_db.sdn`).
+
+## 2026-12-12 re-check of the seed blocker (todo 1213)
+
+Re-ran a real watcher-path compile on `origin/release/1.0.0` `20f157458ec`
+with `bin/local/simple` (55214880 bytes, mtime 2026-12-07 14:41, sha256
+prefix `c51f041049ac5486`, Rust seed `v1.0.0-rc.1`), `MemoryMax=8G`: a
+throwaway spec under `build/test_tmp/` (not committed) called
+`smf_generate_and_record_v1` with the fields of
+`watcher_request_for_config(src, WatcherRequestKind.Smf, watcher_config_default())`
+on a two-line `main`, then `smf_cached_admit_path`.
+
+- `E1002 _mutex_handle_or_abort` was not observed, but the run stops
+  elsewhere first, so fixed vs masked is undetermined on this seed:
+  `semantic: src/lib/nogc_sync_mut/io/read_only_file_view.spl:299:20: unknown extern function: rt_file_view_map_ro_open_v1`
+  (seed source first registers it in `6e62330f4a3`, 2026-12-08; this seed
+  binary is from 2026-12-07). Admission was never reached.
+- So todo 1213 stays blocked: first on a seed rebuilt from `6e62330f4a3` or
+  later, then on re-checking E1002 with it.
+  Even then, the exit (a shipped command that writes the row) still needs a
+  product call site; none exists today.
+
+## 2026-12-12 re-check with a private seed (todo 1213, second pass)
+
+Private seed built from `origin/release/1.0.0` `b0a3b716eff` (clang-23 + lld,
+`cargo build --release --bin simple`, not deployed):
+`/home/yoon/cargo-target-sub4-1213/release/simple`, 61299048 bytes, sha256
+`57db14a5380b21c69f2e7436ab942e4b16bb70ea822f5486f91d18b82c733f53`.
+Throwaway probes under `build/test_tmp/` (not committed), `MemoryMax=8G`.
+
+- **E1002 `_mutex_handle_or_abort` does not reproduce.** The real watcher-path
+  compile (`smf_generate_and_record_v1`, `watcher_config_default()` request,
+  two-line `main`) ran parse -> HIR -> MIR -> `smf_package` and wrote the SMF.
+- **Next gate: the packager stamped no compile-options record.** The SMF had
+  no `.simple_meta` kind-2 record, so `validate_smf` refused it ("SMF missing
+  compile options hash (pre-validation era)") and no row was written. Not a
+  regression: `44f67fbb610` moved the hash to `.simple_meta` and noted that
+  no production writer ever populated it. Every consumer (`validate_smf`,
+  `99.loader/loader/smf_cache.spl` `validated_smf_load`,
+  `70.backend/linker/object_provider.spl` backend preference) already refused
+  an absent record.
+- Every other admission input was already right on the real image: source
+  hash equal, 1 dependency, kind-3 unit identity present; with a row written
+  directly, `smf_cached_admit_path` admitted it. Validator hash
+  (`smf_expected_compile_options_hash`) and `compute_options_hash` were equal
+  for this request.
+- **Fixed:** `smf_compile_options_identity_hash_v1` (`cache/compile_options_hash.spl`)
+  is now the one formula for the validator (`smf_expected_compile_options_hash`)
+  and the packager (`driver_aot_smf_output.spl`, all three SMF modes). Spec
+  `test/01_unit/compiler/80.driver/smf_generate_and_record_real_compile_spec.spl`:
+  red before (record `[]`, generate Err), 2/2 green after on the private seed.
+  It fails on the deployed `bin/local/simple` (2026-12-07) at
+  `rt_file_view_map_ro_open_v1` until a seed from `6e62330f4a3` or later is
+  deployed.
+- **Execution of an admitted real SMF is not proven.** Under the seed
+  `try_load_smf_cached` returns `CodegenError(no JIT backend lane is linked in
+  this build (K1 policy 'unselected'))`, and the fail-safe falls back to
+  interpreting the source. A run with `SIMPLE_KERNEL_K1_POLICY=llvm-cranelift`
+  still reported policy `unselected`, so the variable never reached SmfExec:
+  JIT-lane execution is untested, not refuted. Until it runs, wiring a writer
+  gives admit -> failed SmfExec -> interpret on every later run.
+- Writer and validator hashes also match for a non-default request (opt 2,
+  release false, debug_info false; probe, private seed).
+
+**Still open: the shipped caller.** No shipped command calls the writer yet.
+The options, each a design choice, not taken here:
+
+1. **Interpret miss -> synchronous generate + record** in
+   `interpret_file`. Cost: a full AOT compile on every miss (about 2.9 s of
+   build phases for a two-line file on the seed), and `simple run` would write
+   into `build/smf` of the current directory. `driver_api_interpret.spl` is
+   Tier 1 and must not import Tier 2+, and `watcher_client` pulls in the
+   compile driver, so this needs a `use lazy` import. A generate failure must
+   never fail the run.
+2. **The same behind an opt-in flag or env var** (for example
+   `SIMPLE_SMF_CACHE_WRITE=1`), so the default `simple run` keeps its
+   behaviour.
+3. **Start the watcher daemon** (`watcher_daemon_start`, no caller today)
+   from a command such as `simple watch`. This also needs a liveness and
+   lifecycle owner.

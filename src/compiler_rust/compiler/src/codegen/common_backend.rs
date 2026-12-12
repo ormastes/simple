@@ -929,6 +929,8 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             // and read by the indirect-call door, both straight from codegen.
             | "rt_closure_set_boundary_facts"
             | "rt_closure_boundary_facts"
+            | "rt_closure_new_text_borrow"
+            | "rt_closure_borrows_text"
             // Todo 1124: a closure created and only called in one block is
             // freed at the block's end (when its creation was unscoped),
             // straight from codegen.

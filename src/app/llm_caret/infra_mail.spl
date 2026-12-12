@@ -46,6 +46,7 @@ use app.llm_caret.infra_mail_starttls.{
 use std.nogc_sync_mut.imap.{
     ImapTag, imap_tag_to_text,
     imap_build_login, imap_build_select, imap_build_fetch, imap_build_uid_fetch, imap_build_logout,
+    imap_mailbox_utf7,
     imap_response_complete, imap_parse_fetch_response, imap_status_is_ok,
     imap_fetch_uid, imap_fetch_item_prefixed, imap_parse_header_fields, imap_header_value
 }
@@ -67,6 +68,7 @@ use std.nogc_sync_mut.io.tcp.{
 }
 use std.nogc_sync_mut.io.tls_sffi.{TlsClientConnection, tls_connect, tls_upgrade_tcp, tls_write, tls_read_timeout, tls_close}
 use std.io_runtime.{time_now_monotonic_ms}
+use std.common.encoding.utf8.{text_truncate_bytes}
 
 val MAIL_NOT_CONFIGURED = "mail not configured: set [mail] in llm_caret.sdn"
 val MAIL_CONNECT_TIMEOUT_MS = 15000
@@ -329,7 +331,8 @@ fn _imap_login(link: MailLink, tag: ImapTag) -> text:
     ""
 
 fn _imap_select(link: MailLink, tag: ImapTag, mailbox: text) -> (text, i64):
-    val (reply, t) = _imap_command(link, imap_build_select(tag, mailbox))
+    # The model names a folder in Unicode; IMAP4rev1 wants modified UTF-7.
+    val (reply, t) = _imap_command(link, imap_build_select(tag, imap_mailbox_utf7(mailbox)))
     if reply.error != "":
         return (reply.error, 0)
     if not _imap_ok(reply, t):
@@ -421,6 +424,27 @@ pub fn mail_render_message(raw: text) -> text:
         out = out + "\n" + MAIL_BODY_LINE_PREFIX + line
     out
 
+# The one reader-written line that may follow the letter's text: it closes a
+# mail_render_message result cut by mail_truncate_rendered. It does not start
+# with MAIL_BODY_LINE_PREFIX, so no letter line can be it.
+val MAIL_BODY_TRUNCATED = "--- message cut by the reader at "
+
+# `rendered` (a mail_render_message result) in at most `max_bytes` bytes plus
+# one closing line. The cut backs off to a whole line (and so to a whole UTF-8
+# character), so no half "| " line remains, and the closing
+# "--- message cut by the reader at <n> bytes ---" line is reader-written, not
+# a "| " line: everything below MAIL_BODY_SEPARATOR is still either the
+# sender's ("| ...") or this one marker.
+@allow(primitive_api) # reason: max_bytes is a UTF-8 byte budget matched against text.byte_len()
+pub fn mail_truncate_rendered(rendered: text, max_bytes: i64) -> text:
+    if rendered.byte_len() <= max_bytes:
+        return rendered
+    var kept = text_truncate_bytes(rendered, max_bytes)
+    val nl = kept.last_index_of("\n")
+    if nl >= 0:
+        kept = kept.substring(0, nl)
+    kept + "\n" + MAIL_BODY_TRUNCATED + max_bytes.to_text() + " bytes ---"
+
 # Extracts and renders the BODY[] literal of a UID FETCH reply.
 fn _format_message(raw: text, tag: text, uid: text) -> (bool, text):
     val parsed = imap_parse_fetch_response(raw, tag)
@@ -430,10 +454,7 @@ fn _format_message(raw: text, tag: text, uid: text) -> (bool, text):
         return (false, "imap uid fetch failed: " + parsed.tag_message)
     if parsed.messages.len() == 0:
         return (false, "mail_read: no message with uid " + uid)
-    var body = mail_render_message(imap_fetch_item_prefixed(parsed.messages[0], "BODY["))
-    if body.length() > MAIL_MAX_BODY:
-        body = body.substring(0, MAIL_MAX_BODY) + "\n... [truncated at " + MAIL_MAX_BODY.to_text() + " bytes]"
-    (true, body)
+    (true, mail_truncate_rendered(mail_render_message(imap_fetch_item_prefixed(parsed.messages[0], "BODY[")), MAIL_MAX_BODY))
 
 # 143: drives ImapLoginState over the live link (greeting already read).
 # Returns the link to keep using (TLS after the upgrade) and "" or the error.

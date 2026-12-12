@@ -516,7 +516,17 @@ static int valid_relative(const char *p) {
     }
 }
 static int lower_hex_n(const char *p,size_t n){if(strlen(p)!=n)return 0;for(size_t i=0;i<n;i++)if(!((p[i]>='0'&&p[i]<='9')||(p[i]>='a'&&p[i]<='f')))return 0;return 1;}
-static int cas_kind_name(const char*p){return !strcmp(p,"source_blob")||!strcmp(p,"compile_snapshot")||!strcmp(p,"public_summary")||!strcmp(p,"file_ast")||!strcmp(p,"semantic_read_set");}
+/* CAS kind directories the host authority may open.  Must equal the known kind
+ * set of the Simple verified CAS registry (verified_cas_verifier_registry_canonical_v1,
+ * src/compiler/80.driver/cache/cas/verified_cas_kind_registry_v1.spl) and the Rust
+ * twin CACHE_CAS_KINDS_V1 (src/compiler_rust/runtime/src/cache_host_authority_v1.rs);
+ * the Rust test cas_kind_table_matches_simple_registry_and_c_twin pins all three. */
+static const char *const CACHE_CAS_KINDS[] = {
+    "source_blob", "compile_snapshot", "public_summary", "file_ast", "semantic_read_set",
+    "frozen_immutable", "generation_manifest", "worker_result", "forward_manifest",
+    "diagnostic_manifest", "reverse_reference_shard", "portable_hir_object", "target_artifact",
+};
+static int cas_kind_name(const char*p){for(size_t i=0;i<sizeof CACHE_CAS_KINDS/sizeof CACHE_CAS_KINDS[0];i++)if(!strcmp(p,CACHE_CAS_KINDS[i]))return 1;return 0;}
 static int open_dir_child(int fd,const char*name,int create){if(create&&mkdirat(fd,name,0700)&&errno!=EEXIST)return-1;return openat(fd,name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);}
 static int open_beneath(int root, const char *path, int flags, mode_t mode) {
     if (!valid_relative(path)) return -1;
@@ -552,8 +562,12 @@ int64_t rt_cache_host_open_cas_shard_v1(int64_t h,const uint8_t*p,int64_t n,int6
     return fd<0?-1:add_cap(level==1?CAP_CAS_SHARD1:CAP_CAS_SHARD2,fd,-1,NULL);}
 int64_t rt_cache_host_open_cas_leaf_v1(int64_t h,const uint8_t*p,int64_t n){char name[32769];if(!copy_name(p,n,name)||!lower_hex_n(name,60))return-1;
     struct cache_cap*c=lock_cap(h);if(!c)return-1;
-    int fd=c->kind!=CAP_CAS_SHARD2?-1:openat(c->fd,name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);unlock_cap(c);
-    return fd<0?-1:add_cap(CAP_READ,fd,-1,NULL);}
+    /* A CAS leaf read capability also owns a duplicate of its shard directory and
+     * its leaf name (temp_name), so quarantine can remove exactly this object. */
+    int fd=c->kind!=CAP_CAS_SHARD2?-1:openat(c->fd,name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    int parent=fd<0?-1:fcntl(c->fd,F_DUPFD_CLOEXEC,3);unlock_cap(c);
+    if(fd>=0&&parent<0){close(fd);return -1;}
+    return fd<0?-1:add_cap(CAP_READ,fd,parent,name);}
 /* Reader admission is fail-closed in the native-C provider until its opaque
  * generation registry has parity with the Rust runtime. */
 int64_t rt_cache_host_begin_reader_pin_v1(int64_t r,int64_t e,int64_t g,const uint8_t*m,int64_t ml,const uint8_t*p,int64_t pl,const uint8_t*b,int64_t bl,const uint8_t*ns,int64_t nl,int64_t now,int64_t ttl){(void)r;(void)e;(void)g;(void)m;(void)ml;(void)p;(void)pl;(void)b;(void)bl;(void)ns;(void)nl;(void)now;(void)ttl;return-1;}
@@ -634,22 +648,36 @@ int64_t rt_cache_host_publish_retained_noreplace_v2(int64_t h,const uint8_t *p,i
  done:
     unlock_cap(c); return result;
 }
+/* Descriptor-bound quarantine of a CAS leaf capability (POSIX; parity with the
+ * Rust twin in cache_host_authority_v1.rs).  Every step is *at() relative to held
+ * descriptors and never follows a symlink:
+ *   1. the CAS name must still name the held inode (dev/ino);
+ *   2. no-replace linkat of that name into the quarantine directory;
+ *   3. the quarantine name must name the held inode, then fsync it;
+ *   4. the CAS name is re-checked and unlinked, then the shard dir is fsynced.
+ * 1 = quarantined and removed; 0 = quarantine name already existed and the corrupt
+ * CAS name was still removed; -1 = any failure, including a failed removal.  A CAS
+ * name that no longer names the held inode is never unlinked. */
+static int names_held(int dir,const char*name,const struct stat*held){struct stat s;
+    return !fstatat(dir,name,&s,AT_SYMLINK_NOFOLLOW)&&(s.st_mode&S_IFMT)==S_IFREG&&s.st_dev==held->st_dev&&s.st_ino==held->st_ino;}
 int64_t rt_cache_host_quarantine_v1(int64_t r,int64_t o,const uint8_t*p,int64_t n){
-#ifndef __linux__
-(void)r;(void)o;(void)p;(void)n;return-1;
-#else
     char dest[32769];if(!copy_name(p,n,dest)||!valid_relative(dest)||strchr(dest,'/'))return-1;
     struct cache_cap*root=find_cap_ref(r),*obj=find_cap_ref(o);int64_t result=-1;
     if(!root||!obj){if(root)put_cap(root);if(obj)put_cap(obj);return-1;}
     /* Two cap locks: take them in address order so concurrent callers cannot deadlock. */
     struct cache_cap*first=root<obj?root:obj,*second=root<obj?obj:root;
     pthread_mutex_lock(&first->lock);if(second!=first)pthread_mutex_lock(&second->lock);
-    if(!root->closed&&!obj->closed&&(root->kind==CAP_ROOT||root->kind==CAP_DIR)&&obj->kind==CAP_READ){
-        int rc=linkat(obj->fd,"",root->fd,dest,AT_EMPTY_PATH);int e=errno;if(!rc)fsync(root->fd);
-        result=rc?(e==EEXIST?0:-1):1;}
+    struct stat held;
+    if(!root->closed&&!obj->closed&&(root->kind==CAP_ROOT||root->kind==CAP_DIR)&&obj->kind==CAP_READ&&
+            obj->parent_fd>=0&&obj->temp_name[0]&&!fstat(obj->fd,&held)&&(held.st_mode&S_IFMT)==S_IFREG&&
+            names_held(obj->parent_fd,obj->temp_name,&held)){
+        int linked=!linkat(obj->parent_fd,obj->temp_name,root->fd,dest,0);
+        int ok=linked||errno==EEXIST;
+        if(ok&&linked)ok=names_held(root->fd,dest,&held)&&!fsync(root->fd);
+        if(ok)ok=names_held(obj->parent_fd,obj->temp_name,&held)&&!unlinkat(obj->parent_fd,obj->temp_name,0)&&!fsync(obj->parent_fd);
+        result=ok?(linked?1:0):-1;}
     if(second!=first)pthread_mutex_unlock(&second->lock);pthread_mutex_unlock(&first->lock);
     put_cap(root);put_cap(obj);return result;
-#endif
 }
 int64_t rt_cache_host_fsync_v1(int64_t h){struct cache_cap*c=lock_cap(h);if(!c)return-1;int rc=fsync(c->fd);unlock_cap(c);return rc?-1:1;}
 int64_t rt_cache_host_close_v1(int64_t h){
@@ -658,7 +686,7 @@ int64_t rt_cache_host_close_v1(int64_t h){
     pthread_mutex_lock(&c->lock);int rc=-1;
     if(!c->closed){
         if(c->kind==CAP_TEMP||c->kind==CAP_TEMP_CAS){unlinkat(c->parent_fd,c->temp_name,0);close(c->parent_fd);}
-        else if(c->kind==CAP_SEALED){close(c->parent_fd);}
+        else if(c->kind==CAP_SEALED||(c->kind==CAP_READ&&c->parent_fd>=0)){close(c->parent_fd);}
         rc=close(c->fd);c->closed=1;}
     pthread_mutex_unlock(&c->lock);put_cap(c); /* list reference */ put_cap(c); /* ours */ return rc;}
 #endif

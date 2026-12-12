@@ -176,3 +176,22 @@ low-risk mitigation (`mock: mut SbiMockSmp` explicit-capability signatures in
 `hal_smp.spl`) remains available to whoever picks up the backend fix; the
 `me`-keyword/class-vs-struct semantics documentation gap also stands. No
 source change.
+
+## Owner decision (2026-12-12) — RESOLVED, migration in progress
+
+The rule follows `doc/04_architecture/language/memory_model_implementation.md`.
+
+- **Bare parameters** (`x: T`) are read-only for every type.
+- **`mut` parameters** are in/out: the caller sees the write.
+- **Spelling:** the migration uses `mut name: T`. `name: mut T` retypes the parameter as a borrow pointer, which breaks function-value use under JIT (E1003).
+
+**Staging:**
+
+1. Shipped in #16394:
+   - an advisory ratchet gate, `scripts/check/check-plain-param-mutation-ratchet.shs`, with a frozen baseline;
+   - a W1006 warning in the pure-Simple `check` path;
+   - `interp_value_semantics_b35_spec` fixed to the decided semantics.
+2. Value-preserving batch migration, tracked by TODO 1217. Landed so far: os-1 #16389, app-1 #16386, test-1 #16395.
+   - Struct parameters that write and return nothing get `mut`. This is a deliberate behaviour change that fixes latent bugs, with one spec per function.
+   - Functional-update helpers rebind to a local.
+3. When the baseline reaches 0, W1006 becomes an error. The Rust seed check is then widened and the seed rebuilt.

@@ -954,6 +954,8 @@ void     rt_trap_negative_exponent(void);
 double   rt_typed_f64_at(SplArray* array, int64_t idx);
 int8_t   rt_typed_f64_set(SplArray* array, int64_t idx, double value);
 int8_t   rt_typed_f64_push(SplArray* array, double value);
+int8_t   rt_float_array_extend(SplArray* dst, SplArray* src, int64_t bits, int64_t word_hint);
+double   rt_float_array_numeric_input(int64_t value, int64_t bits);
 void     rt_typed_f64_store_type_trap(void);
 int64_t  rt_typed_words_u64_raw_data_at(int64_t data_ptr, int64_t idx);
 int8_t   rt_typed_words_u64_store_known_data_at(
@@ -1060,6 +1062,8 @@ int64_t  rt_closure_set_boundary_facts(int64_t closure, int64_t facts);
 int64_t  rt_closure_release_fresh(int64_t closure);
 int64_t  rt_closure_unscoped(int64_t closure);
 int64_t  rt_closure_boundary_facts(int64_t closure);
+int64_t  rt_closure_new_text_borrow(int64_t func_ptr, int64_t capture_count, int64_t word);
+int64_t  rt_closure_borrows_text(int64_t closure, int64_t requested);
 int64_t  rt_closure_retain(int64_t closure);
 int64_t  rt_closure_release(int64_t closure);
 int8_t   rt_enum_check_discriminant(int64_t value, int64_t expected);

@@ -832,3 +832,33 @@ the rerun set. Status: fix-implemented-verification-pending.
   - Native binary `tmp/sfnt_glyf_bungee_native_probe` (`c55062c968dfdae959bb00fa555cad19cfd29058e5af3491d2f68a9b6e195add`, `0.55s`, `12353536` B maxrss): **`sfnt_glyf_bungee_native_status=pass width=62 height=72 pixels=4464`** (`EXIT=0`).
 - **Native `font_empty_batch_fail_closed_spec.spl` check:** native-build failed in Dec 7 MIR lowering with pre-existing `unresolved method call: to_equal` / `to_be` runtime-fallback on `describe` lambda assertions (`2/2` empty-batch examples passed in interpreter before `rt_simd_engine2d_neon_hits` unbound).
 - **Recommended DB Status:** keep `open` / `wait-verify` until live MoltenVK Vulkan-2D vector-font batch execution is separately exercised.
+
+## 2026-12-12 MoltenVK native-device run (seed-interpreted) — still wait-verify
+
+Same approach as PR #16338. Host: macOS arm64, Apple M4. Device: **MoltenVK 1.4.1
+(Vulkan-on-Metal), not a native Vulkan driver**, via
+`VK_ICD_FILENAMES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json`. Runner:
+vulkan-featured Rust seed `build/cargo-browser-bugs/release/simple`
+(sha256 `ef063a4cbe14250d43488eb7121efdec6c5d00a96c473f27585e7ab8547d4835`, 154 `rt_vulkan*` exports) at tree `e6b52a66ac70dd3e9d2c1a3e05656470f287b18a`
+(origin/release/1.0.0). The Simple code is **interpreted by the seed**; only the
+Vulkan/MoltenVK calls are native.
+
+| spec | rc | result |
+|---|---|---|
+| `test/01_unit/lib/gpu/engine2d/vulkan_font_empty_batch_native_probe_spec.spl` (new) | 0 | 4/4 |
+| `test/01_unit/lib/gpu/engine2d/font_empty_batch_fail_closed_spec.spl` | 0 | 5/5 (cpu backend — prevention only) |
+| `test/01_unit/os/compositor/host_compositor_empty_batch_guard_spec.spl` | 0 | 5/5 (software backend — prevention only) |
+
+Probe evidence (backend=vulkan, no fault):
+- empty batch -> `false`, skip `empty-quads`, attempts `[nothing-to-draw:empty-quads]`, 0 backend dispatches; zero-area batch -> `zero-area-quads`; `draw_text("")` -> 0 dispatches; framebuffer unchanged (`device_readback`, 192 px, handle 1).
+- drawable 1-quad batch -> target `vulkan`, attempts `[vulkan:queued-packed-font-batch]`, `device_readback` 192 px, p0 changed 0xff000000 -> 0xffffffff.
+- real vector-font text "A" at 24 pt / 300 DPI after an empty draw -> drew=true, target `vulkan`, `device_readback` 19200 px, lit pixels 0 -> 450.
+- `Engine2dCompositorBackend` on vulkan: empty-title taskbar + `draw_text("")` no fault; subsequent "A" changes the frame.
+
+Not covered (remaining criterion, unchanged in kind): acceptance item 8 — a
+compiled native binary from an admitted self-hosted macOS compiler running the
+trusted harness + live capture. The original fault was in a compiled binary; this
+run proves the guards and the MoltenVK device path under the seed interpreter only.
+The deployed `bin/release/aarch64-apple-darwin-macho/simple` has 0 `rt_vulkan*`
+exports (falls back to cpu) and hits unbound externs `rt_array_free` /
+`rt_simd_engine2d_neon_hits` under `run`; `test` there truncates child capture.

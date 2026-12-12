@@ -19,6 +19,7 @@ use std.string_builder.{StringBuilder}
 use compiler.common.build_mode_resolver.{BuildModeCapabilityV1}
 use compiler.backend.linker.obj_taker (SymbolType)
 use compiler.backend.linker.link.{LinkConfig}
+use compiler.backend.runtime_compiler.{find_c_compiler}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_session_heap_live_v1}
 
 extern fn rt_getpid() -> i64
@@ -321,7 +322,7 @@ struct MoldCrtFiles:
     found: bool
 
 fn mold_find_crt_files(pie: bool, verbose: bool) -> MoldCrtFiles:
-    # Use cc -print-file-name=X to locate CRT files
+    # Use the clang driver's -print-file-name=X to locate CRT files
     var crt1_name = "crt1.o"
     var crtbegin_name = "crtbegin.o"
     var crtend_name = "crtend.o"
@@ -367,12 +368,14 @@ fn mold_find_crt_files(pie: bool, verbose: bool) -> MoldCrtFiles:
 var _MOLD_CC_FILE_CACHE: Dict<text, text> = {}
 
 fn mold_cc_print_file(name: text) -> text:
-    val cache_key = "{name}|{env_get(\"PATH\") ?? \"\"}"
+    val found_cc = find_c_compiler()
+    val clang_cc = if found_cc == "": "clang" else: found_cc
+    val cache_key = "{name}|{clang_cc}|{env_get(\"PATH\") ?? \"\"}"
     if _MOLD_CC_FILE_CACHE.contains_key(cache_key):
         val cached = _MOLD_CC_FILE_CACHE[cache_key]
         if cached == name or file_exists(cached):
             return cached
-    val result = shell_output("cc -print-file-name={name} 2>/dev/null")
+    val result = shell_output("{clang_cc} -print-file-name={name} 2>/dev/null")
     val trimmed = result.trim()
     val out = if trimmed.len() > 0: trimmed else: name
     _MOLD_CC_FILE_CACHE[cache_key] = out

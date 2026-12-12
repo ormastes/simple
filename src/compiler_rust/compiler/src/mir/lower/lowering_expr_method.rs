@@ -1,6 +1,6 @@
 //! Method call expression lowering (static and dynamic dispatch).
 
-use super::lowering_core::{MirLowerResult, MirLowerer};
+use super::lowering_core::{MirLowerError, MirLowerResult, MirLowerer};
 use super::lowering_di::builtin_type_name;
 use crate::hir::{BinOp, DispatchMode, HirExpr, HirExprKind, HirType, TypeId};
 use crate::mir::blocks::Terminator;
@@ -1151,6 +1151,26 @@ impl<'a> MirLowerer<'a> {
                 });
                 dest
             });
+        }
+
+        // A typed array's set(index, value) uses the same raw-double write as
+        // indexed assignment. Boxing here would allocate a float that a packed
+        // destination immediately unboxes.
+        if let ("set", [index, item]) = (method, args) {
+            if self.is_f64_lane_array(receiver.ty) && index.ty == TypeId::I64 && item.ty == TypeId::F64 {
+                let array = self.lower_expr(receiver)?;
+                let index = self.lower_expr(index)?;
+                let value = self.lower_expr(item)?;
+                return self.with_func(|func, current| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current).unwrap().instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: crate::mir::CallTarget::from_name("rt_typed_f64_set"),
+                        args: vec![array, index, value],
+                    });
+                    dest
+                });
+            }
         }
 
         // `d.insert(k, v)` / `d.set(k, v)` on a Dict<K, V> are routed by
@@ -3065,6 +3085,44 @@ impl<'a> MirLowerer<'a> {
             && args.len() == 1
             && self.receiver_is_array(receiver, receiver_local_ty)
         {
+            if method == "extend" {
+                let types = self.type_registry;
+                let element = |ty| match types.and_then(|registry| registry.get(ty)) {
+                    Some(HirType::Array { element, .. }) => Some(*element),
+                    _ => None,
+                };
+                let dst_element = element(receiver.ty).or_else(|| receiver_local_ty.and_then(element));
+                if matches!(dst_element, Some(TypeId::F32 | TypeId::F64)) {
+                    let bits = if dst_element == Some(TypeId::F32) { 32 } else { 64 };
+                    let source_element = element(args[0].ty)
+                        .or_else(|| self.recover_receiver_type(&args[0]).and_then(element));
+                    if !self.signed_word_lane && dst_element != source_element {
+                        return Err(MirLowerError::Unsupported(
+                            "floating array extend requires checked element conversion unavailable on this target".into(),
+                        ));
+                    }
+                    if self.signed_word_lane {
+                        let word_hint = match source_element {
+                            Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64) => -1,
+                            Some(TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64) => 1,
+                            _ => 0,
+                        };
+                        return self.with_func(|func, current_block| {
+                            let width = func.new_vreg();
+                            let hint = func.new_vreg();
+                            let block = func.block_mut(current_block).unwrap();
+                            block.instructions.push(MirInst::ConstInt { dest: width, value: bits });
+                            block.instructions.push(MirInst::ConstInt { dest: hint, value: word_hint });
+                            block.instructions.push(MirInst::Call {
+                                dest: None,
+                                target: crate::mir::effects::CallTarget::from_name("rt_float_array_extend"),
+                                args: vec![receiver_reg, arg_regs[0], width, hint],
+                            });
+                            receiver_reg
+                        });
+                    }
+                }
+            }
             return self.with_func(|func, current_block| {
                 let count = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();

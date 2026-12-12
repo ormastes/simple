@@ -340,6 +340,10 @@ pub struct Lowerer {
     /// by its own module's declaration, not the last one registered. See
     /// `doc/08_tracking/bug/seed_jit_extern_return_type_last_wins_2026-11-27.md`.
     pub(super) flatten_extern_owner_returns: HashMap<String, Vec<(Option<String>, TypeId)>>,
+    /// Link symbols reserved by explicit runtime declarations. A same-named
+    /// Simple function gets an owner-qualified implementation symbol, so an
+    /// explicit call of the C target cannot bind the Simple definition.
+    runtime_link_symbols: HashSet<String>,
     /// Extern name -> (declaring owner, link symbol) for every `extern`
     /// declaration of that name; the symbol is the name itself unless a
     /// body-less `@extern("runtime", "rt_x")` aliases it. Calls resolve an
@@ -417,15 +421,15 @@ pub struct Lowerer {
     /// does not intern, so a TypeId names the function it was registered for,
     /// also through a local bound to it (`val f = label`).
     pub(super) unannotated_fn_value_owner: HashMap<TypeId, String>,
-    /// The result a lowered function with no annotated result produces
-    /// (`unannotated_body_result`: the type, the range of a literal-only
-    /// result, and the range of every integer literal on any return path);
-    /// its `return_type` is only ANY or VOID.
-    pub(super) unannotated_fn_results: HashMap<String, (TypeId, Option<LiteralRange>, Option<(i64, i64)>, bool)>,
-    /// fn-value argument result checks against a function with no annotated
-    /// result whose body was not lowered yet: (symbol, slot result, message
-    /// prefix), judged once every body is lowered
-    /// (`judge_pending_fn_result_checks`).
+    /// Fresh array literal type IDs whose first element does not establish
+    /// the type of every member. Aliases carry the same type ID.
+    pub(super) unproven_array_literals: HashSet<TypeId>,
+    /// Each lambda gets a fresh function TypeId. Record unreliable scalar
+    /// results here, never against the shared primitive TypeIds.
+    pub(super) unproven_lambda_results: HashSet<TypeId>,
+    /// Every return path of each named function with an inferred result.
+    /// A missing value or unresolved path prevents a concrete result proof.
+    pub(super) unannotated_fn_results: HashMap<String, Option<Vec<(TypeId, Option<LiteralRange>)>>>,
     pub(super) pending_fn_result_checks: Vec<(String, TypeId, String)>,
     /// Generic free functions `fn f<T>(.., x: T, ..) -> T`: name -> parameter
     /// index/name and generic parameter index of the returned type param.
@@ -640,6 +644,7 @@ impl Lowerer {
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
             flatten_extern_owner_returns: HashMap::new(),
+            runtime_link_symbols: HashSet::new(),
             flatten_extern_owner_links: HashMap::new(),
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
@@ -685,6 +690,8 @@ impl Lowerer {
             overloaded_function_names: HashSet::new(),
             global_fn_value_type_memo: HashMap::new(),
             unannotated_fn_value_owner: HashMap::new(),
+            unproven_array_literals: HashSet::new(),
+            unproven_lambda_results: HashSet::new(),
             unannotated_fn_results: HashMap::new(),
             pending_fn_result_checks: Vec::new(),
             generic_identity_param: HashMap::new(),
@@ -771,6 +778,7 @@ impl Lowerer {
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
             flatten_extern_owner_returns: HashMap::new(),
+            runtime_link_symbols: HashSet::new(),
             flatten_extern_owner_links: HashMap::new(),
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
@@ -816,6 +824,8 @@ impl Lowerer {
             overloaded_function_names: HashSet::new(),
             global_fn_value_type_memo: HashMap::new(),
             unannotated_fn_value_owner: HashMap::new(),
+            unproven_array_literals: HashSet::new(),
+            unproven_lambda_results: HashSet::new(),
             unannotated_fn_results: HashMap::new(),
             pending_fn_result_checks: Vec::new(),
             generic_identity_param: HashMap::new(),
@@ -925,6 +935,7 @@ impl Lowerer {
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
             flatten_extern_owner_returns: HashMap::new(),
+            runtime_link_symbols: HashSet::new(),
             flatten_extern_owner_links: HashMap::new(),
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
@@ -970,6 +981,8 @@ impl Lowerer {
             overloaded_function_names: HashSet::new(),
             global_fn_value_type_memo: HashMap::new(),
             unannotated_fn_value_owner: HashMap::new(),
+            unproven_array_literals: HashSet::new(),
+            unproven_lambda_results: HashSet::new(),
             unannotated_fn_results: HashMap::new(),
             pending_fn_result_checks: Vec::new(),
             generic_identity_param: HashMap::new(),
@@ -1408,6 +1421,7 @@ impl Lowerer {
         // `doc/08_tracking/bug/flattened_lane_does_not_mangle_duplicate_function_names_2026-08-10.md`.
         self.flatten_fn_owners.clear();
         self.flatten_extern_owner_returns.clear();
+        self.runtime_link_symbols.clear();
         self.flatten_extern_owner_links.clear();
         self.flatten_owner_import_bindings.clear();
         self.flatten_owner_glob_sources.clear();
@@ -1424,6 +1438,11 @@ impl Lowerer {
         for item in &ast_module.items {
             match item {
                 simple_parser::Node::Function(f) => {
+                    if !f.body.statements.is_empty() {
+                        if let Some(target) = super::module_lowering::ast_extern_runtime_target(f) {
+                            self.runtime_link_symbols.insert(target);
+                        }
+                    }
                     *definition_counts.entry(f.name.as_str()).or_insert(0) += 1;
                     declared_names.insert(f.name.as_str());
                     let owner = Self::flatten_owner_of(f.attributes.iter().map(|a| a.name.as_str()));
@@ -1771,14 +1790,19 @@ impl Lowerer {
 
     /// Symbol the free function `name` defined by `owner` is lowered under.
     ///
-    /// Unchanged (bare) unless several modules of the flattened unit define
-    /// `name`. Then every owner-tagged definition gets its owner-mangled symbol
-    /// (the scheme already shared by flattening and alias resolution), except
-    /// that one definition keeps the bare name for references nothing can
-    /// attribute to an owner (indirect uses, the entry module's own calls): the
-    /// entry module's definition when it has one, else the last definition --
-    /// exactly the definition bare-name last-write-wins picked before.
+    /// A Simple definition whose name is also an explicit runtime target always
+    /// gets its owner-mangled symbol, leaving the bare name to the C import.
+    /// Otherwise the name stays bare unless several modules define it. Then
+    /// every owner-tagged definition gets its owner-mangled symbol (the scheme
+    /// already shared by flattening and alias resolution), except that one
+    /// definition keeps the bare name for references nothing can attribute to
+    /// an owner (indirect uses, the entry module's own calls): the entry
+    /// module's definition when it has one, else the last definition -- exactly
+    /// the definition bare-name last-write-wins picked before.
     pub(super) fn flatten_emitted_symbol(&self, owner: Option<&str>, name: &str) -> String {
+        if self.runtime_link_symbols.contains(name) {
+            return crate::interpreter::flatten_owner_mangled_name(owner.unwrap_or("<entry>"), name);
+        }
         let Some(owner) = owner else {
             return name.to_string();
         };
@@ -1901,7 +1925,8 @@ impl Lowerer {
         // Untagged (entry-module) callers record their imports under the
         // `<entry>` importer, exactly like `resolve_flatten_owned_global`.
         let importer = current.unwrap_or("<entry>");
-        if self.flatten_is_collision(name) && self.flatten_owner_defines(current, name) {
+        let needs_owner = self.flatten_is_collision(name) || self.runtime_link_symbols.contains(name);
+        if needs_owner && self.flatten_owner_defines(current, name) {
             return FlattenCallable::Resolved(self.flatten_emitted_symbol(current, name));
         }
         if let Some((source_owner, source_name)) = self
@@ -1914,10 +1939,13 @@ impl Lowerer {
         {
             return FlattenCallable::Resolved(self.flatten_emitted_symbol(Some(&source_owner), &source_name));
         }
-        if self.flatten_is_collision(name) {
+        if needs_owner {
             let declarers = self.flatten_glob_declarers(importer, name);
             if let [(owner, source_name)] = declarers.as_slice() {
                 return FlattenCallable::Resolved(self.flatten_emitted_symbol(Some(owner), source_name));
+            }
+            if !self.flatten_is_collision(name) {
+                return FlattenCallable::NotCollision;
             }
             let mut owners: Vec<String> = self.flatten_fn_owners[name]
                 .iter()

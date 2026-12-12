@@ -563,24 +563,29 @@ pub(crate) fn push_method_call_generics_with_method(
 }
 
 pub(crate) struct ExpectedTargetTypeGuard {
-    prev_len: usize,
+    prev_len: Option<usize>,
 }
 
 pub(crate) fn push_expected_target_type(ty: Option<Type>) -> ExpectedTargetTypeGuard {
     let prev_len = EXPECTED_TARGET_TYPE.with(|cell| {
         let mut stack = cell.borrow_mut();
+        // An untyped initializer or array element often sits inside another
+        // untyped expression. Its observable context is already empty.
+        if ty.is_none() && stack.last().and_then(Option::as_ref).is_none() {
+            return None;
+        }
         let len = stack.len();
         stack.push(ty);
-        len
+        Some(len)
     });
     ExpectedTargetTypeGuard { prev_len }
 }
 
 impl Drop for ExpectedTargetTypeGuard {
     fn drop(&mut self) {
-        EXPECTED_TARGET_TYPE.with(|cell| {
-            cell.borrow_mut().truncate(self.prev_len);
-        });
+        if let Some(len) = self.prev_len {
+            EXPECTED_TARGET_TYPE.with(|cell| cell.borrow_mut().truncate(len));
+        }
     }
 }
 

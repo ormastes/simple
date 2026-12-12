@@ -854,12 +854,30 @@ fn float_unscoped_token_is_zero_for_a_scoped_box() {
     assert_eq!(rt_float_unscoped_token(f).to_raw(), f.to_raw());
     assert_eq!(rt_float_unscoped_token(RuntimeValue::from_int(3)).to_raw(), 0);
     assert!(rt_transient_array_scope_begin());
+    assert_eq!(rt_float_unscoped_token(f).to_raw(), f.to_raw(), "an unrelated scope does not own f");
     let scoped = RuntimeValue::from_float(0.5);
     let token = rt_float_unscoped_token(scoped);
     assert!(rt_transient_array_scope_end());
     assert_eq!(token.to_raw(), 0, "a scope-owned box has no token");
     assert_eq!(rt_float_release_fresh(token), 0);
     assert_eq!(rt_float_release_fresh(rt_float_unscoped_token(f)), 1);
+}
+
+#[test]
+fn closure_text_borrow_checks_arity_and_keeps_float_facts_and_captures() {
+    use super::{rt_closure_borrows_text, rt_closure_boundary_facts, rt_closure_free, rt_closure_new_text_borrow, rt_closure_set_boundary_facts};
+    let ordinary = rt_closure_new(std::ptr::null(), 1);
+    let marked = rt_closure_new_text_borrow(std::ptr::null(), 1, 0x1802);
+    assert_eq!(rt_closure_borrows_text(ordinary, 0x1802), 0);
+    assert_eq!(rt_closure_borrows_text(marked, 0x1002), 0);
+    assert_eq!(rt_closure_borrows_text(marked, 0x1801), 0);
+    assert!(rt_closure_set_capture(marked, 0, RuntimeValue::from_int(6)));
+    rt_closure_set_boundary_facts(marked, 0x9803);
+    assert_eq!(rt_closure_boundary_facts(marked), 0x9803);
+    assert_eq!(rt_closure_borrows_text(marked, 0x1802), 1);
+    assert_eq!(rt_closure_get_capture(marked, 0).as_int(), 6);
+    rt_closure_free(marked);
+    rt_closure_free(ordinary);
 }
 
 #[test]

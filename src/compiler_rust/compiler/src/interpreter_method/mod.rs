@@ -525,7 +525,7 @@ fn try_exec_ufcs_method(
     }
     crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
     if let Some(rest) = func.params.get(1..) {
-        crate::interpreter::interpreter_call::reject_bool_literal_args_for_slice(rest, args)
+        crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(rest, args)
             .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
     }
     let mut arg_values = vec![recv_val.clone()]; // Receiver becomes first argument
@@ -1287,6 +1287,33 @@ pub(crate) fn evaluate_method_call(
             }
         }
         Value::Array(arr) => {
+            if matches!((method, args.len()), ("insert" | "set", 2) | ("extend", 1)) {
+                if let Some(element) = crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                    .and_then(|kind| kind.float_element())
+                {
+                    return crate::interpreter::interpreter_helpers::patterns::checked_array_copy_mutation(
+                        arr, method, args, element, env, functions, classes, enums, impl_methods,
+                    );
+                }
+            }
+            if matches!(method, "contains" | "has" | "index_of" | "push" | "append") && args.len() == 1 {
+                use crate::interpreter::numeric_array::{float_integer_eq, static_kind, NumericKind};
+                if let Some(elem) = static_kind(receiver, env, functions, classes).and_then(|kind| kind.float_element()) {
+                    if matches!(method, "push" | "append") {
+                        let value = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
+                        return Ok(collections::array_push_value(arr, elem.checked_element(value)?));
+                    }
+                    if static_kind(&args[0].value, env, functions, classes) == Some(NumericKind::INTEGER) {
+                        let needle = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
+                        let index = arr.iter().position(|item| float_integer_eq(item, &needle) == Some(true));
+                        return Ok(if method == "index_of" {
+                            Value::Int(index.map_or(-1, |i| i as i64))
+                        } else {
+                            Value::Bool(index.is_some())
+                        });
+                    }
+                }
+            }
             if let Some(result) = collections::handle_packed_array_methods(
                 arr,
                 method,
@@ -2372,7 +2399,7 @@ pub(crate) fn evaluate_method_call_with_self_update(
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(class_def) = crate::interpreter::resolve_class_in_scope(classes, module_name.as_str())? {
                 if let Some(func) = select_named_static_overload(class_def.methods.iter(), "new", &evaluated_args) {
-                    crate::interpreter::interpreter_call::reject_bool_literal_args_for_slice(&func.params, args)
+                    crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(&func.params, args)
                         .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
                     let result =
                         exec_function_with_values(&func, &evaluated_args, env, functions, classes, enums, impl_methods)?;

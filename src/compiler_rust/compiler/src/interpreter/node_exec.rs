@@ -116,15 +116,27 @@ fn plain_binding_name(pattern: &simple_parser::ast::Pattern) -> Option<&str> {
 /// any other re-declaration of the name clears the entry. Every Let executor
 /// must call this — there are two (`exec_node` and the block-body path in
 /// `interpreter_call/block_execution.rs`).
-pub(crate) fn record_let_declared_width(let_stmt: &simple_parser::ast::LetStmt, env: &mut Env) {
+pub(crate) fn record_let_declared_width(let_stmt: &simple_parser::ast::LetStmt, env: &mut Env, functions: &HashMap<String, Arc<FunctionDef>>, classes: &HashMap<String, Arc<ClassDef>>) {
+    record_let_binding(let_stmt, env, functions, classes, |env, name, mark| env.set_declared_int_width(name, mark));
+}
+
+/// A block let also declares its name local. Resolve the initializer in the
+/// enclosing scope before installing the new binding, including for shadows.
+pub(crate) fn mark_local_let(let_stmt: &simple_parser::ast::LetStmt, env: &mut Env, functions: &HashMap<String, Arc<FunctionDef>>, classes: &HashMap<String, Arc<ClassDef>>) {
+    record_let_binding(let_stmt, env, functions, classes, |env, name, mark| env.mark_local_with_width(name, mark));
+}
+
+fn record_let_binding(
+    let_stmt: &simple_parser::ast::LetStmt,
+    env: &mut Env,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    store: impl Fn(&mut Env, &str, Option<u8>),
+) {
     let Some(name) = plain_binding_name(&let_stmt.pattern) else {
         // A destructuring Let (`val (q, r) = ..`, `val [q, r] = ..`) rebinds
         // every name it binds without a declared mark of its own: clear them.
-        let mut names: Vec<&str> = Vec::new();
-        visit_pattern_binding_names(&let_stmt.pattern, &mut |n| names.push(n));
-        for n in names {
-            env.set_declared_int_width(n, None);
-        }
+        visit_pattern_binding_names(&let_stmt.pattern, &mut |n| store(env, n, None));
         return;
     };
     let annotation: Option<&Type> = match &let_stmt.ty {
@@ -138,13 +150,24 @@ pub(crate) fn record_let_declared_width(let_stmt: &simple_parser::ast::LetStmt, 
     // `val n = m + 1` with `m: i32`), so later arithmetic on `w`/`n` wraps
     // at the same width the pure-Simple compiler types it with.
     let width = match annotation {
+        Some(_) if !env.track_array_provenance => Env::declared_scalar_mark_of(annotation),
         Some(_) => Env::declared_binding_mark_of(annotation),
         None => match let_stmt.value.as_ref().map(|v| super::expr::static_int_width(v, env)) {
             Some(super::expr::StaticIntWidth::Narrow(w)) => Some(w),
-            _ => None,
+            _ if !env.track_array_provenance => None,
+            _ => let_stmt.value.as_ref().and_then(|v| super::numeric_array::static_kind(v, env, functions, classes)).map(|kind| kind.mark()),
         },
     };
-    env.set_declared_int_width(name, width);
+    // Resolve before publishing the new mark so an alias sees its source.
+    let nominal = if !env.track_array_provenance || width.is_some() { None } else {
+        match annotation {
+            Some(Type::Simple(name)) => classes.get(name).cloned(),
+            Some(_) => None,
+            None => let_stmt.value.as_ref().and_then(|expr| super::numeric_array::static_class(expr, env, functions, classes)),
+        }
+    };
+    store(env, name, width);
+    if let Some(class) = nominal { env.record_binding_class(name, &class); }
 }
 
 /// Scalar half of [`coerce_to_declared_type`]: only the unsigned widths.
@@ -879,6 +902,9 @@ pub(crate) fn exec_node(
             Ok(Control::Next)
         }
         Node::Let(let_stmt) => {
+            if let Some(message) = crate::impl_duplicate_check::interpreted_let_literal_mismatch(let_stmt) {
+                return Err(CompileError::semantic(message));
+            }
             if let Some(value_expr) = &let_stmt.value {
                 // Validate unit type annotation if present
                 // Type can come from either let_stmt.ty OR from a typed pattern (x: Type)
@@ -929,10 +955,6 @@ pub(crate) fn exec_node(
                         _ => "<pattern>".to_string(),
                     }
                 };
-
-                if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
-                    return Err(CompileError::semantic(message));
-                }
                 // A function/type value can never be an enum value: twin of
                 // the HIR typed-`val` check (reject_callable_for_enum_slot).
                 // Bug: match_on_callable_scrutinee_silently_takes_first_arm_2026-11-14
@@ -949,7 +971,7 @@ pub(crate) fn exec_node(
                 // Validate and constrain value based on type annotation
                 let value = match type_annotation {
                     // `bool` locals take `.?` presence (see `coerce_to_declared_type`).
-                    Some(ty @ Type::Simple(type_name)) if type_name == "bool" => {
+                    Some(ty @ Type::Simple(type_name)) if matches!(type_name.as_str(), "bool" | "f64" | "f32") => {
                         coerce_let_value(value, Some(ty), let_stmt.value.as_ref())
                     }
                     // Coerce to Value::UInt when the annotation is an unsigned integer type
@@ -1042,7 +1064,7 @@ pub(crate) fn exec_node(
                 // type exactly as the pure-Simple resolver does
                 // (`CowEnv::declared_int_widths`). A `val w = x as i32` takes the
                 // cast's target; any other re-declaration clears the entry.
-                record_let_declared_width(let_stmt, env);
+                record_let_declared_width(let_stmt, env, functions, classes);
                 let is_mutable = let_stmt.mutability.is_mutable();
                 bind_pattern_value(&let_stmt.pattern, value, is_mutable, env);
             } else {
@@ -1077,11 +1099,13 @@ pub(crate) fn exec_node(
                         env.mark_uninit(name);
                     });
                 }
-                record_let_declared_width(let_stmt, env);
+                record_let_declared_width(let_stmt, env, functions, classes);
             }
             Ok(Control::Next)
         }
         Node::Const(const_stmt) => {
+            crate::impl_duplicate_check::check_declared_integer_literal(const_stmt.ty.as_ref(), &const_stmt.value)
+                .map_err(CompileError::semantic)?;
             // E1024 - Const Eval Failed
             let value =
                 evaluate_expr(&const_stmt.value, env, functions, classes, enums, impl_methods).map_err(|e| {
@@ -1104,6 +1128,8 @@ pub(crate) fn exec_node(
             Ok(Control::Next)
         }
         Node::Static(static_stmt) => {
+            crate::impl_duplicate_check::check_declared_integer_literal(static_stmt.ty.as_ref(), &static_stmt.value)
+                .map_err(CompileError::semantic)?;
             let value = evaluate_expr(&static_stmt.value, env, functions, classes, enums, impl_methods)?;
             let value = coerce_to_declared_type(value, static_stmt.ty.as_ref());
             env.insert(static_stmt.name.clone(), value);
@@ -1794,6 +1820,13 @@ pub(crate) fn exec_assignment(
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
     lazy_assign_target(&assign.target, env, functions, classes)?;
+    let _array_target = if matches!(&assign.value, Expr::Array(_) | Expr::ArrayRepeat { .. }) {
+        super::numeric_array::static_kind(&assign.target, env, functions, classes)
+            .and_then(|kind| kind.float_or_erased_array_type())
+            .map(|ty| super::push_expected_target_type(Some(ty)))
+    } else {
+        None
+    };
     if let Expr::Identifier(name) = &assign.target {
         // Check if this is a first-time assignment (implicit declaration)
         let is_first_assignment = !env.contains_key(name);
@@ -2426,6 +2459,9 @@ pub(crate) fn exec_assignment(
     } else if let Expr::Index { receiver, index } = &assign.target {
         // Handle index assignment: arr[i] = value or dict["key"] = value or self.dict[key] = value
         let mut value = evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?;
+        if let Some(elem) = super::numeric_array::static_kind(receiver, env, functions, classes).and_then(|kind| kind.element()) {
+            value = elem.checked_element(value)?;
+        }
         // A call-result root (`get()[i()] = v`): evaluate the call once after
         // the RHS, then the indices, and write through the bound result.
         if let Some((target, binding)) =

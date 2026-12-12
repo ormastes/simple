@@ -77,6 +77,26 @@ pub struct HeapFloat {
     pub value: f64,
 }
 
+impl HeapFloat {
+    /// Set before registration only for a box allocated outside scope/session ownership.
+    pub(crate) const FRESH_RELEASE_ALLOWED: u16 = 1;
+
+    fn allows_fresh_release(header: &HeapHeader) -> bool {
+        header.object_type == HeapObjectType::Float && header.reserved & Self::FRESH_RELEASE_ALLOWED != 0
+    }
+}
+
+pub(crate) fn is_fresh_releasable_float(ptr: *mut HeapHeader) -> bool {
+    let addr = ptr as usize;
+    heap_registry_shard(addr).set.lock().is_ok_and(|registry| {
+        registry.contains(&addr) && unsafe { HeapFloat::allows_fresh_release(&*ptr) }
+    })
+}
+
+pub(crate) fn unregister_fresh_float(ptr: *mut HeapHeader) -> bool {
+    unregister_heap_ptr_if(ptr, HeapFloat::allows_fresh_release)
+}
+
 /// Heap-boxed u64. This is a leaf object, like `HeapFloat`.
 #[repr(C)]
 pub struct HeapUInt {
@@ -617,6 +637,11 @@ pub fn unregister_heap_ptr_checked(ptr: *mut HeapHeader) -> bool {
 /// registered AND its header has `object_type == expected`.
 #[inline]
 pub fn unregister_heap_ptr_checked_typed(ptr: *mut HeapHeader, expected: HeapObjectType) -> bool {
+    unregister_heap_ptr_if(ptr, |header| header.object_type == expected)
+}
+
+#[inline]
+fn unregister_heap_ptr_if(ptr: *mut HeapHeader, accepts: impl FnOnce(&HeapHeader) -> bool) -> bool {
     if ptr.is_null() {
         return false;
     }
@@ -629,7 +654,7 @@ pub fn unregister_heap_ptr_checked_typed(ptr: *mut HeapHeader, expected: HeapObj
             if !registry.contains(&key) {
                 return false;
             }
-            if unsafe { (*ptr).object_type } != expected {
+            if !accepts(unsafe { &*ptr }) {
                 return false;
             }
             let removed = registry.remove(&key);
@@ -850,6 +875,16 @@ extern "C" fn array_free_quarantine_report() {
         eprintln!("[array-free-quarantine] quarantined={count}");
     }
 }
+
+/// Arrays quarantined so far (0 when the quarantine is off): with it on,
+/// the number of `rt_array_free` calls, which tests compare to a loop count.
+pub fn array_free_quarantine_count() -> usize {
+    match array_free_quarantine() {
+        Some(set) => set.lock().map(|set| set.len()).unwrap_or(0),
+        None => 0,
+    }
+}
+
 /// True when `rt_array_free` must quarantine instead of deallocating.
 pub fn array_free_quarantine_enabled() -> bool {
     array_free_quarantine().is_some()

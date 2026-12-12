@@ -30,8 +30,10 @@ pub fn apply_hybrid_transform(
     non_compilable_functions: &HashSet<String>,
     boxed_return_functions: &HashSet<String>,
 ) {
+    let runtime_targets: HashSet<String> = module.functions.iter()
+        .filter_map(super::extern_alias::bodied_runtime_symbol).map(str::to_owned).collect();
     for func in &mut module.functions {
-        transform_function(func, non_compilable_functions, boxed_return_functions);
+        transform_function(func, non_compilable_functions, boxed_return_functions, &runtime_targets);
     }
 }
 
@@ -83,8 +85,13 @@ pub fn referenced_function_names(module: &MirModule) -> HashSet<String> {
     names
 }
 
+/// A bridge key outside the Simple identifier grammar distinguishes a resolved
+/// runtime import from a fallback call to an interpreted Simple function.
+pub(crate) const RUNTIME_ONLY_BRIDGE_PREFIX: &str = "@extern:";
+
 /// Transform a single function for hybrid execution.
-fn transform_function(func: &mut MirFunction, non_compilable: &HashSet<String>, boxed_returns: &HashSet<String>) {
+fn transform_function(func: &mut MirFunction, non_compilable: &HashSet<String>,
+    boxed_returns: &HashSet<String>, runtime_targets: &HashSet<String>) {
     for block in &mut func.blocks {
         let mut new_instructions = Vec::new();
 
@@ -97,7 +104,11 @@ fn transform_function(func: &mut MirFunction, non_compilable: &HashSet<String>, 
                         new_instructions.push(MirInst::InterpCall {
                             boxed_result: boxed_returns.contains(func_name),
                             dest,
-                            func_name: func_name.to_string(),
+                            func_name: if runtime_targets.contains(func_name) {
+                                format!("{RUNTIME_ONLY_BRIDGE_PREFIX}{func_name}")
+                            } else {
+                                func_name.to_string()
+                            },
                             args,
                         });
                     } else {
@@ -217,7 +228,7 @@ mod tests {
         let mut non_compilable = HashSet::new();
         non_compilable.insert("non_compilable_fn".to_string());
 
-        transform_function(&mut func, &non_compilable, &HashSet::new());
+        transform_function(&mut func, &non_compilable, &HashSet::new(), &HashSet::new());
 
         let instructions = &func.blocks[0].instructions;
         assert_eq!(instructions.len(), 2);
@@ -324,7 +335,7 @@ mod tests {
         // Dict-returning callee) and run it through the actual hybrid
         // transform used by the compile pipeline.
         let mut caller = make_test_function("main", vec![make_call(0, "ret_built")]);
-        transform_function(&mut caller, &non_compilable, &HashSet::new());
+        transform_function(&mut caller, &non_compilable, &HashSet::new(), &HashSet::new());
 
         assert!(
             matches!(caller.blocks[0].instructions[0], MirInst::Call { .. }),
@@ -385,7 +396,7 @@ mod tests {
         let mut caller = make_test_function("main", vec![make_call(0, "ret_via_try")]);
         // `boxed_return_functions` does not (yet) cover Dict — mirrors the
         // real driver-computed set for this case.
-        transform_function(&mut caller, &non_compilable, &HashSet::new());
+        transform_function(&mut caller, &non_compilable, &HashSet::new(), &HashSet::new());
 
         assert!(
             matches!(caller.blocks[0].instructions[0], MirInst::InterpCall { .. }),

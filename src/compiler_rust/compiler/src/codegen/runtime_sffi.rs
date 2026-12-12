@@ -813,6 +813,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // Closure operations
     // =========================================================================
     RuntimeFuncSpec::new("rt_closure_new", &[I64, I32], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_new_text_borrow", &[I64, I32, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_borrows_text", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_closure_set_capture", &[I64, I32, I64], &[I8]),
     RuntimeFuncSpec::new("rt_closure_get_capture", &[I64, I32], &[I64]),
     RuntimeFuncSpec::new("rt_closure_func_ptr", &[I64], &[I64]),
@@ -1006,6 +1008,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_typed_f64_at", &[I64, I64], &[F64]),
     RuntimeFuncSpec::new("rt_typed_f64_set", &[I64, I64, F64], &[I8]),
     RuntimeFuncSpec::new("rt_typed_f64_push", &[I64, F64], &[I8]),
+    RuntimeFuncSpec::new("rt_float_array_extend", &[I64, I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_float_array_numeric_input", &[I64, I64], &[F64]),
     RuntimeFuncSpec::new("rt_typed_f64_store_type_trap", &[], &[]),
     RuntimeFuncSpec::new("rt_memory_barrier", &[], &[]),
     RuntimeFuncSpec::new("rt_load_barrier", &[], &[]),

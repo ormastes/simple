@@ -431,3 +431,37 @@ Current-release GNU link qualification remains open. At release pin
 `fbf2060792ba36ec25d3c136d6fc89a2e911d5de`, the Windows GNU build stopped
 during LLVM-MinGW extraction after the checksum step. It produced neither
 the executable nor its matching native runtime archive. [Windows GNU CI job](https://github.com/ormastes/simple/actions/runs/48892086882/job/150360968959)
+
+### Current-release link results
+
+At `57d54051af48b63631480da10e4752f4c989b3f6`, the Windows toolchain setup
+and Stage 2 CLI link succeeded. The source-matched native-all archive defined
+all 11 Win32 functions. The linked CLI exposed 0/11 in its external text
+symbol table. The CI link trace showed three forced runtime roots, none
+from the Win32 surface. The linker drops unused optional backends from the
+CLI through lazy archive extraction and section garbage collection.
+[Stage 2 CI job](https://github.com/ormastes/simple/actions/runs/48912597117/job/150438082759)
+
+A separate AMD64 COFF link probe used that same archive, a no-op C entry
+point, and explicit linker roots for the 11 names. LLVM-MinGW 23.1.2 linked
+the probe with section garbage collection enabled. `llvm-nm` found all 11
+external text definitions in the probe. The archive SHA-256 was
+`7ea393d01e473399ddb3a24a0e9c7ca5951b8e48a4a87604267b0af517e3c43c` and the
+probe SHA-256 was
+`33f32a9bad715f2c147a05722829f9423c9a48025e8f0cb72ed1ee79d2460ea4`.
+
+The probe establishes linkability when a consumer needs the functions.
+Stage 2 CI records an incomplete symbol receipt when the ordinary CLI
+omits any of them. Qualification for retention of the surface in that CLI
+remains open.
+
+### Release qualification follow-up (TODO #1220)
+
+TODO #1155 is closed by PR #16234. PR #16263 corrected the static census,
+and PR #16387 records the ordinary CLI result as incomplete while retaining
+the CLI and receipt. TODO #1220 tracks whether the ordinary release CLI
+needs to expose the 11 Win32 functions. If the release requires them, the
+exit criterion is a source-matched Windows GNU Stage 2 CLI and native-all
+archive with a digest-bound receipt showing 11/11 in both. The explicitly
+rooted probe verifies linkability for a consumer and cannot qualify the
+ordinary CLI for that requirement.

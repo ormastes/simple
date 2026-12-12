@@ -246,3 +246,16 @@ fn hosted_u8_array_literal_keeps_created_handle() {
         );
     }
 }
+
+#[test]
+fn floating_extend_uses_checked_host_abi_and_only_same_type_fam_copy() {
+    let cross_width = "fn append(xs: [f32], ys: [i64]):\n    xs.extend(ys)\n";
+    let native = compile_to_mir_with_push_header(cross_width, false).expect("hosted numeric extend");
+    assert_eq!(push_call_dests(&native, "rt_float_array_extend").len(), 1);
+    assert!(matches!(compile_to_mir_with_push_header(cross_width, true),
+        Err(crate::mir::lower::MirLowerError::Unsupported(message)) if message.contains("checked element conversion")));
+    let same_width = "fn append(xs: [f32], ys: [f32]):\n    xs.extend(ys)\n";
+    let fam = compile_to_mir_with_push_header(same_width, true).expect("same-type FAM extend");
+    assert_eq!(push_call_dests(&fam, "rt_array_extend_i64").len(), 1);
+    assert!(push_call_dests(&fam, "rt_float_array_extend").is_empty());
+}

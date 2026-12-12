@@ -2783,6 +2783,24 @@ fn typed_f64_store_type_trap() -> ! {
     std::process::exit(70);
 }
 
+/// Checked conversion at a statically floating array assignment boundary.
+#[no_mangle]
+pub extern "C" fn rt_float_array_numeric_input(value: RuntimeValue, bits: i64) -> f64 {
+    if value.is_float() {
+        let f = value.as_float();
+        return if bits == 32 { f64::from(f as f32) } else { f };
+    }
+    if let Some(u) = value.as_heap_u64() {
+        return if bits == 32 { f64::from(u as f32) } else { u as f64 };
+    }
+    if let Some(i) = value.as_heap_i64().or_else(|| value.is_int().then(|| value.as_int())) {
+        return if bits == 32 { f64::from(i as f32) } else { i as f64 };
+    }
+    eprintln!("Runtime error: expected a numeric value for a floating array element.");
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(70);
+}
+
 /// A packed `[f64]` source extended into a `[u64]` destination (reachable
 /// only through `any`/unsafe). Same report and exit status as the C lane's
 /// `spl_core_f64_into_words_trap`.
@@ -3373,6 +3391,72 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
             n as usize,
         );
         (*dst_arr).len += n;
+        true
+    }
+}
+
+/// Extend a statically floating array, validating the complete source before
+/// changing the destination. A negative word hint means signed, positive means
+/// unsigned, and zero recovers the packed source's own storage convention.
+#[no_mangle]
+pub extern "C" fn rt_float_array_extend(
+    dst: RuntimeValue, src: RuntimeValue, bits: i64, word_hint: i64,
+) -> bool {
+    fn bad_array() -> ! {
+        eprintln!("Runtime error: floating array extend expects an array argument and a floating destination.");
+        crate::sandbox_exit::before_fatal();
+        std::process::exit(70);
+    }
+    let Some(dst_arr) = get_typed_ptr_mut_packed::<RuntimeArray>(dst, HeapObjectType::Array) else { bad_array() };
+    let Some(src_arr) = get_typed_ptr_packed::<RuntimeArray>(src, HeapObjectType::Array) else { bad_array() };
+    unsafe {
+        if !matches!(bits, 32 | 64) || (*dst_arr).is_byte_packed() || (*dst_arr).is_int_word_packed() {
+            bad_array();
+        }
+        let n = (*src_arr).len;
+        let first = (*dst_arr).len;
+        if first.saturating_add(n) > (isize::MAX as u64 / 8) { return false; }
+        if n == 0 { return true; }
+        let floats = (*src_arr).is_f64_packed();
+        let words = (*src_arr).is_int_word_packed();
+        let bytes = (*src_arr).is_byte_packed();
+        let signed = word_hint < 0 || (word_hint == 0 && (*src_arr).is_lazy_words());
+        if !floats && !words && !bytes {
+            for i in 0..n as usize {
+                rt_float_array_numeric_input(*(*src_arr).data.add(i), bits);
+            }
+        }
+        if !rt_array_reserve(dst, n as i64) { return false; }
+        // The reserve may have moved the data buffer of a self-extension.
+        let src_data = (*src_arr).data;
+        let dst_data = (*dst_arr).data.add(first as usize);
+        let packed_dst = (*dst_arr).is_f64_packed();
+        if floats && packed_dst && bits == 64 {
+            std::ptr::copy(src_data, dst_data, n as usize);
+        } else {
+            for i in 0..n as usize {
+                let value = if floats {
+                    let f = *src_data.cast::<f64>().add(i);
+                    if bits == 32 { (f as f32) as f64 } else { f }
+                } else if bytes {
+                    *src_data.cast::<u8>().add(i) as f64
+                } else if words && signed {
+                    let word = *src_data.cast::<i64>().add(i);
+                    if bits == 32 { (word as f32) as f64 } else { word as f64 }
+                } else if words {
+                    let word = *src_data.cast::<u64>().add(i);
+                    if bits == 32 { (word as f32) as f64 } else { word as f64 }
+                } else {
+                    rt_float_array_numeric_input(*src_data.add(i), bits)
+                };
+                if packed_dst {
+                    *dst_data.cast::<f64>().add(i) = value;
+                } else {
+                    *dst_data.add(i) = RuntimeValue::from_float(value);
+                }
+            }
+        }
+        (*dst_arr).len = first + n;
         true
     }
 }

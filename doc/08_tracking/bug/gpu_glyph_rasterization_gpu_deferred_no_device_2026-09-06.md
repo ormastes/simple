@@ -1,7 +1,7 @@
 # GPU glyph rasterization is NOT-STARTED on Vulkan and Metal; deferred for want of a device
 
 Date: 2026-09-06
-Status: OPEN — Metal half: outline->coverage kernel implemented and device-verified 2026-12-12 (3 of 4 closing criteria met; `.gputrace` capture missing); Vulkan half not started. See 2026-12-12 addendum.
+Status: OPEN — Metal half: all 4 closing criteria met 2026-12-12. Vulkan half: 3 of 4 met 2026-12-12 on MoltenVK (Vulkan-on-Metal, not a native Vulkan driver): outline->coverage kernel, device_readback, CPU pixel diff; RenderDoc `.rdc` NOT met (needs a Linux/Windows Vulkan host). See 2026-12-12 addenda.
 Area: lib / gc_async_mut / gpu / engine2d — font offload
 
 All `file:line` below were read at `origin/main` `461e48379ff` (2026-09-06).
@@ -179,3 +179,88 @@ Toolchain facts found on the way (deployed binary, 2026-12-12):
   source-inventory-scope-unsupported`; and the native binary does not find
   `build/sffi/libspl_metal.dylib` from a worktree whose `build` is a symlink
   without `SIMPLE_SPL_METAL_PATH`.
+
+### 2026-12-12 (later) — criterion 2 met: tool-produced `.gputrace`
+
+The earlier "NOT MET" note above was wrong about the library: PR #16280 had
+already added `spl_metal_capture_begin_raw(device, path_ptr, path_len)` /
+`spl_metal_capture_end()` to `src/runtime/spl_metal/spl_metal.m`, and the
+deployed `build/sffi/libspl_metal.dylib` (sha256 prefix `11b01bff134675e3`)
+exports both. `metal_rasterize_glyph_outline(..., capture_path)` now wraps the
+glyph dispatch in begin/end (dlsym from the same library), and the native probe
+captures when `GLYPH_RASTER_GPUTRACE=<path>` is set. Run (Apple M4):
+
+```
+MTL_CAPTURE_ENABLED=1 GLYPH_RASTER_GPUTRACE=$PWD/tmp/glyph.gputrace \
+  SIMPLE_SPL_METAL_PATH=build/sffi/libspl_metal.dylib ./tmp/glyph_probe
+GLYPH_RASTER_CAPTURE path=.../tmp/glyph.gputrace source=device_readback capture=captured
+GLYPH_RASTER_VERDICT worst_max_diff=1 tolerance=1 PASS
+$ plutil -p tmp/glyph.gputrace/metadata
+  "DYCaptureEngine.captured_frames_count" => 1
+```
+
+The bundle (1.4 MB) contains `kernel_glyph_outline_coverage` in
+`device-resources-*`. The 9 diff rows were re-run in the same session and are
+identical to the table above. (The first native-build retry hit a transient
+`Failed to write LLVM IR to $TMPDIR` AOT error; a rerun built cleanly.)
+
+Metal half: criteria 1-4 all **MET**. Record stays OPEN for the Vulkan half
+(no Vulkan outline->coverage kernel, RenderDoc `.rdc`, or Vulkan readback diff yet).
+
+### 2026-12-12 (Vulkan) — outline -> coverage kernel on MoltenVK; `.rdc` still open
+
+Vulkan twin of the Metal kernel:
+`src/lib/gc_async_mut/gpu/engine2d/shaders/glyph_outline_coverage.comp`
+(GLSL compute, line-for-line port of `kernel_glyph_outline_coverage`), pinned
+SPIR-V in `backend_vulkan_glyph_outline_spirv.spl` (`glslangValidator -V
+--target-env vulkan1.1` (glslang 16.3.0) + `scripts/tool/spirv-to-spl-words.shs`, sha256
+`2c4838755088d03f7c021aa6b2b5a0e8182918019fac1a090335617fbeed0a36`, 7128 bytes,
+`spirv-val` clean), host side `vulkan_rasterize_glyph_outline` in
+`vulkan_glyph_outline_raster.spl`. Same input as Metal
+(`glyph_outline_from_rows` edge list only: binding 0 = `ivec4` edges, binding 1
+= `int` coverage, 20-byte push constants; no bitmap/atlas bound). The coverage
+buffer is pre-filled with -1, so a pixel the kernel did not write cannot read
+as coverage (`unwritten=0` below). No CPU fallback: a failure names its stage
+(`no_vulkan_device`, `select_device_failed`, `pipeline_failed`,
+`buffer_failed`, `dispatch_failed`, `readback_failed`).
+
+Device run — Apple M4, macOS 26.5, **MoltenVK 1.4.1 (Vulkan-on-Metal), not a
+native Vulkan driver**, `VK_ICD_FILENAMES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json`.
+Runner: vulkan-featured Rust seed `build/cargo-browser-bugs/release/simple`
+(sha256 `ef063a4cbe14250d43488eb7121efdec6c5d00a96c473f27585e7ab8547d4835`),
+`simple test test/03_system/gpu/vulkan_glyph_outline_raster_spec.spl` (2/2).
+The Simple code (host packing and the CPU oracle `_hires_glyph_coverage`) is
+interpreted by the seed; the SPIR-V kernel, dispatch and readback are native
+Vulkan calls (same lane as PRs #16338/#16366):
+
+```
+VK_GLYPH_RASTER glyph=A size=16x32 source=device_readback device=Apple M4 pixels=512 edges=156 lit=248 unwritten=0 max_diff=0 mismatches_gt1=0
+VK_GLYPH_RASTER glyph=A size=24x48 source=device_readback device=Apple M4 pixels=1152 edges=156 lit=490 unwritten=0 max_diff=0 mismatches_gt1=0
+VK_GLYPH_RASTER glyph=A size=37x61 source=device_readback device=Apple M4 pixels=2257 edges=156 lit=1103 unwritten=0 max_diff=1 mismatches_gt1=0
+VK_GLYPH_RASTER glyph=g size=16x32 source=device_readback device=Apple M4 pixels=512 edges=160 lit=264 unwritten=0 max_diff=0 mismatches_gt1=0
+VK_GLYPH_RASTER glyph=g size=24x48 source=device_readback device=Apple M4 pixels=1152 edges=160 lit=518 unwritten=0 max_diff=0 mismatches_gt1=0
+VK_GLYPH_RASTER glyph=g size=37x61 source=device_readback device=Apple M4 pixels=2257 edges=160 lit=1179 unwritten=0 max_diff=0 mismatches_gt1=0
+VK_GLYPH_RASTER glyph=at size=16x32 source=device_readback device=Apple M4 pixels=512 edges=172 lit=272 unwritten=0 max_diff=0 mismatches_gt1=0
+VK_GLYPH_RASTER glyph=at size=24x48 source=device_readback device=Apple M4 pixels=1152 edges=172 lit=536 unwritten=0 max_diff=0 mismatches_gt1=0
+VK_GLYPH_RASTER glyph=at size=37x61 source=device_readback device=Apple M4 pixels=2257 edges=172 lit=1203 unwritten=0 max_diff=0 mismatches_gt1=0
+VK_GLYPH_RASTER_VERDICT device=Apple M4 worst_max_diff=1 tolerance=1 failed_cases=0 PASS
+```
+
+`lit` and `max_diff` are identical, case for case, to the Metal table above.
+Control: the same spec with `VK_ICD_FILENAMES` pointing at a missing file
+prints `VK_GLYPH_RASTER_VERDICT no_vulkan_device (diff not run)` and asserts
+that verdict instead of a diff.
+
+Closing criteria, Vulkan half:
+1. outline -> coverage kernel executed on a Vulkan device — **MET on MoltenVK
+   only** (Vulkan API over Metal; no native Vulkan driver has run it).
+2. tool-produced RenderDoc `.rdc` — **NOT MET**. No `renderdoccmd` is installed here and upstream ships no macOS
+   build (`scripts/setup/setup-gui-web-2d-vulkan-env.shs`), so none was produced. Needs a Linux or Windows
+   Vulkan host running this spec under RenderDoc.
+3. `device_readback` provenance — **MET** (MoltenVK).
+4. pixel diff vs CPU raster recorded — **MET** (above, worst 1/256).
+
+Also not covered: a compiled native binary (the run is seed-interpreted), and
+no `check-*-spirv-pinned.shs` guard pins the new blob to its `.comp` (same as
+the affine-coverage and rounded-rect blobs; regenerate with the two commands in
+the blob header). Record stays OPEN for criterion 2 and a native-Vulkan-driver run.

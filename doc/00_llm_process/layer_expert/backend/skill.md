@@ -997,8 +997,13 @@ symbol-table index it names, never by name alone:
   carries therefore NEVER falls back to `global_symbols` (that bound another
   module's symbol). Keep `local_binding_names` on both the reloc and GOT paths.
 - Spec: `test/01_unit/compiler/loader/compat_loader_local_reloc_target_spec.spl`
-  (13 cases). The lazy loader (`loader/module_loader.spl`) is still name-keyed:
-  `doc/08_tracking/bug/lazy_loader_local_reloc_targets_keyed_by_name_2026-12-12.md`.
+  (13 cases). The lazy loader (`loader/module_loader.spl` `moduleloader_load`) is
+  index-keyed too (`{path}#local:{index}:{name}`); the old name-keyed
+  `moduleloader_apply_relocations` had no product caller and was deleted
+  2026-12-12 (its v1.3 Code + Note acceptance case now runs through
+  `moduleloader_load` in `hot_swap_identity_accept_spec.spl`)
+  (spec `lazy_loader_local_reloc_target_index_spec.spl`; closed bug
+  `doc/08_tracking/bug/lazy_loader_local_reloc_targets_keyed_by_name_2026-12-12.md`).
 
 ## 2026-12-12 — HIR interpreter `mut` container param copy-out
 
@@ -1022,14 +1027,32 @@ symbol-table index it names, never by name alone:
   Field/Index chains whose indices are literals or caller-LOCAL variables
   (`write_back` re-evaluates them after the call, and the callee may change a
   module var). Every store is best-effort: copy-out never changes the call
-  result, matching the seed. Gaps vs the seed (two `mut` aliases, module-var
-  index, tuple-field place, closure captures, `__add__`) are listed in the bug
-  doc. Interim Mach-O workaround removal: todo 1214.
+  result, matching the seed. A module-level index variable is pinned to its
+  value at that argument's own evaluation (`copyout_pin_arg_at` /
+  `copyout_pin_place` run inside each arg-eval loop and rewrite it to a
+  literal; nothing is allocated when no argument needs it), so
+  `set0(rows[g], bump())` stores into `rows[old g]` like the seed. Pinning
+  after all arguments was wrong (Fable F1: 19 vs 93). The unresolved
+  user-method site pins only all-pure argument lists (fail closed). Tuple-field
+  places (`TupleIndex`) stay unwritten, as in the seed interpreter. Interim
+  Mach-O workaround removal: todo 1214.
 - **Excluded, on purpose.** `x: mut T` (lowers to `Ref(T, true)`), `self`/`me`
   params, closure params (HIR lambdas never carry `is_mutable`), and builtin
   collection callbacks (a stale publication is dropped by the depth tag). Aliasing: only `mut` params write
-  back, so `f(mut a, a)` keeps `a`'s write; two `mut` aliases are last-wins
-  (the seed merges forks).
+  back, so `f(mut a, a)` keeps `a`'s write; two `mut` params naming the same bare caller
+  ARRAY variable (and no other argument naming it) are merged against the
+  caller value by `copyout_merge_aliases` (seed `merge_aliased_mut_array_group`:
+  append tail / per-index diff, later param wins / replace); struct, dict and
+  field-place aliases stay last-wins, as in the seed. Closure captures are not
+  written back and `__add__` (from `+` or `+=`) never copies out (seed
+  interpreter parity).
+- **Oracle trap.** The seed `run` lane does NOT reach
+  `write_back_mutable_arguments` (`SIMPLE_DEBUG_WBMA=1` prints nothing) and
+  disagrees on struct aliases, tuple fields and closures; measure seed parity
+  through `simple test` with top-level probe fns (an `it` body is itself a
+  lambda). Parity target is the seed interpreter; the remaining `run`-lane
+  differences and the lambda-forwarding case (both seed lanes write back, the
+  backend keeps "only `mut` params") are listed in the bug doc.
 - **Trap.** `EvalContext`/`InterpreterBackendImpl` are value structs, and
   `fn` methods cannot mutate them, so per-call state must live in a module
   `var` or on the shared `Environment`.

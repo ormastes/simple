@@ -25,8 +25,9 @@ Remaining:
 - FIXED-VERIFICATION-PENDING 2026-11-26 (work/rb-load02-hotswap-20261126): the lazy path accepts an
   identity-carrying SMF. The driver writer marks its Code symbol with the explicit section index
   (byte 43 = 0x53), the batch preflight tolerates a read-only Note section (`.simple_meta`; a symbol or
-  relocation naming it is still refused), and `moduleloader_apply_relocations` refuses v1.2+ only when a
-  Data/RoData/Bss section is present, so `replace_live` can patch a Code + Note image. Spec:
+  relocation naming it is still refused), and `moduleloader_load` refuses v1.2+ only when a
+  Data/RoData/Bss section is present, so a Code + Note image loads on the ordinary path
+  (the old `moduleloader_apply_relocations` pass was deleted 2026-12-12: no product caller). Spec:
   `hot_swap_identity_accept_spec` 4/4 (mapping-free). End to end (`hot_swap_lazy_wiring_spec`,
   `hot_swap_autopin_spec`) stays `@tag:in-development`: on the Windows seed the exec-mapping twin
   `loader/smf_mmap_native.spl` cannot bind its aliased imports (`owner_alloc_exec_memory` not found,

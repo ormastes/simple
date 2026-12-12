@@ -50,6 +50,9 @@ impl Lowerer {
             self.expected_target_type = None;
 
             let tuple_ty = self.module.types.register(HirType::Tuple(types));
+            if hir_exprs.iter().any(|item| self.value_has_unproven_array(item, ctx)) {
+                self.unproven_array_literals.insert(tuple_ty);
+            }
 
             Ok(HirExpr {
                 kind: HirExprKind::Tuple(hir_exprs),
@@ -79,6 +82,9 @@ impl Lowerer {
         }
 
         let tuple_ty = self.module.types.register(HirType::LabeledTuple(hir_fields));
+        if hir_exprs.iter().any(|item| self.value_has_unproven_array(item, ctx)) {
+            self.unproven_array_literals.insert(tuple_ty);
+        }
 
         Ok(HirExpr {
             kind: HirExprKind::Tuple(hir_exprs),
@@ -116,9 +122,17 @@ impl Lowerer {
             }
             self.expected_target_type = None;
 
+            let declared = saved_target.and_then(|t| match self.module.types.get(t) {
+                Some(HirType::Array { element, .. }) => Some(*element),
+                _ => None,
+            });
             let elem_ty = if let Some(first) = hir_exprs.first() {
-                first.ty
-            } else if let Some(element) = elem_target {
+                match declared {
+                    Some(t @ (TypeId::F32 | TypeId::F64 | TypeId::ANY)) => t,
+                    Some(_) => first.ty,
+                    None => super::numeric_array::inferred_element(first.ty, hir_exprs[1..].iter().map(|h| h.ty)),
+                }
+            } else if let Some(element) = declared {
                 element
             } else {
                 // Empty array - use configured default or error if strict mode
@@ -128,10 +142,37 @@ impl Lowerer {
                 self.type_inference_config.empty_array_default
             };
 
+            if declared.is_none() && elem_ty == TypeId::ANY && self.strict_any
+                && hir_exprs.iter().any(|h| matches!(h.ty, TypeId::F32 | TypeId::F64))
+            {
+                for h in &hir_exprs {
+                    self.reject_uninferred(h, "a numeric array with an uninferred element", ctx)?;
+                }
+            }
+            // Converting an `any` element into a floating slot changes its
+            // representation, not its evidence: the literal stays unproven
+            // for fn-slot judgments (E1003), as it was before the conversion.
+            let open_before_conversion = hir_exprs.iter().any(|h| self.fn_position_is_open(h.ty));
+            if matches!(elem_ty, TypeId::F32 | TypeId::F64)
+                && (declared.is_some() || hir_exprs.iter().all(|h| is_integer_type(h.ty) || matches!(h.ty, TypeId::F32 | TypeId::F64)))
+            {
+                hir_exprs = hir_exprs.into_iter().map(|h| self.float_array_input(h, elem_ty, ctx)).collect::<LowerResult<_>>()?;
+            }
+
             let arr_ty = self.module.types.register(HirType::Array {
                 element: elem_ty,
                 size: Some(exprs.len()),
             });
+
+            if open_before_conversion || hir_exprs.iter().any(|item| {
+                self.fn_position_is_open(item.ty)
+                    || item.ty == TypeId::NIL
+                    || item.ty == TypeId::VOID
+                    || self.value_has_unproven_array(item, ctx)
+                    || (item.ty != elem_ty && !self.literal_result_fits(elem_ty, item.ty))
+            }) {
+                self.unproven_array_literals.insert(arr_ty);
+            }
 
             Ok(HirExpr {
                 kind: HirExprKind::Array(hir_exprs),
@@ -163,10 +204,17 @@ impl Lowerer {
             let inferred_ty = self.infer_type(value, ctx)?;
             self.expected_target_type = elem_target;
             let hir_value = self.lower_expr(value, ctx)?;
+            // As in `lower_array`: a floating conversion of an `any` value
+            // does not prove it, so the repeat stays unproven.
+            let open_before_conversion = self.fn_position_is_open(hir_value.ty);
+            let hir_value = match elem_target {
+                Some(t @ (TypeId::F32 | TypeId::F64)) => self.float_array_input(hir_value, t, ctx)?,
+                _ => hir_value,
+            };
             self.expected_target_type = None;
 
             let elem_ty = match inferred_ty {
-                TypeId::VOID if elem_target.is_some() => hir_value.ty,
+                _ if elem_target.is_some() && (inferred_ty == TypeId::VOID || elem_target == Some(hir_value.ty)) => hir_value.ty,
                 ty => ty,
             };
 
@@ -178,6 +226,11 @@ impl Lowerer {
             };
 
             let arr_ty = self.module.types.register(HirType::Array { element: elem_ty, size });
+            if size != Some(0)
+                && (open_before_conversion || self.value_has_unproven_array(&hir_value, ctx) || self.fn_position_is_open(elem_ty))
+            {
+                self.unproven_array_literals.insert(arr_ty);
+            }
 
             // A large repeat of a pure scalar stays a runtime fill instead of
             // being unrolled: `[_KERN_EMPTY; 72200]` (a module global in

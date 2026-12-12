@@ -750,6 +750,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_closure_release_fresh",
     "rt_closure_unscoped",
     "rt_closure_boundary_facts",
+    "rt_closure_new_text_borrow",
+    "rt_closure_borrows_text",
     "rt_closure_retain",
     "rt_closure_release",
     // Enum operations
@@ -2374,6 +2376,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_typed_f64_at",
     "rt_typed_f64_push",
     "rt_typed_f64_set",
+    "rt_float_array_extend",
+    "rt_float_array_numeric_input",
     "rt_typed_f64_store_type_trap",
     "rt_typed_words_i64_at",
     "rt_typed_words_i64_push",

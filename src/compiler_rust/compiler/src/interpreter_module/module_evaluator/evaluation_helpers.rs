@@ -654,6 +654,9 @@ pub(super) fn process_imports_and_assignments(
                 )?;
             }
             Node::Let(stmt) => {
+                if let Some(message) = crate::impl_duplicate_check::let_integer_literal_range_mismatch(stmt) {
+                    return Err(CompileError::semantic(message));
+                }
                 // Evaluate module-level let statements (for global variables)
                 if let Some(init) = &stmt.value {
                     let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
@@ -726,6 +729,8 @@ pub(super) fn process_imports_and_assignments(
                 }
             }
             Node::Const(stmt) => {
+                crate::impl_duplicate_check::check_declared_integer_literal(stmt.ty.as_ref(), &stmt.value)
+                    .map_err(CompileError::semantic)?;
                 let value = evaluate_expr(
                     &stmt.value,
                     env,
@@ -740,6 +745,8 @@ pub(super) fn process_imports_and_assignments(
                 record_owned_global(module_path, &stmt.name, &value);
             }
             Node::Static(stmt) => {
+                crate::impl_duplicate_check::check_declared_integer_literal(stmt.ty.as_ref(), &stmt.value)
+                    .map_err(CompileError::semantic)?;
                 let value = evaluate_expr(
                     &stmt.value,
                     env,

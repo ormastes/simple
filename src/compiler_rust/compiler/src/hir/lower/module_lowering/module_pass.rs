@@ -560,11 +560,9 @@ impl Lowerer {
                 }
             }
             Node::Function(f) => {
-                if f.body.statements.is_empty() {
-                    if let Some(extern_sym) = super::ast_extern_runtime_target(f) {
-                        self.extern_fn_names.insert(extern_sym);
-                        self.extern_fn_names.insert(f.name.clone());
-                    }
+                if let Some(extern_sym) = super::ast_extern_runtime_target(f) {
+                    self.extern_fn_names.insert(extern_sym);
+                    self.extern_fn_names.insert(f.name.clone());
                 }
                 self.register_unit_sig(f.name.clone(), f);
                 let ret_ty = self.resolve_type_opt(&f.return_type)?;
@@ -817,6 +815,8 @@ impl Lowerer {
                 self.globals.insert(ec.name.clone(), type_id);
             }
             Node::Static(s) => {
+                crate::impl_duplicate_check::check_declared_integer_literal(s.ty.as_ref(), &s.value)
+                    .map_err(LowerError::Unsupported)?;
                 // Design A.5: a placed data item is a raw byte image, not a
                 // Simple global — it never enters the tagged-global tables.
                 if let Some(item) = self.raw_data_item_from(
@@ -906,6 +906,8 @@ impl Lowerer {
                 record_struct_literal_init(&mut self.global_init_structs, &s.name, ty, &self.module.types, &s.value);
             }
             Node::Const(c) => {
+                crate::impl_duplicate_check::check_declared_integer_literal(c.ty.as_ref(), &c.value)
+                    .map_err(LowerError::Unsupported)?;
                 // Design A.5 placed data item (see the Node::Static arm).
                 if let Some(item) = self.raw_data_item_from(&c.name, &c.attributes, c.ty.as_ref(), &c.value, true)? {
                     self.module.raw_data_items.push(item);
@@ -973,6 +975,9 @@ impl Lowerer {
                 record_struct_literal_init(&mut self.global_init_structs, &c.name, ty, &self.module.types, &c.value);
             }
             Node::Let(l) => {
+                if let Some(message) = crate::impl_duplicate_check::let_integer_literal_range_mismatch(l) {
+                    return Err(LowerError::Unsupported(message));
+                }
                 // Register module-level variable (var at module scope = global)
                 // Extract name from pattern, handling Pattern::Typed wrapper
                 let name = extract_pattern_name(&l.pattern);

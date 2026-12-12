@@ -274,6 +274,15 @@ pub(super) struct PendingSpecialization {
 
 pub type MirLowerResult<T> = Result<T, MirLowerError>;
 
+/// Release at a proven closure lifetime boundary when no scope owned the
+/// allocation at creation. Both the snapshot and its closure can escape.
+#[derive(Clone, Copy)]
+pub(super) struct CaptureCleanup {
+    pub value: VReg,
+    pub owner: VReg,
+    pub release_fn: &'static str,
+}
+
 /// One lambda body being lowered (see `MirLowerer::lambda_frames`).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LambdaFrame {
@@ -353,6 +362,19 @@ pub struct MirLowerer<'a> {
     /// instead of copying it; recomputed per function by
     /// `array_move::compute_array_move_sites`.
     pub(super) array_move_sites: super::array_move::ArrayMoveSites,
+    /// Todo 1139: where a lambda must snapshot a captured array when it is
+    /// built (`capture_copy::CapturePlan`); recomputed per function.
+    pub(super) capture_plan: super::capture_copy::CapturePlan,
+    /// Todo 1139: creation snapshots of only-called closures may be released
+    /// at the end of their statement list in this function (no suspension,
+    /// transient-scope control or inlined sspec example).
+    pub(super) capture_snapshot_release: bool,
+    /// Todo 1139: per lambda body (keyed by its address), the creation
+    /// allocations released on each exit from the closure's declaring list.
+    pub(super) capture_snapshot_frees: HashMap<usize, Vec<CaptureCleanup>>,
+    /// Todo 1139: per lambda depth, the call-entry copies `(capture slot,
+    /// owner at allocation)` released on every exit of that body.
+    pub(super) capture_copy_frees: Vec<(usize, usize, VReg)>,
     /// S1 block-end array release (`array_move.rs`): enabled only on the
     /// in-process JIT lane (`lower_to_mir_jit`); other lanes keep the leak.
     pub(super) block_array_release: bool,
@@ -681,6 +703,10 @@ impl<'a> MirLowerer<'a> {
             local_trait_dispatch: HashMap::new(),
             type_value_kinds: HashMap::new(),
             array_move_sites: Default::default(),
+            capture_plan: Default::default(),
+            capture_snapshot_release: false,
+            capture_snapshot_frees: HashMap::new(),
+            capture_copy_frees: Vec::new(),
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
@@ -787,6 +813,10 @@ impl<'a> MirLowerer<'a> {
             local_trait_dispatch: HashMap::new(),
             type_value_kinds: HashMap::new(),
             array_move_sites: Default::default(),
+            capture_plan: Default::default(),
+            capture_snapshot_release: false,
+            capture_snapshot_frees: HashMap::new(),
+            capture_copy_frees: Vec::new(),
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
@@ -1496,6 +1526,25 @@ impl<'a> MirLowerer<'a> {
             && matches!(registry.get(ty), Some(crate::hir::HirType::Struct { fields, .. }) if !fields.is_empty())
     }
 
+    /// `true` unless `ty` is known NOT to copy as a value struct: a value
+    /// struct ([`Self::copies_as_value_struct`]), `ANY` (which is also what an
+    /// erased generic parameter lowers to), an unknown or unregistered id, or a
+    /// struct whose declaration kind was never recorded. Conservative gate for
+    /// keeping a copy that protects a possible value-struct receiver.
+    pub(super) fn may_copy_as_value_struct(&self, ty: TypeId) -> bool {
+        if self.copies_as_value_struct(ty) || ty == TypeId::ANY || !ty.is_known() {
+            return true;
+        }
+        let Some(registry) = self.type_registry else {
+            return true;
+        };
+        match registry.get(ty) {
+            None | Some(crate::hir::HirType::Any) | Some(crate::hir::HirType::Unknown) => true,
+            Some(crate::hir::HirType::Struct { name, .. }) => !self.type_value_kinds.contains_key(name),
+            Some(_) => false,
+        }
+    }
+
     /// `ty` is an array of structs: its element type, and whether that struct is
     /// a value struct ([`Self::copies_as_value_struct`]), so a literal snapshots
     /// the places it reads and owns every element. `None` for any other array
@@ -1878,6 +1927,16 @@ impl<'a> MirLowerer<'a> {
             let next = self.emit_param_copy_free_branch(tail, c, false)?;
             self.set_current_block(next)?;
         }
+        // Todo 1139: the call-entry copies of captured arrays.
+        let captures: Vec<(usize, VReg)> = self
+            .capture_copy_frees
+            .iter()
+            .filter(|(d, ..)| *d == lambda_depth)
+            .map(|&(_, local, owner)| (local, owner))
+            .collect();
+        for (local, owner) in captures {
+            self.emit_capture_free(CaptureCleanup { value: owner, owner, release_fn: "rt_array_free" }, Some(local))?;
+        }
         Ok(())
     }
 
@@ -2220,7 +2279,7 @@ impl<'a> MirLowerer<'a> {
             | HirExprKind::Global(_) => true,
             HirExprKind::Local(idx) => *idx != param,
             HirExprKind::FieldAccess { receiver, .. } => {
-                if Self::field_chain_root(receiver) == Some(param) {
+                if super::array_move::place_root_local_pub(receiver) == Some(param) {
                     !self.is_declared_value_type(expr.ty)
                 } else {
                     self.leaf_expr_ok(receiver, param, call_tree)
@@ -2305,14 +2364,6 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    /// The local at the root of a pure `FieldAccess` chain, if any.
-    fn field_chain_root(expr: &HirExpr) -> Option<usize> {
-        match &expr.kind {
-            HirExprKind::Local(idx) => Some(*idx),
-            HirExprKind::FieldAccess { receiver, .. } => Self::field_chain_root(receiver),
-            _ => None,
-        }
-    }
 
     fn is_declared_value_type(&self, ty: TypeId) -> bool {
         self.type_registry
@@ -4075,6 +4126,7 @@ impl<'a> MirLowerer<'a> {
         // call site alone).
         crate::mir::closure_call_types::propagate_closure_call_types(&mut module);
 
+        crate::mir::extern_alias::bind_bodied_runtime_declarations(&mut module);
         Ok(module)
     }
 
@@ -4165,6 +4217,17 @@ impl<'a> MirLowerer<'a> {
                 &self.inject_functions,
                 self.block_array_release.then_some(&self.borrow_summary),
             );
+        // Todo 1139: copies only where their releases are emitted (the JIT
+        // lane); the other lanes keep sharing the buffer.
+        self.capture_plan = if !self.block_array_release || self.array_move_sites.captured_locals.is_empty() {
+            Default::default()
+        } else {
+            super::capture_copy::CapturePlan::new(func)
+        };
+        self.capture_snapshot_release = !func.has_suspension
+            && !super::returned_struct_free::has_transient_scope_control(&func.body)
+            && !super::array_move::stmts_have_bdd_example(&func.body);
+        self.capture_snapshot_frees.clear();
         (self.fresh_text_lambdas, self.fresh_text_lambda_borrowed) = if self.block_array_release {
             super::array_move::fresh_text_lambda_locals(func, Some(&self.borrow_summary))
         } else {
@@ -4362,12 +4425,12 @@ impl<'a> MirLowerer<'a> {
             self.lower_stmt(stmt, func.contract.as_ref())?;
         }
 
+        // Deferred calls may still read a closure snapshot.
+        self.emit_deferred_blocks(func.contract.as_ref())?;
+
         // S1: release proven-unique array locals of the body list. The tail
         // value (never the array itself) is already computed.
         self.emit_block_array_releases(&func.body)?;
-
-        // Emit deferred blocks at end of function body (implicit return path)
-        self.emit_deferred_blocks(func.contract.as_ref())?;
 
         // Handle implicit returns and void function terminators
         let is_void = func.return_type == TypeId::VOID;
