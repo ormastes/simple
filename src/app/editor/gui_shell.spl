@@ -5,7 +5,7 @@
 # Routes editing through the same EditSession as TUI mode.
 # Phase 3: mouse drag/docking for dock panel reordering.
 
-use std.editor.common.gui_types.{GuiFrame, GuiEvent}
+use std.editor.common.gui_types.{GuiFrame, GuiEvent, GuiDockTab, GuiDockSection}
 use std.editor.view.diagnostics_panel.*
 use std.editor.view.lsp_result_panel.*
 use std.editor.view.lsp_popup.{LspHoverPopup, LspSignaturePopup}
@@ -26,7 +26,7 @@ use std.editor.extensions.host.{ExtensionHost}
 use std.editor.services.diagnostics.*
 use std.editor.services.md_search.*
 use std.editor.backend.gui_sdl_bridge.{gui_sdl_init, gui_sdl_shutdown, gui_sdl_present_frame, gui_sdl_poll}
-use std.editor.view.dock_zone.{dock_layout_tab_contains}
+use std.editor.view.dock_zone.{dock_pixel_drop_target, dock_pixel_tab_at, dock_pixel_zone_size, dock_pixel_layout_rect}
 use app.editor.editor_controller.{EditorController}
 use app.editor.profile_plan.{profile_apply, profile_sync_context, shell_view_ids}
 use app.editor.commands.{editor_dispatch_session}
@@ -132,7 +132,7 @@ fn gui_shell_run_sdl_profile(session: EditSession, profile: text):
         state.ctrl._poll_debug_dap_client()
         state.ctrl._poll_build()
         profile_sync_context(state.ctrl, profile)
-        val frame = gui_shell_render_frame(state)
+        val frame = gui_shell_render_frame(state, true)
         gui_shell_present_frame_sdl(window, frame)
 
         val event = gui_shell_poll_event_sdl()
@@ -872,67 +872,22 @@ fn gui_handle_mouse_up(state: GuiShellState, drag: DragState) -> DragState:
     _drag_state_new()
 
 fn gui_compute_drop_zone(state: GuiShellState, x: i64, y: i64) -> i64:
-    val w = state.config.initial_width
-    val h = state.config.initial_height
-    val dock = state.ctrl.session.dock_layout
-    if x < 0 or x >= w or y < 20 or y >= h - 20:
-        return -1
-    if y >= h - 20 - dock.bottom.size:
-        return DOCK_BOTTOM
-    if x < dock.left.size:
-        return DOCK_LEFT
-    if x >= w - dock.right.size:
-        return DOCK_RIGHT
-    -1
+    dock_pixel_drop_target(state.ctrl.session.dock_layout, state.config.initial_width, state.config.initial_height, x, y)
 
 fn gui_render_drop_overlay(state: GuiShellState, drag: DragState, width: i64, height: i64) -> text:
     if not drag.active:
         return ""
     if drag.drop_target_zone < 0:
         return ""
-    val dock = state.ctrl.session.dock_layout
-    var zone_style = ""
-    if drag.drop_target_zone == DOCK_LEFT:
-        zone_style = "left:0;top:20px;width:" + dock.left.size.to_text() + "px;bottom:20px"
-    elif drag.drop_target_zone == DOCK_RIGHT:
-        zone_style = "right:0;top:20px;width:" + dock.right.size.to_text() + "px;bottom:20px"
-    elif drag.drop_target_zone == DOCK_BOTTOM:
-        zone_style = "left:0;right:0;bottom:20px;height:" + dock.bottom.size.to_text() + "px"
-    else:
-        return ""
+    val zone_style = gui_shell_dock_zone_style(state, drag.drop_target_zone, width, height)
     "<div class=\"drop-overlay\" style=\"position:absolute;" + zone_style + ";background:rgba(0,120,215,0.3);pointer-events:none;\"></div>"
 
 fn _drag_hit_zone_tab(state: GuiShellState, zone: i64, x: i64, y: i64) -> text:
-    val w = state.config.initial_width
-    val h = state.config.initial_height
-    val tab_h = 28
-    val tab_w = 120
-    var zone_x = 0
-    var zone_y = 0
-    var zone_w = 0
-    if zone == DOCK_LEFT:
-        zone_x = 0
-        zone_y = 20
-        zone_w = state.ctrl.session.dock_layout.left_width_value()
-    elif zone == DOCK_RIGHT:
-        zone_w = state.ctrl.session.dock_layout.right_width_value()
-        zone_x = w - zone_w
-        zone_y = 20
-    elif zone == DOCK_BOTTOM:
-        zone_x = 0
-        zone_y = h - 20 - state.ctrl.session.dock_layout.bottom.size
-        zone_w = w
-    if x >= zone_x and x < zone_x + zone_w and y >= zone_y and y < zone_y + tab_h:
-        val panels: [DockPanel] = state.ctrl.session.dock_layout.visible_panels_in(zone)
-        val tab_index = (x - zone_x) / tab_w
-        if tab_index < panels.len():
-            val panel: DockPanel = panels[tab_index]
-            return panel.id
-    ""
+    dock_pixel_tab_at(state.ctrl.session.dock_layout, zone, state.config.initial_width, state.config.initial_height, x, y)
 
 
 
-fn gui_shell_render_frame(state: GuiShellState) -> GuiFrame:
+fn gui_shell_render_frame(state: GuiShellState, spatial_dock: bool = false) -> GuiFrame:
     val buffer = state.ctrl.active_buffer()
     var tab_bar = gui_render_tab_bar_html(state.ctrl.session)
     if tab_bar == "<div class=\"tab-bar\"></div>" and state.ctrl.session.documents.len() > 0:
@@ -983,10 +938,19 @@ fn gui_shell_render_frame(state: GuiShellState) -> GuiFrame:
     val view_ids = gui_shell_view_ids(state)
     val views_extra = if view_ids.len() > 0 then " | views: " + view_ids.join(" ") else: ""
     val status_html = "<div class=\"status\">" + mode_str + " | " + state.ctrl.status_msg + status_extra + views_extra + "</div>"
+    val legacy_panel_html = if state.ctrl.session.dock_layout.panel_zone(state.ctrl.session.dock_layout.active_right) < 0 then gui_render_side_panel_html(state, state.ctrl.session.dock_layout.active_right) else: ""
+    if spatial_dock:
+        return GuiFrame(
+            tab_bar_html: tab_bar,
+            file_tree_html: "",
+            editor_html: editor_html + hover_html + signature_html + legacy_panel_html,
+            status_html: status_html,
+            dock_sections: gui_shell_dock_sections(state, file_tree_html),
+            spatial_dock: true
+        )
     val left_dock_html = gui_render_dock_zone_html(state, DOCK_LEFT, file_tree_html)
     val right_dock_html = gui_render_dock_zone_html(state, DOCK_RIGHT, file_tree_html)
     val bottom_dock_html = gui_render_dock_zone_html(state, DOCK_BOTTOM, file_tree_html)
-    val legacy_panel_html = if state.ctrl.session.dock_layout.panel_zone(state.ctrl.session.dock_layout.active_right) < 0 then gui_render_side_panel_html(state, state.ctrl.session.dock_layout.active_right) else: ""
     GuiFrame(
         tab_bar_html: tab_bar,
         file_tree_html: left_dock_html,
@@ -1087,6 +1051,31 @@ fn gui_render_side_panel_html(state: GuiShellState, panel_id: text) -> text:
             right_panel_html = "<div class=\"outline-pane\">" + outline_content + "</div>"
     right_panel_html
 
+fn gui_shell_dock_zone_style(state: GuiShellState, zone: i64, width: i64, height: i64) -> text:
+    val rect = dock_pixel_layout_rect(state.ctrl.session.dock_layout, zone, width, height)
+    if zone == DOCK_BOTTOM:
+        val bottom = height - rect.y - rect.height
+        return "left:0;right:0;bottom:{bottom}px;height:{rect.height}px"
+    "left:{rect.x}px;top:{rect.y}px;width:{rect.width}px;height:{rect.height}px"
+
+fn gui_shell_dock_sections(state: GuiShellState, file_tree_html: text) -> [GuiDockSection]:
+    val dock = state.ctrl.session.dock_layout
+    var sections: [GuiDockSection] = []
+    for zone in [DOCK_LEFT, DOCK_RIGHT, DOCK_BOTTOM]:
+        val panels = dock.visible_panels_in(zone)
+        if panels.len() > 0:
+            val selected = dock.active_in(zone)
+            var active = panels[0].id
+            var tabs: [GuiDockTab] = []
+            for panel in panels:
+                tabs.push(GuiDockTab(id: panel.id, label: panel.label))
+                if panel.id == selected:
+                    active = selected
+            val body = if active == "file-tree" then file_tree_html else: gui_render_side_panel_html(state, active)
+            val size = dock_pixel_zone_size(dock, zone)
+            sections.push(GuiDockSection(zone: zone, size: size, tabs: tabs, active: active, body_html: body))
+    sections
+
 fn gui_render_dock_zone_html(state: GuiShellState, zone: i64, file_tree_html: text) -> text:
     val dock = state.ctrl.session.dock_layout
     val panels = dock.visible_panels_in(zone)
@@ -1099,15 +1088,9 @@ fn gui_render_dock_zone_html(state: GuiShellState, zone: i64, file_tree_html: te
             found = true
     if not found:
         active = panels[0].id
-    var zone_name = "left"
-    var style = "left:0;top:20px;width:" + dock.left.size.to_text() + "px;bottom:20px"
-    if zone == DOCK_RIGHT:
-        zone_name = "right"
-        style = "right:0;top:20px;width:" + dock.right.size.to_text() + "px;bottom:20px"
-    elif zone == DOCK_BOTTOM:
-        zone_name = "bottom"
-        style = "left:0;right:0;bottom:20px;height:" + dock.bottom.size.to_text() + "px"
-    var html = "<div class=\"dock-zone\" data-zone=\"" + zone_name + "\" style=\"position:absolute;" + style + "\"><div class=\"dock-tabs\">"
+    val zone_name = if zone == DOCK_LEFT then "left" else: (if zone == DOCK_RIGHT then "right" else: "bottom")
+    val style = gui_shell_dock_zone_style(state, zone, state.config.initial_width, state.config.initial_height)
+    var html = "<div class=\"dock-zone\" data-zone=\"" + zone_name + "\" style=\"position:absolute;" + style + "\"><div class=\"dock-tabs\" style=\"white-space:nowrap;overflow:hidden\">"
     for panel in panels:
         val active_class = if panel.id == active then " active" else: ""
         html = html + "<div class=\"dock-tab" + active_class + "\" data-panel=\"" + _gui_shell_escape_html(panel.id) + "\" style=\"display:inline-block;width:120px;height:28px\">" + _gui_shell_escape_html(panel.label) + "</div>"
@@ -1321,4 +1304,5 @@ fn _parse_mouse_coords(data: text) -> MouseCoords:
     val y_str = data.slice(comma_idx + 1, data.byte_len())
     MouseCoords(x: x_str.to_i64(), y: y_str.to_i64())
 
+export gui_shell_dock_sections, gui_shell_dock_zone_style
 export GuiFrame, GuiEvent, GuiShellState, DragState, MouseCoords, GuiShellEventResult, GuiTableCellPayload, gui_shell_new, gui_shell_apply_profile, gui_shell_render_frame, gui_shell_view_ids, gui_shell_run, gui_shell_run_sdl, gui_shell_run_profile, gui_shell_run_sdl_profile, gui_handle_mouse_down, gui_handle_mouse_move, gui_handle_mouse_up, gui_shell_handle_event, gui_render_diagnostics_table_html, gui_render_lsp_signature_popup_html, gui_render_lsp_hover_popup_html, gui_render_dock_zone_html, gui_render_side_panel_html
