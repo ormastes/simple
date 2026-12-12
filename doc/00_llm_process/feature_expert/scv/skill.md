@@ -323,9 +323,11 @@ coordinator RSS at `build-session: id=1` should be about 400 MiB.
 Measured on the interpreter lane (seed `test`): Ed25519 keypair/sign/verify
 cost ~1.3/2.4/5.5 s each (8/10/25 ms on the JIT) — the cost is interpretation,
 not the algorithm (a variable-time public-scalar path only saved ~4%). The
-dominant item02 cost is policy-pin digest recomputation: one
-`setup_item2_paged_policy()` ~15 s, `setup_item2_conflict_review` ~15 s,
-`db_paged_initialize` ~14 s. AC03 alone exceeds the 900 s per-file budget, so
+dominant item02 cost is `db_paged_apply`: ~240 s for ONE 1-op patch (open
+15 s, begin 25 s, four NeedKeys rounds of 40-60 s each, publish 12 s), because
+every `db_paged_transition_advance` re-runs `_paged_run` from scratch
+(deliberate re-authentication per round). Policy builders cost ~15 s each,
+`db_paged_initialize` ~14 s, `db_paged_current_row` ~25 s. AC03 alone exceeds the 900 s per-file budget, so
 the whole file times out after AC01/AC02. Isolated: AC01/02/05-10 pass, AC04
 fails at `SCVDB_GIT_OID` (competitor-replica reconcile,
 `git_settlement_transport.spl:103`). Fixtures fixed: AC07 cohort, settlement
