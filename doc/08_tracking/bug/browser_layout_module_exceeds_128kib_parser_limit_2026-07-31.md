@@ -105,3 +105,9 @@ above about a prior split that silently dropped 663 lines) — not something to
 attempt inside a mixed bug-sweep pass. No code changed by this note.
 
 **Revalidated 2026-11-02: still plausible because OPEN — pre-existing on origin/main, NOT introduced by the change; no merged fix commit with a passing regression is cited in this doc.**
+
+## Triage 2026-12-12 (browser layout group, origin/main d8ca16bcbed)
+Re-measured: `..._layout_engine.spl` 588,539 B, `..._layout_foundation.spl`
+296,140 B, `..._decl_apply.spl` 229,833 B, `..._paint_draw_ir.spl` 212,705 B,
+`..._core.spl` 185,286 B — all far over 131,072 B. Blocked: needs the dedicated
+lossless module-split lane described above (owner sequencing), not a bug-sweep edit.
