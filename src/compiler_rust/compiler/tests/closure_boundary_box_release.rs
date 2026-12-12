@@ -1251,10 +1251,10 @@ fn main() -> i64:
 #[test]
 fn reduce_answer_boxes_are_freed() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    // Base: 4000 (init + answer). The 2000 `init` boxes stay (todo 1124).
+    // Both fresh init and answer boxes die after a nonempty fold.
     let grown = float_growth(REDUCE_IN_LOOP);
     assert!(
-        grown <= 2000 + 100,
+        grown < 100,
         "2000 reduce calls left {grown} live HeapFloat boxes"
     );
     let grown = float_growth(REDUCE_EMPTY_IN_LOOP);

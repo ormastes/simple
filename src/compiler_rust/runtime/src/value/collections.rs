@@ -18,7 +18,7 @@ use super::heap::{
     unregister_heap_ptr_checked, HeapHeader, HeapObjectType,
 };
 use super::objects::{
-    rt_closure_func_ptr, rt_float_release_fresh, rt_option_map, ClosureCallFacts, rt_option_none, rt_option_some, RuntimeClosure, RuntimeEnum, RuntimeObject,
+    rt_closure_func_ptr, rt_float_release_fresh, rt_float_unscoped_token, rt_option_map, ClosureCallFacts, rt_option_none, rt_option_some, RuntimeClosure, RuntimeEnum, RuntimeObject,
 };
 use super::primitive_sort;
 use simple_simd::{clear_host_cpu_config_cache, detect_profile, host_cpu_config, SimdTier};
@@ -9216,12 +9216,13 @@ pub extern "C" fn rt_array_reduce(array: RuntimeValue, init: RuntimeValue, closu
     while i < rt_array_len(array) {
         let fresh_item = facts.consumes(1) && is_packed_f64_array(array);
         let item = rt_array_get(array, i);
+        let item_token = fresh_item.then(|| rt_float_unscoped_token(item));
         let next = func(closure, acc, item);
         if acc_owned && facts.consumes(0) {
             rt_float_release_fresh(acc);
         }
-        if fresh_item {
-            rt_float_release_fresh(item);
+        if let Some(token) = item_token {
+            rt_float_release_fresh(token);
         }
         acc = next;
         acc_owned = facts.fresh_result();
