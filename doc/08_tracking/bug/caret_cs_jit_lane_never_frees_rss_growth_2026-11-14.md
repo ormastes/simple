@@ -174,3 +174,30 @@ Fix plan (not landed): add a tuple arm to the returned-struct free pass (field =
 reads) and a block-end `rt_string_free` for fresh text `val` locals that never escape, each with
 a MIR-shape spec. Either needs a **compiler redeploy** (bootstrap) to reach `cs`; not attempted
 here because another session holds Stage 2 admission.
+
+### 2026-12-12 (later): magnitude correction — `[text]` arrays dominate, not tuples
+
+The tuple class above is real but small: ~83 B/tick x 20 ticks/s ~= 6 MB/h, about 1.5% of the
+observed 400-460 MB/h. Further bisection (same compiler, same flags):
+
+| loop body | iters | max RSS | per iter |
+|---|---|---|---|
+| `var r: [text] = []; 20x r.push("row")` (literals, never returned) | 20k | 33.3 MB | **~1.6 KB** |
+| same with `r.push("row " + k.to_string())` | 20k | 39.9 MB | ~1.9 KB |
+| `val rr = rows_ret(i)` (returns that `[text]`) | 20k / 40k | 41.4 / 78.7 MB | **~1.9 KB, linear** |
+| `val (a, b) = pair(7)` (destructuring, the cs shape) | 1M | 83.8 MB | ~83 B |
+| `var r: [i64] = []; r.push(i)` | 1M | 1.5 MB | flat |
+
+So the dominant class is a **text-element array** built by push in a loop body: its buffer is
+never released, while a primitive-element array is. In `returned_struct_free_v1.spl` the
+push-filled `var r: [T] = []` arm (modes 4/5, `maybe_register_array_let_v1`) and the returned
+fresh-array arm are admitted only when `rsf_array_prim_elem_v1` / `RSF_PRIM_LAYOUT_V1` holds,
+so `[text]` never registers a release. This matches `cs_frame_rows` (a `[text]` frame rebuilt
+every second) far better than the tuple class.
+
+Revised fix plan: admit `[text]` in the push-filled and fresh-return array arms, freeing the
+buffer plus elements that are provably fresh (concat / `to_string()` results) and the buffer only
+otherwise; then the tuple arm (including destructuring lets). Not landed: the native specs
+(`test/01_unit/compiler/mir/*_native_spec.spl`) build through `SIMPLE_NATIVE_COMPILER`, i.e. a
+deployed compiler, so a source change to this 6k-line escape analysis cannot be exercised
+without a compiler redeploy (bootstrap), which was off-limits during this session.
