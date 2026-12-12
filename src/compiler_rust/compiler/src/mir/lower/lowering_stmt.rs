@@ -3005,43 +3005,20 @@ impl<'a> MirLowerer<'a> {
                     _ => None,
                 };
 
-                // A value-struct element binds by value. When the loop variable
-                // is only read through scalar field chains, is never mutated or
-                // handed out, and the collection is not mutated in the body,
-                // reading the element in place observes the same words and the
-                // per-iteration `AggregateCopy` (`rt_alloc`) is skipped.
-                // Otherwise (field write `v.x = ...`, escape, capture, or a
-                // body that mutates the collection) the private copy is
-                // required so writes cannot leak into the array.
-                let elide_for_struct_copy = if !self.copies_as_value_struct(element_ty) {
-                    true
-                } else if let Some(p) = pattern_local {
-                    let summary = &self.borrow_summary;
-                    let root_captured = super::array_move::place_root_local_pub(iterable)
-                        .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
-                    let source = match &iterable.kind {
-                        HirExprKind::MethodCall { receiver, method, args, .. }
-                            if method == "enumerate" && args.is_empty() =>
-                        {
-                            receiver.as_ref()
-                        }
-                        _ => iterable,
-                    };
-                    super::returned_struct_free::mentions_are_scalar_field_reads(body, *p)
-                        && super::array_move::local_never_mutated_or_escaping(
-                            body,
-                            *p,
-                            &super::array_move::EscapeExempt::default(),
-                        )
-                        && !super::array_move::stmts_may_change_place_with_captures(
-                            body,
-                            source,
-                            &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
-                            root_captured,
-                        )
-                } else {
-                    false
-                };
+                // Only a loop variable that the body assigns, field-writes,
+                // or calls a method on needs the private copy (so `v.x = ...`
+                // and `v.bump()` cannot write through into the array). The
+                // per-iteration `AggregateCopy` is shallow
+                // and the copy's fields are released at iteration end, so
+                // copying a read-only or merely escaping binding left the
+                // source element's array fields dangling: the Stage 2 compiler
+                // segfaulted in `mir_unproven_call_origin_sites_v1`
+                // (doc/08_tracking/bug/seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12.md).
+                let elide_for_struct_copy = !self.copies_as_value_struct(element_ty)
+                    || !pattern_local.is_some_and(|p| {
+                        super::array_move::stmts_assign_local(body, p)
+                            || super::array_move::stmts_call_method_on_local(body, p)
+                    });
 
                 // Load current index and get element
                 let element = self.with_func(|func, current_block| {
