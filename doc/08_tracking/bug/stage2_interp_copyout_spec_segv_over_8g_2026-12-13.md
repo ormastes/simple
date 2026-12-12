@@ -11,7 +11,7 @@ wall time 2973 s, Stage 2 compile peak 1.22 GB.
 It runs specs through `run` (it has no `test` command), under an 8 GiB cap:
 - `interpreter_mut_param_copyout_spec` crashes with SIGSEGV (rc 139) right after all
   801 modules lower and the enum-contract pass, before any of the 50 examples runs.
-  It crashed again with a 1 GiB stack, so this is not a plain stack overflow. No core
+  It crashed again with a 1 GiB stack, which rules out only a main-thread stack overflow. No core
   dump was captured.
 - Every Stage 2 spec run hit the 8 GiB cap (8.36–8.41 GB peak). That breaks the
   6 GB owner rule.
