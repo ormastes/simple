@@ -75,7 +75,7 @@ expect(mixed_tagged_match(method_result[0], 1.0)).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 14 lines folded for reproduction.
+Runnable source: 18 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -93,6 +93,10 @@ expect(mixed_tagged_match(inserted[0], -3.0)).to_equal(true)
 val extended = mixed_extend_numeric([-2, 2.25])
 expect(extended.len()).to_equal(3)
 expect(mixed_tagged_match(extended[1], -2.0)).to_equal(true)
+val temp_inserted = mixed_insert_temporary(3)
+expect(mixed_tagged_match(temp_inserted[0], 3.0)).to_equal(true)
+val temp_extended = mixed_extend_temporary([4])
+expect(mixed_tagged_match(temp_extended[1], 4.0)).to_equal(true)
 ```
 
 </details>

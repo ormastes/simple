@@ -470,6 +470,29 @@ fn eval_array_mutator_args(
     Ok((item, idx, second))
 }
 
+/// Mutate a copy of a floating array expression that has no writable place.
+/// Both dispatch paths validate and evaluate operands in the same order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn checked_array_copy_mutation(
+    source: &[Value],
+    method: &str,
+    args: &[simple_parser::ast::Argument],
+    element: crate::interpreter::numeric_array::NumericKind,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    let (item, index, second) =
+        eval_array_mutator_args(method, args, Some(element), env, functions, classes, enums, impl_methods)?;
+    let mut values = source.to_vec();
+    Ok(match apply_array_mutation_in_place(method, &mut values, item, index, second)? {
+        Some(result) => result,
+        None => Value::array(values),
+    })
+}
+
 /// Evaluate (and validate) the operands of a `DICT_MUTATING_METHODS` call
 /// BEFORE the leaf is touched, so a rejected `merge` argument leaves the dict
 /// untouched exactly as the functional path did. Shared by the place-mutation

@@ -1287,6 +1287,15 @@ pub(crate) fn evaluate_method_call(
             }
         }
         Value::Array(arr) => {
+            if matches!((method, args.len()), ("insert" | "set", 2) | ("extend", 1)) {
+                if let Some(element) = crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                    .and_then(|kind| kind.float_element())
+                {
+                    return crate::interpreter::interpreter_helpers::patterns::checked_array_copy_mutation(
+                        arr, method, args, element, env, functions, classes, enums, impl_methods,
+                    );
+                }
+            }
             if matches!(method, "contains" | "has" | "index_of" | "push" | "append") && args.len() == 1 {
                 use crate::interpreter::numeric_array::{float_integer_eq, static_kind, NumericKind};
                 if let Some(elem) = static_kind(receiver, env, functions, classes).and_then(|kind| kind.float_element()) {
