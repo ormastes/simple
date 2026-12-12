@@ -3013,8 +3013,30 @@ impl<'a> MirLowerer<'a> {
                 // Otherwise (field write `v.x = ...`, escape, capture, or a
                 // body that mutates the collection) the private copy is
                 // required so writes cannot leak into the array.
+                //
+                // `for k in d.keys()` over a struct-keyed Dict binds the
+                // dict's OWN key block whenever `k` is never written through:
+                // native dict keys that are struct blocks hash and compare by
+                // address (runtime_native.c rt_core_dict_hash), so a private
+                // copy made `d[k]` miss and read back nil. That crashed Stage 2
+                // in `mir_unproven_call_origin_sites_v1`
+                // (`for key in module.functions.keys(): module.functions[key]`),
+                // SIGSEGV on the nil MirFunction; see
+                // doc/08_tracking/bug/stage2_for_keys_struct_key_copy_misses_dict_2026-12-12.md
+                let iterates_dict_keys = matches!(
+                    &iterable.kind,
+                    HirExprKind::MethodCall { receiver, method, args, .. }
+                        if method == "keys"
+                            && args.is_empty()
+                            && self
+                                .type_registry
+                                .and_then(|tr| tr.get(receiver.ty))
+                                .is_some_and(|ty| matches!(ty, HirType::Dict { .. }))
+                );
                 let elide_for_struct_copy = if !self.copies_as_value_struct(element_ty) {
                     true
+                } else if let (true, Some(p)) = (iterates_dict_keys, pattern_local) {
+                    super::array_move::local_never_assigned(body, *p)
                 } else if let Some(p) = pattern_local {
                     let summary = &self.borrow_summary;
                     let root_captured = super::array_move::place_root_local_pub(iterable)

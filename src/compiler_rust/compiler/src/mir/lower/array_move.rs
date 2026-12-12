@@ -5459,6 +5459,14 @@ pub(super) fn local_never_mutated_or_escaping(body: &[HirStmt], p: usize, ex: &E
     !stmts_assign_local(body, p)
 }
 
+/// `p` is never the target (or the root of a field-chain target) of an
+/// assignment in `body`. The `for k in d.keys()` copy gate uses it: a key may
+/// escape into a dict lookup, but a write through `k.f = ..` would land in the
+/// dict's own stored key block.
+pub(super) fn local_never_assigned(body: &[HirStmt], p: usize) -> bool {
+    !stmts_assign_local(body, p)
+}
+
 fn stmts_assign_local(stmts: &[HirStmt], p: usize) -> bool {
     stmts.iter().any(|stmt| {
         if let HirStmt::Assign { target, .. } = stmt {
