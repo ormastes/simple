@@ -1592,24 +1592,49 @@ impl<'a> MirLowerer<'a> {
             // Todo 1125: a fresh text argument in a parameter the untyped
             // lambda only reads (`fresh_text_lambda_borrowed_params`) dies
             // with the call; one it returns, stores or forwards is kept.
-            let mut text_arg_drops: Vec<VReg> = Vec::new();
-            if let HirExprKind::Local(idx) = &callee.kind {
-                if let Some(borrowed) = self.fresh_text_lambda_borrowed.get(idx) {
-                    for (pos, arg) in args.iter().enumerate() {
-                        let Some(&reg) = raw_arg_regs.get(pos) else {
-                            continue;
-                        };
-                        if arg.ty == TypeId::STRING
-                            && arg_regs.get(pos) == Some(&reg)
-                            && reg != callee_reg
-                            && borrowed.get(pos).copied().unwrap_or(false)
-                            && self.is_owned_fresh_text(arg, reg)
-                            && !text_arg_drops.contains(&reg)
-                        {
-                            text_arg_drops.push(reg);
-                        }
-                    }
+            let borrowed = match callee.kind {
+                HirExprKind::Local(idx) => self.fresh_text_lambda_borrowed.get(&idx),
+                _ => None,
+            };
+            let dynamic_proof = borrowed.is_none()
+                && args.len() <= crate::mir::LambdaBoundaryFacts::MAX_PARAMS
+                && self.fresh_text_runtime_result_ok("rt_closure_borrows_text")
+                && self.fresh_text_runtime_result_ok("rt_closure_new_text_borrow");
+            let mut text_arg_drops = Vec::new();
+            let mut dynamic_args = Vec::new();
+            for (pos, arg) in args.iter().enumerate() {
+                let reg = raw_arg_regs[pos];
+                if arg.ty != TypeId::STRING || arg_regs[pos] != reg
+                    || reg == callee_reg || !self.is_owned_fresh_text(arg, reg)
+                    || arg_regs.iter().filter(|&&other| other == reg).count() != 1 {
+                    continue;
                 }
+                if borrowed.is_some_and(|marks| marks.get(pos) == Some(&true)) {
+                    text_arg_drops.push(reg);
+                } else if dynamic_proof {
+                    dynamic_args.push((pos, reg));
+                }
+            }
+            // Snapshot the actual target's proof while the call still holds the
+            // closure. A factory result or a callback parameter can change per call.
+            let mut guarded_drops = Vec::new();
+            for (pos, value) in dynamic_args {
+                let guard = self.with_func(|func, current_block| {
+                    let requested = func.new_vreg();
+                    let guard = func.new_vreg();
+                    let insts = &mut func.block_mut(current_block).unwrap().instructions;
+                    insts.push(MirInst::ConstInt {
+                        dest: requested,
+                        value: crate::mir::LambdaBoundaryFacts::arity_field(args.len()) | (1i64 << pos),
+                    });
+                    insts.push(MirInst::Call {
+                        dest: Some(guard),
+                        target: CallTarget::from_name("rt_closure_borrows_text"),
+                        args: vec![callee_reg, requested],
+                    });
+                    guard
+                })?;
+                guarded_drops.push((guard, value));
             }
 
             let dest = self.with_func(|func, current_block| {
@@ -1632,6 +1657,25 @@ impl<'a> MirLowerer<'a> {
                 }
                 dest
             })?;
+            for (guard, value) in guarded_drops {
+                let (release, resume) = self.with_func(|func, current_block| {
+                    let release = func.new_block();
+                    let resume = func.new_block();
+                    func.block_mut(current_block).unwrap().terminator = crate::mir::Terminator::Branch {
+                        cond: guard,
+                        then_block: release,
+                        else_block: resume,
+                    };
+                    func.block_mut(release).unwrap().instructions.push(MirInst::Drop {
+                        value,
+                        ty: TypeId::STRING,
+                    });
+                    (release, resume)
+                })?;
+                self.set_current_block(release)?;
+                self.finalize_block_jump(resume)?;
+                self.set_current_block(resume)?;
+            }
             // Todo 1125: a call of a lambda local whose every result is a
             // fresh string (`fresh_text_lambdas`).
             if matches!(&callee.kind, HirExprKind::Local(idx) if self.fresh_text_lambdas.contains(idx))

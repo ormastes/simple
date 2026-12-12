@@ -179,9 +179,11 @@ impl<'a> MirLowerer<'a> {
             })
             .collect();
 
+        let text_runtime_available = self.fresh_text_runtime_result_ok("rt_closure_new_text_borrow")
+            && self.fresh_text_runtime_result_ok("rt_closure_borrows_text");
         let boundary_facts = self
             .struct_releases
-            .then(|| lambda_boundary_facts(params, param_local_indices, body));
+            .then(|| lambda_boundary_facts(params, param_local_indices, body, text_runtime_available.then_some(&self.borrow_summary)));
 
         self.with_func(|func, current_block| {
             if let Some(facts) = boundary_facts {
@@ -336,6 +338,7 @@ fn lambda_boundary_facts(
     params: &[(String, TypeId)],
     param_local_indices: &[usize],
     body: &HirExpr,
+    borrow: Option<&super::array_move::BorrowSummary>,
 ) -> crate::mir::LambdaBoundaryFacts {
     let consumed_params = params
         .iter()
@@ -358,7 +361,33 @@ fn lambda_boundary_facts(
         }
         _ => false,
     };
+    // Publish a fact only for a known scalar query on the actual text parameter.
+    // Nothing in this body can store or return its receiver. Other bodies keep
+    // their existing local analysis and carry no cross-function ownership proof.
+    let borrowed_text_word = borrow.map_or(0, |borrow| {
+        use crate::hir::{HirExprKind, HirStmt};
+        let query = match &body.kind {
+            HirExprKind::Block(stmts) => match stmts.as_slice() {
+                [HirStmt::Expr(expr) | HirStmt::Return(Some(expr))] => expr,
+                _ => return 0,
+            },
+            _ => body,
+        };
+        let HirExprKind::MethodCall { receiver, method, args, .. } = &query.kind else { return 0; };
+        let HirExprKind::Local(idx) = receiver.kind else { return 0; };
+        if params.len() > crate::mir::LambdaBoundaryFacts::MAX_PARAMS
+            || !args.is_empty() || !matches!(method.as_str(), "len" | "length" | "is_empty")
+            || borrow.shadows(method) || borrow.shadows("rt_len") {
+            return 0;
+        }
+        let Some(pos) = param_local_indices.iter().position(|local| *local == idx) else { return 0; };
+        if !matches!(params[pos].1, TypeId::STRING | TypeId::ANY) {
+            return 0;
+        }
+        crate::mir::LambdaBoundaryFacts::arity_field(params.len()) as u16 | (1 << pos)
+    });
     crate::mir::LambdaBoundaryFacts {
+        borrowed_text_word,
         consumed_params,
         fresh_result,
     }

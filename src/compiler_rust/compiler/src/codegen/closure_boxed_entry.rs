@@ -565,6 +565,7 @@ pub fn named_fn_value_targets(mir: &crate::mir::MirModule) -> Vec<String> {
 pub fn fn_value_thunk_facts(params: &[TypeId], ret: TypeId) -> crate::mir::LambdaBoundaryFacts {
     let is_float = |ty: TypeId| matches!(ty, TypeId::F32 | TypeId::F64);
     crate::mir::LambdaBoundaryFacts {
+        borrowed_text_word: 0,
         consumed_params: params.iter().map(|ty| is_float(*ty)).collect(),
         fresh_result: is_float(ret),
     }

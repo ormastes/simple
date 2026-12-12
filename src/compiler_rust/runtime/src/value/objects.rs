@@ -196,6 +196,26 @@ pub extern "C" fn rt_closure_new(func_ptr: *const u8, capture_count: u32) -> Run
     }
 }
 
+/// Construct a closure whose compiled entry proves the text argument is only read.
+#[no_mangle]
+pub extern "C" fn rt_closure_new_text_borrow(func_ptr: *const u8, capture_count: u32, word: i64) -> RuntimeValue {
+    let value = rt_closure_new(func_ptr, capture_count);
+    if let Some(closure) = get_typed_ptr_mut::<RuntimeClosure>(value, HeapObjectType::Closure) {
+        unsafe { (*closure).reserved = (word as u32) << 16 };
+    }
+    value
+}
+
+/// Query before the call, while its closure is live. The requested word includes
+/// the complete arity and one position, so extra and missing arguments refuse.
+#[no_mangle]
+pub extern "C" fn rt_closure_borrows_text(closure: RuntimeValue, requested: i64) -> i64 {
+    let Some(ptr) = get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure) else { return 0; };
+    let word = unsafe { ((*ptr).reserved >> 16) as i64 };
+    let mask = (1 << CLOSURE_FACTS_ARITY_SHIFT) - 1;
+    i64::from(word & !mask == requested & !mask && word & requested & mask != 0)
+}
+
 /// Set a captured variable in a closure
 #[no_mangle]
 pub extern "C" fn rt_closure_set_capture(closure: RuntimeValue, index: u32, value: RuntimeValue) -> bool {
@@ -244,7 +264,7 @@ pub extern "C" fn rt_closure_set_boundary_facts(closure: RuntimeValue, facts: i6
         return 0;
     };
     unsafe {
-        (*clos).reserved = (facts as u64 & 0xFFFF) as u32;
+        (*clos).reserved = ((*clos).reserved & 0xFFFF_0000) | (facts as u32 & 0xFFFF);
     }
     1
 }
@@ -253,7 +273,7 @@ pub extern "C" fn rt_closure_set_boundary_facts(closure: RuntimeValue, facts: i6
 /// without facts or a value that is not a closure.
 #[no_mangle]
 pub extern "C" fn rt_closure_boundary_facts(closure: RuntimeValue) -> i64 {
-    get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure).map_or(0, |p| unsafe { (*p).reserved as i64 })
+    get_typed_ptr::<RuntimeClosure>(closure, HeapObjectType::Closure).map_or(0, |p| unsafe { ((*p).reserved & 0xFFFF) as i64 })
 }
 
 /// Layout of the boundary-facts word (the compiler's

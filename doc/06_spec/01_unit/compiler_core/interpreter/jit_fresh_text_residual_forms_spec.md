@@ -1,0 +1,260 @@
+# Jit Fresh Text Residual Forms Specification
+
+> Tests covering seed JIT frees residual fresh-text forms (todo 1125).
+
+| Tests | Active | Skipped | Pending |
+|-------|--------|---------|--------:|
+| 8 | 8 | 0 | 0 |
+
+<details>
+<summary>Full Scenario Manual</summary>
+
+# Jit Fresh Text Residual Forms Specification
+
+## Scenarios
+
+### seed JIT frees residual fresh-text forms (todo 1125)
+
+#### count needle and replace pattern/replacement from fresh calls
+
+- Verify: 1000 iterations leave the live-string count flat
+   - Expected: p_method_text_args(w, 1000) equals `8000`
+   - Expected: live_strings() - before <= 10 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Verify: 1000 iterations leave the live-string count flat")
+val w = "b" + "c"
+val before = live_strings()
+# Count yields zero. Replacing the literal and fresh patterns yields five and three bytes.
+expect(p_method_text_args(w, 1000)).to_equal(8000)
+expect(live_strings() - before <= 10).to_equal(true)
+```
+
+</details>
+
+#### negative: a user count/substring method keeps its argument and returns its field
+
+- Verify: the shadowed method still runs and the kept needle reads back
+   - Expected: acc equals `100 * (1 + 3)`
+   - Expected: STASH.len() equals `100`
+   - Expected: STASH[0] equals `bc!`
+   - Expected: sc.s equals `abc`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Verify: the shadowed method still runs and the kept needle reads back")
+STASH = []
+val sc = ShadowCount(s: "ab" + "c")
+val w = "b" + "c"
+var acc = 0
+var i = 0
+while i < 100:
+    acc = acc + sc.count(bang(w)) + sc.substring(0).len()
+    i = i + 1
+churn()
+expect(acc).to_equal(100 * (1 + 3))
+expect(STASH.len()).to_equal(100)
+expect(STASH[0]).to_equal("bc!")
+expect(sc.s).to_equal("abc")
+```
+
+</details>
+
+#### fresh text passed to an untyped lambda parameter that is only read
+
+- Verify: 1000 calls leave the live-string count flat
+   - Expected: p_lambda_borrowed_arg(w, 1000) equals `4000`
+   - Expected: live_strings() - before <= 10 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Verify: 1000 calls leave the live-string count flat")
+val w = "ab" + "a"
+val before = live_strings()
+# "aba!" len 4 + index_of("a") 0 = 4
+expect(p_lambda_borrowed_arg(w, 1000)).to_equal(4000)
+expect(live_strings() - before <= 10).to_equal(true)
+```
+
+</details>
+
+#### negative: an untyped lambda returning or storing its argument keeps it alive
+
+- Verify: returned and stored arguments read back after churn
+   - Expected: out.len() equals `100`
+   - Expected: out[0] equals `abc!`
+   - Expected: STASH.len() equals `100`
+   - Expected: STASH[99] equals `abck!`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 9 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Verify: returned and stored arguments read back after churn")
+STASH = []
+val w = "ab" + "c"
+val out = p_lambda_keeping_arg(w, 100)
+churn()
+expect(out.len()).to_equal(100)
+expect(out[0]).to_equal("abc!")
+expect(STASH.len()).to_equal(100)
+expect(STASH[99]).to_equal("abck!")
+```
+
+</details>
+
+#### untyped lambda result as a bare builtin receiver and bound by val
+
+- Verify: 1000 iterations leave the live-string count flat
+   - Expected: p_untyped_lambda_uses(w, 1000) equals `8000`
+   - Expected: live_strings() - before <= 10 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Verify: 1000 iterations leave the live-string count flat")
+val w = "ab" + "c"
+val before = live_strings()
+expect(p_untyped_lambda_uses(w, 1000)).to_equal(8000)
+expect(live_strings() - before <= 10).to_equal(true)
+```
+
+</details>
+
+#### negative: an alias of an untyped val-bound lambda result keeps the string
+
+- Verify: the alias reads back after churn
+   - Expected: out.len() equals `100`
+   - Expected: out[0] equals `abc!`
+   - Expected: out[99] equals `abc!`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Verify: the alias reads back after churn")
+val out = p_untyped_lambda_alias("ab" + "c", 100)
+churn()
+expect(out.len()).to_equal(100)
+expect(out[0]).to_equal("abc!")
+expect(out[99]).to_equal("abc!")
+```
+
+</details>
+
+#### whole-string substring as receiver, call result and val
+
+- Verify: 1000 iterations leave the live-string count flat
+   - Expected: p_substring(w, 1000) equals `7000`
+   - Expected: live_strings() - before <= 10 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Verify: 1000 iterations leave the live-string count flat")
+val w = "ab" + "c"
+val before = live_strings()
+# count(w) = 1 + cut len 3 + s len 3 = 7
+expect(p_substring(w, 1000)).to_equal(7000)
+expect(live_strings() - before <= 10).to_equal(true)
+```
+
+</details>
+
+#### releases fresh text read by a callback parameter at its actual target
+
+- Pass fresh slices and call results through the same parameter to two targets
+   - Expected: callback_arg(length, w, 1000) equals `5000`
+   - Expected: live_strings() - before <= 10 is true
+   - Expected: callback_arg(keep, w, 2) equals `10`
+   - Expected: STASH.len() equals `4`
+   - Expected: live_strings() - before >= 4 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 12 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Pass fresh slices and call results through the same parameter to two targets")
+val w = "a" + "b"
+val length: fn(text) -> i64 = \s: s.len()
+val before = live_strings()
+expect(callback_arg(length, w, 1000)).to_equal(5000)
+expect(live_strings() - before <= 10).to_equal(true)
+STASH = []
+val keep: fn(text) -> i64 = \s: retaining_length(s)
+expect(callback_arg(keep, w, 2)).to_equal(10)
+expect(STASH.len()).to_equal(4)
+# The retained strings are heap allocations in their own right.
+expect(live_strings() - before >= 4).to_equal(true)
+```
+
+</details>
+
+## At a Glance
+
+| Field | Value |
+|-------|-------|
+| Category | Compiler |
+| Status | Active |
+| Source | `test/01_unit/compiler_core/interpreter/jit_fresh_text_residual_forms_spec.spl` |
+| Updated | 2026-12-12 |
+| Generator | `simple spipe-docgen` (Simple) |
+
+## Overview
+
+Tests covering seed JIT frees residual fresh-text forms (todo 1125).
+- seed JIT frees residual fresh-text forms (todo 1125)
+
+## Scenario Summary
+
+| Metric | Count |
+|--------|------:|
+| Total scenarios | 8 |
+| Active scenarios | 8 |
+| Slow scenarios | 0 |
+| Skipped scenarios | 0 |
+| Pending scenarios | 0 |
+
+
+</details>

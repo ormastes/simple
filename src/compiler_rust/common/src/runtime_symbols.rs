@@ -750,6 +750,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_closure_release_fresh",
     "rt_closure_unscoped",
     "rt_closure_boundary_facts",
+    "rt_closure_new_text_borrow",
+    "rt_closure_borrows_text",
     "rt_closure_retain",
     "rt_closure_release",
     // Enum operations
