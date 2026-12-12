@@ -1,5 +1,7 @@
 # Windows DevHub browser-shell launch gap (2026-10-30)
 
+Status: source fix authored 2026-12-12; Windows runtime launch UNRUN (needs a Windows host).
+
 ## Observation
 
 Static inspection of `src/app/devhub/gui_server.spl` shows that the browser
@@ -33,3 +35,12 @@ browser mode. Confirm the browser opens the loopback page, `/api/status`
 returns the ready record, and the server remains alive. Also exercise the
 documented open-failure path to confirm the URL remains usable manually. Do
 not close this item based only on the Electron-shell launch or static checks.
+
+## Fix 2026-12-12 (work/browser-launch-ui-20261212)
+
+`shell_open.open_url_command_for_platform` now has a Windows provider
+(`cmd /c start "" <url>`). `src/app/devhub/gui_server.spl` `_devhub_gui_open`
+falls back to it when `platform_name() == "windows"` and no Unix opener exists,
+spawning asynchronously so the loopback server stays up. The manual-open message
+is still printed if no opener resolves. Per the unblock evidence above, this is
+not closed until a real Windows launch is exercised.

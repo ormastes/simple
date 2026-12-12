@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 ## Status
-Open.
+Resolved (2026-12-12, verified by source inspection).
 
 ## Severity
 Medium-High — misleading documentation undermines diagnosing known hang bug.
@@ -27,3 +27,12 @@ During known CSS-quadratic first-frame hang, operator following documented comme
 ## Next Step
 Either re-add instrumentation via new std.debug stage tracer (P0 module in progress) and fix comment, or remove lying comment. Known issue: stage-logging was added earlier 2026-07-05 but lost (likely parallel-session working-copy clobber). Separately: add M9 smoke test to verify `_has_buffered_mouse` field read behavior.
 
+
+## Resolution 2026-12-12 (work/browser-launch-ui-20261212)
+
+Verified at origin/main d8ca16bcbed: the lying `browser_stage_log` comment is gone.
+`src/app/ui.browser/main.spl:85-88` now points at std.diag's `dbg_stage("browser", ...)`,
+and `src/app/ui.browser/app.spl` really emits it (`use std.diag.{dbg_stage}` line 16;
+stages parse_start/parse_done/backend_create_*/window_created/first_frame_*/capture_written,
+lines 143-236, plus shared_wm_init_start line 629). Comment and code agree. The M9
+`_has_buffered_mouse` side note remains an unverified hypothesis, not part of this bug.
