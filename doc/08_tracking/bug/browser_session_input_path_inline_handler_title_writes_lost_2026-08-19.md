@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - Date: 2026-08-19
-- Status: OPEN
+- Status: FIXED (closed 2026-11-13; see resolution section at end — header reconciled 2026-12-12)
 - Found while: fixing `[browser-session] ReferenceError: i is not defined / all is not defined`
   (JS engine scope-chain + missing String()/Number()/Boolean(), now fixed — see
   `test/01_unit/lib/js/function_scope_chain_and_global_constructors_spec.spl`)
