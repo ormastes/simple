@@ -10,6 +10,9 @@
 #   used_tags(html_text)       -> [text]        (unique lowercase tag names present)
 #   list_elements(html_text)   -> [text]        (lines: "tag id=... class=...")
 #   add_element(html_text, parent, new_tag, id, inner_text) -> text
+#   hydrate(html_text, root_id, event_name, action) -> text
+
+use common.web.html_escape.{html_escape_core}
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -111,6 +114,18 @@ fn add_element(html_text: text, parent_tag: text, new_tag: text, id: text, inner
             return _inject_before_close(html_text, "body", new_elem)
     _inject_before_close(html_text, target, new_elem)
 
+# Hydrate an existing element without replacing its server-rendered subtree.
+# Event bindings remain declarative so the client event bridge can attach them
+# without executing inline script from the document.
+fn hydrate(html_text: text, root_id: text, event_name: text, action: text) -> text:
+    if root_id.len() == 0:
+        return html_text
+    var attrs = " data-hydrated=\"true\""
+    if event_name.len() > 0:
+        attrs = attrs + " data-hydrated-event=\"" + html_escape_core(event_name) + "\""
+        attrs = attrs + " data-hydrated-action=\"" + html_escape_core(action) + "\""
+    _inject_attributes_by_id(html_text, root_id, attrs)
+
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
@@ -124,6 +139,28 @@ fn _inject_before_close(html: text, tag: text, content: text) -> text:
     else:
         html.slice(0, pos) + content + "\n" + html.slice(pos, html.byte_len())
 
+fn _inject_attributes_by_id(html: text, element_id: text, attrs: text) -> text:
+    var pos = 0
+    val n = html.len()
+    while pos < n:
+        val lt = _find_char(html, "<", pos)
+        if lt < 0:
+            return html
+        val after = lt + 1
+        if after >= n:
+            return html
+        val ch = html.char_at(after)
+        val gt = _find_char(html, ">", after)
+        if gt < 0:
+            return html
+        if ch != "/" and ch != "!" and ch != "?":
+            val fragment = html.slice(after, gt)
+            if _attr_val(fragment, "id") == element_id:
+                val insertion = if gt > after and html.char_at(gt - 1) == "/": gt - 1 else: gt
+                return html.slice(0, insertion) + attrs + html.slice(insertion, html.byte_len())
+        pos = gt + 1
+    html
+
 # Extract lowercase tag name from a tag fragment (text between < and >
 # with the leading < removed). Stops at first space, /, or >.
 fn _extract_tag_name(fragment: text) -> text:
@@ -136,26 +173,40 @@ fn _extract_tag_name(fragment: text) -> text:
         end = end + 1
     _to_lower(fragment)
 
-# Get an attribute value by name from a tag fragment (text between < and >).
+fn _find_attr_start(fragment: text, needle: text) -> i64:
+    var from = 0
+    while from <= fragment.len():
+        val pos = _index_of_str(fragment, needle, from)
+        if pos < 0:
+            return -1
+        if pos == 0:
+            return pos
+        val before = fragment.char_at(pos - 1)
+        if before == " " or before == "\t" or before == "\n" or before == "\r":
+            return pos
+        from = pos + 1
+    -1
+
+# Get an attribute value by exact name from a tag fragment (text between < and >).
 fn _attr_val(fragment: text, attr_name: text) -> text:
     val needle_dq = attr_name + "=" + "\""
     val needle_sq = attr_name + "=" + "'"
     val needle_uq = attr_name + "="
-    var pos = _index_of_str(fragment, needle_dq, 0)
+    var pos = _find_attr_start(fragment, needle_dq)
     if pos >= 0:
         val start = pos + needle_dq.len()
         val close = _index_of_str(fragment, "\"", start)
         if close >= 0:
             return fragment.slice(start, close)
         return ""
-    pos = _index_of_str(fragment, needle_sq, 0)
+    pos = _find_attr_start(fragment, needle_sq)
     if pos >= 0:
         val start = pos + needle_sq.len()
         val close = _index_of_str(fragment, "'", start)
         if close >= 0:
             return fragment.slice(start, close)
         return ""
-    pos = _index_of_str(fragment, needle_uq, 0)
+    pos = _find_attr_start(fragment, needle_uq)
     if pos >= 0:
         val start = pos + needle_uq.len()
         var end = start
@@ -238,3 +289,4 @@ export html_serialize
 export used_tags
 export list_elements
 export add_element
+export hydrate
