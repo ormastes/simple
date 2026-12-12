@@ -540,6 +540,48 @@ impl CraneliftCodegenState:
             case Copy(local) | Move(local): self.unsigned_locals[local.id] ?? false
             case Const(_, type_): mir_type_is_unsigned(type_)
 
+    me cranelift_int_width(value: i64) -> i64:
+        """Cranelift integer type of an SSA value in this lane.
+
+        Declared MIR types are not reliable here (Load yields I64 whatever the
+        destination says). `uextend` returns its input handle unchanged when the
+        value already has the requested type; probing widest first keeps every
+        emitted probe instruction valid."""
+        if cranelift_uextend(self.current_ctx, CL_TYPE_I64, value) == value:
+            return CL_TYPE_I64
+        if cranelift_uextend(self.current_ctx, CL_TYPE_I32, value) == value:
+            return CL_TYPE_I32
+        if cranelift_uextend(self.current_ctx, CL_TYPE_I16, value) == value:
+            return CL_TYPE_I16
+        CL_TYPE_I8
+
+    me compile_cranelift_signed_div_or_rem(a: i64, b: i64, is_rem: bool) -> i64:
+        """Signed Div/Rem that wraps for b == -1 instead of trapping.
+
+        MIN / -1 traps in native code; the wrapped answer is MIN for Div and 0
+        for Rem, so branch around sdiv/srem. Every value here has the operand
+        width: Cranelift rejects a mixed-width icmp/isub."""
+        val ctx = self.current_ctx
+        val width = self.cranelift_int_width(b)
+        val neg_one = cranelift_iconst(ctx, width, -1)
+        val is_neg_one = cranelift_icmp(ctx, CL_CMP_EQ, b, neg_one)
+        val result_addr = cranelift_stack_addr(ctx, cranelift_stack_slot(ctx, 8, 8), 0)
+        val neg_one_block = cranelift_create_block(ctx)
+        val normal_block = cranelift_create_block(ctx)
+        val done_block = cranelift_create_block(ctx)
+        cranelift_brif(ctx, is_neg_one, neg_one_block, normal_block)
+        cranelift_switch_to_block(ctx, neg_one_block)
+        val zero = cranelift_iconst(ctx, width, 0)
+        val wrapped = if is_rem: zero else: cranelift_isub(ctx, zero, a)
+        cranelift_store(ctx, wrapped, result_addr, 0)
+        cranelift_jump(ctx, done_block)
+        cranelift_switch_to_block(ctx, normal_block)
+        val quotient = if is_rem: cranelift_srem(ctx, a, b) else: cranelift_sdiv(ctx, a, b)
+        cranelift_store(ctx, quotient, result_addr, 0)
+        cranelift_jump(ctx, done_block)
+        cranelift_switch_to_block(ctx, done_block)
+        cranelift_load(ctx, width, result_addr, 0)
+
     me compile_cranelift_binop(op: MirBinOp, left: i64, right: i64, unsigned: bool, left_unsigned: bool) -> i64:
         """Compile binary operation."""
         match op:
@@ -550,9 +592,9 @@ impl CraneliftCodegenState:
             case Mul:
                 cranelift_imul(self.current_ctx, left, right)
             case Div:
-                if unsigned: cranelift_udiv(self.current_ctx, left, right) else: cranelift_sdiv(self.current_ctx, left, right)
+                if unsigned: cranelift_udiv(self.current_ctx, left, right) else: self.compile_cranelift_signed_div_or_rem(left, right, false)
             case Rem:
-                if unsigned: cranelift_urem(self.current_ctx, left, right) else: cranelift_srem(self.current_ctx, left, right)
+                if unsigned: cranelift_urem(self.current_ctx, left, right) else: self.compile_cranelift_signed_div_or_rem(left, right, true)
             case BitAnd:
                 cranelift_band(self.current_ctx, left, right)
             case BitOr:
