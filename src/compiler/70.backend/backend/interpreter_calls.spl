@@ -87,6 +87,54 @@ enum BuiltinTag:
     Panic
     Unknown
 
+# ============================================================================
+# `mut` container parameter copy-out (seed parity: write_back_mutable_arguments
+# in src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs).
+# A callee binds its arguments by value, so an indexed/field store into a
+# `mut name: [T]` / Dict / Struct / Tuple parameter builds a new value in the
+# callee's own binding. `call_hir_function` publishes the final value of each
+# such parameter here, tagged with the callee's frame depth (the caller's
+# `scope_depth()` at dispatch, since every EvalContext shares one Environment).
+# A consuming call site clears the slot before dispatch and applies it only
+# when the tag matches its own depth, so a publication left by a deeper call or
+# by a non-consuming dispatch path can never be applied to unrelated arguments.
+# bug: doc/08_tracking/bug/backend_interp_mut_array_param_index_store_lost_2026-12-12.md
+# ============================================================================
+
+var _interp_copyout_depth: i64 = -1
+var _interp_copyout_idx: [i64] = []
+var _interp_copyout_vals: [Value] = []
+
+fn interp_copyout_clear():
+    if _interp_copyout_depth >= 0:
+        _interp_copyout_depth = -1
+        _interp_copyout_idx = []
+        _interp_copyout_vals = []
+
+fn interp_copyout_publish(depth: i64, idx: [i64], vals: [Value]):
+    _interp_copyout_depth = depth
+    _interp_copyout_idx = idx
+    _interp_copyout_vals = vals
+
+fn interp_copyout_is_container(v: Value) -> bool:
+    match v:
+        case Value.Array(_): true
+        case Value.Dict(_): true
+        case Value.Struct(_, _): true
+        case Value.Tuple(_): true
+        case _: false
+
+fn interp_copyout_param_eligible(param: HirParam) -> bool:
+    """`mut name: T` only. `x: mut T` lowers to Ref(T, true) and keeps its own
+    by-reference semantics; an explicit receiver is never copied out."""
+    if not param.is_mutable:
+        return false
+    if param.name == "self" or param.name == "me":
+        return false
+    match param.type_.kind:
+        case HirTypeKind.Ref(_, _): false
+        case _: true
+
 fn interp_binop_disc(op: HirBinOp) -> i64:
     match op:
         case HirBinOp.Add: 0
@@ -662,9 +710,14 @@ impl InterpreterBackendImpl:
         # Bind parameters
         val n_params = fn_.params.len()
         val n_args = args.len()
+        # Copy-out gate, computed in the bind loop so ordinary calls pay one
+        # bool read per parameter and nothing after the body.
+        var has_mut_param = false
         var i = 0
         while i < n_params:
             val param = fn_.params[i]
+            if param.is_mutable and i < n_args and not has_mut_param:
+                has_mut_param = interp_copyout_param_eligible(param)
             val value = if i < n_args:
                 args[i]
             elif param.has_default:
@@ -699,12 +752,69 @@ impl InterpreterBackendImpl:
 
         if ctx.env.scope_depth() != frame_depth + 1:
             ctx.env.truncate_scopes(frame_depth + 1)
+        # Read `mut` container params from the parameter frame itself (after
+        # unwinding any early-return blocks, before the frame is popped), so a
+        # shadowing inner local is never mistaken for the parameter.
+        var out_idx: [i64] = []
+        var out_vals: [Value] = []
+        if has_mut_param:
+            var j = 0
+            while j < n_params and j < n_args:
+                val mp = fn_.params[j]
+                if interp_copyout_param_eligible(mp):
+                    if val final_v = ctx.env.resolve_binding(mp.name).value:
+                        if interp_copyout_is_container(final_v):
+                            out_idx.push(j)
+                            out_vals.push(final_v)
+                j = j + 1
         ctx.env.pop_scope()
         decrement_recursion_depth()
         # AOP hook (task #31): weave after_success/after_error advice.
         if has_aop:
             self.interp_aop_run_after(fn_, ctx, result)
+        # Published last: advice above may itself run calls that use the slot.
+        if out_idx.len() > 0:
+            interp_copyout_publish(frame_depth, out_idx, out_vals)
         Ok(result)
+
+    fn copyout_begin(ctx: EvalContext) -> i64:
+        """Call-site half of `mut` param copy-out: drop any stale publication
+        and return the depth tag the immediate callee will publish under."""
+        interp_copyout_clear()
+        ctx.env.scope_depth()
+
+    fn copyout_finish(result: Result<Value, BackendError>, has_recv: bool, recv: HirExpr, call_args: [HirCallArg], depth: i64, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        """Store each `mut` container param the immediate callee published back
+        into the caller's argument place (best-effort: never fails the call). Parameter 0 maps to `recv` when the
+        call has a receiver (instance method / UFCS), else to `call_args[0]`.
+        Non-place arguments (literals, calls) are skipped."""
+        if _interp_copyout_depth != depth:
+            return result
+        val idx = _interp_copyout_idx
+        val vals = _interp_copyout_vals
+        interp_copyout_clear()
+        if result.is_err():
+            return result
+        val shift = if has_recv: 1 else: 0
+        var k = 0
+        while k < idx.len():
+            val pi = idx[k]
+            var target = recv
+            var have_target = false
+            if has_recv and pi == 0:
+                have_target = true
+            elif pi - shift < call_args.len():
+                val ca: HirCallArg = call_args[pi - shift]
+                target = ca.value
+                have_target = true
+            # Best-effort, like the seed's write_back_mutable_arguments: a
+            # place that cannot take the store never changes the call result.
+            if have_target and self.copyout_place_kind(target, ctx) != 0:
+                match self.write_back(target, vals[k], ctx, span):
+                    case Ok(_): ()
+                    case Err(_): ()
+            k = k + 1
+        result
 
     fn call_function_by_id(method_id: SymbolId, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Look up function by symbol ID and call it."""

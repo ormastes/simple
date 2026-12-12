@@ -4,7 +4,7 @@
 - **Found:** 2026-12-12, lane sub4-srcdigest-order, root cause of
   `library_unit_source_digest_order_dependent_on_stage2_2026-12-11`
 - **Component:** pure-Simple backend interpreter (`src/compiler/70.backend/backend/`)
-- **Status:** open
+- **Status:** fixed in source, verification-pending (needs a Stage 2 rebuild to prove on a self-hosted binary)
 
 ## Reproduction
 
@@ -119,3 +119,39 @@ compiler `70.backend/linker/macho/export_trie.spl` `_macho_trie_insert` and
 `macho/hosted_image.spl` `_macho_hosted_mark_reloc_target` — the Mach-O ones
 are probable wrong-output bugs on a self-hosted linker run. The interpreter
 fix (honour `mut` params in `call_hir_function`) remains the real remedy.
+
+## Fix (2026-12-12, lane sub4-interp-mut-copyout) — verification pending
+
+Seed-style copy-out in `src/compiler/70.backend/backend/`:
+`call_hir_function` publishes the final value of each `mut name: T` parameter
+holding an Array/Dict/Struct/Tuple, tagged with the callee frame depth;
+`copyout_begin`/`copyout_finish` wrap the Call arm (name fast path, import
+alias, `call_function` fallback), StaticMethod, InstanceMethod, UFCS,
+StaticCall, trait-method and unresolved user-method sites and store each value
+back with `write_back`, best-effort like the seed (a place that cannot take
+the store never changes the call result). Only variable-rooted places whose
+indices are literals or caller-local variables are written; call-rooted
+places and side-effecting or module-level indices are skipped. Non-`mut`
+params never write back. Excluded: `x: mut T` (`Ref`), `self`/`me` params and
+closures (HIR lambda params are never `mut`). The JIT never runs a container
+argument natively (`try_jit_execute` falls back), so it is covered.
+
+Evidence on the seed (`bin/local/simple`, sha256 `c51f041049ac5486`):
+`test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl` red
+5/24 before the fix (the 5 are guard cases), then green; with the review
+probes folded in, 32/32. Known gaps, all differing from the seed:
+
+- two `mut` params bound to the same caller variable are last-wins
+  (`two(z, z)` keeps only `b`'s fork; the seed merges the forks);
+- a module-level index variable the callee changes (`set0(rows[g])`) is not
+  written back at all (the seed snapshots the place before the call);
+- a tuple-field place (`set0(t.0)`) is not written back;
+- a `mut` call inside a closure body writes the closure's captured copy, not
+  the outer variable (closures capture by value here);
+- `__add__` dispatch from `+=` does not copy out `mut` params.
+
+Matches the seed: a `val` caller binding passed to a `mut` param is written
+back (seed `bin/local/simple run` prints 9 for `val a = [1, 2]; set0(a)`). A self-hosted binary needs a Stage 2 rebuild to
+confirm. Interim inline for `70.backend/linker/macho/export_trie.spl`
+(`_macho_trie_insert` returns its node array) and `hosted_image.spl`
+(dead-strip marks `live` in the caller).

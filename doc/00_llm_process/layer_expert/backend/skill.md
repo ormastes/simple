@@ -999,3 +999,43 @@ symbol-table index it names, never by name alone:
 - Spec: `test/01_unit/compiler/loader/compat_loader_local_reloc_target_spec.spl`
   (13 cases). The lazy loader (`loader/module_loader.spl`) is still name-keyed:
   `doc/08_tracking/bug/lazy_loader_local_reloc_targets_keyed_by_name_2026-12-12.md`.
+
+## 2026-12-12 — HIR interpreter `mut` container param copy-out
+
+- **Defect.** `call_hir_function` binds args by value, and an indexed/field
+  store into a `mut name: [T]` param rebuilds the value in the callee's own
+  binding, so the caller never saw it (self-hosted `run` differed from the
+  seed). Fixed with the seed's copy-out (`write_back_mutable_arguments`,
+  `function_exec.rs`): after the body, `call_hir_function` reads each
+  eligible `mut` param still holding Array/Dict/Struct/Tuple and publishes
+  `(param_index, value)` in module vars in `interpreter_calls.spl`, tagged
+  with the callee's `frame_depth`.
+- **Consumers.** `copyout_begin` (clear + record `scope_depth()`) and
+  `copyout_finish` (apply only when the tag matches, via `write_back`) wrap the
+  Call arm (name fast path, import alias, `call_function` fallback incl. owner
+  / provider dispatch), StaticMethod, InstanceMethod, UFCS FreeFunction
+  (param 0 = receiver), StaticCall, `call_trait_method` and the user-method
+  fallback of `eval_builtin_method`. The JIT detour never runs a container
+  arg natively (`try_jit_execute` returns None for Array/Dict/Struct), so it
+  falls back to `call_hir_function` and publishes normally.
+- **Places.** `copyout_place_kind`: only Var/NamedVar roots through
+  Field/Index chains whose indices are literals or caller-LOCAL variables
+  (`write_back` re-evaluates them after the call, and the callee may change a
+  module var). Every store is best-effort: copy-out never changes the call
+  result, matching the seed. Gaps vs the seed (two `mut` aliases, module-var
+  index, tuple-field place, closure captures, `__add__`) are listed in the bug
+  doc. Interim Mach-O workaround removal: todo 1214.
+- **Excluded, on purpose.** `x: mut T` (lowers to `Ref(T, true)`), `self`/`me`
+  params, closure params (HIR lambdas never carry `is_mutable`), and builtin
+  collection callbacks (a stale publication is dropped by the depth tag). Aliasing: only `mut` params write
+  back, so `f(mut a, a)` keeps `a`'s write; two `mut` aliases are last-wins
+  (the seed merges forks).
+- **Trap.** `EvalContext`/`InterpreterBackendImpl` are value structs, and
+  `fn` methods cannot mutate them, so per-call state must live in a module
+  `var` or on the shared `Environment`.
+- Spec: `test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl`
+  (seed-run, parses source -> HIR -> `InterpreterBackendImpl`). Bug:
+  `doc/08_tracking/bug/backend_interp_mut_array_param_index_store_lost_2026-12-12.md`
+  (verification pending a Stage 2 rebuild). Interim inline: Mach-O
+  `_macho_trie_insert` returns the node array; dead-strip marks `live` in the
+  caller.

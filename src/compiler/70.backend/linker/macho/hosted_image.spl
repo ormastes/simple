@@ -28,34 +28,35 @@ fn _macho_put_u32(bytes: [u8], at: i64, value: i64) -> [u8]:
 fn macho_hosted_section_dead_strippable(segname: text) -> bool:
     segname == "__TEXT" or segname == "__DATA" or segname == "__DATA_CONST"
 
-fn _macho_hosted_mark_reloc_target(inputs: [MachOInput], definitions: {text: MachOBinding},
-        owner: i64, r_extern: bool, r_symbolnum: i64, ignored: [[bool]], mut live: [[bool]]) -> bool:
-    var changed = false
+# Returns the (owner, section) a relocation newly makes live, or (-1, -1).
+# The caller marks `live` itself: a store through a `mut [[bool]]` parameter
+# is lost on the self-hosted backend interpreter until its copy-out fix is
+# redeployed (backend_interp_mut_array_param_index_store_lost_2026-12-12;
+# removal: todo 1214).
+fn _macho_hosted_reloc_target_to_mark(inputs: [MachOInput], definitions: {text: MachOBinding},
+        owner: i64, r_extern: bool, r_symbolnum: i64, ignored: [[bool]], live: [[bool]]) -> (i64, i64):
     if not r_extern:
         if r_symbolnum > 0 and owner >= 0 and owner < live.len():
             val si = r_symbolnum - 1
             if si >= 0 and si < live[owner].len() and not ignored[owner][si] and not live[owner][si]:
-                live[owner][si] = true
-                changed = true
-        return changed
+                return (owner, si)
+        return (-1, -1)
     if r_symbolnum < 0 or r_symbolnum >= inputs[owner].object.symbols.len():
-        return false
+        return (-1, -1)
     val symbol = inputs[owner].object.symbols[r_symbolnum]
     if (symbol.n_type & 1) == 0:
         if (symbol.n_type & 14) == 14 and symbol.n_sect > 0:
             val si = symbol.n_sect - 1
             if si >= 0 and si < live[owner].len() and not ignored[owner][si] and not live[owner][si]:
-                live[owner][si] = true
-                changed = true
+                return (owner, si)
     elif definitions.has(symbol.name):
         val binding = definitions[symbol.name]
         if (binding.symbol.n_type & 14) == 14 and binding.symbol.n_sect > 0:
             val si = binding.symbol.n_sect - 1
             if binding.owner >= 0 and binding.owner < live.len() and si >= 0 and si < live[binding.owner].len():
                 if not ignored[binding.owner][si] and not live[binding.owner][si]:
-                    live[binding.owner][si] = true
-                    changed = true
-    changed
+                    return (binding.owner, si)
+    (-1, -1)
 
 fn macho_hosted_dead_strip_live(inputs: [MachOInput], definitions: {text: MachOBinding},
         entry: text, retained_symbols: [text], arm: bool,
@@ -139,23 +140,12 @@ fn macho_hosted_dead_strip_live(inputs: [MachOInput], definitions: {text: MachOB
             while index < relocations.len():
                 val pair = macho_relocation_pair_v1(relocations, index, arm, input.name)?
                 val reloc = pair.relocation
-                if _macho_hosted_mark_reloc_target(inputs, definitions, owner, reloc.r_extern, reloc.r_symbolnum, ignored, live):
+                val mark = _macho_hosted_reloc_target_to_mark(inputs, definitions, owner, reloc.r_extern, reloc.r_symbolnum, ignored, live)
+                if mark.0 >= 0:
+                    live[mark.0][mark.1] = true
                     # Enqueue the newly marked section without rescanning already-visited ones.
-                    var target_owner = -1
-                    var target_si = -1
-                    if not reloc.r_extern and reloc.r_symbolnum > 0:
-                        target_owner = owner
-                        target_si = reloc.r_symbolnum - 1
-                    elif reloc.r_extern and reloc.r_symbolnum >= 0 and reloc.r_symbolnum < input.object.symbols.len():
-                        val sym = input.object.symbols[reloc.r_symbolnum]
-                        if (sym.n_type & 1) == 0 and (sym.n_type & 14) == 14 and sym.n_sect > 0:
-                            target_owner = owner
-                            target_si = sym.n_sect - 1
-                        elif (sym.n_type & 1) != 0 and definitions.has(sym.name):
-                            val binding = definitions[sym.name]
-                            if (binding.symbol.n_type & 14) == 14 and binding.symbol.n_sect > 0:
-                                target_owner = binding.owner
-                                target_si = binding.symbol.n_sect - 1
+                    val target_owner = mark.0
+                    val target_si = mark.1
                     if target_owner >= 0 and target_owner < queued.len() and target_si >= 0 and target_si < queued[target_owner].len():
                         if not queued[target_owner][target_si]:
                             queued[target_owner][target_si] = true
