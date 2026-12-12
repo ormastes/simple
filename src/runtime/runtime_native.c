@@ -16842,6 +16842,16 @@ static uint64_t rt_core_dict_hash(RtCoreDict* d, int64_t k, int inserting) {
             return rt_core_dict_array_hash(a, 0);
         }
     }
+    /* Struct AND class values reach here as raw rt_alloc blocks tagged
+     * TAG_HEAP, and nothing the runtime records tells them apart: codegen
+     * allocates both through the same path, rt_struct_alloc_typed's type id is
+     * a name hash with no struct/class kind, and a struct copy is an untyped
+     * rt_alloc block. Hashing by value would merge distinct field-equal class
+     * objects (visited sets, memo tables), so these keys stay IDENTITY-keyed,
+     * consistent with rt_core_dict_key_eq. A copied struct key therefore
+     * misses; value semantics needs a codegen-recorded struct-only marker.
+     * See dict_struct_key_identity_keyed_copied_key_misses_2026-09-13 and
+     * src/runtime/test/rt_dict_struct_key_hash_selfcheck.c. */
     return rt_core_dict_mix((uint64_t)k);
 }
 
