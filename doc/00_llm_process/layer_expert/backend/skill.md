@@ -998,9 +998,10 @@ symbol-table index it names, never by name alone:
   module's symbol). Keep `local_binding_names` on both the reloc and GOT paths.
 - Spec: `test/01_unit/compiler/loader/compat_loader_local_reloc_target_spec.spl`
   (13 cases). The lazy loader (`loader/module_loader.spl` `moduleloader_load`) is
-  index-keyed too (`{path}#local:{index}:{name}`); `moduleloader_apply_relocations`
-  stays name-keyed and so refuses any Local whose name is not unique in the table
-  and any Local target the loaded module never mapped (no global fallback)
+  index-keyed too (`{path}#local:{index}:{name}`); the old name-keyed
+  `moduleloader_apply_relocations` had no product caller and was deleted
+  2026-12-12 (its v1.3 Code + Note acceptance case now runs through
+  `moduleloader_load` in `hot_swap_identity_accept_spec.spl`)
   (spec `lazy_loader_local_reloc_target_index_spec.spl`; closed bug
   `doc/08_tracking/bug/lazy_loader_local_reloc_targets_keyed_by_name_2026-12-12.md`).
 

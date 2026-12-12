@@ -60,3 +60,61 @@ Still refused (load error, never a wrong binding):
   unmapped-Local case returned Ok, i.e. bound the foreign global), 9/9 with
   the fix; `compat_loader_local_reloc_target_spec`
   13/13; `hot_swap_identity_accept_spec` 5/5.
+
+## Follow-up: `moduleloader_apply_relocations` deleted (2026-12-12, lane `sub4-loader-followup`)
+
+Fable's follow-ups 1-3 are resolved by deletion, the smallest robust diff:
+
+1. **No product caller.** Its only callers were two specs. Its docstring's claim
+   that `moduleloader_replace_live` passes `candidate_prefix` was false:
+   `replace_live` refuses live replacement (`SMF-E-LIFETIME-UNQUALIFIED`) and
+   never called it. It was also incompatible with `moduleloader_load`, which
+   already relocates and seals the segment (`SegmentMapper`) during the load and
+   records GOTs in `segment_gots`. Running the per-symbol pass afterwards would
+   re-patch already-relocated, sealed code and `set_got` on exec-mapper keys
+   the lazy path never creates. The function and its now-unused imports
+   (`smf_partition_code_relocations_v1`, `native_make_rw`,
+   `native_make_executable`, `native_flush_icache`) are removed from
+   `module_loader.spl`. The helpers stay live in `smf_group_batch_load.spl`,
+   `segment_mapper.spl` and `module_loader_compat.spl`.
+2. **RW / partial-patch error paths** are gone with the function. The live
+   paths roll back: `moduleloader_load` unloads on a failed apply or seal, and
+   the batch loader calls `native_group_batch_rollback`.
+3. **GOT key mismatch** is gone with the function. `moduleloader_load` keys
+   Locals as `{path}#local:{index}:{name}` and stores GOTs in `segment_gots`.
+   The batch loader keys `{path}#local:{name}` for both its mapping and its
+   GOT. That is consistent, because `native_group_batch_preflight`
+   (`smf_group_batch_load.spl:147`) refuses any duplicated name anywhere in
+   the symbol table.
+
+Coverage moved or mapped:
+
+- v1.3 Code + Note acceptance: `hot_swap_identity_accept_spec` "the ordinary
+  load path accepts a Code + Note v1.3 image". It writes the image and expects
+  `moduleloader_load` to return `Success`. It is the same `minor >= 2`
+  no-Data/RoData/Bss gate, now exercised on the live path.
+- The 4 dropped `moduleloader_apply_relocations Local targets` cases:
+  - Two same-named Locals: now supported on the live path, pinned by
+    "resolves two same-named Local functions each to its own address" and
+    "keeps a same-named Local data object apart from a Local function".
+  - A Local sharing a Global's name: "refuses a Global target hidden by an
+    unreferenced same-named Local". `moduleloader_load` also returns "Native
+    SMF local symbol name is empty or duplicated" for a mapped Local that
+    shares an export's name.
+  - The uniquely-named "Module not loaded" probe was a test of this function
+    only, so it has no live-path counterpart.
+  - An unmapped Local: "never resolves an unmappable Local target through
+    another module's global".
+
+Evidence (worktree on `origin/release/1.0.0` `b0a3b716eff`, `bin/local/simple`,
+`MemoryMax=8G`, one spec per run):
+
+- The new live-path case is green on base: `hot_swap_identity_accept` 6/6,
+  with the old case still present. This is moved coverage, not a new red.
+- Red after the delete, with the specs unchanged: `hot_swap_identity_accept`
+  5/6 and `lazy_loader_local_reloc_target_index` ERROR, both on
+  "function `moduleloader_apply_relocations` not found". This also proves the
+  runs read the worktree source.
+- Green after the dead cases were removed: `hot_swap_identity_accept` 5/5,
+  `lazy_loader_local_reloc_target_index` 5/5, and
+  `compat_loader_local_reloc_target` 13/13.
