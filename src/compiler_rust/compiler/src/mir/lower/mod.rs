@@ -79,6 +79,7 @@ pub fn lower_to_mir_jit_with_coverage(
     file: Option<String>,
 ) -> MirLowerResult<MirModule> {
     let mut lowerer = MirLowerer::new()
+        .with_array_capture_snapshots(true)
         .with_block_array_release(true)
         .with_coverage(coverage_enabled)
         .with_refined_types(&hir.refined_types)
@@ -192,8 +193,7 @@ pub fn lower_to_mir_with_global_trait_impls_and_coverage(
         .with_type_registry(&hir.types)
         .with_trait_infos(&hir.trait_infos)
         .with_global_trait_impls(trait_impls)
-        .with_array_push_returns_header(array_push_returns_header)
-        .with_signed_word_lane(signed_word_lane);
+        .with_native_array_abi(signed_word_lane, array_push_returns_header);
     if let Some(file) = file {
         lowerer = lowerer.with_file(file);
     }
@@ -265,8 +265,7 @@ pub fn lower_to_mir_full_with_file_and_word_lane(
     array_push_returns_header: bool,
 ) -> MirLowerResult<MirModule> {
     let mut lowerer = MirLowerer::with_contract_mode(contract_mode)
-        .with_signed_word_lane(signed_word_lane)
-        .with_array_push_returns_header(array_push_returns_header)
+        .with_native_array_abi(signed_word_lane, array_push_returns_header)
         .with_di_config(di_config)
         .with_coverage(coverage_enabled)
         .with_refined_types(&hir.refined_types)

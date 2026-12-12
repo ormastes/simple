@@ -276,3 +276,27 @@ fn indexing_a_mutation_observes_the_saved_capture() {
 "#, 2),
     ]);
 }
+
+
+#[test]
+fn hosted_capture_cleanup_is_absent_from_sandbox_and_freestanding_mir() {
+    let src = "fn main() -> i64:\n    var a = [7, 11]\n    val read = \\: a[0]\n    a[0] = 9\n    read()\n";
+    let ast = Parser::new(src).parse().expect("parse");
+    let hir = hir::lower(&ast).expect("HIR");
+    let native = |words, moving| mir::lower_to_mir_full_with_file_and_word_lane(
+        &hir, mir::ContractMode::All, None, false, None, words, moving,
+    ).expect("target MIR");
+    for (module, copies) in [
+        (native(true, false), 1),
+        (native(false, true), 0),
+        (native(false, false), 0),
+        (mir::lower_to_mir_sandbox(&hir).expect("sandbox MIR"), 0),
+    ] {
+        let calls = |name: &str| module.functions.iter().flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == name)).count();
+        assert_eq!(calls("rt_array_copy"), copies);
+        assert_eq!(calls("rt_array_free"), copies);
+        assert_eq!(calls("rt_allocation_owner_identity_v1"), copies);
+    }
+}
