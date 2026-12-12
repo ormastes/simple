@@ -425,3 +425,26 @@ Concurs with p3-comp1: OPEN — the title's frame was already refuted in-record 
   - `src/compiler/bootstrap_admission/bootstrap_struct_receiver_guard.spl`: **PASS** (`9.07s` real, peak RSS `933,019,648` bytes; printed `bootstrap struct receiver guard`).
   - `src/compiler/bootstrap_admission/stage2_module_path_naming.spl`: **PASS** (`9.74s` real, peak RSS `980,107,264` bytes; printed `app.cli.native_build_main`, `compiler.driver.driver`, `app.cli.main`).
   - Minimal typed-field struct probe (`struct TypedProbe: value: i64`): **PASS** (`TYPED_PROBE_PASS`, `codegen` `1/1`, `link` `1506ms`) — `E-MIR-TYPE-Unknown: unreachable HirTypeKind disc=-1` / `prescan_composite_field_types` nil crash did NOT reproduce under `--entry-closure` on `release/1.0.0`. Full Stage3 bootstrap verification awaits Wave 5.
+
+## 2026-12-12 — Lane A source analysis (origin/release/1.0.0 `d021292b7df`)
+
+**Status: verification_pending.** No source edit; the probable producer is already fixed.
+
+- Every measurement in this record (08-31) predates seed fix `2c89727c11c` (09-04),
+  which stopped `emit_aggregate_block_copy` from turning a nil `Optional<aggregate>`
+  into a well-formed pointer to an all-zero block.
+- That defect explains every observation here without a use-after-free: the zero
+  block is created fresh DURING lowering (so the graph probes intact at rest on both
+  sides), it reads as `kind` raw 0 / `disc=-1` / undereferenceable span, its count
+  varies with which Optionals are nil on that path, and reader-side fixes are inert.
+- After `2c89727c11c` the sibling Stage-3 ZeroKind class measured 0 (was 3)
+  (`zerokind_is_a_corrupt_aggregate_2026-09-03.md`), and the 2026-12-09 macOS M4
+  Wave 4 native probes (`stage2_module_path_naming`, `bootstrap_struct_receiver_guard`,
+  TypedProbe) passed with no UAF (todo 868).
+- Not proven: no post-fix N>=10 tag probe of the receiver fixture exists.
+- Remaining criterion: on aarch64-apple-darwin with a post-`2c89727c11c` seed, rebuild
+  Stage 2 and run `scripts/check/cert/redeploy_gate/fixtures/stage2_module_path_naming.spl`
+  N>=10 with `SIMPLE_MIR_TAG_PROBE=1` (non-vacuous `hir n/n`) -> 0 `disc=-1` raises;
+  then Stage 3 ZeroKind = 0. If raises persist, the next step is the poison-on-reclaim
+  probe (`rt_core_reclaim_transient_raw` fills instead of freeing) from the 09-05
+  record section 6, which names the freeing scope.
