@@ -122,3 +122,11 @@ Verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter`):
 - `test/03_system/app/scv/feature/scv_spec.spl`: `5/5` passed (`outcome=OK`)
 
 Status updated to `closed` in `doc/08_tracking/bug/db/scv_structural_merge_drops_one_side_edit_conflict_data_2026-08-27.sdn`.
+
+## Re-verification 2026-12-12 (Windows, lane goal-scv)
+
+The recorded symptom does not reproduce. `test/01_unit/app/scv/scv_merge_one_side_edit_loss_spec.spl`
+drives the three recorded fixtures in-process plus two true-overlap cases: 5/5 pass
+(seed `simple-local-20261205-lazyjit-beta.exe`, interpreter). No product change.
+Note: for binary (NUL) content a conflict cannot write markers, so the merged tree
+keeps one side; the conflict record still references base, left and right.

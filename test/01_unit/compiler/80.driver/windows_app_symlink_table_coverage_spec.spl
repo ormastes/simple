@@ -1,0 +1,41 @@
+# @req windows_symlink_stub_app_dirs_break_cli_closure_2026-11-14
+# Prevention: every git-tracked symlink (mode 120000) under src/ must be handled
+# by the Windows text-stub import rewrite. A new symlink that is not in the
+# driver's table would again fail the full CLI closure on core.symlinks=false.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{process_run}
+use compiler.driver.driver_entry_closure_core.{driver_rewrite_windows_app_symlink_import_v1}
+
+fn _git_lines(args: [text]) -> [text]:
+    val (out, _err, code) = process_run("git", args)
+    expect(code).to_equal(0)
+    var lines: [text] = []
+    for line in out.split("\n"):
+        if line.trim() != "":
+            lines.push(line.trim())
+    lines
+
+describe "tracked src symlinks are covered by the Windows stub rewrite":
+    it "resolves a module behind every mode-120000 entry":
+        var links: [text] = []
+        for row in _git_lines(["ls-files", "-s", "src"]):
+            if row.starts_with("120000 "):
+                links.push(row)
+        # The four trace32 aliases; fewer means the census itself broke.
+        expect(links.len() >= 4).to_equal(true)
+
+        var uncovered = ""
+        for row in links:
+            val sha = row.split(" ")[1]
+            val path = row.split("\t")[1]
+            val target = _git_lines(["cat-file", "blob", sha])[0].replace("../../", "")
+            var stem = ""
+            for file in _git_lines(["ls-files", target]):
+                val leaf = file.replace(target + "/", "")
+                if stem == "" and leaf.ends_with(".spl") and not leaf.contains("/") and not leaf.starts_with("__"):
+                    stem = leaf.replace(".spl", "")
+            val module_path = path.replace("src/", "").replace("/", ".") + "." + stem
+            val resolved = driver_rewrite_windows_app_symlink_import_v1(module_path, "src/app/cli").replace("\\", "/")
+            if stem == "" or resolved != target + "/" + stem + ".spl":
+                uncovered = uncovered + path + " "
+        expect(uncovered).to_equal("")
