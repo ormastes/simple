@@ -1,0 +1,38 @@
+# @req CARET-02
+# @bug caret_legacy_provider_guessed_flags_2026_11_07
+# Regression: 200d68cab60 gave Kimi a guessed legacy argv again, which also
+# forwarded caller extra args past the checked CLI adapter.
+# @cover src/app/llm_caret/agent_plan.spl
+use std.spec.{describe, it, expect, step}
+use app.llm_caret.agent_plan.{AgentLaunchRequest, AgentLaunchPlan, build_agent_launch_plan,
+    build_checked_agent_launch_plan_v1, agent_plan_launch_error_v1}
+use std.common.contracts.orchestration.agent_cli_v1.agent_cli_capability_v1
+
+fn legacy_request(provider: text, extra_args: [text]) -> AgentLaunchRequest:
+    AgentLaunchRequest(provider: provider, agent_md_path: "agent.md", skill_path: "skill.md",
+        task_desc: "review", model: "m1", session_id: "", extra_args: extra_args)
+
+describe "Legacy Kimi launch plans stay refused":
+    it "reproducer: builds no argv for kimi or kimi_cli":
+        step("Ask the legacy builder for a Kimi plan")
+        for provider in ["kimi", "kimi_cli"]:
+            val plan = build_agent_launch_plan(legacy_request(provider, []))
+            expect(plan.argv.len()).to_equal(0)
+            expect(agent_plan_launch_error_v1(plan)).to_equal("provider_adapter_required:" + provider)
+
+    it "prevention: no unsupported provider receives caller extra args":
+        step("Offer caller flags to every provider without a legacy adapter")
+        for provider in ["gemini", "gemini_cli", "kimi", "kimi_cli", "opencode", "opencode_cli", "unknown"]:
+            val plan = build_agent_launch_plan(legacy_request(provider, ["--yolo"]))
+            expect(plan.argv.len()).to_equal(0)
+            val forged = AgentLaunchPlan(provider: provider, mode: "agent", prompt: "p",
+                argv: ["-p", "p"], summary: "forged")
+            expect(agent_plan_launch_error_v1(forged)).to_equal("provider_adapter_required:" + provider)
+
+    it "prevention: Kimi still launches through the version-checked adapter":
+        step("Build a Kimi plan from an explicit capability")
+        val capability = agent_cli_capability_v1("kimi", "2.5.0", "a".repeat(64)).unwrap()
+        val request = AgentLaunchRequest(provider: "kimi", agent_md_path: "agent.md", skill_path: "skill.md",
+            task_desc: "review", model: "", session_id: "", extra_args: [])
+        val checked = build_checked_agent_launch_plan_v1(request, capability, "noninteractive").unwrap()
+        expect(agent_plan_launch_error_v1(checked.plan)).to_equal("")
