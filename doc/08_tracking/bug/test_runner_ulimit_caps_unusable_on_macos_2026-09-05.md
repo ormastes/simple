@@ -214,3 +214,7 @@ Status: VERIFIED on macOS (seed lane); full-CLI acceptance pending.
   - Implemented `#elif defined(__APPLE__)` in `src/runtime/runtime_memory_headroom.c` (`sysctlbyname("hw.memsize")` + Mach `host_statistics64(HOST_VM_INFO64)`), `host_capacity_platform.rs`, and `/usr/bin/vm_stat` fallback in `test_runner_config.spl` (`lib` and `app/test_runner_new`).
   - Verified via `src/runtime/test/rt_memory_headroom_darwin_selfcheck.c` (`rt_memory_headroom_darwin_selfcheck: PASS`), `rustc --test host_capacity_platform.rs` (`3 passed; 0 failed`), and `test/01_unit/app/test_runner_new/free_mem_report_darwin_spec.spl` (`3/3 PASS`, `45,342ms`).
 - **Verdict:** macOS `ulimit` / `max-procs` / `--safe-mode --no-limits` policy verified (`reproducer=test/01_unit/app/test_runner_new/safe_mode_caps_spec.spl prevention=test/01_unit/app/test_runner_new/macos_process_policy_spec.spl`).
+
+## 2026-12-12 macOS Lane A non-boot sweep
+
+Host Apple M4 macOS 26.5, release/1.0.0 `996abc60f8e`: not verifiable without a new compiler. The four focused specs (`macos_process_policy_spec.spl`, `safe_mode_caps_spec.spl`, `args_spec.spl`, `single_lane_arg_parsing_neighbors_spec.spl`) require a self-hosted Phase 2+ test-capable producer built from this source; the Dec 7 deployed binary predates the fix. Status kept.
