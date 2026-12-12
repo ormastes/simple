@@ -775,7 +775,14 @@ pub fn native_build_try_preclosure_warm_v1(raw_args: [text]) -> i64:
             return -1
     val early = native_build_warm_try_early_restore_v1(
         args, simple_bin, policy.handoff.cache_identity, None, None, false)
-    if early.restored:
+    # A restore only counts as success when the artifact is really there;
+    # otherwise fall through to the worker rather than report a build that
+    # produced nothing (native_build_bootstrap_exits0_without_output_binary_2026-12-12).
+    val restored_artifact_present = early.restored and early.state.output_path != "" and
+        file_exists(early.state.output_path)
+    if early.restored and not restored_artifact_present:
+        eprint "[native-build-warm] restore reported success but no artifact at '{early.state.output_path}'; running the full build"
+    if restored_artifact_present:
         print "[native-build-warm] exact final artifact restored; worker skipped"
         native_build_env_restore_v1("SIMPLE_SCV_MODE", old_scv_mode)
         native_build_env_restore_v1("SIMPLE_FRONTEND_CACHE_DIR", old_fe_dir)
@@ -791,7 +798,11 @@ pub fn native_build_try_preclosure_warm_v1(raw_args: [text]) -> i64:
     native_build_env_restore_v1("SIMPLE_FRONTEND_CACHE_DIR", old_fe_dir)
     native_build_env_restore_v1("SIMPLE_BIN", old_simple_bin_short)
     native_build_env_restore_v1("SIMPLE_BINARY", old_simple_bin)
-    -1
+    # `return` is load-bearing: a bare same-indent `-1` continues the previous
+    # expression (owner decision 2026-11-29), so it parsed as
+    # `native_build_env_restore_v1(...) - 1` == `true - 1` == 0 == "restored",
+    # and every cold build exited 0 without running the worker.
+    return -1
 
 pub fn native_build_coordinator_cache_lease(args: [text]) -> Result<NativeCacheLease, text>:
     val requested = native_build_cache_dir_base_for_v1(args, env_get("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? "")
