@@ -1788,8 +1788,9 @@ impl InterpreterBackendImpl:
                 val stored = ctx.env.store.class_name_of(ov.handle)
                 if stored != "": stored else: ov.class_name
             case _: recv.type_name()
+        val um_depth = self.copyout_begin(ctx)
         if val found = self.call_method_by_key("{owner_type}::{method_name}", with_self, ctx):
-            return found
+            return self.copyout_finish(found, true, receiver, args, um_depth, ctx, span)
         # A user enum with no own to_text / to_string prints its variant
         # (owner decision 2026-12-07), the interpolation text.
         if a.len() == 0 and (method_name == "to_text" or method_name == "to_string"):
@@ -1842,6 +1843,42 @@ impl InterpreterBackendImpl:
             sum = self.eval_binop(HirBinOp.Add, recv, other, span, interp_hir_expr_unsigned(receiver), interp_hir_expr_unsigned(addend))?
         self.store_place(receiver, sum, ctx, span)?
         Ok(sum)
+
+    fn copyout_stable_index(ix: HirExpr, ctx: EvalContext) -> bool:
+        """An index `write_back` may re-evaluate after the call: a literal, or a
+        caller-local variable (the callee cannot rebind it). A module-level
+        variable is not stable: the callee may have changed it."""
+        match ix.kind:
+            case HirExprKind.IntLit(_, _): true
+            case HirExprKind.NamedVar(_, n): ctx.env.resolve_binding(n).scope_index >= 0
+            case HirExprKind.Var(s): ctx.env.resolve_binding(resolve_sym_name(s, ctx)).scope_index >= 0
+            case _: false
+
+    fn copyout_place_kind(target: HirExpr, ctx: EvalContext) -> i64:
+        """0: not a place copy-out may store into (rooted at a call result, or
+        an index `write_back` cannot safely re-evaluate: side effects, or a
+        module-level variable the callee may have changed). 1: a variable, or a Field/Index chain rooted at one.
+        2: a chain rooted at `self`/`me`, stored best-effort (a value-struct
+        receiver cannot take the store; that must not fail the call)."""
+        var cur = target
+        var steps = 0
+        while steps < 64:
+            steps = steps + 1
+            match cur.kind:
+                case HirExprKind.NamedVar(_, n):
+                    return if n == "self" or n == "me": 2 else: 1
+                case HirExprKind.Var(s):
+                    val vn = resolve_sym_name(s, ctx)
+                    return if vn == "self" or vn == "me": 2 else: 1
+                case HirExprKind.Field(fb, _, _):
+                    cur = fb
+                case HirExprKind.Index(ib, ix):
+                    if not self.copyout_stable_index(ix, ctx):
+                        return 0
+                    cur = ib
+                case _:
+                    return 0
+        0
 
     fn write_back(target: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
         """Store a mutated value back into the variable or place a mutating method was called on."""

@@ -139,7 +139,12 @@ fn _macho_trie_common_prefix(a: text, b: text) -> i64:
         i = i + 1
     i
 
-fn _macho_trie_insert(mut nodes: [_MachOExportNode], node_idx: i64, name: text, offset: i64, address: i64):
+# Returns the updated node array instead of storing through a `mut` array
+# parameter: such stores are lost on the self-hosted backend interpreter until
+# its copy-out fix is redeployed (removal: todo 1214)
+# (backend_interp_mut_array_param_index_store_lost_2026-12-12).
+fn _macho_trie_insert(nodes_in: [_MachOExportNode], node_idx: i64, name: text, offset: i64, address: i64) -> [_MachOExportNode]:
+    var nodes = nodes_in
     val rem_len = name.byte_len() - offset
     if rem_len == 0:
         var n = nodes[node_idx]
@@ -147,7 +152,7 @@ fn _macho_trie_insert(mut nodes: [_MachOExportNode], node_idx: i64, name: text, 
         n.flags = 0
         n.address = address
         nodes[node_idx] = n
-        return
+        return nodes
     val rem = name.substring(offset)
     var ei: i64 = 0
     while ei < nodes[node_idx].edges.len():
@@ -155,8 +160,7 @@ fn _macho_trie_insert(mut nodes: [_MachOExportNode], node_idx: i64, name: text, 
         val lcp = _macho_trie_common_prefix(edge.label, rem)
         if lcp > 0:
             if lcp == edge.label.byte_len():
-                _macho_trie_insert(nodes, edge.child_idx, name, offset + lcp, address)
-                return
+                return _macho_trie_insert(nodes, edge.child_idx, name, offset + lcp, address)
             # Split existing edge at `lcp` into an intermediate radix node.
             val mid_idx = nodes.len()
             val tail_label = edge.label.substring(lcp)
@@ -182,13 +186,14 @@ fn _macho_trie_insert(mut nodes: [_MachOExportNode], node_idx: i64, name: text, 
                 var mid2 = nodes[mid_idx]
                 mid2.edges.push(_MachOExportEdge(label: rem.substring(lcp), child_idx: new_idx))
                 nodes[mid_idx] = mid2
-            return
+            return nodes
         ei = ei + 1
     val leaf_idx = nodes.len()
     nodes.push(_MachOExportNode(has_terminal: true, flags: 0, address: address, edges: []))
     var parent = nodes[node_idx]
     parent.edges.push(_MachOExportEdge(label: rem, child_idx: leaf_idx))
     nodes[node_idx] = parent
+    nodes
 
 fn _macho_encode_export_node(node: _MachOExportNode, offsets: [i64]) -> [u8]:
     var out: [u8] = []
@@ -235,7 +240,7 @@ fn macho_encode_exports_trie(exports: [(text, i64)]) -> [u8]:
         val addr = pair.1
         if name != "" and addr >= 0 and not seen.has(name):
             seen[name] = true
-            _macho_trie_insert(nodes, 0, name, 0, addr)
+            nodes = _macho_trie_insert(nodes, 0, name, 0, addr)
             inserted = inserted + 1
     if inserted == 0:
         return [0u8, 0u8]

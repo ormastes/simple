@@ -1,0 +1,129 @@
+# The pure-Simple HIR interpreter (engine behind the self-hosted `run`/`test`)
+# must give `mut name: [T]` (and Dict / Struct / Tuple) parameters the Rust
+# seed's copy-out semantics: the caller observes the callee's writes after the
+# call returns (seed: `write_back_mutable_arguments`, function_exec.rs).
+# A non-`mut` parameter must NOT write back.
+#
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+#
+# doc/08_tracking/bug/backend_interp_mut_array_param_index_store_lost_2026-12-12.md
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn mco_run(src: text) -> text:
+    val module = parse_full_frontend(src, "mco_main.spl", "mco_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("mco_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter: mut container parameter copy-out":
+    it "writes an indexed store through a mut array param back to the caller":
+        expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var a = [1, 2]\n    set0(a)\n    a[0] * 10 + a[1]\n")).to_equal("int:92")
+
+    it "writes a push through a mut array param back to the caller":
+        expect(mco_run("fn add(mut xs: [i64]):\n    xs.push(5)\n\nfn main() -> i64:\n    var a = [1, 2]\n    add(a)\n    a.len() * 10 + a[2]\n")).to_equal("int:35")
+
+    it "propagates through two nested mut-param calls":
+        expect(mco_run("fn inner(mut xs: [i64]):\n    xs[1] = 7\n\nfn outer(mut xs: [i64]):\n    xs[0] = 6\n    inner(xs)\n\nfn main() -> i64:\n    var a = [1, 2]\n    outer(a)\n    a[0] * 10 + a[1]\n")).to_equal("int:67")
+
+    it "writes back into a struct field place argument":
+        expect(mco_run("struct H:\n    data: [i64]\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var h = H(data: [1, 2])\n    set0(h.data)\n    h.data[0]\n")).to_equal("int:9")
+
+    it "writes back the value held at an early return":
+        expect(mco_run("fn er(mut xs: [i64], k: i64) -> i64:\n    xs[0] = 4\n    if k > 0:\n        return 1\n    xs[0] = 5\n    0\n\nfn main() -> i64:\n    var a = [1, 2]\n    val r = er(a, 1)\n    a[0] * 10 + r\n")).to_equal("int:41")
+
+    it "writes back through recursion":
+        expect(mco_run("fn fill(mut xs: [i64], i: i64):\n    if i >= xs.len():\n        return\n    xs[i] = i * 10 + 1\n    fill(xs, i + 1)\n\nfn main() -> i64:\n    var a = [0, 0, 0]\n    fill(a, 0)\n    a[0] * 10000 + a[1] * 100 + a[2]\n")).to_equal("int:11121")
+
+    it "keeps the mut write when the same array is also passed to a non-mut param":
+        expect(mco_run("fn al(mut a: [i64], b: [i64]) -> i64:\n    a[0] = 8\n    b.len()\n\nfn main() -> i64:\n    var a = [1, 2]\n    val n = al(a, a)\n    a[0] * 10 + n\n")).to_equal("int:82")
+
+    it "writes back when a later parameter takes its default":
+        expect(mco_run("fn d(mut xs: [i64], n: i64 = 3):\n    xs[0] = n\n\nfn main() -> i64:\n    var a = [1, 2]\n    d(a)\n    a[0]\n")).to_equal("int:3")
+
+    it "runs a mut param that takes its own default without a caller place":
+        expect(mco_run("fn d2(k: i64, mut xs: [i64] = [0, 0]) -> i64:\n    xs[0] = k\n    xs[0]\n\nfn main() -> i64:\n    d2(4)\n")).to_equal("int:4")
+
+    it "does not write a non-mut param back to the caller":
+        expect(mco_run("fn nm(xs: [i64]) -> i64:\n    xs[0] = 9\n    xs[0]\n\nfn main() -> i64:\n    var a = [1, 2]\n    val r = nm(a)\n    a[0] * 10 + r\n")).to_equal("int:19")
+
+    it "writes a dict store through a mut dict param back to the caller":
+        expect(mco_run("fn dd(mut d: {text: i64}):\n    d[\"k\"] = 2\n\nfn main() -> i64:\n    var m: {text: i64} = {}\n    m[\"j\"] = 1\n    dd(m)\n    m[\"k\"] * 10 + m[\"j\"]\n")).to_equal("int:21")
+
+    it "writes a field store through a mut struct param back to the caller":
+        expect(mco_run("struct P:\n    x: i64\n\nfn sx(mut p: P):\n    p.x = 5\n\nfn main() -> i64:\n    var p = P(x: 1)\n    sx(p)\n    p.x\n")).to_equal("int:5")
+
+    it "writes back a mut array param of a static method call":
+        expect(mco_run("struct K:\n    n: i64\n\nimpl K:\n    static fn put(mut xs: [i64]):\n        xs[0] = 6\n\nfn main() -> i64:\n    var a = [1, 2]\n    K.put(a)\n    a[0]\n")).to_equal("int:6")
+
+    it "writes back a mut array param of an instance method call":
+        expect(mco_run("struct K:\n    n: i64\n\nimpl K:\n    fn put(mut xs: [i64]):\n        xs[0] = self.n\n\nfn main() -> i64:\n    val k = K(n: 6)\n    var a = [1, 2]\n    k.put(a)\n    a[0]\n")).to_equal("int:6")
+
+
+    it "writes back into a module-level var argument":
+        expect(mco_run("var g: [i64] = [0, 0]\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    set0(g)\n    g[0]\n")).to_equal("int:9")
+
+    it "writes back into a class-held array field":
+        expect(mco_run("class Holder:\n    data: [i64]\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    val h = Holder(data: [0, 0])\n    set0(h.data)\n    h.data[0]\n")).to_equal("int:9")
+
+    it "does not leak an inner mut-param call into the outer caller's arguments":
+        expect(mco_run("fn bump(mut xs: [i64]):\n    xs[0] = 50\n\nfn keep(xs: [i64]) -> i64:\n    var t = [0]\n    bump(t)\n    t[0]\n\nfn main() -> i64:\n    var a = [1]\n    val r = keep(a)\n    a[0] * 1000 + r\n")).to_equal("int:1050")
+
+    it "writes back two mut params of one call":
+        expect(mco_run("fn fill(mut meta: [i64], mut px: [i64]):\n    px[1] = 200\n    meta[0] = 7\n\nfn main() -> i64:\n    var m = [0, 0]\n    var p = [0, 0]\n    fill(m, p)\n    m[0] * 1000 + p[1]\n")).to_equal("int:7200")
+
+    it "writes back a self-rooted field place inside a class method":
+        expect(mco_run("class Box:\n    data: [i64]\n\n    fn go() -> i64:\n        set0(self.data)\n        self.data[0]\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    val b = Box(data: [1, 2])\n    b.go()\n")).to_equal("int:9")
+
+    it "keeps a struct method call with a self-rooted mut argument successful":
+        expect(mco_run("struct S:\n    data: [i64]\n\nimpl S:\n    fn go() -> i64:\n        set0(self.data)\n        5\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    val s = S(data: [1, 2])\n    s.go()\n")).to_equal("int:5")
+
+    it "skips a place rooted at a call result without failing the call":
+        expect(mco_run("struct H:\n    data: [i64]\n\nfn mk() -> H:\n    H(data: [1, 2])\n\nfn set0(mut xs: [i64]) -> i64:\n    xs[0] = 9\n    xs[0]\n\nfn main() -> i64:\n    set0(mk().data)\n")).to_equal("int:9")
+
+    it "evaluates a side-effecting index argument once":
+        expect(mco_run("var hits: i64 = 0\n\nfn pick() -> i64:\n    hits = hits + 1\n    0\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var rows = [[1, 2], [3, 4]]\n    set0(rows[pick()])\n    hits\n")).to_equal("int:1")
+
+    it "writes back a mut array param of a class instance method":
+        expect(mco_run("class K:\n    n: i64\n\n    fn put(mut xs: [i64]):\n        xs[0] = self.n\n\nfn main() -> i64:\n    val k = K(n: 6)\n    var a = [1, 2]\n    k.put(a)\n    a[0]\n")).to_equal("int:6")
+
+    it "writes back a mut array param of a trait method":
+        expect(mco_run("trait Putter:\n    fn put(mut xs: [i64])\n\nstruct K:\n    n: i64\n\nimpl Putter for K:\n    fn put(mut xs: [i64]):\n        xs[0] = self.n\n\nfn use_it(p: Putter, mut xs: [i64]):\n    p.put(xs)\n\nfn main() -> i64:\n    var a = [1, 2]\n    val k = K(n: 6)\n    use_it(k, a)\n    a[0]\n")).to_equal("int:6")
+
+    it "keeps the call Ok when the place cannot take the store (tuple field)":
+        expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var t = ([1, 2], 3)\n    set0(t.0)\n    t.0[0]\n")).to_equal("int:1")
+
+    it "writes back through a caller-local negative index":
+        expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var rows = [[1, 2], [3, 4]]\n    val i = -1\n    set0(rows[i])\n    rows[1][0]\n")).to_equal("int:9")
+
+    it "writes back into a val caller binding, like the seed":
+        expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    val a = [1, 2]\n    set0(a)\n    a[0]\n")).to_equal("int:9")
+
+    it "never writes back through a module-level index the callee changed":
+        expect(mco_run("var g: i64 = 0\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n    g = 1\n\nfn main() -> i64:\n    var rows = [[1, 2], [3, 4]]\n    set0(rows[g])\n    rows[0][0] * 10 + rows[1][0]\n")).to_equal("int:13")
+
+    it "leaves no stale publication behind a failed callee":
+        expect(mco_run("fn bad(mut xs: [i64]) -> i64:\n    xs[0] = 9\n    xs[0] / 0\n\nfn ok(xs: [i64]) -> i64:\n    xs[0]\n\nfn main() -> i64:\n    var a = [1, 2]\n    ok(a)\n")).to_equal("int:1")
+
+    it "writes back through a function-value call":
+        expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var a = [1, 2]\n    val f = set0\n    f(a)\n    a[0]\n")).to_equal("int:9")
+
+    it "does not apply a mut call inside a closure to the closure's own args":
+        expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var a = [1, 2]\n    var b = [5, 6]\n    val f = \\x: set0(b)\n    f(a)\n    a[0]\n")).to_equal("int:1")
+
+    it "copies back the parameter, not a shadowing inner local":
+        expect(mco_run("fn set0(mut xs: [i64]):\n    if true:\n        var xs = [0]\n        xs[0] = 4\n    xs[1] = 9\n\nfn main() -> i64:\n    var a = [1, 2]\n    set0(a)\n    a[0] * 10 + a[1]\n")).to_equal("int:19")
+
