@@ -137,10 +137,48 @@ fn make_none() -> Value {
     }
 }
 
+/// Map an MSYS/Git-Bash style POSIX path to a native Windows path (TODO #1156,
+/// `windows_path_duality_native_vs_shell_tmp_2026-09-18`). `/c` and `/c/x` become
+/// `C:/` and `C:/x`; `/tmp` and `/tmp/x` become `<temp>` and `<temp>/x`, which is
+/// where the Git-Bash `usertemp` mount points `/tmp`. Anything else (including
+/// already-native `C:\..`, UNC and relative paths) returns `None` (unchanged).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn msys_to_windows_path(path: &str, temp: Option<&str>) -> Option<String> {
+    let rest = path.strip_prefix('/')?;
+    let (head, tail) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if head.len() == 1 && head.as_bytes()[0].is_ascii_alphabetic() {
+        let drive = head.to_ascii_uppercase();
+        let tail = if tail.is_empty() { "/" } else { tail };
+        return Some(format!("{}:{}", drive, tail));
+    }
+    if head == "tmp" {
+        let temp = temp?.trim_end_matches(|c| c == '/' || c == '\\');
+        if temp.is_empty() {
+            return None;
+        }
+        return Some(format!("{}{}", temp, tail));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn normalize_host_path(path: String) -> String {
+    let temp = std::env::var("TEMP").ok();
+    msys_to_windows_path(&path, temp.as_deref()).unwrap_or(path)
+}
+
+#[cfg(not(windows))]
+fn normalize_host_path(path: String) -> String {
+    path
+}
+
 // Helper to extract path from first argument
 fn extract_path(args: &[Value], idx: usize) -> Result<String, CompileError> {
     match args.get(idx) {
-        Some(Value::Str(s)) => Ok(s.as_ref().clone()),
+        Some(Value::Str(s)) => Ok(normalize_host_path(s.as_ref().clone())),
         _ => {
             let ctx = ErrorContext::new()
                 .with_code(codes::TYPE_MISMATCH)
@@ -2652,6 +2690,26 @@ pub fn rt_file_publish_noreplace(args: &[Value]) -> Result<Value, CompileError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msys_path_maps_drive_and_tmp() {
+        let t = Some("C:\\Users\\u\\Temp\\");
+        assert_eq!(msys_to_windows_path("/c/dev/x", t).as_deref(), Some("C:/dev/x"));
+        assert_eq!(msys_to_windows_path("/d", t).as_deref(), Some("D:/"));
+        assert_eq!(msys_to_windows_path("/tmp", t).as_deref(), Some("C:\\Users\\u\\Temp"));
+        assert_eq!(msys_to_windows_path("/tmp/a/b", t).as_deref(), Some("C:\\Users\\u\\Temp/a/b"));
+    }
+
+    #[test]
+    fn msys_path_leaves_other_paths_alone() {
+        let t = Some("C:\\T");
+        assert_eq!(msys_to_windows_path("C:\\dev\\x", t), None);
+        assert_eq!(msys_to_windows_path("rel/x", t), None);
+        assert_eq!(msys_to_windows_path("/usr/bin", t), None);
+        assert_eq!(msys_to_windows_path("/tmpx/a", t), None);
+        assert_eq!(msys_to_windows_path("/tmp/a", None), None);
+        assert_eq!(msys_to_windows_path("//server/share", t), None);
+    }
 
     /// Replays seed_file_read_bytes_nil_after_in_process_write_2026-11-12: a
     /// file this process just wrote is briefly held with share mode 0 (what an

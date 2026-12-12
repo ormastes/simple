@@ -118,3 +118,15 @@ is complete. Keep this bug **open**; rerun the original spec unchanged on a
 compatible admitted Windows runner, preserving the exact producer and all
 four assertions. The current evidence refutes a blanket failure of bounded
 capture with a finite producer on this seed, not a blanket bug closure.
+
+## 2026-12-12 Fix implemented, verification-pending
+
+The 2026-12-12 instrumentation refuted a blanket bounded-capture failure; the
+remaining defect was the spec's non-terminating `yes ... | head -c 20000`
+producer (yes is never reaped on Windows Git Bash, hanging past the wall
+timeout). `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl` now uses the
+finite `head -c 20000 /dev/zero | tr -c a a` in both cases (same 20000-byte
+over-cap shape, assertions unchanged; follow-up query token changed to match
+the new bytes). Status: fix-implemented-verification-pending. Not executed:
+the seed bin/simple.exe rejects the test runner (`@representation_boundary`).
+Next: run the spec unchanged on an admitted Windows runner (Lane A).
