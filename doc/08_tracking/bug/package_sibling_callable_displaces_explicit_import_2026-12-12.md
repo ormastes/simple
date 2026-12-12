@@ -75,7 +75,21 @@ unit child; the source snapshots differ in one unrelated file
   rebuilt from a base that contains `fab84a4e1bb`.
 - Source workaround (for the pre-`fab84a4e1bb` Stage-2): the dynlib module
   imports `file_exists`/`file_size` under aliases that no sibling declares.
-  Harmless once the compiler fix is deployed.
+  Applied in [9c795c4fcf52c41a04c1a5c99bc92e0c00aab098](https://github.com/ormastes/simple/commit/9c795c4fcf52c41a04c1a5c99bc92e0c00aab098)
+  (PR #16359); `recover=8401f7af6dfd233ec99ba2a972e4011bfc3f4fed` identifies
+  its intended-source parent. The aliases preserve the io_runtime callees and
+  remain harmless once the compiler fix is deployed.
+
+## Workaround ownership and retirement
+
+The compiler HIR import-resolution owner owns the root fix; the bootstrap lane
+owner must rebuild and qualify Stage 2 from a source revision containing it.
+This alias only avoids the defective lookup in the affected dynlib module: it
+does not repair other import sites, prove the full P3a build, or qualify a new
+Stage-2 producer. Keep this bug open and the workaround tagged until that
+producer passes the original-form import regression; then retire the alias and
+annotation in a separate narrow change. Fetching or merging the root fix alone
+is not retirement evidence.
 
 ## Other sites
 
