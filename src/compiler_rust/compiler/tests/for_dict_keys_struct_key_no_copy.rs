@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::{lower_to_mir, parse_and_lower};
+use common::lower_to_mir;
 use simple_compiler::mir::MirInst;
 
 const SOURCE: &str = r#"
@@ -34,7 +34,11 @@ fn writes_key(d: Dict<Key, i64>) -> i64:
 "#;
 
 fn aggregate_copies_in(func_name: &str) -> usize {
-    let hir = parse_and_lower(SOURCE);
+    let mut parser = simple_parser::Parser::new(SOURCE);
+    let ast = parser.parse().expect("Failed to parse");
+    let mut lowerer = simple_compiler::hir::Lowerer::new();
+    lowerer.set_strict_mode(false);
+    let hir = lowerer.lower_module(&ast).expect("Failed to lower to HIR");
     let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
     let funcs: Vec<_> = mir.functions.iter().filter(|f| f.name == func_name).collect();
     assert_eq!(funcs.len(), 1, "fixture must lower exactly one {func_name}");
