@@ -329,7 +329,7 @@ impl Lowerer {
 
         let mut args_hir = self.lower_call_args(args, ctx)?;
         // `[u8]` into a word-array parameter of a declared-`static` method.
-        if args_hir.iter().any(|a| self.is_u8_array_value(a))
+        if args_hir.iter().any(|a| self.array_argument_needs_slot_check(a))
             && args
                 .iter()
                 .all(|a| !matches!(a.value, ast::Expr::Spread(_)))
