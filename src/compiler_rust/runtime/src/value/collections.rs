@@ -1181,12 +1181,28 @@ impl RuntimeString {
         std::slice::from_raw_parts(data_ptr, self.len as usize)
     }
 
-    /// Get the string data as a str
+    /// Get the string data as a str.
+    ///
+    /// Runtime text can be byte-sliced (`"h\u{e9}llo".slice(2, 3)`), so the
+    /// buffer is validated: invalid UTF-8 yields its longest valid prefix
+    /// instead of an unchecked `&str` (undefined behaviour) or a panic.
     ///
     /// # Safety
-    /// The caller must ensure the RuntimeString contains valid UTF-8.
+    /// The caller must ensure the RuntimeString was properly allocated.
     pub unsafe fn as_str(&self) -> &str {
-        std::str::from_utf8_unchecked(self.as_bytes())
+        utf8_valid_prefix(self.as_bytes())
+    }
+}
+
+/// Longest valid UTF-8 prefix of `bytes` (all of it when it is valid text).
+/// Never panics and never builds a `&str` over invalid bytes.
+pub(crate) fn utf8_valid_prefix(bytes: &[u8]) -> &str {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => match std::str::from_utf8(&bytes[..e.valid_up_to()]) {
+            Ok(s) => s,
+            Err(_) => "",
+        },
     }
 }
 
@@ -12077,5 +12093,24 @@ mod rt_string_chars_tests {
 
         let idx_opt = rt_string_index_of(raw_str(b"a\xa9b"), mid_slice);
         assert_eq!(super::super::objects::rt_enum_payload(idx_opt).as_int(), 1);
+    }
+}
+
+#[cfg(test)]
+mod utf8_validation_tests {
+    use super::*;
+
+    #[test]
+    fn byte_sliced_runtime_text_is_validated_not_unchecked() {
+        // "héllo" byte-sliced inside the 2-byte é: [h, 0xC3]
+        let full = "h\u{e9}llo";
+        let v = unsafe { rt_string_new(full.as_ptr(), 2) };
+        let p = v.as_heap_ptr() as *const RuntimeString;
+        let s = unsafe { (*p).as_str() };
+        assert_eq!(s, "h");
+        assert_eq!(utf8_valid_prefix(&[0xA9]), "");
+        assert_eq!(utf8_valid_prefix(full.as_bytes()), full);
+        let owned = <String as crate::value::sffi_macros::FromRuntimeValue>::from_runtime_value(v);
+        assert_eq!(owned.as_deref(), Some("h\u{fffd}"));
     }
 }
