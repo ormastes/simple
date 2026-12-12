@@ -118,6 +118,20 @@ fn convert_element(value: HirExpr, target: TypeId) -> HirExpr {
     }
 }
 
+/// The value `convert_element` wrapped in `rt_float_array_numeric_input`
+/// (an `any` element converted into a floating slot), or `expr` itself. The
+/// wrapper's F64 type is a representation, not proof of the element's type.
+pub(in crate::hir::lower) fn unconverted_any_input(expr: &HirExpr) -> &HirExpr {
+    let inner = match &expr.kind {
+        HirExprKind::Cast { expr: inner, .. } => inner.as_ref(),
+        _ => expr,
+    };
+    match &inner.kind {
+        HirExprKind::BuiltinCall { name, args } if name == "rt_float_array_numeric_input" && !args.is_empty() => &args[0],
+        _ => expr,
+    }
+}
+
 fn cast(expr: HirExpr, target: TypeId) -> HirExpr {
     HirExpr {
         kind: HirExprKind::Cast {

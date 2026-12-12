@@ -817,6 +817,7 @@ impl Lowerer {
         items
             .iter()
             .map(|item| {
+                let item = super::numeric_array::unconverted_any_input(item);
                 if let HirExprKind::Local(i) = item.kind {
                     if let Some(k) = param_local_indices.iter().position(|&p| p == i) {
                         return Some(ArrayElemProof::Param(k));
