@@ -490,13 +490,18 @@ pub fn detect_common_mistake_lookahead(
         return Some(CommonMistake::TsConst);
     }
 
-    // Check for 'interface' (TypeScript/Java) — but not as a dotted
-    // module-path segment (`use std.common.torch.interface.{...}`)
-    if current.lexeme == "interface" && matches!(current.kind, TokenKind::Identifier { .. }) {
-        let in_dotted_path = previous.lexeme == "." || next.is_some_and(|n| n.lexeme == ".");
-        if !in_dotted_path {
-            return Some(CommonMistake::TsInterface);
-        }
+    // Check for 'interface' (TypeScript/Java). Only the declaration shape
+    // `interface <Name>` is the mistake: `interface` is a legal Simple
+    // identifier as a parameter/binder/argument name (`interface: i64` in
+    // src/lib/nogc_sync_mut/io/linux_installed_supervisor_abi_v1.spl) and as a
+    // dotted module-path segment (`use std.common.torch.interface.{...}`).
+    // Positive lookahead, same principle as `namespace` below.
+    if current.lexeme == "interface"
+        && matches!(current.kind, TokenKind::Identifier { .. })
+        && previous.lexeme != "."
+        && next.is_some_and(|token| matches!(token.kind, TokenKind::Identifier { .. }))
+    {
+        return Some(CommonMistake::TsInterface);
     }
 
     // Check for 'namespace' (C++). A bare identifier named `namespace` is
@@ -830,6 +835,36 @@ mod tests {
         assert_eq!(
             detect_common_mistake(&new_tok, &nl, Some(&name)),
             Some(CommonMistake::JavaNew)
+        );
+    }
+
+    /// `interface` is a legal Simple identifier outside declaration position.
+    /// Regression for `path: i64, interface: i64, member: i64` in
+    /// src/lib/nogc_sync_mut/io/linux_installed_supervisor_abi_v1.spl:32, which
+    /// was reported as "Replace 'interface' with 'trait'". See
+    /// doc/08_tracking/bug/interface_param_name_flagged_as_common_mistake_2026-12-12.md.
+    #[test]
+    fn test_interface_as_identifier_is_not_a_ts_mistake() {
+        let iface = ident_token("interface");
+        let comma = Token::new(TokenKind::Comma, Span::new(0, 1, 1, 1), ",".to_string());
+        let colon = Token::new(TokenKind::Colon, Span::new(0, 1, 1, 1), ":".to_string());
+        let rparen = Token::new(TokenKind::RParen, Span::new(0, 1, 1, 1), ")".to_string());
+        let dot = Token::new(TokenKind::Dot, Span::new(0, 1, 1, 1), ".".to_string());
+        // parameter name, call argument, dotted module-path segment
+        assert_eq!(detect_common_mistake(&iface, &comma, Some(&colon)), None);
+        assert_eq!(detect_common_mistake(&iface, &comma, Some(&rparen)), None);
+        assert_eq!(detect_common_mistake(&iface, &dot, Some(&dot)), None);
+    }
+
+    /// The TypeScript/Java declaration shape `interface Named` must still be caught.
+    #[test]
+    fn test_ts_interface_declaration_still_detected() {
+        let iface = ident_token("interface");
+        let nl = Token::new(TokenKind::Newline, Span::new(0, 0, 1, 1), "".to_string());
+        let name = ident_token("Named");
+        assert_eq!(
+            detect_common_mistake(&iface, &nl, Some(&name)),
+            Some(CommonMistake::TsInterface)
         );
     }
 
