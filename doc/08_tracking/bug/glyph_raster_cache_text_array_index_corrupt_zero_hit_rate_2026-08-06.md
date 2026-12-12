@@ -1,8 +1,22 @@
-# Module-level glyph raster cache: `[text]` array-element read is corrupt under native/JIT — lookup never hits its own store
-## Open 2026-09-16 — needs owner triage
+# Cross-instance glyph raster cache drops hits in the interpreter
 
-Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
-evidence found in the body. This is bookkeeping, not verification.
+**Status:** Fixed on `release/1.0.0` (2026-12-13).
+
+`FontRenderer.get_glyph` found the matching ring key but staged its raw
+`CachedGlyph` in an optional local. The admitted Stage 2 interpreter missed
+the subsequent optional guard and rasterized again. Reading the concrete
+glyph at the matching slot restores cross-instance hits while preserving
+the cache key and ring eviction.
+
+The renderer spec went from 2/6 to 6/6 on the Dec 8 Stage 2 producer. The
+added regression warms one glyph at two sizes, retrieves them from a
+fresh renderer in reverse order, and checks both payloads and hit counts.
+The separate language repro passed 3/3 on the same producer before the
+renderer change, including both free-function array write-back cases.
+
+The entries below describe the original investigation. T12 shipped the
+cross-instance cache in `df38d9e376d`. The September ledger normalization
+and November source-only triage preceded the current run.
 
 - **Date:** 2026-08-06
 - **Lane:** hosted `bin/simple run` (Cranelift JIT), font rendering
