@@ -19,7 +19,7 @@ components that are intended to ship with Simple distributions.
 | musl fma/scalbn adaptation | `src/os/libc/simpleos_math_ext.c` | https://git.musl-libc.org/cgit/musl | MIT; exact notice retained in `src/os/libc/MUSL_FMA_LICENSE` |
 | Google Fonts | `assets/fonts/google-fonts/` | https://github.com/google/fonts (`ec0464b`) | OFL-1.1 (15 fonts), Apache-2.0 (Roboto Slab); `METADATA.pb` & licenses |
 | Unicode CLDR 48.2 | `assets/fonts/cldr/release-48-2/` | https://github.com/unicode-org/cldr (`release-48-2`) | Unicode-3.0 (`LICENSE` bundled) |
-| CPython HTML5 entities | `src/lib/gc_async_mut/gpu/browser_engine/html_named_character_references.spl` | https://github.com/python/cpython/blob/v3.12.3/Lib/html/entities.py | PSF-2.0 (`.LICENSE.txt`) |
+| CPython HTML5 entities | `src/lib/common/html/named_character_references.spl` | https://github.com/python/cpython/blob/v3.12.3/Lib/html/entities.py | PSF-2.0 (`.LICENSE.txt`) |
 
 ## Distribution Notes
 
