@@ -23,8 +23,13 @@ interpreter is correct.
 - `std.{nogc_sync_mut,nogc_async_mut,gc_async_mut}.http.auth.basic.http_basic_parse`
   returned nil for valid credentials.
 - `app.office.odf_ooxml` DOCX import wrote no media file.
+- `app.ui.web.wm_bridge` text input never stored the typed value; the same
+  module failed to compile (`_parse_window_id` compared an `i64?`).
 
 ## Root fix
 
-The JIT lowering must apply the same narrowing as the interpreter. Until then,
-bind the value with `if val` or `??` before using it.
+The HIR lowering already says `if x != nil:` does not narrow `T?` to `T`, and
+rejects ordering operators on such a value (the whole module is then demoted to
+the interpreter). Method calls, indexing and argument passing are accepted and
+silently read the box. The lowering should reject those too, or narrow. Until
+then, bind the value with `if val` or `??` before using it.
