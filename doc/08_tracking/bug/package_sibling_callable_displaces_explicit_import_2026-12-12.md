@@ -1,0 +1,88 @@
+# HIR: a public directory-sibling callable displaces an explicit `use` import
+
+**Date:** 2026-12-12
+**Severity:** P1 (blocks release/1.0.0 Phase 3a; silent wrong-callee binding when it does not ICE)
+**Status:** open (wait-redeploy) — compiler fix landed upstream as `fab84a4e1bb`, not yet in the lane's Stage-2; source workaround in the affected module
+**Found by:** release/1.0.0 bootstrap lane, P3a (`build-phase3-phase4.shs --phase=p3a --compile-mode=file`)
+
+## Symptom
+
+P3a compiled 1712 of 1713 modules; `lib.nogc_sync_mut.sffi.dynlib_exact_admission_v1`
+failed with an ICE that blocks the link:
+
+```
+unproven-call-origin: MIR call target lacks proven source/runtime/foreign origin:
+callee=file_exists fn=lib.nogc_sync_mut.sffi.dynlib_exact_admission_v1._dynlib_macos_codesign_verify_v1 ... at=?
+... (every call to file_exists / file_size in the module)
+```
+
+The module imports both names explicitly:
+`use std.nogc_sync_mut.io_runtime.{file_exists, file_size, env_get_nullable, process_run}`.
+
+## Root cause
+
+`module_build.spl` Pass 0 runs `resolve_import_symbols` (explicit `use`) and
+THEN `resolve_package_sibling_symbols` (implicit directory-package
+visibility). The sibling pass registers every public callable of every
+sibling through `register_glob_imported_symbols_depth`, and the callable
+branch of `register_imported_symbol_inner` is last-writer-wins
+(`self.symbols.define(local_name, ...)`; only an exact same-owner repeat is
+skipped). Private sibling callables were already barred from displacing a
+binding (`glob_private_would_displace`), public ones were not.
+
+`src/lib/nogc_sync_mut/sffi/io.spl` (a sibling of the failing module)
+declares `pub fn file_exists` and `pub fn file_size`, so whenever `sffi.io`
+is in the build's surface registry the explicit io_runtime binding is
+replaced by the sibling's function. Consequences:
+
+- The module's own closure never imports `sffi.io`, so a unit child that
+  holds neither its HIR nor its surface has no call-origin row for it:
+  `provider_callable_call_origin_v1` answers `Unknown` and the callee name
+  falls back to the bare `file_exists` (12-12 run, `3/4@0+fork-m2`, FAILED).
+- When a row happens to exist the build PASSES but links the WRONG function:
+  the 12-11 P3a object (`5/8@0+fork-m0`, byte-identical dynlib source and
+  dependencies, same Stage-2 exe) has
+  `U lib.nogc_sync_mut.sffi.io.file_exists` / `U lib.nogc_sync_mut.sffi.io.file_size`
+  instead of `lib.nogc_sync_mut.io_runtime.*` — the sffi.io variants skip
+  `host_path_native`.
+- `env_get_nullable` has no same-named sibling, so it was never affected.
+
+The pass/fail flip between the two runs is only which modules share the
+unit child; the source snapshots differ in one unrelated file
+(`_MirToLlvm/core_codegen.spl`).
+
+## Evidence
+
+- Small native-build (entry importing only the dynlib module, sffi.io NOT in
+  closure): dynlib object has `U lib.nogc_sync_mut.io_runtime.file_exists`.
+- Same entry plus `use std.nogc_sync_mut.sffi.io.{dir_exists}` (sffi.io in
+  closure): dynlib object has `U lib.nogc_sync_mut.sffi.io.file_exists` / `U lib.nogc_sync_mut.sffi.io.file_size` (wrong callee; PASS only because this unit held sffi.io rows).
+- The `Unknown`-origin ICE itself was not reproduced in a small build (its
+  unit held sffi.io rows); the wrong binding above is the deterministic
+  symptom of the same root cause. A P3a resume in the lane is the
+  definitive check.
+- With the source workaround: same sibling-in-closure entry, dynlib object has `U lib.nogc_sync_mut.io_runtime.file_exists` / `U lib.nogc_sync_mut.io_runtime.file_size`, rc=0, 0 unproven-call-origin.
+
+## Fix
+
+- Compiler: already fixed on origin/release/1.0.0 by `fab84a4e1bb`
+  ("preserve explicit imports over package siblings in unit-TLDR AOT",
+  PR #15991, spec `explicit_import_beats_package_sibling_spec.spl`): the
+  sibling pass no longer displaces a binding owned by another module
+  (callables, constants, re-exports). That commit is NOT an ancestor of the
+  bootstrap lane base `61e722bb96e`, and the lane's Stage-2 exe (built
+  2026-12-10) predates it, so the lane still has the bug until Stage 2 is
+  rebuilt from a base that contains `fab84a4e1bb`.
+- Source workaround (for the pre-`fab84a4e1bb` Stage-2): the dynlib module
+  imports `file_exists`/`file_size` under aliases that no sibling declares.
+  Harmless once the compiler fix is deployed.
+
+## Other sites
+
+A static census (single-line `use X.{...}` items vs `pub fn` of the same
+name in another file of the same directory, excluding the import's own
+module) finds 204 sites (131 under `src/lib`). Under the pre-`fab84a4e1bb`
+Stage-2 each silently binds the sibling whenever the sibling is in the
+build's registry; it either links the wrong function or fails
+unproven-call-origin. `process_run` in the same module matches
+`sffi/system.spl` by name, but that file is not in the P3a closure.
