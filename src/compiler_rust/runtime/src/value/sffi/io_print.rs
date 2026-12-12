@@ -237,14 +237,17 @@ pub unsafe extern "C" fn rt_print_str(ptr: *const u8, len: u64) {
         return;
     }
     let slice = std::slice::from_raw_parts(ptr, len as usize);
-    let s = String::from_utf8_lossy(slice);
-    let s: &str = &s;
-
     if is_stdout_capturing() {
-        append_stdout(s);
+        append_stdout(&String::from_utf8_lossy(slice));
     } else {
+        // Raw bytes: the terminal reassembles multi-byte chars split across calls.
         let mut out = std::io::stdout().lock();
-        if let Err(e) = write!(out, "{}", s) {
+        let mut r = out.write_all(slice);
+        if matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::InvalidData) {
+            // Windows consoles reject non-UTF-8 bytes; print U+FFFD instead of dropping text.
+            r = out.write_all(String::from_utf8_lossy(slice).as_bytes());
+        }
+        if let Err(e) = r {
             if e.kind() == std::io::ErrorKind::BrokenPipe {
                 std::process::exit(0);
             }
@@ -282,14 +285,17 @@ pub unsafe extern "C" fn rt_eprint_str(ptr: *const u8, len: u64) {
         return;
     }
     let slice = std::slice::from_raw_parts(ptr, len as usize);
-    let s = String::from_utf8_lossy(slice);
-    let s: &str = &s;
-
     if is_stderr_capturing() {
-        append_stderr(s);
+        append_stderr(&String::from_utf8_lossy(slice));
     } else {
+        // Raw bytes: the terminal reassembles multi-byte chars split across calls.
         let mut err = std::io::stderr().lock();
-        if let Err(e) = write!(err, "{}", s) {
+        let mut r = err.write_all(slice);
+        if matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::InvalidData) {
+            // Windows consoles reject non-UTF-8 bytes; print U+FFFD instead of dropping text.
+            r = err.write_all(String::from_utf8_lossy(slice).as_bytes());
+        }
+        if let Err(e) = r {
             if e.kind() == std::io::ErrorKind::BrokenPipe {
                 std::process::exit(0);
             }
