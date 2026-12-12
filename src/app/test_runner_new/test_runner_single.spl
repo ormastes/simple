@@ -61,7 +61,7 @@ use app.test_runner.nogc_sync_mut.test_executor_parsing.{make_result_from_output
 use std.string_core.{char_code}
 use std.common.coverage_sdn.{parse_coverage_sdn, merge_coverage, render_coverage_sdn}
 use common.plugin.aspect_params.{aspect_coverage_cutover_policy_v1}
-use app.test_daemon.light_protocol.{timeout_verdict_line, has_verdict_line, exit_code_reason, unrun_verdict_line, unrun_reason, ran_verdict_line, blocked_reason_line}
+use app.test_daemon.light_protocol.{timeout_verdict_line, silent_worker_exit_verdict, has_verdict_line, exit_code_reason, unrun_verdict_line, unrun_reason, ran_verdict_line, blocked_reason_line}
 use app.test_runner.nogc_async_mut.test_runner_config.{resolve_effective_profile, apply_mcdc_mode_env, mcdc_mode_error_message}
 use app.test_runner.nogc_async_mut.test_runner_execute.{run_test_file_interpreter, mcdc_compiler_lacks_probes, MCDC_UNAVAILABLE_REASON}
 use app.test_runner.nogc_sync_mut.test_runner_mcdc_report.{test_runner_mcdc_run_gate}
@@ -1814,7 +1814,9 @@ fn _run_single_target_impl(args: [text]) -> i64:
     # scrub does not remove the pins from the spec child itself. See
     # std/nogc_sync_mut/io/process_ops.spl (SIMPLE_TEST_CHILD_ENV_SCRUB_ENV).
     val _ = env_set(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, "1")
+    val child_start = time_now_unix_micros()
     val (stdout, stderr, code) = process_run_bounded_spec_child(child_binary, child_args, timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
+    val child_elapsed_ms = (time_now_unix_micros() - child_start) / 1000
     val _ = env_remove_process(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV)
     val _ = env_set(DIR_PREVENTION_ENV, previous_dir_prevention)
     if child_moved and not env_set_cwd_raw(runner_cwd):
@@ -1931,7 +1933,12 @@ fn _run_single_target_impl(args: [text]) -> i64:
     val nonblocked_failed = raw_failed - blocked_failed
     val blocked_passed = if has_verdict == 1: verdict_passed else: real_passed
     var blocked_count = 0
-    if code == -1 or code == 143 or code == 144:
+    val silent_exit_verdict = silent_worker_exit_verdict(run.path, combined, code, child_elapsed_ms, timeout_ms)
+    if silent_exit_verdict != "":
+        unverified_error = "worker exited {code} without a verdict after {child_elapsed_ms}ms"
+        print "error: test-runner: {unverified_error}"
+        print silent_exit_verdict
+    elif code == -1 or code == 143 or code == 144:
         # The runtime collapses timeout AND death-by-signal onto the one -1
         # sentinel; 143/144 arrive when an intermediate shell propagates a
         # SIGTERM. Both shapes need the frozen six-class classification, so
