@@ -140,7 +140,7 @@ alignment.
    `xray_enabled`. Only the hosted LLVM native route carries it;
    `cli_layout_optimize_route_error` fails every other route closed before
    routing: a non-LLVM backend (`requires the llvm backend`), SMF output
-   (`auto` without `--native`), `--backend-plugin`, driver packaging,
+   (with or without `--backend=llvm`), `--backend-plugin`, driver packaging,
    bare-metal / SimpleOS / WASM targets, and `--lto` / `--march` (the
    pure-Simple route has no LTO/march parameters). A set
    `SIMPLE_LAYOUT_OPTIMIZE` prints a one-line note that it is ignored. Without
