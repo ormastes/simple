@@ -237,7 +237,8 @@ pub unsafe extern "C" fn rt_print_str(ptr: *const u8, len: u64) {
         return;
     }
     let slice = std::slice::from_raw_parts(ptr, len as usize);
-    let s = std::str::from_utf8_unchecked(slice);
+    let s = String::from_utf8_lossy(slice);
+    let s: &str = &s;
 
     if is_stdout_capturing() {
         append_stdout(s);
@@ -281,7 +282,8 @@ pub unsafe extern "C" fn rt_eprint_str(ptr: *const u8, len: u64) {
         return;
     }
     let slice = std::slice::from_raw_parts(ptr, len as usize);
-    let s = std::str::from_utf8_unchecked(slice);
+    let s = String::from_utf8_lossy(slice);
+    let s: &str = &s;
 
     if is_stderr_capturing() {
         append_stderr(s);
@@ -776,7 +778,7 @@ pub extern "C" fn rt_value_format_string(v: RuntimeValue, fmt_ptr: *const u8, fm
         if fmt_ptr.is_null() {
             ""
         } else {
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(fmt_ptr, fmt_len as usize))
+            crate::value::collections::utf8_valid_prefix(std::slice::from_raw_parts(fmt_ptr, fmt_len as usize))
         }
     };
     let s = format_runtime_value(v, spec);
