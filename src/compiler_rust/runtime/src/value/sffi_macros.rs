@@ -233,7 +233,7 @@ impl FromRuntimeValue for String {
         let str_ptr = get_typed_ptr::<super::collections::RuntimeString>(value, HeapObjectType::String)?;
         unsafe {
             let data = (*str_ptr).as_bytes();
-            Some(std::str::from_utf8_unchecked(data).to_string())
+            Some(String::from_utf8_lossy(data).into_owned())
         }
     }
 }
