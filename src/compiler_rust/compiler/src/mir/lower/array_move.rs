@@ -177,7 +177,8 @@ pub(super) fn expr_mentions_local(e: &HirExpr, target_idx: usize) -> bool {
 
 /// The local a storage place is rooted at: `xs` for `xs`, `self` for
 /// `self.a.items`. None for a global-rooted path or anything that is not a
-/// place (a call result, a literal).
+/// place (a call result, a literal). This is the one root walker for a chain
+/// made only of `FieldAccess` nodes; it never walks through `Index`.
 fn place_root_local(e: &HirExpr) -> Option<usize> {
     match &e.kind {
         HirExprKind::Local(idx) => Some(*idx),
@@ -5406,7 +5407,7 @@ fn expr_param_escapes(e: &HirExpr, p: usize, ex: &EscapeExempt) -> bool {
         return false;
     }
     match &e.kind {
-        HirExprKind::FieldAccess { .. } if field_chain_root(e) == Some(p) => false,
+        HirExprKind::FieldAccess { .. } if place_root_local(e) == Some(p) => false,
         HirExprKind::Local(idx) => *idx == p,
         HirExprKind::Yield(_) | HirExprKind::Await(_) => true,
         // An address, raw pointer or cast may point INTO the outer block; a
@@ -5430,15 +5431,6 @@ fn expr_param_escapes(e: &HirExpr, p: usize, ex: &EscapeExempt) -> bool {
             expr_children(e, &mut children);
             children.into_iter().any(|c| expr_param_escapes(c, p, ex))
         }
-    }
-}
-
-/// The local at the root of a chain made only of `FieldAccess` nodes.
-fn field_chain_root(e: &HirExpr) -> Option<usize> {
-    match &e.kind {
-        HirExprKind::Local(idx) => Some(*idx),
-        HirExprKind::FieldAccess { receiver, .. } => field_chain_root(receiver),
-        _ => None,
     }
 }
 
@@ -5485,48 +5477,68 @@ fn expr_assigns_local(e: &HirExpr, p: usize) -> bool {
 }
 
 /// True when any statement in `stmts` writes through the local `p`: an
-/// assignment whose target is rooted at `p` (`v = ...`, `v.x = ...`,
-/// `v.a[i] = ...`, compound forms desugar to these). A mere mention of `p`
-/// inside another place's target, such as `m[v] = x` using `v` as a key, does
-/// not write `p`.
-pub(super) fn stmts_write_through_local(stmts: &[HirStmt], p: usize) -> bool {
+/// assignment whose target is a `FieldAccess` chain rooted at `p` (`v = ...`,
+/// `v.x = ...`, `v.inner.x = ...`; compound forms desugar to these). A mere
+/// mention of `p` inside another place's target, such as `m[v] = x` using `v`
+/// as a key, does not write `p`.
+///
+/// An `Index` target (`v.arr[i] = x`, `v.pts[i].x = 1`) does not write `p`:
+/// the per-iteration copy is shallow, so it shares the indexed buffer with
+/// the source element and protects nothing. The one exception is an `Index`
+/// whose receiver `may_be_value_struct` (a value struct with an index-set
+/// operator, or an unknown type): that is a write into the receiver's own
+/// storage, so the walk continues through it.
+pub(super) fn stmts_write_through_local(
+    stmts: &[HirStmt],
+    p: usize,
+    may_be_value_struct: &dyn Fn(TypeId) -> bool,
+) -> bool {
     stmts.iter().any(|stmt| {
         if let HirStmt::Assign { target, .. } = stmt {
-            if write_root_local(target) == Some(p) {
+            if write_root_local(target, may_be_value_struct) == Some(p) {
                 return true;
             }
         }
         child_stmt_lists(stmt)
             .into_iter()
-            .any(|list| stmts_write_through_local(list, p))
-            || stmt_direct_exprs(stmt).into_iter().any(|e| expr_writes_through_local(e, p))
+            .any(|list| stmts_write_through_local(list, p, may_be_value_struct))
+            || stmt_direct_exprs(stmt)
+                .into_iter()
+                .any(|e| expr_writes_through_local(e, p, may_be_value_struct))
     })
 }
 
-fn expr_writes_through_local(e: &HirExpr, p: usize) -> bool {
+fn expr_writes_through_local(e: &HirExpr, p: usize, may_be_value_struct: &dyn Fn(TypeId) -> bool) -> bool {
     match &e.kind {
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-            stmts_write_through_local(stmts, p)
+            stmts_write_through_local(stmts, p, may_be_value_struct)
         }
         _ => {
             let mut children = Vec::new();
             expr_children(e, &mut children);
-            children.into_iter().any(|c| expr_writes_through_local(c, p))
+            children
+                .into_iter()
+                .any(|c| expr_writes_through_local(c, p, may_be_value_struct))
         }
     }
 }
 
-fn write_root_local(e: &HirExpr) -> Option<usize> {
+/// Root local of an assignment target: [`place_root_local`], extended through
+/// an `Index` only when the indexed receiver may be a value struct.
+fn write_root_local(e: &HirExpr, may_be_value_struct: &dyn Fn(TypeId) -> bool) -> Option<usize> {
     match &e.kind {
-        HirExprKind::Local(idx) => Some(*idx),
-        HirExprKind::FieldAccess { receiver, .. } | HirExprKind::Index { receiver, .. } => write_root_local(receiver),
-        _ => None,
+        HirExprKind::Index { receiver, .. } if may_be_value_struct(receiver.ty) => {
+            write_root_local(receiver, may_be_value_struct)
+        }
+        HirExprKind::FieldAccess { receiver, .. } => write_root_local(receiver, may_be_value_struct),
+        _ => place_root_local(e),
     }
 }
 
 /// True when any statement in `stmts` calls a method on local `p` itself or on
 /// a field chain of it whose type `is_value_struct` (`v.bump()`,
-/// `v.inner.bump()`). The seed has no `me`/read-only marker on a method at MIR
+/// `v.inner.bump()`). The caller passes a conservative predicate that also
+/// answers true for `ANY`, erased generic and unresolved types. The seed has no `me`/read-only marker on a method at MIR
 /// time, so every such call counts as a possible write through the receiver.
 /// A call on an array/text/dict field (`v.items.len()`) does not count: the
 /// shallow per-iteration copy would share that field anyway.
@@ -5545,7 +5557,7 @@ fn expr_calls_method_on_local(e: &HirExpr, p: usize, is_value_struct: &dyn Fn(Ty
     match &e.kind {
         HirExprKind::MethodCall { receiver, .. }
             if matches!(receiver.kind, HirExprKind::Local(i) if i == p)
-                || (field_chain_root(receiver) == Some(p) && is_value_struct(receiver.ty)) =>
+                || (place_root_local(receiver) == Some(p) && is_value_struct(receiver.ty)) =>
         {
             true
         }
