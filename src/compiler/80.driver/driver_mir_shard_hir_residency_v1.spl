@@ -34,6 +34,7 @@ use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolKin
 use compiler.hir.hir_symbol_table_methods.*
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.hir_codec_support.{HirCodecWriter}
+use compiler.hir.hir_codec_key_order.{hc_order_symbol_id_keys_v1}
 use compiler.hir.generated.hir_codec.{hc_enc_hir_module, hc_enc_hir_symbol}
 use compiler.hir.hir_definitions.{HirFunction, HirBlock, HirExpr, HirExprKind, HirClass, HirImpl}
 use compiler.common.diagnostics.span.{Span}
@@ -341,14 +342,26 @@ fn hir_function_body_present_v1(function: HirFunction) -> bool:
 # other field is carried by value, so declarations, parameter defaults,
 # constants, trait default bodies and AOP advices are untouched. Idempotent.
 # `keep_forwarders`: see hir_function_keeps_body_in_module_v1.
+#
+# Keys are walked in codec order over the ORIGINAL key objects (the generated
+# encoder's walk, hc_order_symbol_id_keys_v1) and every row is read through
+# get(). A listed key whose row reads back absent means this dict cannot be
+# projected row by row; the module is returned whole (nothing dropped, -1
+# reported) instead of binding nil into a HirFunction. Stage 2 file-worker
+# units SIGSEGV'd here on a nil row of a decoded import (null+0x70 in
+# hir_function_keeps_body_in_module_v1, 2026-12-12).
 # reason: driver-internal arm state selecting the projection keep rule
 @allow(primitive_api)
 pub fn hir_module_interface_only_v1(module: HirModule, keep_forwarders: bool) -> (HirModule, i64):
     var functions: Dict<SymbolId, HirFunction> = {}
     var stripped = 0
     val generic_owner_methods = hir_module_generic_owner_methods_v1(module)
-    for key in module.functions.keys():
-        val function: HirFunction = module.functions[key]
+    for key in hc_order_symbol_id_keys_v1(module.functions.keys()):
+        val row: HirFunction? = module.functions.get(key)
+        if not row.?:
+            hir_interface_projection_row_miss_note_v1(module.name, module.functions.len())
+            return (module, -1)
+        val function: HirFunction = row.unwrap()
         if hir_function_keeps_body_in_module_v1(function, module, generic_owner_methods, keep_forwarders) or
                 not hir_function_body_present_v1(function):
             functions[key] = function
@@ -360,6 +373,19 @@ pub fn hir_module_interface_only_v1(module: HirModule, keep_forwarders: bool) ->
     var out = module
     out.functions = functions
     (out, stripped)
+
+var _hir_interface_projection_row_misses: i64 = 0
+
+# Modules returned whole because a listed functions key read back no row.
+# reason: a diagnostic event count, not a domain quantity
+@allow(primitive_api)
+pub fn hir_interface_projection_row_misses_v1() -> i64:
+    _hir_interface_projection_row_misses
+
+fn hir_interface_projection_row_miss_note_v1(module_name: text, rows: i64):
+    _hir_interface_projection_row_misses = _hir_interface_projection_row_misses + 1
+    if _hir_interface_projection_row_misses == 1:
+        eprint "[hir-residency] interface projection skipped: functions key without a row module={module_name} rows={rows}; module kept whole"
 
 # ===== imported-callable replicas (replica step 2) ==========================
 #
