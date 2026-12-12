@@ -41,14 +41,18 @@ Still refused (load error, never a wrong binding):
   name (landed by lane `claude-rel100-laneb-20261212`).
 - Residual closed here: `moduleloader_apply_relocations` has one caller (the
   v1.3 acceptance case in `hot_swap_identity_accept_spec.spl`), so it was
-  fixed rather than deleted. It still resolves through name-keyed tables, so
-  it now refuses, before any page is made writable or the module is looked
-  up, any table in which a Local's name is not unique; its GOT key now uses
-  the index form `{path}#local:{index}:{name}`.
+  fixed rather than deleted. It is fail-closed, not index-keyed: it still
+  resolves through name-keyed tables, so before any page is made writable it
+  refuses (a) any table in which a Local's name is not unique and (b) a
+  relocation whose Local target the loaded module never mapped (that target
+  resolved to 0 and then fell back to another module's same-named global in
+  `global_symbol_addresses`). Its GOT key is unchanged (`{path}#local:{name}`,
+  the exec-mapper key `smf_group_batch_load.spl` maps Locals under).
 - Independent verification on `origin/release/1.0.0` `20f157458ec` with
   `bin/local/simple` (Rust seed v1.0.0-rc.1, 55214880 bytes, mtime
   2026-12-07 14:41, sha256 prefix `c51f041049ac5486`), `MemoryMax=8G`:
-  `lazy_loader_local_reloc_target_index_spec` 5/5 on base, then 6/8 with the
-  3 new `moduleloader_apply_relocations` cases and the base loader (2 refusal
-  cases red), 8/8 with the fix; `compat_loader_local_reloc_target_spec`
+  `lazy_loader_local_reloc_target_index_spec` 5/5 on base; with the 4 new
+  `moduleloader_apply_relocations` cases, 6/9 on the base loader (the
+  unmapped-Local case returned Ok, i.e. bound the foreign global), 9/9 with
+  the fix; `compat_loader_local_reloc_target_spec`
   13/13; `hot_swap_identity_accept_spec` 5/5.

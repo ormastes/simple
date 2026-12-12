@@ -633,26 +633,33 @@ fn moduleloader_apply_relocations(self: LazyModuleLoader, path: text, smf_data: 
         if ordered_symbols_result.is_err():
             return Err(ordered_symbols_result.unwrap_err())
         val ordered_symbols = ordered_symbols_result.unwrap()
-        # `module.symbols`, the partition and the GOT key below are keyed by
-        # name, while a relocation names its target by symbol-table index.
-        # They agree only when every Local's name is unique in the table, so
-        # fail closed before any page is made writable otherwise (lazy-loader
-        # Local relocation targets keyed by name, 2026-12-12).
+        # `module.symbols` and the partition below are keyed by name, while a
+        # relocation names its target by symbol-table index. They agree only
+        # when every Local's name is unique in the table, so fail closed
+        # before any page is made writable otherwise (lazy-loader Local
+        # relocation targets keyed by name, 2026-12-12).
         var name_counts: Dict<text, i64> = {}
         for smf_sym in ordered_symbols:
             name_counts[smf_sym.name] = (name_counts[smf_sym.name] ?? 0) + 1
-        var local_index_by_name: Dict<text, i64> = {}
         var table_pos = 0i64
         for smf_sym in ordered_symbols:
-            if smf_sym.binding == SymbolBinding.Local:
-                if name_counts[smf_sym.name] != 1:
-                    return Err("Local symbol {smf_sym.name} at index {table_pos} shares its name with another symbol in {path}; name-keyed relocation cannot bind it by index")
-                local_index_by_name[smf_sym.name] = table_pos
+            if smf_sym.binding == SymbolBinding.Local and name_counts[smf_sym.name] != 1:
+                return Err("Local symbol {smf_sym.name} at index {table_pos} shares its name with another symbol in {path}; name-keyed relocation cannot bind it by index")
             table_pos = table_pos + 1
 
         if not self.modules.has(path):
             return Err("Module not loaded: {path}")
         val module = self.modules[path]
+
+        # An unmapped Local target would resolve to 0 and then fall back to
+        # `global_symbol_addresses` by name, binding another module's symbol.
+        for reloc in relocs:
+            val target_index = reloc.symbol_index as i64
+            if target_index < 0 or target_index >= ordered_symbols.len():
+                continue
+            val target = ordered_symbols[target_index]
+            if target.binding == SymbolBinding.Local and not module.symbols.has(target.name):
+                return Err("Unresolved Local relocation target {target.name} at index {target_index} in {path}")
 
         if self.config.verbose:
             print "[loader] Applying {relocs.len()} relocations for {path}"
@@ -713,8 +720,10 @@ fn moduleloader_apply_relocations(self: LazyModuleLoader, path: text, smf_data: 
             val got = apply_result.unwrap()
             if got.base != 0:
                 var exec_key = key_prefix + sym_name
-                if local_index_by_name.has(sym_name):
-                    exec_key = key_prefix + "{path}#local:{local_index_by_name[sym_name]}:{sym_name}"
+                val table_symbol = mem_reader.lookup_symbol(sym_name)
+                if table_symbol.is_ok() and
+                        table_symbol.unwrap().binding == SymbolBinding.Local:
+                    exec_key = key_prefix + path + "#local:" + sym_name
                 val attached = moduleloader_ensure_jit(self).exec_mapper.set_got(exec_key, addr, got.base, got.size)
                 if not attached:
                     _ = native_free_exec_memory(got.base, got.size)

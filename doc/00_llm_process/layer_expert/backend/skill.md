@@ -1000,6 +1000,7 @@ symbol-table index it names, never by name alone:
   (13 cases). The lazy loader (`loader/module_loader.spl` `moduleloader_load`) is
   index-keyed too (`{path}#local:{index}:{name}`); `moduleloader_apply_relocations`
   stays name-keyed and so refuses any Local whose name is not unique in the table
+  and any Local target the loaded module never mapped (no global fallback)
   (spec `lazy_loader_local_reloc_target_index_spec.spl`; closed bug
   `doc/08_tracking/bug/lazy_loader_local_reloc_targets_keyed_by_name_2026-12-12.md`).
 

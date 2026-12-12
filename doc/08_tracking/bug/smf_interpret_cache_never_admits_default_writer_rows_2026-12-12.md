@@ -147,12 +147,12 @@ throwaway spec under `build/test_tmp/` (not committed) called
 `watcher_request_for_config(src, WatcherRequestKind.Smf, watcher_config_default())`
 on a two-line `main`, then `smf_cached_admit_path`.
 
-- `E1002 _mutex_handle_or_abort` no longer reproduces.
-- The compile now fails at a different point, before any row is written:
+- `E1002 _mutex_handle_or_abort` was not observed, but the run stops
+  elsewhere first, so fixed vs masked is undetermined on this seed:
   `semantic: src/lib/nogc_sync_mut/io/read_only_file_view.spl:299:20: unknown extern function: rt_file_view_map_ro_open_v1`
-  (seed source registers it since `f159d0843f2`, 2026-12-09; this Dec 7 seed
-  predates that). Admission was never reached.
-- So todo 1213 stays blocked, now on that extern rather than E1002; a seed
-  that registers `rt_file_view_map_ro_open_v1` is needed for a real compile.
+  (seed source first registers it in `6e62330f4a3`, 2026-12-08; this seed
+  binary is from 2026-12-07). Admission was never reached.
+- So todo 1213 stays blocked: first on a seed rebuilt from `6e62330f4a3` or
+  later, then on re-checking E1002 with it.
   Even then, the exit (a shipped command that writes the row) still needs a
   product call site; none exists today.
