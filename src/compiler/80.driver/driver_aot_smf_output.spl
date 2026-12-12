@@ -2,7 +2,7 @@ use compiler.hir.function_cold_attrs_v1.{cold_driver_manifest_attr_v1, cold_has_
 use std.nogc_sync_mut.io.file_ops.{file_read_text}
 use compiler.driver.unit_identity.{UnitIdentity, unit_identity_encode}
 use compiler.driver.cache.action_key.{interface_digest_of_source}
-use compiler.driver.watcher.smf_manifest.{smf_manifest_host_abi_digest, update_smf_manifest_entry}
+use compiler.driver.watcher.smf_manifest.{smf_manifest_host_abi_digest, smf_effective_target_triple_v1, update_smf_manifest_entry}
 use std.io_runtime.{is_file}
 # Driver AOT SMF and self-contained outputs.
 
@@ -299,8 +299,13 @@ impl CompilerDriver:
         val launch_metadata_bytes = smf_render_launch_metadata().bytes()
         val target = Target.host()
         val mode = ctx.options.smf_output_mode
-        # Unit identity record (.simple_meta kind 3): try_load_smf_cached admits
-        # this SMF only when it matches its manifest row (smf_cached_unit_identity_admit).
+        # Unit identity record (.simple_meta kind 3): any reader that admits this
+        # SMF against a manifest row checks it (smf_cached_unit_identity_admit:
+        # interpret cache, hot swap). The interpret cache reads only
+        # build/smf/manifest.sdn; the OutputFormat.Both half records its row
+        # beside the SMF under native_build_cache_dir() and is NOT an interpret
+        # cache input (different build config; a machine-wide root would widen
+        # what `simple run` executes).
         var identity_source = ""
         if ctx.options.input_files.len() > 0:
             identity_source = file_read_text(smf_entry_source_input_v1(ctx.options.input_files))
@@ -416,17 +421,18 @@ use compiler.common.diagnostics.span.{Span}
 # Canonical unit identity record for an SMF built from `source`. Fields match
 # what the SMF manifest row states (smf_manifest_entry_new_with_iface):
 # iface = interface_digest_of_source (simple/interface/v1), abi = host driver
-# ABI digest, triple = native_target, policy = profile, caps = allowed
-# families. No triple -> no record (unverifiable; loader treats it as a miss).
+# ABI digest, triple = the EFFECTIVE target (smf_effective_target_triple_v1),
+# policy = profile, caps = allowed families. An empty native_target still
+# gets a record naming the host triple: the SMF is packaged with Target.host()
+# regardless, and an unlabeled host artifact is unverifiable on a shared cache
+# (bug smf_interpret_cache_never_admits_default_writer_rows_2026-12-12).
 # reason: identity fields are opaque digest/triple/policy/capability tokens
 @allow(primitive_api)
 fn smf_unit_identity_bytes_v1(source: text, native_target: text, profile: text, allowed_families: [text]) -> [u8]:
-    if native_target == "":
-        return []
     val id = UnitIdentity(
         iface_digest: interface_digest_of_source(source),
         abi_digest: smf_manifest_host_abi_digest(),
-        target_triple: native_target,
+        target_triple: smf_effective_target_triple_v1(native_target),
         policy: profile,
         capabilities: allowed_families)
     unit_identity_encode(id).bytes()

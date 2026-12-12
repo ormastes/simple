@@ -141,3 +141,9 @@ exist but have no consumers.
   - The `[hir-cache]` summary ends with `shared_text_hits=` and
     `shared_texts=`.
   - See `../../feature_expert/memory_infra/skill.md`.
+- 2026-12-12: interpret SMF cache identity compares EFFECTIVE triples
+  (`smf_effective_target_triple_v1`: `""` = host) so a default watcher row
+  admits; rows/options hashes keep `""`. One validated row writer
+  (`smf_record_validated_row_v1` in `watcher_client.spl`). Product writer
+  liveness is still open. See `../compiler_driver/skill.md`
+  § "Interpret SMF cache: effective target triple".

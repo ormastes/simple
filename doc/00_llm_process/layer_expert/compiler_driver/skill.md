@@ -628,3 +628,33 @@ produces an SMF with no unit identity, which admission treats as a miss
 (measured: `MISS` with `""`, `ADMIT` with an explicit host triple). Three fixes
 ruled out; see
 `doc/08_tracking/bug/smf_interpret_cache_never_admits_default_writer_rows_2026-12-12.md`.
+Admission half fixed the same day; see the next section.
+
+## Interpret SMF cache: effective target triple (2026-12-12)
+
+- `native_target == ""` is a REQUEST value meaning "host". The SMF is packaged
+  with `Target.host()` anyway, so the unit identity record (`.simple_meta`
+  kind 3) states the EFFECTIVE triple: `smf_effective_target_triple_v1`
+  (`80.driver/watcher/smf_manifest.spl`; host = `toolchain_for_host(host_os(),
+  host_arch()).triple`, the same text as an explicit host `--target`).
+  `smf_unit_identity_bytes_v1` and `smf_cached_unit_identity_admit` both route
+  through it. Rows, compile-options hashes, watcher config and rebuild requests
+  keep `""`; never write the host triple into those (it leaks into compile
+  options on the next rebuild).
+- Consequence: every default-target SMF now carries an identity record (bytes
+  changed; no schema change). A default SMF from another host left in
+  `build/smf` makes `simple run` fail with `SMF-E-UNIT-TRIPLE-MISMATCH`
+  instead of silently missing -- same policy as explicit triples. Legacy SMFs
+  without a record still miss.
+- One row writer for `build/smf/manifest.sdn`: `smf_record_validated_row_v1`
+  (validate -> source hash -> row; Err if any step fails) and
+  `smf_generate_and_record_v1` (compile + that), in
+  `80.driver/watcher/watcher_client.spl`. Used by `WatcherDaemon.generate_smf`
+  and the inline fallback of `get_or_generate_smf`.
+- The AOT `OutputFormat.Both` half is NOT an interpret-cache writer: its row
+  sits beside the SMF under `native_build_cache_dir()` and the reader only
+  opens `build/smf/manifest.sdn`. Keep it that way.
+- Open: no shipped entry point runs either writer (`watcher_daemon_start` and
+  `moduleloader_load_validated` have no callers). Spec:
+  `test/01_unit/compiler/80.driver/smf_interpret_cache_default_writer_admit_spec.spl`.
+  Bug: `doc/08_tracking/bug/smf_interpret_cache_never_admits_default_writer_rows_2026-12-12.md`.
