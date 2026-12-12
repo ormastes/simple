@@ -23,6 +23,87 @@ use std.nogc_sync_mut.io.metal_sffi.{
     metal_sffi_buffer_upload, metal_sffi_buffer_download,
     metal_sffi_run_compute_frame
 }
+use std.io_runtime.{env_get}
+
+extern fn spl_dlopen(path: text) -> i64
+extern fn spl_dlsym(handle: i64, name: text) -> i64
+extern fn spl_dlclose(handle: i64) -> i64
+extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
+extern fn rt_alloc(size: i64) -> i64
+extern fn rt_free(ptr: i64)
+extern fn rt_ptr_write_u8(addr: i64, offset: i64, value: i64)
+extern fn rt_text_to_bytes(s: text) -> [u8]
+
+# Programmatic Xcode .gputrace capture (spl_metal_capture_begin_raw /
+# spl_metal_capture_end in libspl_metal, MTLCaptureManager GPUTraceDocument;
+# the process must run with MTL_CAPTURE_ENABLED=1). Resolved by dlsym from the
+# same library metal_sffi loads, so device handles are shared.
+fn _capture_open() -> i64:
+    var candidates: [text] = []
+    val spl_path = env_get("SIMPLE_SPL_METAL_PATH") ?? ""
+    if spl_path != "":
+        candidates.push(spl_path)
+    val provider_path = env_get("SIMPLE_METAL_PROVIDER_PATH") ?? ""
+    if provider_path != "":
+        candidates.push(provider_path)
+    candidates.push("build/sffi/libspl_metal.dylib")
+    candidates.push("@rpath/libspl_metal.dylib")
+    candidates.push("libspl_metal.dylib")
+    for path in candidates:
+        val h = unsafe(capabilities: [ffi]):
+            spl_dlopen(path)
+        if h > 0:
+            return h
+    0
+
+fn _capture_begin(device: i64, out_path: text) -> bool:
+    val h = _capture_open()
+    if h <= 0:
+        return false
+    val fp = unsafe(capabilities: [ffi]):
+        spl_dlsym(h, "spl_metal_capture_begin_raw")
+    val end_fp = unsafe(capabilities: [ffi]):
+        spl_dlsym(h, "spl_metal_capture_end")
+    if fp == 0 or end_fp == 0:
+        unsafe(capabilities: [ffi]):
+            spl_dlclose(h)
+        return false
+    val bytes = unsafe(capabilities: [ffi]):
+        rt_text_to_bytes(out_path)
+    val n = bytes.len()
+    val ptr = unsafe(capabilities: [ffi]):
+        rt_alloc(n + 1)
+    if ptr == 0:
+        unsafe(capabilities: [ffi]):
+            spl_dlclose(h)
+        return false
+    var i: i64 = 0
+    while i < n:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_ptr_write_u8(ptr, i, bytes[i].to_i64())
+        i = i + 1
+    val rc = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fp, [device, ptr, n], 3)
+    unsafe(capabilities: [ffi]):
+        rt_free(ptr)
+        spl_dlclose(h)
+    rc != 0
+
+fn _capture_end() -> bool:
+    val h = _capture_open()
+    if h <= 0:
+        return false
+    val fp = unsafe(capabilities: [ffi]):
+        spl_dlsym(h, "spl_metal_capture_end")
+    if fp == 0:
+        unsafe(capabilities: [ffi]):
+            spl_dlclose(h)
+        return false
+    val rc = unsafe(capabilities: [ffi]):
+        spl_wffi_call_i64(fp, [], 0)
+    unsafe(capabilities: [ffi]):
+        spl_dlclose(h)
+    rc != 0
 
 val GLYPH_OUTLINE_RASTER_ENTRY: text = "kernel_glyph_outline_coverage"
 
@@ -145,14 +226,17 @@ struct GlyphOutlineRasterResult:
     # buffer was downloaded; otherwise the failing stage.
     source: text
     coverage: [i32]
+    # "none" (not requested), "captured", "begin_failed", "end_failed".
+    capture: text
 
 fn _fail(stage: text) -> GlyphOutlineRasterResult:
-    GlyphOutlineRasterResult(ok: false, source: stage, coverage: [])
+    GlyphOutlineRasterResult(ok: false, source: stage, coverage: [], capture: "none")
 
 # Rasterize `edges` (flat int quadruples, glyph units, glyph_w x glyph_h box)
 # into a width x height coverage grid (0..256) on the Metal device. Never
 # falls back to the CPU: a failure returns ok=false with the failing stage.
-fn metal_rasterize_glyph_outline(edges: [i32], glyph_w: i32, glyph_h: i32, width: i32, height: i32) -> GlyphOutlineRasterResult:
+# capture_path != "": wrap the glyph dispatch in an Xcode .gputrace capture.
+fn metal_rasterize_glyph_outline(edges: [i32], glyph_w: i32, glyph_h: i32, width: i32, height: i32, capture_path: text = "") -> GlyphOutlineRasterResult:
     if width <= 0 or height <= 0 or edges.len() < 4:
         return _fail("bad_input")
     if not metal_sffi_init() or not metal_sffi_is_available() or metal_sffi_device_count() <= 0:
@@ -181,7 +265,13 @@ fn metal_rasterize_glyph_outline(edges: [i32], glyph_w: i32, glyph_h: i32, width
             _le_i32(params, glyph_h)
             val gx = ((width as i64) + 7) / 8
             val gy = ((height as i64) + 7) / 8
-            if metal_sffi_run_compute_frame(queue, pipeline, edge_buf, out_buf, params, gx, gy, 1, 8, 8, 1):
+            var capture = "none"
+            if capture_path != "":
+                capture = if _capture_begin(device, capture_path): "captured" else: "begin_failed"
+            val ran = metal_sffi_run_compute_frame(queue, pipeline, edge_buf, out_buf, params, gx, gy, 1, 8, 8, 1)
+            if capture == "captured" and not _capture_end():
+                capture = "end_failed"
+            if ran:
                 var raw: [u8] = []
                 var i: i64 = 0
                 while i < out_size:
@@ -193,11 +283,11 @@ fn metal_rasterize_glyph_outline(edges: [i32], glyph_w: i32, glyph_h: i32, width
                     while j < out_size:
                         cov.push(_read_le_i32(raw, j))
                         j = j + 4
-                    result = GlyphOutlineRasterResult(ok: true, source: "device_readback", coverage: cov)
+                    result = GlyphOutlineRasterResult(ok: true, source: "device_readback", coverage: cov, capture: capture)
                 else:
-                    result = _fail("readback_failed")
+                    result = GlyphOutlineRasterResult(ok: false, source: "readback_failed", coverage: [], capture: capture)
             else:
-                result = _fail("dispatch_failed")
+                result = GlyphOutlineRasterResult(ok: false, source: "dispatch_failed", coverage: [], capture: capture)
         else:
             result = _fail("buffer_failed")
         if edge_buf != 0:
