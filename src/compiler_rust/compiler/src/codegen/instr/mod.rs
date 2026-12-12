@@ -614,14 +614,15 @@ pub fn compile_instruction<M: Module>(
                 let func_ref = ctx.module.declare_func_in_func(boxed_id, builder.func);
                 let addr = builder.ins().func_addr(types::I64, func_ref);
                 let count = builder.ins().iconst(types::I32, 0);
-                let closure = helpers::call_runtime_2(ctx, builder, "rt_closure_new", addr, count);
-                // Todo 1124: the thunk's boundary facts
-                // (`closure_boxed_entry::record_named_fn_value_facts`).
-                let facts_word = ctx
-                    .func
-                    .lambda_boundary_facts
-                    .get(global_name.as_str())
-                    .map_or(0, crate::mir::LambdaBoundaryFacts::encode);
+                let facts = ctx.func.lambda_boundary_facts.get(global_name.as_str());
+                let facts_word = facts.map_or(0, crate::mir::LambdaBoundaryFacts::encode);
+                let text_word = facts.map_or(0, |f| f.borrowed_text_word);
+                let closure = if text_word != 0 {
+                    let word = builder.ins().iconst(types::I64, i64::from(text_word));
+                    helpers::call_runtime_3(ctx, builder, "rt_closure_new_text_borrow", addr, count, word)
+                } else {
+                    helpers::call_runtime_2(ctx, builder, "rt_closure_new", addr, count)
+                };
                 if facts_word != 0 {
                     let word = builder.ins().iconst(types::I64, facts_word);
                     helpers::call_runtime_2(ctx, builder, "rt_closure_set_boundary_facts", closure, word);

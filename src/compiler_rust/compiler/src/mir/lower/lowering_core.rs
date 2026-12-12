@@ -4278,6 +4278,20 @@ impl<'a> MirLowerer<'a> {
 
         let mut mir_func = MirFunction::new(func.name.clone(), func.return_type, func.visibility);
         mir_func.closure_box_releases = self.struct_releases;
+        let arity = func.params.len();
+        if self.block_array_release && arity <= crate::mir::LambdaBoundaryFacts::MAX_PARAMS
+            && self.borrow_summary.has_text_borrows(&func.name)
+        {
+            let mut mask = 0u16;
+            for pos in 0..arity {
+                if self.borrow_summary.text_param_borrows(&func.name, pos, arity) {
+                    mask |= 1 << pos;
+                }
+            }
+            if mask != 0 {
+                mir_func.named_text_borrow_word = crate::mir::LambdaBoundaryFacts::arity_field(arity) as u16 | mask;
+            }
+        }
 
         // Populate metadata for AOP join point matching
         mir_func.module_path = self.current_module_path();
