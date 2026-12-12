@@ -405,14 +405,22 @@ two direct specs pass. Of the 44 `interpreter_*_spec` files, 35 pass. The 9
 that fail (`hotpath_perf`, `binary_file_abi`, `process_governor_abi`,
 `sweep_multipliers`, `tier2_abi_and_object_dispatch`,
 `process_piped_split_abi`, `walker_slice2`, `dict_typed_keys`,
-`tier1_behavior`) show the same failing examples on the unchanged base.
+`tier1_behavior`) show the same failing examples on the unchanged base. Logs are in
+`~/.claude/handover/sub4-20261213/leak_seed_base/` (base) and
+`leak_seed_change/` (with the change).
 
 Not covered by this fix:
-- `interpreter_backend_index_store_owned_spec` on Stage 2 still aborts on the
-  `me` struct-receiver refusal (`backend_interp_me_struct_receiver_no_copy_back_2026-12-13`),
-  and its HIR lowering of about 800 modules still peaks above 10 GB. That is
-  the roughly 7 MB-per-module HIR-lowering term described above, which belongs
-  to that front-to-back-closure class, not to this bug.
+- Specs that import the whole compiler still break the 6 GB rule on Stage 2
+  `76a9ee98`. The title spec, `interpreter_mut_param_copyout_spec`, lowers
+  802/802 modules and peaks at 10,498,768 KiB (919 s, rc 1, 0/50).
+  `interpreter_backend_index_store_owned_spec` peaks at 10,506,780 KiB.
+  Both then stop on the `me` struct-receiver refusal
+  (`backend_interp_me_struct_receiver_no_copy_back_2026-12-13`). The
+  residual is the roughly 7 MB-per-module HIR-lowering term described above,
+  and it is tracked, open, as
+  `stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13`.
+  `hir_phase_rss_slope_retained_bodies_2026-11-19` does not cover it, because
+  that fix targets the `native-build` MIR-shard path, not `run`.
 - The remaining per-iteration garbage: `HirExpr`/`HirStmt`/`Span` parameter
   entry copies, the 8 B `InterpreterBackendImpl` `self` copy, and `Result` enum
   boxes.
