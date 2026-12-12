@@ -25,7 +25,7 @@ components that are intended to ship with Simple distributions.
 
 - Keep this file together with [LICENSE](LICENSE) when redistributing source or packaged builds.
 - Keep the embedded headers and SPDX notices intact in vendored files.
-- Keep `assets/fonts/google-fonts/**` `METADATA.pb`/licenses (`OFL.txt`, `LICENSE.txt`, `COPYRIGHT.txt`; RFNs `Source`, `UnifrakturCook`), CLDR `LICENSE`, and `html_named_character_references.LICENSE.txt`.
+- Keep `assets/fonts/google-fonts/**` `METADATA.pb`/licenses (`OFL.txt`, `LICENSE.txt`, `COPYRIGHT.txt`; RFNs `Source`, `UnifrakturCook`), CLDR `LICENSE`, and `src/lib/common/html/named_character_references.LICENSE.txt`.
 - `src/runtime/vendor/liburing/include/liburing/io_uring.h` is carried with its original upstream SPDX identifier because it mirrors kernel interface definitions. The vendored copy remains dual-licensed exactly as marked in the file.
 - Release bundles should exclude development-only caches and downloaded runtimes such as `src/app/vscode_extension/node_modules/`, `src/app/vscode_extension/.vscode-test/`, and `src/compiler_rust/target/`.
 
