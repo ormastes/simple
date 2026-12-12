@@ -182,3 +182,46 @@ fn main() -> i64:
         }
     }
 }
+
+#[test]
+fn scalar_option_locals_release_only_private_boxes() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn keep(i: i64) -> Option<i64>:
+    val saved: Option<i64> = Some(i)
+    return saved
+
+fn reassign(i: i64) -> i64:
+    var item: Option<i64> = Some(i)
+    item = Some(i + 1)
+    item.unwrap()
+
+fn main() -> i64:
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 8:
+        val item: Option<i64> = Some(i)
+        i = i + 1
+        if i == 2:
+            continue
+        if i == 7:
+            break
+        if item.is_some():
+            total = total + item.unwrap()
+    total + keep(27).unwrap() + reassign(0)
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |module| {
+            let releases = |name: &str| {
+                module.functions.iter().find(|f| f.name == name).unwrap().blocks.iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_option_release_local"))
+                    .count()
+            };
+            assert_eq!(releases("main"), if jit_lane { 3 } else { 0 });
+            assert_eq!(releases("keep"), 0);
+            assert_eq!(releases("reassign"), 0);
+        })
+        .unwrap();
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 42);
+    }
+}

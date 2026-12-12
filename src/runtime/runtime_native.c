@@ -15239,6 +15239,14 @@ int64_t rt_enum_box_free(int64_t value) {
     return 1;
 }
 
+/* A compiler-proven private canonical Some. The generic C cleanup keeps
+ * unit singletons and any interned boxes alive. */
+int64_t rt_option_release_local(int64_t value) {
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (!e || e->enum_id != 1 || e->discriminant != 0) return 0;
+    return rt_enum_box_free(value);
+}
+
 int64_t rt_enum_discriminant(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     return e ? (int64_t)e->discriminant : -1;

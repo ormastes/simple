@@ -1039,6 +1039,7 @@ int64_t  rt_enum_release_fresh(int64_t value);
 /* Free a caller-owned enum box (never its payload), session/scope-owned too;
  * refuses (0) unit singletons, interned boxes and non-enums. */
 int64_t  rt_enum_box_free(int64_t value);
+int64_t  rt_option_release_local(int64_t value);
 /* Free a compiler-proven dropped HeapFloat box; refuses (0) non-float/scoped boxes. */
 int64_t  rt_float_release_fresh(int64_t value);
 int64_t  rt_float_release_fresh_unless_returned(int64_t token, int64_t result);

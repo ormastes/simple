@@ -803,6 +803,25 @@ pub extern "C" fn rt_enum_box_free(value: RuntimeValue) -> i64 {
     if payload.is_nil() || payload.to_raw() == 0 || payload.is_bool() {
         return 0;
     }
+    release_owned_enum_box(ptr)
+}
+
+/// Reclaim the box of a direct Some constructor proved private by the
+/// compiler. Rust's Some constructor allocates even for zero and booleans.
+/// The C runtime's implementation retains any shared singleton.
+#[no_mangle]
+pub extern "C" fn rt_option_release_local(value: RuntimeValue) -> i64 {
+    let Some(ptr) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
+        return 0;
+    };
+    if unsafe { (*ptr).enum_id != OPTION_ENUM_ID || (*ptr).discriminant != hash_variant_discriminant("Some") } {
+        return 0;
+    }
+    release_owned_enum_box(ptr)
+}
+
+fn release_owned_enum_box(ptr: *const RuntimeEnum) -> i64 {
+    let ptr = ptr.cast_mut();
     if !super::heap::unregister_heap_ptr_checked_typed(ptr as *mut HeapHeader, HeapObjectType::Enum) {
         return 0;
     }

@@ -1114,6 +1114,7 @@ pub use value::{
     rt_enum_register_renderer,
     rt_enum_payload,
     rt_enum_box_free,
+    rt_option_release_local,
     rt_enum_release_fresh,
     rt_float_release_fresh,
     rt_float_release_fresh_unless_returned,

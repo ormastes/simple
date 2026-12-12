@@ -385,6 +385,8 @@ pub struct MirLowerer<'a> {
     /// `struct_releases` for literal-bound locals in the current module: off
     /// too when the module has AOP advice (advice may wrap a lend's callee).
     pub(super) literal_releases: bool,
+    /// Fresh scalar Option locals may use the JIT runtime's enum-box cleanup.
+    scalar_option_releases: bool,
     /// Locals of the current function whose `Let` stored a fresh array buffer
     /// raw into the slot (literal or emitted `rt_array_copy`), with the slot
     /// type. A release needs this AND `array_move_sites.block_release_locals`.
@@ -710,6 +712,7 @@ impl<'a> MirLowerer<'a> {
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
+            scalar_option_releases: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -820,6 +823,7 @@ impl<'a> MirLowerer<'a> {
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
+            scalar_option_releases: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -3778,6 +3782,20 @@ impl<'a> MirLowerer<'a> {
         // `rt_enum_check_variant` hijacks the variant tests the wrapped lanes
         // trust (todo 898 c): it frees no wrapped value.
         let variant_tests_shadowed = super::returned_struct_free::defines_variant_test_body(&hir.functions);
+        self.scalar_option_releases = self.block_array_release
+            && self.struct_releases
+            && hir.aop_advices.is_empty()
+            && !variant_tests_shadowed
+            && !hir.functions.iter().any(|f| {
+                matches!(
+                    f.name.rsplit("__").next().unwrap_or(&f.name),
+                    "rt_enum_new"
+                        | "rt_unwrap_or_trap"
+                        | "rt_option_release_local"
+                        | "rt_object_unscoped"
+                        | "rt_object_release_ok"
+                )
+            });
         // Same exclusions as the S2 summary, plus co-compiled same-name
         // private definitions (`$dupN` dispatch).
         let excluded = |name: &str| {
@@ -4250,6 +4268,7 @@ impl<'a> MirLowerer<'a> {
                 &|ty| if self.literal_releases { self.release_array_elem(ty) } else { None },
                 &self.fresh_wrapped_array_returns,
                 !self.array_push_returns_header,
+                self.scalar_option_releases && !super::array_move::stmts_have_bdd_example(&func.body),
             );
         self.arg_temp_regs.clear();
         self.temp_object_regs.clear();
