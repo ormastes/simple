@@ -111,14 +111,18 @@ const _CS_MAX_CONSECUTIVE_EMPTY_READS: i64 = 50
 
 # A non-tty (piped stdin, CI) reports 0x0. Clamp rather than rendering a
 # zero-row frame, so the dashboard is still readable when piped.
+fn cs_effective_cols(cols: i64) -> i64:
+    if cols < _CS_MIN_COLS:
+        return _CS_MIN_COLS
+    cols
+
+fn cs_effective_rows(rows: i64) -> i64:
+    if rows < _CS_MIN_ROWS:
+        return _CS_MIN_ROWS
+    rows
+
 fn cs_effective_size(cols: i64, rows: i64) -> (i64, i64):
-    var c = cols
-    var r = rows
-    if c < _CS_MIN_COLS:
-        c = _CS_MIN_COLS
-    if r < _CS_MIN_ROWS:
-        r = _CS_MIN_ROWS
-    (c, r)
+    (cs_effective_cols(cols), cs_effective_rows(rows))
 
 fn cs_wants_help(args: [text]) -> bool:
     for a in args:
@@ -1075,7 +1079,8 @@ fn cs_run(io: CaretIo, session: text) -> CaretLoopResult:
     var consecutive_empty_reads = 0
     while running:
         val size = io.terminal_size()
-        val (cols, rows) = cs_effective_size(size.cols, size.rows)
+        val cols = cs_effective_cols(size.cols)
+        val rows = cs_effective_rows(size.rows)
         io.emit(cs_render(d, cols, rows, cs_orchestrator_pane_surface_v1(session) ?? []))
         val read_result = io.read_line()
         val got_line = read_result.0
@@ -1135,8 +1140,7 @@ fn _two(n: i64) -> text:
         return "0" + n.to_text()
     n.to_text()
 
-fn _clock() -> text:
-    val day = (time_now_unix_micros() / 1000000) % 86400
+fn _clock(day: i64) -> text:
     _two(day / 3600) + ":" + _two((day / 60) % 60) + ":" + _two(day % 60) + " UTC"
 
 fn _live_size() -> TerminalSize:
@@ -1440,7 +1444,8 @@ fn cs_run_live(session: text) -> CaretLoopResult:
     var last_rows = -1
     var last_poll = time_now_monotonic_ms()
     var last_refresh = last_poll
-    var last_clock = ""
+    var last_clock_second = -86400
+    var clock = ""
     var dirty = true
     var instant_empty = 0
     var reason = "quit"
@@ -1455,7 +1460,8 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             carry = []
         publish_live_focus(focus)
         val size = _live_size()
-        val (cols, rows) = cs_effective_size(size.cols, size.rows)
+        val cols = cs_effective_cols(size.cols)
+        val rows = cs_effective_rows(size.rows)
         var full = false
         if cols != last_cols or rows != last_rows:
             last_cols = cols
@@ -1489,9 +1495,10 @@ fn cs_run_live(session: text) -> CaretLoopResult:
                     dirty = true
                 d = polled
             last_poll = now
-        val clock = _clock()
-        if clock != last_clock:
-            last_clock = clock
+        val clock_second = (time_now_unix_micros() / 1000000) % 86400
+        if clock_second != last_clock_second:
+            last_clock_second = clock_second
+            clock = _clock(clock_second)
             dirty = true
         if dirty or full:
             val frame = cs_frame_rows(_cs_show_focus(cs_a2ui_status_dashboard(d), focus), cols, rows, clock, true,
