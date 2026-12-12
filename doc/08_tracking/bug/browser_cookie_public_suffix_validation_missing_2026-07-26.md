@@ -54,3 +54,24 @@ target compiler failure exhausted its three allowed repair cycles.
 
 - **attempted**: `bin/simple test` (deployed `aarch64-apple-darwin-macho` full CLI) on `test/01_unit/lib/common/web/public_suffix_spec.spl`: killed at the 400 s bound (exit 124), no example verdict.
 - **status unchanged**: `common.web.public_suffix` present; executable evidence still blocked (spec does not complete in bounded time on this host).
+
+## Verified 2026-12-12 (second pass, macOS aarch64, deployed full CLI)
+
+- **Timeout root cause**: the first-run 400 s kills were (a) a cold SCV
+  inventory scan of a fresh checkout (~3 min, once) and (b) dependency fan-out:
+  `browser_session_cookies.spl` imported `BrowserCookie` from
+  `browser_session.spl`, which pulls the whole browser engine (714 modules at
+  ~3 s HIR each, >35 min). `BrowserCookie` now lives in the import-free leaf
+  `src/lib/gc_async_mut/web/browser_cookie_types.spl` (re-exported by
+  `browser_session.spl`); the cookie spec now compiles only a handful of modules.
+- **Real bug found and fixed**: a valid `__Host-ok=1; Secure; Path=/` cookie was
+  rejected because `cookie_attribute_value(..) != Some("/")` is not a value
+  comparison on the interpreter. Now compares the unwrapped text.
+- **Spec**: `to_not_be_nil` is not a matcher on the expect handle (`unresolved
+  method call: to_not_be_nil (receiver kind i64)`); those rows now assert
+  `assert_true(<parse>.is_some())`.
+- **Evidence**: `public_suffix_spec.spl` PASS 2/2 (101 s);
+  `browser_session_cookies_spec.spl` PASS 12/12 (182 s), including the
+  public-suffix (`com`, `co.uk`, `github.io`, IDNA), IP-literal, host-only IP
+  and registrable-parent rows.
+- **Status**: CLOSED — verified.
