@@ -192,12 +192,13 @@ fn _topic_gw_landing_worker_v1(gh_port: text, packed: text) -> i64:
     val cpath = parts[5]
     val csha = parts[6]
     val tok = parts[7]
+    val remote = parts[9]
     val repo = ScvGithubRepositoryV1(repository_id: "repo-42", host: "github.com",
         owner: "simple-org", repository: "simple-repo", github_repository_id: "4242")
     val gh = ScvGithubReadPolicyV1(allowlist: [repo], timeout_ms: 5000,
         maximum_response_bytes: 2097152, maximum_blob_bytes: 1048576, maximum_requests: 3u64)
     val pol = ScvGatewayGithubPublishPolicyV2(repository: repo, github: gh,
-        remote: "https://github.com/simple-org/simple-repo", source_root: root + "/source",
+        remote: remote, source_root: root + "/source",
         scratch_parent: root + "/scratch", outbox_root: store, principal_id: "scv-service",
         base_ref: "refs/heads/main", allow_prepare: true, allow_reconcile: true,
         allow_topic_publish: true, allow_landing_reconcile: true,
@@ -342,6 +343,7 @@ fn _topic_landing_worker_v1(gh_port: text, packed: text) -> i64:
     val allow_reconcile = if parts.len() > 9: parts[9] == "true" else: true
     val allow_obs_write = if parts.len() > 10: parts[10] == "true" else: true
     val mutate_content = if parts.len() > 11: parts[11] == "true" else: false
+    val request_id = if parts.len() > 12: parts[12] else: "topic-request-1"
 
     val repository = ScvGithubRepositoryV1(repository_id: "repo-42", host: "github.com",
         owner: "simple-org", repository: "simple-repo", github_repository_id: "4242")
@@ -349,7 +351,7 @@ fn _topic_landing_worker_v1(gh_port: text, packed: text) -> i64:
         maximum_response_bytes: 2097152, maximum_blob_bytes: 1048576, maximum_requests: 3u64)
     val budget = if budget_override == "4": 4u64 else: 12u64
     val policy = ScvGatewayGithubPublishPolicyV2(repository: repository, github: github,
-        remote: "https://github.com/simple-org/simple-repo", source_root: root + "/source",
+        remote: remote, source_root: root + "/source",
         scratch_parent: root + "/scratch", outbox_root: store, principal_id: "scv-service",
         base_ref: "refs/heads/main", allow_prepare: true, allow_reconcile: true,
         allow_topic_publish: true, allow_landing_reconcile: allow_reconcile,
@@ -360,14 +362,14 @@ fn _topic_landing_worker_v1(gh_port: text, packed: text) -> i64:
     val content = if mutate_content: "version: 1\nvalue: changed\n" else: "version: 1\nvalue: topic\n"
     val files = [DbGitCandidateFile(path: "state/topic.sdn", content: content)]
     val request = ScvGatewayGithubPublishRequestV2(repository_id: "repo-42",
-        request_id: "topic-request-1", base_ref: "refs/heads/main", expected_base_head: base,
+        request_id: request_id, base_ref: "refs/heads/main", expected_base_head: base,
         candidate_oid: candidate_oid, candidate_commit_bytes: file_read(commit_path),
         files: files, rebuild_message_hint: "SCV topic", tree_mode: "complete")
     val lport = _topic_http_landing_port_v1(gh_port, "")
     match scv_gateway_github_landing_reconcile_v1(policy, scope, request, content_sha256, lport, \: false):
         case Err(e):
             val _ = file_write(reply_path, "err=" + e + "\n")
-            -1
+            return -1
         case Ok(r):
             val _ = file_write(reply_path,
                 "state=" + r.state + "\npublication=" + r.publication +
@@ -397,7 +399,7 @@ fn _topic_run_landing_via_server_v1(fixture: TopicTransportFixtureV1, mode: text
         fixture.content_sha256 + "|" + reply_path + "|" + budget + "|" +
         (if allow_reconcile: "true" else: "false") + "|" +
         (if allow_obs_write: "true" else: "false") + "|" +
-        (if mutate_content: "true" else: "false")
+        (if mutate_content: "true" else: "false") + "|" + fixture.request.request_id
     val worker = thread_spawn_with_args(gh_port, arg, \p, packed: _topic_landing_worker_v1(p, packed))
     for _ in 0..max_reqs:
         match listener.accept_timeout(12000):
@@ -949,7 +951,7 @@ describe "SCV GitHub landing readback v1":
         val token = "abcdefghijklmnopqrstuvwxyz012345"
         val worker = thread_spawn_with_args(gh_port, reply_path + "|" + fixture.root + "|" +
                 fixture.store + "|" + fixture.base + "|" + fixture.request.candidate_oid + "|" +
-                commit_path + "|" + fixture.content_sha256 + "|" + token,
+                commit_path + "|" + fixture.content_sha256 + "|" + token + "|" + fixture.request.request_id + "|" + fixture.remote,
                 \p, packed: _topic_gw_landing_worker_v1(p, packed))
         for _ in 0..5:
             match gh_listener.accept_timeout(12000):
