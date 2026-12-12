@@ -331,6 +331,14 @@ The negative control shows that the Stage 2 `run` lane really compares values. I
 also shows that the `run` lane's rc is 0 even when an example fails, so read the
 per-example lines, not the rc. Logs: `~/.claude/handover/sub4-20261213/direct_spec_{seed,s2,s2_negative}.log`.
 
+Todo 1214 (remove the macho local-array workarounds) is still open. The prepared
+patch passes on the seed (xray 8/8, alias 2/2, item4 11/11). On Stage 2, `run`
+with MemoryMax=10G gives alias 2/2 and item4 11/11, but the xray run is SIGKILLed
+(rc 137) after 3 of 8 examples. The unpatched tree is killed at the same point, so
+the blocker is Stage 2 RSS (`stage2_interp_copyout_spec_segv_over_8g_2026-12-13`),
+not the patch. The patch is not committed. Summary:
+`~/.claude/handover/sub4-20261213/macho_patched_summary.txt`.
+
 One residual divergence was found and filed separately as
 `backend_interp_copyout_skips_call_computed_index_2026-12-13` (P2). In
 `set0(rows[pick()])`, Stage 2 leaves `rows[0][0] = 1` and the seed gives `9`.
