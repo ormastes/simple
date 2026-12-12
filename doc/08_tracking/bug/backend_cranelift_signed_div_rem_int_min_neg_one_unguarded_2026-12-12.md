@@ -1,6 +1,6 @@
 # pure-Simple Cranelift backend emits signed Div and Rem with no INT_MIN by -1 guard
 
-Status: FIXED (2026-12-13), pending tracker closure
+Status: OPEN (P2)
 Date: 2026-12-12
 
 ## Symptom
