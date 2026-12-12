@@ -30,7 +30,7 @@ use compiler.driver.watcher.watcher_types.{WatcherRequest, WatcherRequestKind, w
 use compiler.driver.watcher.smf_manifest.{update_smf_manifest_entry, load_smf_manifest_checked, smf_manifest_remove, save_smf_manifest, smf_manifest_entry_new_with_iface}
 use compiler.driver.driver_api_interpret.{smf_cached_admit_path}
 use compiler.driver.watcher.watcher_client.{smf_record_validated_row_v1}
-use compiler.loader.hot_swap_pin.{hot_swap_slot_load}
+use compiler.loader.hot_swap_pin.{hot_swap_slot_load, hot_swap_slot_release}
 
 val DIR: text = "build/smf"
 val SRC: text = "fn add(a: i64, b: i64) -> i64:\n    a + b\n"
@@ -189,3 +189,28 @@ describe "interpret SMF cache admits default watcher rows":
         opts.unit_identity_bytes = empty_bytes
         val raw = smf_meta_unit_identity_text(generate_smf_with_options([0xC3], opts)).unwrap()
         expect(unit_identity_decode(raw).unwrap().target_triple).to_equal(host)
+
+    it "hot swap pins a default-target image under a default row, and refuses a foreign row":
+        step("sibling reader: hot_swap_slot_load shares smf_cached_unit_identity_admit")
+        var opts = SmfBuildOptions.create(Target.host())
+        opts.unit_identity_bytes = smf_unit_identity_bytes_v1(SRC, "", "dev", [])
+        val image = generate_smf_with_options([0xC3], opts)
+        # The row carries the iface digest a real writer records for SRC.
+        var iface = ""
+        val raw = smf_meta_unit_identity_text(image)
+        if raw.is_ok():
+            val decoded = unit_identity_decode(raw.unwrap())
+            if decoded.is_ok():
+                iface = decoded.unwrap().iface_digest
+        val req = default_request("hotswap")
+        val row = smf_manifest_entry_new_with_iface(req.source_path, smf_of(req), hash_text(SRC), req.backend,
+            req.opt_level, req.release, req.debug_info, req.gc_off, req.profile, req.allowed_families, iface, "")
+        val swap = hot_swap_slot_load(row, image)
+        expect(swap.is_ok()).to_equal(true)
+        if swap.is_ok():
+            val _ = hot_swap_slot_release(swap.unwrap())
+        val foreign_row = smf_manifest_entry_new_with_iface(req.source_path, smf_of(req), hash_text(SRC), req.backend,
+            req.opt_level, req.release, req.debug_info, req.gc_off, req.profile, req.allowed_families, iface, FOREIGN)
+        val foreign = hot_swap_slot_load(foreign_row, image)
+        expect(foreign.is_err()).to_equal(true)
+        expect(foreign.is_err() and foreign.unwrap_err().contains("SMF-E-UNIT")).to_equal(true)
