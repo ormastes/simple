@@ -1164,6 +1164,7 @@ pub use value::{
     rt_typed_f64_at,
     rt_typed_f64_push,
     rt_typed_f64_set,
+    rt_float_array_extend, rt_float_array_numeric_input,
     rt_typed_f64_store_type_trap,
     rt_for_iterable,
     rt_index_get,

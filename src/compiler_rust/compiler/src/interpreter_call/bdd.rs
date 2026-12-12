@@ -1898,17 +1898,18 @@ pub(super) fn eval_bdd_builtin(
                         // promotion match `simple run` (a raw `nullable_eq` here
                         // missed `__eq__` and int/float promotion).
                         BinOp::Eq | BinOp::NotEq => {
-                            let value = eval_cmp_on_values(
-                                *op,
-                                left_val.clone(),
-                                right_val.clone(),
-                                env,
-                                functions,
-                                classes,
-                                enums,
-                                impl_methods,
-                            )?;
-                            (value.truthy(), if *op == BinOp::Eq { "equal" } else { "not equal" })
+                            // Keep the original indexed expressions as well as their already
+                            // evaluated values. Synthetic locals lose their array element type.
+                            let matched = if let Some(equal) = crate::interpreter::numeric_array::indexed_integer_equality(
+                                (left, &left_val), (right, &right_val), env, functions, classes,
+                            ) {
+                                if *op == BinOp::Eq { equal } else { !equal }
+                            } else {
+                                eval_cmp_on_values(
+                                    *op, left_val.clone(), right_val.clone(), env, functions, classes, enums, impl_methods,
+                                )?.truthy()
+                            };
+                            (matched, if *op == BinOp::Eq { "equal" } else { "not equal" })
                         }
                         // Ordered comparisons (<, <=, >, >=): defer to the
                         // standard binary-expr evaluator and check truthiness on

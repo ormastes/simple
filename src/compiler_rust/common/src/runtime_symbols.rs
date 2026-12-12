@@ -2374,6 +2374,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_typed_f64_at",
     "rt_typed_f64_push",
     "rt_typed_f64_set",
+    "rt_float_array_extend",
+    "rt_float_array_numeric_input",
     "rt_typed_f64_store_type_trap",
     "rt_typed_words_i64_at",
     "rt_typed_words_i64_push",

@@ -486,17 +486,16 @@ pub(super) fn exec_block_closure_into(
                     // MODULE_GLOBALS over any non-local binding, so a body local named
                     // like an imported module (`types`, `spec`) read back as the module
                     // namespace. Same class as the `if val` fix below.
-                    visit_pattern_binding_names(&let_stmt.pattern, &mut |name| local_env.mark_local(name.to_owned()));
                     // Use bind_pattern_value to handle all pattern types including tuples
                     let is_mutable = let_stmt.mutability.is_mutable();
                     if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
                         return Err(CompileError::semantic(message));
                     }
                     let val = crate::interpreter::coerce_let_value(val, declared_let_type(let_stmt), let_stmt.value.as_ref());
-                    crate::interpreter::record_let_declared_width(let_stmt, &mut local_env);
+                    crate::interpreter::mark_local_let(let_stmt, &mut local_env, functions, classes);
                     bind_pattern_value(&let_stmt.pattern, val, is_mutable, &mut local_env);
                 } else {
-                    crate::interpreter::record_let_declared_width(let_stmt, &mut local_env);
+                    crate::interpreter::record_let_declared_width(let_stmt, &mut local_env, functions, classes);
                 }
                 last_value = Value::Nil;
             }
@@ -1599,16 +1598,15 @@ fn exec_block_closure_mut_inner(
                     // array patterns bind here too — hand-rolling only the identifier
                     // forms silently dropped annotated bindings in nested closure blocks.
                     // Mark the names local first; see the `exec_block_closure_into` twin.
-                    visit_pattern_binding_names(&let_stmt.pattern, &mut |name| local_env.mark_local(name.to_owned()));
                     let is_mutable = let_stmt.mutability.is_mutable();
                     if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
                         return Err(CompileError::semantic(message));
                     }
                     let val = crate::interpreter::coerce_let_value(val, declared_let_type(let_stmt), let_stmt.value.as_ref());
-                    crate::interpreter::record_let_declared_width(let_stmt, local_env);
+                    crate::interpreter::mark_local_let(let_stmt, local_env, functions, classes);
                     bind_pattern_value(&let_stmt.pattern, val, is_mutable, local_env);
                 } else {
-                    crate::interpreter::record_let_declared_width(let_stmt, local_env);
+                    crate::interpreter::record_let_declared_width(let_stmt, local_env, functions, classes);
                 }
                 last_value = Value::Nil;
             }

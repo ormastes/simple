@@ -1116,6 +1116,7 @@ fn is_non_escaping_runtime_call(name: &str) -> bool {
             | "rt_struct_type_id"
             | "rt_try_is_absent"
             | "rt_value_as_float"
+            | "rt_float_array_numeric_input"
             | "rt_value_as_int"
             | "rt_value_as_bool"
             | "rt_value_is_float"

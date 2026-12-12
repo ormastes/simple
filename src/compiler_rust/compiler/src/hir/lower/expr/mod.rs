@@ -7,6 +7,7 @@ mod helpers;
 mod inference;
 mod literals;
 mod memory;
+mod numeric_array;
 mod operators;
 mod simd;
 mod tensor;
@@ -2916,6 +2917,27 @@ impl Lowerer {
                 } else {
                     self.lower_call_args(args, ctx)?
                 }
+            }
+            ("push" | "append", Some(target @ (TypeId::F64 | TypeId::F32)), [arg]) if element_ty.is_some() => {
+                let value = self.lower_expr(&arg.value, ctx)?;
+                vec![self.float_array_input(value, target, ctx)?]
+            }
+            ("set" | "insert", Some(target @ (TypeId::F64 | TypeId::F32)), [index, item]) if element_ty.is_some() => {
+                let index = self.lower_expr(&index.value, ctx)?;
+                let item = self.lower_expr(&item.value, ctx)?;
+                vec![index, self.float_array_input(item, target, ctx)?]
+            }
+            ("extend", Some(TypeId::F64 | TypeId::F32), [other])
+                if element_ty.is_some() && matches!(&other.value, Expr::Array(_) | Expr::ArrayRepeat { .. }) =>
+            {
+                let previous = self.expected_target_type.replace(receiver.ty);
+                let value = self.lower_expr(&other.value, ctx);
+                self.expected_target_type = previous;
+                vec![value?]
+            }
+            ("has" | "contains" | "index_of" | "last_index_of", Some(target @ (TypeId::F64 | TypeId::F32)), [arg]) if element_ty.is_some() => {
+                let needle = self.lower_expr(&arg.value, ctx)?;
+                vec![numeric_array::float_lookup_needle(needle, target, ctx)]
             }
             _ => self.lower_call_args(args, ctx)?,
         };

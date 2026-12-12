@@ -150,6 +150,42 @@ fn with_simd_tier_override<T>(value: &str, test: impl FnOnce() -> T) -> T {
 // ============================================================================
 
 #[test]
+fn float_array_numeric_input_preserves_signedness_and_target_rounding() {
+    use super::rt_float_array_numeric_input;
+
+    let signed = RuntimeValue::from_int(i64::MIN);
+    let unsigned = RuntimeValue::from_u64(u64::MAX);
+    // Just above an f32 halfway point; first converting through f64 would
+    // lose the low bit and round to the other f32.
+    let midpoint_plus_one = (1_u64 << 62) + (1_u64 << 38) + 1;
+    let precise = RuntimeValue::from_u64(midpoint_plus_one);
+    assert_eq!(rt_float_array_numeric_input(signed, 64), i64::MIN as f64);
+    assert_eq!(rt_float_array_numeric_input(unsigned, 64), u64::MAX as f64);
+    assert_eq!(rt_float_array_numeric_input(precise, 32), f64::from(midpoint_plus_one as f32));
+}
+
+#[test]
+fn float_array_extend_preserves_erased_word_provenance_and_target_precision() {
+    use super::{rt_array_new_with_cap_f64, rt_float_array_extend, rt_typed_f64_at, rt_typed_words_i64_push};
+
+    let signed = rt_array_new(1);
+    assert!(rt_typed_words_i64_push(signed, i64::MIN));
+    let unsigned = rt_array_new_with_cap_u64(2);
+    let above_halfway = (1_u64 << 62) + (1_u64 << 38) + 1;
+    assert!(rt_typed_words_u64_push(unsigned, above_halfway as i64));
+    assert!(rt_typed_words_u64_push(unsigned, -1));
+    let packed = rt_array_new_with_cap_f64(1);
+    assert!(rt_float_array_extend(packed, signed, 64, 0));
+    assert_eq!(rt_typed_f64_at(packed, 0), i64::MIN as f64);
+    assert!(rt_float_array_extend(packed, packed, 64, 0));
+    assert_eq!(rt_typed_f64_at(packed, 1), i64::MIN as f64);
+    let boxed = rt_array_new(1);
+    assert!(rt_float_array_extend(boxed, unsigned, 32, 0));
+    assert_eq!(rt_typed_f64_at(boxed, 0), f64::from(above_halfway as f32));
+    assert_eq!(rt_typed_f64_at(boxed, 1), f64::from(u64::MAX as f32));
+}
+
+#[test]
 fn test_array_new() {
     let array = rt_array_new(10);
     assert!(array.is_heap());
