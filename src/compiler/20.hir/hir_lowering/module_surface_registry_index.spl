@@ -13,6 +13,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.io_runtime.{env_get_opt}
 use std.io_runtime.{hash_text}
+use std.nogc_sync_mut.io_runtime.{file_exists}
 
 extern fn rt_array_free<T>(array: [T])
 
@@ -821,9 +822,13 @@ fn module_surface_resolve_export_sibling_key(
     # select a same-named module there (`export platform.x` in env/__init__.spl
     # -> src/lib/platform.spl). Its physical sibling wins.
     var target_name = ""
+    var sibling_dir = ""
     if surface.canonical_path.ends_with("/__init__.spl"):
         target_name = module_surface_resolve_relative_key(
             registry, surface, "." + qualifier)
+        if target_name != "":
+            return target_name
+        sibling_dir = surface.canonical_path[0:surface.canonical_path.len() - "/__init__.spl".len()]
     val registry_package = module_surface_package_name_from_name(
         surface.preferred_registry_name)
     if target_name == "" and registry_package != "":
@@ -838,6 +843,23 @@ fn module_surface_resolve_export_sibling_key(
     if target_name == "":
         target_name = module_surface_resolve_absolute_key(
             registry, qualifier)
+    # A package `__init__.spl` whose physical sibling exists on disk but is not
+    # registered must not fall through to a same-named module elsewhere: the
+    # lib diagnostics facade's `export severity.Severity` was routed to the
+    # unbuilt compiler copy (FILE-WORKER-E-CLOSURE-INCOMPLETE). Fail closed;
+    # an `__init__` exporting a genuine non-sibling keeps the fallback.
+    # doc/08_tracking/bug/file_worker_closure_incomplete_init_export_bare_sibling_2026-12-13.md
+    if target_name != "" and sibling_dir != "":
+        val sibling_stem = sibling_dir + "/" + qualifier.replace(".", "/")
+        val sibling_file = sibling_stem + ".spl"
+        val sibling_package = sibling_stem + "/__init__.spl"
+        if file_exists(sibling_file) or file_exists(sibling_package):
+            val target_index = module_surface_registry_index(registry, target_name)
+            if target_index < 0 or target_index >= registry.surfaces.len():
+                return ""
+            val target_path = registry.surfaces[target_index].canonical_path
+            if target_path != sibling_file and target_path != sibling_package:
+                return ""
     target_name
 
 pub(package) fn module_surfaces_freeze(

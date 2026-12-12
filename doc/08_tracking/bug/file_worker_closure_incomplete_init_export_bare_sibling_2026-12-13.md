@@ -1,8 +1,11 @@
 # FILE-WORKER-E-CLOSURE-INCOMPLETE: lib diagnostics `__init__` export routed to the compiler `severity.spl` copy (2026-12-13)
 
-Status: open. The cross-wire mechanism is reproduced. The production trigger (why the
-lib sibling is not registered under its lib spelling in the failing unit) is
-not proven yet.
+Status: fix-implemented-verification-pending. Option 1 landed: a package
+`__init__.spl` export whose sibling exists on disk but is unregistered now
+fails closed instead of routing to a same-named module elsewhere (see "Fix
+implemented" below). Verification is the next full-CLI admit run. The
+production trigger (why the lib sibling is unregistered in that unit) is still
+not proven.
 
 ## Symptom
 
@@ -161,3 +164,21 @@ Make `SIMPLE_COMPILER_TRACE=1` (or a dedicated switch) reach the file-worker
 unit and dump the failing unit's `ordered_names` entries for indices 1229 and
 the lib sibling. Then rerun only the full-CLI native-build on the pinned tree,
 stopping at the first unit exit.
+
+## Fix implemented (option 1, owner-approved 2026-12-13)
+
+`module_surface_resolve_export_sibling_key`
+(`src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl`): for a
+package `__init__.spl`, once the relative sibling lookup misses, the later
+fallbacks may still find a candidate. If `<dir>/<qualifier>.spl` or
+`<dir>/<qualifier>/__init__.spl` exists on disk and the candidate's
+`canonical_path` is neither, the route is left unresolved (`""`, index -1)
+instead of cross-wiring. When no such sibling file exists, the old bare-name
+fallback is unchanged, so `__init__` files exporting genuine non-siblings
+(`backend/vhdl`, `backend`, `app/test_daemon`) still resolve.
+
+Regression spec: `test/01_unit/compiler/hir/package_init_export_sibling_bare_name_spec.spl`
+(registered sibling, unregistered sibling vs other-directory namesake, genuine
+non-sibling).
+
+Close only after a full-CLI admit matrix passes with this change.
