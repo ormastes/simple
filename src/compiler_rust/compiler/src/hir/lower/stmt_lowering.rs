@@ -1159,6 +1159,9 @@ impl Lowerer {
                 let has_explicit_type = let_stmt.ty.is_some() || pattern_type.is_some();
                 if !has_explicit_type {
                     if let (Some(sig), Some(v)) = (inferred_lambda_ty, value.as_mut()) {
+                        // Validate the lowered result before retagging it with
+                        // the signature inferred from later assignments.
+                        self.check_callable_slot_evidence(sig, v.ty, v, ctx)?;
                         if self.unify_fn_types(sig, v.ty).is_none() {
                             let name = Self::extract_pattern_name(&let_stmt.pattern).unwrap_or_default();
                             return Err(LowerError::Unsupported(format!(
