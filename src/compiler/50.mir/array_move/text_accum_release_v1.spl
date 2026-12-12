@@ -682,4 +682,145 @@ fn text_loop_char_release_v1(func: MirFunction) -> MirFunction:
         blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
     MirFunction(..func, blocks: blocks)
 
-export text_accum_release_v1, text_loop_char_release_v1
+val TEXT_LOCAL_PRODUCERS: [text] = [
+    "rt_raw_i64_to_string", "rt_raw_u64_to_string", "rt_raw_f32_to_string",
+    "rt_raw_f64_to_string", "rt_raw_bool_to_string", TAR_CONCAT_FN
+]
+
+fn text_local_last_read_v1(root: i64, home: i64, def_count: Dict<i64, i64>,
+        def_index: Dict<i64, i64>, uses: Dict<i64, [TlcRead]>) -> i64:
+    var aliases: [i64] = [root]
+    var last = def_index[root]
+    var ai = 0
+    while ai < aliases.len():
+        val alias = aliases[ai]
+        ai = ai + 1
+        for read in uses.get(alias) ?? []:
+            if read.block_id != home or read.index <= def_index[alias]:
+                return -1
+            if read.copy or read.runtime_fn == TLC_BYTES_FN:
+                if read.def_id < 0 or (def_count.get(read.def_id) ?? 0) != 1:
+                    return -1
+                aliases.push(read.def_id)
+            elif not TAR_BORROWING_CALLS.contains(read.runtime_fn):
+                return -1
+            if read.index > last:
+                last = read.index
+    last
+
+fn text_local_runtime_inst_v1(name: text, result: LocalId?, args: [MirOperand], span: Span?) -> MirInst:
+    var params: [MirType] = []
+    for _ in args:
+        params.push(MirType.i64())
+    val callee = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str(name),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: params, return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    MirInst(kind: MirInstKind.Call(result, callee, args), span: span)
+
+fn text_local_release_v1(func: MirFunction) -> MirFunction:
+    """Release fresh text after its last same-block borrow. Reject escaping,
+    redefined, and cross-block aliases before changing the function."""
+    var producers: [i64] = []
+    var home: Dict<i64, i64> = {}
+    var relevant: Dict<i64, bool> = {}
+    # A valid alias is defined after its source in the same block. Record those
+    # candidates before indexing reads, including reads that precede a definition
+    # or appear in another block. The proof below rejects both.
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Copy(dest, src) | Move(dest, src):
+                    if relevant.has(src.id):
+                        relevant[dest.id] = true
+                case Call(dest, _, args):
+                    val name = tlc_runtime_call_name(inst)
+                    if val result_local = dest:
+                        if TEXT_LOCAL_PRODUCERS.contains(name):
+                            producers.push(result_local.id)
+                            home[result_local.id] = block.id.id
+                            relevant[result_local.id] = true
+                        elif name == TLC_BYTES_FN and args.len() == 1 and relevant.has(tar_operand_local(args[0])):
+                            relevant[result_local.id] = true
+                case _: ()
+    if producers.len() == 0:
+        return func
+    var def_count: Dict<i64, i64> = {}
+    var def_index: Dict<i64, i64> = {}
+    var uses: Dict<i64, [TlcRead]> = {}
+    for block in func.blocks:
+        val bid = block.id.id
+        var index = 0
+        for inst in block.instructions:
+            val shape = tar_inst_shape(inst)
+            if not shape.modelled:
+                return func
+            if relevant.has(shape.def_id):
+                def_count = tar_bump(def_count, shape.def_id)
+                def_index[shape.def_id] = index
+            val name = tlc_runtime_call_name(inst)
+            for local in shape.reads:
+                if not relevant.has(local):
+                    continue
+                var local_uses = uses.get(local) ?? []
+                local_uses.push(TlcRead(block_id: bid, index: index, local_id: local,
+                    runtime_fn: name, def_id: shape.def_id, copy: shape.copy_src >= 0))
+                uses[local] = local_uses
+            index = index + 1
+        match tar_term_reads(block.terminator):
+            case Some(reads):
+                for local in reads:
+                    if not relevant.has(local):
+                        continue
+                    var local_uses = uses.get(local) ?? []
+                    local_uses.push(TlcRead(block_id: bid, index: index, local_id: local,
+                        runtime_fn: "", def_id: -1, copy: false))
+                    uses[local] = local_uses
+            case None:
+                return func
+    var last_reads: Dict<i64, i64> = {}
+    for root in producers:
+        if (def_count.get(root) ?? 0) == 1:
+            val last = text_local_last_read_v1(root, home[root], def_count, def_index, uses)
+            if last >= 0:
+                last_reads[root] = last
+    if last_reads.len() == 0:
+        return func
+    var result = func
+    var locals = func.locals
+    var next_id = 0
+    for local in locals:
+        if local.id.id >= next_id:
+            next_id = local.id.id + 1
+    var blocks: [MirBlock] = []
+    for block in func.blocks:
+        var instructions: [MirInst] = []
+        var releases: Dict<i64, [MirInst]> = {}
+        var index = 0
+        for inst in block.instructions:
+            instructions.push(inst)
+            if TEXT_LOCAL_PRODUCERS.contains(tlc_runtime_call_name(inst)):
+                val root = tar_inst_shape(inst).def_id
+                if last_reads.has(root):
+                    val owned = LocalId(id: next_id)
+                    next_id = next_id + 1
+                    locals.push(MirLocal(id: owned, name: None, type_: MirType.i64(),
+                        kind: LocalKind.Temp, is_ghost: false))
+                    val value = mir_operand_copy(LocalId(id: root))
+                    instructions.push(text_local_runtime_inst_v1("rt_string_unscoped", Some(owned), [value], inst.span))
+                    val last = last_reads[root]
+                    var pending = releases.get(last) ?? []
+                    pending.push(text_local_runtime_inst_v1("rt_string_release_fresh", None,
+                        [value, mir_operand_copy(owned)], inst.span))
+                    releases[last] = pending
+            for release in releases.get(index) ?? []:
+                instructions.push(release)
+            index = index + 1
+        var updated = block
+        updated.instructions = instructions
+        blocks.push(updated)
+    result.locals = locals
+    result.blocks = blocks
+    result
+
+export text_accum_release_v1, text_loop_char_release_v1, text_local_release_v1

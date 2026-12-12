@@ -163,6 +163,24 @@ fn keep_named_chars(s: text) -> i64:
             n = n + 1
     n + cs.len()
 
+fn measure_rendered_integer(n: i64) -> i64:
+    val rendered = n.to_string()
+    rendered.len()
+
+fn return_rendered_integer(n: i64) -> text:
+    val rendered = n.to_string()
+    rendered
+
+fn retain_rendered_in_array(n: i64) -> [text]:
+    val rendered = n.to_string()
+    [rendered]
+
+fn branch_on_rendered_integer(n: i64, measure: bool) -> i64:
+    val rendered = n.to_string()
+    if measure:
+        return rendered.len()
+    0
+
 fn step_then_branch(s: text, flag: bool) -> i64:
     val chars = s.chars()
     var i = 0
@@ -327,6 +345,66 @@ fn with_start_minus_one(function: MirFunction) -> MirFunction:
             insts.push(replaced)
         blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
     MirFunction(..function, blocks: blocks)
+
+fn native_text_calls(function: MirFunction) -> [text]:
+    var names: [text] = []
+    for block in function.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(_, callee, _):
+                    if callee.call_origin == MirCallOrigin.Runtime:
+                        names.push(callee_name(callee))
+                case _: ()
+    names
+
+describe "local text ownership":
+    it "checks ownership at creation and releases after measuring the text":
+        val function = function_named(text_loop_mir(), "measure_rendered_integer").unwrap()
+        var releases = 0
+        for block in function.blocks:
+            var rendered = -1
+            var ownership = -1
+            var measured = false
+            var previous = ""
+            for inst in block.instructions:
+                match inst.kind:
+                    case Call(_, callee, args):
+                        if callee.call_origin == MirCallOrigin.Runtime:
+                            val name = callee_name(callee)
+                            if name == "rt_raw_i64_to_string":
+                                rendered = call_dest_named(inst, name)
+                            elif name == "rt_string_unscoped":
+                                expect(previous).to_equal("rt_raw_i64_to_string")
+                                expect(rendered).to_be_greater_than(-1)
+                                expect(args.len()).to_equal(1)
+                                expect(op_local(args[0])).to_equal(rendered)
+                                ownership = call_dest_named(inst, name)
+                            elif name == "rt_string_char_count":
+                                measured = true
+                            elif name == "rt_string_release_fresh":
+                                expect(measured).to_equal(true)
+                                expect(ownership).to_be_greater_than(-1)
+                                expect(args.len()).to_equal(2)
+                                expect(op_local(args[0])).to_equal(rendered)
+                                expect(op_local(args[1])).to_equal(ownership)
+                                releases = releases + 1
+                            previous = name
+                        else:
+                            previous = ""
+                    case _: previous = ""
+        expect(releases).to_equal(1)
+
+    it "keeps a rendered value that is returned":
+        val function = function_named(text_loop_mir(), "return_rendered_integer").unwrap()
+        expect(native_text_calls(function).contains("rt_string_release_fresh")).to_equal(false)
+
+    it "keeps a rendered value stored in an array":
+        val function = function_named(text_loop_mir(), "retain_rendered_in_array").unwrap()
+        expect(native_text_calls(function).contains("rt_string_release_fresh")).to_equal(false)
+
+    it "keeps a value with a read in a successor block":
+        val function = function_named(text_loop_mir(), "branch_on_rendered_integer").unwrap()
+        expect(native_text_calls(function).contains("rt_string_release_fresh")).to_equal(false)
 
 describe "text loop character release (#14468 twin)":
     it "frees the character of a loop that only compares it":
