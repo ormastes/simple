@@ -1,6 +1,6 @@
 # `browser_session_security_boundary_spec.spl` never finishes; two of its cases fail alone
 
-Status: OPEN. Found while changing the JS step watchdog (PR #13312).
+Status: OPEN (2026-12-12 re-probe below). Found while changing the JS step watchdog (PR #13312).
 
 ## Symptom
 
@@ -27,3 +27,15 @@ Which of the 45 cases takes the time. No case was profiled individually beyond t
 ## Next step
 
 Run the cases one at a time from a temporary copy inside `test/` (a spec file outside the repository tree reports `executed=0`), find the slow ones, and decide whether `advance_time` should count a timer that already ran during the script's flush.
+
+## 2026-12-12 re-probe (macOS aarch64, deployed `bin/simple` Nov 15 symlink)
+
+- `bin/simple test <this spec> --filter "do-while"` exits `Error: unknown option: --filter`
+  after **6 m 05 s** wall, nearly all of it in `[scv] cold-init scan` (107,283 files,
+  51,227 entries) before option parsing. A single-case run is therefore not
+  achievable on this host in under the per-spec budget with this binary; the
+  scv cold-init cost (before argv validation) is itself a slow path.
+- `do { } while ()` parsing now exists (`parser.spl:423`, `_js_parser_do_while_statement`
+  at `:861`, `exec_do_while` in `interpreter_exec.spl:378`); the do-while case needs a
+  re-run to confirm.
+- `advance_time` counting of a timer already run during flush is not yet decided.

@@ -1205,3 +1205,44 @@ fn any_division_by_zero_and_runtime_div_trap_return_trap_code_without_crashing_h
     assert_eq!(call1(h2, "f", 1).0, TRAP_DIV_ZERO);
     cleanup(h2);
 }
+
+#[test]
+fn eight_arguments_cross_both_ways() {
+    let host_source = "fn host_sum8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64:\n    a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8\n";
+    let page = "extern fn host_sum8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64\n\nfn run(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64:\n    host_sum8(a, b, c, d, e, f, g, h) + h\n";
+    let h = compiled("host:host_sum8", page);
+    let mut host = Host::new(host_source);
+    for v in 1..=8 {
+        arg_i64(h, v);
+    }
+    assert_eq!(host.invoke(h, "run"), 0, "{}", error_text(h));
+    // 1+4+9+16+25+36+49+64 = 204, plus h = 8
+    assert_eq!(result_i64(h), 212);
+    let nine = "extern fn host_nine(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64) -> i64\nfn run(n: i64) -> i64:\n    host_nine(n, n, n, n, n, n, n, n, n)\n";
+    let h2 = create("host:host_nine");
+    assert!(compile(h2, nine).contains("more than 8 arguments"));
+    cleanup(h);
+    cleanup(h2);
+}
+
+#[test]
+fn more_than_sixty_four_host_functions_link() {
+    let mut host_source = String::new();
+    let mut page = String::new();
+    let mut imports = Vec::new();
+    for i in 0..100 {
+        host_source.push_str(&format!("fn host_f{i}(n: i64) -> i64:\n    n + {i}\n\n"));
+        page.push_str(&format!("extern fn host_f{i}(n: i64) -> i64\n"));
+        imports.push(format!("host:host_f{i}"));
+    }
+    page.push_str("\nfn run(n: i64) -> i64:\n    host_f0(n) + host_f63(n) + host_f64(n) + host_f99(n)\n");
+    let h = compiled(&imports.join(" "), &page);
+    let mut host = Host::new(&host_source);
+    arg_i64(h, 1);
+    assert_eq!(host.invoke(h, "run"), 0, "{}", error_text(h));
+    assert_eq!(result_i64(h), 4 + 63 + 64 + 99);
+    cleanup(h);
+    let too_many: Vec<String> = (0..129).map(|i| format!("host:host_g{i}")).collect();
+    let refused = rt_jit_sandbox_create(&[Value::text(&too_many.join(" "))]);
+    assert!(!matches!(refused, Ok(Value::Int(handle)) if handle > 0));
+}
