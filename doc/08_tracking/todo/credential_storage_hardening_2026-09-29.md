@@ -68,3 +68,18 @@ permission checks. Other BSDs require their own evidence, not FreeBSD inference.
   - Added `credential_verify_key_permissions`, `credential_upgrade_file_v3` (atomic v1/v2 -> v3 AEAD file migration preserving comments/mode), and `credential_rotate_key` / `credential_rotate_random_key` (0600 backup recovery, round-trip verification before atomic swap, symlink refusal).
 - Verified (`--mode=interpreter`): `credential_hardening_provider_rotation_spec.spl` (3/3), `credential_store_aead_v3_spec.spl` (4/4), `credential_store_cbc_migration_spec.spl` (8/8), `credential_upgrade_persist_spec.spl` (13/13), `credential_config_upgrade_on_write_spec.spl` (5/5), `credential_key_file_format_spec.spl` (12/12).
 - Remaining for full closure: live multi-OS host receipts (Windows CredMan/DPAPI, macOS Keychain, Linux/BSD interactive Secret Service).
+
+## Update 2026-12-12 (PRs #16282 and #16397 / TODO #965)
+
+- Fixed the Windows symlink fixtures to create a real link with
+  `rt_package_create_symlink` before asserting no-follow refusal. The previous
+  Git Bash `ln -s` path could create a regular-file copy, so it did not exercise
+  the production check.
+- PR #16282 (merge `0467a2603610`): `ProtectedKeyFile` passed 5/5 on the Windows
+  seed, with the symlink-refusal assertions run rather than skipped.
+- PR #16397 (merge `f3f83c6e81ab`): `credential_store_aead_v3_spec` improved
+  from 3/4 to 4/4; key-file format passed 12/12, full-width key 1/1 and CBC
+  migration 8/8. Configuration-upgrade, provider-rotation and upgrade-persist
+  suites were not rerun in that PR.
+- TODO #965 stays open: live multi-OS host receipts for Windows
+  CredMan/DPAPI, macOS Keychain and Linux/BSD Secret Service remain required.

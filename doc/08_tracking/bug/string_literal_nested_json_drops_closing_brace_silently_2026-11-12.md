@@ -1,6 +1,6 @@
 # `}}` in a string literal silently drops a closing brace for nested JSON (W-STR-BRACE-001 footgun) (2026-11-12)
 
-- **Status:** OPEN (P2) — related: `string_interp_malformed_brace_warning_to_error_2026-11-09`,
+- **Status:** FIXED (P2) — related: `string_interp_malformed_brace_warning_to_error_2026-11-09`,
   `interp_brace_literal_collides_with_string_interpolation_2026-07-03`
 - **Severity:** P2 (silent data corruption of test fixtures / wire text; no error surfaced)
 - **Area:** string literal lexing, `src/compiler/10.frontend/core/string_interpolation_expand.spl`
@@ -86,3 +86,19 @@ Verified on ARM64 Linux (`bin/local/simple` seed `f900ca27a82`, `--mode=interpre
   - zero-warning `r"..."` and `"""..."""` verbatim `}}` preservation.
 - Re-verified `test/01_unit/compiler/frontend/lexer_brace_nested_json_diagnostic_spec.spl` (**2/2 PASS**), `test/01_unit/compiler/frontend/string_interp_brace_escape_spec.spl` (**7/7 PASS**), `test/01_unit/compiler/lexer_brace_json_concat_prevention_spec.spl` (**2/2 PASS**), and `test/01_unit/compiler/lexer/` (**23/23 files PASS**).
 - Status remains `open` (blocked on `string_interp_malformed_brace_warning_to_error_2026-11-09` 18,394-site corpus codemod and out-of-lane Rust seed change in `src/compiler_rust/`).
+
+## 2026-12-12 Resolution (PR #16368)
+
+Owner decision 4 retained `{{` and `}}` as the documented escapes and added
+`W-STR-BRACE-002` in both the Rust seed and pure-Simple CoreLexer. Plain literals
+containing either escape now warn once and suggest raw or triple-quoted text for
+JSON/CSS; interpolating, raw, triple-quoted and `\{` forms stay silent. The
+advisory requires a seed rebuild before it appears in that binary.
+
+Evidence landed in merge `20f157458ec2`:
+`lexer_brace_escape_raw_string_warning_spec.spl` moved from 1/2/3 to 3/0/3,
+`lexer_brace_json_concat_prevention_spec.spl` passed 4/4, and the `simple-parser`
+library tests passed 507/507. The close evidence recorded in the bug shard uses
+the first spec as reproducer and the second as prevention. The separate request
+to promote malformed-brace `W-STR-BRACE-001` to an error remains open under
+`string_interp_malformed_brace_warning_to_error_2026-11-09`.
