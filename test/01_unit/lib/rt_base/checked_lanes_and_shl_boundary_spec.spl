@@ -1,0 +1,77 @@
+"""
+## Purpose and Audience
+Prevention pins next to the lane-width and shl-overflow fixes: the last representable lane
+(63) is still checked, an exactly-64-lane in-bounds gather is ok, and negative left shifts
+that leave i64 are reported as underflow while the exact minimum is accepted.
+
+Scope: std.common.rt_base.checked_ops_v1
+Requirements: REQ-SAN-003, REQ-SAN-005
+
+## Assumptions and preconditions
+Run from the repository root. No hardware, network or deployed service is needed.
+## Evidence
+Each scenario asserts the ok flag, error kind, value and failing lane the predicate returned.
+## Limitations
+Interpreter-mode evidence.
+## Generation history
+The manual under doc/06_spec is generated from this file by spipe-docgen.
+## Operator workflow
+Run `bin/simple test test/01_unit/lib/rt_base/checked_lanes_and_shl_boundary_spec.spl`.
+## Verification guidance and troubleshooting
+A failure names the predicate: `check_masked_lanes_v1` or `check_i64_shl_v1`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.rt_base.checked_ops_v1.{
+    CHECKED_I64_MIN, CheckedOpErrorKindV1,
+    check_masked_lanes_v1, check_i64_shl_v1, checked_op_error_name_v1
+}
+
+fn _full_mask() -> u64:
+    var m: u64 = 0
+    var i: i64 = 0
+    while i < 64:
+        m = m | (1 << (i as u64))
+        i = i + 1
+    m
+
+fn _zeros(n: i64) -> [i64]:
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < n:
+        out.push(0)
+        i = i + 1
+    out
+
+describe("Checked masked lane 63 and negative shl boundaries"):
+    it "flags an out-of-bounds index on lane 63, the top mask bit":
+        # @req REQ-SAN-003
+        step("Gather 64 lanes, lane 63 out of a 16-byte buffer")
+        var idx = _zeros(63)
+        idx.push(9)
+        val out = check_masked_lanes_v1(idx, _full_mask(), 4, 16)
+        expect(out.ok).to_equal(false)
+        expect(out.first_failing_lane).to_equal(63)
+        expect(out.active_lane_count).to_equal(64)
+
+    it "accepts an exactly-64-lane gather that stays in bounds":
+        # @req REQ-SAN-003
+        step("Gather 64 lanes all reading element 0 of a 16-byte buffer")
+        val out = check_masked_lanes_v1(_zeros(64), _full_mask(), 4, 16)
+        expect(out.ok).to_equal(true)
+        expect(out.first_failing_lane).to_equal(-1)
+        expect(out.active_lane_count).to_equal(64)
+
+    it "reports underflow for negative shifts that leave i64 and keeps the exact minimum":
+        # @req REQ-SAN-005
+        step("Shift i64 min by 1, -3 by 62, and -1 by 63")
+        val a = check_i64_shl_v1(CHECKED_I64_MIN, 1)
+        val b = check_i64_shl_v1(-3, 62)
+        val c = check_i64_shl_v1(-1, 63)
+        expect(a.ok).to_equal(false)
+        expect(a.error == CheckedOpErrorKindV1.SignedUnderflow).to_equal(true)
+        expect(b.ok).to_equal(false)
+        expect(checked_op_error_name_v1(b.error)).to_equal("signed_underflow")
+        expect(c.ok).to_equal(true)
+        expect(c.value).to_equal(CHECKED_I64_MIN)

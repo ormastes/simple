@@ -33,6 +33,7 @@ pub struct ObjectEntryV1:
     tag: text
     alloc_origin: SemanticOriginV1
     free_origin: SemanticOriginV1?
+    shadow_charged: bool
 
 pub struct PoolHandleV1:
     addr_space: u8
@@ -116,6 +117,22 @@ fn _find_entry_idx(dir: ObjectDirectoryV1, addr_space: u8, allocator_id: u32, sl
         i = i + 1
     -1
 
+const CORE_DIR_ENTRY_SHADOW_COST_V1: i64 = 128
+
+# Charges one live object's shadow; false (and an exhaustion record) when over budget.
+fn _charge_shadow_v1(dir: ObjectDirectoryV1, store: SanitizerFindingStoreV1) -> bool:
+    if dir.shadow_bytes_used + CORE_DIR_ENTRY_SHADOW_COST_V1 > dir.shadow_bytes_limit:
+        core_record_shadow_exhausted_v1(store, dir)
+        return false
+    dir.shadow_bytes_used = dir.shadow_bytes_used + CORE_DIR_ENTRY_SHADOW_COST_V1
+    true
+
+# Returns an entry's shadow charge exactly once; uncharged entries refund nothing.
+fn _refund_shadow_v1(dir: ObjectDirectoryV1, idx: i64):
+    if dir.entries[idx].shadow_charged:
+        dir.entries[idx].shadow_charged = false
+        dir.shadow_bytes_used = dir.shadow_bytes_used - CORE_DIR_ENTRY_SHADOW_COST_V1
+
 pub fn core_dir_alloc_slot_v1(
     dir: ObjectDirectoryV1,
     store: SanitizerFindingStoreV1,
@@ -130,11 +147,6 @@ pub fn core_dir_alloc_slot_v1(
 ) -> Result<PoolHandleV1, CheckedOpErrorKindV1>:
     if extent < 0:
         return Err(CheckedOpErrorKindV1.NegativeOffsetOrWidth)
-    val entry_cost: i64 = 128
-    if dir.shadow_bytes_used + entry_cost > dir.shadow_bytes_limit:
-        core_record_shadow_exhausted_v1(store, dir)
-    else:
-        dir.shadow_bytes_used = dir.shadow_bytes_used + entry_cost
 
     val cap_gen: u64 = if max_generation > 0: max_generation else: 4294967295
     var target_slot = requested_slot
@@ -151,7 +163,9 @@ pub fn core_dir_alloc_slot_v1(
         val next_gen = old.generation + 1
         # Rollover prevents ABA reuse by retiring the slot and allocating a fresh slot ID (S25).
         if next_gen > old.max_generation:
+            _refund_shadow_v1(dir, idx)
             dir.entries[idx].state = ObjectLifecycleStateV1.SlotRetired
+            val fresh_charged = _charge_shadow_v1(dir, store)
             val fresh_slot = dir.next_slot_id
             dir.next_slot_id = dir.next_slot_id + 1
             val fresh_entry = ObjectEntryV1(
@@ -168,7 +182,8 @@ pub fn core_dir_alloc_slot_v1(
                 pending_reclaim: false,
                 tag: tag,
                 alloc_origin: origin,
-                free_origin: None
+                free_origin: None,
+                shadow_charged: fresh_charged
             )
             dir.entries.push(fresh_entry)
             return Ok(PoolHandleV1(addr_space: addr_space, allocator_id: allocator_id, slot: fresh_slot, generation: 1))
@@ -182,8 +197,11 @@ pub fn core_dir_alloc_slot_v1(
         dir.entries[idx].tag = tag
         dir.entries[idx].alloc_origin = origin
         dir.entries[idx].free_origin = None
+        if not old.shadow_charged:
+            dir.entries[idx].shadow_charged = _charge_shadow_v1(dir, store)
         return Ok(PoolHandleV1(addr_space: addr_space, allocator_id: allocator_id, slot: target_slot, generation: next_gen))
 
+    val charged = _charge_shadow_v1(dir, store)
     val entry = ObjectEntryV1(
         addr_space: addr_space,
         allocator_id: allocator_id,
@@ -198,7 +216,8 @@ pub fn core_dir_alloc_slot_v1(
         pending_reclaim: false,
         tag: tag,
         alloc_origin: origin,
-        free_origin: None
+        free_origin: None,
+        shadow_charged: charged
     )
     dir.entries.push(entry)
     Ok(PoolHandleV1(addr_space: addr_space, allocator_id: allocator_id, slot: target_slot, generation: 1))
@@ -318,6 +337,7 @@ pub fn core_dir_free_v1(
         return CheckedOpErrorKindV1.FreedObject
 
     dir.entries[idx].free_origin = Some(free_site)
+    _refund_shadow_v1(dir, idx)
     if e.pin_count > 0:
         dir.entries[idx].pending_reclaim = true
         dir.entries[idx].state = ObjectLifecycleStateV1.Retired
@@ -352,6 +372,7 @@ pub fn core_dir_arena_reset_v1(dir: ObjectDirectoryV1, allocator_id: u32, reset_
     var i: i64 = 0
     while i < dir.entries.len():
         if dir.entries[i].allocator_id == allocator_id and dir.entries[i].arena_epoch <= target_epoch:
+            _refund_shadow_v1(dir, i)
             dir.entries[i].state = ObjectLifecycleStateV1.Retired
             dir.entries[i].free_origin = Some(reset_site)
         i = i + 1
