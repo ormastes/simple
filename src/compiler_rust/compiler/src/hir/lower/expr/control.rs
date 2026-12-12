@@ -725,7 +725,7 @@ impl Lowerer {
             && self.fn_positions_unify(*ra, *rb)
     }
 
-    fn fn_positions_unify(&self, x: TypeId, y: TypeId) -> bool {
+    pub(super) fn fn_positions_unify(&self, x: TypeId, y: TypeId) -> bool {
         if self.fn_position_is_open(x) || self.fn_position_is_open(y) {
             return true;
         }
@@ -733,12 +733,13 @@ impl Lowerer {
         if self.hir_types_structurally_equal(x, y, &mut visited, 0) {
             return true;
         }
-        self.fn_types_unify(x, y)
+        // The same array rule as `unify_fn_position` (todo 1140).
+        self.array_types_agree(x, y) || self.fn_types_unify(x, y)
     }
 
     /// A function type position an unannotated lambda left open (see
     /// `unify_fn_types`).
-    fn fn_position_is_open(&self, t: TypeId) -> bool {
+    pub(crate) fn fn_position_is_open(&self, t: TypeId) -> bool {
         matches!(self.module.types.get(t), Some(HirType::Any)) || self.suffix_guessed_return_types.contains(&t)
     }
 
@@ -798,159 +799,10 @@ impl Lowerer {
     /// an inner lambda's own `return` never leaks into an outer lambda's
     /// return-type set. `return` with no expression records `TypeId::NIL`.
     pub(crate) fn collect_lambda_early_return_types(body: &HirExpr) -> Vec<TypeId> {
-        fn push_unique(out: &mut Vec<TypeId>, ty: TypeId) {
-            if !out.contains(&ty) {
-                out.push(ty);
-            }
-        }
-        fn walk_expr(expr: &HirExpr, out: &mut Vec<TypeId>) {
-            match &expr.kind {
-                // Nested callable/concurrency boundaries own their own returns.
-                HirExprKind::Lambda { .. }
-                | HirExprKind::ActorSpawn { .. }
-                | HirExprKind::GeneratorCreate { .. }
-                | HirExprKind::FutureCreate { .. } => {}
-
-                HirExprKind::Integer(_)
-                | HirExprKind::Float(_)
-                | HirExprKind::String(_)
-                | HirExprKind::Bool(_)
-                | HirExprKind::Nil
-                | HirExprKind::Local(_)
-                | HirExprKind::Global(_)
-                | HirExprKind::ConstGeneric(_)
-                | HirExprKind::ContractResult => {}
-
-                HirExprKind::Unary { operand, .. } => walk_expr(operand, out),
-                HirExprKind::FieldAccess { receiver, .. } => walk_expr(receiver, out),
-                HirExprKind::Ref(e)
-                | HirExprKind::Deref(e)
-                | HirExprKind::PointerNew { value: e, .. }
-                | HirExprKind::Cast { expr: e, .. }
-                | HirExprKind::Yield(e)
-                | HirExprKind::Await(e)
-                | HirExprKind::ContractOld(e)
-                | HirExprKind::NeighborAccess { array: e, .. } => walk_expr(e, out),
-
-                HirExprKind::Binary { left, right, .. } => {
-                    walk_expr(left, out);
-                    walk_expr(right, out);
-                }
-                HirExprKind::Index { receiver, index } => {
-                    walk_expr(receiver, out);
-                    walk_expr(index, out);
-                }
-                HirExprKind::ArrayRepeat { value, count } => {
-                    walk_expr(value, out);
-                    walk_expr(count, out);
-                }
-                HirExprKind::LetIn { value, body, .. } => {
-                    walk_expr(value, out);
-                    walk_expr(body, out);
-                }
-
-                HirExprKind::Call { func, args } => {
-                    walk_expr(func, out);
-                    for arg in args {
-                        walk_expr(arg, out);
-                    }
-                }
-                HirExprKind::MethodCall { receiver, args, .. } => {
-                    walk_expr(receiver, out);
-                    for arg in args {
-                        walk_expr(arg, out);
-                    }
-                }
-                HirExprKind::TypeParamStaticCall { args, .. }
-                | HirExprKind::BuiltinCall { args, .. }
-                | HirExprKind::GpuIntrinsic { args, .. } => {
-                    for arg in args {
-                        walk_expr(arg, out);
-                    }
-                }
-                HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::VecLiteral(items) => {
-                    for item in items {
-                        walk_expr(item, out);
-                    }
-                }
-                HirExprKind::StructInit { fields, .. } => {
-                    for field in fields {
-                        walk_expr(field, out);
-                    }
-                }
-                HirExprKind::Dict(pairs) => {
-                    for (k, v) in pairs {
-                        walk_expr(k, out);
-                        walk_expr(v, out);
-                    }
-                }
-
-                HirExprKind::If {
-                    condition,
-                    then_branch,
-                    else_branch,
-                } => {
-                    walk_expr(condition, out);
-                    walk_expr(then_branch, out);
-                    if let Some(eb) = else_branch {
-                        walk_expr(eb, out);
-                    }
-                }
-                HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-                    walk_stmts(stmts, out);
-                }
-            }
-        }
-        fn walk_stmts(stmts: &[HirStmt], out: &mut Vec<TypeId>) {
-            for stmt in stmts {
-                match stmt {
-                    HirStmt::Return(Some(e)) => {
-                        push_unique(out, e.ty);
-                        walk_expr(e, out);
-                    }
-                    HirStmt::Return(None) => {
-                        push_unique(out, TypeId::NIL);
-                    }
-                    HirStmt::Let { value: Some(e), .. } | HirStmt::Expr(e) => walk_expr(e, out),
-                    HirStmt::Let { value: None, .. } => {}
-                    HirStmt::Assign { target, value } => {
-                        walk_expr(target, out);
-                        walk_expr(value, out);
-                    }
-                    HirStmt::If {
-                        condition,
-                        then_block,
-                        else_block,
-                        ..
-                    } => {
-                        walk_expr(condition, out);
-                        walk_stmts(then_block, out);
-                        if let Some(eb) = else_block {
-                            walk_stmts(eb, out);
-                        }
-                    }
-                    HirStmt::While { condition, body, .. } => {
-                        walk_expr(condition, out);
-                        walk_stmts(body, out);
-                    }
-                    HirStmt::For { iterable, body, .. } => {
-                        walk_expr(iterable, out);
-                        walk_stmts(body, out);
-                    }
-                    HirStmt::Loop { body, .. } | HirStmt::Defer { body } => walk_stmts(body, out),
-                    HirStmt::Assert { condition, .. }
-                    | HirStmt::Assume { condition, .. }
-                    | HirStmt::Admit { condition, .. } => walk_expr(condition, out),
-                    HirStmt::Break
-                    | HirStmt::Continue
-                    | HirStmt::ProofHint { .. }
-                    | HirStmt::Calc { .. }
-                    | HirStmt::InlineAsm { .. } => {}
-                }
-            }
-        }
         let mut out = Vec::new();
-        walk_expr(body, &mut out);
+        walk_return_expr(body, &mut |value| {
+            push_unique_return(&mut out, value.map_or(TypeId::NIL, |e| e.ty));
+        });
         out
     }
 
@@ -1017,6 +869,9 @@ impl Lowerer {
     pub(crate) fn lambda_early_return_fits(&self, slot_ret: TypeId, ret_ty: TypeId) -> bool {
         if slot_ret == TypeId::VOID || self.fn_position_is_open(slot_ret) || self.fn_position_is_open(ret_ty) {
             return true;
+        }
+        if self.unproven_array_literals.contains(&ret_ty) {
+            return false;
         }
         if self.literal_result_fits(slot_ret, ret_ty) {
             return true;
@@ -1246,8 +1101,19 @@ impl Lowerer {
         for (label, x, y) in positions {
             let mut visited = std::collections::HashSet::new();
             if !self.hir_types_structurally_equal(x, y, &mut visited, 0) {
+                // The type printer omits an array's size: name it when it is
+                // the only visible difference (`[f64]` vs `[f64]`).
+                let sizes = match (self.module.types.get(x), self.module.types.get(y)) {
+                    (Some(HirType::Array { size: sx, .. }), Some(HirType::Array { size: sy, .. }))
+                        if sx != sy && self.signature_type_name(x) == self.signature_type_name(y) =>
+                    {
+                        let n = |s: &Option<usize>| s.map_or("unsized".to_string(), |n| n.to_string());
+                        format!(", array size {} vs {}", n(sx), n(sy))
+                    }
+                    _ => String::new(),
+                };
                 return Some(format!(
-                    "{label} differs: `{}` (type #{}) vs `{}` (type #{})",
+                    "{label} differs: `{}` (type #{}) vs `{}` (type #{}){sizes}",
                     self.signature_type_name(x),
                     x.0,
                     self.signature_type_name(y),
@@ -7001,5 +6867,157 @@ pub(crate) fn pattern_kind_name(pattern: &Pattern) -> &'static str {
         Pattern::Typed { .. } => "Typed",
         Pattern::Range { .. } => "Range",
         Pattern::Rest => "Rest",
+    }
+}
+
+fn push_unique_return(out: &mut Vec<TypeId>, ty: TypeId) {
+    if !out.contains(&ty) {
+        out.push(ty);
+    }
+}
+fn walk_return_expr(expr: &HirExpr, out: &mut impl FnMut(Option<&HirExpr>)) {
+    match &expr.kind {
+        // Nested callable/concurrency boundaries own their own returns.
+        HirExprKind::Lambda { .. }
+        | HirExprKind::ActorSpawn { .. }
+        | HirExprKind::GeneratorCreate { .. }
+        | HirExprKind::FutureCreate { .. } => {}
+
+        HirExprKind::Integer(_)
+        | HirExprKind::Float(_)
+        | HirExprKind::String(_)
+        | HirExprKind::Bool(_)
+        | HirExprKind::Nil
+        | HirExprKind::Local(_)
+        | HirExprKind::Global(_)
+        | HirExprKind::ConstGeneric(_)
+        | HirExprKind::ContractResult => {}
+
+        HirExprKind::Unary { operand, .. } => walk_return_expr(operand, out),
+        HirExprKind::FieldAccess { receiver, .. } => walk_return_expr(receiver, out),
+        HirExprKind::Ref(e)
+        | HirExprKind::Deref(e)
+        | HirExprKind::PointerNew { value: e, .. }
+        | HirExprKind::Cast { expr: e, .. }
+        | HirExprKind::Yield(e)
+        | HirExprKind::Await(e)
+        | HirExprKind::ContractOld(e)
+        | HirExprKind::NeighborAccess { array: e, .. } => walk_return_expr(e, out),
+
+        HirExprKind::Binary { left, right, .. } => {
+            walk_return_expr(left, out);
+            walk_return_expr(right, out);
+        }
+        HirExprKind::Index { receiver, index } => {
+            walk_return_expr(receiver, out);
+            walk_return_expr(index, out);
+        }
+        HirExprKind::ArrayRepeat { value, count } => {
+            walk_return_expr(value, out);
+            walk_return_expr(count, out);
+        }
+        HirExprKind::LetIn { value, body, .. } => {
+            walk_return_expr(value, out);
+            walk_return_expr(body, out);
+        }
+
+        HirExprKind::Call { func, args } => {
+            walk_return_expr(func, out);
+            for arg in args {
+                walk_return_expr(arg, out);
+            }
+        }
+        HirExprKind::MethodCall { receiver, args, .. } => {
+            walk_return_expr(receiver, out);
+            for arg in args {
+                walk_return_expr(arg, out);
+            }
+        }
+        HirExprKind::TypeParamStaticCall { args, .. }
+        | HirExprKind::BuiltinCall { args, .. }
+        | HirExprKind::GpuIntrinsic { args, .. } => {
+            for arg in args {
+                walk_return_expr(arg, out);
+            }
+        }
+        HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::VecLiteral(items) => {
+            for item in items {
+                walk_return_expr(item, out);
+            }
+        }
+        HirExprKind::StructInit { fields, .. } => {
+            for field in fields {
+                walk_return_expr(field, out);
+            }
+        }
+        HirExprKind::Dict(pairs) => {
+            for (k, v) in pairs {
+                walk_return_expr(k, out);
+                walk_return_expr(v, out);
+            }
+        }
+
+        HirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            walk_return_expr(condition, out);
+            walk_return_expr(then_branch, out);
+            if let Some(eb) = else_branch {
+                walk_return_expr(eb, out);
+            }
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            walk_return_stmts(stmts, out);
+        }
+    }
+}
+pub(super) fn walk_return_stmts(stmts: &[HirStmt], out: &mut impl FnMut(Option<&HirExpr>)) {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Return(Some(e)) => {
+                out(Some(e));
+                walk_return_expr(e, out);
+            }
+            HirStmt::Return(None) => {
+                out(None);
+            }
+            HirStmt::Let { value: Some(e), .. } | HirStmt::Expr(e) => walk_return_expr(e, out),
+            HirStmt::Let { value: None, .. } => {}
+            HirStmt::Assign { target, value } => {
+                walk_return_expr(target, out);
+                walk_return_expr(value, out);
+            }
+            HirStmt::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                walk_return_expr(condition, out);
+                walk_return_stmts(then_block, out);
+                if let Some(eb) = else_block {
+                    walk_return_stmts(eb, out);
+                }
+            }
+            HirStmt::While { condition, body, .. } => {
+                walk_return_expr(condition, out);
+                walk_return_stmts(body, out);
+            }
+            HirStmt::For { iterable, body, .. } => {
+                walk_return_expr(iterable, out);
+                walk_return_stmts(body, out);
+            }
+            HirStmt::Loop { body, .. } | HirStmt::Defer { body } => walk_return_stmts(body, out),
+            HirStmt::Assert { condition, .. }
+            | HirStmt::Assume { condition, .. }
+            | HirStmt::Admit { condition, .. } => walk_return_expr(condition, out),
+            HirStmt::Break
+            | HirStmt::Continue
+            | HirStmt::ProofHint { .. }
+            | HirStmt::Calc { .. }
+            | HirStmt::InlineAsm { .. } => {}
+        }
     }
 }
