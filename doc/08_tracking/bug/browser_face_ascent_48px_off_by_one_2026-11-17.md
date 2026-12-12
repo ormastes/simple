@@ -1,5 +1,7 @@
 # browser_face_ascent_descent_px ascent is 1px low at 48px (serif, sans-serif)
 
+Status: RESOLVED (not an engine bug, 2026-11-18; status line added 2026-12-12) — see Resolution.
+
 Found by the coverage lane, 2026-11-17.
 
 ## Symptom
