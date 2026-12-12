@@ -451,6 +451,7 @@ fn compile_function(func: &FunctionDef) -> Option<CompiledFastFn> {
         || !func.generic_params.is_empty()
         || !func.type_bindings.is_empty()
         || !func.decorators.is_empty()
+        || crate::hir::lower::module_lowering::ast_extern_runtime_target(func).is_some()
         || func.bounds_block.is_some()
         || func.contract.is_some()
         || func.return_constraint.is_some()

@@ -157,13 +157,12 @@ fn collect_fn_abi_attributes(f: &ast::FunctionDef, attributes: &mut Vec<String>)
                 }
             }
             AstFnAbiOverride::ExternRuntime(sym) => {
-                // Todo 1141: only a body-less declaration is an alias to `sym`;
-                // a bodied `@extern("runtime", ...)` keeps its body in every lane.
-                if f.body.statements.is_empty() {
-                    let entry = format!("extern_runtime_name={sym}");
-                    if !attributes.contains(&entry) {
-                        attributes.push(entry);
-                    }
+                if !f.body.statements.is_empty() {
+                    attributes.push("extern_runtime_bodied".to_string());
+                }
+                let entry = format!("extern_runtime_name={sym}");
+                if !attributes.contains(&entry) {
+                    attributes.push(entry);
                 }
             }
         }

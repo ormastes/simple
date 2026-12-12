@@ -38,6 +38,7 @@ pub use ghost_erasure::{
     erase_ghost_from_module, ghost_variable_count, has_ghost_variables, GhostErasureError, GhostErasureStats,
 };
 pub use extern_alias::{apply_extern_alias_call_renames, take_extern_alias_call_renames};
+pub(crate) use extern_alias::apply_native_abi_symbol_overrides;
 pub use hybrid::{apply_hybrid_transform, referenced_function_names, HybridStats};
 pub use ast_reachability::{
     retain_reachable_ast_functions, retain_reachable_ast_functions_matching, retain_reachable_ast_functions_naming,
