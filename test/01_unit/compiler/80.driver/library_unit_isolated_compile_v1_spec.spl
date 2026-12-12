@@ -1,5 +1,5 @@
 use std.spec
-use std.io_runtime.{file_exists, file_write, dir_create_all, dir_remove_all, process_run, env_get, host_os,
+use std.io_runtime.{file_exists, file_write, dir_create_all, dir_remove_all, process_run, env_get, env_get_nullable, host_os,
     env_set_process, env_remove_process}
 use compiler.driver.driver_build.library_unit_iface_v1.{
     LibraryUnitIfaceBuildRequestV1, library_unit_iface_build_resolved_v1,
@@ -22,6 +22,16 @@ fn _test_compiler_bin_v1() -> text:
     val configured = env_get("SIMPLE_STAGE3_TEST_COMPILER") ?? ""
     if configured != "" and file_exists(configured): configured else: ""
 
+# Why the e2e cannot run, or "" when it can. A missing compiler is a FAILURE on
+# Linux, never a silent pass.
+fn _test_compiler_problem_v1() -> text:
+    val configured = env_get("SIMPLE_STAGE3_TEST_COMPILER") ?? ""
+    if configured == "":
+        return "SIMPLE_STAGE3_TEST_COMPILER is unset; set it to a Stage 2/3 binary"
+    if not file_exists(configured):
+        return "SIMPLE_STAGE3_TEST_COMPILER={configured} does not exist"
+    ""
+
 fn _write_all(root: text, files: [(text, text)]) -> bool:
     for (rel, body) in files:
         val path = "{root}/{rel}"
@@ -38,6 +48,22 @@ fn _skeleton_root(src_root: text, unit_dir: text, files: [text], out_dir: text) 
     match library_unit_iface_materialize_skeletons_v1(out_dir, built.skeletons):
         case Ok(_): out_dir
         case Err(_): ""
+
+fn _cache_path_search_status(cache_dir: text, needle: text) -> i64:
+    val (_o, _e, code) = process_run("grep", ["-rqF", "--include=build_cache.sdn", needle, cache_dir])
+    code
+
+fn _nm_symbols(mode: text, objects: [text]) -> [text]:
+    var out: [text] = []
+    for obj in objects:
+        val (stdout, _e, code) = process_run("nm", [mode, obj])
+        if code == 0:
+            for line in stdout.split("\n"):
+                val parts = line.trim().split(" ")
+                val sym = parts[parts.len() - 1]
+                if sym != "" and not out.contains(sym):
+                    out.push(sym)
+    out
 
 describe "library_unit_root_module_name_v1":
     it "names a src/lib module by its std path":
@@ -62,6 +88,8 @@ describe "library_unit_root_source_v1":
 describe "library_unit_isolated_compile_v1 one process per unit (Linux, native compiler)":
     it "compiles a unit once against dependency skeletons; objects ignore the dependency's siblings":
         val compiler_bin = _test_compiler_bin_v1()
+        if host_os() == "linux":
+            expect(_test_compiler_problem_v1()).to_equal("")
         if host_os() == "linux" and compiler_bin != "":
             val root = "build/spec_library_unit_isolated_v1"
             val _c0 = dir_remove_all(root)
@@ -71,6 +99,7 @@ describe "library_unit_isolated_compile_v1 one process per unit (Linux, native c
             val extra_b = "pub fn extra_fn(x: i64) -> i64:\n    x - 1\n"
             val mid = "use std.u_leaf.leaf (LeafPair, Scored, leaf_eval, leaf_untyped)\n\npub struct MidThing:\n    v: i64\n\nimpl Scored for MidThing:\n    fn raw(self) -> i64:\n        self.v\n\npub fn mid_eval(x: i64) -> i64:\n    val t = leaf_untyped(x)\n    leaf_eval(LeafPair(a: x, b: 11)) + MidThing(v: x).scored() + t\n"
             val mid2 = "use std.u_mid.mid (mid_eval)\n\npub fn mid_twice(x: i64) -> i64:\n    mid_eval(x) * 2\n"
+            val mid3 = "use std.u_mid.mid2 (mid_twice)\n\npub fn mid_three(x: i64) -> i64:\n    mid_twice(x) + x\n"
             var objs_by_variant: [[text]] = []
             for variant in ["a", "b"]:
                 val src = "{root}/src_{variant}"
@@ -80,26 +109,55 @@ describe "library_unit_isolated_compile_v1 one process per unit (Linux, native c
                     leaf_files.push(("src/lib/u_leaf/extra.spl", extra_b))
                     leaf_rels.push("extra.spl")
                 expect(_write_all(src, leaf_files)).to_equal(true)
-                expect(_write_all(src, [("src/lib/u_mid/mid.spl", mid), ("src/lib/u_mid/mid2.spl", mid2)])).to_equal(true)
+                expect(_write_all(src, [("src/lib/u_mid/mid.spl", mid), ("src/lib/u_mid/mid2.spl", mid2),
+                    ("src/lib/u_mid/mid3.spl", mid3)])).to_equal(true)
                 val iface_root = _skeleton_root(src, "src/lib/u_leaf", leaf_rels, "{root}/iface_{variant}")
                 expect(iface_root != "").to_equal(true)
+                # A caller may have enabled whole-closure shards. This unit has
+                # five reachable files, including an unowned dependency.
+                val prior_sharding = env_get_nullable("SIMPLE_MIR_SHARDING")
+                val _force = env_set_process("SIMPLE_MIR_SHARDING", "1")
                 val res = library_unit_isolated_compile_v1(LibraryUnitIsolatedCompileRequestV1(
                     compiler_bin: compiler_bin, unit_name: "u_mid", src_ws_root: src,
                     stage_ws_root: "{root}/stage_{variant}", unit_dir_rel: "src/lib/u_mid",
-                    unit_files: ["mid.spl", "mid2.spl"],
+                    unit_files: ["mid.spl", "mid2.spl", "mid3.spl"],
                     dep_skeletons: [("src/lib/u_leaf", iface_root)],
                     compile_cache_dir: "{root}/cache_{variant}"))
+                val restored = env_get("SIMPLE_MIR_SHARDING") ?? ""
+                if val previous = prior_sharding:
+                    val _restore = env_set_process("SIMPLE_MIR_SHARDING", previous)
+                else:
+                    val _restore = env_remove_process("SIMPLE_MIR_SHARDING")
+                expect(restored).to_equal("1")
                 if res.is_err():
                     expect(res.unwrap_err()).to_equal("")
                 else:
                     val built = res.unwrap()
                     expect(built.child_runs).to_equal(1)
-                    expect(built.objects.len()).to_equal(2)
+                    expect(built.objects.len()).to_equal(3)
                     expect(built.peak_rss_kib > 0).to_equal(true)
                     objs_by_variant.push(built.objects)
+                    # Own modules only: the dependency skeleton gets no object.
+                    expect(_cache_path_search_status("{root}/cache_{variant}", "u_mid/")).to_equal(0)
+                    expect(_cache_path_search_status("{root}/cache_{variant}", "u_leaf/")).to_equal(1)
+                    if variant == "a":
+                        # Every u_leaf symbol the unit needs comes from the leaf
+                        # unit's own (full-source) build.
+                        val leaf = library_unit_isolated_compile_v1(LibraryUnitIsolatedCompileRequestV1(
+                            compiler_bin: compiler_bin, unit_name: "u_leaf", src_ws_root: src,
+                            stage_ws_root: "{root}/stage_leaf", unit_dir_rel: "src/lib/u_leaf",
+                            unit_files: leaf_rels, dep_skeletons: [],
+                            compile_cache_dir: "{root}/cache_leaf"))
+                        expect(leaf.is_ok()).to_equal(true)
+                        if leaf.is_ok():
+                            val defined = _nm_symbols("--defined-only", built.objects + leaf.unwrap().objects)
+                            val needed = _nm_symbols("-u", built.objects).filter(\s: not s.starts_with("rt_"))
+                            expect(needed.filter(\s: s.contains("u_leaf")).len() > 0).to_equal(true)
+                            for sym in needed:
+                                expect(sym + (if defined.contains(sym): "" else: " (undefined in both units)")).to_equal(sym)
             if objs_by_variant.len() == 2:
                 var i = 0
-                while i < 2:
+                while i < 3:
                     val (_o, _e, cmp_code) = process_run("cmp", ["-s", objs_by_variant[0][i], objs_by_variant[1][i]])
                     expect(cmp_code).to_equal(0)
                     i = i + 1

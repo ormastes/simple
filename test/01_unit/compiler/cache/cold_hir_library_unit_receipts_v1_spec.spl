@@ -1,0 +1,52 @@
+# @req REQ-SSPEC-COMPILER
+"""Library-unit object publication covers every owned source, including objectless modules."""
+use std.spec.{describe, it, expect}
+use compiler.driver.cache.cold_hir_semantic_seed_v1.{
+    ColdHirSemanticSeedV1, ColdHirTypedReceiptV1
+}
+use compiler.driver.cache.cold_hir_native_object_persistence_v1.{
+    cold_hir_library_unit_receipts_v1, cold_hir_native_publication_v1
+}
+
+fn _receipt(name: text) -> ColdHirTypedReceiptV1:
+    ColdHirTypedReceiptV1(ColdHirSemanticSeedV1(name, "src/{name}.spl", "d", "i", "a", []), "", "")
+
+describe "cold_hir_library_unit_receipts_v1":
+    it "keeps exactly the declared source identities, in receipt order":
+        val selected = cold_hir_library_unit_receipts_v1(
+            [_receipt("own_a"), _receipt("dep_leaf"), _receipt("own_facade")],
+            ["src/own_facade.spl", "src/own_a.spl"])
+        expect(selected.is_ok()).to_equal(true)
+        val kept = selected.unwrap()
+        expect(kept.len()).to_equal(2)
+        expect(kept[0].seed.module_identity).to_equal("own_a")
+        expect(kept[1].seed.module_identity).to_equal("own_facade")
+
+    it "names a declared source missing its typed receipt":
+        val selected = cold_hir_library_unit_receipts_v1([_receipt("dep_leaf")], ["src/own_a.spl"])
+        expect(selected.unwrap_err()).to_equal("cold-object-library-unit-missing-receipt:src/own_a.spl")
+
+    it "refuses duplicate receipts for one declared source":
+        val selected = cold_hir_library_unit_receipts_v1(
+            [_receipt("own_a"), _receipt("own_a")], ["src/own_a.spl"])
+        expect(selected.unwrap_err()).to_equal("cold-object-library-unit-duplicate-receipt:src/own_a.spl")
+
+describe "library-unit cold-HIR object publication":
+    it "refuses an owned module without either an accepted object or an objectless record":
+        val objectless: Dict<text, bool> = {"facade": true}
+        val published = cold_hir_native_publication_v1("build/own-receipt-spec",
+            [_receipt("facade"), _receipt("missing"), _receipt("skeleton")],
+            ["src/facade.spl", "src/missing.spl"], {}, {}, objectless)
+        expect(published.unwrap_err()).to_equal("cold-object-inventory-incomplete")
+
+    it "publishes an owned objectless facade and drops the dependency skeleton":
+        val objectless: Dict<text, bool> = {"facade": true}
+        val published = cold_hir_native_publication_v1("build/own-receipt-spec",
+            [_receipt("facade"), _receipt("skeleton")], ["src/facade.spl"], {}, {}, objectless)
+        expect(published.is_ok()).to_equal(true)
+        val accepted = published.unwrap()
+        expect(accepted.receipts.len()).to_equal(1)
+        expect(accepted.receipts[0].seed.module_identity).to_equal("facade")
+        expect(accepted.artifacts.len()).to_equal(1)
+        expect(accepted.artifacts[0].module_identity).to_equal("facade")
+        expect(accepted.artifacts[0].object_format).to_equal("none")

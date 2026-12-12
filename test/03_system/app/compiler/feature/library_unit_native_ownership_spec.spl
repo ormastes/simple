@@ -1,0 +1,121 @@
+# @req REQ-SSPEC-COMPILER
+"""# Native archive ownership for a semantic library unit
+
+Check that native-build accepts a complete ownership declaration and rejects missing source paths.
+
+**Design:** doc/05_design/lib/stdlib/semantic_library_units.md
+**Requirements:** doc/02_requirements/feature/sspec_documentization_maintenance.md
+**Plan:** N/A
+**Research:** N/A
+
+## Overview
+
+An owned-source declaration lists the workspace-relative paths a compiler child
+may publish. A partial match could silently omit an object from a library. Each
+scenario creates a private Git workspace with one tracked Simple module,
+`src/lib/probe/root.spl`, whose function returns 42. Each run starts with a
+new cache and output path.
+
+## Examples
+
+Run on Linux with an absolute `SIMPLE_STAGE3_TEST_COMPILER` path to the
+self-hosted compiler under test. The host also needs Git, GNU env, mktemp and
+ar. The examples inspect the child exit status, diagnostic or archive members.
+The positive example reads the archive table with `ar t` and expects exactly one
+`.o` member. The missing-only example expects exit 1 and the diagnostic
+`matched no scheduled module (1 own paths)`. The partial-match example expects
+exit 1 and `matched 1 of 2 own paths`. Both failures must leave the archive
+absent. The executable spec's `observe_unit_archive` helper creates the Git
+fixture and runs the compiler for each example. Execution evidence is recorded
+by the test run.
+"""
+use std.spec.{describe, it, expect, fail, step}
+use std.io_runtime.{env_get_nullable, host_os, process_run, dir_create_all, dir_remove_all, file_write, file_exists}
+
+struct UnitArchiveObservation:
+    child_status: i64
+    diagnostics: text
+    archive_exists: bool
+    members: [text]
+
+fn observe_unit_archive(owned_paths: text) -> Result<UnitArchiveObservation, text>:
+    val compiler = env_get_nullable("SIMPLE_STAGE3_TEST_COMPILER") ?? ""
+    if host_os() != "linux" or not compiler.starts_with("/") or not file_exists(compiler):
+        return Err("Set SIMPLE_STAGE3_TEST_COMPILER to an absolute self-hosted compiler path on Linux")
+    val (tmp, tmp_error, tmp_status) = process_run("mktemp", ["-d", "/tmp/simple-library-unit-XXXXXXXX"])
+    if tmp_status != 0:
+        return Err("mktemp failed: {tmp_error}")
+    val root = tmp.trim()
+    val module = "src/lib/probe/root.spl"
+    if not dir_create_all("{root}/src/lib/probe") or not file_write("{root}/{module}", "pub fn library_unit_probe() -> i64:\n    42\n"):
+        val _cleanup = dir_remove_all(root)
+        return Err("Could not write the tracked source fixture")
+    val path = env_get_nullable("PATH") ?? "/usr/bin:/bin"
+    val git = ["-i", "PATH={path}", "HOME={root}", "git", "-C", root,
+        "-c", "user.name=Ownership Fixture", "-c", "user.email=fixture@invalid",
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+    for args in [["init", "-q"], ["add", "--", module], ["commit", "-q", "-m", "fixture"]]:
+        val (_out, err, code) = process_run("env", git + args)
+        if code != 0:
+            val _cleanup = dir_remove_all(root)
+            return Err("Git fixture setup failed: {err}")
+    val archive = "{root}/unit.a"
+    val (out, errors, status) = process_run("env", ["-u", "GIT_DIR", "-u", "GIT_WORK_TREE",
+        "-u", "GIT_INDEX_FILE", "-u", "SIMPLE_SCV_SNAPSHOT_ROOT", "-u", "SIMPLE_PACKAGE_INDEX_SOURCE_ROOT",
+        "-C", root, "SIMPLE_LIBRARY_UNIT_OWN_PATHS={owned_paths}",
+        "SIMPLE_LIB={root}/src", "SIMPLE_FILE_WORKERS=0", "SIMPLE_STAGE3_LIB_DYNLIB=0",
+        "SIMPLE_MCDC_MODE=", compiler, "native-build", "--threads", "1", "--source",
+        "src/lib/probe", "--emit-archive", module, "-o", archive, "--cache-dir", "{root}/cache"])
+    val published = file_exists(archive)
+    var members: [text] = []
+    if published:
+        val (listed, err, code) = process_run("ar", ["t", archive])
+        if code != 0:
+            val _cleanup = dir_remove_all(root)
+            return Err("Cannot read the emitted archive: {err}")
+        members = listed.split("\n").filter(\line: line.trim() != "")
+    val _cleanup = dir_remove_all(root)
+    Ok(UnitArchiveObservation(child_status: status, diagnostics: out + errors,
+        archive_exists: published, members: members))
+
+describe "Native library-unit archive ownership":
+    it "publishes the tracked source as one object when ownership is complete":
+        """A complete declaration produces a readable archive with one object member."""
+        step("Compile the tracked source with its own path declared")
+        val run = observe_unit_archive("src/lib/probe/root.spl")
+        if run.is_err():
+            fail(run.unwrap_err())
+            return
+        val observed = run.unwrap()
+        step("Check exit zero and exactly one .o member in the readable archive")
+        expect(observed.child_status).to_equal(0)
+        expect(observed.archive_exists).to_equal(true)
+        expect(observed.members.len()).to_equal(1)
+        if observed.members.len() == 1:
+            expect(observed.members[0]).to_end_with(".o")
+
+    it "refuses an archive when the sole declared source is missing":
+        """A declaration containing only the missing path produces the no-match diagnostic."""
+        step("Compile with only the missing source declared")
+        val run = observe_unit_archive("src/lib/probe/missing.spl")
+        if run.is_err():
+            fail(run.unwrap_err())
+            return
+        val observed = run.unwrap()
+        step("Check for 'matched no scheduled module (1 own paths)' and an absent archive")
+        expect(observed.child_status).to_equal(1)
+        expect(observed.diagnostics).to_contain("matched no scheduled module (1 own paths)")
+        expect(observed.archive_exists).to_equal(false)
+
+    it "refuses a partial archive when one of two declared sources is missing":
+        """One matching source and one missing source must report the partial match and leave the output absent."""
+        step("Compile with the tracked and missing sources declared together")
+        val run = observe_unit_archive("src/lib/probe/root.spl\nsrc/lib/probe/missing.spl")
+        if run.is_err():
+            fail(run.unwrap_err())
+            return
+        val observed = run.unwrap()
+        step("Check for 'matched 1 of 2 own paths' and an absent archive")
+        expect(observed.child_status).to_equal(1)
+        expect(observed.diagnostics).to_contain("matched 1 of 2 own paths")
+        expect(observed.archive_exists).to_equal(false)

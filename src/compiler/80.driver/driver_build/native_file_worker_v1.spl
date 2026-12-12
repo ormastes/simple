@@ -756,6 +756,73 @@ pub fn native_file_worker_only_paths_parse_v1(raw: text) -> [text]:
 pub fn native_file_worker_only_paths_from_env_v1() -> [text]:
     native_file_worker_only_paths_parse_v1(env_get_nullable(NATIVE_FILE_WORKER_ONLY_PATHS_ENV_V1) ?? "")
 
+# Library-unit own-only lowering (doc/05_design/lib/stdlib/semantic_library_units.md
+# §5): a unit build names its own modules' workspace-relative paths here; every
+# other selected module is a dependency skeleton, held for symbols and types
+# only, so it is never lowered to MIR or code-generated -- its symbols come
+# from the dependency unit's archive. Unset or "" = not a library unit build.
+pub const LIBRARY_UNIT_OWN_PATHS_ENV_V1: text = "SIMPLE_LIBRARY_UNIT_OWN_PATHS"
+
+# Why one own-set entry is malformed, or "" when it is a workspace-relative
+# .spl path.
+fn library_unit_own_path_defect_v1(p: text) -> text:
+    if p.trim() != p:
+        return "has surrounding whitespace"
+    if p.starts_with("/") or (p.byte_len() >= 2 and p.substring(1, 2) == ":"):
+        return "is absolute; expected a workspace-relative path"
+    if p.contains("\\"):
+        return "uses a backslash; expected '/' separators"
+    for seg in p.split("/"):
+        if seg == "" or seg == "." or seg == "..":
+            return "has an empty, '.' or '..' segment"
+    if not p.ends_with(".spl"):
+        return "is not a .spl source path"
+    ""
+
+# The one parser for the own set, shared by lowering and receipt publication.
+# Fails closed: Ok([]) only for "" (not a unit build); any other value must be
+# newline-separated, distinct workspace-relative .spl paths (one trailing
+# newline allowed), else Err names the line and the reason.
+# reason: parses the raw env text into raw workspace-relative path spellings
+@allow(primitive_api)
+pub fn library_unit_own_paths_parse_v1(raw: text) -> Result<[text], text>:
+    if raw == "":
+        return Ok([])
+    if raw.replace("\n", "") == "":
+        return Err("{LIBRARY_UNIT_OWN_PATHS_ENV_V1} is set but names no path")
+    val lines = raw.split("\n")
+    var out: [text] = []
+    var i = 0
+    for line in lines:
+        i = i + 1
+        if line == "":
+            if i == lines.len():
+                continue
+            return Err("{LIBRARY_UNIT_OWN_PATHS_ENV_V1}: line {i} is empty")
+        val defect = library_unit_own_path_defect_v1(line)
+        if defect != "":
+            return Err("{LIBRARY_UNIT_OWN_PATHS_ENV_V1}: line {i} '{line}' {defect}")
+        if out.contains(line):
+            return Err("{LIBRARY_UNIT_OWN_PATHS_ENV_V1}: line {i} '{line}' is a duplicate")
+        out = out.push(line)
+    Ok(out)
+
+# reason: env-text boundary; same raw path spellings as the parser
+@allow(primitive_api)
+pub fn library_unit_own_paths_from_env_v1() -> Result<[text], text>:
+    library_unit_own_paths_parse_v1(env_get_nullable(LIBRARY_UNIT_OWN_PATHS_ENV_V1) ?? "")
+
+# Every distinct declared source must match the schedule. A partial match can
+# otherwise publish an incomplete archive successfully.
+# reason: counts in, one diagnostic line out for ctx.add_error
+@allow(primitive_api)
+pub fn library_unit_own_match_error_v1(own_count: i64, matched_count: i64) -> text:
+    if own_count > 0 and matched_count == 0:
+        return "{LIBRARY_UNIT_OWN_PATHS_ENV_V1} matched no scheduled module ({own_count} own paths)"
+    if matched_count != own_count:
+        return "{LIBRARY_UNIT_OWN_PATHS_ENV_V1} matched {matched_count} of {own_count} own paths"
+    ""
+
 pub fn native_file_worker_deps_path_v1(queue: text, path: text) -> text:
     "{queue}/{sha256_text(path)}.deps"
 
