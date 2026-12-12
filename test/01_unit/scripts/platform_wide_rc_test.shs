@@ -34,6 +34,73 @@ sh "$ROOT/scripts/release/cross-compile-platform-rc.shs" --selftest >/dev/null |
 sh "$ROOT/scripts/release/native-platform-rc.shs" --selftest >/dev/null || fail "native-platform-rc --selftest failed"
 sh "$ROOT/scripts/release/cross-compile-platform-tools.shs" --selftest >/dev/null || fail "cross-compile-platform-tools --selftest failed"
 
+# 1a. A supervised streamed-build timeout must reap the compiler, tee, and
+# cache writers before its quiescence receipt permits a cache checkpoint.
+mkdir -p "$TMP/timeout/llvm" "$TMP/timeout/sysroot/usr/aarch64-linux-gnu/lib" \
+  "$TMP/timeout/sysroot/usr/aarch64-linux-gnu/include" "$TMP/timeout/bin" "$TMP/timeout/tmp"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/timeout/llvm/clang"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/timeout/llvm/ld.lld"
+chmod +x "$TMP/timeout/llvm/clang" "$TMP/timeout/llvm/ld.lld"
+cat > "$TMP/timeout/mock-compiler" <<'EOF'
+#!/bin/sh
+set -eu
+cache=$SIMPLE_NATIVE_BUILD_CACHE_DIR
+(
+  while :; do
+    printf 'x' >> "$cache/active-writer"
+    sleep 0.05
+  done
+) &
+writer=$!
+printf 'compiler=%s\nwriter=%s\n' "$$" "$writer" > "$cache/mock-pids"
+printf 'SEEN_WP=%s\nSEEN_MIR=%s\nSEEN_TARGET=%s\n' \
+  "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-unset}" \
+  "${SIMPLE_MIR_SHARDING:-unset}" \
+  "${SIMPLE_NATIVE_BUILD_TARGET:-unset}"
+wait "$writer"
+EOF
+chmod +x "$TMP/timeout/mock-compiler"
+real_tee=$(command -v tee)
+cat > "$TMP/timeout/bin/tee" <<EOF
+#!/bin/sh
+printf '%s\n' "\$\$" >> "\$RC_TEST_TEE_PID_FILE"
+exec "$real_tee" "\$@"
+EOF
+chmod +x "$TMP/timeout/bin/tee"
+export RC_TEST_TEE_PID_FILE="$TMP/timeout/tee-pids"
+timeout_status=0
+PATH="$TMP/timeout/bin:$PATH" TMPDIR="$TMP/timeout/tmp" \
+  SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor \
+  SIMPLE_PROCESS_TREE_RSS_RECEIPT="$TMP/timeout/owner.env" \
+  SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_MIR_SHARDING=1 SIMPLE_HIR_SHARDING=0 \
+  sh "$ROOT/scripts/bootstrap/run-process-group-timeout.shs" 2 1 \
+  sh "$ROOT/scripts/release/cross-compile-platform-rc.shs" \
+  --platform linux-aarch64 --compiler "$TMP/timeout/mock-compiler" \
+  --llvm-bin "$TMP/timeout/llvm" --linux-sysroot "$TMP/timeout/sysroot" \
+  --out "$TMP/timeout/out" --cache-dir "$TMP/timeout/cache" \
+  --variant release --skip-dynlibs --file-workers 0 --stream-log \
+  > "$TMP/timeout/supervisor.log" 2>&1 || timeout_status=$?
+if [ "$timeout_status" -ne 124 ]; then
+  cat "$TMP/timeout/supervisor.log" >&2
+  cat "$TMP/timeout/owner.env" >&2 2>/dev/null || :
+  fail "host-build supervisor timeout returned $timeout_status instead of 124"
+fi
+grep -Fxq 'quiescent=1' "$TMP/timeout/owner.env" || fail "timed-out host build was not quiescent"
+grep -Fq 'SEEN_WP=1' "$TMP/timeout/out/logs/simple-bin.log" || fail "whole-program input was not preserved by supervised build"
+grep -Fq 'SEEN_MIR=1' "$TMP/timeout/out/logs/simple-bin.log" || fail "MIR sharding input was not preserved by supervised build"
+grep -Fq 'SEEN_TARGET=aarch64-unknown-linux-gnu' "$TMP/timeout/out/logs/simple-bin.log" || fail "target triple was not preserved by supervised build"
+while IFS='=' read -r _role _pid; do
+  _state=$(ps -o stat= -p "$_pid" 2>/dev/null || :)
+  case "$_state" in ''|Z*) ;; *) fail "$_role process $_pid survived host-build timeout" ;; esac
+done < "$TMP/timeout/cache/bin/mock-pids"
+while read -r _pid; do
+  _state=$(ps -o stat= -p "$_pid" 2>/dev/null || :)
+  case "$_state" in ''|Z*) ;; *) fail "tee process $_pid survived host-build timeout" ;; esac
+done < "$RC_TEST_TEE_PID_FILE"
+writer_size=$(wc -c < "$TMP/timeout/cache/bin/active-writer")
+sleep 0.2
+[ "$writer_size" -eq "$(wc -c < "$TMP/timeout/cache/bin/active-writer")" ] || fail "cache writer remained active after quiescence"
+
 # 2. Manifest qualification (all-platform release + debug + experimental SimpleOS + tiers)
 SOURCE=1234567890abcdef1234567890abcdef12345678
 mkdir -p \
@@ -215,9 +282,24 @@ mir_sharding = rc_on['workflow_dispatch']['inputs']['mir_sharding']
 assert mir_sharding['type'] == 'string' and mir_sharding['default'] == '1', 'mir_sharding must be a string input defaulting to 1'
 whole_program = rc_on['workflow_dispatch']['inputs']['whole_program']
 assert whole_program['type'] == 'string' and whole_program['default'] == '0', 'whole_program must be a string input defaulting to 0'
-host_build = next(s for s in rc['jobs']['host-compiler']['steps'] if s.get('name') == 'Build fresh host compiler from target commit')
+host_steps = rc['jobs']['host-compiler']['steps']
+host_build = next(s for s in host_steps if s.get('name') == 'Build fresh host compiler from target commit')
 assert host_build['env']['SIMPLE_MIR_SHARDING'] == "${{ inputs.mir_sharding || '1' }}", 'host compiler build must forward mir_sharding with default 1'
 assert host_build['env']['SIMPLE_BOOTSTRAP_WHOLE_PROGRAM'] == "${{ inputs.whole_program || '0' }}", 'host compiler build must forward whole_program with default 0'
+assert host_build['timeout-minutes'] == 300, 'host build must retain its outer step deadline'
+assert host_build['env']['SIMPLE_BOOTSTRAP_RSS_CAP_MODE'] == 'monitor', 'checkpoint supervision must not add a new RSS limit'
+assert 'run-process-group-timeout.shs' in host_build['run'], 'host build must have one process-tree owner'
+assert '16800 60' in host_build['run'], 'host build must checkpoint before the outer step deadline'
+assert 'sh scripts/release/cross-compile-platform-rc.shs "$@"' in host_build['run'], 'supervisor must preserve target-based cross script arguments'
+host_restore = next(s for s in host_steps if s.get('name') == 'Restore host compiler incremental cache')
+host_save = next(s for s in host_steps if s.get('name') == 'Save host compiler incremental cache')
+for step in (host_restore, host_save):
+    key = step['with']['key']
+    assert key.endswith('${{ github.run_id }}-${{ github.run_attempt }}'), 'host cache key must distinguish rerun attempts'
+assert "platform-rc-host-v2-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-" in host_restore['with']['restore-keys'], 'host cache must resume compatible source-hash progress'
+host_prep = next(s for s in host_steps if s.get('name') == 'Prepare host compiler incremental cache for save')
+assert "grep -Fxq 'quiescent=1'" in host_prep['run'], 'cache cleanup must require a quiescent process tree'
+assert "steps.host_cache_prep.outputs.quiescent == 'true'" in host_save['if'], 'cache save must require quiescence'
 assert 'simpleos-build' in rc['jobs'], 'platform-wide-rc missing simpleos-build'
 assert rc['jobs']['simpleos-build'].get('continue-on-error') is True, 'simpleos-build must be experimental (continue-on-error: true)'
 assert 'continue-on-error' in rc['jobs']['cross-build'], 'cross-build missing experimental continue-on-error'
