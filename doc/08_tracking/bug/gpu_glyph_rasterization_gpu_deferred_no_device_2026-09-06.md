@@ -1,7 +1,7 @@
 # GPU glyph rasterization is NOT-STARTED on Vulkan and Metal; deferred for want of a device
 
 Date: 2026-09-06
-Status: DEFERRED (no device on the reference host) — re-confirmed 2026-11-11 (lane ne11); deferral still stands, see addendum
+Status: OPEN — Metal half: outline->coverage kernel implemented and device-verified 2026-12-12 (3 of 4 closing criteria met; `.gputrace` capture missing); Vulkan half not started. See 2026-12-12 addendum.
 Area: lib / gc_async_mut / gpu / engine2d — font offload
 
 All `file:line` below were read at `origin/main` `461e48379ff` (2026-09-06).
@@ -114,3 +114,68 @@ closure.
 
 - CPU `sfnt_glyf` glyph outline rasterization + GPU atlas upload/blit remains the active implementation (`test/02_integration/rendering/sfnt_glyf_bungee_native_probe.spl` passes natively on Apple M4 with `sfnt_glyf_bungee_native_status=pass width=62 height=72 pixels=4464`).
 - No GPU outline-to-coverage compute/fragment glyph rasterizer or Xcode `.gputrace` capture exists on this branch; **recommended DB status: remain `open`**.
+
+---
+
+## 2026-12-12 addendum — Metal outline -> coverage kernel (device-verified; record stays OPEN)
+
+Implemented `kernel_glyph_outline_coverage` in
+`src/lib/gc_async_mut/gpu/engine2d/metal_glyph_outline_raster.spl`
+(`metal_rasterize_glyph_outline`). The kernel receives only a closed directed
+edge list (`glyph_outline_from_rows` emits one unit square per lit cell of an
+8x16 glyph; no bitmap/atlas is bound), runs a nonzero winding-number test per
+glyph-space sample, and bilinearly filters to 0..256 coverage with the same
+pixel->glyph mapping as the CPU `_hires_glyph_coverage`. No CPU fallback: a
+failure returns the failing stage (`no_metal_device`, `pipeline_failed`,
+`dispatch_failed`, `readback_failed`, `buffer_failed`).
+
+Device run (Apple M4, macOS 26.5, `libspl_metal.dylib` sha256 prefix
+`11b01bff134675e3`; native probe built by the deployed
+`bin/release/aarch64-apple-darwin-macho/simple native-build
+test/03_system/gpu/metal_glyph_outline_raster_native_probe.spl`, run with
+`SIMPLE_SPL_METAL_PATH=build/sffi/libspl_metal.dylib`):
+
+```
+GLYPH_RASTER glyph=A size=16x32 source=device_readback pixels=512 edges=156 lit=248 max_diff=0 mismatches_gt1=0
+GLYPH_RASTER glyph=A size=24x48 source=device_readback pixels=1152 edges=156 lit=490 max_diff=0 mismatches_gt1=0
+GLYPH_RASTER glyph=A size=37x61 source=device_readback pixels=2257 edges=156 lit=1103 max_diff=1 mismatches_gt1=0
+GLYPH_RASTER glyph=g size=16x32 source=device_readback pixels=512 edges=160 lit=264 max_diff=0 mismatches_gt1=0
+GLYPH_RASTER glyph=g size=24x48 source=device_readback pixels=1152 edges=160 lit=518 max_diff=0 mismatches_gt1=0
+GLYPH_RASTER glyph=g size=37x61 source=device_readback pixels=2257 edges=160 lit=1179 max_diff=0 mismatches_gt1=0
+GLYPH_RASTER glyph=at size=16x32 source=device_readback pixels=512 edges=172 lit=272 max_diff=0 mismatches_gt1=0
+GLYPH_RASTER glyph=at size=24x48 source=device_readback pixels=1152 edges=172 lit=536 max_diff=0 mismatches_gt1=0
+GLYPH_RASTER glyph=at size=37x61 source=device_readback pixels=2257 edges=172 lit=1203 max_diff=0 mismatches_gt1=0
+GLYPH_RASTER_VERDICT worst_max_diff=1 tolerance=1 PASS
+```
+
+Tolerance: |gpu - cpu| <= 1/256 per pixel (float32 GPU vs f64 CPU truncation).
+
+Closing criteria, Metal half:
+1. outline -> coverage kernel executed on a Metal device — **MET** (above).
+2. tool-produced `.gputrace` — **NOT MET**. `libspl_metal.dylib` exports no
+   `MTLCaptureManager` entry (`nm -gU` shows none; `spl_metal.m` has no capture
+   code), so the tool cannot produce one. Remaining work: add an
+   `rt_metal_capture_begin(path)/end` SFFI pair to `src/runtime/spl_metal/spl_metal.m`
+   (MTLCaptureDestinationGPUTraceDocument, needs `MTL_CAPTURE_ENABLED=1`) and
+   wrap the probe dispatch in it.
+3. `device_readback` provenance — **MET**.
+4. pixel diff vs CPU raster recorded — **MET** (above).
+
+Vulkan half: not started. Record stays OPEN.
+
+Toolchain facts found on the way (deployed binary, 2026-12-12):
+- `bin/simple test`/`run` are interpreter lanes; `metal_sffi._metal_ensure_loaded`
+  returns false under `_metal_is_interpreter_mode()` by design, so the SSpec
+  (`test/03_system/gpu/metal_glyph_outline_raster_spec.spl`) asserts the
+  outline contract and the honest `no_metal_device` verdict there; device
+  evidence comes from the native probe.
+- `rt_gui_get_glyph_8x16` is an unbound extern in the deployed interpreter
+  (`unbound extern function: rt_gui_get_glyph_8x16 (no runtime binding)`); the
+  probe/spec use literal 8x16 rows.
+- f64 `.to_i32()` is unresolved in the deployed interpreter (`unresolved method
+  call: to_i32 (receiver kind f64)` at `backend_metal.spl` `_hires_glyph_coverage`);
+  the CPU oracle now uses `as i32` (same truncation semantics).
+- native-build of a probe at the checkout root fails `SCV-E-ADMISSION:
+  source-inventory-scope-unsupported`; and the native binary does not find
+  `build/sffi/libspl_metal.dylib` from a worktree whose `build` is a symlink
+  without `SIMPLE_SPL_METAL_PATH`.
