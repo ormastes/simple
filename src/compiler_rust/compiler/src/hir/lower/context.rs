@@ -79,9 +79,11 @@ pub(super) struct FunctionContext {
     pub narrowed_view_uses: HashMap<usize, usize>,
     /// Option locals proven present at the point under lowering: subjects of
     /// an enclosing `if x.?:` / `is_some()` / `!= nil` then-block (or an
-    /// absence test's else-block), and of a diverging absence guard for the
-    /// rest of its block. Recorded whether or not the subject narrows (an
-    /// erased generic `T?` payload does not).
+    /// absence test's else-block), of an `elif`/`while` presence test, of an
+    /// earlier absence test in an `elif`/`else` body, and of a diverging
+    /// absence guard for the rest of its block. Recorded whether or not the
+    /// subject narrows (an erased generic `T?` payload does not). An
+    /// assignment to the local overwrites its entries with `usize::MAX`.
     pub presence_guarded: Vec<usize>,
     /// Nesting depth of `unsafe:` blocks currently being lowered. Non-zero
     /// means the expression under lowering sits inside an unsafe region, which

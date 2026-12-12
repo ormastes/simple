@@ -52,3 +52,73 @@ fn generic_option_return_accepts_guarded_and_unwrapped_values() {
         parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
     }
 }
+
+#[test]
+fn generic_option_return_accepts_divergence_elif_and_while_guards() {
+    let cases = [
+        ("panic guard", "fn g<T>(o: T?) -> T:\n    if o.is_none():\n        panic(\"none\")\n    o\n"),
+        ("exit guard", "fn g<T>(o: T?) -> T:\n    if o.is_none():\n        exit(1)\n    o\n"),
+        (
+            "all branches return",
+            "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if o.is_none():\n        if k:\n            return d\n        else:\n            panic(\"none\")\n    o\n",
+        ),
+        (
+            "diverging guard with elif",
+            "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if o.is_none():\n        return d\n    elif k:\n        val x = 1\n    o\n",
+        ),
+        ("elif presence guard", "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if k:\n        return d\n    elif o.?:\n        return o\n    d\n"),
+        (
+            "elif after absence test",
+            "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if o.is_none():\n        return d\n    elif k:\n        return o\n    d\n",
+        ),
+        (
+            "else after absence test and elif",
+            "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if o.is_none():\n        d\n    elif k:\n        d\n    else:\n        o\n",
+        ),
+        ("while guard", "fn g<T>(o: T?, d: T) -> T:\n    while o.?:\n        return o\n    d\n"),
+    ];
+    for (label, src) in cases {
+        parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
+    }
+}
+
+#[test]
+fn generic_option_guard_ends_at_reassignment() {
+    // `o` is a `var` of type `T?`; each case reassigns it after (or, in a
+    // loop, around) the guard, so the returned `o` is unguarded again.
+    // A `var` of a generic `T?` is itself rejected by W1003 after lowering;
+    // E1003 fires during lowering first. Control: the same guarded `var`
+    // without a reassignment passes E1003 and reaches only W1003.
+    let control = lower_err("fn g<T>(p: T?, d: T) -> T:\n    var o = p\n    if o.?:\n        return o\n    d\n");
+    assert!(
+        control.contains("W1003") && !control.contains("returns an optional"),
+        "guarded var control: expected only W1003, got: {control}"
+    );
+    let cases = [
+        (
+            "reassigned in guarded block",
+            "fn g<T>(p: T?, q: T?, d: T) -> T:\n    var o = p\n    if o.?:\n        o = q\n        return o\n    d\n",
+        ),
+        (
+            "reassigned after diverging guard",
+            "fn g<T>(p: T?, q: T?, d: T) -> T:\n    var o = p\n    if o.is_none():\n        return d\n    o = q\n    o\n",
+        ),
+        (
+            "reassigned in elif of diverging guard",
+            "fn g<T>(p: T?, q: T?, d: T, k: bool) -> T:\n    var o = p\n    if o.is_none():\n        return d\n    elif k:\n        o = q\n    o\n",
+        ),
+        (
+            "reassigned later in loop",
+            "fn g<T>(p: T?, q: T?, d: T, k: bool) -> T:\n    var o = p\n    if o.is_none():\n        return d\n    while k:\n        if k:\n            return o\n        o = q\n    d\n",
+        ),
+        ("not diverging: else falls through", "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if o.is_none():\n        if k:\n            return d\n    o\n"),
+        ("elif presence guard is not else", "fn g<T>(o: T?, d: T, k: bool) -> T:\n    if k:\n        d\n    elif o.?:\n        d\n    else:\n        o\n"),
+    ];
+    for (label, src) in cases {
+        let msg = lower_err(src);
+        assert!(
+            msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG) && msg.contains("returns an optional"),
+            "{label}: expected E1003 generic optional return, got: {msg}"
+        );
+    }
+}
