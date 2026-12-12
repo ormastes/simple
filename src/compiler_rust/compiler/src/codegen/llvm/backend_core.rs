@@ -65,6 +65,8 @@ pub struct LlvmBackend {
     /// from imported function symbols when a GlobalLoad references a symbol
     /// that was not present in the importing module's `mir.globals`.
     pub(super) data_exports: std::sync::Arc<std::collections::HashSet<String>>,
+    /// Native Simple definitions whose unqualified names also denote C runtime symbols.
+    pub(super) runtime_shadow_exports: std::sync::Arc<std::collections::HashSet<String>>,
     /// Per-module use map from `use` statements
     pub(super) use_map: std::collections::HashMap<String, String>,
     /// Return types for functions declared in the current MIR module.
@@ -370,6 +372,7 @@ impl LlvmBackend {
                 import_map: std::sync::Arc::new(std::collections::HashMap::new()),
                 fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
                 data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+                runtime_shadow_exports: Default::default(),
                 use_map: std::collections::HashMap::new(),
                 function_return_types: RefCell::new(std::collections::HashMap::new()),
                 system_abi_rets: RefCell::new(std::collections::HashMap::new()),
@@ -392,6 +395,10 @@ impl LlvmBackend {
     /// Set the project-wide data export set for cross-module global references.
     pub fn set_data_exports(&mut self, exports: std::sync::Arc<std::collections::HashSet<String>>) {
         self.data_exports = exports;
+    }
+
+    pub fn set_runtime_shadow_exports(&mut self, exports: std::sync::Arc<std::collections::HashSet<String>>) {
+        self.runtime_shadow_exports = exports;
     }
 
     /// Set the per-module use map from `use` statements

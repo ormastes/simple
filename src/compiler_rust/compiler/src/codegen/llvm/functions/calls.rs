@@ -1970,7 +1970,14 @@ impl LlvmBackend {
         module: &Module<'static>,
     ) -> Result<(), CompileError> {
         let func_name_raw = target.name();
-        let sffi_name = map_sffi_name(func_name_raw);
+        // Native import resolution has already selected the Simple provider
+        // when its C namesake also exists. Keep that module-qualified symbol
+        // through intrinsic dispatch, declaration lookup, and ABI selection.
+        let sffi_name = if self.runtime_shadow_exports.contains(func_name_raw) {
+            func_name_raw
+        } else {
+            map_sffi_name(func_name_raw)
+        };
         let i64_type = self.runtime_int_type();
         let resolved_name = self
             .use_map

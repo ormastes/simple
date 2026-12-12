@@ -313,15 +313,22 @@ fn main():
 
 #[test]
 fn native_build_separates_runtime_target_from_imported_simple_namesake() {
-    assert_native_target_shadow("native_target_shadow", "use defs.{actual_pid, rt_getpid}");
+    assert_native_target_shadow("native_target_shadow", "use defs.{actual_pid, rt_getpid}", "cranelift");
 }
 
 #[test]
 fn native_build_separates_runtime_target_from_glob_imported_simple_namesake() {
-    assert_native_target_shadow("native_glob_target_shadow", "use defs.*");
+    assert_native_target_shadow("native_glob_target_shadow", "use defs.*", "cranelift");
 }
 
-fn assert_native_target_shadow(tag: &str, imports: &str) {
+#[cfg(feature = "llvm")]
+#[test]
+fn llvm_links_imported_simple_namesake_alongside_its_runtime_target() {
+    assert_native_target_shadow("llvm_target_shadow", "use defs.{actual_pid, rt_getpid}", "llvm");
+    assert_native_target_shadow("llvm_glob_target_shadow", "use defs.*", "llvm");
+}
+
+fn assert_native_target_shadow(tag: &str, imports: &str, backend: &str) {
     let defs = r#"@extern("runtime", "rt_getpid")
 pub fn actual_pid() -> i64:
     -1
@@ -339,7 +346,7 @@ fn main():
 "#;
     let source = format!("{imports}\n{source}");
     let main = write_files(tag, &[("defs.spl", defs), ("main.spl", &source)]);
-    let (pid, stdout) = run_native_fixture(&main);
+    let (pid, stdout) = run_native_fixture_with_backend(&main, backend);
     assert!(stdout.contains(&format!("a={pid}; same=true; local=-2")), "{stdout}");
 }
 
@@ -354,12 +361,16 @@ fn native_bodyless_runtime_twin_preserves_existing_c_binding() {
 }
 
 fn run_native_fixture(main: &Path) -> (u32, String) {
+    run_native_fixture_with_backend(main, "cranelift")
+}
+
+fn run_native_fixture_with_backend(main: &Path, backend: &str) -> (u32, String) {
     let dir = main.parent().expect("source root");
     let binary = dir.join("main");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).expect("repo root");
     let build = Command::new(seed()).current_dir(repo)
         .env("SIMPLE_NATIVE_BUILD_RUST", "1")
-        .args(["native-build", "--runtime-bundle", "core-c-bootstrap", "--threads", "1", "--source"])
+        .args(["native-build", "--backend", backend, "--runtime-bundle", "core-c-bootstrap", "--threads", "1", "--source"])
         .arg(dir).arg("--cache-dir").arg(dir.join("cache")).args(["--entry-closure", "--entry"]).arg(&main).arg("--output").arg(&binary)
         .output().expect("build executable");
     assert!(build.status.success(), "{}", text(&build.stderr));
