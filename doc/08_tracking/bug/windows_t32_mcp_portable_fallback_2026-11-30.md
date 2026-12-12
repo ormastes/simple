@@ -1,7 +1,7 @@
 # Windows T32 LSP MCP direct fallback uses POSIX-only owners
 
 Bug ID: `t32_lsp_mcp_windows_portable_fallback_2026_11_30`.
-Status: source repair authored; all new Simple/native verification UNRUN.
+Status: FIXED 2026-12-12. Fix 0652de7437c; both SSpecs re-run on windows-x86_64 (t32_json_string_fields_spec 7/7, t32_portable_tool_fallback_spec 6/6). Native end-to-end T32 acceptance remains separate.
 Exclusive canonical claim: `root-coff-writer/t32-portable-20261130`.
 
 The published `d8ae478e40288dcb92442c7f6646fa92d7dd8535` source first sends
