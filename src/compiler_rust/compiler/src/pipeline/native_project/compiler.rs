@@ -1105,6 +1105,7 @@ pub(crate) fn compile_file_to_object(
             llvm.set_fn_arities(imports.fn_arities.clone());
             llvm.set_data_exports(imports.data_exports.clone());
             llvm.set_vtable_trait_redirects(imports.vtable_trait_redirects.clone());
+            llvm.set_runtime_shadow_exports(imports.runtime_shadow_exports.clone());
             llvm.set_use_map(use_map);
             if !no_mangle {
                 llvm.set_module_prefix(module_prefix.clone());
