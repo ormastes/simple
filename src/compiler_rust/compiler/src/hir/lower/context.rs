@@ -116,6 +116,7 @@ pub(super) struct FunctionContext {
     pub fn_local_early_returns: HashMap<usize, Vec<TypeId>>,
     /// Immutable locals whose initializer is the named function itself or
     /// another immutable alias. A mutable local can change its callable.
+    pub unproven_value_locals: std::collections::HashSet<usize>,
     pub stable_named_fn_locals: std::collections::HashSet<usize>,
     /// Parameter names of each known lambda local for named argument binding.
     pub fn_local_param_names: HashMap<usize, Vec<String>>,
@@ -168,6 +169,7 @@ impl FunctionContext {
             fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
             fn_local_early_returns: HashMap::new(),
+            unproven_value_locals: std::collections::HashSet::new(),
             stable_named_fn_locals: std::collections::HashSet::new(),
             fn_local_param_names: HashMap::new(),
             fn_local_array_proofs: HashMap::new(),
@@ -204,6 +206,7 @@ impl FunctionContext {
             fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
             fn_local_early_returns: HashMap::new(),
+            unproven_value_locals: std::collections::HashSet::new(),
             stable_named_fn_locals: std::collections::HashSet::new(),
             fn_local_param_names: HashMap::new(),
             fn_local_array_proofs: HashMap::new(),
@@ -279,6 +282,7 @@ impl FunctionContext {
         is_ghost: bool,
     ) -> usize {
         let index = self.locals.len();
+        self.unproven_value_locals.remove(&self.locals.len());
         self.stable_named_fn_locals.remove(&self.locals.len());
         self.locals.push(LocalVar {
             name: name.clone(),

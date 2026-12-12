@@ -420,6 +420,9 @@ pub struct Lowerer {
     /// Fresh array literal type IDs whose first element does not establish
     /// the type of every member. Aliases carry the same type ID.
     pub(super) unproven_array_literals: HashSet<TypeId>,
+    /// Each lambda gets a fresh function TypeId. Record unreliable scalar
+    /// results here, never against the shared primitive TypeIds.
+    pub(super) unproven_lambda_results: HashSet<TypeId>,
     /// Every return path of each named function with an inferred result.
     /// A missing value or unresolved path prevents a concrete result proof.
     pub(super) unannotated_fn_results: HashMap<String, Option<Vec<(TypeId, Option<LiteralRange>)>>>,
@@ -683,6 +686,7 @@ impl Lowerer {
             global_fn_value_type_memo: HashMap::new(),
             unannotated_fn_value_owner: HashMap::new(),
             unproven_array_literals: HashSet::new(),
+            unproven_lambda_results: HashSet::new(),
             unannotated_fn_results: HashMap::new(),
             pending_fn_result_checks: Vec::new(),
             generic_identity_param: HashMap::new(),
@@ -815,6 +819,7 @@ impl Lowerer {
             global_fn_value_type_memo: HashMap::new(),
             unannotated_fn_value_owner: HashMap::new(),
             unproven_array_literals: HashSet::new(),
+            unproven_lambda_results: HashSet::new(),
             unannotated_fn_results: HashMap::new(),
             pending_fn_result_checks: Vec::new(),
             generic_identity_param: HashMap::new(),
@@ -970,6 +975,7 @@ impl Lowerer {
             global_fn_value_type_memo: HashMap::new(),
             unannotated_fn_value_owner: HashMap::new(),
             unproven_array_literals: HashSet::new(),
+            unproven_lambda_results: HashSet::new(),
             unannotated_fn_results: HashMap::new(),
             pending_fn_result_checks: Vec::new(),
             generic_identity_param: HashMap::new(),

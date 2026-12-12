@@ -498,3 +498,25 @@ fn mutable_function_alias_cannot_reuse_the_initial_result_proof() {
     let stable = format!("{prelude}\nfn main() -> i64:\n    val f = a\n    val copy = f\n    val r = apply(copy)\n    0\n");
     parse_and_lower(&stable).expect("immutable named alias remains callable");
 }
+
+#[test]
+fn bound_array_arguments_require_the_declared_element_type_and_length() {
+    let prefix = "fn use_callback(g: fn([f64]) -> i64) -> i64:\n    g([1.0])\nfn main() -> i64:\n    val h = \\a: 1\n    val first = use_callback(h)\n";
+    let src = format!("{prefix}    val r = h([1.0, \"bad\"])\n    0\n");
+    assert!(lower_err(&src).contains("E1003"));
+    parse_and_lower(&format!("{prefix}    val r = h([1.0, 2.0])\n    0\n")).expect("homogeneous argument");
+    let short = "fn use_callback(g: fn([f64; 2]) -> i64) -> i64:\n    g([1.0, 2.0])\nfn source(a: [f64]) -> i64:\n    val h = \\x: 1\n    val first = use_callback(h)\n    h(a)\n";
+    assert!(lower_err(short).contains("E1003"));
+}
+
+#[test]
+fn array_projections_cannot_prove_a_callable_result_type() {
+    for body in ["[x, \"bad\"][1]", "val a = [x, \"bad\"]\n    val b = a[1]\n    b", "val a = [x, \"bad\"]\n    val repeated = [a; 2]\n    repeated[0][1]"] {
+        let src = format!("fn mk(x: f64):\n    {body}\nfn main() -> i64:\n    val g: fn(f64) -> f64 = mk\n    0\n");
+        assert!(lower_err(&src).contains("E1003"), "{body}");
+    }
+    let scalar = "fn main() -> i64:\n    val id: fn(f64) -> f64 = \\x: [x, \"bad\"][1]\n    0\n";
+    assert!(lower_err(scalar).contains("E1003"));
+    let array = "fn main() -> i64:\n    val id: fn(f64) -> [f64] = \\x: [1.0, [x, \"bad\"][1]]\n    0\n";
+    assert!(lower_err(array).contains("E1003"));
+}

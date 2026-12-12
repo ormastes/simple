@@ -50,7 +50,7 @@ impl Lowerer {
             self.expected_target_type = None;
 
             let tuple_ty = self.module.types.register(HirType::Tuple(types));
-            if hir_exprs.iter().any(|item| self.unproven_array_literals.contains(&item.ty)) {
+            if hir_exprs.iter().any(|item| self.value_has_unproven_array(item, ctx)) {
                 self.unproven_array_literals.insert(tuple_ty);
             }
 
@@ -82,7 +82,7 @@ impl Lowerer {
         }
 
         let tuple_ty = self.module.types.register(HirType::LabeledTuple(hir_fields));
-        if hir_exprs.iter().any(|item| self.unproven_array_literals.contains(&item.ty)) {
+        if hir_exprs.iter().any(|item| self.value_has_unproven_array(item, ctx)) {
             self.unproven_array_literals.insert(tuple_ty);
         }
 
@@ -143,7 +143,7 @@ impl Lowerer {
                 self.fn_position_is_open(item.ty)
                     || item.ty == TypeId::NIL
                     || item.ty == TypeId::VOID
-                    || self.unproven_array_literals.contains(&item.ty)
+                    || self.value_has_unproven_array(item, ctx)
                     || (item.ty != elem_ty && !self.literal_result_fits(elem_ty, item.ty))
             }) {
                 self.unproven_array_literals.insert(arr_ty);
@@ -194,6 +194,9 @@ impl Lowerer {
             };
 
             let arr_ty = self.module.types.register(HirType::Array { element: elem_ty, size });
+            if size != Some(0) && (self.value_has_unproven_array(&hir_value, ctx) || self.fn_position_is_open(elem_ty)) {
+                self.unproven_array_literals.insert(arr_ty);
+            }
 
             // A large repeat of a pure scalar stays a runtime fill instead of
             // being unrolled: `[_KERN_EMPTY; 72200]` (a module global in

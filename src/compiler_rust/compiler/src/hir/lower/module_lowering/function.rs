@@ -1923,7 +1923,7 @@ impl Lowerer {
             // only for a free, non-flatten-owned function, which is what
             // `declared_function_value_types` keys. A same-named method must
             // not replace a free function's result.
-            let result = Self::unannotated_body_result(&body);
+            let result = self.unannotated_body_result(&body, &ctx);
             let emitted = match owner_type {
                 Some(_) => func_name.clone(),
                 None => self.flatten_emitted_symbol(fn_flatten_owner.as_deref(), &f.name),

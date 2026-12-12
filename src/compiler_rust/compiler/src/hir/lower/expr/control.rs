@@ -1644,6 +1644,16 @@ impl Lowerer {
             params: param_info.iter().map(|(_, ty)| *ty).collect(),
             ret: body_ty,
         });
+        if !self.unproven_array_literals.is_empty() {
+            let is_unproven_projection = |e: &HirExpr| {
+                !self.unproven_array_literals.contains(&e.ty) && self.value_has_unproven_array(e, ctx)
+            };
+            let mut unproven = is_unproven_projection(&body_hir);
+            walk_return_expr(&body_hir, &mut |e| unproven |= e.is_some_and(is_unproven_projection));
+            if unproven {
+                self.unproven_lambda_results.insert(ty);
+            }
+        }
         Ok(HirExpr {
             kind: HirExprKind::Lambda {
                 params: param_info,

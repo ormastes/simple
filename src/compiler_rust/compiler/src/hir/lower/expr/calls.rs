@@ -193,14 +193,16 @@ impl Lowerer {
     /// Record return paths once while the body is available. Each fn-slot use
     /// can then check the result without searching or walking lowered functions.
     pub(in crate::hir::lower) fn unannotated_body_result(
+        &self,
         body: &[HirStmt],
+        ctx: &FunctionContext,
     ) -> Option<Vec<(TypeId, Option<LiteralRange>)>> {
         let mut paths = Vec::new();
         let mut complete = true;
         super::control::walk_return_stmts(body, &mut |value| {
-            complete &= value.is_some_and(|e| Self::expr_value_paths(e, &mut paths));
+            complete &= value.is_some_and(|e| self.expr_value_paths(e, ctx, &mut paths));
         });
-        (complete && Self::body_tail_value_paths(body, &mut paths) && !paths.is_empty()).then_some(paths)
+        (complete && self.body_tail_value_paths(body, ctx, &mut paths) && !paths.is_empty()).then_some(paths)
     }
 
     /// The value of a literal expression (`5`, `-1`, `2.5`, `5i64`), whatever
@@ -429,20 +431,20 @@ impl Lowerer {
     /// block's or `LetIn`'s tail. `false` when a path yields no value. A tail
     /// `return` was collected with the other returns; a tail that diverges
     /// (`match` exhausted panic) yields nothing to judge.
-    fn body_tail_value_paths(body: &[HirStmt], out: &mut Vec<(TypeId, Option<LiteralRange>)>) -> bool {
+    fn body_tail_value_paths(&self, body: &[HirStmt], ctx: &FunctionContext, out: &mut Vec<(TypeId, Option<LiteralRange>)>) -> bool {
         match body.last() {
             Some(HirStmt::Return(_)) => true,
-            Some(HirStmt::Expr(e)) => Self::expr_value_paths(e, out),
+            Some(HirStmt::Expr(e)) => self.expr_value_paths(e, ctx, out),
             Some(HirStmt::If {
                 then_block,
                 else_block: Some(else_block),
                 ..
-            }) => Self::body_tail_value_paths(then_block, out) && Self::body_tail_value_paths(else_block, out),
+            }) => self.body_tail_value_paths(then_block, ctx, out) && self.body_tail_value_paths(else_block, ctx, out),
             _ => false,
         }
     }
 
-    fn expr_value_paths(e: &HirExpr, out: &mut Vec<(TypeId, Option<LiteralRange>)>) -> bool {
+    fn expr_value_paths(&self, e: &HirExpr, ctx: &FunctionContext, out: &mut Vec<(TypeId, Option<LiteralRange>)>) -> bool {
         if e.is_match_exhausted_panic() {
             return true;
         }
@@ -451,11 +453,14 @@ impl Lowerer {
                 then_branch,
                 else_branch: Some(else_branch),
                 ..
-            } => Self::expr_value_paths(then_branch, out) && Self::expr_value_paths(else_branch, out),
+            } => self.expr_value_paths(then_branch, ctx, out) && self.expr_value_paths(else_branch, ctx, out),
             HirExprKind::If { else_branch: None, .. } => false,
-            HirExprKind::Block(stmts) => Self::body_tail_value_paths(stmts, out),
-            HirExprKind::LetIn { body, .. } => Self::expr_value_paths(body, out),
+            HirExprKind::Block(stmts) => self.body_tail_value_paths(stmts, ctx, out),
+            HirExprKind::LetIn { body, .. } => self.expr_value_paths(body, ctx, out),
             _ => {
+                if self.value_has_unproven_array(e, ctx) {
+                    return false;
+                }
                 out.push((e.ty, Self::literal_range(e)));
                 true
             }
@@ -599,6 +604,25 @@ impl Lowerer {
         }
     }
 
+    /// A projected scalar can share its primitive TypeId with good values.
+    /// Follow its producer or local rather than marking that shared TypeId.
+    pub(crate) fn value_has_unproven_array(&self, value: &HirExpr, ctx: &FunctionContext) -> bool {
+        if self.unproven_array_literals.contains(&value.ty) {
+            return true;
+        }
+        match &value.kind {
+            HirExprKind::Local(i) => ctx.unproven_value_locals.contains(i),
+            HirExprKind::Index { receiver, .. } | HirExprKind::FieldAccess { receiver, .. } =>
+                self.value_has_unproven_array(receiver, ctx),
+            HirExprKind::If { then_branch, else_branch, .. } =>
+                self.value_has_unproven_array(then_branch, ctx)
+                    || else_branch.as_ref().is_some_and(|tail| self.value_has_unproven_array(tail, ctx)),
+            HirExprKind::Block(stmts) => matches!(stmts.last(), Some(HirStmt::Expr(tail)) if self.value_has_unproven_array(tail, ctx)),
+            HirExprKind::LetIn { body, .. } => self.value_has_unproven_array(body, ctx),
+            _ => false,
+        }
+    }
+
     pub(crate) fn stable_named_function(value: &HirExpr, owner: &str, ctx: &FunctionContext) -> bool {
         match &value.kind {
             HirExprKind::Global(symbol) => symbol == owner,
@@ -622,6 +646,12 @@ impl Lowerer {
             return Ok(());
         };
         if *wanted != TypeId::VOID && !self.fn_position_is_open(*wanted) {
+            if self.unproven_lambda_results.contains(&actual) {
+                return Err(LowerError::Unsupported(format!(
+                    "{} type mismatch: the returned value is projected from an array with unproven element types",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                )));
+            }
             if let Some(owner) = self.unannotated_fn_value_owner.get(&actual) {
                 if !Self::stable_named_function(value, owner, ctx) {
                     return Err(LowerError::Unsupported(format!(
@@ -663,7 +693,7 @@ impl Lowerer {
     /// (nothing before it could rebind a parameter): per element, the
     /// lambda's own parameter, or a concrete type (not `any`, `nil`, `void`
     /// or a suffix guess). `None` when any element proves nothing.
-    pub(crate) fn lambda_array_proof(&self, e: &HirExpr) -> Option<Vec<crate::hir::lower::context::ArrayElemProof>> {
+    pub(crate) fn lambda_array_proof(&self, e: &HirExpr, ctx: &FunctionContext) -> Option<Vec<crate::hir::lower::context::ArrayElemProof>> {
         use crate::hir::lower::context::ArrayElemProof;
         let HirExprKind::Lambda { param_local_indices, body, .. } = &e.kind else {
             return None;
@@ -685,7 +715,7 @@ impl Lowerer {
                     }
                 }
                 let ty = item.ty;
-                let open = self.unproven_array_literals.contains(&ty)
+                let open = self.value_has_unproven_array(item, ctx)
                     || matches!(ty, TypeId::ANY | TypeId::NIL | TypeId::VOID)
                     || self.suffix_guessed_return_types.contains(&ty)
                     || matches!(self.module.types.get(ty), None | Some(HirType::Any | HirType::Nil));
@@ -702,7 +732,7 @@ impl Lowerer {
         ctx: &FunctionContext,
     ) -> Option<Vec<crate::hir::lower::context::ArrayElemProof>> {
         match &e.kind {
-            HirExprKind::Lambda { .. } => self.lambda_array_proof(e),
+            HirExprKind::Lambda { .. } => self.lambda_array_proof(e, ctx),
             HirExprKind::Local(i) => ctx
                 .fn_local_array_proofs
                 .get(&ctx.canonical_fn_local(*i))
@@ -910,6 +940,7 @@ impl Lowerer {
         args: &[ast::Argument],
         args_hir: &[HirExpr],
         callee_name: &str,
+        ctx: &FunctionContext,
     ) -> LowerResult<()> {
         let (Some(HirType::Function { params: own, .. }), Some(HirType::Function { params: bound, .. })) =
             (self.module.types.get(own_ty), self.module.types.get(bound_ty))
@@ -925,6 +956,14 @@ impl Lowerer {
             )));
         }
         for (i, ((arg, &own_p), &bound_p)) in args_hir.iter().zip(own.iter()).zip(bound.iter()).enumerate() {
+            if !self.fn_position_is_open(bound_p)
+                && (self.value_has_unproven_array(arg, ctx) || !self.array_lengths_fit(bound_p, arg.ty))
+            {
+                return Err(LowerError::Unsupported(format!(
+                    "{} type mismatch: argument {} of `{callee_name}` does not establish the bound parameter type `{}`",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG, i + 1, self.signature_type_name(bound_p),
+                )));
+            }
             if !self.fn_position_is_open(own_p) || self.fn_position_is_open(bound_p) {
                 continue;
             }
@@ -1409,7 +1448,10 @@ impl Lowerer {
             // A callee declared after this call is typed by its result here.
             let callee_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
             self.check_fn_value_call_args(callee_ty, args, &args_hir, callee_name, ctx)?;
-            if let Some((origin, own_ty, bound_ty)) = bound_closure_call.filter(|(_, own, bound)| own != bound) {
+            if let Some((origin, own_ty, bound_ty)) = bound_closure_call.filter(|(_, own, bound)| {
+                own != bound || args_hir.iter().any(|arg| self.value_has_unproven_array(arg, ctx)
+                    || matches!(self.module.types.get(arg.ty), Some(HirType::Array { .. })))
+            }) {
                 if args.iter().any(|arg| arg.name.is_some()) {
                     let names = ctx.fn_local_param_names.get(&origin).cloned().ok_or_else(|| {
                         LowerError::Unsupported(format!(
@@ -1419,7 +1461,7 @@ impl Lowerer {
                     })?;
                     args_hir = self.bind_named_call_args(callee_name, &names, &[], args, args_hir, ctx)?;
                 }
-                self.check_bound_closure_call_args(own_ty, bound_ty, args, &args_hir, callee_name)?;
+                self.check_bound_closure_call_args(own_ty, bound_ty, args, &args_hir, callee_name, ctx)?;
             }
         }
 

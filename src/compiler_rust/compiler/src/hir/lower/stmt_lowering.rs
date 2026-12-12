@@ -1370,6 +1370,9 @@ impl Lowerer {
                 };
                 ctx.bind_local_unit_facts(&name, unit_kind, type_name, lambda_sig);
                 let local_index = ctx.add_local(name, ty, let_stmt.mutability);
+                if value.as_ref().is_some_and(|v| self.value_has_unproven_array(v, ctx)) {
+                    ctx.unproven_value_locals.insert(local_index);
+                }
                 if !let_stmt.mutability.is_mutable() {
                     if let (Some(owner), Some(init)) = (self.unannotated_fn_value_owner.get(&ty), value.as_ref()) {
                         if Self::stable_named_function(init, owner, ctx) {
@@ -1416,7 +1419,7 @@ impl Lowerer {
                                 if let HirExprKind::Lambda { params, .. } = &v.kind {
                                     ctx.fn_local_param_names.insert(origin, params.iter().map(|(name, _)| name.clone()).collect());
                                 }
-                                if let Some(proof) = self.lambda_array_proof(v) {
+                                if let Some(proof) = self.lambda_array_proof(v, ctx) {
                                     ctx.fn_local_array_proofs.insert(local_index, proof);
                                 }
                             }
@@ -1629,6 +1632,11 @@ impl Lowerer {
                     self.reject_out_of_range_literal(target.ty, &value, "the assignment target")?;
                 }
                 self.reject_scalar_into_function_local(&target, &value, ctx)?;
+                if let HirExprKind::Local(index) = target.kind {
+                    if self.value_has_unproven_array(&value, ctx) {
+                        ctx.unproven_value_locals.insert(index);
+                    }
+                }
                 // Field/index fn-typed slots also reject closures with
                 // incompatible early returns; local targets are already checked
                 // above and record any reassigned closure's early returns.
