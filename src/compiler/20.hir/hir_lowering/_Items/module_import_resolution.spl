@@ -3,6 +3,7 @@ use compiler.hir.hir_lowering._Items.module_lowering.*
 use compiler.common.library_mode_policy_v1.{library_mode_generic_import_v1,
     library_mode_effective_family_v1, library_mode_import_key_v1}
 use compiler.hir.hir_lowering._Items.lowering_helpers.{imported_symbol_local_name}
+use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_dependency_is_builtin_type, hir_dependency_type_name, hir_dependency_is_qualified_path, hir_dependency_is_builtin_container, hir_compilation_declares_nominal}
 # HIR Lowering - Item Lowering
 #
 # This module handles lowering of top-level items (functions, classes, structs, enums, traits, impls) from AST to HIR.
@@ -546,6 +547,98 @@ impl HirLowering:
             return self._hir_sibling_surface_item_targets_placeholder_v1(facade_mod, export_local, 0)
         false
 
+    fn _hir_sibling_dependency_targets_placeholder_v1(owner: ModuleSurface, dependency: text, type_params: [ParserTypeParam]) -> bool:
+        """True when a signature dependency of a sibling callable is named by
+        an EXPLICIT import item of the owner whose route ends only in an empty
+        placeholder surface (a module outside this worker's closure). Glob
+        rows, type parameters, builtins, undeclared builtin containers and
+        owner declarations never count, so directory-sibling and glob-visible
+        types keep binding exactly as before."""
+        val name = hir_dependency_type_name(dependency)
+        if name == "" or hir_dependency_is_builtin_type(name) or hir_dependency_is_qualified_path(name):
+            return false
+        for type_param in type_params:
+            if type_param.name == name:
+                return false
+        if hir_dependency_is_builtin_container(name) and
+                not hir_compilation_declares_nominal(self.module_surfaces, name):
+            return false
+        if hir_module_declares_item(owner, name):
+            return false
+        var import_idx = 0
+        while import_idx < owner.imports.len() and import_idx + 1 < owner.import_item_offsets.len():
+            val item_start = owner.import_item_offsets[import_idx]
+            val item_end = owner.import_item_offsets[import_idx + 1]
+            var item_idx = item_start
+            while item_idx < item_end:
+                val item_name = owner.import_item_names[item_idx]
+                val local = if owner.import_item_has_alias[item_idx]:
+                    owner.import_item_aliases[item_idx]
+                else:
+                    item_name
+                if local == name and import_idx < owner.import_target_indices.len():
+                    val next_idx = owner.import_target_indices[import_idx]
+                    if next_idx >= 0 and next_idx < self.module_surfaces.surfaces.len() and
+                            next_idx != owner.physical_index:
+                        val next_surf = self.module_surfaces.surfaces[next_idx]
+                        if self._hir_surface_is_empty_placeholder_v1(next_surf):
+                            return true
+                        if hir_module_declares_item(next_surf, item_name):
+                            return false
+                        return self._hir_sibling_surface_item_targets_placeholder_v1(next_surf, item_name, 1)
+                item_idx = item_idx + 1
+            import_idx = import_idx + 1
+        false
+
+    fn _hir_sibling_type_targets_placeholder_v1(owner: ModuleSurface, type_: Type, type_params: [ParserTypeParam]) -> bool:
+        for dependency in parser_type_named_dependencies(type_):
+            if self._hir_sibling_dependency_targets_placeholder_v1(owner, dependency, type_params):
+                return true
+        for argument in parser_type_kind_named_args(type_.kind):
+            for dependency in parser_type_named_dependencies(argument):
+                if self._hir_sibling_dependency_targets_placeholder_v1(owner, dependency, type_params):
+                    return true
+        false
+
+    fn _hir_sibling_callable_targets_placeholder_v1(owner: ModuleSurface, callable_index: i64) -> bool:
+        """HIRSIBPH (2026-12-12): a package sibling's callable whose signature
+        names a type that the sibling explicitly imports from a module outside
+        this worker's closure (an empty placeholder surface) cannot be
+        materialized here: the dependency chase lands on the placeholder and
+        lowering dies with `unresolved type: X` blamed on the importer, which
+        never named X (src/lib/io_runtime.spl vs src/lib/sdn/__init__.spl
+        `parse_file(...) -> Result<SdnValue, text>`). Same stance as
+        `_hir_sibling_reexport_targets_placeholder_v1`: skip the implicit
+        sibling binding; an importer that really uses the callable reaches
+        it through an explicit `use`, which puts the owner in its closure.
+        Dependencies are enumerated with the same scalar projections as
+        `materialize_imported_callable_type_dependencies_inner`.
+        See doc/08_tracking/bug/hir_reexport_signature_type_unresolved_2026-12-12.md"""
+        if callable_index < 0 or callable_index >= owner.callable_values.len():
+            return false
+        val callable: ModuleSurfaceCallable = owner.callable_values[callable_index]
+        val type_params = callable.type_params
+        for raw_param in callable.params:
+            val param: ModuleSurfaceParam = raw_param
+            if param.type_name != "" and
+                    self._hir_sibling_dependency_targets_placeholder_v1(owner, param.type_name, type_params):
+                return true
+            if param.array_element_name != "" and
+                    self._hir_sibling_dependency_targets_placeholder_v1(owner, param.array_element_name, type_params):
+                return true
+            if self._hir_sibling_type_targets_placeholder_v1(owner, param.type_, type_params):
+                return true
+        if callable.has_return_type:
+            if callable.return_type_name != "" and
+                    self._hir_sibling_dependency_targets_placeholder_v1(owner, callable.return_type_name, type_params):
+                return true
+            if callable.return_array_element_name != "" and
+                    self._hir_sibling_dependency_targets_placeholder_v1(owner, callable.return_array_element_name, type_params):
+                return true
+            if self._hir_sibling_type_targets_placeholder_v1(owner, callable.return_type, type_params):
+                return true
+        false
+
     me register_package_sibling_symbols(imported_mod: ModuleSurface, imported_mod_name: text, import_span: Span):
         # Directory siblings share declarations and explicit exports, but a
         # sibling relationship is not a user-written glob import. In
@@ -667,7 +760,10 @@ impl HirLowering:
             # module was globbed last.
             val callable_is_private = idx < imported_mod.callable_values.len() and
                 not imported_mod.callable_values[idx].is_public
-            if not (callable_is_private and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
+            val callable_skip_placeholder = not include_private_named_imports and
+                self._hir_sibling_callable_targets_placeholder_v1(imported_mod, idx)
+            if not callable_skip_placeholder and
+                    not (callable_is_private and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
                 self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
             idx = idx + 1
 
