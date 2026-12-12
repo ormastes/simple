@@ -1,7 +1,7 @@
 # Stage 2 `run` of a spec file exits 0 with FAILED examples
 
 - **Severity:** P2 (fails open)
-- **Status:** open
+- **Status:** closed (2026-12-13, lane sub4-s2-rc0)
 - **Found:** 2026-12-13, lane sub4-1214-close, Fable review of the copy-out close
 
 ## Symptom
@@ -33,3 +33,60 @@ The root cause may be shared; merge if so.
 
 The spec harness must exit non-zero when any example fails, and print a
 `Results:` summary line, in the `run` lane as in `test`.
+
+## Root cause
+
+The example results were counted (`rt_bdd_record_result` -> the interpreter's
+`interp_bdd_failed_total`, `src/compiler/70.backend/backend/interpreter_run_abi.spl`)
+but nothing on the pure-Simple `run` lane read them. A spec file has no `main`,
+so `cli_report_interpret_result` (`src/app/io/_CliCommands/run_commands.spl`)
+returned the module status, 0. The seed has the missing consumer in its run lane
+(`bdd_failure_exit_code`, `src/compiler_rust/driver/src/cli/basic.rs`); the
+`test` lanes get it from their wrapper (`print_summary` + `get_exit_code`).
+
+## Fix
+
+`src/lib/nogc_sync_mut/spec.spl`: the outermost `describe` (decided before its
+block runs) ends with `_unharnessed_suite_verdict`, which prints the cumulative
+`Results: N total, P passed, F failed` line and, when F > 0, panics with
+`spec failure: F of N example(s) failed`. `panic`, not `exit(1)`: the
+interpreter leaves `rt_exit` unbound on purpose, so `exit` surfaced as an
+unbound-extern error (measured). It does nothing when a harness consumes the
+results: aggregate mode, a runner evidence path (`SIMPLE_TEST_RESULT_FILE` /
+`set_test_evidence_path_v1`), a `spec_catch_panic` child, or a native AOT spec
+executable (its synthesized main returns `get_exit_code()`).
+
+Limit: the verdict fires at the end of the top-level describe that saw the
+first failure, so later top-level describes in that file do not run. That
+fails closed; it is not a complete report. A run-lane consumer in
+`cli_report_interpret_result` (as the seed does) would remove the limit but
+needs a Stage 2 rebuild to verify; not done here.
+
+## Evidence (2026-12-13)
+
+Stage 2 = `stage2_d96a160`, seed = `bin/local/simple`, worktree at
+`origin/release/1.0.0` f808a33b5e5 + this change.
+
+| lane | input | before rc / summary | after rc / summary |
+|---|---|---|---|
+| Stage 2 `run` | failing copy (`k0=7`) | 0 / none | 1 / `Results: 2 total, 1 passed, 1 failed` + `panic: spec failure: 1 of 2 example(s) failed` |
+| Stage 2 `run` | passing copy | 0 / none | 0 / `Results: 2 total, 2 passed, 0 failed` |
+| Stage 2 `run`, `SIMPLE_TEST_RESULT_FILE` set | failing copy | - | 0 / none (evidence file `1` passed `1` failed: harness owns the verdict) |
+| seed `test` | passing copy | 0 | 0, output identical |
+| seed `test` | failing copy | 1 | 1, output identical |
+| seed `run` | failing copy | 1 | 1, output identical |
+| seed `test`, child = Stage 2 | `test/01_unit/lib/spec/run_lane/run_spec_failure_exit_status_spec.spl` | 1 (1 of 2 failed) | 0 (2/2) |
+| seed `test`, child = Stage 2 | `.../run_spec_failure_last_describe_spec.spl` | 1 (1 of 1 failed) | 0 (1/1) |
+| seed `test`, child = seed | both specs above | - | 0 |
+
+## Related bugs (not merged)
+
+`native_sspec_four_failures_exit_zero_2026-09-29` and
+`phase2_native_sspec_failure_exit_status_2026-10-10` are native-executable
+lanes. Their `N examples, M failures` line comes from the native BDD path
+(`src/runtime/runtime_native.c`, `src/compiler/50.mir/mir_lowering_types.spl`),
+not from `spec.spl`, and the native wrapper
+(`src/app/test_runner/common/native_framework_wrapper.spl`) already returns
+`get_exit_code()`. Different root cause; this change gates itself off under
+`process_runtime_is_aot_native_v1()`, so it neither fixes nor affects them.
+They stay open.
