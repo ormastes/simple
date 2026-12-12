@@ -57,9 +57,11 @@ typedef int64_t (*spl_sandbox_fn3)(int64_t, int64_t, int64_t);
 typedef int64_t (*spl_sandbox_fn4)(int64_t, int64_t, int64_t, int64_t);
 typedef int64_t (*spl_sandbox_fn5)(int64_t, int64_t, int64_t, int64_t, int64_t);
 typedef int64_t (*spl_sandbox_fn6)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+typedef int64_t (*spl_sandbox_fn7)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+typedef int64_t (*spl_sandbox_fn8)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 
 /* Returns the callee's result and stores 0 in *trap_out, or returns 0 and
- * stores the raised code (never 0) in *trap_out. argc must be 0..6. */
+ * stores the raised code (never 0) in *trap_out. argc must be 0..8. */
 __attribute__((noinline)) int64_t spl_jit_sandbox_enter(void *function, int64_t argc, const int64_t *argv,
                                                         int64_t *trap_out) {
     SplSandboxFrame frame;
@@ -82,6 +84,12 @@ __attribute__((noinline)) int64_t spl_jit_sandbox_enter(void *function, int64_t 
     case 4: result = ((spl_sandbox_fn4)function)(argv[0], argv[1], argv[2], argv[3]); break;
     case 5: result = ((spl_sandbox_fn5)function)(argv[0], argv[1], argv[2], argv[3], argv[4]); break;
     case 6: result = ((spl_sandbox_fn6)function)(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]); break;
+    case 7:
+        result = ((spl_sandbox_fn7)function)(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6]);
+        break;
+    case 8:
+        result = ((spl_sandbox_fn8)function)(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
+        break;
     default: spl_sandbox_top = frame.previous; *out = 6; return 0;
     }
     spl_sandbox_top = frame.previous;
