@@ -35,3 +35,17 @@ Run on real macOS x86-64 and Arm64 hosts and retain the exact source, compiler a
 - No new legacy `rt_*` declarations, providers, or fallback paths.
 
 Until these results exist, plan and evidence documents must describe this work as **implementation and native verification pending**, not as a completed platform qualification.
+
+## Evidence 2026-12-12: emit-object relocatable merge used ELF ld.lld on macOS
+
+- Repro (CI recipe, deployed `bin/release/aarch64-apple-darwin-macho/simple`, Dec 7):
+  `native-build --backend llvm --runtime-owner c --emit-object --threads 1 test/fixtures/runtime/macos_dyld_lifecycle.spl -o l.o`
+  failed with `emit-object relocatable link failed (ld.lld): ... aot-<hash>.o: unknown file type`.
+- Root cause: `native_relocatable_link_plan` (`src/compiler/80.driver/native_relocatable_link.spl`)
+  detected a target-less Darwin host only via `host_os == "darwin"`, but the caller passes
+  `std.nogc_async_mut.io.env_ops.host_os()`, which returns `"macos"`. The Apple `xcrun ld -r -arch`
+  route added in `813e5bb4f2b` was therefore unreachable for the default (empty) target.
+- Fix: accept `host_os` `macos` or `darwin`, and `apple-macos` triples; spec cases added in
+  `test/01_unit/compiler/driver/native_relocatable_link_spec.spl`.
+- Still pending: the deployed compiler embeds the old driver; native lifecycle execution
+  (init -> main -> fini, exit 42) needs a newly bootstrapped compiler. TODO stays open.
