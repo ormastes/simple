@@ -1,6 +1,6 @@
 # Site 17: Stage 2 fails to LINK — 6 undefined symbols on aarch64-apple-darwin
 
-- **Status:** OPEN (2026-09-13). Blocks the macOS Stage-2 lane before any
+- **Status:** VERIFICATION_PENDING (2026-12-12) — Stage 2 links on aarch64-apple-darwin (Apple M4) at pinned `ee8137482e8e`; see § Resolution. Originally OPEN (2026-09-13). Blocks the macOS Stage-2 lane before any
   post-build gate is reached.
 - **Lane:** `--stop-after-stage2 --full-bootstrap --mode=dynload --jobs=half`,
   virgin root, worktree `agent-a48e6e7adea865a52`, run 30, tip `6c801a7f309`
@@ -140,3 +140,18 @@ Interpreter tier only. A native link probe against the local seed
 link stage at all — it fails first with `error: semantic: unknown extern function:
 rt_env_vars`, i.e. the local seed predates the tip. The deciding check is the
 Stage-2 lane itself, which builds its own seed.
+
+## Resolution (2026-12-12)
+
+The deciding check named above — the Stage-2 lane itself — linked on Apple M4
+at pinned `ee8137482e8e` (ancestor of `release/1.0.0`). Its
+`stage2-native-build.log`: `[native-build] compiled=1836 reused=0 failed=0`,
+`Linked: .../stage2/aarch64-apple-darwin/simple (230858 KB)`, `Build complete:
+1836 compiled, 0 cached, 0 failed`, `44.4s link`. The log contains no
+`Undefined symbols` and none of the six symbols. The linked binary answers
+`--version` (`version_status=0`). The lane then failed in sanity with a
+frontend-smoke SIGSEGV (rc=139); that is a separate post-link defect tracked
+elsewhere, not this link site.
+
+Remaining before `closed`: CU-015 close evidence (a reproducer and a prevention
+`_spec.spl`); a bootstrap-lane link is not expressible as one today.
