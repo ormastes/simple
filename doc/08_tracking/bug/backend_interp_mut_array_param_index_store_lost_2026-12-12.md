@@ -281,3 +281,16 @@ specs ran through `run` under `MemoryMax=8G`:
 - Seed control (`bin/local/simple` 54d7f96f…, same tree): 50/50.
 
 Todo 1214 stays open until the copy-out spec runs on a Stage 2 binary.
+
+## Stage 2 verification attempt (2026-12-13, lane sub4-s2-segv)
+
+The fixed Stage 2 (`d96a160e0ff`, sha256 `23f794da428d19c2...`) no longer
+segfaults on `interpreter_mut_param_copyout_spec`; see
+`stage2_interp_copyout_spec_segv_over_8g_2026-12-13.md`. The spec still runs
+0/50 examples. The first example aborts the run on the interpreter's deliberate
+refusal `struct field assignment through self is not written back to the caller`
+(`interpreter_places.spl:582`): the compiler frontend the spec drives writes
+`self.field` in `me` methods on structs. The status stays verification-pending,
+and todo 1214 stays open until `me` receiver copy-back exists. The prepared 1214
+patch is in `~/.claude/handover/sub4-20261213/todo1214_prepared.patch` (seed: xray
+8/8, alias 2/2, item4 11/11).
