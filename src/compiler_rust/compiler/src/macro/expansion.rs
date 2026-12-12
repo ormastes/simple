@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use crate::error::{codes, CompileError, ErrorContext};
-use crate::interpreter::{evaluate_expr, exec_block, exec_macro_emit_block, exec_node, Control, Enums, ImplMethods};
+use crate::interpreter::{evaluate_expr, exec_macro_emit_block, exec_node, Control, Enums, ImplMethods};
 use crate::macro_contracts::{process_macro_contract, MacroContractResult};
 use crate::macro_validation::validate_macro_defined_before_use;
 use crate::value::{Env, Value};
@@ -116,7 +116,7 @@ fn expand_user_macro_inner(
         match stmt {
             MacroStmt::ConstEval(block) => {
                 let hygienic_block = apply_macro_hygiene_block(block, &mut hygiene_ctx, false);
-                match exec_block(&hygienic_block, &mut local_env, functions, classes, enums, impl_methods)? {
+                match exec_macro_emit_block(&hygienic_block, &mut local_env, functions, classes, enums, impl_methods)?.0 {
                     Control::Return(v) => return Ok(v),
                     Control::Break(..) | Control::Continue(_) => {}
                     Control::Next => {}

@@ -501,12 +501,13 @@ pub(crate) fn exec_block_fn_with_target(
     result
 }
 
-/// Execute a macro `emit` block in the macro's private expansion env WITHOUT
+/// Execute a macro `emit` (or `const_eval`) block in the macro's private expansion env WITHOUT
 /// block-scoping its declarations. An emit block's `val`/`var` bindings are the
 /// values an `intro ... enclosing.module.let NAME` contract publishes; they must
 /// still be in the expansion env when `extract_introduced_vars` reads them after
 /// the body. Running the emit through `exec_block_fn` removed them on block exit,
-/// so every introduced variable was registered as `nil`. Keeping them is
+/// so every introduced variable was registered as `nil`; likewise `const_eval`
+/// consts vanished before the later `emit` that reads them. Keeping them is
 /// harmless: the env is the macro's own `local_env`, discarded after expansion.
 pub(crate) fn exec_macro_emit_block(
     block: &Block,
