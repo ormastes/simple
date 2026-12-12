@@ -473,9 +473,8 @@ impl CoreLexer:
             return c1 == "?"
         if c0 == "|":
             return c1 == ">" or c1 == "|"
-        # Arithmetic, bitwise and comparison operators. None of these can
-        # legally BEGIN a statement once the two guards in
-        # leading_op_continues have already fired.
+        # Same-indent unary ambiguity is diagnosed at the operator after
+        # handle_indentation has advanced past comments and whitespace.
         if c0 == "+" or c0 == "-" or c0 == "*" or c0 == "/" or c0 == "%":
             return true
         if c0 == "<" or c0 == ">" or c0 == "&" or c0 == "^":
@@ -511,7 +510,38 @@ impl CoreLexer:
         val current_indent: i64 = self.indent_stack[stack_len - 1]
         if indent_level < current_indent:
             return false
+        # A negative pattern at the match-arm column starts the next arm.
+        # Both the newline and indentation lookahead must keep this boundary.
+        val arms = self.match_arm_columns.len()
+        if arms > 0 and indent_level == self.match_arm_columns[arms - 1] and self.char_at_pos(p) == "-":
+            return false
         self.line_starts_binary_op(p)
+
+    # Called only for an otherwise valid leading binary continuation.
+    me ambiguous_unary_line(indent_level: i64, p: i64) -> bool:
+        if indent_level != self.indent_stack[self.indent_stack.len() - 1]:
+            return false
+        if self.paren_depth > 0 and not self.is_forced_indentation_active():
+            return false
+        val op = self.char_at_pos(p)
+        if op != "-" and op != "+" and op != "*" and op != "&":
+            return false
+        val rhs = self.char_at_pos(p + 1)
+        # Keep compound operators such as ** and && intact.
+        if rhs == "" or rhs == "=" or rhs == "#" or rhs == "\n" or rhs == "\r" or is_space(rhs):
+            return false
+        if (op == "*" and rhs == "*") or (op == "&" and rhs == "&") or (op == "-" and rhs == ">"):
+            return false
+        # A cli short flag has a separate field name before the assignment.
+        if op == "-" and is_alpha(rhs) and is_space(self.char_at_pos(p + 2)):
+            var field = self.skip_indent_from(p + 2)
+            if is_alpha(self.char_at_pos(field)) or self.char_at_pos(field) == "_":
+                while is_ident_char(self.char_at_pos(field)):
+                    field = field + 1
+                val eq = self.skip_indent_from(field)
+                if self.char_at_pos(eq) == "=" and self.char_at_pos(eq + 1) != "=":
+                    return false
+        true
 
     # A line whose first non-blank char is `|` continues the previous logical
     # line (pattern alternative `case 1 | 2` NEWLINE `| 3:`, or a leading
@@ -1769,6 +1799,13 @@ impl CoreLexer:
         # way. self.pos is already at the first non-blank char of this line,
         # and indent_level is its measured indentation.
         if self.leading_op_continues(indent_level, self.pos):
+            if self.ambiguous_unary_line(indent_level, self.pos):
+                self.cur_start = self.pos
+                val op_line = self.line
+                val op_col = self.col
+                val op = self.advance()
+                self.make_token(191, "ambiguous leading " + op + ": use an explicit return for a new statement or put a space after the operator to continue", op_line, op_col)
+                return
             self.scan_token()
             return
 
