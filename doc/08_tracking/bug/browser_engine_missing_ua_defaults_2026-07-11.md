@@ -71,3 +71,12 @@ fixed in simple_web_html_layout_renderer_paint_layout.spl (emit
 not rasterized engine-wide (inline font-weight:bold is pixel-identical to
 normal in both lanes) — needs the font/text raster lane, separate row.
 
+
+## Triage 2026-12-12 (browser layout group, origin/main d8ca16bcbed)
+Code inspection: `tag_defaults` in `simple_web_html_layout_renderer_declarations.spl`
+now has explicit h4/h5/h6 (bold, 1em/0.83em/0.67em, Chrome margins), dl/dd,
+blockquote/figure, pre (monospace + white-space:pre), fieldset and address
+branches, so the reported root cause is addressed in source. Runtime
+verification is NOT done: `bin/simple test .../browser_renderer_ua_defaults_spec.spl`
+produced no verdict within a 600 s timeout on the macOS host (interpreter route).
+Status stays open (fix present, unverified) until that spec reports PASS.
