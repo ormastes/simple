@@ -1,0 +1,51 @@
+"""
+## Purpose and audience
+Purpose: Reproducer contract for doc/08_tracking/bug/stage2_link_undefined_cpu_probe_and_surface_symbols_2026-09-13.md.
+The Stage-2 native link failed with six undefined symbols in three classes:
+`rt_cpuid` / `rt_cpu_is_{x86_64,aarch64,riscv64}` (no Rust-runtime provider),
+`module_surfaces_promote_reason` (deleted by the stale-base rewrite db127a8e8c4
+while the facade and driver still referenced it), and an unmangled
+`_sffi_enum_discriminant` call from `method_calls_literals.spl`, which defined
+no such helper. This spec asserts each symbol is defined where the link needs it.
+Native acceptance (a Stage-2 link with no `Undefined symbols`) remains the real
+criterion; this is the source-level proxy and goes red if any class regresses.
+Audience: bootstrap and compiler engineers maintaining the Stage-2 link.
+"""
+# @cover src/compiler/20.hir/hir_lowering/module_surface_registry.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler_rust/runtime/src/value/sffi/env_process.rs
+
+use std.spec.*
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn read_source_text(path: text) -> text:
+    match rt_file_read_text(path):
+        case Some(content): content
+        case None: ""
+
+describe "Stage-2 link: the six formerly undefined symbols are defined":
+    it "defines module_surfaces_promote_reason and keeps the bool wrapper over it":
+        step("Verify the registry defines the reason function the facade re-exports")
+        val registry = read_source_text("src/compiler/20.hir/hir_lowering/module_surface_registry.spl")
+        val facade = read_source_text("src/compiler/20.hir/hir_lowering/module_surface.spl")
+        expect(registry).to_contain("pub fn module_surfaces_promote_reason(registry: ModuleSurfacesByName) -> text:")
+        expect(registry).to_contain("module_surfaces_promote_reason(registry) == \"\"")
+        expect(facade).to_contain("module_surfaces_promote_reason")
+
+    it "does not call _sffi_enum_discriminant from method_calls_literals without a local definition":
+        step("Verify method_calls_literals uses its own discriminant wrapper")
+        val src = read_source_text("src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl")
+        expect(src).to_contain("fn _sffi_method_hir_type_discriminant<T>(value: T) -> i64:")
+        val calls_glob_private = src.contains("_sffi_enum_discriminant(")
+        val defines_local = src.contains("fn _sffi_enum_discriminant")
+        expect(calls_glob_private and not defines_local).to_equal(false)
+
+    it "provides rt_cpuid and the three arch gates from the Rust runtime":
+        step("Verify the Rust runtime crate exports the CPU probe symbols")
+        val rt = read_source_text("src/compiler_rust/runtime/src/value/sffi/env_process.rs")
+        expect(rt).to_contain("pub extern \"C\" fn rt_cpuid(leaf: i32, subleaf: i32)")
+        expect(rt).to_contain("pub extern \"C\" fn rt_cpu_is_x86_64() -> i32")
+        expect(rt).to_contain("pub extern \"C\" fn rt_cpu_is_aarch64() -> i32")
+        expect(rt).to_contain("pub extern \"C\" fn rt_cpu_is_riscv64() -> i32")

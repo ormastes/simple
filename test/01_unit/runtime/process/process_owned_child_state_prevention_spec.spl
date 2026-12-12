@@ -1,0 +1,54 @@
+"""
+## Purpose and audience
+Purpose: Prevention spec for bug process_session_enumeration_errors_report_empty_2026_11_15.
+Generalizes "inspection failure must never read as a definite answer" to the
+adjacent owned-child observation API: rt_process_owned_child_state must report
+WNOWAIT state or a negative errno (ECHILD for nonchild/reaped), never fall back
+to numeric-PID liveness (kill(pid, 0)) like the legacy is_running API, and its
+Simple wrapper must forward the raw value without translation. Also pins the
+native injection selfcheck that replays the original EACCES/EIO failures.
+Audience: runtime/process and SFFI maintainers.
+"""
+# @cover src/runtime/runtime_process_tree.c
+# @cover src/lib/nogc_sync_mut/sffi/process.spl
+
+use std.spec.*
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn read_source_text(path: text) -> text:
+    match rt_file_read_text(path):
+        case Some(content): content
+        case None: ""
+
+fn owned_child_state_body() -> text:
+    val src = read_source_text("src/runtime/runtime_process_tree.c")
+    val head = src.split("int64_t rt_process_owned_child_state(int64_t pid) {")
+    if head.len() != 2:
+        return ""
+    head[1].split("int64_t rt_process_session_is_running")[0]
+
+describe "Owned-child observation never substitutes liveness for errors":
+    it "returns WNOWAIT state or negative errno, with no kill(pid, 0) fallback":
+        step("Verify rt_process_owned_child_state body")
+        val body = owned_child_state_body()
+        expect(body.len() > 0).to_equal(true)
+        expect(body).to_contain("ptree_waitid_probe((pid_t)pid, &info);")
+        expect(body).to_contain("if (rc < 0) return ptree_errno_result(errno);")
+        expect(body).to_contain("return -EIO;")
+        expect(body.contains("kill(")).to_equal(false)
+
+    it "exposes the raw value through the Simple SFFI wrapper without translation":
+        step("Verify process.spl forwards rt_process_owned_child_state")
+        val spl = read_source_text("src/lib/nogc_sync_mut/sffi/process.spl")
+        expect(spl).to_contain("extern fn rt_process_owned_child_state(pid: i64) -> i64")
+        expect(spl).to_contain("No error translation or numeric-PID liveness fallback is permitted here.")
+        expect(spl).to_contain("        rt_process_owned_child_state(pid)")
+
+    it "keeps the native injection selfcheck that replays EACCES and EIO":
+        step("Verify process_enumeration_failure_selfcheck.c still injects both failures")
+        val chk = read_source_text("src/runtime/test/process_enumeration_failure_selfcheck.c")
+        expect(chk).to_contain("sid_error = EACCES;")
+        expect(chk).to_contain("== -EACCES")
+        expect(chk).to_contain("read_error = EIO;")
+        expect(chk).to_contain("== -EIO")

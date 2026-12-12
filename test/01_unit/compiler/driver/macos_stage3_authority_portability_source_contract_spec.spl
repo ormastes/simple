@@ -1,0 +1,51 @@
+"""
+## Purpose and audience
+Purpose: Reproducer for bug bootstrap_macos_blocked_seed_compile_and_linux_only_stage3_authority_2026-09-06.
+Encodes the original macOS blockers: (1) the seed/C runtime read Linux-only
+`st_mtim` stat fields (Darwin spells them `st_mtimespec`), and (2) the Stage-3
+authority/manifest scripts assumed procfs and GNU `stat -c`/`nproc`. Asserts the
+fixed portable forms are present at this tip. Source-contract proxy only: a
+native macOS Stage-2/3 admission remains the real acceptance criterion.
+Audience: bootstrap and runtime portability engineers.
+"""
+# @cover src/runtime/runtime_cache_host_authority_v1.c
+# @cover src/compiler_rust/runtime/src/cache_host_authority_v1.rs
+# @cover scripts/check/lib/bootstrap-stage3/authority.shs
+# @cover scripts/check/lib/bootstrap-stage3/manifest-verify.shs
+# bug: doc/08_tracking/bug/bootstrap_macos_blocked_seed_compile_and_linux_only_stage3_authority_2026-09-06.md
+
+use std.spec.*
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn read_source_text(path: text) -> text:
+    match rt_file_read_text(path):
+        case Some(content): content
+        case None: ""
+
+describe "macOS Stage-3 authority portability reproducer":
+    it "C runtime selects st_mtimespec on Darwin via SPL_STAT_MTIM_NSEC":
+        val c = read_source_text("src/runtime/runtime_cache_host_authority_v1.c")
+        expect(c).to_contain("#define SPL_STAT_MTIM_NSEC(s) ((s).st_mtimespec.tv_nsec)")
+        expect(c).to_contain("#define SPL_STAT_MTIM_NSEC(s) ((s).st_mtim.tv_nsec)")
+        expect(c).to_contain("SPL_STAT_MTIM_NSEC(a)!=SPL_STAT_MTIM_NSEC(b)")
+
+    it "Rust seed compares portable nsec fields, not Darwin-only st_mtimespec":
+        val rs = read_source_text("src/compiler_rust/runtime/src/cache_host_authority_v1.rs")
+        expect(rs.len() > 0).to_equal(true)
+        expect(rs.contains("st_mtimespec")).to_equal(false)
+        expect(rs).to_contain("a.st_mtime_nsec == b.st_mtime_nsec && a.st_ctime_nsec == b.st_ctime_nsec")
+
+    it "authority.shs guards procfs and has BSD stat / sysctl fallbacks":
+        val a = read_source_text("scripts/check/lib/bootstrap-stage3/authority.shs")
+        expect(a).to_contain("if [ -r /proc/self/stat ]; then")
+        expect(a).to_contain("stat -f '%u:%Lp'")
+        expect(a).to_contain("stat -Lf '%d %i'")
+        expect(a).to_contain("getconf _NPROCESSORS_ONLN")
+        expect(a).to_contain("sysctl -n hw.ncpu")
+
+    it "manifest-verify.shs guards procfs and fails closed without a portable capsule":
+        val m = read_source_text("scripts/check/lib/bootstrap-stage3/manifest-verify.shs")
+        expect(m).to_contain("if [ -r /proc/self/stat ]; then")
+        expect(m).to_contain("bootstrap_stage3_fd_identity()")
+        expect(m).to_contain("portable-descriptor-capsule-not-supported")
