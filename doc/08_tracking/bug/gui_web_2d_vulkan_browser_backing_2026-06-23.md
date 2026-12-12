@@ -102,3 +102,24 @@ Completion requires `scripts/setup/setup-gui-web-2d-vulkan-env.shs
 
 Keep `scripts/check/check-gui-renderdoc-feature-coverage-status.shs` incomplete
 until those keys pass.
+
+## 2026-12-12 — macOS/MoltenVK re-probe: BLOCKED on this host class
+
+Ran `VK_ICD_FILENAMES=.../MoltenVK_icd.json sh scripts/setup/setup-gui-web-2d-vulkan-env.shs --browser-backing`
+on macOS arm64 (Apple M4, MoltenVK 1.4.1):
+
+```
+gui_web_2d_vulkan_browser_backing_mode=gpu-feature-status
+gui_web_2d_vulkan_electron_browser_backing_reason=electron-source-file-missing
+gui_web_2d_vulkan_chrome_browser_backing_reason=chrome-vulkan-hardware-missing
+gui_web_2d_vulkan_chrome_browser_backing_display_type=ANGLE_METAL
+gui_web_2d_vulkan_chrome_browser_backing_skia_backend_type=GraphiteDawnMetal
+gui_web_2d_vulkan_browser_backing_status=fail
+```
+
+MoltenVK does not help this gate: Chrome/Electron on macOS render through
+ANGLE-Metal / Dawn-Metal, not the Vulkan loader, so `hardwareSupportsVulkan=true`
+cannot be produced here. The gate stays fail (correctly — no fallback
+substitution). Still needs a Linux/Windows GPU host with ANGLE-Vulkan.
+Simple's own browser GPU-paint lane is covered by
+`browser_has_no_vulkan_render_lane_2026-08-15.md` (2026-12-12 section).

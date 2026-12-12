@@ -129,17 +129,38 @@ fn _browser_vulkan_present_pixels(page: [u32], width: i32, height: i32) -> Brows
                                   reason: "readback source was '{rb.source}', not device_readback")
     BrowserVulkanFrame(pixels: rb.pixels, backend: "vulkan", reason: "")
 
+# reason: GPU-paint twin of browser_render_html_vulkan; same width/height i32 API.
+@allow(primitive_api)
+pub fn browser_render_html_vulkan_gpu_paint(html: text, width: i32, height: i32) -> BrowserVulkanFrame:
+    """PAINT `html` on the GPU: the web layout's draw list is issued as
+    engine2d primitives on the Vulkan backend and the frame is read back from
+    the device. backend="vulkan" only for a full-size `device_readback`;
+    otherwise backend="software" with the concrete reason (pixels are the
+    CPU live-engine frame)."""
+    val rb = simple_web_render_html_to_readback_with_engine2d_backend(html, width, height, "vulkan")
+    if rb.source == "device_readback" and rb.pixels.len() == (width * height).to_i64():
+        return BrowserVulkanFrame(pixels: rb.pixels, backend: "vulkan", reason: "")
+    BrowserVulkanFrame(
+        pixels: render_html_to_pixel_array(html, width, height),
+        backend: "software",
+        reason: "vulkan gpu paint readback source was '{rb.source}', not device_readback")
+
 pub fn browser_render_html_vulkan(html: text, width: i32, height: i32) -> BrowserVulkanFrame:
-    """Render `html` on the live CPU engine, then present the frame through
-    the engine2d VulkanBackend and return the DEVICE readback.
+    """Render `html` through Vulkan and return the DEVICE readback.
+
+    First tries GPU paint (`browser_render_html_vulkan_gpu_paint`). If that
+    does not yield a device readback, paints on the live CPU engine and
+    presents the frame through the engine2d VulkanBackend.
 
     Fail-closed provenance: when Vulkan cannot initialize on the running
     binary (e.g. a seed built without the vulkan feature), or the readback is
     not a device readback, the CPU frame is returned with backend="software"
     and a non-empty reason — this function never labels software pixels as
     "vulkan"."""
-    val page = render_html_to_pixel_array(html, width, height)
-    _browser_vulkan_present_pixels(page, width, height)
+    val gpu = browser_render_html_vulkan_gpu_paint(html, width, height)
+    if gpu.backend == "vulkan":
+        return gpu
+    _browser_vulkan_present_pixels(gpu.pixels, width, height)
 
 fn _browser_directx_present_pixels(page: [u32], width: i32, height: i32) -> BrowserVulkanFrame:
     match Engine2D.create_requested_backend(width, height, "directx"):
