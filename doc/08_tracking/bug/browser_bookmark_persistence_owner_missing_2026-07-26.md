@@ -47,3 +47,19 @@ restart is still required before claiming runtime PASS.
 
 - **attempted**: `bin/simple test` (deployed `aarch64-apple-darwin-macho` full CLI) on `test/02_integration/os/hosted/browser_profile_store_spec.spl`: killed at the 400 s bound (exit 124), no example verdict.
 - **status unchanged**: implementation present on origin/main (`src/os/hosted/browser_profile_store.spl`); runtime evidence still blocked (spec does not complete in bounded time on this host).
+
+## Retriage 2026-12-12 (second pass, macOS aarch64, deployed full CLI)
+
+- **re-run**: `bin/simple test test/02_integration/os/hosted/browser_profile_store_spec.spl`
+  on a warm SCV inventory: runner verdict `timeout=1 reason=aggregate-lane-timeout
+  budget_ms=900682` (772 s user CPU, 16 min wall).
+- **why**: the spec drives `HostedWebContentRegistry` + `BrowserSession`, whose
+  import closure is the whole browser engine (~714 modules; interpreter HIR
+  lowering measured ~3 s/module on this host), so compile alone exceeds the
+  900 s per-file budget. Unlike the cookie parser (split off into the leaf
+  `browser_cookie_types.spl` in the same change), this spec needs the full
+  session/registry by design, so a leaf split does not apply.
+- **status**: still BLOCKED — needs either a cached/compiled HIR lane for the
+  browser engine (hir-cache reports `disabled reason=no-compiler-scope`) or a
+  host with faster lowering, plus the real target-process restart already
+  required above. Implementation unchanged.
