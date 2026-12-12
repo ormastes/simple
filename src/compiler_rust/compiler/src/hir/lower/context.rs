@@ -4,6 +4,14 @@ use simple_parser::ast::{Mutability, ReferenceCapability};
 
 use super::super::types::{LocalVar, TypeId};
 
+/// What proves the type of one element of a lambda's array-literal result:
+/// the lambda's own parameter at that position, or a concrete element type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayElemProof {
+    Param(usize),
+    Typed(TypeId),
+}
+
 /// Context for contract expression lowering
 #[derive(Debug, Clone, Default)]
 pub(super) struct ContractLoweringContext {
@@ -106,6 +114,17 @@ pub(super) struct FunctionContext {
     /// assignment, struct field, function return, `if`/`match` join) judges all
     /// recorded early returns against the slot's declared result type.
     pub fn_local_early_returns: HashMap<usize, Vec<TypeId>>,
+    /// Immutable locals whose initializer is the named function itself or
+    /// another immutable alias. A mutable local can change its callable.
+    pub unproven_value_locals: std::collections::HashSet<usize>,
+    pub stable_named_fn_locals: std::collections::HashSet<usize>,
+    /// Parameter names of each known lambda local for named argument binding.
+    pub fn_local_param_names: HashMap<usize, Vec<String>>,
+    /// Immutable locals bound directly to a lambda whose body is an array
+    /// literal: what proves each element's type (todo 1146,
+    /// `closure_open_array_result_fits`), keyed by local slot (aliases look
+    /// it up through `canonical_fn_local`).
+    pub fn_local_array_proofs: HashMap<usize, Vec<ArrayElemProof>>,
     /// Active lambda-body return expectation when lowering inside a lambda:
     /// - `None`: directly inside the enclosing function (`return` uses `return_type`).
     /// - `Some(None)`: inside a lambda with no contextual `fn(...) -> R` slot.
@@ -150,6 +169,10 @@ impl FunctionContext {
             fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
             fn_local_early_returns: HashMap::new(),
+            unproven_value_locals: std::collections::HashSet::new(),
+            stable_named_fn_locals: std::collections::HashSet::new(),
+            fn_local_param_names: HashMap::new(),
+            fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
@@ -183,6 +206,10 @@ impl FunctionContext {
             fn_local_origins: HashMap::new(),
             fn_locals_literal_tail_only: std::collections::HashSet::new(),
             fn_local_early_returns: HashMap::new(),
+            unproven_value_locals: std::collections::HashSet::new(),
+            stable_named_fn_locals: std::collections::HashSet::new(),
+            fn_local_param_names: HashMap::new(),
+            fn_local_array_proofs: HashMap::new(),
             lambda_return_expected: None,
             exists_check_locals: std::collections::HashSet::new(),
             inferred_lambda_sigs: HashMap::new(),
@@ -255,6 +282,8 @@ impl FunctionContext {
         is_ghost: bool,
     ) -> usize {
         let index = self.locals.len();
+        self.unproven_value_locals.remove(&self.locals.len());
+        self.stable_named_fn_locals.remove(&self.locals.len());
         self.locals.push(LocalVar {
             name: name.clone(),
             ty,

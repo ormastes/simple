@@ -1159,6 +1159,9 @@ impl Lowerer {
                 let has_explicit_type = let_stmt.ty.is_some() || pattern_type.is_some();
                 if !has_explicit_type {
                     if let (Some(sig), Some(v)) = (inferred_lambda_ty, value.as_mut()) {
+                        // Validate the lowered result before retagging it with
+                        // the signature inferred from later assignments.
+                        self.check_callable_slot_evidence(sig, v.ty, v, ctx)?;
                         if self.unify_fn_types(sig, v.ty).is_none() {
                             let name = Self::extract_pattern_name(&let_stmt.pattern).unwrap_or_default();
                             return Err(LowerError::Unsupported(format!(
@@ -1178,8 +1181,7 @@ impl Lowerer {
                     // Type annotation on the pattern (var x: T = v)
                     self.resolve_type(pt)?
                 } else if let Some(ref v) = value {
-                    // Infer from value
-                    v.ty
+                    self.global_fn_value_type(v).unwrap_or(v.ty)
                 } else if self.lenient_types {
                     TypeId::ANY
                 } else {
@@ -1371,6 +1373,22 @@ impl Lowerer {
                 };
                 ctx.bind_local_unit_facts(&name, unit_kind, type_name, lambda_sig);
                 let local_index = ctx.add_local(name, ty, let_stmt.mutability);
+                if value.as_ref().is_some_and(|v| self.value_has_unproven_array(v, ctx)) {
+                    ctx.unproven_value_locals.insert(local_index);
+                }
+                if !let_stmt.mutability.is_mutable() {
+                    if let (Some(owner), Some(init)) = (self.unannotated_fn_value_owner.get(&ty), value.as_ref()) {
+                        if Self::stable_named_function(init, owner, ctx) {
+                            ctx.stable_named_fn_locals.insert(local_index);
+                        }
+                    }
+                }
+                if has_explicit_type && matches!(self.module.types.get(ty), Some(HirType::Function { .. })) {
+                    if let Some(init) = value.as_ref() {
+                        let target = HirExpr { ty, kind: HirExprKind::Local(local_index) };
+                        self.reject_scalar_into_function_local(&target, init, ctx)?;
+                    }
+                }
                 if let_stmt.ty.is_none() && pattern_type.is_none() {
                     self.bind_uninferred_local(local_index, value.as_ref(), ctx);
                 }
@@ -1400,6 +1418,14 @@ impl Lowerer {
                                 _ => local_index,
                             };
                             ctx.fn_local_resolved_sigs.entry(origin).or_insert(sig);
+                            if origin == local_index {
+                                if let HirExprKind::Lambda { params, .. } = &v.kind {
+                                    ctx.fn_local_param_names.insert(origin, params.iter().map(|(name, _)| name.clone()).collect());
+                                }
+                                if let Some(proof) = self.lambda_array_proof(v, ctx) {
+                                    ctx.fn_local_array_proofs.insert(local_index, proof);
+                                }
+                            }
                             // Scanned only for the rare closure whose result
                             // holds an array literal.
                             if self.fn_result_holds_array_literal(sig) && self.closure_result_is_tail_only(v, ctx) {
@@ -1609,6 +1635,11 @@ impl Lowerer {
                     self.reject_out_of_range_literal(target.ty, &value, "the assignment target")?;
                 }
                 self.reject_scalar_into_function_local(&target, &value, ctx)?;
+                if let HirExprKind::Local(index) = target.kind {
+                    if self.value_has_unproven_array(&value, ctx) {
+                        ctx.unproven_value_locals.insert(index);
+                    }
+                }
                 // Field/index fn-typed slots also reject closures with
                 // incompatible early returns; local targets are already checked
                 // above and record any reassigned closure's early returns.
@@ -4795,11 +4826,20 @@ impl Lowerer {
         if self.known_fn_signature(target).is_none() {
             return Ok(());
         }
-        if self.known_fn_signature(value).is_some() {
+        // A named function is judged by its declared or lowered function
+        // type, as for a fn-typed argument (`global_fn_value_type`): one
+        // declared after the use is typed by its RESULT in `globals`, and
+        // one with no annotated result is judged by its body's result below.
+        let global_ty = match value.kind {
+            HirExprKind::Global(_) => self.global_fn_value_type(value),
+            _ => None,
+        };
+        if global_ty.is_some() || self.known_fn_signature(value).is_some() {
             let slot_ty = target.ty;
             let closure_sig = self.lambda_closure_signature(value, ctx);
-            let value_ty = closure_sig.unwrap_or(value.ty);
+            let value_ty = closure_sig.or(global_ty).unwrap_or(value.ty);
             let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
+            self.check_callable_slot_evidence(slot_ty, value_ty, value, ctx)?;
             self.reject_closure_early_return_mismatch(slot_ty, value, &format!("`{name}`"), ctx)?;
             if self.fn_types_equal(slot_ty, value_ty) {
                 return Ok(());
@@ -4812,6 +4852,35 @@ impl Lowerer {
             // known to be a lambda closure: it may sit in a concretely typed
             // slot, and is bound to that signature from here on.
             let fills_open = self.fn_type_fills_open_position(slot_ty, value_ty);
+            // todo 1145: a named function with no annotated result (`fn mk(x:
+            // f64): x * 2.0`, typed `fn(f64) -> any`) is judged by the result
+            // its body produces, as when it is passed to a fn-typed parameter
+            // (`check_fn_value_call_args`). Its parameters must unify with the
+            // local's; a local whose own result is open takes it no more than
+            // any other concrete function (see above).
+            if let Some(symbol) = self.unannotated_fn_value_owner.get(&value_ty).cloned() {
+                let slot_ret = match self.module.types.get(slot_ty) {
+                    Some(HirType::Function { ret, .. }) => *ret,
+                    _ => TypeId::ANY,
+                };
+                let params_fit = !fills_open
+                    && !self.fn_position_is_open(slot_ret)
+                    && match self.open_fn_results(slot_ty, value_ty) {
+                        Some((s, v)) => self.fn_types_equal(s, v) || self.unify_fn_types(s, v).is_some(),
+                        None => false,
+                    };
+                if params_fit {
+                    if slot_ret != TypeId::VOID {
+                        let prefix = format!(
+                            "{} type mismatch: `{name}` holds a function `{}` but is assigned the function",
+                            super::error::LOWERING_TYPE_ERROR_TAG,
+                            self.signature_type_name(slot_ty)
+                        );
+                        self.judge_unannotated_fn_result(symbol, slot_ret, prefix)?;
+                    }
+                    return Ok(());
+                }
+            }
             let unifies = self.unify_fn_types(slot_ty, value_ty).is_some();
             if unifies && !fills_open && closure_sig.is_some() {
                 if let HirExprKind::Local(source) = value.kind {
@@ -4831,9 +4900,16 @@ impl Lowerer {
                 }
                 return Ok(());
             }
-            if !fills_open && closure_sig.is_some() && self.closure_literal_result_fits(slot_ty, value_ty) {
+            if !fills_open
+                && closure_sig.is_some()
+                && (self.closure_literal_result_fits(slot_ty, value_ty)
+                    || self
+                        .array_elem_proof(value, ctx)
+                        .is_some_and(|proof| self.closure_open_array_result_fits(slot_ty, value_ty, &proof)))
+            {
                 if let HirExprKind::Local(source) = value.kind {
-                    ctx.fn_local_resolved_sigs.insert(source, slot_ty);
+                    let origin = ctx.canonical_fn_local(source);
+                    ctx.fn_local_resolved_sigs.insert(origin, slot_ty);
                 }
                 return Ok(());
             }
