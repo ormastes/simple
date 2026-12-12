@@ -887,3 +887,63 @@ fn a_compound_assignment_operand_is_not_range_checked_as_the_stored_value() {
     // a plain assignment of the same literal stays E1003
     assert_type_mismatch("fn main() -> i64:\n    var x: i8 = 100\n    x = 200\n    0\n");
 }
+
+#[test]
+fn narrow_integer_literal_destinations_1147() {
+    for source in [
+        "val X: i32 = 5000000000\nfn main() -> i32:\n    X\n",
+        "fn main() -> i32:\n    val x: u8? = 300\n    0\n",
+        "fn main() -> i32:\n    val a: [u8] = [300]\n    0\n",
+        "class C:\n    v: i64\n    fn take(a: u8, b: i64) -> i64:\n        b\nfn main() -> i64:\n    val c = C(v: 1)\n    c.take(b: 8, a: 256)\n",
+        "class C:\n    v: i64\n    static fn take(a: u8, b: i64) -> i64:\n        b\nfn main() -> i64:\n    C.take(b: 8, a: 256)\n",
+        "trait Sink:\n    fn put(a: u8, b: i64) -> i64\nfn write(s: Sink) -> i64:\n    s.put(b: 8, a: 256)\nfn main() -> i64:\n    0\n",
+        "const OVER: u8 = 256\nfn main() -> i32:\n    0\n",
+        "static UNDER: i8 = -129\nfn main() -> i32:\n    0\n",
+        "trait Output:\n    fn record_value(a: u8, b: i64) -> i64\nfn write(s: Output) -> i64:\n    s.record_value(b: 8, a: 256)\nfn main() -> i64:\n    0\n",
+    ] {
+        let err = lower(source).expect_err("out-of-range literal lowered");
+        assert!(err.contains("E1003") && err.contains("out of range for"), "{source}\n{err}");
+    }
+    lower("val X: u8 = 255\nfn main() -> i32:\n    val a: [i8] = [-128, 127]\n    0\n")
+        .expect("inclusive integer boundaries");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("accmod.spl"),
+        "pub class Acc:\n    v: i64\n    fn take(a: u8) -> i64:\n        self.v\n\nexport Acc\n").unwrap();
+    let src = "use accmod.{Acc}\nfn main() -> i64:\n    val a = Acc(v: 1)\n    a.take(256)\n";
+    let path = dir.path().join("main.spl");
+    fs::write(&path, src).unwrap();
+    let ast = simple_parser::Parser::new(src).parse().expect("import fixture parses");
+    let err = hir::lower_with_context(&ast, &path).expect_err("imported method truncates its argument").to_string();
+    assert!(err.contains("E1003") && err.contains("out of range for"), "{err}");
+}
+
+#[test]
+fn direct_interpreter_integer_literal_destinations_1147() {
+    for source in [
+        "val narrow: u8 = 300",
+        "const OVER: u8 = 256",
+        "static UNDER: i8 = -129",
+        "fn read_slot(a: u8) -> i64:\n    a\nmain = read_slot(300)",
+        "fn read_slot() -> i64:\n    val narrow: u8 = 300\n    narrow\nmain = read_slot()",
+    ] {
+        simple_compiler::interpreter::clear_module_cache();
+        simple_compiler::interpreter::clear_interpreter_state();
+        let ast = simple_parser::Parser::new(source).parse().expect("interpreter fixture parses");
+        let err = simple_compiler::interpreter::evaluate_module(&ast.items)
+            .expect_err("interpreter accepted an invalid literal").to_string();
+        assert!(err.contains("E1003") && err.contains("out of range for"), "{source}\n{err}");
+    }
+}
+
+#[test]
+fn array_method_literal_range_1147() {
+    for source in [
+        "class C:\n    x: i64\n    static fn take(a: [u8]) -> i64:\n        0\nfn main() -> i64:\n    C.take([300])\n",
+        "class C:\n    x: i64\n    fn take(a: [u8]) -> i64:\n        self.x\nfn main() -> i64:\n    val c = C(x: 0)\n    c.take([300])\n",
+        "trait Output:\n    fn write_values(a: [u8]) -> i64\nfn write(s: Output) -> i64:\n    s.write_values([300])\nfn main() -> i64:\n    0\n",
+    ] {
+        let err = lower(source).expect_err("method accepted an oversized array element");
+        assert!(err.contains("E1003") && err.contains("out of range for"), "{err}");
+    }
+}

@@ -281,7 +281,7 @@ fn exec_static_method_candidates(
         return Ok(None);
     };
 
-    crate::interpreter::interpreter_call::reject_bool_literal_args_for_slice(&method_def.params, args)
+    crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(&method_def.params, args)
         .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, method_def))?;
 
     let mut local_env: Env = Env::new();

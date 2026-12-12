@@ -329,7 +329,7 @@ impl Lowerer {
 
         let mut args_hir = self.lower_call_args(args, ctx)?;
         // `[u8]` into a word-array parameter of a declared-`static` method.
-        if args_hir.iter().any(|a| self.is_u8_array_value(a))
+        if args_hir.iter().any(|a| self.array_argument_needs_slot_check(a))
             && args
                 .iter()
                 .all(|a| !matches!(a.value, ast::Expr::Spread(_)))
@@ -370,6 +370,26 @@ impl Lowerer {
         } else if !args.iter().any(|arg| matches!(arg.value, ast::Expr::Spread(_))) {
             let owner = class_name.rsplit('.').next().unwrap_or(class_name).to_string();
             args_hir = self.bind_named_method_args(Some(&owner), method, args, args_hir, ctx)?.0;
+        }
+
+        // Named calls have just been rebound to declared slots when the
+        // owner has a name row. Avoid interpreting source order as slot order.
+        if !args.iter().any(|a| matches!(a.value, ast::Expr::Spread(_)))
+            && args_hir.iter().any(|a| Self::value_int_literals(a).is_some())
+        {
+            let owner = class_name.rsplit('.').next().unwrap_or(class_name);
+            let key = format!("{owner}.{method}");
+            if self.static_method_names.contains(&key)
+                && (args.iter().all(|a| a.name.is_none()) || self.method_param_names.get(&key).is_some_and(|row| !row.is_empty()))
+            {
+                if let Some(types) = self.method_param_type_names.get(&key) {
+                    for (i, (arg, name)) in args_hir.iter().zip(types).enumerate() {
+                        if let Some(ty) = name.as_deref().and_then(|n| self.module.types.lookup(n)) {
+                            self.reject_out_of_range_literal(ty, arg, &format!("argument {} of `{key}`", i + 1))?;
+                        }
+                    }
+                }
+            }
         }
 
         // Look up the return type from the module's functions

@@ -879,6 +879,9 @@ pub(crate) fn exec_node(
             Ok(Control::Next)
         }
         Node::Let(let_stmt) => {
+            if let Some(message) = crate::impl_duplicate_check::interpreted_let_literal_mismatch(let_stmt) {
+                return Err(CompileError::semantic(message));
+            }
             if let Some(value_expr) = &let_stmt.value {
                 // Validate unit type annotation if present
                 // Type can come from either let_stmt.ty OR from a typed pattern (x: Type)
@@ -929,10 +932,6 @@ pub(crate) fn exec_node(
                         _ => "<pattern>".to_string(),
                     }
                 };
-
-                if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
-                    return Err(CompileError::semantic(message));
-                }
                 // A function/type value can never be an enum value: twin of
                 // the HIR typed-`val` check (reject_callable_for_enum_slot).
                 // Bug: match_on_callable_scrutinee_silently_takes_first_arm_2026-11-14
@@ -1082,6 +1081,8 @@ pub(crate) fn exec_node(
             Ok(Control::Next)
         }
         Node::Const(const_stmt) => {
+            crate::impl_duplicate_check::check_declared_integer_literal(const_stmt.ty.as_ref(), &const_stmt.value)
+                .map_err(CompileError::semantic)?;
             // E1024 - Const Eval Failed
             let value =
                 evaluate_expr(&const_stmt.value, env, functions, classes, enums, impl_methods).map_err(|e| {
@@ -1104,6 +1105,8 @@ pub(crate) fn exec_node(
             Ok(Control::Next)
         }
         Node::Static(static_stmt) => {
+            crate::impl_duplicate_check::check_declared_integer_literal(static_stmt.ty.as_ref(), &static_stmt.value)
+                .map_err(CompileError::semantic)?;
             let value = evaluate_expr(&static_stmt.value, env, functions, classes, enums, impl_methods)?;
             let value = coerce_to_declared_type(value, static_stmt.ty.as_ref());
             env.insert(static_stmt.name.clone(), value);

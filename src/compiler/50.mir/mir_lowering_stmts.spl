@@ -2987,6 +2987,7 @@ impl MirLowering:
                                 case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                                     assign_keep_declared_any = Some(declared_type)
                                 case _: ()
+                            self.check_integer_literal_range(value_kind, declared_type, span)
                             assigned_value = self.coerce_native_trait_assignment_statement(value_local, value_kind, declared_type, span)
                             if hir_type_is_plain_scalar(declared_type):
                                 assigned_value = self.option_payload_for_int_sink(assigned_value, declared_type)
@@ -3353,6 +3354,8 @@ impl MirLowering:
                         val field_types: [HirType] = self.struct_field_hir_type[owner_name]
                         if field_index >= 0 and field_index < field_types.len():
                             val declared_field_type = field_types[field_index]
+                            if not op.?:
+                                self.check_integer_literal_range(value_kind, declared_field_type, target.span)
                             assigned_field_value = self.coerce_native_trait_assignment_statement(rhs_value, value_kind, declared_field_type, target.span)
                             match declared_field_type.kind:
                                 case HirTypeKind.Optional(_):
@@ -3572,6 +3575,72 @@ impl MirLowering:
             case MirTypeKind.F32 | MirTypeKind.F64: MirConstValue.Float(value.to_f64())
             case _: MirConstValue.Int(value)
 
+    fn has_narrow_integer_elements(declared: HirType) -> bool:
+        match declared.kind:
+            case HirTypeKind.Int(bits, _): bits > 0 and bits < 64
+            case HirTypeKind.Optional(payload): self.has_narrow_integer_elements(payload)
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): self.has_narrow_integer_elements(element)
+            case _: false
+
+    me check_integer_block_value(block: HirBlock, declared: HirType):
+        if block.has:
+            self.check_integer_literal_range(block.value.kind, declared, block.value.span)
+
+    me check_integer_literal_range(kind: HirExprKind, declared: HirType, span: Span):
+        if not self.has_narrow_integer_elements(declared):
+            return
+        match kind:
+            case HirExprKind.If(_, then_, else_):
+                self.check_integer_block_value(then_, declared)
+                if else_.?:
+                    self.check_integer_block_value(else_.unwrap(), declared)
+                return
+            case HirExprKind.IfChain(arms, else_):
+                for arm in arms:
+                    self.check_integer_block_value(arm.then_, declared)
+                if else_.?:
+                    self.check_integer_block_value(else_.unwrap(), declared)
+                return
+            case HirExprKind.MatchCase(_, arms):
+                for arm in arms:
+                    self.check_integer_block_value(arm.body, declared)
+                return
+            case HirExprKind.Block(block):
+                self.check_integer_block_value(block, declared)
+                return
+            case _: pass
+        match declared.kind:
+            case HirTypeKind.Optional(payload):
+                self.check_integer_literal_range(kind, payload, span)
+            case HirTypeKind.Array(element_type, _) | HirTypeKind.Slice(element_type):
+                match kind:
+                    case HirExprKind.ArrayLit(elements, _):
+                        for element in elements:
+                            self.check_integer_literal_range(element.kind, element_type, element.span)
+                    case HirExprKind.ArrayRepeat(element, _, _):
+                        self.check_integer_literal_range(element.kind, element_type, element.span)
+                    case _: ()
+            case HirTypeKind.Int(bits, signed):
+                # Full-width unsigned bit patterns can occupy a negative i64
+                # word in HIR. Match the seed's narrow-destination check.
+                if bits <= 0 or bits >= 64:
+                    return
+                if val literal = hir_unsuffixed_int_literal_kind_value(kind):
+                    var fits = false
+                    if signed:
+                        val limit = 1 << (bits - 1)
+                        fits = literal >= (0 - limit) and literal < limit
+                    else:
+                        fits = literal >= 0 and literal < (1 << bits)
+                    if not fits:
+                        val prefix = if signed: "i" else: "u"
+                        self.error_fatal("E1003: literal {literal} is out of range for {prefix}{bits}", Some(span))
+            case _: ()
+
+    me lower_literal_for_typed_slot(value: HirExpr, declared: HirType) -> LocalId?:
+        self.check_integer_literal_range(value.kind, declared, value.span)
+        self.lower_int_literal_for_float_slot(value, declared)
+
     me lower_int_literal_for_float_slot(value: HirExpr, declared: HirType) -> LocalId?:
         """An unsuffixed integer literal (or its negation) flowing into a
         DECLARED f32/f64 slot (call argument, annotated binding, return,
@@ -3783,7 +3852,7 @@ impl MirLowering:
         if source_value != None and declared != None:
             value = hir_float_collection_literal(source_value, declared)
         if value != None and declared != None:
-            if val float_literal = self.lower_int_literal_for_float_slot(value, declared):
+            if val float_literal = self.lower_literal_for_typed_slot(value, declared):
                 return float_literal
             if val packed_f64_literal = self.lower_packed_f64_array_lit_v1(value, declared):
                 return packed_f64_literal
