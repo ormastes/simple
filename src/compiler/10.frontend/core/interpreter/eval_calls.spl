@@ -16,7 +16,7 @@ use compiler.core.ast_stmt.{STMT_ASSIGN, STMT_EXPR, STMT_RETURN}
 use compiler.core.{stmt_get_expr, stmt_get_tag}
 use compiler.core.interpreter.env.{env_assign, env_define, env_has_frame, env_lookup, env_pop_frame, env_pop_scope, env_push_frame}
 use compiler.core.interpreter.env.{env_push_scope, env_set_local}
-use compiler.core.interpreter.eval_state.{EVAL_MAX_CALL_DEPTH, eval_call_depth, eval_current_decl_id, eval_defer_depth, eval_had_error, eval_post_call_trap_active, eval_return_value, eval_returning, eval_trace_enabled, eval_yield_stack, interp_charge_fuel_step, interp_set_depth_overflow}
+use compiler.core.interpreter.eval_state.{EVAL_MAX_CALL_DEPTH, eval_call_depth, eval_current_decl_id, eval_defer_depth, eval_had_error, eval_implicit_new_stack, eval_post_call_trap_active, eval_return_value, eval_returning, eval_trace_enabled, eval_yield_stack, interp_charge_fuel_step, interp_set_depth_overflow}
 use compiler.core.interpreter.eval.{eval_caller_file, eval_expr, eval_run_scope_defers, eval_set_error, eval_set_error_at, interp_coverage_enabled, type_check_value}
 use compiler.core.interpreter.ops.{ops_get_error, val_binary_op, val_unary_op}
 use compiler.core.interpreter.eval_units.{val_is_unit}
@@ -24,7 +24,7 @@ use compiler.core.interpreter.eval_builtins.{eval_builtin_call}
 use compiler.core.interpreter.eval_units.{eval_unit_checked_construct}
 use compiler.core.unit_constraint.{unit_constraint_find}
 use compiler.core.interpreter.eval_ops.{eval_enum_variant_call, eval_struct_constructor}
-use compiler.core.interpreter._EvalOps.call_method_eval.{ordered_argument_check_v1}
+use compiler.core.interpreter._EvalOps.call_method_eval.{eval_host_gpu_lane_call, ordered_argument_check_v1}
 use compiler.core.interpreter.eval_stmts.{eval_stmt}
 use compiler.core.interpreter.eval_tables.{enum_table_lookup_in, func_flat_lookup_for_caller, func_module_namespace_lookup, func_resolve_for_caller, func_resolve_module_member_for_caller}
 use compiler.core.interpreter.eval_tables.{FUNC_LOOKUP_AMBIGUOUS, func_ambiguous_call_message, func_owners_of}
@@ -264,7 +264,7 @@ pub fn eval_call_resolution_count() -> i64:
 
 # ===== Call Expression =====
 
-fn eval_call(eid: i64) -> i64:
+pub fn eval_call(eid: i64) -> i64:
     val e_node = expr_get(eid)
     val callee_eid = e_node.left
     val arg_eids = e_node.args
@@ -278,6 +278,9 @@ fn eval_call(eid: i64) -> i64:
     if callee_tag == EXPR_IDENT:
         val name = callee_node.s_val
         val caller_file = eval_caller_file()
+
+        if name == "host" or name == "gpu":
+            return eval_host_gpu_lane_call(name, arg_eids)
 
         # Fast inline-cache probe by AST callsite eid + caller + callee name
         if eid >= 0 and call_ic_eids.len() > 0:
@@ -301,7 +304,28 @@ fn eval_call(eid: i64) -> i64:
                 return uc_res
             val struct_decl = struct_resolve_for_caller(caller_file, name)
             if struct_decl >= 0:
-                val sc_res = eval_struct_constructor(struct_decl_name_for(struct_decl, name), struct_decl, arg_eids, arg_names)
+                # An import alias (`use m.{Thing as Legacy}`) constructs the
+                # owner's class under its declared (bare) name.
+                val struct_name = struct_decl_name_for(struct_decl, name)
+                # A direct zero-argument class call uses its declared static
+                # constructor. Calls made by that constructor with field
+                # arguments still fall through to ordinary field assembly.
+                if arg_eids.len() == 0:
+                    val new_decl = struct_member_decl(struct_decl, struct_name, "new")
+                    if new_decl >= 0:
+                        val new_node = decl_get(new_decl)
+                        var new_is_active = false
+                        for active_decl in eval_implicit_new_stack:
+                            if active_decl == new_decl:
+                                new_is_active = true
+                                break
+                        if new_node.param_names.len() == 0 and not new_is_active:
+                            eval_implicit_new_stack.push(new_decl)
+                            val new_res = eval_function_call(new_decl, arg_eids, arg_names)
+                            eval_implicit_new_stack.pop()
+                            if eval_post_call_trap_active(): return -1
+                            return new_res
+                val sc_res = eval_struct_constructor(struct_name, struct_decl, arg_eids, arg_names)
                 if eval_post_call_trap_active(): return -1
                 return sc_res
 
@@ -580,7 +604,7 @@ fn _own_import_score(decl_id: i64, arg_eids: [i64], has_named: bool) -> i64:
         i = i + 1
     score
 
-fn eval_function_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> i64:
+pub fn eval_function_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> i64:
     if eval_post_call_trap_active(): return -1
     if not interp_charge_fuel_step(): return -1
 
