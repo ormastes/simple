@@ -15,6 +15,10 @@
 #   8=windowevent 9=textinput
 
 use std.editor.common.gui_types.{GuiFrame, GuiEvent}
+use std.editor.view.dock_zone.{
+    DockPixelRect, DOCK_LEFT, DOCK_RIGHT, DOCK_BOTTOM, DOCK_EDITOR_CHROME_HEIGHT,
+    DOCK_TAB_HEIGHT, dock_pixel_zone_rect, dock_pixel_tab_rect, dock_pixel_extent
+}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_composition}
 use std.gc_async_mut.gpu.engine2d.color.{rgba, color_r, color_g, color_b, color_a}
@@ -26,6 +30,7 @@ use std.common.ui.draw_ir.{
     draw_ir_composition,
     draw_ir_embedding_config,
     draw_ir_rect,
+    draw_ir_rect_bounds,
     draw_ir_source_gui_ast,
     draw_ir_text,
     draw_ir_text_resolved_font,
@@ -189,7 +194,7 @@ fn gui_sdl_render_text_block(commands: [DrawIrCommand], lines: [text], component
         row = row + 1
     result
 
-fn gui_sdl_frame_draw_ir(frame: GuiFrame, w: i32, h: i32) -> DrawIrComposition:
+fn _sdl_legacy_frame_commands(frame: GuiFrame, w: i32, h: i32) -> [DrawIrCommand]:
     val bg   = rgba(30, 30, 30, 255)
     val side = rgba(36, 38, 46, 255)
     val bdr  = rgba(58, 64, 78, 255)
@@ -224,6 +229,81 @@ fn gui_sdl_frame_draw_ir(frame: GuiFrame, w: i32, h: i32) -> DrawIrComposition:
     commands = gui_sdl_render_text_block(commands, editor_lines, "editor-sdl:editor", tree_w + 8, tab_h + 4, line_h, fg)
     commands = gui_sdl_render_text_block(commands, status_lines, "editor-sdl:status", 6, stat_y + 3, line_h, fg)
 
+    commands
+
+fn _sdl_draw_rect(id: text, rect: DockPixelRect, color: u32) -> DrawIrCommand:
+    draw_ir_rect(id, rect.x.to_i32(), rect.y.to_i32(), rect.width.to_i32(), rect.height.to_i32(), color)
+
+fn _sdl_dock_text(commands: [DrawIrCommand], html: text, id: text, rect: DockPixelRect) -> [DrawIrCommand]:
+    if rect.width <= 8 or rect.height < 18:
+        return commands
+    var result = commands
+    val lines = _sdl_html_to_lines(html, (rect.width - 8) / 8, rect.height / 18)
+    val clip = draw_ir_rect_bounds(rect.x.to_i32(), rect.y.to_i32(), rect.width.to_i32(), rect.height.to_i32())
+    var row = 0
+    for line in lines:
+        if line != "":
+            var command = _sdl_text_command("{id}:{row}", (rect.x + 4).to_i32(), (rect.y + row * 18).to_i32(), line, rgba(220, 220, 220, 255), 16)
+            command.clip_rect = clip
+            result.push(command)
+        row = row + 1
+    result
+
+fn _sdl_spatial_frame_commands(frame: GuiFrame, width: i32, height: i32) -> [DrawIrCommand]:
+    val w = width as i64
+    val h = height as i64
+    val chrome = dock_pixel_extent(DOCK_EDITOR_CHROME_HEIGHT, h / 2)
+    val status_y = h - chrome
+    var bottom_size = 0
+    for section in frame.dock_sections:
+        if section.zone == DOCK_BOTTOM:
+            bottom_size = section.size
+
+    val bottom = dock_pixel_zone_rect(DOCK_BOTTOM, bottom_size, w, h, bottom_size)
+    var left = 0
+    var right = w
+    val top_rect = DockPixelRect(x: 0, y: 0, width: w, height: chrome)
+    val status_rect = DockPixelRect(x: 0, y: status_y, width: w, height: chrome)
+    var commands: [DrawIrCommand] = [
+        draw_ir_rect("editor-sdl:background", 0, 0, width, height, rgba(30, 30, 30, 255)),
+        _sdl_draw_rect("editor-sdl:tab-background", top_rect, rgba(50, 50, 80, 255)),
+        _sdl_draw_rect("editor-sdl:status-background", status_rect, rgba(40, 60, 40, 255))
+    ]
+    commands = _sdl_dock_text(commands, frame.tab_bar_html, "editor-sdl:tab", top_rect)
+    commands = _sdl_dock_text(commands, frame.status_html, "editor-sdl:status", status_rect)
+
+    for section in frame.dock_sections:
+        val bounds = dock_pixel_zone_rect(section.zone, section.size, w, h, bottom_size)
+        if bounds.width > 0 and bounds.height > 0:
+            if section.zone == DOCK_LEFT:
+                left = bounds.x + bounds.width
+            elif section.zone == DOCK_RIGHT:
+                right = bounds.x
+            val id = "editor-sdl:dock:{section.zone}"
+            commands.push(_sdl_draw_rect(id, bounds, rgba(36, 38, 46, 255)))
+            var i = 0
+            for tab in section.tabs:
+                val tab_rect = dock_pixel_tab_rect(bounds, i)
+                if tab_rect.width > 0 and tab_rect.height > 0:
+                    val tab_id = "{id}:tab:{tab.id}"
+                    val color = if tab.id == section.active then rgba(69, 78, 102, 255) else: rgba(50, 50, 80, 255)
+                    commands.push(_sdl_draw_rect(tab_id, tab_rect, color))
+                    val label = _sdl_fit_text(tab.label, (tab_rect.width - 8) / 8)
+                    if label != "":
+                        var text_command = _sdl_text_command("{tab_id}:label", (tab_rect.x + 4).to_i32(), (tab_rect.y + 4).to_i32(), label, rgba(220, 220, 220, 255), 16)
+                        text_command.clip_rect = draw_ir_rect_bounds(tab_rect.x.to_i32(), tab_rect.y.to_i32(), tab_rect.width.to_i32(), tab_rect.height.to_i32())
+                        commands.push(text_command)
+                i = i + 1
+            val tabs_h = dock_pixel_extent(DOCK_TAB_HEIGHT, bounds.height)
+            val body = DockPixelRect(x: bounds.x, y: bounds.y + tabs_h,
+                                    width: bounds.width, height: bounds.height - tabs_h)
+            commands = _sdl_dock_text(commands, section.body_html, "{id}:body:{section.active}", body)
+
+    val editor = DockPixelRect(x: left, y: chrome, width: right - left, height: bottom.y - chrome)
+    _sdl_dock_text(commands, frame.editor_html, "editor-sdl:editor", editor)
+
+fn gui_sdl_frame_draw_ir(frame: GuiFrame, w: i32, h: i32) -> DrawIrComposition:
+    val commands = if frame.spatial_dock then _sdl_spatial_frame_commands(frame, w, h) else: _sdl_legacy_frame_commands(frame, w, h)
     val embedding = draw_ir_embedding_config("editor-sdl", "", 0, 0, w, h, 0, 1000, true)
     val source = draw_ir_source_gui_ast("editor-sdl", "editor-sdl", "1")
     val batch = draw_ir_batch_with_source("editor-sdl:batch", DRAW_IR_BACKEND_CPU, embedding, commands, source)
