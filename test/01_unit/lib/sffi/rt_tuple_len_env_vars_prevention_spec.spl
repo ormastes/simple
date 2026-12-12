@@ -1,0 +1,85 @@
+"""
+# Prevention spec for BUG-RT-TUPLE-LEN-UNBACKED-SEED-20261102
+
+The reproducer (rt_tuple_len_env_vars_spec.spl) checks one probe pair. This
+spec guards the CLASS: the env snapshot built from runtime tuple externs
+(rt_tuple_len / rt_tuple_get) must be a faithful, lossless view of the process
+environment. A pair is never dropped, never malformed, empty values stay
+present, and snapshot membership tracks set / overwrite / remove.
+"""
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.system_env_core.{env_vars_nilable, env_get_nilable, env_remove}
+
+extern fn rt_env_set(key: text, value: text)
+
+fn _snapshot_value(key: text) -> text?:
+    for (k, v) in env_vars_nilable() ?? []:
+        if k == key:
+            return Some(v)
+    None
+
+fn _snapshot_count(key: text) -> i64:
+    var n: i64 = 0
+    for (k, v) in env_vars_nilable() ?? []:
+        if k == key:
+            n = n + 1
+    n
+
+describe "env snapshot built from runtime tuple externs is lossless":
+    it "keeps an explicitly empty value present rather than dropping the pair":
+        rt_env_set("SIMPLE_PREV_TUPLE_EMPTY", "")
+        val got = _snapshot_value("SIMPLE_PREV_TUPLE_EMPTY")
+        expect(got.is_some()).to_equal(true)
+        expect(got ?? "MISSING").to_equal("")
+        val _removed = env_remove("SIMPLE_PREV_TUPLE_EMPTY")
+
+    it "preserves values containing equals signs, spaces and dashes":
+        rt_env_set("SIMPLE_PREV_TUPLE_EQ", "a=b=c")
+        rt_env_set("SIMPLE_PREV_TUPLE_SP", "two words  here")
+        rt_env_set("SIMPLE_PREV_TUPLE_UC", "caf\u{e9}")
+        expect(_snapshot_value("SIMPLE_PREV_TUPLE_EQ") ?? "MISSING").to_equal("a=b=c")
+        expect(_snapshot_value("SIMPLE_PREV_TUPLE_SP") ?? "MISSING").to_equal("two words  here")
+        expect(_snapshot_value("SIMPLE_PREV_TUPLE_UC") ?? "MISSING").to_equal("caf\u{e9}")
+        val _a = env_remove("SIMPLE_PREV_TUPLE_EQ")
+        val _b = env_remove("SIMPLE_PREV_TUPLE_SP")
+        val _c = env_remove("SIMPLE_PREV_TUPLE_UC")
+
+    it "overwrite replaces the value and does not duplicate the key":
+        rt_env_set("SIMPLE_PREV_TUPLE_OW", "first")
+        rt_env_set("SIMPLE_PREV_TUPLE_OW", "second")
+        expect(_snapshot_value("SIMPLE_PREV_TUPLE_OW") ?? "MISSING").to_equal("second")
+        expect(_snapshot_count("SIMPLE_PREV_TUPLE_OW")).to_equal(1)
+        val _r = env_remove("SIMPLE_PREV_TUPLE_OW")
+
+    it "removed keys disappear from the snapshot":
+        rt_env_set("SIMPLE_PREV_TUPLE_RM", "gone-soon")
+        expect(_snapshot_value("SIMPLE_PREV_TUPLE_RM").is_some()).to_equal(true)
+        val _r = env_remove("SIMPLE_PREV_TUPLE_RM")
+        expect(_snapshot_value("SIMPLE_PREV_TUPLE_RM").is_none()).to_equal(true)
+        expect(env_get_nilable("SIMPLE_PREV_TUPLE_RM").is_none()).to_equal(true)
+
+    it "agrees with the point lookup for every key in the snapshot":
+        rt_env_set("SIMPLE_PREV_TUPLE_AGREE", "agree-value")
+        var checked: i64 = 0
+        var disagreements: i64 = 0
+        for (k, v) in env_vars_nilable() ?? []:
+            if k.starts_with("SIMPLE_PREV_TUPLE_AGREE"):
+                checked = checked + 1
+                if (env_get_nilable(k) ?? "MISSING") != v:
+                    disagreements = disagreements + 1
+        expect(checked).to_equal(1)
+        expect(disagreements).to_equal(0)
+        val _r = env_remove("SIMPLE_PREV_TUPLE_AGREE")
+
+    it "never yields an empty key or a bare '=' assignment":
+        rt_env_set("SIMPLE_PREV_TUPLE_SHAPE", "x")
+        var count: i64 = 0
+        var empty_keys: i64 = 0
+        for (k, v) in env_vars_nilable() ?? []:
+            count = count + 1
+            if k == "":
+                empty_keys = empty_keys + 1
+        expect(count > 0).to_equal(true)
+        expect(empty_keys).to_equal(0)
+        val _r = env_remove("SIMPLE_PREV_TUPLE_SHAPE")

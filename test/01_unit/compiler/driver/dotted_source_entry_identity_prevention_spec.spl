@@ -1,0 +1,58 @@
+# Prevention spec for native_build_entry_main_undefined_when_source_path_has_dot_2026_10_20.
+# Class guarded: the primary alias chosen for an entry source must be the SAME
+# name the path derivation yields, and distinct paths must never collapse to one
+# module identity, whatever dot-bearing directory shape they have. A collapse or
+# mismatch leaves the entry module without `__simple_main` at link time.
+# The sibling dotted_source_entry_identity_spec covers fixed examples; this
+# sweeps the shape space (numeric, multi-digit, alpha, nested, relative).
+use std.spec.*
+use std.io_runtime.{env_get_opt, env_set_process}
+use compiler.driver.driver_source_loading.{_driver_module_aliases, _driver_module_name_from_path}
+
+fn primary_alias(path: text) -> text:
+    val key = "SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE"
+    val previous = env_get_opt(key) ?? ""
+    val enabled = env_set_process(key, "1")
+    val aliases = _driver_module_aliases(path, "fn main() -> i64: 0\n", _driver_module_name_from_path(path))
+    val restored = env_set_process(key, previous)
+    expect(enabled).to_equal(true)
+    expect(restored).to_equal(true)
+    expect(aliases.len()).to_be_greater_than(0)
+    aliases[0].module_name
+
+describe "entry module identity across dotted directory shapes":
+    it "keeps the primary alias equal to the derived path name for every shape":
+        val paths = [
+            "/tmp/pv_entry/dot.1/hello.spl",
+            "/tmp/pv_entry/dot.10/hello.spl",
+            "/tmp/pv_entry/dot.alpha/hello.spl",
+            "/tmp/pv_entry/g.3/sub/hello.spl",
+            "/tmp/pv_entry/a.1/b.2/hello.spl",
+            "pv_entry/rel.4/hello.spl"]
+        for path in paths:
+            expect(primary_alias(path)).to_equal(_driver_module_name_from_path(path))
+
+    it "never maps two different entry paths to one module identity":
+        val paths = [
+            "/tmp/pv_entry/dot.1/hello.spl",
+            "/tmp/pv_entry/dot.2/hello.spl",
+            "/tmp/pv_entry/dot.10/hello.spl",
+            "/tmp/pv_entry/dot.1/other.spl",
+            "/tmp/pv_entry/g.1/sub/hello.spl",
+            "/tmp/pv_entry/g.2/sub/hello.spl",
+            "/tmp/pv_entry/a.1/b.2/hello.spl",
+            "/tmp/pv_entry/a.2/b.1/hello.spl"]
+        var names: [text] = []
+        for path in paths:
+            names = names.push(primary_alias(path))
+        var i = 0
+        while i < names.len():
+            var j = i + 1
+            while j < names.len():
+                expect(names[i] == names[j]).to_equal(false)
+                j = j + 1
+            i = i + 1
+
+    it "gives a dotted directory a name that differs from the undotted sibling":
+        expect(primary_alias("/tmp/pv_entry/dot.1/hello.spl") == primary_alias("/tmp/pv_entry/dot/hello.spl")).to_equal(false)
+        expect(primary_alias("/tmp/pv_entry/dot.1/hello.spl") == primary_alias("/tmp/pv_entry/dot1/hello.spl")).to_equal(false)
