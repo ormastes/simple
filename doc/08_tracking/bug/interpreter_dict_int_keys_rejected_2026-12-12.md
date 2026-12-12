@@ -37,3 +37,15 @@ keys (tuples, bools) are still rejected.
 ## Specs
 - `test/01_unit/compiler/backend/interpreter_dict_int_keys_repro_spec.spl`
 - `test/01_unit/compiler/backend/interpreter_dict_typed_keys_spec.spl`
+
+## Verification status (2026-12-12, macOS aarch64 deployed binary)
+- **Not verified.** Library-driven specs cannot run on this host's deployed binary.
+  The unmodified control spec `interpreter_binop_dunder_add_spec.spl` FAILs on its own
+  (`0 passed, 1 failed, 822811ms`, `Process exited with code 1`). The first repro-spec
+  run hit the 900s lane timeout while three runs were going at once and the disk filled up.
+- `hir_owner_name_spec.spl`: `outcome=ERROR ... passed=2 failed=1`, still reporting the OLD
+  message `dict key must be text`. The spec executes on the deployed binary's baked
+  interpreter, so it needs a compiler redeploy before it can reflect this fix.
+- The repro spec checks the `SymbolTable.new()` shape (a `Dict<i64, Scope>` field set with
+  `t.scopes[0] = ...`) by running it through the source interpreter backend. A direct
+  `SymbolTable.new()` call in the spec would run on the baked interpreter instead.
