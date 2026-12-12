@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use crate::error::{codes, CompileError, ErrorContext};
-use crate::interpreter::{evaluate_expr, exec_block, exec_block_fn, exec_node, Control, Enums, ImplMethods};
+use crate::interpreter::{evaluate_expr, exec_block, exec_macro_emit_block, exec_node, Control, Enums, ImplMethods};
 use crate::macro_contracts::{process_macro_contract, MacroContractResult};
 use crate::macro_validation::validate_macro_defined_before_use;
 use crate::value::{Env, Value};
@@ -173,7 +173,7 @@ fn expand_user_macro_inner(
                     // Not an inject block - apply hygiene and execute normally
                     let hygienic_block = apply_macro_hygiene_block(&expanded_block, &mut hygiene_ctx, false);
                     let _expected_target_guard = crate::interpreter::push_expected_target_type(None);
-                    let executed = exec_block_fn(&hygienic_block, &mut local_env, functions, classes, enums, impl_methods)?;
+                    let executed = exec_macro_emit_block(&hygienic_block, &mut local_env, functions, classes, enums, impl_methods)?;
                     publish_emitted_enum_statics(&hygienic_block.statements, functions, env);
                     executed
                 };
