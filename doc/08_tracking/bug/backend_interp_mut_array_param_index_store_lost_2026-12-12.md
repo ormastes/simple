@@ -294,3 +294,11 @@ refusal `struct field assignment through self is not written back to the caller`
 and todo 1214 stays open until `me` receiver copy-back exists. The prepared 1214
 patch is in `~/.claude/handover/sub4-20261213/todo1214_prepared.patch` (seed: xray
 8/8, alias 2/2, item4 11/11).
+
+The repro from the Reproduction section was run directly on that Stage 2
+(`copyout_direct.spl`, extended with the todo 1214 shapes). It prints
+`a=z,y b=3 d=9 live10=true m=1,0 g0=6 glen=4`, identical to the seed. The
+indexed stores now reach the caller on the self-hosted binary. The named
+closing gate is `interpreter_mut_param_copyout_spec` passing on Stage 2, and that
+gate is still unmet, so this stays verification-pending: the owner decides
+whether the direct probes are enough to close it.

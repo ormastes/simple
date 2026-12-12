@@ -47,8 +47,9 @@ SIGSEGV pc=critical_alloc_expr_detail+500: and x19, x21, #~7 ; ldr x22, [x19]  (
 None/nil, and `match expr.kind` dereferences address 0. The walk runs only when the
 build contains an `@no_alloc` / `@rt(hal)` root (`has_root` pre-scan). The copy-out
 spec's import closure (frontend + HIR + backend interpreter, 798 modules) contains
-both a root and open ranges. The sift-sweep spec's closure does not, so it passed.
-The seed passes because it never runs this compiled pass natively.
+both a root and open ranges. Why the sift-sweep spec passed was not checked; its
+closure presumably lacks a root or an open range. Why the seed passes was not
+checked either; it does not execute this Stage-2-compiled pass.
 
 Discriminating probes on the old Stage 2 (each a 10-line file):
 
@@ -102,8 +103,12 @@ and the binary is identical to `stage2-admitted`.
   *struct* receiver, because it has no receiver copy-back
   (`src/compiler/70.backend/backend/interpreter_places.spl:582`, added by
   `3eb13bd1031`, pinned by `interpreter_backend_walker_slice4_spec.spl:61`).
-  The compiler frontend and HIR lowering that the spec drives are built on such
-  methods, so no spec that runs the compiler front end in-process can pass on Stage 2.
+  A staged probe (`staged.spl`: the spec's imports, with a print before and after
+  each stage) prints `STAGE A start` and then hits the refusal inside
+  `parse_full_frontend("fn main() -> i64: 7", ...)`, before parsing returns. So
+  every example of this spec fails at its first step. The exact struct method was
+  not pinned: each bisection run costs about 15 min and 9 GB. The parser state types
+  (`Parser`, `Lexer`) are structs, while `HirLowering` and `Logger` are classes.
   A 12-line probe (`struct P` + `me set(v)`: `self.x = v`) reproduces the refusal on
   the fixed Stage 2. Fixing it means implementing `me` receiver copy-back, the
   receiver analogue of the mut-param copy-out in `call_hir_function`.
@@ -112,13 +117,31 @@ and the binary is identical to `stage2-admitted`.
 - **RSS, fixed Stage 2, same spec, 20G cap:** phase starts were 0.35 / 0.96 / 1.93 /
   2.52 / 3.22 GB (source_closure / parse / surface_build / surface_freeze / hir).
   RSS was 8.81 GB at about 790 of 801 modules lowered, and the peak was **12.0 GB**
-  (11,997,392 KiB) during the post-HIR passes and the start of interpretation.
-  Wall time was 863 s. This is still double the 6 GB owner rule. The dominant term
-  is the per-module growth during HIR lowering (about 7 MB/module), which this
-  change does not address.
+  (11,997,392 KiB). The last 3.2 GB came in about 30 s after HIR lowering ended,
+  during the post-HIR passes and the start of interpretation. Wall time was 863 s,
+  still double the 6 GB owner rule. Two terms remain unaddressed: about 7 MB per
+  module during HIR lowering (5.6 GB), and the post-lowering jump (3.2 GB).
 
 Evidence (durable): `~/.claude/handover/sub4-20261213/`. It holds `gdb_old_s2.log`,
 `rss_old_imports.{log,rss}`, `s2new_copyout.{log,rss}`, `seed_spec_{red,green}.log`
 and `s2build_005855.log`, the probe sources, the fixed binary `stage2_d96a160`, and
 the prepared todo 1214 patch `todo1214_prepared.patch` (seed: xray 8/8,
 alias 2/2, item4 11/11; not applied, since the Stage 2 gate is unmet).
+
+### Direct probes on the fixed Stage 2 (no in-process compiler)
+
+These probes run `<bin> run <file>` on standalone programs. Files are in the handover dir.
+
+- `copyout_direct.spl` is the original bug repro plus the todo 1214 shapes. It
+  prints `a=z,y b=3 d=9 live10=true m=1,0 g0=6 glen=4` on Stage 2, identical to the
+  seed. Before the copy-out fix, Stage 2 printed `x,y` and `1`. The shapes are:
+  nested `live[o][s] = true` through `mut [[bool]]`, and a recursive mut-array
+  helper that pushes and index-stores.
+- Snippets of guards 93/96/99 on Stage 2: g93 `r=5`, g96 `r=9`, g99 `hits=1`.
+  The spec's assertions all hold. For g99, Stage 2 leaves `rows[0][0]=1`
+  where the seed gives 9. That matches the documented design (an impure index
+  place is not written back), and the spec does not assert it.
+- The critical-alloc pass now completes and emits
+  `E-RT-HAL-014 ... reaches 'compiler.hir.hir_types::new': ambiguous duplicate function identity (line 356)`.
+  Here it is a warning; under the `critical` profile it would be an error. It is not
+  investigated here.
