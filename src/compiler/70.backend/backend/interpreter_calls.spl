@@ -124,6 +124,12 @@ fn interp_copyout_is_container(v: Value) -> bool:
         case Value.Tuple(_): true
         case _: false
 
+fn interp_copyout_copy_values(xs: [Value]) -> [Value]:
+    var out: [Value] = []
+    for v in xs:
+        out.push(v)
+    out
+
 fn interp_copyout_param_eligible(param: HirParam) -> bool:
     """`mut name: T` only. `x: mut T` lowers to Ref(T, true) and keeps its own
     by-reference semantics; an explicit receiver is never copied out."""
@@ -796,25 +802,129 @@ impl InterpreterBackendImpl:
         if result.is_err():
             return result
         val shift = if has_recv: 1 else: 0
+        var targets: [HirExpr] = []
+        var has_target: [bool] = []
         var k = 0
         while k < idx.len():
             val pi = idx[k]
-            var target = recv
-            var have_target = false
             if has_recv and pi == 0:
-                have_target = true
+                targets.push(recv)
+                has_target.push(true)
             elif pi - shift < call_args.len():
                 val ca: HirCallArg = call_args[pi - shift]
-                target = ca.value
-                have_target = true
+                targets.push(ca.value)
+                has_target.push(true)
+            else:
+                targets.push(recv)
+                has_target.push(false)
+            k = k + 1
+        # Aliased `mut` array params (`two(z, z)`): each fork is merged against
+        # the caller's pristine value and ONE reconciled value is stored.
+        var merged_into: [bool] = []
+        if idx.len() > 1:
+            merged_into = self.copyout_merge_aliases(targets, has_target, vals, has_recv, recv, call_args, ctx, span)
+        k = 0
+        while k < idx.len():
+            val skip = merged_into.len() > k and merged_into[k]
             # Best-effort, like the seed's write_back_mutable_arguments: a
             # place that cannot take the store never changes the call result.
-            if have_target and self.copyout_place_kind(target, ctx) != 0:
-                match self.write_back(target, vals[k], ctx, span):
+            if not skip and has_target[k] and self.copyout_place_kind(targets[k], ctx) != 0:
+                match self.write_back(targets[k], vals[k], ctx, span):
                     case Ok(_): ()
                     case Err(_): ()
             k = k + 1
         result
+
+    fn copyout_merge_aliases(targets: [HirExpr], has_target: [bool], vals: [Value], has_recv: bool, recv: HirExpr, call_args: [HirCallArg], ctx: EvalContext, span: Span) -> [bool]:
+        """Seed parity (merge_aliased_mut_array_group, function_exec.rs): when
+        the SAME bare caller variable reaches two or more `mut` params and every
+        argument naming it is such a param, merge the published array forks
+        against the caller's still-unwritten value -- a fork that extends the
+        base appends its tail, a same-length fork overrides the indices it
+        changed (a later param wins a shared index), any other fork replaces
+        the merge so far -- and store the result once. Returns, per published
+        param, whether it was consumed by a merge. A group whose caller value
+        is not an array, or that also feeds a non-`mut` param, keeps the
+        per-param last-wins store (the seed does the same)."""
+        val n = targets.len()
+        var consumed: [bool] = []
+        var k = 0
+        while k < n:
+            consumed.push(false)
+            k = k + 1
+        var gi = 0
+        while gi < n:
+            val name = if has_target[gi]: self.copyout_bare_name(targets[gi], ctx) else: ""
+            if name == "" or consumed[gi]:
+                gi = gi + 1
+                continue
+            var members: [i64] = [gi]
+            var gj = gi + 1
+            while gj < n:
+                if has_target[gj] and self.copyout_bare_name(targets[gj], ctx) == name:
+                    members.push(gj)
+                gj = gj + 1
+            if members.len() < 2:
+                gi = gi + 1
+                continue
+            # Every argument naming `name` must be one of the published params.
+            var arg_uses = 0
+            if has_recv and self.copyout_bare_name(recv, ctx) == name:
+                arg_uses = arg_uses + 1
+            for ca in call_args:
+                if self.copyout_bare_name(ca.value, ctx) == name:
+                    arg_uses = arg_uses + 1
+            if arg_uses != members.len():
+                gi = gi + 1
+                continue
+            val base_opt = ctx.env.resolve_binding(name).value
+            var base: [Value] = []
+            var base_ok = false
+            if val bv = base_opt:
+                match bv:
+                    case Value.Array(be):
+                        base = be
+                        base_ok = true
+                    case _: ()
+            if not base_ok:
+                gi = gi + 1
+                continue
+            val base_len = base.len()
+            # Explicit copies: the merge must never write through to `base` or a fork.
+            var merged: [Value] = interp_copyout_copy_values(base)
+            var changed = false
+            for m in members:
+                match vals[m]:
+                    case Value.Array(fe):
+                        var prefix_same = fe.len() >= base_len
+                        var t = 0
+                        while prefix_same and t < base_len:
+                            if not self.values_equal(fe[t], base[t]):
+                                prefix_same = false
+                            t = t + 1
+                        if prefix_same:
+                            var u = base_len
+                            while u < fe.len():
+                                merged.push(fe[u])
+                                u = u + 1
+                        elif fe.len() == base_len:
+                            var u = 0
+                            while u < base_len:
+                                if not self.values_equal(fe[u], base[u]):
+                                    merged[u] = fe[u]
+                                u = u + 1
+                        else:
+                            merged = interp_copyout_copy_values(fe)
+                        changed = true
+                    case _: ()
+            if changed:
+                match self.write_back(targets[gi], Value.Array(merged), ctx, span):
+                    case Ok(_): ()
+                    case Err(_): ()
+            for m in members:
+                consumed[m] = true
+            gi = gi + 1
+        consumed
 
     fn call_function_by_id(method_id: SymbolId, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Look up function by symbol ID and call it."""
@@ -942,11 +1052,30 @@ impl InterpreterBackendImpl:
                     return Ok(backend_value_option_v1(some_v))
                 Err(e)
 
-    fn apply_assign_op(op: HirAssignOp, left: Value, right: Value, span: Span) -> Result<Value, BackendError>:
+    fn apply_assign_op(op: HirAssignOp, left: Value, right: Value, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
         # Compound-assign operands arrive as bare Values with no static type, so
         # unsigned-ness is unknown here; pass signed (false/false) — matches the
         # pre-existing behavior. Mixed u64/float compound assignment is not part
         # of the u64_to_f64 comparison bug's scope.
+        # A struct/class left operand dispatches its user dunder (`v += a` ->
+        # `V::__add__`), like the binary operator does; a dunder never copies
+        # out its `mut` params (seed parity, see interpreter_mut_param_copyout_spec).
+        # Scalar compound assigns (`i += 1`) pay only this one match.
+        val user_left = match left:
+            case Value.Struct(_, _): true
+            case Value.Object(_): true
+            case _: false
+        if user_left:
+            val bin_op: HirBinOp? = match op:
+                case HirAssignOp.Add: Some(HirBinOp.Add)
+                case HirAssignOp.Sub: Some(HirBinOp.Sub)
+                case HirAssignOp.Mul: Some(HirBinOp.Mul)
+                case HirAssignOp.Div: Some(HirBinOp.Div)
+                case HirAssignOp.Mod: Some(HirBinOp.Mod)
+                case _: None
+            if val bop = bin_op:
+                if val dunder_res = self.eval_binop_dunder(bop, left, right, ctx):
+                    return dunder_res
         match op:
             case HirAssignOp.Add: self.eval_binop(HirBinOp.Add, left, right, span, false, false)
             case HirAssignOp.Sub: self.eval_binop(HirBinOp.Sub, left, right, span, false, false)

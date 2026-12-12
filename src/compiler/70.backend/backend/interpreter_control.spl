@@ -1810,9 +1810,11 @@ impl InterpreterBackendImpl:
                 val stored = ctx.env.store.class_name_of(ov.handle)
                 if stored != "": stored else: ov.class_name
             case _: recv.type_name()
+        val um_pargs = self.copyout_pin_args(args, ctx)
+        val um_precv = self.copyout_pin_place(receiver, ctx) ?? receiver
         val um_depth = self.copyout_begin(ctx)
         if val found = self.call_method_by_key("{owner_type}::{method_name}", with_self, ctx):
-            return self.copyout_finish(found, true, receiver, args, um_depth, ctx, span)
+            return self.copyout_finish(found, true, um_precv, um_pargs, um_depth, ctx, span)
         # A user enum with no own to_text / to_string prints its variant
         # (owner decision 2026-12-07), the interpolation text.
         if a.len() == 0 and (method_name == "to_text" or method_name == "to_string"):
@@ -1876,6 +1878,84 @@ impl InterpreterBackendImpl:
             case HirExprKind.NamedVar(_, n): ctx.env.resolve_binding(n).scope_index >= 0
             case HirExprKind.Var(s): ctx.env.resolve_binding(resolve_sym_name(s, ctx)).scope_index >= 0
             case _: false
+
+    fn copyout_bare_name(e: HirExpr, ctx: EvalContext) -> text:
+        """The caller variable a bare-identifier argument names ("" otherwise,
+        and for `self`/`me`, which copy-out never merges)."""
+        val n = match e.kind:
+            case HirExprKind.NamedVar(_, vn): vn
+            case HirExprKind.Var(s): resolve_sym_name(s, ctx)
+            case _: ""
+        if n == "self" or n == "me": "" else: n
+
+    fn copyout_pin_index(ix: HirExpr, ctx: EvalContext) -> HirExpr?:
+        """A module-level index variable read NOW (before dispatch) as a
+        literal, so copy-out stores at the place the argument named, not where
+        the index points after the callee changed it (the seed captures the
+        place at argument evaluation). Caller locals need no pin; any other
+        index shape stays unpinned and the place is skipped as before."""
+        val n = match ix.kind:
+            case HirExprKind.NamedVar(_, vn): vn
+            case HirExprKind.Var(s): resolve_sym_name(s, ctx)
+            case _: ""
+        if n == "":
+            return None
+        val b = ctx.env.resolve_binding(n)
+        if b.scope_index >= 0:
+            return None
+        if val cur = b.value:
+            var pinned = ix
+            match cur:
+                case Value.Int(iv):
+                    pinned.kind = HirExprKind.IntLit(iv, None)
+                    return Some(pinned)
+                case Value.String(sv):
+                    pinned.kind = HirExprKind.StringLit(sv, None)
+                    return Some(pinned)
+                case _: ()
+        None
+
+    fn copyout_pin_place(e: HirExpr, ctx: EvalContext) -> HirExpr?:
+        """`e` with every module-level index on its Field/Index chain pinned,
+        or None when nothing needed pinning (the common case: no allocation)."""
+        match e.kind:
+            case HirExprKind.Index(ib, ix):
+                val nb = self.copyout_pin_place(ib, ctx)
+                val nix = self.copyout_pin_index(ix, ctx)
+                if nb.is_none() and nix.is_none():
+                    return None
+                var out = e
+                out.kind = HirExprKind.Index(nb ?? ib, nix ?? ix)
+                Some(out)
+            case HirExprKind.Field(fb, fname, fres):
+                if val nb = self.copyout_pin_place(fb, ctx):
+                    var out = e
+                    out.kind = HirExprKind.Field(nb, fname, fres)
+                    return Some(out)
+                None
+            case _: None
+
+    fn copyout_pin_args(call_args: [HirCallArg], ctx: EvalContext) -> [HirCallArg]:
+        """Call-site, pre-dispatch: `call_args` with module-level place indices
+        pinned (see copyout_pin_index); the same list when none needed it."""
+        var i = 0
+        while i < call_args.len():
+            val ca0: HirCallArg = call_args[i]
+            if val first = self.copyout_pin_place(ca0.value, ctx):
+                var out: [HirCallArg] = []
+                var j = 0
+                while j < call_args.len():
+                    var ca: HirCallArg = call_args[j]
+                    if j == i:
+                        ca.value = first
+                    elif j > i:
+                        if val pj = self.copyout_pin_place(ca.value, ctx):
+                            ca.value = pj
+                    out.push(ca)
+                    j = j + 1
+                return out
+            i = i + 1
+        call_args
 
     fn copyout_place_kind(target: HirExpr, ctx: EvalContext) -> i64:
         """0: not a place copy-out may store into (rooted at a call result, or

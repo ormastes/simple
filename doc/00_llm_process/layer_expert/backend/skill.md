@@ -1026,14 +1026,29 @@ symbol-table index it names, never by name alone:
   Field/Index chains whose indices are literals or caller-LOCAL variables
   (`write_back` re-evaluates them after the call, and the callee may change a
   module var). Every store is best-effort: copy-out never changes the call
-  result, matching the seed. Gaps vs the seed (two `mut` aliases, module-var
-  index, tuple-field place, closure captures, `__add__`) are listed in the bug
-  doc. Interim Mach-O workaround removal: todo 1214.
+  result, matching the seed. A module-level index variable is pinned to its
+  pre-dispatch value (`copyout_pin_args` / `copyout_pin_place` rewrite it to a
+  literal at the call site; the same list is returned when nothing needs it),
+  so `set0(rows[g])` stores into `rows[old g]` like the seed. Tuple-field
+  places (`TupleIndex`) stay unwritten, as in the seed interpreter. Interim
+  Mach-O workaround removal: todo 1214.
 - **Excluded, on purpose.** `x: mut T` (lowers to `Ref(T, true)`), `self`/`me`
   params, closure params (HIR lambdas never carry `is_mutable`), and builtin
   collection callbacks (a stale publication is dropped by the depth tag). Aliasing: only `mut` params write
-  back, so `f(mut a, a)` keeps `a`'s write; two `mut` aliases are last-wins
-  (the seed merges forks).
+  back, so `f(mut a, a)` keeps `a`'s write; two `mut` params naming the same bare caller
+  ARRAY variable (and no other argument naming it) are merged against the
+  caller value by `copyout_merge_aliases` (seed `merge_aliased_mut_array_group`:
+  append tail / per-index diff, later param wins / replace); struct, dict and
+  field-place aliases stay last-wins, as in the seed. Closure captures are not
+  written back and `__add__` (from `+` or `+=`) never copies out (seed
+  interpreter parity).
+- **Oracle trap.** The seed `run` lane does NOT reach
+  `write_back_mutable_arguments` (`SIMPLE_DEBUG_WBMA=1` prints nothing) and
+  disagrees on struct aliases, tuple fields and closures; measure seed parity
+  through `simple test` with top-level probe fns (an `it` body is itself a
+  lambda). Parity target is the seed interpreter; the remaining `run`-lane
+  differences and the lambda-forwarding case (both seed lanes write back, the
+  backend keeps "only `mut` params") are listed in the bug doc.
 - **Trap.** `EvalContext`/`InterpreterBackendImpl` are value structs, and
   `fn` methods cannot mutate them, so per-call state must live in a module
   `var` or on the shared `Environment`.

@@ -402,12 +402,14 @@ impl InterpreterBackendImpl:
                                 if val alias_mod = self.alias_target_module(cname_t, cs_sym.id, ctx):
                                     val alias_ctx = self.module_context(alias_mod, ctx)
                                     if val alias_fn = self.resolve_function_by_name(cname_t, alias_ctx):
+                                        val alias_pargs = self.copyout_pin_args(call_args_t, ctx)
                                         val alias_depth = self.copyout_begin(ctx)
                                         val alias_res = self.dispatch_hir_call(alias_fn, arg_values, alias_ctx)
-                                        return self.copyout_finish(alias_res, false, call_callee_t, call_args_t, alias_depth, ctx, expr.span)
+                                        return self.copyout_finish(alias_res, false, call_callee_t, alias_pargs, alias_depth, ctx, expr.span)
+                            val named_pargs = self.copyout_pin_args(call_args_t, ctx)
                             val named_depth = self.copyout_begin(ctx)
                             val named_res = self.dispatch_hir_call(named_fn, arg_values, ctx)
-                            return self.copyout_finish(named_res, false, call_callee_t, call_args_t, named_depth, ctx, expr.span)
+                            return self.copyout_finish(named_res, false, call_callee_t, named_pargs, named_depth, ctx, expr.span)
                         # Struct/class construction (bug doc iteration 21, target
                         # (b)): `P(x: 5)` lowers to a Call whose callee names a
                         # declared struct/class. After builtin + user-fn misses,
@@ -422,9 +424,10 @@ impl InterpreterBackendImpl:
                 val fn_value = self.eval_expr(call_callee_t, ctx)?
                 # Owner-module / provider dispatches inside call_function run on
                 # the same Environment, so they publish under this depth too.
+                val cf_pargs = self.copyout_pin_args(call_args_t, ctx)
                 val cf_depth = self.copyout_begin(ctx)
                 val cf_res = self.call_function(fn_value, arg_values, ctx, expr.span)
-                self.copyout_finish(cf_res, false, call_callee_t, call_args_t, cf_depth, ctx, expr.span)
+                self.copyout_finish(cf_res, false, call_callee_t, cf_pargs, cf_depth, ctx, expr.span)
 
             # Qualified pattern: bare `MethodCall` collides with a global class of
             # the same name; the seed's unqualified-pattern heuristic would then
@@ -463,9 +466,10 @@ impl InterpreterBackendImpl:
                             arg_values.push(v)
 
                         # Look up method by symbol ID
+                        val sm_pargs = self.copyout_pin_args(args, ctx)
                         val sm_depth = self.copyout_begin(ctx)
                         val sm_res = self.call_function_by_id(method_id, arg_values, ctx, expr.span)
-                        self.copyout_finish(sm_res, false, expr, args, sm_depth, ctx, expr.span)
+                        self.copyout_finish(sm_res, false, expr, sm_pargs, sm_depth, ctx, expr.span)
 
                     case MethodResolution.InstanceMethod(_, method_id):
                         # Instance method: receiver.method(args)
@@ -480,9 +484,11 @@ impl InterpreterBackendImpl:
                             val v = self.eval_expr(arg.value, ctx)?
                             arg_values.push(v)
 
+                        val im_pargs = self.copyout_pin_args(args, ctx)
+                        val im_precv = self.copyout_pin_place(receiver, ctx) ?? receiver
                         val im_depth = self.copyout_begin(ctx)
                         val im_res = self.call_function_by_id(method_id, arg_values, ctx, expr.span)
-                        self.copyout_finish(im_res, true, receiver, args, im_depth, ctx, expr.span)
+                        self.copyout_finish(im_res, true, im_precv, im_pargs, im_depth, ctx, expr.span)
 
                     case MethodResolution.FreeFunction(func_id):
                         # UFCS: receiver.func(args) → func(receiver, args)
@@ -494,9 +500,11 @@ impl InterpreterBackendImpl:
                             val v = self.eval_expr(arg.value, ctx)?
                             arg_values.push(v)
 
+                        val ufcs_pargs = self.copyout_pin_args(args, ctx)
+                        val ufcs_precv = self.copyout_pin_place(receiver, ctx) ?? receiver
                         val ufcs_depth = self.copyout_begin(ctx)
                         val ufcs_res = self.call_function_by_id(func_id, arg_values, ctx, expr.span)
-                        self.copyout_finish(ufcs_res, true, receiver, args, ufcs_depth, ctx, expr.span)
+                        self.copyout_finish(ufcs_res, true, ufcs_precv, ufcs_pargs, ufcs_depth, ctx, expr.span)
 
                     case MethodResolution.TraitMethod(_, _):
                         self.call_trait_method(receiver, method_name, args, ctx, expr.span)
@@ -513,9 +521,10 @@ impl InterpreterBackendImpl:
                             val v = self.eval_expr(arg.value, ctx)?
                             arg_values.push(v)
 
+                        val sc_pargs = self.copyout_pin_args(args, ctx)
                         val sc_depth = self.copyout_begin(ctx)
                         val sc_res = self.call_function_by_id(method_id, arg_values, ctx, expr.span)
-                        self.copyout_finish(sc_res, false, expr, args, sc_depth, ctx, expr.span)
+                        self.copyout_finish(sc_res, false, expr, sc_pargs, sc_depth, ctx, expr.span)
 
                     case _:
                         Err(BackendError.runtime_error("invalid static call resolution", Some(expr.span)))
