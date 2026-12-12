@@ -1,51 +1,8 @@
 #!/bin/sh
-# Regression gate for AOT (`native-build`) host-target `@extern fn` fabrication.
-#
-# WHY THIS EXISTS: `bin/simple test` hard-defaults to the tree-walk interpreter
-# and has no AOT mode (TestIsolationMode has Native/Process/Safe/Container
-# variants but "Native" there means unsandboxed *process execution*, not the
-# LLVM AOT backend) -- so no `*_spec.spl` can ever observe this lane. Only a
-# script that actually drives `simple native-build` / `simple compile --native`
-# can fence it.
-#
-# Bug: doc/08_tracking/bug/native_link_fabricates_weak_empty_extern_definitions_2026-08-01.md
-#
-# Background: an `@extern fn` with NO implementation anywhere should fail the
-# link (or at minimum crash loudly at the call site). Instead, native codegen
-# emits a small DEFINED stub body for the missing symbol, so the link succeeds
-# silently and the program runs to completion returning a fabricated value
-# (observed: a zero/garbage return) instead of failing. A prior fix landed a
-# link-time guard, `check_no_fabricated_extern_definitions`
-# (`src/compiler_rust/compiler/src/linker/native_binary/stubs.rs`), but the
-# deployed `bin/simple` in this checkout IS the Rust seed (confirmed via its
-# `--version` seed banner), and that guard is NOT reliably in its own request
-# path: `native-build` routes via `driver/src/cli/native_build.rs:34,610` to
-# `NativeProjectBuilder` (`pipeline/native_project`), which has its own
-# `linker.rs` that never calls the guard. `check_no_fabricated_extern_definitions`
-# is called only from `linker/native_binary/builder.rs:95`, reachable only via
-# `pipeline/execution.rs:801,925` (the single-module path) -- a different
-# pipeline than the one `native-build` actually drives. Even if that pipeline
-# were reached, the guard's predicate (`*ty == 'W' && !*has_size`,
-# `stubs.rs:551-553`) could NOT match a strong (`T`), size-3 symbol -- so
-# there are two independent reasons this guard never fires here, not one. The
-# pure-Simple self-hosted compiler's own HOST-target link path
-# (`link_llvm_native` in src/compiler/70.backend/backend/llvm_native_link.spl:1045)
-# is a SEPARATE, untested-by-this-fence code path: `simpleos_check_no_fabricated_rt_stubs`
-# is wired ONLY into the SimpleOS freestanding branches
-# (`link_simpleos_x86_64/arm64/riscv64/riscv32`) a few lines above, never into
-# the generic hosted-C-runtime branch that `link_llvm_native` itself takes --
-# but this script exercises the deployed seed binary, not that path, so it
-# says nothing about whether `link_llvm_native` has the same gap.
-#
-# Verified 2026-08-08: `SIMPLE_NO_STUB_FALLBACK=1` makes NO difference on this
-# path (it is read only inside the SimpleOS-only guard). The fabricated symbol
-# links as a STRONG (`T`, not even weak) 3-byte defined text-section symbol,
-# so `nm -u` never sees it and no undefined-symbol check can catch it. This
-# script therefore asserts the CURRENT (defective) behaviour as KNOWN-OPEN --
-# see rationale in check-native-enum-match-payload.shs for the pattern -- so a
-# future fix (the symbol becomes correctly unresolved, or the build fails)
-# flips this gate to a hard PASS/FAIL and is reported loudly, not silently
-# absorbed.
+# Hosted native-build must diagnose a genuinely unresolved external in both
+# default and strict modes. A frontend failure naming the function (such as
+# E-SFFI-016 for a bodyless @extern annotation) never exercises the linker.
+# See native_build_fabricates_weak_stub_for_unimplemented_extern_2026-08-18.
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
@@ -152,6 +109,20 @@ find_undefined_symbol_line() {
 
 # --- Selftest (FATAL, runs before any scan).
 #     Fixtures prove the control-failure path actually surfaces the real error.
+extern_refused() {
+    # Accept conventional ELF, Darwin and COFF diagnostics. Match the exact
+    # probe on the diagnostic line or the first line after a Darwin header.
+    awk -v symbol="$2" '
+        BEGIN { pattern = "(^|[^[:alnum:]_])_?" symbol "([^[:alnum:]_]|$)" }
+        {
+            line = tolower($0)
+            if ((darwin || line ~ /undefined (symbol|reference)|unresolved external|unresolved symbol/) && $0 ~ pattern) found = 1
+            darwin = line ~ /undefined symbols for architecture/
+        }
+        END { exit !found }
+    ' "$1"
+}
+
 if [ "${1:-}" = "--selftest" ]; then
     st_dir="$(mktemp -d)"
     trap 'rm -rf "$st_dir"' EXIT HUP INT TERM
@@ -388,6 +359,57 @@ EOF
         st_fail=1
     fi
 
+    for diagnostic in "undefined symbol: $st_sym" "undefined reference to $st_sym" "unresolved external symbol _$st_sym"; do
+        printf '%s\n' "$diagnostic" > "$st_dir/link.log"
+        st_checked=$((st_checked + 1))
+        extern_refused "$st_dir/link.log" "$st_sym" || st_fail=1
+    done
+    for diagnostic in "E-SFFI-016: missing return in non-unit function $st_sym" "undefined symbol: ${st_sym}_helper"; do
+        printf '%s\n' "$diagnostic" > "$st_dir/link.log"
+        st_checked=$((st_checked + 1))
+        if extern_refused "$st_dir/link.log" "$st_sym"; then
+            echo "SELFTEST FAIL — accepted unrelated error: $diagnostic"
+            st_fail=1
+        fi
+    done
+
+    # Drive the regular CLI through both absent-case branches. A real
+    # executable containing the fabricated symbol must make the gate fail.
+    cat >"$st_dir/compiler" <<'EOF'
+#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output) output=$2; shift ;;
+        --entry) entry=$2; shift ;;
+    esac
+    shift
+done
+case "$entry" in
+    */control.spl)
+        printf '#!/bin/sh\necho ctrl-ok\nexit 7\n' > "$output"
+        chmod +x "$output" ;;
+    *)
+        if [ "$PROBE_MODE" = fabricated ]; then
+            cp "$PROBE_BIN" "$output"
+        else
+            echo "undefined symbol: lane_definitely_absent_probe" >&2
+            exit 1
+        fi ;;
+esac
+EOF
+    chmod +x "$st_dir/compiler"
+    for mode in fabricated refused; do
+        rc=0
+        PROBE_MODE=$mode PROBE_BIN="$st_dir/mangled_weak.bin" SIMPLE_BINARY="$st_dir/compiler" \
+            WORK_DIR="$st_dir/$mode" sh "$ROOT_DIR/scripts/check/check-native-extern-fabrication.shs" >"$st_dir/result" 2>&1 || rc=$?
+        st_checked=$((st_checked + 1))
+        if [ "$mode" = fabricated ]; then
+            [ "$rc" -eq 1 ] && [ "$(grep -c 'native-build linked the absent extern' "$st_dir/result")" -eq 2 ] || st_fail=1
+        else
+            [ "$rc" -eq 0 ] && grep -q '^PASS —' "$st_dir/result" || st_fail=1
+        fi
+    done
+
     if [ "$st_checked" -eq 0 ]; then
         echo "ERROR — nothing was checked"
         exit 2
@@ -406,7 +428,7 @@ ABSENT_FIXTURE="test/fixtures/native_extern_fabrication_probe/main.spl"
 CONTROL_FIXTURE="test/fixtures/native_extern_fabrication_probe/control.spl"
 ABSENT_SYMBOL="lane_definitely_absent_probe"
 
-test -x "$SIMPLE_BINARY"
+[ -x "$SIMPLE_BINARY" ] || { echo "ERROR — missing compiler $SIMPLE_BINARY"; exit 2; }
 mkdir -p "$WORK_DIR"
 trap 'rm -rf "$WORK_DIR"' EXIT HUP INT TERM
 
@@ -439,43 +461,24 @@ else
     fi
 fi
 
-# --- Known-open gap: a genuinely-absent (never implemented anywhere) @extern
-#     fn should fail the link or crash at the call site. Test BOTH with and
-#     without SIMPLE_NO_STUB_FALLBACK=1 -- a defect that only manifests with
-#     the guard off would be a materially different (more defensible) finding
-#     than one that manifests even with the strict guard on.
 check_absent_case() {
     label="$1"
     extra_env="$2"
     bin_path="$WORK_DIR/absent-$label"
     log_path="$WORK_DIR/absent-$label.log"
     build_rc=0
-    env -u SIMPLE_BOOTSTRAP $extra_env "$SIMPLE_BINARY" native-build \
+    env -u SIMPLE_BOOTSTRAP -u SIMPLE_NO_STUB_FALLBACK $extra_env "$SIMPLE_BINARY" native-build \
         --source test/fixtures --entry-closure --entry "$ABSENT_FIXTURE" \
         --cache-dir "$WORK_DIR/cache-$label" --output "$bin_path" >"$log_path" 2>&1 || build_rc=$?
 
     if [ "$build_rc" -ne 0 ]; then
-        # A nonzero exit alone does not prove the expected refusal happened --
-        # any unrelated build breakage (toolchain missing, fixture path wrong,
-        # unrelated codegen crash) also exits nonzero and must not be read as
-        # "the fabrication gap closed". Require the log to actually name the
-        # absent symbol before treating this as the expected refusal.
-        if ! grep -q "$ABSENT_SYMBOL" "$log_path"; then
-            echo "FAIL — [$label] native-build exited $build_rc, but the log never"
-            echo "       mentions '$ABSENT_SYMBOL' -- this looks like an UNRELATED build"
-            echo "       failure, not the expected extern-fabrication refusal. Investigate"
-            echo "       rather than treating this as the gap having closed."
-            report_build_failure "$log_path" "$build_rc" "[$label] absent-case"
-            fail=1
+        if [ "$build_rc" -lt 124 ] && extern_refused "$log_path" "$ABSENT_SYMBOL"; then
+            echo "[$label] unresolved external diagnosed: $ABSENT_SYMBOL"
             return 0
         fi
-        echo "NOTE — [$label] native-build now REFUSES the genuinely-absent extern"
-        echo "       (build exit $build_rc) and the log names '$ABSENT_SYMBOL'. The"
-        echo "       codegen-side fabrication gap in"
-        echo "       doc/08_tracking/bug/native_link_fabricates_weak_empty_extern_definitions_2026-08-01.md"
-        echo "       may have closed for this env combination. Promote this branch"
-        echo "       to a hard PASS assertion (require nonzero exit + a diagnostic"
-        echo "       naming '$ABSENT_SYMBOL')."
+        echo "FAIL — [$label] build failed without a missing-symbol diagnostic for $ABSENT_SYMBOL"
+        report_build_failure "$log_path" "$build_rc" "[$label] absent-case"
+        fail=1
         return 0
     fi
 
@@ -500,14 +503,10 @@ check_absent_case() {
         return 0
     fi
 
-    defined_class="$(symbol_class_of_line "$defined_line")"
-    run_out="$(timeout 20 "$bin_path" 2>>"$log_path" || true)"
-    echo "KNOWN-OPEN — [$label] native-build fabricates a DEFINED symbol (nm class"
-    echo "             '$defined_class') for the never-implemented extern"
-    echo "             '$ABSENT_SYMBOL' instead of failing:"
-    echo "             nm -S: $defined_line"
-    echo "             nm -u: ${undefined_line:-<none -- symbol is NOT undefined, confirming fabrication>}"
-    echo "             program ran to completion: $run_out"
+    echo "FAIL — [$label] native-build linked the absent extern $ABSENT_SYMBOL"
+    echo "  defined: ${defined_line:-none}"
+    echo "  undefined: ${undefined_line:-none}"
+    fail=1
 }
 
 check_absent_case "default" ""
@@ -517,4 +516,4 @@ if [ "$fail" -ne 0 ]; then
     exit 1
 fi
 
-echo "PASS — native-build extern fabrication: control unaffected, known-open gap unchanged (see KNOWN-OPEN lines above)"
+echo "PASS — native control ran and both builds rejected the absent external"
