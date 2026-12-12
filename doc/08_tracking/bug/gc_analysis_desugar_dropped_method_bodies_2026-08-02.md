@@ -283,7 +283,7 @@ live-range filtering, `verify_gc_points` both passing and producing a
 | revert `BarrierAnalysis.analyze_write` to `(self.is_gc_type)(...)` | 9 |
 | *(restored baseline)* | **0** |
 
-**`mod.spl`: STILL BROKEN.** It carries a further damage class not present
+**`mod.spl`: unrepaired in the initial pass.** It carried a further damage class not present
 elsewhere: `RootAnalysis.create(\t: false)` and
 `BarrierAnalysis.create(GcStrategy.StopTheWorld, \t: false)` contain a literal
 TAB character as an argument name, and `analyze_function` calls
@@ -371,3 +371,16 @@ unimplemented.
   — corpus census; `PASS_ONLY` is one of the two example classes safe to act on
   without re-review, and this is the highest-value instance of it.
 
+
+## Release integration repair 2026-12-13
+
+The integration now handles current MIR allocation and call shapes and builds
+analyzer input from each module function. The restored report methods preserve
+the historical safe/unsafe summaries. Field write requirements use the MIR
+operand types, including local zero, and global stores feed escape analysis.
+
+`gc_report_summary_smoke.spl` passed on the admitted pure Stage 2 runtime.
+The new `gc_analysis_integration_spec.spl` compiled through HIR, then reached
+an interpreter limitation on integer-keyed dictionaries. The separate
+bounded LLVM build failed MIR lowering on the SSpec matcher calls. The bug
+remains open for executable proof of the complete analyzer integration.

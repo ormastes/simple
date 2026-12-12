@@ -13,13 +13,13 @@
 #
 # Usage:
 #   val analyzer = GcSafetyAnalyzer.create(gc_config)
-#   analyzer.analyze_function(mir_function)
-#   val report = analyzer.get_report()
+#   val report = analyzer.analyze_function(mir_body)
 
-use compiler.borrow.gc_analysis.roots.*
-use compiler.borrow.gc_analysis.barriers.*
-use compiler.borrow.gc_analysis.escape.*
-use compiler.mir.mir_data.*
+use compiler.borrow.gc_analysis.roots.{RootAnalysis, RootError, GcPoint, gcpoint_allocation, gcpoint_call, gcroot_local}
+use compiler.borrow.gc_analysis.barriers.{BarrierAnalysis, BarrierError, BarrierRequirement, GcStrategy, writesite_field_write}
+use compiler.borrow.gc_analysis.escape.{EscapeAnalysis}
+use compiler.mir.mir_instruction_graph.{MirBody, MirInst, MirModule, mir_module_functions_sorted}
+use compiler.mir.mir_instruction_support.{MirOperand, MirTerminator}
 use compiler.mir.mir_types.{MirType}
 
 # ============================================================================
@@ -71,6 +71,17 @@ fn gcsafetyconfig_generational() -> GcSafetyConfig:
         )
 
 
+impl GcSafetyConfig:
+    static fn default_config() -> GcSafetyConfig:
+        gcsafetyconfig_default_config()
+
+    static fn minimal() -> GcSafetyConfig:
+        gcsafetyconfig_minimal()
+
+    static fn generational() -> GcSafetyConfig:
+        gcsafetyconfig_generational()
+
+
 # ============================================================================
 # Analysis Result
 # ============================================================================
@@ -88,8 +99,36 @@ struct GcSafetyReport:
 
 
 # ============================================================================
-# GcSafetyReport Methods (was: impl GcSafetyReport:)
+# GC Safety Report Methods
 # ============================================================================
+
+impl GcSafetyReport:
+    fn is_safe() -> bool:
+        """Check if analysis found no safety issues."""
+        self.root_errors.is_empty() and self.barrier_errors.is_empty()
+
+    fn error_count() -> i64:
+        """Total number of errors."""
+        self.root_errors.len() + self.barrier_errors.len()
+
+    fn format_summary() -> text:
+        var summary = "GC Safety Report for {self.function_name}:\n"
+        summary = "{summary}  GC Points: {self.gc_points.len()}\n"
+        summary = "{summary}  Barrier Requirements: {self.barrier_requirements.len()}\n"
+        summary = "{summary}  Allocations: {self.total_allocations} ({self.stack_eligible_allocations} stack-eligible)\n"
+        summary = "{summary}  Stack Allocation Ratio: {self.escape_ratio * 100.0:.1}%\n"
+
+        if self.root_errors.len() > 0:
+            summary = "{summary}  Root Errors: {self.root_errors.len()}\n"
+        if self.barrier_errors.len() > 0:
+            summary = "{summary}  Barrier Errors: {self.barrier_errors.len()}\n"
+
+        if self.is_safe():
+            summary = "{summary}  Status: SAFE\n"
+        else:
+            summary = "{summary}  Status: UNSAFE ({self.error_count()} errors)\n"
+
+        summary
 
 # ============================================================================
 # GC Safety Analyzer
@@ -105,14 +144,16 @@ class GcSafetyAnalyzer:
     barrier_analysis: BarrierAnalysis
     escape_analysis: EscapeAnalysis
     gc_types: [i64]  # Type IDs that are GC-managed
+    local_type_ids: Dict<i64, i64>
 
     static fn create(config: GcSafetyConfig) -> GcSafetyAnalyzer:
         GcSafetyAnalyzer(
             config: config,
-            root_analysis: RootAnalysis.create(\t: false),
-            barrier_analysis: BarrierAnalysis.create(GcStrategy.StopTheWorld, \t: false),
+            root_analysis: RootAnalysis.create(fn(_type_id: i64) -> bool: false),
+            barrier_analysis: BarrierAnalysis.create(config.gc_strategy, fn(_type_id: i64) -> bool: false),
             escape_analysis: EscapeAnalysis.create(),
-            gc_types: []
+            gc_types: [],
+            local_type_ids: {}
         )
 
     me register_gc_type(type_id: i64):
@@ -126,12 +167,12 @@ class GcSafetyAnalyzer:
 
     me analyze_function(func: MirBody) -> GcSafetyReport:
         """Analyze a MIR function for GC safety."""
-        # Initialize analyses
-        self.root_analysis = RootAnalysis.create(fn(type_id: i64) -> bool: self.is_gc_type(type_id))
-        self.barrier_analysis = BarrierAnalysis.create(
-            self.config.gc_strategy,
-            fn(type_id: i64) -> bool: self.is_gc_type(type_id)
-        )
+        # Capture the current type registrations rather than the analyzer that
+        # owns the two predicate fields.
+        val gc_types = self.gc_types
+        val is_gc_type = fn(type_id: i64) -> bool: gc_types.contains(type_id)
+        self.root_analysis = RootAnalysis.create(is_gc_type)
+        self.barrier_analysis = BarrierAnalysis.create(self.config.gc_strategy, is_gc_type)
         self.escape_analysis = EscapeAnalysis.create()
 
         # Process function
@@ -152,6 +193,9 @@ class GcSafetyAnalyzer:
 
     me process_function(func: MirBody):
         """Process a MIR function body."""
+        self.local_type_ids = {}
+        for local in func.locals:
+            self.local_type_ids[local.id.id] = self.type_to_id(local.type_)
         var point = 0
 
         for block in func.blocks:
@@ -166,17 +210,15 @@ class GcSafetyAnalyzer:
         """Process a single MIR instruction."""
         match inst.kind:
             # Allocation
-            case Alloc(dest, ty, size):
+            case Alloc(dest, ty):
                 val type_id = self.type_to_id(ty)
                 val allocation_id = self.escape_analysis.record_allocation(point, type_id, dest.id)
-                match size.kind:
-                    case Const(MirConstValue.Int(size_bytes), _):
-                        self.escape_analysis.record_allocation_size(allocation_id, size_bytes)
-                    case _: pass_do_nothing
+                if val size_bytes = ty.primitive_size():
+                    self.escape_analysis.record_allocation_size(allocation_id, size_bytes)
 
                 if self.is_gc_type(type_id):
-                    self.root_analysis.record_gc_point(GcPoint.allocation(point))
-                    self.root_analysis.record_root(point, GcRoot.local(dest.id, type_id))
+                    self.root_analysis.record_gc_point(gcpoint_allocation(point))
+                    self.root_analysis.record_root(point, gcroot_local(dest.id, type_id))
 
             # Copy/Move
             case Copy(dest, src):
@@ -205,6 +247,9 @@ class GcSafetyAnalyzer:
             case SetField(base, field_idx, value):
                 val base_id = self.operand_local(base)
                 val value_id = self.operand_local(value)
+                self.barrier_analysis.record_write(writesite_field_write(
+                    point, self.operand_type_id(base), field_idx, self.operand_type_id(value)
+                ))
 
                 # NOTE: explicit match, not `if val X = Y.?:` -- local id 0
                 # landmine (`.?` truthiness on a boxed `i64?` collapses
@@ -223,10 +268,6 @@ class GcSafetyAnalyzer:
                                     base_id_v  # Use base local as type proxy
                                 )
 
-                                # Record write site for barrier analysis
-                                self.barrier_analysis.record_write(WriteSite.field_write(
-                                    point, 0, field_idx, 0
-                                ))
                             case None:
                                 pass_do_nothing
                     case None:
@@ -247,9 +288,13 @@ class GcSafetyAnalyzer:
                     case None:
                         pass_do_nothing
 
+            case StoreGlobal(_, value):
+                if val local_id = self.operand_local(value):
+                    self.escape_analysis.record_global_store(local_id)
+
             # Call (potential GC point)
-            case Call(dest, callee, args, _):
-                self.root_analysis.record_gc_point(GcPoint.call(point))
+            case Call(_, _, args):
+                self.root_analysis.record_gc_point(gcpoint_call(point))
 
                 # Arguments may escape
                 for arg in args:
@@ -282,12 +327,20 @@ class GcSafetyAnalyzer:
     fn operand_local(operand: MirOperand) -> i64?:
         """Extract local ID from operand."""
         match operand.kind:
-            case Copy(local):
-                local.id
-            case Move(local):
-                local.id
+            case Copy(local) | Move(local):
+                Some(local.id)
             case _:
                 None
+
+    fn operand_type_id(operand: MirOperand) -> i64:
+        match operand.kind:
+            case Copy(local) | Move(local):
+                if self.local_type_ids.contains_key(local.id):
+                    self.local_type_ids[local.id]
+                else:
+                    0
+            case Const(_, type_):
+                self.type_to_id(type_)
 
     fn type_to_id(ty: MirType) -> i64:
         """Convert MIR type to type ID."""
@@ -297,7 +350,7 @@ class GcSafetyAnalyzer:
             case F64: 2
             case Bool: 3
             case Ptr(_, _): 100
-            case Struct(id): id + 1000
+            case Struct(symbol): symbol.id + 1000
             case _: 0
 
     fn build_report(func_name: text) -> GcSafetyReport:
@@ -331,10 +384,8 @@ fn analyze_mir_module(module: MirModule, config: GcSafetyConfig) -> [GcSafetyRep
     var analyzer = GcSafetyAnalyzer.create(config)
     var reports: [GcSafetyReport] = []
 
-    for _for_item_0 in module.functions:
-        val name = _for_item_0[0]
-        val body = _for_item_0[1]
-        val report = analyzer.analyze_function(body)
+    for function in mir_module_functions_sorted(module):
+        val report = analyzer.analyze_function(MirBody.from_function(function))
         reports = reports.push(report)
 
     reports
