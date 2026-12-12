@@ -4,7 +4,7 @@
   pinned source ee8137482e8e. Phase 1 PASS; Phase 2 built Stage 2 (1836
   modules, Rust seed compiler, llvm backend). Sanity:
   `frontend smoke exited 139` on `native-build --entry src/compiler/bootstrap_admission/p2_add.spl`.
-- Status: fix landed (seed MIR lowering); Stage 2 re-run pending.
+- Status: fix in PR #16319 (seed MIR lowering); takes effect only after the seed is rebuilt from a pin containing it; Stage 2 re-run pending.
 
 ## Evidence (lldb, Stage 2 candidate sha256 6620ead5e716...)
 
@@ -31,7 +31,7 @@ lowering copy every value-struct element per iteration unless the loop variable
 is only read through scalar field chains. Before it, the element was bound in
 place. `d[k]` is not a scalar field read, so `k` got a fresh block and every
 struct-keyed lookup in a `keys()` loop of seed-compiled code reads nil. Not
-darwin-specific; any Stage 2 built by a seed containing 87396e4489d is affected.
+darwin-specific in mechanism (likely any Stage 2 built by a seed containing 87396e4489d; only darwin arm64 observed).
 Not fixed at origin/release/1.0.0 tip (d8ca16bcbed) before this change.
 
 ## Fix
@@ -40,3 +40,7 @@ Not fixed at origin/release/1.0.0 tip (d8ca16bcbed) before this change.
 loop variable binds the key block in place unless the body assigns through it
 (`array_move::local_never_assigned`). Regression:
 `src/compiler_rust/compiler/tests/for_dict_keys_struct_key_no_copy.rs`.
+
+Limit: only a literal `<dict>.keys()` iterable is covered. A loop over a local
+or derived key array (`val ks = d.keys(); for k in ks: d[k]`) still copies and
+still misses; widening the gate to key-position uses is open.
