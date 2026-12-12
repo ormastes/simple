@@ -644,6 +644,28 @@ static void check_mixed_word_kinds(void) {
     }
 }
 
+static int64_t count_fold_item(int64_t closure, int64_t acc, int64_t item) {
+    (void)closure;
+    return rt_value_int(rt_value_unbox_int(acc) + rt_value_is_float(item));
+}
+
+static void check_fold_ownership(void) {
+    SplArray* packed = packed_of(&sets[0]);
+    int64_t closure = rt_closure_new((int64_t)(uintptr_t)count_fold_item, 0);
+    rt_closure_set_boundary_facts(closure, (3 << 11) | 2);
+    int64_t before = rt_heap_registry_count();
+    int64_t count = rt_array_reduce(packed, rt_value_int(0), closure);
+    CHECK(rt_value_unbox_int(count) == rt_array_len(packed), "fold consumes each packed float");
+    CHECK(rt_heap_registry_count() == before, "consumed packed fold items do not accumulate");
+
+    int64_t init = rt_value_float(2.0);
+    int64_t token = rt_float_unscoped_token(init);
+    int64_t other = rt_value_float(2.0);
+    CHECK(rt_float_release_fresh_unless_returned(token, init) == 0, "empty fold keeps the returned init");
+    CHECK(rt_float_release_fresh_unless_returned(token, other) == 1, "equal floats in distinct boxes retain distinct ownership");
+    CHECK(rt_float_release_fresh(other) == 1, "fold result remains owned");
+}
+
 static void check_accounting(void) {
     int64_t count0 = rt_heap_registry_count();
     int64_t allocs0 = atomic_load_explicit(&rt_core_heap_total_allocs, memory_order_relaxed);
@@ -738,6 +760,7 @@ int main(void) {
     check_traps();
     check_mixed_word_kinds();
     check_accounting();
+    check_fold_ownership();
     check_data_pointer();
     check_threads();
 #endif

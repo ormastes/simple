@@ -849,6 +849,13 @@ pub extern "C" fn rt_float_release_fresh(value: RuntimeValue) -> i64 {
     1
 }
 
+/// A fold on an empty array returns its initializer. Compare tagged identities
+/// before releasing, so that the returned box keeps its original owner.
+#[no_mangle]
+pub extern "C" fn rt_float_release_fresh_unless_returned(token: RuntimeValue, result: RuntimeValue) -> i64 {
+    if token.to_raw() == result.to_raw() { 0 } else { rt_float_release_fresh(token) }
+}
+
 /// `rt_enum_new` with the header flags of the enum being copied.
 #[inline]
 pub(crate) fn enum_new_with_flags(enum_id: u32, discriminant: u32, payload: RuntimeValue, flags: u16) -> RuntimeValue {

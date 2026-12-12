@@ -5451,6 +5451,11 @@ int64_t rt_float_release_fresh(int64_t value) {
     return 1;
 }
 
+/* An empty fold returns its initializer. Keep ownership with that result. */
+int64_t rt_float_release_fresh_unless_returned(int64_t token, int64_t result) {
+    return token == result ? 0 : rt_float_release_fresh(token);
+}
+
 /* Todo 1124: the ownership token of a float box, taken right after the box
  * is made: the value itself when it is a HeapFloat owned by no transient
  * scope (scope id 0), else 0, which rt_float_release_fresh refuses. A scope
@@ -15677,8 +15682,16 @@ int64_t rt_array_reduce(SplArray* array, int64_t init, int64_t closure_value) {
     if (!func_ptr) return init;
     RtArrayFoldFn func = (RtArrayFoldFn)(uintptr_t)func_ptr;
     int64_t acc = init;
+    const int64_t facts = rt_closure_boundary_facts(closure_value);
+    /* Bits 11..14 encode arity + 1. Parameter 1 is the element. */
+    const int consumes_item = ((facts >> 11) & 15) == 3 && (facts & 2);
     for (int64_t i = 0; i < rt_array_len(array); i++) {
-        acc = func(closure_value, acc, spl_core_array_value_at(array, i));
+        RtCoreArray* a = rt_core_array_ptr(array);
+        int packed_item = consumes_item && a && (a->flags & RT_CORE_ARRAY_FLAG_F64_PACKED);
+        int64_t item = spl_core_array_value_at(array, i);
+        int64_t item_token = packed_item ? rt_float_unscoped_token(item) : 0;
+        acc = func(closure_value, acc, item);
+        if (item_token) rt_float_release_fresh(item_token);
     }
     return acc;
 }

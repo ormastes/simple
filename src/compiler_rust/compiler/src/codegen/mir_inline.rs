@@ -1063,8 +1063,8 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
             }
         };
         // (block, index of the instruction that makes the box, index of its
-        // last use, box).
-        let mut inserts: Vec<(usize, usize, usize, VReg)> = Vec::new();
+        // last use, box, optional result that may alias the box).
+        let mut inserts: Vec<(usize, usize, usize, VReg, Option<VReg>)> = Vec::new();
         for (bi, block) in func.blocks.iter().enumerate() {
             let consumed_by = |v: VReg, at: usize, unbox_only: bool| -> bool {
                 match &block.instructions[at] {
@@ -1092,11 +1092,8 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                     // `init` (empty array) or `f`'s last result. With `f`
                     // created here and answering only fresh values, the
                     // answer dies once its only use (non-retaining, same
-                    // block) has read it. `init` itself is NOT released: on
-                    // a non-empty array it is a second box, but on an empty
-                    // one it IS the answer, and a second release naming an
-                    // already-freed address could free another thread's
-                    // reuse of it.
+                    // block) has read it. Release a consumed initializer only
+                    // when the result is a different tagged value.
                     if matches!(func_name.as_str(), "Array.reduce" | "Array.fold") && args.len() == 2 {
                         let facts = bindings
                             .resolve(args[1])
@@ -1111,7 +1108,10 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                         if let (true, Some(facts), Some(at)) = (own_init, facts, only_use_after(*answer, bi, ii)) {
                             if facts.consumed_params.len() == 2 && facts.fresh_result && consumed_by(*answer, at, false)
                             {
-                                inserts.push((bi, ii, at, *answer));
+                                inserts.push((bi, ii, at, *answer, None));
+                                if facts.consumed_params[0] {
+                                    inserts.push((bi, box_floats[&args[0]].1, ii, args[0], Some(*answer)));
+                                }
                             }
                         }
                     }
@@ -1128,7 +1128,7 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                             MirInst::Call { target, args, .. }
                                 if PRINT_NON_RETAINING.contains(&target.name()) && args.contains(dest)
                         ) {
-                            inserts.push((bi, ii, at, *dest));
+                            inserts.push((bi, ii, at, *dest, None));
                         }
                     }
                     continue;
@@ -1141,7 +1141,7 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                     if let Some(r) = *dest {
                         if let Some(at) = only_use_after(r, bi, ii) {
                             if consumed_by(r, at, true) {
-                                inserts.push((bi, ii, at, r));
+                                inserts.push((bi, ii, at, r, None));
                             }
                         }
                     }
@@ -1157,7 +1157,7 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                 for (i, &arg) in args.iter().enumerate().skip(1) {
                     if facts.consumed_params[i - 1] && params[i] == crate::hir::TypeId::ANY && box_only_for(arg, bi, ii)
                     {
-                        inserts.push((bi, box_floats[&arg].1, ii, arg));
+                        inserts.push((bi, box_floats[&arg].1, ii, arg, None));
                     }
                 }
                 // A fresh return can have been created before callee cleanup.
@@ -1166,7 +1166,7 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                 if let (Some(r), true, true) = (*dest, facts.fresh_result && *stable, *ret == crate::hir::TypeId::ANY) {
                     if let Some(at) = only_use_after(r, bi, ii) {
                         if consumed_by(r, at, false) {
-                            inserts.push((bi, ii, at, r));
+                            inserts.push((bi, ii, at, r, None));
                         }
                     }
                 }
@@ -1175,7 +1175,7 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
         // The token right after the box is made, the release of the token
         // right after the box's only use; back to front so indices stay valid.
         let mut edits: Vec<(usize, usize, MirInst)> = Vec::new();
-        for (bi, made, at, v) in inserts {
+        for (bi, made, at, v, returned) in inserts {
             let token = func.new_vreg();
             edits.push((
                 bi,
@@ -1186,13 +1186,17 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
                     args: vec![v],
                 },
             ));
+            let (release, args) = match returned {
+                Some(result) => ("rt_float_release_fresh_unless_returned", vec![token, result]),
+                None => ("rt_float_release_fresh", vec![token]),
+            };
             edits.push((
                 bi,
                 at + 1,
                 MirInst::Call {
                     dest: None,
-                    target: CallTarget::from_name("rt_float_release_fresh"),
-                    args: vec![token],
+                    target: CallTarget::from_name(release),
+                    args,
                 },
             ));
         }
