@@ -1,0 +1,673 @@
+#!/bin/sh
+# Ratchet: a plain (non-`mut`) parameter must not be mutated.
+#
+# Language decision (owner, 2026-12-12; doc/04_architecture/language/
+# memory_model_implementation.md:22,46-54,363): a bare parameter `x: T` is
+# READ-ONLY for every type -- structs, arrays, dicts and classes alike -- and a
+# `mut x: T` parameter is in/out (the caller sees the writes). Mutating a plain
+# parameter becomes a compile error once the tree is migrated. Until then this
+# gate freezes the existing sites (scripts/check/plain_param_mutation_baseline.txt)
+# and FAILs any NEW one, so the migration only moves forward. The pure-Simple
+# frontend reports the same class as warning W1006 (hir_frontend_diagnostics);
+# this gate is the whole-tree, binary-free counterpart. It only FLAGS.
+#
+# Fix a flagged site by declaring the parameter `mut` (and passing it as such
+# at the call sites), or by copying it into a local (`var local = p`).
+#
+# DETECTION (static, text-level, one awk pass for the type table, one for the
+# sites; src/**/*.spl and test/**/*.spl, `vendor/` and `compiler_rust/` trees
+# excluded). For every `fn`/`me` header, each parameter without `mut`/`iso`/`~`
+# (and whose type is not `mut T`, `iso T`, `~T`, `@T`, `&T`, `*T`, `-T`) is
+# checked in the function's indented body. A parameter rebound in the body
+# (`var|val|let p`, `for p in`, lambda `\p`) is skipped. Scalar and enum typed
+# parameters are skipped. Flagged operations:
+#   field-write        p.f = v / p.f += v ...        (line-leading statement)
+#   index-assign       p[i] = v
+#   field-index-assign p.f[i] = v / p[i].f = v
+#   me-method          p.m(..) where the parameter's declared type is a class
+#                      or struct of the scanned tree that declares `me m`
+#                      (a `fn m` is read-only and is not flagged)
+#   container-op       p.push(..) / insert / remove / pop / clear / extend /
+#                      append / set / put / add / sort / reverse / ... in ANY
+#                      position. Measured on the seed 2026-12-12: push, sort
+#                      and reverse mutate the receiver in place and also return
+#                      it, so `val c = p.push(v)`, `return p.sort()` and
+#                      `xs = xs.push(v)` all change the caller's array.
+#   container-op-via-field  the same on a field chain (p.items.push(..))
+#
+# KNOWN BLIND SPOTS (not flagged, by design): writes through an alias
+# (`val q = p; q.x = 1`), inline `if c: p.x = 1` assignments, `me` methods
+# reached through a field chain (`p.inner.bump()`), methods of types the tree
+# does not declare, generic `T` parameters, and rebinding the parameter itself
+# (`p = other`). Comments after ` # ` are ignored; string contents are not.
+# The type table is keyed by bare type NAME: when two same-named types in the
+# tree declare a method once as `me` and once as `fn`, `me` wins, so a call of
+# the other type's `fn` is over-reported (see --summary for the population).
+#
+# Usage:
+#   sh scripts/check/check-plain-param-mutation-ratchet.shs [--root DIR]
+#   sh scripts/check/check-plain-param-mutation-ratchet.shs --rev <sha> [--base <sha>]
+#   sh scripts/check/check-plain-param-mutation-ratchet.shs --selftest
+#   sh scripts/check/check-plain-param-mutation-ratchet.shs --generate-baseline
+#   ... --list     also print every flagged site (baselined ones included)
+#   ... --summary  also print per-operation and per-parameter counts
+#
+#   --root DIR   scan the working tree under DIR (default: the repo root).
+#   --rev SHA    scan COMMITTED content of SHA (private index + checkout-index,
+#                core.quotePath=false so non-ASCII paths are kept;
+#                never the working copy); the baseline is read from SHA too. In
+#                a blob-filtered clone missing blobs are fetched in ONE batch; a
+#                failed fetch is ERROR, never a pass.
+#   --base SHA   with --rev: a site that is not baselined is still accepted when
+#                it already exists at `git merge-base SHA REV`, so a branch cut
+#                before a site was baselined is not blamed for it.
+#
+# Baseline: scripts/check/plain_param_mutation_baseline.txt, one key per line
+# `path|fn|param|op|n` (op = kind:chain, n = occurrence of that key prefix in
+# the file; no line numbers, so it survives line moves). A baselined site that
+# is gone is STALE and also FAILs, so the list only shrinks: a migration PR
+# that adds `mut` removes its rows in the same commit (`--generate-baseline`,
+# reviewed). `--generate-baseline` keeps the file's `#` comment lines.
+#
+# Verdict (last stdout line):
+#   PASS — <n> file(s) checked ..., <k> grandfathered site(s), 0 new, 0 stale  exit 0
+#   FAIL — <n> file(s) checked ...; new: <file:line ..>; stale: <keys>         exit 1
+#   ERROR — nothing was checked (<reason>)                                     exit 2
+set -u
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+export LC_ALL=C
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$script_dir/../.." && pwd)
+baseline_name="scripts/check/plain_param_mutation_baseline.txt"
+mode=scan
+rev=""
+base=""
+list=0
+summary=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--root needs a value)"; exit 2; }; root=$2; shift 2 ;;
+        --rev) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--rev needs a value)"; exit 2; }; rev=$2; shift 2 ;;
+        --base) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (--base needs a value)"; exit 2; }; base=$2; shift 2 ;;
+        --selftest) mode=selftest; shift ;;
+        --generate-baseline) mode=generate; shift ;;
+        --list) list=1; shift ;;
+        --summary) summary=1; shift ;;
+        *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+work=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work"; exit 2' INT TERM
+
+# in_scope_awk: the path filter shared by detect and materialize.
+in_scope_awk='function in_scope(p) { return p ~ /\.spl$/ && p ~ /^(src|test)\// && p !~ /(^|\/)(vendor|compiler_rust|\.xdgcache)\// }'
+
+# detect <tree> <out> : one line per flagged site in <out>, TAB-separated:
+#   key  path:line  op  code
+# <out>.files gets the number of files in scope. Returns non-zero when a tool
+# failed (the caller turns that into ERROR).
+detect() {
+    d_tree=$1; d_out=$2
+    (cd "$d_tree" && find src test -type f -name '*.spl' 2>/dev/null) |
+        awk "$in_scope_awk"' in_scope($0)' | sort > "$d_out.list"
+    wc -l < "$d_out.list" | tr -d ' ' > "$d_out.files"
+    : > "$d_out"
+    [ -s "$d_out.list" ] || return 0
+    # Pass T: global type table. K <name> <class|struct|enum>; M <type> <method> <fn|me>.
+    (cd "$d_tree" && tr '\n' '\0' < "$d_out.list" | xargs -0 awk '
+        FNR == 1 { cur = "" }
+        {
+            ln = $0
+            if (ln !~ /^[ \t]/ && match(ln, /^((pub|export) )*(class|struct|impl|trait|extend|enum)[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) {
+                h = substr(ln, 1, RLENGTH)
+                sub(/^((pub|export) )*/, "", h)
+                split(h, w, /[ \t]+/)
+                if (w[1] == "class" || w[1] == "struct" || w[1] == "enum") print "K\t" w[2] "\t" w[1]
+                cur = w[2]
+                next
+            }
+            if (ln != "" && ln !~ /^[ \t]/ && ln !~ /^#/) cur = ""
+            if (cur != "" && ln ~ /^[ \t]+/ && (index(ln, "fn") || index(ln, "me")) && match(ln, /^[ \t]+((pub|export|static|async|extern|inline|override)[ \t]+)*(fn|me)[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*(<[^()]*>)?[ \t]*\(/)) {
+                h = substr(ln, 1, RLENGTH)
+                sub(/^[ \t]+/, "", h)
+                while (match(h, /^(pub|export|static|async|extern|inline|override)[ \t]+/)) h = substr(h, RLENGTH + 1)
+                split(h, w, /[ \t(<]+/)
+                print "M\t" cur "\t" w[2] "\t" w[1]
+            }
+        }') > "$d_out.types"
+    t_rc=$?
+    [ "$t_rc" -eq 0 ] || return "$t_rc"
+    # Pass S: sites.
+    (cd "$d_tree" && tr '\n' '\0' < "$d_out.list" | xargs -0 awk -v TYPES="$d_out.types" '
+        function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+        function lead(s,   t) { t = s; sub(/^[ \t\r\f\v]+/, "", t); return length(s) - length(t) }
+        function classify(t,   b) {
+            t = trim(t); TB = ""
+            if (t == "") return "untyped"
+            if (t ~ /^[\[{]/) return "container"
+            if (!match(t, /^[A-Za-z_][A-Za-z0-9_]*/)) return "other"
+            b = substr(t, 1, RLENGTH); TB = b
+            if (b in CBASE) return "container"
+            if (b in SCALAR) return "scalar"
+            if (!(b in KMASK)) return "unknown"
+            if (KMASK[b] == 1) return "class"
+            if (KMASK[b] == 2) return "struct"
+            if (KMASK[b] == 4) return "enum"
+            return "ambiguous"
+        }
+        function shadowed(nm, nb,   k, l, wb, we) {
+            wb = "(^|[^A-Za-z0-9_])"; we = "([^A-Za-z0-9_]|$)"
+            for (k = 1; k <= nb; k++) {
+                l = BODY[k]
+                if (index(l, nm) == 0 || (!index(l, "va") && !index(l, "let") && !index(l, "for") && !index(l, "\\"))) continue
+                if (l ~ (wb "(var|val|let)[ \t]+" nm we)) return 1
+                if (l ~ (wb "for[ \t]+\\(?([A-Za-z0-9_, ]*[ ,])?" nm "([ ,)][A-Za-z0-9_, )]*)?[ \t]+in" we)) return 1
+                if (l ~ ("\\\\" nm we)) return 1
+            }
+            return 0
+        }
+        function norm(ch) { gsub(/\[[^]]*\]/, "[]", ch); return ch }
+        function emit(path, lno, fname, nm, op, code,   pfx) {
+            pfx = path "|" fname "|" nm "|" op
+            OCC[pfx]++
+            code = trim(code)
+            if (length(code) > 120) code = substr(code, 1, 120)
+            printf "%s|%d\t%s:%d\t%s\t%s\n", pfx, OCC[pfx], path, lno, op, code
+        }
+        function scan_param(path, fname, nm, ty, nb,   tk, tb, k, code, cut, rest, m, mt, ch, meth, mk, kind, pre, off, a, nxt, chain) {
+            if (shadowed(nm, nb)) return
+            tk = classify(ty); tb = TB
+            if (tk == "scalar" || tk == "enum") return
+            for (k = 1; k <= nb; k++) {
+                code = BODY[k]
+                cut = index(code, " # ")
+                if (cut > 0) code = substr(code, 1, cut - 1)
+                if (!index(code, nm ".") && !index(code, nm "[")) continue
+                if (match(code, "^[ \t]*" nm "(\\.[A-Za-z_][A-Za-z0-9_]*|\\[[^]]*\\])+[ \t]*(<<=|>>=|\\+=|-=|\\*=|/=|%=|\\|=|&=|\\^=|=)")) {
+                    nxt = substr(code, RSTART + RLENGTH, 1)
+                    if (nxt != "=") {
+                        a = substr(code, RSTART, RLENGTH)
+                        sub("^[ \t]*" nm, "", a)
+                        sub(/[ \t]*(<<=|>>=|\+=|-=|\*=|\/=|%=|\|=|&=|\^=|=)$/, "", a)
+                        chain = a
+                        if (chain ~ /\]$/ && index(chain, ".") == 0) kind = "index-assign"
+                        else if (chain ~ /\]$/) kind = "field-index-assign"
+                        else kind = "field-write"
+                        emit(path, BLNO[k], fname, nm, kind ":" norm(chain), BODY[k])
+                        continue
+                    }
+                }
+                off = 0; rest = code
+                while (match(rest, nm "(\\.[A-Za-z_][A-Za-z0-9_]*|\\[[^]]*\\])*\\.[A-Za-z_][A-Za-z0-9_]*\\(")) {
+                    m = substr(rest, RSTART, RLENGTH)
+                    pre = substr(code, 1, off + RSTART - 1)
+                    off = off + RSTART + RLENGTH - 1
+                    rest = substr(rest, RSTART + RLENGTH)
+                    if (pre ~ /[A-Za-z0-9_.]$/) continue
+                    mt = substr(m, length(nm) + 1, length(m) - length(nm) - 1)
+                    meth = mt; sub(/^.*\./, "", meth)
+                    ch = substr(mt, 1, length(mt) - length(meth) - 1)
+                    if (ch == "" && (tk == "class" || tk == "struct" || tk == "ambiguous")) {
+                        mk = ((tb SUBSEP meth) in METH) ? METH[tb, meth] : ""
+                        if (mk == "me") { emit(path, BLNO[k], fname, nm, "me-method:." meth, BODY[k]); continue }
+                        if (mk == "fn") continue
+                        if (!(meth in COPS)) continue
+                        kind = "container-op-unresolved-method"
+                    } else if (meth in COPS) {
+                        kind = (ch == "") ? "container-op" : "container-op-via-field"
+                    } else continue
+                    emit(path, BLNO[k], fname, nm, kind ":" norm(ch) "." meth, BODY[k])
+                }
+            }
+        }
+        function split_params(s,   n, d, c, ch, cur) {
+            n = 0; d = 0; cur = ""
+            for (c = 1; c <= length(s); c++) {
+                ch = substr(s, c, 1)
+                if (ch == "(" || ch == "[" || ch == "{" || ch == "<") d++
+                else if (ch == ")" || ch == "]" || ch == "}" || ch == ">") d--
+                if (ch == "," && d == 0) { PARTS[++n] = cur; cur = "" }
+                else cur = cur ch
+            }
+            if (trim(cur) != "") PARTS[++n] = cur
+            return n
+        }
+        function process(path, n,   i, j, ln, h, ind, fname, sig, depth, buf, c, ch, np, q, raw, nm, ty, pre, b, nb, PN, PT, npar, seen, hit) {
+            i = 1
+            while (i <= n) {
+                ln = L[i]
+                if ((!index(ln, "fn") && !index(ln, "me ") && !index(ln, "me\t")) || !match(ln, /^[ \t]*((pub|export|static|async|extern|inline|override)[ \t]+)*(fn|me)[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*(<[^()]*>)?[ \t]*\(/)) { i++; continue }
+                h = substr(ln, 1, RLENGTH); sig = substr(ln, RLENGTH + 1)
+                ind = lead(h)
+                h = substr(h, ind + 1)
+                while (match(h, /^(pub|export|static|async|extern|inline|override)[ \t]+/)) h = substr(h, RLENGTH + 1)
+                split(h, w, /[ \t(<]+/); fname = w[2]
+                j = i; depth = 1; buf = ""
+                while (1) {
+                    for (c = 1; c <= length(sig); c++) {
+                        ch = substr(sig, c, 1)
+                        if (ch == "(") depth++
+                        else if (ch == ")") { depth--; if (depth == 0) break }
+                        buf = buf ch
+                    }
+                    if (depth == 0 || j >= n || j - i > 30) break
+                    j++; sig = L[j]; buf = buf " "
+                }
+                npar = 0
+                for (q in PARTS) delete PARTS[q]
+                np = split_params(buf)
+                for (q = 1; q <= np; q++) {
+                    raw = PARTS[q]
+                    c = index(raw, "="); if (c > 0) raw = substr(raw, 1, c - 1)
+                    raw = trim(raw)
+                    if (raw == "" || raw == "self") continue
+                    if (raw !~ /^(mut[ \t]+|iso[ \t]+|~)?[A-Za-z_][A-Za-z0-9_]*[ \t]*(:.*)?$/) continue
+                    if (raw ~ /^(mut[ \t]+|iso[ \t]+|~)/) continue
+                    match(raw, /^[A-Za-z_][A-Za-z0-9_]*/)
+                    nm = substr(raw, 1, RLENGTH); ty = substr(raw, RLENGTH + 1)
+                    ty = trim(ty); if (ty ~ /^:/) ty = trim(substr(ty, 2))
+                    if (nm == "self") continue
+                    if (ty ~ /^(mut([^A-Za-z0-9_]|$)|iso([^A-Za-z0-9_]|$)|~|@|&|\*|-)/) continue
+                    if (!(nm in seen)) { PN[++npar] = nm }
+                    seen[nm] = 1; PT[nm] = ty
+                }
+                for (q in seen) delete seen[q]
+                b = j + 1; nb = 0
+                for (q in BODY) delete BODY[q]
+                while (b <= n) {
+                    ln = L[b]
+                    match(ln, /^[ \t\r\f\v]*/); c = RLENGTH
+                    if (c == length(ln) || substr(ln, c + 1, 1) == "#") { b++; continue }
+                    if (c <= ind) break
+                    BODY[++nb] = ln; BLNO[nb] = b; b++
+                }
+                i = j + 1
+                if (npar == 0 || nb == 0) continue
+                for (q = 1; q <= npar; q++) scan_param(path, fname, PN[q], PT[PN[q]], nb)
+            }
+        }
+        BEGIN {
+            while ((getline t < TYPES) > 0) {
+                split(t, f, "\t")
+                if (f[1] == "K") {
+                    bit = (f[3] == "class") ? 1 : (f[3] == "struct") ? 2 : 4
+                    if (!(f[2] in KMASK)) KMASK[f[2]] = 0
+                    if (int(KMASK[f[2]] / bit) % 2 == 0) KMASK[f[2]] += bit
+                } else if (f[1] == "M") {
+                    if (METH[f[2], f[3]] != "me") METH[f[2], f[3]] = f[4]
+                }
+            }
+            close(TYPES)
+            nops = split("push pop insert remove clear append extend push_front pop_front push_back pop_back remove_at sort reverse truncate retain drain put set add delete swap fill resize shift unshift", o, " ")
+            for (q = 1; q <= nops; q++) COPS[o[q]] = 1
+            split("List Dict Map Set Array Vec HashMap HashSet Deque Queue", o, " ")
+            for (q in o) CBASE[o[q]] = 1
+            split("text str i64 i32 u8 u32 u64 f64 f32 bool int float String", o, " ")
+            for (q in o) SCALAR[o[q]] = 1
+        }
+        FNR == 1 && NR > 1 { process(prev, cnt) }
+        FNR == 1 { prev = FILENAME; cnt = 0; for (q in OCC) delete OCC[q] }
+        { L[++cnt] = $0 }
+        END { if (NR > 0) process(prev, cnt) }
+    ') > "$d_out.raw"
+    s_rc=$?
+    # xargs exits 123 when any awk invocation failed; awk prints nothing then.
+    [ "$s_rc" -eq 0 ] || return "$s_rc"
+    sort "$d_out.raw" > "$d_out"
+    return 0
+}
+
+# promisor_remote <repo> : the promisor remote of a blob-filtered clone, or nothing.
+promisor_remote() {
+    p_r=$(git -C "$1" config --get-regexp '^remote\..*\.promisor$' 2>/dev/null |
+        awk '$2 == "true" { n = $1; sub(/^remote\./, "", n); sub(/\.promisor$/, "", n); print n; exit }')
+    [ -n "$p_r" ] || p_r=$(git -C "$1" config --get extensions.partialclone 2>/dev/null)
+    printf '%s' "$p_r"
+}
+
+# materialize <repo> <rev> <dest> : committed in-scope .spl of <rev> -> <dest>.
+# Returns 0 ok, 3 when <rev> has no in-scope .spl at all, 2 on any other failure.
+materialize() {
+    m_repo=$1; m_rev=$2; m_dest=$3
+    mkdir -p "$m_dest" || return 2
+    git -C "$m_repo" -c core.quotePath=false ls-tree -r "$m_rev" -- src test > "$m_dest.tree" 2>/dev/null
+    m_rc=$?
+    [ "$m_rc" -eq 0 ] || return 2
+    awk "$in_scope_awk"' $1 != "120000" && $2 == "blob" { p = $0; sub(/^[^\t]*\t/, "", p); if (in_scope(p)) print $3 }' \
+        "$m_dest.tree" | sort -u > "$m_dest.oids"
+    [ -s "$m_dest.oids" ] || return 3
+    m_remote=$(promisor_remote "$m_repo")
+    if [ -n "$m_remote" ]; then
+        git -C "$m_repo" cat-file --batch-all-objects --unordered \
+            --batch-check='%(objectname)' 2>/dev/null | sort -u > "$m_dest.have"
+        comm -23 "$m_dest.oids" "$m_dest.have" > "$m_dest.missing"
+        rm -f "$m_dest.have"
+        if [ -s "$m_dest.missing" ]; then
+            git -C "$m_repo" -c fetch.negotiationAlgorithm=noop fetch "$m_remote" \
+                --no-tags --no-write-fetch-head --recurse-submodules=no \
+                --filter=blob:none --quiet --stdin < "$m_dest.missing" >&2
+            m_rc=$?
+            [ "$m_rc" -eq 0 ] || return 2
+        fi
+    fi
+    awk "$in_scope_awk"' $1 != "120000" && $2 == "blob" { p = $0; sub(/^[^\t]*\t/, "", p); if (in_scope(p)) print p }' \
+        "$m_dest.tree" > "$m_dest.paths"
+    m_abs=$(cd "$m_dest" && pwd) || return 2
+    GIT_INDEX_FILE="$m_abs.index" git -C "$m_repo" -c core.sparseCheckout=false read-tree "$m_rev" 2>/dev/null
+    m_rc=$?
+    [ "$m_rc" -eq 0 ] || return 2
+    GIT_INDEX_FILE="$m_abs.index" git -C "$m_repo" -c core.sparseCheckout=false -c core.autocrlf=false \
+        checkout-index --prefix="$m_abs/" --stdin < "$m_dest.paths" 2>/dev/null
+    m_rc=$?
+    rm -f "$m_abs.index"
+    [ "$m_rc" -eq 0 ] || return 2
+    m_want=$(wc -l < "$m_dest.paths" | tr -d ' ')
+    m_got=$( (cd "$m_dest" && find src test -type f -name '*.spl' 2>/dev/null) | wc -l | tr -d ' ')
+    [ "$m_want" -eq "$m_got" ] || return 2
+    return 0
+}
+
+# load_baseline <file-or-empty> <out> : sorted keys, comments/blank dropped.
+load_baseline() {
+    : > "$2"
+    [ -n "$1" ] && [ -f "$1" ] && grep -v -E '^(#|$)' "$1" | sort -u > "$2"
+    return 0
+}
+
+# print_summary <detect-out> : per-op and per-parameter counts (stdout).
+print_summary() {
+    awk -F '\t' '{ op = $3; sub(/:.*/, "", op); n[op]++; split($1, k, "|"); p[k[1] "|" k[2] "|" k[3]] = 1 }
+        END { for (o in n) printf "summary: op %s %d\n", o, n[o]; c = 0; for (q in p) c++; printf "summary: params %d sites %d\n", c, NR }' "$1" | sort
+}
+
+# scan <repo-or-tree> <rev-or-empty> <base-or-empty> <baseline-override-or-empty>
+# Prints diagnostics + the verdict line. Returns 0/1/2.
+scan() {
+    s_root=$1; s_rev=$2; s_base=$3; s_blfile=$4
+    s_w=$(mktemp -d "$work/scan.XXXXXX") || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
+    s_has_bl=0
+    if [ -n "$s_rev" ]; then
+        s_sha=$(git -C "$s_root" rev-parse --verify --quiet "$s_rev^{commit}" 2>/dev/null)
+        if [ -z "$s_sha" ]; then
+            echo "ERROR — nothing was checked (revision $s_rev does not resolve to a commit in $s_root)"
+            return 2
+        fi
+        materialize "$s_root" "$s_sha" "$s_w/tree"
+        s_rc=$?
+        if [ "$s_rc" -eq 3 ]; then
+            echo "ERROR — nothing was checked (0 in-scope .spl files under src/ test/ at $s_sha)"
+            return 2
+        elif [ "$s_rc" -ne 0 ]; then
+            echo "ERROR — nothing was checked (could not read committed src/ test/ of $s_sha; in a blob-filtered clone the batched blob fetch failed)"
+            return 2
+        fi
+        s_tree="$s_w/tree"
+        if [ -z "$s_blfile" ]; then
+            if git -C "$s_root" cat-file -e "$s_sha:$baseline_name" 2>/dev/null; then
+                git -C "$s_root" show "$s_sha:$baseline_name" > "$s_w/baseline.src" 2>/dev/null
+                s_rc=$?
+                [ "$s_rc" -eq 0 ] || { echo "ERROR — nothing was checked (could not read $baseline_name at $s_sha)"; return 2; }
+                s_blfile="$s_w/baseline.src"; s_has_bl=1
+            fi
+        else
+            s_has_bl=1
+        fi
+        s_where="at $(printf '%s' "$s_sha" | cut -c1-11)"
+    else
+        if [ ! -d "$s_root/src" ]; then
+            echo "ERROR — nothing was checked (no src/ under $s_root)"
+            return 2
+        fi
+        s_tree=$s_root
+        if [ -z "$s_blfile" ]; then s_blfile="$s_root/$baseline_name"; fi
+        [ -f "$s_blfile" ] && s_has_bl=1
+        s_where="in the working tree"
+    fi
+    detect "$s_tree" "$s_w/cur"
+    s_rc=$?
+    if [ "$s_rc" -ne 0 ]; then
+        echo "ERROR — nothing was checked (detector failed, exit $s_rc)"
+        return 2
+    fi
+    s_files=$(cat "$s_w/cur.files" 2>/dev/null)
+    case "$s_files" in ''|*[!0-9]*) s_files=0 ;; esac
+    if [ "$s_files" -eq 0 ]; then
+        echo "ERROR — nothing was checked (0 in-scope .spl files $s_where)"
+        return 2
+    fi
+    cut -f1 "$s_w/cur" | sort -u > "$s_w/cur.keys"
+    load_baseline "$s_blfile" "$s_w/known"
+    comm -13 "$s_w/known" "$s_w/cur.keys" > "$s_w/new"
+    comm -23 "$s_w/known" "$s_w/cur.keys" > "$s_w/stale"
+    s_note=""
+    if [ -s "$s_w/new" ] && [ -n "$s_rev" ] && [ -n "$s_base" ]; then
+        if ! git -C "$s_root" rev-parse --verify --quiet "$s_base^{commit}" >/dev/null 2>&1; then
+            echo "ERROR — nothing was checked (base $s_base does not resolve to a commit in $s_root)"
+            return 2
+        fi
+        s_mb=$(git -C "$s_root" merge-base "$s_base" "$s_sha" 2>/dev/null)
+        if [ -n "$s_mb" ] && [ "$s_mb" = "$s_sha" ]; then
+            s_pre=$(wc -l < "$s_w/new" | tr -d ' ')
+            : > "$s_w/new"
+            s_note=" ($s_pre unbaselined site(s) inherited: $(printf '%s' "$s_sha" | cut -c1-11) is an ancestor of the base, the range adds no commit)"
+        elif [ -n "$s_mb" ]; then
+            materialize "$s_root" "$s_mb" "$s_w/mbtree"
+            s_rc=$?
+            if [ "$s_rc" -eq 0 ]; then
+                detect "$s_w/mbtree" "$s_w/mb"
+                s_rc=$?
+                [ "$s_rc" -eq 0 ] || { echo "ERROR — nothing was checked (detector failed on merge base $s_mb, exit $s_rc)"; return 2; }
+                cut -f1 "$s_w/mb" | sort -u > "$s_w/mb.keys"
+                comm -23 "$s_w/new" "$s_w/mb.keys" > "$s_w/new.delta"
+                s_pre=$(( $(wc -l < "$s_w/new") - $(wc -l < "$s_w/new.delta") ))
+                mv -f "$s_w/new.delta" "$s_w/new"
+                s_note=" ($s_pre unbaselined site(s) already present at merge base $(printf '%s' "$s_mb" | cut -c1-11), not charged to this range)"
+            elif [ "$s_rc" -ne 3 ]; then
+                echo "ERROR — nothing was checked (could not read committed src/ test/ of merge base $s_mb)"
+                return 2
+            fi
+        elif [ "$s_has_bl" -eq 0 ]; then
+            s_cnt=$(wc -l < "$s_w/new" | tr -d ' ')
+            echo "note: $baseline_name is absent $s_where and no merge base with $s_base is reachable; $s_cnt site(s) flagged but none can be attributed to this range" >&2
+            echo "PASS — $s_files file(s) checked $s_where, $s_cnt grandfathered site(s) (no baseline and no merge base: the branch predates the gate), 0 new, 0 stale"
+            return 0
+        fi
+    fi
+    s_total=$(wc -l < "$s_w/cur.keys" | tr -d ' ')
+    if [ "$list" -eq 1 ]; then
+        awk -F '\t' '{ printf "flagged: %s: %s  [%s] key=%s\n", $2, $4, $3, $1 }' "$s_w/cur"
+    fi
+    [ "$summary" -eq 1 ] && print_summary "$s_w/cur"
+    if [ -s "$s_w/new" ] || [ -s "$s_w/stale" ]; then
+        awk -F '\t' 'NR == FNR { want[$0] = 1; next } ($1 in want) { printf "new plain-param mutation: %s: %s  [%s] -- declare the parameter `mut` or copy it into a local\n", $2, $4, $3 }' \
+            "$s_w/new" "$s_w/cur"
+        sed 's/^/stale baseline entry (site gone, remove it): /' "$s_w/stale"
+        s_newlist=$(awk -F '\t' 'NR == FNR { want[$0] = 1; next } ($1 in want) { printf "%s%s", sep, $2; sep = " " }' "$s_w/new" "$s_w/cur")
+        s_nnew=$(wc -l < "$s_w/new" | tr -d ' ')
+        s_nstale=$(wc -l < "$s_w/stale" | tr -d ' ')
+        s_stalelist=$(head -20 "$s_w/stale" | awk '{ printf "%s%s", sep, $0; sep = " ; " }')
+        [ "$s_nstale" -gt 20 ] && s_stalelist="$s_stalelist ; ... ($s_nstale total)"
+        echo "FAIL — $s_files file(s) checked $s_where, $s_total site(s) flagged, $s_nnew new, $s_nstale stale; new: ${s_newlist:-none}; stale: ${s_stalelist:-none}$s_note"
+        return 1
+    fi
+    echo "PASS — $s_files file(s) checked $s_where, $s_total grandfathered site(s), 0 new, 0 stale$s_note"
+    return 0
+}
+
+selftest() {
+    t="$work/selftest"
+    ok=1
+    st_fail() { echo "selftest FAIL: $*" >&2; ok=0; }
+    mkdir -p "$t/clean/src/a" "$t/bad/src/a" "$t/empty/src" "$t/vendor/src/runtime/vendor/x" "$t/vendor/src/a" "$t/shadow/test/a"
+    # (a) mut params mutated, plain params only read, fn-method call: clean.
+    cat > "$t/clean/src/a/m.spl" <<'EOF'
+class Cell:
+    v: i64
+
+impl Cell:
+    fn get() -> i64:
+        self.v
+    me set(x: i64):
+        self.v = x
+
+fn ok(mut c: Cell, mut xs: [i64], p: Cell, ys: [i64], n: i64) -> i64:
+    c.v = 1
+    c.set(2)
+    xs.push(3)
+    xs[0] = 4
+    val k = p.get()
+    var zs = ys.len()
+    if p.v == 1: return n
+    return zs + k
+EOF
+    # (b) every flagged kind on plain params.
+    cat > "$t/bad/src/a/m.spl" <<'EOF'
+class Cell:
+    v: i64
+    items: [i64]
+
+impl Cell:
+    me set(x: i64):
+        self.v = x
+
+fn bad(c: Cell, xs: [i64], d: Dict<text, i64>):
+    c.v = 1
+    c.v += 2
+    xs[0] = 4
+    c.items[1] = 5
+    c.set(2)
+    xs.push(3)
+    if c.v > 0: xs.clear()
+    c.items.push(6)
+    val last = xs.pop()
+    d.remove("k")
+    return xs.sort().len()
+EOF
+    # (c) a rebound parameter is a local copy: not flagged.
+    cat > "$t/shadow/test/a/m_spec.spl" <<'EOF'
+fn shadow(xs: [i64], ys: [i64]):
+    var xs = xs
+    xs.push(1)
+    for ys in [[1]]:
+        ys.push(2)
+EOF
+    # (d) vendor trees are out of scope.
+    cp "$t/bad/src/a/m.spl" "$t/vendor/src/runtime/vendor/x/m.spl"
+    cp "$t/clean/src/a/m.spl" "$t/vendor/src/a/m.spl"
+
+    detect "$t/clean" "$t/o.clean" || st_fail "(a) detector failed"
+    [ -s "$t/o.clean" ] && st_fail "(a) clean fixture must flag nothing: $(cut -f2,3 "$t/o.clean" | tr '\n' ' ')"
+    detect "$t/bad" "$t/o.bad" || st_fail "(b) detector failed"
+    for want in "field-write:.v|1" "field-write:.v|2" "index-assign:[]|1" "field-index-assign:.items[]|1" \
+        "me-method:.set|1" "container-op:.push|1" "container-op:.clear|1" "container-op-via-field:.items.push|1" \
+        "container-op:.pop|1" "container-op:.remove|1" "container-op:.sort|1"; do
+        grep -q -F "|$want	" "$t/o.bad" || st_fail "(b) expected a $want site: $(cut -f1 "$t/o.bad" | tr '\n' ' ')"
+    done
+    [ "$(wc -l < "$t/o.bad" | tr -d ' ')" -eq 11 ] || st_fail "(b) expected exactly 11 sites, got $(wc -l < "$t/o.bad")"
+    detect "$t/shadow" "$t/o.shadow" || st_fail "(c) detector failed"
+    [ "$(cat "$t/o.shadow.files")" -eq 1 ] || st_fail "(c) test/ must be in scope"
+    [ -s "$t/o.shadow" ] && st_fail "(c) rebound params must not be flagged: $(cut -f1 "$t/o.shadow" | tr '\n' ' ')"
+    detect "$t/vendor" "$t/o.vendor" || st_fail "(d) detector failed"
+    [ "$(cat "$t/o.vendor.files")" -eq 1 ] || st_fail "(d) vendor files must be excluded from scope"
+    [ -s "$t/o.vendor" ] && st_fail "(d) vendor sites must not be flagged"
+
+    # Ratchet semantics, working-tree mode.
+    out=$(scan "$t/bad" "" "" "/dev/null"); rc=$?
+    [ "$rc" -eq 1 ] || st_fail "(e) unbaselined sites must FAIL: $out"
+    cut -f1 "$t/o.bad" > "$t/bl.bad"
+    out=$(scan "$t/bad" "" "" "$t/bl.bad"); rc=$?
+    [ "$rc" -eq 0 ] || st_fail "(f) fully baselined tree must PASS: $out"
+    out=$(scan "$t/clean" "" "" "$t/bl.bad"); rc=$?
+    [ "$rc" -eq 1 ] || st_fail "(g) stale baseline entries must FAIL: $out"
+    case "$out" in *"stale"*) ;; *) st_fail "(g) verdict must name stale entries: $out" ;; esac
+    out=$(scan "$t/empty" "" "" "/dev/null"); rc=$?
+    [ "$rc" -eq 2 ] || st_fail "(h) an empty tree must ERROR: $out"
+
+    # Committed-content mode with a merge-base delta.
+    g="$t/repo"
+    mkdir -p "$g/src/a" "$g/scripts/check"
+    st_git() { git -C "$g" -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@" >/dev/null 2>&1; }
+    if git init -q "$g" >/dev/null 2>&1; then
+        cp "$t/bad/src/a/m.spl" "$g/src/a/old.spl"
+        sed 's|^src/a/m.spl|src/a/old.spl|' "$t/bl.bad" > "$g/$baseline_name"
+        st_git add -A; st_git commit -q -m gate
+        c_gate=$(git -C "$g" rev-parse HEAD)
+        cp "$t/bad/src/a/m.spl" "$g/src/a/new.spl"
+        st_git add -A; st_git commit -q -m add-site
+        c_new=$(git -C "$g" rev-parse HEAD)
+        st_git checkout -q -b side "$c_gate"
+        : > "$g/$baseline_name"
+        st_git add -A; st_git commit -q -m drop-baseline
+        c_side=$(git -C "$g" rev-parse HEAD)
+        rm -rf "$g/src"; mkdir -p "$g/src"
+        out=$(scan "$g" "$c_gate" "" ""); rc=$?
+        [ "$rc" -eq 0 ] || st_fail "(r1) --rev with its committed baseline must PASS: $out"
+        out=$(scan "$g" "$c_new" "$c_gate" ""); rc=$?
+        [ "$rc" -eq 1 ] || st_fail "(r2) --rev adding a site must FAIL: $out"
+        case "$out" in *"src/a/new.spl"*) ;; *) st_fail "(r2) verdict must name the new file: $out" ;; esac
+        out=$(scan "$g" "$c_side" "$c_gate" ""); rc=$?
+        [ "$rc" -eq 0 ] || st_fail "(r3) a site present at the merge base must not be charged: $out"
+        out=$(scan "$g" "0000000000000000000000000000000000000001" "" ""); rc=$?
+        [ "$rc" -eq 2 ] || st_fail "(r4) an unresolvable --rev must ERROR: $out"
+        out=$(scan "$g" "$c_new" "0000000000000000000000000000000000000002" ""); rc=$?
+        [ "$rc" -eq 2 ] || st_fail "(r5) an unresolvable --base must ERROR: $out"
+    else
+        st_fail "(r0) git init failed; committed-content mode is unproven"
+    fi
+    [ "$ok" -eq 1 ]
+}
+
+selftest_fixtures=13
+. "$script_dir/lib/selftest-green-marker.shs"
+_stk=""
+[ "$mode" = selftest ] || _stk=$(selftest_marker_key "$script_dir/check-plain-param-mutation-ratchet.shs") || _stk=""
+if ! selftest_marker_hit "$_stk"; then
+    if ! selftest; then
+        echo "ERROR — nothing was checked (selftest failed)"
+        exit 2
+    fi
+    selftest_marker_record "$_stk"
+fi
+if [ "$mode" = selftest ]; then
+    echo "PASS — selftest $selftest_fixtures fixture(s)"
+    exit 0
+fi
+if [ "$mode" = generate ]; then
+    if [ -n "$rev" ]; then
+        echo "ERROR — nothing was checked (--generate-baseline writes the working tree; do not combine it with --rev)"
+        exit 2
+    fi
+    if [ ! -d "$root/src" ]; then
+        echo "ERROR — nothing was checked (no src/ under $root)"
+        exit 2
+    fi
+    detect "$root" "$work/gen"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "ERROR — nothing was checked (detector failed, exit $rc)"
+        exit 2
+    fi
+    gen_files=$(cat "$work/gen.files" 2>/dev/null)
+    case "$gen_files" in ''|0|*[!0-9]*) echo "ERROR — nothing was checked (0 in-scope .spl files under $root)"; exit 2 ;; esac
+    {
+        if [ -f "$root/$baseline_name" ] && grep -q '^#' "$root/$baseline_name"; then
+            grep '^#' "$root/$baseline_name"
+        else
+            echo "# Grandfathered mutations of plain (non-mut) parameters. Only shrink this list."
+            echo "# Key: path|fn|param|op|occurrence. See scripts/check/check-plain-param-mutation-ratchet.shs."
+        fi
+        cut -f1 "$work/gen" | sort -u
+    } > "$work/gen.out"
+    cp "$work/gen.out" "$root/$baseline_name" || { echo "ERROR — nothing was checked (could not write $baseline_name)"; exit 2; }
+    [ "$summary" -eq 1 ] && print_summary "$work/gen"
+    echo "PASS — baseline written: $baseline_name ($(cut -f1 "$work/gen" | sort -u | wc -l | tr -d ' ') site(s), $gen_files file(s) checked)"
+    exit 0
+fi
+scan "$root" "$rev" "$base" ""
+exit $?

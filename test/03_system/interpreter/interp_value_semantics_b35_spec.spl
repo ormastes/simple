@@ -2,19 +2,29 @@
 ## Task #35 track B: interpreter struct/class value-vs-reference semantics on
 ## parameter passing.
 ##
-## Settled semantics:
-##  - STRUCTS are VALUE types: callee mutations must NOT leak to the caller.
-##  - CLASSES are REFERENCE types: callee mutations MUST leak to the caller.
-##  - ARRAYS are VALUE types: copied on pass/assign.
+## Settled semantics (owner decision 2026-12-12,
+## doc/04_architecture/language/memory_model_implementation.md:22,46-54,363):
+##  - A bare parameter `x: T` is READ-ONLY for every type (struct, array,
+##    dict, class). Mutating it is warning W1006 today (pure-Simple check path,
+##    run_hir_check_diagnostics) and a compile error once the tree is migrated
+##    (ratchet: scripts/check/check-plain-param-mutation-ratchet.shs).
+##  - A `mut x: T` parameter is IN/OUT: the caller sees the callee's writes.
+##  - Local copies (`var b = a`) of STRUCTS and ARRAYS are values; CLASSES are
+##    references, so a write through any alias is visible through all.
 ##
 ## Types are named uniquely (B35 suffix) to dodge the interpreter's global
 ## type-registry same-name collision hazard (two modules defining the same
 ## struct name corrupt each other's runtime type registry).
 ##
-## STATUS: all cases pass. The former KNOWN BUG (direct field mutation of a
-## struct PARAMETER leaking to the caller) was fixed in task #91: the seed
-## interpreter tags struct-derived ClassDefs with `is_value_type` and excludes
-## value-type struct params from the Bug #19 mutable-param write-back.
+## The plain-param array push case is STAGED: it is a source snippet checked
+## for W1006 through the pure-Simple check path, not executed, because under
+## the decision it is not a valid program.
+
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.semantics.lint.hir_frontend_diagnostics.{run_hir_check_diagnostics, hir_frontend_findings_with_code, HirFrontendFinding}
 
 struct SemPointB35:
     x: i32
@@ -39,7 +49,7 @@ impl SemHolderB35:
     me bump_inner(v: i32):
         self.p.x = v
 
-# --- struct: mutate the mut param DIRECTLY; caller must NOT see it ---
+# --- struct: mutate the mut param DIRECTLY; `mut` is in/out, caller sees it ---
 fn struct_mut_param_direct_b35(mut s: SemPointB35) -> i32:
     s.x = 999
     return s.x
@@ -61,8 +71,9 @@ fn struct_reassign_whole_b35(s: SemPointB35) -> i32:
     local = SemPointB35(x: 77, y: 88)
     return local.x + local.y
 
-# --- class: mutate through the reference; caller MUST see it ---
-fn class_mutate_b35(c: SemCellB35):
+# --- class: mutate through the reference; caller MUST see it. A `me` call
+# mutates, so the parameter must be `mut` under the read-only-param decision ---
+fn class_mutate_b35(mut c: SemCellB35):
     c.set_x(777)
 
 # --- struct in array: copy element, mutate copy; array element untouched ---
@@ -72,7 +83,7 @@ fn array_struct_mutate_copy_b35(arr: [SemPointB35]) -> i32:
     return elem.x
 
 # --- nested struct inside a class: class-ref mutation leaks the nested field ---
-fn holder_mutate_nested_b35(h: SemHolderB35):
+fn holder_mutate_nested_b35(mut h: SemHolderB35):
     h.bump_inner(321)
 
 # --- class-in-array (task #112): read an element out of an array param into a
@@ -89,24 +100,24 @@ fn array_class_mutate_b35(arr: [SemArrCellB35]):
     var elem = arr[0]
     elem.set_v(777)
 
-# --- array itself (task #112): arrays are value types, copied on param bind.
-# Appending inside the callee must NOT be visible to the caller's array. ---
-fn array_append_b35(arr: [i32]):
-    arr.push(999)
+# --- array itself (task #112), STAGED: appending to a PLAIN array param is a
+# mutation of a read-only parameter. It is kept as source text and checked for
+# W1006 below instead of being executed. ---
+val array_append_plain_src_b35 = "fn array_append_b35(arr: [i32]):\n    arr.push(999)\n"
+
+fn w1006_findings_b35(src: text) -> [HirFrontendFinding]:
+    var lowering = HirLowering.with_filename("probe/b35_append.spl")
+    val hir = lowering.lower_module(parse_full_frontend(src, "probe/b35_append.spl", "probe.b35_append", Logger(level: 0)))
+    hir_frontend_findings_with_code(run_hir_check_diagnostics(hir), "W1006")
 
 describe "Task 35B - struct value semantics on parameter passing":
-    it "struct: mut-param direct field mutation does NOT leak to caller":
-        # The callee's OWN view is correct: it observes 999.
+    it "struct: mut-param direct field mutation IS visible to the caller (in/out)":
         var orig = SemPointB35(x: 1, y: 2)
         val r = struct_mut_param_direct_b35(orig)
         expect(r).to_equal(999)
-        #
-        # Fixed (task #91): structs are VALUE types, so a direct field mutation
-        # of a struct PARAMETER must NOT leak back to the caller. The seed
-        # interpreter now tags struct-derived ClassDefs with `is_value_type` and
-        # excludes value-type struct params from the Bug #19 mutable-param
-        # write-back (exec_function_inner). Classes keep reference semantics.
-        expect(orig.x).to_equal(1)
+        # `mut s: T` is an in/out parameter: the caller sees the write; fields
+        # the callee did not touch are unchanged.
+        expect(orig.x).to_equal(999)
         expect(orig.y).to_equal(2)
 
     it "struct: mutating a local copy does not leak to the caller":
@@ -174,11 +185,15 @@ describe "Task 112 - class-in-array reference semantics":
         array_class_mutate_b35(arr)
         expect(arr[0].v).to_equal(777)
 
-describe "Task 112 - array value semantics on parameter passing":
-    it "array: append inside the callee does not leak to the caller (arrays are value types)":
-        var arr: [i32] = [1, 2, 3]
-        array_append_b35(arr)
-        expect(arr.len()).to_equal(3)
+describe "Task 112 - array parameter is read-only unless `mut` (staged)":
+    it "array: push onto a plain array param is reported as W1006 by the pure-Simple check path":
+        val found = w1006_findings_b35(array_append_plain_src_b35)
+        expect(found.len()).to_equal(1)
+        expect(found[0].function_name).to_equal("array_append_b35")
+        expect(found[0].message).to_contain("read-only parameter `arr`")
+        expect(found[0].message).to_contain("`.push()`")
+        # the same body through a `mut` param is the sanctioned in/out form
+        expect(w1006_findings_b35(array_append_plain_src_b35.replace("(arr:", "(mut arr:")).len()).to_equal(0)
 
 describe "jit_class_mutation_drop - direct class field assignment through an alias":
     it "class-in-array: direct field assign through a local alias is visible via the slot":
