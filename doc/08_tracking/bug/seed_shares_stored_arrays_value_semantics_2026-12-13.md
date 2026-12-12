@@ -4,8 +4,9 @@
 **Status:** open
 **Area:** Rust seed interpreter (`src/compiler_rust/compiler/src/interpreter`)
 
-Storing an array into any of the following keeps one shared array object in the
-seed:
+The seed keeps one shared array object when an array is stored into any of the
+following, so later writes through the original binding show up in the stored
+copy:
 - a struct field
 - an array element
 - a dict value
@@ -13,21 +14,54 @@ seed:
 - a rebinding assignment (`last = a`)
 - an element store (`w[j] = r`)
 
-Later writes through the original binding then appear in the stored copy.
-Stage 2 keeps value semantics in all of these cases. Probes are `p1.spl`,
-`p2.spl` and `p3.spl` from the Fable review scratch.
+Stage 2 keeps value semantics in every one of these cases.
 
-| probe | seed | Stage 2 |
-|---|---|---|
-| `c3` struct field `p` | `[77, 20, 30]` | `[10, 2, 3]` |
-| `c5` `acc.push(row)` in a loop | `[[100,4],[100,4],[100,4]]` | `[[0,0],[1,2],[2,4]]` |
-| `d4` `Some(a)` | `[10, 80, 3]` | `[10, 2, 3]` |
-| `d6` `snaps.push(a)` | every snap `[0, 102, 103]` | per-step snapshots |
-| `d7` dict value | `[10, 20, 30]` | `[10, 2, 3]` |
-| `e4` `last = a` | `[20, 4, 6]` | `[20, 4, 3]` |
-| `e4` `w[j] = r; r[1] = 99` | `[[5,99],[6,99]]` | `[[5,0],[6,0]]` |
-| `c9` `g[bump()] = 1`, where `bump` rebinds `g` | `[7, 7, 7]` | new `[1, 7, 7]`, old `[1, 6, 9]` |
+Reproducer:
 
-The `c9` row comes from the seed writing into the array `g` held before the
-rebind. `interpreter_array_index_store_alias_direct_spec` pins only the part
-that every engine agrees on: the rebind survives.
+```
+struct P:
+    arr: [i64]
+
+fn wrap(a: [i64]) -> [i64]?:
+    Some(a)
+
+fn main() -> i64:
+    var a = [1, 2, 3]
+    a[0] = 10
+    val p = P(arr: a)
+    val outer = [a]
+    val d = {"k": a}
+    val o = wrap(a)
+    var last = [0]
+    last = a
+    a[1] = 20
+    var w = [[0, 0]]
+    var r = w[0]
+    r[0] = 5
+    w[0] = r
+    r[1] = 99
+    var shown = [0]
+    if val q = o:
+        shown = q
+    print "a={a} p={p.arr} outer={outer[0]} d={d["k"]} some={shown} last={last} w={w}"
+    0
+```
+
+Outputs (2026-12-13; Stage 2 run under `systemd-run --user --scope -p MemoryMax=10G`):
+
+```
+seed bin/local/simple:
+a=[10, 20, 3] p=[10, 20, 3] outer=[10, 20, 3] d=[10, 20, 3] some=[10, 20, 3] last=[10, 20, 3] w=[[5, 99]]
+Stage 2 83e5326c1d9ba6ca:
+a=[10, 20, 3] p=[10, 2, 3] outer=[10, 2, 3] d=[10, 2, 3] some=[10, 2, 3] last=[10, 2, 3] w=[[5, 0]]
+```
+
+Every container value was captured before `a[1] = 20` (and `w[0] = r` before
+`r[1] = 99`), so the correct value is `[10, 2, 3]` (and `[[5, 0]]`), which is
+what Stage 2 prints.
+
+The same sharing explains the seed's `[7, 7, 7]` for `g[bump()] = 1` where
+`bump` rebinds `g`: new Stage 2 gives `[1, 7, 7]`. See the evaluation-order
+section of `stage2_interp_copyout_spec_segv_over_8g_2026-12-13.md`.
+`interpreter_array_index_store_alias_direct_spec` pins only the part every
+engine agrees on.

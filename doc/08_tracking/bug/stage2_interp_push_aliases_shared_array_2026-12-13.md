@@ -6,23 +6,29 @@
 
 On Stage 2 the interpreter keeps a binding's array as a native `[Value]` handle,
 and `var c = b` stores the same handle. `push`/`append` grows that handle in
-place and then writes it back, so every alias grows too. The seed keeps value
+place and writes it back, so every alias grows too. The seed keeps value
 semantics.
 
+Reproducer:
+
 ```
-var b = [1, 2, 3]
-var c = b
-c.push(5)
-# seed:    b=[1, 2, 3]     c=[1, 2, 3, 5]
-# Stage 2: b=[1, 2, 3, 5]  c=[1, 2, 3, 5]
+fn main() -> i64:
+    var b = [1, 2, 3]
+    var c = b
+    c.push(5)
+    print "b={b} c={c}"
+    0
 ```
 
-The bug predates this lane: old Stage 2 `23f794da` and new `83e5326c` behave
-the same. Probe `p2.spl` (`d5`), from the Fable review scratch.
+Outputs (2026-12-13; Stage 2 run under `systemd-run --user --scope -p MemoryMax=10G`):
 
-An index store does not alias, because it copies once and then uses the
-in-place path guarded by `Environment.owns_array`. A fix can give `push` the
-same treatment: grow in place only when the binding owns the array, and copy
-otherwise.
+```
+seed bin/local/simple:      b=[1, 2, 3] c=[1, 2, 3, 5]
+Stage 2 83e5326c1d9ba6ca:   b=[1, 2, 3, 5] c=[1, 2, 3, 5]
+```
+
+This predates the lane: old Stage 2 `23f794da` behaves the same. An index store
+does not alias, because it copies once and then writes in place only while
+`Environment.owns_array` holds. A fix can give `push` the same treatment.
 
 See `stage2_interp_copyout_spec_segv_over_8g_2026-12-13.md`.
