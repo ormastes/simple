@@ -7,7 +7,7 @@ use app.scv.db.settlement_remote_snapshot.*
 use app.scv.db.settlement_journal_codec.*
 use app.scv.db.settlement_journal_git.{db_settlement_verify_objects, db_settlement_journal_readback}
 use app.scv.db.git_candidate.*
-use app.scv.db.git_settlement_transport.{db_git_settlement_ref_head, db_git_settlement_reconcile_history}
+use app.scv.db.git_settlement_transport.{DbGitSettlementReadback, db_git_settlement_ref_head, db_git_settlement_reconcile_history}
 use app.scv.db.receipt_index_git.*
 use app.scv.db.settlement_paged_owner.*
 use app.scv.db.settlement_paged_projection.*
@@ -165,7 +165,14 @@ fn _queue_observe_published(root: text, before: DbSettlementQueueView, index: i6
 fn _queue_publish(root: text, before: DbSettlementQueueView, index: i64, config: DbSettlementLocalConfig, paged: DbPagedPolicy?) -> Result<DbSettlementLocalResult, text>:
     var item = before.queue.items[index]
     val receipt = db_settlement_work_receipt(item)?
-    val status = db_git_settlement_reconcile_history(root, receipt.remote, receipt.previous_head, receipt.accepted_head, config.scratch_parent)
+    # The unpublished candidate exists only as retained commit bytes; the source
+    # repository never holds it, so ancestry is read back from an owned scratch.
+    val owner = db_paged_git_acquire(root, config.scratch_parent, receipt.remote, receipt.previous_head, receipt.object_format)?
+    val held = db_git_candidate_store_commit(owner, item.candidate_commit, receipt.accepted_head)
+    var status = DbGitSettlementReadback(code: "SCVDB_QUEUE_CANDIDATE", observed_head: "")
+    if held.is_ok(): status = db_git_settlement_reconcile_history(owner.scratch, receipt.remote, receipt.previous_head, receipt.accepted_head, config.scratch_parent)
+    db_git_candidate_cleanup(owner)?
+    held?
     if status.code == "published": return _queue_observe_published(root, before, index, config, paged)
     if status.code != "not_published": return Err(status.code)
     val changed_structure = item.preparation_structure != _queue_structure(config, paged)?

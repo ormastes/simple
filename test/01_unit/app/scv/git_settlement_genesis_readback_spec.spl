@@ -1,0 +1,48 @@
+use std.spec.{describe, it, expect, step}
+use app.io.mod.{cwd, dir_create, dir_remove_all, file_write, process_run}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+use app.scv.db.git_settlement_transport.{db_git_settlement_reconcile}
+
+fn genesis_git(args: [text]) -> text:
+    val (out, _err, code) = process_run("git", args)
+    expect(code).to_equal(0)
+    out.trim()
+
+fn genesis_commit(source: text, content: text) -> text:
+    expect(file_write("{source}/state.txt", content)).to_be(true)
+    genesis_git(["-C", source, "add", "state.txt"])
+    genesis_git(["-C", source, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "c"])
+    genesis_git(["-C", source, "rev-parse", "HEAD"])
+
+fn genesis_repo() -> (text, text, text, text):
+    val nonce = random_hex(8) ?? ""
+    expect(nonce.len()).to_equal(16)
+    val base = path_final_existing(cwd()).unwrap().path
+    val root = "{base}/build/test-artifacts/scv-genesis-readback-{nonce}"
+    val source = "{root}/source"
+    val remote = "{root}/remote.git"
+    expect(dir_create(root, true)).to_be(true)
+    genesis_git(["init", "-q", "--template=", source])
+    genesis_git(["init", "--bare", "-q", "--template=", remote])
+    val head = genesis_commit(source, "genesis\n")
+    genesis_git(["-C", source, "push", "-q", remote, "HEAD:refs/heads/settled"])
+    (root, source, remote, head)
+
+describe "Git settlement genesis read-back":
+    it "reads back a parentless bootstrap commit that has no previous head":
+        step("Publish a root commit and reconcile it with an empty expected head")
+        val (root, source, remote, genesis) = genesis_repo()
+        val result = db_git_settlement_reconcile(source, remote, "", genesis)
+        expect(result.code).to_equal("published")
+        expect(result.observed_head).to_equal(genesis)
+        expect(dir_remove_all(root)).to_be(true)
+
+    it "still rejects a parented candidate or a malformed oid without an expected head":
+        step("A child commit must never pass as genesis")
+        val (root, source, remote, genesis) = genesis_repo()
+        val child = genesis_commit(source, "child\n")
+        expect(db_git_settlement_reconcile(source, remote, "", child).code).to_equal("SCVDB_PARENT_MISMATCH")
+        expect(db_git_settlement_reconcile(source, remote, "", "not-an-oid").code).to_equal("SCVDB_GIT_OID")
+        expect(db_git_settlement_reconcile(source, remote, "not-an-oid", genesis).code).to_equal("SCVDB_GIT_OID")
+        expect(dir_remove_all(root)).to_be(true)
