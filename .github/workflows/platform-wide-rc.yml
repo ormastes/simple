@@ -260,7 +260,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build/platform-rc/host-cache
-          key: platform-rc-host-v2-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          key: platform-rc-host-v2-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             platform-rc-host-v2-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
             platform-rc-host-v2-linux-aarch64-
@@ -310,6 +310,7 @@ jobs:
           echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
           echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
       - name: Build fresh host compiler from target commit
+        id: host_build
         if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
         timeout-minutes: 300
         env:
@@ -321,8 +322,13 @@ jobs:
           SIMPLE_BOOTSTRAP_WHOLE_PROGRAM: ${{ inputs.whole_program || '0' }}
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
+          TMPDIR: ${{ runner.temp }}/platform-rc-host-build
+          SIMPLE_PROCESS_TREE_RSS_RECEIPT: ${{ runner.temp }}/platform-rc-host-build-owner.env
+          SIMPLE_BOOTSTRAP_RSS_CAP_MODE: monitor
         run: |
           set -euo pipefail
+          mkdir -p "$TMPDIR"
+          rm -f "$SIMPLE_PROCESS_TREE_RSS_RECEIPT"
           set -- \
             --platform linux-aarch64 \
             --compiler "${{ steps.producer.outputs.rc_bin }}" \
@@ -341,7 +347,11 @@ jobs:
           else
             set -- "$@" --no-library-units
           fi
-          sh scripts/release/cross-compile-platform-rc.shs "$@"
+          # Finish 20 minutes before the step deadline so a timed-out build is
+          # fully reaped before the always-run cache checkpoint steps begin.
+          sh scripts/bootstrap/run-process-group-timeout.shs \
+            16800 60 \
+            sh scripts/release/cross-compile-platform-rc.shs "$@"
           cp build/platform-rc/host-out/bin/simple build/platform-rc/host-compiler
           chmod +x build/platform-rc/host-compiler
       - name: Use downloaded RC directly when build_host_from_commit=false
@@ -370,20 +380,28 @@ jobs:
         id: host_cache_prep
         if: always() && (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
         continue-on-error: true
+        env:
+          HOST_BUILD_RECEIPT: ${{ runner.temp }}/platform-rc-host-build-owner.env
         run: |
-          if [ -d build/platform-rc/host-cache ]; then
-            find build/platform-rc/host-cache \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
-            if find build/platform-rc/host-cache -type f -print -quit | grep -q .; then
-              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ -f "$HOST_BUILD_RECEIPT" ] && grep -Fxq 'quiescent=1' "$HOST_BUILD_RECEIPT"; then
+            echo "quiescent=true" >> "$GITHUB_OUTPUT"
+            if [ -d build/platform-rc/host-cache ]; then
+              find build/platform-rc/host-cache \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+              if find build/platform-rc/host-cache -type f -print -quit | grep -q .; then
+                echo "has_cache=true" >> "$GITHUB_OUTPUT"
+              fi
             fi
+          else
+            echo "::warning::Host build has no quiescent process-tree receipt; refusing to clean or save its cache"
           fi
       - name: Save host compiler incremental cache
-        if: always() && (github.event_name == 'schedule' || inputs.build_host_from_commit != false) && steps.host_cache_prep.outputs.has_cache == 'true'
+        if: always() && (github.event_name == 'schedule' || inputs.build_host_from_commit != false) && steps.host_cache_prep.outputs.quiescent == 'true' && steps.host_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/platform-rc/host-cache
-          key: platform-rc-host-v2-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          key: platform-rc-host-v2-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload host compiler artifact
         uses: actions/upload-artifact@v6
         with:
