@@ -1,6 +1,6 @@
 # Seed for-in struct copy of a dict key misses the address-hashed C dict: Stage 2 SEGV (2026-12-12)
 
-**Status:** root-caused (todo 1215). The copy is a borrowed-fields copy that is never released; both SEGVs are attributed to the struct-key address-identity miss (SEGV 1 shown by register evidence, SEGV 2 inferred; the no-release finding comes from a MIR probe, not a Stage 2 run). See "Root fix".
+**Status:** root-caused (PR #16428). The copy is a borrowed-fields copy that is never released; both SEGVs are attributed to the struct-key address-identity miss (SEGV 1 shown by register evidence, SEGV 2 inferred; the no-release finding comes from a MIR probe, not a Stage 2 run). See "Root fix".
 
 ## Symptom
 
@@ -71,7 +71,7 @@ New fixtures: `pos_plain_for_index_key_write` and `pos_plain_for_array_field_met
 
 New fixtures: `pos_plain_for_array_field_index_write`, `pos_plain_for_array_field_index_field_write` (no copy) and `neg_plain_for_any_field_method` (a method on an `Any` field keeps the copy).
 
-## Root fix (todo 1215, 2026-12-12)
+## Root fix (PR #16428, 2026-12-12)
 
 **Measured first, before choosing.** A MIR probe lowered a for-in binding
 that is field-written (`v.x = 99`, so it is copied), a `val w = arr[i]` Let
