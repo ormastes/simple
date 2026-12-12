@@ -161,26 +161,35 @@ runtime (`runtime_native.c`, outside the P3 tools lane's src/app|src/lib .spl
 scope). Hazard remains live on those two lanes.
 
 
-## 2026-12-12 — C runtime fix implemented, verification pending (P1)
+## 2026-12-12 — by-value C fix attempted and WITHDRAWN; still open (P1)
 
-Root cause on the C lane: `rt_core_dict_hash` ended with
-`rt_core_dict_mix((uint64_t)k)`, so a struct key (a raw `rt_alloc` block
-tagged TAG_HEAP) hashed by ADDRESS, and `rt_core_dict_key_eq` compared it by
-identity. A field-by-field copy is a fresh block: `d[copy]` missed (nil, the
-Stage 2 SEGV in `seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12.md`)
-and `d[copy] = v` stored a duplicate key.
+Root cause on the C lane: `rt_core_dict_hash` ends with
+`rt_core_dict_mix((uint64_t)k)` and `rt_core_dict_key_eq` compares raw
+`rt_alloc` blocks by identity, so a field-by-field struct copy misses
+(`d[copy]` -> nil) and `d[copy] = v` stores a duplicate key.
 
-Fix (`src/runtime/runtime_native.c`, `rt_core_dict_struct_words` /
-`_struct_hash` / `_struct_eq`): struct keys hash and compare by value over the
-registered block's words. One definition serves both: same word count, each
-word pair equal (two struct blocks recurse; anything else uses `rt_native_eq`,
-hashed by `rt_core_dict_element_hash`, which already agrees with it). Depth
-cap `RT_CORE_DICT_HASH_MAX_DEPTH`: the hash stops at the word count, equality
-falls back to identity, so equal keys always hash equal. Type id is not
-compared (the copy is an untyped block). Lookups probe the raw registry only
-in dicts that ever held a struct key (`RT_CORE_DICT_FLAG_STRUCT_KEYS`).
-`rt_native_eq` (language `==`) is unchanged.
+PR #16430's first commit hashed and compared raw TAG_HEAP blocks by value. An
+independent review found that this broke classes. A class instance is allocated exactly like a struct (Cranelift adapter
+`AggregateKind.Struct` -> `rt_alloc` + tag 1; seed `objects.rs` /
+`closures_structs.rs` likewise), so two distinct field-equal class objects
+merged into one entry and a mutated class key became unreachable. The runtime
+records **no** struct-vs-class discriminator: `rt_struct_alloc_typed`'s id is
+`struct_runtime_type_id(name)`, a name hash with no kind, emitted only when a
+module uses struct type tests, and a struct copy is an untyped `rt_alloc`
+block that carries no id at all. The by-value code was therefore reverted, and
+the identity keying is now documented at the end of `rt_core_dict_hash`.
 
-Reproducer: `src/runtime/test/rt_dict_struct_key_hash_selfcheck.c` — 8 FAIL
-against the base runtime, 0 FAIL after. Not closed: needs the Stage 2 matrix
-(todo 1221) plus reproducer/prevention specs.
+Backend note: the sanctioned bootstrap defaults to `--backend=llvm` for
+Stage 2+. The pure-Simple LLVM lowering (`aggregate_intrinsics.spl`) yields an
+UNTAGGED struct pointer, which a TAG_HEAP-gated fix would not have touched.
+Nothing here claims to fix the Stage 2 SEGV class; that SEGV was addressed at
+its call site (`seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12.md`).
+
+Guard: `src/runtime/test/rt_dict_struct_key_hash_selfcheck.c` asserts class
+identity (two field-equal objects stay two entries; a mutated key stays
+reachable) and REPORTS the struct-copy miss as a known gap (G1 miss, G2 len=2).
+It passes on the base and on this branch, and gets 3 FAILs against the
+withdrawn by-value commit. Closing the bug needs todo 1221: a codegen-recorded
+struct-only marker. Caveats to carry into that design: a struct key mutated
+after insert becomes unreachable (the same as array keys), and a NaN field
+never compares equal under `rt_native_eq`.
