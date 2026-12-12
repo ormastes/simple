@@ -1,7 +1,7 @@
 # Stage 2 binary segfaults compiling interpreter_mut_param_copyout_spec and exceeds 8 GiB
 
 **Filed:** 2026-12-13 (todo 1214 Stage 2 verification attempt)
-**Status:** open (the SIGSEGV is fixed in `d96a160e0ff`; >6 GB RSS and the next blocker below remain)
+**Status:** open. The SIGSEGV is fixed in `d96a160e0ff`. The array-copy leak and the 709-module closure are fixed in `54a68ac094b`: xray now passes 8/8 on Stage 2, but peaks at about 9.0 GiB (9,341,228-9,514,028 KiB max RSS), so the 6 GB gate is still unmet because of per-operation interpreter garbage (see "RSS root cause and fix" below).
 **Area:** self-hosted compiler (Stage 2), HIR/enum-contract passes
 
 A Stage 2 binary was built from release `a9cc701fc80` with
@@ -145,3 +145,206 @@ These probes run `<bin> run <file>` on standalone programs. Files are in the han
   `E-RT-HAL-014 ... reaches 'compiler.hir.hir_types::new': ambiguous duplicate function identity (line 356)`.
   Here it is a warning; under the `critical` profile it would be an error. It is not
   investigated here.
+
+## RSS root cause and fix (2026-12-13, lane sub4-s2-rss)
+
+Measured on the fixed Stage 2 (`stage2_d96a160`, sha256 `23f794da428d19c2`),
+`run` under `MemoryMax=10G`, VmRSS sampled every 2 s, per-module RSS from
+`SIMPLE_MEM_SNAPSHOT_FILE`, glibc `mallinfo2` from an `LD_PRELOAD` sampler
+thread. `uordblks` tracked RSS within a few percent, so the memory was live
+allocations, not fragmentation. `heap_live_bytes` saw only about 12% of it,
+because RuntimeValue allocations are untracked.
+
+The xray spec (`macho_internal_linker_darwin_flags_xray_spec`) has two terms.
+Neither fix alone gets it under 6 GB.
+
+**1. The interpreter leaks one full array copy per element read and per index
+store. This term is what kills the run.**
+- RSS was 6.87 GB at `hir-complete`, and the first 3 examples passed. Example 4
+  (`macho_hosted_image`) then grew `mallinfo` in-use from 5.1 GB to 13.6 GB
+  within 5 s.
+- A standalone copy of example 4 (192 modules, 1.5 GB at `hir-complete`)
+  reached 10 GB inside `for index in 0..payload.len(): out[index] = payload[index]`.
+  That loop runs 49,184 iterations over a 66,250-element image.
+- Mechanism: native codegen copies an array when a `val`/`var` is bound from a
+  place (`maybe_copy_array_value`, `mir_lowering_stmts.spl`). The runtime
+  never frees the copy. Two interpreter sites did exactly that per element:
+  `eval_index_expr` (`val ae: [Value] = arr_elems`) and the index store
+  (`var updated: [Value] = elements`).
+- Micro-probes on the old Stage 2, each storing 20,000 times into a
+  20,000-element array:
+
+  | probe | peak RSS |
+  |---|---|
+  | `out[i] = 1u8` | 3.82 GB |
+  | `while` form | 4.23 GB |
+  | `out[i] = src[i]` | 7.01 GB |
+  | `[i64]` array | 3.78 GB |
+
+  A native model of the read alone gave 3.2 GB for 20,000 reads.
+- Fix (`interpreter_places.spl`, `env.spl`):
+  - Element reads pass the payload to a parameter. Parameter binding does not
+    copy.
+  - `name[i] = v` on a plain local copies once, records the binding in
+    `Environment.owned_arrays`, and writes later stores in place
+    (`_interp_array_with`, which sets the element and returns the same array).
+  - The entry is forgotten on any read of the name (`resolve_binding`,
+    `lookup`, `read_at_scope`), on any rebind (`define`, `assign`,
+    `store_binding`, `write_at_scope`), on a closure capture
+    (`snapshot_locals`) and on a scope pop. So an alias never observes an
+    in-place write.
+  - The key is evaluated before the ownership check. Compound ops go in
+    place only for Int operands.
+
+**2. The linker spec loaded the whole compiler: 709 modules.** HIR lowering
+grew RSS by about 6 MB per module, from 2.36 GB to 6.87 GB.
+- `mold.spl`/`msvc.spl` imported `link.spl` only for `LinkConfig` and
+  `LinkError`, and `link.spl` imports HM inference
+  (`compiler.types.type_infer`). That chain goes through the `compiler.hir.hir`
+  facade to all of `hir_lowering` and the frontend.
+- `backend_types.spl` imported `mir_opt/mod.spl` (48 optimizer modules) only
+  for `TargetOptContext`.
+- Fix:
+  - The types move to the leaf modules `linker/link_types.spl` and
+    `mir_opt/target_opt_context.spl`. Their old homes re-export them.
+  - 21 unused `use compiler.hir.hir_types.{Effect}` and
+    `use compiler.traits.trait_impl.{ImplBlock}` imports are dropped.
+- Effect: the xray closure fell from 709 to 296 modules, and `linker_wrapper`
+  from 662 to 244. On the old binary, RSS at `hir-complete` fell from 6.87 GB
+  to 2.25 GB. Since `run` reads these as source, no rebuild is needed.
+
+Not addressed: the roughly 6 MB per module of HIR-lowering growth itself. In
+`run` mode every non-entry module also takes `unstub_reparse`, which re-parses
+it during HIR (since `0c3ed11d681`). Specs that import the compiler
+front-to-back still exceed 6 GB, for example the 801-module copy-out spec.
+Also found: on Stage 2, `push` mutates a shared array in place, where the seed
+keeps value semantics. `var c = b; c.push(5)` also grows `b` on Stage 2 (seed: `b` unchanged).
+
+### Result on the rebuilt Stage 2 (`54a68ac094b`)
+
+Built with `bootstrap-from-scratch.sh --full-bootstrap --stop-after-stage2
+--defer-stage2-compiler-tests --jobs=1` (`VERDICT — DEFERRED ... exit=0`). The
+Stage 2 compile peaked near 1.08 GB. Binary sha256 `83e5326c1d9ba6ca...`, kept
+at `~/.claude/handover/sub4-20261213/stage2_54a68ac`. Every run used
+`MemoryMax=10G` and was run one at a time.
+
+| run | old Stage 2 `23f794da` | new Stage 2 `83e5326c` |
+|---|---|---|
+| xray spec | killed at 10G after 3/8, 628 s | **8/8 ok, 147-153 s, peak 9,341,228-9,514,028 KiB (8.9-9.1 GiB) max RSS** |
+| xray RSS at `hir-complete` | 6.87 GB | about 2.0 GB |
+| `coff_macho_alias_subsection_prevention_spec` | 2/2, 31.6 s | 2/2, 29.7 s, 0.83 GB |
+| `item4_linker_macho_dylib_spec` | 11/11, 75.3 s | 11/11, 39.1 s, 1.49 GB |
+| 20,000 stores, `out[i] = 1u8` | 3.82 GB | 0.65 GB |
+| 20,000 stores, `out[i] = src[i]` | 7.01 GB | 0.67 GB |
+| 65,536 stores, `buf[i % 4096] = 1u8` | 4.07 GB, 8.5 s | 1.98 GB, 7.3 s |
+| empty loop, 65,536 iterations | 1.22 GB | 1.22 GB (unchanged) |
+| `interpreter_array_index_store_alias_direct_spec` | 8/8 | 8/8 |
+| alias probe (`b=[9,2,3,4,5]`) | identical | identical |
+
+On the seed, the xray, alias, item4, `linker_spec` and
+`duplicate_backend_types_terminal` specs all pass after the import and leaf
+refactor. Each interpreter spec scores the same as on the base (the two
+pre-existing hotpath failures reproduce without this change), and the new
+`interpreter_backend_index_store_owned_spec` passes 4/4.
+
+**The 6 GB gate is still unmet: xray peaks at about 9.0 GiB, roughly 1 GiB under the 10G cap.** The third term is
+general per-operation garbage on the no-free runtime:
+- An empty `for` iteration (`x = x + 1`) allocates about 150 objects, roughly
+  8.7 KB requested and 12 KB RSS. Old and new binaries are identical here.
+- Each array element read or store adds about another 12 KB.
+- `LD_PRELOAD` call-site attribution (`malloc`/`calloc`/`realloc` with
+  `backtrace`, diffed against a one-iteration run) spreads the allocations over
+  `exec_stmt` (47 per iteration), `exec_assign_stmt` (47), `eval_block_body`
+  (26), `eval_expr`, `eval_for_bounded_range`, `run_loop_body_in_scope`,
+  `Environment.lookup`, and 15 `enum_new_with_flags` per iteration. They include
+  224–248 B struct copies, consistent with by-value `EvalContext`/`Result`
+  copies. No single site holds a large share, so there is no cheap targeted
+  rebuild.
+- In xray, the hosted-image examples (4 and 5) spend most of their growth in
+  byte-copy loops. `macho_hosted_sign` copies 16 pages × 4096 bytes element by
+  element and alone grows RSS about 2 GB in the ex4 probe;
+  `sha256_u8_fast_hex` itself is cheap (16 × 4 KB in 0.46 GB).
+
+Remaining known gaps in the in-place store:
+- Any read of the array forgets ownership, so `out[i] = out[i] + 1` and
+  `while i < out.len(): out[i] = ...` still copy once per store. An element
+  read or `.len()` could use `resolve_binding_peek`.
+- Field targets (`self.buf[i] = v`) and nested targets (`rows[i][j] = v`) still
+  copy.
+
+Status: still open. Next steps:
+- Free or reuse interpreter temporaries: per-iteration scope dicts and
+  by-value `EvalContext` copies. Alternatively, give the no-free runtime
+  reclamation.
+- Re-run xray once that lands, then close todo 1214 (patch
+  `todo1214_prepared.patch` is still unapplied).
+
+#### Peak RSS: how it was measured (correction, 2026-12-13 Fable review)
+
+An earlier draft said "peak 8.76 GB". That number came from VmRSS sampled every
+2 s and missed the true peak. The figures above are the kernel's peak RSS, `%M`
+of `/usr/bin/time` around `systemd-run --user --scope -p MemoryMax=10G
+<stage2> run <spec>`, in KiB (1 GiB = 1,048,576 KiB). Fable's independent
+re-run on `83e5326c` measured 8/8 in 150 s with a peak of 9,362,408 KiB
+(8.93 GiB). Repeated runs of the same build vary by about 1-2%.
+
+| xray on `83e5326c` | run 1 | run 2 |
+|---|---|---|
+| unpatched | 9,437,040 KiB, 153.5 s | 9,419,736 KiB, 149.4 s |
+| with `todo1214_prepared.patch` | 9,514,028 KiB, 153.2 s | 9,341,228 KiB, 153.5 s |
+
+Both pairs average about 9,428,000 KiB, so the patch does not move the peak
+outside run-to-run noise.
+
+#### Evaluation-order change: the index key is evaluated before the container
+
+For `name[key] = v` where `name` is a plain variable, the in-place store
+evaluates `key` before it reads `name`. It does this so a key that reads the
+array forgets ownership before the ownership check. A key with side effects
+can now observe a different order than before:
+
+```
+var g: [i64] = [1, 2, 3]
+fn bump() -> i64:
+    g = [7, 7, 7]
+    0
+...
+g[0] = 5; g[1] = 6; g[2] = 9
+g[bump()] = 1
+# old Stage 2 23f794da: [1, 6, 9]  (read g first, wrote the stale copy back, dropping the rebind)
+# new Stage 2 83e5326c: [1, 7, 7]
+# seed:                  [7, 7, 7]  (writes into the pre-rebind array; seed sharing bug)
+```
+
+Fable accepted this, because the old order silently lost the rebind.
+`interpreter_array_index_store_alias_direct_spec` ("keeps a rebind done by the
+index key expression") pins the part that every engine agrees on: the rebind
+survives (`tail=7,7 hits=1`). It fails on old Stage 2 and passes on new
+Stage 2 and on the seed.
+
+#### Related bugs filed from the same review
+
+- `stage2_interp_push_aliases_shared_array_2026-12-13`: on Stage 2,
+  `var c = b; c.push(5)` grows `b` too. Pre-existing.
+- `stage2_interp_callee_global_index_store_hits_caller_local_2026-12-13`: a
+  callee's store to a global lands in the caller's same-named local.
+  Pre-existing, P1.
+- `seed_shares_stored_arrays_value_semantics_2026-12-13`: the seed shares
+  arrays stored into struct fields, arrays, dicts, `Some(..)`, `last = a` and
+  `w[j] = r`.
+
+#### Todo 1214 gate (2026-12-13, on `83e5326c`, one run at a time, MemoryMax=10G)
+
+Results with `todo1214_prepared.patch` applied:
+
+| spec | Stage 2 | seed |
+|---|---|---|
+| xray | 8/8, peak as tabulated above | 8/8 |
+| `coff_macho_alias_subsection_prevention_spec` | 2/2, 31.8 s, 966,100 KiB | 2/2 |
+| `item4_linker_macho_dylib_spec` | 11/11, 39.8 s, 1,541,932 KiB | 11/11 |
+
+The patch moves stores onto `mut` array parameters, which the in-place path
+does not cover. Fable measured 20,000 stores through a `mut` parameter at
+1.83 GB, against 0.65 GB for the same stores into a local. In xray that does
+not raise the peak (see the table above), so the patch is committed and
+todo 1214 is closed.
