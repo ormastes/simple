@@ -56,6 +56,19 @@ fn stage4_split_whitespace(value: text) -> [text]:
         parts = parts.push(value.substring(start))
     parts
 
+fn stage4_count_bump(counts: Dict<text, i64>, symbol: text) -> Dict<text, i64>:
+    var next = counts
+    if next.has(symbol):
+        next[symbol] = next[symbol] + 1
+    else:
+        next[symbol] = 1
+    next
+
+fn stage4_count_get(counts: Dict<text, i64>, symbol: text) -> i64:
+    if counts.has(symbol):
+        return counts[symbol]
+    0
+
 fn stage4_is_runtime_abi_symbol(name: text) -> bool:
     name.starts_with("rt_") or name.starts_with("spl_") or name.starts_with("__simple_") or name == "sys_get_args" or name == "g_memtrack_enabled"
 
@@ -150,7 +163,7 @@ pub fn stage4_compiler_backfill_symbol_table_fingerprint(nm_output: text) -> Res
     val undefined = symbols.undefined
     var definition_counts: Dict<text, i64> = {}
     for symbol in definitions:
-        definition_counts[symbol] = (definition_counts[symbol] ?? 0) + 1
+        definition_counts = stage4_count_bump(definition_counts, symbol)
 
     var rows: [text] = []
     for symbol in definition_counts.keys():
@@ -340,7 +353,7 @@ pub fn stage4_derive_compiler_backfill_manifest(nm_output: text, object_format: 
             has_rt_cranelift_export = true
         # Versioned raw ISA/configuration ABI; do not admit arbitrary spl_* owners.
         if symbol.starts_with("rt_cranelift_") or symbol == "spl_cranelift_new_aot_module_config_v2" or symbol == "spl_cranelift_aot_isa_feature_v2" or symbol == "spl_cranelift_aot_opt_level_v2":
-            definition_counts[symbol] = (definition_counts[symbol] ?? 0) + 1
+            definition_counts = stage4_count_bump(definition_counts, symbol)
     for raw_symbol in raw_undefined:
         val symbol = stage4_provider_symbol(raw_symbol, object_format)
         if symbol.starts_with("rt_") or symbol.starts_with("spl_"):
@@ -382,12 +395,12 @@ pub fn stage4_compiler_backfill_localization_symbols(nm_output: text, object_for
     for raw_symbol in raw_definitions:
         val symbol = stage4_provider_symbol(raw_symbol, object_format)
         if manifest_symbols.has(symbol):
-            definition_counts[symbol] = (definition_counts[symbol] ?? 0) + 1
+            definition_counts = stage4_count_bump(definition_counts, symbol)
         else:
             localize[raw_symbol] = true
 
     for symbol in manifest:
-        val count = definition_counts[symbol] ?? 0
+        val count = stage4_count_get(definition_counts, symbol)
         if count != 1:
             return Err("Stage4 compiler backfill closure export '" + symbol + "' must be defined exactly once")
     Ok(stage4_sorted_text(localize.keys()))
@@ -459,13 +472,13 @@ pub fn stage4_runtime_legacy_compat_localization_symbols(nm_output: text, object
         if (object_format == "coff-msvc" or object_format == "coff-mingw") and raw_symbol == "@feat.00":
             continue
         val symbol = stage4_provider_symbol(raw_symbol, object_format)
-        definition_counts[symbol] = (definition_counts[symbol] ?? 0) + 1
-        if (definition_counts[symbol] ?? 0) != 1:
+        definition_counts = stage4_count_bump(definition_counts, symbol)
+        if stage4_count_get(definition_counts, symbol) != 1:
             return Err("Stage4 runtime legacy compatibility source repeats global definition '" + symbol + "'")
         if not export_set.has(symbol):
             localize = localize.push(raw_symbol)
     for symbol in exports:
-        if (definition_counts[symbol] ?? 0) != 1:
+        if stage4_count_get(definition_counts, symbol) != 1:
             return Err("Stage4 runtime legacy compatibility source export '" + symbol + "' must exist exactly once")
 
     var runtime_undefined: Dict<text, bool> = {}
@@ -499,9 +512,9 @@ pub fn stage4_validate_runtime_legacy_compat_symbol_contract(nm_output: text, ob
         val symbol = stage4_provider_symbol(raw_symbol, object_format)
         if not expected.has(symbol):
             return Err("Stage4 runtime legacy compatibility retained forbidden global definition '" + symbol + "'")
-        definition_counts[symbol] = (definition_counts[symbol] ?? 0) + 1
+        definition_counts = stage4_count_bump(definition_counts, symbol)
     for symbol in exports:
-        if (definition_counts[symbol] ?? 0) != 1:
+        if stage4_count_get(definition_counts, symbol) != 1:
             return Err("Stage4 runtime legacy compatibility export '" + symbol + "' must exist exactly once")
 
     var runtime_undefined: Dict<text, bool> = {}
@@ -547,9 +560,9 @@ pub fn stage4_validate_contracts_provider_symbol_contract(nm_output: text, objec
         val symbol = stage4_provider_symbol(raw_symbol, object_format)
         if not expected_set.has(symbol):
             return Err("Stage4 contract provider retained forbidden global definition '" + symbol + "'")
-        counts[symbol] = (counts[symbol] ?? 0) + 1
+        counts = stage4_count_bump(counts, symbol)
     for symbol in expected:
-        if (counts[symbol] ?? 0) != 1:
+        if stage4_count_get(counts, symbol) != 1:
             return Err("Stage4 contract provider definition '" + symbol + "' must exist exactly once")
     Ok(())
 
@@ -568,7 +581,7 @@ pub fn stage4_runtime_native_localization_symbols(nm_output: text, object_format
     val raw_definitions = stage4_exact_nm_global_symbols(nm_output).definitions
     for raw_symbol in raw_definitions:
         val symbol = stage4_provider_symbol(raw_symbol, object_format)
-        counts[symbol] = (counts[symbol] ?? 0) + 1
+        counts = stage4_count_bump(counts, symbol)
         raw_by_symbol[symbol] = raw_symbol
     # A legacy dynload symbol may legitimately be ABSENT: since 2026-08-05
     # runtime_native.c guards its fallback copies with
@@ -578,14 +591,14 @@ pub fn stage4_runtime_native_localization_symbols(nm_output: text, object_format
     # strictly stronger than localizing it here, so absent = nothing to
     # localize. Two or more definitions is still an error.
     for symbol in legacy:
-        if (counts[symbol] ?? 0) > 1:
+        if stage4_count_get(counts, symbol) > 1:
             return Err("Stage4 runtime-native legacy definition '" + symbol + "' must not be defined more than once")
     for symbol in required:
-        if (counts[symbol] ?? 0) != 1:
+        if stage4_count_get(counts, symbol) != 1:
             return Err("Stage4 runtime-native required definition '" + symbol + "' must exist exactly once")
     var localize: [text] = []
     for symbol in legacy:
-        if (counts[symbol] ?? 0) == 1:
+        if stage4_count_get(counts, symbol) == 1:
             localize = localize.push(raw_by_symbol[symbol])
     Ok(stage4_sorted_text(localize))
 
@@ -1157,13 +1170,13 @@ pub fn stage4_projection_localization_symbols(nm_output: text, object_format: te
     val raw_undefined = raw_symbols.undefined
     for raw_symbol in raw_definitions:
         val symbol = stage4_provider_symbol(raw_symbol, object_format)
-        counts[symbol] = (counts[symbol] ?? 0) + 1
-        if (counts[symbol] ?? 0) != 1:
+        counts = stage4_count_bump(counts, symbol)
+        if stage4_count_get(counts, symbol) != 1:
             return Err("Stage4 projection closure repeats global definition '" + symbol + "'")
         if not expected.has(symbol):
             localize = localize.push(raw_symbol)
     for symbol in expanded_requested:
-        if (counts[symbol] ?? 0) != 1:
+        if stage4_count_get(counts, symbol) != 1:
             return Err("Stage4 projection root '" + symbol + "' must exist exactly once")
     for raw_symbol in raw_undefined:
         val symbol = stage4_provider_symbol(raw_symbol, object_format)

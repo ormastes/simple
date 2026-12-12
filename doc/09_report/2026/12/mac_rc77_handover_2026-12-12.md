@@ -124,3 +124,23 @@ Total is about 8–14 h. Nearly all of it is build time.
   - It now uses 6 threads. The 4-thread script is saved as `logs/run-step2-synced.shs.bak-4threads`.
 - **TODO #1150:** landed through #16083, from another session. My duplicate commit `71748ec7d40` was dropped.
 - **Next:** steps 2–6 of "What's left", run against the new binaries. Do not push `rc-1.0.0-rc.77` or publish without the user's approval.
+
+## Continuation from Linux x86_64 (`yoonnewxeon`), 2026-12-12
+- **Sync:** `release/1.0.0` fetched and fast-forwarded to `ff21a83d434` (220 commits).
+- **Host limit:** this host is Linux x86_64 with no SSH config/keys or Tailscale route to the Apple M4 (`/Users/ormastes/work/mac_rc`), and its root filesystem is at 100% (1.7 GiB free). The RC build scripts (`run-step2-synced.shs`, `deploy-local-release-bins.shs`, `matrix-bench/*.shs`, `qualify-and-stage-rc.shs`, `stage-extra-rc-assets.shs`, `publish-and-verify-gh-rc.shs`) exist only on the Mac, and GitHub has 0 self-hosted runners (`macos-arm64-p4-ci.yml` only qualifies already-staged RC assets). Steps 1–4 and 6 therefore remain Mac-only.
+- **Step 5 (DB audit) — DONE:** 949 TODOs (145 `open`, 254 `blocked`) and 1,426 `bugs_active` rows audited. Only 3 macOS-related TODOs are `open`, and none is unblocked off macOS:
+  - `#1103` (P1/release): the 11-binary darwin-arm64 slim RC build, V1–V5 Verify All, 4-cell perf matrix, and `rc.77` staging/publication (this handover).
+  - `#1150` (P3/runtime): macOS CRT lifecycle landed in #16083; native execution on macOS Arm64 and x86-64 still pending.
+  - `#1157` (P2/macos): re-run `test_runner_native_backend_spec` on a macOS host for the original wall-timeout acceptance.
+  - The 8 TODOs listed in the closure audit above (`321`, `292`, `320`, `325`, `868`, `960`, `1099`, `1103`) remain `blocked` pending Wave 5 build evidence.
+- **Pre-existing `stage4_contracts_provider_spec.spl` interpreter failure — FIXED:**
+  - Reproduced the mechanism through `InterpreterBackendImpl`: `eval_index_expr` (`interpreter_places.spl:180`) raises `dict key not found: <key>` on a missing `Dict<text, _>` key, and `eval_null_coalesce` (`interpreter_optional.spl:80`) propagates that error before `??` can coalesce it (same class as `doc/08_tracking/bug/rc71_interpreter_collection_specs_2026-12-01.md` and Stage-2 miscompile class 4 in `doc/07_guide/compiler/robustness/stage2_native_miscompile_classes.md`).
+  - `src/compiler/70.backend/backend/stage4_symbol_closure.spl` had 18 unguarded `dict[symbol] ?? 0` reads/increments across 8 functions (lines 153, 343, 385, 390, 462–463, 468, 502, 504, 550, 552, 571, 581, 584, 588, 1160–1161, 1166). They now go through `stage4_count_bump` / `stage4_count_get`, which guard with `.has()`.
+  - Regression coverage in `test/01_unit/compiler/backend/stage4_contracts_provider_spec.spl` runs the production helpers inside `InterpreterBackendImpl` with a deliberate-red calibration (`error:dict key not found: simple_contract_check` on the old pattern). SSpec GATE score 85 → 88, 0 blockers.
+  - Verified on Linux via the bootstrap seed (diagnostic tier): all 9 `test/01_unit/compiler/backend/stage4_*_spec.spl` files PASS (112 examples, 0 failed) and `direct-env-runtime-guard.shs --working` / `--staged` PASS. Re-run `bin/simple test test/01_unit/compiler/backend/stage4_contracts_provider_spec.spl` on the deployed Mac binary for self-hosted confirmation.
+  - Note: interpreting the full 1,243-line `stage4_symbol_closure.spl` inside the Dec 11 seed-hosted `InterpreterBackendImpl` did not finish within 6 minutes; keep interpreter probes scoped to the functions under test.
+- **Remaining on the Mac (in order):**
+  1. Confirm `logs/rebuild_20261212-0805*.log` and `deploy-local-release-bins.shs` completed (22 binaries in `bin/release/aarch64-apple-darwin{,-macho}/` newer than 11:22).
+  2. Run step 2 (codesign, `LC_MAIN` stack, `__xray`, `SIMPLE_CC=/usr/bin/false` hello world) and step 3 (`V1`–`V5`, 4-cell perf matrix, `qualify-and-stage-rc.shs 1.0.0-rc.77`, `stage-extra-rc-assets.shs 1.0.0-rc.77`) using the exact commands in `doc/08_tracking/todo/macos_arm64_slim_rc_and_bootstrap_verify_2026-12-08.md`.
+  3. Step 4 closure PR with Wave 5 evidence (two executed specs per bug).
+  4. Ask the user before pushing `rc-1.0.0-rc.77` or running `publish-and-verify-gh-rc.shs`.
