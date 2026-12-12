@@ -740,6 +740,80 @@ fn synthetic_driver_registration_body(func: &FunctionDef, ops_expr: Expr) -> Blo
     }
 }
 
+// Only skip extended binding marks for ordinary scalar bodies. Other syntax,
+// including closures and delayed evaluation, may consume or capture the marks.
+// Limit classification work on large functions; those keep normal tracking.
+fn scalar_body(block: &Block, budget: &mut u8) -> bool {
+    use simple_parser::ast::{BinOp, Expr, Node, Pattern, UnaryOp};
+    fn scalar_expr(expr: &Expr, budget: &mut u8) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match expr {
+            Expr::Integer(_)
+            | Expr::Float(_)
+            | Expr::TypedInteger(..)
+            | Expr::TypedFloat(..)
+            | Expr::Bool(_)
+            | Expr::String(_)
+            | Expr::Identifier(_) => true,
+            Expr::Binary { op, left, right } => {
+                matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::Mod
+                        | BinOp::Eq
+                        | BinOp::NotEq
+                        | BinOp::Lt
+                        | BinOp::Gt
+                        | BinOp::LtEq
+                        | BinOp::GtEq
+                        | BinOp::And
+                        | BinOp::Or
+                ) && scalar_expr(left, budget)
+                    && scalar_expr(right, budget)
+            }
+            Expr::Unary {
+                op: UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot,
+                operand,
+            } => scalar_expr(operand, budget),
+            Expr::FieldAccess { receiver, .. } => scalar_expr(receiver, budget),
+            Expr::MethodCall { receiver, args, .. } => args.is_empty() && scalar_expr(receiver, budget),
+            Expr::Call { callee, args } => {
+                matches!(callee.as_ref(), Expr::Identifier(n) if n == "print" || n == "println")
+                    && args.iter().all(|arg| scalar_expr(&arg.value, budget))
+            }
+            _ => false,
+        }
+    }
+    block.statements.iter().all(|node| {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match node {
+            Node::Expression(expr) => scalar_expr(expr, budget),
+            Node::Return(stmt) => stmt.value.as_ref().is_none_or(|expr| scalar_expr(expr, budget)),
+            Node::Let(stmt) => {
+                matches!(&stmt.pattern, Pattern::Identifier(_) | Pattern::MutIdentifier(_))
+                    && stmt.value.as_ref().is_some_and(|expr| scalar_expr(expr, budget))
+            }
+            Node::Assignment(stmt) => matches!(&stmt.target, Expr::Identifier(_)) && scalar_expr(&stmt.value, budget),
+            Node::While(stmt) => {
+                stmt.let_pattern.is_none()
+                    && stmt.invariants.is_empty()
+                    && scalar_expr(&stmt.condition, budget)
+                    && scalar_body(&stmt.body, budget)
+            }
+            _ => false,
+        }
+    })
+}
+
 fn effective_function_body(func: &FunctionDef) -> Option<Block> {
     if is_driver_stub_body(&func.body) {
         driver_ops_arg(func).map(|ops_expr| synthetic_driver_registration_body(func, ops_expr))
@@ -882,6 +956,12 @@ pub(crate) fn execute_function_body(
         saved
     });
 
+    let synthetic_body = effective_function_body(func);
+    let body = synthetic_body.as_ref().unwrap_or(&func.body);
+    let previous_tracking = local_env.track_array_provenance;
+    local_env.track_array_provenance = func.contract.is_some() || func.bounds_block.is_some()
+        || func.params.iter().any(|param| matches!(param.ty.as_ref(), Some(Type::Array { .. })))
+        || !scalar_body(body, &mut 64);
     for param in &func.params {
         // An explicitly spelled but untyped self parameter still derives its
         // type from the selected impl, not from the widthless runtime Int.
@@ -892,9 +972,13 @@ pub(crate) fn execute_function_body(
         };
         // `fn f(x: i32)`: the parameter's declared narrow width is its static
         // receiver type for `x.m()` trait dispatch (see `CowEnv::declared_int_widths`).
-        let width = Env::declared_binding_mark_of(param.ty.as_ref()).or(implicit_self_width);
+        let width = if local_env.track_array_provenance {
+            Env::declared_binding_mark_of(param.ty.as_ref())
+        } else {
+            Env::declared_scalar_mark_of(param.ty.as_ref())
+        }.or(implicit_self_width);
         local_env.mark_local_with_width(param.name.as_str(), width);
-        if width.is_none() {
+        if local_env.track_array_provenance && width.is_none() {
             let owner = match param.ty.as_ref() {
                 Some(Type::Simple(name)) => classes.get(name),
                 None if param.name == "self" && is_method_with_self => local_env
@@ -923,8 +1007,6 @@ pub(crate) fn execute_function_body(
         GENERATOR_YIELDS.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
     }
 
-    let synthetic_body = effective_function_body(func);
-    let body = synthetic_body.as_ref().unwrap_or(&func.body);
     crate::perf_counters::phase_end(&crate::perf_counters::BODY_NS_PRELUDE, body_prelude_start);
     let mark_start = crate::perf_counters::phase_start();
     mark_block_locals(body, local_env);
@@ -944,6 +1026,7 @@ pub(crate) fn execute_function_body(
         impl_methods,
         func.return_type.clone(),
     );
+    local_env.track_array_provenance = previous_tracking;
     crate::perf_counters::phase_end(&crate::perf_counters::BODY_NS_EXEC_BLOCK, exec_start);
     let epilogue_start = crate::perf_counters::phase_start();
 
@@ -3350,6 +3433,23 @@ mod tests {
                 _ => None,
             })
             .expect("function item")
+    }
+
+    #[test]
+    fn numeric_array_provenance_body_demand() {
+        let counter = parse_fn("fn main():\n    var n = 0\n    while n < 2:\n        val x = n + 1\n        n = x\n    print n\n");
+        assert!(scalar_body(&counter.body, &mut 64));
+        let method = parse_fn("fn read(p: Point):\n    p.read()\n");
+        assert!(scalar_body(&method.body, &mut 64));
+        for source in [
+            "fn make(i: i64):\n    [i, 0.5]\n",
+            "fn test(a, i):\n    i in a\n",
+            "fn call(p):\n    p.contains(1)\n",
+            "fn select(a):\n    a[0]\n",
+            "fn capture(i):\n    fn inner():\n        [i, 0.5]\n    inner\n",
+        ] {
+            assert!(!scalar_body(&parse_fn(source).body, &mut 64), "{source}");
+        }
     }
 
     #[test]

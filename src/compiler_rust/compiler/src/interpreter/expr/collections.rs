@@ -348,7 +348,20 @@ pub(super) fn eval_collection_expr(
                         }
                     }
                 } else {
-                    let value = evaluate_expr(item, env, functions, classes, enums, impl_methods)?;
+                    // Untagged numeric literals need only the element conversion
+                    // above. Suffixed literals and expressions still take the
+                    // general evaluator, including its unit and target rules.
+                    let value = match item {
+                        Expr::Integer(n) => {
+                            super::record_expr_evaluation(item)?;
+                            Value::Int(*n)
+                        }
+                        Expr::Float(f) => {
+                            super::record_expr_evaluation(item)?;
+                            Value::Float(*f)
+                        }
+                        _ => evaluate_expr(item, env, functions, classes, enums, impl_methods)?,
+                    };
                     append(value)?;
                 }
             }

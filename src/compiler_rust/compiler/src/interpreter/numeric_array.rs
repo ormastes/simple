@@ -298,6 +298,19 @@ pub(crate) fn float_integer_eq(float: &Value, integer: &Value) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untyped_elements_mask_and_restore_enclosing_numeric_context() {
+        use crate::interpreter::{current_expected_target_type, push_expected_target_type};
+        let target = Type::Simple("f32".into());
+        let _outer = push_expected_target_type(Some(target.clone()));
+        {
+            let _element = push_expected_target_type(None);
+            let _nested = push_expected_target_type(None);
+            assert!(current_expected_target_type().is_none());
+        }
+        assert_eq!(current_expected_target_type(), Some(target));
+    }
     use std::collections::HashSet;
 
     #[test]
