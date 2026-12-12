@@ -220,3 +220,8 @@ Verified live on Linux x86_64 (`yoonnewxeon`, kernel `7.0.0-44-generic`):
 - `P3B_BIN compile test/03_system/security/hosted_renderer_loader_environment_spec.spl --format=smf`: **exit 0** (`simple-bootstrap 1.0.0-rc.1`)
 
 Installed pure-Simple renderer READY/frame artifact execution remains pending (no full pure-Simple Stage 3 CLI / installed renderer binary in this worktree); status stays `fix-implemented-verification-pending`.
+
+## Triage 2026-12-12 (macOS aarch64 host)
+
+- **attempted**: `bin/simple test` (deployed `aarch64-apple-darwin-macho` full CLI) on nothing: the acceptance probe needs a Linux host (Landlock/seccomp/`DT_PREINIT_ARRAY`).
+- **blocked**: not verifiable on macOS; remains wait-verify pending a Linux renderer READY/frame proof.
