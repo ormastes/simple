@@ -167,7 +167,8 @@ prove that the interactive hosted WM entry opens a winit window.
 **Research:** N/A
 """
 
-use std.io_runtime.{file_read}
+use std.io_runtime.{file_exists, file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.spec.*
 
 val EVIDENCE_PATH = "build/linux-hosted-wm-font-event-current/evidence.env"
@@ -179,7 +180,7 @@ describe "Linux hosted WM pinned font and correlated events":
         val engine = file_read("src/os/compositor/compositor_engine2d.spl")
         expect(entry).to_contain("font_provenance()")
         expect(engine).to_contain("fn font_provenance() -> text:")
-        expect(engine).to_contain("current_font_identity()")
+        expect(engine).to_contain("self.engine.selected_font_identity()")
 
         step("Accept exact-face-bound simple-script shaping")
         val scene = file_read("src/lib/common/ui/window_scene_draw_ir.spl")
@@ -198,10 +199,13 @@ describe "Linux hosted WM pinned font and correlated events":
         step("Emit the selected font composite program and plan compilation")
         val compositor = file_read("src/os/compositor/host_compositor_core.spl")
         expect(compositor).to_contain("shared_wm_scene_draw_ir_composition_with_content")
-        expect(compositor).to_contain("executor.render_draw_ir_composition(composition, images)")
+        expect(compositor).to_contain("accepted_result = executor.render_draw_ir_composition(")
 
         step("Submit the boundary output to its canonical consumer")
         step("Prove native submission and device readback")
+        if not file_exists(EVIDENCE_PATH):
+            fail("live WM evidence missing: " + EVIDENCE_PATH)
+            return
         val evidence = file_read(EVIDENCE_PATH)
         expect(evidence).to_contain("linux_hosted_wm_live_window_status=pass")
         expect(evidence).to_contain("linux_hosted_wm_live_window_source_provenance_status=pass")
@@ -285,7 +289,7 @@ describe "Linux hosted WM pinned font and correlated events":
 
         step("Submit the exact composition")
         expect(entry).to_contain("route=shared-wm-scene-draw-ir")
-        expect(entry).to_contain("fallback=false revision={comp.render_revision}")
+        expect(entry).to_contain(r"fallback=false revision={comp.render_revision}")
         expect(entry).to_contain("draw-ir-rejected evidence=fail-closed")
 
         step("Deliver correlated focus keyboard text and pointer events")
@@ -297,7 +301,10 @@ describe "Linux hosted WM pinned font and correlated events":
         expect(winit_owner).to_contain("fn winit_event_text(event: i64) -> text:")
         expect(entry).to_contain("elif kind == EVT_TEXT:")
         expect(entry).to_contain("host_wm_input_record_text(input_receipt, committed_text)")
-        expect(entry).to_contain("COMP_SET_TITLE.to_i64()")
+        expect(entry).to_contain("host_compositor_update_window_title(")
+        if not file_exists(EVIDENCE_PATH):
+            fail("live WM evidence missing: " + EVIDENCE_PATH)
+            return
         val evidence = file_read(EVIDENCE_PATH)
         expect(evidence).to_contain("linux_hosted_wm_live_window_focus_status=pass")
         expect(evidence).to_contain("linux_hosted_wm_live_window_pointer_status=pass")
@@ -318,7 +325,7 @@ describe "Linux hosted WM pinned font and correlated events":
     it "fails closed before live execution when its source contract is not explicit":
         step("Run the wrapper source-contract self-test without a compiler default")
         val command = "env -u SIMPLE_BIN BUILD_DIR=build/linux-hosted-wm-live-window-self-test sh scripts/check/check-linux-hosted-wm-live-window-evidence.shs --self-test"
-        val (stdout, stderr, code) = process_run("/bin/sh", ["-c", command])
+        val (stdout, stderr, code) = process_run_bounded("/bin/sh", ["-c", command], 60000, 65536)
         expect(code).to_equal(0)
         expect(stderr).to_equal("")
         expect(stdout).to_contain("linux_hosted_wm_live_window_self_test_status=pass")
@@ -347,6 +354,7 @@ describe "Linux hosted WM pinned font and correlated events":
         expect(wrapper).to_contain("git_dependency_tree_clean || return 1")
         expect(wrapper).to_contain("write_native_source_manifest \"$SOURCE_MANIFEST\"")
         expect(wrapper).to_contain("write_native_source_manifest \"$SOURCE_MANIFEST_AFTER\"")
+        expect(wrapper).to_contain("--backend llvm --cache-dir")
         expect(wrapper).to_contain("emit fail source-provenance-unavailable")
         expect(wrapper).to_contain("emit unavailable explicit-simple-bin-required")
         expect(wrapper).to_contain("GLYPH_ORACLE_ID='font-identity-live-pixels-and-eight-title-cells-v1'")
