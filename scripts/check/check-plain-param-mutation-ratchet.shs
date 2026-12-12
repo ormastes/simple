@@ -28,20 +28,21 @@
 #                      or struct of the scanned tree that declares `me m`
 #                      (a `fn m` is read-only and is not flagged)
 #   container-op       p.push(..) / insert / remove / pop / clear / extend /
-#                      append / set / put / add / sort / reverse / ... in
-#                      STATEMENT position (line start, or after the `:` of an
-#                      inline if/elif/else/for/while/loop/case). In expression
-#                      position (`xs = p.push(v)`, `return p.sort()`, call
-#                      arguments) only the element-removing pop family counts:
-#                      this codebase writes functional `xs = xs.push(v)` a lot.
+#                      append / set / put / add / sort / reverse / ... in ANY
+#                      position. Measured on the seed 2026-12-12: push, sort
+#                      and reverse mutate the receiver in place and also return
+#                      it, so `val c = p.push(v)`, `return p.sort()` and
+#                      `xs = xs.push(v)` all change the caller's array.
 #   container-op-via-field  the same on a field chain (p.items.push(..))
 #
 # KNOWN BLIND SPOTS (not flagged, by design): writes through an alias
 # (`val q = p; q.x = 1`), inline `if c: p.x = 1` assignments, `me` methods
 # reached through a field chain (`p.inner.bump()`), methods of types the tree
 # does not declare, generic `T` parameters, and rebinding the parameter itself
-# (`p = p.push(v)` rebinds a local copy and is not a mutation of the caller's
-# value). Comments after ` # ` are ignored; string contents are not.
+# (`p = other`). Comments after ` # ` are ignored; string contents are not.
+# The type table is keyed by bare type NAME: when two same-named types in the
+# tree declare a method once as `me` and once as `fn`, `me` wins, so a call of
+# the other type's `fn` is over-reported (see --summary for the population).
 #
 # Usage:
 #   sh scripts/check/check-plain-param-mutation-ratchet.shs [--root DIR]
@@ -52,7 +53,8 @@
 #   ... --summary  also print per-operation and per-parameter counts
 #
 #   --root DIR   scan the working tree under DIR (default: the repo root).
-#   --rev SHA    scan COMMITTED content of SHA (private index + checkout-index;
+#   --rev SHA    scan COMMITTED content of SHA (private index + checkout-index,
+#                core.quotePath=false so non-ASCII paths are kept;
 #                never the working copy); the baseline is read from SHA too. In
 #                a blob-filtered clone missing blobs are fetched in ONE batch; a
 #                failed fetch is ERROR, never a pass.
@@ -171,10 +173,6 @@ detect() {
             return 0
         }
         function norm(ch) { gsub(/\[[^]]*\]/, "[]", ch); return ch }
-        function stmt_pos(pre) {
-            if (pre ~ /^[ \t]*$/) return 1
-            return pre ~ /^[ \t]*(if|elif|else|for|while|loop|unless|case)([^A-Za-z0-9_].*)?:[ \t]*$/
-        }
         function emit(path, lno, fname, nm, op, code,   pfx) {
             pfx = path "|" fname "|" nm "|" op
             OCC[pfx]++
@@ -224,7 +222,6 @@ detect() {
                     } else if (meth in COPS) {
                         kind = (ch == "") ? "container-op" : "container-op-via-field"
                     } else continue
-                    if (!(meth in POPS) && !stmt_pos(pre)) continue
                     emit(path, BLNO[k], fname, nm, kind ":" norm(ch) "." meth, BODY[k])
                 }
             }
@@ -309,8 +306,6 @@ detect() {
             close(TYPES)
             nops = split("push pop insert remove clear append extend push_front pop_front push_back pop_back remove_at sort reverse truncate retain drain put set add delete swap fill resize shift unshift", o, " ")
             for (q = 1; q <= nops; q++) COPS[o[q]] = 1
-            split("pop pop_front pop_back remove_at drain shift", o, " ")
-            for (q in o) POPS[o[q]] = 1
             split("List Dict Map Set Array Vec HashMap HashSet Deque Queue", o, " ")
             for (q in o) CBASE[o[q]] = 1
             split("text str i64 i32 u8 u32 u64 f64 f32 bool int float String", o, " ")
@@ -341,7 +336,7 @@ promisor_remote() {
 materialize() {
     m_repo=$1; m_rev=$2; m_dest=$3
     mkdir -p "$m_dest" || return 2
-    git -C "$m_repo" ls-tree -r "$m_rev" -- src test > "$m_dest.tree" 2>/dev/null
+    git -C "$m_repo" -c core.quotePath=false ls-tree -r "$m_rev" -- src test > "$m_dest.tree" 2>/dev/null
     m_rc=$?
     [ "$m_rc" -eq 0 ] || return 2
     awk "$in_scope_awk"' $1 != "120000" && $2 == "blob" { p = $0; sub(/^[^\t]*\t/, "", p); if (in_scope(p)) print $3 }' \
@@ -527,9 +522,9 @@ fn ok(mut c: Cell, mut xs: [i64], p: Cell, ys: [i64], n: i64) -> i64:
     xs.push(3)
     xs[0] = 4
     val k = p.get()
-    var zs = ys.push(5)
+    var zs = ys.len()
     if p.v == 1: return n
-    return ys.sort().len() + k
+    return zs + k
 EOF
     # (b) every flagged kind on plain params.
     cat > "$t/bad/src/a/m.spl" <<'EOF'
@@ -552,6 +547,7 @@ fn bad(c: Cell, xs: [i64], d: Dict<text, i64>):
     c.items.push(6)
     val last = xs.pop()
     d.remove("k")
+    return xs.sort().len()
 EOF
     # (c) a rebound parameter is a local copy: not flagged.
     cat > "$t/shadow/test/a/m_spec.spl" <<'EOF'
@@ -570,10 +566,10 @@ EOF
     detect "$t/bad" "$t/o.bad" || st_fail "(b) detector failed"
     for want in "field-write:.v|1" "field-write:.v|2" "index-assign:[]|1" "field-index-assign:.items[]|1" \
         "me-method:.set|1" "container-op:.push|1" "container-op:.clear|1" "container-op-via-field:.items.push|1" \
-        "container-op:.pop|1" "container-op:.remove|1"; do
+        "container-op:.pop|1" "container-op:.remove|1" "container-op:.sort|1"; do
         grep -q -F "|$want	" "$t/o.bad" || st_fail "(b) expected a $want site: $(cut -f1 "$t/o.bad" | tr '\n' ' ')"
     done
-    [ "$(wc -l < "$t/o.bad" | tr -d ' ')" -eq 10 ] || st_fail "(b) expected exactly 10 sites, got $(wc -l < "$t/o.bad")"
+    [ "$(wc -l < "$t/o.bad" | tr -d ' ')" -eq 11 ] || st_fail "(b) expected exactly 11 sites, got $(wc -l < "$t/o.bad")"
     detect "$t/shadow" "$t/o.shadow" || st_fail "(c) detector failed"
     [ "$(cat "$t/o.shadow.files")" -eq 1 ] || st_fail "(c) test/ must be in scope"
     [ -s "$t/o.shadow" ] && st_fail "(c) rebound params must not be flagged: $(cut -f1 "$t/o.shadow" | tr '\n' ' ')"

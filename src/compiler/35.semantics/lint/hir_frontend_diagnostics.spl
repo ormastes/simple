@@ -51,9 +51,10 @@
 #            only `mut x: T` is in/out. Flags, on a non-`mut` parameter of a
 #            non-scalar, non-enum type: a field write or index assignment
 #            through it, a call of a `me` method that this module declares on
-#            the parameter's type, an element-removing pop/remove_at/drain/
-#            shift anywhere, and push/insert/remove/clear/extend/... in
-#            statement position. WARNING only until the tree is migrated; the
+#            the parameter's type, or a container mutator (push/pop/insert/
+#            remove/clear/extend/sort/reverse/...) in any position -- push,
+#            sort and reverse mutate in place AND return the receiver, so
+#            `val c = p.push(v)` mutates too. WARNING only until the tree is migrated; the
 #            whole-tree twin is scripts/check/check-plain-param-mutation-ratchet.shs.
 #
 # Registry: families and code->family mapping live in
@@ -256,12 +257,7 @@ fn hir_plain_is_container_mutator(method: text) -> bool:
         method == "truncate" or method == "retain" or method == "put" or
         method == "set" or method == "add" or method == "delete" or method == "swap" or
         method == "fill" or method == "resize" or method == "unshift" or
-        hir_plain_is_pop_family(method)
-
-# Element-removing mutators: they mutate in any position (their result is the
-# removed element, not an updated copy).
-fn hir_plain_is_pop_family(method: text) -> bool:
-    method == "pop" or method == "pop_front" or method == "pop_back" or
+        method == "pop" or method == "pop_front" or method == "pop_back" or
         method == "remove_at" or method == "drain" or method == "shift"
 
 # Value-like parameter types W1006 never charges (text is immutable).
@@ -925,7 +921,7 @@ class HirFrontendWalker:
     me plain_emit(sym: i64, what: text, anchor: Span):
         val name = self.plain_params[sym]
         self.emit("W1006",
-            "mutation of read-only parameter `{name}`: {what}; a plain parameter is read-only for every type -- declare it `mut {name}: T` (in/out, the caller sees the write) or copy it into a local",
+            "mutation of read-only parameter `{name}`: {what} (declare it `mut {name}` or copy it)",
             anchor)
 
     me plain_note_assign(target: HirExpr, anchor: Span):
@@ -938,10 +934,9 @@ class HirFrontendWalker:
         if root >= 0 and self.plain_params.contains_key(root):
             self.plain_emit(root, what, first_set_span(target.span, anchor))
 
-    me plain_note_call(e: HirExpr, statement: bool):
-        """`me` method calls and the pop family count in any position (walk_expr,
-        statement == false); other container mutators only as a statement
-        (walk_stmt / block value, statement == true). Each site is charged once."""
+    me plain_note_call(e: HirExpr):
+        """Any position: push/sort/reverse mutate the receiver in place and also
+        return it (measured on the seed), so `val c = p.push(v)` mutates too."""
         match e.kind:
             case MethodCall(receiver, method, _, _):
                 val root = self.plain_root(receiver)
@@ -955,12 +950,10 @@ class HirFrontendWalker:
                 if direct:
                     val key = "{self.plain_param_type[root]}.{method}"
                     if self.plain_method_kind.contains_key(key):
-                        if not statement and self.plain_method_kind[key] == "me":
+                        if self.plain_method_kind[key] == "me":
                             self.plain_emit(root, "call of `me` method `.{method}()`", e.span)
                         return
-                if not hir_plain_is_container_mutator(method):
-                    return
-                if hir_plain_is_pop_family(method) != statement:
+                if hir_plain_is_container_mutator(method):
                     self.plain_emit(root, "container mutation `.{method}()`", e.span)
             case _: ()
 
@@ -971,15 +964,11 @@ class HirFrontendWalker:
         for st in b.stmts:
             self.walk_stmt(st)
         if b.has:
-            if self.plain_rules:
-                self.plain_note_call(b.value, true)
             self.walk_expr(b.value)
 
     me walk_stmt(st: HirStmt):
         match st.kind:
             case Expr(e):
-                if self.plain_rules:
-                    self.plain_note_call(e, true)
                 self.walk_expr(e)
             case Let(sym, type_, init):
                 self.check_binding_name(self.symbol_name(sym), "this `val`/`if val` declaration", first_set_span(st.span, init.span))
@@ -1059,7 +1048,7 @@ class HirFrontendWalker:
                     self.any_note_receiver_use(receiver, "W-ANY-USE-002", "method `.{method}()` is called on", e.span)
                 self.note_use(receiver, "a method-call receiver", e.span)
                 if self.plain_rules:
-                    self.plain_note_call(e, false)
+                    self.plain_note_call(e)
                 self.walk_expr(receiver)
                 self.walk_args(args)
             case StaticCall(_, _, args, _):
