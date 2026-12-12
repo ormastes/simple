@@ -372,21 +372,53 @@ fn moduleloader_load(self: LazyModuleLoader, path: text) -> LoadResult:
                 lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
                 return LoadResult.Error(message: "ordinary loader cannot patch non-Code relocation source")
 
-        # Collect local section-0 function symbols for relocations.
+        # Collect local section-0 Function/Data symbols for relocations.
+        # Locals are keyed by SYMBOL-TABLE INDEX, never by name: two Locals
+        # may share a name, and a relocation names its target by index.
         var local_code_syms: [SmfSymbol] = []
+        var local_code_indexes: [i64] = []
+        var local_index_set: Dict<i64, bool> = {}
+        var local_binding_names: Dict<text, bool> = {}
         var export_names: Dict<text, bool> = {}
         for smf_sym in reader_exports:
             export_names[smf_sym.name] = true
+        var table_index = 0i64
         for smf_sym in ordered_symbols:
+            val sym_index = table_index
+            table_index = table_index + 1
+            if smf_sym.binding == SymbolBinding.Local:
+                local_binding_names[smf_sym.name] = true
             if smf_sym.binding != SymbolBinding.Local or
                     smf_sym.section_index != 0 or
-                    smf_sym.ty != SymbolType.Function or smf_sym.size <= 0:
+                    (smf_sym.ty != SymbolType.Function and smf_sym.ty != SymbolType.Data) or
+                    smf_sym.size <= 0:
                 continue
             if smf_sym.name == "" or export_names.has(smf_sym.name):
                 lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
                 return LoadResult.Error(message:
                     "Native SMF local symbol name is empty or duplicated")
             local_code_syms.push(smf_sym)
+            local_code_indexes.push(sym_index)
+            local_index_set[sym_index] = true
+
+        # Fail closed before mapping: a Local target that is not mapped here
+        # must never fall back to `global_symbols` by name, and a non-Local
+        # target whose name a Local also carries may have been hidden from
+        # the reader's name-keyed exported set.
+        for reloc in relocs:
+            val target_index = reloc.symbol_index as i64
+            if target_index < 0 or target_index >= ordered_symbols.len():
+                continue
+            val target = ordered_symbols[target_index]
+            if target.binding == SymbolBinding.Local:
+                if not local_index_set.has(target_index):
+                    lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                    return LoadResult.Error(message:
+                        "Unresolved Local relocation target {target.name} at index {target_index} in {path}")
+            elif local_binding_names.has(target.name):
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message:
+                    "Relocation target {target.name} at index {target_index} shares a name with a Local symbol in {path}")
 
         # Preflight Code sections once via SegmentMapper (O(sections) mappings).
         var section_indexes: [i32] = []
@@ -464,8 +496,13 @@ fn moduleloader_load(self: LazyModuleLoader, path: text) -> LoadResult:
             self.global_symbol_addresses[smf_sym.name] = loaded_sym.address
             lifecycle_on_symbol_mapped(lifecycle, path, smf_sym.name)
 
-        for smf_sym in local_code_syms:
-            val local_key = "{path}#local:{smf_sym.name}"
+        var local_addrs: Dict<i64, i64> = {}
+        var local_pos = 0
+        while local_pos < local_code_syms.len():
+            val smf_sym = local_code_syms[local_pos]
+            val sym_index = local_code_indexes[local_pos]
+            local_pos = local_pos + 1
+            val local_key = "{path}#local:{sym_index}:{smf_sym.name}"
             val bind_res = seg_mapper.bind_symbol(path, smf_sym.section_index, local_key, smf_sym.offset, smf_sym.size)
             if bind_res.is_err():
                 _ = seg_mapper.unmap_owner(path)
@@ -473,10 +510,14 @@ fn moduleloader_load(self: LazyModuleLoader, path: text) -> LoadResult:
                 lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
                 return LoadResult.Error(message: bind_res.unwrap_err())
             val local_addr = bind_res.unwrap()
-            symbols[smf_sym.name] = LoadedSymbol(
-                name: smf_sym.name, address: local_addr,
-                size: smf_sym.size, ty: smf_sym.ty, is_jit: false,
-                file_offset: smf_sym.offset as i64)
+            local_addrs[sym_index] = local_addr
+            # `symbols` is the module's name-keyed view; the first Local of a
+            # name stays visible there. Relocations use `local_addrs`.
+            if not symbols.has(smf_sym.name):
+                symbols[smf_sym.name] = LoadedSymbol(
+                    name: smf_sym.name, address: local_addr,
+                    size: smf_sym.size, ty: smf_sym.ty, is_jit: false,
+                    file_offset: smf_sym.offset as i64)
             lifecycle_on_symbol_mapped(lifecycle, path, local_key)
 
         self.segment_mapper_cell[0] = seg_mapper
@@ -494,12 +535,19 @@ fn moduleloader_load(self: LazyModuleLoader, path: text) -> LoadResult:
         if has_relocs:
             if self.config.verbose:
                 print "[loader] Applying {relocs.len()} relocations for {path}"
+            # Index-ordered: a Local resolves by its table index only, any
+            # other symbol through this module's exports by name.
             var resolved: [ResolvedSymbol] = []
+            var resolve_index = 0i64
             for smf_sym in ordered_symbols:
                 val sym_name = smf_sym.name
                 var addr = 0i64
-                if symbols.has(sym_name):
+                if smf_sym.binding == SymbolBinding.Local:
+                    if local_addrs.has(resolve_index):
+                        addr = local_addrs[resolve_index]
+                elif export_names.has(sym_name) and symbols.has(sym_name):
                     addr = symbols[sym_name].address
+                resolve_index = resolve_index + 1
                 resolved = resolved.push(ResolvedSymbol(name: sym_name, address: addr))
             val seg_base = seg_mapper.segment_base(path, 0)
             val seg_size = seg_mapper.segment_size(path, 0)
