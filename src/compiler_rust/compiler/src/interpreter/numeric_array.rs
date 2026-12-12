@@ -298,6 +298,19 @@ pub(crate) fn float_integer_eq(float: &Value, integer: &Value) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untyped_elements_mask_and_restore_enclosing_numeric_context() {
+        use crate::interpreter::{current_expected_target_type, push_expected_target_type};
+        let target = Type::Simple("f32".into());
+        let _outer = push_expected_target_type(Some(target.clone()));
+        {
+            let _element = push_expected_target_type(None);
+            let _nested = push_expected_target_type(None);
+            assert!(current_expected_target_type().is_none());
+        }
+        assert_eq!(current_expected_target_type(), Some(target));
+    }
     use std::collections::HashSet;
 
     #[test]
@@ -349,5 +362,22 @@ mod tests {
         assert_eq!(capture.numeric_kind(name), NumericKind::F32.array());
         env.exit_block_local(name);
         assert_eq!(env.numeric_kind(name), NumericKind::F64.array());
+    }
+
+    #[test]
+    fn block_marks_survive_a_third_declaration_and_restore_a_shadowed_name() {
+        let mut env = Env::new();
+        env.enter_block_local("x");
+        env.set_declared_int_width("x", Some(NumericKind::F64.mark()));
+        env.enter_block_local("x");
+        env.set_declared_int_width("x", Some(NumericKind::INTEGER.mark()));
+        assert_eq!(env.numeric_kind("x"), Some(NumericKind::INTEGER));
+        env.enter_block_local("y");
+        env.exit_block_local("x");
+        assert!(env.is_local("y"));
+        assert_eq!(env.numeric_kind("x"), Some(NumericKind::F64));
+        env.exit_block_local("y");
+        env.exit_block_local("x");
+        assert!(!env.is_local("x"));
     }
 }

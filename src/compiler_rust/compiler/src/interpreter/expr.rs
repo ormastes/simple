@@ -245,15 +245,8 @@ fn route_expr(
     }
 }
 
-/// Evaluate a constant expression at compile time
-pub(crate) fn evaluate_expr(
-    expr: &Expr,
-    env: &mut Env,
-    functions: &mut HashMap<String, Arc<FunctionDef>>,
-    classes: &mut HashMap<String, Arc<ClassDef>>,
-    enums: &Enums,
-    impl_methods: &ImplMethods,
-) -> Result<Value, CompileError> {
+#[inline(always)]
+fn record_expr_evaluation(expr: &Expr) -> Result<(), CompileError> {
     // Check watchdog timeout at every expression evaluation (single atomic load, negligible overhead).
     if crate::interpreter::is_timeout_exceeded() {
         return Err(CompileError::TimeoutExceeded {
@@ -263,6 +256,20 @@ pub(crate) fn evaluate_expr(
 
     // Phase D dispatch profiler: default OFF (one relaxed atomic load when off).
     crate::interpreter::dispatch_profile::record(expr);
+
+    Ok(())
+}
+
+/// Evaluate an expression in the current interpreter frame.
+pub(crate) fn evaluate_expr(
+    expr: &Expr,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    record_expr_evaluation(expr)?;
 
     // Fast path: O(1) discriminant-based dispatch — avoids up to 4 sequential
     // full-enum matches when the previous cascade approach returned None.

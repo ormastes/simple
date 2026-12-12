@@ -150,14 +150,16 @@ fn record_let_binding(
     // `val n = m + 1` with `m: i32`), so later arithmetic on `w`/`n` wraps
     // at the same width the pure-Simple compiler types it with.
     let width = match annotation {
+        Some(_) if !env.track_array_provenance => Env::declared_scalar_mark_of(annotation),
         Some(_) => Env::declared_binding_mark_of(annotation),
         None => match let_stmt.value.as_ref().map(|v| super::expr::static_int_width(v, env)) {
             Some(super::expr::StaticIntWidth::Narrow(w)) => Some(w),
+            _ if !env.track_array_provenance => None,
             _ => let_stmt.value.as_ref().and_then(|v| super::numeric_array::static_kind(v, env, functions, classes)).map(|kind| kind.mark()),
         },
     };
     // Resolve before publishing the new mark so an alias sees its source.
-    let nominal = if width.is_some() { None } else {
+    let nominal = if !env.track_array_provenance || width.is_some() { None } else {
         match annotation {
             Some(Type::Simple(name)) => classes.get(name).cloned(),
             Some(_) => None,
