@@ -22,7 +22,8 @@ absent and empty are the same value there. Tagged
 ## Fix / retire condition
 
 Root-cause the empty-list vs absent-Option confusion in the Stage-2 codegen
-(erased `Option<[T]>` unwrap treats a zero-length list handle as nil), rebuild
+(suspected, inferred and not verified in the compiler: the erased `Option<[T]>`
+unwrap treats a zero-length list handle as nil), rebuild
 Stage 2, then restore the strict `if val present` form and drop the tag.
 Other `_sffi_*_payload_req` list getters should be audited for the same shape.
 Status stays open until Stage 2 is rebuilt and a `[]`-aggregate module compiles
