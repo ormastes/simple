@@ -981,6 +981,8 @@ fn runtime_functions_linked_without_the_deadline_thunk() {
         // Packed [f64] element access: float ABI, constant time.
         "rt_typed_f64_at", "rt_typed_f64_push", "rt_typed_f64_set", "rt_value_as_float",
         "rt_value_float",
+        // Float-ABI scalar conversions: constant time, no guest-data loop.
+        "rt_float_array_numeric_input", "rt_raw_f32_to_string",
     ];
     let unreviewed: Vec<&str> = LANGUAGE_RUNTIME
         .iter()
