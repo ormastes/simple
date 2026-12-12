@@ -854,6 +854,7 @@ fn float_unscoped_token_is_zero_for_a_scoped_box() {
     assert_eq!(rt_float_unscoped_token(f).to_raw(), f.to_raw());
     assert_eq!(rt_float_unscoped_token(RuntimeValue::from_int(3)).to_raw(), 0);
     assert!(rt_transient_array_scope_begin());
+    assert_eq!(rt_float_unscoped_token(f).to_raw(), f.to_raw(), "an unrelated scope does not own f");
     let scoped = RuntimeValue::from_float(0.5);
     let token = rt_float_unscoped_token(scoped);
     assert!(rt_transient_array_scope_end());

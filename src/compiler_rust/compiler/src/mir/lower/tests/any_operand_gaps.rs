@@ -299,3 +299,27 @@ fn compound_add_assign_untyped_rhs_unboxes_before_store() {
         "expected UnboxInt after rt_any_add before storing into typed i64 local: {insts:?}"
     );
 }
+
+#[test]
+fn arithmetic_operand_releases_use_creation_tokens() {
+    let insts = instructions_of("fn h(x: any, y: any) -> any:\n    return (x * 0.5) + (y * 0.25)\n", "h");
+    let mut tokens = Vec::new();
+    for pair in insts.windows(2) {
+        let produced = match &pair[0] {
+            MirInst::BoxFloat { dest, .. } => Some(*dest),
+            MirInst::Call { dest, target, .. } if target.name() == "rt_any_mul" => *dest,
+            _ => None,
+        };
+        if let (Some(reg), MirInst::Call { dest: Some(token), target, args }) = (produced, &pair[1]) {
+            if target.name() == "rt_float_unscoped_token" && args.as_slice() == [reg] {
+                tokens.push(*token);
+            }
+        }
+    }
+    assert_eq!(tokens.len(), 4, "{insts:?}");
+    let frees = calls_to(&insts, "rt_float_release_fresh");
+    assert_eq!(frees.len(), tokens.len());
+    for token in tokens {
+        assert_eq!(frees.iter().filter(|args| args.as_slice() == [token]).count(), 1);
+    }
+}
