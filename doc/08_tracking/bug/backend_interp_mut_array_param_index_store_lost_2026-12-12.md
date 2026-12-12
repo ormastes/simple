@@ -4,7 +4,7 @@
 - **Found:** 2026-12-12, lane sub4-srcdigest-order, root cause of
   `library_unit_source_digest_order_dependent_on_stage2_2026-12-11`
 - **Component:** pure-Simple backend interpreter (`src/compiler/70.backend/backend/`)
-- **Status:** fixed in source, verification-pending (needs a Stage 2 rebuild to prove on a self-hosted binary)
+- **Status:** closed / fixed 2026-12-13 (Fable ruling; direct spec green on seed and Stage 2 `23f794da...`, see "Closed" below)
 
 ## Reproduction
 
@@ -300,5 +300,45 @@ The repro from the Reproduction section was run directly on that Stage 2
 `a=z,y b=3 d=9 live10=true m=1,0 g0=6 glen=4`, identical to the seed. The
 indexed stores now reach the caller on the self-hosted binary. The named
 closing gate is `interpreter_mut_param_copyout_spec` passing on Stage 2, and that
-gate is still unmet, so this stays verification-pending: the owner decides
-whether the direct probes are enough to close it.
+gate is still unmet.
+
+## Closed (2026-12-13, lane sub4-1214-close) — Fable ruling
+
+**Fable ruling:** the direct probe, committed as a standalone spec and passing on
+the seed and on Stage 2, closes this bug. The full
+`interpreter_mut_param_copyout_spec` cannot run on Stage 2 for a separate reason:
+it drives `parse_full_frontend` inside the backend interpreter, which refuses
+`self.field` writes in `me` methods on structs. That spec run on Stage 2 is still
+owed. Its gate moves to
+`backend_interp_me_struct_receiver_no_copy_back_2026-12-13`.
+
+Gate spec: `test/01_unit/compiler/backend/interpreter_mut_param_copyout_direct_spec.spl`.
+It has two examples:
+
+1. The probe line `a=z,y b=3 d=9 live10=true m=1,0 g0=6 glen=4`. It covers indexed
+   stores, push, a nested `mut [[bool]]` store, and a recursive helper.
+2. A struct-element read-modify-write through `mut [CoTrieNode]` in a recursive
+   helper (the `_macho_trie_insert` shape). Expected:
+   `len=6 hits=3,2,1,1,1,1 k0=2`.
+
+| Binary | Command (each wrapped in `systemd-run --user --scope -p MemoryMax=10G`) | rc | Result |
+|---|---|---|---|
+| seed `bin/local/simple` (57,025,416 B, 2026-12-12 16:14) | `simple test <spec>` | 0 | `Results: 2 total, 2 passed, 0 failed` |
+| Stage 2 `stage2_d96a160` (sha256 `23f794da428d19c2...`) | `stage2_d96a160 run <spec>` (this slim-core binary has no `test` command: `CORE-E-OPTIONAL-TOOL`) | 0 | both examples `... ok` |
+| Stage 2, negative control (`k0=2` changed to `k0=7`) | `stage2_d96a160 run <copy>` | 0 | example 2 `FAILED: Expected ... k0=7, got ... k0=2` |
+
+The negative control shows that the Stage 2 `run` lane really compares values. It
+also shows that the `run` lane's rc is 0 even when an example fails, so read the
+per-example lines, not the rc (tracked as `stage2_run_spec_failed_examples_exit_zero_2026-12-13`). Logs: `~/.claude/handover/sub4-20261213/direct_spec_{seed,s2,s2_negative}.log`.
+
+Todo 1214 (remove the macho local-array workarounds) is still open. The prepared
+patch passes on the seed (xray 8/8, alias 2/2, item4 11/11). On Stage 2, `run`
+with MemoryMax=10G gives alias 2/2 and item4 11/11, but the xray run is SIGKILLed
+(rc 137) after 3 of 8 examples. The unpatched tree is killed at the same point, so
+the blocker is Stage 2 RSS (`stage2_interp_copyout_spec_segv_over_8g_2026-12-13`),
+not the patch. The patch is not committed. Summary:
+`~/.claude/handover/sub4-20261213/macho_patched_summary.txt`.
+
+One residual divergence was found and filed separately as
+`backend_interp_copyout_skips_call_computed_index_2026-12-13` (P2). In
+`set0(rows[pick()])`, Stage 2 leaves `rows[0][0] = 1` and the seed gives `9`.
