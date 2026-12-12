@@ -6,7 +6,7 @@
 use compiler.hir.hir.*
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
-use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_string_v1}
+use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_string_v1, backend_dict_key_encode_v1}
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.objects.{RefRecord}
 use compiler.backend.interpreter.{
@@ -170,16 +170,17 @@ impl InterpreterBackendImpl:
                         Err(BackendError.type_error("array index must be an integer", Some(span)))
             case Value.Dict(dict_entries):
                 val de: Dict<text, Value> = dict_entries
-                match idx_key_v:
-                    case Value.String(dk):
-                        val dv_opt: Value? = de.get(dk)
-                        if dv_opt.is_some():
-                            val dv: Value = dv_opt.unwrap()
-                            Ok(dv)
-                        else:
-                            Err(BackendError.runtime_error("dict key not found: {dk}", Some(span)))
-                    case _:
-                        Err(BackendError.type_error("dict key must be text", Some(span)))
+                val dk_opt: text? = backend_dict_key_encode_v1(idx_key_v)
+                if dk_opt.is_none():
+                    Err(BackendError.type_error("dict key must be text or int", Some(span)))
+                else:
+                    val dk: text = dk_opt.unwrap()
+                    val dv_opt: Value? = de.get(dk)
+                    if dv_opt.is_some():
+                        val dv: Value = dv_opt.unwrap()
+                        Ok(dv)
+                    else:
+                        Err(BackendError.runtime_error("dict key not found", Some(span)))
             case Value.Tuple(tup_elems):
                 val te: [Value] = tup_elems
                 match idx_key_v:
@@ -493,8 +494,9 @@ impl InterpreterBackendImpl:
                             case _:
                                 Err(BackendError.runtime_error("array index must be an integer", Some(span)))
                     case Value.Dict(entries):
-                        match key:
-                            case Value.String(k):
+                        val k_opt: text? = backend_dict_key_encode_v1(key)
+                        match k_opt:
+                            case Some(k):
                                 val de: Dict<text, Value> = entries
                                 var dval = value
                                 if op.?:
@@ -509,8 +511,8 @@ impl InterpreterBackendImpl:
                                     self.write_ref_value(raw_container, new_dict, ctx, span)
                                 else:
                                     self.store_place(ib, new_dict, ctx, span)
-                            case _:
-                                Err(BackendError.runtime_error("dict key must be text", Some(span)))
+                            case None:
+                                Err(BackendError.runtime_error("dict key must be text or int", Some(span)))
                     case _:
                         Err(BackendError.not_implemented("index assignment target must be an array or dict"))
             case HirExprKind.Unary(uop, inner):
