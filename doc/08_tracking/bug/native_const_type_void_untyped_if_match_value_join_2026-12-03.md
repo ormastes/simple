@@ -73,12 +73,19 @@ method call and a `match`. The value is non-unit
 
   Both fixtures are in
   `/home/yoon/dev/p4clean-lane-20261201/tail-p3b-0353/repro/`.
-- **Hypothesis, not verified.** In the real module, the then-arm calls
-  `self.parse_target_cfg_selected_v1`, which another file's `impl
-  CompilerDriver` block defines. If the shard lowering does not resolve that
-  method's return type, the join's type falls back to void. Both fixtures
-  define the callee in the same file. The next repro should split the `impl`
-  block across two modules.
+- The historical source at `8c0969b3208` defines
+  `parse_target_cfg_selected_v1` in the same `CompilerDriver` impl file at
+  line 190. The two reduced fixtures already model this locality.
+- The checked-in [native LLVM spec](../../../test/01_unit/compiler/native/native_untyped_if_match_value_join_spec.spl)
+  checks the selected method's payload, the advisory match's rebuilt
+  payload and the mapped error after the untyped join. The reduced fixture
+  built and returned zero with the admitted Dec 8 Stage 2 producer at
+  release source `9af2176f7e5`. The historical P3a producer and its full-shard
+  artifacts were unavailable for this run.
+- An entry-object build with the exact historical method restored in the
+  current driver reached 393 of 1,299 parsed files before the 195-second
+  cap (2,289,348 KiB max RSS). The Dec 8 Stage 2 producer did not reach
+  MIR or LLVM for that attempt.
 
 ## Workaround (lane-only)
 
@@ -100,6 +107,12 @@ release step are all kept.
 
 Any binary built from that tree is labelled
 **diagnostic-with-workaround**. It is not an admitted Stage 3.
+
+Release commit `eb9421da2fd` independently changed the driver site to a
+selected-method early return and an explicit `Result<ParserModule, text>`
+binding assigned by a match statement. Both paths still release parser
+scratch. This sidesteps the original expression; compiler qualification
+for that expression remains open.
 
 ## Removal condition
 
