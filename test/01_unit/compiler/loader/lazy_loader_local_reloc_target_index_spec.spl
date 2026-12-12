@@ -14,7 +14,8 @@ use compiler.backend.linker.smf_writer.{SmfWriter, SmfWriterSymbol,
     SmfWriterSymbolBinding, SmfWriterSymbolType, SmfRelocation, RelocationType}
 use compiler.backend.linker.smf_enums.{Platform, Arch}
 use compiler.loader.module_loader.{LoadResult,
-    lazymoduleloader_with_defaults, moduleloader_load, moduleloader_unload}
+    lazymoduleloader_with_defaults, moduleloader_load, moduleloader_unload,
+    moduleloader_apply_relocations}
 use compiler.loader.loader.smf_mmap_native.{native_mmap_read_bytes}
 use std.platform.{get_host_os}
 use std.io_runtime.{file_write_bytes, mkdir_p}
@@ -44,19 +45,25 @@ fn lazy_local_i32_at(addr: i64, offset: i64) -> i64:
         v = v - 4294967296
     v
 
-fn lazy_local_write(path: text, writer: SmfWriter) -> bool:
+fn lazy_local_image_bytes(writer: SmfWriter) -> [u8]:
+    var out: [u8] = []
     val image = writer.write()
     if not image.is_ok():
-        return false
-    var out: [u8] = []
+        return out
     for byte in image.unwrap(): out.push(byte as u8)
+    out
+
+fn lazy_local_write(path: text, writer: SmfWriter) -> bool:
+    val out = lazy_local_image_bytes(writer)
+    if out.len() == 0:
+        return false
     file_write_bytes(path, out)
 
 # A 16-byte Global holding two Abs64 slots (offsets 0 and 8), then two Locals
 # sharing `dup_name`: a Function at 16 and a `second_type` at 24. Each slot's
 # relocation names its own target by index.
-fn lazy_local_write_dup_image(path: text, public_name: text, dup_name: text,
-        second_type: SmfWriterSymbolType, reloc_type: RelocationType) -> bool:
+fn lazy_local_dup_writer(public_name: text, dup_name: text,
+        second_type: SmfWriterSymbolType, reloc_type: RelocationType) -> SmfWriter:
     var writer = SmfWriter.create_target(lazy_local_platform(), Arch.X86_64)
     writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0,
@@ -73,7 +80,11 @@ fn lazy_local_write_dup_image(path: text, public_name: text, dup_name: text,
         reloc_type: reloc_type, addend: 0))
     writer.add_relocation(SmfRelocation(offset: second_offset, symbol_index: 2,
         reloc_type: reloc_type, addend: 0))
-    lazy_local_write(path, writer)
+    writer
+
+fn lazy_local_write_dup_image(path: text, public_name: text, dup_name: text,
+        second_type: SmfWriterSymbolType, reloc_type: RelocationType) -> bool:
+    lazy_local_write(path, lazy_local_dup_writer(public_name, dup_name, second_type, reloc_type))
 
 # A Global at 0 whose Abs64 slot targets a Local `target_name` at 8 of size
 # `target_size` (0 = unmappable).
@@ -211,4 +222,81 @@ describe "lazy ModuleLoader Local targets through other relocation paths":
                 message = ""
         expect(message == "").to_equal(false)
         expect(loader.modules.has(path)).to_equal(false)
+        moduleloader_unload(loader, foreign_path)
+
+describe "moduleloader_apply_relocations Local targets":
+    # This path resolves through name-keyed tables, so it must refuse any
+    # table where a Local's name is not unique before patching anything.
+    it "refuses two same-named Local targets before touching the module":
+        val bytes = lazy_local_image_bytes(lazy_local_dup_writer("lazy_lr_apub",
+            "lazy_lr_adup", SmfWriterSymbolType.Function, RelocationType.Abs64))
+        expect(bytes.len() > 0).to_equal(true)
+        var loader = lazymoduleloader_with_defaults()
+        val r = moduleloader_apply_relocations(loader, "build/test/lazy_local_apply_dup.smf", bytes)
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("Local symbol lazy_lr_adup at index 1 shares its name")).to_equal(true)
+
+    it "refuses a Local that shares a Global's name":
+        var writer = SmfWriter.create_target(lazy_local_platform(), Arch.X86_64)
+        writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0,
+            195, 0, 0, 0, 0, 0, 0, 0,
+            195, 0, 0, 0, 0, 0, 0, 0])
+        writer.add_symbol(lazy_local_symbol("lazy_lr_aowner", SmfWriterSymbolBinding.Global,
+            SmfWriterSymbolType.Function, 0, 8))
+        writer.add_symbol(lazy_local_symbol("lazy_lr_ashared", SmfWriterSymbolBinding.Global,
+            SmfWriterSymbolType.Function, 8, 8))
+        writer.add_symbol(lazy_local_symbol("lazy_lr_ashared", SmfWriterSymbolBinding.Local,
+            SmfWriterSymbolType.Function, 16, 8))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+            reloc_type: RelocationType.Abs64, addend: 0))
+        var loader = lazymoduleloader_with_defaults()
+        val r = moduleloader_apply_relocations(loader, "build/test/lazy_local_apply_shared.smf",
+            lazy_local_image_bytes(writer))
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("shares its name")).to_equal(true)
+
+    it "lets a uniquely named Local target through to the module lookup":
+        var writer = SmfWriter.create_target(lazy_local_platform(), Arch.X86_64)
+        writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0,
+            195, 0, 0, 0, 0, 0, 0, 0])
+        writer.add_symbol(lazy_local_symbol("lazy_lr_uowner", SmfWriterSymbolBinding.Global,
+            SmfWriterSymbolType.Function, 0, 8))
+        writer.add_symbol(lazy_local_symbol("lazy_lr_uniq", SmfWriterSymbolBinding.Local,
+            SmfWriterSymbolType.Function, 8, 8))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+            reloc_type: RelocationType.Abs64, addend: 0))
+        var loader = lazymoduleloader_with_defaults()
+        val r = moduleloader_apply_relocations(loader, "build/test/lazy_local_apply_uniq.smf",
+            lazy_local_image_bytes(writer))
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("Module not loaded")).to_equal(true)
+
+    it "refuses a Local target the loaded module never mapped":
+        # Without the guard the Local resolves to 0 and falls back to the
+        # foreign module's same-named global.
+        val _ = mkdir_p("build/test")
+        val foreign_path = "build/test/lazy_local_apply_foreign.smf"
+        val path = "build/test/lazy_local_apply_unmapped.smf"
+        expect(lazy_local_write_foreign(foreign_path, "lazy_lr_aunmapped")).to_equal(true)
+        expect(lazy_local_write_foreign(path, "lazy_lr_amodule")).to_equal(true)
+        var loader = lazymoduleloader_with_defaults()
+        match moduleloader_load(loader, foreign_path):
+            case LoadResult.Success(_): pass
+            case _: fail("foreign module load failed")
+        match moduleloader_load(loader, path):
+            case LoadResult.Success(_): pass
+            case _: fail("module load failed")
+        var writer = SmfWriter.create_target(lazy_local_platform(), Arch.X86_64)
+        writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0,
+            195, 0, 0, 0, 0, 0, 0, 0])
+        writer.add_symbol(lazy_local_symbol("lazy_lr_amodule", SmfWriterSymbolBinding.Global,
+            SmfWriterSymbolType.Function, 0, 8))
+        writer.add_symbol(lazy_local_symbol("lazy_lr_aunmapped", SmfWriterSymbolBinding.Local,
+            SmfWriterSymbolType.Function, 8, 8))
+        writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+            reloc_type: RelocationType.Abs64, addend: 0))
+        val r = moduleloader_apply_relocations(loader, path, lazy_local_image_bytes(writer))
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err().contains("Unresolved Local relocation target lazy_lr_aunmapped at index 1")).to_equal(true)
+        moduleloader_unload(loader, path)
         moduleloader_unload(loader, foreign_path)

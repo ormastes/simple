@@ -136,3 +136,23 @@ export). Also, `get_or_generate_smf` with a caller-supplied `output` outside
 `build/smf` writes its row beside that SMF, where the interpret cache never
 looks. Close when one traced product path writes a row that admits.
 Tracked as todo 1213 (`doc/08_tracking/todo/todo_db.sdn`).
+
+## 2026-12-12 re-check of the seed blocker (todo 1213)
+
+Re-ran a real watcher-path compile on `origin/release/1.0.0` `20f157458ec`
+with `bin/local/simple` (55214880 bytes, mtime 2026-12-07 14:41, sha256
+prefix `c51f041049ac5486`, Rust seed `v1.0.0-rc.1`), `MemoryMax=8G`: a
+throwaway spec under `build/test_tmp/` (not committed) called
+`smf_generate_and_record_v1` with the fields of
+`watcher_request_for_config(src, WatcherRequestKind.Smf, watcher_config_default())`
+on a two-line `main`, then `smf_cached_admit_path`.
+
+- `E1002 _mutex_handle_or_abort` was not observed, but the run stops
+  elsewhere first, so fixed vs masked is undetermined on this seed:
+  `semantic: src/lib/nogc_sync_mut/io/read_only_file_view.spl:299:20: unknown extern function: rt_file_view_map_ro_open_v1`
+  (seed source first registers it in `6e62330f4a3`, 2026-12-08; this seed
+  binary is from 2026-12-07). Admission was never reached.
+- So todo 1213 stays blocked: first on a seed rebuilt from `6e62330f4a3` or
+  later, then on re-checking E1002 with it.
+  Even then, the exit (a shipped command that writes the row) still needs a
+  product call site; none exists today.
