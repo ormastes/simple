@@ -3856,6 +3856,20 @@ pub(crate) fn call_extern_function(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
+    let alias = crate::interpreter::extern_link_target(name);
+    call_runtime_symbol(alias.as_deref().unwrap_or(name), args, env, functions, classes, enums, impl_methods)
+}
+
+/// Invoke a resolved runtime symbol in the tree-walk lane.
+pub(crate) fn call_runtime_symbol(
+    name: &str,
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
     // Evaluate all arguments upfront
     crate::perf_counters::bump(&crate::perf_counters::EXTERN_CALLS, 1);
     let t = crate::perf_counters::phase_start();
@@ -3866,7 +3880,7 @@ pub(crate) fn call_extern_function(
     crate::perf_counters::phase_end(&crate::perf_counters::EXTERN_NS_ARGS, t);
 
     let t = crate::perf_counters::phase_start();
-    let result = call_extern_function_with_values(name, &evaluated, env, functions, classes, enums, impl_methods);
+    let result = call_runtime_symbol_with_values(name, &evaluated, env, functions, classes, enums, impl_methods);
     crate::perf_counters::phase_end(&crate::perf_counters::EXTERN_NS_DISPATCH, t);
     // `&mut x` on an extern argument must actually write back to `x`.
     //

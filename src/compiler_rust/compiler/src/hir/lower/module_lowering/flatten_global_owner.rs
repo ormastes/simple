@@ -22,7 +22,7 @@
 //! Units with no owner markers (native-project lane, single files) have every
 //! owner `None`, so no name ever collides and this pass is a no-op there.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use simple_parser::ast::{Expr, FStringPart, LetStmt, Mutability, Node, Pattern, StorageClass, Type};
 use simple_parser::NumericSuffix;
@@ -43,7 +43,15 @@ const FLATTEN_MARKER_PREFIX: &str = "__simple_flatten_";
 /// declaration does (exactly the one bare-name last-write-wins picked before),
 /// so references nothing can attribute to an owner keep their old meaning.
 /// Every other owner gets its owner-mangled symbol.
-pub(crate) fn flattened_global_symbol(owners: &[Option<String>], owner: Option<&str>, name: &str) -> String {
+pub(crate) fn flattened_global_symbol(
+    owners: &[Option<String>],
+    owner: Option<&str>,
+    name: &str,
+    extern_owns_bare_name: bool,
+) -> String {
+    if extern_owns_bare_name {
+        return flatten_owner_mangled_name(owner.unwrap_or("<entry>"), name);
+    }
     let Some(owner) = owner else {
         return name.to_string();
     };
@@ -233,18 +241,27 @@ pub(crate) fn imported_call_site_defaults(
 }
 /// Rename every colliding flattened global to its owner-exact symbol.
 ///
-/// Returns `None` when no global name is declared by two distinct owners.
-/// Otherwise returns the renamed module, the collision census (keyed by the
-/// ORIGINAL name) and each renamed declaration's `symbol -> owner`.
+/// Include globals sharing a name with a C alias so data loads and alias
+/// references continue to reach their own symbols after flattening.
 pub(crate) fn module_with_owner_qualified_globals(
     ast_module: &Module,
-) -> Option<(Module, FlattenGlobalOwners, HashMap<String, Option<String>>)> {
+) -> Option<(Module, FlattenGlobalOwners, HashMap<String, Option<String>>, HashSet<String>)> {
     let declarations = declaration_owners(&ast_module.items);
     let mut owners: FlattenGlobalOwners = HashMap::new();
     for (_, name, owner) in &declarations {
         owners.entry((*name).to_string()).or_default().push(owner.clone());
     }
-    owners.retain(|_, list| list.iter().any(|owner| owner != &list[0]));
+    let extern_names: HashSet<String> = ast_module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Node::Extern(ext) => super::extern_attribute_link_target(&ext.attributes)
+                .filter(|target| target != &ext.name && owners.contains_key(&ext.name))
+                .map(|_| ext.name.clone()),
+            _ => None,
+        })
+        .collect();
+    owners.retain(|name, list| extern_names.contains(name) || list.iter().any(|owner| owner != &list[0]));
     if owners.is_empty() {
         return None;
     }
@@ -255,7 +272,7 @@ pub(crate) fn module_with_owner_qualified_globals(
         let Some(list) = owners.get(*name) else {
             continue;
         };
-        let symbol = flattened_global_symbol(list, owner.as_deref(), name);
+        let symbol = flattened_global_symbol(list, owner.as_deref(), name, extern_names.contains(*name));
         symbol_owners.insert(symbol.clone(), owner.clone());
         if symbol != *name {
             renames.push((*index, symbol));
@@ -271,5 +288,5 @@ pub(crate) fn module_with_owner_qualified_globals(
             _ => {}
         }
     }
-    Some((module, owners, symbol_owners))
+    Some((module, owners, symbol_owners, extern_names))
 }

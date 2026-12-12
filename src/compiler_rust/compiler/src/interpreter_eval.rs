@@ -137,7 +137,7 @@ fn register_bare_source_class(
     classes.insert(source.to_string(), Arc::clone(class_def));
 }
 
-fn record_flattened_import_binding(marker: &str) {
+fn record_flattened_import_binding(marker: &str, reexported: bool) {
     // Decoder shared with HIR lowering -- see
     // `interpreter_state::decode_import_binding_marker`.
     let Some((importer, local_name, source_owner, source_name)) =
@@ -145,6 +145,9 @@ fn record_flattened_import_binding(marker: &str) {
     else {
         return;
     };
+    if reexported {
+        crate::interpreter::record_extern_reexport(importer, local_name, source_owner, source_name);
+    }
     record_resolved_import_binding(importer, local_name, source_owner, source_name);
 }
 
@@ -1570,7 +1573,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 ));
             }
             Node::Const(marker) if marker.name.starts_with(FLATTEN_IMPORT_BINDING_MARKER_PREFIX) => {
-                record_flattened_import_binding(&marker.name);
+                record_flattened_import_binding(&marker.name, marker.visibility.is_public());
             }
             // HIR-lowering metadata only; the interpreter resolves namespaces itself.
             Node::Const(marker) if marker.name.starts_with(FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX) => {}

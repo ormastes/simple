@@ -500,20 +500,43 @@ impl Lowerer {
     /// keeps a name only while every declaration of it agrees on the target:
     /// two modules' same-named aliases of different symbols must never be
     /// renamed last-write-wins.
-    pub(crate) fn register_extern_link_alias(&mut self, e: &ast::ExternDef) {
+    pub(crate) fn register_extern_link_alias(&mut self, e: &ast::ExternDef, imported_from: Option<&std::path::Path>) {
         let target = super::extern_attribute_link_target(&e.attributes).unwrap_or_else(|| e.name.clone());
-        let owner = Self::flatten_owner_of(e.attributes.iter().map(|a| a.name.as_str()));
+        let owner = Self::flatten_owner_of(e.attributes.iter().map(|a| a.name.as_str())).or_else(|| {
+            // The import type pass precedes the flattened declaration pass.
+            // Its untagged copy belongs to the imported file, even when the
+            // UseStmt importing it survived in the entry module.
+            let flattened = !self.flatten_owner_import_bindings.is_empty()
+                || !self.flatten_owner_glob_sources.is_empty()
+                || !self.flatten_owner_module_namespaces.is_empty();
+            imported_from.filter(|_| flattened).map(|path| {
+                crate::interpreter::normalize_path_key(path).to_string_lossy().into_owned()
+            })
+        });
+        let decl = super::super::lowerer::ScopedExternDecl {
+            owner,
+            target: target.clone(),
+            aliased: target != e.name,
+            public: e.visibility.is_public(),
+            params: self.module.extern_param_types[&e.name].clone(),
+            ret: self.method_return_types[&e.name],
+        };
         let decls = self.flatten_extern_owner_links.entry(e.name.clone()).or_default();
-        if !decls.iter().any(|(o, t)| *o == owner && *t == target) {
-            decls.push((owner, target.clone()));
+        match decls.iter_mut().find(|previous| {
+            previous.owner == decl.owner && previous.target == decl.target && previous.public == decl.public
+        }) {
+            Some(previous) if imported_from.is_none() => *previous = decl,
+            Some(_) => {}
+            None => decls.push(decl),
         }
-        let agreed = decls.iter().all(|(_, t)| *t == target);
+        let agreed = decls.iter().all(|decl| decl.target == target);
         if target == e.name {
             if !agreed {
                 self.module.extern_link_names.remove(&e.name);
             }
             return;
         }
+        self.has_extern_aliases = true;
         self.extern_fn_names.insert(target.clone());
         if let Some(ty) = self.method_return_types.get(&e.name).copied() {
             self.method_return_types.entry(target.clone()).or_insert(ty);
@@ -529,6 +552,57 @@ impl Lowerer {
         } else {
             self.module.extern_link_names.remove(&e.name);
         }
+    }
+
+    /// Wrap a C symbol in a typed Simple function so the existing function-value
+    /// lowering can provide the boxed closure entry and coerce the arguments.
+    pub(in crate::hir::lower) fn extern_alias_value(
+        &mut self,
+        declaration: super::super::lowerer::ScopedExternDecl,
+    ) -> HirExpr {
+        let super::super::lowerer::ScopedExternDecl { target, params, ret, .. } = declaration;
+        use std::fmt::Write as _;
+
+        let mut name = format!("__simple_extern_value${target}${}", ret.0);
+        for param in &params {
+            let _ = write!(name, "${}", param.0);
+        }
+        if let Some(&ty) = self.declared_function_value_types.get(&name) {
+            return HirExpr { kind: HirExprKind::Global(name), ty };
+        }
+        let ty = self.module.types.register(HirType::Function { params: params.clone(), ret });
+        let locals: Vec<_> = params
+            .into_iter()
+            .enumerate()
+            .map(|(index, ty)| crate::hir::LocalVar {
+                name: format!("arg{index}"),
+                ty,
+                type_name_hint: None,
+                trait_dispatch_owner: None,
+                mutability: ast::Mutability::Immutable,
+                inject: false,
+                is_ghost: false,
+            })
+            .collect();
+        let args = locals
+            .iter()
+            .enumerate()
+            .map(|(index, param)| HirExpr { kind: HirExprKind::Local(index), ty: param.ty })
+            .collect();
+        let call = HirExpr {
+            kind: HirExprKind::Call {
+                func: Box::new(HirExpr { kind: HirExprKind::Global(target), ty: ret }),
+                args,
+            },
+            ty: ret,
+        };
+        let body = if ret == TypeId::VOID { HirStmt::Expr(call) } else { HirStmt::Return(Some(call)) };
+        let mut function = self.dynamic_init_function(name.clone(), Vec::new(), vec![body]);
+        function.params = locals;
+        function.return_type = ret;
+        self.declared_function_value_types.insert(name.clone(), ty);
+        self.module.functions.push(function);
+        HirExpr { kind: HirExprKind::Global(name), ty }
     }
 
     /// Function type of a module-level initializer that names a free function
@@ -802,7 +876,7 @@ impl Lowerer {
                 self.module
                     .record_extern_system_abi(&e.name, &e.attributes, &param_types, ret_ty);
                 self.module.extern_param_types.insert(e.name.clone(), param_types);
-                self.register_extern_link_alias(e);
+                self.register_extern_link_alias(e, None);
             }
             Node::ExternClass(ec) => {
                 // Register extern class type
@@ -1968,8 +2042,9 @@ impl Lowerer {
     /// Rename colliding flattened globals to owner-exact symbols and record
     /// the census the reference resolver consults; `None` = no collision.
     fn qualify_flattened_globals(&mut self, ast_module: &Module) -> Option<Module> {
-        let (module, owners, symbol_owners) =
+        let (module, owners, symbol_owners, extern_collisions) =
             super::flatten_global_owner::module_with_owner_qualified_globals(ast_module)?;
+        self.extern_alias_global_collisions = extern_collisions;
         self.flatten_global_owners = owners;
         self.flatten_global_symbol_owners = symbol_owners;
         Some(module)

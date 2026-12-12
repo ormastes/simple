@@ -419,24 +419,29 @@ pub(super) fn eval_literal_expr(
                     captured_env: Arc::new(frame),
                 }));
             }
-            // Then check functions for top-level function definitions
-            // Return as Value::Function for first-class function usage
-            if let Some(func) = crate::interpreter::interpreter_call::caller_bound_function(name, functions) {
-                crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
-                return Ok(Some(Value::Function {
-                    name: name.clone(),
-                    def: func,
-                    captured_env: Arc::new(Env::new()), // Top-level functions don't capture
-                }));
+            let scoped_link = crate::interpreter::extern_link_target(name);
+            if scoped_link.is_none() {
+                if let Some(func) = crate::interpreter::interpreter_call::caller_bound_function(name, functions) {
+                    crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
+                    return Ok(Some(Value::Function {
+                        name: name.clone(),
+                        def: func,
+                        captured_env: Arc::new(Env::new()),
+                    }));
+                }
             }
-            // A declared extern fn used as a first-class value (`f(rt_foo)`):
-            // yield a callable that dispatches through the extern table.
-            if crate::interpreter::EXTERN_FUNCTIONS.with(|cell| cell.borrow().contains(name.as_str())) {
-                let ext_name = name.clone();
+            // Capture the runtime symbol where the value is taken. A
+            // caller in another module can declare the same alias name.
+            let link = scoped_link.or_else(|| crate::interpreter::interpreter_call::aliased_extern_target(name));
+            if link.is_none() && crate::interpreter::is_extern_alias(name) {
+                return Err(CompileError::semantic(format!("extern alias '{name}' is outside this module's scope")));
+            }
+            if link.is_some() || crate::interpreter::EXTERN_FUNCTIONS.with(|cell| cell.borrow().contains(name.as_str())) {
+                let ext_name = link.unwrap_or_else(|| name.clone());
                 return Ok(Some(Value::NativeFunction(crate::value::NativeFunction {
                     name: name.clone(),
                     func: Arc::new(move |args| {
-                        crate::interpreter::interpreter_extern::call_extern_function_with_values(
+                        crate::interpreter::interpreter_extern::call_runtime_symbol_with_values(
                             &ext_name,
                             args,
                             &mut Env::new(),

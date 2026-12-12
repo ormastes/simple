@@ -791,6 +791,36 @@ pub struct ModuleBindings {
     memo: BindingMemo,
 }
 
+/// The import edges an owner explicitly publishes with `export use`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExternReexports(HashMap<String, Vec<ExternReexport>>);
+
+#[derive(Clone, Debug)]
+pub(crate) struct ExternReexport {
+    pub(crate) local: String,
+    pub(crate) owner: String,
+    pub(crate) source: String,
+}
+
+impl ExternReexports {
+    pub(crate) fn record(&mut self, importer: &str, local: &str, owner: &str, source: &str) {
+        self.0.entry(importer.to_string()).or_default().push(ExternReexport {
+            local: local.to_string(),
+            owner: owner.to_string(),
+            source: source.to_string(),
+        });
+    }
+
+    pub(crate) fn forwards<'a>(&'a self, owner: &str, source: &'a str) -> impl Iterator<Item = &'a ExternReexport> {
+        let edges = self.0.get(owner).map(Vec::as_slice).unwrap_or_default();
+        let selective = edges.iter().rev().find(|binding| binding.local == source);
+        edges
+            .iter()
+            .filter(move |binding| selective.is_none() && binding.local == "*")
+            .chain(selective)
+    }
+}
+
 impl Clone for ModuleBindings {
     fn clone(&self) -> Self {
         ModuleBindings {
@@ -925,6 +955,11 @@ impl ModuleBindings {
         // are never replaced or removed while `&self` is borrowed (see the
         // field's invariant), so it outlives the returned borrow.
         ptr.map(|ptr| Cow::Borrowed(unsafe { &*ptr }))
+    }
+
+    /// Selective binding to a named source, independent of glob layers.
+    pub(crate) fn explicit(&self, name: &str) -> Option<&(Arc<str>, String)> {
+        self.forward.get(name).filter(|_| !self.from_glob.contains(name))
     }
 
     /// Owners of the whole-surface (glob) import layers, latest first.

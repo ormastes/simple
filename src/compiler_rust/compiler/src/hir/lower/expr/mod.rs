@@ -841,6 +841,8 @@ impl Lowerer {
                 kind: HirExprKind::Global(symbol),
                 ty,
             })
+        } else if let Some(declaration) = self.owner_scoped_extern_alias(name)?.cloned() {
+            Ok(self.extern_alias_value(declaration))
         } else if let Some((symbol, ty)) = self.resolve_flatten_owned_callable(name).and_then(|symbol| {
             // Flattened unit, cross-module same-named free function: the bare
             // name is ambiguous once flattening merges every module's
