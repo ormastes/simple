@@ -10,6 +10,8 @@ use std.common.jwt.jwks.{parse_jwks_json}
 use std.common.term.emulator.{term_new, term_feed, term_render_text}
 use std.common.format_utils.{wrap_text_hard}
 use std.common.rt_hal.migration.bootstrap_shs_contract_v1.{is_forbidden_post_phase1_command_v1}
+use std.common.rt_hal.migration.owner_policy_v1.{parse_runtime_owner_policy_sdn_v1}
+use std.common.cache_path_policy_v1.{cache_path_policy_v1}
 
 describe "non-ASCII UTF-8 safety in std.common scanners":
     it "JWKS parsing reaches a key that follows non-ASCII text":
@@ -33,3 +35,22 @@ describe "non-ASCII UTF-8 safety in std.common scanners":
     it "post-phase1 command check sees the executable after a non-ASCII directory":
         expect(is_forbidden_post_phase1_command_v1("/opt/w\u{f6}rk/bash -c true")).to_equal(true)
         expect(is_forbidden_post_phase1_command_v1("/opt/w\u{f6}rk/simple run x")).to_equal(false)
+
+    it "owner-policy rows keep a whole non-ASCII quoted family id":
+        val sdn = "schema: \"simple-runtime-owner-policy/v1\"\nabi_gen: \"v1-legacy-rt\"\ndefault_owner: \"c\"\nfamilies |id, owner, abi, archive, receipt, ceded, group|\n    \"f\u{e4}mily\u{2192}x\", \"c\", \"v1-legacy-rt\", \"a\", \"r\", \"\", \"g\"\n"
+        val policy = parse_runtime_owner_policy_sdn_v1(sdn)
+        expect(policy.is_ok()).to_equal(true)
+        expect(policy.unwrap().families[0].family_id).to_equal("f\u{e4}mily\u{2192}x")
+
+# Pins for the remaining sites normalised to byte_len() in the same batch.
+# Their outcome on these inputs was already correct before the change (the
+# first non-ASCII byte lies inside the old char-count bound), so they pass
+# on both sides; they keep the byte-unit contract from regressing.
+describe "non-ASCII pins for byte-normalised std.common validators":
+    it "cache path policy accepts non-ASCII segments unchanged":
+        val r = cache_path_policy_v1("cach\u{e9}/d\u{e4}t\u{e4}")
+        expect(r.accepted).to_equal(true)
+        expect(r.logical_relative).to_equal("cach\u{e9}/d\u{e4}t\u{e4}")
+
+    it "cache path policy still rejects a drive prefix after the change":
+        expect(cache_path_policy_v1("c:/\u{e9}").accepted).to_equal(false)
