@@ -3010,8 +3010,12 @@ impl<'a> MirLowerer<'a> {
 
                 // Only a loop variable that the body assigns, field-writes,
                 // or calls a method on needs the private copy (so `v.x = ...`
-                // and `v.bump()` cannot write through into the array). The
-                // per-iteration `AggregateCopy` is shallow
+                // and `v.bump()` cannot write through into the array). This
+                // also binds `for k in d.keys()` to the dict's own key block:
+                // native struct keys hash and compare by address, so copying a
+                // read-only key makes `d[k]` miss (Stage 2 SIGSEGV; see
+                // doc/08_tracking/bug/stage2_for_keys_struct_key_copy_misses_dict_2026-12-12.md).
+                // The per-iteration `AggregateCopy` is shallow
                 // and the copy's fields are released at iteration end, so
                 // copying a read-only or merely escaping binding left the
                 // source element's array fields dangling: the Stage 2 compiler

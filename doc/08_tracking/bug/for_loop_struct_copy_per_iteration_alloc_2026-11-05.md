@@ -141,3 +141,12 @@ Receipts (Windows x86_64, seed rebuilt at `eb775db7603` + this change):
   32/32, `for_loop_struct_copy_elision` 2/2, `returned_struct_arg_temp_free`
   15/15, `returned_struct_free` 15/15, `struct_bind_local_release` 9/9,
   `struct_param_copy_exit_free` 11/11, `closure_call_copy_free` 7/7.
+
+## Regression 2026-12-12: per-iteration key copy breaks struct-keyed Dict lookups
+
+The per-iteration `AggregateCopy` (87396e4489d) also applied to
+`for k in d.keys()`. Native struct dict keys hash by address, so `d[k]` with
+the copy missed and returned nil; Stage 2 (seed-built, darwin arm64, pinned
+ee8137482e8e) SIGSEGVed in the frontend smoke. Fixed by binding the dict's own
+key block when `k` is never written through. Record:
+`stage2_for_keys_struct_key_copy_misses_dict_2026-12-12.md`.
