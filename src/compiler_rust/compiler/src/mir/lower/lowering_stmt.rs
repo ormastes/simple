@@ -41,12 +41,9 @@ fn if_merge_tail_value_ty(stmts: &[HirStmt], depth: usize) -> Option<TypeId> {
             let else_ty = else_block
                 .as_ref()
                 .and_then(|stmts| if_merge_tail_value_ty(stmts, depth + 1));
-            match (then_ty, else_ty) {
-                (Some(a), Some(b)) if a == b => Some(a),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                _ => None,
-            }
+            // A nested tail `if` yields its own merge slot type, so combine
+            // its arms with the same rule `if_merge_local_ty` uses for that slot.
+            if_merge_combine_arm_tys(then_ty, else_ty)
         }
         _ => None,
     }
@@ -73,12 +70,13 @@ fn if_merge_is_int(ty: TypeId) -> bool {
     )
 }
 
-fn if_merge_local_ty(then_block: &[HirStmt], else_block: Option<&Vec<HirStmt>>) -> TypeId {
+fn if_merge_combine_arm_tys(then_ty: Option<TypeId>, else_ty: Option<TypeId>) -> Option<TypeId> {
     let is_float = |ty: TypeId| matches!(ty, TypeId::F32 | TypeId::F64);
-    let then_ty = if_merge_tail_value_ty(then_block, 0);
-    let else_ty = else_block.and_then(|stmts| if_merge_tail_value_ty(stmts, 0));
-    let merged = match (then_ty, else_ty) {
+    match (then_ty, else_ty) {
         (Some(a), Some(b)) if a == b => Some(a),
+        // Mixed f32/f64 arms (e.g. an f32 enum payload binding beside an
+        // unsuffixed float literal, which defaults to f64): widen to f64.
+        (Some(TypeId::F32), Some(TypeId::F64)) | (Some(TypeId::F64), Some(TypeId::F32)) => Some(TypeId::F64),
         // One float arm + one plain integer arm (`1.5` vs the literal `2` in an
         // f64 fn): merge as the float; the integer arm is converted at its store.
         (Some(a), Some(b)) if is_float(a) && if_merge_is_int(b) => Some(a),
@@ -86,9 +84,14 @@ fn if_merge_local_ty(then_block: &[HirStmt], else_block: Option<&Vec<HirStmt>>) 
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         _ => None,
-    };
-    match merged {
-        Some(ty) if is_float(ty) => ty,
+    }
+}
+
+fn if_merge_local_ty(then_block: &[HirStmt], else_block: Option<&Vec<HirStmt>>) -> TypeId {
+    let then_ty = if_merge_tail_value_ty(then_block, 0);
+    let else_ty = else_block.and_then(|stmts| if_merge_tail_value_ty(stmts, 0));
+    match if_merge_combine_arm_tys(then_ty, else_ty) {
+        Some(ty) if matches!(ty, TypeId::F32 | TypeId::F64) => ty,
         _ => TypeId::I64,
     }
 }
@@ -5088,8 +5091,9 @@ fn range_counter_type(start_ty: TypeId, end_ty: TypeId) -> TypeId {
     }
 }
 
-/// Convert an integer-typed tail value to the float merge slot type (see
-/// `if_merge_local_ty`); any other combination passes the vreg through.
+/// Convert an integer-typed (or f32 into an f64 slot) tail value to the float
+/// merge slot type (see `if_merge_local_ty`); any other combination passes the
+/// vreg through.
 fn if_merge_int_arm_to_float(
     func: &mut crate::mir::function::MirFunction,
     block: crate::mir::instructions::BlockId,
@@ -5098,7 +5102,10 @@ fn if_merge_int_arm_to_float(
     merge_ty: TypeId,
 ) -> VReg {
     match arm_ty {
-        Some(ty) if matches!(merge_ty, TypeId::F32 | TypeId::F64) && if_merge_is_int(ty) => {
+        Some(ty)
+            if (matches!(merge_ty, TypeId::F32 | TypeId::F64) && if_merge_is_int(ty))
+                || (merge_ty == TypeId::F64 && ty == TypeId::F32) =>
+        {
             let dest = func.new_vreg();
             func.block_mut(block).unwrap().instructions.push(MirInst::Cast {
                 dest,

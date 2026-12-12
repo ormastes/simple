@@ -527,6 +527,32 @@ fn tail_match_merge_slot_widens_f32_payload_and_f64_literal_to_f64() {
     assert!(has_f32_to_f64_cast, "the f32 arm must be widened to f64 before the merge store");
 }
 
+/// Same bug, three arms: the nested tail merge mixes `f32` and `f64`, so the
+/// outer slot must see the nested slot's widened `F64` type (not `None`, which
+/// left the outer slot `F32` and stored the nested `F64` merge into it).
+#[test]
+fn nested_tail_match_merge_slots_widen_mixed_f32_f64_to_f64() {
+    for src in [
+        "enum T:\n    A(f32)\n    C(f32)\n    B\nfn pick(t: T) -> f32:\n    match t:\n        T.A(v): v\n        T.C(w): w\n        T.B: 0.5\n",
+        "enum T:\n    A(f32)\n    C(f32)\n    B\nfn pick(t: T) -> f32:\n    match t:\n        T.B: 0.5\n        T.A(v): v\n        T.C(w): w\n",
+    ] {
+        let mir = compile_to_mir(src).unwrap();
+        let func = mir.functions.iter().find(|f| f.name == "pick").expect("pick fn");
+        let merge_tys: Vec<TypeId> = func
+            .locals
+            .iter()
+            .filter(|l| l.name.starts_with("__if_merge_"))
+            .map(|l| l.ty)
+            .collect();
+        assert!(!merge_tys.is_empty(), "tail match must merge through __if_merge_ slots");
+        assert!(
+            merge_tys.iter().all(|t| matches!(*t, TypeId::F32 | TypeId::F64)),
+            "every merge slot must stay float, got {merge_tys:?}"
+        );
+        assert_eq!(merge_tys[0], TypeId::F64, "outer merge slot must widen to f64, got {merge_tys:?}");
+    }
+}
+
 #[test]
 fn or_suspend_keeps_eager_unconditional_evaluation() {
     let mir =
