@@ -1,6 +1,6 @@
 # tab-bar flex items are 1-2 px narrow — fractional UA font-size, not flex (2026-09-14)
 
-Status: **FIXED** (2026-12-13, PR #16193, runtime-verified by `button_label_width_chrome159_spec.spl` 7/7; the canonical catalog differ was not re-run). Round 15 confirmed it is NOT the
+Status: **OPEN — fix landed (PR #16193), spec-verified 7/7 on the Rust seed 2026-12-13; canonical catalog differ (Chromium 159) pending.** Round 15 confirmed it is NOT the
 flex distribution formula the round-14 metrics doc suspected.
 
 ## What the differ says
@@ -141,7 +141,7 @@ positions. The previous source produced a 45px `Docs` button.
 Review follow-up: LayoutUnit ceiling now prefers `metrics.width_q20`, summing q20
 for word-by-word labels and converting CSS spacing to q20 before the single
 ceil; milli-px remains only the fallback when q20 is unavailable. The regression
-also covers 16px DejaVu Sans Mono `button` (3699/64px), whose 57.798 milli-px
+also covers 16px DejaVu Sans Mono `button` (3699/64px), whose 57.798 (corrected 2026-12-13: exact 57.797, see below) milli-px
 approximation must not ceil to 3700/64. Test expectations explicitly use the
 geometry API's `boxes.bw` snapped-edge/paint semantics, not the canonical
 differ's separate `Math.round(rect.width)` semantics.
@@ -155,7 +155,7 @@ claimed here.
 
 `test/01_unit/browser_engine/button_label_width_chrome159_spec.spl` executed on
 `release/1.0.0` @ `68b0ff10d0e`, Windows x86_64, `--mode=interpreter`, under a
-16384 MiB Job Object cap (peak 1804 MiB). Binary:
+16384 MiB Job Object cap (peak 1804 MiB). Binary (Rust seed):
 `src/compiler_rust/target/bootstrap/simple.exe` sha256 `f9e2a738355c…6273`.
 
 - First run: 6/6 PASS, 1 skipped (no DejaVu Sans Mono on Windows). The
@@ -164,7 +164,8 @@ claimed here.
 - With `DejaVuSansMono.ttf` from `fonts-dejavu-core` 2.37-8 (sha256
   `c805f943…4d88`) at the spec's path: the mono test failed only on its first
   assertion, `width_milli` 57797 vs the expected 57798. The run is exactly
-  3699/64 = 57.796875 px, so 57797 is the correctly rounded value; the 57798
-  expectation was a per-glyph-rounding approximation. Corrected.
+  3699/64 = 57.796875 px, so 57797 is the correctly rounded total (six
+  per-glyph roundings would give 6 x 9633 = 57798); the resolver rounds the
+  total. Expectation corrected.
 - After the correction: **7/7 PASS** — including `width_q20` 60604416 and the
   q20 paint-edge oracle `12,73 85,74` (the milli ceiling would give 86).
