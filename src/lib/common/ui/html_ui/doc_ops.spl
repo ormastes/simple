@@ -49,12 +49,15 @@ fn used_tags(html_text: text) -> [text]:
                 pos = n
             else:
                 val ch = html_text.slice(after, after + 1)
-                if ch == "!" and _index_of_str(html_text, "<!--", lt) == lt:
+                if ch == "!" and _starts_at(html_text, "<!--", lt):
                     pos = _after_comment(html_text, lt)
                 elif ch == "/" or ch == "!" or ch == "?":
                     # closing, declaration, or proc-instr — skip
                     val gt = _find_char(html_text, ">", after)
                     pos = if gt < 0: n else: gt + 1
+                elif not _is_ascii_alpha_byte(html_text.byte_at(after)):
+                    # "<" not followed by a tag name is text (WHATWG tag open state)
+                    pos = after
                 else:
                     val gt = _find_tag_end(html_text, after)
                     val end = if gt < 0: n else: gt
@@ -81,11 +84,14 @@ fn list_elements(html_text: text) -> [text]:
                 pos = n
             else:
                 val ch = html_text.slice(after, after + 1)
-                if ch == "!" and _index_of_str(html_text, "<!--", lt) == lt:
+                if ch == "!" and _starts_at(html_text, "<!--", lt):
                     pos = _after_comment(html_text, lt)
                 elif ch == "/" or ch == "!" or ch == "?":
                     val gt = _find_char(html_text, ">", after)
                     pos = if gt < 0: n else: gt + 1
+                elif not _is_ascii_alpha_byte(html_text.byte_at(after)):
+                    # "<" not followed by a tag name is text (WHATWG tag open state)
+                    pos = after
                 else:
                     val gt = _find_tag_end(html_text, after)
                     val end = if gt < 0: n else: gt
@@ -160,7 +166,7 @@ fn _inject_attributes_by_id(html: text, element_id: text, attrs: text) -> text:
         if after >= n:
             return html
         val ch = html.slice(after, after + 1)
-        if ch == "!" and _index_of_str(html, "<!--", lt) == lt:
+        if ch == "!" and _starts_at(html, "<!--", lt):
             pos = _after_comment(html, lt)
             continue
         if ch == "/" or ch == "!" or ch == "?":
@@ -168,6 +174,9 @@ fn _inject_attributes_by_id(html: text, element_id: text, attrs: text) -> text:
             if gt < 0:
                 return html
             pos = gt + 1
+            continue
+        if not _is_ascii_alpha_byte(html.byte_at(after)):
+            pos = after
             continue
         val gt = _find_tag_end(html, after)
         if gt < 0:
@@ -179,15 +188,31 @@ fn _inject_attributes_by_id(html: text, element_id: text, attrs: text) -> text:
         pos = _after_open_tag(html, fragment, gt)
     html
 
+# Comment end per WHATWG: abrupt "<!-->"/"<!--->", else the first "-->" or "--!>".
 fn _after_comment(html: text, lt: i64) -> i64:
-    if _index_of_str(html, "<!-->", lt) == lt:
+    if _starts_at(html, "<!-->", lt):
         return lt + 5
-    if _index_of_str(html, "<!--->", lt) == lt:
+    if _starts_at(html, "<!--->", lt):
         return lt + 6
-    val close = _index_of_str(html, "-->", lt + 4)
-    if close < 0:
-        return html.byte_len()
-    close + 3
+    val n = html.byte_len()
+    var from = lt + 4
+    while from < n:
+        val dashes = _index_of_str(html, "--", from)
+        if dashes < 0:
+            return n
+        if dashes + 2 < n and html.byte_at(dashes + 2) == 62u8:
+            return dashes + 3
+        if dashes + 3 < n and html.byte_at(dashes + 2) == 33u8 and html.byte_at(dashes + 3) == 62u8:
+            return dashes + 4
+        from = dashes + 1
+    n
+
+fn _starts_at(s: text, prefix: text, pos: i64) -> bool:
+    val end = pos + prefix.byte_len()
+    end <= s.byte_len() and s.slice(pos, end) == prefix
+
+fn _is_ascii_alpha_byte(b: u8) -> bool:
+    (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8)
 
 fn _is_raw_text_tag(tag: text) -> bool:
     tag == "script" or tag == "style" or tag == "textarea" or tag == "title" or
@@ -219,19 +244,27 @@ fn _after_open_tag(html: text, fragment: text, gt: i64) -> i64:
     n
 
 # Find a tag's closing > without treating quoted attribute content as markup.
+# A quote opens a quoted value only right after "=" (optionally spaced);
+# elsewhere it is an ordinary character, as in the WHATWG tokenizer.
 fn _find_tag_end(html: text, pos: i64) -> i64:
     val n = html.byte_len()
     var i = pos
     var quote = 0u8
+    var after_equals = false
     while i < n:
         val b = html.byte_at(i)
         if quote != 0u8:
             if b == quote:
                 quote = 0u8
-        elif b == 34u8 or b == 39u8:
+        elif after_equals and (b == 34u8 or b == 39u8):
             quote = b
+            after_equals = false
         elif b == 62u8:
             return i
+        elif b == 61u8:
+            after_equals = true
+        elif not _is_html_space_byte(b):
+            after_equals = false
         i = i + 1
     -1
 
