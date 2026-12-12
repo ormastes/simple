@@ -316,6 +316,10 @@ W-STR-BRACE-001. The parser records it as `Interpolation.has_format` /
 (`src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`), and the
 interpreter reads it in `eval_interpolated_string`.
 
+`{{` / `}}` in a plain `"..."` literal collapse to one brace. That escape is
+kept, but each such literal warns W-STR-BRACE-002 (line/column named): write
+literal brace text (JSON, CSS) as `r"..."` or `"""..."""` instead.
+
 System path variables are a separate deferred template domain, not ordinary
 string interpolation. The current shared API is:
 

@@ -377,6 +377,10 @@ print "{count:?}"                   # non-Optional: same as {count}
 interpolations: they stay literal text with warning W-STR-BRACE-001. Use
 `{{`/`}}` for literal braces. The Rust bootstrap seed does not accept `:?`
 yet and still prints a typed `T?` in the Option form.
+A `{{`/`}}` escape in a plain `"..."` literal still works but now warns
+W-STR-BRACE-002 (warning only, once per literal, with line/column): for literal
+brace payloads such as JSON or CSS, prefer `r"..."` or `"""..."""`, where braces
+are never collapsed.
 
 ### Raw Strings (No Interpolation)
 

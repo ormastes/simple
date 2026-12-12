@@ -7,12 +7,25 @@ use crate::token::TokenKind;
 /// `string_interp_malformed_brace_warning_to_error_2026-11-09`).
 pub(crate) const BRACE_WARNING_CODE: &str = "W-STR-BRACE-001";
 pub(crate) const BRACE_ESCAPE_HINT: &str = "use `{{` for a literal `{` and `}}` for a literal `}` inside a string";
+/// Advisory for a `{{` / `}}` escape in a plain `"..."` literal. The escape is
+/// the documented way to write one brace, but for literal brace payloads
+/// (JSON/CSS) it silently drops a brace, so steer authors to `r"..."` or
+/// `"""..."""`. Warning only, reported once per literal. Pure-Simple parity:
+/// `core_lexer_note_brace_escape_warning` in
+/// src/compiler/10.frontend/core/lexer_struct.spl.
+pub(crate) const BRACE_ESCAPE_WARNING_CODE: &str = "W-STR-BRACE-002";
 
 impl<'a> super::Lexer<'a> {
     fn warn_brace(&mut self, what: &str) {
         self.brace_warnings.push(format!(
             "{BRACE_WARNING_CODE}: {what} in string literal at line {} column {} is kept as literal text; {BRACE_ESCAPE_HINT}",
             self.line, self.column
+        ));
+    }
+
+    fn warn_brace_escape(&mut self, brace: char, line: usize, column: usize) {
+        self.brace_warnings.push(format!(
+            "{BRACE_ESCAPE_WARNING_CODE}: `{brace}{brace}` brace escape in string literal at line {line} column {column} collapses to a single `{brace}`; for literal brace text (JSON/CSS) use a raw string r\"...\" or a triple-quoted \"\"\"...\"\"\" string"
         ));
     }
 
@@ -277,6 +290,8 @@ impl<'a> super::Lexer<'a> {
         // single-brace text and was reverted here.
         let mut current_literal_raw = String::new();
         let mut has_interpolation = false;
+        // W-STR-BRACE-002 is reported once per plain (non-triple) literal.
+        let mut brace_escape_warned = is_triple;
 
         while let Some(ch) = self.peek() {
             if ch == '"' {
@@ -327,9 +342,14 @@ impl<'a> super::Lexer<'a> {
                     return TokenKind::FString(parts);
                 }
             } else if ch == '{' {
+                let (brace_line, brace_column) = (self.line, self.column);
                 self.advance();
                 // Check for escaped {{ -> literal {
                 if self.check('{') {
+                    if !brace_escape_warned {
+                        self.warn_brace_escape('{', brace_line, brace_column);
+                        brace_escape_warned = true;
+                    }
                     self.advance();
                     current_literal.push('{');
                     current_literal_raw.push_str("{{");
@@ -593,9 +613,14 @@ impl<'a> super::Lexer<'a> {
                     }
                 }
             } else if ch == '}' {
+                let (brace_line, brace_column) = (self.line, self.column);
                 self.advance();
                 // Check for escaped }} -> literal }
                 if self.check('}') {
+                    if !brace_escape_warned {
+                        self.warn_brace_escape('}', brace_line, brace_column);
+                        brace_escape_warned = true;
+                    }
                     self.advance();
                     current_literal.push('}');
                     current_literal_raw.push_str("}}");
