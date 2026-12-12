@@ -3,29 +3,29 @@
 **Pinned snapshot:** 2026-12-12 09:08 KST — commit `c466f9d06e9a8eff7805dc4d562f39845fc06db1`.
 **Primary owner:** Native Windows x86-64 lead.
 **Status:** Proposed assignment, not an active claim. No tracker edits, acceptance execution or release approval are implied.
-Sibling plans: `plan2_p0_p1_release_priority_parallel_2026-12-11.md`, `plan3_special_environment_bootstrap_2026-12-11.md`, `plan4_common_bootstrap_linux_plan_2026-12-11.md`.
+Sibling plans: `plan2_p0_p1_release_priority_parallel_2026-12-11.md`, `plan3_special_environment_bootstrap_2026-12-11.md`, `plan4_common_bootstrap_linux_plan_2026-12-11.md`, `macos_two_lane_execution_plan_2026-12-12.md`.
 
 ## 1. Scope and counts
 Own Win32 process/filesystem behavior, Windows path normalization, COFF, native startup/performance, host-specific build/toolchain failures and Windows acceptance. Consume shared fixes rather than forking common logic.
 
-**90 unresolved records: 58 bugs + 32 TODOs.** Each record appears exactly once in one of two lanes. The 46 residual special/multi-host items are excluded (see the Linux plan appendix coordination register). Linked TODO and bug records remain separate IDs but share implementation and acceptance evidence where applicable.
+**89 unresolved records: 57 bugs + 32 TODOs.** Each record appears exactly once in one of two lanes. The 46 residual special/multi-host items are excluded; reconcile them with the Linux/common owner before execution. One status-open but `valid=false` T32 record at the pin is also excluded. Linked TODO and bug records remain separate IDs but share implementation and acceptance evidence where applicable.
 
 | Lane | Bugs | TODOs | Total | Purpose |
 |---|---:|---:|---:|---|
 | A | 30 | 14 | 44 | Fix with bootstrap / matching producer |
-| B | 28 | 18 | 46 | Parallel fix or evidence-backed done |
-| Total | 58 | 32 | 90 | |
+| B | 27 | 18 | 45 | Parallel fix or evidence-backed done |
+| Total | 57 | 32 | 89 | |
 
 | Priority | A bugs | A TODOs | B bugs | B TODOs | Total |
 |---|---:|---:|---:|---:|---:|
 | P0 | 0 | 0 | 0 | 0 | 0 |
-| P1 | 11 | 10 | 8 | 4 | 33 |
+| P1 | 11 | 10 | 7 | 4 | 32 |
 | P2 | 16 | 2 | 15 | 9 | 42 |
 | P3 | 3 | 2 | 5 | 5 | 15 |
 
 | Status | A bugs | A TODOs | B bugs | B TODOs | Total |
 |---|---:|---:|---:|---:|---:|
-| Open | 5 | 1 | 9 | 2 | 17 |
+| Open | 5 | 1 | 8 | 2 | 16 |
 | Blocked | 0 | 12 | 1 | 16 | 29 |
 | Wait verification | 25 | 0 | 18 | 0 | 43 |
 | In progress | 0 | 1 | 0 | 0 | 1 |
@@ -143,7 +143,7 @@ IDs are assignments, not active claims. Last-claim is historical at the pin. Tit
 | todo | `973` | P3 | open | Q | none | Complete secure host identity storage qualification |
 | todo | `904` | P3 | blocked | Q | none | hir_origin_table_spec multi-hop scenarios + integration |
 
-### Lane B — parallel fix or done (46)
+### Lane B — parallel fix or done (45)
 
 | Tr | ID | Pri | Status | Claim | Title |
 |---|---|---|---|---|---|
@@ -154,7 +154,6 @@ IDs are assignments, not active claims. Last-claim is historical at the pin. Tit
 | bug | `windows_scv_inventory_cold_init_untracked_walk_slow_2026-09-13` | P1 | verif_pending | released | SCV cold init untracked walk slow |
 | bug | `windows_symlink_stub_app_dirs_break_cli_closure_2026-11-14` | P1 | verif_pending | none | git symlinks src/app/{t32_cli,mcp_t32,cmm_lsp,t32_lsp_mcp} check out as text stubs |
 | bug | `msvc_private_pin_gitlink_native_reparse_2026_11_30` | P1 | open | released | Private gitlink checkout permits native aliases rejected by source guard |
-| bug | `t32_lsp_mcp_windows_portable_fallback_2026_11_30` | P1 | open | released | Windows T32 MCP fallback depends on POSIX timeout and shared argument path |
 | todo | `373` | P1 | blocked | none | Windows Server HCS Simple Container lifecycle |
 | todo | `500` | P1 | blocked | none | Admit CUDA-to-DirectX HLSL ProcessingIR and Drawing Readback on Windows |
 | todo | `783` | P1 | blocked | none | Qualify exact-byte candidate-to-release promotion |
@@ -197,4 +196,4 @@ IDs are assignments, not active claims. Last-claim is historical at the pin. Tit
 ## Sources and reconciliation
 - Pinned sharded bug DB `doc/08_tracking/bug/db`, legacy `bug_db.sdn`, official counter `scripts/check/bug-db-shard.shs`; TODO DB `doc/08_tracking/todo/todo_db.sdn`.
 - `unresolved_todo_bug_resolution_plan_2026-12-11.md`, `inputs_2026-12-07/platform_debt_index.sdn`, `unresolved_todo_bug_verification_review_2026-12-11.md`, `unresolved_todo_bug_register_current_2026-12-12.sdn`. Planning context is subordinate to pinned tracker and owner criteria.
-- Full snapshot: 938 bugs + 416 TODOs = 1,354 unresolved. Primary assignments: Linux 841/347; Windows 58/32; macOS 18/12; residual 21/25. Refresh against current release before execution; reconcile every new/removed/reopened/status-changed ID and preserve live ownership.
+- Full status-nonterminal snapshot before validity filtering: 938 bugs + 416 TODOs = 1,354 rows. Reported primary assignments after excluding the invalid Windows T32 row: Linux 841/347; Windows 57/32; macOS 18/12; residual 21/25; excluded invalid Windows row 1/0. Refresh against current release before execution; reconcile every new/removed/reopened/status-changed ID and preserve live ownership.
