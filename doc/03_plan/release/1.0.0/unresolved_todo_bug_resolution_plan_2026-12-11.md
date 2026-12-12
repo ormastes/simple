@@ -433,3 +433,17 @@ runtime archive and linked AMD64 executable defined all 11 names listed as
 excluded by the static Windows census. The current hosted Rust definitions
 sit outside the census's Rust search path. The linked P3 report records
 artifact digests and retains the current release and guard requirements.
+
+## Release work queue at dcaa10c7bb
+
+The [merged release work queue](unresolved_todo_bug_register_dcaa10c7bb.sdn)
+lists all 1,359 valid unresolved records at `dcaa10c7bb`. The canonical TODO
+database contributes 421 records (147 open, 17 in progress and 257 blocked).
+The merged bug database contributes 938 records (254 open, 672 awaiting
+verification, and 12 blocked or deferred). The verification queue includes the
+one `wait-verify` record.
+
+Each row preserves the tracker status and the most recent recognized claim
+event, when available. Queue assignments retain prior explicit open ownership
+and closure review routing where the record still qualifies. Check current
+tracker claims before starting work from this release snapshot.
