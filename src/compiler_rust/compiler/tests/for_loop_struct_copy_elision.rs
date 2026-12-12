@@ -40,6 +40,17 @@ struct Bag:
 class Boxed:
     x: i64
 
+struct Pt:
+    x: i64
+
+struct Grid:
+    cells: [i64]
+    pts: [Pt]
+
+struct Holder:
+    item: Any
+    n: i64
+
 fn take(m: Memo) -> i64:
     m.x
 
@@ -97,6 +108,27 @@ fn pos_plain_for_array_field_method(bags: [Bag]) -> i64:
     var n = 0
     for b in bags:
         n = n + b.items.len()
+    n
+
+fn pos_plain_for_array_field_index_write(grids: [Grid]) -> i64:
+    var n = 0
+    for g in grids:
+        g.cells[0] = 7
+        n = n + 1
+    n
+
+fn pos_plain_for_array_field_index_field_write(grids: [Grid]) -> i64:
+    var n = 0
+    for g in grids:
+        g.pts[0].x = 7
+        n = n + 1
+    n
+
+fn neg_plain_for_any_field_method(hs: [Holder]) -> i64:
+    var n = 0
+    for h in hs:
+        h.item.poke()
+        n = n + h.n
     n
 
 fn neg_plain_for_field_write() -> i64:
@@ -219,6 +251,8 @@ fn read_only_non_escaping_struct_loop_bindings_elide_per_iteration_copy() {
         "class_element_never_copies",
         "pos_plain_for_index_key_write",
         "pos_plain_for_array_field_method",
+        "pos_plain_for_array_field_index_write",
+        "pos_plain_for_array_field_index_field_write",
     ] {
         assert_eq!(aggregate_copies_in(name), 0, "{name} must not emit AggregateCopy");
     }
@@ -233,6 +267,7 @@ fn mutated_or_source_changing_struct_loop_bindings_keep_private_copy() {
         "neg_index_let_field_write",
         "neg_index_let_source_mutated_after",
         "neg_enumerate_field_write",
+        "neg_plain_for_any_field_method",
     ] {
         assert!(aggregate_copies_in(name) >= 1, "{name} must keep AggregateCopy");
     }

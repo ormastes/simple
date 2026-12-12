@@ -62,3 +62,11 @@ The write test is now `stmts_write_through_local`: only a target rooted at the l
 Method receivers count only when the receiver is the variable itself or a value-struct field chain (`v.inner.bump()`). An array/text/dict field (`v.items.len()`) does not count, because the shallow copy would share it anyway.
 
 New fixtures: `pos_plain_for_index_key_write` and `pos_plain_for_array_field_method`.
+
+## Review P2 follow-up (2026-12-12)
+
+- **Index targets no longer count as a write.** `v.arr[i] = x` and `v.pts[i].x = 1` used to keep the copy. The copy is shallow, so it shares the indexed array with the source element and protected nothing. `write_root_local` now walks through an `Index` only when the indexed receiver may be a value struct (an index-set operator writes into the receiver's own storage). A `FieldAccess` chain still counts.
+- **Unknown receivers keep the copy.** `copies_as_value_struct` answers false for `ANY` (which is also what an erased generic parameter lowers to), unknown or unregistered ids, and structs whose declaration kind was never recorded. The new `may_copy_as_value_struct` answers true for all of those, and the for-in gate uses it for both the method-receiver and the Index-receiver checks.
+- **One root walker.** `field_chain_root` (array_move.rs and lowering_core.rs) was identical to `place_root_local` and is removed. `write_root_local` now delegates to it.
+
+New fixtures: `pos_plain_for_array_field_index_write`, `pos_plain_for_array_field_index_field_write` (no copy) and `neg_plain_for_any_field_method` (a method on an `Any` field keeps the copy).

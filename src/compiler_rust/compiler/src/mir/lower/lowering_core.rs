@@ -1526,6 +1526,25 @@ impl<'a> MirLowerer<'a> {
             && matches!(registry.get(ty), Some(crate::hir::HirType::Struct { fields, .. }) if !fields.is_empty())
     }
 
+    /// `true` unless `ty` is known NOT to copy as a value struct: a value
+    /// struct ([`Self::copies_as_value_struct`]), `ANY` (which is also what an
+    /// erased generic parameter lowers to), an unknown or unregistered id, or a
+    /// struct whose declaration kind was never recorded. Conservative gate for
+    /// keeping a copy that protects a possible value-struct receiver.
+    pub(super) fn may_copy_as_value_struct(&self, ty: TypeId) -> bool {
+        if self.copies_as_value_struct(ty) || ty == TypeId::ANY || !ty.is_known() {
+            return true;
+        }
+        let Some(registry) = self.type_registry else {
+            return true;
+        };
+        match registry.get(ty) {
+            None | Some(crate::hir::HirType::Any) | Some(crate::hir::HirType::Unknown) => true,
+            Some(crate::hir::HirType::Struct { name, .. }) => !self.type_value_kinds.contains_key(name),
+            Some(_) => false,
+        }
+    }
+
     /// `ty` is an array of structs: its element type, and whether that struct is
     /// a value struct ([`Self::copies_as_value_struct`]), so a literal snapshots
     /// the places it reads and owns every element. `None` for any other array
@@ -2260,7 +2279,7 @@ impl<'a> MirLowerer<'a> {
             | HirExprKind::Global(_) => true,
             HirExprKind::Local(idx) => *idx != param,
             HirExprKind::FieldAccess { receiver, .. } => {
-                if Self::field_chain_root(receiver) == Some(param) {
+                if super::array_move::place_root_local_pub(receiver) == Some(param) {
                     !self.is_declared_value_type(expr.ty)
                 } else {
                     self.leaf_expr_ok(receiver, param, call_tree)
@@ -2345,14 +2364,6 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
-    /// The local at the root of a pure `FieldAccess` chain, if any.
-    fn field_chain_root(expr: &HirExpr) -> Option<usize> {
-        match &expr.kind {
-            HirExprKind::Local(idx) => Some(*idx),
-            HirExprKind::FieldAccess { receiver, .. } => Self::field_chain_root(receiver),
-            _ => None,
-        }
-    }
 
     fn is_declared_value_type(&self, ty: TypeId) -> bool {
         self.type_registry
