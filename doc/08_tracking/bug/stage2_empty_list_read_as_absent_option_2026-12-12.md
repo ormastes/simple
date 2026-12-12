@@ -28,3 +28,27 @@ Stage 2, then restore the strict `if val present` form and drop the tag.
 Other `_sffi_*_payload_req` list getters should be audited for the same shape.
 Status stays open until Stage 2 is rebuilt and a `[]`-aggregate module compiles
 with the strict getter.
+
+## 2026-12-13 native reproduction and predicate tracing
+
+The admitted Linux Stage 2 compiler (bccfa45a5d89) built
+`test/fixtures/aggregate_empty_option/main.spl` with LLVM and
+`SIMPLE_NO_STUB_FALLBACK=1`. The executable printed `one=1 empty=-1`
+and returned 2. The expected output is `one=1 empty=0` and exit 0.
+
+The generated `strict_len` calls `rt_is_present` on the value returned by
+`rt_tuple_get`. The former implements written `.?` and intentionally checks
+the array length. An independent native probe using `rt_is_some` on the same
+slot preserved both lists and rejected nil. The written presence predicate
+still rejected the empty list. The runtime predicates already differ correctly.
+
+The frontend inserts an ExistsCheck for a bare binding. Preserve the existing
+`binding_explicit_presence` distinction through HIR and its cache so MIR can
+select the appropriate predicate. The only list getter matching
+`_sffi_*list*payload_req` in the compiler was the one documented above.
+
+A candidate regenerated the codec for 100 declarations. Its native round-trip
+build reached MIR lowering and the compiler worker crashed with SIGSEGV
+attributed to `compiler.hir.generated.hir_codec` before producing a binary.
+The cause is unresolved. Keep the workaround until the rebuilt compiler passes
+both the strict fixture and the zero-operand aggregate check.
