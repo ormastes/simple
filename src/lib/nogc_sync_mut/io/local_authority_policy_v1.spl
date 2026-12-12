@@ -17,6 +17,7 @@ use std.common.string_core.str_len
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.dir_ops.dir_is_real_no_follow
 use std.nogc_sync_mut.file_system.metadata.file_mode_bits
+use std.common.fs.host_path.{host_path_local_root_valid, host_path_local_root_prefixes}
 use std.common.contracts.orchestration.host_authorization_context_v1.HostReservationAuthorizationContextV1
 use std.nogc_sync_mut.sosix.time.{sosix_time_now_unix_micros, sosix_time_now_monotonic_ms}
 
@@ -113,18 +114,13 @@ pub fn local_authority_policy_load_v1(root: text, expected_digest: text) -> Resu
     val digest_bytes = hex_to_bytes(expected_digest)
     if digest_bytes.len() != 32 or bytes_to_hex_canonical(digest_bytes) != expected_digest:
         return Err("local-policy-pin-invalid")
-    if str_len(root) == 0 or str_len(root) > 4096 or root.contains("\n") or root.contains("\r") or
-            not root.starts_with("/") or root == "/" or root.ends_with("/") or root.contains("\0"):
-        return Err("local-policy-root-invalid")
-    var prefix = ""
-    val components = root.split("/")
-    var index = 1
-    while index < components.len():
-        val component = components[index]
-        if component == "" or component == "." or component == "..": return Err("local-policy-root-invalid")
-        prefix = prefix + "/" + component
+    # POSIX `/a/b`, or on a Windows host only the canonical drive form `X:/a/b`
+    # (no UNC/device/drive-relative spelling): std.common.fs.host_path.
+    if not host_path_local_root_valid(root): return Err("local-policy-root-invalid")
+    for prefix in host_path_local_root_prefixes(root):
         if not dir_is_real_no_follow(prefix): return Err("local-policy-root-not-real")
-        index = index + 1
+    # Owner-only is proven by POSIX mode bits. A Windows stat reports no ACL, so a
+    # Windows root fails closed here until an owner-only ACL primitive exists.
     if file_mode_bits(root) != 0o700: return Err("local-policy-root-not-private")
     val path = root + "/authority-policy.sdn"
     if not file_is_regular_no_follow(path): return Err("local-policy-file-not-regular")
