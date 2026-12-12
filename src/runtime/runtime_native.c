@@ -16817,6 +16817,86 @@ static uint64_t rt_core_dict_array_hash(RtCoreArray* a, int depth) {
  * key, and every insert (resize included) goes through core_dict_put_seq, so
  * the flag is never missing when needed; a spuriously set flag costs a probe. */
 #define RT_CORE_DICT_FLAG_ARRAY_KEYS 0x01U
+/* Same gate for struct keys: set the first time a struct block is inserted. */
+#define RT_CORE_DICT_FLAG_STRUCT_KEYS 0x02U
+
+/* Struct (and class) values are raw registered blocks (rt_alloc /
+ * rt_alloc_ptrmap / rt_struct_alloc_typed) tagged TAG_HEAP. Binding one to a
+ * local copies it field by field into a FRESH block, so a dict that hashed
+ * and compared struct keys by address missed the copy (`d[k]` -> nil) and
+ * stored it again on insert. Struct keys are therefore hashed AND compared by
+ * value, here and in rt_core_dict_key_eq, with one shared definition:
+ *   equal  <=> same word count, and every word pair equal, where a word pair
+ *              that is two struct blocks compares recursively (depth-capped)
+ *              and any other pair compares by rt_native_eq;
+ *   hash   =  word count, folded with each word's hash: a struct block by
+ *              this function recursively, anything else by
+ *              rt_core_dict_element_hash, which already agrees with
+ *              rt_native_eq for every pair it calls equal.
+ * Beyond RT_CORE_DICT_HASH_MAX_DEPTH the hash stops at the word count and
+ * equality falls back to identity, so the cap (which also stops cycles) only
+ * adds collisions or narrows equality; equal keys always hash equal. The type
+ * id is not compared: the copy is an untyped rt_alloc block even when the
+ * original was rt_struct_alloc_typed. Rust twin:
+ * src/compiler_rust/runtime/src/value/sffi/equality.rs (Object arm). */
+static int64_t rt_core_dict_struct_words(int64_t value, const int64_t** words_out) {
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return -1;
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    uintptr_t ptr = 0;
+    int64_t n = spl_transient_raw_words_ptrmap_v1(value, NULL, &ptr, NULL);
+    if (n < 0 || ptr == 0) return -1;
+    *words_out = (const int64_t*)ptr;
+    return n;
+#else
+    uintptr_t ptr = (uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    if (ptr == 0) return -1;
+    size_t stored = 0;
+    RtCoreTransientRawAlloc* allocation = rt_core_transient_raw_lookup(ptr);
+    if (allocation) {
+        stored = allocation->bytes;
+    } else if (!rt_persistent_raw_lookup_stored((void*)ptr, &stored)) {
+        return -1;
+    }
+    *words_out = (const int64_t*)ptr;
+    return (int64_t)(rt_ptrmap_size(stored) / sizeof(int64_t));
+#endif
+}
+
+static uint64_t rt_core_dict_struct_hash(const int64_t* words, int64_t n, int depth) {
+    uint64_t h = rt_core_dict_mix((uint64_t)n ^ UINT64_C(0x535452554354));
+    if (depth > RT_CORE_DICT_HASH_MAX_DEPTH) return h;
+    for (int64_t i = 0; i < n; i++) {
+        const int64_t* inner = NULL;
+        int64_t inner_n = rt_core_dict_struct_words(words[i], &inner);
+        uint64_t element = inner_n >= 0
+            ? rt_core_dict_struct_hash(inner, inner_n, depth + 1)
+            : rt_core_dict_element_hash(words[i], depth);
+        h = (h * 1099511628211ULL) ^ element;
+    }
+    return h;
+}
+
+static int rt_core_dict_struct_eq(
+    const int64_t* a, int64_t an, const int64_t* b, int64_t bn, int depth) {
+    if (an != bn) return 0;
+    if (a == b) return 1;
+    if (depth > RT_CORE_DICT_HASH_MAX_DEPTH) return 0;
+    for (int64_t i = 0; i < an; i++) {
+        if (a[i] == b[i] && !rt_core_as_heap_float(a[i])) continue;
+        const int64_t* ia = NULL;
+        const int64_t* ib = NULL;
+        int64_t ian = rt_core_dict_struct_words(a[i], &ia);
+        int64_t ibn = rt_core_dict_struct_words(b[i], &ib);
+        if (ian >= 0 && ibn >= 0) {
+            if (!rt_core_dict_struct_eq(ia, ian, ib, ibn, depth + 1)) return 0;
+        } else if (ian >= 0 || ibn >= 0) {
+            return 0;
+        } else if (!rt_native_eq(a[i], b[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
 
 static uint64_t rt_core_dict_hash(RtCoreDict* d, int64_t k, int inserting) {
     RtCoreString* s = rt_core_as_string(k);
@@ -16842,6 +16922,15 @@ static uint64_t rt_core_dict_hash(RtCoreDict* d, int64_t k, int inserting) {
             return rt_core_dict_array_hash(a, 0);
         }
     }
+    /* Struct blocks hash by VALUE too (see rt_core_dict_struct_words). */
+    if (inserting || (d->flags & RT_CORE_DICT_FLAG_STRUCT_KEYS)) {
+        const int64_t* words = NULL;
+        int64_t n = rt_core_dict_struct_words(k, &words);
+        if (n >= 0) {
+            d->flags |= RT_CORE_DICT_FLAG_STRUCT_KEYS;
+            return rt_core_dict_struct_hash(words, n, 0);
+        }
+    }
     return rt_core_dict_mix((uint64_t)k);
 }
 
@@ -16855,6 +16944,15 @@ static int rt_core_dict_key_eq(int64_t a, int64_t b) {
     if (rt_core_is_float(a) || rt_core_is_float(b)) {
         if (!rt_core_is_float(a) || !rt_core_is_float(b)) return 0;
         return rt_core_dict_float_bits(a) == rt_core_dict_float_bits(b);
+    }
+    {
+        const int64_t* aw = NULL;
+        const int64_t* bw = NULL;
+        int64_t an = rt_core_dict_struct_words(a, &aw);
+        int64_t bn = rt_core_dict_struct_words(b, &bw);
+        if (an >= 0 || bn >= 0) {
+            return an >= 0 && bn >= 0 && rt_core_dict_struct_eq(aw, an, bw, bn, 0);
+        }
     }
     return rt_native_eq(a, b) != 0;
 }
