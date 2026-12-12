@@ -1,0 +1,47 @@
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+
+# Regression: doc/08_tracking/bug/file_worker_closure_incomplete_init_export_bare_sibling_2026-12-13.md
+# A package `__init__.spl` export whose sibling file exists on disk must never
+# fall through to a same-named module in another directory. Paths are real repo
+# paths: src/lib/common/diagnostics/severity.spl exists, zz_init_export_probe.spl
+# does not.
+
+fn init_route_target(export_line: text, with_lib_sibling: bool, other_name: text, other_path: text) -> text:
+    val log = Logger(level: 0)
+    var modules: Dict<text, Module> = {}
+    var sources: [SourceFile] = []
+    val init_src = export_line + "\n"
+    modules["lib.common.diagnostics.__init__"] = parse_full_frontend(init_src,
+        "src/lib/common/diagnostics/__init__.spl", "lib.common.diagnostics.__init__", log)
+    sources.push(SourceFile(path: "src/lib/common/diagnostics/__init__.spl",
+        content: init_src, module_name: "lib.common.diagnostics.__init__"))
+    val decl_src = "pub enum Severity:\n    Error\n"
+    if with_lib_sibling:
+        modules["lib.common.diagnostics.severity"] = parse_full_frontend(decl_src,
+            "src/lib/common/diagnostics/severity.spl", "lib.common.diagnostics.severity", log)
+        sources.push(SourceFile(path: "src/lib/common/diagnostics/severity.spl",
+            content: decl_src, module_name: "lib.common.diagnostics.severity"))
+    val other_ast = parse_full_frontend(decl_src, other_path, "compiler.common.diagnostics." + other_name, log)
+    modules["compiler.common.diagnostics." + other_name] = other_ast
+    if not with_lib_sibling:
+        modules[other_name] = other_ast    # bare alias row (two physical files cannot share it)
+    sources.push(SourceFile(path: other_path, content: decl_src,
+        module_name: "compiler.common.diagnostics." + other_name))
+    val reg = module_surfaces_from_modules(modules, sources).unwrap()
+    reg.surfaces[reg.index_by_name["lib.common.diagnostics.__init__"]].export_route_target_names[0]
+
+describe "package __init__ export routes to its own sibling":
+    it "routes to the physical lib sibling when it is registered":
+        expect(init_route_target("export severity.Severity", true, "severity",
+            "src/compiler/00.common/diagnostics/severity.spl")).to_equal("lib.common.diagnostics.severity")
+    it "never cross-wires to a same-named module in another directory when the sibling is unregistered":
+        expect(init_route_target("export severity.Severity", false, "severity",
+            "src/compiler/00.common/diagnostics/severity.spl")).to_equal("")
+    it "keeps the bare-name fallback for a genuine non-sibling export":
+        expect(init_route_target("export zz_init_export_probe.Severity", false, "zz_init_export_probe",
+            "src/compiler/00.common/diagnostics/zz_init_export_probe.spl")).to_equal("zz_init_export_probe")
