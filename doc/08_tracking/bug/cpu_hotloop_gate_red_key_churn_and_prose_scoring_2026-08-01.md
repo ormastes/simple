@@ -452,3 +452,18 @@ no refactor was attempted. Paydown of the residue remains owner-reserved
 - Re-ran `sh scripts/check/check-cpu-hotloop-idiom.shs`: `baselined=141 current=145 new=4 stale=0 ok=false` (`rc=1`; 4 new LOOP hits: `helpers_text.spl` x2, `compositor.spl` x2).
 - Re-ran `test/03_system/app/ui/feature/cpu_hotloop_gate_spec.spl` (`bin/local/simple --mode=interpreter`): `19 total, 18 passed, 1 failed` (REQ-CPU-HOTLOOP-018 intentionally red).
 - Status remains `OPEN (P3)` for renderer/compositor loop paydown.
+
+## Update 2026-12-12 (Linux x86_64)
+
+At release commit `650e69aa733`, the full gate reported 141 baselined, 150
+current, 11 new and 2 stale. The new findings are renderer and compositor loop
+headers. The gate remains open for loop paydown and reviewed baseline changes.
+
+Two fixture comparisons exposed and verified scanner repairs:
+
+- A quoted `# cpu-lane-loop-ok:` and a prose mention had hidden a real loop.
+  The fixture now reports the loop and retains its quoted hash in the key.
+- Adding a trailing comment to a baselined loop previously yielded one new
+  and one stale finding. The shifted-loop fixture now reports neither.
+
+The actual release gate tally is unchanged after the scanner repair.
