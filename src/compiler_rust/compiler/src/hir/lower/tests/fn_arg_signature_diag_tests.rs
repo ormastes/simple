@@ -510,6 +510,12 @@ fn bound_array_arguments_require_the_declared_element_type_and_length() {
 }
 
 #[test]
+fn open_slot_does_not_erase_an_unproven_closure_result() {
+    let src = "fn apply_any(g: fn(f64) -> any):\n    g(2.0)\nfn apply(g: fn(f64) -> f64) -> f64:\n    g(2.0)\nfn main() -> i64:\n    val h = \\x: [x, \"bad\"][1]\n    apply_any(h)\n    apply(h)\n";
+    assert!(lower_err(src).contains("E1003"));
+}
+
+#[test]
 fn array_projections_cannot_prove_a_callable_result_type() {
     for body in ["[x, \"bad\"][1]", "val a = [x, \"bad\"]\n    val b = a[1]\n    b", "val a = [x, \"bad\"]\n    val repeated = [a; 2]\n    repeated[0][1]"] {
         let src = format!("fn mk(x: f64):\n    {body}\nfn main() -> i64:\n    val g: fn(f64) -> f64 = mk\n    0\n");

@@ -73,6 +73,7 @@ fn accepted_fn_slot_shapes_run_on_both_engines() {
         ("fn main() -> i64:\n    val h = \\x: [x, x]\n    var g: fn(f64) -> [f64] = \\x: [x]\n    g = h\n    if g(2.5)[1] == 2.5: 1 else: 0\n".to_string(), 1),
         ("fn apply(g: fn(f64) -> [f64], x: f64) -> f64:\n    g(x)[0]\n\nfn main() -> i64:\n    val h = \\x: [x, x]\n    val r = apply(h, 2.5)\n    if h(1.5)[1] == 1.5: 1 else: 0\n".to_string(), 1),
         ("fn apply(g: fn(f64) -> [f64]) -> f64:\n    g(2.0)[0]\n\nfn main() -> i64:\n    val h = \\x: [x, x]\n    val r = apply(h)\n    if h(x: 1.5)[1] == 1.5: 1 else: 0\n".to_string(), 1),
+        ("fn apply(g: fn(f64) -> [f64]) -> f64:\n    g(2.0)[0] + g(2.0)[1]\n\nfn main() -> i64:\n    val captured = 1.25\n    val h = \\x: [x, captured]\n    if apply(h) == 3.25: 1 else: 0\n".to_string(), 1),
     ];
     check_both(&cases);
 }
@@ -95,5 +96,11 @@ fn reviewed_garbage_shapes_are_type_errors() {
     }
     assert_type_mismatch(
         "fn apply(g: fn(f64) -> [f64], x: f64) -> f64:\n    g(x)[0]\n\nfn main() -> i64:\n    val h = \\x: [x, x]\n    val r = apply(h, 2.5)\n    val z = h(\"s\")\n    0\n",
+    );
+    assert_type_mismatch(
+        "fn apply(g: fn(f64) -> [f64]) -> f64:\n    g(2.0)[0]\nfn main() -> i64:\n    val captured = [1.0, \"bad\"]\n    val h = \\x: [x, captured[1]]\n    apply(h)\n",
+    );
+    assert_type_mismatch(
+        "fn apply_any(g: fn(f64) -> any):\n    g(2.0)\nfn apply(g: fn(f64) -> f64) -> f64:\n    g(2.0)\nfn main() -> i64:\n    val h = \\x: [x, \"bad\"][1]\n    apply_any(h)\n    apply(h)\n",
     );
 }
