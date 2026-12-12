@@ -39,7 +39,7 @@ Still refused (load error, never a wrong binding):
   (`{path}#local:{index}:{name}`, separate `local_addrs` table) and fails
   closed on an unmapped Local target or a non-Local target sharing a Local's
   name (landed by lane `claude-rel100-laneb-20261212`).
-- Residual closed here: `moduleloader_apply_relocations` has one caller (the
+- Residual closed here: `moduleloader_apply_relocations` has no product caller, only one test caller (the
   v1.3 acceptance case in `hot_swap_identity_accept_spec.spl`), so it was
   fixed rather than deleted. It is fail-closed, not index-keyed: it still
   resolves through name-keyed tables, so before any page is made writable it
@@ -47,7 +47,11 @@ Still refused (load error, never a wrong binding):
   relocation whose Local target the loaded module never mapped (that target
   resolved to 0 and then fell back to another module's same-named global in
   `global_symbol_addresses`). Its GOT key is unchanged (`{path}#local:{name}`,
-  the exec-mapper key `smf_group_batch_load.spl` maps Locals under).
+  the exec-mapper key `smf_group_batch_load.spl` maps Locals under). Follow-ups (Fable review 2026-12-12): older error paths (failed
+  `apply_smf_relocations` / GOT attach, out-of-range `symbol_index`) still
+  return with the page RW and partial patches; the function must be
+  index-keyed (or deleted with its test case moved to a live path) before any
+  product caller is wired in.
 - Independent verification on `origin/release/1.0.0` `20f157458ec` with
   `bin/local/simple` (Rust seed v1.0.0-rc.1, 55214880 bytes, mtime
   2026-12-07 14:41, sha256 prefix `c51f041049ac5486`), `MemoryMax=8G`:
