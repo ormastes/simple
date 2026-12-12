@@ -87,3 +87,10 @@ Independent seal-state suite: `check-sdn-crc32-sealed.shs --selftest`
 returned exit 0, including the four fixture repositories and seven range
 cases. Its BLAKE3 fixture was explicitly skipped because neither b3sum nor
 an admitted CLI was available; no BLAKE3 code changed in this patch.
+
+## 2026-12-12 Disposition (release/1.0.0 audit)
+
+The XXH3 batch improvement described above is already on release/1.0.0
+(`31b1a503cd04`, scripts/check/sdn-seal-lib.shs). No further code change made
+here; the record stays open only for the quiet-host repeated measurement
+against an owner-chosen budget (Lane A).

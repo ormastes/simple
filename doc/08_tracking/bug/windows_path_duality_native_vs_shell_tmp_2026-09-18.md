@@ -292,3 +292,17 @@ Status stays OPEN: the seed runtime has no central path normaliser for raw `rt_f
 
 - Verified `test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl`: `9/9 PASS` (`outcome=OK`) via `bin/local/simple test --mode=interpreter`.
 - Status stays `open` (Windows-specific + seed `rt_file_*` normaliser).
+
+## 2026-12-12 TODO #1156: seed normaliser implemented, verification-pending
+
+`src/compiler_rust/compiler/src/interpreter_extern/file_io.rs`:
+`msys_to_windows_path` + `normalize_host_path` (Windows-only) applied in
+`extract_path`, so raw `rt_file_*` interpreter externs map `/c/x` -> `C:/x` and
+`/tmp[/x]` -> `%TEMP%[/x]` (the Git-Bash usertemp mount), leaving native,
+relative, UNC and other POSIX paths untouched. The pure mapper was compiled and
+unit-tested standalone with rustc (1 test, all asserts pass); the in-tree
+`cargo test -p simple-compiler` could not link on this host (lld-link
+`/alternatename` conflict in simple-runtime, unrelated), and the seed was not
+rebuilt. Transfer to Lane A: rebuild the seed, run the `msys_path_*` tests, and
+confirm raw `/tmp` write+read agree with the shell. Only the interpreter
+externs are covered; the C/native-lane `rt_file_*` (src/runtime) is not.
