@@ -36,11 +36,10 @@ Not fixed at origin/release/1.0.0 tip (d8ca16bcbed) before this change.
 
 ## Fix
 
-`lowering_stmt.rs` for-loop gate: when the iterable is `<Dict>.keys()`, the
-loop variable binds the key block in place unless the body assigns through it
-(`array_move::local_never_assigned`). Regression:
+`lowering_stmt.rs` binds a value-struct loop element in place unless the body
+assigns through the variable or calls a method on it or its fields. For
+`<Dict>.keys()`, this preserves the dict's own key block and its address-based
+lookup identity. PR #16317 landed the generic rule while this PR was in review;
+the merged change keeps its method-call protection and this PR's regression:
 `src/compiler_rust/compiler/tests/for_dict_keys_struct_key_no_copy.rs`.
-
-Limit: only a literal `<dict>.keys()` iterable is covered. A loop over a local
-or derived key array (`val ks = d.keys(); for k in ks: d[k]`) still copies and
-still misses; widening the gate to key-position uses is open.
+Local and derived key arrays use the same generic gate.

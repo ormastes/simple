@@ -5,8 +5,8 @@
 //! `d[k]` miss and read back nil: Stage 2 SIGSEGVed in
 //! `mir_unproven_call_origin_sites_v1` on darwin arm64.
 //!
-//! A body that writes `k.id = ..` keeps its private copy (the write must not
-//! land in the dict's stored key).
+//! A body that writes `k.id = ..` or calls a method on `k` keeps its private
+//! copy (the write must not land in the dict's stored key).
 //!
 //! Bug: doc/08_tracking/bug/stage2_for_keys_struct_key_copy_misses_dict_2026-12-12.md
 
@@ -19,6 +19,9 @@ const SOURCE: &str = r#"
 struct Key:
     id: i64
 
+    me bump():
+        self.id = 7
+
 fn lookup_all(d: Dict<Key, i64>) -> i64:
     var total = 0
     for k in d.keys():
@@ -29,6 +32,13 @@ fn writes_key(d: Dict<Key, i64>) -> i64:
     var total = 0
     for k in d.keys():
         k.id = 7
+        total = total + k.id
+    total
+
+fn calls_key_method(d: Dict<Key, i64>) -> i64:
+    var total = 0
+    for k in d.keys():
+        k.bump()
         total = total + k.id
     total
 "#;
@@ -57,5 +67,7 @@ fn dict_keys_loop_var_is_not_copied_before_lookup() {
 
 #[test]
 fn dict_keys_loop_var_written_through_keeps_its_copy() {
-    assert!(aggregate_copies_in("writes_key") >= 1);
+    for name in ["writes_key", "calls_key_method"] {
+        assert!(aggregate_copies_in(name) >= 1, "{name} must keep AggregateCopy");
+    }
 }
