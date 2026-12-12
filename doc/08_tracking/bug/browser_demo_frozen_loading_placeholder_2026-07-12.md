@@ -8,7 +8,7 @@ evidence found in the body. This is bookkeeping, not verification.
 
 ## Status
 
-Open.
+Blocked — owner decision (real navigation vs demo relabel/launcher removal).
 
 ## Symptom
 
@@ -85,3 +85,8 @@ itself is reserved. Recommend the owner pick a direction; direction 2 is the
 small one (relabel window title/body text in `browser_demo_hosted.spl` and
 adjust the launcher entries at
 `src/os/services/launcher/launcher_registry.spl:214-215`).
+
+## Triage 2026-12-12
+
+Still live at origin/main d8ca16bcbed (`browser_demo_hosted.spl:23` single `update_content`).
+Blocked on the owner's choice of direction, unchanged from the 2026-11-25 triage.

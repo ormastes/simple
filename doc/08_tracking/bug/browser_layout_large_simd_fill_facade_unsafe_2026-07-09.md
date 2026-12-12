@@ -157,3 +157,10 @@ uninitialized storage and fills it by doubling initialized spans with
 `memcpy`. No packed-u32 framebuffer or new unsafe mutable ABI should be added
 until that source is present in a fresh self-hosted binary and measured. The
 owner facade remains the correct containment boundary.
+
+## Triage 2026-12-12 (browser layout group, origin/main d8ca16bcbed)
+`rt_engine2d_simd_fill_u32` is now defined (`src/runtime/runtime_simd_dispatch.c:2116`)
+and listed in `src/compiler_rust/common/src/runtime_symbols.rs:1158`, so the
+"unknown extern" half may be gone in a redeployed binary; the 4K full-framebuffer
+segfault and perf-regression halves need a 4K/8K benchmark rerun. Status: open,
+blocked on a perf lane with a redeployed compiler.

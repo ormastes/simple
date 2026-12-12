@@ -50,3 +50,8 @@ BrowserBackend runtime queue diagnostics. The focused replacement guard
 Split or instrument the three static-shell scenarios to identify whether the
 timeout is in repeated `render_frame`, `render_cached_static_frame`, or
 `pixels_rgba_i64` cache reuse.
+
+## Triage 2026-12-12 (macOS aarch64 host)
+
+- **attempted**: `bin/simple test` (deployed `aarch64-apple-darwin-macho` full CLI) on nothing new; the spec is unchanged since the 2026-09-13 closure.
+- **status unchanged**: CLOSED stands.

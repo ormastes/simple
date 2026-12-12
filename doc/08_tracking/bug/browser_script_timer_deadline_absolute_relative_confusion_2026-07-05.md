@@ -1,11 +1,11 @@
 # Browser script setTimeout/setInterval deadline logic fires timers on first tick regardless of delay
-## Open 2026-09-16 — needs owner triage
+## Closed 2026-12-12 — fixed and verified (see Status)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 ## Status
-Open.
+Closed 2026-12-12 — already fixed on main. `timer_api.spl` `_schedule_timer_at` now computes `deadline = snapshot.now_micros + delay_ms * 1000` from a host clock snapshot (`time_now_unix_micros`), with overflow guard. Verified: `bin/simple test test/01_unit/browser/script/timer_api_spec.spl` -> PASS (14 passed, 179s), including the real-clock cases "does not fire a 50ms timer when drained immediately" and "fires a 50ms timer once the wall clock has passed its deadline".
 
 ## Severity
 High — logic error, latent (currently unreachable, but will break core timing semantics the moment JS timers/rAF are wired into a live page).

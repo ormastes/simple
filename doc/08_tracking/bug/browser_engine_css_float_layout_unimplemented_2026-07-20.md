@@ -84,3 +84,9 @@ Confirmed independently via the Draw IR tree (not pixel counts) in
   currently-observable effect, independent of this file's own float gap.
   RED-by-design, left RED — same root cause, not a separate bug.
 
+
+## Triage 2026-12-12 (browser layout group, origin/main d8ca16bcbed)
+Float/clear handling exists in `simple_web_html_layout_renderer_layout_engine.spl`
+(64 float/clear references), but `float_layout_spec.spl` produced no verdict
+within a 600 s timeout on the macOS host, so the 11 failing examples could not
+be re-checked. Status: open, blocked on a runnable (time-bounded) spec lane.
