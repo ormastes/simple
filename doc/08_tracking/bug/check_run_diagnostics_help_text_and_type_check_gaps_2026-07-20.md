@@ -1,6 +1,6 @@
 # `simple check`/`simple run` diagnostics: missing `help:` annotations + `check` not detecting type mismatches
 
-**Status:** FIXING — projected from `bug_db.sdn` status `fixing` on 2026-12-11; this record had no Status line.
+**Status:** OPEN (P2)
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
@@ -112,3 +112,16 @@ Execution re-verification on this host is environment-blocked (the pinned
 HEAD repo-wide, failing every spec run at the test-runner harness), so
 closure rests on the recorded 2026-11-06 seed-run evidence plus current
 source inspection. Status: CLOSED.
+
+## 2026-12-13 public CLI recheck
+
+On release `6d6cf5012e0`, the admitted Stage 2 executable reproduced two
+file-admission gaps. Running a missing source panicked without E0001 or help.
+The public check JSON summary counted an error and omitted its diagnostic.
+
+The public handlers now report E0001 with the source path and read help.
+Check preserves its summary and includes input diagnostics in JSON mode.
+The renderer passed the text and JSON path-escaping smoke. The standalone
+check source execution timed out while lowering its 560-module closure.
+The original diagnostic contract remains open for a source-matched CLI run
+of the updated integration specs.

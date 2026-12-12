@@ -27,7 +27,7 @@ check_diagnostics_contract_spec -> std
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 10 | 10 | 0 | 0 |
+| 12 | 12 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -53,6 +53,18 @@ user-facing output.
 ## Scenarios
 
 ### `simple check` diagnostics
+
+#### Reports missing input from the public check command
+
+Run `simple check` with a missing path containing spaces. Expect exit status
+1, error code `E0001`, the complete path, and help to check that the file
+exists and is readable.
+
+#### Preserves the check summary when an input is missing
+
+Run `simple check --json` with a missing path. Expect exit status 1 and one
+JSON summary with status `error`, an error count above zero, and a diagnostic
+containing the `E0001` code, the missing path, and the read help.
 
 #### prints stable parse code and help in text output
 
