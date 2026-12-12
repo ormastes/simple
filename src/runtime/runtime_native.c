@@ -13660,6 +13660,24 @@ void rt_typed_f64_store_type_trap(void) {
     exit(70);
 }
 
+/* Convert a tagged input at a statically floating assignment boundary.
+ * Keep the signedness of wide boxes and round directly to the target width. */
+double rt_float_array_numeric_input(int64_t value, int64_t bits) {
+    if (rt_core_is_float(value)) {
+        double f = rt_core_as_float(value);
+        return bits == 32 ? (double)(float)f : f;
+    }
+    RtCoreUInt* u = rt_core_as_heap_uint(value);
+    if (u) return bits == 32 ? (double)(float)u->value : (double)u->value;
+    RtCoreWideInt* wide = rt_core_as_heap_int(value);
+    if (wide || rt_core_is_int(value)) {
+        int64_t i = wide ? wide->value : rt_core_as_int(value);
+        return bits == 32 ? (double)(float)i : (double)i;
+    }
+    fprintf(stderr, "Runtime error: expected a numeric value for a floating array element.\n");
+    exit(70);
+}
+
 /* A packed [f64] source extended into a [u64] destination (reachable only
  * through any/unsafe): a float is not converted into an integer word, so this
  * is a type error, reported before the destination changes. Twin of the Rust
@@ -27140,6 +27158,59 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
     for (i = 0; i < n; i++) {
         if (!rt_array_push(d, rt_array_get(s, i))) return 0;
     }
+    return 1;
+}
+
+/* Checked floating destination for source-level extend; the generic bulk ABI
+ * above also serves raw-copy callers and has no destination precision. */
+int8_t rt_float_array_extend(SplArray* dst, SplArray* src, int64_t bits, int64_t word_hint) {
+    RtCoreArray* d = rt_core_array_ptr(dst);
+    RtCoreArray* s = rt_core_array_ptr(src);
+    if (!d || !s || (bits != 32 && bits != 64) ||
+        (d->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_TUPLE)) ||
+        ((d->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) && !(d->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)) ||
+        (s->flags & RT_CORE_ARRAY_FLAG_TUPLE)) {
+        fprintf(stderr, "Runtime error: floating array extend expects an array argument and a floating destination.\n");
+        exit(70);
+    }
+    int64_t n = s->len, first = d->len;
+    if (first < 0 || n < 0 || first > PTRDIFF_MAX / 8 || n > PTRDIFF_MAX / 8 - first) return 0;
+    if (!n) return 1;
+    int src_floats = (s->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
+    int src_words = (s->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
+    int src_bytes = (s->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
+    if (!src_floats && !src_words && !src_bytes) {
+        for (int64_t i = 0; i < n; i++)
+            (void)rt_float_array_numeric_input(((const int64_t*)s->data)[i], bits);
+    }
+    if (!rt_core_array_reserve(dst, first + n)) return 0;
+    int dst_floats = (d->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
+    if (src_floats && dst_floats && bits == 64) {
+        memmove((double*)d->data + first, s->data, (size_t)n * sizeof(double));
+    } else {
+        for (int64_t i = 0; i < n; i++) {
+            double value;
+            if (src_floats) {
+                value = ((const double*)s->data)[i];
+                if (bits == 32) value = (double)(float)value;
+            } else if (src_bytes) {
+                value = ((const uint8_t*)s->data)[i];
+            } else if (src_words && word_hint < 0) {
+                int64_t word = ((const int64_t*)s->data)[i];
+                value = bits == 32 ? (double)(float)word : (double)word;
+            } else if (src_words) {
+                /* Native signed-word arrays keep tagged signed boxes. A
+                 * physically packed source without a static hint is u64. */
+                uint64_t word = ((const uint64_t*)s->data)[i];
+                value = bits == 32 ? (double)(float)word : (double)word;
+            } else {
+                value = rt_float_array_numeric_input(((const int64_t*)s->data)[i], bits);
+            }
+            if (dst_floats) ((double*)d->data)[first + i] = value;
+            else ((int64_t*)d->data)[first + i] = rt_value_float(value);
+        }
+    }
+    d->len = first + n;
     return 1;
 }
 

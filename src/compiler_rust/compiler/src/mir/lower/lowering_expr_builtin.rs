@@ -290,6 +290,11 @@ impl<'a> MirLowerer<'a> {
         args: &[HirExpr],
         expr_ty: TypeId,
     ) -> MirLowerResult<VReg> {
+        if name == "rt_float_array_numeric_input" && !self.signed_word_lane {
+            return Err(super::lowering_core::MirLowerError::Unsupported(
+                "this target cannot check an erased floating-array input; supply a statically numeric value".into(),
+            ));
+        }
         if let Some(result) = self.lower_min_max_abs(name, args, expr_ty) {
             return result;
         }

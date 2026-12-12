@@ -1006,6 +1006,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_typed_f64_at", &[I64, I64], &[F64]),
     RuntimeFuncSpec::new("rt_typed_f64_set", &[I64, I64, F64], &[I8]),
     RuntimeFuncSpec::new("rt_typed_f64_push", &[I64, F64], &[I8]),
+    RuntimeFuncSpec::new("rt_float_array_extend", &[I64, I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_float_array_numeric_input", &[I64, I64], &[F64]),
     RuntimeFuncSpec::new("rt_typed_f64_store_type_trap", &[], &[]),
     RuntimeFuncSpec::new("rt_memory_barrier", &[], &[]),
     RuntimeFuncSpec::new("rt_load_barrier", &[], &[]),

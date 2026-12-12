@@ -5081,6 +5081,9 @@ fn load_module_with_imports_internal(
     // lambda assigning an enclosing local used to lose the write silently.
     // Reject it for every loaded module (entry and imports) so the loss is loud.
     reject_captured_local_writes(&module, &path)?;
+    if parser.is_some() {
+        super::inexact_array_literal::report(&module, &source, &path);
+    }
 
     if importing_capabilities.is_some() {
         declare_bare_top_level_assignments(&mut module.items);

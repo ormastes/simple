@@ -890,11 +890,20 @@ pub(crate) fn execute_function_body(
         } else {
             None
         };
-        local_env.mark_local(param.name.clone());
         // `fn f(x: i32)`: the parameter's declared narrow width is its static
         // receiver type for `x.m()` trait dispatch (see `CowEnv::declared_int_widths`).
-        if let Some(width) = Env::declared_binding_mark_of(param.ty.as_ref()).or(implicit_self_width) {
-            local_env.set_declared_int_width(&param.name, Some(width));
+        let width = Env::declared_binding_mark_of(param.ty.as_ref()).or(implicit_self_width);
+        local_env.mark_local_with_width(param.name.as_str(), width);
+        if width.is_none() {
+            let owner = match param.ty.as_ref() {
+                Some(Type::Simple(name)) => classes.get(name),
+                None if param.name == "self" && is_method_with_self => local_env
+                    .get("self").and_then(Value::aggregate_class).and_then(|name| classes.get(name)),
+                _ => None,
+            };
+            if let Some(class) = owner {
+                local_env.record_binding_class(&param.name, class);
+            }
         }
         if param_is_borrow_mut(param) {
             local_env.insert(crate::interpreter::place::borrow_param_marker(&param.name), Value::Nil);

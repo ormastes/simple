@@ -1315,8 +1315,11 @@ pub struct CowEnv {
     overlay: FrameMap<String, Value>,
     /// Keys removed from base/scope (tombstones)
     tombstones: FrameSet<String>,
-    /// Names declared by the current lexical function frame.
-    local_bindings: FrameSet<String>,
+    /// Frame declarations. The byte records numeric provenance in the existing
+    /// name slot, avoiding another owned key for ordinary integer locals.
+    local_bindings: FrameMap<String, u32>,
+    // Indexes above the byte marks name statically known object classes.
+    binding_classes: Option<Arc<Vec<Arc<simple_parser::ast::ClassDef>>>>,
     /// SUPERSET of `{ k in overlay : !is_local(k) }` — the only overlay keys a
     /// call-entry global publish can ever act on.
     ///
@@ -1345,8 +1348,9 @@ pub struct CowEnv {
     /// superset is retained for the `SIMPLE_ENV_AUDIT=1` gate and the
     /// exact-set unit tests in `value_tests_nonlocal_overlay.rs`.
     nonlocal_overlay: Option<FrameSet<String>>,
-    /// Names shadowed by currently executing nested blocks.
-    block_local_bindings: FrameMap<String, usize>,
+    /// One provenance byte per shadowed declaration. The common shallow
+    /// scopes fit inline; popping restores the enclosing static type.
+    block_local_bindings: FrameMap<String, smallvec::SmallVec<[u32; 2]>>,
     /// Owner-global values copied from a callee for reads, not caller writes.
     refreshed_globals: FrameSet<String>,
     /// Owner-qualified updates crossing frames from another module.
@@ -1577,7 +1581,8 @@ impl CowEnv {
             scope: None,
             overlay: FrameMap::default(),
             tombstones: FrameSet::default(),
-            local_bindings: FrameSet::default(),
+            local_bindings: FrameMap::default(),
+            binding_classes: None,
             nonlocal_overlay: None,
             block_local_bindings: FrameMap::default(),
             refreshed_globals: FrameSet::default(),
@@ -1774,7 +1779,9 @@ impl CowEnv {
         if matches!(ty, Some(simple_parser::ast::Type::Simple(name)) if name == "f32") {
             return Some(DECLARED_F32);
         }
-        Self::narrow_signed_width_of(ty)
+        Self::narrow_signed_width_of(ty).or_else(|| {
+            crate::interpreter::numeric_array::NumericKind::from_type(ty?).map(|kind| kind.mark())
+        })
     }
 
     /// True when the frame-local `name` was declared `T?` / `Option<T>`
@@ -1792,6 +1799,16 @@ impl CowEnv {
     /// the entry so `val y: i32 = 1; val y = 2; y.m()` resolves as i64 again.
     /// Allocates the table only on the first narrow binding of the frame.
     pub fn set_declared_int_width(&mut self, name: &str, width: Option<u8>) {
+        if let Some(slot) = self.binding_slot_mut(name) {
+            let direct = width.filter(|w| (63..u8::MAX).contains(w));
+            *slot = u32::from(direct.unwrap_or(UNMARKED));
+            self.set_indirect_binding_mark(name, width.filter(|_| direct.is_none()));
+        } else {
+            self.set_indirect_binding_mark(name, width);
+        }
+    }
+
+    fn set_indirect_binding_mark(&mut self, name: &str, width: Option<u8>) {
         match width {
             Some(w) => {
                 let dw = self.declared_int_widths.get_or_insert_with(|| {
@@ -1820,7 +1837,7 @@ impl CowEnv {
         self.declared_int_widths
             .as_ref()?
             .live(name)
-            .filter(|w| *w != DECLARED_OPTIONAL && *w != DECLARED_F32)
+            .filter(|w| matches!(w, 8 | 16 | 32))
     }
 
     /// True when the frame-local `name` was declared `f32`.
@@ -1828,6 +1845,51 @@ impl CowEnv {
         self.declared_int_widths
             .as_ref()
             .is_some_and(|dw| dw.live(name) == Some(DECLARED_F32))
+
+    }
+
+    fn binding_slot_mut(&mut self, name: &str) -> Option<&mut u32> {
+        self.block_local_bindings.get_mut(name).and_then(|scope| scope.last_mut())
+            .or_else(|| self.local_bindings.get_mut(name))
+    }
+
+    fn binding_mark(&self, name: &str) -> Option<u32> {
+        if !self.block_local_bindings.is_empty() {
+            if let Some(mark) = self.block_local_bindings.get(name).and_then(|scope| scope.last()) {
+                return Some(*mark);
+            }
+        }
+        self.local_bindings.get(name).copied()
+    }
+
+    pub(crate) fn numeric_kind(&self, name: &str) -> Option<crate::interpreter::numeric_array::NumericKind> {
+        use crate::interpreter::numeric_array::NumericKind;
+        if let Some(mark) = self.binding_mark(name) {
+            if mark < u32::from(UNMARKED) {
+                return NumericKind::from_mark(mark as u8);
+            }
+        }
+        NumericKind::from_mark(self.declared_int_widths.as_ref()?.live(name)?)
+    }
+
+    pub(crate) fn declared_binding_class(&self, name: &str) -> Option<&Arc<simple_parser::ast::ClassDef>> {
+        let index = self.binding_mark(name)?.checked_sub(256)? as usize;
+        self.binding_classes.as_ref()?.get(index)
+    }
+
+    pub(crate) fn record_binding_class(&mut self, name: &str, class: &Arc<simple_parser::ast::ClassDef>) {
+        if !self.is_local(name) { return; }
+        let classes = self.binding_classes.get_or_insert_with(Default::default);
+        let index = match classes.iter().position(|known| Arc::ptr_eq(known, class)) {
+            Some(index) => index,
+            None => {
+                Arc::make_mut(classes).push(Arc::clone(class));
+                classes.len() - 1
+            }
+        };
+        if let Some(slot) = self.binding_slot_mut(name) {
+            *slot = 256 + index as u32;
+        }
     }
 
     /// Block entry for `name`: stash the enclosing scope's width (if any) so
@@ -1883,19 +1945,39 @@ impl CowEnv {
     }
 
     pub fn mark_local(&mut self, name: impl Into<String>) {
+        let name: String = name.into();
+        self.mark_local_with_width(name, None);
+    }
+
+    /// Install the binding and its static mark in one operation. Most names
+    /// in a loop already have a frame slot, so a borrowed key needs no clone.
+    pub(crate) fn mark_local_with_width<'a>(
+        &mut self,
+        name: impl Into<std::borrow::Cow<'a, str>>,
+        width: Option<u8>,
+    ) {
         let name = name.into();
+        let key = name.as_ref();
         if !self.field_prebinds.is_empty() {
-            self.field_prebinds.remove(&name);
+            self.field_prebinds.remove(key);
         }
-        if self.global_bindings.contains_key(&name) {
-            Arc::make_mut(&mut self.global_bindings).remove(&name);
+        if self.global_bindings.contains_key(key) {
+            Arc::make_mut(&mut self.global_bindings).remove(key);
         }
-        // Now local: it can never be published, so drop it from the superset.
-        self.unnote_overlay_key(&name);
-        // A fresh frame-level binding (param, lambda param, frame local)
-        // starts without a declared width; a narrow one is recorded after.
-        self.clear_declared_int_width(&name);
-        self.local_bindings.insert(name);
+        self.unnote_overlay_key(key);
+        let direct = width.filter(|w| (63..u8::MAX).contains(w));
+        self.set_indirect_binding_mark(key, width.filter(|_| direct.is_none()));
+        let mark = u32::from(direct.unwrap_or(UNMARKED));
+        if let Some(active) = self.block_local_bindings.get_mut(key).and_then(|scope| scope.last_mut()) {
+            *active = mark;
+            if !self.local_bindings.contains_key(key) {
+                self.local_bindings.insert(name.into_owned(), u32::from(UNMARKED));
+            }
+        } else if let Some(slot) = self.local_bindings.get_mut(key) {
+            *slot = mark;
+        } else {
+            self.local_bindings.insert(name.into_owned(), mark);
+        }
     }
 
     pub fn enter_block_local(&mut self, name: impl Into<String>) {
@@ -1907,21 +1989,22 @@ impl CowEnv {
         // Block binder (`val` in a block, `for` var, `if val`, match arm):
         // stash the enclosing width and start this binding without one.
         self.shadow_declared_int_width(&name);
-        *self.block_local_bindings.entry(name).or_default() += 1;
+        self.block_local_bindings.entry(name).or_default().push(u32::from(UNMARKED));
     }
 
     pub fn exit_block_local(&mut self, name: &str) {
         let Some(depth) = self.block_local_bindings.get_mut(name) else {
             return;
         };
-        *depth -= 1;
+        depth.pop();
+        let finished = depth.is_empty();
         // Every exit pairs with one enter: the block's own width goes with
         // it and the enclosing scope's width returns, at ANY depth.
         self.unshadow_declared_int_width(name);
-        if self.block_local_bindings.get(name).copied() == Some(0) {
+        if finished {
             self.block_local_bindings.remove(name);
             // The name is publishable again unless the frame declares it.
-            if self.overlay.contains_key(name) && !self.local_bindings.contains(name) {
+            if self.overlay.contains_key(name) && !self.local_bindings.contains_key(name) {
                 self.note_overlay_key(name);
             }
         }
@@ -1933,7 +2016,7 @@ impl CowEnv {
         if self.local_bindings.is_empty() {
             return !self.block_local_bindings.is_empty() && self.block_local_bindings.contains_key(name);
         }
-        self.local_bindings.contains(name)
+        self.local_bindings.contains_key(name)
             || (!self.block_local_bindings.is_empty() && self.block_local_bindings.contains_key(name))
     }
 
@@ -2057,7 +2140,7 @@ impl CowEnv {
             Value::Object { fields, .. } => Arc::strong_count(fields) > 1,
             _ => false,
         };
-        if !shared || self.local_bindings.contains(key) {
+        if !shared || self.local_bindings.contains_key(key) {
             return;
         }
         let Some((owner, source)) = self.scope.as_ref().and_then(|scope| scope.binding(key)) else {
@@ -2472,6 +2555,7 @@ impl CowEnv {
     pub fn project_preserving_bindings(&self, names: &HashSet<String>) -> CowEnv {
         let mut env = CowEnv::new();
         env.scope = self.scope.clone();
+        env.binding_classes = self.binding_classes.clone();
         env.release_scope();
         for (k, v) in self.iter() {
             if names.contains(k.as_str()) {
@@ -2484,14 +2568,13 @@ impl CowEnv {
                     .insert(local_name.clone(), (Arc::clone(owner), source_name.clone()));
             }
         }
-        for name in &self.local_bindings {
-            if names.contains(name.as_str()) {
-                env.local_bindings.insert(name.clone());
-            }
-        }
-        for name in self.block_local_bindings.keys() {
-            if names.contains(name.as_str()) {
-                env.local_bindings.insert(name.clone());
+        for name in names {
+            if self.is_local(name) {
+                // Capturing an array across a closure boundary also captures
+                // its visible binding type, including a block shadow.
+                let mark = self.binding_mark(name).filter(|mark| *mark != u32::from(UNMARKED))
+                    .unwrap_or_else(|| u32::from(self.numeric_kind(name).map_or(UNMARKED, |kind| kind.mark())));
+                env.local_bindings.insert(name.clone(), mark);
             }
         }
         for name in &self.refreshed_globals {
@@ -2504,7 +2587,7 @@ impl CowEnv {
         let projected: FrameSet<String> = env
             .overlay
             .keys()
-            .filter(|k| !env.local_bindings.contains(k.as_str()))
+            .filter(|k| !env.local_bindings.contains_key(k.as_str()))
             .cloned()
             .collect();
         env.nonlocal_overlay = if projected.is_empty() { None } else { Some(projected) };
@@ -2553,7 +2636,8 @@ impl CowEnv {
             scope: None,
             overlay: map.into_iter().collect(),
             tombstones: FrameSet::default(),
-            local_bindings: FrameSet::default(),
+            local_bindings: FrameMap::default(),
+            binding_classes: None,
             nonlocal_overlay,
             block_local_bindings: FrameMap::default(),
             refreshed_globals: FrameSet::default(),
@@ -2577,7 +2661,8 @@ impl CowEnv {
             scope: None,
             overlay: FrameMap::default(),
             tombstones: FrameSet::default(),
-            local_bindings: FrameSet::default(),
+            local_bindings: FrameMap::default(),
+            binding_classes: None,
             nonlocal_overlay: None,
             block_local_bindings: FrameMap::default(),
             refreshed_globals: FrameSet::default(),
@@ -2656,6 +2741,7 @@ impl CowEnv {
         self.refreshed_globals.clear();
         self.forwarded_globals.clear();
         self.local_bindings.clear();
+        self.binding_classes = None;
         self.block_local_bindings.clear();
         self.global_bindings = CowEnv::shared_empty_global_bindings();
         self.dirty_names.clear();
@@ -2695,6 +2781,7 @@ impl Clone for CowEnv {
             overlay: self.overlay.clone(),       // small
             tombstones: self.tombstones.clone(), // small
             local_bindings: self.local_bindings.clone(),
+            binding_classes: self.binding_classes.clone(),
             nonlocal_overlay: self.nonlocal_overlay.clone(),
             block_local_bindings: self.block_local_bindings.clone(),
             refreshed_globals: self.refreshed_globals.clone(),

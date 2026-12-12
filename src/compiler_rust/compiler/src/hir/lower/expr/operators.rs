@@ -411,6 +411,25 @@ impl Lowerer {
         self.check_unit_binary(op, left, right, ctx)?;
         let left_hir = Box::new(self.lower_expr(left, ctx)?);
         let right_hir = Box::new(self.lower_expr(right, ctx)?);
+        let (left_hir, right_hir) = if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) {
+            if let Some(target) = self.indexed_float_element(&left_hir) {
+                (left_hir, Box::new(super::numeric_array::float_lookup_needle(*right_hir, target, ctx)))
+            } else if let Some(target) = self.indexed_float_element(&right_hir) {
+                (Box::new(super::numeric_array::float_lookup_needle(*left_hir, target, ctx)), right_hir)
+            } else {
+                (left_hir, right_hir)
+            }
+        } else if matches!(op, ast::BinOp::In | ast::BinOp::NotIn) {
+            let needle = match self.module.types.get(right_hir.ty) {
+                Some(HirType::Array { element, .. }) if matches!(*element, TypeId::F32 | TypeId::F64) => {
+                    Box::new(super::numeric_array::float_lookup_needle(*left_hir, *element, ctx))
+                }
+                _ => left_hir,
+            };
+            (needle, right_hir)
+        } else {
+            (left_hir, right_hir)
+        };
         // `>>` / `<<` are function composition when an operand is statically a
         // function value (`f >> g` = `\x: g(f(x))`, `f << g` = `\x: f(g(x))`,
         // the interpreter's rule); the parser always emits ShiftRight /
