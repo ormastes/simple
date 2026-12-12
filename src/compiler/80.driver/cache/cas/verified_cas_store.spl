@@ -182,6 +182,31 @@ fn _cas_zero_bytes(count: i64) -> [u8]:
         index = index + 1
     bytes
 
+# Quarantine REMOVES the object from CAS, so it is admitted only on a verified
+# content mismatch: every byte was read under a stable receipt and the bytes
+# either are not well-formed hex (no canonical object encodes to that) or hash
+# to a digest other than the expected one.  Any incomplete or failed read,
+# changed receipt, or unknown state answers false and the object stays.
+# reason: pure quarantine decision over read flags and hex digest text, public for table-driven spec coverage
+@allow(primitive_api)
+pub fn verified_cas_quarantine_decision_v1(read_complete: bool, hex_malformed: bool,
+        recomputed_digest: text, expected_digest: text) -> bool:
+    if not read_complete: return false
+    if hex_malformed: return true
+    recomputed_digest != "" and recomputed_digest != expected_digest
+
+fn _cas_get_indeterminate(address: _CasAddressV1, object: CacheObjectAuthorityV1,
+                          reason: text) -> Result<VerifiedCasLookupV1, CacheErrorV1>:
+    _ = cache_host_close_object_v1(object)
+    _cas_close_address(address)
+    Err(_cas_error(CacheErrorCodeV1.CacheUnavailable,
+        RetryClassV1.AfterStateChange, reason))
+
+fn _cas_quarantine_if_verified(address: _CasAddressV1, object: CacheObjectAuthorityV1,
+                               digest: text, verified_mismatch: bool) -> bool:
+    if not verified_mismatch: return false
+    _cas_quarantine(address, object, digest)
+
 fn _cas_quarantine(address: _CasAddressV1, object: CacheObjectAuthorityV1,
                    digest: text) -> bool:
     val quarantine = cache_host_open_child_v1(address.root, "quarantine", true)
@@ -229,56 +254,54 @@ pub fn verified_cas_get_v1(
             digest: digest, canonical_envelope: []))
     val encoded_size = cache_host_size_v1(object, max_envelope_bytes * 2)
     if encoded_size < 0:
-        _ = _cas_quarantine(address, object, digest)
-        _ = cache_host_close_object_v1(object)
-        _cas_close_address(address)
-        return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
-            RetryClassV1.Never, "cas-object-not-regular-or-oversized"))
+        # Non-regular, over the caller's bound, or fstat failure: the host
+        # size probe cannot tell these apart, so the object stays in place.
+        return _cas_get_indeterminate(address, object, "cas-object-size-indeterminate")
     var encoded_bytes: [u8] = []
     if is_interpreter_runtime() and encoded_size <= 16777216:
         val rel_path = "cas/{kind}/{digest.substring(0, 2)}/{digest.substring(2, 4)}/{digest.substring(4, 64)}"
         match read_only_file_view_read_beneath_bounded_v1(root, rel_path, encoded_size):
             case Ok(read_bytes):
                 if read_bytes.len() != encoded_size:
-                    _ = _cas_quarantine(address, object, digest)
-                    _ = cache_host_close_object_v1(object)
-                    _cas_close_address(address)
-                    return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
-                        RetryClassV1.Never, "cas-object-receipt-changed"))
+                    return _cas_get_indeterminate(address, object, "cas-object-read-incomplete")
                 encoded_bytes = read_bytes
             case Err(_):
-                _ = _cas_quarantine(address, object, digest)
-                _ = cache_host_close_object_v1(object)
-                _cas_close_address(address)
-                return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
-                    RetryClassV1.Never, "cas-object-receipt-changed"))
+                return _cas_get_indeterminate(address, object, "cas-object-read-failed")
     else:
         encoded_bytes = _cas_zero_bytes(encoded_size)
         val read_count = cache_host_pread_receipt_v1(object, 0, &mut encoded_bytes)
         if read_count != encoded_size:
-            _ = _cas_quarantine(address, object, digest)
-            _ = cache_host_close_object_v1(object)
-            _cas_close_address(address)
-            return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
-                RetryClassV1.Never, "cas-object-receipt-changed"))
+            # -1 I/O failure, -2 changed read receipt, or a short read.
+            return _cas_get_indeterminate(address, object, "cas-object-receipt-changed")
+    # Every byte of the object was read under a stable receipt from here on.
     val encoded = bytes_to_string(encoded_bytes)
     val decoded_result = _cas_hex_decode(encoded, max_envelope_bytes)
     val bytes = match decoded_result:
         Ok(value): value
         Err(error):
-            _ = _cas_quarantine(address, object, digest)
+            # Malformed hex can never be the canonical encoding of any object,
+            # so it is a verified content mismatch.
+            _ = _cas_quarantine_if_verified(address, object, digest,
+                verified_cas_quarantine_decision_v1(true, true, "", digest))
             _ = cache_host_close_object_v1(object)
             _cas_close_address(address)
             return Err(error)
+    val recomputed = verified_cas_kind_digest_v1(kind, bytes)
+    val content_mismatch = verified_cas_quarantine_decision_v1(true, false, recomputed, digest)
     val verification = verified_cas_verify_kind_bytes_v1(kind, bytes)
     if not verification.ok:
-        _ = _cas_quarantine(address, object, digest)
+        if not content_mismatch:
+            # The bytes hash to the expected digest but the verifier rejects
+            # them: not proven corrupt, so keep the object.
+            return _cas_get_indeterminate(address, object,
+                "cas-kind-verification-indeterminate:" + verification.error)
+        _ = _cas_quarantine_if_verified(address, object, digest, content_mismatch)
         _ = cache_host_close_object_v1(object)
         _cas_close_address(address)
         return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
             RetryClassV1.Never, "cas-kind-verification-failed:" + verification.error))
-    if verified_cas_kind_digest_v1(kind, bytes) != digest:
-        _ = _cas_quarantine(address, object, digest)
+    if content_mismatch:
+        _ = _cas_quarantine_if_verified(address, object, digest, content_mismatch)
         _ = cache_host_close_object_v1(object)
         _cas_close_address(address)
         return Err(_cas_error(CacheErrorCodeV1.CacheCorrupt,
