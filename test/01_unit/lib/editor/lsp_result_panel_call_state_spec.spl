@@ -1,0 +1,45 @@
+use std.spec.{describe, it, expect}
+use std.editor.services.lsp_client.{LspResponse}
+use std.editor.view.lsp_result_panel.{
+    LspResultRow, lsp_result_panel_with_rows, lsp_result_panel_from_response,
+    lsp_result_panel_toggle_expanded, lsp_result_panel_call_state,
+    lsp_result_panel_restore_call_state, lsp_result_panel_select
+}
+
+fn _call_row(label: text, line: i64) -> LspResultRow:
+    LspResultRow(icon: "call", label: label, detail: "", path: "/workspace/p%|.spl",
+                 line: line, col: 1, command_name: "", command_payload: "",
+                 depth: 1, expanded: true)
+
+describe "LSP call hierarchy expansion state":
+    it "preserves a collapsed call after a reordered response":
+        val first = _call_row("first|%", 4)
+        val second = _call_row("second", 6)
+        val new_row = _call_row("new", 8)
+        val original = lsp_result_panel_with_rows("Incoming Calls", [first, second])
+        val collapsed = lsp_result_panel_toggle_expanded(original)
+        val updated = lsp_result_panel_with_rows("Incoming Calls", [second, new_row, first])
+        val restored = lsp_result_panel_restore_call_state(updated, lsp_result_panel_call_state(collapsed))
+
+        expect(restored.rows[0].expanded).to_equal(true)
+        expect(restored.rows[1].expanded).to_equal(true)
+        expect(restored.rows[2].expanded).to_equal(false)
+
+    it "ignores expansion state from a different direction":
+        val row = _call_row("first", 4)
+        val original = lsp_result_panel_with_rows("Incoming Calls", [row])
+        val state = lsp_result_panel_call_state(lsp_result_panel_toggle_expanded(original))
+        val outgoing = lsp_result_panel_with_rows("Outgoing Calls", [row])
+        expect(lsp_result_panel_restore_call_state(outgoing, state).rows[0].expanded).to_equal(true)
+
+    it "uses response defaults for new calls and restores legacy selection":
+        val payload = """[{"from":{"name":"caller","uri":"file:///workspace/p.spl","selectionRange":{"start":{"line":2,"character":1}}},"fromRanges":[]}]"""
+        val response = LspResponse(id: 42, ok: true, result_json: payload, error_text: "")
+        val fresh = lsp_result_panel_from_response("call-hierarchy-incoming", response)
+        expect(fresh.rows[0].expanded).to_equal(true)
+
+        val rows = [_call_row("first", 4), _call_row("second", 6)]
+        val panel = lsp_result_panel_with_rows("Incoming Calls", rows)
+        expect(lsp_result_panel_restore_call_state(panel, "Incoming Calls|1").selected).to_equal(1)
+        val selected = lsp_result_panel_select(panel, 1)
+        expect(lsp_result_panel_restore_call_state(selected, "Incoming Calls|invalid").selected).to_equal(1)

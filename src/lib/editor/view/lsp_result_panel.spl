@@ -416,7 +416,7 @@ fn _lsp_call_hierarchy_rows_from_json(kind: text, json: text) -> [LspResultRow]:
         if kind == "call-hierarchy-outgoing":
             detail = "outgoing to " + path + ":" + (line + 1).to_text()
             depth = 1
-        rows.push(LspResultRow(icon: "call", label: name, detail: detail, path: path, line: line, col: col, command_name: "", command_payload: item_json, depth: depth, expanded: false))
+        rows.push(LspResultRow(icon: "call", label: name, detail: detail, path: path, line: line, col: col, command_name: "", command_payload: item_json, depth: depth, expanded: kind != "call-hierarchy"))
         cursor = start + 6
     rows
 
@@ -729,16 +729,46 @@ pub fn lsp_result_panel_target_command(panel: LspResultPanel) -> text:
 pub fn lsp_result_panel_target_command_payload(panel: LspResultPanel) -> text:
     _lsp_result_panel_selected_row(panel).command_payload
 
-# --- call-hierarchy state save/restore (serialized selection) ---
+# Preserve row state across response reordering using the symbol's location,
+# label, and depth. Escape the state delimiter and its escape character.
+fn _lsp_call_state_key(row: LspResultRow) -> text:
+    val key = "{row.path.byte_len()}:{row.path}:{row.line}:{row.col}:{row.depth}:{row.label}"
+    key.replace("%", "%25").replace("|", "%7C")
+
 fn lsp_result_panel_call_state(panel: LspResultPanel) -> text:
-    panel.title + "|" + panel.selected.to_text()
+    var parts: [text] = [panel.title, panel.selected.to_text()]
+    for row in panel.rows:
+        if row.icon == "call":
+            parts.push(_lsp_call_state_key(row))
+            parts.push(if row.expanded then "1" else: "0")
+    parts.join("|")
 
 fn lsp_result_panel_restore_call_state(panel: LspResultPanel, state: text) -> LspResultPanel:
     val parts = state.split("|")
-    if parts.len() < 2:
+    if parts.len() < 2 or parts[0] != panel.title:
         return panel
     val sel = parts[1].to_int() ?? panel.selected
-    lsp_result_panel_select(panel, sel)
+    var expansion: dict<text, text> = {}
+    var i = 2
+    while i + 1 < parts.len():
+        if parts[i + 1] == "0" or parts[i + 1] == "1":
+            expansion[parts[i]] = parts[i + 1]
+        i = i + 2
+    var rows: [LspResultRow] = []
+    for row in panel.rows:
+        val key = _lsp_call_state_key(row)
+        if row.icon == "call" and expansion.contains_key(key):
+            rows.push(LspResultRow(icon: row.icon, label: row.label, detail: row.detail,
+                                   path: row.path, line: row.line, col: row.col,
+                                   command_name: row.command_name, command_payload: row.command_payload,
+                                   depth: row.depth, expanded: expansion[key] == "1"))
+        else:
+            rows.push(row)
+    lsp_result_panel_select(LspResultPanel(
+        title: panel.title, rows: rows, selected: panel.selected,
+        scroll_offset: panel.scroll_offset, visible: panel.visible,
+        pending: panel.pending, request_id: panel.request_id
+    ), sel)
 
 # Merge child rows from a resolved call-hierarchy request into the parent panel.
 pub fn lsp_result_panel_with_call_children(merge_panel: LspResultPanel, merge_index: i64, child_panel: LspResultPanel) -> LspResultPanel:
@@ -746,21 +776,24 @@ pub fn lsp_result_panel_with_call_children(merge_panel: LspResultPanel, merge_in
         return merge_panel
     var rows: [LspResultRow] = []
     var i = 0
-    while i < merge_panel.rows.len():
-        rows.push(merge_panel.rows[i])
+    for parent in merge_panel.rows:
         if i == merge_index:
-            var j = 0
-            while j < child_panel.rows.len():
-                val c = child_panel.rows[j]
-                rows.push(LspResultRow(icon: c.icon, label: c.label, detail: c.detail,
-                                       path: c.path, line: c.line, col: c.col,
-                                       command_name: c.command_name, command_payload: c.command_payload,
-                                       depth: c.depth + 1, expanded: c.expanded))
-                j = j + 1
+            rows.push(LspResultRow(icon: parent.icon, label: parent.label, detail: parent.detail,
+                                   path: parent.path, line: parent.line, col: parent.col,
+                                   command_name: parent.command_name, command_payload: parent.command_payload,
+                                   depth: parent.depth, expanded: true))
+            for child in child_panel.rows:
+                rows.push(LspResultRow(icon: child.icon, label: child.label, detail: child.detail,
+                                       path: child.path, line: child.line, col: child.col,
+                                       command_name: child.command_name, command_payload: child.command_payload,
+                                       depth: parent.depth + 1,
+                                       expanded: if child.icon == "call" then true else: child.expanded))
+        else:
+            rows.push(parent)
         i = i + 1
     LspResultPanel(title: merge_panel.title, rows: rows, selected: merge_panel.selected,
                    scroll_offset: merge_panel.scroll_offset, visible: merge_panel.visible,
-                   pending: merge_panel.pending, request_id: merge_panel.request_id)
+                   pending: false, request_id: child_panel.request_id)
 
 # Render the panel into display lines.
 pub fn lsp_result_panel_render(panel: LspResultPanel, height: i64) -> [text]:
