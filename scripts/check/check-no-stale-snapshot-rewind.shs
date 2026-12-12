@@ -190,6 +190,7 @@ EXCLUDE_RE='(^|/)vendor/|^src/runtime/(miniaudio|stb_image|stb_truetype)\.h$'
 RANGE=
 EXPECT=
 SELFTEST=0
+MERGE_ANCESTRY_SELFTEST=0
 LINE_ENDING_SELFTEST=0
 VERBOSE=0
 
@@ -215,6 +216,7 @@ while [ $# -gt 0 ]; do
         --scope) SCOPE_RE=${2:-}; shift 2 || exit 2 ;;
         --expect-rewinds) EXPECT=${2:-}; shift 2 || exit 2 ;;
         --selftest) SELFTEST=1; shift ;;
+        --selftest-merge-ancestry) MERGE_ANCESTRY_SELFTEST=1; shift ;;
         --selftest-line-endings) LINE_ENDING_SELFTEST=1; shift ;;
         --verbose) VERBOSE=1; shift ;;
         --from-pre-push-hook) shift ;;
@@ -482,6 +484,8 @@ scan_commit() {
     T=${5:-$P}
     _nparents=$( cd "$_repo" && git rev-list --parents -n1 "$C" 2>/dev/null | wc -w )
     _nparents=$((_nparents - 1))
+    _merge_checked=0
+    _merge_paths_valid=0
 
     # --- changed, in-scope files at the parent..commit edge, with rename map ---
     # `-M` so a moved file is compared against its destination content, not
@@ -609,6 +613,36 @@ scan_commit() {
             _pct=$((_nlost * 100 / _nlive))
             [ "$_pct" -lt "$MIN_LOST_PCT" ] && continue
 
+            # Other parents can replace lines in the first parent without the
+            # merge resolution rewinding them. Exclude a flagged path only
+            # when Git merged it without conflict and the result is unchanged
+            # by the recorded merge. Leave the guard strict for other paths,
+            # older Git, and the separate base-side comparison.
+            if [ "$_nparents" -eq 2 ] && [ -z "${4:-}" ]; then
+                if [ "$_merge_checked" -eq 0 ]; then
+                    _merge_checked=1
+                    git -C "$_repo" merge-tree --write-tree --name-only --no-messages \
+                        "$P" "$C^2" > "$_c/auto-merge" 2>/dev/null
+                    _merge_status=$?
+                    _merge_tree=$(sed -n '1p' "$_c/auto-merge")
+                    if [ "$_merge_status" -le 1 ] \
+                        && [ "$(git -C "$_repo" cat-file -t "$_merge_tree" 2>/dev/null)" = tree ] \
+                        && git -C "$_repo" diff --name-only --no-renames "$_merge_tree" "$C" \
+                            > "$_c/merge-resolved" 2>/dev/null \
+                        && sed -n '2,$p' "$_c/auto-merge" > "$_c/merge-conflicts"; then
+                        _merge_paths_valid=1
+                    fi
+                fi
+                if [ "$_merge_paths_valid" -eq 1 ]; then
+                    grep -qxF -e "$F" -e "$DST" "$_c/merge-conflicts"
+                    _merge_conflict_status=$?
+                    grep -qxF -e "$F" -e "$DST" "$_c/merge-resolved"
+                    _merge_resolved_status=$?
+                    if [ "$_merge_conflict_status" -eq 1 ] && [ "$_merge_resolved_status" -eq 1 ]; then
+                        continue
+                    fi
+                fi
+            fi
             printf '%s\n' "$F" >> "$_c/flag"
             printf '%s\t%s\t%s\t%s\t%s\n' "$C" "$F" "$_nlost" "$_nlive" "$X" >> "$_c/detail"
         done < "$_c/candf"
@@ -1175,6 +1209,7 @@ This reverts commit $_parent_sha."
         fi
     fi
 
+    run_merge_ancestry_selftest || return 1
     if [ "$_ran" -eq 0 ]; then
         echo "  [selftest FAIL] no fixture ran"
         return 1
@@ -1182,6 +1217,54 @@ This reverts commit $_parent_sha."
     run_line_ending_selftest || return 1
     printf '  selftest: %s fixture(s) run, %s failure(s)\n' "$_ran" "$_fail"
     [ "$_fail" -eq 0 ]
+}
+
+run_merge_ancestry_selftest() {
+    ancestry_repo="$TMPROOT/merge-ancestry"
+    mkfixture "$ancestry_repo" || return 1
+    (
+        cd "$ancestry_repo" || exit 1
+        mkdir -p src
+        for file in a b; do gen_lines 50 base > "src/$file.spl"; done
+        printf 'base\n' > conflict.txt
+        fx_commit . base && git tag common && git checkout -qb incoming || exit 1
+        for file in a b; do gen_lines 20 initial >> "src/$file.spl"; done
+        fx_commit . 'land first version' && git tag first || exit 1
+        git checkout -qb topic common || exit 1
+        printf 'topic\n' > conflict.txt
+        fx_commit . 'edit topic' && git merge -q --no-edit first && git tag carried || exit 1
+
+        git checkout -q incoming || exit 1
+        for file in a b; do { gen_lines 50 base; gen_lines 20 replacement; } > "src/$file.spl"; done
+        printf 'incoming\n' > conflict.txt
+        fx_commit . 'replace the earlier contribution' || exit 1
+        git checkout -q topic || exit 1
+        if git merge --no-commit incoming >/dev/null 2>&1; then exit 1; fi
+        git rev-parse --verify MERGE_HEAD >/dev/null || exit 1
+        printf 'resolved\n' > conflict.txt
+        fx_commit . 'merge incoming with an unrelated conflict resolution' || exit 1
+        auto_tree=$(git merge-tree --write-tree --name-only --no-messages carried incoming 2>/dev/null | sed -n '1p')
+        if [ "$(git cat-file -t "$auto_tree" 2>/dev/null)" != tree ]; then
+            echo "  selftest: merge ancestry fixture requires git merge-tree --write-tree"
+            exit 0
+        fi
+        scan "$ancestry_repo" 'incoming..topic'
+        if ! grep -q '^EV_REWINDS=0$' "$TMPROOT/result"; then
+            echo "  [selftest FAIL] automatic merge replacement was treated as a rewind ($(tr '\n' ' ' < "$TMPROOT/result"))"
+            exit 1
+        fi
+        echo "PASS automatic merge replacement"
+
+        # Dropping the replacement in the merge itself is still a rewind.
+        for file in a b; do gen_lines 50 base > "src/$file.spl"; done
+        git add -- src && git commit --amend -q --no-edit || exit 1
+        scan "$ancestry_repo" 'incoming..topic'
+        if ! grep -q '^EV_REWINDS=2$' "$TMPROOT/result"; then
+            echo "  [selftest FAIL] a merge resolution dropping both contributions was accepted ($(tr '\n' ' ' < "$TMPROOT/result"))"
+            exit 1
+        fi
+        echo "PASS manual merge rewind rejected"
+    )
 }
 
 # Real Git parent/contributor/child edges, not a mirrored string predicate.
@@ -1241,6 +1324,11 @@ scan_names() {
 # MAIN
 # ---------------------------------------------------------------------------
 TMPROOT=$(mktemp -d 2>/dev/null) || die_error "cannot create a temp directory"
+
+if [ "$MERGE_ANCESTRY_SELFTEST" -eq 1 ]; then
+    run_merge_ancestry_selftest
+    exit $?
+fi
 
 if [ "$LINE_ENDING_SELFTEST" -eq 1 ]; then
     run_line_ending_selftest || exit 1
