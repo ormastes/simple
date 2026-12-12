@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-12
 **Severity:** P1 (blocks release/1.0.0 Phase 3a; silent wrong-callee binding when it does not ICE)
-**Status:** open (wait-redeploy) — compiler fix landed upstream as `fab84a4e1bb`, not yet in the lane's Stage-2; source workaround in the affected module
+**Status:** open (wait-redeploy) — compiler fix landed upstream as `fab84a4e1bb`, not yet in the lane's Stage-2; source workaround in the affected module; other-site census re-derived 2026-12-12 (appendix)
 **Found by:** release/1.0.0 bootstrap lane, P3a (`build-phase3-phase4.shs --phase=p3a --compile-mode=file`)
 
 ## Symptom
@@ -100,3 +100,55 @@ Stage-2 each silently binds the sibling whenever the sibling is in the
 build's registry; it either links the wrong function or fails
 unproven-call-origin. `process_run` in the same module matches
 `sffi/system.spl` by name, but that file is not in the P3a closure.
+
+## Appendix: other-site census re-derived 2026-12-12 (read-only, origin/release/1.0.0 a55c0475d56)
+
+Method: every `.spl` under `src/` (vendor excluded); single-line `use M.{a, b}`
+and `use M.name` items (aliased `as` items skipped, they bind another name);
+a hit is an imported name that is also a `pub fn` in another `.spl` of the
+importing file's own directory, excluding the import's own target module.
+The census script is kept outside git; rerun it on any base to refresh counts.
+
+Totals: **283 hits (277 unique file+name), 177 under `src/lib`**. The earlier
+quick count (204 / 131) used a narrower rule; this one also counts imports
+whose target only re-exports or externs the name. By comparing the target's
+`pub fn` text with the sibling's:
+
+| class | hits | meaning |
+|---|---|---|
+| differs, `host_path_native` on one side only | 5 | sibling is a different implementation (wrong-callee risk) |
+| differs, other | 48 | bodies/signatures differ |
+| identical wrapper | 2 | same text, benign |
+| target has no `pub fn` of that name | 215 | re-export or extern; sibling may or may not be the same function, needs per-site check |
+| target not resolved by the script | 13 | unchecked |
+
+Pre-`fab84a4e1bb` every one binds the sibling whenever it is in the build
+registry. Top high-risk sites (importer <- displacing sibling, same directory):
+
+1. `sffi/dynlib_exact_admission_v1.spl` `process_run` <- `sffi/system.spl` (host_path_native differs; the `file_exists`/`file_size` pair of this module is already aliased)
+2. `app/io/mod.spl` `dir_walk`, `is_dir`, `dir_list` <- `app/io/dir_ops.spl` (host_path_native differs)
+3. `nogc_sync_mut/io/local_authority_policy_v1.spl` `file_mode_bits` <- `io/file_ops.spl` (host_path_native differs)
+4. `nogc_sync_mut/process_monitor.spl` `shell_output_trimmed` <- `io_runtime.spl`
+5. `nogc_sync_mut/process_monitor.spl` `is_windows`, `is_linux`, `is_macos` <- `spec.spl` (platform predicates rebound to a spec-library sibling)
+6. `nogc_sync_mut/io/process_ops.spl` `is_dir` <- `io/dir_ops.spl`
+7. `nogc_sync_mut/io/process_ops.spl` `getpid` <- `io/sysinfo_ops.spl`
+8. `nogc_sync_mut/io/file_ops.spl` `getpid` <- `io/sysinfo_ops.spl`
+9. `nogc_sync_mut/db_atomic.spl` `getpid` <- `io_runtime.spl`
+10. `nogc_sync_mut/log.spl` and `oauth2.spl` `env_get` <- `rt_prims.spl`
+11. `nogc_sync_mut/sffi/process_memory.spl` `process_run_timeout` <- `sffi/system.spl`
+12. `nogc_sync_mut/target_ext.spl` `host_os` <- `rt_path_prims.spl`
+13. `common/text_ascii.spl` `text_to_bytes` <- `common/base_encoding.spl`
+14. `app/io/mod.spl` `file_read_text` <- `app/io/minimal_runtime_ops.spl`; `volatile_read_*`/`volatile_write_*` <- `app/io/volatile_ops.spl`
+15. `nogc_sync_mut/sosix/windows/containment_qualify_v1.spl` `sosix_fs_grant_contained_{read,write}_v1` <- `sosix/windows/contained_write_v1.spl`
+
+Largest displacing siblings overall: `nogc_sync_mut/io_runtime.spl` (24 hits),
+`compiler/80.driver/driver_entry_closure_core.spl` (14),
+`gc_async_mut/gpu/browser_engine/..._foundation_values.spl` (14),
+`common/wine_nt_api_kernel32.spl` (12). Compiler-side hits
+(`src/compiler/80.driver` holds most of the 33 differing non-lib hits) matter for the bootstrap lane itself.
+
+Limits: single-line `use` only; `export fn`, `extern fn`, constants and
+multi-line imports are not scanned; "differs" is textual, not semantic.
+Retirement stays as above: re-run after Stage 2 is rebuilt from a base
+containing `fab84a4e1bb`, and confirm the original-form imports bind the
+explicit owner.
