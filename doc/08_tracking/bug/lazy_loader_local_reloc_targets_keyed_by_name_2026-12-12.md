@@ -1,7 +1,7 @@
 # Lazy ModuleLoader keys Local relocation targets by name
 
 **Filed:** 2026-12-12 (found while fixing the compat loader, #16067 review item 1)
-**Status:** open
+**Status:** closed (2026-12-12, independently verified; see "Resolution")
 **Area:** compiler / loader (`src/compiler/99.loader/loader/module_loader.spl`)
 
 The lazy loader binds each Local code symbol under the segment-mapper key
@@ -32,3 +32,23 @@ Still refused (load error, never a wrong binding):
 - a referenced Local sharing a Global/Weak symbol's name: refused, because the
   reader's exported set (`_SmfReaderMemory/header_parser.spl`
   `exported_symbols`) is name-keyed and silently drops one of the two.
+
+## Resolution (2026-12-12)
+
+- `moduleloader_load` keys Local relocation targets by symbol-table index
+  (`{path}#local:{index}:{name}`, separate `local_addrs` table) and fails
+  closed on an unmapped Local target or a non-Local target sharing a Local's
+  name (landed by lane `claude-rel100-laneb-20261212`).
+- Residual closed here: `moduleloader_apply_relocations` has one caller (the
+  v1.3 acceptance case in `hot_swap_identity_accept_spec.spl`), so it was
+  fixed rather than deleted. It still resolves through name-keyed tables, so
+  it now refuses, before any page is made writable or the module is looked
+  up, any table in which a Local's name is not unique; its GOT key now uses
+  the index form `{path}#local:{index}:{name}`.
+- Independent verification on `origin/release/1.0.0` `20f157458ec` with
+  `bin/local/simple` (Rust seed v1.0.0-rc.1, 55214880 bytes, mtime
+  2026-12-07 14:41, sha256 prefix `c51f041049ac5486`), `MemoryMax=8G`:
+  `lazy_loader_local_reloc_target_index_spec` 5/5 on base, then 6/8 with the
+  3 new `moduleloader_apply_relocations` cases and the base loader (2 refusal
+  cases red), 8/8 with the fix; `compat_loader_local_reloc_target_spec`
+  13/13; `hot_swap_identity_accept_spec` 5/5.
