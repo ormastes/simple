@@ -1,0 +1,152 @@
+# Vulkan GPU glyph rasterizer: outline -> coverage.
+#
+# Vulkan twin of metal_glyph_outline_raster.spl, for the Vulkan half of
+# doc/08_tracking/bug/gpu_glyph_rasterization_gpu_deferred_no_device_2026-09-06.md
+# (scan conversion on the device, not an atlas lookup). The compute kernel
+# (shaders/glyph_outline_coverage.comp, pinned SPIR-V in
+# backend_vulkan_glyph_outline_spirv.spl) receives ONLY a closed outline
+# (directed edge list, glyph units) — no bitmap, no atlas — and computes
+# per-pixel 0..256 coverage with the same pixel->glyph mapping, nonzero
+# winding test and bilinear filter as the Metal kernel and the CPU
+# `_hires_glyph_coverage`. Spec tolerance: |gpu - cpu| <= 1 of 256.
+#
+# The Vulkan runtime is process-global: this module initializes it on first
+# use and leaves the device up (the engine2d Vulkan session owns shutdown).
+
+use std.gc_async_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_init, vulkan_sffi_is_available, vulkan_sffi_device_count,
+    vulkan_sffi_select_device, vulkan_sffi_device_name,
+    vulkan_sffi_alloc_buffer, vulkan_sffi_free_buffer,
+    vulkan_sffi_compile_spirv, vulkan_sffi_destroy_shader,
+    vulkan_sffi_create_compute_pipeline, vulkan_sffi_destroy_pipeline,
+    vulkan_sffi_create_descriptor_set, vulkan_sffi_bind_buffer,
+    vulkan_sffi_destroy_descriptor_set, vulkan_sffi_begin_compute,
+    vulkan_sffi_bind_pipeline, vulkan_sffi_bind_descriptors,
+    vulkan_sffi_push_constants, vulkan_sffi_dispatch, vulkan_sffi_end_compute,
+    vulkan_sffi_discard_command, vulkan_sffi_submit_and_wait,
+    vulkan_sffi_copy_to_buffer, vulkan_sffi_read_buffer_bytes
+}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_glyph_outline_spirv.{spirv_glyph_outline_coverage}
+
+# VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+val _GLYPH_OUTLINE_STORAGE_USAGE: i64 = 0x80
+# 5 x int32: width, height, edge_count, glyph_w, glyph_h
+val _GLYPH_OUTLINE_PUSH_BYTES: i64 = 20
+
+fn _le_i32(out: [u8], v: i32):
+    val u = v as i64
+    out.push((u & 0xff) as u8)
+    out.push(((u >> 8) & 0xff) as u8)
+    out.push(((u >> 16) & 0xff) as u8)
+    out.push(((u >> 24) & 0xff) as u8)
+
+fn _read_le_i32(data: [u8], off: i64) -> i32:
+    val v = data[off].to_i64() | (data[off + 1].to_i64() << 8) | (data[off + 2].to_i64() << 16) | (data[off + 3].to_i64() << 24)
+    v as i32
+
+struct VulkanGlyphOutlineRasterResult:
+    ok: bool
+    # "device_readback" only when the kernel ran on the device and its output
+    # buffer was read back; otherwise the failing stage.
+    source: text
+    coverage: [i32]
+    # Selected Vulkan device name (e.g. "Apple M4" under MoltenVK); "" on failure
+    # before device selection.
+    device: text
+
+fn _vk_glyph_fail(stage: text, device: text) -> VulkanGlyphOutlineRasterResult:
+    VulkanGlyphOutlineRasterResult(ok: false, source: stage, coverage: [], device: device)
+
+# One fenced-by-wait compute dispatch: binding 0 = edges, binding 1 = coverage.
+fn _dispatch(pipe: i64, edge_buf: i64, out_buf: i64, params: [u8], gx: i64, gy: i64) -> bool:
+    val desc = vulkan_sffi_create_descriptor_set(pipe)
+    if desc <= 0:
+        return false
+    var cmd: i64 = 0
+    var ready = vulkan_sffi_bind_buffer(desc, 0, edge_buf)
+    if ready:
+        ready = vulkan_sffi_bind_buffer(desc, 1, out_buf)
+    if ready:
+        cmd = vulkan_sffi_begin_compute()
+        ready = cmd > 0
+    if ready:
+        ready = vulkan_sffi_bind_pipeline(cmd, pipe)
+    if ready:
+        ready = vulkan_sffi_bind_descriptors(cmd, desc)
+    if ready:
+        ready = vulkan_sffi_push_constants(cmd, pipe, params)
+    if ready:
+        ready = vulkan_sffi_dispatch(cmd, gx, gy, 1)
+    if ready:
+        ready = vulkan_sffi_end_compute(cmd)
+    var ran = false
+    if ready:
+        ran = vulkan_sffi_submit_and_wait(cmd)
+    elif cmd > 0:
+        vulkan_sffi_discard_command(cmd)
+    vulkan_sffi_destroy_descriptor_set(desc)
+    ran
+
+# Rasterize `edges` (flat int quadruples, glyph units, glyph_w x glyph_h box)
+# into a width x height coverage grid (0..256) on the Vulkan device. Never
+# falls back to the CPU: a failure returns ok=false with the failing stage.
+fn vulkan_rasterize_glyph_outline(edges: [i32], glyph_w: i32, glyph_h: i32, width: i32, height: i32) -> VulkanGlyphOutlineRasterResult:
+    if width <= 0 or height <= 0 or edges.len() < 4:
+        return _vk_glyph_fail("bad_input", "")
+    if not vulkan_sffi_is_available() or not vulkan_sffi_init() or vulkan_sffi_device_count() <= 0:
+        return _vk_glyph_fail("no_vulkan_device", "")
+    if not vulkan_sffi_select_device(0):
+        return _vk_glyph_fail("select_device_failed", "")
+    val device = vulkan_sffi_device_name(0)
+    val shader = vulkan_sffi_compile_spirv(spirv_glyph_outline_coverage())
+    val pipeline = if shader > 0: vulkan_sffi_create_compute_pipeline(shader, "main", _GLYPH_OUTLINE_PUSH_BYTES) else: 0
+    var result = _vk_glyph_fail("pipeline_failed", device)
+    if pipeline > 0:
+        val edge_count = edges.len() / 4
+        var edge_bytes: [u8] = []
+        for v in edges:
+            _le_i32(edge_bytes, v)
+        val out_size = (width as i64) * (height as i64) * 4
+        val edge_buf = vulkan_sffi_alloc_buffer(edge_bytes.len(), _GLYPH_OUTLINE_STORAGE_USAGE)
+        val out_buf = vulkan_sffi_alloc_buffer(out_size, _GLYPH_OUTLINE_STORAGE_USAGE)
+        # The output is pre-filled with -1 (0xFFFFFFFF): a pixel the kernel did
+        # not write can never be mistaken for coverage (valid range 0..256).
+        var sentinel: [u8] = []
+        var s: i64 = 0
+        while s < out_size:
+            sentinel.push(0xff)
+            s = s + 1
+        if edge_buf > 0 and out_buf > 0 and vulkan_sffi_copy_to_buffer(edge_buf, edge_bytes, 0) and vulkan_sffi_copy_to_buffer(out_buf, sentinel, 0):
+            var params: [u8] = []
+            _le_i32(params, width)
+            _le_i32(params, height)
+            _le_i32(params, edge_count as i32)
+            _le_i32(params, glyph_w)
+            _le_i32(params, glyph_h)
+            val gx = ((width as i64) + 7) / 8
+            val gy = ((height as i64) + 7) / 8
+            if _dispatch(pipeline, edge_buf, out_buf, params, gx, gy):
+                val raw = vulkan_sffi_read_buffer_bytes(out_buf, out_size, 0)
+                if raw.len() == out_size:
+                    var cov: [i32] = []
+                    var j: i64 = 0
+                    while j < out_size:
+                        cov.push(_read_le_i32(raw, j))
+                        j = j + 4
+                    result = VulkanGlyphOutlineRasterResult(ok: true, source: "device_readback", coverage: cov, device: device)
+                else:
+                    result = _vk_glyph_fail("readback_failed", device)
+            else:
+                result = _vk_glyph_fail("dispatch_failed", device)
+        else:
+            result = _vk_glyph_fail("buffer_failed", device)
+        if edge_buf > 0:
+            vulkan_sffi_free_buffer(edge_buf)
+        if out_buf > 0:
+            vulkan_sffi_free_buffer(out_buf)
+        vulkan_sffi_destroy_pipeline(pipeline)
+    if shader > 0:
+        vulkan_sffi_destroy_shader(shader)
+    result
+
+export VulkanGlyphOutlineRasterResult, vulkan_rasterize_glyph_outline
