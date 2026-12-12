@@ -813,6 +813,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // Closure operations
     // =========================================================================
     RuntimeFuncSpec::new("rt_closure_new", &[I64, I32], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_new_text_borrow", &[I64, I32, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_borrows_text", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_closure_set_capture", &[I64, I32, I64], &[I8]),
     RuntimeFuncSpec::new("rt_closure_get_capture", &[I64, I32], &[I64]),
     RuntimeFuncSpec::new("rt_closure_func_ptr", &[I64], &[I64]),

@@ -1062,6 +1062,8 @@ int64_t  rt_closure_set_boundary_facts(int64_t closure, int64_t facts);
 int64_t  rt_closure_release_fresh(int64_t closure);
 int64_t  rt_closure_unscoped(int64_t closure);
 int64_t  rt_closure_boundary_facts(int64_t closure);
+int64_t  rt_closure_new_text_borrow(int64_t func_ptr, int64_t capture_count, int64_t word);
+int64_t  rt_closure_borrows_text(int64_t closure, int64_t requested);
 int64_t  rt_closure_retain(int64_t closure);
 int64_t  rt_closure_release(int64_t closure);
 int8_t   rt_enum_check_discriminant(int64_t value, int64_t expected);

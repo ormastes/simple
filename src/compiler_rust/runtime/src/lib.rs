@@ -1077,7 +1077,7 @@ pub use value::{
     rt_channel_send,
     rt_channel_try_recv,
     // Closure operations
-    rt_closure_boundary_facts,
+    rt_closure_borrows_text, rt_closure_new_text_borrow, rt_closure_boundary_facts,
     rt_closure_func_ptr,
     rt_closure_set_boundary_facts,
     rt_closure_get_capture,
