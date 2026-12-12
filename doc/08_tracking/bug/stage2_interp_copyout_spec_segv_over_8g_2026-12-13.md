@@ -88,7 +88,7 @@ any spec importing the compiler front-to-backend.
 The fixed Stage 2 was built from `d96a160e0ff` with `--full-bootstrap
 --stop-after-stage2 --defer-stage2-compiler-tests --jobs=1`
 (`VERDICT — DEFERRED ... exit=0`, 3728 s including a fresh seed build). Its sha256 is `23f794da428d19c2...`,
-and the binary is identical to `stage2-admitted`.
+and this build copied the same bytes to its own `stage2-admitted` output path. It is a new binary. It is neither the 2026-12-11 `stage2-admitted/simple` used for the gdb backtrace nor the crashing `a37438b3...` build above.
 
 - The open-range probe no longer crashes. It returns rc 1 with
   `Interpret error ...: open-ended range`, a separate interpreter gap:
