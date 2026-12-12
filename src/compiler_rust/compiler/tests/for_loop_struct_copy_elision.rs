@@ -6,9 +6,10 @@
 //! or deferred, and whose source collection is not mutated after the bind)
 //! reads the element in place with ZERO `AggregateCopy` instructions.
 //!
-//! Negative: mutating the binding (`v.x = ...`), letting it escape (`return v`,
-//! `val w = v`, `take(v)`), capturing it, or mutating the collection in the
-//! body keeps the private copy so value semantics hold.
+//! Negative: assigning or field-writing the binding (`v.x = ...`), or calling
+//! a method on it or its fields, keeps the private copy so value semantics
+//! hold. Escape-only bindings do not get the shallow per-iteration copy because
+//! releasing its aliased fields corrupts the source element.
 //!
 //! Bug: doc/08_tracking/bug/for_loop_struct_copy_per_iteration_alloc_2026-11-05.md
 
@@ -20,6 +21,9 @@ use simple_compiler::mir::MirInst;
 const SOURCE: &str = r#"
 struct Inner:
     v: i64
+
+    me bump():
+        self.v = self.v + 1
 
 struct Memo:
     x: i64
@@ -93,6 +97,14 @@ fn neg_plain_for_me_method() -> i64:
     for v in arr:
         v.bump()
         sum = sum + v.x
+    sum
+
+fn neg_plain_for_nested_me_method() -> i64:
+    var arr = [Memo(x: 1, y: 2, inner: Inner(v: 0))]
+    var sum = 0
+    for v in arr:
+        v.inner.bump()
+        sum = sum + v.inner.v
     sum
 
 fn neg_plain_for_returns_element(arr: [Memo]) -> Memo:
@@ -199,6 +211,7 @@ fn mutated_or_source_changing_struct_loop_bindings_keep_private_copy() {
     for name in [
         "neg_plain_for_field_write",
         "neg_plain_for_me_method",
+        "neg_plain_for_nested_me_method",
         "neg_index_let_field_write",
         "neg_index_let_source_mutated_after",
         "neg_enumerate_field_write",

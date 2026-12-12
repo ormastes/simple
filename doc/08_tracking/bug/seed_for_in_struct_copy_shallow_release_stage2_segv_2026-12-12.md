@@ -45,7 +45,7 @@ Escape-only bindings (returned, passed, captured, or read while the collection i
 
 ## Review follow-up (2026-12-12)
 
-The copy is also kept when the loop variable is the direct receiver of a method call (`v.bump()`). At MIR time the seed has no `me`/read-only marker on methods, so every such call counts as a possible write (`stmts_call_method_on_local`). The fixture `neg_plain_for_me_method` pins this.
+The copy is also kept when the loop variable or one of its field chains is the receiver of a method call (`v.bump()`, `v.inner.bump()`). At MIR time the seed has no `me`/read-only marker on methods, so every such call counts as a possible write (`stmts_call_method_on_local`). The fixtures `neg_plain_for_me_method` and `neg_plain_for_nested_me_method` pin this.
 
 Still open:
 - Passing `v` to a function that mutates its parameter's fields is not detected. That aliasing existed before `87396e4` too.

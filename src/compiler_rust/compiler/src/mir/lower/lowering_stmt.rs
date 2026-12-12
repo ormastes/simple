@@ -3005,9 +3005,10 @@ impl<'a> MirLowerer<'a> {
                     _ => None,
                 };
 
-                // Only a loop variable that the body assigns or field-writes
-                // needs the private copy (so `v.x = ...` cannot write through
-                // into the array). The per-iteration `AggregateCopy` is shallow
+                // Only a loop variable that the body assigns, field-writes,
+                // or calls a method on needs the private copy (so `v.x = ...`
+                // and `v.bump()` cannot write through into the array). The
+                // per-iteration `AggregateCopy` is shallow
                 // and the copy's fields are released at iteration end, so
                 // copying a read-only or merely escaping binding left the
                 // source element's array fields dangling: the Stage 2 compiler

@@ -5484,10 +5484,10 @@ fn expr_assigns_local(e: &HirExpr, p: usize) -> bool {
     }
 }
 
-/// True when any statement in `stmts` calls a method with the local `p` as its
-/// direct receiver (`v.bump()`). The seed has no `me`/read-only marker on a
-/// method at MIR time, so every such call counts as a possible write through
-/// the receiver.
+/// True when any statement in `stmts` calls a method on local `p` or one of
+/// its field chains (`v.bump()`, `v.inner.bump()`). The seed has no
+/// `me`/read-only marker on a method at MIR time, so every such call counts as
+/// a possible write through the receiver.
 pub(super) fn stmts_call_method_on_local(stmts: &[HirStmt], p: usize) -> bool {
     stmts.iter().any(|stmt| {
         child_stmt_lists(stmt)
@@ -5499,7 +5499,7 @@ pub(super) fn stmts_call_method_on_local(stmts: &[HirStmt], p: usize) -> bool {
 
 fn expr_calls_method_on_local(e: &HirExpr, p: usize) -> bool {
     match &e.kind {
-        HirExprKind::MethodCall { receiver, .. } if matches!(receiver.kind, HirExprKind::Local(i) if i == p) => true,
+        HirExprKind::MethodCall { receiver, .. } if field_chain_root(receiver) == Some(p) => true,
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
             stmts_call_method_on_local(stmts, p)
         }
