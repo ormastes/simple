@@ -110,3 +110,15 @@ instances. Capturing them needs the lockless capture runtime (adaptive lane).
 Static selection (2026-11-14): `src/compiler/35.semantics/perf/collection_static_select_v1.spl` composes SDN `data_policy.rules` -> `resolved_collection_policy_for_site_v1` -> `collection_policy_decide_v1` -> `collection_policy_apply_{map,set}_v1` at a creation site (`collection_static_select_{map,set}_v1`); empty SDN = untouched container. No product construction site calls it yet, and the `.sprof` leg is not wired (see PR).
 
 Status 2026-11-29: S0 landed (#12479); P2/P7/P8/P1/P3/P4/P6 in review, not landed. See doc/03_plan/compiler/container/container_attr_profile_collection_status_2026-11-29.md.
+
+Added 2026-12-13 (umbrella item 7 AC06): `AdaptiveMap.ordered_lookup_comparisons(key)`,
+`ordered_update_comparisons()` and `ordered_tree_height()` read the production
+AVL counters of the selected ordered storage (-1 when ordered is not selected).
+`test/03_system/seven_items_pending/item07_containers_spec.spl` AC06 uses them:
+transition replay vs an independent model from every representation, a
+text-map collision promotion, linear <= n comparisons and the ordered-bound
+table at n=16..128 under a no-hash (deterministic worst-case) profile. It runs
+in-process on the interpreter in ~10 s. AC01-05/07/08 stay NOT_IMPLEMENTED
+(need compiled selection, two-workload capture/admit/explain, an atomic
+multi-owner profile publisher, optimizer-to-MIR lowering, HIR/SCC compile
+counters, and Linux/WSL host receipts respectively).

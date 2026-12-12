@@ -5,6 +5,87 @@
 # Criteria: doc/03_plan/sys_test/seven_items_pending/item07_containers.md
 
 use std.spec.*
+use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
+use std.nogc_sync_mut.src.collections.adaptive_text_map.AdaptiveTextMap
+use std.nogc_sync_mut.src.collections.adaptive_text_set.{
+    AdaptiveSetAlgorithm, AdaptiveSetAttribute, AdaptiveSetProfile, AdaptiveSetWorkloadProfile
+}
+
+# Independent reference model for AC06: parallel key/value arrays searched
+# linearly, sorted only when compared with the container's key snapshot.
+fn _ac06_find(keys: [i64], key: i64) -> i64:
+    for i in 0..keys.len():
+        if keys[i] == key:
+            return i
+    -1
+
+fn _ac06_sorted(keys: [i64]) -> [i64]:
+    var out: [i64] = []
+    for k in keys:
+        out.push(k)
+    out.sort()
+    out
+
+fn _ac06_check(map: AdaptiveMap<i64, i64>, keys: [i64], values: [i64]):
+    var probe = map
+    expect(probe.len()).to_equal(keys.len())
+    expect(probe.keys()).to_equal(_ac06_sorted(keys))
+    for i in 0..keys.len():
+        expect(probe.get(keys[i])).to_equal(Some(values[i]))
+    expect(probe.get(-777)).to_be_nil()
+
+fn _ac06_attribute(step: i64) -> AdaptiveSetAttribute:
+    val pick = step % 4
+    if pick == 0: return AdaptiveSetAttribute.Linear
+    if pick == 1: return AdaptiveSetAttribute.Hash
+    if pick == 2: return AdaptiveSetAttribute.Ordered
+    AdaptiveSetAttribute.Auto
+
+# One fixture = op codes (0 put, 1 remove, 2 clear) with keys and values. Every
+# op runs against the container and the model, then the container switches to
+# the next representation and the whole observable state is compared again.
+fn _ac06_replay(codes: [i64], op_keys: [i64], op_values: [i64], first: i64) -> i64:
+    var map: AdaptiveMap<i64, i64> = AdaptiveMap.new()
+    map.set_attribute(_ac06_attribute(first))
+    var keys: [i64] = []
+    var values: [i64] = []
+    _ac06_check(map, keys, values)
+    for i in 0..codes.len():
+        val owned = map
+        val owned_keys = _ac06_sorted(keys)
+        val at = _ac06_find(keys, op_keys[i])
+        if codes[i] == 0:
+            expect(map.put(op_keys[i], op_values[i])).to_equal(at < 0)
+            if at < 0:
+                keys.push(op_keys[i])
+                values.push(op_values[i])
+            else:
+                values[at] = op_values[i]
+        elif codes[i] == 1:
+            val removed = map.remove(op_keys[i])
+            if at < 0:
+                expect(removed).to_be_nil()
+            else:
+                expect(removed).to_equal(Some(values[at]))
+                var nk: [i64] = []
+                var nv: [i64] = []
+                for j in 0..keys.len():
+                    if j != at:
+                        nk.push(keys[j])
+                        nv.push(values[j])
+                keys = nk
+                values = nv
+        else:
+            map.clear()
+            keys = []
+            values = []
+        # Ownership: the value copied before the op is not changed by it.
+        var before = owned
+        expect(before.keys()).to_equal(owned_keys)
+        _ac06_check(map, keys, values)
+        map.set_attribute(_ac06_attribute(first + i + 1))
+        _ac06_check(map, keys, values)
+    codes.len()
 
 describe "Umbrella container feedback execution":
     # @req REQ-PSC-001 REQ-PSC-002
@@ -54,12 +135,93 @@ describe "Umbrella container feedback execution":
 
     # @req REQ-PSC-002 REQ-PSC-005 REQ-PSC-007
     # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC06
-    # @status: NOT_IMPLEMENTED
     it "should preserve semantics and bounds across transitions S7-I07-AC06":
         step("Arrange: Empty/singleton/duplicate/mutating and adversarial-collision fixtures exercise representation transitions and a deterministic worst-case policy.")
         step("Act: Execute transitions, iteration and geometric workloads at n, 2n, 4n and 8n with production counters.")
+        # Empty, singleton, duplicate and mutating fixtures, each started from
+        # every representation and switched Linear -> Hash -> Ordered -> Auto
+        # after every op; the model and value-copy ownership are checked each time.
+        for first in 0..4:
+            expect(_ac06_replay([], [], [], first)).to_equal(0)
+            expect(_ac06_replay([0], [5], [50], first)).to_equal(1)
+            expect(_ac06_replay([0, 0, 0, 1, 1], [3, 3, 3, 3, 3], [30, 31, 32, 0, 0], first)).to_equal(5)
+            var codes: [i64] = []
+            var op_keys: [i64] = []
+            var op_values: [i64] = []
+            for k in 0..12:
+                codes.push(0)
+                op_keys.push(k)
+                op_values.push(k * 10)
+            for k in 0..12:
+                codes.push(if k % 2 == 0: 1 else: 0)
+                op_keys.push(k)
+                op_values.push(k * 100)
+            codes.push(2)
+            op_keys.push(0)
+            op_values.push(0)
+            codes.push(0)
+            op_keys.push(7)
+            op_values.push(70)
+            expect(_ac06_replay(codes, op_keys, op_values, first)).to_equal(codes.len())
+        # Adversarial collisions: "alpha" and "e" share a bucket of the
+        # three-bucket text map, so the production probe/collision counters
+        # move the hash container to ordered storage with values intact.
+        val collide = AdaptiveSetProfile(linear_size_limit: 0, lookup_promotion_count: 1, allow_hash: true)
+        var text_map = AdaptiveTextMap.with_profile(collide)
+        expect(text_map.put("alpha", "value")).to_be(true)
+        expect(text_map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+        expect(text_map.get("e")).to_be_nil()
+        expect(text_map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+        expect(text_map.get("alpha")).to_equal(Some("value"))
+        expect(text_map.len()).to_equal(1)
         step("Check: All supported transitions preserve values, ownership and iteration contracts; linear membership uses at most n comparisons; ordered costs meet the stated measured logarithmic/update bound; hash is never selected to satisfy a required deterministic worst-case bound.")
-        fail("NOT_IMPLEMENTED S7-I07-AC06: preserve semantics and bounds across transitions")
+        # Geometric sizes n=16..128. Ordered bounds as stated by
+        # test/05_perf/collections/profile_switchable_ordered_operation_count_spec.spl
+        # (lookup < 2h+2, insert < 4h+3, remove < 6h+3); its height table
+        # (128->13 ... 1024->19) is the 2*log2(n)-1 rule, extended here to 16..64.
+        val sizes = [16, 32, 64, 128]
+        val height_limits = [7, 9, 11, 13]
+        val no_hash = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 4, allow_hash: false)
+        for sample in 0..sizes.len():
+            val size = sizes[sample]
+            val h = height_limits[sample]
+            var linear: AdaptiveMap<i64, i64> = AdaptiveMap.new()
+            linear.set_attribute(AdaptiveSetAttribute.Linear)
+            for key in 0..size:
+                linear.put(key as i64, key as i64)
+            expect(linear.contains_key((size - 1) as i64)).to_be(true)
+            expect(linear.linear_lookup_comparisons()).to_be_less_than(size + 1)
+            expect(linear.contains_key(size as i64)).to_be(false)
+            expect(linear.linear_lookup_comparisons()).to_equal(size)
+            # Deterministic worst-case policy: hash disallowed, a hot measured
+            # profile for this exact site/target selects ordered storage.
+            var det: AdaptiveMap<i64, i64> = AdaptiveMap.with_site_and_target(no_hash, "ac06://det#{size}", "ac06-target")
+            val prior = AdaptiveSetWorkloadProfile(
+                site_id: "ac06://det#{size}", target_profile_id: "ac06-target",
+                sample_count: 1, size_p95: size, lookup_count_p95: size * 4,
+                hit_count_p95: size * 4, miss_count_p95: 0
+            )
+            expect(det.apply_workload_profile(prior)).to_be(true)
+            var peak_insert: i64 = 0
+            for key in 0..size:
+                expect(det.put(key as i64, key as i64)).to_be(true)
+                expect(det.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+                if det.ordered_update_comparisons() > peak_insert:
+                    peak_insert = det.ordered_update_comparisons()
+            for key in 0..size:
+                expect(det.get(key as i64)).to_equal(Some(key as i64))
+                expect(det.selected_algorithm() == AdaptiveSetAlgorithm.Hash).to_be(false)
+            expect(det.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+            expect(det.ordered_tree_height()).to_be_less_than(h)
+            expect(peak_insert).to_be_greater_than(0)
+            expect(peak_insert).to_be_less_than(4 * h + 3)
+            expect(det.ordered_lookup_comparisons((size - 1) as i64)).to_be_less_than(2 * h + 2)
+            expect(det.ordered_lookup_comparisons(size as i64)).to_be_less_than(2 * h + 2)
+            expect(det.remove((size / 2) as i64)).to_equal(Some((size / 2) as i64))
+            expect(det.ordered_update_comparisons()).to_be_less_than(6 * h + 3)
+            expect(det.contains_key((size / 2) as i64)).to_be(false)
+            expect(det.len()).to_equal(size - 1)
+            expect(det.selected_algorithm() == AdaptiveSetAlgorithm.Hash).to_be(false)
 
     # @req REQ-PSC-003 REQ-PSC-004
     # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC07

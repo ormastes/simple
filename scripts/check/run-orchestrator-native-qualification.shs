@@ -6,6 +6,12 @@
 #
 # What one run does, in order, with no prompts:
 #   1. --selftest (fatal) against a fake binary.
+#   1b. Before ANY spec, when the selection holds a consumer of them, builds the
+#      compiled acceptance inputs (src/app/llm_caret/main.spl and the
+#      orchestrator peer), exports SIMPLE_CARET_ACCEPTANCE_BINARY/_SHA256 and
+#      SIMPLE_ORCHESTRATOR_ACCEPTANCE_BINARY/_SHA256/_ARTIFACT_ROOT, and copies
+#      the peer to build/orchestrator-controller-cli/simple-orchestrator. A
+#      binary variable the caller already set is left as it is.
 #   2. Runs every `cited` and `inventory` spec of
 #      scripts/check/orchestrator_native_qualification_specs.txt with
 #      `<bin> test <spec>`, one spec per invocation, sequentially.
@@ -250,6 +256,20 @@ fi
 [ "$1" = "test" ] || exit 64
 v="SPEC FILE VERDICT: $2"
 case "$2" in
+    # todo 495: PASS only when the compiled inputs exist when the spec RUNS.
+    */caret_controller_cli_acceptance_spec.spl|*/local_controller_process_spec.spl)
+        ok=1
+        case "$2" in
+            */local_*) [ -x build/orchestrator-controller-cli/simple-orchestrator ] || ok=0 ;;
+            *)
+                for k in CARET ORCHESTRATOR; do
+                    eval "b=\${SIMPLE_${k}_ACCEPTANCE_BINARY:-} h=\${SIMPLE_${k}_ACCEPTANCE_SHA256:-}"
+                    [ -x "$b" ] && [ -n "$h" ] || ok=0
+                done
+                [ -d "${SIMPLE_ORCHESTRATOR_ACCEPTANCE_ARTIFACT_ROOT:-}" ] || ok=0 ;;
+        esac
+        [ "$ok" = 1 ] || { echo "$v outcome=BLOCKED declared>=1 executed=1 passed=0 failed=0 blocked=1"; exit 6; }
+        echo "$v outcome=OK declared>=1 executed=1 passed=1 failed=0"; exit 0 ;;
     */pass_spec.spl) echo "$v outcome=OK declared>=2 executed=2 passed=2 failed=0 blocked=0 dropped=0"; exit 0 ;;
     */fail_spec.spl) echo "$v outcome=ERROR declared>=2 executed=2 passed=1 failed=1 blocked=0 dropped=0"; exit 1 ;;
     */blocked_spec.spl) echo "$v outcome=BLOCKED declared>=1 executed=1 passed=0 failed=0 skipped=0 blocked=1 dropped=0"; exit 6 ;;
@@ -443,8 +463,34 @@ FAKE
         done
     fi
 
+    # 8. todo 495: the acceptance inputs are built before the `inventory` specs
+    #    that consume them, and a failed build is a FAIL, not a quiet BLOCKED.
+    : > "$ST/root/t/caret_controller_cli_acceptance_spec.spl"
+    : > "$ST/root/t/local_controller_process_spec.spl"
+    printf 'inventory t/caret_controller_cli_acceptance_spec.spl\ninventory t/local_controller_process_spec.spl\n' > "$ST/l8"
+    # Unset in a subshell: selftest() runs in the caller's shell, whose own
+    # SIMPLE_*_ACCEPTANCE_* settings the real run must keep.
+    st_unset="SIMPLE_CARET_ACCEPTANCE_BINARY SIMPLE_CARET_ACCEPTANCE_SHA256
+        SIMPLE_ORCHESTRATOR_ACCEPTANCE_BINARY SIMPLE_ORCHESTRATOR_ACCEPTANCE_SHA256
+        SIMPLE_ORCHESTRATOR_ACCEPTANCE_ARTIFACT_ROOT"
+    st_rc=0
+    # shellcheck disable=SC2086
+    (unset $st_unset; ORCH_QUAL_IN_SELFTEST=1 ORCH_QUAL_MEM_MAX=0 exec sh "$0" $st_common \
+        --no-ssh --list "$ST/l8" "$ST/fake") > "$ST/out.txt" 2>&1 || st_rc=$?
+    [ "$st_rc" -eq 0 ] || selftest_fail "case8 acceptance inputs: exit $st_rc, wanted 0"
+    selftest_expect "$ST/out.txt" '^PASS — .*pass=2 ' "case8"
+    rm -f "$ST/out/simple-orchestrator" "$ST/out/llm_caret"
+    st_rc=0
+    # shellcheck disable=SC2086
+    (unset $st_unset; FAKE_BUILD_FAIL=1 ORCH_QUAL_IN_SELFTEST=1 ORCH_QUAL_MEM_MAX=0 exec sh "$0" $st_common \
+        --no-ssh --list "$ST/l8" "$ST/fake") > "$ST/out.txt" 2>&1 || st_rc=$?
+    [ "$st_rc" -eq 1 ] || selftest_fail "case8 build failure: exit $st_rc, wanted 1"
+    selftest_expect "$ST/out/last-run.txt" '^FAIL acceptance-input:simple_orchestrator peer-build-failed' "case8 peer"
+    selftest_expect "$ST/out/last-run.txt" '^FAIL acceptance-input:llm_caret caret-build-failed' "case8 caret"
+    selftest_expect "$ST/out/last-run.txt" '^BLOCKED t/local_controller_process_spec.spl' "case8 stale"
+
     rm -rf "$ST"
-    echo "selftest: OK (classification, timed-out tree peak, bare mem max in GiB, non-vacuity, missing path, guest pass-through, peer build failure, peer tree kill, peer scratch location)"
+    echo "selftest: OK (acceptance inputs before consumers, classification, timed-out tree peak, bare mem max in GiB, non-vacuity, missing path, guest pass-through, peer build failure, peer tree kill, peer scratch location)"
 }
 
 # ---------------------------------------------------------------------------
@@ -660,6 +706,9 @@ peer_reap() {
 }
 
 PEER_SRC=""
+PEER_FAILED=""
+PEER_FAILED_BLOCKED=0
+BUILT=""
 peer_source_root() {
     # Sets PEER_SRC to a private checkout under $OUT_DIR at HEAD plus the
     # working-tree changes under src/ (what SRC_ID's `-dirty` names), so the
@@ -703,18 +752,35 @@ ensure_peer() {
         echo "peer: supplied $PEER sha256=$(sha256_of "$PEER")" | tee -a "$RESULTS"
         return 0
     fi
-    ep_out="$OUT_DIR/simple-orchestrator"
-    ep_id="$OUT_DIR/simple-orchestrator.identity"
-    ep_want="bin=$BIN_SHA src=$SRC_ID entry=$GATEWAY_ENTRY"
+    # A failed build is not retried by the ssh phase (it may have taken hours).
+    if [ -n "$PEER_FAILED" ]; then
+        PEER_ERR="$PEER_FAILED"; PEER_BLOCKED="$PEER_FAILED_BLOCKED"
+        return 1
+    fi
+    build_native peer "$GATEWAY_ENTRY" simple-orchestrator || {
+        PEER_FAILED="$PEER_ERR"; PEER_FAILED_BLOCKED="$PEER_BLOCKED"; return 1; }
+    PEER="$BUILT"
+    return 0
+}
+
+build_native() {
+    # build_native <label> <entry> <output name>. Sets BUILT, or returns 1 with
+    # PEER_ERR (and PEER_BLOCKED) set.
+    bn_label="$1"; bn_entry="$2"
+    PEER_ERR=""
+    BUILT=""
+    ep_out="$OUT_DIR/$3"
+    ep_id="$ep_out.identity"
+    ep_want="bin=$BIN_SHA src=$SRC_ID entry=$bn_entry"
     if [ -x "$ep_out" ] && [ -f "$ep_id" ] && [ "$(cat "$ep_id")" = "$ep_want" ]; then
-        PEER="$ep_out"
-        echo "peer: reused $PEER sha256=$(sha256_of "$PEER")" | tee -a "$RESULTS"
+        BUILT="$ep_out"
+        echo "$bn_label: reused $BUILT sha256=$(sha256_of "$BUILT")" | tee -a "$RESULTS"
         return 0
     fi
     rm -f "$ep_out" "$ep_id"
-    ep_log="$OUT_DIR/logs/peer-build.log"
+    ep_log="$OUT_DIR/logs/$bn_label-build.log"
     peer_source_root || return 1
-    echo "peer: building $GATEWAY_ENTRY with $BIN in $PEER_SRC (timeout ${PEER_BUILD_TIMEOUT}s) ..."
+    echo "$bn_label: building $bn_entry with $BIN in $PEER_SRC (timeout ${PEER_BUILD_TIMEOUT}s) ..."
     # Containment: own session (setsid) and, when available, own systemd
     # scope. Both are independent of the memory cap.
     ep_setsid=""
@@ -738,7 +804,7 @@ ensure_peer() {
         SIMPLE_BOOTSTRAP=1; SIMPLE_CACHE_SCOPE="$CACHE_SCOPE-peer"
         export SIMPLE_BOOTSTRAP SIMPLE_CACHE_SCOPE
         exec $ep_setsid $ep_wrap timeout "$PEER_BUILD_TIMEOUT" \
-            "$BIN" native-build "$GATEWAY_ENTRY" $PEER_BUILD_ARGS -o "$ep_out"
+            "$BIN" native-build "$bn_entry" $PEER_BUILD_ARGS -o "$ep_out"
     ) > "$ep_log" 2>&1 &
     ep_pid=$!
     # A non-job-control shell's background child is not a group leader, so
@@ -757,7 +823,7 @@ ensure_peer() {
     wait "$ep_pid"
     ep_rc=$?
     if ! peer_reap "$ep_sid" "$ep_unit" ""; then
-        echo "warning: peer build left survivors: $PEER_SURVIVORS" | tee -a "$RESULTS"
+        echo "warning: $bn_label build left survivors: $PEER_SURVIVORS" | tee -a "$RESULTS"
     fi
     if [ "$ep_rc" -ne 0 ] || [ -n "$ep_stopped" ] || [ ! -x "$ep_out" ]; then
         ep_first=$(tr '\r' '\n' < "$ep_log" | grep -m 1 'first-compile-error' | cut -c1-300)
@@ -768,16 +834,79 @@ ensure_peer() {
         # limit of this host, reported as BLOCKED, not a verdict on the source.
         if [ -z "$ep_first" ] && [ -z "$ep_stopped" ] && { [ "$ep_rc" -eq 124 ] || [ "$ep_rc" -ge 128 ]; }; then
             PEER_BLOCKED=1
-            PEER_ERR="peer-build-resource-limit rc=$ep_rc (124=timeout ${PEER_BUILD_TIMEOUT}s, 137/143=killed, MemoryMax=$MEM_MAX) log=$ep_log"
+            PEER_ERR="$bn_label-build-resource-limit rc=$ep_rc (124=timeout ${PEER_BUILD_TIMEOUT}s, 137/143=killed, MemoryMax=$MEM_MAX) log=$ep_log"
             return 1
         fi
-        PEER_ERR="peer-build-failed rc=$ep_rc$ep_stopped log=$ep_log first-error: ${ep_first:-none}"
+        PEER_ERR="$bn_label-build-failed rc=$ep_rc$ep_stopped log=$ep_log first-error: ${ep_first:-none}"
         return 1
     fi
     printf '%s\n' "$ep_want" > "$ep_id"
-    PEER="$ep_out"
-    echo "peer: built $PEER sha256=$(sha256_of "$PEER")" | tee -a "$RESULTS"
+    BUILT="$ep_out"
+    echo "$bn_label: built $BUILT sha256=$(sha256_of "$BUILT")" | tee -a "$RESULTS"
     return 0
+}
+
+# --- acceptance inputs -------------------------------------------------------
+
+CARET_ENTRY="src/app/llm_caret/main.spl"
+LOCAL_CONTROLLER_REL="build/orchestrator-controller-cli/simple-orchestrator"
+
+selected_has() {
+    grep -q "/$1\$" "$SELECTED"
+}
+
+acceptance_failed() {
+    # acceptance_failed <input name>: a build that did not happen is a verdict.
+    if [ "$PEER_BLOCKED" -eq 1 ]; then record BLOCKED "acceptance-input:$1" "$PEER_ERR"
+    else record FAIL "acceptance-input:$1" "$PEER_ERR"; fi
+}
+
+prepare_acceptance_inputs() {
+    # Must run before the first spec: the consumers are `inventory` rows.
+    pa_cli=0; pa_local=0
+    selected_has caret_controller_cli_acceptance_spec.spl && pa_cli=1
+    selected_has local_controller_process_spec.spl && pa_local=1
+    [ "$pa_cli" -eq 1 ] || [ "$pa_local" -eq 1 ] || return 0
+
+    pa_orch="${SIMPLE_ORCHESTRATOR_ACCEPTANCE_BINARY:-}"
+    # Never leave an earlier run's controller behind for the local spec.
+    [ "$pa_local" -eq 0 ] || rm -f "$ROOT/$LOCAL_CONTROLLER_REL"
+    if [ "$pa_local" -eq 1 ] || [ -z "$pa_orch" ]; then
+        PEER_BLOCKED=0
+        if ensure_peer; then
+            if [ "$pa_local" -eq 1 ]; then
+                mkdir -p "$ROOT/$(dirname "$LOCAL_CONTROLLER_REL")" &&
+                    cp -p "$PEER" "$ROOT/$LOCAL_CONTROLLER_REL" ||
+                    die "cannot stage $LOCAL_CONTROLLER_REL"
+            fi
+            if [ -z "$pa_orch" ]; then
+                SIMPLE_ORCHESTRATOR_ACCEPTANCE_BINARY="$PEER"
+                SIMPLE_ORCHESTRATOR_ACCEPTANCE_SHA256=$(sha256_of "$PEER")
+                export SIMPLE_ORCHESTRATOR_ACCEPTANCE_BINARY SIMPLE_ORCHESTRATOR_ACCEPTANCE_SHA256
+            fi
+        else
+            acceptance_failed simple_orchestrator
+        fi
+    fi
+
+    [ "$pa_cli" -eq 1 ] || return 0
+    if [ -z "${SIMPLE_CARET_ACCEPTANCE_BINARY:-}" ]; then
+        PEER_BLOCKED=0
+        if build_native caret "$CARET_ENTRY" llm_caret; then
+            SIMPLE_CARET_ACCEPTANCE_BINARY="$BUILT"
+            SIMPLE_CARET_ACCEPTANCE_SHA256=$(sha256_of "$BUILT")
+            export SIMPLE_CARET_ACCEPTANCE_BINARY SIMPLE_CARET_ACCEPTANCE_SHA256
+        else
+            acceptance_failed llm_caret
+        fi
+    fi
+    if [ -z "${SIMPLE_ORCHESTRATOR_ACCEPTANCE_ARTIFACT_ROOT:-}" ]; then
+        SIMPLE_ORCHESTRATOR_ACCEPTANCE_ARTIFACT_ROOT="$OUT_DIR/acceptance-artifacts"
+        # The fixture refuses to overwrite a record, so each run starts empty.
+        rm -rf "$SIMPLE_ORCHESTRATOR_ACCEPTANCE_ARTIFACT_ROOT"
+        mkdir -p "$SIMPLE_ORCHESTRATOR_ACCEPTANCE_ARTIFACT_ROOT" || die "cannot create the artifact root"
+        export SIMPLE_ORCHESTRATOR_ACCEPTANCE_ARTIFACT_ROOT
+    fi
 }
 
 ssh_round_trip() {
@@ -1005,6 +1134,8 @@ if [ -n "$(git -C "$ROOT" status --porcelain -- src 2>/dev/null | head -n 1)" ];
     echo "# selection: $(grep -c . "$SELECTED") spec(s) from $LIST (groups: $ONLY)"
 } > "$RESULTS"
 cat "$RESULTS"
+
+prepare_acceptance_inputs
 
 SSH_SPECS=""
 while read -r l_group l_path; do
