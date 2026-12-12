@@ -80,3 +80,21 @@ branches, so the reported root cause is addressed in source. Runtime
 verification is NOT done: `bin/simple test .../browser_renderer_ua_defaults_spec.spl`
 produced no verdict within a 600 s timeout on the macOS host (interpreter route).
 Status stays open (fix present, unverified) until that spec reports PASS.
+
+## Re-check 2026-12-12 (browser2 layout group, macOS aarch64) — blocked on compiler redeploy
+Profiled why the spec lane never produces a verdict on this host, using a
+single-render probe (`render_html_to_pixels_with_viewport`, 96x16 blockquote
+page, run from the repo root) instead of the whole spec:
+- deployed `bin/simple` (Dec 7 build): source closure 433 files in ~10 s, then
+  the `hir` phase alone takes ~490 s (`phase=hir ... done=433 elapsed_ms=489911`)
+  before `main` runs; the render then fails with
+  `unresolved method call: index_of (receiver kind text)` in the browser
+  layout renderer — the two-arg `index_of(needle, start)` interpreter support
+  landed in #16307 (`64f74b58b5d`) but is not in the deployed binary.
+- Rust seed (`src/compiler_rust/target/release/simple`, Nov 14) cannot parse
+  current stdlib (`src/lib/common/types.spl:23: expected As, found Newline`).
+So no binary on this host can execute the browser engine today; the 400-900 s
+"timeouts" are the HIR-phase cost plus this runtime error, not a layout hang.
+Verification needs a redeployed compiler carrying #16307 (bootstrap — not run
+here by instruction) and the ~490 s HIR cost for a 433-module closure is a
+compiler-perf defect outside the browser layer. Status unchanged: open/blocked.
