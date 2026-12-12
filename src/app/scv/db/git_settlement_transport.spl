@@ -99,10 +99,14 @@ fn db_git_settlement_reconcile(source: text, remote: text, expected_old_oid: tex
     if not _db_git_local_path(source) or not is_dir(source):
         return DbGitSettlementReadback(code: "SCVDB_REMOTE_SCOPE", observed_head: "")
     val format = _db_git_object_format(source)
-    if not _db_git_oid_valid(expected_old_oid, format) or not _db_git_oid_valid(candidate_oid, format):
+    # An empty expected head is the genesis read-back (a bootstrap receipt has no
+    # previous head); the candidate must then be a parentless root commit.
+    val genesis = expected_old_oid == ""
+    if not _db_git_oid_valid(candidate_oid, format) or not (genesis or _db_git_oid_valid(expected_old_oid, format)):
         return DbGitSettlementReadback(code: "SCVDB_GIT_OID", observed_head: "")
-    # The candidate must be the actual one-parent child of the expected head.
-    # This check precedes all status decisions, including a lost acknowledgement.
+    # The candidate must be the actual one-parent child of the expected head (or
+    # the root at genesis). This check precedes all status decisions, including a
+    # lost acknowledgement.
     val (kind, kind_ok) = _db_git_run(source, ["cat-file", "-t", candidate_oid])
     val (commit, commit_ok) = _db_git_run(source, ["cat-file", "-p", candidate_oid])
     var parent = ""
@@ -114,7 +118,8 @@ fn db_git_settlement_reconcile(source: text, remote: text, expected_old_oid: tex
             if line.starts_with("parent "):
                 parent_count = parent_count + 1
                 parent = line[7:]
-    if not kind_ok or kind != "commit" or not commit_ok or parent_count != 1 or parent != expected_old_oid:
+    val parents_wanted = if genesis: 0 else: 1
+    if not kind_ok or kind != "commit" or not commit_ok or parent_count != parents_wanted or parent != expected_old_oid:
         return DbGitSettlementReadback(code: "SCVDB_PARENT_MISMATCH", observed_head: "")
     val head = db_git_settlement_ref_head(source, remote)
     if head.code != "ok":
