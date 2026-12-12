@@ -886,3 +886,51 @@ fn presence_guard_tail_value_of_a_payload_returning_function_is_the_payload() {
         "-> i64 with a guarded P? tail must stay a type error, got: {msg}"
     );
 }
+
+/// A presence guard narrows a tuple payload (`(i64, i64)?`) like a struct
+/// one. Before, the subject was never narrowed, so `return l` from a
+/// `-> (i64, i64)` function handed the Option box over as the tuple, in the
+/// statement form and the tail form alike (#16035 review P2).
+/// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
+#[test]
+fn presence_guard_narrows_a_tuple_payload() {
+    const PAIR: &str = "(i64, i64)";
+    let returned = format!("{GUARD_PRELUDE}fn pick(l: {PAIR}?, d: {PAIR}) -> {PAIR}:\n    if l.?:\n        return l\n    d\n");
+    assert_eq!(local_shape_after(&returned, "pick", "Return(Some("), PAIR, "return into a tuple slot");
+    let tail = format!("{GUARD_PRELUDE}fn pick(l: {PAIR}?, d: {PAIR}) -> {PAIR}:\n    if l.?: l else: d\n");
+    assert_eq!(tail_value_shapes(&tail, "pick"), vec![PAIR; 2], "tail value into a tuple slot");
+    let after_guard = format!("{GUARD_PRELUDE}fn pick(l: {PAIR}?, d: {PAIR}) -> {PAIR}:\n    if l.is_none():\n        return d\n    l\n");
+    assert_eq!(tail_value_shapes(&after_guard, "pick"), vec![PAIR], "after a diverging absence guard");
+    let index = format!("{GUARD_PRELUDE}fn pick(l: {PAIR}?) -> i64:\n    if l.?:\n        return l.0\n    0\n");
+    assert_eq!(local_shape(&index, "pick", "l"), PAIR, "an element read goes through the payload");
+
+    // Option slots and untyped aggregates keep the Option, as for structs.
+    let optional = format!("{GUARD_PRELUDE}fn pick(l: {PAIR}?, d: {PAIR}?) -> {PAIR}?:\n    if l.?: l else: d\n");
+    assert_eq!(tail_value_shapes(&optional, "pick"), vec![format!("Opt({PAIR})"); 2], "-> T? keeps the Option");
+    let joined = format!(
+        "{GUARD_PRELUDE}fn pick(l: {PAIR}?, d: {PAIR}?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.?: [l] else: [d]\n        case _: [d]\n    0\n"
+    );
+    assert_eq!(local_shape(&joined, "pick", "r"), format!("[Opt({PAIR})]"), "untyped array element");
+
+    // A tuple-target assignment to the subject leaves it un-narrowed.
+    let reassigned = format!(
+        "{GUARD_PRELUDE}fn pick(p: {PAIR}?, q: {PAIR}?) -> i64:\n    var l = p\n    var x = 0\n    if l.?:\n        (l, x) = (q, 1)\n        return x\n    0\n"
+    );
+    // A `var` of a shared `T?` is W1003 in strict lowering; lenient keeps the HIR.
+    let l_shapes = |source: &str| -> Vec<String> {
+        let module = super::parse_and_lower_lenient(source).unwrap_or_else(|e| panic!("expected lenient HIR pass, got: {e}"));
+        let function = module.functions.iter().find(|f| f.name == "pick").expect("pick exists");
+        function.locals.iter().filter(|local| local.name == "l").map(|local| type_shape(&module, local.ty)).collect()
+    };
+    assert_eq!(l_shapes(&reassigned), vec![format!("Opt({PAIR})")], "a subject reassigned through a tuple target is not narrowed");
+    // Control: the same guarded `var` without the tuple assignment narrows.
+    let control = reassigned.replace("(l, x) = (q, 1)", "x = 1");
+    assert_eq!(l_shapes(&control), vec![format!("Opt({PAIR})"), PAIR.to_string()], "guarded var control narrows");
+
+    // Tuple shapes that already narrowed: a typed tuple literal element
+    // receives the payload, and a name bound by tuple destructuring narrows.
+    let typed_literal = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        val t: (P, i64) = (l, 1)\n        return t.1\n    0\n");
+    assert_eq!(local_shape(&typed_literal, "pick", "t"), "(P, i64)", "typed tuple literal");
+    let destructured = format!("{GUARD_PRELUDE}fn pick(t: (P?, i64)) -> i64:\n    val (a, b) = t\n    if a.?:\n        return a.kind\n    b\n");
+    assert_eq!(local_shape(&destructured, "pick", "a"), "P", "tuple-destructured optional");
+}
