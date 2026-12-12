@@ -55,17 +55,33 @@ block runs) ends with `_unharnessed_suite_verdict`, which prints the cumulative
 interpreter leaves `rt_exit` unbound on purpose, so `exit` surfaced as an
 unbound-extern error (measured). It does nothing when a harness consumes the
 results: aggregate mode, a runner evidence path (`SIMPLE_TEST_RESULT_FILE` /
-`set_test_evidence_path_v1`), a child of a pure-Simple test runner
-(`SIMPLE_TEST_CHILD_ENV_SCRUB=1`, which `test_runner_execute.spl:383` and both
-`test_runner_single.spl` set before spawning, also when the interpreter lane
-supplies no evidence path, i.e. `assert_ran` off), a `spec_catch_panic` child,
-or a native AOT spec executable.
+`set_test_evidence_path_v1`), `SIMPLE_TEST_CHILD_ENV_SCRUB=1` (set by
+`test_runner_execute.spl:383` and both `test_runner_single.spl`, also when the
+interpreter lane supplies no evidence path), a `spec_catch_panic` child, or a
+native AOT spec executable.
+
+Not every runner spawn arms either signal: `test_runner_async.spl` (evidence
+path only under `assert_ran`) and the mcdc/coverage `run` fallback in
+`src/app/test_runner_new/test_runner_execute.spl` (~line 591) set neither, so
+with a pure-Simple child a red file there stops after its first failing
+top-level describe (undercount; still red).
+
+Output-format warning: a bare `run` of a multi-describe file now prints one
+`Results:` line per top-level describe. Parsers that expect exactly one
+`Results:` line (`scripts/bootstrap/run-linux-phase2-tests.shs`,
+`run-freebsd-phase2-tests.shs`, `validate-native-aot-evidence.pl`,
+`phase1-whole-tests.py`) must take the last one or will misread such output.
 
 Limit: the verdict fires at the end of the top-level describe that saw the
 first failure, so later top-level describes in that file do not run. That
 fails closed; it is not a complete report. A run-lane consumer in
 `cli_report_interpret_result` (as the seed does) would remove the limit but
 needs a Stage 2 rebuild to verify; not done here.
+
+Not covered: a top-level `it`/`context`/`feature` outside any describe still
+exits 0 with FAILED on Stage 2 (~23 spec files use that form). These gaps,
+the CLI-side consumer and arming the marker in the two lanes above are
+tracked open in `run_lane_spec_verdict_gaps_2026-12-13.md`.
 
 ## Evidence (2026-12-13)
 
