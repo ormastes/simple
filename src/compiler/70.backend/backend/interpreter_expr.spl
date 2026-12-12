@@ -344,6 +344,12 @@ impl InterpreterBackendImpl:
                 val call_callee_t: HirExpr = callee
                 val call_args_t: [HirCallArg] = args
                 var arg_values: [Value] = []
+                # `mut` copy-out: module-level place indices pinned per argument
+                # right after it is evaluated (copyout_pin_arg_at); the callee
+                # gate is consulted lazily, on the first Field/Index argument.
+                var cp_pargs: [HirCallArg] = []
+                var cp_gate = 0
+                var cp_i = 0
                 for arg in call_args_t:
                     val arg_t: HirCallArg = arg
                     val arg_value_t: HirExpr = arg_t.value
@@ -355,6 +361,13 @@ impl InterpreterBackendImpl:
                         return Err(evaluated_arg.unwrap_err())
                     val v: Value = evaluated_arg.unwrap()
                     arg_values.push(v)
+                    if interp_copyout_pin_candidate(arg_value_t):
+                        if cp_gate == 0:
+                            cp_gate = if self.copyout_pin_gate(call_callee_t, ctx): 1 else: 2
+                        if cp_gate == 1:
+                            cp_pargs = self.copyout_pin_arg_at(cp_pargs, call_args_t, cp_i, ctx)
+                    cp_i = cp_i + 1
+                val cp_args: [HirCallArg] = if cp_pargs.len() > 0: cp_pargs else: call_args_t
                 # Builtin fast-path keyed on the callee NAME: the Value.Function
                 # payload channel loses its FunctionValue on stage4 ([CF]
                 # f_nil=true even for a freshly constructed global — enum
@@ -404,10 +417,10 @@ impl InterpreterBackendImpl:
                                     if val alias_fn = self.resolve_function_by_name(cname_t, alias_ctx):
                                         val alias_depth = self.copyout_begin(ctx)
                                         val alias_res = self.dispatch_hir_call(alias_fn, arg_values, alias_ctx)
-                                        return self.copyout_finish(alias_res, false, call_callee_t, call_args_t, alias_depth, ctx, expr.span)
+                                        return self.copyout_finish(alias_res, false, call_callee_t, cp_args, alias_depth, ctx, expr.span)
                             val named_depth = self.copyout_begin(ctx)
                             val named_res = self.dispatch_hir_call(named_fn, arg_values, ctx)
-                            return self.copyout_finish(named_res, false, call_callee_t, call_args_t, named_depth, ctx, expr.span)
+                            return self.copyout_finish(named_res, false, call_callee_t, cp_args, named_depth, ctx, expr.span)
                         # Struct/class construction (bug doc iteration 21, target
                         # (b)): `P(x: 5)` lowers to a Call whose callee names a
                         # declared struct/class. After builtin + user-fn misses,
@@ -424,7 +437,7 @@ impl InterpreterBackendImpl:
                 # the same Environment, so they publish under this depth too.
                 val cf_depth = self.copyout_begin(ctx)
                 val cf_res = self.call_function(fn_value, arg_values, ctx, expr.span)
-                self.copyout_finish(cf_res, false, call_callee_t, call_args_t, cf_depth, ctx, expr.span)
+                self.copyout_finish(cf_res, false, call_callee_t, cp_args, cf_depth, ctx, expr.span)
 
             # Qualified pattern: bare `MethodCall` collides with a global class of
             # the same name; the seed's unqualified-pattern heuristic would then
@@ -458,14 +471,20 @@ impl InterpreterBackendImpl:
                     case MethodResolution.StaticMethod(_, method_id):
                         # Static method: ClassName.method(args) - no receiver needed
                         var arg_values: [Value] = []
+                        var sm_pargs: [HirCallArg] = []
+                        var sm_i = 0
                         for arg in args:
                             val v = self.eval_expr(arg.value, ctx)?
                             arg_values.push(v)
+                            if interp_copyout_pin_candidate(arg.value):
+                                sm_pargs = self.copyout_pin_arg_at(sm_pargs, args, sm_i, ctx)
+                            sm_i = sm_i + 1
+                        val sm_args: [HirCallArg] = if sm_pargs.len() > 0: sm_pargs else: args
 
                         # Look up method by symbol ID
                         val sm_depth = self.copyout_begin(ctx)
                         val sm_res = self.call_function_by_id(method_id, arg_values, ctx, expr.span)
-                        self.copyout_finish(sm_res, false, expr, args, sm_depth, ctx, expr.span)
+                        self.copyout_finish(sm_res, false, expr, sm_args, sm_depth, ctx, expr.span)
 
                     case MethodResolution.InstanceMethod(_, method_id):
                         # Instance method: receiver.method(args)
@@ -476,27 +495,39 @@ impl InterpreterBackendImpl:
 
                         var arg_values: [Value] = []
                         arg_values.push(receiver_val)  # Receiver as first arg
+                        var im_pargs: [HirCallArg] = []
+                        var im_i = 0
                         for arg in args:
                             val v = self.eval_expr(arg.value, ctx)?
                             arg_values.push(v)
-
+                            if interp_copyout_pin_candidate(arg.value):
+                                im_pargs = self.copyout_pin_arg_at(im_pargs, args, im_i, ctx)
+                            im_i = im_i + 1
+                        val im_args: [HirCallArg] = if im_pargs.len() > 0: im_pargs else: args
                         val im_depth = self.copyout_begin(ctx)
                         val im_res = self.call_function_by_id(method_id, arg_values, ctx, expr.span)
-                        self.copyout_finish(im_res, true, receiver, args, im_depth, ctx, expr.span)
+                        self.copyout_finish(im_res, true, receiver, im_args, im_depth, ctx, expr.span)
 
                     case MethodResolution.FreeFunction(func_id):
                         # UFCS: receiver.func(args) → func(receiver, args)
                         val receiver_val = self.eval_expr(receiver, ctx)?
+                        # Pinned now: an argument evaluated below may change a module index.
+                        val ufcs_precv = self.copyout_pin_place(receiver, ctx) ?? receiver
 
                         var arg_values: [Value] = []
                         arg_values.push(receiver_val)
+                        var ufcs_pargs: [HirCallArg] = []
+                        var ufcs_i = 0
                         for arg in args:
                             val v = self.eval_expr(arg.value, ctx)?
                             arg_values.push(v)
-
+                            if interp_copyout_pin_candidate(arg.value):
+                                ufcs_pargs = self.copyout_pin_arg_at(ufcs_pargs, args, ufcs_i, ctx)
+                            ufcs_i = ufcs_i + 1
+                        val ufcs_args: [HirCallArg] = if ufcs_pargs.len() > 0: ufcs_pargs else: args
                         val ufcs_depth = self.copyout_begin(ctx)
                         val ufcs_res = self.call_function_by_id(func_id, arg_values, ctx, expr.span)
-                        self.copyout_finish(ufcs_res, true, receiver, args, ufcs_depth, ctx, expr.span)
+                        self.copyout_finish(ufcs_res, true, ufcs_precv, ufcs_args, ufcs_depth, ctx, expr.span)
 
                     case MethodResolution.TraitMethod(_, _):
                         self.call_trait_method(receiver, method_name, args, ctx, expr.span)
@@ -509,13 +540,19 @@ impl InterpreterBackendImpl:
                 match resolution:
                     case MethodResolution.StaticMethod(_, method_id):
                         var arg_values: [Value] = []
+                        var sc_pargs: [HirCallArg] = []
+                        var sc_i = 0
                         for arg in args:
                             val v = self.eval_expr(arg.value, ctx)?
                             arg_values.push(v)
+                            if interp_copyout_pin_candidate(arg.value):
+                                sc_pargs = self.copyout_pin_arg_at(sc_pargs, args, sc_i, ctx)
+                            sc_i = sc_i + 1
+                        val sc_args: [HirCallArg] = if sc_pargs.len() > 0: sc_pargs else: args
 
                         val sc_depth = self.copyout_begin(ctx)
                         val sc_res = self.call_function_by_id(method_id, arg_values, ctx, expr.span)
-                        self.copyout_finish(sc_res, false, expr, args, sc_depth, ctx, expr.span)
+                        self.copyout_finish(sc_res, false, expr, sc_args, sc_depth, ctx, expr.span)
 
                     case _:
                         Err(BackendError.runtime_error("invalid static call resolution", Some(expr.span)))

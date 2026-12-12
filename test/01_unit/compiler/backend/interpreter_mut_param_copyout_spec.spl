@@ -105,7 +105,7 @@ describe "HIR interpreter: mut container parameter copy-out":
     it "writes back a mut array param of a trait method":
         expect(mco_run("trait Putter:\n    fn put(mut xs: [i64])\n\nstruct K:\n    n: i64\n\nimpl Putter for K:\n    fn put(mut xs: [i64]):\n        xs[0] = self.n\n\nfn use_it(p: Putter, mut xs: [i64]):\n    p.put(xs)\n\nfn main() -> i64:\n    var a = [1, 2]\n    val k = K(n: 6)\n    use_it(k, a)\n    a[0]\n")).to_equal("int:6")
 
-    it "keeps the call Ok when the place cannot take the store (tuple field)":
+    it "leaves a tuple-field place unwritten and the call Ok, like the seed interpreter":
         expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var t = ([1, 2], 3)\n    set0(t.0)\n    t.0[0]\n")).to_equal("int:1")
 
     it "writes back through a caller-local negative index":
@@ -117,8 +117,14 @@ describe "HIR interpreter: mut container parameter copy-out":
     it "writes back into a val caller binding, like the seed":
         expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    val a = [1, 2]\n    set0(a)\n    a[0]\n")).to_equal("int:9")
 
-    it "never writes back through a module-level index the callee changed":
-        expect(mco_run("var g: i64 = 0\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n    g = 1\n\nfn main() -> i64:\n    var rows = [[1, 2], [3, 4]]\n    set0(rows[g])\n    rows[0][0] * 10 + rows[1][0]\n")).to_equal("int:13")
+    it "writes back through a module-level index at its pre-call value, like the seed":
+        expect(mco_run("var g: i64 = 0\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n    g = 1\n\nfn main() -> i64:\n    var rows = [[1, 2], [3, 4]]\n    set0(rows[g])\n    rows[0][0] * 10 + rows[1][0]\n")).to_equal("int:93")
+
+    it "writes back through a module-level text key at its pre-call value":
+        expect(mco_run("var k: text = \"a\"\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n    k = \"b\"\n\nfn main() -> i64:\n    var rows: {text: [i64]} = {}\n    rows[\"a\"] = [1, 2]\n    rows[\"b\"] = [3, 4]\n    set0(rows[k])\n    rows[\"a\"][0] * 10 + rows[\"b\"][0]\n")).to_equal("int:93")
+
+    it "writes back through a nested module-level index chain at pre-call values":
+        expect(mco_run("var g: i64 = 0\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n    g = 1\n\nfn main() -> i64:\n    var grid = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]\n    set0(grid[g][g])\n    grid[0][0][0] * 1000 + grid[0][1][0] * 100 + grid[1][0][0] * 10 + grid[1][1][0]\n")).to_equal("int:9357")
 
     it "leaves no stale publication behind a failed callee":
         expect(mco_run("fn bad(mut xs: [i64]) -> i64:\n    xs[0] = 9\n    xs[0] / 0\n\nfn ok(xs: [i64]) -> i64:\n    xs[0]\n\nfn main() -> i64:\n    var a = [1, 2]\n    ok(a)\n")).to_equal("int:1")
@@ -127,8 +133,57 @@ describe "HIR interpreter: mut container parameter copy-out":
         expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var a = [1, 2]\n    val f = set0\n    f(a)\n    a[0]\n")).to_equal("int:9")
 
     it "does not apply a mut call inside a closure to the closure's own args":
-        expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var a = [1, 2]\n    var b = [5, 6]\n    val f = \\x: set0(b)\n    f(a)\n    a[0]\n")).to_equal("int:1")
+        expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var a = [1, 2]\n    var b = [5, 6]\n    val f = \\x: set0(b)\n    f(a)\n    a[0] * 10 + b[0]\n")).to_equal("int:15")
 
     it "copies back the parameter, not a shadowing inner local":
         expect(mco_run("fn set0(mut xs: [i64]):\n    if true:\n        var xs = [0]\n        xs[0] = 4\n    xs[1] = 9\n\nfn main() -> i64:\n    var a = [1, 2]\n    set0(a)\n    a[0] * 10 + a[1]\n")).to_equal("int:19")
+
+    # Residual gaps of PR #16276. Expected values are the seed INTERPRETER's
+    # (`write_back_mutable_arguments`, measured through `simple test` with
+    # SIMPLE_DEBUG_WBMA=1 on c51f041049ac5486); the seed's `run` lane does not
+    # reach that function and disagrees on several of these.
+    it "merges the forks of two mut params aliasing one caller array":
+        expect(mco_run("fn two(mut a: [i64], mut b: [i64]):\n    a[0] = 7\n    b[1] = 8\n\nfn main() -> i64:\n    var z = [1, 2]\n    two(z, z)\n    z[0] * 10 + z[1]\n")).to_equal("int:78")
+
+    it "merges two pushes through aliased mut array params":
+        expect(mco_run("fn pb(mut a: [i64], mut b: [i64]):\n    a.push(7)\n    b.push(8)\n\nfn main() -> i64:\n    var z = [1]\n    pb(z, z)\n    z.len() * 100 + z[1] * 10 + z[2]\n")).to_equal("int:378")
+
+    it "lets the later alias win a same-index store":
+        expect(mco_run("fn two(mut a: [i64], mut b: [i64]):\n    a[0] = 7\n    b[0] = 8\n\nfn main() -> i64:\n    var z = [1, 2]\n    two(z, z)\n    z[0] * 10 + z[1]\n")).to_equal("int:82")
+
+    it "merges an index store with a push through aliased mut params":
+        expect(mco_run("fn tw(mut a: [i64], mut b: [i64]):\n    a[0] = 7\n    b.push(8)\n\nfn main() -> i64:\n    var z = [1, 2]\n    tw(z, z)\n    z.len() * 1000 + z[0] * 100 + z[1] * 10 + z[2]\n")).to_equal("int:3728")
+
+    it "keeps last-wins for aliased mut struct params, like the seed":
+        expect(mco_run("struct P:\n    x: i64\n    y: i64\n\nfn twop(mut a: P, mut b: P):\n    a.x = 7\n    b.y = 8\n\nfn main() -> i64:\n    var z = P(x: 1, y: 2)\n    twop(z, z)\n    z.x * 10 + z.y\n")).to_equal("int:18")
+
+    it "keeps last-wins for an aliased field place, like the seed":
+        expect(mco_run("struct H:\n    d: [i64]\n\nfn two(mut a: [i64], mut b: [i64]):\n    a[0] = 7\n    b[1] = 8\n\nfn main() -> i64:\n    var h = H(d: [1, 2])\n    two(h.d, h.d)\n    h.d[0] * 10 + h.d[1]\n")).to_equal("int:18")
+
+    it "keeps last-wins for aliased mut dict params, like the seed":
+        expect(mco_run("fn twod(mut a: {text: i64}, mut b: {text: i64}):\n    a[\"x\"] = 7\n    b[\"y\"] = 8\n\nfn main() -> i64:\n    var z: {text: i64} = {}\n    twod(z, z)\n    z.len()\n")).to_equal("int:1")
+
+    it "does not write a closure's captured copy back to the outer variable":
+        expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var a = [1, 2]\n    val f = \\: set0(a)\n    val c = a\n    f()\n    a[0] * 10 + c[0]\n")).to_equal("int:11")
+
+    it "does not copy out a captured mut param through the enclosing call":
+        expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn run1(mut xs: [i64]):\n    val f = \\: set0(xs)\n    f()\n\nfn main() -> i64:\n    var a = [1, 2]\n    run1(a)\n    a[0]\n")).to_equal("int:1")
+
+    it "does not write back through a lambda's own non-mut params (non-mut policy; seed differs)":
+        expect(mco_run("fn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var a = [1, 2]\n    val f = \\ys: set0(ys)\n    f(a)\n    a[0]\n")).to_equal("int:1")
+
+    it "does not copy out a mut param of a user __add__ called by +":
+        expect(mco_run("struct V:\n    n: i64\n\nimpl V:\n    fn __add__(mut o: [i64]) -> V:\n        o[0] = 9\n        V(n: self.n + 1)\n\nfn main() -> i64:\n    val v = V(n: 1)\n    var a = [1, 2]\n    val w = v + a\n    w.n * 10 + a[0]\n")).to_equal("int:21")
+
+    it "does not copy out a mut param of a user __add__ called by +=":
+        expect(mco_run("struct V:\n    n: i64\n\nimpl V:\n    fn __add__(mut o: [i64]) -> V:\n        o[0] = 9\n        V(n: self.n + 1)\n\nfn main() -> i64:\n    var v = V(n: 1)\n    var a = [1, 2]\n    v += a\n    v.n * 10 + a[0]\n")).to_equal("int:21")
+
+    it "dispatches a struct's user __add__ from +=":
+        expect(mco_run("struct V:\n    n: i64\n\nimpl V:\n    fn __add__(o: V) -> V:\n        V(n: self.n + o.n)\n\nfn main() -> i64:\n    var v = V(n: 1)\n    v += V(n: 2)\n    v.n\n")).to_equal("int:3")
+
+    it "re-pins a module-level index on every execution of the same call site":
+        expect(mco_run("var g: i64 = 0\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var rows = [[1, 2], [3, 4]]\n    var n = 0\n    while n < 2:\n        set0(rows[g])\n        g = g + 1\n        n = n + 1\n    rows[0][0] * 10 + rows[1][0]\n")).to_equal("int:99")
+
+    it "pins a module-level index when a later argument changes it, like the seed":
+        expect(mco_run("var g: i64 = 0\n\nfn bump() -> i64:\n    g = 1\n    0\n\nfn set0(mut xs: [i64], k: i64):\n    xs[0] = 9\n\nfn main() -> i64:\n    var rows = [[1, 2], [3, 4]]\n    set0(rows[g], bump())\n    rows[0][0] * 10 + rows[1][0]\n")).to_equal("int:93")
 
