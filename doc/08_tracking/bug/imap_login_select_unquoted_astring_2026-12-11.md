@@ -40,7 +40,12 @@ literal names, `NIL` delimiter).
 ## Not covered
 - Non-ASCII in a quoted string needs a literal or `UTF8=ACCEPT`; it is quoted
   as-is, which most servers accept but RFC 3501 does not promise.
-- Mailbox names are not converted to or from modified UTF-7 (§5.1.3).
+- Mailbox names are converted TO modified UTF-7 (§5.1.3) by
+  `imap_mailbox_utf7`, which Caret's `_imap_select` applies to the name the
+  model gives (2026-12-12, spec "names a non-ASCII folder in modified UTF-7").
+  `imap_build_select` / `imap_build_list` still send their argument as given,
+  so a name taken from a LIST reply (already encoded) is not encoded twice.
+  Decoding LIST names back to Unicode is not implemented.
 - A value with CR, LF or NUL is refused (no `{n}` literal support), so such a
   password cannot be used at all.
 

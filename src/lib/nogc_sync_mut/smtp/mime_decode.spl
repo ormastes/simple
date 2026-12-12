@@ -120,8 +120,12 @@ fn _mime_utf8_len(bytes: [u8], i: i64, n: i64) -> i64:
 # 0 = ordinary character, 1 = control character, 2 = line break, for the
 # well-formed sequence of `len` bytes at bytes[i]. Line breaks are everything a
 # display may start a new line at: LF, VT, FF, CR, NEL (U+0085), LINE SEPARATOR
-# (U+2028) and PARAGRAPH SEPARATOR (U+2029). Controls are the rest of C0, DEL
-# and the rest of C1 (U+0080..U+009F).
+# (U+2028) and PARAGRAPH SEPARATOR (U+2029). Controls are the rest of C0, DEL,
+# the rest of C1 (U+0080..U+009F) and the bidirectional formatting characters
+# (Unicode UAX #9): ALM U+061C, LRM/RLM U+200E/U+200F, the embeddings and
+# overrides U+202A..U+202E and the isolates U+2066..U+2069. A bidi control
+# reorders what a display shows, so "uid=1 | ‮...gpj.exe" can show text
+# that is not in the order the sender's bytes give it.
 fn _mime_char_class(bytes: [u8], i: i64, len: i64) -> i64:
     val b0 = bytes[i] as i64
     if len == 1:
@@ -136,17 +140,25 @@ fn _mime_char_class(bytes: [u8], i: i64, len: i64) -> i64:
             return 2
         if b1 <= 159:
             return 1
+    if len == 2 and b0 == 216 and (bytes[i + 1] as i64) == 156:
+        return 1
     if len == 3 and b0 == 226 and (bytes[i + 1] as i64) == 128:
         val b2 = bytes[i + 2] as i64
         if b2 == 168 or b2 == 169:
             return 2
+        if b2 == 142 or b2 == 143 or (b2 >= 170 and b2 <= 174):
+            return 1
+    if len == 3 and b0 == 226 and (bytes[i + 1] as i64) == 129:
+        val b2 = bytes[i + 2] as i64
+        if b2 >= 166 and b2 <= 169:
+            return 1
     0
 
 # Header text as one display line: every control character and every line
 # break becomes one space, and every byte that is not well-formed UTF-8 becomes
 # U+FFFD. That covers C0 (CR, LF, NUL, TAB, ESC, ...), DEL, C1 (U+0080..U+009F,
 # which includes NEL U+0085: one iso-8859-1 byte 0x85 away through
-# mime_charset_text), U+2028 and U+2029. A decoded encoded-word may carry any
+# mime_charset_text), U+2028, U+2029 and the bidi controls. A decoded encoded-word may carry any
 # byte ("=?utf-8?Q?=0Auid=3D9?=", "=?iso-8859-1?Q?=85uid=3D9?="), and a reader
 # that prints it verbatim would show a forged extra line; a header value has no
 # legitimate control characters. The result is always well-formed UTF-8, so no
@@ -328,7 +340,8 @@ pub fn mime_header_param(value: text, name: text) -> text:
 
 # RFC 2231 §4 extended parameter value ("utf-8'en'%E2%82%AC%20rates.pdf") as
 # text: charset, optional language, then percent-encoded bytes. "" when the two
-# "'" separators are missing. Continuations ("filename*0*=") are not joined.
+# "'" separators are missing. Continuations ("filename*0*=") are joined by
+# mime_header_param_extended.
 pub fn mime_rfc2231_decode(value: text) -> text:
     val q1 = value.index_of("'")
     if q1 < 0:
@@ -337,7 +350,11 @@ pub fn mime_rfc2231_decode(value: text) -> text:
     val q2_rel = value.substring(q1 + 1, total).index_of("'")
     if q2_rel < 0:
         return ""
-    val src = base_encoding_text_to_bytes(value.substring(q1 + 2 + q2_rel, total))
+    mime_charset_text(_mime_percent_bytes(value.substring(q1 + 2 + q2_rel, total)), value.substring(0, q1))
+
+# "%XX" escapes of an RFC 2231 extended value as bytes; anything else verbatim.
+fn _mime_percent_bytes(value: text) -> [u8]:
+    val src = base_encoding_text_to_bytes(value)
     val n = src.len()
     var out: [u8] = []
     var i = 0
@@ -348,7 +365,47 @@ pub fn mime_rfc2231_decode(value: text) -> text:
             continue
         out.push(src[i])
         i = i + 1
-    mime_charset_text(out, value.substring(0, q1))
+    out
+
+# Most RFC 2231 continuation sections read for one parameter.
+val MIME_MAX_PARAM_SECTIONS = 64
+
+# RFC 2231 value of parameter `name` as text, "" when the header carries
+# neither form: the single extended `name*=charset'lang'%XX..` (§4), or the
+# continuations `name*0`, `name*1`, ... joined in index order (§3), where a
+# section written `name*<k>*=` is percent-encoded and a plain `name*<k>=` is
+# literal (token or quoted-string). Only section 0 names the charset and
+# language (§4.1: `filename*0*=utf-8''%E2%82%AC; filename*1=" rates.pdf"`);
+# the joined bytes are decoded in that charset. Reading stops at the first
+# missing section.
+pub fn mime_header_param_extended(value: text, name: text) -> text:
+    val single = mime_header_param(value, name + "*")
+    if single != "":
+        return mime_rfc2231_decode(single)
+    var data: [u8] = []
+    var charset = ""
+    var k = 0
+    while k < MIME_MAX_PARAM_SECTIONS:
+        val section = name + "*" + k.to_text()
+        var encoded = mime_header_param(value, section + "*")
+        if encoded != "":
+            if k == 0:
+                val q1 = encoded.index_of("'")
+                val total = encoded.byte_len()
+                val q2_rel = if q1 >= 0: encoded.substring(q1 + 1, total).index_of("'") else: -1
+                if q2_rel >= 0:
+                    charset = encoded.substring(0, q1)
+                    encoded = encoded.substring(q1 + 2 + q2_rel, total)
+            for b in _mime_percent_bytes(encoded):
+                data.push(b)
+        else:
+            val plain = mime_header_param(value, section)
+            if plain == "":
+                break
+            for b in base_encoding_text_to_bytes(plain):
+                data.push(b)
+        k = k + 1
+    mime_charset_text(data, charset)
 
 # Content after the first empty line ("" when the entity has no body).
 fn _mime_body_of(entity: text) -> text:
@@ -437,11 +494,14 @@ fn _mime_leaves(entity: text, depth: i64) -> [MimePart]:
         return out
     val charset = mime_header_param(ctype, "charset").to_lower()
     val encoding = imap_header_value(headers, "Content-Transfer-Encoding").trim().to_lower()
-    # RFC 6266 §4.3: the extended `filename*` wins over the plain `filename`.
+    # RFC 6266 §4.3: the extended `filename*` (or its RFC 2231 continuations)
+    # wins over the plain `filename`.
     val disposition = imap_header_value(headers, "Content-Disposition")
-    var filename = mime_rfc2231_decode(mime_header_param(disposition, "filename*"))
+    var filename = mime_header_param_extended(disposition, "filename")
     if filename == "":
         filename = mime_header_param(disposition, "filename")
+    if filename == "":
+        filename = mime_header_param_extended(ctype, "name")
     if filename == "":
         filename = mime_header_param(ctype, "name")
     var decoded = body
@@ -473,4 +533,5 @@ pub fn mime_message_text(msg: MimeMessage, content_type: text) -> text:
 export MimePart, MimeMessage
 export mime_qp_decode_bytes, mime_qp_decode, mime_charset_text, mime_decode_header, mime_header_param
 export mime_charset_supported, mime_header_one_line, mime_text_lines, mime_rfc2231_decode
+export mime_header_param_extended
 export mime_parse_message, mime_message_header, mime_message_text

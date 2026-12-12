@@ -163,9 +163,28 @@ Evidence (authored, not run under the test runner): in the workflow spec
 break ...", "keeps the sender's text apart ...", "reads a quoted header
 parameter ..."; and `test/01_unit/lib/smtp/async_header_owner_delegation_spec.spl`.
 
+## Review follow-up 3 (2026-12-12, remaining P2 items of PR #16034)
+
+- **RFC 2231 continuations.** `mime_header_param_extended` joins
+  `name*0` / `name*0*`, `name*1` / `name*1*`, ... in index order (charset
+  and language from section 0 only, `*`-sections percent-decoded, plain
+  sections literal); `_mime_leaves` uses it for `filename` and the
+  Content-Type `name`.
+- **Bidi controls.** `_mime_char_class` classes ALM U+061C, LRM/RLM
+  U+200E/U+200F, U+202A..U+202E and U+2066..U+2069 as controls, so headers,
+  attachment names, list rows and body lines show a space instead.
+- **Truncation trailer.** `mail_truncate_rendered` cuts at a whole line (never
+  a partial "| " line or UTF-8 character) and closes with one reader-written
+  `--- message cut by the reader at <n> bytes ---` line; the old unprefixed
+  `... [truncated at N bytes]` line sat below the separator in breach of the
+  "every line below starts with | " contract.
+
+Evidence (authored, not run: no full self-hosted CLI deployed): workflow spec
+scenarios "reads an RFC 2231 parameter split into numbered sections", "shows
+no bidi control a sender wrote ...", "cuts a long letter at a whole line ...".
+
 Still open:
-- RFC 2231 continuations (`filename*0*=`) and comments in parameter lists.
-- Bidi controls (U+202A..U+202E, U+2066..U+2069) are not neutralised.
+- Comments in parameter lists.
 - The async copies remain separate files (message assembly, address parsing);
   only their header lines are owned by `nogc_sync_mut`.
 - No caller sends bounces yet; `smtp_command_mail_from_null` has no in-repo user.
