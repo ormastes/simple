@@ -52,6 +52,13 @@ use common.ui.builder.{build_tree, button, panel, text_widget}
 use common.ui.state.{init_state}
 use common.ui.widget.{UIState, UIMode}
 use app.ui.render.html_widgets.{render_to_string}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_hit_test_target_at_time
+}
 
 describe "UI SSR Hydration":
     # @manual scenario evidence
@@ -205,3 +212,176 @@ describe "UI SSR Hydration":
             expect(hydrated).to_contain("<div id=\"simple-ui-initial-state\"")
             assert_equal(list_elements(hydrated).join("\n"), list_elements(ssr).join("\n"))
             assert_equal(hydrated.replace(binding, ""), ssr)
+
+        it "preserves Unicode bytes and ignores quoted attribute-shaped decoys":
+            # @req REQ-SSPEC-SYSTEM
+            step("Hydrate an exact ID after Unicode text, quoted >, and an id-shaped quoted decoy")
+            val prefix = "<section data-note=\"🚀 > id='ssr-action'\" data-target-id=\"ssr-action\"><span>한글</span></section>"
+            val target = "<button id=\"ssr-action\" data-action=\"increment\">Click</button>"
+            val sibling = "<div id=\"sibling\" data-state=\"keep\">Sibling 🚀</div>"
+            val ssr = prefix + target + sibling
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val expected = prefix + "<button id=\"ssr-action\" data-action=\"increment\"" + binding + ">Click</button>" + sibling
+            val hydrated = hydrate(ssr, "ssr-action", "click", "increment")
+            assert_equal(hydrated.bytes(), expected.bytes())
+            assert_equal(used_tags(hydrated).join(","), "section,span,button,div")
+            assert_equal(list_elements(hydrated), ["section", "span", "button id=ssr-action", "div id=sibling"])
+
+        it "matches entity-escaped IDs and whitespace around equals":
+            # @req REQ-SSPEC-SYSTEM
+            step("Hydrate an entity-escaped Unicode ID with spaces around the attribute equals sign")
+            val ssr = "<img id = \"root&amp;&#45;🚀\" alt=\"entity\">"
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val expected = "<img id = \"root&amp;&#45;🚀\" alt=\"entity\"" + binding + ">"
+            assert_equal(hydrate(ssr, "root&-🚀", "click", "increment").bytes(), expected.bytes())
+            assert_equal(hydrate(ssr, "root&amp;&#45;🚀", "click", "increment"), ssr)
+
+        it "hydrates a self-closing target without moving its slash":
+            # @req REQ-SSPEC-SYSTEM
+            step("Inject a binding immediately before a self-closing target's slash")
+            val ssr = "<input id = 'self-target' data-note='>'/><span id='sibling'>keep</span>"
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val expected = "<input id = 'self-target' data-note='>'" + binding + "/><span id='sibling'>keep</span>"
+            assert_equal(hydrate(ssr, "self-target", "click", "increment").bytes(), expected.bytes())
+
+        it "ignores hydration decoys in raw script and comment contents":
+            # @req REQ-SSPEC-SYSTEM
+            step("Skip complete raw-text elements and comments before exact-ID matching")
+            val prefix = "<!-- > <button id='save'>comment decoy</button> --><script>const decoy = \"<button id='save'>script decoy</button>\"; const gt = 1 > 0;</SCRIPT><script/><button id='save'>self-closing script decoy</button></script><noscript><button id='save'>noscript decoy</button></noscript>"
+            val target = "<button id=\"save\">real</button>"
+            val suffix = "<span id=\"sibling\">keep</span>"
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val expected = prefix + "<button id=\"save\"" + binding + ">real</button>" + suffix
+            val hydrated = hydrate(prefix + target + suffix, "save", "click", "increment")
+            assert_equal(hydrated.bytes(), expected.bytes())
+            assert_equal(used_tags(hydrated).join(","), "script,noscript,button,span")
+            assert_equal(list_elements(hydrated), ["script", "script", "noscript", "button id=save", "span id=sibling"])
+
+        it "closes abrupt empty comments before matching markup":
+            # @req REQ-SSPEC-SYSTEM
+            step("Treat the buttons after <!--> and <!---> as markup rather than comment contents")
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val ssr = "<!--><button id=\"abrupt\">first</button><!---><button id=\"abrupt\">second</button>"
+            val expected = "<!--><button id=\"abrupt\"" + binding + ">first</button><!---><button id=\"abrupt\">second</button>"
+            assert_equal(hydrate(ssr, "abrupt", "click", "increment"), expected)
+
+        it "treats a less-than sign that does not open a tag name as text":
+            # @req REQ-SSPEC-SYSTEM
+            step("Bind the real div, not a text run that only looks like an id attribute")
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val decoy = "<p>1 < id=\"app\">x</p><div id=\"app\"></div>"
+            assert_equal(hydrate(decoy, "app", "click", "increment"), "<p>1 < id=\"app\">x</p><div id=\"app\"" + binding + "></div>")
+            step("A stray apostrophe in text or an unquoted value does not swallow the rest of the document")
+            val apostrophe = "<p>a < b's</p><div id=\"app\"></div>"
+            assert_equal(hydrate(apostrophe, "app", "click", "increment"), "<p>a < b's</p><div id=\"app\"" + binding + "></div>")
+            val unquoted = "<img alt=Bob's><div id=\"app\"></div>"
+            assert_equal(hydrate(unquoted, "app", "click", "increment"), "<img alt=Bob's><div id=\"app\"" + binding + "></div>")
+            assert_equal(used_tags(unquoted).join(","), "img,div")
+
+        it "closes a comment at --!> as browsers do":
+            # @req REQ-SSPEC-SYSTEM
+            step("Bind the div that follows a comment ended by --!>")
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val ssr = "<!-- x --!><div id=\"app\"></div>"
+            assert_equal(hydrate(ssr, "app", "click", "increment"), "<!-- x --!><div id=\"app\"" + binding + "></div>")
+
+        it "keeps slash inside an unquoted ID instead of treating it as self-closing":
+            # @req REQ-SSPEC-SYSTEM
+            step("Match the canonical unquoted value save/ and leave an unslashed ID untouched")
+            val ssr = "<input id=save/>"
+            assert_equal(hydrate(ssr, "save", "click", "increment"), ssr)
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            assert_equal(hydrate(ssr, "save/", "click", "increment"), "<input id=save/" + binding + ">")
+
+        it "uses browser legacy and invalid-numeric attribute reference semantics":
+            # @req REQ-SSPEC-SYSTEM
+            step("Decode legacy named references with attribute exceptions and recover invalid numeric references")
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            val legacy = "<button id=\"save&amp next\">real</button>"
+            assert_equal(hydrate(legacy, "save& next", "click", "increment"), "<button id=\"save&amp next\"" + binding + ">real</button>")
+            val exception = "<button id=\"save&amp=next\">real</button>"
+            assert_equal(hydrate(exception, "save&=next", "click", "increment"), exception)
+            assert_equal(hydrate(exception, "save&amp=next", "click", "increment"), "<button id=\"save&amp=next\"" + binding + ">real</button>")
+            val numeric = "<button id=\"bad&#0;&#xD800;&#x110000;&#128;\">real</button>"
+            assert_equal(hydrate(numeric, "bad���€", "click", "increment"), "<button id=\"bad&#0;&#xD800;&#x110000;&#128;\"" + binding + ">real</button>")
+            val apos = "<button id=\"save&apos\">real</button>"
+            assert_equal(hydrate(apos, "save'", "click", "increment"), apos)
+            assert_equal(hydrate(apos, "save&apos", "click", "increment"), "<button id=\"save&apos\"" + binding + ">real</button>")
+            val apos_semicolon = "<button id=\"save&apos;\">real</button>"
+            assert_equal(hydrate(apos_semicolon, "save'", "click", "increment"), "<button id=\"save&apos;\"" + binding + ">real</button>")
+
+        it "accepts form-feed whitespace and ASCII case-insensitive attribute names":
+            # @req REQ-SSPEC-SYSTEM
+            step("Hydrate an ID attribute separated and spelled with canonical HTML variations")
+            val ssr = "<button\u000CID\u000C=\u000C\"save\">real</button>"
+            val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
+            assert_equal(hydrate(ssr, "save", "click", "increment"), "<button\u000CID\u000C=\u000C\"save\"" + binding + ">real</button>")
+            step("Form feed inside a name splits it, so I<FF>D is two attributes and no id")
+            val split = "<button I\u000CD=\"save\">real</button>"
+            assert_equal(hydrate(split, "save", "click", "increment"), split)
+
+        it "escapes and dispatches adversarial event actions through the client DOM":
+            # @req REQ-SSPEC-SYSTEM
+            step("Parse hydrated markup, attach its real DOM listener, and dispatch the declared event")
+            val event_name = "click\" onfocus=\"bad & <"
+            val action = "increment\" onclick=\"alert('x') & <tag>"
+            val ssr = "<div id=\"sibling\" data-state=\"keep\">Sibling 🚀</div><button id=\"ssr-action\">Click</button>"
+            val hydrated = hydrate(ssr, "ssr-action", event_name, action)
+            expect(hydrated).to_contain("data-hydrated-event=\"click&quot; onfocus=&quot;bad &amp; &lt;\"")
+            expect(hydrated).to_contain("data-hydrated-action=\"increment&quot; onclick=&quot;alert(&#39;x&#39;) &amp; &lt;tag&gt;\"")
+            assert_equal(hydrated.contains(" onfocus=\"bad"), false)
+            assert_equal(hydrated.contains(" onclick=\"alert"), false)
+
+            var session = BrowserSession.new_without_runtime()
+            assert_equal(session.open_html("about:hydration", hydrated).is_ok(), true)
+            val target_before = be_dom_find_by_id(session.current_dom, "ssr-action").unwrap()
+            val sibling_before = be_dom_find_by_id(session.current_dom, "sibling").unwrap()
+            assert_equal(target_before.event_listener_types, [event_name])
+            assert_equal(target_before.event_listener_actions, [action])
+            assert_equal(sibling_before.event_listener_actions, [])
+
+            val dispatch = session.dispatch_dom_event("ssr-action", event_name, true, true)
+            assert_equal(dispatch.actions, [action])
+            assert_equal(dispatch.actions.len(), 1)
+            val target_after = be_dom_find_by_id(session.current_dom, "ssr-action").unwrap()
+            val sibling_after = be_dom_find_by_id(session.current_dom, "sibling").unwrap()
+            assert_equal(target_after.node_id, target_before.node_id)
+            assert_equal(sibling_after.node_id, sibling_before.node_id)
+            assert_equal(sibling_after.get_attr("data-state"), "keep")
+            assert_equal(sibling_after.event_listener_actions, [])
+
+        it "renderer hit-testing dispatches one pointer click after repeated snapshot publication":
+            # @req REQ-SSPEC-SYSTEM
+            step("Publish the same DOM twice, hit-test the rendered button, and dispatch primary pointer down/up")
+            val ssr = "<html><body style=\"margin:0\"><div id=\"sibling\" data-state=\"keep\"><span>Sibling 🚀</span></div><button id=\"ssr-action\" style=\"position:absolute;left:0;top:0;width:100px;height:40px\">Click</button></body></html>"
+            val hydrated = hydrate(ssr, "ssr-action", "click", "set-attr:data-clicked=yes")
+            var session = BrowserSession.new_without_runtime()
+            assert_equal(session.open_html("about:one-click", hydrated).is_ok(), true)
+            val target_before = be_dom_find_by_id(session.current_dom, "ssr-action").unwrap()
+            val sibling_before = be_dom_find_by_id(session.current_dom, "sibling").unwrap()
+            assert_equal(session.publish_dom_snapshot(session.current_dom, true, None).is_ok(), true)
+            assert_equal(session.publish_dom_snapshot(session.current_dom, true, None).is_ok(), true)
+            val target_republished = be_dom_find_by_id(session.current_dom, "ssr-action").unwrap()
+            assert_equal(target_republished.node_id, target_before.node_id)
+            assert_equal(target_republished.event_listener_actions, ["set-attr:data-clicked=yes"])
+
+            val hit_key = simple_web_layout_hit_test_target_at_time(
+                session.render_html_document(), 200, 100, 5, 5, 0
+            )
+            # Layout target keys are body-relative element paths: the button is body's second element child.
+            assert_equal(hit_key, "path:1")
+            val route = session.route_for_layout_target_key(
+                hit_key, session.document_generation()
+            ).unwrap()
+            val before_callbacks = session.dom_callback_count
+            assert_equal(session.dispatch_dom_primary_pointer_down_at(route, 5, 5, 5, 5).is_ok(), true)
+            assert_equal(session.dispatch_dom_primary_pointer_up_at(route, 5, 5, 5, 5, false, true).is_ok(), true)
+            assert_equal(session.dom_callback_count - before_callbacks, 1)
+            val target_after = be_dom_find_by_id(session.current_dom, "ssr-action").unwrap()
+            val sibling_after = be_dom_find_by_id(session.current_dom, "sibling").unwrap()
+            assert_equal(target_after.get_attr("data-clicked"), "yes")
+            assert_equal(target_after.node_id, target_before.node_id)
+            assert_equal(sibling_after.node_id, sibling_before.node_id)
+            assert_equal(sibling_after.get_attr("data-state"), "keep")
+            assert_equal(sibling_after.children.len(), sibling_before.children.len())
+            assert_equal(sibling_after.event_listener_actions, [])
