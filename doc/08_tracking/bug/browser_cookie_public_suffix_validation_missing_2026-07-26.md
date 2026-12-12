@@ -49,3 +49,8 @@ PSL version/update provenance.
 Focused specs cover each row, but have not been executed because the tracked
 target compiler failure exhausted its three allowed repair cycles.
 
+
+## Triage 2026-12-12 (macOS aarch64 host)
+
+- **attempted**: `bin/simple test` (deployed `aarch64-apple-darwin-macho` full CLI) on `test/01_unit/lib/common/web/public_suffix_spec.spl`: killed at the 400 s bound (exit 124), no example verdict.
+- **status unchanged**: `common.web.public_suffix` present; executable evidence still blocked (spec does not complete in bounded time on this host).
