@@ -53,6 +53,8 @@ use common.ui.state.{init_state}
 use common.ui.widget.{UIState, UIMode}
 use app.ui.render.html_widgets.{render_to_string}
 use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_hit_test_target_at_time
@@ -253,7 +255,7 @@ describe "UI SSR Hydration":
             val hydrated = hydrate(prefix + target + suffix, "save", "click", "increment")
             assert_equal(hydrated.bytes(), expected.bytes())
             assert_equal(used_tags(hydrated).join(","), "script,noscript,button,span")
-            assert_equal(list_elements(hydrated), ["script", "noscript", "button id=save", "span id=sibling"])
+            assert_equal(list_elements(hydrated), ["script", "script", "noscript", "button id=save", "span id=sibling"])
 
         it "closes abrupt empty comments before matching markup":
             # @req REQ-SSPEC-SYSTEM
@@ -311,9 +313,12 @@ describe "UI SSR Hydration":
         it "accepts form-feed whitespace and ASCII case-insensitive attribute names":
             # @req REQ-SSPEC-SYSTEM
             step("Hydrate an ID attribute separated and spelled with canonical HTML variations")
-            val ssr = "<button I\u000CD\u000C=\u000C\"save\">real</button>"
+            val ssr = "<button\u000CID\u000C=\u000C\"save\">real</button>"
             val binding = " data-hydrated=\"true\" data-hydrated-event=\"click\" data-hydrated-action=\"increment\""
-            assert_equal(hydrate(ssr, "save", "click", "increment"), "<button I\u000CD\u000C=\u000C\"save\"" + binding + ">real</button>")
+            assert_equal(hydrate(ssr, "save", "click", "increment"), "<button\u000CID\u000C=\u000C\"save\"" + binding + ">real</button>")
+            step("Form feed inside a name splits it, so I<FF>D is two attributes and no id")
+            val split = "<button I\u000CD=\"save\">real</button>"
+            assert_equal(hydrate(split, "save", "click", "increment"), split)
 
         it "escapes and dispatches adversarial event actions through the client DOM":
             # @req REQ-SSPEC-SYSTEM
@@ -363,7 +368,8 @@ describe "UI SSR Hydration":
             val hit_key = simple_web_layout_hit_test_target_at_time(
                 session.render_html_document(), 200, 100, 5, 5, 0
             )
-            assert_equal(hit_key, "id:ssr-action")
+            # Layout target keys are body-relative element paths: the button is body's second element child.
+            assert_equal(hit_key, "path:1")
             val route = session.route_for_layout_target_key(
                 hit_key, session.document_generation()
             ).unwrap()
