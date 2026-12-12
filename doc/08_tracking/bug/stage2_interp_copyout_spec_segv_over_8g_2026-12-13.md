@@ -1,7 +1,7 @@
 # Stage 2 binary segfaults compiling interpreter_mut_param_copyout_spec and exceeds 8 GiB
 
 **Filed:** 2026-12-13 (todo 1214 Stage 2 verification attempt)
-**Status:** open. The SIGSEGV is fixed in `d96a160e0ff`. The array-copy leak and the 709-module closure are fixed in `54a68ac094b`: xray now passes 8/8 on Stage 2, but peaks at about 9.0 GiB (9,341,228-9,514,028 KiB max RSS), so the 6 GB gate is still unmet because of per-operation interpreter garbage (see "RSS root cause and fix" below).
+**Status:** closed (2026-12-13). The SIGSEGV is fixed in `d96a160e0ff`. The array-copy leak and the 709-module closure are fixed in `54a68ac094b`. The per-call `EvalContext` entry copy is fixed in `ab8573c6001`: on Stage 2 `76a9ee98c22e620a` xray passes 8/8 with a peak of 5,641,764-5,641,844 KiB (5.38 GiB), under the 6 GB rule (see "Per-call EvalContext copy" below).
 **Area:** self-hosted compiler (Stage 2), HIR/enum-contract passes
 
 A Stage 2 binary was built from release `a9cc701fc80` with
@@ -348,3 +348,77 @@ does not cover. Fable measured 20,000 stores through a `mut` parameter at
 1.83 GB, against 0.65 GB for the same stores into a local. In xray that does
 not raise the peak (see the table above), so the patch is committed and
 todo 1214 is closed.
+
+## Per-call EvalContext copy (2026-12-13, lane sub4-s2-leak)
+
+**Attribution** (Stage 2 `83e5326c`, `LD_PRELOAD` malloc call sites, an empty
+`for` loop of 65,536 iterations minus a 1-iteration run): 151 allocations and
+8,720 B per iteration. Classified by where the direct `rt_alloc` site sits in
+the disassembly, 99 allocations (6,896 B) come from function *prologues* and
+52 from bodies (15 of those are `Result`/`Option` enum boxes).
+
+**Why.** Every interpreter method takes `ctx: EvalContext` by value, and
+`EvalContext` was a `struct`. MIR lowering gives a plain by-value struct
+parameter a private entry copy (Bug #167, `copy_struct_value_recursive` in
+`function_lowering.spl`), and that copy recurses into nested value structs.
+The `exec_stmt` prologue allocates a 224 B `EvalContext` (28 words), a 248 B
+`HirModule` shell, the `Environment` shell, and 8-16 B `ObjectStore` /
+`RefStore` / field boxes. The site-J free-on-exit plan
+(`rsf_param_copy_exit_plan_v1`) does not apply, because `ctx` is lent to
+callees and `ctx.env` takes `me` calls. Nothing frees these copies on the
+no-free runtime, so every interpreted statement and expression leaked about
+640 B of malloc chunks per call.
+
+**Fix (`ab8573c6001`, `env.spl`).** `EvalContext` is now a `class`, so a
+`ctx` parameter is a plain reference with no entry copy. The change is safe
+for three reasons:
+- Nothing writes a field of an `EvalContext` after construction. A grep for
+  `ctx.<field> =` across the backend finds none.
+- The interpreter already treats the environment as one shared store. Scope,
+  object and ref arrays were shared by handle across the copies.
+- `Environment` itself stays a `struct`. Its `me` methods run on the single
+  shared shell instead of a per-call copy, so `push_scope`'s
+  `self.scopes = ...` is now seen by every caller. It already was in effect,
+  because `push` grows the shared array in place.
+
+Results, every run under `MemoryMax=10G`, one at a time, `%M` from
+`/usr/bin/time`:
+
+| run | Stage 2 `83e5326c` (`54a68ac`) | Stage 2 `76a9ee98` (`ab8573c`) |
+|---|---|---|
+| xray spec | 8/8, 147-153 s, 9,419,736-9,437,040 KiB | **8/8, 131.8 / 140.3 s, 5,641,764 / 5,641,844 KiB (5.38 GiB)** |
+| `coff_macho_alias_subsection_prevention_spec` | 2/2, 29.7 s | 2/2, 35.3 s, 834,428 KiB |
+| `item4_linker_macho_dylib_spec` | 11/11, 39.1 s | 11/11, 42.8 s, 1,143,616 KiB |
+| `interpreter_array_index_store_alias_direct_spec` | 8/8 | 9/9, 983,360 KiB |
+| `interpreter_mut_param_copyout_direct_spec` | n/a | 2/2, 834,764 KiB |
+| empty loop, 65,536 iterations (A/B, same session) | 8.83 s, 1,223,136 KiB | 8.16 s, 724,100 KiB |
+| `pagecopy` (16 x 4096 element copies, A/B) | 12.02 s, 2,128,524 KiB | 9.72 s, 1,129,240 KiB |
+
+The first run of the new binary on the empty loop took 37.6 s at the same RSS,
+because the cache was cold. Repeat runs took 8.2 s. The Stage 2 build
+(`bootstrap-from-scratch.sh --full-bootstrap --stop-after-stage2
+--defer-stage2-compiler-tests --jobs=1`, `VERDICT — DEFERRED ... exit=0`) took
+3,542 s and peaked at 3,950,380 KiB.
+
+Seed (`bin/local/simple` `54d7f96f`): the xray, alias and item4 specs and the
+two direct specs pass. Of the 44 `interpreter_*_spec` files, 35 pass. The 9
+that fail (`hotpath_perf`, `binary_file_abi`, `process_governor_abi`,
+`sweep_multipliers`, `tier2_abi_and_object_dispatch`,
+`process_piped_split_abi`, `walker_slice2`, `dict_typed_keys`,
+`tier1_behavior`) show the same failing examples on the unchanged base.
+
+Not covered by this fix:
+- `interpreter_backend_index_store_owned_spec` on Stage 2 still aborts on the
+  `me` struct-receiver refusal (`backend_interp_me_struct_receiver_no_copy_back_2026-12-13`),
+  and its HIR lowering of about 800 modules still peaks above 10 GB. That is
+  the roughly 7 MB-per-module HIR-lowering term described above, which belongs
+  to that front-to-back-closure class, not to this bug.
+- The remaining per-iteration garbage: `HirExpr`/`HirStmt`/`Span` parameter
+  entry copies, the 8 B `InterpreterBackendImpl` `self` copy, and `Result` enum
+  boxes.
+
+Logs and binary: `~/.claude/handover/sub4-20261213/stage2_ab8573c`,
+`leak_s2_summary.txt`, `leak_s2_xray_run{1,2}.log`,
+`s2build_leak_062729.log`.
+
+close_evidence reproducer=test/01_unit/compiler/backend/macho_internal_linker_darwin_flags_xray_spec.spl prevention=test/01_unit/compiler/backend/interpreter_array_index_store_alias_direct_spec.spl stage2=76a9ee98c22e620a peak_kib=5641844 limit=6GB
