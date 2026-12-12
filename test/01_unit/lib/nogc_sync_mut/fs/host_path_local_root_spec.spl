@@ -20,9 +20,16 @@ use std.common.fs.host_path.{host_path_local_root_valid_for, host_path_local_roo
     host_path_local_root_valid, host_is_windows_host}
 use std.nogc_sync_mut.io.local_authority_policy_v1.local_authority_policy_load_v1
 use std.nogc_sync_mut.io.file_ops.secure_temp_dir
+use std.nogc_sync_mut.orchestration.controller_dispatch_config_v1.{ControllerDispatchConfigV1,
+    controller_dispatch_config_encode_v1, controller_dispatch_config_decode_v1}
 
 val BS = "\\"
 val PIN = "a".repeat(64)
+
+fn dispatch_config_with_root(root: text) -> ControllerDispatchConfigV1:
+    ControllerDispatchConfigV1(controller_id: "controller", controller_epoch: 1, target: "local-inprocess",
+        host_root: root, host_authority_id: "host-authority", provider_identity_digest: "e".repeat(64),
+        authority_policy_digest: "f".repeat(64))
 
 fn win_ok(path: text) -> bool:
     host_path_local_root_valid_for(path, "windows")
@@ -144,6 +151,21 @@ describe "host_path_local_root_prefixes_for":
         assert_equal(host_path_local_root_prefixes_for("C:x/y", "windows").len(), 0)
         assert_equal(host_path_local_root_prefixes_for("/a/../b", "linux").len(), 0)
         assert_equal(host_path_local_root_prefixes_for("C:/a", "linux").len(), 0)
+
+describe "controller dispatch config host root boundary on this host":
+    it "refuses relative, UNC, device and traversal host roots at encode and decode":
+        step("Refuses relative, UNC, device and traversal host roots at encode and decode")
+        val good_root = secure_temp_dir("/tmp", "dispatch-root-grammar").unwrap()
+        val wire = controller_dispatch_config_encode_v1(dispatch_config_with_root(good_root)).unwrap()
+        assert_equal(controller_dispatch_config_decode_v1(wire).unwrap().host_root, good_root)
+        for bad in ["relative/x", "C:x", "//server/share", BS + BS + "server" + BS + "share",
+                BS + BS + "?" + BS + "C:" + BS + "x", "C:/a/../b", "/a/../b", "C:/", "/"]:
+            assert_equal(controller_dispatch_config_encode_v1(dispatch_config_with_root(bad)).unwrap_err(),
+                "dispatch-host-root-invalid")
+            # A wire document carrying the bad root is refused, never decoded.
+            val forged = wire.replace("\"" + good_root + "\"", "\"" + bad + "\"")
+            assert_equal(forged == wire, false)
+            assert_true(controller_dispatch_config_decode_v1(forged).is_err())
 
 describe "local authority policy loader root boundary on this host":
     it "admits a real secure_temp_dir root past the grammar check":
