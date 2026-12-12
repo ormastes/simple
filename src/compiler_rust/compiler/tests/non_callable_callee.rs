@@ -917,7 +917,7 @@ fn compound_assignment_wraps_at_the_unsigned_field_width() {
             concat!(
                 "class Counter:\n    value: u8\n",
                 "fn main() -> i64:\n",
-                "    val point = Counter(value: 4)\n",
+                "    var point = Counter(value: 4)\n",
                 "    point.value *= 300\n",
                 "    point.value %= 100\n",
                 "    point.value as i64\n",
