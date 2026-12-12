@@ -454,3 +454,14 @@ The probe establishes linkability when a consumer needs the functions.
 Stage 2 CI records an incomplete symbol receipt when the ordinary CLI
 omits any of them. Qualification for retention of the surface in that CLI
 remains open.
+
+### Release qualification follow-up (TODO #1220)
+
+TODO #1155 is closed by PR #16234. PR #16263 corrected the static census,
+and PR #16387 records the ordinary CLI result as incomplete while retaining
+the CLI and receipt. TODO #1220 tracks whether the ordinary release CLI
+needs to expose the 11 Win32 functions. If the release requires them, the
+exit criterion is a source-matched Windows GNU Stage 2 CLI and native-all
+archive with a digest-bound receipt showing 11/11 in both. The explicitly
+rooted probe verifies linkability for a consumer and cannot qualify the
+ordinary CLI for that requirement.
