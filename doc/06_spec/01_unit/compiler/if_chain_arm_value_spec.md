@@ -1,6 +1,6 @@
 # if_chain_arm_value_spec
 
-> Purpose: Prove that same-indent leading operator does not continue the previous statement.
+> Purpose: Prove that a spaced leading operator continues the expression at the same indentation.
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
@@ -11,7 +11,7 @@
 
 # if_chain_arm_value_spec
 
-Purpose: Prove that same-indent leading operator does not continue the previous statement.
+Purpose: Prove that a spaced leading operator continues the expression at the same indentation.
 
 ## At a Glance
 
@@ -24,18 +24,22 @@ Purpose: Prove that same-indent leading operator does not continue the previous 
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
-Purpose: Prove that same-indent leading operator does not continue the previous statement.
+Purpose: Prove that a spaced leading operator continues the expression at the same indentation.
 Audience: COMP maintainers who read this spec to confirm the behavior still holds.
+
+The native fixture at `test/fixtures/leading_unary_line/main.spl` checks that
+attached unary signs produce a diagnostic at the operator. The runnable
+examples here use spaced signs and explicit returns.
 
 ## Scenarios
 
-### same-indent leading operator does not continue the previous statement
+### a spaced leading operator continues the expression at the same indentation
 
-#### does not fuse `15` and `-1` into `15 - 1`
+#### continues `15` and same-indent `- 1` into `15 - 1`
 
-- does not fuse `15` and `-1` into `15 - 1`
-- Verify: does not fuse `15` and `-1` into `15 - 1`
-   - Expected: pure_form() equals `-1`
+- continues `15` and same-indent `- 1` into `15 - 1`
+- Verify: continues `15` and same-indent `- 1` into `15 - 1`
+   - Expected: pure_form() equals `14`
 
 
 <details>
@@ -46,10 +50,10 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-COMPILER
-step("does not fuse `15` and `-1` into `15 - 1`")
-step("Verify: does not fuse `15` and `-1` into `15 - 1`")
+step("continues `15` and same-indent `- 1` into `15 - 1`")
+step("Verify: continues `15` and same-indent `- 1` into `15 - 1`")
 # @req: REQ-COMP-SAME-INDENT-LEADING-OPERATOR-DOES-NOT-CO-001
-expect(pure_form()).to_equal(-1)
+expect(pure_form()).to_equal(14)
 ```
 
 </details>
@@ -394,7 +398,7 @@ doc/06_spec/01_unit/compiler/if_chain_arm_value_spec.md:1:1: warning SSDOC-MNT-0
 test/01_unit/compiler/if_chain_arm_value_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 22 unexplained numeric expected value(s)
   why: Reviewers need to know why a magic expected value is authoritative.
   improve: Name the authoritative expected value or add a '# oracle:' explanation.
-test/01_unit/compiler/if_chain_arm_value_spec.spl:157:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'does not fuse `15` and `-1` into `15 - 1`' has no retained capture or evidence
+test/01_unit/compiler/if_chain_arm_value_spec.spl:157:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'continues `15` and same-indent `- 1` into `15 - 1`' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 test/01_unit/compiler/if_chain_arm_value_spec.spl:164:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'decodes the last hex nibble as 15, not 14' has no retained capture or evidence
