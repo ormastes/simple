@@ -18,3 +18,9 @@ guard hardcoded to I64 is wrong for narrower operands.
 ## Evidence
 
 Source inspection only; no executable reproducer yet.
+
+## Rejected fix
+
+Commit `2a40c4ca047` on branch `work/goal-hunt3` ("fix(backend): guard signed
+divide in the Cranelift codegen state") was rejected: it hardcodes I64 for the
+guard, which is wrong for narrower operands. Do not reuse it as is.
