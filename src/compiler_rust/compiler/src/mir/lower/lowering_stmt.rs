@@ -3015,11 +3015,16 @@ impl<'a> MirLowerer<'a> {
                 // native struct keys hash and compare by address, so copying a
                 // read-only key makes `d[k]` miss (Stage 2 SIGSEGV; see
                 // doc/08_tracking/bug/stage2_for_keys_struct_key_copy_misses_dict_2026-12-12.md).
-                // The per-iteration `AggregateCopy` is shallow
-                // and the copy's fields are released at iteration end, so
-                // copying a read-only or merely escaping binding left the
-                // source element's array fields dangling: the Stage 2 compiler
-                // segfaulted in `mir_unproven_call_origin_sites_v1`
+                // The copy is a BORROWED-FIELDS copy, like a site-G
+                // `val w = v`: it owns its outer block and the nested value
+                // blocks `deep_fields` copied, and shares every array/text
+                // word with the source element. It is never released here, so
+                // nothing frees a shared field through it (pinned by
+                // tests/for_in_struct_copy_release_jit.rs). Escape-only
+                // bindings stay uncopied for IDENTITY, not lifetime: a struct
+                // dict key hashes by address, so a copied `k` that reaches
+                // `d[k]` (directly, or returned to a caller) misses. Both
+                // Stage 2 SEGVs were that miss
                 // (doc/08_tracking/bug/seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12.md).
                 let elide_for_struct_copy = !self.copies_as_value_struct(element_ty)
                     || !pattern_local.is_some_and(|p| {
