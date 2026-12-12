@@ -149,6 +149,10 @@ impl Lowerer {
                     self.reject_uninferred(h, "a numeric array with an uninferred element", ctx)?;
                 }
             }
+            // Converting an `any` element into a floating slot changes its
+            // representation, not its evidence: the literal stays unproven
+            // for fn-slot judgments (E1003), as it was before the conversion.
+            let open_before_conversion = hir_exprs.iter().any(|h| self.fn_position_is_open(h.ty));
             if matches!(elem_ty, TypeId::F32 | TypeId::F64)
                 && (declared.is_some() || hir_exprs.iter().all(|h| is_integer_type(h.ty) || matches!(h.ty, TypeId::F32 | TypeId::F64)))
             {
@@ -160,7 +164,7 @@ impl Lowerer {
                 size: Some(exprs.len()),
             });
 
-            if hir_exprs.iter().any(|item| {
+            if open_before_conversion || hir_exprs.iter().any(|item| {
                 self.fn_position_is_open(item.ty)
                     || item.ty == TypeId::NIL
                     || item.ty == TypeId::VOID
@@ -200,6 +204,9 @@ impl Lowerer {
             let inferred_ty = self.infer_type(value, ctx)?;
             self.expected_target_type = elem_target;
             let hir_value = self.lower_expr(value, ctx)?;
+            // As in `lower_array`: a floating conversion of an `any` value
+            // does not prove it, so the repeat stays unproven.
+            let open_before_conversion = self.fn_position_is_open(hir_value.ty);
             let hir_value = match elem_target {
                 Some(t @ (TypeId::F32 | TypeId::F64)) => self.float_array_input(hir_value, t, ctx)?,
                 _ => hir_value,
@@ -219,7 +226,9 @@ impl Lowerer {
             };
 
             let arr_ty = self.module.types.register(HirType::Array { element: elem_ty, size });
-            if size != Some(0) && (self.value_has_unproven_array(&hir_value, ctx) || self.fn_position_is_open(elem_ty)) {
+            if size != Some(0)
+                && (open_before_conversion || self.value_has_unproven_array(&hir_value, ctx) || self.fn_position_is_open(elem_ty))
+            {
                 self.unproven_array_literals.insert(arr_ty);
             }
 
