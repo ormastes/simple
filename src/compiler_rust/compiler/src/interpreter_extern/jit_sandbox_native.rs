@@ -46,9 +46,9 @@ type ImplMethods = HashMap<String, Vec<Arc<FunctionDef>>>;
 pub const STATUS_CALL_ERROR: i64 = 9;
 
 /// Host functions one module may import.
-const MAX_HOST_FUNCTIONS: usize = 64;
+const MAX_HOST_FUNCTIONS: usize = 128;
 /// Arguments of one host function or one invoked function.
-const MAX_ARGS: usize = 6;
+const MAX_ARGS: usize = 8;
 /// Step budget of an instance until the host sets one.
 const DEFAULT_STEPS: i64 = 20_000_000;
 /// Heap growth one task may cause until the host sets a budget.
@@ -398,8 +398,18 @@ fn host_dispatch(slot: usize, raw: [i64; MAX_ARGS]) -> Result<i64, i64> {
     }
 }
 
-extern "C" fn host_thunk<const SLOT: usize>(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
-    match host_dispatch(SLOT, [a0, a1, a2, a3, a4, a5]) {
+#[allow(clippy::too_many_arguments)]
+extern "C" fn host_thunk<const SLOT: usize>(
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64,
+    a6: i64,
+    a7: i64,
+) -> i64 {
+    match host_dispatch(SLOT, [a0, a1, a2, a3, a4, a5, a6, a7]) {
         Ok(raw) => raw,
         Err(code) => sandbox_raise(code),
     }
@@ -415,6 +425,8 @@ fn host_thunk_address(slot: usize) -> *const u8 {
     let table: [*const u8; MAX_HOST_FUNCTIONS] = host_thunk_table!(
         0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
         32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
+        64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95
+        96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127
     );
     table[slot]
 }
