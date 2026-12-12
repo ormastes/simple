@@ -745,6 +745,18 @@ impl<'a> MirLowerer<'a> {
                         self.struct_release_ready.insert(local_idx);
                     }
 
+                    // The proof applies only to the box this constructor
+                    // emitted. Observe its allocation owner after the store.
+                    if vreg == raw_vreg
+                        && self.struct_return_releases.scalar_option_locals.contains(&local_idx)
+                        && self.with_func(|func, current_block| {
+                            func.block_mut(current_block).is_some_and(|block| {
+                                matches!(block.instructions.last(), Some(MirInst::OptionSome { dest, .. }) if *dest == vreg)
+                            })
+                        })?
+                    {
+                        self.struct_release_ready.insert(local_idx);
+                    }
                     // Never two release mechanisms for one slot: a local the
                     // returned-struct pass frees is not also block-released.
                     if self.block_array_release
@@ -4660,6 +4672,15 @@ impl<'a> MirLowerer<'a> {
             block.instructions.push(MirInst::Load { dest: value, addr, ty });
             value
         })?;
+        if self.struct_return_releases.scalar_option_locals.contains(&local_index) {
+            return self.with_func(|func, current_block| {
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("rt_option_release_local"),
+                    args: vec![value],
+                });
+            });
+        }
         if let Some(owned) = self.struct_return_releases.array_locals.get(&local_index).copied() {
             let inner = self.struct_return_releases.array_inner.get(&local_index).cloned();
             return self.emit_fresh_array_release(value, owned, inner.as_ref());

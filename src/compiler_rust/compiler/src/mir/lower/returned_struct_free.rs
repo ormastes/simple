@@ -76,6 +76,8 @@ pub(crate) struct StructReturnReleases {
     /// The `release_locals` that hold a `Result`/`Option` from a
     /// `compute_fresh_wrapped_returns` callee (released as a wrapper).
     pub wrapped_locals: HashSet<usize>,
+    /// Direct Some constructors whose scalar payload is separate from the box.
+    pub scalar_option_locals: HashSet<usize>,
     /// `release_locals` whose callee has `fresh_inner_fields` and whose every
     /// mention is a field chain ending in a primitive scalar: the listed inner
     /// blocks are freed with the outer one (see `compute_fresh_inner_fields`).
@@ -1422,6 +1424,7 @@ pub(crate) fn compute_struct_return_releases(
     array_elem: ArrayElemInfo<'_>,
     wrapped_arrays: &HashMap<String, TypeId>,
     push_chains: bool,
+    scalar_options: bool,
 ) -> StructReturnReleases {
     let mut plan = StructReturnReleases::default();
     let nparams = func.params.len();
@@ -1598,6 +1601,22 @@ pub(crate) fn compute_struct_return_releases(
                     let Some(local) = func.locals.get(l - nparams) else {
                         continue;
                     };
+                    if scalar_options
+                        && !super::array_move::is_module_init_function(&func.name)
+                        && wrapper_ctor(v).is_some_and(|(name, args)| {
+                            matches!(args, [arg] if name == "Some" && scalar_payload(arg.ty))
+                        })
+                        && scalar_option_local_is_private(&func.body, &list[i + 1..], l)
+                    {
+                        plan.scalar_option_locals.insert(l);
+                        let mut exits = Vec::new();
+                        collect_returns(&list[i + 1..], &mut exits);
+                        collect_loop_exits(&list[i + 1..], &mut exits);
+                        for exit in exits {
+                            plan.exit_releases.entry(exit).or_default().push(l);
+                        }
+                        continue;
+                    }
                     // A fresh array of structs: a non-empty array literal, or a
                     // direct call to a `fresh_arrays` function. The flag says
                     // whether the elements are the array's alone.
@@ -1898,6 +1917,22 @@ pub(crate) fn compute_leaf_borrow_params(
 /// Builtins that only test which variant `args[0]` holds
 /// (`is_ok`/`is_err`/`is_some`/`is_none`).
 pub(crate) const VARIANT_TESTS: &[&str] = &["rt_enum_check_variant", "rt_is_some", "rt_is_none"];
+
+/// Count every slot mention, including writes, captures, and bindings.
+/// Only the declaring Let and direct variant/unwrap reads after it are allowed.
+fn scalar_option_local_is_private(body: &[HirStmt], after_binding: &[HirStmt], local: usize) -> bool {
+    let mut reads = 0;
+    visit_exprs(after_binding, &mut |expr| {
+        if let HirExprKind::BuiltinCall { name, args } = &expr.kind {
+            let reads_option = VARIANT_TESTS.contains(&name.as_str())
+                || (name == "rt_unwrap_or_trap" && args.len() == 1);
+            if reads_option && matches!(args.first().map(|arg| &arg.kind), Some(HirExprKind::Local(i)) if *i == local) {
+                reads += 1;
+            }
+        }
+    });
+    body.iter().map(|stmt| count_mentions_stmt(stmt, local)).sum::<usize>() == reads + 1
+}
 
 /// True when the module defines a BODY for one of [`VARIANT_TESTS`].
 ///

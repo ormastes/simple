@@ -3009,6 +3009,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_close_fd",
     "rt_entropy_fill",
     "rt_enum_box_free",
+    "rt_option_release_local",
     "rt_enum_release_fresh",
     "rt_float_release_fresh",
     "rt_float_release_fresh_unless_returned",
