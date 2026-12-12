@@ -767,7 +767,11 @@ fn enum_text(value: SdnValue) -> text: value.to_text()
         )), "{name} must not enter nominal suffix-based method dispatch");
     }
 
-    for name in ["bool_text", "f32_text", "f64_text"] {
+    // f32 is not here: since 73e3d40eab3 (PR #16208,
+    // BUG-NATIVE-F32-INTERP-WIDENED-DIGITS-20261209) it renders through the
+    // raw `rt_raw_f32_to_string` bridge below, because boxing widened it to an
+    // f64 and printed the widened digits.
+    for name in ["bool_text", "f64_text"] {
         let function = mir.functions.iter().find(|function| function.name == name).unwrap();
         let instructions: Vec<_> = function.blocks.iter().flat_map(|block| &block.instructions).collect();
         assert!(instructions.iter().any(|instruction| matches!(
@@ -798,13 +802,21 @@ fn enum_text(value: SdnValue) -> text: value.to_text()
         MirInst::MethodCallStatic { func_name, .. } if func_name.ends_with(".to_text")
     )), "char must not enter nominal suffix-based method dispatch");
 
-    for (name, target) in [("i64_text", "rt_raw_i64_to_string"), ("u64_text", "rt_raw_u64_to_string")] {
+    for (name, target) in [
+        ("i64_text", "rt_raw_i64_to_string"),
+        ("u64_text", "rt_raw_u64_to_string"),
+        ("f32_text", "rt_raw_f32_to_string"),
+    ] {
         let function = mir.functions.iter().find(|function| function.name == name).unwrap();
         let instructions: Vec<_> = function.blocks.iter().flat_map(|block| &block.instructions).collect();
         assert!(instructions.iter().any(|instruction| matches!(
             instruction,
             MirInst::Call { target: actual, .. } if actual == &CallTarget::from_name(target)
-        )), "{name} must retain the lossless raw integer bridge");
+        )), "{name} must retain the lossless raw scalar bridge");
+        assert!(
+            !instructions.iter().any(|instruction| matches!(instruction, MirInst::BoxInt { .. } | MirInst::BoxFloat { .. })),
+            "{name} must not be boxed before rendering"
+        );
         assert!(!instructions.iter().any(|instruction| matches!(
             instruction,
             MirInst::MethodCallStatic { func_name, .. } if func_name.ends_with(".to_text")
