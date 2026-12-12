@@ -12,7 +12,9 @@
 # This checks bug_db.sdn (`bugs` and `bugs_active` tables) and todo_db.sdn
 # (`todos` table): bugs and bugs_active share ONE logical bug ID namespace;
 # todos has its own namespace. Child metadata tables contain references, not
-# primary IDs, and are excluded. A table is identified by its header line `<name> |id, ...|`; rows
+# primary IDs, and are excluded. Reject TODO and FR rows misplaced under
+# todo_work_claims so they cannot silently evade the primary ID check.
+# A table is identified by its header line `<name> |id, ...|`; rows
 # are the non-empty, non-header lines that follow up to the next header or
 # EOF. Quoted commas inside a description field are respected so a
 # description containing a comma does not shift the id column.
@@ -50,6 +52,7 @@ scan_file() {
             # literal " |" introducing the column spec.
             if (line ~ /^[A-Za-z_][A-Za-z0-9_]* \|/) {
                 split(line, parts, " ")
+                in_claims = (parts[1] == "todo_work_claims")
                 if (parts[1] == "bugs" || parts[1] == "bugs_active")
                     table = "bugs/bugs_active"
                 else if (parts[1] == "todos")
@@ -57,6 +60,10 @@ scan_file() {
                 else
                     table = ""
                 next
+            }
+            if (in_claims && line ~ /^[ 	]*"?[0-9]+"?[ 	]*,[ 	]*"?(TODO|FR)"?[ 	]*,/) {
+                print "FAIL — " FILENAME ":" FNR ": primary row under todo_work_claims" > "/dev/stderr"
+                exit 1
             }
             if (table == "") next
             # Skip blank lines
@@ -213,7 +220,24 @@ EOF
         *) echo "SELFTEST FAIL: fixture 8 expected empty-primary ERROR: $out" >&2; exit 1 ;;
     esac
 
-    echo "SELFTEST PASS: 8/8 fixtures"
+    # Claims may repeat a primary ID, but a misplaced primary row must fail
+    # even if its ID is unique.
+    cat > "$tmp/claims.sdn" <<'EOF'
+todos |id, keyword, description|
+    7, TODO, "primary"
+todo_work_claims |todo_id, state, session_id|
+    7, done, "session"
+EOF
+    out=$(sh "$0" "$tmp/claims.sdn") || { echo "SELFTEST FAIL: valid claim: $out" >&2; exit 1; }
+    echo '    8, TODO, "misplaced"' >> "$tmp/claims.sdn"
+    rc=0
+    out=$(sh "$0" "$tmp/claims.sdn" 2>&1) || rc=$?
+    case "$rc:$out" in
+        1:*"primary row under todo_work_claims"*) ;;
+        *) echo "SELFTEST FAIL: expected misplaced TODO rejection, got $rc: $out" >&2; exit 1 ;;
+    esac
+
+    echo "SELFTEST PASS: 10/10 fixtures"
     trap - EXIT
     rm -rf "$tmp"
 }
