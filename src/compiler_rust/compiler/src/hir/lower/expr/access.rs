@@ -1214,7 +1214,8 @@ impl Lowerer {
             return self.lower_slice(receiver, start.as_deref(), end_ref, None, ctx);
         }
 
-        let recv_hir = Box::new(self.lower_expr(receiver, ctx)?);
+        let recv_hir = self.lower_expr(receiver, ctx)?;
+        let recv_hir = Box::new(self.guarded_sequence_read(recv_hir, ctx));
         self.reject_uninferred(&recv_hir, "an index expression", ctx)?;
         let idx_hir = Box::new(self.lower_expr(index, ctx)?);
         // A float is never an index: the int -> float value join (see

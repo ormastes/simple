@@ -730,6 +730,29 @@ impl Lowerer {
         Self::narrowed_view_retarget(expr, false, ctx)
     }
 
+    // A guarded sequence can arrive as either Some(payload) or a bare lift.
+    // Unwrap at the read site so a later Option operation still sees the box,
+    // and an assignment that killed the presence proof cannot reuse a shadow.
+    fn guarded_sequence_inner(&self, expr: &HirExpr, ctx: &FunctionContext) -> Option<TypeId> {
+        let HirExprKind::Local(index) = expr.kind else { return None };
+        if !ctx.presence_guarded.contains(&index) {
+            return None;
+        }
+        let inner = self.module.types.optional_inner(expr.ty).or_else(|| self.optional_enum_payload_inner(expr.ty))?;
+        matches!(self.module.types.get(inner), Some(HirType::String | HirType::Array { .. })).then_some(inner)
+    }
+
+    fn guarded_sequence_read(&self, expr: HirExpr, ctx: &FunctionContext) -> HirExpr {
+        let Some(ty) = self.guarded_sequence_inner(&expr, ctx) else { return expr };
+        HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: "rt_unwrap_or_self".to_string(),
+                args: vec![expr],
+            },
+            ty,
+        }
+    }
+
     /// The narrowed name written into a slot of declared type `slot`: the
     /// original Option for a `T?` slot, the payload for any other typed slot,
     /// the `T?` view when the slot has no type of its own.
@@ -741,6 +764,8 @@ impl Lowerer {
             None | Some(HirType::Any) | Some(HirType::Nil) | Some(HirType::Void)
         ) {
             expr
+        } else if matches!(self.module.types.get(slot), Some(HirType::String | HirType::Array { .. })) {
+            self.guarded_sequence_read(expr, ctx)
         } else {
             Self::narrowed_view_retarget(expr, false, ctx)
         }
@@ -1837,6 +1862,11 @@ impl Lowerer {
         // Check for SIMD vector instance methods
         let receiver_hir = self.lower_expr(receiver, ctx)?;
         let receiver_hir = Self::narrowed_payload_read(receiver_hir, ctx);
+        let receiver_hir = if super::stmt_lowering::keeps_option_receiver(method) {
+            receiver_hir
+        } else {
+            self.guarded_sequence_read(receiver_hir, ctx)
+        };
 
         // Collapse an immediate Result.ok()/err().unwrap() before dispatching
         // `unwrap` on the payload. The Result projection has already bound its

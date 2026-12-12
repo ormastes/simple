@@ -922,6 +922,7 @@ impl Lowerer {
     ) -> LowerResult<HirExpr> {
         // Lower the receiver (the collection being sliced)
         let receiver_hir = self.lower_expr(receiver, ctx)?;
+        let receiver_hir = self.guarded_sequence_read(receiver_hir, ctx);
         let receiver_ty = receiver_hir.ty;
 
         // Lower start (default: 0)
