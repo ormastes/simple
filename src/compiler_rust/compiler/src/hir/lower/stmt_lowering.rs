@@ -166,14 +166,29 @@ fn elif_chain_guards<'a>(main: Option<&'a Expr>, branches: &'a [(Option<Pattern>
     (per_branch, negated)
 }
 
+/// Bare names an assignment target writes: `x`, or every name of a tuple
+/// target `(x, (y, z)) = ..`.
+fn assignment_target_names(target: &Expr) -> Vec<&str> {
+    let mut out = Vec::new();
+    fn walk<'a>(target: &'a Expr, out: &mut Vec<&'a str>) {
+        match target {
+            Expr::Identifier(name) => out.push(name.as_str()),
+            Expr::Tuple(items) => items.iter().for_each(|item| walk(item, out)),
+            _ => {}
+        }
+    }
+    walk(target, &mut out);
+    out
+}
+
 /// Bare names assigned anywhere in `nodes` (nested blocks included).
 fn assigned_names(nodes: &[Node]) -> Vec<String> {
     let names = std::cell::RefCell::new(Vec::new());
     let node_probe = |node: &Node| {
         if let Node::Assignment(stmt) = node {
-            if let Expr::Identifier(name) = &stmt.target {
-                names.borrow_mut().push(name.clone());
-            }
+            names
+                .borrow_mut()
+                .extend(assignment_target_names(&stmt.target).into_iter().map(str::to_string));
         }
         false
     };
@@ -331,7 +346,7 @@ fn tail_keeps_optional_view(name: &str, tail: &[Node], slotted: &std::collection
         other => is_name(other),
     };
     let node_probe = |node: &Node| match node {
-        Node::Assignment(stmt) => is_name(&stmt.target),
+        Node::Assignment(stmt) => assignment_target_names(&stmt.target).into_iter().any(|n| names.iter().any(|known| known == n)),
         Node::If(stmt) => {
             (stmt.let_pattern.is_some() && pattern_on_name(&stmt.condition))
                 || stmt
@@ -917,11 +932,20 @@ impl Lowerer {
         let payload_ty = if trait_dispatch.is_some() {
             TypeId::ANY
         } else {
+            // A tuple payload (`(i64, i64)?`) is a heap tuple behind the
+            // Option box like a struct, so it narrows the same way; without
+            // it `return l` from `-> (i64, i64)` handed over the box.
             let inner = self
                 .optional_reference_payload_inner(subject_ty)
-                .or_else(|| self.optional_enum_payload_inner(subject_ty))?;
+                .or_else(|| self.optional_enum_payload_inner(subject_ty))
+                .or_else(|| {
+                    self.module
+                        .types
+                        .optional_inner(subject_ty)
+                        .filter(|inner| matches!(self.module.types.get(*inner), Some(HirType::Tuple(_))))
+                })?;
             match self.module.types.get(inner) {
-                Some(HirType::Struct { .. }) => inner,
+                Some(HirType::Struct { .. } | HirType::Tuple(_)) => inner,
                 Some(HirType::Enum { name, .. }) if name != "Option" => inner,
                 _ => return None,
             }
@@ -1645,8 +1669,10 @@ impl Lowerer {
                 // fresh local that shadows the receiver's field and swallows the
                 // write. Checking afterwards would inspect the already-created
                 // local and see nothing wrong.
-                if let ast::ast::Expr::Identifier(name) = assign_target {
+                for name in assignment_target_names(assign_target) {
                     Self::clear_presence_guard(name, ctx);
+                }
+                if let ast::ast::Expr::Identifier(name) = assign_target {
                     self.check_implicit_self_field_assignment(name, ctx)?;
 
                     // Implicit local declaration: a PLAIN `n = 5` whose target is a

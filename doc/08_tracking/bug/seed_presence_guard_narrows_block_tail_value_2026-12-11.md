@@ -165,3 +165,23 @@ Evidence: cargo
 `presence_guard_tail_value_of_a_payload_returning_function_is_the_payload`
 (fails without the fix); the `tail_payload` row of the general fixture and
 spec; debug-seed JIT probes print `7 8` / `1 2` for `Some` / `None`.
+
+## Tuple payloads (2026-12-12)
+
+#16035 review P2: a `(i64, i64)?` subject was never narrowed
+(`narrow_optional_local` accepted only struct / non-Option enum / trait
+payloads, and the function-tail payload-slot rule in `lower_function` accepted
+only struct / enum returns), so `if l.?: return l` from a `-> (i64, i64)` function returned the
+Option local into the tuple slot, statement and tail form alike. Tuple payloads
+now narrow like structs (HIR evidence: cargo
+`presence_guard_narrows_a_tuple_payload`; JIT/native runtime unverified).
+A tuple-target assignment (`(l, x) = (q, 1)`) now counts as a reassignment of
+`l` for the narrowing skip and for the generic E1003 guard
+(`assignment_target_names`).
+
+The other review P2, "tuple-literal elements not narrowed", is the designed
+`T?` view for an untyped `(l, 1)`; a typed slot `val t: (P, i64) = (l, 1)`
+already receives the payload (`lower_tuple` element targets), and a name bound
+by tuple destructuring narrows like any local. A projection subject
+(`if t.0.?:`) is not narrowed: narrowing rebinds a local name, and `t.0` has
+none; bind it first (`val a = t.0` / `val (a, b) = t`).

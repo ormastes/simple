@@ -1877,8 +1877,8 @@ impl Lowerer {
             }
         }
         // A bare name that is the implicit return value of a function whose
-        // declared return is a narrowable payload type (struct, or a non-Option
-        // enum — the same kinds `narrow_optional_local` narrows to) is a slot
+        // declared return is a narrowable payload type (struct, tuple, or a
+        // non-Option enum — the same kinds `narrow_optional_local` narrows to) is a slot
         // write, not an Option use: a presence guard still narrows it and the
         // tail returns the payload. Any other return type (scalars included)
         // keeps the Option view, so `validate_declared_return_type` still
@@ -1887,7 +1887,7 @@ impl Lowerer {
         if declared_return_type.is_some_and(|ty| {
             !self.is_optional_source_type(ty)
                 && match self.module.types.get(ty) {
-                    Some(HirType::Struct { .. }) => true,
+                    Some(HirType::Struct { .. } | HirType::Tuple(_)) => true,
                     Some(HirType::Enum { name, .. }) => name != "Option",
                     _ => false,
                 }
