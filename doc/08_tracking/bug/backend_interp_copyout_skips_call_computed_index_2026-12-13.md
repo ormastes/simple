@@ -5,7 +5,7 @@
   `interpreter_mut_param_copyout_spec`, run directly)
 - **Component:** pure-Simple backend interpreter copy-out
   (`src/compiler/70.backend/backend/interpreter_control.spl`, `copyout_place_kind` / `copyout_stable_index`)
-- **Status:** open
+- **Status:** verification_pending (fix landed in #16686; queued as TODO 1233)
 
 ## Reproduction
 
