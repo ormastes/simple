@@ -1242,6 +1242,14 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
         reg: crate::mir::VReg,
         flag: crate::mir::VReg,
     ) -> super::lowering_core::MirLowerResult<()> {
+        self.emit_release_if_owner_live(flag, |lowerer| lowerer.emit_object_release_reg(reg))
+    }
+
+    pub(super) fn emit_release_if_owner_live(
+        &mut self,
+        flag: crate::mir::VReg,
+        release: impl FnOnce(&mut Self) -> super::lowering_core::MirLowerResult<()>,
+    ) -> super::lowering_core::MirLowerResult<()> {
         let (release_block, join) = self.with_func(|func, current_block| {
             let (one, unscoped) = (func.new_vreg(), func.new_vreg());
             let ok = func.new_vreg();
@@ -1270,7 +1278,7 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
             (release_block, join)
         })?;
         self.set_current_block(release_block)?;
-        self.emit_object_release_reg(reg)?;
+        release(self)?;
         self.finalize_block_jump(join)?;
         self.set_current_block(join)
     }

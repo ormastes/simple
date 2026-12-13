@@ -230,3 +230,38 @@ fn main() -> i64:
         assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 42);
     }
 }
+
+#[test]
+fn typed_temporary_some_releases_after_checked_unwrap_only() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn unwrap(item: Option<i64>) -> i64:
+    0
+
+fn checked(i: i64) -> i64:
+    (Some(i) as Option<i64>).unwrap()
+
+fn uncast(i: i64) -> i64:
+    Some(i).unwrap()
+
+fn main() -> i64:
+    checked(9) + uncast(7)
+"#;
+    for (shadow, expected) in [
+        ("", 9),
+        ("fn rt_unwrap_or_trap(item: Option<i64>) -> i64:\n    0\n\n", 0),
+    ] {
+        for jit_lane in [true, false] {
+            let jit = compile(&format!("{shadow}{source}"), jit_lane, |module| {
+                let count_releases = |name: &str| {
+                    module.functions.iter().find(|f| f.name == name).unwrap().blocks.iter()
+                        .flat_map(|b| &b.instructions)
+                        .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_option_release_local"))
+                        .count()
+                };
+                assert_eq!(count_releases("checked"), usize::from(jit_lane && shadow.is_empty()));
+                assert_eq!(count_releases("uncast"), 0);
+            }).unwrap();
+            assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), expected);
+        }
+    }
+}

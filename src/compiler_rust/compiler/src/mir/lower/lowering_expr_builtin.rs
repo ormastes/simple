@@ -1,7 +1,7 @@
 //! Built-in call expression lowering (rt_* and print/println family).
 
 use super::lowering_core::{MirLowerResult, MirLowerer};
-use crate::hir::{BinOp, HirExpr, HirType, TypeId};
+use crate::hir::{BinOp, HirExpr, HirExprKind, HirType, TypeId};
 use crate::mir::effects::CallTarget;
 use crate::mir::instructions::{MirInst, UnitOverflowBehavior, VReg};
 
@@ -284,6 +284,28 @@ impl<'a> MirLowerer<'a> {
         })())
     }
 
+    /// The enum cast forwards the constructor's word straight to the checked
+    /// reader. Confirm the actual producer and cast before reclaiming its box.
+    fn confirm_explicit_option_temporary(&mut self, operand: &HirExpr, reg: VReg) -> MirLowerResult<Option<VReg>> {
+        if !self.scalar_option_releases {
+            return Ok(None);
+        }
+        let HirExprKind::Cast { expr, target } = &operand.kind else {
+            return Ok(None);
+        };
+        if !matches!(self.type_registry.and_then(|registry| registry.get(*target)),
+            Some(HirType::Enum { name, .. }) if name == "Option")
+            || !super::returned_struct_free::is_direct_scalar_some(expr)
+        {
+            return Ok(None);
+        }
+        self.with_func(|func, block| match func.block_mut(block).unwrap().instructions.as_slice() {
+            [.., MirInst::OptionSome { dest: owner, .. }, MirInst::Cast { dest, source, to_ty, .. }]
+                if *dest == reg && *source == *owner && *to_ty == *target => Some(*owner),
+            _ => None,
+        })
+    }
+
     pub(super) fn lower_builtin_call_expr(
         &mut self,
         name: &str,
@@ -480,6 +502,12 @@ impl<'a> MirLowerer<'a> {
             let arg_reg = self.lower_expr(&args[0]);
             self.defer_accessor_unbox = previous;
             let arg_reg = arg_reg?;
+            let owned_option = if name == "rt_unwrap_or_trap" && expr_ty == TypeId::I64 {
+                self.confirm_explicit_option_temporary(&args[0], arg_reg)?
+            } else {
+                None
+            };
+            let owner = owned_option.map(|value| self.emit_object_unscoped_answer(value)).transpose()?;
             let raw_result = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
@@ -490,6 +518,9 @@ impl<'a> MirLowerer<'a> {
                 });
                 dest
             })?;
+            if let (Some(value), Some(owner)) = (owned_option, owner) {
+                self.emit_release_if_owner_live(owner, |lowerer| lowerer.emit_option_box_release(value))?;
+            }
 
             // If the expected type is known to be a native int/float, unbox now.
             let needs_int_unbox = matches!(

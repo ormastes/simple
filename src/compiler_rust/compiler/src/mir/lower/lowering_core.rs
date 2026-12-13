@@ -390,7 +390,7 @@ pub struct MirLowerer<'a> {
     /// too when the module has AOP advice (advice may wrap a lend's callee).
     pub(super) literal_releases: bool,
     /// Fresh scalar Option locals may use the JIT runtime's enum-box cleanup.
-    scalar_option_releases: bool,
+    pub(super) scalar_option_releases: bool,
     /// Locals of the current function whose `Let` stored a fresh array buffer
     /// raw into the slot (literal or emitted `rt_array_copy`), with the slot
     /// type. A release needs this AND `array_move_sites.block_release_locals`.
