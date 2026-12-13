@@ -1,0 +1,17 @@
+# Pure LLVM archive builds declare symbols they also define
+
+The pure-Simple Stage 2 compiler pinned at `5fc67046a9b4` fails to build the pure `simple-core` archive from release source `66bd7010afa`. The compiler's LLVM output declares `rt_array_get` as an external function and then defines it in the same provider module. Clang rejects the IR before the archive is linked. This blocks native verification of the pure-Simple text ownership ABI in todo 1125.
+
+## Reproduce
+
+Use the retained Linux AArch64 Stage 2 binary. Its SHA-256 is `5283886b1a3527394376e614eb28b653854af8ae833e8537b6b8d590fdea0ce9`. Run from the release worktree.
+
+```sh
+SIMPLE_BINARY="$stage2" BUILD_DIR="$out/smoke" \
+  SIMPLE_CORE_BUILD_DIR="$out/core" ARCHIVE_ONLY=1 \
+  sh scripts/check/check-simple-core-runtime-smoke.shs
+```
+
+The script reports `archive_part_failed:core_array`. Its `core_array.log` identifies an `invalid redefinition of function 'rt_array_get'`. The retained IR begins with `declare i64 @rt_array_get(ptr, i64)` and also contains `define i64 @rt_array_get(i64 %l1, i64 %l2)`. The no-mangle archive path assigns the provider definition the same link name as the hard-coded external declaration. The Cranelift alternative was unqualified on that host.
+
+The LLVM provider emitter needs to emit the local definition for a symbol it owns and keep declarations for external providers. Verify the canonical archive build, then run the text ownership smoke with the built archive.
