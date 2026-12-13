@@ -8,8 +8,23 @@ use std.spec.*
 use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
 use std.nogc_sync_mut.src.collections.adaptive_text_map.AdaptiveTextMap
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{
-    AdaptiveSetAlgorithm, AdaptiveSetAttribute, AdaptiveSetProfile, AdaptiveSetWorkloadProfile
+    AdaptiveSetAlgorithm, AdaptiveSetAttribute, AdaptiveSetProfile, AdaptiveSetWorkloadProfile,
+    AdaptiveTextSet
 }
+use app.io.collection_profile_run.{collection_run_options, collection_run_publish}
+use app.optimize.sprof_collection_profile.{
+    sprof_serialize_collection_profile, sprof_load_collection_profile_text,
+    sprof_collection_record_from_set
+}
+use app.optimize.sprof_collection_publication.{
+    sprof_publication_prepare, sprof_publication_stage, sprof_publication_commit_staged,
+    sprof_publication_commit, sprof_publication_publish, sprof_publication_read_head,
+    sprof_publication_materialize
+}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_hash_sha256}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove_all}
+use std.io.{time_now_unix_micros}
+use std.env.platform.{get_temp_dir}
 
 # Independent reference model for AC06: parallel key/value arrays searched
 # linearly, sorted only when compared with the container's key snapshot.
@@ -41,12 +56,32 @@ fn _ac06_attribute(step: i64) -> AdaptiveSetAttribute:
     if pick == 2: return AdaptiveSetAttribute.Ordered
     AdaptiveSetAttribute.Auto
 
+# Representation that AdaptiveMap.set_attribute must select under the default
+# profile (linear_size_limit 8, allow_hash true): explicit attributes pin their
+# own algorithm; Auto rebuilds into hash storage once size exceeds the linear
+# limit, and below it stays linear unless enough lookups promoted it, so only
+# "never ordered" is fixed there (no profile/live ordered preference exists).
+fn _ac06_check_selected(map: AdaptiveMap<i64, i64>, step: i64, size: i64):
+    var probe = map
+    val pick = step % 4
+    if pick == 0:
+        expect(probe.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+    elif pick == 1:
+        expect(probe.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+    elif pick == 2:
+        expect(probe.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+    elif size > 8:
+        expect(probe.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+    else:
+        expect(probe.selected_algorithm() == AdaptiveSetAlgorithm.Ordered).to_be(false)
+
 # One fixture = op codes (0 put, 1 remove, 2 clear) with keys and values. Every
 # op runs against the container and the model, then the container switches to
 # the next representation and the whole observable state is compared again.
 fn _ac06_replay(codes: [i64], op_keys: [i64], op_values: [i64], first: i64) -> i64:
     var map: AdaptiveMap<i64, i64> = AdaptiveMap.new()
     map.set_attribute(_ac06_attribute(first))
+    _ac06_check_selected(map, first, 0)
     var keys: [i64] = []
     var values: [i64] = []
     _ac06_check(map, keys, values)
@@ -84,6 +119,7 @@ fn _ac06_replay(codes: [i64], op_keys: [i64], op_values: [i64], first: i64) -> i
         expect(before.keys()).to_equal(owned_keys)
         _ac06_check(map, keys, values)
         map.set_attribute(_ac06_attribute(first + i + 1))
+        _ac06_check_selected(map, first + i + 1, keys.len())
         _ac06_check(map, keys, values)
     codes.len()
 
@@ -117,12 +153,67 @@ describe "Umbrella container feedback execution":
 
     # @req REQ-PSC-004
     # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC04
-    # @status: NOT_IMPLEMENTED
     it "should preserve profile bytes across failed concurrent publication S7-I07-AC04":
         step("Arrange: Keep a valid profile's exact bytes; introduce corrupt/duplicate sample input and an interrupted append/publication boundary with concurrent capture owners.")
+        val root = get_temp_dir() + "/simple_item07_ac04_{time_now_unix_micros()}"
+        expect(dir_create(root, true)).to_be(true)
+        val path = root + "/profile.sprof"
+        val options = collection_run_options(["app.spl", "--collection-profile-out={path}", "--collection-workload=w", "--collection-target=t", "--collection-profile-append"])
+        val site = "ast://item07/ac04#1"
+        val base_row = "collection;sample=0;site={site};target=t;samples=1;size_p95=2;lookup_p95=1;hits_p95=1;misses_p95=0"
+        expect(collection_run_publish(options, "module", base_row)).to_be(true)
+        val valid_bytes = file_hash_sha256(path) ?? ""
+        expect(valid_bytes == "").to_be(false)
+        # Two concurrent capture owners measure the same site independently.
+        val policy = AdaptiveSetProfile(linear_size_limit: 8, lookup_promotion_count: 4, allow_hash: true)
+        var owner_a = AdaptiveTextSet.with_site_and_target(policy, site, "t")
+        var owner_b = AdaptiveTextSet.with_site_and_target(policy, site, "t")
+        owner_a.insert("a")
+        expect(owner_a.contains("a")).to_be(true)
+        for i in 0..6:
+            owner_b.insert("b{i}")
+        val body_a = sprof_serialize_collection_profile("module", "w", [], [sprof_collection_record_from_set(owner_a)])
+        val body_b = sprof_serialize_collection_profile("module", "w", [], [sprof_collection_record_from_set(owner_b)])
         step("Act: Append/recover/retry through the actual profile publication owner.")
+        # Corrupt and duplicate-identity captures are refused by the owner.
+        expect(collection_run_publish(options, "module", base_row + "\n" + base_row)).to_be(false)
+        expect(collection_run_publish(options, "module", "collection;sample=0;site={site};target=t;samples=1;size_p95=")).to_be(false)
+        expect(file_hash_sha256(path) ?? "").to_equal(valid_bytes)
+        # A and B both prepare on generation 1; A stages and is interrupted
+        # before its commit point while B commits.
+        val plan_a = sprof_publication_prepare(path, "module", "w", "owner-a", body_a, true)
+        val plan_b = sprof_publication_prepare(path, "module", "w", "owner-b", body_b, true)
+        val staged_a = sprof_publication_stage(plan_a)
+        expect(staged_a == "").to_be(false)
+        expect(sprof_publication_read_head(path).generation).to_equal(1)
+        expect(file_hash_sha256(path) ?? "").to_equal(valid_bytes)
+        expect(sprof_publication_commit(plan_b).status).to_equal("published")
+        expect(sprof_publication_materialize(path, plan_b.generation)).to_equal(2)
+        # A resumes at the commit point with its stale generation: refused.
+        expect(sprof_publication_commit_staged(plan_a, staged_a).status).to_equal("conflict")
+        # Retry of A's cohort lands once; a repeat of it lands nothing.
+        expect(sprof_publication_publish(path, "module", "w", "owner-a", body_a, true, 4).status).to_equal("published")
+        expect(sprof_publication_publish(path, "module", "w", "owner-a", body_a, true, 4).status).to_equal("already_published")
         step("Check: Rejected append preserves previous bytes; no partial profile becomes admitted; capture ownership remains isolated; successful retry publishes one coherent sample cohort without duplicate identity.")
-        fail("NOT_IMPLEMENTED S7-I07-AC04: preserve profile bytes across failed concurrent publication")
+        val head = sprof_publication_read_head(path)
+        expect(head.status).to_equal("admitted")
+        expect(head.generation).to_equal(3)
+        expect(head.cohorts.len()).to_equal(3)
+        expect(head.cohorts[1]).to_equal("owner-b")
+        expect(head.cohorts[2]).to_equal("owner-a")
+        expect(file_read(path)).to_equal(head.body)
+        val loaded = sprof_load_collection_profile_text(file_read(path), "module", "w")
+        expect(loaded.status).to_equal("loaded")
+        expect(loaded.samples.len()).to_equal(3)
+        var sizes: [i64] = []
+        for sample in loaded.samples:
+            sizes.push(sample.profile.size_p95)
+        sizes.sort()
+        expect(sizes).to_equal([1, 2, 6])
+        expect(owner_a.observation().size).to_equal(1)
+        expect(owner_b.observation().size).to_equal(6)
+        expect(owner_b.observation().lookups).to_equal(0)
+        expect(dir_remove_all(root)).to_be(true)
 
     # @req REQ-PSC-005 REQ-PSC-006 REQ-PSC-007
     # @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC05
@@ -148,13 +239,15 @@ describe "Umbrella container feedback execution":
             var codes: [i64] = []
             var op_keys: [i64] = []
             var op_values: [i64] = []
+            # Keys arrive in a non-ascending permutation (7 and 5 are coprime
+            # to 12), so the sorted keys() contract is checked, not inherited.
             for k in 0..12:
                 codes.push(0)
-                op_keys.push(k)
+                op_keys.push((k * 7) % 12)
                 op_values.push(k * 10)
             for k in 0..12:
                 codes.push(if k % 2 == 0: 1 else: 0)
-                op_keys.push(k)
+                op_keys.push((k * 5) % 12)
                 op_values.push(k * 100)
             codes.push(2)
             op_keys.push(0)
