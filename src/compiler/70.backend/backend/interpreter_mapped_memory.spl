@@ -1,0 +1,72 @@
+# Virtual private RW pages for interpreted relocations. No host pointers.
+class InterpMapping:
+    base: i64
+    data: [u8]
+
+var interp_mappings: [InterpMapping] = []
+var interp_next_base: i64 = 0x10000000
+var interp_live_bytes: i64 = 0
+
+fn interp_map_rw(addr: i64, size: i64, prot: i64, flags: i64, fd: i64, offset: i64) -> i64:
+    if addr != 0 or prot != 3 or fd != -1 or offset != 0:
+        return -1
+    # MAP_PRIVATE | MAP_ANONYMOUS on Linux, BSD and Solaris.
+    if flags != 34 and flags != 4098 and flags != 258:
+        return -1
+    if size <= 0 or size > 1048576 or interp_live_bytes + size > 16777216:
+        return -1
+    if interp_mappings.len() >= 1024 or interp_next_base > 0x7fff00000000:
+        return -1
+    var data: [u8] = []
+    for i in 0..size:
+        data.push(0u8)
+    val base = interp_next_base
+    # Never reuse released addresses. Leave a guard page between mappings.
+    interp_next_base = base + ((size + 4095) / 4096 + 1) * 4096
+    interp_mappings.push(InterpMapping(base: base, data: data))
+    interp_live_bytes = interp_live_bytes + size
+    base
+
+fn interp_unmap_rw(addr: i64, size: i64) -> i64:
+    for i in 0..interp_mappings.len():
+        val page = interp_mappings[i]
+        if page.base == addr and page.data.len() == size:
+            interp_mappings.remove(i)
+            interp_live_bytes = interp_live_bytes - size
+            return 0
+    return -1
+
+fn interp_mapping_index(addr: i64, offset: i64, size: i64) -> i64:
+    if offset < 0 or size < 0:
+        return -1
+    for i in 0..interp_mappings.len():
+        val page = interp_mappings[i]
+        if addr >= page.base:
+            val remaining = page.data.len() - (addr - page.base)
+            if offset <= remaining and size <= remaining - offset:
+                return i
+    return -1
+
+fn interp_mapped_write(addr: i64, offset: i64, value: i64, width: i64) -> bool:
+    if width != 1 and width != 4 and width != 8:
+        return false
+    val index = interp_mapping_index(addr, offset, width)
+    if index < 0:
+        return false
+    var page = interp_mappings[index]
+    val start = addr - page.base + offset
+    for i in 0..width:
+        page.data[start + i] = ((value >> (8 * i)) & 255) as u8
+    interp_mappings[index] = page
+    true
+
+fn interp_mapped_read(addr: i64, size: i64) -> [u8]?:
+    val index = interp_mapping_index(addr, 0, size)
+    if index < 0:
+        return None
+    val page = interp_mappings[index]
+    val start = addr - page.base
+    var result: [u8] = []
+    for i in 0..size:
+        result.push(page.data[start + i])
+    Some(result)
