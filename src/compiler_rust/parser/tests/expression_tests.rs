@@ -668,3 +668,48 @@ fn test_channel_receive_nested() {
         panic!("Expected Unary expression with ChannelRecv");
     }
 }
+
+#[test]
+fn nested_string_escapes_stay_inside_the_argument() {
+    for (source, expected) in [
+        (r#""{x.contains("a\":1")}""#, "a\":1"),
+        (r#""{x.contains("a\"}b")}""#, "a\"}b"),
+        (r#""{x.contains("a\\")}""#, "a\\"),
+        (r#""{x.contains(\"a\\\":1\")}""#, "a\":1"),
+    ] {
+        let module = parse(source).expect("nested argument should parse");
+        let [Node::Expression(Expr::FString { parts, .. })] = module.items.as_slice() else {
+            panic!("expected one interpolation for {source}");
+        };
+        let [FStringPart::Expr(Expr::MethodCall { method, args, .. })] = parts.as_slice() else {
+            panic!("lost method call in {source}: {parts:?}");
+        };
+        assert_eq!(method, "contains");
+        assert_eq!(args.len(), 1);
+        match &args[0].value {
+            Expr::String(text) => assert_eq!(text, expected),
+            Expr::FString { parts, .. } => {
+                assert_eq!(parts.as_slice(), &[FStringPart::Literal(expected.into())])
+            }
+            expr => panic!("wrong argument in {source}: {expr:?}"),
+        }
+    }
+}
+
+#[test]
+fn nested_escape_spec_and_contextual_calls_in_function_bodies() {
+    parse(include_str!(
+        "../../../../test/01_unit/compiler/interpolation_nested_escape_spec.spl"
+    ))
+    .expect("the executable regression must parse");
+    let module =
+        parse("fn probe():\n    unsafe(reason)\n    danger(capabilities)\n    unsafe(1)\n")
+            .expect("ordinary calls can appear on consecutive lines");
+    let Node::Function(function) = &module.items[0] else {
+        panic!("expected function");
+    };
+    assert_eq!(function.body.statements.len(), 3);
+    for statement in &function.body.statements {
+        assert!(matches!(statement, Node::Expression(Expr::Call { .. })));
+    }
+}

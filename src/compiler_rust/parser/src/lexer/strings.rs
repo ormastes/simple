@@ -394,6 +394,7 @@ impl<'a> super::Lexer<'a> {
                 let mut expr_failed = false;
                 // True once an unescaped `"` opened a nested string inside the hole.
                 let mut opened_nested_quote = false;
+                let mut direct_double_quote = false;
                 // Track the byte offset of the last top-level ':' for format spec splitting.
                 // A top-level ':' means: brace_depth==1, paren_depth==0, not in a string.
                 let mut last_top_colon: Option<usize> = None;
@@ -409,6 +410,21 @@ impl<'a> super::Lexer<'a> {
                     if c == '\n' && !is_triple {
                         expr_failed = true;
                         break;
+                    }
+                    // In a directly quoted argument the inner lexer owns
+                    // escapes. Copy each pair intact so an escaped quote
+                    // cannot close the argument. Backslash-quoted delimiters
+                    // still need the outer decoding pass below.
+                    if direct_double_quote && c == '\\' {
+                        expr.push(c);
+                        self.advance();
+                        if let Some(next) = self.peek() {
+                            if next != '\n' {
+                                expr.push(next);
+                                self.advance();
+                            }
+                        }
+                        continue;
                     }
                     // Handle escape sequences - translate them for the expression
                     if c == '\\' {
@@ -492,12 +508,14 @@ impl<'a> super::Lexer<'a> {
                         if let Some(quote) = in_string {
                             if quote == c {
                                 in_string = None; // End of string
+                                direct_double_quote = false;
                             }
                         } else if paren_depth == 0 && !is_triple && !Self::nested_string_may_open(&expr) {
                             expr_failed = true;
                             break;
                         } else {
                             in_string = Some(c); // Start of string
+                            direct_double_quote = true;
                             opened_nested_quote = true;
                         }
                         expr.push(c);
