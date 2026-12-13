@@ -102,8 +102,28 @@ describe "LZMA2 encoder general match finder":
         expect(payload.len() < 21000).to_equal(true)
         expect(_roundtrip(input)).to_equal(input)
 
-    it "round-trips text spanning more than one 64 KiB block":
+    it "round-trips text spanning more than one 64 KiB chunk":
         val input = _word_text(70000)
         val encoded = lzma2_compress_xz(input, default_compression_options(CompressionCodec.lzma2))
         expect(encoded.len() < 70000 / 4).to_equal(true)
         expect(_roundtrip(input)).to_equal(input)
+
+    it "encodes a second compressed chunk in the same XZ block":
+        val input = ("Z".repeat(65536) + "ZaZb".repeat(32)).bytes()
+        val encoded = lzma2_compress_xz(input, default_compression_options(CompressionCodec.lzma2))
+        val first = 12 + (encoded[12].to_i64() + 1) * 4
+        expect(encoded[first]).to_equal(224)
+        val second = first + 7 + encoded[first + 3].to_i64() * 256 + encoded[first + 4].to_i64()
+        expect(encoded[second]).to_equal(160)
+        expect(lzma2_decompress_xz(encoded).unwrap()).to_equal(input)
+
+    it "starts a fresh block after two full chunks":
+        val input = ("A".repeat(65536) + "B".repeat(65536) + "!").bytes()
+        val encoded = lzma2_compress_xz(input, default_compression_options(CompressionCodec.lzma2))
+        # The footer backward size locates the index. Its first VLI is the block count.
+        val footer = encoded.len() - 12
+        val backward = encoded[footer + 4].to_i64()
+        val index = footer - (backward + 1) * 4
+        expect(encoded[index]).to_equal(0)
+        expect(encoded[index + 1]).to_equal(2)
+        expect(lzma2_decompress_xz(encoded).unwrap()).to_equal(input)
