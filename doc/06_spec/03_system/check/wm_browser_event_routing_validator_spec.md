@@ -96,3 +96,9 @@ identity, counts, timing, animation, event sequence, payload/UI fields, and
 font-frame/composition correlation. A live admission is BLOCKED until the
 focused SSpec produces that receipt with its passing scenario and all rejection
 scenarios observed as expected.
+
+### Empty browser inventory
+
+Set the pinned manifest's claimed case count to zero in a temporary copy.
+The contract must exit 2, report zero declared cases and omit the pass marker.
+The required CI check verifies source pins and ledger consistency only.
