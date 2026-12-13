@@ -357,3 +357,13 @@ Spec: test/01_unit/lib/text/text_unit_parity_scanner_spec.spl
   `linux/{engine_exec_codec_v3,containment_profile_v1}` (E1003 `distributed_operation_checkpoint_decode_v2`).
   `browser_session_security_boundary_spec` timed out at 900 s.
 - Remains open with 543 baselined len()-bounded rows (unit-mix baseline unchanged).
+
+## Cleanup path containment under UTF-8 workspace names
+
+The cleanup predicate used the normalized root's character count as a byte
+offset. With a Korean workspace name and the workspace itself in the list
+of allowed roots, both source and documentation files passed the predicate.
+Switching the root offset to byte length fixed both failures. Seven direct
+Cranelift checks of the pure path helpers passed, including the Cargo cache
+exception, a build path, an ASCII control and two drive-prefix cases. No files were deleted during
+the probe. Other scanner rows remain open.
