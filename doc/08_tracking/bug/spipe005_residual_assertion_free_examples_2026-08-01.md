@@ -353,3 +353,15 @@ marks, resolution, scope lifetime and shadowing. The direct compiler library
 probe passed all 13 bodies. The vacuity scan reported 41 zero-assertion
 examples before the change and 28 after. The remaining macro examples and
 the broader corpus are still open. The self-hosted SSpec runner was unavailable.
+
+### Macro template and definition follow-up
+
+Replaced the remaining 28 pass placeholders in macro_check_spec.spl with
+60 comparisons covering matcher and transcriber validation, repeated
+parameters, definition registration, calls, expansion types and diagnostics.
+The tests use the current structured fragments and result variants. The
+proposed fragment parser and result formatting methods do not exist.
+All 28 new bodies passed via the compiler library interpreter, and the
+vacuity detector reported zero findings on the new examples. Removed the
+file from the zero-assertion exemption list. The full SSpec runner was
+unavailable and the wider corpus remains open.

@@ -20,6 +20,24 @@ use compiler.semantics.macro_check.hygiene.{
     HygieneContext, HygieneScopeKind, HygieneTransformer, MarkedIdent
 }
 
+use compiler.semantics.macro_check.template.{
+    FragmentKind, RepetitionKind, TemplateToken, TemplateValidator, TemplateTypeChecker
+}
+use compiler.semantics.macro_check.{
+    MacroDef, MacroArg, MacroCheckResult, MacroChecker, MacroRule, MacroCall
+}
+
+fn expression_rule() -> MacroRule:
+    val expr = TemplateToken.Param("value", FragmentKind.Expr)
+    MacroRule(matcher: [expr], transcriber: [TemplateToken.Keyword("if")], expansion_type: None)
+
+fn duplicate_matcher() -> [TemplateToken]:
+    val x = TemplateToken.Param("x", FragmentKind.Ident)
+    [x, TemplateToken.Punct(","), x]
+
+fn expression_args() -> [MacroArg]:
+    [MacroArg(tokens: [TemplateToken.Literal("7")], span: None)]
+
 describe "SyntaxMark":
     # @manual scenario evidence
     it "creates unique marks for each expansion":
@@ -154,79 +172,93 @@ describe "HygieneTransformer":
 # ============================================================================
 
 describe "FragmentKind":
-    it "parses fragment specifiers":
+    it "retains expression and identifier fragment kinds":
         # @req REQ-SSPEC-COMPILER
-        step("parses fragment specifiers")
-        # FragmentKind.from_text("expr") == Some(FragmentKind.Expr)
-        # FragmentKind.from_text("ident") == Some(FragmentKind.Ident)
-        pass
+        step("retains expression and identifier fragment kinds")
+        var validator = TemplateValidator.create()
+        val x = TemplateToken.Param("x", FragmentKind.Expr)
+        val y = TemplateToken.Param("y", FragmentKind.Ident)
+        expect(validator.validate_matcher([x, TemplateToken.Punct(","), y])).to_equal(true)
+        expect(validator.params["x"].kind).to_equal(FragmentKind.Expr)
+        expect(validator.params["y"].kind).to_equal(FragmentKind.Ident)
 
     it "checks follow-set rules":
         # @req REQ-SSPEC-COMPILER
         step("checks follow-set rules")
-        # FragmentKind.Ident.can_follow(Some(FragmentKind.Expr)) == true
-        # Some fragments cannot follow others
-        pass
+        var validator = TemplateValidator.create()
+        val x = TemplateToken.Param("x", FragmentKind.Expr)
+        val y = TemplateToken.Param("y", FragmentKind.Ident)
+        expect(validator.validate_matcher([x, y])).to_equal(false)
+        expect(validator.get_errors().len()).to_equal(1)
 
 describe "TemplateValidator":
     it "validates simple matcher":
         # @req REQ-SSPEC-COMPILER
         step("validates simple matcher")
-        # matcher = [Param("x", Expr)]
-        # validator.validate_matcher(matcher) == true
-        pass
+        var validator = TemplateValidator.create()
+        val x = TemplateToken.Param("x", FragmentKind.Expr)
+        expect(validator.validate_matcher([x])).to_equal(true)
+        expect(validator.params["x"].repetition_depth).to_equal(0)
 
     it "detects duplicate parameters":
         # @req REQ-SSPEC-COMPILER
         step("detects duplicate parameters")
-        # matcher = [Param("x", Expr), Param("x", Ident)]
-        # validator.validate_matcher(matcher) == false
-        # error: "Duplicate parameter"
-        pass
+        var validator = TemplateValidator.create()
+        expect(validator.validate_matcher(duplicate_matcher())).to_equal(false)
+        expect(validator.get_errors()[0].span).to_equal(Some(2))
 
     it "validates repetitions":
         # @req REQ-SSPEC-COMPILER
         step("validates repetitions")
-        # matcher = [Repetition([Param("x", Expr)], ",", ZeroOrMore)]
-        # validator.validate_matcher(matcher) == true
-        pass
+        var validator = TemplateValidator.create()
+        val x = TemplateToken.Param("x", FragmentKind.Expr)
+        val rep = TemplateToken.Repetition([x], ",", RepetitionKind.ZeroOrMore)
+        expect(validator.validate_matcher([rep])).to_equal(true)
+        expect(validator.params["x"].repetition_depth).to_equal(1)
+        expect(validator.current_rep_depth).to_equal(0)
 
     it "checks parameter usage in transcriber":
         # @req REQ-SSPEC-COMPILER
         step("checks parameter usage in transcriber")
-        # Define "x" in matcher
-        # Use "$x" in transcriber
-        # Should validate
-        pass
+        var validator = TemplateValidator.create()
+        val x = TemplateToken.Param("x", FragmentKind.Expr)
+        expect(validator.validate_matcher([x])).to_equal(true)
+        expect(validator.validate_transcriber([TemplateToken.Group("(", [x])])).to_equal(true)
 
     it "rejects undefined parameters":
         # @req REQ-SSPEC-COMPILER
         step("rejects undefined parameters")
-        # Use "$y" in transcriber without defining
-        # error: "Undefined parameter"
-        pass
+        var validator = TemplateValidator.create()
+        val y = TemplateToken.Param("y", FragmentKind.Expr)
+        expect(validator.validate_transcriber([y])).to_equal(false)
+        expect(validator.get_errors()[0].message).to_equal("Undefined parameter '$y'")
 
     it "checks repetition depth":
         # @req REQ-SSPEC-COMPILER
         step("checks repetition depth")
-        # Parameter in repetition must be used in repetition
-        pass
+        var validator = TemplateValidator.create()
+        val x = TemplateToken.Param("x", FragmentKind.Expr)
+        val rep = TemplateToken.Repetition([x], ",", RepetitionKind.OneOrMore)
+        expect(validator.validate_matcher([rep])).to_equal(true)
+        expect(validator.validate_transcriber([x])).to_equal(false)
+        expect(validator.get_errors()[0].message).to_equal("Parameter '$x' must be used inside repetition")
 
 describe "TemplateTypeChecker":
     it "checks rule type consistency":
         # @req REQ-SSPEC-COMPILER
         step("checks rule type consistency")
-        # matcher captures expr
-        # transcriber uses it as expr
-        # Should pass
-        pass
+        var checker = TemplateTypeChecker.create()
+        val x = TemplateToken.Param("x", FragmentKind.Expr)
+        expect(checker.check_rule([x], [x])).to_equal(true)
+        expect(checker.get_errors().len()).to_equal(0)
 
     it "infers expansion type":
         # @req REQ-SSPEC-COMPILER
         step("infers expansion type")
-        # transcriber = [Keyword("if"), ...]
-        # infer_expansion_type() == "expr"
-        pass
+        var checker = TemplateTypeChecker.create()
+        expect(checker.infer_expansion_type([TemplateToken.Keyword("if")])).to_equal("expr")
+        expect(checker.infer_expansion_type([TemplateToken.Keyword("fn")])).to_equal("item")
+        expect(checker.infer_expansion_type([])).to_equal("unit")
 
 # ============================================================================
 # Macro Checker Integration Tests
@@ -236,74 +268,108 @@ describe "MacroChecker":
     it "registers macro definitions":
         # @req REQ-SSPEC-COMPILER
         step("registers macro definitions")
-        # checker.define_macro("log!", rules)
-        # checker.get_macro("log!").? == true
-        pass
+        var checker = MacroChecker.create()
+        expect(checker.get_macro("log!").is_none()).to_equal(true)
+        expect(checker.define_macro("log!", [expression_rule()])).to_equal(true)
+        expect(checker.get_macro("log!").is_some()).to_equal(true)
 
     it "validates macro rules on registration":
         # @req REQ-SSPEC-COMPILER
         step("validates macro rules on registration")
-        # Invalid rule should fail registration
-        pass
+        var checker = MacroChecker.create()
+        val rule = MacroRule(matcher: duplicate_matcher(), transcriber: [], expansion_type: None)
+        expect(checker.define_macro("bad!", [rule])).to_equal(false)
+        expect(checker.get_macro("bad!").is_none()).to_equal(true)
+        expect(checker.get_errors()[0]).to_equal("In macro 'bad!': Duplicate parameter '$x'")
 
     it "checks macro calls":
         # @req REQ-SSPEC-COMPILER
         step("checks macro calls")
-        # checker.check_call(call) == MacroCheckResult.Ok(...)
-        pass
+        var checker = MacroChecker.create()
+        expect(checker.define_macro("log!", [expression_rule()])).to_equal(true)
+        val call = MacroCall(name: "log!", args: expression_args(), span: None)
+        val result = checker.check_call(call)
+        var kind = ""
+        match result:
+            case Ok(value): kind = value
+            case _: kind = "error"
+        expect(kind).to_equal("expr")
 
     it "reports undefined macros":
         # @req REQ-SSPEC-COMPILER
         step("reports undefined macros")
-        # checker.check_call(undefined_call)
-        # == MacroCheckResult.UndefinedMacro(...)
-        pass
+        var checker = MacroChecker.create()
+        val call = MacroCall(name: "missing!", args: [], span: None)
+        val result = checker.check_call(call)
+        var missing = false
+        match result:
+            case UndefinedMacro(_): missing = true
+            case _: missing = false
+        expect(missing).to_equal(true)
 
     it "reports no matching rule":
         # @req REQ-SSPEC-COMPILER
         step("reports no matching rule")
-        # Wrong number of args
-        # == MacroCheckResult.NoMatchingRule(...)
-        pass
+        var checker = MacroChecker.create()
+        expect(checker.define_macro("pair!", [expression_rule()])).to_equal(true)
+        val call = MacroCall(name: "pair!", args: [], span: None)
+        val result = checker.check_call(call)
+        var mismatch = false
+        match result:
+            case NoMatchingRule(name, args): mismatch = name == "pair!" and args.len() == 0
+            case _: mismatch = false
+        expect(mismatch).to_equal(true)
 
 describe "MacroDef":
     it "creates macro with rules":
         # @req REQ-SSPEC-COMPILER
         step("creates macro with rules")
-        # def = MacroDef.create("test!")
-        # def.add_rule(rule)
-        # def.rules.len() == 1
-        pass
+        var definition = MacroDef.create("test!")
+        expect(definition.rules.len()).to_equal(0)
+        definition.add_rule(expression_rule())
+        expect(definition.rules.len()).to_equal(1)
+        expect(definition.rules[0].matcher.len()).to_equal(1)
 
     it "supports hygienic flag":
         # @req REQ-SSPEC-COMPILER
         step("supports hygienic flag")
-        # def.set_unhygienic()
-        # def.is_hygienic == false
-        pass
+        var definition = MacroDef.create("test!")
+        expect(definition.is_hygienic).to_equal(true)
+        definition.set_unhygienic()
+        expect(definition.is_hygienic).to_equal(false)
 
     it "supports export levels":
         # @req REQ-SSPEC-COMPILER
         step("supports export levels")
-        # def.set_export(2)  # public
-        # def.export_level == 2
-        pass
+        var definition = MacroDef.create("test!")
+        expect(definition.export_level).to_equal(0)
+        definition.set_export(2)
+        expect(definition.export_level).to_equal(2)
 
 describe "MacroCheckResult":
     it "checks success":
         # @req REQ-SSPEC-COMPILER
         step("checks success")
-        # result = MacroCheckResult.Ok("expr")
-        # result.is_ok() == true
-        # result.get_type() == Some("expr")
-        pass
+        var checker = MacroChecker.create()
+        val rule = MacroRule(matcher: [], transcriber: [TemplateToken.Keyword("let")], expansion_type: None)
+        expect(checker.define_macro("declare!", [rule])).to_equal(true)
+        val call = MacroCall(name: "declare!", args: [], span: None)
+        val result = checker.check_call(call)
+        var statement = false
+        match result:
+            case Ok(kind): statement = kind == "stmt"
+            case _: statement = false
+        expect(statement).to_equal(true)
 
-    it "formats errors":
+    it "preserves type error details":
         # @req REQ-SSPEC-COMPILER
-        step("formats errors")
-        # result = MacroCheckResult.TypeError("...")
-        # result.get_error().? == true
-        pass
+        step("preserves type error details")
+        val result = MacroCheckResult.TypeError("expected an expression")
+        var message = ""
+        match result:
+            case TypeError(detail): message = detail
+            case _: message = "unexpected result"
+        expect(message).to_equal("expected an expression")
 
 # ============================================================================
 # Real-World Pattern Tests
@@ -313,58 +379,90 @@ describe "real-world macro patterns":
     it "validates println! style macro":
         # @req REQ-SSPEC-COMPILER
         step("validates println! style macro")
-        # println!("Hello, {}!", name)
-        # Format string + variadic args
-        pass
+        var checker = TemplateTypeChecker.create()
+        val fmt = TemplateToken.Param("fmt", FragmentKind.Literal)
+        val arg = TemplateToken.Param("arg", FragmentKind.Expr)
+        val rest = TemplateToken.Repetition([arg], ",", RepetitionKind.ZeroOrMore)
+        val tokens = [fmt, TemplateToken.Punct(","), rest]
+        expect(checker.check_rule(tokens, tokens)).to_equal(true)
+        expect(checker.validator.params["arg"].repetition_depth).to_equal(1)
 
     it "validates vec! style macro":
         # @req REQ-SSPEC-COMPILER
         step("validates vec! style macro")
-        # vec![1, 2, 3]
-        # Comma-separated repetition
-        pass
+        var checker = TemplateTypeChecker.create()
+        val item = TemplateToken.Param("item", FragmentKind.Expr)
+        val items = TemplateToken.Repetition([item], ",", RepetitionKind.ZeroOrMore)
+        val group = TemplateToken.Group("[", [items])
+        expect(checker.check_rule([items], [group])).to_equal(true)
+        expect(checker.validator.params["item"].repetition_depth).to_equal(1)
 
     it "validates match! style macro":
         # @req REQ-SSPEC-COMPILER
         step("validates match! style macro")
-        # match! { $e:expr, $( $p:pat => $body:expr ),* }
-        pass
+        var checker = TemplateTypeChecker.create()
+        val value = TemplateToken.Param("value", FragmentKind.Expr)
+        val pattern = TemplateToken.Param("pattern", FragmentKind.Pat)
+        val body = TemplateToken.Param("body", FragmentKind.Expr)
+        val arm = [pattern, TemplateToken.Punct("=>"), body]
+        val arms = TemplateToken.Repetition(arm, ",", RepetitionKind.ZeroOrMore)
+        val tokens = [value, TemplateToken.Punct(","), arms]
+        expect(checker.check_rule(tokens, tokens)).to_equal(true)
+        expect(checker.validator.params["pattern"].repetition_depth).to_equal(1)
 
     it "validates derive! style macro":
         # @req REQ-SSPEC-COMPILER
         step("validates derive! style macro")
-        # @derive(Debug)
-        # Attribute-like macro
-        pass
+        var checker = TemplateTypeChecker.create()
+        val name = TemplateToken.Param("name", FragmentKind.Ident)
+        val attrs = TemplateToken.Group("(", [name])
+        val output = [TemplateToken.Keyword("struct"), name]
+        expect(checker.check_rule([attrs], output)).to_equal(true)
+        expect(checker.infer_expansion_type(output)).to_equal("item")
 
 # ============================================================================
 # Error Message Tests
 # ============================================================================
 
 describe "error messages":
-    it "provides clear undefined macro error":
+    it "reports the exact undefined macro name":
         # @req REQ-SSPEC-COMPILER
-        step("provides clear undefined macro error")
-        # "Undefined macro: unknown!"
-        pass
+        step("reports the exact undefined macro name")
+        var checker = MacroChecker.create()
+        val call = MacroCall(name: "unknown!", args: expression_args(), span: None)
+        val result = checker.check_call(call)
+        var reported = ""
+        match result:
+            case UndefinedMacro(name): reported = name
+            case _: reported = "wrong variant"
+        expect(reported).to_equal("unknown!")
 
     it "provides clear duplicate param error":
         # @req REQ-SSPEC-COMPILER
         step("provides clear duplicate param error")
-        # "Duplicate parameter '$x'"
-        pass
+        var validator = TemplateValidator.create()
+        expect(validator.validate_matcher(duplicate_matcher())).to_equal(false)
+        expect(validator.get_errors()[0].message).to_equal("Duplicate parameter '$x'")
 
     it "provides clear follow-set error":
         # @req REQ-SSPEC-COMPILER
         step("provides clear follow-set error")
-        # "'expr' cannot follow 'stmt'"
-        pass
+        var validator = TemplateValidator.create()
+        val stmt = TemplateToken.Param("s", FragmentKind.Stmt)
+        val expr = TemplateToken.Param("x", FragmentKind.Expr)
+        expect(validator.validate_matcher([stmt, expr])).to_equal(false)
+        val error = validator.get_errors()[0]
+        expect(error.message.contains("cannot follow")).to_equal(true)
+        expect(error.span).to_equal(Some(1))
 
     it "provides clear hygiene error":
         # @req REQ-SSPEC-COMPILER
         step("provides clear hygiene error")
-        # "Macro binding 'x' shadows existing binding"
-        pass
+        var transformer = HygieneTransformer.create()
+        transformer.start_expansion()
+        transformer.bind("x")
+        val warning = transformer.check_hygiene_violation("x")
+        expect(warning).to_equal(Some("Macro binding 'x' shadows existing binding"))
 
 # ============================================================================
 # Exports
