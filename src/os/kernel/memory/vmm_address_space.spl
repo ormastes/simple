@@ -185,6 +185,36 @@ fn vmm_clone_kernel_low_private(user_phys_root: u64) -> bool:
     _write_pte(user_pml4_virt, 0, new_pdpt_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER)
     true
 
+fn vmm_kernel_low_identity_mapped_in(user_phys_root: u64) -> bool:
+    """Verify that `user_phys_root` maps the kernel's low identity window.
+
+    Compares translations rather than raw PML4[0] equality: a private PML4[0]
+    PDPT cloned by `vmm_clone_kernel_low_private` has a distinct physical
+    address and PTE_USER set, yet its PDPT[0] still resolves the kernel's low
+    identity window.
+    """
+    if user_phys_root == 0 or user_phys_root == 1:
+        return false
+    val kernel_root = vmm_kernel_pml4_phys()
+    if kernel_root == 0:
+        return false
+    val kernel_pml4e0 = _read_pte(_phys_to_virt(kernel_root), 0)
+    val user_pml4e0 = _read_pte(_phys_to_virt(user_phys_root), 0)
+    if not _pte_is_present(kernel_pml4e0) or not _pte_is_present(user_pml4e0):
+        return false
+    if _pte_phys_addr(kernel_pml4e0) == _pte_phys_addr(user_pml4e0):
+        return true
+    val kernel_pdpte0 = _read_pte(_phys_to_virt(_pte_phys_addr(kernel_pml4e0)), 0)
+    val user_pdpte0 = _read_pte(_phys_to_virt(_pte_phys_addr(user_pml4e0)), 0)
+    if not _pte_is_present(kernel_pdpte0) or not _pte_is_present(user_pdpte0):
+        return false
+    if _pte_phys_addr(kernel_pdpte0) == _pte_phys_addr(user_pdpte0):
+        return true
+    val kernel_pde0 = _read_pte(_phys_to_virt(_pte_phys_addr(kernel_pdpte0)), 0)
+    val user_pde0 = _read_pte(_phys_to_virt(_pte_phys_addr(user_pdpte0)), 0)
+    _pte_is_present(kernel_pde0) and _pte_is_present(user_pde0) and
+        _pte_phys_addr(kernel_pde0) == _pte_phys_addr(user_pde0)
+
 fn _privatize_entry(table_virt: u64, index: u64) -> u64:
     """Ensure table_virt[index] points at a PRIVATE next-level table this AS
     owns, privatizing shared kernel structure copy-on-map:

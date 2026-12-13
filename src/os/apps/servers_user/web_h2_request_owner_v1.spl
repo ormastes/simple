@@ -6,7 +6,7 @@
 use std.http.h2.h2_frame.{H2Frame, H2HeadersFrame, H2ContinuationFrame, H2DataFrame, H2RstStreamFrame, H2_FLAG_END_HEADERS, H2_FLAG_END_STREAM}
 use std.http.h2.h2_hpack.{HpackEntry, HpackTable, hpack_static_table}
 use std.common.string_core.{bytes_to_text}
-use std.common.hpack.huffman_h2.{hpack_huffman_decode_bounded}
+use std.common.hpack.huffman_h2.{hpack_huffman_decode}
 use os.apps.servers_user.http1_request_frame_owner.{http1_host_authority_is_valid, http1_origin_form_target_is_valid}
 use os.apps.servers_user.web_h2_response_authority_v1.{WebH2ResponseOwnerBindingV1, WebH2ResponseAdmissionReceiptV1, WebH2ResponseAuthorityStateV1, web_h2_response_authority_revoke_all_v1}
 
@@ -61,6 +61,19 @@ enum WebH2DecodeResultV1:
     Ok(WebH2DecodeOkV1)
     Rejected(reason: text)
     Overflow(reason: text)
+
+fn _hpack_huffman_decode_bounded(data: [u8], start: i64, length: i64, max_decoded_bytes: i64) -> Result<[u8], text>:
+    if length < 0 or max_decoded_bytes < 0:
+        return Err("hpack-huffman-invalid-length")
+    if length > max_decoded_bytes:
+        return Err("hpack-huffman-string-overflow")
+    val decoded = hpack_huffman_decode(data, start, length)
+    if decoded.is_err():
+        return Err(decoded.unwrap_err())
+    val bytes = decoded.unwrap()
+    if bytes.len().to_i64() > max_decoded_bytes:
+        return Err("hpack-huffman-string-overflow")
+    Ok(bytes)
 
 fn _request_result(status: WebH2RequestFrameStatusV1, blocker: text) -> WebH2RequestFrameResultV1:
     WebH2RequestFrameResultV1(status: status, events: [], response_admissions: [], blocker: blocker)
@@ -276,7 +289,7 @@ pub class WebH2RequestOwnerV1:
         val start = offset + decoded.1
         if start > data.len().to_i64() or decoded.0 > data.len().to_i64() - start: return ("", 0, "truncated-hpack-string")
         if (data[offset] & 0x80) != 0:
-            val huffman = hpack_huffman_decode_bounded(data, start, decoded.0, WEB_H2_MAX_HEADER_STRING_V1)
+            val huffman = _hpack_huffman_decode_bounded(data, start, decoded.0, WEB_H2_MAX_HEADER_STRING_V1)
             if not huffman.is_ok(): return ("", 0, huffman.unwrap_err())
             return (bytes_to_text(huffman.unwrap()), decoded.1 + decoded.0, "")
         val bytes = data.slice(start.to_u64(), (start + decoded.0).to_u64())
