@@ -1,11 +1,11 @@
 # `rt_heap_ref_wellformed` was landed, then lost to the 08-26 stale-snapshot clobber — docs survived, code did not
 
 - **Filed:** 2026-08-31
-- **Status:** OPEN — restoration in progress
+- **Status:** CLOSED on release/1.0.0 (2026-12-13). See restoration evidence below.
 - **Severity:** a shipped fix is absent from `main` while the tree still documents it as present
 - **Causes:** `stage2_positional_entry_segv_module_surfaces_null_2026-08-31.md`
 
-## Summary
+## Original report (2026-08-31)
 
 `57271d9ba49` (2026-08-23) landed a runtime formation probe and fail-closed HIR
 guards across 9 code files. `4edef8fab8e` (2026-08-26, "feat: snapshot current
@@ -108,3 +108,29 @@ missing.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 restoration-in-progress record owned by the stale-snapshot restoration lane; not a bounded side-fix (docs survived, code did not - needs the original implementation context).
+
+## Restoration evidence on release/1.0.0 (2026-12-13)
+
+Commit `88aac2ffe28` already contains the C formation probe and both HIR
+guard sites. At `a3dcdaf744e`, the Linux x86_64 interpreter library harness
+passed both source-contract suites.
+
+- `test/01_unit/runtime/heap_ref_wellformed_probe_spec.spl` passed 14/14.
+  It checks provider definitions, ABI declarations, symbol registration
+  and bootstrap self-check wiring.
+- `test/02_integration/compiler/driver/hir_entry_payload_formation_guard_spec.spl`
+  passed 8/8. It checks both driver guards and their named failure paths.
+
+A focused build of `runtime_native.c` with
+`src/runtime/test/rt_heap_ref_wellformed_selfcheck.c` passed 26/26 checks.
+The added cases require every tag on addresses 4088–4095 to fail and
+every tag on addresses 4096–4103 to pass. Run from the repository root with Clang and LLD.
+
+```sh
+TMPDIR=$(mktemp -d) || exit 1
+cc -O0 -DSIMPLE_CORE_C_STANDALONE=1 -Wl,--threads=1 -ffunction-sections -fdata-sections -Wl,--gc-sections -Isrc/runtime src/runtime/runtime_native.c src/runtime/test/rt_heap_ref_wellformed_selfcheck.c -lm -lpthread -o "$TMPDIR/heapcheck"
+"$TMPDIR/heapcheck"
+```
+
+This closes the missing-code report only. Stage 2 admission was not run.
+The origin of a zero payload remains a separate question.
