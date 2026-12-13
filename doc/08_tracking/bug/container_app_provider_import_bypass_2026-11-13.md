@@ -54,6 +54,6 @@ four build-scheduler workers, delete their baseline lines, and keep
 `check-container-provider-imports.shs` now FAILS on release/1.0.0 with two new
 importers not in the baseline: `src/app/macos_sandbox_worker/host_main.spl` and
 `worker_main.spl` (both import `providers.macos.native_admission_v1` and
-`providers.macos.worker_protocol_v1`, added by the 2026-12-06..10 macOS lane).
+`providers.macos.worker_protocol_v1`, added 2026-12-05 by bb6ba96e107; log: `C:/dev/keep/sweep-logs/goal-rows/container_provider_imports.log`).
 Needs an owner decision: a public facade for the worker protocol, or an exempt
 rule for provider-owned worker binaries. The baseline was not extended.
