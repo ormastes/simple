@@ -4,9 +4,9 @@
 # - BUG-CRANELIFT-TRAIT-F32-ARG-WRONG-20261209 (trait virtual call f32 ABI)
 use std.spec.{describe, it, expect}
 use std.spec.step
-use std.io_runtime.{write_file, file_exists, env_get, env_set_process}
+use std.io_runtime.{file_exists, env_get}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
-use app.io.process_ops.{process_run_timeout}
+use test.helpers.backend_mode_probe.{run_backend_probe, backend_probe_matches}
 
 fn binary() -> text:
     val env_bin = env_get("SIMPLE_BINARY") ?? ""
@@ -14,12 +14,9 @@ fn binary() -> text:
     if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
 
 fn run_src(tag: text, src: text, mode: text) -> (text, i64):
-    val file = get_temp_dir().replace("\\", "/") + "/float_backend_parity_" + tag + ".spl"
-    val _w = write_file(file, src)
-    val _e = env_set_process("SIMPLE_EXECUTION_MODE", mode)
-    val (out, err, rc) = process_run_timeout(binary(), [file], 300000)
-    val _r = env_set_process("SIMPLE_EXECUTION_MODE", "")
-    (out + err, rc)
+    val file = get_temp_dir().replace("\\", "/") + "/float_backend_parity_" + tag + "_" + mode + ".spl"
+    val (out, _err, rc) = run_backend_probe(binary(), file, src, mode)
+    (out, rc)
 
 enum Payload:
     A(f32)
@@ -105,6 +102,13 @@ describe "Cranelift float backend parity":
         expect((use_shape(sq, g) as f64) == 2.8125).to_equal(true)
 
 describe "interpreter and JIT agree on float backend shapes":
+    it "rejects a fallback engine even when both result streams agree":
+        step("Check backend markers independently of arithmetic results")
+        expect(backend_probe_matches("backend=jit\ntrue\n", "interpreter")).to_equal(false)
+        expect(backend_probe_matches("backend=interpreter\ntrue\n", "jit")).to_equal(false)
+        expect(backend_probe_matches("true\n", "jit")).to_equal(false)
+        expect(backend_probe_matches("backend=jit\ntrue\n", "jit")).to_equal(true)
+
     it "prints identical boolean results under both execution modes":
         # @req REQ-SSPEC-UNIT
         step("prints identical boolean results under both execution modes")
@@ -112,4 +116,5 @@ describe "interpreter and JIT agree on float backend shapes":
         val (oj, rcj) = run_src("p", PROBE, "jit")
         expect(rci).to_equal(0)
         expect(rcj).to_equal(0)
+        expect(oi.trim()).to_equal("true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue")
         expect(oi).to_equal(oj)
