@@ -214,11 +214,10 @@ fn rebinding_holder_written_while_another_container_holds_the_source_copies() {
     assert_eq!(copies_in(&src, "f"), 1);
 }
 
-/// Open (positive-mutation rule): a struct holder copied into another
-/// binding or a container is not a write, so no copy is planned; the shallow
-/// struct copy then shares the array (bug doc, open list).
+/// A struct holder bound to another name (`var q3 = p3`) shares the array
+/// it holds (shallow struct copy), so a write through `q3` copies the source.
 #[test]
-fn struct_holder_copied_then_written_keeps_no_copy() {
+fn struct_holder_rebound_then_written_copies_the_source() {
     let bound = with_p(
         "fn f() -> i64:
     var a3 = [1, 2, 3]
@@ -228,7 +227,7 @@ fn struct_holder_copied_then_written_keeps_no_copy() {
     a3[0]
 ",
     );
-    assert_eq!(copies_in(&bound, "f"), 0);
+    assert_eq!(copies_in(&bound, "f"), 1);
 }
 
 /// Re-review w_lit_store: storing a parameter into literals and element
