@@ -996,7 +996,13 @@ pub fn driver_missing_bare_import_error_v1(required: [text], spelling: text, own
             return "unresolved import '{spelling}' (used in {owner}): no source file found for this module path"
     ""
 
-fn _driver_scan_import_paths_v1(content: text, required_bare_only: bool) -> [text]:
+fn _driver_scan_import_paths_v1(source: text, required_bare_only: bool) -> [text]:
+    # Preserve indentation and byte offsets for the candidate cursor. Only
+    # copy a source when a keyword is followed by a tab.
+    var content = source
+    if source.contains("\t") and (source.contains("use\t") or source.contains("import\t") or
+            source.contains("from\t") or source.contains("export\t") or source.contains("pub\t") or source.contains("lazy\t")):
+        content = source.replace("\t", " ")
     # Whole-content early-out, mirroring the `mod `/`export ` gate in
     # _driver_entry_sibling_paths below: a file with no use/import keyword at all
     # cannot contribute, and one `contains` beats splitting it into lines.
@@ -1043,15 +1049,17 @@ fn _driver_scan_import_paths_v1(content: text, required_bare_only: bool) -> [tex
         if required_bare_only and (scan_line.starts_with(" ") or scan_line.starts_with("\t")):
             continue
         val line = scan_line.trim()
+        var declaration = line
+        if line.starts_with("pub "):
+            declaration = line.substring(4).trim()
+        elif line.starts_with("export "):
+            declaration = line.substring(7).trim()
+        val is_use = declaration.starts_with("use ")
         var tail: text = ""
-        if line.starts_with("pub use "):
-            tail = line.substring(8)
-        elif line.starts_with("export use "):
-            tail = line.substring(11)
-        elif line.starts_with("use "):
-            tail = line.substring(4)
+        if is_use:
+            tail = declaration.substring(4).trim()
         elif line.starts_with("import "):
-            tail = line.substring(7)
+            tail = line.substring(7).trim()
         elif line.starts_with("from "):
             # The parser accepts `from M import {names}`. Keep M in the
             # closure just like `use M.{names}`, including relative paths.
@@ -1142,8 +1150,7 @@ fn _driver_scan_import_paths_v1(content: text, required_bare_only: bool) -> [tex
         while module_path.ends_with("."):
             module_path = module_path[0:module_path.len() - 1]
         if required_bare_only:
-            if module_path.contains(".") or not (line.starts_with("use ") or
-                    line.starts_with("pub use ") or line.starts_with("export use ")):
+            if module_path.contains(".") or not is_use:
                 continue
             if not tail.starts_with(module_path + ".{") and not tail.starts_with(module_path + ".("):
                 continue
