@@ -1,0 +1,51 @@
+"""Verify interface cache dependency selection after multibyte source text."""
+use std.spec.*
+use compiler.driver.cache.native_interface_slice.{native_interface_decls_v1, native_interface_slice_digest_v1, native_interface_whole_digest_v1}
+
+fn selected_digest(source: text) -> text:
+    val decls = native_interface_decls_v1(source)
+    native_interface_slice_digest_v1(decls, native_interface_whole_digest_v1(decls), true, ["render"])
+
+describe "Native interface UTF-8 scans":
+    it "retains the return type after a multibyte default and skips the function body":
+        val source = "fn render(label: text = \"東京📄東京📄\") -> Theme:\n    hidden()\nstruct Next:\n    n: i64"
+        val decls = native_interface_decls_v1(source)
+        expect(decls.len()).to_equal(2)
+        expect(decls[0].tokens.contains("Theme")).to_equal(true)
+        expect(decls[0].tokens.contains("hidden")).to_equal(false)
+        expect(decls[1].names).to_equal(["Next"])
+
+    it "binds grouped imports and aliases after multibyte package names":
+        val decls = native_interface_decls_v1("use 東京.資料.{{Card as View, Theme}}\nuse 東京.資料.Icon")
+        expect(decls.len()).to_equal(2)
+        expect(decls[0].names).to_equal(["View", "Theme"])
+        expect(decls[1].names).to_equal(["Icon"])
+
+    it "invalidates a dependent slice but ignores unrelated fields":
+        val prefix = "fn render(label: text = \"東京📄東京📄\") -> Theme:\n    pass\nstruct Theme:\n    color: "
+        val original = selected_digest(prefix + "i32\nstruct Other:\n    x: i32")
+        val changed = selected_digest(prefix + "i64\nstruct Other:\n    x: i32")
+        val unrelated = selected_digest(prefix + "i32\nstruct Other:\n    x: i64")
+        expect(original == changed).to_equal(false)
+        expect(original).to_equal(unrelated)
+
+    it "recognizes aliases and restricted visibility after multibyte qualifiers":
+        val decls = native_interface_decls_v1("use 東京.資料.Icon as Symbol\npub(東京) fn draw():\n    pass")
+        expect(decls[0].names).to_equal(["Symbol"])
+        expect(decls[1].names).to_equal(["draw"])
+
+    it "keeps multiline text out of headers and scans the following declaration":
+        val source = "val DOC = \"\"\"資料\nfn fake():\n説明\"\"\"\nfn real(\n    label: text = \"文字(\",\n    data: Theme):\n    hidden()"
+        val decls = native_interface_decls_v1(source)
+        expect(decls.len()).to_equal(2)
+        expect(decls[1].names).to_equal(["real"])
+        expect(decls[1].tokens.contains("Theme")).to_equal(true)
+        expect(decls[1].tokens.contains("hidden")).to_equal(false)
+
+    it "invalidates only consumers that use the re-pointed import":
+        val first = "use 東京.資料.Icon\n"
+        val second = "use 台北.資料.Icon\n"
+        val used = "fn render() -> Icon:\n    pass"
+        val unused = "fn render() -> i64:\n    pass"
+        expect(selected_digest(first + used) == selected_digest(second + used)).to_equal(false)
+        expect(selected_digest(first + unused)).to_equal(selected_digest(second + unused))
