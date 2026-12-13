@@ -507,3 +507,55 @@ fn f() -> i64:
     );
     assert_eq!(copies_in(&s, "f"), 1);
 }
+
+/// review8 n1 / n4 / n5: a holder stored into a struct field (directly or
+/// through a call returning the struct), then written through the struct or
+/// a projection of it, still reaches the source: the `[a]` store copies.
+#[test]
+fn holder_stored_into_struct_field_then_written_copies_the_source() {
+    const H: &str = "struct H:\n    rows: [[i64]]\n    n: i64\n\n";
+    let n1 = format!(
+        "{H}fn f() -> i64:
+    var a = [1, 2, 3]
+    var rows: [[i64]] = [a]
+    var h = H(rows: rows, n: 0)
+    h.rows[0][0] = 9
+    a[0]
+"
+    );
+    let n4 = format!(
+        "{H}fn f() -> i64:
+    var a = [1, 2, 3]
+    var rows: [[i64]] = [a]
+    var h = H(rows: rows, n: 0)
+    var r3 = h.rows
+    r3[0][0] = 9
+    a[0]
+"
+    );
+    let n5 = format!(
+        "{H}fn mk(r: [[i64]]) -> H:
+    H(rows: r, n: 1)
+
+fn f() -> i64:
+    var a = [1, 2, 3]
+    var rows: [[i64]] = [a]
+    var h = mk(rows)
+    h.rows[0][0] = 9
+    a[0]
+"
+    );
+    for src in [n1, n4, n5] {
+        assert!(copies_in(&src, "f") >= 1, "{src}");
+    }
+    let untouched = format!(
+        "{H}fn f() -> i64:
+    var a = [1, 2, 3]
+    var rows: [[i64]] = [a]
+    var h = H(rows: rows, n: 0)
+    h.n = 4
+    a[0] + h.rows.len()
+"
+    );
+    assert_eq!(copies_in(&untouched, "f"), 0);
+}

@@ -304,9 +304,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 // `var al = st`: a shallow copy shares what it holds), is
                 // written below the slot.
                 *h != r
-                    && holder_names(*h, rest, frames)
+                    && holder_names(*h, slot, rest, frames)
                         .into_iter()
-                        .any(|n| self.after(n, Probe::Changes(slot, true), rest, frames))
+                        .any(|(n, s)| self.after(n, Probe::Changes(&s, true), rest, frames))
             }) && (self.after(r, Probe::Mentions, rest, frames)
                     // `val p = P(arr: a); b = a; b[0] = 9`: another container
                     // already holds the buffer the new holder writes.
@@ -564,35 +564,102 @@ fn is_scalar(ty: TypeId) -> bool {
     )
 }
 
-/// `h` plus every local bound to it, transitively, in the code after the
-/// store: `val n = m` / `n = m` for a tracked `m`, or the non-scalar result
-/// of a call taking a tracked `m` as an argument or receiver (`first(rows)`
-/// may return it). A fixpoint over rebinding chains (`r2 = rows; r3 = r2`).
-fn holder_names(h: usize, rest: &[HirStmt], frames: &[Frame<'_>]) -> Vec<usize> {
-    fn binds_from(v: &HirExpr, set: &[usize]) -> bool {
-        let tracked = |e: &HirExpr| matches!(e.kind, HirExprKind::Local(m) if set.contains(&m));
+/// `(h, slot)` plus every `(local, path to the stored slot)` that comes to
+/// hold the same slot, transitively, in the code after the store:
+/// * `n = m` -> `(n, slot_m)`; `n = m.f` / `n = m[i]` along the slot path ->
+///   the rest of the path (`r3 = h.rows`);
+/// * `n = H(f: m, ..)` / `[m]` / `{k: m}` / `Some(m)` -> the field / element
+///   step then `slot_m` (`h = H(rows: rows)`);
+/// * the non-scalar result of a call taking `m` (`first(rows)`, `mk(rows)`)
+///   -> `slot_m` and `[Any] ++ slot_m` (it may return `m` or wrap it).
+/// A fixpoint over rebinding chains (`r2 = rows; r3 = r2`).
+fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) -> Vec<(usize, Vec<Pat>)> {
+    type Set = Vec<(usize, Vec<Pat>)>;
+    fn slots_of(set: &Set, m: usize) -> Vec<Vec<Pat>> {
+        set.iter().filter(|(x, _)| *x == m).map(|(_, p)| p.clone()).collect()
+    }
+    fn prepend(step: Pat, p: &[Pat]) -> Vec<Pat> {
+        let mut out = vec![step];
+        out.extend_from_slice(p);
+        out
+    }
+    /// Slots a value `v` holds, given the tracked set.
+    fn held(v: &HirExpr, set: &Set) -> Vec<Vec<Pat>> {
+        if is_scalar(v.ty) {
+            return Vec::new();
+        }
         match &v.kind {
-            HirExprKind::Local(m) => set.contains(m),
-            HirExprKind::Call { args, .. } => !is_scalar(v.ty) && args.iter().any(tracked),
-            HirExprKind::MethodCall { receiver, args, .. } => {
-                !is_scalar(v.ty) && (tracked(receiver) || args.iter().any(tracked))
+            HirExprKind::Local(m) => slots_of(set, *m),
+            HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } => {
+                let Some((m, proj)) = place_pats(v) else {
+                    return Vec::new();
+                };
+                slots_of(set, m)
+                    .into_iter()
+                    .filter_map(|p| {
+                        if pats_prefix(&proj, &p) {
+                            Some(p[proj.len()..].to_vec())
+                        } else if pats_prefix(&p, &proj) {
+                            // The value IS (inside) the stored buffer.
+                            Some(Vec::new())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
             }
-            _ => false,
+            HirExprKind::StructInit { fields, .. } => fields
+                .iter()
+                .enumerate()
+                .flat_map(|(i, f)| held(f, set).into_iter().map(move |p| prepend(Pat::Field(i), &p)))
+                .collect(),
+            HirExprKind::Array(items) => items
+                .iter()
+                .flat_map(|f| held(f, set).into_iter().map(|p| prepend(Pat::Index, &p)))
+                .collect(),
+            HirExprKind::Dict(pairs) => pairs
+                .iter()
+                .flat_map(|(_, f)| held(f, set).into_iter().map(|p| prepend(Pat::Any, &p)))
+                .collect(),
+            HirExprKind::Call { func, args } if is_wrap_ctor(func) => args
+                .iter()
+                .flat_map(|f| held(f, set).into_iter().map(|p| prepend(Pat::Any, &p)))
+                .collect(),
+            HirExprKind::Call { args, .. } => args
+                .iter()
+                .flat_map(|a| held(a, set))
+                .flat_map(|p| [prepend(Pat::Any, &p), p])
+                .collect(),
+            HirExprKind::MethodCall { receiver, args, .. } => std::iter::once(&**receiver)
+                .chain(args.iter())
+                .flat_map(|a| held(a, set))
+                .flat_map(|p| [prepend(Pat::Any, &p), p])
+                .collect(),
+            _ => Vec::new(),
         }
     }
-    fn walk(list: &[HirStmt], set: &mut Vec<usize>) {
+    fn add(set: &mut Set, n: usize, slots: Vec<Vec<Pat>>) {
+        for p in slots {
+            if !set.iter().any(|(x, q)| *x == n && *q == p) {
+                set.push((n, p));
+            }
+        }
+    }
+    fn walk(list: &[HirStmt], set: &mut Set) {
         for s in list {
             match s {
                 HirStmt::Let {
                     local_index,
                     value: Some(v),
                     ..
-                } if binds_from(v, set) && !set.contains(local_index) => set.push(*local_index),
-                HirStmt::Assign { target, value } if binds_from(value, set) => {
+                } => {
+                    let slots = held(v, set);
+                    add(set, *local_index, slots);
+                }
+                HirStmt::Assign { target, value } => {
                     if let HirExprKind::Local(n) = target.kind {
-                        if !set.contains(&n) {
-                            set.push(n);
-                        }
+                        let slots = held(value, set);
+                        add(set, n, slots);
                     }
                 }
                 _ => {}
@@ -602,7 +669,7 @@ fn holder_names(h: usize, rest: &[HirStmt], frames: &[Frame<'_>]) -> Vec<usize> 
             }
         }
     }
-    let mut set = vec![h];
+    let mut set: Set = vec![(h, slot.to_vec())];
     loop {
         let before = set.len();
         walk(rest, &mut set);
@@ -612,6 +679,8 @@ fn holder_names(h: usize, rest: &[HirStmt], frames: &[Frame<'_>]) -> Vec<usize> 
                 walk(b, &mut set);
             }
         }
+        // Bound the path growth of self-feeding chains (`x = [x]` in a loop).
+        set.retain(|(_, p)| p.len() <= 8);
         if set.len() == before {
             return set;
         }
