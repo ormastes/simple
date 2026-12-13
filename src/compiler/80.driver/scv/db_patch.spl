@@ -213,8 +213,26 @@ fn db_patch_bytes(patch: DbPatch) -> Result<[u8], text>:
     payload = payload + db_canonical_text(patch.provenance)?
     db_domain_bytes("patch", db_frame(9u8, payload))
 
+# Process-private memo: the digest is a pure function of the whole patch value
+# (claimed batch_id/payload_digest included as inputs). Reused only for a
+# deep-equal patch after a successful computation; db_patch_validate still
+# compares it with the claimed identity on every call.
+struct _DbPatchDigestMemo:
+    patch: DbPatch
+    digest: text
+
+var _db_patch_digest_memo: [_DbPatchDigestMemo] = []
+
 fn db_patch_digest(patch: DbPatch) -> Result<text, text>:
-    Ok(sha256_u8_hex(db_patch_bytes(patch)?))
+    for entry in _db_patch_digest_memo:
+        if entry.patch == patch: return Ok(entry.digest)
+    val digest = sha256_u8_hex(db_patch_bytes(patch)?)
+    var retained: [_DbPatchDigestMemo] = []
+    val skip = if _db_patch_digest_memo.len() > 15: _db_patch_digest_memo.len() - 15 else: 0
+    for index in skip.._db_patch_digest_memo.len(): retained.push(_db_patch_digest_memo[index])
+    retained.push(_DbPatchDigestMemo(patch: patch, digest: digest))
+    _db_patch_digest_memo = retained
+    Ok(digest)
 
 fn db_patch_seal(patch: DbPatch) -> Result<DbPatch, text>:
     """Set content identity only. This does not authenticate or authorize the patch."""

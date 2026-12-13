@@ -138,7 +138,28 @@ fn _db_page_kind(kind: DbPageKind) -> [u8]:
         DbPageKind.HighWater(value): db_frame(4u8, db_u64_bytes(value))
         DbPageKind.Alias: db_frame(5u8, [])
 
+# Process-private memo: db_page_encode is a pure function of (page, quota). An
+# entry is reused only for deep-equal inputs after a successful encode, so every
+# caller still hashes the exact bytes and compares them with its pinned digest.
+struct _DbPageEncodeMemo:
+    page: DbRecordPage
+    quota: DbPageQuota
+    bytes: [u8]
+
+var _db_page_encode_memo: [_DbPageEncodeMemo] = []
+
 fn db_page_encode(page: DbRecordPage, quota: DbPageQuota) -> Result<[u8], text>:
+    for entry in _db_page_encode_memo:
+        if entry.page == page and entry.quota == quota: return Ok(entry.bytes)
+    val bytes = _db_page_encode_compute(page, quota)?
+    var retained: [_DbPageEncodeMemo] = []
+    val skip = if _db_page_encode_memo.len() > 63: _db_page_encode_memo.len() - 63 else: 0
+    for index in skip.._db_page_encode_memo.len(): retained.push(_db_page_encode_memo[index])
+    retained.push(_DbPageEncodeMemo(page: page, quota: quota, bytes: bytes))
+    _db_page_encode_memo = retained
+    Ok(bytes)
+
+fn _db_page_encode_compute(page: DbRecordPage, quota: DbPageQuota) -> Result<[u8], text>:
     val checked = _db_page_quota(quota)?
     if page.records.len() == 0 or (page.records.len() as u64) > quota.max_page_records: return Err("SCVDB_PAGE_RECORD_QUOTA")
     var payload: [u8] = []
