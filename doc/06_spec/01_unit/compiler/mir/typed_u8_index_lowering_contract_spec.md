@@ -31,53 +31,39 @@ Executable MIR contract for layout-neutral checked `[u8]` indexed reads.
 
 #### uses one checked layout-neutral byte read without generic tag decoding
 
-**Manual warnings:**
-- invalid manual visibility metadata: # @manual scenario evidence (expected show, folded, detail, or skip)
-
-
-- uses one checked layout-neutral byte read without generic tag decoding
-   - Expected: _direct_call_count(module, "byte_at", "rt_bytes_u8_at") equals `1`
-   - Expected: _direct_call_count(module, "byte_at", "rt_array_get") equals `0`
-   - Expected: _intrinsic_count(module, "byte_at", "bounds_check") equals `0`
-
+Byte reads call the checked byte getter once. They skip the generic getter, word getter and separate bounds check.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 5 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("uses one checked layout-neutral byte read without generic tag decoding")
 val module = _lower_u8_index_source()
 expect(_direct_call_count(module, "byte_at", "rt_bytes_u8_at")).to_equal(1)
+expect(_direct_call_count(module, "byte_at", "rt_typed_words_u32_at")).to_equal(0)
 expect(_direct_call_count(module, "byte_at", "rt_array_get")).to_equal(0)
 expect(_intrinsic_count(module, "byte_at", "bounds_check")).to_equal(0)
 ```
 
 </details>
 
-#### does not specialize wider element arrays
+#### keeps the checked u32 getter distinct from byte reads
 
-- does not specialize wider element arrays
-   - Expected: _direct_call_count(module, "word_at", "rt_bytes_u8_at") equals `0`
-   - Expected: _direct_call_count(module, "word_at", "rt_array_get") equals `1`
-   - Expected: _intrinsic_count(module, "word_at", "bounds_check") equals `1`
-
+Word reads call the u32 getter once and emit one bounds check. They skip the byte and generic getters.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 5 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("does not specialize wider element arrays")
 val module = _lower_u8_index_source()
 expect(_direct_call_count(module, "word_at", "rt_bytes_u8_at")).to_equal(0)
-expect(_direct_call_count(module, "word_at", "rt_array_get")).to_equal(1)
+expect(_direct_call_count(module, "word_at", "rt_typed_words_u32_at")).to_equal(1)
+expect(_direct_call_count(module, "word_at", "rt_array_get")).to_equal(0)
 expect(_intrinsic_count(module, "word_at", "bounds_check")).to_equal(1)
 ```
 
@@ -85,55 +71,54 @@ expect(_intrinsic_count(module, "word_at", "bounds_check")).to_equal(1)
 
 #### registers the exact runtime ABI and reserves the synthesized name
 
-- registers the exact runtime ABI and reserves the synthesized name
-
+LLVM, Cranelift and WebAssembly must agree on the byte getter. Local symbols with the same spelling receive a private name.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 16 lines folded for reproduction.
+Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("registers the exact runtime ABI and reserves the synthesized name")
-val llvm_lib = file_read("src/compiler/70.backend/backend/llvm_lib_translate.spl")
-val llvm_owner = file_read("src/compiler/50.mir/mir_call_ownership.spl")
+val llvm_lib = file_read("src/plugins/backend_llvm_lib/llvm_lib_translate.spl")
 val cranelift = file_read("src/compiler/70.backend/backend/cranelift_codegen_adapter.spl")
 val llvm_text = file_read("src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl")
-val wasm = file_read("src/compiler/70.backend/backend/wasm/wasm_runtime.spl")
+val wasm = file_read("src/plugins/backend_wasm/wasm/wasm_runtime.spl")
 expect(llvm_lib).to_contain(
     'declare_fn(mod_, "rt_bytes_u8_at", llvm_function_type(i64_ty, [ptr_ty, i64_ty], false))')
 expect(llvm_text).to_contain('declare i64 @rt_bytes_u8_at(ptr, i64)')
 expect(llvm_text).to_contain(
     'self.remember_function_param_types("rt_bytes_u8_at", ["ptr", "i64"])')
-expect(llvm_owner).to_contain('name == "rt_bytes_u8_at"')
+expect(mir_runtime_owned_call_name("rt_bytes_u8_at")).to_equal(true)
+expect(mir_runtime_owned_local_symbol("rt_bytes_u8_at")).to_equal("__simple_local_rt_bytes_u8_at")
+expect(mir_runtime_owned_call_name("user_rt_bytes_u8_at")).to_equal(false)
 expect(cranelift).to_contain('name == "rt_bytes_u8_at"')
 expect(wasm).to_contain(
-    '(import \\"simple\\" \\"rt_bytes_u8_at\\" (func $rt_bytes_u8_at (param i32 i32) (result i32)))')
+    "(import \\\"simple\\\" \\\"rt_bytes_u8_at\\\" (func $rt_bytes_u8_at (param i32 i32) (result i32)))")
 ```
 
 </details>
 
 #### keeps the byte result raw and never routes it through generic decode
 
-- keeps the byte result raw and never routes it through generic decode
-
+The typed getter must return a cast of its raw result before generic tagged decoding.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 7 lines folded for reproduction.
+Runnable source: 9 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-COMPILER
-step("keeps the byte result raw and never routes it through generic decode")
 val source = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl")
-val byte_arm = source.split("if typed_u8_runtime_read:")[1].split(
-    "# Bug s54/s54c/s54d:")[0]
-expect(byte_arm).to_contain("emit_cast(mir_operand_copy(getter_local), result_type)")
-expect(byte_arm.contains("decode_runtime_value")).to_be(false)
+val getter = source.split("val getter_name = if typed_u8_runtime_read:")
+expect(getter.len()).to_equal(2)
+val typed = getter[1].split("return typed_value")
+expect(typed.len()).to_be_greater_than(1)
+expect(typed[0]).to_contain('"rt_bytes_u8_at"')
+expect(typed[0]).to_contain("call_origin: MirCallOrigin.Runtime")
+expect(typed[0]).to_contain("emit_cast(mir_operand_copy(getter_local), result_type)")
+expect(typed[0].contains("decode_runtime_value")).to_be(false)
 ```
 
 </details>
@@ -194,7 +179,7 @@ test/01_unit/compiler/mir/typed_u8_index_lowering_contract_spec.spl:1:1: advice 
 test/01_unit/compiler/mir/typed_u8_index_lowering_contract_spec.spl:60:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'uses one checked layout-neutral byte read without generic tag decoding' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-test/01_unit/compiler/mir/typed_u8_index_lowering_contract_spec.spl:68:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'does not specialize wider element arrays' has no retained capture or evidence
+test/01_unit/compiler/mir/typed_u8_index_lowering_contract_spec.spl:68:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'keeps the checked u32 getter distinct from byte reads' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 test/01_unit/compiler/mir/typed_u8_index_lowering_contract_spec.spl:76:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'registers the exact runtime ABI and reserves the synthesized name' has no retained capture or evidence
