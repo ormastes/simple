@@ -447,6 +447,87 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    fn lower_text_count(&mut self, text: VReg, needle: VReg, direct: bool, release: bool) -> MirLowerResult<VReg> {
+        use crate::mir::effects::CallTarget;
+        let free_parts = self.fresh_text_runtime_result_ok("rt_array_free_deep");
+        let (entry_id, merge, addr) = self.with_func(|func, current| {
+            let index = func.params.len() + func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("$text_count_{index}"),
+                ty: TypeId::I64,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            let empty = func.new_block();
+            let nonempty = func.new_block();
+            let merge = func.new_block();
+            let addr = func.new_vreg();
+            let size = func.new_vreg();
+            let one = func.new_vreg();
+            let entry = func.block_mut(current).unwrap();
+            entry.instructions.push(MirInst::LocalAddr { dest: addr, local_index: index });
+            entry.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            entry.instructions.push(MirInst::Call {
+                dest: Some(size), target: CallTarget::from_name("rt_string_len"), args: vec![needle],
+            });
+            entry.terminator = Terminator::Branch { cond: size, then_block: nonempty, else_block: empty };
+
+            for id in [empty, nonempty] {
+                let result = func.new_vreg();
+                let raw = func.new_vreg();
+                let parts = func.new_vreg();
+                let block = func.block_mut(id).unwrap();
+                let inst = &mut block.instructions;
+                if id == empty {
+                    inst.push(MirInst::Call {
+                        dest: Some(raw), target: CallTarget::from_name("rt_string_char_count"), args: vec![text],
+                    });
+                    inst.push(MirInst::BinOp { dest: result, op: BinOp::Add, left: raw, right: one });
+                } else if direct {
+                    inst.push(MirInst::Call {
+                        dest: Some(result), target: CallTarget::from_name("rt_string_count"), args: vec![text, needle],
+                    });
+                } else {
+                    inst.push(MirInst::Call {
+                        dest: Some(parts), target: CallTarget::from_name("rt_string_split"), args: vec![text, needle],
+                    });
+                    inst.push(MirInst::Call {
+                        dest: Some(raw), target: CallTarget::from_name("rt_array_len"), args: vec![parts],
+                    });
+                    if free_parts {
+                        inst.push(MirInst::Call {
+                            dest: None, target: CallTarget::from_name("rt_array_free_deep"), args: vec![parts],
+                        });
+                    }
+                    inst.push(MirInst::BinOp { dest: result, op: BinOp::Sub, left: raw, right: one });
+                }
+                inst.push(MirInst::Store { addr, value: result, ty: TypeId::I64 });
+                block.terminator = Terminator::Jump(merge);
+            }
+            (current, merge, addr)
+        })?;
+        self.set_current_block(merge)?;
+        // Both arms jump here without retaining the receiver. Advance only
+        // the capture that was live in the entry block so lower_expr can
+        // release it once at the join. Never move an unrelated capture.
+        if direct && self.fresh_text_runtime_result_ok("rt_string_char_count") {
+            if let Some((_, Some((reg, block)))) = &mut self.fresh_text_receiver {
+                if *reg == text && *block == entry_id {
+                    *block = merge;
+                }
+            }
+        }
+        self.with_func(|func, current| {
+            let dest = func.new_vreg();
+            let block = func.block_mut(current).unwrap();
+            if release {
+                block.instructions.push(MirInst::Drop { value: needle, ty: TypeId::STRING });
+            }
+            block.instructions.push(MirInst::Load { dest, addr, ty: TypeId::I64 });
+            dest
+        })
+    }
+
     fn builtin_method_receiver_name(&self, ty: TypeId) -> Option<&'static str> {
         if let Some(name) = builtin_type_name(ty) {
             return Some(name);
@@ -1677,28 +1758,8 @@ impl<'a> MirLowerer<'a> {
             });
         }
 
-        // `s.count(needle)` on a String: the interpreter
-        // (interpreter_method/string.rs "count") is
-        // `s.matches(&needle).count()` — the count of NON-OVERLAPPING
-        // occurrences of `needle` in `s`. There is no `rt_string_count`
-        // runtime symbol (confirmed absent from runtime/src/value/
-        // collections.rs and codegen/runtime_sffi.rs) and the task brief for
-        // this batch forbids adding new runtime Rust, so this expands over
-        // TWO existing runtime calls: `rt_string_split` (whose byte-split
-        // kernel, runtime/src/value/byte_kernels.rs
-        // `scalar_byte_split_ranges`, performs the SAME non-overlapping
-        // left-to-right scan Rust's `str::matches` does) and `rt_array_len`.
-        // `split(s, needle).len() - 1` equals the non-overlapping match
-        // count for any NON-EMPTY needle. Known divergence, documented not
-        // fixed: for an EMPTY needle (`s.count("")`), the interpreter's
-        // `matches("").count()` is `len+1` (chars + 1 boundary matches) but
-        // `scalar_byte_split_ranges` for an empty delimiter yields one range
-        // per char boundary INCLUDING the trailing one (`len+1` ranges), so
-        // this expansion computes `len+1 - 1 = len` — off by one from the
-        // interpreter for the empty-needle case only. Non-empty-needle
-        // callers (the overwhelmingly common case and the one this fix
-        // targets) match exactly. The fresh `parts` array and its element
-        // strings are freed with `rt_array_free_deep` once the length is read.
+        // Empty needles match every Unicode scalar boundary, including the end.
+        // Both runtime count and split have different empty-delimiter contracts.
         if method == "count" && args.len() == 1 && receiver_local_ty.unwrap_or(receiver.ty) == TypeId::STRING {
             let receiver_reg = self.lower_expr(receiver)?;
             let needle_reg = self.lower_expr(&args[0])?;
@@ -1711,66 +1772,11 @@ impl<'a> MirLowerer<'a> {
             let drop_needle = unshadowed
                 && needle_reg != receiver_reg
                 && self.is_owned_fresh_text(&args[0], needle_reg);
-            // Allocation-free count (no `rt_string_split` parts array, whose
-            // shared empty pieces `rt_array_free_deep` must refuse).
-            if unshadowed && self.fresh_text_runtime_result_ok("rt_string_count") {
-                return self.with_func(|func, current_block| {
-                    let dest = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::Call {
-                        dest: Some(dest),
-                        target: crate::mir::effects::CallTarget::from_name("rt_string_count"),
-                        args: vec![receiver_reg, needle_reg],
-                    });
-                    if drop_needle {
-                        block.instructions.push(MirInst::Drop {
-                            value: needle_reg,
-                            ty: TypeId::STRING,
-                        });
-                    }
-                    dest
-                });
-            }
-            let free_parts = self.fresh_text_runtime_result_ok("rt_array_free_deep");
-            let drop_split_needle = drop_needle && self.fresh_text_runtime_result_ok("rt_string_split");
-            return self.with_func(|func, current_block| {
-                let parts = func.new_vreg();
-                let len_raw = func.new_vreg();
-                let one = func.new_vreg();
-                let dest = func.new_vreg();
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::Call {
-                    dest: Some(parts),
-                    target: crate::mir::effects::CallTarget::from_name("rt_string_split"),
-                    args: vec![receiver_reg, needle_reg],
-                });
-                if drop_split_needle {
-                    block.instructions.push(MirInst::Drop {
-                        value: needle_reg,
-                        ty: TypeId::STRING,
-                    });
-                }
-                block.instructions.push(MirInst::Call {
-                    dest: Some(len_raw),
-                    target: crate::mir::effects::CallTarget::from_name("rt_array_len"),
-                    args: vec![parts],
-                });
-                if free_parts {
-                    block.instructions.push(MirInst::Call {
-                        dest: None,
-                        target: crate::mir::effects::CallTarget::from_name("rt_array_free_deep"),
-                        args: vec![parts],
-                    });
-                }
-                block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
-                block.instructions.push(MirInst::BinOp {
-                    dest,
-                    op: BinOp::Sub,
-                    left: len_raw,
-                    right: one,
-                });
-                dest
-            });
+            let direct = unshadowed && self.fresh_text_runtime_result_ok("rt_string_count");
+            let release = drop_needle
+                && self.fresh_text_runtime_result_ok("rt_string_len")
+                && (direct || self.fresh_text_runtime_result_ok("rt_string_split"));
+            return self.lower_text_count(receiver_reg, needle_reg, direct, release);
         }
 
         // `s.appended(x)` / `s.prepended(x)` on a String: the interpreter

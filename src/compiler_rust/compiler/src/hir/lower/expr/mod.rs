@@ -3601,11 +3601,7 @@ impl Lowerer {
                 // `s.count(needle)` (interpreter_method/string.rs "count") is
                 // `s.matches(&needle).count()`, a raw i64 — same "raw i64
                 // needs BoxInt before generic print/use" gap class as
-                // `index_of` above. The MIR lowering (lowering_expr_method.rs,
-                // task: jit_method_dispatch_audit_2026-07-29) expands this to
-                // `split(needle).len() - 1` (no `rt_string_count` runtime
-                // symbol exists); see that file for the documented
-                // empty-needle edge-case divergence.
+                // `index_of` above.
                 "count" => Some(TypeId::I64),
                 // `.bytes()` returns UTF-8 bytes as an array of ints (see
                 // interpreter_method/string.rs `"bytes" => Vec<Value::Int>`,
