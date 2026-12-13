@@ -4292,12 +4292,14 @@ impl<'a> MirLowerer<'a> {
         // loop pre-header read another function's slot.
         self.len_local_sources.clear();
         self.array_capacity_local_sources.clear();
+        self.stored_array_copies = self.plan_stored_array_copies(&func.body, func.params.len());
         self.array_move_sites =
             super::array_move::compute_array_move_sites(
                 func,
                 self.type_registry,
                 &self.type_value_kinds,
                 &self.inject_functions,
+                self.block_array_release.then_some(&self.stored_array_copies),
                 self.block_array_release.then_some(&self.borrow_summary),
             );
         // Capture lifetimes are local to a closure and do not require the
@@ -4444,7 +4446,6 @@ impl<'a> MirLowerer<'a> {
         self.param_copy_binds.clear();
         self.param_copy_binds_ok.clear();
         self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(&func.body);
-        self.stored_array_copies = self.plan_stored_array_copies(&func.body, func.params.len());
         for (i, param) in func.params.iter().enumerate() {
             if self.site_j_keeps_entry_copy(func, i) {
                 if let Some((incoming, copy)) = self.copy_param_if_value_type(i, param.ty)? {

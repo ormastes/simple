@@ -807,7 +807,8 @@ impl<'a> MirLowerer<'a> {
                             ty: effective_declared_ty,
                         });
                     })?;
-                    if self.struct_release_ready.contains(&local_idx)
+                    if self.array_move_sites.replaced_snapshots.contains_key(&local_idx)
+                        || self.struct_release_ready.contains(&local_idx)
                         || self
                             .block_release_ready
                             .get(&local_idx)
@@ -1715,6 +1716,16 @@ impl<'a> MirLowerer<'a> {
                         // only after a distinct fresh producer is confirmed.
                         if let Some((local, true)) = option_write {
                             self.emit_struct_release_of_local(local)?;
+                        }
+                        // RHS evaluation is complete. Read the old fields
+                        // before the store replaces their only holder.
+                        if let HirExprKind::Local(local) = &target.kind {
+                            if let Some(fields) = self.array_move_sites.replaced_snapshots.get(local).cloned() {
+                                self.emit_if_object_unscoped(*local, |this| {
+                                    this.emit_owned_field_releases(target, &fields)
+                                })?;
+                                self.record_object_unscoped(*local, store_val)?;
+                            }
                         }
                         let old_ty = target.ty;
                         let addr_reg = self.lower_lvalue(target)?;

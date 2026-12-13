@@ -48,6 +48,8 @@ pub(crate) struct ArrayMoveSites {
     /// replaced buffer (bug seed_jit_array_copy_never_freed_2026-10-19).
     /// See `Analysis::release_bad` for the proof obligations.
     pub field_release_structs: HashSet<usize>,
+    /// Private scalar array fields to retire when a local gets a new literal.
+    pub replaced_snapshots: HashMap<usize, Vec<super::object_borrow::OwnedField>>,
     /// S1 block-end release: scalar-element array locals whose declaring
     /// statement list may `rt_array_free` them when it falls through. See
     /// `Analysis::block_release_locals`; lowering additionally requires
@@ -613,6 +615,11 @@ struct Analysis<'a> {
     /// method receiver, capture, ...). Under those rules the field's buffer is
     /// reachable from the field alone, so freeing it on overwrite is exact.
     release_bad: HashSet<usize>,
+    /// Exact HIR expression addresses that lowering will snapshot.
+    copies: Option<&'a HashSet<usize>>,
+    snapshot_holders: HashSet<usize>,
+    /// A direct field write needs the separate field-store ownership proof.
+    field_mutations: HashSet<usize>,
     poisoned: bool,
     /// S2: which free-function parameters only borrow their array argument.
     /// `None` (every lane but the JIT) disqualifies any call argument.
@@ -1005,6 +1012,9 @@ pub(crate) fn compute_borrow_summary(
                 closure_locals: HashSet::new(),
                 handed_over: HashSet::new(),
                 release_bad: HashSet::new(),
+                copies: None,
+                snapshot_holders: HashSet::new(),
+                field_mutations: HashSet::new(),
                 poisoned: false,
                 borrow: None,
                 span_lend,
@@ -1695,6 +1705,9 @@ fn compute_fresh_returns(
                 closure_locals: HashSet::new(),
                 handed_over: HashSet::new(),
                 release_bad: HashSet::new(),
+                copies: None,
+                snapshot_holders: HashSet::new(),
+                field_mutations: HashSet::new(),
                 poisoned: false,
                 borrow: Some(borrow),
                 span_lend: borrow.span_source_lend,
@@ -1981,6 +1994,9 @@ fn compute_fresh_texts(
                                 closure_locals: HashSet::new(),
                                 handed_over: HashSet::new(),
                                 release_bad: HashSet::new(),
+                                copies: None,
+                                snapshot_holders: HashSet::new(),
+                                field_mutations: HashSet::new(),
                                 poisoned: false,
                                 borrow: Some(borrow),
                                 span_lend: borrow.span_source_lend,
@@ -2404,6 +2420,7 @@ pub(crate) fn compute_array_move_sites(
     registry: Option<&TypeRegistry>,
     type_value_kinds: &HashMap<String, bool>,
     inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
+    copies: Option<&HashSet<usize>>,
     borrow: Option<&BorrowSummary>,
 ) -> ArrayMoveSites {
     let Some(registry) = registry else {
@@ -2433,6 +2450,9 @@ pub(crate) fn compute_array_move_sites(
             closure_locals: HashSet::new(),
             handed_over: handed_over.clone(),
             release_bad: HashSet::new(),
+            copies,
+            snapshot_holders: HashSet::new(),
+            field_mutations: HashSet::new(),
             poisoned: false,
             borrow,
             span_lend: borrow.is_some_and(|b| b.span_source_lend),
@@ -2474,6 +2494,32 @@ pub(crate) fn compute_array_move_sites(
                         && a.release_struct_fields(a.local_ty(*idx)).is_some()
                 })
                 .collect();
+            // Require the existing whole-function escape proof for every
+            // write, including the initializer. Only release array payloads;
+            // the object shell follows its own ownership protocol.
+            for &idx in a.snapshot_holders.intersection(&sites.field_release_structs) {
+                if !a.is_value_struct(a.local_ty(idx)) || a.let_counts[&idx] != 1 || a.field_mutations.contains(&idx) {
+                    continue;
+                }
+                if let Some(fields) = a.release_struct_fields(a.local_ty(idx)) {
+                    let mut owned = Vec::new();
+                    for (index, (_, ty)) in fields.iter().enumerate() {
+                        if matches!(registry.get(*ty), Some(HirType::Array { element, .. }) if is_release_scalar(*element)) {
+                            owned.push(super::object_borrow::OwnedField {
+                                index,
+                                ty: *ty,
+                                kind: super::object_borrow::OwnedKind::Array,
+                            });
+                        }
+                    }
+                    if !owned.is_empty() {
+                        sites.replaced_snapshots.insert(idx, owned);
+                    }
+                }
+            }
+            // Snapshot evidence authorizes only a guarded whole-local
+            // replacement. Do not extend the direct field-store free path.
+            sites.field_release_structs.retain(|idx| !a.snapshot_holders.contains(idx));
             collect_take_sites(&a, &func.body, &mut sites);
             (
                 sites.block_release_locals,
@@ -2868,7 +2914,7 @@ impl<'a> Analysis<'a> {
 
     /// Rule (1): a write to a field-release candidate must be a full struct
     /// literal of its own type whose array-typed fields all get private buffers.
-    fn release_write_ok(&self, idx: usize, value: Option<&HirExpr>) -> bool {
+    fn release_write_ok(&mut self, idx: usize, value: Option<&HirExpr>) -> bool {
         let Some(value) = value else { return false };
         let Some(decl) = self.release_struct_fields(self.local_ty(idx)) else {
             return false;
@@ -2879,7 +2925,17 @@ impl<'a> Analysis<'a> {
                     && !self.has_inject_ctor(*ty)
                     && fields.len() == decl.len()
                     && fields.iter().zip(decl).all(|(f, (_, fty))| {
-                        !self.is_array(*fty) || struct_arg_gets_private_buffer(&f.kind, true, &self.handed_over)
+                        if !self.is_array(*fty) || struct_arg_gets_private_buffer(&f.kind, true, &self.handed_over) {
+                            return true;
+                        }
+                        if matches!(f.kind, HirExprKind::Local(_))
+                            && matches!(self.registry.get(*fty), Some(HirType::Array { element, .. }) if is_release_scalar(*element))
+                            && self.copies.is_some_and(|sites| sites.contains(&(f as *const HirExpr as usize)))
+                        {
+                            self.snapshot_holders.insert(idx);
+                            return true;
+                        }
+                        false
                     })
             }
             _ => false,
@@ -2968,6 +3024,7 @@ impl<'a> Analysis<'a> {
                         if !is_primitive(value.ty) {
                             if let Some(root) = root_local(receiver) {
                                 self.disqualify_move_only(root);
+                                self.field_mutations.insert(root);
                                 let direct = matches!(receiver.kind, HirExprKind::Local(r) if r == root);
                                 if direct && self.is_array(target.ty) && !self.release_field_store_ok(target, value) {
                                     self.release_bad.insert(root);
