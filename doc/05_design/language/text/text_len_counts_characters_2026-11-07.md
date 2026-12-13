@@ -30,13 +30,17 @@ lifts the hold and defines the rollout.
 | `s[i]` | code point (`char`) | code point | unchanged |
 | `s[a..b]`, `s[a:b]`, `s[a..=b]` | **code points** | bytes (interp + JIT, `rt_slice`) | code points |
 | `s.substring(a, b)`, `s.slice(a, b)` | bytes | bytes | unchanged (explicit byte API) |
-| `s.byte_at(i)`, `s.index_of(..)`, `s.char_code_at(i)`, `s.to_bytes()` | bytes | bytes | unchanged |
+| `s.byte_at(i)`, `s.index_of(..)`, `s.to_bytes()` | bytes | bytes | unchanged |
+| `s.char_code_at(i)` | code points | code points (4-lane parity: Rust interpreter, Rust runtime, C runtime, pure-Simple `core_string`/interpreter) | unchanged (code-point accessor; `s.byte_at(i)` is the byte accessor) |
 | `s.chars()` | code points | code points | unchanged |
 
-One rule: **the index/slice/len family (`s[i]`, `s[a..b]`, `len()`) is
-character-based; the named byte family (`byte_len`, `byte_at`, `substring`,
-`slice`, `index_of`, `char_code_at`, `to_bytes`) is byte-based.** A caller
-never mixes a `len()` with a `byte_at()` on the same receiver.
+One rule: **the index/slice/len/char-code family (`s[i]`, `s[a..b]`, `len()`,
+`char_code_at`) is character-based (code points); the named byte family
+(`byte_len`, `byte_at`, `substring`, `slice`, `index_of`, `to_bytes`) is
+byte-based.** A caller never mixes a `len()` with a `byte_at()` on the same
+receiver. (`s.char_code_at(i)` matches the 4-lane code-point implementation and
+`test/01_unit/compiler/interpreter/text_char_code_at_codepoint_spec.spl`, while
+`s.byte_at(i)` remains the byte accessor.)
 
 Why `substring`/`slice` stay byte-based: every lexer and tokenizer in the
 tree (SDN, JSON, TOML, the compiler's own lexer, `lsp_location`) scans with
