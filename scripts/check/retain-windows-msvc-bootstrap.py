@@ -228,7 +228,12 @@ class Collector:
         write_sdn(self.destination / "retention.sdn", self.fields, self.workspace)
         # Upload-artifact must never be allowed to traverse an output link, even
         # when a copy error has left useful partial evidence elsewhere.
-        for directory, children, files in os.walk(self.destination, followlinks=False):
+        # os.walk otherwise skips unreadable subtrees, allowing collect() to
+        # signal safe=true without checking every staged directory.
+        def fail_scan(error):
+            raise error
+
+        for directory, children, files in os.walk(self.destination, followlinks=False, onerror=fail_scan):
             output_parent(Path(directory), self.workspace)
             for name in children + files:
                 path = Path(directory) / name

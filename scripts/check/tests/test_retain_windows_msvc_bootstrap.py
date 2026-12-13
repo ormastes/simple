@@ -56,6 +56,32 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual((collector.destination / log.name).read_bytes(), b"failing task")
         self.assertEqual(OWNER.read_sdn(collector.destination / "retention.sdn")["status"], "PARTIAL")
 
+    def test_unreadable_staged_controller_does_not_authorize_upload(self):
+        controller = self.workspace / "build" / "msvc-producer-controller"
+        controller.mkdir(parents=True)
+        descriptor = controller / "cargo-retention-roots.sdn"
+        sha = self.desc["source"]
+        OWNER.write_sdn(descriptor, dict(schema="msvc-retention-roots-v1",
+                        scope="workspace-cargo-only", target=OWNER.TARGET, source=sha,
+                        cargo_target_root=self.desc["cargo_target_root"]), self.workspace)
+        output = self.workspace / "github-output"
+        args = SimpleNamespace(workspace=self.workspace, descriptor=descriptor,
+                               source=sha, mode="critical", github_output=output)
+        staged = self.workspace / ".msvc-retention" / "critical" / "controller"
+        scan = os.scandir
+
+        def denied(path):
+            if Path(path) == staged:
+                raise PermissionError("cannot verify staged controller")
+            return scan(path)
+
+        with mock.patch.object(OWNER.subprocess, "check_output", return_value=sha), \
+                mock.patch.object(OWNER.os, "scandir", denied):
+            with self.assertRaisesRegex(PermissionError, "cannot verify staged controller"):
+                OWNER.collect(args)
+        self.assertTrue((staged / descriptor.name).is_file())
+        self.assertFalse(output.exists())
+
     def test_regular_bytes_and_hash_preserve_source(self):
         source = Path(self.desc["build_root"]) / "object.obj"
         source.write_bytes(b"real produced bytes")
