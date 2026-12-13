@@ -104,3 +104,33 @@ Source inspection and targeted interpreter specs (`SIMPLE_LIB=C:\dev\wt\bf-5-app
   - `mcp_stdio_integration_spec.spl`: `4/16 passed, 12 failed` (`bin/simple_mcp_server` native binary is not built in this worktree)
 - Remaining (`wait-verify`): full Stage-2/3 `native-build` verification of MCP entry closures (`src/app/mcp/main.spl`, `src/app/simple_lsp_mcp/main.spl`, `src/app/t32_lsp_mcp/main.spl`).
 
+
+## Linux aarch64 verification on 2026-12-13
+
+The admitted Stage 2 compiler from `bd878b80de0b` attempted both builds
+in parallel against `0e884d012af`. Each build used its own cache, three threads,
+the compiler's runtime capsule and the LLVM backend. Both builds initially
+refused the inherited terminal environment before starting HIR workers.
+Running through `bootstrap_phase_c_tool_row_exec` admitted the workers.
+PR #16648 applies that filter to the MCP build launcher.
+
+| Entry | Parse shards completed | Modules reported failed during HIR |
+| --- | ---: | ---: |
+| `src/app/mcp/main.spl` | 3/3 | 117 |
+| `src/app/simple_lsp_mcp/main.spl` | 3/3 | 77 |
+
+The workers used `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`,
+`SIMPLE_MIR_SHARDING=1`, `SIMPLE_MIR_SHARD_COUNT=4` and
+`SIMPLE_MIR_RETRACT_PROVIDER_TYPES=1`. Both commands selected
+`--low-memory --mode dynload --entry-closure --runtime-bundle core-c-bootstrap`
+with the compiler, app and library source roots.
+
+The visible errors include the declaration ownership check in
+`src/compiler/20.hir/hir_lowering/_Items/module_build.spl` in `lower_module`.
+The diagnostic can mean an empty source digest or a mismatch between the
+parsed name and module owner. The logs truncate errors and do not establish
+a single cause for every failed module. Capture those two values separately
+for a failing module before changing ownership checks.
+
+Both commands exited 1 before linking. The earlier MIR issue remains
+unverified. No servers were deployed and TODO 720 remains blocked.
