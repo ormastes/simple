@@ -1735,7 +1735,7 @@ fn run_test_file_native(file_path: text, options: TestOptions) -> TestFileResult
     stderr = run_scoped.result.stderr
     exit_code = run_scoped.result.exit_code
     if run_scoped.result.limit_exceeded:
-        if not options.keep_artifacts: remove_native_completion_evidence_v1(native_evidence_path)
+        if not options.keep_artifacts: remove_native_completion_evidence_v1(native_evidence_path, "resource limit exceeded")
         val end2 = time_now_unix_micros()
         val dur = (end2 - start) / 1000
         cleanup_native_generated_files(smf_path, source_path, wrapped_path, cleanup_path, file_path, options.keep_artifacts, if explicit_aot: smf_path + ".cache" else: "", native_quarantine_path)
@@ -1766,7 +1766,7 @@ fn run_test_file_native(file_path: text, options: TestOptions) -> TestFileResult
         make_native_completion_result_v1(file_path, stdout, stderr, exit_code, duration_ms, options.timeout, native_evidence_path, native_kind)
     else:
         make_result_from_output(file_path, stdout, stderr, exit_code, duration_ms, options.timeout)
-    if explicit_aot and not options.keep_artifacts: remove_native_completion_evidence_v1(native_evidence_path)
+    if explicit_aot and not options.keep_artifacts: remove_native_completion_evidence_v1(native_evidence_path, base_result.error)
     if explicit_aot and not final_cache_clean:
         val cleanup_failed = TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0,
             duration_ms: duration_ms, setup_ms: 0, error: "NATIVE-CACHE-CLEANUP-FAILED: private cache was quarantined",
@@ -1836,7 +1836,7 @@ fn _run_shared_native_artifact(file_path: text, options: TestOptions, artifact_p
         not options.no_limits, owned_test: true)
     val execution_ms = (time_now_unix_micros() - run_started) / 1000
     if run_scoped.result.limit_exceeded:
-        remove_native_completion_evidence_v1(native_evidence_path)
+        remove_native_completion_evidence_v1(native_evidence_path, "resource limit exceeded")
         return TestFileResult(path: file_path, passed: 0, failed: if limit_is_unverified(run_scoped.result.limit_type): 0 else: 1,
             skipped: 0, pending: 0,
             duration_ms: (time_now_unix_micros() - start) / 1000, setup_ms: 0,
@@ -1853,7 +1853,7 @@ fn _run_shared_native_artifact(file_path: text, options: TestOptions, artifact_p
     var base_result = make_native_completion_result_v1(file_path, run_scoped.result.stdout,
         run_scoped.result.stderr, run_scoped.result.exit_code, duration_ms, options.timeout,
         native_evidence_path, native_kind)
-    if not options.keep_artifacts: remove_native_completion_evidence_v1(native_evidence_path)
+    if not options.keep_artifacts: remove_native_completion_evidence_v1(native_evidence_path, base_result.error)
     if base_result.passed + base_result.failed == 0:
         val empty_result = TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0,
             duration_ms: duration_ms, setup_ms: 0,
@@ -1872,11 +1872,13 @@ pub fn allocate_native_completion_path_v1(candidate: text) -> text:
     file_delete(candidate)
     ""
 
-fn remove_native_completion_evidence_v1(path: text):
+pub fn remove_native_completion_evidence_v1(path: text, result_error: text = ""):
     if path == "": return
     remove_structured_evidence(path)
     if file_exists(path + ".complete"): file_delete(path + ".complete")
-    if file_exists(path + ".trace-events.sdnstream"): file_delete(path + ".trace-events.sdnstream")
+    # Valid structured traces were consumed by the parser. Keep unconsumed
+    # evidence when a crash or resource limit bypassed parsing entirely.
+    if result_error == "" and file_exists(path + ".trace-events.sdnstream"): file_delete(path + ".trace-events.sdnstream")
 
 fn native_failure_output_excerpt_v1(output: text) -> text:
     # Keep complete UTF-8 characters and leave room for both streams and the

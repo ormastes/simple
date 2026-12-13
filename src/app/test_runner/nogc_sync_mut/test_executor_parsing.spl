@@ -1261,9 +1261,30 @@ fn read_structured_test_evidence(path: text) -> (i64, i64, i64):
         return (0, 0, 0)
     (passed, failed, 1)
 
+# A failed append can leave a perfectly decodable prefix. Inspect both
+# streams before consuming the sidecar or accepting the duplicate stdout.
+fn _trace_append_failed(stream: text) -> bool:
+    if not stream.contains("SIMPLE_TRACE_EVENT_ERROR"): return false
+    for line in stream.split("\n"):
+        if line == "SIMPLE_TRACE_EVENT_ERROR could not persist case event" or line == "SIMPLE_TRACE_EVENT_ERROR could not persist case event\r":
+            return true
+    false
+
+fn _reject_trace_append(result: TestFileResult, evidence_path: text) -> TestFileResult:
+    var output = result
+    output.trace_case_events_sdn = ""
+    var problem = "TRACE-CASE-EVENT-CORRUPT: worker could not persist case event"
+    if evidence_path != "":
+        problem = problem + "; sidecar path: " + evidence_path + ".trace-events.sdnstream"
+    if output.error == "": output.error = problem
+    else: output.error = output.error + "; " + problem
+    output
+
 # Attach optional framework events after legacy result classification. The
 # event field is evidence-only and never changes existing counts or outcome.
 fn _attach_trace_case_events(result: TestFileResult, stdout: text, stderr: text) -> TestFileResult:
+    if _trace_append_failed(stdout) or _trace_append_failed(stderr):
+        return _reject_trace_append(result, "")
     var output = result
     output.trace_case_events_sdn = collect_trace_case_events(stdout + "\n" + stderr)
     output
@@ -1295,6 +1316,8 @@ fn _read_trace_case_event_sidecar(evidence_path: text) -> (text, text, bool):
         case Err(_): ("", "TRACE-CASE-EVENT-CORRUPT: sidecar could not be read; retained at {path}", true)
 
 fn _attach_structured_trace_case_events(result: TestFileResult, stdout: text, stderr: text, evidence_path: text) -> TestFileResult:
+    if _trace_append_failed(stdout) or _trace_append_failed(stderr):
+        return _reject_trace_append(result, evidence_path)
     var output = result
     val (sidecar, sidecar_problem, sidecar_present) = _read_trace_case_event_sidecar(evidence_path)
     if sidecar_present:
