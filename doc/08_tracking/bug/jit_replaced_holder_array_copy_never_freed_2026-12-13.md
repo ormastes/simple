@@ -41,3 +41,21 @@ is overwritten and the copy has no other holder. For example, extend
 The `h_tempdead` shape is part of the same class: a literal passed to a
 callee, then the source written, makes one copy per call. Measured
 651 MB deployed vs 1286 MB at 4096 elements x 20000 calls.
+
+## 2026-12-13 — Replacing a private holder
+
+The JIT now records literal field sites that receive a planned scalar array
+snapshot. The existing escape analysis must establish private buffers for
+every write to a single value-struct binding. The new path excludes direct
+array field writes. After evaluating the replacement, the JIT checks the
+previous object's creation token before reading and releasing its fields.
+
+In the Linux x86_64 compiler-library JIT, 2,048 replacements of 4,096-element
+buffers retained 67,141,664 auxiliary bytes before the fix. The initial fix
+retained 65,536 bytes. A 65,536-iteration probe retained the same 65,536
+bytes and reached 38,672 KiB peak RSS. The regression suite is
+`src/compiler_rust/compiler/tests/jit_replaced_array_holder.rs`.
+
+The temporary passed into a call in the h_tempdead case has no replacement
+store. It still requires evidence that the callee cannot retain the buffer.
+Keep this item open for that case.

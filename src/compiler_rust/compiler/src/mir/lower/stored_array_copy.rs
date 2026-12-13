@@ -7,7 +7,7 @@
 //! (`Arc::make_mut`) and Stage 2 copy; this lowering did not.
 //! Bug: doc/08_tracking/bug/seed_shares_stored_arrays_value_semantics_2026-12-13.md
 //!
-//! A copy is never freed on the JIT lane, so a blanket copy at every store
+//! A copy can outlive its last use, so a blanket copy at every store
 //! re-creates the leak `array_move::struct_arg_gets_private_buffer` measured
 //! and rejected (`S(buf: b, n: i)` in a loop: 39 MB -> 2.46 GB). Sharing is
 //! only observable when a holder is written IN PLACE while the other one is
@@ -38,9 +38,10 @@
 //! list it appears in: the old buffer is no longer reachable through `r`.
 //!
 //! A store inside a loop copies like any other when the probe hits (the scan
-//! covers enclosing loop bodies and conditions). Each copy is live data; the
-//! one the next iteration replaces in a holder is never freed by the JIT
-//! (open: doc/08_tracking/bug/jit_replaced_holder_array_copy_never_freed_2026-12-13.md).
+//! covers enclosing loop bodies and conditions). The JIT can release the previous
+//! scalar buffer on a whole-local replacement when array_move proves that
+//! the literal is its sole holder. Escaping and temporary holders still need
+//! separate lifetime proofs.
 //!
 //! Not planned either: arguments to a `mut` parameter (an alias by contract,
 //! copy-out) or to a callee outside this module (it may declare one).
