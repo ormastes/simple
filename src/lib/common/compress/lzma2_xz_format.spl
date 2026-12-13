@@ -347,6 +347,9 @@ fn lzma2_decode_payload(input: [u8], start: i64) -> Result<([u8], i64), Compress
     if start < 0:
         return Err(CompressionError.TruncatedInput("lzma2 control"))
     var pos = start
+    # Only bytes since the last dictionary reset are valid match sources.
+    # Keep completed dictionaries separately so literal contexts also restart.
+    var completed: [u8] = []
     var out: [u8] = []
     var lzma_st = LzmaState(state: 0, rep0: 0, rep1: 0, rep2: 0, rep3: 0)
     var lzma_probs: [u32] = []
@@ -367,6 +370,10 @@ fn lzma2_decode_payload(input: [u8], start: i64) -> Result<([u8], i64), Compress
         val chunk = chunk_pair.0
         state = chunk_pair.1
         pos = chunk.body_end
+        if chunk.control.resets_dictionary and out.len() > 0:
+            for byte in out:
+                completed.push(byte)
+            out = []
         if chunk.control.is_uncompressed:
             out = _xz_append_bytes_range(out, input, chunk.body_start, chunk.body_end)
             if chunk.control.resets_dictionary:
@@ -417,6 +424,8 @@ fn lzma2_decode_payload(input: [u8], start: i64) -> Result<([u8], i64), Compress
         out = triple.0
         lzma_st = triple.1
         lzma_probs = triple.2
+    if completed.len() > 0:
+        return Ok((_xz_append_bytes(completed, out), pos))
     Ok((out, pos))
 
 fn _decode_xz_block(input: [u8], block_start: i64, check_type: u8, tier: CompressionSimdTier) -> Result<XzDecodedBlock, CompressionError>:
