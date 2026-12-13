@@ -13,6 +13,8 @@ use std.io_runtime.{file_read, file_read_result, file_write, process_run_bounded
 # This module is itself loaded lazily by main_dispatch._dispatch_ip_diag.
 use app.mcp.main_lazy_query_tools.{_mcp_find_simple_binary}
 
+use app.mcp.nogc_async_mut.multi_edit_core.{parse_edit_pairs, multi_edit_arguments, apply_lazy_edit_pairs}
+
 val _DIAG_NL = "\n"
 
 # ============================================================================
@@ -438,48 +440,23 @@ fn handle_simple_edit(id: text, body: text) -> text:
 # ============================================================================
 
 fn handle_simple_multi_edit(id: text, body: text) -> text:
-    val path = extract_field(body, "path")
-    val edits_str = extract_field(body, "edits")
+    val (path, edits_str) = multi_edit_arguments(body)
 
     if path == "":
         return make_tool_error(id, -32602, "Missing required parameter: path")
     if edits_str == "":
         return make_tool_error(id, -32602, "Missing required parameter: edits")
 
-    var content = file_read(path)
-    if content == "":
+    val pairs = parse_edit_pairs(edits_str)
+    if pairs.len() == 0:
+        return make_tool_error(id, -32602, "Expected 1 to 100 valid edit pairs")
+
+    val source = file_read(path)
+    if source == "":
         return make_tool_error(id, -32602, "Could not read file: " + path)
-
-    # Parse and apply edits: find each old_string/new_string pair
-    var edit_count = 0
-    var search_pos = 0
-    var _edit_loop = true
-    while _edit_loop:
-        val old_key_search = "\"old_string\":"
-        val old_idx = find_in_text(edits_str, old_key_search, search_pos)
-        if old_idx < 0:
-            _edit_loop = false
-            continue
-        val old_val = extract_quoted_after(edits_str, old_idx + old_key_search.byte_len())
-
-        val new_key_search = "\"new_string\":"
-        val new_idx = find_in_text(edits_str, new_key_search, old_idx)
-        if new_idx < 0:
-            _edit_loop = false
-            continue
-        val new_val = extract_quoted_after(edits_str, new_idx + new_key_search.byte_len())
-
-        # Apply edit
-        val rep_idx = content.index_of(old_val)
-        if rep_idx >= 0:
-            val before = first_n_chars(content, rep_idx)
-            val after = content.substring(rep_idx + old_val.byte_len())
-            content = before + new_val + after
-            edit_count = edit_count + 1
-
-        search_pos = new_idx + new_key_search.byte_len() + new_val.byte_len()
-
-    file_write(path, content)
+    val (content, edit_count) = apply_lazy_edit_pairs(source, pairs)
+    if not file_write(path, content):
+        return make_tool_error(id, -32602, "Could not write file: " + path)
 
     var check_out = ""
     var check_exit: i64 = 0
