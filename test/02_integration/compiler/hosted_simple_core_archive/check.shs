@@ -82,3 +82,31 @@ probe || true
 rg -q -F "Invalid simple-core runtime archive: $archive" "$work/link.log"
 test ! -e "$work/linked"
 echo "PASS missing and corrupted pins fail closed"
+
+# Unsupported modes must reject the request before consulting an archive pin.
+export SIMPLE_ARCHIVE_PROBE_XRAY=1
+probe || true
+rg -q 'XRAY-E-CONTEXT-RUNTIME' "$work/link.log"
+unset SIMPLE_ARCHIVE_PROBE_XRAY
+export SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH="$work/fake-authority"
+probe || true
+rg -q 'managed native links do not admit a standalone simple-core archive' "$work/link.log"
+unset SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH
+echo "PASS XRay and strict managed requests preserve their runtime requirements"
+
+# Verify a real Mach-O archive manifest survives private-copy cleanup and that
+# a same-length corrupt durable cache entry is refreshed before reuse.
+echo 'long darwin_archive_owner(void) { return 42; }' > "$work/darwin.c"
+clang -target arm64-apple-macos11 -c "$work/darwin.c" -o "$work/darwin.o"
+llvm-ar --format=darwin rcs "$work/darwin.a" "$work/darwin.o"
+for attempt in 1 2; do
+    "$runner" run test/02_integration/compiler/hosted_simple_core_archive/darwin.spl --mode=interpreter > "$work/darwin.log" 2>&1 || { tail -8 "$work/darwin.log"; exit 1; }
+    durable=$(sed -n 's/^durable archive: //p' "$work/darwin.log")
+    test -f "$durable"
+    cmp "$work/darwin.a" "$durable"
+    if [ "$attempt" = 1 ]; then
+        size=$(wc -c < "$durable")
+        dd if=/dev/zero of="$durable" bs=1 count="$size" status=none
+    fi
+done
+echo "PASS Darwin durable archive manifest and same-size cache repair"
