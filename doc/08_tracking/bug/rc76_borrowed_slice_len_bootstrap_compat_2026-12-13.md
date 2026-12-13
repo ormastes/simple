@@ -27,12 +27,28 @@ The other `&mut [u8]` declarations are extern parameters (`upx_get_path`,
 - `cache_host_pread_sealed_v2` — same file
 
 Both now take the capacity through `_cache_host_bytes_capacity_v1(bytes: [u8])`,
-whose `bytes.len()` lowers to `rt_array_len` on old and new compilers alike.
+whose `bytes.len()` lowers to `rt_array_len` on old and new compilers alike, and
+forward the pread through `_cache_host_pread_raw_v1(handle, offset, buf: [u8], capacity)`
+so rc-1.0.0-rc.76's `MirCallOrigin.Foreign` borrow checker does not reject
+`&mut out` passed to `extern fn rt_cache_host_pread_receipt_v1`.
+
+Runtime behavior during the bootstrap-compat window:
+- **Compiled native Stage-3b+ (`P3b`/`P4` containing `1e2780a2cc8`):**
+  `byte_array_data_ptr_arg_indices` lowers `buf: [u8]` to `rt_array_data_ptr(buf)`
+  (`uint8_t*`), mutating `out: &mut [u8]` in place and returning the verified byte count.
+  (Pre-`1e2780a2cc8` Stage-2 producers such as `rc.76` do not run `cache_host_pread_receipt_v1`
+  during Stage-3a -> Stage-3b bootstrap.)
+- **Rust-seed interpreter (`rt_is_interpreter_runtime() == true`):**
+  `_cache_host_pread_raw_v1` fails closed with `-1` instead of invoking
+  `rt_cache_host_pread_receipt_v1` with a bare `[u8]` (which the pre-built seed's
+  `cache_host.rs` bridge would reject with `CompileError::semantic`).
 
 ## Removal condition
 
-Once an RC that contains `dab7e4ddffb` is published and is the bootstrap
-compiler for every lane (Linux, Cycle A), restore `out.len()` at both sites and
-delete `_cache_host_bytes_capacity_v1`. The regression spec
+Once an RC that contains `dab7e4ddffb` and the foreign short-borrow fix is
+published and is the bootstrap compiler for every lane (Linux, Windows, Cycle A),
+restore `out.len()` and `out: &mut [u8]` on `rt_cache_host_pread_receipt_v1` at
+both sites and delete `_cache_host_bytes_capacity_v1`, `_cache_host_pread_raw_v1`,
+and the `rt_is_interpreter_runtime` guard. The regression spec
 `test/01_unit/compiler/mir/borrowed_array_param_len_lowering_spec.spl` keeps
 the compiler-side fix pinned.
