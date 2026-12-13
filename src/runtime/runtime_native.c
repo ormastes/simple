@@ -8138,16 +8138,13 @@ int64_t rt_text_to_upper_ascii(int64_t value) {
  * never decode a handle privately. In a pure core-C binary the same calls
  * resolve to this file's own accessors, so both compositions agree.
  * See doc/08_tracking/bug/stage2_windows_mixed_runtime_owner_array_handle_2026-11-12.md */
+static char* rt_core_path_arg_to_cstr(const uint8_t* ptr, uint64_t len);
 static char* core_text_dup_abi(int64_t value) {
     int64_t len = rt_string_len(value);
     if (len < 0) return NULL;
     const uint8_t* data = rt_string_data(value);
     if (!data && len != 0) return NULL;
-    char* out = (char*)rt_observed_malloc_v1((size_t)len + 1);
-    if (!out) return NULL;
-    if (len > 0) memcpy(out, data, (size_t)len);
-    out[len] = '\0';
-    return out;
+    return rt_core_path_arg_to_cstr(data, (uint64_t)len);
 }
 
 int64_t rt_text_is_ascii(int64_t value) {
@@ -17849,9 +17846,8 @@ int64_t rt_mmap(int64_t path_value, int64_t size, int64_t offset, int64_t readon
     int64_t len = rt_string_len(path_value);
     char path[4096];
     if (!bytes || len <= 0 || len >= (int64_t)sizeof(path)) return 0;
-    memcpy(path, bytes, (size_t)len);
-    path[len] = '\0';
-    if (strlen(path) != (size_t)len) return 0;
+    if (memchr(bytes, '\0', (size_t)len) ||
+        !rt_text_arg_to_path(bytes, (uint64_t)len, path, sizeof(path))) return 0;
     uint64_t end = (uint64_t)offset + (uint64_t)size;
     if (end < (uint64_t)offset) return 0;
 #if defined(_WIN32)
@@ -17915,9 +17911,8 @@ int64_t rt_mmap_create(int64_t path_value, int64_t size) {
     int64_t len = rt_string_len(path_value);
     char path[4096];
     if (!bytes || len <= 0 || len >= (int64_t)sizeof(path)) return 0;
-    memcpy(path, bytes, (size_t)len);
-    path[len] = '\0';
-    if (strlen(path) != (size_t)len) return 0;
+    if (memchr(bytes, '\0', (size_t)len) ||
+        !rt_text_arg_to_path(bytes, (uint64_t)len, path, sizeof(path))) return 0;
 #if defined(_WIN32)
     HANDLE file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -19066,11 +19061,11 @@ int64_t rt_path_absolute(const uint8_t* path_ptr, uint64_t path_len) {
     if (!path_ptr || path_len > (uint64_t)SIZE_MAX - 1) {
         return rt_string_new(NULL, 0);
     }
-    char* path = (char*)rt_observed_malloc_v1((size_t)path_len + 1);
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
     if (!path) return rt_string_new(NULL, 0);
-    memcpy(path, path_ptr, (size_t)path_len);
-    path[(size_t)path_len] = '\0';
-
+#if defined(_WIN32)
+    path_len = strlen(path);
+#endif
 #if defined(__linux__) && defined(SYS_openat2) && defined(O_PATH) && defined(RESOLVE_NO_SYMLINKS)
     if (rt_linux_absolute_path_is_canonical(path, (size_t)path_len)) {
         int64_t result = rt_string_new((const uint8_t*)path, path_len);
@@ -20465,6 +20460,19 @@ static char* rt_core_text_arg_to_cstr(const uint8_t* ptr, uint64_t len) {
     return out;
 }
 
+/* Only file paths inherit the Windows /tmp mount. Environment keys and
+ * values use rt_core_text_arg_to_cstr directly and must remain literal. */
+static char* rt_core_path_arg_to_cstr(const uint8_t* ptr, uint64_t len) {
+#if defined(_WIN32)
+    if ((!ptr && len != 0) || len > SIZE_MAX - 1) return NULL;
+    char mapped[RT_TEXT_PATH_MAX];
+    int status = rt_win_map_tmp((const char*)ptr, (size_t)len, mapped, sizeof(mapped));
+    if (status < 0) return NULL;
+    if (status > 0) return rt_core_text_arg_to_cstr((const uint8_t*)mapped, strlen(mapped));
+#endif
+    return rt_core_text_arg_to_cstr(ptr, len);
+}
+
 int64_t rt_path_join(
     const uint8_t* left,
     uint64_t left_len,
@@ -20771,11 +20779,7 @@ int8_t rt_env_remove(const uint8_t* key_ptr, uint64_t key_len) {
 static char* rt_core_string_to_cpath(int64_t value) {
     RtCoreString* s = rt_core_as_string_or_data(value);
     if (!s) return NULL;
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len + 1);
-    if (!out) return NULL;
-    if (s->len > 0) memcpy(out, s->data, (size_t)s->len);
-    out[s->len] = '\0';
-    return out;
+    return rt_core_path_arg_to_cstr((const uint8_t*)s->data, s->len);
 }
 
 static const uint8_t* rt_core_string_bytes(int64_t value, uint64_t* len_out) {
@@ -20935,7 +20939,7 @@ failed:
  * RuntimeFuncSpec's declared 4-I64-param shape -- see the file-header note
  * above; the real call site only ever sets up these 3 words. */
 int32_t rt_file_open(const uint8_t* path_ptr, uint64_t path_len, int32_t mode) {
-    char* path = rt_core_text_arg_to_cstr(path_ptr, path_len);
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
     if (!path) return -1;
     int fd = -1;
 #if defined(_WIN32)
@@ -21027,7 +21031,7 @@ static int64_t native_win_final_path_text(const wchar_t* final_path, DWORD lengt
 #endif
 
 int64_t rt_file_canonicalize(const uint8_t* path_ptr, uint64_t path_len) {
-    char* path = rt_core_text_arg_to_cstr(path_ptr, path_len);
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
     if (!path) return rt_core_nil();
     if (path[0] == '\0') { free(path); return rt_core_nil(); }
 #if defined(_WIN32)
@@ -21072,7 +21076,7 @@ int64_t rt_file_canonicalize(const uint8_t* path_ptr, uint64_t path_len) {
  * on '\n', a trailing '\r' is stripped from each line, and a final trailing
  * newline does NOT produce a spurious empty trailing element. */
 int64_t rt_file_read_lines(const uint8_t* path_ptr, uint64_t path_len) {
-    char* path = rt_core_text_arg_to_cstr(path_ptr, path_len);
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
     if (!path) return rt_core_nil();
     FILE* f = RT_FOPEN_READ_SHARED(path);
     free(path);
@@ -21111,7 +21115,7 @@ int64_t rt_file_read_lines(const uint8_t* path_ptr, uint64_t path_len) {
  * files >= 4 KiB on POSIX hosts, falling back to fopen/fread for smaller or
  * non-regular files (or if mmap is unsupported by the underlying filesystem). */
 int64_t rt_file_mmap_read_bytes(const uint8_t* path_ptr, uint64_t path_len) {
-    char* path = rt_core_text_arg_to_cstr(path_ptr, path_len);
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
     if (!path) return rt_core_nil();
 #if !defined(_WIN32) && !defined(__simpleos__)
     int fd = open(path, O_RDONLY);
@@ -22638,21 +22642,10 @@ static int rt_core_file_write_data(
     const char* mode
 ) {
     if (!path_ptr || (!data && data_len != 0) || path_len > SIZE_MAX - 1) return 0;
-    FILE* f;
-#if defined(_WIN32)
-    char mapped[RT_TEXT_PATH_MAX];
-    int status = rt_win_map_tmp((const char*)path_ptr, (size_t)path_len, mapped, sizeof(mapped));
-    if (status < 0) return 0;
-    if (status > 0) {
-        f = rt_crt_fopen(mapped, mode);
-    } else
-#endif
-    {
-        char* path = rt_core_text_arg_to_cstr(path_ptr, path_len);
-        if (!path) return 0;
-        f = rt_crt_fopen(path, mode);
-        free(path);
-    }
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
+    if (!path) return 0;
+    FILE* f = rt_crt_fopen(path, mode);
+    free(path);
     if (!f) return 0;
     size_t written = fwrite(data, 1, (size_t)data_len, f);
     fclose(f);
@@ -23233,11 +23226,8 @@ int64_t rt_file_read_bytes(const uint8_t* path_ptr, uint64_t path_len) {
      * raw 0: the declared type is `[u8]?` and a 0 word is not nil, so a missing
      * file read back as an empty success. */
     if (!path_ptr || path_len > SIZE_MAX - 1) return rt_core_nil();
-    char* path = (char*)rt_observed_malloc_v1((size_t)path_len + 1);
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
     if (!path) return rt_core_nil();
-    memcpy(path, path_ptr, (size_t)path_len);
-    path[path_len] = '\0';
-
     FILE* f = RT_FOPEN_READ_SHARED(path);
     free(path);
     if (!f) return rt_core_nil();
@@ -24429,9 +24419,11 @@ bool rt_set_current_dir(const uint8_t* path_ptr, uint64_t path_len) {
     if (!path_ptr || path_len == 0 || path_len >= 4096) return false;
     if (memchr(path_ptr, '\0', (size_t)path_len)) return false;
 #if defined(_WIN32)
+    char path[4096];
+    if (!rt_text_arg_to_path(path_ptr, path_len, path, sizeof(path))) return false;
     wchar_t wide[4096];
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)path_ptr,
-                                (int)path_len, wide, 4095);
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path,
+                                (int)strlen(path), wide, 4095);
     if (n <= 0) return false;
     wide[n] = L'\0';
     return SetCurrentDirectoryW(wide) != 0;

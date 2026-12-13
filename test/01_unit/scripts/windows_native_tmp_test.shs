@@ -1,5 +1,5 @@
 #!/bin/sh
-# Exercise both native adapters and the writer with Windows mapping enabled.
+# Exercise the native file adapters with Windows mapping enabled.
 set -eu
 cd "$(dirname "$0")/../../.."
 work=$(mktemp -d)
@@ -14,14 +14,31 @@ for owner in runtime runtime_native; do
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #define _WIN32 1
+#define _O_BINARY 0
+#define _O_RDONLY O_RDONLY
+#define _O_WRONLY O_WRONLY
+#define _O_RDWR O_RDWR
+#define _O_CREAT O_CREAT
+#define rt_crt_open open
+/* Supply only the string ABI boundary. The path conversion, open, stat,
+ * exclusive create and write operations come from the runtime sources. */
+typedef struct { size_t len; const char* data; } RtCoreString;
+#define rt_core_as_string_or_data(v) ((RtCoreString*)(intptr_t)(v))
+#define rt_string_len(v) ((int64_t)rt_core_as_string_or_data(v)->len)
+#define rt_string_data(v) ((const uint8_t*)rt_core_as_string_or_data(v)->data)
 #define RT_TEXT_PATH_MAX 4096
 #define rt_crt_fopen fopen
 #define rt_observed_malloc_v1 malloc
 C
-        sed -n '/^static inline int rt_win_map_tmp(/,/^}/p' src/runtime/platform/runtime_win_long_path.h
+        sed -n '/^static inline int rt_win_map_tmp(/,/^}/p; /^static inline char\* rt_win_dup_file_path(/,/^}/p' src/runtime/platform/runtime_win_long_path.h
         sed -n '/^static int rt_text_arg_to_path(/,/^}/p' "src/runtime/$owner.c"
-        sed -n '/^static char\* rt_core_text_arg_to_cstr(/,/^}/p; /^static int rt_core_file_write_data(/,/^}/p' src/runtime/runtime_native.c
+        sed -n '/^static char\* rt_core_text_arg_to_cstr(/,/^}/p; /^static char\* rt_core_path_arg_to_cstr(.* {$/,/^}/p' src/runtime/runtime_native.c
+        sed -n '/^static char\* core_text_dup_abi(/,/^}/p; /^static char\* rt_core_string_to_cpath(.* {$/,/^}/p; /^int32_t rt_file_open(/,/^}/p; /^int8_t rt_file_exists_str(/,/^}/p; /^static int rt_core_file_write_data(/,/^}/p' src/runtime/runtime_native.c
+        sed -n '/^int  *rt_file_create_excl(/,/^}/p' src/runtime/runtime.c
         cat <<'C'
 static void check(const char* input, const char* expected) {
     char path[4096];
@@ -31,13 +48,28 @@ static void check(const char* input, const char* expected) {
 int main(void) {
     const uint8_t* path = (const uint8_t*)"/tmp/probe";
     char mapped[4096];
-    assert(rt_core_file_write_data(path, 10, (const uint8_t*)"one", 3, "wb"));
+    assert(rt_file_create_excl((const char*)path, 10, "one", 3));
+    assert(!rt_file_create_excl((const char*)path, 10, "bad", 3));
+    RtCoreString tagged = {10, "/tmp/probe"};
+    int64_t value = (int64_t)(intptr_t)&tagged;
+    assert(rt_file_exists_str(value));
+    char* abi = core_text_dup_abi(value);
+    assert(abi && !access(abi, F_OK));
+    free(abi);
+    char* literal = rt_core_text_arg_to_cstr(path, 10);
+    assert(literal && !strcmp(literal, "/tmp/probe"));
+    free(literal);
     assert(rt_core_file_write_data(path, 10, (const uint8_t*)"two", 3, "ab"));
     assert(rt_text_arg_to_path(path, 10, mapped, sizeof(mapped)));
-    FILE* f = fopen(mapped, "rb");
+    int fd = rt_file_open(path, 10, 0);
+    assert(fd >= 0);
+    FILE* f = fdopen(fd, "rb");
     char data[7] = {0};
     assert(f && fread(data, 1, 6, f) == 6 && !strcmp(data, "onetwo"));
     fclose(f);
+    assert(!remove(mapped));
+    assert(!rt_file_exists_str(value));
+    assert(rt_core_file_write_data(path, 10, (const uint8_t*)"onetwo", 6, "wb"));
     assert(setenv("TEMP", "D:\\User Temp\\", 1) == 0);
     check("/tmp", "D:\\User Temp");
     check("/tmp/a/b", "D:\\User Temp/a/b");
