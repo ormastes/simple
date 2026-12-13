@@ -15,3 +15,11 @@ Execution and generated-manual qualification await the admitted self-hosted runt
 - should preserve nil-before-present and singleton edge ordering
 - should keep opposite typed-module insertion orders byte-identical after admission
 - should bind executed ordering hits to the admitted build
+
+## Interface projection and key stability
+
+The symbol-order example checks stable source indices for two equal IDs.
+The row-pairing example takes keys and values from one unchanged dictionary
+and uses those indices to read both arrays. IDs -2, 3 and 42 must keep the
+names first, middle and last respectively. This exercises the order used
+by interface projection without relying on lookup by a copied struct key.
