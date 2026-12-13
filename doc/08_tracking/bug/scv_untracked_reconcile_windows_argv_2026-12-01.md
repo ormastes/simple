@@ -161,3 +161,10 @@ function is now `pub`. On the Rust seed (interpreter):
   0/1 before the `pub` change, 1/1 after
 
 Still pending: a native Windows SCV run over a large inventory.
+
+Review note (2026-12-13): `pub` is a workaround, not the root fix.
+`inventory_events.spl` imports `time_now_micros` through `io.time_ops`, which has
+its own `pub`, fail-closed copy. The Rust seed instead bound the name to the
+private twin in `sffi/time.spl` (probably via the glob in `sffi/__init__.spl`).
+The seed name mis-binding is still open, and which body the inventory code now
+calls is unverified (the `sffi` one has no `E-SFFI-TIME-003` panic).
