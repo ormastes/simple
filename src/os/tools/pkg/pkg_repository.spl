@@ -6,7 +6,7 @@ use os.userlib.fs.{read_text, write_text}
 use os.userlib.net.{IpAddr, SockAddr, Socket, socket, connect, send, recv}
 use app.ui.web.tls_client.{TlsClient, tls_client_close_runtime}
 
-extern fn rt_bytes_to_text(data: [u8]) -> text
+extern fn rt_bytes_to_text(data: [u8]) -> text?
 
 struct Repository:
     name: text
@@ -85,6 +85,16 @@ fn parse_http_url(url: text) -> (text, i32, text):
 
     return (host, port, path)
 
+fn repository_http_body(bytes: [u8]) -> Result<text, text>:
+    val raw = rt_bytes_to_text(bytes) ?? ""
+    if raw == "" and bytes.len() > 0:
+        return Result.Err("recv: invalid UTF-8 response")
+    val separator = "\r\n\r\n"
+    val sep_idx = raw.index_of(separator)
+    if sep_idx >= 0:
+        return Result.Ok(raw.slice(sep_idx + 4, raw.len()))
+    return Result.Ok(raw)
+
 fn _http_get(host: text, port: i32, path: text) -> Result<text, text>:
     """Perform HTTP GET and return the response body."""
     val ip_result = IpAddr.from_text(host)
@@ -106,12 +116,7 @@ fn _http_get(host: text, port: i32, path: text) -> Result<text, text>:
                     val recv_result = recv(sock, 65536)
                     match recv_result:
                         Ok(bytes):
-                            val raw = rt_bytes_to_text(bytes)
-                            val separator = "\r\n\r\n"
-                            val sep_idx = raw.index_of(separator)
-                            if sep_idx >= 0:
-                                return Result.Ok(raw.slice(sep_idx + 4, raw.len()))
-                            return Result.Ok(raw)
+                            return repository_http_body(bytes)
                         Err(msg):
                             return Result.Err("recv: {msg}")
                 Err(msg):

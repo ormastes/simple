@@ -719,3 +719,7 @@ Tests covering:
 
 
 </details>
+
+## Invalid path bytes
+
+An invalid UTF-8 suffix after `/sys/apps/` must return None before normalization.
