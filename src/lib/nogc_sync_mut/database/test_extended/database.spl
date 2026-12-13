@@ -100,7 +100,19 @@ fn decode_trace_stored_event(row: SdnRow) -> Result<TraceStoredEvent, text>:
 # Facts live in a sidecar table so the strict 9-column event table (and every
 # legacy database) keeps its exact schema. Absent table or row = absent facts.
 fn trace_fact_columns() -> [text]:
-    ["event_id", "at_micros", "failure", "host", "backend", "failure_code", "definition_digest", "binary_digest"]
+    ["event_id", "at_micros", "failure", "host", "backend", "failure_code", "definition_digest", "binary_digest",
+        "attempt_id", "parameter_digest", "capture_completeness", "module_hits"]
+
+fn trace_optional_scalar(value: text?) -> Result<text, text>:
+    match value:
+        case Some(found): encode_trace_storage_scalar(found)
+        case None: Ok("")
+
+fn trace_optional_fact(row: SdnRow, column: text) -> Result<text?, text>:
+    val raw = row.get(column) ?? ""
+    if raw == "":
+        return Ok(None)
+    Ok(Some(decode_trace_storage_scalar(raw)?))
 
 fn trace_fact_row(event_id: text, facts: TraceCaseFacts) -> Result<SdnRow, text>:
     val row = SdnRow.empty()
@@ -140,6 +152,15 @@ fn trace_fact_row(event_id: text, facts: TraceCaseFacts) -> Result<SdnRow, text>
         case Some(found): binary = found.value
         case None: pass
     row.set("binary_digest", binary)
+    row.set("attempt_id", trace_optional_scalar(facts.attempt_id)?)
+    row.set("parameter_digest", trace_optional_scalar(facts.parameter_digest)?)
+    row.set("capture_completeness", trace_optional_scalar(facts.capture_completeness)?)
+    # A period cannot occur in the version prefix or hex payload. Encode
+    # each hit separately so punctuation and empty names round trip.
+    var hits: [text] = []
+    for hit in facts.module_hits:
+        hits.push(encode_trace_storage_scalar(hit)?)
+    row.set("module_hits", hits.join("."))
     Ok(row)
 
 fn trace_fact_row_decode(row: SdnRow) -> Result<TraceCaseFacts, text>:
@@ -176,7 +197,16 @@ fn trace_fact_row_decode(row: SdnRow) -> Result<TraceCaseFacts, text>:
     val binary_text = row.get("binary_digest") ?? ""
     if binary_text != "":
         binary_digest = Some(TestBinaryDigest(value: binary_text))
-    Ok(TraceCaseFacts(at: at, failure: failure, host: host, backend: backend, failure_code: failure_code, definition_digest: definition_digest, binary_digest: binary_digest))
+    val attempt = trace_optional_fact(row, "attempt_id")?
+    val parameter = trace_optional_fact(row, "parameter_digest")?
+    val completeness = trace_optional_fact(row, "capture_completeness")?
+    var hits: [text] = []
+    val raw_hits = row.get("module_hits") ?? ""
+    if raw_hits != "":
+        for encoded in raw_hits.split("."):
+            hits.push(decode_trace_storage_scalar(encoded)?)
+    Ok(TraceCaseFacts(at: at, failure: failure, host: host, backend: backend, failure_code: failure_code, definition_digest: definition_digest, binary_digest: binary_digest,
+        attempt_id: attempt, parameter_digest: parameter, capture_completeness: completeness, module_hits: hits))
 
 fn trace_fact_index(db: SdnDatabase) -> Result<Dict<text, TraceCaseFacts>, text>:
     var index: Dict<text, TraceCaseFacts> = {}
