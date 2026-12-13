@@ -378,3 +378,15 @@ reproduced ten incorrect results before the fix. All twelve cases passed
 afterward, including short filenames and v1/v2 source key equivalence.
 The scanner guard passed for the seven edited source files after removing
 eleven baseline entries. Unrelated scanners remain open.
+
+## Platform wire text fields
+
+The three platform writers now prefix the UTF-8 byte length after newline
+conversion. Readers decode the entire field before converting newlines back.
+Malformed input retains the existing per-byte replacement fallback.
+
+Direct Cranelift probes reproduced the short frame and exercised all three
+implementations with reduced platform types and a runtime UTF-8 adapter.
+Checks included Korean, accented and supplementary characters, empty and
+adjacent fields, cross-endian CRLF conversion and an out-of-range octet.
+Other scanner scopes remain open.
