@@ -414,3 +414,58 @@ fn a_reused_jit_with_a_custom_closure_helper_keeps_returned_handles() {
     assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 9);
     assert_eq!(live() - before, 1, "custom helper must keep generic handle lifetime");
 }
+
+const INDEXED_LITERAL: &str = r#"fn save(items: [i64]) -> fn(i64) -> i64:
+    \i: items[i]
+
+fn main() -> i64:
+    var items = [7, 11]
+    val read = save(items)
+    items[0] = 21
+    read(0) + read(-1)
+"#;
+
+#[test]
+fn indexed_literal_reader_owns_the_pre_write_scalars() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(interp_run(INDEXED_LITERAL).unwrap(), 18);
+    let jit = jit_compile(INDEXED_LITERAL).unwrap();
+    let live = || rt_heap_live_count_by_kind(HeapObjectType::Closure as i64);
+    let before = live();
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 18);
+    assert_eq!(live(), before);
+    assert!(simple_runtime::value::rt_transient_array_scope_begin());
+    let answer = unsafe { jit.call_i64_void("main").unwrap() };
+    let held = live() - before;
+    assert!(simple_runtime::value::rt_transient_array_scope_end());
+    assert_eq!((answer, held, live() - before), (18, 1, 0));
+}
+
+#[test]
+fn indexed_reader_returned_again_stays_callable_when_retained() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let source = r#"fn save(items: [i64]) -> fn(i64) -> i64:
+    \i: items[i]
+
+@extern("runtime", "rt_closure_retain")
+fn pin(f: fn(i64) -> i64) -> i64
+@extern("runtime", "rt_closure_release")
+fn unpin(f: fn(i64) -> i64) -> i64
+
+fn keep() -> fn(i64) -> i64:
+    val items = [7, 11]
+    val read = save(items)
+    read
+
+fn main() -> i64:
+    val f = keep()
+    val pinned = pin(f)
+    val value = f(-1)
+    value + pinned + unpin(f)
+"#;
+    let jit = jit_compile(source).unwrap();
+    let live = || rt_heap_live_count_by_kind(HeapObjectType::Closure as i64);
+    let before = live();
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 13);
+    assert_eq!(live() - before, 1, "published handles keep their existing ownership");
+}

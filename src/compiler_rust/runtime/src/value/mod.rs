@@ -103,6 +103,7 @@ pub use aes::{
 };
 
 // Re-export object types
+pub use objects::jit_literal_index_reader;
 pub use objects::{RuntimeClosure, RuntimeEnum, RuntimeObject, RuntimeShared, RuntimeUnique, RuntimeWeak};
 pub use objects::{CLOSURE_FACTS_ARITY_MASK, CLOSURE_FACTS_ARITY_SHIFT, CLOSURE_FACTS_FRESH_RESULT_BIT};
 

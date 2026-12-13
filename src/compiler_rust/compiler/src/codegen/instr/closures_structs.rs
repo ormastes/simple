@@ -4540,8 +4540,11 @@ pub(crate) fn dead_closures_by_block(
     }
     let once = |v: &VReg| defs.get(v).copied() == Some(1);
     // `inst` uses `v` only to call the closure.
-    let calls_only = |inst: &MirInst, v: VReg, func_name: Option<&str>| match inst {
-        MirInst::IndirectCall { callee, args, .. } => *callee == v && !args.contains(&v),
+    let calls_only = |inst: &MirInst, v: VReg, func_name: Option<&str>, indexed: bool| match inst {
+        MirInst::IndirectCall { callee, args, param_types, return_type, signature_declared, .. } => {
+            *callee == v && !args.contains(&v) && (!indexed || (*signature_declared && args.len() == 1
+                && param_types.as_slice() == [TypeId::I64] && *return_type == TypeId::I64))
+        }
         MirInst::Call { target, args, .. } => {
             Some(target.name()) == func_name && args.first() == Some(&v) && !args[1..].contains(&v)
         }
@@ -4570,6 +4573,7 @@ pub(crate) fn dead_closures_by_block(
                 _ => continue,
             };
             let d = *dest;
+            let indexed = factory_calls.and_then(|ids| ids.get(&d)).is_some_and(|(_, len)| len.is_some());
             if !once(&d) {
                 continue;
             }
@@ -4579,7 +4583,7 @@ pub(crate) fn dead_closures_by_block(
                     continue 'closure;
                 }
                 let user = &block.instructions[ui];
-                if calls_only(user, d, func_name) {
+                if calls_only(user, d, func_name, indexed) {
                     continue;
                 }
                 let MirInst::Store { addr, value, .. } = user else {
@@ -4625,7 +4629,7 @@ pub(crate) fn dead_closures_by_block(
                                 continue 'closure;
                             }
                             for &(ub, ui) in uses.get(v).map(Vec::as_slice).unwrap_or(&[]) {
-                                if ub != bi || ui == TERMINATOR || !calls_only(&block.instructions[ui], *v, func_name) {
+                                if ub != bi || ui == TERMINATOR || !calls_only(&block.instructions[ui], *v, func_name, indexed) {
                                     continue 'closure;
                                 }
                             }

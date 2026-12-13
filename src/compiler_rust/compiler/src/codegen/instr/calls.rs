@@ -81,26 +81,50 @@ fn compile_user_function_call<M: Module>(
     let arg_vals = reinterpret_float_bit_args(ctx, builder, args, arg_vals);
     let arg_signed: Vec<Option<bool>> = args.iter().map(|arg| super::core::vreg_is_signed(ctx, *arg)).collect();
     let arg_vals = adapt_args_to_signature_with_signedness(builder, callee_ref, arg_vals, Some(&arg_signed));
-    let call = adapted_call(builder, callee_ref, &arg_vals);
-    if let Some(d) = dest {
-        if ctx.closure_release_plan.dead_closures.contains(d)
-            && ctx.func.fresh_closure_call_ids.as_ref().and_then(|ids| ids.get(d)) == Some(&callee_id.as_u32())
-        {
-            let handle = builder.inst_results(call)[0];
-            let unscoped = call_runtime_1(ctx, builder, "rt_closure_unscoped", handle);
-            ctx.closure_create_unscoped.insert(*d, unscoped);
-        }
+    let proven_factory = dest.and_then(|d| {
+        ctx.func.fresh_closure_call_ids.as_ref()?.get(&d).copied().filter(|(id, _)| {
+            *id == callee_id.as_u32() && ctx.closure_release_plan.dead_closures.contains(&d)
+        })
+    });
+    let result = if let (Some((_, Some(len))), [array], true) = (proven_factory, arg_vals.as_slice(), jit_reports_runtime_errors(ctx)) {
+        // The generic call remains authoritative for a failed literal, packed
+        // slots, a paused scope, or an allocation failure.
+        let mut sig = ctx.module.make_signature();
+        let word = cranelift_codegen::ir::AbiParam::new(types::I64);
+        sig.params.extend([word, word]);
+        sig.returns.push(word);
+        let sig = builder.import_signature(sig);
+        let constructor = builder.ins().iconst(types::I64, simple_runtime::value::jit_literal_index_reader as *const () as usize as i64);
+        let len = builder.ins().iconst(types::I64, i64::from(len));
+        let attempt = builder.ins().call_indirect(sig, constructor, &[*array, len]);
+        let handle = builder.inst_results(attempt)[0];
+        let accepted = builder.ins().icmp_imm(IntCC::NotEqual, handle, simple_runtime::value::RuntimeValue::NIL.to_raw() as i64);
+        let fallback = builder.create_block();
+        let done = builder.create_block();
+        builder.append_block_param(done, types::I64);
+        builder.ins().brif(accepted, done, &[handle], fallback, &[]);
+        builder.switch_to_block(fallback);
+        builder.seal_block(fallback);
+        let call = adapted_call(builder, callee_ref, &arg_vals);
+        let generic = builder.inst_results(call)[0];
+        builder.ins().jump(done, &[generic]);
+        builder.switch_to_block(done);
+        builder.seal_block(done);
+        Some(builder.block_params(done)[0])
+    } else {
+        let call = adapted_call(builder, callee_ref, &arg_vals);
+        builder.inst_results(call).first().copied()
+    };
+    if let (Some(d), Some(handle), Some(_)) = (dest, result, proven_factory) {
+        let unscoped = call_runtime_1(ctx, builder, "rt_closure_unscoped", handle);
+        ctx.closure_create_unscoped.insert(*d, unscoped);
     }
     if !is_profiler_function(func_name) {
         emit_profiler_return(ctx, builder)?;
     }
     if let Some(d) = dest {
-        let results = builder.inst_results(call);
-        if !results.is_empty() {
-            ctx.vreg_values.insert(*d, results[0]);
-        } else {
-            ctx.vreg_values.insert(*d, builder.ins().iconst(types::I64, 0));
-        }
+        let value = result.unwrap_or_else(|| builder.ins().iconst(types::I64, 0));
+        ctx.vreg_values.insert(*d, value);
     }
     Ok(())
 }

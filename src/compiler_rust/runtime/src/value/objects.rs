@@ -196,6 +196,47 @@ pub extern "C" fn rt_closure_new(func_ptr: *const u8, capture_count: u32) -> Run
     }
 }
 
+/// Called by the hosted JIT for an immediately initialized, unpublished array
+/// literal. The real length check also rejects a failed literal construction.
+///
+/// # Safety
+/// The caller must own exclusive access to the incoming literal for this call.
+pub unsafe extern "C" fn jit_literal_index_reader(array: RuntimeValue, len: i64) -> RuntimeValue {
+    use super::collections::{rt_transient_array_scope_state_v1, RuntimeArray};
+    if !(0..=32).contains(&len) || rt_transient_array_scope_state_v1() == 2 {
+        return RuntimeValue::NIL;
+    }
+    let Some(array) = super::heap::get_typed_ptr_packed::<RuntimeArray>(array, HeapObjectType::Array) else {
+        return RuntimeValue::NIL;
+    };
+    // The JIT proved this literal is private until this call. No references
+    // into its backing store leave here; later writes cannot affect the reader.
+    let array = unsafe { &*array };
+    if array.len != len as u64 || array.is_byte_packed() || array.is_u64_packed() {
+        return RuntimeValue::NIL;
+    }
+    let slots = unsafe { array.as_slice() };
+    if slots.iter().any(|slot| !slot.is_int()) { return RuntimeValue::NIL; }
+    let closure = rt_closure_new(literal_index_entry as *const u8, (len + 1) as u32);
+    if !closure.is_nil() {
+        rt_closure_set_capture(closure, 0, RuntimeValue::from_int(len));
+        for (i, value) in slots.iter().enumerate() {
+            rt_closure_set_capture(closure, i as u32 + 1, *value);
+        }
+    }
+    closure
+}
+
+extern "C" fn literal_index_entry(closure: RuntimeValue, boxed_index: RuntimeValue) -> RuntimeValue {
+    let len = rt_closure_get_capture(closure, 0).as_int();
+    let index = super::rt_value_unbox_int(boxed_index);
+    let normalized = if index < 0 { index + len } else { index };
+    if normalized < 0 || normalized >= len {
+        super::collections::report_index_oob(index, len);
+    }
+    rt_closure_get_capture(closure, normalized as u32 + 1)
+}
+
 /// Construct a closure whose compiled entry proves the text argument is only read.
 #[no_mangle]
 pub extern "C" fn rt_closure_new_text_borrow(func_ptr: *const u8, capture_count: u32, word: i64) -> RuntimeValue {

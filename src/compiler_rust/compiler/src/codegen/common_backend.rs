@@ -1066,6 +1066,7 @@ pub struct CodegenBackend<M: Module> {
     /// workers, as the lane marker for the JIT's runtime error reports.
     pub jit_runtime_errors: bool,
     pub(super) trusted_closure_runtime: bool,
+    pub(super) trusted_reader_runtime: bool,
     /// The module's ISA, for codegen workers (`module.isa()` borrows the module).
     pub codegen_isa: Option<OwnedTargetIsa>,
     /// Counters for the most recent `compile_all_functions` body loop.
@@ -1965,6 +1966,7 @@ impl<M: Module> CodegenBackend<M> {
             codegen_workers: 0,
             jit_runtime_errors: false,
             trusted_closure_runtime: false,
+            trusted_reader_runtime: false,
             codegen_isa: None,
             body_loop_stats: BodyLoopStats::default(),
             capture_code: None,
@@ -3354,7 +3356,10 @@ impl<M: Module> CodegenBackend<M> {
         if !factories.is_empty()
             && super::fresh_closure_factory::imports_are_canonical(&self.module, &self.func_ids, &self.runtime_funcs)
         {
-            super::fresh_closure_factory::record_calls(&mut functions, &self.func_ids, factories);
+            let readers = self.trusted_reader_runtime && super::fresh_closure_factory::reader_imports_are_canonical(
+                &self.module, &self.func_ids, &self.runtime_funcs,
+            );
+            super::fresh_closure_factory::record_calls(&mut functions, &self.func_ids, factories, readers);
         }
         if native_trace {
             eprintln!("[rust-jit] compile_all function bodies start");
