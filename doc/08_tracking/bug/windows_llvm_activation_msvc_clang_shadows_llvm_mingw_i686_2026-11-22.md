@@ -62,3 +62,14 @@ acceptance; no repository-wide fixed claim is made.
 ## 2026-12-12 repo-side fix (verification pending)
 
 `scripts/setup/llvm-toolchain-env.shs` now prepends the llvm-mingw UCRT bin (SIMPLE_LLVM_MINGW_ROOT / LLVM_MINGW_ROOT, else newest ~/.simple/toolchains/llvm-mingw-*-ucrt-x86_64) after the MSVC bin, so bare clang is GNU-target; CC stays clang-cl. Spec: test/01_unit/scripts/llvm_env_mingw_precedence_spec.spl (source-order contract; NOT executed, only a stale seed exists; only sh -n checked). Not marked fixed.
+
+### 2026-12-13 shell activation regression
+
+A POSIX shell fixture reproduced MSVC clang selection for a native drive
+override and for a newer incomplete llvm-mingw install. The setup script
+now converts explicit roots to shell paths and skips auto-discovery candidates
+without an executable clang driver. Three tests in
+`scripts/check/tests/test_windows_llvm_activation.py` exercised both override
+variables and discovery with simulated Windows paths and compiler stand-ins.
+All selected GNU clang while preserving both MSVC CC variables. This fixture
+does not verify installed host-local copies or native Windows builds.
