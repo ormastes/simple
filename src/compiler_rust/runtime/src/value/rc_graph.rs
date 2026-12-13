@@ -42,6 +42,37 @@ fn node_kind(value: RuntimeValue) -> Option<HeapObjectType> {
     registered_heap_type(value)
 }
 
+/// Root form for the `rt_rc_*` entry points, canonicalised to the tagged
+/// heap value. Twin of `core_rc_root_node` in runtime_native.c: besides a
+/// tagged registered object it accepts an UNTAGGED registered array pointer
+/// and a string's interior data pointer (`rt_string_data`), which is how
+/// native LLVM code carries most arrays and `text` values. Registry
+/// membership is checked before any header read, so an arbitrary pointer
+/// (rodata literal, raw buffer) is rejected without being dereferenced.
+/// Graph child edges inside `collect` stay tagged-only, as in C.
+pub(crate) fn rc_root(value: RuntimeValue) -> Option<(RuntimeValue, HeapObjectType)> {
+    if let Some(kind) = registered_heap_type(value) {
+        return Some((value, kind));
+    }
+    let w = value.to_raw();
+    if w == 0 || w & super::tags::TAG_MASK != 0 {
+        return None;
+    }
+    let array = RuntimeValue::from_raw(w | super::tags::TAG_HEAP);
+    if registered_heap_type(array) == Some(HeapObjectType::Array) {
+        return Some((array, HeapObjectType::Array));
+    }
+    let data_off = std::mem::size_of::<RuntimeString>() as u64;
+    if w <= 0x10000 + data_off {
+        return None;
+    }
+    let string = RuntimeValue::from_raw((w - data_off) | super::tags::TAG_HEAP);
+    if registered_heap_type(string) == Some(HeapObjectType::String) {
+        return Some((string, HeapObjectType::String));
+    }
+    None
+}
+
 fn addr(value: RuntimeValue) -> usize {
     value.as_heap_ptr() as usize
 }
@@ -149,7 +180,7 @@ fn node_bytes(value: RuntimeValue, kind: HeapObjectType) -> i64 {
 /// SHARED-string roots, and with `SIMPLE_RC_CYCLE_CHECK=1` on a back-edge.
 #[no_mangle]
 pub extern "C" fn rt_rc_share(value: RuntimeValue) -> bool {
-    let Some(kind) = node_kind(value) else { return false };
+    let Some((value, kind)) = rc_root(value) else { return false };
     let mut guard = RC_TABLE.lock().unwrap_or_else(|e| e.into_inner());
     let table = guard.get_or_insert_with(HashMap::new);
     if table.contains_key(&addr(value)) {
@@ -175,9 +206,7 @@ pub extern "C" fn rt_rc_share(value: RuntimeValue) -> bool {
 /// rc += 1; false if `value` is not an rc root.
 #[no_mangle]
 pub extern "C" fn rt_rc_retain(value: RuntimeValue) -> bool {
-    if node_kind(value).is_none() {
-        return false;
-    }
+    let Some((value, _)) = rc_root(value) else { return false };
     with_table(|table| match table.get_mut(&addr(value)) {
         Some(rc) if *rc < u32::MAX => {
             *rc += 1;
@@ -191,9 +220,7 @@ pub extern "C" fn rt_rc_retain(value: RuntimeValue) -> bool {
 /// False if `value` is not an rc root.
 #[no_mangle]
 pub extern "C" fn rt_rc_release(value: RuntimeValue) -> bool {
-    if node_kind(value).is_none() {
-        return false;
-    }
+    let Some((value, _)) = rc_root(value) else { return false };
     let mut guard = RC_TABLE.lock().unwrap_or_else(|e| e.into_inner());
     let table = guard.get_or_insert_with(HashMap::new);
     let Some(rc) = table.get_mut(&addr(value)) else { return false };
@@ -233,9 +260,7 @@ pub extern "C" fn rt_rc_release(value: RuntimeValue) -> bool {
 /// Current count, or -1 if `value` is not an rc root.
 #[no_mangle]
 pub extern "C" fn rt_rc_count(value: RuntimeValue) -> i64 {
-    if node_kind(value).is_none() {
-        return -1;
-    }
+    let Some((value, _)) = rc_root(value) else { return -1 };
     with_table(|table| table.get(&addr(value)).map_or(-1, |rc| *rc as i64))
 }
 
@@ -244,9 +269,7 @@ pub extern "C" fn rt_rc_count(value: RuntimeValue) -> i64 {
 /// children contribute 0. -1 for an invalid root.
 #[no_mangle]
 pub extern "C" fn rt_heap_graph_bytes(value: RuntimeValue) -> i64 {
-    if node_kind(value).is_none() {
-        return -1;
-    }
+    let Some((value, _)) = rc_root(value) else { return -1 };
     let guard = RC_TABLE.lock().unwrap_or_else(|e| e.into_inner());
     let empty = HashMap::new();
     let table = guard.as_ref().unwrap_or(&empty);
@@ -299,9 +322,7 @@ pub extern "C" fn rt_rc_retain_value(value: RuntimeValue) -> i64 {
 /// holder). Twin of `rt_rc_release_value` in runtime_native.c.
 #[no_mangle]
 pub extern "C" fn rt_rc_release_value(value: RuntimeValue) -> i64 {
-    if node_kind(value).is_none() {
-        return 0;
-    }
+    let Some((value, _)) = rc_root(value) else { return 0 };
     let mut guard = RC_TABLE.lock().unwrap_or_else(|e| e.into_inner());
     let table = guard.get_or_insert_with(HashMap::new);
     let Some(rc) = table.get_mut(&addr(value)) else { return 0 };
@@ -316,9 +337,7 @@ pub extern "C" fn rt_rc_release_value(value: RuntimeValue) -> i64 {
         // A corrupt header leaks the remainder rather than freeing it.
         let Some(children) = rc_graph_children(dead[k]) else { break };
         for kid in children {
-            if node_kind(kid).is_none() {
-                continue;
-            }
+            let Some((kid, _)) = rc_root(kid) else { continue };
             let a = addr(kid);
             if let Some(krc) = table.get_mut(&a) {
                 *krc -= 1;
@@ -338,13 +357,11 @@ pub extern "C" fn rt_rc_release_value(value: RuntimeValue) -> i64 {
 }
 
 /// Compiler-emitted birth of a proven-fresh runtime string: rc root with
-/// count 1. Strings only; an existing root is left alone. Twin of
+/// count 1. Strings and arrays only (any `rc_root` form); an existing root is left alone. Twin of
 /// `rt_rc_share_fresh_value` in runtime_native.c.
 #[no_mangle]
 pub extern "C" fn rt_rc_share_fresh_value(value: RuntimeValue) -> i64 {
-    if !matches!(node_kind(value), Some(HeapObjectType::String | HeapObjectType::Array)) {
-        return 0;
-    }
+    let Some((value, HeapObjectType::String | HeapObjectType::Array)) = rc_root(value) else { return 0 };
     if with_table(|table| table.contains_key(&addr(value))) {
         return 0;
     }
