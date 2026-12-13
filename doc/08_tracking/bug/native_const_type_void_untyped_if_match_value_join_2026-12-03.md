@@ -1,6 +1,6 @@
-# native_const_type_void_untyped_if_match_value_join_2026-12-03 (P1, workaround — lane-only source workaround active; compiler fix open)
+# native_const_type_void_untyped_if_match_value_join_2026-12-03 (P1, verification_pending — compiler fix landed; temporary driver WA kept for Stage III rc.72 -> P3 build)
 
-**Status:** VERIFICATION_PENDING (P1) — projected from `bug_db.sdn` status `open` (lane-only workaround active) on 2026-12-11; this record had no Status line.
+**Status:** VERIFICATION_PENDING (P1) — Stage I MIR join-slot fix landed 2026-12-13; seed specs pass (`5/5` unit + `4/4` acceptance). Native New P3 verification (`BG3`, tracked by TODO 1227) and temporary driver WA removal (`BG4`, `TODO-F1-WA-REMOVE`) remain pending Stage III build promotion.
 
 ## Symptom
 
@@ -123,13 +123,34 @@ per-module native compile by that producer.
 
 ## Fix owner
 
-Open. The compiler fix belongs in the MIR join lowering
-(`src/compiler/50.mir/mir_lowering_stmts.spl` `lower_if` /
-`lower_if_chain`, and the `switch_operators_calls.spl` match join). The
-`expected_type == None` value-join path needs to take the slot type from the
-arm types, never void, and must never emit a `Const` default into a void
-slot. The 2026-11-13 hardening covered unit and payloadless slots. It did not
-cover a non-unit join whose arm type failed to resolve.
+Stage I compiler fix landed 2026-12-13:
+- `src/compiler/50.mir/mir_lowering_stmts.spl`: hardened `mir_join_slot_is_unit` /
+  `mir_join_slot_is_payloadless` with pattern-match + discriminant parity
+  against `llvm_type_text`; added `mir_expected_join_type_v1` to normalize
+  unsettled `Infer`/`Error` expected types to `None`; added
+  `emit_join_default_const_v1` and `retype_join_slot_v1` so join slots never
+  receive `Const 0:i64` into `Unit`/`Never` or transition to/from payloadless;
+  upgraded `mir_merge_arm_types` so `I64` and `Opaque("enum")` match arms unify
+  with concrete `Result`/`Enum`/aggregate arms regardless of arm order; replaced
+  the `Unit` let-type fallback with `Error` and preserved `Result`/`Enum` on
+  unannotated `val` bindings.
+- `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`: normalized
+  `Infer`/`Error` in `match_result_mir_type` and routed all match join fallback
+  defs and merge retypes through `emit_join_default_const_v1` /
+  `retype_join_slot_v1`.
+- `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`: normalized
+  `expected_if_type`, `expected_if_chain_type`, and `expected_match_type` via
+  `mir_expected_join_type_v1`.
+- Temporary driver workaround in `src/compiler/80.driver/driver_source_parse_selected.spl:377`
+  (`parse_full_frontend_unscoped_selected_v1`) is intentionally kept intact and
+  tagged `TODO-F1-WA-REMOVE` for Stage III (`rc.72 -> P3`).
+
+## Stage I Seed Verification & Stage III Gates (`BG3` / `BG4`)
+
+- Verify TC: `test/01_unit/compiler/50.mir/untyped_if_match_value_join_slot_spec.spl` — seed runner PASS `5/5`.
+- Acceptance SSpec: `test/03_system/compiler/mir/untyped_if_match_value_join_acceptance_spec.spl` — seed runner PASS `4/4` (scenario manual: `doc/06_spec/03_system/compiler/mir/untyped_if_match_value_join_acceptance_spec.md`).
+- **BG3 (manual repro without WA on New P3):** build & run `test/fixtures/native_untyped_if_match_value_join/main.spl` and compile `src/compiler/80.driver/driver_source_parse_selected.spl` with the restored `8c0969b3208` untyped `val result = if .. else: match ..` join using New P3 (`--backend llvm`).
+- **BG4 (WA removal):** remove the temporary workaround tagged `TODO-F1-WA-REMOVE` at `src/compiler/80.driver/driver_source_parse_selected.spl:377` once BG3 passes on New P3.
 
 ## Evidence
 

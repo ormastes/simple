@@ -407,18 +407,45 @@ fn mir_stmts_should_upgrade_array_mir_type(current_mir: MirType?, target_mir: Mi
 fn mir_join_slot_is_unit(slot_type: MirType) -> bool:
     """True only when an if/if-chain/match join slot is genuinely Unit/void.
     Distinct from Never (diverging arms) so value joins never drop concrete
-    yielding arms while Unit slots never receive scalar Const or Copy defs."""
+    yielding arms while Unit slots never receive scalar Const or Copy defs.
+    Checks both pattern match (matching llvm_type_text) and enum discriminant
+    so native codegen and MIR lowering cannot disagree on void slots."""
+    match slot_type.kind:
+        case MirTypeKind.Unit: return true
+        case _: ()
     compiler_value_discriminant<MirTypeKind>(slot_type.kind) == compiler_value_discriminant<MirTypeKind>(MirTypeKind.Unit)
 
 fn mir_join_slot_is_payloadless(slot_type: MirType) -> bool:
-    """True when an if/if-chain merge slot of this MIR type has no runtime
+    """True when an if/if-chain/match merge slot of this MIR type has no runtime
     payload (Unit / Never): it must never receive a `Const 0` default def."""
+    match slot_type.kind:
+        case MirTypeKind.Unit | MirTypeKind.Never: return true
+        case _: ()
     val disc = compiler_value_discriminant<MirTypeKind>(slot_type.kind)
     if disc == compiler_value_discriminant<MirTypeKind>(MirTypeKind.Unit):
         return true
     if disc == compiler_value_discriminant<MirTypeKind>(MirTypeKind.Never):
         return true
     false
+
+pub fn mir_expected_join_type_v1(expected: HirType?) -> HirType?:
+    """Normalize an optional expected join type for if / if-chain / match.
+
+    Unsettled markers (`Error`, `Infer`, or an invalid carrier discriminant)
+    carry no concrete destination type: normalizing them to `None` routes the
+    join through the untyped arm-inference path (`i64` default slot refined from
+    arm types, never `void` and never crashing `lower_type` on `Infer`)."""
+    if val found = expected:
+        if found == None:
+            return None
+        if hir_type_kind_discriminant(found.kind) < 0:
+            return None
+        match found.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _):
+                return None
+            case _:
+                return Some(found)
+    None
 
 fn mir_merge_arm_types(first: MirType, second: MirType) -> MirType:
     """Pick the more specific of two branch result types at a merge block.
@@ -462,11 +489,23 @@ fn mir_merge_arm_types(first: MirType, second: MirType) -> MirType:
     # Opaque("str")): keeping the bare word typed the merge slot i64, so
     # `"{d}/x"` rendered the text handle as a decimal
     # (bug if_expression_text_result_erased_to_i64_2026-10-25).
+    # bug=native_const_type_void_untyped_if_match_value_join_2026-12-03:
+    # An untyped join mixing an unresolved/erased arm (`I64`) or an untyped
+    # enum-ctor match arm (`Opaque("enum")`) with a concrete `Result` / `Enum`
+    # / aggregate / pointer arm must keep the richer concrete arm type (never
+    # regressing to bare `I64` or void regardless of arm order).
     match first.kind:
         case I64:
             match second.kind:
-                case Struct(_) | Tuple(_) | Opaque(_): return second
+                case Struct(_) | Tuple(_) | Opaque(_) | Result(_, _) | Enum(_) | Union(_) | Dict(_, _) | Array(_, _) | Slice(_) | Ptr(_, _) | Ref(_, _) | FuncPtr(_):
+                    return second
                 case _: ()
+        case Opaque(first_opaque):
+            if first_opaque == "enum":
+                match second.kind:
+                    case Result(_, _) | Enum(_):
+                        return second
+                    case _: ()
         case _: ()
     var second_elem = MirType.i64()
     var second_is_sequence = false
@@ -1753,7 +1792,8 @@ impl MirLowering:
                         # the symbol-table HirType is garbage at rest on the
                         # self-hosted lane (disc=-1 before any unwrap, measured).
                         val let_type_present = mir_hir_let_type_present(stmt_kind_value)
-                        val let_type_value: HirType = mir_hir_let_type(stmt_kind_value, fallback_type)
+                        val let_type_fallback = HirType(kind: HirTypeKind.Error, span: Span.empty())
+                        val let_type_value: HirType = mir_hir_let_type(stmt_kind_value, let_type_fallback)
                         val let_type: HirType? = if let_type_present: let_type_value else: None
                         # [mir-let-symtype-probe] -- DIAGNOSTIC, default OFF.
                         # THE LIVE PATH. The earlier arm=A/arm=B slot probe measured payload
@@ -1855,8 +1895,11 @@ impl MirLowering:
                             self.push_chain_copied = false
                         else:
                             self.push_chain_copy_depth = 0
-                        if val init_slot_type = let_type:
-                            init_local = self.lower_expr_for_slot(let_init, init_slot_type)
+                        if not let_type_is_unannotated:
+                            if val init_slot_type = let_type:
+                                init_local = self.lower_expr_for_slot(let_init, init_slot_type)
+                            else:
+                                init_local = self.lower_expr(let_init)
                         else:
                             init_local = self.lower_expr(let_init)
                         val push_chain_did_copy = push_chain_depth >= 2 and self.push_chain_copied
@@ -2213,6 +2256,13 @@ impl MirLowering:
                             self.local_mir_type_of(init_local) ?? mir_type
                         else if let_type_is_unannotated and (self.local_mir_type_of(init_local) ?? MirType.unit()).kind == MirTypeKind.U64:
                             self.local_mir_type_of(init_local) ?? mir_type
+                        else if let_type_is_unannotated:
+                            val unannotated_init_ty = self.local_mir_type_of(init_local) ?? mir_type
+                            match unannotated_init_ty.kind:
+                                case MirTypeKind.Result(_, _) | MirTypeKind.Enum(_):
+                                    unannotated_init_ty
+                                case _:
+                                    mir_type
                         else:
                             mir_type
                         val bf_sym = self.bitfield_value_syms.get(init_local_id)
@@ -5980,8 +6030,29 @@ impl MirLowering:
             return self.is_plain_tuple_payload_slot_v1(found_expected)
         true
 
+    me emit_join_default_const_v1(result: LocalId) -> bool:
+        """Emit the dominating/fallback `Const 0 : i64` into a join slot only
+        when the registered local is genuinely non-payloadless (never Unit/Never).
+        Closes bug=native_const_type_void_untyped_if_match_value_join_2026-12-03."""
+        if val cur_ty = self.local_mir_type_of(result):
+            if mir_join_slot_is_payloadless(cur_ty):
+                return false
+        self.builder.emit_const(result, MirConstValue.Int(0), MirType.i64())
+        true
+
+    me retype_join_slot_v1(result: LocalId, inferred_ty: MirType, result_slot_unit: bool):
+        """Retype a value-join temp to the merged arm type while guaranteeing it
+        can never transition to or from a payloadless (`Unit`/`Never`) slot."""
+        if result_slot_unit or mir_join_slot_is_payloadless(inferred_ty):
+            return
+        if val cur_ty = self.local_mir_type_of(result):
+            if mir_join_slot_is_payloadless(cur_ty):
+                return
+        self.builder.set_local_type(result, inferred_ty)
+
     me lower_if(cond: HirExpr, then_: HirBlock, else_: HirBlock?, expected_type: HirType?) -> LocalId:
         """Lower if expression."""
+        val effective_expected = mir_expected_join_type_v1(expected_type)
         # The If dispatcher decodes and validates its mandatory payloads, but
         # keep this boundary fail-safe for any other caller. Without this
         # guard, `cond.kind` below becomes a nil aggregate dereference and the
@@ -6049,7 +6120,7 @@ impl MirLowering:
         # default made print decimal-render text results of value-position
         # ifs). An else-less if is Unit-typed and never defines a value slot.
         val if_has_else: bool = else_ != None
-        val result_slot_type = if if_has_else: self.match_result_mir_type(expected_type) else: MirType.unit()
+        val result_slot_type = if if_has_else: self.match_result_mir_type(effective_expected) else: MirType.unit()
         val result = b.new_temp(result_slot_type)
         # bug=native_const_type_void_unit_tail_if_join_2026-11-13: a Unit slot
         # (unit fn tail, expected Some(Unit), or else-less if) never takes a
@@ -6071,7 +6142,7 @@ impl MirLowering:
         # a second `Const 0` on the same `result` local when all arms are unit;
         # a duplicate `Const` forces `ssa_alloca_transform_blocks` to slot an
         # unused join temp on unit-fn `if`/`elif`/`else` tails.
-        val emitted_default_def = if_has_else and self.join_needs_default_def_v1(expected_type) and not result_slot_payloadless
+        val emitted_default_def = if_has_else and self.join_needs_default_def_v1(effective_expected) and not result_slot_payloadless and not result_slot_unit
         if emitted_default_def:
             b.emit_const(result, MirConstValue.Int(0), MirType.i64())
         b.terminate_if(mir_operand_copy(cond_local), then_block, else_block)
@@ -6087,7 +6158,7 @@ impl MirLowering:
         if collection_binding.0 >= 0:
             val decoded_collection = self.decode_present_collection(collection_binding.1)
             self.bind_local(collection_binding.0, decoded_collection)
-        val then_result = self.lower_block_expected(then_, expected_type)
+        val then_result = self.lower_block_expected(then_, effective_expected)
         if collection_binding.0 >= 0:
             self.bind_local(collection_binding.0, collection_binding.1)
         if has_if_val_scalar_binding:
@@ -6135,7 +6206,7 @@ impl MirLowering:
         self.builder = b4
         var else_reaches_merge = else_ == None
         if val else_block_value = else_:
-            val else_result = self.lower_block_expected(else_block_value, expected_type)
+            val else_result = self.lower_block_expected(else_block_value, effective_expected)
             var b5 = self.builder
             else_reaches_merge = not b5.current_block_has_explicit_terminator()
             if else_reaches_merge:
@@ -6181,17 +6252,17 @@ impl MirLowering:
         # Define it in the merge block only if the dominating entry block did
         # not already emit the default Const 0.
         if if_has_else and not result_defined and not emitted_default_def and not result_slot_payloadless:
-            self.builder.emit_const(result, MirConstValue.Int(0), MirType.i64())
-        if inferred_known and if_has_else and not result_slot_unit and not mir_join_slot_is_payloadless(inferred_ty):
-            self.builder.set_local_type(result, inferred_ty)
+            val _ = self.emit_join_default_const_v1(result)
+        if inferred_known and if_has_else:
+            self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
 
         var joined_result = result
-        if expected_type == None and else_ != None:
+        if effective_expected == None and else_ != None:
             self.remember_merged_arm_identity(result, merged_arm_locals)
             joined_result = self.join_untyped_optional_arms(result, merged_arm_locals)
             if joined_result.id == result.id:
                 joined_result = self.join_untyped_text_arms_v1(result, merged_arm_locals)
-        if val found_expected = expected_type:
+        if val found_expected = effective_expected:
             self.remember_local_hir_type(result.id, found_expected, 0, 0)
             match found_expected.kind:
                 case HirTypeKind.Optional(_):
@@ -6220,6 +6291,7 @@ impl MirLowering:
         keeps both lowering and the generated CFG iterative while retaining a
         single result local and terminal merge.
         """
+        val effective_expected = mir_expected_join_type_v1(expected_type)
         if arms == None or arms.len() == 0:
             self.error_fatal("empty HIR IfChain arms payload", None)
             var b_empty_chain = self.builder
@@ -6238,7 +6310,7 @@ impl MirLowering:
         # constant cannot define void"
         # (native_const_type_void_checked_join_host_facade_2026-11-07).
         val chain_has_else: bool = else_ != None
-        val result_type = if chain_has_else: self.match_result_mir_type(expected_type) else: MirType.unit()
+        val result_type = if chain_has_else: self.match_result_mir_type(effective_expected) else: MirType.unit()
         val result = b.new_temp(result_type)
         # bug=native_const_type_void_unit_tail_if_join_2026-11-13: decide every
         # default `Const 0` def from the slot's own MIR type value. The frozen
@@ -6252,7 +6324,7 @@ impl MirLowering:
         # lower_if -- a statement-position chain with an else whose arms mix a
         # unit statement and a value-yielding one defines `result` on one merge
         # edge only. Dominating default def; arms overwrite it.
-        val emitted_default_def = chain_has_else and self.join_needs_default_def_v1(expected_type) and not result_slot_payloadless
+        val emitted_default_def = chain_has_else and self.join_needs_default_def_v1(effective_expected) and not result_slot_payloadless and not result_slot_unit
         if emitted_default_def:
             b.emit_const(result, MirConstValue.Int(0), MirType.i64())
         self.builder = b
@@ -6330,7 +6402,7 @@ impl MirLowering:
             if collection_binding.0 >= 0:
                 val decoded_collection = self.decode_present_collection(collection_binding.1)
                 self.bind_local(collection_binding.0, decoded_collection)
-            val arm_result = self.lower_block_expected(arm.then_, expected_type)
+            val arm_result = self.lower_block_expected(arm.then_, effective_expected)
             if collection_binding.0 >= 0:
                 self.bind_local(collection_binding.0, collection_binding.1)
             if has_if_val_scalar_binding:
@@ -6376,7 +6448,7 @@ impl MirLowering:
         # The final false edge owns the optional terminal else.  With no else,
         # it simply reaches the shared merge without defining a value.
         if val terminal_else = else_:
-            val else_result = self.lower_block_expected(terminal_else, expected_type)
+            val else_result = self.lower_block_expected(terminal_else, effective_expected)
             var b_else = self.builder
             if not b_else.current_block_has_explicit_terminator():
                 if chain_has_merge_marks:
@@ -6417,19 +6489,19 @@ impl MirLowering:
         if not merge_has_incoming and self.builder.current_block_has_explicit_terminator():
             return result
         self.builder.switch_to_block(merge_block)
-        if not result_defined and not emitted_default_def and not result_slot_payloadless:
-            self.builder.emit_const(result, MirConstValue.Int(0), MirType.i64())
-        if inferred_known and chain_has_else and not result_slot_unit and not mir_join_slot_is_payloadless(inferred_ty):
-            self.builder.set_local_type(result, inferred_ty)
+        if chain_has_else and not result_defined and not emitted_default_def and not result_slot_payloadless:
+            val _ = self.emit_join_default_const_v1(result)
+        if inferred_known and chain_has_else:
+            self.retype_join_slot_v1(result, inferred_ty, result_slot_unit)
 
         var joined_result = result
-        if expected_type == None:
+        if effective_expected == None:
             self.remember_merged_arm_identity(result, merged_arm_locals)
             if chain_has_else:
                 joined_result = self.join_untyped_optional_arms(result, merged_arm_locals)
                 if joined_result.id == result.id:
                     joined_result = self.join_untyped_text_arms_v1(result, merged_arm_locals)
-        if val found_expected = expected_type:
+        if val found_expected = effective_expected:
             self.remember_local_hir_type(result.id, found_expected, 0, 0)
             match found_expected.kind:
                 case HirTypeKind.Optional(_):
