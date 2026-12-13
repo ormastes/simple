@@ -346,7 +346,7 @@ fn _encode_lzma2_small_period_payload(input: [u8], previous: u8) -> [u8]?:
     finished.out
 
 # --- General LZ encoder -----------------------------------------------------
-# Greedy parse over hash chains of 3-byte prefixes (bounded depth), with
+# One-byte lazy parse over hash chains of 3-byte prefixes (bounded depth), with
 # rep0..rep3 checks, short reps, plain matches with full distance coding
 # (pos slot / pos-specific / direct + align bits) and matched literals after a
 # match. No optimal parsing; mirrors `_lzma_decode_chunk` for lc=3/lp=0/pb=2.
@@ -363,6 +363,23 @@ fn _lz_match_len(input: [u8], src: i64, pos: i64, limit: i64) -> i64:
     while n < limit and input[src + n] == input[pos + n]:
         n = n + 1
     n
+
+# A literal followed by a longer match can beat a short match now.
+# Probe only enough bytes to prove a gain and leave the hash chain intact.
+fn _lz_defer_match(input: [u8], pos: i64, length: i64, head: [i64], prev: [i64]) -> bool:
+    val next_pos = pos + 1
+    val needed = length + 2
+    if next_pos + needed > input.len():
+        return false
+    var candidate = head[_lz_hash3(input, next_pos)]
+    var depth = 0
+    while candidate >= 0 and depth < LZ_CHAIN_DEPTH:
+        if input[candidate + needed - 1] == input[next_pos + needed - 1]:
+            if _lz_match_len(input, candidate, next_pos, needed) == needed:
+                return true
+        candidate = prev[candidate]
+        depth = depth + 1
+    false
 
 fn _lz_pos_slot(distance: i64) -> i64:
     if distance < LZMA_START_POS_MODEL_INDEX:
@@ -424,9 +441,47 @@ fn _lzma_encode_matched_literal(enc: LzmaRangeEncoder, probs: [u32], prev_byte: 
         bit_idx = bit_idx - 1
     c
 
+# A full chunk with nearly uniform literal contexts and very few repeated
+# three-byte prefixes is unlikely to recover the range-coder overhead.
+# This only chooses the legal stored representation. Inspect the entire
+# chunk so a random prefix cannot hide a compressible suffix.
+fn _lz_prefer_stored(input: [u8], previous: u8) -> bool:
+    if input.len() != 65536:
+        return false
+    # lc=3 gives eight contexts with 256 symbols each, averaging 32 hits.
+    var counts: [i64] = [0; 2048]
+    var last = previous
+    for byte in input:
+        val index = ((last.to_i64() >> 5) << 8) + byte.to_i64()
+        counts[index] = counts[index] + 1
+        if counts[index] > 64:
+            return false
+        last = byte
+    for count in counts:
+        if count < 8:
+            return false
+    # A repeated region can have a flat histogram. Count matching triples
+    # separately, comparing their bytes to discount hash collisions.
+    var recent: [i64] = [0; LZ_HASH_SIZE]
+    var repeats = 0
+    var pos = 0
+    while pos + 2 < input.len():
+        val bucket = _lz_hash3(input, pos)
+        val prior = recent[bucket] - 1
+        if prior >= 0 and _lz_match_len(input, prior, pos, 3) == 3:
+            repeats = repeats + 1
+            if repeats >= 512:
+                return false
+        recent[bucket] = pos + 1
+        pos = pos + 1
+    true
+
+
 fn _encode_lzma2_lz_payload(input: [u8], previous: u8) -> [u8]?:
     val n = input.len()
     if n < 4 or n > 65536:
+        return None
+    if _lz_prefer_stored(input, previous):
         return None
     var head: [i64] = []
     while head.len() < LZ_HASH_SIZE:
@@ -468,6 +523,13 @@ fn _encode_lzma2_lz_payload(input: [u8], previous: u8) -> [u8]?:
                 depth = depth + 1
             prev[pos] = head[h]
             head[h] = pos
+        # Limit lookahead work to short matches. Keeping the current
+        # position in the chain also permits overlapping runs at pos + 1.
+        val best = if rep_len > main_len: rep_len else: main_len
+        if best >= 2 and best < 32 and (rep_len >= 2 or main_len >= 3):
+            if _lz_defer_match(input, pos, best, head, prev):
+                main_len = 0
+                rep_len = 0
         val match_idx = LZMA_PROBS_IS_MATCH_BASE + state * 16 + pos_state
         var step = 1
         if rep_len >= 2 and rep_len + 1 >= main_len:
