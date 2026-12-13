@@ -1,6 +1,6 @@
 # tab-bar flex items are 1-2 px narrow — fractional UA font-size, not flex (2026-09-14)
 
-Status: **OPEN — fix landed (PR #16193), spec-verified 7/7 on the Rust seed 2026-12-13; canonical catalog differ (Chromium 159) pending.** Round 15 confirmed it is NOT the
+Status: **FIXED — fix landed (PR #16193), spec-verified 7/7 on the Rust seed 2026-12-13; canonical catalog differ vs Chrome 159.0.8154.58 verified 2026-12-13 (tab-bar 0 mismatched, see last section).** Round 15 confirmed it is NOT the
 flex distribution formula the round-14 metrics doc suspected.
 
 ## What the differ says
@@ -169,3 +169,41 @@ claimed here.
   total. Expectation corrected.
 - After the correction: **7/7 PASS** — including `width_q20` 60604416 and the
   q20 paint-edge oracle `12,73 85,74` (the milli ceiling would give 86).
+
+## 2026-12-13 canonical catalog differ vs Chrome 159 — tab-bar 0 mismatched
+
+Tree: `release/1.0.0` @ `ad32f37bb7e` (contains fix merge `426e555b023`),
+Windows x86_64. Chrome: `C:/Program Files/Google/Chrome/Application/chrome.exe`
+(the binary `check-chrome-layout-geometry-diff.shs --print-chrome` selects),
+file ProductVersion `159.0.8154.58`. Simple side: Rust seed
+`src/compiler_rust/target/bootstrap/simple.exe` (sha256 `f9e2a738355ca9ee…`),
+the script's pinned env (`SIMPLE_EXECUTION_MODE=interpreter`,
+`SIMPLE_TIMEOUT_SECONDS=0`, `SIMPLE_WEB_RENDER_BUDGET_MS=1800000`), under a
+10240 MiB Job Object cap (peak ~1009 MiB).
+
+Lane: Chrome rows harvested through the script
+(`SIMPLE_BIN=/bin/true sh scripts/check/check-chrome-layout-geometry-diff.shs --harvest examples/06_io/ui/web_catalog/tab-bar.html build/chrome_layout_geometry_diff/tab-bar.geom.txt`);
+the Simple side then run directly with the script's own arguments
+(`simple run src/app/ui/chrome_showcase/layout_geometry_diff.spl diff <tab-bar.html> <tab-bar.geom.txt> <out> W 760`)
+so the seed could stay under the Job cap. Differ selftest 12/12 PASS.
+
+- `W=900` (script default): `PASS — 10 element(s) compared, 3 mismatched`
+  — the only root is `path: body block-flow dw=16` (main, nav inherited);
+  **0 `flex-item` rows** (was 7/7). Chrome reports `body` 884 wide at
+  `--window-size=900`: Windows `--headless=new` here reserves 16 px of the
+  window, so this is a harness viewport artifact, not this bug.
+- `W=884` (Chrome's actual layout viewport): `PASS — 10 element(s)
+  compared, 0 mismatched` (root 0, inherited 0, missing 0/0).
+- Exact Simple boxes at 884 (`simple-geom`) vs Chrome (x, w):
+  `0/0/0` 48,74 = 48,74; `0/0/1` 130,54 = 130,54; `0/0/2` 192,89 = 192,89;
+  `0/0/3` 289,79 vs 289,80; `0/0/4` 376,109 vs 377,108; `0/0/5` 493,77 =
+  493,77; `0/0/6` 578,73 = 578,73. The two ±1 values are integer rounding of
+  fractional edges and do not accumulate (`0/0/5`/`0/0/6` x exact); before
+  the fix `dx` reached 10 at `0/0/6`.
+
+Not covered by this run: the 16px DejaVu Sans Mono `button` case
+(`width_milli` 57797 = 3699/64 px) lives in
+`test/01_unit/browser_engine/button_label_width_chrome159_spec.spl`, not in
+`tab-bar.html`, and Windows has no DejaVu Sans Mono for Chrome to resolve. It
+remains spec-verified only (7/7 above). Only `tab-bar` was run, not all
+eight catalog pages.
