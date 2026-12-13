@@ -1,7 +1,7 @@
 # Pure-Simple `run` of a spec: remaining verdict gaps
 
 - **Severity:** P2 (fails open / undercounts)
-- **Status:** open
+- **Status:** closed (2026-12-13, lane sub4-runlane)
 - **Found:** 2026-12-13, Fable review of the
   `stage2_run_spec_failed_examples_exit_zero_2026-12-13` fix
 
@@ -28,3 +28,52 @@ Also: bare `run` output of a multi-describe file carries one `Results:` line
 per top-level describe; exactly-one-`Results:` parsers
 (`scripts/bootstrap/run-linux-phase2-tests.shs`, `run-freebsd-phase2-tests.shs`,
 `validate-native-aot-evidence.pl`, `phase1-whole-tests.py`) must take the last.
+
+## Fix (2026-12-13, lane sub4-runlane)
+
+One verdict mechanism, at the end of the file, in the CLI run lane:
+
+- `src/app/io/_CliCommands/run_commands.spl`: `cli_report_interpret_result`
+  calls `_cli_spec_run_verdict` on `Success` with status 0. It reads the
+  interpreter's `rt_bdd_executed_total` / `rt_bdd_failed_total` through the
+  exported `interpreter_run_abi` (no interpreter file edited). When at least
+  one example ran, it prints one `Results: N total, P passed, F failed` line
+  (skipped when a harness owns the summary: `SIMPLE_TEST_RESULT_FILE` or
+  `SIMPLE_TEST_CHILD_ENV_SCRUB=1`), and returns 1 with
+  `spec failure: F of N example(s) failed` when F > 0 (as the seed's
+  `bdd_failure_exit_code`), except in a `SIMPLE_SPEC_PANIC_TARGET` child.
+  Covers gap 1 (top-level `it`/`context`/`feature`) and gap 2.
+- `src/lib/nogc_sync_mut/spec.spl`: in HIR atomic-cell mode the examples were
+  counted only in cells private to `spec.spl`, so the interpreter counters
+  stayed 0. `_bdd_record_result` now also calls `rt_bdd_record_result`. The
+  per-describe `_unharnessed_suite_verdict` (print + panic) is removed.
+- Gap 3: `src/app/test_runner/nogc_sync_mut/test_runner_async.spl` (the live
+  async runner) sets `SIMPLE_TEST_CHILD_ENV_SCRUB=1` around the spawn of a
+  `run` child and restores the previous value. The live mcdc/coverage
+  fallback (`test_runner/nogc_sync_mut/test_runner_execute.spl`
+  `run_test_file_mcdc_interpreter_fallback`) already passes an evidence path.
+  The copy at `test_runner_new/test_runner_execute.spl:591` is imported by no
+  runner (only `safe_mode_caps` by a unit spec), and its spawn goes through
+  the scrubbing facade, which would strip an env marker. It is left as is.
+  With the per-describe panic gone, a child of either path runs the whole
+  file and exits 1 on a failure, as a seed child does.
+
+Output: a bare `run` prints exactly one `Results:` line, so the four
+exactly-one parsers work unchanged (checked on a sample with their awk,
+regex and perl expressions).
+
+Verified with Stage 2 `stage2_648069e` (built from `648069e9d85`, sha256
+`6942453c4c1aae7e...`), `run`, with no runner env:
+
+| fixture | rc | `Results:` lines | verdict |
+|---|---|---|---|
+| top_level_it_failing | 1 | 1 | 2 total, 1 failed |
+| top_level_it_passing | 0 | 1 | 2 total, 0 failed |
+| early_failure (fail in describe 1 of 2) | 1 | 1 | 2 total, 1 failed (both describes ran) |
+| late_failure | 1 | 1 | 3 total, 1 failed |
+| failing / passing | 1 / 0 | 1 / 1 | |
+| early_failure, `SIMPLE_TEST_CHILD_ENV_SCRUB=1` | 1 | 0 | stderr verdict only |
+
+Red, before the fix (`stage2_d471afe`): top_level_it_failing rc 0; the
+early_failure "1 of 2" assertion failed (the run stopped after describe 1).
+The seed (`run`, Rust lane) is unchanged: rc 1/0, no `Results:` line.
