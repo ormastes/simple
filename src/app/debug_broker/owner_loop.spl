@@ -322,24 +322,26 @@ pub fn owner_serve_sock<B: BrokerBackendV1>(cfg: DaemonConfig, l: BrokerListener
     OwnerServeV1(owner: cur, backend: be, handled: n)
 
 # Process entry body: claim, publish, serve until `<root>/<daemon>/stop` appears.
-pub fn broker_owner_serve<B: BrokerBackendV1>(root: text, daemon: text, backend: B) -> bool:
+pub fn broker_owner_serve<B: BrokerBackendV1>(root: text, daemon: text, backend: B) -> (bool, B):
     broker_owner_serve_kind(root, daemon, "debug", backend)
 
 # The kind file is published right after the claim, before the first ping is answered, so
 # a client that sees the owner Live also sees its kind.
-pub fn broker_owner_serve_kind<B: BrokerBackendV1>(root: text, daemon: text, kind: text, backend: B) -> bool:
+pub fn broker_owner_serve_kind<B: BrokerBackendV1>(root: text, daemon: text, kind: text, backend: B) -> (bool, B):
     broker_owner_serve_lane(root, daemon, kind, "file", backend)
 
 # `lane` = "socket" also serves the R27 named pipe / unix socket next to the file spool.
-pub fn broker_owner_serve_lane<B: BrokerBackendV1>(root: text, daemon: text, kind: text, lane: text, backend: B) -> bool:
+# Returns (served, backend): mentioning B in the result keeps the erased generic ABI
+# that owner_serve_cycle/_sock/owner_drain_b thread (bug mir_generic_trait_bound_receiver_unresolved_2026-11-06).
+pub fn broker_owner_serve_lane<B: BrokerBackendV1>(root: text, daemon: text, kind: text, lane: text, backend: B) -> (bool, B):
     val base = broker_config(root, daemon)
     val cfg = DaemonConfig(lock_path: base.lock_path, request_dir: base.request_dir, response_dir: base.response_dir,
         poll_interval_ms: 100, request_timeout_ms: base.request_timeout_ms, max_concurrent: base.max_concurrent)
     if not broker_prepare_dirs(cfg):
-        return false
+        return (false, backend)
     val receipt = broker_owner_claim(cfg)
     if not receipt.acquired:
-        return false
+        return (false, backend)
     val stop = "{broker_dir(root, daemon)}/stop"
     if file_exists(stop):
         file_delete(stop)
@@ -348,7 +350,7 @@ pub fn broker_owner_serve_lane<B: BrokerBackendV1>(root: text, daemon: text, kin
     val stop_token = "{getpid()}-{time_now_unix_micros()}"
     if not file_atomic_write(broker_stop_token_path(root, daemon), stop_token):
         broker_owner_release(receipt)
-        return false
+        return (false, backend)
     # R27: listen first, then advertise only the lane actually served (file IPC otherwise).
     var listener: BrokerListenerV1? = None
     var probe = ipc_lane_owner_probe_for(root, lane)
@@ -364,11 +366,11 @@ pub fn broker_owner_serve_lane<B: BrokerBackendV1>(root: text, daemon: text, kin
     ipc_lane_advertise(broker_dir(root, daemon), probe)
     if not file_atomic_write("{broker_dir(root, daemon)}/kind", kind):
         broker_owner_release(receipt)
-        return false
+        return (false, backend)
     var owner = owner_with_sid_prefix(owner_load_state(cfg, daemon, time_now_monotonic_ms()), owner_sid_prefix_for(kind))
     if not owner_publish_state(cfg, owner):
         broker_owner_release(receipt)
-        return false
+        return (false, backend)
     registry_publish(root, DaemonRecordV1(name: daemon, endpoint_dir: broker_dir(root, daemon), pid: getpid(),
         incarnation: owner.incarnation, started_at: time_now_unix_micros()))
     var be = backend
@@ -401,7 +403,7 @@ pub fn broker_owner_serve_lane<B: BrokerBackendV1>(root: text, daemon: text, kin
     file_delete(stop)
     file_delete(broker_stop_token_path(root, daemon))
     broker_owner_release(receipt)
-    true
+    (true, be)
 
 pub fn broker_stop_token_path(root: text, daemon: text) -> text:
     "{broker_dir(root, daemon)}/stop.token"

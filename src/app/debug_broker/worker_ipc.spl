@@ -113,10 +113,13 @@ fn worker_dispatch<B: BrokerBackendV1>(be: B, f: {text: text}) -> (B, {text: tex
 # Serve one session's requests until it is closed or the owner process is gone (the worker then
 # closes its session so the inferior does not outlive both). One request is outstanding at a
 # time: `req` is deleted BEFORE `rep` is published, so the owner's next `req` is never lost.
-# Returns the number of requests served.
+# Returns the number of requests served and the backend. Returning B keeps
+# the erased generic ABI that worker_dispatch threads; a bool/i64-only
+# signature would give `backend` the native trait-object ABI, which cannot
+# reach that erased slot (bug mir_generic_trait_bound_receiver_unresolved_2026-11-06).
 # reason: owner PID is a host integer.
 @allow(primitive_api)
-pub fn worker_serve_v1<B: BrokerBackendV1>(wdir: text, owner_pid: i64, backend: B) -> i64:
+pub fn worker_serve_v1<B: BrokerBackendV1>(wdir: text, owner_pid: i64, backend: B) -> (i64, B):
     var be = backend
     var served = 0
     var idle = 0
@@ -131,7 +134,7 @@ pub fn worker_serve_v1<B: BrokerBackendV1>(wdir: text, owner_pid: i64, backend: 
             reply["token"] = f["token"] ?? ""
             file_delete(req)
             if not file_atomic_write("{wdir}/rep", worker_kv_encode(reply)):
-                return served
+                return (served, be)
             served = served + 1
             idle = 0
             val op = f["op"] ?? ""
@@ -139,7 +142,7 @@ pub fn worker_serve_v1<B: BrokerBackendV1>(wdir: text, owner_pid: i64, backend: 
             if op == "launch" and ok:
                 last_id = Some(worker_id_of(f))
             if op == "close" or (op == "launch" and not ok):
-                return served
+                return (served, be)
         else:
             idle = idle + 1
             if idle % 200 == 0 and owner_pid > 0 and not process_is_running(owner_pid):
@@ -147,9 +150,9 @@ pub fn worker_serve_v1<B: BrokerBackendV1>(wdir: text, owner_pid: i64, backend: 
                     case Some(id):
                         val _c = be.close(id, "")
                     case None: ()
-                return served
+                return (served, be)
             thread_sleep(if idle < 100: 1 else: 5)
-    served
+    (served, be)
 
 # --- owner side -------------------------------------------------------------------------------
 pub class IpcWorkerBackendV1:
