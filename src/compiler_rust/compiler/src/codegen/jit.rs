@@ -72,7 +72,9 @@ impl JitCompiler {
         let mut builder = JITBuilder::with_isa(isa.clone(), cranelift_module::default_libcall_names());
 
         // Register runtime SFFI symbols from the provider
-        register_seed_jit_runtime_symbols(&mut builder, &seed_jit_runtime_symbol_table(provider.as_ref()));
+        let symbols = seed_jit_runtime_symbol_table(provider.as_ref());
+        let trusted_closure_runtime = super::fresh_closure_factory::trusted_runtime(&symbols);
+        register_seed_jit_runtime_symbols(&mut builder, &symbols);
         // Then every elf_utils name, at the address `jit_import_resolves` vouched
         // for. Without this a seed linked without --export-dynamic spliced calls
         // to the 81 elf_utils-only externs (rt_cranelift_*, spl_cranelift_*_v2, ...)
@@ -89,6 +91,7 @@ impl JitCompiler {
         backend.codegen_isa = Some(isa);
         backend.codegen_workers = jit_codegen_workers();
         backend.jit_runtime_errors = true;
+        backend.trusted_closure_runtime = trusted_closure_runtime;
 
         Ok(Self {
             backend,

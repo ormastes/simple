@@ -336,3 +336,81 @@ fn only_builtin_array_length_is_projected_for_escaping_closures() {
         }
     }
 }
+
+const RETURNED_READ: &str = r#"fn save_summary(items: [i64]) -> fn() -> i64:
+    \: items.len() + items[0]
+"#;
+
+#[test]
+fn unique_returned_closures_release_only_unscoped_handles() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let source = format!("{RETURNED_READ}\n{}", r#"fn main() -> i64:
+    val items = [7, 11]
+    var i = 0
+    var total = 0
+    while i < 256:
+        val read = save_summary(items)
+        total = total + read()
+        i = i + 1
+    total
+"#);
+    let jit = jit_compile(&source).expect("compile returned closure");
+    let live = || rt_heap_live_count_by_kind(HeapObjectType::Closure as i64);
+    let before = live();
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 2304);
+    assert_eq!(live() - before, 0, "all returned handles must be released");
+    assert!(simple_runtime::value::rt_transient_array_scope_begin());
+    let result = unsafe { jit.call_i64_void("main").unwrap() };
+    let held = live() - before;
+    assert!(simple_runtime::value::rt_transient_array_scope_end());
+    assert_eq!((result, held, live() - before), (2304, 256, 0));
+}
+
+#[test]
+fn returned_handle_copy_out_nested_use_and_pins_remain_valid() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let source = format!("{RETURNED_READ}\n{}", r#"@extern("runtime", "rt_closure_retain")
+fn pin(f: fn() -> i64) -> i64
+@extern("runtime", "rt_closure_release")
+fn unpin(f: fn() -> i64) -> i64
+
+fn keep(items: [i64]) -> fn() -> i64:
+    val read = save_summary(items)
+    val alias = read
+    alias
+
+fn main() -> i64:
+    val items = [7, 11]
+    val fn_value = keep(items)
+    val nested = \: fn_value()
+    val pinned = pin(fn_value)
+    val sum = fn_value() + nested()
+    val dropped = unpin(fn_value)
+    sum + pinned + dropped
+"#);
+    let jit = jit_compile(&source).expect("compile returned aliases");
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 20);
+}
+
+#[test]
+fn a_reused_jit_with_a_custom_closure_helper_keeps_returned_handles() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut jit = JitCompiler::new_static().expect("static JIT");
+    let source = format!("{RETURNED_READ}\n{}", r#"fn main() -> i64:
+    val items = [7, 11]
+    val read = save_summary(items)
+    read()
+"#);
+    // The custom fact reader returns the same zero as an unannotated closure.
+    // Its local binding survives into a module that never declares this name.
+    for module in ["fn rt_closure_boundary_facts(handle: i64) -> i64:\n    0\n", source.as_str()] {
+        let ast = Parser::new(module).parse().expect("parse fixture");
+        let hir = hir::lower(&ast).expect("lower fixture");
+        let mir = mir::lower_to_mir_jit(&hir).expect("lower JIT MIR");
+        jit.compile_module(&mir).expect("compile on same JIT");
+    }
+    let live = || rt_heap_live_count_by_kind(HeapObjectType::Closure as i64);
+    let before = live();
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 9);
+    assert_eq!(live() - before, 1, "custom helper must keep generic handle lifetime");
+}

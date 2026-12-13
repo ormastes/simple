@@ -4516,7 +4516,8 @@ pub(crate) fn dead_closures_by_block(
         .blocks
         .iter()
         .any(|block| block.instructions.iter().any(|inst| matches!(inst, MirInst::ClosureCreate { .. })));
-    if !creates_closure {
+    let factory_calls = func.fresh_closure_call_ids.as_ref();
+    if !creates_closure && factory_calls.is_none_or(|calls| calls.is_empty()) {
         return HashMap::new();
     }
     const TERMINATOR: usize = usize::MAX;
@@ -4539,10 +4540,10 @@ pub(crate) fn dead_closures_by_block(
     }
     let once = |v: &VReg| defs.get(v).copied() == Some(1);
     // `inst` uses `v` only to call the closure.
-    let calls_only = |inst: &MirInst, v: VReg, func_name: &str| match inst {
+    let calls_only = |inst: &MirInst, v: VReg, func_name: Option<&str>| match inst {
         MirInst::IndirectCall { callee, args, .. } => *callee == v && !args.contains(&v),
         MirInst::Call { target, args, .. } => {
-            target.name() == func_name && args.first() == Some(&v) && !args[1..].contains(&v)
+            Some(target.name()) == func_name && args.first() == Some(&v) && !args[1..].contains(&v)
         }
         // Todo 1124 (b): `Array.reduce`/`fold`/`filter`/`find` are in
         // `RUNTIME_FUNCS` and take `prefer_builtin_first` in
@@ -4550,7 +4551,7 @@ pub(crate) fn dead_closures_by_block(
         // `rt_array_reduce` / `rt_array_filter` / `rt_find`, none of which
         // retains the callback closure. A user `Array.*` dispatch never
         // reaches these names.
-        MirInst::MethodCallStatic { func_name: m, args, .. } => {
+        MirInst::MethodCallStatic { func_name: m, args, .. } if func_name.is_some() => {
             let cb_pos = match (m.as_str(), args.len()) {
                 ("Array.reduce" | "Array.fold", 2) => Some(1),
                 ("Array.filter" | "Array.find", 1) => Some(0),
@@ -4563,8 +4564,10 @@ pub(crate) fn dead_closures_by_block(
     let mut out: HashMap<crate::mir::BlockId, Vec<VReg>> = HashMap::new();
     for (bi, block) in func.blocks.iter().enumerate() {
         'closure: for (ci, inst) in block.instructions.iter().enumerate() {
-            let MirInst::ClosureCreate { dest, func_name, .. } = inst else {
-                continue;
+            let (dest, func_name) = match inst {
+                MirInst::ClosureCreate { dest, func_name, .. } => (dest, Some(func_name.as_str())),
+                MirInst::Call { dest: Some(d), .. } if factory_calls.is_some_and(|ids| ids.contains_key(d)) => (d, None),
+                _ => continue,
             };
             let d = *dest;
             if !once(&d) {

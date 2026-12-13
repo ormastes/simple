@@ -3935,6 +3935,13 @@ impl<'a> MirLowerer<'a> {
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();
         for func in &hir.functions {
             let mut mir_func = self.lower_function(func)?;
+            if self.snapshot_captured_arrays && self.struct_releases && hir.aop_advices.is_empty()
+                && self.capture_snapshot_release && !func.inject && func.contract.is_none()
+                && func.attributes.is_empty() && func.effects.is_empty() && func.generic_params.is_empty()
+                && !self.private_dup_overloads.contains_key(&func.name)
+            {
+                mir_func.fresh_closure_call_ids = Some(HashMap::new());
+            }
             // Emit colliding private-helper definitions under their mangled
             // names so every variant survives into codegen (instead of
             // last-write-wins overwriting f32/f64 siblings).

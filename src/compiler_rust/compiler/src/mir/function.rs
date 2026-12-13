@@ -185,6 +185,9 @@ pub struct MirFunction {
     /// made, guided by the facts the callee closure carries. Off for the JIT
     /// sandbox (its import allow-list has no release helpers).
     pub closure_box_releases: bool,
+    /// Some only for uninstrumented hosted source functions. Resolved JIT call
+    /// destinations are filled after this module's definitions are declared.
+    pub(crate) fresh_closure_call_ids: Option<HashMap<VReg, u32>>,
 
     next_vreg: u32,
     next_block: u32,
@@ -220,6 +223,7 @@ impl MirFunction {
             lambda_boundary_facts: HashMap::new(),
             named_text_borrow_word: 0,
             closure_box_releases: false,
+            fresh_closure_call_ids: None,
             next_vreg: 0,
             next_block: 1,
         }
