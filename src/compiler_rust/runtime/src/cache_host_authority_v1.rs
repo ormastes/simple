@@ -1754,14 +1754,666 @@ mod unix {
 pub use unix::*;
 
 #[cfg(windows)]
-mod windows_unsupported {
-    //! ABI-complete fail-closed Windows seam.
+mod win_authority {
+    //! Windows file-authority subset — 1:1 port of the canonical C provider
+    //! (src/runtime/runtime_cache_host_authority_v1.c, `#ifdef _WIN32`).
     //!
-    //! The admitted implementation must traverse with CreateFileW and
-    //! FILE_FLAG_OPEN_REPARSE_POINT, prove containment with
-    //! GetFinalPathNameByHandleW, receipt FileIdInfo/size/write-time on the same
-    //! handle, and publish with FILE_RENAME_INFO_EX +
-    //! FILE_RENAME_FLAG_FAIL_IF_EXISTS.  Pathname-only emulation is forbidden.
+    //! Every capability retains its directory ancestry as opened handles
+    //! without DELETE sharing.  Traversal uses CreateFileW with
+    //! FILE_FLAG_OPEN_REPARSE_POINT and proves containment by comparing
+    //! GetFinalPathNameByHandleW against the expected path; reparse points,
+    //! UNC and device roots fail closed.  Reads exclude WRITE sharing and
+    //! receipt volume/file-index/size/write-time on the same handle before and
+    //! after the read.  Publication renames the temp handle itself with
+    //! ReplaceIfExists=FALSE (no-replace).  Pathname-only emulation is never
+    //! used.  The capabilities the C provider leaves unsupported on Windows
+    //! (child/CAS/pins/GC/quarantine) stay fail-closed -1 here as well.
+    //!
+    //! Concurrency mirrors the C twin's documented locks (registry lock + one
+    //! per-capability lock, order: capability then registry); handle I/O runs
+    //! only under the per-capability lock.  Handles are owned by `State` and
+    //! closed by its `Drop`, so every early return releases them.
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DuplicateHandle, FreeLibrary, GetLastError, DUPLICATE_SAME_ACCESS, ERROR_ALREADY_EXISTS,
+        ERROR_FILE_EXISTS, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FlushFileBuffers, GetFileInformationByHandle, GetFileSizeEx, GetFileType,
+        GetFinalPathNameByHandleW, ReadFile, SetFileInformationByHandle, SetFilePointerEx, WriteFile,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_BEGIN,
+        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TYPE_DISK, FileBasicInfo, FileDispositionInfo, FileRenameInfo, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    const INVALID: i64 = -1;
+    const CW_PATH: usize = 32760;
+    const CW_DEPTH: usize = 256;
+    const CW_LIMIT: i64 = 67_108_864;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Root,
+        Read,
+        Temp,
+        Sealed,
+    }
+
+    struct State {
+        kind: Kind,
+        /// Raw HANDLE values (stored as isize so the state is Send).
+        handles: Vec<isize>,
+        sealed: bool,
+        closed: bool,
+    }
+
+    impl State {
+        fn new(kind: Kind) -> State {
+            State { kind, handles: Vec::new(), sealed: false, closed: false }
+        }
+        fn file(&self) -> Option<HANDLE> {
+            self.handles.last().map(|h| *h as HANDLE)
+        }
+        fn close_handles(&mut self) {
+            while let Some(h) = self.handles.pop() {
+                unsafe { CloseHandle(h as HANDLE) };
+            }
+        }
+        fn retire(&mut self) {
+            self.closed = true;
+            self.close_handles();
+        }
+    }
+
+    impl Drop for State {
+        fn drop(&mut self) {
+            self.close_handles();
+        }
+    }
+
+    struct Cap {
+        state: Mutex<State>,
+    }
+
+    static CAPS: OnceLock<Mutex<HashMap<i64, Arc<Cap>>>> = OnceLock::new();
+
+    fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn caps() -> MutexGuard<'static, HashMap<i64, Arc<Cap>>> {
+        lock(CAPS.get_or_init(|| Mutex::new(HashMap::new())))
+    }
+
+    /// No unwinding may cross the C ABI: any unexpected panic fails closed.
+    fn guarded(f: impl FnOnce() -> i64) -> i64 {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(INVALID)
+    }
+
+    fn random(out: &mut [u8]) -> bool {
+        let lib_name: Vec<u16> = "advapi32.dll".encode_utf16().chain(Some(0)).collect();
+        let lib = unsafe { LoadLibraryW(lib_name.as_ptr()) };
+        if lib.is_null() {
+            return false;
+        }
+        let proc_addr = unsafe { GetProcAddress(lib, b"SystemFunction036\0".as_ptr()) };
+        let good = match proc_addr {
+            Some(f) => {
+                let f: unsafe extern "system" fn(*mut c_void, u32) -> u8 = unsafe { std::mem::transmute(f) };
+                unsafe { f(out.as_mut_ptr() as *mut c_void, out.len() as u32) != 0 }
+            }
+            None => false,
+        };
+        unsafe { FreeLibrary(lib) };
+        good
+    }
+
+    fn random_token() -> Option<i64> {
+        let mut b = [0u8; 8];
+        if !random(&mut b) {
+            return None;
+        }
+        Some((u64::from_ne_bytes(b) & i64::MAX as u64) as i64)
+    }
+
+    /// Registers a capability under a fresh random token; drops (closes) it on failure.
+    fn admit(state: State) -> i64 {
+        let cap = Arc::new(Cap { state: Mutex::new(state) });
+        for _ in 0..128 {
+            let Some(token) = random_token() else { break };
+            if token == 0 {
+                continue;
+            }
+            let mut map = caps();
+            if map.contains_key(&token) {
+                continue;
+            }
+            map.insert(token, cap);
+            return token;
+        }
+        INVALID
+    }
+
+    fn find(token: i64) -> Option<Arc<Cap>> {
+        caps().get(&token).cloned()
+    }
+
+    /// Removes `token` from the registry only if it still names `cap`.
+    fn detach(token: i64, cap: &Arc<Cap>) {
+        let mut map = caps();
+        if map.get(&token).is_some_and(|c| Arc::ptr_eq(c, cap)) {
+            map.remove(&token);
+        }
+    }
+
+    fn clone_state(src: &State, kind: Kind) -> Option<State> {
+        let mut c = State::new(kind);
+        for h in &src.handles {
+            let mut dup: HANDLE = std::ptr::null_mut();
+            let ok = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    *h as HANDLE,
+                    GetCurrentProcess(),
+                    &mut dup,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if ok == 0 {
+                return None; // `c` drops and closes the duplicates made so far
+            }
+            c.handles.push(dup as isize);
+        }
+        Some(c)
+    }
+
+    unsafe fn widen(p: *const u8, n: i64) -> Option<Vec<u16>> {
+        if p.is_null() || n <= 0 || n as usize > CW_PATH {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(p, n as usize);
+        if bytes.contains(&0) {
+            return None;
+        }
+        let s = std::str::from_utf8(bytes).ok()?;
+        let w: Vec<u16> = s.encode_utf16().collect();
+        if w.is_empty() || w.len() >= CW_PATH {
+            return None;
+        }
+        Some(w)
+    }
+
+    fn ascii_upper(c: u16) -> u16 {
+        if (b'a' as u16..=b'z' as u16).contains(&c) {
+            c - 32
+        } else {
+            c
+        }
+    }
+
+    fn starts_ci(p: &[u16], s: &str) -> bool {
+        p.len() >= s.len() && s.bytes().zip(p).all(|(a, b)| ascii_upper(*b) == a as u16)
+    }
+
+    fn component(p: &[u16]) -> bool {
+        let n = p.len();
+        if n == 0 || n > 255 || p[n - 1] == b'.' as u16 || p[n - 1] == b' ' as u16 {
+            return false;
+        }
+        const BAD: &[u8] = b"\\/:*?\"<>|";
+        if p.iter().any(|&c| c < 32 || (c < 128 && BAD.contains(&(c as u8)))) {
+            return false;
+        }
+        let base = p.iter().position(|&c| c == b'.' as u16).unwrap_or(n);
+        if base == 3 && ["CON", "PRN", "AUX", "NUL"].iter().any(|d| starts_ci(p, d)) {
+            return false;
+        }
+        if base == 4
+            && (starts_ci(p, "COM") || starts_ci(p, "LPT"))
+            && ((b'1' as u16..=b'9' as u16).contains(&p[3]) || matches!(p[3], 0xb9 | 0xb2 | 0xb3))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn relative(p: &[u16], leaf: bool) -> bool {
+        let parts: Vec<&[u16]> = p.split(|&c| c == b'/' as u16).collect();
+        if leaf && parts.len() != 1 {
+            return false;
+        }
+        parts.iter().all(|c| component(c))
+    }
+
+    fn final_path(h: HANDLE) -> Option<Vec<u16>> {
+        let mut buf = vec![0u16; CW_PATH];
+        // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS == 0
+        let n = unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), CW_PATH as u32, 0) } as usize;
+        if n == 0 || n >= CW_PATH {
+            return None;
+        }
+        buf.truncate(n);
+        Some(buf)
+    }
+
+    fn append_path(parent: HANDLE, name: &[u16]) -> Option<Vec<u16>> {
+        let mut path = final_path(parent)?;
+        if path.len() + name.len() + 2 >= CW_PATH {
+            return None;
+        }
+        if path.last() != Some(&(b'\\' as u16)) {
+            path.push(b'\\' as u16);
+        }
+        path.extend_from_slice(name);
+        Some(path)
+    }
+
+    fn eq_ci(a: &[u16], b: &[u16]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| ascii_upper(*x) == ascii_upper(*y))
+    }
+
+    /// Opens `path` and appends it to the ancestry only if it is the exact,
+    /// non-reparse, on-disk object of the expected type.  On a CreateFileW
+    /// failure GetLastError is left untouched for the caller.
+    fn checked_append(c: &mut State, path: &[u16], access: u32, sharing: u32, disposition: u32, directory: bool) -> bool {
+        if c.handles.len() == CW_DEPTH {
+            return false;
+        }
+        let z: Vec<u16> = path.iter().copied().chain(Some(0)).collect();
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT
+            | FILE_FLAG_BACKUP_SEMANTICS
+            | if disposition == CREATE_NEW { FILE_FLAG_WRITE_THROUGH } else { 0 };
+        let h = unsafe {
+            CreateFileW(z.as_ptr(), access, sharing, std::ptr::null(), disposition, flags, std::ptr::null_mut())
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let good = unsafe { GetFileInformationByHandle(h, &mut info) } != 0
+            && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) == directory
+            && unsafe { GetFileType(h) } == FILE_TYPE_DISK
+            && final_path(h).is_some_and(|actual| eq_ci(path, &actual));
+        if !good {
+            unsafe { CloseHandle(h) };
+            return false;
+        }
+        c.handles.push(h as isize);
+        true
+    }
+
+    fn set_attributes(h: HANDLE, attributes: u32) -> bool {
+        let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        basic.FileAttributes = attributes;
+        unsafe {
+            SetFileInformationByHandle(
+                h,
+                FileBasicInfo,
+                &basic as *const _ as *const c_void,
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            ) != 0
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn rt_cache_host_open_root_v1(p: *const u8, n: i64) -> i64 {
+        guarded(|| {
+            let Some(mut w) = (unsafe { widen(p, n) }) else { return INVALID };
+            for c in w.iter_mut() {
+                if *c == b'/' as u16 {
+                    *c = b'\\' as u16;
+                }
+            }
+            let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+            let root: &[u16] = if w.starts_with(&prefix) { &w[4..] } else { &w[..] };
+            let bs = b'\\' as u16;
+            if root.len() < 3
+                || !(root[0] < 128 && (root[0] as u8).is_ascii_alphabetic())
+                || root[1] != b':' as u16
+                || root[2] != bs
+            {
+                return INVALID;
+            }
+            if root.len() > 3 && root[root.len() - 1] == bs {
+                return INVALID;
+            }
+            let mut c = State::new(Kind::Root);
+            let mut path: Vec<u16> = format!(r"\\?\{}:\", root[0] as u8 as char).encode_utf16().collect();
+            if !checked_append(&mut c, &path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, true) {
+                return INVALID;
+            }
+            if root.len() > 3 {
+                for comp in root[3..].split(|&ch| ch == bs) {
+                    if !component(comp) {
+                        return INVALID;
+                    }
+                    let Some(parent) = c.file() else { return INVALID };
+                    let Some(next) = append_path(parent, comp) else { return INVALID };
+                    path = next;
+                    if !checked_append(&mut c, &path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, true) {
+                        return INVALID;
+                    }
+                }
+            }
+            // Directory flush needs write access.  The retained ancestry denies
+            // DELETE sharing, so this final-path reopen cannot swap objects;
+            // denial leaves a read root whose sync honestly fails.
+            if let Some(fin) = c.file().and_then(final_path) {
+                let _ = checked_append(&mut c, &fin, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, true);
+            }
+            admit(c)
+        })
+    }
+
+    /// Clones the ancestry of a live ROOT capability (lock held only for the clone).
+    fn clone_root(token: i64, kind: Kind) -> Option<State> {
+        let cap = find(token)?;
+        let st = lock(&cap.state);
+        if st.closed || st.kind != Kind::Root {
+            return None;
+        }
+        clone_state(&st, kind)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn rt_cache_host_open_read_v1(root: i64, p: *const u8, n: i64) -> i64 {
+        guarded(|| {
+            let Some(w) = (unsafe { widen(p, n) }) else { return INVALID };
+            if !relative(&w, false) {
+                return INVALID;
+            }
+            let Some(mut c) = clone_root(root, Kind::Read) else { return INVALID };
+            let parts: Vec<&[u16]> = w.split(|&ch| ch == b'/' as u16).collect();
+            for (i, comp) in parts.iter().enumerate() {
+                let directory = i + 1 < parts.len();
+                let Some(parent) = c.file() else { return INVALID };
+                let Some(path) = append_path(parent, comp) else { return INVALID };
+                let (access, sharing) = if directory {
+                    (FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE)
+                } else {
+                    (GENERIC_READ, FILE_SHARE_READ)
+                };
+                if !checked_append(&mut c, &path, access, sharing, OPEN_EXISTING, directory) {
+                    return INVALID;
+                }
+            }
+            admit(c)
+        })
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn rt_cache_host_size_v1(handle: i64, maximum: i64) -> i64 {
+        guarded(|| {
+            if !(0..=CW_LIMIT).contains(&maximum) {
+                return INVALID;
+            }
+            let Some(cap) = find(handle) else { return INVALID };
+            let st = lock(&cap.state);
+            if st.closed || !matches!(st.kind, Kind::Read | Kind::Sealed) {
+                return INVALID;
+            }
+            let Some(h) = st.file() else { return INVALID };
+            let mut size = 0i64;
+            if unsafe { GetFileSizeEx(h, &mut size) } == 0 || size < 0 || size > maximum {
+                return INVALID;
+            }
+            size
+        })
+    }
+
+    fn read_at(h: HANDLE, off: i64, out: &mut [u8]) -> bool {
+        let mut got = 0u32;
+        let ok = unsafe {
+            SetFilePointerEx(h, off, std::ptr::null_mut(), FILE_BEGIN) != 0
+                && ReadFile(h, out.as_mut_ptr(), out.len() as u32, &mut got, std::ptr::null_mut()) != 0
+        };
+        ok && got as usize == out.len()
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn rt_cache_host_pread_receipt_v1(handle: i64, offset: i64, out: *mut u8, cap: i64) -> i64 {
+        guarded(|| {
+            if out.is_null() || offset != 0 || !(0..=CW_LIMIT).contains(&cap) {
+                return INVALID;
+            }
+            let Some(c) = find(handle) else { return INVALID };
+            let st = lock(&c.state);
+            if st.closed || !matches!(st.kind, Kind::Read | Kind::Sealed) {
+                return INVALID;
+            }
+            let Some(h) = st.file() else { return INVALID };
+            let mut a: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut b: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut size = 0i64;
+            if unsafe { GetFileInformationByHandle(h, &mut a) } == 0
+                || unsafe { GetFileSizeEx(h, &mut size) } == 0
+                || size < 0
+                || size > cap
+            {
+                return INVALID;
+            }
+            let want = size as usize;
+            let out = unsafe { std::slice::from_raw_parts_mut(out, want) };
+            if !read_at(h, 0, out) {
+                return INVALID;
+            }
+            let mut verify = [0u8; 4096];
+            let mut checked = 0usize;
+            while checked < want {
+                let n = (want - checked).min(verify.len());
+                if !read_at(h, checked as i64, &mut verify[..n]) || out[checked..checked + n] != verify[..n] {
+                    return -2;
+                }
+                checked += n;
+            }
+            if unsafe { GetFileInformationByHandle(h, &mut b) } == 0
+                || a.dwVolumeSerialNumber != b.dwVolumeSerialNumber
+                || a.nFileIndexHigh != b.nFileIndexHigh
+                || a.nFileIndexLow != b.nFileIndexLow
+                || a.nFileSizeHigh != b.nFileSizeHigh
+                || a.nFileSizeLow != b.nFileSizeLow
+                || a.ftLastWriteTime.dwLowDateTime != b.ftLastWriteTime.dwLowDateTime
+                || a.ftLastWriteTime.dwHighDateTime != b.ftLastWriteTime.dwHighDateTime
+            {
+                return -2;
+            }
+            want as i64
+        })
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn rt_cache_host_secure_temp_v1(root: i64) -> i64 {
+        guarded(|| {
+            let Some(mut c) = clone_root(root, Kind::Temp) else { return INVALID };
+            for _ in 0..128 {
+                let mut r = [0u8; 16];
+                if !random(&mut r) {
+                    break;
+                }
+                let hi = u64::from_ne_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
+                let lo = u64::from_ne_bytes([r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]]);
+                let name: Vec<u16> = format!(".simple-cache-tmp-{hi:016x}{lo:016x}").encode_utf16().collect();
+                let Some(parent) = c.file() else { break };
+                let Some(path) = append_path(parent, &name) else { break };
+                if checked_append(&mut c, &path, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ, CREATE_NEW, false) {
+                    return admit(c);
+                }
+                let err = unsafe { GetLastError() };
+                if err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS {
+                    break;
+                }
+            }
+            INVALID
+        })
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn rt_cache_host_write_temp_v1(handle: i64, offset: i64, data: *const u8, len: i64) -> i64 {
+        guarded(|| {
+            if data.is_null() || offset < 0 || len < 0 || offset > CW_LIMIT || len > CW_LIMIT - offset {
+                return INVALID;
+            }
+            let Some(c) = find(handle) else { return INVALID };
+            let st = lock(&c.state);
+            if st.closed || st.kind != Kind::Temp || st.sealed {
+                return INVALID;
+            }
+            let Some(h) = st.file() else { return INVALID };
+            let mut written = 0u32;
+            let ok = unsafe {
+                SetFilePointerEx(h, offset, std::ptr::null_mut(), FILE_BEGIN) != 0
+                    && WriteFile(h, data, len as u32, &mut written, std::ptr::null_mut()) != 0
+            };
+            if ok {
+                written as i64
+            } else {
+                INVALID
+            }
+        })
+    }
+
+    fn publish(token: i64, p: *const u8, n: i64, retained: bool) -> i64 {
+        let Some(name) = (unsafe { widen(p, n) }) else { return INVALID };
+        if !relative(&name, true) {
+            return INVALID;
+        }
+        let Some(cap) = find(token) else { return INVALID };
+        let mut st = lock(&cap.state);
+        if st.closed || st.kind != Kind::Temp || st.handles.len() < 2 {
+            return INVALID;
+        }
+        let Some(file) = st.file() else { return INVALID };
+        let dir = st.handles[st.handles.len() - 2] as HANDLE;
+        if unsafe { FlushFileBuffers(file) } == 0 {
+            return INVALID;
+        }
+        let Some(path) = append_path(dir, &name) else { return INVALID };
+        // Prove a fresh token can be drawn before any side effect; failure
+        // leaves the TEMP intact for its ordinary cleanup owner.
+        if retained && random_token().is_none() {
+            return INVALID;
+        }
+        if !set_attributes(file, FILE_ATTRIBUTE_READONLY) {
+            return INVALID;
+        }
+        st.sealed = true;
+        let bytes = path.len() * 2;
+        let header = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let total = (std::mem::size_of::<FILE_RENAME_INFO>()).max(header + bytes + 2);
+        let mut buf = vec![0u64; total.div_ceil(8)];
+        let info = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
+        unsafe {
+            (*info).Anonymous.ReplaceIfExists = 0;
+            (*info).RootDirectory = std::ptr::null_mut();
+            (*info).FileNameLength = bytes as u32;
+            std::ptr::copy_nonoverlapping(path.as_ptr(), (info as *mut u8).add(header) as *mut u16, path.len());
+        }
+        let good = unsafe {
+            SetFileInformationByHandle(file, FileRenameInfo, info as *const c_void, (total) as u32) != 0
+        };
+        if !good {
+            let err = unsafe { GetLastError() };
+            return if err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS { 0 } else { INVALID };
+        }
+        // Flush the renamed file before reporting success; errors after the
+        // rename remain errors, never fake success.
+        let flushed = unsafe { FlushFileBuffers(file) } != 0;
+        if flushed && retained {
+            // Same original writer handle, no path reopen and no write surface:
+            // re-key the capability as SEALED; the old TEMP token dies.
+            let mut map = caps();
+            for _ in 0..128 {
+                let Some(candidate) = random_token() else { break };
+                if candidate == 0 || map.contains_key(&candidate) {
+                    continue;
+                }
+                map.remove(&token);
+                map.insert(candidate, cap.clone());
+                st.kind = Kind::Sealed;
+                return candidate;
+            }
+            drop(map);
+            st.retire();
+            detach(token, &cap);
+            return INVALID;
+        }
+        st.retire();
+        drop(st);
+        detach(token, &cap);
+        if flushed {
+            1
+        } else {
+            INVALID
+        }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn rt_cache_host_publish_noreplace_v1(handle: i64, dest: *const u8, len: i64) -> i64 {
+        guarded(|| publish(handle, dest, len, false))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn rt_cache_host_publish_retained_noreplace_v2(handle: i64, dest: *const u8, len: i64) -> i64 {
+        guarded(|| publish(handle, dest, len, true))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn rt_cache_host_fsync_v1(handle: i64) -> i64 {
+        guarded(|| {
+            let Some(c) = find(handle) else { return INVALID };
+            let st = lock(&c.state);
+            // Read capabilities never hold write access, so they cannot flush:
+            // report Unsupported rather than fake durability.
+            if st.closed || st.kind == Kind::Read {
+                return INVALID;
+            }
+            match st.file() {
+                Some(h) if unsafe { FlushFileBuffers(h) } != 0 => 1,
+                _ => INVALID,
+            }
+        })
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn rt_cache_host_close_v1(handle: i64) -> i64 {
+        guarded(|| {
+            let Some(cap) = caps().remove(&handle) else { return INVALID };
+            let mut st = lock(&cap.state);
+            if st.closed {
+                return INVALID;
+            }
+            let mut result = 0;
+            if st.kind == Kind::Temp {
+                let deleted = st.file().is_some_and(|h| {
+                    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+                    set_attributes(h, FILE_ATTRIBUTE_NORMAL)
+                        && unsafe {
+                            SetFileInformationByHandle(
+                                h,
+                                FileDispositionInfo,
+                                &disposition as *const _ as *const c_void,
+                                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                            )
+                        } != 0
+                });
+                if !deleted {
+                    result = INVALID;
+                }
+            }
+            st.retire();
+            result
+        })
+    }
+
     const UNSUPPORTED: i64 = -1;
 
     macro_rules! unsupported {
@@ -1774,8 +2426,7 @@ mod windows_unsupported {
         };
     }
 
-    unsupported!(rt_cache_host_open_root_v1(path: *const u8, len: i64));
-    unsupported!(rt_cache_host_open_read_v1(root: i64, path: *const u8, len: i64));
+    // Same set the C twin leaves UNSUPPORTED on Windows.
     unsupported!(rt_cache_host_open_child_v1(parent: i64, name: *const u8, len: i64, create: i64));
     unsupported!(rt_cache_host_open_cas_kind_v1(parent: i64, name: *const u8, len: i64, create: i64));
     unsupported!(rt_cache_host_open_cas_shard_v1(parent: i64, name: *const u8, len: i64, level: i64, create: i64));
@@ -1787,19 +2438,11 @@ mod windows_unsupported {
     unsupported!(rt_cache_host_open_pinned_cas_v1(pin:i64,kind:*const u8,kind_len:i64,digest:*const u8,digest_len:i64,now:i64));
     unsupported!(rt_cache_host_reader_gc_begin_v1(root:i64,expected_even:i64));
     unsupported!(rt_cache_host_reader_gc_end_v1(root:i64,expected_odd:i64,generation:i64));
-    unsupported!(rt_cache_host_size_v1(handle: i64, maximum: i64));
-    unsupported!(rt_cache_host_pread_receipt_v1(handle: i64, offset: i64, out: *mut u8, cap: i64));
-    unsupported!(rt_cache_host_secure_temp_v1(root: i64));
-    unsupported!(rt_cache_host_write_temp_v1(handle: i64, offset: i64, data: *const u8, len: i64));
-    unsupported!(rt_cache_host_publish_noreplace_v1(handle: i64, dest: *const u8, len: i64));
-    unsupported!(rt_cache_host_publish_retained_noreplace_v2(handle: i64, dest: *const u8, len: i64));
     unsupported!(rt_cache_host_quarantine_v1(root: i64, object: i64, dest: *const u8, len: i64));
-    unsupported!(rt_cache_host_fsync_v1(handle: i64));
-    unsupported!(rt_cache_host_close_v1(handle: i64));
 }
 
 #[cfg(windows)]
-pub use windows_unsupported::*;
+pub use win_authority::*;
 
 // ---------------------------------------------------------------------------
 // V3 namespace ABI — fail-closed Rust twins.
@@ -2074,5 +2717,316 @@ mod dual_lane_twin_sentinels {
             assert_eq!(rt_cache_host_namespace_abort_v3(0), -3);
             assert_eq!(rt_cache_host_namespace_close_v3(0), -3);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_authority_tests {
+    //! `cargo test -p simple-runtime --lib windows_authority_tests`.
+    //! Port of src/runtime/test/rt_cache_host_windows_v1_selfcheck.c and
+    //! rt_cache_host_windows_sealed_v2_selfcheck.c against the Rust provider.
+    use super::*;
+    use std::fs;
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_READONLY: u32 = 1;
+
+    struct Fixture {
+        base: String,
+        root: String,
+        levels: Vec<String>,
+    }
+
+    fn fixture(tag: &str) -> Fixture {
+        let temp = std::env::temp_dir();
+        let temp = temp.to_string_lossy().trim_end_matches('\\').to_string();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = format!(r"\\?\{}\simple-authority-rs-{}-{}-{}", temp, tag, std::process::id(), nonce);
+        fs::create_dir(&base).expect("base");
+        let mut root = base.clone();
+        let mut levels = Vec::new();
+        for i in 0..4 {
+            root = format!(
+                "{}\\unicode-\u{03bb}-\u{d55c}-012345678901234567890123456789012345678901234567890123456789-{}",
+                root, i
+            );
+            fs::create_dir(&root).expect("level");
+            levels.push(root.clone());
+        }
+        assert!(root.encode_utf16().count() > 260);
+        Fixture { base, root, levels }
+    }
+
+    fn cleanup(fx: &Fixture) {
+        for level in fx.levels.iter().rev() {
+            fs::remove_dir(level).expect("remove level");
+        }
+        fs::remove_dir(&fx.base).expect("remove base");
+    }
+
+    fn remove_fixture(path: &str) {
+        let mut perm = fs::metadata(path).expect("meta").permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        fs::set_permissions(path, perm).expect("perm");
+        fs::remove_file(path).expect("remove");
+    }
+
+    fn open_root(path: &str) -> i64 {
+        unsafe { rt_cache_host_open_root_v1(path.as_ptr(), path.len() as i64) }
+    }
+    fn open_read(root: i64, path: &str) -> i64 {
+        unsafe { rt_cache_host_open_read_v1(root, path.as_ptr(), path.len() as i64) }
+    }
+    fn publish(temp: i64, name: &str) -> i64 {
+        unsafe { rt_cache_host_publish_noreplace_v1(temp, name.as_ptr(), name.len() as i64) }
+    }
+    fn publish_v2(temp: i64, name: &[u8]) -> i64 {
+        unsafe { rt_cache_host_publish_retained_noreplace_v2(temp, name.as_ptr(), name.len() as i64) }
+    }
+    fn write(temp: i64, off: i64, data: &[u8]) -> i64 {
+        unsafe { rt_cache_host_write_temp_v1(temp, off, data.as_ptr(), data.len() as i64) }
+    }
+    fn pread(h: i64, off: i64, out: &mut [u8]) -> i64 {
+        unsafe { rt_cache_host_pread_receipt_v1(h, off, out.as_mut_ptr(), out.len() as i64) }
+    }
+
+    /// Junction (mount point) creation needs no symlink privilege, so the
+    /// reparse rejection is mandatory rather than skipped.
+    fn junction(path: &str, target: &str) {
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        fs::create_dir(path).expect("junction dir");
+        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(h != INVALID_HANDLE_VALUE);
+        let sub: Vec<u16> = format!(r"\??\{}", &target[4..]).encode_utf16().collect();
+        let print: Vec<u16> = target.encode_utf16().collect();
+        let mut names: Vec<u16> = Vec::new();
+        names.extend_from_slice(&sub);
+        names.push(0);
+        names.extend_from_slice(&print);
+        names.push(0);
+        let data_bytes = 8 + names.len() * 2;
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+        buf.extend_from_slice(&(data_bytes as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&((sub.len() * 2) as u16).to_le_bytes());
+        buf.extend_from_slice(&(((sub.len() + 1) * 2) as u16).to_le_bytes());
+        buf.extend_from_slice(&((print.len() * 2) as u16).to_le_bytes());
+        for u in &names {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                h,
+                FSCTL_SET_REPARSE_POINT,
+                buf.as_ptr() as *const _,
+                buf.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(h) };
+        assert!(ok != 0, "junction ioctl failed");
+    }
+
+    #[test]
+    fn windows_v1_selfcheck_port() {
+        let fx = fixture("v1");
+        let root = fx.root.clone();
+        let p = |name: &str| format!("{}\\{}", root, name);
+        fs::write(p("object.bin"), b"original receipt bytes").unwrap();
+        fs::write(p("empty.bin"), b"").unwrap();
+        fs::create_dir(p("nested")).unwrap();
+        fs::write(p("nested\\nested.bin"), b"nested").unwrap();
+        let link = p("escape");
+        junction(&link, &fx.base);
+
+        assert_eq!(open_root(&link), -1);
+        let r = open_root(&root);
+        assert!(r > 0, "open_root on long unicode path");
+        assert_eq!(unsafe { rt_cache_host_fsync_v1(r) }, 1);
+        assert_eq!(open_read(r, "escape/object.bin"), -1);
+        for bad in [
+            "", "/object.bin", "../object.bin", "nested/../object.bin", "./object.bin",
+            "nested//nested.bin", "nested/", "nested\\nested.bin", "object.bin:stream", "CON",
+            "NUL.txt", "object.bin.", "object.bin ", "C:/object.bin",
+        ] {
+            assert_eq!(open_read(r, bad), -1, "bad relative {bad:?}");
+        }
+        assert_eq!(open_root("relative"), -1);
+        assert_eq!(open_root("C:/../"), -1);
+        assert_eq!(open_root("C:/a\0b"), -1);
+        assert_eq!(unsafe { rt_cache_host_open_root_v1([0xffu8].as_ptr(), 1) }, -1);
+        assert_eq!(unsafe { rt_cache_host_size_v1(0, 100) }, -1);
+        assert_eq!(unsafe { rt_cache_host_size_v1(r, 100) }, -1);
+        assert_eq!(unsafe { rt_cache_host_secure_temp_v1(-1) }, -1);
+
+        let object = open_read(r, "object.bin");
+        assert!(object > 0);
+        assert_eq!(unsafe { rt_cache_host_fsync_v1(object) }, -1);
+        assert_eq!(unsafe { rt_cache_host_size_v1(object, 100) }, 22);
+        assert_eq!(unsafe { rt_cache_host_size_v1(object, 21) }, -1);
+        assert_eq!(unsafe { rt_cache_host_size_v1(object, 67108865) }, -1);
+        let mut receipt = [0u8; 100];
+        let mut again = [0u8; 100];
+        assert_eq!(pread(object, 0, &mut receipt), 22);
+        assert_eq!(&receipt[..22], b"original receipt bytes");
+        assert_eq!(pread(object, 0, &mut again[..21]), -1);
+        assert_eq!(pread(object, 1, &mut again), -1);
+        assert_eq!(unsafe { rt_cache_host_pread_receipt_v1(object, 0, std::ptr::null_mut(), 100) }, -1);
+        // Retained authority denies write sharing and rename of object/ancestry.
+        let writer = fs::OpenOptions::new().write(true).open(p("object.bin"));
+        assert_eq!(writer.err().and_then(|e| e.raw_os_error()), Some(32));
+        assert!(fs::rename(p("object.bin"), p("replaced.bin")).is_err());
+        assert!(fs::rename(&root, format!("{}-swapped", root)).is_err());
+        assert_eq!(pread(object, 0, &mut again), 22);
+        assert_eq!(&again[..22], &receipt[..22]);
+
+        let empty = open_read(r, "empty.bin");
+        assert!(empty > 0);
+        assert_eq!(unsafe { rt_cache_host_size_v1(empty, 0) }, 0);
+        assert_eq!(pread(empty, 0, &mut again[..0]), 0);
+        assert_eq!(unsafe { rt_cache_host_close_v1(empty) }, 0);
+        assert_eq!(unsafe { rt_cache_host_size_v1(empty, 100) }, -1);
+        let nested = open_read(r, "nested/nested.bin");
+        assert!(nested > 0);
+        assert!(fs::rename(p("nested"), p("nested-swapped")).is_err());
+        assert_eq!(unsafe { rt_cache_host_close_v1(nested) }, 0);
+
+        let t = unsafe { rt_cache_host_secure_temp_v1(r) };
+        assert!(t > 0);
+        assert_eq!(write(t, 0, b"published"), 9);
+        assert_eq!(write(t, 67108864, b"x"), -1);
+        assert_eq!(write(object, 0, b"x"), -1);
+        assert_eq!(unsafe { rt_cache_host_fsync_v1(t) }, 1);
+        assert_eq!(publish(t, "../bad"), -1);
+        assert_eq!(publish(t, "published.bin"), 1);
+        assert_eq!(unsafe { rt_cache_host_close_v1(t) }, -1);
+        assert!(fs::metadata(p("published.bin")).unwrap().file_attributes() & FILE_ATTRIBUTE_READONLY != 0);
+        let t = unsafe { rt_cache_host_secure_temp_v1(r) };
+        assert!(t > 0);
+        assert_eq!(write(t, 0, b"overwrite"), 9);
+        assert_eq!(publish(t, "published.bin"), 0);
+        assert_eq!(write(t, 0, b"x"), -1);
+        assert_eq!(unsafe { rt_cache_host_close_v1(t) }, 0);
+        let published = open_read(r, "published.bin");
+        assert!(published > 0);
+        assert_eq!(unsafe { rt_cache_host_fsync_v1(published) }, -1);
+        assert_eq!(pread(published, 0, &mut again), 9);
+        assert_eq!(&again[..9], b"published");
+        assert_eq!(unsafe { rt_cache_host_close_v1(published) }, 0);
+        // Capabilities the C provider also leaves unsupported on Windows.
+        assert_eq!(unsafe { rt_cache_host_open_child_v1(r, b"cas".as_ptr(), 3, 1) }, -1);
+        assert_eq!(unsafe { rt_cache_host_reader_gc_begin_v1(r, 0) }, -1);
+        let t = unsafe { rt_cache_host_secure_temp_v1(r) };
+        assert!(t > 0);
+        assert_eq!(unsafe { rt_cache_host_close_v1(r) }, 0); // descendants retain ancestry
+        assert_eq!(publish(t, "empty-published.bin"), 1);
+        assert_eq!(unsafe { rt_cache_host_close_v1(object) }, 0);
+        assert_eq!(unsafe { rt_cache_host_close_v1(object) }, -1);
+
+        remove_fixture(&p("published.bin"));
+        remove_fixture(&p("empty-published.bin"));
+        remove_fixture(&p("object.bin"));
+        remove_fixture(&p("empty.bin"));
+        remove_fixture(&p("nested\\nested.bin"));
+        fs::remove_dir(p("nested")).unwrap();
+        fs::remove_dir(&link).unwrap();
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn windows_sealed_v2_selfcheck_port() {
+        let fx = fixture("v2");
+        let root = fx.root.clone();
+        let r = open_root(&root);
+        assert!(r > 0);
+        assert_eq!(unsafe { rt_cache_host_fsync_v1(r) }, 1);
+        assert!(publish_v2(r, b"bad") < 0);
+        assert!(publish_v2(-1, b"bad") < 0);
+        let t = unsafe { rt_cache_host_secure_temp_v1(r) };
+        assert!(t > 0);
+        assert_eq!(write(t, 0, b"original"), 8);
+        assert!(publish_v2(t, b"../bad") < 0);
+        assert_eq!(write(t, 8, b""), 0);
+        let s = publish_v2(t, "caf\u{e9}.o".as_bytes());
+        assert!(s > 0 && s != t);
+        assert!(write(t, 0, b"x") < 0);
+        assert!(unsafe { rt_cache_host_close_v1(t) } < 0);
+        assert!(write(s, 0, b"x") < 0);
+        assert!(publish(s, "again") < 0);
+        assert_eq!(unsafe { rt_cache_host_size_v1(s, 8) }, 8);
+        assert!(unsafe { rt_cache_host_size_v1(s, 7) } < 0);
+        let mut out = [0u8; 128];
+        assert_eq!(pread(s, 0, &mut out), 8);
+        assert_eq!(&out[..8], b"original");
+        assert!(pread(s, 1, &mut out) < 0);
+        assert_eq!(unsafe { rt_cache_host_fsync_v1(s) }, 1);
+        let sealed_path = format!("{}\\caf\u{e9}.o", root);
+        assert!(fs::metadata(&sealed_path).unwrap().file_attributes() & FILE_ATTRIBUTE_READONLY != 0);
+        let collision = unsafe { rt_cache_host_secure_temp_v1(r) };
+        assert!(collision > 0);
+        assert_eq!(write(collision, 0, b"replacement"), 11);
+        assert_eq!(publish_v2(collision, "caf\u{e9}.o".as_bytes()), 0);
+        assert_eq!(unsafe { rt_cache_host_close_v1(collision) }, 0);
+        assert_eq!(pread(s, 0, &mut out), 8);
+        assert_eq!(&out[..8], b"original");
+        assert_eq!(unsafe { rt_cache_host_close_v1(s) }, 0);
+        assert!(unsafe { rt_cache_host_fsync_v1(s) } < 0);
+        assert!(pread(s, 0, &mut out) < 0);
+        assert!(unsafe { rt_cache_host_close_v1(s) } < 0);
+        let rd = open_read(r, "caf\u{e9}.o");
+        assert!(rd > 0);
+        assert!(unsafe { rt_cache_host_fsync_v1(rd) } < 0);
+        assert_eq!(unsafe { rt_cache_host_close_v1(rd) }, 0);
+        let v1 = unsafe { rt_cache_host_secure_temp_v1(r) };
+        assert!(v1 > 0);
+        assert_eq!(write(v1, 0, b"v1"), 2);
+        assert_eq!(publish(v1, "v1"), 1);
+        assert!(unsafe { rt_cache_host_close_v1(v1) } < 0);
+        assert_eq!(unsafe { rt_cache_host_close_v1(r) }, 0);
+
+        remove_fixture(&sealed_path);
+        remove_fixture(&format!("{}\\v1", root));
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn windows_temp_close_deletes_unpublished_file() {
+        let fx = fixture("tmpdel");
+        let r = open_root(&fx.root);
+        assert!(r > 0);
+        let t = unsafe { rt_cache_host_secure_temp_v1(r) };
+        assert!(t > 0);
+        assert_eq!(write(t, 0, b"scratch"), 7);
+        assert_eq!(unsafe { rt_cache_host_close_v1(t) }, 0);
+        assert_eq!(unsafe { rt_cache_host_close_v1(r) }, 0);
+        assert_eq!(fs::read_dir(&fx.root).unwrap().count(), 0, "temp must be deleted on close");
+        cleanup(&fx);
     }
 }
