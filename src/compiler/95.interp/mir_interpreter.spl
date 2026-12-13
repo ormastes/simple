@@ -17,7 +17,7 @@
 use std.log.{debug, log_get_level, LOG_DEBUG}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
-use compiler.interp.mir_interp_runtime.{mir_interp_runtime_arity_v1}
+use compiler.interp.mir_interp_runtime.{mir_interp_runtime_arity_v1, mir_interp_integer_collection_arity_v1}
 use compiler.interp.execir.{ExecIrModule, ExecIrArenaCtx, execir_encode_call, execir_binop_code}
 use compiler.interp.mir_simd_interpreter.{MirSimdState, MirSimdShape}
 use compiler.interp.spy_checked_dispatch_v1.{
@@ -129,6 +129,7 @@ class MirInterpreter:
     runtime_arrays: {i64: [i64]}  # Interpreter handles, never native ABI pointers.
     runtime_dicts: {i64: {i64: i64}}  # Interpreter dict handles for builtin dict calls.
     membership_runtime_calls: i64  # rt_contains/rt_dict_contains dispatches.
+    integer_collection_model: bool  # Off by default: integer-only membership owners.
     array_slots: {i64: (i64, i64)}  # Virtual element address -> (array, index).
     string_table: {i64: text}
     last_error: InterpError?  # Lane C8: deferred diagnostic from i64-returning helpers (const/intrinsic)
@@ -208,6 +209,7 @@ impl MirInterpreter:
             runtime_arrays: {},
             runtime_dicts: {},
             membership_runtime_calls: 0,
+            integer_collection_model: false,
             array_slots: {},
             string_table: {},
             last_error: None,
@@ -1291,7 +1293,9 @@ impl MirInterpreter:
             case MirCallOrigin.Unknown:
                 return (None, Some(InterpError.UnsupportedOperation(op: "E-INTERP-CALL-Origin: unproved callable authority for '{name}'")))
             case MirCallOrigin.Runtime:
-                val arity = mir_interp_runtime_arity_v1(name)
+                var arity = mir_interp_runtime_arity_v1(name)
+                if arity < 0 and self.integer_collection_model:
+                    arity = mir_interp_integer_collection_arity_v1(name)
                 if arity >= 0:
                     if args.len() != arity:
                         return (None, Some(InterpError.RuntimeError(message: "E-INTERP-RUNTIME-Arity: '{name}' expects {arity}, got {args.len()}")))
