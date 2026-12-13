@@ -1,0 +1,37 @@
+# @tag:unix
+use std.spec.{describe, it, expect, fail}
+use compiler.backend.backend_types.{Value, BackendError}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+fn bounded_process_abi(args: [Value]) -> Result<Value, BackendError>?:
+    interpreter_run_abi("rt_process_run_bounded", "lib.nogc_sync_mut.io.process_ops", true, args, [])
+
+fn bounded_process_error(args: [Value]) -> text:
+    match bounded_process_abi(args):
+        case Some(Err(error)): error.message
+        case _: ""
+
+describe "Bounded text capture in the interpreter process ABI":
+    it "caps stdout and stderr independently and preserves the child exit code":
+        val argv = Value.Array([Value.String("-c"), Value.String("printf abcde; printf xyz >&2; exit 7")])
+        match bounded_process_abi([Value.String("/bin/sh"), argv, Value.Int(5000), Value.Int(2)]):
+            case Some(Ok(Value.Tuple(items))):
+                expect(items.len()).to_equal(3)
+                match items[0]:
+                    case Value.String(out): expect(out).to_equal("a\n[output truncated: 3 bytes omitted]\ne")
+                    case _: fail("Expected stdout as text")
+                match items[1]:
+                    case Value.String(err): expect(err).to_equal("x\n[output truncated: 1 bytes omitted]\nz")
+                    case _: fail("Expected stderr as text")
+                match items[2]:
+                    case Value.Int(code): expect(code).to_equal(7)
+                    case _: fail("Expected an integer exit code")
+            case _: fail("Expected the bounded process binding to return a tuple")
+
+    it "rejects missing limits and malformed arguments before launching a child":
+        val cmd = Value.String("/bin/true")
+        val argv = Value.Array([])
+        expect(bounded_process_error([cmd, argv, Value.Int(100)])).to_contain("takes (cmd, args, timeout_ms, max_output_bytes)")
+        expect(bounded_process_error([cmd, Value.Array([Value.Int(1)]), Value.Int(100), Value.Int(2)])).to_contain("args must be [text]")
+        expect(bounded_process_error([cmd, argv, Value.String("100"), Value.Int(2)])).to_contain("argument 3 must be integer")
+        expect(bounded_process_error([cmd, argv, Value.Int(100), Value.String("2")])).to_contain("argument 4 must be integer")
