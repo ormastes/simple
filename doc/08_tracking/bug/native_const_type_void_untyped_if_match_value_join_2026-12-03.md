@@ -1,6 +1,6 @@
 # native_const_type_void_untyped_if_match_value_join_2026-12-03 (P1, workaround — lane-only source workaround active; compiler fix open)
 
-**Status:** OPEN (P1) — projected from `bug_db.sdn` status `open` (lane-only workaround active) on 2026-12-11; this record had no Status line.
+**Status:** VERIFICATION_PENDING (P1) — projected from `bug_db.sdn` status `open` (lane-only workaround active) on 2026-12-11; this record had no Status line.
 
 ## Symptom
 
@@ -138,3 +138,6 @@ cover a non-unit join whose arm type failed to resolve.
   manifest, trial link command)
 - `/home/yoon/dev/p4clean-lane-20261201/tail-p3b-0353/repro/` (fixtures and
   logs)
+
+## Update 2026-12-13 (agy-rc-p34)
+- Status moved to erification_pending (waiting_verify, tracked by TODO 1226): MIR untyped if/match value-join slot typing and eb9421da2fd driver site verified on release/1.0.0; moved to verification_pending awaiting rebuilt Stage 3/4 self-hosted producer qualification.
