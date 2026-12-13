@@ -1,6 +1,8 @@
 # Test-only functions: a vacuity family nobody had enumerated (2026-08-04)
 
-**Status:** OPEN (census landed; individual class-(ii) items to be filed/fixed per
+**Status:** VERIFICATION_PENDING (2026-12-13: `.spl` census refreshed, batch 1
+removed/moved; residual owner-triage slice listed at the end). Earlier status:
+OPEN (census landed; individual class-(ii) items to be filed/fixed per
 lane; re-verified 2026-08-10 — the "Fixed in this change" deletion below is only
 partially present on current `main`, see re-verification note)
 
@@ -555,3 +557,74 @@ Status stays `open`, because the census is a floor and remaining class-(ii) item
 ## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
 
 - Source-verified `should_keep_selective_export` remains test-only at `src/compiler_rust/compiler/src/interpreter_module/module_loader.rs:539` (test assertions at `:3122-3203`). Census tracking row stays `open`.
+
+
+## 2026-12-13 — rel100 lane F6: pure-Simple `.spl` census refresh + batch 1 (remove/move)
+
+**Status: `verification_pending`** (batch 1 landed; the census is a floor and the
+remaining items are an owner-triage slice for Stage II, not a single defect).
+
+### Census refresh (release/1.0.0 @ `4a2650cbef6`)
+
+Method (mirrors the 2026-08-04 rules, `.spl` arm): `git ls-files` with symlinks
+skipped (fixes the `test/` -> `src/` symlink trap documented above); a function
+is a candidate when it has exactly one non-test definition tree-wide, no
+same-named test definition, its definition lives in `src/compiler/**` or
+`src/lib/**`, it has >=1 word-reference in `test/**`/`*_spec.spl`, and 0
+references in any other owned text (`.spl`, `.shs`, `.rs`, `.c`, `.h`, `.sdn`,
+`.toml`, scripts) outside `use`/`export` lines and `#` comments. Docs (`doc/`)
+are excluded as non-callers.
+
+| scope | TEST_ONLY candidates |
+|---|---|
+| `src/compiler/**` | 2,734 |
+| `src/lib/**` | 6,265 |
+| total | 8,999 |
+
+Of the `src/compiler` candidates, 1,111 have exactly one test file and no
+re-export; 170 `src/compiler` modules are imported by no production module at
+all (whole-module test-only: pilots/`*_v1` contracts, frozen compatibility APIs
+such as `data_schema_sdn_v2`/`data_schema_resolver_v2`, model checkers).
+
+Hand triage of samples showed three dominant shapes, which decide the policy:
+
+- **keep (genuine API / observer)** — `src/lib/**` public stdlib surface is API by
+  design (tested, not internally called); frozen versioned compatibility
+  contracts; cache/session counters used as test observers; model checkers with
+  Lean correspondence (e.g. `generic_subst_model.spl`).
+- **remove** — private or wrapper functions with zero production callers whose
+  only "test" is a source-text assertion or a wrapper call.
+- **move** — fixture modules that exist only to feed specs.
+
+Many name-level hits are false positives of a different kind: source-text
+specs (`rt_file_read_text` + `to_contain`) mention a symbol without calling it.
+
+### Batch 1 (this PR)
+
+| action | item | evidence |
+|---|---|---|
+| removed | `_hir_named_type_symbol` (`20.hir/.../expression_support.spl`) | 0 callers; its only test reference asserts the call is absent |
+| removed | `HirLowering.field_type_for_owner` (Optional wrapper) | 0 callers; production uses `field_type_for_owner_raw` (`expression_core.spl:897`, `expression_support.spl`); the spec that used it as a text end-marker now anchors on `field_type_for_owner_raw` |
+| removed | `bootstrap_hir_symbol_known_name` (`20.hir/.../lowering_helpers.spl`) | 0 callers since the flat `decl_idx` param path left `declaration_lowering.spl`; `bootstrap_post_entry_lowering_source_spec.spl` first `it` updated to pin the current owner (`push_scope(ScopeKind.Function)`, `function_params(fn_)`) and the absence of the gate |
+| moved | `generic_subst_universe.spl` (15 fns, 9 in census) `src/compiler/30.types/generic_subst/` -> `test/helpers/` | header states it exists only for bounded-exhaustive spec sweeps; 3 specs re-pointed to `test.helpers.generic_subst_universe`; dropped from `src/compiler/source_inventory.lock` |
+
+Counts: **removed 3, moved 15 functions (1 module), kept: all `src/lib/**`
+public API and the observer/model/compat classes above (policy keep).**
+
+Specs (Windows bootstrap seed evidence):
+- Verify TC `test/01_unit/compiler/hygiene/test_only_function_isolation_spec.spl`: 4/4 passed.
+- Acceptance SSpec `test/03_system/compiler/hygiene/test_only_function_isolation_acceptance_spec.spl` (manual `doc/06_spec/03_system/compiler/hygiene/test_only_function_isolation_acceptance_spec.md`): 4/4 passed.
+- Updated source contract `test/01_unit/compiler/driver/bootstrap_post_entry_lowering_source_spec.spl`: 3/3 passed (also re-anchored second `it` from split `module_lowering.spl` to live `statements.spl` + `module_declarations_bootstrap.spl`).
+
+### Residual (Stage II slice)
+
+- Owner triage of the 170 whole-module test-only `src/compiler` modules
+  (delete vs wire vs keep-as-pilot) — needs per-feature owner decisions.
+- Remaining 1,111 single-test `src/compiler` candidates: batch by layer.
+- Native self-hosted compiler verification (Stage I evidence is seed-only; row
+  stays `verification_pending` until native evidence and residual triage close).
+- Rust seed residuals from the 2026-12-02 refresh (`FunctionDef` decorator
+  helpers, `should_keep_selective_export`, `filter_glob_import`, 6 dead modules)
+  are seed-only and out of scope for the pure-Simple lane.
+- Recommendation: replace the census with a lint/ratchet (new `pub fn` in
+  `src/compiler/**` with test-only callers fails unless allowlisted).
