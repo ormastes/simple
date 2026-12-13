@@ -4844,6 +4844,9 @@ pub fn rt_array_create_from_slice(values: &[RuntimeValue]) -> RuntimeValue {
 #[allow(clippy::unused_unit)]
 pub extern "C" fn rt_array_free(array: RuntimeValue) {
     let ptr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, ());
+    if !super::rc_graph::rc_explicit_free_admits(array) {
+        return;
+    }
     if super::heap::array_free_quarantine_enabled() {
         // Diagnostic mode: unregister and poison, never return the memory, so
         // the address cannot be reused and every later use is a registry miss
@@ -4924,6 +4927,10 @@ fn deep_free_classify(value: RuntimeValue) -> DeepFreeClass {
         // the literal intern table, whose objects are handed to unrelated
         // holders — rt_string_free's own rule.
         if unsafe { (*ptr).header.reserved & RT_STRING_FLAG_SHARED } != 0 {
+            return DeepFreeClass::Refuse;
+        }
+        // an rc root is freed only by its last count (rt_rc_release)
+        if super::rc_graph::rc_is_rooted(value) {
             return DeepFreeClass::Refuse;
         }
         return DeepFreeClass::Node(ptr as *mut HeapHeader, DeepFreeKind::String);
@@ -5093,6 +5100,9 @@ pub extern "C" fn rt_string_free(value: RuntimeValue) -> i64 {
     let ptr = as_typed_ptr!(mut value, HeapObjectType::String, RuntimeString, 0);
     unsafe {
         if ((*ptr).header.reserved & RT_STRING_FLAG_SHARED) != 0 {
+            return 0;
+        }
+        if !super::rc_graph::rc_explicit_free_admits(value) {
             return 0;
         }
         // Read len BEFORE unregistering: it sizes the dealloc layout and must
