@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 10 | 10 | 0 | 0 |
+| 11 | 11 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -299,6 +299,50 @@ expect(live_strings() - before_keep >= 4).to_equal(true)
 
 </details>
 
+#### releases only unaliased fresh text returned explicitly by a local lambda
+
+- Read a thousand fresh results and check live string growth
+   - Expected: explicit_result_reads(w, 1000) equals `3000`
+   - Expected: live_strings() - before <= 10 is true
+- Store four fresh results and check they stay live
+   - Expected: explicit_result_retained(w, 4) equals `4`
+   - Expected: live_strings() - before_keep >= 4 is true
+- Read a borrowed result and return nil from another lambda
+   - Expected: size equals `2`
+   - Expected: after_alias >= before_alias is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 20 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Read a thousand fresh results and check live string growth")
+val w = "a" + "b"
+val before = live_strings()
+expect(explicit_result_reads(w, 1000)).to_equal(3000)
+expect(live_strings() - before <= 10).to_equal(true)
+step("Store four fresh results and check they stay live")
+STASH = []
+val before_keep = live_strings()
+expect(explicit_result_retained(w, 4)).to_equal(4)
+expect(live_strings() - before_keep >= 4).to_equal(true)
+step("Read a borrowed result and return nil from another lambda")
+val alias = "c" + "d"
+val before_alias = live_strings()
+val size = read_borrowed_result(alias)
+val after_alias = live_strings()
+expect(size).to_equal(2)
+expect(after_alias >= before_alias).to_equal(true)
+val absent = \x:
+    return nil
+expect(absent(w)).to_be_nil()
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -318,8 +362,8 @@ Tests covering seed JIT frees residual fresh-text forms (todo 1125).
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 10 |
-| Active scenarios | 10 |
+| Total scenarios | 11 |
+| Active scenarios | 11 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

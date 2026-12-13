@@ -2072,8 +2072,18 @@ pub(super) fn fresh_text_lambda_locals(
         if *idx < nparams || u.writes.get(idx) != Some(&1) || u.reads.contains(idx) {
             continue;
         }
-        let mut ls = Vec::new();
-        if leaves(body, &mut ls) && ls.iter().all(|l| leaf_fresh(l)) {
+        let fresh_result = match &body.kind {
+            HirExprKind::Block(stmts) if matches!(stmts.as_slice(), [HirStmt::Return(Some(_))]) => {
+                // An explicit return can itself contain a branch or nested early return.
+                // Every possible value must pass the same ownership test as an expression body.
+                return_leaves(stmts).is_some_and(|ls| !ls.is_empty() && ls.into_iter().all(leaf_fresh))
+            }
+            _ => {
+                let mut ls = Vec::new();
+                leaves(body, &mut ls) && ls.into_iter().all(leaf_fresh)
+            }
+        };
+        if fresh_result {
             out.insert(*idx);
         }
         if let Some(borrow) = borrow {
