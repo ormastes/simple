@@ -1145,6 +1145,10 @@ impl InterpreterBackendImpl:
                         # A user-written array `xs.merge(ys)`: extend, as MIR does.
                         return self.eval_desugared_plus_merge(receiver, recv, args[0].value, ctx, span)
                     case _: ()
+        # Capture a struct place before a later argument can change its index.
+        val um_pin: HirExpr? = match recv:
+            case Value.Struct(_, _): self.copyout_pin_place(receiver, ctx)
+            case _: None
         var a: [Value] = []
         for arg in args:
             val arg_t: HirCallArg = arg
@@ -1816,7 +1820,7 @@ impl InterpreterBackendImpl:
         val um_pargs = self.copyout_pin_args_if_pure(args, ctx)
         val um_depth = self.copyout_begin(ctx)
         if val found = self.call_method_by_key("{owner_type}::{method_name}", with_self, ctx):
-            return self.copyout_finish(found, true, receiver, um_pargs, um_depth, ctx, span)
+            return self.copyout_finish(found, true, um_pin ?? receiver, um_pargs, um_depth, ctx, span)
         # A user enum with no own to_text / to_string prints its variant
         # (owner decision 2026-12-07), the interpolation text.
         if a.len() == 0 and (method_name == "to_text" or method_name == "to_string"):
@@ -1990,8 +1994,7 @@ impl InterpreterBackendImpl:
         """0: not a place copy-out may store into (rooted at a call result, or
         an index `write_back` cannot safely re-evaluate: side effects, or a
         module-level variable the callee may have changed). 1: a variable, or a Field/Index chain rooted at one.
-        2: a chain rooted at `self`/`me`, stored best-effort (a value-struct
-        receiver cannot take the store; that must not fail the call)."""
+        2: a chain rooted at `self`/`me`, stored best-effort."""
         var cur = target
         var steps = 0
         while steps < 64:

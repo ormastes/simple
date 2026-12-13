@@ -163,7 +163,17 @@ fn interp_copyout_pure_arg(e: HirExpr) -> bool:
             case _: return false
     false
 
+fn interp_copyout_struct_receiver(mutable_method: bool, name: text, value: Value) -> bool:
+    # HIR carries the me flag on the function, not the implicit self parameter.
+    if not mutable_method or (name != "self" and name != "me"):
+        return false
+    match value:
+        case Value.Struct(_, _): true
+        case _: false
+
 fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
+    if fn_.is_method and fn_.is_mutable and not fn_.is_static:
+        return true
     for p in fn_.params:
         if p.is_mutable and interp_copyout_param_eligible(p):
             return true
@@ -171,7 +181,7 @@ fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
 
 fn interp_copyout_param_eligible(param: HirParam) -> bool:
     """`mut name: T` only. `x: mut T` lowers to Ref(T, true) and keeps its own
-    by-reference semantics; an explicit receiver is never copied out."""
+    by-reference semantics; struct receivers use the method gate instead."""
     if not param.is_mutable:
         return false
     if param.name == "self" or param.name == "me":
@@ -758,6 +768,7 @@ impl InterpreterBackendImpl:
         # Copy-out gate, computed in the bind loop so ordinary calls pay one
         # bool read per parameter and nothing after the body.
         var has_mut_param = false
+        var copy_receiver = false
         var i = 0
         while i < n_params:
             val param = fn_.params[i]
@@ -780,6 +791,12 @@ impl InterpreterBackendImpl:
             # Env is name-keyed (iteration 21, target (a)); HirParam.name is
             # reliable while param.symbol is a corrupt looked-up handle.
             ctx.env.define(param.name, value)
+            if i == 0 and i < n_args and fn_.is_method and not fn_.is_static:
+                copy_receiver = interp_copyout_struct_receiver(fn_.is_mutable, param.name, value)
+                if copy_receiver:
+                    # A non-source binding scoped to this frame authorizes self stores.
+                    ctx.env.define("<me:struct>", Value.Bool(true))
+                    has_mut_param = true
             i = i + 1
 
         # Execute body directly in the parameter frame scope (no redundant second scope).
@@ -806,7 +823,7 @@ impl InterpreterBackendImpl:
             var j = 0
             while j < n_params and j < n_args:
                 val mp = fn_.params[j]
-                if interp_copyout_param_eligible(mp):
+                if (j == 0 and copy_receiver) or interp_copyout_param_eligible(mp):
                     if val final_v = ctx.env.resolve_binding(mp.name).value:
                         if interp_copyout_is_container(final_v):
                             out_idx.push(j)
