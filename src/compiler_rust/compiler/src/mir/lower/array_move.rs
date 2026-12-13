@@ -699,6 +699,10 @@ pub(crate) struct BorrowSummary {
     /// never to escape, so a fresh `BoxFloat` created solely for that argument
     /// may be released via `rt_float_release_fresh` right after the call.
     non_escaping_any_params: HashMap<String, Vec<bool>>,
+    /// Functions whose typed `f64?`/`f32?` (or `ANY`) parameter at `pos` is
+    /// proven never to escape, so an inline local's hidden `$word` box may be
+    /// reclaimed via `rt_float_option_release_word` on overwrite/exit.
+    non_escaping_float_opt_params: HashMap<String, Vec<bool>>,
     /// Which borrowed array parameters (`params`) the body only reads
     /// (`compute_read_only_params`). Empty until `set_read_only_params`.
     read_only: HashMap<String, Vec<bool>>,
@@ -815,6 +819,16 @@ impl BorrowSummary {
 
     pub(crate) fn set_non_escaping_any_params(&mut self, table: HashMap<String, Vec<bool>>) {
         self.non_escaping_any_params = table;
+    }
+
+    pub(crate) fn float_opt_param_non_escaping(&self, name: &str, pos: usize, nargs: usize) -> bool {
+        self.non_escaping_float_opt_params
+            .get(name)
+            .is_some_and(|marks| marks.len() == nargs && marks.get(pos).copied().unwrap_or(false))
+    }
+
+    pub(crate) fn set_non_escaping_float_opt_params(&mut self, table: HashMap<String, Vec<bool>>) {
+        self.non_escaping_float_opt_params = table;
     }
 
     pub(crate) fn set_fresh_objects(&mut self, fresh: HashMap<String, TypeId>) {
@@ -1129,6 +1143,14 @@ fn is_non_escaping_runtime_call(name: &str) -> bool {
             | "rt_struct_check_type"
             | "rt_struct_type_id"
             | "rt_try_is_absent"
+            | "rt_option_float_bits"
+            | "rt_option_float_tag"
+            | "rt_option_float_tagged"
+            | "rt_opt_f64_to_string"
+            | "rt_opt_f64_value_to_string"
+            | "rt_opt_value_to_string"
+            | "rt_opt_i64_to_string"
+            | "rt_opt_bool_to_string"
             | "rt_value_as_float"
             | "rt_float_array_numeric_input"
             | "rt_value_as_int"
@@ -1296,7 +1318,24 @@ fn expr_uses_tracked_safely(
             expr_uses_tracked_safely(expr, inner_escapes, tracked, table, excluded)
         }
         HirExprKind::BuiltinCall { name, args } => {
-            let arg_escapes = !is_non_escaping_runtime_call(name);
+            let unboxed_reader = matches!(
+                name.as_str(),
+                "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_expect_or_trap"
+            ) && matches!(
+                e.ty,
+                TypeId::F32 | TypeId::F64 | TypeId::I64 | TypeId::I32 | TypeId::BOOL
+            );
+            let forwarding_reader = matches!(
+                name.as_str(),
+                "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_expect_or_trap" | "rt_enum_payload"
+            );
+            let arg_escapes = if is_non_escaping_runtime_call(name) || unboxed_reader {
+                false
+            } else if forwarding_reader {
+                value_escapes
+            } else {
+                true
+            };
             args.iter()
                 .all(|a| expr_uses_tracked_safely(a, arg_escapes, tracked, table, excluded))
         }
@@ -1423,6 +1462,27 @@ pub(super) fn compute_non_escaping_any_params(
     functions: &[HirFunction],
     excluded: &dyn Fn(&str) -> bool,
 ) -> HashMap<String, Vec<bool>> {
+    compute_non_escaping_params_matching(functions, excluded, &|f, pos| f.params[pos].ty == TypeId::ANY)
+}
+
+/// Compute per-function masks of typed `f64?`/`f32?` (and `TypeId::ANY`)
+/// parameters whose value never escapes across ANY co-compiled definition.
+pub(crate) fn compute_non_escaping_float_opt_params(
+    functions: &[HirFunction],
+    registry: &crate::hir::TypeRegistry,
+    excluded: &dyn Fn(&str) -> bool,
+) -> HashMap<String, Vec<bool>> {
+    compute_non_escaping_params_matching(functions, excluded, &|f, pos| {
+        let ty = f.params[pos].ty;
+        ty == TypeId::ANY || crate::mir::float_option_inline::is_float_option_type(registry, ty)
+    })
+}
+
+fn compute_non_escaping_params_matching(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    param_matches: &dyn Fn(&HirFunction, usize) -> bool,
+) -> HashMap<String, Vec<bool>> {
     let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
     for func in functions {
         by_name.entry(func.name.as_str()).or_default().push(func);
@@ -1440,7 +1500,7 @@ pub(super) fn compute_non_escaping_any_params(
             continue;
         }
         let marks: Vec<bool> = (0..arity)
-            .map(|pos| defs.iter().all(|f| f.params[pos].ty == TypeId::ANY))
+            .map(|pos| defs.iter().all(|f| param_matches(f, pos)))
             .collect();
         if marks.iter().any(|&m| m) {
             table.insert((*name).to_string(), marks);

@@ -295,7 +295,8 @@ impl<'a> MirLowerer<'a> {
         };
         if !matches!(self.type_registry.and_then(|registry| registry.get(*target)),
             Some(HirType::Enum { name, .. }) if name == "Option")
-            || !super::returned_struct_free::is_direct_scalar_some(expr)
+            || !(super::returned_struct_free::is_direct_scalar_some(expr)
+                || super::returned_struct_free::is_direct_float_some(expr))
         {
             return Ok(None);
         }
@@ -513,7 +514,11 @@ impl<'a> MirLowerer<'a> {
             let arg_reg = self.lower_expr(&args[0]);
             self.defer_accessor_unbox = previous;
             let arg_reg = arg_reg?;
-            let owned_option = if name == "rt_unwrap_or_trap" && expr_ty == TypeId::I64 {
+            let owned_option = if name == "rt_unwrap_or_trap"
+                && matches!(
+                    expr_ty,
+                    TypeId::I64 | TypeId::I32 | TypeId::BOOL | TypeId::F64 | TypeId::F32
+                ) {
                 self.confirm_explicit_option_temporary(&args[0], arg_reg)?
             } else {
                 None

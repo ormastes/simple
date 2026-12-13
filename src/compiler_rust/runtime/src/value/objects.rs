@@ -660,7 +660,7 @@ pub(crate) const OPTION_ENUM_ID: u32 = 1;
 /// Result's runtime enum id: 0 from compiled code, 2 from the C runtime's
 /// `rt_result_ok`/`rt_result_err`. A user enum's declared index is 0/1 for its
 /// first two variants (#6953), so Ok/Err may only be read under these ids.
-fn is_result_enum_id(enum_id: u32) -> bool {
+pub(crate) fn is_result_enum_id(enum_id: u32) -> bool {
     enum_id == RESULT_ENUM_ID || enum_id == 2
 }
 
@@ -871,6 +871,107 @@ fn release_owned_enum_box(ptr: *const RuntimeEnum) -> i64 {
         std::alloc::dealloc(ptr as *mut u8, layout);
     }
     1
+}
+
+/// Reclaim the cached `$word` or fresh call-returned box of an inline
+/// `f64?`/`f32?` value. Fail-closed: returns 0 without freeing for non-heap
+/// values, `Option::None`, transient-scope or session-heap lifetimes, or
+/// unregistered/already-freed objects. When an `Option::Some` wraps a fresh
+/// `HeapFloat` (tag 3), releases the enum box and then releases that payload
+/// through `rt_float_release_fresh`.
+/// Twin of `rt_float_option_release_word` in `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_float_option_release_word(value: RuntimeValue) -> i64 {
+    if !value.is_heap() {
+        return 0;
+    }
+    if super::collections::transient_or_session_heap_live() {
+        return 0;
+    }
+    if value.as_heap_float_ptr().is_some() {
+        return rt_float_release_fresh(value);
+    }
+    let Some(ptr) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
+        return 0;
+    };
+    let (enum_id, payload) = unsafe { ((*ptr).enum_id, (*ptr).payload) };
+    if enum_id != OPTION_ENUM_ID || rt_is_none(value) {
+        return 0;
+    }
+    let freed = release_owned_enum_box(ptr);
+    if freed == 1 && payload.as_heap_float_ptr().is_some() {
+        rt_float_release_fresh(payload);
+    }
+    freed
+}
+
+/// Coerce a raw `i64?` (`NIL` or unboxed `i64`) crossing into an `ANY` slot
+/// into `Option::None` / `Option::Some(boxed_i64)`.
+#[no_mangle]
+pub extern "C" fn rt_box_flat_i64_option_for_any(raw: i64) -> RuntimeValue {
+    if raw == RuntimeValue::NIL.0 as i64 {
+        rt_option_none()
+    } else {
+        rt_option_some(RuntimeValue::from_int(raw))
+    }
+}
+
+/// Coerce a raw `bool?` (`NIL` or `0`/`1`) crossing into an `ANY` slot into
+/// `Option::None` / `Option::Some(bool)`.
+#[no_mangle]
+pub extern "C" fn rt_box_flat_bool_option_for_any(raw: i64) -> RuntimeValue {
+    if raw == RuntimeValue::NIL.0 as i64 {
+        rt_option_none()
+    } else {
+        rt_option_some(RuntimeValue::from_bool(raw != 0))
+    }
+}
+
+/// Coerce an `f64?` / `f32?` carrier crossing into an `ANY` slot into a
+/// canonical `Option::None` or `Option::Some(HeapFloat)` so `value_to_display_string`
+/// and erased pattern matching both see `Option::Some(<float>)`.
+#[no_mangle]
+pub extern "C" fn rt_box_flat_f64_option_for_any(raw: i64) -> RuntimeValue {
+    if raw == RuntimeValue::NIL.0 as i64 {
+        return rt_option_none();
+    }
+    let v = RuntimeValue::from_raw(raw as u64);
+    if let Some(p) = get_typed_ptr::<RuntimeEnum>(v, HeapObjectType::Enum) {
+        let (enum_id, payload) = unsafe { ((*p).enum_id, (*p).payload) };
+        if enum_id == OPTION_ENUM_ID {
+            if rt_is_none(v) {
+                return rt_option_none();
+            }
+            if payload.as_heap_float_ptr().is_some() {
+                return v;
+            }
+            return rt_option_some(RuntimeValue::from_float(f64::from_bits(payload.to_raw())));
+        }
+    }
+    if v.as_heap_float_ptr().is_some() {
+        return rt_option_some(v);
+    }
+    rt_option_some(RuntimeValue::from_float(f64::from_bits(raw as u64)))
+}
+
+/// Coerce a tagged optional `RuntimeValue` (`parse_int`, `i64?`, `bool?`,
+/// `text?`, `Option<T>`) crossing into an `ANY` slot into `Option::None` /
+/// `Option::Some(payload)`.
+#[no_mangle]
+pub extern "C" fn rt_box_tagged_option_for_any(v: RuntimeValue) -> RuntimeValue {
+    if rt_is_none(v) {
+        return rt_option_none();
+    }
+    if let Some(p) = get_typed_ptr::<RuntimeEnum>(v, HeapObjectType::Enum) {
+        let (enum_id, discriminant, payload) = unsafe { ((*p).enum_id, (*p).discriminant, (*p).payload) };
+        if enum_id == OPTION_ENUM_ID {
+            if enum_payload_is_raw_f64(enum_id, discriminant) && payload.as_heap_float_ptr().is_none() {
+                return rt_option_some(RuntimeValue::from_float(f64::from_bits(payload.to_raw())));
+            }
+            return v;
+        }
+    }
+    rt_option_some(v)
 }
 
 /// An ownership token captured at a float's producer. Only a box born outside

@@ -6645,43 +6645,76 @@ static RtEnumRenderFn rt_enum_renderer_of(int64_t enum_id) {
     return slot ? atomic_load_explicit(&slot->render, memory_order_acquire) : NULL;
 }
 
+#define RT_DISC_OK   2405352012u
+#define RT_DISC_ERR  4200179024u
+#define RT_DISC_SOME 4053299545u
+#define RT_DISC_NONE 2371748697u
+#define RT_RESULT_ENUM_ID 0u
+#define RT_OPTION_ENUM_ID 1u
+/* Result is id 0 from compiled code and id 2 from rt_result_ok/err, with
+ * positional Ok=0/Err=1 (legacy hashed tags still accepted). A user enum's
+ * declared index is 0/1 for its first variants (#6953), so Ok/Err may only be
+ * read under these ids. */
+static inline int rt_is_result_enum_id(uint32_t id) { return id == 0u || id == 2u; }
+static inline int rt_result_disc_is_ok(uint32_t d) { return d == 0u || d == RT_DISC_OK; }
+static inline int rt_result_disc_is_err(uint32_t d) { return d == 1u || d == RT_DISC_ERR; }
+int8_t rt_is_none(int64_t value);
+int64_t rt_option_some(int64_t payload);
+int64_t rt_option_none(void);
+
 static int64_t rt_core_format_enum(RtCoreEnum* e, int64_t value) {
     int64_t id = (int64_t)e->enum_id;
     int64_t disc = (int64_t)e->discriminant;
     if (id == 1) {
-        /* Option: discriminant 0 = Some(payload), 1 = None (see
-         * ensure_option_handle in switch_operators_calls.spl). */
-        if (disc == 1) return rt_string_new((const uint8_t*)"Option::None", 12);
+        /* Option: discriminant 0/RT_DISC_SOME = Some(payload), 1/RT_DISC_NONE = None. */
+        if (rt_is_none(value) || (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_NONE_VARIANT)) {
+            return rt_string_new((const uint8_t*)"Option::None", 12);
+        }
         int64_t sb = rt_string_builder_new();
         rt_string_builder_push(sb, rt_string_new((const uint8_t*)"Option::Some(", 13));
-        rt_string_builder_push(sb, rt_to_string(e->payload));
+        uint64_t key = (((uint64_t)(uint32_t)id << 32) | (uint32_t)disc) + 1;
+        RtEnumNameSlot* slot = rt_enum_name_find(key, 0);
+        if (slot && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed)) {
+            uint64_t bits = (uint64_t)e->payload;
+            double f;
+            memcpy(&f, &bits, sizeof(f));
+            rt_string_builder_push(sb, rt_raw_f64_to_string(f));
+        } else {
+            rt_string_builder_push(sb, rt_to_string(e->payload));
+        }
         rt_string_builder_push(sb, rt_string_new((const uint8_t*)")", 1));
         return rt_string_builder_finish(sb);
     }
-    if (id == 0) {
-        /* Result: discriminant 0 = Ok(payload), 1 = Err(payload) (see
-         * lower_try_expr's docstring in switch_operators_calls.spl). */
+    uint64_t key = (((uint64_t)(uint32_t)id << 32) | (uint32_t)disc) + 1;
+    RtEnumNameSlot* slot = rt_enum_name_find(key, 0);
+    RtEnumRenderFn render = rt_enum_renderer_of(id);
+    if (rt_is_result_enum_id((uint32_t)id) && (id == 0 || (!render && !(slot && atomic_load_explicit(&slot->name, memory_order_acquire))))) {
+        /* Result: discriminant 0/RT_DISC_OK = Ok(payload), 1/RT_DISC_ERR = Err(payload). */
         int64_t sb = rt_string_builder_new();
-        if (disc == 1) {
+        if (rt_result_disc_is_err((uint32_t)disc)) {
             rt_string_builder_push(sb, rt_string_new((const uint8_t*)"Result::Err(", 12));
         } else {
             rt_string_builder_push(sb, rt_string_new((const uint8_t*)"Result::Ok(", 11));
         }
-        rt_string_builder_push(sb, rt_to_string(e->payload));
+        if (slot && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed)) {
+            uint64_t bits = (uint64_t)e->payload;
+            double f;
+            memcpy(&f, &bits, sizeof(f));
+            rt_string_builder_push(sb, rt_raw_f64_to_string(f));
+        } else {
+            rt_string_builder_push(sb, rt_to_string(e->payload));
+        }
         rt_string_builder_push(sb, rt_string_new((const uint8_t*)")", 1));
         return rt_string_builder_finish(sb);
     }
     /* Custom user enum: the codegen-registered render function renders the
      * variant with its payload; a result that is not text falls back. */
-    RtEnumRenderFn render = rt_enum_renderer_of(id);
     if (render) {
         int64_t rendered = render(value);
         if (rt_core_as_string(rendered)) return rendered;
     }
     /* Else the codegen-registered name when present, otherwise fall through
      * (caller treats rt_core_nil() as "not handled"). */
-    uint64_t key = (((uint64_t)(uint32_t)id << 32) | (uint32_t)disc) + 1;
-    RtEnumNameSlot* slot = rt_enum_name_find(key, 0);
     const uint8_t* name = slot ? atomic_load_explicit(&slot->name, memory_order_acquire) : NULL;
     if (!name) return rt_core_nil();
     int64_t name_str = rt_string_new(name, (uint64_t)slot->len);
@@ -8512,19 +8545,7 @@ int64_t rt_unwrap_or_self(int64_t value) {
  * `std::collections::hash_map::DefaultHasher` values over the variant name,
  * masked to 32 bits -- fixed/deterministic, precomputed here to avoid
  * reimplementing SipHash in C. */
-#define RT_DISC_OK   2405352012u
-#define RT_DISC_ERR  4200179024u
-#define RT_DISC_SOME 4053299545u
-#define RT_DISC_NONE 2371748697u
-#define RT_RESULT_ENUM_ID 0u
-#define RT_OPTION_ENUM_ID 1u
-/* Result is id 0 from compiled code and id 2 from rt_result_ok/err, with
- * positional Ok=0/Err=1 (legacy hashed tags still accepted). A user enum's
- * declared index is 0/1 for its first variants (#6953), so Ok/Err may only be
- * read under these ids. */
-static inline int rt_is_result_enum_id(uint32_t id) { return id == 0u || id == 2u; }
-static inline int rt_result_disc_is_ok(uint32_t d) { return d == 0u || d == RT_DISC_OK; }
-static inline int rt_result_disc_is_err(uint32_t d) { return d == 1u || d == RT_DISC_ERR; }
+/* Enum IDs / discriminant macros moved above rt_core_format_enum. */
 
 /* Exact IEEE-754 bits of the payload of a PRESENT typed float optional, in one
  * enum lookup. The Option enum holds the RAW float bits (explicit typed
@@ -8655,6 +8676,51 @@ int8_t rt_is_none(int64_t value) {
     if (!e || (int64_t)e->enum_id != RT_OPTION_ENUM_ID) return 0;
     int64_t discriminant = (int64_t)e->discriminant;
     return discriminant == 1 || discriminant == RT_DISC_NONE;
+}
+
+int64_t rt_box_flat_i64_option_for_any(int64_t raw) {
+    if (raw == rt_core_nil()) return rt_option_none();
+    return rt_option_some(rt_value_int(raw));
+}
+
+int64_t rt_box_flat_bool_option_for_any(int64_t raw) {
+    if (raw == rt_core_nil()) return rt_option_none();
+    return rt_option_some(rt_value_bool(raw != 0));
+}
+
+int64_t rt_box_flat_f64_option_for_any(int64_t raw) {
+    if (raw == rt_core_nil()) return rt_option_none();
+    RtCoreEnum* e = rt_core_as_enum(raw);
+    if (e && (uint32_t)e->enum_id == RT_OPTION_ENUM_ID) {
+        if (rt_is_none(raw)) return rt_option_none();
+        if (rt_core_as_heap_float(e->payload)) return raw;
+        double f;
+        uint64_t bits = (uint64_t)e->payload;
+        memcpy(&f, &bits, sizeof(f));
+        return rt_option_some(rt_value_float(f));
+    }
+    if (rt_core_as_heap_float(raw)) return rt_option_some(raw);
+    double f;
+    uint64_t bits = (uint64_t)raw;
+    memcpy(&f, &bits, sizeof(f));
+    return rt_option_some(rt_value_float(f));
+}
+
+int64_t rt_box_tagged_option_for_any(int64_t v) {
+    if (rt_is_none(v)) return rt_option_none();
+    RtCoreEnum* e = rt_core_as_enum(v);
+    if (e && (uint32_t)e->enum_id == RT_OPTION_ENUM_ID) {
+        uint64_t key = (((uint64_t)(uint32_t)e->enum_id << 32) | (uint32_t)e->discriminant) + 1;
+        RtEnumNameSlot* slot = rt_enum_name_find(key, 0);
+        if (slot && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed) && !rt_core_as_heap_float(e->payload)) {
+            double f;
+            uint64_t bits = (uint64_t)e->payload;
+            memcpy(&f, &bits, sizeof(f));
+            return rt_option_some(rt_value_float(f));
+        }
+        return v;
+    }
+    return rt_option_some(v);
 }
 
 /* Tagged flat-optional float (string-interpolation sink), C twin of
@@ -15372,6 +15438,22 @@ int64_t rt_option_release_local(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     if (!e || e->enum_id != 1 || e->discriminant != 0) return 0;
     return rt_enum_box_free(value);
+}
+
+/* Reclaim the cached $word or fresh call-returned box of an inline f64?/f32?
+ * value. Fail-closed twin of Rust's rt_float_option_release_word. */
+int64_t rt_float_option_release_word(int64_t value) {
+    if (!rt_core_is_heap(value)) return 0;
+    if (rt_core_transient_scope_for_new_object() != 0) return 0;
+    if (rt_core_as_heap_float(value)) return rt_float_release_fresh(value);
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (!e || (uint32_t)e->enum_id != RT_OPTION_ENUM_ID || rt_is_none(value)) return 0;
+    int64_t payload = e->payload;
+    int64_t freed = rt_enum_release_fresh(value);
+    if (freed == 1 && rt_core_as_heap_float(payload)) {
+        rt_float_release_fresh(payload);
+    }
+    return freed;
 }
 
 int64_t rt_enum_discriminant(int64_t value) {

@@ -714,6 +714,141 @@ pub(super) fn is_direct_scalar_some(e: &HirExpr) -> bool {
         && matches!(args.as_slice(), [arg] if scalar_payload(arg.ty))
 }
 
+pub(super) fn is_direct_float_some(e: &HirExpr) -> bool {
+    let HirExprKind::Call { func, args } = &e.kind else {
+        return false;
+    };
+    let HirExprKind::Global(name) = &func.kind else {
+        return false;
+    };
+    (name == "Some" || MirLowerer::split_enum_qualified_name(name) == Some(("Option", "Some")))
+        && matches!(args.as_slice(), [arg] if matches!(arg.ty, TypeId::F32 | TypeId::F64))
+}
+
+/// Functions returning `f64?` / `f32?` / `Option<f64>` / `Option<f32>` whose
+/// every return leaf allocates a fresh optional box (or `None`/`nil`) that no
+/// other holder retains, so `float_option_inline` can release the returned box
+/// immediately after unpacking `(tag, bits)`.
+pub(crate) fn compute_fresh_float_option_returns(
+    functions: &[HirFunction],
+    registry: &crate::hir::TypeRegistry,
+    excluded: &dyn Fn(&str) -> bool,
+) -> HashSet<String> {
+    fn is_fresh_leaf(
+        e: &HirExpr,
+        def: &HirFunction,
+        registry: &crate::hir::TypeRegistry,
+        fresh: &HashSet<String>,
+        visited_locals: &mut HashSet<usize>,
+    ) -> bool {
+        match &e.kind {
+            HirExprKind::Nil => true,
+            HirExprKind::Cast { expr, target } => {
+                crate::mir::float_option_inline::is_float_option_type(registry, *target)
+                    && is_fresh_leaf(expr, def, registry, fresh, visited_locals)
+            }
+            HirExprKind::Call { func, .. } => {
+                if let HirExprKind::Global(name) = &func.kind {
+                    if name == "Some"
+                        || name == "None"
+                        || matches!(
+                            MirLowerer::split_enum_qualified_name(name),
+                            Some(("Option", "Some" | "None" | "some" | "none"))
+                        )
+                    {
+                        return true;
+                    }
+                    if fresh.contains(name.as_str()) {
+                        return true;
+                    }
+                }
+                matches!(e.ty, TypeId::F32 | TypeId::F64)
+            }
+            HirExprKind::Local(idx) if *idx >= def.params.len() => {
+                if !visited_locals.insert(*idx) {
+                    return false;
+                }
+                let mut has_write = false;
+                let mut all_ok = true;
+                visit_lists(&def.body, &mut |list| {
+                    for stmt in list {
+                        match stmt {
+                            HirStmt::Let {
+                                local_index,
+                                value,
+                                ..
+                            } if *local_index == *idx => {
+                                has_write = true;
+                                if let Some(v) = value {
+                                    all_ok &= is_fresh_leaf(v, def, registry, fresh, visited_locals);
+                                } else {
+                                    all_ok = false;
+                                }
+                            }
+                            HirStmt::Assign { target, value }
+                                if matches!(target.kind, HirExprKind::Local(l) if l == *idx) =>
+                            {
+                                has_write = true;
+                                all_ok &= is_fresh_leaf(value, def, registry, fresh, visited_locals);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                visited_locals.remove(idx);
+                has_write && all_ok
+            }
+            _ => matches!(e.ty, TypeId::F32 | TypeId::F64),
+        }
+    }
+
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut candidates: Vec<&str> = Vec::new();
+    for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let ret = defs[0].return_type;
+        if !crate::mir::float_option_inline::is_float_option_type(registry, ret) {
+            continue;
+        }
+        if defs.iter().all(|d| {
+            d.return_type == ret && borrow_summary_def_ok_with(d, &|a| a == "representation_boundary")
+        }) {
+            candidates.push(*name);
+        }
+    }
+    let mut fresh = HashSet::new();
+    loop {
+        let mut changed = false;
+        for &name in &candidates {
+            if fresh.contains(name) {
+                continue;
+            }
+            let defs = &by_name[name];
+            let ok = defs.iter().all(|def| {
+                super::array_move::return_leaves_with_tail_if(&def.body).is_some_and(|leaves| {
+                    !leaves.is_empty()
+                        && leaves.iter().all(|leaf| {
+                            let mut visited = HashSet::new();
+                            is_fresh_leaf(leaf, def, registry, &fresh, &mut visited)
+                        })
+                })
+            });
+            if ok {
+                fresh.insert(name.to_string());
+                changed = true;
+            }
+        }
+        if !changed {
+            return fresh;
+        }
+    }
+}
+
 /// Payload types whose boxed form is never a heap handle (`BoxInt` shifts,
 /// `bool` is a special), so a heap-tag check on the payload word can only
 /// match an `Ok`/`Some` struct block.

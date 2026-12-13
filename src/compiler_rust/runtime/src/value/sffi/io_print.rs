@@ -908,9 +908,9 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
         HeapObjectType::Closure => format!("<closure@{ptr:p}>"),
         HeapObjectType::Enum => {
             let fallback = || format!("<enum@{ptr:p}>");
-            let Some((enum_id, discriminant, payload)) =
+            let Some((enum_id, discriminant, payload, reserved)) =
                 with_typed_ptr::<crate::value::objects::RuntimeEnum, _>(v, HeapObjectType::Enum, |e| unsafe {
-                    ((*e).enum_id, (*e).discriminant, (*e).payload)
+                    ((*e).enum_id, (*e).discriminant, (*e).payload, (*e).header.reserved)
                 })
             else {
                 return fallback();
@@ -922,6 +922,31 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
                 if let Some(s) = get_typed_ptr::<RuntimeString>(rendered, HeapObjectType::String) {
                     return unsafe { String::from_utf8_lossy((*s).as_bytes()).into_owned() };
                 }
+            }
+            if enum_id == crate::value::objects::OPTION_ENUM_ID {
+                if crate::value::objects::rt_is_none(v)
+                    || discriminant == 2371748697
+                    || (reserved & crate::value::objects::RT_ENUM_FLAG_NONE_VARIANT) != 0
+                {
+                    return "Option::None".to_string();
+                }
+                if crate::value::objects::enum_payload_is_raw_f64(enum_id, discriminant) {
+                    return format!("Option::Some({})", format_float_display(f64::from_bits(payload.to_raw())));
+                }
+                return format!("Option::Some({})", value_to_display_string(payload));
+            }
+            if crate::value::objects::is_result_enum_id(enum_id)
+                && (enum_id == crate::value::objects::RESULT_ENUM_ID
+                    || crate::value::objects::enum_display_name(enum_id, discriminant).is_none())
+            {
+                let is_err = discriminant == 1
+                    || discriminant == 4200179024
+                    || discriminant == crate::value::objects::hash_variant_discriminant("Err");
+                let variant = if is_err { "Result::Err" } else { "Result::Ok" };
+                if crate::value::objects::enum_payload_is_raw_f64(enum_id, discriminant) {
+                    return format!("{variant}({})", format_float_display(f64::from_bits(payload.to_raw())));
+                }
+                return format!("{variant}({})", value_to_display_string(payload));
             }
             let Some((name, arity)) = crate::value::objects::enum_display_name(enum_id, discriminant) else {
                 return fallback();

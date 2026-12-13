@@ -4,7 +4,7 @@
 //! including contract checking, dependency injection, GPU intrinsics, and coverage instrumentation.
 
 // Module declarations
-mod array_move;
+pub(super) mod array_move;
 mod capture_copy;
 mod lowering_contracts;
 mod lowering_core;

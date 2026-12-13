@@ -84,7 +84,8 @@ scheduling the staged migration should reprice it accordingly.
 Native column not re-measured (no `compile --native` run in this pass).
 
 
-- **Status:** BLOCKED 2026-11-11 (lane p3-seedA) — RE-SCOPED 2026-11-02 scope
+- **Status:** CLOSED (2026-12-13) — Option/Result display formatting fixed in `io_print.rs` and `runtime_native.c`, `rt_box_*_option_for_any` helpers + `TypeId::ANY` boundary coercions added in `lowering_expr_call.rs` and `lowering_stmt.rs`, `test/01_unit/compiler/jit_erased_option_text_form_spec.spl` (4/4 PASS) untagged, and `test/01_unit/compiler/jit_parse_family_erased_parity_spec.spl` (3/3 PASS) added. (Prior note from 2026-11-11 lane p3-seedA preserved below:)
+  RE-SCOPED 2026-11-02 scope
   confirmed: the value-level wrong answers stay FIXED (the family routes to
   `rt_string_parse_int`; interpreter = `Option::Some/None`, JIT = bare
   scalar/`nil`, all `??` coalesces correct on both lanes). The remaining defect
