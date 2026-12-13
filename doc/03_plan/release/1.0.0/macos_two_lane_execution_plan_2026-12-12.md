@@ -122,7 +122,7 @@ IDs below are assignments, not active claims. Last claim-state is historical at 
 | Tracker | ID | Priority | Status at pin | Routing reason / minimum-gate review | Last claim | Title / locator |
 |---|---|---:|---|---|---|---|
 | todo | `292` | P1 | blocked | dependency follow-up; resolve named blocker; transfer if producer gate found | none | NO Metal device evidence exists on this machine, so no |
-| todo | `960` | P1 | blocked | dependency follow-up; resolve named blocker; transfer if producer gate found | none | Qualify macOS release maintenance matrix |
+| todo | `960` | P1 | deferred (post-1.0.0, owner 2026-12-13) | dependency follow-up; resolve named blocker; transfer if producer gate found | none | Qualify macOS release maintenance matrix |
 | bug | `macos_vulkan_2d_vector_font_empty_batch_native_fault_2026-07-26` | P2 | verification_pending | verification / closure review; existing qualified artifact; transfer if rebuild needed | none | Vulkan 2D vector-font path faults natively on an empty draw batch |
 | bug | `gui_winit_window_not_registered_window_server_2026-07-06` | P2 | open | parallel source / triage; focused SSpec; confirm no producer gate | released | winit window composites on macOS but has no Aqua activation so clicks and drags never land |
 | bug | `native_backend_spec_compile_killed_wall_timeout_macos_2026-10-30` | P2 | open | parallel source / triage; focused SSpec; confirm no producer gate | none | test_runner_native_backend_spec: native compile hits the 120 s test deadline on macOS (20… |
