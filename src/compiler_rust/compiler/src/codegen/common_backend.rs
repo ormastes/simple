@@ -888,6 +888,7 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_opt_f64_value_to_string"
             | "rt_opt_bool_to_string"
             | "rt_opt_f64_to_string"
+            | "rt_option_float_pack"
             | "rt_float_option_release_word"
             | "rt_box_flat_i64_option_for_any"
             | "rt_box_flat_bool_option_for_any"

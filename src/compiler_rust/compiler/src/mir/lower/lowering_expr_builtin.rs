@@ -702,24 +702,27 @@ impl<'a> MirLowerer<'a> {
                 });
             }
 
-            // Flat primitive optional (`i64?`/`f64?`/`bool?`, HirType::Pointer):
-            // render as `Option::Some(v)` / `Option::None` (seed optional
-            // semantics = pure Simple). At this sink the value is already a
-            // TAGGED RuntimeValue (measured: stored 3 arrives as word 24), so
-            // the raw-payload rt_opt_* helpers do not apply. Bug:
-            // doc/08_tracking/bug/parse_family_strips_option_jit_native_2026-08-02.md
-            if let Some(raw_fn) = self.flat_opt_to_string_fn(arg.ty) {
-                let target_name = if raw_fn == "rt_opt_f64_to_string" {
-                    "rt_opt_f64_value_to_string"
-                } else {
-                    "rt_opt_value_to_string"
-                };
+            // Flat primitive optional (`i64?`/`f64?`/`bool?`, HirType::Pointer) or
+            // `Option<f64>`/`Option<f32>`: render as `Option::Some(v)` / `Option::None`.
+            if self.is_f64_optional(arg) {
                 return self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
                     block.instructions.push(MirInst::Call {
                         dest: Some(dest),
-                        target: CallTarget::from_name(target_name),
+                        target: CallTarget::from_name("rt_opt_f64_value_to_string"),
+                        args: vec![arg_reg],
+                    });
+                    dest
+                });
+            }
+            if self.flat_opt_to_string_fn(arg.ty).is_some() {
+                return self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: CallTarget::from_name("rt_opt_value_to_string"),
                         args: vec![arg_reg],
                     });
                     dest
@@ -950,6 +953,21 @@ impl<'a> MirLowerer<'a> {
                         // rt_println_value already handles them correctly
                         // (confirmed: text? print was clean in every probe).
                     }
+                }
+                if self.is_f64_optional(arg) {
+                    let stringified = self.with_func(|func, current_block| {
+                        let stringified = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(stringified),
+                            target: CallTarget::from_name("rt_opt_f64_value_to_string"),
+                            args: vec![arg_reg],
+                        });
+                        stringified
+                    })?;
+                    fresh_print_strings.push(stringified);
+                    boxed_arg_regs.push(stringified);
+                    continue;
                 }
                 // I64/U64 are handled above via the raw-to-string bypass (both can
                 // exceed the 61-bit boxed-int range); this list only covers widths

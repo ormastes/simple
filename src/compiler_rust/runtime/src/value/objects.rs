@@ -780,6 +780,10 @@ pub extern "C" fn rt_enum_new(enum_id: u32, discriminant: u32, payload: RuntimeV
 /// writers take any heap header.
 pub const RT_ENUM_FLAG_NONE_VARIANT: u16 = 1 << 15;
 
+/// Enum header flag (`HeapHeader.reserved`): `Option::Some` carries raw
+/// IEEE-754 `f64` bits directly in `payload` rather than a tagged `RuntimeValue`.
+pub const RT_ENUM_FLAG_RAW_F64_PAYLOAD: u16 = 1 << 14;
+
 /// `rt_enum_new` for a variant named `None` of a user enum. A bare `None` /
 /// `nil` arm over an untyped subject matches such a value by name (the
 /// interpreter rule); stamping the object lets `rt_is_none_variant` answer
@@ -963,9 +967,12 @@ pub extern "C" fn rt_box_tagged_option_for_any(v: RuntimeValue) -> RuntimeValue 
         return rt_option_none();
     }
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(v, HeapObjectType::Enum) {
-        let (enum_id, discriminant, payload) = unsafe { ((*p).enum_id, (*p).discriminant, (*p).payload) };
+        let (enum_id, discriminant, payload, reserved) =
+            unsafe { ((*p).enum_id, (*p).discriminant, (*p).payload, (*p).header.reserved) };
         if enum_id == OPTION_ENUM_ID {
-            if enum_payload_is_raw_f64(enum_id, discriminant) && payload.as_heap_float_ptr().is_none() {
+            if ((reserved & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 || enum_payload_is_raw_f64(enum_id, discriminant))
+                && payload.as_heap_float_ptr().is_none()
+            {
                 return rt_option_some(RuntimeValue::from_float(f64::from_bits(payload.to_raw())));
             }
             return v;
@@ -1108,6 +1115,9 @@ pub extern "C" fn rt_option_float_bits(value: RuntimeValue) -> i64 {
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
         if unsafe { (*p).enum_id } == OPTION_ENUM_ID {
             let payload = unsafe { (*p).payload };
+            if (unsafe { (*p).header.reserved } & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
+                return payload.to_raw() as i64;
+            }
             if let Some(f) = payload.as_heap_float_ptr() {
                 return unsafe { (*f).value }.to_bits() as i64;
             }
@@ -1137,6 +1147,9 @@ pub extern "C" fn rt_option_float_tagged(value: RuntimeValue) -> RuntimeValue {
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
         if unsafe { (*p).enum_id } == OPTION_ENUM_ID {
             let payload = unsafe { (*p).payload };
+            if (unsafe { (*p).header.reserved } & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
+                return RuntimeValue::from_float(f64::from_bits(payload.to_raw()));
+            }
             // Only a registered HeapFloat is a boxed payload: raw IEEE bits
             // (e.g. 0.1) can carry TAG_FLOAT in their low 3 bits and must be
             // re-boxed losslessly, never read through the inline float mask.
@@ -1182,6 +1195,9 @@ pub extern "C" fn rt_option_float_tag(value: RuntimeValue) -> i64 {
             if rt_is_none(value) {
                 return 4;
             }
+            if (unsafe { (*p).header.reserved } & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
+                return 1;
+            }
             return if unsafe { (*p).payload }.as_heap_float_ptr().is_some() {
                 3
             } else {
@@ -1214,7 +1230,12 @@ pub extern "C" fn rt_option_float_pack(cached: RuntimeValue, tag: i64, value: f6
     }
     let some = hash_variant_discriminant("Some");
     match tag {
-        1 => rt_enum_new(OPTION_ENUM_ID, some, RuntimeValue::from_raw(value.to_bits())),
+        1 => enum_new_with_flags(
+            OPTION_ENUM_ID,
+            some,
+            RuntimeValue::from_raw(value.to_bits()),
+            RT_ENUM_FLAG_RAW_F64_PAYLOAD,
+        ),
         2 => RuntimeValue::from_float(value),
         3 => rt_enum_new(OPTION_ENUM_ID, some, RuntimeValue::from_float(value)),
         4 => rt_enum_new(OPTION_ENUM_ID, hash_variant_discriminant("None"), RuntimeValue::NIL),

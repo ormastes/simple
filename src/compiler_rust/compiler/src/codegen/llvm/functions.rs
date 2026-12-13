@@ -2155,29 +2155,59 @@ impl LlvmBackend {
             MirInst::OptionSome { dest, value } => {
                 let i64_t = self.runtime_int_type();
                 let i32_t = self.context_ref().i32_type();
-                let disc = {
-                    simple_runtime::value::hash_variant_discriminant("Some") as u32
+                let raw_val = self.get_vreg(value, vreg_map)?;
+                let result = if raw_val.is_float_value() {
+                    let f64_t = self.context_ref().f64_type();
+                    let fval = raw_val.into_float_value();
+                    let f64_val = if fval.get_type() != f64_t {
+                        builder
+                            .build_float_ext(fval, f64_t, "opt_fext")
+                            .map_err(|e| CompileError::Semantic(format!("option float ext: {e}")))?
+                    } else {
+                        fval
+                    };
+                    let pack_fn = module.get_function("rt_option_float_pack").unwrap_or_else(|| {
+                        let fn_type = i64_t.fn_type(&[i64_t.into(), i64_t.into(), f64_t.into()], false);
+                        module.add_function("rt_option_float_pack", fn_type, None)
+                    });
+                    builder
+                        .build_call(
+                            pack_fn,
+                            &[
+                                i64_t.const_zero().into(),
+                                i64_t.const_int(1, false).into(),
+                                f64_val.into(),
+                            ],
+                            "opt_some_f64",
+                        )
+                        .map_err(|e| CompileError::Semantic(format!("option some f64: {e}")))?
+                        .try_as_basic_value()
+                        .basic()
+                        .unwrap_or_else(|| i64_t.const_int(0, false).into())
+                } else {
+                    let disc = {
+                        simple_runtime::value::hash_variant_discriminant("Some") as u32
+                    };
+                    let rt_fn = module.get_function("rt_enum_new").unwrap_or_else(|| {
+                        let fn_type = i64_t.fn_type(&[i32_t.into(), i32_t.into(), i64_t.into()], false);
+                        module.add_function("rt_enum_new", fn_type, None)
+                    });
+                    let val = self.coerce_value_to_type(raw_val, Some(i64_t.into()), builder)?;
+                    builder
+                        .build_call(
+                            rt_fn,
+                            &[
+                                i32_t.const_int(1, false).into(),
+                                i32_t.const_int(disc as u64, false).into(),
+                                val.into(),
+                            ],
+                            "opt_some",
+                        )
+                        .map_err(|e| CompileError::Semantic(format!("option some: {e}")))?
+                        .try_as_basic_value()
+                        .basic()
+                        .unwrap_or_else(|| i64_t.const_int(0, false).into())
                 };
-                let rt_fn = module.get_function("rt_enum_new").unwrap_or_else(|| {
-                    let fn_type = i64_t.fn_type(&[i32_t.into(), i32_t.into(), i64_t.into()], false);
-                    module.add_function("rt_enum_new", fn_type, None)
-                });
-                let val = self.get_vreg(value, vreg_map)?;
-                let val = self.coerce_value_to_type(val, Some(i64_t.into()), builder)?;
-                let result = builder
-                    .build_call(
-                        rt_fn,
-                        &[
-                            i32_t.const_int(1, false).into(),
-                            i32_t.const_int(disc as u64, false).into(),
-                            val.into(),
-                        ],
-                        "opt_some",
-                    )
-                    .map_err(|e| CompileError::Semantic(format!("option some: {e}")))?
-                    .try_as_basic_value()
-                    .basic()
-                    .unwrap_or_else(|| i64_t.const_int(0, false).into());
                 vreg_map.insert(*dest, result);
             }
             MirInst::OptionNone { dest } => {

@@ -14,7 +14,7 @@ erased `relay(x)`, `match x: Some(v)`, and `??`.
 interpreter. Set `SIMPLE_BIN` (or `SIMPLE_BINARY`) to target a binary.
 """
 use std.spec
-use std.io_runtime.{process_run, file_write, dir_create_all, env_get, env_set}
+use std.io_runtime.{process_run, file_write, dir_create_all, env_get, env_set_process, env_remove_process, file_exists}
 
 val FIXTURE = """fn erased_text(x) -> text:
     "{x}"
@@ -80,30 +80,51 @@ fn main():
 """
 
 fn simple_binary() -> text:
-    var configured = env_get("SIMPLE_BIN")
-    if configured == "":
-        configured = env_get("SIMPLE_BINARY")
-    if configured == "":
-        return "bin/simple"
-    configured
+    for key in ["SIMPLE_BIN", "SIMPLE_BINARY"]:
+        val v = env_get(key)
+        if v != "" and file_exists(v):
+            return v
+    for candidate in ["bin/local/simple.exe", "bin/local/simple", "bin/simple.exe", "bin/simple"]:
+        if file_exists(candidate):
+            return candidate
+    "bin/simple"
+
+fn _temp_dir() -> text:
+    for key in ["TEMP", "TMPDIR", "TMP"]:
+        val v = env_get(key)
+        if v != "":
+            return v
+    "/tmp"
 
 fn fixture_file() -> text:
-    val tmp = env_get("TMPDIR")
-    val root = if tmp != "": tmp else: "/tmp"
-    val dir = root + "/simple-spec-parse-erased-parity"
+    val dir = _temp_dir() + "/simple-spec-parse-erased-parity"
     dir_create_all(dir)
     val path = dir + "/parse_erased_parity.spl"
     assert_true(file_write(path, FIXTURE))
     path
 
+fn _restore_env(key: text, prev: text):
+    if prev != "":
+        env_set_process(key, prev)
+    else:
+        env_remove_process(key)
+
 fn run_mode(mode: text) -> (text, i64):
     val path = fixture_file()
-    env_set("SIMPLE_EXECUTION_MODE", mode)
+    val prev_mode = env_get("SIMPLE_EXECUTION_MODE")
+    val prev_strict = env_get("SIMPLE_JIT_STRICT")
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING")
+    val prev_to = env_get("SIMPLE_TIMEOUT_SECONDS")
+    env_set_process("SIMPLE_EXECUTION_MODE", mode)
     if mode == "jit":
-        env_set("SIMPLE_JIT_STRICT", "1")
-    env_set("SIMPLE_RUST_SEED_WARNING", "0")
-    env_set("SIMPLE_TIMEOUT_SECONDS", "0")
+        env_set_process("SIMPLE_JIT_STRICT", "1")
+    env_set_process("SIMPLE_RUST_SEED_WARNING", "0")
+    env_set_process("SIMPLE_TIMEOUT_SECONDS", "0")
     val ran = process_run(simple_binary(), ["run", path])
+    _restore_env("SIMPLE_EXECUTION_MODE", prev_mode)
+    _restore_env("SIMPLE_JIT_STRICT", prev_strict)
+    _restore_env("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    _restore_env("SIMPLE_TIMEOUT_SECONDS", prev_to)
     (ran[0].trim(), ran[2])
 
 describe "parse_* family erased boundary and pattern parity":
