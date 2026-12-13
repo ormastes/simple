@@ -427,12 +427,14 @@ filenames, extension dots and payload matches. Four new Unicode cases failed
 before the fix. The existing Markdown caller test now follows the delegation
 to the line renderer.
 
-The MCP edit decoder previously stopped at the first escaped quote in the
+The nogc_async_mut diag_edit_tools decoder previously stopped at the first escaped quote in the
 outer string or truncated the inner values. It now decodes the string once
 and parses the complete array with the bounded strict JSON parser. Invalid
 batches and batches over 100 edits are rejected before diagnostics or writes.
 The tests cover order-independent fields, consecutive edits, escaped quotes,
-empty replacements, wrong types and malformed tails.
+empty replacements, wrong types and malformed tails. The outer request uses
+typed fields from params.arguments or the adapter argument object so an ID
+or metadata field cannot select the file. Lazy handlers are separate.
 
 Five baseline rows were removed. Compiler-library interpreter runs covered
 the repaired paths. TODO 1267 retains remaining scanner review and native
