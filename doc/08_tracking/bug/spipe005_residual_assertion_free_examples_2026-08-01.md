@@ -342,3 +342,14 @@ can follow the same `Node.create` + `TreeSitterParser` tree approach.
 - **Updated repo-wide SPIPE005 static scan (`test/` + `src/`):**
   - `131 files / 390 firings` (`empty: 6`) → **`130 files / 384 firings`** (`empty: 0`, `single_stmt: 16`, `pass_placeholder: 26`, `pending: 35`, `mixed_pass: 99`, `setup_only: 208`).
   - Status remains `open` for repo-wide pass-skeleton / setup-only burn-down.
+
+## 2026-12-13 Macro hygiene examples
+
+Replaced the 13 hygiene placeholders in
+`test/01_unit/compiler/macros/macro_check_spec.spl` with 26 checks against
+the compiler's hygiene module. SyntaxMark has no formatter, so its second
+example now checks expansion provenance. The other examples cover identifier
+marks, resolution, scope lifetime and shadowing. The direct compiler library
+probe passed all 13 bodies. The vacuity scan reported 41 zero-assertion
+examples before the change and 28 after. The remaining macro examples and
+the broader corpus are still open. The self-hosted SSpec runner was unavailable.
