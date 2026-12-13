@@ -12,19 +12,17 @@ use std.common.structural.component.descriptor.{
     component_descriptor_parse_sdn,
     component_descriptor_v1
 }
-use std.common.structural.component.resolver.{
-    ComponentResolution,
-    component_resolver_catalog_parse_sdn,
-    component_resolver_catalog_validate
-}
 use app.io.mod.{file_exists, file_read_bytes, file_read_text}
 use app.startup.component_resolver.{
+    ComponentResolution,
+    component_resolver_catalog_parse_sdn,
+    component_resolver_catalog_validate,
     StartupComponentGraphRequest,
     StartupResolvedComponent,
     startup_component_graph_request,
     resolve_startup_component_graph
 }
-use os.smf.component_admission.{smf_component_admit}
+use os.smf.component_admission.{SmfComponentAdmission}
 use os.smf.dynsmf_manifest_contract.{DynSmfManifestEntry}
 use os.smf.aspect_pack_directory.{AspectPackLookupRequest}
 use os.smf.dynsmf_session.{
@@ -237,6 +235,17 @@ fn _component_dynsmf_resolution(item: StartupResolvedComponent) -> ComponentReso
         locator: item.locator
     )
 
+fn _component_dynsmf_admit(resolution: ComponentResolution) -> SmfComponentAdmission:
+    if resolution.mode != "dynamic":
+        return SmfComponentAdmission(accepted: false, reason: "not_dynamic", component_id: resolution.component_id, implementation_id: resolution.implementation_id, artifact_path: "", impl_digest: resolution.impl_digest)
+    if resolution.source_kind != "smf_artifact":
+        return SmfComponentAdmission(accepted: false, reason: "unsupported_source_kind:" + resolution.source_kind, component_id: resolution.component_id, implementation_id: resolution.implementation_id, artifact_path: "", impl_digest: resolution.impl_digest)
+    if resolution.locator == "":
+        return SmfComponentAdmission(accepted: false, reason: "missing_artifact_path", component_id: resolution.component_id, implementation_id: resolution.implementation_id, artifact_path: "", impl_digest: resolution.impl_digest)
+    if resolution.impl_digest == "":
+        return SmfComponentAdmission(accepted: false, reason: "missing_impl_digest", component_id: resolution.component_id, implementation_id: resolution.implementation_id, artifact_path: "", impl_digest: resolution.impl_digest)
+    SmfComponentAdmission(accepted: true, reason: "smf_artifact_admitted", component_id: resolution.component_id, implementation_id: resolution.implementation_id, artifact_path: resolution.locator, impl_digest: resolution.impl_digest)
+
 fn _component_dynsmf_graph_request(config: ComponentDynSmfConfig, descriptors: [ComponentDescriptorV1]) -> StartupComponentGraphRequest:
     var req = startup_component_graph_request(config.target, config.profile)
     var binding_idx = 0
@@ -400,7 +409,7 @@ fn _component_dynsmf_startup_from_trust_values(
         elif item.mode == "static":
             diagnostics.push(_component_dynsmf_diag(false, "static_component_ready", item.component_id, item.implementation_id))
         else:
-            val admitted = smf_component_admit(_component_dynsmf_resolution(item))
+            val admitted = _component_dynsmf_admit(_component_dynsmf_resolution(item))
             if not admitted.accepted:
                 return _component_dynsmf_failure(session, diagnostics, "artifact_admission_denied", item.component_id, admitted.reason)
             val manifest_idx = if manifest_indices.has(item.component_id): manifest_indices[item.component_id] else: -1

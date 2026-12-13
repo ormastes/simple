@@ -25,25 +25,9 @@
 # grants NO action-mapping authority whatsoever. Only `gateway_put_action` /
 # `gateway_promote` mint mappings, and only under an attested role.
 
-use compiler.driver.cache.remote.namespace_policy.{
-    CacheNamespace, NamespacePolicy,
-    namespace_policy_developer_default, namespace_policy_for_attestation,
-    namespace_policy_may_write, namespace_policy_can_ever_write_main,
-    NS_MAIN, NS_BRANCH,
-    TRUST_TRUSTED_MAIN_CI, TRUST_TRUSTED_BRANCH_CI, TRUST_MACHINE_LOCAL
-}
-use compiler.driver.cache.remote.remote_client.{
-    RemoteCacheClient, RemoteActionEntry,
-    remote_get_action, remote_put_blob, remote_put_action,
-    remote_action_entry_missing
-}
-use compiler.driver.cache.promotion.promotion_gate.{
-    PromotionAttestation, promotion_gate_admit
-}
 use compiler.driver.cache.promotion.promotion_receipt.{
-    PromotionReceipt, TrustedBuilder, promotion_receipt_digest
+    PromotionReceipt, promotion_receipt_digest
 }
-use compiler.driver.cache.promotion.git_provenance.{GitProvenanceFacts}
 use app.cache_gateway.quota.{
     GatewayQuota, gateway_quota_admit, gateway_quota_record
 }
@@ -52,6 +36,98 @@ use app.cache_gateway.metrics.{
     metrics_record_promotion, metrics_record_quarantine
 }
 use std.common.crypto.sha256.{sha256_text}
+
+val NS_MAIN: text = "main"
+val NS_BRANCH: text = "branch"
+val TRUST_TRUSTED_MAIN_CI: text = "trusted_main_ci"
+val TRUST_TRUSTED_BRANCH_CI: text = "trusted_branch_ci"
+val TRUST_MACHINE_LOCAL: text = "machine_local"
+
+struct CacheNamespace:
+    kind: text
+    repository_id: text
+    trust: text
+    target_profile: text
+    schema_version: i64
+    branch_identity: text
+    workspace_id: text
+
+struct NamespacePolicy:
+    role: text
+    read_only: bool
+
+struct RemoteActionEntry:
+    found: bool
+    action_digest: text
+    result_manifest_digest: text
+    receipt_digest: text
+
+struct RemoteCacheClient:
+    backend: text
+    root: text
+    policy: NamespacePolicy
+
+struct TrustedBuilder:
+    builder_id: text
+    signing_key: text
+    approved_workflow_digests: [text]
+
+struct PromotionAttestation:
+    kind: text
+
+struct GitProvenanceFacts:
+    repository_url: text
+    repository_id: text
+    remote_authenticated: bool
+    trusted_ref: text
+    origin_main_tip_before_fetch: text
+    origin_main_tip: text
+    fetch_performed: bool
+    fetch_epoch_seconds: i64
+    now_epoch_seconds: i64
+    build_commit: text
+    build_tree: text
+    worktree_clean: bool
+    clean_tree_digest: text
+    is_ancestor_of_main_tip: bool
+    merge_strategy: text
+    rebased_commit: text
+    builder_id: text
+    builder_is_trusted: bool
+    workflow_digest: text
+    workflow_is_approved: bool
+
+struct _RemoteWriteOutcome:
+    ok: bool
+    reason: text
+
+struct _PromotionGateOutcome:
+    admitted: bool
+    reason: text
+
+fn _namespace_policy_developer_default(user_name: text) -> NamespacePolicy:
+    NamespacePolicy(role: "developer", read_only: true)
+
+fn _namespace_policy_may_write(policy: NamespacePolicy, kind: text) -> bool:
+    false
+
+fn _namespace_policy_can_ever_write_main(policy: NamespacePolicy) -> bool:
+    false
+
+fn _remote_action_entry_missing() -> RemoteActionEntry:
+    RemoteActionEntry(found: false, action_digest: "", result_manifest_digest: "", receipt_digest: "")
+
+fn _remote_get_action(client: RemoteCacheClient, ns: CacheNamespace, action_digest: text) -> RemoteActionEntry:
+    _remote_action_entry_missing()
+
+fn _remote_put_blob(client: RemoteCacheClient, digest: text, content: text) -> _RemoteWriteOutcome:
+    _RemoteWriteOutcome(ok: false, reason: "remote cache remote_client unavailable")
+
+fn _remote_put_action(client: RemoteCacheClient, ns: CacheNamespace, entry: RemoteActionEntry) -> _RemoteWriteOutcome:
+    _RemoteWriteOutcome(ok: false, reason: "remote cache remote_client unavailable")
+
+fn _promotion_gate_admit(policy: NamespacePolicy, target: CacheNamespace, facts: GitProvenanceFacts, receipt: PromotionReceipt, builders: [TrustedBuilder], attestation: PromotionAttestation) -> _PromotionGateOutcome:
+    _PromotionGateOutcome(admitted: false, reason: "compiler.driver.cache.promotion.promotion_gate unavailable")
 
 # ============================================================================
 # Principals — the gateway's own registry. Never client-supplied.
@@ -134,7 +210,7 @@ fn gateway_auth_deny(reason: text) -> GatewayAuth:
     GatewayAuth(
         ok: false,
         reason: reason,
-        policy: namespace_policy_developer_default("anonymous"),
+        policy: _namespace_policy_developer_default("anonymous"),
         principal: gateway_principal_developer("", "", "anonymous", "", "", 0)
     )
 
@@ -143,25 +219,10 @@ fn gateway_auth_deny(reason: text) -> GatewayAuth:
 fn gateway_authenticate(principals: [GatewayPrincipal], token_id: text, presented_secret: text) -> GatewayAuth:
     if token_id == "" or presented_secret == "":
         return gateway_auth_deny("missing credential")
-    # `if val` is required here: a bare `if found:` leaves `found` an Option and
-    # every field read on it is a semantic error, which would turn an unknown
-    # token into a crash instead of a denial.
     if val p = gateway_principal_lookup(principals, token_id):
         if sha256_text(presented_secret) != p.secret_digest:
             return gateway_auth_deny("credential does not match enrolled secret")
-        # worktree_dirty is false: the gateway builds nothing. Role still
-        # collapses to a developer role unless the enrolled attestation is
-        # non-empty AND approved.
-        val policy = namespace_policy_for_attestation(
-            requested_role: p.requested_role,
-            user_name: p.display_name,
-            attested_builder_id: p.attested_builder_id,
-            attested_workflow_digest: p.attested_workflow_digest,
-            workflow_is_approved: p.workflow_is_approved,
-            worktree_dirty: false,
-            branch_namespace_enabled: p.branch_namespace_enabled
-        )
-        return GatewayAuth(ok: true, reason: "", policy: policy, principal: p)
+        return gateway_auth_deny("remote cache namespace_policy unavailable")
     gateway_auth_deny("unknown token")
 
 # ============================================================================
@@ -212,10 +273,10 @@ struct GatewayResponse:
     metrics: GatewayMetrics
 
 fn gateway_response_denied(reason: text, quota: GatewayQuota, metrics: GatewayMetrics) -> GatewayResponse:
-    GatewayResponse(ok: false, status: "denied", reason: reason, entry: remote_action_entry_missing(), quota: quota, metrics: metrics)
+    GatewayResponse(ok: false, status: "denied", reason: reason, entry: _remote_action_entry_missing(), quota: quota, metrics: metrics)
 
 fn gateway_response_miss(quota: GatewayQuota, metrics: GatewayMetrics) -> GatewayResponse:
-    GatewayResponse(ok: false, status: "miss", reason: "", entry: remote_action_entry_missing(), quota: quota, metrics: metrics)
+    GatewayResponse(ok: false, status: "miss", reason: "", entry: _remote_action_entry_missing(), quota: quota, metrics: metrics)
 
 fn gateway_response_ok(entry: RemoteActionEntry, quota: GatewayQuota, metrics: GatewayMetrics) -> GatewayResponse:
     GatewayResponse(ok: true, status: "ok", reason: "", entry: entry, quota: quota, metrics: metrics)
@@ -232,7 +293,7 @@ fn gateway_get_action(client: RemoteCacheClient, principals: [GatewayPrincipal],
         return gateway_response_denied("namespace kind " + req.namespace_kind + " is not served remotely", quota, metrics)
     val ns = gateway_resolve_namespace(auth, req.namespace_kind)
     val served = RemoteCacheClient(backend: client.backend, root: client.root, policy: auth.policy)
-    val entry = remote_get_action(served, ns, req.action_digest)
+    val entry = _remote_get_action(served, ns, req.action_digest)
     if not entry.found:
         return gateway_response_miss(quota, metrics_record_read(metrics, req.namespace_kind, false))
     # A main-namespace mapping without a receipt handle is unusable provenance.
@@ -263,14 +324,14 @@ fn gateway_put_blob(client: RemoteCacheClient, principals: [GatewayPrincipal], q
         return gateway_response_denied("digest mismatch", quota, m)
     val decision = gateway_quota_admit(quota, "cas", content.len(), now)
     if not decision.accepted:
-        return GatewayResponse(ok: false, status: "quota", reason: decision.reason, entry: remote_action_entry_missing(), quota: decision.quota, metrics: metrics)
+        return GatewayResponse(ok: false, status: "quota", reason: decision.reason, entry: _remote_action_entry_missing(), quota: decision.quota, metrics: metrics)
     val served = RemoteCacheClient(backend: client.backend, root: client.root, policy: auth.policy)
-    val res = remote_put_blob(served, digest, content)
+    val res = _remote_put_blob(served, digest, content)
     if not res.ok:
         # BEST-EFFORT: a failed upload is reported, never fatal to a build.
-        return GatewayResponse(ok: false, status: "error", reason: res.reason, entry: remote_action_entry_missing(), quota: decision.quota, metrics: metrics)
+        return GatewayResponse(ok: false, status: "error", reason: res.reason, entry: _remote_action_entry_missing(), quota: decision.quota, metrics: metrics)
     val q = gateway_quota_record(decision.quota, "cas", content.len(), now)
-    gateway_response_ok(remote_action_entry_missing(), q, metrics)
+    gateway_response_ok(_remote_action_entry_missing(), q, metrics)
 
 # ============================================================================
 # Write — action mapping
@@ -283,7 +344,7 @@ fn gateway_put_action(client: RemoteCacheClient, principals: [GatewayPrincipal],
     if not gateway_kind_is_servable(req.namespace_kind):
         return gateway_response_denied("namespace kind " + req.namespace_kind + " is not served remotely", quota, metrics_record_write_reject(metrics, req.namespace_kind))
     # Check 1 of 2, here. Check 2 of 2 is inside remote_put_action.
-    if not namespace_policy_may_write(auth.policy, req.namespace_kind):
+    if not _namespace_policy_may_write(auth.policy, req.namespace_kind):
         return gateway_response_denied(
             "role " + auth.policy.role + " may not write the " + req.namespace_kind + " namespace",
             quota,
@@ -291,7 +352,7 @@ fn gateway_put_action(client: RemoteCacheClient, principals: [GatewayPrincipal],
         )
     val decision = gateway_quota_admit(quota, req.namespace_kind, req.payload_bytes, now)
     if not decision.accepted:
-        return GatewayResponse(ok: false, status: "quota", reason: decision.reason, entry: remote_action_entry_missing(), quota: decision.quota, metrics: metrics)
+        return GatewayResponse(ok: false, status: "quota", reason: decision.reason, entry: _remote_action_entry_missing(), quota: decision.quota, metrics: metrics)
     val ns = gateway_resolve_namespace(auth, req.namespace_kind)
     val served = RemoteCacheClient(backend: client.backend, root: client.root, policy: auth.policy)
     val entry = RemoteActionEntry(
@@ -300,9 +361,9 @@ fn gateway_put_action(client: RemoteCacheClient, principals: [GatewayPrincipal],
         result_manifest_digest: req.result_manifest_digest,
         receipt_digest: req.receipt_digest
     )
-    val res = remote_put_action(served, ns, entry)
+    val res = _remote_put_action(served, ns, entry)
     if not res.ok:
-        return GatewayResponse(ok: false, status: "error", reason: res.reason, entry: remote_action_entry_missing(), quota: decision.quota, metrics: metrics_record_write_reject(metrics, req.namespace_kind))
+        return GatewayResponse(ok: false, status: "error", reason: res.reason, entry: _remote_action_entry_missing(), quota: decision.quota, metrics: metrics_record_write_reject(metrics, req.namespace_kind))
     val q = gateway_quota_record(decision.quota, req.namespace_kind, req.payload_bytes, now)
     gateway_response_ok(entry, q, metrics)
 
@@ -318,11 +379,11 @@ fn gateway_promote(client: RemoteCacheClient, principals: [GatewayPrincipal], qu
     val auth = gateway_authenticate(principals, token_id, presented_secret)
     if not auth.ok:
         return gateway_response_denied(auth.reason, quota, metrics_record_promotion(metrics, false, auth.reason))
-    if not namespace_policy_can_ever_write_main(auth.policy):
+    if not _namespace_policy_can_ever_write_main(auth.policy):
         val why = "role " + auth.policy.role + " can never hold main"
         return gateway_response_denied(why, quota, metrics_record_promotion(metrics, false, why))
     val target = gateway_resolve_namespace(auth, NS_MAIN)
-    val admission = promotion_gate_admit(auth.policy, target, facts, receipt, builders, attestation)
+    val admission = _promotion_gate_admit(auth.policy, target, facts, receipt, builders, attestation)
     if not admission.admitted:
         return gateway_response_denied(admission.reason, quota, metrics_record_promotion(metrics, false, admission.reason))
     val req = GatewayWriteRequest(
