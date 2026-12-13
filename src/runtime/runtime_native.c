@@ -16257,6 +16257,11 @@ int64_t rt_array_index_of(SplArray* array, int64_t value) {
     return packed ? rt_array_search_index(packed, value, 0) : -1;
 }
 
+int64_t rt_array_last_index_of(SplArray* array, int64_t value) {
+    RtCoreArray* packed = rt_core_array_ptr(array);
+    return packed ? rt_array_search_index(packed, value, 1) : -1;
+}
+
 /* Receiver-polymorphic index_of: array first, then text. Dispatch is by trial
  * rather than a kind test because both callees are total and answer -1 on a
  * receiver mismatch, exactly as the Rust rt_index_of does. Both return a RAW

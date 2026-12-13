@@ -693,6 +693,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_index_of", &[I64, I64], &[I64]),
     // Two-arg text index_of(needle, start): byte-offset search from start.
     RuntimeFuncSpec::new("rt_text_find", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_last_index_of", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_index_of", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_rfind", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_utf8_count_codepoints", &[I64], &[I64]),

@@ -482,6 +482,7 @@ pub(crate) fn is_bare_builtin_collection_method(method: &str, arg_count: usize) 
             // receiver emits a qualified `Type.index_of` which the caller's
             // `!lookup_name.contains('.')` gate excludes.
             | ("index_of", 1)
+            | ("last_index_of", 1)
             // Text case conversion. Same THEFT class
             // (doc/08_tracking/bug/seed_bare_method_suffix_binds_text_lower_to_user_method_2026-09-28.md):
             // a bare `v.lower()` on an untyped text receiver was bound by the
@@ -3294,7 +3295,7 @@ fn builtin_method_result_type(method: &str, receiver_ty: Option<TypeId>) -> Opti
     let method = method.rsplit('.').next().unwrap_or(method);
     match method {
         // Length/position queries are raw i64 on every receiver.
-        "len" | "length" | "char_code_at" | "index_of" | "find_index" => Some(TypeId::I64),
+        "len" | "length" | "char_code_at" | "index_of" | "last_index_of" | "find_index" => Some(TypeId::I64),
         // Predicates are bool on every receiver.
         "is_empty" | "contains" | "starts_with" | "ends_with" => Some(TypeId::BOOL),
         // Numeric predicates (`compile_scalar_parity_method`) yield an i8 flag.

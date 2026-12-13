@@ -1917,6 +1917,24 @@ fn test_text_find_respects_start_and_empty_needle() {
 }
 
 #[test]
+fn test_reverse_lookup_abi_dispatches_arrays_and_text() {
+    use super::{rt_array_new_with_cap_f64, rt_typed_f64_push};
+
+    let ints = rt_array_new(3);
+    let floats = rt_array_new_with_cap_f64(3);
+    for n in [1, 2, 1] {
+        assert!(rt_array_push(ints, RuntimeValue::from_int(n)));
+        assert!(rt_typed_f64_push(floats, n as f64 + 0.25));
+    }
+    assert_eq!(rt_string_rfind(ints, RuntimeValue::from_int(1)), 2);
+    assert_eq!(rt_string_rfind(ints, RuntimeValue::from_int(3)), -1);
+    assert_eq!(rt_string_rfind(floats, RuntimeValue::from_float(1.25)), 2);
+    assert_eq!(rt_string_rfind(floats, RuntimeValue::from_float(1.0)), -1);
+    let text = rt_string_new("雪雪".as_ptr(), 6);
+    assert_eq!(rt_string_rfind(text, rt_string_new("雪".as_ptr(), 3)), 3);
+}
+
+#[test]
 fn test_string_find_and_rfind_match_byte_indices() {
     let haystack = rt_string_new("A€😀A€".as_ptr(), "A€😀A€".len() as u64);
     let needle = rt_string_new("A€".as_ptr(), "A€".len() as u64);
