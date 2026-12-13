@@ -130,3 +130,46 @@ Re-verified on Linux aarch64 (`work/p3-app-remainder-20261129`):
 - `src/app/desugar/mod.spl` (`desugar_forwarding`) still has zero callers in `src/compiler/**` (only `src/app/cli/_CliMain/main_and_help.spl` `simple desugar`).
 - Zero production `.spl` files outside `src/app/desugar`, `forward_hop_scan.spl`, `hir_forward_decl.spl`, `hir_forward_lowering.spl`, and specs use `alias fn`/`alias me` or `fn name = target`.
 - `HirForwardDecl` is actively tested by `test/01_unit/compiler/hir/hir_forward_decl_spec.spl` (4/4 PASS) and `test/01_unit/compiler/hir/hir_forward_lowering_spec.spl` (14/14 PASS) under `SIMPLE_LIB=src bin/simple test ... --mode=interpreter`, so deleting `HirForwardDecl` would break the C2 staged lowering slice. Meanwhile T15 ("wire `HirForwardDecl` into the HIR-lowering site for `fn name = target`") remains `blocked` because no live HIR-lowering pass/syntax exists for that form. Shard status aligned to `blocked`.
+
+## Owner-decision resolution 2026-12-13 (rel100 lane, Windows x86_64)
+
+Question (2026-11-04): delete the dead `HirForwardDecl` pass, or wire it into
+HIR lowering? Resolved from the existing architecture/design docs — they do
+**not** conflict:
+
+- `doc/05_design/language/forwarding/layer_forwarding_and_layer_eq_types.md`
+  §4 ("the parser keeps the existing `alias` ergonomics but must emit metadata,
+  not a source body") and §6 item 4 ("retire the text-level generator ...
+  phase-by-phase; keep it as fallback until collapse works").
+- `doc/03_plan/compiler/forwarding/zero_cost_layers_c0_c5_staged_implementation_plan_2026-08-07.md`
+  M4 (= C2): `HirForwardDecl` emission is the staged replacement for
+  `src/app/desugar/forwarding.spl`; both paths stay live until each phase's
+  collapse is proven.
+
+No doc marks `HirForwardDecl` superseded, so **deletion is not supported**.
+`hir_forward_decl.spl` + `hir_forward_lowering.spl` are the landed, spec-covered
+first C2 slices (`hir_forward_decl_spec`, `hir_forward_lowering_spec`).
+
+**Why wiring is blocked (prerequisites not met on release/1.0.0):**
+
+1. The parser has no grammar for `alias fn/me NAME = FIELD.METHOD` or bare
+   `fn name = target` (`git grep -e "alias fn" -e "alias me" -e KW_ALIAS -- src/compiler/10.frontend`
+   = 0 hits). Without it no HIR lowering arm can receive these forms.
+2. No MIR forwarding-collapse pass exists (M4–M6), so emitting the metadata
+   would have no consumer and could not reduce hop count (T15 acceptance).
+3. That is multi-week new-language-feature work, out of scope for a 1.0.0
+   release-branch bug fix. A text-scan hook in the driver would be a lane hack
+   with no consumer and is rejected.
+
+**Correction to the title:** `src/app/desugar` is reachable — through the
+opt-in `simple desugar <file>` CLI subcommand
+(`src/app/cli/_CliMain/main_and_help.spl:715-716`) — just not from
+`build`/`test`/`run`.
+
+**Resume condition:** C2/M4 parser grammar for `alias fn/me` (or a native
+`fn name = target` form) lands; then add the HIR arm calling
+`lower_forward_decls`-equivalent logic plus a production-path spec, and retire
+`forwarding.spl` phase 2 per design §6.4.
+
+**Recommendation:** keep the code; status stays `blocked`; schedule under the
+post-1.0 zero-cost-layers C2 milestone.
