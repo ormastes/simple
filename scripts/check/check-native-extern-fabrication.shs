@@ -384,29 +384,62 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+echo "$entry" >>"$PROBE_CALLS"
 case "$entry" in
     */control.spl)
-        printf '#!/bin/sh\necho ctrl-ok\nexit 7\n' > "$output"
+        case "$PROBE_MODE" in
+            killed) exit 137 ;;
+            split)
+                # Neither run meets the contract. Combining stdout from
+                # the first and status from the second would falsely pass.
+                cat >"$output" <<'BIN'
+#!/bin/sh
+if [ ! -e "$PROBE_CALLS.first" ]; then
+    touch "$PROBE_CALLS.first"
+    echo ctrl-ok
+    exit 0
+fi
+exit 7
+BIN
+                ;;
+            *) printf '#!/bin/sh\necho ctrl-ok\nexit 7\n' >"$output" ;;
+        esac
         chmod +x "$output" ;;
     *)
         if [ "$PROBE_MODE" = fabricated ]; then
             cp "$PROBE_BIN" "$output"
         else
             echo "undefined symbol: lane_definitely_absent_probe" >&2
+            case "$PROBE_MODE" in
+                terminated) exit 143 ;;
+                timeout) echo "worker timed out after 7200s" >&2 ;;
+            esac
             exit 1
         fi ;;
 esac
 EOF
     chmod +x "$st_dir/compiler"
-    for mode in fabricated refused; do
+    for mode in fabricated refused killed split terminated timeout; do
         rc=0
-        PROBE_MODE=$mode PROBE_BIN="$st_dir/mangled_weak.bin" SIMPLE_BINARY="$st_dir/compiler" \
+        calls="$st_dir/$mode.calls"
+        PROBE_CALLS="$calls" PROBE_MODE=$mode PROBE_BIN="$st_dir/mangled_weak.bin" SIMPLE_BINARY="$st_dir/compiler" \
             WORK_DIR="$st_dir/$mode" sh "$ROOT_DIR/scripts/check/check-native-extern-fabrication.shs" >"$st_dir/result" 2>&1 || rc=$?
         st_checked=$((st_checked + 1))
-        if [ "$mode" = fabricated ]; then
-            [ "$rc" -eq 1 ] && [ "$(grep -c 'native-build linked the absent extern' "$st_dir/result")" -eq 2 ] || st_fail=1
-        else
-            [ "$rc" -eq 0 ] && grep -q '^PASS —' "$st_dir/result" || st_fail=1
+        want_rc=1
+        case "$mode" in
+            fabricated) want_calls=3; diagnostic='native-build linked the absent extern' ;;
+            refused) want_calls=3; want_rc=0; diagnostic='PASS — native control ran' ;;
+            killed) want_calls=1; diagnostic='build exit=137' ;;
+            split) want_calls=1; diagnostic='actual:   stdout=ctrl-ok exit=0' ;;
+            terminated) want_calls=2; diagnostic='build exit=143' ;;
+            timeout) want_calls=2; diagnostic='native-build WORKER TIMEOUT' ;;
+        esac
+        if [ "$rc" -ne "$want_rc" ] || [ ! -f "$calls" ] || [ "$(wc -l <"$calls")" -ne "$want_calls" ] ||
+                ! grep -Fq "$diagnostic" "$st_dir/result" ||
+                { [ "$mode" = fabricated ] && [ "$(grep -c 'native-build linked the absent extern' "$st_dir/result")" -ne 2 ]; }; then
+            echo "SELFTEST FAIL — $mode: expected exit $want_rc and $want_calls compiler calls"
+            cat "$st_dir/result"
+            st_fail=1
         fi
     done
 
@@ -448,17 +481,17 @@ env -u SIMPLE_BOOTSTRAP "$SIMPLE_BINARY" native-build \
 if [ "$ctrl_build_rc" -ne 0 ]; then
     echo "FAIL — control fixture (no extern) no longer builds under native-build"
     report_build_failure "$ctrl_log" "$ctrl_build_rc" "control"
-    fail=1
-else
-    ctrl_out="$(timeout 20 "$ctrl_bin" 2>>"$ctrl_log" || true)"
-    ctrl_rc=0
-    timeout 20 "$ctrl_bin" >/dev/null 2>>"$ctrl_log" || ctrl_rc=$?
-    if [ "$ctrl_out" != "ctrl-ok" ] || [ "$ctrl_rc" -ne 7 ]; then
-        echo "FAIL — control fixture output/exit regressed (native-build itself broken)"
-        echo "  expected: stdout=ctrl-ok exit=7"
-        echo "  actual:   stdout=$ctrl_out exit=$ctrl_rc"
-        fail=1
-    fi
+    # A broken control invalidates both probes. Do not launch two more
+    # expensive workers after a timeout or out-of-memory termination.
+    exit 1
+fi
+ctrl_rc=0
+ctrl_out="$(timeout 20 "$ctrl_bin" 2>>"$ctrl_log")" || ctrl_rc=$?
+if [ "$ctrl_out" != "ctrl-ok" ] || [ "$ctrl_rc" -ne 7 ]; then
+    echo "FAIL — control fixture output/exit regressed (native-build itself broken)"
+    echo "  expected: stdout=ctrl-ok exit=7"
+    echo "  actual:   stdout=$ctrl_out exit=$ctrl_rc"
+    exit 1
 fi
 
 check_absent_case() {
@@ -472,7 +505,14 @@ check_absent_case() {
         --cache-dir "$WORK_DIR/cache-$label" --output "$bin_path" >"$log_path" 2>&1 || build_rc=$?
 
     if [ "$build_rc" -ne 0 ]; then
-        if [ "$build_rc" -lt 124 ] && extern_refused "$log_path" "$ABSENT_SYMBOL"; then
+        # A linker message printed before a worker died cannot establish
+        # deliberate refusal. Some launchers wrap the timeout in exit 1.
+        if [ "$build_rc" -ge 124 ] || grep -Fq "worker timed out after" "$log_path"; then
+            echo "FAIL — [$label] native-build did not complete normally"
+            report_build_failure "$log_path" "$build_rc" "[$label] absent-case"
+            exit 1
+        fi
+        if extern_refused "$log_path" "$ABSENT_SYMBOL"; then
             echo "[$label] unresolved external diagnosed: $ABSENT_SYMBOL"
             return 0
         fi

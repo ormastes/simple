@@ -1,6 +1,6 @@
 # Pre-push hook is unpassable: check-native-extern-fabrication depends on native-build, which is SIGKILLed at >24 GB
 
-Status: OPEN (P1) — blocks every push to `main`, including releases.
+Status: OPEN (P1) for historical worker memory evidence. See the 2026-12-13 update for current push behavior.
 
 ## Symptom
 
@@ -240,3 +240,23 @@ admitted product runner is deployed on this host. Keep the P1 row open and
 route the remaining acceptance to the native-build and guard-wiring owners.
 Do not treat successful unrelated pushes as a native-build fix or as
 sufficient evidence for obsolete retirement. No native reproducer was run.
+
+## 2026-12-13 Guard control flow and current push path
+
+The installed worktree launcher delegates to scripts/hooks/pre-push. Its
+tracked dispatcher and mandatory push registry do not invoke the full
+native probe. The release branch accepts work-branch PRs through the
+normal pre-push path. Commit fdac39ed89f records a separate admitted
+Stage 2 run with HIR and MIR sharding disabled. The full guard passed
+in 62.98 seconds with peak RSS of 694796 KiB. The historical interpreted
+worker's memory use remains unverified.
+
+A simulated exit 137 in the control build previously led to three compiler
+invocations. A second fixture passed by printing ctrl-ok with exit 0 on
+one run and returning 7 without that output on another. The guard now
+captures both observations from one execution and stops on a failed
+control. A killed or timed-out absent-symbol build stops the sequence even
+if it first printed the expected diagnostic. Required CI runs only the
+small guard self-tests. All 30 fixture assertions passed, including
+compiler call counts and wrapped timeouts. No full native build was run
+for this change.
