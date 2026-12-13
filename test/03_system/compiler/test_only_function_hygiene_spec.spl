@@ -1,0 +1,62 @@
+"""# Test-Only Function Hygiene Acceptance Specification
+
+Production compiler modules must not ship functions whose only callers are
+tests. Batch 1 of the census deletes dead wrappers that no production path
+calls and moves a test-only fixture module (the bounded generic substitution
+universe) from `src/compiler` into `test/helpers`, while the production
+generic substitution model keeps working against it.
+"""
+# @cover src/compiler/30.types/generic_subst/generic_subst_model.spl 80%
+# @req test_only_functions_family_census_2026-08-04
+# @manual_section Compiler / Production surface hygiene
+# @manual: show
+# @tag:system,compiler,hygiene
+
+use std.spec.*
+use compiler.types.generic_subst.generic_subst_model.{mt_is_closed}
+use test.helpers.generic_subst_universe.{mu_closed_range, mu_types}
+
+extern fn rt_file_read_text(path: text) -> text?
+extern fn rt_file_exists(path: text) -> bool
+
+fn production_source(path: text) -> text:
+    rt_file_read_text(path) ?? ""
+
+describe "Test-only function hygiene in compiler production modules":
+    it "keeps the test-only substitution universe out of the production tree":
+        step("Look for the universe module in the compiler source tree")
+        expect(rt_file_exists("src/compiler/30.types/generic_subst/generic_subst_universe.spl")).to_equal(false)
+        step("Find it as a test helper instead")
+        expect(rt_file_exists("test/helpers/generic_subst_universe.spl")).to_equal(true)
+        step("Confirm the compiler source inventory no longer lists it")
+        val inventory = production_source("src/compiler/source_inventory.lock")
+        expect(inventory).to_contain("30.types/generic_subst/generic_subst_model.spl")
+        expect(inventory.contains("generic_subst_universe")).to_equal(false)
+
+    it "drives the production substitution model from the moved test helper":
+        step("Build the closed range from the helper")
+        val closed = mu_closed_range()
+        expect(closed.len()).to_equal(8)  # oracle: 8 closed types in the universe header
+        step("Ask the production model whether each member is closed")
+        var closed_count = 0
+        for t in closed:
+            if mt_is_closed(t):
+                closed_count = closed_count + 1
+        expect(closed_count).to_equal(8)  # oracle: every closed-range member has no type variable
+        step("Confirm the full universe still contains open types")
+        var open_count = 0
+        for t in mu_types():
+            if not mt_is_closed(t):
+                open_count = open_count + 1
+        expect(open_count).to_equal(218)  # oracle: 365 universe types - 147 closed types
+
+    it "removes dead HIR wrappers without touching their production siblings":
+        step("Read the HIR expression support module")
+        val expr = production_source("src/compiler/20.hir/hir_lowering/_Expressions/expression_support.spl")
+        expect(expr.contains("me field_type_for_owner(")).to_equal(false)
+        expect(expr.contains("fn _hir_named_type_symbol(")).to_equal(false)
+        expect(expr).to_contain("me field_type_for_owner_raw(")
+        step("Read the HIR lowering helpers module")
+        val helpers = production_source("src/compiler/20.hir/hir_lowering/_Items/lowering_helpers.spl")
+        expect(helpers.contains("fn bootstrap_hir_symbol_known_name(")).to_equal(false)
+        expect(helpers).to_contain("fn bootstrap_hir_symbol_for_name(")
