@@ -15654,14 +15654,37 @@ void spl_closure_pin_stats(int64_t* retains, int64_t* releases, int64_t* live) {
 typedef int64_t (*RtArrayElemFn)(int64_t, int64_t);
 typedef int64_t (*RtArrayFoldFn)(int64_t, int64_t, int64_t);
 
+/* Callback parameter facts encode arity + 1 in bits 11..14. */
+static int spl_core_callback_consumes(int64_t closure, int arity, int parameter) {
+    int64_t facts = rt_closure_boundary_facts(closure);
+    return ((facts >> 11) & 15) == arity + 1 && (facts & (1 << parameter));
+}
+
+/* A packed read creates a float box. Only a consumed parameter gives
+ * this loop ownership; capture the token before entering the callback. */
+static int64_t spl_core_callback_item_at(SplArray* array, int64_t i, int consumes, int64_t* token) {
+    RtCoreArray* a = rt_core_array_ptr(array);
+    *token = 0;
+    if (!a || i < 0 || i >= a->len) return rt_core_nil();
+    int64_t item = spl_core_slot_value(a, i);
+    if (consumes && (a->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)) {
+        *token = rt_float_unscoped_token(item);
+    }
+    return item;
+}
+
 int64_t rt_array_map(SplArray* array, int64_t closure_value) {
     SplArray* result = rt_array_new(rt_array_len(array));
     if (!result) return rt_core_nil();
     int64_t func_ptr = rt_closure_func_ptr(closure_value);
     if (!func_ptr) return (int64_t)(uintptr_t)result;
     RtArrayElemFn func = (RtArrayElemFn)(uintptr_t)func_ptr;
+    int consumes = spl_core_callback_consumes(closure_value, 1, 0);
     for (int64_t i = 0; i < rt_array_len(array); i++) {
-        rt_array_push(result, func(closure_value, spl_core_array_value_at(array, i)));
+        int64_t token;
+        int64_t item = spl_core_callback_item_at(array, i, consumes, &token);
+        rt_array_push(result, func(closure_value, item));
+        if (token) rt_float_release_fresh(token);
     }
     return (int64_t)(uintptr_t)result;
 }
@@ -15690,14 +15713,10 @@ int64_t rt_array_reduce(SplArray* array, int64_t init, int64_t closure_value) {
     if (!func_ptr) return init;
     RtArrayFoldFn func = (RtArrayFoldFn)(uintptr_t)func_ptr;
     int64_t acc = init;
-    const int64_t facts = rt_closure_boundary_facts(closure_value);
-    /* Bits 11..14 encode arity + 1. Parameter 1 is the element. */
-    const int consumes_item = ((facts >> 11) & 15) == 3 && (facts & 2);
+    int consumes_item = spl_core_callback_consumes(closure_value, 2, 1);
     for (int64_t i = 0; i < rt_array_len(array); i++) {
-        RtCoreArray* a = rt_core_array_ptr(array);
-        int packed_item = consumes_item && a && (a->flags & RT_CORE_ARRAY_FLAG_F64_PACKED);
-        int64_t item = spl_core_array_value_at(array, i);
-        int64_t item_token = packed_item ? rt_float_unscoped_token(item) : 0;
+        int64_t item_token;
+        int64_t item = spl_core_callback_item_at(array, i, consumes_item, &item_token);
         acc = func(closure_value, acc, item);
         if (item_token) rt_float_release_fresh(item_token);
     }

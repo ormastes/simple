@@ -649,6 +649,36 @@ static int64_t count_fold_item(int64_t closure, int64_t acc, int64_t item) {
     return rt_value_int(rt_value_unbox_int(acc) + rt_value_is_float(item));
 }
 
+static int64_t map_same_item(int64_t closure, int64_t item) {
+    (void)closure;
+    return item;
+}
+
+static void check_map_input_ownership(void) {
+    SplArray* packed = rt_array_new_with_cap_f64(64);
+    for (int i = 0; i < 64; i++) rt_typed_f64_push(packed, (double)i);
+    int64_t predicate = closure_of(elem_is_big);
+    rt_closure_set_boundary_facts(predicate, (2 << 11) | 1);
+    int64_t before = rt_heap_registry_count();
+    SplArray* flags = (SplArray*)(uintptr_t)rt_array_map(packed, predicate);
+    int64_t growth = rt_heap_registry_count() - before;
+    CHECK(growth == 1, "map retained %lld heap objects; expected only the result array", (long long)growth);
+    CHECK(rt_array_len(flags) == 64, "mapped predicate returned one value per item");
+    CHECK(!rt_core_value_truthy(spl_core_array_value_at(flags, 0)) &&
+          rt_core_value_truthy(spl_core_array_value_at(flags, 63)), "mapped predicate values");
+
+    int64_t identity = closure_of(map_same_item);
+    SplArray* values = (SplArray*)(uintptr_t)rt_array_map(packed, identity);
+    CHECK(rt_core_as_float(spl_core_array_value_at(values, 63)) == 63.0, "unmarked map can return its item");
+
+    SplArray* tagged = rt_array_new(1);
+    int64_t existing = rt_value_float(3.5);
+    rt_array_push(tagged, existing);
+    rt_array_map(tagged, predicate);
+    CHECK(spl_core_array_value_at(tagged, 0) == existing && rt_core_as_float(existing) == 3.5,
+          "mapping a tagged array preserves its existing float");
+}
+
 static void check_fold_ownership(void) {
     SplArray* packed = packed_of(&sets[0]);
     int64_t closure = rt_closure_new((int64_t)(uintptr_t)count_fold_item, 0);
@@ -761,6 +791,7 @@ int main(void) {
     check_mixed_word_kinds();
     check_accounting();
     check_fold_ownership();
+    check_map_input_ownership();
     check_data_pointer();
     check_threads();
 #endif

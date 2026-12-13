@@ -9096,10 +9096,11 @@ pub extern "C" fn rt_array_map(array: RuntimeValue, closure: RuntimeValue) -> Ru
         // fresh result pushed into a packed result is stored by value.
         let fresh_item = facts.consumes(0) && is_packed_f64_array(array);
         let item = rt_array_get(array, i);
+        let item_token = fresh_item.then(|| rt_float_unscoped_token(item));
         let mapped = func(closure, item);
         rt_array_push(result, mapped);
-        if fresh_item {
-            rt_float_release_fresh(item);
+        if let Some(token) = item_token {
+            rt_float_release_fresh(token);
         }
         if facts.fresh_result() && is_packed_f64_array(result) {
             rt_float_release_fresh(mapped);
