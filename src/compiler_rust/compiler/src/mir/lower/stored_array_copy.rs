@@ -516,6 +516,49 @@ impl<'a> MirLowerer<'a> {
     }
 }
 
+/// The root local of a place and its steps (`st.log[0]` -> `st`, [Field, Index]).
+fn place_pats(e: &HirExpr) -> Option<(usize, Vec<Pat>)> {
+    match &e.kind {
+        HirExprKind::Local(x) => Some((*x, Vec::new())),
+        HirExprKind::FieldAccess { receiver, field_index } => place_pats(receiver).map(|(r, mut p)| {
+            p.push(Pat::Field(*field_index));
+            (r, p)
+        }),
+        HirExprKind::Index { receiver, .. } => place_pats(receiver).map(|(r, mut p)| {
+            p.push(Pat::Index);
+            (r, p)
+        }),
+        _ => None,
+    }
+}
+
+/// `watch` is a prefix of `path` (`Any` matches any step).
+fn pats_prefix(watch: &[Pat], path: &[Pat]) -> bool {
+    watch.len() <= path.len()
+        && watch
+            .iter()
+            .zip(path)
+            .all(|(a, b)| *a == Pat::Any || *b == Pat::Any || a == b)
+}
+
+fn is_scalar(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        TypeId::BOOL
+            | TypeId::I8
+            | TypeId::I16
+            | TypeId::I32
+            | TypeId::I64
+            | TypeId::U8
+            | TypeId::U16
+            | TypeId::U32
+            | TypeId::U64
+            | TypeId::F32
+            | TypeId::F64
+            | TypeId::STRING
+    )
+}
+
 fn is_local(e: &HirExpr, r: usize) -> bool {
     matches!(e.kind, HirExprKind::Local(x) if x == r)
 }
