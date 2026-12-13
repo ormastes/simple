@@ -634,15 +634,8 @@ fn rc_prob_is_valid(prob: i64) -> bool:
 struct RangeEncoder:
     """Typed LZMA range encoder scaffold.
 
-    Simplified design: no carry-propagation cache. Instead, we defer all output
-    to flush() and collect the final low_val bytes there. This avoids the 33-bit
-    carry complexity while keeping the normalization arithmetic identical to LZMA.
-
-    Fields:
-      range_val : current coding range (32-bit)
-      low_val   : low bound of the coding interval (33-bit: bit 32 = carry)
-      out       : accumulated output bytes (flushed at the end)
-      pending   : intermediate 32-bit snapshots during normalization
+    The low bound can overflow into bit 32. Output remains mutable until
+    finish(), so a carry can increment the emitted prefix in place.
     """
     range_val: i64
     low_val: i64
@@ -655,6 +648,21 @@ impl RangeEncoder:
             low_val: 0,
             out: []
         )
+
+    me shift_low():
+        """Propagate a carry through trailing 0xff bytes before emitting the next byte."""
+        if self.low_val >= 0x100000000:
+            var pos = self.out.len()
+            while pos > 0:
+                pos = pos - 1
+                val bumped = (self.out[pos].to_i64() + 1) & 0xFF
+                self.out[pos] = bumped.to_u8()
+                if bumped != 0:
+                    break
+        val emit_byte = (self.low_val >> 24) & 0xFF
+        self.out.push(emit_byte.to_u8())
+        # Only the remaining three bytes belong to the next interval.
+        self.low_val = (self.low_val & 0xFFFFFF) << 8
 
     me encode_bit(prob_in: i64, bit: i64):
         """Encode one bit against probability `prob_in` (0..2047).
@@ -671,18 +679,14 @@ impl RangeEncoder:
 
         # Normalize: shift out the top byte of low whenever range drops below TOP
         while self.range_val < RC_RANGE_TOP:
-            val emit_byte = (self.low_val >> 24) & 0xFF
-            self.out.push(emit_byte.to_u8())
-            self.low_val = (self.low_val << 8) & 0x1FFFFFFFF
+            self.shift_low()
             self.range_val = (self.range_val << 8) & 0xFFFFFFFF
 
     me flush():
         """Flush the final 5 bytes of the coding interval."""
         var fi = 0
         while fi < 5:
-            val emit_byte = (self.low_val >> 24) & 0xFF
-            self.out.push(emit_byte.to_u8())
-            self.low_val = (self.low_val << 8) & 0x1FFFFFFFF
+            self.shift_low()
             fi = fi + 1
 
     fn finish() -> ByteSpan:
@@ -708,9 +712,8 @@ impl RangeDecoder:
     static fn new(encoded: ByteSpan) -> RangeDecoder:
         """Initialise range decoder from an encoded ByteSpan.
 
-        The simplified encoder (no carry-propagation cache) emits bytes directly
-        during normalization via flush().  The first 4 bytes of the stream are the
-        initial code value (big-endian).  pos starts at 4.
+        The typed stream starts directly with the four-byte big-endian
+        code value. There is no leading LZMA2 chunk marker.
         """
         val data = encoded.to_bytes()
         var code: i64 = 0
