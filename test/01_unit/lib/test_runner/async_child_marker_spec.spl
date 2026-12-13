@@ -1,0 +1,52 @@
+"""The async TestRunner marks its `run` children as harnessed spec children.
+
+spawn_async_test sets SIMPLE_TEST_CHILD_ENV_SCRUB=1 for the spawn of a `run`
+child, so the pure-Simple run lane leaves the summary to the runner (no child
+`Results:` line), and restores the runner's own value afterwards.
+Bug: doc/08_tracking/bug/run_lane_spec_verdict_gaps_2026-12-13.md (gap 3)
+"""
+use std.spec.*
+use std.io.{env_get, env_set}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_delete, file_exists}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner.nogc_sync_mut.runner_lifecycle.{wait_tracked_process}
+use app.test_runner.nogc_sync_mut.test_runner_async.{
+    spawn_async_test, create_temp_files, cleanup_temp_files
+}
+
+val MARKER = "SIMPLE_TEST_CHILD_ENV_SCRUB"
+
+# The child exits 42 when it sees the marker, 3 when it does not.
+val CHILD_BODY = """
+use std.io.{env_get}
+use std.io_runtime.{exit}
+if (env_get("SIMPLE_TEST_CHILD_ENV_SCRUB") ?? "") == "1":
+    exit(42)
+exit(3)
+"""
+
+fn run_marker_child(label: text) -> i64:
+    val (stdout_path, stderr_path) = create_temp_files(label)
+    val spec_path = stdout_path + "_spec.spl"
+    file_write(spec_path, CHILD_BODY)
+    val options = parse_test_args(["--timeout=20", "--no-db"])
+    val run = spawn_async_test(spec_path, options)
+    val code = wait_tracked_process(run.pid, run.timeout_ms)
+    cleanup_temp_files(stdout_path, stderr_path)
+    cleanup_temp_files(run.stdout_file, run.stderr_file)
+    if run.evidence_file != "":
+        cleanup_temp_files(run.evidence_file, run.evidence_file + ".expectations")
+        val trace_events = run.evidence_file + ".trace-events.sdnstream"
+        if file_exists(trace_events): file_delete(trace_events)
+    file_delete(spec_path)
+    code
+
+describe "async TestRunner run-child marker":
+    it "passes SIMPLE_TEST_CHILD_ENV_SCRUB=1 to the run child and removes it again":
+        val previous = env_get(MARKER) ?? ""
+        env_set(MARKER, "")
+        val code = run_marker_child("async_child_marker")
+        val after = env_get(MARKER) ?? ""
+        env_set(MARKER, previous)
+        expect(code).to_equal(42)
+        expect(after).to_equal("")

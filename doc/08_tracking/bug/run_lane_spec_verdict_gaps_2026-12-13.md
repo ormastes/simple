@@ -45,8 +45,10 @@ One verdict mechanism, at the end of the file, in the CLI run lane:
   Covers gap 1 (top-level `it`/`context`/`feature`) and gap 2.
 - `src/lib/nogc_sync_mut/spec.spl`: in HIR atomic-cell mode the examples were
   counted only in cells private to `spec.spl`, so the interpreter counters
-  stayed 0. `_bdd_record_result` now also calls `rt_bdd_record_result`. The
-  per-describe `_unharnessed_suite_verdict` (print + panic) is removed.
+  stayed 0. `_bdd_record_result` now also calls `rt_bdd_record_result`, except
+  in aggregate mode (the ledger owner reports; this keeps the old verdict's
+  aggregate exemption). The per-describe `_unharnessed_suite_verdict`
+  (print + panic) is removed.
 - Gap 3: `src/app/test_runner/nogc_sync_mut/test_runner_async.spl` (the live
   async runner) sets `SIMPLE_TEST_CHILD_ENV_SCRUB=1` around the spawn of a
   `run` child and restores the previous value. The live mcdc/coverage
@@ -57,6 +59,13 @@ One verdict mechanism, at the end of the file, in the CLI run lane:
   the scrubbing facade, which would strip an env marker. It is left as is.
   With the per-describe panic gone, a child of either path runs the whole
   file and exits 1 on a failure, as a seed child does.
+  Spec `test/01_unit/lib/test_runner/async_child_marker_spec.spl` (seed
+  `test`, runs the .spl runner in-process): red without the hunk (child saw no
+  marker, exit 3), green with it (exit 42, marker removed afterwards). Limit:
+  where `sosix_test_spawn_capture` cannot own a session (bootstrap session
+  guard, hosts without the tree owner) it falls back to `process_spawn_async`,
+  which scrubs the marker; that child prints its single end-of-file
+  `Results:` line, which the runner's parser takes as the file summary.
 
 Output: a bare `run` prints exactly one `Results:` line, so the four
 exactly-one parsers work unchanged (checked on a sample with their awk,
@@ -77,3 +86,7 @@ Verified with Stage 2 `stage2_648069e` (built from `648069e9d85`, sha256
 Red, before the fix (`stage2_d471afe`): top_level_it_failing rc 0; the
 early_failure "1 of 2" assertion failed (the run stopped after describe 1).
 The seed (`run`, Rust lane) is unchanged: rc 1/0, no `Results:` line.
+The aggregate fixture (`test/fixtures/spec_aggregate_registry/main.spl`)
+fails identically on `stage2_648069e` and `stage2_d471afe` (rc 1, unbound
+extern `rt_array_bytes_basis_len`, unrelated), so the aggregate path could not
+be exercised on Stage 2.
