@@ -12255,10 +12255,12 @@ typedef struct RtCoreRcNode {
  * Known limits (why it is opt-in; see the bug doc, Follow-up 3):
  *  (a) a raw word is an edge when its tag is 0 or 1 and it equals a
  *      registered persistent-raw address.  Tag 0 is also RT_VALUE_TAG_INT, so
- *      an i64 field whose value equals such an address is followed and that
- *      block is FREED (the promote walk only promotes).  A block allocated
- *      with rt_alloc_ptrmap marks scalar words and is safe; RT_PTRMAP_ALL
- *      blocks are not.
+ *      an i64 equal to such an address could be followed and that block
+ *      FREED.  Narrowed (Follow-up 4): only MAPPED raw blocks are walked, and
+ *      their recorded map is always honoured, so a declared-scalar raw word
+ *      is never an edge and unmapped blocks are left live (leak).  Still
+ *      open: array/dict/enum/closure slots have no map, so an integer there
+ *      equal to a mapped raw address is still followed.
  *  (b) raw blocks carry no refcount.  A block reachable from two rc roots is
  *      freed by the first release; the second is saved only by the registry
  *      miss, and if the address is reused in between it frees a live block.
@@ -12324,9 +12326,14 @@ static int core_rc_child_node(int64_t value, RtCoreRcNode* node) {
     size_t stored = 0;
     if (!rt_persistent_raw_lookup_stored((void*)ptr, &stored)) return 0;
 #endif
+    /* Limit (a): release FREES what it walks, so leak rather than guess.  An
+     * unmapped block (plain rt_alloc, all-reference, > RT_PTRMAP_MAX_WORDS)
+     * cannot prove its words are references: left live.  A mapped block's
+     * recorded map is honoured whatever SIMPLE_TRANSIENT_PTRMAP says. */
+    if (!rt_ptrmap_is_mapped((size_t)stored)) return 0;
     node->ptr = (void*)ptr;
     node->kind = RT_CORE_RC_RAW;
-    node->bytes = rt_ptrmap_walk_stored((size_t)stored);
+    node->bytes = rt_ptrmap_pack(rt_ptrmap_size((size_t)stored), rt_ptrmap_bits((size_t)stored));
     return 1;
 }
 

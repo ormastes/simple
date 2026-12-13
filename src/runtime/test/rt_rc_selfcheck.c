@@ -169,7 +169,9 @@ int main(int argc, char** argv) {
      * the array behind it leaked on release (mir_shard_staged_batch_rss_growth
      * "SIMPLE_BATCH_MIR_RECLAIM reclaims 14,672 bytes"). */
     {
-        int64_t* raw = (int64_t*)rt_alloc(2 * (int64_t)sizeof(int64_t));
+        /* Mapped: word 0 a reference, word 1 a scalar (unmapped blocks are
+         * not walked, see (h)). */
+        int64_t* raw = (int64_t*)rt_alloc_ptrmap(2 * (int64_t)sizeof(int64_t), 1);
         int64_t inner = arr();                 /* 64 */
         push(inner, mkstr("raw-held"));       /* 16 + 8 = 24 */
         raw[0] = inner;
@@ -197,6 +199,57 @@ int main(int argc, char** argv) {
         rt_free(lone);
         rt_rc_share(lone_inner);
         rt_rc_release(lone_inner);
+    }
+
+    printf("(h) raw walk is conservative (known limit (a))\n");
+    /* Never free on a guess.  Run with SIMPLE_TRANSIENT_PTRMAP unset: the rc
+     * walk must honour a recorded map in every mode.  Checks use registry
+     * deltas only; the possibly-freed victim is never dereferenced, and it is
+     * cleaned up only when it provably survived. */
+    {
+        set_raw_graph(1);
+        /* (h1) a scalar-marked i64 word equal to a mapped raw address. */
+        int64_t* victim = (int64_t*)rt_alloc_ptrmap(2 * (int64_t)sizeof(int64_t), 1);
+        int64_t victim_inner = arr();
+        push(victim_inner, mkstr("victim-held"));
+        victim[0] = victim_inner;
+        victim[1] = rt_value_int(9);
+        int64_t* parent = (int64_t*)rt_alloc_ptrmap(2 * (int64_t)sizeof(int64_t), 1);
+        parent[0] = rt_value_int(0);
+        parent[1] = (int64_t)(uintptr_t)victim;   /* declared i64 scalar */
+        int64_t holder = arr();
+        push(holder, (int64_t)(uintptr_t)parent);
+        check(rt_heap_graph_bytes(holder) == 64 + 16,
+              "scalar word equal to a raw address is not an edge");
+        before = rt_heap_registry_count();
+        int ok_h1 = rt_rc_share(holder) == 1 && rt_rc_release(holder) == 1 &&
+            rt_heap_registry_count() == before - 1;
+        check(ok_h1, "release frees holder + parent, not the scalar-addressed block");
+        if (ok_h1) {
+            rt_free(victim);
+            rt_rc_share(victim_inner);
+            rt_rc_release(victim_inner);
+        }
+
+        /* (h2) an unmapped (RT_PTRMAP_ALL) child raw block is left live. */
+        int64_t* unmapped = (int64_t*)rt_alloc(2 * (int64_t)sizeof(int64_t));
+        int64_t unmapped_inner = arr();
+        push(unmapped_inner, mkstr("unmapped-held"));
+        unmapped[0] = unmapped_inner;
+        unmapped[1] = rt_value_int(3);
+        int64_t holder2 = arr();
+        push(holder2, (int64_t)(uintptr_t)unmapped);
+        check(rt_heap_graph_bytes(holder2) == 64, "walk stops at an unmapped raw block");
+        before = rt_heap_registry_count();
+        int ok_h2 = rt_rc_share(holder2) == 1 && rt_rc_release(holder2) == 1 &&
+            rt_heap_registry_count() == before - 1;
+        check(ok_h2, "release leaves the unmapped block and its children live");
+        if (ok_h2) {
+            rt_free(unmapped);
+            rt_rc_share(unmapped_inner);
+            rt_rc_release(unmapped_inner);
+        }
+        set_raw_graph(0);
     }
 
     if (failures) printf("SELFCHECK FAILED (%d failures)\n", failures);
