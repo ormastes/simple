@@ -7,7 +7,7 @@ use std.spec.{describe, it, expect}
 use std.common.debug.contracts_v1.{debug_wire_v1}
 use std.io_runtime.{env_set_process, env_get, dir_remove_all, dir_create_all, file_exists, file_read}
 use app.debug.nogc_sync_mut.assert_channel_v1.{ASSERT_CHANNEL_ENV, ASSERT_CHANNEL_OWNER_ENV, assert_channel_take_env_v1}
-use app.debug_broker.ids.{QualifiedSessionId}
+use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
 use app.debug_broker.state.{SessionRecordV1, SessionStateV1, TargetStateV1, record_new}
 use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1, OUTPUT_CONFIGURE_CORE_PREFIX}
@@ -19,6 +19,8 @@ fn rec_of(id: QualifiedSessionId, target: TargetStateV1, session: SessionStateV1
     val r = record_new(id, "fake", 1)
     SessionRecordV1(id: r.id, backend: r.backend, target: target, session: session, stop_generation: 0,
         output_cursor: 0, last_observed_at: 2, core: "", exit_code: -1, capture: "truncated", raw_exit_code: 77)
+
+val STATE_PROBE: i64 = -1
 
 class R4BackendV1:
     mode: i64 = 0
@@ -41,6 +43,9 @@ impl BrokerBackendV1 for R4BackendV1:
     me fn detach(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
         Ok(observation_v1(rec_of(id, TargetStateV1.Unknown, SessionStateV1.Attached), 5, "detached"))
     fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        # Test-only probe: last observed core, read through the trait surface.
+        if after == STATE_PROBE:
+            return self.last_core
         ""
 
 fn req(id: text, op: text, sid: text, inc: i64, core: text) -> BrokerRequestV1:
@@ -70,7 +75,7 @@ describe "round-4 P2 (debug broker)":
         val o0 = owner_run_b(owner_start("host", 0, 0, [], 1, 64, 3), R4BackendV1(mode: 2), [req("r1", "launch", "", 0, "")], 10).owner
         val st = owner_handle_b(o0, R4BackendV1(mode: 2), req("w1", "wait", "d1", 1, OUTPUT_CONFIGURE_CORE_PREFIX + "file:x"), 20)
         expect(st.reply.status == BrokerStatusV1.Error).to_equal(true)
-        expect(st.backend.last_core.starts_with(OUTPUT_CONFIGURE_CORE_PREFIX)).to_equal(false)
+        expect(st.backend.output_after(QualifiedSessionId(daemon: DaemonName(value: "host"), sid: "probe", incarnation: 0), STATE_PROBE, 0).starts_with(OUTPUT_CONFIGURE_CORE_PREFIX)).to_equal(false)
 
     it "N4-P2-11: the control channel is removed from the environment once taken":
         env_set_process(ASSERT_CHANNEL_ENV, "/tmp/x/ctrl")
