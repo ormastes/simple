@@ -695,7 +695,8 @@ const MAX_HOLDER_NAMES: usize = 256;
 ///   -> `slot_m` and `[Any] ++ slot_m` (it may return `m` or wrap it).
 /// A fixpoint over rebinding chains (`r2 = rows; r3 = r2`).
 ///
-/// `None` when the set outgrows [`MAX_HOLDER_NAMES`]: the caller then copies,
+/// `None` when a tracked path exceeds 8 steps (the set would be partial) or
+/// the set outgrows [`MAX_HOLDER_NAMES`]: the caller then copies,
 /// the pre-planner behaviour. A long method body whose locals all derive from
 /// `self` grew the set without bound and `add` deduped it linearly, so one
 /// 1,745-line function never finished planning (Stage 2 timeout,
@@ -825,10 +826,13 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
             return None;
         }
         // Bound the path growth of self-feeding chains (`x = [x]` in a loop).
-        // Forget dropped paths too: a later round may re-derive one from
-        // another source ahead of a projection that shortens it again.
+        // A dropped path leaves the set partial, and a partial set would read
+        // as "no write": give up instead, so the caller copies.
+        let tracked = set.len();
         set.retain(|(_, p)| p.len() <= 8);
-        seen.retain(|(_, p)| p.len() <= 8);
+        if set.len() != tracked {
+            return None;
+        }
         if set.len() == before {
             return Some(set);
         }
