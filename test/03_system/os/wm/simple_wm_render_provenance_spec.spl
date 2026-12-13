@@ -6,6 +6,15 @@
 # @req REQ-3 REQ-4 REQ-7 NFR-8
 # @evidence-display: links
 use std.spec.*
+use common.ui.window_scene.{WM_CONTENT_ORIGIN_GUI, WmContentFrame, wm_content_frame_checksum}
+use common.ui.window_scene_draw_ir.{shared_wm_top_content_frame_index}
+
+fn provenance_frame(id: text, scene_revision: i64, content_revision: i64, pixels: [u32]) -> WmContentFrame:
+    WmContentFrame(
+        window_id: id, scene_revision: scene_revision, content_revision: content_revision,
+        origin_kind: WM_CONTENT_ORIGIN_GUI, width: 2, height: 1, pixels: pixels,
+        checksum: wm_content_frame_checksum(pixels), parent_window_id: "", offset_x: 0, offset_y: 0
+    )
 
 fn require_production_shared_scene_render():
     fail("runtime helper must launch host and SimpleOS production entrypoints and verify multiple SharedWmScene windows, shared taskbar, top lane, and Simple GUI/Web/2D provenance")
@@ -44,18 +53,22 @@ describe "Simple WM shared render provenance":
         # @req REQ-SSPEC-SYSTEM
         step("reject stale missing duplicate or wrong-window content frames")
         step("Submit content frames that do not match the common scene revision")
-        val scene = demo_scene()
         val pixels: [u32] = [0xFF102030u32, 0xFF405060u32]
         val good = provenance_frame("win-b", 41, 7, pixels)
-        step("Validate frame-scene revision and checksum correlation")
-        expect(frame_matches_scene(scene, good)).to_equal(true)
-        val stale = provenance_frame("win-b", 41 + 1, 8, pixels)
-        expect(frame_matches_scene(scene, stale)).to_equal(false)  # oracle: a stale scene revision is rejected
+        val stale = provenance_frame("win-b", 40, 7, pixels)
         val wrong_window = provenance_frame("win-zz", 41, 7, pixels)
-        expect(frame_matches_scene(scene, wrong_window)).to_equal(false)  # oracle: an unknown window id is rejected
+        step("Validate frame-scene revision and checksum correlation")
+        expect(shared_wm_top_content_frame_index([good], 41, "win-b", 2, 1)).to_equal(0)
+        expect(shared_wm_top_content_frame_index([stale], 41, "win-b", 2, 1)).to_equal(-1)
+        expect(shared_wm_top_content_frame_index([], 41, "win-b", 2, 1)).to_equal(-1)
+        expect(shared_wm_top_content_frame_index([wrong_window], 41, "win-b", 2, 1)).to_equal(-1)
+        var corrupted = provenance_frame("win-b", 41, 7, pixels)
+        corrupted.checksum = good.checksum ^ 1u64
+        expect(shared_wm_top_content_frame_index([corrupted], 41, "win-b", 2, 1)).to_equal(-1)
         step("Reject duplicate frames for the same window in one presentation")
-        expect(good.window_id == wrong_window.window_id).to_equal(false)
-        expect(good.window_id).to_equal("win-b")
+        expect(shared_wm_top_content_frame_index([good, good], 41, "win-b", 2, 1)).to_equal(-1)
+        expect(shared_wm_top_content_frame_index([stale, good], 41, "win-b", 2, 1)).to_equal(-1)
+        expect(shared_wm_top_content_frame_index([wrong_window, good], 41, "win-b", 2, 1)).to_equal(1)
         step("Checksum must fold position so equal-color permutations differ")
         expect(wm_content_frame_checksum([0xFF102030u32, 0xFF405060u32])).to_be_greater_than(0)
         expect(wm_content_frame_checksum([0xFF102030u32, 0xFF405060u32]) ==
