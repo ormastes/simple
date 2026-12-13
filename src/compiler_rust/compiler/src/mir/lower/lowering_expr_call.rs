@@ -956,7 +956,9 @@ impl<'a> MirLowerer<'a> {
             match (name.as_str(), arg_regs.as_slice()) {
                 ("Some", [value]) => {
                     let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                    let value = self.box_enum_payload_if_needed(*value, arg_ty)?;
+                    // A returned option can outlive an array borrowed from its caller.
+                    let payload = self.snapshot_stored_array(&args[0], *value)?;
+                    let value = self.box_enum_payload_if_needed(payload, arg_ty)?;
                     let value = self.mark_typed_f64_option_payload(value, arg_ty)?;
                     return self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
@@ -1090,7 +1092,9 @@ impl<'a> MirLowerer<'a> {
                 match (enum_name, variant_name, arg_regs.as_slice()) {
                     ("Option", "Some" | "some", [value]) => {
                         let arg_ty = args.first().map(|a| a.ty).unwrap_or(TypeId::ANY);
-                        let value = self.box_enum_payload_if_needed(*value, arg_ty)?;
+                        // A returned option can outlive an array borrowed from its caller.
+                        let payload = self.snapshot_stored_array(&args[0], *value)?;
+                        let value = self.box_enum_payload_if_needed(payload, arg_ty)?;
                         let value = self.mark_typed_f64_option_payload(value, arg_ty)?;
                         return self.with_func(|func, current_block| {
                             let dest = func.new_vreg();
@@ -1505,6 +1509,27 @@ impl<'a> MirLowerer<'a> {
                 } else {
                     self.specialize_named_call(name, args, Some(expr_ty), &[])
                 };
+                // A returned struct can retain a borrowed array parameter.
+                // Snapshot at the caller where writes are visible. Copying
+                // every constructor parameter breaks read-only update loops.
+                if self.copies_as_value_struct(expr_ty) {
+                    for (i, arg) in args.iter().enumerate() {
+                        // A fixed-length literal and an unsized parameter
+                        // have distinct type IDs even for the same element.
+                        let by_value = self
+                            .hir_functions_by_name
+                            .get(name.as_str())
+                            .and_then(|f| f.params.get(i))
+                            .is_some_and(|p| {
+                                !p.is_mutable() && self.type_registry.is_some_and(|tr| {
+                                    tr.get_array_element(p.ty).is_some_and(|elem| tr.get_array_element(arg.ty) == Some(elem))
+                                })
+                            });
+                        if by_value {
+                            arg_regs[i] = self.snapshot_written_array(arg, arg_regs[i])?;
+                        }
+                    }
+                }
                 self.copy_struct_args_for_erased_params(&copy_callee, args, &mut arg_regs)?;
                 let release_for = (self.struct_releases && dup_resolved.is_none() && specialized_call_target == call_target_name)
                     .then_some(name.as_str());

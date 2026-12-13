@@ -1,7 +1,7 @@
 # Seed interpreter shares arrays stored into containers
 
 **Filed:** 2026-12-13 (lane sub4-s2-rss, Fable review)
-**Status:** open
+**Status:** fixed for the recorded array stores on the Cranelift path
 **Area:** Rust seed interpreter (`src/compiler_rust/compiler/src/interpreter`)
 
 The seed keeps one shared array object when an array is stored into any of the
@@ -65,3 +65,20 @@ The same sharing explains the seed's `[7, 7, 7]` for `g[bump()] = 1` where
 section of `stage2_interp_copyout_spec_segv_over_8g_2026-12-13.md`.
 `interpreter_array_index_store_alias_direct_spec` pins only the part every
 engine agrees on.
+
+## Engine isolation and repair on 2026-12-13
+
+The original fixture preserves all six values in direct interpreter evaluation.
+Direct Cranelift execution reproduced the shared values above. MIR now snapshots
+array values when storing them into mutable containers, and tracks source writes
+and proven ownership transfers for struct construction. The assignment path
+also checks destination writes. A caller passing a written array to a typed
+by-value struct factory protects the borrowed argument.
+
+The regressions cover the reported stores, repeated rows, push, writes through
+a rebound destination, a field projection, a nested destination and a returned
+struct. The snapshots are shallow. This change does not claim deep-copy
+semantics for arbitrary nested aggregates or address the separate global
+index evaluation order issue. Read-only struct updates and proven transfers
+retain zero-copy regression checks. Allocations for escaping snapshots still
+depend on the runtime allocation lifetime tracked by TODO 1001.
