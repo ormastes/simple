@@ -413,3 +413,27 @@ The Linux interpreter library harness reproduced all three failures in
 `test/02_integration/runtime/bootstrap_cli_utf8_spec.spl`. All four examples
 passed after the fix, including a full-width digit rejection with an exact
 diagnostic. The examples exercise planning only, without spawning a child.
+
+## 2026-12-14 — Compiler claims, editor paths and MCP edit requests
+
+The effect registry dropped the terminal function name after a multibyte
+module path, including an ASCII name. The layer equality decoder returned
+an empty view or a truncated final character. Both now use the byte end
+of the key when there is no second separator. Budget scanning uses bytes
+for the ASCII decimal grammar.
+
+Editor paths now use split and byte-offset search for lists, directories,
+filenames, extension dots and payload matches. Four new Unicode cases failed
+before the fix. The existing Markdown caller test now follows the delegation
+to the line renderer.
+
+The MCP edit decoder previously stopped at the first escaped quote in the
+outer string or truncated the inner values. It now decodes the string once
+and parses the complete array with the bounded strict JSON parser. Invalid
+batches and batches over 100 edits are rejected before diagnostics or writes.
+The tests cover order-independent fields, consecutive edits, escaped quotes,
+empty replacements, wrong types and malformed tails.
+
+Five baseline rows were removed. Compiler-library interpreter runs covered
+the repaired paths. TODO 1267 retains remaining scanner review and native
+and stdio qualification.

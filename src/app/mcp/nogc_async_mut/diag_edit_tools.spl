@@ -13,6 +13,9 @@ use std.nogc_async_mut.mcp.helpers.{LB, RB, Q, jp, js, jo1, jo2, jo3, parse_int,
 use std.nogc_async_mut.mcp.helpers.{escape_json}
 use app.mcp.nogc_async_mut.diag_core.{DiagEntry, DiagResult, DiagDelta, run_diagnostics, overlay_virtual_text, compute_delta, format_delta_text, diag_result_to_json, diag_delta_to_json, severity_tag, _mcp_find_simple_binary}
 use common.text.{NL}
+use common.json.field_scan.{json_scan_field_raw}
+use common.json.parser.{json_parse_strict_bounded_with_error, json_parse_limits_default}
+use common.json.tokenizer.{json_unescape_string}
 
 # ============================================================================
 # Tool Schemas
@@ -147,13 +150,19 @@ pub fn handle_simple_edit(id: text, body: text) -> text:
     make_tool_result(id, out_parts.join(""))
 
 pub fn handle_simple_multi_edit(id: text, body: text) -> text:
-    val path = extract_arg(body, "path")
-    val edits_str = extract_arg(body, "edits")
+    val path = multi_edit_argument(body, "path")
+    val edits_str = multi_edit_argument(body, "edits")
 
     if path == "":
         return make_error_response(id, -32602, "Missing required parameter: path")
     if edits_str == "":
         return make_error_response(id, -32602, "Missing required parameter: edits")
+
+    # Validate every pair before diagnostics or writes. A malformed tail
+    # must never apply a valid prefix of a batch.
+    val edit_pairs = parse_edit_pairs(edits_str)
+    if edit_pairs.len() == 0:
+        return make_error_response(id, -32602, "Expected 1 to 100 valid edit pairs")
 
     # 1. Baseline diagnostics
     val baseline = run_diagnostics(path)
@@ -163,10 +172,7 @@ pub fn handle_simple_multi_edit(id: text, body: text) -> text:
     if content == "":
         return make_error_response(id, -32602, "Could not read file: " + path)
 
-    # 3. Parse edits from JSON-ish string and apply
-    # Edits format: each edit has old_string and new_string
-    # We apply from bottom of file upward to preserve line numbers
-    val edit_pairs = parse_edit_pairs(edits_str)
+    # 3. Apply validated edits
     var edit_count = 0
 
     # Apply edits in reverse order (bottom-up)
@@ -267,78 +273,38 @@ class EditPair:
     old_str: text
     new_str: text
 
+# The MCP schema carries edits as a string containing a JSON array.
+# Decode exactly one layer here, including escaped quotes and backslashes.
+fn multi_edit_argument(body: text, key: text) -> text:
+    val raw = json_scan_field_raw(body, key)
+    if raw.byte_len() < 2 or raw.byte_at(0) != 34:
+        return ""
+    json_unescape_string(raw.substring(1, raw.byte_len() - 1))
+
 fn parse_edit_pairs(edits_json: text) -> [EditPair]:
-    # Parse simple JSON array of {old_string: "...", new_string: "..."}
+    val parsed = json_parse_strict_bounded_with_error(edits_json, json_parse_limits_default())
+    if parsed.1 != "":
+        return []
+    if parsed.0.0 != "array":
+        return []
+    val items: [any] = parsed.0.1
+    if items.len() > 100:
+        return []
     var pairs: [EditPair] = []
-    var pos = 0
-    val elen = edits_json.len()
-
-    for _iter in range(0, 100):
-        if pos >= elen:
-            break
-        # Find next old_string
-        val old_key = "old_string"
-        val old_search = "\"" + old_key + "\":"
-        val old_idx = find_from(edits_json, old_search, pos)
-        if old_idx < 0:
-            break
-        val old_val_start = old_idx + old_search.len()
-        val old_val = extract_quoted_value(edits_json, old_val_start)
-
-        # Find new_string after old_string
-        val new_key = "new_string"
-        val new_search = "\"" + new_key + "\":"
-        val new_idx = find_from(edits_json, new_search, old_val_start)
-        if new_idx < 0:
-            break
-        val new_val_start = new_idx + new_search.len()
-        val new_val = extract_quoted_value(edits_json, new_val_start)
-
-        pairs.push(EditPair(old_str: old_val, new_str: new_val))
-        pos = new_val_start + new_val.len() + 2
-
+    for item in items:
+        if item.0 != "object":
+            return []
+        val fields: {text: any} = item.1
+        if not fields.contains_key("old_string") or not fields.contains_key("new_string"):
+            return []
+        val old_value = fields["old_string"]
+        val new_value = fields["new_string"]
+        if old_value.0 != "string" or new_value.0 != "string":
+            return []
+        pairs.push(EditPair(old_str: old_value.1, new_str: new_value.1))
     pairs
 
-fn find_from(s: text, needle: text, start: i64) -> i64:
-    if start >= s.len():
-        return -1
-    val sub = s.substring(start)
-    val idx = sub.index_of(needle)
-    if idx < 0:
-        return -1
-    start + idx
-
-fn extract_quoted_value(s: text, start: i64) -> text:
-    # Find opening quote
-    var pos = start
-    for _i in range(0, 100):
-        if pos >= s.len():
-            return ""
-        val ch = s.substring(pos, pos + 1)
-        if ch == "\"":
-            break
-        pos = pos + 1
-    pos = pos + 1  # skip opening quote
-
-    # Find closing quote (handle escapes)
-    var parts: [text] = []
-    var escaped = false
-    for _i in range(0, 10000):
-        if pos >= s.len():
-            break
-        val ch = s.substring(pos, pos + 1)
-        if escaped:
-            parts.push(ch)
-            escaped = false
-        elif ch == "\\":
-            escaped = true
-        elif ch == "\"":
-            break
-        else:
-            parts.push(ch)
-        pos = pos + 1
-
-    parts.join("")
+export EditPair, parse_edit_pairs, multi_edit_argument
 
 # ============================================================================
 # Error line extraction
