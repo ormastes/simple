@@ -193,3 +193,17 @@ claimed.
 Item 1 (791 missing `# @cover` annotations) remains an owner-by-owner content
 migration program, out of scope for a single lane; nothing here fabricates
 annotations.
+
+## Resume refusal follow-up
+
+A legacy parallel checkpoint refusal returned before attaching current
+coverage rejections. The runner now preserves the refusal and each rejected
+file in discovery order. The resume fixture now checks that stable and
+unstable runs preserve valid checkpoint counts, reject missing coverage
+with status 2, and preserve an unbound checkpoint with status 5. Neither
+case adds assertion failures.
+
+Direct Cranelift probes of the production refusal branch, combiner and
+classifier with reduced request and checkpoint types passed with zero and
+two rejections. The full isolated runner fixture remains unrun. No cover
+annotations, exemption entries or gate criteria changed.
