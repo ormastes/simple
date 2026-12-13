@@ -641,10 +641,15 @@ int rt_file_create_excl(const char* path, int64_t path_len,
     if (!path || path_len <= 0 || (uint64_t)path_len >= SIZE_MAX ||
         memchr(path, '\0', (size_t)path_len) != NULL || content_len < 0 ||
         (content_len > 0 && !content)) return 0;
+#if defined(_WIN32)
+    char* path_copy = rt_win_dup_file_path(path, (size_t)path_len);
+    if (!path_copy) return 0;
+#else
     char* path_copy = (char*)malloc((size_t)path_len + 1);
     if (!path_copy) return 0;
     memcpy(path_copy, path, (size_t)path_len);
     path_copy[path_len] = '\0';
+#endif
     /* "b": text mode on Windows turned every LF into CRLF, so a content-
      * addressed file (SCV inventory generations) no longer hashed to its own
      * name and every cold init failed inventory-generation-invalid
@@ -710,6 +715,7 @@ int64_t rt_mem_snapshot_open(const char* path_ptr, int64_t path_len) {
             memchr(path_ptr, '\0', (size_t)path_len)) return -1;
     memcpy(path, path_ptr, (size_t)path_len); path[path_len] = '\0';
 #if defined(_WIN32)
+    if (rt_win_map_tmp(path_ptr, (size_t)path_len, path, sizeof(path)) < 0) return -1;
     wchar_t* wide = rt_win_long_path_widen(path);
     if (!wide) return -1;
     int valid_parent = rt_win_profile_path_parents_are_real(wide);

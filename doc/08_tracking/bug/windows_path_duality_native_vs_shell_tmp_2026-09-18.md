@@ -316,3 +316,21 @@ earlier lld-link `/alternatename` blocker did not reproduce. Row 1156 moves to
 `fix-implemented-verification-pending`; remaining native evidence is a rebuilt
 seed plus a raw `/tmp` write + shell read probe. The C/native-lane `rt_file_*`
 (src/runtime) is still not covered.
+
+## 2026-12-13 Native C path audit after PR #16596
+
+The original native fix covered bounded path arguments and direct writes.
+Heap-owned descriptor, canonicalization, line, byte, and tagged-string paths
+still bypassed the mount. The path-specific heap adapter now maps them, while
+environment keys and values retain literal text. Directory listing still uses
+the public string ABI. Mapping also applies to file-backed mmap, snapshot,
+exclusive create, copy and link paths, absolute paths and current-directory
+changes. The Unix-only glob, readdir and mkdir branches need no Windows map.
+
+Linux evidence uses production C bodies with Windows path mapping enabled.
+`test/01_unit/scripts/windows_native_tmp_test.shs` checks both adapters,
+exclusive creation, append, descriptor read, tagged stat and shell visibility.
+`test/01_unit/scripts/windows_native_tmp_bytes_test.shs` reads a shell-created
+binary containing a zero byte with a length-delimited path. All three runtime
+translation units passed Linux syntax checks. Keep this open for Windows
+self-hosted verification, including a non-ASCII TEMP directory and long paths.

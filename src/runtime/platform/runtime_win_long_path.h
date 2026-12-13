@@ -61,6 +61,23 @@ static inline int rt_win_map_tmp(const char* path, size_t len, char* out, size_t
     return 1;
 }
 
+/* Exclusive-create and copy/link callers validate nonempty, NUL-free
+ * input before requesting a private, NUL-terminated path. */
+static inline char* rt_win_dup_file_path(const char* path, size_t len) {
+    char mapped[4096];
+    int status = rt_win_map_tmp(path, len, mapped, sizeof(mapped));
+    if (status < 0) return NULL;
+    if (status > 0) {
+        path = mapped;
+        len = strlen(mapped);
+    }
+    char* owned = (char*)malloc(len + 1);
+    if (!owned) return NULL;
+    memcpy(owned, path, len);
+    owned[len] = '\0';
+    return owned;
+}
+
 static inline wchar_t* rt_win_long_path_widen(const char* path) {
     static const wchar_t sep = (wchar_t)92;
     int wide_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
