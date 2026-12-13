@@ -1,0 +1,44 @@
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.gc_async_mut.gpu.engine2d.corner_coverage.{corner_grid_hits}
+use std.gc_async_mut.gpu.engine2d.color.{rgba, blend_solid}
+
+# Reference every pixel in the quadrant without using either boundary walk.
+fn arc_matches_full_grid(radius: i32, width: i32, sx: i32, sy: i32, alpha: i32) -> bool:
+    val size = radius + 3
+    val cx = if sx > 0: 0 else: size - 1
+    val cy = if sy > 0: 0 else: size - 1
+    val bg = 0xff173954u32
+    var canvas = SoftwareBackend.create()
+    if not canvas.init_with_initial_color(size, size, bg):
+        return false
+    canvas.sw_corner_arc_aa(cx, cy, radius, width, rgba(230, 91, 18, alpha), sx, sy)
+    val quartic = radius >= 16 and radius <= 200
+    val outer: i64 = (radius as i64) * 4 + 2
+    val inner: i64 = if radius > width: ((radius - width) as i64) * 4 - 2 else: 0
+    val hi = if quartic: outer * outer * outer * outer else: outer * outer
+    val lo = if quartic: inner * inner * inner * inner else: inner * inner
+    var painted = 0
+    for dy in 0..size:
+        for dx in 0..size:
+            var expected = bg
+            if dx > 0 and dy > 0 and dx <= radius + 1 and dy <= radius + 1:
+                val count = corner_grid_hits(dx * 4 - 2, dy * 4 - 2, lo, hi, quartic)
+                val coverage = (count * alpha + 8) / 16
+                if coverage > 0:
+                    expected = blend_solid(rgba(230, 91, 18, coverage), bg)
+                    painted = painted + 1
+            val index = (cy + dy * sy) * size + cx + dx * sx
+            if canvas.buf[index] != expected:
+                return false
+    painted > 0
+
+describe "Software corner annulus traversal":
+    it "preserves thin circular edge samples and translucent coverage":
+        expect(arc_matches_full_grid(15, 1, 1, -1, 137)).to_equal(true)
+
+    it "preserves quartic coverage at the squircle threshold":
+        expect(arc_matches_full_grid(16, 3, -1, 1, 255)).to_equal(true)
+
+    it "covers the whole quadrant when the inner radius vanishes":
+        expect(arc_matches_full_grid(6, 8, -1, -1, 93)).to_equal(true)
