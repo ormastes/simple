@@ -178,6 +178,29 @@ fn sale_order_jurisdiction(store: EnterpriseStore, tenant_id: text, order_id: te
             return parts[1]
     ""
 
+# sale_order_line_jurisdictions reads back the per-line jurisdictions of a
+# multi-line order (`created` detail `sku:qty@jurisdiction|...`), in line
+# order; [] for an unknown or single-line order. sale_place_order_lines
+# rejects `|` and `@` in skus and jurisdictions, so each segment splits on
+# `@` into exactly two parts.
+fn sale_order_line_jurisdictions(store: EnterpriseStore, tenant_id: text, order_id: text) -> [text]:
+    var out: [text] = []
+    val rows = store_rows(store, "order_events", "id, tenant_id, order_id, event, detail")
+    for row in rows:
+        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id and sqlite_row_get(row, "event") == "created":
+            for segment in sqlite_row_get(row, "detail").split("|"):
+                val parts = segment.split("@")
+                if parts.len() != 2:
+                    return []
+                out.push(parts[1])
+            return out
+    out
+
+# _sale_line_field_ok: a multi-line `created` detail field must not carry the
+# `|` / `@` delimiters, or the stored lines could not be read back.
+fn _sale_line_field_ok(value: text) -> bool:
+    not value.contains("|") and not value.contains("@")
+
 # sale_place_order_taxed is sale_place_order for a taxed jurisdiction: the
 # receivable is tax-inclusive. Journal (one UoW, via gl_post_pair):
 #   Dr accounts_receivable net / Cr sales_revenue net
@@ -255,7 +278,8 @@ fn sale_place_order_taxed(store: EnterpriseStore, session: SessionContext, tenan
 # One revenue credit keeps order_amount (refund, payment) exact; one reserve
 # stock move per line, all returned by sale_refund_order. The `created` event
 # lists the lines as `sku:qty@jurisdiction|...` with no `;jurisdiction=`
-# marker, so sale_order_jurisdiction reports "" (no single jurisdiction).
+# marker, so sale_order_jurisdiction reports "" (no single jurisdiction) and
+# sale_order_line_jurisdictions reads the per-line jurisdictions back.
 fn sale_place_order_lines(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, order_id: text, skus: [text], qtys: [i64], jurisdictions: [text]) -> CommandResult:
     if not session_valid(session, tenant, who):
         return denied("invalid-session", order_id)
@@ -271,6 +295,10 @@ fn sale_place_order_lines(store: EnterpriseStore, session: SessionContext, tenan
     while i < n:
         if qtys[i] <= 0:
             return denied("invalid-record", order_id)
+        if not _sale_line_field_ok(skus[i]):
+            return denied("invalid-record", skus[i])
+        if not _sale_line_field_ok(jurisdictions[i]):
+            return denied("invalid-record", jurisdictions[i])
         val price = sale_product_price(store, tenant.tenant_id, skus[i])
         if price < 0:
             return denied("not-found", skus[i])
@@ -435,15 +463,6 @@ fn order_tax_amount(store: EnterpriseStore, tenant_id: text, order_id: text) -> 
                 total = total + int(sqlite_row_get(row, "amount_cents"))
     total
 
-# order_sku_qty derives (sku, qty) from the order's reserve stock movement.
-fn order_sku_qty(store: EnterpriseStore, tenant_id: text, order_id: text) -> (text, i64):
-    val rows = store_rows(store, "stock_moves", "id, tenant_id, sku, delta, reason, order_id")
-    for row in rows:
-        if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id:
-            if sqlite_row_get(row, "reason") == "reserve":
-                return (sqlite_row_get(row, "sku"), 0 - int(sqlite_row_get(row, "delta")))
-    ("", 0)
-
 # order_sku_qtys: every (sku, qty) reserve movement of the order, in order —
 # one per line of a multi-line order.
 fn order_sku_qtys(store: EnterpriseStore, tenant_id: text, order_id: text) -> [(text, i64)]:
@@ -457,5 +476,5 @@ fn order_sku_qtys(store: EnterpriseStore, tenant_id: text, order_id: text) -> [(
 
 export sale_setup
 export sale_add_product, sale_receive_stock
-export sale_product_price, sale_available_stock, sale_order_status, sale_order_jurisdiction, sale_journal_balanced
+export sale_product_price, sale_available_stock, sale_order_status, sale_order_jurisdiction, sale_order_line_jurisdictions, sale_journal_balanced
 export sale_place_order, sale_place_order_taxed, sale_place_order_lines, sale_pay_order, sale_refund_order
