@@ -355,16 +355,6 @@ impl<'a> MirLowerer<'a> {
         self.coerce_args_for_param_slots(&params, args, arg_regs, true)
     }
 
-    pub(super) fn box_args_for_any_params_tracking_floats(
-        &mut self,
-        callee: &HirExpr,
-        args: &[HirExpr],
-        arg_regs: &mut [VReg],
-    ) -> MirLowerResult<Vec<(usize, VReg)>> {
-        let params = self.callee_param_types(callee);
-        self.coerce_args_for_param_slots_impl(&params, args, arg_regs, true)
-    }
-
     /// A literal that HIR typed `ANY` is still a RAW machine word (it is what
     /// `box_arg_for_any_param` boxes on the way INTO a tagged slot), so it must
     /// never be fed to the tagged->raw decoders.
@@ -406,7 +396,7 @@ impl<'a> MirLowerer<'a> {
         arg_regs: &mut [VReg],
         bool_params_already_decoded: bool,
     ) -> MirLowerResult<()> {
-        self.coerce_args_for_param_slots_impl(params, args, arg_regs, bool_params_already_decoded)?;
+        self.coerce_args_for_param_slots_impl(params, args, arg_regs, bool_params_already_decoded, None)?;
         Ok(())
     }
 
@@ -416,10 +406,11 @@ impl<'a> MirLowerer<'a> {
         args: &[HirExpr],
         arg_regs: &mut [VReg],
         bool_params_already_decoded: bool,
-    ) -> MirLowerResult<Vec<(usize, VReg)>> {
-        let mut boxed_floats = Vec::new();
+        release_for: Option<&str>,
+    ) -> MirLowerResult<Vec<VReg>> {
+        let mut release_tokens = Vec::new();
         if params.is_empty() {
-            return Ok(boxed_floats);
+            return Ok(release_tokens);
         }
         for (i, arg_reg) in arg_regs.iter_mut().enumerate() {
             let Some(param_ty) = params.get(i).copied() else {
@@ -471,8 +462,11 @@ impl<'a> MirLowerer<'a> {
             // the callee the raw `f64?` form instead: a tagged float.
             // seed_jit_erased_f64_option_some_binds_raw_bits_2026-11-27
             if param_ty == TypeId::ANY && self.is_f64_optional(arg_expr) {
-                *arg_reg = self.f64_option_some_as_tagged_float(*arg_reg)?;
-                boxed_floats.push((i, *arg_reg));
+                let track = release_for
+                    .is_some_and(|name| self.borrow_summary.any_param_non_escaping(name, i, args.len()));
+                let (value, token) = self.f64_option_some_as_tagged_float(*arg_reg, track)?;
+                *arg_reg = value;
+                release_tokens.extend(token);
                 continue;
             }
             // `Any?` params are tagged-value slots too -- see
@@ -482,8 +476,19 @@ impl<'a> MirLowerer<'a> {
                     && (matches!(arg_expr.ty, TypeId::F32 | TypeId::F64)
                         || (arg_expr.ty == TypeId::ANY && matches!(arg_expr.kind, HirExprKind::Float(_))));
                 *arg_reg = self.box_arg_for_any_param(*arg_reg, arg_expr)?;
-                if is_erased_float_arg {
-                    boxed_floats.push((i, *arg_reg));
+                if is_erased_float_arg
+                    && release_for.is_some_and(|name| self.borrow_summary.any_param_non_escaping(name, i, args.len()))
+                {
+                    let token = self.with_func(|func, id| {
+                        let token = func.new_vreg();
+                        func.block_mut(id).unwrap().instructions.push(MirInst::Call {
+                            dest: Some(token),
+                            target: CallTarget::from_name("rt_float_unscoped_token"),
+                            args: vec![*arg_reg],
+                        });
+                        token
+                    })?;
+                    release_tokens.push(token);
                 }
                 continue;
             }
@@ -501,7 +506,7 @@ impl<'a> MirLowerer<'a> {
             }
             *arg_reg = self.unbox_scalar_for_raw_slot(param_ty, arg_expr.ty, *arg_reg)?;
         }
-        Ok(boxed_floats)
+        Ok(release_tokens)
     }
 
     /// Decode a DYNAMIC (`any`-typed) argument bound to a declared `bool`
@@ -599,12 +604,12 @@ impl<'a> MirLowerer<'a> {
 
     /// `if rt_enum_check_variant(v, Option, Some): BoxFloat(payload bits)
     /// else: v` -- an `f64?` value in its raw (tagged-float or nil) form.
-    fn f64_option_some_as_tagged_float(&mut self, value: VReg) -> MirLowerResult<VReg> {
+    fn f64_option_some_as_tagged_float(&mut self, value: VReg, track: bool) -> MirLowerResult<(VReg, Option<VReg>)> {
         use crate::mir::effects::LocalKind;
         use crate::mir::function::MirLocal;
 
         let some_disc = Self::enum_variant_discriminant("Some");
-        let (slot_addr, then_id, else_id, merge_id) = self.with_func(|func, current_block| {
+        let (slot_addr, token_addr, then_id, else_id, merge_id) = self.with_func(|func, current_block| {
             let id_reg = func.new_vreg();
             let disc_reg = func.new_vreg();
             let is_some = func.new_vreg();
@@ -616,6 +621,24 @@ impl<'a> MirLowerer<'a> {
                 is_ghost: false,
             });
             let addr = func.new_vreg();
+            // A pass-through tagged float belongs to the caller. Its branch
+            // leaves zero in the token slot; only Some's fresh box writes it.
+            let token_addr = track.then(|| {
+                let index = func.params.len() + func.locals.len();
+                func.locals.push(MirLocal {
+                    name: format!("$f64_opt_token_{index}"),
+                    ty: TypeId::I64,
+                    kind: LocalKind::Local,
+                    is_ghost: false,
+                });
+                let slot = func.new_vreg();
+                let zero = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr { dest: slot, local_index: index });
+                block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+                block.instructions.push(MirInst::Store { addr: slot, value: zero, ty: TypeId::I64 });
+                slot
+            });
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::ConstInt { dest: id_reg, value: 1 });
             block.instructions.push(MirInst::ConstInt {
@@ -639,13 +662,14 @@ impl<'a> MirLowerer<'a> {
                 then_block: then_id,
                 else_block: else_id,
             };
-            (addr, then_id, else_id, merge_id)
+            (addr, token_addr, then_id, else_id, merge_id)
         })?;
         self.set_current_block(then_id)?;
         self.with_func(|func, current_block| {
             let bits = func.new_vreg();
             let float = func.new_vreg();
             let boxed = func.new_vreg();
+            let token_slot = token_addr.map(|addr| (func.new_vreg(), addr));
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Call {
                 dest: Some(bits),
@@ -663,6 +687,14 @@ impl<'a> MirLowerer<'a> {
                 dest: boxed,
                 value: float,
             });
+            if let Some((token, addr)) = token_slot {
+                block.instructions.push(MirInst::Call {
+                    dest: Some(token),
+                    target: CallTarget::from_name("rt_float_unscoped_token"),
+                    args: vec![boxed],
+                });
+                block.instructions.push(MirInst::Store { addr, value: token, ty: TypeId::I64 });
+            }
             block.instructions.push(MirInst::Store {
                 addr: slot_addr,
                 value: boxed,
@@ -687,7 +719,12 @@ impl<'a> MirLowerer<'a> {
                 addr: slot_addr,
                 ty: TypeId::ANY,
             });
-            dest
+            let token = token_addr.map(|addr| {
+                let token = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Load { dest: token, addr, ty: TypeId::I64 });
+                token
+            });
+            (dest, token)
         })
     }
 
@@ -1299,25 +1336,6 @@ impl<'a> MirLowerer<'a> {
             // because functions were registered with all params but calls tried to inject again
 
             self.coerce_args_for_bool_params(callee, args, &mut arg_regs)?;
-            let fresh_float_args = if self.extern_fn_name_set.contains(name.as_str()) {
-                self.box_args_for_any_params(callee, args, &mut arg_regs)?;
-                self.mark_extern_scalar_out_slots(args, &arg_regs)?;
-                Vec::new()
-            } else {
-                // Before boxing: a struct argument is a heap word either way.
-                // A plain call routed to a struct instantiation of a generic fn
-                // is copied once, by that body's entry copy (not here too).
-                let copy_callee = if self.private_dup_overloads.contains_key(name.as_str())
-                    || !self.hir_functions_by_name.get(name.as_str()).is_some_and(|f| !f.generic_params.is_empty())
-                {
-                    name.to_string()
-                } else {
-                    self.specialize_named_call(name, args, Some(expr_ty), &[])
-                };
-                self.copy_struct_args_for_erased_params(&copy_callee, args, &mut arg_regs)?;
-                self.box_args_for_any_params_tracking_floats(callee, args, &mut arg_regs)?
-            };
-
             // Colliding private helpers were emitted under mangled names (see
             // `private_dup_overloads`): resolve this call site to the variant
             // whose parameter types exactly match the argument types. No exact
@@ -1472,6 +1490,28 @@ impl<'a> MirLowerer<'a> {
                      parameters were summarized as borrowed"
                 )));
             }
+            let release_tokens = if self.extern_fn_name_set.contains(name.as_str()) {
+                self.box_args_for_any_params(callee, args, &mut arg_regs)?;
+                self.mark_extern_scalar_out_slots(args, &arg_regs)?;
+                Vec::new()
+            } else {
+                // Before boxing: a struct argument is a heap word either way.
+                // A plain call routed to a struct instantiation of a generic fn
+                // is copied once, by that body's entry copy (not here too).
+                let copy_callee = if self.private_dup_overloads.contains_key(name.as_str())
+                    || !self.hir_functions_by_name.get(name.as_str()).is_some_and(|f| !f.generic_params.is_empty())
+                {
+                    name.to_string()
+                } else {
+                    self.specialize_named_call(name, args, Some(expr_ty), &[])
+                };
+                self.copy_struct_args_for_erased_params(&copy_callee, args, &mut arg_regs)?;
+                let release_for = (self.struct_releases && dup_resolved.is_none() && specialized_call_target == call_target_name)
+                    .then_some(name.as_str());
+                let params = self.callee_param_types(callee);
+                self.coerce_args_for_param_slots_impl(&params, args, &mut arg_regs, true, release_for)?
+            };
+
             // Todo 1125: a fresh text argument only this call holds, passed
             // unconverted to a parameter every definition of `name` only
             // reads (`BorrowSummary::text_param_borrows`), dies with the call.
@@ -1507,32 +1547,15 @@ impl<'a> MirLowerer<'a> {
                         ty: TypeId::STRING,
                     });
                 }
+                for token in release_tokens {
+                    block.instructions.push(MirInst::Call {
+                        dest: None,
+                        target: CallTarget::from_name("rt_float_release_fresh"),
+                        args: vec![token],
+                    });
+                }
                 dest
             })?;
-            if self.struct_releases
-                && !fresh_float_args.is_empty()
-                && dup_resolved.is_none()
-                && specialized_call_target == call_target_name
-                && !self.extern_fn_name_set.contains(name.as_str())
-            {
-                let release_regs: Vec<VReg> = fresh_float_args
-                    .into_iter()
-                    .filter(|(pos, _)| self.borrow_summary.any_param_non_escaping(name, *pos, args.len()))
-                    .map(|(_, reg)| reg)
-                    .collect();
-                if !release_regs.is_empty() {
-                    self.with_func(|func, current_block| {
-                        let block = func.block_mut(current_block).unwrap();
-                        for reg in release_regs {
-                            block.instructions.push(MirInst::Call {
-                                dest: None,
-                                target: CallTarget::from_name("rt_float_release_fresh"),
-                                args: vec![reg],
-                            });
-                        }
-                    })?;
-                }
-            }
             // Recorded only when the call went to `name` itself (or the
             // `$dupN` definition of it that matches the arguments).
             self.last_plain_call = (specialized_call_target == call_target_name).then(|| (name.clone(), dest));
