@@ -40,6 +40,27 @@
 #include <wchar.h>
 #include <windows.h>
 
+/* Match the Git Bash /tmp mount before CRT or Win32 file operations.
+ * Input is length-delimited. Return 0 for a different mount, 1 for a
+ * complete rewrite, -1 when the destination cannot hold the mapped path. */
+static inline int rt_win_map_tmp(const char* path, size_t len, char* out, size_t cap) {
+    if (len < 4 || memcmp(path, "/tmp", 4) || (len > 4 && path[4] != '/')) return 0;
+    const char* temp = getenv("TEMP");
+    if (!temp || !*temp) return 0;
+    size_t base = strlen(temp);
+    while (base && (temp[base - 1] == '/' || temp[base - 1] == '\\')) --base;
+    if (!base) return 0;
+    size_t tail = len - 4;
+    /* C: alone denotes the drive's current directory, not its root. */
+    int root = !tail && base == 2 && temp[1] == ':' && temp[base] != 0;
+    if (base >= cap || tail + root >= cap - base) return -1;
+    memcpy(out, temp, base);
+    if (root) out[base++] = '\\';
+    memcpy(out + base, path + 4, tail);
+    out[base + tail] = '\0';
+    return 1;
+}
+
 static inline wchar_t* rt_win_long_path_widen(const char* path) {
     static const wchar_t sep = (wchar_t)92;
     int wide_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);

@@ -17456,10 +17456,17 @@ static char* rt_core_string_to_cpath(int64_t value);
  * That is the rt_file_is_char_device defect (fixed 81fca37cdd4); every rt_*
  * path entry point must copy through this helper before calling libc.
  * ------------------------------------------------------------------------- */
+#if defined(_WIN32)
+#include "platform/runtime_win_long_path.h"
+#endif
 #define RT_TEXT_PATH_MAX 4096
 static int rt_text_arg_to_path(const uint8_t* ptr, uint64_t len, char* buf, size_t buf_size) {
     if (!ptr && len != 0) return 0;
     if (len >= (uint64_t)buf_size) return 0;
+#if defined(_WIN32)
+    int mapped = rt_win_map_tmp((const char*)ptr, (size_t)len, buf, buf_size);
+    if (mapped != 0) return mapped > 0;
+#endif
     if (len != 0) memcpy(buf, ptr, (size_t)len);
     buf[(size_t)len] = '\0';
     return 1;
@@ -17504,9 +17511,6 @@ SPL_CORE_C_WEAK double rt_time_now_seconds_f64(void) {
 }
 #endif /* !SIMPLE_RUNTIME_TIMESTAMP_OWNER */
 
-#if defined(_WIN32)
-#include "platform/runtime_win_long_path.h"
-#endif
 
 /* Same POSIX file-deletion semantics as runtime.c's rt_remove, but NOT its
  * `const char* path` signature: `extern fn rt_remove(path: text) -> i64`
@@ -22634,10 +22638,21 @@ static int rt_core_file_write_data(
     const char* mode
 ) {
     if (!path_ptr || (!data && data_len != 0) || path_len > SIZE_MAX - 1) return 0;
-    char* path = rt_core_text_arg_to_cstr(path_ptr, path_len);
-    if (!path) return 0;
-    FILE* f = rt_crt_fopen(path, mode);
-    free(path);
+    FILE* f;
+#if defined(_WIN32)
+    char mapped[RT_TEXT_PATH_MAX];
+    int status = rt_win_map_tmp((const char*)path_ptr, (size_t)path_len, mapped, sizeof(mapped));
+    if (status < 0) return 0;
+    if (status > 0) {
+        f = rt_crt_fopen(mapped, mode);
+    } else
+#endif
+    {
+        char* path = rt_core_text_arg_to_cstr(path_ptr, path_len);
+        if (!path) return 0;
+        f = rt_crt_fopen(path, mode);
+        free(path);
+    }
     if (!f) return 0;
     size_t written = fwrite(data, 1, (size_t)data_len, f);
     fclose(f);
