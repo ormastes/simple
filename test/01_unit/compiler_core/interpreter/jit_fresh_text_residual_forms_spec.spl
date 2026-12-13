@@ -198,6 +198,27 @@ fn local_user_slice(w: text) -> i64:
     val t = cut(0)
     t.len()
 
+fn select_alias_reader(keep: bool) -> fn(text) -> i64:
+    if keep:
+        val f: fn(text) -> i64 = \s:
+            val t = s
+            STASH.push(t)
+            return t.len()
+        return f
+    val f: fn(text) -> i64 = \s:
+        val t = s
+        return t.len()
+    f
+fn call_selected_reader(keep: bool, w: text, n: i64) -> i64:
+    val selected = select_alias_reader(keep)
+    val alias = selected
+    var i = 0
+    var acc = 0
+    while i < n:
+        acc = acc + alias(w.substring(0)) + alias(bang(w))
+        i = i + 1
+    acc
+
 describe "seed JIT frees residual fresh-text forms (todo 1125)":
     it "count needle and replace pattern/replacement from fresh calls":
         step("Verify: 1000 iterations leave the live-string count flat")
@@ -353,3 +374,20 @@ describe "seed JIT frees residual fresh-text forms (todo 1125)":
         val after_user = live_strings()
         expect(size).to_equal(3)
         expect(after_user >= before_user).to_equal(true)
+
+    it "releases text read through a factory-returned callback's private alias":
+        step("Apply the returned reader to fresh slices and concatenations")
+        val w = "a" + "b"
+        val before = live_strings()
+        expect(call_selected_reader(false, w, 1000)).to_equal(5000)
+        expect(live_strings() - before <= 10).to_equal(true)
+        step("Select the retaining target through the same alias and call sites")
+        STASH = []
+        val before_keep = live_strings()
+        expect(call_selected_reader(true, w, 2)).to_equal(10)
+        expect(STASH.len()).to_equal(4)
+        expect(live_strings() - before_keep >= 4).to_equal(true)
+        step("Select a fresh reader again after the retaining call")
+        val again = live_strings()
+        expect(call_selected_reader(false, w, 100)).to_equal(500)
+        expect(live_strings() - again <= 10).to_equal(true)
