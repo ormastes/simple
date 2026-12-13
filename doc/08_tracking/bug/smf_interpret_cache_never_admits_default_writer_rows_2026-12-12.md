@@ -215,3 +215,12 @@ The options, each a design choice, not taken here:
 3. **Start the watcher daemon** (`watcher_daemon_start`, no caller today)
    from a command such as `simple watch`. This also needs a liveness and
    lifecycle owner.
+
+### Manifest directory regression
+
+The writer derived an incorrect manifest location for UTF-8 directories and
+Windows separators. A focused Cranelift probe reproduced both failures.
+After switching to a byte-based directory split, all six path cases in
+`smf_manifest_path_spec.spl` passed through the extracted production helpers.
+This covers manifest placement only. TODO 1213 remains open pending deployed
+callable-entry evidence and a real watcher caller.
