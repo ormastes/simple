@@ -472,3 +472,20 @@ do not run a Windows build, kernel matrix or full six-root compiler job.
 The separate receiver admission contract still fails on the missing
 LLVM probe call in bootstrap-from-scratch.sh. The base revision lacks
 that call too. TODO 1281 tracks bootstrap integration and provenance.
+
+## 2026-12-14 Five remaining scan findings outside the baseline
+
+The full scan passed across 238 guards, with 37 existing baseline entries
+and zero new findings. TODO 1277 remains open for those entries and the
+separate PID and unsafe-call drift.
+
+The uncached C syntax check on 1be5ebad8aa compiled 470 files and skipped
+32 for unavailable dependencies. The first run had failed on four vector
+sources and one freestanding probe under the host target. The check now
+selects NEON and RVV targets explicitly and exercises the UART probe for
+ARM32, AArch64 and RISC-V. Three independent branch mutations failed as
+expected. Eight C inventory controls and 28 PR-fast controls passed.
+
+Eight macOS evidence controls, eleven guest-script controls and thirty
+RISC-V render self-test fixtures passed. These cover the checkers only.
+No VM, real display, notarization or signing service was used.

@@ -38,9 +38,51 @@ nonnegative RSS growth shall be at most 10% of baseline RSS
 EOF
 
 sha256_file() {
-    if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
-    else sha256sum "$1" | awk '{print $1}'; fi
+    if command -v shasum >/dev/null 2>&1; then
+        sum=$(shasum -a 256 "$1") || return 1
+    else
+        sum=$(sha256sum "$1") || return 1
+    fi
+    digest=${sum%% *}
+    case "$digest" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+    [ "${#digest}" -eq 64 ] || return 1
+    printf '%s\n' "$digest"
 }
+
+inventory_error() {
+    echo "M5 ERROR — nothing was checked ($*)" >&2
+    exit 2
+}
+
+write_evidence_inventory() (
+    cd "$1" || inventory_error "missing evidence directory"
+    find . -type f ! -name status.env ! -name evidence-files.sha256 -print >"$work/evidence.paths" ||
+        inventory_error "evidence traversal failed"
+    LC_ALL=C sort "$work/evidence.paths" >"$work/evidence.sorted" || inventory_error "evidence sort failed"
+    files=0
+    while IFS= read -r path; do
+        digest=$(sha256_file "$path") || inventory_error "cannot hash $path"
+        printf '%s\t%s\n' "$path" "$digest" || inventory_error "cannot record $path"
+        files=$((files + 1))
+    done <"$work/evidence.sorted" >"$work/evidence.next"
+    [ "$files" -gt 0 ] || inventory_error "empty evidence inventory"
+    mv "$work/evidence.next" evidence-files.sha256 || inventory_error "cannot publish evidence manifest"
+    echo "$files"
+)
+
+only_candidate() {
+    find "$1" -mindepth 1 -maxdepth 1 -type d -print >"$work/candidates" ||
+        inventory_error "candidate traversal failed: $1"
+    selected=
+    while IFS= read -r path; do
+        [ -d "$path" ] || inventory_error "invalid candidate: $path"
+        [ -z "$selected" ] || inventory_error "ambiguous candidates: $1"
+        selected=$path
+    done <"$work/candidates"
+    [ -n "$selected" ] || inventory_error "missing candidate: $1"
+    printf '%s\n' "$selected"
+}
+
 cat >"$work/bin/lipo" <<'EOF'
 #!/bin/sh
 if [ "$1" = -archs ]; then sed -n 's/^ARCHS=//p' "$2"; exit 0; fi
@@ -299,9 +341,11 @@ same_byte_source=checker-owned-copy-of-live-baseline
 EOF
     printf 'Xcode 16.0\nBuild version 16A000\n' >"$evidence_dir/xcode-version.log"
     printf 'Apple clang version 16.0.0\n' >"$evidence_dir/clang-version.log"
-    (cd "$evidence_dir" && find . -type f ! -name status.env ! -name evidence-files.sha256 -print | LC_ALL=C sort | while IFS= read -r evidence_file; do
-        printf '%s\t%s\n' "$evidence_file" "$(sha256_file "$evidence_file")"
-    done) >"$evidence_dir/evidence-files.sha256"
+    evidence_files=$(write_evidence_inventory "$evidence_dir") || exit 2
+    case "$arch" in
+        arm64) arm_files=$evidence_files ;;
+        x86_64) x86_files=$evidence_files ;;
+    esac
     cat >"$receipt" <<EOF
 schema=macos-m4-qualification-v1
 status=PASS
@@ -508,8 +552,7 @@ expect_reject same-run-duplication compose_with_runs 2001 2001 "$work/same-run"
 expect_reject prebuilt-helper-override env M5_LIPO="$work/bin/lipo" sh "$root/scripts/release/macos-universal-m5.shs" --compose
 
 compose "$work/out"
-candidate_dir=$(find "$work/out/universal" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-[ -n "$candidate_dir" ] || { echo "M5 self-test FAIL: no universal candidate" >&2; exit 1; }
+candidate_dir=$(only_candidate "$work/out/universal") || exit 2
 expect_reject unsigned-promotion m5 --promote --candidate-dir="$candidate_dir" --pointer="$work/current"
 expect_reject portable-as-native-proof m5 --verify-native --candidate-dir="$candidate_dir" --arch=arm64 --out-receipt="$work/not-native.env"
 
@@ -544,8 +587,7 @@ grep -Fxq status=PORTABLE_STRUCTURAL_VERIFIED "$work/verified.env"
 grep -Fxq signing_authorized=false "$work/verified.env"
 
 m5 --sign-notarize --candidate-dir="$candidate_dir" --verification-receipt="$work/verified.env" --arm64-verification="$work/arm64-verify.env" --x86_64-verification="$work/x86_64-verify.env" --signing-identity=test-identity --notary-profile=test-profile --output-root="$work/out"
-signed_dir=$(find "$work/out/signed" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-[ -n "$signed_dir" ] || { echo "M5 self-test FAIL: no signed candidate" >&2; exit 1; }
+signed_dir=$(only_candidate "$work/out/signed") || exit 2
 signed_candidate_sha=$(awk -F= '$1 == "candidate_sha256" { print $2 }' "$signed_dir/signed.env")
 signed_receipt_sha=$(sha256_file "$signed_dir/signed.env")
 signed_executable_sha=$(sha256_file "$signed_dir/SimpleCompiler.app/Contents/MacOS/simple")
@@ -645,5 +687,6 @@ expect_reject promotion-cas-replay m5 --promote --candidate-dir="$signed_dir" \
   --arm64-post-sign-verification="$work/arm64-post-sign.env" \
   --x86_64-post-sign-verification="$work/x86_64-post-sign.env" \
   --expected-current=NONE --pointer="$work/current" --out-receipt="$work/replay.env"
-echo "M5 portable structural self-test PASS: wrong/missing/same slice, canonical policy recomputation, exact workflow/artifact binding, full content-addressed M4 evidence retention, candidate-bound child identity, live provider/archive and same-byte mutation-red, target/SDK propagation drift, malformed retained Xcode/clang identity, retained M4 evidence mutation, forged workflow run/attempt/artifact receipt, prebuilt helper, stale signature/ticket/verification handoff, wrong signing order, fake native proof, Gatekeeper failure, unsigned promotion, full bundle mutation, rebuild, post-sign receipt gate, CAS pointer-only promotion and replay rejection"
+files=$((arm_files + x86_files))
+echo "M5 portable structural self-test PASS: files=$files checked. wrong/missing/same slice, canonical policy recomputation, exact workflow/artifact binding, full content-addressed M4 evidence retention, candidate-bound child identity, live provider/archive and same-byte mutation-red, target/SDK propagation drift, malformed retained Xcode/clang identity, retained M4 evidence mutation, forged workflow run/attempt/artifact receipt, prebuilt helper, stale signature/ticket/verification handoff, wrong signing order, fake native proof, Gatekeeper failure, unsigned promotion, full bundle mutation, rebuild, post-sign receipt gate, CAS pointer-only promotion and replay rejection"
 echo "M5 native status: BLOCKED (requires two distinct retained native M4 workflow artifacts, arm64+x86_64 runners, and real Apple signing/notary services)"

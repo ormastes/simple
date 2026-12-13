@@ -634,9 +634,29 @@ grep -aqF "$NONCE" "$IMG" \
 # cannot be mistaken for this run's output.
 rm -f "$ROW_LOG" "$PPM" "$QMP_SOCK"
 [ ! -e "$PPM" ] || nothing "could not clear the screendump target $PPM before boot"
-if [ -d "$WORK" ] && grep -rlaF "$NONCE" "$WORK" >/dev/null 2>&1; then
-    nothing "a pre-boot artifact under $WORK already carries this run's nonce — refusing to measure a dirty run directory"
-fi
+# A fresh directory can legitimately be empty. Count the positive image
+# check separately from every regular file scanned for nonce reuse.
+check_nonce_inventory() {
+    [ -d "$WORK" ] && [ ! -L "$WORK" ] || nothing "invalid run directory"
+    markers=$(find "$WORK" -type f -exec sh -c '
+        nonce=$1
+        shift
+        for path do
+            if grep -aF -- "$nonce" "$path" >/dev/null; then
+                printf X || exit 2
+            else
+                [ "$?" -eq 1 ] || exit 2
+                printf . || exit 2
+            fi
+        done
+    ' sh "$NONCE" {} +) || nothing "incomplete pre-boot artifact scan"
+    case "$markers" in
+        *X*) nothing "a pre-boot artifact under $WORK already carries this run's nonce — refusing to measure a dirty run directory" ;;
+    esac
+    checked_files=${#markers}
+    echo "OK — $checked_files pre-boot files checked for nonce reuse" >&2
+}
+check_nonce_inventory
 
 BIOS_MODE="fw_payload"
 BIOS_ARG=""

@@ -154,13 +154,14 @@ resolve_gnu_timeout() {
         command -v gtimeout
         return 0
     fi
-    if command -v timeout >/dev/null 2>&1; then
-        _tp=$(command -v timeout)
+    for _timeout_name in gnutimeout timeout; do
+        command -v "$_timeout_name" >/dev/null 2>&1 || continue
+        _tp=$(command -v "$_timeout_name")
         _tv=$("$_tp" --version 2>/dev/null | head -n 1)
         case "$_tv" in
             *"GNU coreutils"*) printf '%s\n' "$_tp"; return 0 ;;
         esac
-    fi
+    done
     return 1
 }
 
@@ -452,25 +453,30 @@ main() {
         # never refuses. So `ls-tree` runs alone into its own temp file first,
         # its exit status is read on the very next line, and only a *known
         # good* ls-tree output is then filtered/sorted.
-        git -C "$ROOT" ls-tree -r --name-only "$HEAD_SHA" -- src test > "$W/tracked_spl_all" 2>/dev/null
+        git -C "$ROOT" -c core.quotePath=false ls-tree -r --name-only "$HEAD_SHA" -- src test > "$W/tracked_spl_all" 2>/dev/null
         _lstd_rc=$?
         [ "$_lstd_rc" -eq 0 ] || error_verdict "git ls-tree for tracked .spl directories failed (exit $_lstd_rc)"
-        grep '\.spl$' "$W/tracked_spl_all" | sed 's#/[^/]*$##' | sort -u > "$W/tracked_spl_dirs"
-        _ignored_spl=$(git -C "$ROOT" ls-files --others --ignored --exclude-standard -- 'src/*.spl' 'test/*.spl' 2>/dev/null)
-        _ig_rc=$?
-        [ "$_ig_rc" -eq 0 ] || error_verdict "git ls-files --others --ignored --exclude-standard failed (exit $_ig_rc)"
-        if [ -n "$_ignored_spl" ]; then
-            _hazard=$(printf '%s\n' "$_ignored_spl" | awk -v dirs="$W/tracked_spl_dirs" '
-                BEGIN { while ((getline d < dirs) > 0) trackeddir[d] = 1 }
-                {
-                    f = $0; dir = f
-                    sub(/\/[^\/]*$/, "", dir)
-                    if (dir in trackeddir) print f
-                }
-            ')
-            [ -z "$_hazard" ] ||
-                error_verdict "gitignored .spl file(s) sit in a directory that also holds tracked .spl — invisible to git status but importable locally, so a receipt could bind a HEAD tree missing them: $(printf '%s' "$_hazard" | tr '\n' ' ')"
-        fi
+        # Quoted paths cannot safely be compared as line-oriented directory
+        # names. Refuse unrepresentable paths instead of losing a sibling.
+        awk '
+            /^"/ { exit 2 }
+            /[.]spl$/ { sub(/\/[^/]*$/, ""); print }
+        ' "$W/tracked_spl_all" >"$W/tracked_dirs_raw" ||
+            error_verdict "cannot extract tracked directories from git ls-tree"
+        sort -u "$W/tracked_dirs_raw" > "$W/tracked_spl_dirs" ||
+            error_verdict "cannot sort tracked directories"
+        _dir_count=$(awk 'END {print NR+0}' "$W/tracked_spl_dirs") || error_verdict "cannot count tracked directories"
+        [ "$_dir_count" -gt 0 ] || error_verdict "git ls-tree returned no tracked Simple directories"
+        git -C "$ROOT" -c core.quotePath=false ls-files --others --ignored --exclude-standard -- 'src/*.spl' 'test/*.spl' >"$W/ignored_spl" ||
+            error_verdict "git ls-files --others --ignored --exclude-standard failed"
+        _hazard=$(awk '
+            NR == FNR { trackeddir[$0] = 1; next }
+            /^"/ { exit 2 }
+            { f = $0; sub(/\/[^/]*$/, ""); if ($0 in trackeddir) print f }
+        ' "$W/tracked_spl_dirs" "$W/ignored_spl") || error_verdict "cannot compare ignored and tracked directories"
+        [ -z "$_hazard" ] ||
+            error_verdict "gitignored .spl file(s) sit in a directory that also holds tracked .spl — invisible to git status but importable locally, so a receipt could bind a HEAD tree missing them: $_hazard"
+        echo "OK — $_dir_count tracked Simple directories checked for ignored siblings" >&2
         # Residual, reported rather than fixed here: .gitignore:110's blanket
         # `build/` pattern is the underlying hazard for a NEW build/ or tmp/
         # subdirectory added inside any tracked package with no negation of
@@ -485,7 +491,7 @@ main() {
     git -C "$ROOT" diff --no-renames --name-only --diff-filter=ACM "$BASE_SHA" "$HEAD_SHA" > "$W/changed_all"
     _diff_rc=$?
     [ "$_diff_rc" -eq 0 ] || error_verdict "git diff $BASE_SHA $HEAD_SHA failed (exit $_diff_rc)"
-    git -C "$ROOT" diff --no-renames --name-only --diff-filter=D "$BASE_SHA" "$HEAD_SHA" > "$W/deleted"
+    git -C "$ROOT" diff --no-renames --name-only --diff-filter=D "$BASE_SHA" "$HEAD_SHA" > "$W/deleted" || error_verdict "deleted file inventory failed"
     grep -v -e '^src/compiler_rust/vendor/' -e '^src/runtime/vendor/' "$W/changed_all" > "$W/changed"
     NCHANGED=$(awk 'END {print NR+0}' "$W/changed")
     NDELETED=$(awk 'END {print NR+0}' "$W/deleted")
@@ -521,7 +527,7 @@ main() {
     git -C "$ROOT" ls-tree -r --name-only "$HEAD_SHA" -- test/01_unit test/03_system > "$W/tree_all"
     _lt_rc=$?
     [ "$_lt_rc" -eq 0 ] || error_verdict "git ls-tree failed (exit $_lt_rc)"
-    grep '_spec\.spl$' "$W/tree_all" > "$W/tree"
+    grep '_spec\.spl$' "$W/tree_all" > "$W/tree" || error_verdict "no readable spec inventory in git ls-tree"
     git -C "$ROOT" grep -I -E -o '^[[:space:]]*((pub|export) )?use [A-Za-z0-9_.]+' "$HEAD_SHA" \
         -- 'test/01_unit/*_spec.spl' 'test/03_system/*_spec.spl' > "$W/uses_raw"
     _gg_rc=$?
@@ -1076,6 +1082,17 @@ EOF
         else
             st_bad=$((st_bad + 1)); printf 'selftest: BAD S17 failing ls-tree (rc %s, want 2) -> %s\n' "$_s17_rc" "$_s17_last"
         fi
+        sed 's/exit 128/exit 0/' "$T/binshim/git" >"$T/binshim/empty"
+        mv "$T/binshim/empty" "$T/binshim/git"
+        chmod +x "$T/binshim/git"
+        _empty_out=$(PATH="$T/binshim:$PATH" sh "$SELF" --root "$R" --range "$BASE..HEAD" --simple-bin "$FAKE" --jobs 2 \
+            --sign-key "$T/s17key" --sign-identity s17@fixture 2>&1)
+        _empty_rc=$?
+        if [ "$_empty_rc" -eq 2 ] && printf '%s\n' "$_empty_out" | grep -q 'no tracked Simple directories'; then
+            st_ok=$((st_ok + 1)); echo "selftest: ok  S18 empty tracked inventory refuses to sign"
+        else
+            st_bad=$((st_bad + 1)); echo "selftest: BAD S18 empty tracked inventory: $_empty_out"
+        fi
     else
         st_bad=$((st_bad + 1)); printf 'selftest: BAD S17 failing-ls-tree guard not exercised (ssh-keygen missing)\n'
     fi
@@ -1216,7 +1233,7 @@ case "$BUDGET" in ''|*[!0-9]*|0) error_verdict "--budget must be a positive inte
 TIMEOUT_BIN=$(resolve_gnu_timeout)
 _resolve_rc=$?
 [ "$_resolve_rc" -eq 0 ] && [ -n "$TIMEOUT_BIN" ] ||
-    error_verdict "a GNU coreutils timeout is required: neither gtimeout nor a timeout reporting \"GNU coreutils\" in --version was found on PATH (on Windows, C:\\Windows\\System32\\timeout.exe does not qualify and must not shadow a real one)"
+    error_verdict "a GNU coreutils timeout is required: neither gtimeout nor a gnutimeout or timeout reporting \"GNU coreutils\" in --version was found on PATH (on Windows, C:\\Windows\\System32\\timeout.exe does not qualify and must not shadow a real one)"
 TIMEOUT_GRACE=5
 if [ -z "$JOBS" ]; then
     _pr_fast_load_host_lib || error_verdict "missing scripts/lib/host.shs"
