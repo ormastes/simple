@@ -3,7 +3,7 @@
 # publication requires a separate trusted credential/protection owner.
 # Scratch parents must be trusted against concurrent same-name replacement.
 # Process/output/history bounds do not establish a Git pack disk quota.
-use app.io.mod.{process_run_bounded, dir_remove_all}
+use app.io.mod.{process_run_bounded, dir_remove_all, thread_sleep_ms}
 use app.io.file_ops.{secure_temp_dir_raw, file_write_bytes}
 use std.common.text_bytes.{text_to_utf8_bytes}
 use std.nogc_sync_mut.io.path_identity.{HostFinalPath, path_final_existing, path_identity_same, path_identity_contains}
@@ -190,6 +190,16 @@ fn _receipt_index_scope(request: DbReceiptIndexGitRequest, local_write: bool) ->
         if (_receipt_index_git(request.remote, ["rev-parse", "--is-bare-repository"], 256)?).trim() != "true": return Err("SCVDB_INDEX_LOCAL_REMOTE_REQUIRED")
     Ok(parent)
 
+# Windows can refuse the final rmdir for a moment after a git child exits
+# (observed: scratch left empty, SCVDB_INDEX_CLEANUP). Retry a bounded number
+# of times, re-proving the scratch identity before every attempt; fail closed.
+fn _receipt_index_remove_scratch(scratch: text, identity: HostFinalPath) -> Result<bool, text>:
+    for attempt in 0..5:
+        if attempt > 0: thread_sleep_ms(100 * attempt)
+        if not dir_is_real_no_follow(scratch) or not path_identity_same(identity, path_final_existing(scratch)?): return Err("SCVDB_INDEX_CLEANUP_SCOPE")
+        if dir_remove_all(scratch): return Ok(true)
+    Err("SCVDB_INDEX_CLEANUP")
+
 fn _receipt_index_effect(request: DbReceiptIndexGitRequest, local_write: bool) -> Result<DbReceiptIndexGitProof, text>:
     val parent = _receipt_index_scope(request, local_write)?
     val reference = db_receipt_index_ref(request.receipt.namespace, request.receipt.epoch)?
@@ -203,8 +213,7 @@ fn _receipt_index_effect(request: DbReceiptIndexGitRequest, local_write: bool) -
             if local_write: result = _receipt_index_write(request, scratch, reference)
             else: result = _receipt_index_proof(request, scratch, reference)
         Err(reason): result = Err(reason)
-    if not dir_is_real_no_follow(scratch) or not path_identity_same(identity, path_final_existing(scratch)?): return Err("SCVDB_INDEX_CLEANUP_SCOPE")
-    if not dir_remove_all(scratch): return Err("SCVDB_INDEX_CLEANUP")
+    _receipt_index_remove_scratch(scratch, identity)?
     result
 
 fn db_receipt_index_git_read(request: DbReceiptIndexGitRequest) -> Result<DbReceiptIndexGitProof, text>:
@@ -260,8 +269,7 @@ fn _receipt_index_tip_effect(request: DbReceiptIndexGitRequest, batch_id: text) 
     val identity = path_final_existing(scratch)?
     if identity.path != scratch or not path_identity_contains(parent, identity) or not scratch.starts_with(parent.path + "/scv-receipt-tip-"): return Err("SCVDB_INDEX_SCRATCH")
     val result = _receipt_index_tip_read(request, scratch, anchor.index_head, batch_id)
-    if not dir_is_real_no_follow(scratch) or not path_identity_same(identity, path_final_existing(scratch)?): return Err("SCVDB_INDEX_CLEANUP_SCOPE")
-    if not dir_remove_all(scratch): return Err("SCVDB_INDEX_CLEANUP")
+    _receipt_index_remove_scratch(scratch, identity)?
     result
 
 fn db_receipt_index_git_tip(request: DbReceiptIndexGitRequest) -> Result<DbReceiptIndexGitTip, text>:
