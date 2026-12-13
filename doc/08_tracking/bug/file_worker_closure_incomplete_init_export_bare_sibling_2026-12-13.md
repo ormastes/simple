@@ -158,6 +158,56 @@ Things already ruled out:
      `driver_unit_tldr_imports_v1.spl` (`unit_tldr_surface_for_row_indexed_v1`),
      with tracing wired into the file-worker.
 
+## Residual investigation (2026-12-13, static + seed probes)
+
+The production trigger is still not proven. Four candidate causes were ruled
+out with throwaway probe specs on the Rust seed (`ff342f3001e9`):
+
+- **Export edges are planned.** `tldr_route_import_specs_v1(src, true)` on the
+  real lib `__init__.spl` emits `.severity`, `.span`, `.diagnostic_v1`, and
+  the other siblings. `unit_tldr_relative_module_id_v1(".severity", <abs init
+  path>)` returns `lib.common.diagnostics.severity`, and the compiler
+  `__init__` gives `compiler.common.diagnostics.severity`. Export-only
+  siblings do enter the unit TLDR frontier
+  (`driver_unit_tldr_imports_v1.spl:319-325, 442-450`).
+- **The inventory lookup does not collide.** Two lookups were probed:
+  - `unit_tldr_module_paths_v1` and `unit_tldr_module_path_for_v1` map
+    `lib.common.diagnostics.severity` to the lib path, whether the compiler
+    row is named `severity` or `compiler.common.diagnostics.severity`.
+  - Admitted logical ids are distinct: `compiler.common.diagnostics.severity`
+    and `lib.common.diagnostics.severity`.
+
+  A compiler row named `common.diagnostics.severity` *would* alias to
+  `lib.`/`std.common.diagnostics.severity`
+  (`module_surface_logical_alias_candidates_v1`). No source spells that name
+  (0 `use common.diagnostics` imports), so it was not pursued.
+- **The physical sibling name derives correctly.**
+  `module_relative_name_from_path(<snapshot>/src/lib/common/diagnostics/__init__.spl, ".severity")`
+  returns `lib.common.diagnostics.severity`.
+- **The route resolves for any registered spelling.** In
+  `module_surfaces_from_modules`, every name the lib sibling can be registered
+  under routes the `__init__` export to `lib.common.diagnostics.severity`. The
+  probe covered relative and absolute paths, `__init__` spelled `lib.` or
+  `std.` with the `.__init__` suffix, and the sibling spelled `lib.` or `std.`.
+  This held even with a bare `severity` alias on the compiler copy. A bare
+  package spelling for `__init__` (`std.common.diagnostics`) is rejected by
+  the registry, so it is not a route.
+
+So the cross-wire needs the lib sibling to be absent from the unit's frozen
+registry, not merely registered under an unexpected name. Candidates that
+remain unprobed (they need the real worker):
+
+- the row-to-plan binding `unit_tldr_surface_for_row_indexed_v1`, which takes
+  the first `by_module_name` hit before checking the path, so a row could bind
+  to another physical surface;
+- placeholder rows registered without a physical canonical name.
+
+**Trace route:** `SIMPLE_COMPILER_TRACE` is deliberately refused by the HIR
+worker env profile (`phase-c-backend-commands.shs` `env -i` allowlist;
+`worker_hir_profile_v1_spec.spl:331`). `SIMPLE_COMPILER_PHASE_PROFILE=1` is
+allowed and enables the same `missing-direct-edge` rows. Use it on the next
+admit run.
+
 ## Next step
 
 Make `SIMPLE_COMPILER_TRACE=1` (or a dedicated switch) reach the file-worker
