@@ -452,6 +452,11 @@ impl<'a> MirLowerer<'a> {
                     // `val y: f64 = 3` — the literal is a float constant.
                     let vreg = self.float_slot_from_int_literal(effective_declared_ty, val, raw_vreg)?;
                     let local_idx = *local_index;
+                    if self.slice_lambda_candidates.contains(&local_idx) && matches!(val.kind, HirExprKind::Lambda { .. })
+                        && self.closure_returns_fresh_slice(vreg)?
+                    {
+                        self.fresh_text_lambdas.insert(local_idx);
+                    }
                     let value_ty = if vreg != raw_vreg { effective_declared_ty } else { val.ty };
 
                     // Bug (seed_array_local_alias_cow_bypass_2026-07-17): `var c = arr`
@@ -3710,6 +3715,25 @@ impl<'a> MirLowerer<'a> {
                 });
             }
         })
+    }
+
+    /// Confirm the stored closure's outlined entry exits directly with the actual
+    /// fresh slicing call's register. Branches, coercions and other dispatches fail closed.
+    fn closure_returns_fresh_slice(&mut self, closure: VReg) -> MirLowerResult<bool> {
+        let result = self.with_func(|func, current| {
+            let entry = func.block(current)?.instructions.iter().rev().find_map(|inst| match inst {
+                MirInst::ClosureCreate { dest, body_block, .. } if *dest == closure => *body_block,
+                _ => None,
+            })?;
+            let body = func.block(entry)?;
+            let Terminator::Return(Some(returned)) = body.terminator else { return None; };
+            body.instructions.iter().find_map(|inst| match inst {
+                MirInst::Call { dest: Some(dest), target, .. }
+                    if *dest == returned && target.name() == "rt_string_slice_fresh" => Some(returned),
+                _ => None,
+            })
+        })?;
+        Ok(result.is_some_and(|reg| self.fresh_text_call_regs.contains(&reg)))
     }
 
     /// A `return` inside a lambda body (`\:` lambda, trailing block) leaves

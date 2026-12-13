@@ -1955,6 +1955,14 @@ fn compute_fresh_texts(
     fresh
 }
 
+#[derive(Default)]
+pub(super) struct FreshTextLambdas {
+    pub results: HashSet<usize>,
+    /// Prospective results until lowering checks the actual outlined slice call.
+    pub slice_candidates: HashSet<usize>,
+    pub borrowed: HashMap<usize, Vec<bool>>,
+}
+
 /// Todo 1125: locals bound exactly once, by `val f = \x: ...`, to a lambda
 /// whose every result is a fresh string or an interned literal, and only
 /// ever called afterwards (never reassigned, rebound or read as a value, so
@@ -1964,7 +1972,7 @@ fn compute_fresh_texts(
 pub(super) fn fresh_text_lambda_locals(
     func: &HirFunction,
     borrow: Option<&BorrowSummary>,
-) -> (HashSet<usize>, HashMap<usize, Vec<bool>>) {
+) -> FreshTextLambdas {
     fn leaves<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) -> bool {
         match &e.kind {
             HirExprKind::If {
@@ -2058,8 +2066,7 @@ pub(super) fn fresh_text_lambda_locals(
     let mut u = Uses::default();
     walk_stmts(&func.body, &mut u);
     let nparams = func.params.len();
-    let mut out = HashSet::new();
-    let mut borrowed = HashMap::new();
+    let mut facts = FreshTextLambdas::default();
     for (idx, lambda) in &u.lambdas {
         let HirExprKind::Lambda {
             body,
@@ -2084,7 +2091,20 @@ pub(super) fn fresh_text_lambda_locals(
             }
         };
         if fresh_result {
-            out.insert(*idx);
+            facts.results.insert(*idx);
+        } else if let HirExprKind::Block(stmts) = &body.kind {
+            if let [HirStmt::Return(Some(slice))] = stmts.as_slice() {
+                if matches!(&slice.kind, HirExprKind::MethodCall { receiver, method, args, .. }
+                    if method == "substring" && receiver.ty == TypeId::STRING
+                        && matches!(receiver.kind, HirExprKind::Local(_))
+                        && !args.is_empty() && args.len() <= 2
+                        && args.iter().all(|arg| matches!(arg.kind, HirExprKind::Integer(_))))
+                    && slice.ty == TypeId::STRING
+                    && borrow.is_some_and(|b| !b.shadows_fresh_text_method("substring"))
+                {
+                    facts.slice_candidates.insert(*idx);
+                }
+            }
         }
         if let Some(borrow) = borrow {
             let marks: Vec<bool> = param_local_indices
@@ -2092,11 +2112,11 @@ pub(super) fn fresh_text_lambda_locals(
                 .map(|&p| lambda_param_only_read(body, p, true, borrow))
                 .collect();
             if marks.iter().any(|&m| m) {
-                borrowed.insert(*idx, marks);
+                facts.borrowed.insert(*idx, marks);
             }
         }
     }
-    (out, borrowed)
+    facts
 }
 
 /// Todo 1125: for each once-bound, only-called lambda local, which of its
@@ -2329,11 +2349,9 @@ pub(crate) fn compute_array_move_sites(
     let mut handed_over = var_locals_of(func);
     // Todo 1125: `val t = f(x)` of a text-typed fresh-text lambda; lowering
     // confirms the call's own register (`fresh_text_call_regs`).
-    let (text_lambdas, _) = if borrow.is_some() {
-        fresh_text_lambda_locals(func, borrow)
-    } else {
-        (HashSet::new(), HashMap::new())
-    };
+    let lambda_facts = borrow.map(|b| fresh_text_lambda_locals(func, Some(b))).unwrap_or_default();
+    let mut text_lambdas = lambda_facts.results;
+    text_lambdas.extend(lambda_facts.slice_candidates);
     loop {
         let mut a = Analysis {
             registry,

@@ -414,6 +414,7 @@ pub struct MirLowerer<'a> {
     /// Todo 1125: lambda locals whose every call returns a fresh string
     /// (`array_move::fresh_text_lambda_locals`). Per function.
     pub(super) fresh_text_lambdas: HashSet<usize>,
+    pub(super) slice_lambda_candidates: HashSet<usize>,
     /// Todo 1125: per `fresh_text_lambdas` local, which parameters only read
     /// their argument (`array_move::fresh_text_lambda_borrowed_params`).
     pub(super) fresh_text_lambda_borrowed: HashMap<usize, Vec<bool>>,
@@ -725,6 +726,7 @@ impl<'a> MirLowerer<'a> {
             fresh_text_call_regs: HashSet::new(),
             fresh_text_receiver: None,
             fresh_text_lambdas: HashSet::new(),
+            slice_lambda_candidates: HashSet::new(),
             fresh_text_lambda_borrowed: HashMap::new(),
             push_chain_copy_head: None,
             last_plain_method: None,
@@ -838,6 +840,7 @@ impl<'a> MirLowerer<'a> {
             fresh_text_call_regs: HashSet::new(),
             fresh_text_receiver: None,
             fresh_text_lambdas: HashSet::new(),
+            slice_lambda_candidates: HashSet::new(),
             fresh_text_lambda_borrowed: HashMap::new(),
             push_chain_copy_head: None,
             last_plain_method: None,
@@ -4270,11 +4273,12 @@ impl<'a> MirLowerer<'a> {
             && !super::returned_struct_free::has_transient_scope_control(&func.body)
             && !super::array_move::stmts_have_bdd_example(&func.body);
         self.capture_snapshot_frees.clear();
-        (self.fresh_text_lambdas, self.fresh_text_lambda_borrowed) = if self.block_array_release {
-            super::array_move::fresh_text_lambda_locals(func, Some(&self.borrow_summary))
-        } else {
-            (HashSet::new(), HashMap::new())
-        };
+        let lambda_facts = self.block_array_release
+            .then(|| super::array_move::fresh_text_lambda_locals(func, Some(&self.borrow_summary)))
+            .unwrap_or_default();
+        self.fresh_text_lambdas = lambda_facts.results;
+        self.slice_lambda_candidates = lambda_facts.slice_candidates;
+        self.fresh_text_lambda_borrowed = lambda_facts.borrowed;
         self.struct_release_ready.clear();
         self.object_token_addresses.clear();
         self.closure_owned_results.clear();
