@@ -356,20 +356,21 @@ above. RC=3 has barely moved the idle rate.
 
 **`leaks` reports 0 leaks, but this proves nothing.** The immortal registry
 (`runtime_native.c:2383-2385`, `rt_core_register_immortal_ptr` at :3300)
-stores every object's address in `rt_core_immortal_shards[64]` (:2429), so
+stores every object's address in `rt_core_immortal_shards[64]` (:2430), so
 `leaks` sees every block as reachable whatever happens. The registry masks the
 leak. The real problem is objects that are never released. Objects leave the
-registry only through `rt_core_unregister_immortal_ptr` (:3443) or transient /
-scope reclaim (:3460-3505).
+registry through `rt_core_unregister_immortal_ptr` (:3445), transient /
+scope reclaim (`core_reclaim_tracked_object_locked`, :3461-3504), the RC
+free path (:12747), or the closure free paths (:15876, :15936).
 
 Top growth sources (call tree; stacks are only one Simple frame deep; rates
 over 261 s):
 
 | ~MB/min | Simple caller | allocator | note |
 |---|---|---|---|
-| 1.5 | `utf8.char_from_code` (85,654 calls) | array helper next to `rt_string_bytes` | the local `[u8]` scratch array (`utf8.spl:411`; 48 B header + 32 B data); local `[u8]` temporaries never released |
+| 1.5 | `utf8.char_from_code` (85,654 live blocks) | array helper next to `rt_string_bytes` | the local `[u8]` scratch array (`utf8.spl:411`; 48 B header + 32 B data); local `[u8]` temporaries never released |
 | 1.2 | `text_bytes.text_byte_buffer` (3,612) | same helper, ~1.4 KB each, plus an `rt_enum_new` wrapper | byte buffers from `external_text` / `file_session_read_bounded_fd` |
-| 0.7 | (registry) | `calloc(cap+1, 8)`, cap 4096 (:3279) | the registry's own tables: 64 x 48 KB = `RT_CORE_IMMORTAL_SHARDS` 64 (:2407) |
+| 0.7 | (registry) | `calloc(cap+1, 8)`, cap 4096 (:3279) | the registry's own tables: 64 x 48 KB = `RT_CORE_IMMORTAL_SHARDS` 64 (:2408) |
 | 0.6 | `_paint`, `cs_frame_rows`, `terminal_get_size`, `make_style`, `cs_a2ui_tick` | small (~40 B) block at `+0xb67294` | struct/tuple temporaries |
 | 0.4 | `rt_string_bytes` <- `text_codepoints` | malloc | `[u8]` arrays |
 | 0.25 | `_cs_fit_impl` | `rt_string_repeat` | padding text |
