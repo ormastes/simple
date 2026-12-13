@@ -47,3 +47,24 @@ the generated `build/simple-core/libsimple_runtime.a`.
 | Archive under supplied root | `0893fe97d53e49c64eb2f9960147bee4fc328727955065f388686eadf0b529d0` |
 | Generated archive | `356025e35c724954312423a751dd498acf1b5f61ae4a67c6afe967ee1b683ff8` |
 | Executed ELF | `4dd5a090e9cc00e44241beaa52775569fb3bbbb8c674a23c4d9ddd065677d509` |
+
+## Single-file Linux verification
+
+For host Linux executables built from a source path, the explicit capsule
+option takes precedence. Otherwise SIMPLE_RUNTIME_PATH may name the capsule
+directory or its parent. A named core-c-bootstrap directory must verify
+before compilation. A direct capsule.manifest takes precedence over a nested
+provider. A non-core manifest at that location fails verification. Plain library search roots retain legacy discovery.
+
+The regression in src/compiler_rust/compiler/tests/native_runtime_path.rs
+runs each selection in a fresh process. Before the fix, a root containing
+a corrupt archive produced an 18,664-byte executable. The fixed compiler
+refused both a checksum mismatch and a missing manifest without writing an
+executable. Direct, nested and explicitly overridden selections passed the
+hosted arithmetic fixture, including the two pinned-only error diagnostics.
+
+The Linux x86_64 test linked the updated compiler rlib directly after disk
+quota interrupted static archive packaging. The missing-manifest case ran
+separately against the same compiler. The two Simple binding checks passed.
+The producer spec documents the companion archive format. Shared libraries,
+cross targets and context-free module compilation are outside this result.

@@ -278,6 +278,35 @@ fn single_file_prefers_runtime_only(source_path: Option<&Path>, options: &crate:
     source_path.is_some()
 }
 
+/// A capsule root is a runtime selection, not a search hint. Resolve it
+/// before the legacy filter can prepend a locally built archive. Ordinary
+/// library directories without a capsule keep the search-path behavior.
+fn bind_single_file_runtime_capsule(options: &mut crate::linker::NativeBinaryOptions) -> Result<(), CompileError> {
+    if options.capsule.is_some() || options.shared || options.target != Target::host() || !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let Some(root) = std::env::var_os("SIMPLE_RUNTIME_PATH").filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    let root = PathBuf::from(root);
+    let nested = root.join("core-c-bootstrap");
+    let present = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(CompileError::Io(format!("SIMPLE_RUNTIME_PATH {}: {e}", path.display()))),
+    };
+    let dir = if root.ends_with("core-c-bootstrap") || present(&root.join("capsule.manifest"))? {
+        root
+    } else if present(&nested)? {
+        nested
+    } else {
+        return Ok(());
+    };
+    options.select_core_c_capsule(&dir).map_err(|error| {
+        CompileError::Codegen(format!("SIMPLE_RUNTIME_PATH {}: {error}", dir.display()))
+    })
+}
+
 fn filter_single_file_runtime_bundle(
     source_path: Option<&Path>,
     mut options: crate::linker::NativeBinaryOptions,
@@ -1159,7 +1188,10 @@ impl CompilerPipeline {
         }
 
         // Get options: the target decides the lowering ABI (todo 901).
-        let options = options.unwrap_or_else(|| NativeBinaryOptions::for_native_executable().output(output));
+        let mut options = options.unwrap_or_else(|| NativeBinaryOptions::for_native_executable().output(output));
+        if source_path.is_some() {
+            bind_single_file_runtime_capsule(&mut options)?;
+        }
         let options = if options.capsule.is_some() {
             options
         } else {
