@@ -9,7 +9,7 @@ use compiler.driver.scv.db_reducer.{MaterializedState, MergePolicy, MergePlan, d
 use compiler.driver.scv.distributed_identity_map.{IdentityMap}
 use compiler.driver.scv.db_confidentiality.{DbMetadataPolicy, db_metadata_policy_digest, db_metadata_check_patch}
 use compiler.driver.scv.distributed_identity.{EntityRef, entity_ref_validate}
-use std.common.crypto.ed25519.{pure_ed25519_verify}
+use compiler.driver.scv.db_signature_memo.{db_ed25519_verify_once}
 use std.common.crypto.sha256.{sha256_u8_hex}
 
 struct DbPermission:
@@ -42,7 +42,29 @@ struct AuthorizedPatch:
     signer_role: text
     signing_digest: text
 
+# Memo contract (lockless, interpreter-proven): see db_signature_memo.spl.
+# Process-private memo: the digest is a pure function of the whole policy value
+# (revision included as input, although it is not hashed), reused only for a
+# deep-equal value after a successful computation. Callers still compare it
+# against the claimed revision on every call.
+struct _DbAdmissionDigestMemo:
+    policy: DbAdmissionPolicy
+    digest: text
+
+var _db_admission_digest_memo: [_DbAdmissionDigestMemo] = []
+
 fn db_admission_policy_digest(policy: DbAdmissionPolicy) -> Result<text, text>:
+    for entry in _db_admission_digest_memo:
+        if entry.policy == policy: return Ok(entry.digest)
+    val digest = _db_admission_policy_digest_compute(policy)?
+    var retained: [_DbAdmissionDigestMemo] = []
+    val skip = if _db_admission_digest_memo.len() > 7: _db_admission_digest_memo.len() - 7 else: 0
+    for index in skip.._db_admission_digest_memo.len(): retained.push(_db_admission_digest_memo[index])
+    retained.push(_DbAdmissionDigestMemo(policy: policy, digest: digest))
+    _db_admission_digest_memo = retained
+    Ok(digest)
+
+fn _db_admission_policy_digest_compute(policy: DbAdmissionPolicy) -> Result<text, text>:
     if db_metadata_policy_digest(policy.metadata)? != policy.metadata.revision:
         return Err("SCVDB_METADATA_POLICY_REVISION")
     if policy.repository == "" or policy.namespace == "" or policy.epoch == 0 or policy.schema_revision == "" or policy.reducer_revision == "":
@@ -152,7 +174,7 @@ fn db_authorize_patch(patch: DbPatch, policy: DbAdmissionPolicy, accepted_ids: [
             continue
         if key.revoked: return Err("SCVDB_KEY_REVOKED")
         if now < key.valid_from or now >= key.valid_until: return Err("SCVDB_KEY_TIME")
-        if patch.signature.len() != 64 or not pure_ed25519_verify(key.public_key, message, patch.signature):
+        if patch.signature.len() != 64 or not db_ed25519_verify_once(key.public_key, message, patch.signature):
             return Err("SCVDB_SIGNATURE_INVALID")
         for operation in patch.operations:
             val permitted = _db_operation_scope(operation, key, policy)?

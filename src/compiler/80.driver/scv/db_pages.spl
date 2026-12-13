@@ -138,7 +138,29 @@ fn _db_page_kind(kind: DbPageKind) -> [u8]:
         DbPageKind.HighWater(value): db_frame(4u8, db_u64_bytes(value))
         DbPageKind.Alias: db_frame(5u8, [])
 
+# Memo contract (lockless, interpreter-proven): see db_signature_memo.spl.
+# Process-private memo: db_page_encode is a pure function of (page, quota). An
+# entry is reused only for deep-equal inputs after a successful encode, so every
+# caller still hashes the exact bytes and compares them with its pinned digest.
+struct _DbPageEncodeMemo:
+    page: DbRecordPage
+    quota: DbPageQuota
+    bytes: [u8]
+
+var _db_page_encode_memo: [_DbPageEncodeMemo] = []
+
 fn db_page_encode(page: DbRecordPage, quota: DbPageQuota) -> Result<[u8], text>:
+    for entry in _db_page_encode_memo:
+        if entry.page == page and entry.quota == quota: return Ok(entry.bytes)
+    val bytes = _db_page_encode_compute(page, quota)?
+    var retained: [_DbPageEncodeMemo] = []
+    val skip = if _db_page_encode_memo.len() > 63: _db_page_encode_memo.len() - 63 else: 0
+    for index in skip.._db_page_encode_memo.len(): retained.push(_db_page_encode_memo[index])
+    retained.push(_DbPageEncodeMemo(page: page, quota: quota, bytes: bytes))
+    _db_page_encode_memo = retained
+    Ok(bytes)
+
+fn _db_page_encode_compute(page: DbRecordPage, quota: DbPageQuota) -> Result<[u8], text>:
     val checked = _db_page_quota(quota)?
     if page.records.len() == 0 or (page.records.len() as u64) > quota.max_page_records: return Err("SCVDB_PAGE_RECORD_QUOTA")
     var payload: [u8] = []
@@ -161,7 +183,28 @@ fn _db_page_make(bucket: text, records: [DbPageRecord], quota: DbPageQuota) -> R
     page.digest = sha256_u8_hex(db_page_encode(page, quota)?)
     Ok(page)
 
+# Same memo contract as db_page_encode. The encoding reads only quota and
+# entries (never the claimed root), so the key is exactly those two inputs;
+# callers still hash the bytes and compare with the claimed root.
+struct _DbManifestEncodeMemo:
+    quota: DbPageQuota
+    entries: [DbPageEntry]
+    bytes: [u8]
+
+var _db_manifest_encode_memo: [_DbManifestEncodeMemo] = []
+
 fn db_pages_manifest_encode(manifest: DbPageManifest) -> Result<[u8], text>:
+    for entry in _db_manifest_encode_memo:
+        if entry.quota == manifest.quota and entry.entries == manifest.entries: return Ok(entry.bytes)
+    val bytes = _db_pages_manifest_encode_compute(manifest)?
+    var retained: [_DbManifestEncodeMemo] = []
+    val skip = if _db_manifest_encode_memo.len() > 15: _db_manifest_encode_memo.len() - 15 else: 0
+    for index in skip.._db_manifest_encode_memo.len(): retained.push(_db_manifest_encode_memo[index])
+    retained.push(_DbManifestEncodeMemo(quota: manifest.quota, entries: manifest.entries, bytes: bytes))
+    _db_manifest_encode_memo = retained
+    Ok(bytes)
+
+fn _db_pages_manifest_encode_compute(manifest: DbPageManifest) -> Result<[u8], text>:
     val checked = _db_page_quota(manifest.quota)?
     if manifest.entries.len() > 65536: return Err("SCVDB_PAGE_DIRECTORY_QUOTA")
     var payload: [u8] = []
@@ -170,7 +213,7 @@ fn db_pages_manifest_encode(manifest: DbPageManifest) -> Result<[u8], text>:
     for entry in manifest.entries:
         if entry.bucket.len() != 4 or entry.bucket <= previous or entry.digest.len() != 64: return Err("SCVDB_PAGE_DIRECTORY")
         val hex = entry.bucket + entry.digest
-        for position in 0..hex.len():
+        for position in 0..hex.byte_len():
             val code = hex.char_code_at(position)
             if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)): return Err("SCVDB_PAGE_DIRECTORY")
         if entry.count == 0 or entry.count > manifest.quota.max_page_records or entry.count > manifest.quota.max_records - total: return Err("SCVDB_PAGE_RECORD_QUOTA")
@@ -247,7 +290,26 @@ fn _db_page_fields(bytes: [u8], limit: i64) -> Result<[DbDecodedFrame], text>:
         cursor = frame.next_offset
     Ok(frames)
 
+# Same memo contract: decode is a pure function of (exact bytes, quota).
+struct _DbPageDecodeMemo:
+    bytes: [u8]
+    quota: DbPageQuota
+    page: DbRecordPage
+
+var _db_page_decode_memo: [_DbPageDecodeMemo] = []
+
 fn db_page_decode(bytes: [u8], quota: DbPageQuota) -> Result<DbRecordPage, text>:
+    for entry in _db_page_decode_memo:
+        if entry.quota == quota and entry.bytes == bytes: return Ok(entry.page)
+    val page = _db_page_decode_compute(bytes, quota)?
+    var retained: [_DbPageDecodeMemo] = []
+    val skip = if _db_page_decode_memo.len() > 63: _db_page_decode_memo.len() - 63 else: 0
+    for index in skip.._db_page_decode_memo.len(): retained.push(_db_page_decode_memo[index])
+    retained.push(_DbPageDecodeMemo(bytes: bytes, quota: quota, page: page))
+    _db_page_decode_memo = retained
+    Ok(page)
+
+fn _db_page_decode_compute(bytes: [u8], quota: DbPageQuota) -> Result<DbRecordPage, text>:
     val checked = _db_page_quota(quota)?
     if (bytes.len() as u64) > quota.max_page_bytes: return Err("SCVDB_PAGE_BYTES_QUOTA")
     val root = _db_page_root(bytes, "record-page", 93u8)?

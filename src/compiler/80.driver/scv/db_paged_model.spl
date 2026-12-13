@@ -28,7 +28,38 @@ struct DbPagedManifest:
     pages: DbPageManifest
     revision: text
 
+# Memo contract (lockless, interpreter-proven): see db_signature_memo.spl.
+# Process-private memo of the two policy pins. Both digests are pure functions
+# of the whole DbPagedPolicy value, so an entry is reused only for a deep-equal
+# value after a successful computation; every caller still compares the result
+# with the claimed revision/structure pin on every call.
+struct _DbPagedPolicyPin:
+    structural: bool
+    policy: DbPagedPolicy
+    digest: text
+
+var _db_paged_policy_pins: [_DbPagedPolicyPin] = []
+
+fn _paged_policy_pin(policy: DbPagedPolicy, structural: bool) -> Result<text, text>:
+    for entry in _db_paged_policy_pins:
+        if entry.structural == structural and entry.policy == policy: return Ok(entry.digest)
+    var digest = ""
+    if structural: digest = _paged_structure_digest_compute(policy)?
+    else: digest = _paged_policy_digest_compute(policy)?
+    var retained: [_DbPagedPolicyPin] = []
+    val skip = if _db_paged_policy_pins.len() > 15: _db_paged_policy_pins.len() - 15 else: 0
+    for index in skip.._db_paged_policy_pins.len(): retained.push(_db_paged_policy_pins[index])
+    retained.push(_DbPagedPolicyPin(structural: structural, policy: policy, digest: digest))
+    _db_paged_policy_pins = retained
+    Ok(digest)
+
 fn db_paged_policy_digest(policy: DbPagedPolicy) -> Result<text, text>:
+    _paged_policy_pin(policy, false)
+
+fn db_paged_structure_digest(policy: DbPagedPolicy) -> Result<text, text>:
+    _paged_policy_pin(policy, true)
+
+fn _paged_policy_digest_compute(policy: DbPagedPolicy) -> Result<text, text>:
     if policy.protocol != "scv-paged-txn-v1" or policy.index_version != "scv-paged-index-v1" or policy.config.admission.reducer_revision != "scv-merkle-reducer-v1": return Err("SCVDB_PAGED_MIGRATION_REQUIRED")
     if policy.max_operations == 0 or policy.max_operations > 10000u64 or policy.max_read_keys == 0 or policy.max_read_keys > 200000u64 or policy.max_read_bytes == 0 or policy.max_read_bytes > 67108864u64: return Err("SCVDB_PAGED_QUOTA")
     val probe = SettledAlias(database_namespace: policy.config.admission.namespace, authority_epoch: policy.config.admission.epoch, entity_kind: "record", sequence: 1u64)
@@ -41,7 +72,7 @@ fn db_paged_context(policy: DbPagedPolicy) -> DbPageContext:
     val admission = policy.config.admission
     DbPageContext(repository: admission.repository, namespace: admission.namespace, epoch: admission.epoch, schema_revision: admission.schema_revision, reducer_revision: admission.reducer_revision)
 
-fn db_paged_structure_digest(policy: DbPagedPolicy) -> Result<text, text>:
+fn _paged_structure_digest_compute(policy: DbPagedPolicy) -> Result<text, text>:
     # The versioned policy codec has a separate canonical reduction subtree.
     # Credentials/metadata changes do not alter this structural pin.
     val encoded = db_policy_encode(policy.config)?

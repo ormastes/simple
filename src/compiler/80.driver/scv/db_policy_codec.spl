@@ -65,7 +65,30 @@ fn _policy_count(config: DbPolicyConfig) -> Result<bool, text>:
         count = count + extra
     Ok(true)
 
+# Memo contract (lockless, interpreter-proven): see db_signature_memo.spl.
+# Process-private memo of the canonical body of an exact configuration value.
+# _policy_body is a pure function of the whole DbPolicyConfig (every field,
+# including both nested revisions, is an input), so an entry is reused only for
+# a deep-equal value and only after a successful computation. Every caller still
+# compares the digest against its claimed revision; nothing here trusts a claim.
+struct _DbPolicyBodyMemo:
+    config: DbPolicyConfig
+    body: [u8]
+
+var _db_policy_body_memo: [_DbPolicyBodyMemo] = []
+
 fn _policy_body(config: DbPolicyConfig) -> Result<[u8], text>:
+    for entry in _db_policy_body_memo:
+        if entry.config == config: return Ok(entry.body)
+    val body = _policy_body_compute(config)?
+    var retained: [_DbPolicyBodyMemo] = []
+    val skip = if _db_policy_body_memo.len() > 7: _db_policy_body_memo.len() - 7 else: 0
+    for index in skip.._db_policy_body_memo.len(): retained.push(_db_policy_body_memo[index])
+    retained.push(_DbPolicyBodyMemo(config: config, body: body))
+    _db_policy_body_memo = retained
+    Ok(body)
+
+fn _policy_body_compute(config: DbPolicyConfig) -> Result<[u8], text>:
     _policy_count(config)?
     val admission = config.admission
     val merge = config.merge
