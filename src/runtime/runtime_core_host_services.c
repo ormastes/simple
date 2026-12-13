@@ -52,6 +52,7 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/un.h>
 #include <dirent.h>
 #include <unistd.h>
@@ -161,8 +162,27 @@ int64_t max(int64_t left, int64_t right) {
     return left > right ? left : right;
 }
 
-/* rt_package_chmod lives in runtime_package_chmod.c (shared by the ordinary
- * and core-C source lists). */
+/* rt_package_chmod canonical strong owner is runtime_package_chmod.c (shared by
+ * the ordinary and core-C source lists since fa97ebcaa21). Keep a byte-identical
+ * weak fallback here for pre-fa97ebcaa21 Stage-2 bootstrap producers
+ * (rc-1.0.0-rc.76) whose compiled-in core-C list compiles this file without
+ * runtime_package_chmod.c. Remove once rc.77+ is the minimum producer. */
+#if !defined(_MSC_VER) && !defined(SIMPLE_RUNTIME_PACKAGE_CHMOD_OWNER)
+__attribute__((weak)) int32_t rt_package_chmod(const uint8_t* path, uint64_t path_len, int32_t mode) {
+#if defined(_WIN32)
+    (void)path;
+    (void)path_len;
+    (void)mode;
+    return 0;
+#else
+    if (!path || path_len == 0 || path_len >= 4096) return -1;
+    char buffer[4096];
+    memcpy(buffer, path, (size_t)path_len);
+    buffer[path_len] = '\0';
+    return chmod(buffer, (mode_t)mode) == 0 ? 0 : -1;
+#endif
+}
+#endif
 
 /* Rest of the package_sffi.spl family (Rust twin: runtime value/sffi/package.rs).
  * Text args arrive as (ptr,len) pairs: every name below is in text_arg_indices
