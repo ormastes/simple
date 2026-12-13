@@ -61,17 +61,17 @@ fn array_last_index_of_native_cranelift() {
 #[cfg(target_os = "linux")]
 #[test]
 fn pinned_reverse_lookup() {
-    pinned_array_fixture("array_last_index_of", "array-last-index-of PASS");
+    pinned_native_fixture("array_last_index_of", "array-last-index-of PASS");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn pinned_array_membership() {
-    pinned_array_fixture("array_membership", "array-membership PASS");
+    pinned_native_fixture("array_membership", "array-membership PASS");
 }
 
 #[cfg(target_os = "linux")]
-fn pinned_array_fixture(fixture: &str, expected: &str) {
+fn pinned_native_fixture(fixture: &str, expected: &str) {
     let path = PathBuf::from("test/fixtures/native").join(fixture).join("main.spl");
     let (_temporary, executable) = compile_pinned(&path);
     let run = std::process::Command::new(executable).output().unwrap();
@@ -141,4 +141,64 @@ fn standalone_zero_divisor_has_no_reporter_relocation() {
             assert_ne!(file.symbol_by_index(index).unwrap().name().unwrap(), "rt_trap_div_zero");
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pinned_text_count_boundaries() {
+    pinned_native_fixture("text_count_boundaries", "2\n3\n1");
+}
+
+#[test]
+fn jit_text_count_boundaries() {
+    let source = r#"
+fn occurrences(value: text, needle: text) -> i64:
+    value.count(needle)
+
+fn main() -> i64:
+    if occurrences("é🙂", "") != 3: return 1
+    if occurrences("", "") != 1: return 2
+    if occurrences("aaaaa", "aa") != 2: return 3
+    if occurrences("雪雪雪", "雪雪") != 1: return 4
+    if occurrences("", "x") != 0: return 5
+    if occurrences("é", "") != 3: return 6
+    0
+"#;
+    let ast = Parser::new(source).parse().unwrap();
+    let module = mir::lower_to_mir_jit(&hir::lower(&ast).unwrap()).unwrap();
+    let mut jit = JitCompiler::new_static().unwrap();
+    jit.compile_module(&module).unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 0);
+}
+
+#[test]
+fn text_count_owned_inputs_are_released_after_both_paths() {
+    use simple_compiler::mir::MirInst;
+    let source = r#"
+fn count_trimmed(value: text, needle: text) -> i64:
+    value.trim().count(needle.trim())
+
+fn main() -> i64:
+    if count_trimmed(" é🙂 ", "  ") != 3: return 1
+    if count_trimmed(" aaaaa ", " aa ") != 2: return 2
+    0
+"#;
+    let ast = Parser::new(source).parse().unwrap();
+    let module = mir::lower_to_mir_jit(&hir::lower(&ast).unwrap()).unwrap();
+    let f = module.functions.iter().find(|f| f.name == "count_trimmed").unwrap();
+    let inputs: Vec<_> = f.blocks.iter().flat_map(|b| &b.instructions).filter_map(|inst| match inst {
+        MirInst::Call { dest: Some(reg), target, .. } if target.name() == "rt_string_trim" => Some(*reg),
+        _ => None,
+    }).collect();
+    assert_eq!(inputs.len(), 2);
+    for reg in inputs {
+        let drops = f.blocks.iter().flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, MirInst::Call { target, args, .. }
+                if target.name() == "rt_string_release_fresh" && args.first() == Some(&reg)))
+            .count();
+        assert_eq!(drops, 1, "fresh trim result {reg:?}");
+    }
+    let mut jit = JitCompiler::new_static().unwrap();
+    jit.compile_module(&module).unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 0);
 }
