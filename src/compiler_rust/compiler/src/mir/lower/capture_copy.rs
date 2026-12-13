@@ -52,7 +52,7 @@ use crate::hir::{HirExpr, HirExprKind, HirFunction, HirStmt};
 
 /// Builtin array methods that change their receiver in place (the parser's
 /// W-CAPTURE-MUTATION set plus the in-place array methods of array_move.rs).
-const WRITING_METHODS: &[&str] = &[
+pub(super) const WRITING_METHODS: &[&str] = &[
     "push",
     "insert",
     "remove",

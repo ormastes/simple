@@ -435,10 +435,9 @@ fn f() -> i64:
     );
 }
 
-/// The alias probe: `val saved = st` keeps the Let copy. Struct literals never
-/// copy (base behaviour), so `St(output: o)` with a live `o` adds nothing.
+/// Preserve both saved buffers when a live source changes after the store.
 #[test]
-fn alias_probe_keeps_only_the_let_copy() {
+fn alias_probe_keeps_let_and_struct_snapshots() {
     let src = with_st(
         "fn f() -> i64:
     var st = St(output: [1 as u8, 2 as u8], tag: 0)
@@ -450,13 +449,12 @@ fn alias_probe_keeps_only_the_let_copy() {
     st.output.len() * 100 + o.len() * 10 + saved.output.len()
 ",
     );
-    assert_eq!(copies_in(&src, "f"), 1);
+    assert_eq!(copies_in(&src, "f"), 2);
 }
 
-/// A struct literal built from a still-live `var` aliases it exactly as base
-/// (no copy: a copy here is never freed and leaks per loop iteration).
+/// A live array changed after construction needs exactly one snapshot.
 #[test]
-fn struct_literal_from_live_local_keeps_base_aliasing() {
+fn struct_literal_from_mutated_local_takes_one_snapshot() {
     let src = with_st(
         "fn f() -> i64:
     var o: [u8] = [1 as u8]
@@ -465,11 +463,27 @@ fn struct_literal_from_live_local_keeps_base_aliasing() {
     st.output.len() + o.len()
 ",
     );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// Reading the array repeatedly without changing it must stay allocation-free.
+#[test]
+fn repeated_read_only_struct_stores_do_not_copy() {
+    let src = with_st(
+        "fn f(n: i64) -> i64:
+    var b: [u8] = [1 as u8]
+    var st = St(output: b, tag: 0)
+    var i = 0
+    while i < n:
+        st = St(output: b, tag: i)
+        i = i + 1
+    st.output.len() + b.len()
+",
+    );
     assert_eq!(copies_in(&src, "f"), 0);
 }
 
-/// ...and that struct shares `o`'s buffer, so it is not uniquely owned: a
-/// later field read keeps its copy.
+/// The separate field read remains subject to the conservative move proof.
 #[test]
 fn struct_built_from_live_var_keeps_let_copy() {
     keeps_let_copy(
