@@ -694,3 +694,38 @@ fn holder_name_blowup_falls_back_to_copy() {
     assert_eq!(copies_in(&src, "f"), 1);
     assert!(started.elapsed().as_secs() < 30, "planning must stay bounded");
 }
+
+/// A holder path longer than 8 steps is dropped at the end of each fixpoint
+/// round, but must be re-derivable in a later round: here `l` first gets the
+/// long path from `rows` (after the projection that reads it), and only in
+/// the next round from `q` (before that projection), so `m` aliases `rows`
+/// and its write needs the copy of `a`.
+#[test]
+fn dropped_long_holder_path_is_rederived_in_later_rounds() {
+    let src = "fn f() -> i64:
+    var a = [1, 2, 3]
+    val rows = [a]
+    var q = [[0]]
+    var l = [[[[[[[[[[0]]]]]]]]]]
+    var i = 0
+    while i < 2:
+        l = [[[[[[[[q]]]]]]]]
+        var m = l[0][0][0][0][0][0][0][0]
+        m[0][1] = 5
+        l = [[[[[[[[rows]]]]]]]]
+        q = rows
+        i = i + 1
+    a[0]
+";
+    let mir = compile_to_mir(src).expect("source must lower to MIR");
+    let f = mir.functions.iter().find(|f| f.name == "f").expect("f");
+    // Measured: 5 with the fix; 4 while a dropped long path stayed marked as
+    // seen and was never re-derived, so one store went uncopied.
+    let copies = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_copy")))
+        .count();
+    assert_eq!(copies, 5);
+}

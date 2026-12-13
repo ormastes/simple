@@ -314,22 +314,24 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             return;
         }
         let src = place_pats(v).map(|(_, p)| p).unwrap_or_default();
+        // The cheap liveness test runs before the holder-name fixpoint.
         let copy = self.after(r, Probe::Changes(&src, false), rest, frames)
-            || holder.as_ref().is_some_and(|(h, slot)| {
-                // The holder, or a name it is later bound to (`rows2 = rows`,
-                // `var al = st`: a shallow copy shares what it holds), is
-                // written below the slot.
-                *h != r
-                    && holder_names(*h, slot, rest, frames).map_or(true, |names| {
-                        names
-                            .into_iter()
-                            .any(|(n, s)| self.after(n, Probe::Changes(&s, true), rest, frames))
-                    })
-            }) && (r < self.param_count
-                    || self.after(r, Probe::Mentions, rest, frames)
-                    // `val p = P(arr: a); b = a; b[0] = 9`: another container
-                    // already holds the buffer the new holder writes.
-                    || self.stores.get(&r).is_some_and(|n| *n >= 2));
+            || (r < self.param_count
+                || self.after(r, Probe::Mentions, rest, frames)
+                // `val p = P(arr: a); b = a; b[0] = 9`: another container
+                // already holds the buffer the new holder writes.
+                || self.stores.get(&r).is_some_and(|n| *n >= 2))
+                && holder.as_ref().is_some_and(|(h, slot)| {
+                    // The holder, or a name it is later bound to (`rows2 = rows`,
+                    // `var al = st`: a shallow copy shares what it holds), is
+                    // written below the slot.
+                    *h != r
+                        && holder_names(*h, slot, rest, frames).map_or(true, |names| {
+                            names
+                                .into_iter()
+                                .any(|(n, s)| self.after(n, Probe::Changes(&s, true), rest, frames))
+                        })
+                });
         if copy {
             self.out.insert(v as *const HirExpr as usize);
         }
@@ -708,8 +710,16 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
         out.extend_from_slice(p);
         out
     }
-    /// Slots a value `v` holds, given the tracked set.
+    /// Slots a value `v` holds, given the tracked set, without duplicates: a
+    /// call yields `p` and `[Any] ++ p`, so nested calls would otherwise
+    /// double the list at every level.
     fn held(v: &HirExpr, set: &Set) -> Vec<Vec<Pat>> {
+        let mut out = held_raw(v, set);
+        let mut uniq = HashSet::new();
+        out.retain(|p| uniq.insert(p.clone()));
+        out
+    }
+    fn held_raw(v: &HirExpr, set: &Set) -> Vec<Vec<Pat>> {
         if is_scalar(v.ty) {
             return Vec::new();
         }
@@ -775,6 +785,9 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
     }
     fn walk(list: &[HirStmt], set: &mut Set, seen: &mut HashSet<(usize, Vec<Pat>)>) {
         for s in list {
+            if set.len() > MAX_HOLDER_NAMES {
+                return;
+            }
             match s {
                 HirStmt::Let {
                     local_index,
@@ -812,8 +825,10 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
             return None;
         }
         // Bound the path growth of self-feeding chains (`x = [x]` in a loop).
-        // `seen` keeps dropped paths so they are not re-added each round.
+        // Forget dropped paths too: a later round may re-derive one from
+        // another source ahead of a projection that shortens it again.
         set.retain(|(_, p)| p.len() <= 8);
+        seen.retain(|(_, p)| p.len() <= 8);
         if set.len() == before {
             return Some(set);
         }
