@@ -32,3 +32,15 @@ does not alias, because it copies once and then writes in place only while
 `Environment.owns_array` holds. A fix can give `push` the same treatment.
 
 See `stage2_interp_copyout_spec_segv_over_8g_2026-12-13.md`.
+
+## Implementation follow-up
+
+The ordinary result-producing path now detaches before growing the array.
+Discarded local pushes with simple arguments reuse storage only while the
+environment still records exclusive ownership after argument evaluation.
+The integer update loop detaches its destination once before iteration.
+
+A direct Cranelift probe with a reduced Value enum reproduced the legacy
+handle mutation and passed shared, owned, re-shared and loop-copy checks
+using the production helpers. Four walker cases cover these alias lifetimes.
+The rebuilt Stage 2 reproducer and memory measurements remain outstanding.

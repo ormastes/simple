@@ -167,6 +167,14 @@ fn _interp_copy_values(elements: [Value]) -> [Value]:
         out.push(el)
     out
 
+fn _interp_push_value(elements: [Value], item: Value, owned: bool) -> [Value]:
+    # Native array parameters are handles. Detach before growing a shared one.
+    if owned:
+        return elements.push(item)
+    var detached = _interp_copy_values(elements)
+    detached.push(item)
+    detached
+
 fn _interp_array_write_span(elements: [Value], src: [Value], dst_off: i64, src_off: i64, count: i64, span: Span) -> Result<[Value], BackendError>:
     if count <= 0:
         return Ok(elements)
@@ -845,7 +853,7 @@ impl InterpreterBackendImpl:
             case _: return Ok(false)
         var elems: [Value] = []
         match arr_binding.value.unwrap():
-            case Value.Array(ae): elems = ae
+            case Value.Array(ae): elems = _interp_copy_values(ae)
             case _: return Ok(false)
         val s_rhs = s_rhs_opt.unwrap()
         val push_arg = push_arg_opt.unwrap()
@@ -895,13 +903,13 @@ impl InterpreterBackendImpl:
         val depth = ctx.env.scope_depth()
         val body_res = if needs_scope:
             ctx.env.push_scope()
-            val res = self.eval_block_body(body, ctx)
+            val res = self.eval_block_body_mode(body, ctx, true)
             if ctx.env.scope_depth() != depth + 1:
                 ctx.env.truncate_scopes(depth + 1)
             ctx.env.pop_scope()
             res
         else:
-            val res = self.eval_block_body(body, ctx)
+            val res = self.eval_block_body_mode(body, ctx, true)
             if ctx.env.scope_depth() != depth:
                 ctx.env.truncate_scopes(depth)
             res
@@ -1112,6 +1120,41 @@ impl InterpreterBackendImpl:
                     return Ok(result)
                 ctx.env.pop_scope()
         Err(BackendError.runtime_error("no match arm matched", Some(span)))
+
+    fn eval_discarded_expr(expr: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
+        # A discarded push result cannot create a second holder. Keep ownership
+        # across consecutive pushes only for local arrays and simple arguments
+        # that cannot recursively mutate or rebind the receiver.
+        match expr.kind:
+            case HirExprKind.MethodCall(recv, name, args, resolution):
+                if ctx.strict_mem or (name != "push" and name != "append") or args.len() != 1:
+                    return self.eval_expr(expr, ctx)
+                match resolution:
+                    case MethodResolution.Unresolved: ()
+                    case _: return self.eval_expr(expr, ctx)
+                val arg: HirCallArg = args[0]
+                match arg.value.kind:
+                    case HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None) |
+                            HirExprKind.NamedVar(_, _) | HirExprKind.Var(_): ()
+                    case _: return self.eval_expr(expr, ctx)
+                val target_name = _fast_hir_var_name(recv, ctx)
+                if target_name == "":
+                    return self.eval_expr(expr, ctx)
+                val binding: ResolvedBinding = ctx.env.resolve_binding_peek(target_name)
+                if binding.scope_index < 0 or binding.value.is_none():
+                    return self.eval_expr(expr, ctx)
+                match binding.value.unwrap():
+                    case Value.Array(items):
+                        val item = self.eval_expr(arg.value, ctx)?
+                        # An argument read can revoke ownership.
+                        val owned = ctx.env.owns_array(target_name, binding.scope_index)
+                        val grown = _interp_push_value(items, item, owned)
+                        ctx.env.store_binding(binding.scope_index, target_name, backend_value_array_v1(grown))
+                        ctx.env.mark_owned_array(target_name, binding.scope_index)
+                        return Ok(Value.Nil)
+                    case _: ()
+            case _: ()
+        self.eval_expr(expr, ctx)
 
     fn eval_builtin_method(receiver: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Receiver methods the frontend leaves Unresolved: dispatch on the runtime value kind."""
@@ -1362,7 +1405,7 @@ impl InterpreterBackendImpl:
                     case "push" | "append":
                         if a.len() != 1:
                             return Err(BackendError.runtime_error("{method_name} takes one argument", Some(span)))
-                        val grown = backend_value_array_v1(elements.push(a[0]))
+                        val grown = backend_value_array_v1(_interp_push_value(elements, a[0], false))
                         self.write_back(receiver, grown, ctx, span)?
                         # `xs = xs.push(v)` is the common idiom: return the
                         # grown array, not Nil, or the assignment erases xs.
