@@ -274,6 +274,16 @@ expect(c_preprocess("N_ N2 _N", {"N": "1"}).0).to_equal("N_ N2 _N")
 
 ### import_c defines — include processing
 
+For filesystem includes, import `c_preprocess_with_include_root` from
+`std.nogc_sync_mut.c_parser`. This replaces the former import from
+`common.c_parser.c_preprocessor`. The host reader accepts quoted paths
+under the supplied root, limits each header to 1 MiB and checks text encoding.
+
+For an in-memory source set, import `c_preprocess_with_reader` from
+`common.c_parser.c_preprocessor` and supply a function accepting the root
+and relative path and returning `Result<text, text>`. The default
+`c_preprocess` continues to reject active includes without a reader.
+
 #### handles #include with file resolution
 
 <details>

@@ -1,8 +1,6 @@
 # Header subset: object macros, conditional groups and explicit local includes.
 use common.c_parser.c_types.{CDefine}
 use common.c_parser.c_struct_parser.{c_integer_literal}
-use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes}
-use std.common.encoding.external_text.{bytes_to_text_checked}
 
 fn pp_is_ident_char(b: i64) -> bool:
     b == 95 or (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b >= 128
@@ -112,7 +110,7 @@ fn pp_eval_condition(expr: text, defs: {text: text}) -> Result<bool, text>:
         term = defs[term].trim()
     Err("unsupported #if condition: " + expr)
 
-fn pp_include(root: text, arg: text) -> Result<text, text>:
+fn pp_include(root: text, arg: text, read_header: fn(text, text) -> Result<text, text>) -> Result<text, text>:
     if root == "":
         return Err("include requires an explicit include root")
     if arg.byte_len() < 3 or not arg.starts_with("\"") or not arg.ends_with("\""):
@@ -121,17 +119,17 @@ fn pp_include(root: text, arg: text) -> Result<text, text>:
     for part in path.split("/"):
         if part == "" or part == "." or part == ".." or part.contains("\\") or part.contains(":"):
             return Err("unsafe include path")
-    val data = file_read_under_root_bytes(root, path, 1048576)?
-    match bytes_to_text_checked(data):
-        case Ok(content): Ok(content)
-        case Err(_): Err("invalid header encoding")
+    read_header(root, path)
+
+fn pp_no_reader(root: text, path: text) -> Result<text, text>:
+    Err("include requires an explicit include root")
 
 struct PpGroup:
     parent: bool
     taken: bool
     saw_else: bool
 
-fn pp_lines(source: text, initial: {text: text}, root: text, depth: i64) -> (text, {text: text}, [text]):
+fn pp_lines(source: text, initial: {text: text}, root: text, depth: i64, read_header: fn(text, text) -> Result<text, text>) -> (text, {text: text}, [text]):
     var defs: {text: text} = {}
     for key in initial.keys():
         defs[key] = initial[key]
@@ -218,10 +216,10 @@ fn pp_lines(source: text, initial: {text: text}, root: text, depth: i64) -> (tex
                 if depth >= 16:
                     errors.push("include depth exceeded")
                     continue
-                match pp_include(root, arg):
+                match pp_include(root, arg, read_header):
                     case Err(reason): errors.push(reason)
                     case Ok(header):
-                        val child = pp_lines(header, defs, root, depth + 1)
+                        val child = pp_lines(header, defs, root, depth + 1, read_header)
                         output.push(child.0)
                         defs = child.1
                         for issue in child.2:
@@ -235,8 +233,8 @@ fn pp_lines(source: text, initial: {text: text}, root: text, depth: i64) -> (tex
         errors.push("unterminated comment")
     (output.join("\n"), defs, errors)
 
-pub fn c_preprocess_with_include_root(source: text, initial_defines: {text: text}, include_root: text) -> (text, [CDefine], [text]):
-    val parsed = pp_lines(source, initial_defines, include_root, 0)
+pub fn c_preprocess_with_reader(source: text, initial_defines: {text: text}, include_root: text, read_header: fn(text, text) -> Result<text, text>) -> (text, [CDefine], [text]):
+    val parsed = pp_lines(source, initial_defines, include_root, 0, read_header)
     var collected_defines: [CDefine] = []
     for name in parsed.1.keys():
         val value = parsed.1[name]
@@ -245,4 +243,4 @@ pub fn c_preprocess_with_include_root(source: text, initial_defines: {text: text
     (parsed.0, collected_defines, parsed.2)
 
 pub fn c_preprocess(source: text, initial_defines: {text: text}) -> (text, [CDefine], [text]):
-    c_preprocess_with_include_root(source, initial_defines, "")
+    c_preprocess_with_reader(source, initial_defines, "", pp_no_reader)
