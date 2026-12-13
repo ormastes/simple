@@ -263,3 +263,58 @@ pub extern "C" fn rt_heap_graph_bytes(value: RuntimeValue) -> i64 {
 #[cfg(test)]
 #[path = "rc_graph_tests.rs"]
 mod rc_graph_tests;
+
+/// Explicit frees (`rt_string_free` / `rt_array_free`) consult the rc table:
+/// an rc root is freed only by the holder dropping its LAST count, and its row
+/// is removed first so a reused address never inherits a stale count. True
+/// when the caller may free `value`; false when other counts remain (one is
+/// dropped). Twin of `core_rc_explicit_free_admits` in runtime_native.c.
+pub(crate) fn rc_explicit_free_admits(value: RuntimeValue) -> bool {
+    with_table(|table| {
+        let a = addr(value);
+        match table.get_mut(&a) {
+            Some(rc) if *rc > 1 => {
+                *rc -= 1;
+                false
+            }
+            Some(_) => {
+                table.remove(&a);
+                true
+            }
+            None => true,
+        }
+    })
+}
+
+/// Compiler-emitted retain (native LLVM `rc_retain_v1`): one word in and out.
+/// Twin of `rt_rc_retain_value` in runtime_native.c.
+#[no_mangle]
+pub extern "C" fn rt_rc_retain_value(value: RuntimeValue) -> i64 {
+    rt_rc_retain(value) as i64
+}
+
+/// Compiler-emitted release (native LLVM `rc_text_release_v1`).
+/// Twin of `rt_rc_release_value` in runtime_native.c.
+#[no_mangle]
+pub extern "C" fn rt_rc_release_value(value: RuntimeValue) -> i64 {
+    rt_rc_release(value) as i64
+}
+
+/// Compiler-emitted birth of a proven-fresh runtime string: rc root with
+/// count 1. Strings only; an existing root is left alone. Twin of
+/// `rt_rc_share_fresh_value` in runtime_native.c.
+#[no_mangle]
+pub extern "C" fn rt_rc_share_fresh_value(value: RuntimeValue) -> i64 {
+    if node_kind(value) != Some(HeapObjectType::String) {
+        return 0;
+    }
+    if with_table(|table| table.contains_key(&addr(value))) {
+        return 0;
+    }
+    rt_rc_share(value) as i64
+}
+
+/// True when `value` is an rc root. Twin of `core_rc_is_rooted`.
+pub(crate) fn rc_is_rooted(value: RuntimeValue) -> bool {
+    with_table(|table| table.contains_key(&addr(value)))
+}
