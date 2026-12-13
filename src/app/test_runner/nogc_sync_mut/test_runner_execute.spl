@@ -201,6 +201,14 @@ fn finish_interpreter_child_evidence(file_path: text, stdout: text, stderr: text
     remove_structured_evidence(evidence_path)
     result
 
+# Before launch no member of this evidence set belongs to this child.
+# A retained corrupt sidecar must not be consumed as a fresh observation.
+@allow(primitive_api)  # reason: Internal test seam accepts the same text path as file_exists and the child launcher.
+pub fn interpreter_evidence_available(evidence_path: text) -> bool:
+    evidence_path != "" and not file_exists(evidence_path) and
+        not file_exists(evidence_path + ".expectations") and
+        not file_exists(evidence_path + ".trace-events.sdnstream")
+
 # Shared child transport for the daemon interpreter and explicit MC/DC
 # degradation. `make_result_from_structured_evidence` remains the sole
 # authenticated BDD result consumer; callers own output-specific processing
@@ -216,8 +224,7 @@ fn run_interpreter_child_with_evidence(file_path: text, binary: text, args: [tex
         val temp_root = _tp_get_temp_dir()
         val temp_sep = if temp_root.ends_with("/") or temp_root.ends_with("\\"): "" else: "/"
         evidence_path = "{temp_root}{temp_sep}simple_bdd_result_{getpid()}_{time_now_unix_micros()}.txt"
-        remove_structured_evidence(evidence_path)
-        if file_exists(evidence_path) or file_exists(evidence_path + ".expectations"):
+        if not interpreter_evidence_available(evidence_path):
             return Err("test-runner: cannot prepare structured result evidence")
         previous_evidence_path = env_get("SIMPLE_TEST_RESULT_FILE") ?? ""
         if not env_set("SIMPLE_TEST_RESULT_FILE", evidence_path):
@@ -227,7 +234,6 @@ fn run_interpreter_child_with_evidence(file_path: text, binary: text, args: [tex
         snippet_path = result_wrapper_path(file_path) + "_snippet_spec.spl"
         if not file_create_exclusive(snippet_path, snippet_source):
             if evidence_path != "": env_set("SIMPLE_TEST_RESULT_FILE", previous_evidence_path)
-            remove_structured_evidence(evidence_path)
             return Err("test-runner: cannot create source snippet wrapper")
         var replaced = false
         var routed_args: [text] = []
@@ -240,7 +246,6 @@ fn run_interpreter_child_with_evidence(file_path: text, binary: text, args: [tex
         if not replaced:
             file_delete(snippet_path)
             if evidence_path != "": env_set("SIMPLE_TEST_RESULT_FILE", previous_evidence_path)
-            remove_structured_evidence(evidence_path)
             return Err("test-runner: source snippet child argument does not identify the original source")
         child_args = routed_args
     val scoped_child = _run_scoped_child(test_resource_class(file_path), binary, child_args,
