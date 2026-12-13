@@ -24,7 +24,11 @@ on Windows, including the six bad roots of the dispatch spec. The `starts_with("
 `src/lib/nogc_sync_mut/orchestration` are in Linux host modules, plus enrollment v2, which also accepts drive roots. Of the system specs importing the two
 changed modules: preflight 5/5, workspace invocation 8/8, dispatch config 1/9,
 local authority policy 3/5; agent task authority did not finish (killed near
-900 s). The failures follow from the owner-only check
+900 s). Of the 8 dispatch config failures, 5 log `dispatch-root-not-private`,
+one is a no-follow read `open failed` and two are bare `expected false to equal
+true` assertions (not traced). The 2 policy failures log the matching owner-only
+check
 (`dispatch-root-not-private`, `local-policy-root-not-private`): it is proven by
 POSIX mode bits and fails closed on Windows by design. Making them pass needs a
-Windows ACL-backed private root, not a looser check.
+Windows ACL-backed private root, not a looser check. That the three other
+dispatch failures share this cause is inferred, not shown.
