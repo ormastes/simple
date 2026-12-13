@@ -1,0 +1,47 @@
+use std.spec.*
+use compiler.tools.lint.static_rules.{LintParamsV1, LintUnit, StaticLintFinding, run_static_lint_rule_table}
+use compiler.tools.lint.rules.nil_outside_unsafe_rule.{nil_outside_unsafe_lint_rule}
+
+fn nil_findings(src: text) -> [StaticLintFinding]:
+    val run = run_static_lint_rule_table(LintParamsV1.defaults(), LintUnit("fixture.spl", src), [nil_outside_unsafe_lint_rule()])
+    run.findings
+
+describe "UTF-8 source in nil diagnostics":
+    it "reports nil after a quoted hash and multibyte text at its byte column":
+        val prefix = "    val s = \"日本語日本語#nil\"; val p = "
+        val findings = nil_findings("fn f():\n" + prefix + "nil #\n")
+        expect(findings.len()).to_equal(1)
+        expect(findings[0].column).to_equal(prefix.byte_len() + 1)
+
+    it "continues scanning after a multibyte triple-quoted span":
+        val prefix = "    val s = \"\"\"日本語日本語 nil\"\"\"; val p = "
+        val findings = nil_findings("fn f():\n" + prefix + "nil\n")
+        expect(findings.len()).to_equal(1)
+        expect(findings[0].column).to_equal(prefix.byte_len() + 1)
+
+    it "ends a multiline string after a Unicode closing line":
+        val findings = nil_findings("fn f():\n    val doc = \"\"\"\n    nil\n    日本語日本語\"\"\"\n    val p = nil\n")
+        expect(findings.len()).to_equal(1)
+        expect(findings[0].column).to_equal(13)
+
+    it "preserves Unicode identifiers before repeated nil values":
+        val prefix = "    val 日本語日本語 = ["
+        val findings = nil_findings("fn f():\n" + prefix + "nil, nil]\n")
+        expect(findings.len()).to_equal(2)
+        expect(findings[0].column).to_equal(prefix.byte_len() + 1)
+        expect(findings[1].column).to_equal(prefix.byte_len() + 6)
+
+    it "keeps quoted nil and commented nil out of the findings":
+        val src = "fn f():\n    val s = \"日\\\"#nil\" + '字' # nil\n    val doc = \"\"\"語nil\"\"\" + \"\"\"nil\"\"\"\n"
+        expect(nil_findings(src).len()).to_equal(0)
+
+    it "returns to safe code at a Unicode dedent":
+        val src = "fn f():\n    unsafe:\n        val a = nil\n    日本語 = nil\n"
+        val findings = nil_findings(src)
+        expect(findings.len()).to_equal(1)
+        expect(findings[0].column).to_equal(17)
+
+describe "Unicode word boundaries":
+    it "ignores nil inside identifiers and still detects the final value":
+        val findings = nil_findings("val 前nil = 1\nval nil後 = 2\nval x = nil\n")
+        expect(findings.len()).to_equal(1)
