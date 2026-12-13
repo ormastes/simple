@@ -93,7 +93,7 @@ A use-after-free of the custom-primitive registry `custom_primitive_names`
    array literal: `_type_pool_promote_root_text([custom_primitive_names])`, then
    `rt_array_free(root)`. This is correct only while the literal aliases the registry.
 2. **Trigger, seed commit `36070c45cdf` (#16705, 2026-12-13 17:26).**
-   `snapshot_stored_array` (`src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs:201`,
+   `snapshot_stored_array` (line numbers as of that commit: `src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs:201`,
    called from `lowering_expr_collection.rs:454`) makes the seed emit `rt_array_copy` for
    every array-typed place stored in an array literal. The seed compiles Stage 2, so in
    Stage 2 the literal now holds a copy. The copy is promoted and the real registry stays
@@ -104,10 +104,12 @@ then frees the registry, and the module global keeps the dead handle. The next r
 `custom_primitive_find` (`types.spl:951`), reached from
 `mir_method_receiver_is_handle_word_v1` (`src/compiler/50.mir/_MirLowering/module_lowering.spl:168`)
 in `prescan_one_function_v1`. Its loop `while i < custom_primitive_names.len()` reads the
-length from whatever now occupies the freed header; each `rt_array_get` fails the heap
-registry check and yields nil, so the loop only ends when `i` reaches that value.
+length from whatever now occupies the freed header. Inferred from the backtraces (every
+sample sits in the heap registry check under `rt_array_get`): each read fails that check
+and yields nil, so the loop only ends when `i` reaches that value.
 
-This explains every observed outcome:
+This explains every observed outcome. The `len` values were read in gdb; the outcome
+assigned to each is inferred, not timed per value:
 
 | Freed slot now holds | `len` read | Outcome |
 |---|---|---|
@@ -154,7 +156,9 @@ passes the registry handle itself to `rt_transient_heap_promote`, with no litera
 `c1f908a9197` also replaced the seed's unconditional snapshot with write-analysed copies.
 The remaining literal-wrapped promote sites (`provider_metadata.spl:278`,
 `switch_operators_calls.spl:187`, `ast_coverage_inventory.spl:68`) wrap Dict or text
-values, which the snapshot never copied.
+values, which the snapshot never copied. Root lists built with `.push(<array place>)` were
+may also have been copied under `36070c45cdf` and were not audited here. `stage2_seedab_A` shows the same
+`rt_array_copy` in `type_pools_promote_hir_owners`.
 
 Regression test: `STAGE2_RECEIVER_STRESS_COPIES=4 sh
 scripts/check/check-bootstrap-stage2-struct-receiver.shs <stage2> <runtime> <target> <backend>`
@@ -189,7 +193,8 @@ Limits of this evidence:
 - A Stage 2 build from this branch's own head (`cbf3beacac1`, base `d7a99164f86`) did not
   complete: the seed timed out twice at 300 s on
   `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`
-  (`~/.claude/handover/sub4-20261213/s2build_prescan_012413.log`). That base lacks the
+  (`~/.claude/handover/sub4-20261213/s2build_prescan_012413.log`). The likely reason, not
+  confirmed: that base lacks the
   stored-array planner bound `9778a302b70` (#16926), which `d37a01a4f79` and the current
   release tip have. It is unrelated to this bug; rebase onto the release tip before
   building from this branch.
