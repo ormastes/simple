@@ -64,3 +64,22 @@ test/01_unit/compiler/cache/summary_store_byte_paging_spec.spl` -> 3/3 PASS
 (outcome=OK), ELAPSED=646 s while sharing the host with one other spec run
 (solo estimate ~350-450 s). Previously killed at 900 s with 0 examples
 reported. Still interpreter-sha256-bound; native-lane re-measure remains owed.
+
+## 2026-12-13 continuation oracle follow-up
+
+The prior change hoisted the facade's authentication fixture out of the
+main loops. The independent token oracle still built that fixture for
+every incomplete page. Each example now constructs the four immutable
+digests once, then passes the same auth value to summary projection,
+facade operations and expected-token construction. The oracle still
+computes its own token hash for every cursor. Limits, page boundaries and
+assertions are unchanged.
+
+A Linux interpreter library probe extracted the spec's helper functions.
+For cursor 9 and path `pkg/é한😀.spl`, all five limits (1, 3, 65, 65536
+and max i64) matched independent SHA-256 calculations before and after.
+The one-shot runs including imports took 5.429 s and 5.130 s respectively.
+That sample removes 20 redundant auth digests across five continuations
+and does not establish full-suite timing. A separate facade sample with
+a 161-byte limit hit a 60 s timeout before a verdict. The prior passing
+full run was not repeated. Native timing remains open.
