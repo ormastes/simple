@@ -1,0 +1,119 @@
+# @req REQ-MIR-TEXT-ARRAY-SLICE-AUTHORITY
+# @tag: unit, compiler, mir, slice, text, array
+"""
+# Prevention spec: declared/inferred text and array slicing keep runtime slice authority
+
+Guards `mir_custom_slice_string_dispatch_2026_10_11`:
+- Guarding custom struct `.slice` receivers must not break primitive `text` or `[T]` slicing:
+  - Declared `text.substring(1, 4)` and `text.slice(2, 5)` lower through `rt_slice_text_bytes`.
+  - Inferred `"abcdef".slice(2, 5)` and `"abcdef".substring(1, 4)` lower through `rt_slice_text_bytes`.
+  - Array `[i64]` slicing (`values[1:3]` and `values.slice(1, 3)`) lowers through `rt_slice`,
+    not `rt_slice_text_bytes` / `spl_str_slice`.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+struct SliceAuthorityResult:
+    mir: MirModule
+    errors: [text]
+
+fn lower_slice_authority_probe(src: text, mod_name: text) -> SliceAuthorityResult:
+    val file_path = "testdata/" + mod_name + ".spl"
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, file_path, mod_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: file_path, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(file_path, surfaces)
+    val hir = hl.lower_module(ast)
+    var errors: [text] = []
+    for e in hl.errors:
+        errors.push("hir: " + e.message)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    var prescan: Dict<text, HirModule> = {}
+    prescan[mod_name] = hir
+    lowering.prescan_module_struct_names(prescan, mod_name)
+    val mir = lowering.lower_module(hir, [hir])
+    for e in lowering.errors:
+        if e.message.starts_with("non-exhaustive enum match on '"):
+            continue
+        errors.push("mir: " + e.message)
+    SliceAuthorityResult(mir: mir, errors: errors)
+
+fn slice_probe_callees(mir: MirModule, fn_name: text) -> [text]:
+    var out: [text] = []
+    for f in mir_module_functions_sorted(mir):
+        if f.name == fn_name or f.name.ends_with("." + fn_name):
+            for b in f.blocks:
+                for inst in b.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    out.push(name)
+                                case _: ()
+                        case _: ()
+            return out
+    panic("missing lowered function: " + fn_name)
+
+fn count_exact_callee(callees: [text], target: text) -> i64:
+    var count = 0
+    for c in callees:
+        if c == target:
+            count = count + 1
+    count
+
+describe "prevention: text and array slice lowering authority":
+    it "retains rt_slice_text_bytes for declared text substring and slice":
+        val src = "fn declared_text_slices(source: text) -> text:\n" +
+            "    val a = source.substring(1, 4)\n" +
+            "    val b = source.slice(0, 2)\n" +
+            "    a + b\n"
+        val res = lower_slice_authority_probe(src, "declared_text_slice_probe")
+        expect(res.errors.len()).to_equal(0)
+
+        val callees = slice_probe_callees(res.mir, "declared_text_slices")
+        expect(count_exact_callee(callees, "rt_slice_text_bytes")).to_equal(2)
+        expect(callees.contains("rt_slice")).to_equal(false)
+
+    it "retains rt_slice_text_bytes for inferred text slice and substring":
+        val src = "fn inferred_text_slices() -> i64:\n" +
+            "    val inferred = \"abcdef\"\n" +
+            "    val s1 = inferred.slice(2, 5)\n" +
+            "    val s2 = inferred.substring(1, 4)\n" +
+            "    s1.len() + s2.len()\n"
+        val res = lower_slice_authority_probe(src, "inferred_text_slice_probe")
+        expect(res.errors.len()).to_equal(0)
+
+        val callees = slice_probe_callees(res.mir, "inferred_text_slices")
+        expect(count_exact_callee(callees, "rt_slice_text_bytes")).to_equal(2)
+        expect(callees.contains("rt_slice")).to_equal(false)
+
+    it "retains rt_slice for [i64] bracket and method slicing without entering text slice runtime":
+        val src = "fn array_slices() -> i64:\n" +
+            "    val values: [i64] = [10, 20, 30, 40]\n" +
+            "    val middle = values[1:3]\n" +
+            "    val tail = values.slice(2, 4)\n" +
+            "    middle.len() + tail.len()\n"
+        val res = lower_slice_authority_probe(src, "array_slice_authority_probe")
+        expect(res.errors.len()).to_equal(0)
+
+        val callees = slice_probe_callees(res.mir, "array_slices")
+        expect(count_exact_callee(callees, "rt_slice")).to_equal(2)
+        expect(callees.contains("rt_slice_text_bytes")).to_equal(false)
+        expect(callees.contains("spl_str_slice")).to_equal(false)
+        expect(callees.contains("rt_string_slice")).to_equal(false)
+        expect(callees.contains("rt_interp_cstr")).to_equal(false)

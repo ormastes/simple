@@ -1,0 +1,159 @@
+# @req REQ-MIR-CUSTOM-SLICE-OWNER
+# @tag: unit, compiler, mir, slice, custom_owner
+"""
+# Reproducer spec: custom struct `.slice` dispatch must not enter string runtime
+
+Covers `mir_custom_slice_string_dispatch_2026_10_11`:
+- Custom `Window` and `ByteSpan` structs defining `.slice(start, stop)` must emit their
+  custom struct method callee (`Window.slice`, `ByteSpan.slice`), never `rt_interp_cstr`,
+  `spl_str_slice`, `rt_string_slice`, `rt_slice_text_bytes`, or `rt_slice` for custom receivers.
+- Chained side-effecting receiver `make_window().slice(2, 3)` must call `make_window`
+  exactly once and pass its single result to `Window.slice`.
+- Real fixture `test/fixtures/native/custom_slice_owner/main.spl` lowers cleanly with
+  `Window.slice` called twice and `make_window` called once.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+extern fn rt_file_read_text(path: text) -> text?
+
+val CUSTOM_SLICE_FIXTURE = "test/fixtures/native/custom_slice_owner/main.spl"
+
+struct CustomSliceMirResult:
+    mir: MirModule
+    errors: [text]
+
+fn lower_custom_slice_source(src: text, mod_name: text, file_path: text) -> CustomSliceMirResult:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, file_path, mod_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: file_path, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(file_path, surfaces)
+    val hir = hl.lower_module(ast)
+    var errors: [text] = []
+    for e in hl.errors:
+        errors.push("hir: " + e.message)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    var prescan: Dict<text, HirModule> = {}
+    prescan[mod_name] = hir
+    lowering.prescan_module_struct_names(prescan, mod_name)
+    val mir = lowering.lower_module(hir, [hir])
+    for e in lowering.errors:
+        if e.message.starts_with("non-exhaustive enum match on '"):
+            continue
+        errors.push("mir: " + e.message)
+    CustomSliceMirResult(mir: mir, errors: errors)
+
+fn mir_fn_named(mir: MirModule, name_frag: text) -> MirFunction?:
+    for f in mir_module_functions_sorted(mir):
+        if f.name == name_frag or f.name.ends_with("." + name_frag):
+            return Some(f)
+    nil
+
+fn mir_fn_callees(f: MirFunction) -> [text]:
+    var out: [text] = []
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            out.push(name)
+                        case _: ()
+                case _: ()
+    out
+
+fn count_matching_callees(callees: [text], target: text) -> i64:
+    var count = 0
+    for c in callees:
+        if c == target or c.ends_with("." + target):
+            count = count + 1
+    count
+
+describe "reproducer: custom struct .slice dispatch avoids string runtime ABI":
+    it "dispatches Window.slice and chained make_window().slice once without string slice runtime calls":
+        val src = "struct Window:\n" +
+            "    value: i64\n\n" +
+            "impl Window:\n" +
+            "    fn slice(start: i64, stop: i64) -> i64:\n" +
+            "        self.value + start + stop\n\n" +
+            "fn make_window() -> Window:\n" +
+            "    print \"custom-slice-receiver-once\"\n" +
+            "    Window(value: 37)\n\n" +
+            "fn probe_window() -> i64:\n" +
+            "    val window: Window = Window(value: 37)\n" +
+            "    val a = window.slice(2, 3)\n" +
+            "    val b = make_window().slice(2, 3)\n" +
+            "    a + b\n"
+
+        val res = lower_custom_slice_source(src, "custom_window_probe", "testdata/custom_window_probe.spl")
+        expect(res.errors.len()).to_equal(0)
+
+        val probe_fn = mir_fn_named(res.mir, "probe_window").unwrap()
+        val callees = mir_fn_callees(probe_fn)
+
+        expect(count_matching_callees(callees, "Window.slice")).to_equal(2)
+        expect(count_matching_callees(callees, "make_window")).to_equal(1)
+        expect(callees.contains("rt_interp_cstr")).to_equal(false)
+        expect(callees.contains("spl_str_slice")).to_equal(false)
+        expect(callees.contains("rt_string_slice")).to_equal(false)
+        expect(callees.contains("rt_slice_text_bytes")).to_equal(false)
+        expect(callees.contains("rt_slice")).to_equal(false)
+
+    it "dispatches ByteSpan.slice to custom ByteSpan owner without string runtime fallback":
+        val src = "struct ByteSpan:\n" +
+            "    start: i64\n" +
+            "    end: i64\n\n" +
+            "impl ByteSpan:\n" +
+            "    fn slice(offset: i64, length: i64) -> ByteSpan:\n" +
+            "        ByteSpan(start: self.start + offset, end: self.start + offset + length)\n\n" +
+            "fn make_span() -> ByteSpan:\n" +
+            "    ByteSpan(start: 10, end: 30)\n\n" +
+            "fn probe_span() -> i64:\n" +
+            "    val s: ByteSpan = ByteSpan(start: 4, end: 20)\n" +
+            "    val sub = s.slice(1, 5)\n" +
+            "    val chained = make_span().slice(2, 6)\n" +
+            "    sub.end + chained.start\n"
+
+        val res = lower_custom_slice_source(src, "custom_bytespan_probe", "testdata/custom_bytespan_probe.spl")
+        expect(res.errors.len()).to_equal(0)
+
+        val probe_fn = mir_fn_named(res.mir, "probe_span").unwrap()
+        val callees = mir_fn_callees(probe_fn)
+
+        expect(count_matching_callees(callees, "ByteSpan.slice")).to_equal(2)
+        expect(count_matching_callees(callees, "make_span")).to_equal(1)
+        expect(callees.contains("rt_interp_cstr")).to_equal(false)
+        expect(callees.contains("spl_str_slice")).to_equal(false)
+        expect(callees.contains("rt_string_slice")).to_equal(false)
+        expect(callees.contains("rt_slice_text_bytes")).to_equal(false)
+        expect(callees.contains("rt_slice")).to_equal(false)
+
+    it "lowers test/fixtures/native/custom_slice_owner/main.spl with Window.slice and single make_window":
+        val fixture_src = rt_file_read_text(CUSTOM_SLICE_FIXTURE) ?? ""
+        expect(fixture_src.len()).to_be_greater_than(0)
+        val res = lower_custom_slice_source(fixture_src, "test.fixtures.native.custom_slice_owner.main", CUSTOM_SLICE_FIXTURE)
+        expect(res.errors.len()).to_equal(0)
+
+        val main_fn = mir_fn_named(res.mir, "main").unwrap()
+        val callees = mir_fn_callees(main_fn)
+        expect(count_matching_callees(callees, "Window.slice")).to_equal(2)
+        expect(count_matching_callees(callees, "make_window")).to_equal(1)
+        expect(callees.contains("spl_str_slice")).to_equal(false)
+        expect(callees.contains("rt_string_slice")).to_equal(false)
+        expect(count_matching_callees(callees, "rt_slice_text_bytes")).to_equal(2)
+        expect(count_matching_callees(callees, "rt_slice")).to_equal(1)
