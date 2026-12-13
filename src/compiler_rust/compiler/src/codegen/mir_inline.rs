@@ -989,6 +989,11 @@ fn preserves_float_box_scope(inst: &MirInst) -> bool {
 /// that scope's end before the release (a callee can end it) and its address
 /// reused by a live float, which a release-time check cannot tell apart.
 fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
+    // Lowering withholds erased ownership when an operator is replaced. Do
+    // not reconstruct that proof from a call's spelling after inlining.
+    if functions.iter().any(|f| crate::mir::ERASED_FLOAT_OPERATORS.contains(&f.name.as_str())) {
+        return;
+    }
     const ANY_ARITH: [&str; 5] = ["rt_any_add", "rt_any_sub", "rt_any_mul", "rt_any_div", "rt_any_mod"];
     // Printing formats the value and never retains it.
     const PRINT_NON_RETAINING: [&str; 4] = ["print", "println", "rt_print_value", "rt_println_value"];

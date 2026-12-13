@@ -128,3 +128,33 @@ fn jit_loop_over_erased_float_and_optional_float_does_not_leak_heap_floats() {
         live_after - live_before
     );
 }
+
+#[test]
+fn replaced_add_keeps_erased_arguments_and_callback_results_borrowed() {
+    let source = r#"fn rt_any_add(x: any, y: any) -> any:
+    x
+
+fn read_add(x: any) -> any:
+    x + 1
+
+fn direct() -> any:
+    read_add(7.5)
+
+fn main() -> i64:
+    val values: [f64] = [1.5, 3.5]
+    val mapped = values.map(\x: x + 1)
+    if mapped[0] == 1.5 and direct() == 7.5: 1 else: 0
+"#;
+    let module = lower(source).expect("lower source-defined erased add");
+    let direct = module.functions.iter().find(|f| f.name == "direct").unwrap();
+    assert!(direct.blocks.iter().flat_map(|b| &b.instructions).all(|inst|
+        !matches!(inst, MirInst::Call { target, .. } if target.name() == "rt_float_unscoped_token")));
+    let main = module.functions.iter().find(|f| f.name == "main").unwrap();
+    assert!(!main.lambda_boundary_facts.is_empty());
+    assert!(main.lambda_boundary_facts.values().all(|facts|
+        !facts.fresh_result && !facts.consumed_params.iter().any(|&consumed| consumed)));
+
+    let mut jit = JitCompiler::new_static().unwrap();
+    jit.compile_module(&module).unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 1);
+}
