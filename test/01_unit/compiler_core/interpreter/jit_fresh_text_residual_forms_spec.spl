@@ -171,6 +171,33 @@ fn read_borrowed_result(w: text) -> i64:
     val t = identity(w)
     t.len()
 
+fn local_slice_reads(w: text, n: i64) -> i64:
+    val cut = \unused:
+        return w.substring(0, 3)
+    var acc = 0
+    var i = 0
+    while i < n:
+        val t = cut(i)
+        acc = acc + t.len()
+        i = i + 1
+    acc
+
+fn local_slice_kept(w: text, n: i64) -> i64:
+    val cut = \unused:
+        return w.substring(0, 3)
+    var i = 0
+    while i < n:
+        val t = cut(i)
+        STASH.push(t)
+        i = i + 1
+    STASH.len()
+
+fn local_user_slice(w: text) -> i64:
+    val cut = \unused:
+        return ShadowCount(s: w).substring(1)
+    val t = cut(0)
+    t.len()
+
 describe "seed JIT frees residual fresh-text forms (todo 1125)":
     it "count needle and replace pattern/replacement from fresh calls":
         step("Verify: 1000 iterations leave the live-string count flat")
@@ -301,3 +328,28 @@ describe "seed JIT frees residual fresh-text forms (todo 1125)":
         val absent = \x:
             return nil
         expect(absent(w)).to_be_nil()
+
+    it "releases private local-lambda slices and preserves shared or retained strings":
+        step("Read proper three-byte slices without growing the live string count")
+        val source = "abc" + "de"
+        val before = live_strings()
+        expect(local_slice_reads(source, 1000)).to_equal(3000)
+        expect(live_strings() - before <= 10).to_equal(true)
+        step("Preserve cached short strings and the aliased full-range receiver")
+        expect(local_slice_reads("", 2)).to_equal(0)
+        expect(local_slice_reads("a", 2)).to_equal(2)
+        val whole = "a" + "bc"
+        val alias = whole
+        expect(local_slice_reads(whole, 2)).to_equal(6)
+        expect(alias).to_equal("abc")
+        step("Keep all stored slices and the field returned by a user method")
+        STASH = []
+        val before_keep = live_strings()
+        expect(local_slice_kept(source, 4)).to_equal(4)
+        expect(live_strings() - before_keep >= 4).to_equal(true)
+        val field = "x" + "yz"
+        val before_user = live_strings()
+        val size = local_user_slice(field)
+        val after_user = live_strings()
+        expect(size).to_equal(3)
+        expect(after_user >= before_user).to_equal(true)
