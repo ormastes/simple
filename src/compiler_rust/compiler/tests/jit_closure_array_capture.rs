@@ -430,15 +430,18 @@ fn indexed_literal_reader_owns_the_pre_write_scalars() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(interp_run(INDEXED_LITERAL).unwrap(), 18);
     let jit = jit_compile(INDEXED_LITERAL).unwrap();
-    let live = || rt_heap_live_count_by_kind(HeapObjectType::Closure as i64);
+    let live = || (rt_heap_live_count_by_kind(HeapObjectType::Closure as i64), rt_heap_live_count_by_kind(HeapObjectType::Array as i64));
     let before = live();
-    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 18);
-    assert_eq!(live(), before);
+    for _ in 0..256 {
+        assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 18);
+    }
+    assert_eq!(live(), before, "private snapshots and their source literals are both dead");
     assert!(simple_runtime::value::rt_transient_array_scope_begin());
     let answer = unsafe { jit.call_i64_void("main").unwrap() };
-    let held = live() - before;
+    let held = live();
     assert!(simple_runtime::value::rt_transient_array_scope_end());
-    assert_eq!((answer, held, live() - before), (18, 1, 0));
+    assert_eq!((answer, held.0 - before.0, held.1 - before.1), (18, 1, 1));
+    assert_eq!(live(), before);
 }
 
 #[test]
@@ -468,4 +471,53 @@ fn main() -> i64:
     let before = live();
     assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 13);
     assert_eq!(live() - before, 1, "published handles keep their existing ownership");
+}
+
+#[test]
+fn returning_the_source_array_keeps_its_updated_value() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let source = r#"fn save(items: [i64]) -> fn(i64) -> i64:
+    \i: items[i]
+
+fn published() -> [i64]:
+    var items = [7, 11]
+    val read = save(items)
+    items[0] = 21
+    read(0)
+    items
+
+fn main() -> i64:
+    val result = published()
+    result[0] + result[1]
+"#;
+    let jit = jit_compile(source).unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 32);
+}
+
+#[test]
+fn generic_wide_capture_preserves_its_source_lifetime() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let source = INDEXED_LITERAL.replace("fn main()", "fn read_wide()").replace("[7, 11]", "[7, 4000000000000000000]").replace("read(0) + read(-1)", "read(-1)");
+    let jit = jit_compile(&source).unwrap();
+    let live_arrays = || rt_heap_live_count_by_kind(HeapObjectType::Array as i64);
+    let before = live_arrays();
+    assert_eq!(unsafe { jit.call_i64_void("read_wide").unwrap() }, 4000000000000000000);
+    assert_eq!(live_arrays() - before, 1, "the generic reader keeps its original source lifetime");
+}
+
+#[test]
+fn a_reused_jit_with_a_custom_writer_keeps_the_source() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut jit = JitCompiler::new_static().unwrap();
+    let writer = "fn rt_typed_words_i64_set(a: [i64], i: i64, value: i64) -> bool:\n    false\n";
+    for module in [writer, INDEXED_LITERAL] {
+        let ast = Parser::new(module).parse().unwrap();
+        let hir = hir::lower(&ast).unwrap();
+        let mir = mir::lower_to_mir_jit(&hir).unwrap();
+        jit.compile_module(&mir).unwrap();
+    }
+    let arrays = || rt_heap_live_count_by_kind(HeapObjectType::Array as i64);
+    let before = arrays();
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 18);
+    assert_eq!(arrays() - before, 1, "a replacement writer may retain its receiver");
 }

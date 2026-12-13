@@ -36,6 +36,20 @@ pub(super) fn trusted_reader_runtime(symbols: &[(&str, *const u8)]) -> bool {
     trusted_helpers(symbols, READER_RUNTIME)
 }
 
+const DISPOSAL_RUNTIME: &[&str] = &["rt_typed_words_i64_set", "rt_array_free"];
+
+pub(super) fn trusted_disposal_runtime(symbols: &[(&str, *const u8)]) -> bool {
+    trusted_helpers(symbols, DISPOSAL_RUNTIME)
+}
+
+pub(super) fn disposal_imports_are_canonical<M: Module>(
+    module: &M,
+    ids: &FuncIdTable,
+    imports: &HashMap<&str, FuncId>,
+) -> bool {
+    canonical_helpers(module, ids, imports, DISPOSAL_RUNTIME)
+}
+
 fn trusted_helpers(symbols: &[(&str, *const u8)], names: &[&str]) -> bool {
     names.iter().all(|&name| {
         let expected = if name == "rt_value_unbox_int" {
@@ -207,7 +221,13 @@ pub(super) fn candidates(functions: &[MirFunction], ids: &FuncIdTable, mir: &Mir
         .collect()
 }
 
-pub(super) fn record_calls(functions: &mut [MirFunction], ids: &FuncIdTable, candidates: Vec<Factory>, readers: bool) {
+pub(super) fn record_calls(
+    functions: &mut [MirFunction],
+    ids: &FuncIdTable,
+    candidates: Vec<Factory>,
+    readers: bool,
+    disposal: bool,
+) {
     if candidates.is_empty() {
         return;
     }
@@ -241,6 +261,9 @@ pub(super) fn record_calls(functions: &mut [MirFunction], ids: &FuncIdTable, can
                             let Some(len) = private_literal(&block.instructions[..=index], f.params.len()) else {
                                 continue;
                             };
+                            if disposal && source_dies_here(block, index) {
+                                f.dead_reader_sources.insert(*d);
+                            }
                             Some(len)
                         } else {
                             None
@@ -363,4 +386,75 @@ fn indexed_reader(factory: &MirFunction, outline: &MirFunction, mir: &MirModule)
         && args.as_slice() == [*array, *index]
         && target.name() == "rt_typed_words_i64_at"
         && matches!(block.terminator, Terminator::Return(Some(v)) if v == *result)
+}
+
+/// Called only after private_literal established the allocation and its sole
+/// initial local. A scalar writer may borrow it. An alias, copy-out, opaque
+/// call or direct use of the local's address gives ownership back to the caller.
+fn source_dies_here(block: &crate::mir::MirBlock, factory: usize) -> bool {
+    use crate::mir::MirInst::*;
+    let [prior @ .., ArrayLit { dest: literal, .. }, LocalAddr {
+        dest: first_addr,
+        local_index: source,
+    }, Store { .. }, LocalAddr { dest: second_addr, .. }, Load { dest: argument, .. }, Call { .. }] =
+        &block.instructions[..=factory]
+    else {
+        return false;
+    };
+    if !prior.iter().all(|inst| matches!(inst, ConstInt { .. } | BoxInt { .. })) {
+        return false;
+    }
+    let mut addresses = HashSet::from([*first_addr, *second_addr]);
+    let mut arrays = HashSet::from([*literal, *argument]);
+    // Only inline integer stores preserve the scalar-only source layout.
+    let mut immediate = HashSet::new();
+    for inst in &block.instructions[factory + 1..] {
+        match inst {
+            ConstInt { dest, value } if simple_runtime::value::RuntimeValue::fits_inline_int(*value) => {
+                immediate.insert(*dest);
+            }
+            LocalAddr { dest, local_index } if local_index == source => {
+                addresses.insert(*dest);
+            }
+            Load { dest, addr, .. } if addresses.contains(addr) => {
+                arrays.insert(*dest);
+            }
+            Call {
+                dest: None,
+                target,
+                args,
+            } if target.name() == "rt_typed_words_i64_set" => {
+                let [array, index, value] = args.as_slice() else {
+                    return false;
+                };
+                if !arrays.contains(array)
+                    || !immediate.contains(value)
+                    || [index, value]
+                        .iter()
+                        .any(|v| arrays.contains(*v) || addresses.contains(*v))
+                {
+                    return false;
+                }
+            }
+            LocalAddr { .. }
+            | Load { .. }
+            | Store { .. }
+            | ConstInt { .. }
+            | UnaryOp { .. }
+            | BinOp { .. }
+            | IndirectCall { .. } => {
+                let mut aliases_source = false;
+                inst.for_each_use(|v| aliases_source |= arrays.contains(&v) || addresses.contains(&v));
+                if aliases_source {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    !block
+        .terminator
+        .uses()
+        .iter()
+        .any(|v| arrays.contains(v) || addresses.contains(v))
 }

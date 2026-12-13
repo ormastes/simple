@@ -74,6 +74,7 @@ impl JitCompiler {
         // Register runtime SFFI symbols from the provider
         let symbols = seed_jit_runtime_symbol_table(provider.as_ref());
         let trusted_closure_runtime = super::fresh_closure_factory::trusted_runtime(&symbols);
+        let trusted_reader_disposal = super::fresh_closure_factory::trusted_disposal_runtime(&symbols);
         register_seed_jit_runtime_symbols(&mut builder, &symbols);
         // Then every elf_utils name, at the address `jit_import_resolves` vouched
         // for. Without this a seed linked without --export-dynamic spliced calls
@@ -92,6 +93,7 @@ impl JitCompiler {
         backend.codegen_workers = jit_codegen_workers();
         backend.jit_runtime_errors = true;
         backend.trusted_closure_runtime = trusted_closure_runtime;
+        backend.trusted_reader_disposal = trusted_reader_disposal;
         backend.trusted_reader_runtime = super::fresh_closure_factory::trusted_reader_runtime(&symbols);
 
         Ok(Self {
