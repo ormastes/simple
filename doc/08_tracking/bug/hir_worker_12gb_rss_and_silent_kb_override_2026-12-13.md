@@ -79,3 +79,17 @@ Next step: run one single-worker replay with `SIMPLE_PHASE_RSS=1` on the P3a bin
 
 Windows Phase 3b of the bootstrap campaign, with a recorded peak present in the
 HIR peak record. Not reproduced here (host busy with a bootstrap build).
+
+## 2026-12-13 admission diagnostics
+
+When SIMPLE_HIR_SHARD_WORKER_KB is positive, the initial HIR admission
+decision now reports the winning peak path from the same read as the estimate.
+The first live pool price reports its own record, observed peak and cap.
+The margin, minimum and address-space limits are unchanged. Compare the two
+lines to distinguish a shared file-worker record from a HIR-only record.
+
+The Linux compiler library interpreter verified the example arithmetic,
+override precedence, live cap and source wiring. Importing the whole native
+build module exceeded the 40-second probe budget. The file-backed selection
+case passed using the extracted production helpers. Windows Phase 3b replay
+and attribution of the worker RSS remain outstanding.
