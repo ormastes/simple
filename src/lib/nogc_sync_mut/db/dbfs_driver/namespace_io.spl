@@ -8,6 +8,11 @@
 use nogc_sync_mut.db.dbfs_driver.dbfs_driver.{
     DbFsDriver, DbFsInode, DbFsFd, DbFsKind,
     _dbfs_inodes, _dbfs_fds,
+    _dbfs_close_dir_fd_locked,
+    _dbfs_remove_fd_locked,
+    _dbfs_push_fd_locked,
+    _dbfs_remove_inode_locked,
+    _dbfs_push_inode_locked,
     _find_inode_idx_locked, _find_fd_idx_locked, _fd_inode_idx_locked,
     _alloc_inode_id_locked, _alloc_fd_id_locked, _dbfs_persist_namespace_locked,
     _dbfs_file_stat_for_inode
@@ -31,13 +36,13 @@ fn _remove_inode_id_locked(inst_id: i64, inode_id: u64):
     var i: i32 = 0
     while i < _dbfs_inodes.len() as i32:
         if _dbfs_inodes[i].inst_id == inst_id and _dbfs_inodes[i].id == inode_id:
-            _dbfs_inodes.remove(i)
+            _dbfs_remove_inode_locked(i)
             return
         i = i + 1
 
 fn _restore_inode_locked(inode: DbFsInode):
     _remove_inode_id_locked(inode.inst_id, inode.id)
-    _dbfs_inodes.push(inode)
+    _dbfs_push_inode_locked(inode)
 
 fn _namespace_finish<T>(result: Result<T, FsError>) -> Result<T, FsError>:
     # An indeterminate release quarantines the shared owner in
@@ -171,7 +176,7 @@ impl DbFsDriver:
             # COULD EVER BE CREATED on a device-backed DBFS volume. This was the
             # only DbFsInode construction missing the field -- both root-inode
             # constructions (dbfs_driver.spl:367,418) already set 1u64.
-            _dbfs_inodes.push(DbFsInode(
+            _dbfs_push_inode_locked(DbFsInode(
                 inst_id:  self.inst_id,
                 id:       inode_id,
                 content_generation: 1u64,
@@ -188,7 +193,7 @@ impl DbFsDriver:
                 _remove_inode_id_locked(self.inst_id, inode_id)
                 return Err(committed.unwrap_err())
         val hid = _alloc_fd_id_locked(self.inst_id)
-        _dbfs_fds.push(DbFsFd(
+        _dbfs_push_fd_locked(DbFsFd(
             inst_id:    self.inst_id,
             handle_id:  hid,
             inode_id:   inode_id,
@@ -201,7 +206,7 @@ impl DbFsDriver:
             if truncated.is_err():
                 val fd_idx = _find_fd_idx_locked(self.inst_id, hid)
                 if fd_idx >= 0:
-                    _dbfs_fds.remove(fd_idx)
+                    _dbfs_remove_fd_locked(fd_idx)
                 return Err(truncated.unwrap_err())
         Ok(handle)
 
@@ -210,7 +215,7 @@ impl DbFsDriver:
     fn _opendir_path_locked(path: Path) -> Result<DirHandle, FsError>:
         """Open a directory by path."""
         val hid = _alloc_fd_id_locked(self.inst_id)
-        _dbfs_fds.push(DbFsFd(
+        _dbfs_push_fd_locked(DbFsFd(
             inst_id:    self.inst_id,
             handle_id:  hid,
             inode_id:   1,
@@ -389,8 +394,8 @@ impl DbFsDriver:
             size:     content.len(),
             unlinked: old.unlinked,
         )
-        _dbfs_inodes.remove(inode_idx)
-        _dbfs_inodes.push(new_inode)
+        _dbfs_remove_inode_locked(inode_idx)
+        _dbfs_push_inode_locked(new_inode)
         val committed = self._commit_inode_bytes_to_device_locked(old.id, dbfs_text_to_bytes(content))
         if committed.is_err():
             _restore_inode_locked(old)
@@ -422,8 +427,8 @@ impl DbFsDriver:
             size:     content.len() as i64,
             unlinked: old.unlinked,
         )
-        _dbfs_inodes.remove(inode_idx)
-        _dbfs_inodes.push(new_inode)
+        _dbfs_remove_inode_locked(inode_idx)
+        _dbfs_push_inode_locked(new_inode)
         val committed = self._commit_inode_bytes_to_device_locked(old.id, dbfs_slice_bytes(content, content.len() as i64))
         if committed.is_err():
             _restore_inode_locked(old)
@@ -490,8 +495,8 @@ impl DbFsDriver:
             size:     new_size,
             unlinked: old.unlinked,
         )
-        _dbfs_inodes.remove(inode_idx)
-        _dbfs_inodes.push(new_inode)
+        _dbfs_remove_inode_locked(inode_idx)
+        _dbfs_push_inode_locked(new_inode)
         if self.arena_base >= 0:
             val committed = self._commit_inode_bytes_to_device_locked(old.id, new_bytes)
             if committed.is_err():
@@ -553,8 +558,8 @@ impl DbFsDriver:
                 size:     image_size,
                 unlinked: old.unlinked,
             )
-            _dbfs_inodes.remove(inode_idx)
-            _dbfs_inodes.push(grown)
+            _dbfs_remove_inode_locked(inode_idx)
+            _dbfs_push_inode_locked(grown)
             return Ok(length)
         if self.arena_base >= 0 and offset == old.size:
             # Append at EOF: extend the tail blob in place instead of rewriting
@@ -572,8 +577,8 @@ impl DbFsDriver:
                 size:     old.size + length,
                 unlinked: old.unlinked,
             )
-            _dbfs_inodes.remove(inode_idx)
-            _dbfs_inodes.push(grown)
+            _dbfs_remove_inode_locked(inode_idx)
+            _dbfs_push_inode_locked(grown)
             val extended = self._extend_inode_bytes_on_device_locked(old.id, patch)
             if extended.is_ok() and extended.unwrap():
                 return Ok(length)
@@ -637,8 +642,8 @@ impl DbFsDriver:
             size:     new_size,
             unlinked: old.unlinked,
         )
-        _dbfs_inodes.remove(inode_idx)
-        _dbfs_inodes.push(new_inode)
+        _dbfs_remove_inode_locked(inode_idx)
+        _dbfs_push_inode_locked(new_inode)
         if self.arena_base >= 0:
             val committed = self._commit_inode_bytes_to_device_locked(old.id, new_bytes)
             if committed.is_err():
@@ -661,8 +666,8 @@ impl DbFsDriver:
             is_dir:     old_fd.is_dir,
             closed:     true,
         )
-        _dbfs_fds.remove(fd_idx)
-        _dbfs_fds.push(new_fd)
+        _dbfs_remove_fd_locked(fd_idx)
+        _dbfs_push_fd_locked(new_fd)
         Ok(())
 
     fn _close_dir_handle_locked(handle: DirHandle) -> Result<(), FsError>:
@@ -670,10 +675,7 @@ impl DbFsDriver:
         val fd_idx = _find_fd_idx_locked(self.inst_id, handle.id as u64)
         if fd_idx < 0 or not _dbfs_fds[fd_idx].is_dir or _dbfs_fds[fd_idx].closed:
             return Err(FsError.StaleHandle)
-        val old_fd = _dbfs_fds[fd_idx]
-        _dbfs_fds[fd_idx] = DbFsFd(
-            inst_id: old_fd.inst_id, handle_id: old_fd.handle_id,
-            inode_id: old_fd.inode_id, is_dir: true, closed: true)
+        _dbfs_close_dir_fd_locked(fd_idx)
         Ok(())
 
     # --- unlink ---
@@ -696,8 +698,8 @@ impl DbFsDriver:
             size:     old.size,
             unlinked: true,
         )
-        _dbfs_inodes.remove(idx)
-        _dbfs_inodes.push(new_inode)
+        _dbfs_remove_inode_locked(idx)
+        _dbfs_push_inode_locked(new_inode)
         val persisted = _dbfs_persist_namespace_locked(self.inst_id, self.arena_base, self.arena_block_count)
         if persisted.is_err():
             _restore_inode_locked(old)
@@ -718,11 +720,11 @@ impl DbFsDriver:
         val target_idx = _find_inode_idx_locked(self.inst_id, new_path)
         if target_idx >= 0:
             replaced = Some(_dbfs_inodes[target_idx])
-            _dbfs_inodes.remove(target_idx)
+            _dbfs_remove_inode_locked(target_idx)
         val src_idx = _find_inode_idx_locked(self.inst_id, old_path)
         if src_idx < 0:
             match replaced:
-                Some(target): _dbfs_inodes.push(target)
+                Some(target): _dbfs_push_inode_locked(target)
                 None: ()
             return Err(FsError.NotFound)
         val new_inode = DbFsInode(
@@ -737,13 +739,13 @@ impl DbFsDriver:
             size:     old.size,
             unlinked: false,
         )
-        _dbfs_inodes.remove(src_idx)
-        _dbfs_inodes.push(new_inode)
+        _dbfs_remove_inode_locked(src_idx)
+        _dbfs_push_inode_locked(new_inode)
         val persisted = _dbfs_persist_namespace_locked(self.inst_id, self.arena_base, self.arena_block_count)
         if persisted.is_err():
             _restore_inode_locked(old)
             match replaced:
-                Some(target): _dbfs_inodes.push(target)
+                Some(target): _dbfs_push_inode_locked(target)
                 None: ()
             return Err(persisted.unwrap_err())
         Ok(())
@@ -787,8 +789,8 @@ impl DbFsDriver:
             size:     new_size,
             unlinked: old.unlinked,
         )
-        _dbfs_inodes.remove(inode_idx)
-        _dbfs_inodes.push(new_inode)
+        _dbfs_remove_inode_locked(inode_idx)
+        _dbfs_push_inode_locked(new_inode)
         if self.arena_base >= 0:
             val committed = self._commit_inode_bytes_to_device_locked(old.id, new_bytes)
             if committed.is_err():
@@ -803,7 +805,7 @@ impl DbFsDriver:
         if _find_inode_idx_locked(self.inst_id, path) >= 0:
             return Err(FsError.AlreadyExists)
         val iid = _alloc_inode_id_locked(self.inst_id)
-        _dbfs_inodes.push(DbFsInode(
+        _dbfs_push_inode_locked(DbFsInode(
             inst_id:  self.inst_id,
             id:       iid,
             content_generation: 1u64,  # mkdir: new inode, first generation
