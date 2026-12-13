@@ -1,0 +1,47 @@
+# @cover src/lib/common/compress/lzma2_encoder.spl
+use std.spec.*
+use std.common.compress.lzma2_encoder.{_encode_lzma2_payload}
+use std.common.compress.lzma2_xz_format.{lzma2_decode_stream}
+
+fn next_lzma_chunk(stream: [u8], pos: i64) -> i64:
+    val header = if stream[pos] >= 192u8: 6 else: 5
+    pos + header + 1 + stream[pos + 3].to_i64() * 256 + stream[pos + 4].to_i64()
+
+describe "LZMA2 model continuity":
+    it "retains the periodic match distance at the start of a new chunk":
+        val data = ("AB".repeat(32768) + "AB".repeat(96)).bytes()
+        val encoded = _encode_lzma2_payload(data)
+        val second = next_lzma_chunk(encoded, 0)
+        expect(encoded[second]).to_equal(128u8)
+        expect(lzma2_decode_stream(encoded).unwrap()).to_equal(data)
+
+    it "carries updated probabilities and distances across three compressed chunks":
+        val data = ("A".repeat(65536) + "abcd".repeat(16384) + "abcd".repeat(60)).bytes()
+        val encoded = _encode_lzma2_payload(data)
+        val second = next_lzma_chunk(encoded, 0)
+        val third = next_lzma_chunk(encoded, second)
+        expect(encoded[second]).to_equal(128u8)
+        expect(encoded[third]).to_equal(128u8)
+        expect(lzma2_decode_stream(encoded).unwrap()).to_equal(data)
+
+    it "resets probabilities after a stored chunk without sending properties again":
+        var data = "B".repeat(65536).bytes()
+        var seed = 777
+        var index = 0
+        while index < 65536:
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            data.push(((seed / 65536) % 256).to_u8())
+            index = index + 1
+        for byte in "abracadabra".repeat(20).bytes():
+            data.push(byte)
+        val encoded = _encode_lzma2_payload(data)
+        val second = next_lzma_chunk(encoded, 0)
+        expect(encoded[second]).to_equal(2u8)
+        expect(encoded[second + 65539]).to_equal(160u8)
+        expect(lzma2_decode_stream(encoded).unwrap()).to_equal(data)
+
+    it "decodes a liblzma continuation after a synchronous flush":
+        # xz 5.8.3 --format=raw --lzma2=dict=1MiB --flush-timeout=10
+        # Flush between two writes of 80 copies of the phrase.
+        val reference: [u8] = [224, 4, 175, 0, 24, 93, 0, 49, 24, 74, 43, 255, 1, 168, 216, 255, 165, 140, 252, 236, 16, 76, 182, 188, 217, 35, 13, 148, 248, 70, 0, 128, 4, 175, 0, 11, 0, 224, 66, 20, 245, 38, 165, 63, 116, 62, 167, 0, 0]
+        expect(lzma2_decode_stream(reference).unwrap()).to_equal("banana_bandana!".repeat(160).bytes())

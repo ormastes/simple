@@ -213,3 +213,29 @@ suffix both kept the match finder enabled.
 Dictionary resets now discard previous match history without losing
 output. Carrying the probability model and repeat distances across
 compressed chunks with control 0x80 remains open.
+
+## 2026-12-14 model continuity and interoperability
+
+The raw and XZ encoders now start a fresh range coder for each chunk while
+keeping literal and match probabilities, the LZMA state and all four repeat
+distances across consecutive compressed chunks. A stored chunk breaks model
+continuity. The next compressed chunk sends 0xa0 if properties are known,
+or 0xc0 if it must supply them. A new block starts independently.
+
+The periodic regression in `lzma2_state_carry_spec.spl` reported 160
+instead of 128 before the fix. After the change, six cases passed in the
+compiler library interpreter. Host xz restored the following outputs byte
+for byte.
+
+| Input | Original bytes | Encoded bytes |
+| --- | ---: | ---: |
+| Periodic repeat across the boundary | 65,728 | 98 |
+| Three compressed chunks | 131,312 | 125 |
+| Stored middle chunk | 131,292 | 65,644 |
+| Typed raw stream | 65,716 | 102 |
+| XZ block with two chunks | 65,664 | 156 |
+
+The reverse-direction fixture uses a synchronized flush in xz 5.8.3.
+The project decoder read its 0x80 continuation and recovered all 2,400
+bytes. TODO 1248 is covered. Verified bug closure still requires observed
+pre-fix and post-fix TestDB runs.
