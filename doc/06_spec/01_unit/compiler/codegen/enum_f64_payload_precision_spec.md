@@ -71,6 +71,8 @@ expect(got == 2.0).to_equal(true)
 
 #### bit-preserves the LLVM runtime payload word in both directions
 
+The fixture marks the constructor as `MirCallOrigin.Runtime` to match the production enum lowering. A source call with the same name resolves to a local symbol.
+
 - bit-preserves the LLVM runtime payload word in both directions
    - Expected: llvm does not contain `fptosi double %l0 to i64`
    - Expected: llvm does not contain `sitofp i64 %l2 to double`
