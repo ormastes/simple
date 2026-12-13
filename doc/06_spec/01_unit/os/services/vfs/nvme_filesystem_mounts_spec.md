@@ -28,7 +28,7 @@ nvme_filesystem_mounts_spec -> os
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 18 | 18 | 0 | 0 |
+| 19 | 19 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -468,23 +468,49 @@ expect(result.is_ok()).to_equal(true)
 
 </details>
 
-#### mounts root through the checked NVMe lease entry point
+#### rejects blank FAT32 media even with a valid root lease
 
-1.  clear vfs rootfs for test
-   - Expected: result.is_ok() is true
-2.  clear vfs rootfs for test
-
+A valid lease still requires bootable media.
 
 <details>
 <summary>Executable SSpec</summary>
-
-Runnable source: 5 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 _clear_vfs_rootfs_for_test()
 val lease = _mount_test_lease()
 val result = vfs_mount_rootfs_from_nvme_lease_checked("fat32-root", MemBlockDevice.new(1024u64, 512u32), lease, NvmeFilesystemConsumer.Fat32, [])
+expect(result.unwrap_err()).to_equal("vfs_mount_rootfs: mount failed")
+_clear_vfs_rootfs_for_test()
+```
+
+</details>
+
+#### mounts root through the checked NVMe lease entry point
+
+Write the FAT32 boot signature and geometry for the leased 1024 sectors before mounting the root.
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+_clear_vfs_rootfs_for_test()
+val lease = _mount_test_lease()
+var dev = MemBlockDevice.new(1024u64, 512u32)
+# The lease covers 1024 sectors. Supply the BPB consumed by Fat32Core.mount.
+var boot: [u8] = []
+while boot.len() < 512:
+    boot.push(0u8)
+boot[12] = 2u8    # 512 bytes per sector
+boot[13] = 1u8    # one sector per cluster
+boot[14] = 32u8   # reserved sectors
+boot[16] = 2u8    # FAT copies
+boot[33] = 4u8    # 1024 total sectors
+boot[36] = 8u8    # sectors per FAT
+boot[44] = 2u8    # root cluster
+boot[510] = 0x55u8
+boot[511] = 0xAAu8
+expect(dev.write_sector(0u64, boot).unwrap()).to_equal(true)
+val result = vfs_mount_rootfs_from_nvme_lease_checked("fat32-root", dev, lease, NvmeFilesystemConsumer.Fat32, [])
 expect(result.is_ok()).to_equal(true)
 _clear_vfs_rootfs_for_test()
 ```
@@ -536,8 +562,8 @@ Tests covering:
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 18 |
-| Active scenarios | 18 |
+| Total scenarios | 19 |
+| Active scenarios | 19 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
