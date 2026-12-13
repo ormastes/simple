@@ -4,7 +4,7 @@
 # declaration reachable from HirModule (see codec_gen.spl for the format).
 # Enum arms are exhaustive by construction; the trailing `_` arm only
 # satisfies the seed's match checker. Encoders reject the cache entry;
-# decoders route an unknown stored tag to hc_bad_tag, which exits.
+# decoders mark the reader invalid for an unknown stored tag.
 
 use compiler.hir.hir_definitions.*
 use compiler.hir.hir_types.*
@@ -22,7 +22,7 @@ use compiler.common.layout_attributes.{LayoutAttr, TypeLayoutKind}
 use compiler.common.attributes.{FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata, VhdlClockedMetadata, VhdlGenericMetadata, VhdlReturnFieldMetadata, VhdlResetPolarity, VhdlResetSynchrony, OptimizationReq, OptimizationReqLevel, OptimizationBackend}
 use compiler.frontend.parser_types_expr.{AsmTargetSpec, AsmConstraintKind, AsmLocation, Type, TypeKind, Expr}
 use compiler.frontend.core.flat_pool_codec.{FlatPoolReader, flat_pool_parse_i64, flat_pool_unescape}
-use compiler.hir.hir_codec_support.{HirCodecWriter, hc_enc_opaque_expr, hc_dec_opaque_expr, hc_enc_opaque_block_value, hc_dec_opaque_block_value, hc_bad_tag, hc_read_f64, hc_enc_enum_bool, hc_enc_enum_text, hc_enc_enum_char, hc_put_char, hc_read_char, hc_restore_enum_nil}
+use compiler.hir.hir_codec_support.{HirCodecWriter, hc_enc_opaque_expr, hc_dec_opaque_expr, hc_enc_opaque_block_value, hc_dec_opaque_block_value, hc_decode_reject, hc_read_tag, hc_read_f64, hc_enc_enum_bool, hc_enc_enum_text, hc_enc_enum_char, hc_put_char, hc_read_char, hc_restore_enum_nil}
 use compiler.hir.hir_codec_key_order.{hc_order_i64_keys_v1, hc_order_text_keys_v1, hc_order_symbol_id_keys_v1}
 
 fn hc_placeholder_dim_expr() -> DimExpr:
@@ -104,7 +104,7 @@ fn hc_dec_or_placeholder_optimization_req(mut r: FlatPoolReader) -> Optimization
 
 fn hc_dec_or_placeholder_hir_expr(mut r: FlatPoolReader) -> HirExpr:
     if r.next_i64() == 1:
-        return hc_dec_hir_expr(r)
+        if val decoded_v1 = hc_dec_hir_expr(r): return decoded_v1
     hc_placeholder_hir_expr()
 
 fn hc_dec_or_placeholder_asm_target_spec(mut r: FlatPoolReader) -> AsmTargetSpec:
@@ -240,8 +240,9 @@ fn _hc_enc_asm_constraint_kind_body(mut w: HirCodecWriter, node: AsmConstraintKi
             w.put_i64(3)
         case _: w.reject("unencodable AsmConstraintKind enum")
 
-fn hc_dec_asm_constraint_kind(mut r: FlatPoolReader) -> AsmConstraintKind:
-    val tag = r.next_i64()
+fn hc_dec_asm_constraint_kind(mut r: FlatPoolReader) -> AsmConstraintKind?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return AsmConstraintKind.In
     if tag == 1:
@@ -250,8 +251,8 @@ fn hc_dec_asm_constraint_kind(mut r: FlatPoolReader) -> AsmConstraintKind:
         return AsmConstraintKind.InOut
     if tag == 3:
         return AsmConstraintKind.LateOut
-    hc_bad_tag("AsmConstraintKind", tag)
-    hc_dec_asm_constraint_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_asm_location(mut w: HirCodecWriter, node: AsmLocation):
     if not w.enter_node(): return
@@ -284,13 +285,15 @@ fn _hc_enc_asm_location_body(mut w: HirCodecWriter, node: AsmLocation):
         case _: w.reject("unencodable AsmLocation enum")
 
 fn hc_dec_asm_location(mut r: FlatPoolReader) -> AsmLocation?:
-    val tag = r.next_i64()
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return AsmLocation.Reg
     if tag == 1:
         val raw0 = r.next()
         val wire_nil_f0 = raw0 == "\\N"
         val f_f0 = if wire_nil_f0: "" else: flat_pool_unescape(raw0)
+        if not r.ok: return None
         val wire_prototype = AsmLocation.RegSpec(f_f0)
         if wire_nil_f0:
             if not r.reserve(80): return nil
@@ -302,8 +305,8 @@ fn hc_dec_asm_location(mut r: FlatPoolReader) -> AsmLocation?:
         return AsmLocation.Mem
     if tag == 3:
         return AsmLocation.Imm
-    hc_bad_tag("AsmLocation", tag)
-    hc_dec_asm_location(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_asm_target_spec(mut w: HirCodecWriter, node: AsmTargetSpec):
     if not w.enter_node(): return
@@ -454,16 +457,17 @@ fn _hc_enc_closure_body(mut w: HirCodecWriter, node: Closure):
             w.put_i64(2)
         case _: w.reject("unencodable Closure enum")
 
-fn hc_dec_closure(mut r: FlatPoolReader) -> Closure:
-    val tag = r.next_i64()
+fn hc_dec_closure(mut r: FlatPoolReader) -> Closure?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return Closure.Static
     if tag == 1:
         return Closure.Complete
     if tag == 2:
         return Closure.Dyn
-    hc_bad_tag("Closure", tag)
-    hc_dec_closure(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_collection_builtin_operation(mut w: HirCodecWriter, node: CollectionBuiltinOperation):
     if not w.enter_node(): return
@@ -490,14 +494,15 @@ fn _hc_enc_collection_builtin_operation_body(mut w: HirCodecWriter, node: Collec
             w.put_i64(1)
         case _: w.reject("unencodable CollectionBuiltinOperation enum")
 
-fn hc_dec_collection_builtin_operation(mut r: FlatPoolReader) -> CollectionBuiltinOperation:
-    val tag = r.next_i64()
+fn hc_dec_collection_builtin_operation(mut r: FlatPoolReader) -> CollectionBuiltinOperation?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return CollectionBuiltinOperation.ArrayMap
     if tag == 1:
         return CollectionBuiltinOperation.ArrayFilter
-    hc_bad_tag("CollectionBuiltinOperation", tag)
-    hc_dec_collection_builtin_operation(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_device_type(mut w: HirCodecWriter, node: DeviceType):
     if not w.enter_node(): return
@@ -528,8 +533,9 @@ fn _hc_enc_device_type_body(mut w: HirCodecWriter, node: DeviceType):
             w.put_i64(b_id)
         case _: w.reject("unencodable DeviceType enum")
 
-fn hc_dec_device_type(mut r: FlatPoolReader) -> DeviceType:
-    val tag = r.next_i64()
+fn hc_dec_device_type(mut r: FlatPoolReader) -> DeviceType?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return DeviceType.CPU
     if tag == 1:
@@ -537,15 +543,17 @@ fn hc_dec_device_type(mut r: FlatPoolReader) -> DeviceType:
         val f_id = if raw0 == "N": nil else: flat_pool_parse_i64(raw0)
         if raw0 == "N":
             r.reject_malformed("nil_in_non_optional_scalar:DeviceType.CUDA.id")
+        if not r.ok: return None
         return DeviceType.CUDA(f_id)
     if tag == 2:
         val raw1 = r.next()
         val f_id = if raw1 == "N": nil else: flat_pool_parse_i64(raw1)
         if raw1 == "N":
             r.reject_malformed("nil_in_non_optional_scalar:DeviceType.Vulkan.id")
+        if not r.ok: return None
         return DeviceType.Vulkan(f_id)
-    hc_bad_tag("DeviceType", tag)
-    hc_dec_device_type(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_dim_expr(mut w: HirCodecWriter, node: DimExpr):
     if not w.enter_node(): return
@@ -692,12 +700,14 @@ fn _hc_enc_dim_expr_kind_body(mut w: HirCodecWriter, node: DimExprKind):
         case _: w.reject("unencodable DimExprKind enum")
 
 fn hc_dec_dim_expr_kind(mut r: FlatPoolReader) -> DimExprKind?:
-    val tag = r.next_i64()
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         val raw0 = r.next()
         val f_value = if raw0 == "N": nil else: flat_pool_parse_i64(raw0)
         if raw0 == "N":
             r.reject_malformed("nil_in_non_optional_scalar:DimExprKind.Literal.value")
+        if not r.ok: return None
         return DimExprKind.Literal(f_value)
     if tag == 1:
         val raw1 = r.next()
@@ -713,6 +723,7 @@ fn hc_dec_dim_expr_kind(mut r: FlatPoolReader) -> DimExprKind?:
             val raw5 = r.next()
             val ov4 = if raw5 == "N": nil else: flat_pool_parse_i64(raw5)
             f_hi = Some(ov4)
+        if not r.ok: return None
         val wire_prototype = DimExprKind.Named(f_name, f_lo, f_hi)
         if wire_nil_name:
             if not r.reserve(112): return nil
@@ -725,6 +736,7 @@ fn hc_dec_dim_expr_kind(mut r: FlatPoolReader) -> DimExprKind?:
         val f_id = if raw6 == "N": nil else: flat_pool_parse_i64(raw6)
         if raw6 == "N":
             r.reject_malformed("nil_in_non_optional_scalar:DimExprKind.Var.id")
+        if not r.ok: return None
         return DimExprKind.Var(f_id)
     if tag == 3:
         return DimExprKind.Dynamic
@@ -734,6 +746,7 @@ fn hc_dec_dim_expr_kind(mut r: FlatPoolReader) -> DimExprKind?:
         val raw7 = r.next()
         val wire_nil_name = raw7 == "\\N"
         val f_name = if wire_nil_name: "" else: flat_pool_unescape(raw7)
+        if not r.ok: return None
         val wire_prototype = DimExprKind.ConstParam(f_name)
         if wire_nil_name:
             if not r.reserve(80): return nil
@@ -744,17 +757,20 @@ fn hc_dec_dim_expr_kind(mut r: FlatPoolReader) -> DimExprKind?:
     if tag == 6:
         val f_left: DimExpr = hc_dec_or_placeholder_dim_expr(r)
         val f_right: DimExpr = hc_dec_or_placeholder_dim_expr(r)
+        if not r.ok: return None
         return DimExprKind.Add(f_left, f_right)
     if tag == 7:
         val f_left: DimExpr = hc_dec_or_placeholder_dim_expr(r)
         val f_right: DimExpr = hc_dec_or_placeholder_dim_expr(r)
+        if not r.ok: return None
         return DimExprKind.Mul(f_left, f_right)
     if tag == 8:
         val f_left: DimExpr = hc_dec_or_placeholder_dim_expr(r)
         val f_right: DimExpr = hc_dec_or_placeholder_dim_expr(r)
+        if not r.ok: return None
         return DimExprKind.Div(f_left, f_right)
-    hc_bad_tag("DimExprKind", tag)
-    hc_dec_dim_expr_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_driver_manifest_attr(mut w: HirCodecWriter, node: DriverManifestAttr):
     if not w.enter_node(): return
@@ -795,7 +811,8 @@ fn _hc_enc_driver_manifest_attr_body(mut w: HirCodecWriter, node: DriverManifest
 fn hc_dec_driver_manifest_attr(mut r: FlatPoolReader) -> DriverManifestAttr:
     var f_kind: DriverManifestAttrKind = DriverManifestAttrKind.Driver
     if r.next_i64() == 1:
-        f_kind = hc_dec_driver_manifest_attr_kind(r)
+        if val decoded_v1 = hc_dec_driver_manifest_attr_kind(r):
+            f_kind = decoded_v1
     val raw0 = r.next()
     val f_driver_class = if raw0 == "N": nil else: flat_pool_parse_i64(raw0)
     if raw0 == "N":
@@ -843,14 +860,15 @@ fn _hc_enc_driver_manifest_attr_kind_body(mut w: HirCodecWriter, node: DriverMan
             w.put_i64(1)
         case _: w.reject("unencodable DriverManifestAttrKind enum")
 
-fn hc_dec_driver_manifest_attr_kind(mut r: FlatPoolReader) -> DriverManifestAttrKind:
-    val tag = r.next_i64()
+fn hc_dec_driver_manifest_attr_kind(mut r: FlatPoolReader) -> DriverManifestAttrKind?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return DriverManifestAttrKind.Driver
     if tag == 1:
         return DriverManifestAttrKind.NativeLib
-    hc_bad_tag("DriverManifestAttrKind", tag)
-    hc_dec_driver_manifest_attr_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_effect(mut w: HirCodecWriter, node: Effect):
     if not w.enter_node(): return
@@ -942,7 +960,8 @@ fn _hc_enc_effect_kind_body(mut w: HirCodecWriter, node: EffectKind):
         case _: w.reject("unencodable EffectKind enum")
 
 fn hc_dec_effect_kind(mut r: FlatPoolReader) -> EffectKind?:
-    val tag = r.next_i64()
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return EffectKind.Pure
     if tag == 1:
@@ -951,6 +970,7 @@ fn hc_dec_effect_kind(mut r: FlatPoolReader) -> EffectKind?:
         return EffectKind.Async
     if tag == 3:
         val f_type_: HirType = hc_dec_or_placeholder_hir_type(r)
+        if not r.ok: return None
         return EffectKind.Throws(f_type_)
     if tag == 4:
         return EffectKind.Mutates
@@ -960,6 +980,7 @@ fn hc_dec_effect_kind(mut r: FlatPoolReader) -> EffectKind?:
         val raw0 = r.next()
         val wire_nil_name = raw0 == "\\N"
         val f_name = if wire_nil_name: "" else: flat_pool_unescape(raw0)
+        if not r.ok: return None
         val wire_prototype = EffectKind.Custom(f_name)
         if wire_nil_name:
             if not r.reserve(80): return nil
@@ -969,8 +990,8 @@ fn hc_dec_effect_kind(mut r: FlatPoolReader) -> EffectKind?:
         return wire_prototype
     if tag == 7:
         return EffectKind.Unknown
-    hc_bad_tag("EffectKind", tag)
-    hc_dec_effect_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_export_attr(mut w: HirCodecWriter, node: ExportAttr):
     if not w.enter_node(): return
@@ -1545,7 +1566,8 @@ fn hc_dec_hir_asm_constraint(mut r: FlatPoolReader) -> HirAsmConstraint:
     val f_name = if raw0 == "\\N": "" else: flat_pool_unescape(raw0)
     var f_kind: AsmConstraintKind = AsmConstraintKind.In
     if r.next_i64() == 1:
-        f_kind = hc_dec_asm_constraint_kind(r)
+        if val decoded_v1 = hc_dec_asm_constraint_kind(r):
+            f_kind = decoded_v1
     var f_location: AsmLocation = AsmLocation.Reg
     if r.next_i64() == 1:
         if val decoded_v1 = hc_dec_asm_location(r):
@@ -1555,7 +1577,8 @@ fn hc_dec_hir_asm_constraint(mut r: FlatPoolReader) -> HirAsmConstraint:
     if r.next_i64() == 1:
         var ov1: HirExpr? = None
         if r.next_i64() == 1:
-            ov1 = hc_dec_hir_expr(r)
+            if val decoded_v1 = hc_dec_hir_expr(r):
+                ov1 = decoded_v1
         f_output_value = ov1
     val f_span: Span = hc_dec_or_placeholder_span(r)
     HirAsmConstraint(name: f_name, kind: f_kind, location: f_location, value: f_value, output_value: f_output_value, span: f_span)
@@ -1679,8 +1702,9 @@ fn _hc_enc_hir_assign_op_body(mut w: HirCodecWriter, node: HirAssignOp):
             w.put_i64(9)
         case _: w.reject("unencodable HirAssignOp enum")
 
-fn hc_dec_hir_assign_op(mut r: FlatPoolReader) -> HirAssignOp:
-    val tag = r.next_i64()
+fn hc_dec_hir_assign_op(mut r: FlatPoolReader) -> HirAssignOp?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return HirAssignOp.Add
     if tag == 1:
@@ -1701,8 +1725,8 @@ fn hc_dec_hir_assign_op(mut r: FlatPoolReader) -> HirAssignOp:
         return HirAssignOp.Shl
     if tag == 9:
         return HirAssignOp.Shr
-    hc_bad_tag("HirAssignOp", tag)
-    hc_dec_hir_assign_op(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_assoc_type_decl(mut w: HirCodecWriter, node: HirAssocTypeDecl):
     if not w.enter_node(): return
@@ -1891,8 +1915,9 @@ fn _hc_enc_hir_attr_access_kind_v1_body(mut w: HirCodecWriter, node: HirAttrAcce
             w.put_i64(3)
         case _: w.reject("unencodable HirAttrAccessKindV1 enum")
 
-fn hc_dec_hir_attr_access_kind_v1(mut r: FlatPoolReader) -> HirAttrAccessKindV1:
-    val tag = r.next_i64()
+fn hc_dec_hir_attr_access_kind_v1(mut r: FlatPoolReader) -> HirAttrAccessKindV1?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return HirAttrAccessKindV1.Read
     if tag == 1:
@@ -1901,8 +1926,8 @@ fn hc_dec_hir_attr_access_kind_v1(mut r: FlatPoolReader) -> HirAttrAccessKindV1:
         return HirAttrAccessKindV1.Init
     if tag == 3:
         return HirAttrAccessKindV1.ReadModifyWrite
-    hc_bad_tag("HirAttrAccessKindV1", tag)
-    hc_dec_hir_attr_access_kind_v1(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_attr_access_v1(mut w: HirCodecWriter, node: HirAttrAccessV1):
     if not w.enter_node(): return
@@ -1949,7 +1974,8 @@ fn hc_dec_hir_attr_access_v1(mut r: FlatPoolReader) -> HirAttrAccessV1:
     val f_site_id = if raw0 == "\\N": "" else: flat_pool_unescape(raw0)
     var f_kind: HirAttrAccessKindV1 = HirAttrAccessKindV1.Read
     if r.next_i64() == 1:
-        f_kind = hc_dec_hir_attr_access_kind_v1(r)
+        if val decoded_v1 = hc_dec_hir_attr_access_kind_v1(r):
+            f_kind = decoded_v1
     val raw1 = r.next()
     val f_tree = if raw1 == "\\N": "" else: flat_pool_unescape(raw1)
     val raw2 = r.next()
@@ -2080,8 +2106,9 @@ fn _hc_enc_hir_bin_op_body(mut w: HirCodecWriter, node: HirBinOp):
             w.put_i64(34)
         case _: w.reject("unencodable HirBinOp enum")
 
-fn hc_dec_hir_bin_op(mut r: FlatPoolReader) -> HirBinOp:
-    val tag = r.next_i64()
+fn hc_dec_hir_bin_op(mut r: FlatPoolReader) -> HirBinOp?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return HirBinOp.Add
     if tag == 1:
@@ -2152,8 +2179,8 @@ fn hc_dec_hir_bin_op(mut r: FlatPoolReader) -> HirBinOp:
         return HirBinOp.IsNot
     if tag == 34:
         return HirBinOp.Concat
-    hc_bad_tag("HirBinOp", tag)
-    hc_dec_hir_bin_op(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_bitfield(mut w: HirCodecWriter, node: HirBitfield):
     if not w.enter_node(): return
@@ -2246,7 +2273,8 @@ fn hc_dec_hir_bitfield(mut r: FlatPoolReader) -> HirBitfield:
         r.reject_malformed("nil_in_non_optional_scalar:HirBitfield.total_bits")
     var f_visibility: Visibility = Visibility.Public
     if r.next_i64() == 1:
-        f_visibility = hc_dec_visibility(r)
+        if val decoded_v1 = hc_dec_visibility(r):
+            f_visibility = decoded_v1
     val raw3 = r.next()
     val f_is_public = raw3 == "1"
     if raw3 == "N":
@@ -2725,7 +2753,8 @@ fn hc_dec_hir_class(mut r: FlatPoolReader) -> HirClass:
         i3 = i3 + 1
     var f_visibility: Visibility = Visibility.Public
     if r.next_i64() == 1:
-        f_visibility = hc_dec_visibility(r)
+        if val decoded_v1 = hc_dec_visibility(r):
+            f_visibility = decoded_v1
     val raw5 = r.next()
     val f_is_public = raw5 == "1"
     if raw5 == "N":
@@ -2843,7 +2872,8 @@ fn _hc_enc_hir_comp_clause_body(mut w: HirCodecWriter, node: HirCompClause):
 fn hc_dec_hir_comp_clause(mut r: FlatPoolReader) -> HirCompClause:
     var f_kind: HirCompClauseKind = hc_placeholder_hir_comp_clause_kind()
     if r.next_i64() == 1:
-        f_kind = hc_dec_hir_comp_clause_kind(r)
+        if val decoded_v1 = hc_dec_hir_comp_clause_kind(r):
+            f_kind = decoded_v1
     val f_span: Span = hc_dec_or_placeholder_span(r)
     HirCompClause(kind: f_kind, span: f_span)
 
@@ -2896,17 +2926,20 @@ fn _hc_enc_hir_comp_clause_kind_body(mut w: HirCodecWriter, node: HirCompClauseK
                 hc_enc_hir_expr(w, enc_node_v2!)
         case _: w.reject("unencodable HirCompClauseKind enum")
 
-fn hc_dec_hir_comp_clause_kind(mut r: FlatPoolReader) -> HirCompClauseKind:
-    val tag = r.next_i64()
+fn hc_dec_hir_comp_clause_kind(mut r: FlatPoolReader) -> HirCompClauseKind?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         val f_var_: SymbolId = hc_dec_or_placeholder_symbol_id(r)
         val f_iter: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirCompClauseKind.For(f_var_, f_iter)
     if tag == 1:
         val f_cond: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirCompClauseKind.If(f_cond)
-    hc_bad_tag("HirCompClauseKind", tag)
-    hc_dec_hir_comp_clause_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_comprehension_kind(mut w: HirCodecWriter, node: HirComprehensionKind):
     if not w.enter_node(): return
@@ -2937,8 +2970,9 @@ fn _hc_enc_hir_comprehension_kind_body(mut w: HirCodecWriter, node: HirComprehen
             w.put_i64(3)
         case _: w.reject("unencodable HirComprehensionKind enum")
 
-fn hc_dec_hir_comprehension_kind(mut r: FlatPoolReader) -> HirComprehensionKind:
-    val tag = r.next_i64()
+fn hc_dec_hir_comprehension_kind(mut r: FlatPoolReader) -> HirComprehensionKind?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return HirComprehensionKind.List
     if tag == 1:
@@ -2947,8 +2981,8 @@ fn hc_dec_hir_comprehension_kind(mut r: FlatPoolReader) -> HirComprehensionKind:
         return HirComprehensionKind.Set
     if tag == 3:
         return HirComprehensionKind.Generator
-    hc_bad_tag("HirComprehensionKind", tag)
-    hc_dec_hir_comprehension_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_const(mut w: HirCodecWriter, node: HirConst):
     if not w.enter_node(): return
@@ -3034,7 +3068,8 @@ fn hc_dec_hir_const(mut r: FlatPoolReader) -> HirConst:
         r.reject_malformed("nil_in_non_optional_scalar:HirConst.is_mutable")
     var f_visibility: Visibility = Visibility.Public
     if r.next_i64() == 1:
-        f_visibility = hc_dec_visibility(r)
+        if val decoded_v1 = hc_dec_visibility(r):
+            f_visibility = decoded_v1
     val raw2 = r.next()
     val f_is_public = raw2 == "1"
     if raw2 == "N":
@@ -3127,7 +3162,8 @@ fn hc_dec_hir_contract_block(mut r: FlatPoolReader) -> HirContractBlock:
     val f_proof_uses = if raw1 == "\\N": "" else: flat_pool_unescape(raw1)
     var f_outcome: HirContractOutcome = HirContractOutcome.Plain
     if r.next_i64() == 1:
-        f_outcome = hc_dec_hir_contract_outcome(r)
+        if val decoded_v1 = hc_dec_hir_contract_outcome(r):
+            f_outcome = decoded_v1
     HirContractBlock(clauses: f_clauses, proof_uses: f_proof_uses, outcome: f_outcome)
 
 fn hc_enc_hir_contract_clause(mut w: HirCodecWriter, node: HirContractClause):
@@ -3177,7 +3213,8 @@ fn _hc_enc_hir_contract_clause_body(mut w: HirCodecWriter, node: HirContractClau
 fn hc_dec_hir_contract_clause(mut r: FlatPoolReader) -> HirContractClause:
     var f_kind: HirContractClauseKind = HirContractClauseKind.Requires
     if r.next_i64() == 1:
-        f_kind = hc_dec_hir_contract_clause_kind(r)
+        if val decoded_v1 = hc_dec_hir_contract_clause_kind(r):
+            f_kind = decoded_v1
     val f_predicate: HirExpr = hc_dec_or_placeholder_hir_expr(r)
     val raw0 = r.next()
     val f_binding_name = if raw0 == "\\N": "" else: flat_pool_unescape(raw0)
@@ -3215,8 +3252,9 @@ fn _hc_enc_hir_contract_clause_kind_body(mut w: HirCodecWriter, node: HirContrac
             w.put_i64(4)
         case _: w.reject("unencodable HirContractClauseKind enum")
 
-fn hc_dec_hir_contract_clause_kind(mut r: FlatPoolReader) -> HirContractClauseKind:
-    val tag = r.next_i64()
+fn hc_dec_hir_contract_clause_kind(mut r: FlatPoolReader) -> HirContractClauseKind?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return HirContractClauseKind.Requires
     if tag == 1:
@@ -3227,8 +3265,8 @@ fn hc_dec_hir_contract_clause_kind(mut r: FlatPoolReader) -> HirContractClauseKi
         return HirContractClauseKind.EnsuresError
     if tag == 4:
         return HirContractClauseKind.Decreases
-    hc_bad_tag("HirContractClauseKind", tag)
-    hc_dec_hir_contract_clause_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_contract_outcome(mut w: HirCodecWriter, node: HirContractOutcome):
     if not w.enter_node(): return
@@ -3255,14 +3293,15 @@ fn _hc_enc_hir_contract_outcome_body(mut w: HirCodecWriter, node: HirContractOut
             w.put_i64(1)
         case _: w.reject("unencodable HirContractOutcome enum")
 
-fn hc_dec_hir_contract_outcome(mut r: FlatPoolReader) -> HirContractOutcome:
-    val tag = r.next_i64()
+fn hc_dec_hir_contract_outcome(mut r: FlatPoolReader) -> HirContractOutcome?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return HirContractOutcome.Plain
     if tag == 1:
         return HirContractOutcome.Result
-    hc_bad_tag("HirContractOutcome", tag)
-    hc_dec_hir_contract_outcome(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_di_binding(mut w: HirCodecWriter, node: HirDiBinding):
     if not w.enter_node(): return
@@ -3489,7 +3528,8 @@ fn hc_dec_hir_enum(mut r: FlatPoolReader) -> HirEnum:
         i3 = i3 + 1
     var f_visibility: Visibility = Visibility.Public
     if r.next_i64() == 1:
-        f_visibility = hc_dec_visibility(r)
+        if val decoded_v1 = hc_dec_visibility(r):
+            f_visibility = decoded_v1
     val raw4 = r.next()
     val f_is_public = raw4 == "1"
     if raw4 == "N":
@@ -3611,8 +3651,9 @@ fn _hc_enc_hir_enum_payload_body(mut w: HirCodecWriter, node: HirEnumPayload):
                     hc_enc_hir_expr(w, enc_node_v3!)
         case _: w.reject("unencodable HirEnumPayload enum")
 
-fn hc_dec_hir_enum_payload(mut r: FlatPoolReader) -> HirEnumPayload:
-    val tag = r.next_i64()
+fn hc_dec_hir_enum_payload(mut r: FlatPoolReader) -> HirEnumPayload?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         var f_values: [HirExpr] = []
         val n0 = r.next_len()
@@ -3620,12 +3661,14 @@ fn hc_dec_hir_enum_payload(mut r: FlatPoolReader) -> HirEnumPayload:
         while i0 < n0:
             var ev0: HirExpr? = None
             if r.next_i64() == 1:
-                ev0 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    ev0 = decoded_v1
             if val present_ev0 = ev0:
                 f_values.push(present_ev0)
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i0 = i0 + 1
+        if not r.ok: return None
         return HirEnumPayload.Tuple(f_values)
     if tag == 1:
         var f_fields: [(text, HirExpr)] = []
@@ -3636,15 +3679,17 @@ fn hc_dec_hir_enum_payload(mut r: FlatPoolReader) -> HirEnumPayload:
             val pa1 = if raw2 == "\\N": "" else: flat_pool_unescape(raw2)
             var pb1: HirExpr? = None
             if r.next_i64() == 1:
-                pb1 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    pb1 = decoded_v1
             if val present_pb1 = pb1:
                 f_fields.push((pa1, present_pb1))
             else:
                 r.reject_malformed("nil_in_non_optional_pair_element")
             i1 = i1 + 1
+        if not r.ok: return None
         return HirEnumPayload.Struct(f_fields)
-    hc_bad_tag("HirEnumPayload", tag)
-    hc_dec_hir_enum_payload(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_expr(mut w: HirCodecWriter, node: HirExpr):
     if not w.enter_node(): return
@@ -3694,7 +3739,7 @@ fn _hc_enc_hir_expr_body(mut w: HirCodecWriter, node: HirExpr):
     w.put_bool_field(node.arrow_update, "HirExpr.arrow_update")
     w.put_bool_field(node.implicit_option_binding, "HirExpr.implicit_option_binding")
 
-fn hc_dec_hir_expr(mut r: FlatPoolReader) -> HirExpr:
+fn hc_dec_hir_expr(mut r: FlatPoolReader) -> HirExpr?:
     var f_kind: HirExprKind = HirExprKind.UnitLit
     if r.next_i64() == 1:
         if val decoded_v1 = hc_dec_hir_expr_kind(r):
@@ -3721,6 +3766,7 @@ fn hc_dec_hir_expr(mut r: FlatPoolReader) -> HirExpr:
     val f_implicit_option_binding = raw4 == "1"
     if raw4 == "N":
         r.reject_malformed("nil_in_non_optional_scalar:HirExpr.implicit_option_binding")
+    if not r.ok: return None
     HirExpr(kind: f_kind, has_type_: f_has_type_, type_: f_type_, span: f_span, is_uninit_marker: f_is_uninit_marker, bracket_slice: f_bracket_slice, arrow_update: f_arrow_update, implicit_option_binding: f_implicit_option_binding)
 
 fn hc_enc_hir_expr_kind(mut w: HirCodecWriter, node: HirExprKind):
@@ -4823,7 +4869,8 @@ fn _hc_enc_hir_expr_kind_body(mut w: HirCodecWriter, node: HirExprKind):
         case _: w.reject("unencodable HirExprKind enum")
 
 fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
-    val tag = r.next_i64()
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         val raw0 = r.next()
         val f_value = if raw0 == "N": nil else: flat_pool_parse_i64(raw0)
@@ -4835,6 +4882,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             val ov1 = if raw2 == "\\N": nil else: flat_pool_unescape(raw2)
             if val present_ov1 = ov1:
                 f_suffix = Some(present_ov1)
+        if not r.ok: return None
         return HirExprKind.IntLit(f_value, f_suffix)
     if tag == 1:
         val f_value = hc_read_f64(r)
@@ -4844,6 +4892,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             val ov3 = if raw4 == "\\N": nil else: flat_pool_unescape(raw4)
             if val present_ov3 = ov3:
                 f_suffix = Some(present_ov3)
+        if not r.ok: return None
         return HirExprKind.FloatLit(f_value, f_suffix)
     if tag == 2:
         val raw5 = r.next()
@@ -4864,6 +4913,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
                     r.reject_malformed("nil_in_non_optional_list_element")
                 i7 = i7 + 1
             f_interpolations = Some(ov6)
+        if not r.ok: return None
         val wire_prototype = HirExprKind.StringLit(f_value, f_interpolations)
         if wire_nil_value:
             if not r.reserve(96): return nil
@@ -4875,6 +4925,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
         val raw8 = r.next()
         val wire_nil_value = raw8 == "N"
         val f_value = raw8 == "1"
+        if not r.ok: return None
         val wire_prototype = HirExprKind.BoolLit(f_value)
         if wire_nil_value:
             if not r.reserve(80): return nil
@@ -4887,6 +4938,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
         val wire_nil_value = raw9 == "\\N"
         val f_value: char = if wire_nil_value: 0 as char else: hc_read_char(r, raw9)
         if not r.ok: return nil
+        if not r.ok: return None
         val wire_prototype = HirExprKind.CharLit(f_value)
         if wire_nil_value:
             if not r.reserve(80): return nil
@@ -4905,7 +4957,8 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
         while i10 < n10:
             var ev10: HirExpr? = None
             if r.next_i64() == 1:
-                ev10 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    ev10 = decoded_v1
             if val present_ev10 = ev10:
                 f_elements.push(present_ev10)
             else:
@@ -4917,6 +4970,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             if r.next_i64() == 1:
                 ov11 = hc_dec_hir_type(r)
             f_type_ = ov11
+        if not r.ok: return None
         return HirExprKind.ArrayLit(f_elements, f_type_)
     if tag == 8:
         val f_value: HirExpr = hc_dec_or_placeholder_hir_expr(r)
@@ -4927,6 +4981,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             if r.next_i64() == 1:
                 ov12 = hc_dec_hir_type(r)
             f_elem_type = ov12
+        if not r.ok: return None
         return HirExprKind.ArrayRepeat(f_value, f_count, f_elem_type)
     if tag == 9:
         var f_elements: [HirExpr] = []
@@ -4935,12 +4990,14 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
         while i13 < n13:
             var ev13: HirExpr? = None
             if r.next_i64() == 1:
-                ev13 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    ev13 = decoded_v1
             if val present_ev13 = ev13:
                 f_elements.push(present_ev13)
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i13 = i13 + 1
+        if not r.ok: return None
         return HirExprKind.TupleLit(f_elements)
     if tag == 10:
         var f_entries: [(HirExpr, HirExpr)] = []
@@ -4949,10 +5006,12 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
         while i14 < n14:
             var pa14: HirExpr? = None
             if r.next_i64() == 1:
-                pa14 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    pa14 = decoded_v1
             var pb14: HirExpr? = None
             if r.next_i64() == 1:
-                pb14 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    pb14 = decoded_v1
             if val present_pa14 = pa14:
                 if val present_pb14 = pb14:
                     f_entries.push((present_pa14, present_pb14))
@@ -4968,6 +5027,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             if r.next_i64() == 1:
                 ov15 = hc_dec_hir_type(r)
             f_value_type = ov15
+        if not r.ok: return None
         return HirExprKind.DictLit(f_entries, f_key_type, f_value_type)
     if tag == 11:
         var f_elements: [HirExpr] = []
@@ -4976,7 +5036,8 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
         while i16 < n16:
             var ev16: HirExpr? = None
             if r.next_i64() == 1:
-                ev16 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    ev16 = decoded_v1
             if val present_ev16 = ev16:
                 f_elements.push(present_ev16)
             else:
@@ -4988,15 +5049,18 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             if r.next_i64() == 1:
                 ov17 = hc_dec_hir_type(r)
             f_elem_type = ov17
+        if not r.ok: return None
         return HirExprKind.SetLit(f_elements, f_elem_type)
     if tag == 12:
         val f_symbol: SymbolId = hc_dec_or_placeholder_symbol_id(r)
+        if not r.ok: return None
         return HirExprKind.Var(f_symbol)
     if tag == 13:
         val f_symbol: SymbolId = hc_dec_or_placeholder_symbol_id(r)
         val raw18 = r.next()
         val wire_nil_name = raw18 == "\\N"
         val f_name = if wire_nil_name: "" else: flat_pool_unescape(raw18)
+        if not r.ok: return None
         val wire_prototype = HirExprKind.NamedVar(f_symbol, f_name)
         if wire_nil_name:
             if not r.reserve(96): return nil
@@ -5015,6 +5079,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             if r.next_i64() == 1:
                 ov20 = hc_dec_symbol_id(r)
             f_resolved = ov20
+        if not r.ok: return None
         val wire_prototype = HirExprKind.Field(f_base, f_field, f_resolved)
         if wire_nil_field:
             if not r.reserve(112): return nil
@@ -5025,6 +5090,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
     if tag == 15:
         val f_base: HirExpr = hc_dec_or_placeholder_hir_expr(r)
         val f_index: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirExprKind.Index(f_base, f_index)
     if tag == 16:
         val f_base: HirExpr = hc_dec_or_placeholder_hir_expr(r)
@@ -5032,12 +5098,14 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
         val f_index = if raw21 == "N": nil else: flat_pool_parse_i64(raw21)
         if raw21 == "N":
             r.reject_malformed("nil_in_non_optional_scalar:HirExprKind.TupleIndex.index")
+        if not r.ok: return None
         return HirExprKind.TupleIndex(f_base, f_index)
     if tag == 17:
         val f_base: HirExpr = hc_dec_or_placeholder_hir_expr(r)
         val raw22 = r.next()
         val wire_nil_field = raw22 == "\\N"
         val f_field = if wire_nil_field: "" else: flat_pool_unescape(raw22)
+        if not r.ok: return None
         val wire_prototype = HirExprKind.OptionalChain(f_base, f_field)
         if wire_nil_field:
             if not r.reserve(96): return nil
@@ -5048,25 +5116,32 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
     if tag == 18:
         val f_left: HirExpr = hc_dec_or_placeholder_hir_expr(r)
         val f_right: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirExprKind.NullCoalesce(f_left, f_right)
     if tag == 19:
         val f_base: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirExprKind.ExistsCheck(f_base)
     if tag == 20:
         val f_base: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirExprKind.Unwrap(f_base)
     if tag == 21:
         var f_op: HirBinOp = HirBinOp.Add
         if r.next_i64() == 1:
-            f_op = hc_dec_hir_bin_op(r)
+            if val decoded_v1 = hc_dec_hir_bin_op(r):
+                f_op = decoded_v1
         val f_left: HirExpr = hc_dec_or_placeholder_hir_expr(r)
         val f_right: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirExprKind.Binary(f_op, f_left, f_right)
     if tag == 22:
         var f_op: HirUnaryOp = HirUnaryOp.Neg
         if r.next_i64() == 1:
-            f_op = hc_dec_hir_unary_op(r)
+            if val decoded_v1 = hc_dec_hir_unary_op(r):
+                f_op = decoded_v1
         val f_operand: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirExprKind.Unary(f_op, f_operand)
     if tag == 23:
         val f_callee: HirExpr = hc_dec_or_placeholder_hir_expr(r)
@@ -5094,6 +5169,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i24 = i24 + 1
+        if not r.ok: return None
         return HirExprKind.Call(f_callee, f_args, f_type_args)
     if tag == 24:
         val f_receiver: HirExpr = hc_dec_or_placeholder_hir_expr(r)
@@ -5114,7 +5190,9 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             i26 = i26 + 1
         var f_resolution: MethodResolution = MethodResolution.Unresolved
         if r.next_i64() == 1:
-            f_resolution = hc_dec_method_resolution(r)
+            if val decoded_v1 = hc_dec_method_resolution(r):
+                f_resolution = decoded_v1
+        if not r.ok: return None
         val wire_prototype = HirExprKind.MethodCall(f_receiver, f_method, f_args, f_resolution)
         if wire_nil_method:
             if not r.reserve(128): return nil
@@ -5141,7 +5219,9 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             i28 = i28 + 1
         var f_resolution: MethodResolution = MethodResolution.Unresolved
         if r.next_i64() == 1:
-            f_resolution = hc_dec_method_resolution(r)
+            if val decoded_v1 = hc_dec_method_resolution(r):
+                f_resolution = decoded_v1
+        if not r.ok: return None
         val wire_prototype = HirExprKind.StaticCall(f_type_, f_method, f_args, f_resolution)
         if wire_nil_method:
             if not r.reserve(128): return nil
@@ -5158,6 +5238,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             if r.next_i64() == 1:
                 ov29 = hc_dec_hir_block(r)
             f_else_ = ov29
+        if not r.ok: return None
         return HirExprKind.If(f_cond, f_then_, f_else_)
     if tag == 27:
         var f_arms: [HirIfArm] = []
@@ -5178,6 +5259,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             if r.next_i64() == 1:
                 ov31 = hc_dec_hir_block(r)
             f_else_ = ov31
+        if not r.ok: return None
         return HirExprKind.IfChain(f_arms, f_else_)
     if tag == 28:
         val f_scrutinee: HirExpr = hc_dec_or_placeholder_hir_expr(r)
@@ -5193,6 +5275,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i32 = i32 + 1
+        if not r.ok: return None
         return HirExprKind.MatchCase(f_scrutinee, f_arms)
     if tag == 29:
         val f_body: HirBlock = hc_dec_or_placeholder_hir_block(r)
@@ -5202,6 +5285,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             val ov33 = if raw34 == "\\N": nil else: flat_pool_unescape(raw34)
             if val present_ov33 = ov33:
                 f_label = Some(present_ov33)
+        if not r.ok: return None
         return HirExprKind.Loop(f_body, f_label)
     if tag == 30:
         val f_cond: HirExpr = hc_dec_or_placeholder_hir_expr(r)
@@ -5212,6 +5296,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             val ov35 = if raw36 == "\\N": nil else: flat_pool_unescape(raw36)
             if val present_ov35 = ov35:
                 f_label = Some(present_ov35)
+        if not r.ok: return None
         return HirExprKind.While(f_cond, f_body, f_label)
     if tag == 31:
         val f_var_: SymbolId = hc_dec_or_placeholder_symbol_id(r)
@@ -5223,6 +5308,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             val ov37 = if raw38 == "\\N": nil else: flat_pool_unescape(raw38)
             if val present_ov37 = ov37:
                 f_label = Some(present_ov37)
+        if not r.ok: return None
         return HirExprKind.For(f_var_, f_iter, f_body, f_label)
     if tag == 32:
         var f_items: [HirWithItem] = []
@@ -5238,6 +5324,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i39 = i39 + 1
         val f_body: HirBlock = hc_dec_or_placeholder_hir_block(r)
+        if not r.ok: return None
         return HirExprKind.With(f_items, f_body)
     if tag == 33:
         var f_params: [HirParam] = []
@@ -5265,9 +5352,11 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i41 = i41 + 1
+        if not r.ok: return None
         return HirExprKind.Lambda(f_params, f_body, f_captures)
     if tag == 34:
         val f_block: HirBlock = hc_dec_or_placeholder_hir_block(r)
+        if not r.ok: return None
         return HirExprKind.Block(f_block)
     if tag == 35:
         val raw42 = r.next()
@@ -5280,14 +5369,17 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             r.reject_malformed("nil_in_non_optional_scalar:HirExprKind.HostGpuLane.payload_size")
         val f_marker: HirExpr = hc_dec_or_placeholder_hir_expr(r)
         val f_body: HirBlock = hc_dec_or_placeholder_hir_block(r)
+        if not r.ok: return None
         return HirExprKind.HostGpuLane(f_lane_code, f_payload_size, f_marker, f_body)
     if tag == 36:
         var f_value: HirExpr? = None
         if r.next_i64() == 1:
             var ov44: HirExpr? = None
             if r.next_i64() == 1:
-                ov44 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    ov44 = decoded_v1
             f_value = ov44
+        if not r.ok: return None
         return HirExprKind.Return(f_value)
     if tag == 37:
         val raw45 = r.next()
@@ -5297,8 +5389,10 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
         if r.next_i64() == 1:
             var ov46: HirExpr? = None
             if r.next_i64() == 1:
-                ov46 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    ov46 = decoded_v1
             f_value = ov46
+        if not r.ok: return None
         val wire_prototype = HirExprKind.Break(f_label, f_value)
         if wire_nil_label:
             if not r.reserve(96): return nil
@@ -5313,23 +5407,29 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             val ov47 = if raw48 == "\\N": nil else: flat_pool_unescape(raw48)
             if val present_ov47 = ov47:
                 f_label = Some(present_ov47)
+        if not r.ok: return None
         return HirExprKind.Continue(f_label)
     if tag == 39:
         val f_value: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirExprKind.Throw(f_value)
     if tag == 40:
         val f_expr: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirExprKind.Try(f_expr)
     if tag == 41:
         val f_expr: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirExprKind.Await(f_expr)
     if tag == 42:
         var f_value: HirExpr? = None
         if r.next_i64() == 1:
             var ov49: HirExpr? = None
             if r.next_i64() == 1:
-                ov49 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    ov49 = decoded_v1
             f_value = ov49
+        if not r.ok: return None
         return HirExprKind.Yield(f_value)
     if tag == 43:
         val f_type_: HirType = hc_dec_or_placeholder_hir_type(r)
@@ -5341,12 +5441,14 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             val pa50 = if raw51 == "\\N": "" else: flat_pool_unescape(raw51)
             var pb50: HirExpr? = None
             if r.next_i64() == 1:
-                pb50 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    pb50 = decoded_v1
             if val present_pb50 = pb50:
                 f_fields.push((pa50, present_pb50))
             else:
                 r.reject_malformed("nil_in_non_optional_pair_element")
             i50 = i50 + 1
+        if not r.ok: return None
         return HirExprKind.StructLit(f_type_, f_fields)
     if tag == 44:
         val f_type_: HirType = hc_dec_or_placeholder_hir_type(r)
@@ -5357,8 +5459,10 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
         if r.next_i64() == 1:
             var ov53: HirEnumPayload? = None
             if r.next_i64() == 1:
-                ov53 = hc_dec_hir_enum_payload(r)
+                if val decoded_v1 = hc_dec_hir_enum_payload(r):
+                    ov53 = decoded_v1
             f_payload = ov53
+        if not r.ok: return None
         val wire_prototype = HirExprKind.EnumLit(f_type_, f_variant, f_payload)
         if wire_nil_variant:
             if not r.reserve(112): return nil
@@ -5369,27 +5473,32 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
     if tag == 45:
         val f_expr: HirExpr = hc_dec_or_placeholder_hir_expr(r)
         val f_target: HirType = hc_dec_or_placeholder_hir_type(r)
+        if not r.ok: return None
         return HirExprKind.Cast(f_expr, f_target)
     if tag == 46:
         val f_expr: HirExpr = hc_dec_or_placeholder_hir_expr(r)
         val f_target: HirType = hc_dec_or_placeholder_hir_type(r)
+        if not r.ok: return None
         return HirExprKind.As(f_expr, f_target)
     if tag == 47:
         val f_expr: HirExpr = hc_dec_or_placeholder_hir_expr(r)
         val f_target: HirType = hc_dec_or_placeholder_hir_type(r)
+        if not r.ok: return None
         return HirExprKind.ConvertCall(f_expr, f_target)
     if tag == 48:
         var f_start: HirExpr? = None
         if r.next_i64() == 1:
             var ov54: HirExpr? = None
             if r.next_i64() == 1:
-                ov54 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    ov54 = decoded_v1
             f_start = ov54
         var f_end: HirExpr? = None
         if r.next_i64() == 1:
             var ov55: HirExpr? = None
             if r.next_i64() == 1:
-                ov55 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    ov55 = decoded_v1
             f_end = ov55
         val raw56 = r.next()
         val wire_nil_inclusive = raw56 == "N"
@@ -5398,8 +5507,10 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
         if r.next_i64() == 1:
             var ov57: HirExpr? = None
             if r.next_i64() == 1:
-                ov57 = hc_dec_hir_expr(r)
+                if val decoded_v1 = hc_dec_hir_expr(r):
+                    ov57 = decoded_v1
             f_step = ov57
+        if not r.ok: return None
         val wire_prototype = HirExprKind.Range(f_start, f_end, f_inclusive, f_step)
         if wire_nil_inclusive:
             if not r.reserve(128): return nil
@@ -5410,7 +5521,8 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
     if tag == 49:
         var f_kind: HirComprehensionKind = HirComprehensionKind.List
         if r.next_i64() == 1:
-            f_kind = hc_dec_hir_comprehension_kind(r)
+            if val decoded_v1 = hc_dec_hir_comprehension_kind(r):
+                f_kind = decoded_v1
         val f_expr: HirExpr = hc_dec_or_placeholder_hir_expr(r)
         var f_clauses: [HirCompClause] = []
         val n58 = r.next_len()
@@ -5424,6 +5536,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i58 = i58 + 1
+        if not r.ok: return None
         return HirExprKind.Comprehension(f_kind, f_expr, f_clauses)
     if tag == 50:
         val raw59 = r.next()
@@ -5433,6 +5546,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
         if r.next_i64() == 1:
             if val decoded_v1 = hc_dec_opaque_block_value(r):
                 f_value = decoded_v1
+        if not r.ok: return None
         val wire_prototype = HirExprKind.CustomBlock(f_kind, f_value)
         if wire_nil_kind:
             if not r.reserve(96): return nil
@@ -5442,15 +5556,19 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
         return wire_prototype
     if tag == 51:
         val f_body: HirBlock = hc_dec_or_placeholder_hir_block(r)
+        if not r.ok: return None
         return HirExprKind.LossBlock(f_body)
     if tag == 52:
         val f_body: HirBlock = hc_dec_or_placeholder_hir_block(r)
+        if not r.ok: return None
         return HirExprKind.NogradBlock(f_body)
     if tag == 53:
         val f_body: HirBlock = hc_dec_or_placeholder_hir_block(r)
+        if not r.ok: return None
         return HirExprKind.UnsafeBlock(f_body)
     if tag == 54:
         val f_asm_node: HirAsm = hc_dec_or_placeholder_hir_asm(r)
+        if not r.ok: return None
         return HirExprKind.InlineAsm(f_asm_node)
     if tag == 55:
         var f_arms: [HirAsmMatchArm] = []
@@ -5465,6 +5583,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i60 = i60 + 1
+        if not r.ok: return None
         return HirExprKind.InlineAsmMatch(f_arms)
     if tag == 56:
         return HirExprKind.Error
@@ -5473,6 +5592,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
         val raw61 = r.next()
         val wire_nil_type_name = raw61 == "\\N"
         val f_type_name = if wire_nil_type_name: "" else: flat_pool_unescape(raw61)
+        if not r.ok: return None
         val wire_prototype = HirExprKind.TypeTest(f_value, f_type_name)
         if wire_nil_type_name:
             if not r.reserve(96): return nil
@@ -5500,6 +5620,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             if r.next_i64() == 1:
                 ov63 = hc_dec_hir_block(r)
             f_finally_ = ov63
+        if not r.ok: return None
         return HirExprKind.TryCatch(f_body, f_clauses, f_finally_)
     if tag == 59:
         val raw64 = r.next()
@@ -5511,6 +5632,7 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             val ov65 = if raw66 == "\\N": nil else: flat_pool_unescape(raw66)
             if val present_ov65 = ov65:
                 f_suffix = Some(present_ov65)
+        if not r.ok: return None
         val wire_prototype = HirExprKind.FloatLexeme(f_value, f_suffix)
         if wire_nil_value:
             if not r.reserve(96): return nil
@@ -5545,9 +5667,10 @@ fn hc_dec_hir_expr_kind(mut r: FlatPoolReader) -> HirExprKind?:
             if r.next_i64() == 1:
                 ov70 = hc_dec_hir_block(r)
             f_else_ = ov70
+        if not r.ok: return None
         return HirExprKind.CfgSelect(f_conds, f_arms, f_else_)
-    hc_bad_tag("HirExprKind", tag)
-    hc_dec_hir_expr_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_extend_constructor(mut w: HirCodecWriter, node: HirExtendConstructor):
     if not w.enter_node(): return
@@ -5663,7 +5786,8 @@ fn hc_dec_hir_extend_enum(mut r: FlatPoolReader) -> HirExtendEnum:
     val f_target = if raw0 == "\\N": "" else: flat_pool_unescape(raw0)
     var f_closure: Closure = Closure.Static
     if r.next_i64() == 1:
-        f_closure = hc_dec_closure(r)
+        if val decoded_v1 = hc_dec_closure(r):
+            f_closure = decoded_v1
     var f_constructors: [HirExtendConstructor] = []
     val n1 = r.next_len()
     var i1 = 0
@@ -5761,7 +5885,8 @@ fn hc_dec_hir_field(mut r: FlatPoolReader) -> HirField:
     val f_default: HirExpr = hc_dec_or_placeholder_hir_expr(r)
     var f_visibility: Visibility = Visibility.Public
     if r.next_i64() == 1:
-        f_visibility = hc_dec_visibility(r)
+        if val decoded_v1 = hc_dec_visibility(r):
+            f_visibility = decoded_v1
     val raw2 = r.next()
     val f_is_public = raw2 == "1"
     if raw2 == "N":
@@ -5979,7 +6104,8 @@ fn hc_dec_hir_function(mut r: FlatPoolReader) -> HirFunction:
         i3 = i3 + 1
     var f_visibility: Visibility = Visibility.Public
     if r.next_i64() == 1:
-        f_visibility = hc_dec_visibility(r)
+        if val decoded_v1 = hc_dec_visibility(r):
+            f_visibility = decoded_v1
     val raw4 = r.next()
     val f_is_async = raw4 == "1"
     if raw4 == "N":
@@ -7793,17 +7919,20 @@ fn _hc_enc_hir_pattern_kind_body(mut w: HirCodecWriter, node: HirPatternKind):
         case _: w.reject("unencodable HirPatternKind enum")
 
 fn hc_dec_hir_pattern_kind(mut r: FlatPoolReader) -> HirPatternKind?:
-    val tag = r.next_i64()
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return HirPatternKind.Wildcard
     if tag == 1:
         val f_value: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirPatternKind.Literal(f_value)
     if tag == 2:
         val f_symbol: SymbolId = hc_dec_or_placeholder_symbol_id(r)
         val raw0 = r.next()
         val wire_nil_mutable = raw0 == "N"
         val f_mutable = raw0 == "1"
+        if not r.ok: return None
         val wire_prototype = HirPatternKind.Binding(f_symbol, f_mutable)
         if wire_nil_mutable:
             if not r.reserve(96): return nil
@@ -7824,6 +7953,7 @@ fn hc_dec_hir_pattern_kind(mut r: FlatPoolReader) -> HirPatternKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i1 = i1 + 1
+        if not r.ok: return None
         return HirPatternKind.Tuple(f_elements)
     if tag == 4:
         var f_elements: [HirPattern] = []
@@ -7844,6 +7974,7 @@ fn hc_dec_hir_pattern_kind(mut r: FlatPoolReader) -> HirPatternKind?:
             if r.next_i64() == 1:
                 ov3 = hc_dec_symbol_id(r)
             f_rest = ov3
+        if not r.ok: return None
         return HirPatternKind.Array(f_elements, f_rest)
     if tag == 5:
         val f_type_: HirType = hc_dec_or_placeholder_hir_type(r)
@@ -7861,6 +7992,7 @@ fn hc_dec_hir_pattern_kind(mut r: FlatPoolReader) -> HirPatternKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_pair_element")
             i4 = i4 + 1
+        if not r.ok: return None
         return HirPatternKind.Struct(f_type_, f_fields)
     if tag == 6:
         val f_type_: HirType = hc_dec_or_placeholder_hir_type(r)
@@ -7871,8 +8003,10 @@ fn hc_dec_hir_pattern_kind(mut r: FlatPoolReader) -> HirPatternKind?:
         if r.next_i64() == 1:
             var ov7: HirPatternPayload? = None
             if r.next_i64() == 1:
-                ov7 = hc_dec_hir_pattern_payload(r)
+                if val decoded_v1 = hc_dec_hir_pattern_payload(r):
+                    ov7 = decoded_v1
             f_payload = ov7
+        if not r.ok: return None
         val wire_prototype = HirPatternKind.Enum(f_type_, f_variant, f_payload)
         if wire_nil_variant:
             if not r.reserve(112): return nil
@@ -7893,6 +8027,7 @@ fn hc_dec_hir_pattern_kind(mut r: FlatPoolReader) -> HirPatternKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i8 = i8 + 1
+        if not r.ok: return None
         return HirPatternKind.Or(f_patterns)
     if tag == 8:
         val f_start: HirExpr = hc_dec_or_placeholder_hir_expr(r)
@@ -7900,6 +8035,7 @@ fn hc_dec_hir_pattern_kind(mut r: FlatPoolReader) -> HirPatternKind?:
         val raw9 = r.next()
         val wire_nil_inclusive = raw9 == "N"
         val f_inclusive = raw9 == "1"
+        if not r.ok: return None
         val wire_prototype = HirPatternKind.Range(f_start, f_end, f_inclusive)
         if wire_nil_inclusive:
             if not r.reserve(112): return nil
@@ -7913,6 +8049,7 @@ fn hc_dec_hir_pattern_kind(mut r: FlatPoolReader) -> HirPatternKind?:
         val raw10 = r.next()
         val wire_nil_binder = raw10 == "\\N"
         val f_binder = if wire_nil_binder: "" else: flat_pool_unescape(raw10)
+        if not r.ok: return None
         val wire_prototype = HirPatternKind.CompleteRegion(f_binder)
         if wire_nil_binder:
             if not r.reserve(80): return nil
@@ -7924,6 +8061,7 @@ fn hc_dec_hir_pattern_kind(mut r: FlatPoolReader) -> HirPatternKind?:
         val raw11 = r.next()
         val wire_nil_binder = raw11 == "\\N"
         val f_binder = if wire_nil_binder: "" else: flat_pool_unescape(raw11)
+        if not r.ok: return None
         val wire_prototype = HirPatternKind.DynRegion(f_binder)
         if wire_nil_binder:
             if not r.reserve(80): return nil
@@ -7938,6 +8076,7 @@ fn hc_dec_hir_pattern_kind(mut r: FlatPoolReader) -> HirPatternKind?:
         val raw13 = r.next()
         val wire_nil_binder = raw13 == "\\N"
         val f_binder = if wire_nil_binder: "" else: flat_pool_unescape(raw13)
+        if not r.ok: return None
         val wire_prototype = HirPatternKind.TypeTest(f_type_name, f_binder)
         if wire_nil_type_name or wire_nil_binder:
             if not r.reserve(96): return nil
@@ -7946,8 +8085,8 @@ fn hc_dec_hir_pattern_kind(mut r: FlatPoolReader) -> HirPatternKind?:
             if wire_nil_binder: wire_nil_slots.push(1)
             return hc_restore_enum_nil(r, wire_prototype, 2, wire_nil_slots, "HirPatternKind.TypeTest")
         return wire_prototype
-    hc_bad_tag("HirPatternKind", tag)
-    hc_dec_hir_pattern_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_pattern_payload(mut w: HirCodecWriter, node: HirPatternPayload):
     if not w.enter_node(): return
@@ -7999,8 +8138,9 @@ fn _hc_enc_hir_pattern_payload_body(mut w: HirCodecWriter, node: HirPatternPaylo
                     hc_enc_hir_pattern(w, enc_node_v3!)
         case _: w.reject("unencodable HirPatternPayload enum")
 
-fn hc_dec_hir_pattern_payload(mut r: FlatPoolReader) -> HirPatternPayload:
-    val tag = r.next_i64()
+fn hc_dec_hir_pattern_payload(mut r: FlatPoolReader) -> HirPatternPayload?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         var f_patterns: [HirPattern] = []
         val n0 = r.next_len()
@@ -8014,6 +8154,7 @@ fn hc_dec_hir_pattern_payload(mut r: FlatPoolReader) -> HirPatternPayload:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i0 = i0 + 1
+        if not r.ok: return None
         return HirPatternPayload.Tuple(f_patterns)
     if tag == 1:
         var f_fields: [(text, HirPattern)] = []
@@ -8030,9 +8171,10 @@ fn hc_dec_hir_pattern_payload(mut r: FlatPoolReader) -> HirPatternPayload:
             else:
                 r.reject_malformed("nil_in_non_optional_pair_element")
             i1 = i1 + 1
+        if not r.ok: return None
         return HirPatternPayload.Struct(f_fields)
-    hc_bad_tag("HirPatternPayload", tag)
-    hc_dec_hir_pattern_payload(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_static_assert(mut w: HirCodecWriter, node: HirStaticAssert):
     if not w.enter_node(): return
@@ -8120,7 +8262,8 @@ fn _hc_enc_hir_stmt_body(mut w: HirCodecWriter, node: HirStmt):
 fn hc_dec_hir_stmt(mut r: FlatPoolReader) -> HirStmt:
     var f_kind: HirStmtKind = hc_placeholder_hir_stmt_kind()
     if r.next_i64() == 1:
-        f_kind = hc_dec_hir_stmt_kind(r)
+        if val decoded_v1 = hc_dec_hir_stmt_kind(r):
+            f_kind = decoded_v1
     val f_span: Span = hc_dec_or_placeholder_span(r)
     HirStmt(kind: f_kind, span: f_span)
 
@@ -8231,15 +8374,18 @@ fn _hc_enc_hir_stmt_kind_body(mut w: HirCodecWriter, node: HirStmtKind):
                 hc_enc_asm_target_spec(w, enc_node_v9!)
         case _: w.reject("unencodable HirStmtKind enum")
 
-fn hc_dec_hir_stmt_kind(mut r: FlatPoolReader) -> HirStmtKind:
-    val tag = r.next_i64()
+fn hc_dec_hir_stmt_kind(mut r: FlatPoolReader) -> HirStmtKind?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         val f_expr: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirStmtKind.Expr(f_expr)
     if tag == 1:
         val f_symbol: SymbolId = hc_dec_or_placeholder_symbol_id(r)
         val f_type_: HirType = hc_dec_or_placeholder_hir_type(r)
         val f_init: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirStmtKind.Let(f_symbol, f_type_, f_init)
     if tag == 2:
         val f_target: HirExpr = hc_dec_or_placeholder_hir_expr(r)
@@ -8247,18 +8393,22 @@ fn hc_dec_hir_stmt_kind(mut r: FlatPoolReader) -> HirStmtKind:
         if r.next_i64() == 1:
             var ov0: HirAssignOp? = None
             if r.next_i64() == 1:
-                ov0 = hc_dec_hir_assign_op(r)
+                if val decoded_v1 = hc_dec_hir_assign_op(r):
+                    ov0 = decoded_v1
             f_op = ov0
         val f_value: HirExpr = hc_dec_or_placeholder_hir_expr(r)
+        if not r.ok: return None
         return HirStmtKind.Assign(f_target, f_op, f_value)
     if tag == 3:
         val f_block: HirBlock = hc_dec_or_placeholder_hir_block(r)
+        if not r.ok: return None
         return HirStmtKind.Block(f_block)
     if tag == 4:
         val f_spec: AsmTargetSpec = hc_dec_or_placeholder_asm_target_spec(r)
+        if not r.ok: return None
         return HirStmtKind.AsmAssert(f_spec)
-    hc_bad_tag("HirStmtKind", tag)
-    hc_dec_hir_stmt_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_struct(mut w: HirCodecWriter, node: HirStruct):
     if not w.enter_node(): return
@@ -8408,7 +8558,8 @@ fn hc_dec_hir_struct(mut r: FlatPoolReader) -> HirStruct:
         i2 = i2 + 1
     var f_visibility: Visibility = Visibility.Public
     if r.next_i64() == 1:
-        f_visibility = hc_dec_visibility(r)
+        if val decoded_v1 = hc_dec_visibility(r):
+            f_visibility = decoded_v1
     val raw3 = r.next()
     val f_is_public = raw3 == "1"
     if raw3 == "N":
@@ -8590,7 +8741,8 @@ fn hc_dec_hir_symbol(mut r: FlatPoolReader) -> HirSymbol:
     val f_name = if raw0 == "\\N": "" else: flat_pool_unescape(raw0)
     var f_kind: SymbolKind = SymbolKind.Function
     if r.next_i64() == 1:
-        f_kind = hc_dec_symbol_kind(r)
+        if val decoded_v1 = hc_dec_symbol_kind(r):
+            f_kind = decoded_v1
     var f_type_: HirType? = None
     if r.next_i64() == 1:
         var ov1: HirType? = None
@@ -8601,7 +8753,8 @@ fn hc_dec_hir_symbol(mut r: FlatPoolReader) -> HirSymbol:
     val f_span: Span = hc_dec_or_placeholder_span(r)
     var f_visibility: Visibility = Visibility.Public
     if r.next_i64() == 1:
-        f_visibility = hc_dec_visibility(r)
+        if val decoded_v1 = hc_dec_visibility(r):
+            f_visibility = decoded_v1
     val raw2 = r.next()
     val f_is_public = raw2 == "1"
     if raw2 == "N":
@@ -8876,7 +9029,8 @@ fn hc_dec_hir_trait(mut r: FlatPoolReader) -> HirTrait:
         i6 = i6 + 1
     var f_visibility: Visibility = Visibility.Public
     if r.next_i64() == 1:
-        f_visibility = hc_dec_visibility(r)
+        if val decoded_v1 = hc_dec_visibility(r):
+            f_visibility = decoded_v1
     val raw7 = r.next()
     val f_is_public = raw7 == "1"
     if raw7 == "N":
@@ -9382,7 +9536,8 @@ fn _hc_enc_hir_type_kind_body(mut w: HirCodecWriter, node: HirTypeKind):
         case _: w.reject("unencodable HirTypeKind enum")
 
 fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
-    val tag = r.next_i64()
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         val raw0 = r.next()
         val f_bits = if raw0 == "N": nil else: flat_pool_parse_i64(raw0)
@@ -9391,6 +9546,7 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
         val raw1 = r.next()
         val wire_nil_signed = raw1 == "N"
         val f_signed = raw1 == "1"
+        if not r.ok: return None
         val wire_prototype = HirTypeKind.Int(f_bits, f_signed)
         if wire_nil_signed:
             if not r.reserve(96): return nil
@@ -9403,6 +9559,7 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
         val f_bits = if raw2 == "N": nil else: flat_pool_parse_i64(raw2)
         if raw2 == "N":
             r.reject_malformed("nil_in_non_optional_scalar:HirTypeKind.Float.bits")
+        if not r.ok: return None
         return HirTypeKind.Float(f_bits)
     if tag == 2:
         return HirTypeKind.Bool
@@ -9425,6 +9582,7 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i3 = i3 + 1
+        if not r.ok: return None
         return HirTypeKind.Tuple(f_elements)
     if tag == 7:
         val f_element: HirType = hc_dec_or_placeholder_hir_type(r)
@@ -9433,19 +9591,23 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
             val raw5 = r.next()
             val ov4 = if raw5 == "N": nil else: flat_pool_parse_i64(raw5)
             f_size = Some(ov4)
+        if not r.ok: return None
         return HirTypeKind.Array(f_element, f_size)
     if tag == 8:
         val f_element: HirType = hc_dec_or_placeholder_hir_type(r)
+        if not r.ok: return None
         return HirTypeKind.Slice(f_element)
     if tag == 9:
         val f_key: HirType = hc_dec_or_placeholder_hir_type(r)
         val f_value: HirType = hc_dec_or_placeholder_hir_type(r)
+        if not r.ok: return None
         return HirTypeKind.Dict(f_key, f_value)
     if tag == 10:
         val f_inner: HirType = hc_dec_or_placeholder_hir_type(r)
         val raw6 = r.next()
         val wire_nil_mutable = raw6 == "N"
         val f_mutable = raw6 == "1"
+        if not r.ok: return None
         val wire_prototype = HirTypeKind.Ref(f_inner, f_mutable)
         if wire_nil_mutable:
             if not r.reserve(96): return nil
@@ -9458,6 +9620,7 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
         val raw7 = r.next()
         val wire_nil_mutable = raw7 == "N"
         val f_mutable = raw7 == "1"
+        if not r.ok: return None
         val wire_prototype = HirTypeKind.Ptr(f_inner, f_mutable)
         if wire_nil_mutable:
             if not r.reserve(96): return nil
@@ -9467,10 +9630,12 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
         return wire_prototype
     if tag == 12:
         val f_inner: HirType = hc_dec_or_placeholder_hir_type(r)
+        if not r.ok: return None
         return HirTypeKind.Optional(f_inner)
     if tag == 13:
         val f_ok: HirType = hc_dec_or_placeholder_hir_type(r)
         val f_err: HirType = hc_dec_or_placeholder_hir_type(r)
+        if not r.ok: return None
         return HirTypeKind.Result(f_ok, f_err)
     if tag == 14:
         val f_symbol: SymbolId = hc_dec_or_placeholder_symbol_id(r)
@@ -9486,6 +9651,7 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i8 = i8 + 1
+        if not r.ok: return None
         return HirTypeKind.Named(f_symbol, f_args)
     if tag == 15:
         val raw9 = r.next()
@@ -9503,6 +9669,7 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i10 = i10 + 1
+        if not r.ok: return None
         val wire_prototype = HirTypeKind.TypeParam(f_name, f_bounds)
         if wire_nil_name:
             if not r.reserve(96): return nil
@@ -9523,9 +9690,11 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i11 = i11 + 1
+        if not r.ok: return None
         return HirTypeKind.Union(f_members)
     if tag == 17:
         val f_trait_: SymbolId = hc_dec_or_placeholder_symbol_id(r)
+        if not r.ok: return None
         return HirTypeKind.DynTrait(f_trait_)
     if tag == 18:
         var f_params: [HirType] = []
@@ -9553,12 +9722,14 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i13 = i13 + 1
+        if not r.ok: return None
         return HirTypeKind.Function(f_params, f_ret, f_effects)
     if tag == 19:
         val f_base: HirType = hc_dec_or_placeholder_hir_type(r)
         val raw14 = r.next()
         val wire_nil_assoc_name = raw14 == "\\N"
         val f_assoc_name = if wire_nil_assoc_name: "" else: flat_pool_unescape(raw14)
+        if not r.ok: return None
         val wire_prototype = HirTypeKind.Projection(f_base, f_assoc_name)
         if wire_nil_assoc_name:
             if not r.reserve(96): return nil
@@ -9568,6 +9739,7 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
         return wire_prototype
     if tag == 20:
         val f_inner: HirType = hc_dec_or_placeholder_hir_type(r)
+        if not r.ok: return None
         return HirTypeKind.Isolated(f_inner)
     if tag == 21:
         val raw15 = r.next()
@@ -9578,6 +9750,7 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
         val f_level = if raw16 == "N": nil else: flat_pool_parse_i64(raw16)
         if raw16 == "N":
             r.reject_malformed("nil_in_non_optional_scalar:HirTypeKind.Infer.level")
+        if not r.ok: return None
         return HirTypeKind.Infer(f_id, f_level)
     if tag == 22:
         return HirTypeKind.Error
@@ -9603,8 +9776,10 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
         if r.next_i64() == 1:
             var ov18: DeviceType? = None
             if r.next_i64() == 1:
-                ov18 = hc_dec_device_type(r)
+                if val decoded_v1 = hc_dec_device_type(r):
+                    ov18 = decoded_v1
             f_device = ov18
+        if not r.ok: return None
         return HirTypeKind.Tensor(f_element, f_dims, f_device)
     if tag == 26:
         var f_input: [DimExpr] = []
@@ -9631,20 +9806,24 @@ fn hc_dec_hir_type_kind(mut r: FlatPoolReader) -> HirTypeKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i20 = i20 + 1
+        if not r.ok: return None
         return HirTypeKind.Layer(f_input, f_output)
     if tag == 27:
         val f_inner: HirType = hc_dec_or_placeholder_hir_type(r)
+        if not r.ok: return None
         return HirTypeKind.Unique(f_inner)
     if tag == 28:
         val f_inner: HirType = hc_dec_or_placeholder_hir_type(r)
+        if not r.ok: return None
         return HirTypeKind.Shared(f_inner)
     if tag == 29:
         val f_inner: HirType = hc_dec_or_placeholder_hir_type(r)
+        if not r.ok: return None
         return HirTypeKind.Weak(f_inner)
     if tag == 30:
         return HirTypeKind.Nil
-    hc_bad_tag("HirTypeKind", tag)
-    hc_dec_hir_type_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_type_param(mut w: HirCodecWriter, node: HirTypeParam):
     if not w.enter_node(): return
@@ -9786,8 +9965,9 @@ fn _hc_enc_hir_unary_op_body(mut w: HirCodecWriter, node: HirUnaryOp):
             w.put_i64(6)
         case _: w.reject("unencodable HirUnaryOp enum")
 
-fn hc_dec_hir_unary_op(mut r: FlatPoolReader) -> HirUnaryOp:
-    val tag = r.next_i64()
+fn hc_dec_hir_unary_op(mut r: FlatPoolReader) -> HirUnaryOp?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return HirUnaryOp.Neg
     if tag == 1:
@@ -9802,8 +9982,8 @@ fn hc_dec_hir_unary_op(mut r: FlatPoolReader) -> HirUnaryOp:
         return HirUnaryOp.Deref
     if tag == 6:
         return HirUnaryOp.Transpose
-    hc_bad_tag("HirUnaryOp", tag)
-    hc_dec_hir_unary_op(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_variant(mut w: HirCodecWriter, node: HirVariant):
     if not w.enter_node(): return
@@ -9867,7 +10047,8 @@ fn hc_dec_hir_variant(mut r: FlatPoolReader) -> HirVariant:
     val f_name = if raw0 == "\\N": "" else: flat_pool_unescape(raw0)
     var f_kind: HirVariantKind = HirVariantKind.Unit
     if r.next_i64() == 1:
-        f_kind = hc_dec_hir_variant_kind(r)
+        if val decoded_v1 = hc_dec_hir_variant_kind(r):
+            f_kind = decoded_v1
     val raw1 = r.next()
     val f_has_discriminant = raw1 == "1"
     if raw1 == "N":
@@ -9927,8 +10108,9 @@ fn _hc_enc_hir_variant_kind_body(mut w: HirCodecWriter, node: HirVariantKind):
                     hc_enc_hir_field(w, enc_node_v3!)
         case _: w.reject("unencodable HirVariantKind enum")
 
-fn hc_dec_hir_variant_kind(mut r: FlatPoolReader) -> HirVariantKind:
-    val tag = r.next_i64()
+fn hc_dec_hir_variant_kind(mut r: FlatPoolReader) -> HirVariantKind?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return HirVariantKind.Unit
     if tag == 1:
@@ -9944,6 +10126,7 @@ fn hc_dec_hir_variant_kind(mut r: FlatPoolReader) -> HirVariantKind:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i0 = i0 + 1
+        if not r.ok: return None
         return HirVariantKind.Tuple(f_types)
     if tag == 2:
         var f_fields: [HirField] = []
@@ -9958,9 +10141,10 @@ fn hc_dec_hir_variant_kind(mut r: FlatPoolReader) -> HirVariantKind:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i1 = i1 + 1
+        if not r.ok: return None
         return HirVariantKind.Struct(f_fields)
-    hc_bad_tag("HirVariantKind", tag)
-    hc_dec_hir_variant_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_hir_with_item(mut w: HirCodecWriter, node: HirWithItem):
     if not w.enter_node(): return
@@ -10051,7 +10235,8 @@ fn _hc_enc_layout_attr_body(mut w: HirCodecWriter, node: LayoutAttr):
 fn hc_dec_layout_attr(mut r: FlatPoolReader) -> LayoutAttr:
     var f_layout_kind: TypeLayoutKind = TypeLayoutKind.Simple
     if r.next_i64() == 1:
-        f_layout_kind = hc_dec_type_layout_kind(r)
+        if val decoded_v1 = hc_dec_type_layout_kind(r):
+            f_layout_kind = decoded_v1
     val raw0 = r.next()
     val f_has_explicit_align = raw0 == "1"
     if raw0 == "N":
@@ -10171,32 +10356,39 @@ fn _hc_enc_method_resolution_body(mut w: HirCodecWriter, node: MethodResolution)
                 hc_enc_collection_builtin_operation(w, enc_node_v7!)
         case _: w.reject("unencodable MethodResolution enum")
 
-fn hc_dec_method_resolution(mut r: FlatPoolReader) -> MethodResolution:
-    val tag = r.next_i64()
+fn hc_dec_method_resolution(mut r: FlatPoolReader) -> MethodResolution?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         val f_type_id: SymbolId = hc_dec_or_placeholder_symbol_id(r)
         val f_method_id: SymbolId = hc_dec_or_placeholder_symbol_id(r)
+        if not r.ok: return None
         return MethodResolution.InstanceMethod(f_type_id, f_method_id)
     if tag == 1:
         val f_trait_id: SymbolId = hc_dec_or_placeholder_symbol_id(r)
         val f_method_id: SymbolId = hc_dec_or_placeholder_symbol_id(r)
+        if not r.ok: return None
         return MethodResolution.TraitMethod(f_trait_id, f_method_id)
     if tag == 2:
         val f_func_id: SymbolId = hc_dec_or_placeholder_symbol_id(r)
+        if not r.ok: return None
         return MethodResolution.FreeFunction(f_func_id)
     if tag == 3:
         val f_type_id: SymbolId = hc_dec_or_placeholder_symbol_id(r)
         val f_method_id: SymbolId = hc_dec_or_placeholder_symbol_id(r)
+        if not r.ok: return None
         return MethodResolution.StaticMethod(f_type_id, f_method_id)
     if tag == 4:
         return MethodResolution.Unresolved
     if tag == 5:
         var f_operation: CollectionBuiltinOperation = CollectionBuiltinOperation.ArrayMap
         if r.next_i64() == 1:
-            f_operation = hc_dec_collection_builtin_operation(r)
+            if val decoded_v1 = hc_dec_collection_builtin_operation(r):
+                f_operation = decoded_v1
+        if not r.ok: return None
         return MethodResolution.BuiltinCollection(f_operation)
-    hc_bad_tag("MethodResolution", tag)
-    hc_dec_method_resolution(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_optimization_backend(mut w: HirCodecWriter, node: OptimizationBackend):
     if not w.enter_node(): return
@@ -10241,8 +10433,9 @@ fn _hc_enc_optimization_backend_body(mut w: HirCodecWriter, node: OptimizationBa
             w.put_i64(10)
         case _: w.reject("unencodable OptimizationBackend enum")
 
-fn hc_dec_optimization_backend(mut r: FlatPoolReader) -> OptimizationBackend:
-    val tag = r.next_i64()
+fn hc_dec_optimization_backend(mut r: FlatPoolReader) -> OptimizationBackend?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return OptimizationBackend.Unknown
     if tag == 1:
@@ -10265,8 +10458,8 @@ fn hc_dec_optimization_backend(mut r: FlatPoolReader) -> OptimizationBackend:
         return OptimizationBackend.OpenCL
     if tag == 10:
         return OptimizationBackend.Gpu
-    hc_bad_tag("OptimizationBackend", tag)
-    hc_dec_optimization_backend(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_optimization_req(mut w: HirCodecWriter, node: OptimizationReq):
     if not w.enter_node(): return
@@ -10306,10 +10499,12 @@ fn _hc_enc_optimization_req_body(mut w: HirCodecWriter, node: OptimizationReq):
 fn hc_dec_optimization_req(mut r: FlatPoolReader) -> OptimizationReq:
     var f_level: OptimizationReqLevel = OptimizationReqLevel.None_
     if r.next_i64() == 1:
-        f_level = hc_dec_optimization_req_level(r)
+        if val decoded_v1 = hc_dec_optimization_req_level(r):
+            f_level = decoded_v1
     var f_backend: OptimizationBackend = OptimizationBackend.Unknown
     if r.next_i64() == 1:
-        f_backend = hc_dec_optimization_backend(r)
+        if val decoded_v1 = hc_dec_optimization_backend(r):
+            f_backend = decoded_v1
     OptimizationReq(level: f_level, backend: f_backend)
 
 fn hc_enc_optimization_req_level(mut w: HirCodecWriter, node: OptimizationReqLevel):
@@ -10343,8 +10538,9 @@ fn _hc_enc_optimization_req_level_body(mut w: HirCodecWriter, node: Optimization
             w.put_i64(4)
         case _: w.reject("unencodable OptimizationReqLevel enum")
 
-fn hc_dec_optimization_req_level(mut r: FlatPoolReader) -> OptimizationReqLevel:
-    val tag = r.next_i64()
+fn hc_dec_optimization_req_level(mut r: FlatPoolReader) -> OptimizationReqLevel?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return OptimizationReqLevel.None_
     if tag == 1:
@@ -10355,8 +10551,8 @@ fn hc_dec_optimization_req_level(mut r: FlatPoolReader) -> OptimizationReqLevel:
         return OptimizationReqLevel.ErrorNot
     if tag == 4:
         return OptimizationReqLevel.WarnNot
-    hc_bad_tag("OptimizationReqLevel", tag)
-    hc_dec_optimization_req_level(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_scope(mut w: HirCodecWriter, node: Scope):
     if not w.enter_node(): return
@@ -10441,7 +10637,8 @@ fn hc_dec_scope(mut r: FlatPoolReader) -> Scope:
         f_parent = ov0
     var f_kind: ScopeKind = ScopeKind.Module
     if r.next_i64() == 1:
-        f_kind = hc_dec_scope_kind(r)
+        if val decoded_v1 = hc_dec_scope_kind(r):
+            f_kind = decoded_v1
     var f_symbols: Dict<text, i64> = {}
     val n1 = r.next_len()
     var i1 = 0
@@ -10534,8 +10731,9 @@ fn _hc_enc_scope_kind_body(mut w: HirCodecWriter, node: ScopeKind):
             w.put_i64(6)
         case _: w.reject("unencodable ScopeKind enum")
 
-fn hc_dec_scope_kind(mut r: FlatPoolReader) -> ScopeKind:
-    val tag = r.next_i64()
+fn hc_dec_scope_kind(mut r: FlatPoolReader) -> ScopeKind?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return ScopeKind.Module
     if tag == 1:
@@ -10550,8 +10748,8 @@ fn hc_dec_scope_kind(mut r: FlatPoolReader) -> ScopeKind:
         return ScopeKind.Class
     if tag == 6:
         return ScopeKind.Impl
-    hc_bad_tag("ScopeKind", tag)
-    hc_dec_scope_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_span(mut w: HirCodecWriter, node: Span):
     if not w.enter_node(): return
@@ -10681,8 +10879,9 @@ fn _hc_enc_symbol_kind_body(mut w: HirCodecWriter, node: SymbolKind):
             w.put_i64(14)
         case _: w.reject("unencodable SymbolKind enum")
 
-fn hc_dec_symbol_kind(mut r: FlatPoolReader) -> SymbolKind:
-    val tag = r.next_i64()
+fn hc_dec_symbol_kind(mut r: FlatPoolReader) -> SymbolKind?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return SymbolKind.Function
     if tag == 1:
@@ -10713,8 +10912,8 @@ fn hc_dec_symbol_kind(mut r: FlatPoolReader) -> SymbolKind:
         return SymbolKind.Module
     if tag == 14:
         return SymbolKind.Import
-    hc_bad_tag("SymbolKind", tag)
-    hc_dec_symbol_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_symbol_table(mut w: HirCodecWriter, node: SymbolTable):
     if not w.enter_node(): return
@@ -11319,7 +11518,8 @@ fn _hc_enc_type_kind_body(mut w: HirCodecWriter, node: TypeKind):
         case _: w.reject("unencodable TypeKind enum")
 
 fn hc_dec_type_kind(mut r: FlatPoolReader) -> TypeKind?:
-    val tag = r.next_i64()
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         val raw0 = r.next()
         val wire_nil_f0 = raw0 == "\\N"
@@ -11336,6 +11536,7 @@ fn hc_dec_type_kind(mut r: FlatPoolReader) -> TypeKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i1 = i1 + 1
+        if not r.ok: return None
         val wire_prototype = TypeKind.Named(f_f0, f_f1)
         if wire_nil_f0:
             if not r.reserve(96): return nil
@@ -11356,6 +11557,7 @@ fn hc_dec_type_kind(mut r: FlatPoolReader) -> TypeKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i2 = i2 + 1
+        if not r.ok: return None
         return TypeKind.Tuple(f_f0)
     if tag == 2:
         val f_f0: Type = hc_dec_or_placeholder_type(r)
@@ -11366,6 +11568,7 @@ fn hc_dec_type_kind(mut r: FlatPoolReader) -> TypeKind?:
                 if val decoded_v1 = hc_dec_opaque_expr(r):
                     ov3 = decoded_v1
             f_f1 = ov3
+        if not r.ok: return None
         return TypeKind.Array(f_f0, f_f1)
     if tag == 3:
         var f_f0: [Type] = []
@@ -11381,15 +11584,18 @@ fn hc_dec_type_kind(mut r: FlatPoolReader) -> TypeKind?:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i4 = i4 + 1
         val f_f1: Type = hc_dec_or_placeholder_type(r)
+        if not r.ok: return None
         return TypeKind.Function(f_f0, f_f1)
     if tag == 4:
         val f_f0: Type = hc_dec_or_placeholder_type(r)
+        if not r.ok: return None
         return TypeKind.Optional(f_f0)
     if tag == 5:
         val f_f0: Type = hc_dec_or_placeholder_type(r)
         val raw5 = r.next()
         val wire_nil_f1 = raw5 == "N"
         val f_f1 = raw5 == "1"
+        if not r.ok: return None
         val wire_prototype = TypeKind.Reference(f_f0, f_f1)
         if wire_nil_f1:
             if not r.reserve(96): return nil
@@ -11399,9 +11605,11 @@ fn hc_dec_type_kind(mut r: FlatPoolReader) -> TypeKind?:
         return wire_prototype
     if tag == 6:
         val f_f0: Type = hc_dec_or_placeholder_type(r)
+        if not r.ok: return None
         return TypeKind.Atomic(f_f0)
     if tag == 7:
         val f_f0: Type = hc_dec_or_placeholder_type(r)
+        if not r.ok: return None
         return TypeKind.Isolated(f_f0)
     if tag == 8:
         var f_f0: [Type] = []
@@ -11416,12 +11624,14 @@ fn hc_dec_type_kind(mut r: FlatPoolReader) -> TypeKind?:
             else:
                 r.reject_malformed("nil_in_non_optional_list_element")
             i6 = i6 + 1
+        if not r.ok: return None
         return TypeKind.Union(f_f0)
     if tag == 9:
         val f_f0: Type = hc_dec_or_placeholder_type(r)
         val raw7 = r.next()
         val wire_nil_f1 = raw7 == "\\N"
         val f_f1 = if wire_nil_f1: "" else: flat_pool_unescape(raw7)
+        if not r.ok: return None
         val wire_prototype = TypeKind.Projection(f_f0, f_f1)
         if wire_nil_f1:
             if not r.reserve(96): return nil
@@ -11438,6 +11648,7 @@ fn hc_dec_type_kind(mut r: FlatPoolReader) -> TypeKind?:
         val raw8 = r.next()
         val wire_nil_f1 = raw8 == "N"
         val f_f1 = raw8 == "1"
+        if not r.ok: return None
         val wire_prototype = TypeKind.Pointer(f_f0, f_f1)
         if wire_nil_f1:
             if not r.reserve(96): return nil
@@ -11447,15 +11658,18 @@ fn hc_dec_type_kind(mut r: FlatPoolReader) -> TypeKind?:
         return wire_prototype
     if tag == 13:
         val f_f0: Type = hc_dec_or_placeholder_type(r)
+        if not r.ok: return None
         return TypeKind.Weak(f_f0)
     if tag == 14:
         val f_f0: Type = hc_dec_or_placeholder_type(r)
+        if not r.ok: return None
         return TypeKind.Unique(f_f0)
     if tag == 15:
         val f_f0: Type = hc_dec_or_placeholder_type(r)
+        if not r.ok: return None
         return TypeKind.Shared(f_f0)
-    hc_bad_tag("TypeKind", tag)
-    hc_dec_type_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_type_layout_kind(mut w: HirCodecWriter, node: TypeLayoutKind):
     if not w.enter_node(): return
@@ -11486,8 +11700,9 @@ fn _hc_enc_type_layout_kind_body(mut w: HirCodecWriter, node: TypeLayoutKind):
             w.put_i64(3)
         case _: w.reject("unencodable TypeLayoutKind enum")
 
-fn hc_dec_type_layout_kind(mut r: FlatPoolReader) -> TypeLayoutKind:
-    val tag = r.next_i64()
+fn hc_dec_type_layout_kind(mut r: FlatPoolReader) -> TypeLayoutKind?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return TypeLayoutKind.Simple
     if tag == 1:
@@ -11496,8 +11711,8 @@ fn hc_dec_type_layout_kind(mut r: FlatPoolReader) -> TypeLayoutKind:
         return TypeLayoutKind.Packed
     if tag == 3:
         return TypeLayoutKind.Transparent
-    hc_bad_tag("TypeLayoutKind", tag)
-    hc_dec_type_layout_kind(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_vhdl_clocked_metadata(mut w: HirCodecWriter, node: VhdlClockedMetadata):
     if not w.enter_node(): return
@@ -11555,10 +11770,12 @@ fn hc_dec_vhdl_clocked_metadata(mut r: FlatPoolReader) -> VhdlClockedMetadata:
         r.reject_malformed("nil_in_non_optional_scalar:VhdlClockedMetadata.has_reset")
     var f_reset_polarity: VhdlResetPolarity = VhdlResetPolarity.ActiveLow
     if r.next_i64() == 1:
-        f_reset_polarity = hc_dec_vhdl_reset_polarity(r)
+        if val decoded_v1 = hc_dec_vhdl_reset_polarity(r):
+            f_reset_polarity = decoded_v1
     var f_reset_synchrony: VhdlResetSynchrony = VhdlResetSynchrony.Async
     if r.next_i64() == 1:
-        f_reset_synchrony = hc_dec_vhdl_reset_synchrony(r)
+        if val decoded_v1 = hc_dec_vhdl_reset_synchrony(r):
+            f_reset_synchrony = decoded_v1
     val raw3 = r.next()
     val f_domain = if raw3 == "\\N": "" else: flat_pool_unescape(raw3)
     val raw4 = r.next()
@@ -11728,14 +11945,15 @@ fn _hc_enc_vhdl_reset_polarity_body(mut w: HirCodecWriter, node: VhdlResetPolari
             w.put_i64(1)
         case _: w.reject("unencodable VhdlResetPolarity enum")
 
-fn hc_dec_vhdl_reset_polarity(mut r: FlatPoolReader) -> VhdlResetPolarity:
-    val tag = r.next_i64()
+fn hc_dec_vhdl_reset_polarity(mut r: FlatPoolReader) -> VhdlResetPolarity?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return VhdlResetPolarity.ActiveLow
     if tag == 1:
         return VhdlResetPolarity.ActiveHigh
-    hc_bad_tag("VhdlResetPolarity", tag)
-    hc_dec_vhdl_reset_polarity(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_vhdl_reset_synchrony(mut w: HirCodecWriter, node: VhdlResetSynchrony):
     if not w.enter_node(): return
@@ -11764,16 +11982,17 @@ fn _hc_enc_vhdl_reset_synchrony_body(mut w: HirCodecWriter, node: VhdlResetSynch
             w.put_i64(2)
         case _: w.reject("unencodable VhdlResetSynchrony enum")
 
-fn hc_dec_vhdl_reset_synchrony(mut r: FlatPoolReader) -> VhdlResetSynchrony:
-    val tag = r.next_i64()
+fn hc_dec_vhdl_reset_synchrony(mut r: FlatPoolReader) -> VhdlResetSynchrony?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return VhdlResetSynchrony.Async
     if tag == 1:
         return VhdlResetSynchrony.Sync
     if tag == 2:
         return VhdlResetSynchrony.None_
-    hc_bad_tag("VhdlResetSynchrony", tag)
-    hc_dec_vhdl_reset_synchrony(r)
+    hc_decode_reject(r)
+    None
 
 fn hc_enc_vhdl_return_field_metadata(mut w: HirCodecWriter, node: VhdlReturnFieldMetadata):
     if not w.enter_node(): return
@@ -11836,8 +12055,9 @@ fn _hc_enc_visibility_body(mut w: HirCodecWriter, node: Visibility):
             w.put_i64(5)
         case _: w.reject("unencodable Visibility enum")
 
-fn hc_dec_visibility(mut r: FlatPoolReader) -> Visibility:
-    val tag = r.next_i64()
+fn hc_dec_visibility(mut r: FlatPoolReader) -> Visibility?:
+    val tag = hc_read_tag(r)
+    if not r.ok: return None
     if tag == 0:
         return Visibility.Public
     if tag == 1:
@@ -11850,7 +12070,7 @@ fn hc_dec_visibility(mut r: FlatPoolReader) -> Visibility:
         return Visibility.Package
     if tag == 5:
         return Visibility.Private
-    hc_bad_tag("Visibility", tag)
-    hc_dec_visibility(r)
+    hc_decode_reject(r)
+    None
 
 export hc_enc_asm_constraint_kind, hc_dec_asm_constraint_kind, hc_enc_asm_location, hc_dec_asm_location, hc_enc_asm_target_spec, hc_dec_asm_target_spec, hc_enc_asm_version_constraint, hc_dec_asm_version_constraint, hc_enc_closure, hc_dec_closure, hc_enc_collection_builtin_operation, hc_dec_collection_builtin_operation, hc_enc_device_type, hc_dec_device_type, hc_enc_dim_expr, hc_dec_dim_expr, hc_enc_dim_expr_kind, hc_dec_dim_expr_kind, hc_enc_driver_manifest_attr, hc_dec_driver_manifest_attr, hc_enc_driver_manifest_attr_kind, hc_dec_driver_manifest_attr_kind, hc_enc_effect, hc_dec_effect, hc_enc_effect_kind, hc_dec_effect_kind, hc_enc_export_attr, hc_dec_export_attr, hc_enc_function_attr, hc_dec_function_attr, hc_enc_function_cold_attrs_v1, hc_dec_function_cold_attrs_v1, hc_enc_hir_aop_advice, hc_dec_hir_aop_advice, hc_enc_hir_arch_rule, hc_dec_hir_arch_rule, hc_enc_hir_asm, hc_dec_hir_asm, hc_enc_hir_asm_constraint, hc_dec_hir_asm_constraint, hc_enc_hir_asm_match_arm, hc_dec_hir_asm_match_arm, hc_enc_hir_assign_op, hc_dec_hir_assign_op, hc_enc_hir_assoc_type_decl, hc_dec_hir_assoc_type_decl, hc_enc_hir_assoc_type_impl, hc_dec_hir_assoc_type_impl, hc_enc_hir_associated_binding, hc_dec_hir_associated_binding, hc_enc_hir_attr_access_kind_v1, hc_dec_hir_attr_access_kind_v1, hc_enc_hir_attr_access_v1, hc_dec_hir_attr_access_v1, hc_enc_hir_attribute, hc_dec_hir_attribute, hc_enc_hir_bin_op, hc_dec_hir_bin_op, hc_enc_hir_bitfield, hc_dec_hir_bitfield, hc_enc_hir_bitfield_field, hc_dec_hir_bitfield_field, hc_enc_hir_block, hc_dec_hir_block, hc_enc_hir_call_arg, hc_dec_hir_call_arg, hc_enc_hir_catch_clause, hc_dec_hir_catch_clause, hc_enc_hir_class, hc_dec_hir_class, hc_enc_hir_comp_clause, hc_dec_hir_comp_clause, hc_enc_hir_comp_clause_kind, hc_dec_hir_comp_clause_kind, hc_enc_hir_comprehension_kind, hc_dec_hir_comprehension_kind, hc_enc_hir_const, hc_dec_hir_const, hc_enc_hir_contract_block, hc_dec_hir_contract_block, hc_enc_hir_contract_clause, hc_dec_hir_contract_clause, hc_enc_hir_contract_clause_kind, hc_dec_hir_contract_clause_kind, hc_enc_hir_contract_outcome, hc_dec_hir_contract_outcome, hc_enc_hir_di_binding, hc_dec_hir_di_binding, hc_enc_hir_domain_block, hc_dec_hir_domain_block, hc_enc_hir_enum, hc_dec_hir_enum, hc_enc_hir_enum_payload, hc_dec_hir_enum_payload, hc_enc_hir_expr, hc_dec_hir_expr, hc_enc_hir_expr_kind, hc_dec_hir_expr_kind, hc_enc_hir_extend_constructor, hc_dec_hir_extend_constructor, hc_enc_hir_extend_enum, hc_dec_hir_extend_enum, hc_enc_hir_field, hc_dec_hir_field, hc_enc_hir_function, hc_dec_hir_function, hc_enc_hir_if_arm, hc_dec_hir_if_arm, hc_enc_hir_impl, hc_dec_hir_impl, hc_enc_hir_import, hc_dec_hir_import, hc_enc_hir_import_item, hc_dec_hir_import_item, hc_enc_hir_interpolation, hc_dec_hir_interpolation, hc_enc_hir_match_arm, hc_dec_hir_match_arm, hc_enc_hir_mock_decl, hc_dec_hir_mock_decl, hc_enc_hir_module, hc_dec_hir_module, hc_enc_hir_param, hc_dec_hir_param, hc_enc_hir_pattern, hc_dec_hir_pattern, hc_enc_hir_pattern_kind, hc_dec_hir_pattern_kind, hc_enc_hir_pattern_payload, hc_dec_hir_pattern_payload, hc_enc_hir_static_assert, hc_dec_hir_static_assert, hc_enc_hir_stmt, hc_dec_hir_stmt, hc_enc_hir_stmt_kind, hc_dec_hir_stmt_kind, hc_enc_hir_struct, hc_dec_hir_struct, hc_enc_hir_symbol, hc_dec_hir_symbol, hc_enc_hir_trait, hc_dec_hir_trait, hc_enc_hir_trait_bound, hc_dec_hir_trait_bound, hc_enc_hir_type, hc_dec_hir_type, hc_enc_hir_type_kind, hc_dec_hir_type_kind, hc_enc_hir_type_param, hc_dec_hir_type_param, hc_enc_hir_unary_op, hc_dec_hir_unary_op, hc_enc_hir_variant, hc_dec_hir_variant, hc_enc_hir_variant_kind, hc_dec_hir_variant_kind, hc_enc_hir_with_item, hc_dec_hir_with_item, hc_enc_layout_attr, hc_dec_layout_attr, hc_enc_method_resolution, hc_dec_method_resolution, hc_enc_optimization_backend, hc_dec_optimization_backend, hc_enc_optimization_req, hc_dec_optimization_req, hc_enc_optimization_req_level, hc_dec_optimization_req_level, hc_enc_scope, hc_dec_scope, hc_enc_scope_id, hc_dec_scope_id, hc_enc_scope_kind, hc_dec_scope_kind, hc_enc_span, hc_dec_span, hc_enc_symbol_id, hc_dec_symbol_id, hc_enc_symbol_kind, hc_dec_symbol_kind, hc_enc_symbol_table, hc_dec_symbol_table, hc_enc_type, hc_dec_type, hc_enc_type_kind, hc_dec_type_kind, hc_enc_type_layout_kind, hc_dec_type_layout_kind, hc_enc_vhdl_clocked_metadata, hc_dec_vhdl_clocked_metadata, hc_enc_vhdl_generic_metadata, hc_dec_vhdl_generic_metadata, hc_enc_vhdl_hardware_metadata, hc_dec_vhdl_hardware_metadata, hc_enc_vhdl_reset_polarity, hc_dec_vhdl_reset_polarity, hc_enc_vhdl_reset_synchrony, hc_dec_vhdl_reset_synchrony, hc_enc_vhdl_return_field_metadata, hc_dec_vhdl_return_field_metadata, hc_enc_visibility, hc_dec_visibility
