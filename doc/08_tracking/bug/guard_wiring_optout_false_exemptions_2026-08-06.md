@@ -685,3 +685,15 @@ driver exited 4. Per-process test IDs let that case and two concurrent runs
 pass while still checking same-session refusal and lock release. A focused
 wiring fixture found both scripts reachable and both orphaned when the
 workflow command was removed. Other exemptions remain open.
+
+## 2026-12-13 Core library purity
+
+Required CI now runs `check-core-lib-purity.shs` and installs ripgrep when
+needed. The guard found one new violation in `common/fs/host_path.spl`.
+That module now uses the shared `std.sffi.system_env_core` provider, which
+preserves TEMP precedence and TMP fallback for empty or missing TEMP.
+
+The workflow command ran eight fixtures and scanned 1,798 core files with
+zero new violations and zero stale entries. The 11-entry baseline is unchanged.
+A focused wiring fixture detected the guard as orphaned when the workflow
+command was removed. Other exemptions remain open.
