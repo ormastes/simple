@@ -1,6 +1,6 @@
 # pure-Simple Cranelift backend emits signed Div and Rem with no INT_MIN by -1 guard
 
-Status: OPEN (P2)
+Status: VERIFICATION_PENDING (P2)
 Date: 2026-12-12
 
 ## Symptom
@@ -30,3 +30,6 @@ guard, which is wrong for narrower operands. Do not reuse it as is.
 `compile_cranelift_signed_div_or_rem` guards `b == -1` at the SSA width of the
 operand. Spec: `test/01_unit/compiler/mir/cranelift_codegen_state_div_guard_spec.spl`
 (JIT-builds and calls Div/Rem at I8/I16/I32/I64; an I64-only guard fails 4 of 5).
+
+## Update 2026-12-13 (agy-rc-p34)
+- Status moved to erification_pending (waiting_verify, tracked by TODO 1227): Operand-width INT_MIN / -1 and % -1 guard landed in compile_cranelift_binop (e133b572b8fd, codegen.spl) and prevention spec passed 4/4 on rc-1.0.0-rc.71; awaiting rebuilt Stage 3/4 self-hosted producer qualification.

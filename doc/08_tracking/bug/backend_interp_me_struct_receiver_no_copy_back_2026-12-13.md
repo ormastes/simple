@@ -4,7 +4,7 @@
 - **Found:** 2026-12-13, lane sub4-1214-close (split out of
   `stage2_interp_copyout_spec_segv_over_8g_2026-12-13`)
 - **Component:** pure-Simple backend interpreter (`src/compiler/70.backend/backend/`)
-- **Status:** open
+- **Status:** verification_pending (fix landed in #16681; queued as TODO 1229)
 
 ## Reproduction
 
