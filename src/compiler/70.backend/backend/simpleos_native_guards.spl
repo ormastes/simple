@@ -257,7 +257,11 @@ fn _elf_scan_symtab_names_v1(obj_path: text, want_weak_empty: bool) -> (bool, [t
     val elf32 = bytes[4] == 1
     val shdr_size = if elf32: ELF32_SHDR_SIZE else: ELF64_SHDR_SIZE
     val sym_entry_size = if elf32: ELF32_SYM_SIZE else: ELF64_SYM_SIZE
-    if shoff < 0 or shnum <= 0 or shoff > bytes.len() or shnum > (bytes.len() - shoff) / shdr_size:
+    # A nonempty table must use the fixed layout decoded below.
+    val shentsize = elf_read_u16_le(bytes, if elf32: 46 else: 58)
+    if shentsize != shdr_size or shoff <= 0 or shnum <= 0:
+        return (false, names)
+    if shoff > bytes.len() or shnum > (bytes.len() - shoff) / shdr_size:
         return (false, names)
     var seen: {text: bool} = {}
     var i: i64 = 0
@@ -291,6 +295,10 @@ fn _elf_scan_symtab_names_v1(obj_path: text, want_weak_empty: bool) -> (bool, [t
             while si < count:
                 val sb = sym_off + si * sym_entry_size
                 val st_shndx = if elf32: elf_read_u16_le(bytes, sb + 14) else: elf_read_u16_le(bytes, sb + 6)
+                # SHN_LORESERVE and above are special values such as SHN_ABS,
+                # not ordinary section table indices.
+                if st_shndx >= shnum and st_shndx < 0xff00:
+                    return (false, [])
                 if st_shndx != SHN_UNDEF:
                     val st_info = if elf32: (bytes[sb + 12] as i64) else: (bytes[sb + 4] as i64)
                     val binding = (st_info >> 4) & 0xf

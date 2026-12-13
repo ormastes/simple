@@ -1,0 +1,33 @@
+use app.test_runner.nogc_sync_mut.test_db_record.{TestDbRunRecord}
+use std.common.traceability.run_plan.{TraceRunPlan, TraceCaseEventFile, reconcile_trace_case_events}
+use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
+
+pub fn validate_trace_summary(record: TestDbRunRecord, plan: TraceRunPlan, actual_files: [TraceCaseEventFile]) -> Result<(), text>:
+    val completion = reconcile_trace_case_events(plan, actual_files)?
+    if completion.complete != TraceCompletenessV1.Complete:
+        return Err("frozen execution plan is incomplete: " + completion.reason)
+    # The DB lane decodes events in row order. Every summary row must
+    # contribute one stream, even when other files cover the entire plan.
+    if record.test_count.value != record.files.len() or record.files.len() != actual_files.len():
+        return Err("trace summary file count differs from event streams")
+    var passed = 0
+    var failed = 0
+    for i in 0..actual_files.len():
+        val row = record.files[i]
+        val stream = actual_files[i]
+        if row.path != stream.test_path:
+            return Err(row.path + ": trace summary path differs from event stream")
+        val previous_failures = failed
+        for event in stream.events:
+            if event.phase == "finished":
+                if event.outcome == "passed":
+                    passed += 1
+                elif event.outcome == "failed":
+                    failed += 1
+        val expected = if failed > previous_failures: "failed" else: "passed"
+        if row.status != expected:
+            return Err(row.path + ": trace summary status " + row.status + " contradicts case events " + expected)
+    # test_count counts files, whereas passed and failed count cases.
+    if record.passed.value != passed or record.failed.value != failed:
+        return Err("trace summary totals contradict terminal case events")
+    Ok(())
