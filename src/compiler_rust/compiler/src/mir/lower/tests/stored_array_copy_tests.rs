@@ -438,3 +438,72 @@ fn holder_rebound_then_written_copies_the_source() {
 ";
     assert_eq!(copies_in(src, "f"), 1);
 }
+
+/// review7 p2: holder aliases are tracked transitively (`r2 = rows;
+/// r3 = r2`), through reassignment, through a call that takes the holder
+/// (`first(rows)`), and for a `push` holder; a write through any of them
+/// copies the stored source.
+#[test]
+fn transitive_holder_aliases_copy_the_source() {
+    let cases = [
+        "fn f() -> i64:
+    var c = [1, 2, 3]
+    var rows: [[i64]] = [c]
+    var r2 = rows
+    var r3 = r2
+    r3[0][0] = 9
+    c[0]
+",
+        "fn f() -> i64:
+    var c = [1, 2, 3]
+    var rows: [[i64]] = [c]
+    var r2 = rows
+    var r3 = r2
+    r3[0].push(4)
+    c.len()
+",
+        "fn f() -> i64:
+    var c = [1, 2, 3]
+    var rows: [[i64]] = [c]
+    var r2: [[i64]] = []
+    var r3: [[i64]] = []
+    r2 = rows
+    r3 = r2
+    r3[0][0] = 9
+    c[0]
+",
+        "fn first(r: [[i64]]) -> [[i64]]:
+    r
+
+fn f() -> i64:
+    var c = [1, 2, 3]
+    var rows: [[i64]] = [c]
+    var r2 = first(rows)
+    r2[0][0] = 9
+    c[0]
+",
+        "fn f() -> i64:
+    var c = [1, 2, 3]
+    var rows: [[i64]] = []
+    rows.push(c)
+    var r2 = rows
+    var r3 = r2
+    r3[0][0] = 9
+    c[0]
+",
+    ];
+    for src in cases {
+        assert_eq!(copies_in(src, "f"), 1, "{src}");
+    }
+    let s = with_p(
+        "fn f() -> i64:
+    var c = [1, 2, 3]
+    var s = P(arr: c, n: 0)
+    var al = s
+    var al2 = al
+    al2.arr[0] = 9
+    c[0]
+",
+    );
+    assert_eq!(copies_in(&s, "f"), 1);
+}
