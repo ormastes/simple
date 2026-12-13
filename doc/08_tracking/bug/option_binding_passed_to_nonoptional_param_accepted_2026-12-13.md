@@ -53,3 +53,12 @@ wrapper is `test/03_system/compiler/optional_call_argument_spec.spl`.
 Keep this P2 open for the self-hosted path. Its E-OPTION-ARG reporting
 depends on typecheck severity. Verify the original Range case under the
 release profile and require rejection before execution.
+
+### Self-hosted inference follow-up
+
+Lowering recorded Item? on the Range bindings, but custom enum patterns
+skipped binding those types in inference. The focused receipt spec
+`optional_enum_payload_argument_spec.spl` reproduced zero diagnostics
+before the fix. Through the compiler library interpreter it now reports one
+Advisory-mode error for the unguarded use and accepts both controls.
+Keep open for a rebuilt release-profile CLI run on the original program.
