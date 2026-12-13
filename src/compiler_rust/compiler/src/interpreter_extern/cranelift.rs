@@ -857,7 +857,11 @@ pub fn rt_file_hash(args: &[Value]) -> Result<Value, CompileError> {
     if args.is_empty() {
         return Err(CompileError::runtime("rt_file_hash: expected 1 argument".to_string()));
     }
-    let path = value_to_runtime_string(&args[0], "rt_file_hash")?;
+    let path = match &args[0] {
+        Value::Str(s) => Value::Str(super::file_io::normalize_host_path(s.as_str().to_string()).into()),
+        other => other.clone(),
+    };
+    let path = value_to_runtime_string(&path, "rt_file_hash")?;
     let result = simple_runtime::value::cli_sffi::rt_file_hash(path);
     runtime_string_to_value(result, "rt_file_hash")
 }

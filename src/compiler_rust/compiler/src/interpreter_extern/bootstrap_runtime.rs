@@ -145,6 +145,11 @@ fn text_arg<'a>(args: &'a [Value], index: usize, name: &str) -> Result<&'a str, 
     }
 }
 
+/// Host path argument, routed through the central seed normaliser (TODO #1156).
+fn path_arg(args: &[Value], index: usize, name: &str) -> Result<String, CompileError> {
+    text_arg(args, index, name).map(|s| super::file_io::normalize_host_path(s.to_string()))
+}
+
 fn int_arg(args: &[Value], index: usize, name: &str) -> Result<i64, CompileError> {
     match args.get(index) {
         Some(Value::Int(value)) => Ok(*value),
@@ -174,8 +179,8 @@ impl Drop for RuntimeText {
 
 pub fn rt_file_copy_create_excl_no_follow(args: &[Value]) -> Result<Value, CompileError> {
     const NAME: &str = "rt_file_copy_create_excl_no_follow";
-    let source = text_arg(args, 0, NAME)?;
-    let destination = text_arg(args, 1, NAME)?;
+    let source = path_arg(args, 0, NAME)?;
+    let destination = path_arg(args, 1, NAME)?;
     let ok = unsafe {
         simple_runtime::value::sffi::file_io::file_ops::rt_file_copy_create_excl_no_follow(
             source.as_ptr(),
@@ -189,8 +194,8 @@ pub fn rt_file_copy_create_excl_no_follow(args: &[Value]) -> Result<Value, Compi
 
 pub fn rt_file_link_create_excl_no_follow(args: &[Value]) -> Result<Value, CompileError> {
     const NAME: &str = "rt_file_link_create_excl_no_follow";
-    let source = text_arg(args, 0, NAME)?;
-    let destination = text_arg(args, 1, NAME)?;
+    let source = path_arg(args, 0, NAME)?;
+    let destination = path_arg(args, 1, NAME)?;
     let ok = unsafe {
         simple_runtime::value::sffi::file_io::file_ops::rt_file_link_create_excl_no_follow(
             source.as_ptr(),
@@ -204,8 +209,8 @@ pub fn rt_file_link_create_excl_no_follow(args: &[Value]) -> Result<Value, Compi
 
 pub fn rt_file_clone_extents(args: &[Value]) -> Result<Value, CompileError> {
     const NAME: &str = "rt_file_clone_extents";
-    let source = text_arg(args, 0, NAME)?;
-    let destination = text_arg(args, 1, NAME)?;
+    let source = path_arg(args, 0, NAME)?;
+    let destination = path_arg(args, 1, NAME)?;
     let ok = unsafe {
         simple_runtime::value::sffi::file_io::file_ops::rt_file_clone_extents(
             source.as_ptr(),
