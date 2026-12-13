@@ -31,7 +31,7 @@ use app.optimize.sprof_collection_publication.{
     sprof_publication_new_cohort
 }
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveTextSet, AdaptiveSetProfile}
-use std.nogc_sync_mut.io.file_ops.{file_read, file_write, file_exists, file_hash_sha256}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, file_exists, file_hash_sha256, file_delete}
 use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove_all}
 use std.io.{time_now_unix_micros}
 use std.env.platform.{get_temp_dir}
@@ -195,6 +195,27 @@ describe "collection profile publication owner":
         step("The slow publisher of generation 1 finishes its materialization loop")
         expect(sprof_publication_materialize(path, 1)).to_equal(2)
         expect(file_read(path)).to_equal(second)
+        dir_remove_all(root)
+
+    it "refuses to append over a profile edited or deleted outside the owner":
+        step("Publish once, then corrupt the consumer profile file by hand")
+        val root = _pub_root("diverged")
+        val path = root + "/profile.sprof"
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-1", _pub_body(_pub_capture(2, 2)), true, 4).status).to_equal("published")
+        val corrupt = "header;schema=sprof-v2;module={MODULE};workload={WORKLOAD}\ncollection;sample=0;site=invalid"
+        expect(file_write(path, corrupt)).to_be(true)
+        val refused = sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-2", _pub_body(_pub_capture(1, 1)), true, 4)
+        expect(refused.status).to_equal("refused")
+        expect(refused.reason).to_equal("profile_diverged")
+        expect(file_read(path)).to_equal(corrupt)
+        expect(file_exists(sprof_publication_generation_path(path, 2))).to_be(false)
+        step("A deleted profile is refused too instead of resurrecting old cohorts")
+        expect(file_delete(path)).to_be(true)
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-2", _pub_body(_pub_capture(1, 1)), true, 4).reason).to_equal("profile_missing")
+        expect(file_exists(path)).to_be(false)
+        step("Replace mode is an explicit reset and still publishes")
+        expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-3", _pub_body(_pub_capture(1, 1)), false, 4).status).to_equal("published")
+        expect(_pub_samples(file_read(path))).to_equal(1)
         dir_remove_all(root)
 
     it "appends onto a plain profile written before the chain existed":
