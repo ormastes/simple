@@ -633,6 +633,13 @@ These are not paid for with never-freed copies:
   - rv3 n8: `i8 = s8.inner`;
   - rv4 t5: `bb = s5.b`;
   - xs_sem x3: `zs.push(S(buf: c, log: [])); zs[1].buf.push(4)`.
+- **Holder-to-holder sharing, named shapes.** The source is safe in every
+  shape below; the holder and its alias still share one buffer, as on #16705:
+  - review8 n1, n4, n5, n6: `rows` and `h` share with the holder;
+  - Fable's nested shapes `g.h.rows[0][0] = 9` and `xs[0].rows[0][0] = 9`;
+  - review7 p1, p2, p4, p5, p6, p7, p8, and r1 (`rows=[9, 2, 3]`).
+- **q1_rss_alias_read** (2094 MB, the same as #16705) belongs to the
+  replaced-copy leak, `jit_replaced_holder_array_copy_never_freed_2026-12-13`.
 - **Closure captures of a holder** (review8 n2 / n3 / n7: a closure that
   captures `rows` or an alias of it and writes through it). These are wrong
   on both #16705 and this branch; Fable ruled them not required.
