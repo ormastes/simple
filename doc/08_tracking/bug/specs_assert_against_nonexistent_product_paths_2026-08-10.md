@@ -427,3 +427,11 @@ The original in-development x86 spec reported 2/5 before the path edit.
 The CPU modules still declare raw CR3 operations, and the port declarations
 moved to the common x86 owner. Those independent failures remain unresolved.
 No hardware execution was attempted.
+
+### NVMe root fixture follow-up (2026-12-13)
+
+After #16833 and #16838 recovered seven DBFS/NVFS cases, the remaining
+root mount failed on a zero-filled FAT32 device. The driver checks the boot
+signature and geometry when mounting. The two focused cases now distinguish
+a rejected blank device from an accepted device with a matching boot sector.
+Both passed in the compiler library interpreter. The broader P2 remains open.

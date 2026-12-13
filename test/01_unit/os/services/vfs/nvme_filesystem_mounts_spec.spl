@@ -341,12 +341,36 @@ describe "NVMe filesystem mount factory":
         val result = vfs_nvme_driver_instance_for_lease_checked("user-fat", MemBlockDevice.new(1024u64, 512u32), user_lease, NvmeFilesystemConsumer.Fat32, [system_lease])
         expect(result.is_ok()).to_equal(true)
 
+    it "rejects blank FAT32 media even with a valid root lease":
+        # @req REQ-SSPEC-OS
+        step("Reject a root device without a FAT32 boot signature")
+        _clear_vfs_rootfs_for_test()
+        val lease = _mount_test_lease()
+        val result = vfs_mount_rootfs_from_nvme_lease_checked("fat32-root", MemBlockDevice.new(1024u64, 512u32), lease, NvmeFilesystemConsumer.Fat32, [])
+        expect(result.unwrap_err()).to_equal("vfs_mount_rootfs: mount failed")
+        _clear_vfs_rootfs_for_test()
+
     it "mounts root through the checked NVMe lease entry point":
         # @req REQ-SSPEC-OS
         step("mounts root through the checked NVMe lease entry point")
         _clear_vfs_rootfs_for_test()
         val lease = _mount_test_lease()
-        val result = vfs_mount_rootfs_from_nvme_lease_checked("fat32-root", MemBlockDevice.new(1024u64, 512u32), lease, NvmeFilesystemConsumer.Fat32, [])
+        var dev = MemBlockDevice.new(1024u64, 512u32)
+        # The lease covers 1024 sectors. Supply the BPB consumed by Fat32Core.mount.
+        var boot: [u8] = []
+        while boot.len() < 512:
+            boot.push(0u8)
+        boot[12] = 2u8    # 512 bytes per sector
+        boot[13] = 1u8    # one sector per cluster
+        boot[14] = 32u8   # reserved sectors
+        boot[16] = 2u8    # FAT copies
+        boot[33] = 4u8    # 1024 total sectors
+        boot[36] = 8u8    # sectors per FAT
+        boot[44] = 2u8    # root cluster
+        boot[510] = 0x55u8
+        boot[511] = 0xAAu8
+        expect(dev.write_sector(0u64, boot).unwrap()).to_equal(true)
+        val result = vfs_mount_rootfs_from_nvme_lease_checked("fat32-root", dev, lease, NvmeFilesystemConsumer.Fat32, [])
         expect(result.is_ok()).to_equal(true)
         _clear_vfs_rootfs_for_test()
 
