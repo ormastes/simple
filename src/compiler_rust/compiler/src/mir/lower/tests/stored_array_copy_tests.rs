@@ -69,10 +69,10 @@ fn rebinding_and_index_store_copy_when_written_later() {
     assert_eq!(copies_in(src, "f"), 4);
 }
 
-/// Open: a per-iteration copy is never freed (36 MB -> 2.1 GB at x65536), so a
-/// store inside a loop of a source declared outside it keeps the base aliasing.
+/// A store inside a loop of an outer source that is written in the loop
+/// copies (the write probe scans the enclosing loop body).
 #[test]
-fn store_in_loop_of_outer_source_keeps_base_aliasing() {
+fn store_in_loop_of_written_outer_source_copies() {
     let src = with_p(
         "fn f() -> i64:
     var b = [1, 2, 3]
@@ -83,7 +83,7 @@ fn store_in_loop_of_outer_source_keeps_base_aliasing() {
     q.arr[0]
 ",
     );
-    assert_eq!(copies_in(&src, "f"), 0);
+    assert_eq!(copies_in(&src, "f"), 1);
 }
 
 #[test]
@@ -424,4 +424,18 @@ fn h(a: [i64], i: i64) -> i64:
     a.len()
 ";
     assert_eq!(copies_in(same, "h"), 1);
+}
+
+/// rv3 n7: a holder bound to another name after the store (`rows2 = rows`)
+/// shares what it holds, so a write through the new name counts.
+#[test]
+fn holder_rebound_then_written_copies_the_source() {
+    let src = "fn f() -> i64:
+    var g = [1, 2, 3]
+    var rows: [[i64]] = [g]
+    var rows2 = rows
+    rows2[0][0] = 9
+    g[0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
 }

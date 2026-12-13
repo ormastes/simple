@@ -37,10 +37,10 @@
 //! A top-level rebinding of the local (`Let` / `r = ..`) ends the scan of the
 //! list it appears in: the old buffer is no longer reachable through `r`.
 //!
-//! Not planned: a store inside a loop whose source is declared outside that
-//! loop. The copy would be made once per iteration and never freed
-//! (`b[0] = i; st = S(buf: b, n: i)` x65536: 36 MB -> 2.1 GB), so it keeps the
-//! base aliasing until the JIT can free a replaced copy.
+//! A store inside a loop copies like any other when the probe hits (the scan
+//! covers enclosing loop bodies and conditions). Each copy is live data; the
+//! one the next iteration replaces in a holder is never freed by the JIT
+//! (open: doc/08_tracking/bug/jit_replaced_holder_array_copy_never_freed_2026-12-13.md).
 //!
 //! Not planned either: arguments to a `mut` parameter (an alias by contract,
 //! copy-out) or to a callee outside this module (it may declare one).
@@ -113,7 +113,9 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
 enum Probe<'w> {
     /// Written in place through a path that `Pat`-extends the watched one:
     /// the stored place (source side) or the store slot (holder side).
-    Changes(&'w [Pat]),
+    /// The flag marks a NEW-HOLDER probe: binding the holder to another name
+    /// (`rows2 = rows`, `var al = st`) shares what it holds, so it counts.
+    Changes(&'w [Pat], bool),
     /// Mentioned at all.
     Mentions,
 }
@@ -295,20 +297,11 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             *self.stores.entry(r).or_insert(0) += 1;
             return;
         }
-        // A store inside a loop of a source declared outside it would make
-        // one never-freed copy per iteration (`b[0] = i; st = S(buf: b)`
-        // x65536: 36 MB -> 2.1 GB). Keep the base aliasing there (open).
-        if frames
-            .iter()
-            .any(|f| f.loop_body.is_some_and(|body| !declares(body, r)))
-        {
-            return;
-        }
         let src = place_pats(v).map(|(_, p)| p).unwrap_or_default();
-        let copy = self.after(r, Probe::Changes(&src), rest, frames)
+        let copy = self.after(r, Probe::Changes(&src, false), rest, frames)
             || holder
                 .as_ref()
-                .is_some_and(|(h, slot)| *h != r && self.after(*h, Probe::Changes(slot), rest, frames))
+                .is_some_and(|(h, slot)| *h != r && self.after(*h, Probe::Changes(slot, true), rest, frames))
                 && (self.after(r, Probe::Mentions, rest, frames)
                     // `val p = P(arr: a); b = a; b[0] = 9`: another container
                     // already holds the buffer the new holder writes.
@@ -322,7 +315,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// that writes it shares the caller's array, as the tree-walk interpreter
     /// does (`fn set_at(data, i, v): data[i] = v` is seen by the caller).
     fn callee_keeps_param(&self, callee: &str, pos: usize) -> bool {
-        (self.callee_param)(callee, pos).is_some_and(|(body, idx)| !self.scan_list(body, idx, Probe::Changes(&[])))
+        (self.callee_param)(callee, pos)
+            .is_some_and(|(body, idx)| !self.scan_list(body, idx, Probe::Changes(&[], false)))
     }
 
     /// An array-typed local, or a field/index place rooted at a local (`st.data`,
@@ -378,12 +372,12 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         match stmt {
             HirStmt::Let { value, .. } => match value {
                 // `val b = r` copies (or moves a dead `r`): not a write.
-                Some(v) if is_local(v, r) => probe == Probe::Mentions,
+                Some(v) if is_local(v, r) => probe == Probe::Mentions || matches!(probe, Probe::Changes(_, true)),
                 Some(v) => self.expr_hits(v, r, probe),
                 None => false,
             },
             HirStmt::Assign { target, value } => {
-                if let Probe::Changes(watch) = probe {
+                if let Probe::Changes(watch, _) = probe {
                     // A write strictly below the watched place writes its buffer.
                     if place_pats(target)
                         .is_some_and(|(t, w)| t == r && w.len() > watch.len() && pats_prefix(watch, &w))
@@ -396,8 +390,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     _ => self.place_hits(target, r, probe),
                 };
                 let value_hits = if is_local(value, r) {
-                    // A store of `r` is planned on its own.
-                    probe == Probe::Mentions
+                    // A store of `r` is planned on its own; rebinding a holder shares it.
+                    probe == Probe::Mentions || matches!(probe, Probe::Changes(_, true))
                 } else {
                     self.expr_hits(value, r, probe)
                 };
@@ -440,7 +434,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             HirExprKind::MethodCall {
                 receiver, method, args, ..
             } if root_local(receiver) == Some(r) => {
-                let deep = matches!(probe, Probe::Changes(watch)
+                let deep = matches!(probe, Probe::Changes(watch, _)
                     if place_pats(receiver).is_some_and(|(_, w)| pats_prefix(watch, &w)));
                 deep && MUTATING_METHODS.contains(&method.as_str()) || args.iter().any(|a| self.expr_hits(a, r, probe))
             }
@@ -449,7 +443,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 if args.iter().enumerate().any(|(pos, a)| {
                     root_local(a) == Some(r)
                             && !is_scalar(a.ty)
-                            && matches!(probe, Probe::Changes(watch)
+                            && matches!(probe, Probe::Changes(watch, _)
                                 if place_pats(a).is_some_and(|(_, w)| pats_prefix(watch, &w) || pats_prefix(&w, watch)))
                             && (self.mut_param)(callee, pos)
                 })) =>
@@ -520,61 +514,6 @@ impl<'a> MirLowerer<'a> {
             dest
         })
     }
-}
-
-/// `r` is bound inside `list` (a `Let`, or a `for` pattern local).
-fn declares(list: &[HirStmt], r: usize) -> bool {
-    list.iter().any(|s| {
-        matches!(s, HirStmt::Let { local_index, .. } if *local_index == r)
-            || matches!(s, HirStmt::For { pattern_local: Some(p), .. } if *p == r)
-            || child_stmt_lists(s).into_iter().any(|l| declares(l, r))
-    })
-}
-
-/// An assignment target that writes INTO a buffer (`a[i] = v`, `st.xs[i] = v`);
-/// a field-only target (`st.xs = v`) replaces the field and leaves the old
-/// buffer alone.
-/// The root local of a place and its steps (`st.log[0]` -> `st`, [Field, Index]).
-fn place_pats(e: &HirExpr) -> Option<(usize, Vec<Pat>)> {
-    match &e.kind {
-        HirExprKind::Local(x) => Some((*x, Vec::new())),
-        HirExprKind::FieldAccess { receiver, field_index } => place_pats(receiver).map(|(r, mut p)| {
-            p.push(Pat::Field(*field_index));
-            (r, p)
-        }),
-        HirExprKind::Index { receiver, .. } => place_pats(receiver).map(|(r, mut p)| {
-            p.push(Pat::Index);
-            (r, p)
-        }),
-        _ => None,
-    }
-}
-
-/// `watch` is a prefix of `path` (`Any` matches any step).
-fn pats_prefix(watch: &[Pat], path: &[Pat]) -> bool {
-    watch.len() <= path.len()
-        && watch
-            .iter()
-            .zip(path)
-            .all(|(a, b)| *a == Pat::Any || *b == Pat::Any || a == b)
-}
-
-fn is_scalar(ty: TypeId) -> bool {
-    matches!(
-        ty,
-        TypeId::BOOL
-            | TypeId::I8
-            | TypeId::I16
-            | TypeId::I32
-            | TypeId::I64
-            | TypeId::U8
-            | TypeId::U16
-            | TypeId::U32
-            | TypeId::U64
-            | TypeId::F32
-            | TypeId::F64
-            | TypeId::STRING
-    )
 }
 
 fn is_local(e: &HirExpr, r: usize) -> bool {
