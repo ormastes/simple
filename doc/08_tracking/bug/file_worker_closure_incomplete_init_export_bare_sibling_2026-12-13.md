@@ -291,3 +291,35 @@ prints `[init-export-route] init=... item=... target=... target_index=...
 target_path=... preferred=... package=... probe=... probe_exists=...`. The
 next admit run names the target key and the on-disk probe result.
 Status unchanged: fix-implemented-verification-pending.
+
+## Root cause confirmed by the 3dbbef6 trace (2026-12-13)
+
+The #16581 trace in the 3dbbef6 admit run printed:
+
+```
+[init-export-route] init=src/lib/common/diagnostics/__init__.spl item=severity.Severity
+  target=severity.Severity target_index=1215
+  target_path=src/compiler/00.common/diagnostics/severity.spl
+  preferred=lib.common.diagnostics package=lib.common.diagnostics
+  probe=src/lib/common/diagnostics/severity.spl probe_exists=true
+```
+
+The same happened for `span.Span`. The wrong route comes from the `whole_target` branch of
+`module_surfaces_freeze`. That branch passes the WHOLE item `severity.Severity` to
+`module_surface_resolve_export_sibling_key` as its qualifier. The fail-closed check
+then probed `<dir>/severity/Severity.spl`, which never exists, so it let the
+absolute key `severity.Severity` through. In the Stage 2 worker that key matches
+the compiler copy (index 1215). `file_exists` is correct here: `probe_exists=true`.
+
+Fix: the resolver now also checks the qualifier's first segment. When
+`<dir>/<first>.spl` or `<dir>/<first>/__init__.spl` exists on disk, a target
+outside the package directory is rejected. The whole-item route then falls
+through to the qualifier/member split, which resolves to the lib sibling.
+Cross-directory exports with no on-disk first-segment sibling, such as
+`99.loader/runtime/__init__.spl` exporting `compiler.loader.*`, are unchanged.
+The new spec case is
+`package_init_export_sibling_bare_name_spec` "rejects a whole-item registry
+row that leaves the package directory".
+
+Status unchanged: fix-implemented-verification-pending (needs a passing full-CLI
+admit run at or after this fix).
