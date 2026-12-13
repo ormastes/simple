@@ -620,6 +620,7 @@ pub(super) fn process_imports_and_assignments(
     // Classes visible to module-level initializers: this module's own plus
     // every class merged in by its imports. Built lazily, rebuilt after an
     // import. See init_classes_view.
+    let mut selective = crate::interpreter::interpreter_eval::SelectiveFunctions::default();
     let mut init_classes_cache: Option<HashMap<String, Arc<ClassDef>>> = None;
     // A lazy first-use load runs top-level code like the eager (flattened)
     // lane: initializer errors propagate and top-level statements execute.
@@ -645,6 +646,7 @@ pub(super) fn process_imports_and_assignments(
                 crate::units::scope::unit_scope_record_use(use_stmt);
                 process_use_stmt(
                     use_stmt,
+                    &mut selective,
                     module_path,
                     env,
                     global_functions,
@@ -887,6 +889,7 @@ fn init_classes_view<'a>(
 /// Process a use statement (import)
 fn process_use_stmt(
     use_stmt: &simple_parser::ast::UseStmt,
+    selective: &mut crate::interpreter::interpreter_eval::SelectiveFunctions,
     module_path: Option<&Path>,
     env: &mut Env,
     global_functions: &mut HashMap<String, Arc<simple_parser::ast::FunctionDef>>,
@@ -1015,6 +1018,9 @@ fn process_use_stmt(
                                 _ => continue,
                             };
                             if let Some(export_value) = view.get(source_name) {
+                                if let Some(owner) = &source_owner {
+                                    selective.bind(local_name, owner, &export_value)?;
+                                }
                                 record_import_binding(module_path, local_name, source_owner.as_ref(), source_name);
                                 // Only ALIASED items get explicit env/export
                                 // entries (the historical behavior): an
@@ -1051,7 +1057,7 @@ fn process_use_stmt(
                 }
             }
         }
-        Err(e) if super::super::module_loader::is_unprovided_use_error(&e) => return Err(e),
+        Err(e) if super::super::module_loader::is_unprovided_use_error(&e) || e.to_string().contains("ambiguous import of `") => return Err(e),
         Err(e) if super::super::module_loader::is_circular_import_error(&e) => return Err(e),
         // Under a lazy first-use load, a dependency whose OWN evaluation failed
         // (now, or refused as already failed) fails this module too, as it
@@ -1103,7 +1109,7 @@ fn process_export_stmt(
     } else {
         // Re-export: export X, Y from module
         let loaded = match load_export_source(export_stmt, module_path, global_functions, global_classes, global_enums) {
-            Err(e) if super::super::module_loader::is_unprovided_use_error(&e) => return Err(e),
+            Err(e) if super::super::module_loader::is_unprovided_use_error(&e) || e.to_string().contains("ambiguous import of `") => return Err(e),
             other => other,
         };
         if let Ok((source_dict, source_owner)) = loaded {
