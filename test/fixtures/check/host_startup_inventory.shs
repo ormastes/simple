@@ -1,0 +1,71 @@
+#!/bin/sh
+# Structural fixtures only. No native compiler or guest image is needed.
+set -eu
+cd "$(dirname "$0")/../../.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/host-startup.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+dir=src/compiler/70.backend/backend
+guard=scripts/check/check-dedicated-host-startup-wiring.shs
+mkdir -p "$work/$dir" "$work/scripts/check" "$work/src/os/libc" "$work/bin"
+cp "$guard" "$work/$guard"
+cd "$work"
+real_find=$(command -v find)
+export real_find
+cat >bin/find <<'SH'
+#!/bin/sh
+"$real_find" "$@" || exit 2
+[ "${PARTIAL:-0}" = 0 ] || exit 9
+SH
+chmod +x bin/find
+export PATH="$work/bin:$PATH"
+owner="$dir/moved owner.spl"
+decl='extern int __simple_startup_before_main(int argc, char** argv) __attribute__((weak));'
+call='if (__simple_startup_before_main && __simple_startup_before_main(argc, argv) != 0) return 125;'
+printf 'c_parts.push("%s")\nc_parts.push("%s")\n' "$decl" "$call" > "$owner"
+echo '# unrelated source' > "$dir/other.spl"
+x64=src/os/libc/simpleos_crt0.S
+arm=src/os/libc/simpleos_crt0_aarch64.S
+cat > "$x64" <<'ASM'
+lea rax, [rip + rt_set_args]
+call rax
+lea rax, [rip + __simple_startup_before_main]
+call rax
+call __libc_init_array
+.weak __simple_startup_before_main
+ASM
+cat > "$arm" <<'ASM'
+ldr x9, =rt_set_args
+blr x9
+ldr x9, =__simple_startup_before_main
+blr x9
+bl __libc_init_array
+.weak __simple_startup_before_main
+ASM
+count=0
+check() {
+    rc=0
+    sh "$guard" >out 2>diag || rc=$?
+    if [ "$rc" != "$1" ] || ! grep -Fq "$2" diag; then
+        cat out diag >&2
+        echo "expected $1 ($2), got $rc" >&2
+        exit 1
+    fi
+    count=$((count+1))
+}
+PARTIAL=1 check 2 "nothing was checked"
+check 0 "2 backend file(s)"
+[ "$(cat out)" = dedicated_host_startup_wiring=structural-pass ]
+grep -Fxq "dedicated_host_startup_wiring_entry_call=$owner" diag
+printf 'c_parts.push("%s")\n# %s\n' "$decl" "$call" > "$owner"
+check 1 generated_native_entry_call_missing
+printf 'c_parts.push("%s")\n' "$call" >> "$owner"
+printf 'bl __libc_init_array\n' > reordered
+cat "$arm" >> reordered
+mv reordered "$arm"
+check 1 crt_hook_follows_constructors
+rm "$arm"
+check 2 "nothing was checked"
+rm "$dir/"*.spl
+check 2 "empty backend"
+echo "PASS — $count dedicated-host startup inventory cases checked"

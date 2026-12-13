@@ -29,31 +29,60 @@ entry_dir=src/compiler/70.backend/backend
 x64=src/os/libc/simpleos_crt0.S
 arm64=src/os/libc/simpleos_crt0_aarch64.S
 
-[ -d "$entry_dir" ] || fail "entry_backend_dir_missing:$entry_dir"
+oops() { echo "ERROR — nothing was checked ($*)" >&2; exit 2; }
 
-entry_decl_file=$(grep -rlF \
-    'extern int __simple_startup_before_main(int argc, char** argv) __attribute__((weak));' \
-    "$entry_dir" --include='*.spl' 2>/dev/null | head -n 1)
+work=$(mktemp -d "${TMPDIR:-/tmp}/host-startup-check.XXXXXXXX") || oops "mktemp failed"
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+find "$entry_dir" -type f -name '*.spl' -print > "$work/files" || oops "backend enumeration failed"
+[ -s "$work/files" ] || oops "empty backend inventory"
+
+# Read every candidate, including files after the first match. An unreadable
+# file or a failed enumeration cannot be treated as evidence of coverage.
+awk -v decl='extern int __simple_startup_before_main(int argc, char** argv) __attribute__((weak));' \
+    -v call='if (__simple_startup_before_main && __simple_startup_before_main(argc, argv) != 0) return 125;' '
+    {
+        path = $0
+        while ((rc = (getline line < path)) > 0) {
+            if (line ~ /^[[:space:]]*#/) continue
+            if (!d && index(line, decl)) d = path
+            if (!c && index(line, call)) c = path
+        }
+        close(path)
+        if (rc < 0) exit 2
+    }
+    END { print NR; print d; print c }
+' "$work/files" > "$work/result" || oops "backend source read failed"
+{
+    read -r count && IFS= read -r entry_decl_file && IFS= read -r entry_call_file
+} < "$work/result" || oops "incomplete backend scan"
+[ "$count" -gt 0 ] || oops "empty backend scan"
 [ -n "$entry_decl_file" ] || fail "generated_native_entry_hook_missing"
-
-entry_call_file=$(grep -rlF \
-    'if (__simple_startup_before_main && __simple_startup_before_main(argc, argv) != 0) return 125;' \
-    "$entry_dir" --include='*.spl' 2>/dev/null | head -n 1)
 [ -n "$entry_call_file" ] || fail "generated_native_entry_call_missing"
 
-echo "dedicated_host_startup_wiring_entry_decl=$entry_decl_file"
-echo "dedicated_host_startup_wiring_entry_call=$entry_call_file"
+echo "dedicated_host_startup_wiring_entry_decl=$entry_decl_file" >&2
+echo "dedicated_host_startup_wiring_entry_call=$entry_call_file" >&2
 
 for crt in "$x64" "$arm64"; do
-    grep -Fq '.weak __simple_startup_before_main' "$crt" ||
-        fail "weak_crt_hook_missing:$crt"
-    hook_line=$(grep -n '__simple_startup_before_main' "$crt" | head -n 1 | cut -d: -f1)
-    init_line=$(grep -n '__libc_init_array' "$crt" | head -n 1 | cut -d: -f1)
-    args_line=$(grep -n 'rt_set_args' "$crt" | head -n 1 | cut -d: -f1)
-    [ -n "$hook_line" ] && [ -n "$init_line" ] && [ -n "$args_line" ] ||
+    [ -s "$crt" ] || oops "missing or empty CRT: $crt"
+    # Weak declarations and comments do not establish instruction order.
+    awk '
+        $1 == ".weak" && $2 == "__simple_startup_before_main" { weak = 1 }
+        $1 == "lea" || $1 == "ldr" {
+            if (!args && /rt_set_args/) args = NR
+            if (!hook && /__simple_startup_before_main/) hook = NR
+        }
+        ($1 == "call" || $1 == "bl") && $2 == "__libc_init_array" && !init { init = NR }
+        END { print weak+0, args+0, hook+0, init+0 }
+    ' "$crt" > "$work/crt" || oops "CRT source read failed: $crt"
+    read -r weak args_line hook_line init_line < "$work/crt" || oops "incomplete CRT scan: $crt"
+    [ "$weak" = 1 ] || fail "weak_crt_hook_missing:$crt"
+    [ "$hook_line" -gt 0 ] && [ "$init_line" -gt 0 ] && [ "$args_line" -gt 0 ] ||
         fail "crt_hook_order_markers_missing:$crt"
     [ "$args_line" -lt "$hook_line" ] || fail "crt_hook_precedes_argv:$crt"
     [ "$hook_line" -lt "$init_line" ] || fail "crt_hook_follows_constructors:$crt"
 done
 
+# The Stage 4 ABI gate compares the entire stdout value to this single marker.
+echo "PASS — $count backend file(s) and 2 CRT variants checked" >&2
 echo 'dedicated_host_startup_wiring=structural-pass'
