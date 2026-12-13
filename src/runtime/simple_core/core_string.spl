@@ -761,14 +761,14 @@ pub fn rt_string_len(value: i64) -> i64:
     if ptr > 0:
         return string_len_ptr(ptr)
     if value > 65535:
-        return _sffi_core_string_strlen(value)
+        return rt_strlen(value)
     return -1
 
 # The raw-pointer fallback MUST mirror rt_string_len's above, with the same
 # `> 65535` guard. The compiler lowers a `text` extern argument to the PAIR
 # (rt_string_data(v), rt_string_len(v)); a `text` LITERAL is a bare pointer into
 # read-only data, not a heap string header, so string_ptr cannot decode it.
-# rt_string_len already fell back to strlen for that case and this did not,
+# rt_string_len already supported C string literals and this did not,
 # returning 0 -- and the pair (0, 13) is rejected by every rt_* path entry
 # point, so a text-ABI extern called with a literal failed. Same defect and same
 # fix as rt_string_data in src/runtime/runtime_native.c; the two lanes are
@@ -1857,7 +1857,7 @@ pub fn rt_slice(value: i64, start: i64, end: i64, step: i64) -> i64:
 # Twin of rt_slice_text_bytes in src/runtime/runtime_native.c and the Rust runtime;
 # required by CORE_REQUIRED_RUNTIME_SYMBOLS (src/compiler_rust/common/src/runtime_symbols.rs).
 pub fn rt_slice_text_bytes(value: i64, start: i64, end: i64, step: i64) -> i64:
-    val ptr = string_ptr(value)
+    val ptr = string_ptr_or_data(value)
     if ptr < 1 or step < 1:
         return rt_slice(value, start, end, step)
     val data = string_data_ptr_value(ptr)
@@ -1868,6 +1868,12 @@ pub fn rt_slice_text_bytes(value: i64, start: i64, end: i64, step: i64) -> i64:
         return rt_string_new(data, 0)
     _sffi_core_string_rt_text_slice_audit_note_range(data, len, begin, finish)
     return rt_string_new(data + begin, finish - begin)
+
+# The pure byte-slice path allocates its own text even for a whole range.
+# Fresh-text lowering uses this existing runtime ABI to own that result.
+@allow(primitive_api)
+pub fn rt_string_slice_fresh(value: i64, start: i64, end: i64, step: i64) -> i64:
+    return rt_slice_text_bytes(value, start, end, step)
 
 pub fn rt_string_starts_with(value: i64, prefix: i64) -> i64:
     if value < 65536 or prefix < 65536:
