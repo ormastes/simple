@@ -1094,6 +1094,10 @@ int spl_file_exists(const char* path) {
 static int rt_text_arg_to_path(const uint8_t* ptr, uint64_t len, char* buf, size_t buf_size) {
     if (!ptr && len != 0) return 0;
     if (len >= (uint64_t)buf_size) return 0;
+#if defined(_WIN32)
+    int mapped = rt_win_map_tmp((const char*)ptr, (size_t)len, buf, buf_size);
+    if (mapped != 0) return mapped > 0;
+#endif
     if (len != 0) memcpy(buf, ptr, (size_t)len);
     buf[(size_t)len] = '\0';
     return 1;
