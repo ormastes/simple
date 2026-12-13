@@ -439,3 +439,19 @@ or metadata field cannot select the file. Lazy handlers are separate.
 Five baseline rows were removed. Compiler-library interpreter runs covered
 the repaired paths. TODO 1267 retains remaining scanner review and native
 and stdio qualification.
+
+## 2026-12-14 — Both lazy MCP multi-edit handlers
+
+Both lazy handlers now use the bounded decoder in
+`src/app/mcp/nogc_async_mut/multi_edit_core.spl`. The decoder imports
+the JSON parser without importing diagnostics or the dispatcher. The lazy
+handlers retain request order, including edits that depend on an earlier
+replacement. The diagnostic handler retains its reverse order.
+
+Each lazy handler failed two temporary-file examples before the fix. One
+handler applied the first edit of a malformed batch. Both now reject the
+batch before reading or writing the target. All four examples passed, along
+with the 100/101-pair boundary, three lazy import checks and four existing
+UTF-8 diagnostic and query cases. These compiler-library interpreter runs
+used an unavailable SIMPLE_BINARY to isolate editing from post-edit checks.
+Native diagnostics and stdio verification remain under TODO 1267.

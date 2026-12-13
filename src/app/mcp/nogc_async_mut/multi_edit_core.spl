@@ -1,0 +1,83 @@
+"""Bounded MCP multi-edit decoding shared by diagnostic and lazy handlers."""
+
+use common.json.parser.{json_parse_strict_bounded_with_error, json_parse_limits_default}
+
+class EditPair:
+    old_str: text
+    new_str: text
+
+# The MCP schema carries edits as a string containing a JSON array.
+# Decode exactly one layer here, including escaped quotes and backslashes.
+fn multi_edit_arguments(body: text) -> (text, text):
+    val parsed = json_parse_strict_bounded_with_error(body, json_parse_limits_default())
+    if parsed.1 != "":
+        return ("", "")
+    if parsed.0.0 != "object":
+        return ("", "")
+    # Accept the wire envelope and the two adapter forms. Never select
+    # similarly named keys from metadata or another nested object.
+    var fields: {text: any} = parsed.0.1
+    if fields.contains_key("params"):
+        val params = fields["params"]
+        if params.0 != "object":
+            return ("", "")
+        fields = params.1
+        if not fields.contains_key("arguments"):
+            return ("", "")
+    if fields.contains_key("arguments"):
+        val args = fields["arguments"]
+        if args.0 != "object":
+            return ("", "")
+        fields = args.1
+    if not fields.contains_key("path"):
+        return ("", "")
+    val path = fields["path"]
+    if path.0 != "string":
+        return ("", "")
+    if not fields.contains_key("edits"):
+        return (path.1, "")
+    val edits = fields["edits"]
+    if edits.0 != "string":
+        return (path.1, "")
+    (path.1, edits.1)
+
+fn parse_edit_pairs(edits_json: text) -> [EditPair]:
+    val parsed = json_parse_strict_bounded_with_error(edits_json, json_parse_limits_default())
+    if parsed.1 != "":
+        return []
+    if parsed.0.0 != "array":
+        return []
+    val items: [any] = parsed.0.1
+    if items.len() > 100:
+        return []
+    var pairs: [EditPair] = []
+    for item in items:
+        if item.0 != "object":
+            return []
+        val fields: {text: any} = item.1
+        if not fields.contains_key("old_string") or not fields.contains_key("new_string"):
+            return []
+        val old_value = fields["old_string"]
+        val new_value = fields["new_string"]
+        if old_value.0 != "string" or new_value.0 != "string":
+            return []
+        pairs.push(EditPair(old_str: old_value.1, new_str: new_value.1))
+    pairs
+
+export EditPair, parse_edit_pairs, multi_edit_arguments
+
+# Lazy handlers apply pairs in request order. A later pair may match
+# the result of an earlier one. All offsets here are UTF-8 byte offsets.
+fn apply_lazy_edit_pairs(source: text, pairs: [EditPair]) -> (text, i64):
+    var content = source
+    var count: i64 = 0
+    for pair in pairs:
+        val pos = content.index_of(pair.old_str)
+        if pos >= 0:
+            val before = content.substring(0, pos)
+            val after = content.substring(pos + pair.old_str.byte_len())
+            content = before + pair.new_str + after
+            count = count + 1
+    (content, count)
+
+export apply_lazy_edit_pairs
