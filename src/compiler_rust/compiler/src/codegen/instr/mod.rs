@@ -783,6 +783,11 @@ pub fn compile_instruction<M: Module>(
                 }
             }
             compile_call(ctx, builder, dest, target, args)?;
+            if let [arg] = args.as_slice() {
+                if let Some(token) = ctx.pinned_float.take_result(*arg) {
+                    helpers::call_runtime_1(ctx, builder, "rt_float_release_fresh", token);
+                }
+            }
             pointers::writeback_extern_out_slots(ctx, builder, args);
             if let (Some(is_nil), Some(dest_reg)) = (nil_flag, dest.as_ref()) {
                 if let Some(&numeric) = ctx.vreg_values.get(dest_reg) {

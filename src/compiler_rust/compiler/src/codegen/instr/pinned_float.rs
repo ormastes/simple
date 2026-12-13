@@ -37,6 +37,8 @@ pub(crate) fn is_unary_add(func: &MirFunction) -> bool {
 pub(crate) struct FreshArguments {
     boxes: HashSet<VReg>,
     tokens: HashMap<VReg, Value>,
+    decoded_results: HashSet<VReg>,
+    result_tokens: HashMap<VReg, Value>,
 }
 
 impl FreshArguments {
@@ -45,6 +47,7 @@ impl FreshArguments {
             return Self::default();
         }
         let mut boxes = HashSet::new();
+        let mut decoded_results = HashSet::new();
         for block in &func.blocks {
             for pair in block.instructions.windows(2) {
                 if let [MirInst::BoxFloat { dest, .. }, MirInst::IndirectCall {
@@ -56,6 +59,16 @@ impl FreshArguments {
                 {
                     if args.as_slice() == [*dest] && param_types.as_slice() == [TypeId::ANY] {
                         boxes.insert(*dest);
+                    }
+                }
+                if let [MirInst::IndirectCall { dest: Some(result), .. }, MirInst::Call {
+                    target: CallTarget::Pure(name),
+                    args,
+                    ..
+                }] = pair
+                {
+                    if name == "rt_value_as_float" && args.as_slice() == [*result] {
+                        decoded_results.insert(*result);
                     }
                 }
             }
@@ -75,10 +88,25 @@ impl FreshArguments {
             }
         }
         boxes.retain(|r| defs.get(r) == Some(&1) && uses.get(r) == Some(&1));
+        decoded_results.retain(|r| defs.get(r) == Some(&1) && uses.get(r) == Some(&1));
         Self {
+            decoded_results,
+            result_tokens: HashMap::new(),
             boxes,
             tokens: HashMap::new(),
         }
+    }
+
+    pub(super) fn decoded_result(&self, reg: VReg) -> bool {
+        self.decoded_results.contains(&reg)
+    }
+
+    pub(super) fn record_result(&mut self, reg: VReg, token: Value) {
+        self.result_tokens.insert(reg, token);
+    }
+
+    pub(super) fn take_result(&mut self, reg: VReg) -> Option<Value> {
+        self.result_tokens.remove(&reg)
     }
 
     pub(super) fn is_fresh(&self, reg: VReg) -> bool {

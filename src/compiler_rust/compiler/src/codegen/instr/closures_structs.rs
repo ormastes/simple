@@ -796,11 +796,24 @@ pub(crate) fn compile_indirect_call<M: Module>(
             } else {
                 zero
             };
+            // This SSA value can cross the call merge only when this boxed
+            // entry block is its sole predecessor.
+            let decoded = dest.filter(|d| direct_blocks.is_empty() && ctx.pinned_float.decoded_result(*d));
+            let mut fresh_result = zero;
             for &entry in ctx.func_ids.pinned_float_readers() {
                 let entry_ref = ctx.module.declare_func_in_func(entry, builder.func);
                 let expected = builder.ins().func_addr(types::I64, entry_ref);
                 let hit = builder.ins().icmp(IntCC::Equal, fn_ptr, expected);
                 admitted = builder.ins().select(hit, token, admitted);
+                if decoded.is_some() {
+                    fresh_result = builder.ins().select(hit, tagged_result, fresh_result);
+                }
+            }
+            if let Some(result) = decoded {
+                // The sealed entry returned the canonical add's fresh float
+                // or an inline fallback. A different callback contributes zero.
+                let token = call_runtime_1(ctx, builder, "rt_float_unscoped_token", fresh_result);
+                ctx.pinned_float.record_result(result, token);
             }
             call_runtime_2(ctx, builder, "rt_float_release_fresh_unless_returned", admitted, tagged_result);
         }
