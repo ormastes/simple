@@ -367,3 +367,28 @@ command-dispatch examples passed in the compiler-library interpreter.
 Replacing the production daemon fallback with the test runner path in a
 temporary copy failed the new route assertion. TODO 1264 covers the remaining
 literal-only blocks and legacy V0 triage.
+
+## 2026-12-14 dispatch and assertion triage
+
+The dispatch suite now has 35 examples covering the registry, help routing,
+optional tools and actual test-client arguments. It retains the source-file
+and multi-target checks. The previous 144 examples included simulations of
+contradictory Rust fallback decisions. A temporary copy with a Rust override,
+missing shared-provider verb and incorrect worker-count handling failed all
+three targeted checks. The separate three-example path integrity suite passed.
+The same compiler-library table probe took 6.68 seconds before and 1.33
+seconds after building one path lookup per projection. These timings include
+interpreter startup and do not measure native CLI latency.
+
+A report-only scan under `test/` covered 25,113 files and identified 525 V0
+candidates. Both `check(false)` and `check_msg(false, ...)` from `std.spec`
+failed in the compiler-library interpreter. The scan now recognizes imported
+helpers while excluding unrelated methods and locally shadowed functions.
+Reclassifying the original 525 files left 65 V0 candidates. These include
+10 unit, 3 integration, 39 system, 4 feature and 1 performance spec plus 8
+fixtures. Only two of the original 525 paths also appeared in the runner's
+zero-expectation baseline.
+
+Within that same sample 451 files have at least one V2 constant assertion.
+A recognized helper call alone cannot establish useful coverage. TODO 1264
+tracks the remaining V0 review and TODO 1265 tracks constant assertions.

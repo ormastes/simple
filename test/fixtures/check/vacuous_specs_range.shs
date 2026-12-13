@@ -27,6 +27,49 @@ commit_specs() {
     git add -A test
     git commit -qm fixture
 }
+# Imports must be scoped to the individual spec. Keep constant calls
+# visible as V2 and reject lookalike methods and local no-op functions.
+mkdir checks
+cat > checks/direct_spec.spl <<'END'
+use std.spec
+describe "framework":
+    it "calls check":
+        check(actual() == 1)
+    it "uses a constant":
+        check(true)
+END
+cat > checks/named_spec.spl <<'END'
+use std.spec.{describe, it, check_msg}
+describe "framework":
+    it "uses an explicit import":
+        check_msg(actual() == 1, "result")
+END
+check_status 0 PASS --root checks --tsv
+grep -q '^V2_CONST_ASSERT.*direct_spec.spl' result
+cat > checks/shadow_spec.spl <<'END'
+use std.spec.*
+fn check(value: bool):
+    pass
+describe "shadow":
+    it "does nothing":
+        check(actual())
+END
+cat > checks/method_spec.spl <<'END'
+use std.spec
+describe "unrelated":
+    it "calls a method":
+        object.check(actual())
+END
+cat > checks/missing_spec.spl <<'END'
+use std.spec.step
+describe "unrelated":
+    it "does not import check":
+        check(actual())
+END
+check_status 1 FAIL --root checks --tsv
+for name in shadow method missing; do
+    grep -q "^V0_NO_ASSERT_FILE.*${name}_spec.spl" result
+done
 check_status 2 ERROR --root test
 printf 'describe "subject":\n    it "does nothing":\n        pass\n' > "test/no checks_spec.spl"
 check_status 1 FAIL --root test --tsv
