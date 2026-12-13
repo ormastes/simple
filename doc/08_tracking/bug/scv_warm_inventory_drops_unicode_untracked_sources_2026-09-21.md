@@ -34,3 +34,10 @@ the Unicode source and manifest, then runs production warm refresh and checks
 the published inventory identities and content digests. Its execution is
 pending a verified self-hosted runtime; the available `bin/simple` points to
 the Rust seed and was not used as a fallback.
+
+## 2026-12-13 Windows seed integration run
+
+`test/02_integration/app/compiler_inventory_unicode_untracked_spec.spl` passed
+1/1 on the Rust seed (interpreter) on Windows. This closes the "Simple
+integration execution pending" item for the interpreter only; a self-hosted
+native run is still pending.
