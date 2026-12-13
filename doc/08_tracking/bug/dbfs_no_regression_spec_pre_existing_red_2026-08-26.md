@@ -33,3 +33,17 @@ resolve/open hosted file paths such as `/data/README.TXT` (or the spec's
 fixture expectations must be reconciled with the driver's current hosted
 behavior by the feature owner).
 
+
+## Hosted mount verification on 2026-12-13
+
+The mount table has required canonical paths since `c6cd52b55745`.
+`MountTable.stat` routes through `resolve` before consulting a driver. Both
+hosted suites now require a directory at the canonical mount point and
+`FsError.InvalidArg` for the trailing slash. They check a fresh directory is
+empty and that opening README.TXT returns NotFound before creating it.
+The tests close the creation handle, reopen read-only and check empty content.
+
+The Linux compiler library interpreter passed all six DBFS examples and all
+five NVFS examples in `test/02_integration/storage/dbfs`. This resolves the
+three reported DBFS scenarios and the NVFS cases in the aggregate report.
+Other aggregate cases remain open.

@@ -296,3 +296,17 @@ Re-verified on ARM64 Linux (`SIMPLE_LIB=src SIMPLE_BIN=/home/yoon/dev/simple/bin
 - **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`), `libspl_metal.dylib` (`07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), `tmp/w3_metal_native_verify` (`4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`).
 - **Spec pair:** `reproducer=test/03_system/gpu/metal_backend_mac_host_spec.spl` `prevention=test/02_integration/rendering/metal_engine2d_readback_spec.spl`.
 - **Verification:** `tmp/w3_metal_native_verify` `[2a],[2b],[3b]` independently verified `ProcessingIR` -> `MetalMsl` parity, `.metallib` GPU compute execution (`v0=10 v15=55`), and `MetalBackend` `use_gpu_only()` `device_readback` (`0` mismatches, `FAILURES=0`) on Apple M4. However, `metal_backend_mac_host_spec.spl` invokes `scripts/check/check-metal-generated-2d-readback.shs`, which requires `build/macos_gpu_2d_live_native/metal/trusted-build.env` from `build-macos-gpu-2d-live-native.shs` (absent in this worktree), so that Stage-3 manifest check remains open.
+
+## Hosted mount verification on 2026-12-13
+
+The mount table has required canonical paths since `c6cd52b55745`.
+`MountTable.stat` routes through `resolve` before consulting a driver. Both
+hosted suites now require a directory at the canonical mount point and
+`FsError.InvalidArg` for the trailing slash. They check a fresh directory is
+empty and that opening README.TXT returns NotFound before creating it.
+The tests close the creation handle, reopen read-only and check empty content.
+
+The Linux compiler library interpreter passed all six DBFS examples and all
+five NVFS examples in `test/02_integration/storage/dbfs`. This resolves the
+three reported DBFS scenarios and the NVFS cases in the aggregate report.
+Other aggregate cases remain open.
