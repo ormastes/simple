@@ -698,6 +698,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
     let mut units: Units = HashMap::new();
     let mut unit_families: UnitFamilies = HashMap::new();
     let mut traits: Traits = HashMap::new();
+    let mut imported_traits = HashMap::<String, String>::new();
     let mut trait_impls: TraitImpls = HashMap::new();
     let mut trait_impl_registry: HashMap<String, TraitImplRegistry> = HashMap::new();
 
@@ -914,9 +915,12 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
     // method whose `impl` block (or class) is declared further down, and the
     // first pass above registers constructors but not impl-block methods.
     // Everything up to the first top-level expression keeps source order.
+    // A leading module docstring is inert. Treating it as the first call
+    // would hoist impls ahead of the imports that provide trait defaults.
     let first_expr = items
         .iter()
-        .position(|n| matches!(n, Node::Expression(_)))
+        .enumerate()
+        .position(|(i, n)| matches!(n, Node::Expression(_)) && !(i == 0 && matches!(n, Node::Expression(Expr::String(_)))))
         .unwrap_or(items.len());
     let is_type_decl = |n: &&Node| {
         matches!(
@@ -1259,8 +1263,16 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
 
                     // If this is a trait implementation, verify and register it
                     if let Some(ref trait_name) = impl_block.trait_name {
-                        // Verify trait exists
-                        if let Some(trait_candidates) = traits.get(trait_name) {
+                        // Resolve the visible alias through its declaring module.
+                        // A second module may export a different trait of the same name.
+                        let imported = imported_traits.get(trait_name).and_then(|key| {
+                            super::TRAITS.with(|cell| cell.borrow().get(key).cloned())
+                        });
+                        if let Some(trait_candidates) = traits
+                            .get(trait_name)
+                            .map(Vec::as_slice)
+                            .or_else(|| imported.as_ref().map(std::slice::from_ref))
+                        {
                             // Check all abstract trait methods are implemented
                             let impl_method_names: std::collections::HashSet<_> =
                                 impl_block.methods.iter().map(|m| m.name.clone()).collect();
@@ -1857,6 +1869,14 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 ) {
                     Ok(value) => {
                         let mut selected_binding_claims_module_name = false;
+                        let source_owner = crate::interpreter::module_cache::module_exports_owner(&value);
+                        let mut bind_trait = |local: &str, export: &Value| {
+                            if let (Some(owner), Value::TraitType { trait_name }) = (&source_owner, export) {
+                                imported_traits.insert(local.to_owned(), format!("{owner}::{trait_name}"));
+                            } else {
+                                imported_traits.remove(local);
+                            }
+                        };
                         // Unpack module exports into current namespace
                         // For Group imports, only import specified items
                         // For Glob imports, import everything
@@ -1871,8 +1891,8 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                     // through (`use m.{Name}` of an enum several modules declare,
                                     // or of a class an already-loaded module's enum shares the
                                     // name with).
-                                    let source_owner = crate::interpreter::module_cache::module_exports_owner(&value);
                                     let mut bind_entry = |local: &str, source_name: &str, imported: &Value| -> Result<(), CompileError> {
+                                        bind_trait(local, imported);
                                         let binds = match imported {
                                             Value::EnumType { .. } => true,
                                             Value::Constructor { .. } => crate::interpreter::enum_name_declared(source_name),
@@ -1963,6 +1983,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                         if let Value::Function { def, .. } = export_value {
                                             functions.insert(name.clone(), Arc::clone(def));
                                         }
+                                        bind_trait(name, export_value);
                                         env.insert(name.clone(), export_value.clone());
                                         MODULE_GLOBALS.with(|cell| {
                                             cell.borrow_mut().insert(name.clone(), export_value.clone());
