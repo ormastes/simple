@@ -1,6 +1,7 @@
 # codex-impl
 # Typed environment-access plans. Arbitrary shell commands are intentionally absent.
 
+use std.common.types.{ByteSize}
 pub enum EnvAccessKind:
     ReadEnv
     HostIdentity
@@ -15,6 +16,28 @@ pub struct EnvAccessInstruction:
     timeout_ms: i64
     max_stdout_bytes: i64
     max_stderr_bytes: i64
+
+pub struct EnvBoundedOutput:
+    stdout: text
+    stderr: text
+    discarded_bytes: ByteSize
+
+fn env_output_prefix(value: text, limit: i64) -> text:
+    if limit <= 0: return ""
+    if value.byte_len() <= limit: return value
+    # Back up from an excluded continuation byte to the scalar start.
+    var end_offset = limit
+    while end_offset > 0:
+        val next_byte = value.byte_at(end_offset)
+        if next_byte < 128 or next_byte >= 192: break
+        end_offset -= 1
+    return value.substring(0, end_offset)
+
+pub fn env_bound_output(stdout: text, stderr: text, instruction: EnvAccessInstruction) -> EnvBoundedOutput:
+    val out = env_output_prefix(stdout, instruction.max_stdout_bytes)
+    val err = env_output_prefix(stderr, instruction.max_stderr_bytes)
+    return EnvBoundedOutput(stdout: out, stderr: err,
+        discarded_bytes: ByteSize(value: stdout.byte_len() - out.byte_len() + stderr.byte_len() - err.byte_len()))
 
 pub enum EnvAccessStatus:
     Executed
@@ -191,7 +214,7 @@ pub fn env_access_instruction_error(instruction: EnvAccessInstruction) -> text:
     for argument in instruction.arguments:
         if env_has_control(argument) or env_text_too_long(argument, 1024):
             return "ENV-E-ARGUMENT"
-        argument_bytes = argument_bytes + argument.len()
+        argument_bytes = argument_bytes + argument.byte_len()
         if argument_bytes > 4096:
             return "ENV-E-ARGUMENT"
     return ""
