@@ -731,3 +731,19 @@ Running the workflow commands with only the five required files passed both
 architectures. Removing the RV64 spec produced exit 1 and `rv64_nvme_spec`.
 The wiring audit passed 45 fixtures and recognized this invocation. Its full
 scan still reported `check-orphan-extractions.shs` as unwired.
+
+## 2026-12-13 orphan extraction wiring
+
+The Linux self-hosted runtime smoke job checks out the tracked tree and
+provisions `bin/simple` before running the orphan extraction gate. Changes
+to its implementation, wrapper, allowlist and specs now match the push and
+pull request path filters. Existing branch, label, schedule and manual
+trigger policies still apply.
+
+A bounded wiring fixture reached the guard and lost that edge when the step
+was removed. A temporary Git repository ran the workflow shell with the real
+wrapper and entry through an interpreter library adapter. It passed with a
+tracked importer, failed with only an untracked importer, failed on a stale
+entry, and returned an error with no candidates. The workflow regression
+test also checks propagation of all three statuses with a CLI double.
+A full CI bootstrap and tree audit were not run for this change.
