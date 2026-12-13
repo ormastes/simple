@@ -166,22 +166,15 @@ match result:
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 12 lines folded for reproduction.
+Runnable source: 5 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val config = DebugConfig(
-    host: t32_hw_host(),
-    port: 19999,
-    program: "",
-    args: [],
-    debugger: "t32",
-    remote: true
-)
+val config = DebugConfig.for_trace32(t32_hw_host(), 19999)
 val result = Trace32Client.connect(config)
 match result:
-    Ok(_): expect("should not connect").to_equal("error")
-    Err(_): expect("bad port rejected").to_contain("rejected")
+    Ok(_): fail("unexpected Trace32 connection on port 19999")
+    Err(e): expect(e).to_contain("Trace32 connection failed:")
 ```
 
 </details>

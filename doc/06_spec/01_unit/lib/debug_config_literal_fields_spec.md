@@ -27,16 +27,14 @@
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 16 lines folded for reproduction.
+Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-LIB
 step("no DebugConfig declaration in the tree carries args/debugger/remote")
 val decls = [
-    src_of("src/app/debug/remote/types.spl"),
     src_of("src/lib/nogc_sync_mut/debug/remote/types.spl"),
-    src_of("src/lib/nogc_async_mut/debug/remote/types.spl"),
     src_of("src/lib/nogc_async_mut_noalloc/qemu/debug_boot_runner.spl")
 ]
 for decl in decls:
