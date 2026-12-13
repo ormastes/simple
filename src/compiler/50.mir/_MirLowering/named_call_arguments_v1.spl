@@ -1,182 +1,15 @@
-use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_definitions.*
 use compiler.hir.hir_types.*
 use compiler.mir.mir_data.*
-use compiler.mir.mir_instructions.{mir_operand_copy}
 use compiler.mir.mir_lowering_types.{MirLowering}
-use compiler.mir.mir_lowering_stmts.*
-use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_record}
 use compiler.mir.call_argument_slots_v1.{mir_call_argument_slots_v1}
 use compiler.mir._MirLowering.declaration_default_bindings_v1.*
 use compiler.mir._MirLowering.declaration_providers_v1.*
-use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
 use compiler.mir._MirLowering.provider_metadata.*
 use compiler.mir._MirLowering.resident_default_global_owner.*
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
 
-struct MirNamedDefaultScopeV1:
-    saved_local_symbol_ids: [i64]
-    saved_local_symbol_values: [LocalId]
-    saved_local_symbol_index_slots: [i64]
-    saved_verification_default_frames: [Dict<i64, LocalId>]
-    saved_verification_default_symbols: [i64]
-    saved_verification_default_indices: [i64]
-    saved_verification_default_depth: i64
-    next_local_before: i64
-    saved_hir_type_ids: [i64]
-    saved_hir_type_values: [HirType]
-    saved_hir_type_isolation_states: [i64]
-    saved_hir_type_resource_states: [i64]
-    saved_runtime_value_local_ids: [i64]
-    saved_presence_word_locals: Dict<i64, i64>
-
 impl MirLowering:
-    me _begin_named_default_scope_v1() -> MirNamedDefaultScopeV1:
-        var hir_ids: [i64] = []
-        for id in self.local_hir_type_ids:
-            hir_ids.push(id)
-        var hir_values: [HirType] = []
-        for v in self.local_hir_type_values:
-            hir_values.push(v)
-        var hir_iso: [i64] = []
-        for s in self.local_hir_type_isolation_states:
-            hir_iso.push(s)
-        var hir_res: [i64] = []
-        for r in self.local_hir_type_resource_states:
-            hir_res.push(r)
-        var rt_ids: [i64] = []
-        for rid in self.runtime_value_local_ids:
-            rt_ids.push(rid)
-        var saved_vframes: [Dict<i64, LocalId>] = []
-        for vf in self.verification_default_frames:
-            var vf_copy: Dict<i64, LocalId> = {}
-            for vk in vf.keys():
-                vf_copy[vk] = vf[vk]
-            saved_vframes.push(vf_copy)
-        var saved_vsyms: [i64] = []
-        for vs in self.verification_default_symbols:
-            saved_vsyms.push(vs)
-        var saved_vidx: [i64] = []
-        for vi in self.verification_default_indices:
-            saved_vidx.push(vi)
-        var saved_presence: Dict<i64, i64> = {}
-        for pk in self.presence_word_locals.keys():
-            saved_presence[pk] = self.presence_word_locals[pk]
-        val scope = MirNamedDefaultScopeV1(
-            saved_local_symbol_ids: self.local_symbol_ids,
-            saved_local_symbol_values: self.local_symbol_values,
-            saved_local_symbol_index_slots: self.local_symbol_index_slots,
-            saved_verification_default_frames: saved_vframes,
-            saved_verification_default_symbols: saved_vsyms,
-            saved_verification_default_indices: saved_vidx,
-            saved_verification_default_depth: self.verification_default_depth,
-            next_local_before: self.builder.next_local_id,
-            saved_hir_type_ids: hir_ids,
-            saved_hir_type_values: hir_values,
-            saved_hir_type_isolation_states: hir_iso,
-            saved_hir_type_resource_states: hir_res,
-            saved_runtime_value_local_ids: rt_ids,
-            saved_presence_word_locals: saved_presence
-        )
-        # Isolate parameter-default lowering from caller locals while keeping
-        # builder instructions and newly created default locals intact.
-        self.local_symbol_ids = []
-        self.local_symbol_values = []
-        self.local_symbol_index_slots = []
-        self.verification_default_frames = []
-        self.verification_default_symbols = []
-        self.verification_default_indices = []
-        self.verification_default_depth = 0
-        scope
-
-    me _end_named_default_scope_v1(scope: MirNamedDefaultScopeV1, keep_new_locals: bool):
-        self.local_symbol_ids = scope.saved_local_symbol_ids
-        self.local_symbol_values = scope.saved_local_symbol_values
-        self.local_symbol_index_slots = scope.saved_local_symbol_index_slots
-        self.verification_default_frames = scope.saved_verification_default_frames
-        self.verification_default_symbols = scope.saved_verification_default_symbols
-        self.verification_default_indices = scope.saved_verification_default_indices
-        self.verification_default_depth = scope.saved_verification_default_depth
-        var next_hir_ids = scope.saved_hir_type_ids
-        var next_hir_values = scope.saved_hir_type_values
-        var next_hir_iso = scope.saved_hir_type_isolation_states
-        var next_hir_res = scope.saved_hir_type_resource_states
-        var next_rt_ids = scope.saved_runtime_value_local_ids
-        var next_presence: Dict<i64, i64> = {}
-        for pk in scope.saved_presence_word_locals.keys():
-            next_presence[pk] = scope.saved_presence_word_locals[pk]
-        if keep_new_locals:
-            var hi = 0
-            while hi < self.local_hir_type_ids.len():
-                if self.local_hir_type_ids[hi] >= scope.next_local_before:
-                    next_hir_ids.push(self.local_hir_type_ids[hi])
-                    next_hir_values.push(self.local_hir_type_values[hi])
-                    next_hir_iso.push(self.local_hir_type_isolation_states[hi])
-                    next_hir_res.push(self.local_hir_type_resource_states[hi])
-                hi = hi + 1
-            for rid in self.runtime_value_local_ids:
-                if rid >= scope.next_local_before:
-                    next_rt_ids.push(rid)
-            for nk in self.presence_word_locals.keys():
-                if nk >= scope.next_local_before:
-                    next_presence[nk] = self.presence_word_locals[nk]
-        self.local_hir_type_ids = next_hir_ids
-        self.local_hir_type_values = next_hir_values
-        self.local_hir_type_isolation_states = next_hir_iso
-        self.local_hir_type_resource_states = next_hir_res
-        self.runtime_value_local_ids = next_rt_ids
-        self.presence_word_locals = next_presence
-
-    me _bind_named_default_param_v1(param: HirParam, param_type: HirType, operand: MirOperand,
-            need_param_remap: bool, param_remap: Dict<i64, i64>) -> Dict<i64, i64>:
-        var next_remap = param_remap
-        var target_symbol_id = param.symbol.id
-        val mut_ref_inner_opt = mir_mut_ref_primitive_inner_v1(param_type)
-        var effective_type = param_type
-        var is_mut_ref_param = false
-        if val ref_inner = mut_ref_inner_opt:
-            effective_type = ref_inner
-            is_mut_ref_param = true
-        var allocated_fresh_symbol = false
-        if need_param_remap and param.symbol.id >= 0:
-            val expected_id = self.symbols.next_symbol_id
-            val allocation_name = "__mir_default_{expected_id}_{param.name}"
-            val sym_kind = SymbolKind.Parameter
-            val sym_mut = if is_mut_ref_param: false else: param.is_mutable
-            val target = self.symbols.define_with_binding(allocation_name, sym_kind,
-                Some(effective_type), param.span, Visibility.Private, sym_mut,
-                Some(self.current_module_id), false)
-            self.symbol_write_ledger = mir_symbol_write_record(self.symbol_write_ledger, "default_binding_writes", allocation_name, target.id)
-            next_remap[param.symbol.id] = target.id
-            target_symbol_id = target.id
-            allocated_fresh_symbol = true
-        val kind: MirOperandKind = operand.kind
-        val local = match kind:
-            case MirOperandKind.Copy(value) | MirOperandKind.Move(value):
-                if is_mut_ref_param:
-                    var ref_bldr = self.builder
-                    val loaded = ref_bldr.emit_load(mir_operand_copy(value), self.lower_type(effective_type))
-                    self.builder = ref_bldr
-                    loaded
-                else:
-                    value
-            case MirOperandKind.Const(value, const_type):
-                var materialized = self.materialize_default_constant_v1(value, const_type, effective_type)
-                match effective_type.kind:
-                    case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
-                        materialized = self.box_runtime_value(materialized)
-                    case _: ()
-                materialized
-        if local.id >= 0 and (is_mut_ref_param or self.find_local_hir_type(local.id) == None):
-            self.remember_local_hir_type(local.id, effective_type, 0, 0)
-        if target_symbol_id >= 0 and local.id >= 0:
-            if is_mut_ref_param and allocated_fresh_symbol and self.symbols.symbols.has(target_symbol_id):
-                var sym_rec: HirSymbol = self.symbols.symbols[target_symbol_id]
-                sym_rec.type_ = Some(effective_type)
-                sym_rec.is_mutable = false
-                self.symbols.symbols[target_symbol_id] = sym_rec
-            self.bind_local(target_symbol_id, local)
-        next_remap
 
     me _named_module_fn_call_slots_v1(callee_label: text, callee_symbol_id: i64, names: [text]) -> Result<[i64], text>:
         val mod_params = self.module_fn_params[callee_symbol_id]
@@ -285,14 +118,11 @@ impl MirLowering:
                         first_ambiguous_key = key
                     continue
                 if self.declaration_parameter_defaults.has(key):
-                    val scope = self._begin_named_default_scope_v1()
                     val decl_result = self.complete_declaration_call_args_v1(key, supplied, slots)
                     match decl_result:
                         case Ok(completed):
-                            self._end_named_default_scope_v1(scope, true)
                             return completed
                         case Err(reason):
-                            self._end_named_default_scope_v1(scope, false)
                             self.error_fatal(reason, None)
                             return []
             if callee_symbol.id >= 0 and self.module_fn_params.has(callee_symbol.id):
@@ -330,56 +160,4 @@ impl MirLowering:
                 surface_result.push(surface_by_slot[surface_slot])
                 surface_slot = surface_slot + 1
             return surface_result
-        if params.len() < slots.len() or slots.len() != supplied.len():
-            self.error_fatal("named call bootstrap declaration changed during lowering", None)
-            return []
-        var supplied_by_slot: Dict<i64, MirOperand> = {}
-        var index = 0
-        while index < slots.len():
-            supplied_by_slot[slots[index]] = supplied[index]
-            index = index + 1
-        if supplied_by_slot.len() == params.len():
-            var full_result: [MirOperand] = []
-            index = 0
-            while index < params.len():
-                full_result.push(supplied_by_slot[index])
-                index = index + 1
-            return full_result
-        val scope = self._begin_named_default_scope_v1()
-        var need_param_remap = false
-        var provider_symbols_opt: SymbolTable? = None
-        if not from_module_params:
-            val owner = bootstrap_fn_param_default_owner(callee_name)
-            val canon_current = mir_layout_canonical_module_name(self.current_module_id)
-            val is_local_owner = owner == "" or owner == canon_current or (canon_current != "" and callee_name.starts_with(canon_current + ".") and not callee_name.substring(canon_current.byte_len() + 1).contains("."))
-            if not is_local_owner:
-                need_param_remap = true
-                provider_symbols_opt = bootstrap_default_provider_symbols(owner)
-        var param_remap: Dict<i64, i64> = {}
-        var result: [MirOperand] = []
-        index = 0
-        while index < params.len():
-            val param: HirParam = params[index]
-            var param_type: HirType = param.type_
-            if need_param_remap:
-                if val ps = provider_symbols_opt:
-                    val pt_kind: HirTypeKind = param.type_.kind
-                    param_type = self.relocate_provider_type(HirType(kind: pt_kind, span: param.span), ps)
-            var operand = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64()))
-            if supplied_by_slot.has(index):
-                operand = supplied_by_slot[index]
-            else:
-                val expression = if from_module_params:
-                    param.default
-                else:
-                    self.bind_resident_default_global_with_params_v1(callee_name, param.default, param_remap)
-                var local = self.lower_expr_for_slot(expression, param_type)
-                match param_type.kind:
-                    case HirTypeKind.Any | HirTypeKind.TypeParam(_, _): local = self.box_runtime_value(local)
-                    case _: ()
-                operand = mir_operand_copy(local)
-            result.push(operand)
-            param_remap = self._bind_named_default_param_v1(param, param_type, operand, need_param_remap, param_remap)
-            index = index + 1
-        self._end_named_default_scope_v1(scope, true)
-        result
+        self.complete_hir_param_call_operands_v1(callee_name, params, from_module_params, supplied, slots)

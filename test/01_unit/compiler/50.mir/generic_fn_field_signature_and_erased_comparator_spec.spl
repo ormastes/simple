@@ -83,7 +83,11 @@ val PRELUDE = "fn compare_ints(a: i64, b: i64) -> i64:\n" +
     "        SortedMapBox(root: Some(next_root), size: self.size + 1, _compare: self._compare)\n\n" +
     "    fn remove(self, key: K) -> SortedMapBox<K, V>:\n" +
     "        val next_root = rb_remove_box(self.root, key, self._compare)\n" +
-    "        SortedMapBox(root: next_root, size: self.size - 1, _compare: self._compare)\n\n"
+    "        SortedMapBox(root: next_root, size: self.size - 1, _compare: self._compare)\n\n" +
+    "fn make_int_val(x: i64) -> i64:\n" +
+    "    x + 100\n\n" +
+    "class GetterBox<K>:\n" +
+    "    get_fn: fn(i64) -> K\n\n"
 
 struct LoweredIr:
     ir: text
@@ -226,3 +230,34 @@ describe "generic class fn-field ownership proof and erased comparator ABI":
 
         # Concrete fn(i64, i64) -> i64 passed to fn(K, K) -> i64 adapts via rt_value_as_int_wide.
         expect(count_ir_calls(res.ir.split("\n"), "rt_value_as_int_wide") >= 2).to_equal(true)
+
+    it "preserves erased TypeParam callable ABI on direct fn-field calls, extracted reads, and TypeParam returns":
+        val res = lower_probe(
+            "fn call_fields() -> i64:\n" +
+            "    val m0 = SortedMapBox.of_ints()\n" +
+            "    val d0 = m0._compare(10, 3)\n" +
+            "    val f = m0._compare\n" +
+            "    val d1 = f(3, 10)\n" +
+            "    val d2 = (m0._compare)(7, 7)\n" +
+            "    val m_copy = SortedMapBox.new(f)\n" +
+            "    val m1 = m_copy.set(5, \"five\")\n" +
+            "    val gb: GetterBox<i64> = GetterBox(get_fn: make_int_val)\n" +
+            "    val r = gb.get_fn(7) + 1\n" +
+            "    d0 + d1 + d2 + m1.size + r\n")
+
+        expect(res.errors.len()).to_equal(0)
+
+        val call_body = fn_body_lines(res.ir, "call_fields")
+        # Direct fn-field call, extracted `f(...)`, and `(m0._compare)(...)` all pass boxed arguments.
+        expect(count_ir_calls(call_body, "rt_value_int_wide") >= 6).to_equal(true)
+        # Bare TypeParam return `gb.get_fn(7)` is decoded back to i64 before `+ 1`.
+        expect(count_ir_calls(call_body, "rt_value_as_int_wide") >= 1).to_equal(true)
+        # Extracting `f = m0._compare` and re-passing it to `SortedMapBox.new(f)` keeps the erased
+        # TypeParam callable signature without synthesizing a second adapter lambda.
+        val ir_lines = res.ir.split("\n")
+        var adapter_fn_count = 0
+        for line in ir_lines:
+            val l: text = line
+            if l.starts_with("define ") and l.contains(".__lambda_"):
+                adapter_fn_count = adapter_fn_count + 1
+        expect(adapter_fn_count).to_equal(2)
