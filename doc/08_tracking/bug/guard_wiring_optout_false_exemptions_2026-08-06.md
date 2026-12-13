@@ -674,3 +674,14 @@ their wire mappings. An empty inventory is an error, and incomplete or
 duplicate mappings fail. The workflow commands checked 43 real widgets and
 four negative controls in an isolated fixture tree. This covers static HTML
 and rendering fixtures. Other exemptions remain open.
+
+## 2026-12-13 Resume ownership self-test
+
+Required CI now invokes the fake-process driver for codex-run-guard.shs.
+Removed the exemptions for the driver and the guard it exercises. A fixed
+test ID previously collided with other processes on the host, even when
+temporary storage directories differed. With a separate fake peer the old
+driver exited 4. Per-process test IDs let that case and two concurrent runs
+pass while still checking same-session refusal and lock release. A focused
+wiring fixture found both scripts reachable and both orphaned when the
+workflow command was removed. Other exemptions remain open.

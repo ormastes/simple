@@ -51,9 +51,13 @@ printf '%s\n' "$$" > "$CODEX_FAKE_SLEEP_PID_FILE"
 exec /bin/sleep 30
 EOF
 chmod +x "$TMP/test-bin/sleep"
+# The guard checks direct processes across the whole host. Parallel tests
+# need distinct IDs even when their temporary storage roots are separate.
+primary="guard-test-$$-1"
+other="guard-test-$$-2"
 mkdir -p "$TMP/.codex/sessions/2026/07/19"
-: > "$TMP/.codex/sessions/2026/07/19/rollout-test-session-1.jsonl"
-: > "$TMP/.codex/sessions/2026/07/19/rollout-test-session-2.jsonl"
+: > "$TMP/.codex/sessions/2026/07/19/rollout-test-$primary.jsonl"
+: > "$TMP/.codex/sessions/2026/07/19/rollout-test-$other.jsonl"
 
 run_guard() {
     env HOME="$TMP" SIMPLE_USER_STORAGE_ROOT="$TMP/user-storage" SIMPLE_WORKTREE_STORAGE_ROOT="$TMP/worktree-storage" CODEX_REAL_BIN="$TMP/fake-codex" \
@@ -69,10 +73,10 @@ PATH="$TMP/test-bin:$PATH" \
 HOME="$TMP" SIMPLE_USER_STORAGE_ROOT="$TMP/user-storage" SIMPLE_WORKTREE_STORAGE_ROOT="$TMP/worktree-storage" CODEX_REAL_BIN="$TMP/fake-codex" \
 CODEX_GUARD_MAX_RESUME_TOKENS=0 CODEX_GUARD_MAX_SESSION_TOKENS=0 \
 CODEX_GUARD_MAX_SECONDS=1 CODEX_GUARD_MAX_RSS_MB=0 \
-CODEX_GUARD_POLL_SECONDS=30 "$GUARD" resume session-1
+CODEX_GUARD_POLL_SECONDS=30 "$GUARD" resume "$primary"
 SLEEP_SHIM_PID=$(sed -n '1p' "$TMP/watchdog-sleep.pid")
 kill -0 "$SLEEP_SHIM_PID" 2>/dev/null || { echo 'FAIL: watchdog sleep fixture did not remain alive'; exit 1; }
-CODEX_FAKE_MARKER="$TMP/watchdog-reacquired" run_guard resume session-1
+CODEX_FAKE_MARKER="$TMP/watchdog-reacquired" run_guard resume "$primary"
 [ "$(wc -c < "$TMP/watchdog-reacquired")" -eq 1 ] || { echo 'FAIL: watchdog child retained session lock'; exit 1; }
 kill "$SLEEP_SHIM_PID" 2>/dev/null || true
 SLEEP_SHIM_PID=""
@@ -84,13 +88,13 @@ terminate_tree() {
     kill -TERM "$1" 2>/dev/null || true
 }
 
-CODEX_FAKE_MARKER="$TMP/direct" CODEX_FAKE_SLEEP=30 "$TMP/codex" resume session-1 &
+CODEX_FAKE_MARKER="$TMP/direct" CODEX_FAKE_SLEEP=30 "$TMP/codex" resume "$primary" &
 direct=$!
 i=0
 while [ ! -e "$TMP/direct" ] && [ "$i" -lt 20 ]; do sleep 0.1; i=$((i + 1)); done
 [ -e "$TMP/direct" ] || { echo 'FAIL: direct resume fixture did not start'; exit 1; }
 set +e
-legacy=$(run_guard resume session-1 2>&1)
+legacy=$(run_guard resume "$primary" 2>&1)
 legacy_rc=$?
 set -e
 [ "$legacy_rc" -eq 4 ] || { echo "FAIL: live direct resume exit=$legacy_rc"; exit 1; }
@@ -98,34 +102,34 @@ printf '%s\n' "$legacy" | grep -Fq 'live unguarded Codex process' || { echo 'FAI
 terminate_tree "$direct"
 wait "$direct" 2>/dev/null || true
 
-CODEX_FAKE_MARKER="$TMP/started" CODEX_FAKE_SLEEP=30 run_guard resume session-1 &
+CODEX_FAKE_MARKER="$TMP/started" CODEX_FAKE_SLEEP=30 run_guard resume "$primary" &
 owner=$!
 i=0
 while [ ! -e "$TMP/started" ] && [ "$i" -lt 20 ]; do sleep 0.1; i=$((i + 1)); done
 [ -e "$TMP/started" ] || { echo 'FAIL: first guarded resume did not start'; exit 1; }
 
 set +e
-second=$(run_guard resume session-1 2>&1)
+second=$(run_guard resume "$primary" 2>&1)
 second_rc=$?
 set -e
 [ "$second_rc" -eq 4 ] || { echo "FAIL: concurrent resume exit=$second_rc"; exit 1; }
-printf '%s\n' "$second" | grep -Fq 'REFUSING concurrent resume of session-1' || { echo 'FAIL: concurrent refusal missing'; exit 1; }
+printf '%s\n' "$second" | grep -Fq "REFUSING concurrent resume of $primary:" || { echo 'FAIL: concurrent refusal missing'; exit 1; }
 [ "$(wc -c < "$TMP/started")" -eq 1 ] || { echo 'FAIL: refused resume reached Codex'; exit 1; }
 
-CODEX_FAKE_MARKER="$TMP/other" run_guard resume session-2
+CODEX_FAKE_MARKER="$TMP/other" run_guard resume "$other"
 [ "$(wc -c < "$TMP/other")" -eq 1 ] || { echo 'FAIL: independent session was blocked'; exit 1; }
 
 terminate_tree "$owner"
 wait "$owner" 2>/dev/null || true
 i=0
-sid_digest=$(storage_roots_digest session-1)
+sid_digest=$(storage_roots_digest "$primary")
 lock="$TMP/user-storage/state/codex-session-locks/$sid_digest.lock"
 while ! flock -n "$lock" true 2>/dev/null; do
     [ "$i" -lt 20 ] || { echo 'FAIL: terminated process tree retained session lock'; exit 1; }
     sleep 0.1
     i=$((i + 1))
 done
-CODEX_FAKE_MARKER="$TMP/started" run_guard resume session-1
+CODEX_FAKE_MARKER="$TMP/started" run_guard resume "$primary"
 [ "$(wc -c < "$TMP/started")" -eq 2 ] || { echo 'FAIL: released session lock stayed stale'; exit 1; }
 
 echo 'PASS codex-run-guard: direct/guarded duplicate resumes refused and lock released after tree termination'
