@@ -263,8 +263,14 @@ fn _wal_encode_op_fields(kind: i32, table: text, pk_col: text, pk_val: DbValue, 
         return "R|" + _pdb_v2_escape(table) + "|" + _pdb_v2_escape(pk_col) + "|" + _pdb_v2_escape(_serialize_row_v2([pk_val])) + "|" + _pdb_v2_escape(_serialize_row_v2(row_vals))
     "D|" + _pdb_v2_escape(table) + "|" + _pdb_v2_escape(pk_col) + "|" + _pdb_v2_escape(_serialize_row_v2([pk_val]))
 
+class _PureQueryAccessV1:
+    plan: text
+    cache_hit: bool
+    examined: i64
+
 class PureDatabase:
     _path: text
+    _query_access: _PureQueryAccessV1?
     _tbl_names: [text]
     _tbl_cols: [[text]]
     _tbl_data: [MvccTable]
@@ -355,6 +361,7 @@ class PureDatabase:
     static fn memory() -> Result<PureDatabase, DbError>:
         Ok(PureDatabase(
             _path: "",
+            _query_access: nil,
             _tbl_names: [],
             _tbl_cols: [],
             _tbl_data: [],
@@ -1260,7 +1267,10 @@ class PureDatabase:
             self._ensure_pk_map(ti)
         val key_txt = key_val.to_text()
         val pkm = self._tbl_pk_map[ti]
-        if pkm.has(key_txt):
+        val found = pkm.has(key_txt)
+        if self._query_access.?:
+            self._observe_query_path_v1("pure-sql:primary-key:", ti, false, if found: 1 else: 0)
+        if found:
             val tidx = pkm[key_txt]
             val typed = self._tbl_typed[ti]
             val all_vis_q = self._tbl_all_visible[ti]
@@ -2506,6 +2516,25 @@ class PureDatabase:
             si = si + 1
         Ok(total)
 
+    me _observe_query_path_v1(path: text, ti: i32, hit: bool, examined: i64):
+        self._query_access = Some(_PureQueryAccessV1(
+            plan: path + self._tbl_names[ti], cache_hit: hit, examined: examined))
+
+    # Scoped to one synchronous query. Retain no SQL, bind values or rows.
+    # Count candidate base tuples, excluding index construction and visibility
+    # maintenance. Joins have multiple inputs and report an unknown total.
+    me query_with_evidence_v1(sql: text, params: [DbValue]) -> Result<([DbRow], text, bool, i64), DbError>:
+        self._query_access = Some(_PureQueryAccessV1(plan: "unavailable", cache_hit: false, examined: -1))
+        val result = self.query(sql, params)
+        val access = self._query_access
+        self._query_access = nil
+        match result:
+            case Err(reason): return Err(reason)
+            case Ok(rows):
+                if val Some(info) = access:
+                    return Ok((rows, info.plan, info.cache_hit, info.examined))
+                return Ok((rows, "unavailable", false, -1))
+
     me query(sql: text, params: [DbValue]) -> Result<[DbRow], DbError>:
         if not self.is_open:
             return Err(DbError.Closed)
@@ -2524,6 +2553,8 @@ class PureDatabase:
                 val cti_cached = self._prep_ti[qslot]
                 if params.len() == 0:
                     if self._select_cache_hit_v1(cti_cached, sql):
+                        if self._query_access.?:
+                            self._observe_query_path_v1("pure-sql:result-cache:", cti_cached, true, 0)
                         return Ok(self._sel_cache_res[cti_cached])
                     _reset_param_idx()
                     val result_c = self._do_select(self._prep_stmts[qslot]!.select!, params)
@@ -2569,6 +2600,8 @@ class PureDatabase:
             self._cache_prep_plan(sql, _PREP_KIND_PARSED_SELECT, cti, -1, -1, -1, -1, false, Some(stmt))
             if params.len() == 0:
                 if self._select_cache_hit_v1(cti, sql):
+                    if self._query_access.?:
+                        self._observe_query_path_v1("pure-sql:result-cache:", cti, true, 0)
                     return Ok(self._sel_cache_res[cti])
                 val result = self._do_select(stmt.select, params)
                 self._select_cache_store_v1(cti, sql, result)
@@ -3994,6 +4027,8 @@ class PureDatabase:
         var provider_and_calls: i64 = 0
         var reason = ""
         if sel.from_table == "":
+            if self._query_access.?:
+                self._query_access = Some(_PureQueryAccessV1(plan: "pure-sql:constant", cache_hit: false, examined: 0))
             if sel.where_expr.? and not _check_where(sel.where_expr, [], [], params):
                 self._last_changes = 0
                 return _pure_database_select_owned_v1(
@@ -4062,7 +4097,10 @@ class PureDatabase:
             val pk_eq = _extract_pk_eq_params(sel.where_expr, col_names, pk_ci, params)
             if pk_eq != "":
                 val pkm = self._tbl_pk_map[ti]
-                if pkm.has(pk_eq):
+                val found = pkm.has(pk_eq)
+                if self._query_access.?:
+                    self._observe_query_path_v1("pure-sql:primary-key:", ti, false, if found: 1 else: 0)
+                if found:
                     val tidx = pkm[pk_eq]
                     if tidx >= 0 and tidx < n_tuples:
                         if vis[tidx]:
@@ -4269,6 +4307,10 @@ class PureDatabase:
                         base_rows.push(row_vals)
                     ri = ri + 1
         self._tbl_data[ti] = tbl
+        if self._query_access.? and not used_pk_path:
+            val path = if has_join: "pure-sql:join:" else: "pure-sql:table-scan:"
+            val examined = if has_join: -1 else: n_tuples as i64
+            self._observe_query_path_v1(path, ti, false, examined)
 
         val joins_arr = sel.joins
         if joins_arr.len() > 0:

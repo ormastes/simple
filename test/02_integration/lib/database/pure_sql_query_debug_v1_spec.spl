@@ -1,10 +1,9 @@
-# @tag:in-development  # requires unimplemented std.database.pure_sql.debug_query_v1
 use std.spec.{describe, it, expect}
 use std.database.pure_sql.{PureDatabase}
 use std.database.pure_sql.debug_query_v1.{
     pure_query_debug_context_v1, pure_query_debug_observe_v1,
-    pure_query_debug_service_inspect_v1,
 }
+use app.debug.common.debug_query_v1.{pure_query_debug_service_inspect_v1}
 use std.database.sql.types.{DbValue}
 use std.common.debug.contracts_v1.{debug_policy_observe_only_v1}
 use app.debug.common.service_v1.{DebugServiceV1}
@@ -25,7 +24,7 @@ describe "pure-Simple SQL query debugging vertical slice":
         expect(result.debug.statement_digest.starts_with("sha256:")).to_equal(true)
         expect(result.debug.sanitized_template).to_equal("SELECT * FROM users WHERE id = ?")
         expect(result.debug.bind_shape).to_equal("integer")
-        expect(result.debug.actual_plan).to_equal("pure-sql:table-scan:users")
+        expect(result.debug.actual_plan).to_equal("pure-sql:primary-key:users")
         expect(result.debug.transaction_id).to_equal("txn-7")
         expect(result.debug.trace_id).to_equal("trace-9")
         expect(result.debug.elapsed_ns >= 0).to_equal(true)
@@ -52,3 +51,37 @@ describe "pure-Simple SQL query debugging vertical slice":
         expect(receipts[2].action).to_equal("pure-sql.query.inspect.outcome")
         expect(receipts[2].outcome).to_equal("succeeded")
         expect(receipts[2].execution_changed).to_equal(false)
+
+    it "reports a scan for a non-key filter and omits values from errors":
+        var db = PureDatabase.memory()?
+        db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)", [])?
+        db.exec("INSERT INTO users (id, name) VALUES (1, 'alice')", [])?
+        val context = pure_query_debug_context_v1("memory", "conn-2")
+        val scan = pure_query_debug_observe_v1(
+            db, "SELECT * FROM users WHERE name = ?", [DbValue.Text("alice")], context)?
+        expect(scan.debug.actual_plan).to_equal("pure-sql:table-scan:users")
+        expect(scan.debug.rows).to_equal(1)
+        expect(scan.debug.bind_shape).to_equal("text")
+        val failed = pure_query_debug_observe_v1(
+            db, "SELECT * FROM missing WHERE name = 'alice'", [], context)
+        expect(failed.is_err()).to_equal(true)
+        expect(failed.unwrap_err().message().contains("alice")).to_equal(false)
+
+    it "distinguishes cached rows from a prepared primary-key miss":
+        var db = PureDatabase.memory()?
+        db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)", [])?
+        db.exec("INSERT INTO users (id, name) VALUES (1, 'alice')", [])?
+        val sql = "SELECT * FROM users"
+        db.query(sql, [])?
+        val (rows, plan, hit, examined) = db.query_with_evidence_v1(sql, [])?
+        expect(rows.len()).to_equal(1)
+        expect(plan).to_equal("pure-sql:result-cache:users")
+        expect(hit).to_equal(true)
+        expect(examined).to_equal(0)
+        val lookup = "SELECT * FROM users WHERE id = ?"
+        db.query(lookup, [DbValue.Integer(1)])?
+        val (missing, next_plan, next_hit, candidates) = db.query_with_evidence_v1(lookup, [DbValue.Integer(2)])?
+        expect(missing.len()).to_equal(0)
+        expect(next_plan).to_equal("pure-sql:primary-key:users")
+        expect(next_hit).to_equal(false)
+        expect(candidates).to_equal(0)
