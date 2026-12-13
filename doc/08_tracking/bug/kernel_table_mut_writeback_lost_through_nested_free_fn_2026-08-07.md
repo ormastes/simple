@@ -140,3 +140,15 @@ defect is in the Rust interpreter's argument write-back (out of scope for any
 pure-Simple lane; needs a seed rebuild lane). Status: OPEN, narrowed — the
 nested-hop half is verified fixed in the deployed binary; the `self.field`
 half is verified still broken in the deployed binary.
+
+### 2026-12-13 Linux interpreter library probe
+
+Added `test/01_unit/lib/gpu/engine2d/kernel_table_mut_writeback_spec.spl`.
+The Linux compiler library interpreter loaded the production registry and
+passed all 11 checks from the two cases in a standalone entry point. The
+nested call updated the target slot and registration count and left the
+adjacent slot unchanged. Calling through `self.table` also preserved sealing
+and the rejection count. This probe used the module loader and interpreter
+directly with cached compiler libraries. The deployed SSpec runner and
+Windows pin remain unverified. Keep the workaround and issue open pending
+those checks.
