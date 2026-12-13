@@ -1,6 +1,27 @@
 # Seed runtime: file reads from an auto-invoked `main` fail with "file text input allocation failed"
 
-Status: OPEN 2026-11-01 — worked around in `scripts/check/cert/mcdc_module_coverage.spl` (no `main` entry; top-level call).
+Status: CLOSED on 2026-12-13 after a self-hosted replay on Linux aarch64.
+
+## Verification
+
+At release checkout `969ce7c9190e`, Stage 2 `20c3a4a7795e` ran the automatic
+and top-level fixtures under `test/fixtures/interpreter_file_main/`. Both
+printed `ok 8843` once and exited 0. This matches the byte count of
+`src/compiler/30.types/type_infer/generic_calls.spl`. The original example
+below also explicitly calls `main()`, so it printed the same result twice.
+
+After removing the top-level workaround, the coverage wrapper instrumented
+that source with 27 decisions and 35 conditions, wrote a nonempty shadow
+containing the function and probe calls, and returned 0. An unknown command
+printed usage and returned 2. In this checkout the script interpreter
+discarded the integer return from main and rejected `rt_exit` as unbound.
+The wrapper therefore reads the result from a private temporary file.
+
+These are direct compiler and CLI results. The integration specs capture
+the checks for future runs. The original seed allocation cause remains
+unknown.
+
+## Historical report
 
 **Severity:** Blocking for any script that defines `fn main()` and reads a file on the Rust bootstrap seed (`src/compiler_rust`, `cargo build --profile bootstrap`, Windows llvm-mingw lane, 2026-11-01 build).
 **Affected runtime path:** `src/lib/nogc_sync_mut/io/file_text_session.spl` (`text_byte_buffer` / `text_bytes_concat_checked` under `FileTextSession.read`), reached through `std.io_runtime.file_read_result` / `file_read` / `read_file`.
@@ -42,17 +63,3 @@ EOF
 "$BIN" run /tmp/p.spl          # err file text input allocation failed
 ```
 Remove the `fn main():` wrapper (keep the body at top level) → `ok 8907`.
-
-## Workaround
-
-Scripts that must read files on the seed should not define `main`; run the
-body as top-level statements (`val code = tool_main()` + `exit(code)`), as
-`scripts/check/cert/mcdc_module_coverage.spl` now does.
-
-## Not yet done
-
-* Root cause inside the seed's entry-closure execution of `main` (allocation
-  budget / arena differences for `[u8]` buffers) not identified.
-* Not re-checked on a pure-Simple self-hosted `bin/release/<triple>/simple`
-  (none available on this host on 2026-11-01); re-run the repro there and
-  close this note if it passes.
