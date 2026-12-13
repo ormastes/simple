@@ -478,6 +478,45 @@ These are why `SIMPLE_RC_RAW_GRAPH` stays opt-in:
   and live, is not freed, and is counted in `core_rc_raw_release_skipped`.
   It is not leaked silently.
 
+## Follow-up 4 (2026-12-13): raw walk made conservative (limit (a) narrowed)
+
+Status: **verification-pending**. Both knobs stay opt-in; no default changed.
+
+- `core_rc_child_node` (`runtime_native.c`) now walks a persistent raw child
+  only when its registry entry is MAPPED, and always uses the recorded map
+  (previously the map was dropped unless `SIMPLE_TRANSIENT_PTRMAP=enforce`).
+  A declared-scalar raw word is never an edge; an unmapped block is left live
+  (leak, never wrong-free). No skip counter: this helper also serves share,
+  graph-bytes and cycle walks, so a counter there would overcount.
+- Cost: unmapped blocks are no longer reclaimed: plain `rt_alloc`,
+  all-reference structs (`rt_ptrmap_pack` stores an all-reference map as
+  unmapped), blocks over 30 words or not a multiple of 8 bytes. Struct maps
+  are only emitted under `SIMPLE_LLVM_STRUCT_PTRMAP=1`; without it the raw
+  walk reclaims nothing behind raw structs.
+- Still open in (a): array/dict/enum/closure slots carry no map, so an
+  integer there equal to a mapped raw address is still followed.
+- `scripts/release/cross-compile-platform-rc.shs` forwards
+  `SIMPLE_BATCH_MIR_RECLAIM`, `SIMPLE_RC_RAW_GRAPH`,
+  `SIMPLE_MIR_RETRACT_PROVIDER_TYPES` across `env -i` when set (selftest
+  case added). `SIMPLE_LLVM_STRUCT_PTRMAP` is not forwarded (changes objects).
+
+Repro: `rt_rc_selfcheck.c` new section (h); section (g)'s raw struct is now
+`rt_alloc_ptrmap(16, 1)`. Before: (g) PASS, (h) 4 FAIL. After: 0 failures,
+also under `-fsanitize=address`, and with `SIMPLE_TRANSIENT_PTRMAP=enforce`.
+OWNER-lane build (Windows, llvm-mingw clang 23.1.2; the capsule script
+refuses Windows):
+
+```
+clang -std=gnu11 -O1 -g -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 \
+  -Isrc/runtime -Isrc/runtime/platform src/runtime/test/rt_rc_selfcheck.c \
+  src/runtime/{runtime_native,runtime_memory,runtime_legacy_core,runtime_simd_utf8,runtime_simd_dispatch,runtime_process,runtime_process_owned,runtime_memtrack,runtime_process_tree}.c \
+  -lm -lpthread -lws2_32 -lwinhttp
+```
+
+Non-owner lane: `clang -fsyntax-only` clean only. Limit (b) aliasing and the
+default flip remain open: they need the Linux Stage-3
+zero-cross-module-alias run and the 260-module replay below.
+
 ## 2026-12-10: provider-session experiment (instrumentation, no behaviour change)
 
 Goal: decide between "rebuild on identical key" and "large but built once"
@@ -529,3 +568,5 @@ Nothing in this file is "fixed" until these runs pass on Linux:
    runtime archive. Compare growth to the 167/165 MiB row above and byte-compare
    the objects against a run without the knobs. Both knobs must be set together;
    the raw walk is opt-in for the limits listed under "Known limits" (a, b, c).
+   Since Follow-up 4 the compiler under test must also be built with
+   `SIMPLE_LLVM_STRUCT_PTRMAP=1`, or unmapped raw structs are not reclaimed.
