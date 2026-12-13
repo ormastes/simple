@@ -703,7 +703,7 @@ fn wrapper_ctor(e: &HirExpr) -> Option<(&str, &[HirExpr])> {
     matches!(name.as_str(), "Ok" | "Some" | "Err").then_some((name.as_str(), args.as_slice()))
 }
 
-fn is_direct_scalar_some(e: &HirExpr) -> bool {
+pub(super) fn is_direct_scalar_some(e: &HirExpr) -> bool {
     let HirExprKind::Call { func, args } = &e.kind else {
         return false;
     };

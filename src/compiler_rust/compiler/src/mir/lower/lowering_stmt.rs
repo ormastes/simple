@@ -4673,13 +4673,7 @@ impl<'a> MirLowerer<'a> {
             value
         })?;
         if self.struct_return_releases.scalar_option_locals.contains(&local_index) {
-            return self.with_func(|func, current_block| {
-                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
-                    dest: None,
-                    target: CallTarget::from_name("rt_option_release_local"),
-                    args: vec![value],
-                });
-            });
+            return self.emit_option_box_release(value);
         }
         if let Some(owned) = self.struct_return_releases.array_locals.get(&local_index).copied() {
             let inner = self.struct_return_releases.array_inner.get(&local_index).cloned();
@@ -4747,6 +4741,16 @@ impl<'a> MirLowerer<'a> {
             };
             self.emit_guarded_struct_free_with_inner(value, ty, &inner)
         }
+    }
+
+    pub(super) fn emit_option_box_release(&mut self, value: VReg) -> MirLowerResult<()> {
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_option_release_local"),
+                args: vec![value],
+            });
+        })
     }
 
     /// [`Self::emit_guarded_struct_free`] of an outer struct block that first
