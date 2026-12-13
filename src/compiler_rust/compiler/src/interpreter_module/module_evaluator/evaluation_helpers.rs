@@ -620,6 +620,10 @@ pub(super) fn process_imports_and_assignments(
     // Classes visible to module-level initializers: this module's own plus
     // every class merged in by its imports. Built lazily, rebuilt after an
     // import. See init_classes_view.
+    // Only explicitly selected function definitions belong in a helper's
+    // call scope during initialization. The module environment already sees
+    // import layers, but a local function starts with its own call frame.
+    let mut init_functions = InitializerFunctions::default();
     let mut selective = crate::interpreter::interpreter_eval::SelectiveFunctions::default();
     let mut init_classes_cache: Option<HashMap<String, Arc<ClassDef>>> = None;
     // A lazy first-use load runs top-level code like the eager (flattened)
@@ -647,6 +651,7 @@ pub(super) fn process_imports_and_assignments(
                 process_use_stmt(
                     use_stmt,
                     &mut selective,
+                    &mut init_functions,
                     module_path,
                     env,
                     global_functions,
@@ -662,7 +667,14 @@ pub(super) fn process_imports_and_assignments(
                 // Evaluate module-level let statements (for global variables)
                 if let Some(init) = &stmt.value {
                     let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
-                    let evaluated = evaluate_expr(init, env, local_functions, init_classes, local_enums, impl_methods);
+                    let evaluated = evaluate_expr(
+                        init,
+                        env,
+                        init_functions.view(local_functions),
+                        init_classes,
+                        local_enums,
+                        impl_methods,
+                    );
                     if strict {
                         if let Err(err) = evaluated {
                             return Err(err);
@@ -703,7 +715,14 @@ pub(super) fn process_imports_and_assignments(
                     // the module's own functions ("variable not found"), see
                     // interpreter_fd_ownership_private_module_globals_not_linked_2026-08-12.
                     if let Ok(Value::Int(n)) =
-                        evaluate_expr(&size_expr, env, local_functions, local_classes, local_enums, impl_methods)
+                        evaluate_expr(
+                            &size_expr,
+                            env,
+                            init_functions.view(local_functions),
+                            local_classes,
+                            local_enums,
+                            impl_methods,
+                        )
                     {
                         if n >= 0 {
                             let zero = crate::interpreter::fixed_array_zero_element(element.as_ref());
@@ -722,7 +741,7 @@ pub(super) fn process_imports_and_assignments(
                     // construction, never nil. Classes/enums were registered in
                     // the first pass, so later-declared and imported types resolve.
                     if let Some(value) = crate::interpreter::node_exec_noinit_named_type_default_decl(
-                        stmt, env, local_functions, local_classes, local_enums, impl_methods,
+                        stmt, env, init_functions.view(local_functions), local_classes, local_enums, impl_methods,
                     ) {
                         env.insert(name.clone(), value.clone());
                         exports.insert(name.clone(), value.clone());
@@ -736,7 +755,7 @@ pub(super) fn process_imports_and_assignments(
                 let value = evaluate_expr(
                     &stmt.value,
                     env,
-                    local_functions,
+                    init_functions.view(local_functions),
                     local_classes,
                     local_enums,
                     impl_methods,
@@ -752,7 +771,7 @@ pub(super) fn process_imports_and_assignments(
                 let value = evaluate_expr(
                     &stmt.value,
                     env,
-                    local_functions,
+                    init_functions.view(local_functions),
                     local_classes,
                     local_enums,
                     impl_methods,
@@ -766,7 +785,14 @@ pub(super) fn process_imports_and_assignments(
                 // Evaluate module-level assignments
                 if let Expr::Identifier(name) = &stmt.target {
                     let evaluated =
-                        evaluate_expr(&stmt.value, env, local_functions, local_classes, local_enums, impl_methods);
+                        evaluate_expr(
+                            &stmt.value,
+                            env,
+                            init_functions.view(local_functions),
+                            local_classes,
+                            local_enums,
+                            impl_methods,
+                        );
                     if strict {
                         if let Err(err) = evaluated {
                             return Err(err);
@@ -781,7 +807,14 @@ pub(super) fn process_imports_and_assignments(
                     }
                 } else if strict {
                     let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
-                    crate::interpreter::exec_node(item, env, local_functions, init_classes, local_enums, impl_methods)?;
+                    crate::interpreter::exec_node(
+                        item,
+                        env,
+                        init_functions.view(local_functions),
+                        init_classes,
+                        local_enums,
+                        impl_methods,
+                    )?;
                 }
             }
             // Top-level statements (`print ...`, `if`, loops): the eager lane runs
@@ -798,7 +831,14 @@ pub(super) fn process_imports_and_assignments(
                 if strict && !is_main_call(item) =>
             {
                 let init_classes = init_classes_view(&mut init_classes_cache, local_classes, global_classes);
-                crate::interpreter::exec_node(item, env, local_functions, init_classes, local_enums, impl_methods)?;
+                crate::interpreter::exec_node(
+                    item,
+                    env,
+                    init_functions.view(local_functions),
+                    init_classes,
+                    local_enums,
+                    impl_methods,
+                )?;
             }
             Node::ExportUseStmt(export_stmt) => {
                 init_classes_cache = None;
@@ -874,6 +914,27 @@ fn is_main_call(item: &Node) -> bool {
     )
 }
 
+type InitFunctions = HashMap<String, Arc<FunctionDef>>;
+
+#[derive(Default)]
+struct InitializerFunctions {
+    selected: InitFunctions,
+    merged: Option<InitFunctions>,
+}
+
+impl InitializerFunctions {
+    fn view<'a>(&'a mut self, local: &'a mut InitFunctions) -> &'a mut InitFunctions {
+        if self.selected.is_empty() {
+            return local;
+        }
+        self.merged.get_or_insert_with(|| {
+            let mut merged = self.selected.clone();
+            merged.extend(local.iter().map(|(name, def)| (name.clone(), Arc::clone(def))));
+            merged
+        })
+    }
+}
+
 fn init_classes_view<'a>(
     cache: &'a mut Option<HashMap<String, Arc<ClassDef>>>,
     local_classes: &HashMap<String, Arc<ClassDef>>,
@@ -890,6 +951,7 @@ fn init_classes_view<'a>(
 fn process_use_stmt(
     use_stmt: &simple_parser::ast::UseStmt,
     selective: &mut crate::interpreter::interpreter_eval::SelectiveFunctions,
+    init_functions: &mut InitializerFunctions,
     module_path: Option<&Path>,
     env: &mut Env,
     global_functions: &mut HashMap<String, Arc<simple_parser::ast::FunctionDef>>,
@@ -1020,6 +1082,10 @@ fn process_use_stmt(
                             if let Some(export_value) = view.get(source_name) {
                                 if let Some(owner) = &source_owner {
                                     selective.bind(local_name, owner, &export_value)?;
+                                }
+                                if let Value::Function { def, .. } = &export_value {
+                                    init_functions.selected.insert(local_name.clone(), Arc::clone(def));
+                                    init_functions.merged = None;
                                 }
                                 record_import_binding(module_path, local_name, source_owner.as_ref(), source_name);
                                 // Only ALIASED items get explicit env/export
