@@ -529,6 +529,46 @@ Rebased evidence:
 Release had set this bug to "fixed". It is reset to `verification_pending`:
 the seed is not redeployed, and the open list below stands.
 
+## Fable final review (2026-12-13): transitive holder aliases
+
+At `2d0b8a68a41` the holder-alias tracking was one level deep. That left
+five shapes where #16705 was right and this branch was wrong, all from
+review7 p2:
+
+- `r2 = rows; r3 = r2; r3[0][0] = 9` changed `c`;
+- the same with `r3[0].push(4)`;
+- the reassignment form;
+- `r2 = first(rows)`;
+- `rows.push(c)` followed by a two-level alias.
+
+`holder_names` is now a fixpoint over rebinding chains. It also treats the
+non-scalar result of a call that takes a tracked holder as an alias. A
+holder probe is no longer ended by rebinding statements.
+
+Rebased onto release. Seed sha256 `0cd1278d7ee76ac4`, from `2dbbfe23492`.
+
+- `cargo check` is clean.
+- `mir::lower::tests` passes 988/988, including pins for the 5 repros and
+  a struct alias chain.
+- `stored_array_values` passes 7/7.
+- `stored_array_value_semantics_spec` passes 2/2, with `alias_chain=`
+  asserted on the JIT.
+- The probe output is byte-identical between the JIT and the interpreter.
+
+review7 `run.sh` over p2 and p: 0 lines where #16705 is right and this
+branch is wrong. The lines that are wrong on both seeds are holder-alias
+sharing; see the open list.
+
+RSS:
+
+| probe | deployed | this branch | notes |
+|---|---|---|---|
+| l4 | 34.4 MB | 41.8 MB | |
+| n_alias_other | 29.9 MB | 37.8 MB | |
+| w_lit_store | 30.3 MB | 37.7 MB | |
+| q3_rss_rows_alias | 35.4 MB | 43.0–43.6 MB | no copy planned; within the ~7–9 MB binary baseline offset (#16705: 2095 MB) |
+| w1 | — | 2139.9–2140.5 MB | #16705 2139.4–2139.6 MB: same copy count, 0.04% binary noise |
+
 ## Open after this fix
 
 These are not paid for with never-freed copies:
