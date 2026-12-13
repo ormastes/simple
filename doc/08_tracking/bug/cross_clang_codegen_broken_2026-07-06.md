@@ -100,3 +100,14 @@ Rebuild the cross clang with assertions enabled to capture the failing
 backend assertion, or bisect the LLVM backend/target config for the
 `x86_64-unknown-simpleos` triple that diverges from the host build. Until
 then, all Phase 4 codegen must route through host clang.
+
+### 2026-12-13 ring-3 compiler selection
+
+The hello build could select the known-bad driver from the cross linker
+directory when that directory came first on PATH. A filesystem fixture
+reproduced invocation of that driver. The script now skips that file and
+its aliases, invokes the next clang-20 and uses the selected path for its
+receipt. With only the cross driver present, selection fails before codegen.
+Both isolated driver-selection cases passed with compiler stand-ins.
+The cross compiler artifact is unavailable locally. Its backend abort and
+the end-to-end guest run remain unverified.
