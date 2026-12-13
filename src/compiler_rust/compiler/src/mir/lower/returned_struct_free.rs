@@ -711,7 +711,7 @@ pub(super) fn is_direct_scalar_some(e: &HirExpr) -> bool {
         return false;
     };
     (name == "Some" || MirLowerer::split_enum_qualified_name(name) == Some(("Option", "Some")))
-        && matches!(args.as_slice(), [arg] if scalar_payload(arg.ty))
+        && matches!(args.as_slice(), [arg] if is_direct_scalar_option_payload(arg.ty))
 }
 
 pub(super) fn is_direct_float_some(e: &HirExpr) -> bool {
@@ -857,6 +857,10 @@ pub(super) fn scalar_payload(ty: TypeId) -> bool {
         ty,
         TypeId::BOOL | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32
     )
+}
+
+pub(super) fn is_direct_scalar_option_payload(ty: TypeId) -> bool {
+    scalar_payload(ty) || ty == TypeId::U64
 }
 
 /// Functions whose every result is a freshly built `Result`/`Option` whose
@@ -2071,7 +2075,10 @@ fn scalar_option_local_is_private(body: &[HirStmt], after_binding: &[HirStmt], l
     visit_exprs(after_binding, &mut |expr| {
         if let HirExprKind::BuiltinCall { name, args } = &expr.kind {
             let reads_option = VARIANT_TESTS.contains(&name.as_str())
-                || (name == "rt_unwrap_or_trap" && args.len() == 1);
+                || (name == "rt_unwrap_or_trap"
+                    && args.len() == 1
+                    && (is_direct_scalar_option_payload(expr.ty)
+                        || matches!(expr.ty, TypeId::F64 | TypeId::F32)));
             if reads_option && matches!(args.first().map(|arg| &arg.kind), Some(HirExprKind::Local(i)) if *i == local) {
                 reads += 1;
             }

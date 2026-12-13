@@ -1662,11 +1662,17 @@ pub(super) fn eval_op_expr(
                     let negate = matches!(op, BinOp::NotIn);
                     let result = match right_val {
                         Value::Array(arr) => {
-                            use crate::interpreter::numeric_array::{float_integer_eq, static_kind, NumericKind};
-                            let typed_lookup = static_kind(right, env, functions, classes).and_then(|kind| kind.float_element()).is_some()
-                                && static_kind(left, env, functions, classes) == Some(NumericKind::INTEGER);
-                            let found = if typed_lookup {
-                                arr.iter().any(|item| float_integer_eq(item, &left_val) == Some(true))
+                            let found = if !arr.is_empty() && matches!(left_val, Value::Int(_) | Value::UInt { .. }) {
+                                use crate::interpreter::numeric_array::{float_integer_eq, static_kind, NumericKind};
+                                let typed_lookup = static_kind(right, env, functions, classes)
+                                    .and_then(|kind| kind.float_element())
+                                    .is_some()
+                                    && static_kind(left, env, functions, classes) == Some(NumericKind::INTEGER);
+                                if typed_lookup {
+                                    arr.iter().any(|item| float_integer_eq(item, &left_val) == Some(true))
+                                } else {
+                                    arr.contains(&left_val)
+                                }
                             } else {
                                 arr.contains(&left_val)
                             };

@@ -91,7 +91,7 @@ mod tests {
     }
 }
 
-fn has_narrow_integer_payload(declared: &simple_parser::ast::Type) -> bool {
+pub(crate) fn has_narrow_integer_payload(declared: &simple_parser::ast::Type) -> bool {
     use simple_parser::ast::Type;
     match declared {
         Type::Optional(inner) | Type::Array { element: inner, .. } => has_narrow_integer_payload(inner),

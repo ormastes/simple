@@ -116,6 +116,47 @@ fn reject_typed_literal_arg(expr: &Expr, param: &Parameter) -> Option<CompileErr
     ))
 }
 
+fn expr_may_have_literal_mismatch(expr: &Expr) -> bool {
+    match expr {
+        Expr::Integer(_)
+        | Expr::TypedInteger(..)
+        | Expr::Float(_)
+        | Expr::TypedFloat(..)
+        | Expr::String(_)
+        | Expr::TypedString(..)
+        | Expr::FString { .. }
+        | Expr::Array(_)
+        | Expr::ArrayRepeat { .. }
+        | Expr::Tuple(_)
+        | Expr::Dict(_)
+        | Expr::Nil => true,
+        Expr::Unary {
+            op: UnaryOp::Neg | UnaryOp::BitNot,
+            operand,
+        } => matches!(non_bool_literal_arg_kind(operand.as_ref()), Some("integer" | "float")),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_may_have_literal_mismatch(then_branch)
+                || else_branch.as_deref().is_some_and(expr_may_have_literal_mismatch)
+        }
+        Expr::Match { arms, .. } => arms.iter().any(|arm| match arm.body.statements.last() {
+            Some(simple_parser::ast::Node::Expression(value)) => expr_may_have_literal_mismatch(value),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+fn param_may_reject_literal(param: &Parameter) -> bool {
+    let Some(ty) = param.ty.as_ref() else {
+        return false;
+    };
+    matches!(ty, Type::Simple(n) if n == "bool") || crate::impl_duplicate_check::has_narrow_integer_payload(ty)
+}
+
 /// Static literal admission pre-scan:
 /// mirror the binding cursor so a literal non-bool argument at a `bool`
 /// parameter is rejected BEFORE any argument is evaluated. Spreads fan out per
@@ -126,7 +167,11 @@ pub(crate) fn reject_typed_literal_args(
     params_to_bind: &[&Parameter],
     named_params: &std::collections::HashSet<&str>,
 ) -> Result<(), CompileError> {
-    if args.iter().any(|a| matches!(a.value, Expr::Spread(_))) {
+    if args.is_empty()
+        || !args.iter().any(|a| expr_may_have_literal_mismatch(&a.value))
+        || !params_to_bind.iter().any(|p| param_may_reject_literal(p))
+        || args.iter().any(|a| matches!(a.value, Expr::Spread(_)))
+    {
         return Ok(());
     }
     let mut admission_idx = 0usize;
@@ -163,16 +208,31 @@ pub(crate) fn reject_typed_literal_args_with_self(
     args: &[Argument],
     skip_self: bool,
 ) -> Result<(), CompileError> {
-    if args.is_empty() || args.iter().any(|a| matches!(a.value, Expr::Spread(_))) {
+    if args.is_empty()
+        || !args.iter().any(|a| expr_may_have_literal_mismatch(&a.value))
+        || args.iter().any(|a| matches!(a.value, Expr::Spread(_)))
+    {
+        return Ok(());
+    }
+    let mut has_candidate_param = false;
+    for param in params {
+        if skip_self && param.name == METHOD_SELF {
+            continue;
+        }
+        if param.variadic {
+            return Ok(());
+        }
+        if param_may_reject_literal(param) {
+            has_candidate_param = true;
+        }
+    }
+    if !has_candidate_param {
         return Ok(());
     }
     let params_to_bind: Vec<&Parameter> = params
         .iter()
         .filter(|p| !(skip_self && p.name == METHOD_SELF))
         .collect();
-    if params_to_bind.iter().any(|p| p.variadic) {
-        return Ok(());
-    }
     let named_params: std::collections::HashSet<&str> = args.iter().filter_map(|a| a.name.as_deref()).collect();
     reject_typed_literal_args(args, &params_to_bind, &named_params)
 }
@@ -1243,5 +1303,63 @@ mod scalar_array_param_tests {
             }
             other => panic!("pts became {other:?}"),
         }
+    }
+
+    fn parse_call_args(call_src: &str) -> Vec<Argument> {
+        let parsed = simple_parser::Parser::new(call_src).parse().expect("fixture");
+        match parsed.items.first() {
+            Some(simple_parser::ast::Node::Expression(Expr::Call { args, .. })) => args.clone(),
+            other => panic!("expected call expr in `{call_src}`, got {other:?}"),
+        }
+    }
+
+    fn parse_expr_arg(expr_src: &str) -> Vec<Argument> {
+        let src = format!("val _v = {expr_src}\n");
+        let parsed = simple_parser::Parser::new(&src).parse().expect("expr fixture");
+        let Some(simple_parser::ast::Node::Let(let_stmt)) = parsed.items.first() else {
+            panic!("expected let stmt for `{expr_src}`");
+        };
+        vec![Argument {
+            name: None,
+            value: let_stmt.value.clone().expect("initializer"),
+            span: Span::new(0, 0, 1, 1),
+            label: None,
+        }]
+    }
+
+    #[test]
+    fn literal_precheck_covers_unary_if_match_and_skips_non_literals() {
+        let non_lit = parse_call_args("f(x, true, g(1))");
+        assert!(!non_lit.iter().any(|a| expr_may_have_literal_mismatch(&a.value)));
+
+        for src in ["f(1)", "f(-1)", "f(~0)", "f(\"hi\")", "f([1])", "f(nil)"] {
+            let args = parse_call_args(src);
+            assert!(
+                expr_may_have_literal_mismatch(&args[0].value),
+                "expected precheck true for `{src}`"
+            );
+        }
+        let if_args = parse_call_args("f(if cond: 300 else: x)");
+        assert!(expr_may_have_literal_mismatch(&if_args[0].value));
+        let match_args = parse_expr_arg("match z:\n    case 1:\n        300");
+        assert!(expr_may_have_literal_mismatch(&match_args[0].value));
+
+        let plain_params = vec![
+            param("self", Some(Type::Simple("bool".into()))),
+            param("n", Some(Type::Simple("i64".into()))),
+            param("s", Some(Type::Simple("text".into()))),
+        ];
+        assert!(reject_typed_literal_args_with_self(&plain_params, &parse_call_args("f(1, \"ok\")"), true).is_ok());
+
+        let bool_params = vec![param("flag", Some(Type::Simple("bool".into())))];
+        assert!(reject_typed_literal_args_with_self(&bool_params, &parse_call_args("f(1)"), false).is_err());
+        assert!(reject_typed_literal_args_with_self(&bool_params, &parse_call_args("f(-1)"), false).is_err());
+        assert!(reject_typed_literal_args_with_self(&bool_params, &parse_call_args("f(true)"), false).is_ok());
+
+        let u8_params = vec![param("byte", Some(Type::Simple("u8".into())))];
+        assert!(reject_typed_literal_args_with_self(&u8_params, &parse_call_args("f(255)"), false).is_ok());
+        assert!(reject_typed_literal_args_with_self(&u8_params, &parse_call_args("f(300)"), false).is_err());
+        assert!(reject_typed_literal_args_with_self(&u8_params, &if_args, false).is_err());
+        assert!(reject_typed_literal_args_with_self(&u8_params, &match_args, false).is_err());
     }
 }

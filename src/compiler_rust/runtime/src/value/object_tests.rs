@@ -930,6 +930,29 @@ fn closure_unscoped_answers_zero_for_a_scope_owned_closure() {
 }
 
 #[test]
+fn option_release_local_reclaims_wide_int_and_uint_payload_boxes() {
+    use super::{rt_option_release_local, rt_option_some, HeapObjectType};
+
+    let wide_i = RuntimeValue::from_int((1i64 << 62) + 7);
+    assert_eq!(wide_i.heap_type(), Some(HeapObjectType::Int));
+    let opt_i = rt_option_some(wide_i);
+    assert_eq!(opt_i.heap_type(), Some(HeapObjectType::Enum));
+    assert_eq!(rt_option_release_local(opt_i), 1);
+    assert_eq!(opt_i.heap_type(), None);
+    assert_eq!(wide_i.heap_type(), None);
+    assert_eq!(rt_option_release_local(opt_i), 0);
+
+    let wide_u = RuntimeValue::from_u64(42u64);
+    assert_eq!(wide_u.heap_type(), Some(HeapObjectType::UInt));
+    let opt_u = rt_option_some(wide_u);
+    assert_eq!(opt_u.heap_type(), Some(HeapObjectType::Enum));
+    assert_eq!(rt_option_release_local(opt_u), 1);
+    assert_eq!(opt_u.heap_type(), None);
+    assert_eq!(wide_u.heap_type(), None);
+    assert_eq!(rt_option_release_local(opt_u), 0);
+}
+
+#[test]
 fn raw_f64_option_flag_formats_and_boxes_for_any() {
     use super::{
         rt_box_tagged_option_for_any, rt_enum_id, rt_option_float_bits, rt_option_float_pack, rt_option_float_tag,

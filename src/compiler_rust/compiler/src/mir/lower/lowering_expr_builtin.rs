@@ -515,10 +515,9 @@ impl<'a> MirLowerer<'a> {
             self.defer_accessor_unbox = previous;
             let arg_reg = arg_reg?;
             let owned_option = if name == "rt_unwrap_or_trap"
-                && matches!(
-                    expr_ty,
-                    TypeId::I64 | TypeId::I32 | TypeId::BOOL | TypeId::F64 | TypeId::F32
-                ) {
+                && (super::returned_struct_free::is_direct_scalar_option_payload(expr_ty)
+                    || matches!(expr_ty, TypeId::F64 | TypeId::F32))
+            {
                 self.confirm_explicit_option_temporary(&args[0], arg_reg)?
             } else {
                 None
@@ -535,7 +534,10 @@ impl<'a> MirLowerer<'a> {
                 dest
             })?;
             if let (Some(value), Some(owner)) = (owned_option, owner) {
-                self.emit_release_if_owner_live(owner, |lowerer| lowerer.emit_option_box_release(value))?;
+                // Keep empty here — release runs after `raw_result` is unboxed below
+                // because `rt_option_release_local` also frees wide HeapInt/HeapUInt
+                // payloads that `raw_result` still references.
+                let _ = (value, owner);
             }
 
             // If the expected type is known to be a native int/float, unbox now.
@@ -553,8 +555,8 @@ impl<'a> MirLowerer<'a> {
             );
             let needs_float_unbox = matches!(expr_ty, TypeId::F32 | TypeId::F64);
 
-            if expr_ty == TypeId::U64 {
-                return self.unbox_u64_runtime_value(raw_result);
+            let unboxed = if expr_ty == TypeId::U64 {
+                self.unbox_u64_runtime_value(raw_result)?
             } else if needs_int_unbox {
                 // FR-DRIVER-0002b: narrow after UnboxInt so the dest VReg gets
                 // stamped with the correct narrow TypeId (U8/U16/U32/I8/I16/I32).
@@ -568,7 +570,7 @@ impl<'a> MirLowerer<'a> {
                     // U64/I64/BOOL: keep i64-typed unboxed VReg unchanged.
                     _ => (0, None),
                 };
-                return self.with_func(|func, current_block| {
+                self.with_func(|func, current_block| {
                     let unboxed = func.new_vreg();
                     let narrowed_opt = signed_opt.map(|_| func.new_vreg());
                     let block = func.block_mut(current_block).unwrap();
@@ -589,7 +591,7 @@ impl<'a> MirLowerer<'a> {
                     } else {
                         unboxed
                     }
-                });
+                })?
             } else if expr_ty == TypeId::F64 {
                 // Enum f64 payloads are stored RAW in the enum's 64-bit payload
                 // slot: every construct site (Some/Ok/Err and user-enum
@@ -613,7 +615,7 @@ impl<'a> MirLowerer<'a> {
                 //     use (`coerce_value_to_type`); without this stamp the value
                 //     stays i64 and the `==` compare / return mis-handles it;
                 //   - MIR interpreter: identity.
-                return self.with_func(|func, current_block| {
+                self.with_func(|func, current_block| {
                     let casted = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
                     block.instructions.push(MirInst::Cast {
@@ -623,13 +625,13 @@ impl<'a> MirLowerer<'a> {
                         to_ty: TypeId::F64,
                     });
                     casted
-                });
+                })?
             } else if needs_float_unbox {
                 // F32 enum payloads keep the existing tagged path. Their
                 // construct-side representation (f32 stored via a separate
                 // coercion) is a distinct concern from the f64 precision leak
                 // and is out of scope here.
-                return self.with_func(|func, current_block| {
+                self.with_func(|func, current_block| {
                     let unboxed = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
                     block.instructions.push(MirInst::UnboxFloat {
@@ -637,11 +639,15 @@ impl<'a> MirLowerer<'a> {
                         value: raw_result,
                     });
                     unboxed
-                });
+                })?
             } else {
                 // Strings, arrays, objects are already valid as RuntimeValue pointers
-                return Ok(raw_result);
+                raw_result
+            };
+            if let (Some(value), Some(owner)) = (owned_option, owner) {
+                self.emit_release_if_owner_live(owner, |lowerer| lowerer.emit_option_box_release(value))?;
             }
+            return Ok(unboxed);
         }
 
         // Special handling for join
