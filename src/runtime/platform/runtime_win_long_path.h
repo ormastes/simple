@@ -42,20 +42,41 @@
 
 /* Match the Git Bash /tmp mount before CRT or Win32 file operations.
  * Input is length-delimited. Return 0 for a different mount, 1 for a
- * complete rewrite, -1 when the destination cannot hold the mapped path. */
+ * complete rewrite, -1 on conversion or capacity failure. */
 static inline int rt_win_map_tmp(const char* path, size_t len, char* out, size_t cap) {
     if (len < 4 || memcmp(path, "/tmp", 4) || (len > 4 && path[4] != '/')) return 0;
-    const char* temp = getenv("TEMP");
-    if (!temp || !*temp) return 0;
-    size_t base = strlen(temp);
-    while (base && (temp[base - 1] == '/' || temp[base - 1] == '\\')) --base;
-    if (!base) return 0;
-    size_t tail = len - 4;
+    /* Narrow getenv uses the CRT code page, while the file adapters expect
+     * UTF-8. Read the Windows environment directly, including long paths. */
+    wchar_t local[260];
+    wchar_t* temp = local;
+    DWORD n = GetEnvironmentVariableW(L"TEMP", local, 260);
+    if (!n) return 0;
+    if (n >= 260) {
+        DWORD size = n; /* Required wide characters, including the terminator. */
+        temp = (wchar_t*)malloc((size_t)size * sizeof(wchar_t));
+        if (!temp) return -1;
+        n = GetEnvironmentVariableW(L"TEMP", temp, size);
+        if (!n || n >= size) {
+            free(temp);
+            return -1;
+        }
+    }
+    DWORD end = n;
+    while (end && (temp[end - 1] == L'/' || temp[end - 1] == L'\\')) --end;
+    if (!end) {
+        if (temp != local) free(temp);
+        return 0;
+    }
     /* C: alone denotes the drive's current directory, not its root. */
-    int root = !tail && base == 2 && temp[1] == ':' && temp[base] != 0;
-    if (base >= cap || tail + root >= cap - base) return -1;
-    memcpy(out, temp, base);
-    if (root) out[base++] = '\\';
+    if (len == 4 && end == 2 && temp[1] == L':' && n > end) temp[end++] = L'\\';
+    temp[end] = 0;
+    size_t tail = len - 4;
+    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, temp, -1, NULL, 0, NULL, NULL);
+    int ok = bytes > 0 && (size_t)bytes <= cap && tail <= cap - (size_t)bytes &&
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, temp, -1, out, bytes, NULL, NULL) == bytes;
+    if (temp != local) free(temp);
+    if (!ok) return -1;
+    size_t base = (size_t)bytes - 1;
     memcpy(out + base, path + 4, tail);
     out[base + tail] = '\0';
     return 1;
