@@ -967,7 +967,14 @@ fn try_typed_float_fold<M: Module>(
     let candidates: Vec<_> = raw_lambda_candidates(ctx, &[TypeId::F64, TypeId::F64], TypeId::F64)
         .into_iter()
         .filter_map(|(boxed, body)| {
-            let sig = &ctx.module.declarations().get_function_decl(body).signature;
+            let declarations = ctx.module.declarations();
+            let body_decl = declarations.get_function_decl(body);
+            if !matches!(body_decl.linkage, Linkage::Local | Linkage::Hidden | Linkage::Export)
+                || declarations.get_function_decl(boxed).linkage != Linkage::Local
+            {
+                return None;
+            }
+            let sig = &body_decl.signature;
             let [context, acc, item] = sig.params.as_slice() else { return None };
             let [result] = sig.returns.as_slice() else { return None };
             let carrier = |p: &AbiParam| p.purpose == ArgumentPurpose::Normal && matches!(p.value_type, types::I64 | types::F64);

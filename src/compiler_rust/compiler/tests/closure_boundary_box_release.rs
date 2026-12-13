@@ -1580,6 +1580,7 @@ fn typed_float_fold_links_the_generated_object_to_the_c_runtime() {
 extern fn fold_probe_check(answer: any) -> i64
 extern fn fold_probe_zero_init() -> i64
 extern fn fold_probe_unknown() -> i64
+extern fn fold_probe_keep(other: fn(f64, f64) -> f64) -> i64
 extern fn fold_probe_observe() -> i64
 
 fn observed_sum(acc: f64, item: f64) -> f64:
@@ -1587,6 +1588,8 @@ fn observed_sum(acc: f64, item: f64) -> f64:
     acc + item
 
 fn fold_unknown(items: [f64], initial: f64, op: fn(f64, f64) -> f64) -> f64:
+    val other: fn(f64, f64) -> f64 = \x, y: x - y
+    fold_probe_keep(other)
     items.reduce(initial, op)
 
 fn main() -> i64:
@@ -1612,7 +1615,7 @@ fn main() -> i64:
     let binary = dir.path().join("fold");
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typed_float_fold.c");
     let link = Command::new("clang").args(["-std=gnu11", "-O1", "-ffunction-sections", "-fdata-sections", "-no-pie"])
-        .arg(fixture).arg(obj).args(["-Wl,--gc-sections", "-Wl,--wrap=rt_typed_f64_at", "-Wl,--wrap=rt_array_reduce", "-lm", "-lpthread", "-o"]).arg(&binary)
+        .arg(fixture).arg(obj).args(["-Wl,--gc-sections", "-Wl,--wrap=rt_typed_f64_at", "-Wl,--wrap=rt_array_reduce", "-Wl,--wrap=rt_value_float", "-lm", "-lpthread", "-o"]).arg(&binary)
         .output().unwrap();
     assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
     let run = Command::new(binary).output().unwrap();
