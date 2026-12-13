@@ -37,7 +37,22 @@ ELF_CANDIDATE=$OUT/hello_fs.elf.candidate.$$
 mkdir -p "$OUT"
 trap 'rm -f "$IMAGE_CANDIDATE" "$RECEIPT_CANDIDATE" "$OBJECT_CANDIDATE" "$ELF_CANDIDATE"' EXIT HUP INT TERM
 
-for command_name in clang-20 sha256sum awk readelf; do
+# The cross linker shares a directory with the clang-20 that aborts during
+# codegen. Skip that executable (including aliases) even if first on PATH.
+remaining_path=$PATH:
+HOST_CLANG=
+while [ -n "$remaining_path" ]; do
+    directory=${remaining_path%%:*}
+    remaining_path=${remaining_path#*:}
+    candidate=${directory:-.}/clang-20
+    [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+    [ "$candidate" -ef "${LLD%/*}/clang-20" ] && continue
+    HOST_CLANG=$candidate
+    break
+done
+[ -n "$HOST_CLANG" ] || fail "missing host clang-20 on PATH (cross clang excluded)"
+
+for command_name in sha256sum awk readelf; do
     command -v "$command_name" >/dev/null 2>&1 || fail "missing tool: $command_name"
 done
 [ -x "$LLD" ] || fail "missing cross ld.lld: $LLD"
@@ -49,7 +64,7 @@ done
 rm -f "$RECEIPT" "$IMAGE_CANDIDATE" "$RECEIPT_CANDIDATE" "$OBJECT_CANDIDATE" "$ELF_CANDIDATE"
 
 echo "[clang-hello] 1/4 compile+link $SRC with clang (freestanding, entry 0x10000000)"
-clang-20 --target=x86_64-unknown-simpleos --sysroot="$SR" -ffreestanding \
+"$HOST_CLANG" --target=x86_64-unknown-simpleos --sysroot="$SR" -ffreestanding \
     -fno-stack-protector -nostdlib -static -O0 -c "$SRC" -o "$OBJECT_CANDIDATE"
 "$LLD" -T "$SR/share/simpleos/simpleos.ld" -e _start "$OBJECT_CANDIDATE" -o "$ELF_CANDIDATE"
 [ -s "$ELF_CANDIDATE" ] || fail "link produced no executable"
@@ -90,8 +105,8 @@ fi
     echo target=x86_64-unknown-simpleos
     echo filesystem=fat32
     echo source_sha256="$(sha "$SRC")"
-    echo clang_path="$(command -v clang-20)"
-    echo clang_sha256="$(sha "$(command -v clang-20)")"
+    echo clang_path="$HOST_CLANG"
+    echo clang_sha256="$(sha "$HOST_CLANG")"
     echo lld_path="$LLD"
     echo lld_sha256="$(sha "$LLD")"
     echo linker_script_sha256="$(sha "$SR/share/simpleos/simpleos.ld")"
