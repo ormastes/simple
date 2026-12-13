@@ -289,6 +289,18 @@ impl Lowerer {
             }
         }
 
+        // Builtin length is a property alias for length(). Reuse the
+        // lowered receiver so calls in the receiver execute exactly once.
+        // Nominal structs retain their own length field.
+        if field == "length"
+            && matches!(
+                self.module.types.get(recv_hir.ty),
+                Some(HirType::String | HirType::Array { .. } | HirType::Dict { .. })
+            )
+        {
+            return self.lower_method_call_on_hir_receiver(*recv_hir, field, &[], &[], None, ctx);
+        }
+
         // Erased record unit: `.value` on the scalar is the identity.
         if field == "value"
             && !self.record_unit_scalars.is_empty()
