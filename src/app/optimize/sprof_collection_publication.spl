@@ -103,8 +103,24 @@ fn _publication_parent(path: text) -> text:
 fn _publication_invalid(generation: i64, reason: text) -> SprofPublicationHead:
     SprofPublicationHead(status: "invalid", generation: generation, body: "", cohorts: [], reason: reason)
 
-fn sprof_publication_envelope(generation: i64, cohorts: [text], body: text) -> text:
-    "publication;schema={SPROF_PUBLICATION_SCHEMA};generation={generation};cohorts={cohorts.join(",")};digest={sha256_text(body)}\n{body}"
+fn sprof_publication_envelope(generation: i64, cohorts: [text], body: text, base: text) -> text:
+    """`base` records what P held before the chain: g1 carries the sha256 of
+    the pre-chain plain profile or "none" when there was none; later
+    generations carry "chain". It lets an append accept a P that a crash
+    between the g1 commit and its materialization left untouched."""
+    "publication;schema={SPROF_PUBLICATION_SCHEMA};generation={generation};cohorts={cohorts.join(",")};digest={sha256_text(body)};base={base}\n{body}"
+
+fn _publication_base_valid(generation: i64, base: text) -> bool:
+    if generation > 1:
+        return base == "chain"
+    if base == "none":
+        return true
+    if base.len() != 64:
+        return false
+    for ch in base.chars():
+        if not "0123456789abcdef".contains(ch):
+            return false
+    true
 
 fn sprof_publication_parse_generation(content: text, generation: i64) -> SprofPublicationHead:
     """Admit one generation file only when its envelope and digest verify."""
@@ -113,8 +129,9 @@ fn sprof_publication_parse_generation(content: text, generation: i64) -> SprofPu
         return _publication_invalid(generation, "envelope_missing")
     val line = content.substring(0, newline)
     val body = content.substring(newline + 1, content.byte_len())
-    if not line.starts_with("publication;") or line.split(";").len() != 5 or
-            _publication_field(line, "schema") != SPROF_PUBLICATION_SCHEMA:
+    if not line.starts_with("publication;") or line.split(";").len() != 6 or
+            _publication_field(line, "schema") != SPROF_PUBLICATION_SCHEMA or
+            not _publication_base_valid(generation, _publication_field(line, "base")):
         return _publication_invalid(generation, "envelope_invalid")
     if (_publication_field(line, "generation").to_i64() ?? -1) != generation:
         return _publication_invalid(generation, "generation_mismatch")
@@ -167,12 +184,19 @@ fn sprof_publication_profile_divergence(path: text, head_generation: i64) -> tex
     """"" when P holds the body of some published generation, else the reason.
 
     P may lag the head (a publisher between commit and materialize), so any
-    generation's body is accepted. A P edited, corrupted or deleted outside
-    the owner is refused for append instead of being silently replaced by the
-    chain, preserving its bytes for inspection."""
+    generation's body is accepted, and so is the pre-chain state g1 recorded
+    (its plain profile bytes, or no file when it had none): a crash between
+    the g1 commit and its materialization leaves exactly that. A P edited,
+    corrupted or deleted outside the owner is refused for append instead of
+    being silently replaced by the chain, preserving its bytes for inspection."""
+    val g1 = file_read(sprof_publication_generation_path(path, 1))
+    val g1_newline = g1.index_of("\n") ?? -1
+    val base = if g1_newline > 0: _publication_field(g1.substring(0, g1_newline), "base") else: ""
     if not file_exists(path):
-        return "profile_missing"
+        return if base == "none": "" else: "profile_missing"
     val digest = sha256_text(file_read(path))
+    if base == digest:
+        return ""
     var generation = head_generation
     while generation >= 1:
         val content = file_read(sprof_publication_generation_path(path, generation))
@@ -217,9 +241,10 @@ fn sprof_publication_prepare(
         return _publication_refused(path, cohort, "cohort_limit")
     cohorts.push(cohort)
     val generation = head.generation + 1
+    val base = if generation > 1: "chain" else: if head.status == "legacy": sha256_text(head.body) else: "none"
     SprofPublicationPlan(
         status: "ready", reason: "", path: path, generation: generation, cohort: cohort,
-        envelope: sprof_publication_envelope(generation, cohorts, body))
+        envelope: sprof_publication_envelope(generation, cohorts, body, base))
 
 fn sprof_publication_stage(plan: SprofPublicationPlan) -> text:
     """Write a plan into a fresh private staging directory; "" on failure.
@@ -270,8 +295,10 @@ fn sprof_publication_publish(
         if last.status != "conflict":
             break
     if last.status == "published" or last.status == "already_published":
+        # The commit already landed; a failed materialization leaves P at a
+        # state the next append accepts and the next publisher rewrites.
         if sprof_publication_materialize(path, last.generation) < last.generation:
-            return SprofPublicationResult(status: "stage_failed", generation: last.generation, reason: "materialize_failed")
+            return SprofPublicationResult(status: last.status, generation: last.generation, reason: "materialize_deferred")
     last
 
 export SprofPublicationHead, SprofPublicationPlan, SprofPublicationResult

@@ -198,9 +198,10 @@ describe "collection profile publication owner":
         dir_remove_all(root)
 
     it "refuses to append over a profile edited or deleted outside the owner":
-        step("Publish once, then corrupt the consumer profile file by hand")
+        step("Start from a plain profile, publish once, then corrupt the consumer profile file by hand")
         val root = _pub_root("diverged")
         val path = root + "/profile.sprof"
+        expect(sprof_write_collection_profile_file(path, MODULE, WORKLOAD, [], [sprof_collection_record_from_set(_pub_capture(2, 1))])).to_be(true)
         expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-1", _pub_body(_pub_capture(2, 2)), true, 4).status).to_equal("published")
         val corrupt = "header;schema=sprof-v2;module={MODULE};workload={WORKLOAD}\ncollection;sample=0;site=invalid"
         expect(file_write(path, corrupt)).to_be(true)
@@ -216,6 +217,32 @@ describe "collection profile publication owner":
         step("Replace mode is an explicit reset and still publishes")
         expect(sprof_publication_publish(path, MODULE, WORKLOAD, "cohort-3", _pub_body(_pub_capture(1, 1)), false, 4).status).to_equal("published")
         expect(_pub_samples(file_read(path))).to_equal(1)
+        dir_remove_all(root)
+
+    it "reproducer: a crash between the first commit and materialization does not wedge appends":
+        step("Empty base: commit g1 and stop before materializing, so no profile file exists")
+        val root = _pub_root("window")
+        val empty_path = root + "/empty.sprof"
+        val first = sprof_publication_prepare(empty_path, MODULE, WORKLOAD, "cohort-1", _pub_body(_pub_capture(2, 2)), true)
+        expect(sprof_publication_commit(first).status).to_equal("published")
+        expect(file_exists(empty_path)).to_be(false)
+        val next = sprof_publication_publish(empty_path, MODULE, WORKLOAD, "cohort-2", _pub_body(_pub_capture(3, 3)), true, 4)
+        expect(next.status).to_equal("published")
+        expect(next.reason).to_equal("")
+        expect(_pub_samples(file_read(empty_path))).to_equal(2)  # oracle: g1's cohort plus the new one
+        step("Legacy base: commit g1 over a plain profile and stop, leaving the plain bytes in place")
+        val legacy_path = root + "/legacy.sprof"
+        expect(sprof_write_collection_profile_file(legacy_path, MODULE, WORKLOAD, [], [sprof_collection_record_from_set(_pub_capture(1, 1))])).to_be(true)
+        val legacy_bytes = file_hash_sha256(legacy_path) ?? ""
+        val over_legacy = sprof_publication_prepare(legacy_path, MODULE, WORKLOAD, "cohort-1", _pub_body(_pub_capture(2, 2)), true)
+        expect(sprof_publication_commit(over_legacy).status).to_equal("published")
+        expect(file_hash_sha256(legacy_path) ?? "").to_equal(legacy_bytes)
+        expect(sprof_publication_publish(legacy_path, MODULE, WORKLOAD, "cohort-2", _pub_body(_pub_capture(3, 3)), true, 4).status).to_equal("published")
+        expect(_pub_samples(file_read(legacy_path))).to_equal(3)  # oracle: plain sample, g1's cohort, the new cohort
+        step("An external edit after the window is still refused")
+        expect(file_write(legacy_path, "edited")).to_be(true)
+        expect(sprof_publication_publish(legacy_path, MODULE, WORKLOAD, "cohort-3", _pub_body(_pub_capture(1, 1)), true, 4).reason).to_equal("profile_diverged")
+        expect(file_read(legacy_path)).to_equal("edited")
         dir_remove_all(root)
 
     it "appends onto a plain profile written before the chain existed":
