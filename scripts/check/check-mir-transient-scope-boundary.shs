@@ -194,7 +194,7 @@ scan_tree() {
         { guard = 0 }
         { sub(/^[[:space:]]*/, ""); print }
     ' "${_owner}")
-    _actual=$(printf '%s\n' "${_owner_code}" | sed -n 's/^guarded //; s/^ok = promote_and_release_transient_owner_roots(\[\(self\.[A-Za-z_0-9.]*\)\]) and ok$/\1/p')
+    _actual=$(printf '%s\n' "${_owner_code}" | sed -n 's/^guarded //; s/^ok = promote_and_release_transient_owner_root(\(self\.[A-Za-z_0-9.]*\)) and ok$/\1/p')
     _checked=$((_checked + 1))
     # Coverage is a set: repeating an already retained root cannot make a
     # missing or unexpected root valid. Do not reject safe duplicate roots
@@ -213,25 +213,28 @@ scan_tree() {
         state == 1 && !seen_guard && $0 == "provider-session-rebuild" {
             seen_guard = 1; state = 2; next
         }
-        state == 2 && $0 == "guarded ok = promote_and_release_transient_owner_roots([self.provider_session_links]) and ok" {
+        state == 2 && $0 == "guarded self.provider_session_promotion_count = self.provider_session_promotion_count + 1" {
+            state = 20; next
+        }
+        (state == 2 || state == 20) && $0 == "guarded ok = promote_and_release_transient_owner_root(self.provider_session_links) and ok" {
             state = 5; count++; next
         }
-        state == 5 && $0 == "guarded ok = promote_and_release_transient_owner_roots([self.provider_method_row_keys]) and ok" {
+        state == 5 && $0 == "guarded ok = promote_and_release_transient_owner_root(self.provider_method_row_keys) and ok" {
             state = 6; count++; next
         }
-        state == 6 && $0 == "guarded ok = promote_and_release_transient_owner_roots([self.provider_layout_rows_by_name]) and ok" {
+        state == 6 && $0 == "guarded ok = promote_and_release_transient_owner_root(self.provider_layout_rows_by_name) and ok" {
             state = 1; count++; next
         }
         state == 1 && !seen_canon && $0 == "canonical-symbol-rows-inserted" {
             seen_canon = 1; state = 7; next
         }
-        state == 7 && $0 == "guarded ok = promote_and_release_transient_owner_roots([self.canonical_type_symbols]) and ok" {
+        state == 7 && $0 == "guarded ok = promote_and_release_transient_owner_root(self.canonical_type_symbols) and ok" {
             state = 8; count++; next
         }
-        state == 8 && $0 == "guarded ok = promote_and_release_transient_owner_roots([self.canonical_type_symbol_names]) and ok" {
+        state == 8 && $0 == "guarded ok = promote_and_release_transient_owner_root(self.canonical_type_symbol_names) and ok" {
             state = 1; count++; next
         }
-        state == 1 && /^ok = promote_and_release_transient_owner_roots\(\[self\.[A-Za-z_0-9.]*\]\) and ok$/ { count++; next }
+        state == 1 && /^ok = promote_and_release_transient_owner_root\(self\.[A-Za-z_0-9.]*\) and ok$/ { count++; next }
         state == 1 && seen_canon && count > 0 && $0 == "if ok:" { state = 9; next }
         state == 9 && $0 == "self.canonical_type_symbols_mark_promoted_v1()" { state = 10; next }
         state == 1 && !seen_canon && count > 0 && $0 == "ok" { state = 4; next }
@@ -299,6 +302,25 @@ scan_tree() {
     [ "${_release_body}" = "${_expected_release}" ] \
         || _fails="${_fails}${_fails:+; }sffi-owner-release-forwarding-invalid"
 
+    _checked=$((_checked + 1))
+    _root_body=$(awk '
+        /^(pub )?fn promote_and_release_transient_owner_root[<(]/ { inbody = 1; next }
+        inbody && /^[^ #]/ { exit }
+        inbody && /^[[:space:]]*(#|$)/ { next }
+        inbody { print }
+    ' "${_sffi}")
+    _expected_root=$(printf '%s\n' \
+        '    unsafe(capabilities: [ffi]):' \
+        '        val roots: [T] = rt_array_new(1)' \
+        '        if not rt_array_push(roots, owner):' \
+        '            rt_array_free(roots)' \
+        '            return false' \
+        '        promote_and_release_transient_owner_roots(roots)')
+    if [ "${_root_body}" != "${_expected_root}" ] ||
+        ! grep -Eq '^(pub )?fn promote_and_release_transient_owner_root<T>\(mut owner: T\) -> bool:$' "${_sffi}"; then
+        _fails="${_fails}${_fails:+; }sffi-owner-root-carrier-invalid"
+    fi
+
     # The reverse-reference cleanup helper is accepted only with its exact
     # unconditional abort/end/combined-result body. Its name alone is no proof.
     _abort_body=$(awk '
@@ -311,6 +333,8 @@ scan_tree() {
         'bootstrap_mir_store_discard_pending()' \
         'val aborted = reverse_reference_module_abort_v1(token)' \
         'val ended = transient_array_scope_end_v1()' \
+        'mir_lambda_lift_counters_discard_if_dirty_v1()' \
+        'mir_no_mangle_leaf_owners_discard_if_dirty_v1()' \
         'aborted and ended')
     _checked=$((_checked + 1))
     _abort_valid=0
@@ -410,20 +434,20 @@ EOF
 impl MirLowering:
     me promote_transient_owner() -> bool:
         var ok = true
-        ok = promote_and_release_transient_owner_roots([self.builder]) and ok
-        ok = promote_and_release_transient_owner_roots([self.symbols]) and ok
-        ok = promote_and_release_transient_owner_roots([self.rti]) and ok
-        ok = promote_and_release_transient_owner_roots([self.target_context]) and ok
-        ok = promote_and_release_transient_owner_roots([self.current_module_id]) and ok
-        ok = promote_and_release_transient_owner_roots([self.errors]) and ok
-        ok = promote_and_release_transient_owner_roots([self.builder.module]) and ok
-        ok = promote_and_release_transient_owner_roots([self.builder.locals]) and ok
-        ok = promote_and_release_transient_owner_roots([self.builder.module.functions]) and ok
-        ok = promote_and_release_transient_owner_roots([self.symbols.symbols]) and ok
-        ok = promote_and_release_transient_owner_roots([self.rti.rows_by_module]) and ok
-        ok = promote_and_release_transient_owner_roots([self.rti.rows_by_key]) and ok
-        ok = promote_and_release_transient_owner_roots([self.rti.aliases]) and ok
-        ok = promote_and_release_transient_owner_roots([self.target_context.arch]) and ok
+        ok = promote_and_release_transient_owner_root(self.builder) and ok
+        ok = promote_and_release_transient_owner_root(self.symbols) and ok
+        ok = promote_and_release_transient_owner_root(self.rti) and ok
+        ok = promote_and_release_transient_owner_root(self.target_context) and ok
+        ok = promote_and_release_transient_owner_root(self.current_module_id) and ok
+        ok = promote_and_release_transient_owner_root(self.errors) and ok
+        ok = promote_and_release_transient_owner_root(self.builder.module) and ok
+        ok = promote_and_release_transient_owner_root(self.builder.locals) and ok
+        ok = promote_and_release_transient_owner_root(self.builder.module.functions) and ok
+        ok = promote_and_release_transient_owner_root(self.symbols.symbols) and ok
+        ok = promote_and_release_transient_owner_root(self.rti.rows_by_module) and ok
+        ok = promote_and_release_transient_owner_root(self.rti.rows_by_key) and ok
+        ok = promote_and_release_transient_owner_root(self.rti.aliases) and ok
+        ok = promote_and_release_transient_owner_root(self.target_context.arch) and ok
         ok
 EOF
         cat > "${_d}/${SFFI_REL}" <<'EOF'
@@ -459,6 +483,14 @@ fn promote_and_release_transient_owner_roots<T>(roots: [T]) -> bool:
         val promoted = rt_transient_heap_promote(roots)
         rt_array_free(roots)
         promoted
+
+fn promote_and_release_transient_owner_root<T>(mut owner: T) -> bool:
+    unsafe(capabilities: [ffi]):
+        val roots: [T] = rt_array_new(1)
+        if not rt_array_push(roots, owner):
+            rt_array_free(roots)
+            return false
+        promote_and_release_transient_owner_roots(roots)
 EOF
     }
 
@@ -564,13 +596,13 @@ impl MirLowering:
     me promote_transient_owner() -> bool:
         transient_heap_promote_v1(self)
 EOF
-    sed '/roots(\[self.current_module_id\])/d' "${_tmp}/fixed/${OWNER_REL}" > "${_tmp}/missingtext/${OWNER_REL}"
-    sed '/roots(\[self.builder.locals\])/d' "${_tmp}/fixed/${OWNER_REL}" > "${_tmp}/missingnested/${OWNER_REL}"
+    sed '/root(self.current_module_id)/d' "${_tmp}/fixed/${OWNER_REL}" > "${_tmp}/missingtext/${OWNER_REL}"
+    sed '/root(self.builder.locals)/d' "${_tmp}/fixed/${OWNER_REL}" > "${_tmp}/missingnested/${OWNER_REL}"
     printf '    retained_diagnostic: text\n' >> "${_tmp}/newfield/${TYPES_REL}"
     sed 's/^        ok$/        true/' "${_tmp}/fixed/${OWNER_REL}" > "${_tmp}/earlysuccess/${OWNER_REL}"
     sed '/rt_array_free(roots)/d' "${_tmp}/fixed/${SFFI_REL}" > "${_tmp}/nofree/${SFFI_REL}"
-    sed '/roots(\[self.errors\])/d; /^        ok$/a\
-        ok = promote_and_release_transient_owner_roots([self.errors]) and ok
+    sed '/root(self.errors)/d; /^        ok$/a\
+        ok = promote_and_release_transient_owner_root(self.errors) and ok
 ' "${_tmp}/fixed/${OWNER_REL}" > "${_tmp}/latepush/${OWNER_REL}"
     sed 's/rt_transient_array_scope_pause()/rt_transient_array_scope_end()/' \
         "${_tmp}/fixed/${SFFI_REL}" > "${_tmp}/broken_sffi/${SFFI_REL}"
@@ -583,16 +615,16 @@ EOF
     printf '    module_fn_declared_returns: Dict<i64, HirType> = {}\n    nogc_strict: bool = false\n' >> "${_tmp}/new_carriers/${TYPES_REL}"
     printf '    loop_view_capture_v1: MirLoopBuilderCaptureV1? = nil\n' >> "${_tmp}/new_carriers/${BUILDER_REL}"
     sed '/^        ok$/i\
-        ok = promote_and_release_transient_owner_roots([self.module_fn_declared_returns]) and ok\
-        ok = promote_and_release_transient_owner_roots([self.nogc_strict]) and ok\
-        ok = promote_and_release_transient_owner_roots([self.builder.loop_view_capture_v1]) and ok
+        ok = promote_and_release_transient_owner_root(self.module_fn_declared_returns) and ok\
+        ok = promote_and_release_transient_owner_root(self.nogc_strict) and ok\
+        ok = promote_and_release_transient_owner_root(self.builder.loop_view_capture_v1) and ok
 ' "${_tmp}/fixed/${OWNER_REL}" > "${_tmp}/new_carriers/${OWNER_REL}"
     for _shape in missing_map missing_optional missing_scalar; do
         cp -R "${_tmp}/new_carriers" "${_tmp}/${_shape}"
     done
-    sed '/roots(\[self.module_fn_declared_returns\])/d' "${_tmp}/new_carriers/${OWNER_REL}" > "${_tmp}/missing_map/${OWNER_REL}"
-    sed '/roots(\[self.builder.loop_view_capture_v1\])/d' "${_tmp}/new_carriers/${OWNER_REL}" > "${_tmp}/missing_optional/${OWNER_REL}"
-    sed '/roots(\[self.nogc_strict\])/d' "${_tmp}/new_carriers/${OWNER_REL}" > "${_tmp}/missing_scalar/${OWNER_REL}"
+    sed '/root(self.module_fn_declared_returns)/d' "${_tmp}/new_carriers/${OWNER_REL}" > "${_tmp}/missing_map/${OWNER_REL}"
+    sed '/root(self.builder.loop_view_capture_v1)/d' "${_tmp}/new_carriers/${OWNER_REL}" > "${_tmp}/missing_optional/${OWNER_REL}"
+    sed '/root(self.nogc_strict)/d' "${_tmp}/new_carriers/${OWNER_REL}" > "${_tmp}/missing_scalar/${OWNER_REL}"
 
     # Canonical id dicts: walked only behind their change counter, which must
     # be recorded after every root was retained and counted at every writer.
@@ -617,17 +649,17 @@ EOF2
     done
     sed '/^        ok$/i\
         if self.canonical_type_symbols_need_promotion_v1():\
-            ok = promote_and_release_transient_owner_roots([self.canonical_type_symbols]) and ok\
-            ok = promote_and_release_transient_owner_roots([self.canonical_type_symbol_names]) and ok\
-        ok = promote_and_release_transient_owner_roots([self.canonical_type_symbols_epoch]) and ok\
-        ok = promote_and_release_transient_owner_roots([self.canonical_type_symbols_promoted_epoch]) and ok\
+            ok = promote_and_release_transient_owner_root(self.canonical_type_symbols) and ok\
+            ok = promote_and_release_transient_owner_root(self.canonical_type_symbol_names) and ok\
+        ok = promote_and_release_transient_owner_root(self.canonical_type_symbols_epoch) and ok\
+        ok = promote_and_release_transient_owner_root(self.canonical_type_symbols_promoted_epoch) and ok\
         if ok:\
             self.canonical_type_symbols_mark_promoted_v1()
 ' "${_tmp}/fixed/${OWNER_REL}" > "${_tmp}/canon_guard/${OWNER_REL}"
     sed '/^        if ok:$/d; /^            self.canonical_type_symbols_mark_promoted_v1()$/d' \
         "${_tmp}/canon_guard/${OWNER_REL}" > "${_tmp}/canon_no_record/${OWNER_REL}"
-    sed '/roots(\[self.errors\])/d; /roots(\[self.canonical_type_symbol_names\])/a\
-            ok = promote_and_release_transient_owner_roots([self.errors]) and ok
+    sed '/root(self.errors)/d; /root(self.canonical_type_symbol_names)/a\
+            ok = promote_and_release_transient_owner_root(self.errors) and ok
 ' "${_tmp}/canon_guard/${OWNER_REL}" > "${_tmp}/canon_extra_root/${OWNER_REL}"
     sed 's/^        if self.canonical_type_symbols_need_promotion_v1():$/        if self.nogc_strict:/' \
         "${_tmp}/canon_guard/${OWNER_REL}" > "${_tmp}/canon_wrong_guard/${OWNER_REL}"
@@ -651,6 +683,8 @@ fn mir_abort_reverse_reference_scope_v1(token: i64) -> bool:
     bootstrap_mir_store_discard_pending()
     val aborted = reverse_reference_module_abort_v1(token)
     val ended = transient_array_scope_end_v1()
+    mir_lambda_lift_counters_discard_if_dirty_v1()
+    mir_no_mangle_leaf_owners_discard_if_dirty_v1()
     aborted and ended
 
 impl MirLowering:
@@ -704,13 +738,13 @@ EOF
     for _shape in duplicate_root missing_rti new_rti_field extra_root missing_pending_discard late_pending_discard; do
         cp -R "${_tmp}/modern" "${_tmp}/${_shape}"
     done
-    sed '/roots(\[self.rti.aliases\])/p' "${_tmp}/modern/${OWNER_REL}" > "${_tmp}/duplicate_root/${OWNER_REL}"
+    sed '/root(self.rti.aliases)/p' "${_tmp}/modern/${OWNER_REL}" > "${_tmp}/duplicate_root/${OWNER_REL}"
     cp -R "${_tmp}/duplicate_root" "${_tmp}/duplicate_root_nofree"
     sed '/rt_array_free(roots)/d' "${_tmp}/duplicate_root/${SFFI_REL}" > "${_tmp}/duplicate_root_nofree/${SFFI_REL}"
-    sed '/roots(\[self.rti.aliases\])/d' "${_tmp}/modern/${OWNER_REL}" > "${_tmp}/missing_rti/${OWNER_REL}"
+    sed '/root(self.rti.aliases)/d' "${_tmp}/modern/${OWNER_REL}" > "${_tmp}/missing_rti/${OWNER_REL}"
     printf '    late_rows: Dict<text, ReturnTypeRow>\n' >> "${_tmp}/new_rti_field/${RTI_REL}"
     sed '/^        ok$/i\
-        ok = promote_and_release_transient_owner_roots([self.nonexistent]) and ok' "${_tmp}/modern/${OWNER_REL}" > "${_tmp}/extra_root/${OWNER_REL}"
+        ok = promote_and_release_transient_owner_root(self.nonexistent) and ok' "${_tmp}/modern/${OWNER_REL}" > "${_tmp}/extra_root/${OWNER_REL}"
     sed '/^    bootstrap_mir_store_discard_pending()/d' "${_tmp}/modern/${LOWER_REL}" > "${_tmp}/missing_pending_discard/${LOWER_REL}"
     sed '/^    bootstrap_mir_store_discard_pending()/d; /^    val ended = transient_array_scope_end_v1()/a\
     bootstrap_mir_store_discard_pending()' "${_tmp}/modern/${LOWER_REL}" > "${_tmp}/late_pending_discard/${LOWER_REL}"
@@ -753,7 +787,14 @@ EOF
         esac
     }
 
+    cp -R "${_tmp}/fixed" "${_tmp}/copied_owner"
+    sed 's/rt_array_new(1)/[owner]/' "${_tmp}/fixed/${SFFI_REL}" > "${_tmp}/copied_owner/${SFFI_REL}"
+    cp -R "${_tmp}/fixed" "${_tmp}/unconditional_owner_failure"
+    sed 's/^            return false$/        return false/' "${_tmp}/fixed/${SFFI_REL}" > "${_tmp}/unconditional_owner_failure/${SFFI_REL}"
+
     _expect fixed           pass
+    _expect copied_owner    fail
+    _expect unconditional_owner_failure fail
     _expect prefix          fail
     _expect unpaired        fail
     _expect noowner         fail
@@ -803,7 +844,7 @@ done
 # Selftest is unconditional and fatal, exactly like the sibling guards.
 selftest
 if [ "${SELFTEST_ONLY}" = "1" ]; then
-    echo "PASS — 41 selftest fixture(s) checked, scanner rejects unscoped lowering, invalid cleanup/SFFI forwarding, and incomplete owner inventories"
+    echo "PASS — 43 selftest fixture(s) checked, scanner rejects unscoped lowering, copied roots, invalid cleanup/SFFI forwarding, and incomplete owner inventories"
     exit 0
 fi
 
