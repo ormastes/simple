@@ -308,9 +308,20 @@ fn run_single_worker(worker_bin: text, args: [text], as_json: bool, receipts: bo
         val terminal = if code == 0: "succeeded" else: "failed"
         val _done_mark = check_progress_mark(true, "file_done", mark_us, 1, 1, current, terminal)
     print_bounded_stdout(stdout, as_json)
+    if as_json and code == 0:
+        print_bounded_stderr(stderr)
     if code != 0:
         print_worker_failure(worker_bin, code, stdout, stderr)
     check_worker_public_exit_code(code)
+
+# The worker emits diagnostic events on stderr and one summary on stdout.
+# Read only the final summary so earlier output cannot override its status.
+fn check_chunk_warned(stdout: text) -> bool:
+    val summary = last_json_line(stdout)
+    summary.starts_with("{\"command\":\"check\",\"status\":\"warning\"")
+
+fn check_batch_status(errors: i64, warned: bool) -> text:
+    if errors > 0: "error" elif warned: "warning" else: "ok"
 
 fn run_worker_chunk(
     worker_bin: text,
@@ -320,7 +331,7 @@ fn run_worker_chunk(
     receipts: bool,
     checked: i64,
     total: i64
-) -> i64:
+) -> (i64, bool):
     var worker_args = ["run", worker_entry_path()]
     for file in chunk:
         worker_args.push(file)
@@ -342,9 +353,11 @@ fn run_worker_chunk(
     val terminal = code == 0 or chunk.len() == 1
     if terminal and not as_json:
         print_bounded_stdout(stdout, false)
+    if as_json and code == 0:
+        print_bounded_stderr(stderr)
     if terminal and code != 0:
         print_worker_failure(worker_bin, code, stdout, stderr)
-    check_worker_public_exit_code(code)
+    (check_worker_public_exit_code(code), as_json and code == 0 and check_chunk_warned(stdout))
 
 fn main() -> i64:
     val args = normalize_args(get_cli_args())
@@ -380,6 +393,7 @@ fn main() -> i64:
             expanded_files[0]
         )
 
+    var warned = false
     var checked = 0
     var errors = empty_directories.len()
     var files_with_errors = 0
@@ -394,22 +408,29 @@ fn main() -> i64:
             chunk.push(expanded_files[i])
             i = i + 1
         chunk_start = i
-        val chunk_code = run_worker_chunk(worker_bin, args, chunk, as_json, receipts, checked, expanded_files.len())
+        val (chunk_code, chunk_warned) = run_worker_chunk(worker_bin, args, chunk, as_json, receipts, checked, expanded_files.len())
         if chunk_code == 0:
             checked = checked + chunk.len()
+            warned = warned or chunk_warned
+        elif chunk.len() == 1:
+            # A failed singleton already reported its terminal diagnostic.
+            checked = checked + 1
+            errors = errors + 1
+            files_with_errors = files_with_errors + 1
         else:
             # A chunk only reports pass/fail for the whole group, so re-run its
             # members one at a time to recover per-file attribution and to
             # isolate a file that crashed or timed out the shared worker.
             for file in chunk:
-                val single_code = run_worker_chunk(worker_bin, args, [file], as_json, receipts, checked, expanded_files.len())
+                val (single_code, single_warned) = run_worker_chunk(worker_bin, args, [file], as_json, receipts, checked, expanded_files.len())
                 checked = checked + 1
+                warned = warned or single_warned
                 if single_code != 0:
                     errors = errors + 1
                     files_with_errors = files_with_errors + 1
 
     if as_json:
-        val status = if errors == 0: "ok" else: "error"
+        val status = check_batch_status(errors, warned)
         print "{{\"command\":\"check\",\"status\":\"{status}\",\"checked\":{checked},\"files\":{expanded_files.len()},\"errors\":{errors},\"files_with_errors\":{files_with_errors}}}"
     if errors == 0:
         return 0
