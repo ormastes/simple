@@ -563,5 +563,46 @@ sanity_evidence_sha256={digest(sanity)}
         self.assertEqual(output.getvalue(), "stage2-continuation-cli-progress log=unavailable phase=unobserved\n")
 
 
+class OrphanExtractionSmoke(unittest.TestCase):
+    def test_gate_uses_provisioned_runtime_and_propagates_each_verdict(self):
+        marker = "    - name: Check tracked orphan extractions\n"
+        before, step = WORKFLOW.split(marker)
+        self.assertIn("uses: actions/checkout@", before)
+        self.assertNotIn("sparse-checkout:", before)
+        self.assertIn("test -x bin/simple", before)
+        step = step.split("\n    - name:")[0]
+        self.assertNotIn("continue-on-error:", step)
+        shell = textwrap.dedent(step.split("      run: |\n")[1])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checks = root / "scripts/check"
+            checks.mkdir(parents=True)
+            for name in ("check-orphan-extractions.shs", "orphan_extraction_entry.spl"):
+                shutil.copyfile(REPO / "scripts/check" / name, checks / name)
+            runtime = root / "bin/simple"
+            runtime.parent.mkdir()
+            runtime.write_text("""#!/bin/sh
+set -eu
+test "$#" = 3
+test "$1" = run
+test "$2" = "$PWD/scripts/check/orphan_extraction_entry.spl"
+test "$3" = --
+echo "$VERDICT"
+exit "$STATUS"
+""")
+            runtime.chmod(0o755)
+            for status, verdict in [(0, "PASS — tracked"), (1, "FAIL — orphan"),
+                                    (2, "ERROR — nothing was checked")]:
+                with self.subTest(status=status):
+                    run = subprocess.run(
+                        ["bash", "-e", "-c", shell], cwd=root, capture_output=True,
+                        text=True, timeout=10,
+                        env=dict(os.environ, SIMPLE_BIN="/missing",
+                                 VERDICT=verdict, STATUS=str(status)),
+                    )
+                    self.assertEqual(run.returncode, status, run.stderr)
+                    self.assertEqual(run.stdout.strip(), verdict)
+
+
 if __name__ == "__main__":
     unittest.main()
