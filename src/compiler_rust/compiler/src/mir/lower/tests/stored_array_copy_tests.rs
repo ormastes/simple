@@ -347,7 +347,7 @@ fn h(i: i64) -> i64:
 
 #[test]
 fn scalar_result_alone_does_not_prove_a_dead_temporary() {
-    for body in ["s.arr[0]", "read_n(s)", "s.arr[0] = 3\n    s.n"] {
+    for body in ["s.arr[0]", "read_n(s)", "s.n + 1"] {
         let src = with_p(&format!(
             "fn read_n(s: P) -> i64:
     s.n
@@ -658,5 +658,22 @@ fn h(i: i64) -> i64:
     a[0] = n
     a[0]
 ";
-    assert_eq!(copies_in(src, "h"), 1);
+    let di_toml = r#"
+[di]
+mode = "hybrid"
+
+[di.profiles.default]
+bindings = [
+  { on = "pc{ type(i64) }", impl = "make_tag", scope = "Transient", priority = 10 }
+]
+"#;
+    let mir = compile_to_mir_with_di(src, di_toml).expect("DI lowering");
+    let caller = mir.functions.iter().find(|f| f.name == "h").expect("h");
+    let calls = |name| {
+        caller.blocks.iter().flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name(name)))
+            .count()
+    };
+    assert_eq!(calls("P.new"), 1);
+    assert_eq!(calls("rt_array_copy"), 1);
 }
