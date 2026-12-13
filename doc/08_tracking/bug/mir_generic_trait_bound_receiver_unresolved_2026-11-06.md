@@ -98,3 +98,17 @@ type the walk does not model keeps the erased word (fail closed).
 
 Related, different root cause: `mir_unresolved_method_inferred_receiver_2026-10-24.md`
 (receiver type lost by inference, not a bounded type parameter).
+
+## Consumer fix: debug_broker threaded a bounded `B` (2026-12-13)
+The bd878b8 full-CLI admit build failed MIR lowering in `app.debug_broker`
+(`unresolved method call` launch/observe/resume/close/detach/output_after/is_err,
+and a bare `Ok` ambiguity from an untyped `observe()` subject). Its backend was a
+bounded generic `B` that also appears in results (`OwnerStepBV1<B>`, `(bool, B)`)
+and in class fields (`inner: B`), so it kept the erased word and the trait
+methods had no dispatch. The backend is now the `BrokerBackendV1` trait object
+end to end (owner, owner_loop, worker_ipc, worker_proc, cli_debug
+debug_owner_backend_v1). Evidence: Stage 2 (pinned bd878b8) `native-build
+src/app/debug_broker/owner.spl --emit-object --backend=llvm`: base 52
+unresolved / MIR failed; fix 79 modules lowered, 0 MIR errors. Seed specs
+(23 debug_broker/cli_debug/t32 owner specs): identical per-file counts on base
+and fix.
