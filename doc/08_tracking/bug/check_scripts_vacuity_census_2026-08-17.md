@@ -415,3 +415,19 @@ src/compiler/90.tools/verify/source_model_v1.spl (TODO 1279). Both versions
 of the live Caret check reported 746 present and 1156 missing file targets
 (TODO 1280). Both checks still fail on this tree. No production stage
 binaries were run for the stage inventory fixtures.
+
+## 2026-12-14 Lean backend composition (TODO 1279)
+
+The source-model worker now belongs to app/gen_lean. The Phase 5 live check
+passed with 2983 nonempty compiler sources and 71 relocations. The new
+backend spec exported a typed MIR module through the actual Lean plugin and
+checked both namespace boundaries. All eight changed Simple files parsed
+after repairing the missing colon in the fixed-array spec.
+
+The Linux compiler-library interpreter passed nine source-model worker
+examples. Six failed at MirLowering.new_for_target in
+enum_semantic_lowering_v1.spl before export. The direct plugin test does
+not qualify full source export. A matching self-hosted CLI was unavailable.
+The unit graph showed no new upward imports. The two new forward edges
+to c-tools and c-semantics are declared. Unrelated graph and inventory
+drift remains outside this change.
