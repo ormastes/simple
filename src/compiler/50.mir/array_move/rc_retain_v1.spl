@@ -22,6 +22,7 @@ use compiler.mir.mir_data.*
 use compiler.mir.mir_instructions.{MirFunction, MirBlock}
 use compiler.mir.mir_types.{MirLocal}
 use compiler.common.diagnostics.span.{Span}
+use std.io_runtime.{env_get_opt}
 
 val RCR_RETAIN_FN: text = "rt_rc_retain_value"
 # Runtime calls whose argument at the given index becomes a stored holder.
@@ -550,7 +551,10 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
             ii = ii + 1
         bi = bi + 1
     # One private slot per counted local holds the value being overwritten.
-    var locals = func.locals
+    # Copy: pushing into func.locals would mutate the caller's array.
+    var locals: [MirLocal] = []
+    for l in func.locals:
+        locals.push(l)
     var old_slot: Dict<i64, i64> = {}
     var next_id = max_id + 1
     for id in counted.keys():
@@ -604,4 +608,22 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
         bi = bi + 1
     MirFunction(..func, locals: locals, blocks: blocks)
 
-export rc_retain_v1, rc_text_release_v1
+export rc_retain_v1, rc_text_release_v1, native_text_rc_v1
+
+fn native_text_rc_v1(func: MirFunction) -> MirFunction:
+    """Native text RC (SIMPLE_NATIVE_TEXT_RC). Stage 1: retain at every copy
+    site (release off). Opt-in until every runtime a native build compiles
+    carries rt_rc_retain_value (an older src/runtime would fail to link).
+    =2 is stage 2: also share fresh text and release at overwrite and exit;
+    =3 counts arrays too (rc_text_release_v1). Every function the RC pass
+    sees as a Source callee must run it: function bodies AND lifted lambdas,
+    since _mir_optimize_closures_v1 turns closure calls into direct Source
+    calls whose callers adopt the result and skip retaining the arguments."""
+    val native_text_rc = env_get_opt("SIMPLE_NATIVE_TEXT_RC") ?? ""
+    if native_text_rc == "1":
+        return rc_retain_v1(func)
+    if native_text_rc == "2":
+        return rc_text_release_v1(func, 2)
+    if native_text_rc == "3":
+        return rc_text_release_v1(func, 3)
+    func
