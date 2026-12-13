@@ -159,6 +159,16 @@ impl CapturePlan {
         matches!(self.lambda_window.get(&(body as *const HirExpr as usize)), Some((_, Some(_))))
     }
 
+    /// Only top-level lambdas have windows keyed to the current function's locals.
+    /// An escaping closure can observe a caller mutation beyond any recorded write.
+    pub(super) fn snapshot_length(&self, body: &HirExpr, local: usize) -> bool {
+        match self.lambda_window.get(&(body as *const HirExpr as usize)) {
+            Some((_, None)) => true,
+            Some((_, Some(_))) => self.copy_at_creation(body, local),
+            None => false,
+        }
+    }
+
     /// The closure built from `body` must snapshot its capture of `local`.
     pub(super) fn copy_at_creation(&self, body: &HirExpr, local: usize) -> bool {
         match self.lambda_window.get(&(body as *const HirExpr as usize)) {

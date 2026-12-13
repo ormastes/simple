@@ -378,6 +378,7 @@ pub struct MirLowerer<'a> {
     /// A hosted backend whose runtime supports private array captures and
     /// their allocation-owner checks. Independent of ordinary local releases.
     pub(super) snapshot_captured_arrays: bool,
+    pub(super) builtin_capture_length: bool,
     /// S1 block-end array release (`array_move.rs`): enabled only on the
     /// in-process JIT lane (`lower_to_mir_jit`); other lanes keep the leak.
     pub(super) block_array_release: bool,
@@ -713,6 +714,7 @@ impl<'a> MirLowerer<'a> {
             capture_snapshot_frees: HashMap::new(),
             capture_copy_frees: Vec::new(),
             snapshot_captured_arrays: false,
+            builtin_capture_length: false,
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
@@ -825,6 +827,7 @@ impl<'a> MirLowerer<'a> {
             capture_snapshot_frees: HashMap::new(),
             capture_copy_frees: Vec::new(),
             snapshot_captured_arrays: false,
+            builtin_capture_length: false,
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
@@ -3728,6 +3731,8 @@ impl<'a> MirLowerer<'a> {
         // Todo 1125: every lane, so a scan without the JIT summary still
         // sees a user function that takes over a builtin name.
         self.borrow_summary.set_co_compiled(&hir.functions);
+        self.builtin_capture_length = hir.aop_advices.is_empty()
+            && !self.borrow_summary.shadows("rt_array_len") && !self.borrow_summary.shadows("len");
         // Which of those borrowed array parameters are only read: a `for`
         // loop that hands its array to such a callee walks it in place.
         if self.block_array_release {

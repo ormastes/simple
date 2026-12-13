@@ -12,6 +12,9 @@ fn hosted_c_runtime_preserves_captured_arrays_and_releases_iteration_copies() {
         r#"@extern("runtime", "rt_heap_registry_count")
 fn live_objects() -> i64
 
+fn save_length(items: [i64]) -> fn() -> i64:
+    \: items.len()
+
 fn main() -> i64:
     var a = [7, 11]
     val read = \: a[0]
@@ -32,6 +35,14 @@ fn main() -> i64:
     val after = live_objects()
     print total
     print after - before
+    var items = [7, 11]
+    val older = save_length(items)
+    items.push(5)
+    val newer = save_length(items)
+    items.push(8)
+    print older()
+    print newer()
+    print items.len()
     0
 "#,
     )
@@ -63,6 +74,6 @@ fn main() -> i64:
     // 9 followed by 0..254 as saved values, plus 256 calls returning 3.
     assert_eq!(
         String::from_utf8(result.stdout).unwrap().lines().collect::<Vec<_>>(),
-        ["7", "3", "3", "2", "33162", "0"]
+        ["7", "3", "3", "2", "33162", "0", "2", "3", "4"]
     );
 }

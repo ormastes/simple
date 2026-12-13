@@ -300,3 +300,39 @@ fn hosted_capture_cleanup_is_absent_from_sandbox_and_freestanding_mir() {
         assert_eq!(calls("rt_allocation_owner_identity_v1"), copies);
     }
 }
+
+#[test]
+fn escaped_array_length_captures_observe_their_creation_order() {
+    check_both(&[("escaped length", r#"fn save_length(items: [i64]) -> fn() -> i64:
+    \: items.len()
+
+fn main() -> i64:
+    var items = [7, 11]
+    val older = save_length(items)
+    items.push(5)
+    val newer = save_length(items)
+    items.push(8)
+    older() * 100 + newer() * 10 + items.len()
+"#, 234)]);
+}
+
+#[test]
+fn only_builtin_array_length_is_projected_for_escaping_closures() {
+    for (body, definition, projected) in [
+        ("items.len()", "", true),
+        ("items.len() + items[0]", "", false),
+        ("items.len()", "fn rt_array_len(a: [i64]) -> i64:\n    42\n", false),
+    ] {
+        let src = format!("{definition}fn save(items: [i64]) -> fn() -> i64:\n    \\: {body}\n");
+        let ast = Parser::new(&src).parse().expect("parse");
+        let hir = hir::lower(&ast).expect("HIR");
+        let module = mir::lower_to_mir_jit(&hir).expect("JIT MIR");
+        let save = module.functions.iter().find(|f| f.name == "save").expect("factory");
+        assert_eq!(save.locals.iter().any(|l| l.name == "$captured_array_length"), projected);
+        if projected {
+            assert!(!save.blocks.iter().flat_map(|b| &b.instructions).any(
+                |i| matches!(i, mir::MirInst::Call { target, .. } if target.name() == "rt_array_copy")
+            ));
+        }
+    }
+}

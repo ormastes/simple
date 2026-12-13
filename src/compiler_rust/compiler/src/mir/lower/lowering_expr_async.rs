@@ -17,7 +17,7 @@ impl<'a> MirLowerer<'a> {
         // copy the entire buffer. Both size-changing and element writes in
         // the enclosing code then observe the original capture semantics.
         let body_key = body as *const HirExpr as usize;
-        let projected = if params.is_empty() && self.snapshot_captured_arrays && self.capture_plan.scoped(body) {
+        let projected = if params.is_empty() && self.snapshot_captured_arrays && self.builtin_capture_length {
             self.capture_array_length(body, captures)?
         } else {
             None
@@ -336,14 +336,14 @@ impl<'a> MirLowerer<'a> {
         body: &HirExpr,
         captures: &[usize],
     ) -> MirLowerResult<Option<(HirExpr, [usize; 1])>> {
-        let HirExprKind::MethodCall { receiver, method, args, .. } = &body.kind else {
+        let HirExprKind::MethodCall { receiver, method, args, generic_args, .. } = &body.kind else {
             return Ok(None);
         };
         let HirExprKind::Local(array) = receiver.kind else {
             return Ok(None);
         };
-        if method != "len" || !args.is_empty() || body.ty != TypeId::I64 || !captures.contains(&array)
-            || !self.capture_plan.copy_at_creation(body, array)
+        if method != "len" || !args.is_empty() || !generic_args.is_empty() || body.ty != TypeId::I64 || !captures.contains(&array)
+            || !self.capture_plan.snapshot_length(body, array)
             || self.local_array_ty(array)?.is_none()
         {
             return Ok(None);
