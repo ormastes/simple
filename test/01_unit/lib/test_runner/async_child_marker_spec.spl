@@ -1,8 +1,10 @@
 """The async TestRunner marks its `run` children as harnessed spec children.
 
-spawn_async_test sets SIMPLE_TEST_CHILD_ENV_SCRUB=1 for the spawn of a `run`
-child, so the pure-Simple run lane leaves the summary to the runner (no child
-`Results:` line), and restores the runner's own value afterwards.
+spawn_async_test gives a `run` child SIMPLE_TEST_CHILD_ENV_SCRUB=1 in the
+CHILD's environment only, so the pure-Simple run lane leaves the summary to the
+runner (no child `Results:` line). The runner's own environment is never
+changed: on the unowned fallback spawn (process_spawn_async, which scrubs when
+the PARENT carries the marker) the child must still inherit the mode pins.
 Bug: doc/08_tracking/bug/run_lane_spec_verdict_gaps_2026-12-13.md (gap 3)
 """
 use std.spec.*
@@ -16,14 +18,22 @@ use app.test_runner.nogc_sync_mut.test_runner_async.{
 
 val MARKER = "SIMPLE_TEST_CHILD_ENV_SCRUB"
 
-# The child exits 42 when it sees the marker, 3 when it does not.
+# The child exits 42 when it sees the marker and the pinned execution mode,
+# 43 with the marker but without the pin, 3 without the marker.
 val CHILD_BODY = """
 use std.io.{env_get}
 use std.io_runtime.{exit}
 if (env_get("SIMPLE_TEST_CHILD_ENV_SCRUB") ?? "") == "1":
-    exit(42)
+    if (env_get("SIMPLE_EXECUTION_MODE") ?? "") == "interpret":
+        exit(42)
+    exit(43)
 exit(3)
 """
+
+fn with_env(key: text, value: text) -> text:
+    val previous = env_get(key) ?? ""
+    env_set(key, value)
+    previous
 
 fn run_marker_child(label: text) -> i64:
     val (stdout_path, stderr_path) = create_temp_files(label)
@@ -42,11 +52,26 @@ fn run_marker_child(label: text) -> i64:
     code
 
 describe "async TestRunner run-child marker":
-    it "passes SIMPLE_TEST_CHILD_ENV_SCRUB=1 to the run child and removes it again":
-        val previous = env_get(MARKER) ?? ""
-        env_set(MARKER, "")
+    it "marks the run child and keeps its mode pin on the session spawn":
+        val prev_marker = with_env(MARKER, "")
+        val prev_mode = with_env("SIMPLE_EXECUTION_MODE", "interpret")
         val code = run_marker_child("async_child_marker")
         val after = env_get(MARKER) ?? ""
-        env_set(MARKER, previous)
+        env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+        env_set(MARKER, prev_marker)
+        expect(code).to_equal(42)
+        expect(after).to_equal("")
+
+    it "marks the run child and keeps its mode pin on the unowned fallback spawn":
+        # A bootstrap session guard forces sosix_test_spawn_capture onto
+        # process_spawn_async, the facade that scrubs when the parent is marked.
+        val prev_marker = with_env(MARKER, "")
+        val prev_mode = with_env("SIMPLE_EXECUTION_MODE", "interpret")
+        val prev_guard = with_env("SIMPLE_BOOTSTRAP_SESSION_ID", "async-child-marker-spec")
+        val code = run_marker_child("async_child_marker_fallback")
+        val after = env_get(MARKER) ?? ""
+        env_set("SIMPLE_BOOTSTRAP_SESSION_ID", prev_guard)
+        env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+        env_set(MARKER, prev_marker)
         expect(code).to_equal(42)
         expect(after).to_equal("")

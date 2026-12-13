@@ -503,3 +503,20 @@ Spec: `test/01_unit/lib/std/spec/expect_panic_spec.spl` (+ red child fixture
   2026-11-09 nil-safe carve-out, against a bool only: `x.? == "v"` and
   `expect(x.?).to_equal(3)` are E1003. See
   `doc/08_tracking/bug/seed_option_equality_unwraps_inconsistently_2026-12-09.md`.
+
+## Pure-Simple `run` of a spec: end-of-file verdict (2026-12-13)
+
+- `simple run <spec>` on a pure-Simple binary (Stage 2 slim core has no
+  `test`) is judged in `cli_report_interpret_result`
+  (`src/app/io/_CliCommands/run_commands.spl`, `_cli_spec_run_verdict`), the
+  counterpart of the seed's `bdd_failure_exit_code`. After the whole file ran
+  it reads the interpreter's `rt_bdd_*` counters: one `Results:` line (not when
+  `SIMPLE_TEST_RESULT_FILE` or `SIMPLE_TEST_CHILD_ENV_SCRUB=1` is set) and exit
+  1 with `spec failure: F of N example(s) failed`. Top-level `it` with no
+  describe is covered; every describe runs.
+- `std.spec` must feed `rt_bdd_record_result` even in HIR atomic-cell mode,
+  or the counters read 0. Not in aggregate mode.
+- Trap: a pure-Simple binary built BEFORE this change reads the new
+  `spec.spl` (stdlib is source) but has no CLI verdict, so it exits 0 on
+  failed examples until rebuilt.
+- Bug: `doc/08_tracking/bug/run_lane_spec_verdict_gaps_2026-12-13.md`.

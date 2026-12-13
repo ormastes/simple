@@ -50,22 +50,32 @@ One verdict mechanism, at the end of the file, in the CLI run lane:
   aggregate exemption). The per-describe `_unharnessed_suite_verdict`
   (print + panic) is removed.
 - Gap 3: `src/app/test_runner/nogc_sync_mut/test_runner_async.spl` (the live
-  async runner) sets `SIMPLE_TEST_CHILD_ENV_SCRUB=1` around the spawn of a
-  `run` child and restores the previous value. The live mcdc/coverage
-  fallback (`test_runner/nogc_sync_mut/test_runner_execute.spl`
-  `run_test_file_mcdc_interpreter_fallback`) already passes an evidence path.
-  The copy at `test_runner_new/test_runner_execute.spl:591` is imported by no
-  runner (only `safe_mode_caps` by a unit spec), and its spawn goes through
-  the scrubbing facade, which would strip an env marker. It is left as is.
-  With the per-describe panic gone, a child of either path runs the whole
-  file and exits 1 on a failure, as a seed child does.
-  Spec `test/01_unit/lib/test_runner/async_child_marker_spec.spl` (seed
-  `test`, runs the .spl runner in-process): red without the hunk (child saw no
-  marker, exit 3), green with it (exit 42, marker removed afterwards). Limit:
-  where `sosix_test_spawn_capture` cannot own a session (bootstrap session
-  guard, hosts without the tree owner) it falls back to `process_spawn_async`,
-  which scrubs the marker; that child prints its single end-of-file
+  async runner) passes `mark_spec_child` for a `run` child to
+  `spawn_tracked_test_process` -> `sosix_test_spawn_plan`
+  (`src/lib/nogc_sync_mut/sosix/test_process.spl`), whose capture shell
+  exports `SIMPLE_TEST_CHILD_ENV_SCRUB=1` in the child only. The runner's own
+  environment is not touched: a first version set the marker in the runner
+  around the spawn, and on the unowned fallback (`process_spawn_async`, used
+  under the bootstrap session guard or with no tree owner) the scrubbing
+  facade then stripped `SIMPLE_EXECUTION_MODE`/`SIMPLE_RUNTIME_MODE` from the
+  spec child as well (Fable review). The Windows owned capture has no shell
+  and does not mark its child; such a child prints its one end-of-file
   `Results:` line, which the runner's parser takes as the file summary.
+  The live mcdc/coverage fallback (`test_runner/nogc_sync_mut/
+  test_runner_execute.spl` `run_test_file_mcdc_interpreter_fallback`) already
+  passes an evidence path. The copy at `test_runner_new/test_runner_execute.spl:591`
+  is imported by no runner (only `safe_mode_caps` by a unit spec) and is left
+  as is. With the per-describe panic gone, a child of either path runs the
+  whole file and exits 1 on a failure, as a seed child does.
+  Spec `test/01_unit/lib/test_runner/async_child_marker_spec.spl` (seed
+  `test`, runs the .spl runner in-process): the session spawn and the forced
+  fallback spawn (`SIMPLE_BOOTSTRAP_SESSION_ID` set) must both give the child
+  the marker AND `SIMPLE_EXECUTION_MODE=interpret`, and leave the runner's
+  marker unset. Red before (fallback child exit 3, no marker), green after.
+
+Upgrade trap: a pure-Simple binary built before this change reads the new
+`spec.spl` (the stdlib is read as source) but has no CLI verdict, so it exits
+0 on failed examples until it is rebuilt.
 
 Output: a bare `run` prints exactly one `Results:` line, so the four
 exactly-one parsers work unchanged (checked on a sample with their awk,
