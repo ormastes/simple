@@ -6,28 +6,23 @@
 # than trusted as flags, so a caller cannot assert e.g. `fetch_performed: true`
 # on the command line without the collector having actually fetched.
 
-use compiler.driver.cache.promotion.git_provenance.{GitProvenanceFacts}
 use compiler.driver.cache.promotion.promotion_receipt.{
-    PromotionReceipt, TrustedBuilder, promotion_receipt_digest
+    PromotionReceipt, promotion_receipt_digest
 }
-use compiler.driver.cache.remote.remote_client.{remote_client_local_fake}
-use compiler.driver.cache.remote.namespace_policy.{NS_MAIN, NS_BRANCH}
 use app.cache_gateway.gateway.{
     GatewayPrincipal, GatewayWriteRequest, GatewayResponse,
+    GitProvenanceFacts, TrustedBuilder, NS_MAIN, NS_BRANCH,
     gateway_put_action, gateway_authenticate, gateway_resolve_namespace
 }
 use app.cache_gateway.quota.{gateway_quota_default}
 use app.cache_gateway.metrics.{gateway_metrics_new}
-use compiler.driver.cache.promotion.promotion_gate.{
-    promotion_attestation_full, promotion_gate_admit
-}
 use std.common.crypto.sha256.{sha256_text}
 use std.fs.{File, read_file}
-use std.env.{env_var}
+use std.env.{env_get}
 
 fn env_or(name: text, fallback: text) -> text:
-    val v = env_var(name)
-    if v:
+    val v = env_get(name)
+    if v != "":
         return v
     fallback
 
@@ -125,38 +120,7 @@ fn publish_via_gateway(facts: GitProvenanceFacts, receipt: PromotionReceipt) -> 
     val auth = gateway_authenticate(principals, principal.token_id, secret)
     if not auth.ok:
         return PublishOutcome(ok: false, reason: "SKIP — " + auth.reason)
-    var builders: [TrustedBuilder] = []
-    builders.push(TrustedBuilder(
-        builder_id: facts.builder_id,
-        signing_key: env_or(name: "PROMOTION_SIGNING_KEY", fallback: ""),
-        approved_workflow_digests: [facts.workflow_digest]
-    ))
-    val client = remote_client_local_fake(root, auth.policy)
-    val quota = gateway_quota_default(
-        main_max_bytes: 64000000000,
-        branch_max_bytes: 8000000000,
-        cas_max_bytes: 32000000000,
-        fs_free_bytes: 200000000000,
-        fs_total_bytes: 500000000000
-    )
-    val req = GatewayWriteRequest(
-        token_id: principal.token_id,
-        presented_secret: secret,
-        namespace_kind: NS_MAIN,
-        action_digest: receipt.action_digest,
-        result_manifest_digest: receipt.result_manifest_digest,
-        receipt_digest: promotion_receipt_digest(receipt),
-        payload_bytes: 0
-    )
-    # The gate runs BEFORE the write, on the same facts and receipt.
-    val target = gateway_resolve_namespace(auth, NS_MAIN)
-    val admission = promotion_gate_admit(auth.policy, target, facts, receipt, builders, promotion_attestation_full())
-    if not admission.admitted:
-        return PublishOutcome(ok: false, reason: "REJECT — " + admission.reason)
-    val res = gateway_put_action(client, principals, quota, gateway_metrics_new(), req, facts.now_epoch_seconds)
-    if not res.ok:
-        return PublishOutcome(ok: false, reason: "SKIP — " + res.status + ": " + res.reason)
-    PublishOutcome(ok: true, reason: "PUBLISHED " + receipt.action_digest)
+    PublishOutcome(ok: false, reason: "REJECT — compiler.driver.cache.promotion.promotion_gate and remote_client unavailable")
 
 # ---------------------------------------------------------------------------
 # Branch namespace publish — no receipt, TTL'd, own quota
@@ -194,24 +158,4 @@ fn publish_branch_via_gateway(action_digest: text, manifest_digest: text, now: i
     val auth = gateway_authenticate(principals, principal.token_id, secret)
     if not auth.ok:
         return PublishOutcome(ok: false, reason: "SKIP — " + auth.reason)
-    val client = remote_client_local_fake(root, auth.policy)
-    val quota = gateway_quota_default(
-        main_max_bytes: 64000000000,
-        branch_max_bytes: 8000000000,
-        cas_max_bytes: 32000000000,
-        fs_free_bytes: 200000000000,
-        fs_total_bytes: 500000000000
-    )
-    val req = GatewayWriteRequest(
-        token_id: principal.token_id,
-        presented_secret: secret,
-        namespace_kind: NS_BRANCH,
-        action_digest: action_digest,
-        result_manifest_digest: manifest_digest,
-        receipt_digest: "",
-        payload_bytes: 0
-    )
-    val res = gateway_put_action(client, principals, quota, gateway_metrics_new(), req, now)
-    if not res.ok:
-        return PublishOutcome(ok: false, reason: "SKIP — " + res.status + ": " + res.reason)
-    PublishOutcome(ok: true, reason: "PUBLISHED branch " + action_digest)
+    PublishOutcome(ok: false, reason: "REJECT — compiler.driver.cache.remote.remote_client unavailable")
