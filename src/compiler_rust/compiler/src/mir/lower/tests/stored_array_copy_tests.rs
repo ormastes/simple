@@ -677,3 +677,20 @@ bindings = [
     assert_eq!(calls("P.new"), 1);
     assert_eq!(calls("rt_array_copy"), 1);
 }
+
+/// A long chain of locals derived from one holder used to grow the holder
+/// name set without bound (a 1,745-line `me` method in
+/// `switch_operators_calls.spl` never finished planning). Past the cap the
+/// store is copied, as before the planner, and planning finishes.
+/// Bug: doc/08_tracking/bug/seed_stored_array_planner_holder_names_blowup_2026-12-13.md
+#[test]
+fn holder_name_blowup_falls_back_to_copy() {
+    let mut src = String::from("fn g(x: [[i64]]) -> [[i64]]:\n    x\n\nfn f() -> i64:\n    var a = [1, 2, 3]\n    val rows = [a]\n    val v0 = g(rows)\n");
+    for k in 1..80 {
+        src.push_str(&format!("    val v{k} = g(v{})\n", k - 1));
+    }
+    src.push_str("    a[0]\n");
+    let started = std::time::Instant::now();
+    assert_eq!(copies_in(&src, "f"), 1);
+    assert!(started.elapsed().as_secs() < 30, "planning must stay bounded");
+}

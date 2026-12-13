@@ -128,7 +128,7 @@ enum Probe<'w> {
 }
 
 /// One step of a watched place path.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Pat {
     Field(usize),
     Index,
@@ -320,9 +320,11 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 // `var al = st`: a shallow copy shares what it holds), is
                 // written below the slot.
                 *h != r
-                    && holder_names(*h, slot, rest, frames)
-                        .into_iter()
-                        .any(|(n, s)| self.after(n, Probe::Changes(&s, true), rest, frames))
+                    && holder_names(*h, slot, rest, frames).map_or(true, |names| {
+                        names
+                            .into_iter()
+                            .any(|(n, s)| self.after(n, Probe::Changes(&s, true), rest, frames))
+                    })
             }) && (r < self.param_count
                     || self.after(r, Probe::Mentions, rest, frames)
                     // `val p = P(arr: a); b = a; b[0] = 9`: another container
@@ -678,6 +680,9 @@ fn is_scalar(ty: TypeId) -> bool {
     )
 }
 
+/// Past this many tracked `(local, slot)` names a store is copied instead.
+const MAX_HOLDER_NAMES: usize = 256;
+
 /// `(h, slot)` plus every `(local, path to the stored slot)` that comes to
 /// hold the same slot, transitively, in the code after the store:
 /// * `n = m` -> `(n, slot_m)`; `n = m.f` / `n = m[i]` along the slot path ->
@@ -687,7 +692,13 @@ fn is_scalar(ty: TypeId) -> bool {
 /// * the non-scalar result of a call taking `m` (`first(rows)`, `mk(rows)`)
 ///   -> `slot_m` and `[Any] ++ slot_m` (it may return `m` or wrap it).
 /// A fixpoint over rebinding chains (`r2 = rows; r3 = r2`).
-fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) -> Vec<(usize, Vec<Pat>)> {
+///
+/// `None` when the set outgrows [`MAX_HOLDER_NAMES`]: the caller then copies,
+/// the pre-planner behaviour. A long method body whose locals all derive from
+/// `self` grew the set without bound and `add` deduped it linearly, so one
+/// 1,745-line function never finished planning (Stage 2 timeout,
+/// doc/08_tracking/bug/seed_stored_array_planner_holder_names_blowup_2026-12-13.md).
+fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) -> Option<Vec<(usize, Vec<Pat>)>> {
     type Set = Vec<(usize, Vec<Pat>)>;
     fn slots_of(set: &Set, m: usize) -> Vec<Vec<Pat>> {
         set.iter().filter(|(x, _)| *x == m).map(|(_, p)| p.clone()).collect()
@@ -752,14 +763,17 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
             _ => Vec::new(),
         }
     }
-    fn add(set: &mut Set, n: usize, slots: Vec<Vec<Pat>>) {
+    fn add(set: &mut Set, seen: &mut HashSet<(usize, Vec<Pat>)>, n: usize, slots: Vec<Vec<Pat>>) {
         for p in slots {
-            if !set.iter().any(|(x, q)| *x == n && *q == p) {
+            if set.len() > MAX_HOLDER_NAMES {
+                return;
+            }
+            if seen.insert((n, p.clone())) {
                 set.push((n, p));
             }
         }
     }
-    fn walk(list: &[HirStmt], set: &mut Set) {
+    fn walk(list: &[HirStmt], set: &mut Set, seen: &mut HashSet<(usize, Vec<Pat>)>) {
         for s in list {
             match s {
                 HirStmt::Let {
@@ -768,35 +782,40 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
                     ..
                 } => {
                     let slots = held(v, set);
-                    add(set, *local_index, slots);
+                    add(set, seen, *local_index, slots);
                 }
                 HirStmt::Assign { target, value } => {
                     if let HirExprKind::Local(n) = target.kind {
                         let slots = held(value, set);
-                        add(set, n, slots);
+                        add(set, seen, n, slots);
                     }
                 }
                 _ => {}
             }
             for l in child_stmt_lists(s) {
-                walk(l, set);
+                walk(l, set, seen);
             }
         }
     }
     let mut set: Set = vec![(h, slot.to_vec())];
+    let mut seen: HashSet<(usize, Vec<Pat>)> = set.iter().cloned().collect();
     loop {
         let before = set.len();
-        walk(rest, &mut set);
+        walk(rest, &mut set, &mut seen);
         for f in frames {
-            walk(f.rest, &mut set);
+            walk(f.rest, &mut set, &mut seen);
             if let Some(b) = f.loop_body {
-                walk(b, &mut set);
+                walk(b, &mut set, &mut seen);
             }
         }
+        if set.len() > MAX_HOLDER_NAMES {
+            return None;
+        }
         // Bound the path growth of self-feeding chains (`x = [x]` in a loop).
+        // `seen` keeps dropped paths so they are not re-added each round.
         set.retain(|(_, p)| p.len() <= 8);
         if set.len() == before {
-            return set;
+            return Some(set);
         }
     }
 }
