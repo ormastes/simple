@@ -1,0 +1,80 @@
+# Direct (no embedded frontend) probe of `me` method struct-receiver copy-back
+# and of `mut` copy-out through a call-computed index. Runs as ordinary code,
+# so the Stage 2 slim-core binary executes it directly via `run`.
+#
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+#
+# doc/08_tracking/bug/backend_interp_me_struct_receiver_no_copy_back_2026-12-13.md
+# doc/08_tracking/bug/backend_interp_copyout_skips_call_computed_index_2026-12-13.md
+
+use std.spec.{describe, it, expect}
+
+struct MeP:
+    x: i64
+
+impl MeP:
+    me set(v: i64):
+        self.x = v
+
+    me bump_twice():
+        self.set(self.x + 1)
+        self.set(self.x + 1)
+
+struct MeHolder:
+    p: MeP
+    ps: [MeP]
+
+var me_global = MeP(x: 1)
+var me_hits: i64 = 0
+
+fn me_pick() -> i64:
+    me_hits = me_hits + 1
+    1
+
+fn me_receiver_line() -> text:
+    var p = MeP(x: 1)
+    p.set(5)
+    var h = MeHolder(p: MeP(x: 1), ps: [MeP(x: 1), MeP(x: 2)])
+    h.p.set(6)
+    h.ps[1].set(7)
+    var arr = [MeP(x: 1), MeP(x: 2)]
+    val i = 0
+    arr[i].set(8)
+    me_global.set(9)
+    var q = MeP(x: 1)
+    q.bump_twice()
+    "p={p.x} hp={h.p.x} hps1={h.ps[1].x} arr0={arr[0].x} g={me_global.x} q={q.x}"
+
+fn me_call_index_receiver_line() -> text:
+    me_hits = 0
+    var arr = [MeP(x: 1), MeP(x: 2)]
+    arr[me_pick()].set(4)
+    "r={me_hits} arr1={arr[1].x}"
+
+var g99_hits: i64 = 0
+
+fn g99_pick() -> i64:
+    g99_hits = g99_hits + 1
+    0
+
+fn g99_set0(mut xs: [i64]):
+    xs[0] = 9
+
+fn g99_line() -> text:
+    g99_hits = 0
+    var rows = [[1, 2], [3, 4]]
+    g99_set0(rows[g99_pick()])
+    "r={g99_hits} rows00={rows[0][0]}"
+
+describe "me method struct receiver copy-back (direct)":
+    it "writes self field changes back to local, field, index, global and self receivers":
+        expect(me_receiver_line()).to_equal("p=5 hp=6 hps1=7 arr0=8 g=9 q=3")
+
+    it "writes back through a call-computed receiver index evaluated once":
+        expect(me_call_index_receiver_line()).to_equal("r=1 arr1=4")
+
+describe "mut copy-out through a call-computed index (direct)":
+    it "evaluates the index once and writes back to that element":
+        expect(g99_line()).to_equal("r=1 rows00=9")
