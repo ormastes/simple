@@ -125,3 +125,22 @@ until the seed/decorator inconsistency is resolved.
 
 **Status:** resolved (interpreter path); native-build half deferred to the
 repo-wide seed/decorator repair, not a `disk_image` defect.
+
+## 2026-12-13 Linux LLVM object regression
+
+On release revision `fa9206dda907`, the existing self-hosted Stage 2 compiler
+compiled a flat payload with the default nested list. The LLVM object defined
+`__simple_main`, `os.port.disk_image.build`, `_push_str8` and `_push_str11`.
+The duplicate local name and unresolved method diagnostics did not recur.
+The compiler reported 185 MiB RSS during code generation with one thread.
+
+Run the focused regression with a self-hosted compiler from the repository root.
+
+```sh
+SIMPLE_BIN=/path/to/simple sh scripts/check/tests/disk-image-native-object-test.shs
+```
+
+This test uses a disposable six-source Git checkout and stops at object emission.
+An independent executable build with two file workers and an explicit runtime
+archive stopped before linking. The worker treated `--runtime-path` as a source
+file and reported no MIR verdict. Native image generation remains unverified.
