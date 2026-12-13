@@ -15939,6 +15939,14 @@ int64_t rt_array_each(SplArray* array, int64_t closure_value) {
     return receiver;
 }
 
+/* The seed may use an owned scratch closure only for a nonempty permanent
+ * packed fold. This query grants no ownership and changes no array state. */
+int8_t rt_seed_can_wrap_float_fold_v1(SplArray* value, int64_t init) {
+    RtCoreArray* array = rt_core_array_ptr(value);
+    return array && (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) && array->len > 0
+        && rt_core_transient_scope_for_new_object() == 0 && rt_value_is_float(init);
+}
+
 /* Left fold. `init` comes FIRST, matching the interpreter's `reduce(init,
  * func)` (interpreter_method/collections.rs) which invokes the function as
  * `(acc, item)` (interpreter_helpers/collections.rs). Reversing either order
