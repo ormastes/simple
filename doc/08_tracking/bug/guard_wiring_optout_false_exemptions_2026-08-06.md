@@ -722,3 +722,12 @@ The optional legacy capsule comparison requires a separate older artifact.
 Removed the capsule builder exemption now that CI invokes it directly.
 All 142 observed capsule inputs are covered by the workflow path filters.
 This addresses two newly unwired tests. Historical exemptions still need review.
+
+## 2026-12-13 NVMe boot wrapper checks
+
+The boot scripts use simulated QEMU in self-test mode. The required Linux job
+now checks both wrappers and their spec coverage without attached hardware.
+Running the workflow commands with only the five required files passed both
+architectures. Removing the RV64 spec produced exit 1 and `rv64_nvme_spec`.
+The wiring audit passed 45 fixtures and recognized this invocation. Its full
+scan still reported `check-orphan-extractions.shs` as unwired.

@@ -387,3 +387,12 @@ inventory is claimed. The broad bug remains OPEN.
   - Moved documentation targets (1 spec): `test/01_unit/lib/editor/host_simpleos_surface_contract_spec.spl` (repointed to live `doc/04_architecture/app/ui/vscode_rich_editor.md` and `doc/05_design/app/editor/vscode_rich_editor.md`, 8/8 pass).
   - Migrated ad-hoc binary-probe helpers to `use std.spec.engine_probe.{simple_binary}` (24 specs): `test/01_unit/app/cli/{bootstrap_single_positional_transport_spec,bootstrap_smoke_gate_seed_fail_closed_spec,build_subcommand_not_silent_spec,check_clean_file_passes_spec,jit_bare_assign_local_minting_spec,jit_string_bytes_bulk_fill_spec,query_outline_domain_blocks_spec,run_semantic_error_exit_code_spec}.spl`, `test/01_unit/compiler/70.backend/build_signature_nil_fields_fail_closed_spec.spl`, `test/01_unit/compiler/interpreter/{implicit_self_field_assign_spec,same_name_class_block_scoped_import_jit_spec}.spl`, `test/02_integration/app/startup_argparse_mmap_perf_spec.spl`, `test/03_system/app/scv/feature/scv_config_command_spec.spl`, `test/03_system/compiler/driver_synthetic_registration_live_spec.spl`, `test/03_system/compiler/module_import/{module_loader_e2e_spec,module_system_spec,module_var_len_corruption_spec}.spl`, `test/03_system/feature/app/cli/llm_runtime_control_binary_smoke_spec.spl`, `test/03_system/tools/deploy/smoke_spec.spl`, `test/03_system/tools/repl/{repl_basic_eval_system_spec,repl_commands_system_spec,repl_error_recovery_system_spec,repl_multiline_system_spec,repl_state_persistence_system_spec}.spl`.
 - Whole-corpus `sh scripts/check/check-spec-missing-path-vacuity.shs` after batch: `FAIL -- 24442 specs checked, 438 missing-path references` across **192** specs (down from `549` missing-path references across `217` specs; remaining corpus hits include intentional absence tripwires, `@tag:in-development` specs, and generated/cross-arch probes). Status stays **open**.
+
+## 2026-12-13 NVMe FAT32 direct I/O
+
+Commit 048da91dbbd retired the synchronous FAT32 copy. The mount spec now
+follows the live stub and the core import to the file operations implementation.
+Eight assertions failed before the correction. The isolated example and scoped
+path audit now pass. Of 17 other examples, eight passed and nine failed in the
+compiler library interpreter. Six failures reported unresolved
+`dbfs_owner_transaction_begin`. These remain outside the corrected example.
