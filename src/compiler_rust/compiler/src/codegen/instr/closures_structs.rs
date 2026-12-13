@@ -749,7 +749,7 @@ pub(crate) fn compile_indirect_call<M: Module>(
         } else {
             box_for_closure_boundary(ctx, builder, raw, ty)
         };
-        if !pinned_box && (boxes_here || (boxed == raw && is_call_box)) {
+        if boxes_here || (boxed == raw && is_call_box) {
             owned_boxes.push((i, boxed));
         }
         call_args.push(boxed);
@@ -787,7 +787,15 @@ pub(crate) fn compile_indirect_call<M: Module>(
     if let [arg] = args {
         if let Some(token) = ctx.pinned_float.token(*arg) {
             let zero = builder.ins().iconst(types::I64, 0);
-            let mut admitted = zero;
+            // A different actual callback keeps its pre-existing consumed-argument
+            // proof. Only a box already covered by that path can use its flag.
+            let legacy_consumes = facts.filter(|_| owned_boxes.iter().any(|(i, _)| *i == 0));
+            let mut admitted = if let Some((word, valid)) = legacy_consumes {
+                let consumed = facts_flag(builder, word, valid, 1);
+                builder.ins().select(consumed, token, zero)
+            } else {
+                zero
+            };
             for &entry in ctx.func_ids.pinned_float_readers() {
                 let entry_ref = ctx.module.declare_func_in_func(entry, builder.func);
                 let expected = builder.ins().func_addr(types::I64, entry_ref);
@@ -800,6 +808,10 @@ pub(crate) fn compile_indirect_call<M: Module>(
     // The callee's entry consumed the box: nothing can reach it any more.
     if let Some((word, valid)) = facts {
         for (i, boxed) in owned_boxes {
+            if ctx.pinned_float.token(args[i]).is_some() {
+                // The token path handled both proofs with one release.
+                continue;
+            }
             let hit = facts_flag(builder, word, valid, 1 << i);
             emit_release_if(ctx, builder, hit, boxed);
         }
