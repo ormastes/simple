@@ -384,7 +384,13 @@ impl NativeLinker {
         }
 
         // SIMPLE_LINK_OBJECTS: extra object/archive files to link (colon-separated)
-        if let Ok(extra) = std::env::var("SIMPLE_LINK_OBJECTS") {
+        if let Some(extra) = std::env::var_os("SIMPLE_LINK_OBJECTS") {
+            if options.require_explicit_objects && !extra.is_empty() {
+                return Err(LinkerError::LinkFailed(
+                    "SIMPLE_LINK_OBJECTS conflicts with verified core-C capsule binding".into(),
+                ));
+            }
+            let extra = extra.into_string().unwrap_or_default();
             for path in extra.split(':') {
                 let p = path.trim();
                 if !p.is_empty() {
@@ -882,6 +888,8 @@ impl std::fmt::Display for NativeLinker {
 /// Options for native linking.
 #[derive(Debug, Clone, Default)]
 pub struct LinkOptions {
+    /// Reject environment-supplied objects when the caller pins the archive inputs.
+    pub require_explicit_objects: bool,
     /// Libraries to link against (without -l prefix).
     pub libraries: Vec<String>,
     /// Library search paths.

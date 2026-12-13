@@ -700,15 +700,15 @@ _start:
         let stub_o = temp_path.join("_main_shim.o");
         let obj_path = temp_path.join("main.o");
         let reqs = self.main_shim_requirements(&obj_path);
-        let defined_syms = if reqs.has_runtime && reqs.needs_args {
+        let defined_syms = if self.options.capsule.is_none() && reqs.has_runtime && reqs.needs_args {
             self.real_runtime_defined_symbols()
         } else {
             None
         };
-        let has_spl_init_args = defined_syms
+        let has_spl_init_args = self.options.capsule.is_some() || defined_syms
             .as_ref()
             .is_some_and(|syms| syms.contains("spl_init_args"));
-        let has_rt_set_args = defined_syms
+        let has_rt_set_args = self.options.capsule.is_some() || defined_syms
             .as_ref()
             .is_some_and(|syms| syms.contains("rt_set_args"));
 

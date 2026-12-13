@@ -1157,7 +1157,11 @@ impl CompilerPipeline {
 
         // Get options: the target decides the lowering ABI (todo 901).
         let options = options.unwrap_or_else(|| NativeBinaryOptions::for_native_executable().output(output));
-        let options = filter_single_file_runtime_bundle(source_path, options);
+        let options = if options.capsule.is_some() {
+            options
+        } else {
+            filter_single_file_runtime_bundle(source_path, options)
+        };
         let target = options.target;
 
         // Produce MIR.
@@ -1311,6 +1315,8 @@ impl CompilerPipeline {
             .shared(options.shared)
             .map(options.generate_map)
             .verbose(options.verbose);
+
+        builder.options.capsule = options.capsule.clone();
 
         // Add libraries
         for lib in &options.libraries {

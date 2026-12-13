@@ -186,6 +186,11 @@ impl LinkerBuilder {
         self
     }
 
+    pub(crate) fn require_explicit_objects(mut self) -> Self {
+        self.options.require_explicit_objects = true;
+        self
+    }
+
     /// Add an extra linker flag.
     pub fn flag(mut self, flag: impl Into<String>) -> Self {
         self.options.extra_flags.push(flag.into());

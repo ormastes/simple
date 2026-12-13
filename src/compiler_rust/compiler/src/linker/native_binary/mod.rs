@@ -1,4 +1,5 @@
 mod builder;
+mod capsule;
 mod linker;
 mod options;
 mod platform;

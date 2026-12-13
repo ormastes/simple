@@ -72,6 +72,7 @@ pub struct NativeBinaryOptions {
     pub backend: Option<NativeCodegenBackend>,
     pub cpu: TargetCpu,
     cpu_explicit: bool,
+    pub(crate) capsule: Option<std::sync::Arc<super::capsule::NativeCapsule>>,
     pub layout_optimize: bool,
     pub layout_profile: Option<PathBuf>,
     pub strip: bool,
@@ -97,6 +98,7 @@ impl Default for NativeBinaryOptions {
             backend: None,
             cpu: TargetCpu::portable_artifact_default_for_arch(target.arch),
             cpu_explicit: false,
+            capsule: None,
             layout_optimize: false,
             layout_profile: None,
             strip: true,
@@ -112,6 +114,15 @@ impl Default for NativeBinaryOptions {
 }
 
 impl NativeBinaryOptions {
+    /// Select a verified archive for the uncached, single-file native executable pipeline.
+    pub fn select_core_c_capsule(&mut self, dir: &Path) -> Result<(), String> {
+        if self.target != Target::host() || !cfg!(target_os = "linux") || self.shared {
+            return Err("core-C capsule selection requires a host Linux executable".into());
+        }
+        self.capsule = Some(std::sync::Arc::new(super::capsule::NativeCapsule::open(dir)?));
+        Ok(())
+    }
+
     pub(super) fn detect_system_library_paths() -> Vec<PathBuf> {
         Self::detect_library_paths_for_target(&Target::host())
     }

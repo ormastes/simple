@@ -129,6 +129,9 @@ impl NativeBinaryBuilder {
         let linker_flavor = self.options.target.linker_flavor();
         let mut builder = LinkerBuilder::new().target(self.options.target);
 
+        if self.options.capsule.is_some() {
+            builder = builder.require_explicit_objects();
+        }
         let runtime_free_object = !self.object_has_undefined_symbols(obj_path);
 
         if !runtime_free_object && crt_files.len() >= 2 {
@@ -157,7 +160,13 @@ impl NativeBinaryBuilder {
             .any(|lib| matches!(lib.as_str(), "simple_runtime" | "simple_native_all" | "simple_compiler"));
 
         let mut abi_inputs: Vec<PathBuf> = vec![obj_path.to_path_buf()];
-        if !runtime_free_object && !has_named_runtime_root {
+        if let Some(capsule) = &self.options.capsule {
+            let path = capsule
+                .link_input(obj_path.parent().expect("private object directory"), &self.object_code)
+                .map_err(LinkerError::LinkFailed)?;
+            builder = builder.object(&path);
+            abi_inputs.push(path);
+        } else if !runtime_free_object && !has_named_runtime_root {
             if let Some(runtime_dir) = runtime_dir.as_ref() {
                 let runtime_lib = runtime_dir.join("libsimple_runtime.a");
                 let compiler_lib = runtime_dir.join("libsimple_compiler.a");
@@ -176,7 +185,8 @@ impl NativeBinaryBuilder {
         abi_inputs.extend(extra_stubs.iter().cloned());
         crate::linker::abi_symbol_guard::check_unique_abi_definitions(&abi_inputs)?;
 
-        if !extra_stubs.is_empty()
+        if self.options.capsule.is_none()
+            && !extra_stubs.is_empty()
             && runtime_dir.is_some()
             && linker_flavor == LinkerFlavor::Gnu
             && !matches!(self.options.target.os, TargetOS::MacOS)
@@ -247,6 +257,11 @@ impl NativeBinaryBuilder {
             &self.options.libraries
         };
         for lib in libraries {
+            if self.options.capsule.is_some()
+                && matches!(lib.as_str(), "simple_runtime" | "simple_native_all" | "simple_compiler")
+            {
+                continue;
+            }
             builder = builder.library(lib);
         }
 
@@ -254,7 +269,8 @@ impl NativeBinaryBuilder {
         // path: `build_core_c_runtime_library` omits `runtime_sqlite.c`, and the
         // platform default library list carries no `-lsqlite3`. Supply both here
         // — and ONLY here — when the entry object actually references it.
-        if !runtime_free_object
+        if self.options.capsule.is_none()
+            && !runtime_free_object
             && !self.options.libraries.iter().any(|lib| lib == "sqlite3")
             && self.object_requires_sqlite(obj_path)
         {
