@@ -1,0 +1,32 @@
+"""
+rc_text_release_v1 level 3 leak gaps (SIMPLE_NATIVE_TEXT_RC=3, AOT LLVM): a
+clean local array releases the element rt_array_set displaces and hands a
+popped / removed element's count to its new holder (counts back to base); a
+discarded generic `T` result stays balanced (its pushed copy is not a root:
+`g` escapes to a user call); a function that pops does not root its pushed
+copies; a param array and
+a sliced copy keep leaking instead of freeing; a lambda nested in a lambda
+is instrumented. Run under MallocScribble / MallocGuardEdges so a premature
+free shows up as a wrong value
+(caret_cs_jit_lane_never_frees_rss_growth_2026-11-14).
+Set SIMPLE_NATIVE_COMPILER to an admitted self-hosted compiler.
+"""
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+
+describe "native text RC stage 3 leak gaps":
+    it "releases displaced elements and discarded word results without early frees":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        expect(compiler.len()).to_be_greater_than(0)
+        val directory = "build/test/native_rc_level3_gaps_{getpid()}_{time_now_unix_micros()}"
+        val output = directory + "/probe"
+        expect(dir_create_all(directory)).to_equal(true)
+        val (build_out, build_err, build_code) = process_run_timeout("env", ["SIMPLE_NATIVE_TEXT_RC=3", compiler,
+            "native-build", "--backend", "llvm", "--threads", "1",
+            "-o", output,
+            "test/fixtures/native_rc_level3_gaps/main.spl"
+        ], 360000)
+        expect(build_code).to_equal(0)
+        val (native_out, native_err, native_code) = process_run_timeout("env", ["MallocScribble=1", "MallocGuardEdges=1", "./" + output], 60000)
+        expect(native_code).to_equal(0)
+        expect(native_out).to_equal("set 4 3 700003 700006\ngeneric -1 -1 700018\nid 2 700024z\npop 700009 0\nloop bad=0 2\nset loop bad=0\nparam 700012 y\nnested bad=0\n")
