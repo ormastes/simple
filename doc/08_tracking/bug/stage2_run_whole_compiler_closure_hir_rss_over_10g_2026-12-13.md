@@ -1,7 +1,7 @@
 # Stage 2 `run` of a spec that imports the whole compiler peaks above 10 GB
 
 - **Id:** stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13
-- **Status:** open, fix-implemented-verification-pending (under 6 GB on the existing Stage 2; the fix commits are not yet compiled into a new Stage 2, which was blocked on host disk, see "Verification pending")
+- **Status:** closed (2026-12-13; verified on rebuilt Stage 2 `74879bd2079f1d05`, see "Verification on a rebuilt Stage 2")
 - **Severity:** P2 (breaks the 6 GB owner rule; such specs cannot run on Stage 2)
 - **Found:** 2026-12-13, lane sub4-s2-leak, as the residual of
   `stage2_interp_copyout_spec_segv_over_8g_2026-12-13` (closed for the
@@ -148,20 +148,37 @@ at 5,893,752 KiB (328.2 s). That is 6% under 6 GiB (6,291,456 KiB), and
 `stage3_hir_lowerer_reuse_contract_spec`, which pins the driver helper's
 text, passes 7/7 on the seed.
 
-## Verification pending
+## Verification on a rebuilt Stage 2
 
-The two fix commits also compile into the next Stage 2: `env.spl` now imports
-`compiler.backend.interpreter`, which imports `env.spl`. No Stage 2 has been
-built from them. The flock-guarded build
-(`closure_rss/s2build_outer.sh`) waited from 10:48 to 11:30 for 15 GB of free
-disk while the host fell from 14 GB to 6.7 GB, and was stopped. Before closing:
+Stage 2 `74879bd2079f1d05` was built from `6db3fc71062` (this branch rebased on
+release `b31bd3ca2c7`) with `bootstrap-from-scratch.sh --full-bootstrap
+--stop-after-stage2 --defer-stage2-compiler-tests --jobs=1` under the shared
+flock: `VERDICT — DEFERRED ... exit=0`, 12:07 to 13:07. So the
+`env.spl` <-> `interpreter.spl` mutual import compiles natively. The binary
+is kept at `~/.claude/handover/sub4-20261213/stage2_6db3fc7`; build output was
+deleted. Runs: `run <spec>`, `MemoryMax=10G`, one at a time, no
+`SIMPLE_PHASE_RSS`:
 
-- build Stage 2 from this branch;
-- re-run the two target specs: same terminal error, peak under 6 GB;
-- re-run xray, alias, item4 and `interpreter_array_index_store_alias_direct_spec`,
-  with identical pass counts.
+| spec | result | wall | peak |
+|---|---|---|---|
+| `interpreter_mut_param_copyout_spec` (462 modules) | rc 1, me-receiver refusal (unchanged) | 356.0 s | 5,932,304 KiB |
+| `interpreter_backend_index_store_owned_spec` (462 modules) | rc 1, me-receiver refusal (unchanged) | 355.5 s | 5,518,032 KiB |
+| xray | 8/8 | 159.4 s | 5,745,592 KiB |
+| alias | 2/2 | 29.0 s | 836,732 KiB |
+| item4 | 11/11 | 44.0 s | 1,150,728 KiB |
+| `interpreter_array_index_store_alias_direct_spec` | 9/9 | 30.8 s | 985,572 KiB |
 
-**What a close will and will not cover.** It covers the two specs as they
+Pass counts match the earlier Stage 2 (`d471afe`: 8/8, 2/2, 11/11, 9/9).
+Both target specs are under 6 GB (6,291,456 KiB) and under 6,000,000 KiB.
+Margins are thin: copy-out moved from 4.74 GB on `badde2e1` to 5.93 GB here,
+all of it above HIR end, in the first example's interpreted work, on a
+release base that moved by about 40 merges. Treat 6 GB as a live budget for
+these specs, not a solved one.
+
+Before the rebuild, the first build attempt waited from 10:48 to 11:30 for
+disk, then queued behind the alias lane under the lock.
+
+**What this close does and does not cover.** It covers the two specs as they
 run today: they abort in their first example on the `me` struct-receiver
 refusal (`backend_interp_me_struct_receiver_no_copy_back_2026-12-13`). The
 peak above HIR end is that example's own interpreted work: +0.4 GB for the
@@ -172,4 +189,4 @@ the 6 GB rule has to be re-measured then.
 
 Evidence: `~/.claude/handover/sub4-20261213/closure_rss/`.
 
-Pending close_evidence (existing Stage 2 only): reproducer=test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl prevention=test/01_unit/compiler/backend/interpreter_backend_index_store_owned_spec.spl stage2=badde2e15245e4bf peak_kib=5896868 limit=6GB
+close_evidence reproducer=test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl prevention=test/01_unit/compiler/backend/interpreter_backend_index_store_owned_spec.spl stage2=74879bd2079f1d05 peak_kib=5932304 limit=6GB
