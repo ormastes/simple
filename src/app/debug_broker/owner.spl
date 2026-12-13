@@ -98,27 +98,27 @@ fn stored_record(obs: SessionObservationV1, id: QualifiedSessionId) -> SessionRe
 
 # Backend-threading step: a backend with its own mutable state (a struct, not a class) is
 # passed by value, so every handler returns the updated backend and callers carry it forward.
-pub struct OwnerStepBV1<B>:
+pub struct OwnerStepBV1:
     owner: BrokerOwnerV1
     reply: BrokerReplyV1
-    backend: B
+    backend: BrokerBackendV1
 
-pub struct OwnerRunBV1<B>:
+pub struct OwnerRunBV1:
     owner: BrokerOwnerV1
     replies: [BrokerReplyV1]
-    backend: B
+    backend: BrokerBackendV1
 
-fn finish<B>(o: BrokerOwnerV1, be: B, req: BrokerRequestV1, reply: BrokerReplyV1, records: [SessionRecordV1], counter: i64) -> OwnerStepBV1<B>:
+fn finish(o: BrokerOwnerV1, be: BrokerBackendV1, req: BrokerRequestV1, reply: BrokerReplyV1, records: [SessionRecordV1], counter: i64) -> OwnerStepBV1:
     var ledger = o.ledger
     if is_recorded_op(req.op):
         ledger = ledger_record(o.ledger, req, reply)
     OwnerStepBV1(owner: owner_with(o, counter, ledger, records), reply: reply, backend: be)
 
-fn unchanged<B>(o: BrokerOwnerV1, be: B, reply: BrokerReplyV1) -> OwnerStepBV1<B>:
+fn unchanged(o: BrokerOwnerV1, be: BrokerBackendV1, reply: BrokerReplyV1) -> OwnerStepBV1:
     OwnerStepBV1(owner: o, reply: reply, backend: be)
 
 # A worker death is isolated to its session: Lost + OwnerLost reply, the owner and other sessions go on.
-fn worker_lost_step<B>(o: BrokerOwnerV1, be: B, req: BrokerRequestV1, cur: SessionRecordV1, e: text, now: i64) -> OwnerStepBV1<B>:
+fn worker_lost_step(o: BrokerOwnerV1, be: BrokerBackendV1, req: BrokerRequestV1, cur: SessionRecordV1, e: text, now: i64) -> OwnerStepBV1:
     val lost = record_on_owner_restart(cur, now)
     # A lost worker holds no probe: its stop lease is released here, not at the next reconcile.
     val released = BrokerOwnerV1(daemon: o.daemon, incarnation: o.incarnation, sid_counter: o.sid_counter,
@@ -128,7 +128,7 @@ fn worker_lost_step<B>(o: BrokerOwnerV1, be: B, req: BrokerRequestV1, cur: Sessi
         lost.output_cursor, now, "simple debug --bg <program> --daemon {req.daemon}")
     finish(released, be, req, reply, put_record(o.records, lost), o.sid_counter)
 
-fn handle_launch<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepBV1<B>:
+fn handle_launch(o: BrokerOwnerV1, backend: BrokerBackendV1, req: BrokerRequestV1, now: i64) -> OwnerStepBV1:
     var be = backend
     val mint = next_sid(o.sid_prefix, o.sid_counter)
     val id = qualified_id_with_incarnation(QualifiedSessionId(daemon: DaemonName(value: o.daemon), sid: mint.sid, incarnation: 0), o.incarnation)
@@ -142,7 +142,7 @@ fn handle_launch<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRe
             val rec = stored_record(obs, id)
             finish(o, be, req, ok_reply(req, rec, now), put_record(o.records, rec), mint.counter)
 
-fn handle_session_op<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1<B>:
+fn handle_session_op(o: BrokerOwnerV1, backend: BrokerBackendV1, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1:
     var be = backend
     var result: Result<SessionObservationV1, text> = Err("unsupported op {req.op}")
     if req.op == "observe":
@@ -193,7 +193,7 @@ fn handle_session_op<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: Brok
 val WAIT_SLICE_MS: i64 = 250
 val WAIT_POLL_MS: i64 = 20
 
-fn handle_wait<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1<B>:
+fn handle_wait(o: BrokerOwnerV1, backend: BrokerBackendV1, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1:
     var be = backend
     var last = cur
     var polls = 0
@@ -228,7 +228,7 @@ fn handle_wait<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequ
 # A mutation against a Detached (probe-disconnected) session first retries the probe. Still
 # down: probe_disconnected again and nothing is sent to the hardware. Back: the stop
 # generation is re-checked against the fresh observation before the action runs, once.
-fn reconnect_then<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1<B>:
+fn reconnect_then(o: BrokerOwnerV1, backend: BrokerBackendV1, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1:
     var be = backend
     match be.observe(cur.id, req.core):
         case Err(e):
@@ -250,7 +250,7 @@ fn reconnect_then<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerR
                 case None:
                     handle_session_op(o, be, req, fresh, now)
 
-fn handle_existing<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1<B>:
+fn handle_existing(o: BrokerOwnerV1, backend: BrokerBackendV1, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1:
     if cur.session == SessionStateV1.Lost:
         return unchanged(o, backend, reject(req, BrokerStatusV1.OwnerLost, "session lost across owner restart", Some(cur), now))
     if cur.session == SessionStateV1.Closed and req.op != "observe" and req.op != "wait":
@@ -273,7 +273,7 @@ fn handle_existing<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: Broker
 # the lease and is served through the normal path, which re-grants a fresh lease. A mutation
 # answers stale_stop, sends nothing, and the owner copy is marked Detached (lease expired) so no
 # lease is re-granted until the next observation re-attaches it.
-fn handle_lease_expired<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1<B>:
+fn handle_lease_expired(o: BrokerOwnerV1, backend: BrokerBackendV1, req: BrokerRequestV1, cur: SessionRecordV1, now: i64) -> OwnerStepBV1:
     val released_owner = BrokerOwnerV1(daemon: o.daemon, incarnation: o.incarnation, sid_counter: o.sid_counter,
         ledger: o.ledger, records: o.records, wait_polls: o.wait_polls, sid_prefix: o.sid_prefix,
         stop_leases: stop_lease_release(o.stop_leases, cur.id.sid))
@@ -295,7 +295,7 @@ fn handle_lease_expired<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: B
 
 # Core entry: returns the updated backend alongside the step. Use this (or owner_run_b)
 # whenever the backend keeps its own mutable state.
-fn owner_handle_inner_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepBV1<B>:
+fn owner_handle_inner_b(o: BrokerOwnerV1, backend: BrokerBackendV1, req: BrokerRequestV1, now: i64) -> OwnerStepBV1:
     match ledger_admit(o.ledger, req):
         case AdmitV1.Replay(recorded):
             return unchanged(o, backend, recorded)
@@ -325,7 +325,7 @@ fn owner_handle_inner_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: B
 # Core entry: returns the updated backend alongside the step. Use this (or owner_run_b)
 # whenever the backend keeps its own mutable state. Stop leases are reconciled after every
 # request against the records the step produced.
-pub fn owner_handle_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: BrokerRequestV1, now: i64) -> OwnerStepBV1<B>:
+pub fn owner_handle_b(o: BrokerOwnerV1, backend: BrokerBackendV1, req: BrokerRequestV1, now: i64) -> OwnerStepBV1:
     val step = owner_handle_inner_b(o, backend, req, now)
     val leases = stop_leases_reconcile(step.owner.stop_leases, step.owner.records, now)
     OwnerStepBV1(owner: BrokerOwnerV1(daemon: step.owner.daemon, incarnation: step.owner.incarnation,
@@ -337,7 +337,7 @@ pub fn owner_handle_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, req: Bro
 # the entries are capped, the reply cursor is the last delivered seq so `--after` resumes there.
 val OUTPUT_MAX_ENTRIES: i64 = 1024
 
-fn with_journal<B: BrokerBackendV1>(step: OwnerStepBV1<B>, req: BrokerRequestV1, cur: SessionRecordV1) -> OwnerStepBV1<B>:
+fn with_journal(step: OwnerStepBV1, req: BrokerRequestV1, cur: SessionRecordV1) -> OwnerStepBV1:
     if req.op != "wait" and req.op != "observe":
         return step
     match step.reply.status:
@@ -354,7 +354,7 @@ fn with_journal<B: BrokerBackendV1>(step: OwnerStepBV1<B>, req: BrokerRequestV1,
             "simple debug wait {qid_of(req.daemon, cur.id.sid)} --after {last} --timeout 5s"), out)
     OwnerStepBV1(owner: step.owner, reply: reply, backend: step.backend)
 
-pub fn owner_run_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, reqs: [BrokerRequestV1], now: i64) -> OwnerRunBV1<B>:
+pub fn owner_run_b(o: BrokerOwnerV1, backend: BrokerBackendV1, reqs: [BrokerRequestV1], now: i64) -> OwnerRunBV1:
     var cur = o
     var be = backend
     var replies: [BrokerReplyV1] = []
@@ -366,7 +366,7 @@ pub fn owner_run_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, reqs: [Brok
     OwnerRunBV1(owner: cur, replies: replies, backend: be)
 
 # Raw spool entry: protocol/validation failures answer with their status, never reach the backend.
-pub fn owner_handle_raw_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, d: DaemonRequest, now: i64) -> OwnerStepBV1<B>:
+pub fn owner_handle_raw_b(o: BrokerOwnerV1, backend: BrokerBackendV1, d: DaemonRequest, now: i64) -> OwnerStepBV1:
     match validate_request(d):
         case Err(status):
             unchanged(o, backend, broker_reply_v1(d.id, status, "request rejected by validation", None, 0, now, ""))
@@ -376,7 +376,7 @@ pub fn owner_handle_raw_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, d: D
 # Background drain (R37): observe every live child so its output reaches the journal and the
 # file sink while no client waits. Not a request: the reply value is discarded and the ledger is
 # untouched; the observed records replace the owner's copies.
-pub fn owner_drain_b<B: BrokerBackendV1>(o: BrokerOwnerV1, backend: B, now: i64) -> OwnerStepBV1<B>:
+pub fn owner_drain_b(o: BrokerOwnerV1, backend: BrokerBackendV1, now: i64) -> OwnerStepBV1:
     var be = backend
     var records = o.records
     for r in o.records:

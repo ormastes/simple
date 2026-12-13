@@ -230,9 +230,9 @@ pub fn owner_load_state(cfg: DaemonConfig, daemon: text, now: i64) -> BrokerOwne
         ledger: ledger_load(cfg, 256), records: started.records, wait_polls: started.wait_polls,
         sid_prefix: started.sid_prefix)
 
-pub struct OwnerServeV1<B>:
+pub struct OwnerServeV1:
     owner: BrokerOwnerV1
-    backend: B
+    backend: BrokerBackendV1
     handled: i64
 
 # One poll: read the spool, answer each request through the pure core, publish state, write
@@ -240,7 +240,7 @@ pub struct OwnerServeV1<B>:
 # published; a failed publish stops the cycle and leaves the request for the next owner
 # (the ledger is persisted under <state>/ledger, so a retry across an owner restart replays the
 # recorded reply or answers outcome_unknown, never a second run).
-pub fn owner_serve_cycle<B: BrokerBackendV1>(cfg: DaemonConfig, owner: BrokerOwnerV1, backend: B, now: i64) -> OwnerServeV1<B>:
+pub fn owner_serve_cycle(cfg: DaemonConfig, owner: BrokerOwnerV1, backend: BrokerBackendV1, now: i64) -> OwnerServeV1:
     var cur = owner
     var be = backend
     var done: [text] = []
@@ -257,16 +257,16 @@ pub fn owner_serve_cycle<B: BrokerBackendV1>(cfg: DaemonConfig, owner: BrokerOwn
     acknowledge_processed_requests(cfg.request_dir, done)
     OwnerServeV1(owner: cur, backend: be, handled: done.len())
 
-pub struct OwnerAnswerV1<B>:
+pub struct OwnerAnswerV1:
     owner: BrokerOwnerV1
-    backend: B
+    backend: BrokerBackendV1
     # None = a ledger/state publish failed: the spool sends nothing, the socket lane sends an
     # empty frame; both stop the current cycle/tick.
     reply: DaemonResponse?
 
 # One request through the pure core with the ledger and state publishes around it. Shared by
 # the file spool and the socket lane, so both answer the same request identically.
-pub fn owner_answer_v1<B: BrokerBackendV1>(cfg: DaemonConfig, owner: BrokerOwnerV1, backend: B, d: DaemonRequest, now: i64) -> OwnerAnswerV1<B>:
+pub fn owner_answer_v1(cfg: DaemonConfig, owner: BrokerOwnerV1, backend: BrokerBackendV1, d: DaemonRequest, now: i64) -> OwnerAnswerV1:
     var intent_req: Option<BrokerRequestV1> = None
     match validate_request(d):
         case Ok(req):
@@ -297,7 +297,7 @@ pub fn owner_answer_v1<B: BrokerBackendV1>(cfg: DaemonConfig, owner: BrokerOwner
 
 # Socket lane: answer every client waiting now (zero-wait accept; each request frame must
 # arrive within sock_lane's read slice). Returns how many were answered.
-pub fn owner_serve_sock<B: BrokerBackendV1>(cfg: DaemonConfig, l: BrokerListenerV1, owner: BrokerOwnerV1, backend: B, now: i64) -> OwnerServeV1<B>:
+pub fn owner_serve_sock(cfg: DaemonConfig, l: BrokerListenerV1, owner: BrokerOwnerV1, backend: BrokerBackendV1, now: i64) -> OwnerServeV1:
     var cur = owner
     var be = backend
     var n: i64 = 0
@@ -322,18 +322,19 @@ pub fn owner_serve_sock<B: BrokerBackendV1>(cfg: DaemonConfig, l: BrokerListener
     OwnerServeV1(owner: cur, backend: be, handled: n)
 
 # Process entry body: claim, publish, serve until `<root>/<daemon>/stop` appears.
-pub fn broker_owner_serve<B: BrokerBackendV1>(root: text, daemon: text, backend: B) -> (bool, B):
+pub fn broker_owner_serve(root: text, daemon: text, backend: BrokerBackendV1) -> (bool, BrokerBackendV1):
     broker_owner_serve_kind(root, daemon, "debug", backend)
 
 # The kind file is published right after the claim, before the first ping is answered, so
 # a client that sees the owner Live also sees its kind.
-pub fn broker_owner_serve_kind<B: BrokerBackendV1>(root: text, daemon: text, kind: text, backend: B) -> (bool, B):
+pub fn broker_owner_serve_kind(root: text, daemon: text, kind: text, backend: BrokerBackendV1) -> (bool, BrokerBackendV1):
     broker_owner_serve_lane(root, daemon, kind, "file", backend)
 
 # `lane` = "socket" also serves the R27 named pipe / unix socket next to the file spool.
-# Returns (served, backend): mentioning B in the result keeps the erased generic ABI
-# that owner_serve_cycle/_sock/owner_drain_b thread (bug mir_generic_trait_bound_receiver_unresolved_2026-11-06).
-pub fn broker_owner_serve_lane<B: BrokerBackendV1>(root: text, daemon: text, kind: text, lane: text, backend: B) -> (bool, B):
+# Returns (served, backend). The backend is a BrokerBackendV1 trait object end to end:
+# a bounded generic `B` threaded through results erases to a word native MIR cannot
+# dispatch on (bug mir_generic_trait_bound_receiver_unresolved_2026-11-06).
+pub fn broker_owner_serve_lane(root: text, daemon: text, kind: text, lane: text, backend: BrokerBackendV1) -> (bool, BrokerBackendV1):
     val base = broker_config(root, daemon)
     val cfg = DaemonConfig(lock_path: base.lock_path, request_dir: base.request_dir, response_dir: base.response_dir,
         poll_interval_ms: 100, request_timeout_ms: base.request_timeout_ms, max_concurrent: base.max_concurrent)
