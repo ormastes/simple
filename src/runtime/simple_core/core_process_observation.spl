@@ -287,14 +287,20 @@ fn obs_push_word(array: i64, value: i64) -> bool:
     unsafe(capabilities: [ffi]): rt_array_push(array, boxed) == 1
 
 fn obs_words_valid(array: i64, expected: i64) -> bool:
-    array >= 4096 and unsafe(capabilities: [ffi]): rt_array_len(array) == expected
+    if array < 4096:
+        return false
+    val actual = unsafe(capabilities: [ffi]): rt_array_len(array)
+    actual == expected
 
 fn obs_empty_bytes() -> i64:
     unsafe(capabilities: [ffi]): rt_byte_array_new_len(0)
 
 fn obs_bytes(ptr: i64, length: i64) -> i64:
     val out = unsafe(capabilities: [ffi]): rt_byte_array_new_len(length)
-    if out < 4096 or unsafe(capabilities: [ffi]): rt_array_len(out) != length:
+    if out < 4096:
+        return 0
+    val actual = unsafe(capabilities: [ffi]): rt_array_len(out)
+    if actual != length:
         return 0
     if length > 0:
         val payload = unsafe(capabilities: [ffi, raw_ptr]): array_items(out)
@@ -604,6 +610,16 @@ fn obs_release_pin_slot(slot: i64):
     else:
         obs_store(slot, PIN_GENERATION, generation + 1)
 
+fn obs_finalize_snapshot(snapshot: i64) -> bool:
+    val mode_status = unsafe(capabilities: [ffi]): fchmod(snapshot, 448)
+    if mode_status != 0:
+        return false
+    val seal_status = unsafe(capabilities: [ffi]): fcntl(snapshot, 1033, 15)
+    if seal_status != 0:
+        return false
+    val position = unsafe(capabilities: [ffi]): lseek(snapshot, 0, 0)
+    position == 0
+
 fn obs_pin_path(path_ptr: i64, path_len: i64, absolute_deadline: i64) -> i64:
     val admission_now = obs_now_ms()
     if admission_now <= 0 or admission_now >= absolute_deadline or
@@ -628,8 +644,10 @@ fn obs_pin_path(path_ptr: i64, path_len: i64, absolute_deadline: i64) -> i64:
         return -1
     val metadata = obs_calloc(1, 144)
     val buffer = obs_malloc(65536)
-    if metadata < 1 or buffer < 1 or
-            unsafe(capabilities: [ffi, raw_ptr]): fstat(source, metadata) != 0:
+    var stat_status = -1
+    if metadata > 0 and buffer > 0:
+        stat_status = unsafe(capabilities: [ffi, raw_ptr]): fstat(source, metadata)
+    if stat_status != 0:
         if metadata > 0: obs_free(metadata)
         if buffer > 0: obs_free(buffer)
         obs_close(source)
@@ -683,10 +701,7 @@ fn obs_pin_path(path_ptr: i64, path_len: i64, absolute_deadline: i64) -> i64:
             copy_ok = false
     obs_free(buffer)
     obs_close(source)
-    if not copy_ok or total <= 0 or
-            unsafe(capabilities: [ffi]): fchmod(snapshot, 448) != 0 or
-            unsafe(capabilities: [ffi]): fcntl(snapshot, 1033, 15) != 0 or
-            unsafe(capabilities: [ffi]): lseek(snapshot, 0, 0) != 0:
+    if not copy_ok or total <= 0 or not obs_finalize_snapshot(snapshot):
         obs_close(snapshot)
         obs_free(metadata)
         obs_free(path)
@@ -765,7 +780,8 @@ fn obs_pipe_pair() -> i64:
     val pair = obs_calloc(1, 8)
     if pair < 1:
         return 0
-    if unsafe(capabilities: [ffi, raw_ptr]): pipe2(pair, 524288) != 0:
+    val status = unsafe(capabilities: [ffi, raw_ptr]): pipe2(pair, 524288)
+    if status != 0:
         obs_free(pair)
         return 0
     val raw_read = obs_pipe_read_fd(pair)
@@ -789,7 +805,10 @@ fn obs_pipe_write_fd(pair: i64) -> i64:
 
 fn obs_make_nonblocking(fd: i64) -> bool:
     val flags = unsafe(capabilities: [ffi]): fcntl(fd, 3, 0)
-    flags >= 0 and unsafe(capabilities: [ffi]): fcntl(fd, 4, flags | 2048) == 0
+    if flags < 0:
+        return false
+    val status = unsafe(capabilities: [ffi]): fcntl(fd, 4, flags | 2048)
+    status == 0
 
 fn obs_free_argv(argv: i64, argc: i64):
     if argv < 1:
