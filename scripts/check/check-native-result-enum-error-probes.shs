@@ -30,7 +30,8 @@ hash() { sha256sum < "$1" | cut -d ' ' -f 1; }
 verify_inputs() {
     [ "$(hash "$producer")" = "$producer_sha" ]
     [ "$(git -C "$src" rev-parse HEAD)" = "$expected_head" ]
-    [ -z "$(git -C "$src" status --porcelain --untracked-files=normal -- src scripts "$fixture_root")" ]
+    changes=$(git -C "$src" status --porcelain --untracked-files=normal -- src scripts "$fixture_root") || exit 2
+    [ -z "$changes" ]
 }
 verify_inputs
 
@@ -75,7 +76,16 @@ else
 fi
 cd "$src"
 printf 'producer_sha256=%s\nsource_head=%s\nlauncher_sha256=%s\nllc_sha256=%s\n' "$producer_sha" "$expected_head" "$(hash "$script")" "$(hash "$SIMPLE_LLVM_BIN/llc.exe")" >"$out/input-pins.env"
+# Cache files are diagnostic only. The baseline must fail before execution,
+# and the other two fixtures must actually run and emit their own markers.
+probe_inventory() {
+    find "$probe/cache" -type f \( -name '*.o' -o -name '*.obj' \) >"$probe/object-paths.tmp" ||
+        { echo "ERROR: nothing was checked reliably (object inventory failed)" >&2; exit 2; }
+    object_count=$(awk 'END {print NR+0}' "$probe/object-paths.tmp") || exit 2
+    mv "$probe/object-paths.tmp" "$probe/object-paths.txt" || exit 2
+}
 aggregate=0
+verified=0
 for name in baseline pattern_binding generic_error; do
     probe="$out/$name"
     entry="$fixture_root/$name.spl"
@@ -94,11 +104,11 @@ for name in baseline pattern_binding generic_error; do
     compile_rc=$?
     set -e
     verify_inputs
-    find "$probe/cache" -type f \( -name '*.o' -o -name '*.obj' \) >"$probe/object-paths.txt"
-    object_count=$(wc -l < "$probe/object-paths.txt" | tr -d ' ')
+    probe_inventory
     printf 'compile_exit=%s\nobject_files=%s\nrun_exit=UNRUN\n' "$compile_rc" "$object_count" >"$probe/result.env"
     if [ "$name" = baseline ]; then
         if [ "$compile_rc" -ne 0 ] && grep -Fq 'unsupported Result unwrap_err payload type' "$probe/compile.stderr.log"; then
+            verified=$((verified + 1))
             printf 'expected_failure_observed=1\n' >>"$probe/result.env"
         else
             printf 'expected_failure_observed=0\n' >>"$probe/result.env"
@@ -118,7 +128,13 @@ for name in baseline pattern_binding generic_error; do
     expected=result-enum-error-pass
     if [ "$name" = generic_error ]; then expected=generic-result-error-pass; fi
     tr -d '\r' <"$probe/run.stdout.log" >"$probe/run.normalized.txt"
-    if [ "$run_rc" -ne 0 ] || ! grep -Fxq "$expected" "$probe/run.normalized.txt"; then aggregate=1; fi
+    if [ "$run_rc" -ne 0 ] || ! grep -Fxq "$expected" "$probe/run.normalized.txt"; then
+        aggregate=1
+    else
+        verified=$((verified + 1))
+    fi
 done
+[ "$verified" -eq 3 ] || aggregate=1
 printf 'aggregate_exit=%s\nproduction_owner_probes=UNRUN\n' "$aggregate" >"$out/result.env"
+if [ "$aggregate" -eq 0 ]; then echo "PASS — $verified result-enum probes checked"; fi
 exit "$aggregate"

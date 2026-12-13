@@ -83,17 +83,31 @@ cp -p "$ir_source" "$ir" || fail "could not retain generated LLVM IR"
 grep -Fq 'declare i8 @rt_struct_receiver_valid(i64, i64, i64)' "$ir" || fail "LLVM IR does not import rt_struct_receiver_valid"
 grep -Eq 'call i8 @rt_struct_receiver_valid\(i64 ' "$ir" || fail "LLVM IR does not call rt_struct_receiver_valid"
 
-object_source=$(find "$cache" -type f -name '*.o' -print | while IFS= read -r candidate; do
-    if nm -u "$candidate" 2>/dev/null | grep -Eq '[[:space:]]rt_struct_receiver_valid$'; then
-        printf '%s\n' "$candidate"
-        break
-    fi
-done)
-[ -n "$object_source" ] && [ -s "$object_source" ] || fail "no emitted object imports rt_struct_receiver_valid"
+receiver_objects() {
+    find "$cache" -type f -name '*.o' -print >"$evidence/object-paths" ||
+        { echo "ERROR: nothing was checked reliably (object discovery failed)" >&2; exit 2; }
+    object_count=0
+    object_source=
+    while IFS= read -r candidate; do
+        [ -s "$candidate" ] && [ ! -L "$candidate" ] || fail "invalid object: $candidate"
+        nm -u "$candidate" >"$evidence/candidate.nm" || fail "cannot inspect $candidate"
+        object_count=$((object_count + 1))
+        if grep -E '[[:space:]]rt_struct_receiver_valid$' "$evidence/candidate.nm" >/dev/null; then
+            if [ -z "$object_source" ]; then object_source=$candidate; fi
+        else
+            [ "$?" -eq 1 ] || fail "cannot read candidate symbols"
+        fi
+    done <"$evidence/object-paths"
+    [ "$object_count" -gt 0 ] || { echo "ERROR: nothing was checked (empty object cache)" >&2; exit 2; }
+    [ -n "$object_source" ] || fail "no emitted object imports rt_struct_receiver_valid"
+}
+receiver_objects
 object="$evidence/receiver.o"
 cp -p "$object_source" "$object" || fail "could not retain emitted receiver object"
-nm -u "$object" 2>/dev/null | grep -Eq '[[:space:]]rt_struct_receiver_valid$' || fail "retained object lost receiver import"
-nm -g --defined-only "$probe_bin" 2>/dev/null | grep -Eq '[[:space:]]rt_struct_receiver_valid$' || fail "linked executable lacks receiver provider"
+nm -u "$object" >"$evidence/receiver.nm" || fail "cannot inspect retained object"
+grep -Eq '[[:space:]]rt_struct_receiver_valid$' "$evidence/receiver.nm" || fail "retained object lost receiver import"
+nm -g --defined-only "$probe_bin" >"$evidence/provider.nm" || fail "cannot inspect linked executable"
+grep -Eq '[[:space:]]rt_struct_receiver_valid$' "$evidence/provider.nm" || fail "linked executable lacks receiver provider"
 if command -v timeout >/dev/null 2>&1; then
     timeout 30 "$probe_bin" >"$stdout"
 else
@@ -135,4 +149,5 @@ umask 077
     echo "stdout_sha256=$stdout_sha"
     echo "executable_run=pass"
 } >"$receipt"
+echo "PASS — $object_count LLVM objects checked" >&2
 echo "bootstrap_stage2_llvm_struct_receiver=PASS"

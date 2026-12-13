@@ -1,0 +1,67 @@
+#!/bin/sh
+# Exercise the inventory functions without running a compiler or Windows job.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+extract() {
+    sed -n "/^$1() {$/,/^}$/p" "$root/scripts/check/check-$2.shs" >"$work/$1"
+    [ -s "$work/$1" ]
+    . "$work/$1"
+}
+extract receiver_objects bootstrap-stage2-llvm-struct-receiver
+extract probe_inventory native-result-enum-error-probes
+extract check_policy_files self-review-policy
+extract resolve_kernel32 windows-coff-compat-alias-gc
+fail() { echo "$*" >&2; exit 1; }
+cases=0
+expect_status() {
+    want=$1
+    shift
+    rc=0
+    ( "$@" ) >log 2>&1 || rc=$?
+    if [ "$rc" -ne "$want" ]; then cat log >&2; fail "$*: expected $want got $rc"; fi
+    cases=$((cases + 1))
+}
+evidence=$work
+cache=$work/cache
+probe=$work
+mkdir cache .spipe
+expect_status 2 receiver_objects
+printf 'extern int rt_struct_receiver_valid(void); int test(void){return rt_struct_receiver_valid();}\n' >input.c
+"${CC:-cc}" -c input.c -o 'cache/a file.o'
+receiver_objects
+[ "$object_count" -eq 1 ] && [ "$object_source" = "$cache/a file.o" ] || fail 'wrong receiver'
+cases=$((cases + 1))
+printf 'not an object\n' >cache/b.o
+expect_status 1 receiver_objects
+rm cache/b.o
+cp 'cache/a file.o' cache/second.obj
+probe_inventory
+[ "$object_count" -eq 2 ] || fail 'incomplete probe inventory'
+cases=$((cases + 1))
+rm object-paths.txt
+expect_status 2 check_policy_files
+touch .spipe/self-review-policy.sdn
+expect_status 0 check_policy_files
+touch '.spipe/old self-review data.jsonl'
+expect_status 1 check_policy_files
+rm '.spipe/old self-review data.jsonl'
+find() { command find "$@"; return 9; }
+expect_status 2 receiver_objects
+expect_status 2 probe_inventory
+[ ! -e object-paths.txt ] || fail 'published incomplete list'
+expect_status 2 check_policy_files
+kernel32=
+mkdir -p 'sdk root/10/um/x86' 'sdk root/11/um/x64'
+touch 'sdk root/10/um/x86/kernel32.lib'
+resolve_kernel32 'sdk root'
+[ -z "$kernel32" ]
+touch 'sdk root/11/um/x64/Kernel32.Lib'
+resolve_kernel32 'sdk root'
+[ "$kernel32" = 'sdk root/11/um/x64/Kernel32.Lib' ]
+kernel32=explicit
+resolve_kernel32 'sdk root'
+[ "$kernel32" = explicit ]
+echo "PASS — $cases inventory checks and three SDK lookup cases"
