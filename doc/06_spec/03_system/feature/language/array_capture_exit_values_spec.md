@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 6 | 6 | 0 | 0 |
+| 7 | 7 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -127,6 +127,25 @@ expect(items.len()).to_equal(4)
 
 </details>
 
+#### keeps a returned reader callable through a second closure
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 6 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+val items = [7, 11]
+val read = save_length(items)
+val alias = read
+val indirect = \: alias()
+expect(read()).to_equal(2)
+expect(indirect()).to_equal(2)
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -146,8 +165,8 @@ Tests covering array capture by value (todo 1139).
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 6 |
-| Active scenarios | 6 |
+| Total scenarios | 7 |
+| Active scenarios | 7 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

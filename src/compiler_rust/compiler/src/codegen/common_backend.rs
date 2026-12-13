@@ -1065,6 +1065,7 @@ pub struct CodegenBackend<M: Module> {
     /// into every `InstrContext`, on the calling thread and on translation
     /// workers, as the lane marker for the JIT's runtime error reports.
     pub jit_runtime_errors: bool,
+    pub(super) trusted_closure_runtime: bool,
     /// The module's ISA, for codegen workers (`module.isa()` borrows the module).
     pub codegen_isa: Option<OwnedTargetIsa>,
     /// Counters for the most recent `compile_all_functions` body loop.
@@ -1963,6 +1964,7 @@ impl<M: Module> CodegenBackend<M> {
             global_vtable_trait_redirects: std::sync::Arc::new(BTreeMap::new()),
             codegen_workers: 0,
             jit_runtime_errors: false,
+            trusted_closure_runtime: false,
             codegen_isa: None,
             body_loop_stats: BodyLoopStats::default(),
             capture_code: None,
@@ -3340,8 +3342,20 @@ impl<M: Module> CodegenBackend<M> {
         // run after `declare_functions` (every outlined lambda must already be
         // in `func_ids`) and before any body that references one.
         // See codegen/closure_boxed_entry.rs.
+        let factories = if self.trusted_closure_runtime && !crate::runtime_profile::is_profiling_active()
+            && std::env::var_os("SIMPLE_ALLOW_STUB_FALLBACK").is_none()
+        {
+            super::fresh_closure_factory::candidates(&functions, &self.func_ids, mir)
+        } else {
+            Vec::new()
+        };
         self.emit_boxed_closure_entries(&functions)?;
         self.emit_boxed_fn_value_entries(mir, &functions)?;
+        if !factories.is_empty()
+            && super::fresh_closure_factory::imports_are_canonical(&self.module, &self.func_ids, &self.runtime_funcs)
+        {
+            super::fresh_closure_factory::record_calls(&mut functions, &self.func_ids, factories);
+        }
         if native_trace {
             eprintln!("[rust-jit] compile_all function bodies start");
         }

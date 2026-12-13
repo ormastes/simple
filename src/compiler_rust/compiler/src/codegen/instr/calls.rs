@@ -82,6 +82,15 @@ fn compile_user_function_call<M: Module>(
     let arg_signed: Vec<Option<bool>> = args.iter().map(|arg| super::core::vreg_is_signed(ctx, *arg)).collect();
     let arg_vals = adapt_args_to_signature_with_signedness(builder, callee_ref, arg_vals, Some(&arg_signed));
     let call = adapted_call(builder, callee_ref, &arg_vals);
+    if let Some(d) = dest {
+        if ctx.closure_release_plan.dead_closures.contains(d)
+            && ctx.func.fresh_closure_call_ids.as_ref().and_then(|ids| ids.get(d)) == Some(&callee_id.as_u32())
+        {
+            let handle = builder.inst_results(call)[0];
+            let unscoped = call_runtime_1(ctx, builder, "rt_closure_unscoped", handle);
+            ctx.closure_create_unscoped.insert(*d, unscoped);
+        }
+    }
     if !is_profiler_function(func_name) {
         emit_profiler_return(ctx, builder)?;
     }
