@@ -27,31 +27,46 @@ describe "SymbolTable Dict lookup source":
         expect(lookup_body.contains("scope.symbols.get(name)")).to_equal(false)
         expect(lookup_body.contains("rt_dict_get(scope.symbols, name)")).to_equal(false)
 
-    it "reads symbol display names directly by scalar id":
+    it "reads a stored symbol name by scalar id and falls back on a missing entry":
         # @req REQ-SSPEC-COMPILER
-        step("reads symbol display names directly by scalar id")
+        step("reads a stored symbol name by scalar id and falls back on a missing entry")
         val source = rt_file_read_text("src/compiler/20.hir/hir_symbol_table_methods.spl") ?? ""
 
         expect(source).to_contain("fn symbol_name_scalar_raw(raw: i64) -> text:")
         expect(source).to_contain("if self.symbols.has(raw):")
         expect(source).to_contain("return self.symbols[raw].name")
-        expect(source).to_contain("val display_name: text = self.symbol_name_scalar_raw(id.id)")
+        val start = source.index_of("me symbol_display_name(id: SymbolId, fallback: text) -> text:")
+        val finish = source.index_of("me mark_generic_callable(", start)
+        expect(start >= 0).to_equal(true)
+        expect(finish > start).to_equal(true)
+        val display = source.substring(start, finish).replace("\r\n", "\n")
+        expect(display).to_contain("val raw: i64 = id.id\n            val found: HirSymbol? = self.symbols[raw]")
+        expect(display).to_contain("if val sym = found:\n                return sym.name\n        fallback")
 
-    it "lowers identifiers through a validated nonoptional symbol id":
+    it "validates the optional lookup before constructing a named variable":
         # @req REQ-SSPEC-COMPILER
-        step("lowers identifiers through a validated nonoptional symbol id")
+        step("validates the optional lookup before constructing a named variable")
         val source = rt_file_read_text("src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl") ?? ""
 
-        expect(source).to_contain("val symbol_raw: i64 = self.symbols.lookup_or_invalid(ident_name_t).id")
-        expect(source).to_contain("val found_symbol: SymbolId = SymbolId(id: symbol_raw)")
+        val body = source.replace("\r\n", "\n")
+        expect(body).to_contain("var resolved_ident_symbol: SymbolId? = None\n                if val candidate_symbol = self.symbols.lookup(ident_name_t):")
+        expect(body).to_contain("if candidate_symbol.is_valid() and candidate_symbol.id < self.symbols.next_symbol_id:\n                        resolved_ident_symbol = Some(candidate_symbol)")
+        expect(body).to_contain("if val found_symbol = resolved_ident_symbol:")
+        expect(body).to_contain("val display_name = self.symbols.symbol_display_name(found_symbol, ident_name_t)")
+        expect(body).to_contain("HirExprKind.NamedVar(found_symbol, display_name)")
         expect(source.contains("if val found_symbol = symbol:")).to_equal(false)
 
-    it "guards missing identifier lookup by scalar id":
+    it "lowers a missing or invalid identifier through the unresolved branch":
+        # @req REQ-SSPEC-COMPILER
+        step("Check the fallback paired with the validated identifier lookup")
         val source = rt_file_read_text("src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl") ?? ""
 
-        expect(source).to_contain("lookup_or_invalid(ident_name_t)")
-        expect(source).to_contain("if symbol_raw < 0:")
-        expect(source).to_contain("self.lower_unresolved_ident(ident_name_t, e.span)")
+        val start = source.index_of("if val found_symbol = resolved_ident_symbol:")
+        val finish = source.index_of("case ExprKind.Index(base, index):", start)
+        expect(start >= 0).to_equal(true)
+        expect(finish > start).to_equal(true)
+        val branch = source.substring(start, finish).replace("\r\n", "\n")
+        expect(branch).to_contain("named_var_kind\n                else:\n                    self.lower_unresolved_ident(ident_name_t, e.span)")
 
     it "keeps display names on the stored symbol with in-place rename":
         val source = rt_file_read_text("src/compiler/20.hir/hir_symbol_table_methods.spl") ?? ""
