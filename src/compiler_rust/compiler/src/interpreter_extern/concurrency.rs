@@ -1112,14 +1112,14 @@ pub fn rt_get_concurrent_backend(_args: &[Value]) -> Result<Value, CompileError>
 }
 
 #[cfg(test)]
+fn lock_test_registry() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_REGISTRY_LOCK: Mutex<()> = Mutex::new(());
+    TEST_REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    static TEST_REGISTRY_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock_test_registry() -> std::sync::MutexGuard<'static, ()> {
-        TEST_REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
 
     #[test]
     fn scalar_tls_is_raw_zero_while_generic_tls_is_nil() {
@@ -1477,6 +1477,7 @@ mod backend_aware_spawn_tests {
 
     #[test]
     fn sffi_mutex_handles_are_checked_and_stateful() {
+        let _guard = lock_test_registry();
         clear_concurrency_registries();
         let handle = match spl_mutex_create(&[]).expect("mutex create must succeed") {
             Value::Int(handle) if handle > 0 => handle,
@@ -1732,6 +1733,7 @@ mod condvar_tests {
 
     #[test]
     fn signal_wakes_a_waiter_and_timeout_reports_false() {
+        let _guard = lock_test_registry();
         let m = int(&spl_mutex_create(&[]).unwrap());
         let cv = int(&spl_condvar_create(&[]).unwrap());
         // Nobody signals: a short wait times out and still returns holding the mutex.
@@ -1740,19 +1742,21 @@ mod condvar_tests {
         assert!(matches!(r, Value::Bool(false)));
         spl_mutex_unlock(&[Value::Int(m)]).unwrap();
         // A signal from another thread wakes an untimed waiter.
+        let (ready, locked) = sync_channel(0);
         let waiter = std::thread::spawn(move || {
             spl_mutex_lock(&[Value::Int(m)]).unwrap();
+            ready.send(()).unwrap();
             let r = spl_condvar_wait(&[Value::Int(cv), Value::Int(m)]).unwrap();
             spl_mutex_unlock(&[Value::Int(m)]).unwrap();
             matches!(r, Value::Bool(true))
         });
-        loop {
-            std::thread::sleep(Duration::from_millis(10));
-            spl_condvar_signal(&[Value::Int(cv)]).unwrap();
-            if waiter.is_finished() {
-                break;
-            }
-        }
+        // Reacquisition proves the waiter has entered the atomic unlock/wait.
+        locked.recv_timeout(Duration::from_secs(5)).unwrap();
+        spl_mutex_lock(&[Value::Int(m)]).unwrap();
+        spl_condvar_signal(&[Value::Int(cv)]).unwrap();
+        spl_mutex_unlock(&[Value::Int(m)]).unwrap();
         assert!(waiter.join().unwrap());
+        spl_condvar_destroy(&[Value::Int(cv)]).unwrap();
+        spl_mutex_destroy(&[Value::Int(m)]).unwrap();
     }
 }

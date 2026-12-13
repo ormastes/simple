@@ -977,20 +977,31 @@ mod tests {
 
     #[test]
     fn test_definition_snapshot_seeds_worker_thread() {
+        // Other compiler tests publish or clear the process-wide snapshot.
+        // Keep the worker and publisher together in an isolated test process.
+        const CHILD: &str = "SIMPLE_TEST_DEFINITION_SNAPSHOT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "interpreter_sffi::tests::test_definition_snapshot_seeds_worker_thread", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run snapshot child");
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("snapshot worker returned 7"), "{output:?}");
+            return;
+        }
         clear_interpreter_state();
 
         let mut parser = simple_parser::Parser::new("fn spawn_worker() -> i64: 7");
         let ast = parser.parse().expect("parse test function");
         init_interpreter_state(&ast.items);
 
-        let found = std::thread::spawn(|| {
-            seed_interp_definitions_for_current_thread();
-            INTERP_FUNCTIONS.with(|funcs| funcs.borrow().contains_key("spawn_worker"))
-        })
-        .join()
-        .expect("worker thread completes");
-
-        assert!(found);
+        let result = std::thread::spawn(|| call_interp_function("spawn_worker", vec![]))
+            .join()
+            .expect("worker thread completes")
+            .expect("worker can call the published definition");
+        assert_eq!(result, Value::Int(7));
         clear_interpreter_state();
+        println!("snapshot worker returned 7");
     }
 }
