@@ -1,0 +1,78 @@
+# @req REQ-SSPEC-COMPILER
+# @req stage3_hir_cache_reencode_selfcheck_and_low_store_rate_2026_10_19
+# @cover src/compiler/20.hir/hir_codec.spl
+# @cover src/compiler/20.hir/generated/hir_codec.spl
+# @cover src/compiler/20.hir/hir_codec_key_order.spl
+"""
+Purpose: the HIR cache store gate (driver selfcheck + stable decode) must
+accept REAL repository modules, not only synthetic snippets.
+
+Bug: doc/08_tracking/bug/stage3_hir_cache_reencode_selfcheck_and_low_store_rate_2026_10_19.md
+Stage 3 logged `SELFCHECK FAILED ... reason=reencode field=1 expected=10
+got=0` and stored 25 of 771 modules; an RC68 Windows build refused
+`src/lib/common/traceability/schema.spl` with `reader ... truncated`.
+For each representative module this spec runs the exact store-side
+checks: encode -> decode -> re-encode byte equality
+(`hir_codec_roundtrip_selfcheck`), the cache-admission decoder
+(`hir_module_decode_stable`) and the decode-reason diagnostic
+(`hir_module_decode_reason`), and checks the decoded declaration counts.
+"""
+
+use std.spec.*
+use std.spec.step
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.statements.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_codec.{hir_module_encode, hir_module_decode_stable,
+    hir_module_decode_reason, hir_codec_roundtrip_selfcheck}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn lower_file(path: text) -> HirModule:
+    val src = rt_file_read_text(path) ?? ""
+    expect(src.len()).to_be_greater_than(0)
+    val parsed = parse_full_frontend(src, path, "probe", Logger(level: 0))
+    var hl = HirLowering.with_filename(path)
+    hl.lower_module(parsed)
+
+fn expect_store_gate_accepts(path: text) -> HirModule:
+    val hm = lower_file(path)
+    val rt = hir_codec_roundtrip_selfcheck(hm)
+    expect(rt.reason).to_equal("")
+    expect(rt.ok).to_equal(true)
+    expect(rt.stable).to_equal(true)
+    val blob = hir_module_encode(hm)
+    expect(blob.len()).to_equal(rt.bytes)
+    expect(hir_module_decode_reason(blob)).to_equal("")
+    val stable = hir_module_decode_stable(blob)
+    expect(stable.is_some()).to_equal(true)
+    val back = stable.unwrap()
+    expect(back.structs.len()).to_equal(hm.structs.len())
+    expect(back.enums.len()).to_equal(hm.enums.len())
+    expect(back.functions.len()).to_equal(hm.functions.len())
+    expect(back.classes.len()).to_equal(hm.classes.len())
+    expect(hir_module_encode(back)).to_equal(blob)
+    hm
+
+describe "HIR codec re-encode on real repository modules":
+    it "admits traceability/schema.spl (RC68 decode refusal module)":
+        step("Lower the real schema module and run the cache store gate")
+        val hm = expect_store_gate_accepts("src/lib/common/traceability/schema.spl")
+        expect(hm.functions.len() + hm.structs.len() + hm.enums.len()).to_be_greater_than(0)
+
+    it "admits driver_core_modes.spl (former driver_core_types enums)":
+        step("Enum-bearing driver module that previously re-encoded got=0")
+        val hm = expect_store_gate_accepts("src/compiler/00.common/driver_core_modes.spl")
+        expect(hm.enums.len()).to_be_greater_than(0)
+
+    it "admits plugin/iface_id.spl (structs-only module)":
+        step("Structs-only module: every struct value must be written")
+        val hm = expect_store_gate_accepts("src/lib/common/plugin/iface_id.spl")
+        expect(hm.structs.len()).to_be_greater_than(0)
+
+    it "admits the driver_core_types re-export facade":
+        step("Facade with no declarations still round-trips")
+        expect_store_gate_accepts("src/compiler/00.common/driver_core_types.spl")
