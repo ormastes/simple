@@ -397,7 +397,9 @@ impl InterpreterBackendImpl:
 
     fn call_trait_method(receiver: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Dispatch `recv.m()` to the impl for the receiver's runtime type."""
-        val recv = self.eval_expr(receiver, ctx)?
+        val tm_recv = self.copyout_prepin_expr(receiver, ctx)?
+        val recv = self.eval_expr(tm_recv, ctx)?
+        val tm_precv = self.copyout_pin_place(tm_recv, ctx) ?? tm_recv
         val type_name = match recv:
             case Value.Enum(t, _, _): t
             case Value.Object(ov): ctx.env.store.class_name_of(ov.handle)
@@ -407,7 +409,9 @@ impl InterpreterBackendImpl:
         var tm_i = 0
         for arg in args:
             val arg_t: HirCallArg = arg
-            arg_values.push(self.eval_expr(arg_t.value, ctx)?)
+            tm_pargs = self.copyout_prepin_arg_at(tm_pargs, args, tm_i, ctx)?
+            val tm_arg: HirCallArg = if tm_pargs.len() > 0: tm_pargs[tm_i] else: arg_t
+            arg_values.push(self.eval_expr(tm_arg.value, ctx)?)
             if interp_copyout_pin_candidate(arg_t.value):
                 tm_pargs = self.copyout_pin_arg_at(tm_pargs, args, tm_i, ctx)
             tm_i = tm_i + 1
@@ -419,5 +423,5 @@ impl InterpreterBackendImpl:
                 if mid_opt.is_some():
                     val tm_depth = self.copyout_begin(ctx)
                     val tm_res = self.call_function_by_id(mid_opt.unwrap(), arg_values, ctx, span)
-                    return self.copyout_finish(tm_res, true, receiver, tm_args, tm_depth, ctx, span)
+                    return self.copyout_finish(tm_res, true, tm_precv, tm_args, tm_depth, ctx, span)
         Err(BackendError.runtime_error("no impl of {method_name} for {type_name}", Some(span)))

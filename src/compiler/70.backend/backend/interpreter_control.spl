@@ -18,7 +18,7 @@ use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_unsigned, interp_trace_enabled, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
 use compiler.backend.interpreter_places.{interp_string_segments}
-use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pure_arg}
+use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pure_arg, interp_copyout_prepin_needed, interp_copyout_index_is_plain}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -1113,8 +1113,10 @@ impl InterpreterBackendImpl:
                 ctx.env.pop_scope()
         Err(BackendError.runtime_error("no match arm matched", Some(span)))
 
-    fn eval_builtin_method(receiver: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn eval_builtin_method(receiver_in: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Receiver methods the frontend leaves Unresolved: dispatch on the runtime value kind."""
+        # A call-computed receiver index runs once; write-backs reuse its value.
+        val receiver = self.copyout_prepin_expr(receiver_in, ctx)?
         val raw_recv = self.eval_expr(receiver, ctx)?
         val recv = match raw_recv:
             case Value.Ref(_, _): self.deref_value(raw_recv, ctx)
@@ -1146,9 +1148,15 @@ impl InterpreterBackendImpl:
                         return self.eval_desugared_plus_merge(receiver, recv, args[0].value, ctx, span)
                     case _: ()
         var a: [Value] = []
+        # Call-computed argument indices run once (copy-out place, below).
+        var bm_pargs: [HirCallArg] = []
+        var bm_i = 0
         for arg in args:
-            val arg_t: HirCallArg = arg
+            bm_pargs = self.copyout_prepin_arg_at(bm_pargs, args, bm_i, ctx)?
+            val arg_t: HirCallArg = if bm_pargs.len() > 0: bm_pargs[bm_i] else: arg
             a.push(self.eval_expr(arg_t.value, ctx)?)
+            bm_i = bm_i + 1
+        val bm_args: [HirCallArg] = if bm_pargs.len() > 0: bm_pargs else: args
         match recv:
             case Value.String(s):
                 match method_name:
@@ -1813,7 +1821,7 @@ impl InterpreterBackendImpl:
             case _: recv.type_name()
         # Args were evaluated before this point (not per-argument), so pin only
         # when no argument can have changed a module index (fail closed).
-        val um_pargs = self.copyout_pin_args_if_pure(args, ctx)
+        val um_pargs = self.copyout_pin_args_if_pure(bm_args, ctx)
         val um_depth = self.copyout_begin(ctx)
         if val found = self.call_method_by_key("{owner_type}::{method_name}", with_self, ctx):
             return self.copyout_finish(found, true, receiver, um_pargs, um_depth, ctx, span)
@@ -1894,8 +1902,8 @@ impl InterpreterBackendImpl:
         """A module-level index variable read NOW (before dispatch) as a
         literal, so copy-out stores at the place the argument named, not where
         the index points after the callee changed it (the seed captures the
-        place at argument evaluation). Caller locals need no pin; any other
-        index shape stays unpinned and the place is skipped as before."""
+        place at argument evaluation). Caller locals need no pin; a call-computed
+        index was already pinned before the read (copyout_prepin_place)."""
         val n = match ix.kind:
             case HirExprKind.NamedVar(_, vn): vn
             case HirExprKind.Var(s): resolve_sym_name(s, ctx)
@@ -1937,6 +1945,65 @@ impl InterpreterBackendImpl:
                 None
             case _: None
 
+    fn copyout_prepin_place(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
+        """`e` with each call-computed index on its Field/Index chain (not a
+        literal, a variable or a range) evaluated ONCE and replaced by its
+        literal value. Only called when interp_copyout_prepin_needed(e) holds:
+        the chain is rooted at a variable, so the base reads it reorders run
+        no user code."""
+        match e.kind:
+            case HirExprKind.Index(ib, ix):
+                val pp_base: HirExpr = ib
+                val pp_ix: HirExpr = ix
+                val nb: HirExpr = self.copyout_prepin_place(pp_base, ctx)?
+                var nix: HirExpr = pp_ix
+                if not interp_copyout_index_is_plain(pp_ix):
+                    val raw_key: Value = self.eval_expr(pp_ix, ctx)?
+                    val key: Value = match raw_key:
+                        case Value.Ref(_, _): self.deref_value(raw_key, ctx)
+                        case _: raw_key
+                    match key:
+                        case Value.Int(iv): nix.kind = HirExprKind.IntLit(iv, None)
+                        case Value.String(sv): nix.kind = HirExprKind.StringLit(sv, None)
+                        # Never a valid array/dict key (eval_index_expr rejects it too).
+                        case _: return Err(BackendError.type_error("index must be an integer or text", Some(pp_ix.span)))
+                var out: HirExpr = e
+                out.kind = HirExprKind.Index(nb, nix)
+                Ok(out)
+            case HirExprKind.Field(fb, fname, fres):
+                val pf_base: HirExpr = fb
+                val nfb: HirExpr = self.copyout_prepin_place(pf_base, ctx)?
+                var fout: HirExpr = e
+                fout.kind = HirExprKind.Field(nfb, fname, fres)
+                Ok(fout)
+            case _: Ok(e)
+
+    fn copyout_prepin_expr(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
+        """A receiver/argument place to evaluate in place of `e`: its
+        call-computed indices evaluated once and pinned, so copy-out writes
+        back to the element the call selected without re-running it."""
+        if not interp_copyout_prepin_needed(e):
+            return Ok(e)
+        self.copyout_prepin_place(e, ctx)
+
+    fn copyout_prepin_arg_at(pargs: [HirCallArg], call_args: [HirCallArg], i: i64, ctx: EvalContext) -> Result<[HirCallArg], BackendError>:
+        """Arg-eval loop, BEFORE `call_args[i]` is evaluated: pin its
+        call-computed indices (copyout_prepin_expr). Same `pargs` contract as
+        copyout_pin_arg_at; the caller evaluates the returned list's arg i."""
+        val ca: HirCallArg = call_args[i]
+        if not interp_copyout_prepin_needed(ca.value):
+            return Ok(pargs)
+        val p: HirExpr = self.copyout_prepin_place(ca.value, ctx)?
+        var out: [HirCallArg] = pargs
+        if out.len() == 0:
+            out = []
+            for c in call_args:
+                out.push(c)
+        var c2: HirCallArg = ca
+        c2.value = p
+        out[i] = c2
+        Ok(out)
+
     fn copyout_pin_arg_at(pargs: [HirCallArg], call_args: [HirCallArg], i: i64, ctx: EvalContext) -> [HirCallArg]:
         """Arg-eval loop, right after `call_args[i]` was evaluated: pin the
         module-level indices on its place (copyout_pin_index), so a LATER
@@ -1944,7 +2011,7 @@ impl InterpreterBackendImpl:
         the place is captured at that argument's own evaluation). `pargs` is
         the pinned list so far, empty until the first pin (no allocation on
         the common path); callers use `call_args` while it stays empty."""
-        val ca: HirCallArg = call_args[i]
+        val ca: HirCallArg = if pargs.len() > 0: pargs[i] else: call_args[i]
         if val p = self.copyout_pin_place(ca.value, ctx):
             var out: [HirCallArg] = pargs
             if out.len() == 0:
@@ -1990,8 +2057,8 @@ impl InterpreterBackendImpl:
         """0: not a place copy-out may store into (rooted at a call result, or
         an index `write_back` cannot safely re-evaluate: side effects, or a
         module-level variable the callee may have changed). 1: a variable, or a Field/Index chain rooted at one.
-        2: a chain rooted at `self`/`me`, stored best-effort (a value-struct
-        receiver cannot take the store; that must not fail the call)."""
+        2: a chain rooted at `self`/`me` (a `me` method's receiver), stored
+        best-effort: a store that fails must not fail the call."""
         var cur = target
         var steps = 0
         while steps < 64:

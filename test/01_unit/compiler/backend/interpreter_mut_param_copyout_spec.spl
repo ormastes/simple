@@ -96,8 +96,14 @@ describe "HIR interpreter: mut container parameter copy-out":
     it "skips a place rooted at a call result without failing the call":
         expect(mco_run("struct H:\n    data: [i64]\n\nfn mk() -> H:\n    H(data: [1, 2])\n\nfn set0(mut xs: [i64]) -> i64:\n    xs[0] = 9\n    xs[0]\n\nfn main() -> i64:\n    set0(mk().data)\n")).to_equal("int:9")
 
-    it "evaluates a side-effecting index argument once":
-        expect(mco_run("var hits: i64 = 0\n\nfn pick() -> i64:\n    hits = hits + 1\n    0\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var rows = [[1, 2], [3, 4]]\n    set0(rows[pick()])\n    hits\n")).to_equal("int:1")
+    it "evaluates a side-effecting index argument once and writes back to that element":
+        expect(mco_run("var hits: i64 = 0\n\nfn pick() -> i64:\n    hits = hits + 1\n    0\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var rows = [[1, 2], [3, 4]]\n    set0(rows[pick()])\n    hits * 100 + rows[0][0] * 10 + rows[1][0]\n")).to_equal("int:193")
+
+    it "writes a me method struct receiver back to local, field, index and global places":
+        expect(mco_run("struct P:\n    x: i64\n\nimpl P:\n    me set(v: i64):\n        self.x = v\n\n    me bump():\n        self.set(self.x + 1)\n\nstruct H:\n    p: P\n\nvar gp = P(x: 0)\n\nfn main() -> i64:\n    var p = P(x: 0)\n    p.set(1)\n    var h = H(p: P(x: 0))\n    h.p.set(2)\n    var ps = [P(x: 0), P(x: 0)]\n    ps[1].set(3)\n    gp.set(4)\n    var q = P(x: 4)\n    q.bump()\n    p.x * 10000 + h.p.x * 1000 + ps[1].x * 100 + gp.x * 10 + q.x\n")).to_equal("int:12345")
+
+    it "writes a me method receiver back through a call-computed index evaluated once":
+        expect(mco_run("var hits: i64 = 0\n\nfn pick() -> i64:\n    hits = hits + 1\n    1\n\nstruct P:\n    x: i64\n\nimpl P:\n    me set(v: i64):\n        self.x = v\n\nfn main() -> i64:\n    var ps = [P(x: 0), P(x: 0)]\n    ps[pick()].set(7)\n    hits * 100 + ps[0].x * 10 + ps[1].x\n")).to_equal("int:107")
 
     it "writes back a mut array param of a class instance method":
         expect(mco_run("class K:\n    n: i64\n\n    fn put(mut xs: [i64]):\n        xs[0] = self.n\n\nfn main() -> i64:\n    val k = K(n: 6)\n    var a = [1, 2]\n    k.put(a)\n    a[0]\n")).to_equal("int:6")

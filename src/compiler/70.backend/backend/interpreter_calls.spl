@@ -163,6 +163,40 @@ fn interp_copyout_pure_arg(e: HirExpr) -> bool:
             case _: return false
     false
 
+fn interp_copyout_index_is_plain(ix: HirExpr) -> bool:
+    """An index copy-out never pins: a literal or a variable (re-read or
+    pinned by copyout_pin_index), or a range (a slice is a copy, never a
+    copy-out place, so its bounds keep their own evaluation)."""
+    match ix.kind:
+        case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) |
+                HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None) |
+                HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) |
+                HirExprKind.Range(_, _, _, _): true
+        case _: false
+
+fn interp_copyout_prepin_needed(e: HirExpr) -> bool:
+    """A Field/Index chain rooted at a variable with an index that is neither
+    a literal nor a variable (e.g. `rows[pick()]`): copy-out cannot
+    re-evaluate that index, so it must be evaluated once and pinned before the
+    place is read (copyout_prepin_place). A chain rooted elsewhere is never a
+    copy-out place, so its evaluation order is left alone."""
+    var cur = e
+    var impure = false
+    var steps = 0
+    while steps < 64:
+        steps = steps + 1
+        match cur.kind:
+            case HirExprKind.NamedVar(_, _): return impure
+            case HirExprKind.Var(_): return impure
+            case HirExprKind.Field(fb, _, _):
+                cur = fb
+            case HirExprKind.Index(ib, ix):
+                if not interp_copyout_index_is_plain(ix):
+                    impure = true
+                cur = ib
+            case _: return false
+    false
+
 fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
     for p in fn_.params:
         if p.is_mutable and interp_copyout_param_eligible(p):
@@ -171,10 +205,21 @@ fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
 
 fn interp_copyout_param_eligible(param: HirParam) -> bool:
     """`mut name: T` only. `x: mut T` lowers to Ref(T, true) and keeps its own
-    by-reference semantics; an explicit receiver is never copied out."""
+    by-reference semantics. A `me` receiver is copied out separately
+    (interp_copyout_receiver_param)."""
     if not param.is_mutable:
         return false
     if param.name == "self" or param.name == "me":
+        return false
+    match param.type_.kind:
+        case HirTypeKind.Ref(_, _): false
+        case _: true
+
+fn interp_copyout_receiver_param(param: HirParam) -> bool:
+    """The receiver slot of a `me` method (`self`/`me`, not a `Ref` type):
+    copied out like a `mut` param; only container values (a value struct) are
+    published, so a class receiver (shared handle) is never written back."""
+    if param.name != "self" and param.name != "me":
         return false
     match param.type_.kind:
         case HirTypeKind.Ref(_, _): false
@@ -757,7 +802,9 @@ impl InterpreterBackendImpl:
         val n_args = args.len()
         # Copy-out gate, computed in the bind loop so ordinary calls pay one
         # bool read per parameter and nothing after the body.
-        var has_mut_param = false
+        # A `me` method copies its final receiver (param 0) back like a `mut`
+        # param, so `self.x = v` on a value struct reaches the caller.
+        var has_mut_param = fn_.is_mutable and n_params > 0 and n_args > 0 and interp_copyout_receiver_param(fn_.params[0])
         var i = 0
         while i < n_params:
             val param = fn_.params[i]
@@ -806,7 +853,7 @@ impl InterpreterBackendImpl:
             var j = 0
             while j < n_params and j < n_args:
                 val mp = fn_.params[j]
-                if interp_copyout_param_eligible(mp):
+                if interp_copyout_param_eligible(mp) or (j == 0 and fn_.is_mutable and interp_copyout_receiver_param(mp)):
                     if val final_v = ctx.env.resolve_binding(mp.name).value:
                         if interp_copyout_is_container(final_v):
                             out_idx.push(j)
