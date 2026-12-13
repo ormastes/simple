@@ -54,3 +54,31 @@ instead of holding the build for hours.
 
 The cause is identified with a backtrace or a deterministic reproducer, fixed, and the
 probe passes 10/10 on a Stage 2 built from the fix.
+
+## Concurrency experiment (2026-12-14)
+
+The same harness was run 4 copies at a time from one source tree, `SIMPLE_BOOTSTRAP=1`,
+each copy with its own `--cache-dir`. The normal run is 5–7 s.
+
+| Round | Cache scope | Results |
+|---|---|---|
+| a (3 copies) | shared `default` | 7.5 s, 7.3 s, **120 s** |
+| b | shared | 5.4 s, **SIGSEGV (rc 139) at `mir_setup:struct_prescan`**, 5.3 s, 5.2 s |
+| shA, shB (warm) | shared | 8 of 8 ok in about 5 s |
+| scB | distinct `SIMPLE_CACHE_SCOPE` per copy | **spin killed at 263 s**, 5.3 s, 5.3 s, **136 s** |
+
+Inspected live, the spinning copy (scB1) showed:
+- `wchan` 0, one thread, 105 non-voluntary context switches.
+- No change in `rchar`/`wchar` over 5 s.
+- No lock, cache or temp files open; only its stdout log.
+
+It is a pure single-thread compute loop, not a lock, CAS or I/O wait. A per-copy cache
+scope does not prevent it. A scv snapshot store populated by the old binary does not
+trigger it (2 of 2 ok), and ASLR off does not prevent it.
+
+A SIGSEGV in the same phase points to memory unsafety in the compiled Stage 2 MIR setup
+or lowering. Garbage or cyclic data would explain both outcomes: a crash, or a walk that
+never ends. Concurrency only raises the hit rate, through memory pressure or
+page-content variance.
+
+Next step: catch a spinning copy as a gdb child while 3 peers run, and sample `bt`.
