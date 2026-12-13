@@ -303,14 +303,22 @@ verify_landed_tree() { # worktree checked-head merge-commit release-tip
         MSG="cannot read trees for merge commit $_vl_merge and checked head $_vl_head"
         return 1
     fi
-    [ "$_vl_actual" != "$_vl_expected" ] || return 0
-
-    # GitHub pins the PR head, but the base may move after our last fetch.
+    # A second PR can land between the provider merge and our fetch.
+    if [ "$_vl_actual" = "$_vl_expected" ]; then
+        [ "$_vl_tip" != "$_vl_merge" ] || return 0
+        _vl_rev=$_vl_tip
+        _vl_reason="release tip $_vl_tip failed seal verification"
+    else
+        _vl_rev=$_vl_merge
+        _vl_reason="merge commit $_vl_merge differs from the checked tree"
+    fi
     _vl_check=$(checkdir "$_vl_repo")
-    _vl_seals=$(sh "$_vl_check/check-sdn-crc32-sealed.shs" --no-selftest \
-        --rev "$_vl_merge" --root "$_vl_repo" 2>&1)
+    if _vl_seals=$(sh "$_vl_check/check-sdn-crc32-sealed.shs" --no-selftest \
+        --rev "$_vl_rev" --root "$_vl_repo" 2>&1); then
+        [ "$_vl_actual" != "$_vl_expected" ] || return 0
+    fi
     _vl_verdict=$(printf '%s\n' "$_vl_seals" | tail -1)
-    MSG="merge commit $_vl_merge differs from the checked tree: $_vl_verdict"
+    MSG="$_vl_reason: $_vl_verdict"
     return 1
 }
 
@@ -497,6 +505,20 @@ selftest() {
         fail "committed checked tree rejected: $MSG"
     verify_landed_tree "$_g" "$_M" "$_clean_merge" "$_M" &&
         fail "merge absent from release accepted"
+    _n=$((_n+1))
+    _later=$(git commit-tree "$_unsealed^{tree}" -p "$_clean_merge" -m 'later duplicate seal')
+    if verify_landed_tree "$_g" "$_M" "$_clean_merge" "$_later"; then
+        fail "duplicate seal on descendant release tip accepted"
+    else
+        case "$MSG" in
+            *"release tip $_later"*'FAIL'*'doc/bug_db.sdn'*) ;;
+            *) fail "missing descendant seal diagnosis: $MSG" ;;
+        esac
+    fi
+    _n=$((_n+1))
+    _later_clean=$(git commit-tree "$_M^{tree}" -p "$_later" -m 'repair seals')
+    verify_landed_tree "$_g" "$_M" "$_clean_merge" "$_later_clean" ||
+        fail "repaired release tip rejected: $MSG"
     _n=$((_n+1))
     _race=$(git commit-tree "$_unsealed^{tree}" -p "$_unsealed" -p "$_M" -m 'concurrent provider merge')
     if verify_landed_tree "$_g" "$_M" "$_race" "$_race"; then
