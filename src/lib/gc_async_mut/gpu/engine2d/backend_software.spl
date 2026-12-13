@@ -2621,35 +2621,49 @@ impl SoftwareBackend:
         val ro2: i64 = ro4 * ro4
         val ri2: i64 = ri4 * ri4
         val use_squircle = r_outer >= 16 and r_outer <= 200
-        val ro_p4: i64 = ro2 * ro2
-        val ri_p4: i64 = ri2 * ri2
+        val inner = if use_squircle: ri2 * ri2 else: ri2
+        val outer = if use_squircle: ro2 * ro2 else: ro2
         val lim: i32 = r_outer + 1
+        # The near and far corners move outward as dy increases. Both
+        # inclusive x boundaries therefore move only left, at most lim
+        # steps each over the entire arc. Keep the original Q2 bounds.
+        var first: i32 = lim
+        var last: i32 = lim
         var dy: i32 = 1
+        # cpu-lane-loop-ok: one geometry update per row of the quadrant
         while dy <= lim:
-            var dx: i32 = 1
-            while dx <= lim:
-                # Coarse bounding reject before 4x4 subpixel loop
+            val dmin_y: i64 = (dy as i64) * 4 - 2
+            val dmax_y = dmin_y + 4
+            val ymin2 = dmin_y * dmin_y
+            val ymax2 = dmax_y * dmax_y
+            val outer_x = outer - (if use_squircle: ymin2 * ymin2 else: ymin2)
+            val inner_x = inner - (if use_squircle: ymax2 * ymax2 else: ymax2)
+            # cpu-lane-loop-ok: monotone outer boundary walk, O(radius) total
+            while last > 0:
+                val near_x: i64 = (last as i64) * 4 - 2
+                val near2 = near_x * near_x
+                if (if use_squircle: near2 * near2 else: near2) <= outer_x:
+                    break
+                last = last - 1
+            if last == 0:
+                break
+            # The preceding pixel's far edge is the current near edge.
+            # cpu-lane-loop-ok: monotone inner boundary walk, O(radius) total
+            while first > 1:
+                val prev_far_x: i64 = (first as i64) * 4 - 2
+                val far2 = prev_far_x * prev_far_x
+                if (if use_squircle: far2 * far2 else: far2) < inner_x:
+                    break
+                first = first - 1
+            var dx = first
+            # cpu-lane-loop-ok: only annulus candidates need individual 4x4 coverage and masked blending
+            while dx <= last:
                 val dmin_x: i64 = (dx as i64) * 4 - 2
-                val dmin_y: i64 = (dy as i64) * 4 - 2
-                val dmax_x: i64 = (dx as i64) * 4 + 2
-                val dmax_y: i64 = (dy as i64) * 4 + 2
-                var in_band = false
-                if use_squircle:
-                    val min_d4: i64 = (dmin_x * dmin_x) * (dmin_x * dmin_x) + (dmin_y * dmin_y) * (dmin_y * dmin_y)
-                    val max_d4: i64 = (dmax_x * dmax_x) * (dmax_x * dmax_x) + (dmax_y * dmax_y) * (dmax_y * dmax_y)
-                    in_band = max_d4 >= ri_p4 and min_d4 <= ro_p4
-                else:
-                    val min_d2: i64 = dmin_x * dmin_x + dmin_y * dmin_y
-                    val max_d2: i64 = dmax_x * dmax_x + dmax_y * dmax_y
-                    in_band = max_d2 >= ri2 and min_d2 <= ro2
-                if in_band:
-                    val inner = if use_squircle: ri_p4 else: ri2
-                    val outer = if use_squircle: ro_p4 else: ro2
-                    val hits = corner_grid_hits(dmin_x, dmin_y, inner, outer, use_squircle)
-                    if hits > 0:
-                        val eff_a = (ca * hits + 8) / 16
-                        if eff_a > 0:
-                            self.sw_set_pixel_blend(cx + dx * sx, cy + dy * sy, rgba(cr, cg, cb, eff_a), true)
+                val hits = corner_grid_hits(dmin_x, dmin_y, inner, outer, use_squircle)
+                if hits > 0:
+                    val eff_a = (ca * hits + 8) / 16
+                    if eff_a > 0:
+                        self.sw_set_pixel_blend(cx + dx * sx, cy + dy * sy, rgba(cr, cg, cb, eff_a), true)
                 dx = dx + 1
             dy = dy + 1
 

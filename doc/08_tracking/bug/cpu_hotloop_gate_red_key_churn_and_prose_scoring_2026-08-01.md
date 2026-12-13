@@ -1,10 +1,10 @@
-# CPU hot-loop idiom gate: red at new=158, and the number is key churn, not new debt
-## Open 2026-09-16 — needs owner triage
+# CPU hot-loop gate and baseline stability
 
-Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
-evidence found in the body. This is bookkeeping, not verification.
+**Closed 2026-12-14.** All 20 gate scenarios passed, including the production
+file set, moved-loop keys, prose handling, and rejection of new unannotated
+loops. The shell search fixtures passed. The baseline remains unchanged.
 
-- **Status:** OPEN (P3) — gate red on merits (new=4, baselined=141, stale=0 on 2026-12-08 ARM64); renderer/compositor loop paydown pending.
+## Original report and investigation
 
 - **Date:** 2026-08-01
 - **Guard:** `scripts/check/check-cpu-hotloop-idiom.shs`
@@ -515,3 +515,28 @@ directly for radii 16 through 200 fixed the failing full-frame comparison.
 The unchanged gate reports 145 findings, 139 baseline entries, six new
 and zero stale. TODO 1266 tracks the remaining arc traversal, text cache
 and compositor work. Native library and MCP checks await a self-hosted CLI.
+
+### 2026-12-14 — Production gate restored
+
+The arc rasterizer tracks the inner and outer boundaries monotonically.
+The four documented geometry walks visit rows, move each boundary at most
+once across the radius, and sample only the surviving band. Three tests
+compared all pixels against a full quadrant traversal.
+
+Text bucket lookup uses the runtime hash and array search. The four cache
+examples passed in 3.75 seconds, including collision repair and eviction.
+The previous collision search timed out after 35 seconds. The new test
+chooses a collision among 129 labels before rendering any glyphs.
+
+The compositor resolves a validated source address once per surface. The
+two scalar walks remain documented exceptions because the backend owns
+clipping and the source uses 64-bit words. Two store tests and a headless
+frame test verified the handle, length, row stride and placement. All six
+content registry cases passed across the focused runs. Three originally
+failed on both branches because the fixture assumed unclamped dimensions
+and invoked methods on optional widgets.
+
+The behavioral tests used the compiler-library interpreter. TODO 1266
+retains native verification and broader occlusion coverage. The occlusion
+suite exceeded the 40-second probe budget after its first case. Some of
+its layouts compute content sizes before minimum window clamping.
