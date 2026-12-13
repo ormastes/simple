@@ -569,6 +569,44 @@ RSS:
 | q3_rss_rows_alias | 35.4 MB | 43.0–43.6 MB | no copy planned; within the ~7–9 MB binary baseline offset (#16705: 2095 MB) |
 | w1 | — | 2139.9–2140.5 MB | #16705 2139.4–2139.6 MB: same copy count, 0.04% binary noise |
 
+## Fable review of e5039159500: holders inside struct fields
+
+At `e5039159500`, a named holder stored into a struct field and then
+written through that struct corrupted the source (`a=[9, 2, 3]`; #16705 and
+the interpreter keep `[1, 2, 3]`). Three shapes:
+
+- review8 n1: `h = H(rows: rows); h.rows[0][0] = 9`;
+- n4: `r3 = h.rows; r3[0][0] = 9`;
+- n5: `h = mk(rows)`, where `mk` returns the struct.
+
+`holder_names` now tracks `(local, path to the stored slot)` pairs,
+transitively:
+
+- a field or element step for struct, array, dict and `Some` literals;
+- the path suffix for a projection (`h.rows`);
+- both `slot` and `[Any] ++ slot` for the non-scalar result of a call that
+  takes a tracked holder.
+
+Path growth is capped at 8 steps.
+
+Rebased onto release. Seed sha256 `f095f11ba7d72ba4`, from `a3382e8eeae`.
+Results:
+
+- `mir::lower::tests` passes 989/989, including n1/n4/n5 and an
+  other-field write that plans 0 copies.
+- `stored_array_values` passes 7/7.
+- The spec passes 2/2. `field_holder=`, `field_then_alias=` and
+  `fn_struct_holder=` are asserted on both engines, and the probe output is
+  byte-identical between the JIT and the interpreter.
+- review7 `run.sh` over review7/p, review7/p2 and review8/n: 0 BAD lines
+  (#16705 right, ours wrong).
+- cmp3 semantics: 0 tokens where #16705 is right and ours wrong; ours is
+  right on 16 more.
+- RSS:
+  - l4 42.2 MB, n_alias_other 37.9 MB, w_lit_store 37.8 MB;
+  - q3 42.5 MB (deployed 34.8, the constant binary offset);
+  - w1 2140.5 MB vs #16705's 2140.4 MB.
+
 ## Open after this fix
 
 These are not paid for with never-freed copies:
@@ -595,6 +633,9 @@ These are not paid for with never-freed copies:
   - rv3 n8: `i8 = s8.inner`;
   - rv4 t5: `bb = s5.b`;
   - xs_sem x3: `zs.push(S(buf: c, log: [])); zs[1].buf.push(4)`.
+- **Closure captures of a holder** (review8 n2 / n3 / n7: a closure that
+  captures `rows` or an alias of it and writes through it). These are wrong
+  on both #16705 and this branch; Fable ruled them not required.
 - **Returned or written parameters:**
   - t4: `keep(a) -> a`;
   - rv3 d1: `get(S(buf: a))` result written;
