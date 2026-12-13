@@ -613,13 +613,14 @@ impl<'a> MirLowerer<'a> {
     }
 
     /// `f64?`/`f32?` (source `T?` provenance), `Option<f64>`/`Option<f32>`,
-    /// or a direct `Some(<f64|f32>)`.
-    fn is_f64_optional(&self, arg: &HirExpr) -> bool {
+    /// or a direct `Some(<f64|f32>)` / `Option.Some(<f64|f32>)`.
+    pub(super) fn is_f64_optional(&self, arg: &HirExpr) -> bool {
         if let HirExprKind::Call { func, args, .. } = &arg.kind {
-            if matches!(&func.kind, HirExprKind::Global(n) if n == "Some")
-                && matches!(args.as_slice(), [p] if matches!(p.ty, TypeId::F64 | TypeId::F32))
-            {
-                return true;
+            if let HirExprKind::Global(n) = &func.kind {
+                let is_some = n == "Some" || Self::split_enum_qualified_name(n) == Some(("Option", "Some"));
+                if is_some && matches!(args.as_slice(), [p] if matches!(p.ty, TypeId::F64 | TypeId::F32)) {
+                    return true;
+                }
             }
         }
         let ty = arg.ty;

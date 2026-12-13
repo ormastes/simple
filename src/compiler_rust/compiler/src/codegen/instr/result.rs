@@ -73,6 +73,20 @@ pub(crate) fn compile_option_some<M: Module>(
     dest: VReg,
     value: VReg,
 ) {
+    let payload_val = get_vreg_or_default(ctx, builder, &value);
+    let val_ty = builder.func.dfg.value_type(payload_val);
+    if !ctx.baremetal && matches!(val_ty, types::F64 | types::F32) {
+        let zero = builder.ins().iconst(types::I64, 0);
+        let one = builder.ins().iconst(types::I64, 1);
+        let f64_val = if val_ty == types::F32 {
+            builder.ins().fpromote(types::F64, payload_val)
+        } else {
+            payload_val
+        };
+        let result = call_runtime_3(ctx, builder, "rt_option_float_pack", zero, one, f64_val);
+        ctx.vreg_values.insert(dest, result);
+        return;
+    }
     create_enum_value(ctx, builder, dest, 1, variant_disc("Some"), Some(value));
 }
 

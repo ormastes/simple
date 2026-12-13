@@ -1576,6 +1576,7 @@ typedef struct RtCoreRwLock {
 /* RtCoreEnum.reserved2 flag: a variant NAMED `None` of an enum other than the
  * builtin Option (set by rt_enum_new_none, read by rt_is_none_variant). */
 #define RT_ENUM_FLAG_NONE_VARIANT 1u
+#define RT_ENUM_FLAG_RAW_F64_PAYLOAD 2u
 typedef struct RtCoreEnum {
     uint8_t kind;
     uint8_t reserved[3];
@@ -6674,11 +6675,14 @@ static int64_t rt_core_format_enum(RtCoreEnum* e, int64_t value) {
         rt_string_builder_push(sb, rt_string_new((const uint8_t*)"Option::Some(", 13));
         uint64_t key = (((uint64_t)(uint32_t)id << 32) | (uint32_t)disc) + 1;
         RtEnumNameSlot* slot = rt_enum_name_find(key, 0);
-        if (slot && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed)) {
+        if ((__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD)
+            || (slot && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed))) {
             uint64_t bits = (uint64_t)e->payload;
             double f;
             memcpy(&f, &bits, sizeof(f));
             rt_string_builder_push(sb, rt_raw_f64_to_string(f));
+        } else if (e->payload == rt_core_nil()) {
+            rt_string_builder_push(sb, rt_string_new((const uint8_t*)"nil", 3));
         } else {
             rt_string_builder_push(sb, rt_to_string(e->payload));
         }
@@ -6696,11 +6700,14 @@ static int64_t rt_core_format_enum(RtCoreEnum* e, int64_t value) {
         } else {
             rt_string_builder_push(sb, rt_string_new((const uint8_t*)"Result::Ok(", 11));
         }
-        if (slot && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed)) {
+        if ((__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD)
+            || (slot && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed))) {
             uint64_t bits = (uint64_t)e->payload;
             double f;
             memcpy(&f, &bits, sizeof(f));
             rt_string_builder_push(sb, rt_raw_f64_to_string(f));
+        } else if (e->payload == rt_core_nil()) {
+            rt_string_builder_push(sb, rt_string_new((const uint8_t*)"nil", 3));
         } else {
             rt_string_builder_push(sb, rt_to_string(e->payload));
         }
@@ -6725,7 +6732,8 @@ static int64_t rt_core_format_enum(RtCoreEnum* e, int64_t value) {
     RtCoreArray* items = slot->arity > 1 ? rt_core_array_ptr((SplArray*)(uintptr_t)e->payload) : NULL;
     if (items) {
         rt_core_push_array_elements(sb, items);
-    } else if (slot->arity == 1 && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed)) {
+    } else if (slot->arity == 1 && (atomic_load_explicit(&slot->raw_f64, memory_order_relaxed)
+        || (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD))) {
         uint64_t bits = (uint64_t)e->payload;
         double f;
         memcpy(&f, &bits, sizeof(f));
@@ -6797,8 +6805,16 @@ static int64_t rt_opt_wrap_some(int64_t inner) {
 int64_t rt_value_to_string(int64_t v);
 /* Tagged flat-optional value (string-interpolation sink). */
 int64_t rt_opt_value_to_string(int64_t v) {
-    if (v == rt_core_nil()) return rt_string_new((const uint8_t*)"Option::None", 12);
-    return rt_opt_wrap_some(rt_value_to_string(v));
+    if (rt_is_none(v)) return rt_string_new((const uint8_t*)"Option::None", 12);
+    RtCoreEnum* e = rt_core_as_enum(v);
+    if (e && (uint32_t)e->enum_id == 1u
+        && (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD)) {
+        uint64_t bits = (uint64_t)e->payload;
+        double f;
+        memcpy(&f, &bits, sizeof(f));
+        return rt_opt_wrap_some(rt_raw_f64_to_string(f));
+    }
+    return rt_opt_wrap_some(rt_value_to_string(rt_unwrap_or_self(v)));
 }
 
 int64_t rt_opt_i64_to_string(int64_t raw) {
@@ -8557,6 +8573,9 @@ int64_t rt_option_float_bits(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     double out;
     if (e && e->enum_id == RT_OPTION_ENUM_ID) {
+        if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) {
+            return e->payload;
+        }
         RtCoreFloat* f = rt_core_as_heap_float(e->payload);
         if (!f) return e->payload;
         out = f->value;
@@ -8579,6 +8598,11 @@ int64_t rt_option_float_tagged(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     if (e) {
         if (e->enum_id != RT_OPTION_ENUM_ID) return value;
+        if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) {
+            double d;
+            memcpy(&d, &e->payload, sizeof(d));
+            return rt_value_float(d);
+        }
         /* Only a registered HeapFloat is a boxed payload: raw IEEE bits (e.g.
          * 0.1) can carry TAG_FLOAT in their low 3 bits and must be re-boxed
          * losslessly, never read through the inline float mask. */
@@ -8616,14 +8640,31 @@ int64_t rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload);
  * Presence is (tag & 3) != 0. Never allocates. Twin of rt_option_float_tag in
  * the Rust runtime (value/objects.rs).
  * seed_typed_f64_option_some_heap_allocates_per_some_never_released_2026-11-27 */
+static int rt_core_register_enum(RtCoreEnum* e);
 int64_t rt_option_float_tag(int64_t value) {
     if (value == rt_core_nil()) return 0;
     RtCoreEnum* e = rt_core_as_enum(value);
     if (e && e->enum_id == RT_OPTION_ENUM_ID) {
         if (rt_is_none(value)) return 4;
+        if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) return 1;
         return rt_core_as_heap_float(e->payload) ? 3 : 1;
     }
     return 2;
+}
+
+static int64_t rt_enum_new_raw_f64_option(int64_t bits) {
+    RtCoreEnum* value = (RtCoreEnum*)rt_observed_calloc_v1(1, sizeof(RtCoreEnum));
+    if (!value) return rt_core_nil();
+    value->kind = RT_VALUE_HEAP_ENUM;
+    value->enum_id = (uint32_t)RT_OPTION_ENUM_ID;
+    value->discriminant = 0;
+    value->reserved2 = RT_ENUM_FLAG_RAW_F64_PAYLOAD;
+    value->payload = bits;
+    if (!rt_core_register_enum(value)) {
+        free(value);
+        return rt_core_nil();
+    }
+    return (int64_t)(((uint64_t)(uintptr_t)value) | RT_VALUE_TAG_HEAP);
 }
 
 /* One-word form of an inline typed `f64?`: the box built where the pair
@@ -8638,7 +8679,7 @@ int64_t rt_option_float_pack(int64_t cached, int64_t tag, double value) {
     int64_t bits;
     memcpy(&bits, &value, sizeof(bits));
     switch (tag) {
-        case 1: return rt_enum_new((int32_t)RT_OPTION_ENUM_ID, 0, bits);
+        case 1: return rt_enum_new_raw_f64_option(bits);
         case 2: return rt_value_float(value);
         case 3: return rt_enum_new((int32_t)RT_OPTION_ENUM_ID, 0, rt_value_float(value));
         case 4: return rt_enum_new((int32_t)RT_OPTION_ENUM_ID, 1, rt_core_nil());
@@ -8712,7 +8753,9 @@ int64_t rt_box_tagged_option_for_any(int64_t v) {
     if (e && (uint32_t)e->enum_id == RT_OPTION_ENUM_ID) {
         uint64_t key = (((uint64_t)(uint32_t)e->enum_id << 32) | (uint32_t)e->discriminant) + 1;
         RtEnumNameSlot* slot = rt_enum_name_find(key, 0);
-        if (slot && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed) && !rt_core_as_heap_float(e->payload)) {
+        int raw_f64 = ((__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0)
+            || (slot && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed));
+        if (raw_f64 && !rt_core_as_heap_float(e->payload)) {
             double f;
             uint64_t bits = (uint64_t)e->payload;
             memcpy(&f, &bits, sizeof(f));
@@ -15433,10 +15476,16 @@ int64_t rt_enum_box_free(int64_t value) {
 }
 
 /* A compiler-proven private canonical Some. The generic C cleanup keeps
- * unit singletons and any interned boxes alive. */
+ * unit singletons and any interned boxes alive; non-interned raw-f64 boxes
+ * are owned by this constructor and always safe to free. */
 int64_t rt_option_release_local(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
-    if (!e || e->enum_id != 1 || e->discriminant != 0) return 0;
+    if (!e || e->enum_id != 1 || !(e->discriminant == 0 || e->discriminant == RT_DISC_SOME)) return 0;
+    if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) {
+        if (!rt_core_unregister_immortal_ptr(e)) return 0;
+        free(e);
+        return 1;
+    }
     return rt_enum_box_free(value);
 }
 
@@ -15448,6 +15497,12 @@ int64_t rt_float_option_release_word(int64_t value) {
     if (rt_core_as_heap_float(value)) return rt_float_release_fresh(value);
     RtCoreEnum* e = rt_core_as_enum(value);
     if (!e || (uint32_t)e->enum_id != RT_OPTION_ENUM_ID || rt_is_none(value)) return 0;
+    if ((__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0) {
+        if (e->transient_scope_id != 0) return 0;
+        if (!rt_core_unregister_immortal_ptr(e)) return 0;
+        free(e);
+        return 1;
+    }
     int64_t payload = e->payload;
     int64_t freed = rt_enum_release_fresh(value);
     if (freed == 1 && rt_core_as_heap_float(payload)) {

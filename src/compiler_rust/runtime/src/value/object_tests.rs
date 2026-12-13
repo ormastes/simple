@@ -928,3 +928,33 @@ fn closure_unscoped_answers_zero_for_a_scope_owned_closure() {
     assert!(rt_transient_array_scope_end());
     assert_eq!(rt_closure_unscoped(RuntimeValue::from_int(3)), 0);
 }
+
+#[test]
+fn raw_f64_option_flag_formats_and_boxes_for_any() {
+    use super::{
+        rt_box_tagged_option_for_any, rt_enum_id, rt_option_float_bits, rt_option_float_pack, rt_option_float_tag,
+        rt_option_float_tagged, rt_option_release_local, OPTION_ENUM_ID, RT_ENUM_FLAG_RAW_F64_PAYLOAD,
+    };
+    use crate::value::collections::rt_string_data;
+    use crate::value::sffi::io_print::{rt_opt_value_to_string, rt_value_to_string};
+
+    let packed = rt_option_float_pack(RuntimeValue::from_raw(0), 1, 1.5);
+    assert_eq!(rt_enum_id(packed), OPTION_ENUM_ID as i64);
+    let ptr = packed.as_heap_ptr() as *const super::RuntimeEnum;
+    assert_ne!(unsafe { (*ptr).header.reserved } & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+    assert_eq!(rt_option_float_tag(packed), 1);
+    assert_eq!(rt_option_float_bits(packed) as u64, 1.5_f64.to_bits());
+    assert_eq!(rt_option_float_tagged(packed).as_float(), 1.5);
+
+    let to_str = |s: RuntimeValue| unsafe {
+        let len = crate::value::collections::rt_string_len(s).max(0) as usize;
+        let bytes = std::slice::from_raw_parts(rt_string_data(s), len);
+        std::str::from_utf8(bytes).unwrap().to_owned()
+    };
+    assert_eq!(to_str(rt_value_to_string(packed)), "Option::Some(1.5)");
+    assert_eq!(to_str(rt_opt_value_to_string(packed)), "Option::Some(1.5)");
+    let boxed_for_any = rt_box_tagged_option_for_any(packed);
+    assert_eq!(to_str(rt_value_to_string(boxed_for_any)), "Option::Some(1.5)");
+    assert_eq!(rt_option_release_local(packed), 1);
+    assert_eq!(rt_option_release_local(boxed_for_any), 1);
+}

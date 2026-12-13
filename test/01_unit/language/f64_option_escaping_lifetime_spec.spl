@@ -15,17 +15,12 @@ Verifies three lifetime invariants under strict JIT mode:
    locals are reclaimed immediately after unpacking (`< 32 MB` RSS growth).
 """
 use std.spec
-use std.io_runtime.{process_run, file_write, dir_create_all, env_get, env_set}
+use std.io_runtime.{process_run, file_write, dir_create_all, env_get, env_set_process, env_remove_process, file_exists}
 
-val F32_INLINE = """use std.io_runtime.{file_read}
+val F32_INLINE = """extern fn rt_process_hwm_kib() -> i64
 
 fn hwm_kb() -> i64:
-    val s = file_read("/proc/self/status")
-    for line in s.split("\n"):
-        if line.starts_with("VmHWM:"):
-            val digits = line.replace("VmHWM:", "").replace("kB", "").trim()
-            return digits.to_int() ?? -1
-    0 - 1
+    rt_process_hwm_kib()
 
 fn run_f32(n: i64) -> f32:
     var acc: f32 = 0.0
@@ -49,15 +44,10 @@ fn main():
     print("f32_flat {delta_mb_ok} ok {h1 > 0 and a + b > 0.0}")
 """
 
-val REASSIGN_ESCAPING = """use std.io_runtime.{file_read}
+val REASSIGN_ESCAPING = """extern fn rt_process_hwm_kib() -> i64
 
 fn hwm_kb() -> i64:
-    val s = file_read("/proc/self/status")
-    for line in s.split("\n"):
-        if line.starts_with("VmHWM:"):
-            val digits = line.replace("VmHWM:", "").replace("kB", "").trim()
-            return digits.to_int() ?? -1
-    0 - 1
+    rt_process_hwm_kib()
 
 fn read_opt(c: f64?) -> f64:
     c ?? 9.0
@@ -82,15 +72,10 @@ fn main():
     print("reassign_flat {delta_mb_ok} ok {h1 > 0 and a + b > 0.0}")
 """
 
-val FRESH_RETURN = """use std.io_runtime.{file_read}
+val FRESH_RETURN = """extern fn rt_process_hwm_kib() -> i64
 
 fn hwm_kb() -> i64:
-    val s = file_read("/proc/self/status")
-    for line in s.split("\n"):
-        if line.starts_with("VmHWM:"):
-            val digits = line.replace("VmHWM:", "").replace("kB", "").trim()
-            return digits.to_int() ?? -1
-    0 - 1
+    rt_process_hwm_kib()
 
 fn mk(x: f64) -> f64?:
     return Some(x)
@@ -118,28 +103,49 @@ fn main():
 """
 
 fn simple_binary() -> text:
-    var configured = env_get("SIMPLE_BIN")
-    if configured == "":
-        configured = env_get("SIMPLE_BINARY")
-    if configured == "":
-        return "bin/simple"
-    configured
+    for key in ["SIMPLE_BIN", "SIMPLE_BINARY"]:
+        val v = env_get(key)
+        if v != "" and file_exists(v):
+            return v
+    for candidate in ["bin/local/simple.exe", "bin/local/simple", "bin/simple.exe", "bin/simple"]:
+        if file_exists(candidate):
+            return candidate
+    "bin/simple"
+
+fn _temp_dir() -> text:
+    for key in ["TEMP", "TMPDIR", "TMP"]:
+        val v = env_get(key)
+        if v != "":
+            return v
+    "/tmp"
 
 fn work_dir() -> text:
-    val tmp = env_get("TMPDIR")
-    val root = if tmp != "": tmp else: "/tmp"
-    val dir = root + "/simple-spec-f64-option-escaping-lifetime"
+    val dir = _temp_dir() + "/simple-spec-f64-option-escaping-lifetime"
     dir_create_all(dir)
     dir
+
+fn _restore_env(key: text, prev: text):
+    if prev != "":
+        env_set_process(key, prev)
+    else:
+        env_remove_process(key)
 
 fn run_jit(name: text, source: text) -> (text, i64):
     val path = work_dir() + "/" + name + ".spl"
     assert_true(file_write(path, source))
-    env_set("SIMPLE_EXECUTION_MODE", "jit")
-    env_set("SIMPLE_JIT_STRICT", "1")
-    env_set("SIMPLE_RUST_SEED_WARNING", "0")
-    env_set("SIMPLE_TIMEOUT_SECONDS", "0")
+    val prev_mode = env_get("SIMPLE_EXECUTION_MODE")
+    val prev_strict = env_get("SIMPLE_JIT_STRICT")
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING")
+    val prev_to = env_get("SIMPLE_TIMEOUT_SECONDS")
+    env_set_process("SIMPLE_EXECUTION_MODE", "jit")
+    env_set_process("SIMPLE_JIT_STRICT", "1")
+    env_set_process("SIMPLE_RUST_SEED_WARNING", "0")
+    env_set_process("SIMPLE_TIMEOUT_SECONDS", "0")
     val ran = process_run(simple_binary(), ["run", path])
+    _restore_env("SIMPLE_EXECUTION_MODE", prev_mode)
+    _restore_env("SIMPLE_JIT_STRICT", prev_strict)
+    _restore_env("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    _restore_env("SIMPLE_TIMEOUT_SECONDS", prev_to)
     (ran[0].trim(), ran[2])
 
 describe "typed float optional escaping and fresh-return lifetime":

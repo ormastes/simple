@@ -638,6 +638,14 @@ pub extern "C" fn rt_opt_value_to_string(v: RuntimeValue) -> RuntimeValue {
     // their own tag. Only the canonical Option wrapper may be removed.
     let s = if crate::value::objects::rt_is_none(v) {
         "Option::None".to_string()
+    } else if let Some(p) = get_typed_ptr::<crate::value::objects::RuntimeEnum>(v, HeapObjectType::Enum)
+        .filter(|p| unsafe {
+            (**p).enum_id == crate::value::objects::OPTION_ENUM_ID
+                && ((**p).header.reserved & crate::value::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0
+        })
+    {
+        let payload = unsafe { (*p).payload };
+        format!("Option::Some({})", format_float_display(f64::from_bits(payload.to_raw())))
     } else {
         let payload = crate::value::objects::rt_unwrap_or_self(v);
         format!("Option::Some({})", value_to_display_string(payload))
@@ -930,7 +938,9 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
                 {
                     return "Option::None".to_string();
                 }
-                if crate::value::objects::enum_payload_is_raw_f64(enum_id, discriminant) {
+                if (reserved & crate::value::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0
+                    || crate::value::objects::enum_payload_is_raw_f64(enum_id, discriminant)
+                {
                     return format!("Option::Some({})", format_float_display(f64::from_bits(payload.to_raw())));
                 }
                 return format!("Option::Some({})", value_to_display_string(payload));
@@ -954,7 +964,9 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
             if arity == 0 {
                 name.to_string()
             } else if arity == 1 {
-                if crate::value::objects::enum_payload_is_raw_f64(enum_id, discriminant) {
+                if (reserved & crate::value::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0
+                    || crate::value::objects::enum_payload_is_raw_f64(enum_id, discriminant)
+                {
                     format!("{name}({})", format_float_display(f64::from_bits(payload.to_raw())))
                 } else {
                     format!("{name}({})", value_to_display_string(payload))

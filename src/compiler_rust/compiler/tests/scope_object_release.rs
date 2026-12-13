@@ -334,3 +334,30 @@ fn main() -> i64:
         assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 32);
     }
 }
+
+#[test]
+fn raw_f64_option_displays_directly_in_containers_and_across_any() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn erased_text(x: any) -> text:
+    "{x}"
+
+fn main() -> i64:
+    val o_f64: Option<f64> = Some(1.5)
+    val q_f64: f64? = Some(2.5)
+    val opt_none: Option<f64> = None
+    val arr_f64 = [Some(1.5)]
+    val tup_f64 = (Some(1.5),)
+    if "{o_f64}" != "Option::Some(1.5)" or "{q_f64}" != "Option::Some(2.5)" or "{opt_none}" != "Option::None":
+        return 1
+    if "{arr_f64}" != "[Option::Some(1.5)]" or "{tup_f64}" != "(Option::Some(1.5))":
+        return 2
+    val erased_o: any = o_f64
+    if erased_text(o_f64) != "Option::Some(1.5)" or "{erased_o}" != "Option::Some(1.5)":
+        return 3
+    if not o_f64.is_some() or o_f64.unwrap() != 1.5 or (q_f64 ?? 0.0) != 2.5:
+        return 4
+    0
+"#;
+    let jit = compile(source, true, |_| {}).unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 0);
+}
