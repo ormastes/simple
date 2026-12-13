@@ -420,14 +420,14 @@ recorded in `seed_arrfix.provenance`. Up to 3 builds ran concurrently.
 
 Kept for history. The release text follows; its mechanism is replaced below.
 
-> 
+>
 > The original fixture preserves all six values in direct interpreter evaluation.
 > Direct Cranelift execution reproduced the shared values above. MIR now snapshots
 > array values when storing them into mutable containers, and tracks source writes
 > and proven ownership transfers for struct construction. The assignment path
 > also checks destination writes. A caller passing a written array to a typed
 > by-value struct factory protects the borrowed argument.
-> 
+>
 > The regressions cover the reported stores, repeated rows, push, writes through
 > a rebound destination, a field projection, a nested destination and a returned
 > struct. The snapshots are shallow. This change does not claim deep-copy
@@ -657,3 +657,17 @@ These are not paid for with never-freed copies:
   - helpers called from a loop that store and then WRITE the stored place.
 - **Required before the seed is REDEPLOYED** (not before landing): a
   native-build Stage 2 A/B on peak RSS and wall time.
+
+### PR #16816 follow-up on caller-visible writes
+
+The earlier rule for non-`mut` hand-offs was too broad. The planner now
+follows in-module calls to check whether the callee writes through a
+parameter. It conservatively treats recursion and the depth limit as
+possible writes. A write through a stored parameter also needs a snapshot
+when only the caller can observe the original. Methods on the enclosing
+object may change a stored field, and self-assignment keeps the scan alive.
+
+The direct index-write example requires lenient HIR lowering because
+strict mode rejects it with W1006. The strict MIR case uses a forwarded
+`push`. These examples do not qualify the other open shapes above or
+the Stage 2 performance comparison.
