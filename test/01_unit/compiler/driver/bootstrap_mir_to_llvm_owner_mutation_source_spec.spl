@@ -10,20 +10,16 @@ describe "bootstrap MIR-to-LLVM owner mutation":
         val driver = rt_file_read_text(
             "src/compiler/80.driver/driver_bootstrap.spl"
         ) ?? ""
-        val translator = rt_file_read_text(
-            "src/compiler/70.backend/backend/_MirToLlvm/class_def.spl"
+        val codegen = rt_file_read_text(
+            "src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl"
         ) ?? ""
 
-        expect(driver).to_contain("translator.select_bootstrap_module(")
-        expect(driver).to_contain("bootstrap_mir_static_module_at(static_idx)")
-        expect(driver).to_contain("bootstrap_mir_function_module_at(idx)")
+        expect(driver).to_contain("translator.emit_bootstrap_statics(bootstrap_ir_handle)")
+        expect(driver).to_contain("translator.translate_bootstrap_function_at(idx, bootstrap_ir_handle)")
         expect(driver.contains("translator.current_bootstrap_module =")).to_equal(false)
-        expect(translator).to_contain(
-            "me select_bootstrap_module(module_index: i64):"
-        )
-        expect(translator).to_contain(
-            "self.current_bootstrap_module = module_index"
-        )
+        expect(codegen).to_contain("self.translate_function_with_ir_handle(emitted_name, body, Span.empty(), bootstrap_mir_function_module_at(index), ir_handle)")
+        expect(codegen).to_contain("bootstrap_llvm_static_index(module_index, symbol_id)")
+        expect(codegen).to_contain("bootstrap_mir_static_module_at(index) == module_index and bootstrap_mir_static_symbol_id_at(index) == symbol_id")
 
     it "resets function translation state through the MirToLlvm owner":
         val codegen = rt_file_read_text(
@@ -92,18 +88,18 @@ describe "bootstrap MIR-to-LLVM owner mutation":
         expect(body_owner).to_contain("self.return_ty")
 
     it "constructs the flattened bootstrap MIR body through its owner":
-        val driver = rt_file_read_text(
-            "src/compiler/80.driver/driver_bootstrap.spl"
+        val codegen = rt_file_read_text(
+            "src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl"
         ) ?? ""
         val body_owner = rt_file_read_text(
             "src/compiler/50.mir/mir_instruction_graph.spl"
         ) ?? ""
 
-        expect(driver).to_contain("val body = MirBody.from_bootstrap_parts(")
-        expect(driver.contains("val body = MirBody(")).to_equal(false)
+        expect(codegen).to_contain("val body = MirBody.from_bootstrap_parts(")
+        expect(codegen.contains("val body = MirBody(")).to_equal(false)
         expect(body_owner).to_contain("static fn from_bootstrap_parts(")
         expect(body_owner).to_contain("return_ty: MirType.unit()")
-        expect(driver.contains("var body_return_ty = MirType.i64()")).to_equal(false)
+        expect(codegen.contains("var body_return_ty = MirType.i64()")).to_equal(false)
         expect(body_owner).to_contain("MirBody(")
 
     it "passes the flattened return ABI as owner-selected scalars":
@@ -133,7 +129,7 @@ describe "bootstrap MIR-to-LLVM owner mutation":
         expect(globals).to_contain("bootstrap_mir_store_function_return_unsigned_at(index)")
         expect(globals).to_contain("bootstrap_mir_return_type_unsigned(fn_.signature.return_type)")
         expect(globals).to_contain("case MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64: true")
-        expect(globals).to_contain("case MirTypeKind.I64 | MirTypeKind.U64: 1")
+        expect(globals).to_contain("case MirTypeKind.I64 | MirTypeKind.U64 | MirTypeKind.Result(_, _): 1")
         expect(globals).to_contain("case MirTypeKind.Struct(_) | MirTypeKind.Enum(_) | MirTypeKind.Tuple(_)")
         expect(globals).to_contain("fn bootstrap_mir_function_return_unsigned_at(index: i64) -> bool:")
         expect(globals).to_contain("print bootstrap_mir_store_lens_diag()")
@@ -163,8 +159,13 @@ describe "bootstrap MIR-to-LLVM owner mutation":
             "src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl"
         ) ?? ""
 
-        expect(codegen).to_contain("val bootstrap_debug = (rt_env_get(\"SIMPLE_BOOTSTRAP_DEBUG\") ?? \"\") == \"1\"")
-        expect(codegen).to_contain("[mir-to-llvm] block:label-before")
+        val translator = rt_file_read_text(
+            "src/compiler/70.backend/backend/_MirToLlvm/class_def.spl"
+        ) ?? ""
+        expect(translator).to_contain("me bootstrap_debug_enabled() -> bool:")
+        expect(translator).to_contain("enabled = llvm_env_flag_is_one(\"SIMPLE_BOOTSTRAP_DEBUG\")")
+        expect(codegen).to_contain("val bootstrap_debug = self.bootstrap_debug_enabled()")
+        expect(codegen).to_contain("if bootstrap_debug:\n            print \"[mir-to-llvm] block:label-before")
         expect(codegen).to_contain("[mir-to-llvm] block:label-after")
         expect(codegen).to_contain("[mir-to-llvm] block:instruction-before")
         expect(codegen).to_contain("[mir-to-llvm] block:instruction-after")
@@ -177,8 +178,8 @@ describe "bootstrap MIR-to-LLVM owner mutation":
         ) ?? ""
 
         expect(codegen).to_contain("val bootstrap_instructions = block.instructions")
-        expect(codegen).to_contain("self.translate_instruction_at(bootstrap_instructions, bootstrap_inst_i)")
-        expect(codegen).to_contain("me translate_instruction_at(instructions: [MirInst], index: i64):")
+        expect(codegen).to_contain("self.translate_instruction_at(bootstrap_instructions, bootstrap_inst_i, module_index, ir_handle)")
+        expect(codegen).to_contain("me translate_instruction_at(instructions: [MirInst], index: i64, module_index: i64, ir_handle: i64):")
         expect(codegen).to_contain("val inst: MirInst = instructions[index]")
         expect(codegen).to_contain("me mark_instruction_dest_defined_at(instructions: [MirInst], index: i64):")
         expect(codegen.contains("self.translate_instruction(inst)")).to_equal(false)
@@ -214,15 +215,19 @@ describe "bootstrap MIR-to-LLVM owner mutation":
             "src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl"
         ) ?? ""
 
-        expect(codegen).to_contain("self.translate_call_at(instructions, index)")
-        expect(codegen).to_contain("me translate_call_at(instructions: [MirInst], index: i64):")
+        expect(codegen).to_contain("self.translate_call_at(instructions, index, ir_handle)")
+        expect(codegen).to_contain("me translate_call_at(instructions: [MirInst], index: i64, ir_handle: i64):")
         expect(codegen.contains("self.translate_call(dest, func, args)")).to_equal(false)
-        expect(codegen).to_contain("self.translate_operand_at(callee_operands, 0)")
+        expect(codegen).to_contain("self.translate_call_target_at(callee_operands, 0)")
         expect(codegen).to_contain("self.translate_operand_at(args, arg_i)")
         expect(codegen).to_contain("self.get_operand_type_at(args, arg_i)")
         expect(codegen).to_contain("self.get_operand_unsigned_at(args, arg_i)")
         expect(codegen).to_contain("if has_dest:")
-        expect(codegen).to_contain("else:\n            self.builder.emit(\"  call void")
+        expect(codegen).to_contain("val declared_return = self.lookup_function_return_type(call_func_name)")
+        expect(codegen).to_contain("else: self.valid_llvm_type(declared_return)")
+        expect(codegen).to_contain("val call_line = \"  call \{ignored_return\} \{call_sig\}\{call_func_name\}(\{args_str\})\"")
+        expect(codegen).to_contain("_sffi_string_builder_push(ir_handle, emitted_call)")
+        expect(codegen).to_contain("self.builder.emit(call_line)")
 
     it "keeps present nil and typed Call payloads distinct":
         val present = MirInst(
@@ -278,8 +283,8 @@ describe "bootstrap MIR-to-LLVM owner mutation":
             "src/compiler/50.mir/mir_instruction_support.spl"
         ) ?? ""
 
-        expect(codegen).to_contain("self.translate_block_at(body.blocks, block_i, effective_ret_ty, is_start, return_slot_id)")
-        expect(codegen).to_contain("me translate_block_at(blocks: [MirBlock], block_index: i64, return_type_text: text, is_start: bool, return_slot_id: i64):")
+        expect(codegen).to_contain("self.translate_block_at(body.blocks, block_i, effective_ret_ty, is_start, return_slot_id, module_index, ir_handle)")
+        expect(codegen).to_contain("me translate_block_at(blocks: [MirBlock], block_index: i64, return_type_text: text, is_start: bool, return_slot_id: i64, module_index: i64, ir_handle: i64):")
         expect(codegen).to_contain("self.translate_terminator_at(blocks, block_index, return_type_text, is_start, return_slot_id)")
         expect(codegen).to_contain("me translate_terminator_at(blocks: [MirBlock], block_index: i64, return_type_text: text, is_start: bool, return_slot_id: i64):")
         expect(codegen).to_contain("val term = block.terminator")
@@ -288,7 +293,7 @@ describe "bootstrap MIR-to-LLVM owner mutation":
         expect(codegen).to_contain("blocks[block_index].bootstrap_ret_local_id()")
         expect(codegen).to_contain("blocks[block_index].bootstrap_ret_const_kind()")
         expect(codegen).to_contain("blocks[block_index].bootstrap_ret_const_scalar_text()")
-        expect(codegen).to_contain("val ret_ty = self.valid_llvm_type(self.current_return_type)")
+        expect(codegen).to_contain("val ret_ty = self.valid_llvm_type(return_type_text)")
         expect(codegen.contains("value ?? mir_operand_const_int(0)")).to_equal(false)
         expect(codegen.contains("val ret_operand: MirOperand")).to_equal(false)
         expect(codegen.contains("translate_ret_operand_at")).to_equal(false)
@@ -437,8 +442,8 @@ describe "bootstrap MIR-to-LLVM owner mutation":
         expect(codegen).to_contain("not self.defined_locals.has(return_local_id)")
         expect(codegen).to_contain("val val_str = \"%l" + "{" + "return_local_id}\"")
         expect(codegen).to_contain("val ret_ty = self.valid_llvm_type(return_type_text)")
-        expect(codegen).to_contain("self.builder.emit_ret(ret_ty, self.ret_value_for_type(ret_ty, val_str))")
-        expect(codegen).to_contain("materialize any required value cast before this edge")
+        expect(codegen).to_contain("val ret_val = self.value_as_type_signed(val_str, ret_src_ty, ret_ty, ret_src_unsigned)")
+        expect(codegen).to_contain("self.builder.emit_ret(ret_ty, ret_val)")
         expect(translator.contains("fn bootstrap_return_decision(local_id: i64) -> i64:")).to_equal(false)
         expect(translator.contains("fn bootstrap_return_type_text() -> text:")).to_equal(false)
         expect(translator.contains("fn bootstrap_return_local_value_text(local_id: i64) -> text:")).to_equal(false)
