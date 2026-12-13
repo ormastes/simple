@@ -1,0 +1,30 @@
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn frame_run(src: text) -> text:
+    val module = parse_full_frontend(src, "frame_main.spl", "frame_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("frame_main.spl")
+    val hir = lowering.lower_module(module)
+    expect(lowering.errors.len()).to_equal(0)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "HIR interpreter lexical frames":
+    it "keeps caller locals private during global index stores":
+        expect(frame_run("var a: [i64] = [1, 2, 3]\n\nfn touch():\n    a[0] = 50\n    a[1] = 60\n\nfn read_g() -> [i64]:\n    a\n\nfn caller() -> i64:\n    var a = [7, 8, 9]\n    touch()\n    val g = read_g()\n    if a[0] != 7 or a[1] != 8 or a[2] != 9:\n        return 1\n    if g[0] != 50 or g[1] != 60 or g[2] != 3:\n        return 2\n    0\n\nfn main() -> i64:\n    val result = caller()\n    result * 100 + a[0]\n")).to_equal("int:50")
+
+    it "resolves assignments and default arguments in the callee":
+        expect(frame_run("var g = 3\n\nfn change(n: i64 = g):\n    g = n + 1\n\nfn caller() -> i64:\n    var g = 8\n    change()\n    g\n\nfn main() -> i64:\n    val local = caller()\n    local * 10 + g\n")).to_equal("int:84")
+
+    it "captures lexical locals and leaves unrelated global reads visible":
+        expect(frame_run("var g = 4\n\nfn read() -> i64:\n    val x = 3\n    val captured = \\: x * 10 + g\n    captured()\n\nfn main() -> i64:\n    var g = 7\n    var x = 8\n    read()\n")).to_equal("int:34")

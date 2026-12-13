@@ -750,7 +750,7 @@ impl InterpreterBackendImpl:
         # AOP hook (task #31): weave declarative `on pc{...} use ... before`
         # advice for interpreted calls. See interpreter_aop_weave.spl.
         val frame_depth = ctx.env.scope_depth()
-        ctx.env.push_scope()
+        val caller_base = ctx.env.enter_frame()
 
         # Bind parameters
         val n_params = fn_.params.len()
@@ -769,11 +769,11 @@ impl InterpreterBackendImpl:
                 match self.eval_expr(param.default, ctx):
                     case Ok(dv): dv
                     case Err(e):
-                        ctx.env.truncate_scopes(frame_depth)
+                        ctx.env.leave_frame(frame_depth, caller_base)
                         decrement_recursion_depth()
                         return Err(e)
             else:
-                ctx.env.truncate_scopes(frame_depth)
+                ctx.env.leave_frame(frame_depth, caller_base)
                 decrement_recursion_depth()
                 return Err(BackendError.runtime_error("missing argument for parameter {param.name}", Some(fn_.span)))
 
@@ -791,7 +791,7 @@ impl InterpreterBackendImpl:
                 if e.kind == BackendErrorKind.ControlFlow and e.message == "return":
                     result = e.ctl_value ?? Value.Nil
                 else:
-                    ctx.env.truncate_scopes(frame_depth)
+                    ctx.env.leave_frame(frame_depth, caller_base)
                     decrement_recursion_depth()
                     return Err(e)
 
@@ -812,7 +812,7 @@ impl InterpreterBackendImpl:
                             out_idx.push(j)
                             out_vals.push(final_v)
                 j = j + 1
-        ctx.env.pop_scope()
+        ctx.env.leave_frame(frame_depth, caller_base)
         decrement_recursion_depth()
         # AOP hook (task #31): weave after_success/after_error advice.
         if has_aop:
@@ -1040,7 +1040,7 @@ impl InterpreterBackendImpl:
         if args.len() < n_params:
             return Err(BackendError.runtime_error("missing argument for parameter", None))
         val frame_depth = ctx.env.scope_depth()
-        ctx.env.push_scope()
+        val caller_base = ctx.env.enter_frame()
 
         # Captures already use the environment's stable text keys.
         if closure.captures.len() > 0:
@@ -1063,12 +1063,10 @@ impl InterpreterBackendImpl:
                 if e.kind == BackendErrorKind.ControlFlow and e.message == "return":
                     result = e.ctl_value ?? Value.Nil
                 else:
-                    ctx.env.truncate_scopes(frame_depth)
+                    ctx.env.leave_frame(frame_depth, caller_base)
                     return Err(e)
 
-        if ctx.env.scope_depth() != frame_depth + 1:
-            ctx.env.truncate_scopes(frame_depth + 1)
-        ctx.env.pop_scope()
+        ctx.env.leave_frame(frame_depth, caller_base)
         Ok(result)
 
     fn call_spec_catch_panic(args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
