@@ -28,9 +28,10 @@ void rt_text_slice_audit_note(void) {}
 void rt_value_bool(void) {}
 #endif
 
-#define CHECK(c, rc) do { if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); return rc; } } while (0)
+#define CHECK(c, rc) do { if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); return rc; } ++checks; } while (0)
 
 int main(int argc, char** argv) {
+    int checks = 0;
     if (argc != 2) return 90;
     char path[1024];
     snprintf(path, sizeof(path), "%s/trace.bin", argv[1]);
@@ -56,5 +57,6 @@ int main(int argc, char** argv) {
     CHECK(n == 192, 9);
     CHECK(memcmp(got, a, 96) == 0, 10);
     CHECK(memcmp(got + 96, b, 96) == 0, 11);
+    printf("MEM_TRACE_APPEND_PASS checks=%d\n", checks);
     return 0;
 }
