@@ -3285,6 +3285,7 @@ impl<M: Module> CodegenBackend<M> {
             .filter(|func| !func.blocks.is_empty())
             .map(|func| func.name.clone())
             .collect();
+        super::closure_abi::check_definitions(&self.runtime_funcs, &locally_defined_names)?;
         if !Self::can_omit_runtime_imports(mir, &functions) || module_init_trace_enabled() {
             if native_trace {
                 eprintln!(
@@ -4011,12 +4012,11 @@ impl<M: Module> CodegenBackend<M> {
                     .runtime_funcs
                     .get("rt_closure_new")
                     .ok_or_else(|| BackendError::ModuleError("rt_closure_new not declared".into()))?;
-                let new_ref = self.module.declare_func_in_func(new_id, builder.func);
+                let create = super::closure_abi::ClosureOp::Create.bind(&mut self.module, &mut builder, &self.runtime_funcs, new_id);
                 let boxed_ref = self.module.declare_func_in_func(boxed_id, builder.func);
                 let addr = builder.ins().func_addr(types::I64, boxed_ref);
                 let count = builder.ins().iconst(types::I32, 0);
-                let call = builder.ins().call(new_ref, &[addr, count]);
-                let closure = builder.inst_results(call)[0];
+                let closure = create.emit(&mut builder, &[addr, count]);
                 // Todo 1124: the thunk's boundary facts, as a `GlobalLoad`
                 // of the function stamps them (`global_init_function_facts`).
                 if let Some(&word) = init_function_facts.get(global_name.as_str()) {

@@ -1016,10 +1016,10 @@ pub fn compile_function_body<M: Module>(
             // bit-preserving — exactly the bits `rt_closure_set_capture` seated
             // in `compile_closure_create`.
             let get_capture_id = runtime_funcs["rt_closure_get_capture"];
-            let get_capture_ref = module.declare_func_in_func(get_capture_id, builder.func);
+            let get_capture = crate::codegen::closure_abi::ClosureOp::GetCapture.bind(module, &mut builder, runtime_funcs, get_capture_id);
             for (idx, local_index) in meta.lambda_capture_local_indices.iter().enumerate() {
                 let idx_val = builder.ins().iconst(types::I32, idx as i64);
-                let val = if !fam_arrays && !baremetal {
+                let val = if !fam_arrays && !baremetal && matches!(get_capture, crate::codegen::closure_abi::ClosureCall::Direct(_)) {
                     let hdr_block = builder.create_block();
                     let load_block = builder.create_block();
                     let slow_block = builder.create_block();
@@ -1054,16 +1054,14 @@ pub fn compile_function_body<M: Module>(
 
                     builder.switch_to_block(slow_block);
                     builder.seal_block(slow_block);
-                    let cap_call = adapted_call(&mut builder, get_capture_ref, &[closure_param, idx_val]);
-                    let slow_val = builder.inst_results(cap_call)[0];
+                    let slow_val = get_capture.emit(&mut builder, &[closure_param, idx_val]);
                     builder.ins().jump(done_block, &[slow_val]);
 
                     builder.switch_to_block(done_block);
                     builder.seal_block(done_block);
                     builder.block_params(done_block)[0]
                 } else {
-                    let cap_call = adapted_call(&mut builder, get_capture_ref, &[closure_param, idx_val]);
-                    builder.inst_results(cap_call)[0]
+                    get_capture.emit(&mut builder, &[closure_param, idx_val])
                 };
                 let var = if let Some(&var) = variables.get(local_index) {
                     var

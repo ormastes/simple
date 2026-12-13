@@ -753,6 +753,7 @@ impl CompilerPipeline {
             crate::optimizations::NativeOptimizationLevel::Standard,
             None,
             simple_common::target::TargetCpu::portable_artifact_default_for_arch(Target::host().arch),
+            None,
         )?;
 
         // 10. Wrap object code in SMF format. Generic functions are lowered
@@ -924,6 +925,7 @@ impl CompilerPipeline {
             crate::optimizations::NativeOptimizationLevel::Standard,
             None,
             simple_common::target::TargetCpu::portable_artifact_default_for_arch(target.arch),
+            None,
         )?;
 
         // 10. For WASM targets, link into a complete module; otherwise wrap in SMF
@@ -1049,6 +1051,7 @@ impl CompilerPipeline {
             options.opt_level,
             options.backend,
             options.cpu.clone(),
+            None,
         )?;
 
         // Build native binary
@@ -1304,6 +1307,7 @@ impl CompilerPipeline {
             options.opt_level,
             options.backend,
             options.cpu.clone(),
+            options.capsule.as_deref(),
         )?;
 
         // Build native binary

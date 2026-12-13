@@ -25,6 +25,7 @@ impl CompilerPipeline {
         opt_level: NativeOptimizationLevel,
         backend_preference: Option<NativeCodegenBackend>,
         cpu: TargetCpu,
+        verified_c_capsule: Option<&crate::linker::NativeCapsule>,
     ) -> Result<Vec<u8>, CompileError> {
         // Coverage module is complete and available via SIMPLE_COVERAGE env var
         let coverage_enabled = crate::coverage::is_coverage_enabled();
@@ -37,6 +38,9 @@ impl CompilerPipeline {
                 // During bootstrap, emit the entry module without mangling so the linker
                 // sees a public main symbol.
                 codegen.set_entry_module(true);
+                if let Some(capsule) = verified_c_capsule {
+                    codegen.use_verified_c_closure_abi(capsule).map_err(|e| CompileError::Codegen(e.to_string()))?;
+                }
                 codegen
                     .compile_module(mir_module)
                     .map_err(|e| CompileError::Codegen(format!("{e}")))

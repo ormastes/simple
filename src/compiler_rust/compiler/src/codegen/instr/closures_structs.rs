@@ -618,9 +618,9 @@ pub(crate) fn compile_closure_create<M: Module>(
         .map_or(0, |facts| facts.borrowed_text_word);
     let closure_val = if text_word != 0 {
         let word = builder.ins().iconst(types::I64, i64::from(text_word));
-        call_runtime_3(ctx, builder, "rt_closure_new_text_borrow", fn_addr, count_val, word)
+        crate::codegen::closure_abi::ClosureOp::CreateTextBorrow.emit(ctx, builder, &[fn_addr, count_val, word])
     } else {
-        call_runtime_2(ctx, builder, "rt_closure_new", fn_addr, count_val)
+        crate::codegen::closure_abi::ClosureOp::Create.emit(ctx, builder, &[fn_addr, count_val])
     };
     if facts_word != 0 {
         let word = builder.ins().iconst(types::I64, facts_word);
@@ -642,7 +642,7 @@ pub(crate) fn compile_closure_create<M: Module>(
     for (i, cap) in captures.iter().enumerate() {
         let cap_val = get_vreg_or_default(ctx, builder, cap);
         let idx_val = builder.ins().iconst(types::I32, i as i64);
-        call_runtime_3(ctx, builder, "rt_closure_set_capture", closure_val, idx_val, cap_val);
+        crate::codegen::closure_abi::ClosureOp::SetCapture.emit(ctx, builder, &[closure_val, idx_val, cap_val]);
     }
 
     ctx.vreg_values.insert(dest, closure_val);
