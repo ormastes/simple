@@ -232,3 +232,32 @@ Regression spec: `test/01_unit/compiler/hir/package_init_export_sibling_bare_nam
 non-sibling).
 
 Close only after a full-CLI admit matrix passes with this change.
+
+## Recurrence in the 20c3a4a admit run, and why fcaff3c closes it (2026-12-13)
+
+The `20c3a4a` admit run (which carries #16545) failed the same way:
+`compiler_cli_build.log:87517` names `source_index=3437 target_index=1209
+inspected_edges=7`, `source=src/lib/common/diagnostics/__init__.spl`,
+`target=src/compiler/00.common/diagnostics/severity.spl`. Both severity files
+were registered in that unit (`phase2:surface:file:released` rows seq 1201 and
+1532), so the lib sibling was present. The 7th edge is the first export route
+(six braced re-exports become imports first), i.e. `export severity.Severity`.
+
+Root cause: at `20c3a4a`, `module_surface_resolve_export_sibling_key`
+(`src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl`, init
+branch) returned `module_surface_resolve_relative_key(registry, surface,
+".severity")` unchecked whenever it was non-empty. That early return ran
+before the #16545 fail-closed block, so a relative key naming another file
+bypassed it. The Stage 2 binary resolved that key to the compiler copy. The
+seed interpreter does not: six naming variants (lib/std spellings, a bare
+`severity` alias, the real SCV snapshot paths) all route to the lib sibling on
+both `20c3a4a` and `fcaff3c`. So the wrong key is native-only, consistent with
+the known Stage 2 transient-scope name-cache class (`module_path_naming.spl`
+`_module_logical_name_cache` note).
+
+`fcaff3c` (#16563) already removes the bypass. The init branch accepts a
+candidate only when its surface `canonical_path` equals `<dir>/<q>.spl` or
+`<dir>/<q>/__init__.spl`. Every other target then passes through the #16545
+check, which rejects a non-sibling whenever the sibling exists on disk. A
+wrong name can no longer select another file. No further code change: the
+remaining proof is a full-CLI admit run at `fcaff3c` or later.
