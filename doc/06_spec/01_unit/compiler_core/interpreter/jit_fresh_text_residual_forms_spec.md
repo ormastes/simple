@@ -384,9 +384,9 @@ STASH = []
 val before_keep = live_strings()
 expect(local_slice_kept(source, 4)).to_equal(4)
 expect(live_strings() - before_keep >= 4).to_equal(true)
-val sc = ShadowCount(s: "x" + "yz")
+val field = "x" + "yz"
 val before_user = live_strings()
-val size = local_user_slice(sc)
+val size = local_user_slice(field)
 val after_user = live_strings()
 expect(size).to_equal(3)
 expect(after_user >= before_user).to_equal(true)
