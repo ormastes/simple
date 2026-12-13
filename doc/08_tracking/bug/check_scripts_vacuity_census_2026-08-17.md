@@ -459,3 +459,16 @@ Four SCV driver controls covered empty expectations and partial command
 results. Seven font inventory controls stopped at compiler invocation.
 Six link-plan controls used compiled fixture objects. Full SCV execution,
 font raster parity and live GPU execution were outside these controls.
+
+## 2026-12-14 Provider, policy, kernel matrix and bootstrap inventories
+
+Five findings remain outside the unchanged baseline in TODO 1277. The
+self-review policy check passed with Node 22 and 861 local files. Ten
+kernel matrix controls, eight provider controls and thirteen bootstrap
+inventory and SDK cases passed. A real object with a receiver reference
+and an unreadable symbol table exercised the object checks. These controls
+do not run a Windows build, kernel matrix or full six-root compiler job.
+
+The separate receiver admission contract still fails on the missing
+LLVM probe call in bootstrap-from-scratch.sh. The base revision lacks
+that call too. TODO 1281 tracks bootstrap integration and provenance.

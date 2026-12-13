@@ -113,9 +113,16 @@ shasum -a 256 "$producer" "$kernel_manifest" src/compiler/simple.sdn \
     test/fixtures/bootstrap_six_roots/focused_harness.spl > "$fixture/inputs.sha256"
 # Include symlinked archives/providers because compatible runtime directories
 # may be staging views. Hashes record supplied bytes, not an admission claim.
+inventory_error() { echo "ERROR — nothing was checked ($*)" >&2; exit 2; }
 find -L "$runtime" -type f \( -name '*.a' -o -name '*.so' -o -name '*.dylib' -o -name '*.dll' -o -name '*.lib' \) \
-    -exec shasum -a 256 {} + > "$fixture/runtime.sha256"
-[ -s "$fixture/runtime.sha256" ] || { echo 'no runtime archive/provider found' >&2; exit 2; }
+    -exec shasum -a 256 {} + > "$fixture/runtime.sha256.partial" ||
+    inventory_error "runtime enumeration or hash failed"
+providers=$(awk '
+    length($1) != 64 || $1 !~ /^[[:xdigit:]]+$/ || NF < 2 { exit 1 }
+    END { print NR }
+' "$fixture/runtime.sha256.partial") || inventory_error "invalid runtime provider digest"
+[ "$providers" -gt 0 ] || inventory_error "no runtime archive/provider found"
+mv "$fixture/runtime.sha256.partial" "$fixture/runtime.sha256" || inventory_error "cannot publish runtime hashes"
 # The bounded count also applies to downstream native work launched by harness.
 SIMPLE_NATIVE_BUILD_THREADS=$jobs
 SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap
@@ -193,4 +200,4 @@ SIMPLE_RUNTIME_PATH="$runtime" "$fixture/focused-harness" --legacy-five \
 "$fixture/legacy-five" > "$fixture/legacy-five-run.log" 2>&1
 actual=$(cat "$fixture/legacy-five-run.log")
 [ "$actual" = "six-root-result=24681357" ]
-echo 'PASS: focused sixth-root helper executed; omission and seventh root rejected; legacy five-root API executed'
+echo "PASS: files=$providers checked. Focused sixth-root helper executed; omission and seventh root rejected; legacy five-root API executed"

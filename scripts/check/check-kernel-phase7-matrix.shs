@@ -14,6 +14,28 @@ observe_runtime=0
 ci=0
 receipt_dir=${SIMPLE_PHASE7_RECEIPT_DIR:-$root/build/check/kernel-phase7}
 
+# Both evidence lookups require exactly one result. Never select from a
+# partial traversal, even if it happened to produce a single path.
+require_one_artifact() {
+  inventory=$1
+  label=$2
+  shift 2
+  if ! find "$@" -print >"$inventory"; then
+    echo "BLOCKED: incomplete $label lookup; nothing was checked" >&2
+    exit 2
+  fi
+  matches=$(wc -l <"$inventory") || exit 2
+  if [ "$matches" -eq 0 ]; then
+    echo "BLOCKED: missing $label; nothing was checked" >&2
+    exit 2
+  fi
+  [ "$matches" -eq 1 ] || {
+    echo "FAIL: expected exactly one $label" >&2
+    exit 1
+  }
+  echo "OK: $matches $label located" >&2
+}
+
 usage() {
   echo "usage: $0 [--policy=llvm-cranelift] [--coverage=atomic-apk-only] --mode=one-binary|dynload [--abi=v1] [--manifest=simple-sdn] [--execute|--observe-admitted-runtime] [--ci]" >&2
   exit 2
@@ -353,12 +375,8 @@ if [ "$execute" -eq 1 ]; then
         exit 1
       fi
       candidates=$work/$backend-candidates.txt
-      find "$work/$backend/full" -type f \( -name simple -o -name simple.exe \) \
-        -perm -111 2>/dev/null | LC_ALL=C sort >"$candidates"
-      [ "$(wc -l <"$candidates" | tr -d ' ')" -eq 1 ] || {
-        echo "FAIL: produced $backend row does not have exactly one full CLI candidate" >&2
-        exit 1
-      }
+      require_one_artifact "$candidates" "$backend full CLI candidate" \
+        "$work/$backend/full" -type f \( -name simple -o -name simple.exe \) -perm -111
       candidate=$(sed -n '1p' "$candidates")
       candidate=$(canonical_file "$candidate") || {
         echo "FAIL: produced $backend candidate is missing, symlinked, or non-canonical" >&2
@@ -386,12 +404,8 @@ if [ "$execute" -eq 1 ]; then
         exit 1
       }
       composition_receipts=$work/$backend-composition-receipts.txt
-      find "$work/$backend" -name stage2-stage3-k1-composition.env -type f \
-        2>/dev/null | LC_ALL=C sort >"$composition_receipts"
-      [ "$(wc -l <"$composition_receipts" | tr -d ' ')" -eq 1 ] || {
-        echo "FAIL: produced $backend candidate lacks one authoritative K1 composition receipt" >&2
-        exit 1
-      }
+      require_one_artifact "$composition_receipts" "$backend K1 composition receipt" \
+        "$work/$backend" -name stage2-stage3-k1-composition.env -type f
       composition_receipt=$(sed -n '1p' "$composition_receipts")
       [ ! -L "$composition_receipt" ] && \
         [ "$(manifest_value schema "$composition_receipt")" = simple-bootstrap-k1-composition-receipt-v1 ] && \
@@ -496,10 +510,14 @@ if [ "$execute" -eq 1 ]; then
         exit 1
       }
       source_rewrite_gate=pass
-      if find "$(dirname "$probe")" -maxdepth 1 \
+      rewrite_artifact=$(find "$(dirname "$probe")" -maxdepth 1 \
           \( -name '.spipe_cov_*phase7_coverage_probe_spec.spl' -o \
              -name '.spipe_matchers_*phase7_coverage_probe_spec.spl' \) \
-          -print -quit | grep -q .; then
+          -print -quit) || {
+        echo "BLOCKED: incomplete source-rewrite lookup; nothing was checked" >&2
+        exit 2
+      }
+      if [ -n "$rewrite_artifact" ]; then
         echo "FAIL: source-rewrite artifact leaked from production runner" >&2
         exit 1
       fi

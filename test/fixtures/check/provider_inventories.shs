@@ -1,0 +1,60 @@
+#!/bin/sh
+# Check provider discovery without invoking native-build or claiming a six-root proof.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/bin" "$tmp/providers" "$tmp/empty"
+export REAL_FIND=$(command -v find)
+export REAL_NM=$(command -v nm)
+cat >"$tmp/bin/find" <<'FIND'
+#!/bin/sh
+"$REAL_FIND" "$@" || exit 7
+exit 9
+FIND
+cat >"$tmp/bin/nm" <<'NM'
+#!/bin/sh
+"$REAL_NM" "$@" || exit 7
+[ "${FAULT:-}" != nm ] || exit 9
+NM
+cat >"$tmp/producer" <<'PRODUCER'
+#!/bin/sh
+echo producer-reached
+exit 42
+PRODUCER
+chmod +x "$tmp/bin/"* "$tmp/producer"
+printf '%s\n' 'int rt_enum_discriminant(void) { return 0; }' >"$tmp/provider.c"
+cc -c "$tmp/provider.c" -o "$tmp/provider.o"
+ar rcs "$tmp/providers/good provider.a" "$tmp/provider.o"
+typed=scripts/check/check-typed-text-bootstrap-provider.shs
+six=scripts/check/check-focused-six-source-roots.shs
+cases=0
+check() {
+    expected=$1
+    pattern=$2
+    shift 2
+    rc=0
+    sh "$@" >"$tmp/log" 2>&1 || rc=$?
+    if [ "$rc" -ne "$expected" ] || ! grep -F "$pattern" "$tmp/log" >/dev/null; then
+        cat "$tmp/log" >&2
+        echo "FAIL expected $expected $pattern got $rc" >&2
+        exit 1
+    fi
+    cases=$((cases + 1))
+}
+PATH="$tmp/bin:$PATH" check 2 'nothing was checked' "$typed" "$tmp/providers"
+PATH="$tmp/bin:$PATH" check 2 'nothing was checked' "$six" "$tmp/producer" "$tmp/providers" --output="$tmp/failed"
+[ ! -e "$tmp/failed/runtime.sha256" ]
+rm "$tmp/bin/find"
+PATH="$tmp/bin:$PATH" FAULT=nm check 2 'nothing was checked' "$typed" "$tmp/providers"
+check 2 'nothing was checked' "$typed" "$tmp/empty"
+check 2 'nothing was checked' "$six" "$tmp/producer" "$tmp/empty" --output="$tmp/none"
+check 0 'PASS' "$typed" "$tmp/providers"
+check 1 'producer-reached' "$six" "$tmp/producer" "$tmp/providers" --output="$tmp/good"
+shasum -a 256 "$tmp/providers/good provider.a" >"$tmp/expected"
+cmp "$tmp/expected" "$tmp/good/runtime.sha256"
+printf '%s\n' 'int unrelated(void) { return 1; }' >"$tmp/other.c"
+cc -c "$tmp/other.c" -o "$tmp/other.o"
+ar rcs "$tmp/empty/other.a" "$tmp/other.o"
+check 1 'missing: rt_enum_discriminant' "$typed" "$tmp/empty"
+echo "PASS — $cases provider inventory cases checked"
