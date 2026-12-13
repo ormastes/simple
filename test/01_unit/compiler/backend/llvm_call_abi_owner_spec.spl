@@ -8,14 +8,14 @@ use compiler.hir.hir_types.{SymbolId}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instructions.*
 
-fn abi_function(id: i64, name: text, params: [MirType], returns: MirType, locals: [MirLocal], instructions: [MirInst], result: MirOperand?) -> MirFunction:
+fn abi_function(id: i64, name: text, params: [MirType], returns: MirType, locals: [MirLocal], instructions: [MirInst], result: MirOperand?, export_name: text = "") -> MirFunction:
     MirFunction(symbol: SymbolId(id: id), name: name,
         signature: MirSignature(params: params, return_type: returns, is_variadic: false), locals: locals,
         blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"), instructions: instructions,
             terminator: MirTerminator.Ret(result))], entry_block: BlockId.entry(), span: Span.empty(),
         generic_params: [], is_generic_template: false, specialization_of: nil, type_bindings: {},
         layout_phase: nil, is_kernel: false, gpu_target: "", gpu_backend_order: "",
-        is_export_c: false, export_name: "",
+        is_export_c: export_name != "", export_name: export_name,
         has_fast_math: false)
 
 fn abi_const(value: MirConstValue, type_: MirType) -> MirOperand:
@@ -158,3 +158,28 @@ describe "LLVM call ABI follows its declaration owner":
         expect(translator.translate_operand(tiny)).to_equal("@external_byte")
         expect(translator.lookup_function_return_type("external_byte")).to_equal("i8")
         expect(translator.lookup_function_return_unsigned("external_byte")).to_equal(true)
+
+    it "omits runtime declarations owned by a no-mangle provider's emitted symbols":
+        val result = abi_const(MirConstValue.Int(7), MirType.i64())
+        val array = abi_function(1, "rt_array_get", [], MirType.i64(), [], [], Some(result))
+        val string = abi_function(2, "rt_array_new", [], MirType.i64(), [], [], Some(result), "__simple_rt_string_byte_at")
+        val module = abi_module([array, string])
+        var translator = MirToLlvm.create(module.name, CodegenTarget.X86_64, nil)
+        translator.no_mangle = true
+        val ir = translator.translate_module_with_entry(module, false)
+        expect(ir).to_contain("define i64 @rt_array_get(")
+        expect(ir).to_contain("define i64 @__simple_rt_string_byte_at(")
+        expect(ir.contains("declare i64 @rt_array_get(")).to_equal(false)
+        expect(ir.contains("declare ptr @rt_array_get(")).to_equal(false)
+        expect(ir.contains("declare i64 @__simple_rt_string_byte_at(")).to_equal(false)
+        expect(ir).to_contain("declare ptr @rt_array_new(")
+
+    it "retains the external declaration when a regular module mangles its local definition":
+        val local = abi_function(1, "rt_array_new", [], MirType.i64(), [], [],
+            Some(abi_const(MirConstValue.Int(7), MirType.i64())))
+        val module = abi_module([local])
+        var translator = MirToLlvm.create(module.name, CodegenTarget.X86_64, nil)
+        translator.no_mangle = false
+        val ir = translator.translate_module_with_entry(module, false)
+        expect(ir).to_contain("define i64 @__simple_local_rt_array_new(")
+        expect(ir).to_contain("declare ptr @rt_array_new(")

@@ -615,34 +615,11 @@ impl MirTextCodegen for MirToLlvm:
         if bootstrap_debug:
             print "[llvm-translate] header"
         self.builder.emit_module_header()
-        if bootstrap_debug:
-            print "[llvm-translate] runtime"
-        self.emit_runtime_declarations()
-
         # Link order: @layout(phase=...) groups; identity without them.
         # --layout-optimize is CompileOptions.layout_optimize: the driver
         # stamps phases + the 4 KiB group alignment into MIR beforehand
         # (layout_optimize_module), so no process-wide flag is read here.
         val sorted_funcs = layout_link_order(mir_module_functions_sorted(module), false)
-
-        # DS3: line-table debug info. Emit the DWARF compile-unit header once,
-        # up front, keyed off the first function whose MIR span carries a
-        # real source file (begin_function's caller passes fn_.span for
-        # ordinary functions -- see mir_data.spl:62 / function_lowering.spl:123).
-        # Falls back to a synthetic "<module>.spl" name for the rare synthetic
-        # functions (module init, generic specializations) built with a nil/
-        # empty span. Per-function DISubprogram + !dbg attachment happens in
-        # translate_function.
-        if self.debug_info:
-            var dbg_source_file = ""
-            for fn_dbg in sorted_funcs:
-                if fn_dbg.span.file != "":
-                    dbg_source_file = fn_dbg.span.file
-                    break
-            if dbg_source_file == "":
-                dbg_source_file = "{module.name}.spl"
-            val (dbg_filename, dbg_directory) = debug_info_split_path(debug_info_prefix_map_path(dbg_source_file, cwd()))
-            self.builder.emit_debug_info_header(dbg_filename, dbg_directory)
 
         # Origin discriminator (see mir_call_ownership.spl): record which
         # runtime-owned names this module ALSO defines a local function
@@ -745,6 +722,39 @@ impl MirTextCodegen for MirToLlvm:
                 if fn_owner.simd_prefer_scalable:
                     self.fn_simd_prefer_scalable[fn_owner.name] = true
                     self.fn_simd_prefer_scalable[simd_sym] = true
+        # In a C-ABI provider, the preamble must leave each locally defined
+        # LLVM symbol to its definition. Resolve export names before comparing.
+        var runtime_provider_symbols: Dict<text, bool> = {}
+        if self.no_mangle:
+            if bootstrap_debug:
+                for i in 0..bootstrap_mir_function_count():
+                    runtime_provider_symbols[self.llvm_function_symbol_name(bootstrap_mir_function_name_at(i))] = true
+            else:
+                for fn_provider in sorted_funcs:
+                    runtime_provider_symbols[self.llvm_function_symbol_name(fn_provider.name)] = true
+        if bootstrap_debug:
+            print "[llvm-translate] runtime"
+        self.emit_runtime_declarations(runtime_provider_symbols)
+
+        # DS3: line-table debug info. Emit the DWARF compile-unit header once,
+        # up front, keyed off the first function whose MIR span carries a
+        # real source file (begin_function's caller passes fn_.span for
+        # ordinary functions -- see mir_data.spl:62 / function_lowering.spl:123).
+        # Falls back to a synthetic "<module>.spl" name for the rare synthetic
+        # functions (module init, generic specializations) built with a nil/
+        # empty span. Per-function DISubprogram + !dbg attachment happens in
+        # translate_function.
+        if self.debug_info:
+            var dbg_source_file = ""
+            for fn_dbg in sorted_funcs:
+                if fn_dbg.span.file != "":
+                    dbg_source_file = fn_dbg.span.file
+                    break
+            if dbg_source_file == "":
+                dbg_source_file = "{module.name}.spl"
+            val (dbg_filename, dbg_directory) = debug_info_split_path(debug_info_prefix_map_path(dbg_source_file, cwd()))
+            self.builder.emit_debug_info_header(dbg_filename, dbg_directory)
+
         # XRay fail-closed admission (design A.5): LLVM sleds are admitted for
         # Linux, Darwin (aarch64/x86_64), and Windows triples; mode 1 (exit sleds
         # without tail-exit sleds) has no LLVM spelling; the debug-only bootstrap
