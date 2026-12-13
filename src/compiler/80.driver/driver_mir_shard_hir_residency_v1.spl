@@ -34,7 +34,7 @@ use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolKin
 use compiler.hir.hir_symbol_table_methods.*
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.hir_codec_support.{HirCodecWriter}
-use compiler.hir.hir_codec_key_order.{hc_order_symbol_id_keys_v1}
+use compiler.hir.hir_codec_key_order.{hc_order_symbol_id_indices_v1}
 use compiler.hir.generated.hir_codec.{hc_enc_hir_module, hc_enc_hir_symbol}
 use compiler.hir.hir_definitions.{HirFunction, HirBlock, HirExpr, HirExprKind, HirClass, HirImpl}
 use compiler.common.diagnostics.span.{Span}
@@ -294,8 +294,7 @@ fn hir_signature_mentions_type_param_v1(function: HirFunction, module: HirModule
 # (trait_impl_lowering.spl default loop), so membership is the rule here.
 pub fn hir_module_generic_owner_methods_v1(module: HirModule) -> Dict<i64, bool>:
     var owned: Dict<i64, bool> = {}
-    for class_key in module.classes.keys():
-        val class_: HirClass = module.classes[class_key]
+    for class_ in module.classes.values():
         if class_.type_params.len() > 0 or class_.is_generic_template:
             for method_name in class_.methods.keys():
                 owned[class_.methods[method_name].id] = true
@@ -343,32 +342,35 @@ fn hir_function_body_present_v1(function: HirFunction) -> bool:
 # constants, trait default bodies and AOP advices are untouched. Idempotent.
 # `keep_forwarders`: see hir_function_keeps_body_in_module_v1.
 #
-# Keys are walked in codec order over the ORIGINAL key objects (the generated
-# encoder's walk, hc_order_symbol_id_keys_v1) and every row is read through
-# get(). A listed key whose row reads back absent means this dict cannot be
-# projected row by row; the module is returned whole (nothing dropped, -1
-# reported) instead of binding nil into a HirFunction. Stage 2 file-worker
-# units SIGSEGV'd here on a nil row of a decoded import (null+0x70 in
-# hir_function_keeps_body_in_module_v1, 2026-12-12).
+# keys() and values() use the same ordered slots of an unchanged dictionary.
+# Sort the slot indices once. Native copies of SymbolId can have a different
+# address, so looking a key back up can lose a valid decoded row. Preserve
+# the whole module if the snapshots are incomplete or a row really is absent.
 # reason: driver-internal arm state selecting the projection keep rule
 @allow(primitive_api)
 pub fn hir_module_interface_only_v1(module: HirModule, keep_forwarders: bool) -> (HirModule, i64):
     var functions: Dict<SymbolId, HirFunction> = {}
     var stripped = 0
     val generic_owner_methods = hir_module_generic_owner_methods_v1(module)
-    for key in hc_order_symbol_id_keys_v1(module.functions.keys()):
-        val row: HirFunction? = module.functions.get(key)
+    val keys = module.functions.keys()
+    val rows = module.functions.values()
+    if keys.len() != module.functions.len() or rows.len() != keys.len():
+        hir_interface_projection_row_miss_note_v1(module.name, module.functions.len())
+        return (module, -1)
+    for raw_index in hc_order_symbol_id_indices_v1(keys):
+        val index: i64 = raw_index
+        val row: HirFunction? = rows[index]
         if not row.?:
             hir_interface_projection_row_miss_note_v1(module.name, module.functions.len())
             return (module, -1)
         val function: HirFunction = row.unwrap()
         if hir_function_keeps_body_in_module_v1(function, module, generic_owner_methods, keep_forwarders) or
                 not hir_function_body_present_v1(function):
-            functions[key] = function
+            functions[keys[index]] = function
         else:
             var projected = function
             projected.body = hir_interface_placeholder_block_v1()
-            functions[key] = projected
+            functions[keys[index]] = projected
             stripped = stripped + 1
     var out = module
     out.functions = functions
