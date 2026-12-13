@@ -1,0 +1,34 @@
+#!/bin/sh
+# A producer can emit plausible records and then fail. The consumer must
+# reject that incomplete inventory before reading or writing a baseline.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin" "$tmp/scripts/check" "$tmp/src/app/cli"
+for sub in 70.backend 80.driver 10.frontend; do mkdir -p "$tmp/src/compiler/$sub"; done
+echo "fn sample(): 1" > "$tmp/src/app/cli/file.spl"
+export REAL_FIND=$(command -v find)
+export PROBE_ROOT=$tmp
+cat >"$tmp/bin/find" <<'FIND'
+#!/bin/sh
+case "$PWD:$1" in
+    "$PROBE_ROOT":src*) echo src/app/cli/file.spl ;;
+    *:"$PROBE_ROOT"/src*) echo "$PROBE_ROOT/src/app/cli/file.spl" ;;
+    *) exec "$REAL_FIND" "$@" ;;
+esac
+echo hit >"$PROBE_ROOT/injected"
+exit 9
+FIND
+chmod +x "$tmp/bin/find"
+for name in rt-host-map rt-pointer-ref-map unsafe-call-site-ratchet no-pid-keyed-build-artifacts; do
+    file=scripts/check/check-$name.shs
+    cp "$file" "$tmp/$file"
+    status=0
+    PATH="$tmp/bin:$PATH" sh "$tmp/$file" >"$tmp/report" 2>&1 || status=$?
+    [ -s "$tmp/injected" ] && [ "$status" = 2 ] && grep -Eq 'nothing was checked.*(enumeration|census)' "$tmp/report" || {
+        echo "FAIL: $name status=$status"; tail -3 "$tmp/report"; exit 1
+    }
+    rm "$tmp/injected"
+done
+echo "PASS: four guards rejected partial inventories"

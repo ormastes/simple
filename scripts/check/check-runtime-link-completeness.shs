@@ -155,32 +155,50 @@ fi
 mkdir -p "$WORK_DIR/obj"
 
 # --- required symbols --------------------------------------------------------
+# Options are newline-delimited. Never split a root on spaces or expand globs.
+scan_declarations() {
+    printf '%s\n' "$1" >"$WORK_DIR/roots"
+    : >"$2"
+    while IFS= read -r root; do
+        [ -n "$root" ] || continue
+        [ -e "$root" ] || die "decl root not found: $root"
+        rc=0
+        grep -rhoE '^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]+(rt|spl)_[A-Za-z0-9_]+' \
+            --include='*.spl' -- "$root" >"$WORK_DIR/declarations" || rc=$?
+        [ "$rc" -le 1 ] || die "cannot scan declarations: $root"
+        sed -E 's/.*fn[[:space:]]+//' "$WORK_DIR/declarations" >>"$2"
+    done <"$WORK_DIR/roots"
+    [ -s "$2" ] || die "nothing was checked: no runtime declarations in $1"
+}
+
 : >"$WORK_DIR/required.txt"
 if [ -n "$DECL_ROOTS" ]; then
-    for root in $DECL_ROOTS; do
-        [ -e "$root" ] || die "decl root not found: $root"
-        grep -rhoE '^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]+(rt|spl)_[A-Za-z0-9_]+' \
-            --include='*.spl' "$root" 2>/dev/null |
-            sed -E 's/.*fn[[:space:]]+//' >>"$WORK_DIR/required.txt" || true
-    done
+    scan_declarations "$DECL_ROOTS" "$WORK_DIR/required.txt"
 fi
 if [ -n "$OBJECT_DIRS" ]; then
-    for dir in $OBJECT_DIRS; do
+    printf '%s\n' "$OBJECT_DIRS" >"$WORK_DIR/dirs"
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
         [ -d "$dir" ] || die "object dir not found: $dir"
-        find "$dir" -type f \( -name '*.o' -o -name '*.obj' \) -print |
-            while IFS= read -r obj; do
-                "$NM" -u "$obj" 2>/dev/null | awk '{print $NF}'
-            done | sed -E 's/^_//' | grep -E '^(rt|spl)_' >>"$WORK_DIR/required.txt" || true
-    done
+        find "$dir" -type f \( -name '*.o' -o -name '*.obj' \) -print >"$WORK_DIR/objects" ||
+            die "cannot enumerate objects: $dir"
+        [ -s "$WORK_DIR/objects" ] || die "nothing was checked: no objects in $dir"
+        while IFS= read -r obj; do
+            "$NM" -u "$obj" >"$WORK_DIR/undefined" || die "cannot inspect object: $obj"
+            awk '{name=$NF; sub(/^_/, "", name); if (name ~ /^(rt|spl)_/) print name}' \
+                "$WORK_DIR/undefined" >>"$WORK_DIR/required.txt"
+        done <"$WORK_DIR/objects"
+    done <"$WORK_DIR/dirs"
 fi
+[ -s "$WORK_DIR/required.txt" ] || die "nothing was checked: no required runtime symbols"
 LC_ALL=C sort -u "$WORK_DIR/required.txt" -o "$WORK_DIR/required.txt"
 
 # --- defined symbols ---------------------------------------------------------
 RC=src/compiler/70.backend/backend/runtime_compiler.spl
 if [ -n "$RUNTIME_LIB" ]; then
     [ -f "$RUNTIME_LIB" ] || die "runtime lib not found: $RUNTIME_LIB"
-    "$NM" --defined-only -g "$RUNTIME_LIB" 2>/dev/null | awk 'NF>=3{print $NF}' |
-        sed -E 's/^_//' >"$WORK_DIR/defined.txt"
+    "$NM" --defined-only -g "$RUNTIME_LIB" >"$WORK_DIR/library.nm" || die "cannot inspect runtime lib: $RUNTIME_LIB"
+    awk 'NF>=3 {name=$NF; sub(/^_/, "", name); print name}' "$WORK_DIR/library.nm" >"$WORK_DIR/defined.txt"
 else
     SOURCES=$(awk '/^pub fn runtime_core_c_sources_v1/{f=1} f&&/^    \["runtime_native"/{print; exit}' "$RC" |
         grep -oE '"[^"]+"' | tr -d '"')
@@ -216,6 +234,12 @@ hosted_win32"
             _rlc_poll
         done
     }
+    # Bare wait does not convey each background worker's exit status.
+    : >"$WORK_DIR/inspect.failed"
+    inspect_object() {
+        "$NM" --defined-only -g "$1" >"$1.nm" &&
+            awk 'NF>=3{print $NF}' "$1.nm" >"$1.def"
+    }
     : >"$WORK_DIR/compile.failed"
     _pids=""
     for name in $SOURCES; do
@@ -225,13 +249,14 @@ hosted_win32"
         _rlc_throttle
         (
             if "$CC" $FLAGS "$src" -o "$obj" >"$obj.log" 2>&1; then
-                "$NM" --defined-only -g "$obj" 2>/dev/null | awk 'NF>=3{print $NF}' >"$obj.def"
+                inspect_object "$obj" || echo "$obj" >>"$WORK_DIR/inspect.failed"
                 if [ "$HOST_OS" = linux ]; then
                     case "$(basename "$obj" .o)" in
                         hosted_cocoa|hosted_win32) : >"$obj.undef" ;;
                         # ELF undefined weak functions and objects may remain without an owner.
-                        *) "$NM" -u "$obj" 2>/dev/null |
-                           awk 'NF >= 2 && $(NF - 1) ~ /^[wv]$/ { next } { print $NF }' >"$obj.undef" ;;
+                        *) "$NM" -u "$obj" >"$obj.nm" &&
+                           awk 'NF >= 2 && $(NF - 1) ~ /^[wv]$/ { next } { print $NF }' "$obj.nm" >"$obj.undef" ||
+                           echo "$obj" >>"$WORK_DIR/inspect.failed" ;;
                     esac
                 fi
             else
@@ -241,6 +266,7 @@ hosted_win32"
         _pids="$_pids $!"
     done
     wait
+    [ ! -s "$WORK_DIR/inspect.failed" ] || die "object inspection failed"
     if [ -s "$WORK_DIR/compile.failed" ]; then
         while IFS= read -r name; do
             printf 'COMPILE-FAILED %s\n' "$name" >&2
@@ -340,13 +366,7 @@ fi
 
 # --- closure-strict: what THIS platform's real link can define ----------------
 if [ "$CLOSURE_STRICT" = 1 ]; then
-    : >"$WORK_DIR/closure_required.txt"
-    for root in $CLOSURE_ROOTS; do
-        [ -e "$root" ] || die "closure root not found: $root"
-        grep -rhoE '^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]+(rt|spl)_[A-Za-z0-9_]+' \
-            --include='*.spl' "$root" 2>/dev/null |
-            sed -E 's/.*fn[[:space:]]+//' >>"$WORK_DIR/closure_required.txt" || true
-    done
+    scan_declarations "$CLOSURE_ROOTS" "$WORK_DIR/closure_required.txt"
     LC_ALL=C sort -u "$WORK_DIR/closure_required.txt" -o "$WORK_DIR/closure_required.txt"
     if [ -n "$RUNTIME_LIB" ]; then
         cp "$WORK_DIR/defined.txt" "$WORK_DIR/defined_native.txt"
@@ -380,7 +400,7 @@ if [ "$CLOSURE_STRICT" = 1 ]; then
             # shellcheck disable=SC2086
             (
                 if "$CC" $FLAGS "$src" -o "$obj" >"$obj.log" 2>&1; then
-                    "$NM" --defined-only -g "$obj" 2>/dev/null | awk 'NF>=3{print $NF}' >"$obj.def"
+                    inspect_object "$obj" || echo "$obj" >>"$WORK_DIR/inspect.failed"
                 else
                     printf 'NOTE: rust-lane C source %s does not compile on %s; counted as defining nothing here\n' "$name" "$HOST_OS" >&2
                 fi
@@ -388,11 +408,14 @@ if [ "$CLOSURE_STRICT" = 1 ]; then
             _pids="$_pids $!"
         done
         wait
+        [ ! -s "$WORK_DIR/inspect.failed" ] || die "Rust lane object inspection failed"
         cat "$WORK_DIR"/rlobj/*.o.def 2>/dev/null | sed -E 's/^_//' >>"$WORK_DIR/defined_native.txt"
         # Rust exports, honouring the nearest preceding #[cfg(...)] platform
         # attribute: windows/unix families, target_os = "...", and not(...).
-        find src/compiler_rust/runtime/src src/compiler_rust/native_all/src -name '*.rs' -print |
-            while IFS= read -r rs; do
+        find src/compiler_rust/runtime/src src/compiler_rust/native_all/src -name '*.rs' -print >"$WORK_DIR/rust-files" ||
+            die "cannot enumerate Rust exports"
+        [ -s "$WORK_DIR/rust-files" ] || die "nothing was checked: no Rust export sources"
+        while IFS= read -r rs; do
                 awk -v os="$HOST_OS" -v fam="$HOST_FAM" '
                     function admits(c,   inner, neg, hit) {
                         if (c == "") return 1
@@ -411,7 +434,7 @@ if [ "$CLOSURE_STRICT" = 1 ]; then
                         cfg = ""; next
                     }
                     { cfg = "" }' "$rs"
-            done >>"$WORK_DIR/defined_native.txt"
+        done <"$WORK_DIR/rust-files" >>"$WORK_DIR/defined_native.txt"
     fi
     LC_ALL=C sort -u "$WORK_DIR/defined_native.txt" -o "$WORK_DIR/defined_native.txt"
     LC_ALL=C comm -23 "$WORK_DIR/closure_required.txt" "$WORK_DIR/defined_native.txt" >"$WORK_DIR/missing_closure.txt"
@@ -446,4 +469,5 @@ if [ "$MISS" -gt 0 ] || [ "$CMISS" -gt 0 ] || [ "$IMISS" -gt 0 ]; then
     printf 'STATUS: FAIL\n'
     exit 1
 fi
+echo "PASS: $REQ distinct required runtime symbols checked"
 printf 'STATUS: PASS\n'
