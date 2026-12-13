@@ -54,7 +54,7 @@ use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native, file_atom
 use std.nogc_sync_mut.io.file_bytes.{file_create_excl_raw, file_read_borrowed_bytes}
 use std.nogc_sync_mut.io_runtime.{rename_path as io_rename_path, thread_sleep as io_thread_sleep,
     time_now_monotonic_ms as io_time_now_monotonic_ms, shell_exec as io_shell_exec, hash_text as io_hash_text}
-use std.nogc_sync_mut.sffi.env.{env_cwd_nullable_raw}
+use std.nogc_sync_mut.sffi.env.{env_cwd_nullable_raw, env_get_unchecked}
 use std.sffi.system_env_core.{env_get_i64 as sffi_env_get_i64}
 use std.common.crypto.crc32.{crc32}
 use std.nogc_sync_mut.simd.{has_avx2, has_sse, has_neon, has_rvv}
@@ -70,6 +70,10 @@ use std.common.math.math.{
 use std.nogc_sync_mut.io.math.{
     math_acos, math_asin, math_atan, math_atan2, math_ceil, math_cosh,
     math_floor, math_log, math_log10, math_log2, math_sinh, math_tanh
+}
+use std.nogc_sync_mut.ptr.raw.{
+    raw_alloc, raw_free, rt_ptr_write_u8, rt_ptr_read_u8,
+    raw_read_u32s, rt_write_u32s_to_raw, rt_ptr_write_i64
 }
 
 fn _interp_abi_f64(v: Value) -> f64?:
@@ -1022,6 +1026,475 @@ fn interpreter_cuda_abi(name: text, args: [Value]) -> Result<Value, BackendError
         return Some(Ok(Value.String("")))
     Some(Ok(Value.Int(-3)))
 
+@unsafe(reason: "lazy Vulkan provider DSO admission for HIR interpreter", capabilities: [ffi])
+extern fn spl_dlopen(path: text) -> i64
+@unsafe(reason: "lazy Vulkan provider symbol lookup", capabilities: [ffi, raw_ptr])
+extern fn spl_dlsym(handle: i64, name: text) -> i64
+@unsafe(reason: "untyped scalar Vulkan provider call", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
+@unsafe(reason: "lazy Vulkan/WFFI library close for HIR interpreter", capabilities: [ffi])
+extern fn spl_dlclose(handle: i64) -> i64
+
+# Dynamic Vulkan provider loader for the pure-Simple HIR interpreter.
+# Routing rt_vulkan_* through spl_dlopen/spl_dlsym/spl_wffi_call_i64 against
+# libsimple_vulkan_runtime_provider_v1 avoids static undefined-symbol link
+# errors in native-build targets whose runtime lacks --features vulkan while
+# executing real hardware Vulkan whenever the provider DSO is available.
+var _vk_interp_provider_checked: bool = false
+var _vk_interp_provider_handle: i64 = 0
+var _vk_interp_sym_cache: Dict<text, i64> = {}
+
+@unsafe(reason: "lazy Vulkan provider DSO admission", capabilities: [ffi])
+fn _vk_interp_provider() -> i64:
+    if _vk_interp_provider_checked:
+        return _vk_interp_provider_handle
+    _vk_interp_provider_checked = true
+    val env_path = env_get_unchecked("SIMPLE_VULKAN_PROVIDER_PATH") ?? ""
+    var candidates: [text] = []
+    if env_path != "":
+        candidates.push(env_path)
+    candidates.push("build/providers/libsimple_vulkan_runtime_provider_v1.so")
+    candidates.push("libsimple_vulkan_runtime_provider_v1.so")
+    candidates.push("/usr/local/lib/libsimple_vulkan_runtime_provider_v1.so")
+    for path in candidates:
+        val h = unsafe(capabilities: [ffi]): spl_dlopen(path)
+        if h > 0:
+            _vk_interp_provider_handle = h
+            return h
+    0
+
+@unsafe(reason: "resolve cached symbol from Vulkan runtime provider DSO", capabilities: [ffi, raw_ptr])
+fn _vk_interp_sym(name: text) -> i64:
+    val cached = _vk_interp_sym_cache.get(name)
+    if cached.is_some():
+        return cached.unwrap()
+    val handle = _vk_interp_provider()
+    if handle <= 0:
+        _vk_interp_sym_cache[name] = 0
+        return 0
+    val fp = unsafe(capabilities: [ffi, raw_ptr]): spl_dlsym(handle, name)
+    val resolved = if fp > 0: fp else: 0
+    _vk_interp_sym_cache[name] = resolved
+    resolved
+
+@unsafe(reason: "invoke scalar Vulkan provider entry point via WFFI", capabilities: [ffi, raw_ptr])
+fn _vk_interp_call(sym_name: text, args: [i64], unavailable: i64) -> i64:
+    val fp = _vk_interp_sym(sym_name)
+    if fp <= 0:
+        return unavailable
+    unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fp, args, args.len())
+
+@unsafe(reason: "read borrowed C string returned by Vulkan runtime provider", capabilities: [ffi, raw_ptr])
+fn _vk_interp_read_cstr(ptr: i64, max_len: i64) -> text:
+    if ptr <= 0 or max_len <= 0:
+        return ""
+    var bytes: [u8] = []
+    var i: i64 = 0
+    while i < max_len:
+        val b = rt_ptr_read_u8(ptr, i)
+        if b <= 0:
+            break
+        bytes.push(b as u8)
+        i = i + 1
+    if bytes.len() == 0:
+        return ""
+    match bytes_to_text_checked(bytes):
+        case Ok(s): s
+        case Err(_): ""
+
+fn _vk_abi_int_or_bool(name: text, args: [Value], count: i64) -> Result<[i64], BackendError>:
+    if args.len() != count:
+        return Err(BackendError.runtime_error("{name} takes {count} argument(s)", None))
+    var out: [i64] = []
+    for arg in args:
+        match arg:
+            case Value.Int(v): out.push(v)
+            case Value.Bool(b): out.push(if b: 1 else: 0)
+            case _: return Err(BackendError.type_error("{name} arguments must be integer or bool", None))
+    Ok(out)
+
+fn _vk_abi_u32s(v: Value) -> [u32]?:
+    var words: [u32] = []
+    match v:
+        case Value.Array(items):
+            for item in items:
+                match item:
+                    case Value.Int(n):
+                        if n < 0 or n > 4294967295:
+                            return None
+                        words.push(n as u32)
+                    case _: return None
+        case _: return None
+    Some(words)
+
+fn _vk_abi_i64s(v: Value) -> [i64]?:
+    var ints: [i64] = []
+    match v:
+        case Value.Array(items):
+            for item in items:
+                match item:
+                    case Value.Int(n): ints.push(n)
+                    case _: return None
+        case _: return None
+    Some(ints)
+
+@unsafe(reason: "allocate transient native byte buffer for Vulkan raw SFFI handoff", capabilities: [ffi, raw_ptr])
+fn _vk_abi_write_bytes_raw(bytes: [u8]) -> i64:
+    val n = bytes.len()
+    if n <= 0:
+        return 0
+    val addr = raw_alloc(n)
+    if addr <= 0:
+        return 0
+    var i: i64 = 0
+    while i < n:
+        rt_ptr_write_u8(addr, i, bytes[i] as i64)
+        i = i + 1
+    addr
+
+@unsafe(reason: "allocate transient NUL-terminated C string for Vulkan raw SFFI handoff", capabilities: [ffi, raw_ptr])
+fn _vk_abi_write_cstr_raw(s: text) -> (i64, i64):
+    val bytes = s.bytes()
+    val alloc_size = bytes.len() + 1
+    val addr = raw_alloc(alloc_size)
+    if addr <= 0:
+        return (0, 0)
+    var i: i64 = 0
+    while i < bytes.len():
+        rt_ptr_write_u8(addr, i, bytes[i] as i64)
+        i = i + 1
+    rt_ptr_write_u8(addr, bytes.len(), 0)
+    (addr, alloc_size)
+
+# Scalar rt_vulkan_* table: returns (arity, is_bool_return, unavailable_sentinel, symbol_override)
+# Returns arity < 0 when `name` is not a scalar fixed-arity rt_vulkan_* function.
+fn _vk_abi_scalar_entry(name: text) -> (i64, bool, i64, text):
+    # 0-arg bool
+    if (name == "rt_vulkan_is_available" or name == "rt_vulkan_init" or name == "rt_vulkan_shutdown" or
+            name == "rt_vulkan_wait_idle" or name == "rt_vulkan_dependency_quarantine_lock" or
+            name == "rt_vulkan_dependency_quarantine_unlock"):
+        return (0, true, 0, name)
+    # 0-arg i64
+    if name == "rt_vulkan_get_device" or name == "rt_vulkan_selected_device_index":
+        return (0, false, -1, name)
+    if (name == "rt_vulkan_device_count" or name == "rt_vulkan_selected_device_driver_identity_hash" or
+            name == "rt_vulkan_begin_compute" or name == "rt_vulkan_begin_graphics" or
+            name == "rt_vulkan_fence_submission_supported" or name == "rt_vulkan_accepted_compute_submit_count" or
+            name == "rt_vulkan_device_uuid_identity" or name == "rt_vulkan_supports_external_interop" or
+            name == "rt_vulkan_create_external_semaphore" or name == "rt_vulkan_async_session_supported" or
+            name == "rt_vulkan_provider_is_available" or name == "rt_vulkan_provider_device_count"):
+        return (0, false, 0, name)
+    # 1-arg bool
+    if (name == "rt_vulkan_select_device" or name == "rt_vulkan_free_buffer" or
+            name == "rt_vulkan_destroy_shader" or name == "rt_vulkan_destroy_pipeline" or
+            name == "rt_vulkan_destroy_descriptor_set" or name == "rt_vulkan_cmd_compute_barrier" or
+            name == "rt_vulkan_end_compute" or name == "rt_vulkan_discard_command" or
+            name == "rt_vulkan_submit_and_wait" or name == "rt_vulkan_destroy_fence" or
+            name == "rt_vulkan_destroy_semaphore" or name == "rt_vulkan_end_graphics" or
+            name == "rt_vulkan_discard_graphics_command" or name == "rt_vulkan_destroy_render_pass" or
+            name == "rt_vulkan_destroy_graphics_pipeline" or name == "rt_vulkan_destroy_image" or
+            name == "rt_vulkan_destroy_sampler" or name == "rt_vulkan_destroy_framebuffer" or
+            name == "rt_vulkan_destroy_swapchain" or name == "rt_vulkan_end_render_pass_gfx"):
+        return (1, true, 0, name)
+    # 1-arg i64
+    if (name == "rt_vulkan_async_session_acquire" or name == "rt_vulkan_async_session_cancel" or
+            name == "rt_vulkan_async_session_in_flight" or name == "rt_vulkan_async_session_published_sequence" or
+            name == "rt_vulkan_async_session_recover" or name == "rt_vulkan_async_session_abandon_device" or
+            name == "rt_vulkan_async_session_snapshot" or name == "rt_vulkan_export_buffer_fd" or
+            name == "rt_vulkan_export_semaphore_fd"):
+        return (1, false, -1, name)
+    if (name == "rt_vulkan_device_memory" or name == "rt_vulkan_selected_device_core_api_versions_v1" or
+            name == "rt_vulkan_selected_device_compute_queue_v1" or name == "rt_vulkan_selected_device_fp32_controls_v1" or
+            name == "rt_vulkan_create_descriptor_set" or name == "rt_vulkan_submit_and_wait_fence" or
+            name == "rt_vulkan_submit_no_wait" or name == "rt_vulkan_submit_graphics_and_wait_fence" or
+            name == "rt_vulkan_create_sampler" or name == "rt_vulkan_create_font_sampler" or
+            name == "rt_vulkan_last_present_copy_bytes" or name == "rt_vulkan_last_present_copy_rects" or
+            name == "rt_vulkan_async_session_create" or name == "rt_vulkan_async_session_close" or
+            name == "rt_vulkan_async_session_capacity"):
+        return (1, false, 0, name)
+    # 2-arg bool
+    if (name == "rt_vulkan_bind_pipeline" or name == "rt_vulkan_bind_descriptors" or
+            name == "rt_vulkan_wait_fence" or name == "rt_vulkan_bind_graphics_pipeline" or
+            name == "rt_vulkan_bind_vertex_buffer" or name == "rt_vulkan_bind_index_buffer" or
+            name == "rt_vulkan_draw" or name == "rt_vulkan_draw_indexed"):
+        return (2, true, 0, name)
+    # 2-arg i64
+    if (name == "rt_vulkan_async_session_command" or name == "rt_vulkan_async_session_submit" or
+            name == "rt_vulkan_async_session_poll" or name == "rt_vulkan_async_session_retire"):
+        return (2, false, -1, name)
+    if (name == "rt_vulkan_alloc_buffer" or name == "rt_vulkan_alloc_external_buffer" or
+            name == "rt_vulkan_compile_spirv_raw" or name == "rt_vulkan_selected_device_compute_limits_v1" or
+            name == "rt_vulkan_selected_device_resource_bounds_v1" or name == "rt_vulkan_async_session_static_origin_v1" or
+            name == "rt_vulkan_async_session_create_with_wait" or name == "rt_vulkan_async_session_receipt"):
+        return (2, false, 0, name)
+    # 3-arg bool / i64
+    if name == "rt_vulkan_bind_buffer" or name == "rt_vulkan_copy_buffer":
+        return (3, true, 0, name)
+    if name == "rt_vulkan_readback_u32_array_checksum":
+        return (3, false, -1, "rt_vulkan_readback_u32_checksum_only")
+    if name == "rt_vulkan_async_session_snapshot_word":
+        return (3, false, -1, name)
+    if (name == "rt_vulkan_submit_with_semaphores" or name == "rt_vulkan_init_headless_present" or
+            name == "rt_vulkan_init_window_present" or name == "rt_vulkan_create_offscreen_render_pass"):
+        return (3, false, 0, name)
+    # 4-arg bool / i64
+    if (name == "rt_vulkan_dispatch" or name == "rt_vulkan_dispatch_nobarrier" or
+            name == "rt_vulkan_bind_font_texture"):
+        return (4, true, 0, name)
+    if (name == "rt_vulkan_copy_to_buffer_raw" or name == "rt_vulkan_copy_from_buffer_raw" or
+            name == "rt_vulkan_push_constants_raw" or name == "rt_vulkan_create_compute_pipeline_raw" or
+            name == "rt_vulkan_create_font_graphics_pipeline" or name == "rt_vulkan_create_font_world_graphics_pipeline"):
+        return (4, false, 0, name)
+    # 5-arg bool / i64
+    if name == "rt_vulkan_set_scissor":
+        return (5, true, 0, name)
+    if (name == "rt_vulkan_copy_from_buffer_regions_raw" or name == "rt_vulkan_present_buffer" or
+            name == "rt_vulkan_create_render_pass" or name == "rt_vulkan_create_image"):
+        return (5, false, 0, name)
+    # 6-arg i64
+    if (name == "rt_vulkan_init_external_window_present" or name == "rt_vulkan_create_framebuffer" or
+            name == "rt_vulkan_create_swapchain"):
+        return (6, false, 0, name)
+    # 7-arg i64
+    if name == "rt_vulkan_copy_from_buffer_strided_raw" or name == "rt_vulkan_present_buffer_regions_raw":
+        return (7, false, 0, name)
+    (-1, false, 0, "")
+
+@unsafe(reason: "text, float, and array Vulkan SFFI marshaling for pure-Simple HIR interpreter", capabilities: [ffi, raw_ptr])
+fn _vk_abi_dispatch_special(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_vulkan_api_version":
+        val v = match _vk_abi_int_or_bool(name, args, 1):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val packed = _vk_interp_call("rt_vulkan_device_api_version_raw", [v[0]], 0)
+        if packed <= 0:
+            return Some(Ok(Value.Tuple([Value.Int(0), Value.Int(0), Value.Int(0)])))
+        val major = (packed >> 22) & 0x7f
+        val minor = (packed >> 12) & 0x3ff
+        val patch = packed & 0xfff
+        return Some(Ok(Value.Tuple([Value.Int(major), Value.Int(minor), Value.Int(patch)])))
+    if (name == "rt_vulkan_selected_device_type" or name == "rt_vulkan_selected_device_driver_identity" or
+            name == "rt_vulkan_selected_device_name" or name == "rt_vulkan_get_last_error"):
+        if args.len() != 0: return Some(Err(BackendError.runtime_error("{name} takes no arguments", None)))
+        val ptr = _vk_interp_call(name, [], 0)
+        val txt = _vk_interp_read_cstr(ptr, 512)
+        if name == "rt_vulkan_get_last_error" and ptr == 0 and _vk_interp_provider() <= 0:
+            return Some(Ok(Value.String("vulkan runtime provider unavailable")))
+        return Some(Ok(Value.String(txt)))
+    if (name == "rt_vulkan_device_name" or name == "rt_vulkan_device_type" or
+            name == "rt_vulkan_device_driver_identity" or name == "rt_vulkan_selected_device_identity_v1"):
+        val v = match _vk_abi_int_or_bool(name, args, 1):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val ptr = _vk_interp_call(name, [v[0]], 0)
+        return Some(Ok(Value.String(_vk_interp_read_cstr(ptr, 512))))
+    if name == "rt_vulkan_compile_glsl":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("rt_vulkan_compile_glsl takes 1 argument", None)))
+        val src = match args[0]:
+            case Value.String(s): s
+            case _: return Some(Err(BackendError.type_error("rt_vulkan_compile_glsl argument must be text", None)))
+        val pair = _vk_abi_write_cstr_raw(src)
+        if pair.0 <= 0: return Some(Ok(Value.Int(0)))
+        val mod_id = _vk_interp_call("rt_vulkan_compile_glsl", [pair.0], 0)
+        raw_free(pair.0, pair.1)
+        return Some(Ok(Value.Int(mod_id)))
+    if name == "rt_vulkan_compile_spirv" or name == "rt_vulkan_compile_spirv_array":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("{name} takes 1 argument", None)))
+        val bytes = _interp_abi_bytes(args[0]) ?? return Some(Err(BackendError.type_error("{name} argument must be [u8]", None)))
+        if bytes.len() <= 0: return Some(Ok(Value.Int(0)))
+        val addr = _vk_abi_write_bytes_raw(bytes)
+        if addr <= 0: return Some(Ok(Value.Int(0)))
+        val mod_id = _vk_interp_call("rt_vulkan_compile_spirv_raw", [addr, bytes.len()], 0)
+        raw_free(addr, bytes.len())
+        return Some(Ok(Value.Int(mod_id)))
+    if name == "rt_vulkan_copy_to_buffer":
+        if args.len() != 3: return Some(Err(BackendError.runtime_error("rt_vulkan_copy_to_buffer takes 3 arguments", None)))
+        val hdr = match _vk_abi_int_or_bool(name, [args[0], args[2]], 2):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val bytes = _interp_abi_bytes(args[1]) ?? return Some(Err(BackendError.type_error("rt_vulkan_copy_to_buffer data must be [u8]", None)))
+        if bytes.len() == 0:
+            return Some(Ok(Value.Bool(_vk_interp_call("rt_vulkan_copy_to_buffer_raw", [hdr[0], 0, 0, hdr[1]], 0) == 1)))
+        val addr = _vk_abi_write_bytes_raw(bytes)
+        if addr <= 0: return Some(Ok(Value.Bool(false)))
+        val ok = _vk_interp_call("rt_vulkan_copy_to_buffer_raw", [hdr[0], addr, bytes.len(), hdr[1]], 0)
+        raw_free(addr, bytes.len())
+        return Some(Ok(Value.Bool(ok == 1)))
+    if name == "rt_vulkan_copy_to_buffer_array":
+        if args.len() != 4: return Some(Err(BackendError.runtime_error("rt_vulkan_copy_to_buffer_array takes 4 arguments", None)))
+        val hdr = match _vk_abi_int_or_bool(name, [args[0], args[2], args[3]], 3):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val bytes = _interp_abi_bytes(args[1]) ?? return Some(Err(BackendError.type_error("rt_vulkan_copy_to_buffer_array data must be [u8]", None)))
+        if hdr[1] < 0 or hdr[1] > bytes.len(): return Some(Ok(Value.Int(0)))
+        if hdr[1] == 0:
+            return Some(Ok(Value.Int(_vk_interp_call("rt_vulkan_copy_to_buffer_raw", [hdr[0], 0, 0, hdr[2]], 0))))
+        val addr = _vk_abi_write_bytes_raw(bytes)
+        if addr <= 0: return Some(Ok(Value.Int(0)))
+        val ok = _vk_interp_call("rt_vulkan_copy_to_buffer_raw", [hdr[0], addr, hdr[1], hdr[2]], 0)
+        raw_free(addr, bytes.len())
+        return Some(Ok(Value.Int(ok)))
+    if name == "rt_vulkan_copy_to_buffer_u32" or name == "rt_vulkan_copy_to_buffer_u32_array":
+        val is_arr = name == "rt_vulkan_copy_to_buffer_u32_array"
+        val need = if is_arr: 4 else: 3
+        if args.len() != need: return Some(Err(BackendError.runtime_error("{name} takes {need} arguments", None)))
+        val words = _vk_abi_u32s(args[1]) ?? return Some(Err(BackendError.type_error("{name} words must be [u32]", None)))
+        val handle = match args[0]:
+            case Value.Int(n): n
+            case _: return Some(Err(BackendError.type_error("{name} handle must be integer", None)))
+        val word_count = if is_arr:
+            match args[2]:
+                case Value.Int(n): n
+                case _: return Some(Err(BackendError.type_error("{name} word_count must be integer", None)))
+        else: words.len()
+        val offset = match args[if is_arr: 3 else: 2]:
+            case Value.Int(n): n
+            case _: return Some(Err(BackendError.type_error("{name} offset must be integer", None)))
+        if word_count < 0 or word_count > words.len(): return Some(Ok(Value.Bool(false)))
+        if word_count == 0:
+            return Some(Ok(Value.Bool(_vk_interp_call("rt_vulkan_copy_to_buffer_raw", [handle, 0, 0, offset], 0) == 1)))
+        val byte_count = word_count * 4
+        val addr = raw_alloc(byte_count)
+        if addr <= 0: return Some(Ok(Value.Bool(false)))
+        var trimmed = words
+        if word_count < words.len():
+            trimmed = []
+            var idx: i64 = 0
+            while idx < word_count:
+                trimmed.push(words[idx])
+                idx = idx + 1
+        val wrote = rt_write_u32s_to_raw(addr, trimmed)
+        val ok = if wrote == word_count: _vk_interp_call("rt_vulkan_copy_to_buffer_raw", [handle, addr, byte_count, offset], 0) else: 0
+        raw_free(addr, byte_count)
+        return Some(Ok(Value.Bool(ok == 1)))
+    if name == "rt_vulkan_push_constants" or name == "rt_vulkan_push_constants_array":
+        val is_arr = name == "rt_vulkan_push_constants_array"
+        val need = if is_arr: 4 else: 3
+        if args.len() != need: return Some(Err(BackendError.runtime_error("{name} takes {need} arguments", None)))
+        val hdr = match _vk_abi_int_or_bool(name, [args[0], args[1]], 2):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val bytes = _interp_abi_bytes(args[2]) ?? return Some(Err(BackendError.type_error("{name} data must be [u8]", None)))
+        val byte_count = if is_arr:
+            match args[3]:
+                case Value.Int(n): n
+                case _: return Some(Err(BackendError.type_error("{name} byte_count must be integer", None)))
+        else: bytes.len()
+        if byte_count <= 0 or byte_count > bytes.len(): return Some(Ok(Value.Bool(false)))
+        val addr = _vk_abi_write_bytes_raw(bytes)
+        if addr <= 0: return Some(Ok(Value.Bool(false)))
+        val ok = _vk_interp_call("rt_vulkan_push_constants_raw", [hdr[0], hdr[1], addr, byte_count], 0)
+        raw_free(addr, bytes.len())
+        return Some(Ok(Value.Bool(ok == 1)))
+    if name == "rt_vulkan_create_compute_pipeline":
+        if args.len() != 3: return Some(Err(BackendError.runtime_error("rt_vulkan_create_compute_pipeline takes 3 arguments", None)))
+        val hdr = match _vk_abi_int_or_bool(name, [args[0], args[2]], 2):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val entry = match args[1]:
+            case Value.String(s): s
+            case _: return Some(Err(BackendError.type_error("rt_vulkan_create_compute_pipeline entry_point must be text", None)))
+        val ebytes = entry.bytes()
+        if ebytes.len() <= 0: return Some(Ok(Value.Int(0)))
+        val addr = _vk_abi_write_bytes_raw(ebytes)
+        if addr <= 0: return Some(Ok(Value.Int(0)))
+        val pipe = _vk_interp_call("rt_vulkan_create_compute_pipeline_raw", [hdr[0], addr, ebytes.len(), hdr[1]], 0)
+        raw_free(addr, ebytes.len())
+        return Some(Ok(Value.Int(pipe)))
+    if name == "rt_vulkan_read_buffer_bytes":
+        val v = match _vk_abi_int_or_bool(name, args, 3):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        if v[1] <= 0 or v[1] > 268435456: return Some(Ok(Value.Array([])))
+        val addr = raw_alloc(v[1])
+        if addr <= 0: return Some(Ok(Value.Array([])))
+        val ok = _vk_interp_call("rt_vulkan_copy_from_buffer_raw", [addr, v[1], v[0], v[2]], 0)
+        var out: [Value] = []
+        if ok == 1:
+            var i: i64 = 0
+            while i < v[1]:
+                out.push(Value.Int(rt_ptr_read_u8(addr, i)))
+                i = i + 1
+        raw_free(addr, v[1])
+        return Some(Ok(Value.Array(out)))
+    if name == "rt_vulkan_readback_u32_array":
+        val v = match _vk_abi_int_or_bool(name, args, 3):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        if v[1] <= 0 or v[1] > 67108864: return Some(Ok(Value.Array([])))
+        val byte_count = v[1] * 4
+        val addr = raw_alloc(byte_count)
+        if addr <= 0: return Some(Ok(Value.Array([])))
+        val ok = _vk_interp_call("rt_vulkan_copy_from_buffer_raw", [addr, byte_count, v[0], v[2]], 0)
+        var out: [Value] = []
+        if ok == 1:
+            val words = raw_read_u32s(addr, v[1])
+            for w in words:
+                out.push(Value.Int((w as i64) & 4294967295))
+        raw_free(addr, byte_count)
+        return Some(Ok(Value.Array(out)))
+    if name == "rt_vulkan_present_buffer_regions":
+        if args.len() != 6: return Some(Err(BackendError.runtime_error("rt_vulkan_present_buffer_regions takes 6 arguments", None)))
+        val hdr = match _vk_abi_int_or_bool(name, [args[0], args[1], args[2], args[3], args[4]], 5):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val rects = _vk_abi_i64s(args[5]) ?? return Some(Err(BackendError.type_error("rt_vulkan_present_buffer_regions rects must be [i64]", None)))
+        if rects.len() == 0:
+            return Some(Ok(Value.Int(_vk_interp_call("rt_vulkan_present_buffer_regions_raw", [hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], 0, 0], 0))))
+        val byte_count = rects.len() * 8
+        val addr = raw_alloc(byte_count)
+        if addr <= 0: return Some(Ok(Value.Int(0)))
+        var i: i64 = 0
+        while i < rects.len():
+            rt_ptr_write_i64(addr, i * 8, rects[i])
+            i = i + 1
+        val res = _vk_interp_call("rt_vulkan_present_buffer_regions_raw", [hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], addr, byte_count], 0)
+        raw_free(addr, byte_count)
+        return Some(Ok(Value.Int(res)))
+    if name == "rt_vulkan_set_viewport":
+        if args.len() != 5: return Some(Err(BackendError.runtime_error("rt_vulkan_set_viewport takes 5 arguments", None)))
+        match args[0]:
+            case Value.Int(_): ()
+            case _: return Some(Err(BackendError.type_error("rt_vulkan_set_viewport cmd must be integer", None)))
+        val _x = _interp_abi_f64(args[1]) ?? return Some(Err(BackendError.type_error("rt_vulkan_set_viewport x must be float", None)))
+        val _y = _interp_abi_f64(args[2]) ?? return Some(Err(BackendError.type_error("rt_vulkan_set_viewport y must be float", None)))
+        val _w = _interp_abi_f64(args[3]) ?? return Some(Err(BackendError.type_error("rt_vulkan_set_viewport w must be float", None)))
+        val _h = _interp_abi_f64(args[4]) ?? return Some(Err(BackendError.type_error("rt_vulkan_set_viewport h must be float", None)))
+        return Some(Ok(Value.Bool(false)))
+    if name == "rt_vulkan_begin_render_pass_gfx":
+        if args.len() != 7: return Some(Err(BackendError.runtime_error("rt_vulkan_begin_render_pass_gfx takes 7 arguments", None)))
+        val _head = match _vk_abi_int_or_bool(name, [args[0], args[1], args[2]], 3):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val _r = _interp_abi_f64(args[3]) ?? return Some(Err(BackendError.type_error("rt_vulkan_begin_render_pass_gfx clear_r must be float", None)))
+        val _g = _interp_abi_f64(args[4]) ?? return Some(Err(BackendError.type_error("rt_vulkan_begin_render_pass_gfx clear_g must be float", None)))
+        val _b = _interp_abi_f64(args[5]) ?? return Some(Err(BackendError.type_error("rt_vulkan_begin_render_pass_gfx clear_b must be float", None)))
+        val _a = _interp_abi_f64(args[6]) ?? return Some(Err(BackendError.type_error("rt_vulkan_begin_render_pass_gfx clear_a must be float", None)))
+        return Some(Ok(Value.Bool(false)))
+    if name == "rt_vulkan_create_graphics_pipeline":
+        val _gp = match _vk_abi_int_or_bool(name, args, 10):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        return Some(Ok(Value.Int(0)))
+    None
+
+fn interpreter_vulkan_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    """Bind rt_vulkan_* SFFI entry points for the pure-Simple HIR interpreter."""
+    if not name.starts_with("rt_vulkan_"):
+        return None
+    val spec = _vk_abi_scalar_entry(name)
+    if spec.0 >= 0:
+        val ints = match _vk_abi_int_or_bool(name, args, spec.0):
+            case Ok(xs): xs
+            case Err(e): return Some(Err(e))
+        val raw = _vk_interp_call(spec.3, ints, spec.2)
+        if spec.1:
+            return Some(Ok(Value.Bool(raw != 0)))
+        return Some(Ok(Value.Int(raw)))
+    if val special = _vk_abi_dispatch_special(name, args):
+        return Some(special)
+    None
+
 fn _simd_float_field(fields: Dict<text, Value>, key: text) -> f64?:
     val fv_opt: Value? = fields.get(key)
     if fv_opt.is_none():
@@ -1159,6 +1632,8 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         return Some(simd_vec_res)
     if val cuda_res = interpreter_cuda_abi(name, args):
         return Some(cuda_res)
+    if val vulkan_res = interpreter_vulkan_abi(name, args):
+        return Some(vulkan_res)
     if name == "rt_random_i64":
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error("rt_random_i64 takes no arguments", None)))
@@ -1458,6 +1933,44 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         if module_name == "lib.nogc_sync_mut.sffi.fs": return interpreter_io_abi(name, args)
     if val core_res = interpreter_core_host_abi(name, args):
         return Some(core_res)
+    if name == "spl_dlopen":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("spl_dlopen takes one argument", None)))
+        match args[0]:
+            case Value.String(path):
+                return Some(Ok(Value.Int(unsafe(capabilities: [ffi]): spl_dlopen(path))))
+            case _:
+                return Some(Err(BackendError.type_error("spl_dlopen path must be text", None)))
+    if name == "spl_dlsym":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("spl_dlsym takes two arguments", None)))
+        match (args[0], args[1]):
+            case (Value.Int(handle), Value.String(sym_name)):
+                return Some(Ok(Value.Int(unsafe(capabilities: [ffi, raw_ptr]): spl_dlsym(handle, sym_name))))
+            case _:
+                return Some(Err(BackendError.type_error("spl_dlsym expects (int, text)", None)))
+    if name == "spl_dlclose":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("spl_dlclose takes one argument", None)))
+        match args[0]:
+            case Value.Int(handle):
+                return Some(Ok(Value.Int(unsafe(capabilities: [ffi]): spl_dlclose(handle))))
+            case _:
+                return Some(Err(BackendError.type_error("spl_dlclose handle must be integer", None)))
+    if name == "spl_wffi_call_i64":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error("spl_wffi_call_i64 takes three arguments", None)))
+        match (args[0], args[1], args[2]):
+            case (Value.Int(fptr), Value.Array(raw_vals), Value.Int(nargs)):
+                var wffi_args: [i64] = []
+                for v in raw_vals:
+                    match v:
+                        case Value.Int(n): wffi_args.push(n)
+                        case Value.Bool(b): wffi_args.push(if b: 1 else: 0)
+                        case _: return Some(Err(BackendError.type_error("spl_wffi_call_i64 args must contain integers", None)))
+                return Some(Ok(Value.Int(unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fptr, wffi_args, nargs))))
+            case _:
+                return Some(Err(BackendError.type_error("spl_wffi_call_i64 expects (int, array, int)", None)))
     # sys_get_args (cli_args, io_runtime) had no arm: cli_get_args returned nil
     # and the test-db side lane stopped at its args loop under P4. It is the
     # same argument vector as rt_get_args, for every declaring module.

@@ -2,7 +2,7 @@
 
 - **ID:** `selfhosted_interpreter_rt_io_file_seek_unbound_2026-12-09`
 - **Severity:** P1 (no std text-file read works in a script run by a self-hosted binary)
-- **Status:** open — needs its own compiler PR (not fixed here)
+- **Status:** CLOSED (fixed and verified; shard status=closed)
 - **Layer:** `src/compiler/70.backend/backend/interpreter_run_abi.spl` (self-hosted interpreter extern ABI)
 - **Found by:** `pure_simple_parser_mut_pattern_paren_lambda_divergence_2026-12-09` (parse ratchet worker under a Stage 2 binary)
 
