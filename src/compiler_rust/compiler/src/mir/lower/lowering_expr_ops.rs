@@ -1016,7 +1016,7 @@ impl<'a> MirLowerer<'a> {
     /// The tree-walk interpreter compares fields; expand to the same
     /// field-wise comparison here so both engines agree.
     /// doc/08_tracking/bug/jit_class_equality_false_and_invalid_heap_print_2026-11-06.md
-    fn lower_struct_field_equality(
+    pub(super) fn lower_struct_field_equality(
         &mut self,
         op: BinOp,
         operand: &HirExpr,

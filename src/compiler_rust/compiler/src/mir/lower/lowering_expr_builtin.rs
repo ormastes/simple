@@ -336,7 +336,18 @@ impl<'a> MirLowerer<'a> {
                 let reg = self.lower_expr(arg)?;
                 regs.push(self.box_arg_for_any_param(reg, arg)?);
             }
-            let name = name.to_string();
+            // The runtime matcher sees erased handles. Compare known value
+            // structs like == while MIR still has the field layout. Reuse
+            // the evaluated operands so calls with side effects run once.
+            let mut name = name.to_string();
+            if let ("rt_bdd_expect_eq_rv", [left, right]) = (name.as_str(), args) {
+                if left.ty == right.ty && self.copies_as_value_struct(left.ty) {
+                    if let Some(equal) = self.lower_struct_field_equality(BinOp::Eq, left, regs[0], regs[1])? {
+                        name = "rt_bdd_expect_truthy_rv".to_string();
+                        regs = vec![equal];
+                    }
+                }
+            }
             return self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {

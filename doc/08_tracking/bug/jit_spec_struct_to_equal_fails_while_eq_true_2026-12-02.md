@@ -2,7 +2,7 @@
 
 - Date: 2026-12-02
 - Seed: `bin/local/simple` sha256 `eca223acbab18f43`, with `SIMPLE_JIT_SPEC_ENTRY=1 SIMPLE_EXECUTION_MODE=jit ... run`
-- Status: open (found while measuring `jit_named_method_args_bound_by_position_2026-12-02.md`)
+- Status: fixed for typed struct matchers on 2026-12-13 (found while measuring `jit_named_method_args_bound_by_position_2026-12-02.md`)
 
 ## Repro
 
@@ -74,3 +74,20 @@ Mechanism (source-confirmed):
 4. String interpolation of an `any` holding an untagged struct pointer likewise renders garbage (the blank/address operands in the failure message).
 
 Fix shape (compiler/JIT lane, NOT landed here): when a struct-typed vreg is erased to `any` on the JIT/native lane, box it as a registered heap Object (or teach rt_native_eq/value rendering about the struct registry). Both touch the JIT value ABI (`rt_struct_type_id`/`rt_struct_check_type` depend on the raw encoding) and need the full JIT regression suite; out of scope for a testing-lane change, so this record stays open with the analysis above as the fix blueprint.
+
+## 2026-12-13 matcher repair
+
+The current Cranelift constructor tags the allocated pointer. The erased handle
+still lacks the field layout required by the runtime equality matcher. MIR now
+uses the same field comparison as the equality operator for supported typed
+value structs and passes the predicate to the existing BDD truth assertion.
+Each operand is evaluated once. Classes and unsupported layouts keep the
+existing matcher path.
+
+The direct Cranelift regression recorded two failed examples before the fix.
+Afterwards both equal examples passed. Changing the second field produced
+exactly one failure. Both interpreter SSpec examples also passed.
+
+TODO 1226 tracks the distinct explicit conversion to any shown above. That
+comparison still returned false in a direct Cranelift probe. The full
+loop_resource_account_v1 suite has not been run on the self-hosted CLI.
