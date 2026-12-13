@@ -187,8 +187,12 @@ fn main() -> i64:
 fn scalar_option_locals_release_only_private_boxes() {
     let _guard = SERIAL.lock().unwrap();
     let source = r#"fn keep(i: i64) -> Option<i64>:
-    val saved: Option<i64> = Some(i)
+    val saved: Option<i64> = Option.Some(i)
     return saved
+
+fn qualified(i: i64) -> i64:
+    val item: Option<i64> = Option.Some(i)
+    item.unwrap()
 
 fn reassign(i: i64) -> i64:
     var item: Option<i64> = Some(i)
@@ -207,7 +211,7 @@ fn main() -> i64:
             break
         if item.is_some():
             total = total + item.unwrap()
-    total + keep(27).unwrap() + reassign(0)
+    total + keep(26).unwrap() + reassign(0) + qualified(1)
 "#;
     for jit_lane in [true, false] {
         let jit = compile(source, jit_lane, |module| {
@@ -218,6 +222,7 @@ fn main() -> i64:
                     .count()
             };
             assert_eq!(releases("main"), if jit_lane { 3 } else { 0 });
+            assert_eq!(releases("qualified"), usize::from(jit_lane));
             assert_eq!(releases("keep"), 0);
             assert_eq!(releases("reassign"), 0);
         })

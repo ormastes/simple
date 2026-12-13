@@ -60,6 +60,7 @@ use super::array_move::{
     borrow_summary_def_ok, borrow_summary_def_ok_with, borrow_summary_name_ok, child_stmt_lists, count_mentions_stmt, expr_children,
     is_bdd_example_start, local_escapes_except, return_leaves, stmt_direct_exprs, EscapeExempt,
 };
+use super::lowering_core::MirLowerer;
 
 /// Per-function release plan (see the module doc).
 #[derive(Debug, Default, Clone)]
@@ -700,6 +701,17 @@ fn wrapper_ctor(e: &HirExpr) -> Option<(&str, &[HirExpr])> {
         return None;
     };
     matches!(name.as_str(), "Ok" | "Some" | "Err").then_some((name.as_str(), args.as_slice()))
+}
+
+fn is_direct_scalar_some(e: &HirExpr) -> bool {
+    let HirExprKind::Call { func, args } = &e.kind else {
+        return false;
+    };
+    let HirExprKind::Global(name) = &func.kind else {
+        return false;
+    };
+    (name == "Some" || MirLowerer::split_enum_qualified_name(name) == Some(("Option", "Some")))
+        && matches!(args.as_slice(), [arg] if scalar_payload(arg.ty))
 }
 
 /// Payload types whose boxed form is never a heap handle (`BoxInt` shifts,
@@ -1603,9 +1615,7 @@ pub(crate) fn compute_struct_return_releases(
                     };
                     if scalar_options
                         && !super::array_move::is_module_init_function(&func.name)
-                        && wrapper_ctor(v).is_some_and(|(name, args)| {
-                            matches!(args, [arg] if name == "Some" && scalar_payload(arg.ty))
-                        })
+                        && is_direct_scalar_some(v)
                         && scalar_option_local_is_private(&func.body, &list[i + 1..], l)
                     {
                         plan.scalar_option_locals.insert(l);
