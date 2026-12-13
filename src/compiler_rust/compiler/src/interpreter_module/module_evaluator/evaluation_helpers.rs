@@ -580,7 +580,13 @@ pub(super) fn register_definitions(
             }
             Node::Trait(t) => {
                 TRAITS.with(|cell| {
-                    cell.borrow_mut().insert(t.name.clone(), t.clone());
+                    let mut registry = cell.borrow_mut();
+                    if let Some(owner) = &module_ident {
+                        let mut owned = t.clone();
+                        tag_methods_owner(&mut owned.methods, Some(owner));
+                        registry.insert(format!("{owner}::{}", t.name), owned);
+                    }
+                    registry.insert(t.name.clone(), t.clone());
                 });
                 // Export trait as TraitType so trait exports work
                 let trait_type = Value::TraitType {
