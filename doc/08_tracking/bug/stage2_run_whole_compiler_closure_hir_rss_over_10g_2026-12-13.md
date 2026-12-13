@@ -1,7 +1,7 @@
 # Stage 2 `run` of a spec that imports the whole compiler peaks above 10 GB
 
 - **Id:** stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13
-- **Status:** closed (2026-12-13; verified on rebuilt Stage 2 `74879bd2079f1d05`, see "Verification on a rebuilt Stage 2")
+- **Status:** open, fix-implemented-verification-pending (closure term fixed and verified on rebuilt Stage 2 `74879bd2079f1d05`; the 6 GB rule is not established, see "Status of the 6 GB claim")
 - **Severity:** P2 (breaks the 6 GB owner rule; such specs cannot run on Stage 2)
 - **Found:** 2026-12-13, lane sub4-s2-leak, as the residual of
   `stage2_interp_copyout_spec_segv_over_8g_2026-12-13` (closed for the
@@ -120,8 +120,10 @@ lowers the spec's closure from source.
 | `interpreter_backend_index_store_owned_spec`, both edges cut | 462 | 1.76 GB | 4.34 GB | **5,896,868 KiB** | 308.6 s | me-receiver refusal |
 
 The terminal error is unchanged: `struct field assignment through self is
-not written back to the caller`, as on `76a9ee98`. Both specs now run under
-6 GB, and wall time falls by about 2.8x.
+not written back to the caller`, as on `76a9ee98`. The closure term is fixed:
+802 to 462 modules, HIR end 9.51 GB to 4.32 GB, wall time about 2.8x lower.
+These runs end after one aborted example, so they do not establish the 6 GB
+rule for the specs; see "Status of the 6 GB claim".
 
 Regressions on the seed (`bin/local/simple` `54d7f96f51a6733b`), same-binary
 A/B against the base sources, warm:
@@ -169,24 +171,46 @@ deleted. Runs: `run <spec>`, `MemoryMax=10G`, one at a time, no
 | `interpreter_array_index_store_alias_direct_spec` | 9/9 | 30.8 s | 985,572 KiB |
 
 Pass counts match the earlier Stage 2 (`d471afe`: 8/8, 2/2, 11/11, 9/9).
-Both target specs are under 6 GB (6,291,456 KiB) and under 6,000,000 KiB.
-Margins are thin: copy-out moved from 4.74 GB on `badde2e1` to 5.93 GB here,
-all of it above HIR end, in the first example's interpreted work, on a
-release base that moved by about 40 merges. Treat 6 GB as a live budget for
-these specs, not a solved one.
+
+Re-measured with `SIMPLE_PHASE_RSS=1` on the same binary, one run at a time:
+
+| run | HIR end | peak | above HIR end |
+|---|---|---|---|
+| `imports_only.spl` (462 modules, trivial `main`) | 4.34 GB | 4,627,500 KiB | +0.29 GB |
+| copy-out | 4.27 GB | 5,821,004 KiB | +1.55 GB |
+| copy-out, old binary `badde2e1` (`cofix3`) | 4.32 GB | 4,737,740 KiB | +0.41 GB |
+| index-store-owned, old binary `badde2e1` (`idx3`) | 4.34 GB | 5,896,868 KiB | +1.56 GB |
+
+The rise in copy-out's peak (4.74 GB to 5.82-5.93 GB) is not in the HIR
+phase, whose end barely moved (4.32 to 4.27 GB). It is in the work after
+HIR: setup plus the first, aborted example, which grew from +0.41 to
++1.55 GB. Both runs print the same output and the same terminal error. The
+interpreter that executes the spec is the one compiled into the binary.
+Between the two binaries' bases (`d471afecd25b..b31bd3ca2c7`, 30 commits)
+the only interpreter change is `e7efe15a1ef` ("isolate ordinary name lookup
+at call frames"), which makes it the likely cause. That is not proven by an
+A/B. It is not the retype: xray moved only +104 MB (5.64 to 5.75 GB).
+
+## Status of the 6 GB claim (not established)
+
+What is fixed: the closure term. 802 to 462 modules, and HIR end 9.51 GB to
+4.32 GB on the old binary.
+
+What is not established: whether the specs run under 6 GB. Copy-out peaks at
+5.8-5.9 GB after one aborted example of 50, because both specs stop on the
+`me` struct-receiver refusal
+(`backend_interp_me_struct_receiver_no_copy_back_2026-12-13`).
+Interpreter execution garbage is the remaining term: xray grows about
+3.4 GB over its 8 examples. The full copy-out spec will therefore likely
+exceed 6 GB.
+
+Gate: close this bug only after the me-receiver fix (branch
+`work/sub4-s2-me-receiver-20261213`, in progress) lets all examples of both
+specs run, and they run under 6 GB. If they do not, file a successor bug for
+interpreter execution garbage and close this one only for the closure term.
 
 Before the rebuild, the first build attempt waited from 10:48 to 11:30 for
 disk, then queued behind the alias lane under the lock.
 
-**What this close does and does not cover.** It covers the two specs as they
-run today: they abort in their first example on the `me` struct-receiver
-refusal (`backend_interp_me_struct_receiver_no_copy_back_2026-12-13`). The
-peak above HIR end is that example's own interpreted work: +0.4 GB for the
-copy-out spec and +1.55 GB for the index-store spec. Once the me-receiver
-bug is fixed, the specs will run all their examples (50 and 4). Interpreter
-execution garbage is the remaining term (xray: +3.4 GB over 8 examples), so
-the 6 GB rule has to be re-measured then.
-
-Evidence: `~/.claude/handover/sub4-20261213/closure_rss/`.
-
-close_evidence reproducer=test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl prevention=test/01_unit/compiler/backend/interpreter_backend_index_store_owned_spec.spl stage2=74879bd2079f1d05 peak_kib=5932304 limit=6GB
+Evidence: `~/.claude/handover/sub4-20261213/closure_rss/`
+(`s2new_6db3fc7/`, `s2new_6db3fc7_phase/`).
