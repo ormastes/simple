@@ -29,6 +29,7 @@
 #   FAIL  — <n> import(s) checked, <k> phantom: <list>  exit 1
 #   ERROR — nothing was checked                         exit 2
 set -u
+export LC_ALL=C
 
 ROOT="${1:-.}"
 case "$ROOT" in -*) ROOT="." ;; esac
@@ -40,11 +41,12 @@ cd "$ROOT" 2>/dev/null || { echo "ERROR — nothing was checked"; exit 2; }
 # scan must return to PASS, so the failure came from the fixture and not from
 # ambient tree state.
 if [ "${1:-}" = "--selftest" ]; then
-    PROBE="src/lib/__phantom_selftest_probe.spl"
-    printf 'use definitely_not_a_module.thing\n\nfn f():\n    print "x"\n' > "$PROBE"
-    OUT=$(sh "$0" 2>&1)
+    PROBE=$(mktemp -d) || exit 2
+    trap 'rm -f "$PROBE/probe.spl"; rmdir "$PROBE"' EXIT
+    PROBE_FILE="$PROBE/probe.spl"
+    printf 'use definitely_not_a_module.thing\n\nfn f():\n    print "x"\n' > "$PROBE_FILE"
+    OUT=$(sh "$0" --with-probe "$PROBE_FILE" 2>&1)
     RC=$?
-    rm -f "$PROBE"
     if [ "$RC" -ne 1 ]; then
         echo "$OUT"
         echo "selftest fixture 1 FAILED: injected phantom import did not fail the gate (rc=$RC)"
@@ -100,6 +102,18 @@ resolves() {
 
     is_namespace_root "$_seg" && return 0
 
+    # The loader build creates these modules outside src/. Verify the
+    # corresponding producer still writes that exact filename.
+    case "$2:$_seg" in
+        src/os/kernel/loader/arm64_*.spl:arm64_auth_trust_config) _producer=arm64-servers-qemu ;;
+        src/os/kernel/loader/riscv64_*.spl:rv64_auth_trust_config) _producer=riscv64-user-elf-opensbi ;;
+        src/os/kernel/loader/x86_64_*.spl:x86_64_auth_trust_config) _producer=x86_64-kernel-link ;;
+        *) _producer="" ;;
+    esac
+    if [ -n "$_producer" ] && grep -Fq "/$_seg.spl\"" "scripts/check/check-simpleos-$_producer.shs"; then
+        return 0
+    fi
+
     # Sibling / descendant of the importer, walking up to the source root.
     _d="$_dir"
     while [ "$_d" != "." ] && [ "$_d" != "/" ] && [ -n "$_d" ]; do
@@ -127,9 +141,17 @@ resolves() {
 }
 
 # Owned code only, per CLAUDE.md Owned-Code Scope: no vendored trees.
-PAIRS=$(find src -name '*.spl' 2>/dev/null | grep -v '/vendor/' |
-    xargs grep -HoE '^[[:space:]]*use[[:space:]]+[a-z_][a-z0-9_]*[.]' 2>/dev/null |
-    sed -E 's/:[[:space:]]*use[[:space:]]+/ /; s/[.]$//' | sort -u)
+# Keep selftest sources out of the checkout. Concurrent native builds snapshot src/.
+import_sources() {
+    find src -name '*.spl' ! -path '*/vendor/*' -print0
+    if [ "${1:-}" = "--with-probe" ]; then printf '%s\0' "$2"; fi
+}
+
+# VHDL package clauses embedded in generated hardware text end in .all;.
+PAIRS=$(import_sources "$@" |
+    xargs -0 grep -HE '^[[:space:]]*use[[:space:]]+[a-z_][a-z0-9_]*[.]' 2>/dev/null |
+    grep -Ev ':[[:space:]]*use[[:space:]]+(ieee|work)[.][a-zA-Z0-9_]+[.]all;[[:space:]]*$' |
+    sed -E 's/:[[:space:]]*use[[:space:]]+([a-z_][a-z0-9_]*)[.].*$/ \1/' | sort -u)
 
 [ -n "$PAIRS" ] || { echo "ERROR — nothing was checked"; exit 2; }
 
@@ -184,8 +206,8 @@ fi
 
 if [ -f "$BASELINE" ]; then
     sort -u /tmp/.phantom_out.$$ > /tmp/.phantom_now.$$
-    NEW=$(comm -23 /tmp/.phantom_now.$$ "$BASELINE")
-    FIXED=$(comm -13 /tmp/.phantom_now.$$ "$BASELINE")
+    NEW=$(sort -u "$BASELINE" | comm -23 /tmp/.phantom_now.$$ -)
+    FIXED=$(sort -u "$BASELINE" | comm -13 /tmp/.phantom_now.$$ -)
     rm -f /tmp/.phantom_now.$$
 else
     NEW=$(cat /tmp/.phantom_out.$$)
