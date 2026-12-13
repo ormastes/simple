@@ -4846,6 +4846,12 @@ pub fn rt_array_create_from_slice(values: &[RuntimeValue]) -> RuntimeValue {
 #[no_mangle]
 #[allow(clippy::unused_unit)]
 pub extern "C" fn rt_array_free(array: RuntimeValue) {
+    // Native code carries arrays as untagged registered pointers; C twin
+    // (rt_core_as_registered_array) accepts both forms.
+    let array = match super::rc_graph::rc_root(array) {
+        Some((tagged, HeapObjectType::Array)) => tagged,
+        _ => array,
+    };
     let ptr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, ());
     if !super::rc_graph::rc_explicit_free_admits(array) {
         return;
