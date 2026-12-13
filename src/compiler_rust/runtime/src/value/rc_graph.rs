@@ -263,3 +263,95 @@ pub extern "C" fn rt_heap_graph_bytes(value: RuntimeValue) -> i64 {
 #[cfg(test)]
 #[path = "rc_graph_tests.rs"]
 mod rc_graph_tests;
+
+/// Explicit frees (`rt_string_free` / `rt_array_free`) consult the rc table:
+/// an rc root is freed only by the holder dropping its LAST count, and its row
+/// is removed first so a reused address never inherits a stale count. True
+/// when the caller may free `value`; false when other counts remain (one is
+/// dropped). Twin of `core_rc_explicit_free_admits` in runtime_native.c.
+pub(crate) fn rc_explicit_free_admits(value: RuntimeValue) -> bool {
+    with_table(|table| {
+        let a = addr(value);
+        match table.get_mut(&a) {
+            Some(rc) if *rc > 1 => {
+                *rc -= 1;
+                false
+            }
+            Some(_) => {
+                table.remove(&a);
+                true
+            }
+            None => true,
+        }
+    })
+}
+
+/// Compiler-emitted retain (native LLVM `rc_retain_v1`): one word in and out.
+/// Twin of `rt_rc_retain_value` in runtime_native.c.
+#[no_mangle]
+pub extern "C" fn rt_rc_retain_value(value: RuntimeValue) -> i64 {
+    rt_rc_retain(value) as i64
+}
+
+/// Compiler-emitted release (native LLVM `rc_text_release_v1`). SHALLOW: at
+/// count 0 frees the root and drops one count from each rc-root child
+/// (cascading); a non-root child is never freed (it may have an uncounted
+/// holder). Twin of `rt_rc_release_value` in runtime_native.c.
+#[no_mangle]
+pub extern "C" fn rt_rc_release_value(value: RuntimeValue) -> i64 {
+    if node_kind(value).is_none() {
+        return 0;
+    }
+    let mut guard = RC_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let table = guard.get_or_insert_with(HashMap::new);
+    let Some(rc) = table.get_mut(&addr(value)) else { return 0 };
+    *rc -= 1;
+    if *rc > 0 {
+        return 1;
+    }
+    table.remove(&addr(value));
+    let mut dead = vec![value];
+    let mut k = 0;
+    while k < dead.len() {
+        // A corrupt header leaks the remainder rather than freeing it.
+        let Some(children) = rc_graph_children(dead[k]) else { break };
+        for kid in children {
+            if node_kind(kid).is_none() {
+                continue;
+            }
+            let a = addr(kid);
+            if let Some(krc) = table.get_mut(&a) {
+                *krc -= 1;
+                if *krc == 0 {
+                    table.remove(&a);
+                    dead.push(kid);
+                }
+            }
+        }
+        k += 1;
+    }
+    drop(guard);
+    for node in dead {
+        rc_graph_free(node);
+    }
+    1
+}
+
+/// Compiler-emitted birth of a proven-fresh runtime string: rc root with
+/// count 1. Strings only; an existing root is left alone. Twin of
+/// `rt_rc_share_fresh_value` in runtime_native.c.
+#[no_mangle]
+pub extern "C" fn rt_rc_share_fresh_value(value: RuntimeValue) -> i64 {
+    if !matches!(node_kind(value), Some(HeapObjectType::String | HeapObjectType::Array)) {
+        return 0;
+    }
+    if with_table(|table| table.contains_key(&addr(value))) {
+        return 0;
+    }
+    rt_rc_share(value) as i64
+}
+
+/// True when `value` is an rc root. Twin of `core_rc_is_rooted`.
+pub(crate) fn rc_is_rooted(value: RuntimeValue) -> bool {
+    with_table(|table| table.contains_key(&addr(value)))
+}
