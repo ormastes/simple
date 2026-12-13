@@ -577,3 +577,19 @@ CPU-lane hot-loop enforcement gate (design §6.1 / plan W2)
 
 20 examples, 0 failures
 ```
+
+### 2026-12-14 — Occlusion verification follow-up
+
+The compositor enforces a 160 by 120 minimum window size. The old layouts
+requested smaller windows, sized the pixel store using the requested bounds
+and ignored attachment failures. The revised tests assert actual window
+bounds and successful attachment. A 340-pixel display accommodates two
+disjoint windows. The one-row shortfall includes the full shadow width.
+
+All ten scenarios in
+`test/01_unit/os/compositor/compositor_occlusion_spec.spl` passed as
+individual cases across four compiler-library interpreter workers with
+a 7200-second timeout. The comparisons covered eleven layouts including
+the empty desktop. Three additional focused runs verified the top client
+color with culling both enabled and disabled. Native renderer and MCP
+checks remain under TODO 1266.
