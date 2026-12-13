@@ -5705,9 +5705,9 @@ impl Lowerer {
                     ty: TypeId::NIL,
                 }));
 
-                // Lower body (second arg: Lambda { body: DoBlock([...]) })
-                if args.len() > 1 {
-                    self.lower_bdd_body(&args[1].value, &mut stmts, ctx)?;
+                // Group metadata may precede the trailing block.
+                if let Some(body) = args.iter().skip(1).rev().find(|a| a.name.is_none() && a.label.is_none()) {
+                    self.lower_bdd_body(&body.value, &mut stmts, ctx)?;
                 }
 
                 // Emit rt_bdd_describe_end()
@@ -5777,6 +5777,15 @@ impl Lowerer {
                     }
                 };
 
+                if simple_parser::test_analyzer::has_skip_tag(args) {
+                    return Ok(Some(vec![HirStmt::Expr(HirExpr {
+                        kind: HirExprKind::BuiltinCall {
+                            name: "rt_bdd_skip_tag_rv".to_string(),
+                            args: vec![name_hir],
+                        },
+                        ty: TypeId::NIL,
+                    })]));
+                }
                 // Emit rt_bdd_it_start_rv(name)
                 stmts.push(HirStmt::Expr(HirExpr {
                     kind: HirExprKind::BuiltinCall {
@@ -5786,9 +5795,9 @@ impl Lowerer {
                     ty: TypeId::NIL,
                 }));
 
-                // Lower body
-                if args.len() > 1 {
-                    self.lower_bdd_body(&args[1].value, &mut stmts, ctx)?;
+                // Named metadata precedes the trailing example block.
+                if let Some(body) = args.iter().skip(1).rev().find(|a| a.name.is_none() && a.label.is_none()) {
+                    self.lower_bdd_body(&body.value, &mut stmts, ctx)?;
                 }
 
                 // Emit rt_bdd_it_end(1) - passed=1, failure is detected by expect

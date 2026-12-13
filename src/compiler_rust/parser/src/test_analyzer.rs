@@ -52,6 +52,17 @@ use crate::ast::nodes::test_meta::{FileTestMeta, TestGroupMeta, TestKind, TestMe
 use crate::ast::{Argument, Block, Expr, Node};
 use crate::token::Span;
 
+/// A declarative example tag must have the same meaning at discovery and
+/// execution. Only literal tags are known without evaluating user code.
+pub fn has_skip_tag(args: &[Argument]) -> bool {
+    args.iter().any(|arg| {
+        if arg.name.as_deref() != Some("tag") && arg.label.as_deref() != Some("tag") {
+            return false;
+        }
+        matches!(&arg.value, Expr::Array(tags) if tags.iter().any(|tag| extract_string(tag).as_deref() == Some("skip")))
+    })
+}
+
 /// Names of DSL functions that create tests
 const TEST_FUNCTIONS: &[&str] = &["it", "test", "example", "specify"];
 const SLOW_TEST_FUNCTIONS: &[&str] = &["slow_it", "slow_test"];
@@ -198,10 +209,10 @@ impl TestMetaAnalyzer {
 
         // Check if this is a test function - don't analyze body, just record the test
         if TEST_FUNCTIONS.contains(&func_name) {
-            self.add_test(args, TestKind::Normal);
+            self.add_test(args, if has_skip_tag(args) { TestKind::Skipped } else { TestKind::Normal });
             return;
         } else if SLOW_TEST_FUNCTIONS.contains(&func_name) {
-            self.add_test(args, TestKind::Slow);
+            self.add_test(args, if has_skip_tag(args) { TestKind::Skipped } else { TestKind::Slow });
             return;
         } else if SKIP_TEST_FUNCTIONS.contains(&func_name) {
             self.add_test(args, TestKind::Skipped);
@@ -258,9 +269,9 @@ impl TestMetaAnalyzer {
         self.group_path.push(description);
         self.group_stack.push(group);
 
-        // Analyze body (second argument, usually a DoBlock)
-        if args.len() > 1 {
-            self.analyze_expr(&args[1].value);
+        // Group metadata may precede the trailing block.
+        if let Some(body) = args.iter().skip(1).rev().find(|a| a.name.is_none() && a.label.is_none()) {
+            self.analyze_expr(&body.value);
         }
 
         // Pop group and add to parent
