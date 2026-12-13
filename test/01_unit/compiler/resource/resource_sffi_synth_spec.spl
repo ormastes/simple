@@ -263,3 +263,35 @@ describe "release hook runs before Drop (no use-after-drop)":
         var lowering = MirLowering.new(table)
         val fn_result = lowering.lower_function(fn_)
         expect(release_precedes_drop(fn_result, "rt_res_close")).to_equal(true)
+
+describe "resource release safety during lowering":
+    it "refuses a second close before emitting another release":
+        step("Lower two closes of the same unique resource")
+        val (table, res_sym) = setup_with("prefix=rt_res")
+        val a = SymbolId(id: 1)
+        val close = HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.MethodCall(var_read(a, 10), "close", [], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(10))), span: mk_span(10))
+        val fn_ = make_fn([resource_param(a, res_sym)], [close, close], int_lit(0, 12), 5)
+        var lowering = MirLowering.new(table)
+        val lowered = lowering.lower_function(fn_)
+        expect(count_calls_to(lowered, "rt_res_close")).to_equal(1)
+        expect(count_drops(lowered)).to_equal(1)
+        expect(lowering.errors.len()).to_equal(1)
+        if lowering.errors.len() > 0:
+            expect(lowering.errors[0].fatal).to_equal(true)
+            expect(lowering.errors[0].message).to_contain("after close")
+
+    it "refuses a foreign method on a closed resource":
+        step("Lower a width query after consuming the handle")
+        val (table, res_sym) = setup_with("prefix=rt_res")
+        val a = SymbolId(id: 1)
+        val close = HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.MethodCall(var_read(a, 10), "close", [], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(10))), span: mk_span(10))
+        val width = HirExpr(kind: HirExprKind.MethodCall(var_read(a, 11), "width", [], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(11))
+        val fn_ = make_fn([resource_param(a, res_sym)], [close], width, 5)
+        var lowering = MirLowering.new(table)
+        val lowered = lowering.lower_function(fn_)
+        expect(count_calls_to(lowered, "rt_res_close")).to_equal(1)
+        expect(count_calls_to(lowered, "rt_res_width")).to_equal(0)
+        expect(lowering.errors.len()).to_equal(1)
+        if lowering.errors.len() > 0:
+            expect(lowering.errors[0].fatal).to_equal(true)
+            expect(lowering.errors[0].message).to_contain("after close")
