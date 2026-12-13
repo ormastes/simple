@@ -151,3 +151,9 @@ Tests covering:
 
 
 </details>
+
+## Reject malformed text in app registry paths and package HTTP responses
+
+Run `bin/simple test test/01_unit/os/tools/pkg/pkg_repo_spec.spl --mode=interpreter`.
+
+A malformed suffix after /sys/apps/ now yields None before normalization. The HTTP response decoder reports invalid UTF-8 before header parsing and preserves empty bodies and headerless text.
