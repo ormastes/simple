@@ -401,3 +401,17 @@ Phase 4 scheduling fixtures rejected partial discovery and counted six
 regular receipt files. The sharded claim test checked both tables and
 rejected a missing temporary directory. The focused shard harness passed
 with an explicit tracked entry after its obsolete fallback was removed.
+
+## 2026-12-14 Stage, release, Caret and backend guard inventories
+
+TODO 1277 now tracks 25 findings outside the unchanged baseline. Fourteen
+stage fixtures covered revision selection, partial discovery and spaced
+paths. Six GitHub policy cases and six Caret cases checked inventory errors.
+The Phase 5 self-test rejected empty and partial compiler scans and the
+disconnected adapter mutation alongside the existing dispatch controls.
+
+The live Phase 5 scan now reaches the direct Lean backend import in
+src/compiler/90.tools/verify/source_model_v1.spl (TODO 1279). Both versions
+of the live Caret check reported 746 present and 1156 missing file targets
+(TODO 1280). Both checks still fail on this tree. No production stage
+binaries were run for the stage inventory fixtures.

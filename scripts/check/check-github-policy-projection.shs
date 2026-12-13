@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 2
+error() { echo "check-github-policy-projection: ERROR — nothing was checked ($*)" >&2; exit 2; }
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || error "cannot locate repository"
 cd "$ROOT"
 
 fail() { echo "check-github-policy-projection: FAIL — $*" >&2; exit 1; }
@@ -32,11 +33,40 @@ sh -n scripts/release/candidate-ref-create.shs || fail "candidate ref tool does 
 sh -n scripts/release/converge-reviewed-fix.shs || fail "convergence preparation tool does not parse"
 sh -n scripts/release/verify-forward-port-authority.shs ||
     fail "forward-port authority verifier does not parse"
-[ -z "$(find scripts/release -maxdepth 1 -type f \( -name '*.sh' -o -name '*.bash' \) -print)" ] ||
-    fail "release-local shell scripts must use the canonical .shs extension"
 
-for file in .github/rulesets/spipe-vcs-v3-*.json .github/*-environment.json; do
+# Include canonical scripts in the inventory so even a successful empty
+# listing cannot be mistaken for a clean extension check.
+tmp=$(mktemp -d) || error "cannot create inventory directory"
+trap 'rm -rf "$tmp"' EXIT
+find scripts/release -maxdepth 1 -type f \( -name '*.shs' -o -name '*.sh' -o -name '*.bash' \) -print \
+    >"$tmp/scripts" || error "release script enumeration failed"
+find .github -maxdepth 1 -name '*-environment.json' -print >"$tmp/environments" ||
+    error "environment enumeration failed"
+[ -s "$tmp/scripts" ] || error "empty release script inventory"
+[ -s "$tmp/environments" ] || error "empty environment inventory"
+
+files=0
+while IFS= read -r file; do
+    case "$file" in
+        *.shs) [ -f "$file" ] || error "missing release script: $file" ;;
+        *.sh|*.bash) fail "release-local shell scripts must use the canonical .shs extension" ;;
+        *) error "invalid release script path: $file" ;;
+    esac
+    files=$((files + 1))
+done <"$tmp/scripts"
+environments=0
+while IFS= read -r file; do
+    [ -f "$file" ] || error "missing environment: $file"
     jq -e . "$file" >/dev/null || fail "invalid JSON: $file"
+    environments=$((environments + 1))
+    files=$((files + 1))
+done <"$tmp/environments"
+[ "$environments" -eq 5 ] ||
+    fail "expected five managed environments including owner-convergence-admission"
+for file in .github/rulesets/spipe-vcs-v3-*.json; do
+    [ -f "$file" ] || error "missing ruleset: $file"
+    jq -e . "$file" >/dev/null || fail "invalid JSON: $file"
+    files=$((files + 1))
 done
 jq -e '
   .schema == "spipe-review-admission-broker/1" and
@@ -95,8 +125,6 @@ jq -e '
   .github/review-admission-broker.json >/dev/null ||
     fail "unconfigured dedicated review broker plan is not fail-closed"
 
-[ "$(find .github -maxdepth 1 -name '*-environment.json' | wc -l)" -eq 5 ] ||
-    fail "expected five managed environments including owner-convergence-admission"
 jq -e '.default_workflow_permissions == "read" and
        .can_approve_pull_request_reviews == false' \
     .github/actions-workflow-permissions.json >/dev/null ||
@@ -339,4 +367,4 @@ for environment in protected-integration release npm-release; do
     grep -Eq "$environment-environment.json" .spipe/policy/vcs.sdn ||
         fail "policy does not bind $environment environment"
 done
-echo "check-github-policy-projection: PASS — PR-only protection uses short-lived exact-state self-review admission; release environments remain independently protected"
+echo "check-github-policy-projection: PASS — files=$files checked. PR-only protection uses short-lived exact-state self-review admission; release environments remain independently protected"
