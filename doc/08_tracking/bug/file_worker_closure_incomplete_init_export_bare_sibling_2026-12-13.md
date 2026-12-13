@@ -337,3 +337,11 @@ under the SCV snapshot root". The trace's whole-item route also reuses its one
 registry lookup instead of doing a second one.
 
 Status unchanged: fix-implemented-verification-pending.
+
+Second review pass: root-relative keys are used only when both paths provably
+name one tree, meaning the same snapshot root, or a snapshot plus a checkout path
+under that snapshot's own checkout root. Snapshots of different checkouts,
+different revisions, and bare `scv-revision-*` roots with no checkout keep the
+full normalized paths, so they fail closed. The helpers are public as
+`module_surface_same_source_path_v1` / `module_surface_path_under_dir_v1` and
+pinned by absolute-path spec cases.

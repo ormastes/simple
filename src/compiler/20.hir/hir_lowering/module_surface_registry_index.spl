@@ -840,7 +840,7 @@ fn module_surface_resolve_export_sibling_key(
                 val candidate_index = module_surface_registry_index(registry, candidate)
                 if candidate_index >= 0 and candidate_index < registry.surfaces.len():
                     val candidate_path = registry.surfaces[candidate_index].canonical_path
-                    if _msri_same_source_path_v1(candidate_path, init_sibling_stem + ".spl") or _msri_same_source_path_v1(candidate_path, init_sibling_stem + "/__init__.spl"):
+                    if module_surface_same_source_path_v1(candidate_path, init_sibling_stem + ".spl") or module_surface_same_source_path_v1(candidate_path, init_sibling_stem + "/__init__.spl"):
                         return candidate
     val registry_package = module_surface_package_name_from_name(
         surface.preferred_registry_name)
@@ -871,7 +871,7 @@ fn module_surface_resolve_export_sibling_key(
             if target_index < 0 or target_index >= registry.surfaces.len():
                 return ""
             val target_path = registry.surfaces[target_index].canonical_path
-            if not _msri_same_source_path_v1(target_path, sibling_file) and not _msri_same_source_path_v1(target_path, sibling_package):
+            if not module_surface_same_source_path_v1(target_path, sibling_file) and not module_surface_same_source_path_v1(target_path, sibling_package):
                 return ""
         # The whole-item route passes `severity.Severity` here: its stem
         # `<dir>/severity/Severity` never exists, so the check above passed
@@ -885,32 +885,48 @@ fn module_surface_resolve_export_sibling_key(
                 val first_index = module_surface_registry_index(registry, target_name)
                 if first_index < 0 or first_index >= registry.surfaces.len():
                     return ""
-                if not _msri_path_under_dir_v1(registry.surfaces[first_index].canonical_path, sibling_dir):
+                if not module_surface_path_under_dir_v1(registry.surfaces[first_index].canonical_path, sibling_dir):
                     return ""
     target_name
 
-# Root-relative spelling of `path`. Admitted roots include both the SCV
+# Comparable spellings of two paths. Admitted roots include both the SCV
 # snapshot and the checkout, so an `__init__` and its true sibling can be
-# registered under different roots; compare their relative paths. A checkout
-# path is made relative with the peer's snapshot checkout root.
-fn _msri_logical_path_v1(path: text, peer: text) -> text:
-    val (_checkout, _snapshot, rel) = module_surface_scv_snapshot_split_v1(path)
-    if rel != "":
-        return rel
-    val (peer_checkout, _peer_snapshot, peer_rel) = module_surface_scv_snapshot_split_v1(peer)
-    if peer_rel != "" and peer_checkout != "" and path.starts_with(peer_checkout + "/"):
-        return path.substring(peer_checkout.byte_len() + 1)
-    path
+# registered under different roots. Root-relative keys are used only when both
+# sides provably name ONE tree: the same snapshot root, or a snapshot and a
+# checkout path under that snapshot's own checkout root. Anything else (another
+# checkout, another revision, a bare scv-revision root with no checkout) keeps
+# the normalized full paths, so the comparison fails closed.
+fn _msri_root_rel_pair_v1(a: text, b: text) -> (text, text):
+    val na = a.replace("\\", "/")
+    val nb = b.replace("\\", "/")
+    val (checkout_a, snapshot_a, rel_a) = module_surface_scv_snapshot_split_v1(na)
+    val (checkout_b, snapshot_b, rel_b) = module_surface_scv_snapshot_split_v1(nb)
+    if rel_a != "" and rel_b != "":
+        if snapshot_a == snapshot_b:
+            return (rel_a, rel_b)
+        return (na, nb)
+    if rel_a != "" and checkout_a != "" and nb.starts_with(checkout_a + "/"):
+        return (rel_a, nb.substring(checkout_a.byte_len() + 1))
+    if rel_b != "" and checkout_b != "" and na.starts_with(checkout_b + "/"):
+        return (na.substring(checkout_b.byte_len() + 1), rel_b)
+    (na, nb)
 
-fn _msri_same_source_path_v1(a: text, b: text) -> bool:
+# reason: canonical_path is the registry's own text path field; these compare two
+# such paths, so a domain path type would wrap the same text on both sides.
+@allow(primitive_api)
+pub fn module_surface_same_source_path_v1(a: text, b: text) -> bool:
     if a == b:
         return true
-    _msri_logical_path_v1(a, b) == _msri_logical_path_v1(b, a)
+    val (key_a, key_b) = _msri_root_rel_pair_v1(a, b)
+    key_a == key_b
 
-fn _msri_path_under_dir_v1(path: text, dir: text) -> bool:
+# reason: same text canonical_path inputs as module_surface_same_source_path_v1.
+@allow(primitive_api)
+pub fn module_surface_path_under_dir_v1(path: text, dir: text) -> bool:
     if path.starts_with(dir + "/"):
         return true
-    _msri_logical_path_v1(path, dir).starts_with(_msri_logical_path_v1(dir, path) + "/")
+    val (key_path, key_dir) = _msri_root_rel_pair_v1(path, dir)
+    key_path.starts_with(key_dir + "/")
 
 # Diagnostic for the class-A residual: the fail-closed check above runs in
 # source but the Stage 2 file worker still froze `export severity.Severity`
