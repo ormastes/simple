@@ -68,7 +68,7 @@ fn sale_add_product(store: EnterpriseStore, session: SessionContext, tenant: Ten
         return denied("invalid-session", sku)
     if not role_allows(who.role, "sale.catalog.admin"):
         return denied("forbidden", sku)
-    if sku == "" or price.amount_cents <= 0 or price.currency == "":
+    if sku == "" or not _sale_line_field_ok(sku) or price.amount_cents <= 0 or price.currency == "":
         return denied("invalid-record", sku)
     store_insert_row(store,
         "INSERT INTO products (tenant_id, sku, name, price_cents, currency) VALUES (?, ?, ?, ?, ?)",
@@ -203,10 +203,11 @@ fn sale_order_line_jurisdictions(store: EnterpriseStore, tenant_id: text, order_
             return out
     out
 
-# _sale_line_field_ok: a multi-line `created` detail field must not carry the
-# `|` / `@` delimiters, or the stored lines could not be read back.
+# _sale_line_field_ok: a sku or jurisdiction must not carry an order-detail
+# delimiter (`|` `@` `:` `;`), or a stored `created` detail could not be read
+# back unambiguously (a single-line `KIT:2@EU:1` would parse as the lines form).
 fn _sale_line_field_ok(value: text) -> bool:
-    not value.contains("|") and not value.contains("@")
+    not value.contains("|") and not value.contains("@") and not value.contains(":") and not value.contains(";")
 
 # sale_place_order_taxed is sale_place_order for a taxed jurisdiction: the
 # receivable is tax-inclusive. Journal (one UoW, via gl_post_pair):
@@ -223,6 +224,10 @@ fn sale_place_order_taxed(store: EnterpriseStore, session: SessionContext, tenan
     # 3. domain validation
     if qty <= 0 or order_id == "":
         return denied("invalid-record", order_id)
+    if not _sale_line_field_ok(sku):
+        return denied("invalid-record", sku)
+    if not _sale_line_field_ok(jurisdiction):
+        return denied("invalid-record", jurisdiction)
     val price = sale_product_price(store, tenant.tenant_id, sku)
     if price < 0:
         return denied("not-found", sku)
