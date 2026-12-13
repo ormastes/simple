@@ -56,7 +56,7 @@ times and neither subsumes the other:
 | Concept | Description |
 |---------|-------------|
 | phantom module import | a `use` whose module path exists nowhere on the resolution path |
-| baseline | the 22 findings that predate the gate; the gate fails on anything NOT in it |
+| baseline | the remaining pre-existing findings; the gate fails on anything NOT in it |
 
 ## Recovery and Troubleshooting
 

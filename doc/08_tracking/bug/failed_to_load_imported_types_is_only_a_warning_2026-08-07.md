@@ -184,3 +184,18 @@ to an error before that lands "breaks the stage-3 build outright" per the
 doc's own words). Not a code bug to TDD-fix in isolation; the blocking
 prerequisite work is out of this pass's scope. Leaving OPEN, no code
 change made.
+
+## 2026-12-13 partial fix and remaining work
+
+Context-aware HIR lowering already rejects unresolved modules by default.
+The documented opt-in now requires the literal value 1. Both bare and dotted
+imports failed under unset, empty, 0 and false with deprecated warnings
+suppressed, and succeeded with 1. The native Stage 2 system test confirmed
+a missing dotted import fails before producing an executable.
+
+TODO 1234 tracks the self-hosted driver. Its closure scan skips unresolved
+single-segment names because it also sees prose and scoped pseudo-imports.
+The bare probe reached parsing. Require an explicit selective import of an
+absent module to fail with a named diagnostic while keeping legitimate scoped
+references and embedded text working. The source scanner remains a separate
+check. Its baseline dropped from 19 to 7 entries without adding any.

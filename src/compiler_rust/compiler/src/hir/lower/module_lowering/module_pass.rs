@@ -77,7 +77,7 @@ fn unresolved_import_fatal(segments: &[String], err: &impl std::fmt::Display) ->
     if !rendered.contains("cannot resolve import") {
         return Ok(());
     }
-    if std::env::var_os("SIMPLE_ALLOW_UNRESOLVED_IMPORTS").is_some() {
+    if std::env::var("SIMPLE_ALLOW_UNRESOLVED_IMPORTS").as_deref() == Ok("1") {
         eprintln!(
             "[WARN] unresolved import {:?} tolerated via SIMPLE_ALLOW_UNRESOLVED_IMPORTS: {}",
             segments, rendered
