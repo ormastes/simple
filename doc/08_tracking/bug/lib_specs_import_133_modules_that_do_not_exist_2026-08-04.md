@@ -380,3 +380,17 @@ and line breaks before assembling state rows. Direct compiler library
 evaluation passed 25 comparisons in five examples, including audience
 filtering, then reproduced and fixed the two-comparison delimiter example.
 The self-hosted runner was unavailable. Other library imports remain open.
+
+## PostgreSQL scalar control registry
+
+Recovered the parent-owned registry from 4c1b300a837 at its original
+nogc_async_mut path and returned its spec to the active suite. Invalid
+namespaces previously fell back to namespace 1. They now construct an
+empty registry that cannot issue handles. The public operations remain
+local to the parent. No worker or network integration was added.
+
+Direct compiler-library evaluation resolved the original std import and
+passed the existing 40 comparisons in five examples. The new invalid
+namespace case failed before the correction. All 11 added comparisons
+then passed, including generation reuse in the last valid namespace.
+The full self-hosted suite remains unrun. Other library imports remain open.
