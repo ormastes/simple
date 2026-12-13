@@ -1751,10 +1751,14 @@ impl Lowerer {
                 _ => "?",
             };
             // Only now do named arguments have the same order as the slots.
-            if !ctx.presence_guarded.is_empty() && args.iter().any(|a| a.name.is_some()) {
+            if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
+                && args.iter().any(|a| a.name.is_some())
+            {
                 for (arg, slot) in args_hir.iter_mut().zip(&slot_types) {
                     if let Some(ty) = slot {
-                        if self.guarded_sequence_inner(arg, ctx).is_some() {
+                        if matches!(arg.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
+                            || self.guarded_sequence_inner(arg, ctx).is_some()
+                        {
                             *arg = self.narrowed_value_for_slot(arg.clone(), *ty, ctx);
                         }
                     }
@@ -1762,6 +1766,7 @@ impl Lowerer {
             }
             for (i, (arg, pty)) in args_hir.iter().zip(slot_types.iter()).enumerate() {
                 if let Some(pty) = pty {
+                    self.check_optional_binding_argument(arg, *pty, callee_name, i, ctx)?;
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_out_of_range_literal(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
@@ -1822,6 +1827,35 @@ impl Lowerer {
             ty: erased_ret_ty,
         };
         Ok(self.instantiate_generic_call(call, ret_ty))
+    }
+
+    /// Check only proven optional locals at their final argument position.
+    /// An immutable match binding can carry an absent struct or enum even
+    /// when the enclosing variant matched. Guarded views use the payload.
+    fn check_optional_binding_argument(
+        &self,
+        arg: &HirExpr,
+        expected: TypeId,
+        callee: &str,
+        position: usize,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        let HirExprKind::Local(index) = arg.kind else { return Ok(()) };
+        if ctx.unsafe_depth != 0
+            || self.module.types.optional_inner(arg.ty) != Some(expected)
+            || ctx.presence_guarded.contains(&index)
+            || !ctx.locals.get(index).is_some_and(|local| local.mutability == simple_parser::ast::Mutability::Immutable)
+        {
+            return Ok(());
+        }
+        let Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) = self.module.types.get(expected) else {
+            return Ok(());
+        };
+        Err(LowerError::Unsupported(format!(
+            "{} E-OPTION-ARG: argument {} of `{callee}` expected `{name}`, found `{name}?` without a presence guard",
+            crate::hir::LOWERING_TYPE_ERROR_TAG,
+            position + 1,
+        )))
     }
 
     /// Reject a function or type (constructor) value bound to an enum-typed

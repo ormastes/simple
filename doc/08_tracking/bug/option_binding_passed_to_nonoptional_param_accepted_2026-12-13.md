@@ -36,3 +36,20 @@ applies: the fix is to reject, not to accept nil.
   parameter would find the rest. The `step` field of the same arm was already
   matched Some/None, so the author knew it was optional - only the type checker
   could have caught start/end.
+
+## 2026-12-13 · Rust compiler library
+
+The direct HIR probe accepted an unguarded optional struct binding in a
+required parameter. The checker now reports E1003 with E-OPTION-ARG when
+an immutable optional binding is passed to its required struct or enum
+slot. It checks the final slot order and narrows guarded named arguments
+before comparing types. Guarding the first field does not prove presence
+of the second.
+
+The compiler library tests live in
+`src/compiler_rust/compiler/tests/optional_call_argument.rs`. The system
+wrapper is `test/03_system/compiler/optional_call_argument_spec.spl`.
+
+Keep this P2 open for the self-hosted path. Its E-OPTION-ARG reporting
+depends on typecheck severity. Verify the original Range case under the
+release profile and require rejection before execution.
