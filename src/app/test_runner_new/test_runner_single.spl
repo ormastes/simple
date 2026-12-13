@@ -516,6 +516,36 @@ fn spec_exec_limit_directive(file_path: text) -> i64:
     val content = file_read(file_path)
     spec_exec_limit_from_source(content)
 
+fn spec_collector_only_from_source(content: text, report_requested: bool) -> bool:
+    """Opt in only on the first line. A requested report always owns the collector."""
+    if report_requested:
+        return false
+    content.starts_with("# @coverage_collector\n") or content.starts_with("# @coverage_collector\r\n")
+
+fn _restore_collector_env(key: text, previous: text) -> bool:
+    if previous == "":
+        return env_remove_process(key)
+    env_set(key, previous)
+
+fn _run_collector_spec(binary: text, args: [text], timeout_ms: i64, output: text) -> (text, text, i64):
+    # The child reads this flag once during startup. Keep its automatic flush
+    # away from report artifacts, and restore the parent even after a timeout.
+    val previous_flag = env_get("SIMPLE_COVERAGE")
+    val previous_output = env_get("SIMPLE_COVERAGE_OUTPUT")
+    if not env_set("SIMPLE_COVERAGE_OUTPUT", output):
+        return ("", "cannot set spec collector output", 1)
+    if not env_set("SIMPLE_COVERAGE", "1"):
+        val _ = _restore_collector_env("SIMPLE_COVERAGE_OUTPUT", previous_output)
+        return ("", "cannot enable spec collector", 1)
+    val child = process_run_bounded_spec_child(binary, args, timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
+    val restored_flag = _restore_collector_env("SIMPLE_COVERAGE", previous_flag)
+    val restored_output = _restore_collector_env("SIMPLE_COVERAGE_OUTPUT", previous_output)
+    if file_exists(output):
+        val _ = file_delete(output)
+    if not restored_flag or not restored_output:
+        return ("", "cannot restore spec collector environment", 1)
+    child
+
 fn spec_jit_spec_entry_from_source(content: text) -> bool:
     """Pure variant of `spec_jit_spec_entry_directive` operating on preloaded source."""
     content.starts_with("# @jit_spec_entry\n") or find_raw(content, "\n# @jit_spec_entry\n") >= 0
@@ -1815,7 +1845,10 @@ fn _run_single_target_impl(args: [text]) -> i64:
     # std/nogc_sync_mut/io/process_ops.spl (SIMPLE_TEST_CHILD_ENV_SCRUB_ENV).
     val _ = env_set(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, "1")
     val child_start = time_now_unix_micros()
-    val (stdout, stderr, code) = process_run_bounded_spec_child(child_binary, child_args, timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
+    val (stdout, stderr, code) = if spec_collector_only_from_source(spec_source, cov_on):
+        _run_collector_spec(child_binary, child_args, timeout_ms, evidence_path + ".coverage.sdn")
+    else:
+        process_run_bounded_spec_child(child_binary, child_args, timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
     val child_elapsed_ms = (time_now_unix_micros() - child_start) / 1000
     val _ = env_remove_process(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV)
     val _ = env_set(DIR_PREVENTION_ENV, previous_dir_prevention)

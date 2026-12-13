@@ -1,7 +1,7 @@
 # coverage_unary_not_probe_spec cannot run its collector through `simple test`
 
-Status: OPEN. The spec is tagged `@tag:in-development` until the runner can activate
-the collector. Found by the Lunar interpreter sweep (2026-10-30).
+Status: OPEN pending deployed runner confirmation. Originally tagged
+`@tag:in-development`. Found by the Lunar interpreter sweep (2026-10-30).
 Related: `doc/08_tracking/bug/interpreter_coverage_unary_not_leaves_20261011.md`.
 
 ## Symptom
@@ -31,3 +31,17 @@ Do one of these: the runner activates the collector for this spec without
 requiring the Phase 7 APK receipt; the seed publishes that receipt; or the
 self-hosted binary is deployed. When the lane works, remove the
 `@tag:in-development` line from the spec.
+
+## 2026-12-13 collector-only child
+
+The single-target runner recognizes `# @coverage_collector` on the first
+line of a spec. It scopes collection to the child and discards that child's
+temporary coverage file. An explicit coverage report still requires normal
+Phase 7 evidence. The unary probe now carries the directive and has returned
+to ordinary test selection.
+
+The Linux compiler library interpreter passed all three examples of the
+original spec with collection enabled. A separate probe exercised the runner
+helpers with a failing process and checked output isolation, parent environment
+restoration, directive parsing and report precedence. The deployed
+`simple test` command still needs an end-to-end run before closing this row.
