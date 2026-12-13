@@ -21,7 +21,8 @@ use std.common.perf.execution_metrics.{ResourceUsage, resource_evidence_quality_
 use app.test_runner.nogc_sync_mut.test_db_core.{parse_rfc3339_to_micros}
 use app.test_runner.nogc_sync_mut.test_db_record.{TestDbFileRow}
 use std.common.traceability.case_events.{decode_trace_case_events}
-use app.test_runner.nogc_sync_mut.trace_digests.{trace_events_with_digests}
+use app.test_runner.nogc_sync_mut.trace_digests.{trace_events_for_recording}
+use std.io_runtime.{file_exists, file_hash_sha256_or_empty}
 use std.common.traceability.run_plan.{TraceRunPlan}
 use std.common.traceability.test_query.{TestQuery, TestQueryPage, TestQueryRow, TestQueryError, TestQueryErrorKind, TestRunId, TestPlannedCaseId, TestPlannedCaseIdentity, TestCasePath, TestCaseName, TestCaseKey, TestScopedQuery, project_run_case_rows, paginate_test_query_rows, scoped_test_query_identity, test_path_in_levels, TestLevelMatch}
 use std.common.traceability.model.{trace_sorted_ids}
@@ -39,11 +40,22 @@ pub enum TraceRunPrepState:
     Prepared
     Unprepared
 
+# Metadata validation guarantees one sha256:<hex> per path. Case events
+# use the raw hexadecimal form returned by file_hash_sha256_or_empty.
+fn prepared_sspec_digests(metadata: TraceSspecPlannedRequest) -> Dict<text, text>:
+    var digests: Dict<text, text> = {}
+    for record in metadata.definitions:
+        val path = record.definition.test_path
+        if not digests.contains_key(path):
+            digests[path] = record.source_sha256.slice(7, record.source_sha256.byte_len())
+    digests
+
 class RunnerTestDb:
     db: TestDatabaseExtended
     current_run_id: text
     _trace_prepare_failed: bool = false
     _trace_prepared_run_id: text = ""
+    _trace_prepared_digests: Dict<text, text> = {}
 
     # Save the plan and its full definition metadata in one owner generation.
     # This is still unverified intent; the caller must bind execution inputs.
@@ -72,16 +84,14 @@ class RunnerTestDb:
                 self._trace_prepare_failed = true
                 Err("trace SSpec intent was not durably prepared: " + reason)
             case Ok(_):
+                self._trace_prepared_digests = prepared_sspec_digests(metadata)
                 self._trace_prepared_run_id = run_id
                 Ok(plan)
 
     # A metadata-aware child must use this entry rather than accepting a
     # legacy plan-only run. Fresh load validates the stored envelope and plan.
     static fn resume_trace_sspec_run(run_id: text) -> Result<RunnerTestDb, text>:
-        var owner = RunnerTestDb.resume_trace_run(run_id)?
-        match owner.db.get_trace_sspec_metadata(run_id)?:
-            case Some(_): Ok(owner)
-            case None: Err("persisted trace SSpec metadata is missing")
+        RunnerTestDb.resume_trace_owner(run_id, true)
 
     # The owner allocates the run identity; callers supply only frozen intent.
     # A returned plan means save succeeded, not that evidence is qualified.
@@ -114,8 +124,16 @@ class RunnerTestDb:
         if self._trace_prepared_run_id != "":
             return Err("trace run intent is already prepared")
         self.db.record_trace_run_plan(plan)?
+        # Generic plans have no persisted source hashes. Capture each path
+        # once before execution and leave missing sources unattributed.
+        var digests: Dict<text, text> = {}
+        for item in plan.cases:
+            val path = item.test_path
+            if not digests.contains_key(path):
+                digests[path] = if file_exists(path): file_hash_sha256_or_empty(path) else: ""
         match self.save():
             case Ok(_):
+                self._trace_prepared_digests = digests
                 self._trace_prepared_run_id = plan.run_id
                 Ok(())
             case Err(reason):
@@ -132,10 +150,19 @@ class RunnerTestDb:
     # Resume attaches only freshly loaded persisted intent. It cannot attach
     # unsaved in-memory rows and does not grant a concurrent writer lease.
     static fn resume_trace_run(run_id: text) -> Result<RunnerTestDb, text>:
+        RunnerTestDb.resume_trace_owner(run_id, false)
+
+    static fn resume_trace_owner(run_id: text, require_sspec: bool) -> Result<RunnerTestDb, text>:
         var owner = RunnerTestDb.load()?
         owner.db.validate_trace_run_active(run_id)?
         match owner.db.get_trace_run_plan(run_id)? :
             case Some(_):
+                match owner.db.get_trace_sspec_metadata(run_id)?:
+                    case Some(metadata):
+                        owner._trace_prepared_digests = prepared_sspec_digests(metadata)
+                    case None:
+                        if require_sspec:
+                            return Err("persisted trace SSpec metadata is missing")
                 owner.current_run_id = run_id
                 owner._trace_prepared_run_id = run_id
                 Ok(owner)
@@ -180,7 +207,11 @@ class RunnerTestDb:
         val events = decode_trace_case_events(events_sdn)?
         if events.len() == 0:
             return Err("trace events cannot be an empty execution claim")
-        self.db.record_trace_case_events(run_id, test_file, trace_events_with_digests(events, test_file))
+        var prepared_digest = ""
+        if self._trace_prepared_run_id == run_id:
+            prepared_digest = self._trace_prepared_digests.get(test_file) ?? ""
+        val attributed = trace_events_for_recording(events, prepared_digest)?
+        self.db.record_trace_case_events(run_id, test_file, attributed)
 
     # Update test result (custom API)
     me update_test_result(

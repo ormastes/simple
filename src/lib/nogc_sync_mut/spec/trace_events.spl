@@ -3,6 +3,9 @@
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.spec.evidence_path.{test_evidence_path_v1}
 use std.nogc_sync_mut.io.file_ops.{file_append}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.io_runtime.{file_hash_sha256_or_empty}
+use std.common.traceability.case_events.{TestBinaryDigest}
 use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TraceTransitionEventV1, classify_test_failure_code, TestEventAtMicros, TestFailureSummary, TestHostTriple, TestBackendName, TestFailureCode, encode_trace_case_event}
 use std.nogc_sync_mut.io.env_ops.{host_arch, host_os}
 use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
@@ -11,6 +14,7 @@ use std.nogc_sync_mut.spec.env_detect.{get_runtime_mode}
 # host/backend are process constants: resolve once (host_arch/host_os may shell out).
 var _trace_host_cache: text = ""
 var _trace_backend_cache: text = ""
+var _trace_worker_digest: TestBinaryDigest? = None
 var _trace_module_hits_cache: [text] = []
 var _trace_transitions_cache: [TraceTransitionEventV1] = []
 
@@ -24,14 +28,20 @@ pub fn clip_failure_summary(failure: text) -> text:
         out = out + ch
     out
 
-# Digests are stamped by the parent runner at record time (test_runner/trace_digests.spl):
-# it knows the spec path and hashes once per file/process, not per event.
-fn _trace_facts(failure: text) -> TraceCaseFacts:
+# Resolve executable identity in the emitting process. The owner separately
+# supplies the planned source digest when the run has one.
+pub fn trace_worker_case_facts_v1(failure: text) -> TraceCaseFacts:
     if _trace_host_cache == "":
         _trace_host_cache = host_arch() + "-" + host_os()
         _trace_backend_cache = get_runtime_mode()
         if _trace_backend_cache == "":
             _trace_backend_cache = "unknown"
+        # Hash the worker itself once, after trace opt-in. An unavailable
+        # executable remains unknown rather than inheriting a recorder hash.
+        if val executable = self_exe_path():
+            val digest = file_hash_sha256_or_empty(executable)
+            if digest != "":
+                _trace_worker_digest = Some(TestBinaryDigest(value: digest))
     var at: TestEventAtMicros? = None
     val micros = time_sample_unix_micros_or_failure()
     if micros >= 0:
@@ -48,7 +58,7 @@ fn _trace_facts(failure: text) -> TraceCaseFacts:
     val aid_opt: text? = if attempt_id != "": Some(attempt_id) else: None
     val pd_opt: text? = if param_digest != "": Some(param_digest) else: None
     TraceCaseFacts(at: at, failure: summary, host: Some(TestHostTriple(value: _trace_host_cache)),
-        backend: Some(TestBackendName(value: _trace_backend_cache)), failure_code: code,
+        backend: Some(TestBackendName(value: _trace_backend_cache)), failure_code: code, binary_digest: _trace_worker_digest,
         attempt_id: aid_opt, parameter_digest: pd_opt, capture_completeness: comp,
         module_hits: if hits_enabled: _trace_module_hits_cache else: [])
 
@@ -80,7 +90,7 @@ pub fn trace_transitions_snapshot_v1() -> [TraceTransitionEventV1]:
 pub fn emit_trace_case_event(case_name: text, phase: text, outcome: text, failure: text = ""):
     if (env_get("SIMPLE_TRACE_CASE_EVENTS") ?? "") != "1":
         return
-    val payload = encode_trace_case_event(TraceCaseEvent(case_name: case_name, phase: phase, outcome: outcome, facts: Some(_trace_facts(failure))))
+    val payload = encode_trace_case_event(TraceCaseEvent(case_name: case_name, phase: phase, outcome: outcome, facts: Some(trace_worker_case_facts_v1(failure))))
     # The runner already gives each native/interpreter child its own result
     # file. Append independently parseable canonical SDN documents beside it;
     # this retains earlier events if the child crashes or stdout is truncated.

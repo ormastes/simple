@@ -1,8 +1,4 @@
-# Plan 3.5 digests for recorded case events. Each digest is computed at most once:
-# the spec-file digest once per path per process, the executable digest once per
-# process. Events never trigger a hash on their own. The spec-digest cache is keyed
-# by path only, which is sound because the recording lane is a short-lived child
-# process (a spec file cannot change under it mid-run).
+# Local probes cache digests per process. Imported events use only worker facts and run preparation data.
 use std.io_runtime.{file_exists, file_hash_sha256_or_empty}
 use std.nogc_sync_mut.spec.engine_probe.{self_exe_path}
 use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestDefinitionDigest, TestBinaryDigest}
@@ -51,7 +47,7 @@ pub fn trace_definition_digest(spec_path: text) -> TestDefinitionDigest?:
         return None
     Some(TestDefinitionDigest(value: digest))
 
-# sha256 of the recording process's real executable (self_exe_path), never
+# sha256 of the local process's real executable (self_exe_path), never
 # argv[0]: under the interpreter argv[0] is the .spl script. None when no real
 # executable resolves.
 pub fn trace_binary_digest() -> TestBinaryDigest?:
@@ -66,16 +62,55 @@ pub fn trace_binary_digest() -> TestBinaryDigest?:
         return None
     Some(TestBinaryDigest(value: _binary_cache))
 
-# Stamp both digests onto every event's facts, keeping the facts already there.
+fn _with_missing_digests(event: TraceCaseEvent, definition: TestDefinitionDigest?, binary: TestBinaryDigest?) -> TraceCaseEvent:
+    var facts = event.facts ?? TraceCaseFacts()
+    if not facts.definition_digest.?:
+        facts.definition_digest = definition
+    if not facts.binary_digest.?:
+        facts.binary_digest = binary
+    TraceCaseEvent(case_name: event.case_name, phase: event.phase, outcome: event.outcome, facts: Some(facts))
+
+# Only for events produced inside this process.
 pub fn trace_events_with_digests(events: [TraceCaseEvent], spec_path: text) -> [TraceCaseEvent]:
     val definition = trace_definition_digest(spec_path)
     val binary = trace_binary_digest()
     var out: [TraceCaseEvent] = []
     for event in events:
-        var facts = TraceCaseFacts(definition_digest: definition, binary_digest: binary)
-        match event.facts:
-            case Some(found):
-                facts = TraceCaseFacts(at: found.at, failure: found.failure, host: found.host, backend: found.backend, failure_code: found.failure_code, definition_digest: definition, binary_digest: binary)
-            case None: pass
-        out.push(TraceCaseEvent(case_name: event.case_name, phase: event.phase, outcome: event.outcome, facts: Some(facts)))
+        out.push(_with_missing_digests(event, definition, binary))
     out
+
+fn _raw_sha256(value: text) -> bool:
+    if value.len() != 64:
+        return false
+    for ch in value.chars():
+        if not "0123456789abcdef".contains(ch):
+            return false
+    true
+
+# Prepared source identifies the planned definition only. It cannot prove
+# which bytes the child read. Never substitute the recorder's executable.
+pub fn trace_events_for_recording(events: [TraceCaseEvent], prepared_digest: text) -> Result<[TraceCaseEvent], text>:
+    var definition: TestDefinitionDigest? = None
+    if prepared_digest != "":
+        if not _raw_sha256(prepared_digest):
+            return Err("invalid prepared definition digest")
+        definition = Some(TestDefinitionDigest(value: prepared_digest))
+    var source = prepared_digest
+    var binary = ""
+    var out: [TraceCaseEvent] = []
+    for event in events:
+        val facts = event.facts ?? TraceCaseFacts()
+        match facts.definition_digest:
+            case Some(digest):
+                if not _raw_sha256(digest.value) or (source != "" and source != digest.value):
+                    return Err("invalid or conflicting worker definition digest")
+                source = digest.value
+            case None: pass
+        match facts.binary_digest:
+            case Some(digest):
+                if not _raw_sha256(digest.value) or (binary != "" and binary != digest.value):
+                    return Err("invalid or conflicting worker binary digest")
+                binary = digest.value
+            case None: pass
+        out.push(_with_missing_digests(event, definition, None))
+    Ok(out)
