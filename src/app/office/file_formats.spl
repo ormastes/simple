@@ -24,12 +24,22 @@ use common.office.number.{office_parse_signed_decimal_f64}
 fn _span(s: text) -> TextSpan:
     TextSpan(text: s, style: InlineStyle.Normal, link_url: "", footnote_id: "", comment_id: "", revision_id: "")
 
+fn _inline_marker_at(s: text, pos: i32, marker: text) -> bool:
+    if pos + marker.byte_len() > s.byte_len():
+        return false
+    var j = 0
+    while j < marker.byte_len():
+        if s.byte_at(pos + j) != marker.byte_at(j):
+            return false
+        j = j + 1
+    true
+
 fn _find_marker(s: text, marker: text, from: i32) -> i32:
     """Index of the next occurrence of marker at or after `from`, or -1."""
     var i = from
     val mlen = marker.byte_len()
-    while i + mlen <= s.len():
-        if s.slice(i, i + mlen) == marker:
+    while i + mlen <= s.byte_len():
+        if _inline_marker_at(s, i, marker):
             return i
         i = i + 1
     -1
@@ -87,28 +97,34 @@ fn parse_inline_spans(s: text, comment_start: i32) -> InlineSpanParseResult:
     markers/links/references stay literal text."""
     var spans: [TextSpan] = []
     var comments: [CommentDef] = []
-    var plain = ""
+    # Slice complete plain runs only at ASCII delimiters or end of input.
+    var plain_start = 0
     var i = 0
-    while i < s.len():
-        if s.slice(i, i + 2) == "[^":
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b != 91 and b != 42 and b != 96:  # [, * or backtick
+            i = i + 1
+            continue
+        if _inline_marker_at(s, i, "[^"):
             val close_bracket = _find_marker(s, "]", i + 2)
             if close_bracket > i + 1:
-                if plain != "":
-                    spans.push(_span(plain))
-                    plain = ""
+                if i > plain_start:
+                    spans.push(_span(s.slice(plain_start, i)))
+
                 val fn_id = s.slice(i + 2, close_bracket)
                 spans.push(TextSpan(text: "", style: InlineStyle.Normal, link_url: "", footnote_id: fn_id, comment_id: "", revision_id: ""))
                 i = close_bracket + 1
+                plain_start = i
                 continue
-        if s.slice(i, i + 3) == "[>>":
+        if _inline_marker_at(s, i, "[>>"):
             val close_marker = _find_marker(s, "<<]", i + 3)
             if close_marker > i + 2:
                 val inner = s.slice(i + 3, close_marker)
                 val colon = _find_marker(inner, ": ", 0)
                 if colon > 0:
-                    if plain != "":
-                        spans.push(_span(plain))
-                        plain = ""
+                    if i > plain_start:
+                        spans.push(_span(s.slice(plain_start, i)))
+
                     if spans.len() > 0:
                         val author = inner.slice(0, colon)
                         val ctext = inner.slice(colon + 2, inner.byte_len())
@@ -117,44 +133,47 @@ fn parse_inline_spans(s: text, comment_start: i32) -> InlineSpanParseResult:
                         spans = _replace_last_span(spans, TextSpan(text: target.text, style: target.style, link_url: target.link_url, footnote_id: target.footnote_id, comment_id: cid, revision_id: target.revision_id))
                         comments.push(CommentDef(id: cid, author: author, text: ctext))
                         i = close_marker + 3
+                        plain_start = i
                         continue
-        if s.slice(i, i + 1) == "[" and not (i > 0 and s.slice(i - 1, i) == "!"):
+        if _inline_marker_at(s, i, "[") and not (i > 0 and _inline_marker_at(s, i - 1, "!")):
             val close_bracket = _find_marker(s, "]", i + 1)
-            if close_bracket > i and close_bracket + 1 < s.len() and s.slice(close_bracket + 1, close_bracket + 2) == "(":
+            if close_bracket > i and close_bracket + 1 < s.byte_len() and _inline_marker_at(s, close_bracket + 1, "("):
                 val close_paren = _find_marker(s, ")", close_bracket + 2)
                 if close_paren > close_bracket + 1:
-                    if plain != "":
-                        spans.push(_span(plain))
-                        plain = ""
+                    if i > plain_start:
+                        spans.push(_span(s.slice(plain_start, i)))
+
                     val link_text = s.slice(i + 1, close_bracket)
                     val url = s.slice(close_bracket + 2, close_paren)
                     spans.push(TextSpan(text: link_text, style: InlineStyle.Normal, link_url: url, footnote_id: "", comment_id: "", revision_id: ""))
                     i = close_paren + 1
+                    plain_start = i
                     continue
         var marker = ""
         var style = InlineStyle.Normal
-        if i + 2 <= s.len() and s.slice(i, i + 2) == "**":
+        if i + 2 <= s.byte_len() and _inline_marker_at(s, i, "**"):
             marker = "**"
             style = InlineStyle.Bold
-        elif s.slice(i, i + 1) == "*":
+        elif _inline_marker_at(s, i, "*"):
             marker = "*"
             style = InlineStyle.Italic
-        elif s.slice(i, i + 1) == "`":
+        elif _inline_marker_at(s, i, "`"):
             marker = "`"
             style = InlineStyle.Code
         if marker != "":
             val close = _find_marker(s, marker, i + marker.byte_len())
             if close > i + marker.byte_len() - 1:
-                if plain != "":
-                    spans.push(_span(plain))
-                    plain = ""
+                if i > plain_start:
+                    spans.push(_span(s.slice(plain_start, i)))
+
                 spans.push(TextSpan(text: s.slice(i + marker.byte_len(), close), style: style, link_url: "", footnote_id: "", comment_id: "", revision_id: ""))
                 i = close + marker.byte_len()
+                plain_start = i
                 continue
-        plain = "{plain}{s.slice(i, i + 1)}"
+
         i = i + 1
-    if plain != "":
-        spans.push(_span(plain))
+    if i > plain_start:
+        spans.push(_span(s.slice(plain_start, i)))
     if spans.len() == 0:
         spans.push(_span(""))
     InlineSpanParseResult(spans: spans, comments: comments)
@@ -184,7 +203,7 @@ fn _footnote_def_parts(line: text) -> (bool, text, text):
     val close = _find_marker(line, "]", 2)
     if close < 2:
         return (false, "", "")
-    if close + 1 >= line.len() or line.slice(close + 1, close + 2) != ":":
+    if not _inline_marker_at(line, close + 1, ":"):
         return (false, "", "")
     val fn_id = line.slice(2, close)
     var rest = line.slice(close + 2, line.byte_len())
