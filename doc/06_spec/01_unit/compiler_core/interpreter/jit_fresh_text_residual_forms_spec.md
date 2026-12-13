@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 9 | 9 | 0 | 0 |
+| 10 | 10 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -264,6 +264,41 @@ expect(live_strings() - before_keep >= 4).to_equal(true)
 
 </details>
 
+#### releases fresh text forwarded by a callback to a borrowing helper
+
+- Forward whole slices and factory results to the named reader
+   - Expected: callback_arg(reader, w, 1000) equals `5000`
+   - Expected: live_strings() - before <= 10 is true
+- Keep both fresh strings when the forwarded argument escapes
+   - Expected: callback_arg(keeper, w, 2) equals `10`
+   - Expected: STASH.len() equals `4`
+   - Expected: live_strings() - before_keep >= 4 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Forward whole slices and factory results to the named reader")
+val w = "a" + "b"
+val reader: fn(text) -> i64 = \s: borrowed_length(s)
+val before = live_strings()
+expect(callback_arg(reader, w, 1000)).to_equal(5000)
+expect(live_strings() - before <= 10).to_equal(true)
+step("Keep both fresh strings when the forwarded argument escapes")
+STASH = []
+val keeper: fn(text) -> i64 = \s: retaining_length(s)
+val before_keep = live_strings()
+expect(callback_arg(keeper, w, 2)).to_equal(10)
+expect(STASH.len()).to_equal(4)
+expect(live_strings() - before_keep >= 4).to_equal(true)
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -271,7 +306,7 @@ expect(live_strings() - before_keep >= 4).to_equal(true)
 | Category | Compiler |
 | Status | Active |
 | Source | `test/01_unit/compiler_core/interpreter/jit_fresh_text_residual_forms_spec.spl` |
-| Updated | 2026-12-12 |
+| Updated | 2026-12-13 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -283,8 +318,8 @@ Tests covering seed JIT frees residual fresh-text forms (todo 1125).
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 9 |
-| Active scenarios | 9 |
+| Total scenarios | 10 |
+| Active scenarios | 10 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

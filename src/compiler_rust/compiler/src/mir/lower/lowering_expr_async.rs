@@ -597,9 +597,8 @@ fn lambda_boundary_facts(
         }
         _ => false,
     };
-    // Publish a fact only for a known scalar query on the actual text parameter.
-    // Nothing in this body can store or return its receiver. Other bodies keep
-    // their existing local analysis and carry no cross-function ownership proof.
+    // The only use of the actual parameter must be a scalar query or a direct
+    // handoff to a named function whose entire body only borrows this argument.
     let borrowed_text_word = borrow.map_or(0, |borrow| {
         use crate::hir::{HirExprKind, HirStmt};
         let query = match &body.kind {
@@ -609,13 +608,23 @@ fn lambda_boundary_facts(
             },
             _ => body,
         };
-        let HirExprKind::MethodCall { receiver, method, args, .. } = &query.kind else { return 0; };
-        let HirExprKind::Local(idx) = receiver.kind else { return 0; };
-        if params.len() > crate::mir::LambdaBoundaryFacts::MAX_PARAMS
-            || !args.is_empty() || !matches!(method.as_str(), "len" | "length" | "is_empty")
-            || borrow.shadows(method) || borrow.shadows("rt_len") {
+        if params.len() > crate::mir::LambdaBoundaryFacts::MAX_PARAMS {
             return 0;
         }
+        let argument = match &query.kind {
+            HirExprKind::MethodCall { receiver, method, args, .. }
+                if args.is_empty() && matches!(method.as_str(), "len" | "length" | "is_empty")
+                    && !borrow.shadows(method) && !borrow.shadows("rt_len") => receiver.as_ref(),
+            HirExprKind::Call { func, args } => {
+                let (HirExprKind::Global(name), [arg]) = (&func.kind, args.as_slice()) else { return 0; };
+                if !borrow.text_param_borrows(name, 0, 1) {
+                    return 0;
+                }
+                arg
+            }
+            _ => return 0,
+        };
+        let HirExprKind::Local(idx) = argument.kind else { return 0; };
         let Some(pos) = param_local_indices.iter().position(|local| *local == idx) else { return 0; };
         if !matches!(params[pos].1, TypeId::STRING | TypeId::ANY) {
             return 0;
