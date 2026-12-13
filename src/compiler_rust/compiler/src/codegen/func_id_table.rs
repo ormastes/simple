@@ -48,6 +48,7 @@ pub struct FuncIdTable {
     /// Private boxed entries the pinned C pipeline actually emitted for verified text readers.
     pinned_text_readers: Vec<FuncId>,
     pinned_float_readers: Vec<FuncId>,
+    pub(super) fold_wrappers: Vec<(FuncId, FuncId)>,
     /// tail -> keys of `map` that match a probe with that tail. A key appears
     /// once per tail it qualifies for (see `qualified_tails`), never twice
     /// under the same tail.
@@ -89,6 +90,10 @@ impl FuncIdTable {
 
     pub(crate) fn add_pinned_float_reader(&mut self, entry: FuncId) {
         if self.pinned_float_readers.len() < 4 { self.pinned_float_readers.push(entry); }
+    }
+
+    pub(crate) fn fold_wrappers(&self) -> &[(FuncId, FuncId)] {
+        &self.base.as_deref().unwrap_or(self).fold_wrappers
     }
 
     pub(crate) fn pinned_float_readers(&self) -> &[FuncId] {

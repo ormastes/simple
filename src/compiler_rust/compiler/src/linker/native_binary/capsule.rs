@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use object::{Object, ObjectSymbol};
+use object::{Object, ObjectSection, ObjectSymbol};
 use ring::digest::{digest, SHA256};
 
 const FAMILY: &[&str] = &[
@@ -51,6 +51,7 @@ pub(crate) struct NativeCapsule {
     archive_hash: String,
     archive: Vec<u8>,
     float_add_family: bool,
+    pub(crate) float_fold_family: bool,
 }
 
 impl std::fmt::Debug for NativeCapsule {
@@ -77,13 +78,19 @@ impl NativeCapsule {
         "rt_closure_func_ptr", "rt_seed_closure_abi_v1",
     ];
 
+    pub(crate) const FOLD_QUERY: &str = "rt_seed_can_wrap_float_fold_v1";
+    pub(crate) const FLOAT_FOLD_FAMILY: &[&str] = &[
+        Self::FOLD_QUERY, "rt_array_reduce", "rt_array_len", "rt_closure_boundary_facts", "rt_closure_new", "rt_closure_get_capture",
+        "rt_closure_set_capture", "rt_closure_set_boundary_facts", "rt_closure_release_fresh",
+    ];
+
     pub(crate) fn owns_float_add(&self) -> bool { self.float_add_family }
 
-    pub(crate) fn check_float_owners(emitted: &[u8]) -> Result<(), String> {
+    pub(crate) fn check_float_owners(emitted: &[u8], fold: bool) -> Result<(), String> {
         let object = object::File::parse(emitted).map_err(|e| e.to_string())?;
         for sym in object.symbols().filter(|s| s.is_global() && !s.is_undefined()) {
             let name = sym.name().map_err(|e| e.to_string())?;
-            if Self::FLOAT_ADD_FAMILY.contains(&name) {
+            if Self::FLOAT_ADD_FAMILY.contains(&name) || (fold && Self::FLOAT_FOLD_FAMILY.contains(&name)) {
                 return Err(format!("emitted object replaces an admitted float provider: {name}"));
             }
         }
@@ -124,6 +131,8 @@ impl NativeCapsule {
         let mut found = HashSet::new();
         let mut float_providers = HashSet::new();
         let mut float_family_valid = true;
+        let mut fold_family_valid = true;
+        let mut fold_providers = HashSet::new();
         let mut native_members = 0;
         for member in archive.members() {
             let member = member.map_err(|e| e.to_string())?;
@@ -141,6 +150,10 @@ impl NativeCapsule {
                 if Self::FLOAT_ADD_FAMILY.contains(&name) {
                     float_family_valid &= member.name() == b"runtime_native.o" && !symbol.is_weak()
                         && symbol.kind() == object::SymbolKind::Text && float_providers.insert(name);
+                }
+                if Self::FLOAT_FOLD_FAMILY.contains(&name) {
+                    fold_family_valid &= member.name() == b"runtime_native.o" && !symbol.is_weak()
+                        && symbol.kind() == object::SymbolKind::Text && fold_providers.insert(name);
                 }
                 if FAMILY.contains(&name)
                     && (member.name() != b"runtime_native.o"
@@ -160,9 +173,22 @@ impl NativeCapsule {
             dir,
             manifest,
             archive_hash,
+            float_fold_family: native_members == 1 && fold_family_valid && fold_providers.len() == Self::FLOAT_FOLD_FAMILY.len(),
             float_add_family: native_members == 1 && float_family_valid && float_providers.len() == Self::FLOAT_ADD_FAMILY.len(),
             archive: bytes,
         })
+    }
+
+    pub(crate) fn fold_compares_entries(&self, emitted: &[u8]) -> Result<bool, String> {
+        if !self.float_fold_family {
+            return Ok(false);
+        }
+        let object = object::File::parse(emitted).map_err(|e| e.to_string())?;
+        let Some(query) = object.symbols().find(|s| s.is_undefined() && s.name().ok() == Some(Self::FOLD_QUERY)) else {
+            return Ok(false);
+        };
+        let target = object::RelocationTarget::Symbol(query.index());
+        Ok(object.sections().any(|section| section.relocations().any(|(_, relocation)| relocation.target() == target)))
     }
 
     pub(crate) fn link_input(&self, temp_dir: &Path, emitted: &[u8]) -> Result<PathBuf, String> {

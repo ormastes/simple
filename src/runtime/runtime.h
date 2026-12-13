@@ -840,6 +840,7 @@ int64_t  rt_array_get_i64_raw(SplArray* array, int64_t index);
  * closure, matching the interpreter's `reduce(init, func)`. */
 int64_t  rt_array_map(SplArray* array, int64_t closure);
 int64_t  rt_array_each(SplArray* array, int64_t closure);
+int8_t   rt_seed_can_wrap_float_fold_v1(SplArray* array, int64_t init);
 int64_t  rt_array_reduce(SplArray* array, int64_t init, int64_t closure);
 /* Predicate-driven collection ops. `any`/`all` take the predicate as a REAL
  * operand -- the Rust runtime once declared them (array)-only and discarded it

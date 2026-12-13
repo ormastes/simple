@@ -999,6 +999,87 @@ fn unbox_from_closure_boundary<M: Module>(
     }
 }
 
+/// Dispatch only this capsule's sealed erased addition. The managed wrapper
+/// keeps its previous-result token private while the ordinary C fold owns items.
+fn try_pinned_fold<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    receiver: cranelift_codegen::ir::Value,
+    args: &[VReg],
+) -> Option<cranelift_codegen::ir::Value> {
+    use crate::codegen::closure_abi::ClosureOp;
+    let [initial, callback] = args else { return None };
+    if ctx.func_ids.fold_wrappers().is_empty() { return None; }
+    let init = get_vreg_or_default(ctx, builder, initial);
+    let real = get_vreg_or_default(ctx, builder, callback);
+    if builder.func.dfg.value_type(init) != types::I64 || builder.func.dfg.value_type(real) != types::I64 {
+        return None;
+    }
+    let zero = builder.ins().iconst(types::I64, 0);
+    let one = builder.ins().iconst(types::I64, 1);
+    let two = builder.ins().iconst(types::I64, 2);
+    let actual = call_runtime_1(ctx, builder, "rt_closure_func_ptr", real);
+    let mut wrapper_address = zero;
+    for &(entry, wrapper) in ctx.func_ids.fold_wrappers() {
+        let entry = ctx.module.declare_func_in_func(entry, builder.func);
+        let wrapper = ctx.module.declare_func_in_func(wrapper, builder.func);
+        let expected = builder.ins().func_addr(types::I64, entry);
+        let address = builder.ins().func_addr(types::I64, wrapper);
+        let hit = builder.ins().icmp(IntCC::Equal, actual, expected);
+        wrapper_address = builder.ins().select(hit, address, wrapper_address);
+    }
+
+    let check = builder.create_block();
+    let allocate = builder.create_block();
+    let failed = builder.create_block();
+    let reduce = builder.create_block();
+    let fallback = builder.create_block();
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+    let hit = builder.ins().icmp_imm(IntCC::NotEqual, wrapper_address, 0);
+    builder.ins().brif(hit, check, &[], fallback, &[]);
+    builder.switch_to_block(check);
+    builder.seal_block(check);
+    let can_wrap = call_runtime_2(ctx, builder, crate::linker::NativeCapsule::FOLD_QUERY, receiver, init);
+    builder.ins().brif(can_wrap, allocate, &[], fallback, &[]);
+
+    builder.switch_to_block(allocate);
+    builder.seal_block(allocate);
+    let wrapper = ClosureOp::Create.emit(ctx, builder, &[wrapper_address, two]);
+    let stored_real = ClosureOp::SetCapture.emit(ctx, builder, &[wrapper, zero, real]);
+    let stored_state = ClosureOp::SetCapture.emit(ctx, builder, &[wrapper, one, zero]);
+    let mut facts = crate::mir::LambdaBoundaryFacts::default();
+    facts.consumed_params = vec![false, true];
+    let word = builder.ins().iconst(types::I64, facts.encode());
+    let stored_facts = call_runtime_2(ctx, builder, "rt_closure_set_boundary_facts", wrapper, word);
+    let stored_facts = builder.ins().icmp_imm(IntCC::NotEqual, stored_facts, 0);
+    let stored = builder.ins().band(stored_real, stored_state);
+    let ready = builder.ins().band(stored, stored_facts);
+    builder.ins().brif(ready, reduce, &[], failed, &[]);
+
+    builder.switch_to_block(failed);
+    builder.seal_block(failed);
+    call_runtime_1(ctx, builder, "rt_closure_release_fresh", wrapper);
+    builder.ins().jump(fallback, &[]);
+
+    builder.switch_to_block(reduce);
+    builder.seal_block(reduce);
+    let result = call_runtime_3(ctx, builder, "rt_array_reduce", receiver, init, wrapper);
+    // Captures are raw words. Dropping this private closure does not release
+    // the final accumulator, which has now transferred to the caller.
+    call_runtime_1(ctx, builder, "rt_closure_release_fresh", wrapper);
+    builder.ins().jump(done, &[result]);
+
+    builder.switch_to_block(fallback);
+    builder.seal_block(fallback);
+    let result = try_typed_float_fold(ctx, builder, receiver, args)
+        .unwrap_or_else(|| call_runtime_3(ctx, builder, "rt_array_reduce", receiver, init, real));
+    builder.ins().jump(done, &[result]);
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+    Some(builder.block_params(done)[0])
+}
+
 /// A local two-float fold can keep its accumulator in a register. The live
 /// closure entry must identify the exact boxed thunk of each candidate body.
 fn try_typed_float_fold<M: Module>(
@@ -3307,6 +3388,9 @@ fn try_compile_builtin_method_call<M: Module>(
     let method = method.rsplit('.').next().unwrap_or(method);
 
     if receiver_qual == Some("Array") && matches!(method, "reduce" | "fold") {
+        if let Some(result) = try_pinned_fold(ctx, builder, receiver_val, args) {
+            return Ok(Some(result));
+        }
         if let Some(result) = try_typed_float_fold(ctx, builder, receiver_val, args) {
             return Ok(Some(result));
         }
