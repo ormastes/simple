@@ -124,6 +124,22 @@ extern_refused() {
                 darwin = 0
                 next
             }
+            # llvm_native_link puts each object path inside the list.
+            # Compare only the symbol preceding its annotation.
+            marker = "extern declaration(s) have no implementation and were emitted as weak, empty (zero-size) definitions: ["
+            pos = index(line, marker)
+            if (pos) {
+                names = substr($0, pos + length(marker))
+                if (sub(/[)][]].*$/, "", names)) {
+                    count = split(names, entries, /[)], /)
+                    for (i = 1; i <= count; i++) {
+                        if (index(entries[i], symbol " (weak empty definition in ") == 1 ||
+                            index(entries[i], "_" symbol " (weak empty definition in ") == 1) found = 1
+                    }
+                }
+                darwin = 0
+                next
+            }
             if (index(line, "extern declaration(s) have no implementation and were emitted as weak, empty (zero-size) definitions in ")) {
                 names = $0
                 if (sub(/^.*: \[/, "", names) && sub(/\].*$/, "", names) && names ~ pattern) found = 1
@@ -434,6 +450,33 @@ EOF
         echo "SELFTEST FAIL — accepted symbol from the object path"
         st_fail=1
     fi
+
+    # The self-hosted linker attaches an object path to each symbol.
+    weak_list="extern declaration(s) have NO implementation and were emitted as weak, empty (zero-size) definitions:"
+    weak_other="other (weak empty definition in library.o)"
+    for diagnostic in \
+        "native link refused: 1 $weak_list [$st_sym (weak empty definition in main.o)]" \
+        "native link refused: 2 $weak_list [$weak_other, $st_sym (weak empty definition in build dir/main.o)]. Linking would succeed"
+    do
+        printf '%s\n' "$diagnostic" >"$st_dir/link.log"
+        st_checked=$((st_checked + 1))
+        if ! extern_refused "$st_dir/link.log" "$st_sym"; then
+            echo "SELFTEST FAIL — missed self-hosted refusal: $diagnostic"
+            st_fail=1
+        fi
+    done
+    for diagnostic in \
+        "native link refused: 1 $weak_list [other (weak empty definition in $st_sym/main.o)]" \
+        "native link refused: 2 $weak_list [$weak_other, ${st_sym}_helper (weak empty definition in main.o)]" \
+        "warning: native link refused: 1 $weak_list [$st_sym (weak empty definition in main.o)]"
+    do
+        printf '%s\n%s\n' "$diagnostic" "error: unrelated failure" >"$st_dir/link.log"
+        st_checked=$((st_checked + 1))
+        if extern_refused "$st_dir/link.log" "$st_sym"; then
+            echo "SELFTEST FAIL — accepted unrelated self-hosted diagnostic: $diagnostic"
+            st_fail=1
+        fi
+    done
 
     # Drive both spellings through the regular CLI under both policies. A real
     # executable containing the fabricated symbol must make the gate fail.
