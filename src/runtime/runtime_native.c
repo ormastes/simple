@@ -7883,7 +7883,7 @@ static int64_t rt_array_search_index(RtCoreArray* packed, int64_t value, int rev
 int64_t rt_string_rfind(int64_t value, int64_t needle) {
     /* Existing seed objects use this symbol for both text rfind and array
      * last_index_of. Select the receiver before interpreting the needle. */
-    RtCoreArray* array = rt_core_array_ptr((SplArray*)(uintptr_t)value);
+    RtCoreArray* array = rt_core_as_registered_array(value);
     if (array) return rt_array_search_index(array, needle, 1);
     const char* s_data;
     size_t s_len;

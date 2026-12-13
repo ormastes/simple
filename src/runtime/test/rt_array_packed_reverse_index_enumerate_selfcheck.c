@@ -109,6 +109,8 @@ int main(void) {
     CHECK(rt_string_rfind((intptr_t)bytes, rt_value_int(200)) == 1);
     CHECK(rt_string_rfind((intptr_t)words, rt_value_int(-1)) == 1);
     CHECK(rt_string_rfind((intptr_t)no_ints, rt_value_int(0)) == -1);
+    _Alignas(16) static const char raw_text[] = "abcabc";
+    CHECK(rt_string_rfind((intptr_t)raw_text, rt_string_new((const uint8_t*)"bc", 2)) == 4);
     int64_t text = rt_string_new((const uint8_t*)"ababa", 5);
     CHECK(rt_string_rfind(text, rt_string_new((const uint8_t*)"aba", 3)) == 2);
     CHECK(rt_string_rfind(text, rt_string_new((const uint8_t*)"", 0)) == 5);
