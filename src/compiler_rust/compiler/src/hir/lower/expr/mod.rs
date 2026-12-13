@@ -2947,6 +2947,14 @@ impl Lowerer {
             Some(HirType::Array { element, .. }) => Some(*element),
             _ => None,
         };
+        // Array membership aliases share contextual numeric conversion,
+        // boolean result typing and backend dispatch. Leave dictionaries,
+        // user methods and other arities to their own resolution paths.
+        let method = if element_ty.is_some() && method == "has" && args.len() == 1 {
+            "contains"
+        } else {
+            method
+        };
         let callback_param_ty = element_ty.or_else(|| {
             if method != "map" {
                 return None;
