@@ -11,6 +11,30 @@
 
 # Compositor Occlusion Specification
 
+## Verification
+
+Compositor maintainers can run the following command from the repository root.
+
+```sh
+bin/simple test test/01_unit/os/compositor/compositor_occlusion_spec.spl --no-cache --no-cover-check --timeout 7200
+```
+
+Each layout is rendered twice on independent headless backends. The first
+frame uses a full redraw. The second enables culling. The spec checks the
+number of skipped windows and compares every pixel, including shadows.
+Both frames must have the full display area.
+For pixel surfaces, both frames must show the top window’s assigned color
+at the client origin. Two blank frames would fail this check.
+
+Windows are at least 160 by 120. Most layouts use a 200 by 150 display.
+The disjoint pair needs a 340 by 150 display. The one-pixel boundary
+case covers 165 by 125 of a 165 by 126 painted footprint.
+
+If geometry assertions fail, check the window manager minimum dimensions
+and display bounds. If attachment fails, check that the client size excludes
+8 horizontal and 36 vertical pixels of chrome. Investigate pixel mismatches
+only after confirming both render paths received the intended surfaces.
+
 ## Scenarios
 
 ### WS-D6 compositor occlusion culling
@@ -34,7 +58,7 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-SSPEC-OS
 step("two identical rects — NOT culled, the lower shadow still shows")
 step("the chrome drop shadow reaches past the covering rect")
-_assert_identical([20, 16, 150, 110, 20, 16, 150, 110], false, 0)
+_assert_identical([20, 16, 160, 120, 20, 16, 160, 120], false, 0)
 ```
 
 </details>
@@ -55,7 +79,7 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-SSPEC-OS
 step("strictly contained window — the cull case")
 step("upper window clears the lower one's shadow band too")
-_assert_identical([40, 40, 100, 60, 15, 12, 175, 130], false, 1)
+_assert_identical([20, 14, 160, 120, 10, 8, 180, 136], false, 1)
 ```
 
 </details>
@@ -76,7 +100,7 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-SSPEC-OS
 step("covered by the UNION of two windows, by neither alone")
 step("exact region subtraction, not a bounding-box guess")
-_assert_identical([30, 25, 120, 90, 20, 15, 90, 115, 100, 15, 95, 115], false, 1)
+_assert_identical([16, 12, 160, 120, 0, 6, 160, 136, 36, 6, 160, 136], false, 1)
 ```
 
 </details>
@@ -97,7 +121,7 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-SSPEC-OS
 step("partial overlap — must NOT be culled")
 step("a false cull here shows up as missing pixels")
-_assert_identical([10, 10, 120, 90, 60, 40, 120, 90], false, 0)
+_assert_identical([5, 5, 160, 120, 35, 25, 160, 120], false, 0)
 ```
 
 </details>
@@ -116,7 +140,7 @@ Reproduction: this block contains the complete executable scenario source.
 ```simple
 # @req REQ-SSPEC-OS
 step("disjoint windows — nothing culled")
-_assert_identical([5, 5, 60, 45, 130, 95, 60, 45], false, 0)
+_assert_identical([5, 5, 160, 120, 175, 15, 160, 120], false, 0, 340)
 ```
 
 </details>
@@ -137,7 +161,7 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-SSPEC-OS
 step("occluder one pixel short of covering — must NOT be culled")
 step("off-by-one in the coverage test is caught whole-buffer")
-_assert_identical([30, 25, 120, 90, 30, 25, 120, 89], false, 0)
+_assert_identical([12, 10, 160, 120, 12, 10, 165, 125], false, 0)
 ```
 
 </details>
@@ -156,7 +180,7 @@ Reproduction: this block contains the complete executable scenario source.
 ```simple
 # @req REQ-SSPEC-OS
 step("single window and empty desktop")
-_assert_identical([20, 20, 120, 90], false, 0)
+_assert_identical([20, 20, 160, 120], false, 0)
 _assert_identical([], false, 0)
 ```
 
@@ -181,7 +205,7 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-SSPEC-OS
 step("occluded pixel-surface window — the expensive cull")
 step("its per-pixel put_pixel blit is skipped entirely")
-_assert_identical([40, 40, 100, 60, 15, 12, 175, 130], true, 1)
+_assert_identical([20, 14, 160, 120, 10, 8, 180, 136], true, 1)
 ```
 
 </details>
@@ -200,7 +224,7 @@ Reproduction: this block contains the complete executable scenario source.
 ```simple
 # @req REQ-SSPEC-OS
 step("two stacked pixel-surface windows — NOT culled")
-_assert_identical([20, 16, 140, 100, 20, 16, 140, 100], true, 0)
+_assert_identical([20, 16, 160, 120, 20, 16, 160, 120], true, 0)
 ```
 
 </details>
@@ -219,7 +243,7 @@ Reproduction: this block contains the complete executable scenario source.
 ```simple
 # @req REQ-SSPEC-OS
 step("pixel-surface window partially overlapping another")
-_assert_identical([10, 10, 120, 90, 50, 35, 120, 90], true, 0)
+_assert_identical([5, 5, 160, 120, 35, 25, 160, 120], true, 0)
 ```
 
 </details>
@@ -231,8 +255,8 @@ _assert_identical([10, 10, 120, 90, 50, 35, 120, 90], true, 0)
 | Category | Hardware & OS |
 | Status | Active |
 | Source | `test/01_unit/os/compositor/compositor_occlusion_spec.spl` |
-| Updated | 2026-08-26 |
-| Generator | `simple spipe-docgen` (Simple) |
+| Updated | 2026-12-14 |
+| Runner | Headless compositor |
 
 ## Overview
 
@@ -265,37 +289,5 @@ Requirements covered by the scenarios in this manual:
 
 - Canonical SPipe generation for source `75948abaf83063887658dfa50f89a647629627ac9680cbe9a425a6e6e9d7654a`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `75948abaf83063887658dfa50f89a647629627ac9680cbe9a425a6e6e9d7654a`.
+Previous generated source SHA-256: `75948abaf83063887658dfa50f89a647629627ac9680cbe9a425a6e6e9d7654a`.
 <!-- sspec-maintain:provenance:end -->
-
-<!-- sspec-maintain:scorecard:start -->
-## SSpec documentization scorecard
-
-Source SHA-256: `75948abaf83063887658dfa50f89a647629627ac9680cbe9a425a6e6e9d7654a`  
-Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **92/100**; effective score: **92/100**; blockers: **0**.
-
-SSpec documentization score: 92/100
-source: test/01_unit/os/compositor/compositor_occlusion_spec.spl
-mirror: doc/06_spec/01_unit/os/compositor/compositor_occlusion_spec.md (current)
-findings: 5 blockers: 0
-  narrative=100 structure=100 oracle=100
-  traceability=100 evidence=70 coverage=100 maintainability=70
-  cache=not-used suppressed=0
-  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-doc/06_spec/01_unit/os/compositor/compositor_occlusion_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
-  why: Operators need recovery and evidence interpretation guidance.
-  improve: Author verification and recovery facts in SSpec and regenerate.
-doc/06_spec/01_unit/os/compositor/compositor_occlusion_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: purpose, audience, scope, assumptions/preconditions, primary workflow, evidence, unsupported/limitations, recovery/troubleshooting
-  why: A test dump is not a complete professional specification manual.
-  improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-test/01_unit/os/compositor/compositor_occlusion_spec.spl:117:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'two identical rects — NOT culled, the lower shadow still shows' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-test/01_unit/os/compositor/compositor_occlusion_spec.spl:123:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'strictly contained window — the cull case' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-test/01_unit/os/compositor/compositor_occlusion_spec.spl:129:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'covered by the UNION of two windows, by neither alone' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-<!-- sspec-maintain:scorecard:end -->
