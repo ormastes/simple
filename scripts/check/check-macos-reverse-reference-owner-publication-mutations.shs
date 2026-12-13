@@ -50,6 +50,7 @@ if [ "$status" -ne 0 ]; then
     exit 1
 fi
 
+checked=0
 mutate_and_require_failure() {
     label=$1
     file=$2
@@ -57,22 +58,23 @@ mutate_and_require_failure() {
     new=$4
     target="$temporary_root/$file"
     OLD="$old" NEW="$new" perl -0pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/' "$target"
-    if cmp -s "$root/$file" "$target"; then
-        echo "FAIL mutation absent: $label" >&2
-        exit 1
-    fi
-    if MACOS_REVERSE_REFERENCE_STRUCTURAL_ONLY=1 \
-            sh "$checker" "$temporary_root" >/dev/null 2>&1; then
-        echo "FAIL mutation survived: $label" >&2
-        exit 1
-    else
-        status=$?
-        if [ "$status" -eq 2 ]; then
-            echo "BLOCKED: self-hosted runtime unavailable for reverse-reference owner mutation acceptance" >&2
-            exit 2
-        fi
-    fi
+    status=0
+    cmp -s "$root/$file" "$target" || status=$?
+    case "$status" in
+        0) echo "FAIL mutation absent: $label" >&2; exit 1 ;;
+        1) ;;
+        *) echo "ERROR: cannot compare $label" >&2; exit 2 ;;
+    esac
+    status=0
+    MACOS_REVERSE_REFERENCE_STRUCTURAL_ONLY=1 sh "$checker" "$temporary_root" >"$temporary_root/check.log" 2>&1 || status=$?
+    case "$status" in
+        0) echo "FAIL mutation survived: $label" >&2; exit 1 ;;
+        1) ;;
+        *) cat "$temporary_root/check.log" >&2
+           echo "ERROR: checker exited $status for $label" >&2; exit 2 ;;
+    esac
     cp "$root/$file" "$target"
+    checked=$((checked + 1))
 }
 
 mutate_and_require_failure direct-import-export-known \
@@ -94,8 +96,8 @@ mutate_and_require_failure module-scc-peer-publication \
   '    pass'
 mutate_and_require_failure production-scc-owner-publication \
   src/compiler/80.driver/cache/package_scc_scheduler.spl \
-  '    package_scc_publish_reverse_reference_peers_v1(
-        generation, group_ids)' \
+  '    package_scc_publish_reverse_reference_peers_indexed_v1(
+        generation, group_ids, scc_to_entries)' \
   '    pass'
 mutate_and_require_failure import-export-self-publication \
   src/compiler/80.driver/driver_build/incremental.spl \
@@ -137,4 +139,6 @@ mutate_and_require_failure relocation-family-seam \
   '    reverse_reference_register_relocation_v1(subject, consumer, evidence)' \
   '    reverse_reference_register_relocation_v1("", consumer, evidence)'
 
-echo "PASS: reverse-reference owner publication mutations rejected"
+[ "$checked" -gt 0 ] || { echo "ERROR: nothing was checked" >&2; exit 2; }
+[ "$checked" -eq 14 ] || { echo "FAIL: expected 14 mutations, checked $checked" >&2; exit 1; }
+echo "PASS: reverse-reference owner publication mutations rejected ($checked/14)"

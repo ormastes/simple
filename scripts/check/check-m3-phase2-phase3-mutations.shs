@@ -21,6 +21,7 @@ src/compiler/80.driver/driver_aot_native_output.spl
 src/compiler/80.driver/cache/phase_compatibility_admission.spl
 src/compiler/80.driver/cache/reverse_reference_receipt.spl
 src/compiler/80.driver/driver_source_pipeline_parsing.spl
+src/compiler/80.driver/driver_source_parse_support.spl
 src/compiler/80.driver/driver_build/incremental.spl
 scripts/bootstrap/bootstrap-from-scratch.sh'
 
@@ -33,6 +34,7 @@ checker="$temporary_root/scripts/check/check-m3-phase2-phase3-production.shs"
 sh "$checker" "$temporary_root" >/dev/null
 echo 'PASS baseline production structure'
 
+checked=0
 mutate() {
   label=$1
   file=$2
@@ -42,15 +44,23 @@ mutate() {
   MUTATE_FUNCTION=${5:-}
   export MUTATE_FUNCTION
   OLD="$old" NEW="$new" perl -0pi -e 'if ($ENV{MUTATE_FUNCTION}) { s{(^fn \Q$ENV{MUTATE_FUNCTION}\E\(.*?)(?=^fn |\z)}{my $body = $1; $body =~ s/\Q$ENV{OLD}\E/$ENV{NEW}/; $body}mse } else { s/\Q$ENV{OLD}\E/$ENV{NEW}/ }' "$target"
-  if cmp -s "$root/$file" "$target"; then
-    echo "FAIL mutation absent: $label" >&2
-    exit 1
-  fi
-  if sh "$checker" "$temporary_root" >/dev/null 2>&1; then
-    echo "FAIL mutation survived: $label" >&2
-    exit 1
-  fi
+  status=0
+  cmp -s "$root/$file" "$target" || status=$?
+  case "$status" in
+      0) echo "FAIL mutation absent: $label" >&2; exit 1 ;;
+      1) ;;
+      *) echo "ERROR: cannot compare $label" >&2; exit 2 ;;
+  esac
+  status=0
+  sh "$checker" "$temporary_root" >"$temporary_root/check.log" 2>&1 || status=$?
+  case "$status" in
+      0) echo "FAIL mutation survived: $label" >&2; exit 1 ;;
+      1) ;;
+      *) cat "$temporary_root/check.log" >&2
+         echo "ERROR: checker exited $status for $label" >&2; exit 2 ;;
+  esac
   cp "$root/$file" "$target"
+  checked=$((checked + 1))
   echo "PASS mutation rejected: $label"
 }
 
@@ -60,12 +70,16 @@ mutate owner-generation src/compiler/00.common/cache/phase_compatibility_manifes
   'manifest.m2_owner_generation != expected.m2_owner_generation or' 'false or'
 mutate root-generation src/compiler/00.common/cache/phase_compatibility_manifest.spl \
   'manifest.m2_root_generation != expected.m2_root_generation:' 'false:'
+mutate spelling-equivalence src/compiler/00.common/cache/phase_compatibility_path_io.spl \
+  'case_insensitive and path.lower() == canonical.lower()' 'true'
 mutate canonical-spelling-comparison src/compiler/00.common/cache/phase_compatibility_path_io.spl \
   'if path != canonical:' 'if false:'
 mutate canonical-root src/compiler/00.common/cache/phase_compatibility_path_io.spl \
-  'if not phase_compatibility_path_canonical_spelling_io_v1(spelling, canonical_root):' 'if false:'
+  'if not phase_compatibility_spelling_equivalent_v1(
+            root, canonical_root, rt_path_separator() == "\\"):' 'if false:'
 mutate canonical-artifact src/compiler/00.common/cache/phase_compatibility_path_io.spl \
-  'if not phase_compatibility_path_canonical_spelling_io_v1(spelling, canonical_path):' 'if false:' phase_compatibility_existing_artifact_io_v1
+  'if not phase_compatibility_spelling_equivalent_v1(
+            path, canonical_path, rt_path_separator() == "\\"):' 'if false:' phase_compatibility_existing_artifact_io_v1
 mutate canonical-manifest src/compiler/00.common/cache/phase_compatibility_path_io.spl \
   'if not phase_compatibility_path_canonical_spelling_io_v1(spelling, canonical_path):' 'if false:' phase_compatibility_existing_manifest_io_v1
 mutate root-directory-chain src/compiler/00.common/cache/phase_compatibility_path_io.spl \
@@ -92,7 +106,7 @@ mutate native-artifact-second-read src/compiler/80.driver/driver_aot_native_outp
   'val observed = sha256_text(artifact.content)' 'val observed = rt_file_hash_sha256(item.artifact_path)'
 mutate native-driver-bypass src/compiler/80.driver/driver_aot_native_output.spl \
   'driver_admit_phase2_compatibility_manifest_v1(path, phase3_root)' 'phase_compatibility_manifest_decode_v1(path)'
-mutate frontend-driver-bypass src/compiler/80.driver/driver_source_pipeline_parsing.spl \
+mutate frontend-driver-bypass src/compiler/80.driver/driver_source_parse_support.spl \
   'driver_import_phase2_frontend_v1()' 'frontend_parse_cache_import_phase2_v1()'
 mutate private-interface-cutoff src/compiler/80.driver/driver_build/incremental.spl \
   'interface_digest_of_source(current_source!) == recorded_interface' 'false'
@@ -103,4 +117,6 @@ mutate native-reuse-ledger src/compiler/80.driver/driver_aot_native_output.spl \
 mutate frontend-reuse-ledger src/compiler/80.driver/cache/phase_compatibility_admission.spl \
   'schema=simple-phase2-phase3-reuse-ledger-v1 kind=frontend hits=' 'schema=removed kind=frontend hits='
 
-echo 'PASS: 24/24 structural mutations rejected'
+[ "$checked" -gt 0 ] || { echo "ERROR: nothing was checked" >&2; exit 2; }
+[ "$checked" -eq 25 ] || { echo "FAIL: expected 25 mutations, checked $checked" >&2; exit 1; }
+echo "PASS: $checked/25 structural mutations rejected"

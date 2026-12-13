@@ -59,6 +59,11 @@ scv() {
     SIMPLE_LIB="$REPO/src" "$SIMPLE" run "$SCV_MAIN" "$@"
 }
 
+snapshot_id() {
+    snapshot=$(scv snapshot) || return 1
+    printf '%s\n' "$snapshot" | awk 'NR == 1 { id=$2 } END { if (!length(id)) exit 1; print id }'
+}
+
 clear_worktree() {
     find . -mindepth 1 -maxdepth 1 ! -name '.scv' -exec rm -rf {} + 2>/dev/null
 }
@@ -82,17 +87,19 @@ run_case() {
         cp -R "$_case/base/." "$_tmp/"
         cd "$_tmp"
         scv init >/dev/null
-        BASE=$(scv snapshot | head -1 | awk '{print $2}')
+        BASE=$(snapshot_id)
         BASE_OP=$(cat .scv/HEAD_OP)
         clear_worktree
         cp -R "$_case/left/." .
-        LEFT=$(scv snapshot | head -1 | awk '{print $2}')
+        LEFT=$(snapshot_id)
         scv restore-op "$BASE_OP" >/dev/null
         clear_worktree
         cp -R "$_case/right/." .
-        RIGHT=$(scv snapshot | head -1 | awk '{print $2}')
+        RIGHT=$(snapshot_id)
         scv merge-commits "$BASE" "$LEFT" "$RIGHT" > merge.out 2>merge.err
-        scv export-tree exported >/dev/null 2>&1 || true
+        if [ "$_expect" != conflict ]; then
+            scv export-tree exported >/dev/null
+        fi
     ) >"$_tmp.log" 2>&1
     _rc=$?
     if [ $_rc -ne 0 ]; then
@@ -140,16 +147,23 @@ run_case() {
                 _verdict="CASEERROR:export-tree produced nothing"
             else
                 _verdict=OK
+                _contains=0
                 while IFS= read -r _row; do
                     [ -n "$_row" ] || continue
                     _rel=${_row%%|*}
                     _sub=${_row#*|}
-                    if [ ! -f "$_tmp/exported/$_rel" ] || ! grep -qF "$_sub" "$_tmp/exported/$_rel"; then
+                    if [ "$_rel" = "$_row" ] || [ -z "$_rel" ] || [ -z "$_sub" ]; then
+                        _verdict="CASEERROR:invalid contains row"
+                        break
+                    fi
+                    _contains=$((_contains + 1))
+                    if [ ! -f "$_tmp/exported/$_rel" ] || ! grep -qF -- "$_sub" "$_tmp/exported/$_rel"; then
                         _verdict=SILENT
                     fi
                 done <<CONTAINS_EOF
 $(sed -n 's/^contains:[[:space:]]*//p' "$_truth")
 CONTAINS_EOF
+                [ "$_contains" -gt 0 ] || _verdict="CASEERROR:no usable contains rows"
             fi
             ;;
         *)
@@ -188,7 +202,7 @@ scan_corpus() {
             SPURIOUS)
                 EV_SPURIOUS=$((EV_SPURIOUS + 1)); SPURIOUS_NAMES="$SPURIOUS_NAMES $_name"
                 printf '  spurious  %s (truth: clean, merge conflicted)\n' "$_name" ;;
-            CASEERROR:*)
+            *)
                 EV_ERRORS=$((EV_ERRORS + 1)); ERROR_NAMES="$ERROR_NAMES $_name"
                 printf '  ERROR     %s (%s)\n' "$_name" "${_r#CASEERROR:}" ;;
         esac
@@ -306,5 +320,5 @@ if [ "$EV_SPURIOUS" -gt "$SPURIOUS_BOUND" ]; then
     printf 'FAIL — %s; spurious over bound:%s\n' "$SUMMARY" "$SPURIOUS_NAMES"
     exit 1
 fi
-printf 'PASS — %s\n' "$SUMMARY"
+printf 'PASS — %d case(s) checked, %s\n' "$EV_CHECKED" "${SUMMARY#*checked, }"
 exit 0
