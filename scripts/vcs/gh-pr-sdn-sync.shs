@@ -114,6 +114,20 @@ merge_sync() { # head base workdir -> sets M_TREE, M_CONFLICTS
     return $_rc
 }
 
+# A PR can already contain its base and still carry duplicate merge seals.
+# Check the committed tree on both paths. Piping to tail loses checker errors.
+verify_sync_seals() {
+    _seal_rc=0
+    sh "$SEALCHK" --no-selftest --rev "$1" >"$2/seals.log" 2>&1 || _seal_rc=$?
+    _verdict=$(tail -n 1 "$2/seals.log")
+    case "$_seal_rc:$_verdict" in
+        "0:PASS — "[1-9]*" sealed .sdn file(s) checked at $1, 0 stale") return 0 ;;
+    esac
+    sed '$d' "$2/seals.log" >&2
+    echo "FAIL — #$_pr seal check at $1 (exit $_seal_rc): $_verdict"
+    return 1
+}
+
 sync_pr() { # pr -> verdict
     _pr=$1
     _w=$(csm_mktemp_dir) || { echo "ERROR — nothing was checked"; return 2; }
@@ -128,7 +142,8 @@ sync_pr() { # pr -> verdict
         || { echo "ERROR — #$_pr: fetch failed"; rm -rf "$_w"; return 2; }
     _H=$(git rev-parse "refs/remotes/$REMOTE/$_head"); _B=$(git rev-parse "refs/remotes/$REMOTE/$_base")
     if git merge-base --is-ancestor "$_B" "$_H"; then
-        echo "PASS — #$_pr up to date with $_base"; rm -rf "$_w"; return 0
+        verify_sync_seals "$_H" "$_w" || { rm -rf "$_w"; return 1; }
+        echo "PASS — #$_pr up to date with $_base, seals verified"; rm -rf "$_w"; return 0
     fi
     merge_sync "$_H" "$_B" "$_w"; _rc=$?
     if [ $_rc -ne 0 ]; then
@@ -137,8 +152,7 @@ sync_pr() { # pr -> verdict
     fi
     _msg="Merge $_base into $_head (sdn-rows: sealed SDN row union + reseal)"
     _C=$(git commit-tree "$M_TREE" -p "$_H" -p "$_B" -m "$_msg") || { echo "ERROR — #$_pr: commit-tree failed"; rm -rf "$_w"; return 2; }
-    _v=$(sh "$SEALCHK" --no-selftest --rev "$_C" 2>/dev/null | tail -1)
-    case "$_v" in PASS*) ;; *) echo "FAIL — #$_pr seal check at $_C: $_v"; rm -rf "$_w"; return 1 ;; esac
+    verify_sync_seals "$_C" "$_w" || { rm -rf "$_w"; return 1; }
     # Anti-rewind: the merge must not change what the PR changes vs its base,
     # other than sealed SDN files (whose rows are unioned).
     _extra=$(outside_files "$_B" "$_H" "$_C" "$_w" "$_w/sealed.txt")
