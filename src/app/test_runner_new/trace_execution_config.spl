@@ -1,7 +1,7 @@
 # Pure mapping from the authoritative runner options into a trace snapshot.
 # @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
 use app.test_runner.nogc_async_mut.test_runner_types.{TestExecutionMode, TestOptions, TestLevel}
-use app.test_runner_new.spec_timeout.{SpecTimeoutSecs, spec_timeout_from_source}
+use app.test_runner_new.spec_timeout.{SpecTimeoutSecs, spec_timeout_from_source, spec_declared_exec_limit, spec_has_jit_entry}
 use std.spec.requires_feature.{spec_required_features}
 use std.nogc_sync_mut.test_runner.test_runner_files.{file_get_platform_tags}
 use std.common.crypto.sha256.{sha256_u8_hex}
@@ -84,6 +84,7 @@ pub fn capture_trace_execution_configuration(
     # v1 has one timeout per shard. Never silently raise a shorter member's budget.
     val fixed_timeout = sources.len() > 0
     var gate_unresolved = sources.len() == 0
+    var unsupported = _trace_unsupported_fields(options)
     var timeout = options.timeout
     if fixed_timeout:
         if sources.len() != selected_paths.len():
@@ -103,6 +104,11 @@ pub fn capture_trace_execution_configuration(
                     gate_unresolved = true
                 elif file_get_platform_tags(snapshot.content).len() > 0:
                     gate_unresolved = true
+            # The v1 shard configuration cannot represent per-file worker overrides.
+            if not unsupported.contains("jit_spec_entry") and spec_has_jit_entry(snapshot.content):
+                unsupported.push("jit_spec_entry")
+            if not unsupported.contains("exec_limit") and spec_declared_exec_limit(snapshot.content).value > 0:
+                unsupported.push("exec_limit")
             val effective = spec_timeout_from_source(snapshot.content, SpecTimeoutSecs(value: options.timeout))
             if i > 0 and timeout != effective.value:
                 return Err("trace shard needs separate per-file timeouts")
@@ -127,6 +133,6 @@ pub fn capture_trace_execution_configuration(
         shard_count: TraceShardCountV1(value: shard_count),
         shard_membership: selected_paths,
         unresolved_fields: _trace_unresolved_fields(options, fixed_timeout, gate_unresolved),
-        unsupported_fields: _trace_unsupported_fields(options))
+        unsupported_fields: unsupported)
     val config_id = trace_execution_configuration_id(config)?
     Ok(TraceExecutionConfigCapture(configuration: config, configuration_id: config_id))
