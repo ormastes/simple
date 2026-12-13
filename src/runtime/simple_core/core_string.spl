@@ -1115,7 +1115,8 @@ fn tagged_signed_valid(value: i64) -> bool:
     unsafe(capabilities: [ffi]): signed_integer_is_valid(value) != 0
 
 fn tagged_float_valid(value: i64) -> bool:
-    (value & 7) == 2 or tagged_numeric_kind(value) == 0x464C5431
+    val tag = value & 7
+    tag == 2 or (tag == 1 and tagged_numeric_kind(value) == 0x464C5431)
 
 fn tagged_numeric_float(value: i64) -> f64:
     if tagged_float_valid(value):
@@ -1526,11 +1527,23 @@ fn runtime_integer_matches(value: i64, expected: i64) -> i64:
 
 fn rt_native_eq_inner(left: i64, right: i64, depth: i64) -> i64:
     if left == right:
+        # Like the C owner, a boxed NaN is unequal even to the same handle.
+        if (left & 7) == 1 and tagged_float_valid(left):
+            unsafe(capabilities: [ffi]):
+                val value = rt_value_as_float(left)
+                return if value == value: 1 else: 0
         return 1
     # ponytail: the depth guard safely rejects cyclic aggregate graphs; add
     # visited-pair tracking only if cyclic structural equality is required.
     if depth >= 64:
         return 0
+    val left_float = tagged_float_valid(left)
+    val right_float = tagged_float_valid(right)
+    if left_float or right_float:
+        if not left_float or not right_float:
+            return 0
+        unsafe(capabilities: [ffi]):
+            return if rt_value_as_float(left) == rt_value_as_float(right): 1 else: 0
     val left_uint = if (left & 7) == 1 and (left & -8) >= 4096 and (_sffi_core_string_spl_load_i64(left & -8, 0) & 4294967295) == 0x55494E54: 1 else: 0
     val right_uint = if (right & 7) == 1 and (right & -8) >= 4096 and (_sffi_core_string_spl_load_i64(right & -8, 0) & 4294967295) == 0x55494E54: 1 else: 0
     if left_uint > 0 or right_uint > 0:
