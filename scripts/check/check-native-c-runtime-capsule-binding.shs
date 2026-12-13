@@ -83,7 +83,9 @@ fi
 fixture="$root/test/fixtures/native/pinned_c_closure/float_ownership.spl"
 SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o float-reader "$fixture" >float.log 2>&1 || { cat float.log >&2; exit 1; }
 ./float-reader >float.out
-for result in 'direct=5.0 growth=1' 'growth=64 sum=192.0' 'growth=2 sum=3.0' 'growth=8 sum=18.0' 'kept=1.5 original=2.5 doubled=5.0'; do
+for result in 'direct=5.0 growth=1' 'growth=64 sum=192.0' 'growth=2 sum=3.0' 'growth=8 sum=18.0' 'kept=1.5 original=2.5 doubled=5.0' \
+    'immediate=192.0 during=0 after=0' 'immediate=18.0 during=8 after=8' \
+    'immediate=3.0 during=2 after=2' 'immediate=9.0 during=6 after=0'; do
     grep -Fx "$result" float.out
 done
 float_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' float.log)
@@ -108,6 +110,26 @@ grep 'rt_any_add' float-shadow.log >/dev/null
 shadow_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' float-shadow.log)
 if readelf -Wr "$shadow_dir/main.o" | grep -w rt_float_release_fresh_unless_returned; then
     echo 'arithmetic override admitted the capsule float cleanup' >&2
+    exit 1
+fi
+# An authored reader with the decoder's name can retain its input. This
+# source also keeps its original linker refusal and never receives the proof.
+sed '/^extern fn rt_value_as_float(/d' "$fixture" >float-decoder-shadow.spl
+cat >>float-decoder-shadow.spl <<'SPL'
+
+fn rt_value_as_float(value: any) -> f64:
+    retained = value
+    2.0
+SPL
+if SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o float-decoder-shadow float-decoder-shadow.spl >float-decoder-shadow.log 2>&1; then
+    echo 'conflicting float decoders unexpectedly linked' >&2
+    exit 1
+fi
+grep -w rt_value_as_float float-decoder-shadow.log >/dev/null
+decoder_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' float-decoder-shadow.log)
+readelf -Wr "$decoder_dir/main.o" >decoder-shadow.relocs
+if grep -w rt_float_release_fresh_unless_returned decoder-shadow.relocs; then
+    echo 'decoder override admitted the capsule float cleanup' >&2
     exit 1
 fi
 # An authored extern and a generated read coexist without renaming the extern.
