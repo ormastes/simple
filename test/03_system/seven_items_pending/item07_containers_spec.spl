@@ -41,12 +41,32 @@ fn _ac06_attribute(step: i64) -> AdaptiveSetAttribute:
     if pick == 2: return AdaptiveSetAttribute.Ordered
     AdaptiveSetAttribute.Auto
 
+# Representation that AdaptiveMap.set_attribute must select under the default
+# profile (linear_size_limit 8, allow_hash true): explicit attributes pin their
+# own algorithm; Auto rebuilds into hash storage once size exceeds the linear
+# limit, and below it stays linear unless enough lookups promoted it, so only
+# "never ordered" is fixed there (no profile/live ordered preference exists).
+fn _ac06_check_selected(map: AdaptiveMap<i64, i64>, step: i64, size: i64):
+    var probe = map
+    val pick = step % 4
+    if pick == 0:
+        expect(probe.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
+    elif pick == 1:
+        expect(probe.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+    elif pick == 2:
+        expect(probe.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
+    elif size > 8:
+        expect(probe.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+    else:
+        expect(probe.selected_algorithm() == AdaptiveSetAlgorithm.Ordered).to_be(false)
+
 # One fixture = op codes (0 put, 1 remove, 2 clear) with keys and values. Every
 # op runs against the container and the model, then the container switches to
 # the next representation and the whole observable state is compared again.
 fn _ac06_replay(codes: [i64], op_keys: [i64], op_values: [i64], first: i64) -> i64:
     var map: AdaptiveMap<i64, i64> = AdaptiveMap.new()
     map.set_attribute(_ac06_attribute(first))
+    _ac06_check_selected(map, first, 0)
     var keys: [i64] = []
     var values: [i64] = []
     _ac06_check(map, keys, values)
@@ -84,6 +104,7 @@ fn _ac06_replay(codes: [i64], op_keys: [i64], op_values: [i64], first: i64) -> i
         expect(before.keys()).to_equal(owned_keys)
         _ac06_check(map, keys, values)
         map.set_attribute(_ac06_attribute(first + i + 1))
+        _ac06_check_selected(map, first + i + 1, keys.len())
         _ac06_check(map, keys, values)
     codes.len()
 
@@ -148,13 +169,15 @@ describe "Umbrella container feedback execution":
             var codes: [i64] = []
             var op_keys: [i64] = []
             var op_values: [i64] = []
+            # Keys arrive in a non-ascending permutation (7 and 5 are coprime
+            # to 12), so the sorted keys() contract is checked, not inherited.
             for k in 0..12:
                 codes.push(0)
-                op_keys.push(k)
+                op_keys.push((k * 7) % 12)
                 op_values.push(k * 10)
             for k in 0..12:
                 codes.push(if k % 2 == 0: 1 else: 0)
-                op_keys.push(k)
+                op_keys.push((k * 5) % 12)
                 op_values.push(k * 100)
             codes.push(2)
             op_keys.push(0)
