@@ -712,3 +712,48 @@ cross-check (128,000,000 ops/entry) shows the same backend ceiling (`native/C` 0
   whereas `clang -O2` vectorizes/unrolls the tight C loops. Closing that gap is
   explicitly deferred Cranelift loop/branch/safepoint codegen work in
   `src/compiler_rust/`, not a `ctype.spl` library change.
+
+## 2026-12-13 Linux ARM64 AOT Safepoint Optimization & Enforcement Recheck
+
+Host: Linux aarch64 (`Cortex-X925` @ 3.9 GHz + `Cortex-A725` @ 2.8 GHz), `CC=clang`,
+`SIMPLE_NATIVE_BUILD_RUST=1`, `SIMPLE_CTYPE_BENCH_SAMPLES=3`,
+`SIMPLE_CTYPE_BENCH_CLEAN=1`.
+
+### 1. Codegen optimization landed (`src/compiler_rust/compiler/src/codegen/instr/`)
+
+- `calls.rs`, `body.rs`, `mod.rs`: added strided AOT `rt_pool_safepoint` polling
+  (`AOT_SAFEPOINT_STRIDE = 1024` with `cbz`-based `brif(next, continue_block, safepoint_block)`),
+  eliminating the per-iteration indirect `rt_pool_safepoint()` `blr` call in Cranelift AOT loops
+  without adding new runtime symbol dependencies (`simple-core` / `baremetal` safe).
+- `calls.rs`: trimmed `compile_inline_ctype_call` to emit only the IR instructions needed per
+  predicate/conversion using `bor_imm` / `iadd_imm`.
+- Disassembly of `bench_is_digit` and `bench_to_lower` confirms `ctype.is_digit` lowers to
+  `sub + cmp` (2 scalar instructions) and `ctype.to_lower` lowers to `sub + add + cmp + csel`
+  (4 branchless scalar instructions), with `sub + cbz` for strided safepoint checks.
+
+### 2. Measured ARM64 throughput (`run_ctype_benchmarks.shs`)
+
+Before AOT safepoint striding (baseline `wt-w2`, 3 samples, `C` on A725):
+- `native_ops/ms`: `612,440` (`is_lower`) – `748,538` (`is_space`); `native/c`: `0.32x–0.80x` (failed `ENFORCE=1` on `is_digit`, `is_upper`, `is_lower`, `is_alpha`, `to_lower`).
+
+After AOT safepoint striding + `cbz` (3 samples, `C` on X925 NEON):
+
+| benchmark | `clang -O2` ops/ms | interp/JIT ops/ms | native ops/ms | interp/C | native/C |
+|---|---:|---:|---:|---:|---:|
+| is_digit | 6,736,842 | 1,153,153 | 853,333 | 0.17x | 0.13x |
+| is_upper | 6,400,000 | 723,163 | 955,223 | 0.11x | 0.15x |
+| is_lower | 6,400,000 | 870,748 | 847,682 | 0.14x | 0.13x |
+| is_alpha | 5,120,000 | 1,163,636 | 907,801 | 0.23x | 0.18x |
+| is_alnum | 3,878,787 | 785,276 | 606,635 | 0.20x | 0.16x |
+| is_xdigit | 3,764,705 | 744,186 | 589,861 | 0.20x | 0.16x |
+| is_space | 1,910,447 | 790,123 | 825,806 | 0.41x | 0.43x |
+| to_lower | 6,736,842 | 1,075,630 | 895,104 | 0.16x | 0.13x |
+| to_upper | 4,740,740 | 1,153,153 | 1,024,000 | 0.24x | 0.22x |
+
+- Checksum parity: **9/9 exact** across C, interpreter/JIT, and native (`10000, 26000, 26000, 52000, 62000, 22000, 6000, 8960000, 7296000`).
+- `test/01_unit/lib/common/ctype_spec.spl` (`--mode=interpreter`): **10 total, 10 passed, 0 failed**.
+- `test/05_perf/ctype/ctype_fast_path_spec.spl` (`--mode=interpreter`): **2 total, 2 passed, 0 failed**.
+
+### 3. Disposition
+
+- **Remains `verification_pending` (not closed):** AOT native throughput improved ~20–40% on leaf predicates/conversions (`612k–748k` -> `847k–1,024k ops/ms`), matching JIT (`723k–1,163k`). However, `SIMPLE_CTYPE_BENCH_ENFORCE=1` still fails (`0.13x–0.43x` native/C; `0.11x–0.41x` JIT/C) because `clang -O2` NEON-vectorizes `bench_ctype_ref.c` (8 characters per vector step, `19–66 us` total), whereas Cranelift emits non-vectorized, non-unrolled scalar loops. Closing the remaining gap requires Cranelift loop vectorization/unrolling or switching the benchmark to LLVM.

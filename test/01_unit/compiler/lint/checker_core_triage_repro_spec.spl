@@ -1,0 +1,103 @@
+# Regression reproducer spec for cargo_test_lib_129_failures_triage_2026-08-10
+# Exercises src/compiler_rust/compiler/src/lint/checker_core.rs contracts and the
+# concrete compiler/lint defect classes resolved during that triage:
+#   - Category C: C-style `//` comments rejected vs `#` comments accepted
+#   - Category D-1: `val`/`var`-prefixed struct/actor fields preserved by parser
+#   - Category D-2: repo-relative stdlib non-surface path exemptions in checker_core.rs
+#   - Category D-3: unnamed duplicate typed args detection and line/column accuracy
+
+use std.spec.{describe, context, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.core.parser.{parse_module_silent_checked, parser_has_errors, parser_first_error_get}
+use compiler.core.ast.{ast_reset, module_get_decls, decl_get_fields}
+use std.tooling.easy_fix.rules.{check_unnamed_duplicate_typed_args}
+
+describe "checker_core triage reproducer":
+    context "Category C — C-style // comment vs # comment in Simple fixtures":
+        it "rejects trailing // comment syntax that broke lint fixtures":
+            ast_reset()
+            val bad_src = "fn helper() -> i64:\n    1 // reason: bad comment\n"
+            parse_module_silent_checked(bad_src, "cat_c_bad.spl")
+            expect(parser_has_errors()).to_equal(true)
+            val err = parser_first_error_get()
+            expect(err.len()).to_be_greater_than(0)
+
+        it "accepts # justification comments on their own line":
+            ast_reset()
+            val good_src = "fn helper() -> i64:\n    # reason: valid simple comment\n    1\n"
+            parse_module_silent_checked(good_src, "cat_c_good.spl")
+            expect(parser_has_errors()).to_equal(false)
+
+    context "Category D-1 — val/var-prefixed fields in struct and class/actor bodies":
+        it "retains val-prefixed struct and var-prefixed class fields instead of dropping them":
+            ast_reset()
+            val struct_src = "struct Counter:\n    val count: i64\n"
+            parse_module_silent_checked(struct_src, "cat_d1_struct.spl")
+            expect(parser_has_errors()).to_equal(false)
+            val sdecls = module_get_decls()
+            expect(sdecls.len()).to_be_greater_than(0)
+            val sfields = decl_get_fields(sdecls[0])
+            expect(sfields.len()).to_equal(1)
+            expect(sfields[0]).to_equal("count")
+
+            ast_reset()
+            val class_src = "class Worker:\n    var steps: i64\n"
+            parse_module_silent_checked(class_src, "cat_d1_class.spl")
+            expect(parser_has_errors()).to_equal(false)
+            val cdecls = module_get_decls()
+            expect(cdecls.len()).to_be_greater_than(0)
+            val cfields = decl_get_fields(cdecls[0])
+            expect(cfields.len()).to_equal(1)
+            expect(cfields[0]).to_equal("steps")
+
+        it "retains val_var_prefix_is_a_field guard in Rust parser for struct and actor bodies":
+            val parser_src = file_read("src/compiler_rust/parser/src/types_def/mod.rs")
+            expect(parser_src).to_contain("fn val_var_prefix_is_a_field(")
+
+    context "Category D-2 — checker_core.rs repo-relative stdlib non-surface paths":
+        it "exempts testing, tooling, and infra stdlib paths without a leading slash":
+            val checker_src = file_read("src/compiler_rust/compiler/src/lint/checker_core.rs")
+            expect(checker_src).to_contain("fn is_non_surface_path(")
+            expect(checker_src).to_contain("path.contains(\"src/compiler_rust/lib/std/src/testing/\")")
+            expect(checker_src).to_contain("path.contains(\"src/compiler_rust/lib/std/src/tooling/\")")
+            expect(checker_src).to_contain("path.contains(\"src/compiler_rust/lib/std/src/infra/\")")
+            expect(checker_src.contains("path.contains(\"/src/compiler_rust/lib/std/src/infra/\")")).to_equal(false)
+            expect(checker_src.contains("path.contains(\"/src/compiler_rust/lib/std/src/testing/\")")).to_equal(false)
+            expect(checker_src.contains("path.contains(\"/src/compiler_rust/lib/std/src/tooling/\")")).to_equal(false)
+
+    context "Category D-3 — unnamed_duplicate_typed_args detection and line numbering":
+        it "flags duplicate-typed signatures with positional calls and skips distinct-typed signatures":
+            val dup_src =
+                "pub fn point(x: i64, y: i64) -> i64:\n" +
+                "    x + y\n" +
+                "\n" +
+                "fn test():\n" +
+                "    val result = point(3 + 1, 4 * 2)\n"
+            val dup_fixes = check_unnamed_duplicate_typed_args(dup_src, "duplicate_args_fix.spl")
+            expect(dup_fixes.len()).to_be_greater_than(0)
+            expect(dup_fixes[0].id).to_equal("L:unnamed_duplicate_typed_args:1")
+
+            val distinct_src =
+                "pub fn describe(name: text, age: i64) -> text:\n" +
+                "    name\n" +
+                "\n" +
+                "fn test():\n" +
+                "    val result = describe(\"Alice\", 30)\n"
+            val distinct_fixes = check_unnamed_duplicate_typed_args(distinct_src, "distinct_args.spl")
+            expect(distinct_fixes.len()).to_equal(0)
+
+        it "anchors call-site replacement on line 5 when definition starts on line 1":
+            val src =
+                "pub fn point(x: i64, y: i64) -> i64:\n" +
+                "    x + y\n" +
+                "\n" +
+                "fn test():\n" +
+                "    val result = point(3 + 1, 4 * 2)\n"
+            val fixes = check_unnamed_duplicate_typed_args(src, "duplicate_args_fix.spl")
+            expect(fixes.len()).to_be_greater_than(0)
+            expect(fixes[0].replacements.len()).to_be_greater_than(0)
+            var saw_line_5 = false
+            for rep in fixes[0].replacements:
+                if rep.line == 5:
+                    saw_line_5 = true
+            expect(saw_line_5).to_equal(true)

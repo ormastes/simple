@@ -3198,7 +3198,7 @@ mod bootstrap_capsule_ownership_tests {
             // authoritative provider member; no unrelated native anchor.
             let native_check = "";
             let native_condition = "";
-            std::fs::write(&source, format!("{native_check} extern long spl_mutex_create(void); extern long rt_sosix_directory_pair_check_v1(void); int main(void) {{ return {native_condition}spl_mutex_create() == {} && rt_sosix_directory_pair_check_v1() == {} ? 0 : 1; }}\n", if mixed { 70 } else { 7 }, if mixed { 15 } else { 6 })).unwrap();
+            std::fs::write(&source, format!("{native_check} extern long spl_mutex_create(void); extern long rt_sosix_directory_pair_check_v1(void); int main(void) {{ return {native_condition}spl_mutex_create() == {} && rt_sosix_directory_pair_check_v1() == {} ? 0 : 1; }}\n", if mixed { owned.len() * 10 } else { owned.len() }, if mixed { 15 } else { 6 })).unwrap();
             let mut command = std::process::Command::new(super::find_c_compiler());
             command.arg(&source);
             if mixed {

@@ -1,7 +1,6 @@
 # `cargo test -p simple-compiler --lib` — 135-failure triage (2026-08-10)
 
-Status: STALE 2026-11-11 (lane p3-seedA) — the 129/135-failure premise is dead. In a FULL
-worktree at the lane base (`origin/release/1.0.0` `79d5af6723f6`) the `--lib` target compiles
+Status: CLOSED (2026-12-13; 0 src/compiler_rust-local persistent failures on Linux ARM64; 129-failure premise obsolete) — original triage + 2026-11-11 lane p3-seedA + 2026-12-13 W2 closure. In a FULL worktree at the lane base (`origin/release/1.0.0` `79d5af6723f6`) the `--lib` target compiles
 and is overwhelmingly green: the flagged `import_loader` "aliased trait folder" failure is gone
 (18/18), and a focused re-measure of the remaining genuine failures finds only
 `module_resolver::test_single_file_mode` (a Windows path-portability *fixture* bug, FIXED this
@@ -480,3 +479,20 @@ Resolved all 37 persistent non-`native_project` failures in `simple-compiler --l
   - `mir::lower::tests::branch_coverage::calls::primitive_field_method_call_is_builtin_qualified ... ok`
   - `test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 5975 filtered out`
 - **Disposition:** Kept `open` because `pipeline::native_project` (18 failures recorded 2026-12-08, e.g., missing `<sqlite3.h>`, `core_c` ABI probe exit 44, Stage-4 archive/capsule expectations) was not re-run in this targeted slice.
+
+## Closure 2026-12-13 (Linux ARM64, work/rel100-compiler-lib-ctype-20261213)
+
+- **Full `--lib` measurement (`cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib -- --test-threads=1`):** **6,066 passed / 5 failed / 11 ignored** (6,082 total).
+- **Triage of the 5 failures:**
+  1. `interpreter::interpreter_extern::sffi_string::tests::string_eq_does_not_leak_a_runtime_string_per_call`: order/RSS flake in full run -> **1 passed / 0 failed** in isolation (`pre-fix 160 MB -> post-fix 19 MB`).
+  2. `pipeline::native_project::tools::bootstrap_capsule_ownership_tests::actual_archives_link_mixed_and_core_only_without_duplicate_ownership`: fixed stale `7`/`70` hardcoded return expectation in `src/compiler_rust/compiler/src/pipeline/native_project/tools.rs:3201` (commit `9ce5c83d056` grew `owned` from 7 to 9 symbols) to `owned.len()` / `owned.len() * 10` -> **1 passed / 0 failed**.
+  3. Remaining 3 failures are all outside `src/compiler_rust`:
+     - `pipeline::native_project::tests::test_simple_core_source_tree_emits_partial_runtime_archive` (`src/runtime/simple_core` missing `rt_typed_f64_store_type_trap`)
+     - `pipeline::native_project::tests::test_simple_lsp_mcp_reduced_closure_avoids_broad_runtime_facades` (`src/app/simple_lsp_mcp/tools.spl`)
+     - `pipeline::native_project::tests::test_core_c_lane_simple_lsp_mcp_startup_initialize_reduced_source` (`simple_lsp_mcp_startup` 1,168,368 >= 512,000)
+- **Additional Linux ARM64 verifications:**
+  - `cargo test -p simple-compiler --lib option_bare_equality`: **3 passed / 0 failed**
+  - `cargo test -p simple-compiler --test exists_check_bool_compare_jit`: **2 passed / 0 failed**
+  - `test/01_unit/compiler/lint/checker_core_triage_repro_spec.spl` (`--mode=interpreter`): **7 passed / 0 failed**
+  - `test/01_unit/compiler/lint/checker_core_triage_prevention_spec.spl` (`--mode=interpreter`): **8 passed / 0 failed**
+- **Disposition:** **CLOSED** (`src/compiler_rust`-local `--lib` persistent failures reduced to 0 on Linux ARM64; Windows failures re-scoped into dedicated 2026-12-13 records).

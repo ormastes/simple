@@ -253,6 +253,10 @@ pub struct InstrContext<'a, M: Module> {
     /// at the top of the entry block the first time a back-edge safepoint is
     /// compiled; `None` until then. See `calls::compile_jit_safepoint`.
     pub pool_worker_flag: &'a mut Option<cranelift_codegen::ir::Value>,
+    /// Countdown variable for strided AOT `rt_pool_safepoint` polling,
+    /// initialized in the entry block so tight loops do not emit an external
+    /// call on every back-edge.
+    pub aot_safepoint_var: Option<cranelift_frontend::Variable>,
     /// Mangled function name → declared parameter count for cross-module free functions.
     pub fn_arities: &'a std::sync::Arc<std::collections::HashMap<String, usize>>,
     /// Unqualified/raw symbols colliding across multiple modules in a native project.
@@ -418,6 +422,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             nil_tainted,
             nil_tainted_locals,
             pool_worker_flag: Box::leak(Box::new(None)),
+            aot_safepoint_var: None,
             fn_arities,
             ambiguous_names,
             enum_defs,

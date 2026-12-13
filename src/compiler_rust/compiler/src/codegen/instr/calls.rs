@@ -837,19 +837,23 @@ pub(crate) fn compile_inline_ctype_call<M: Module>(
     };
 
     let ch = coerce_vreg_to_i64(ctx, builder, args[0]);
-    let digit = inline_char_range(builder, ch, 48, 57);
-    let upper = inline_char_range(builder, ch, 65, 90);
-    let lower = inline_char_range(builder, ch, 97, 122);
-    let case_fold_mask = builder.ins().iconst(types::I64, 32);
-    let folded = builder.ins().bor(ch, case_fold_mask);
-    let alpha_folded = inline_char_range(builder, folded, 97, 122);
     let result = match kind {
-        "digit" => digit,
-        "upper" => upper,
-        "lower" => lower,
-        "alpha" => alpha_folded,
-        "alnum" => builder.ins().bor(alpha_folded, digit),
+        "digit" => inline_char_range(builder, ch, 48, 57),
+        "upper" => inline_char_range(builder, ch, 65, 90),
+        "lower" => inline_char_range(builder, ch, 97, 122),
+        "alpha" => {
+            let folded = builder.ins().bor_imm(ch, 32);
+            inline_char_range(builder, folded, 97, 122)
+        }
+        "alnum" => {
+            let folded = builder.ins().bor_imm(ch, 32);
+            let alpha = inline_char_range(builder, folded, 97, 122);
+            let digit = inline_char_range(builder, ch, 48, 57);
+            builder.ins().bor(alpha, digit)
+        }
         "xdigit" => {
+            let digit = inline_char_range(builder, ch, 48, 57);
+            let folded = builder.ins().bor_imm(ch, 32);
             let hex_alpha = inline_char_range(builder, folded, 97, 102);
             builder.ins().bor(digit, hex_alpha)
         }
@@ -859,13 +863,13 @@ pub(crate) fn compile_inline_ctype_call<M: Module>(
             builder.ins().bor(sp, control_space)
         }
         "to_lower" => {
-            let delta = builder.ins().iconst(types::I64, 32);
-            let converted = builder.ins().iadd(ch, delta);
+            let upper = inline_char_range(builder, ch, 65, 90);
+            let converted = builder.ins().iadd_imm(ch, 32);
             builder.ins().select(upper, converted, ch)
         }
         "to_upper" => {
-            let delta = builder.ins().iconst(types::I64, 32);
-            let converted = builder.ins().isub(ch, delta);
+            let lower = inline_char_range(builder, ch, 97, 122);
+            let converted = builder.ins().iadd_imm(ch, -32);
             builder.ins().select(lower, converted, ch)
         }
         _ => return Ok(false),
@@ -2444,10 +2448,33 @@ fn compile_inline_typed_words_at<M: Module>(
 /// built for runtimes that do not define the new entry. Returns false, and
 /// the ordinary call is emitted, on every other lane.
 /// Record: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 1a)
+const AOT_SAFEPOINT_STRIDE: i64 = 1024;
+
 pub(super) fn compile_jit_safepoint<M: Module>(ctx: &mut InstrContext<'_, M>, builder: &mut FunctionBuilder) -> bool {
     use cranelift_codegen::cursor::{Cursor, FuncCursor};
     if !jit_reports_runtime_errors(ctx) {
-        return false;
+        let (Some(var), Some(&safepoint_id)) = (ctx.aot_safepoint_var, ctx.runtime_funcs.get("rt_pool_safepoint")) else {
+            return false;
+        };
+        let count = builder.use_var(var);
+        let next = builder.ins().iadd_imm(count, -1);
+        builder.def_var(var, next);
+        let safepoint_block = builder.create_block();
+        let continue_block = builder.create_block();
+        builder.set_cold_block(safepoint_block);
+        builder.ins().brif(next, continue_block, &[], safepoint_block, &[]);
+
+        builder.switch_to_block(safepoint_block);
+        builder.seal_block(safepoint_block);
+        let safepoint_ref = ctx.module.declare_func_in_func(safepoint_id, builder.func);
+        builder.ins().call(safepoint_ref, &[]);
+        let reset = builder.ins().iconst(types::I64, AOT_SAFEPOINT_STRIDE);
+        builder.def_var(var, reset);
+        builder.ins().jump(continue_block, &[]);
+
+        builder.switch_to_block(continue_block);
+        builder.seal_block(continue_block);
+        return true;
     }
     let (Some(active_addr), Some(safepoint_addr)) = (
         crate::elf_utils::resolve_runtime_symbol("rt_pool_worker_active"),

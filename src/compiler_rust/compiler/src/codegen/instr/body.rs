@@ -1004,6 +1004,15 @@ pub fn compile_function_body<M: Module>(
             sandbox_fuel_var = Some(fuel_var);
         }
     }
+    let aot_safepoint_var = if !jit_runtime_errors && runtime_funcs.contains_key("rt_pool_safepoint") {
+        let safepoint_var = Variable::from_u32(var_idx + 513);
+        builder.declare_var(safepoint_var, types::I64);
+        let init = builder.ins().iconst(types::I64, 1);
+        builder.def_var(safepoint_var, init);
+        Some(safepoint_var)
+    } else {
+        None
+    };
     let mut sandbox_emitted_blocks: HashSet<BlockId> = HashSet::new();
 
     // If this is an outlined lambda, hydrate captured locals from the closure struct.
@@ -1408,6 +1417,7 @@ pub fn compile_function_body<M: Module>(
                     nil_tainted: &mut nil_tainted,
                     nil_tainted_locals: &mut nil_tainted_locals,
                     pool_worker_flag: &mut pool_worker_flag,
+                    aot_safepoint_var,
                     fn_arities,
                     ambiguous_names,
                     enum_defs,
@@ -1463,6 +1473,7 @@ pub fn compile_function_body<M: Module>(
                     nil_tainted: &mut nil_tainted,
                     nil_tainted_locals: &mut nil_tainted_locals,
                     pool_worker_flag: &mut pool_worker_flag,
+                    aot_safepoint_var,
                     fn_arities,
                     ambiguous_names,
                     enum_defs,

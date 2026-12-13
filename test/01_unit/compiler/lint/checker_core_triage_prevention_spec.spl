@@ -1,0 +1,98 @@
+# Prevention spec for src/compiler_rust/compiler/src/lint/checker_core.rs invariants
+# Guards against regressions in:
+#   - Pure-math exemption (is_pure_math_function) vs mixed-primitive enforcement
+#   - Pure-predicate bare_bool return exemption vs bool parameter flagging
+#   - File-level (#![allow(...)]) and item-level (@allow(...)) suppression scoping
+#   - Unknown decorator/attribute whitelist retention in checker_core.rs
+
+use std.spec.{describe, context, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.tools.fix.rules.impl_.lint_primitive_api.{check_primitive_api}
+use compiler.tools.fix.rules.impl_.lint_bool.{check_bare_bool}
+use compiler.tools.fix.rules.impl_.lint_allow.{line_has_allow, lines_allow_rule, line_is_allowed}
+use compiler.tools.fix.rules.impl_.lint_annotation.{check_unknown_decorator, check_unknown_attribute}
+
+describe "checker_core triage prevention":
+    context "pure-math vs mixed-primitive public API checks":
+        it "exempts same-primitive pure math functions from primitive_api":
+            val math_src =
+                "pub fn abs(x: f64) -> f64:\n" +
+                "    return x\n" +
+                "\n" +
+                "pub fn max(a: i64, b: i64) -> i64:\n" +
+                "    return a\n"
+            val fixes = check_primitive_api(math_src, "math_surface.spl")
+            expect(fixes.len()).to_equal(0)
+
+        it "flags mixed-primitive and primitive-to-text public functions":
+            val mixed_src =
+                "pub fn widen(x: i32) -> i64:\n" +
+                "    return 0\n"
+            val mixed_fixes = check_primitive_api(mixed_src, "mixed_surface.spl")
+            expect(mixed_fixes.len()).to_be_greater_than(0)
+
+            val text_src =
+                "pub fn format_number(x: i64) -> text:\n" +
+                "    return \"hello\"\n"
+            val text_fixes = check_primitive_api(text_src, "text_surface.spl")
+            expect(text_fixes.len()).to_be_greater_than(0)
+
+    context "pure-predicate bare_bool exemption boundaries":
+        it "allows bool return on pure predicate without bool params":
+            val src =
+                "pub fn is_ready() -> bool:\n" +
+                "    return true\n"
+            expect(check_bare_bool(src, "pred_ok.spl").len()).to_equal(0)
+
+        it "still flags bool parameters on predicate-named pub fns and skips private fns":
+            val bad_src =
+                "pub fn is_enabled(flag: bool) -> bool:\n" +
+                "    return flag\n"
+            expect(check_bare_bool(bad_src, "pred_bad.spl").len()).to_be_greater_than(0)
+
+            val priv_src =
+                "fn internal_toggle(flag: bool) -> bool:\n" +
+                "    return flag\n"
+            expect(check_bare_bool(priv_src, "pred_priv.spl").len()).to_equal(0)
+
+    context "file-level and item-level allow directives":
+        it "recognizes header #![allow] and keeps post-definition directives ineffective":
+            val offender =
+                "pub fn format_count(x: i64) -> text:\n" +
+                "    return \"ok\"\n"
+            val suppressed = check_primitive_api("#![allow(primitive_api)]\n" + offender, "suppressed.spl")
+            expect(suppressed.len()).to_equal(0)
+
+            val late = check_primitive_api(offender + "#![allow(primitive_api)]\n", "late.spl")
+            expect(late.len()).to_be_greater_than(0)
+
+        it "recognizes required_comment and unknown_decorator allow directives":
+            expect(line_has_allow("#![allow(required_comment)]", "required_comment")).to_equal(true)
+            expect(line_has_allow("#[allow(unknown_decorator)]", "unknown_decorator")).to_equal(true)
+            val lines = ["@allow(primitive_api)", "pub fn f(x: i64) -> text:", "    return \"a\"", "pub fn g(y: i64) -> text:", "    return \"b\""]
+            expect(line_is_allowed(lines, 1, "primitive_api")).to_equal(true)
+            expect(line_is_allowed(lines, 3, "primitive_api")).to_equal(false)
+
+    context "decorator and attribute whitelist enforcement":
+        it "flags unknown decorators and attributes while permitting known ones":
+            val bad_dec = "@DefinitelyUnknownDecorator\nfn f():\n    pass_dn\n"
+            expect(check_unknown_decorator(bad_dec, "dec_bad.spl").len()).to_be_greater_than(0)
+
+            val good_dec = "@pure\nfn f() -> i64:\n    1\n"
+            expect(check_unknown_decorator(good_dec, "dec_good.spl").len()).to_equal(0)
+
+            val bad_attr = "@definitely_unknown_attr\nfn g():\n    pass_dn\n"
+            expect(check_unknown_attribute(bad_attr, "attr_bad.spl").len()).to_be_greater_than(0)
+
+            val good_attr = "@allow(primitive_api)\nfn h():\n    pass_dn\n"
+            expect(check_unknown_attribute(good_attr, "attr_good.spl").len()).to_equal(0)
+
+        it "preserves core whitelists and helper contracts in checker_core.rs":
+            val checker_src = file_read("src/compiler_rust/compiler/src/lint/checker_core.rs")
+            expect(checker_src).to_contain("fn is_pure_predicate_function(")
+            expect(checker_src).to_contain("fn is_pure_math_function(")
+            expect(checker_src).to_contain("fn apply_file_level_lint_directives(")
+            expect(checker_src).to_contain("\"noalloc\"")
+            expect(checker_src).to_contain("\"deterministic\"")
+            expect(checker_src).to_contain("\"representation_boundary\"")
+            expect(checker_src).to_contain("\"skip_todo\"")
