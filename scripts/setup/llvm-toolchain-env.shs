@@ -94,9 +94,9 @@ if [ "$_simple_windows_host" -eq 1 ]; then
   # llvm-mingw UCRT is the Windows default; the MSVC-target bin above ships a
   # bare `clang` whose default target is windows-msvc and would shadow it for
   # *-w64-mingw32 lanes.  Put the llvm-mingw bin AHEAD of the MSVC bin (never
-  # GCC).  Honors LLVM_MINGW_ROOT / SIMPLE_LLVM_MINGW_ROOT, else the newest
-  # $HOME/.simple/toolchains/llvm-mingw-*-ucrt-x86_64.  Absent => unchanged.
-  _simple_mingw_root="${SIMPLE_LLVM_MINGW_ROOT:-${LLVM_MINGW_ROOT:-}}"
+  # GCC). Prefer explicit LLVM roots, then the platform-detect root, then
+  # the newest home install. Preserve PATH-only toolchains as a fallback.
+  _simple_mingw_root="${SIMPLE_LLVM_MINGW_ROOT:-${LLVM_MINGW_ROOT:-${SIMPLE_MINGW_ROOT:-}}}"
   if [ -z "$_simple_mingw_root" ]; then
     for _simple_mingw_cand in "${HOME:-}"/.simple/toolchains/llvm-mingw-*-ucrt-x86_64; do
       # An interrupted newer install can have a bin directory but no driver.
@@ -108,16 +108,33 @@ if [ "$_simple_windows_host" -eq 1 ]; then
     # Drive letters in native overrides would split the shell PATH at ':'.
     _simple_mingw_root="$(host_path_posix "$_simple_mingw_root")" || { return 1 2>/dev/null || exit 1; }
   fi
-  if [ -n "$_simple_mingw_root" ] && [ -d "$_simple_mingw_root/bin" ]; then
+  _simple_mingw_bin=""
+  if [ -n "$_simple_mingw_root" ]; then
     _simple_mingw_bin="$_simple_mingw_root/bin"
+  else
+    # A target-prefixed driver can still be found behind an MSVC clang.
+    # Require its bare sibling to target GNU Windows before promoting the
+    # directory. A cross driver can coexist with an unrelated host clang.
+    for _simple_mingw_name in i686-w64-mingw32-clang x86_64-w64-mingw32-clang; do
+      _simple_mingw_driver=$(command -v "$_simple_mingw_name" 2>/dev/null ||
+        command -v "$_simple_mingw_name.exe" 2>/dev/null) || continue
+      case "$_simple_mingw_driver" in /*) ;; *) continue ;; esac
+      _simple_mingw_dir=${_simple_mingw_driver%/*}
+      _simple_mingw_target=$("$_simple_mingw_dir/clang" -dumpmachine 2>/dev/null) || continue
+      case "$_simple_mingw_target" in
+        *windows-gnu*|*-w64-mingw32) _simple_mingw_bin=$_simple_mingw_dir; break ;;
+      esac
+    done
+    unset _simple_mingw_name _simple_mingw_driver _simple_mingw_dir _simple_mingw_target
+  fi
+  if [ -n "$_simple_mingw_bin" ] && { [ -x "$_simple_mingw_bin/clang" ] || [ -x "$_simple_mingw_bin/clang.exe" ]; }; then
     case "${PATH}" in
       "${_simple_mingw_bin}:"*) : ;;
       *) PATH="${_simple_mingw_bin}:${PATH}" ;;
     esac
     export PATH
-    unset _simple_mingw_bin
   fi
-  unset _simple_mingw_root _simple_mingw_cand
+  unset _simple_mingw_bin _simple_mingw_root _simple_mingw_cand
   # Emit MIXED-style paths (D:/... ) for the tool variables, not MSYS-style
   # (/d/... ).  $CC is consumed by NATIVE processes -- the Rust seed's
   # src/compiler_rust/common/src/platform/cc_detect.rs returns std::env::var("CC")
