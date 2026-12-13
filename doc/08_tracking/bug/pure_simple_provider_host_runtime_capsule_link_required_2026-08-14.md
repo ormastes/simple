@@ -60,3 +60,17 @@ the provider-required runtime surface. It must not guess dependency archives
 or weaken unresolved-symbol checks. Until that owner contract exists, the
 verified evidence is archive production and exact symbol export, not full
 Pure-Simple provider execution.
+
+## 2026-12-13 Linux host export verification
+
+The integration gate now records the required runtime names and compares them
+with the linked host's dynamic definitions intersected with the capsule archive.
+It rejects a failed symbol inventory even if the tool emitted plausible rows
+first. A Linux ELF fixture links a small static runtime, loads a shared provider
+with `RTLD_NOW` and checks its call result. Negative controls reject an extra
+runtime export, a missing export and a partial symbol scan.
+
+The six admission controls and this ELF fixture passed. The local Phase 2
+capsule has a different manifest schema from the independently admitted core-C
+capsule required for the production provider. Full Pure Simple execution remains
+open.
