@@ -69,7 +69,9 @@ fn oracle_pixels(checked: bool, backend: text) -> [u32]:
 
 fn content_mismatches(desktop: [u32], oracle: [u32]) -> i64:
     if desktop.len() != (DESK_W * DESK_H).to_i64() or oracle.len() != (CONTENT_W * CONTENT_H).to_i64():
-        return -1
+        # A malformed frame has no comparable pixels. A negative sentinel
+        # would cancel a real pixel mismatch in the accumulated total.
+        return (CONTENT_W * CONTENT_H).to_i64()
     var bad: i64 = 0
     var row_i: i32 = 0
     while row_i < CONTENT_H:
@@ -95,9 +97,15 @@ fn new_host() -> HostCompositor:
 # as a running host does; the retained-damage arms then run.
 # `content_backend` "" skips the per-frame receipt check.
 fn drive(comp: HostCompositor, lane: text, executor_backend: text, oracle_backend: text, full_damage: bool, content_backend: text) -> [i64]:
+    # Each lane can be selected independently.
+    val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+    expect(is_jit).to_equal(true)
     var c = comp
     val oracle_on = oracle_pixels(true, oracle_backend)
     val oracle_off = oracle_pixels(false, oracle_backend)
+    val missing: [u32] = []
+    expect(content_mismatches(missing, oracle_on) > 0).to_equal(true)
+    expect(content_mismatches(oracle_off, missing) > 0).to_equal(true)
     var executors: [Engine2dCompositorBackend] = []
     if executor_backend != "":
         executors.push(Engine2dCompositorBackend.create_named(DESK_W, DESK_H, executor_backend))
@@ -118,6 +126,9 @@ fn drive(comp: HostCompositor, lane: text, executor_backend: text, oracle_backen
         else:
             c.render_frame()
         val after = heap_array_capacity_bytes()
+        # Both oracle arrays are live. A disabled counter cannot prove
+        # that the renderer released anything.
+        expect(before > 0 and after > 0).to_equal(true)
         if content_backend != "":
             if c.gui_content_receipts.len() != 1:
                 off_lane = off_lane + 1
