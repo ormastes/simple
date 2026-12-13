@@ -1851,7 +1851,9 @@ mod win_authority {
         lock(CAPS.get_or_init(|| Mutex::new(HashMap::new())))
     }
 
-    /// No unwinding may cross the C ABI: any unexpected panic fails closed.
+    /// No unwinding may cross the C ABI: under `panic = "unwind"` (tests) an
+    /// unexpected panic fails closed with -1; the shipped `panic = "abort"`
+    /// profiles abort instead, never unwinding into C.
     fn guarded(f: impl FnOnce() -> i64) -> i64 {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(INVALID)
     }
@@ -2330,18 +2332,29 @@ mod win_authority {
         if flushed && retained {
             // Same original writer handle, no path reopen and no write surface:
             // re-key the capability as SEALED; the old TEMP token dies.
-            let mut map = caps();
+            // Candidates are drawn outside the registry lock (as in the C
+            // twin); the lock is held only to test and swap.
             for _ in 0..128 {
                 let Some(candidate) = random_token() else { break };
-                if candidate == 0 || map.contains_key(&candidate) {
+                if candidate == 0 {
                     continue;
+                }
+                let mut map = caps();
+                if map.contains_key(&candidate) {
+                    continue;
+                }
+                // A concurrent close may already have unlinked the TEMP token;
+                // then the capability is being retired and must not be re-keyed.
+                if !map.get(&token).is_some_and(|c| Arc::ptr_eq(c, &cap)) {
+                    drop(map);
+                    st.retire();
+                    return INVALID;
                 }
                 map.remove(&token);
                 map.insert(candidate, cap.clone());
                 st.kind = Kind::Sealed;
                 return candidate;
             }
-            drop(map);
             st.retire();
             detach(token, &cap);
             return INVALID;
@@ -3024,6 +3037,7 @@ mod windows_authority_tests {
         let t = unsafe { rt_cache_host_secure_temp_v1(r) };
         assert!(t > 0);
         assert_eq!(write(t, 0, b"scratch"), 7);
+        assert_eq!(unsafe { rt_cache_host_size_v1(t, 100) }, -1);
         assert_eq!(unsafe { rt_cache_host_close_v1(t) }, 0);
         assert_eq!(unsafe { rt_cache_host_close_v1(r) }, 0);
         assert_eq!(fs::read_dir(&fx.root).unwrap().count(), 0, "temp must be deleted on close");
