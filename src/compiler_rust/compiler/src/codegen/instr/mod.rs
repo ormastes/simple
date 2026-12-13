@@ -60,6 +60,7 @@ pub mod extern_classes;
 pub mod fields;
 pub mod helpers;
 pub(crate) mod pinned_text;
+pub(crate) mod pinned_float;
 pub mod interpreter;
 pub mod memory;
 pub mod methods;
@@ -182,6 +183,7 @@ pub struct InstrContext<'a, M: Module> {
     /// A private scalar snapshot succeeded. Keep its source and success flag
     /// until block end, when all allowed source writes have executed.
     pub reader_sources: &'a mut HashMap<VReg, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)>,
+    pub pinned_float: &'a mut pinned_float::FreshArguments,
     pub closure_create_unscoped: &'a mut HashMap<VReg, cranelift_codegen::ir::Value>,
     /// Reverse map: VReg → local_index, for VRegs produced by Load from a local.
     /// Used by push codegen to store the new array pointer back to the local Variable.
@@ -397,6 +399,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             closure_result_release: Box::leak(Box::new(HashMap::new())),
             pinned_text: Box::leak(Box::default()),
             reader_sources: Box::leak(Box::new(HashMap::new())),
+            pinned_float: Box::leak(Box::default()),
             closure_create_unscoped: Box::leak(Box::new(HashMap::new())),
             vreg_from_local,
             func,
@@ -1688,6 +1691,10 @@ pub fn compile_instruction<M: Module>(
                 val = builder.ins().bitcast(types::F64, MemFlags::new(), val);
             }
             let boxed = helpers::call_runtime_1(ctx, builder, "rt_value_float", val);
+            if ctx.pinned_float.is_fresh(*dest) {
+                let token = helpers::call_runtime_1(ctx, builder, "rt_float_unscoped_token", boxed);
+                ctx.pinned_float.record(*dest, token);
+            }
             ctx.vreg_values.insert(*dest, boxed);
         }
 

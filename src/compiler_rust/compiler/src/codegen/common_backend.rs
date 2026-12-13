@@ -1069,6 +1069,7 @@ pub struct CodegenBackend<M: Module> {
     /// workers, as the lane marker for the JIT's runtime error reports.
     pub jit_runtime_errors: bool,
     pub(super) trusted_closure_runtime: bool,
+    pub(super) pinned_float_add: bool,
     pub(super) trusted_reader_runtime: bool,
     pub(super) trusted_reader_disposal: bool,
     /// The module's ISA, for codegen workers (`module.isa()` borrows the module).
@@ -1970,6 +1971,7 @@ impl<M: Module> CodegenBackend<M> {
             codegen_workers: 0,
             jit_runtime_errors: false,
             trusted_closure_runtime: false,
+            pinned_float_add: false,
             trusted_reader_runtime: false,
             trusted_reader_disposal: false,
             codegen_isa: None,
@@ -3291,7 +3293,13 @@ impl<M: Module> CodegenBackend<M> {
             .map(|func| func.name.clone())
             .collect();
         super::closure_abi::check_definitions(&self.runtime_funcs, &locally_defined_names)?;
-        if !Self::can_omit_runtime_imports(mir, &functions) || module_init_trace_enabled() {
+        self.pinned_float_add = self.pinned_float_add && crate::linker::NativeCapsule::FLOAT_ADD_FAMILY.iter().all(|&name|
+            !locally_defined_names.contains(name) && !self.use_map.contains_key(name)
+                && !self.import_map.contains_key(name));
+        if self.pinned_float_add {
+            referenced_names.extend(crate::linker::NativeCapsule::FLOAT_ADD_FAMILY.iter().map(|&s| s.to_string()));
+        }
+        if self.pinned_float_add || !Self::can_omit_runtime_imports(mir, &functions) || module_init_trace_enabled() {
             if native_trace {
                 eprintln!(
                     "[rust-jit] compile_all runtime declarations start referenced={}",

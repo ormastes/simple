@@ -50,6 +50,7 @@ pub(crate) struct NativeCapsule {
     manifest: String,
     archive_hash: String,
     archive: Vec<u8>,
+    float_add_family: bool,
 }
 
 impl std::fmt::Debug for NativeCapsule {
@@ -70,6 +71,25 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 impl NativeCapsule {
+    pub(crate) const FLOAT_ADD_FAMILY: &[&str] = &[
+        "rt_any_add", "rt_value_float", "rt_value_is_float", "rt_value_as_float",
+        "rt_float_unscoped_token", "rt_float_release_fresh", "rt_float_release_fresh_unless_returned",
+        "rt_closure_func_ptr", "rt_seed_closure_abi_v1",
+    ];
+
+    pub(crate) fn owns_float_add(&self) -> bool { self.float_add_family }
+
+    pub(crate) fn check_float_owners(emitted: &[u8]) -> Result<(), String> {
+        let object = object::File::parse(emitted).map_err(|e| e.to_string())?;
+        for sym in object.symbols().filter(|s| s.is_global() && !s.is_undefined()) {
+            let name = sym.name().map_err(|e| e.to_string())?;
+            if Self::FLOAT_ADD_FAMILY.contains(&name) {
+                return Err(format!("emitted object replaces an admitted float provider: {name}"));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn open(dir: &Path) -> Result<Self, String> {
         let dir = dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
         let manifest = fs::read_to_string(dir.join("capsule.manifest")).map_err(|e| e.to_string())?;
@@ -102,8 +122,12 @@ impl NativeCapsule {
         };
         let archive = object::read::archive::ArchiveFile::parse(&*bytes).map_err(|e| e.to_string())?;
         let mut found = HashSet::new();
+        let mut float_providers = HashSet::new();
+        let mut float_family_valid = true;
+        let mut native_members = 0;
         for member in archive.members() {
             let member = member.map_err(|e| e.to_string())?;
+            if member.name() == b"runtime_native.o" { native_members += 1; }
             let data = member.data(&*bytes).map_err(|e| e.to_string())?;
             let obj = object::File::parse(data).map_err(|e| e.to_string())?;
             if obj.format() != object::BinaryFormat::Elf
@@ -114,6 +138,10 @@ impl NativeCapsule {
             }
             for symbol in obj.symbols().filter(|s| s.is_definition() && s.is_global()) {
                 let name = symbol.name().map_err(|e| e.to_string())?;
+                if Self::FLOAT_ADD_FAMILY.contains(&name) {
+                    float_family_valid &= member.name() == b"runtime_native.o" && !symbol.is_weak()
+                        && symbol.kind() == object::SymbolKind::Text && float_providers.insert(name);
+                }
                 if FAMILY.contains(&name)
                     && (member.name() != b"runtime_native.o"
                         || symbol.kind() != object::SymbolKind::Text
@@ -132,6 +160,7 @@ impl NativeCapsule {
             dir,
             manifest,
             archive_hash,
+            float_add_family: native_members == 1 && float_family_valid && float_providers.len() == Self::FLOAT_ADD_FAMILY.len(),
             archive: bytes,
         })
     }

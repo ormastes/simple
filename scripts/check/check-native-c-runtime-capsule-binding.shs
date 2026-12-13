@@ -78,6 +78,38 @@ if grep -w rt_closure_borrows_text ownership.relocs; then
     echo 'pinned cleanup consulted a public closure borrow word' >&2
     exit 1
 fi
+# The reader uses a private local Any copy. Sixty-four sums remain live and
+# the caller recovers sixty-four fresh argument boxes. The keeper retains them.
+fixture="$root/test/fixtures/native/pinned_c_closure/float_ownership.spl"
+SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o float-reader "$fixture" >float.log 2>&1 || { cat float.log >&2; exit 1; }
+./float-reader >float.out
+for result in 'direct=5.0 growth=1' 'growth=64 sum=192.0' 'growth=2 sum=3.0' 'growth=8 sum=18.0' 'kept=1.5 original=2.5 doubled=5.0'; do
+    grep -Fx "$result" float.out
+done
+float_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' float.log)
+readelf -Wr "$float_dir/main.o" >float.relocs
+for helper in rt_seed_closure_abi_v1 rt_any_add rt_float_unscoped_token rt_float_release_fresh_unless_returned; do
+    grep -w "$helper" float.relocs >/dev/null
+done
+# Source overrides keep the existing duplicate-owner diagnostic. The object
+# must not use the capsule-only cleanup even though a matching reader exists.
+cat "$fixture" >float-shadow.spl
+cat >>float-shadow.spl <<'SPL'
+
+fn rt_any_add(left: any, right: any) -> any:
+    retained = right
+    left
+SPL
+if SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o float-shadow float-shadow.spl >float-shadow.log 2>&1; then
+    echo 'conflicting arithmetic providers unexpectedly linked' >&2
+    exit 1
+fi
+grep 'rt_any_add' float-shadow.log >/dev/null
+shadow_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' float-shadow.log)
+if readelf -Wr "$shadow_dir/main.o" | grep -w rt_float_release_fresh_unless_returned; then
+    echo 'arithmetic override admitted the capsule float cleanup' >&2
+    exit 1
+fi
 # An authored extern and a generated read coexist without renaming the extern.
 fixture="$root/test/fixtures/native/pinned_c_closure/authored.spl"
 SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o authored "$fixture" >authored.log 2>&1 || { cat authored.log >&2; exit 1; }
