@@ -1,0 +1,354 @@
+#![allow(primitive_api)] # CLI migration runner exposes command exit status and boolean filter flags.
+# `simple tracking migration` subcommand (§12 candidate projection & safe backfill).
+
+use app.io.mod.{file_write}
+use std.nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow}
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, TrackingScopeSelector, TrackingClassification,
+    tracking_kind_to_text, tracking_applicability_to_text,
+    tracking_component_to_text, tracking_work_kind_to_text,
+    tracking_confidence_to_text,
+    tracking_classification_columns, tracking_scope_selector_columns,
+    tracking_effort_columns
+}
+use std.nogc_sync_mut.database.tracking_v2_tables.{
+    v2_id_col, v2_table_name,
+    selector_to_row, effort_to_row
+}
+use std.nogc_sync_mut.database.tracking_classification.{
+    classification_table_name, classification_to_row,
+    default_unknown_effort_candidate,
+    batch_write_side_tables_preserving_bytes
+}
+use app.tracking.cli_common.{
+    TrkItem, TrkLoadedTracker,
+    trk_lbrace, trk_rbrace, trk_json_str, trk_sdn_quote,
+    trk_parse_flag, trk_has_flag, trk_resolve_paths, trk_path_for_kind,
+    trk_primary_tables, trk_db_exists_for_kind, trk_load_tracker,
+    trk_parse_tracker_list, trk_canonical_lifecycle,
+    trk_normalize_priority, trk_today_or_arg
+}
+
+struct _TrkMigCandidate:
+    tracker: text
+    id: text
+    priority: text
+    status: text
+    cls: TrackingClassification
+    selectors: [TrackingScopeSelector]
+    add_cls: bool
+    add_sel: bool
+    add_eff: bool
+
+struct _TrkMigClaimSkip:
+    tracker: text
+    id: text
+    claim_state: text
+    session_id: text
+
+struct _TrkMigSummary:
+    tracker: text
+    scanned: i64
+    matched: i64
+    skipped_claimed: i64
+    add_cls: i64
+    add_sel: i64
+    add_eff: i64
+    applied: bool
+
+fn _trk_mig_priority_ok(item: TrkItem, pri_csv: text) -> bool:
+    if pri_csv == "":
+        return true
+    for part in pri_csv.split(","):
+        val tok = part.trim()
+        if tok == "":
+            continue
+        if trk_normalize_priority(tok) == item.priority or tok.lower() == item.raw_priority.trim().lower():
+            return true
+    false
+
+fn _trk_mig_has_row_for(db: SdnDatabase, tname: text, id_col: text, item_id: text) -> bool:
+    val table = match db.get_table(tname):
+        Some(t): t
+        None: return false
+    for row in table.valid_rows():
+        if (row.get(id_col) ?? "").trim() == item_id:
+            return true
+    false
+
+fn _trk_mig_add_row(mut db: SdnDatabase, tname: text, cols: [text], row: SdnRow) -> Result<bool, text>:
+    var table = match db.get_table_mut(tname):
+        Some(existing): existing
+        None: SdnTable.new(tname, cols)
+    if table.columns != cols:
+        return Err("schema mismatch for table '{tname}'")
+    table.add_row(row)
+    db.set_table(tname, table)
+    Ok(true)
+
+fn _trk_mig_render_sdn(
+    mode: text,
+    summaries: [_TrkMigSummary],
+    skips: [_TrkMigClaimSkip],
+    cands: [_TrkMigCandidate]
+) -> text:
+    var lines: [text] = [
+        "migration_summary |mode, tracker, scanned, matched, skipped_claimed, add_classification, add_selectors, add_effort, applied|"
+    ]
+    for s in summaries:
+        lines.push("    {mode}, {s.tracker}, {s.scanned}, {s.matched}, {s.skipped_claimed}, {s.add_cls}, {s.add_sel}, {s.add_eff}, {s.applied}")
+    lines.push("")
+    lines.push("skipped_active_claims |tracker, id, claim_state, session_id|")
+    for sk in skips:
+        lines.push("    {sk.tracker}, " + trk_sdn_quote(sk.id) + ", " + trk_sdn_quote(sk.claim_state) + ", " + trk_sdn_quote(sk.session_id))
+    lines.push("")
+    lines.push("candidates |tracker, id, priority, status, applicability, component, work_kind, confidence, missing_tables|")
+    for c in cands:
+        var mt: [text] = []
+        if c.add_cls: mt.push("classification")
+        if c.add_sel: mt.push("scope_selectors")
+        if c.add_eff: mt.push("effort")
+        val app = tracking_applicability_to_text(c.cls.applicability)
+        val comp = tracking_component_to_text(c.cls.component)
+        val wk = tracking_work_kind_to_text(c.cls.work_kind)
+        val conf = tracking_confidence_to_text(c.cls.confidence)
+        lines.push("    {c.tracker}, " + trk_sdn_quote(c.id) + ", {c.priority}, " + trk_sdn_quote(c.status) + ", {app}, {comp}, {wk}, {conf}, " + trk_sdn_quote(mt.join(";")))
+    lines.join("\n")
+
+fn _trk_mig_render_md(
+    mode: text,
+    summaries: [_TrkMigSummary],
+    skips: [_TrkMigClaimSkip],
+    cands: [_TrkMigCandidate]
+) -> text:
+    var lines: [text] = [
+        "# Tracking v2 Migration ({mode})",
+        "",
+        "| Tracker | Scanned | Matched | Skipped (Active Claim) | +Classification | +Selectors | +Effort | Applied |",
+        "|---------|---------|---------|------------------------|-----------------|------------|---------|---------|"
+    ]
+    for s in summaries:
+        lines.push("| {s.tracker} | {s.scanned} | {s.matched} | {s.skipped_claimed} | {s.add_cls} | {s.add_sel} | {s.add_eff} | {s.applied} |")
+    if skips.len() > 0:
+        lines.push("")
+        lines.push("## Skipped Active Claims")
+        lines.push("")
+        for sk in skips:
+            lines.push("- `{sk.tracker}` `{sk.id}` ({sk.claim_state}: {sk.session_id})")
+    lines.push("")
+    lines.push("## Candidate Rows ({cands.len()})")
+    if cands.len() > 0:
+        lines.push("")
+        lines.push("| Tracker | ID | Priority | Status | Applicability | Component | Work Kind | Confidence | Missing |")
+        lines.push("|---------|----|----------|--------|---------------|-----------|-----------|------------|---------|")
+        for c in cands:
+            var mt: [text] = []
+            if c.add_cls: mt.push("classification")
+            if c.add_sel: mt.push("scope_selectors")
+            if c.add_eff: mt.push("effort")
+            val app = tracking_applicability_to_text(c.cls.applicability)
+            val comp = tracking_component_to_text(c.cls.component)
+            val wk = tracking_work_kind_to_text(c.cls.work_kind)
+            val conf = tracking_confidence_to_text(c.cls.confidence)
+            lines.push("| {c.tracker} | {c.id} | {c.priority} | {c.status} | {app} | {comp} | {wk} | {conf} | {mt.join(\";\")} |")
+    lines.join("\n")
+
+fn _trk_mig_render_json(
+    mode: text,
+    summaries: [_TrkMigSummary],
+    skips: [_TrkMigClaimSkip],
+    cands: [_TrkMigCandidate]
+) -> text:
+    val lb = trk_lbrace()
+    val rb = trk_rbrace()
+    var sum_objs: [text] = []
+    for s in summaries:
+        val app_str = if s.applied: "true" else: "false"
+        sum_objs.push("    " + lb +
+            trk_json_str("tracker") + ":" + trk_json_str(s.tracker) + "," +
+            trk_json_str("scanned") + ":{s.scanned}," +
+            trk_json_str("matched") + ":{s.matched}," +
+            trk_json_str("skipped_claimed") + ":{s.skipped_claimed}," +
+            trk_json_str("add_classification") + ":{s.add_cls}," +
+            trk_json_str("add_selectors") + ":{s.add_sel}," +
+            trk_json_str("add_effort") + ":{s.add_eff}," +
+            trk_json_str("applied") + ":" + app_str + rb)
+    var skip_objs: [text] = []
+    for sk in skips:
+        skip_objs.push("    " + lb +
+            trk_json_str("tracker") + ":" + trk_json_str(sk.tracker) + "," +
+            trk_json_str("id") + ":" + trk_json_str(sk.id) + "," +
+            trk_json_str("claim_state") + ":" + trk_json_str(sk.claim_state) + "," +
+            trk_json_str("session_id") + ":" + trk_json_str(sk.session_id) + rb)
+    lb + "\n" +
+        "  " + trk_json_str("command") + ": " + trk_json_str("tracking migration") + ",\n" +
+        "  " + trk_json_str("mode") + ": " + trk_json_str(mode) + ",\n" +
+        "  " + trk_json_str("summaries") + ": [\n" + sum_objs.join(",\n") + "\n  ],\n" +
+        "  " + trk_json_str("skipped_active_claims") + ": [\n" + skip_objs.join(",\n") + "\n  ],\n" +
+        "  " + trk_json_str("candidate_count") + ": {cands.len()}\n" +
+        rb
+
+pub fn trk_cmd_migration(args: [text], default_json: bool) -> i64:
+    val dry_run_flag = trk_has_flag(args, "dry-run")
+    val apply_flag = trk_has_flag(args, "apply-candidates")
+    val apply = apply_flag and not dry_run_flag
+    val mode = if apply: "apply_candidates" else: "dry_run"
+
+    val tracker_arg = trk_parse_flag(args, "tracker", "all")
+    val kinds = match trk_parse_tracker_list(tracker_arg):
+        Ok(k): k
+        Err(why):
+            print "error[tracking migration]: {why}"
+            return 1
+    val pri_arg = trk_parse_flag(args, "priority", "")
+    val open_only = trk_has_flag(args, "open-only")
+    val report_out = trk_parse_flag(args, "report-out", "")
+    val date = match trk_today_or_arg(trk_parse_flag(args, "date", "")):
+        Ok(d): d
+        Err(why):
+            print "error[tracking migration]: {why}"
+            return 1
+    val fmt_fallback = if default_json: "json" else: "sdn"
+    val fmt = trk_parse_flag(args, "format", fmt_fallback).trim().lower()
+    if not ["sdn", "markdown", "json"].contains(fmt):
+        print "error[tracking migration]: invalid --format '{fmt}'"
+        return 1
+
+    val paths = trk_resolve_paths(args, tracker_arg.trim().lower())
+    val single_tracker = kinds.len() == 1
+    var loaded_any = false
+    var summaries: [_TrkMigSummary] = []
+    var skips: [_TrkMigClaimSkip] = []
+    var all_cands: [_TrkMigCandidate] = []
+
+    for kind in kinds:
+        val p = trk_path_for_kind(paths, kind)
+        if not single_tracker and not trk_db_exists_for_kind(kind, p):
+            continue
+        val loaded = match trk_load_tracker(kind, p):
+            Ok(l): l
+            Err(why):
+                print "error[tracking migration]: {why}"
+                return 1
+        loaded_any = true
+        val trk = tracking_kind_to_text(kind)
+        val id_col = v2_id_col(kind)
+        val cls_tname = classification_table_name(kind)
+        val sel_tname = v2_table_name(kind, "scope_selectors")
+        val eff_tname = v2_table_name(kind, "effort")
+
+        var scanned: i64 = 0
+        var matched: i64 = 0
+        var skipped_claimed: i64 = 0
+        var add_cls_n: i64 = 0
+        var add_sel_n: i64 = 0
+        var add_eff_n: i64 = 0
+        var kind_cands: [_TrkMigCandidate] = []
+        var matched_ids: [text] = []
+
+        for item in loaded.items:
+            scanned = scanned + 1
+            if not _trk_mig_priority_ok(item, pri_arg):
+                continue
+            if open_only and trk_canonical_lifecycle(item.status) == "closed":
+                continue
+            if item.has_active_claim:
+                skipped_claimed = skipped_claimed + 1
+                skips.push(_TrkMigClaimSkip(
+                    tracker: trk, id: item.id,
+                    claim_state: item.claim_state, session_id: item.claim_session
+                ))
+                continue
+
+            val need_cls = not _trk_mig_has_row_for(loaded.sdn_db, cls_tname, id_col, item.id)
+            val need_sel = item.selectors.len() > 0 and not _trk_mig_has_row_for(loaded.sdn_db, sel_tname, id_col, item.id)
+            val need_eff = not _trk_mig_has_row_for(loaded.sdn_db, eff_tname, id_col, item.id)
+            if not need_cls and not need_sel and not need_eff:
+                continue
+
+            matched = matched + 1
+            matched_ids.push(item.id)
+            if need_cls: add_cls_n = add_cls_n + 1
+            if need_sel: add_sel_n = add_sel_n + item.selectors.len()
+            if need_eff: add_eff_n = add_eff_n + 1
+
+            val cand = _TrkMigCandidate(
+                tracker: trk, id: item.id, priority: item.priority, status: item.status,
+                cls: item.classification, selectors: item.selectors,
+                add_cls: need_cls, add_sel: need_sel, add_eff: need_eff
+            )
+            kind_cands.push(cand)
+            all_cands.push(cand)
+
+        var applied = false
+        if apply and kind_cands.len() > 0:
+            match kind:
+                TrackingKind.Bug:
+                    var bugdb = loaded.bug_db.unwrap()
+                    var sdn = bugdb.db
+                    for c in kind_cands:
+                        if c.add_cls:
+                            if val Err(why) = _trk_mig_add_row(sdn, cls_tname, tracking_classification_columns(id_col), classification_to_row(id_col, c.cls)):
+                                print "error[tracking migration]: {why}"
+                                return 1
+                        if c.add_sel:
+                            for s in c.selectors:
+                                if val Err(why) = _trk_mig_add_row(sdn, sel_tname, tracking_scope_selector_columns(id_col), selector_to_row(id_col, s)):
+                                    print "error[tracking migration]: {why}"
+                                    return 1
+                        if c.add_eff:
+                            val eff = default_unknown_effort_candidate(c.id, date)
+                            if val Err(why) = _trk_mig_add_row(sdn, eff_tname, tracking_effort_columns(id_col), effort_to_row(id_col, eff)):
+                                print "error[tracking migration]: {why}"
+                                return 1
+                    bugdb.db = sdn
+                    if not bugdb.save():
+                        print "error[tracking migration]: failed to save bug shards"
+                        return 1
+                    applied = true
+                _:
+                    var cls_t = SdnTable.new(cls_tname, tracking_classification_columns(id_col))
+                    var sel_t = SdnTable.new(sel_tname, tracking_scope_selector_columns(id_col))
+                    var eff_t = SdnTable.new(eff_tname, tracking_effort_columns(id_col))
+                    for c in kind_cands:
+                        if c.add_cls:
+                            cls_t.add_row(classification_to_row(id_col, c.cls))
+                        if c.add_sel:
+                            for s in c.selectors:
+                                sel_t.add_row(selector_to_row(id_col, s))
+                        if c.add_eff:
+                            eff_t.add_row(effort_to_row(id_col, default_unknown_effort_candidate(c.id, date)))
+                    var tables: [SdnTable] = []
+                    if cls_t.rows.len() > 0: tables.push(cls_t)
+                    if sel_t.rows.len() > 0: tables.push(sel_t)
+                    if eff_t.rows.len() > 0: tables.push(eff_t)
+                    if tables.len() > 0:
+                        match batch_write_side_tables_preserving_bytes(p, trk_primary_tables(kind), tables, matched_ids, true):
+                            Ok(_): applied = true
+                            Err(why):
+                                print "error[tracking migration]: {why}"
+                                return 1
+
+        summaries.push(_TrkMigSummary(
+            tracker: trk, scanned: scanned, matched: matched,
+            skipped_claimed: skipped_claimed, add_cls: add_cls_n,
+            add_sel: add_sel_n, add_eff: add_eff_n, applied: applied
+        ))
+
+    if not loaded_any:
+        print "error[tracking migration]: no tracking databases found"
+        return 1
+
+    val rendered = if fmt == "json":
+        _trk_mig_render_json(mode, summaries, skips, all_cands)
+    elif fmt == "markdown":
+        _trk_mig_render_md(mode, summaries, skips, all_cands)
+    else:
+        _trk_mig_render_sdn(mode, summaries, skips, all_cands)
+
+    if report_out != "":
+        if not file_write(report_out, rendered + "\n"):
+            print "error[tracking migration]: failed to write report to {report_out}"
+            return 1
+    print rendered
+    0

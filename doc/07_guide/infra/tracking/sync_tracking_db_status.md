@@ -33,7 +33,12 @@ Missing documents, deleted source paths, changed TODO wording, or source fixes
 do not establish implementation completion. Preserve lifecycle values while
 repairing registration. Do not run the status mutation command below as part
 of a registration-only audit. Closure requires the owning record's acceptance
-evidence and an explicit lifecycle decision.
+evidence and an explicit lifecycle decision under
+[tracking_acceptance_policy.md](tracking_acceptance_policy.md) (and v2 side-table
+records in [tracking_db_v2.md](../../../05_design/infra/tracking/tracking_db_v2.md)):
+an `unknown` or unreviewed item cannot close as `fixed`/`completed`/`verified`,
+and closing via `simple tracking close` preserves frozen primary table widths
+and `.csm` seals atomically.
 
 `scripts/check/sync-tracking-db-status.shs` — `sh scripts/check/sync-tracking-db-status.shs [--root DIR] [--dry-run] [--selftest]`
 

@@ -1,0 +1,87 @@
+# @tag:unix
+# @req REQ-TRK2-009
+# @req REQ-TRK2-010
+# @req REQ-TRK2-013
+# Integration test verifying that running src/app/todo_scan/main.spl against an
+# existing sealed todo_db.sdn preserves numeric IDs, claims, all v2 side tables
+# (todo_work_claims, todo_classification, todo_effort, todo_acceptance,
+# todo_disposition), and refreshes a valid .csm seal.
+
+use std.spec.*
+use std.env.{env_get}
+use std.io.file_ops.{secure_temp_dir}
+use std.io.dir_ops.{dir_remove_all}
+use std.io_runtime.{file_exists, file_write, read_file_text_result, dir_create_all}
+use std.nogc_sync_mut.database.core.{SdnDatabase}
+use std.nogc_sync_mut.database.todo.{TodoDatabase}
+use std.nogc_sync_mut.database.csm_seal.{csm_verify, csm_write_sealed, CSM_OK}
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, tracking_applicability_to_text, tracking_component_to_text
+}
+use std.nogc_sync_mut.database.tracking_v2_tables.{
+    read_acceptance_in_db, read_latest_estimates_in_db, read_disposition_in_db
+}
+use std.nogc_sync_mut.database.tracking_classification.{
+    TODO_CLASSIFICATION_TABLE, effective_classification_in_db
+}
+
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+
+fn ts_workspace() -> text:
+    var parent = env_get("TMPDIR")
+    if parent == "": parent = env_get("TEMP")
+    if parent == "": parent = env_get("TMP")
+    if parent == "": parent = "/tmp"
+    secure_temp_dir(parent, "todo-scan-v2-preserve").unwrap()
+
+fn read_text(path: text) -> text:
+    match read_file_text_result(path):
+        case Ok(c): c
+        case Err(_): ""
+
+describe "todo-scan v2 side-table and seal preservation":
+    it "preserves todo_work_claims, todo_classification, todo_effort, todo_acceptance, todo_disposition, numeric IDs, and .csm seal":
+        val root = ts_workspace()
+        expect(dir_create_all(root + "/src")).to_equal(true)
+        expect(dir_create_all(root + "/doc/08_tracking/todo")).to_equal(true)
+
+        val src_file = root + "/src/sample.spl"
+        expect(file_write(src_file, "# TODO: [compiler][P1] existing tracked todo\n# TODO: [runtime][P2] newly discovered todo\nfn ok() -> i64:\n    0\n")).to_equal(true)
+
+        val db_path = root + "/doc/08_tracking/todo/todo_db.sdn"
+        val seeded = "todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|\n    7, TODO, compiler, P1, \"existing tracked todo\", src/sample.spl, 1, , \"\", open, true\n\ntodo_work_claims |todo_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|\n    7, working, sess_alpha, 2026-12-13, 2026-12-13, open, active_lane\n\ntodo_classification |todo_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|\n    7, common, compiler.mir, implementation, reviewed, src/sample.spl, rev-7, 2026-12-13, reviewer\n\ntodo_effort |todo_id, estimate_id, phase, metric, state, low_min, likely_min, high_min, confidence, unknown_reason, basis_ref, assessed_at, assessed_by|\n    7, est_7, fix, active, estimated, 20, 40, 80, high, , , 2026-12-13, reviewer\n\ntodo_acceptance |todo_id, criterion_id, test_ref, route_ref, policy, requirement_ref|\n    7, c_7, test/01_unit/sample_spec.spl, , one_eligible, REQ-7\n\ntodo_disposition |todo_id, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|\n    7, fixed, rec_7, pr-7, 2026-12-13, reviewer\n"
+        expect(csm_write_sealed(db_path, seeded)).to_equal(true)
+
+        val repo = rt_process_run("/bin/pwd", []).0.trim()
+        val run_res = rt_process_run("/bin/sh", [
+            "-c",
+            "cd \"" + root + "\" && SIMPLE_LIB=\"" + repo + "/src\" \"" + repo + "/bin/simple\" run \"" + repo + "/src/app/todo_scan/main.spl\" --no-progress"
+        ])
+        expect(run_res.2).to_equal(0)
+
+        val after = read_text(db_path)
+        expect(csm_verify(db_path, after).state).to_equal(CSM_OK)
+        expect(after).to_contain("    7, TODO, compiler, P1, \"existing tracked todo\", src/sample.spl, 1, , \"\", open, true")
+        expect(after).to_contain("    8, TODO, runtime, P2, \"newly discovered todo\", src/sample.spl, 2, , \"\", open, true")
+
+        val loaded = SdnDatabase.load(db_path).unwrap()
+        val todo_db = TodoDatabase(db: loaded)
+        expect(todo_db.working_by("7")).to_equal("sess_alpha")
+
+        val cls = effective_classification_in_db(loaded, TODO_CLASSIFICATION_TABLE, "todo_id", "7").unwrap()
+        expect(tracking_applicability_to_text(cls.applicability)).to_equal("common")
+        expect(tracking_component_to_text(cls.component)).to_equal("compiler.mir")
+        expect(cls.review_ref).to_equal("rev-7")
+
+        val ests = read_latest_estimates_in_db(loaded, TrackingKind.Todo, "7")
+        expect(ests.len()).to_equal(1)
+        expect(ests[0].likely_min).to_equal(Some(40))
+
+        val acc = read_acceptance_in_db(loaded, TrackingKind.Todo, "7")
+        expect(acc.len()).to_equal(1)
+        expect(acc[0].criterion_id).to_equal("c_7")
+
+        val disp = read_disposition_in_db(loaded, TrackingKind.Todo, "7").unwrap()
+        expect(disp.decision_ref).to_equal("pr-7")
+
+        expect(dir_remove_all(root)).to_equal(true)

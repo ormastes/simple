@@ -1,0 +1,402 @@
+#![allow(primitive_api)] # CLI query handlers expose process exit codes and boolean formatting flags.
+# `simple tracking list` and `simple tracking show` subcommands.
+
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, TrackingEstimateMetric, TrackingEstimateState,
+    tracking_kind_to_text, tracking_kind_parse,
+    tracking_applicability_to_text, tracking_applicability_parse,
+    tracking_component_to_text, tracking_component_family_to_text,
+    tracking_work_kind_to_text, tracking_work_kind_parse,
+    tracking_confidence_to_text, tracking_selector_dim_to_text,
+    tracking_estimate_metric_to_text, tracking_estimate_state_to_text,
+    tracking_estimate_confidence_to_text, tracking_unknown_reason_to_text
+}
+use std.common.database.tracking_policy_v2.{
+    TrackingDispositionKind,
+    tracking_acceptance_policy_to_text, tracking_receipt_outcome_to_text,
+    tracking_disposition_to_text, tracking_policy_evaluate_acceptance,
+    tracking_policy_explain_decision, tracking_verdict_to_text
+}
+use app.tracking.cli_common.{
+    TrkItem, TrkPaths,
+    trk_lbrace, trk_rbrace, trk_json_str, trk_sdn_quote,
+    trk_parse_flag, trk_has_flag, trk_positional_args,
+    trk_resolve_paths, trk_path_for_kind, trk_db_exists_for_kind,
+    trk_load_tracker, trk_parse_tracker_list, trk_canonical_lifecycle,
+    trk_normalize_priority, trk_estimate_bucket
+}
+
+fn _trk_q_matches_component(item: TrkItem, filter_comp: text, include_affected: bool) -> bool:
+    val want = filter_comp.trim().lower().replace("/", ".")
+    val prim = tracking_component_to_text(item.classification.component)
+    if prim == want or (not want.contains(".") and prim.starts_with(want + ".")):
+        return true
+    if include_affected:
+        for aff in item.affected:
+            val atext = tracking_component_to_text(aff)
+            if atext == want or (not want.contains(".") and atext.starts_with(want + ".")):
+                return true
+    false
+
+fn _trk_q_matches_priority(item: TrkItem, priority_csv: text) -> bool:
+    if priority_csv == "":
+        return true
+    for part in priority_csv.split(","):
+        val token = part.trim()
+        if token == "":
+            continue
+        if trk_normalize_priority(token) == item.priority or token.lower() == item.raw_priority.trim().lower():
+            return true
+    false
+
+fn _trk_q_matches_status(item: TrkItem, status_csv: text) -> bool:
+    if status_csv == "":
+        return true
+    val raw_low = item.status.trim().lower()
+    val canon = trk_canonical_lifecycle(item.status)
+    for part in status_csv.split(","):
+        val token = part.trim().lower()
+        if token == "":
+            continue
+        if token == raw_low or token == canon:
+            return true
+    false
+
+fn _trk_q_matches_estimate(item: TrkItem, est_filter: text) -> bool:
+    val f = est_filter.trim().lower()
+    if f == "" or f == "all":
+        return true
+    val bucket = trk_estimate_bucket(item.estimates)
+    if f == "known":
+        return bucket == "estimated" or bucket == "measured"
+    if f == "unknown":
+        return bucket == "unknown"
+    if f == "not_applicable":
+        return bucket == "not_applicable"
+    false
+
+fn _trk_q_render_list_sdn(items: [TrkItem]) -> text:
+    var lines: [text] = [
+        "items |tracker, id, priority, status, applicability, component, work_kind, confidence, estimate_state, title|"
+    ]
+    for item in items:
+        val trk = tracking_kind_to_text(item.kind)
+        val app = tracking_applicability_to_text(item.classification.applicability)
+        val comp = tracking_component_to_text(item.classification.component)
+        val wk = tracking_work_kind_to_text(item.classification.work_kind)
+        val conf = tracking_confidence_to_text(item.classification.confidence)
+        val est = trk_estimate_bucket(item.estimates)
+        lines.push("    " + trk + ", " + trk_sdn_quote(item.id) + ", " + item.priority + ", " + trk_sdn_quote(item.status) + ", " + app + ", " + comp + ", " + wk + ", " + conf + ", " + est + ", " + trk_sdn_quote(item.title))
+    lines.join("\n")
+
+fn _trk_q_render_list_md(items: [TrkItem]) -> text:
+    var lines: [text] = [
+        "# Tracking Items ({items.len()})",
+        "",
+        "| Tracker | ID | Priority | Status | Applicability | Component | Work Kind | Confidence | Estimate | Title |",
+        "|---------|----|----------|--------|---------------|-----------|-----------|------------|----------|-------|"
+    ]
+    for item in items:
+        val trk = tracking_kind_to_text(item.kind)
+        val app = tracking_applicability_to_text(item.classification.applicability)
+        val comp = tracking_component_to_text(item.classification.component)
+        val wk = tracking_work_kind_to_text(item.classification.work_kind)
+        val conf = tracking_confidence_to_text(item.classification.confidence)
+        val est = trk_estimate_bucket(item.estimates)
+        lines.push("| {trk} | {item.id} | {item.priority} | {item.status} | {app} | {comp} | {wk} | {conf} | {est} | {item.title} |")
+    lines.join("\n")
+
+fn _trk_q_render_list_json(items: [TrkItem]) -> text:
+    val lb = trk_lbrace()
+    val rb = trk_rbrace()
+    var rows: [text] = []
+    for item in items:
+        val trk = tracking_kind_to_text(item.kind)
+        val app = tracking_applicability_to_text(item.classification.applicability)
+        val comp = tracking_component_to_text(item.classification.component)
+        val wk = tracking_work_kind_to_text(item.classification.work_kind)
+        val conf = tracking_confidence_to_text(item.classification.confidence)
+        val est = trk_estimate_bucket(item.estimates)
+        val obj = "    " + lb +
+            trk_json_str("tracker") + ":" + trk_json_str(trk) + "," +
+            trk_json_str("id") + ":" + trk_json_str(item.id) + "," +
+            trk_json_str("priority") + ":" + trk_json_str(item.priority) + "," +
+            trk_json_str("status") + ":" + trk_json_str(item.status) + "," +
+            trk_json_str("applicability") + ":" + trk_json_str(app) + "," +
+            trk_json_str("component") + ":" + trk_json_str(comp) + "," +
+            trk_json_str("work_kind") + ":" + trk_json_str(wk) + "," +
+            trk_json_str("confidence") + ":" + trk_json_str(conf) + "," +
+            trk_json_str("estimate_state") + ":" + trk_json_str(est) + "," +
+            trk_json_str("title") + ":" + trk_json_str(item.title) +
+            rb
+        rows.push(obj)
+    var lines: [text] = [
+        lb,
+        "  " + trk_json_str("command") + ": " + trk_json_str("tracking list") + ",",
+        "  " + trk_json_str("count") + ": {items.len()},",
+        "  " + trk_json_str("items") + ": ["
+    ]
+    if rows.len() > 0:
+        lines.push(rows.join(",\n"))
+    lines.push("  ]")
+    lines.push(rb)
+    lines.join("\n")
+
+pub fn trk_cmd_list(args: [text], default_json: bool) -> i64:
+    val tracker_arg = trk_parse_flag(args, "tracker", "all")
+    val kinds = match trk_parse_tracker_list(tracker_arg):
+        Ok(k): k
+        Err(why):
+            print "error[tracking list]: {why}"
+            return 1
+    val scope_arg = trk_parse_flag(args, "scope", "")
+    if scope_arg != "" and not tracking_applicability_parse(scope_arg).?:
+        print "error[tracking list]: invalid --scope '{scope_arg}'"
+        return 1
+    val comp_arg = trk_parse_flag(args, "component", "")
+    val include_affected = trk_has_flag(args, "include-affected")
+    val kind_arg = trk_parse_flag(args, "kind", "")
+    if kind_arg != "" and not tracking_work_kind_parse(kind_arg).?:
+        print "error[tracking list]: invalid --kind '{kind_arg}'"
+        return 1
+    val est_arg = trk_parse_flag(args, "estimate", "all")
+    if not ["all", "known", "unknown", "not_applicable"].contains(est_arg.trim().lower()):
+        print "error[tracking list]: invalid --estimate '{est_arg}'; expected known|unknown|all|not_applicable"
+        return 1
+    val pri_arg = trk_parse_flag(args, "priority", "")
+    val st_arg = trk_parse_flag(args, "status", "")
+    val fmt_fallback = if default_json: "json" else: "sdn"
+    val fmt = trk_parse_flag(args, "format", fmt_fallback).trim().lower()
+    if not ["sdn", "markdown", "json"].contains(fmt):
+        print "error[tracking list]: invalid --format '{fmt}'; expected sdn|markdown|json"
+        return 1
+
+    val paths = trk_resolve_paths(args, tracker_arg.trim().lower())
+    val single_tracker = kinds.len() == 1
+    var loaded_any = false
+    var matched: [TrkItem] = []
+
+    for k in kinds:
+        val p = trk_path_for_kind(paths, k)
+        if not single_tracker and not trk_db_exists_for_kind(k, p):
+            continue
+        val loaded = match trk_load_tracker(k, p):
+            Ok(l): l
+            Err(why):
+                print "error[tracking list]: {why}"
+                return 1
+        loaded_any = true
+        for item in loaded.items:
+            if scope_arg != "" and tracking_applicability_to_text(item.classification.applicability) != scope_arg.trim().lower():
+                continue
+            if comp_arg != "" and not _trk_q_matches_component(item, comp_arg, include_affected):
+                continue
+            if kind_arg != "" and tracking_work_kind_to_text(item.classification.work_kind) != kind_arg.trim().lower():
+                continue
+            if not _trk_q_matches_estimate(item, est_arg):
+                continue
+            if not _trk_q_matches_priority(item, pri_arg):
+                continue
+            if not _trk_q_matches_status(item, st_arg):
+                continue
+            matched.push(item)
+
+    if not loaded_any:
+        print "error[tracking list]: no tracking databases found"
+        return 1
+
+    if fmt == "json":
+        print _trk_q_render_list_json(matched)
+    elif fmt == "markdown":
+        print _trk_q_render_list_md(matched)
+    else:
+        print _trk_q_render_list_sdn(matched)
+    0
+
+fn _trk_q_latest_metric(item: TrkItem, target: TrackingEstimateMetric) -> text:
+    var found = ""
+    for est in item.estimates:
+        if est.metric == target:
+            val st = tracking_estimate_state_to_text(est.state)
+            if est.state == TrackingEstimateState.Estimated or est.state == TrackingEstimateState.Measured:
+                val lo = est.low_min ?? 0
+                val lk = est.likely_min ?? 0
+                val hi = est.high_min ?? 0
+                found = "{st} {lo}:{lk}:{hi} ({tracking_estimate_confidence_to_text(est.confidence)})"
+            else:
+                val ur = tracking_unknown_reason_to_text(est.unknown_reason)
+                found = if ur != "": "{st} ({ur})" else: st
+    if found == "":
+        return "unknown (untriaged)"
+    found
+
+fn _trk_q_render_show_sdn(item: TrkItem, explain: bool) -> text:
+    val trk = tracking_kind_to_text(item.kind)
+    val cls = item.classification
+    val app = tracking_applicability_to_text(cls.applicability)
+    val comp = tracking_component_to_text(cls.component)
+    val wk = tracking_work_kind_to_text(cls.work_kind)
+    val conf = tracking_confidence_to_text(cls.confidence)
+    var lines: [text] = [
+        "item |tracker, id, priority, status, file, line, title, extra, active_claim|",
+        "    " + trk + ", " + trk_sdn_quote(item.id) + ", " + item.priority + ", " + trk_sdn_quote(item.status) + ", " + trk_sdn_quote(item.file) + ", " + item.line + ", " + trk_sdn_quote(item.title) + ", " + trk_sdn_quote(item.extra) + ", " + trk_sdn_quote(if item.has_active_claim: item.claim_state + ":" + item.claim_session else: "none"),
+        "",
+        "classification |item_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|",
+        "    " + trk_sdn_quote(cls.item_id) + ", " + app + ", " + comp + ", " + wk + ", " + conf + ", " + trk_sdn_quote(cls.root_owner_ref) + ", " + trk_sdn_quote(cls.review_ref) + ", " + trk_sdn_quote(cls.assessed_at) + ", " + trk_sdn_quote(cls.assessed_by)
+    ]
+    lines.push("")
+    lines.push("selectors |item_id, group_id, dimension, value|")
+    for s in item.selectors:
+        lines.push("    " + trk_sdn_quote(s.item_id) + ", " + trk_sdn_quote(s.group_id) + ", " + tracking_selector_dim_to_text(s.dimension) + ", " + trk_sdn_quote(s.value))
+    lines.push("")
+    lines.push("affected_components |item_id, component_id|")
+    for a in item.affected:
+        lines.push("    " + trk_sdn_quote(item.id) + ", " + tracking_component_to_text(a))
+    lines.push("")
+    lines.push("acceptance |item_id, criterion_id, test_ref, route_ref, policy, requirement_ref|")
+    for c in item.acceptance:
+        lines.push("    " + trk_sdn_quote(c.item_id) + ", " + trk_sdn_quote(c.criterion_id) + ", " + trk_sdn_quote(c.test_ref) + ", " + trk_sdn_quote(c.route_ref) + ", " + tracking_acceptance_policy_to_text(c.policy) + ", " + trk_sdn_quote(c.requirement_ref))
+    lines.push("")
+    lines.push("receipts |item_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|")
+    for r in item.receipts:
+        lines.push("    " + trk_sdn_quote(r.item_id) + ", " + trk_sdn_quote(r.criterion_id) + ", " + trk_sdn_quote(r.receipt_id) + ", " + tracking_receipt_outcome_to_text(r.result) + ", {r.executed_count}, " + trk_sdn_quote(r.environment_id) + ", " + trk_sdn_quote(r.execution_mode) + ", " + trk_sdn_quote(r.backend) + ", " + trk_sdn_quote(r.stage) + ", " + trk_sdn_quote(r.source_sha) + ", " + trk_sdn_quote(r.artifact_digest) + ", " + trk_sdn_quote(r.evidence_ref) + ", " + trk_sdn_quote(r.recorded_at))
+    lines.push("")
+    lines.push("latest_estimates |metric, summary|")
+    lines.push("    active, " + trk_sdn_quote(_trk_q_latest_metric(item, TrackingEstimateMetric.Active)))
+    lines.push("    machine, " + trk_sdn_quote(_trk_q_latest_metric(item, TrackingEstimateMetric.Machine)))
+    lines.push("    lead, " + trk_sdn_quote(_trk_q_latest_metric(item, TrackingEstimateMetric.Lead)))
+    lines.push("")
+    lines.push("blockers |item_id, blocker_id, kind, target_ref, resume_condition, recorded_at|")
+    for b in item.blockers:
+        lines.push("    " + trk_sdn_quote(b.item_id) + ", " + trk_sdn_quote(b.blocker_id) + ", " + trk_sdn_quote(b.kind) + ", " + trk_sdn_quote(b.target_ref) + ", " + trk_sdn_quote(b.resume_condition) + ", " + trk_sdn_quote(b.recorded_at))
+    lines.push("")
+    lines.push("disposition |item_id, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|")
+    if val Some(d) = item.disposition:
+        lines.push("    " + trk_sdn_quote(d.item_id) + ", " + tracking_disposition_to_text(d.disposition) + ", " + trk_sdn_quote(d.accepted_receipt_set) + ", " + trk_sdn_quote(d.decision_ref) + ", " + trk_sdn_quote(d.decided_at) + ", " + trk_sdn_quote(d.decided_by))
+    if explain:
+        val disp_kind = match item.disposition:
+            Some(d): d.disposition
+            None:
+                match item.kind:
+                    TrackingKind.Bug: TrackingDispositionKind.Fixed
+                    _: TrackingDispositionKind.Completed
+        val ev = tracking_policy_evaluate_acceptance(cls, item.selectors, item.acceptance, item.receipts, disp_kind)
+        lines.push("")
+        lines.push("closure_explanation |field, value|")
+        for eline in tracking_policy_explain_decision(cls, ev).split("\n"):
+            val colon = eline.index_of(": ")
+            if colon > 0:
+                lines.push("    " + trk_sdn_quote(eline[0:colon]) + ", " + trk_sdn_quote(eline[colon + 2:]))
+    lines.join("\n")
+
+fn _trk_q_render_show_md(item: TrkItem, explain: bool) -> text:
+    val trk = tracking_kind_to_text(item.kind)
+    val cls = item.classification
+    var lines: [text] = [
+        "# {trk}: {item.id}",
+        "",
+        "- **Priority:** {item.priority} ({item.raw_priority})",
+        "- **Status:** {item.status}",
+        "- **Title:** {item.title}",
+        "- **Location:** `{item.file}:{item.line}`",
+        "- **Applicability:** {tracking_applicability_to_text(cls.applicability)} (`{tracking_confidence_to_text(cls.confidence)}`)",
+        "- **Component:** {tracking_component_to_text(cls.component)}",
+        "- **Work Kind:** {tracking_work_kind_to_text(cls.work_kind)}",
+        "- **Active Estimate:** {_trk_q_latest_metric(item, TrackingEstimateMetric.Active)}",
+        "- **Machine Estimate:** {_trk_q_latest_metric(item, TrackingEstimateMetric.Machine)}",
+        "- **Lead Estimate:** {_trk_q_latest_metric(item, TrackingEstimateMetric.Lead)}",
+        "- **Selectors:** {item.selectors.len()} | **Affected:** {item.affected.len()} | **Criteria:** {item.acceptance.len()} | **Receipts:** {item.receipts.len()} | **Blockers:** {item.blockers.len()}"
+    ]
+    if val Some(d) = item.disposition:
+        lines.push("- **Disposition:** {tracking_disposition_to_text(d.disposition)} ({d.decided_at} by {d.decided_by})")
+    if explain:
+        val disp_kind = match item.disposition:
+            Some(d): d.disposition
+            None:
+                match item.kind:
+                    TrackingKind.Bug: TrackingDispositionKind.Fixed
+                    _: TrackingDispositionKind.Completed
+        val ev = tracking_policy_evaluate_acceptance(cls, item.selectors, item.acceptance, item.receipts, disp_kind)
+        lines.push("")
+        lines.push("## Closure Explanation")
+        lines.push("")
+        lines.push(tracking_policy_explain_decision(cls, ev))
+    lines.join("\n")
+
+fn _trk_q_render_show_json(item: TrkItem, explain: bool) -> text:
+    val lb = trk_lbrace()
+    val rb = trk_rbrace()
+    val trk = tracking_kind_to_text(item.kind)
+    val cls = item.classification
+    val disp_text = if val Some(d) = item.disposition: tracking_disposition_to_text(d.disposition) else: ""
+    var explain_kv = ""
+    if explain:
+        val disp_kind = match item.disposition:
+            Some(d): d.disposition
+            None:
+                match item.kind:
+                    TrackingKind.Bug: TrackingDispositionKind.Fixed
+                    _: TrackingDispositionKind.Completed
+        val ev = tracking_policy_evaluate_acceptance(cls, item.selectors, item.acceptance, item.receipts, disp_kind)
+        explain_kv = ",\n  " + trk_json_str("closure_verdict") + ": " + trk_json_str(tracking_verdict_to_text(ev.verdict)) +
+            ",\n  " + trk_json_str("closure_summary") + ": " + trk_json_str(ev.summary)
+    lb + "\n" +
+        "  " + trk_json_str("command") + ": " + trk_json_str("tracking show") + ",\n" +
+        "  " + trk_json_str("tracker") + ": " + trk_json_str(trk) + ",\n" +
+        "  " + trk_json_str("id") + ": " + trk_json_str(item.id) + ",\n" +
+        "  " + trk_json_str("priority") + ": " + trk_json_str(item.priority) + ",\n" +
+        "  " + trk_json_str("status") + ": " + trk_json_str(item.status) + ",\n" +
+        "  " + trk_json_str("title") + ": " + trk_json_str(item.title) + ",\n" +
+        "  " + trk_json_str("applicability") + ": " + trk_json_str(tracking_applicability_to_text(cls.applicability)) + ",\n" +
+        "  " + trk_json_str("component") + ": " + trk_json_str(tracking_component_to_text(cls.component)) + ",\n" +
+        "  " + trk_json_str("work_kind") + ": " + trk_json_str(tracking_work_kind_to_text(cls.work_kind)) + ",\n" +
+        "  " + trk_json_str("confidence") + ": " + trk_json_str(tracking_confidence_to_text(cls.confidence)) + ",\n" +
+        "  " + trk_json_str("active_estimate") + ": " + trk_json_str(_trk_q_latest_metric(item, TrackingEstimateMetric.Active)) + ",\n" +
+        "  " + trk_json_str("machine_estimate") + ": " + trk_json_str(_trk_q_latest_metric(item, TrackingEstimateMetric.Machine)) + ",\n" +
+        "  " + trk_json_str("lead_estimate") + ": " + trk_json_str(_trk_q_latest_metric(item, TrackingEstimateMetric.Lead)) + ",\n" +
+        "  " + trk_json_str("selectors_count") + ": {item.selectors.len()},\n" +
+        "  " + trk_json_str("affected_count") + ": {item.affected.len()},\n" +
+        "  " + trk_json_str("acceptance_count") + ": {item.acceptance.len()},\n" +
+        "  " + trk_json_str("receipts_count") + ": {item.receipts.len()},\n" +
+        "  " + trk_json_str("blockers_count") + ": {item.blockers.len()},\n" +
+        "  " + trk_json_str("disposition") + ": " + trk_json_str(disp_text) +
+        explain_kv + "\n" + rb
+
+pub fn trk_cmd_show(args: [text], default_json: bool) -> i64:
+    val pos = trk_positional_args(args)
+    val t_flag = trk_parse_flag(args, "tracker", "")
+    val id_flag = trk_parse_flag(args, "id", "")
+    val tracker_str = if t_flag != "": t_flag elif pos.len() >= 2: pos[1] else: ""
+    val item_id = if id_flag != "": id_flag elif t_flag != "" and pos.len() >= 2: pos[1] elif pos.len() >= 3: pos[2] else: ""
+    if tracker_str == "" or item_id == "":
+        print "error[tracking show]: usage: simple tracking show <tracker> <id> [--explain-closure] [--format sdn|markdown|json]"
+        return 1
+    val kind = match tracking_kind_parse(tracker_str):
+        Some(k): k
+        None:
+            print "error[tracking show]: invalid tracker '{tracker_str}'"
+            return 1
+    val explain = trk_has_flag(args, "explain-closure")
+    val fmt_fallback = if default_json: "json" else: "sdn"
+    val fmt = trk_parse_flag(args, "format", fmt_fallback).trim().lower()
+    if not ["sdn", "markdown", "json"].contains(fmt):
+        print "error[tracking show]: invalid --format '{fmt}'"
+        return 1
+    val paths = trk_resolve_paths(args, tracking_kind_to_text(kind))
+    val db_path = trk_path_for_kind(paths, kind)
+    val loaded = match trk_load_tracker(kind, db_path):
+        Ok(l): l
+        Err(why):
+            print "error[tracking show]: {why}"
+            return 1
+    for item in loaded.items:
+        if item.id == item_id:
+            if fmt == "json":
+                print _trk_q_render_show_json(item, explain)
+            elif fmt == "markdown":
+                print _trk_q_render_show_md(item, explain)
+            else:
+                print _trk_q_render_show_sdn(item, explain)
+            return 0
+    print "error[tracking show]: {tracker_str} item '{item_id}' not found in {db_path}"
+    1

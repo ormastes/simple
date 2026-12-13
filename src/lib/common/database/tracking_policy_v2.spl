@@ -1,0 +1,599 @@
+#![allow(primitive_api)] # Pure policy records carry canonical SDN integer counts (minute bounds, executed_count) and closure/independence booleans.
+"""Pure canonical tracking v2 closure policy, scope validation, and estimate rollups (§8.1, §9)."""
+
+use std.common.database.tracking_taxonomy.{
+    TrackingApplicability, TrackingScopeConfidence, TrackingSelectorDim,
+    TrackingScopeSelector, TrackingComponent, TrackingWorkKind,
+    TrackingEstimateMetric, TrackingEstimateState, TrackingEffortEstimate,
+    TrackingClassification,
+    tracking_applicability_to_text, tracking_confidence_to_text,
+    tracking_component_to_text, tracking_work_kind_to_text,
+    tracking_selector_dim_to_text, tracking_validate_estimate
+}
+
+pub enum TrackingAcceptancePolicy:
+    OneEligible
+    AllRequiredRoutes
+    SpecificEnv
+    ArtifactReview
+
+pub enum TrackingReceiptOutcome:
+    Pass
+    Fail
+    Skip
+    Timeout
+    NotRun
+    Stale
+    Invalid
+
+pub enum TrackingDispositionKind:
+    Fixed
+    Completed
+    Verified
+    Duplicate
+    Obsolete
+    Invalid
+    Wontfix
+    Superseded
+
+pub enum TrackingClosureVerdictV2:
+    AllowedCommonGlobal
+    AllowedRouteComplete
+    AllowedNonFixTerminal
+    NeedsTriage
+    RefusedUnreviewedScope
+    RefusedWrongRoute
+    RefusedWrongPlatform
+    RefusedMissingEvidence
+    RefusedContradictoryFailure
+    RefusedInvalidReceipt
+    VerificationPending
+
+pub struct TrackingAcceptanceCriterion:
+    item_id: text
+    criterion_id: text
+    test_ref: text
+    route_ref: text
+    policy: TrackingAcceptancePolicy
+    requirement_ref: text
+
+pub struct TrackingAcceptanceReceipt:
+    item_id: text
+    criterion_id: text
+    receipt_id: text
+    result: TrackingReceiptOutcome
+    executed_count: i64
+    environment_id: text
+    execution_mode: text
+    backend: text
+    stage: text
+    source_sha: text
+    artifact_digest: text
+    evidence_ref: text
+    recorded_at: text
+
+pub struct TrackingDispositionRecord:
+    item_id: text
+    disposition: TrackingDispositionKind
+    accepted_receipt_set: text
+    decision_ref: text
+    decided_at: text
+    decided_by: text
+
+pub struct TrackingBlockerRecord:
+    item_id: text
+    blocker_id: text
+    kind: text
+    target_ref: text
+    resume_condition: text
+    recorded_at: text
+
+pub struct TrackingClosureEvaluationV2:
+    verdict: TrackingClosureVerdictV2
+    summary: text
+    missing_criteria: [text]
+    covered_by_common: [text]
+    release_qualification_independent: bool
+
+pub struct TrackingEstimateRollup:
+    total_items: i64
+    active_known_count: i64
+    active_unknown_count: i64
+    active_low_min: i64
+    active_likely_min: i64
+    active_high_min: i64
+    machine_known_count: i64
+    machine_unknown_count: i64
+    machine_low_min: i64
+    machine_likely_min: i64
+    machine_high_min: i64
+    blocked_unknown_lead_count: i64
+
+pub fn tracking_acceptance_policy_to_text(p: TrackingAcceptancePolicy) -> text:
+    match p:
+        TrackingAcceptancePolicy.OneEligible: "one_eligible"
+        TrackingAcceptancePolicy.AllRequiredRoutes: "all_required_routes"
+        TrackingAcceptancePolicy.SpecificEnv: "specific_env"
+        TrackingAcceptancePolicy.ArtifactReview: "artifact_review"
+
+pub fn tracking_acceptance_policy_parse(raw: text) -> TrackingAcceptancePolicy?:
+    match raw.trim().lower():
+        "one_eligible": Some(TrackingAcceptancePolicy.OneEligible)
+        "all_required_routes": Some(TrackingAcceptancePolicy.AllRequiredRoutes)
+        "specific_env": Some(TrackingAcceptancePolicy.SpecificEnv)
+        "artifact_review": Some(TrackingAcceptancePolicy.ArtifactReview)
+        _: None
+
+pub fn tracking_receipt_outcome_to_text(o: TrackingReceiptOutcome) -> text:
+    match o:
+        TrackingReceiptOutcome.Pass: "pass"
+        TrackingReceiptOutcome.Fail: "fail"
+        TrackingReceiptOutcome.Skip: "skip"
+        TrackingReceiptOutcome.Timeout: "timeout"
+        TrackingReceiptOutcome.NotRun: "not_run"
+        TrackingReceiptOutcome.Stale: "stale"
+        TrackingReceiptOutcome.Invalid: "invalid"
+
+pub fn tracking_receipt_outcome_parse(raw: text) -> TrackingReceiptOutcome?:
+    match raw.trim().lower():
+        "pass": Some(TrackingReceiptOutcome.Pass)
+        "fail": Some(TrackingReceiptOutcome.Fail)
+        "skip": Some(TrackingReceiptOutcome.Skip)
+        "timeout": Some(TrackingReceiptOutcome.Timeout)
+        "not_run": Some(TrackingReceiptOutcome.NotRun)
+        "stale": Some(TrackingReceiptOutcome.Stale)
+        "invalid": Some(TrackingReceiptOutcome.Invalid)
+        _: None
+
+pub fn tracking_disposition_to_text(d: TrackingDispositionKind) -> text:
+    match d:
+        TrackingDispositionKind.Fixed: "fixed"
+        TrackingDispositionKind.Completed: "completed"
+        TrackingDispositionKind.Verified: "verified"
+        TrackingDispositionKind.Duplicate: "duplicate"
+        TrackingDispositionKind.Obsolete: "obsolete"
+        TrackingDispositionKind.Invalid: "invalid"
+        TrackingDispositionKind.Wontfix: "wontfix"
+        TrackingDispositionKind.Superseded: "superseded"
+
+pub fn tracking_disposition_parse(raw: text) -> TrackingDispositionKind?:
+    match raw.trim().lower():
+        "fixed": Some(TrackingDispositionKind.Fixed)
+        "completed": Some(TrackingDispositionKind.Completed)
+        "verified": Some(TrackingDispositionKind.Verified)
+        "duplicate": Some(TrackingDispositionKind.Duplicate)
+        "obsolete": Some(TrackingDispositionKind.Obsolete)
+        "invalid": Some(TrackingDispositionKind.Invalid)
+        "wontfix": Some(TrackingDispositionKind.Wontfix)
+        "superseded": Some(TrackingDispositionKind.Superseded)
+        _: None
+
+pub fn tracking_verdict_to_text(v: TrackingClosureVerdictV2) -> text:
+    match v:
+        TrackingClosureVerdictV2.AllowedCommonGlobal: "allowed_common_global"
+        TrackingClosureVerdictV2.AllowedRouteComplete: "allowed_route_complete"
+        TrackingClosureVerdictV2.AllowedNonFixTerminal: "allowed_non_fix_terminal"
+        TrackingClosureVerdictV2.NeedsTriage: "needs_triage"
+        TrackingClosureVerdictV2.RefusedUnreviewedScope: "refused_unreviewed_scope"
+        TrackingClosureVerdictV2.RefusedWrongRoute: "refused_wrong_route"
+        TrackingClosureVerdictV2.RefusedWrongPlatform: "refused_wrong_platform"
+        TrackingClosureVerdictV2.RefusedMissingEvidence: "refused_missing_evidence"
+        TrackingClosureVerdictV2.RefusedContradictoryFailure: "refused_contradictory_failure"
+        TrackingClosureVerdictV2.RefusedInvalidReceipt: "refused_invalid_receipt"
+        TrackingClosureVerdictV2.VerificationPending: "verification_pending"
+
+@allow(primitive_api)
+pub fn tracking_verdict_is_allowed(v: TrackingClosureVerdictV2) -> bool:
+    match v:
+        TrackingClosureVerdictV2.AllowedCommonGlobal: true
+        TrackingClosureVerdictV2.AllowedRouteComplete: true
+        TrackingClosureVerdictV2.AllowedNonFixTerminal: true
+        _: false
+
+pub fn tracking_policy_classify(c: TrackingClassification) -> Result<TrackingClassification, text>:
+    if c.item_id.trim() == "":
+        return Err("classification item_id cannot be empty")
+    match c.applicability:
+        TrackingApplicability.Common:
+            match c.confidence:
+                TrackingScopeConfidence.Reviewed:
+                    if c.review_ref.trim() == "" or c.root_owner_ref.trim() == "":
+                        return Err("reviewed common scope requires review_ref and root_owner_ref")
+                _: pass
+        _: pass
+    Ok(c)
+
+pub fn tracking_policy_validate_scope(c: TrackingClassification, selectors: [TrackingScopeSelector]) -> Result<(), text>:
+    match c.applicability:
+        TrackingApplicability.Unknown:
+            return Ok(())
+        TrackingApplicability.Common:
+            return Ok(())
+        TrackingApplicability.NotApplicable:
+            return Ok(())
+        _:
+            if selectors.len() == 0:
+                return Err("{tracking_applicability_to_text(c.applicability)} requires at least one scope selector")
+            for sel in selectors:
+                val v = sel.value.trim().lower()
+                if v == "" or v == "unknown" or v == "*":
+                    return Err("selector '{tracking_selector_dim_to_text(sel.dimension)}' cannot use unknown or wildcard")
+            Ok(())
+
+pub fn tracking_policy_estimate_remaining(
+    estimates: [TrackingEffortEstimate],
+    blocked_ids: [text],
+    total_items: i64
+) -> TrackingEstimateRollup:
+    var active_known: i64 = 0
+    var active_unknown: i64 = 0
+    var active_low: i64 = 0
+    var active_likely: i64 = 0
+    var active_high: i64 = 0
+    var machine_known: i64 = 0
+    var machine_unknown: i64 = 0
+    var machine_low: i64 = 0
+    var machine_likely: i64 = 0
+    var machine_high: i64 = 0
+    var blocked_unknown_lead: i64 = 0
+
+    for est in estimates:
+        match est.metric:
+            TrackingEstimateMetric.Active:
+                match est.state:
+                    TrackingEstimateState.Estimated:
+                        active_known = active_known + 1
+                        active_low = active_low + (est.low_min ?? 0)
+                        active_likely = active_likely + (est.likely_min ?? 0)
+                        active_high = active_high + (est.high_min ?? 0)
+                    TrackingEstimateState.Unknown:
+                        active_unknown = active_unknown + 1
+                    _: pass
+            TrackingEstimateMetric.Machine:
+                match est.state:
+                    TrackingEstimateState.Estimated:
+                        machine_known = machine_known + 1
+                        machine_low = machine_low + (est.low_min ?? 0)
+                        machine_likely = machine_likely + (est.likely_min ?? 0)
+                        machine_high = machine_high + (est.high_min ?? 0)
+                    TrackingEstimateState.Unknown:
+                        machine_unknown = machine_unknown + 1
+                    _: pass
+            TrackingEstimateMetric.Lead:
+                match est.state:
+                    TrackingEstimateState.Unknown:
+                        if blocked_ids.contains(est.item_id):
+                            blocked_unknown_lead = blocked_unknown_lead + 1
+                    _: pass
+            _: pass
+
+    TrackingEstimateRollup(
+        total_items: total_items,
+        active_known_count: active_known,
+        active_unknown_count: active_unknown,
+        active_low_min: active_low,
+        active_likely_min: active_likely,
+        active_high_min: active_high,
+        machine_known_count: machine_known,
+        machine_unknown_count: machine_unknown,
+        machine_low_min: machine_low,
+        machine_likely_min: machine_likely,
+        machine_high_min: machine_high,
+        blocked_unknown_lead_count: blocked_unknown_lead
+    )
+
+fn _tpol_receipt_matches_group(r: TrackingAcceptanceReceipt, group_sels: [TrackingScopeSelector]) -> (bool, text):
+    if group_sels.len() == 0:
+        return (true, "")
+    val env_low = r.environment_id.trim().lower()
+    val mode_low = r.execution_mode.trim().lower()
+    val be_low = r.backend.trim().lower()
+    val st_low = r.stage.trim().lower()
+    for sel in group_sels:
+        val want = sel.value.trim().lower()
+        match sel.dimension:
+            TrackingSelectorDim.HostOs:
+                if not env_low.contains(want):
+                    return (false, "wrong_platform: expected host_os '{want}', got '{r.environment_id}'")
+            TrackingSelectorDim.TargetOs:
+                if not env_low.contains(want):
+                    return (false, "wrong_platform: expected target_os '{want}', got '{r.environment_id}'")
+            TrackingSelectorDim.HostArch:
+                if not env_low.contains(want):
+                    return (false, "wrong_platform: expected host_arch '{want}', got '{r.environment_id}'")
+            TrackingSelectorDim.TargetArch:
+                if not env_low.contains(want):
+                    return (false, "wrong_platform: expected target_arch '{want}', got '{r.environment_id}'")
+            TrackingSelectorDim.Execution:
+                if mode_low != want:
+                    return (false, "wrong_route: expected execution '{want}', got '{r.execution_mode}'")
+            TrackingSelectorDim.Backend:
+                if be_low != want:
+                    return (false, "wrong_route: expected backend '{want}', got '{r.backend}'")
+            TrackingSelectorDim.Stage:
+                if st_low != want:
+                    return (false, "wrong_route: expected stage '{want}', got '{r.stage}'")
+            _:
+                if not env_low.contains(want) and mode_low != want and be_low != want and st_low != want:
+                    return (false, "wrong_route: selector '{want}' unmatched")
+    (true, "")
+
+fn _tpol_receipt_is_valid_pass(r: TrackingAcceptanceReceipt, policy: TrackingAcceptancePolicy) -> (bool, text):
+    match r.result:
+        TrackingReceiptOutcome.Pass: pass
+        TrackingReceiptOutcome.Fail: return (false, "contradictory_fail")
+        _: return (false, "non_pass_outcome")
+    if r.source_sha.trim() == "" or r.evidence_ref.trim() == "":
+        return (false, "invalid_receipt: missing source_sha or evidence_ref")
+    match policy:
+        TrackingAcceptancePolicy.ArtifactReview:
+            return (true, "")
+        _:
+            if r.executed_count <= 0:
+                return (false, "invalid_receipt: executed_count must be > 0")
+            if r.environment_id.trim() == "":
+                return (false, "invalid_receipt: missing environment_id")
+            (true, "")
+
+fn _tpol_selectors_for_group(selectors: [TrackingScopeSelector], route_ref: text) -> [TrackingScopeSelector]:
+    var out: [TrackingScopeSelector] = []
+    for s in selectors:
+        if route_ref == "" or s.group_id == route_ref:
+            out.push(s)
+    out
+
+fn _tpol_distinct_groups(selectors: [TrackingScopeSelector]) -> [text]:
+    var groups: [text] = []
+    for s in selectors:
+        if s.group_id != "" and not groups.contains(s.group_id):
+            groups.push(s.group_id)
+    groups
+
+pub fn tracking_policy_evaluate_acceptance(
+    c: TrackingClassification,
+    selectors: [TrackingScopeSelector],
+    criteria: [TrackingAcceptanceCriterion],
+    receipts: [TrackingAcceptanceReceipt],
+    disposition: TrackingDispositionKind
+) -> TrackingClosureEvaluationV2:
+    match disposition:
+        TrackingDispositionKind.Duplicate:
+            return TrackingClosureEvaluationV2(
+                verdict: TrackingClosureVerdictV2.AllowedNonFixTerminal,
+                summary: "Terminal non-fix disposition (duplicate); transfer any residual criteria separately.",
+                missing_criteria: [],
+                covered_by_common: [],
+                release_qualification_independent: true
+            )
+        TrackingDispositionKind.Obsolete:
+            return TrackingClosureEvaluationV2(
+                verdict: TrackingClosureVerdictV2.AllowedNonFixTerminal,
+                summary: "Terminal non-fix disposition (obsolete); not counted as verified fix.",
+                missing_criteria: [],
+                covered_by_common: [],
+                release_qualification_independent: true
+            )
+        TrackingDispositionKind.Invalid:
+            return TrackingClosureEvaluationV2(
+                verdict: TrackingClosureVerdictV2.AllowedNonFixTerminal,
+                summary: "Terminal non-fix disposition (invalid).",
+                missing_criteria: [],
+                covered_by_common: [],
+                release_qualification_independent: true
+            )
+        TrackingDispositionKind.Wontfix:
+            return TrackingClosureEvaluationV2(
+                verdict: TrackingClosureVerdictV2.AllowedNonFixTerminal,
+                summary: "Terminal non-fix disposition (wontfix).",
+                missing_criteria: [],
+                covered_by_common: [],
+                release_qualification_independent: true
+            )
+        TrackingDispositionKind.Superseded:
+            return TrackingClosureEvaluationV2(
+                verdict: TrackingClosureVerdictV2.AllowedNonFixTerminal,
+                summary: "Terminal non-fix disposition (superseded).",
+                missing_criteria: [],
+                covered_by_common: [],
+                release_qualification_independent: true
+            )
+        _:
+            pass
+
+    match c.applicability:
+        TrackingApplicability.Unknown:
+            return TrackingClosureEvaluationV2(
+                verdict: TrackingClosureVerdictV2.NeedsTriage,
+                summary: "Applicability is unknown; classify root scope before closing even if one host passed.",
+                missing_criteria: ["triage:applicability"],
+                covered_by_common: [],
+                release_qualification_independent: true
+            )
+        _:
+            pass
+
+    match c.confidence:
+        TrackingScopeConfidence.Reviewed:
+            pass
+        _:
+            return TrackingClosureEvaluationV2(
+                verdict: TrackingClosureVerdictV2.RefusedUnreviewedScope,
+                summary: "Scope confidence is '{tracking_confidence_to_text(c.confidence)}'; reviewed scope required before closure.",
+                missing_criteria: ["review:scope"],
+                covered_by_common: [],
+                release_qualification_independent: true
+            )
+
+    if criteria.len() == 0:
+        return TrackingClosureEvaluationV2(
+            verdict: TrackingClosureVerdictV2.RefusedMissingEvidence,
+            summary: "No acceptance criteria recorded for item '{c.item_id}'.",
+            missing_criteria: ["acceptance:none"],
+            covered_by_common: [],
+            release_qualification_independent: true
+        )
+
+    for r in receipts:
+        match r.result:
+            TrackingReceiptOutcome.Fail:
+                return TrackingClosureEvaluationV2(
+                    verdict: TrackingClosureVerdictV2.RefusedContradictoryFailure,
+                    summary: "Contradictory reproducible failure receipt '{r.receipt_id}' on '{r.environment_id}'; reclassify or split before closing.",
+                    missing_criteria: [r.criterion_id],
+                    covered_by_common: [],
+                    release_qualification_independent: true
+                )
+            _: pass
+
+    var missing: [text] = []
+    var covered_common: [text] = []
+    var saw_wrong_route = false
+    var saw_wrong_platform = false
+    var saw_invalid_receipt = false
+    var detail_reason = ""
+
+    for crit in criteria:
+        var crit_receipts: [TrackingAcceptanceReceipt] = []
+        for r in receipts:
+            if r.criterion_id == crit.criterion_id:
+                crit_receipts.push(r)
+        if crit_receipts.len() == 0:
+            missing.push(crit.criterion_id)
+            continue
+
+        val effective_policy = match c.applicability:
+            TrackingApplicability.MultiPlatform:
+                match crit.policy:
+                    TrackingAcceptancePolicy.OneEligible: TrackingAcceptancePolicy.AllRequiredRoutes
+                    _: crit.policy
+            _:
+                crit.policy
+
+        match effective_policy:
+            TrackingAcceptancePolicy.AllRequiredRoutes:
+                val groups = if crit.route_ref != "": [crit.route_ref] else: _tpol_distinct_groups(selectors)
+                if groups.len() == 0:
+                    missing.push(crit.criterion_id)
+                    continue
+                var all_ok = true
+                for grp in groups:
+                    val gsels = _tpol_selectors_for_group(selectors, grp)
+                    var grp_ok = false
+                    for r in crit_receipts:
+                        val (valid_pass, p_why) = _tpol_receipt_is_valid_pass(r, effective_policy)
+                        if not valid_pass:
+                            if p_why.starts_with("invalid_receipt"):
+                                saw_invalid_receipt = true
+                                detail_reason = p_why
+                            continue
+                        val (matched, m_why) = _tpol_receipt_matches_group(r, gsels)
+                        if matched:
+                            grp_ok = true
+                            break
+                        if m_why.starts_with("wrong_platform"):
+                            saw_wrong_platform = true
+                            detail_reason = m_why
+                        elif m_why.starts_with("wrong_route"):
+                            saw_wrong_route = true
+                            detail_reason = m_why
+                    if not grp_ok:
+                        all_ok = false
+                        missing.push(crit.criterion_id + ":" + grp)
+                if not all_ok:
+                    continue
+            _:
+                val gsels = _tpol_selectors_for_group(selectors, crit.route_ref)
+                var crit_ok = false
+                for r in crit_receipts:
+                    val (valid_pass, p_why) = _tpol_receipt_is_valid_pass(r, effective_policy)
+                    if not valid_pass:
+                        if p_why.starts_with("invalid_receipt"):
+                            saw_invalid_receipt = true
+                            detail_reason = p_why
+                        continue
+                    val (matched, m_why) = _tpol_receipt_matches_group(r, gsels)
+                    if matched:
+                        crit_ok = true
+                        match c.applicability:
+                            TrackingApplicability.Common:
+                                covered_common.push("covered_by_common_receipt:" + crit.criterion_id + ":" + r.environment_id)
+                            _:
+                                pass
+                        break
+                    if m_why.starts_with("wrong_platform"):
+                        saw_wrong_platform = true
+                        detail_reason = m_why
+                    elif m_why.starts_with("wrong_route"):
+                        saw_wrong_route = true
+                        detail_reason = m_why
+                if not crit_ok:
+                    missing.push(crit.criterion_id)
+
+    if missing.len() > 0:
+        val v = if saw_wrong_platform:
+            TrackingClosureVerdictV2.RefusedWrongPlatform
+        elif saw_wrong_route:
+            TrackingClosureVerdictV2.RefusedWrongRoute
+        elif saw_invalid_receipt:
+            TrackingClosureVerdictV2.RefusedInvalidReceipt
+        else:
+            TrackingClosureVerdictV2.VerificationPending
+        val why = if detail_reason != "": detail_reason else: "missing passing receipt(s): " + missing.join(", ")
+        return TrackingClosureEvaluationV2(
+            verdict: v,
+            summary: why,
+            missing_criteria: missing,
+            covered_by_common: [],
+            release_qualification_independent: true
+        )
+
+    match c.applicability:
+        TrackingApplicability.Common:
+            TrackingClosureEvaluationV2(
+                verdict: TrackingClosureVerdictV2.AllowedCommonGlobal,
+                summary: "Reviewed common item satisfied all criteria on eligible representative lane(s); other OS suites remain independent release gates.",
+                missing_criteria: [],
+                covered_by_common: covered_common,
+                release_qualification_independent: true
+            )
+        _:
+            TrackingClosureEvaluationV2(
+                verdict: TrackingClosureVerdictV2.AllowedRouteComplete,
+                summary: "All required route/environment criteria satisfied.",
+                missing_criteria: [],
+                covered_by_common: [],
+                release_qualification_independent: true
+            )
+
+pub fn tracking_policy_explain_decision(c: TrackingClassification, ev: TrackingClosureEvaluationV2) -> text:
+    val vtxt = tracking_verdict_to_text(ev.verdict)
+    val app = tracking_applicability_to_text(c.applicability)
+    val conf = tracking_confidence_to_text(c.confidence)
+    val comp = tracking_component_to_text(c.component)
+    val wk = tracking_work_kind_to_text(c.work_kind)
+    var lines: [text] = [
+        "item_id: {c.item_id}",
+        "applicability: {app} (confidence={conf})",
+        "component: {comp}",
+        "work_kind: {wk}",
+        "verdict: {vtxt}",
+        "summary: {ev.summary}",
+        "release_qualification_independent: {ev.release_qualification_independent}"
+    ]
+    if ev.missing_criteria.len() > 0:
+        lines.push("missing_criteria: " + ev.missing_criteria.join(", "))
+    if ev.covered_by_common.len() > 0:
+        lines.push("inferred_coverage: " + ev.covered_by_common.join(", "))
+    lines.join("\n")
+
+export TrackingAcceptancePolicy, TrackingReceiptOutcome, TrackingDispositionKind
+export TrackingClosureVerdictV2, TrackingAcceptanceCriterion, TrackingAcceptanceReceipt
+export TrackingDispositionRecord, TrackingBlockerRecord, TrackingClosureEvaluationV2
+export TrackingEstimateRollup
+export tracking_acceptance_policy_to_text, tracking_acceptance_policy_parse
+export tracking_receipt_outcome_to_text, tracking_receipt_outcome_parse
+export tracking_disposition_to_text, tracking_disposition_parse
+export tracking_verdict_to_text, tracking_verdict_is_allowed
+export tracking_policy_classify, tracking_policy_validate_scope
+export tracking_policy_estimate_remaining, tracking_policy_evaluate_acceptance
+export tracking_policy_explain_decision

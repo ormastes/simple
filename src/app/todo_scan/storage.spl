@@ -1,0 +1,391 @@
+#![allow(primitive_api)] # CLI storage helper preserves TodoEntry SDN columns (i64/bool) and exit tallies.
+# Storage, merge, side-table preservation, and Markdown output for todo-scan.
+
+use std.nogc_sync_mut.database.csm_seal.{
+    csm_write_sealed, csm_load_body, csm_strip_legacy_header
+}
+use app.io.mod.{file_read, file_exists, file_write}
+
+pub struct TodoEntry:
+    id: i64
+    keyword: text      # TODO or FIXME
+    area: text         # runtime, stdlib, compiler, etc.
+    priority: text     # P0, P1, P2, P3
+    description: text
+    file: text
+    line: i64
+    issue: text        # GitHub issue number (optional)
+    blocked: text      # Blocked by issues (optional)
+    status: text       # open, blocked, in_progress, closed
+    valid: bool        # citation verified at last scan; carried through merges
+
+pub struct MergeResult:
+    entries: [TodoEntry]
+    carried: i64   # committed rows matched to a live marker
+    added: i64     # live markers with no committed row
+    closed: i64    # committed open rows whose marker vanished
+
+fn _tscan_digit_value(c: text) -> i64:
+    "0123456789".index_of(c)
+
+fn _tscan_to_i64(s0: text) -> i64:
+    val s = s0.trim()
+    if s.len() == 0:
+        return -1
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < s.len():
+        val d = _tscan_digit_value(s[i:i + 1])
+        if d < 0:
+            return -1
+        n = n * 10 + d
+        i = i + 1
+    n
+
+fn _tscan_take_field(rest: text) -> (text, text):
+    val sep = rest.index_of(", ")
+    if sep < 0:
+        return (rest.trim(), "")
+    (rest[0:sep].trim(), rest[sep + 2:])
+
+fn _tscan_empty_entry() -> TodoEntry:
+    TodoEntry(id: -1, keyword: "", area: "", priority: "", description: "",
+        file: "", line: -1, issue: "", blocked: "", status: "", valid: false)
+
+fn _tscan_parse_row_tail(r: text) -> TodoEntry:
+    val (file, r6) = _tscan_take_field(r)
+    val (line_s, r7) = _tscan_take_field(r6)
+    if line_s.len() == 0 or _tscan_digit_value(line_s[0:1]) < 0:
+        return _tscan_empty_entry()
+    val line = _tscan_to_i64(line_s)
+    if line < 0:
+        return _tscan_empty_entry()
+    val (issue, r8) = _tscan_take_field(r7)
+    var blocked = ""
+    var r9 = ""
+    if r8.starts_with("\""):
+        val blocked_body = r8[1:]
+        val blocked_end = blocked_body.index_of("\"")
+        if blocked_end < 0:
+            return _tscan_empty_entry()
+        blocked = blocked_body[0:blocked_end]
+        r9 = blocked_body[blocked_end + 1:]
+    else:
+        var seps: [i64] = []
+        var at = r8.index_of(", ")
+        while at >= 0:
+            seps.push(at)
+            val nxt = r8[at + 1:].index_of(", ")
+            if nxt < 0:
+                at = -1
+            else:
+                at = at + 1 + nxt
+        if seps.len() < 2:
+            return _tscan_empty_entry()
+        val bcut = seps[seps.len() - 2]
+        blocked = r8[0:bcut].trim()
+        r9 = r8[bcut:]
+    if not r9.starts_with(", "):
+        return _tscan_empty_entry()
+    val (status, r10) = _tscan_take_field(r9[2:])
+    var valid_s = r10.trim()
+    var note = ""
+    val semi = valid_s.index_of(";")
+    if semi >= 0:
+        note = valid_s[semi + 1:].trim()
+        valid_s = valid_s[0:semi].trim()
+    if valid_s != "true" and valid_s != "false":
+        return _tscan_empty_entry()
+    TodoEntry(id: -1, keyword: note, area: "", priority: "", description: "",
+        file: file, line: line, issue: issue, blocked: blocked, status: status,
+        valid: valid_s == "true")
+
+pub fn parse_db_row(line: text) -> TodoEntry:
+    val t = line.trim()
+    if t.len() == 0:
+        return _tscan_empty_entry()
+    if _tscan_digit_value(t[0:1]) < 0:
+        return _tscan_empty_entry()
+    val (id_s, r1) = _tscan_take_field(t)
+    val id = _tscan_to_i64(id_s)
+    if id < 0:
+        return _tscan_empty_entry()
+    val (keyword, r2) = _tscan_take_field(r1)
+    val (area, r3) = _tscan_take_field(r2)
+    val (priority, r4) = _tscan_take_field(r3)
+    var body = r4
+    var sep = ", "
+    if r4.starts_with("\""):
+        body = r4[1:]
+        sep = "\", "
+    var cut = body.index_of(sep)
+    while cut >= 0:
+        val tail = _tscan_parse_row_tail(body[cut + sep.byte_len():])
+        if tail.line >= 0:
+            var description = body[0:cut]
+            if tail.keyword.len() > 0:
+                description = description + " " + tail.keyword
+            return TodoEntry(id: id, keyword: keyword, area: area, priority: priority,
+                description: description, file: tail.file, line: tail.line,
+                issue: tail.issue, blocked: tail.blocked, status: tail.status,
+                valid: tail.valid)
+        val next_rel = body[cut + 1:].index_of(sep)
+        if next_rel < 0:
+            cut = -1
+        else:
+            cut = cut + 1 + next_rel
+    _tscan_empty_entry()
+
+pub fn read_todo_db_checked(path: text) -> Result<[TodoEntry], text>:
+    if not file_exists(path):
+        return Ok([])
+    val raw = file_read(path) ?? ""
+    if raw.len() == 0:
+        return Ok([])
+    val body = match csm_load_body(path, raw):
+        Some(b): b
+        None: return Err("corrupt or invalid .csm seal for {path}")
+    var rows: [TodoEntry] = []
+    var in_todos = false
+    for raw_line in body.split("\n"):
+        val line = raw_line.trim_end_matches("\r")
+        val trimmed = line.trim()
+        if trimmed.starts_with("todos |"):
+            in_todos = true
+            continue
+        if in_todos:
+            if not line.starts_with(" ") and not line.starts_with("\t") and trimmed.contains(" |") and trimmed.ends_with("|") and not trimmed.starts_with("#"):
+                in_todos = false
+                continue
+            val row = parse_db_row(line)
+            if row.id >= 0:
+                rows.push(row)
+    Ok(rows)
+
+pub fn read_todo_db(path: text) -> [TodoEntry]:
+    match read_todo_db_checked(path):
+        Ok(rows): rows
+        Err(_): []
+
+fn _tscan_normalize_description(s: text) -> text:
+    var parts: [text] = []
+    for p in s.replace("\"", "'").split(" "):
+        if p.len() > 0:
+            parts.push(p)
+    parts.join(" ")
+
+pub fn todo_key(file: text, description: text) -> text:
+    file.trim() + "\n" + _tscan_normalize_description(description)
+
+pub fn merge_entries(existing: [TodoEntry], scanned: [TodoEntry]) -> MergeResult:
+    var used: [bool] = []
+    var ui: i64 = 0
+    while ui < scanned.len():
+        used.push(false)
+        ui = ui + 1
+
+    var merged: [TodoEntry] = []
+    var max_id: i64 = -1
+    var carried: i64 = 0
+    var closed_count: i64 = 0
+
+    var match_of: [i64] = []
+    for row in existing:
+        if row.id > max_id:
+            max_id = row.id
+        val k = todo_key(row.file, row.description)
+        var si: i64 = 0
+        var found: i64 = -1
+        while si < scanned.len() and found < 0:
+            if used[si] == false:
+                if todo_key(scanned[si].file, scanned[si].description) == k:
+                    found = si
+            si = si + 1
+        if found >= 0:
+            used[found] = true
+        match_of.push(found)
+
+    var ri: i64 = 0
+    while ri < existing.len():
+        if match_of[ri] < 0:
+            val row = existing[ri]
+            val rdesc = _tscan_normalize_description(row.description)
+            var si: i64 = 0
+            var found: i64 = -1
+            while si < scanned.len() and found < 0:
+                if used[si] == false and scanned[si].file.trim() == row.file.trim():
+                    val sdesc = _tscan_normalize_description(scanned[si].description)
+                    if sdesc.len() >= 16 and rdesc.starts_with(sdesc + " "):
+                        found = si
+                si = si + 1
+            if found >= 0:
+                used[found] = true
+                match_of[ri] = found
+        ri = ri + 1
+
+    ri = 0
+    while ri < existing.len():
+        val row = existing[ri]
+        val found = match_of[ri]
+        if found >= 0:
+            carried = carried + 1
+            val s = scanned[found]
+            merged.push(TodoEntry(
+                id: row.id, keyword: row.keyword, area: row.area,
+                priority: row.priority, description: row.description,
+                file: s.file, line: s.line, issue: row.issue,
+                blocked: row.blocked, status: row.status, valid: row.valid))
+        else:
+            var status = row.status
+            val registry_row = row.file.trim().starts_with("doc/08_tracking/")
+            if status == "open" and not registry_row:
+                status = "closed"
+                closed_count = closed_count + 1
+            merged.push(TodoEntry(
+                id: row.id, keyword: row.keyword, area: row.area,
+                priority: row.priority, description: row.description,
+                file: row.file, line: row.line, issue: row.issue,
+                blocked: row.blocked, status: status, valid: row.valid))
+        ri = ri + 1
+
+    var added: i64 = 0
+    var si2: i64 = 0
+    while si2 < scanned.len():
+        if used[si2] == false:
+            max_id = max_id + 1
+            added = added + 1
+            val e = scanned[si2]
+            merged.push(TodoEntry(
+                id: max_id, keyword: e.keyword, area: e.area,
+                priority: e.priority, description: e.description,
+                file: e.file, line: e.line, issue: e.issue,
+                blocked: e.blocked, status: e.status, valid: true))
+        si2 = si2 + 1
+
+    MergeResult(entries: merged, carried: carried, added: added, closed: closed_count)
+
+fn _tscan_read_preserved_side_tables(path: text) -> text:
+    if not file_exists(path):
+        return ""
+    val raw_content = file_read(path) ?? ""
+    if raw_content.len() == 0:
+        return ""
+    val content = csm_strip_legacy_header(raw_content)
+    val lines = content.split("\n")
+    var out: [text] = []
+    var in_side = false
+    for raw in lines:
+        val line = raw.trim_end_matches("\r")
+        val trimmed = line.trim()
+        if trimmed.starts_with("todos |"):
+            in_side = false
+            continue
+        if not in_side:
+            if trimmed.contains(" |") and trimmed.ends_with("|") and not line.starts_with(" ") and not line.starts_with("\t") and not trimmed.starts_with("#"):
+                in_side = true
+                out.push(line)
+        else:
+            out.push(line)
+    while out.len() > 0 and out[out.len() - 1].trim() == "":
+        out.pop()
+    out.join("\n")
+
+pub fn write_todo_db(entries: [TodoEntry], output_path: text) -> bool:
+    val side_tables = _tscan_read_preserved_side_tables(output_path)
+    var lines: [text] = []
+    lines.push("todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|")
+
+    for entry in entries:
+        val desc_escaped = entry.description.replace("\"", "'")
+        val valid_text = if entry.valid: "true" else: "false"
+        lines.push("    {entry.id}, {entry.keyword}, {entry.area}, {entry.priority}, \"{desc_escaped}\", {entry.file}, {entry.line}, {entry.issue}, \"{entry.blocked}\", {entry.status}, {valid_text}")
+
+    var content = lines.join("\n") + "\n"
+    if side_tables.len() > 0:
+        content = content + "\n" + side_tables + "\n"
+    csm_write_sealed(output_path, content)
+
+pub fn write_todo_md(entries: [TodoEntry], output_path: text):
+    var lines: [text] = []
+    lines.push("# TODO Tracking")
+    lines.push("")
+
+    var open_count = 0
+    var blocked_count = 0
+    var p0_count = 0
+    var p1_count = 0
+
+    for entry in entries:
+        if entry.status == "open":
+            open_count = open_count + 1
+        if entry.blocked.len() > 0:
+            blocked_count = blocked_count + 1
+        if entry.priority == "P0":
+            p0_count = p0_count + 1
+        if entry.priority == "P1":
+            p1_count = p1_count + 1
+
+    lines.push("**Total:** {entries.len()} items | **Open:** {open_count} | **Blocked:** {blocked_count}")
+    lines.push("")
+    lines.push("## By Priority")
+    lines.push("")
+    lines.push("| Priority | Count |")
+    lines.push("|----------|-------|")
+
+    var p_counts = {}
+    for entry in entries:
+        val p = entry.priority
+        if p_counts.has(p):
+            p_counts[p] = p_counts[p] + 1
+        else:
+            p_counts[p] = 1
+
+    for p_key in ["P0", "P1", "P2", "P3"]:
+        val p_count = if p_counts.has(p_key): p_counts[p_key] else: 0
+        lines.push("| {p_key} | {p_count} |")
+
+    lines.push("")
+    lines.push("## By Area")
+    lines.push("")
+    lines.push("| Area | Count |")
+    lines.push("|------|-------|")
+
+    var a_counts = {}
+    for entry in entries:
+        val a = entry.area
+        if a_counts.has(a):
+            a_counts[a] = a_counts[a] + 1
+        else:
+            a_counts[a] = 1
+
+    for a_key in a_counts.keys():
+        lines.push("| {a_key} | {a_counts[a_key]} |")
+
+    lines.push("")
+    if p0_count > 0:
+        lines.push("## P0 Critical")
+        lines.push("")
+        for entry in entries:
+            if entry.priority == "P0":
+                val issue_text = if entry.issue.len() > 0: " [#{entry.issue}]" else: ""
+                lines.push("- [{entry.keyword}] **{entry.description}**{issue_text} - `{entry.file}:{entry.line}`")
+        lines.push("")
+
+    if p1_count > 0:
+        lines.push("## P1 High Priority")
+        lines.push("")
+        for entry in entries:
+            if entry.priority == "P1":
+                val issue_text = if entry.issue.len() > 0: " [#{entry.issue}]" else: ""
+                lines.push("- [{entry.keyword}] {entry.description}{issue_text} - `{entry.file}:{entry.line}`")
+        lines.push("")
+
+    lines.push("## All TODOs")
+    lines.push("")
+    lines.push("| # | Type | Area | Priority | Description | File | Line |")
+    lines.push("|---|------|------|----------|-------------|------|------|")
+    for entry in entries:
+        lines.push("| {entry.id} | {entry.keyword} | {entry.area} | {entry.priority} | {entry.description} | `{entry.file}` | {entry.line} |")
+
+    val content = lines.join("\n") + "\n"
+    file_write(output_path, content)
