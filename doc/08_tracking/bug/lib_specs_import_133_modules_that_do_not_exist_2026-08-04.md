@@ -370,3 +370,13 @@ postgres_mimic_scalar_limits_spec.spl. Direct compiler library evaluation
 loaded the two std imports and passed nine comparisons across five examples,
 including source mutation, invalid buffer size and negative capacity. The
 self-hosted suite was unavailable. Other missing library imports remain open.
+
+## 2026-12-13 UI step projection
+
+Recovered common.spec.evidence.ui_step_render from 56c0324a706 and restored
+the spec to the active suite. The current Markdown renderer splits table
+cells before escaping them, so the projection encodes captured separators
+and line breaks before assembling state rows. Direct compiler library
+evaluation passed 25 comparisons in five examples, including audience
+filtering, then reproduced and fixed the two-comparison delimiter example.
+The self-hosted runner was unavailable. Other library imports remain open.
