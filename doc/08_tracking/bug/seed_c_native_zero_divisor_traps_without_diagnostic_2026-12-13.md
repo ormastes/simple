@@ -22,4 +22,17 @@ The linked archive digest is recorded in the receipt.
 The Simple parity specs in the tracking record describe the corresponding
 JIT behavior. The native acceptance evidence comes from the Rust integration
 test and shell oracle above. The fix is shared before target instruction
-selection. AArch64 qualification remains independent.
+selection.
+
+## Linux AArch64 qualification
+
+At release merge `4b6d4d22fd63f59154003c93c52015622b1185c1`, both tests
+in the command above passed on Linux AArch64. `SIMPLE_REVERSE_TEST_CAPSULE`
+selected the real C runtime archive with SHA256
+`60a460465f82f54d30abd75a52cc1357262aede2e3d19862e5939744a3df16db`.
+The earlier AArch64 seed `742e2606856` exited 132 with empty stderr for
+both zero divisors. On the qualified build, valid division and modulo
+exited 42 and 6 with empty stdout and stderr. Division and modulo by zero
+each exited 1 with empty stdout and the exact stderr checked by
+`check.shs`. The standalone ELF object defined `arithmetic` and contained
+no relocation to `rt_trap_div_zero`.
