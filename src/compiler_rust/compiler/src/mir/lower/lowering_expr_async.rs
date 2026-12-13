@@ -316,8 +316,22 @@ impl<'a> MirLowerer<'a> {
             .struct_releases
             .then(|| lambda_boundary_facts(params, param_local_indices, body, text_runtime_available.then_some(&self.borrow_summary)));
 
+        // A returned closure can pass through any number of aliases. Publish a
+        // borrow on the closure itself only when the actual body proves it.
+        let alias_length_available = text_runtime_available
+            && matches!(params, [(_, TypeId::STRING)])
+            && !self.borrow_summary.shadows("len")
+            && self.fresh_text_runtime_result_ok("rt_len")
+            && self.fresh_text_runtime_result_ok("rt_string_char_count");
         let closure = self.with_func(|func, current_block| {
-            if let Some(facts) = boundary_facts {
+            if let Some(mut facts) = boundary_facts {
+                if alias_length_available && facts.borrowed_text_word == 0 {
+                    if let [param] = param_local_indices {
+                        if func.block(body_block).is_some_and(|entry| reads_aliased_text_length(entry, *param, captures)) {
+                            facts.borrowed_text_word = crate::mir::LambdaBoundaryFacts::arity_field(1) as u16 | 1;
+                        }
+                    }
+                }
                 func.lambda_boundary_facts.insert(func_name.clone(), facts);
             }
             let dest = func.new_vreg();
@@ -581,6 +595,26 @@ impl<'a> MirLowerer<'a> {
         self.text_loop_char_drops = text_loop_char_drops;
         result
     }
+}
+
+/// An outlined unary reader copies its text parameter into a private slot,
+/// calls the builtin length on that slot, then returns the scalar result.
+fn reads_aliased_text_length(block: &crate::mir::MirBlock, param: usize, captures: &[usize]) -> bool {
+    let [
+        MirInst::LocalAddr { dest: param_addr, local_index: source },
+        MirInst::Load { dest: text, addr: from, ty: TypeId::STRING },
+        MirInst::LocalAddr { dest: alias_addr, local_index: alias },
+        MirInst::Store { addr: to, value: stored, ty: TypeId::STRING },
+        MirInst::LocalAddr { dest: read_addr, local_index: read_slot },
+        MirInst::Load { dest: receiver, addr: read, ty: TypeId::STRING },
+        MirInst::MethodCallStatic { dest: Some(length), receiver: queried, func_name, args },
+    ] = block.instructions.as_slice() else {
+        return false;
+    };
+    *source == param && *alias != param && !captures.contains(alias) && !captures.contains(source)
+        && param_addr == from && text == stored && alias_addr == to && alias == read_slot
+        && read_addr == read && receiver == queried && func_name == "str.len" && args.is_empty()
+        && matches!(block.terminator, crate::mir::Terminator::Return(Some(result)) if result == *length)
 }
 
 /// Todo 1124: what the boxed entry of a lambda with these parameters and body
