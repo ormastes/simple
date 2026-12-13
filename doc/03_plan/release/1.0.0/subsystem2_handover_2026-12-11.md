@@ -76,3 +76,22 @@ All were admin-merged (owner direction) while the required check was queued. Pos
 ### Runner follow-up (2026-12-12)
 
 The pinned fc692e0cd66f bootstrap contains a standalone `simple_test_runner` under `stage2-compiler-tests/.../outputs/compiler-tools/stage2/.../tr/`. Set `SIMPLE_BINARY` to the corresponding `stage3/aarch64-unknown-linux-gnu/stage2-admitted/simple`. In the release worktree the interpreter reached the spec and failed on the missing `rt_process_run` binding. The LLVM backend refused a single worker. The interrupted two-worker run left a compile snapshot but no recoverable test verdict. A duplicate interpreter run was stopped manually. The retry budget is exhausted. Keep this gate open until there is evidence that both cases executed and passed.
+
+### TODO 1215 verification on 2026-12-13
+
+The binding fix passed a direct process regression in [#16540](https://github.com/ormastes/simple/pull/16540).
+[Hosted run 48980038950](https://github.com/ormastes/simple/actions/runs/48980038950)
+passed the shell gates. The two SPipe cases remain open.
+
+On Linux aarch64 at checkout `7ec0308e6d55`, the standalone runner from
+`8ae6fa5f8144` selected the admitted Stage 2 compiler from `20c3a4a7795e`.
+The compiler SHA-256 matched its admission record. The interpreter run used
+`--assert-ran --no-cache --no-db --no-session-daemon --timeout=600 --verbose`,
+a private OpenSBI v1.4 checkout and a 30-second guest timeout.
+
+The runner exited 1 after 136.217 seconds. Its file verdict was
+`outcome=ERROR executed=0 passed=0 failed=1 dropped=1 unrun=1 reason=bdd-evidence-unavailable`.
+The serial evaluator created fixture files. No guest serial log was produced.
+The runner reported child exit 1 without the underlying error. Capture the
+child output before attributing this to a specific assertion or to QEMU.
+Require two executed and passing cases before closing TODO 1215.
