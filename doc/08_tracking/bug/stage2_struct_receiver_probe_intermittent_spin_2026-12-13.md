@@ -157,7 +157,9 @@ passes the registry handle itself to `rt_transient_heap_promote`, with no litera
 The remaining literal-wrapped promote sites (`provider_metadata.spl:278`,
 `switch_operators_calls.spl:187`, `ast_coverage_inventory.spl:68`) wrap Dict or text
 values, which the snapshot never copied. Root lists built with `.push(<array place>)` were
-may also have been copied under `36070c45cdf` and were not audited here. `stage2_seedab_A` shows the same
+audited (Fable review, 2026-12-14): the only variable root list is built with the extern
+`rt_array_push` (`transient_owner_sffi.spl:93`), which the seed snapshot never wrapped, so no
+further carrier exists and no follow-up bug is needed. `stage2_seedab_A` shows the same
 `rt_array_copy` in `type_pools_promote_hir_owners`.
 
 Regression test: `STAGE2_RECEIVER_STRESS_COPIES=4 sh
