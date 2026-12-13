@@ -1929,7 +1929,8 @@ pub(crate) fn compute_leaf_borrow_params(
 pub(crate) const VARIANT_TESTS: &[&str] = &["rt_enum_check_variant", "rt_is_some", "rt_is_none"];
 
 /// Count every slot mention, including writes, captures, and bindings.
-/// Only the declaring Let and direct variant/unwrap reads after it are allowed.
+/// After the declaring Let, allow direct variant/unwrap reads and writes of
+/// a fresh scalar Some. A write through another place cannot pass this count.
 fn scalar_option_local_is_private(body: &[HirStmt], after_binding: &[HirStmt], local: usize) -> bool {
     let mut reads = 0;
     visit_exprs(after_binding, &mut |expr| {
@@ -1941,7 +1942,17 @@ fn scalar_option_local_is_private(body: &[HirStmt], after_binding: &[HirStmt], l
             }
         }
     });
-    body.iter().map(|stmt| count_mentions_stmt(stmt, local)).sum::<usize>() == reads + 1
+    let mut writes = 0;
+    visit_lists(after_binding, &mut |list| {
+        for stmt in list {
+            if let HirStmt::Assign { target, value } = stmt {
+                if matches!(target.kind, HirExprKind::Local(i) if i == local) && is_direct_scalar_some(value) {
+                    writes += 1;
+                }
+            }
+        }
+    });
+    body.iter().map(|stmt| count_mentions_stmt(stmt, local)).sum::<usize>() == reads + writes + 1
 }
 
 /// True when the module defines a BODY for one of [`VARIANT_TESTS`].
