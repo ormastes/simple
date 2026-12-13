@@ -213,12 +213,19 @@ pub fn native_single_file_project_hint(source_path: &Path) -> Option<PathBuf> {
 }
 
 fn single_file_hint_with_lookup(source_path: &Path, lookup: impl Fn(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
-    let normalized = if source_path.is_absolute() {
-        source_path.to_path_buf()
-    } else {
-        std::env::current_dir().ok()?.join(source_path)
+    // Compare resolved paths so parent traversal cannot escape TEMP and a
+    // Windows verbatim source path matches a conventional TEMP spelling.
+    // Generated sources may not yet exist, but their directory must.
+    let temp = std::env::temp_dir().canonicalize().ok()?;
+    let normalized = match source_path.canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let parent = std::env::current_dir().ok()?.join(source_path.parent()?);
+            parent.canonicalize().ok()?.join(source_path.file_name()?)
+        }
+        Err(_) => return None,
     };
-    if !normalized.starts_with(std::env::temp_dir()) {
+    if !normalized.starts_with(temp) {
         return None;
     }
     if lookup(source_path).is_some() {
@@ -1388,6 +1395,24 @@ mod tests {
     };
     use crate::linker::NativeBinaryOptions;
     use simple_common::target::{LinkerFlavor, Target, TargetArch, TargetOS};
+
+    #[test]
+    fn single_file_hint_rejects_parent_escape_from_temp() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        if temp.parent().is_none() {
+            return; // The filesystem root contains every absolute path on this volume.
+        }
+        let escaped = std::env::temp_dir().join("..").join("outside-temp-probe.spl");
+        let hint = super::single_file_hint_with_lookup(&escaped, |path| (path != escaped).then(|| path.to_path_buf()));
+        assert!(hint.is_none(), "an external file cannot borrow the cwd project");
+    }
+
+    #[test]
+    fn single_file_hint_accepts_canonical_temp_parent_for_unwritten_source() {
+        let source = std::env::temp_dir().canonicalize().unwrap().join("unwritten-probe.spl");
+        let hint = super::single_file_hint_with_lookup(&source, |path| (path != source).then(|| path.to_path_buf()));
+        assert_eq!(hint, Some(std::env::current_dir().unwrap()));
+    }
 
     #[test]
     fn native_single_file_project_hint_only_applies_to_temp_sources() {
