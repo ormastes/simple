@@ -367,3 +367,14 @@ Switching the root offset to byte length fixed both failures. Seven direct
 Cranelift checks of the pure path helpers passed, including the Cargo cache
 exception, a build path, an ASCII control and two drive-prefix cases. No files were deleted during
 the probe. Other scanner rows remain open.
+
+## UTF-8 source and snapshot paths
+
+Byte-based cuts now use the full source or snapshot prefix in bootstrap
+inventory capture, compiler admission, source discovery, native closure
+requests and selectors, skip reports and native object cache keys. Direct
+Cranelift probes of production helpers and extracted path expressions
+reproduced ten incorrect results before the fix. All twelve cases passed
+afterward, including short filenames and v1/v2 source key equivalence.
+The scanner guard passed for the seven edited source files after removing
+eleven baseline entries. Unrelated scanners remain open.
