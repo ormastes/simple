@@ -193,3 +193,23 @@ produced two XZ blocks in 252 bytes. The first compressed chunk after an
 incompressible full chunk (0xc0) still needs dedicated interoperability
 evidence. Lazy or optimal match selection and carrying the probability model
 across chunks remain open.
+
+## 2026-12-14 lazy matching and stored-first verification
+
+The encoder looks one byte ahead for matches shorter than 32 bytes. A
+279-byte fixture with competing prefixes shrank from 85 to 81 bytes. On
+full 64 KiB chunks the store decision uses the frequency of each byte
+in eight literal contexts and a bounded estimate of repeated triples.
+This heuristic can trade compression ratio for less encoding work.
+
+The stored-first test exceeded 450 seconds in the library interpreter
+before the heuristic. It finished in 54.28 seconds with the change,
+including decoding. The first compressed chunk used control 0xc0 and
+properties 0x5d after the 65,536-byte stored chunk. Host xz restored
+all 65,776 bytes from the 65,564-byte stream and independently verified
+the competing-prefix fixture. Repeated random halves and a compressible
+suffix both kept the match finder enabled.
+
+Dictionary resets now discard previous match history without losing
+output. Carrying the probability model and repeat distances across
+compressed chunks with control 0x80 remains open.

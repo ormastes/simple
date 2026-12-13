@@ -8,7 +8,8 @@
 use std.spec.{describe, it, expect}
 use std.common.compress.{CompressionCodec, default_compression_options}
 use std.common.compress.lzma2.{lzma2_compress_xz, lzma2_decompress_xz}
-use std.common.compress.lzma2_encoder.{_encode_lzma2_payload}
+use std.common.compress.lzma2_xz_format.{lzma2_decode_stream}
+use std.common.compress.lzma2_encoder.{_encode_lzma2_payload, _lz_prefer_stored}
 use std.common.compress.lzma2_chunk_decoder.{_encode_lzma2_uncompressed_payload}
 
 fn _lcg_bytes(size: i64, seed_in: i64) -> [u8]:
@@ -127,3 +128,39 @@ describe "LZMA2 encoder general match finder":
         expect(encoded[index]).to_equal(0)
         expect(encoded[index + 1]).to_equal(2)
         expect(lzma2_decompress_xz(encoded).unwrap()).to_equal(input)
+
+    it "defers a short match when the next byte starts a much longer one":
+        val base = "abcdefghijklmnopqrstuvwxyz123456789-"
+        val prefix = base.repeat(2) + "|Xab!Yab!Zab!Wab!Qab!"
+        val input = (prefix + "|X" + base + "Y" + base + "Z" + base + "W" + base + "Q" + base).bytes()
+        val encoded = _encode_lzma2_payload(input)
+        # The greedy parser spent 85 bytes on these competing prefixes.
+        expect(encoded.len()).to_be_less_than(85)
+        expect(lzma2_decode_stream(encoded).unwrap()).to_equal(input)
+
+    it "sends properties without a dictionary reset after a full stored chunk":
+        var input = _lcg_bytes(65536, 777)
+        for b in "banana_bandana!".repeat(16).bytes():
+            input.push(b)
+        val encoded = _encode_lzma2_payload(input)
+        expect(encoded[0]).to_equal(0x01u8)
+        expect(encoded[1]).to_equal(0xFFu8)
+        expect(encoded[2]).to_equal(0xFFu8)
+        expect(encoded[65539]).to_equal(0xC0u8)
+        expect(encoded[65544]).to_equal(0x5Du8)
+        expect(lzma2_decode_stream(encoded).unwrap()).to_equal(input)
+
+describe "stored selection":
+    it "retains the match finder for repeats of a high entropy half":
+        val a = _lcg_bytes(32768, 777)
+        var input: [u8] = []
+        for b in a:
+            input.push(b)
+        for b in a:
+            input.push(b)
+        expect(_lz_prefer_stored(input, 0u8)).to_equal(false)
+    it "retains the match finder for concentrated suffixes":
+        var input = _lcg_bytes(61440, 777)
+        for b in "abc!".repeat(1024).bytes():
+            input.push(b)
+        expect(_lz_prefer_stored(input, 0u8)).to_equal(false)
