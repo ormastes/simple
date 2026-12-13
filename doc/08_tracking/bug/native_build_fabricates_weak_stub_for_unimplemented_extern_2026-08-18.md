@@ -85,3 +85,23 @@ semantically different, not as a fast path and a slow path to the same result.
    (a weak-symbol binary must be detected), so the hole cannot silently return.
 3. No fixture exists for which the build exits 0 and the program returns a
    fabricated value.
+
+## In-process bootstrap driver verification
+
+The Linux x86-64 development seed built from 62483b79d45
+(SHA-256 `a27b7ef68f738922f5a809eeebf56c01d4aea94a8c0bdffc682cc0acd913c146`)
+ran the Cranelift in-process driver with the core C bootstrap runtime.
+The initial matrix exercised both extern spellings, with default and strict
+linking. All four positive controls printed `got 4`. All four negative
+builds exited 1, named the missing symbol and left no executable.
+
+The default linker can refuse fabrication before invoking the system linker.
+The strengthened negative test passed all four cases with an exact symbol
+on the diagnostic line, including that pre-link refusal. The shell guard
+self-test passed 33 assertions, including rejection of a warning and a
+different symbol with the same prefix.
+
+From src/compiler_rust run
+`cargo test -p simple-driver --test extern_alias_run_tests absent_extern::`.
+The self-hosted Stage 2 path still needs a rebuilt binary to qualify the
+bare attribute after the flat AST bridge change in 7e4ecad3a5a.

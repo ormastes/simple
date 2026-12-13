@@ -389,8 +389,12 @@ fn build_native_fixture(main: &Path, backend: &str, strict: bool) -> Output {
     let binary = dir.join("main");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).expect("repo root");
     let mut command = Command::new(seed());
-    command.current_dir(repo).env("SIMPLE_NATIVE_BUILD_RUST", "1");
-    if strict {
+    command.current_dir(repo).env("SIMPLE_NATIVE_BUILD_RUST", "1")
+        .env_remove("SIMPLE_BOOTSTRAP")
+        .env_remove("SIMPLE_ALLOW_INTERNAL_STUBS");
+    if !strict {
+        command.env_remove("SIMPLE_NO_STUB_FALLBACK").env_remove("SIMPLE_STRICT_FABRICATED_STUB_RATCHET");
+    } else {
         command.env("SIMPLE_NO_STUB_FALLBACK", "1").env("SIMPLE_STRICT_FABRICATED_STUB_RATCHET", "1");
     }
     command
@@ -641,4 +645,60 @@ fn main():
     let stderr = text(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
     assert!(stderr.contains("no tag-boxed representation for a bare function pointer"), "{stderr}");
+}
+
+// The bootstrap driver has a distinct in-process native path. Exercise the
+// same fixture pairs as extern_unimplemented_weak_stub_fabrication_spec.spl.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod absent_extern {
+    use super::*;
+
+    fn fixture(case: &str, strict: bool) -> (tempfile::TempDir, Output) {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("test/fixtures/extern_unimplemented_weak_stub")
+            .join(case)
+            .join("main.spl");
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.spl");
+        std::fs::copy(source, &main).unwrap();
+        let build = build_native_fixture(&main, "cranelift", strict);
+        (dir, build)
+    }
+
+    #[test]
+    fn implemented_symbols_return_real_values() {
+        for case in ["positive", "at_positive"] {
+            for strict in [false, true] {
+                let (dir, build) = fixture(case, strict);
+                assert!(build.status.success(), "{case} strict={strict}: {}", text(&build.stderr));
+                let output = Command::new(dir.path().join("main")).output().unwrap();
+                assert!(output.status.success(), "{case} strict={strict}: {:?}", output.status);
+                assert_eq!(text(&output.stdout).trim(), "got 4", "{case} strict={strict}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_symbols_fail_at_link_without_an_executable() {
+        for (case, missing) in [
+            ("negative", "lane_definitely_absent_probe"),
+            ("at_negative", "lane_definitely_absent_at_probe"),
+        ] {
+            for strict in [false, true] {
+                let (dir, build) = fixture(case, strict);
+                let log = format!("{}\n{}", text(&build.stdout), text(&build.stderr));
+                assert_eq!(build.status.code(), Some(1), "{case} strict={strict}: {log}");
+                let diagnosed = log.lines().any(|line| {
+                    (line.contains("undefined symbol") || line.contains("undefined reference")
+                        || line.contains("internal Simple symbol(s) have no implementation and would be fabricated as weak stubs"))
+                        && line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|token| token == missing)
+                });
+                assert!(diagnosed, "{case} strict={strict}: {log}");
+                assert!(!dir.path().join("main").exists(), "{case} strict={strict}: published a stub");
+            }
+        }
+    }
 }
