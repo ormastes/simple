@@ -19,7 +19,9 @@ use compiler.core.parser.{parser_error, parser_error_at, parser_parse_type, pars
 use compiler.core.parser_expr.{expr_is_arrow_update}
 use compiler.frontend.core.lexer.{lex_init_with_path, lex_source_byte_offset, lex_source_char_offset, lexer_state_take,
     lexer_state_install}
-use compiler.core.tokens.{TOK_EOF}
+use compiler.core.tokens.{TOK_EOF, TOK_IDENT, TOK_LT, TOK_LT_GENERIC, TOK_GT, TOK_ASSIGN, TOK_COMMA}
+use compiler.core.parser.{par_text_get, parser_tok_save, parser_tok_restore}
+use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_rollback}
 use compiler.core.parser_decls.{parse_module_body, parser_unsafe_annotation_present, parser_unsafe_annotation_caps, parser_unsafe_annotation_reason}
 use compiler.frontend.core.string_interpolation_expand.{
     parse_interpolation_fragment, parse_interpolation_fragment_at, parse_interpolation_fragment_formatted_at, interpolation_region_debug_flags, interpolation_literalize_region, interpolation_note_malformed_region,
@@ -2970,6 +2972,55 @@ fn convert_decl_method_fn(idx: i64, target_name: text) -> ParserFunction:
         base.span
     )
 
+fn bound_member_follows_v1() -> bool:
+    if par_kind_get() != TOK_IDENT: return false
+    val saved = lex_snapshot_save()
+    val (nums, txt) = parser_tok_save()
+    parser_advance()
+    val named = par_kind_get() == TOK_ASSIGN
+    lex_snapshot_rollback(saved)
+    parser_tok_restore(nums, txt)
+    named
+
+fn convert_equality_bound_v1(index: i64, span: Span) -> (Type, [ParserAssociatedBinding]):
+    var bindings: [ParserAssociatedBinding] = []
+    var positional: [Type] = []
+    val invalid = Type(kind: TypeKind.Error, span: span)
+    val owner = par_text_get()
+    if par_kind_get() != TOK_IDENT:
+        parser_error_at(span.line, span.col, "expected trait name before associated equality")
+        return (invalid, bindings)
+    parser_advance()
+    if par_kind_get() != TOK_LT and par_kind_get() != TOK_LT_GENERIC:
+        parser_error_at(span.line, span.col, "expected trait argument list")
+        return (invalid, bindings)
+    parser_advance()
+    while true:
+        val named = bound_member_follows_v1()
+        val member = par_text_get()
+        if named:
+            for prior in bindings:
+                if prior.member == member:
+                    parser_error_at(span.line, span.col, "duplicate associated type " + member)
+                    return (invalid, bindings)
+            parser_advance()
+            parser_advance()
+        if par_kind_get() == TOK_GT or par_kind_get() == TOK_EOF or par_kind_get() == TOK_COMMA or par_kind_get() == TOK_ASSIGN:
+            parser_error_at(span.line, span.col, "missing trait argument type")
+            return (invalid, bindings)
+        val target = convert_flat_type(parser_parse_type())
+        if named:
+            bindings.push(ParserAssociatedBinding(bound_index: index, member: member, target: target))
+        else:
+            positional.push(target)
+        if par_kind_get() != TOK_COMMA: break
+        parser_advance()
+    if par_kind_get() != TOK_GT or bindings.len() == 0:
+        parser_error_at(span.line, span.col, "invalid associated type equality")
+        return (invalid, bindings)
+    parser_advance()
+    (Type(kind: TypeKind.Named(owner, positional), span: span), bindings)
+
 fn convert_decl_function_type_params(idx: i64, span: Span) -> [ParserTypeParam]:
     val tp_names = decl_get_type_params(idx)
     val bound_rows = decl_get_type_param_constraints(idx)
@@ -2977,6 +3028,7 @@ fn convert_decl_function_type_params(idx: i64, span: Span) -> [ParserTypeParam]:
     var tpi = 0
     while tpi < tp_names.len():
         var bounds: [Type] = []
+        var associated_bindings: [ParserAssociatedBinding] = []
         var const_type: text? = None
         var has_default = false
         var default_type = Type(kind: TypeKind.Infer, span: span)
@@ -2998,10 +3050,16 @@ fn convert_decl_function_type_params(idx: i64, span: Span) -> [ParserTypeParam]:
                 val module_lexer = lexer_state_take()
                 lex_init_with_path(type_text, "")
                 parser_advance()
-                val bound_tag = parser_parse_type()
+                var converted_bound = Type(kind: TypeKind.Error, span: span)
+                if not is_default and bound.contains("="):
+                    val (owner, bindings) = convert_equality_bound_v1(bounds.len(), span)
+                    converted_bound = owner
+                    for binding in bindings:
+                        associated_bindings.push(binding)
+                else:
+                    converted_bound = convert_flat_type(parser_parse_type())
                 if par_kind_get() != TOK_EOF:
                     parser_error_at(span.line, span.col, "invalid generic trait bound: " + type_text)
-                var converted_bound = convert_flat_type(bound_tag)
                 lexer_state_install(module_lexer)
                 converted_bound.span = span
                 if is_default:
@@ -3015,7 +3073,8 @@ fn convert_decl_function_type_params(idx: i64, span: Span) -> [ParserTypeParam]:
             has_default: has_default,
             default: default_type,
             span: span,
-            const_type: const_type
+            const_type: const_type,
+            associated_bindings: associated_bindings
         ))
         tpi = tpi + 1
     fn_type_params
