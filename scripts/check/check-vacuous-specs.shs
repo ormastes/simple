@@ -13,6 +13,7 @@
 #   V3 TAUTOLOGY       expect(X).to_equal(X) — same expression both sides
 #   V4 WEAK_CONTAIN    to_contain("<=3 chars") as a block's only assertion
 #   V5 SHAPE_ONLY      block asserts only .len()/is_empty/truthiness, never content
+#   V7 MISSING_DOT     whitespace detaches a matcher from expect(...)
 #   V6 STUB_HELPER     block's only assertion routes to a fail("TODO") helper stub
 #
 # Tier B (inputs that never exercise the claimed failure mode: all-happy-path
@@ -367,7 +368,12 @@ function process_file(   i, s, raw, ind, in_doc, n, itstart, itindent, itname,
                 a = balanced_arg(s, q + 1)
                 if (G_end > 0) {
                     rest = substr(s, G_end + 1)
-                    if (match(rest, /^\.[a-z_]+\(/)) {
+                    # Without the dot, an adjacent matcher is not invoked on
+                    # the expectation. Only inspect text after its balanced
+                    # closing parenthesis, never strings inside the subject.
+                    if (rest ~ /^[ \t]+to_[a-z_]+[ \t]*\(/) {
+                        flag("V7_MISSING_DOT", CUR, j, "it=" itname " | detached matcher after expect(...)")
+                    } else if (match(rest, /^\.[a-z_]+\(/)) {
                         matcher = substr(rest, 2, RLENGTH - 2)
                         b = balanced_arg(rest, RSTART + RLENGTH)
                         if (matcher == "to_equal" || matcher == "to_be") {
@@ -728,6 +734,23 @@ describe "slow escaped single token":
         expect(actual).to_equal("9f2c41ab")
 EOF
 
+    mkdir -p "$st_dir/f23" "$st_dir/f24"
+    cat > "$st_dir/f23/detached_spec.spl" <<'EOF'
+describe "matcher syntax":
+    it "drops the matcher on a nested argument":
+        expect(encode(")")[0]) to_equal(5)
+    it "allows more than one space":
+        expect(actual)   to_be (expected)
+EOF
+    cat > "$st_dir/f24/attached_spec.spl" <<'EOF'
+describe "matcher syntax":
+    it "keeps live spellings and ignores quoted examples":
+        val hint = "expect(actual) to_equal(expected)"
+        expect(encode(") to_equal(")[0]).to_equal(5)
+        expect actual == expected
+        expect(actual).to eq(expected)
+EOF
+
     st_fail=0
     st_list=$(discover_specs "$st_dir") || { echo "selftest: fixture discovery failed"; return 1; }
     if discover_specs "$st_dir" "$st_dir/nonexistent" > "$st_dir/partial.list" 2>/dev/null ||
@@ -743,7 +766,7 @@ EOF
     # "was flagged" check regardless of whether V-codes were actually emitted.
     st_out=$(echo "$st_raw" | /usr/bin/grep -av '^#SCANNED' | /usr/bin/grep -av '^#FILE')
 
-    [ "$st_scanned" = "22" ] || { echo "selftest: expected 22 files scanned, got '$st_scanned'"; st_fail=1; }
+    [ "$st_scanned" = "24" ] || { echo "selftest: expected 24 files scanned, got '$st_scanned'"; st_fail=1; }
     echo "$st_out" | /usr/bin/grep -aq "V0_NO_ASSERT_FILE.*f9/quoted_assertion_spec.spl" || { echo "selftest: F9 quoted builtin text counted as a file assertion"; st_fail=1; }
     echo "$st_out" | /usr/bin/grep -aq "V1_ZERO_ASSERT.*f9/quoted_assertion_spec.spl" || { echo "selftest: F9 quoted builtin text counted as a block assertion"; st_fail=1; }
     echo "$st_out" | /usr/bin/grep -aq "V1_ZERO_ASSERT.*f10/quoted_helper_spec.spl" || { echo "selftest: F10 quoted helper text counted as delegation"; st_fail=1; }
@@ -805,11 +828,18 @@ EOF
         }
     done
 
+    if [ "$(echo "$st_out" | /usr/bin/grep -ac "V7_MISSING_DOT.*f23/detached_spec.spl")" -ne 2 ]; then
+        echo "selftest: F23 expected both detached matchers"; st_fail=1
+    fi
+    if echo "$st_out" | /usr/bin/grep -aq "f24/attached_spec.spl"; then
+        echo "selftest: F24 live assertions or quoted matcher text were flagged"; st_fail=1
+    fi
+
     if [ "$st_fail" -ne 0 ]; then
         echo "SELFTEST FAILED — detector is not trustworthy, refusing to scan"
         return 1
     fi
-    echo "selftest: 22/22 fixtures behaved correctly (F1,F3,F4,F6,F9,F10,F12,F15,F17,F19,F21 flagged; F2,F5,F7,F8,F11,F13,F14,F16,F18,F20,F22 clean)"
+    echo "selftest: 24/24 fixtures behaved correctly (F1,F3,F4,F6,F9,F10,F12,F15,F17,F19,F21,F23 flagged; F2,F5,F7,F8,F11,F13,F14,F16,F18,F20,F22,F24 clean)"
     return 0
 }
 
@@ -820,7 +850,7 @@ if ! run_selftest; then
 fi
 
 if [ "$SELFTEST" -eq 1 ]; then
-    echo "PASS — selftest only, 22 fixtures checked, 0 flagged in corpus"
+    echo "PASS — selftest only, 24 fixtures checked, 0 flagged in corpus"
     exit 0
 fi
 
