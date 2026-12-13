@@ -1,6 +1,6 @@
 # MSVC retention lost the matrix evidence and compiler candidate
 
-**Status:** FIXING — projected from `bug_db.sdn` status `fixing` on 2026-12-11; this record had no Status line.
+**Status:** OPEN pending native Windows producer evidence.
 
 Bug: `msvc_multidrive_retention_loses_stage2_evidence_2026_11_30` (P1).
 
@@ -49,3 +49,13 @@ with zero skips; the twelve unaffected earlier PASS results were held.
 External evidence: `C:/dev/phase4-checker-evidence/msvc-retention-20261130/`;
 original single-download evidence:
 `C:/dev/lanes/phase4-msvc-producer-evidence-20261130/combined-541a/`.
+
+### 2026-12-13 critical log ordering
+
+A six-directory matrix with a five-entry collection budget reproduced a
+missing Stage2 test log on Linux. Critical collection now copies the log and
+two progress files before walking the matrix. The regression fixture verifies
+that the log survives and the receipt still reports a partial capture.
+The two hidden retention directories have separate upload assertions so an
+unrelated diagnostic upload cannot mask a missing retention setting.
+Native Windows cross-drive upload and matrix execution still need verification.
