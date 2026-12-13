@@ -30,6 +30,7 @@ use compiler.driver.driver_entry_closure_core.{
     driver_resolve_closure_import_v1, driver_closure_native_owner_v1,
     driver_closure_import_specs_v1, driver_closure_importer_module_v1,
     driver_closure_original_sources_v2,
+    driver_required_bare_imports_v1, driver_missing_bare_import_error_v1,
     driver_entry_scan_cache_release
 }
 use compiler.driver.driver_preclosed_alias_authority_v2.{PreclosedAliasOriginalV2,
@@ -420,9 +421,8 @@ pub fn _native_build_entry_closure_chunked_v1(entry: text, source_dirs: [text],
 pub fn _native_build_entry_closure_capture_v2(entry: text, source_dirs: [text],
         library_mode: text, checkpoint_every: i64, capture_aliases: bool) -> NativeBuildClosureAliasWalkV2:
     # BFS the entry's import closure so --entry-closure compiles only reachable
-    # modules (one `main`), not every file in the --source dirs. Over-approximates
-    # safely: an unresolved `use` is skipped; a genuinely missing import still
-    # errors in the compile phase.
+    # modules (one `main`), not every file in the --source dirs. A missing
+    # selective bare import must be diagnosed before freezing the alias graph.
     # SCV freeze is an optional consistency/caching layer (a frozen,
     # content-addressed snapshot of the source tree). `_nb_scv_freeze_v1`
     # fails closed whenever there is no admitted source inventory to freeze
@@ -613,6 +613,8 @@ pub fn _native_build_entry_closure_capture_v2(entry: text, source_dirs: [text],
                 return NativeBuildClosureAliasWalkV2([], [], [])
             for row in captured.unwrap(): alias_originals.push(row)
         var import_index = 0
+        var bare_imports_checked = false
+        var required_bare_imports: [text] = []
         for mp in module_paths:
             val context = preclosed_alias_import_v2(importer_dir, importer_module, mp, walk_library_mode)
             val cache_key = context.cache_key
@@ -633,6 +635,16 @@ pub fn _native_build_entry_closure_capture_v2(entry: text, source_dirs: [text],
                         _cli_eprint("SOURCE_ROOT_AMBIGUOUS: import '{mp}' has competing numbered directories under '{directory}'")
                         return NativeBuildClosureAliasWalkV2([], [], [])
                 resolve_cache[cache_key] = rp
+            # Cached misses are directory-relative. A declaration belongs to
+            # this file, even when another file used the same spelling.
+            if rp == "" and import_index < authored_count and not mp.contains(".") and not originals.is_empty():
+                if not bare_imports_checked:
+                    required_bare_imports = driver_required_bare_imports_v1(originals[0].content)
+                    bare_imports_checked = true
+                val missing_error = driver_missing_bare_import_error_v1(required_bare_imports, mp, f)
+                if missing_error != "":
+                    _cli_eprint(missing_error)
+                    return NativeBuildClosureAliasWalkV2([], [], [])
             # Unit-aware admission (semantic_library_units.md §5 item 5): checked
             # on cache hits too, since the cache is keyed by importer DIRECTORY.
             if rp != "":
