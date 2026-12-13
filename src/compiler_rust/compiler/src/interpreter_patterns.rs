@@ -29,7 +29,7 @@ fn pattern_enum_name_matches(pattern_name: &str, value_name: &str) -> bool {
 /// Declared payload slot count of the user variant `enum_name.variant`, looked
 /// up in the module enums, then block-scoped, then global enums. `None` for
 /// Option/Result and for an enum whose definition is not visible here.
-fn declared_variant_arity(enum_name: &str, variant: &str, enums: &Enums) -> Option<usize> {
+pub(crate) fn declared_variant_arity(enum_name: &str, variant: &str, enums: Option<&Enums>) -> Option<usize> {
     if matches!(enum_name, "Option" | "Result") {
         return None;
     }
@@ -39,13 +39,13 @@ fn declared_variant_arity(enum_name: &str, variant: &str, enums: &Enums) -> Opti
             .find(|v| v.name == variant)
             .map(|v| v.fields.as_ref().map_or(0, |f| f.len()))
     };
-    if let Some(def) = enums.get(enum_name) {
+    if let Some(def) = enums.and_then(|defs| defs.get(enum_name)) {
         return arity(def);
     }
-    if let Some(n) = BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow().get(enum_name).and_then(|def| arity(def))) {
+    if let Some(n) = BLOCK_SCOPED_ENUMS.with(|cell| cell.try_borrow().ok()?.get(enum_name).and_then(|def| arity(def))) {
         return Some(n);
     }
-    GLOBAL_ENUMS.with(|cell| cell.borrow().get(enum_name).and_then(|def| arity(def)))
+    GLOBAL_ENUMS.with(|cell| cell.try_borrow().ok()?.get(enum_name).and_then(|def| arity(def)))
 }
 
 /// Does the user enum `enum_name` declare its own `Some` or `None` variant?
@@ -705,7 +705,7 @@ pub(crate) fn pattern_matches(
                                 _ => false,
                             };
                             if let Some(declared) =
-                                declared_variant_arity(ve, vv, enums).filter(|d| shape_agrees(*d))
+                                declared_variant_arity(ve, vv, Some(enums)).filter(|d| shape_agrees(*d))
                             {
                                 if declared != patterns.len() {
                                     return Err(CompileError::Semantic(format!(
