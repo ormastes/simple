@@ -374,20 +374,147 @@ fn run_native_fixture(main: &Path) -> (u32, String) {
 }
 
 fn run_native_fixture_with_backend(main: &Path, backend: &str) -> (u32, String) {
-    let dir = main.parent().expect("source root");
-    let binary = dir.join("main");
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).expect("repo root");
-    let build = Command::new(seed()).current_dir(repo)
-        .env("SIMPLE_NATIVE_BUILD_RUST", "1")
-        .args(["native-build", "--backend", backend, "--runtime-bundle", "core-c-bootstrap", "--threads", "1", "--source"])
-        .arg(dir).arg("--cache-dir").arg(dir.join("cache")).args(["--entry-closure", "--entry"]).arg(&main).arg("--output").arg(&binary)
-        .output().expect("build executable");
+    let binary = main.with_file_name("main");
+    let build = build_native_fixture(main, backend, false);
     assert!(build.status.success(), "{}", text(&build.stderr));
     let child = Command::new(binary).stdout(Stdio::piped()).spawn().expect("launch executable");
     let pid = child.id();
     let output = child.wait_with_output().expect("native output");
     assert!(output.status.success());
     (pid, text(&output.stdout))
+}
+
+fn build_native_fixture(main: &Path, backend: &str, strict: bool) -> Output {
+    let dir = main.parent().expect("source root");
+    let binary = dir.join("main");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).expect("repo root");
+    let mut command = Command::new(seed());
+    command.current_dir(repo).env("SIMPLE_NATIVE_BUILD_RUST", "1");
+    if strict {
+        command.env("SIMPLE_NO_STUB_FALLBACK", "1").env("SIMPLE_STRICT_FABRICATED_STUB_RATCHET", "1");
+    }
+    command
+        .args(["native-build", "--backend", backend, "--runtime-bundle", "core-c-bootstrap", "--threads", "1", "--source"])
+        .arg(dir).arg("--cache-dir").arg(dir.join("cache")).args(["--entry-closure", "--entry"]).arg(main).arg("--output").arg(binary)
+        .output().expect("build executable")
+}
+
+#[test]
+fn native_glob_rejects_a_private_runtime_alias() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn module_pid() -> i64\n";
+    for (tag, uses, facade) in [
+        ("direct_private_glob", "use defs.*", ""),
+        ("cached_private_glob", "use facade.{helper}\nuse defs.*", "use defs.*\n\npub fn helper() -> i64:\n    1\n"),
+        ("forwarded_private_glob", "use facade.*", "export use defs.{module_pid}\n"),
+    ] {
+        let source = format!("{uses}\n\nfn main():\n    val a = module_pid()\n    print \"a={{a}};\"\n");
+        for backend in ["cranelift", "llvm"] {
+            let main = write_files(&format!("native_{tag}_{backend}"), &[
+                ("defs.spl", defs), ("facade.spl", facade), ("main.spl", &source),
+            ]);
+            let build = build_native_fixture(&main, backend, true);
+            let stderr = text(&build.stderr);
+            assert!(!build.status.success(), "{tag} {backend}: private alias reached the linker");
+            assert!(
+                stderr.contains("extern alias 'module_pid' is outside this module's scope"),
+                "{tag} {backend}: {stderr}"
+            );
+            assert!(!main.with_file_name("main").exists(), "{tag} {backend}: unexpected executable");
+        }
+    }
+}
+
+#[test]
+fn native_glob_uses_the_public_runtime_alias() {
+    let hidden = "@extern(\"runtime\", \"rt_time_now_unix_micros\")\nfn module_pid() -> i64\n";
+    let exposed = "@extern(\"runtime\", \"rt_getpid\")\npub fn module_pid() -> i64\n";
+    let bridge = "use hidden.{module_pid}\n\npub fn helper() -> i64:\n    module_pid()\n";
+    let source = r#"use bridge.{helper}
+use exposed.*
+use hidden.*
+
+fn main():
+    val pid = module_pid()
+    val clock = helper()
+    print "pid={pid}; clock={clock > 100000000};"
+"#;
+    for backend in ["cranelift", "llvm"] {
+        let main = write_files(&format!("native_runtime_globs_{backend}"), &[
+            ("hidden.spl", hidden), ("exposed.spl", exposed), ("bridge.spl", bridge), ("main.spl", source),
+        ]);
+        let (pid, stdout) = run_native_fixture_with_backend(&main, backend);
+        assert!(stdout.contains(&format!("pid={pid}; clock=true;")), "{backend}: {stdout}");
+    }
+}
+
+#[test]
+fn native_selective_imports_can_reach_the_private_runtime_alias() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn module_pid() -> i64\n";
+    let bridge = "use defs.{module_pid, module_pid as renamed_pid}\n\npub fn helper() -> i64:\n    module_pid()\n";
+    let source = r#"use bridge.{helper}
+use defs.{module_pid, module_pid as renamed_pid}
+
+fn main():
+    val direct = module_pid()
+    val renamed = renamed_pid()
+    val nested = helper()
+    print "pid={direct}; same={direct == renamed and direct == nested};"
+"#;
+    for backend in ["cranelift", "llvm"] {
+        let main = write_files(&format!("native_selected_alias_{backend}"), &[
+            ("defs.spl", defs), ("bridge.spl", bridge), ("main.spl", source),
+        ]);
+        let (pid, stdout) = run_native_fixture_with_backend(&main, backend);
+        assert!(stdout.contains(&format!("pid={pid}; same=true;")), "{backend}: {stdout}");
+    }
+}
+
+#[test]
+fn native_selective_reexport_replays_cached_private_metadata() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn module_pid() -> i64\n";
+    let facade = "export use defs.{module_pid}\n";
+    let first = "use defs.{module_pid}\n\npub fn one() -> i64:\n    module_pid()\n";
+    let second = "use facade.{module_pid}\n\npub fn two() -> i64:\n    module_pid()\n";
+    let source = r#"use first.{one}
+use second.{two}
+use facade.{module_pid}
+
+fn main():
+    val pid = module_pid()
+    print "pid={pid}; same={pid == one() and pid == two()};"
+"#;
+    for backend in ["cranelift", "llvm"] {
+        let main = write_files(&format!("native_recached_alias_{backend}"), &[
+            ("defs.spl", defs), ("facade.spl", facade), ("first.spl", first), ("second.spl", second),
+            ("main.spl", source),
+        ]);
+        let (pid, stdout) = run_native_fixture_with_backend(&main, backend);
+        assert!(stdout.contains(&format!("pid={pid}; same=true;")), "{backend}: {stdout}");
+    }
+}
+
+#[test]
+fn native_reexport_glob_cannot_rename_a_private_alias_to_a_public_namesake() {
+    let defs = "@extern(\"runtime\", \"rt_time_now_unix_micros\")\nfn module_pid() -> i64\n";
+    let exposed = "@extern(\"runtime\", \"rt_getpid\")\npub fn module_pid() -> i64\n";
+    let inner = "export use defs.{module_pid}\n";
+    let source = "use exposed.*\nuse facade.*\n\nfn main():\n    print \"pid={hidden_pid()};\"\n";
+    for provider in ["defs", "inner"] {
+        let facade = format!("export use {provider}.{{module_pid as hidden_pid}}\n");
+        for backend in ["cranelift", "llvm"] {
+            let main = write_files(&format!("native_private_rename_{provider}_{backend}"), &[
+                ("defs.spl", defs), ("inner.spl", inner), ("facade.spl", &facade),
+                ("exposed.spl", exposed), ("main.spl", source),
+            ]);
+            let build = build_native_fixture(&main, backend, true);
+            assert!(!build.status.success(), "{provider} {backend}: private alias reached the linker");
+            let stderr = text(&build.stderr);
+            assert!(
+                stderr.contains("extern alias 'hidden_pid' is outside this module's scope"),
+                "{provider} {backend}: {stderr}"
+            );
+        }
+    }
 }
 
 #[test]

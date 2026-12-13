@@ -986,6 +986,7 @@ pub(crate) fn build_import_map(
         },
         Extern {
             name: String,
+            public: bool,
             /// Link symbol: the `@extern("runtime", "sym")` target, else `name`.
             link: String,
         },
@@ -1236,7 +1237,7 @@ pub(crate) fn build_import_map(
                     simple_parser::ast::Node::Extern(e) => {
                         let link = crate::hir::lower::module_lowering::extern_attribute_link_target(&e.attributes)
                             .unwrap_or_else(|| e.name.clone());
-                        items.push(ItemSummary::Extern { name: e.name.clone(), link });
+                        items.push(ItemSummary::Extern { name: e.name.clone(), public: e.visibility.is_public(), link });
                     }
                     simple_parser::ast::Node::ExternClass(ec) => {
                         let methods = ec
@@ -1584,8 +1585,16 @@ pub(crate) fn build_import_map(
                         &mut fn_return_types,
                     );
                 }
-                ItemSummary::Extern { name, link } => {
-                    raw_to_mangled.entry(name).or_default().push(link);
+                ItemSummary::Extern { name, public, link } => {
+                    if link == name {
+                        raw_to_mangled.entry(name).or_default().push(link);
+                    } else if public {
+                        owner_sets.entry(prefix.clone()).or_default()
+                            .entry(name.clone()).or_default().insert(link.clone());
+                        raw_to_mangled.entry(name).or_default().push(link);
+                    }
+                    // A private alias binds through selective HIR imports.
+                    // A build-wide bare fallback would publish it to every unit.
                 }
                 ItemSummary::ExternClass { methods } => {
                     for (raw, bare, mangled, arity) in methods {
