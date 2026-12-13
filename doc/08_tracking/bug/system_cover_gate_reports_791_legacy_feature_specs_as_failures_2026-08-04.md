@@ -207,3 +207,18 @@ Direct Cranelift probes of the production refusal branch, combiner and
 classifier with reduced request and checkpoint types passed with zero and
 two rejections. The full isolated runner fixture remains unrun. No cover
 annotations, exemption entries or gate criteria changed.
+
+## Test database follow-up
+
+The runner preserved admission failures separately, but the database
+projection converted rejected rows to failed test executions. It now
+excludes unexecuted coverage rows and counts only retained database rows.
+A fully rejected selection skips ordinary database publication. Explicit
+trace requests still require validation. The gate and exemption list are
+unchanged. Admission helpers are public so the independent fixture can
+import them.
+
+Direct compiler-library evaluation reproduced the private import error
+and the extra database row. With the fix, a mixed record round-tripped
+with the real failures intact and a rejected selection produced zero
+database rows and exit status 2. The full runner fixture remains unrun.
