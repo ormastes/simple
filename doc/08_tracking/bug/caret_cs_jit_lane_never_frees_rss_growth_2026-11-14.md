@@ -252,3 +252,32 @@ macOS arm64, peak RSS, flag 0 vs 3:
 Hello world, read-after-array-death and src/app/info give identical output with
 the flag on and off. `cs` is still built without the flag; turning it on is the
 next step.
+
+### 2026-12-13: lifted lambdas instrumented (review follow-up)
+
+- Review finding: lifted lambdas ended with `end_function()` and skipped the
+  RC pass, but `_mir_optimize_closures_v1` can rewrite a known-target closure
+  call into a direct `Source` call, whose caller then adopts the result and
+  skips retaining the arguments. Fix: `native_text_rc_v1`
+  (`array_move/rc_retain_v1.spl`) is the single RC entry point, called for
+  function bodies and for every lifted lambda
+  (`_MirLoweringExpr/switch_operators_calls.spl`). The pass also copies
+  `func.locals` before adding its slots instead of pushing into the input.
+- Repro status: on the tested shapes (`\x: x` called with a fresh
+  `to_string()` and then overwritten; `\x: out.push(x)` in a loop) the
+  rewrite never fired. Trace probes at the devirtualisation site printed
+  nothing for them or for `test/fixtures/native_capturing_lambda_values`.
+  Direct calls were beta-reduced before MIR, and the reassigned-`var` forms
+  stayed indirect. So there was no observed use-after-free before the fix;
+  the fix makes the invariant hold by construction.
+- Spec `test/01_unit/compiler/mir/native_rc_level3_spec.spl`, fixture
+  `test/fixtures/native_rc_level3/main.spl`, run at level 3 under
+  MallocScribble/MallocGuardEdges: array counts, an element read out of a dead
+  array, and both lambda shapes. Like the other native RC specs, it fails when
+  `SIMPLE_NATIVE_COMPILER` is unset.
+- Results at levels 2 and 3: to_string 1M/2M uses 1.5 MB at both levels.
+  `[text]` 20k/40k uses 1.8 MB at level 3; level 2 does not count arrays.
+  Hello world runs. src/app/info gives identical output with the flag on and
+  off. A full `cs` build at level 3 compiled all 1063 objects; the earlier
+  HIR/MIR errors did not recur. It stopped at link on `_rt_package_chmod`, a
+  runtime-bundle/source mismatch with no RC involvement.
