@@ -1,0 +1,28 @@
+# Reference streams verified with host xz in raw LZMA2 mode.
+use std.spec.*
+use std.common.compress.lzma2_xz_format.{lzma2_decode_stream}
+
+describe "LZMA2 dictionary resets inside one stream":
+    it "restarts literal and position contexts at a compressed dictionary reset":
+        val stream: [u8] = [1, 0, 0, 90, 224, 0, 114, 0, 11, 93, 0, 48, 152, 136, 152, 62, 213, 62, 111, 80, 128, 0, 0]
+        expect(lzma2_decode_stream(stream).unwrap()).to_equal(("Z" + "abcde".repeat(23)).bytes())
+
+    it "preserves prior output while restarting at a stored dictionary reset":
+        val stream: [u8] = [1, 0, 0, 90, 1, 0, 3, 0, 0, 0, 0, 192, 0, 114, 0, 11, 93, 0, 48, 152, 136, 152, 62, 213, 62, 111, 80, 128, 0, 0]
+        var expected: [u8] = [90, 0, 0, 0, 0]
+        for byte in "abcde".repeat(23).bytes():
+            expected.push(byte)
+        expect(lzma2_decode_stream(stream).unwrap()).to_equal(expected)
+
+    it "discards the last byte of the previous dictionary when choosing literal probabilities":
+        val stream: [u8] = [1, 0, 0, 90, 224, 0, 169, 0, 23, 93, 0, 32, 150, 125, 38, 93, 171, 140, 122, 158, 144, 174, 148, 44, 196, 4, 112, 59, 50, 246, 253, 128, 0, 0, 0]
+        val text_data = "AZ\tgh\txY\tz!AZ\tqq\t".repeat(10)
+        expect(lzma2_decode_stream(stream).unwrap()).to_equal(("Z" + text_data).bytes())
+
+    it "allows a one-byte repeat only while the preceding dictionary is live":
+        # A stored Q followed by a short repeat at distance one.
+        # 0xc0 retains the dictionary. 0xe0 clears it before the repeat.
+        val retained: [u8] = [1, 0, 0, 81, 192, 0, 0, 0, 4, 93, 0, 191, 255, 252, 0, 0]
+        val cleared: [u8] = [1, 0, 0, 81, 224, 0, 0, 0, 4, 93, 0, 191, 255, 252, 0, 0]
+        expect(lzma2_decode_stream(retained).unwrap()).to_equal("QQ".bytes())
+        expect(lzma2_decode_stream(cleared).is_err()).to_equal(true)
