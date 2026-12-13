@@ -1,7 +1,7 @@
 # SMF `EnumDef` serializes variant NAMES only — arity, types, field names and discriminants are dropped
 
 - **Filed:** 2026-08-21
-- **Status:** wait-verify (2026-12-03 re-verified, writer spec 3/3; close blocked by `check-bug-close-evidence.shs`, which needs a distinct prevention spec) — fixed by b5821b5daa2; reader path deleted with monomorphization; see last section
+- **Status** Fixed and verified on 2026-12-13. The final section records the independent wire-format regression.
 - **Severity:** medium (silent metadata loss across a module boundary)
 - **Area:** `src/compiler/80.driver/smf_serialization.spl`,
   `src/compiler/40.mono/monomorphize/deferred_deserialize.spl`,
@@ -189,3 +189,17 @@ the close gate still needs a second, distinct existing `_spec.spl`:
 - **Status:** `wait-verify`
 - `test/01_unit/compiler/linker/smf_enum_def_payload_writer_spec.spl`: 3/3 PASS (`--mode=interpreter`).
 - Pending: a second distinct existing `EnumDef` prevention `_spec.spl` to satisfy `check-bug-close-evidence.shs`.
+
+## 2026-12-13 verification on Linux aarch64
+
+The original writer spec passed 3/3 on 2026-12-08. The new
+`test/01_unit/compiler/linker/smf_enum_def_wire_order_spec.spl` compares
+all 112 bytes of a unit variant and a named-field variant against an
+independent ENV2 record. It checks the field position and the signed
+little-endian encodings of -257 and 258. A separate Python struct encoding
+agreed with the expected bytes.
+
+The standalone runner from `8ae6fa5f8144` selected admitted self-hosted
+Stage 2 `20c3a4a7795e` in interpreter mode against checkout `51473ac787f`.
+The new spec reported `executed=1 passed=1 failed=0 blocked=0 dropped=0`.
+This covers the surviving writer. The reader was removed in `200a05f5bc8`.
