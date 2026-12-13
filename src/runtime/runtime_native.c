@@ -8323,9 +8323,35 @@ int64_t rt_string_split_limit(int64_t value, int64_t delimiter, int64_t limit) {
         SplArray* parts = rt_array_new(limit);
         if (!parts) return rt_core_nil();
         uint64_t start = 0;
-        while (start < (uint64_t)s_len && parts->len < limit - 1) {
-            rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, 1));
-            start++;
+        int64_t taken = 0;
+        while (start < (uint64_t)s_len && taken < limit - 1) {
+            uint8_t lead = (uint8_t)s_data[start];
+            uint64_t width = 1;
+            if (lead >= 0xc2 && lead <= 0xdf && start + 2 <= (uint64_t)s_len) {
+                uint8_t b1 = (uint8_t)s_data[start + 1];
+                if (b1 >= 0x80 && b1 <= 0xbf) {
+                    width = 2;
+                }
+            } else if (lead >= 0xe0 && lead <= 0xef && start + 3 <= (uint64_t)s_len) {
+                uint8_t b1 = (uint8_t)s_data[start + 1];
+                uint8_t b2 = (uint8_t)s_data[start + 2];
+                if (b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf &&
+                        !(lead == 0xe0 && b1 < 0xa0) && !(lead == 0xed && b1 > 0x9f)) {
+                    width = 3;
+                }
+            } else if (lead >= 0xf0 && lead <= 0xf4 && start + 4 <= (uint64_t)s_len) {
+                uint8_t b1 = (uint8_t)s_data[start + 1];
+                uint8_t b2 = (uint8_t)s_data[start + 2];
+                uint8_t b3 = (uint8_t)s_data[start + 3];
+                if (b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf &&
+                        b3 >= 0x80 && b3 <= 0xbf &&
+                        !(lead == 0xf0 && b1 < 0x90) && !(lead == 0xf4 && b1 > 0x8f)) {
+                    width = 4;
+                }
+            }
+            rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, width));
+            start += width;
+            taken++;
         }
         rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, (uint64_t)s_len - start));
         return (int64_t)(uintptr_t)parts;
