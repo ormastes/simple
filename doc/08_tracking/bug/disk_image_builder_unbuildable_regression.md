@@ -1,10 +1,10 @@
 # BUG: os.port.disk_image builder is unbuildable (both interp and native paths)
-## Open 2026-09-16 — needs owner triage
+## Original report from 2026-09-16
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** open
+**Status:** fixed on release/1.0.0, verified 2026-12-13
 **Severity:** high (blocks building any SimpleOS FAT disk image from Simple)
 **Component:** compiler (interp semantic + LLVM native codegen) / `os.port.disk_image`
 **Found:** 2026-07-08, staging a clang hello ELF onto a FAT32 image
@@ -144,3 +144,20 @@ This test uses a disposable six-source Git checkout and stops at object emission
 An independent executable build with two file workers and an explicit runtime
 archive stopped before linking. The worker treated `--runtime-path` as a source
 file and reported no MIR verdict. Native image generation remains unverified.
+
+## 2026-12-13 Linux executable and payload verification
+
+The self-hosted Stage 2 compiler linked the real builder with the default
+hosted runtime using LLVM and one thread. The resulting program printed
+`IMAGE_OK`. The new native system test passed with stub fallback disabled.
+It verified the 1 MiB length, signature, FAT headers, 8.3 filename, first
+cluster, length and the bytes of the payload. Two focused unit examples
+passed through the compiler-library interpreter, covering the default
+nested payload list and the flat 8.3 entry.
+
+The explicit-runtime two-worker failure is separate. The process trace
+showed the parent received `native-build`, but both children started with
+`--runtime-path` as their first argument. See
+[the worker routing report](stage2_file_worker_compiled_argv_route_2026-12-08.md).
+The single-thread result establishes that the builder can compile, link and
+generate a flat image. It does not verify the repaired multi-worker route.
