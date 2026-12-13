@@ -100,3 +100,22 @@ describe "interpreter index store keeps a real value":
         val dep_src = "var dep_slot: [i64] = [0]\n\npub fn dep_bump() -> i64:\n    dep_slot[0] = dep_slot[0] + 1\n    dep_slot[0]\n\npub fn dep_read() -> i64:\n    dep_slot[0]\n"
         val entry_src = "use is_dep.\{dep_bump, dep_read\}\n\nfn main() -> i64:\n    dep_bump()\n    dep_bump()\n    dep_read() - 1\n"
         expect(is_run_importing(entry_src, dep_src, "is_dep")).to_equal("int:1")
+
+# Prevention: an imported module's function runs under module_context, which
+# must share the caller's Environment. A copied env dropped every write the
+# owner made to its own globals (scalar, element or whole-array) on return.
+describe "imported module globals keep owner writes across calls":
+    it "scalar global":
+        val d = "var dn: i64 = 0\n\npub fn dbump() -> i64:\n    dn = dn + 1\n    dn\n\npub fn dread() -> i64:\n    dn\n"
+        val e = "use is_dep.\{dbump, dread\}\n\nfn main() -> i64:\n    dbump()\n    dbump()\n    dread()\n"
+        expect(is_run_importing(e, d, "is_dep")).to_equal("int:2")
+
+    it "element store seen by the next call":
+        val d = "var ds: [i64] = [0]\n\npub fn dbump() -> i64:\n    ds[0] = ds[0] + 1\n    ds[0]\n"
+        val e = "use is_dep.\{dbump\}\n\nfn main() -> i64:\n    val a = dbump()\n    val b = dbump()\n    a * 10 + b\n"
+        expect(is_run_importing(e, d, "is_dep")).to_equal("int:12")
+
+    it "whole-array rebind":
+        val d = "var ds: [i64] = [0]\n\npub fn dset():\n    ds = [5]\n\npub fn dread() -> i64:\n    ds[0]\n"
+        val e = "use is_dep.\{dset, dread\}\n\nfn main() -> i64:\n    dset()\n    dread()\n"
+        expect(is_run_importing(e, d, "is_dep")).to_equal("int:5")
