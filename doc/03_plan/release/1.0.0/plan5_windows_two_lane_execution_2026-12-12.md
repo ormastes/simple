@@ -197,3 +197,31 @@ IDs are assignments, not active claims. Last-claim is historical at the pin. Tit
 - Pinned sharded bug DB `doc/08_tracking/bug/db`, legacy `bug_db.sdn`, official counter `scripts/check/bug-db-shard.shs`; TODO DB `doc/08_tracking/todo/todo_db.sdn`.
 - `unresolved_todo_bug_resolution_plan_2026-12-11.md`, `inputs_2026-12-07/platform_debt_index.sdn`, `unresolved_todo_bug_verification_review_2026-12-11.md`, `unresolved_todo_bug_register_current_2026-12-12.sdn`. Planning context is subordinate to pinned tracker and owner criteria.
 - Full status-nonterminal snapshot before validity filtering: 938 bugs + 416 TODOs = 1,354 rows. Reported primary assignments after excluding the invalid Windows T32 row: Linux 841/347; Windows 57/32; macOS 18/12; residual 21/25; excluded invalid Windows row 1/0. Refresh against current release before execution; reconcile every new/removed/reopened/status-changed ID and preserve live ownership.
+
+## Status 2026-12-13
+
+PR states verified merged via `gh pr view` (#16506, #16517, #16529, #16530, #16566, #16570, #16574, #16577, #16580, #16588).
+
+**Closed by evidence:** 15 of the plan's 57 bug rows: 14 via PRs #16506 (5, prevention specs), #16517 (7), #16529 (1), #16530 (1), plus the sdoctest bug closed by another session. TODOs closed: 0 of 32.
+
+**Landed, verification-pending** (no qualified native artifact yet):
+- #16566: TODO 1156 path normaliser tests.
+- #16574: six seed externs map MSYS `/tmp`; repro 1/1 and prevention 2/2 pass on a Rust seed (debug build) at `d5727477eb79`, recorded by #16577.
+- #16580: TODO 934(d) Windows cache-host authority, 10 of 22 functions (the other 12 are -1 in C too); 934(c) still open.
+- #16588: TODO 984 re-scoped: ABI already fixed 2026-10-20; owned-capsule Windows test 1/1; Rust twins and fallback removal remain.
+
+**Re-scoped:** #16570 `cargo_test_lib_129` umbrella -> 8 new open bugs (fresh Windows run: 5852 pass / 11 fail); umbrella left open.
+
+**TODO 949:** measured 354 s / 343 s, 4/4 pass. PowerShell launches are only ~28% of script time (61 launches, ~89 s); the rest is the MSYS fork-heavy merge loop. No safe speedup; no change; left open.
+
+**Blocker:** Phase 2 (qualified Stage 2) is refused by tree-RSS admission (needs ~85 GB available; host has ~50 GB because a kernel paged-pool leak holds ~50 GB). Needs a host reboot (not yet authorized). Unblocks ~12 TODOs (936, 948, 347, 726, 767, 862, 919, 929, 931, 941, 904, 1152) and ~10 native-evidence bugs.
+
+**Owner/hardware items:** 973, 297, 299, 300, 475 (D3D adapter, SSH grant, credential store), timing-budget bugs, 934(c) compiler owner, 984 Rust-twin design.
+
+**Next steps (estimates):**
+| Step | Estimate |
+|---|---|
+| Host reboot | ~5 min |
+| Phase 2 build | hours (unmeasured) |
+| TODO closes after Phase 2 | ~1-2 h |
+| Native bug closes | ~10 min each |
