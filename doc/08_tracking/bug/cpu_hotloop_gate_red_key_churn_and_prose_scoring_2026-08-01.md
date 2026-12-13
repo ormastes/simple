@@ -540,3 +540,40 @@ The behavioral tests used the compiler-library interpreter. TODO 1266
 retains native verification and broader occlusion coverage. The occlusion
 suite exceeded the 40-second probe budget after its first case. Some of
 its layouts compute content sizes before minimum window clamping.
+
+## Gate acceptance record
+
+Astra reviewed the shared infrastructure scope and implementation at
+`f84b7529906fbf87cfef2a5609f24d9859cfb873`. Release verification remains in TODO 1266.
+The v2 policy returned `allowed_common_global` for this gate.
+
+The Linux x86_64 compiler-library interpreter ran
+`test/03_system/app/ui/feature/cpu_hotloop_gate_spec.spl` with SIMPLE_LIB=src.
+The runner SHA-256 was `a46ddd4379e5249e9c30e37046bcdb3cb5a9a61b44454b6bf66dd57fef1c458d`.
+The following scenario verdicts omit terminal colors and debug messages.
+
+```text
+CPU-lane hot-loop enforcement gate (design §6.1 / plan W2)
+  ✓ has a gate script
+  ✓ has a checked-in designated hot-path file set covering the real CPU hot paths
+  ✓ documents the four violation classes (LOOP / BYTE / SUBSTR / CHAIN)
+  ✓ documents the recursion blind spot instead of pretending coverage
+  ✓ supports a baseline ratchet with update, file-list and baseline overrides
+  ✓ reports machine-readable key=value status lines
+  ✓ keeps a content-keyed baseline (COUNT<TAB>CLASS<TAB>file<TAB>text, no line numbers)
+  ✓ flags a fresh unannotated per-element loop (LOOP)
+  ✓ flags an idiomatic .for_each/.map/.each escape chain (CHAIN)
+  ✓ flags a multi-line parenthesized loop condition (LOOP, colon on a later line)
+  ✓ keys each multi-line loop header distinctly instead of collapsing to `while (`
+  ✓ flags byte indexing when the [u8] declaration is in the same file (BYTE)
+  ✓ does not leak a [u8] name into another designated file
+  ✓ ignores prose inside triple-quoted docstrings while still flagging real loops after them
+  ✓ passes a clean fixture (loop annotated on its header + a loop-free fn)
+  ✓ exempts a loop annotated on its HEADER line (new=0)
+  ✓ does NOT exempt a loop when the annotation sits on the def line (new=1)
+  ✓ keeps counting a loop when prose or a string mentions the waiver
+  ✓ ratchets clean when a baselined loop moves and gains an inline comment (new=0)
+  ✓ ratchets clean on the real designated file set (baseline == current, new=0)
+
+20 examples, 0 failures
+```
