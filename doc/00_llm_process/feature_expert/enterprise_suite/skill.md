@@ -44,7 +44,7 @@ Master plan:
 | Module | Files | Notes |
 |---|---|---|
 | `enterprise_sale/foundation.spl` (6 fns) | frozen contracts | `role_allows`, and the **executable** closed reason set `reason_set()` / `reason_allowed()`. Specs assert set membership by CALLING these, never by grepping prose. |
-| `enterprise_sale/goods_sale.spl` (13) | orders, stock ledger, balanced journal |
+| `enterprise_sale/goods_sale.spl` (15) | orders, stock ledger, balanced journal; `sale_place_order_lines` books one multi-line order (per-line tax), which `quote.spl` `quote_accept` uses for a quote of several lines (WP-17) |
 | `enterprise_booking/booking.spl` (14) | resources, holds, confirm/cancel/no-show, `ranges_overlap` |
 | `enterprise_restaurant/restaurant.spl` (15) | table sessions, line transitions, bill close |
 | `enterprise_payment/payment.spl` (11) | intents, `provider_verify` boundary |
