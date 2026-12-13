@@ -697,3 +697,12 @@ The workflow command ran eight fixtures and scanned 1,798 core files with
 zero new violations and zero stale entries. The 11-entry baseline is unchanged.
 A focused wiring fixture detected the guard as orphaned when the workflow
 command was removed. Other exemptions remain open.
+
+## Browser pin and ledger contract
+
+Removed the obsolete browser exemption. The checker now rejects empty
+inventories with exit 2 and validates retained source hashes and evidence
+bindings. Required CI includes both fixture and spec paths in sparse checkout.
+The workflow command verified one pinned case in an isolated checkout with
+zero executed cases. Browser execution remains outside this contract.
+Other exemptions remain open.
