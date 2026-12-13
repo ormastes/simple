@@ -21,6 +21,7 @@ use compiler.backend.llvm_target.{LlvmTargetConfig}
 use compiler.backend.llvm_backend_tools.{compile_ir_to_object, extract_symbols_nm, llc_available}
 use compiler.backend.llvm_capability.{find_archive_portable, find_nm_portable, find_objcopy_portable, find_objdump_portable}
 use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
+use compiler.backend.simple_core_runtime_archive.{hosted_simple_core_archive_v1, hosted_simple_core_bundle_v1, hosted_simple_core_snapshot_v1, HostedSimpleCoreSnapshot}
 use compiler.backend.runtime_compiler.{compile_runtime_objects, runtime_object_profile_v1, runtime_select_c_profile_v1, runtime_core_c_target_os_v1, runtime_core_c_host_targeted_link_v1, runtime_core_c_platform_link_flags_v1, runtime_core_c_openssl_headers_present_v1, runtime_host_libsystemd_link_flags_v1, runtime_host_libsystemd_present_v1, cleanup_runtime_objects, find_c_compiler, hosted_c_compiler_plan, _get_temp_dir, _obj_ext, _is_windows, _is_mingw, _is_msvc_cc}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -245,6 +246,29 @@ fn llvm_completed_link_artifact_v3(result: Result<NativeLinkSuccessV1, text>) ->
         case Err(message): Err(message)
 
 pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, options: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
+    val bundle = if options.runtime_bundle != "": options.runtime_bundle else: env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+    val stage4 = (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") == "1"
+    val use_core = not stage4 and hosted_simple_core_bundle_v1(bundle)
+    val archive_policy = (env_get("SIMPLE_RUNTIME_OWNER_POLICY") ?? "") != ""
+    val pin = (env_get("SIMPLE_SIMPLE_CORE_PATH") ?? "") != "" or (env_get("SIMPLE_CORE_RUNTIME_PATH") ?? "") != ""
+    if use_core and archive_policy and pin:
+        return Err("simple-core archive pin conflicts with runtime-owner family archives")
+    val source = if use_core and not archive_policy: hosted_simple_core_archive_v1()? else: ""
+    val snapshot = hosted_simple_core_snapshot_v1(source, _get_temp_dir())?
+    val result = link_llvm_native_admitted_v2(user_objects, output, options, source, snapshot)
+    if snapshot.path != "":
+        val retain = llvm_should_retain_link_inputs_v1(output, result.is_ok(), false)
+        val command = output + ".link-command.txt"
+        if not retain or not file_exists(command) or not file_read(command).contains(snapshot.path):
+            dir_remove_all(snapshot.directory)
+        if result.is_ok() and file_hash_sha256_or_shell(source) != snapshot.digest:
+            if not remove_file_if_exists(result.unwrap().output_path):
+                return Err("simple-core archive changed and linked output cleanup failed: {output}")
+            return Err("simple-core runtime archive changed during link: {source}")
+    result
+
+fn link_llvm_native_admitted_v2(user_objects: [text], output: text, options: NativeLinkOptions,
+        pure_core_archive: text, pure_snapshot: HostedSimpleCoreSnapshot) -> Result<NativeLinkedArtifactV2, text>:
     compiler_work_link_schedule_v1(user_objects.len())
     """Link LLVM-compiled user objects with C runtime into a native executable.
 
@@ -477,7 +501,9 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
     val rt_c_split_profile = runtime_select_c_profile_v1(
         env_get("SIMPLE_RUNTIME_C_PROFILE") ?? "", user_objects, options.libraries)
     var runtime_objects: [text] = []
-    if runtime_owner == "simple":
+    if pure_core_archive != "":
+        if trace: print "[LLVM-LINK] simple-core runtime archive: {pure_core_archive}"
+    elif runtime_owner == "simple":
         if pure_simple_family_archives.len() == 0:
             return Err("runtime owner 'simple' requires at least one resolved pure-Simple family archive")
         if trace:
@@ -847,9 +873,11 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
     for provider in external_providers:
         all_objects = all_objects.push(provider)
         runtime_provider_inputs = runtime_provider_inputs.push(provider)
+    runtime_provider_inputs = _llvm_append_link_input_if_present(runtime_provider_inputs, pure_snapshot.path)
     if runtime_provider_inputs.len() > 0:
         val provider_bundle = runtime_provider_inputs.join("|")
-        val provider_evidence = "runtime-link-inputs:{provider_bundle}:output:{output}"
+        val core_identity = if pure_core_archive == "": "" else: ":source:{pure_core_archive}:sha256:{pure_snapshot.digest}"
+        val provider_evidence = "runtime-link-inputs:{provider_bundle}:output:{output}{core_identity}"
         for user_object in user_objects:
             llvm_native_link_orchestrator_publish_runtime_provider_v1(
                 user_object, user_object, provider_evidence)
@@ -887,7 +915,7 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
                 cleanup_runtime_objects(runtime_objects)
                 cleanup_entry_object_v1(entry_obj_path)
                 return Err("Darwin link-input snapshot failed: " + error)
-        all_objects = snapshotted_inputs
+        all_objects = _llvm_append_link_input_if_present(snapshotted_inputs, pure_snapshot.path)
         val runtime_manifest = match darwin_runtime_provider_manifest_v1(
             all_objects, requested_arch):
             case Ok(body): body
@@ -908,6 +936,9 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
             cleanup_entry_object_v1(entry_obj_path)
             return Err("Darwin runtime/provider manifest publication failed")
 
+    else:
+        # Both application and generated entry objects can import archive members.
+        all_objects = _llvm_append_link_input_if_present(all_objects, pure_snapshot.path)
     val retained_symbols = match llvm_external_provider_retained_symbols(external_providers):
         case Ok(symbols): symbols
         case Err(err):

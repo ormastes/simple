@@ -20,6 +20,7 @@ use app.cli.bootstrap_backend_installer.{bootstrap_backend_request_error_v1}
 
 # Helpers from cli_ops.spl
 use app.io.env_ops (env_get, env_set)
+use compiler.backend.simple_core_runtime_archive.{hosted_simple_core_bundle_v1, hosted_simple_core_archive_v1, hosted_simple_core_digest_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use compiler.driver.driver_aot_optional_packaging_v1.{
     aspect_pack_publish_staged_v1, aspect_pack_read_and_verify_receipt_v1,
@@ -1512,6 +1513,7 @@ struct CliNativeBuildSavedEnvV1:
     native_runtime_bundle: text?
     runtime_path: text?
     core_runtime_path: text?
+    hosted_core_archive_digest: text?
     runtime_owner: text?
     native_build_clean: text?
     parse_shard: text?
@@ -1549,6 +1551,7 @@ fn cli_native_build_save_env_v1() -> CliNativeBuildSavedEnvV1:
         native_runtime_bundle: native_build_env_saved_v1("SIMPLE_NATIVE_RUNTIME_BUNDLE"),
         runtime_path: native_build_env_saved_v1("SIMPLE_RUNTIME_PATH"),
         core_runtime_path: native_build_env_saved_v1("SIMPLE_CORE_RUNTIME_PATH"),
+        hosted_core_archive_digest: native_build_env_saved_v1("SIMPLE_HOSTED_CORE_ARCHIVE_SHA256"),
         runtime_owner: native_build_env_saved_v1("SIMPLE_RUNTIME_OWNER"),
         native_build_clean: native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_CLEAN"),
         parse_shard: native_build_env_saved_v1("SIMPLE_PARSE_SHARD"),
@@ -1586,6 +1589,7 @@ fn cli_native_build_restore_env_v1(saved: CliNativeBuildSavedEnvV1):
     native_build_env_restore_v1("SIMPLE_NATIVE_RUNTIME_BUNDLE", saved.native_runtime_bundle)
     native_build_env_restore_v1("SIMPLE_RUNTIME_PATH", saved.runtime_path)
     native_build_env_restore_v1("SIMPLE_CORE_RUNTIME_PATH", saved.core_runtime_path)
+    native_build_env_restore_v1("SIMPLE_HOSTED_CORE_ARCHIVE_SHA256", saved.hosted_core_archive_digest)
     native_build_env_restore_v1("SIMPLE_RUNTIME_OWNER", saved.runtime_owner)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_CLEAN", saved.native_build_clean)
     native_build_env_restore_v1("SIMPLE_PARSE_SHARD", saved.parse_shard)
@@ -1977,6 +1981,22 @@ fn _cli_native_build_inner(
         if runtime_path != "":
             env_set("SIMPLE_RUNTIME_PATH", runtime_path)
             env_set("SIMPLE_CORE_RUNTIME_PATH", runtime_path)
+        val hosted_core_bundle = env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+        val llvm_executable = (backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib") and
+            not emit_object and not emit_entry_object and not emit_archive and not emit_shared
+        if llvm_executable and hosted_simple_core_bundle_v1(hosted_core_bundle) and
+                (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") != "1" and (env_get("SIMPLE_RUNTIME_OWNER_POLICY") ?? "") == "":
+            val archive = match hosted_simple_core_archive_v1():
+                case Ok(path): path
+                case Err(message):
+                    eprint message
+                    return 1
+            val digest = match hosted_simple_core_digest_v1(archive):
+                case Ok(value): value
+                case Err(message):
+                    eprint message
+                    return 1
+            env_set("SIMPLE_HOSTED_CORE_ARCHIVE_SHA256", digest)
         if not optimization_requested:
             opt_level = if release: cli_native_default_opt_level() else: 0
 
