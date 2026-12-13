@@ -491,3 +491,27 @@ all preserve live findings while a loop inside a docstring stays excluded.
 The production report is byte-identical before and after this repair, with
 150 findings, 139 baseline allowances, 11 new violations and zero stale rows.
 The renderer and compositor debt remains open.
+
+### 2026-12-14 — Corner coverage and translucent strokes
+
+The fixed 4×4 sampler computes eight axis powers per pixel and shares them
+across four rows. The emulator starts at the first subpixel inside its box.
+The software stroke starts at the lower sample bound and includes both
+radial boundaries. Translucent vertical sides now use the one-column
+rectangle path with clipping, masks and row blending.
+
+The compiler-library interpreter passed 168 scalar comparisons and boundary
+checks across three examples, two vertical stroke examples and 11 software
+primitive examples. Changing one inclusive upper bound to a strict comparison
+lost a sample and failed the boundary test. An isolated 2,048-call emulator
+probe produced 214016 for both implementations. Single concurrent runs took
+4.26 s before and 3.79 s after including startup. Native timings are unknown.
+
+Eight corner integration cases passed initially. Radius 20 failed at pixel
+657 on both the unmodified release and this branch. Its independent oracle
+used circular coverage for every radius. Sampling the fourth-power curve
+directly for radii 16 through 200 fixed the failing full-frame comparison.
+
+The unchanged gate reports 145 findings, 139 baseline entries, six new
+and zero stale. TODO 1266 tracks the remaining arc traversal, text cache
+and compositor work. Native library and MCP checks await a self-hosted CLI.
