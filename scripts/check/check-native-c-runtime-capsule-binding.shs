@@ -50,6 +50,25 @@ SIMPLE_KEEP_TEMP=1 compile "$capsule" native >positive.log 2>&1 || { cat positiv
 ./native | grep -Fx 'result=6 token=1 released=1 growth=0'
 link_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' positive.log)
 cmp "$link_dir/verified-core-c.a" "$capsule/libsimple_runtime.a"
+# Authored Simple closure calls, with no explicit descriptor access in the source.
+fixture="$root/test/fixtures/native/pinned_c_closure/captured.spl"
+SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o captured "$fixture" >captured.log 2>&1 || { cat captured.log >&2; exit 1; }
+./captured | grep -Fx 'read=6000 kept=24 count=2'
+captured_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' captured.log)
+readelf -Wr "$captured_dir/main.o" >captured.relocs
+grep -w rt_seed_closure_abi_v1 captured.relocs >/dev/null
+if grep -Eq '[[:space:]]rt_closure_(new|new_text_borrow|set_capture|get_capture)([[:space:]]|$)' captured.relocs; then
+    echo 'generated closure operation bypassed the capsule descriptor' >&2
+    exit 1
+fi
+# An authored extern and a generated read coexist without renaming the extern.
+fixture="$root/test/fixtures/native/pinned_c_closure/authored.spl"
+SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o authored "$fixture" >authored.log 2>&1 || { cat authored.log >&2; exit 1; }
+./authored | grep -Fx 'capture=-3 result=6'
+authored_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' authored.log)
+readelf -Wr "$authored_dir/main.o" >authored.relocs
+grep -w rt_seed_closure_abi_v1 authored.relocs >/dev/null
+grep -w rt_closure_get_capture authored.relocs >/dev/null
 reject() {
     if compile "$1" refused >refused.log 2>&1 || [ -e refused ]; then
         echo "capsule unexpectedly admitted: $1" >&2

@@ -488,6 +488,15 @@ pub(crate) fn adapted_call(
     args: &[cranelift_codegen::ir::Value],
 ) -> cranelift_codegen::ir::Inst {
     let sig_ref = builder.func.dfg.ext_funcs[func_ref].signature;
+    let adapted = adapt_call_args(builder, sig_ref, args);
+    builder.ins().call(func_ref, &adapted)
+}
+
+pub(crate) fn adapt_call_args(
+    builder: &mut FunctionBuilder,
+    sig_ref: cranelift_codegen::ir::SigRef,
+    args: &[cranelift_codegen::ir::Value],
+) -> Vec<cranelift_codegen::ir::Value> {
     let expected_types: Vec<cranelift_codegen::ir::Type> = builder.func.dfg.signatures[sig_ref]
         .params
         .iter()
@@ -503,7 +512,7 @@ pub(crate) fn adapted_call(
             adapted.push(default_for_type(builder, expected_ty));
         }
     }
-    builder.ins().call(func_ref, &adapted)
+    adapted
 }
 
 // ============================================================================

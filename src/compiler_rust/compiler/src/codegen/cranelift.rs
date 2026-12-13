@@ -145,6 +145,10 @@ impl Codegen {
         &self.backend
     }
 
+    pub(crate) fn use_verified_c_closure_abi(&mut self, _capsule: &crate::linker::NativeCapsule) -> CodegenResult<()> {
+        super::closure_abi::register(&mut self.backend.module, &mut self.backend.runtime_funcs)
+    }
+
     /// Compile a MIR module to object code.
     pub fn compile_module(mut self, mir: &MirModule) -> CodegenResult<Vec<u8>> {
         // Compile all functions

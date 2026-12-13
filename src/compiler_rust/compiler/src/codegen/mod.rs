@@ -13,6 +13,7 @@ pub mod dispatch;
 pub mod emitter_trait;
 pub mod execution_manager;
 pub mod func_id_table;
+mod closure_abi;
 pub mod instr;
 pub mod inline_asm;
 pub mod instr_gpu;

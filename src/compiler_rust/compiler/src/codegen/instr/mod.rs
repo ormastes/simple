@@ -619,9 +619,9 @@ pub fn compile_instruction<M: Module>(
                 let text_word = facts.map_or(0, |f| f.borrowed_text_word);
                 let closure = if text_word != 0 {
                     let word = builder.ins().iconst(types::I64, i64::from(text_word));
-                    helpers::call_runtime_3(ctx, builder, "rt_closure_new_text_borrow", addr, count, word)
+                    crate::codegen::closure_abi::ClosureOp::CreateTextBorrow.emit(ctx, builder, &[addr, count, word])
                 } else {
-                    helpers::call_runtime_2(ctx, builder, "rt_closure_new", addr, count)
+                    crate::codegen::closure_abi::ClosureOp::Create.emit(ctx, builder, &[addr, count])
                 };
                 if facts_word != 0 {
                     let word = builder.ins().iconst(types::I64, facts_word);
