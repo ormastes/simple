@@ -1,7 +1,7 @@
 # Stage 2 interpreter: a callee's store to a global lands in the caller's local
 
 **Filed:** 2026-12-13 (lane sub4-s2-rss, Fable review)
-**Status:** open
+**Status:** fixed and verified on 2026-12-13
 **Severity:** P1 (silent wrong value)
 **Area:** self-hosted backend interpreter, `Environment` name resolution
 (`src/compiler/70.backend/backend/env.spl`, `resolve_binding`/`lookup`)
@@ -75,5 +75,24 @@ bindings are tracked by slot and name to keep shadowed bindings independent.
   directly. An isolated Stage 2 native build using the production methods
   from `scope_depth` through `define_global` and a reduced Int/Nil value
   model printed `PASS lexical call frames` and exited 0.
-- Keep open until a rebuilt Stage 2 runs the original program and the caller
-  sees `[7, 8, 9]` while both global reads return `[50, 60, 3]`.
+
+## Rebuilt Stage 2 result, 2026-12-13
+
+On Linux aarch64, the admitted compiler built from
+`969ce7c9190ee7e09d017c808857d218d0d7a806` includes
+[the frame fix](https://github.com/ormastes/simple/pull/16559).
+Its SHA-256 matched the admission record
+(`58d0980499ec19e3b20d4b351d6583f852ee6a95c3a512f481e058520ff8b66e`).
+
+From checkout `85233bf108a`, the verifier ran the original program using
+`SIMPLE_LIB=src "$SIMPLE_BINARY" run test/fixtures/interpreter_global_store/main.spl`.
+The process exited 0 and stdout matched both expected lines exactly.
+
+```text
+in caller: local=[7, 8, 9] read_g()=[50, 60, 3]
+after caller: global=[50, 60, 3]
+```
+
+The new CLI integration spec checks the same two lines. The direct run
+satisfies the original reproduction criterion. No full SSpec suite result
+is claimed.
