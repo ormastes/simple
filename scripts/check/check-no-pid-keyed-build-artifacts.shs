@@ -61,21 +61,22 @@ baseline_is_sorted() { sort -c "$1" >/dev/null 2>&1; }
 # exact code that ships.
 scan() {
     _root=$1
-    ( cd "$_root" 2>/dev/null || exit 0
+    ( cd "$_root" || exit 2
+      scratch=$(mktemp -d) || exit 2
+      trap 'rm -rf "$scratch"' EXIT
       for d in $SCAN_DIRS; do
-          [ -d "$d" ] || continue
-          find "$d" -name '*.spl' -type f -print
-      done | sort | while read -r f; do
+          [ -d "$d" ] || exit 2
+          find "$d" -name '*.spl' -type f -print || exit 2
+      done > "$scratch/files" || exit 2
+      [ -s "$scratch/files" ] || exit 2
+      while IFS= read -r f; do
           # candidate lines: a double-quoted literal interpolating pid / clock /
           # random into something that looks like a path
-          grep -nE '"[^"]*\{[^}]*((rt_)?getpid\(\)|_pid|\bpid\b|time_now_unix_micros\(\)|time_now_nanos\(\)|_ts\b|rt_random)[^}]*\}[^"]*"' "$f" 2>/dev/null |
+          grep -nE '"[^"]*\{[^}]*((rt_)?getpid\(\)|_pid|\bpid\b|time_now_unix_micros\(\)|time_now_nanos\(\)|_ts\b|rt_random)[^}]*\}[^"]*"' "$f" > "$scratch/hits" || [ "$?" -eq 1 ] || exit 2
           while IFS= read -r hit; do
               content=${hit#*:}
               # filter 1: staging temp names (write-temp-then-rename)
-              case "$content" in
-                  *.tmp\"*|*'".tmp"'*|*.tmp\ *|*'.tmp.'*|*'.{rt_getpid()}.tmp'*|*'.{getpid()}.tmp'*) continue ;;
-              esac
-              printf '%s\n' "$content" | grep -q '\.tmp' && continue
+              case "$content" in *.tmp*) continue ;; esac
               # filter 2: pure diagnostics
               case "$content" in
                   *print\ *|*println*|*eprint*|*log_*|*'set_field("pid"'*) continue ;;
@@ -88,16 +89,21 @@ scan() {
               # shape test: `{a() / b}` divides INSIDE the braces and is not
               # path structure; only literal text between interpolations can
               # be path structure.
-              pathish=$(printf '%s\n' "$content" |
-                  grep -oE '"[^"]*\{[^}]*((rt_)?getpid\(\)|_pid|\bpid\b|time_now_unix_micros\(\)|time_now_nanos\(\)|_ts\b|rt_random)[^}]*\}[^"]*"' |
-                  sed 's/{[^{}]*}//g' |
-                  grep -E '/|\.(o|ll|bc|a|c|so|obj|lib|sdn|exe)"' | head -1)
-              [ -n "$pathish" ] || continue
+              printf '%s\n' "$content" > "$scratch/line" || exit 2
+              grep -oE '"[^"]*\{[^}]*((rt_)?getpid\(\)|_pid|\bpid\b|time_now_unix_micros\(\)|time_now_nanos\(\)|_ts\b|rt_random)[^}]*\}[^"]*"' "$scratch/line" > "$scratch/literals" || exit 2
+              sed 's/{[^{}]*}//g' "$scratch/literals" > "$scratch/paths" || exit 2
+              if grep -E '/|\.(o|ll|bc|a|c|so|obj|lib|sdn|exe)"' "$scratch/paths" > /dev/null; then
+                  :
+              else
+                  [ "$?" -eq 1 ] || exit 2
+                  continue
+              fi
               # normalise whitespace so reindentation is not a false positive
-              norm=$(printf '%s\n' "$content" | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//')
-              printf '%s|%s\n' "$f" "$norm"
-          done
-      done | sort -u )
+              norm=$(sed 's/[[:space:]][[:space:]]*/ /g;s/^ //;s/ $//' "$scratch/line") || exit 2
+              printf '%s|%s\n' "$f" "$norm" || exit 2
+          done < "$scratch/hits" || exit 2
+      done < "$scratch/files" > "$scratch/matches" || exit 2
+      sort -u "$scratch/matches" || exit 2 )
 }
 
 # --------------------------------------------------------------------------
@@ -106,6 +112,7 @@ scan() {
 selftest() {
     st=$(mktemp -d) || return 1
     rc=0
+    for d in $SCAN_DIRS; do mkdir -p "$st/$d" || return 1; done
     mkdir -p "$st/src/compiler/70.backend/backend"
     # offender: durable object path keyed by pid
     cat > "$st/src/compiler/70.backend/backend/bad.spl" <<'EOF'
@@ -145,7 +152,7 @@ EOF
 fn f():
     val _w = file_append_text(dir + "/ice_owner", "{getpid()}\n{time_now_unix_micros() / 1000000}")
 EOF
-    out=$(scan "$st")
+    out=$(scan "$st") || rc=1
     echo "$out" | grep -q 'bad.spl|' || { echo "selftest: offender not detected" >&2; rc=1; }
     echo "$out" | grep -q 'ok_tmp.spl|'  && { echo "selftest: .tmp staging false-positived" >&2; rc=1; }
     echo "$out" | grep -q 'ok_log.spl|'  && { echo "selftest: diagnostic false-positived" >&2; rc=1; }
@@ -158,32 +165,42 @@ EOF
     sort "$st/unsorted-baseline.txt" > "$st/sorted-baseline.txt"
     baseline_is_sorted "$st/sorted-baseline.txt" || { echo "selftest: sorted baseline was rejected" >&2; rc=1; }
     # empty tree must yield zero candidates so the caller is forced to ERROR
-    empty=$(mktemp -d); n=$(scan "$empty" | grep -c . ); rm -rf "$empty"
-    [ "$n" = "0" ] || { echo "selftest: empty tree yielded $n" >&2; rc=1; }
+    empty=$(mktemp -d) || return 1
+    for d in $SCAN_DIRS; do mkdir -p "$empty/$d" || return 1; done
+    scan "$empty" >/dev/null
+    [ "$?" -eq 2 ] || { echo "selftest: empty scan was accepted" >&2; rc=1; }
+    rm -rf "$empty"
     rm -rf "$st"
     return $rc
 }
 
 selftest || oops "selftest failed"
 
-CUR=$(mktemp) || oops "cannot create temp file"
-trap 'rm -f "$CUR"' EXIT INT TERM
-scan "$ROOT" > "$CUR"
-N=$(grep -c . "$CUR" 2>/dev/null || echo 0)
+work=$(mktemp -d) || oops "cannot create temp directory"
+trap 'rm -rf "$work"' EXIT
+CUR=$work/current
+scan "$ROOT" > "$CUR" || oops "source enumeration or scan failed"
+N=$(awk 'END {print NR}' "$CUR") || oops "cannot count matches"
+[ "$N" -gt 0 ] || oops "0 candidate lines found — the scan matched nothing, which is not credible for this tree"
 
 if [ "${1:-}" = "--generate-baseline" ]; then
-    cp "$CUR" "$BASELINE"
+    cp "$CUR" "$BASELINE" || oops "baseline write failed"
     printf 'baseline regenerated: %s (%s entries)\n' "$BASELINE" "$N"
     printf 'PASS — %s candidate(s) checked, baseline regenerated\n' "$N"
     exit 0
 fi
 
-[ "$N" -gt 0 ] || oops "0 candidate lines found — the scan matched nothing, which is not credible for this tree"
 [ -f "$BASELINE" ] || oops "no baseline at $BASELINE"
 baseline_is_sorted "$BASELINE" || oops "baseline is not bytewise sorted; review and regenerate it with --generate-baseline"
 
-NEW=$(comm -23 "$CUR" "$BASELINE" | sed 's/|.*//' | sort -u | tr '\n' ' ')
-STALE=$(comm -13 "$CUR" "$BASELINE" | sed 's/|.*//' | sort -u | tr '\n' ' ')
+diff_paths() {
+    comm "$1" "$CUR" "$BASELINE" > "$work/diff" || return 2
+    sed 's/|.*//' "$work/diff" > "$work/paths" || return 2
+    sort -u "$work/paths" > "$work/sorted" || return 2
+    tr '\n' ' ' < "$work/sorted"
+}
+NEW=$(diff_paths -23) || oops "new candidate comparison failed"
+STALE=$(diff_paths -13) || oops "stale candidate comparison failed"
 
 if [ -n "$(printf '%s' "$NEW")" ] || [ -n "$(printf '%s' "$STALE")" ]; then
     msg="$N candidate(s) checked in $ROOT"
