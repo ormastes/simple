@@ -58,3 +58,16 @@ writes a field fails the same way.
    still owed from the now-closed
    `backend_interp_mut_array_param_index_store_lost_2026-12-12`, per the Fable
    ruling of 2026-12-13.
+
+## Implementation follow-up
+
+The backend now uses the HIR method mutability flag and a frame-local
+marker to authorize struct receiver stores. It publishes the resulting
+receiver as argument zero through the existing copy-out path. Instance,
+trait and unresolved struct calls pin the receiver before argument evaluation.
+
+The walker regression now expects 5 and covers a nested receiver with a
+mutable argument, indexed receivers and ordinary method refusal. Direct
+Cranelift probes with a reduced Value enum passed the five eligibility
+cases. Those probes do not execute the full backend. Both Stage 2 gates
+above remain outstanding.
