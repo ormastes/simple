@@ -2392,6 +2392,12 @@ impl<'a> MirLowerer<'a> {
                         dest
                     })?
                 };
+                // The slice ABI takes raw byte offsets. Untyped lambda
+                // parameters carry tagged integers, just as at a declared
+                // i64 call boundary. Leave the implicit open end untouched.
+                let mut bounds = [start_reg, end_reg];
+                self.coerce_args_for_param_slots(&[TypeId::I64; 2], args, &mut bounds[..args.len()], false)?;
+                let [start_reg, end_reg] = bounds;
                 let step_reg = self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     func.block_mut(current_block)

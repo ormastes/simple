@@ -241,6 +241,19 @@ impl<'a> MirLowerer<'a> {
             } else {
                 None
             };
+            // Inlined closures forward this load directly to the body.
+            // Preserve nominal receiver identity so a user method cannot
+            // turn into an integer or text builtin. The closure slot still
+            // transports one machine word, including for float captures.
+            let local_ty = self.capture_local_ty(local_idx)?;
+            let load_ty = if matches!(
+                self.type_registry.and_then(|tr| tr.get(local_ty)),
+                Some(crate::hir::HirType::Struct { .. })
+            ) {
+                local_ty
+            } else {
+                copy_ty.unwrap_or(TypeId::I64)
+            };
             let reg = self.with_func(|func, current_block| {
                 let addr_reg = func.new_vreg();
                 let val_reg = func.new_vreg();
@@ -252,7 +265,7 @@ impl<'a> MirLowerer<'a> {
                 block.instructions.push(MirInst::Load {
                     dest: val_reg,
                     addr: addr_reg,
-                    ty: copy_ty.unwrap_or(TypeId::I64),
+                    ty: load_ty,
                 });
                 if copy_ty.is_none() {
                     return val_reg;
@@ -428,14 +441,18 @@ impl<'a> MirLowerer<'a> {
         self.set_current_block(next)
     }
 
-    fn local_array_ty(&mut self, local_idx: usize) -> MirLowerResult<Option<TypeId>> {
-        let ty = self.with_func(|func, _| {
+    fn capture_local_ty(&mut self, local_idx: usize) -> MirLowerResult<TypeId> {
+        self.with_func(|func, _| {
             func.params
                 .iter()
                 .chain(func.locals.iter())
                 .nth(local_idx)
                 .map_or(TypeId::ANY, |l| l.ty)
-        })?;
+        })
+    }
+
+    fn local_array_ty(&mut self, local_idx: usize) -> MirLowerResult<Option<TypeId>> {
+        let ty = self.capture_local_ty(local_idx)?;
         Ok(self
             .type_registry
             .is_some_and(|tr| tr.get_array_element(ty).is_some())

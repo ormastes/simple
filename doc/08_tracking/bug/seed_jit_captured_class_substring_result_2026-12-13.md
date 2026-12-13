@@ -36,3 +36,18 @@ fn main() -> i64:
     print("captured={a} constructed={b}")
     0
 ```
+
+## 2026-12-13 · Direct compiler regression
+
+The original probe returned -7 for ten times the captured length plus the
+constructed length. Renaming the method or first assigning the captured
+receiver to a local restored 33. Closure inlining forwarded an integer-typed
+capture load into method dispatch. MIR now preserves the class type on that
+load while retaining the word-sized closure slot.
+
+A separate text control showed that an untyped lambda index of 1 produced an
+empty slice where a literal 1 produced two bytes. Builtin substring lowering
+now decodes explicit bounds through the normal integer argument conversion.
+The direct Cranelift tests check both receiver lengths separately, the
+authored text result, and builtin start and end arguments. Both tests passed
+in focused runs. The SSpec wrappers require a self-hosted CLI.
