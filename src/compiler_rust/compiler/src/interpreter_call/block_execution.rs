@@ -422,6 +422,7 @@ pub(super) fn exec_block_closure_into(
     let _aop_scope = super::core::aop_runtime::AdviceScope::enter();
     let _closure_fn_return_guard = crate::interpreter::push_current_fn_return_type(None);
     let _closure_expected_guard = crate::interpreter::push_expected_target_type(None);
+    let mut deferred = Vec::new();
     let result = (|| -> Result<Value, CompileError> {
     let mut last_value = Value::Nil;
 
@@ -645,6 +646,10 @@ pub(super) fn exec_block_closure_into(
                         CONTEXT_VAR_NAME.with(|cell| *cell.borrow_mut() = prev_var_name);
                     }
                 }
+            }
+            Node::Defer(stmt) => {
+                deferred.push(&stmt.body);
+                last_value = Value::Nil;
             }
             Node::If(if_stmt) => {
                 // `handled` tracks whether the main `if` (or its let-pattern) fired.
@@ -1519,6 +1524,8 @@ pub(super) fn exec_block_closure_into(
     Ok(last_value)
     })();
 
+    let result = finish_closure_defers(result, deferred, local_env, functions, classes, enums, impl_methods);
+
     // Restore block enum state, CONST_NAMES, and IMMUTABLE_VARS before returning
     crate::interpreter::restore_block_enum_state(saved_enum_state, local_env);
     CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
@@ -1539,19 +1546,57 @@ fn exec_block_closure_mut(
     let _enum_scope = crate::interpreter::enter_block_enum_scope();
     let saved_enum_state = crate::interpreter::save_block_enum_state(local_env);
     let shadows = crate::interpreter::capture_node_scope_shadows(nodes, local_env);
-    let result = exec_block_closure_mut_inner(nodes, local_env, functions, classes, enums, impl_methods);
+    let mut deferred = Vec::new();
+    let result = exec_block_closure_mut_inner(nodes, local_env, functions, classes, enums, impl_methods, &mut deferred);
+    let result = finish_closure_defers(result, deferred, local_env, functions, classes, enums, impl_methods);
     crate::interpreter::restore_block_scope_shadows(shadows, local_env);
     crate::interpreter::restore_block_enum_state(saved_enum_state, local_env);
     result
 }
 
-fn exec_block_closure_mut_inner(
-    nodes: &[Node],
+// Run reached defers before restoring shadowed locals, including on early return.
+fn finish_closure_defers(
+    result: Result<Value, CompileError>,
+    deferred: Vec<&simple_parser::ast::DeferBody>,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    use simple_parser::ast::DeferBody;
+    if matches!(
+        result,
+        Ok(_) | Err(
+            CompileError::BlockReturn(_)
+                | CompileError::LoopBreak(_)
+                | CompileError::LoopContinue
+                | CompileError::TryError(_)
+                | CompileError::ArmReturn(_)
+        )
+    ) {
+        for body in deferred.into_iter().rev() {
+            match body {
+                DeferBody::Expr(expr) => {
+                    evaluate_expr(expr, env, functions, classes, enums, impl_methods)?;
+                }
+                DeferBody::Block(block) => {
+                    exec_block_closure_mut(&block.statements, env, functions, classes, enums, impl_methods)?;
+                }
+            }
+        }
+    }
+    result
+}
+
+fn exec_block_closure_mut_inner<'a>(
+    nodes: &'a [Node],
     local_env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
+    deferred: &mut Vec<&'a simple_parser::ast::DeferBody>,
 ) -> Result<Value, CompileError> {
     // Advice declared by an `on pc{...}` statement in this block is scoped to
     // the block, like the const/immutable name sets this executor restores.
@@ -1646,6 +1691,10 @@ fn exec_block_closure_mut_inner(
                     }
                 }
                 continue;
+            }
+            Node::Defer(stmt) => {
+                deferred.push(&stmt.body);
+                last_value = Value::Nil;
             }
             Node::If(if_stmt) => {
                 // `handled` gates the `elif_branches` walk: when neither the main
