@@ -1931,6 +1931,7 @@ static int64_t rt_process_spawn_piped_argv(
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/resource.h> /* setrlimit/struct rlimit on every POSIX host, not only Linux */
 #include <fcntl.h>
 #include <errno.h>
 #include <limits.h>
