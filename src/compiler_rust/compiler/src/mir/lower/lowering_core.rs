@@ -4444,7 +4444,7 @@ impl<'a> MirLowerer<'a> {
         self.param_copy_binds.clear();
         self.param_copy_binds_ok.clear();
         self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(&func.body);
-        self.stored_array_copies = self.plan_stored_array_copies(&func.body);
+        self.stored_array_copies = self.plan_stored_array_copies(&func.body, func.params.len());
         for (i, param) in func.params.iter().enumerate() {
             if self.site_j_keeps_entry_copy(func, i) {
                 if let Some((incoming, copy)) = self.copy_param_if_value_type(i, param.ty)? {

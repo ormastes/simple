@@ -26,15 +26,15 @@
 //!   mentioned or already held by another container.
 //!
 //! A write is POSITIVE only: an index store through the local, a
-//! `MUTATING_METHODS` call on it, or passing it to a `mut` parameter of an
+//! `MUTATING_METHODS` call on it, an owner method, or passing it to a writing parameter of an
 //! in-module function. Reads, comparisons, captures, returns, stores into
-//! other holders and non-`mut` hand-offs are not writes; sharing that remains
+//! other holders and read-only hand-offs are not writes; sharing that remains
 //! through such escapes is documented as open in the bug doc rather than paid
 //! for with never-freed copies.
 //!
 //! "After" is the rest of the statement list, the rest of every enclosing
 //! list, and the whole body (and `while` condition) of every enclosing loop.
-//! A top-level rebinding of the local (`Let` / `r = ..`) ends the scan of the
+//! An independent top-level rebinding of the local (`Let` / `r = ..`) ends the scan of the
 //! list it appears in: the old buffer is no longer reachable through `r`.
 //!
 //! A store inside a loop copies like any other when the probe hits (the scan
@@ -106,6 +106,11 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// Store sites per source local (pass 1).
     pub stores: std::collections::HashMap<usize, usize>,
     pub counting: bool,
+    /// Caller-visible roots can be observed even after their last local use.
+    param_count: usize,
+    /// Memoized by stable HIR body address and parameter index for this plan.
+    writes: std::cell::RefCell<std::collections::HashMap<(usize, usize), bool>>,
+    depth: std::cell::Cell<usize>,
 }
 
 /// How a scan looks at one local.
@@ -307,7 +312,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     && holder_names(*h, slot, rest, frames)
                         .into_iter()
                         .any(|(n, s)| self.after(n, Probe::Changes(&s, true), rest, frames))
-            }) && (self.after(r, Probe::Mentions, rest, frames)
+            }) && (r < self.param_count
+                    || self.after(r, Probe::Mentions, rest, frames)
                     // `val p = P(arr: a); b = a; b[0] = 9`: another container
                     // already holds the buffer the new holder writes.
                     || self.stores.get(&r).is_some_and(|n| *n >= 2));
@@ -320,8 +326,27 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// that writes it shares the caller's array, as the tree-walk interpreter
     /// does (`fn set_at(data, i, v): data[i] = v` is seen by the caller).
     fn callee_keeps_param(&self, callee: &str, pos: usize) -> bool {
-        (self.callee_param)(callee, pos)
-            .is_some_and(|(body, idx)| !self.scan_list(body, idx, Probe::Changes(&[], false)))
+        (self.callee_param)(callee, pos).is_some_and(|(body, idx)| !self.param_written(body, idx))
+    }
+
+    /// A non-mut parameter can still write through the shared handle. Keep
+    /// that call aliased, but snapshot earlier stores before such a call.
+    fn param_written(&self, body: &[HirStmt], idx: usize) -> bool {
+        let key = (body.as_ptr() as usize, idx);
+        if let Some(hit) = self.writes.borrow().get(&key) {
+            return *hit;
+        }
+        let depth = self.depth.get();
+        if depth >= 16 {
+            return true;
+        }
+        // Treat recursive edges as potential writes until the scan completes.
+        self.writes.borrow_mut().insert(key, true);
+        self.depth.set(depth + 1);
+        let hit = self.scan_list(body, idx, Probe::Changes(&[], false));
+        self.depth.set(depth);
+        self.writes.borrow_mut().insert(key, hit);
+        hit
     }
 
     /// An array-typed local, or a field/index place rooted at a local (`st.data`,
@@ -354,12 +379,14 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         false
     }
 
-    /// Scan `list` in order; a top-level rebinding of `r` ends it.
+    /// Scan `list` in order; only an independent rebinding kills the old handle.
     fn scan_list(&self, list: &[HirStmt], r: usize, probe: Probe<'_>) -> bool {
         for stmt in list {
             let rebinds = match stmt {
                 HirStmt::Let { local_index, .. } => *local_index == r,
-                HirStmt::Assign { target, .. } => matches!(target.kind, HirExprKind::Local(t) if t == r),
+                HirStmt::Assign { target, value } => {
+                    matches!(target.kind, HirExprKind::Local(t) if t == r) && !mentions(value, r)
+                }
                 _ => false,
             };
             // The rebinding's own value is evaluated before it takes effect.
@@ -434,14 +461,19 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             return mentions(e, r);
         }
         // POSITIVE mutation only: reads, comparisons, captures, returns,
-        // stores into other holders and non-`mut` hand-offs are not writes.
+        // stores into other holders and read-only hand-offs are not writes.
         match &e.kind {
             HirExprKind::MethodCall {
                 receiver, method, args, ..
             } if root_local(receiver) == Some(r) => {
                 let deep = matches!(probe, Probe::Changes(watch, _)
                     if place_pats(receiver).is_some_and(|(_, w)| pats_prefix(watch, &w)));
-                deep && MUTATING_METHODS.contains(&method.as_str()) || args.iter().any(|a| self.expr_hits(a, r, probe))
+                // A user method on an enclosing object can write its array field.
+                let owner = !(self.is_array)(receiver.ty)
+                    && matches!(probe, Probe::Changes(watch, _)
+                        if place_pats(receiver).is_some_and(|(_, w)| pats_prefix(&w, watch)));
+                owner || deep && MUTATING_METHODS.contains(&method.as_str())
+                    || args.iter().any(|a| self.expr_hits(a, r, probe))
             }
             HirExprKind::Call { func, args }
                 if matches!(&func.kind, HirExprKind::Global(callee)
@@ -450,7 +482,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                             && !is_scalar(a.ty)
                             && matches!(probe, Probe::Changes(watch, _)
                                 if place_pats(a).is_some_and(|(_, w)| pats_prefix(watch, &w) || pats_prefix(&w, watch)))
-                            && (self.mut_param)(callee, pos)
+                            && ((self.mut_param)(callee, pos)
+                                || (self.callee_param)(callee, pos)
+                                    .is_some_and(|(body, idx)| self.param_written(body, idx)))
                 })) =>
             {
                 true
@@ -469,7 +503,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
 
 impl<'a> MirLowerer<'a> {
     /// The stored array-local values in `body` that need a private copy.
-    pub(super) fn plan_stored_array_copies(&self, body: &[HirStmt]) -> HashSet<usize> {
+    pub(super) fn plan_stored_array_copies(&self, body: &[HirStmt], param_count: usize) -> HashSet<usize> {
         let Some(registry) = self.type_registry else {
             return HashSet::new();
         };
@@ -502,6 +536,9 @@ impl<'a> MirLowerer<'a> {
             out: HashSet::new(),
             stores: Default::default(),
             counting: false,
+            param_count,
+            writes: Default::default(),
+            depth: Default::default(),
         };
         planner.plan(body);
         planner.out

@@ -559,3 +559,60 @@ fn f() -> i64:
     );
     assert_eq!(copies_in(&untouched, "f"), 0);
 }
+
+#[test]
+fn holder_write_is_visible_to_parameter_caller_without_a_local_read() {
+    let src = "fn f(buf: [i64]) -> [[i64]]:
+    var rows = [buf]
+    rows[0][0] = 9
+    rows
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+#[test]
+fn writing_through_a_by_value_parameter_preserves_earlier_stores() {
+    let src = "fn set_at(data: [i64], i: i64, v: i64):
+    data[i] = v
+
+fn forward(data: [i64]):
+    set_at(data, 0, 9)
+
+fn f() -> i64:
+    var a = [1, 2]
+    var rows = [a]
+    forward(a)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+    assert_eq!(copies_in(src, "forward"), 0);
+}
+
+#[test]
+fn method_on_source_owner_can_write_the_stored_field() {
+    let src = "class Buffer:
+    data: [i64]
+
+    me change():
+        self.data[0] = 9
+
+fn f() -> i64:
+    var st = Buffer(data: [1, 2])
+    val rows = [st.data]
+    st.change()
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+#[test]
+fn self_rebinding_does_not_end_the_mutation_scan() {
+    let src = "fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    a = a
+    a[0] = 9
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}

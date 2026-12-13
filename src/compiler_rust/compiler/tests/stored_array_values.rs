@@ -143,3 +143,34 @@ fn main() -> i64:
 "#;
     assert_eq!(execute(source), 4);
 }
+
+#[test]
+fn modifying_a_stored_parameter_preserves_the_callers_array() {
+    let source = r#"
+fn f(buf: [i64]) -> [[i64]]:
+    var rows = [buf]
+    rows[0][0] = 9
+    rows
+
+fn main() -> i64:
+    var a = [1, 2]
+    val rows = f(a)
+    return a[0] * 10 + rows[0][0]
+"#;
+    assert_eq!(execute(source), 19);
+}
+
+#[test]
+fn by_value_writer_changes_the_argument_but_not_a_stored_snapshot() {
+    let source = r#"
+fn set_at(data: [i64], i: i64, v: i64):
+    data[i] = v
+
+fn main() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    set_at(a, 0, 9)
+    return rows[0][0] * 10 + a[0]
+"#;
+    assert_eq!(execute(source), 19);
+}
