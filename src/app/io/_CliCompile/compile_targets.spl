@@ -44,7 +44,7 @@ use compiler.driver.driver (
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.common.structural_contracts.environment_variant_policy_collection_v1.{
     EnvironmentVariantPolicyCollectionV1}
-use app.io._CliCompile.native_build_closure.{_native_build_entry_closure, _nb_scv_snapshot_path_v1, native_build_closure_snapshot_root_v1, native_build_closure_source_roots_v1}
+use app.io._CliCompile.native_build_closure.{_native_build_entry_closure, _nb_scv_snapshot_path_v1, native_build_closure_snapshot_root_v1, native_build_closure_source_roots_v1, native_build_preclosed_limit_error_v1}
 use app.io._CliCompile.build_intermediate_policy.{
     native_build_cleanup_stale_intermediates, native_build_finish_intermediate,
     native_build_intermediate_name, native_build_output_name, native_build_output_parent,
@@ -58,7 +58,7 @@ use compiler.driver.driver_source_loading.{
 }
 use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{
-    native_entry_closure_handoff_prepare_v1}
+    native_entry_closure_handoff_prepare_v1, native_entry_closure_handoff_clear_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{
     native_file_worker_env_failure_receipt_publish_v1}
 use app.io._CliCompile.native_build_closure_request_admit.{
@@ -820,6 +820,9 @@ pub struct CliNativeBuildParsedOptionsV1:
     emit_shared: bool = false
     source_dirs: [text] = []
     entry_closure: bool = false
+    # reason: Preserve presence of the standalone --whole-source CLI switch.
+    @allow(primitive_api)
+    whole_source: bool = false
     release: bool = false
     debug_info: bool = true
     xray_enabled: bool = false
@@ -882,6 +885,7 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
     var emit_shared = false
     var source_dirs: [text] = []
     var entry_closure = false
+    var whole_source = false
     val sdn_text = if _cli_file_exists_impl("simple.sdn"): file_read("simple.sdn") else: ""
     val resolved_mode = match cli_native_build_resolve_mode_v1(args, sdn_text, "true"):
         case Err(msg):
@@ -947,6 +951,8 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
             # the `--entry` prefix check below, or it is mis-read as `--entry`
             # and eats the next token as the entry path.
             entry_closure = true
+        elif a == "--whole-source":
+            whole_source = true
         elif cli_native_build_is_entry_arg(a):
             if a.contains("="):
                 val eq_idx = a.index_of("=")
@@ -1327,6 +1333,12 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
         elif not a.starts_with("-") and entry_point == "":
             entry_point = a
         j = j + 1
+    if entry_closure and whole_source:
+        _cli_eprint("--entry-closure conflicts with --whole-source")
+        return cli_native_build_parse_failure_v1()
+    if whole_source and (emit_object or emit_entry_object or emit_archive or emit_shared):
+        _cli_eprint("--whole-source is incompatible with focused object and library outputs")
+        return cli_native_build_parse_failure_v1()
     if disable_startup_extensions and (native_target != "x86_64-pc-windows-msvc" or
             build_mode != "one-binary" or not entry_closure or xray_enabled or
             emit_smf or emit_object or emit_entry_object or emit_archive or emit_shared or
@@ -1354,6 +1366,7 @@ pub fn cli_native_build_parse_options_v1(args: [text]) -> CliNativeBuildParsedOp
         emit_shared: emit_shared,
         source_dirs: source_dirs,
         entry_closure: entry_closure,
+        whole_source: whole_source,
         release: release,
         debug_info: debug_info,
         xray_enabled: xray_enabled,
@@ -1442,7 +1455,8 @@ fn cli_native_build_print_help_v1() -> i64:
     print "  --runtime-bundle <mode> Runtime lane: auto, simple-core, core-c-bootstrap"
     print "  --runtime-owner <o>  rt_* symbol owner: c (default), rust, simple (unsupported; fails closed)"
     print "  --cpu <policy>       CPU policy: default, native, or x86-64-v1..v4"
-    print "  --entry-closure      Compile only modules reachable from --entry"
+    print "  --entry-closure      Compile only modules reachable from --entry (default)"
+    print "  --whole-source       Include all --source directories for an executable"
     print "  --threads <n>        Native build workers"
     print "  --jobs <n>, -j <n>   Alias for --threads"
     print "  --log <on|off>       Compile normal SimpleOS logging in or out"
@@ -1768,7 +1782,10 @@ fn _cli_native_build_inner(
         var emit_archive: bool = parsed.emit_archive
         var emit_shared: bool = parsed.emit_shared
         var source_dirs: [text] = parsed.source_dirs
-        var entry_closure: bool = parsed.entry_closure
+        val whole_source = parsed.whole_source
+        if whole_source and native_group_requested:
+            _cli_eprint("--whole-source conflicts with a native group request")
+            return 1
         var release: bool = parsed.release
         val debug_info: bool = parsed.debug_info
         val xray_enabled = parsed.xray_enabled
@@ -1961,7 +1978,7 @@ fn _cli_native_build_inner(
             env_set("SIMPLE_NATIVE_CPU", native_cpu)
         # Keep the pre-closure flag clear. The driver must register logical
         # aliases for the physical closure inputs before it marks the walk done.
-        val effective_entry_closure = entry_closure or emit_object or emit_entry_object or emit_archive or emit_shared
+        val effective_entry_closure = not whole_source
         env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "0")
         if runtime_bundle_explicit:
             env_set("SIMPLE_NATIVE_RUNTIME_BUNDLE", runtime_bundle)
@@ -2015,9 +2032,15 @@ fn _cli_native_build_inner(
             if selection.is_err():
                 _cli_eprint("Error: native-build closure selection rejected: " + selection.unwrap_err())
                 return 1
+            val selected = selection.unwrap()
+            val limit_error = native_build_preclosed_limit_error_v1(selected.byte_counts)
+            if limit_error != "":
+                native_entry_closure_handoff_clear_v1()
+                _cli_eprint("Error: native-build closure selection rejected: " + limit_error)
+                return 1
             preclosed_snapshot_root = admitted_request.snapshot.snapshot_root
             preclosed_source_roots = admitted_request.binding.source_roots
-            for identity in selection.unwrap().identities:
+            for identity in selected.identities:
                 preclosed_identities = preclosed_identities.push(preclosed_snapshot_root + "/" + identity)
             native_action_entry = admitted_request.snapshot.snapshot_root + "/" +
                 admitted_request.binding.entry
@@ -2036,8 +2059,13 @@ fn _cli_native_build_inner(
         # A real closure always contains the entry itself, so [] means the SCV
         # freeze failed (already reported). Continuing with zero inputs crashed
         # later with "method `len` not found on type `i64`".
-        if native_action_inputs.len() == 0:
+        val focused_inputs = native_action_inputs
+        if effective_entry_closure and focused_inputs.len() == 0:
             _cli_eprint("Error: native-build entry closure is empty (source snapshot unavailable)")
+            return 1
+        # Bulk builds still require the entry snapshot for action identity.
+        if whole_source and native_action_inputs.len() == 0:
+            _cli_eprint("Error: native-build whole-source entry snapshot unavailable")
             return 1
         # The real worker has now accepted its exact inputs, including a
         # coordinator-published closure that required no second walk.
@@ -2104,7 +2132,7 @@ fn _cli_native_build_inner(
             options.allowed_families = library_policy.allowed_families
             var native_inputs: [text] = []
             if effective_entry_closure or native_group_requested:
-                for cf in native_action_inputs:
+                for cf in focused_inputs:
                     native_inputs = native_inputs.push(cf)
                     options = cli_native_build_add_bootstrap_input(options, cf)
             else:
@@ -2174,7 +2202,7 @@ fn _cli_native_build_inner(
             options.allowed_families = library_policy.allowed_families
             var native_inputs: [text] = []
             if effective_entry_closure or native_group_requested:
-                for cf in native_action_inputs:
+                for cf in focused_inputs:
                     native_inputs = native_inputs.push(cf)
                     options = cli_native_build_add_bootstrap_input(options, cf)
             else:
