@@ -348,20 +348,26 @@ unsure, retain".
   `native_text_rc_v1`. With the flag unset this changes nothing; a
   nested-lambda program disassembles identically.
 
-Peak RSS, macOS arm64, 1M iterations:
+Pushed copies are rooted only in a CLEAN array, and only in a function with
+no `rt_array_pop` / `rt_array_remove`. `pop()` boxes the element with
+`rt_enum_new` (Some), and `rt_enum_new` retains it permanently. Rooting the
+copy there kept a dead root per iteration: pop measured 107 -> 150 MB before
+this gate.
+
+Peak RSS, macOS arm64, MiB:
 
 | Repro | flag 0 | flag 3 before | flag 3 after |
 |---|---|---|---|
-| `a[0] = i.to_string()` | 107 MB | 62 MB | 1.6 MB |
-| `a.push(i.to_string()); val q = a.pop()` | 180 MB | 107 MB | 150 MB |
-| `keep(i.to_string())` (generic, discarded) | 56 MB | 100 MB | 98 MB |
+| `a[0] = i.to_string()`, 1M | 102 | 59 | 1.6 |
+| push + `val q = a.pop()`, 1M | 169 | 102 | 101 |
+| `keep(i.to_string())` (generic, discarded), 1M | 53 | 95 | 93 |
+| to_string 1M / 2M | 54 / 102 | 1.6 / 1.6 | 1.6 / 1.6 |
+| `[text]` rows 20k / 40k | 53 / 101 | 1.8 / 1.8 | 1.8 / 1.8 |
 
 Open, recorded rather than fixed:
 
-- **pop regression (107 -> 150 MB).** `a.pop()` lowers to
-  `rt_array_get` + `rt_enum_new` (Some), and `rt_enum_new` is an unknown
-  callee that retains its payload permanently. The pushed copy is now an rc
-  root that never reaches 0, so each iteration also leaves an rc-table entry.
+- **pop still leaks.** The Option box retains the popped element permanently.
+  Releasing it needs an RC model for enums.
 - **Generic boxing.** Passing text to a generic `T` param goes through runtime
   calls outside the borrow lists (`rt_string_data`, among others). Each one
   retains the argument permanently, about 9 counts per call. This is why the

@@ -215,8 +215,9 @@ fn rc_retain_v1(func: MirFunction, level: i64 = 1) -> MirFunction:
 #     copied array may hold an element word without its count. rt_array_clear
 #     still leaks the cleared elements (no loop is emitted).
 #   - stage 3: a fresh value (rt_string_new: a pushed text is a copy) whose
-#     only use stores it into an array slot is shared at birth and the slot
-#     ADOPTS that count (no retain at the store).
+#     only use stores it into a CLEAN array slot is shared at birth and the
+#     slot ADOPTS that count (no retain at the store); skipped in a function
+#     that pops / removes (the Option box would keep the root forever).
 #   - stage 2+: a user-call result in an erased i64 / u64 word (generic `T`)
 #     is a holder too, so a discarded or word-bound result drops the callee's
 #     Ret count at overwrite / exit (rt_* names excluded).
@@ -564,14 +565,15 @@ fn rcs_clean_arrays(func: MirFunction, cand: Dict<i64, bool>, deep_freed: Dict<i
             clean[id] = true
     clean
 
-fn rcs_slot_store_of(inst: MirInst, v: i64) -> bool:
-    """`inst` stores `v` into an array slot, and reads it nowhere else."""
+fn rcs_slot_store_of(inst: MirInst, v: i64, clean: Dict<i64, bool>) -> bool:
+    """`inst` stores `v` into a slot of a clean array (one that releases its
+    slots), and reads it nowhere else."""
     match inst.kind:
         case Call(_, func_op, args):
             val name = rcr_callee_name(func_op)
             if not RCR_STORING_CALLS.contains(name) or name == "rt_closure_set_capture" or args.len() < 2:
                 return false
-            if rcr_operand_local(args[args.len() - 1]) != v:
+            if rcr_operand_local(args[args.len() - 1]) != v or not clean.contains(rcr_operand_local(args[0])):
                 return false
             var i = 0
             while i < args.len() - 1:
@@ -579,11 +581,11 @@ fn rcs_slot_store_of(inst: MirInst, v: i64) -> bool:
                     return false
                 i = i + 1
             true
-        case Aggregate(_, kind, ops):
+        case Aggregate(dest, kind, ops):
             val is_array = match kind:
                 case Array(_): true
                 case _: false
-            if not is_array:
+            if not is_array or not clean.contains(dest.id):
                 return false
             var n = 0
             for op in ops:
@@ -720,6 +722,18 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
     var share_after: Dict<text, i64> = {}
     var adopt_at: Dict<text, i64> = {}
     var store_adopt: Dict<text, i64> = {}
+    # A popped / removed element is boxed by rt_enum_new (an Option), which
+    # retains it permanently: rooting the stored copy then only costs an
+    # rc-table entry. Store adoption is skipped in such functions.
+    var has_pop = false
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(_, func_op, _):
+                    val pn = rcr_callee_name(func_op)
+                    if pn == "rt_array_pop" or pn == "rt_array_remove":
+                        has_pop = true
+                case _: ()
     bi = 0
     for block in func.blocks:
         var ii = 0
@@ -757,7 +771,7 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
                     # array slot (push / set / insert, array literal): the
                     # slot adopts the birth count instead of retaining.
                     val sp = use_pos[cur]
-                    if sp.block == bi and sp.index >= 0 and rcs_slot_store_of(func.blocks[sp.block].instructions[sp.index], cur):
+                    if not has_pop and sp.block == bi and sp.index >= 0 and rcs_slot_store_of(func.blocks[sp.block].instructions[sp.index], cur, clean):
                         store_adopt["{sp.block}:{sp.index}"] = cur
                         share_after["{bi}:{ii}"] = start
             # A clean array's pop / remove result takes over the slot's count.
