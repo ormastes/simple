@@ -1,0 +1,81 @@
+# @cover src/compiler/80.driver/driver_hir_cache.spl 80%
+# @cover src/compiler/20.hir/hir_codec.spl 80%
+# @req stage3_hir_cache_reencode_selfcheck_and_low_store_rate_2026_10_19
+# @manual: show
+
+"""# HIR Cache Store Self-Check Acceptance Specification
+
+## Purpose and audience
+Purpose: the HIR cache publishes a lowered module only when the store-side
+self-check (`hir_cache_selfcheck_blob`: decode, then re-encode byte-for-byte)
+returns an empty verdict. Stage 3 once logged
+`[hir-cache] SELFCHECK FAILED ... reason=reencode line=34858 field=1
+expected=10 got=0` and stored 25 of 771 modules, and an RC68 Windows build
+refused `src/lib/common/traceability/schema.spl` as `reader ... truncated`.
+This acceptance spec runs that exact store gate on real repository modules
+and proves the gate still names a damaged blob instead of admitting it.
+Audience: compiler engineers who maintain the HIR cache codec and its
+store-rate telemetry.
+
+Bug: doc/08_tracking/bug/stage3_hir_cache_reencode_selfcheck_and_low_store_rate_2026_10_19.md
+"""
+
+use std.spec.*
+use std.spec.step
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.statements.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_codec.{hir_module_encode}
+use compiler.driver.driver_hir_cache.{hir_cache_selfcheck_blob, hir_cache_first_difference}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn lower_repo_module(path: text) -> HirModule:
+    val src = rt_file_read_text(path) ?? ""
+    expect(src.len()).to_be_greater_than(0)
+    val parsed = parse_full_frontend(src, path, "acceptance", Logger(level: 0))
+    var hl = HirLowering.with_filename(path)
+    hl.lower_module(parsed)
+
+fn store_gate_blob(path: text) -> text:
+    val hm = lower_repo_module(path)
+    val blob = hir_module_encode(hm)
+    expect(blob.len()).to_be_greater_than(0)
+    blob
+
+# @manual_section: Store gate admits real modules
+describe "HIR cache store self-check on real modules":
+    # @manual scenario evidence
+    it "admits the traceability schema module that RC68 refused":
+        # @req stage3_hir_cache_reencode_selfcheck_and_low_store_rate_2026_10_19
+        step("Lower src/lib/common/traceability/schema.spl and encode it")
+        val blob = store_gate_blob("src/lib/common/traceability/schema.spl")
+        step("Verify: the store self-check verdict is empty (entry would be stored)")
+        expect(hir_cache_selfcheck_blob(blob)).to_equal("")
+
+    it "admits a structs-only module whose values were once written absent":
+        # @req stage3_hir_cache_reencode_selfcheck_and_low_store_rate_2026_10_19
+        step("Lower src/lib/common/plugin/iface_id.spl and encode it")
+        val blob = store_gate_blob("src/lib/common/plugin/iface_id.spl")
+        step("Verify: no reencode got=0 drift; verdict is empty")
+        expect(hir_cache_selfcheck_blob(blob)).to_equal("")
+
+# @manual_section: Store gate still refuses damaged blobs
+describe "HIR cache store self-check refusal diagnostics":
+    it "names a truncated blob as a decode refusal":
+        # @req stage3_hir_cache_reencode_selfcheck_and_low_store_rate_2026_10_19
+        step("Cut a real blob in half and run the store self-check")
+        val blob = store_gate_blob("src/lib/common/plugin/iface_id.spl")
+        val damaged = blob.substring(0, blob.len() / 2)
+        val verdict = hir_cache_selfcheck_blob(damaged)
+        step("Verify: the verdict starts with reason=decode, so it is never stored")
+        expect(verdict).to_start_with("reason=decode")
+
+    it "locates the first differing line and field of a drifted re-encode":
+        # @req stage3_hir_cache_reencode_selfcheck_and_low_store_rate_2026_10_19
+        step("Compare an expected frame with a got=0 drift in field 1 of line 2")
+        val diff = hir_cache_first_difference("hdr\n10\tx\n", "hdr\n0\tx\n")
+        expect(diff).to_equal("line=2 field=1 expected=10 got=0")
