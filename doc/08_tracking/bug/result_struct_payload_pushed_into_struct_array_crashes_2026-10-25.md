@@ -1,6 +1,6 @@
 # Result<Struct> payload pushed into [Struct] crashes (2026-10-25)
 
-Status: OPEN. Source workaround on work/p3fix-g2cold (2 sites); compiler root fix
+Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: OPEN. Source workaround on work/p3fix-g2cold (2 sites); compiler root fix
 candidate is PR #4667's box_runtime_value record guard (unproven for this shape,
 it lands only through the Phase 3 self-rebuild).
 

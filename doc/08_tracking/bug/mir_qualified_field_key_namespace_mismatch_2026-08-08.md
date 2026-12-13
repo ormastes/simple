@@ -1,7 +1,7 @@
 # MIR qualified struct-field key namespace mismatch: b9e23914a0e's new tier cannot fire across an import
 
 **Date:** 2026-08-08
-Status: OPEN (P1)
+Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: OPEN (P1)
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 this doc
 **Severity:** High (the landed fix is plausibly a NO-OP on the case it claims to fix)

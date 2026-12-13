@@ -1,6 +1,6 @@
 # LLVM process tuple facade not selected in admitted P2 probe
 
-Status: fix implemented in source (LLVM backend unit specs passed in interpreter mode; native AArch64 P2 probe re-verification pending). Severity: P1 for effectful compiler/tool subprocess results. Not a claim that every importer or backend is affected.
+Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: fix implemented in source (LLVM backend unit specs passed in interpreter mode; native AArch64 P2 probe re-verification pending). Severity: P1 for effectful compiler/tool subprocess results. Not a claim that every importer or backend is affected.
 
 Producer SHA256: `855f48d3c9f9d915be2c8d732d4da3186caa0fb49f55ba3c780a47a1bb7efd42`, source `33bc5c6d1d8`. A private Git fixture compiled with native-build, explicit entry closure/cache and `--runtime-bundle core-c`; provider receipt says `backend=llvm`. Compilation exited 0. Executing the exact XRay runtime-materialization helper then failed its archive-query guard (exit 10), although the qualified Clang query works natively.
 

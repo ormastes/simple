@@ -1,6 +1,6 @@
 # enum_payload_type_mismatch_optional_text
 
-Status: compiler fix committed (unverified: producer not rebuilt).
+Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: compiler fix committed (unverified: producer not rebuilt).
 
 Symptom: `CompileResult.CodegenError` payload mismatch at 0 (driver_aot_codegen_outputs compile_to_c_directory) for `if val present = cmake_err: return CompileResult.CodegenError(present)` with `cmake_err: text?`.
 

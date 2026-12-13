@@ -1,7 +1,7 @@
 # Native ExistsCheck uses its presence boolean as a struct payload
 
 - **ID:** native_exists_check_struct_payload_becomes_bool_2026-07-25
-- **Status:** OPEN
+- **Status:** CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: OPEN
 - **Severity:** high for native `optional_struct.?.field` expressions
 - **Lane:** native-build / Cranelift
 

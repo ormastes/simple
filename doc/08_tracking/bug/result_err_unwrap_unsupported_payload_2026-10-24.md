@@ -1,6 +1,6 @@
 # result_err_unwrap_unsupported_payload
 
-Status: compiler fix committed (unverified: producer not rebuilt).
+Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: compiler fix committed (unverified: producer not rebuilt).
 
 Symptom: `unsupported Result.err() payload type` (backend_plugin/loader.spl) for `validated.err().unwrap()` with an enum error type.
 

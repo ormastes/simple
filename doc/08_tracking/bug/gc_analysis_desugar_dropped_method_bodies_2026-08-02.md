@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - **Date:** 2026-08-02
-- Status: OPEN (P1)
+- Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: OPEN (P1)
 - Status re-verified 2026-08-17 by source inspection (triage shard 01).
   `BarrierAnalysis.analyze()`, fixed 2026-08-08) are now executable and
   covered; `mod.spl` (`RootAnalysis.create`/`BarrierAnalysis.create` TAB-named

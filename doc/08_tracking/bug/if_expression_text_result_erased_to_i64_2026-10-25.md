@@ -1,6 +1,6 @@
 # Nested if-expression text result erased to i64 (runtime_compiler rt_dir) (2026-10-25)
 
-**Status:** wait-verify
+**Status:** CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: wait-verify
 
 ## Symptom
 Phase 3 Stage 3 hello world (bypass route) after codegen: `Hosted native linking

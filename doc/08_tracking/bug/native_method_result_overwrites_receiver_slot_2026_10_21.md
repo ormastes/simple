@@ -1,6 +1,6 @@
 # native_method_result_overwrites_receiver_slot_2026_10_21
 
-Status: fix-implemented-verification-pending. Root fix landed (`switch_operators_calls.spl:12241`); Stage 3 native-build of `n88b_native_producer_idioms_native.spl` pending. Native-codegen defect (HIR/MIR).
+Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: fix-implemented-verification-pending. Root fix landed (`switch_operators_calls.spl:12241`); Stage 3 native-build of `n88b_native_producer_idioms_native.spl` pending. Native-codegen defect (HIR/MIR).
 The real fix is in 20.hir/50.mir type propagation (owned by phase-3 agent a508755bae341480a); not changed here.
 
 ## Workaround pinned only (n88_b, 2026-11-04) - real fix still open

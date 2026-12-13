@@ -3,7 +3,7 @@
 
 (Supersedes the 2026-09-16 normalization-pass "needs owner triage" note.)
 
-**Status:** fix-implemented-verification-pending (source fix verified; native-build + llc-18 executable linking/execution pending)  **Found:** 2026-07-16 (p_shortcircuit lane)  **Path:** native-build --entry (strict-llvm)
+**Status:** CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: fix-implemented-verification-pending (source fix verified; native-build + llc-18 executable linking/execution pending)  **Found:** 2026-07-16 (p_shortcircuit lane)  **Path:** native-build --entry (strict-llvm)
 ```simple
 fn t() -> bool:
     return true
