@@ -161,20 +161,8 @@ int64_t max(int64_t left, int64_t right) {
     return left > right ? left : right;
 }
 
-int32_t rt_package_chmod(const uint8_t* path, uint64_t path_len, int32_t mode) {
-#if defined(_WIN32)
-    (void)path;
-    (void)path_len;
-    (void)mode;
-    return 0;
-#else
-    if (!path || path_len == 0 || path_len >= 4096) return -1;
-    char buffer[4096];
-    memcpy(buffer, path, (size_t)path_len);
-    buffer[path_len] = '\0';
-    return chmod(buffer, (mode_t)mode) == 0 ? 0 : -1;
-#endif
-}
+/* rt_package_chmod lives in runtime_package_chmod.c (shared by the ordinary
+ * and core-C source lists). */
 
 /* Rest of the package_sffi.spl family (Rust twin: runtime value/sffi/package.rs).
  * Text args arrive as (ptr,len) pairs: every name below is in text_arg_indices

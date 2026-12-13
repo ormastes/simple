@@ -1,0 +1,73 @@
+#!/bin/sh
+# check-ordinary-runtime-extern-owners.shs
+#
+# Every `extern fn rt_*` declared by the given Simple modules must have a C
+# definition in some source of the ORDINARY runtime list of
+# src/compiler/70.backend/backend/runtime_compiler.spl (`var sources = ["runtime", ...]`),
+# i.e. the C-only link set a pure-Simple `native-build` uses without a
+# --runtime-bundle. The unbacked-extern ratchet does not cover this: its
+# census reads `nm` of link artifacts that carry the core-C owners.
+#
+# Incident 2026-12-11: Stage-2 `native-build --entry src/app/test_runner_new/main.spl`
+# failed with `undefined symbol: rt_package_chmod` -- its only C owner was
+# runtime_core_host_services.c, which only the core-C list carries.
+#
+# Usage: sh scripts/check/check-ordinary-runtime-extern-owners.shs [--root DIR] [module.spl ...]
+# Default modules: the test_runner_execute module named in the incident.
+# Verdict (last line): PASS exit 0 / FAIL exit 1 / ERROR exit 2.
+
+root="."
+if [ "$1" = "--root" ]; then root="$2"; shift 2; fi
+if [ "$#" -eq 0 ]; then
+    set -- src/app/test_runner/nogc_sync_mut/test_runner_execute.spl
+fi
+
+list_file="$root/src/compiler/70.backend/backend/runtime_compiler.spl"
+if [ ! -f "$list_file" ]; then
+    echo "ERROR — nothing was checked (missing $list_file)"
+    exit 2
+fi
+names=$(grep -m1 '^    var sources: \[text\] = \["runtime", ' "$list_file" |
+    sed 's/^[^[]*\[text\] = \[//; s/\].*$//; s/"//g; s/,/ /g')
+if [ -z "$names" ]; then
+    echo "ERROR — nothing was checked (ordinary source list not found)"
+    exit 2
+fi
+
+defs=""
+nsrc=0
+for n in $names; do
+    c="$root/src/runtime/$n.c"
+    [ -f "$c" ] || continue
+    nsrc=$((nsrc + 1))
+    d=$(grep -oE '^[A-Za-z_][A-Za-z0-9_ ]*[ *]+rt_[a-z0-9_]+\(' "$c" | grep -oE 'rt_[a-z0-9_]+\($' | tr -d '(')
+    defs="$defs
+$d"
+done
+
+checked=0
+missing=""
+for m in "$@"; do
+    f="$root/$m"
+    if [ ! -f "$f" ]; then
+        echo "ERROR — nothing was checked (missing module $m)"
+        exit 2
+    fi
+    for sym in $(grep -oE '^extern fn rt_[a-z0-9_]+' "$f" | sed 's/^extern fn //' | sort -u); do
+        checked=$((checked + 1))
+        if ! printf '%s\n' "$defs" | grep -qx "$sym"; then
+            missing="$missing $sym"
+        fi
+    done
+done
+
+if [ "$checked" -eq 0 ] || [ "$nsrc" -eq 0 ]; then
+    echo "ERROR — nothing was checked (externs=$checked sources=$nsrc)"
+    exit 2
+fi
+if [ -n "$missing" ]; then
+    echo "FAIL — $checked extern(s) checked against $nsrc ordinary C source(s); no C owner:$missing"
+    exit 1
+fi
+echo "PASS — $checked extern(s) checked against $nsrc ordinary C source(s), all owned"
+exit 0

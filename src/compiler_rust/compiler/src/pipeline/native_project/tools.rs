@@ -561,6 +561,8 @@ fn build_c_runtime_library(
         // the .c file itself survived, which silently reintroduced 18
         // LNK2019 unresolved externals at the Stage 2 link.
         "runtime_core_host_services.c",
+        // rt_package_chmod sole C owner (shared with the ordinary list).
+        "runtime_package_chmod.c",
         "runtime_fork.c",
         "runtime_memtrack.c",
         "runtime_process.c",
