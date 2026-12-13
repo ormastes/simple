@@ -9,10 +9,22 @@ use crate::error::{codes, CompileError, ErrorContext};
 use crate::value::{Value, ATTR_STRONG};
 
 use super::super::{
-    exec_node, exec_block_fn, exec_if_expr, exec_if_core, exec_match_expr, exec_match_core, pattern_matches, ClassDef,
-    Control, Enums, Env, FunctionDef, ImplMethods,
+    exec_block_fn, pattern_matches, ClassDef, Control, Enums, Env, FunctionDef, ImplMethods,
 };
 use crate::value::CowEnv;
+
+// Initializers must not bind a nil value when an arm transfers control.
+// Unlabelled jumps also use the existing closure-body loop protocol.
+fn arm_value(flow: Control, value: Option<Value>) -> Result<Value, CompileError> {
+    match flow {
+        Control::Next => Ok(value.unwrap_or(Value::Nil)),
+        Control::Return(v) => Err(CompileError::ArmReturn(Box::new(v))),
+        Control::Break(v, None) => Err(CompileError::LoopBreak(v)),
+        Control::Continue(None) => Err(CompileError::LoopContinue),
+        Control::Break(v, Some(label)) => Err(CompileError::LabeledBreak(v, label)),
+        Control::Continue(Some(label)) => Err(CompileError::LabeledContinue(label)),
+    }
+}
 
 pub(super) fn eval_control_expr(
     expr: &Expr,
@@ -206,15 +218,7 @@ pub(super) fn eval_control_expr(
                 // branches propagate correctly. Dirty-only + refresh channel:
                 // see copy_back_block_writes.
                 crate::interpreter::block_exec::copy_back_block_writes(&block_env, env);
-                match flow {
-                    // A `return` inside an if/match EXPRESSION arm must propagate out of the
-                    // function, not become the expression's value. Reuse the `?`-operator
-                    // early-return channel (ArmReturn, a TryError sibling), which is already caught at every
-                    // function/method/lambda/class boundary. See bug
-                    // interp_return_in_match_expr_swallowed_2026-06-30.
-                    Control::Return(v) => return Err(CompileError::ArmReturn(Box::new(v))),
-                    _ => last_val.unwrap_or(Value::Nil),
-                }
+                arm_value(flow, last_val)?
             } else {
                 branch_result
             };
@@ -357,108 +361,9 @@ pub(super) fn eval_control_expr(
                     // arm body. Clear them after insertion so dirty-only
                     // write-back cannot overwrite a same-named outer value.
                     arm_env.clear_dirty();
-                    // The arm body is a block: its declarations (a block
-                    // `enum` included — both statics and thread-local variants)
-                    // end with the arm, even on early return or error.
-                    let _arm_enum_scope = crate::interpreter::enter_block_enum_scope();
-                    let arm_shadows =
-                        crate::interpreter::capture_node_scope_shadows(&arm.body.statements, &mut arm_env);
-                    let mut result = Value::Nil;
-                    let stmt_count = arm.body.statements.len();
-                    for (idx, stmt) in arm.body.statements.iter().enumerate() {
-                        let is_last = idx == stmt_count - 1;
-
-                        // For the last statement, handle if/match specially to capture implicit return.
-                        // Use the *_core variants so explicit `return` statements inside the arm
-                        // propagate upward rather than being collapsed into a value.
-                        if is_last {
-                            // COVERAGE: the arm-tail `if`/`match` below run
-                            // through exec_if_core / exec_match_core, not
-                            // exec_node, so the header of the last statement
-                            // of an arm of a value-position `match`
-                            // (`val r = match`, `return match`) ran unrecorded
-                            // -- the twin of the tail record in exec_block_fn.
-                            // Only for If/Match: any other tail falls through to
-                            // exec_node below, which records it itself (under the
-                            // invoker inside a closure body, which would put a
-                            // lambda line in a second file).
-                            if matches!(stmt, Node::If(_) | Node::Match(_)) {
-                                crate::interpreter::coverage_helpers::record_node_coverage_lexical(stmt);
-                            }
-                            match stmt {
-                                Node::Expression(expr) => {
-                                    result =
-                                        evaluate_expr(expr, &mut arm_env, functions, classes, enums, impl_methods)?;
-                                    continue;
-                                }
-                                Node::If(if_stmt) => {
-                                    let (flow, val) =
-                                        exec_if_core(if_stmt, &mut arm_env, functions, classes, enums, impl_methods)?;
-                                    match flow {
-                                        Control::Next => {
-                                            result = val;
-                                        }
-                                        // A `return` inside an if/match EXPRESSION arm must propagate out of the
-                                        // function, not become the expression's value. Reuse the `?`-operator
-                                        // early-return channel (ArmReturn, a TryError sibling), which is already caught at every
-                                        // function/method/lambda/class boundary. See bug
-                                        // interp_return_in_match_expr_swallowed_2026-06-30.
-                                        Control::Return(v) => return Err(CompileError::ArmReturn(Box::new(v))),
-                                        Control::Break(..) => return Ok(Some(Value::Nil)),
-                                        Control::Continue(_) => break,
-                                    }
-                                    continue;
-                                }
-                                Node::Match(match_stmt) => {
-                                    let (flow, last_val) = exec_match_core(
-                                        match_stmt,
-                                        &mut arm_env,
-                                        functions,
-                                        classes,
-                                        enums,
-                                        impl_methods,
-                                    )?;
-                                    match flow {
-                                        Control::Next => {
-                                            result = last_val.unwrap_or(Value::Nil);
-                                        }
-                                        // A `return` inside an if/match EXPRESSION arm must propagate out of the
-                                        // function, not become the expression's value. Reuse the `?`-operator
-                                        // early-return channel (ArmReturn, a TryError sibling), which is already caught at every
-                                        // function/method/lambda/class boundary. See bug
-                                        // interp_return_in_match_expr_swallowed_2026-06-30.
-                                        Control::Return(v) => return Err(CompileError::ArmReturn(Box::new(v))),
-                                        Control::Break(..) => return Ok(Some(Value::Nil)),
-                                        Control::Continue(_) => break,
-                                    }
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        let arm_ctrl = {
-                            let _non_tail_expected = crate::interpreter::push_expected_target_type(None);
-                            exec_node(stmt, &mut arm_env, functions, classes, enums, impl_methods)?
-                        };
-                        match arm_ctrl {
-                            // A `return` inside an if/match EXPRESSION arm must propagate out of the
-                            // function, not become the expression's value. Reuse the `?`-operator
-                            // early-return channel (ArmReturn, a TryError sibling), which is already caught at every
-                            // function/method/lambda/class boundary. See bug
-                            // interp_return_in_match_expr_swallowed_2026-06-30.
-                            Control::Return(v) => return Err(CompileError::ArmReturn(Box::new(v))),
-                            Control::Break(..) => return Ok(Some(Value::Nil)),
-                            Control::Continue(_) => break,
-                            // exec_node already ran the statement; re-evaluating a
-                            // non-last expression statement here ran its side
-                            // effects twice. The last statement's value is captured
-                            // above. See bug
-                            // seed_val_match_arm_with_return_runs_twice_2026_11_12.
-                            Control::Next => {}
-                        }
-                    }
-                    crate::interpreter::restore_block_scope_shadows(arm_shadows, &mut arm_env);
+                    // Use the same block evaluator as an if expression. Preserve the
+                    // transfer until arm-local names and subject writes are reconciled.
+                    let (flow, result) = exec_block_fn(&arm.body, &mut arm_env, functions, classes, enums, impl_methods)?;
                     // Pattern bindings shadow any same-named outer variable for
                     // the entire arm; redeclaring or mutating them inside the
                     // arm must never copy back to `env`.
@@ -494,7 +399,7 @@ pub(super) fn eval_control_expr(
                             classes,
                         );
                     }
-                    return Ok(Some(result));
+                    return arm_value(flow, result).map(Some);
                 }
             }
             Err(crate::interpreter::interpreter_control::match_no_arm_error(
