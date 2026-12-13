@@ -112,11 +112,14 @@ find_undefined_symbol_line() {
 extern_refused() {
     # Accept conventional ELF, Darwin and COFF diagnostics. Match the exact
     # probe on the diagnostic line or the first line after a Darwin header.
+    # The in-process default linker rejects missing implementations before
+    # invoking the system linker, with a distinct weak-stub diagnostic.
     awk -v symbol="$2" '
         BEGIN { pattern = "(^|[^[:alnum:]_])_?" symbol "([^[:alnum:]_]|$)" }
         {
             line = tolower($0)
-            if ((darwin || line ~ /undefined (symbol|reference)|unresolved external|unresolved symbol/) && $0 ~ pattern) found = 1
+            refused_stub = line ~ /internal simple symbol[(]s[)] have no implementation and would be fabricated as weak stubs/
+            if ((darwin || refused_stub || line ~ /undefined (symbol|reference)|unresolved external|unresolved symbol/) && $0 ~ pattern) found = 1
             darwin = line ~ /undefined symbols for architecture/
         }
         END { exit !found }
@@ -359,12 +362,13 @@ EOF
         st_fail=1
     fi
 
-    for diagnostic in "undefined symbol: $st_sym" "undefined reference to $st_sym" "unresolved external symbol _$st_sym"; do
+    refused_stub="Build failed: 1 internal Simple symbol(s) have no implementation and would be fabricated as weak stubs returning the tagged-nil sentinel 3:"
+    for diagnostic in "$refused_stub $st_sym" "undefined symbol: $st_sym" "undefined reference to $st_sym" "unresolved external symbol _$st_sym"; do
         printf '%s\n' "$diagnostic" > "$st_dir/link.log"
         st_checked=$((st_checked + 1))
         extern_refused "$st_dir/link.log" "$st_sym" || st_fail=1
     done
-    for diagnostic in "E-SFFI-016: missing return in non-unit function $st_sym" "undefined symbol: ${st_sym}_helper"; do
+    for diagnostic in "$refused_stub ${st_sym}_helper" "Warning: 1 internal Simple symbol(s) will be stubbed: $st_sym" "E-SFFI-016: missing return in non-unit function $st_sym" "undefined symbol: ${st_sym}_helper"; do
         printf '%s\n' "$diagnostic" > "$st_dir/link.log"
         st_checked=$((st_checked + 1))
         if extern_refused "$st_dir/link.log" "$st_sym"; then
