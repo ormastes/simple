@@ -59,7 +59,8 @@ use std.nogc_sync_mut.enterprise_sale.foundation.{
     accepted, denied, session_valid, role_allows
 }
 use std.nogc_sync_mut.enterprise_sale.goods_sale.{
-    sale_product_price, sale_place_order_taxed, sale_place_order_lines, sale_order_status, sale_order_jurisdiction
+    sale_product_price, sale_place_order_taxed, sale_place_order_lines, sale_order_status, sale_order_jurisdiction,
+    sale_order_line_jurisdictions
 }
 
 struct QuoteLine:
@@ -423,12 +424,25 @@ fn quote_accept(store: EnterpriseStore, session: SessionContext, tenant: TenantC
     # The derived key lives in the shared per-tenant idempotency namespace: if
     # an unrelated command already used it, the order path "replays" that
     # command and books nothing. Accept only when the result names THIS order
-    # and the order really exists (single-line: with the quoted jurisdiction;
-    # a multi-line order has none); otherwise the quote stays sent.
-    val want_jurisdiction = if single: jurisdictions[0] else: ""
+    # and the order really exists with the quoted jurisdiction(s) (single-line:
+    # the order's one jurisdiction; multi-line: every line's, in order);
+    # otherwise the quote stays sent.
+    var jurisdictions_match = true
+    if single:
+        jurisdictions_match = sale_order_jurisdiction(store, tenant.tenant_id, order_id) == jurisdictions[0]
+    else:
+        val booked = sale_order_line_jurisdictions(store, tenant.tenant_id, order_id)
+        if booked.len() != jurisdictions.len():
+            jurisdictions_match = false
+        else:
+            var bi = 0
+            while bi < booked.len():
+                if booked[bi] != jurisdictions[bi]:
+                    jurisdictions_match = false
+                bi = bi + 1
     if placed.detail != order_id or
             sale_order_status(store, tenant.tenant_id, order_id) == "" or
-            sale_order_jurisdiction(store, tenant.tenant_id, order_id) != want_jurisdiction:
+            not jurisdictions_match:
         return denied("conflict", quote_id + ":order-key")
     quote_write_event(store, tenant, who, envelope, quote_id, rev, "accepted", order_id, order_id)
 

@@ -27,7 +27,9 @@ use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore, store_open, store
 use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext, CommandEnvelope, Money
 }
-use std.nogc_sync_mut.enterprise_sale.goods_sale.{sale_setup, sale_add_product, sale_receive_stock}
+use std.nogc_sync_mut.enterprise_sale.goods_sale.{
+    sale_setup, sale_add_product, sale_receive_stock, sale_place_order_lines, sale_order_line_jurisdictions
+}
 use std.nogc_sync_mut.enterprise_sale.quote.{
     quote_setup, quote_totals, quote_create, quote_add_line, quote_send, quote_accept
 }
@@ -72,4 +74,42 @@ describe "WP-17 quote records — a multi-line quote converts to one order":
         # @capture(statistics): accept verdict and receivable
         expect(r.ok).to_equal(true)
         expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(quote_totals(store, "tenant-a", "Q-M").gross_cents)  # oracle: 15811 = 14747 + 495 + 569
+        store_close(store)
+
+    it "keeps each line's jurisdiction readable and refuses delimiter-carrying fields":
+        # @req REQ-WP17-017
+        val path = "build/test-artifacts/wp17_quote_multiline_jur.db"
+        dir_create_all("build/test-artifacts")
+        if file_exists(path):
+            file_delete(path)
+        val store = store_open(path)
+        sale_setup(store)
+        gl_setup(store)
+        tax_setup(store)
+        quote_setup(store)
+        val t = TenantContext(tenant_id: "tenant-a", name: "Alpha Trading")
+        val admin = ActorContext(actor_id: "admin-1", role: "admin")
+        val cfo = ActorContext(actor_id: "cfo-1", role: "finance")
+        val rep = ActorContext(actor_id: "rep-1", role: "sales")
+        val sa = SessionContext(token: "tok-a", actor_id: "admin-1", tenant_id: "tenant-a", active: true)
+        val sc = SessionContext(token: "tok-c", actor_id: "cfo-1", tenant_id: "tenant-a", active: true)
+        val s = SessionContext(token: "tok-r", actor_id: "rep-1", tenant_id: "tenant-a", active: true)
+        sale_add_product(store, sa, t, admin, "SKU-A", "Widget", Money(amount_cents: 1999, currency: "USD"))
+        sale_add_product(store, sa, t, admin, "SKU-B", "Gadget", Money(amount_cents: 1250, currency: "USD"))
+        sale_receive_stock(store, sa, t, admin, "SKU-A", 10)
+        sale_receive_stock(store, sa, t, admin, "SKU-B", 10)
+        tax_rate_set(store, sc, t, cfo, envelope("tax-tx"), "US-TX", "goods", 825)
+        tax_rate_set(store, sc, t, cfo, envelope("tax-ca"), "US-CA", "goods", 650)
+        step("Accept a two-line quote and read each line's jurisdiction back")
+        quote_create(store, s, t, rep, envelope("c"), "Q-J", 2000)
+        quote_add_line(store, s, t, rep, envelope("l1"), "Q-J", "SKU-A", 1, "US-TX")
+        quote_add_line(store, s, t, rep, envelope("l2"), "Q-J", "SKU-B", 2, "US-CA")
+        quote_send(store, s, t, rep, envelope("s"), "Q-J")
+        val r = quote_accept(store, s, t, rep, envelope("a"), "Q-J", 1500)
+        expect(r.ok).to_equal(true)
+        expect(sale_order_line_jurisdictions(store, "tenant-a", r.detail)).to_equal(["US-TX", "US-CA"])
+        step("Refuse a jurisdiction that carries a line delimiter")
+        val bad = sale_place_order_lines(store, s, t, rep, envelope("bad"), "ORD-BAD", ["SKU-A", "SKU-B"], [1, 1], ["US-TX|x", "US-CA"])
+        expect(bad.ok).to_equal(false)
+        expect(bad.reason).to_equal("invalid-record")
         store_close(store)
