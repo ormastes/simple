@@ -13,7 +13,7 @@ facade with `./bin/simple gen-lean source-model FILE TARGET`, using argv
 entries rather than shell interpolation. The maintained command path is
 `cli_gen_lean` → `cli_run_file("src/app/gen_lean/main.spl", ...)` →
 `delegate_gen_lean` → `./bin/simple run
-src/compiler/90.tools/verify/source_model_v1.spl FILE TARGET`. No dispatcher
+src/app/gen_lean/source_model_v1.spl FILE TARGET`. No dispatcher
 is copied, injected or replaced and no subprocess success is fabricated.
 This extends the established gen-lean process-testing approach to the public
 command route and real worker delegation.
