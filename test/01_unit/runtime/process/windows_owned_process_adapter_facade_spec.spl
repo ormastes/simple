@@ -1,0 +1,82 @@
+# @platform: windows
+# Purpose and audience: runtime maintainers verify the Windows owned-process
+# adapter through the Simple V3 facade, not only through its C self-check.
+# @req REQ-WIN-OWN-FACADE-001 REQ-WIN-OWN-FACADE-002
+# @manual_section: Windows owned-process facade
+# Bug: trace_owned_process_windows_adapter_no_c_unit_test_2026-11-06 (coverage gap:
+# these scenarios add facade coverage; they are not a pre-fix reproducer)
+"""Callers start a child through `process_owned_start_v3`, receive an opaque
+lease, and collect an exact result. These scenarios drive the real Windows
+adapter in src/runtime/runtime_process_owned.c from Simple code.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.process_ops.{process_owned_start_v3}
+use std.nogc_sync_mut.time_prim.{thread_sleep}
+
+const CMD_EXE: text = "C:/Windows/System32/cmd.exe"
+
+describe "Windows owned-process facade runs a real child":
+    it "should collect the exact exit code and output counts of an owned child":
+        # @req REQ-WIN-OWN-FACADE-001
+        step("Start cmd.exe that prints a line and exits with code 7")
+        match process_owned_start_v3(CMD_EXE, ["/c", "echo owned-hello& exit 7"], [], 30000, 1000, 65536):
+            case Err(reason): fail("owned start failed: {reason}")
+            case Ok(receipt):
+                expect(receipt.accepted).to_equal(true)
+                expect(receipt.version).to_equal(1)
+                var lease = receipt.lease()
+                step("Collect until the child is reaped")
+                var reaped = false
+                var exit_code = -1
+                var stdout_seen = 0
+                var tries = 0
+                while not reaped and tries < 600:
+                    match lease.collect():
+                        case Err(reason): fail("collect failed: {reason}")
+                        case Ok(result):
+                            reaped = result.reaped
+                            exit_code = result.exit_code
+                            stdout_seen = result.stdout_seen
+                            if reaped:
+                                expect(result.timed_out).to_equal(false)
+                                expect(result.runtime_error).to_equal(0)
+                    tries = tries + 1
+                    if not reaped:
+                        thread_sleep(50)
+                step("Verify exit 7 and that stdout bytes were observed")
+                expect(reaped).to_equal(true)
+                expect(exit_code).to_equal(7)
+                expect(stdout_seen).to_be_greater_than(0)
+
+describe "Windows owned-process facade rejects bad admission":
+    it "should reject a missing executable without granting a lease":
+        # @req REQ-WIN-OWN-FACADE-002
+        step("Start a program path that does not exist")
+        match process_owned_start_v3("C:/no/such/dir/simple_missing_child.exe", [], [], 5000, 1000, 4096):
+            case Ok(_): fail("missing executable produced an owned lease")
+            case Err(reason): expect(reason).to_contain("rejected")
+
+    it "should report a timed-out child instead of a normal exit":
+        # @req REQ-WIN-OWN-FACADE-002
+        step("Start a child that outlives a 500 ms deadline")
+        match process_owned_start_v3(CMD_EXE, ["/c", "ping -n 30 127.0.0.1 >nul"], [], 500, 500, 4096):
+            case Err(reason): fail("owned start failed: {reason}")
+            case Ok(receipt):
+                var lease = receipt.lease()
+                var reaped = false
+                var timed_out = false
+                var tries = 0
+                while not reaped and tries < 600:
+                    match lease.collect():
+                        case Err(reason): fail("collect failed: {reason}")
+                        case Ok(result):
+                            reaped = result.reaped
+                            timed_out = result.timed_out
+                    tries = tries + 1
+                    if not reaped:
+                        thread_sleep(50)
+                step("Verify the deadline was enforced")
+                expect(reaped).to_equal(true)
+                expect(timed_out).to_equal(true)
