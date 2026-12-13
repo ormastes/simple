@@ -1,0 +1,38 @@
+#!/bin/sh
+# Source via build-phase3-phase4.shs --mem-guard=/absolute/path/to/coordinator-exit-observer.shs
+# This optional diagnostic occupies the launcher's single memory-guard slot.
+# It requests producer RSS logging, but does not enforce a memory limit, sample
+# a PID, or collect a Windows DWORD. The shell can only record a returned
+# status. A killed observer may leave no receipt. Use a separate build root
+# for each concurrent attempt.
+run_with_mem_guard() (
+    # Re-enter the launcher's normal environment scrub and log redirection.
+    # Unset only in this subshell so the next guarded step still has its hook.
+    unset -f run_with_mem_guard || exit 2
+    case "$1:${4:-}" in
+        P3a:native-build|P3b:native-build) ;;
+        *) run_guarded_cmd "$@"; exit $? ;;
+    esac
+
+    observer_receipt=$2.status.sdn
+    if ! rm -f "$observer_receipt"; then
+        echo "ERROR: cannot retire prior coordinator status $observer_receipt" >&2
+        exit 2
+    fi
+    export SIMPLE_PHASE_RSS=1
+    observer_rc=0
+    run_guarded_cmd "$@" || observer_rc=$?
+
+    # Publish beside the log before any output qualification or Hello probe.
+    # Failure to publish must not replace the guarded command's exit status.
+    if observer_tmp=$(mktemp "$observer_receipt.XXXXXXXX") &&
+        printf 'phase3_coordinator_status_v1:\n  phase: "%s"\n  shell_exit_status: %s\n  native_exit_status: "unobserved"\n' \
+            "$1" "$observer_rc" > "$observer_tmp" &&
+        mv -f "$observer_tmp" "$observer_receipt"; then
+        :
+    else
+        if [ -n "${observer_tmp:-}" ]; then rm -f "$observer_tmp" || :; fi
+        echo "WARNING: cannot publish coordinator status $observer_receipt" >&2
+    fi
+    exit "$observer_rc"
+)

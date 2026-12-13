@@ -88,3 +88,19 @@ Run the coordinator once more detached with its exit code written to a file (as
 (every 30 s), set `SIMPLE_PHASE_RSS=1`, and print a line before and after each step of
 `run_ledger_shards`. The exit code, the time the coordinator PID disappears relative to the
 last worker `done`, and the last printed step separate the candidates above.
+
+### Coordinator evidence for the Windows rerun (TODO 1278)
+
+Rebuild the coordinator with the trace module. Set `SIMPLE_PHASE_RSS=1` for
+flushed stderr markers identifying PID, Unix microseconds, progress, current
+and peak RSS in KiB. Poll samples are spaced 30 seconds apart while polling
+continues. A blocked call can prevent the next sample. Correlate the last
+marker with independent process observations before attributing an exit.
+
+For a diagnostic phase 3 run, pass
+`--mem-guard=/absolute/path/to/scripts/bootstrap/coordinator-exit-observer.shs`
+to `scripts/bootstrap/build-phase3-phase4.shs`. This uses the single guard
+slot and **does not enforce memory limits**. Keep independent limits in place.
+The observer enables tracing and writes the shell status to
+`<log>.status.sdn` if control returns. Capture the Windows DWORD separately.
+The failure remains open pending Windows reproduction and link verification.
