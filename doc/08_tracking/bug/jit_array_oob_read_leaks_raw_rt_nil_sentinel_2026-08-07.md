@@ -421,3 +421,14 @@ Still NOT fixed by this change, and explicitly not claimed:
   check cannot be added there without also making `.get()` panic. Separate fix.
 - `max`/`min` keep the bare element type; they are optional too but were not on
   the measured collision path.
+
+### 2026-12-13 · Direct Cranelift regression coverage
+
+`src/compiler_rust/compiler/tests/array_bounds_jit.rs` verifies that a bare
+read at index 9 exits with status 1 and reports the length of 3. Valid and
+negative indices still return the integer 3. Typed interpolation previously
+printed a boxed enum address inside Some for both hits and misses. The
+renderer now prints `Option::None` for misses and `Option::Some(3)` for a
+hit containing 3. The missing value also selects the fallback through `??`.
+Keep this issue open for the CLI fixture, which expects the interpreter's
+plain `nil` and `3` spellings. The direct tests cover the typed renderer.

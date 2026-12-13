@@ -634,10 +634,13 @@ pub extern "C" fn rt_raw_f32_to_string(v: f64) -> RuntimeValue {
 /// doc/08_tracking/bug/parse_family_strips_option_jit_native_2026-08-02.md
 #[no_mangle]
 pub extern "C" fn rt_opt_value_to_string(v: RuntimeValue) -> RuntimeValue {
-    let s = if v.is_nil() {
+    // Array get/at returns a boxed Option. Flat payloads already carry
+    // their own tag. Only the canonical Option wrapper may be removed.
+    let s = if crate::value::objects::rt_is_none(v) {
         "Option::None".to_string()
     } else {
-        format!("Option::Some({})", value_to_display_string(v))
+        let payload = crate::value::objects::rt_unwrap_or_self(v);
+        format!("Option::Some({})", value_to_display_string(payload))
     };
     unsafe { crate::value::collections::rt_string_new(s.as_ptr(), s.len() as u64) }
 }
