@@ -2,12 +2,12 @@ use std::collections::HashMap;
 
 use crate::mir::{BlockId, CallTarget, LocalKind, MirBlock, MirFunction, MirInst, MirModule, Terminator, VReg};
 
-pub fn inline_small_pure_functions(_mir: &MirModule, functions: Vec<MirFunction>) -> Vec<MirFunction> {
+pub fn inline_small_pure_functions(mir: &MirModule, functions: Vec<MirFunction>) -> Vec<MirFunction> {
     let mut functions = inline_in_pool(functions);
     devirtualize_closure_calls(&mut functions);
     let mut functions = inline_in_pool(functions);
     release_direct_lambda_call_boxes(&mut functions);
-    let mut functions = inline_outlined_lambda_calls(functions);
+    let mut functions = inline_outlined_lambda_calls(&mir.type_registry, functions);
     eliminate_dead_closures(&mut functions);
     functions
 }
@@ -1209,7 +1209,7 @@ fn release_direct_lambda_call_boxes(functions: &mut [MirFunction]) {
 
 /// Inline devirtualized direct calls to outlined lambdas when the closure argument
 /// traces cleanly back to a dominating `ClosureCreate`, substituting captured VRegs directly.
-fn inline_outlined_lambda_calls(functions: Vec<MirFunction>) -> Vec<MirFunction> {
+fn inline_outlined_lambda_calls(registry: &crate::hir::TypeRegistry, functions: Vec<MirFunction>) -> Vec<MirFunction> {
     let candidates: HashMap<String, (usize, Vec<usize>)> = functions
         .iter()
         .enumerate()
@@ -1301,6 +1301,7 @@ fn inline_outlined_lambda_calls(functions: Vec<MirFunction>) -> Vec<MirFunction>
                 break;
             }
             inline_lambda_call(
+                registry,
                 &mut caller,
                 block_index,
                 call_pos,
@@ -1320,6 +1321,7 @@ fn inline_outlined_lambda_calls(functions: Vec<MirFunction>) -> Vec<MirFunction>
 
 #[allow(clippy::too_many_arguments)]
 fn inline_lambda_call(
+    registry: &crate::hir::TypeRegistry,
     caller: &mut MirFunction,
     block_index: usize,
     call_pos: usize,
@@ -1422,12 +1424,22 @@ fn inline_lambda_call(
                     continue;
                 }
             }
-            if let Some(MirInst::Load { dest, addr, .. }) = block.instructions.get(idx) {
+            if let Some(MirInst::Load { dest, addr, ty }) = block.instructions.get(idx) {
                 if let Some(&cap_vreg) = cap_addrs.get(addr) {
-                    instructions.push(MirInst::Copy {
-                        dest: remap_vreg(caller, *dest, &mut vreg_map),
-                        src: cap_vreg,
-                    });
+                    let dest = remap_vreg(caller, *dest, &mut vreg_map);
+                    // Closure slots carry struct/class references as an unchanged word. Preserve
+                    // the outlined Load's nominal type so a method call sees the real receiver.
+                    let inst = if matches!(registry.get(*ty), Some(crate::hir::HirType::Struct { .. })) {
+                        MirInst::Cast {
+                            dest,
+                            source: cap_vreg,
+                            from_ty: crate::hir::TypeId::I64,
+                            to_ty: *ty,
+                        }
+                    } else {
+                        MirInst::Copy { dest, src: cap_vreg }
+                    };
+                    instructions.push(inst);
                     idx += 1;
                     continue;
                 }
