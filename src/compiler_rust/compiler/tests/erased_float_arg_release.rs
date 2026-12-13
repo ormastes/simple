@@ -133,14 +133,15 @@ const REPLACED_ADD: &str = r#"fn rt_any_add(x: any, y: any) -> any:
     x
 
 fn read_add(x: any) -> any:
-    x + 1
+    x + x
 
 fn direct() -> any:
     read_add(7.5)
 
 fn main() -> i64:
+    val add = \x: x + x
     val values: [f64] = [1.5, 3.5]
-    val mapped = values.map(\x: x + 1)
+    val mapped = values.map(add)
     if mapped[0] == 1.5 and direct() == 7.5: 1 else: 0
 "#;
 
@@ -153,7 +154,7 @@ fn replaced_add_keeps_erased_arguments_and_callback_results_borrowed() {
     let main = module.functions.iter().find(|f| f.name == "main").unwrap();
     assert!(!main.lambda_boundary_facts.is_empty());
     assert!(main.lambda_boundary_facts.values().all(|facts|
-        !facts.fresh_result && !facts.consumed_params.iter().any(|&consumed| consumed)));
+        !facts.fresh_result && !facts.consumed_params.iter().any(|&consumed| consumed)), "{:?}", main.lambda_boundary_facts);
 
     let mut jit = JitCompiler::new_static().unwrap();
     jit.compile_module(&module).unwrap();
