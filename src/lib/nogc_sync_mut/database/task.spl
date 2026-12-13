@@ -14,6 +14,11 @@
 use nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow}
 use nogc_sync_mut.database.checker.{DbIssue, check_duplicate_ids, check_valid_column,
     check_required_fields, check_empty_required, check_enum_values}
+use std.common.database.tracking_taxonomy.{TrackingKind, TrackingClassification}
+use nogc_sync_mut.database.tracking_classification.{
+    TASK_CLASSIFICATION_TABLE, effective_classification_in_db,
+    validate_classification_table, project_task_v2_candidate
+}
 
 # ============================================================================
 # Structs
@@ -79,6 +84,21 @@ class TaskDatabase:
 
         result
 
+    fn classification(id: text) -> TrackingClassification?:
+        effective_classification_in_db(self.db, TASK_CLASSIFICATION_TABLE, "task_id", id)
+
+    fn effective_classification(id: text) -> TrackingClassification?:
+        val table = match self.db.get_table("tasks"):
+            case Some(t): t
+            case None: return None
+        for row in table.valid_rows():
+            val rid = (row.get("id") ?? "").trim()
+            if rid == id:
+                val cat = row.get("category") ?? ""
+                val name = row.get("name") ?? ""
+                return Some(project_task_v2_candidate(self.db, id, cat, name))
+        None
+
     # Validate the task database
     fn validate() -> [DbIssue]:
         var issues: [DbIssue] = []
@@ -130,9 +150,17 @@ class TaskDatabase:
             issues.push(issue)
 
         # Check status values
-        val valid_statuses = ["planned", "in_progress", "complete", "blocked"]
+        val valid_statuses = ["planned", "in_progress", "complete", "blocked", "open", "verification_pending", "deferred", "closed"]
         val status_issues = check_enum_values(table, "status", valid_statuses, db_name)
         for issue in status_issues:
+            issues.push(issue)
+
+        var primary_ids: Dict<text, bool> = {}
+        for row in table.valid_rows():
+            val rid = (row.get("id") ?? "").trim()
+            if rid != "":
+                primary_ids[rid] = true
+        for issue in validate_classification_table(self.db, TrackingKind.Task, primary_ids, db_name):
             issues.push(issue)
 
         # Warn about direct file_write bypass

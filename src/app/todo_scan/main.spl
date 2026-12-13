@@ -7,10 +7,15 @@
 
 use std.cli.cli_util (get_cli_args)
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
-use std.nogc_sync_mut.database.csm_seal.{csm_write_sealed}
-use app.io.mod (dir_walk, file_read, file_exists, file_write, dir_create_all, cwd, is_dir)
+use app.io.mod (dir_walk, file_read, file_exists, dir_create_all, cwd, is_dir)
 use std.log.{error}
 use std.nogc_sync_mut.sffi.io.{path_absolute}
+use app.todo_scan.storage.{
+    TodoEntry, MergeResult, read_todo_db_checked, read_todo_db,
+    merge_entries, write_todo_db, write_todo_md
+}
+
+export TodoEntry, scan_file, parse_todo_text
 
 fn print_help():
     print "Usage: simple todo-scan [options]"
@@ -18,6 +23,7 @@ fn print_help():
     print "Scan source files for TODO/FIXME comments and update TODO tracking files."
     print ""
     print "Options:"
+    print "  --root=<dir> Scan repository root <dir> instead of cwd"
     print "  --json       Output summary as JSON"
     for line in log_options_help():
         print "  {line}"
@@ -35,23 +41,6 @@ fn _json_escape(value: text) -> text:
     val slashes = value.replace("\\", "\\\\")
     val quotes = slashes.replace("\"", "\\\"")
     quotes.replace("\n", "\\n")
-
-# ============================================================================
-# Data Types
-# ============================================================================
-
-struct TodoEntry:
-    id: i64
-    keyword: text      # TODO or FIXME
-    area: text          # runtime, stdlib, compiler, etc.
-    priority: text      # P0, P1, P2, P3
-    description: text
-    file: text
-    line: i64
-    issue: text         # GitHub issue number (optional)
-    blocked: text       # Blocked by issues (optional)
-    status: text        # open, blocked, in_progress, closed
-    valid: bool         # citation verified at last scan; carried through merges
 
 # ============================================================================
 # Scanner
@@ -83,7 +72,6 @@ pub fn scan_file(file_path: text, start_id: i64) -> [TodoEntry]:
         line_num = line_num + 1
         val trimmed = line.trim()
 
-        # Track fenced code blocks in markdown files
         if is_markdown:
             if trimmed.starts_with("```"):
                 in_code_block = not in_code_block
@@ -91,11 +79,9 @@ pub fn scan_file(file_path: text, start_id: i64) -> [TodoEntry]:
             if in_code_block:
                 continue
 
-        # Detect TODO or FIXME in comments
         var keyword = ""
         var rest = ""
 
-        # Simple/Python-style comments
         if trimmed.starts_with("# TODO:"):
             keyword = "TODO"
             var r1 = trimmed[7:]
@@ -104,7 +90,6 @@ pub fn scan_file(file_path: text, start_id: i64) -> [TodoEntry]:
             keyword = "FIXME"
             var r2 = trimmed[8:]
             rest = r2.trim()
-        # Rust/C-style comments
         elif trimmed.starts_with("// TODO:"):
             keyword = "TODO"
             var r3 = trimmed[8:]
@@ -117,11 +102,8 @@ pub fn scan_file(file_path: text, start_id: i64) -> [TodoEntry]:
         if keyword.len() == 0:
             continue
 
-        # Parse formatted TODO: [area][priority] description [#issue] [blocked:#n]
         val parsed = parse_todo_text(rest)
 
-        # A TODO carrying `[blocked:<reason>]` is not actionable work; record it
-        # as `blocked` so a rescan cannot flatten curated blocked rows to `open`.
         var entry_status = "open"
         if parsed.blocked.len() > 0:
             entry_status = "blocked"
@@ -158,7 +140,6 @@ pub fn parse_todo_text(input: text) -> ParsedTodo:
 
     var remaining = input
 
-    # Try to parse [area][priority] prefix
     if remaining.starts_with("["):
         val close1 = remaining.index_of("]")
         if close1 > 0:
@@ -172,7 +153,6 @@ pub fn parse_todo_text(input: text) -> ParsedTodo:
                     priority = remaining[1:close2]
                     var after2 = remaining[close2 + 1:]
                     remaining = after2.trim()
-                    # Normalize priority aliases
                     if priority == "critical":
                         priority = "P0"
                     elif priority == "high":
@@ -182,21 +162,16 @@ pub fn parse_todo_text(input: text) -> ParsedTodo:
                     elif priority == "low":
                         priority = "P3"
 
-    # Extract [#issue] from end
     val issue_start = remaining.index_of("[#")
     if issue_start >= 0:
         val after_issue = remaining[issue_start:]
         val issue_end_rel = after_issue.index_of("]")
         if issue_end_rel > 0:
             issue = after_issue[2:issue_end_rel]
-            # Keep the text AFTER the tag too: truncating here dropped a
-            # trailing `[blocked:...]` tag, so an issue-tagged TODO was never
-            # recorded as blocked.
             val issue_tail = after_issue[issue_end_rel + 1:]
             var before_issue = remaining[0:issue_start] + issue_tail
             remaining = before_issue.trim()
 
-    # Extract [blocked:#n,#m] from end
     val blocked_start = remaining.index_of("[blocked:")
     if blocked_start >= 0:
         val after_blocked = remaining[blocked_start:]
@@ -216,33 +191,16 @@ pub fn parse_todo_text(input: text) -> ParsedTodo:
 # ============================================================================
 
 fn real_path(path: text) -> text:
-    """Symlink-resolved (`realpath`) spelling of `path`.
-
-    `path_absolute` is realpath, so every alias of one physical file
-    collapses onto a single string. Without it the same file is handed to the
-    scanner once per spelling and every TODO in it is counted once per
-    spelling: `dir_walk` emits symlinked FILES under the alias name today,
-    and the repo's directory symlinks (`src/compiler/driver -> 80.driver`,
-    `src/std -> src/lib`, the `test/*/compiler` mirrors) duplicate whole
-    subtrees on any walker that descends them — which is how the committed
-    `todo_db.sdn` ended up with both `src/compiler/80.driver/...` and
-    `src/compiler/driver/...` rows for one TODO. Falls back to the walked
-    path when the file cannot be resolved (e.g. a dangling symlink), which
-    keeps that spelling as its own identity instead of collapsing every
-    failure onto ""."""
     val resolved = path_absolute(path) ?? ""
     if resolved == "":
         return path.replace("\\", "/")
     resolved.replace("\\", "/")
 
 fn collect_source_files(root: text) -> [text]:
-    """Physical source files under the scan roots — one entry per real file.
-
-    Deduplicated by REAL path, never by the walked string, and the retained
-    spelling is the real path so the report points at a file that exists."""
     var files: [text] = []
     var seen: Dict<text, bool> = {}
     val real_root_prefix = real_path(root) + "/"
+    val root_prefix = if root.ends_with("/"): root else: root + "/"
     val scan_dirs = ["src", "test", "doc", ".claude/skills"]
 
     for scan_dir in scan_dirs:
@@ -251,15 +209,13 @@ fn collect_source_files(root: text) -> [text]:
             continue
         val walked = dir_walk(full_path)
         for f in walked:
-            if not should_scan(f):
+            val rel = if f.starts_with(root_prefix): "/" + f[root_prefix.len():] else: f
+            if not should_scan(rel):
                 continue
             val physical = real_path(f)
             if seen.contains_key(physical):
                 continue
             seen[physical] = true
-            # Keep the physical spelling for in-tree files; an out-of-tree
-            # symlink target stays reported under the walked path so the
-            # report keeps pointing inside the repo.
             if physical.starts_with(real_root_prefix):
                 files.push(physical)
             else:
@@ -267,7 +223,6 @@ fn collect_source_files(root: text) -> [text]:
     files
 
 fn should_scan(path: text) -> bool:
-    # Skip build artifacts, hidden dirs, etc.
     if path.contains("/target/"):
         return false
     if path.contains("/build/"):
@@ -278,434 +233,11 @@ fn should_scan(path: text) -> bool:
         return false
     if path.contains("/archive/"):
         return false
-
-    # Only scan known source file types
     if path.ends_with(".spl"):
         return true
     if path.ends_with(".md"):
         return true
     false
-
-# ============================================================================
-# Committed DB merge — stable ids, curated rows survive a rescan
-# ============================================================================
-
-fn _digit_value(c: text) -> i64:
-    "0123456789".index_of(c)
-
-fn _to_i64(s0: text) -> i64:
-    """Parse a non-negative integer; -1 signals invalid. Committed ids and
-    line numbers are never negative, so the sentinel cannot collide."""
-    val s = s0.trim()
-    if s.len() == 0:
-        return -1
-    var n: i64 = 0
-    var i: i64 = 0
-    while i < s.len():
-        val d = _digit_value(s[i:i + 1])
-        if d < 0:
-            return -1
-        n = n * 10 + d
-        i = i + 1
-    n
-
-fn _take_field(rest: text) -> (text, text):
-    """Split one `field, remainder` pair off a committed-db row tail."""
-    val sep = rest.index_of(", ")
-    if sep < 0:
-        return (rest.trim(), "")
-    (rest[0:sep].trim(), rest[sep + 2:])
-
-fn _empty_entry() -> TodoEntry:
-    TodoEntry(id: -1, keyword: "", area: "", priority: "", description: "",
-        file: "", line: -1, issue: "", blocked: "", status: "", valid: false)
-
-fn parse_db_row(line: text) -> TodoEntry:
-    """Parse one committed-db row in the exact shape written by write_todo_db.
-
-    Returns the `_empty_entry()` sentinel (id -1) for the table header, blank
-    lines, and anything that does not match; the reader drops those rows, so a
-    hand-edited or older-format line degrades to being ignored instead of
-    crashing the scan. The writer maps `"` to `'`, but curated rows may still
-    hold inner quotes, so the terminator is the first `", ` whose tail parses."""
-    val t = line.trim()
-    if t.len() == 0:
-        return _empty_entry()
-    if _digit_value(t[0:1]) < 0:
-        return _empty_entry()
-    val (id_s, r1) = _take_field(t)
-    val id = _to_i64(id_s)
-    if id < 0:
-        return _empty_entry()
-    val (keyword, r2) = _take_field(r1)
-    val (area, r3) = _take_field(r2)
-    val (priority, r4) = _take_field(r3)
-    # The writer maps `"` to `'`, but hand-curated rows do carry inner quotes
-    # (e.g. `probe_error="..."`), and legacy rows have an unquoted description.
-    # Taking the FIRST quote as the terminator rejected such a row, and the
-    # rewrite then silently DELETED it from the db. Try each candidate end and
-    # keep the first whose tail parses.
-    var body = r4
-    var sep = ", "
-    if r4.starts_with("\""):
-        body = r4[1:]
-        sep = "\", "
-    var cut = body.index_of(sep)
-    while cut >= 0:
-        val tail = _parse_row_tail(body[cut + sep.len():])
-        if tail.line >= 0:
-            var description = body[0:cut]
-            # A triage note appended after the `valid` field is folded into
-            # the description rather than dropped with the row.
-            if tail.keyword.len() > 0:
-                description = description + " " + tail.keyword
-            return TodoEntry(id: id, keyword: keyword, area: area, priority: priority,
-                description: description, file: tail.file, line: tail.line,
-                issue: tail.issue, blocked: tail.blocked, status: tail.status,
-                valid: tail.valid)
-        val next_rel = body[cut + 1:].index_of(sep)
-        if next_rel < 0:
-            cut = -1
-        else:
-            cut = cut + 1 + next_rel
-    _empty_entry()
-
-fn _parse_row_tail(r: text) -> TodoEntry:
-    """Parse `file, line, issue, "blocked", status, valid[; note]`; line -1 = no match."""
-    val (file, r6) = _take_field(r)
-    val (line_s, r7) = _take_field(r6)
-    if line_s.len() == 0 or _digit_value(line_s[0:1]) < 0:
-        return _empty_entry()
-    val line = _to_i64(line_s)
-    if line < 0:
-        return _empty_entry()
-    val (issue, r8) = _take_field(r7)
-    var blocked = ""
-    var r9 = ""
-    if r8.starts_with("\""):
-        val blocked_body = r8[1:]
-        val blocked_end = blocked_body.index_of("\"")
-        if blocked_end < 0:
-            return _empty_entry()
-        blocked = blocked_body[0:blocked_end]
-        r9 = blocked_body[blocked_end + 1:]
-    else:
-        # Legacy unquoted `blocked`: it runs up to the `, status, valid` pair,
-        # i.e. the second-to-last `, ` separator.
-        var seps: [i64] = []
-        var at = r8.index_of(", ")
-        while at >= 0:
-            seps.push(at)
-            val nxt = r8[at + 1:].index_of(", ")
-            if nxt < 0:
-                at = -1
-            else:
-                at = at + 1 + nxt
-        if seps.len() < 2:
-            return _empty_entry()
-        val bcut = seps[seps.len() - 2]
-        blocked = r8[0:bcut].trim()
-        r9 = r8[bcut:]
-    if not r9.starts_with(", "):
-        return _empty_entry()
-    val (status, r10) = _take_field(r9[2:])
-    var valid_s = r10.trim()
-    var note = ""
-    val semi = valid_s.index_of(";")
-    if semi >= 0:
-        note = valid_s[semi + 1:].trim()
-        valid_s = valid_s[0:semi].trim()
-    if valid_s != "true" and valid_s != "false":
-        return _empty_entry()
-    # `keyword` carries an appended `; note` back to parse_db_row.
-    TodoEntry(id: -1, keyword: note, area: "", priority: "", description: "",
-        file: file, line: line, issue: issue, blocked: blocked, status: status,
-        valid: valid_s == "true")
-
-fn read_todo_db(path: text) -> [TodoEntry]:
-    var rows: [TodoEntry] = []
-    val content = file_read(path) ?? ""
-    if content.len() == 0:
-        return rows
-    for line in content.split("\n"):
-        val row = parse_db_row(line)
-        if row.id >= 0:
-            rows.push(row)
-    rows
-
-fn _normalize_description(s: text) -> text:
-    """Trim and collapse whitespace runs so incidental hand-edits (double
-    spaces, trailing space) cannot orphan a row from its marker."""
-    # The writer stores `"` as `'`, so compare in that form or every marker
-    # whose text holds a double quote never matches its own committed row.
-    var parts: [text] = []
-    for p in s.replace("\"", "'").split(" "):
-        if p.len() > 0:
-            parts.push(p)
-    parts.join(" ")
-
-fn todo_key(file: text, description: text) -> text:
-    """Stable merge identity: file path + normalized description. The line
-    number is deliberately NOT part of the key — markers drift within a file,
-    and the merge re-points the line instead of treating drift as a brand-new
-    todo (the old behavior renumbered every id on each run)."""
-    file.trim() + "\n" + _normalize_description(description)
-
-struct MergeResult:
-    entries: [TodoEntry]
-    carried: i64   # committed rows matched to a live marker
-    added: i64     # live markers with no committed row
-    closed: i64    # committed open rows whose marker vanished
-
-fn merge_entries(existing: [TodoEntry], scanned: [TodoEntry]) -> MergeResult:
-    """Merge a fresh scan with the committed db.
-
-    A committed row whose key matches a live marker keeps its id and every
-    curated field (keyword/area/priority/issue/blocked/status/valid); only
-    file/line are refreshed, so line drift repairs itself. A committed row
-    whose marker vanished is marked `closed` — never deleted, never
-    renumbered; curated non-open rows (blocked/in_progress/closed) are
-    preserved as-is, because a hand-authored row whose text does not appear
-    verbatim in source must survive the scan. A live marker with no committed
-    row is appended with a fresh id past the current max — ids are never
-    reused."""
-    var used: [bool] = []
-    var ui: i64 = 0
-    while ui < scanned.len():
-        used.push(false)
-        ui = ui + 1
-
-    var merged: [TodoEntry] = []
-    var max_id: i64 = -1
-    var carried: i64 = 0
-    var closed_count: i64 = 0
-
-    # Pass 1: exact key (file + normalized description) for every row first,
-    # so a prefix fallback below can never steal a marker another row owns.
-    var match_of: [i64] = []
-    for row in existing:
-        if row.id > max_id:
-            max_id = row.id
-        val k = todo_key(row.file, row.description)
-        var si: i64 = 0
-        var found: i64 = -1
-        while si < scanned.len() and found < 0:
-            if used[si] == false:
-                if todo_key(scanned[si].file, scanned[si].description) == k:
-                    found = si
-            si = si + 1
-        if found >= 0:
-            used[found] = true
-        match_of.push(found)
-
-    # Pass 2: curated rows carry text the marker does not (`... 2026-09-16
-    # note: ...` appended by triage). Exact-only matching closed those rows
-    # while the marker was still live and re-added the marker as a new row.
-    # Accept a same-file marker whose normalized text is a prefix of the row.
-    var ri: i64 = 0
-    while ri < existing.len():
-        if match_of[ri] < 0:
-            val row = existing[ri]
-            val rdesc = _normalize_description(row.description)
-            var si: i64 = 0
-            var found: i64 = -1
-            while si < scanned.len() and found < 0:
-                if used[si] == false and scanned[si].file.trim() == row.file.trim():
-                    val sdesc = _normalize_description(scanned[si].description)
-                    if sdesc.len() >= 16 and rdesc.starts_with(sdesc + " "):
-                        found = si
-                si = si + 1
-            if found >= 0:
-                used[found] = true
-                match_of[ri] = found
-        ri = ri + 1
-
-    ri = 0
-    while ri < existing.len():
-        val row = existing[ri]
-        val found = match_of[ri]
-        if found >= 0:
-            carried = carried + 1
-            val s = scanned[found]
-            merged.push(TodoEntry(
-                id: row.id, keyword: row.keyword, area: row.area,
-                priority: row.priority, description: row.description,
-                file: s.file, line: s.line, issue: row.issue,
-                blocked: row.blocked, status: row.status, valid: row.valid))
-        else:
-            var status = row.status
-            # Rows registered against a tracking record (doc/08_tracking/**)
-            # are hand-authored, not derived from a `# TODO:` marker, so a
-            # missing marker says nothing about them. Auto-closing them flipped
-            # open P0/P1 registry items to closed on every regeneration.
-            val registry_row = row.file.trim().starts_with("doc/08_tracking/")
-            if status == "open" and not registry_row:
-                status = "closed"
-                closed_count = closed_count + 1
-            merged.push(TodoEntry(
-                id: row.id, keyword: row.keyword, area: row.area,
-                priority: row.priority, description: row.description,
-                file: row.file, line: row.line, issue: row.issue,
-                blocked: row.blocked, status: status, valid: row.valid))
-        ri = ri + 1
-
-    var added: i64 = 0
-    var si2: i64 = 0
-    while si2 < scanned.len():
-        if used[si2] == false:
-            max_id = max_id + 1
-            added = added + 1
-            val e = scanned[si2]
-            merged.push(TodoEntry(
-                id: max_id, keyword: e.keyword, area: e.area,
-                priority: e.priority, description: e.description,
-                file: e.file, line: e.line, issue: e.issue,
-                blocked: e.blocked, status: e.status, valid: true))
-        si2 = si2 + 1
-
-    MergeResult(entries: merged, carried: carried, added: added, closed: closed_count)
-
-# ============================================================================
-# Output: SDN Database
-# ============================================================================
-
-fn _read_preserved_side_tables(path: text) -> text:
-    if not file_exists(path):
-        return ""
-    val content = file_read(path) ?? ""
-    if content.len() == 0:
-        return ""
-    val lines = content.split("\n")
-    var out: [text] = []
-    var in_side = false
-    for raw in lines:
-        val line = raw.trim_end_matches("\r")
-        val trimmed = line.trim()
-        if trimmed.starts_with("todos |"):
-            in_side = false
-            continue
-        if not in_side:
-            if trimmed.contains(" |") and trimmed.ends_with("|") and not trimmed.starts_with("    ") and not trimmed.starts_with("#"):
-                in_side = true
-                out.push(line)
-        else:
-            out.push(line)
-    while out.len() > 0 and out[out.len() - 1].trim() == "":
-        out.pop()
-    out.join("\n")
-
-fn write_todo_db(entries: [TodoEntry], output_path: text):
-    val side_tables = _read_preserved_side_tables(output_path)
-    var lines: [text] = []
-    lines.push("todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|")
-
-    for entry in entries:
-        val desc_escaped = entry.description.replace("\"", "'")
-        val valid_text = if entry.valid: "true" else: "false"
-        lines.push("    {entry.id}, {entry.keyword}, {entry.area}, {entry.priority}, \"{desc_escaped}\", {entry.file}, {entry.line}, {entry.issue}, \"{entry.blocked}\", {entry.status}, {valid_text}")
-
-    var content = lines.join("\n") + "\n"
-    if side_tables.len() > 0:
-        content = content + "\n" + side_tables + "\n"
-    csm_write_sealed(output_path, content)
-
-# ============================================================================
-# Output: Markdown Report
-# ============================================================================
-
-fn write_todo_md(entries: [TodoEntry], output_path: text):
-    var lines: [text] = []
-    lines.push("# TODO Tracking")
-    lines.push("")
-
-    # Count stats
-    var open_count = 0
-    var blocked_count = 0
-    var p0_count = 0
-    var p1_count = 0
-
-    for entry in entries:
-        if entry.status == "open":
-            open_count = open_count + 1
-        if entry.blocked.len() > 0:
-            blocked_count = blocked_count + 1
-        if entry.priority == "P0":
-            p0_count = p0_count + 1
-        if entry.priority == "P1":
-            p1_count = p1_count + 1
-
-    lines.push("**Total:** {entries.len()} items | **Open:** {open_count} | **Blocked:** {blocked_count}")
-    lines.push("")
-
-    # By priority
-    lines.push("## By Priority")
-    lines.push("")
-    lines.push("| Priority | Count |")
-    lines.push("|----------|-------|")
-
-    var p_counts = {}
-    for entry in entries:
-        val p = entry.priority
-        if p_counts.has(p):
-            p_counts[p] = p_counts[p] + 1
-        else:
-            p_counts[p] = 1
-
-    for p_key in ["P0", "P1", "P2", "P3"]:
-        val p_count = if p_counts.has(p_key): p_counts[p_key] else: 0
-        lines.push("| {p_key} | {p_count} |")
-
-    lines.push("")
-
-    # By area
-    lines.push("## By Area")
-    lines.push("")
-    lines.push("| Area | Count |")
-    lines.push("|------|-------|")
-
-    var a_counts = {}
-    for entry in entries:
-        val a = entry.area
-        if a_counts.has(a):
-            a_counts[a] = a_counts[a] + 1
-        else:
-            a_counts[a] = 1
-
-    for a_key in a_counts.keys():
-        lines.push("| {a_key} | {a_counts[a_key]} |")
-
-    lines.push("")
-
-    # P0 Critical section
-    if p0_count > 0:
-        lines.push("## P0 Critical")
-        lines.push("")
-        for entry in entries:
-            if entry.priority == "P0":
-                val issue_text = if entry.issue.len() > 0: " [#{entry.issue}]" else: ""
-                lines.push("- [{entry.keyword}] **{entry.description}**{issue_text} - `{entry.file}:{entry.line}`")
-        lines.push("")
-
-    # P1 High section
-    if p1_count > 0:
-        lines.push("## P1 High Priority")
-        lines.push("")
-        for entry in entries:
-            if entry.priority == "P1":
-                val issue_text = if entry.issue.len() > 0: " [#{entry.issue}]" else: ""
-                lines.push("- [{entry.keyword}] {entry.description}{issue_text} - `{entry.file}:{entry.line}`")
-        lines.push("")
-
-    # All TODOs
-    lines.push("## All TODOs")
-    lines.push("")
-    lines.push("| # | Type | Area | Priority | Description | File | Line |")
-    lines.push("|---|------|------|----------|-------------|------|------|")
-    for entry in entries:
-        lines.push("| {entry.id} | {entry.keyword} | {entry.area} | {entry.priority} | {entry.description} | `{entry.file}` | {entry.line} |")
-
-    val content = lines.join("\n") + "\n"
-    file_write(output_path, content)
 
 # ============================================================================
 # Main Entry Point
@@ -719,6 +251,7 @@ fn main() -> i64:
         return 1
 
     var as_json = log_opts.log_mode == "json"
+    var root_override = ""
     var ai = 0
     while ai < args.len():
         val arg = args[ai]
@@ -727,28 +260,28 @@ fn main() -> i64:
             return 0
         elif arg == "--json" or arg == "--log-mode=json":
             as_json = true
+        elif arg == "--root" and ai + 1 < args.len():
+            root_override = args[ai + 1]
+            ai = ai + 1
+        elif arg.starts_with("--root="):
+            root_override = arg[7:]
         elif arg == "--log-mode" or arg == "--surface" or arg == "--progress":
             ai = ai + 1
         elif _is_log_option(arg):
             pass
         ai = ai + 1
 
-    val root = cwd()
+    val root = if root_override != "": root_override else: cwd()
     if not as_json:
         print "Scanning TODOs from {root}"
 
-    # Collect source files
     val files = collect_source_files(root)
     if not as_json:
         print "Found {files.len()} source files to scan"
 
-    # Scan all files
     var entries: [TodoEntry] = []
     var next_id = 0
 
-    # `collect_source_files` reports symlink-resolved paths, so strip the
-    # resolved root as well as the literal one (they differ when the checkout
-    # itself is reached through a symlink).
     val root_prefix = root + "/"
     val prefix_len = root_prefix.len()
     val real_root_prefix = real_path(root) + "/"
@@ -756,7 +289,6 @@ fn main() -> i64:
     for f in files:
         val file_entries = scan_file(f, next_id)
         for entry in file_entries:
-            # Make path relative by stripping root prefix
             var rel_path = entry.file
             if rel_path.starts_with(real_root_prefix):
                 rel_path = rel_path[real_prefix_len:]
@@ -785,19 +317,20 @@ fn main() -> i64:
     if not as_json:
         print "Scan complete: {entries.len()} TODOs found"
 
-    # Write outputs
     dir_create_all("{root}/doc/08_tracking/todo")
 
-    # Merge with the committed db: curated rows (statuses, blocked reasons,
-    # closed history) and every existing id must survive the scan. Without
-    # this the db is rebuilt from the fresh scan alone, renumbering every id
-    # and dropping every hand-maintained row.
     val db_path = "{root}/doc/08_tracking/todo/todo_db.sdn"
     var existing: [TodoEntry] = []
     if file_exists(db_path):
-        existing = read_todo_db(db_path)
+        existing = match read_todo_db_checked(db_path):
+            Ok(rows): rows
+            Err(why):
+                error("todo-scan", why)
+                return 1
     val merged = merge_entries(existing, entries)
-    write_todo_db(merged.entries, db_path)
+    if not write_todo_db(merged.entries, db_path):
+        error("todo-scan", "failed to write sealed todo database: {db_path}")
+        return 1
     if not as_json:
         print "Database saved to {db_path}"
         print "Merge: {merged.carried} carried, {merged.added} new, {merged.closed} closed"
@@ -808,7 +341,9 @@ fn main() -> i64:
         val root_json = _json_escape(root)
         val db_json = _json_escape(db_path)
         val md_json = _json_escape(md_path)
-        print "{\"command\":\"todo-scan\",\"status\":\"ok\",\"root\":\"{root_json}\",\"files\":{files.len()},\"todos\":{entries.len()},\"db\":\"{db_json}\",\"markdown\":\"{md_json}\"}"
+        val lb = r"{"
+        val rb = r"}"
+        print lb + "\"command\":\"todo-scan\",\"status\":\"ok\",\"root\":\"{root_json}\",\"files\":{files.len()},\"todos\":{entries.len()},\"db\":\"{db_json}\",\"markdown\":\"{md_json}\"" + rb
     else:
         print "Generated docs to {md_path}"
 

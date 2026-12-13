@@ -1,0 +1,472 @@
+# @req REQ-TRK2-001
+# @req REQ-TRK2-007
+# @req REQ-TRK2-008
+# @req REQ-TRK2-009
+# @req REQ-TRK2-010
+# @req REQ-TRK2-013
+# Unit tests for tracking v2 side tables, bug shard roundtrip, tombstone &
+# misplaced-log recovery with fail-closed .csm checks, byte-preserving
+# side-table writes on todo/feature/task DBs, validation, and candidate projection.
+
+use std.spec.*
+use std.env.{env_get}
+use std.io.file_ops.{secure_temp_dir}
+use std.io.dir_ops.{dir_remove_all}
+use std.io_runtime.{file_exists, file_write, file_delete, read_file_text_result, dir_create_all}
+use std.nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow}
+use std.nogc_sync_mut.database.csm_seal.{
+    csm_verify, csm_write_sealed, csm_seal_prune, CSM_OK
+}
+use std.nogc_sync_mut.database.bug.{
+    Bug, BugSeverity, BugStatus, BugDatabase,
+    create_bug_database, load_bug_database_checked, bug_shard_dir
+}
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, TrackingApplicability, TrackingScopeConfidence,
+    TrackingSelectorDim, TrackingScopeSelector, TrackingComponentFamily,
+    TrackingComponent, TrackingWorkKind, TrackingEstimateMetric,
+    TrackingEstimateState, TrackingEstimateConfidence, TrackingUnknownReason,
+    TrackingEffortEstimate, TrackingClassification,
+    tracking_applicability_to_text, tracking_component_to_text,
+    tracking_confidence_to_text, tracking_selector_dim_to_text
+}
+use std.common.database.tracking_policy_v2.{
+    TrackingAcceptancePolicy, TrackingReceiptOutcome, TrackingDispositionKind,
+    TrackingAcceptanceCriterion, TrackingAcceptanceReceipt,
+    TrackingDispositionRecord, TrackingBlockerRecord
+}
+use std.nogc_sync_mut.database.tracking_v2_tables.{
+    read_selectors_in_db, read_affected_components_in_db,
+    read_acceptance_in_db, read_latest_estimates_in_db,
+    read_receipts_in_db, read_disposition_in_db,
+    upsert_selectors_in_sdn, upsert_affected_components_in_sdn,
+    upsert_acceptance_in_sdn, append_effort_in_sdn,
+    append_receipt_in_sdn, upsert_disposition_in_sdn,
+    blocker_to_row
+}
+use std.nogc_sync_mut.database.tracking_classification.{
+    BUG_CLASSIFICATION_TABLE, TODO_CLASSIFICATION_TABLE,
+    FEATURE_CLASSIFICATION_TABLE, TASK_CLASSIFICATION_TABLE,
+    classification_to_row, effective_classification_in_db,
+    upsert_classification_in_sdn, validate_classification_table,
+    project_bug_v2_candidate, project_todo_v2_candidate,
+    project_feature_v2_candidate, project_task_v2_candidate,
+    batch_write_side_tables_preserving_bytes
+}
+
+fn tc_workspace(tag: text) -> text:
+    var parent = env_get("TMPDIR")
+    if parent == "": parent = env_get("TEMP")
+    if parent == "": parent = env_get("TMP")
+    if parent == "": parent = "/tmp"
+    secure_temp_dir(parent, tag).unwrap()
+
+fn read_text(path: text) -> text:
+    match read_file_text_result(path):
+        case Ok(content): content
+        case Err(_): ""
+
+fn sample_bug(id: text) -> Bug:
+    Bug(
+        id: id,
+        severity: BugSeverity.P1,
+        status: BugStatus.Open,
+        title: "Sample bug {id}",
+        description: ["desc {id}"],
+        file: "src/compiler/50.mir/lower.spl",
+        line: 42,
+        reproducible_by: "test/01_unit/sample_spec.spl",
+        fix_strategy: ["fix {id}"],
+        investigation_log: ["opened {id}"],
+        created_at: "2026-12-13",
+        updated_at: "2026-12-13",
+        valid: true
+    )
+
+fn sample_cls(id: text) -> TrackingClassification:
+    TrackingClassification(
+        item_id: id,
+        applicability: TrackingApplicability.PlatformSpecific,
+        component: TrackingComponent(family: TrackingComponentFamily.Compiler, child: "mir"),
+        work_kind: TrackingWorkKind.Implementation,
+        confidence: TrackingScopeConfidence.Reviewed,
+        root_owner_ref: "src/compiler/50.mir/lower.spl",
+        review_ref: "rev-101",
+        assessed_at: "2026-12-13",
+        assessed_by: "reviewer"
+    )
+
+fn result_err_text(res: Result<bool, text>) -> text:
+    match res:
+        Ok(_): "<ok>"
+        Err(msg): msg
+
+describe "tracking classification & side-table storage v2":
+    it "roundtrips bug_environments and all 8 bug_* v2 tables across shards while keeping bug_db.sdn byte-identical":
+        val root = tc_workspace("v2-bug-shard")
+        val bug_dir = root + "/doc/08_tracking/bug"
+        expect(dir_create_all(bug_dir)).to_equal(true)
+        val path = bug_dir + "/bug_db.sdn"
+
+        var base_db = create_bug_database(path)
+        expect(base_db.add_bug(sample_bug("bug_v2_a"))).to_equal(true)
+        expect(base_db.add_bug(sample_bug("bug_v2_b"))).to_equal(true)
+        expect(base_db.save()).to_equal(true)
+        val legacy_before = read_text(path)
+
+        val shard_dir = bug_shard_dir(path)
+        expect(dir_create_all(shard_dir)).to_equal(true)
+
+        var db = load_bug_database_checked(path).unwrap()
+        var sdn = db.db
+
+        # 1. bug_environments
+        var env_t = SdnTable.new("bug_environments", ["bug_id", "found_env", "reproduction_env", "reproduction_state", "evidence", "recorded_at"])
+        val env_r = SdnRow.empty()
+        env_r.set("bug_id", "bug_v2_a")
+        env_r.set("found_env", "linux-x86_64")
+        env_r.set("reproduction_env", "linux-x86_64")
+        env_r.set("reproduction_state", "reproduced")
+        env_r.set("evidence", "test/01_unit/sample_spec.spl")
+        env_r.set("recorded_at", "2026-12-13")
+        env_t.add_row(env_r)
+        sdn.set_table("bug_environments", env_t)
+
+        # 2. bug_classification
+        expect(upsert_classification_in_sdn(sdn, BUG_CLASSIFICATION_TABLE, "bug_id", sample_cls("bug_v2_a"))).to_equal(true)
+        # 3. bug_scope_selectors
+        expect(upsert_selectors_in_sdn(sdn, TrackingKind.Bug, "bug_v2_a", [
+            TrackingScopeSelector(item_id: "bug_v2_a", group_id: "g1", dimension: TrackingSelectorDim.TargetOs, value: "linux"),
+            TrackingScopeSelector(item_id: "bug_v2_a", group_id: "g1", dimension: TrackingSelectorDim.TargetArch, value: "aarch64")
+        ])).to_equal(true)
+        # 4. bug_affected_components
+        expect(upsert_affected_components_in_sdn(sdn, TrackingKind.Bug, "bug_v2_a", [
+            TrackingComponent(family: TrackingComponentFamily.Compiler, child: "mir"),
+            TrackingComponent(family: TrackingComponentFamily.Compiler, child: "backend")
+        ])).to_equal(true)
+        # 5. bug_acceptance
+        expect(upsert_acceptance_in_sdn(sdn, TrackingKind.Bug, TrackingAcceptanceCriterion(
+            item_id: "bug_v2_a",
+            criterion_id: "crit_1",
+            test_ref: "test/01_unit/sample_spec.spl",
+            route_ref: "g1",
+            policy: TrackingAcceptancePolicy.SpecificEnv,
+            requirement_ref: "REQ-V2-001"
+        ))).to_equal(true)
+        # 6. bug_effort
+        val eff_res = append_effort_in_sdn(sdn, TrackingKind.Bug, TrackingEffortEstimate(
+            item_id: "bug_v2_a",
+            estimate_id: "est_1",
+            phase: "fix",
+            metric: TrackingEstimateMetric.Active,
+            state: TrackingEstimateState.Estimated,
+            low_min: Some(10),
+            likely_min: Some(25),
+            high_min: Some(45),
+            confidence: TrackingEstimateConfidence.High,
+            unknown_reason: TrackingUnknownReason.NoneValue,
+            basis_ref: "",
+            assessed_at: "2026-12-13",
+            assessed_by: "reviewer"
+        ))
+        expect(result_err_text(eff_res)).to_equal("<ok>")
+        # 7. bug_acceptance_receipts
+        expect(append_receipt_in_sdn(sdn, TrackingKind.Bug, TrackingAcceptanceReceipt(
+            item_id: "bug_v2_a",
+            criterion_id: "crit_1",
+            receipt_id: "rec_1",
+            result: TrackingReceiptOutcome.Pass,
+            executed_count: 3,
+            environment_id: "linux-aarch64",
+            execution_mode: "compiled",
+            backend: "llvm",
+            stage: "stage2",
+            source_sha: "abc1234",
+            artifact_digest: "blake3:xyz",
+            evidence_ref: "build/log.txt",
+            recorded_at: "2026-12-13T10:00:00Z"
+        ))).to_equal(true)
+        # 8. bug_disposition
+        expect(upsert_disposition_in_sdn(sdn, TrackingKind.Bug, TrackingDispositionRecord(
+            item_id: "bug_v2_a",
+            disposition: TrackingDispositionKind.Fixed,
+            accepted_receipt_set: "rec_1",
+            decision_ref: "pr-42",
+            decided_at: "2026-12-13",
+            decided_by: "reviewer"
+        ))).to_equal(true)
+        # 9. bug_blockers
+        var blk_t = SdnTable.new("bug_blockers", ["bug_id", "blocker_id", "kind", "target_ref", "resume_condition", "recorded_at"])
+        blk_t.add_row(blocker_to_row("bug_id", TrackingBlockerRecord(
+            item_id: "bug_v2_a",
+            blocker_id: "blk_1",
+            kind: "host",
+            target_ref: "linux-arm64-runner",
+            resume_condition: "runner_online",
+            recorded_at: "2026-12-13"
+        )))
+        sdn.set_table("bug_blockers", blk_t)
+
+        db.db = sdn
+        expect(db.save()).to_equal(true)
+
+        # Frozen bug_db.sdn must remain byte-identical; only bug_v2_a shard was written
+        expect(read_text(path)).to_equal(legacy_before)
+        expect(file_exists(shard_dir + "/bug_v2_a.sdn")).to_equal(true)
+        expect(file_exists(shard_dir + "/bug_v2_b.sdn")).to_equal(false)
+
+        # Load the shard directly and the merged DB, verifying both validate with 0 errors
+        val shard_only = SdnDatabase.load(shard_dir + "/bug_v2_a.sdn").unwrap()
+        val merged = load_bug_database_checked(path).unwrap()
+        val merged_issues = merged.validate().filter(\i: i.severity == "error")
+        expect(merged_issues.len()).to_equal(0)
+
+        expect(merged.db.get_table("bug_environments").unwrap().rows.len()).to_equal(1)
+        expect(shard_only.get_table("bug_environments").unwrap().rows.len()).to_equal(1)
+
+        val m_cls = merged.classification("bug_v2_a").unwrap()
+        val s_cls = effective_classification_in_db(shard_only, BUG_CLASSIFICATION_TABLE, "bug_id", "bug_v2_a").unwrap()
+        expect(tracking_component_to_text(m_cls.component)).to_equal("compiler.mir")
+        expect(tracking_component_to_text(s_cls.component)).to_equal("compiler.mir")
+        expect(read_selectors_in_db(merged.db, TrackingKind.Bug, "bug_v2_a").len()).to_equal(2)
+        expect(read_selectors_in_db(shard_only, TrackingKind.Bug, "bug_v2_a").len()).to_equal(2)
+        expect(read_affected_components_in_db(merged.db, TrackingKind.Bug, "bug_v2_a").len()).to_equal(2)
+        expect(read_acceptance_in_db(merged.db, TrackingKind.Bug, "bug_v2_a").len()).to_equal(1)
+        expect(read_latest_estimates_in_db(merged.db, TrackingKind.Bug, "bug_v2_a")[0].likely_min).to_equal(Some(25))
+        expect(read_receipts_in_db(merged.db, TrackingKind.Bug, "bug_v2_a")[0].receipt_id).to_equal("rec_1")
+        expect(read_disposition_in_db(merged.db, TrackingKind.Bug, "bug_v2_a").unwrap().decision_ref).to_equal("pr-42")
+        expect(merged.db.get_table("bug_blockers").unwrap().rows.len()).to_equal(1)
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "recovers misplaced 3-col log rows and applies tombstone shards while failing closed on missing or corrupt .csm":
+        val root = tc_workspace("v2-bug-recover")
+        val bug_dir = root + "/doc/08_tracking/bug"
+        val shard_dir = bug_dir + "/db"
+        expect(dir_create_all(shard_dir)).to_equal(true)
+        val path = bug_dir + "/bug_db.sdn"
+
+        val legacy_body = "bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n    bug_keep, P1, open, Keep me, src/a.spl, 1, test/a_spec.spl, 2026-12-01, 2026-12-01, true\n    bug_tomb, P2, open, Tomb me, src/b.spl, 2, test/b_spec.spl, 2026-12-01, 2026-12-01, true\n\nbugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|\n\nbug_descriptions |bug_id, line_num, content|\n\nbug_fix_strategies |bug_id, line_num, content|\n\nbug_investigation_logs |bug_id, line_num, content|\n\nbug_scope |bug_id, scope, root_layer, evidence|\n    bug_keep, common, src/a.spl, unit\n    bug_keep, 0, recovered misplaced log row\n"
+        expect(csm_write_sealed(path, legacy_body)).to_equal(true)
+
+        # Write a sealed tombstone shard for bug_tomb (strings table only, no bug rows)
+        var tomb_shard = SdnDatabase.new(shard_dir + "/bug_tomb.sdn")
+        expect(tomb_shard.save()).to_equal(true)
+
+        val recovered = load_bug_database_checked(path).unwrap()
+        expect(recovered.get_bug("bug_tomb").?).to_equal(false)
+        val kept = recovered.get_bug("bug_keep").unwrap()
+        expect(kept.investigation_log).to_contain("recovered misplaced log row")
+        expect(read_text(path)).to_equal(legacy_body)
+
+        # Corrupt the legacy .csm seal (removing the valid seal so only the corrupt one remains) -> must fail closed
+        val corrupt_seal = path.substring(0, path.byte_len() - 4) + ".xxh3_0000000000000000.csm"
+        expect(file_write(corrupt_seal, "")).to_equal(true)
+        csm_seal_prune(path, corrupt_seal)
+        val corrupt_verdict = match load_bug_database_checked(path):
+            case Ok(_): "<ok>"
+            case Err(why): why
+        expect(corrupt_verdict).to_contain("cannot load")
+
+        # Missing .csm seal on policy-listed doc/08_tracking/bug/bug_db.sdn -> must fail closed
+        val root2 = tc_workspace("v2-bug-missing-csm")
+        val bug_dir2 = root2 + "/doc/08_tracking/bug"
+        expect(dir_create_all(bug_dir2)).to_equal(true)
+        val path2 = bug_dir2 + "/bug_db.sdn"
+        expect(file_write(path2, legacy_body)).to_equal(true)
+        val missing_verdict = match load_bug_database_checked(path2):
+            case Ok(_): "<ok>"
+            case Err(why): why
+        expect(missing_verdict).to_contain("cannot load")
+
+        expect(dir_remove_all(root)).to_equal(true)
+        expect(dir_remove_all(root2)).to_equal(true)
+
+    it "preserves primary bytes, sibling side tables, and .csm seals in batch_write_side_tables_preserving_bytes across todo/feature/task DBs":
+        val root = tc_workspace("v2-batch-preserve")
+        expect(dir_create_all(root)).to_equal(true)
+
+        # 1. todo_db.sdn with .csm seal + todo_work_claims + todo_classification + todo_effort
+        val todo_path = root + "/todo_db.sdn"
+        val todo_initial = "# curated todo header comment\ntodos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|\n    1, TODO, runtime, P1, \"existing item\", src/runtime/gc.spl, 10, , \"\", open, true\n    2, FIXME, general, P2, \"other item\", src/app/cli.spl, 20, , \"\", open, true\n\ntodo_work_claims |todo_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|\n    2, working, sess_9, 2026-12-13, 2026-12-13, open, keep_claim\n\ntodo_classification |todo_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|\n    2, unknown, developer_tools, triage, candidate, src/app/cli.spl, , 2026-12-12, bot\n"
+        expect(csm_write_sealed(todo_path, todo_initial)).to_equal(true)
+
+        var todo_cls_t = SdnTable.new(TODO_CLASSIFICATION_TABLE, ["todo_id", "applicability", "component_id", "work_kind", "confidence", "root_owner_ref", "review_ref", "assessed_at", "assessed_by"])
+        todo_cls_t.add_row(classification_to_row("todo_id", TrackingClassification(
+            item_id: "1",
+            applicability: TrackingApplicability.Common,
+            component: TrackingComponent(family: TrackingComponentFamily.Runtime, child: "gc"),
+            work_kind: TrackingWorkKind.Implementation,
+            confidence: TrackingScopeConfidence.Reviewed,
+            root_owner_ref: "src/runtime/gc.spl",
+            review_ref: "rev-t1",
+            assessed_at: "2026-12-13",
+            assessed_by: "lead"
+        )))
+        var todo_eff_t = SdnTable.new("todo_effort", ["todo_id", "estimate_id", "phase", "metric", "state", "low_min", "likely_min", "high_min", "confidence", "unknown_reason", "basis_ref", "assessed_at", "assessed_by"])
+        val eff_row = SdnRow.empty()
+        eff_row.set("todo_id", "1")
+        eff_row.set("estimate_id", "est_t1")
+        eff_row.set("phase", "fix")
+        eff_row.set("metric", "active")
+        eff_row.set("state", "estimated")
+        eff_row.set("low_min", "15")
+        eff_row.set("likely_min", "30")
+        eff_row.set("high_min", "60")
+        eff_row.set("confidence", "medium")
+        eff_row.set("unknown_reason", "")
+        eff_row.set("basis_ref", "")
+        eff_row.set("assessed_at", "2026-12-13")
+        eff_row.set("assessed_by", "lead")
+        todo_eff_t.add_row(eff_row)
+
+        val todo_res = batch_write_side_tables_preserving_bytes(todo_path, ["todos"], [todo_cls_t, todo_eff_t], ["1"], false)
+        expect(result_err_text(todo_res)).to_equal("<ok>")
+
+        val todo_after = read_text(todo_path)
+        expect(csm_verify(todo_path, todo_after).state).to_equal(CSM_OK)
+        expect(todo_after).to_contain("# curated todo header comment")
+        expect(todo_after).to_contain("    1, TODO, runtime, P1, \"existing item\", src/runtime/gc.spl, 10, , \"\", open, true")
+        expect(todo_after).to_contain("    2, working, sess_9, 2026-12-13, 2026-12-13, open, keep_claim")
+        expect(todo_after).to_contain("    2, unknown, developer_tools, triage, candidate, src/app/cli.spl, , 2026-12-12, bot")
+        val todo_loaded = SdnDatabase.load(todo_path).unwrap()
+        expect(effective_classification_in_db(todo_loaded, TODO_CLASSIFICATION_TABLE, "todo_id", "1").unwrap().review_ref).to_equal("rev-t1")
+        expect(read_latest_estimates_in_db(todo_loaded, TrackingKind.Todo, "1")[0].likely_min).to_equal(Some(30))
+
+        # Reject unknown item id without changing bytes
+        val bad_id_res = batch_write_side_tables_preserving_bytes(todo_path, ["todos"], [todo_cls_t], ["999"], false)
+        expect(result_err_text(bad_id_res)).to_contain("unknown item id")
+        expect(read_text(todo_path)).to_equal(todo_after)
+
+        # 2. feature_db.sdn
+        val feat_path = root + "/feature_db.sdn"
+        val feat_initial = "features |id, group, device, component, title, description, status, priority, source_file, requirement, research, plan, architecture, design, system_spec, spec_doc, implementation, unit_tests, valid|\n    feat_1, compiler, , compiler.mir, MIR Pass, desc, planned, P1, src/compiler/50.mir/pass.spl, , , , , , , , , , true\n"
+        expect(csm_write_sealed(feat_path, feat_initial)).to_equal(true)
+        var feat_cls_t = SdnTable.new(FEATURE_CLASSIFICATION_TABLE, ["feature_id", "applicability", "component_id", "work_kind", "confidence", "root_owner_ref", "review_ref", "assessed_at", "assessed_by"])
+        feat_cls_t.add_row(classification_to_row("feature_id", TrackingClassification(
+            item_id: "feat_1",
+            applicability: TrackingApplicability.Common,
+            component: TrackingComponent(family: TrackingComponentFamily.Compiler, child: "mir"),
+            work_kind: TrackingWorkKind.Implementation,
+            confidence: TrackingScopeConfidence.Reviewed,
+            root_owner_ref: "src/compiler/50.mir/pass.spl",
+            review_ref: "rev-f1",
+            assessed_at: "2026-12-13",
+            assessed_by: "arch"
+        )))
+        expect(result_err_text(batch_write_side_tables_preserving_bytes(feat_path, ["features"], [feat_cls_t], ["feat_1"], false))).to_equal("<ok>")
+        val feat_after = read_text(feat_path)
+        expect(csm_verify(feat_path, feat_after).state).to_equal(CSM_OK)
+        expect(feat_after).to_contain("    feat_1, compiler, , compiler.mir, MIR Pass, desc, planned, P1")
+        expect(effective_classification_in_db(SdnDatabase.load(feat_path).unwrap(), FEATURE_CLASSIFICATION_TABLE, "feature_id", "feat_1").unwrap().review_ref).to_equal("rev-f1")
+
+        # 3. task_db.sdn
+        val task_path = root + "/task_db.sdn"
+        val task_initial = "tasks |id, category, name, description, priority, status, valid|\n    task_1, tracking, Wire CLI, add v2 flags, P1, open, true\n"
+        expect(csm_write_sealed(task_path, task_initial)).to_equal(true)
+        var task_cls_t = SdnTable.new(TASK_CLASSIFICATION_TABLE, ["task_id", "applicability", "component_id", "work_kind", "confidence", "root_owner_ref", "review_ref", "assessed_at", "assessed_by"])
+        task_cls_t.add_row(classification_to_row("task_id", TrackingClassification(
+            item_id: "task_1",
+            applicability: TrackingApplicability.NotApplicable,
+            component: TrackingComponent(family: TrackingComponentFamily.DeveloperTools, child: "tracking"),
+            work_kind: TrackingWorkKind.Integration,
+            confidence: TrackingScopeConfidence.Reviewed,
+            root_owner_ref: "src/app/tracking/main.spl",
+            review_ref: "rev-tk1",
+            assessed_at: "2026-12-13",
+            assessed_by: "lead"
+        )))
+        expect(result_err_text(batch_write_side_tables_preserving_bytes(task_path, ["tasks"], [task_cls_t], ["task_1"], false))).to_equal("<ok>")
+        val task_after = read_text(task_path)
+        expect(csm_verify(task_path, task_after).state).to_equal(CSM_OK)
+        expect(task_after).to_contain("    task_1, tracking, Wire CLI, add v2 flags, P1, open, true")
+        expect(effective_classification_in_db(SdnDatabase.load(task_path).unwrap(), TASK_CLASSIFICATION_TABLE, "task_id", "task_1").unwrap().review_ref).to_equal("rev-tk1")
+
+        expect(dir_remove_all(root)).to_equal(true)
+
+    it "reports diagnostics in validate_classification_table on malformed enums, bad estimates, and orphan IDs":
+        var db = SdnDatabase.new("/tmp/inmem_validate.sdn")
+        var cls_t = SdnTable.new(BUG_CLASSIFICATION_TABLE, ["bug_id", "applicability", "component_id", "work_kind", "confidence", "root_owner_ref", "review_ref", "assessed_at", "assessed_by"])
+        val bad_row = SdnRow.empty()
+        bad_row.set("bug_id", "orphan_bug")
+        bad_row.set("applicability", "everywhere")
+        bad_row.set("component_id", "bogus.sub")
+        bad_row.set("work_kind", "magic")
+        bad_row.set("confidence", "reviewed")
+        bad_row.set("root_owner_ref", "src/a.spl")
+        bad_row.set("review_ref", "r1")
+        bad_row.set("assessed_at", "2026-12-13")
+        bad_row.set("assessed_by", "tester")
+        cls_t.add_row(bad_row)
+        db.set_table(BUG_CLASSIFICATION_TABLE, cls_t)
+
+        var eff_t = SdnTable.new("bug_effort", ["bug_id", "estimate_id", "phase", "metric", "state", "low_min", "likely_min", "high_min", "confidence", "unknown_reason", "basis_ref", "assessed_at", "assessed_by"])
+        val bad_eff = SdnRow.empty()
+        bad_eff.set("bug_id", "known_bug")
+        bad_eff.set("estimate_id", "e_bad")
+        bad_eff.set("phase", "fix")
+        bad_eff.set("metric", "active")
+        bad_eff.set("state", "unknown")
+        bad_eff.set("low_min", "10")
+        bad_eff.set("likely_min", "")
+        bad_eff.set("high_min", "")
+        bad_eff.set("confidence", "unknown")
+        bad_eff.set("unknown_reason", "untriaged")
+        bad_eff.set("basis_ref", "")
+        bad_eff.set("assessed_at", "2026-12-13")
+        bad_eff.set("assessed_by", "tester")
+        eff_t.add_row(bad_eff)
+        db.set_table("bug_effort", eff_t)
+
+        var primary: Dict<text, bool> = {}
+        primary["known_bug"] = true
+        val issues = validate_classification_table(db, TrackingKind.Bug, primary, "bug")
+        val messages = issues.map(\i: i.issue_type + ":" + i.message).join("\n")
+        expect(messages).to_contain("orphan_ref")
+        expect(messages).to_contain("invalid_enum")
+        expect(messages).to_contain("invalid applicability")
+        expect(messages).to_contain("unknown estimate must not carry numeric")
+
+    it "projects bug/todo/feature/task v2 candidates conservatively without upgrading general or missing scope to common":
+        var bug_sdn = SdnDatabase.new("/tmp/inmem_proj.sdn")
+        var scope_t = SdnTable.new("bug_scope", ["bug_id", "scope", "root_layer", "evidence"])
+        val s1 = SdnRow.empty()
+        s1.set("bug_id", "b_arm64")
+        s1.set("scope", "platform-only:arm64")
+        s1.set("root_layer", "src/compiler/70.backend/aarch64.spl")
+        s1.set("evidence", "ci")
+        scope_t.add_row(s1)
+        val s2 = SdnRow.empty()
+        s2.set("bug_id", "b_shared")
+        s2.set("scope", "shared-layer")
+        s2.set("root_layer", "")
+        s2.set("evidence", "")
+        scope_t.add_row(s2)
+        bug_sdn.set_table("bug_scope", scope_t)
+
+        val (arm_cls, arm_sels) = project_bug_v2_candidate(bug_sdn, "b_arm64", "open", "src/compiler/70.backend/aarch64.spl", "arm64 bug")
+        expect(tracking_applicability_to_text(arm_cls.applicability)).to_equal("platform_specific")
+        expect(tracking_confidence_to_text(arm_cls.confidence)).to_equal("candidate")
+        expect(tracking_component_to_text(arm_cls.component)).to_equal("compiler.backend")
+        expect(arm_sels.len()).to_equal(1)
+        expect(tracking_selector_dim_to_text(arm_sels[0].dimension)).to_equal("target_arch")
+        expect(arm_sels[0].value).to_equal("aarch64")
+
+        val (missing_cls, missing_sels) = project_bug_v2_candidate(bug_sdn, "b_noscope", "open", "unknown_file.txt", "misc")
+        expect(tracking_applicability_to_text(missing_cls.applicability)).to_equal("unknown")
+        expect(tracking_confidence_to_text(missing_cls.confidence)).to_equal("unreviewed")
+        expect(missing_sels.len()).to_equal(0)
+
+        val todo_gen = project_todo_v2_candidate(bug_sdn, "1", "TODO", "general", "notes.txt", "some note", "open")
+        expect(tracking_applicability_to_text(todo_gen.applicability)).to_equal("unknown")
+        expect(tracking_component_to_text(todo_gen.component)).to_equal("unknown")
+        expect(tracking_confidence_to_text(todo_gen.confidence)).to_equal("unreviewed")
+
+        val feat_cand = project_feature_v2_candidate(bug_sdn, "f1", "compiler", "general", "MIR verify", "src/compiler/50.mir/pass.spl", "")
+        expect(tracking_applicability_to_text(feat_cand.applicability)).to_equal("unknown")
+        expect(tracking_component_to_text(feat_cand.component)).to_equal("compiler")
+        expect(tracking_confidence_to_text(feat_cand.confidence)).to_equal("candidate")
+
+        val task_cand = project_task_v2_candidate(bug_sdn, "t1", "general", "tidy up")
+        expect(tracking_applicability_to_text(task_cand.applicability)).to_equal("unknown")
+        expect(tracking_component_to_text(task_cand.component)).to_equal("unknown")
+        expect(tracking_confidence_to_text(task_cand.confidence)).to_equal("unreviewed")

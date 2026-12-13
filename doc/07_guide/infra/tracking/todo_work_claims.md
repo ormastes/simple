@@ -64,5 +64,16 @@ In Simple code (`std.nogc_sync_mut.database.todo` / `std.nogc_sync_mut.database.
 
 - `TodoDatabase.active_claim(id)`, `TodoDatabase.working_by(id)`, `TodoDatabase.active_claims()`
 - `BugDatabase.active_claim(id)`, `BugDatabase.working_by(id)`, `BugDatabase.active_claims()`
-- `todo-scan` preserves `todo_work_claims` across rescans; `todo-gen` renders a
+- `todo-scan` preserves `todo_work_claims` and v2 `todo_*` side tables across rescans; `todo-gen` renders a
   `## Working (session, since)` section and `[working: <session>]` tags in `doc/TODO.md`.
+
+## Tracking v2 Side Tables & §9 Closure
+
+Explicit applicability, 18-family root/affected component, 16-value `work_kind`,
+minute-based effort estimates (`todo_effort`), acceptance criteria (`todo_acceptance`),
+and passing receipts (`todo_acceptance_receipts`) live in side tables inside
+`doc/08_tracking/todo/todo_db.sdn` (written atomically under `FileLock` with
+`.wal` check and `.csm` sidecar resealing). Fix/completion closures MUST pass
+`simple tracking close todo <todo_id> ...` under
+[tracking_acceptance_policy.md](tracking_acceptance_policy.md) and
+[tracking_db_v2.md](../../../05_design/infra/tracking/tracking_db_v2.md).
