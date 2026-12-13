@@ -577,6 +577,16 @@ impl Value {
                 payload,
             } => {
                 if let Some(val) = payload {
+                    // Multiple constructor arguments share a tuple for storage.
+                    // Only reuse its delimiters when the declaration confirms
+                    // the tuple represents separate fields.
+                    if let Value::Tuple(fields) = val.as_ref() {
+                        if fields.len() > 1
+                            && crate::interpreter::declared_variant_arity(enum_name, variant, None) == Some(fields.len())
+                        {
+                            return format!("{enum_name}::{variant}{}", val.to_display_string());
+                        }
+                    }
                     format!("{}::{}({})", enum_name, variant, val.to_display_string())
                 } else {
                     format!("{}::{}", enum_name, variant)

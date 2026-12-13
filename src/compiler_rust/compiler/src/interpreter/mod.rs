@@ -143,7 +143,7 @@ pub(crate) use public_api::exec_method_function;
 #[path = "../interpreter_patterns.rs"]
 mod interpreter_patterns;
 pub(crate) use interpreter_patterns::{
-    check_enum_exhaustiveness, collect_covered_variants, is_catch_all_pattern, pattern_matches,
+    check_enum_exhaustiveness, collect_covered_variants, declared_variant_arity, is_catch_all_pattern, pattern_matches,
 };
 
 // Control flow functions (if, while, loop, for, match)
