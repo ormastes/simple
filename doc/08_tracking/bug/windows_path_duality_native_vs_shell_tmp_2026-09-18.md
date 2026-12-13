@@ -306,3 +306,13 @@ unit-tested standalone with rustc (1 test, all asserts pass); the in-tree
 rebuilt. Transfer to Lane A: rebuild the seed, run the `msys_path_*` tests, and
 confirm raw `/tmp` write+read agree with the shell. Only the interpreter
 externs are covered; the C/native-lane `rt_file_*` (src/runtime) is not.
+
+## 2026-12-13 TODO #1156: in-tree Rust tests pass on Windows
+
+`cargo test -p simple-compiler --lib msys_path` on a Windows host (CC=clang-cl,
+private CARGO_TARGET_DIR, 11m21s cold) links and passes 2/2:
+`msys_path_maps_drive_and_tmp`, `msys_path_leaves_other_paths_alone`. The
+earlier lld-link `/alternatename` blocker did not reproduce. Row 1156 moves to
+`fix-implemented-verification-pending`; remaining native evidence is a rebuilt
+seed plus a raw `/tmp` write + shell read probe. The C/native-lane `rt_file_*`
+(src/runtime) is still not covered.
