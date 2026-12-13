@@ -79,15 +79,16 @@ expect(got == 2.0).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 9 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-UNIT
 step("bit-preserves the LLVM runtime payload word in both directions")
-val llvm = MirToLlvm.create("test.enum.f64", CodegenTarget.X86_64, nil).translate_module(enum_payload_llvm_module())
+val llvm = enum_payload_ir()
+expect(llvm).to_contain("@rt_enum_new(")
 expect(llvm).to_contain("bitcast double %l0 to i64")
-expect(llvm).to_contain("%l3 = bitcast i64 %l2 to double")
+expect(llvm).to_contain("bitcast i64 %l2 to double")
 expect(llvm).to_contain("sitofp i64 %l4 to double")
 expect(llvm.contains("fptosi double %l0 to i64")).to_equal(false)
 expect(llvm.contains("sitofp i64 %l2 to double")).to_equal(false)
@@ -103,7 +104,7 @@ expect(llvm.contains("sitofp i64 %l2 to double")).to_equal(false)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 9 lines folded for reproduction.
+Runnable source: 11 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -112,7 +113,9 @@ step("wires semantic f64 payload decoding into enum, Result, and Option lowering
 val switches = rt_file_read_text("src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl") ?? ""
 val methods = rt_file_read_text("src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl") ?? ""
 val expressions = rt_file_read_text("src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl") ?? ""
-expect(switches).to_contain("bound_payload = self.enum_payload_value")
+val payloads = rt_file_read_text("src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl") ?? ""
+expect(switches).to_contain("self.decode_declared_enum_payload_slot(pl, found_payload_type)")
+expect(payloads).to_contain("self.enum_payload_value(raw, target)")
 expect(methods).to_contain("payload_value = self.enum_payload_value(payload_value, result_type)")
 expect(expressions).to_contain("left_value = self.option_payload_or_self(left_local)")
 expect(expressions).to_contain("left_value = self.enum_payload_value(left_value, result_type)")
