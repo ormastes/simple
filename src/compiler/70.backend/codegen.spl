@@ -764,34 +764,25 @@ impl CodegenPipeline:
         )
 
     me load_smf_and_execute(smf_path: text) -> Result<i64, text>:
-        """Load a pre-compiled SMF file and execute its main function.
+        """Fail before entry if the metadata lane cannot prove an executable main.
 
-        Uses SMF reader to load code section, maps into executable memory,
-        and calls the main entry point.
-
-        Contract: every Err is raised BEFORE program code runs. The cached
-        interpret path (smf_cached_result_falls_back_v1) re-interprets the
-        source on Err, so a post-entry Err here would run the program twice.
+        The interpreter retries source on Err. A candidate in a generic
+        instantiation note proves neither a mapped entry nor its call ABI.
+        Do not instantiate it, mutate the sidecar, or return an address as
+        the program result. The code-only writer can label offset zero as
+        main even when it has concatenated multiple text sections.
         """
-        # Phase 1: delegate to JitInstantiator's SMF loading infrastructure
         val config = JitInstantiatorConfig(
-            update_smf: true,
+            update_smf: false,
             max_depth: 50,
             enabled: true,
             verbose: false
         )
         var jit = JitInstantiator.new(config)
-        jit.load_smf_metadata(smf_path)
-        val result = jit.try_jit_instantiate("main")
-        match result:
-            case Success(_, _, address):
-                match address:
-                    case Some(addr):
-                        Ok(addr)
-                    case None:
-                        Err("main symbol not found in SMF")
-            case _:
-                Err("Failed to load SMF: {smf_path}")
+        jit.load_smf_metadata(smf_path)?
+        if jit.can_jit_instantiate("main"):
+            return Err("SMF metadata describes a generic main without a verified executable entry in {smf_path}")
+        Err("Failed to load SMF: {smf_path}")
 
     me compile_module(mir: MirModule) -> Result<CraneliftCompiledModule, CodegenError>:
         """Compile MIR module to native code."""
