@@ -181,7 +181,7 @@ Backed by attempted runs:
   `check-arm64-virtio-input-preflight.shs` reports `qemu_launched=false`.
 - **macOS lanes**: `check-macos-metal-2d-live-evidence.shs` exits 1 with
   `FAIL (requires-macos)` in 0s — the reason is exactly right.
-- **Container lane**: `check-docker-memory-cap.shs` needs docker/podman.
+- **Correction 2026-12-14** — `check-docker-memory-cap.shs` scans source on Linux without Docker or Podman. Repository hygiene now runs it and its isolated fixtures.
 
 ### UNKNOWN — not determined (7)
 

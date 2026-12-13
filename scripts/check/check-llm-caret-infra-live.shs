@@ -219,6 +219,15 @@ main() {
   if ! selftest; then echo "ERROR — nothing was checked (selftest failed)"; exit 2; fi
   cd "$REPO_ROOT" || { echo "ERROR — nothing was checked (cannot cd to $REPO_ROOT)"; exit 2; }
   [ -f "$SPEC" ] || { echo "ERROR — nothing was checked (spec missing: $SPEC)"; exit 2; }
+  # Docker treats a zero memory limit as unlimited. Allow positive bytes or b/k/m/g.
+  for cap in "${CARET_MINIO_DOCKER_MEMORY:-1g}" "${CARET_MAIL_DOCKER_MEMORY:-1g}"; do
+    case ${cap%[bBkKmMgG]} in
+      ''|*[!0-9]*) ;;
+      *[1-9]*) continue ;;
+    esac
+    echo "ERROR — invalid container memory limit: $cap" >&2
+    exit 2
+  done
   if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
     echo "ERROR — nothing was checked (docker missing or daemon unreachable)"; exit 2
   fi
@@ -234,7 +243,7 @@ main() {
   MINIO_PASS="caret-minio-secret-$$"
   BUCKET="caret-live"
   MINIO_C="caret-minio-$$"
-  if ! docker run -d --name "$MINIO_C" -p "127.0.0.1:$MINIO_PORT:9000" \
+  if ! docker run -d --memory="${CARET_MINIO_DOCKER_MEMORY:-1g}" --name "$MINIO_C" -p "127.0.0.1:$MINIO_PORT:9000" \
       -e MINIO_ROOT_USER="$MINIO_USER" -e MINIO_ROOT_PASSWORD="$MINIO_PASS" \
       minio/minio:latest server /data >/dev/null 2>"$RUN_DIR/minio_run.err"; then
     STORAGE_STATE="SKIP: docker run minio/minio failed: $(head -n 1 "$RUN_DIR/minio_run.err")"
@@ -260,7 +269,7 @@ main() {
     SMTP_PORT=$(free_port); IMAP_PORT=$(free_port)
     while [ "$IMAP_PORT" = "$SMTP_PORT" ]; do IMAP_PORT=$(free_port); done
     MAIL_C="caret-mail-$$"
-    if docker run -d --name "$MAIL_C" -p "127.0.0.1:$SMTP_PORT:$SMTP_IN" -p "127.0.0.1:$IMAP_PORT:$IMAP_IN" \
+    if docker run -d --memory="${CARET_MAIL_DOCKER_MEMORY:-1g}" --name "$MAIL_C" -p "127.0.0.1:$SMTP_PORT:$SMTP_IN" -p "127.0.0.1:$IMAP_PORT:$IMAP_IN" \
         "$MAIL_IMAGE" >/dev/null 2>"$RUN_DIR/mail_run.err"; then
       if wait_for_log "$MAIL_C" "$READY_PAT" "$READY_TIMEOUT"; then
         sleep 2
