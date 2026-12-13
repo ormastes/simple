@@ -174,27 +174,41 @@ impl<M: Module> CodegenBackend<M> {
             && new_entry
             && super::instr::pinned_text::is_reader(lambda);
         self.emit_boxed_entry_for(lambda, true)?;
-        if new_entry && self.pinned_float_add && super::instr::pinned_float::is_unary_add(lambda)
-            && crate::linker::NativeCapsule::FLOAT_ADD_FAMILY.iter().all(|&name| {
-                // The descriptor getter is stored under a private compiler key.
-                let key = if name == "rt_seed_closure_abi_v1" { super::closure_abi::PINNED_GETTER } else { name };
-                self.runtime_funcs.get(key).is_some_and(|id| {
-                    let decl = self.module.declarations().get_function_decl(*id);
-                    decl.linkage == Linkage::Import && decl.name.as_deref() == Some(name)
-                        && self.func_ids.get(name).is_none_or(|local| local == id)
-                })
-            })
-        {
+        if new_entry && self.pinned_float_add {
             if let Some(&entry) = self.func_ids.get(&name) {
-                let decl = self.module.declarations().get_function_decl(entry);
-                if decl.linkage == Linkage::Local {
-                    self.func_ids.add_pinned_float_reader(entry);
+                if self.module.declarations().get_function_decl(entry).linkage == Linkage::Local {
+                    self.admit_float_entry(lambda, entry)?;
                 }
             }
         }
         if candidate {
             if let Some(&entry) = self.func_ids.get(&name) {
                 self.func_ids.add_pinned_text_reader(entry);
+            }
+        }
+        Ok(())
+    }
+
+    fn admit_float_entry(&mut self, lambda: &MirFunction, entry: cranelift_module::FuncId) -> BackendResult<()> {
+        use crate::linker::NativeCapsule;
+        let unary = super::instr::pinned_float::is_unary_add(lambda);
+        let fold = self.pinned_float_fold && self.func_ids.fold_wrappers.len() < 4 && super::pinned_fold::is_erased_add(lambda);
+        if !(unary || fold) {
+            return Ok(());
+        }
+        let canonical = |&name: &&str| {
+            let key = if name == "rt_seed_closure_abi_v1" { super::closure_abi::PINNED_GETTER } else { name };
+            self.runtime_funcs.get(key).is_some_and(|id| {
+                let decl = self.module.declarations().get_function_decl(*id);
+                decl.linkage == Linkage::Import && decl.name.as_deref() == Some(name)
+                    && self.func_ids.get(name).is_none_or(|local| local == id)
+            })
+        };
+        if NativeCapsule::FLOAT_ADD_FAMILY.iter().all(canonical) {
+            if unary {
+                self.func_ids.add_pinned_float_reader(entry);
+            } else if NativeCapsule::FLOAT_FOLD_FAMILY.iter().all(canonical) {
+                self.emit_fold_wrapper(entry)?;
             }
         }
         Ok(())

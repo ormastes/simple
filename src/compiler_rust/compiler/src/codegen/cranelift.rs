@@ -146,6 +146,7 @@ impl Codegen {
     }
 
     pub(crate) fn use_verified_c_closure_abi(&mut self, capsule: &crate::linker::NativeCapsule) -> CodegenResult<()> {
+        self.backend.pinned_float_fold = capsule.float_fold_family;
         self.backend.pinned_float_add = capsule.owns_float_add();
         super::closure_abi::register(&mut self.backend.module, &mut self.backend.runtime_funcs)
     }
@@ -157,10 +158,11 @@ impl Codegen {
 
         // Emit object code
         let used_float_proof = !self.backend.func_ids.pinned_float_readers().is_empty();
+        let used_fold = !self.backend.func_ids.fold_wrappers().is_empty();
         let product = self.backend.module.finish();
         let bytes = product.emit().map_err(|e| BackendError::ModuleError(e.to_string()))?;
-        if used_float_proof {
-            crate::linker::NativeCapsule::check_float_owners(&bytes).map_err(BackendError::ModuleError)?;
+        if used_float_proof || used_fold {
+            crate::linker::NativeCapsule::check_float_owners(&bytes, used_fold).map_err(BackendError::ModuleError)?;
         }
         Ok(fix_macho_strsize(bytes))
     }

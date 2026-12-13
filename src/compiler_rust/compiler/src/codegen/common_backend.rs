@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use cranelift_codegen::ir::{types, InstBuilder, UserFuncName};
+use cranelift_codegen::ir::{types, AbiParam, InstBuilder, UserFuncName};
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable, Flags};
 use cranelift_codegen::Context;
@@ -1075,6 +1075,7 @@ pub struct CodegenBackend<M: Module> {
     pub jit_runtime_errors: bool,
     pub(super) trusted_closure_runtime: bool,
     pub(super) pinned_float_add: bool,
+    pub(super) pinned_float_fold: bool,
     pub(super) trusted_reader_runtime: bool,
     pub(super) trusted_reader_disposal: bool,
     /// The module's ISA, for codegen workers (`module.isa()` borrows the module).
@@ -1977,6 +1978,7 @@ impl<M: Module> CodegenBackend<M> {
             jit_runtime_errors: false,
             trusted_closure_runtime: false,
             pinned_float_add: false,
+            pinned_float_fold: false,
             trusted_reader_runtime: false,
             trusted_reader_disposal: false,
             codegen_isa: None,
@@ -3301,6 +3303,20 @@ impl<M: Module> CodegenBackend<M> {
         self.pinned_float_add = self.pinned_float_add && crate::linker::NativeCapsule::FLOAT_ADD_FAMILY.iter().all(|&name|
             !locally_defined_names.contains(name) && !self.use_map.contains_key(name)
                 && !self.import_map.contains_key(name));
+        use crate::linker::NativeCapsule;
+        self.pinned_float_fold = self.pinned_float_fold && self.pinned_float_add
+            && !mir.extern_fn_names.contains(NativeCapsule::FOLD_QUERY)
+            && NativeCapsule::FLOAT_FOLD_FAMILY.iter().all(|&name| !locally_defined_names.contains(name)
+                && !self.use_map.contains_key(name) && !self.import_map.contains_key(name));
+        if self.pinned_float_fold {
+            referenced_names.extend(NativeCapsule::FLOAT_FOLD_FAMILY.iter().map(|&name| name.to_string()));
+            let mut signature = self.module.make_signature();
+            signature.params.extend([AbiParam::new(types::I64); 2]);
+            signature.returns.push(AbiParam::new(types::I8));
+            let query = self.module.declare_function(NativeCapsule::FOLD_QUERY, Linkage::Import, &signature)
+                .map_err(|error| BackendError::ModuleError(error.to_string()))?;
+            self.runtime_funcs.insert(NativeCapsule::FOLD_QUERY, query);
+        }
         if self.pinned_float_add {
             referenced_names.extend(crate::linker::NativeCapsule::FLOAT_ADD_FAMILY.iter().map(|&s| s.to_string()));
         }

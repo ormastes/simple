@@ -191,6 +191,11 @@ impl LinkerBuilder {
         self
     }
 
+    pub(crate) fn preserve_function_addresses(mut self) -> Self {
+        self.options.preserve_function_addresses = true;
+        self
+    }
+
     /// Add an extra linker flag.
     pub fn flag(mut self, flag: impl Into<String>) -> Self {
         self.options.extra_flags.push(flag.into());

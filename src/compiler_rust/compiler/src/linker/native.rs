@@ -469,6 +469,10 @@ impl NativeLinker {
             cmd.arg(flag);
         }
 
+        if options.preserve_function_addresses && matches!(self, Self::Mold | Self::Lld) {
+            cmd.arg("--icf=none");
+        }
+
         // Entry point
         if let Some(entry) = &options.entry_point {
             cmd.arg("-e").arg(entry);
@@ -890,6 +894,8 @@ impl std::fmt::Display for NativeLinker {
 pub struct LinkOptions {
     /// Reject environment-supplied objects when the caller pins the archive inputs.
     pub require_explicit_objects: bool,
+    /// The object uses private function addresses as dispatch authority.
+    pub preserve_function_addresses: bool,
     /// Libraries to link against (without -l prefix).
     pub libraries: Vec<String>,
     /// Library search paths.

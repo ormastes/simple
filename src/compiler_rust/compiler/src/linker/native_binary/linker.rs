@@ -129,8 +129,11 @@ impl NativeBinaryBuilder {
         let linker_flavor = self.options.target.linker_flavor();
         let mut builder = LinkerBuilder::new().target(self.options.target);
 
-        if self.options.capsule.is_some() {
+        if let Some(capsule) = &self.options.capsule {
             builder = builder.require_explicit_objects();
+            if capsule.fold_compares_entries(&self.object_code).map_err(LinkerError::LinkFailed)? {
+                builder = builder.preserve_function_addresses();
+            }
         }
         let runtime_free_object = !self.object_has_undefined_symbols(obj_path);
 
