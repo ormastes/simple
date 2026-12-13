@@ -8,6 +8,7 @@
 # Verifies system config forwarding, user-specified defines,
 # and preprocessor conditional handling in import_c pipeline.
 
+use common.c_parser.c_preprocessor.{c_preprocess, c_preprocess_with_include_root}
 use std.spec.step
 
 use std.spec
@@ -15,7 +16,10 @@ use std.spec
 extern fn rt_file_read_text(path: text) -> text?
 
 fn read_text(path: text) -> text:
-    rt_file_read_text(path) ?? ""
+    val content = rt_file_read_text(path)
+    if content.is_none():
+        fail("Missing source file {path}")
+    content.unwrap()
 
 describe "import_c defines — system config forwarding":
     # @manual scenario evidence
@@ -23,14 +27,15 @@ describe "import_c defines — system config forwarding":
     it "preprocessor accepts initial_defines parameter":
         # @req REQ-SSPEC-SYSTEM
         step("preprocessor accepts initial_defines parameter")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("initial_defines: {text: text}")).to_equal(true)
+        expect(c_preprocess("COUNT", {"COUNT": "12"}).0).to_equal("12")
 
     it "initial defines are copied into active define table":
         # @req REQ-SSPEC-SYSTEM
         step("initial defines are copied into active define table")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("defines[key] = initial_defines[key]")).to_equal(true)
+        val initial = {"A": "9"}
+        val result = c_preprocess("A\n#undef A\nA", initial)
+        expect(result.0).to_equal("9\nA")
+        expect(initial["A"]).to_equal("9")
 
     it "CImportDefine carries name and value for forwarding":
         # @req REQ-SSPEC-SYSTEM
@@ -52,101 +57,96 @@ describe "import_c defines — preprocessor conditionals":
     it "handles #ifdef with define table lookup":
         # @req REQ-SSPEC-SYSTEM
         step("handles #ifdef with define table lookup")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("defines.contains_key(directive_arg.trim())")).to_equal(true)
+        val result = c_preprocess("#ifdef MODE\non\n#else\noff\n#endif", {"MODE": "0"})
+        expect(result.0).to_equal("on")
 
     it "handles #ifndef as inverse of #ifdef":
         # @req REQ-SSPEC-SYSTEM
         step("handles #ifndef as inverse of #ifdef")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("directive == \"ifndef\"")).to_equal(true)
+        expect(c_preprocess("#ifndef OMIT\nok\n#endif", {}).0).to_equal("ok")
 
-    it "handles nested #if with skip_depth tracking":
+    it "keeps nested skipped branches inactive":
         # @req REQ-SSPEC-SYSTEM
-        step("handles nested #if with skip_depth tracking")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("skip_depth")).to_equal(true)
-        expect(src.contains("condition_stack")).to_equal(true)
+        step("keeps nested skipped branches inactive")
+        val result = c_preprocess("#if 0\n#if 1\nbad\n#endif\nbad\n#else\nok\n#endif", {})
+        expect(result.0).to_equal("ok")
+        expect(result.2.len()).to_equal(0)
 
     it "evaluates defined() in #if conditions":
         # @req REQ-SSPEC-SYSTEM
         step("evaluates defined() in #if conditions")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("fn pp_eval_condition")).to_equal(true)
-        expect(src.contains("defines.contains_key(name)")).to_equal(true)
+        expect(c_preprocess("#if defined(FLAG)\nok\n#endif", {"FLAG": "1"}).0).to_equal("ok")
 
 describe "import_c defines — #define collection":
 
     it "collects defines during preprocessing":
         # @req REQ-SSPEC-SYSTEM
         step("collects defines during preprocessing")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("collected_defines")).to_equal(true)
-        expect(src.contains("collected_defines.push")).to_equal(true)
+        expect(c_preprocess("#define A 1\n#define B 2", {}).1.len()).to_equal(2)
 
-    it "pp_make_c_define detects integer values":
+    it "detects integer values in defines":
         # @req REQ-SSPEC-SYSTEM
-        step("pp_make_c_define detects integer values")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("fn pp_make_c_define")).to_equal(true)
-        expect(src.contains("is_int = true")).to_equal(true)
+        step("detects integer values in defines")
+        val items = c_preprocess("#define LIMIT 0x2aU", {}).1
+        expect(items[0].is_integer).to_equal(true)
+        expect(items[0].int_value).to_equal(42)
 
-    it "pp_parse_define extracts name and value":
+    it "extracts macro names and values":
         # @req REQ-SSPEC-SYSTEM
-        step("pp_parse_define extracts name and value")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("fn pp_parse_define")).to_equal(true)
+        step("extracts macro names and values")
+        val items = c_preprocess("#define COLOR blue", {}).1
+        expect(items[0].name).to_equal("COLOR")
+        expect(items[0].value).to_equal("blue")
 
-    it "handles function-like macros by skipping parenthesized params":
+    it "flags unsupported function-like macros without substituting their bodies":
         # @req REQ-SSPEC-SYSTEM
-        step("handles function-like macros by skipping parenthesized params")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("trimmed[i] == \"(\"")).to_equal(true)
+        step("flags unsupported function-like macros without substituting their bodies")
+        val result = c_preprocess("#define FN(x) (x)\nFN(5)", {})
+        expect(result.1.len()).to_equal(0)
+        expect(result.0).to_equal("FN(5)")
+        expect(result.2[0]).to_contain("unsupported function-like macro")
 
 describe "import_c defines — macro expansion":
 
     it "expands defines as whole-word identifiers":
         # @req REQ-SSPEC-SYSTEM
         step("expands defines as whole-word identifiers")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("fn pp_replace_ident")).to_equal(true)
+        expect(c_preprocess("#define N 1\nN + N", {}).0).to_equal("1 + 1")
 
     it "checks word boundaries before and after match":
         # @req REQ-SSPEC-SYSTEM
         step("checks word boundaries before and after match")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("before_ok")).to_equal(true)
-        expect(src.contains("after_ok")).to_equal(true)
+        expect(c_preprocess("preN N Npost", {"N": "1"}).0).to_equal("preN 1 Npost")
 
-    it "uses pp_is_ident_char for boundary detection":
+    it "recognizes digits and underscores inside identifiers":
         # @req REQ-SSPEC-SYSTEM
-        step("uses pp_is_ident_char for boundary detection")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("fn pp_is_ident_char")).to_equal(true)
+        step("recognizes digits and underscores inside identifiers")
+        expect(c_preprocess("N_ N2 _N", {"N": "1"}).0).to_equal("N_ N2 _N")
 
 describe "import_c defines — include processing":
 
     it "handles #include with file resolution":
         # @req REQ-SSPEC-SYSTEM
         step("handles #include with file resolution")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("directive == \"include\"")).to_equal(true)
-        expect(src.contains("fn pp_parse_include_path")).to_equal(true)
+        val result = c_preprocess_with_include_root("#include \"packet.h\"", {"SERIAL": "1"}, "test/fixtures/c_parser")
+        expect(result.2.len()).to_equal(0)
+        expect(result.0).to_contain("uint8_t data[4]")
 
     it "recursively preprocesses included files":
         # @req REQ-SSPEC-SYSTEM
         step("recursively preprocesses included files")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("c_preprocess_with_include_root(inc_source")).to_equal(true)
+        val result = c_preprocess_with_include_root("#include \"outer.h\"", {}, "test/fixtures/c_parser")
+        expect(result.2.len()).to_equal(0)
+        expect(result.0).to_contain("typedef struct Packet")
 
     it "reports error for missing includes":
         # @req REQ-SSPEC-SYSTEM
         step("reports error for missing includes")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("include not found")).to_equal(true)
+        val result = c_preprocess_with_include_root("#include \"absent.h\"", {}, "test/fixtures/c_parser")
+        expect(result.2.len()).to_equal(1)
 
     it "handles line continuation with backslash":
         # @req REQ-SSPEC-SYSTEM
         step("handles line continuation with backslash")
-        val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-        expect(src.contains("ends_with(\"\\\\\")")).to_equal(true)
+        val result = c_preprocess("#define MSG hel\\\nlo\nMSG", {})
+        expect(result.0).to_equal("hello")

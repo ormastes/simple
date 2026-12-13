@@ -43,12 +43,11 @@ import_c_defines_spec -> std
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 1 line folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("initial_defines: {text: text}")).to_equal(true)
+expect(c_preprocess("COUNT", {"COUNT": "12"}).0).to_equal("12")
 ```
 
 </details>
@@ -58,12 +57,14 @@ expect(src.contains("initial_defines: {text: text}")).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("defines[key] = initial_defines[key]")).to_equal(true)
+val initial = {"A": "9"}
+val result = c_preprocess("A\n#undef A\nA", initial)
+expect(result.0).to_equal("9\nA")
+expect(initial["A"]).to_equal("9")
 ```
 
 </details>
@@ -112,8 +113,8 @@ Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("defines.contains_key(directive_arg.trim())")).to_equal(true)
+val result = c_preprocess("#ifdef MODE\non\n#else\noff\n#endif", {"MODE": "0"})
+expect(result.0).to_equal("on")
 ```
 
 </details>
@@ -123,17 +124,16 @@ expect(src.contains("defines.contains_key(directive_arg.trim())")).to_equal(true
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 1 line folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("directive == \"ifndef\"")).to_equal(true)
+expect(c_preprocess("#ifndef OMIT\nok\n#endif", {}).0).to_equal("ok")
 ```
 
 </details>
 
-#### handles nested #if with skip_depth tracking
+#### keeps nested skipped branches inactive
 
 <details>
 <summary>Executable SSpec</summary>
@@ -142,9 +142,9 @@ Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("skip_depth")).to_equal(true)
-expect(src.contains("condition_stack")).to_equal(true)
+val result = c_preprocess("#if 0\n#if 1\nbad\n#endif\nbad\n#else\nok\n#endif", {})
+expect(result.0).to_equal("ok")
+expect(result.2.len()).to_equal(0)
 ```
 
 </details>
@@ -154,13 +154,11 @@ expect(src.contains("condition_stack")).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 3 lines folded for reproduction.
+Runnable source: 1 line folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("fn pp_eval_condition")).to_equal(true)
-expect(src.contains("defines.contains_key(name)")).to_equal(true)
+expect(c_preprocess("#if defined(FLAG)\nok\n#endif", {"FLAG": "1"}).0).to_equal("ok")
 ```
 
 </details>
@@ -172,18 +170,16 @@ expect(src.contains("defines.contains_key(name)")).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 3 lines folded for reproduction.
+Runnable source: 1 line folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("collected_defines")).to_equal(true)
-expect(src.contains("collected_defines.push")).to_equal(true)
+expect(c_preprocess("#define A 1\n#define B 2", {}).1.len()).to_equal(2)
 ```
 
 </details>
 
-#### pp_make_c_define detects integer values
+#### detects integer values in defines
 
 <details>
 <summary>Executable SSpec</summary>
@@ -192,39 +188,42 @@ Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("fn pp_make_c_define")).to_equal(true)
-expect(src.contains("is_int = true")).to_equal(true)
+val items = c_preprocess("#define LIMIT 0x2aU", {}).1
+expect(items[0].is_integer).to_equal(true)
+expect(items[0].int_value).to_equal(42)
 ```
 
 </details>
 
-#### pp_parse_define extracts name and value
+#### extracts macro names and values
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("fn pp_parse_define")).to_equal(true)
+val items = c_preprocess("#define COLOR blue", {}).1
+expect(items[0].name).to_equal("COLOR")
+expect(items[0].value).to_equal("blue")
 ```
 
 </details>
 
-#### handles function-like macros by skipping parenthesized params
+#### flags unsupported function-like macros without substituting their bodies
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("trimmed[i] == \"(\"")).to_equal(true)
+val result = c_preprocess("#define FN(x) (x)\nFN(5)", {})
+expect(result.1.len()).to_equal(0)
+expect(result.0).to_equal("FN(5)")
+expect(result.2[0]).to_contain("unsupported function-like macro")
 ```
 
 </details>
@@ -236,12 +235,11 @@ expect(src.contains("trimmed[i] == \"(\"")).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 1 line folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("fn pp_replace_ident")).to_equal(true)
+expect(c_preprocess("#define N 1\nN + N", {}).0).to_equal("1 + 1")
 ```
 
 </details>
@@ -251,28 +249,25 @@ expect(src.contains("fn pp_replace_ident")).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 3 lines folded for reproduction.
+Runnable source: 1 line folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("before_ok")).to_equal(true)
-expect(src.contains("after_ok")).to_equal(true)
+expect(c_preprocess("preN N Npost", {"N": "1"}).0).to_equal("preN 1 Npost")
 ```
 
 </details>
 
-#### uses pp_is_ident_char for boundary detection
+#### recognizes digits and underscores inside identifiers
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 1 line folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("fn pp_is_ident_char")).to_equal(true)
+expect(c_preprocess("N_ N2 _N", {"N": "1"}).0).to_equal("N_ N2 _N")
 ```
 
 </details>
@@ -288,9 +283,9 @@ Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("directive == \"include\"")).to_equal(true)
-expect(src.contains("fn pp_parse_include_path")).to_equal(true)
+val result = c_preprocess_with_include_root("#include \"packet.h\"", {"SERIAL": "1"}, "test/fixtures/c_parser")
+expect(result.2.len()).to_equal(0)
+expect(result.0).to_contain("uint8_t data[4]")
 ```
 
 </details>
@@ -300,12 +295,13 @@ expect(src.contains("fn pp_parse_include_path")).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("c_preprocess_with_include_root(inc_source")).to_equal(true)
+val result = c_preprocess_with_include_root("#include \"outer.h\"", {}, "test/fixtures/c_parser")
+expect(result.2.len()).to_equal(0)
+expect(result.0).to_contain("typedef struct Packet")
 ```
 
 </details>
@@ -319,8 +315,8 @@ Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("include not found")).to_equal(true)
+val result = c_preprocess_with_include_root("#include \"absent.h\"", {}, "test/fixtures/c_parser")
+expect(result.2.len()).to_equal(1)
 ```
 
 </details>
@@ -334,8 +330,8 @@ Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_preprocessor.spl")
-expect(src.contains("ends_with(\"\\\\\")")).to_equal(true)
+val result = c_preprocess("#define MSG hel\\\nlo\nMSG", {})
+expect(result.0).to_equal("hello")
 ```
 
 </details>

@@ -102,3 +102,31 @@ Re-confirmed at the release/1.0.0 tip: `ls src/lib/common/c_parser/` ->
 `#define`/preprocessor pass, and the C-name matcher remains feature work,
 exactly as scoped in "Why not fixed now" above. No code change; status
 correctly remains OPEN.
+
+## 2026-12-14 implementation and evidence
+
+The six modules under `src/lib/common/c_parser/` now supply the shared
+declaration model, lexer, preprocessor, declaration parser, name matching
+and header entry points. The frontend uses that model directly. It resolves
+scalar and pointer aliases before converting fixed arrays and rejects
+unknown by-value types and target-dependent C long layouts.
+
+The parser accepts object-like macros, nested conditional groups, simple
+integer or defined conditions, structs, unions, class fields, enum values
+and typedefs. The default pipeline reads no includes. The explicit
+`c_preprocess_with_include_root` API resolves quoted local headers under
+the supplied root. Unsupported directives including packing pragmas and
+function-like defines produce diagnostics. This subset does not implement
+general C expressions, C++ methods or a target ABI layout engine.
+
+The Linux compiler-library interpreter exercised 91 examples in the four
+C parser and import system specs, 25 focused library examples and four
+frontend integration examples during development. The original 35 parser
+source checks remain. The define and matching suites now exercise behavior
+where they previously searched for local variable names. A selected-field
+error path initially fell through a match expression and attempted to read
+fields on nil. The importer now handles success and error in separate arms.
+TODO 1254 tracks the interpreter behavior independently.
+
+Native checks and the formal TestDB closure receipts remain pending under
+TODO 1253. The bug stays open.
