@@ -203,31 +203,8 @@ impl JitCompiler {
     pub fn compile_module(&mut self, mir: &MirModule) -> JitResult<()> {
         let stage_trace = std::env::var_os("SIMPLE_JIT_STAGE_TRACE").is_some_and(|value| value != "0");
         self.module_global_count = mir.globals.len();
-        // Pre-compile guard against the broken JIT lambda/closure ABI.
-        //
-        // `compile_closure_create` builds a closure as a bare `rt_alloc` block
-        // with the raw code address at offset 0, and `compile_indirect_call`
-        // calls it as `fn(closure_ptr, raw_args...) -> raw_result`. Neither the
-        // arguments nor the result are tag-boxed, and the block carries no
-        // `HeapHeader`. Two consequences, both observed:
-        //
-        //  1. The result of a lambda call is consumed as a tagged
-        //     `RuntimeValue`. A raw `i64` body result is therefore misread
-        //     (`fn(x: i64) -> i64: x * 10` applied to 4 yields 40, printed as
-        //     40 >> 3 == 5), and a raw `bool` result of 1 aliases `TAG_HEAP`
-        //     with a NULL payload, so the first deref SIGSEGVs
-        //     (`fn(x: i64) -> bool: x > 1` crashes with exit 139).
-        //  2. Every runtime helper that accepts a closure
-        //     (`rt_array_filter`, `rt_array_find`, `rt_option_map`, ...) calls
-        //     `rt_closure_func_ptr`, which validates a `HeapObjectType::Closure`
-        //     header. A JIT closure has none, so the helper either silently
-        //     returns an empty/NIL result or walks unmapped memory.
-        //
-        // Repairing this needs a coordinated change to the JIT closure
-        // representation (a real `rt_closure_new` object) plus boxing of lambda
-        // parameters and results. Until then, fail the JIT compile so the
-        // driver's interpreter fallback runs and produces correct answers,
-        // matching the `first_unresolved_import` guard below.
+        // Unsupported closure boundaries must fail before code generation
+        // so the driver can choose the interpreter without executing them.
         if let Some((name, why)) = Self::first_unsupported_lambda(mir) {
             return Err(BackendError::ModuleError(format!(
                 "function '{name}' creates a lambda/closure the JIT closure ABI cannot \
@@ -411,12 +388,7 @@ impl JitCompiler {
         Ok(())
     }
 
-    /// Return the name of the first MIR function that builds a closure, if any.
-    ///
-    /// `MirInst::ClosureCreate` is emitted only for `HirExprKind::Lambda`
-    /// (see `MirLowerer::lower_lambda_expr`); generators, futures and actors
-    /// have their own instructions. See `compile_module` for why its presence
-    /// disqualifies a module from JIT execution.
+    /// Name the first function with an unsupported closure boundary.
     pub(crate) fn first_lambda_function_impl(mir: &MirModule) -> Option<String> {
         Self::first_unsupported_lambda(mir).map(|(name, _)| name)
     }
@@ -424,36 +396,11 @@ impl JitCompiler {
     /// Return the first function whose lambda usage the closure ABI cannot
     /// compile, with the reason.
     ///
-    /// # The two closure conventions
-    ///
-    /// A `ClosureCreate` result can be consumed in two incompatible ways:
-    ///
-    /// 1. **JIT-internal.** The closure is called back by an `IndirectCall` in
-    ///    the same function. Both halves of that boundary are emitted by this
-    ///    backend, so they only have to AGREE: `compile_indirect_call` builds
-    ///    its signature from `param_types`/`return_type`, and the outlined
-    ///    lambda declares the same types (`create_outlined_function` now takes
-    ///    the lambda's real return type rather than hardcoding I64). Since
-    ///    `mir::closure_call_types` fills those in from the `ClosureCreate`
-    ///    itself, they agree by construction, and no tag-boxing is needed at
-    ///    all — the values never leave JIT-compiled code.
-    ///
-    /// 2. **Runtime-facing.** The closure value is handed to something else —
-    ///    passed as an argument (e.g. to `rt_array_map`), stored into a heap
-    ///    object, or returned. Whoever calls it then goes through the runtime's
-    ///    `RuntimeClosure` layout and its all-`RuntimeValue` convention, which
-    ///    is NOT what `compile_closure_create` builds (a bare `rt_alloc` block
-    ///    with a raw code address at offset 0) and NOT how the outlined body
-    ///    reads its arguments. That mismatch returns wrong values or crashes.
-    ///
-    /// Only case 1 is admitted. Case 2 needs `rt_closure_new` allocation plus
-    /// tag-boxed arguments/results/captures on both sides; it is recorded as
-    /// the remaining blocker in
-    /// `doc/08_tracking/bug/seed_jit_coverage_self_hosted_compiler_2026-08-21.md`.
-    ///
-    /// An `IndirectCall` still carrying `TypeId::ANY` is also refused: no value
-    /// encoding at an untyped boundary can be right for both an i64 and an f64,
-    /// which is the exact defect that reverted the previous attempt.
+    /// ClosureCreate produces a runtime closure with a boxed entry. Direct
+    /// returns forward its tagged handle, including through an ANY slot.
+    /// Reject scalar boxing of handles and indirect calls whose argument or
+    /// result representation is unknown. An explicitly declared ANY uses
+    /// the tagged ABI, unlike a missing signature inferred as ANY.
     fn first_unsupported_lambda(mir: &MirModule) -> Option<(String, String)> {
         use crate::mir::MirInst;
 
@@ -474,39 +421,12 @@ impl JitCompiler {
             // Registers holding a closure built in THIS function.
             let closure_regs = crate::mir::closure_call_types::closure_value_regs(func);
 
-            // A closure register may only be consumed as an `IndirectCall`
-            // callee (case 1) or stored/loaded through a local — the shape a
-            // `val f = \x: ...` binding lowers to, which
-            // `mir::closure_call_types` already tracks. Every other use is
-            // runtime-facing (case 2).
-            // NOT filtered to the closure's own registers, and NOT filtered to
-            // the non-body blocks. Once a module contains a lambda, ANY
-            // indirect call in it may reach a closure — through a capture, a
-            // struct field, a parameter, another module — and every such call
-            // now boxes its arguments and unboxes its result. An `ANY`
-            // boundary leaves that transport undefined in BOTH directions: the
-            // nested `\y: inner(y) * 2` case answered 64 instead of 8 because
-            // the callee's tagged result (4 << 3 == 32) was multiplied raw.
+            // Check every indirect call, even in functions with no local
+            // closure construction. A factory or a parameter can supply it.
             for block in &func.blocks {
                 for inst in &block.instructions {
-                    // The only remaining refusal is a JIT-INTERNAL call whose
-                    // boundary types are not carryable. Every runtime-FACING
-                    // shape — passed as an argument, stored into a heap object,
-                    // returned, captured by another closure — is now compiled:
-                    // `compile_closure_create` builds a real
-                    // `HeapObjectType::Closure` whose `func_ptr` is the lambda's
-                    // boxed entry (codegen/closure_boxed_entry.rs), so any
-                    // caller reaching it through `rt_closure_func_ptr` gets the
-                    // all-`RuntimeValue` convention it expects.
-                    // A closure HANDLE that reaches a scalar boxing
-                    // instruction is being widened as if it were a number.
-                    // `BoxInt` shifts it left by 3 whenever it cannot see a
-                    // heap-shaped vreg type, which destroys the pointer; the
-                    // later `rt_closure_func_ptr` then answers NULL and the
-                    // indirect call jumps to 0. Measured: SIGSEGV on
-                    // `fn mk() -> any: return \\x: x + 100`, where the `any`
-                    // return slot inserts exactly this boxing. Refused and
-                    // named rather than silently crashing.
+                    // Scalar boxing can shift a handle and destroy the
+                    // pointer later consumed by rt_closure_func_ptr.
                     if let MirInst::BoxInt { value, .. } | MirInst::BoxFloat { value, .. } = inst {
                         if closure_regs.contains(value) {
                             return Some((
@@ -573,22 +493,17 @@ impl JitCompiler {
                         }
                     }
                 }
-                // A closure handed back to the CALLER still has to survive the
-                // return slot, and when that slot is typed `any` the MIR
-                // lowering boxes it — `BoxInt` shifts a handle whose vreg type
-                // it cannot see, corrupting the pointer, after which
-                // `rt_closure_func_ptr` answers NULL and the indirect call
-                // jumps to 0 (measured: SIGSEGV on `fn mk() -> any: return
-                // \\x: x + 100`). The object convention is right; the boxing of
-                // the HANDLE on the way out is not, so this one shape stays
-                // refused and named.
-                // Only an `any`-typed return slot boxes the handle. A slot typed
-                // as a function (`-> fn(text, fn())`, std.spec's `skip`
-                // decorator) carries the closure object pointer untouched, so
-                // refusing it de-JITed every module importing std.spec.
-                // See doc/08_tracking/bug/seed_jit_spec_files_never_jit_2026-11-04.md.
+                // A direct ClosureCreate result is already a tagged heap
+                // handle. Return(Some(reg)) forwards that word unchanged,
+                // even through an ANY slot. Keep rejecting indirect flows
+                // and the scalar boxing instructions checked above.
                 if let crate::mir::Terminator::Return(Some(reg)) = &block.terminator {
-                    if closure_regs.contains(reg) && func.return_type == crate::hir::TypeId::ANY {
+                    if func.return_type == crate::hir::TypeId::ANY
+                        && closure_regs.contains(reg)
+                        && !block.instructions.iter().any(|inst| {
+                            matches!(inst, MirInst::ClosureCreate { dest, .. } if dest == reg)
+                        })
+                    {
                         return Some((
                             func.name.clone(),
                             "the closure is returned from the function, whose return slot boxes \

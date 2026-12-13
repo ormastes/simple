@@ -1,5 +1,22 @@
 # JIT closure ABI: lambdas refuse the whole module, and named-fn refs SILENTLY MISCOMPILE
 
+## 2026-12-13 — direct closure returns through any
+
+The checked-in f08 fixture returns a function type. A direct Cranelift probe
+already printed `f08 marker result=42`. The separate f10 fixture still reports
+a module error when a bare extern function is used as a callable value.
+
+Changing f08 to return `any` reproduced the refusal even with an explicit
+function type on the receiving local. In that case MIR forwards the exact
+`ClosureCreate` result to `Return` in the same block. The JIT now accepts
+that flow. It still refuses scalar boxing of the handle, indirect transfers
+through an unproven `any` return, and calls lacking a result encoding.
+
+The direct-return defect is closed. In `jit_returned_closure_any.rs` the
+capturing case failed before the change and now returns 42. The explicit
+noncapturing return yields 123. The erased call still reports the call
+boundary error. These tests call the JIT directly without driver fallback.
+
 ## Triage 2026-11-25 (lane p2w3-aa)
 
 The "Open 2026-09-16 — needs owner triage" header above is stale bookkeeping;
