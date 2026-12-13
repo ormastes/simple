@@ -1,6 +1,6 @@
 # Pre-push hook is unpassable: check-native-extern-fabrication depends on native-build, which is SIGKILLed at >24 GB
 
-Status: OPEN (P1) for historical worker memory evidence. See the 2026-12-13 update for current push behavior.
+**Fixed for the release pre-push path on 2026-12-13.** Historical interpreted-worker memory use remains independently tracked.
 
 ## Symptom
 
@@ -260,3 +260,25 @@ if it first printed the expected diagnostic. Required CI runs only the
 small guard self-tests. All 30 fixture assertions passed, including
 compiler call counts and wrapped timeouts. No full native build was run
 for this change.
+
+## 2026-12-13 release acceptance
+
+The guard now runs each single-source build with one thread and disables
+parse, HIR and MIR sharding for that subprocess. The caller retains its
+settings. The default absent case clears inherited strict policy and the
+strict case explicitly sets it. The fake compiler in the guard self-test
+checks each of these arguments and environment settings.
+
+The Linux system regression ran the full guard with all three sharding
+flags enabled in its parent. The self-hosted Stage 2 compiler
+`bccfa45a5d8914cb2d7213ac44c2316c340f5411b0fbfd78dbb989fa3791e9d8`
+built the 20-line control, which printed `ctrl-ok` and exited 7. Both
+default and strict builds diagnosed `lane_definitely_absent_probe`.
+GNU time measured 793552 KiB peak process RSS, below the 4 GiB regression
+limit. The current release workflow uses normal work-branch pushes and
+reviewed PRs. PR #16750 passed all 16 blocking gates without bypassing
+local verification. Protected branches continue to require PRs.
+
+The [historical interpreted-worker report](native_build_interpreted_worker_rss_blowup_2026-08-18.md)
+remains open. The measurements here cover the supported self-hosted worker
+and do not establish a memory bound for the older interpreter.
