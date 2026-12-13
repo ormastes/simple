@@ -1,0 +1,182 @@
+# Reference counting for native text, stage 1: retain at every copy site.
+#
+# Bug: doc/08_tracking/bug/caret_cs_jit_lane_never_frees_rss_growth_2026-11-14.md.
+# Emits `rt_rc_retain_value(v)` wherever a text value (a local typed
+# Opaque("str")) gains a holder:
+#
+#   1. a named local (LocalKind.Var) is written by Copy / Move / Call / Load /
+#      GetField (a Const literal is interned and never shared: skipped);
+#   2. a function parameter, once at function entry (the callee's holder);
+#   3. a field / memory store (SetField, Store) or an aggregate (struct,
+#      tuple) operand of a text value;
+#   4. a push into an array (rt_array_push) or a closure capture
+#      (rt_closure_set_capture) of a text value;
+#   5. a `Ret` of a text value (the caller's holder).
+#
+# Release is NOT emitted in this stage, so the pass cannot free anything.
+# The runtime counts only rc roots (rt_rc_share); a retain of any other value
+# is a no-op, and with no rc root alive it returns before the lock. Opt-in
+# with the other AOT LLVM ownership passes (`free_returned_structs`).
+
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instructions.{MirFunction, MirBlock}
+use compiler.mir.mir_types.{MirLocal}
+use compiler.common.diagnostics.span.{Span}
+
+val RCR_RETAIN_FN: text = "rt_rc_retain_value"
+# Runtime calls whose argument at the given index becomes a stored holder.
+val RCR_STORING_CALLS: [text] = ["rt_array_push", "rt_closure_set_capture"]
+
+fn rcr_is_byte_ptr(t: MirType) -> bool:
+    match t.kind:
+        case Ptr(inner, _):
+            match inner.kind:
+                case U8: true
+                case I8: true
+                case _: false
+        case _: false
+
+fn rcr_local_is_text(l: MirLocal) -> bool:
+    """Native text: Opaque("str"), the `Str` fat pointer Tuple([Ptr(U8), U64])
+    and Ptr(I8). A retain of a non-string value is a runtime no-op."""
+    match l.type_.kind:
+        case Opaque(name): name == "str"
+        case Tuple(elems):
+            elems.len() == 2 and rcr_is_byte_ptr(elems[0])
+        case _: rcr_is_byte_ptr(l.type_)
+
+fn rcr_is_var(l: MirLocal) -> bool:
+    match l.kind:
+        case LocalKind.Var: true
+        case _: false
+
+fn rcr_is_arg(l: MirLocal) -> bool:
+    match l.kind:
+        case LocalKind.Arg(_): true
+        case _: false
+
+fn rcr_operand_local(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn rcr_callee_name(op: MirOperand) -> text:
+    if op.call_origin != MirCallOrigin.Runtime:
+        return ""
+    match op.kind:
+        case Const(value, _):
+            match value:
+                case Str(name): name
+                case _: ""
+        case _: ""
+
+fn rcr_retain_inst(target: i64, span: Span?) -> MirInst:
+    val retain_fn = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str(RCR_RETAIN_FN),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    # WORKAROUND(stage2-optmerge-void): bind the empty dest to a typed local (see string_builder_opt.spl apply).
+    val no_dest: LocalId? = None
+    MirInst(kind: MirInstKind.Call(no_dest, retain_fn, [mir_operand_copy(LocalId(id: target))]), span: span)
+
+fn rcr_def_holder(inst: MirInst) -> i64:
+    """Destination local written with a possibly shared value, or -1."""
+    match inst.kind:
+        case Copy(dest, _): dest.id
+        case Move(dest, _): dest.id
+        case Load(dest, _): dest.id
+        case GetField(dest, _, _): dest.id
+        case Call(dest, _, _):
+            if val d = dest:
+                return d.id
+            -1
+        case _: -1
+
+fn rcr_stored_values(inst: MirInst) -> [i64]:
+    """Locals whose value is stored into a field, memory, array or capture."""
+    match inst.kind:
+        case SetField(_, _, v): [rcr_operand_local(v)]
+        case Store(_, v): [rcr_operand_local(v)]
+        case Aggregate(_, _, ops):
+            var out: [i64] = []
+            for op in ops:
+                out.push(rcr_operand_local(op))
+            out
+        case Call(_, func, args):
+            if RCR_STORING_CALLS.contains(rcr_callee_name(func)) and args.len() >= 2:
+                return [rcr_operand_local(args[args.len() - 1])]
+            []
+        case _: []
+
+struct RcrAlias:
+    dest: i64
+    src: i64
+
+fn rcr_alias_of(inst: MirInst) -> RcrAlias:
+    match inst.kind:
+        case Copy(dest, src): RcrAlias(dest: dest.id, src: src.id)
+        case Move(dest, src): RcrAlias(dest: dest.id, src: src.id)
+        case Cast(dest, o, _): RcrAlias(dest: dest.id, src: rcr_operand_local(o))
+        case Bitcast(dest, o, _): RcrAlias(dest: dest.id, src: rcr_operand_local(o))
+        case _: RcrAlias(dest: -1, src: -1)
+
+fn rc_retain_v1(func: MirFunction) -> MirFunction:
+    """Insert rt_rc_retain_value at every text copy site (rules in the header).
+    Returns `func` unchanged when it has no text local."""
+    var text_local: Dict<i64, bool> = {}
+    var is_var: Dict<i64, bool> = {}
+    var text_args: [i64] = []
+    for l in func.locals:
+        if rcr_is_var(l):
+            is_var[l.id.id] = true
+        if rcr_local_is_text(l):
+            text_local[l.id.id] = true
+            if rcr_is_arg(l):
+                text_args.push(l.id.id)
+    if text_local.len() == 0:
+        return func
+    # A temp that is a copy or cast of a text local carries the same pointer
+    # (struct construction stores `s as i64`): count it as text for stores.
+    var round = 0
+    while round < 2:
+        for block in func.blocks:
+            for inst in block.instructions:
+                val alias = rcr_alias_of(inst)
+                if alias.src >= 0 and text_local.contains(alias.src):
+                    text_local[alias.dest] = true
+        round = round + 1
+    var changed = false
+    var blocks: [MirBlock] = []
+    for block in func.blocks:
+        var insts: [MirInst] = []
+        if block.id.id == func.entry_block.id:
+            val entry_span = if block.instructions.len() > 0: block.instructions[0].span else: None
+            for a in text_args:
+                insts.push(rcr_retain_inst(a, entry_span))
+                changed = true
+        for inst in block.instructions:
+            for v in rcr_stored_values(inst):
+                if v >= 0 and text_local.contains(v):
+                    insts.push(rcr_retain_inst(v, inst.span))
+                    changed = true
+            insts.push(inst)
+            val d = rcr_def_holder(inst)
+            if d >= 0 and is_var.contains(d) and text_local.contains(d):
+                insts.push(rcr_retain_inst(d, inst.span))
+                changed = true
+        match block.terminator:
+            case Ret(value):
+                if val v = value:
+                    val r = rcr_operand_local(v)
+                    if r >= 0 and text_local.contains(r):
+                        val end_span = if block.instructions.len() > 0: block.instructions[block.instructions.len() - 1].span else: None
+                        insts.push(rcr_retain_inst(r, end_span))
+                        changed = true
+            case _: ()
+        blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+    if not changed:
+        return func
+    MirFunction(..func, blocks: blocks)
+
+export rc_retain_v1
