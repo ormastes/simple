@@ -401,3 +401,15 @@ by character, and the collector uses byte lengths for substring offsets.
 Seven direct JIT cases covered both failures, supplementary characters,
 and ASCII controls. Two focused interpreter examples verified distinct
 session retrieval and explicit task ID precedence. Other scanner rows remain open.
+
+## 2026-12-13 bootstrap CLI values
+
+The bootstrap CLI used a character count as the end offset of 17 byte
+slices. It cut the extension off a fixture path and an authority script,
+and both `/tmp/café/exec-a` and `/tmp/café/exec-b` became `/tmp/café/exec-`.
+The parser now uses byte lengths and checks numeric flags as ASCII bytes.
+
+The Linux interpreter library harness reproduced all three failures in
+`test/02_integration/runtime/bootstrap_cli_utf8_spec.spl`. All four examples
+passed after the fix, including a full-width digit rejection with an exact
+diagnostic. The examples exercise planning only, without spawning a child.
