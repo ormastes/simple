@@ -323,3 +323,17 @@ row that leaves the package directory".
 
 Status unchanged: fix-implemented-verification-pending (needs a passing full-CLI
 admit run at or after this fix).
+
+## Root-relative sibling comparison (review follow-up, 2026-12-13)
+
+Review of #16545/#16563/#16618 found that the sibling checks compared
+`canonical_path` by exact string and `starts_with`. Admitted roots include both
+the SCV snapshot and the checkout, so an `__init__` and its true sibling
+registered under different roots was rejected. The checks now compare
+root-relative paths (`_msri_same_source_path_v1`, `_msri_path_under_dir_v1`,
+built on `module_surface_scv_snapshot_split_v1`); a sibling in another checkout
+or directory is still rejected. Spec case: "accepts the true sibling registered
+under the SCV snapshot root". The trace's whole-item route also reuses its one
+registry lookup instead of doing a second one.
+
+Status unchanged: fix-implemented-verification-pending.
