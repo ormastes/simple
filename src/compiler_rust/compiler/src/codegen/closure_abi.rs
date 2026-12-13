@@ -12,7 +12,7 @@ use super::instr::{
 };
 
 // Internal map key, never imported or obtained from an authored declaration.
-const PINNED_GETTER: &str = "$verified-core-c-closure-abi-v1";
+pub(super) const PINNED_GETTER: &str = "$verified-core-c-closure-abi-v1";
 
 pub(super) fn register<M: Module>(module: &mut M, funcs: &mut HashMap<&'static str, FuncId>) -> BackendResult<()> {
     let mut sig = module.make_signature();
@@ -21,6 +21,14 @@ pub(super) fn register<M: Module>(module: &mut M, funcs: &mut HashMap<&'static s
         .declare_function("rt_seed_closure_abi_v1", Linkage::Import, &sig)
         .map_err(|e| BackendError::ModuleError(e.to_string()))?;
     funcs.insert(PINNED_GETTER, getter);
+    for name in ["rt_string_slice_fresh", "rt_string_unscoped", "rt_string_release_fresh"] {
+        let sig = super::runtime_sffi::spec_for(name)
+            .expect("pinned text helper requires a seed runtime signature")
+            .build_signature(module.isa().default_call_conv());
+        let id = module.declare_function(name, Linkage::Import, &sig)
+            .map_err(|e| BackendError::ModuleError(e.to_string()))?;
+        funcs.insert(name, id);
+    }
     Ok(())
 }
 
@@ -35,6 +43,13 @@ pub(super) fn check_definitions(
             "rt_closure_new_text_borrow",
             "rt_closure_set_capture",
             "rt_closure_get_capture",
+            "rt_closure_func_ptr",
+            "rt_string_new_literal",
+            "rt_string_char_count",
+            "rt_slice_text_bytes",
+            "rt_string_slice_fresh",
+            "rt_string_unscoped",
+            "rt_string_release_fresh",
         ] {
             if defined.contains(name) {
                 return Err(BackendError::ModuleError(format!(

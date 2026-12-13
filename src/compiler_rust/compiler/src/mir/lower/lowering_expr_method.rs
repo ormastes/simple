@@ -2428,6 +2428,7 @@ impl<'a> MirLowerer<'a> {
                     });
                     dest
                 })?;
+                self.with_func(|func, _| func.builtin_text_slices.insert(dest))?;
                 if owned_slice {
                     self.fresh_text_call_regs.insert(dest);
                 }

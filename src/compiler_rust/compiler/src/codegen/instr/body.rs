@@ -874,6 +874,7 @@ pub fn compile_function_body<M: Module>(
     let float_closure_creates = super::closures_structs::float_closure_creates(func);
     let closure_release_plan = super::closures_structs::closure_release_plan(func);
     let mut closure_result_release: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
+    let mut pinned_text = super::pinned_text::FreshSlices::new(func, !func_ids.pinned_text_readers().is_empty());
     let mut closure_create_unscoped: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
 
     for i in 0..implicit_param_slots {
@@ -1384,6 +1385,7 @@ pub fn compile_function_body<M: Module>(
                     float_closure_creates: &float_closure_creates,
                     closure_release_plan: &closure_release_plan,
                     closure_result_release: &mut closure_result_release,
+                    pinned_text: &mut pinned_text,
                     closure_create_unscoped: &mut closure_create_unscoped,
                     vreg_from_local: &mut vreg_from_local,
                     func,
@@ -1436,6 +1438,7 @@ pub fn compile_function_body<M: Module>(
                     float_closure_creates: &float_closure_creates,
                     closure_release_plan: &closure_release_plan,
                     closure_result_release: &mut closure_result_release,
+                    pinned_text: &mut pinned_text,
                     closure_create_unscoped: &mut closure_create_unscoped,
                     vreg_from_local: &mut vreg_from_local,
                     func,
