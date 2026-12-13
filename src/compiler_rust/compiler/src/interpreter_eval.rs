@@ -151,6 +151,35 @@ fn record_flattened_import_binding(marker: &str, reexported: bool) {
     record_resolved_import_binding(importer, local_name, source_owner, source_name);
 }
 
+/// Keep explicit imports per evaluating scope. The global function map also
+/// contains transitive definitions and therefore cannot identify collisions.
+#[derive(Default)]
+pub(super) struct SelectiveFunctions(HashMap<String, Vec<(Arc<str>, Arc<FunctionDef>)>>);
+
+impl SelectiveFunctions {
+    pub(super) fn bind(&mut self, local: &str, owner: &Arc<str>, value: &Value) -> Result<(), CompileError> {
+        let Value::Function { def, .. } = value else { return Ok(()) };
+        if def.return_type.is_none() || !def.generic_params.is_empty() || def.params.iter().any(|p| p.ty.is_none()) {
+            return Ok(());
+        }
+        let providers = self.0.entry(local.to_owned()).or_default();
+        for (previous, other) in providers.iter() {
+            if previous == owner && other.name == def.name {
+                return Ok(());
+            }
+            if other.return_type != def.return_type
+                && other.params.iter().map(|p| &p.ty).eq(def.params.iter().map(|p| &p.ty))
+            {
+                return Err(CompileError::semantic(format!(
+                    "ambiguous import of `{local}`: {previous} and {owner} differ only in return type; use distinct aliases"
+                )));
+            }
+        }
+        providers.push((Arc::clone(owner), Arc::clone(def)));
+        Ok(())
+    }
+}
+
 /// Record `importer`'s binding of `local_name` to `source_owner`'s
 /// `source_name` (`"*"`/`"*"` for a glob), exactly as a flattened import
 /// binding marker does. Also used by a `use lazy` import at first use, which
@@ -629,6 +658,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
     crate::interpreter::clear_entry_owner_classes();
 
     let mut env = Env::new();
+    let mut selective = SelectiveFunctions::default();
     let mut functions: HashMap<String, Arc<FunctionDef>> = HashMap::new();
     let mut classes: HashMap<String, Arc<ClassDef>> = HashMap::new();
     let mut enums: Enums = HashMap::new();
@@ -1842,7 +1872,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                     // or of a class an already-loaded module's enum shares the
                                     // name with).
                                     let source_owner = crate::interpreter::module_cache::module_exports_owner(&value);
-                                    let bind_entry = |local: &str, source_name: &str, imported: &Value| {
+                                    let mut bind_entry = |local: &str, source_name: &str, imported: &Value| -> Result<(), CompileError> {
                                         let binds = match imported {
                                             Value::EnumType { .. } => true,
                                             Value::Constructor { .. } => crate::interpreter::enum_name_declared(source_name),
@@ -1858,12 +1888,14 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                             _ => false,
                                         };
                                         if let (Some(owner), true) = (&source_owner, binds) {
+                                            selective.bind(local, owner, imported)?;
                                             crate::interpreter::record_owner_binding(
                                                 Arc::from("<entry>"),
                                                 local.to_owned(),
                                                 (Arc::clone(owner), source_name.to_owned()),
                                             );
                                         }
+                                        Ok(())
                                     };
                                     for item_target in items {
                                         let item_name = match item_target {
@@ -1871,7 +1903,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                             ImportTarget::Aliased { name, alias } => {
                                                 // Import with alias: {Item as alias}
                                                 if let Some(export_value) = crate::interpreter::module_dict_get(exports, name) {
-                                                    bind_entry(alias, name, &export_value);
+                                                    bind_entry(alias, name, &export_value)?;
                                                     if let Value::Function { def, .. } = &export_value {
                                                         functions.insert(alias.clone(), Arc::clone(def));
                                                     }
@@ -1886,7 +1918,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                             _ => continue, // Nested groups not supported
                                         };
                                         if let Some(export_value) = crate::interpreter::module_dict_get(exports, &item_name) {
-                                            bind_entry(&item_name, &item_name, &export_value);
+                                            bind_entry(&item_name, &item_name, &export_value)?;
                                             if let Value::Function { def, .. } = &export_value {
                                                 functions.insert(item_name.clone(), Arc::clone(def));
                                             }
