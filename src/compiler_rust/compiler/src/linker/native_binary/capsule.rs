@@ -235,6 +235,8 @@ mod tests {
             manifest,
             archive_hash: sha256(&archive),
             archive,
+            float_add_family: false,
+            float_fold_family: false,
         };
         let snapshot = capsule.write_verified_snapshot(link_dir.path()).unwrap();
         fs::write(&archive_path, b"replacement").unwrap();
