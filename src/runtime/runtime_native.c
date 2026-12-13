@@ -15578,6 +15578,33 @@ int64_t rt_closure_get_capture(int64_t closure_value, int64_t index) {
     return closure->captures[index];
 }
 
+static int64_t rt_seed_closure_create_v1(int64_t entry, uint32_t count) {
+    return rt_closure_new(entry, (int64_t)count);
+}
+
+static int64_t rt_seed_closure_create_text_borrow_v1(int64_t entry, uint32_t count, int64_t word) {
+    return rt_closure_new_text_borrow(entry, (int64_t)count, word);
+}
+
+static uint8_t rt_seed_closure_set_capture_v1(int64_t closure, uint32_t index, int64_t value) {
+    return rt_closure_set_capture(closure, (int64_t)index, value) != 0;
+}
+
+static int64_t rt_seed_closure_get_capture_v1(int64_t closure, uint32_t index) {
+    return rt_closure_get_capture(closure, (int64_t)index);
+}
+
+const RtSeedClosureAbiV1* rt_seed_closure_abi_v1(void) {
+    static const RtSeedClosureAbiV1 abi = {
+        .create = rt_seed_closure_create_v1,
+        .create_text_borrow = rt_seed_closure_create_text_borrow_v1,
+        .set_capture = rt_seed_closure_set_capture_v1,
+        .get_capture = rt_seed_closure_get_capture_v1
+    };
+    return &abi;
+}
+
+
 int64_t rt_closure_func_ptr(int64_t closure_value) {
     RtCoreClosure* closure = rt_core_as_closure(closure_value);
     return closure ? closure->func_ptr : 0;

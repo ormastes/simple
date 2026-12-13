@@ -1065,6 +1065,17 @@ int64_t  rt_closure_release_fresh(int64_t closure);
 int64_t  rt_closure_unscoped(int64_t closure);
 int64_t  rt_closure_boundary_facts(int64_t closure);
 int64_t  rt_closure_new_text_borrow(int64_t func_ptr, int64_t capture_count, int64_t word);
+/* Seed Cranelift width adapters for the four legacy closure calls whose public
+ * C signatures differ. V1 is immutable. This table describes closure calls
+ * only; it does not admit a runtime provider or establish ownership of text. */
+typedef struct {
+    int64_t (*create)(int64_t func_ptr, uint32_t capture_count);
+    int64_t (*create_text_borrow)(int64_t func_ptr, uint32_t capture_count, int64_t word);
+    uint8_t (*set_capture)(int64_t closure, uint32_t index, int64_t value);
+    int64_t (*get_capture)(int64_t closure, uint32_t index);
+} RtSeedClosureAbiV1;
+const RtSeedClosureAbiV1* rt_seed_closure_abi_v1(void);
+
 int64_t  rt_closure_borrows_text(int64_t closure, int64_t requested);
 int64_t  rt_closure_retain(int64_t closure);
 int64_t  rt_closure_release(int64_t closure);
