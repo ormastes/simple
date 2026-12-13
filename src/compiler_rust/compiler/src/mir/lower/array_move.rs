@@ -14,9 +14,10 @@
 //! `Let { o, value: Local(s) | FieldAccess { Local(s), .. } }` of array type
 //! lowers with no `rt_array_copy`.
 //!
-//! Struct literals snapshot written array locals unless handed over. A `var` array argument whose
+//! Struct literals never copy here (base behaviour; `stored_array_copy.rs`
+//! adds a copy only when a stored local is written afterwards). A `var` array argument whose
 //! every struct-literal use is proven dead is "handed over" and keeps the
-//! struct uniquely owned. Conservatively assume other sources can share, so the
+//! struct uniquely owned; any other array argument shares its buffer, so the
 //! struct is not unique (`struct_arg_gets_private_buffer`).
 //!
 //! Everything it cannot prove keeps the copy. Parameters are never move
@@ -36,11 +37,6 @@ use crate::hir::{HirContractClause, HirExpr, HirExprKind, HirFunction, HirStmt, 
 /// Copy sites that may hand the source buffer over instead of copying it.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ArrayMoveSites {
-    /// Array bindings that can be changed in place. A container storing a
-    /// live binding needs a snapshot, including across loop iterations.
-    pub written_arrays: HashSet<usize>,
-    /// Struct literal sources proven dead at every hand-over.
-    pub struct_moves: HashSet<usize>,
     /// Locals whose single array `Let` from a place may move its source.
     pub let_locals: HashSet<usize>,
     /// `var` array locals whose every `obj.f = o` field store is proven
@@ -549,8 +545,8 @@ fn field_store_source(a: &Analysis<'_>, target: &HirExpr, value: &HirExpr) -> Op
 ///
 /// Everything else -- a LIVE `var`, projections (`st.data`), parameters,
 /// `val`s, globals, index places, and any local in an `Any`/generic slot --
-/// is conservatively treated as sharing for the ownership proof.
-/// Copying all of those was measured and rejected: with no release
+/// shares its buffer with the struct, which therefore is NOT uniquely owned.
+/// Copying those instead was measured and rejected: with no release
 /// mechanism it re-creates the leak this pass removes (128 KiB zstd decode
 /// 280 MB -> 2.0 GB via `S(data: st.data, ...)`; a reused `b` in
 /// `st = S(buf: b, n: i)` 39 MB -> 2.46 GB at n=65536).
@@ -598,7 +594,6 @@ struct Analysis<'a> {
     local_tys: Vec<TypeId>,
     disqualified: HashSet<usize>,
     let_counts: HashMap<usize, usize>,
-    written_arrays: HashSet<usize>,
     struct_arg_counts: HashMap<usize, usize>,
     /// Field-store hand-over uses per local; also counted in
     /// `struct_arg_counts` so the fixpoint requires each to be proven.
@@ -1005,7 +1000,6 @@ pub(crate) fn compute_borrow_summary(
                 local_tys: def.params.iter().chain(def.locals.iter()).map(|l| l.ty).collect(),
                 disqualified: HashSet::new(),
                 let_counts: HashMap::new(),
-                written_arrays: HashSet::new(),
                 struct_arg_counts: HashMap::new(),
                 field_store_counts: HashMap::new(),
                 closure_locals: HashSet::new(),
@@ -1696,7 +1690,6 @@ fn compute_fresh_returns(
                 local_tys: def.params.iter().chain(def.locals.iter()).map(|l| l.ty).collect(),
                 disqualified: HashSet::new(),
                 let_counts: HashMap::new(),
-                written_arrays: HashSet::new(),
                 struct_arg_counts: HashMap::new(),
                 field_store_counts: HashMap::new(),
                 closure_locals: HashSet::new(),
@@ -1983,7 +1976,6 @@ fn compute_fresh_texts(
                                 local_tys: def.params.iter().chain(def.locals.iter()).map(|l| l.ty).collect(),
                                 disqualified: HashSet::new(),
                                 let_counts: HashMap::new(),
-                                written_arrays: HashSet::new(),
                                 struct_arg_counts: HashMap::new(),
                                 field_store_counts: HashMap::new(),
                                 closure_locals: HashSet::new(),
@@ -2436,7 +2428,6 @@ pub(crate) fn compute_array_move_sites(
             local_tys: func.params.iter().chain(func.locals.iter()).map(|l| l.ty).collect(),
             disqualified: HashSet::new(),
             let_counts: HashMap::new(),
-            written_arrays: HashSet::new(),
             struct_arg_counts: HashMap::new(),
             field_store_counts: HashMap::new(),
             closure_locals: HashSet::new(),
@@ -2457,7 +2448,6 @@ pub(crate) fn compute_array_move_sites(
         }
         if a.poisoned {
             return ArrayMoveSites {
-                written_arrays: a.written_arrays,
                 captured_locals: a.closure_locals,
                 ..ArrayMoveSites::default()
             };
@@ -2498,8 +2488,6 @@ pub(crate) fn compute_array_move_sites(
             sites
                 .string_final_drop_locals
                 .retain(|idx| !sites.block_release_locals.contains(idx));
-            sites.written_arrays = a.written_arrays;
-            sites.struct_moves = a.struct_arg_counts.into_keys().collect();
             return sites;
         }
         for o in not_moved {
@@ -2989,9 +2977,6 @@ impl<'a> Analysis<'a> {
                         self.scan_expr(receiver, Ctx::ProjectionBase);
                     }
                     HirExprKind::Index { receiver, index } => {
-                        if let HirExprKind::Local(idx) = receiver.kind {
-                            self.written_arrays.insert(idx);
-                        }
                         self.scan_expr(receiver, Ctx::ProjectionBase);
                         self.scan_expr(index, Ctx::Bare);
                     }
@@ -3079,11 +3064,6 @@ impl<'a> Analysis<'a> {
             HirExprKind::MethodCall {
                 receiver, method, args, ..
             } => {
-                if super::capture_copy::WRITING_METHODS.contains(&method.as_str()) {
-                    if let HirExprKind::Local(idx) = receiver.kind {
-                        self.written_arrays.insert(idx);
-                    }
-                }
                 // `Ctx::Stmt` also reaches the trailing expression statement of
                 // a `Block` expression, whose value is NOT discarded. That is
                 // safe only because no NON_ESCAPING_ARRAY_METHODS entry returns

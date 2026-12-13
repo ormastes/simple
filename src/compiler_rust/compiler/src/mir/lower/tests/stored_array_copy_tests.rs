@@ -1,0 +1,618 @@
+//! MIR-shape pins for `stored_array_copy.rs` (bug
+//! seed_shares_stored_arrays_value_semantics_2026-12-13).
+//!
+//! An array local stored into a container or rebound gets a private
+//! `rt_array_copy` only when the source or the new holder may be written in
+//! place afterwards. The copy is never freed on the JIT lane, so every shape
+//! where sharing is unobservable must keep lowering with no copy.
+
+use super::common::*;
+use crate::mir::{CallTarget, MirInst};
+
+fn copies_in(source: &str, function: &str) -> usize {
+    let mir = compile_to_mir(source).expect("source must lower to MIR");
+    let f = mir
+        .functions
+        .iter()
+        .find(|f| f.name == function)
+        .unwrap_or_else(|| panic!("function {function} not found"));
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_copy")))
+        .count()
+}
+
+const P: &str = "struct P:\n    arr: [i64]\n    n: i64\n\n";
+
+fn with_p(body: &str) -> String {
+    format!("{P}{body}")
+}
+
+#[test]
+fn struct_field_store_then_source_write_copies() {
+    let src =
+        with_p("fn f() -> i64:\n    var a = [1, 2, 3]\n    val p = P(arr: a, n: 0)\n    a[1] = 20\n    p.arr[1]\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn array_dict_and_some_stores_then_source_write_copy() {
+    let src = "fn f() -> i64:
+    var a = [1, 2, 3]
+    val outer = [a]
+    val d = {\"k\": a}
+    val o = Some(a)
+    a[1] = 20
+    outer[0][1] + d[\"k\"][1] + o.unwrap()[1]
+";
+    assert_eq!(copies_in(src, "f"), 3);
+}
+
+#[test]
+fn rebinding_and_index_store_copy_when_written_later() {
+    let src = "fn f() -> i64:
+    var a = [1, 2, 3]
+    var last = [0]
+    last = a
+    a[1] = 20
+    var w = [[0, 0]]
+    var r = w[0]
+    w[0] = r
+    r[1] = 99
+    var dst = [0]
+    dst = a
+    dst[0] = 7
+    last[1] + w[0][1] + a[0]
+";
+    // `last = a`, `w[0] = r`, `dst = a`, plus the existing `var r = w[0]` Let copy.
+    assert_eq!(copies_in(src, "f"), 4);
+}
+
+/// A store inside a loop of an outer source that is written in the loop
+/// copies (the write probe scans the enclosing loop body).
+#[test]
+fn store_in_loop_of_written_outer_source_copies() {
+    let src = with_p(
+        "fn f() -> i64:
+    var b = [1, 2, 3]
+    var q = P(arr: [0], n: 0)
+    for i in 0..3:
+        b[0] = i
+        q = P(arr: b, n: i)
+    q.arr[0]
+",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn reused_unwritten_buffer_in_loop_keeps_no_copy() {
+    let src = with_p(
+        "fn f() -> i64:
+    var b = [0; 64]
+    var st = P(arr: [0], n: 0)
+    for i in 0..100:
+        st = P(arr: b, n: i)
+        val o = Some(b)
+        val outer = [b]
+    st.n
+",
+    );
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+#[test]
+fn double_buffer_redeclared_each_iteration_keeps_no_copy() {
+    let src = "fn f() -> i64:
+    var cur = [0; 64]
+    for it in 0..10:
+        var next = [0; 64]
+        for k in 0..64:
+            next[k] = cur[k] + 1
+        cur = next
+    cur[0]
+";
+    assert_eq!(copies_in(src, "f"), 0);
+}
+
+#[test]
+fn stored_parameter_keeps_base_aliasing() {
+    let src = with_p("fn mk(buf: [i64], n: i64) -> P:\n    P(arr: buf, n: n)\n");
+    assert_eq!(copies_in(&src, "mk"), 0);
+}
+
+#[test]
+fn argument_to_retaining_callee_copies_when_caller_writes_later() {
+    let src = "fn wrap(a: [i64]) -> [i64]?:
+    Some(a)
+
+fn f() -> i64:
+    var a = [1, 2, 3]
+    val o = wrap(a)
+    a[1] = 20
+    o.unwrap()[1]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+#[test]
+fn argument_to_mut_parameter_stays_an_alias() {
+    let src = "fn set_first(mut xs: [i64]):
+    xs[0] = 9
+
+fn f() -> i64:
+    var a = [1, 2, 3]
+    set_first(a)
+    a[1] = 20
+    a[0]
+";
+    assert_eq!(copies_in(src, "f"), 0);
+}
+
+#[test]
+fn field_source_copies_only_when_written_through_an_index() {
+    let written = with_p("fn f() -> i64:\n    var st = P(arr: [1, 2], n: 0)\n    val outer = [st.arr]\n    st.arr[0] = 5\n    outer[0][0]\n");
+    assert_eq!(copies_in(&written, "f"), 1);
+    let replaced = with_p("fn f() -> i64:\n    var st = P(arr: [1, 2], n: 0)\n    val outer = [st.arr]\n    st.arr = [7]\n    outer[0][0]\n");
+    assert_eq!(copies_in(&replaced, "f"), 0);
+}
+
+/// A callee that writes its parameter in place shares the caller's array, as
+/// the tree-walk interpreter does (`packed_array_hardening.spl`: `push_to`).
+#[test]
+fn argument_to_writing_callee_stays_an_alias() {
+    let src = "fn push_to(data: [i64], v: i64):
+    data.push(v)
+
+fn f() -> i64:
+    var a = [1, 2, 3]
+    push_to(a, 56)
+    a[1] = 20
+    a[0]
+";
+    assert_eq!(copies_in(src, "f"), 0);
+}
+
+/// Review rss1: a helper called 65,536 times from a loop stores its parameter
+/// and then only READS it (`b.sum()`); a copy there is never freed
+/// (23.7 MB -> 2.14 GB).
+#[test]
+fn stored_parameter_then_read_by_method_keeps_no_copy() {
+    let src = with_p("fn mk(b: [i64], i: i64) -> i64:\n    val st = P(arr: b, n: i)\n    st.n + b.sum()\n");
+    assert_eq!(copies_in(&src, "mk"), 0);
+}
+
+/// Review rss2: comparing the source with the holder is a read.
+#[test]
+fn stored_parameter_then_compared_keeps_no_copy() {
+    let src = with_p(
+        "fn mk(b: [i64], i: i64) -> i64:
+    val st = P(arr: b, n: i)
+    if b == st.arr:
+        return st.n
+    st.n + 1
+",
+    );
+    assert_eq!(copies_in(&src, "mk"), 0);
+}
+
+/// `val p2 = P(arr: a2); b2 = a2; b2[0] = 9`: the rebinding holder writes a
+/// buffer another container already holds, so the rebinding copies.
+#[test]
+fn rebinding_holder_written_while_another_container_holds_the_source_copies() {
+    let src = with_p(
+        "fn f() -> i64:
+    var a2 = [1, 2, 3]
+    val p2 = P(arr: a2, n: 0)
+    var b2 = [0]
+    b2 = a2
+    b2[0] = 9
+    p2.arr[0]
+",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// A struct holder bound to another name (`var q3 = p3`) shares the array
+/// it holds (shallow struct copy), so a write through `q3` copies the source.
+#[test]
+fn struct_holder_rebound_then_written_copies_the_source() {
+    let bound = with_p(
+        "fn f() -> i64:
+    var a3 = [1, 2, 3]
+    val p3 = P(arr: a3, n: 0)
+    var q3 = p3
+    q3.arr[0] = 9
+    a3[0]
+",
+    );
+    assert_eq!(copies_in(&bound, "f"), 1);
+}
+
+/// Re-review w_lit_store: storing a parameter into literals and element
+/// slots, with nothing written afterwards (4.24 GB at 65,536 calls).
+#[test]
+fn parameter_stored_into_literal_and_slot_keeps_no_copy() {
+    let src = "fn mk(b: [i64], i: i64) -> i64:
+    var r2: [[i64]] = [b, b]
+    r2[0] = b
+    r2[1].len() + i
+";
+    assert_eq!(copies_in(src, "mk"), 0);
+}
+
+/// Re-review w_s_clo: a read-only closure capture is not a write.
+#[test]
+fn stored_parameter_captured_read_only_keeps_no_copy() {
+    let src = with_p(
+        "fn mk(b: [i64], i: i64) -> i64:
+    val st = P(arr: b, n: i)
+    val f = \\x: b.len() + x
+    f(st.n)
+",
+    );
+    assert_eq!(copies_in(&src, "mk"), 0);
+}
+
+/// Re-review x_s_rd_rdf: passing the source or the holder's field to a
+/// non-`mut` reader is not a write.
+#[test]
+fn stored_parameter_passed_to_reader_keeps_no_copy() {
+    let src = with_p(
+        "fn rd(x: [i64]) -> i64:
+    x[0] + x.len()
+
+fn mk(b: [i64], i: i64) -> i64:
+    val st = P(arr: b, n: i)
+    st.n + rd(b) + rd(st.arr)
+",
+    );
+    assert_eq!(copies_in(&src, "mk"), 0);
+}
+
+/// sem2 u3: `rows.push(a3); a3[0] = 9` copies the pushed array.
+#[test]
+fn pushed_array_then_written_copies() {
+    let src = "fn f() -> i64:
+    var a3 = [1, 2, 3]
+    var rows: [[i64]] = []
+    rows.push(a3)
+    a3[0] = 9
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// Re-review h_otherfield: writing a DIFFERENT field of the holder does not
+/// write the stored buffer (27 MB deployed vs 678 MB at 20k calls).
+#[test]
+fn holder_other_field_written_keeps_no_copy() {
+    let src = "struct S2:
+    buf: [i64]
+    log: [i64]
+
+fn h(a: [i64], i: i64) -> i64:
+    var st = S2(buf: a, log: [])
+    st.log.push(i)
+    a.len() + st.log.len()
+";
+    assert_eq!(copies_in(src, "h"), 0);
+    let same = "struct S2:
+    buf: [i64]
+    log: [i64]
+
+fn h(a: [i64], i: i64) -> i64:
+    var st = S2(buf: a, log: [])
+    st.buf.push(i)
+    a.len() + st.buf.len()
+";
+    assert_eq!(copies_in(same, "h"), 1);
+}
+
+/// Re-review h_srcfield: writing a different field of the SOURCE's owner.
+#[test]
+fn source_owner_other_field_written_keeps_no_copy() {
+    let src = "struct St:
+    data: [i64]
+    log: [i64]
+
+struct Row:
+    data: [i64]
+
+fn h(mut st: St, i: i64) -> i64:
+    val row = Row(data: st.data)
+    st.log.push(i)
+    row.data.len()
+";
+    assert_eq!(copies_in(src, "h"), 0);
+}
+
+/// Re-review h_tempdead: the literal handed to `peek` is a dead temporary,
+/// but a projection-only callee can still return or keep `s.buf` (rv3
+/// `get` / `keep`), so the copy stays (bounded: 40 vs 60 MB, open).
+#[test]
+fn literal_passed_to_callee_then_source_written_copies() {
+    let src = with_p(
+        "fn peek(s: P) -> i64:
+    s.n
+
+fn h(i: i64) -> i64:
+    var a = [0, 0, 0]
+    val n = peek(P(arr: a, n: i))
+    a[0] = n
+    a[0]
+",
+    );
+    assert_eq!(copies_in(&src, "h"), 1);
+}
+
+/// rv3 d2 / d4 / d5: a callee that returns or keeps the stored array must
+/// see the value from before the later write: each store copies.
+#[test]
+fn escaping_projection_callees_copy_the_stored_source() {
+    let get = with_p(
+        "fn get(s: P) -> [i64]:
+    s.arr
+
+fn f() -> i64:
+    var c = [1, 2, 3]
+    val g = get(P(arr: c, n: 0))
+    c[0] = 9
+    g[0]
+",
+    );
+    assert_eq!(copies_in(&get, "f"), 1);
+    let keep = with_p(
+        "fn keep(s: P, out: [[i64]]) -> i64:
+    out.push(s.arr)
+    s.n
+
+fn f() -> i64:
+    var e = [1, 2, 3]
+    var out: [[i64]] = []
+    val kn = keep(P(arr: e, n: 0), out)
+    e[0] = 9
+    kn
+",
+    );
+    assert_eq!(copies_in(&keep, "f"), 1);
+    let first = "fn first(xs: [[i64]]) -> [i64]:
+    xs[0]
+
+fn f() -> i64:
+    var a = [1, 2, 3]
+    val ff = first([a])
+    a[0] = 9
+    ff[0]
+";
+    assert_eq!(copies_in(first, "f"), 1);
+}
+
+/// rv3 n_nested_other: a nested literal's slot is its real path
+/// (`st.inner.buf`), so writing `st.inner.log` is not a write of it
+/// (28 MB deployed vs 679 MB).
+#[test]
+fn nested_literal_other_field_written_keeps_no_copy() {
+    let src = "struct In:
+    buf: [i64]
+    log: [i64]
+
+struct Out:
+    inner: In
+    n: i64
+
+fn h(a: [i64], i: i64) -> i64:
+    var st = Out(inner: In(buf: a, log: []), n: 0)
+    st.inner.log.push(i)
+    st.n = i
+    a.len() + st.inner.log.len()
+";
+    assert_eq!(copies_in(src, "h"), 0);
+    let same = "struct In:
+    buf: [i64]
+    log: [i64]
+
+struct Out:
+    inner: In
+    n: i64
+
+fn h(a: [i64], i: i64) -> i64:
+    var st = Out(inner: In(buf: a, log: []), n: 0)
+    st.inner.buf[0] = 9
+    a.len()
+";
+    assert_eq!(copies_in(same, "h"), 1);
+}
+
+/// rv3 n7: a holder bound to another name after the store (`rows2 = rows`)
+/// shares what it holds, so a write through the new name counts.
+#[test]
+fn holder_rebound_then_written_copies_the_source() {
+    let src = "fn f() -> i64:
+    var g = [1, 2, 3]
+    var rows: [[i64]] = [g]
+    var rows2 = rows
+    rows2[0][0] = 9
+    g[0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// review7 p2: holder aliases are tracked transitively (`r2 = rows;
+/// r3 = r2`), through reassignment, through a call that takes the holder
+/// (`first(rows)`), and for a `push` holder; a write through any of them
+/// copies the stored source.
+#[test]
+fn transitive_holder_aliases_copy_the_source() {
+    let cases = [
+        "fn f() -> i64:
+    var c = [1, 2, 3]
+    var rows: [[i64]] = [c]
+    var r2 = rows
+    var r3 = r2
+    r3[0][0] = 9
+    c[0]
+",
+        "fn f() -> i64:
+    var c = [1, 2, 3]
+    var rows: [[i64]] = [c]
+    var r2 = rows
+    var r3 = r2
+    r3[0].push(4)
+    c.len()
+",
+        "fn f() -> i64:
+    var c = [1, 2, 3]
+    var rows: [[i64]] = [c]
+    var r2: [[i64]] = []
+    var r3: [[i64]] = []
+    r2 = rows
+    r3 = r2
+    r3[0][0] = 9
+    c[0]
+",
+        "fn first(r: [[i64]]) -> [[i64]]:
+    r
+
+fn f() -> i64:
+    var c = [1, 2, 3]
+    var rows: [[i64]] = [c]
+    var r2 = first(rows)
+    r2[0][0] = 9
+    c[0]
+",
+        "fn f() -> i64:
+    var c = [1, 2, 3]
+    var rows: [[i64]] = []
+    rows.push(c)
+    var r2 = rows
+    var r3 = r2
+    r3[0][0] = 9
+    c[0]
+",
+    ];
+    for src in cases {
+        assert_eq!(copies_in(src, "f"), 1, "{src}");
+    }
+    let s = with_p(
+        "fn f() -> i64:
+    var c = [1, 2, 3]
+    var s = P(arr: c, n: 0)
+    var al = s
+    var al2 = al
+    al2.arr[0] = 9
+    c[0]
+",
+    );
+    assert_eq!(copies_in(&s, "f"), 1);
+}
+
+/// review8 n1 / n4 / n5: a holder stored into a struct field (directly or
+/// through a call returning the struct), then written through the struct or
+/// a projection of it, still reaches the source: the `[a]` store copies.
+#[test]
+fn holder_stored_into_struct_field_then_written_copies_the_source() {
+    const H: &str = "struct H:\n    rows: [[i64]]\n    n: i64\n\n";
+    let n1 = format!(
+        "{H}fn f() -> i64:
+    var a = [1, 2, 3]
+    var rows: [[i64]] = [a]
+    var h = H(rows: rows, n: 0)
+    h.rows[0][0] = 9
+    a[0]
+"
+    );
+    let n4 = format!(
+        "{H}fn f() -> i64:
+    var a = [1, 2, 3]
+    var rows: [[i64]] = [a]
+    var h = H(rows: rows, n: 0)
+    var r3 = h.rows
+    r3[0][0] = 9
+    a[0]
+"
+    );
+    let n5 = format!(
+        "{H}fn mk(r: [[i64]]) -> H:
+    H(rows: r, n: 1)
+
+fn f() -> i64:
+    var a = [1, 2, 3]
+    var rows: [[i64]] = [a]
+    var h = mk(rows)
+    h.rows[0][0] = 9
+    a[0]
+"
+    );
+    for src in [n1, n4, n5] {
+        assert!(copies_in(&src, "f") >= 1, "{src}");
+    }
+    let untouched = format!(
+        "{H}fn f() -> i64:
+    var a = [1, 2, 3]
+    var rows: [[i64]] = [a]
+    var h = H(rows: rows, n: 0)
+    h.n = 4
+    a[0] + h.rows.len()
+"
+    );
+    assert_eq!(copies_in(&untouched, "f"), 0);
+}
+
+#[test]
+fn holder_write_is_visible_to_parameter_caller_without_a_local_read() {
+    let src = "fn f(buf: [i64]) -> [[i64]]:
+    var rows = [buf]
+    rows[0][0] = 9
+    rows
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+#[test]
+fn writing_through_a_by_value_parameter_preserves_earlier_stores() {
+    let src = "fn push_to(data: [i64], v: i64):
+    data.push(v)
+
+fn forward(data: [i64]):
+    push_to(data, 9)
+
+fn f() -> i64:
+    var a = [1, 2]
+    var rows = [a]
+    forward(a)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+    assert_eq!(copies_in(src, "forward"), 0);
+}
+
+#[test]
+fn method_on_source_owner_can_write_the_stored_field() {
+    let src = "class Buffer:
+    data: [i64]
+
+    me change():
+        self.data[0] = 9
+
+fn f() -> i64:
+    var st = Buffer(data: [1, 2])
+    val rows = [st.data]
+    st.change()
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+#[test]
+fn self_rebinding_does_not_end_the_mutation_scan() {
+    let src = "fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    a = a
+    a[0] = 9
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}

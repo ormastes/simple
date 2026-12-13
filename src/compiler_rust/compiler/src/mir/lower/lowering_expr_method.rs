@@ -3047,7 +3047,6 @@ impl<'a> MirLowerer<'a> {
         }
 
         if is_array_append_method && args.len() == 1 && self.receiver_is_array(receiver, receiver_local_ty) {
-            arg_regs[0] = self.snapshot_stored_array(&args[0], arg_regs[0])?;
             // FAM freestanding push ABI (aarch64/arm32/x86_32 baremetal): the
             // call returns the possibly realloc-moved array HEADER, and the
             // bump heap always moves at grow. That return IS the post-push

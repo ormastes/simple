@@ -30,6 +30,7 @@ mod generic_instantiate;
 mod generic_type_subst;
 mod receiver_field_rewrite;
 mod returned_struct_free;
+mod stored_array_copy;
 pub(crate) use returned_struct_free::VARIANT_TESTS;
 
 #[cfg(test)]

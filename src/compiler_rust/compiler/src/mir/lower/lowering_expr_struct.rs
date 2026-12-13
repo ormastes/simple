@@ -10,9 +10,7 @@ impl<'a> MirLowerer<'a> {
         // Lower field expressions first
         let mut field_regs = Vec::new();
         for field in fields {
-            let reg = self.lower_expr(field)?;
-            let moved = matches!(field.kind, HirExprKind::Local(i) if self.array_move_sites.struct_moves.contains(&i));
-            field_regs.push(if moved { reg } else { self.snapshot_written_array(field, reg)? });
+            field_regs.push(self.lower_expr(field)?);
         }
 
         // Todo 611 (heap fields): remember what each initializer lowered to,

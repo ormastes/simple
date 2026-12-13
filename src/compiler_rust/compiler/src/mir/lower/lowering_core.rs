@@ -511,6 +511,9 @@ pub struct MirLowerer<'a> {
     /// scalar field chains, never mutated or handed out, and its source
     /// storage root is not mutated after the `Let`.
     pub(super) struct_copy_elided_lets: HashSet<usize>,
+    /// Stored array-local values (`HirExpr` address) that get a private
+    /// `rt_array_copy` (`stored_array_copy.rs`).
+    pub(super) stored_array_copies: HashSet<usize>,
     /// Registers of the planned fresh call-argument temporaries
     /// (`struct_return_releases.arg_temp_sources`), by expression address;
     /// `None` once a node lowered twice or not through the plain call arm.
@@ -757,6 +760,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds: HashMap::new(),
             param_copy_binds_ok: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
+            stored_array_copies: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             object_token_addresses: Default::default(),
@@ -872,6 +876,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds: HashMap::new(),
             param_copy_binds_ok: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
+            stored_array_copies: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             object_token_addresses: Default::default(),
@@ -4439,6 +4444,7 @@ impl<'a> MirLowerer<'a> {
         self.param_copy_binds.clear();
         self.param_copy_binds_ok.clear();
         self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(&func.body);
+        self.stored_array_copies = self.plan_stored_array_copies(&func.body, func.params.len());
         for (i, param) in func.params.iter().enumerate() {
             if self.site_j_keeps_entry_copy(func, i) {
                 if let Some((incoming, copy)) = self.copy_param_if_value_type(i, param.ty)? {

@@ -451,7 +451,6 @@ impl<'a> MirLowerer<'a> {
         let mut elem_regs = Vec::new();
         for (elem_index, elem) in elements.iter().enumerate() {
             let reg = self.lower_expr(elem)?;
-            let reg = self.snapshot_stored_array(elem, reg)?;
             // Box native-typed elements so they become RuntimeValues for the array
             let needs_int_boxing = matches!(
                 elem.ty,
@@ -681,7 +680,6 @@ impl<'a> MirLowerer<'a> {
                 self.box_int_operand(key_reg, key_expr.ty)?
             };
             let value_reg = self.lower_expr(value_expr)?;
-            let value_reg = self.snapshot_stored_array(value_expr, value_reg)?;
             let value_reg = if matches!(value_expr.ty, TypeId::F32 | TypeId::F64) {
                 self.with_func(|func, current_block| {
                     let boxed = func.new_vreg();
