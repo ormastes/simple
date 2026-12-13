@@ -201,3 +201,23 @@ otherwise; then the tuple arm (including destructuring lets). Not landed: the na
 (`test/01_unit/compiler/mir/*_native_spec.spl`) build through `SIMPLE_NATIVE_COMPILER`, i.e. a
 deployed compiler, so a source change to this 6k-line escape analysis cannot be exercised
 without a compiler redeploy (bootstrap), which was off-limits during this session.
+
+### 2026-12-13: partial fix deployed; RC route assessed
+
+- Landed #16508 (release/1.0.0) and #16546 (main): `[text]` arrays get a buffer-only
+  `rt_array_free` at death. Deployed on macOS as stage2 from main `09d522ffd65` + patch
+  (sha256 `0ce2ec5ae0aa4d0e...`, 2026-12-13 08:02). `[text]` repro 33.3 -> 27.7 MB at 20k,
+  49.6 MB at 40k: still ~1.1 KB/iter, because `push` copies each text (`rt_string_new`)
+  and nothing owns the copies after the buffer dies.
+- cs keeps each frame across ticks (`prev = frame`) and reads its elements, so no static
+  escape rule can free those copies soundly.
+- Reference counting: the runtime already has an object-graph RC (`rt_rc_share` /
+  `rt_rc_retain` / `rt_rc_release`, side table keyed by pointer, runtime_native.c
+  ~12135, Rust twin `rc_graph.rs`) plus transient allocation scopes
+  (`rt_transient_array_scope_begin/end`). RC rows exist only for objects that were
+  `rt_rc_share`d; `rt_rc_release` on anything else is a no-op. Wiring it into the native
+  lane soundly needs a retain at EVERY alias-creating site (local copy, param, field/array
+  store, capture, return) before any release site is enabled; a partial retain set turns
+  each missed alias into a use-after-free. It must also reconcile the existing explicit
+  frees (`text_accum_release_v1`, `rt_string_free` call sites, `returned_struct_free_v1`
+  array/struct frees, transient scopes). Not done in this pass; open.
