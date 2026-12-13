@@ -480,3 +480,14 @@ Removed the absent software pixel-count loop from the baseline and reduced
 the duplicated circle-loop allowance from two to one. The release scan now
 counts 150 findings against 139 allowed, with zero stale entries. All 11
 new findings remain visible and the issue stays open.
+
+### 2026-12-13 delimiter examples in comments
+
+A triple quote in a trailing comment caused a later executable loop to
+disappear from the report. The docstring scan now tracks quotes and comments
+on lines containing a possible delimiter. The shell fixtures verify that a
+trailing comment, a quoted example, and a comment after a closing delimiter
+all preserve live findings while a loop inside a docstring stays excluded.
+The production report is byte-identical before and after this repair, with
+150 findings, 139 baseline allowances, 11 new violations and zero stale rows.
+The renderer and compositor debt remains open.
