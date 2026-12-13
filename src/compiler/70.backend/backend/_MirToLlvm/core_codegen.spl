@@ -658,6 +658,7 @@ impl MirTextCodegen for MirToLlvm:
         self.fn_simd_prefer_scalable = {}
         self.fn_simd_disabled = {}
         self.simd_loop_metadata_lines = []
+        var runtime_provider_symbols: Dict<text, bool> = {}
         for fn_owner in sorted_funcs:
             # Source-facing runtime aliases can also have ordinary local bodies.
             # Remember their identity before emission: callers may sort before
@@ -687,6 +688,12 @@ impl MirTextCodegen for MirToLlvm:
                 self.fn_comdat[self.llvm_function_symbol_name(fn_owner.name)] = true
             if fn_owner.is_global:
                 self.fn_global[fn_owner.name] = true
+            # Unlike rt_* locals, __simple_* helpers can retain their bare
+            # prelude names even without ABI attributes (entry or COMDAT).
+            # Compare the final spelling so qualified definitions stay distinct.
+            if not bootstrap_debug and (self.no_mangle or fn_owner.is_global or fn_owner.is_export_c or
+                    fn_owner.export_name != "" or fn_owner.name.starts_with("__simple_")):
+                runtime_provider_symbols[self.llvm_function_symbol_name(fn_owner.name)] = true
             if fn_owner.is_inline:
                 # Record @inline attribute for alwaysinline codegen
                 # translate_function receives the emitted SYMBOL (e.g. main ->
@@ -723,18 +730,12 @@ impl MirTextCodegen for MirToLlvm:
                 if fn_owner.simd_prefer_scalable:
                     self.fn_simd_prefer_scalable[fn_owner.name] = true
                     self.fn_simd_prefer_scalable[simd_sym] = true
-        # In a C-ABI provider, the preamble must leave each locally defined
-        # LLVM symbol to its definition. Resolve export names before comparing.
-        var runtime_provider_symbols: Dict<text, bool> = {}
-        # C exports and @global can also claim a bare ABI symbol while
-        # ordinary names in the same module remain mangled.
-        if self.no_mangle or self.export_symbol_names.len() > 0 or self.fn_global.len() > 0:
-            if bootstrap_debug:
-                for i in 0..bootstrap_mir_function_count():
-                    runtime_provider_symbols[self.llvm_function_symbol_name(bootstrap_mir_function_name_at(i))] = true
-            else:
-                for fn_provider in sorted_funcs:
-                    runtime_provider_symbols[self.llvm_function_symbol_name(fn_provider.name)] = true
+        if bootstrap_debug:
+            # Bootstrap bodies come from the flat function table.
+            for i in 0..bootstrap_mir_function_count():
+                val provider = bootstrap_mir_function_name_at(i)
+                if self.no_mangle or self.export_symbol_names.has(provider) or self.fn_global.has(provider) or provider.starts_with("__simple_"):
+                    runtime_provider_symbols[self.llvm_function_symbol_name(provider)] = true
         if bootstrap_debug:
             print "[llvm-translate] runtime"
         self.emit_runtime_declarations(runtime_provider_symbols)
