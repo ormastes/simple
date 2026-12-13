@@ -31,14 +31,12 @@ doc/05_design/REQ-OS-KERNEL-001.md
 # live process VM space in-guest; the spec pins that boundary by asserting
 # unmapped symbols stay non-process-callable.
 #
-# FORMAT-SKEW NOTE (documented by the last test): the kernel reads role/arch/
-# ABI at trailer bytes 60/61/62, but the compiler SMF v1.1 writer
-# (src/compiler/70.backend/linker/smf_header.spl) stores module_hash (u64,
-# default 0) at bytes 60-67 and its own arch at byte 7. Writer output is
-# therefore always role=0 "unspecified": accepted by the executable-envelope
-# path, but REJECTED by the strict role-2 library gate. No toolchain writer
-# can emit a kernel-recognized role-2 SMF library today.
+# The packed v1.1 writer fixture preserves legacy rejection coverage.
+# The current compiler emits a v1.3 trailer with an explicit library flag.
 
+use compiler.driver.smf_writer.{generate_simpleos_library_smf}
+use compiler.backend.linker.smf_enums.{Arch}
+use os.kernel.loader.smf.{smf_extract_library_stub_for_arch}
 use std.spec
 use std.spec.step
 use os.kernel.arch.arch_context.{Architecture}
@@ -201,12 +199,12 @@ fn make_smf_lib_envelope(role: i64, arch: i64, abi: i64) -> [u8]:
     b = pad_to(b, trailer + 128)
     b
 
-fn make_writer_layout_envelope() -> [u8]:
-    """Replicate what the compiler SMF v1.1 writer emits today (smf_header.spl to_bytes defaults).
+fn make_legacy_writer_layout_envelope() -> [u8]:
+    """Reproduce the legacy packed v1.1 writer defaults.
 
     Byte 4/5 = version 1.1, byte 6 = platform, byte 7 = writer-side arch, and
     module_hash (default 0) occupies bytes 60-67 — so the kernel reads
-    role=0, arch=0, abi=0 from every toolchain-written envelope.
+    role=0, arch=0, abi=0 from this legacy envelope.
     """
     var b = make_elf64_lib_with_two_exports()
     val stub_size = b.len()
@@ -333,14 +331,22 @@ describe "smf_dyload gate (H8)":
         expect(loader_dynsym(handle, "smf_hello")).to_equal(0xBEEF)
         expect(loader_dynsym_is_process_callable(handle, "smf_hello")).to_equal(false)
 
-    it "documents the writer/kernel trailer skew: toolchain output cannot pass the role-2 library gate":
-        """The compiler's SMF v1.1 writer stores module_hash at trailer bytes
-        60-67 where the kernel reads role/arch/abi, so every written envelope
-        arrives role=0: tolerated as an executable envelope, fail-closed as a
-        role-2 library. This pins the current skew until a writer learns to
-        emit kernel role/arch/ABI bytes."""
+    it "extracts a byte-exact library from the compiler v1.3 writer":
+        val stub = make_elf64_lib_with_two_exports()
+        val image = generate_simpleos_library_smf(stub, Arch.X86_64).unwrap()
+        val extracted = smf_extract_library_stub_for_arch(image, Architecture.X86_64)
+        expect(extracted.unwrap()).to_equal(stub)
+        expect(smf_extract_library_stub_for_arch(image, Architecture.Arm64).is_err()).to_equal(true)
         dylib_registry_reset_for_test()
-        val writer_env = make_writer_layout_envelope()
+        val handle = loader_dynopen_smf_library_bytes_for_arch("/lib/h8_compiler.smf", image, Architecture.X86_64)
+        expect(handle).to_be_greater_than(0)
+        expect(loader_dynsym(handle, "smf_hello")).to_equal(0xBEEF)
+        expect(loader_dynsym(handle, "smf_add")).to_equal(0xF00D)
+        expect(loader_dynclose(handle)).to_equal(0)
+
+    it "rejects legacy packed writer defaults at the strict role-2 gate":
+        dylib_registry_reset_for_test()
+        val writer_env = make_legacy_writer_layout_envelope()
         # executable-envelope tolerance: role=0 registers via the generic path
         val handle = loader_dynopen_bytes("/lib/h8_writer.smf", writer_env)
         expect(handle).to_be_greater_than(0)
