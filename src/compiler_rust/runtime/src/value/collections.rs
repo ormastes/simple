@@ -4821,6 +4821,9 @@ fn deep_free_classify(value: RuntimeValue) -> DeepFreeClass {
         return DeepFreeClass::Leaf;
     }
     if let Some(ptr) = get_typed_ptr_mut_packed::<RuntimeArray>(value, HeapObjectType::Array) {
+        if super::rc_graph::rc_is_rooted(value) {
+            return DeepFreeClass::Refuse;
+        }
         return DeepFreeClass::Node(ptr as *mut HeapHeader, DeepFreeKind::Array);
     }
     if let Some(ptr) = get_typed_ptr_mut::<RuntimeString>(value, HeapObjectType::String) {
@@ -4884,6 +4887,10 @@ pub extern "C" fn rt_array_free_deep(value: RuntimeValue) -> i64 {
     let Some(root) = get_typed_ptr_mut_packed::<RuntimeArray>(value, HeapObjectType::Array) else {
         return 0;
     };
+    // an rc root is freed only by its last count
+    if super::rc_graph::rc_is_rooted(value) {
+        return 0;
+    }
 
     // `plan` doubles as the BFS worklist, so this is iterative — a deeply
     // nested structure cannot blow the stack.

@@ -11687,6 +11687,7 @@ static int rt_core_deep_free_classify(int64_t value, void** out_ptr) {
         if (kind == RT_VALUE_HEAP_ARRAY) {
             RtCoreArray* a = rt_core_as_array((int64_t)raw);
             if (!a) return RT_CORE_DEEP_FREE_REFUSE;
+            if (core_rc_is_rooted(a)) return RT_CORE_DEEP_FREE_REFUSE;
             *out_ptr = a;
             return RT_CORE_DEEP_FREE_ARRAY;
         }
@@ -11843,6 +11844,7 @@ int64_t rt_array_free_deep(int64_t value) {
     if ((root_raw & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
     RtCoreArray* root = rt_core_as_registered_array(value);
     if (!root) return 0;
+    if (core_rc_is_rooted(root)) return 0;
     return rt_core_deep_free_run(root, RT_CORE_DEEP_FREE_ARRAY);
 }
 
@@ -12065,6 +12067,14 @@ static int core_rc_node(int64_t value, RtCoreRcNode* node) {
  * keep the tagged-only core_rc_node. */
 static int core_rc_root_node(int64_t value, RtCoreRcNode* node) {
     if (core_rc_node(value, node)) return 1;
+    /* native code also carries arrays as untagged registered pointers */
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) == 0 && value != 0 &&
+            rt_core_is_registered_immortal_ptr((void*)(uintptr_t)value) &&
+            rt_core_registered_object_kind((void*)(uintptr_t)value) == RT_VALUE_HEAP_ARRAY) {
+        node->ptr = (void*)(uintptr_t)value;
+        node->kind = RT_VALUE_HEAP_ARRAY;
+        return 1;
+    }
     RtCoreString* s = rt_core_string_from_data_pointer(value);
     if (!s) return 0;
     node->ptr = s;
@@ -12405,20 +12415,50 @@ int64_t rt_rc_retain_value(int64_t value) {
 }
 
 /* Compiler-emitted release (native LLVM rc_text_release_v1); no lock while
- * no rc root is alive. */
+ * no rc root is alive. SHALLOW: at count 0 it frees the root and drops one
+ * count from each rc-root child (cascading), but never frees a non-root
+ * child -- compiled code makes every value it stores a root, and a non-root
+ * child may still have an uncounted holder elsewhere (it leaks instead). */
 int64_t rt_rc_release_value(int64_t value) {
     if (__atomic_load_n(&rt_core_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
-    return rt_rc_release(value) ? 1 : 0;
+    RtCoreRcNode root;
+    rt_core_heap_lifecycle_acquire();
+    uint32_t* rc = core_rc_root_node(value, &root)
+        ? core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr) : NULL;
+    if (!rc) { rt_core_heap_lifecycle_release(); return 0; }
+    if (--(*rc) > 0) { rt_core_heap_lifecycle_release(); return 1; }
+    core_rc_set_erase(&rt_core_rc_table, (uintptr_t)root.ptr);
+    RtCoreRcWalk dead = {0};
+    int ok = core_rc_walk_push(&dead, root);
+    for (size_t k = 0; ok && k < dead.len; k++) {
+        RtCoreRcNode n = dead.nodes[k];
+        int64_t count = core_rc_child_count(&n);
+        for (int64_t j = 0; ok && j < count; j++) {
+            int64_t child_value;
+            RtCoreRcNode child;
+            if (!core_rc_child_at(&n, j, &child_value) || !core_rc_root_node(child_value, &child)) continue;
+            uint32_t* krc = core_rc_set_find(&rt_core_rc_table, (uintptr_t)child.ptr);
+            if (krc && --(*krc) == 0) {
+                core_rc_set_erase(&rt_core_rc_table, (uintptr_t)child.ptr);
+                ok = core_rc_walk_push(&dead, child);
+            }
+        }
+    }
+    for (size_t i = 0; i < dead.len; i++) core_rc_free_node(dead.nodes[i]);
+    core_rc_walk_free(&dead);
+    rt_core_heap_lifecycle_release();
+    return 1;
 }
 
-/* Compiler-emitted birth of a proven-fresh runtime string (rt_raw_i64_to_string
- * and friends): makes it an rc root with count 1. Strings only; a value that is
+/* Compiler-emitted birth of a proven-fresh runtime string or array
+ * (rt_raw_i64_to_string, rt_strcat_tagged, rt_array_new): an rc root with
+ * count 1. Strings and arrays only; a value that is
  * already a root is left alone (0), so a non-fresh value never gains a count
  * here. */
 int64_t rt_rc_share_fresh_value(int64_t value) {
     RtCoreRcNode root;
     rt_core_heap_lifecycle_acquire();
-    int ok = core_rc_root_node(value, &root) && root.kind == RT_VALUE_HEAP_STRING &&
+    int ok = core_rc_root_node(value, &root) && (root.kind == RT_VALUE_HEAP_STRING || root.kind == RT_VALUE_HEAP_ARRAY) &&
         !core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr);
     rt_core_heap_lifecycle_release();
     if (!ok) return 0;
