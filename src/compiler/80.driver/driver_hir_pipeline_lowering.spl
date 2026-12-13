@@ -66,7 +66,7 @@ use compiler.frontend.frontend.{parse_full_frontend, parse_full_frontend_stage4_
 use compiler.frontend.frontend_target_cfg_receipt_v1.{frontend_cfg_receipt_valid_v1}
 use compiler.frontend.rt_criticality_registry.{rt_criticality_claim_keys}
 use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
-use compiler.core.ast.{ast_reset}
+use compiler.core.ast.{ast_reset, ast_prepare_persistent_owner_v1}
 use compiler.core.parser.{par_had_error_get, parser_initialization_generation_v1}
 use compiler.frontend.parser_types.*
 use compiler.driver.driver_source_pipeline_impl.{dtrace, driver_end_transient_parse_scope, driver_promote_frontend_registry_owners, driver_promote_retained_frontend_owners_v1}
@@ -650,6 +650,48 @@ impl CompilerDriver:
         if reverse_token < 0:
             val _ended = driver_end_transient_parse_scope()
             return Err("transient HIR scope reverse-reference owner unavailable for {source_path}")
+        self.lower_retained_in_open_scope_v1(lowering, module, source_path, is_entry, source, reverse_token, -1)
+
+    # Retained-route reparse (`unstub_reparse`, every non-entry module of a
+    # `run`). The source is parsed INSIDE the per-file HIR scope, as the
+    # streaming and shard paths do, so the reparsed ParserModule and its
+    # scratch die with the scope; only what the HIR root reaches is promoted.
+    # Parsing it in its own scope first and promoting the whole ParserModule
+    # kept a second AST of every module, beside ctx.modules[name], for the
+    # rest of the run (bug stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13).
+    me lower_retained_reparsed_source_v1(lowering: HirLowering, source_path: text, is_entry: bool, source: SourceFile) -> Result<HirModule, text>:
+        self.ctx.directory_aspect_semantics_v2.remove(source.path)
+        ast_prepare_persistent_owner_v1()
+        val parser_generation = parser_initialization_generation_v1()
+        if not rt_transient_array_scope_begin():
+            return Err("transient HIR scope unavailable for {source_path}")
+        val reverse_token = reverse_reference_module_begin_v1()
+        if reverse_token < 0:
+            val _ended = driver_end_transient_parse_scope()
+            return Err("transient HIR scope reverse-reference owner unavailable for {source_path}")
+        val selected: Result<ParserModule, text> = self.parse_full_frontend_in_borrowed_scope_selected_v1(
+            source.content, source_path, source.module_name)
+        if selected.is_err():
+            if not rt_transient_array_scope_pause():
+                val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
+                return Err("transient HIR scope pause failed for {source_path}")
+            val error_ok = rt_transient_heap_promote(selected)
+            val owners_ok = driver_promote_retained_frontend_owners_v1(
+                parser_initialization_generation_v1() != parser_generation)
+            val ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
+            if not (error_ok and owners_ok and ended):
+                return Err("transient HIR scope parse-error ownership failed for {source_path}")
+            return Err(selected.unwrap_err())
+        val module: ParserModule = selected.unwrap()
+        self.lower_retained_in_open_scope_v1(lowering, module, source_path, is_entry, source, reverse_token, parser_generation)
+
+    # Shared tail of the two retained-route lowerings. The caller has begun
+    # the per-file transient scope and its reverse-reference owner.
+    # `parser_generation` < 0: the ParserModule lives outside the scope;
+    # otherwise it was parsed inside it, so the frontend parse owners and the
+    # target-cfg receipt are promoted here as the scoped parse would have.
+    me lower_retained_in_open_scope_v1(lowering: HirLowering, module: ParserModule, source_path: text, is_entry: bool, source: SourceFile,
+            reverse_token: i64, parser_generation: i64) -> Result<HirModule, text>:
         val flat_row_count_before = bootstrap_hir_module_count()
         val parsed_code_less = driver_native_parsed_module_has_no_runtime_body_v1(module)
         val hir_module: HirModule = lowering.lower_parser_module_unstub(module, is_entry)
@@ -694,7 +736,12 @@ impl CompilerDriver:
             driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
             val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
             return Err("flat HIR row publication failed for {source_path}")
-        if not driver_promote_frontend_registry_owners():
+        val frontend_owned = if parser_generation < 0:
+            driver_promote_frontend_registry_owners()
+        else:
+            driver_promote_retained_frontend_owners_v1(parser_initialization_generation_v1() != parser_generation) and
+                self.promote_target_cfg_receipt_v1(source_path)
+        if not frontend_owned:
             driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
             val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
             return Err("frontend registry promotion failed during retained HIR lowering for {source_path}")
@@ -2572,16 +2619,10 @@ impl CompilerDriver:
                 # (same-name sibling on MirLowering; iteration 17) and the real
                 # HIR lowering body never runs.
                 dtrace("[DRV] branch=unstub_reparse")
-                val reparsed_selected: Result<ParserModule, text> = self.parse_exact_frontend_selected_v1(
-                    src.content, src.path, name)
-                if reparsed_selected.is_err():
-                    self.ctx.add_error(reparsed_selected.unwrap_err())
-                    hir_shard_guard_block("durable memory snapshot or source identity guard failed")
-                    mem_snapshot_abort()
-                    return false
-                val entry_module_for_hir: ParserModule = reparsed_selected.unwrap()
-                val reparsed_lower_result = self.lower_retained_surface_module(
-                    lowering, entry_module_for_hir, src.path, is_bootstrap_entry, src)
+                # Parse and lower in one per-file scope (parse errors come
+                # back as the Err text, as from the separate parse before).
+                val reparsed_lower_result = self.lower_retained_reparsed_source_v1(
+                    lowering, src.path, is_bootstrap_entry, src)
                 if reparsed_lower_result.is_err():
                     self.ctx.add_error(reparsed_lower_result.unwrap_err())
                     hir_shard_guard_block("durable memory snapshot or source identity guard failed")
