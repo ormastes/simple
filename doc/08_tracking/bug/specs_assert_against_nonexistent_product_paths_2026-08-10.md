@@ -396,3 +396,17 @@ Eight assertions failed before the correction. The isolated example and scoped
 path audit now pass. Of 17 other examples, eight passed and nine failed in the
 compiler library interpreter. Six failures reported unresolved
 `dbfs_owner_transaction_begin`. These remain outside the corrected example.
+
+## 2026-12-13 DBFS write path
+
+The mount spec still expected the old arena implementation and success on
+failed commits. It now follows namespace writes through the device owner,
+including sector writes, binding restoration and inode rollback on error.
+The focused source example passed in the compiler library interpreter.
+This is source evidence only.
+
+Of the nine previously failing examples, seven reported unresolved
+`dbfs_owner_transaction_begin` (the prior count of six missed the last
+case). A direct owner module probe saw a ready provider and a positive mutex,
+while an explicit import reported the missing module variable
+`_DBFS_DEVICE_OWNER_MUTEX`. The separate root mount returned a mount error.

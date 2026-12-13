@@ -280,24 +280,28 @@ expect(driver.direct_io_extent_for_handle(handle.unwrap(), 0i64, 512u64).unwrap_
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 16 lines folded for reproduction.
+Runnable source: 20 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 val driver_source = read_file("src/lib/nogc_sync_mut/db/dbfs_driver/dbfs_driver.spl")
+val writes = read_file("src/lib/nogc_sync_mut/db/dbfs_driver/namespace_io.spl")
+val owner = read_file("src/lib/nogc_sync_mut/db/dbfs_driver/device_commit_owner.spl")
 val nvfs_source = read_file("src/lib/nogc_sync_mut/fs_driver/nvfs_driver.spl")
 val arena_source = read_file("src/lib/nogc_sync_mut/db/dbfs_engine/raw_nvme_arena.spl")
 
-expect(driver_source.contains("fn _commit_inode_bytes_to_device(inode_id: u64, data: [u8]) -> Result<bool, FsError>:")).to_equal(true)
-expect(driver_source.contains("if self.direct_io.is_none():\n            return Ok(false)")).to_equal(true)
-expect(driver_source.contains("val handle = arena.arena_handle()\n        val r = arena.arena_append(handle, data, DurabilityClass.BestEffort)")).to_equal(true)
-expect(driver_source.contains("_dbfs_record_device_blob(self.inst_id, inode_id, offset, r.bytes_written)")).to_equal(true)
-expect(driver_source.contains("val storage_offset = blob_offset + file_offset")).to_equal(true)
-expect(driver_source.contains("val bytes = arena.arena_read_bytes(handle, _dbfs_device_blob_offsets[blob_idx], want)")).to_equal(true)
-expect(driver_source.contains("val committed = self._commit_inode_bytes_to_device(old.id, _dbfs_slice_bytes(content, content.len() as i64))")).to_equal(true)
-expect(driver_source.contains("if committed.is_err():\n            return Ok(())")).to_equal(true)
-expect(driver_source.contains("val committed = self._commit_inode_bytes_to_device(old.id, _dbfs_text_to_bytes(new_content))")).to_equal(true)
-expect(nvfs_source.contains("self.inner.pwrite_handle(handle, content, offset)?")).to_equal(true)
+expect(driver_source.contains("fn _commit_inode_bytes_to_device_locked(inode_id: u64, data: [u8]) -> Result<bool, FsError>:")).to_equal(true)
+expect(driver_source.contains("if self.arena_base < 0:\n            return Ok(false)")).to_equal(true)
+expect(driver_source.contains("val committed = dbfs_device_commit_blob_locked(")).to_equal(true)
+expect(driver_source.contains("dbfs_device_restore_blob_locked(self.inst_id, inode_id, prior_binding)")).to_equal(true)
+expect(driver_source.contains("val storage_offset = binding.offset + file_offset")).to_equal(true)
+expect(driver_source.contains("val bytes = dbfs_device_read_bytes_locked(\n            self.inst_id, self.arena_base, self.arena_block_count, binding.offset, want")).to_equal(true)
+expect(owner.contains("val appended = _device_append_locked(inst_id, base_block, block_count, data)")).to_equal(true)
+expect(owner.contains("_record_blob(inst_id, inode_id, appended.unwrap(), data.len() as i64, adler32(data))")).to_equal(true)
+expect(owner.contains("_owner_devices[idx].write_sector(lba, sector)")).to_equal(true)
+expect(writes.contains("val committed = self._commit_inode_bytes_to_device_locked(old.id, dbfs_slice_bytes(content, content.len() as i64))\n        if committed.is_err():\n            _restore_inode_locked(old)\n            return Err(committed.unwrap_err())")).to_equal(true)
+expect(writes.contains("val committed = self._commit_inode_bytes_to_device_locked(old.id, new_bytes)")).to_equal(true)
+expect(nvfs_source.contains("self.inner.pwrite_handle(handle, patch, offset)")).to_equal(true)
 expect(arena_source.contains("var _nvm_mirror_idxs: [i32]")).to_equal(true)
 expect(arena_source.contains("_nvm_mirror_secs.push(sector_copy)")).to_equal(true)
 ```
@@ -374,9 +378,9 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 val factory = read_file("src/os/services/vfs/nvme_filesystem_mounts.spl")
-val stub = read_file("src/lib/nogc_sync_mut/fs_driver/fat32_stub.spl")
-val core = read_file("src/lib/nogc_sync_mut/fs_driver/fat32_core.spl")
-val async_core = read_file("src/lib/nogc_async_mut/fs_driver/fat32_core.spl")
+val stub = read_file("src/lib/nogc_async_mut/fs_driver/fat32_stub.spl")
+val core = read_file("src/lib/nogc_async_mut/fs_driver/fat32_file_ops.spl")
+val owner = read_file("src/lib/nogc_async_mut/fs_driver/fat32_core.spl")
 
 expect(factory.contains("FsFat32Driver.new_with_direct_io(")).to_equal(true)
 expect(factory.contains("direct_io_nvme_filesystem_extension(\"fat32\", lease.namespace_identity.lba_size)")).to_equal(true)
@@ -386,8 +390,8 @@ expect(core.contains("me fn direct_io_extent_for_handle(handle: FileHandle, file
 expect(core.contains("val chain_rc = self.follow_chain(of.start_cluster)")).to_equal(true)
 expect(core.contains("val storage_lba = self.cluster_to_sector(chain[cluster_index]) + (offset_in_cluster / sector_size).to_u64()")).to_equal(true)
 expect(core.contains("return Err(\"direct I/O range crosses FAT32 cluster\")")).to_equal(true)
-expect(async_core.contains("val chain_rc = self.follow_chain(of.start_cluster)")).to_equal(true)
-expect(async_core.contains("val storage_lba = self.cluster_to_sector(chain[cluster_index]) + (offset_in_cluster / sector_size).to_u64()")).to_equal(true)
+expect(owner.contains("use std.fs_driver.fat32_file_ops.{{Fat32Core}}")).to_equal(true)
+expect(core.contains("impl Fat32Core:")).to_equal(true)
 ```
 
 </details>
