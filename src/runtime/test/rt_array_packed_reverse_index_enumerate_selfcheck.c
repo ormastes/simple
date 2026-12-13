@@ -15,6 +15,7 @@
 #include <string.h>
 
 extern int64_t rt_array_index_of(SplArray* array, int64_t value);
+extern int64_t rt_array_last_index_of(SplArray* array, int64_t value);
 extern int64_t rt_array_enumerate(int64_t array);
 
 static unsigned checks;
@@ -101,6 +102,10 @@ int main(void) {
         CHECK(rt_array_push(repeated, rt_value_int(i == 1 ? 2 : 1)));
         CHECK(rt_typed_f64_push(floats, i == 1 ? 2.0 : 1.25));
     }
+    CHECK(rt_array_last_index_of(repeated, rt_value_int(1)) == 2);
+    CHECK(rt_array_last_index_of(floats, rt_value_float(1.25)) == 2);
+    CHECK(rt_array_last_index_of(floats, rt_value_int(2)) == -1);
+    CHECK(rt_array_last_index_of(no_ints, rt_value_int(1)) == -1);
     CHECK(rt_string_rfind((intptr_t)repeated, rt_value_int(1)) == 2);
     CHECK(rt_string_rfind((intptr_t)repeated, rt_value_int(9)) == -1);
     CHECK(rt_string_rfind((intptr_t)floats, rt_value_float(1.25)) == 2);

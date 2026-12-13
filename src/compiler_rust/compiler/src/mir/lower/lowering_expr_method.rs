@@ -2915,7 +2915,7 @@ impl<'a> MirLowerer<'a> {
             }
         }
 
-        // Box the `[T].index_of(v)` needle for the SAME reason `push` boxes its
+        // Box forward and reverse array lookup needles for the SAME reason `push` boxes its
         // argument just above: array elements are stored TAG-BOXED (see the
         // array-literal lowering's BoxInt/BoxFloat), and `rt_array_index_of`
         // compares them with `rt_value_eq`. A raw native int needle can never
@@ -2924,7 +2924,10 @@ impl<'a> MirLowerer<'a> {
         // happened to work, because a string argument is already a tagged heap
         // pointer and needs no boxing. Gated on an array receiver so
         // `text.index_of(sub)` (which routes to rt_string_find) is untouched.
-        if method == "index_of" && args.len() == 1 && self.receiver_is_array(receiver, receiver_local_ty) {
+        if matches!(method, "index_of" | "last_index_of")
+            && args.len() == 1
+            && self.receiver_is_array(receiver, receiver_local_ty)
+        {
             let needle_ty = args[0].ty;
             let needs_needle_int_boxing = matches!(
                 needle_ty,
@@ -2969,6 +2972,19 @@ impl<'a> MirLowerer<'a> {
                     boxed
                 })?;
                 arg_regs[0] = boxed_arg;
+            }
+            // Typed arrays have a dedicated reverse search. Text and erased
+            // receivers continue through the receiver-dispatched method ABI.
+            if method == "last_index_of" {
+                return self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: crate::mir::effects::CallTarget::from_name("rt_array_last_index_of"),
+                        args: vec![receiver_reg, arg_regs[0]],
+                    });
+                    dest
+                });
             }
         }
 

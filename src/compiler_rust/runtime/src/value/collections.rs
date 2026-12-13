@@ -8107,6 +8107,10 @@ pub extern "C" fn rt_string_contains(string: RuntimeValue, needle: RuntimeValue)
 /// Returns the byte index, or -1 if not found
 #[no_mangle]
 pub extern "C" fn rt_string_rfind(string: RuntimeValue, needle: RuntimeValue) -> i64 {
+    // Seed objects share this ABI for text rfind and array last_index_of.
+    if string.heap_type() == Some(HeapObjectType::Array) {
+        return rt_array_last_index_of(string, needle);
+    }
     let str_len = rt_string_len(string);
     let needle_len = rt_string_len(needle);
 

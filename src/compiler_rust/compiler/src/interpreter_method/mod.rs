@@ -1296,7 +1296,9 @@ pub(crate) fn evaluate_method_call(
                     );
                 }
             }
-            if matches!(method, "contains" | "has" | "index_of" | "push" | "append") && args.len() == 1 {
+            if matches!(method, "contains" | "has" | "index_of" | "last_index_of" | "push" | "append")
+                && args.len() == 1
+            {
                 use crate::interpreter::numeric_array::{float_integer_eq, static_kind, NumericKind};
                 if let Some(elem) = static_kind(receiver, env, functions, classes).and_then(|kind| kind.float_element()) {
                     if matches!(method, "push" | "append") {
@@ -1305,12 +1307,13 @@ pub(crate) fn evaluate_method_call(
                     }
                     if static_kind(&args[0].value, env, functions, classes) == Some(NumericKind::INTEGER) {
                         let needle = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
-                        let index = arr.iter().position(|item| float_integer_eq(item, &needle) == Some(true));
-                        return Ok(if method == "index_of" {
-                            Value::Int(index.map_or(-1, |i| i as i64))
-                        } else {
-                            Value::Bool(index.is_some())
-                        });
+                        return Ok(collections::array_lookup(method, arr.len(), |i| {
+                            if arr.is_packed() {
+                                arr.get_value(i).and_then(|item| float_integer_eq(&item, &needle)) == Some(true)
+                            } else {
+                                float_integer_eq(&arr[i], &needle) == Some(true)
+                            }
+                        }));
                     }
                 }
             }

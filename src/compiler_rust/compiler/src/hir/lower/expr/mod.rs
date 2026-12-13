@@ -3774,9 +3774,8 @@ impl Lowerer {
                 // an already-tagged RuntimeValue and misdecoded by its bit
                 // pattern (0 -> "0", 1 -> "nil", 2 -> "0.0", -1 ->
                 // "<value:0xffffffffffffffff>"). Typing it I64 restores the
-                // BoxInt and picks static dispatch, which codegen already
-                // routes to `rt_index_of`.
-                "index_of" => Some(TypeId::I64),
+                // BoxInt and preserves the converted needle from float_lookup_needle.
+                "index_of" | "last_index_of" => Some(TypeId::I64),
                 // `arr.sum()` (interpreter_method/collections.rs "sum")
                 // accumulates signed and unsigned ints into an Int — same
                 // "raw i64 needs BoxInt" gap class as `index_of` above. The
