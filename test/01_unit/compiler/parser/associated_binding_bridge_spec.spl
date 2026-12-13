@@ -1,0 +1,46 @@
+# @req REQ-GENERIC-BOUND-TRANSPORT
+use std.spec.*
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_scoped}
+use compiler.frontend.parser_types.{TypeKind}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+
+describe "Structured function trait equalities":
+    it "separates named equalities from positional arguments and later parameters":
+        val source = "fn keep<I: Clone + Carrier<T, Item=T>, T>(a: I, b: T) -> T:\n    b\n"
+        val parsed = parse_and_build_module_scoped(source, "inline.spl", false)
+        expect(parser_has_errors()).to_equal(false)
+        val param = parsed.functions["keep"].type_params[0]
+        expect(param.has_default).to_equal(false)
+        expect(param.bounds.len()).to_equal(2)
+        match param.bounds[1].kind:
+            case TypeKind.Named(name, args):
+                expect(name).to_equal("Carrier")
+                expect(args.len()).to_equal(1)
+            case _: fail("missing positional bound")
+        expect(param.associated_bindings.len()).to_equal(1)
+        val binding = param.associated_bindings[0]
+        expect(binding.bound_index).to_equal(1)
+        expect(binding.member).to_equal("Item")
+        match binding.target.kind:
+            case TypeKind.Named(name, _): expect(name).to_equal("T")
+            case _: fail("missing equality target")
+
+    it "retains nested where-clause targets on the declaring bound":
+        val source = "fn keep<I, T>(a: I, b: T) -> T where I: Iterator<Item=Box<T>>:\n    b\n"
+        val parsed = parse_and_build_module_scoped(source, "where.spl", false)
+        expect(parser_has_errors()).to_equal(false)
+        val param = parsed.functions["keep"].type_params[0]
+        expect(param.associated_bindings.len()).to_equal(1)
+        match param.associated_bindings[0].target.kind:
+            case TypeKind.Named(name, args):
+                expect(name).to_equal("Box")
+                expect(args.len()).to_equal(1)
+            case _: fail("missing nested target")
+
+    it "points out duplicate members and a missing right-hand side":
+        val duplicate = "fn bad<I: Iterator<Item=T, Item=T>, T>(a: I) -> I:\n    a\n"
+        val first = parse_and_build_module_scoped(duplicate, "duplicate.spl", false)
+        expect(parser_get_errors()[0]).to_contain("duplicate associated type Item")
+        val missing = "fn bad<I: Iterator<Item= >, T>(a: I) -> I:\n    a\n"
+        val second = parse_and_build_module_scoped(missing, "missing.spl", false)
+        expect(parser_get_errors()[0]).to_contain("missing trait argument type")
