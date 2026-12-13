@@ -40,8 +40,8 @@
 //! A store inside a loop copies like any other when the probe hits (the scan
 //! covers enclosing loop bodies and conditions). The JIT can release the previous
 //! scalar buffer on a whole-local replacement when array_move proves that
-//! the literal is its sole holder. Escaping and temporary holders still need
-//! separate lifetime proofs.
+//! the literal is its sole holder. A temporary passed to a proven scalar
+//! projection also cannot retain the array. Other holders need separate proofs.
 //!
 //! Not planned either: arguments to a `mut` parameter (an alias by contract,
 //! copy-out) or to a callee outside this module (it may declare one).
@@ -50,7 +50,7 @@ use std::collections::HashSet;
 
 use super::array_move::{child_stmt_lists, expr_children, stmt_direct_exprs};
 use super::lowering_core::{MirLowerResult, MirLowerer};
-use crate::hir::{HirExpr, HirExprKind, HirStmt, TypeId};
+use crate::hir::{HirExpr, HirExprKind, HirStmt, HirType, TypeId};
 use crate::mir::effects::CallTarget;
 use crate::mir::instructions::{MirInst, VReg};
 
@@ -95,6 +95,7 @@ struct Frame<'h> {
 
 pub(super) struct StoredArrayCopyPlanner<'p> {
     pub is_array: &'p dyn Fn(TypeId) -> bool,
+    scalar_projection: &'p dyn Fn(&str, &HirExpr) -> bool,
     /// `reads_param_only(callee, pos, nargs)`.
     pub ro: &'p dyn Fn(&str, usize, usize) -> bool,
     /// For `(callee, arg position)` naming a non-`mut` parameter of an in-module
@@ -207,6 +208,15 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) {
+        // Ignore the unused array in both passes. The proof admits only
+        // leaf initializers, so there are no nested stores to plan.
+        if let HirExprKind::Call { func, args } = &e.kind {
+            if let (HirExprKind::Global(name), [literal]) = (&func.kind, args.as_slice()) {
+                if e.ty == TypeId::I64 && !is_wrap_ctor(func) && (self.scalar_projection)(name, literal) {
+                    return;
+                }
+            }
+        }
         let step = |p: &Option<Vec<Pat>>, s: Pat| -> Option<Vec<Pat>> {
             p.as_ref().map(|p| {
                 let mut p = p.clone();
@@ -503,6 +513,71 @@ impl<'p> StoredArrayCopyPlanner<'p> {
 }
 
 impl<'a> MirLowerer<'a> {
+    /// Read-only callees can return or retain an array. Require a single
+    /// direct i64 projection and check the exact constructor and field types.
+    fn literal_scalar_projection(&self, name: &str, literal: &HirExpr) -> bool {
+        let HirExprKind::StructInit { ty, fields } = &literal.kind else {
+            return false;
+        };
+        if *ty != literal.ty || self.private_dup_overloads.contains_key(name) {
+            return false;
+        }
+        let (Some(f), Some(registry)) = (self.hir_functions_by_name.get(name), self.type_registry) else {
+            return false;
+        };
+        // An injected constructor can observe or retain the array before projection.
+        if !registry.get_type_name(*ty).is_some_and(|name| {
+            self.type_value_kinds.get(name) == Some(&true)
+                && !self.inject_functions.contains_key(&format!("{name}.new"))
+        }) {
+            return false;
+        }
+        let [param] = f.params.as_slice() else { return false };
+        if param.name == "self"
+            || param.ty != *ty
+            || param.is_mutable()
+            || param.inject
+            || f.return_type != TypeId::I64
+            || f.contract.is_some()
+            || !f.generic_params.is_empty()
+            || f.has_suspension
+        {
+            return false;
+        }
+        let [HirStmt::Expr(result) | HirStmt::Return(Some(result))] = f.body.as_slice() else {
+            return false;
+        };
+        let HirExprKind::FieldAccess { receiver, field_index } = &result.kind else {
+            return false;
+        };
+        let Some(HirType::Struct {
+            fields: layout,
+            has_snapshot: false,
+            is_generic_template: false,
+            generic_params,
+            type_bindings,
+            ..
+        }) = registry.get(*ty) else {
+            return false;
+        };
+        result.ty == TypeId::I64
+            && receiver.ty == *ty
+            && matches!(receiver.kind, HirExprKind::Local(0))
+            && generic_params.is_empty()
+            && type_bindings.is_empty()
+            && layout.get(*field_index).is_some_and(|(_, t)| *t == TypeId::I64)
+            && fields.len() == layout.len()
+            && fields.iter().zip(layout).all(|(value, (_, declared))| {
+                if *declared == TypeId::I64 {
+                    value.ty == TypeId::I64 && matches!(value.kind, HirExprKind::Local(_) | HirExprKind::Integer(_))
+                } else {
+                    matches!(value.kind, HirExprKind::Local(_))
+                        && registry.get_array_element(*declared) == Some(TypeId::I64)
+                        && registry.get_array_element(value.ty) == Some(TypeId::I64)
+                }
+            })
+    }
+
     /// The stored array-local values in `body` that need a private copy.
     pub(super) fn plan_stored_array_copies(&self, body: &[HirStmt], param_count: usize) -> HashSet<usize> {
         let Some(registry) = self.type_registry else {
@@ -531,6 +606,7 @@ impl<'a> MirLowerer<'a> {
         };
         let mut planner = StoredArrayCopyPlanner {
             is_array: &is_array,
+            scalar_projection: &|name, literal| self.literal_scalar_projection(name, literal),
             ro: &ro,
             callee_param: &callee_param,
             mut_param: &mut_param,

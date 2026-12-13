@@ -328,11 +328,9 @@ fn h(mut st: St, i: i64) -> i64:
     assert_eq!(copies_in(src, "h"), 0);
 }
 
-/// Re-review h_tempdead: the literal handed to `peek` is a dead temporary,
-/// but a projection-only callee can still return or keep `s.buf` (rv3
-/// `get` / `keep`), so the copy stays (bounded: 40 vs 60 MB, open).
+/// h_tempdead: the only use of this literal reads its independent i64 field.
 #[test]
-fn literal_passed_to_callee_then_source_written_copies() {
+fn literal_passed_to_scalar_projection_needs_no_snapshot() {
     let src = with_p(
         "fn peek(s: P) -> i64:
     s.n
@@ -344,7 +342,28 @@ fn h(i: i64) -> i64:
     a[0]
 ",
     );
-    assert_eq!(copies_in(&src, "h"), 1);
+    assert_eq!(copies_in(&src, "h"), 0);
+}
+
+#[test]
+fn scalar_result_alone_does_not_prove_a_dead_temporary() {
+    for body in ["s.arr[0]", "read_n(s)", "s.arr[0] = 3\n    s.n"] {
+        let src = with_p(&format!(
+            "fn read_n(s: P) -> i64:
+    s.n
+
+fn inspect(s: P) -> i64:
+    {body}
+
+fn h(i: i64) -> i64:
+    var a = [0, 0, 0]
+    val n = inspect(P(arr: a, n: i))
+    a[0] = n
+    a[0]
+"
+        ));
+        assert_eq!(copies_in(&src, "h"), 1, "{body}");
+    }
 }
 
 /// rv3 d2 / d4 / d5: a callee that returns or keeps the stored array must
@@ -615,4 +634,29 @@ fn self_rebinding_does_not_end_the_mutation_scan() {
     rows[0][0]
 ";
     assert_eq!(copies_in(src, "f"), 1);
+}
+
+#[test]
+fn injected_constructor_before_scalar_projection_keeps_snapshot() {
+    let src = "struct P:
+    arr: [i64]
+    n: i64
+
+impl P:
+    static fn new(arr: [i64], n: i64, @inject tag: i64) -> P:
+        P(arr: arr, n: tag)
+
+fn make_tag() -> i64:
+    7
+
+fn peek(s: P) -> i64:
+    s.n
+
+fn h(i: i64) -> i64:
+    var a = [0, 0, 0]
+    val n = peek(P(arr: a, n: i))
+    a[0] = n
+    a[0]
+";
+    assert_eq!(copies_in(src, "h"), 1);
 }
