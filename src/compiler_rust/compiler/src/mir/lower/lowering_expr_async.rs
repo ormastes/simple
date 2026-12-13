@@ -314,7 +314,7 @@ impl<'a> MirLowerer<'a> {
         let text_runtime_available = self.closure_text_borrow_runtime_available();
         let boundary_facts = self
             .struct_releases
-            .then(|| lambda_boundary_facts(params, param_local_indices, body, text_runtime_available.then_some(&self.borrow_summary)));
+            .then(|| lambda_boundary_facts(params, param_local_indices, body, self.borrow_summary.erased_operators_unshadowed(), text_runtime_available.then_some(&self.borrow_summary)));
 
         // A returned closure can pass through any number of aliases. Publish a
         // borrow on the closure itself only when the actual body proves it.
@@ -625,6 +625,7 @@ fn lambda_boundary_facts(
     params: &[(String, TypeId)],
     param_local_indices: &[usize],
     body: &HirExpr,
+    erased_operators_unshadowed: bool,
     borrow: Option<&super::array_move::BorrowSummary>,
 ) -> crate::mir::LambdaBoundaryFacts {
     let consumed_params = params
@@ -634,14 +635,14 @@ fn lambda_boundary_facts(
             // The boxed entry decodes the box (`unbox_arg`): the body only
             // ever sees the raw double.
             TypeId::F64 => true,
-            TypeId::ANY => any_param_only_in_arithmetic(body, *local),
+            TypeId::ANY => erased_operators_unshadowed && any_param_only_in_arithmetic(body, *local),
             _ => false,
         })
         .collect();
     let fresh_result = match body.ty {
         // `box_result` boxes the raw result: a box nothing else has seen.
         TypeId::F64 => true,
-        TypeId::ANY => {
+        TypeId::ANY if erased_operators_unshadowed => {
             let stmts = [crate::hir::HirStmt::Expr(body.clone())];
             super::array_move::return_leaves(&stmts)
                 .is_some_and(|leaves| !leaves.is_empty() && leaves.iter().all(|leaf| is_fresh_arithmetic(leaf)))

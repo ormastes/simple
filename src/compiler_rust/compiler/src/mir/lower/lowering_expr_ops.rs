@@ -1227,7 +1227,7 @@ impl<'a> MirLowerer<'a> {
         right_reg: VReg,
         boxed: Option<VReg>,
     ) -> MirLowerResult<VReg> {
-        let release = self.struct_releases;
+        let release = self.struct_releases && self.borrow_summary.erased_operators_unshadowed();
         let fresh_operand = |expr: &HirExpr| {
             expr.ty == TypeId::ANY
                 && matches!(

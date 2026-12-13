@@ -685,6 +685,7 @@ pub(crate) struct BorrowSummary {
     /// Todo 1125: names a co-compiled function may take over from a builtin
     /// (`shadows`). Set for every module, whatever the lane.
     co_compiled: HashSet<String>,
+    erased_operator_shadow: bool,
     /// Todo 611: functions and `T.m` methods whose struct/class parameter
     /// at a position is only borrowed (`object_borrow::compute_object_borrows`).
     /// Kept apart from `params`: no array verdict and no `contains` answer
@@ -746,6 +747,11 @@ impl BorrowSummary {
     /// `string.m` (a text receiver's `s.m()` may bind to it).
     pub(crate) fn set_co_compiled(&mut self, functions: &[HirFunction]) {
         self.co_compiled = co_compiled_names(functions);
+        self.erased_operator_shadow = crate::mir::ERASED_FLOAT_OPERATORS.iter().any(|name| self.shadows(name));
+    }
+
+    pub(crate) fn erased_operators_unshadowed(&self) -> bool {
+        !self.erased_operator_shadow
     }
 
     /// Todo 1125: a builtin or text-method `name` some co-compiled function

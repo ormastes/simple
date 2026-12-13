@@ -128,3 +128,62 @@ fn jit_loop_over_erased_float_and_optional_float_does_not_leak_heap_floats() {
         live_after - live_before
     );
 }
+
+const REPLACED_ADD: &str = r#"fn rt_any_add(x: any, y: any) -> any:
+    x
+
+fn read_add(x: any) -> any:
+    x + x
+
+fn direct() -> any:
+    read_add(7.5)
+
+fn main() -> i64:
+    val add = \x: x + x
+    val values: [f64] = [1.5, 3.5]
+    val mapped = values.map(add)
+    if mapped[0] == 1.5 and direct() == 7.5: 1 else: 0
+"#;
+
+#[test]
+fn replaced_add_keeps_erased_arguments_and_callback_results_borrowed() {
+    let module = lower(REPLACED_ADD).expect("lower source-defined erased add");
+    let direct = module.functions.iter().find(|f| f.name == "direct").unwrap();
+    assert!(direct.blocks.iter().flat_map(|b| &b.instructions).all(|inst|
+        !matches!(inst, MirInst::Call { target, .. } if target.name() == "rt_float_unscoped_token")));
+    let main = module.functions.iter().find(|f| f.name == "main").unwrap();
+    assert!(!main.lambda_boundary_facts.is_empty());
+    assert!(main.lambda_boundary_facts.values().all(|facts|
+        !facts.fresh_result && !facts.consumed_params.iter().any(|&consumed| consumed)), "{:?}", main.lambda_boundary_facts);
+
+    let mut jit = JitCompiler::new_static().unwrap();
+    jit.compile_module(&module).unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 1);
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn replaced_add_links_to_c_and_preserves_its_result() {
+    use std::path::Path;
+    use std::process::Command;
+    use simple_compiler::codegen::Codegen;
+
+    let module = lower(REPLACED_ADD).unwrap();
+    let mut codegen = Codegen::new().unwrap();
+    codegen.set_entry_module(true);
+    let dir = tempfile::tempdir().unwrap();
+    let object = dir.path().join("main.o");
+    fs::write(&object, codegen.compile_module(&module).unwrap()).unwrap();
+    let entry = dir.path().join("entry.c");
+    fs::write(&entry, "#include <stdint.h>\nextern int64_t spl_main(void);\nint main(void) { return spl_main() != 1; }\n").unwrap();
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let binary = dir.path().join("replaced-add");
+    let link = Command::new("clang")
+        .args(["-std=gnu11", "-O1", "-ffunction-sections", "-fdata-sections", "-no-pie"])
+        .arg(object).arg(entry).arg(runtime.join("runtime_native.c")).arg(runtime.join("runtime_legacy_core.c"))
+        .args(["-Wl,--gc-sections", "-Wl,--allow-multiple-definition", "-lm", "-lpthread", "-o"])
+        .arg(&binary).output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let result = Command::new(binary).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}

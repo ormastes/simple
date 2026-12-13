@@ -58,3 +58,10 @@ pub use simple_parser::Visibility;
 /// carries that vtable). Codegen emits a named diagnostic + trap instead of
 /// dispatching; see bug jit_game2d_backend_method_dispatch_sigsegv_2026-07-02.
 pub const DUCK_DISPATCH_UNSUPPORTED_SLOT: u32 = u32::MAX;
+
+/// Erased float proofs rely on these operators consuming their inputs and
+/// arithmetic results never aliasing them. User-defined providers need neither.
+pub(crate) const ERASED_FLOAT_OPERATORS: &[&str] = &[
+    "rt_any_add", "rt_any_sub", "rt_any_mul", "rt_any_div", "rt_any_mod",
+    "rt_any_lt", "rt_any_le", "rt_any_gt", "rt_any_ge", "rt_native_eq", "rt_native_neq",
+];

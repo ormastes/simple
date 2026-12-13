@@ -3742,7 +3742,7 @@ impl<'a> MirLowerer<'a> {
             let read_only = super::array_move::compute_read_only_params(&hir.functions, &self.borrow_summary);
             self.borrow_summary.set_read_only_params(read_only);
         }
-        if self.struct_releases && hir.aop_advices.is_empty() {
+        if self.struct_releases && hir.aop_advices.is_empty() && self.borrow_summary.erased_operators_unshadowed() {
             let this = &self;
             let non_escaping = super::array_move::compute_non_escaping_any_params(&hir.functions, &|name: &str| {
                 this.extern_fn_name_set.contains(name)
