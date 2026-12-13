@@ -467,3 +467,16 @@ Two fixture comparisons exposed and verified scanner repairs:
   and one stale finding. The shifted-loop fixture now reports neither.
 
 The actual release gate tally is unchanged after the scanner repair.
+
+## 2026-12-13 · Tab-indented source and baseline tightening
+
+A tab before a loop produced an empty key. A tab before a substring call
+hid the call from the prose filter. Normalizing tabs before TSV encoding
+preserves both keys. The regression in
+`test/01_unit/scripts/check_cpu_hotloop_search_status_test.shs` exercises
+both cases and verifies that search failures still stop the gate.
+
+Removed the absent software pixel-count loop from the baseline and reduced
+the duplicated circle-loop allowance from two to one. The release scan now
+counts 150 findings against 139 allowed, with zero stale entries. All 11
+new findings remain visible and the issue stays open.
