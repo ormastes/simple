@@ -7,6 +7,8 @@
 
 @unsafe(reason: "raw libc heap allocation ABI; zero means failure", capabilities: [ffi, raw_ptr])
 extern fn malloc(size: i64) -> i64
+@unsafe(reason: "libc resize ABI; on failure the caller retains its original input-line buffer", capabilities: [ffi, raw_ptr])
+extern fn realloc(ptr: i64, size: i64) -> i64
 @unsafe(reason: "raw libc zeroed heap allocation ABI; zero means failure", capabilities: [ffi, raw_ptr])
 extern fn calloc(count: i64, size: i64) -> i64
 @unsafe(reason: "raw libc owned heap-pointer release ABI", capabilities: [ffi, raw_ptr])
@@ -299,8 +301,11 @@ pub fn rt_terminal_get_size() -> i64:
     pair
 
 fn _core_term_read_eintr_retry(fd: i64, ptr: i64, count: i64) -> i64:
+    return _core_term_read_with_retry_limit(fd, ptr, count, 64)
+
+fn _core_term_read_with_retry_limit(fd: i64, ptr: i64, count: i64, limit: i64) -> i64:
     var attempt = 0
-    while attempt < 64:
+    while limit < 0 or attempt < limit:
         val n = _sffi_core_term_read(fd, ptr, count)
         if n >= 0:
             return n
@@ -314,8 +319,50 @@ fn _core_term_read_eintr_retry(fd: i64, ptr: i64, count: i64) -> i64:
         val err_code = b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216)
         if err_code != 4:
             return n
-        attempt = attempt + 1
+        if limit >= 0:
+            attempt = attempt + 1
     -1
+
+# Hosted text? ABI: return a tagged string, including a real empty line,
+# or nil (3) on EOF with no data or a read/allocation error. Reading one
+# byte at a time leaves subsequent bytes available to other stdin readers.
+@allow(primitive_api)
+pub fn rt_stdin_read_line() -> i64:
+    val scratch = _sffi_core_term_malloc(1)
+    if scratch == 0:
+        return 3
+    var data: i64 = 0
+    var length: i64 = 0
+    var capacity: i64 = 0
+    var result: i64 = 3
+    while true:
+        val n = _core_term_read_with_retry_limit(0, scratch, 1, -1)
+        if n <= 0:
+            if n == 0 and length > 0:
+                result = _sffi_core_term_rt_string_new(data, length)
+            break
+        val byte = _sffi_core_term_load_u8(scratch, 0)
+        if byte == 10:
+            if length > 0:
+                if _sffi_core_term_load_u8(data, length - 1) == 13:
+                    length = length - 1
+            result = _sffi_core_term_rt_string_new(data, length)
+            break
+        if length == capacity:
+            if capacity > 4611686018427387903:
+                break
+            val next_capacity = if capacity == 0: 256 else: capacity * 2
+            val next = unsafe(capabilities: [ffi, raw_ptr]): realloc(data, next_capacity)
+            if next == 0:
+                break
+            data = next
+            capacity = next_capacity
+        _sffi_core_term_store_u8(data, length, byte)
+        length = length + 1
+    # rt_string_new copies the bytes and registers the new owner in its scope.
+    _sffi_core_term_free(data)
+    _sffi_core_term_free(scratch)
+    return result
 
 @allow(primitive_api)
 pub fn rt_stdin_read_byte() -> i64:
