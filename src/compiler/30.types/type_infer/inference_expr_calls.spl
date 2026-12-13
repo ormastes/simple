@@ -77,7 +77,7 @@ impl HmInferContext:
         val in_fn = if self.current_fn_name != "": " (in `{self.current_fn_name}`)" else: ""
         "E-OPTION-ARG: optional value of type '{found_name}' passed to the non-optional parameter type '{self.nil_compare_type_name(declared)}'{where_}{in_fn} without a presence guard; guard it (`if val v = x`, `if not x.?: return`), supply a default with `??`, or declare the parameter optional"
 
-    me classify_option_arg_error(err: TypeInferError, expected_param: HirType, callee_name: text) -> TypeInferError:
+    me classify_option_arg_error(arg: HirExpr, err: TypeInferError, expected_param: HirType, callee_name: text) -> TypeInferError:
         match err:
             case TypeInferError.Mismatch(declared, found, span):
                 val f = self.resolve(found)
@@ -90,7 +90,18 @@ impl HmInferContext:
                 # `d` is the declared side of the reported mismatch; it is the
                 # parameter type itself only for a top-level mismatch.
                 if found_is_optional and param_tag != "" and self.option_arg_kind_tag(d) == param_tag:
-                    return TypeInferError.Other(self.option_arg_message(f, p, callee_name), span)
+                    val message = self.option_arg_message(f, p, callee_name)
+                    val id = match arg.kind:
+                        case Var(sym): sym.id
+                        case NamedVar(sym, _): sym.id
+                        case _: -1
+                    if self.optional_payload_symbols.contains_key(id):
+                        match f.kind:
+                            case Optional(inner):
+                                if self.option_arg_kind_tag(inner) == param_tag:
+                                    return TypeInferError.Other("[enum payload] " + message, span)
+                            case _: pass
+                    return TypeInferError.Other(message, span)
                 err
             case _: err
 
@@ -152,7 +163,7 @@ impl HmInferContext:
                                 Ok(expected_param)
                             case Err(e):
                                 if classify_option_arg:
-                                    Err(self.classify_option_arg_error(e, expected_param, callee_name))
+                                    Err(self.classify_option_arg_error(arg.value, e, expected_param, callee_name))
                                 else:
                                     Err(e)
                     else:
