@@ -72,6 +72,25 @@ fn pinned_array_membership() {
 
 #[cfg(target_os = "linux")]
 fn pinned_array_fixture(fixture: &str, expected: &str) {
+    let path = PathBuf::from("test/fixtures/native").join(fixture).join("main.spl");
+    let (_temporary, executable) = compile_pinned(&path);
+    let run = std::process::Command::new(executable).output().unwrap();
+    assert!(run.status.success(), "pinned failure mask: {}", run.status);
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pinned_zero_divisor() {
+    let path = std::path::Path::new("test/02_integration/compiler/hosted_simple_core_arithmetic/main.spl");
+    let (_temporary, executable) = compile_pinned(path);
+    let check = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..").join(path.with_file_name("check.shs"));
+    let status = std::process::Command::new("sh").arg(check).arg(executable).status().unwrap();
+    assert!(status.success(), "hosted arithmetic contract failed: {status}");
+}
+
+#[cfg(target_os = "linux")]
+fn compile_pinned(relative: &std::path::Path) -> (tempfile::TempDir, PathBuf) {
     use simple_common::target::NativeCodegenBackend;
     use simple_compiler::linker::NativeBinaryOptions;
     use simple_compiler::pipeline::CompilerPipeline;
@@ -98,12 +117,28 @@ fn pinned_array_fixture(fixture: &str, expected: &str) {
         .output(&executable)
         .backend(NativeCodegenBackend::Cranelift);
     options.select_core_c_capsule(&capsule).expect("verified C capsule");
-    let source = repo.join("test/fixtures/native").join(fixture).join("main.spl");
+    let source = repo.join(relative);
     CompilerPipeline::new()
         .unwrap()
         .compile_file_to_native_binary(&source, &executable, Some(options))
         .expect("compile against pinned C runtime");
-    let run = Command::new(executable).output().unwrap();
-    assert!(run.status.success(), "pinned failure mask: {}", run.status);
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+    (temporary, executable)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_zero_divisor_has_no_reporter_relocation() {
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
+    use simple_compiler::codegen::Codegen;
+    let source = "pub fn arithmetic(d: i64) -> i64:\n    126 / d + 127 % d\n";
+    let ast = Parser::new(source).parse().unwrap();
+    let module = mir::lower_to_mir(&hir::lower(&ast).unwrap()).unwrap();
+    let bytes = Codegen::new().unwrap().compile_module(&module).unwrap();
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    assert!(file.symbols().any(|s| s.is_definition() && s.name().ok() == Some("arithmetic")));
+    for (_, relocation) in file.sections().flat_map(|section| section.relocations()) {
+        if let RelocationTarget::Symbol(index) = relocation.target() {
+            assert_ne!(file.symbol_by_index(index).unwrap().name().unwrap(), "rt_trap_div_zero");
+        }
+    }
 }

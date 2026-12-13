@@ -333,7 +333,13 @@ pub(crate) fn compile_binop<M: Module>(
         && crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).is_some()
     {
         crate::codegen::jit_sandbox::emit_div_zero_guard(builder, ctx.module.isa().default_call_conv(), rhs);
-    } else if !is_float && matches!(op, BinOp::Div | BinOp::Mod) && jit_reports_runtime_errors(ctx) {
+    } else if !is_float
+        && matches!(op, BinOp::Div | BinOp::Mod)
+        && (jit_reports_runtime_errors(ctx)
+            || (!ctx.baremetal && ctx.runtime_funcs.contains_key(crate::codegen::closure_abi::PINNED_GETTER)))
+    {
+        // Only verified C capsules register PINNED_GETTER. A declared trap import alone
+        // does not imply a linked runtime. Keep standalone objects runtime-free.
         // A zero divisor is a runtime error, as on the interpreter. Without
         // the check aarch64 `sdiv`/`udiv` answer 0 and the program runs on,
         // and a divisor folded to a constant 0 traps with SIGILL.
