@@ -109,15 +109,17 @@ assert_readdir_on_root_is_stable(mt, "/nvfs")
 <details>
 <summary>Executable SPipe</summary>
 
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
+The fixture mounts a fresh NVFS volume, creates an empty `/nvfs/README.TXT`
+and closes the creation handle. The scenario reopens the file read-only.
 
 ```simple
 # @req REQ-SSPEC-INTEGRATION
 step("open on an NVFS path returns a valid handle")
 # evidence(protocol_json): asserted result fields below are the complete typed oracle
-val mt = make_nvfs_mounted()
-assert_open_returns_handle(mt, "/nvfs/README.TXT")
+var mt = make_nvfs_with_readme()
+val handle = mt.open("/nvfs/README.TXT", OpenFlags.read_only()).unwrap()
+expect(handle.id > 0).to_equal(true)
+mt.close(handle).unwrap()
 ```
 
 </details>
@@ -130,15 +132,17 @@ assert_open_returns_handle(mt, "/nvfs/README.TXT")
 <details>
 <summary>Executable SPipe</summary>
 
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
+The fixture mounts a fresh NVFS volume, creates an empty `/nvfs/README.TXT`
+and closes the creation handle. The scenario reopens the file read-only.
 
 ```simple
 # @req REQ-SSPEC-INTEGRATION
 step("read on NVFS returns empty content rather than erroring")
 # evidence(protocol_json): asserted result fields below are the complete typed oracle
-val mt = make_nvfs_mounted()
-assert_read_returns_empty_or_better(mt, "/nvfs/README.TXT")
+var mt = make_nvfs_with_readme()
+val handle = mt.open("/nvfs/README.TXT", OpenFlags.read_only()).unwrap()
+expect(mt.read(handle, 13).unwrap()).to_equal("")
+mt.close(handle).unwrap()
 ```
 
 </details>
