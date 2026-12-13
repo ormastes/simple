@@ -378,3 +378,32 @@ Fixture `test/fixtures/native_rc_level3_gaps/main.spl` and spec
 They run under MallocScribble / MallocGuardEdges: a displaced-element count
 drop, a discarded generic result that stays balanced, pop, `a[i] = a[j]`, a
 param array set in a callee, a slice copy, and nested lambdas.
+
+### 2026-12-14: `[u8]` scratch arrays counted at stage 3 (`char_from_code`)
+
+Cause: a `var b: [u8] = []` lowers to `rt_byte_array_new` and its pushes to
+`rt_typed_bytes_u8_push` (packed bytes), not `rt_array_new` / `rt_array_push`.
+Neither name was in the stage-3 sets, so the array was never an rc root
+(`rt_rc_count` = -1). The push and the `rt_bytes_to_text` call were treated
+as escapes. Fix (`rc_retain_v1.spl`):
+- `rt_byte_array_new` is a fresh birth;
+- `rt_typed_bytes_u8_push` is an array receiver (it stores an int byte);
+- `rt_bytes_to_text` borrows its array. Its C (`runtime_native.c`,
+  `runtime.c`) and Rust bodies all copy the bytes.
+
+A byte-packed array has no rc children (`core_rc_child_count` is 0), so a
+shallow release frees only the array.
+
+Peak RSS at flag 3, `char_from_codepoint` loop, MallocScribble, output
+unchanged:
+
+| loop | before | after |
+|---|---|---|
+| ASCII 1M / 2M | 71.5 / 139 MB | 1.6 / 1.6 MB |
+| U+4E2D 1M / 2M | 124 / 240 MB | 56 / 108 MB |
+
+The CJK loop still leaks the `[i64]` that `utf8_encode_one` returns as an
+array literal (~56 B/call). That gap is open. Spec:
+`test/01_unit/compiler/mir/native_rc_level3_bytes_spec.spl`, fixture
+`test/fixtures/native_rc_level3_bytes/main.spl`. With the old compiler the
+fixture prints `born=-1`.
