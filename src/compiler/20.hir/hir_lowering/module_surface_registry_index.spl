@@ -5,7 +5,7 @@ use compiler.common.library_mode_policy_v1.{library_mode_generic_import_v1, libr
 
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName, ModuleSurfaceConst, module_surface_allocate_generation, module_surface_export_origin_index_position, module_surface_declaration_authority_lookup_typed_v1, module_surface_authority_category_v1, module_surface_name_position, module_surface_parser_types_equal}
 use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_named_dependencies}
-use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_logical_name_from_path, module_surface_fold_std_alias, module_surface_package_name_from_name}
+use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_logical_name_from_path, module_surface_fold_std_alias, module_surface_package_name_from_name, module_surface_scv_snapshot_split_v1}
 use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_hex_limb, module_surface_semantic_state, module_surface_semantic_mix, module_surface_semantic_finish}
 use compiler.common.cache.native_resolution_trace.{NativeResolutionProbeV1, NativeResolutionTraceV1}
 use compiler.common.module_path_naming.{module_relative_name_from_path, module_source_relative_path}
@@ -840,7 +840,7 @@ fn module_surface_resolve_export_sibling_key(
                 val candidate_index = module_surface_registry_index(registry, candidate)
                 if candidate_index >= 0 and candidate_index < registry.surfaces.len():
                     val candidate_path = registry.surfaces[candidate_index].canonical_path
-                    if candidate_path == init_sibling_stem + ".spl" or candidate_path == init_sibling_stem + "/__init__.spl":
+                    if module_surface_same_source_path_v1(candidate_path, init_sibling_stem + ".spl") or module_surface_same_source_path_v1(candidate_path, init_sibling_stem + "/__init__.spl"):
                         return candidate
     val registry_package = module_surface_package_name_from_name(
         surface.preferred_registry_name)
@@ -871,7 +871,7 @@ fn module_surface_resolve_export_sibling_key(
             if target_index < 0 or target_index >= registry.surfaces.len():
                 return ""
             val target_path = registry.surfaces[target_index].canonical_path
-            if target_path != sibling_file and target_path != sibling_package:
+            if not module_surface_same_source_path_v1(target_path, sibling_file) and not module_surface_same_source_path_v1(target_path, sibling_package):
                 return ""
         # The whole-item route passes `severity.Severity` here: its stem
         # `<dir>/severity/Severity` never exists, so the check above passed
@@ -885,9 +885,48 @@ fn module_surface_resolve_export_sibling_key(
                 val first_index = module_surface_registry_index(registry, target_name)
                 if first_index < 0 or first_index >= registry.surfaces.len():
                     return ""
-                if not registry.surfaces[first_index].canonical_path.starts_with(sibling_dir + "/"):
+                if not module_surface_path_under_dir_v1(registry.surfaces[first_index].canonical_path, sibling_dir):
                     return ""
     target_name
+
+# Comparable spellings of two paths. Admitted roots include both the SCV
+# snapshot and the checkout, so an `__init__` and its true sibling can be
+# registered under different roots. Root-relative keys are used only when both
+# sides provably name ONE tree: the same snapshot root, or a snapshot and a
+# checkout path under that snapshot's own checkout root. Anything else (another
+# checkout, another revision, a bare scv-revision root with no checkout) keeps
+# the normalized full paths, so the comparison fails closed.
+fn _msri_root_rel_pair_v1(a: text, b: text) -> (text, text):
+    val na = a.replace("\\", "/")
+    val nb = b.replace("\\", "/")
+    val (checkout_a, snapshot_a, rel_a) = module_surface_scv_snapshot_split_v1(na)
+    val (checkout_b, snapshot_b, rel_b) = module_surface_scv_snapshot_split_v1(nb)
+    if rel_a != "" and rel_b != "":
+        if snapshot_a == snapshot_b:
+            return (rel_a, rel_b)
+        return (na, nb)
+    if rel_a != "" and checkout_a != "" and nb.starts_with(checkout_a + "/"):
+        return (rel_a, nb.substring(checkout_a.byte_len() + 1))
+    if rel_b != "" and checkout_b != "" and na.starts_with(checkout_b + "/"):
+        return (na.substring(checkout_b.byte_len() + 1), rel_b)
+    (na, nb)
+
+# reason: canonical_path is the registry's own text path field; these compare two
+# such paths, so a domain path type would wrap the same text on both sides.
+@allow(primitive_api)
+pub fn module_surface_same_source_path_v1(a: text, b: text) -> bool:
+    if a == b:
+        return true
+    val (key_a, key_b) = _msri_root_rel_pair_v1(a, b)
+    key_a == key_b
+
+# reason: same text canonical_path inputs as module_surface_same_source_path_v1.
+@allow(primitive_api)
+pub fn module_surface_path_under_dir_v1(path: text, dir: text) -> bool:
+    if path.starts_with(dir + "/"):
+        return true
+    val (key_path, key_dir) = _msri_root_rel_pair_v1(path, dir)
+    key_path.starts_with(key_dir + "/")
 
 # Diagnostic for the class-A residual: the fail-closed check above runs in
 # source but the Stage 2 file worker still froze `export severity.Severity`
@@ -1134,13 +1173,12 @@ pub(package) fn module_surfaces_freeze(
                         else:
                             module_surface_resolve_export_sibling_key(registry, surface, source_name)
                         if whole_target != "":
-                            _msri_trace_init_export_route_v1(registry, surface, export_item, whole_target,
-                                module_surface_registry_index(registry, whole_target))
+                            val whole_target_index = module_surface_registry_index(registry, whole_target)
+                            _msri_trace_init_export_route_v1(registry, surface, export_item, whole_target, whole_target_index)
                             export_route_sources = export_route_sources.push(source_name)
                             export_route_locals = export_route_locals.push("")
                             export_route_target_names = export_route_target_names.push(whole_target)
-                            export_route_target_indices = export_route_target_indices.push(
-                                module_surface_registry_index(registry, whole_target))
+                            export_route_target_indices = export_route_target_indices.push(whole_target_index)
                             export_route_is_glob = export_route_is_glob.push(true)
                             continue
                     if source_name.contains("."):
