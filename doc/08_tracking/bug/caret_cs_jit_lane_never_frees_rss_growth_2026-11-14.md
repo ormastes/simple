@@ -257,3 +257,34 @@ Prerequisites before Stage 1 (retain-only) is meaningful:
    `free_returned_structs`) that emits `rt_rc_retain` at Copy / param / field-store /
    push / element-read / capture / return, with a spec asserting `rt_rc_count` rises per
    alias kind.
+
+## Status 2026-12-13: native text/array RC, opt-in (`SIMPLE_NATIVE_TEXT_RC`)
+
+The flag is folded into `native_build_cache_scope_key`, so flag-on and flag-off
+objects never share a cache entry.
+
+- `=1`: stage 1 retains at copy sites (PRs #16619 main, #16620 release).
+- `=2`: stage 2 releases text on overwrite and at return (#16626 main). Fresh
+  producers are shared at birth.
+- `=3`: stage 3 also counts arrays from creation (rt_array_new, array literals,
+  rt_strcat_tagged). An array receiver call borrows its array.
+  - push/set/insert retain the stored element.
+  - Release is shallow: at 0 the root is freed and its rc-root children lose one
+    count.
+- Since stage 3, every local of a counted type is a holder, temporaries
+  included. Stage 2 counted only `var` locals, so a `val` alias could be freed
+  by an overwrite of its source. Erased-type locals retain when they are stored
+  or returned.
+
+macOS arm64, peak RSS, flag 0 vs 3:
+
+| Repro | flag 0 | flag 3 |
+|---|---|---|
+| to_string, 1M | 54.9 MB | 1.6 MB |
+| to_string, 2M | 106 MB | 1.6 MB |
+| [text] rows, 20k | 54.5 MB | 1.9 MB |
+| [text] rows, 40k | 105 MB | 1.9 MB |
+
+Hello world, read-after-array-death and src/app/info give identical output with
+the flag on and off. `cs` is still built without the flag; turning it on is the
+next step.

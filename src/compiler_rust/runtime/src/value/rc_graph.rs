@@ -293,11 +293,48 @@ pub extern "C" fn rt_rc_retain_value(value: RuntimeValue) -> i64 {
     rt_rc_retain(value) as i64
 }
 
-/// Compiler-emitted release (native LLVM `rc_text_release_v1`).
-/// Twin of `rt_rc_release_value` in runtime_native.c.
+/// Compiler-emitted release (native LLVM `rc_text_release_v1`). SHALLOW: at
+/// count 0 frees the root and drops one count from each rc-root child
+/// (cascading); a non-root child is never freed (it may have an uncounted
+/// holder). Twin of `rt_rc_release_value` in runtime_native.c.
 #[no_mangle]
 pub extern "C" fn rt_rc_release_value(value: RuntimeValue) -> i64 {
-    rt_rc_release(value) as i64
+    if node_kind(value).is_none() {
+        return 0;
+    }
+    let mut guard = RC_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let table = guard.get_or_insert_with(HashMap::new);
+    let Some(rc) = table.get_mut(&addr(value)) else { return 0 };
+    *rc -= 1;
+    if *rc > 0 {
+        return 1;
+    }
+    table.remove(&addr(value));
+    let mut dead = vec![value];
+    let mut k = 0;
+    while k < dead.len() {
+        // A corrupt header leaks the remainder rather than freeing it.
+        let Some(children) = rc_graph_children(dead[k]) else { break };
+        for kid in children {
+            if node_kind(kid).is_none() {
+                continue;
+            }
+            let a = addr(kid);
+            if let Some(krc) = table.get_mut(&a) {
+                *krc -= 1;
+                if *krc == 0 {
+                    table.remove(&a);
+                    dead.push(kid);
+                }
+            }
+        }
+        k += 1;
+    }
+    drop(guard);
+    for node in dead {
+        rc_graph_free(node);
+    }
+    1
 }
 
 /// Compiler-emitted birth of a proven-fresh runtime string: rc root with
@@ -305,7 +342,7 @@ pub extern "C" fn rt_rc_release_value(value: RuntimeValue) -> i64 {
 /// `rt_rc_share_fresh_value` in runtime_native.c.
 #[no_mangle]
 pub extern "C" fn rt_rc_share_fresh_value(value: RuntimeValue) -> i64 {
-    if node_kind(value) != Some(HeapObjectType::String) {
+    if !matches!(node_kind(value), Some(HeapObjectType::String | HeapObjectType::Array)) {
         return 0;
     }
     if with_table(|table| table.contains_key(&addr(value))) {
