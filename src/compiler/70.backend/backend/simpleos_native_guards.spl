@@ -268,41 +268,54 @@ fn _elf_scan_symtab_names_v1(obj_path: text, want_weak_empty: bool) -> (bool, [t
             val sym_off = if elf32: elf_read_u32_le(bytes, base + 16) else: elf_read_u64_le(bytes, base + 24)
             val sym_size = if elf32: elf_read_u32_le(bytes, base + 20) else: elf_read_u64_le(bytes, base + 32)
             val link = if elf32: elf_read_u32_le(bytes, base + 24) else: elf_read_u32_le(bytes, base + 40)
-            if link > 0 and link < shnum and sym_off >= 0 and sym_size >= 0 and sym_off + sym_size <= bytes.len():
-                val str_base = shoff + link * shdr_size
-                if elf_read_u32_le(bytes, str_base + 4) == SHT_STRTAB:
-                    val str_off = if elf32: elf_read_u32_le(bytes, str_base + 16) else: elf_read_u64_le(bytes, str_base + 24)
-                    val str_size = if elf32: elf_read_u32_le(bytes, str_base + 20) else: elf_read_u64_le(bytes, str_base + 32)
-                    val str_sec = ElfSectionHeader(sh_name: 0, sh_type: SHT_STRTAB, sh_flags: 0, sh_addr: str_off, sh_size: str_size, sh_info: 0)
-                    val strtab = elf_parse_string_table(bytes, str_sec)
-                    val count = sym_size / sym_entry_size
-                    var si: i64 = 0
-                    while si < count:
-                        val sb = sym_off + si * sym_entry_size
-                        val st_shndx = if elf32: elf_read_u16_le(bytes, sb + 14) else: elf_read_u16_le(bytes, sb + 6)
-                        if st_shndx != SHN_UNDEF:
-                            val st_info = if elf32: (bytes[sb + 12] as i64) else: (bytes[sb + 4] as i64)
-                            val binding = (st_info >> 4) & 0xf
-                            val sym_type = st_info & 0xf
-                            val st_size = if elf32: elf_read_u32_le(bytes, sb + 8) else: elf_read_u64_le(bytes, sb + 16)
-                            val keep = if want_weak_empty:
-                                binding == STB_WEAK and st_size == 0
-                            else:
-                                binding != STB_WEAK and sym_type != STT_SECTION and sym_type != 4
-                            if keep:
-                                val st_name = elf_read_u32_le(bytes, sb)
-                                match elf_strtab_get(strtab, st_name):
-                                    case Ok(raw_name):
-                                        var name = raw_name
-                                        val vat = name.find("@@")
-                                        if vat > 0:
-                                            name = name.substring(0, vat)
-                                        if name != "" and not seen.has(name):
-                                            seen[name] = true
-                                            names.push(name)
-                                    case Err(_):
-                                        return (false, [])
-                        si = si + 1
+            # An unreadable table cannot prove that there are no weak stubs.
+            # Use subtraction for bounds so a wrapping end cannot look valid.
+            val stride = if elf32: elf_read_u32_le(bytes, base + 36) else: elf_read_u64_le(bytes, base + 56)
+            if link <= 0 or link >= shnum or stride != sym_entry_size or sym_size < sym_entry_size or sym_size % sym_entry_size != 0:
+                return (false, [])
+            if sym_off < 0 or sym_off > bytes.len() or sym_size > bytes.len() - sym_off:
+                return (false, [])
+            val str_base = shoff + link * shdr_size
+            if elf_read_u32_le(bytes, str_base + 4) != SHT_STRTAB:
+                return (false, [])
+            val str_off = if elf32: elf_read_u32_le(bytes, str_base + 16) else: elf_read_u64_le(bytes, str_base + 24)
+            val str_size = if elf32: elf_read_u32_le(bytes, str_base + 20) else: elf_read_u64_le(bytes, str_base + 32)
+            if str_off < 0 or str_size <= 0 or str_off > bytes.len() or str_size > bytes.len() - str_off:
+                return (false, [])
+            if bytes[str_off] != 0 or bytes[str_off + str_size - 1] != 0:
+                return (false, [])
+            val str_sec = ElfSectionHeader(sh_name: 0, sh_type: SHT_STRTAB, sh_flags: 0, sh_addr: str_off, sh_size: str_size, sh_info: 0)
+            val strtab = elf_parse_string_table(bytes, str_sec)
+            val count = sym_size / sym_entry_size
+            var si: i64 = 0
+            while si < count:
+                val sb = sym_off + si * sym_entry_size
+                val st_shndx = if elf32: elf_read_u16_le(bytes, sb + 14) else: elf_read_u16_le(bytes, sb + 6)
+                if st_shndx != SHN_UNDEF:
+                    val st_info = if elf32: (bytes[sb + 12] as i64) else: (bytes[sb + 4] as i64)
+                    val binding = (st_info >> 4) & 0xf
+                    val sym_type = st_info & 0xf
+                    val st_size = if elf32: elf_read_u32_le(bytes, sb + 8) else: elf_read_u64_le(bytes, sb + 16)
+                    val keep = if want_weak_empty:
+                        binding == STB_WEAK and st_size == 0
+                    else:
+                        binding != STB_WEAK and sym_type != STT_SECTION and sym_type != 4
+                    if keep:
+                        val st_name = elf_read_u32_le(bytes, sb)
+                        if st_name < 0 or st_name >= str_size:
+                            return (false, [])
+                        match elf_strtab_get(strtab, st_name):
+                            case Ok(raw_name):
+                                var name = raw_name
+                                val vat = name.find("@@")
+                                if vat > 0:
+                                    name = name.substring(0, vat)
+                                if name != "" and not seen.has(name):
+                                    seen[name] = true
+                                    names.push(name)
+                            case Err(_):
+                                return (false, [])
+                si = si + 1
         i = i + 1
     (true, names)
 
