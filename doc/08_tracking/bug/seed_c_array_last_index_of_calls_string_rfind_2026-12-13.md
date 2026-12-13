@@ -30,3 +30,25 @@ To reproduce from src/compiler_rust, run
 `cargo test --offline -p simple-compiler --test array_last_index_of_jit pinned_reverse_lookup`.
 By default the test builds a fresh capsule. This run selected the separately
 built capsule with SIMPLE_REVERSE_TEST_CAPSULE.
+
+## AArch64 verification
+
+A fresh Linux AArch64 seed and C capsule built at release merge
+`70b4c6cd5817d21f3ae7bdba7c02158055caf74e` produced
+`integer_index=2 float_index=2` on the original duplicate-element fixture.
+Both wrappers box the needle, call `rt_array_last_index_of`, and return its raw
+index directly. The official reverse fixture printed `array-last-index-of PASS`.
+The capsule producer passed 77 checks, and each link used a byte-identical
+snapshot of the selected archive.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Seed executable | `7987e098799c4f8febccfe6aa2e12209b184b53166dad5c80dca71ea3dbf0523` |
+| C archive | `60a460465f82f54d30abd75a52cc1357262aede2e3d19862e5939744a3df16db` |
+| Duplicate-element executable | `05535faa5484c02a6020839fd15660b67a993326f4b15d44c3898deb6b6c8b10` |
+
+The original contextual fixture (SHA-256
+`ac2d589032261d2159bb9c9ae891f1d9e87cea1b66c78c686cf1ea417ebd71af`)
+advanced from exit 5 at reverse lookup to exit 0. The expanded fixture at
+`a161825c6629bc74056377566cecc106ad5b760b` exited 12 at
+`values.has(evaluate_needle(1))`. That membership failure remains open.
