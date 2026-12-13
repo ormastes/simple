@@ -101,3 +101,14 @@ it is `unknown`. A possible reproduction environment is `candidate`, explicitly
 unverified. Only retained execution evidence permits `verified`. Missing data
 stays `unknown`; provisional common scope never implies Windows compatibility.
 The append-only table keeps observations by bug ID, and `show` displays them.
+
+## Tracking v2 Classification & Closure Gate (§9)
+
+Before closing a bug (`fixed`, `completed`, `verified`), record its reviewed v2
+classification (`bug_classification`, `bug_scope_selectors`), acceptance criteria
+(`bug_acceptance`), and SHA-pinned passing receipt (`bug_acceptance_receipts`),
+then close via `simple tracking close bug <bug_id> --disposition=fixed --decision=<ref>`:
+- `unknown` applicability or `unreviewed`/`candidate` scope refuses fix closure (`needs_triage` / `refused_unreviewed_scope`).
+- Any reproducible `fail` receipt blocks closure (`refused_contradictory_failure`) until fixed or split.
+- Reviewed `common` closes globally on one eligible passing lane (`allowed_common_global`), while keeping other-OS release qualification gates independent (`release_qualification_independent=true`).
+- See [tracking_acceptance_policy.md](tracking_acceptance_policy.md) and [tracking_db_v2.md](../../../05_design/infra/tracking/tracking_db_v2.md).

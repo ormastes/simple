@@ -1,0 +1,440 @@
+#![allow(primitive_api)] # CLI stats command exposes process exit code and JSON format toggle.
+# `simple tracking stats` subcommand (§11.1 tables).
+
+use std.nogc_sync_mut.rt_path_prims.{host_os}
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, TrackingApplicability, TrackingComponentFamily,
+    TrackingWorkKind, TrackingEstimateMetric, TrackingEstimateState,
+    TrackingSelectorDim, TrackingEffortEstimate,
+    tracking_kind_to_text,
+    tracking_applicability_to_text,
+    tracking_component_family_to_text,
+    tracking_work_kind_to_text
+}
+use std.common.database.tracking_policy_v2.{
+    TrackingDispositionKind, TrackingClosureVerdictV2, TrackingEstimateRollup,
+    tracking_receipt_outcome_to_text, tracking_policy_estimate_remaining,
+    tracking_policy_evaluate_acceptance
+}
+use std.nogc_sync_mut.database.tracking_classification.{default_unknown_effort_candidate}
+use app.tracking.cli_common.{
+    TrkItem, TrkLoadedTracker,
+    trk_lbrace, trk_rbrace, trk_json_str, trk_sdn_quote,
+    trk_parse_flag, trk_has_flag, trk_resolve_paths, trk_path_for_kind,
+    trk_db_exists_for_kind, trk_load_tracker, trk_parse_tracker_list,
+    trk_canonical_lifecycle, trk_today_or_arg
+}
+
+struct _TrkPriRow:
+    tracker: text
+    priority: text
+    open_n: i64
+    in_progress_n: i64
+    blocked_n: i64
+    verification_n: i64
+    closed_n: i64
+    total_n: i64
+
+struct _TrkStatsData:
+    snapshot_rev: text
+    host_os: text
+    trackers: [text]
+    tracker_totals: Dict<text, i64>
+    grand_total: i64
+    pri_rows: [_TrkPriRow]
+    app_counts: Dict<text, i64>
+    comp_primary: Dict<text, i64>
+    comp_affected: Dict<text, i64>
+    wk_counts: Dict<text, i64>
+    rollup_by_tracker: Dict<text, TrackingEstimateRollup>
+    rollup_all: TrackingEstimateRollup
+    executable_now: i64
+    common_already_verified: i64
+    wrong_platform: i64
+    unknown_applicability: i64
+    elig_not_applicable: i64
+    elig_closed: i64
+    direct_receipt_items: i64
+    direct_passing_receipts: i64
+    covered_by_common_receipt: i64
+    include_estimates: bool
+    by_dim: text
+
+fn _trk_s_all_applicabilities() -> [text]:
+    ["common", "platform_specific", "multi_platform", "configuration_specific", "environment_specific", "not_applicable", "unknown"]
+
+fn _trk_s_all_families() -> [text]:
+    [
+        "language", "compiler", "interpreter", "jit", "loader", "linker",
+        "runtime", "core_lib", "platform", "simpleos", "toolchain", "testing",
+        "developer_tools", "app_lib", "apps", "infrastructure", "docs", "unknown"
+    ]
+
+fn _trk_s_all_work_kinds() -> [text]:
+    [
+        "implementation", "verification", "investigation", "research", "design",
+        "test_development", "refactor", "performance", "documentation", "migration",
+        "integration", "maintenance", "release_qualification", "triage", "mixed", "unknown"
+    ]
+
+fn _trk_s_inc(mut m: Dict<text, i64>, k: text):
+    val cur = if m.contains_key(k): m[k] else: 0
+    m[k] = cur + 1
+
+fn _trk_s_is_wrong_platform(item: TrkItem, host_os: text) -> bool:
+    var os_vals: [text] = []
+    for s in item.selectors:
+        match s.dimension:
+            TrackingSelectorDim.HostOs: os_vals.push(s.value.trim().lower())
+            TrackingSelectorDim.TargetOs: os_vals.push(s.value.trim().lower())
+            _: pass
+    if os_vals.len() == 0:
+        return false
+    match item.classification.applicability:
+        TrackingApplicability.MultiPlatform:
+            for v in os_vals:
+                if v == host_os:
+                    return false
+            return true
+        TrackingApplicability.PlatformSpecific:
+            for v in os_vals:
+                if v != host_os:
+                    return true
+            return false
+        _:
+            false
+
+fn _trk_s_rollup_for(items: [TrkItem]) -> TrackingEstimateRollup:
+    var ests: [TrackingEffortEstimate] = []
+    var blocked_ids: [text] = []
+    for item in items:
+        if trk_canonical_lifecycle(item.status) == "blocked":
+            blocked_ids.push(item.id)
+        var has_active = false
+        for e in item.estimates:
+            ests.push(e)
+            if e.metric == TrackingEstimateMetric.Active:
+                has_active = true
+        if not has_active:
+            ests.push(default_unknown_effort_candidate(item.id, ""))
+    tracking_policy_estimate_remaining(ests, blocked_ids, items.len())
+
+fn _trk_s_compute(loaded_list: [TrkLoadedTracker], host_os: text, rev: text, include_est: bool, by_dim: text) -> _TrkStatsData:
+    var trackers: [text] = []
+    var tracker_totals: Dict<text, i64> = {}
+    var grand_total: i64 = 0
+    var pri_rows: [_TrkPriRow] = []
+    var app_counts: Dict<text, i64> = {}
+    var comp_primary: Dict<text, i64> = {}
+    var comp_affected: Dict<text, i64> = {}
+    var wk_counts: Dict<text, i64> = {}
+    var rollup_by_tracker: Dict<text, TrackingEstimateRollup> = {}
+    var all_items: [TrkItem] = []
+
+    var executable_now: i64 = 0
+    var common_already_verified: i64 = 0
+    var wrong_platform: i64 = 0
+    var unknown_applicability: i64 = 0
+    var elig_na: i64 = 0
+    var elig_closed: i64 = 0
+    var direct_receipt_items: i64 = 0
+    var direct_passing_receipts: i64 = 0
+    var covered_common: i64 = 0
+
+    for loaded in loaded_list:
+        val trk = tracking_kind_to_text(loaded.kind)
+        trackers.push(trk)
+        tracker_totals[trk] = loaded.items.len()
+        grand_total = grand_total + loaded.items.len()
+        rollup_by_tracker[trk] = _trk_s_rollup_for(loaded.items)
+
+        for p in ["P0", "P1", "P2", "P3", "P4"]:
+            var open_n: i64 = 0
+            var inp_n: i64 = 0
+            var blk_n: i64 = 0
+            var ver_n: i64 = 0
+            var cls_n: i64 = 0
+            for item in loaded.items:
+                if item.priority != p:
+                    continue
+                val lc = trk_canonical_lifecycle(item.status)
+                if lc == "open": open_n = open_n + 1
+                elif lc == "in_progress": inp_n = inp_n + 1
+                elif lc == "blocked": blk_n = blk_n + 1
+                elif lc == "verification_pending": ver_n = ver_n + 1
+                else: cls_n = cls_n + 1
+            pri_rows.push(_TrkPriRow(
+                tracker: trk, priority: p,
+                open_n: open_n, in_progress_n: inp_n, blocked_n: blk_n,
+                verification_n: ver_n, closed_n: cls_n,
+                total_n: open_n + inp_n + blk_n + ver_n + cls_n
+            ))
+
+        for item in loaded.items:
+            all_items.push(item)
+            val app_key = tracking_applicability_to_text(item.classification.applicability)
+            _trk_s_inc(app_counts, trk + ":" + app_key)
+            _trk_s_inc(app_counts, "all:" + app_key)
+
+            val fam_key = tracking_component_family_to_text(item.classification.component.family)
+            _trk_s_inc(comp_primary, trk + ":" + fam_key)
+            _trk_s_inc(comp_primary, "all:" + fam_key)
+
+            for aff in item.affected:
+                val afam = tracking_component_family_to_text(aff.family)
+                _trk_s_inc(comp_affected, trk + ":" + afam)
+                _trk_s_inc(comp_affected, "all:" + afam)
+
+            val wk_key = tracking_work_kind_to_text(item.classification.work_kind)
+            _trk_s_inc(wk_counts, trk + ":" + wk_key)
+            _trk_s_inc(wk_counts, "all:" + wk_key)
+
+            if item.receipts.len() > 0:
+                direct_receipt_items = direct_receipt_items + 1
+            var has_pass = false
+            for r in item.receipts:
+                if tracking_receipt_outcome_to_text(r.result) == "pass":
+                    direct_passing_receipts = direct_passing_receipts + 1
+                    has_pass = true
+
+            val disp_kind = match loaded.kind:
+                TrackingKind.Bug: TrackingDispositionKind.Fixed
+                _: TrackingDispositionKind.Completed
+            val ev = tracking_policy_evaluate_acceptance(item.classification, item.selectors, item.acceptance, item.receipts, disp_kind)
+            if ev.covered_by_common.len() > 0:
+                covered_common = covered_common + 1
+
+            val lc = trk_canonical_lifecycle(item.status)
+            if lc == "closed":
+                elig_closed = elig_closed + 1
+            elif item.classification.applicability == TrackingApplicability.Unknown:
+                unknown_applicability = unknown_applicability + 1
+            elif item.classification.applicability == TrackingApplicability.NotApplicable:
+                elig_na = elig_na + 1
+            elif _trk_s_is_wrong_platform(item, host_os) or ev.verdict == TrackingClosureVerdictV2.RefusedWrongPlatform:
+                wrong_platform = wrong_platform + 1
+            elif item.classification.applicability == TrackingApplicability.Common and (ev.verdict == TrackingClosureVerdictV2.AllowedCommonGlobal or has_pass):
+                common_already_verified = common_already_verified + 1
+            else:
+                executable_now = executable_now + 1
+
+    val rollup_all = _trk_s_rollup_for(all_items)
+    _TrkStatsData(
+        snapshot_rev: rev, host_os: host_os, trackers: trackers,
+        tracker_totals: tracker_totals, grand_total: grand_total,
+        pri_rows: pri_rows, app_counts: app_counts,
+        comp_primary: comp_primary, comp_affected: comp_affected,
+        wk_counts: wk_counts, rollup_by_tracker: rollup_by_tracker,
+        rollup_all: rollup_all, executable_now: executable_now,
+        common_already_verified: common_already_verified,
+        wrong_platform: wrong_platform,
+        unknown_applicability: unknown_applicability,
+        elig_not_applicable: elig_na, elig_closed: elig_closed,
+        direct_receipt_items: direct_receipt_items,
+        direct_passing_receipts: direct_passing_receipts,
+        covered_by_common_receipt: covered_common,
+        include_estimates: include_est, by_dim: by_dim
+    )
+
+fn _trk_s_get(m: Dict<text, i64>, key: text) -> i64:
+    if m.contains_key(key): m[key] else: 0
+
+fn _trk_s_reminder() -> text:
+    "Common-scope verification on one representative lane does not waive independent per-platform release qualification."
+
+fn _trk_s_render_sdn(d: _TrkStatsData) -> text:
+    var lines: [text] = [
+        "snapshot_meta |snapshot_revision, host_os, grand_total, independent_release_qualification_reminder|",
+        "    " + trk_sdn_quote(d.snapshot_rev) + ", " + d.host_os + ", {d.grand_total}, " + trk_sdn_quote(_trk_s_reminder()),
+        "",
+        "tracker_denominators |tracker, total|",
+    ]
+    for trk in d.trackers:
+        lines.push("    " + trk + ", {_trk_s_get(d.tracker_totals, trk)}")
+
+    lines.push("")
+    lines.push("priority_lifecycle |tracker, priority, open, in_progress, blocked, verification_pending, closed, total|")
+    for pr in d.pri_rows:
+        lines.push("    {pr.tracker}, {pr.priority}, {pr.open_n}, {pr.in_progress_n}, {pr.blocked_n}, {pr.verification_n}, {pr.closed_n}, {pr.total_n}")
+
+    lines.push("")
+    lines.push("applicability_breakdown |tracker, applicability, count|")
+    for app in _trk_s_all_applicabilities():
+        for trk in d.trackers:
+            lines.push("    {trk}, {app}, {_trk_s_get(d.app_counts, trk + \":\" + app)}")
+        lines.push("    all, {app}, {_trk_s_get(d.app_counts, \"all:\" + app)}")
+
+    lines.push("")
+    lines.push("component_families |family, primary_count, affected_mentions, non_additive|")
+    for fam in _trk_s_all_families():
+        val prim = _trk_s_get(d.comp_primary, "all:" + fam)
+        val aff = _trk_s_get(d.comp_affected, "all:" + fam)
+        lines.push("    {fam}, {prim}, {aff}, true")
+
+    lines.push("")
+    lines.push("work_kinds |work_kind, count|")
+    for wk in _trk_s_all_work_kinds():
+        lines.push("    {wk}, {_trk_s_get(d.wk_counts, \"all:\" + wk)}")
+
+    if d.include_estimates:
+        lines.push("")
+        lines.push("effort_estimates |tracker, total_items, active_known, active_unknown, active_low_min, active_likely_min, active_high_min, machine_known, machine_unknown, machine_low_min, machine_likely_min, machine_high_min, blocked_unknown_lead|")
+        for trk in d.trackers:
+            val r = d.rollup_by_tracker[trk]
+            lines.push("    {trk}, {r.total_items}, {r.active_known_count}, {r.active_unknown_count}, {r.active_low_min}, {r.active_likely_min}, {r.active_high_min}, {r.machine_known_count}, {r.machine_unknown_count}, {r.machine_low_min}, {r.machine_likely_min}, {r.machine_high_min}, {r.blocked_unknown_lead_count}")
+        val ra = d.rollup_all
+        lines.push("    all, {ra.total_items}, {ra.active_known_count}, {ra.active_unknown_count}, {ra.active_low_min}, {ra.active_likely_min}, {ra.active_high_min}, {ra.machine_known_count}, {ra.machine_unknown_count}, {ra.machine_low_min}, {ra.machine_likely_min}, {ra.machine_high_min}, {ra.blocked_unknown_lead_count}")
+
+    lines.push("")
+    lines.push("eligibility_summary |executable_now, common_already_verified, wrong_platform, unknown_applicability, not_applicable, closed|")
+    lines.push("    {d.executable_now}, {d.common_already_verified}, {d.wrong_platform}, {d.unknown_applicability}, {d.elig_not_applicable}, {d.elig_closed}")
+
+    lines.push("")
+    lines.push("receipt_coverage |direct_receipt_items, direct_passing_receipts, covered_by_common_receipt|")
+    lines.push("    {d.direct_receipt_items}, {d.direct_passing_receipts}, {d.covered_by_common_receipt}")
+    lines.join("\n")
+
+fn _trk_s_render_md(d: _TrkStatsData) -> text:
+    var lines: [text] = [
+        "# Tracking Statistics (v2)",
+        "",
+        "- **Snapshot:** `{d.snapshot_rev}` | **Host OS:** `{d.host_os}` | **Denominator:** {d.grand_total} items",
+        "- **Release Qualification Note:** {_trk_s_reminder()}",
+        "",
+        "## Priority & Lifecycle (Mutually Exclusive)",
+        "",
+        "| Tracker | Priority | Open | In Progress | Blocked | Verif Pending | Closed | Total |",
+        "|---------|----------|------|-------------|---------|---------------|--------|-------|"
+    ]
+    for pr in d.pri_rows:
+        lines.push("| {pr.tracker} | {pr.priority} | {pr.open_n} | {pr.in_progress_n} | {pr.blocked_n} | {pr.verification_n} | {pr.closed_n} | {pr.total_n} |")
+    lines.push("")
+    lines.push("## Applicability (7)")
+    lines.push("")
+    lines.push("| Applicability | Total |")
+    lines.push("|---------------|-------|")
+    for app in _trk_s_all_applicabilities():
+        lines.push("| {app} | {_trk_s_get(d.app_counts, \"all:\" + app)} |")
+    lines.push("")
+    lines.push("## Component Families (18 Primary + Non-Additive Affected)")
+    lines.push("")
+    lines.push("| Family | Primary | Affected (Non-Additive) |")
+    lines.push("|--------|---------|-------------------------|")
+    for fam in _trk_s_all_families():
+        lines.push("| {fam} | {_trk_s_get(d.comp_primary, \"all:\" + fam)} | {_trk_s_get(d.comp_affected, \"all:\" + fam)} |")
+    lines.push("")
+    lines.push("## Work Kinds (16)")
+    lines.push("")
+    lines.push("| Work Kind | Count |")
+    lines.push("|-----------|-------|")
+    for wk in _trk_s_all_work_kinds():
+        lines.push("| {wk} | {_trk_s_get(d.wk_counts, \"all:\" + wk)} |")
+    if d.include_estimates:
+        val ra = d.rollup_all
+        lines.push("")
+        lines.push("## Effort Estimates (Minutes)")
+        lines.push("")
+        lines.push("- **Active:** known={ra.active_known_count}, unknown={ra.active_unknown_count}, low={ra.active_low_min}, likely={ra.active_likely_min}, high={ra.active_high_min}")
+        lines.push("- **Machine:** known={ra.machine_known_count}, unknown={ra.machine_unknown_count}, low={ra.machine_low_min}, likely={ra.machine_likely_min}, high={ra.machine_high_min}")
+        lines.push("- **Blocked Unknown Lead Count:** {ra.blocked_unknown_lead_count}")
+    lines.push("")
+    lines.push("## Eligibility & Receipt Coverage")
+    lines.push("")
+    lines.push("- **executable_now:** {d.executable_now} | **common_already_verified:** {d.common_already_verified} | **wrong_platform:** {d.wrong_platform} | **unknown_applicability:** {d.unknown_applicability}")
+    lines.push("- **direct_receipt_items:** {d.direct_receipt_items} | **direct_passing_receipts:** {d.direct_passing_receipts} | **covered_by_common_receipt:** {d.covered_by_common_receipt}")
+    lines.join("\n")
+
+fn _trk_s_render_json(d: _TrkStatsData) -> text:
+    val lb = trk_lbrace()
+    val rb = trk_rbrace()
+    var pri_objs: [text] = []
+    for pr in d.pri_rows:
+        pri_objs.push("    " + lb + trk_json_str("tracker") + ":" + trk_json_str(pr.tracker) + "," + trk_json_str("priority") + ":" + trk_json_str(pr.priority) + "," + trk_json_str("open") + ":{pr.open_n}," + trk_json_str("in_progress") + ":{pr.in_progress_n}," + trk_json_str("blocked") + ":{pr.blocked_n}," + trk_json_str("verification_pending") + ":{pr.verification_n}," + trk_json_str("closed") + ":{pr.closed_n}," + trk_json_str("total") + ":{pr.total_n}" + rb)
+    var app_kvs: [text] = []
+    for app in _trk_s_all_applicabilities():
+        app_kvs.push(trk_json_str(app) + ":{_trk_s_get(d.app_counts, \"all:\" + app)}")
+    var fam_objs: [text] = []
+    for fam in _trk_s_all_families():
+        fam_objs.push("    " + lb + trk_json_str("family") + ":" + trk_json_str(fam) + "," + trk_json_str("primary") + ":{_trk_s_get(d.comp_primary, \"all:\" + fam)}," + trk_json_str("affected_non_additive") + ":{_trk_s_get(d.comp_affected, \"all:\" + fam)}" + rb)
+    var wk_kvs: [text] = []
+    for wk in _trk_s_all_work_kinds():
+        wk_kvs.push(trk_json_str(wk) + ":{_trk_s_get(d.wk_counts, \"all:\" + wk)}")
+    val ra = d.rollup_all
+    lb + "\n" +
+        "  " + trk_json_str("command") + ": " + trk_json_str("tracking stats") + ",\n" +
+        "  " + trk_json_str("snapshot_revision") + ": " + trk_json_str(d.snapshot_rev) + ",\n" +
+        "  " + trk_json_str("host_os") + ": " + trk_json_str(d.host_os) + ",\n" +
+        "  " + trk_json_str("grand_total") + ": {d.grand_total},\n" +
+        "  " + trk_json_str("independent_release_qualification_reminder") + ": " + trk_json_str(_trk_s_reminder()) + ",\n" +
+        "  " + trk_json_str("priority_lifecycle") + ": [\n" + pri_objs.join(",\n") + "\n  ],\n" +
+        "  " + trk_json_str("applicability") + ": " + lb + app_kvs.join(",") + rb + ",\n" +
+        "  " + trk_json_str("component_families") + ": [\n" + fam_objs.join(",\n") + "\n  ],\n" +
+        "  " + trk_json_str("work_kinds") + ": " + lb + wk_kvs.join(",") + rb + ",\n" +
+        "  " + trk_json_str("estimates") + ": " + lb +
+            trk_json_str("active_known") + ":{ra.active_known_count}," +
+            trk_json_str("active_unknown") + ":{ra.active_unknown_count}," +
+            trk_json_str("active_low_min") + ":{ra.active_low_min}," +
+            trk_json_str("active_likely_min") + ":{ra.active_likely_min}," +
+            trk_json_str("active_high_min") + ":{ra.active_high_min}," +
+            trk_json_str("machine_known") + ":{ra.machine_known_count}," +
+            trk_json_str("machine_unknown") + ":{ra.machine_unknown_count}," +
+            trk_json_str("machine_low_min") + ":{ra.machine_low_min}," +
+            trk_json_str("machine_likely_min") + ":{ra.machine_likely_min}," +
+            trk_json_str("machine_high_min") + ":{ra.machine_high_min}," +
+            trk_json_str("blocked_unknown_lead") + ":{ra.blocked_unknown_lead_count}" + rb + ",\n" +
+        "  " + trk_json_str("eligibility") + ": " + lb +
+            trk_json_str("executable_now") + ":{d.executable_now}," +
+            trk_json_str("common_already_verified") + ":{d.common_already_verified}," +
+            trk_json_str("wrong_platform") + ":{d.wrong_platform}," +
+            trk_json_str("unknown_applicability") + ":{d.unknown_applicability}," +
+            trk_json_str("not_applicable") + ":{d.elig_not_applicable}," +
+            trk_json_str("closed") + ":{d.elig_closed}" + rb + ",\n" +
+        "  " + trk_json_str("receipts") + ": " + lb +
+            trk_json_str("direct_receipt_items") + ":{d.direct_receipt_items}," +
+            trk_json_str("direct_passing_receipts") + ":{d.direct_passing_receipts}," +
+            trk_json_str("covered_by_common_receipt") + ":{d.covered_by_common_receipt}" + rb + "\n" +
+        rb
+
+pub fn trk_cmd_stats(args: [text], default_json: bool) -> i64:
+    val tracker_arg = trk_parse_flag(args, "tracker", "all")
+    val kinds = match trk_parse_tracker_list(tracker_arg):
+        Ok(k): k
+        Err(why):
+            print "error[tracking stats]: {why}"
+            return 1
+    val by_dim = trk_parse_flag(args, "by", "all")
+    val include_est = trk_has_flag(args, "include-estimates") or by_dim == "all" or by_dim == "estimates"
+    val fmt_fallback = if default_json: "json" else: "sdn"
+    val fmt = trk_parse_flag(args, "format", fmt_fallback).trim().lower()
+    if not ["sdn", "markdown", "json"].contains(fmt):
+        print "error[tracking stats]: invalid --format '{fmt}'"
+        return 1
+    val host_override = trk_parse_flag(args, "host-os", "")
+    val cur_host_os = if host_override != "": host_override.trim().lower() else: host_os().trim().lower()
+    val rev = match trk_today_or_arg(trk_parse_flag(args, "date", "")):
+        Ok(d): d
+        Err(_): "2026-12-13"
+
+    val paths = trk_resolve_paths(args, tracker_arg.trim().lower())
+    val single_tracker = kinds.len() == 1
+    var loaded_list: [TrkLoadedTracker] = []
+    for k in kinds:
+        val p = trk_path_for_kind(paths, k)
+        if not single_tracker and not trk_db_exists_for_kind(k, p):
+            continue
+        match trk_load_tracker(k, p):
+            Ok(l): loaded_list.push(l)
+            Err(why):
+                print "error[tracking stats]: {why}"
+                return 1
+    if loaded_list.len() == 0:
+        print "error[tracking stats]: no tracking databases found"
+        return 1
+    val data = _trk_s_compute(loaded_list, cur_host_os, rev, include_est, by_dim)
+    if fmt == "json":
+        print _trk_s_render_json(data)
+    elif fmt == "markdown":
+        print _trk_s_render_md(data)
+    else:
+        print _trk_s_render_sdn(data)
+    0

@@ -48,6 +48,19 @@ Proposed and implemented fix strategies (one or more rows per bug_id):
 - **line_num**: Sequential line number
 - **content**: Fix approach, design notes, implementation plan
 
+### bug_* v2 Side Tables (Sharded in `db/<bug_id>.sdn`)
+All 8 canonical v2 side tables are registered in `bug_shard_tables()` alongside `bug_environments` and legacy tables (leaving frozen 10-column `bugs`/`bugs_active` and `bug_db.sdn` untouched):
+- `bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|`
+- `bug_scope_selectors |bug_id, group_id, dimension, value|`
+- `bug_affected_components |bug_id, component_id|`
+- `bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|`
+- `bug_effort |bug_id, estimate_id, phase, metric, state, low_min, likely_min, high_min, confidence, unknown_reason, basis_ref, assessed_at, assessed_by|`
+- `bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|`
+- `bug_disposition |bug_id, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|`
+- `bug_blockers |bug_id, blocker_id, kind, target_ref, resume_condition, recorded_at|`
+
+Use `simple tracking classify bug <id> ...`, `simple tracking estimate bug <id> ...`, `simple tracking acceptance bug <id> ...`, `simple tracking verify bug <id> ...`, and `simple tracking close bug <id> ...` (SDN output by default). See `doc/05_design/infra/tracking/tracking_db_v2.md` and `doc/07_guide/infra/tracking/tracking_acceptance_policy.md`.
+
 ### strings
 Shared string table for efficient storage:
 - **id**: Unique string identifier

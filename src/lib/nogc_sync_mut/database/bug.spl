@@ -14,14 +14,17 @@
 #
 # For MCP integration, see: app.mcp.nogc_async_mut.bugdb_resource
 
-use nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow, StringInterner, sdn_row_keep_opaque_tail}
+use nogc_sync_mut.database.core.{
+    SdnDatabase, SdnTable, SdnRow, StringInterner, sdn_row_keep_opaque_tail,
+    split_sdn_row, parse_sdn_table, sdn_section_has_table_header, interner_from_sdn
+}
 use std.io_runtime.{dir_list_or_empty, is_dir, dir_create_all}
 use nogc_sync_mut.database.query
 use std.convert (try_parse_int)
 use nogc_sync_mut.database.atomic.{FileLock}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists}
 use std.io_runtime.{read_file_text_result}
-use std.nogc_sync_mut.database.csm_seal.{csm_verify, csm_strip_legacy_header, csm_seal_add, csm_seal_prune, csm_writer_algo, CSM_MISSING, CSM_CORRUPT}
+use std.nogc_sync_mut.database.csm_seal.{csm_verify, csm_load_body, csm_strip_legacy_header, csm_seal_add, csm_seal_prune, csm_writer_algo, CSM_MISSING, CSM_CORRUPT}
 use nogc_sync_mut.database.checker.{DbIssue, check_duplicate_ids, check_valid_column,
     check_required_fields, check_empty_required, check_file_refs, check_enum_values, check_orphan_refs}
 use std.common.database.bug_tokens.{
@@ -30,6 +33,15 @@ use std.common.database.bug_tokens.{
     bug_token_usage_columns, bug_token_category_to_string,
     bug_token_category_for_path, bug_token_reading_text,
     bug_token_total, bug_token_total_four_v1, bug_token_reading_known
+}
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, TrackingClassification, TrackingScopeSelector,
+    TrackingEffortEstimate
+}
+use nogc_sync_mut.database.tracking_classification.{
+    BUG_CLASSIFICATION_TABLE, effective_classification_in_db,
+    upsert_classification_in_sdn, validate_classification_table,
+    project_bug_v2_candidate
 }
 # Removed 'use app.io' - it shadows core.spl's local function declarations
 # and causes scope resolution failures in bootstrap runtime
@@ -42,6 +54,15 @@ export use std.common.database.bug_tokens.{
     bug_token_category_for_path, bug_token_reading_text,
     bug_token_total, bug_token_total_four_v1, bug_token_reading_known
 }
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, TrackingClassification, TrackingScopeSelector,
+    TrackingEffortEstimate
+}
+use nogc_sync_mut.database.tracking_classification.{
+    BUG_CLASSIFICATION_TABLE, effective_classification_in_db,
+    upsert_classification_in_sdn, validate_classification_table,
+    project_bug_v2_candidate
+}
 export BugSeverity, BugStatus, Bug, BugStats, BugDatabase
 export BugFixClaim, bug_fix_claim_columns
 export load_bug_database, load_bug_database_checked
@@ -49,6 +70,7 @@ export merge_bug_database_shards_checked, bug_database_from_sdn
 export bug_shard_dir, create_bug_database
 export severity_to_string, parse_severity
 export status_to_string, parse_status, bug_to_row
+export TrackingClassification
 
 # ============================================================================
 # Enums
@@ -129,8 +151,99 @@ pub fn load_bug_database(path: text) -> BugDatabase?:
 # Load the legacy file and, in shard mode, merge every shard. Fail-CLOSED:
 # an unreadable/stale-sealed shard, a row whose id is not the shard's file
 # stem, or a column mismatch rejects the whole database with the reason.
+fn _bug_is_misplaced_log_row(cur_table: text, trimmed: text) -> bool:
+    if cur_table != "bug_difficulty" and cur_table != "bug_scope" and cur_table != "bug_fix_claims":
+        return false
+    val parts = split_sdn_row(trimmed)
+    if parts.len() != 3:
+        return false
+    if val Some(line_num) = try_parse_int(parts[1].trim()):
+        return line_num >= 0 and parts[0].trim() != ""
+    false
+
+# Load an SDN bug database or shard while verifying its .csm seal fail-closed.
+# If `SdnDatabase.load` rejects a frozen legacy file or older shard solely due
+# to historical 3-column investigation log rows appended under `bug_difficulty`,
+# `bug_scope`, or `bug_fix_claims`, relocate ONLY those 3-column log rows into
+# `bug_investigation_logs` after `.csm` verification so the frozen file stays
+# untouched on disk.
+fn _bug_load_sdn_checked(path: text) -> SdnDatabase?:
+    if val Some(fast) = SdnDatabase.load(path):
+        return Some(fast)
+    if not file_exists(path):
+        return None
+    val raw_res = read_file_text_result(path)
+    val raw_content = match raw_res:
+        case Ok(content): content
+        case Err(_): return None
+    if raw_content == "":
+        return None
+    val sealed_body = csm_load_body(path, raw_content)
+    if sealed_body.is_none():
+        return None
+    val normalized = (sealed_body ?? raw_content).replace("\r\n", "\n")
+    val lines = normalized.split("\n")
+    var cur_table = ""
+    var cleaned_lines: [text] = []
+    var relocated_logs: [text] = []
+    for raw_line in lines:
+        val line: text = raw_line
+        val trimmed = line.trim()
+        if trimmed == "":
+            cur_table = ""
+            cleaned_lines.push(line)
+            continue
+        if trimmed.starts_with("#"):
+            cleaned_lines.push(line)
+            continue
+        if trimmed.contains("|"):
+            val parts = trimmed.split("|")
+            if parts.len() == 3 and parts[2].trim() == "":
+                cur_table = parts[0].trim()
+            else:
+                cur_table = ""
+            cleaned_lines.push(line)
+            continue
+        if _bug_is_misplaced_log_row(cur_table, trimmed):
+            relocated_logs.push(line)
+        else:
+            cleaned_lines.push(line)
+    if relocated_logs.len() == 0:
+        return None
+    var db = SdnDatabase.new(path)
+    val sections = cleaned_lines.join("\n").split("\n\n")
+    for section in sections:
+        if section.trim() == "":
+            continue
+        val table_opt = parse_sdn_table(section)
+        if not table_opt.?:
+            if sdn_section_has_table_header(section):
+                return None
+            continue
+        if val Some(table) = table_opt:
+            if table.name == "strings":
+                db.interner = interner_from_sdn(table)
+            else:
+                table.rebuild_index()
+                db.tables[table.name] = table
+    val reloc_section = "bug_investigation_logs |bug_id, line_num, content|\n" + relocated_logs.join("\n")
+    if val Some(reloc_table) = parse_sdn_table(reloc_section):
+        if db.tables.contains_key("bug_investigation_logs"):
+            var existing: SdnTable = db.tables["bug_investigation_logs"]
+            for row in reloc_table.rows:
+                existing.add_row(row)
+            existing.rebuild_index()
+            db.tables["bug_investigation_logs"] = existing
+        else:
+            reloc_table.rebuild_index()
+            db.tables["bug_investigation_logs"] = reloc_table
+    else:
+        return None
+    db.modified = false
+    Some(db)
+
 pub fn load_bug_database_checked(path: text) -> Result<BugDatabase, text>:
-    val db_opt = SdnDatabase.load(path)
+    val db_opt = _bug_load_sdn_checked(path)
     val db = match db_opt:
         case Some(value): value
         case None: return Err("cannot load {path} (missing, empty, corrupt or stale #sdn-crc32 seal)")
@@ -166,7 +279,10 @@ pub fn bug_database_from_sdn(db: SdnDatabase) -> BugDatabase:
 fn bug_shard_tables() -> [text]:
     ["bugs_active", "bugs", "bug_descriptions", "bug_investigation_logs",
      "bug_fix_strategies", "bug_difficulty", "bug_fix_claims", "bug_scope",
-     "bug_token_usage", "bug_closure"]
+     "bug_environments", "bug_token_usage", "bug_closure",
+     "bug_classification", "bug_scope_selectors", "bug_affected_components",
+     "bug_acceptance", "bug_effort", "bug_acceptance_receipts",
+     "bug_disposition", "bug_blockers"]
 
 fn bug_shard_dir(path: text) -> text:
     val parts = path.replace("\\", "/").split("/")
@@ -208,8 +324,10 @@ fn _bug_preserve_opaque_fields(previous: SdnRow, replacement: SdnRow, columns: [
             merged.set(col, previous.get(col) ?? "")
     merged
 
-# Drop every row of `id` from every bug table of `db`.
-fn _bug_remove_rows(db: SdnDatabase, id: text):
+# Drop every row of any id in `ids` from every bug table of `db` in a single pass.
+fn _bug_remove_rows_batch(db: SdnDatabase, ids: Dict<text, bool>):
+    if ids.len() == 0:
+        return
     for name in bug_shard_tables():
         if not db.tables.contains_key(name):
             continue
@@ -217,13 +335,13 @@ fn _bug_remove_rows(db: SdnDatabase, id: text):
         var kept: [SdnRow] = []
         var dropped = false
         for row in table.rows:
-            if _bug_row_id(row) == id:
+            val rid = _bug_row_id(row)
+            if ids.contains_key(rid):
                 dropped = true
             else:
                 kept.push(row)
         if dropped:
             table.rows = kept
-            table.rebuild_index()
             db.tables[name] = table
 
 # Merge every shard into `db`, shards in C-sorted filename order so the merged
@@ -236,30 +354,39 @@ fn _bug_merge_shards(db: SdnDatabase, shard_dir: text) -> text:
         if base.ends_with(".sdn"):
             names.push(base)
     names.sort()
+    val allowed_tables = bug_shard_tables()
+    var shard_ids: Dict<text, bool> = {}
     for name in names:
         val id = name.slice(0, name.byte_len() - 4)
-        val shard_opt = SdnDatabase.load(bug_shard_path(shard_dir, id))
+        shard_ids[id] = true
+    _bug_remove_rows_batch(db, shard_ids)
+    for name in names:
+        val id = name.slice(0, name.byte_len() - 4)
+        val shard_opt = _bug_load_sdn_checked(bug_shard_path(shard_dir, id))
         val shard = match shard_opt:
             case Some(value): value
             case None: return "bug shard {name}: unreadable, corrupt or stale #sdn-crc32 seal"
         for (tname, t) in shard.tables:
             val typed: SdnTable = t
-            if not bug_shard_tables().contains(tname):
+            if not allowed_tables.contains(tname):
                 return "bug shard {name}: unknown table {tname}"
             for row in typed.rows:
                 val rid = _bug_row_id(row)
                 if rid != id:
                     return "bug shard {name}: row id '{rid}' does not match the shard id (duplicate or misplaced bug row)"
-        _bug_remove_rows(db, id)
-        for (tname, t) in shard.tables:
-            val typed: SdnTable = t
             var target: SdnTable = if db.tables.contains_key(tname): db.tables[tname] else: SdnTable.new(tname, typed.columns)
             if target.columns != typed.columns:
                 return "bug shard {name}: columns of {tname} differ from the legacy table"
+            var rows = target.rows
             for row in typed.rows:
-                target.add_row(row)
-            target.rebuild_index()
+                rows.push(row)
+            target.rows = rows
             db.tables[tname] = target
+    for name in allowed_tables:
+        if db.tables.contains_key(name):
+            var table: SdnTable = db.tables[name]
+            table.rebuild_index()
+            db.tables[name] = table
     ""
 
 # One in-memory shard database per bug id (one pass over all tables).
@@ -618,6 +745,26 @@ class BugDatabase:
         if not table.add_row(row):
             return false
         self.db.set_table(table_name, table)
+        true
+
+    # Explicit v2 classification row for a bug id, if stored.
+    fn classification(id: text) -> TrackingClassification?:
+        effective_classification_in_db(self.db, BUG_CLASSIFICATION_TABLE, "bug_id", id)
+
+    # Effective v2 classification (explicit row, else non-reviewed candidate projection).
+    fn effective_classification(id: text) -> TrackingClassification?:
+        val bug = self.get_bug(id)?
+        val (cls, _sels) = project_bug_v2_candidate(self.db, id, status_to_storage_string(bug.status), bug.file, bug.title)
+        Some(cls)
+
+    # Upsert a bug's v2 classification row (writes only its shard on save).
+    me set_classification(c: TrackingClassification) -> bool:
+        if not self.get_bug(c.item_id).?:
+            return false
+        var db_copy = self.db
+        if not upsert_classification_in_sdn(db_copy, BUG_CLASSIFICATION_TABLE, "bug_id", c):
+            return false
+        self.db = db_copy
         true
 
     # Get bug by ID
@@ -1126,6 +1273,12 @@ class BugDatabase:
                     issues.push(issue)
             case None:
                 pass_do_nothing
+
+        var primary_ids: Dict<text, bool> = {}
+        for id in seen_ids.keys():
+            primary_ids[id] = true
+        for issue in validate_classification_table(self.db, TrackingKind.Bug, primary_ids, db_name):
+            issues.push(issue)
 
         # Test links (from legacy validation)
         val bugs = self.all_bugs()

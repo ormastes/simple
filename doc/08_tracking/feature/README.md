@@ -55,3 +55,7 @@ GitHub is the primary external task system. Store external references in
 
 Other task managers should use the same fields and adapter shape. Do not add a
 new local tracking folder for each external system.
+
+## Tracking v2 Side Tables (`feature_*`)
+
+Explicit applicability, 14-dimension scope selectors, 18-family root/affected components, 16 work kinds, minute-based effort estimates, acceptance criteria/receipts, dispositions, and blockers are stored in the 8 `feature_*` side tables inside `feature_db.sdn` (`feature_classification`, `feature_scope_selectors`, `feature_affected_components`, `feature_acceptance`, `feature_effort`, `feature_acceptance_receipts`, `feature_disposition`, `feature_blockers`) under `FileLock` + byte-preserving atomic writes so the 27-column `features` layout remains unchanged. Manage via `simple tracking classify|estimate|acceptance|verify|close feature <id> ...` (see `doc/05_design/infra/tracking/tracking_db_v2.md` and `doc/07_guide/infra/tracking/tracking_acceptance_policy.md`).

@@ -1,0 +1,274 @@
+# @req REQ-TRK2-002
+# @req REQ-TRK2-003
+# @req REQ-TRK2-004
+# @req REQ-TRK2-005
+# @req REQ-TRK2-006
+# Tracking v2 pure taxonomy unit tests: applicability, confidence, 14 selector dims,
+# architecture normalization, 18 component families, 16 work kinds, claim states,
+# estimate validation, and section 12 candidate mappers.
+
+use std.spec.*
+use std.common.database.tracking_taxonomy.{
+    TrackingKind, TrackingApplicability, TrackingScopeConfidence,
+    TrackingSelectorDim, TrackingPlatform, TrackingArch,
+    TrackingComponentFamily, TrackingComponent, TrackingWorkKind,
+    TrackingClaimState, TrackingEstimateMetric, TrackingEstimateState,
+    TrackingEstimateConfidence, TrackingUnknownReason, TrackingEffortEstimate,
+    tracking_kind_to_text, tracking_kind_parse,
+    tracking_applicability_to_text, tracking_applicability_parse,
+    tracking_confidence_to_text, tracking_confidence_parse,
+    tracking_selector_dim_to_text, tracking_selector_dim_parse,
+    tracking_platform_to_text, tracking_platform_parse,
+    tracking_arch_to_text, tracking_arch_parse, tracking_selector_normalize_value,
+    tracking_component_family_to_text, tracking_component_family_parse,
+    tracking_component_to_text, tracking_component_parse,
+    tracking_component_candidate_for_path, tracking_legacy_area_to_component,
+    tracking_work_kind_to_text, tracking_work_kind_parse,
+    tracking_claim_state_to_text, tracking_claim_state_parse,
+    tracking_estimate_metric_to_text, tracking_estimate_metric_parse,
+    tracking_estimate_state_to_text, tracking_estimate_state_parse,
+    tracking_estimate_confidence_to_text, tracking_estimate_confidence_parse,
+    tracking_unknown_reason_to_text, tracking_unknown_reason_parse,
+    tracking_validate_estimate
+}
+
+fn validate_err(est: TrackingEffortEstimate) -> text:
+    match tracking_validate_estimate(est):
+        Ok(_): "<ok>"
+        Err(why): why
+
+fn make_estimate(
+    state: TrackingEstimateState,
+    low: i64?,
+    likely: i64?,
+    high: i64?,
+    basis: text
+) -> TrackingEffortEstimate:
+    TrackingEffortEstimate(
+        item_id: "bug_1",
+        estimate_id: "est_1",
+        phase: "fix",
+        metric: TrackingEstimateMetric.Active,
+        state: state,
+        low_min: low,
+        likely_min: likely,
+        high_min: high,
+        confidence: TrackingEstimateConfidence.Medium,
+        unknown_reason: TrackingUnknownReason.NoneValue,
+        basis_ref: basis,
+        assessed_at: "2026-12-13",
+        assessed_by: "test"
+    )
+
+describe "tracking taxonomy v2":
+    it "roundtrips all 7 TrackingApplicability values and rejects invalid ones":
+        val all_app: [(TrackingApplicability, text)] = [
+            (TrackingApplicability.Common, "common"),
+            (TrackingApplicability.PlatformSpecific, "platform_specific"),
+            (TrackingApplicability.MultiPlatform, "multi_platform"),
+            (TrackingApplicability.ConfigurationSpecific, "configuration_specific"),
+            (TrackingApplicability.EnvironmentSpecific, "environment_specific"),
+            (TrackingApplicability.NotApplicable, "not_applicable"),
+            (TrackingApplicability.Unknown, "unknown")
+        ]
+        expect(all_app.len()).to_equal(7)
+        for pair in all_app:
+            val app = pair.0
+            val label = pair.1
+            expect(tracking_applicability_to_text(app)).to_equal(label)
+            val parsed = tracking_applicability_parse(" " + label.upper() + " ")
+            expect(parsed.?).to_equal(true)
+            expect(tracking_applicability_to_text(parsed.unwrap())).to_equal(label)
+        expect(tracking_applicability_parse("global").?).to_equal(false)
+        expect(tracking_applicability_parse("").?).to_equal(false)
+
+    it "roundtrips all 3 TrackingScopeConfidence values":
+        val all_conf: [(TrackingScopeConfidence, text)] = [
+            (TrackingScopeConfidence.Unreviewed, "unreviewed"),
+            (TrackingScopeConfidence.Candidate, "candidate"),
+            (TrackingScopeConfidence.Reviewed, "reviewed")
+        ]
+        expect(all_conf.len()).to_equal(3)
+        for pair in all_conf:
+            val conf = pair.0
+            val label = pair.1
+            expect(tracking_confidence_to_text(conf)).to_equal(label)
+            val parsed = tracking_confidence_parse(label)
+            expect(parsed.?).to_equal(true)
+            expect(tracking_confidence_to_text(parsed.unwrap())).to_equal(label)
+        expect(tracking_confidence_parse("guessed").?).to_equal(false)
+
+    it "roundtrips all 14 TrackingSelectorDim dimensions":
+        val dims: [(TrackingSelectorDim, text)] = [
+            (TrackingSelectorDim.HostOs, "host_os"),
+            (TrackingSelectorDim.TargetOs, "target_os"),
+            (TrackingSelectorDim.HostArch, "host_arch"),
+            (TrackingSelectorDim.TargetArch, "target_arch"),
+            (TrackingSelectorDim.Abi, "abi"),
+            (TrackingSelectorDim.ObjectFormat, "object_format"),
+            (TrackingSelectorDim.Execution, "execution"),
+            (TrackingSelectorDim.Backend, "backend"),
+            (TrackingSelectorDim.Stage, "stage"),
+            (TrackingSelectorDim.MemoryProfile, "memory_profile"),
+            (TrackingSelectorDim.Environment, "environment"),
+            (TrackingSelectorDim.Toolchain, "toolchain"),
+            (TrackingSelectorDim.Provider, "provider"),
+            (TrackingSelectorDim.Device, "device")
+        ]
+        expect(dims.len()).to_equal(14)
+        for pair in dims:
+            val dim = pair.0
+            val label = pair.1
+            expect(tracking_selector_dim_to_text(dim)).to_equal(label)
+            val parsed = tracking_selector_dim_parse(label)
+            expect(parsed.?).to_equal(true)
+            expect(tracking_selector_dim_to_text(parsed.unwrap())).to_equal(label)
+        expect(tracking_selector_dim_parse("arch").?).to_equal(false)
+
+    it "normalizes architectures and platforms and rejects unknown or wildcard selector values":
+        expect(tracking_arch_to_text(tracking_arch_parse("arm64").unwrap())).to_equal("aarch64")
+        expect(tracking_arch_to_text(tracking_arch_parse("rv64").unwrap())).to_equal("riscv64")
+        expect(tracking_arch_to_text(tracking_arch_parse("rv64gc").unwrap())).to_equal("riscv64")
+        expect(tracking_arch_to_text(tracking_arch_parse("armv7").unwrap())).to_equal("arm32")
+        expect(tracking_arch_to_text(tracking_arch_parse("amd64").unwrap())).to_equal("x86_64")
+
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.TargetArch, "arm64")).to_equal(Some("aarch64"))
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.TargetArch, "rv64gc")).to_equal(Some("riscv64"))
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.HostArch, "amd64")).to_equal(Some("x86_64"))
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.TargetArch, "armv7")).to_equal(Some("arm32"))
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.TargetOs, "darwin")).to_equal(Some("macos"))
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.HostOs, "sosix")).to_equal(Some("simpleos"))
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.Backend, " LLVM ")).to_equal(Some("llvm"))
+
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.TargetOs, "unknown").?).to_equal(false)
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.TargetOs, "*").?).to_equal(false)
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.TargetArch, "unknown").?).to_equal(false)
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.TargetArch, "*").?).to_equal(false)
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.Backend, "*").?).to_equal(false)
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.Backend, "unknown").?).to_equal(false)
+        expect(tracking_selector_normalize_value(TrackingSelectorDim.Backend, "").?).to_equal(false)
+
+    it "roundtrips all 18 TrackingComponentFamily values and normalizes slash to dot":
+        val families: [(TrackingComponentFamily, text)] = [
+            (TrackingComponentFamily.Language, "language"),
+            (TrackingComponentFamily.Compiler, "compiler"),
+            (TrackingComponentFamily.Interpreter, "interpreter"),
+            (TrackingComponentFamily.Jit, "jit"),
+            (TrackingComponentFamily.Loader, "loader"),
+            (TrackingComponentFamily.Linker, "linker"),
+            (TrackingComponentFamily.Runtime, "runtime"),
+            (TrackingComponentFamily.CoreLib, "core_lib"),
+            (TrackingComponentFamily.Platform, "platform"),
+            (TrackingComponentFamily.Simpleos, "simpleos"),
+            (TrackingComponentFamily.Toolchain, "toolchain"),
+            (TrackingComponentFamily.Testing, "testing"),
+            (TrackingComponentFamily.DeveloperTools, "developer_tools"),
+            (TrackingComponentFamily.AppLib, "app_lib"),
+            (TrackingComponentFamily.Apps, "apps"),
+            (TrackingComponentFamily.Infrastructure, "infrastructure"),
+            (TrackingComponentFamily.Docs, "docs"),
+            (TrackingComponentFamily.Unknown, "unknown")
+        ]
+        expect(families.len()).to_equal(18)
+        for pair in families:
+            val fam = pair.0
+            val label = pair.1
+            expect(tracking_component_family_to_text(fam)).to_equal(label)
+            val parsed = tracking_component_family_parse(label)
+            expect(parsed.?).to_equal(true)
+            expect(tracking_component_family_to_text(parsed.unwrap())).to_equal(label)
+
+        val comp = tracking_component_parse("compiler/mir").unwrap()
+        expect(tracking_component_to_text(comp)).to_equal("compiler.mir")
+        val deep = tracking_component_parse("compiler/frontend/parser").unwrap()
+        expect(tracking_component_to_text(deep)).to_equal("compiler.frontend.parser")
+        expect(tracking_component_to_text(tracking_component_parse("unknown").unwrap())).to_equal("unknown")
+        expect(tracking_component_parse("unknown.child").?).to_equal(false)
+        expect(tracking_component_parse("compiler.bad-char").?).to_equal(false)
+        expect(tracking_component_parse("compiler.a.b.c").?).to_equal(false)
+
+    it "roundtrips all 16 TrackingWorkKind values and all 6 TrackingClaimState values":
+        val work_kinds: [(TrackingWorkKind, text)] = [
+            (TrackingWorkKind.Implementation, "implementation"),
+            (TrackingWorkKind.Verification, "verification"),
+            (TrackingWorkKind.Investigation, "investigation"),
+            (TrackingWorkKind.Research, "research"),
+            (TrackingWorkKind.Design, "design"),
+            (TrackingWorkKind.TestDevelopment, "test_development"),
+            (TrackingWorkKind.Refactor, "refactor"),
+            (TrackingWorkKind.Performance, "performance"),
+            (TrackingWorkKind.Documentation, "documentation"),
+            (TrackingWorkKind.Migration, "migration"),
+            (TrackingWorkKind.Integration, "integration"),
+            (TrackingWorkKind.Maintenance, "maintenance"),
+            (TrackingWorkKind.ReleaseQualification, "release_qualification"),
+            (TrackingWorkKind.Triage, "triage"),
+            (TrackingWorkKind.Mixed, "mixed"),
+            (TrackingWorkKind.Unknown, "unknown")
+        ]
+        expect(work_kinds.len()).to_equal(16)
+        for pair in work_kinds:
+            val wk = pair.0
+            val label = pair.1
+            expect(tracking_work_kind_to_text(wk)).to_equal(label)
+            val parsed = tracking_work_kind_parse(label)
+            expect(parsed.?).to_equal(true)
+            expect(tracking_work_kind_to_text(parsed.unwrap())).to_equal(label)
+        expect(tracking_work_kind_parse("nonexistent").?).to_equal(false)
+
+        val claims: [(TrackingClaimState, text)] = [
+            (TrackingClaimState.Unclaimed, "unclaimed"),
+            (TrackingClaimState.Claimed, "claimed"),
+            (TrackingClaimState.AwaitingVerifier, "awaiting_verifier"),
+            (TrackingClaimState.Released, "released"),
+            (TrackingClaimState.Done, "done"),
+            (TrackingClaimState.Stale, "stale")
+        ]
+        expect(claims.len()).to_equal(6)
+        for pair in claims:
+            val st = pair.0
+            val label = pair.1
+            expect(tracking_claim_state_to_text(st)).to_equal(label)
+            val parsed = tracking_claim_state_parse(label)
+            expect(parsed.?).to_equal(true)
+            expect(tracking_claim_state_to_text(parsed.unwrap())).to_equal(label)
+        expect(tracking_claim_state_to_text(tracking_claim_state_parse("fixing").unwrap())).to_equal("claimed")
+        expect(tracking_claim_state_to_text(tracking_claim_state_parse("working").unwrap())).to_equal("claimed")
+        expect(tracking_claim_state_to_text(tracking_claim_state_parse("waiting_verify").unwrap())).to_equal("awaiting_verifier")
+
+    it "validates estimates with strict unknown/not_applicable None and zero basis_ref rules":
+        expect(validate_err(make_estimate(TrackingEstimateState.Unknown, None, None, None, ""))).to_equal("<ok>")
+        expect(validate_err(make_estimate(TrackingEstimateState.Unknown, Some(5), None, None, ""))).to_contain("must not carry numeric")
+        expect(validate_err(make_estimate(TrackingEstimateState.NotApplicable, None, None, None, ""))).to_equal("<ok>")
+        expect(validate_err(make_estimate(TrackingEstimateState.NotApplicable, None, Some(10), None, ""))).to_contain("must not carry numeric")
+
+        expect(validate_err(make_estimate(TrackingEstimateState.Estimated, Some(10), Some(20), Some(40), ""))).to_equal("<ok>")
+        expect(validate_err(make_estimate(TrackingEstimateState.Measured, Some(15), Some(15), Some(15), ""))).to_equal("<ok>")
+        expect(validate_err(make_estimate(TrackingEstimateState.Estimated, None, Some(10), Some(20), ""))).to_contain("missing low_min")
+        expect(validate_err(make_estimate(TrackingEstimateState.Estimated, Some(10), None, Some(20), ""))).to_contain("missing likely_min")
+        expect(validate_err(make_estimate(TrackingEstimateState.Estimated, Some(10), Some(20), None, ""))).to_contain("missing high_min")
+        expect(validate_err(make_estimate(TrackingEstimateState.Estimated, Some(-1), Some(5), Some(10), ""))).to_contain("0 <= low_min <= likely_min <= high_min")
+        expect(validate_err(make_estimate(TrackingEstimateState.Estimated, Some(20), Some(10), Some(30), ""))).to_contain("0 <= low_min <= likely_min <= high_min")
+        expect(validate_err(make_estimate(TrackingEstimateState.Estimated, Some(10), Some(30), Some(20), ""))).to_contain("0 <= low_min <= likely_min <= high_min")
+
+        expect(validate_err(make_estimate(TrackingEstimateState.Estimated, Some(0), Some(5), Some(10), ""))).to_contain("requires explicit basis_ref")
+        expect(validate_err(make_estimate(TrackingEstimateState.Estimated, Some(0), Some(0), Some(0), "doc/08_tracking/already_done.md"))).to_equal("<ok>")
+
+        var blank_id = make_estimate(TrackingEstimateState.Unknown, None, None, None, "")
+        blank_id.item_id = ""
+        expect(validate_err(blank_id)).to_contain("non-empty")
+
+    it "maps paths and legacy areas conservatively without turning general into common":
+        expect(tracking_component_to_text(tracking_component_candidate_for_path("src/compiler/50.mir/lower.spl"))).to_equal("compiler.mir")
+        expect(tracking_component_to_text(tracking_component_candidate_for_path("src/lib/nogc_sync_mut/database/bug.spl"))).to_equal("core_lib.database")
+        expect(tracking_component_to_text(tracking_component_candidate_for_path("src/os/kernel/sched.spl"))).to_equal("simpleos.kernel")
+        expect(tracking_component_to_text(tracking_component_candidate_for_path("src/app/tracking/main.spl"))).to_equal("developer_tools.tracking")
+        expect(tracking_component_to_text(tracking_component_candidate_for_path("doc/08_tracking/bug/bug_db.sdn"))).to_equal("unknown")
+        expect(tracking_component_to_text(tracking_component_candidate_for_path("doc/05_design/spec.md"))).to_equal("docs")
+
+        expect(tracking_component_to_text(tracking_legacy_area_to_component("general"))).to_equal("unknown")
+        expect(tracking_component_to_text(tracking_legacy_area_to_component(""))).to_equal("unknown")
+        expect(tracking_component_to_text(tracking_legacy_area_to_component("unknown"))).to_equal("unknown")
+        expect(tracking_component_to_text(tracking_legacy_area_to_component("parser"))).to_equal("compiler.frontend.parser")
+        expect(tracking_component_to_text(tracking_legacy_area_to_component("sspec-verification"))).to_equal("testing.sspec")
+        expect(tracking_component_to_text(tracking_legacy_area_to_component("compiler/mir"))).to_equal("compiler.mir")

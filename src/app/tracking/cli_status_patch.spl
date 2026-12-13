@@ -1,0 +1,110 @@
+#![allow(primitive_api)] # Byte-preserving status patcher returns a Result<bool, text> outcome.
+# Byte-preserving single-row status patcher for non-sharded SDN databases.
+
+use std.io_runtime.{file_exists, read_file_text_result}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow, split_sdn_row, strip_quotes}
+use std.nogc_sync_mut.database.atomic.{FileLock}
+use std.nogc_sync_mut.database.csm_seal.{
+    csm_verify, csm_strip_legacy_header, csm_seal_add, csm_seal_prune,
+    csm_writer_algo, csm_policy_listed, CSM_OK, CSM_CORRUPT,
+    CSM_MERGED_UNSEALED, CSM_MISSING, CSM_LEGACY
+}
+
+pub fn trk_patch_primary_status_preserving_bytes(
+    path: text,
+    table_name: text,
+    item_id: text,
+    new_status: text,
+    updated_at: text
+) -> Result<bool, text>:
+    var lock: FileLock = FileLock.for_file(path)
+    if not lock.try_acquire(5000):
+        return Err("could not acquire file lock for {path}")
+    val res = _trk_sp_patch_status_locked(path, table_name, item_id, new_status, updated_at)
+    lock.release()
+    res
+
+fn _trk_sp_patch_status_locked(
+    path: text,
+    table_name: text,
+    item_id: text,
+    new_status: text,
+    updated_at: text
+) -> Result<bool, text>:
+    if file_exists(path + ".wal"):
+        val wal = match read_file_text_result(path + ".wal"):
+            Ok(v): v
+            Err(_): return Err("cannot read WAL for {path}")
+        if wal.trim() != "":
+            return Err("pending WAL exists for {path}")
+    val original = match read_file_text_result(path):
+        Ok(v): v
+        Err(_): return Err("cannot read {path}")
+    val verdict = csm_verify(path, original)
+    if verdict.state == CSM_CORRUPT:
+        return Err("corrupt seal for {path}: {verdict.detail}")
+    if verdict.state == CSM_MISSING and csm_policy_listed(path):
+        return Err("missing required seal for {path}")
+    val has_seal = verdict.state == CSM_OK or verdict.state == CSM_MERGED_UNSEALED or verdict.state == CSM_LEGACY
+    val body = if verdict.state == CSM_LEGACY: csm_strip_legacy_header(original) else: original
+    val loaded_db = match SdnDatabase.load(path):
+        Some(d): d
+        None: return Err("cannot parse database {path}")
+    val table = match loaded_db.get_table(table_name):
+        Some(t): t
+        None: return Err("table {table_name} not found in {path}")
+    var target_row: SdnRow? = None
+    for r in table.valid_rows():
+        if (r.get("id") ?? "").trim() == item_id:
+            target_row = Some(r.copy())
+            break
+    var row = match target_row:
+        Some(r): r
+        None: return Err("item '{item_id}' not found in {table_name}")
+    row.set("status", new_status)
+    if table.columns.contains("updated_at"):
+        row.set("updated_at", updated_at)
+    var one = SdnTable.new(table_name, table.columns)
+    one.add_row(row)
+    val encoded = one.to_sdn().split("\n")
+    if encoded.len() < 2:
+        return Err("failed to encode updated row for {item_id}")
+    val new_line = encoded[1]
+
+    val use_crlf = body.contains("\r\n")
+    val lines = body.replace("\r\n", "\n").split("\n")
+    var out_lines: [text] = []
+    var in_table = false
+    var replaced = false
+    for raw in lines:
+        val trimmed = raw.trim()
+        if raw.starts_with(table_name + " |"):
+            in_table = true
+            out_lines.push(raw)
+            continue
+        if in_table:
+            if trimmed == "" or (not raw.starts_with(" ") and not raw.starts_with("\t") and trimmed.contains(" |")):
+                in_table = false
+            elif not replaced and not trimmed.starts_with("#"):
+                val parts = split_sdn_row(trimmed)
+                if parts.len() > 0 and strip_quotes(parts[0].trim()).trim() == item_id:
+                    out_lines.push(new_line)
+                    replaced = true
+                    continue
+        out_lines.push(raw)
+    if not replaced:
+        return Err("could not locate row '{item_id}' in {table_name}")
+    val lf_updated = out_lines.join("\n")
+    val updated = if use_crlf: lf_updated.replace("\n", "\r\n") else: lf_updated
+    if has_seal:
+        val seal = csm_seal_add(path, updated, csm_writer_algo(path))
+        if seal == "":
+            return Err("failed to write .csm seal for {path}")
+        if not file_atomic_write(path, updated):
+            return Err("failed atomic write for {path}")
+        csm_seal_prune(path, seal)
+        return Ok(true)
+    if not file_atomic_write(path, updated):
+        return Err("failed atomic write for {path}")
+    Ok(true)
