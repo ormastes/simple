@@ -246,3 +246,9 @@ The decoder now rejects conversion failures while preserving empty arguments.
 The interpreter library harness passed all three examples in
 `test/01_unit/os/services/launcher/launcher_wire_utf8_spec.spl` after two failed
 before the change. Other non-optional return sites remain open.
+
+## 2026-12-13 Reject undecodable SOCKS5 domain names
+
+Complete request and reply frames with invalid UTF-8 must follow the existing empty-domain error path. Previously both called len on nil.
+
+`test/01_unit/os/proxy/socks5_domain_text_spec.spl` passed 2/2 after two failures in the interpreter library harness. Existing SOCKS5 tests passed 31/31.
