@@ -679,6 +679,37 @@ static void check_map_input_ownership(void) {
           "mapping a tagged array preserves its existing float");
 }
 
+static int64_t remember_rejected_item(int64_t closure, int64_t item) {
+    rt_closure_set_capture(closure, 0, item);
+    return rt_value_bool(0);
+}
+
+static void check_filter_input_ownership(void) {
+    SplArray* packed = rt_array_new_with_cap_f64(64);
+    for (int i = 0; i < 64; i++) rt_typed_f64_push(packed, i & 1 ? 2.0 : 0.0);
+    int64_t predicate = closure_of(elem_is_big);
+    rt_closure_set_boundary_facts(predicate, (2 << 11) | 1);
+    int64_t before = rt_heap_registry_count();
+    SplArray* kept = (SplArray*)(uintptr_t)rt_array_filter(packed, predicate);
+    int64_t growth = rt_heap_registry_count() - before;
+    CHECK(growth == 33, "filter retained %lld heap objects; expected the output and its 32 boxed elements", (long long)growth);
+    CHECK(rt_array_len(kept) == 32 && rt_core_as_float(spl_core_array_value_at(kept, 31)) == 2.0,
+          "filter preserves accepted packed elements");
+
+    int64_t remembers = rt_closure_new((int64_t)(uintptr_t)remember_rejected_item, 1);
+    kept = (SplArray*)(uintptr_t)rt_array_filter(packed, remembers);
+    int64_t captured = rt_closure_get_capture(remembers, 0);
+    CHECK(rt_array_len(kept) == 0 && rt_core_is_float(captured) && rt_core_as_float(captured) == 2.0,
+          "unmarked rejecting predicate can retain its input");
+
+    SplArray* tagged = rt_array_new(1);
+    int64_t original = rt_value_float(0.0);
+    rt_array_push(tagged, original);
+    kept = (SplArray*)(uintptr_t)rt_array_filter(tagged, predicate);
+    CHECK(rt_array_len(kept) == 0 && spl_core_array_value_at(tagged, 0) == original && rt_core_is_float(original),
+          "rejecting a tagged input leaves its existing float owned by the source");
+}
+
 static void check_fold_ownership(void) {
     SplArray* packed = packed_of(&sets[0]);
     int64_t closure = rt_closure_new((int64_t)(uintptr_t)count_fold_item, 0);
@@ -792,6 +823,7 @@ int main(void) {
     check_accounting();
     check_fold_ownership();
     check_map_input_ownership();
+    check_filter_input_ownership();
     check_data_pointer();
     check_threads();
 #endif
