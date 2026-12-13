@@ -5005,11 +5005,30 @@ mod declared_signed_binding_tests {
 
     #[test]
     fn out_of_range_value_bound_to_declared_i32_wraps() {
-        // Divide in-program: `main`'s own i32 truncation would hide the width.
-        let local = "fn probe() -> i64:\n    val x: i32 = 3000000000\n    x / 1000\nmain = probe()\n";
-        assert_eq!(run(local), -1294967);
-        let param = "fn echo32(x: i32) -> i64:\n    x / 1000\nmain = echo32(3000000000)\n";
-        assert_eq!(run(param), -1294967);
+        // REQ-1147 rejects literals before evaluation. Use a computed i64
+        // to test runtime narrowing, then divide before main truncates.
+        let local = "fn probe() -> i64:\n    val x: i32 = wide()\n    x / 1000\nmain = probe()\n";
+        let param = "fn echo32(x: i32) -> i64:\n    x / 1000\nmain = echo32(wide())\n";
+        for source in [local, param] {
+            crate::interpreter::clear_interpreter_state();
+            assert_eq!(run(&format!("fn wide() -> i64:\n    3000000000\n{source}")), -1294967);
+        }
+    }
+
+    #[test]
+    fn out_of_range_i32_literals_are_rejected_before_narrowing() {
+        for literal in ["3000000000", "-2147483649"] {
+            for source in [
+                format!("fn probe() -> i64:\n    val x: i32 = {literal}\n    x\nmain = probe()\n"),
+                format!("fn echo32(x: i32) -> i64:\n    x\nmain = echo32({literal})\n"),
+            ] {
+                crate::interpreter::clear_interpreter_state();
+                let module = Parser::new(&source).parse().expect("parse");
+                let error = evaluate_module(&module.items).expect_err("out-of-range i32 literal").to_string();
+                assert!(error.contains("E1003"), "{error}");
+                assert!(error.contains(&format!("literal {literal} is out of range for i32")), "{error}");
+            }
+        }
     }
 
     #[test]
