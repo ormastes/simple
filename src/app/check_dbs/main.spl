@@ -20,6 +20,7 @@ use std.database.bug.{load_bug_database_checked, BugDatabase}
 use std.database.feature.{load_feature_database, FeatureDatabase}
 use std.database.test.{load_test_database, TestDatabase}
 use std.database.todo.{load_todo_database, TodoDatabase}
+use std.nogc_sync_mut.database.task.{load_task_database, TaskDatabase}
 use std.io_runtime.{file_exists}
 
 # ============================================================================
@@ -30,12 +31,20 @@ struct DbEntry:
     name: text
     path: text
 
-fn get_db_entries() -> [DbEntry]:
+fn _cdbs_prefix_path(root: text, rel: text) -> text:
+    if root == "":
+        return rel
+    var clean = root
+    while clean.ends_with("/"):
+        clean = clean[0:clean.len() - 1]
+    "{clean}/{rel}"
+
+fn get_db_entries(root: text) -> [DbEntry]:
     [
-        DbEntry(name: "bug", path: "doc/08_tracking/bug/bug_db.sdn"),
-        DbEntry(name: "feature", path: "doc/08_tracking/feature/feature_db.sdn"),
-        DbEntry(name: "test", path: "doc/08_tracking/test/test_db.sdn"),
-        DbEntry(name: "todo", path: "doc/08_tracking/todo/todo_db.sdn")
+        DbEntry(name: "bug", path: _cdbs_prefix_path(root, "doc/08_tracking/bug/bug_db.sdn")),
+        DbEntry(name: "feature", path: _cdbs_prefix_path(root, "doc/08_tracking/feature/feature_db.sdn")),
+        DbEntry(name: "test", path: _cdbs_prefix_path(root, "doc/08_tracking/test/test_db.sdn")),
+        DbEntry(name: "todo", path: _cdbs_prefix_path(root, "doc/08_tracking/todo/todo_db.sdn"))
     ]
 
 # ============================================================================
@@ -152,12 +161,40 @@ fn check_todo_db(path: text) -> [DbIssue]:
 
     issues
 
+fn check_task_db(path: text) -> [DbIssue]:
+    var issues: [DbIssue] = []
+
+    val parse_issues = check_sdn_parse(path, "task")
+    for issue in parse_issues:
+        issues.push(issue)
+    if parse_issues.len() > 0:
+        return issues
+
+    val db_opt = load_task_database(path)
+    if not db_opt.?:
+        issues.push(DbIssue(
+            db_name: "task",
+            severity: "error",
+            issue_type: "load_failed",
+            message: "Failed to load task database from {path}",
+            auto_fixable: false
+        ))
+        return issues
+
+    val db = db_opt.unwrap()
+    val db_issues = db.validate()
+    for issue in db_issues:
+        issues.push(issue)
+
+    issues
+
 fn check_one_db(entry: DbEntry) -> [DbIssue]:
     match entry.name:
         "bug": check_bug_db(entry.path)
         "feature": check_feature_db(entry.path)
         "test": check_test_db(entry.path)
         "todo": check_todo_db(entry.path)
+        "task": check_task_db(entry.path)
         _: []
 
 # ============================================================================
@@ -189,31 +226,33 @@ fn print_report(all_issues: [DbIssue], verbose: bool):
     print "Summary: {errors} error(s), {warnings} warning(s), {infos} info(s)"
 
 fn print_json_report(all_issues: [DbIssue]):
-    print "{"
+    val lb = r"{"
+    val rb = r"}"
+    print lb
     print "  \"issues\": ["
     var i = 0
     for issue in all_issues:
         val comma = if i < all_issues.len() - 1: "," else: ""
         val fixable_str = if issue.auto_fixable: "true" else: "false"
-        print "    {"
+        print "    " + lb
         print "      \"db_name\": \"{issue.db_name}\","
         print "      \"severity\": \"{issue.severity}\","
         print "      \"issue_type\": \"{issue.issue_type}\","
         print "      \"message\": \"{issue.message}\","
         print "      \"auto_fixable\": {fixable_str}"
-        print "    }{comma}"
+        print "    " + rb + "{comma}"
         i = i + 1
     print "  ],"
     val errors = count_by_severity(all_issues, "error")
     val warnings = count_by_severity(all_issues, "warning")
     val infos = count_by_severity(all_issues, "info")
-    print "  \"summary\": {"
+    print "  \"summary\": " + lb
     print "    \"errors\": {errors},"
     print "    \"warnings\": {warnings},"
     print "    \"infos\": {infos},"
     print "    \"total\": {all_issues.len()}"
-    print "  }"
-    print "}"
+    print "  " + rb
+    print rb
 
 # ============================================================================
 # Main
@@ -226,10 +265,13 @@ fn main() -> i64:
     var verbose = false
     var json_out = false
     var db_filter = ""
+    var root_dir = ""
 
-    for arg in args:
+    var ai = 0
+    while ai < args.len():
+        val arg = args[ai]
         if arg == "--help" or arg == "-h":
-            print "Usage: simple check-dbs [--db=<bug|feature|test|todo>] [--verbose] [--json]"
+            print "Usage: simple check-dbs [--db=<bug|feature|test|todo|task>] [--root=<dir>] [--verbose] [--json]"
             return 0
         elif arg == "--verbose" or arg == "-v":
             verbose = true
@@ -237,8 +279,16 @@ fn main() -> i64:
             json_out = true
         elif arg.starts_with("--db="):
             db_filter = arg[5:]
+        elif arg.starts_with("--root="):
+            root_dir = arg[7:]
+        elif arg == "--root" and ai + 1 < args.len():
+            root_dir = args[ai + 1]
+            ai = ai + 1
+        ai = ai + 1
 
-    val entries = get_db_entries()
+    var entries = get_db_entries(root_dir)
+    if db_filter == "task":
+        entries.push(DbEntry(name: "task", path: _cdbs_prefix_path(root_dir, "doc/08_tracking/task/task_db.sdn")))
 
     # Collect all issues
     var all_issues: [DbIssue] = []

@@ -3,7 +3,12 @@
 ## Problem
 `doc/08_tracking/bug/bug_db.sdn` is one ~9k-line SDN file (tables `strings`,
 `bug_descriptions`, `bugs_active`, `bugs`, `bug_investigation_logs`,
-`bug_fix_strategies`, `bug_difficulty`, `bug_fix_claims`, `bug_scope`) sealed by
+`bug_fix_strategies`, `bug_difficulty`, `bug_fix_claims`, `bug_scope`, plus
+sharded `bug_token_usage`, `bug_closure`, `bug_environments`, and the 8 v2
+side tables: `bug_classification`, `bug_scope_selectors`,
+`bug_affected_components`, `bug_acceptance`, `bug_effort`,
+`bug_acceptance_receipts`, `bug_disposition`, `bug_blockers` — all 19
+registered in `bug_shard_tables()`) sealed by
 one `bug_db.<algo>_<hex>.csm` sidecar. ~30 parallel fix PRs each edit 1-3 rows,
 so every merge stales every other PR's seal: constant merge+reseal churn,
 rewinds, duplicate rows and a serialized landing bottleneck.
