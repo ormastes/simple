@@ -1,0 +1,28 @@
+# @req REQ-SSPEC-APP
+use std.spec.*
+use app.mcp.main_lazy_ctx_tools.{ctx_cap_bytes, ctx_chunk_text, ctx_smart_truncate, CtxCapVerdict}
+use app.mcp.ctx_retention.{CtxByteCount}
+
+describe "Context tool UTF-8 budgets":
+    it "caps payloads at complete scalar boundaries":
+        val clipped = ctx_cap_bytes("한글", CtxByteCount(bytes: 4))
+        expect(clipped.body).to_equal("한")
+        expect(clipped.verdict).to_equal(CtxCapVerdict.Cut)
+        expect(ctx_cap_bytes("éab", CtxByteCount(bytes: 4)).verdict).to_equal(CtxCapVerdict.Whole)
+        expect(ctx_cap_bytes("🙂", CtxByteCount(bytes: 3)).body).to_equal("")
+
+    it "splits long lines without splitting or dropping scalars":
+        val pieces = ctx_chunk_text("éééé", CtxByteCount(bytes: 4))
+        expect(pieces).to_equal(["éé", "éé"])
+        expect(ctx_chunk_text("한글abc", CtxByteCount(bytes: 5))).to_equal(["한", "글ab", "c"])
+
+    it "reports actual omitted bytes without an invented final newline":
+        val cut = ctx_smart_truncate("한글", CtxByteCount(bytes: 4), "...")
+        expect(cut.omitted_bytes.bytes).to_equal(6)
+        expect(cut.omitted_lines.count).to_equal(1)
+        expect(cut.body).to_equal("...")
+
+    it "terminates on nonpositive budgets and preserves oversized individual scalars":
+        expect(ctx_chunk_text("text", CtxByteCount(bytes: 0)).len()).to_equal(0)
+        expect(ctx_chunk_text("🙂a", CtxByteCount(bytes: 1))).to_equal(["🙂", "a"])
+        expect(ctx_cap_bytes("text", CtxByteCount(bytes: -1)).body).to_equal("")

@@ -88,21 +88,26 @@ describe "capture cap accounting":
         assert_false(r.contains("output truncated"))
         assert_equal(_truncations(), 0)
 
-    it "detects the cap from the runtime marker when the receipt flag is dropped":
+    it "reports exactly one marker with the actual omitted byte count":
         _fresh_store()
-        # Direct bounded run: the legacy fallback path keeps the runtime
-        # marker in the stream even when stdout_truncated is false. Either
-        # way, the handler must report the capture as truncated. The shell
+        # The owned provider includes its marker within the byte cap.
+        # Legacy capture adds it outside. Both must account for every
+        # original byte and report truncation via the receipt. The shell
         # is resolved like the ctx handlers do: a literal "/bin/sh" does not
         # spawn on Windows (exit -1, empty capture).
         val (sh_path, sh_args) = resolve_shell_argv("head -c 20000 /dev/zero | tr -c a a")
         val res = ctx_run_bounded(sh_path, sh_args, CtxTimeoutMs(ms: 15000), CtxByteCount(bytes: 512))
         assert_true(res.truncated == CtxCaptureCut.Capped)
-        # Receipt-flag path (e.g. Windows seed): our own marker. Legacy
-        # fallback path: the runtime's marker. Exactly one of the two.
-        val ours = res.stdout.contains("[capture truncated at 512 bytes]")
-        val runtime = res.stdout.contains("[output truncated: 19488 bytes omitted]")
-        assert_true(ours != runtime)
+        val parts = res.stdout.split("\n")
+        if res.stdout.contains("[output truncated:"):
+            assert_equal(parts.len(), 3)
+            val kept = parts[0].byte_len() + parts[2].byte_len()
+            assert_true(kept == 512 or res.stdout.byte_len() == 512)
+            assert_equal(parts[1], "[output truncated: " + str(20000 - kept) + " bytes omitted]")
+        else:
+            assert_equal(parts.len(), 2)
+            assert_equal(parts[0].byte_len(), 512)
+            assert_equal(parts[1], "[capture truncated at 512 bytes]")
         assert_equal(_truncations(), 1)
 
     it "does not treat unrelated text mentioning both marker fragments as truncated":
