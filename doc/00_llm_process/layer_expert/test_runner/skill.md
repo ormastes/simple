@@ -605,3 +605,15 @@ They keep the old bytes: blank lines before the first kept line are dropped.
 Do not reintroduce `result = result + line` in these paths. Pinned in
 `test/01_unit/app/test_runner_mcdc_transport_spec.spl`. Root cause and the
 proposed MIR fix: `doc/08_tracking/bug/native_text_concat_reassign_leak_2026-12-01.md`.
+
+## Harnessed `run` children: marker in the child env only (2026-12-13)
+
+`spawn_async_test` marks `run` children with `SIMPLE_TEST_CHILD_ENV_SCRUB=1`
+through `spawn_tracked_test_process(..., mark_spec_child)` ->
+`sosix_test_spawn_plan`, whose capture shell does
+`export SIMPLE_TEST_CHILD_ENV_SCRUB=1`. Never set the marker in the runner's
+own env around a spawn: the unowned fallback (`process_spawn_async`, used
+under the bootstrap session guard) scrubs `SIMPLE_EXECUTION_MODE` /
+`SIMPLE_RUNTIME_MODE` from the child when the PARENT is marked. The Windows
+owned capture has no shell and does not mark. Pinned by
+`test/01_unit/lib/test_runner/async_child_marker_spec.spl`.
