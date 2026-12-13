@@ -1,7 +1,10 @@
 # Stage 3 downstream high-memory exit 139
 
 Date: 2026-08-14
-Status: FOCUSED PASS / STAGE 3 VERIFICATION PENDING
+Status: FIXED (2026-12-13: fix a906e4717fb is in cfee5deb, the source of the
+admitted pure-Simple P4 `rc-1.0.0-rc.72`; see
+`simpleos_toolchain_deployment_desktop_boot_blockers_2026-08-14.md`
+"Resolution 2026-12-13")
 Owner: compiler MIR local HIR metadata
 Source: `src/compiler/50.mir/mir_lowering_types.spl:414`
 
