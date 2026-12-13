@@ -1,7 +1,7 @@
 # Stage 2 `run` of a spec that imports the whole compiler peaks above 10 GB
 
 - **Id:** stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13
-- **Status:** closed (2026-12-13, closure trim; see "Result")
+- **Status:** open, fix-implemented-verification-pending (under 6 GB on the existing Stage 2; the fix commits are not yet compiled into a new Stage 2, which was blocked on host disk, see "Verification pending")
 - **Severity:** P2 (breaks the 6 GB owner rule; such specs cannot run on Stage 2)
 - **Found:** 2026-12-13, lane sub4-s2-leak, as the residual of
   `stage2_interp_copyout_spec_segv_over_8g_2026-12-13` (closed for the
@@ -90,18 +90,21 @@ and interpreter index building together add 43 MB on xray. With a trivial
 
 ## Fix
 
-- `bbaead236ca`: `EvalContext.backend` is typed `InterpreterBackendImpl`,
+- `395053ab099`: `EvalContext.backend` is typed `InterpreterBackendImpl`,
   the type it actually holds, so the `backend_api` edge is gone. The edit
   is in `env.spl`. It is two lines on line 13 and line 93, in a file another
   lane is editing for aliasing.
-- `a6ae49afd00`: the nine HIR files import from
+- `8cbe91de628`: the nine HIR files import from
   `compiler.core.{ast,ast_stmt,ast_expr,tokens,types}` instead of the
   facade.
-- `7abf3afabf4`: the driver's `unstub_reparse` parses inside the per-file
-  HIR transient scope (`lower_retained_reparsed_source_v1`), as the streaming
-  and shard paths already do. The re-parsed AST now dies with the scope
-  instead of staying resident beside `ctx.modules[name]`. This is a compiled
-  change and needs a Stage 2 rebuild.
+- Margin, not on this branch: `7abf3afabf4` (branch
+  `work/sub4-reparse-in-scope-20261213`) parses `unstub_reparse` inside the
+  per-file HIR transient scope (`lower_retained_reparsed_source_v1`), as the
+  streaming and shard paths already do. The re-parsed AST would then die with
+  the scope instead of staying resident beside `ctx.modules[name]`; the xray
+  split puts that at about 13% of HIR growth. It is a compiled driver change
+  with no execution coverage yet, so it stays off this branch until a
+  Stage 2 built from it passes.
 
 The two import edits take effect on the existing binary, because `run`
 lowers the spec's closure from source.
@@ -130,10 +133,35 @@ A/B against the base sources, warm:
 | item4 | 11/11, 2.23 s, 335,944 KiB | 11/11, 2.20 s, 336,108 KiB |
 | `interpreter_array_index_store_alias_direct_spec` | 9/9, 2.13 s, 334,868 KiB | 9/9, 2.12 s, 334,980 KiB |
 
+The four specs above do not load the changed files. The two target specs do,
+so they were also run on the seed, same-binary A/B, warm:
+
+| spec | base | fixed |
+|---|---|---|
+| `interpreter_mut_param_copyout_spec` | 53/53, 28.69 s, 989,520 KiB | 53/53, 24.71 s, 674,548 KiB |
+| `interpreter_backend_index_store_owned_spec` | 4/4, 9.82 s, 987,876 KiB | 4/4, 7.12 s, 675,372 KiB |
+
+A repeat of the index-store spec on Stage 2 without `SIMPLE_PHASE_RSS` peaks
+at 5,893,752 KiB (328.2 s). That is 6% under 6 GiB (6,291,456 KiB), and
+1.8% under 6,000,000 KiB.
+
 `stage3_hir_lowerer_reuse_contract_spec`, which pins the driver helper's
 text, passes 7/7 on the seed.
 
-**What this close does and does not cover.** It covers the two specs as they
+## Verification pending
+
+The two fix commits also compile into the next Stage 2: `env.spl` now imports
+`compiler.backend.interpreter`, which imports `env.spl`. No Stage 2 has been
+built from them. The flock-guarded build
+(`closure_rss/s2build_outer.sh`) waited from 10:48 to 11:30 for 15 GB of free
+disk while the host fell from 14 GB to 6.7 GB, and was stopped. Before closing:
+
+- build Stage 2 from this branch;
+- re-run the two target specs: same terminal error, peak under 6 GB;
+- re-run xray, alias, item4 and `interpreter_array_index_store_alias_direct_spec`,
+  with identical pass counts.
+
+**What a close will and will not cover.** It covers the two specs as they
 run today: they abort in their first example on the `me` struct-receiver
 refusal (`backend_interp_me_struct_receiver_no_copy_back_2026-12-13`). The
 peak above HIR end is that example's own interpreted work: +0.4 GB for the
@@ -144,4 +172,4 @@ the 6 GB rule has to be re-measured then.
 
 Evidence: `~/.claude/handover/sub4-20261213/closure_rss/`.
 
-close_evidence reproducer=test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl prevention=test/01_unit/compiler/backend/interpreter_backend_index_store_owned_spec.spl stage2=badde2e15245e4bf peak_kib=5896868 limit=6GB
+Pending close_evidence (existing Stage 2 only): reproducer=test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl prevention=test/01_unit/compiler/backend/interpreter_backend_index_store_owned_spec.spl stage2=badde2e15245e4bf peak_kib=5896868 limit=6GB
