@@ -366,33 +366,48 @@ pub fn parser_record_file_generic_constraint(param_name: text, constraint_types:
     file_generic_constraints[param_name] = constraint_types
     file_generic_constraint_modes[param_name] = mode
 
+# Inline and where bounds share the flat source-text representation. Keep
+# nested commas and associated equalities inside the bound. The AST bridge
+# reparses the captured spelling and diagnoses unsupported type forms.
+fn parser_inline_trait_bound_text(allow_arguments: bool) -> text:
+    val start = lex_token_start_get()
+    val name = par_text_get()
+    parser_advance()
+    if par_kind_get() != TOK_LT and par_kind_get() != TOK_LT_GENERIC:
+        return name
+    if not allow_arguments:
+        parser_error("parameterized inline bounds require a function declaration")
+        return name
+    var depth = 0
+    while true:
+        val kind = par_kind_get()
+        if kind == TOK_LT or kind == TOK_LT_GENERIC:
+            depth = depth + 1
+        elif kind == TOK_GT:
+            depth = depth - 1
+        elif kind == TOK_EOF or kind == TOK_NEWLINE or kind == TOK_COLON:
+            parser_error("unclosed inline trait arguments")
+            return name
+        parser_advance()
+        if depth == 0:
+            break
+    lex_source_slice(start, lex_token_start_get()).trim()
+
 pub fn parse_type_param_constraint_list() -> [text]:
-    # Parses [f32, i32, f64, i64] or [f32, i32, *] constraint list (the
-    # hardware/primitive-set candidate form), OR a bare trait-bound name
-    # (or `+`-joined names) as in `fn f<T: Speaker>` / `fn f<T: A + B>` --
-    # the standard trait-bound syntax used throughout the language
-    # (test/03_system/feature/language/traits_spec.spl,
-    # static_polymorphism_spec.spl). Without this branch, `T: Speaker`
-    # (no brackets) hit the `!= 144` guard below, returned an EMPTY list
-    # having consumed nothing, and left the unconsumed "Speaker>" tokens
-    # to desync the rest of parse_type_params' loop -- confirmed
-    # empirically: `fn announce<T: Speaker>(s: T) -> i64:` derailed into a
-    # cascade of "unexpected token in expression" parser errors starting
-    # at the arg list's closing `)`.
+    parser_constraint_list_v1(false)
+
+fn parser_constraint_list_v1(allow_arguments: bool) -> [text]:
+    # Hardware constraints use a bracketed list. Inline trait bounds use +.
     var types: [text] = []
     if par_kind_get() != 144:
         if par_kind_get() == 6:
-            types.push(par_text_get())
-            parser_advance()
-            while true:
-                if par_kind_get() != 60:
-                    break
+            types.push(parser_inline_trait_bound_text(allow_arguments))
+            while par_kind_get() == TOK_PLUS:
                 parser_advance()
                 if par_kind_get() != 6:
                     parser_error("expected trait bound after +")
                     break
-                types.push(par_text_get())
-                parser_advance()
+                types.push(parser_inline_trait_bound_text(allow_arguments))
         return types
     parser_advance()
     var ci: i64 = 0 - 1
@@ -416,6 +431,9 @@ pub fn parse_type_param_constraint_list() -> [text]:
     types
 
 fn parse_type_params_with_trait_bounds() -> ([text], [[text]]):
+    parse_header_type_params(false)
+
+fn parse_header_type_params(function_header: bool) -> ([text], [[text]]):
     # Parses canonical <T> and deprecated [T] declaration parameters.
     # Returns list of type parameter names (e.g., ["T", "U"])
     # Side effect: populates last_type_param_constraints and last_type_param_modes
@@ -492,7 +510,7 @@ fn parse_type_params_with_trait_bounds() -> ([text], [[text]]):
             parser_advance()
             # Bracket lists are hardware candidate/limit sets, not trait conjunctions.
             val is_trait_bound = is_colon_constraint and par_kind_get() != 144
-            val constraint_types = parse_type_param_constraint_list()
+            val constraint_types = parser_constraint_list_v1(function_header and is_trait_bound)
             if is_trait_bound:
                 trait_bounds = constraint_types
                 if trait_bounds.len() == 0:
@@ -748,7 +766,7 @@ fn parse_fn_decl(is_async: i64) -> i64:
     val previous_collection_owner = parser_collection_site_owner_push(fn_name)
 
     # Parse optional type parameters: fn name<T, U>(...)
-    val parsed_type_params = parse_type_params_with_trait_bounds()
+    val parsed_type_params = parse_header_type_params(true)
     val type_params = parsed_type_params.0
     val inline_trait_bounds = parsed_type_params.1
 
