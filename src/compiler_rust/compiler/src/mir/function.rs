@@ -187,7 +187,7 @@ pub struct MirFunction {
     pub closure_box_releases: bool,
     /// Some only for uninstrumented hosted source functions. Resolved JIT call
     /// destinations are filled after this module's definitions are declared.
-    pub(crate) fresh_closure_call_ids: Option<HashMap<VReg, u32>>,
+    pub(crate) fresh_closure_call_ids: Option<HashMap<VReg, (u32, Option<u32>)>>,
 
     next_vreg: u32,
     next_block: u32,

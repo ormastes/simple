@@ -2580,7 +2580,10 @@ pub extern "C" fn rt_typed_words_byte_write_trap() {
 /// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
 #[no_mangle]
 pub extern "C" fn rt_trap_index_oob(array: RuntimeValue, index: i64) {
-    let len = rt_array_len_safe(array);
+    report_index_oob(index, rt_array_len_safe(array));
+}
+
+pub(super) fn report_index_oob(index: i64, len: i64) -> ! {
     eprintln!("error: semantic: array index out of bounds: index is {index} but length is {len}");
     crate::sandbox_exit::before_fatal();
     std::process::exit(1);

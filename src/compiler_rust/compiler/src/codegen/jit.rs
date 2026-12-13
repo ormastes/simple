@@ -92,6 +92,7 @@ impl JitCompiler {
         backend.codegen_workers = jit_codegen_workers();
         backend.jit_runtime_errors = true;
         backend.trusted_closure_runtime = trusted_closure_runtime;
+        backend.trusted_reader_runtime = super::fresh_closure_factory::trusted_reader_runtime(&symbols);
 
         Ok(Self {
             backend,
