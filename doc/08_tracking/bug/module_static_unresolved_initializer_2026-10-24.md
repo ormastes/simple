@@ -1,6 +1,6 @@
 # module_static_unresolved_initializer
 
-Status: compiler fix committed (unverified: producer not rebuilt).
+Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: compiler fix committed (unverified: producer not rebuilt).
 
 Symptom: `compiler.frontend.core.parser: cannot derive module static type from unresolved initializer` for `var par_lexical_bindings = ParserLexicalBindings(authority: 0, scope_authorities: [])` (class imported from parser_lexical_bindings).
 

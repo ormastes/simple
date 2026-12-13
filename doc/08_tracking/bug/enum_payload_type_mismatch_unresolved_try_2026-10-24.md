@@ -1,6 +1,6 @@
 # enum_payload_type_mismatch_unresolved_try
 
-Status: compiler fix committed (unverified: producer not rebuilt). Workaround tag may be removed once a producer with the fix is deployed.
+Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: compiler fix committed (unverified: producer not rebuilt). Workaround tag may be removed once a producer with the fix is deployed.
 
 Symptom: `enum construction 'BackendResult.Value': payload type mismatch at 0` (compiler.backend.interpreter process_module) for `val result = self.call_hir_function(f, [], ctx)?` then `BackendResult.Value(result)`.
 

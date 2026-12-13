@@ -1,7 +1,7 @@
 # Untyped `val x = if ..` struct binding is typed i64, so a Dict<Struct,_> key is int-boxed (Stage 3 B6)
 
 - **Date:** 2026-10-25
-- **Status:** workaround landed in source (module_build.spl); compiler fix OPEN (takes effect only when Phase 3 rebuilds itself)
+- **Status:** CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: workaround landed in source (module_build.spl); compiler fix OPEN (takes effect only when Phase 3 rebuilds itself)
 - **Severity:** P0 for Phase 3 Stage 3 (hello world SEGV after HIR lowering)
 - **Producer:** Stage 2 (p2shard-17), Cranelift aarch64
 

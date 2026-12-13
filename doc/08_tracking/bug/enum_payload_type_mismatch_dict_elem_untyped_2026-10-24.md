@@ -1,6 +1,6 @@
 # enum_payload_type_mismatch_dict_elem_untyped
 
-Status: compiler fix committed (unverified: producer not rebuilt).
+Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: compiler fix committed (unverified: producer not rebuilt).
 
 Symptom: TraitError.Overlapping payload mismatch (trait_solver check_coherence): `val impl_list = self.impls[k]`; `val impl1 = impl_list[i]`.
 

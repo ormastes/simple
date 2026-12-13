@@ -1,7 +1,7 @@
 # generic_method_return_subst_2026_11_09
 
 - Bug ID: `generic_method_return_subst_2026_11_09`
-- Status: wait-verify
+- Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: wait-verify
 - Priority: P2
 - Canonical record: [doc/08_tracking/bug/db/generic_method_return_subst_2026_11_09.sdn](db/generic_method_return_subst_2026_11_09.sdn) (exact ID `generic_method_return_subst_2026_11_09`).
 - Source: [src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl](../../../src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl); historical source line `455`.

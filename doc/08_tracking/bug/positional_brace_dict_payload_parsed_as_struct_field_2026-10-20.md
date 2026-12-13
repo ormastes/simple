@@ -1,7 +1,7 @@
 # Positional `{K: V}` enum payload is read as a named field
 
 - id: positional_brace_dict_payload_parsed_as_struct_field_2026_10_20
-- status: wait-verify (ARM64 HIR/MIR specs pass; Stage 3 native rebuild+run pending)
+- status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: wait-verify (ARM64 HIR/MIR specs pass; Stage 3 native rebuild+run pending)
 - found: 2026-10-20, phase-3 MIR residue (enum_payload cluster), producer6 1622d7c0c7a
 
 ## Failure

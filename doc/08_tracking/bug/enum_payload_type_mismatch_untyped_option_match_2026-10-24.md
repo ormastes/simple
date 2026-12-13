@@ -1,6 +1,6 @@
 # enum_payload_type_mismatch_untyped_option_match
 
-Status: compiler fix committed for the `None` spelling (unverified: producer not rebuilt). The `nil` spelling stays rejected by design.
+Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: compiler fix committed for the `None` spelling (unverified: producer not rebuilt). The `nil` spelling stays rejected by design.
 
 Symptom: HirExprKind.If/IfChain/Return/... payload mismatch (semantics.resolve resolve_expr) for `val x = match o: case Some(e): Some(f(e)) case nil: nil`.
 
