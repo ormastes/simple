@@ -967,6 +967,9 @@ impl Lowerer {
                     ty: TypeId::I64,
                 });
             }
+            if self.hidden_private_extern_aliases.contains(name) {
+                return Err(LowerError::UnknownVariable(format!("extern alias '{name}' is outside this module's scope")));
+            }
             if self.lenient_types {
                 // In lenient mode, treat unknown variables as globals with type ANY.
                 //

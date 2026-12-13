@@ -362,6 +362,15 @@ pub struct Lowerer {
     pub(super) flatten_extern_owner_links: HashMap<String, Vec<ScopedExternDecl>>,
     pub(super) flattened_extern_reexports: crate::value::ExternReexports,
     pub(super) has_extern_aliases: bool,
+    /// Runtime aliases the current unit has seen but cannot reach by its
+    /// imports. Keep an unresolved reference from becoming a native stub.
+    pub(super) hidden_private_extern_aliases: HashSet<String>,
+    /// Source names selectively imported by the current visible import path.
+    pub(super) private_extern_selection: Vec<String>,
+    /// Bumped for each private alias skipped while walking import metadata.
+    pub(super) skipped_private_extern_declarations: usize,
+    /// Imports that need an exact selective replay after a public-only load.
+    pub(super) private_extern_replay_imports: HashSet<(PathBuf, String)>,
     /// Flattened unit only: importer owner -> local name -> (source owner,
     /// source name), decoded from every `__simple_flatten_import_binding__`
     /// marker. Keyed by importer, unlike `import_alias_bindings`.
@@ -661,6 +670,10 @@ impl Lowerer {
             flatten_extern_owner_links: HashMap::new(),
             flattened_extern_reexports: crate::value::ExternReexports::default(),
             has_extern_aliases: false,
+            hidden_private_extern_aliases: HashSet::new(),
+            private_extern_selection: Vec::new(),
+            skipped_private_extern_declarations: 0,
+            private_extern_replay_imports: HashSet::new(),
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
@@ -798,6 +811,10 @@ impl Lowerer {
             flatten_extern_owner_links: HashMap::new(),
             flattened_extern_reexports: crate::value::ExternReexports::default(),
             has_extern_aliases: false,
+            hidden_private_extern_aliases: HashSet::new(),
+            private_extern_selection: Vec::new(),
+            skipped_private_extern_declarations: 0,
+            private_extern_replay_imports: HashSet::new(),
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
@@ -958,6 +975,10 @@ impl Lowerer {
             flatten_extern_owner_links: HashMap::new(),
             flattened_extern_reexports: crate::value::ExternReexports::default(),
             has_extern_aliases: false,
+            hidden_private_extern_aliases: HashSet::new(),
+            private_extern_selection: Vec::new(),
+            skipped_private_extern_declarations: 0,
+            private_extern_replay_imports: HashSet::new(),
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
@@ -1447,6 +1468,7 @@ impl Lowerer {
         self.flatten_extern_owner_links.clear();
         self.flattened_extern_reexports = crate::value::ExternReexports::default();
         self.has_extern_aliases = false;
+        self.hidden_private_extern_aliases.clear();
         self.flatten_owner_import_bindings.clear();
         self.flatten_owner_glob_sources.clear();
         self.flatten_owner_module_namespaces.clear();
