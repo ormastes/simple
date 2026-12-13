@@ -714,6 +714,20 @@ fn hir_cache_rebased_hits_v1() -> i64: _hir_cache_rebased_hits
 fn _hir_cache_rebase_root_ok_v1(root: text) -> bool:
     root.starts_with("/") and root != "/" and root.ends_with("/")
 
+fn _hir_cache_snapshot_prefix_v1(path: text, rel: text) -> text:
+    # Interpreted and native substring offsets can use different units.
+    # Accept only a split that reconstructs the original path exactly.
+    val prefix = path.substring(0, path.byte_len() - rel.byte_len())
+    if prefix + rel == path: return prefix
+    var chars = 0
+    var offset = 0
+    val end_byte = path.byte_len() - rel.byte_len()
+    while offset < end_byte:
+        val b = path.byte_at(offset)
+        if b < 128 or b >= 192: chars = chars + 1
+        offset = offset + 1
+    path.substring(0, chars)
+
 fn hir_cache_snapshot_root_rebind_v1(blob: text, source_path: text) -> [text]:
     if source_path == "" or source_path.contains("\\"): return []
     val header_end = blob.index_of("\n")
@@ -727,8 +741,8 @@ fn hir_cache_snapshot_root_rebind_v1(blob: text, source_path: text) -> [text]:
     val rel = module_source_relative_path(source_path)
     if rel == "" or module_source_relative_path(stored) != rel: return []
     if not stored.ends_with(rel) or not source_path.ends_with(rel): return []
-    val old_root = stored.substring(0, stored.len() - rel.len())
-    val new_root = source_path.substring(0, source_path.len() - rel.len())
+    val old_root = _hir_cache_snapshot_prefix_v1(stored, rel)
+    val new_root = _hir_cache_snapshot_prefix_v1(source_path, rel)
     # An empty old root would match every line; a relative one (`../x/`) or
     # `/` could prefix ordinary text values. Only absolute, non-root snapshot
     # roots rebase; re-joining proves the split.
@@ -1660,7 +1674,14 @@ fn hir_cache_first_difference(expected: text, got: text) -> text:
     "line=? (equal lines, different length {expected.len()} vs {got.len()})"
 
 fn _hir_cache_token(t: text) -> text:
-    if t.len() > 48: t.substring(0, 48) + "..." else: t
+    if t.byte_len() <= 48: return t
+    var preview = ""
+    var count = 0
+    for ch in t:
+        if count == 48: return preview + "..."
+        preview = preview + "{ch}"
+        count = count + 1
+    t
 
 fn hir_cache_hits() -> i64:
     _hir_cache_hits
