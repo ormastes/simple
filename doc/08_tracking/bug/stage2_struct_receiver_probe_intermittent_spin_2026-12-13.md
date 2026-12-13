@@ -162,3 +162,34 @@ runs receiver-only probes 4 at a time for 3 rounds, each in a fresh cache scope 
 by `STAGE2_RECEIVER_STRESS_TIMEOUT_SECONDS`. The unit-level check is
 `test/01_unit/compiler/frontend/flat_type_pool_scope_owner_spec.spl` (3 of 3 pass at this
 head).
+
+## Verification (2026-12-14)
+
+Same host, same source tree, aarch64 `--backend llvm`, a fresh `SIMPLE_CACHE_SCOPE` per
+probe. "Before" is `stage2_3a326b0_probehang`. "After" is the Stage 2 the push lane built
+from `d37a01a4f79` (release `d7a99164f86` plus that lane's commits), whose source contains
+`e3f0d9df087` and `c1f908a9197`; saved as `stage2_d37a01a_fixed`.
+
+| Check | Before | After |
+|---|---|---|
+| Stress mode, 4 at a time | **FAIL, 9 of 12** timed out (60 s) | PASS, 20 of 20 in 33 s |
+| Same harness under gdb, 4 at a time | 73 of 96 spun | 12 of 12 ok |
+| 10 serial probes | not run | 10 of 10 in 55 s |
+| Registry handle at `prescan_module_struct_names` entry | reused slot, 3 of 3 | live registered array (`len 0, cap 16`), 3 of 3 |
+| `type_pools_promote_hir_owners` calls `rt_array_copy` | yes | no |
+| Gate inside the Stage 2 build | timed out | PASS |
+
+Limits of this evidence:
+
+- Both fixes are in the "after" binary, so the runs do not separate `e3f0d9df087` from
+  `c1f908a9197`. `e3f0d9df087` removes the literal at this site; whether the seed change
+  alone would have been enough was not tested.
+- With a warm cache scope the pre-fix binary passes the stress (12 of 12). The per-copy
+  fresh scopes are what make the stress mode a regression test.
+- A Stage 2 build from this branch's own head (`cbf3beacac1`, base `d7a99164f86`) did not
+  complete: the seed timed out twice at 300 s on
+  `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`
+  (`~/.claude/handover/sub4-20261213/s2build_prescan_012413.log`). That base lacks the
+  stored-array planner bound `9778a302b70` (#16926), which `d37a01a4f79` and the current
+  release tip have. It is unrelated to this bug; rebase onto the release tip before
+  building from this branch.
