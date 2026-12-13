@@ -175,8 +175,9 @@ var transient_scope_paused: i64 = 0
 # Open promotion share window (see rt_transient_heap_promote_share_begin).
 var transient_promote_share_open: i64 = 0
 
-# Objects registered while the scope was active AND unpaused.
-# Linear table, stride 24: ptr @0, kind @8, scope_id @16.
+# One row per address noted in the active scope. Reuse updates that row.
+# Dense rows: ptr @0, bucket index and low-byte kind @8, scope_id @16.
+# The hash buckets follow the rows and store one-based row indices.
 # Kinds mirror the C RtCoreTransientNode kinds:
 #   1 = string, 2 = array, 3 = dict, 4 = enum, 5 = float, 6 = closure, 7 = raw.
 # UINT boxes remain pre-existing unregistered leaves and classify as immediates.
@@ -205,30 +206,92 @@ var transient_last_promoted_byte_count: i64 = 0
 var transient_scope_promoted_node_count: i64 = 0
 var transient_scope_promoted_byte_count: i64 = 0
 
-fn tobj_find(ptr: i64) -> i64:
-    var i = 0
-    while i < transient_objects_len:
-        if spl_load_i64(transient_objects_items, i * 24) == ptr:
-            return i
-        i = i + 1
+fn tobj_slot(items: i64, cap: i64, ptr: i64) -> i64:
+    val buckets = items + cap * 24
+    val mask = cap * 2 - 1
+    var slot = ((ptr >> 3) ^ (ptr >> 17) ^ (ptr >> 31)) & mask
+    var probes = 0
+    while probes <= mask:
+        val row = spl_load_i64(buckets, slot * 8)
+        if row == 0:
+            return slot
+        if spl_load_i64(items, (row - 1) * 24) == ptr:
+            return slot
+        slot = (slot + 1) & mask
+        probes = probes + 1
     return -1
 
-fn tobj_append(ptr: i64, kind: i64, scope: i64) -> i64:
-    if transient_objects_len >= transient_objects_cap:
-        val next_cap = if transient_objects_cap < 1: 64 else: transient_objects_cap * 2
-        # 16777216 mirrors C's RT_CORE_TRANSIENT_SCOPE_MAX_OBJECTS (1 << 24).
-        if next_cap > 16777216:
-            return 0
-        val next_items = realloc(transient_objects_items, next_cap * 24)
-        if next_items < 1:
-            return 0
-        transient_objects_items = next_items
-        transient_objects_cap = next_cap
+fn tobj_find(ptr: i64) -> i64:
+    if transient_objects_len == 0:
+        return -1
+    val slot = tobj_slot(transient_objects_items, transient_objects_cap, ptr)
+    if slot < 0:
+        return -1
+    val buckets = transient_objects_items + transient_objects_cap * 24
+    return spl_load_i64(buckets, slot * 8) - 1
+
+fn tobj_grow() -> bool:
+    val next_cap = if transient_objects_cap < 1: 64 else: transient_objects_cap * 2
+    # Mirrors C's RT_CORE_TRANSIENT_SCOPE_MAX_OBJECTS (1 << 24).
+    if next_cap > 16777216:
+        return false
+    val next_items = calloc(next_cap, 40)
+    if next_items < 1:
+        return false
+    val old_items = transient_objects_items
+    if transient_objects_len > 0:
+        memcpy(next_items, old_items, transient_objects_len * 24)
+    val buckets = next_items + next_cap * 24
+    var i = 0
+    while i < transient_objects_len:
+        val base = i * 24
+        val ptr = spl_load_i64(next_items, base)
+        val kind = spl_load_i64(next_items, base + 8) & 255
+        val slot = tobj_slot(next_items, next_cap, ptr)
+        if slot < 0:
+            free(next_items)
+            return false
+        spl_store_i64(next_items, base + 8, (slot << 8) | kind)
+        spl_store_i64(buckets, slot * 8, i + 1)
+        i = i + 1
+    transient_objects_items = next_items
+    transient_objects_cap = next_cap
+    if old_items > 0:
+        free(old_items)
+    return true
+
+fn tobj_note(ptr: i64, kind: i64, scope: i64) -> i64:
+    if scope == 0 and transient_objects_len == 0:
+        return 0
+    var items = transient_objects_items
+    var cap = transient_objects_cap
+    var slot = -1
+    if cap > 0:
+        slot = tobj_slot(items, cap, ptr)
+        if slot < 0:
+            return -1
+        val row = spl_load_i64(items + cap * 24, slot * 8)
+        if row > 0:
+            val base = (row - 1) * 24
+            spl_store_i64(items, base + 8, (slot << 8) | kind)
+            spl_store_i64(items, base + 16, scope)
+            return if scope > 0: 1 else: 0
+    if scope == 0:
+        return 0
+    if transient_objects_len >= cap:
+        if not tobj_grow():
+            return -1
+        items = transient_objects_items
+        cap = transient_objects_cap
+        slot = tobj_slot(items, cap, ptr)
+        if slot < 0:
+            return -1
     val base = transient_objects_len * 24
-    spl_store_i64(transient_objects_items, base, ptr)
-    spl_store_i64(transient_objects_items, base + 8, kind)
-    spl_store_i64(transient_objects_items, base + 16, scope)
+    spl_store_i64(items, base, ptr)
+    spl_store_i64(items, base + 8, (slot << 8) | kind)
+    spl_store_i64(items, base + 16, scope)
     transient_objects_len = transient_objects_len + 1
+    spl_store_i64(items + cap * 24, slot * 8, transient_objects_len)
     return 1
 
 fn transient_raw_find(ptr: i64) -> i64:
@@ -279,11 +342,11 @@ fn transient_raw_register(ptr: i64, bytes: i64, owned: i64) -> i64:
 # rt_core_register_scoped_immortal's failure contract).
 @export(C)
 pub fn rt_simple_core_transient_note(ptr: i64, kind: i64) -> i64:
-    val owner = rt_allocation_owner_identity_v1()
-    if owner == 0: return 0
-    if tobj_append(ptr, kind, owner) < 1:
+    if transient_scope_active == 0:
+        return 0
+    if ptr < 1 or kind < 1 or kind > 255:
         return -1
-    return 1
+    return tobj_note(ptr, kind, rt_allocation_owner_identity_v1())
 
 # ----------------------------------------------------------------------------
 # Public ABI: scope lifecycle (spec: runtime_native.c :1286-:1324)
@@ -629,9 +692,12 @@ pub fn rt_transient_heap_promote(value: i64) -> i8:
                         ok = 0
             elif node_kind != 8:
                 val tidx = tobj_find(node_ptr)
-                if tidx >= 0 and spl_load_i64(transient_objects_items, tidx * 24 + 16) == transient_scope_id:
-                    promoted = 1
-                    spl_store_i64(transient_objects_items, tidx * 24 + 16, 0)
+                if tidx >= 0:
+                    val row = tidx * 24
+                    val kind = spl_load_i64(transient_objects_items, row + 8) & 255
+                    if kind == node_kind and spl_load_i64(transient_objects_items, row + 16) == transient_scope_id:
+                        promoted = 1
+                        spl_store_i64(transient_objects_items, row + 16, 0)
             if promoted > 0:
                 val bytes = transient_node_bytes(node_ptr, node_kind, node_raw_bytes)
                 promoted_nodes = promoted_nodes + 1
@@ -669,17 +735,17 @@ fn transient_reclaim_objects(scope: i64):
     var i = 0
     while i < transient_objects_len:
         val ptr = spl_load_i64(transient_objects_items, i * 24)
-        val kind = spl_load_i64(transient_objects_items, i * 24 + 8)
+        val bucket_and_kind = spl_load_i64(transient_objects_items, i * 24 + 8)
+        val kind = bucket_and_kind & 255
         val entry_scope = spl_load_i64(transient_objects_items, i * 24 + 16)
-        if kind == 1:
-            # string_reclaim_transient rechecks registry membership and the
-            # transient flag itself; a promoted string is left alone.
-            string_reclaim_transient(ptr)
-        elif entry_scope == scope:
+        if entry_scope == scope:
             # Membership is rechecked before every free (spec :1673): an
             # object already freed mid-scope (e.g. rt_array_free) must not be
             # freed twice.
-            if kind == 2:
+            if kind == 1:
+                # A promoted string has cleared its transient header flag.
+                string_reclaim_transient(ptr)
+            elif kind == 2:
                 if array_is_valid(ptr | 1) > 0:
                     rt_array_free(ptr | 1)
             elif kind == 3:
@@ -693,6 +759,8 @@ fn transient_reclaim_objects(scope: i64):
                     float_reclaim_transient(ptr)
             elif kind == 6:
                 closure_reclaim_transient(ptr)
+        val buckets = transient_objects_items + transient_objects_cap * 24
+        spl_store_i64(buckets, (bucket_and_kind >> 8) * 8, 0)
         i = i + 1
     transient_objects_len = 0
 
