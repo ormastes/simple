@@ -6811,6 +6811,7 @@ mod tests {
     #[test]
     fn project_import_from_importer_outside_any_project_resolves_via_cwd_project_root() {
         let temp = tempfile::tempdir().unwrap();
+        let _scope = crate::fs_probe::isolate_project_fixture(temp.path());
         let project = temp.path().join("proj");
         let span_file = project.join("src/compiler/00.common/diagnostics/span.spl");
         fs::create_dir_all(span_file.parent().unwrap()).unwrap();
