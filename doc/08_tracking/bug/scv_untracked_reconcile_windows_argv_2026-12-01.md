@@ -1,7 +1,7 @@
 # SCV untracked reconciliation exceeds Windows argv limit
 
-Status: OPEN. Observed 2026-12-01. Read-only reproduction by Astra.
-No source fix, runtime test PASS or target qualification is claimed.
+Status: FIX IMPLEMENTED, VERIFICATION PENDING (native). Observed 2026-12-01. Read-only reproduction by Astra.
+No native target qualification is claimed; see the 2026-12-13 note at the end.
 
 Producer: pure-Simple Stage 2 SHA-256
 `658d1176189bcc0f07798c4498c157b95b6e19357818f465e4242f2c2f1607ee`.
@@ -148,3 +148,16 @@ underlying runtime error and therefore does not independently confirm that
 cause for this binary. A fresh identified runtime containing the landed repair
 is required to qualify the new source. The production expression remains
 unchanged; no grammar workaround or new frame-bug claim was introduced.
+
+## 2026-12-13 Windows seed verification
+
+The batching repair above is in the tree. Its real-Git integration spec still
+failed on Windows: `private fn time_now_micros of module sffi/time.spl is not
+visible to inventory_events.spl`, so the owner path could not run at all. The
+function is now `pub`. On the Rust seed (interpreter):
+
+- `test/01_unit/app/inventory_literal_pathspec_batches_spec.spl` 7/7
+- `test/02_integration/app/inventory_literal_pathspec_batches_git_spec.spl`
+  0/1 before the `pub` change, 1/1 after
+
+Still pending: a native Windows SCV run over a large inventory.
