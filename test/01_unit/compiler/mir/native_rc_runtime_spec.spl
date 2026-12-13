@@ -1,0 +1,27 @@
+"""
+The rt_rc_* entry points accept the native LLVM text representation: a
+string's interior data pointer (what rt_interp_cstr leaves in a `text` local)
+maps to its registered RtCoreString, while rodata literals stay unshared.
+Prerequisite for compiler-emitted retain/release
+(caret_cs_jit_lane_never_frees_rss_growth_2026-11-14, RC wiring).
+Set SIMPLE_NATIVE_COMPILER to an admitted self-hosted compiler.
+"""
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+
+describe "native rc runtime on text data pointers":
+    it "shares, retains and releases a to_string() local; refuses a literal":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        expect(compiler.len()).to_be_greater_than(0)
+        val directory = "build/test/native_rc_runtime_{getpid()}_{time_now_unix_micros()}"
+        val output = directory + "/probe"
+        expect(dir_create_all(directory)).to_equal(true)
+        val (build_out, build_err, build_code) = process_run_timeout(compiler, [
+            "native-build", "--backend", "llvm", "--threads", "1",
+            "--mode", "dynload", "-o", output,
+            "test/fixtures/native_rc_runtime/main.spl"
+        ], 360000)
+        expect(build_code).to_equal(0)
+        val (native_out, native_err, native_code) = process_run_timeout("./" + output, [], 60000)
+        expect(native_code).to_equal(0)
+        expect(native_out).to_equal("text share=1 c2=2 c1=1 lit=0 s=12345\n")
