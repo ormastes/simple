@@ -51,3 +51,16 @@ the phase-3 MIR owner (agent a508755bae341480a).
 - **Tip source & specs check:**
   - `src/compiler/10.frontend/frontend_advisory_preprocess_port_v1.spl:94`: `@workaround` was already retired in `96d24fd9636` (2026-11-26) and refactored to `sha256_bytes(text_to_bytes(source))` in `ecefd1b0ff1`.
   - Distinct `*_spec.spl` files at tip: `test/01_unit/compiler/mir/comprehension_packed_u8_spec.spl`, `test/01_unit/compiler/wa_src_lane3_workarounds_spec.spl`, and `test/01_unit/repro/verify_sweep/verify_sweep_reopened_spec.spl`.
+
+## 2026-12-13 rc-74 LLVM wave4 lane3 follow-up (kept `verification_pending`)
+
+- **Fixture import fixed & verified on `rc-1.0.0-rc.74` (`sha256=ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`):**
+  - Added `use std.common.string_core.{text_to_bytes}` at line 1 of `test/fixtures/native/comprehension_packed_u8/main.spl`.
+  - Native LLVM build (`--source src/lib --entry-closure`): `BUILD_EXIT=0` (1:25.87, max RSS `619812` kB).
+  - Run: `RUN_EXIT=0` (0:00.00, max RSS `1060` kB), stdout: `PASS comprehension_packed_u8 65,66`.
+- **Interpreter specs (`--mode=interpreter`):**
+  - `test/01_unit/compiler/mir/comprehension_packed_u8_spec.spl`: `1/1` PASS.
+  - `test/01_unit/compiler/wa_src_lane3_workarounds_spec.spl`: `2/7` PASS, `5/7` FAIL (cases 1, 2, 3, 6, 7 fail in `_wa_lane3_compile_to_mir` with `source declaration facts do not belong to this HIR module owner` because `parse_full_frontend` receives `"wa_lane3_spec"` while `HirLowering.with_filename(path)` uses `path`; case 1's `frontend_transformed_source_identity_v1` sha256 check passed prior to `_wa_lane3_compile_to_mir`).
+- **Engine native fixture (`test/01_unit/compiler/mir/comprehension_packed_u8_engine_native.spl`):**
+  - Pulls in 563 compiler+lib modules (`--source src/lib --source src/compiler --source test/01_unit/compiler/mir`) and did not complete within the lane time budget on `rc-74` (default per-file pool completed 93/563 MIR shards in 24m; single-process route reached 150/563 HIR modules in 10.7m; `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` / `SIMPLE_FILE_WORKERS=0` failed in 26-44s on `parse-shard` excluded/empty `comprehension_packed_u8_engine_fixture.spl` and MIR admission memory refusal `86333952 kB`).
+- **Disposition:** Kept `verification_pending` until `wa_src_lane3_workarounds_spec.spl` and `comprehension_packed_u8_engine_native.spl` both pass.

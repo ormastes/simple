@@ -1,6 +1,6 @@
 # Native Result unwrap_err rejects named enum payloads
 
-Status: RESOLVED (2026-11-25). Root fix in `method_calls_literals.spl` (`lower_result_unwrap_core`, natively verified on `s3_fable43` `b2r_errunwrap.spl`); all 5 workarounds in `src/compiler/20.hir/archive/interface_action_archive.spl` reverted back to `unwrap_err()`. Canonical ID:
+Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: RESOLVED (2026-11-25). Root fix in `method_calls_literals.spl` (`lower_result_unwrap_core`, natively verified on `s3_fable43` `b2r_errunwrap.spl`); all 5 workarounds in `src/compiler/20.hir/archive/interface_action_archive.spl` reverted back to `unwrap_err()`. Canonical ID:
 `native_result_enum_unwrap_err_2026_10_18`.
 
 ## Evidence
@@ -161,3 +161,14 @@ TypeParam-to-i64 fallback is justified by current evidence.
 ## Resolution (2026-11-04, opus-n88b)
 
 Status: fix-implemented-verification-pending. Landed in 3a16118c603 (array range slices via lower_runtime_array_slice in text_index_ranges.spl; Result unwrap/unwrap_err admit Enum payloads in method_calls_literals.spl lower_result_unwrap_core). Pass-level spec: `bin/simple.exe test test/01_unit/compiler/50.mir/array_range_unwrap_enum_lowering_spec.spl` (2/2 pass). Native verify (stage3): rebuild with a native producer and compile a[1..].join / Result<_, Enum>.unwrap_err() fixtures; then remove the source workarounds.
+
+## 2026-12-13 rc-74 LLVM native verification receipt (CLOSED)
+
+- **Compiler binary:** `/dev/shm/rc_p34_wave4_20261213/rc74-readonly/unpack/simple-bootstrap-1.0.0-rc.74-linux-aarch64/bin/simple` (`simple-runtime` sha256 `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`, `rc-1.0.0-rc.74`).
+- **Native LLVM fixtures (`--source src/lib --entry-closure`):**
+  - `test/fixtures/compiler/result_enum_unwrap/baseline.spl`: `BUILD_EXIT=0` (44.64s, max RSS `483044` kB), `RUN_EXIT=0` (0.00s, max RSS `1060` kB), stdout `result-enum-error-pass`, stderr `0` bytes.
+  - `test/fixtures/compiler/result_enum_unwrap/pattern_binding.spl`: `BUILD_EXIT=0` (47.62s, max RSS `495136` kB), `RUN_EXIT=0` (0.00s, max RSS `1060` kB), stdout `result-enum-error-pass`, stderr `0` bytes.
+  - `test/fixtures/compiler/result_enum_unwrap/generic_error.spl`: `BUILD_EXIT=0` (49.08s, max RSS `495340` kB), `RUN_EXIT=0` (0.00s, max RSS `1060` kB), stdout `generic-result-error-pass`, stderr `0` bytes.
+- **MIR unit specs (`--mode=interpreter`):**
+  - `test/01_unit/compiler/50.mir/batch_e3_retired_workarounds_mir_spec.spl`: `4/4` PASS.
+  - `test/01_unit/compiler/50.mir/array_range_unwrap_enum_lowering_spec.spl`: `2/2` PASS.
