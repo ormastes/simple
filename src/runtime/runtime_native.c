@@ -15810,10 +15810,14 @@ int64_t rt_array_filter(SplArray* array, int64_t closure_value) {
     int64_t func_ptr = rt_closure_func_ptr(closure_value);
     if (!func_ptr) return (int64_t)(uintptr_t)result;
     RtArrayElemFn func = (RtArrayElemFn)(uintptr_t)func_ptr;
+    int consumes_item = spl_core_callback_consumes(closure_value, 1, 0);
     for (int64_t i = 0; i < rt_array_len(array); i++) {
-        int64_t item = spl_core_array_value_at(array, i);
+        int64_t token;
+        int64_t item = spl_core_callback_item_at(array, i, consumes_item, &token);
         if (rt_core_value_truthy(func(closure_value, item))) {
             rt_array_push(result, item);
+        } else if (token) {
+            rt_float_release_fresh(token);
         }
     }
     return (int64_t)(uintptr_t)result;
