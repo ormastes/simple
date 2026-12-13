@@ -80,6 +80,7 @@ use std.io_runtime.{file_write}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.io_runtime.{getpid}
 use std.io_runtime.{time_now_monotonic_ms}
+use app.cli.file_pool_trace_v1.{file_pool_trace_v1, file_pool_sample_due_v1}
 use std.io_runtime.{dir_create_all, dir_remove_all, dir_exists, dir_walk, dir_list_or_empty}
 use app.cli.parse_shard_queue.{parse_shard_release_claims}
 use app.cli.shard_ledger_queue_v1.{shard_ledger_queue_dir_with_fallback_v1}
@@ -1691,6 +1692,10 @@ fn hir_pool_steady_probe_v1(owner: WorkerHirOwnerV1, queue_dir: text) -> bool:
 fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         base: [text], queue_dir: text, args: [text], count: i64, parallel: i64,
         simple_bin: text, timeout_ms: i64, spawn_limit: i64 = 0) -> LedgerShardRunV1:
+    val trace_file_pool = label == "file-worker" and (env_get("SIMPLE_PHASE_RSS") ?? "") == "1"
+    var last_coordinator_sample_ms: i64 = -1
+    if trace_file_pool:
+        file_pool_trace_v1("pool.begin")
     val old_queue = native_build_env_saved_v1(queue_env)
     val old_owner = native_build_env_saved_v1(owner_env)
     if not env_set(queue_env, queue_dir):
@@ -1836,6 +1841,9 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         var peers_exported: i64 = -1
         while next_pending < pending.len() or pids.len() > 0:
             val round_ms = time_now_monotonic_ms()
+            if trace_file_pool and file_pool_sample_due_v1(last_coordinator_sample_ms, round_ms):
+                last_coordinator_sample_ms = round_ms
+                file_pool_trace_v1("poll")
             if shard_pool_headroom_probe_due_v1(probe_at_ms, round_ms, probed_live, pids.len(), SHARD_POOL_HEADROOM_PROBE_MS):
                 # Scalars only cross the scope end (shard_pool_live_probe_v1.spl):
                 # the probe's ~480 KB of parse garbage is reclaimed every second.
@@ -1934,6 +1942,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 val _dataset_cap = env_set("SIMPLE_GLOBAL_DATASET_MAX_BYTES", "{est_kib * 1024}")
                 var shard_args = base
                 shard_args = shard_args.push("{flag}={index}/{count}")
+                if trace_file_pool:
+                    file_pool_trace_v1("spawn.begin")
                 if label == "hir-shard":
                     val profile = worker_hir_profile_for_owner_v1(hir_profiles[0], owner, est_kib * 1024)
                     val hir_owner = worker_hir_owner_start_borrowed_v1(
@@ -1943,6 +1953,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     pids.push(1)
                 else:
                     pids = pids.push(if owner_installed: process_spawn_async(simple_bin, shard_args) else: -1)
+                if trace_file_pool:
+                    file_pool_trace_v1("spawn.end")
                 owners = owners.push(owner)
                 indices = indices.push(index)
                 started_ms = started_ms.push(time_now_monotonic_ms())
@@ -2043,6 +2055,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 continue
             hir_idle_rounds = 0
 
+            if trace_file_pool:
+                file_pool_trace_v1("reap.begin")
             var kept_pids: [i64] = []
             var kept_hir: [WorkerHirOwnerV1] = []
             var kept_owners: [text] = []
@@ -2216,6 +2230,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                         remaining = remaining + 1
                     break
                 b = b + 1
+            if trace_file_pool:
+                file_pool_trace_v1("reap.end")
         if fail_fast and failed_workers > 0:
             break
         if hir_shard_recovery_replacements_dispatchable(queue_dir, replacements.len()):
@@ -2224,6 +2240,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             pending = []
         generation = generation + 1
     native_build_env_restore_v1(queue_env, old_queue)
+    if trace_file_pool:
+        file_pool_trace_v1("pool.drained")
     native_build_env_restore_v1(owner_env, old_owner)
     native_build_env_restore_v1("SIMPLE_GLOBAL_DATASET_MAX_BYTES", old_dataset_cap)
     if not hir_shared_pins.is_empty():
@@ -2243,11 +2261,19 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         if producer != "" and not peak_written:
             eprint "[{label}] WARNING: failed to persist worker peak record {peak_record} ({observed_peak_kib} kB)"
         print "[{label}] measured worker peak commit={observed_peak_kib} kB (static estimate {static_kib} kB, previous run {recorded_peak} kB)"
+    if trace_file_pool:
+        file_pool_trace_v1("inventory.begin")
     val unfinished = if all_stopped: hir_shard_recovery_close_inventory(queue_dir, fail_fast) else: -1
+    if trace_file_pool:
+        file_pool_trace_v1("inventory.end")
     if unfinished != 0:
         failed_workers = failed_workers + 1
         eprint "[{label}] inventory incomplete rows={unfinished} policy_fail_fast={fail_fast}"
+    if trace_file_pool:
+        file_pool_trace_v1("failures.begin")
     val failed_modules = hir_shard_recovery_failure_count(queue_dir)
+    if trace_file_pool:
+        file_pool_trace_v1("failures.end")
     print "[{label}] completed_workers={done} failed_workers={failed_workers} failed_modules={failed_modules} unfinished={unfinished} peak_live_workers={peak_live}/{window_size} ledger={queue_dir}"
     if first_error_line != "":
         print first_error_line
@@ -2264,6 +2290,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     val code = if blocked: 1 else: hir_shard_aggregate_exit(failed_workers, failed_modules)
     val first_error_prefix = "[{label}] first-error "
     val first_error = if first_error_line.starts_with(first_error_prefix): first_error_line.substring(first_error_prefix.byte_len()) else: first_error_line
+    if trace_file_pool:
+        file_pool_trace_v1("pool.end")
     LedgerShardRunV1(code: code, failed_modules: failed_modules,
         total_claims: total_claims, blocked_reason: blocked_reason,
         all_stopped: all_stopped, refused_before_spawn: false, worker_termination: worker_termination,
@@ -3530,17 +3558,24 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     print "[file-worker] unit-dispatch total={dispatch_plan.total_dirty_units} pure={dispatch_plan.pure_ordinary_count} macro={dispatch_plan.macro_barrier_count} aop={dispatch_plan.aop_weave_count} tldr={dispatch_plan.tldr_fallback_count} remote={dispatch_plan.remote_offload_count}"
     val old_reuse = native_build_env_saved_v1(FILE_WORKER_REUSE_ENV_V1)
     env_set(FILE_WORKER_REUSE_ENV_V1, reuse_path)
+    val trace_receipts = (env_get("SIMPLE_PHASE_RSS") ?? "") == "1"
     val run = run_ledger_shards("file-worker", "--file-worker", NATIVE_FILE_WORKER_QUEUE_ENV_V1,
         NATIVE_FILE_WORKER_OWNER_ENV_V1, base, mir_queue, args, parallel, parallel,
         simple_bin, timeout_ms)
+    if trace_receipts:
+        file_pool_trace_v1("pool.returned")
     native_build_env_restore_v1(FILE_WORKER_REUSE_ENV_V1, old_reuse)
     native_build_env_restore_v1(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, old_hir_queue)
     if reuse_path != "":
         val _dropped = file_delete(reuse_path)
+    if trace_receipts:
+        file_pool_trace_v1("receipts.begin")
     var receipts = native_file_worker_receipts_in_v1(hir_queue)
     for r in native_file_worker_receipts_in_v1(mir_queue):
         receipts = receipts.push(r)
     print "[file-worker] receipts={receipts.len()} overlap_proven={file_worker_overlap_proven_v1(receipts)}"
+    if trace_receipts:
+        file_pool_trace_v1("receipts.end")
     val outcome = native_mir_shard_outcome_v1(run.code, run.failed_modules, run.total_claims, run.all_stopped)
     if outcome == "link":
         if inc_dir != "":
@@ -3554,6 +3589,8 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
                 env_set(FILE_WORKER_LINK_PLACED_ENV_V1, "1")
         if run.all_stopped and (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
             val _cleaned_hir_q = dir_remove_all(hir_queue)
+        if trace_receipts:
+            file_pool_trace_v1("link.ready")
         return mir_queue
     if run.all_stopped and (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
         val _cleaned_hir_q = dir_remove_all(hir_queue)
