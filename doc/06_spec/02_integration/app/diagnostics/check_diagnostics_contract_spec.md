@@ -27,7 +27,7 @@ check_diagnostics_contract_spec -> std
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 12 | 12 | 0 | 0 |
+| 15 | 15 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -43,7 +43,7 @@ Exercises the real CLI path for diagnostics so stable error and warning codes,
 | Category | Application |
 | Status | Active |
 | Source | `test/02_integration/app/diagnostics/check_diagnostics_contract_spec.spl` |
-| Updated | 2026-06-01 |
+| Updated | 2026-12-13 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 Exercises the real CLI path for diagnostics so stable error and warning codes,
@@ -53,6 +53,18 @@ user-facing output.
 ## Scenarios
 
 ### `simple check` diagnostics
+
+#### Reports parser help from the public syntax-only command
+
+Run `simple check --syntax-only` on an incomplete assignment. Expect exit
+status 1, the source path, error E0002 and guidance to insert an expression.
+
+#### Retains missing and malformed inputs together
+
+Pass a missing file and the malformed assignment to `simple check --json
+--syntax-only`. Expect a single JSON summary reporting two files with errors.
+The diagnostics identify the missing path with E0001 and the malformed file
+with E0002 and parser help.
 
 #### Reports missing input from the public check command
 
@@ -354,8 +366,8 @@ expect(combined).to_contain("\"check that the path exists and is readable\"")
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 10 |
-| Active scenarios | 10 |
+| Total scenarios | 15 |
+| Active scenarios | 15 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

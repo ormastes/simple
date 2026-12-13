@@ -15,6 +15,7 @@
 
 use compiler.core.parser.{parse_module, parser_has_errors, parser_get_errors}
 use compiler.core.ast.{ast_reset}
+use compiler.tools.lint.check_diagnostic.{check_parser_diagnostic, check_diagnostic_text, check_diagnostic_json}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
 use std.io_runtime.{file_read_result}
 use app.io.source_input_diagnostic.{source_input_read_error_text, source_input_read_error_json}
@@ -263,18 +264,19 @@ fn _concurrency_api_lint_errors(source: text) -> [text]:
         msgs.push("error[E-PAR-006]: multicore_green_spawn_sliced closure must not capture shared mutable state")
     msgs
 
-fn _check_path(path: text, as_json: bool, syntax_only: bool) -> (i64, bool):
+fn _check_path(path: text, as_json: bool, syntax_only: bool) -> (i64, text):
     val source = match file_read_result(path):
         case Ok(content): content
         case Err(_):
-            if not as_json:
-                print source_input_read_error_text(path)
-            return (1, true)
+            if as_json:
+                return (1, source_input_read_error_json(path))
+            print source_input_read_error_text(path)
+            return (1, "")
     val sspec_guidance = check_sspec_guidance(source, path)
     if sspec_guidance != "":
         if not as_json:
             print sspec_guidance
-        return (1, false)
+        return (1, "")
     ast_reset()
     parse_module(source, path)
     val errors = parser_get_errors()
@@ -298,15 +300,20 @@ fn _check_path(path: text, as_json: bool, syntax_only: bool) -> (i64, bool):
                     if check_errors.len() == 0:
                         print "{path}: semantic check incomplete"
                 val count = if check_errors.len() > 0: check_errors.len() else: 1
-                return (count, false)
+                return (count, "")
         if not as_json:
             for warning in host_gpu_warnings:
                 print "{path}: {warning}"
-        return (0, false)
+        return (0, "")
 
+    var parser_diagnostics: [text] = []
+    for err in errors:
+        val diagnostic = check_parser_diagnostic(path, err)
+        if as_json:
+            parser_diagnostics.push(check_diagnostic_json(diagnostic))
+        else:
+            print check_diagnostic_text(diagnostic)
     if not as_json:
-        for err in errors:
-            print "{path}: {err}"
         for host_gpu_err in host_gpu_errors:
             print "{path}: {host_gpu_err}"
         for concurrency_err in concurrency_errors:
@@ -319,7 +326,7 @@ fn _check_path(path: text, as_json: bool, syntax_only: bool) -> (i64, bool):
             print "{path}: check failed"
     val total = errors.len() + host_gpu_errors.len() + concurrency_errors.len() + literal_tag_errors.len()
     val count = if total > 0: total else: 1
-    (count, false)
+    (count, parser_diagnostics.join(","))
 
 fn run_check(args: [text]) -> i64:
     val option_error = check_option_error(args)
@@ -378,9 +385,9 @@ fn run_check(args: [text]) -> i64:
             files_checked = files_checked + 1
             if not as_json:
                 print "Checking {source_file}... "
-            val (failed, input_failed) = _check_path(source_file, as_json, syntax_only)
-            if input_failed and as_json:
-                input_diagnostics.push(source_input_read_error_json(source_file))
+            val (failed, file_diagnostics) = _check_path(source_file, as_json, syntax_only)
+            if file_diagnostics != "":
+                input_diagnostics.push(file_diagnostics)
             if failed != 0:
                 total_errors = total_errors + failed
                 files_with_errors = files_with_errors + 1
