@@ -3,8 +3,8 @@
 - **Date:** 2026-11-14
 - **Severity:** P1 (two live `cs` sessions reached 17.7 GB and 13.0 GB RSS after 22 h,
   starved the host, and made a bootstrap Stage 2 fail its RSS cap)
-- **Status:** FIXED (Cranelift JIT / MIR string reclamation gaps fixed and regression-tested 2026-11-26, BF-3; re-verified 2026-12-07 via `jit_caret_string_rss_reclaim` 5/5 PASS, `jit_array_field_release` 8/8 PASS, and live seed JIT 200k-iteration RSS delta 0 kB).
-- **Owner layer:** Rust seed codegen. Measured on the Cranelift JIT lane; LLVM `emit_drop` (`llvm/emitter.rs`) is also a no-op, so ahead-of-time native builds probably leak the same way (not measured). Not `src/app/llm_caret`.
+- **Status:** REOPENED 2026-12-12 for the native AOT LLVM lane (the Cranelift JIT / Rust MIR fix BF-3 of 2026-11-26 stands for the seed JIT lane only).
+- **Owner layer:** pure-Simple MIR lowering (`src/compiler/50.mir`). The JIT half was Rust seed codegen. The old claim here that LLVM `emit_drop` is a no-op is STALE for the Rust seed (`codegen/llvm/emitter.rs:2021` now emits `rt_string_free` / `rt_rc_release`) and IRRELEVANT for the deployed cs: the native `cs` is emitted by the pure-Simple compiler, whose LLVM backend treats `Drop` as a deliberate marker no-op (`70.backend/backend/_MirToLlvm/core_codegen.spl:1912`); frees there are explicit calls emitted by lowering. Not `src/app/llm_caret`.
 - **Related:** `seed_jit_array_copy_never_freed_2026-10-19.md` (same mechanism, array-copy case),
   `doc/01_research/compiler/memory_model/engine_memory_model_study_2026-11-14.md` P14
   (records the same live processes but does not attribute them; this record attributes them).
@@ -131,3 +131,93 @@ Verified (debug profile, `-j 2`):
 - `compiler/tests/jit_caret_string_rss_reclaim.rs`: `5 passed; 0 failed` (O(1) retained `RuntimeString` count across 5,000 loop iterations with `keep = "x" + i.to_text()` + `"end " + keep`, interpolated f-strings, `body = body + ...` self-append + explicit/tail return, block-scoped strings + 200x `println("frame_" + i.to_text())`, and aliasing/`defer` soundness).
 - `compiler/tests/jit_array_field_release.rs`: `8 passed; 0 failed`.
 - `simple-compiler --lib array_release_tests`: `32 passed; 0 failed; 5028 filtered out`.
+
+## 2026-12-12: native AOT LLVM lane still leaks (measured, macOS arm64)
+
+Deployed `build/bootstrap/caret-package/cs` (built by `cross-compile-platform-tools.shs
+--platform darwin-arm64` -> `bin/simple native-build --backend llvm`; `bin/simple` =
+`bin/release/aarch64-apple-darwin-macho/simple`, the pure-Simple self-hosted stage4 compiler,
+"Simple v1.0.0-rc.1", Dec 12 15:24) idles at ~0.4-0.46 GB/h: pid 94540 at ~758 MB after
+1h51m with 0 agents (starts ~14 MB); pid 94034 at 917 MB.
+
+Repro: minimal `while` loops built with the same compiler (`SDKROOT=$(xcrun --show-sdk-path)
+MACOSX_DEPLOYMENT_TARGET=11.0 bin/simple native-build x.spl -o x --backend llvm`), max RSS from
+`/usr/bin/time -l`:
+
+| loop body | 1M iter | 2M iter | verdict |
+|---|---|---|---|
+| `val p = pair(7); acc += p.0` (`fn pair(i) -> (i64, i64)`) | 84.8 MB | 168.0 MB | **leaks ~83 B/iter, linear** |
+| `val p = sz(7); acc += p.w` (`fn sz(i) -> Sz`, a 2-field struct) | 1.5 MB | - | flat |
+| `val s = i.to_string()` (fresh text each iter) | 56.2 MB | - | **leaks ~55 B/iter** |
+| `val s = (7).to_string()` (same text) | 1.5 MB | 1.5 MB | flat |
+| `val s = "a" + i.to_string()` | 108.9 MB | - | leaks |
+| `"clock " + i.to_string() + ":" + (i%60).to_string()` via fn | 140.4 MB | - | leaks |
+| `var r: [i64] = []; r.push(i)` | 1.5 MB | - | flat |
+
+Disassembly (`otool -tV`): `pair` calls `_rt_alloc` and `__simple_main`'s loop never calls
+`rt_free` on the result; the text loop calls `_rt_raw_i64_to_string` / `_rt_interp_cstr` with no
+`rt_string_free`.
+
+Root cause: `src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl` (opt-in
+`free_returned_structs`, AOT LLVM) frees the outer `rt_alloc` block of a call-returned
+**struct** consumed only through field reads, but has no **tuple** arm, so
+`val (w, h) = cs_effective_size(...)`-shaped calls leak their tuple block every tick; and a
+fresh non-literal text local (`to_string()`, concat) bound by `val` in a loop body gets no
+`rt_string_free` at block end (only the accumulator / boxed-copy sites in
+`text_accum_release_v1.spl`, `expr_dispatch.spl:2476`, `switch_operators_calls.spl:2207` free).
+The cs idle tick (`cs_run_live`, 50 ms) hits both classes, plus a frame rebuild once a second.
+
+Coverage gap: `test/01_unit/compiler/mir/jit_caret_string_reclaim_prevention_spec.spl` only
+greps Rust seed files, so it never covered this lane.
+
+Fix plan (not landed): add a tuple arm to the returned-struct free pass (field = `TupleIndex`
+reads) and a block-end `rt_string_free` for fresh text `val` locals that never escape, each with
+a MIR-shape spec. Either needs a **compiler redeploy** (bootstrap) to reach `cs`; not attempted
+here because another session holds Stage 2 admission.
+
+### 2026-12-12 (later): magnitude correction — `[text]` arrays dominate, not tuples
+
+The tuple class above is real but small: ~83 B/tick x 20 ticks/s ~= 6 MB/h, about 1.5% of the
+observed 400-460 MB/h. Further bisection (same compiler, same flags):
+
+| loop body | iters | max RSS | per iter |
+|---|---|---|---|
+| `var r: [text] = []; 20x r.push("row")` (literals, never returned) | 20k | 33.3 MB | **~1.6 KB** |
+| same with `r.push("row " + k.to_string())` | 20k | 39.9 MB | ~1.9 KB |
+| `val rr = rows_ret(i)` (returns that `[text]`) | 20k / 40k | 41.4 / 78.7 MB | **~1.9 KB, linear** |
+| `val (a, b) = pair(7)` (destructuring, the cs shape) | 1M | 83.8 MB | ~83 B |
+| `var r: [i64] = []; r.push(i)` | 1M | 1.5 MB | flat |
+
+So the dominant class is a **text-element array** built by push in a loop body: its buffer is
+never released, while a primitive-element array is. In `returned_struct_free_v1.spl` the
+push-filled `var r: [T] = []` arm (modes 4/5, `maybe_register_array_let_v1`) and the returned
+fresh-array arm are admitted only when `rsf_array_prim_elem_v1` / `RSF_PRIM_LAYOUT_V1` holds,
+so `[text]` never registers a release. This matches `cs_frame_rows` (a `[text]` frame rebuilt
+every second) far better than the tuple class.
+
+Revised fix plan: admit `[text]` in the push-filled and fresh-return array arms, freeing the
+buffer plus elements that are provably fresh (concat / `to_string()` results) and the buffer only
+otherwise; then the tuple arm (including destructuring lets). Not landed: the native specs
+(`test/01_unit/compiler/mir/*_native_spec.spl`) build through `SIMPLE_NATIVE_COMPILER`, i.e. a
+deployed compiler, so a source change to this 6k-line escape analysis cannot be exercised
+without a compiler redeploy (bootstrap), which was off-limits during this session.
+
+### 2026-12-13: partial fix deployed; RC route assessed
+
+- Landed #16508 (release/1.0.0) and #16546 (main): `[text]` arrays get a buffer-only
+  `rt_array_free` at death. Deployed on macOS as stage2 from main `09d522ffd65` + patch
+  (sha256 `0ce2ec5ae0aa4d0e...`, 2026-12-13 08:02). `[text]` repro 33.3 -> 27.7 MB at 20k,
+  49.6 MB at 40k: still ~1.1 KB/iter, because `push` copies each text (`rt_string_new`)
+  and nothing owns the copies after the buffer dies.
+- cs keeps each frame across ticks (`prev = frame`) and reads its elements, so no static
+  escape rule can free those copies soundly.
+- Reference counting: the runtime already has an object-graph RC (`rt_rc_share` /
+  `rt_rc_retain` / `rt_rc_release`, side table keyed by pointer, runtime_native.c
+  ~12135, Rust twin `rc_graph.rs`) plus transient allocation scopes
+  (`rt_transient_array_scope_begin/end`). RC rows exist only for objects that were
+  `rt_rc_share`d; `rt_rc_release` on anything else is a no-op. Wiring it into the native
+  lane soundly needs a retain at EVERY alias-creating site (local copy, param, field/array
+  store, capture, return) before any release site is enabled; a partial retain set turns
+  each missed alias into a use-after-free. It must also reconcile the existing explicit
+  frees (`text_accum_release_v1`, `rt_string_free` call sites, `returned_struct_free_v1`
+  array/struct frees, transient scopes). Not done in this pass; open.
