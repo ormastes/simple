@@ -1129,6 +1129,11 @@ int64_t  rt_option_float_bits(int64_t value);
 int64_t  rt_option_float_tagged(int64_t value);
 int64_t  rt_option_float_tag(int64_t value);
 int64_t  rt_option_float_pack(int64_t cached, int64_t tag, double value);
+int64_t  rt_float_option_release_word(int64_t value);
+int64_t  rt_box_flat_i64_option_for_any(int64_t raw);
+int64_t  rt_box_flat_bool_option_for_any(int64_t raw);
+int64_t  rt_box_flat_f64_option_for_any(int64_t raw);
+int64_t  rt_box_tagged_option_for_any(int64_t v);
 int64_t  rt_unwrap_or_value(int64_t value, int64_t default_val);
 int64_t  rt_unwrap_or_trap(int64_t value);
 

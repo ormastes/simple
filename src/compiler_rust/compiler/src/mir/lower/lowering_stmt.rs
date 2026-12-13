@@ -1823,6 +1823,7 @@ impl<'a> MirLowerer<'a> {
                     // `-> f64` returning `3` returns a float constant.
                     let reg = self.float_slot_from_int_literal(ret_ty, v, reg)?;
                     let reg = self.box_scalar_for_tagged_slot(ret_ty, v.ty, reg)?;
+                    let reg = self.coerce_option_for_any_return(ret_ty, v, reg)?;
                     // ...and the mirror: a RAW scalar return slot fed by a
                     // TAGGED value (`-> i64` returning an `ANY` expression, e.g.
                     // `l[i] & 0xFF` over an untyped `list`) must be untagged, or
@@ -2133,6 +2134,7 @@ impl<'a> MirLowerer<'a> {
                 // `fn tail3() -> f64: 3` — the tail literal is a float constant.
                 let vreg = self.float_slot_from_int_literal(ret_ty, expr, vreg)?;
                 let vreg = self.box_scalar_for_tagged_slot(ret_ty, expr.ty, vreg)?;
+                let vreg = self.coerce_option_for_any_return(ret_ty, expr, vreg)?;
                 let vreg = self.unbox_scalar_for_raw_slot(ret_ty, expr.ty, vreg)?;
                 self.last_expr_value = Some(vreg);
                 Ok(())
@@ -3824,6 +3826,7 @@ impl<'a> MirLowerer<'a> {
                 let reg = self.lower_expr(v)?;
                 let reg = self.float_slot_from_int_literal(ret_ty, v, reg)?;
                 let reg = self.box_scalar_for_tagged_slot(ret_ty, v.ty, reg)?;
+                let reg = self.coerce_option_for_any_return(ret_ty, v, reg)?;
                 Some(self.unbox_scalar_for_raw_slot(ret_ty, v.ty, reg)?)
             }
             // A bare `return` leaves with nil (Simple's missing value) where

@@ -3084,12 +3084,33 @@ impl Lowerer {
         if method == "unwrap_or"
             && !crate::mir::float_option_inline::disabled()
             && args.len() == 1
-            && self.module.types.optional_inner(receiver.ty) == Some(TypeId::F64)
+            && matches!(
+                self.module.types.optional_inner(receiver.ty),
+                Some(TypeId::F64 | TypeId::F32)
+            )
             && matches!(receiver.kind, HirExprKind::Local(_))
             && matches!(args[0].value, ast::Expr::Float(_) | ast::Expr::Identifier(_))
         {
+            let inner_ty = self.module.types.optional_inner(receiver.ty).unwrap();
             let default = self.lower_expr(&args[0].value, ctx)?;
-            if default.ty == TypeId::F64 && matches!(default.kind, HirExprKind::Float(_) | HirExprKind::Local(_)) {
+            let default_ok = if inner_ty == TypeId::F64 {
+                default.ty == TypeId::F64 && matches!(default.kind, HirExprKind::Float(_) | HirExprKind::Local(_))
+            } else {
+                (default.ty == TypeId::F32 && matches!(default.kind, HirExprKind::Float(_) | HirExprKind::Local(_)))
+                    || (default.ty == TypeId::F64 && matches!(default.kind, HirExprKind::Float(_)))
+            };
+            if default_ok {
+                let else_expr = if default.ty != inner_ty {
+                    HirExpr {
+                        kind: HirExprKind::Cast {
+                            expr: Box::new(default),
+                            target: inner_ty,
+                        },
+                        ty: inner_ty,
+                    }
+                } else {
+                    default
+                };
                 return Ok(Some(HirExpr {
                     kind: HirExprKind::If {
                         condition: Box::new(HirExpr {
@@ -3104,11 +3125,11 @@ impl Lowerer {
                                 name: "rt_unwrap_or_self".to_string(),
                                 args: vec![receiver.clone()],
                             },
-                            ty: TypeId::F64,
+                            ty: inner_ty,
                         }),
-                        else_branch: Some(Box::new(default)),
+                        else_branch: Some(Box::new(else_expr)),
                     },
-                    ty: TypeId::F64,
+                    ty: inner_ty,
                 }));
             }
         }

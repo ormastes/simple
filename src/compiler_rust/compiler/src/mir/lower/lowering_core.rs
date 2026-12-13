@@ -472,6 +472,8 @@ pub struct MirLowerer<'a> {
     /// Functions whose every result is a fresh `Option<[S]>` / `Result<[S], E>`
     /// around a fresh array literal (`compute_fresh_wrapped_array_returns`).
     pub(super) fresh_wrapped_array_returns: HashMap<String, TypeId>,
+    /// Functions returning `f64?` / `f32?` whose every return leaf is fresh.
+    pub(super) fresh_float_opt_returns: std::collections::HashSet<String>,
     /// `fresh_struct_returns` members whose result's listed inner value-struct
     /// fields are inline literals only it holds (`compute_fresh_inner_fields`).
     pub(super) fresh_inner_fields: HashMap<String, Vec<super::returned_struct_free::InnerFree>>,
@@ -743,6 +745,7 @@ impl<'a> MirLowerer<'a> {
             fresh_array_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
             fresh_wrapped_array_returns: HashMap::new(),
+            fresh_float_opt_returns: std::collections::HashSet::new(),
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
             call_tree_read_only_params: HashMap::new(),
@@ -857,6 +860,7 @@ impl<'a> MirLowerer<'a> {
             fresh_array_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
             fresh_wrapped_array_returns: HashMap::new(),
+            fresh_float_opt_returns: std::collections::HashSet::new(),
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
             call_tree_read_only_params: HashMap::new(),
@@ -3744,7 +3748,7 @@ impl<'a> MirLowerer<'a> {
         }
         if self.struct_releases && hir.aop_advices.is_empty() && self.borrow_summary.erased_operators_unshadowed() {
             let this = &self;
-            let non_escaping = super::array_move::compute_non_escaping_any_params(&hir.functions, &|name: &str| {
+            let excluded_fn = |name: &str| {
                 this.extern_fn_name_set.contains(name)
                     || this.function_value_globals.contains(name)
                     || this.private_dup_overloads.contains_key(name)
@@ -3753,8 +3757,15 @@ impl<'a> MirLowerer<'a> {
                     || name.starts_with("__")
                     || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
                     || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
-            });
+            };
+            let non_escaping = super::array_move::compute_non_escaping_any_params(&hir.functions, &excluded_fn);
+            let non_escaping_float = self
+                .type_registry
+                .map(|registry| super::array_move::compute_non_escaping_float_opt_params(&hir.functions, registry, &excluded_fn));
             self.borrow_summary.set_non_escaping_any_params(non_escaping);
+            if let Some(non_escaping_float) = non_escaping_float {
+                self.borrow_summary.set_non_escaping_float_opt_params(non_escaping_float);
+            }
         }
         // Todo 611: class factories that return a fresh, unaliased instance
         // (same lane and advice gate as the summary above). Classes only:
@@ -3819,6 +3830,7 @@ impl<'a> MirLowerer<'a> {
                     "rt_enum_new"
                         | "rt_unwrap_or_trap"
                         | "rt_option_release_local"
+                        | "rt_float_option_release_word"
                         | "rt_object_unscoped"
                         | "rt_object_release_ok"
                 )
@@ -3898,6 +3910,15 @@ impl<'a> MirLowerer<'a> {
             )
         } else {
             (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
+        };
+        self.fresh_float_opt_returns = if hir.aop_advices.is_empty() && self.struct_releases && self.block_array_release {
+            if let Some(registry) = self.type_registry {
+                super::returned_struct_free::compute_fresh_float_option_returns(&hir.functions, registry, &excluded)
+            } else {
+                std::collections::HashSet::new()
+            }
+        } else {
+            std::collections::HashSet::new()
         };
         self.literal_releases = hir.aop_advices.is_empty() && self.struct_releases;
         // A literal local may be lent to an entry-copy position or a leaf
@@ -4158,11 +4179,16 @@ impl<'a> MirLowerer<'a> {
             });
         }
 
-        // Typed `f64?` locals become an inline (tag, bits) pair; see
+        // Typed `f64?` / `f32?` locals become an inline (tag, bits) pair; see
         // `mir::float_option_inline`. Same choke point, same reason.
         if let Some(registry) = self.type_registry {
-            let inline_stats =
-                crate::mir::float_option_inline::apply_float_option_inline_to_module(&mut module.functions, registry);
+            let allow_lifetime = self.struct_releases && self.block_array_release;
+            let inline_stats = crate::mir::float_option_inline::apply_float_option_inline_with_lifetime(
+                &mut module.functions,
+                registry,
+                allow_lifetime.then_some(&self.borrow_summary),
+                allow_lifetime.then_some(&self.fresh_float_opt_returns),
+            );
             if inline_stats.locals_inlined > 0 {
                 tracing::debug!(
                     "f64? inline layout: {} local(s), {} boxed read(s), {} producer(s) removed",
