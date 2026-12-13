@@ -325,6 +325,23 @@ fn finish_block_scope_with_defers<T>(
     }
 }
 
+// An expression can transfer control before its enclosing statement
+// completes. Restore ordinary control flow at both block boundaries so
+// defers run and nested value blocks copy back writes before the jump.
+fn resume_loop_transfer<T>(
+    result: Result<T, CompileError>,
+    wrap: impl FnOnce(Control) -> T,
+) -> Result<T, CompileError> {
+    let flow = match result {
+        Err(CompileError::LoopBreak(value)) => Control::Break(value, None),
+        Err(CompileError::LoopContinue) => Control::Continue(None),
+        Err(CompileError::LabeledBreak(value, label)) => Control::Break(value, Some(label)),
+        Err(CompileError::LabeledContinue(label)) => Control::Continue(Some(label)),
+        other => return other,
+    };
+    Ok(wrap(flow))
+}
+
 fn exec_block_statements(
     block: &Block,
     env: &mut Env,
@@ -343,6 +360,7 @@ fn exec_block_statements(
     let _scope_depth = enter_block_scope();
 
     let body_res = exec_block_statements_body(block, env, functions, classes, enums, impl_methods);
+    let body_res = resume_loop_transfer(body_res, |flow| flow);
     finish_block_scope_with_defers(body_res, env, functions, classes, enums, impl_methods)
 }
 
@@ -549,6 +567,7 @@ fn exec_block_fn_statements(
         impl_methods,
         tail_expected_target,
     );
+    let body_res = resume_loop_transfer(body_res, |flow| (flow, None));
     finish_block_scope_with_defers(body_res, env, functions, classes, enums, impl_methods)
 }
 

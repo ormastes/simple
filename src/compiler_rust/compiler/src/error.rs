@@ -591,6 +591,10 @@ pub enum CompileError {
     LoopBreak(Option<crate::value::Value>),
     #[error("loop continue")]
     LoopContinue,
+    #[error("loop break to {1}")]
+    LabeledBreak(Option<crate::value::Value>, String),
+    #[error("loop continue to {0}")]
+    LabeledContinue(String),
 
     /// Explicit `return` reached while executing a lambda/block-closure/BDD
     /// `it`-block body (`interpreter_call::block_execution`'s value-producing
@@ -771,8 +775,8 @@ impl CompileError {
             Self::ExecutionLimitExceeded { message, .. } => message,
             Self::StackOverflow { function_name, .. } => function_name,
             Self::TimeoutExceeded { .. } => "timeout exceeded",
-            Self::LoopBreak(_) => "loop break",
-            Self::LoopContinue => "loop continue",
+            Self::LoopBreak(_) | Self::LabeledBreak(..) => "loop break",
+            Self::LoopContinue | Self::LabeledContinue(_) => "loop continue",
             Self::BlockReturn(_) => "block return",
         }
     }
