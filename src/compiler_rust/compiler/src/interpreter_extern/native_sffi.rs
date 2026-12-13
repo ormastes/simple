@@ -250,7 +250,7 @@ pub fn rt_file_delete(args: &[Value]) -> Result<Value, CompileError> {
     }
 
     let path = match &args[0] {
-        Value::Str(s) => s.as_str(),
+        Value::Str(s) => super::file_io::normalize_host_path(s.as_str().to_string()),
         _ => return Err(CompileError::runtime("path must be a string")),
     };
 

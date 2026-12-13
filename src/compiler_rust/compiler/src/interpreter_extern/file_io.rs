@@ -164,14 +164,17 @@ fn msys_to_windows_path(path: &str, temp: Option<&str>) -> Option<String> {
     None
 }
 
+/// Central seed path normaliser: every rt_file_*/rt_dir_* extern that takes a
+/// host path must route it through here, including externs registered from
+/// other modules (native_sffi, cranelift, bootstrap_runtime).
 #[cfg(windows)]
-fn normalize_host_path(path: String) -> String {
+pub(crate) fn normalize_host_path(path: String) -> String {
     let temp = std::env::var("TEMP").ok();
     msys_to_windows_path(&path, temp.as_deref()).unwrap_or(path)
 }
 
 #[cfg(not(windows))]
-fn normalize_host_path(path: String) -> String {
+pub(crate) fn normalize_host_path(path: String) -> String {
     path
 }
 
@@ -2018,7 +2021,7 @@ fn parse_smf_relocs_from_bytes(args: &[Value], data: &[u8]) -> Result<Value, Com
 /// time out in interpreter mode for large (>1 MB) SMF files.
 pub fn rt_smf_relocs_from_path(args: &[Value]) -> Result<Value, CompileError> {
     let path = match args.first() {
-        Some(Value::Str(s)) => s.clone(),
+        Some(Value::Str(s)) => normalize_host_path(s.as_ref().clone()),
         _ => return Ok(Value::array(vec![])),
     };
     let sections_off = match args.get(1) {
@@ -2709,6 +2712,57 @@ mod tests {
         assert_eq!(msys_to_windows_path("/tmpx/a", t), None);
         assert_eq!(msys_to_windows_path("/tmp/a", None), None);
         assert_eq!(msys_to_windows_path("//server/share", t), None);
+    }
+
+    /// TODO #1156 reproducer: rt_file_* externs registered outside file_io
+    /// (rt_file_delete, rt_file_copy_create_excl_no_follow, ...) bypassed the
+    /// central normaliser, so `/tmp/x` resolved to `C:\tmp\x` on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn non_file_io_rt_file_externs_map_msys_tmp() {
+        let temp = std::env::var("TEMP").expect("TEMP");
+        let name = format!("simple_pathnorm_{}", std::process::id());
+        let native = std::path::Path::new(&temp).join(&name);
+        std::fs::write(&native, b"x").unwrap();
+        let msys = Value::Str(format!("/tmp/{}", name).into());
+        let copy_name = format!("{}_copy", name);
+        let msys_copy = Value::Str(format!("/tmp/{}", copy_name).into());
+        let copied = super::super::bootstrap_runtime::rt_file_copy_create_excl_no_follow(&[
+            msys.clone(),
+            msys_copy.clone(),
+        ])
+        .unwrap();
+        let copy_native = std::path::Path::new(&temp).join(&copy_name);
+        let copy_exists = copy_native.exists();
+        let deleted = super::super::native_sffi::rt_file_delete(&[msys]).unwrap();
+        let _ = super::super::native_sffi::rt_file_delete(&[msys_copy]);
+        let _ = std::fs::remove_file(&native);
+        let _ = std::fs::remove_file(&copy_native);
+        assert!(matches!(copied, Value::Bool(true)), "copy via /tmp failed");
+        assert!(copy_exists, "copy did not land in %TEMP%");
+        assert!(matches!(deleted, Value::Bool(true)), "delete via /tmp failed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rt_file_publish_noreplace_maps_msys_tmp() {
+        let temp = std::env::var("TEMP").expect("TEMP");
+        let name = format!("simple_pathnorm_pub_{}", std::process::id());
+        let staged = std::path::Path::new(&temp).join(&name);
+        let dest_name = format!("{}_dest", name);
+        let dest = std::path::Path::new(&temp).join(&dest_name);
+        let _ = std::fs::remove_file(&dest);
+        std::fs::write(&staged, b"x").unwrap();
+        let rc = rt_file_publish_noreplace(&[
+            Value::Str(format!("/tmp/{}", name).into()),
+            Value::Str(format!("/tmp/{}", dest_name).into()),
+        ])
+        .unwrap();
+        let landed = dest.exists();
+        let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_file(&dest);
+        assert!(matches!(rc, Value::Int(1)), "publish via /tmp failed: {rc:?}");
+        assert!(landed, "publish did not land in %TEMP%");
     }
 
     /// Replays seed_file_read_bytes_nil_after_in_process_write_2026-11-12: a
