@@ -982,6 +982,21 @@ fn _driver_scan_doc_and_comment_v1(raw_line: text, in_doc: bool) -> (text, i64, 
     (raw_line, 0, cur_in_doc)
 
 fn _driver_entry_import_module_paths_text_fallback(content: text) -> [text]:
+    _driver_scan_import_paths_v1(content, false)
+
+# Only a missing bare module needs this second pass. Use the same selected
+# source and lexer as dependency discovery, with a stricter declaration shape.
+pub fn driver_required_bare_imports_v1(content: text) -> [text]:
+    _driver_scan_import_paths_v1(_pp_preprocess_conditionals(content), true)
+
+# Called only after ordinary module and sibling lookup failed.
+pub fn driver_missing_bare_import_error_v1(required: [text], spelling: text, owner: text) -> text:
+    for name in required:
+        if name == spelling:
+            return "unresolved import '{spelling}' (used in {owner}): no source file found for this module path"
+    ""
+
+fn _driver_scan_import_paths_v1(content: text, required_bare_only: bool) -> [text]:
     # Whole-content early-out, mirroring the `mod `/`export ` gate in
     # _driver_entry_sibling_paths below: a file with no use/import keyword at all
     # cannot contribute, and one `contains` beats splitting it into lines.
@@ -1024,6 +1039,9 @@ fn _driver_entry_import_module_paths_text_fallback(content: text) -> [text]:
         if was_in_doc or quote_count > 0:
             continue
 
+        # A nested use can refer to a scoped namespace rather than a file.
+        if required_bare_only and (scan_line.starts_with(" ") or scan_line.starts_with("\t")):
+            continue
         val line = scan_line.trim()
         var tail: text = ""
         if line.starts_with("pub use "):
@@ -1123,6 +1141,12 @@ fn _driver_entry_import_module_paths_text_fallback(content: text) -> [text]:
         var module_path = tail[0:cut]
         while module_path.ends_with("."):
             module_path = module_path[0:module_path.len() - 1]
+        if required_bare_only:
+            if module_path.contains(".") or not (line.starts_with("use ") or
+                    line.starts_with("pub use ") or line.starts_with("export use ")):
+                continue
+            if not tail.starts_with(module_path + ".{") and not tail.starts_with(module_path + ".("):
+                continue
         if _driver_import_path_is_valid(module_path):
             result = result.push(module_path)
     result

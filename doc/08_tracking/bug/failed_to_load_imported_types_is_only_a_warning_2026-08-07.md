@@ -199,3 +199,20 @@ The bare probe reached parsing. Require an explicit selective import of an
 absent module to fail with a named diagnostic while keeping legitimate scoped
 references and embedded text working. The source scanner remains a separate
 check. Its baseline dropped from 19 to 7 entries without adding any.
+
+## 2026-12-13 selective bare imports
+
+The CLI coordinator and source loader now diagnose a missing, explicitly
+named top-level bare import. They use the conditionally selected source and
+the dependency scanner's comment and docstring handling. The stricter pass
+runs at most once per affected file, only after a bare lookup fails. The
+coordinator reuses the original source already available for alias capture.
+A scoped spelling in another file no longer suppresses the diagnostic.
+
+Two scanner examples, the sibling diagnostic resolver example and three
+existing closure-cache examples passed in the compiler-library interpreter.
+The full driver harness could not initialize the bootstrap HIR store and
+a separate CLI walk timed out after 100 seconds. TODO 1234 remains open.
+Use a rebuilt compiler for the bare case in
+`test/03_system/compiler/unresolved_import_override_spec.spl` and confirm
+that a sibling providing the requested symbol still builds.
