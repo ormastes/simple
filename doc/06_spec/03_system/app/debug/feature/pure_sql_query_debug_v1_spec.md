@@ -82,10 +82,8 @@ being synthesized from a process ID or current thread.
 
 ## Plans and statistics
 
-PureDatabase currently exposes the selected source table, so the truthful plan
-for this SELECT is `pure-sql:table-scan:users`. The adapter reports the same
-value as estimated and actual because there is no separate runtime-plan owner
-yet. It must not claim an index scan, cache hit, buffer count, or lock sample.
+PureDatabase records the execution path during the query. This lookup uses
+the integer primary key. The estimated plan is unavailable.
 
 Elapsed time uses the existing monotonic time owner. A clock failure is
 represented as unavailable rather than wall-clock time. Row count comes from
@@ -119,7 +117,7 @@ engine=simple-pure-sql
 dialect=sqlite-compatible
 template=SELECT * FROM users WHERE id = ?
 bind_shape=integer
-actual_plan=pure-sql:table-scan:users
+actual_plan=pure-sql:primary-key:users
 rows=1
 ```
 
@@ -192,7 +190,7 @@ describe "REQ-017 pure-Simple SQL query debugging":
         expect(observed.debug.rows).to_equal(1)
         expect(observed.debug.sanitized_template).to_equal("SELECT * FROM users WHERE id = ?")
         expect(observed.debug.bind_shape).to_equal("integer")
-        expect(observed.debug.actual_plan).to_equal("pure-sql:table-scan:users")
+        expect(observed.debug.actual_plan).to_equal("pure-sql:primary-key:users")
         expect(observed.debug.statement_digest.starts_with("sha256:")).to_equal(true)
         expect(observed.debug.source_anchor).to_equal("src/app/users.spl:44")
         expect(observed.debug.trace_id).to_equal("trace-17")
@@ -213,7 +211,7 @@ describe "REQ-017 pure-Simple SQL query debugging":
    - Expected: observed.debug.rows equals `1`
    - Expected: observed.debug.sanitized_template equals `SELECT * FROM users WHERE id = ?`
    - Expected: observed.debug.bind_shape equals `integer`
-   - Expected: observed.debug.actual_plan equals `pure-sql:table-scan:users`
+   - Expected: observed.debug.actual_plan equals `pure-sql:primary-key:users`
    - Expected: observed.debug.statement_digest.starts_with("sha256:") is true
    - Expected: observed.debug.source_anchor equals `src/app/users.spl:44`
    - Expected: observed.debug.trace_id equals `trace-17`
@@ -247,7 +245,7 @@ expect(observed.rows.len()).to_equal(1)
 expect(observed.debug.rows).to_equal(1)
 expect(observed.debug.sanitized_template).to_equal("SELECT * FROM users WHERE id = ?")
 expect(observed.debug.bind_shape).to_equal("integer")
-expect(observed.debug.actual_plan).to_equal("pure-sql:table-scan:users")
+expect(observed.debug.actual_plan).to_equal("pure-sql:primary-key:users")
 expect(observed.debug.statement_digest.starts_with("sha256:")).to_equal(true)
 expect(observed.debug.source_anchor).to_equal("src/app/users.spl:44")
 expect(observed.debug.trace_id).to_equal("trace-17")
