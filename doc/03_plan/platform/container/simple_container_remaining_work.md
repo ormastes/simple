@@ -85,7 +85,7 @@ Tracked in `doc/08_tracking/todo/todo_db.sdn` (rows 468-480).
 
 ### 6. Tooling limits (not container work, but they gate verification)
 - Single-file `simple check` cannot resolve std module surfaces on Windows; the baseline `src/lib/scv/store.spl` fails identically.
-- `check-io-runtime-facade-imports.shs` runs more than 40 minutes (rc=124).
+- `check-io-runtime-facade-imports.shs` ran more than 40 minutes (rc=124); fixed by 142c15ac53d, PASS on Windows 2026-12-13. The single-file `check` item above still reproduces (seed, 2026-12-13: `unresolved name` for a `std.common.fs.host_path` import).
 
 ### 7. P2 backlog
 Carried by reference, not duplicated: see the "Open (P2, next increment)" list in `doc/03_plan/platform/container/simple_container_improvement.md`.
