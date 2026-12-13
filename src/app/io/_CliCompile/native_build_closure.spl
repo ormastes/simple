@@ -21,7 +21,7 @@ use compiler.driver.driver_library_mode_resolution_v1.{driver_library_mode_resol
 use compiler.driver.driver_library_unit_scope_v1.{driver_library_unit_scope_prepare_v1, driver_library_unit_import_check_v1}
 use app.io._CliCompile.native_build_snapshot_roots.{native_build_snapshot_source_roots_v1,
     native_build_scv_inherited_snapshot_action_v1}
-use std.nogc_async_mut.io.file_meta.{file_exists}
+use std.nogc_async_mut.io.file_meta.{file_exists, file_size_raw}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.driver.driver_entry_closure_core.{
     _driver_text_bucket_set_new,
@@ -408,6 +408,38 @@ fn _nb_closure_chunk_checkpoint_v1(mut state: NativeBuildClosureChunkV1) -> bool
     state.alias_edges = edges
     true
 
+const NATIVE_BUILD_CLOSURE_MAX_SOURCES: i64 = 8192
+const NATIVE_BUILD_CLOSURE_MAX_SOURCE_BYTES: i64 = 8 * 1024 * 1024
+const NATIVE_BUILD_CLOSURE_MAX_TOTAL_BYTES: i64 = 256 * 1024 * 1024
+
+# The queue retains visited paths, including the entry, across chunk checkpoints.
+fn _nb_closure_queue_full_v1(queue: [text]) -> bool:
+    if queue.len() >= NATIVE_BUILD_CLOSURE_MAX_SOURCES:
+        return true
+    false
+
+fn _nb_closure_size_error_v1(source_bytes: i64, total_bytes: i64) -> text:
+    if source_bytes < 0:
+        return "cannot determine source size"
+    if source_bytes > NATIVE_BUILD_CLOSURE_MAX_SOURCE_BYTES:
+        return "source exceeds 8 MiB"
+    if total_bytes > NATIVE_BUILD_CLOSURE_MAX_TOTAL_BYTES - source_bytes:
+        return "sources exceed 256 MiB in total"
+    ""
+
+# A coordinator receipt carries verified byte counts. Apply the same
+# limits without opening the snapshot files again in every worker.
+pub fn native_build_preclosed_limit_error_v1(byte_counts: [i64]) -> text:
+    if byte_counts.len() > NATIVE_BUILD_CLOSURE_MAX_SOURCES:
+        return "entry closure exceeds 8192 sources"
+    var total: i64 = 0
+    for size in byte_counts:
+        val reason = _nb_closure_size_error_v1(size, total)
+        if reason != "":
+            return reason
+        total = total + size
+    ""
+
 pub fn _native_build_entry_closure(entry: text, source_dirs: [text], library_mode: text = "") -> [text]:
     _native_build_entry_closure_chunked_v1(entry, source_dirs, library_mode, 0)
 
@@ -526,6 +558,7 @@ pub fn _native_build_entry_closure_capture_v2(entry: text, source_dirs: [text],
     val visibility_roots_prevalidated = frozen_snapshot and
         visibility_manifest_roots_valid_v1(_nb_scv_snapshot_root_v1, frozen_source_dirs) == ""
     var qi = 0
+    var total_source_bytes: i64 = 0
     var timing_file_start_us: i64 = 0
     while qi < queue.len():
         if checkpoint_every > 0 and result.len() > 0 and
@@ -558,6 +591,13 @@ pub fn _native_build_entry_closure_capture_v2(entry: text, source_dirs: [text],
         qi = qi + 1
         if trace_timing:
             timing_file_start_us = time_now_unix_micros()
+        # Preflight before visibility analysis or the cached source scan reads f.
+        val source_bytes = file_size_raw(f)
+        val size_error = _nb_closure_size_error_v1(source_bytes, total_source_bytes)
+        if size_error != "":
+            _cli_eprint("native-build: entry closure {size_error}: {f}")
+            return NativeBuildClosureAliasWalkV2([], [], [])
+        total_source_bytes = total_source_bytes + source_bytes
         result.append(f)
         if frozen_snapshot:
             # Validate policy inputs in the same frozen snapshot, but do not
@@ -661,6 +701,9 @@ pub fn _native_build_entry_closure_capture_v2(entry: text, source_dirs: [text],
             if rp != "":
                 val rp_key = _driver_physical_source_key(rp)
                 if not discovered.contains_key(rp_key):
+                    if _nb_closure_queue_full_v1(queue):
+                        _cli_eprint("native-build: entry closure exceeds 8192 sources: {rp}")
+                        return NativeBuildClosureAliasWalkV2([], [], [])
                     queue.append(rp)
                     discovered[rp_key] = true
         if trace_timing:
