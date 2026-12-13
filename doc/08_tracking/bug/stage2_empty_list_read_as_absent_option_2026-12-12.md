@@ -52,3 +52,14 @@ build reached MIR lowering and the compiler worker crashed with SIGSEGV
 attributed to `compiler.hir.generated.hir_codec` before producing a binary.
 The cause is unresolved. Keep the workaround until the rebuilt compiler passes
 both the strict fixture and the zero-operand aggregate check.
+
+## 2026-12-13 — condition lowering and interpreter bindings
+
+Commit `96421abd5cd` carried the binding distinction through HIR and expression
+lowering. Condition lowering and interpreter let initialization still applied
+collection filtering unconditionally. Both now honor the same flag. The
+interpreter payload branch lost `Some([])` before the change and retained it
+afterward. The HIR walker example also checked explicit `.?` and `None`.
+
+Keep the workaround until a rebuilt Stage 2 runs the native aggregate
+fixture with the strict getter and reports `one=1 empty=0`.
