@@ -1,9 +1,9 @@
 #include "../../../../runtime/runtime_native.c"
 
-enum test_case { PACKED, EMPTY, NAN_ELEMENT, SHRINK, TAGGED, GROW, NEGATIVE_ZERO };
+enum test_case { PACKED, EMPTY, NAN_ELEMENT, SHRINK, TAGGED, GROW, NEGATIVE_ZERO, UNKNOWN };
 static enum test_case mode;
 static SplArray* source;
-static int steps;
+static int steps, generic_calls;
 static int64_t initial_count;
 extern int64_t spl_main(void);
 extern double __real_rt_typed_f64_at(SplArray*, int64_t);
@@ -14,8 +14,20 @@ double __wrap_rt_typed_f64_at(SplArray* array, int64_t index) {
     return __real_rt_typed_f64_at(array, index);
 }
 
+extern int64_t __real_rt_array_reduce(SplArray*, int64_t, int64_t);
+
+int64_t __wrap_rt_array_reduce(SplArray* array, int64_t init, int64_t closure) {
+    generic_calls++;
+    initial_count = rt_heap_registry_count();
+    return __real_rt_array_reduce(array, init, closure);
+}
+
+int64_t fold_probe_unknown(void) {
+    return mode == UNKNOWN;
+}
+
 int64_t fold_probe_values(void) {
-    steps = 0;
+    steps = generic_calls = 0;
     source = mode == TAGGED ? rt_array_new(64) : rt_array_new_with_cap_f64(64);
     for (int i = 0; mode != EMPTY && mode != NEGATIVE_ZERO && i < (mode == GROW ? 1 : 64); i++) {
         if (mode == TAGGED) rt_array_push(source, rt_value_float(1.0));
@@ -40,14 +52,15 @@ int64_t fold_probe_check(int64_t boxed) {
     int correct = mode == EMPTY ? answer == 2.0 : mode == NEGATIVE_ZERO ? answer == 0.0 && signbit(answer)
         : mode == NAN_ELEMENT ? isnan(answer) : mode == SHRINK ? answer == 3.0
         : mode == GROW ? answer == 4.0 : answer == 66.0;
-    int64_t growth = steps ? rt_heap_registry_count() - initial_count : 0;
-    if (correct && steps == expected_steps && growth <= 1) return 1;
+    int64_t growth = (steps || generic_calls) ? rt_heap_registry_count() - initial_count : 0;
+    if (mode == UNKNOWN) return correct && generic_calls == 1 && steps == 0 && growth >= 63;
+    if (correct && !generic_calls && steps == expected_steps && growth <= 1) return 1;
     fprintf(stderr, "fold case=%d result=%g steps=%d heap growth=%lld\n", mode, answer, steps, (long long)growth);
     return 0;
 }
 
 int main(void) {
-    for (mode = PACKED; mode <= NEGATIVE_ZERO; mode++) {
+    for (mode = PACKED; mode <= UNKNOWN; mode++) {
         if (spl_main() != 1) return 1;
     }
     return 0;
