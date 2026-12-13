@@ -511,7 +511,7 @@ impl Lowerer {
         }) {
             return Ok(());
         }
-        Err(LowerError::Unsupported(format!(
+        Err(LowerError::CallableResultMismatch(format!(
             "{prefix} `{symbol}`, whose body does not return `{}` on every value path; annotate the function result to establish its type",
             self.signature_type_name(slot),
         )))
@@ -755,7 +755,7 @@ impl Lowerer {
         };
         if *wanted != TypeId::VOID && !self.fn_position_is_open(*wanted) {
             if self.unproven_lambda_results.contains(&actual) {
-                return Err(LowerError::Unsupported(format!(
+                return Err(LowerError::CallableResultMismatch(format!(
                     "{} type mismatch: the returned value is projected from an array with unproven element types",
                     crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
                 )));
@@ -791,7 +791,7 @@ impl Lowerer {
         if self.array_elem_proof(value, ctx).is_some_and(|proof| self.closure_open_array_result_fits(slot, actual, &proof)) {
             return Ok(());
         }
-        Err(LowerError::Unsupported(format!(
+        Err(LowerError::CallableResultMismatch(format!(
             "{} type mismatch: not every element of the returned array fits `{}`",
             crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG, self.signature_type_name(slot)
         )))

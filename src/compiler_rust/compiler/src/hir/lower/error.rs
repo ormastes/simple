@@ -168,6 +168,10 @@ pub enum LowerError {
     #[error("Unsupported feature: {0}")]
     Unsupported(String),
 
+    /// A value path failed the result contract of a concrete callable slot.
+    #[error("Unsupported feature: {0}")]
+    CallableResultMismatch(String),
+
     /// A bare free-function reference that several co-compiled modules define
     /// and that the referencing module neither defines nor imports. Owner
     /// decision 2026-11-09 (`jit_co_compiled_definition_ambiguity_debt_2026-09-15`):

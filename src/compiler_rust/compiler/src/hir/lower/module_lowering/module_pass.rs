@@ -2414,14 +2414,15 @@ impl Lowerer {
             .map(|(module, _)| module)
     }
 
-    /// E1003-class verdicts (`Unsupported` carrying the `error[E1003]` tag)
+    /// E1003-class verdicts (structured callable results and tagged diagnostics)
     /// are collected across the whole second module pass instead of aborting
     /// the pass at the first hit, so independent type errors in later
     /// functions are reported before the compile fails. Every other lowering
     /// error keeps aborting the pass immediately.
     /// doc/08_tracking/bug/db/seed_lowering_reports_only_first_type_error_2026-11-26.sdn
     fn is_collected_type_error(error: &LowerError) -> bool {
-        matches!(error, LowerError::Unsupported(message) if message.starts_with(LOWERING_TYPE_ERROR_TAG))
+        matches!(error, LowerError::CallableResultMismatch(_))
+            || matches!(error, LowerError::Unsupported(message) if message.starts_with(LOWERING_TYPE_ERROR_TAG))
     }
 
     /// Lower one function body for the second module pass. An E1003-class
