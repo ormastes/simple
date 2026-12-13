@@ -447,3 +447,15 @@ Each row preserves the tracker status and the most recent recognized claim
 event, when available. Queue assignments retain prior explicit open ownership
 and closure review routing where the record still qualifies. Check current
 tracker claims before starting work from this release snapshot.
+
+## Release work queue at e39f419c20
+
+The [updated release register](unresolved_todo_bug_register_e39f419c20.sdn)
+contains 1,316 valid unresolved records from the merged release revision.
+The 877 bugs include 221 open (8 P1, 65 P2 and 148 P3), 645 awaiting
+verification, 10 blocked and one deferred. The 439 TODOs include 156 open,
+17 in progress, two awaiting verification, 263 blocked and one deferred.
+
+The register preserves queue routing and claim history. Consult the current
+tracker before starting work. A linked bug can be fixed while its TODO still
+has separate acceptance criteria.
