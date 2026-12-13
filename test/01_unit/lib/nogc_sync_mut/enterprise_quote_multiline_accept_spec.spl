@@ -23,7 +23,7 @@ Unblock: an order owner accepting lines with per-line tax
 
 use std.spec.*
 use std.io_runtime.{file_exists, file_delete, dir_create_all}
-use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore, store_open, store_close}
+use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore, store_open, store_close, store_insert_row}
 use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext, CommandEnvelope, Money
 }
@@ -254,6 +254,16 @@ describe "WP-17 single-line orders — delimiter-carrying fields are refused bef
         step("Refuse a single-line order whose sku or jurisdiction carries a delimiter")
         val bad_sku = sale_place_order_taxed(store, s, t, rep, envelope("bad-s1"), "ORD-S1", "SKU:A", 1, "US-TX")
         expect(bad_sku.reason).to_equal("invalid-record")
+        step("Refuse a tax rate for a delimiter-carrying jurisdiction")
+        val cfo = ActorContext(actor_id: "cfo-1", role: "finance")
+        val sc = SessionContext(token: "tok-c", actor_id: "cfo-1", tenant_id: "tenant-a", active: true)
+        val bad_rate = tax_rate_set(store, sc, t, cfo, envelope("tax-bad"), "US;TX", "goods", 825)
+        expect(bad_rate.reason).to_equal("invalid-record")
+        step("Even with a legacy rate row for it, the order refuses that jurisdiction")
+        val legacy = store_insert_row(store,
+            "INSERT INTO tax_rates (tenant_id, jurisdiction, category, rate_bp, set_by) VALUES (?, ?, ?, ?, ?)",
+            ["tenant-a", "US;TX", "goods", "825", "cfo-1"])
+        expect(legacy).to_equal(true)
         val bad_jur = sale_place_order_taxed(store, s, t, rep, envelope("bad-j1"), "ORD-J1", "SKU-A", 1, "US;TX")
         expect(bad_jur.reason).to_equal("invalid-record")
         expect(sale_available_stock(store, "tenant-a", "SKU-A")).to_equal(stock_a)
