@@ -1546,3 +1546,78 @@ fn main() -> i64:
         "2000 raw fast-path calls left {grown} live call-owned HeapFloat boxes"
     );
 }
+
+const TYPED_FOLD: &str = r#"fn main() -> i64:
+    val items: [f64] = [1.0, 2.0, 3.0]
+    val none: [f64] = []
+    val start: f64 = 0.25
+    val add: fn(f64, f64) -> f64 = \acc, item: acc + item
+    val hold: fn(f64, f64) -> f64 = \acc, item: acc
+    val nested: fn(f64, f64) -> f64 = \acc, item: acc + items.reduce(item, add)
+    val empty = none.reduce(start, add)
+    val same = items.reduce(start, hold)
+    val answer = items.reduce(start, add)
+    val composed = items.reduce(start, nested)
+    if empty == start and same == start and answer == 6.25 and composed == 24.25 and start == 0.25:
+        return 1
+    0
+"#;
+
+#[test]
+fn typed_float_fold_preserves_values_and_nested_captures() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let jit = jit_compile(TYPED_FOLD).expect("typed fold compiles");
+    assert_eq!(unsafe { jit.call_i64_void("main").expect("main") }, 1);
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn typed_float_fold_links_the_generated_object_to_the_c_runtime() {
+    use simple_compiler::codegen::Codegen;
+    use std::process::Command;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let source = r#"extern fn fold_probe_values() -> [f64]
+extern fn fold_probe_check(answer: any) -> i64
+extern fn fold_probe_zero_init() -> i64
+extern fn fold_probe_unknown() -> i64
+extern fn fold_probe_keep(other: fn(f64, f64) -> f64) -> i64
+extern fn fold_probe_observe() -> i64
+
+fn observed_sum(acc: f64, item: f64) -> f64:
+    fold_probe_observe()
+    acc + item
+
+fn fold_unknown(items: [f64], initial: f64, op: fn(f64, f64) -> f64) -> f64:
+    val other: fn(f64, f64) -> f64 = \x, y: x - y
+    fold_probe_keep(other)
+    items.reduce(initial, op)
+
+fn main() -> i64:
+    val items: [f64] = fold_probe_values()
+    val add: fn(f64, f64) -> f64 = \acc, item: observed_sum(acc, item)
+    val init: f64 = if fold_probe_zero_init() == 1: -0.0 else: 2.0
+    if fold_probe_unknown() == 1:
+        return fold_probe_check(fold_unknown(items, init, add))
+    fold_probe_check(items.reduce(init, add))
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.spl");
+    fs::write(&path, source).unwrap();
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    let module = simple_compiler::pipeline::module_loader::load_module_with_imports(&path, &mut HashSet::new()).unwrap();
+    let hir_module = hir::lower(&module).unwrap();
+    let module = mir::lower_to_mir(&hir_module).unwrap();
+    let mut codegen = Codegen::new().unwrap();
+    codegen.set_entry_module(true);
+    let obj = dir.path().join("fold.o");
+    fs::write(&obj, codegen.compile_module(&module).unwrap()).unwrap();
+    let binary = dir.path().join("fold");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typed_float_fold.c");
+    let link = Command::new("clang").args(["-std=gnu11", "-O1", "-ffunction-sections", "-fdata-sections", "-no-pie"])
+        .arg(fixture).arg(obj).args(["-Wl,--gc-sections", "-Wl,--wrap=rt_typed_f64_at", "-Wl,--wrap=rt_array_reduce", "-Wl,--wrap=rt_value_float", "-lm", "-lpthread", "-o"]).arg(&binary)
+        .output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let run = Command::new(binary).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}

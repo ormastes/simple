@@ -945,6 +945,108 @@ fn unbox_from_closure_boundary<M: Module>(
     }
 }
 
+/// A local two-float fold can keep its accumulator in a register. The live
+/// closure entry must identify the exact boxed thunk of each candidate body.
+fn try_typed_float_fold<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    receiver: cranelift_codegen::ir::Value,
+    args: &[VReg],
+) -> Option<cranelift_codegen::ir::Value> {
+    use crate::codegen::closure_boxed_entry::coerce;
+    use cranelift_codegen::ir::ArgumentPurpose;
+
+    let [init, closure] = args else { return None };
+    if crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).is_some()
+        || !["rt_array_reduce", "rt_array_len", "rt_typed_f64_at", "rt_closure_func_ptr", "rt_value_float", "rt_value_as_float"]
+            .iter().all(|name| ctx.runtime_funcs.contains_key(*name))
+    {
+        return None;
+    }
+    let abi = ctx.module.isa().default_call_conv();
+    let candidates: Vec<_> = raw_lambda_candidates(ctx, &[TypeId::F64, TypeId::F64], TypeId::F64)
+        .into_iter()
+        .filter_map(|(boxed, body)| {
+            let declarations = ctx.module.declarations();
+            let body_decl = declarations.get_function_decl(body);
+            if !matches!(body_decl.linkage, Linkage::Local | Linkage::Hidden | Linkage::Export)
+                || declarations.get_function_decl(boxed).linkage != Linkage::Local
+            {
+                return None;
+            }
+            let sig = &body_decl.signature;
+            let [context, acc, item] = sig.params.as_slice() else { return None };
+            let [result] = sig.returns.as_slice() else { return None };
+            let carrier = |p: &AbiParam| p.purpose == ArgumentPurpose::Normal && matches!(p.value_type, types::I64 | types::F64);
+            (sig.call_conv == abi && context.purpose == ArgumentPurpose::Normal && context.value_type == types::I64
+                && carrier(acc) && carrier(item) && carrier(result))
+                .then_some((boxed, body, acc.value_type, item.value_type))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let init = get_vreg_or_default(ctx, builder, init);
+    let closure = get_vreg_or_default(ctx, builder, closure);
+    let entry = call_runtime_1(ctx, builder, "rt_closure_func_ptr", closure);
+    let done = builder.create_block();
+    builder.append_block_param(done, types::I64);
+    for (boxed, body, acc_type, item_type) in candidates {
+        let hit = builder.create_block();
+        let miss = builder.create_block();
+        let boxed_ref = ctx.module.declare_func_in_func(boxed, builder.func);
+        let expected = builder.ins().func_addr(types::I64, boxed_ref);
+        let matches = builder.ins().icmp(IntCC::Equal, entry, expected);
+        builder.ins().brif(matches, hit, &[], miss, &[]);
+
+        builder.switch_to_block(hit);
+        builder.seal_block(hit);
+        let start = builder.create_block();
+        let len = call_runtime_1(ctx, builder, "rt_array_len", receiver);
+        let nonempty = builder.ins().icmp_imm(IntCC::SignedGreaterThan, len, 0);
+        builder.ins().brif(nonempty, start, &[], done, &[init]);
+
+        builder.switch_to_block(start);
+        builder.seal_block(start);
+        let init_float = call_runtime_1(ctx, builder, "rt_value_as_float", init);
+        let init_float = coerce(builder, init_float, types::F64);
+        let zero = builder.ins().iconst(types::I64, 0);
+        let step = builder.create_block();
+        let index = builder.append_block_param(step, types::I64);
+        let acc = builder.append_block_param(step, types::F64);
+        builder.ins().jump(step, &[zero, init_float]);
+
+        builder.switch_to_block(step);
+        let item = call_runtime_2(ctx, builder, "rt_typed_f64_at", receiver, index);
+        let raw_item = coerce(builder, item, item_type);
+        let raw_acc = coerce(builder, acc, acc_type);
+        let body_ref = ctx.module.declare_func_in_func(body, builder.func);
+        let call = builder.ins().call(body_ref, &[closure, raw_acc, raw_item]);
+        let raw_result = builder.inst_results(call)[0];
+        let next_acc = coerce(builder, raw_result, types::F64);
+        let next_index = builder.ins().iadd_imm(index, 1);
+        // A callback may change the receiver length or enter another fold.
+        super::calls::compile_jit_safepoint(ctx, builder);
+        let len = call_runtime_1(ctx, builder, "rt_array_len", receiver);
+        let more = builder.ins().icmp(IntCC::SignedLessThan, next_index, len);
+        let finish = builder.create_block();
+        builder.ins().brif(more, step, &[next_index, next_acc], finish, &[]);
+        builder.seal_block(step);
+        builder.switch_to_block(finish);
+        builder.seal_block(finish);
+        let result = call_runtime_1(ctx, builder, "rt_value_float", next_acc);
+        builder.ins().jump(done, &[result]);
+        builder.switch_to_block(miss);
+        builder.seal_block(miss);
+    }
+    let fallback = call_runtime_3(ctx, builder, "rt_array_reduce", receiver, init, closure);
+    builder.ins().jump(done, &[fallback]);
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+    Some(builder.block_params(done)[0])
+}
+
 /// Most lambdas a single indirect call site guards against before the boxed door.
 const MAX_RAW_LAMBDA_CANDIDATES: usize = 4;
 
@@ -3149,6 +3251,12 @@ fn try_compile_builtin_method_call<M: Module>(
     // Extract qualifier + plain method name from qualified name (e.g., "text.len" -> "len")
     let receiver_qual = method.rsplit_once('.').map(|(q, _)| q);
     let method = method.rsplit('.').next().unwrap_or(method);
+
+    if receiver_qual == Some("Array") && matches!(method, "reduce" | "fold") {
+        if let Some(result) = try_typed_float_fold(ctx, builder, receiver_val, args) {
+            return Ok(Some(result));
+        }
+    }
 
     // Handle slice specially since it has optional parameters
     if method == "slice" || method == "substring" {
