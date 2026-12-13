@@ -125,8 +125,9 @@ impl NativeBinaryBuilder {
 
         let mut bootstrap_stubs: Vec<PathBuf> = Vec::new();
         let runtime_free_object = !self.object_has_undefined_symbols(&obj_path);
-        let bootstrap_mode = std::env::var("SIMPLE_BOOTSTRAP").as_deref() == Ok("1")
-            || matches!(self.options.target.os, TargetOS::FreeBSD);
+        let bootstrap_mode = self.options.capsule.is_none()
+            && (std::env::var("SIMPLE_BOOTSTRAP").as_deref() == Ok("1")
+                || matches!(self.options.target.os, TargetOS::FreeBSD));
         let require_crypto = false;
         let ret_insn = asm_ret_instruction(&self.options.target);
 
