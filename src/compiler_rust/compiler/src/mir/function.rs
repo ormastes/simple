@@ -181,6 +181,8 @@ pub struct MirFunction {
     pub lambda_boundary_facts: HashMap<String, LambdaBoundaryFacts>,
     /// Borrowed text parameters of this local named function's body, for its boxed entry.
     pub named_text_borrow_word: u16,
+    /// Registers produced by the typed substring method, before native ownership selection.
+    pub builtin_text_slices: HashSet<VReg>,
     /// Todo 1124: this function's indirect calls may free the f64 boxes they
     /// made, guided by the facts the callee closure carries. Off for the JIT
     /// sandbox (its import allow-list has no release helpers).
@@ -222,6 +224,7 @@ impl MirFunction {
             type_bindings: HashMap::new(),
             lambda_boundary_facts: HashMap::new(),
             named_text_borrow_word: 0,
+            builtin_text_slices: HashSet::new(),
             closure_box_releases: false,
             fresh_closure_call_ids: None,
             next_vreg: 0,

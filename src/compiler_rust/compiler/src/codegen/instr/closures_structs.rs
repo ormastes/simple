@@ -858,6 +858,21 @@ pub(crate) fn compile_indirect_call<M: Module>(
 
     builder.switch_to_block(merge_block);
     builder.seal_block(merge_block);
+    if let ([value], [TypeId::STRING]) = (args, param_types) {
+        if let Some(token) = ctx.pinned_text.token(*value) {
+            let mut matched = builder.ins().iconst(types::I8, 0);
+            for &entry in ctx.func_ids.pinned_text_readers() {
+                let reader_ref = ctx.module.declare_func_in_func(entry, builder.func);
+                let expected = builder.ins().func_addr(types::I64, reader_ref);
+                let same = builder.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::Equal, fn_ptr, expected);
+                matched = builder.ins().bor(matched, same);
+            }
+            let zero = builder.ins().iconst(types::I64, 0);
+            let admitted = builder.ins().select(matched, token, zero);
+            let fresh = get_vreg_or_default(ctx, builder, value);
+            super::pinned_text::call(ctx, builder, "rt_string_release_fresh", &[fresh, admitted]);
+        }
+    }
     if let Some(d) = dest {
         ctx.vreg_values.insert(*d, builder.block_params(merge_block)[0]);
     }

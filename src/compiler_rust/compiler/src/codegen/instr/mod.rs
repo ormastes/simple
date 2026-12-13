@@ -59,6 +59,7 @@ pub mod enum_union;
 pub mod extern_classes;
 pub mod fields;
 pub mod helpers;
+pub(crate) mod pinned_text;
 pub mod interpreter;
 pub mod memory;
 pub mod methods;
@@ -177,6 +178,7 @@ pub struct InstrContext<'a, M: Module> {
     /// Todo 1124: per closure of `closure_release_plan.dead_closures`, the
     /// `rt_closure_unscoped` answer taken at its creation; the block-end
     /// release is guarded by it.
+    pub pinned_text: &'a mut pinned_text::FreshSlices,
     pub closure_create_unscoped: &'a mut HashMap<VReg, cranelift_codegen::ir::Value>,
     /// Reverse map: VReg → local_index, for VRegs produced by Load from a local.
     /// Used by push codegen to store the new array pointer back to the local Variable.
@@ -390,6 +392,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             float_closure_creates: &[],
             closure_release_plan: Box::leak(Box::new(closures_structs::ClosureReleasePlan::default())),
             closure_result_release: Box::leak(Box::new(HashMap::new())),
+            pinned_text: Box::leak(Box::default()),
             closure_create_unscoped: Box::leak(Box::new(HashMap::new())),
             vreg_from_local,
             func,
@@ -762,6 +765,16 @@ pub fn compile_instruction<M: Module>(
             } else {
                 None
             };
+            if let (Some(value), [source, start, end, step]) = (dest, args.as_slice()) {
+                if target.name() == "rt_slice_text_bytes" && ctx.pinned_text.contains(*value) {
+                    let args = [ctx.get_vreg(source)?, ctx.get_vreg(start)?, ctx.get_vreg(end)?, ctx.get_vreg(step)?];
+                    let fresh = pinned_text::call(ctx, builder, "rt_string_slice_fresh", &args);
+                    let unscoped = pinned_text::call(ctx, builder, "rt_string_unscoped", &[fresh]);
+                    ctx.pinned_text.record(*value, unscoped);
+                    ctx.vreg_values.insert(*value, fresh);
+                    return Ok(());
+                }
+            }
             compile_call(ctx, builder, dest, target, args)?;
             pointers::writeback_extern_out_slots(ctx, builder, args);
             if let (Some(is_nil), Some(dest_reg)) = (nil_flag, dest.as_ref()) {

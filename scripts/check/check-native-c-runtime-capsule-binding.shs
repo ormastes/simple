@@ -61,6 +61,23 @@ if grep -Eq '[[:space:]]rt_closure_(new|new_text_borrow|set_capture|get_capture)
     echo 'generated closure operation bypassed the capsule descriptor' >&2
     exit 1
 fi
+# Normal source substring arguments, including an RC-promoting keeper, an aliased
+# argument and shared empty/one-byte values. Only the compiler emits the cleanup.
+fixture="$root/test/fixtures/native/pinned_c_closure/text_ownership.spl"
+SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o ownership "$fixture" >ownership.log 2>&1 || { cat ownership.log >&2; exit 1; }
+./ownership >ownership.out
+for result in 'result=6000 during=0 after=0' 'result=24 during=2 after=2' 'result=18 during=3 after=0' 'retained=18 promoted=2 borrowed=13 shared=-5 count=2'; do
+    grep -Fx "$result" ownership.out
+done
+ownership_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' ownership.log)
+readelf -Wr "$ownership_dir/main.o" >ownership.relocs
+for helper in rt_string_slice_fresh rt_string_unscoped rt_string_release_fresh; do
+    grep -w "$helper" ownership.relocs >/dev/null
+done
+if grep -w rt_closure_borrows_text ownership.relocs; then
+    echo 'pinned cleanup consulted a public closure borrow word' >&2
+    exit 1
+fi
 # An authored extern and a generated read coexist without renaming the extern.
 fixture="$root/test/fixtures/native/pinned_c_closure/authored.spl"
 SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o authored "$fixture" >authored.log 2>&1 || { cat authored.log >&2; exit 1; }

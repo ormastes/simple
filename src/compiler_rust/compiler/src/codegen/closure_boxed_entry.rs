@@ -168,7 +168,17 @@ impl<M: Module> CodegenBackend<M> {
     }
 
     fn emit_one_boxed_entry(&mut self, lambda: &MirFunction) -> BackendResult<()> {
-        self.emit_boxed_entry_for(lambda, true)
+        let name = boxed_entry_name(&lambda.name);
+        let candidate = self.runtime_funcs.contains_key(super::closure_abi::PINNED_GETTER)
+            && !self.func_ids.contains_key(&name)
+            && super::instr::pinned_text::is_reader(lambda);
+        self.emit_boxed_entry_for(lambda, true)?;
+        if candidate {
+            if let Some(&entry) = self.func_ids.get(&name) {
+                self.func_ids.add_pinned_text_reader(entry);
+            }
+        }
+        Ok(())
     }
 
     /// `has_ctx`: the target's slot 0 is the closure ctx pointer (outlined

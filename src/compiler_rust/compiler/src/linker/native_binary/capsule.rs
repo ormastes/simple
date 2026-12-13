@@ -26,6 +26,7 @@ const FAMILY: &[&str] = &[
     "rt_string_new_literal",
     "rt_string_concat",
     "rt_string_len",
+    "rt_string_char_count",
     "rt_slice_text_bytes",
     "rt_string_slice_fresh",
     "rt_string_free",
