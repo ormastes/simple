@@ -180,17 +180,22 @@ fn sale_order_jurisdiction(store: EnterpriseStore, tenant_id: text, order_id: te
 
 # sale_order_line_jurisdictions reads back the per-line jurisdictions of a
 # multi-line order (`created` detail `sku:qty@jurisdiction|...`), in line
-# order; [] for an unknown or single-line order. sale_place_order_lines
-# rejects `|` and `@` in skus and jurisdictions, so each segment splits on
-# `@` into exactly two parts.
+# order; [] for an unknown order and for a single-line order (its detail is
+# `sku:qty[;jurisdiction=J]`; read that with sale_order_jurisdiction).
+# sale_place_order_lines rejects `|` and `@` in skus and jurisdictions, so
+# each multi-line segment splits on `@` into exactly two parts whose first
+# part is `sku:qty`; anything else is not a multi-line detail.
 fn sale_order_line_jurisdictions(store: EnterpriseStore, tenant_id: text, order_id: text) -> [text]:
     var out: [text] = []
     val rows = store_rows(store, "order_events", "id, tenant_id, order_id, event, detail")
     for row in rows:
         if sqlite_row_get(row, "tenant_id") == tenant_id and sqlite_row_get(row, "order_id") == order_id and sqlite_row_get(row, "event") == "created":
-            for segment in sqlite_row_get(row, "detail").split("|"):
+            val detail = sqlite_row_get(row, "detail")
+            if detail.contains(";jurisdiction="):
+                return []
+            for segment in detail.split("|"):
                 val parts = segment.split("@")
-                if parts.len() != 2:
+                if parts.len() != 2 or not parts[0].contains(":"):
                     return []
                 out.push(parts[1])
             return out
@@ -416,7 +421,7 @@ fn sale_refund_order(store: EnterpriseStore, session: SessionContext, tenant: Te
         return denied("invalid-transition", order_id)
     val amount = order_amount(store, tenant.tenant_id, order_id)
     val order_tax = order_tax_amount(store, tenant.tenant_id, order_id)
-    val order_skus = order_sku_qtys(store, tenant.tenant_id, order_id)
+    val order_skus = sale_order_sku_qtys(store, tenant.tenant_id, order_id)
     uow_begin(store)
     store_insert_row(store,
         "INSERT INTO order_events (tenant_id, order_id, event, detail) VALUES (?, ?, ?, ?)",
@@ -463,9 +468,9 @@ fn order_tax_amount(store: EnterpriseStore, tenant_id: text, order_id: text) -> 
                 total = total + int(sqlite_row_get(row, "amount_cents"))
     total
 
-# order_sku_qtys: every (sku, qty) reserve movement of the order, in order —
+# sale_order_sku_qtys: every (sku, qty) reserve movement of the order, in order —
 # one per line of a multi-line order.
-fn order_sku_qtys(store: EnterpriseStore, tenant_id: text, order_id: text) -> [(text, i64)]:
+fn sale_order_sku_qtys(store: EnterpriseStore, tenant_id: text, order_id: text) -> [(text, i64)]:
     var out: [(text, i64)] = []
     val rows = store_rows(store, "stock_moves", "id, tenant_id, sku, delta, reason, order_id")
     for row in rows:
@@ -476,5 +481,5 @@ fn order_sku_qtys(store: EnterpriseStore, tenant_id: text, order_id: text) -> [(
 
 export sale_setup
 export sale_add_product, sale_receive_stock
-export sale_product_price, sale_available_stock, sale_order_status, sale_order_jurisdiction, sale_order_line_jurisdictions, sale_journal_balanced
+export sale_product_price, sale_available_stock, sale_order_status, sale_order_jurisdiction, sale_order_line_jurisdictions, sale_order_sku_qtys, sale_journal_balanced
 export sale_place_order, sale_place_order_taxed, sale_place_order_lines, sale_pay_order, sale_refund_order

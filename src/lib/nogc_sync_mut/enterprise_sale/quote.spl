@@ -60,7 +60,7 @@ use std.nogc_sync_mut.enterprise_sale.foundation.{
 }
 use std.nogc_sync_mut.enterprise_sale.goods_sale.{
     sale_product_price, sale_place_order_taxed, sale_place_order_lines, sale_order_status, sale_order_jurisdiction,
-    sale_order_line_jurisdictions
+    sale_order_line_jurisdictions, sale_order_sku_qtys
 }
 
 struct QuoteLine:
@@ -375,8 +375,9 @@ fn quote_reject(store: EnterpriseStore, session: SessionContext, tenant: TenantC
         return denied("invalid-transition", quote_id)
     quote_write_event(store, tenant, who, envelope, quote_id, rev, "rejected", "", quote_id + ":r{rev}")
 
-# quote_accept converts the current sent, unexpired, single-line revision into
-# an order through goods_sale.sale_place_order_taxed and returns the order id.
+# quote_accept converts the current sent, unexpired revision into one order
+# (goods_sale.sale_place_order_taxed for a single line, sale_place_order_lines
+# for several) and returns the order id.
 # Accepting an already accepted quote returns the same order id, no effect.
 fn quote_accept(store: EnterpriseStore, session: SessionContext, tenant: TenantContext, who: ActorContext, envelope: CommandEnvelope, quote_id: text, now_epoch: i64) -> CommandResult:
     if not session_valid(session, tenant, who):
@@ -424,25 +425,37 @@ fn quote_accept(store: EnterpriseStore, session: SessionContext, tenant: TenantC
     # The derived key lives in the shared per-tenant idempotency namespace: if
     # an unrelated command already used it, the order path "replays" that
     # command and books nothing. Accept only when the result names THIS order
-    # and the order really exists with the quoted jurisdiction(s) (single-line:
+    # and the order really exists with the quoted lines: the same (sku, qty)
+    # reserve per line, in order, and the quoted jurisdiction(s) (single-line:
     # the order's one jurisdiction; multi-line: every line's, in order);
     # otherwise the quote stays sent.
-    var jurisdictions_match = true
+    var lines_match = true
+    val booked_lines = sale_order_sku_qtys(store, tenant.tenant_id, order_id)
+    if booked_lines.len() != skus.len():
+        lines_match = false
+    else:
+        var li = 0
+        while li < booked_lines.len():
+            val booked_line = booked_lines[li]
+            if booked_line.0 != skus[li] or booked_line.1 != qtys[li]:
+                lines_match = false
+            li = li + 1
     if single:
-        jurisdictions_match = sale_order_jurisdiction(store, tenant.tenant_id, order_id) == jurisdictions[0]
+        if sale_order_jurisdiction(store, tenant.tenant_id, order_id) != jurisdictions[0]:
+            lines_match = false
     else:
         val booked = sale_order_line_jurisdictions(store, tenant.tenant_id, order_id)
         if booked.len() != jurisdictions.len():
-            jurisdictions_match = false
+            lines_match = false
         else:
             var bi = 0
             while bi < booked.len():
                 if booked[bi] != jurisdictions[bi]:
-                    jurisdictions_match = false
+                    lines_match = false
                 bi = bi + 1
     if placed.detail != order_id or
             sale_order_status(store, tenant.tenant_id, order_id) == "" or
-            not jurisdictions_match:
+            not lines_match:
         return denied("conflict", quote_id + ":order-key")
     quote_write_event(store, tenant, who, envelope, quote_id, rev, "accepted", order_id, order_id)
 

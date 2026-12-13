@@ -28,7 +28,8 @@ use std.nogc_sync_mut.enterprise_sale.foundation.{
     TenantContext, ActorContext, SessionContext, CommandEnvelope, Money
 }
 use std.nogc_sync_mut.enterprise_sale.goods_sale.{
-    sale_setup, sale_add_product, sale_receive_stock, sale_place_order_lines, sale_order_line_jurisdictions
+    sale_setup, sale_add_product, sale_receive_stock, sale_place_order_lines, sale_order_line_jurisdictions,
+    sale_available_stock
 }
 use std.nogc_sync_mut.enterprise_sale.quote.{
     quote_setup, quote_totals, quote_create, quote_add_line, quote_send, quote_accept
@@ -112,4 +113,58 @@ describe "WP-17 quote records — a multi-line quote converts to one order":
         val bad = sale_place_order_lines(store, s, t, rep, envelope("bad"), "ORD-BAD", ["SKU-A", "SKU-B"], [1, 1], ["US-TX|x", "US-CA"])
         expect(bad.ok).to_equal(false)
         expect(bad.reason).to_equal("invalid-record")
+        store_close(store)
+
+    it "refuses an order under the accept key whose lines differ from the quote":
+        # @req REQ-WP17-017
+        val path = "build/test-artifacts/wp17_quote_multiline_lines.db"
+        dir_create_all("build/test-artifacts")
+        if file_exists(path):
+            file_delete(path)
+        val store = store_open(path)
+        sale_setup(store)
+        gl_setup(store)
+        tax_setup(store)
+        quote_setup(store)
+        val t = TenantContext(tenant_id: "tenant-a", name: "Alpha Trading")
+        val admin = ActorContext(actor_id: "admin-1", role: "admin")
+        val cfo = ActorContext(actor_id: "cfo-1", role: "finance")
+        val rep = ActorContext(actor_id: "rep-1", role: "sales")
+        val sa = SessionContext(token: "tok-a", actor_id: "admin-1", tenant_id: "tenant-a", active: true)
+        val sc = SessionContext(token: "tok-c", actor_id: "cfo-1", tenant_id: "tenant-a", active: true)
+        val s = SessionContext(token: "tok-r", actor_id: "rep-1", tenant_id: "tenant-a", active: true)
+        sale_add_product(store, sa, t, admin, "SKU-A", "Widget", Money(amount_cents: 1999, currency: "USD"))
+        sale_add_product(store, sa, t, admin, "SKU-B", "Gadget", Money(amount_cents: 1250, currency: "USD"))
+        sale_receive_stock(store, sa, t, admin, "SKU-A", 10)
+        sale_receive_stock(store, sa, t, admin, "SKU-B", 10)
+        tax_rate_set(store, sc, t, cfo, envelope("tax-tx"), "US-TX", "goods", 825)
+        step("Pre-place an order under the derived accept key with other quantities")
+        quote_create(store, s, t, rep, envelope("c"), "Q-P", 2000)
+        quote_add_line(store, s, t, rep, envelope("l1"), "Q-P", "SKU-A", 1, "US-TX")
+        quote_add_line(store, s, t, rep, envelope("l2"), "Q-P", "SKU-B", 2, "US-TX")
+        quote_send(store, s, t, rep, envelope("s"), "Q-P")
+        val pre_env = CommandEnvelope(request_id: "req-pre", idempotency_key: "quote-accept:Q-P:r1", action: "sale.order.place", payload: "Q-P")
+        val pre = sale_place_order_lines(store, s, t, rep, pre_env, "Q-P-R1", ["SKU-A", "SKU-B"], [4, 2], ["US-TX", "US-TX"])
+        expect(pre.ok).to_equal(true)
+        step("Accepting the quote is refused, not bound to that order")
+        val r = quote_accept(store, s, t, rep, envelope("a"), "Q-P", 1500)
+        expect(r.ok).to_equal(false)
+        expect(r.reason).to_equal("conflict")
+        step("Refuse `@` in a jurisdiction and in a sku without touching stock or the ledger")
+        val stock_a = sale_available_stock(store, "tenant-a", "SKU-A")
+        val ar = gl_account_balance_of(store, "tenant-a", "accounts_receivable")
+        val bad_jur = sale_place_order_lines(store, s, t, rep, envelope("bad-j"), "ORD-BJ", ["SKU-A", "SKU-B"], [1, 1], ["US@TX", "US-TX"])
+        expect(bad_jur.reason).to_equal("invalid-record")
+        val bad_sku = sale_place_order_lines(store, s, t, rep, envelope("bad-s"), "ORD-BS", ["SKU@A", "SKU-B"], [1, 1], ["US-TX", "US-TX"])
+        expect(bad_sku.reason).to_equal("invalid-record")
+        expect(sale_available_stock(store, "tenant-a", "SKU-A")).to_equal(stock_a)
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(ar)
+        step("A quote with an untaxed line still accepts")
+        quote_create(store, s, t, rep, envelope("c2"), "Q-U", 2000)
+        quote_add_line(store, s, t, rep, envelope("u1"), "Q-U", "SKU-A", 1, "US-TX")
+        quote_add_line(store, s, t, rep, envelope("u2"), "Q-U", "SKU-B", 1, "")
+        quote_send(store, s, t, rep, envelope("s2"), "Q-U")
+        val u = quote_accept(store, s, t, rep, envelope("a2"), "Q-U", 1500)
+        expect(u.ok).to_equal(true)
+        expect(sale_order_line_jurisdictions(store, "tenant-a", u.detail)).to_equal(["US-TX", ""])
         store_close(store)
