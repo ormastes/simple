@@ -75,7 +75,7 @@
 # line AFTER the command (never through a pipe -- a pipeline's $? is the last
 # stage's), pass 2 counts the files awk actually opened and requires that count
 # to equal the target count, and the verdict states the count so a run that
-# scanned nothing cannot be mistaken for a clean one. The eleven self-test
+# scanned nothing cannot be mistaken for a clean one. The twelve self-test
 # fixtures cover clean and dangling references, disappearing files, export
 # aliases, symlinked directories, untracked providers and the distinction
 # between quoted examples and live calls. Any self-test failure is fatal.
@@ -102,7 +102,7 @@ selftest_only=0
 self_path=$(cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
 
 # --------------------------------------------------------------------------
-# Self-check. Eleven fixtures, each a throwaway git repo scanned by THIS
+# Self-check. Twelve fixtures, each a throwaway git repo scanned by THIS
 # script through its normal entry point, so neutering any branch above turns
 # the selftest red.
 #   1. clean tree                -> must PASS, exit 0, count > 0
@@ -119,6 +119,7 @@ self_path=$(cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
 #   9. calls inside triple f-strings and after the closing quotes -> must FAIL
 #  10. doc-only declarations and commented aliases cannot resolve live references
 #  11. scoped public declarations must resolve in the existence index
+#  12. public callback fields resolve, unrelated missing methods still fail
 # --------------------------------------------------------------------------
 selftest_repo() {
     _st_dir=$1
@@ -131,6 +132,26 @@ selftest_repo() {
     printf 'fn beta():\n    pass\n' > "$_st_dir/src/lib/beta.spl"
     printf 'fn gamma():\n    pass\n' > "$_st_dir/src/lib/gamma.spl"
     ( cd "$_st_dir" && git add -A && git commit -qm fixture ) >/dev/null 2>&1
+}
+
+selftest_callback_fields() {
+    _callback=$1
+    selftest_repo "$_callback" || return 1
+    cat > "$_callback/src/lib/alpha.spl" <<'SPL'
+pub class Source:
+    pub supply_callback: fn(uri: text): text
+    pub(package) tree_callback: fn(key: text): text
+
+    pub fn resolve(uri: text):
+        self.supply_callback(uri)
+        self.tree_callback(uri)
+        self.missing_callback(uri)
+SPL
+    _callback_out=$(cd "$_callback" && DANGLING_REF_SELFTEST_CHILD=1 sh "$self_path" 2>&1)
+    case "$?:$_callback_out" in
+        1:*"METHOD: self.missing_callback("*"FAIL -- 1 dangling reference(s) in 3 file(s)"*) : ;;
+        *) echo "selftest: FIXTURE 12 (callback fields) failed: $_callback_out" >&2; return 1 ;;
+    esac
 }
 
 selftest_visibility() {
@@ -385,6 +406,7 @@ SELFTEST_AWK
     esac
 
     selftest_triple_interpolation "$_st_root/triple" || _st_fail=$((_st_fail + 1))
+    selftest_callback_fields "$_st_root/callbacks" || _st_fail=$((_st_fail + 1))
     selftest_visibility "$_st_root/visibility" || _st_fail=$((_st_fail + 1))
     selftest_definition_lexing "$_st_root/definitions" || _st_fail=$((_st_fail + 1))
     selftest_lexical "$_st_root/lexical" || _st_fail=$((_st_fail + 1))
@@ -422,7 +444,7 @@ done
 if [ "${DANGLING_REF_SELFTEST_CHILD:-0}" != 1 ]; then
     run_selftest || exit 2
 fi
-[ "$selftest_only" -eq 1 ] && { echo "check-dangling-references: selftest 11/11 fixtures correct"; exit 0; }
+[ "$selftest_only" -eq 1 ] && { echo "check-dangling-references: selftest 12/12 fixtures correct"; exit 0; }
 
 repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || {
     echo "check-dangling-references: ERROR -- nothing was checked: not inside a git repository"
@@ -744,6 +766,11 @@ FNR == 1 {
         emit_def(w[cnt])
         next
     }
+    # A public callback field is invoked as self.name(...). Strip only
+    # the visibility token on function-typed fields, preserving indentation
+    # and exact-name lookup (no module-function suffix aliases).
+    if (in_type_block && line ~ /^[ \t]+pub[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*:[ \t]*fn[ \t]*\(/)
+        sub(/pub[ \t]+/, "", line)
     # Indented bare names: struct/class fields and enum variants. Counted as
     # definitions so closure-valued fields and imported variants stay quiet.
     # Restricted to an actual type body -- see the in_type_block note above.
