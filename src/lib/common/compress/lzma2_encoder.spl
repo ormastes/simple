@@ -191,7 +191,18 @@ fn _finish_lzma_range_encoder(enc: LzmaRangeEncoder) -> LzmaRangeEncoder:
         i = i + 1
     out
 
-fn _encode_lzma2_single_byte_run_payload(input: [u8], previous: u8) -> [u8]?:
+# The range encoder starts fresh on each chunk. These fields carry the
+# LZMA model only when the preceding compressed candidate was emitted.
+struct LzmaEncodedChunk:
+    body: [u8]
+    probs: [u32]
+    state: i64
+    reps: [i64]
+
+fn _lzma_empty_chunk() -> LzmaEncodedChunk:
+    LzmaEncodedChunk(body: [], probs: [], state: 0, reps: [0, 0, 0, 0])
+
+fn _encode_lzma2_single_byte_run_payload(input: [u8], previous: u8) -> LzmaEncodedChunk?:
     if input.len() < 2 or not _all_bytes_same(input):
         return None
     var probs = _lzma_init_probs(LZMA_PROBS_TOTAL)
@@ -243,7 +254,7 @@ fn _encode_lzma2_single_byte_run_payload(input: [u8], previous: u8) -> [u8]?:
         state = _lzma_state_after_rep(state)
 
     val finished = _finish_lzma_range_encoder(enc)
-    finished.out
+    LzmaEncodedChunk(body: finished.out, probs: probs, state: state, reps: [0, 0, 0, 0])
 
 fn _lzma_encode_small_period_distance(enc: LzmaRangeEncoder, probs: [u32], length: i64, distance: i64) -> (LzmaRangeEncoder, [u32])?:
     val pos_slot = _small_periodic_distance_pos_slot(distance)
@@ -264,7 +275,7 @@ fn _lzma_encode_small_period_distance(enc: LzmaRangeEncoder, probs: [u32], lengt
         remainder
     )
 
-fn _encode_lzma2_small_period_payload(input: [u8], previous: u8) -> [u8]?:
+fn _encode_lzma2_small_period_payload(input: [u8], previous: u8) -> LzmaEncodedChunk?:
     val period = _find_small_period(input)
     if period == nil:
         return None
@@ -343,7 +354,7 @@ fn _encode_lzma2_small_period_payload(input: [u8], previous: u8) -> [u8]?:
         state = _lzma_state_after_rep(state)
 
     val finished = _finish_lzma_range_encoder(enc)
-    finished.out
+    LzmaEncodedChunk(body: finished.out, probs: probs, state: state, reps: [distance, 0, 0, 0])
 
 # --- General LZ encoder -----------------------------------------------------
 # One-byte lazy parse over hash chains of 3-byte prefixes (bounded depth), with
@@ -477,7 +488,7 @@ fn _lz_prefer_stored(input: [u8], previous: u8) -> bool:
     true
 
 
-fn _encode_lzma2_lz_payload(input: [u8], previous: u8) -> [u8]?:
+fn _encode_lzma2_lz_payload(input: [u8], previous: u8, source: [u8], start: i64, prior: LzmaEncodedChunk) -> LzmaEncodedChunk?:
     val n = input.len()
     if n < 4 or n > 65536:
         return None
@@ -489,9 +500,10 @@ fn _encode_lzma2_lz_payload(input: [u8], previous: u8) -> [u8]?:
     var prev: [i64] = []
     while prev.len() < n:
         prev.push(-1)
-    var c = (_lzma_range_encoder_init(), _lzma_init_probs(LZMA_PROBS_TOTAL))
-    var state = 0
-    var reps: [i64] = [0, 0, 0, 0]
+    val probabilities = if prior.probs.len() == 0: _lzma_init_probs(LZMA_PROBS_TOTAL) else: prior.probs
+    var c = (_lzma_range_encoder_init(), probabilities)
+    var state = prior.state
+    var reps = prior.reps
     var pos = 0
     while pos < n:
         val pos_state = pos & 3
@@ -500,9 +512,9 @@ fn _encode_lzma2_lz_payload(input: [u8], previous: u8) -> [u8]?:
         var rep_idx = 0
         var r = 0
         while r < 4:
-            val src = pos - reps[r] - 1
+            val src = start + pos - reps[r] - 1
             if src >= 0:
-                val l = _lz_match_len(input, src, pos, avail)
+                val l = _lz_match_len(source, src, start + pos, avail)
                 if l > rep_len:
                     rep_len = l
                     rep_idx = r
@@ -566,7 +578,7 @@ fn _encode_lzma2_lz_payload(input: [u8], previous: u8) -> [u8]?:
             reps[0] = main_dist
             state = _lzma_state_after_match(state)
             step = main_len
-        elif pos - reps[0] - 1 >= 0 and input[pos] == input[pos - reps[0] - 1]:
+        elif start + pos - reps[0] - 1 >= 0 and input[pos] == source[start + pos - reps[0] - 1]:
             c = _lz_bit(c, match_idx, 1)
             c = _lz_bit(c, LZMA_PROBS_IS_REP_BASE + state, 1)
             c = _lz_bit(c, LZMA_PROBS_IS_REP_G0_BASE + state, 0)
@@ -578,7 +590,7 @@ fn _encode_lzma2_lz_payload(input: [u8], previous: u8) -> [u8]?:
             if state < 7:
                 c = _lzma_encode_literal(c.0, c.1, prev_byte, input[pos])
             else:
-                c = _lzma_encode_matched_literal(c.0, c.1, prev_byte, input[pos], input[pos - reps[0] - 1])
+                c = _lzma_encode_matched_literal(c.0, c.1, prev_byte, input[pos], source[start + pos - reps[0] - 1])
             state = _lzma_state_after_literal(state)
         # Index the positions covered by a multi-byte match.
         var k = pos + 1
@@ -590,12 +602,12 @@ fn _encode_lzma2_lz_payload(input: [u8], previous: u8) -> [u8]?:
         pos = pos + step
 
     val finished = _finish_lzma_range_encoder(c.0)
-    finished.out
+    LzmaEncodedChunk(body: finished.out, probs: c.1, state: state, reps: reps)
 
 pub fn _encode_lzma2_payload(input: [u8]) -> [u8]:
-    # Reset the probability model for each chunk. The dictionary survives,
-    # so the first literal still uses the previous chunk's last byte. Full
-    # chunks are multiples of four, preserving the pb=2 position context.
+    # Full chunks preserve pb=2 position alignment. Stored bytes keep
+    # dictionary history but force a model reset before compressed data.
+    var prior = _lzma_empty_chunk()
     var out: [u8] = []
     var pos = 0
     var have_props = false
@@ -603,14 +615,19 @@ pub fn _encode_lzma2_payload(input: [u8]) -> [u8]:
         val size = if input.len() - pos > 65536: 65536 else: input.len() - pos
         val chunk = if size == input.len(): input else: input.slice(pos, pos + size)
         val previous = if pos == 0: 0u8 else: input[pos - 1]
-        val body: [u8] = _encode_lzma2_single_byte_run_payload(chunk, previous) ??
-            _encode_lzma2_small_period_payload(chunk, previous) ??
-            _encode_lzma2_lz_payload(chunk, previous) ?? []
+        val carry = prior.body.len() > 0
+        var candidate = _lzma_empty_chunk()
+        if not carry:
+            candidate = _encode_lzma2_single_byte_run_payload(chunk, previous) ??
+                _encode_lzma2_small_period_payload(chunk, previous) ?? _lzma_empty_chunk()
+        if candidate.body.len() == 0:
+            candidate = _encode_lzma2_lz_payload(chunk, previous, input, pos, prior) ?? _lzma_empty_chunk()
+        val body = candidate.body
         val overhead = if have_props: 5 else: 6
         if body.len() >= 5 and body.len() + overhead < size + 3:
             # First compressed chunk after stored data needs properties but
             # must not discard the existing dictionary (0xc0).
-            val control = if pos == 0: 0xE0u8 else: (if have_props: 0xA0u8 else: 0xC0u8)
+            val control = if carry: 0x80u8 else: (if pos == 0: 0xE0u8 else: (if have_props: 0xA0u8 else: 0xC0u8))
             out.push(control)
             out = _lcl_write_u16_be(out, (size - 1).to_u16())
             out = _lcl_write_u16_be(out, (body.len() - 1).to_u16())
@@ -618,7 +635,9 @@ pub fn _encode_lzma2_payload(input: [u8]) -> [u8]:
                 out.push(0x5Du8)
                 have_props = true
             out = _lcl_append_bytes(out, body)
+            prior = candidate
         else:
+            prior = _lzma_empty_chunk()
             val stored = if pos == 0: 0x01u8 else: 0x02u8
             out.push(stored)
             out = _lcl_write_u16_be(out, (size - 1).to_u16())
