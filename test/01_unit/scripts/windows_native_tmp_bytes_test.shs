@@ -5,8 +5,8 @@ set -eu
 cd "$(dirname "$0")/../../.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir "$work/temp"
-printf 'a\000b' >"$work/temp/blob"
+mkdir "$work/利用者 一時"
+printf 'a\000b' >"$work/利用者 一時/blob"
 {
     cat <<'C'
 #define _POSIX_C_SOURCE 200809L
@@ -32,10 +32,12 @@ static SplArray* rt_byte_array_new_len(uint64_t len) {
     return malloc(sizeof(SplArray));
 }
 C
+    cat test/fixtures/runtime/windows_tmp_wide_environment.h
     sed -n '/^static inline int rt_win_map_tmp(/,/^}/p' src/runtime/platform/runtime_win_long_path.h
     sed -n '/^static char\* rt_core_text_arg_to_cstr(/,/^}/p; /^static char\* rt_core_path_arg_to_cstr(.* {$/,/^}/p; /^int64_t rt_file_read_bytes(/,/^}/p' src/runtime/runtime_native.c
     cat <<'C'
 int main(void) {
+    assert(setlocale(LC_CTYPE, ""));
     const uint8_t path[] = "/tmp/blob.ignored";
     int64_t value = rt_file_read_bytes(path, 9);
     assert(value != rt_core_nil() && value != 0);
@@ -43,9 +45,17 @@ int main(void) {
     assert(!memcmp(array->data, "a\0b", 3));
     free(array);
     assert(rt_file_read_bytes(path, sizeof(path)-1) == rt_core_nil());
+    char long_temp[304] = "C:/";
+    memset(long_temp + 3, 'a', 300);
+    long_temp[303] = 0;
+    assert(setenv("TEST_WIDE_TEMP", long_temp, 1) == 0);
+    char mapped[309];
+    assert(rt_win_map_tmp("/tmp/blob", 9, mapped, sizeof(mapped) - 1) == -1);
+    assert(rt_win_map_tmp("/tmp/blob", 9, mapped, sizeof(mapped)) == 1);
+    assert(!memcmp(mapped, long_temp, 303) && !strcmp(mapped + 303, "/blob"));
 }
 C
 } >"$work/test.c"
 cc -std=c11 -Wall -Wextra -Werror "$work/test.c" -o "$work/test"
-TEMP="$work/temp" "$work/test"
+TEMP="$work/??" TEST_WIDE_TEMP="$work/利用者 一時" LC_ALL=C.UTF-8 "$work/test"
 echo 'PASS native Windows /tmp reads shell binary with length-delimited path'
