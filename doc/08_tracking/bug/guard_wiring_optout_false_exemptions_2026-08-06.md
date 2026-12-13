@@ -706,3 +706,19 @@ bindings. Required CI includes both fixture and spec paths in sparse checkout.
 The workflow command verified one pinned case in an isolated checkout with
 zero executed cases. Browser execution remains outside this contract.
 Other exemptions remain open.
+
+## Linux bootstrap regression wiring
+
+The disk image object test now runs immediately after Stage 2 on Linux LLVM.
+With stub fallback disabled, the self-hosted compiler emitted all four
+required definitions. A workflow fixture confirmed failure propagation and
+excluded the Cranelift and macOS jobs.
+
+The Linux seed job builds the core C capsule and checks the newly built
+seed against it. The local capsule passed 77 self-checks. The source-matched
+development-profile seed passed the binding test, including rejection of a
+damaged archive and a missing provider. CI builds the bootstrap profile.
+The optional legacy capsule comparison requires a separate older artifact.
+Removed the capsule builder exemption now that CI invokes it directly.
+All 142 observed capsule inputs are covered by the workflow path filters.
+This addresses two newly unwired tests. Historical exemptions still need review.
