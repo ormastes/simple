@@ -1,8 +1,9 @@
 # Named arguments skip omitted defaults and bind the wrong slot
 
+**Status:** fix-implemented-verification-pending (waiting for rebuilt Stage 3/4 compiler CLI integration verification).
 Status: waiting for repaired-compiler verification; source-only repair accepted
 by Astra. Severity: P1 silent wrong value. No full repair landing authorized.
-Owner: codex-named-tail-20261114. Date: 2026-11-14.
+Owner: codex-named-tail-20261114. Date: 2026-11-14. Updated: 2026-12-13.
 
 Actual native RED is retained at
 `/home/yoon/dev/simple-runtime-value-arity-20261114/build/target-profile/named-tail-minimal`.
@@ -57,3 +58,21 @@ foreign/runtime calls are explicitly refused pending ABI qualification.
 Existing HIR restrictions on some mixed positional/named calls remain intact;
 this patch does not claim complete named-call language coverage or new method,
 variadic, spread, or indirect-call support.
+
+## Scoped earlier-parameter default binding repair (2026-12-13)
+
+- Root cause on `rc-1.0.0-rc.74` for `test/fixtures/compiler/named_default_slot_binding_repro.spl`
+  (`earlier(5, c: 7)` on `fn earlier(a: i64, b: i64 = a + 1, c: i64 = 0) -> i64`):
+  `complete_named_call_operands_v1` lowered `b`'s default `a + 1` in caller scope
+  where earlier parameter `a` was unbound (producing `MIR lowering error: undefined variable a at line 10:29`),
+  and `mir_named_default_is_admitted_v1` rejected earlier-parameter references on the bootstrap path.
+- Implemented in:
+  - `src/compiler/50.mir/_MirLowering/named_call_arguments_v1.spl` (`MirNamedDefaultScopeV1` isolation, sequential parameter binding for `params[0..index-1]`, caller-local non-leakage, clean restore of `local_symbol_*` / `local_hir_type_*` / `runtime_value_local_ids`)
+  - `src/compiler/50.mir/_MirLowering/declaration_default_bindings_v1.spl` (`materialize_default_constant_v1`, typed constant materialization in `declaration_default_bind_parameter_v1`)
+  - `src/compiler/50.mir/_MirLowering/resident_default_global_owner.spl` (`mir_named_default_is_admitted_with_earlier_v1`, `bind_resident_default_global_with_params_v1`, `bind_resident_default_expr_with_params_v1`)
+  - `test/01_unit/compiler/50.mir/named_default_earlier_param_scope_spec.spl`
+- Verification evidence (source-tree MIR + LLVM pipeline, pre-Stage-3/4-rebuild):
+  - `w3_1_driver.spl` lowered `test/fixtures/compiler/named_default_slot_binding_repro.spl` with `0` HIR errors and `0` MIR errors (`30919` bytes LLVM IR), verified via `opt -passes=verify`, compiled with `llc` + `clang`, and executed natively with exit status `0` (max RSS `1592` KiB).
+  - Negative isolation checks confirmed caller `val x = 99` does not leak into `bad(y = x)` on either `module_fn_params` or bootstrap paths, and forward-parameter defaults fail closed.
+  - `test/01_unit/compiler/50.mir/named_default_earlier_param_scope_spec.spl`: `4/4` PASS; `test/01_unit/compiler/mir/named_default_builtin_none_spec.spl`: `14/14` PASS.
+- Remaining gate: rebuilt Stage 3/4 producer CLI integration run (`rc-74` predates this fix), so status stays `fix-implemented-verification-pending`.

@@ -1,0 +1,263 @@
+# @req REQ-MIR-GENERIC-FN-FIELD-SIG
+# @tag: unit, compiler, mir, generics, persistent_sorted_map
+#
+# Regression and prevention specs for `native_generic_class_fn_field_unresolved_signature_2026-12-11`:
+# (a) Generic struct/class function fields like `PersistentSortedMap._compare: fn(K, K) -> i64`
+#     must preserve erased TypeParam binders across module-lowering proof strings so struct
+#     literals (`PersistentSortedMap(..., _compare: self._compare)` / `compare`) lower without
+#     `"function field initializer has no complete consumer signature"`.
+# (b) Erased `K`/`V` reads through generic struct fields (`node.key`, `node.value`) and `(K, V)`
+#     tuple projections (`pair.0`, `pair.1`) must remain tagged runtime values (no re-boxing via
+#     `rt_value_int_wide` and no raw `rt_raw_i64_to_string` formatting), while concrete `fn(i64, i64) -> i64`
+#     comparators adapted into `fn(K, K) -> i64` slots/params decode arguments via `rt_value_as_int_wide`.
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolKind, SymbolTable}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLoweringExpr.function_signature_owner.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+val MODULE = "gfn_field_probe"
+
+val PRELUDE = "fn compare_ints(a: i64, b: i64) -> i64:\n" +
+    "    if a < b:\n" +
+    "        return -1\n" +
+    "    if a > b:\n" +
+    "        return 1\n" +
+    "    0\n\n" +
+    "struct RbNodeBox<K, V>:\n" +
+    "    color: i64\n" +
+    "    key: K\n" +
+    "    value: V\n" +
+    "    left: RbNodeBox<K, V>?\n" +
+    "    right: RbNodeBox<K, V>?\n\n" +
+    "fn rb_rec_insert<K, V>(node: RbNodeBox<K, V>?, key: K, value: V, cmp: fn(K, K) -> i64) -> RbNodeBox<K, V>:\n" +
+    "    match node:\n" +
+    "        case Some(n):\n" +
+    "            val c = cmp(key, n.key)\n" +
+    "            if c < 0:\n" +
+    "                return RbNodeBox(color: n.color, key: n.key, value: n.value, left: Some(rb_rec_insert(n.left, key, value, cmp)), right: n.right)\n" +
+    "            if c > 0:\n" +
+    "                return RbNodeBox(color: n.color, key: n.key, value: n.value, left: n.left, right: Some(rb_rec_insert(n.right, key, value, cmp)))\n" +
+    "            RbNodeBox(color: n.color, key: key, value: value, left: n.left, right: n.right)\n" +
+    "        case None:\n" +
+    "            RbNodeBox(color: 1, key: key, value: value, left: nil, right: nil)\n\n" +
+    "fn rb_collect_box<K, V>(node: RbNodeBox<K, V>?, acc: [(K, V)]) -> [(K, V)]:\n" +
+    "    match node:\n" +
+    "        case Some(n):\n" +
+    "            var out = rb_collect_box(n.left, acc)\n" +
+    "            out.push((n.key, n.value))\n" +
+    "            rb_collect_box(n.right, out)\n" +
+    "        case None:\n" +
+    "            acc\n\n" +
+    "fn rb_remove_box<K, V>(root: RbNodeBox<K, V>?, key: K, cmp: fn(K, K) -> i64) -> RbNodeBox<K, V>?:\n" +
+    "    val entries = rb_collect_box(root, [])\n" +
+    "    var out: RbNodeBox<K, V>? = None\n" +
+    "    for pair in entries:\n" +
+    "        if cmp(pair.0, key) != 0:\n" +
+    "            out = Some(rb_rec_insert(out, pair.0, pair.1, cmp))\n" +
+    "    out\n\n" +
+    "class SortedMapBox<K, V>:\n" +
+    "    root: RbNodeBox<K, V>?\n" +
+    "    size: i64\n" +
+    "    _compare: fn(K, K) -> i64\n\n" +
+    "impl<K, V> SortedMapBox<K, V>:\n" +
+    "    static fn new(cmp: fn(K, K) -> i64) -> SortedMapBox<K, V>:\n" +
+    "        SortedMapBox(root: None, size: 0, _compare: cmp)\n\n" +
+    "    static fn of_ints() -> SortedMapBox<i64, text>:\n" +
+    "        SortedMapBox.new(compare_ints)\n\n" +
+    "    fn set(self, key: K, value: V) -> SortedMapBox<K, V>:\n" +
+    "        val next_root = rb_rec_insert(self.root, key, value, self._compare)\n" +
+    "        SortedMapBox(root: Some(next_root), size: self.size + 1, _compare: self._compare)\n\n" +
+    "    fn remove(self, key: K) -> SortedMapBox<K, V>:\n" +
+    "        val next_root = rb_remove_box(self.root, key, self._compare)\n" +
+    "        SortedMapBox(root: next_root, size: self.size - 1, _compare: self._compare)\n\n" +
+    "fn make_int_val(x: i64) -> i64:\n" +
+    "    x + 100\n\n" +
+    "class GetterBox<K>:\n" +
+    "    get_fn: fn(i64) -> K\n\n"
+
+struct LoweredIr:
+    ir: text
+    errors: [text]
+
+fn lower_probe(body: text) -> LoweredIr:
+    val src = PRELUDE + body
+    val file = "testdata/gfn_field_probe.spl"
+    val ast = parse_full_frontend(src, file, MODULE, Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules[MODULE] = ast
+    val sources = [SourceFile(path: file, content: src, module_name: MODULE)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(MODULE, surfaces)
+    val hir = hl.lower_module(ast)
+    var errors: [text] = []
+    for e in hl.errors:
+        errors.push("hir: " + e.message)
+    val m: HirModule = hir
+    var hm: Dict<text, HirModule> = {}
+    hm[MODULE] = m
+    var lowering = MirLowering.new_for_target(m.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    lowering.prescan_module_struct_names(hm, MODULE)
+    val mir = lowering.lower_module(m)
+    for e in lowering.errors:
+        if e.message.starts_with("non-exhaustive enum match on '"):
+            continue
+        errors.push("mir: " + e.message)
+    val ir = MirToLlvm.create(MODULE, CodegenTarget.AArch64, nil).translate_module(mir)
+    LoweredIr(ir: ir, errors: errors)
+
+fn fn_body_lines(ir: text, name_frag: text) -> [text]:
+    var out: [text] = []
+    var inside = false
+    for line in ir.split("\n"):
+        val l: text = line
+        if l.starts_with("define ") and (l.contains("." + name_frag + "(") or l.contains("@" + name_frag + "(")):
+            inside = true
+        if inside:
+            out.push(l)
+            if l.len() == 1:
+                inside = false
+    out
+
+fn count_ir_calls(lines: [text], callee: text) -> i64:
+    var n = 0
+    for line in lines:
+        val l: text = line
+        if l.contains("call ") and l.contains("@" + callee + "("):
+            n = n + 1
+    n
+
+describe "generic class fn-field ownership proof and erased comparator ABI":
+    it "encodes TypeParam binders in field ownership proofs while keeping default proof strict":
+        var def_syms = SymbolTable.new()
+        val k_id = def_syms.define("K", SymbolKind.TypeParam, None, Span.empty(), Visibility.Public, false, None)
+        val k_named = HirType(kind: HirTypeKind.Named(SymbolId(id: k_id.id), []), span: Span.empty())
+        val k_tp = HirType(kind: HirTypeKind.TypeParam("K", []), span: Span.empty())
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+        val fn_named_k = HirType(kind: HirTypeKind.Function([k_named, k_named], i64_ty, []), span: Span.empty())
+        val fn_tp_k = HirType(kind: HirTypeKind.Function([k_tp, k_tp], i64_ty, []), span: Span.empty())
+
+        var def_lower = MirLowering.new(def_syms)
+        val proof_named = "function-signature-v1\n" + def_lower.function_signature_ownership_proof(fn_named_k, def_syms, true)
+        val proof_tp = "function-signature-v1\n" + def_lower.function_signature_ownership_proof(fn_tp_k, def_syms, true)
+
+        expect(proof_named.contains("!unknown")).to_equal(false)
+        expect(proof_named.contains("!type_param:K")).to_equal(true)
+        expect(proof_tp.contains("!unknown")).to_equal(false)
+        expect(proof_tp.contains("!type_param:K")).to_equal(true)
+
+        # Default proof used by enum/non-field contexts must still reject TypeParam.
+        val strict_proof = def_lower.function_signature_ownership_proof(fn_tp_k, def_syms)
+        expect(strict_proof.contains("!unknown")).to_equal(true)
+
+    it "rebinds !type_param markers without misresolving colliding SymbolIds across modules":
+        var def_syms = SymbolTable.new()
+        val k_id = def_syms.define("K", SymbolKind.TypeParam, None, Span.empty(), Visibility.Public, false, None)
+        val k_named = HirType(kind: HirTypeKind.Named(SymbolId(id: k_id.id), []), span: Span.empty())
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+        val fn_named_k = HirType(kind: HirTypeKind.Function([k_named, k_named], i64_ty, []), span: Span.empty())
+
+        var def_lower = MirLowering.new(def_syms)
+        val proof_named = "function-signature-v1\n" + def_lower.function_signature_ownership_proof(fn_named_k, def_syms, true)
+
+        var cons_syms = SymbolTable.new()
+        var idx = 0
+        while idx <= k_id.id:
+            val _ = cons_syms.define("CollidingStruct_{idx}", SymbolKind.Struct, None, Span.empty(), Visibility.Public, false, None)
+            idx = idx + 1
+        var cons_lower = MirLowering.new(cons_syms)
+        cons_lower.struct_field_type_ownership_key["SortedMapBox"] = [proof_named]
+
+        val rebound = cons_lower.declared_function_field_signature("SortedMapBox", 0, fn_named_k)
+        var rebound_ok = false
+        match rebound.kind:
+            case HirTypeKind.Function(ps, ret, _):
+                if ps.len() == 2:
+                    val p0_ok = match ps[0].kind:
+                        case HirTypeKind.TypeParam(n0, _): n0 == "K"
+                        case _: false
+                    val p1_ok = match ps[1].kind:
+                        case HirTypeKind.TypeParam(n1, _): n1 == "K"
+                        case _: false
+                    val r_ok = match ret.kind:
+                        case HirTypeKind.Int(64, true): true
+                        case _: false
+                    rebound_ok = p0_ok and p1_ok and r_ok
+            case _: ()
+        expect(rebound_ok).to_equal(true)
+
+    it "lowers generic class fn-field initializers and adapts concrete i64 comparators":
+        val q = "\""
+        val ke0 = r"{e.0}"
+        val ve1 = r"{e.1}"
+        val res = lower_probe(
+            "fn run_probe() -> i64:\n" +
+            "    val m0 = SortedMapBox.of_ints()\n" +
+            "    val m1 = m0.set(3, \"three\").set(1, \"one\").set(2, \"two\").set(0, \"zero\")\n" +
+            "    val m2 = m1.remove(1)\n" +
+            "    var root: RbNodeBox<i64, text>? = None\n" +
+            "    root = Some(rb_rec_insert(root, 0, \"z\", compare_ints))\n" +
+            "    root = Some(rb_rec_insert(root, 1, \"a\", compare_ints))\n" +
+            "    val entries = rb_collect_box(root, [])\n" +
+            "    for e in entries:\n" +
+            "        print " + q + "k=" + ke0 + " v=" + ve1 + q + "\n" +
+            "    root = rb_remove_box(root, 0, compare_ints)\n" +
+            "    m2.size\n")
+
+        expect(res.errors.len()).to_equal(0)
+
+        # Erased field & tuple element reads must not double-box K/V with rt_value_int_wide.
+        expect(count_ir_calls(fn_body_lines(res.ir, "rb_rec_insert"), "rt_value_int_wide")).to_equal(0)
+        expect(count_ir_calls(fn_body_lines(res.ir, "rb_remove_box"), "rt_value_int_wide")).to_equal(0)
+
+        # Formatting (K, V) tuple projections must coerce via rt_value_to_string, not raw i64.
+        val probe_body = fn_body_lines(res.ir, "run_probe")
+        expect(count_ir_calls(probe_body, "rt_value_to_string") >= 2).to_equal(true)
+        expect(count_ir_calls(probe_body, "rt_raw_i64_to_string")).to_equal(0)
+
+        # Concrete fn(i64, i64) -> i64 passed to fn(K, K) -> i64 adapts via rt_value_as_int_wide.
+        expect(count_ir_calls(res.ir.split("\n"), "rt_value_as_int_wide") >= 2).to_equal(true)
+
+    it "preserves erased TypeParam callable ABI on direct fn-field calls, extracted reads, and TypeParam returns":
+        val res = lower_probe(
+            "fn call_fields() -> i64:\n" +
+            "    val m0 = SortedMapBox.of_ints()\n" +
+            "    val d0 = m0._compare(10, 3)\n" +
+            "    val f = m0._compare\n" +
+            "    val d1 = f(3, 10)\n" +
+            "    val d2 = (m0._compare)(7, 7)\n" +
+            "    val m_copy = SortedMapBox.new(f)\n" +
+            "    val m1 = m_copy.set(5, \"five\")\n" +
+            "    val gb: GetterBox<i64> = GetterBox(get_fn: make_int_val)\n" +
+            "    val r = gb.get_fn(7) + 1\n" +
+            "    d0 + d1 + d2 + m1.size + r\n")
+
+        expect(res.errors.len()).to_equal(0)
+
+        val call_body = fn_body_lines(res.ir, "call_fields")
+        # Direct fn-field call, extracted `f(...)`, and `(m0._compare)(...)` all pass boxed arguments.
+        expect(count_ir_calls(call_body, "rt_value_int_wide") >= 6).to_equal(true)
+        # Bare TypeParam return `gb.get_fn(7)` is decoded back to i64 before `+ 1`.
+        expect(count_ir_calls(call_body, "rt_value_as_int_wide") >= 1).to_equal(true)
+        # Extracting `f = m0._compare` and re-passing it to `SortedMapBox.new(f)` keeps the erased
+        # TypeParam callable signature without synthesizing a second adapter lambda.
+        val ir_lines = res.ir.split("\n")
+        var adapter_fn_count = 0
+        for line in ir_lines:
+            val l: text = line
+            if l.starts_with("define ") and l.contains(".__lambda_"):
+                adapter_fn_count = adapter_fn_count + 1
+        expect(adapter_fn_count).to_equal(2)

@@ -1,15 +1,16 @@
 use compiler.hir.hir_definitions.*
 use compiler.hir.hir_types.*
 use compiler.mir.mir_data.*
-use compiler.mir.mir_instructions.{mir_operand_copy}
 use compiler.mir.mir_lowering_types.{MirLowering}
-use compiler.mir.mir_lowering_stmts.*
 use compiler.mir.call_argument_slots_v1.{mir_call_argument_slots_v1}
+use compiler.mir._MirLowering.declaration_default_bindings_v1.*
 use compiler.mir._MirLowering.declaration_providers_v1.*
+use compiler.mir._MirLowering.provider_metadata.*
 use compiler.mir._MirLowering.resident_default_global_owner.*
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
 
 impl MirLowering:
+
     me _named_module_fn_call_slots_v1(callee_label: text, callee_symbol_id: i64, names: [text]) -> Result<[i64], text>:
         val mod_params = self.module_fn_params[callee_symbol_id]
         var mod_names: [text] = []
@@ -66,11 +67,13 @@ impl MirLowering:
                 parameters.push(param.name)
                 defaults.push(param.has_default)
             val slots = mir_call_argument_slots_v1(parameters, defaults, names)?
+            var earlier_params: [HirParam] = []
             var index = 0
             while index < params.len():
                 if not slots.contains(index):
-                    if not self.mir_named_default_is_admitted_v1(callee_name, params[index].default):
+                    if not self.mir_named_default_is_admitted_with_earlier_v1(callee_name, params[index].default, earlier_params):
                         return Err("named default requires admitted declaration scope: {callee_name}.{params[index].name}")
+                earlier_params.push(params[index])
                 index = index + 1
             return Ok(slots)
         # PM3 unit lane: the callee may be held only as a module
@@ -115,8 +118,10 @@ impl MirLowering:
                         first_ambiguous_key = key
                     continue
                 if self.declaration_parameter_defaults.has(key):
-                    match self.complete_declaration_call_args_v1(key, supplied, slots):
-                        case Ok(completed): return completed
+                    val decl_result = self.complete_declaration_call_args_v1(key, supplied, slots)
+                    match decl_result:
+                        case Ok(completed):
+                            return completed
                         case Err(reason):
                             self.error_fatal(reason, None)
                             return []
@@ -155,28 +160,4 @@ impl MirLowering:
                 surface_result.push(surface_by_slot[surface_slot])
                 surface_slot = surface_slot + 1
             return surface_result
-        if params.len() < slots.len() or slots.len() != supplied.len():
-            self.error_fatal("named call bootstrap declaration changed during lowering", None)
-            return []
-        var supplied_by_slot: Dict<i64, MirOperand> = {}
-        var index = 0
-        while index < slots.len():
-            supplied_by_slot[slots[index]] = supplied[index]
-            index = index + 1
-        var result: [MirOperand] = []
-        index = 0
-        while index < params.len():
-            if supplied_by_slot.has(index):
-                result.push(supplied_by_slot[index])
-            else:
-                val expression = if from_module_params:
-                    params[index].default
-                else:
-                    self.bind_resident_default_global_v1(callee_name, params[index].default)
-                var local = self.lower_expr_for_slot(expression, params[index].type_)
-                match params[index].type_.kind:
-                    case HirTypeKind.Any | HirTypeKind.TypeParam(_, _): local = self.box_runtime_value(local)
-                    case _: ()
-                result.push(mir_operand_copy(local))
-            index = index + 1
-        result
+        self.complete_hir_param_call_operands_v1(callee_name, params, from_module_params, supplied, slots)

@@ -8052,8 +8052,21 @@ impl MirLowering:
                 if not lambda_abi_type_resolved(declared_slot):
                     self.error_fatal("function field initializer has no complete consumer signature", Some(chosen.span))
                     return None
-                val slot_local: LocalId = self.lower_expr_for_slot(chosen, declared_slot)
-                v_opt = Some(slot_local)
+                if val adapted_field = self.adapt_erased_typeparam_callable_arg_v1(chosen, declared_slot):
+                    match adapted_field.kind:
+                        case MirOperandKind.Const(_, lambda_type):
+                            var lambda_builder = self.builder
+                            val adapted_local = lambda_builder.emit_cast(adapted_field, lambda_type)
+                            self.builder = lambda_builder
+                            self.remember_local_hir_type(adapted_local.id, declared_slot, 0, 0)
+                            v_opt = Some(adapted_local)
+                        case MirOperandKind.Copy(adapted_local) | MirOperandKind.Move(adapted_local):
+                            self.remember_local_hir_type(adapted_local.id, declared_slot, 0, 0)
+                            v_opt = Some(adapted_local)
+                        case _: ()
+                if not v_opt.?:
+                    val slot_local: LocalId = self.lower_expr_for_slot(chosen, declared_slot)
+                    v_opt = Some(slot_local)
             else:
                 val declared = if fi < field_hir_types.len(): Some(field_hir_types[fi]) else: None
                 v_opt = self.lower_struct_array_initializer_v1(chosen, struct_name, fi, declared)
@@ -11179,6 +11192,114 @@ impl MirLowering:
         val (out, _) = self.adapt_erased_opt_callable_arg_with_inner_v1(arg_value, expected_fn_type, is_direct, direct_symbol, call_type_args, source_call_args, source_call_types, lowered)
         out
 
+    me resolve_callable_arg_actual_hir_type_v1(arg_value: HirExpr) -> HirType?:
+        if arg_value.has_type_ and arg_value.type_ != None:
+            match arg_value.type_.kind:
+                case HirTypeKind.Function(_, _, _): return Some(arg_value.type_)
+                case _: ()
+        if val expr_ty = self.enum_match_expr_type(arg_value):
+            match expr_ty.kind:
+                case HirTypeKind.Function(_, _, _): return Some(expr_ty)
+                case _: ()
+        match arg_value.kind:
+            case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
+                val local_id = self.find_local(mir_expr_symbol_id_value(s)).id
+                if local_id >= 0:
+                    if val local_hir = self.find_local_hir_type(local_id):
+                        match local_hir.kind:
+                            case HirTypeKind.Function(_, _, _): return Some(local_hir)
+                            case _: ()
+                if s.is_valid():
+                    if val sym_info = self.symbols.get_symbol_raw(s.id):
+                        if sym_info.type_.?:
+                            val st = sym_info.type_ ?? HirType(kind: HirTypeKind.Error, span: arg_value.span)
+                            match st.kind:
+                                case HirTypeKind.Function(_, _, _): return Some(st)
+                                case _: ()
+                    val resolved_params = self.resolved_call_hir_param_types(s)
+                    val resolved_ret = self.resolved_call_hir_return_type(s)
+                    if resolved_params.len() > 0 and resolved_ret != None:
+                        return Some(HirType(kind: HirTypeKind.Function(resolved_params, resolved_ret.unwrap(), []), span: arg_value.span))
+                match arg_value.kind:
+                    case HirExprKind.NamedVar(_, fn_name):
+                        val by_name = self.symbols.lookup_or_invalid(fn_name)
+                        if by_name.is_valid():
+                            if val by_name_info = self.symbols.get_symbol_raw(by_name.id):
+                                if by_name_info.type_.?:
+                                    val bnt = by_name_info.type_ ?? HirType(kind: HirTypeKind.Error, span: arg_value.span)
+                                    match bnt.kind:
+                                        case HirTypeKind.Function(_, _, _): return Some(bnt)
+                                        case _: ()
+                            val by_name_params = self.resolved_call_hir_param_types(by_name)
+                            val by_name_ret = self.resolved_call_hir_return_type(by_name)
+                            if by_name_params.len() > 0 and by_name_ret != None:
+                                return Some(HirType(kind: HirTypeKind.Function(by_name_params, by_name_ret.unwrap(), []), span: arg_value.span))
+                    case _: ()
+            case _: ()
+        None
+
+    me adapt_erased_typeparam_callable_arg_v1(arg_value: HirExpr, expected_fn_type: HirType) -> MirOperand?:
+        # Concrete scalar callables (e.g. `compare_ints: fn(i64, i64) -> i64`)
+        # passed into an erased generic `fn(K, K) -> i64` parameter or field
+        # receive tagged RuntimeValues from the generic callee and must decode
+        # scalar `TypeParam` slots across the ABI boundary.
+        match arg_value.kind:
+            case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _): ()
+            case _: return None
+        var expected_params: [HirType] = []
+        var expected_ret = expected_fn_type
+        match expected_fn_type.kind:
+            case HirTypeKind.Function(ep, er, ee):
+                if ee.len() != 0: return None
+                expected_params = ep
+                expected_ret = er
+            case _: return None
+        var has_expected_tp = self.erased_type_param_name_v1(expected_ret) != ""
+        for ep in expected_params:
+            if self.erased_type_param_name_v1(ep) != "":
+                has_expected_tp = true
+        if not has_expected_tp:
+            return None
+        val actual_fn_opt = self.resolve_callable_arg_actual_hir_type_v1(arg_value)
+        if actual_fn_opt == None:
+            return None
+        val actual_fn: HirType = actual_fn_opt.unwrap()
+        var actual_params: [HirType] = []
+        var actual_ret = actual_fn
+        match actual_fn.kind:
+            case HirTypeKind.Function(ap, ar, ae):
+                if ae.len() != 0: return None
+                actual_params = ap
+                actual_ret = ar
+            case _: return None
+        if actual_params.len() != expected_params.len():
+            return None
+        var needs_adapt = false
+        var pi = 0
+        while pi < expected_params.len():
+            if self.erased_type_param_name_v1(expected_params[pi]) != "" and self.erased_type_param_name_v1(actual_params[pi]) == "":
+                if hir_type_is_plain_scalar(actual_params[pi]):
+                    needs_adapt = true
+            pi = pi + 1
+        if self.erased_type_param_name_v1(expected_ret) != "" and self.erased_type_param_name_v1(actual_ret) == "":
+            if hir_type_is_plain_scalar(actual_ret) or actual_ret.kind == HirTypeKind.Str:
+                needs_adapt = true
+        if not needs_adapt:
+            return None
+        var adapter_params: [HirParam] = []
+        var adapter_args: [HirCallArg] = []
+        var ai = 0
+        while ai < expected_params.len():
+            val lift_peek = _mir_lambda_lift_peek_index(self.current_module_id)
+            val p_sym = SymbolId(id: 1060000000 + lift_peek * 1024 + ai)
+            val arg_expr = HirExpr(kind: HirExprKind.Var(p_sym), has_type_: true, type_: expected_params[ai], span: arg_value.span)
+            adapter_params = adapter_params.push(HirParam(symbol: p_sym, name: "__erased_tp_arg_{ai}", type_: expected_params[ai], has_default: false, default: arg_expr, span: arg_value.span, is_mutable: false))
+            adapter_args = adapter_args.push(HirCallArg(has_name: false, name: "", value: arg_expr, span: arg_value.span))
+            ai = ai + 1
+        val adapter_body = HirExpr(kind: HirExprKind.Call(arg_value, adapter_args, []), has_type_: true, type_: actual_ret, span: arg_value.span)
+        val adapter = HirExpr(kind: HirExprKind.Lambda(adapter_params, adapter_body, []), has_type_: false, type_: expected_fn_type, span: arg_value.span)
+        self.lower_lambda_value_for_type(adapter, Some(expected_fn_type))
+
     me call_has_thread_transfer_boundary(name: text, symbol: SymbolId) -> bool:
         if name != "spawn" and name != "spawn_actor":
             return false
@@ -11674,6 +11795,10 @@ impl MirLowering:
                     erased_opt_callable_inners[arg_operands.len()] = adapted_opt_inner
                 if val adapted_opt_fn = adapted_opt_fn_opt:
                     arg_operands = arg_operands.push(adapted_opt_fn)
+                    continue
+            if current_arg_index < call_param_types.len() and (not arg.has_name or named_slots.len() > 0) and not (is_direct and self.is_class_erased_container_fn_v1(false, direct_symbol)):
+                if val adapted_tp_fn = self.adapt_erased_typeparam_callable_arg_v1(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)):
+                    arg_operands = arg_operands.push(adapted_tp_fn)
                     continue
             val fallback_arg_symbol = SymbolId(id: -1)
             val named_var_disc = _sffi_enum_discriminant(HirExprKind.NamedVar(fallback_arg_symbol, ""))

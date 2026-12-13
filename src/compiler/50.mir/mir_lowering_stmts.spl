@@ -34,6 +34,7 @@ use compiler.common.value_access.{compiler_value_discriminant}
 use compiler.mir.mir_lowering_types.{MirLowering, MirError, marker_map_without, text_map_without,
     MirMutRefArgWriteback, MirMutRefArgPrepared, MirMethodCallOperands}
 use compiler.mir.call_argument_slots_v1.{mir_call_argument_slots_v1}
+use compiler.mir._MirLowering.declaration_default_bindings_v1.*
 use compiler.mir._MirLowering.declaration_providers_v1.*
 use compiler.mir._MirLowering.resident_default_global_owner.*
 use compiler.frontend.resource_registry.{resource_is_declared, resource_open_symbol, resource_release_symbol, resource_method_symbol, resource_sharing_mode, resource_retain_symbol, resource_wrapper_release_symbol, resource_is_thread_safe, resource_ownership_kind}
@@ -3278,6 +3279,15 @@ impl MirLowering:
             val field_local = b.emit_get_field(mir_operand_copy(value_local), element_index, element_type)
             self.builder = b
             self.mark_native_tuple_projection(field_local, element_type)
+            if val tuple_hir = self.find_local_hir_type(value_local.id):
+                match tuple_hir.kind:
+                    case HirTypeKind.Tuple(tuple_elems):
+                        if element_index < tuple_elems.len():
+                            val member_hir = tuple_elems[element_index]
+                            if self.hir_type_is_bare_type_param(member_hir):
+                                self.remember_local_hir_type(field_local.id, member_hir, 0, 0)
+                                self.mark_runtime_value_local(field_local.id)
+                    case _: ()
             self.lower_assign(target_element, None, field_local, target_element.kind)
             element_index = element_index + 1
 
@@ -4458,12 +4468,19 @@ impl MirLowering:
                     boot_defaults.push(bp.has_default)
                     bi = bi + 1
                 val boot_slots = mir_call_argument_slots_v1(boot_names, boot_defaults, arg_names)?
+                var earlier_boot_params: [HirParam] = []
+                var pre_i = 0
+                while pre_i < param_offset and pre_i < params.len():
+                    earlier_boot_params.push(params[pre_i])
+                    pre_i = pre_i + 1
                 var ei = 0
                 while ei < boot_names.len():
+                    val full_idx = ei + param_offset
                     if not boot_slots.contains(ei):
-                        val omitted = params[ei + param_offset]
-                        if not omitted.has_default or not self.mir_named_default_is_admitted_v1(key, omitted.default):
+                        val omitted = params[full_idx]
+                        if not omitted.has_default or not self.mir_named_default_is_admitted_with_earlier_v1(key, omitted.default, earlier_boot_params):
                             return Err("named default requires admitted declaration scope: {key}.{omitted.name}")
+                    earlier_boot_params.push(params[full_idx])
                     ei = ei + 1
                 return Ok(MirNamedCallPlanV1(
                     explicit_slots: boot_slots,
@@ -4530,6 +4547,9 @@ impl MirLowering:
                         if prep.has_writeback:
                             writebacks = writebacks.push(prep.writeback)
                         handled_mut_ref = true
+                    elif val adapted_tp_fn = self.adapt_erased_typeparam_callable_arg_v1(arg.value, param_types[param_index]):
+                        operands = operands.push(adapted_tp_fn)
+                        handled_mut_ref = true
                 if not handled_mut_ref:
                     val arg_local: LocalId = self.lower_method_call_arg(arg, param_types, param_index)
                     operands = operands.push(mir_operand_copy(arg_local))
@@ -4580,6 +4600,9 @@ impl MirLowering:
                     if prep.has_writeback:
                         writebacks = writebacks.push(prep.writeback)
                     handled_mut_ref = true
+                elif val adapted_tp_fn = self.adapt_erased_typeparam_callable_arg_v1(arg.value, param_types[param_index]):
+                    lowered_op = adapted_tp_fn
+                    handled_mut_ref = true
             if not handled_mut_ref:
                 val positional_view = HirCallArg(has_name: false, name: "", value: arg.value, span: arg.span)
                 val arg_local: LocalId = self.lower_method_call_arg(positional_view, param_types, param_index)
@@ -4595,53 +4618,44 @@ impl MirLowering:
                 break
             check_slot = check_slot + 1
         if needs_defaults:
-            if plan.source_kind == 1:
-                var all_supplied: [MirOperand] = initial_operands
-                for op in supplied_in_source_order:
-                    all_supplied = all_supplied.push(op)
-                var all_slots: [i64] = []
-                var pi = 0
-                while pi < param_offset:
-                    all_slots.push(pi)
-                    pi = pi + 1
-                for es in plan.explicit_slots:
-                    all_slots.push(es + param_offset)
-                if all_supplied.len() == all_slots.len():
-                    match self.complete_declaration_call_args_v1(plan.matched_key, all_supplied, all_slots):
-                        case Ok(completed):
-                            return MirMethodCallOperands(operands: completed, writebacks: writebacks)
-                        case Err(reason):
-                            self.error_fatal(reason, Some(args[0].span))
-                            var b_err = self.builder
-                            val dummy = b_err.emit_const_int(0)
-                            self.builder = b_err
-                            for _a in args:
-                                operands = operands.push(mir_operand_copy(dummy))
-                            return MirMethodCallOperands(operands: operands, writebacks: [])
-                self.error_fatal("named call with omitted parameter default requires matching receiver operands", Some(args[0].span))
-                return MirMethodCallOperands(operands: operands, writebacks: [])
-            if plan.source_kind != 2 and plan.source_kind != 4:
+            if plan.source_kind != 1 and plan.source_kind != 2 and plan.source_kind != 4:
                 self.error_fatal("named default requires admitted declaration scope: {plan.matched_key}", Some(args[0].span))
                 return MirMethodCallOperands(operands: operands, writebacks: [])
-            var slot = 0
-            while slot < plan.explicit_arity:
-                if supplied_by_slot.has(slot):
-                    operands = operands.push(supplied_by_slot[slot])
-                elif (slot + param_offset) < plan.default_params.len():
-                    val dp = plan.default_params[slot + param_offset]
-                    val default_expr = if plan.source_kind == 2:
-                        self.bind_resident_default_global_v1(plan.matched_key, dp.default)
-                    else:
-                        dp.default
-                    var d_local = self.lower_expr_for_slot(default_expr, dp.type_)
-                    match dp.type_.kind:
-                        case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
-                            d_local = self.box_runtime_value(d_local)
-                        case _: ()
-                    operands = operands.push(mir_operand_copy(d_local))
-                else:
-                    self.error_fatal("named call with omitted parameter default requires declaration metadata", Some(args[0].span))
-                slot = slot + 1
+            var all_supplied: [MirOperand] = initial_operands
+            for op in supplied_in_source_order:
+                all_supplied = all_supplied.push(op)
+            var all_slots: [i64] = []
+            var pi = 0
+            while pi < param_offset:
+                all_slots.push(pi)
+                pi = pi + 1
+            for es in plan.explicit_slots:
+                all_slots.push(es + param_offset)
+            if all_supplied.len() != all_slots.len():
+                self.error_fatal("named call with omitted parameter default requires matching receiver operands", Some(args[0].span))
+                return MirMethodCallOperands(operands: operands, writebacks: [])
+            if plan.source_kind == 1:
+                match self.complete_declaration_call_args_v1(plan.matched_key, all_supplied, all_slots):
+                    case Ok(completed):
+                        return MirMethodCallOperands(operands: completed, writebacks: writebacks)
+                    case Err(reason):
+                        self.error_fatal(reason, Some(args[0].span))
+                        var b_err = self.builder
+                        val dummy = b_err.emit_const_int(0)
+                        self.builder = b_err
+                        for _a in args:
+                            operands = operands.push(mir_operand_copy(dummy))
+                        return MirMethodCallOperands(operands: operands, writebacks: [])
+            val completed_hir = self.complete_hir_param_call_operands_v1(
+                plan.matched_key, plan.default_params, plan.source_kind == 4, all_supplied, all_slots)
+            if self.errors.len() > 0 and completed_hir.len() == 0:
+                var b_err = self.builder
+                val dummy = b_err.emit_const_int(0)
+                self.builder = b_err
+                for _a in args:
+                    operands = operands.push(mir_operand_copy(dummy))
+                return MirMethodCallOperands(operands: operands, writebacks: [])
+            return MirMethodCallOperands(operands: completed_hir, writebacks: writebacks)
         else:
             var slot = 0
             while slot < plan.explicit_arity:

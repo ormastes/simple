@@ -266,3 +266,13 @@ Status: unchanged — `fix-implemented-verification-pending`. The admitted
 pure-Simple interpreter + native run remains the close-out condition.
 `bug_db.sdn` was not hand-edited (integrity-sealed; update via
 `bin/simple bug-add` once an admitted binary exists).
+
+---
+
+## 2026-12-13 W3-3 verification & root-cause localization (HEAD MIR + core-c-bootstrap)
+
+- Compiler MIR (`src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl:5764-5769`) passes `(tagged_text, tagged_sep, raw_i64_limit)` identically for all 8 cases to `@rt_string_split_limit(ptr, ptr, i64)` (verified in `HEAD` `MirToLlvm` IR via `opt -passes=verify`).
+- Under `/home/yoon/dev/simple/bin/simple run` (Rust seed), all 9/9 cases pass (`"abc".split("", 2)` -> `["a", "bc"]`, `"é✓日".split("", 2)` -> `["é", "✓日"]`).
+- Under `HEAD` `MirLowering` + `MirToLlvm` + `core-c-bootstrap` (`src/runtime/runtime_native.c:8248-8295`) and a direct C probe against `libsimple_rt.a`: **7/8 PASS** (`lit2`, `var2`, `lim1`, `lim0`, `lim_neg`, `missing`, `empty_in`), **empty_sep2 FAIL** (`"abc".split("", 2)` -> `len=1 ["abc"]`, `"é✓日".split("", 2)` -> `len=1 ["é✓日"]`, causing `p8[1]` out-of-bounds abort exit 1).
+- Root cause localized strictly in `src/runtime/runtime_native.c:8267-8277` (C runtime, excluded from pure-Simple campaign scope): `SplArray* parts = rt_array_new(limit);` (line 8268) returns a tagged `RtCoreArray` handle (`| RT_VALUE_TAG_HEAP`), and line 8271 reads `parts->len < limit - 1` directly through the tagged pointer instead of `rt_array_len(...)` / `rt_core_array_ptr(parts)->len`, skipping the loop so only the final `rt_array_push` runs; additionally both `src/runtime/runtime_native.c:8272` and `src/runtime/simple_core/core_string.spl:2453` slice 1 byte per step instead of UTF-8 codepoint width for `d_len == 0`.
+- Shard stays `verification_pending` (blocked on C runtime `src/runtime/runtime_native.c:8271` outside pure-Simple scope).

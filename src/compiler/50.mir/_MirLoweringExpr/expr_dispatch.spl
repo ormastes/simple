@@ -902,6 +902,11 @@ impl MirLowering:
             case HirTypeKind.Error: return None
             case HirTypeKind.Any | HirTypeKind.TypeParam(_, _): return None
             case HirTypeKind.Infer(_, _): return None
+            case HirTypeKind.Function(_, _, _): return None
+            case HirTypeKind.Optional(opt_st):
+                match opt_st.kind:
+                    case HirTypeKind.Function(_, _, _): return None
+                    case _: ()
             case _: ()
         if self.hir_type_mentions_type_param(st, self.symbols):
             return None
@@ -5588,6 +5593,25 @@ impl MirLowering:
             case _: ()
         false
 
+    fn hir_field_uses_boxed_erased_abi_v1(ty: HirType, over_tp: bool, owner_key: text) -> bool:
+        match ty.kind:
+            case HirTypeKind.Function(_, _, _):
+                return over_tp or owner_key.contains("!type_param:") or self.hir_type_mentions_type_param(ty, self.symbols)
+            case HirTypeKind.Tuple(_):
+                return over_tp or self.hir_type_mentions_type_param(ty, self.symbols)
+            case HirTypeKind.Optional(inner):
+                return self.hir_field_uses_boxed_erased_abi_v1(inner, over_tp, owner_key)
+            case HirTypeKind.Named(sym_id, args):
+                if args.len() > 0 and (over_tp or self.hir_type_mentions_type_param(ty, self.symbols)):
+                    if owner_key != "" and owner_key != "__no_struct_element__" and not owner_key.starts_with("function-signature-v1\n"):
+                        return self.struct_field_order.has(owner_key) and not self.owner_is_class_in_lowering_v1(owner_key)
+                    if val sym = self.symbols.get_symbol_raw(sym_id.id):
+                        if sym.kind == SymbolKind.Struct:
+                            return true
+                return false
+            case _:
+                return false
+
     fn is_class_erased_container_owner_v1(owner: text) -> bool:
         if owner == "":
             return false
@@ -5610,7 +5634,11 @@ impl MirLowering:
                 val fields: [HirType] = self.struct_field_hir_type[cand]
                 var has_raw_t = false
                 var has_boxed_container_t = false
-                for f in fields:
+                var fi = 0
+                while fi < fields.len():
+                    val f = fields[fi]
+                    val over_tp = self.struct_field_over_type_param.has(cand) and fi < self.struct_field_over_type_param[cand].len() and self.struct_field_over_type_param[cand][fi]
+                    val owner_key = self.struct_field_ownership_key_at(cand, fi)
                     val kv = self.hir_dict_key_value_types_v1(f)
                     if kv.len() == 2:
                         val dk = kv[0]
@@ -5627,8 +5655,11 @@ impl MirLowering:
                                 elif self.hir_type_mentions_type_param(f, self.symbols) and not self.hir_field_is_trait_only_type_v1(f):
                                     has_raw_t = true
                             case _:
-                                if self.hir_type_mentions_type_param(f, self.symbols) and not self.hir_field_is_trait_only_type_v1(f):
+                                if self.hir_field_uses_boxed_erased_abi_v1(f, over_tp, owner_key):
+                                    has_boxed_container_t = true
+                                elif self.hir_type_mentions_type_param(f, self.symbols) and not self.hir_field_is_trait_only_type_v1(f):
                                     has_raw_t = true
+                    fi = fi + 1
                 return has_raw_t and not has_boxed_container_t
         false
 
@@ -6874,11 +6905,12 @@ impl MirLowering:
                     match element_type.kind:
                         case HirTypeKind.Str:
                             result_type = self.bootstrap_text_type()
-                        case HirTypeKind.TypeParam(_, _):
-                            result_type = MirType.i64()
-                            erased_element_hir = Some(element_type)
                         case _:
-                            result_type = self.lower_type(element_type)
+                            if self.hir_type_is_bare_type_param(element_type):
+                                result_type = MirType.i64()
+                                erased_element_hir = Some(element_type)
+                            else:
+                                result_type = self.lower_type(element_type)
                     result_type_from_base = true
                 case HirTypeKind.Tuple(tuple_members):
                     # A tuple read through a runtime handle (a `(text, T)`
@@ -6894,18 +6926,18 @@ impl MirLowering:
                         match tuple_member.kind:
                             case HirTypeKind.Str:
                                 result_type = self.bootstrap_text_type()
-                            case HirTypeKind.TypeParam(_, _):
-                                result_type = MirType.i64()
-                                erased_element_hir = Some(tuple_member)
                             case _:
-                                result_type = self.lower_type(tuple_member)
-                                tuple_member_record = self.optional_payload_struct_name(tuple_member)
+                                if self.hir_type_is_bare_type_param(tuple_member):
+                                    result_type = MirType.i64()
+                                    erased_element_hir = Some(tuple_member)
+                                else:
+                                    result_type = self.lower_type(tuple_member)
+                                    tuple_member_record = self.optional_payload_struct_name(tuple_member)
                         result_type_from_base = true
                 case _: ()
         if erased_element_hir == None and has_index_result_hir_type:
-            match index_result_hir_type.kind:
-                case HirTypeKind.TypeParam(_, _): erased_element_hir = Some(index_result_hir_type)
-                case _: ()
+            if self.hir_type_is_bare_type_param(index_result_hir_type):
+                erased_element_hir = Some(index_result_hir_type)
         if not result_type_from_base and not is_tuple_base:
             if val noted_elem_type = self.noted_runtime_elem_type(base_local):
                 if _sffi_enum_discriminant<MirTypeKind>(noted_elem_type.kind) != _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Unit):
@@ -7198,6 +7230,9 @@ impl MirLowering:
             self.mark_native_tuple_projection(field_local, result_type)
             self.remember_native_tuple_member_hir_type(base_local, self.tuple_index_literal(index), field_local)
             self.remember_result_try_tuple_projection(base_local, self.tuple_index_literal(index), field_local)
+            if val erased_member_hir = erased_element_hir:
+                self.remember_local_hir_type(field_local.id, erased_member_hir, 0, 0)
+                self.mark_runtime_value_local(field_local.id)
             field_local
         else:
             var b = self.builder
@@ -7218,6 +7253,9 @@ impl MirLowering:
             self.remember_native_tuple_member_hir_type(base_local, self.tuple_index_literal(index), loaded)
             if tuple_member_record != "":
                 self.struct_value_syms[loaded.id] = tuple_member_record
+            if val erased_member_hir = erased_element_hir:
+                self.remember_local_hir_type(loaded.id, erased_member_hir, 0, 0)
+                self.mark_runtime_value_local(loaded.id)
             loaded
 
     fn is_any_runtime_index_base(base_local: LocalId, runtime_array: bool, is_tuple_base: bool, raw_pointer_base: bool) -> bool:
@@ -10037,6 +10075,8 @@ impl MirLowering:
                             val gf_hir_t: HirType = present_gf_hir
                             if bare_param != "" and self.is_class_erased_container_owner_v1(generic_owner):
                                 final_field_result = self.decode_class_erased_raw_value_v1(field_result, gf_hir_t)
+                            elif bare_param != "" and self.hir_type_is_bare_type_param(gf_hir_t):
+                                self.mark_runtime_value_local(final_field_result.id)
                             if generic_field_nested_name != "" and final_field_result.id != field_result.id:
                                 self.struct_value_syms[final_field_result.id] = generic_field_nested_name
                             self.remember_local_hir_type(final_field_result.id, gf_hir_t, 0, 0)
@@ -10064,8 +10104,14 @@ impl MirLowering:
                             val field_types: [HirType] = self.struct_field_hir_type[field_owner]
                             if field_idx >= 0 and field_idx < field_types.len():
                                 val declared_field_type = self.declared_field_type_in_current_table(field_owner, field_idx, field_types[field_idx])
-                                self.remember_local_hir_type(field_result.id, declared_field_type, 0, 0)
-                                match declared_field_type.kind:
+                                val effective_field_hir = if generic_field_unknown_param != "" and not self.is_class_erased_container_owner_v1(field_owner):
+                                    HirType(kind: HirTypeKind.TypeParam(generic_field_unknown_param, []), span: expr_value.span)
+                                else:
+                                    declared_field_type
+                                self.remember_local_hir_type(field_result.id, effective_field_hir, 0, 0)
+                                if generic_field_unknown_param != "" and not self.is_class_erased_container_owner_v1(field_owner):
+                                    self.mark_runtime_value_local(field_result.id)
+                                match effective_field_hir.kind:
                                     case HirTypeKind.Optional(_):
                                         self.option_value_locals[field_result.id] = true
                                         self.mark_runtime_value_local(field_result.id)
