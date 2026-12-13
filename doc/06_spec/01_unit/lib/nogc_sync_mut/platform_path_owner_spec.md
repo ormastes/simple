@@ -17,30 +17,18 @@
 
 #### retains canonical path implementations through native entry closure
 
-**Manual warnings:**
-- invalid manual visibility metadata: # @manual scenario evidence (expected show, folded, detail, or skip)
-
-
-- retains canonical path implementations through native entry closure
-   - Expected: normalize_path("alpha\\beta\\gamma") equals `canon_normalize("alpha\\beta\\gamma")`
-   - Expected: join_path("a", "b") equals `canon_join("a", "b")`
-
+The platform package must re-export the three path helpers directly. A module object dereference can leave an unresolved LLVM global.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-LIB
-step("retains canonical path implementations through native entry closure")
-# oracle: the platform module re-exports the canonical path module's
-# behavior directly — calling through it must match the semantics of
-# std.path itself, proving a plain re-export rather than a divergent copy.
-use std.path.{normalize_path as canon_normalize, join_path as canon_join}
-expect(normalize_path("alpha\\beta\\gamma")).to_equal(canon_normalize("alpha\\beta\\gamma"))
-expect(join_path("a", "b")).to_equal(canon_join("a", "b"))
+val source = file_read("src/lib/nogc_sync_mut/platform/__init__.spl")
+expect(source).to_contain('export use nogc_sync_mut.path.{normalize_path, is_absolute_path, join_path}')
+expect(source.contains("path.normalize_path(input_path)")).to_equal(false)
 ```
 
 </details>
@@ -51,24 +39,21 @@ expect(join_path("a", "b")).to_equal(canon_join("a", "b"))
    - Expected: normalize_path("alpha\\beta") equals `alpha/beta`
    - Expected: is_absolute_path("/tmp/simple") is true
    - Expected: join_path("alpha", "beta") equals `alpha/beta`
-   - Expected: join_path("/tmp/", "out.txt") equals `/tmp/out.txt`
+   - Expected: join_path("/tmp/", "/out.txt") equals `/tmp/out.txt`
    - Expected: is_absolute_path("relative/x") is false
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 5 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-LIB
-step("forwards path behavior without a runtime module object")
 expect(normalize_path("alpha\\beta")).to_equal("alpha/beta")
 expect(is_absolute_path("/tmp/simple")).to_equal(true)
 expect(join_path("alpha", "beta")).to_equal("alpha/beta")
-# oracle: redundant separators collapse and trailing pieces join exactly
-expect(join_path("/tmp/", "out.txt")).to_equal("/tmp/out.txt")
+expect(join_path("/tmp/", "/out.txt")).to_equal("/tmp/out.txt")
 expect(is_absolute_path("relative/x")).to_equal(false)
 ```
 

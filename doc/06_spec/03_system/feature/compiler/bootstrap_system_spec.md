@@ -67,13 +67,12 @@ compilers on each target platform with platform-specific adjustments.
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 3 lines folded for reproduction.
+Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# This test verifies the wrapper can detect the platform
-# The fact that we're running proves detection works
-check(true)
+val os = host_os()
+check(os == "linux" or os == "macos" or os == "windows" or os == "freebsd" or os == "netbsd" or os == "openbsd")
 ```
 
 </details>
@@ -86,14 +85,12 @@ check(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# x86_64, amd64 → x86_64
-# aarch64, arm64 → arm64
-# riscv64 → riscv64
-check(true)
+val arch = host_arch()
+check(arch == "x86_64" or arch == "aarch64" or arch == "riscv64" or arch == "i686")
 ```
 
 </details>
@@ -106,14 +103,13 @@ check(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# Linux → linux
-# Darwin → macos
-# MINGW*/MSYS*/CYGWIN* → windows
-check(true)
+val joined = join_path("/tmp", "simple_bootstrap_test")
+check(joined.contains("simple_bootstrap_test"))
+check(is_absolute_path(joined))
 ```
 
 </details>
@@ -128,12 +124,13 @@ check(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# We're running this test, so execution works
-check(true)
+val module = parse_and_build_module("fn add_two(a: i64, b: i64) -> i64:\n    a + b\n", "bootstrap_smoke.spl")
+check(not parser_has_errors())
+check(module.functions.contains("add_two"))
 ```
 
 </details>
@@ -205,16 +202,10 @@ check(result == 42)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-class TestClass:
-    value: i64
-
-    fn get_value() -> i64:
-        self.value
-
 val obj = TestClass(value: 42)
 check(obj.get_value() == 42)
 ```
@@ -223,7 +214,7 @@ check(obj.get_value() == 42)
 
 ### Wrapper Script
 
-#### finds bootstrap binary
+#### finds the unified platform package entry
 
 1. check
 
@@ -231,12 +222,11 @@ check(obj.get_value() == 42)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 1 line folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# If we're running, the wrapper found the binary
-check(true)
+check(file_exists("src/lib/nogc_sync_mut/platform/__init__.spl"))
 ```
 
 </details>
@@ -253,8 +243,8 @@ Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# Test file is being executed with arguments
-check(true)
+val norm = normalize_path("/usr/local/../bin/simple")
+check(norm == "/usr/bin/simple")
 ```
 
 </details>
@@ -271,8 +261,8 @@ Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# Wrapper doesn't crash on invalid input
-check(true)
+val ok = core_frontend_parse_reset("fn broken( -> :\n", "bad_wrapper.spl")
+check(not ok or parser_has_errors())
 ```
 
 </details>
@@ -291,9 +281,9 @@ Runnable source: 3 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-use app.io.file_exists
-# Test that file operations work
-check(true)
+val src_text = file_read_text("src/lib/nogc_sync_mut/platform/__init__.spl")
+check(src_text.contains("pub fn host_os() -> text:"))
+check(src_text.contains("pub fn host_arch() -> text:"))
 ```
 
 </details>
@@ -306,12 +296,17 @@ check(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 7 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# File I/O functionality
-check(true)
+val tmp_path = "/tmp/simple_bootstrap_system_write_test.txt"
+val wrote = file_write(tmp_path, "bootstrap-ok")
+check(wrote)
+check(file_exists(tmp_path))
+val read_back = file_read_text(tmp_path)
+check(read_back == "bootstrap-ok")
+val _deleted = file_delete(tmp_path)
 ```
 
 </details>
@@ -368,18 +363,16 @@ check(path.len() > 0)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 6 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# Extensions should be defined (may be empty on Unix)
 val exe = exe_ext()
 val lib = lib_ext()
-# On Windows, exe_ext() should be ".exe"
-# On Unix, exe_ext() should be ""
-# Just check they are strings (any value is valid)
-check(exe.len() >= 0)
-check(lib.len() > 0)  # Library extension always has a value
+if lib == ".dll":
+    check(exe == ".exe")
+else:
+    check(exe == "" and (lib == ".so" or lib == ".dylib"))
 ```
 
 </details>
@@ -394,12 +387,16 @@ check(lib.len() > 0)  # Library extension always has a value
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 6 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# Build system should be loadable
-check(true)
+val parsed = parse_target_features("+aes,-sha")
+val (flags, err) = parsed
+check(err == "")
+check(flags.len() == 2)
+check(flags[0].name == "aes" and flags[0].enabled)
+check(flags[1].name == "sha" and not flags[1].enabled)
 ```
 
 </details>
@@ -412,12 +409,14 @@ check(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# CLI functionality works
-check(true)
+val parsed = parse_target_features(" +avx2 , -bmi1 ")
+val (flags, err) = parsed
+check(err == "" and flags.len() == 2)
+check(flags[0].name == "avx2")
 ```
 
 </details>
@@ -436,8 +435,8 @@ Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# Parser errors are caught
-check(true)
+val ok = core_frontend_parse_reset("fn (\n", "invalid_bootstrap.spl")
+check(not ok or parser_has_errors())
 ```
 
 </details>
@@ -450,12 +449,14 @@ check(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# Error reporting works
-check(true)
+val parsed = parse_target_features("badflag")
+val (flags, err) = parsed
+check(flags.len() == 0)
+check(err.contains("badflag") and err.contains("must start with"))
 ```
 
 </details>
@@ -470,12 +471,15 @@ check(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 5 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# Startup time < 100ms typical
-check(true)
+val t0 = time_now_unix_micros()
+val module = parse_and_build_module("fn fast_fn() -> i64:\n    1\n", "perf_smoke.spl")
+val elapsed = time_now_unix_micros() - t0
+check(module.functions.contains("fast_fn"))
+check(elapsed >= 0 and elapsed < 5000000)
 ```
 
 </details>
