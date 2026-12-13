@@ -2408,7 +2408,7 @@ fn compile_inline_typed_words_at<M: Module>(
 /// built for runtimes that do not define the new entry. Returns false, and
 /// the ordinary call is emitted, on every other lane.
 /// Record: doc/08_tracking/bug/jit_error_paths_followups_2026-12-03.md (item 1a)
-fn compile_jit_safepoint<M: Module>(ctx: &mut InstrContext<'_, M>, builder: &mut FunctionBuilder) -> bool {
+pub(super) fn compile_jit_safepoint<M: Module>(ctx: &mut InstrContext<'_, M>, builder: &mut FunctionBuilder) -> bool {
     use cranelift_codegen::cursor::{Cursor, FuncCursor};
     if !jit_reports_runtime_errors(ctx) {
         return false;

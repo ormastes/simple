@@ -563,6 +563,9 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         // try_emit_vtable_type_switch (closures_structs.rs)
                         // falls back to rt_method_not_found on a vtable miss.
                         names.insert("rt_method_not_found".to_string());
+                        if matches!(func_name.as_str(), "Array.reduce" | "Array.fold") {
+                            names.insert("rt_typed_f64_at".to_string());
+                        }
                         let method_suffix = func_name.rsplit('.').next().unwrap_or(func_name.as_str());
                         // Same table the method lowering consults, so a method it
                         // routes to `rt_math_*` is always predeclared here.
