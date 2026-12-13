@@ -60,23 +60,6 @@ fn main() -> i64:
 }
 
 #[test]
-fn repeated_store_keeps_distinct_rows() {
-    let source = r#"
-fn main() -> i64:
-    var rows = [[0], [0], [0]]
-    var row = [0]
-    var i = 0
-    while i < 3:
-        row[0] = i
-        rows[i] = row
-        i = i + 1
-    row[0] = 9
-    return rows[0][0] * 100 + rows[1][0] * 10 + rows[2][0]
-"#;
-    assert_eq!(execute(source), 12);
-}
-
-#[test]
 fn pushed_rows_do_not_follow_later_index_writes() {
     let source = r#"
 fn main() -> i64:

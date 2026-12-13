@@ -33,3 +33,4 @@ mod bdd_skip_count;
 mod string_interp_drop_tests;
 mod f64_array_lane;
 mod unit_tuple_no_alloc;
+mod stored_array_copy_tests;

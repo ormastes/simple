@@ -435,9 +435,11 @@ fn f() -> i64:
     );
 }
 
-/// Preserve both saved buffers when a live source changes after the store.
+/// The alias probe: `val saved = st` keeps the Let copy, and `St(output: o)`
+/// copies because `o` is pushed afterwards (`stored_array_copy.rs`, bug
+/// seed_shares_stored_arrays_value_semantics_2026-12-13).
 #[test]
-fn alias_probe_keeps_let_and_struct_snapshots() {
+fn alias_probe_keeps_the_let_copy_and_the_live_store_copy() {
     let src = with_st(
         "fn f() -> i64:
     var st = St(output: [1 as u8, 2 as u8], tag: 0)
@@ -452,9 +454,12 @@ fn alias_probe_keeps_let_and_struct_snapshots() {
     assert_eq!(copies_in(&src, "f"), 2);
 }
 
-/// A live array changed after construction needs exactly one snapshot.
+/// A struct literal built from a `var` that is written afterwards gets a
+/// private copy: arrays are values, so `o.push` must not reach `st.output`
+/// (`stored_array_copy.rs`). An unwritten source keeps aliasing (no copy),
+/// see `stored_array_copy_tests::reused_unwritten_buffer_in_loop_keeps_no_copy`.
 #[test]
-fn struct_literal_from_mutated_local_takes_one_snapshot() {
+fn struct_literal_from_written_local_copies() {
     let src = with_st(
         "fn f() -> i64:
     var o: [u8] = [1 as u8]

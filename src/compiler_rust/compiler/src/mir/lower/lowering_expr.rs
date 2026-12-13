@@ -198,6 +198,12 @@ impl<'a> MirLowerer<'a> {
             && self.struct_return_releases.arg_temp_sources.contains(&key);
         // Todo 1125: the fresh-text receiver of the method call being lowered.
         let text_receiver = matches!(self.fresh_text_receiver, Some((k, None)) if k == key);
+        // An array local stored into a container or rebound, whose source or
+        // new holder may be written in place afterwards (`stored_array_copy.rs`).
+        if !self.stored_array_copies.is_empty() && self.stored_array_copies.contains(&key) {
+            let reg = self.lower_expr_kind(expr)?;
+            return self.copy_stored_array(reg);
+        }
         if !pending && !temp && !arg_temp && !text_receiver {
             return self.lower_expr_kind(expr);
         }

@@ -1,0 +1,639 @@
+//! Value-semantics copies for an array LOCAL stored into a container or
+//! rebound, on every lane that lowers through this MIR.
+//!
+//! Runtime arrays are pointer-represented handles, so `P(arr: a)`, `[a]`,
+//! `{"k": a}`, `Some(a)`, `last = a` and `w[j] = r` stored the handle and a
+//! later `a[1] = 20` showed through the container. The tree-walk interpreter
+//! (`Arc::make_mut`) and Stage 2 copy; this lowering did not.
+//! Bug: doc/08_tracking/bug/seed_shares_stored_arrays_value_semantics_2026-12-13.md
+//!
+//! A copy is never freed on the JIT lane, so a blanket copy at every store
+//! re-creates the leak `array_move::struct_arg_gets_private_buffer` measured
+//! and rejected (`S(buf: b, n: i)` in a loop: 39 MB -> 2.46 GB). Sharing is
+//! only observable when a holder is written IN PLACE while the other one is
+//! still read, so this pre-pass plans a copy only where that may happen:
+//!
+//! * the stored value is an array local `r`, or a field/index place rooted at
+//!   one (`st.data`, `w[0]`; the root is checked), or such a value passed to
+//!   a non-`mut` parameter of an in-module function that keeps it without
+//!   writing it in place (`wrap(a)`; a callee that writes its parameter shares
+//!   the caller's array, as the tree-walk interpreter does); globals keep the
+//!   base behaviour;
+//!   a `push`/`append`/`insert`/`unshift` argument is stored too;
+//! * and either `r` is SYNTACTICALLY written in place after the store in this
+//!   function, or the new holder (the `Let` / assigned local, the root of an
+//!   index-store target or of a `push` receiver) is, while `r` is still
+//!   mentioned or already held by another container.
+//!
+//! A write is POSITIVE only: an index store through the local, a
+//! `MUTATING_METHODS` call on it, or passing it to a `mut` parameter of an
+//! in-module function. Reads, comparisons, captures, returns, stores into
+//! other holders and non-`mut` hand-offs are not writes; sharing that remains
+//! through such escapes is documented as open in the bug doc rather than paid
+//! for with never-freed copies.
+//!
+//! "After" is the rest of the statement list, the rest of every enclosing
+//! list, and the whole body (and `while` condition) of every enclosing loop.
+//! A top-level rebinding of the local (`Let` / `r = ..`) ends the scan of the
+//! list it appears in: the old buffer is no longer reachable through `r`.
+//!
+//! Not planned: a store inside a loop whose source is declared outside that
+//! loop. The copy would be made once per iteration and never freed
+//! (`b[0] = i; st = S(buf: b, n: i)` x65536: 36 MB -> 2.1 GB), so it keeps the
+//! base aliasing until the JIT can free a replaced copy.
+//!
+//! Not planned either: arguments to a `mut` parameter (an alias by contract,
+//! copy-out) or to a callee outside this module (it may declare one).
+
+use std::collections::HashSet;
+
+use super::array_move::{child_stmt_lists, expr_children, stmt_direct_exprs};
+use super::lowering_core::{MirLowerResult, MirLowerer};
+use crate::hir::{HirExpr, HirExprKind, HirStmt, TypeId};
+use crate::mir::effects::CallTarget;
+use crate::mir::instructions::{MirInst, VReg};
+
+/// Builtin array methods that write their receiver in place. Any other
+/// method on an array receiver (`len`, `sum`, `contains`, `map`, ..) reads it.
+const MUTATING_METHODS: &[&str] = &[
+    "push",
+    "pop",
+    "insert",
+    "remove",
+    "remove_at",
+    "clear",
+    "sort",
+    "sort_by",
+    "reverse",
+    "set",
+    "append",
+    "extend",
+    "push_all",
+    "fill",
+    "swap",
+    "truncate",
+    "resize",
+    "retain",
+    "dedup",
+    "shift",
+    "unshift",
+    "splice",
+    "write_span",
+    "drain",
+];
+
+#[derive(Clone, Copy)]
+struct Frame<'h> {
+    /// Statements after the enclosing statement in its list.
+    rest: &'h [HirStmt],
+    /// Body of the enclosing statement when it is a loop (re-run).
+    loop_body: Option<&'h [HirStmt]>,
+    /// `while` condition (re-evaluated).
+    loop_cond: Option<&'h HirExpr>,
+}
+
+pub(super) struct StoredArrayCopyPlanner<'p> {
+    pub is_array: &'p dyn Fn(TypeId) -> bool,
+    /// `reads_param_only(callee, pos, nargs)`.
+    pub ro: &'p dyn Fn(&str, usize, usize) -> bool,
+    /// For `(callee, arg position)` naming a non-`mut` parameter of an in-module
+    /// function with one definition: that body and the parameter's local index.
+    pub callee_param: &'p dyn Fn(&str, usize) -> Option<(&'p [HirStmt], usize)>,
+    /// `(callee, arg position)` names a `mut` parameter of an in-module function.
+    pub mut_param: &'p dyn Fn(&str, usize) -> bool,
+    /// Addresses of the stored value expressions that get `rt_array_copy`.
+    pub out: HashSet<usize>,
+    /// Store sites per source local (pass 1).
+    pub stores: std::collections::HashMap<usize, usize>,
+    pub counting: bool,
+}
+
+/// How a scan looks at one local.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe<'w> {
+    /// Written in place through a path that `Pat`-extends the watched one:
+    /// the stored place (source side) or the store slot (holder side).
+    Changes(&'w [Pat]),
+    /// Mentioned at all.
+    Mentions,
+}
+
+/// One step of a watched place path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pat {
+    Field(usize),
+    Index,
+    /// Any step (a slot whose exact position is not tracked).
+    Any,
+}
+
+impl<'p> StoredArrayCopyPlanner<'p> {
+    pub fn plan(&mut self, body: &[HirStmt]) {
+        // Pass 1 counts the store sites of every source; pass 2 decides.
+        self.counting = true;
+        self.walk_list(body, &mut Vec::new());
+        self.counting = false;
+        self.walk_list(body, &mut Vec::new());
+    }
+
+    fn walk_list<'h>(&mut self, list: &'h [HirStmt], frames: &mut Vec<Frame<'h>>) {
+        for (i, stmt) in list.iter().enumerate() {
+            let rest = &list[i + 1..];
+            self.plan_stmt(stmt, rest, frames);
+            let (loop_body, loop_cond) = match stmt {
+                HirStmt::While { body, condition, .. } => (Some(body.as_slice()), Some(condition)),
+                HirStmt::Loop { body, .. } | HirStmt::For { body, .. } => (Some(body.as_slice()), None),
+                _ => (None, None),
+            };
+            for child in child_stmt_lists(stmt) {
+                frames.push(Frame {
+                    rest,
+                    loop_body,
+                    loop_cond,
+                });
+                self.walk_list(child, frames);
+                frames.pop();
+            }
+        }
+    }
+
+    fn plan_stmt(&mut self, stmt: &HirStmt, rest: &[HirStmt], frames: &[Frame<'_>]) {
+        match stmt {
+            HirStmt::Let {
+                local_index,
+                value: Some(value),
+                ..
+            } => self.plan_expr(value, Some(*local_index), Some(Vec::new()), rest, frames),
+            HirStmt::Assign { target, value } => {
+                let holder = assign_holder(target);
+                if let Some(r) = self.array_local(value) {
+                    // `x = x` creates no second holder.
+                    if holder.is_some() && !is_local(target, r) {
+                        // The holder slot is the target place itself.
+                        let slot = place_pats(target).map(|(_, p)| p).unwrap_or_default();
+                        self.decide(value, r, holder.map(|h| (h, slot)), rest, frames);
+                    }
+                } else {
+                    let prefix = place_pats(target).map(|(_, p)| p);
+                    self.plan_expr(value, holder, prefix, rest, frames);
+                }
+                self.plan_expr(target, None, None, rest, frames);
+            }
+            _ => {
+                for e in stmt_direct_exprs(stmt) {
+                    self.plan_expr(e, None, None, rest, frames);
+                }
+            }
+        }
+    }
+
+    /// Plan the container-literal stores inside `e`. `holder` is the local
+    /// the whole expression is bound to, when known; `prefix` is the place
+    /// path from that holder to `e` (`None` when `e` is not reachable from it
+    /// by a plain path, e.g. a call argument).
+    fn plan_expr(
+        &mut self,
+        e: &HirExpr,
+        holder: Option<usize>,
+        prefix: Option<Vec<Pat>>,
+        rest: &[HirStmt],
+        frames: &[Frame<'_>],
+    ) {
+        let step = |p: &Option<Vec<Pat>>, s: Pat| -> Option<Vec<Pat>> {
+            p.as_ref().map(|p| {
+                let mut p = p.clone();
+                p.push(s);
+                p
+            })
+        };
+        // (child, its place path from the holder) for the slots of a literal.
+        let slots: Vec<(&HirExpr, Option<Vec<Pat>>)> = match &e.kind {
+            HirExprKind::StructInit { fields, .. } => fields
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (f, step(&prefix, Pat::Field(i))))
+                .collect(),
+            HirExprKind::Array(items) => items.iter().map(|v| (v, step(&prefix, Pat::Index))).collect(),
+            HirExprKind::Dict(pairs) => pairs.iter().map(|(_, v)| (v, step(&prefix, Pat::Any))).collect(),
+            HirExprKind::Call { func, args } if is_wrap_ctor(func) => {
+                args.iter().map(|v| (v, step(&prefix, Pat::Any))).collect()
+            }
+            _ => Vec::new(),
+        };
+        for (v, slot) in &slots {
+            if let Some(r) = self.array_local(v) {
+                // An unknown path watches every write below the holder.
+                let slot = slot.clone().unwrap_or_else(|| vec![Pat::Any]);
+                self.decide(v, r, holder.map(|h| (h, slot)), rest, frames);
+            }
+        }
+        // `rows.push(a)`: the receiver becomes a holder of `a`.
+        if let HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } = &e.kind
+        {
+            if (self.is_array)(receiver.ty) && matches!(method.as_str(), "push" | "append" | "insert" | "unshift") {
+                let h = place_pats(receiver).map(|(h, mut p)| {
+                    p.push(Pat::Index);
+                    (h, p)
+                });
+                for v in args {
+                    if let Some(r) = self.array_local(v) {
+                        self.decide(v, r, h.clone(), rest, frames);
+                    }
+                }
+            }
+        }
+        // By-value argument to an in-module callee that may keep it (`wrap(a)`
+        // stores `Some(a)`): copy when the caller writes the source afterwards.
+        // A `mut` parameter is an alias by contract (copy-out), and an unknown
+        // callee may declare one, so neither is copied.
+        let passed: Vec<&HirExpr> = match &e.kind {
+            HirExprKind::Call { func, args } if !is_wrap_ctor(func) => match &func.kind {
+                HirExprKind::Global(callee) => args
+                    .iter()
+                    .enumerate()
+                    .filter(|(pos, _)| !(self.ro)(callee, *pos, args.len()) && self.callee_keeps_param(callee, *pos))
+                    .map(|(_, a)| a)
+                    .collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        for v in &passed {
+            if let Some(r) = self.array_local(v) {
+                self.decide(v, r, None, rest, frames);
+            }
+        }
+        // Lambda / block bodies are not planned (status quo there).
+        if matches!(
+            e.kind,
+            HirExprKind::Lambda { .. } | HirExprKind::Block(_) | HirExprKind::UnsafeBlock { .. }
+        ) {
+            return;
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        for c in children {
+            let child_prefix = slots
+                .iter()
+                .find(|(v, _)| std::ptr::eq(*v, c))
+                .and_then(|(_, p)| p.clone());
+            self.plan_expr(c, holder, child_prefix, rest, frames);
+        }
+    }
+
+    fn decide(
+        &mut self,
+        v: &HirExpr,
+        r: usize,
+        holder: Option<(usize, Vec<Pat>)>,
+        rest: &[HirStmt],
+        frames: &[Frame<'_>],
+    ) {
+        if self.counting {
+            *self.stores.entry(r).or_insert(0) += 1;
+            return;
+        }
+        // A store inside a loop of a source declared outside it would make
+        // one never-freed copy per iteration (`b[0] = i; st = S(buf: b)`
+        // x65536: 36 MB -> 2.1 GB). Keep the base aliasing there (open).
+        if frames
+            .iter()
+            .any(|f| f.loop_body.is_some_and(|body| !declares(body, r)))
+        {
+            return;
+        }
+        let src = place_pats(v).map(|(_, p)| p).unwrap_or_default();
+        let copy = self.after(r, Probe::Changes(&src), rest, frames)
+            || holder
+                .as_ref()
+                .is_some_and(|(h, slot)| *h != r && self.after(*h, Probe::Changes(slot), rest, frames))
+                && (self.after(r, Probe::Mentions, rest, frames)
+                    // `val p = P(arr: a); b = a; b[0] = 9`: another container
+                    // already holds the buffer the new holder writes.
+                    || self.stores.get(&r).is_some_and(|n| *n >= 2));
+        if copy {
+            self.out.insert(v as *const HirExpr as usize);
+        }
+    }
+
+    /// The callee keeps its parameter without writing it in place. A callee
+    /// that writes it shares the caller's array, as the tree-walk interpreter
+    /// does (`fn set_at(data, i, v): data[i] = v` is seen by the caller).
+    fn callee_keeps_param(&self, callee: &str, pos: usize) -> bool {
+        (self.callee_param)(callee, pos).is_some_and(|(body, idx)| !self.scan_list(body, idx, Probe::Changes(&[])))
+    }
+
+    /// An array-typed local, or a field/index place rooted at a local (`st.data`,
+    /// `w[0]`): the root local is what later writes are checked against.
+    fn array_local(&self, v: &HirExpr) -> Option<usize> {
+        if !(self.is_array)(v.ty) {
+            return None;
+        }
+        match v.kind {
+            HirExprKind::Local(r) => Some(r),
+            HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } => root_local(v),
+            _ => None,
+        }
+    }
+
+    fn after(&self, r: usize, probe: Probe<'_>, rest: &[HirStmt], frames: &[Frame<'_>]) -> bool {
+        if self.scan_list(rest, r, probe) {
+            return true;
+        }
+        for f in frames.iter().rev() {
+            if let Some(body) = f.loop_body {
+                if f.loop_cond.is_some_and(|c| self.expr_hits(c, r, probe)) || self.scan_list(body, r, probe) {
+                    return true;
+                }
+            }
+            if self.scan_list(f.rest, r, probe) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Scan `list` in order; a top-level rebinding of `r` ends it.
+    fn scan_list(&self, list: &[HirStmt], r: usize, probe: Probe<'_>) -> bool {
+        for stmt in list {
+            let rebinds = match stmt {
+                HirStmt::Let { local_index, .. } => *local_index == r,
+                HirStmt::Assign { target, .. } => matches!(target.kind, HirExprKind::Local(t) if t == r),
+                _ => false,
+            };
+            // The rebinding's own value is evaluated before it takes effect.
+            if self.stmt_hits(stmt, r, probe) {
+                return true;
+            }
+            if rebinds {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn stmt_hits(&self, stmt: &HirStmt, r: usize, probe: Probe<'_>) -> bool {
+        match stmt {
+            HirStmt::Let { value, .. } => match value {
+                // `val b = r` copies (or moves a dead `r`): not a write.
+                Some(v) if is_local(v, r) => probe == Probe::Mentions,
+                Some(v) => self.expr_hits(v, r, probe),
+                None => false,
+            },
+            HirStmt::Assign { target, value } => {
+                if let Probe::Changes(watch) = probe {
+                    // A write strictly below the watched place writes its buffer.
+                    if place_pats(target)
+                        .is_some_and(|(t, w)| t == r && w.len() > watch.len() && pats_prefix(watch, &w))
+                    {
+                        return true;
+                    }
+                }
+                let target_hits = match &target.kind {
+                    HirExprKind::Local(_) => false,
+                    _ => self.place_hits(target, r, probe),
+                };
+                let value_hits = if is_local(value, r) {
+                    // A store of `r` is planned on its own.
+                    probe == Probe::Mentions
+                } else {
+                    self.expr_hits(value, r, probe)
+                };
+                target_hits || value_hits
+            }
+            HirStmt::For { iterable, body, .. } => {
+                let iter_hits = if is_local(iterable, r) {
+                    probe == Probe::Mentions
+                } else {
+                    self.expr_hits(iterable, r, probe)
+                };
+                iter_hits || self.scan_list(body, r, probe)
+            }
+            _ => {
+                stmt_direct_exprs(stmt).into_iter().any(|e| self.expr_hits(e, r, probe))
+                    || child_stmt_lists(stmt).into_iter().any(|l| self.scan_list(l, r, probe))
+            }
+        }
+    }
+
+    /// The index/receiver sub-expressions of an assignment target.
+    fn place_hits(&self, target: &HirExpr, r: usize, probe: Probe<'_>) -> bool {
+        match &target.kind {
+            HirExprKind::Index { receiver, index } => {
+                self.place_hits(receiver, r, probe) || self.expr_hits(index, r, probe)
+            }
+            HirExprKind::FieldAccess { receiver, .. } => self.place_hits(receiver, r, probe),
+            HirExprKind::Local(x) => probe == Probe::Mentions && *x == r,
+            _ => self.expr_hits(target, r, probe),
+        }
+    }
+
+    fn expr_hits(&self, e: &HirExpr, r: usize, probe: Probe<'_>) -> bool {
+        if probe == Probe::Mentions {
+            return mentions(e, r);
+        }
+        // POSITIVE mutation only: reads, comparisons, captures, returns,
+        // stores into other holders and non-`mut` hand-offs are not writes.
+        match &e.kind {
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if root_local(receiver) == Some(r) => {
+                let deep = matches!(probe, Probe::Changes(watch)
+                    if place_pats(receiver).is_some_and(|(_, w)| pats_prefix(watch, &w)));
+                deep && MUTATING_METHODS.contains(&method.as_str()) || args.iter().any(|a| self.expr_hits(a, r, probe))
+            }
+            HirExprKind::Call { func, args }
+                if matches!(&func.kind, HirExprKind::Global(callee)
+                if args.iter().enumerate().any(|(pos, a)| {
+                    root_local(a) == Some(r)
+                            && !is_scalar(a.ty)
+                            && matches!(probe, Probe::Changes(watch)
+                                if place_pats(a).is_some_and(|(_, w)| pats_prefix(watch, &w) || pats_prefix(&w, watch)))
+                            && (self.mut_param)(callee, pos)
+                })) =>
+            {
+                true
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                stmts.iter().any(|s| self.stmt_hits(s, r, probe))
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().any(|c| self.expr_hits(c, r, probe))
+            }
+        }
+    }
+}
+
+impl<'a> MirLowerer<'a> {
+    /// The stored array-local values in `body` that need a private copy.
+    pub(super) fn plan_stored_array_copies(&self, body: &[HirStmt]) -> HashSet<usize> {
+        let Some(registry) = self.type_registry else {
+            return HashSet::new();
+        };
+        let is_array = |ty: TypeId| registry.get_array_element(ty).is_some();
+        let summary = &self.borrow_summary;
+        let ro = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
+        let callee_param = |callee: &str, pos: usize| -> Option<(&[HirStmt], usize)> {
+            if self.private_dup_overloads.contains_key(callee) {
+                return None;
+            }
+            let f = self.hir_functions_by_name.get(callee)?;
+            let (idx, p) = f.params.iter().enumerate().filter(|(_, p)| p.name != "self").nth(pos)?;
+            (!p.is_mutable()).then_some((f.body.as_slice(), idx))
+        };
+        let mut_param = |callee: &str, pos: usize| {
+            !self.private_dup_overloads.contains_key(callee)
+                && self.hir_functions_by_name.get(callee).is_some_and(|f| {
+                    f.params
+                        .iter()
+                        .filter(|p| p.name != "self")
+                        .nth(pos)
+                        .is_some_and(|p| p.is_mutable())
+                })
+        };
+        let mut planner = StoredArrayCopyPlanner {
+            is_array: &is_array,
+            ro: &ro,
+            callee_param: &callee_param,
+            mut_param: &mut_param,
+            out: HashSet::new(),
+            stores: Default::default(),
+            counting: false,
+        };
+        planner.plan(body);
+        planner.out
+    }
+
+    /// `rt_array_copy` of a stored array local planned above.
+    pub(super) fn copy_stored_array(&mut self, value: VReg) -> MirLowerResult<VReg> {
+        self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: CallTarget::from_name("rt_array_copy"),
+                args: vec![value],
+            });
+            dest
+        })
+    }
+}
+
+/// `r` is bound inside `list` (a `Let`, or a `for` pattern local).
+fn declares(list: &[HirStmt], r: usize) -> bool {
+    list.iter().any(|s| {
+        matches!(s, HirStmt::Let { local_index, .. } if *local_index == r)
+            || matches!(s, HirStmt::For { pattern_local: Some(p), .. } if *p == r)
+            || child_stmt_lists(s).into_iter().any(|l| declares(l, r))
+    })
+}
+
+/// An assignment target that writes INTO a buffer (`a[i] = v`, `st.xs[i] = v`);
+/// a field-only target (`st.xs = v`) replaces the field and leaves the old
+/// buffer alone.
+/// The root local of a place and its steps (`st.log[0]` -> `st`, [Field, Index]).
+fn place_pats(e: &HirExpr) -> Option<(usize, Vec<Pat>)> {
+    match &e.kind {
+        HirExprKind::Local(x) => Some((*x, Vec::new())),
+        HirExprKind::FieldAccess { receiver, field_index } => place_pats(receiver).map(|(r, mut p)| {
+            p.push(Pat::Field(*field_index));
+            (r, p)
+        }),
+        HirExprKind::Index { receiver, .. } => place_pats(receiver).map(|(r, mut p)| {
+            p.push(Pat::Index);
+            (r, p)
+        }),
+        _ => None,
+    }
+}
+
+/// `watch` is a prefix of `path` (`Any` matches any step).
+fn pats_prefix(watch: &[Pat], path: &[Pat]) -> bool {
+    watch.len() <= path.len()
+        && watch
+            .iter()
+            .zip(path)
+            .all(|(a, b)| *a == Pat::Any || *b == Pat::Any || a == b)
+}
+
+fn is_scalar(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        TypeId::BOOL
+            | TypeId::I8
+            | TypeId::I16
+            | TypeId::I32
+            | TypeId::I64
+            | TypeId::U8
+            | TypeId::U16
+            | TypeId::U32
+            | TypeId::U64
+            | TypeId::F32
+            | TypeId::F64
+            | TypeId::STRING
+    )
+}
+
+fn is_local(e: &HirExpr, r: usize) -> bool {
+    matches!(e.kind, HirExprKind::Local(x) if x == r)
+}
+
+/// `Some(..)` / `Ok(..)` / `Err(..)`, bare or `Option::`/`Result::` qualified.
+fn is_wrap_ctor(func: &HirExpr) -> bool {
+    match &func.kind {
+        HirExprKind::Global(name) => matches!(
+            name.as_str(),
+            "Some"
+                | "Ok"
+                | "Err"
+                | "Option::Some"
+                | "Option.Some"
+                | "Result::Ok"
+                | "Result.Ok"
+                | "Result::Err"
+                | "Result.Err"
+        ),
+        _ => false,
+    }
+}
+
+/// The local an assignment stores into: the target itself, or the root of an
+/// index-store target. Field stores already copy (`lowering_stmt.rs`).
+fn assign_holder(target: &HirExpr) -> Option<usize> {
+    match &target.kind {
+        HirExprKind::Local(t) => Some(*t),
+        HirExprKind::Index { .. } => root_local(target),
+        _ => None,
+    }
+}
+
+fn root_local(e: &HirExpr) -> Option<usize> {
+    match &e.kind {
+        HirExprKind::Local(x) => Some(*x),
+        HirExprKind::Index { receiver, .. } | HirExprKind::FieldAccess { receiver, .. } => root_local(receiver),
+        _ => None,
+    }
+}
+
+fn mentions(e: &HirExpr, r: usize) -> bool {
+    if is_local(e, r) {
+        return true;
+    }
+    if let HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } = &e.kind {
+        return stmts.iter().any(|s| stmt_mentions(s, r));
+    }
+    let mut children = Vec::new();
+    expr_children(e, &mut children);
+    children.into_iter().any(|c| mentions(c, r))
+}
+
+fn stmt_mentions(stmt: &HirStmt, r: usize) -> bool {
+    matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
+        || stmt_direct_exprs(stmt).into_iter().any(|e| mentions(e, r))
+        || child_stmt_lists(stmt)
+            .into_iter()
+            .any(|l| l.iter().any(|s| stmt_mentions(s, r)))
+}

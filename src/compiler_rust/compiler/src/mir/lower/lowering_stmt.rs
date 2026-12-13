@@ -196,33 +196,6 @@ impl<'a> MirLowerer<'a> {
         Ok(())
     }
 
-    /// Container entries can be changed through either the original binding
-    /// or a nested destination. Fresh expressions already supply a buffer.
-    pub(super) fn snapshot_stored_array(&mut self, value: &HirExpr, reg: VReg) -> MirLowerResult<VReg> {
-        if !Self::hir_expr_is_place(&value.kind)
-            || self.type_registry.and_then(|tr| tr.get_array_element(value.ty)).is_none()
-        {
-            return Ok(reg);
-        }
-        self.with_func(|func, current_block| {
-            let dest = func.new_vreg();
-            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
-                dest: Some(dest),
-                target: CallTarget::from_name("rt_array_copy"),
-                args: vec![reg],
-            });
-            dest
-        })
-    }
-
-    pub(super) fn snapshot_written_array(&mut self, value: &HirExpr, reg: VReg) -> MirLowerResult<VReg> {
-        if matches!(value.kind, HirExprKind::Local(i) if self.array_move_sites.written_arrays.contains(&i)) {
-            self.snapshot_stored_array(value, reg)
-        } else {
-            Ok(reg)
-        }
-    }
-
     /// True when a HIR expression may evaluate to an existing PLACE -- either a
     /// direct place read (local/global/field/index) or a control-flow / block
     /// wrapper whose value branches/tail can return one (`if`, `let-in` /
@@ -1157,9 +1130,10 @@ impl<'a> MirLowerer<'a> {
 
                     // Index assignment: arr[i] = value -> rt_index_set call
                     HirExprKind::Index { receiver, index } => {
-                        let val_reg = self.snapshot_stored_array(value, val_reg)?;
-                        let receiver_reg = self.lower_expr(receiver)?;
+                        // Key before container (Stage 2 order): a key that rebinds
+                        // the container (`g[bump()] = 1`) stores into the new array.
                         let index_reg = self.lower_expr(index)?;
+                        let receiver_reg = self.lower_expr(receiver)?;
 
                         let is_u8_array_set = matches!(
                             index.ty,
@@ -1678,14 +1652,6 @@ impl<'a> MirLowerer<'a> {
                         // Bug jit_struct_assignment_aliases_not_copies: `b = a`
                         // re-assignment of an existing value-struct PLACE must
                         // copy, mirroring the Let arm's site G.
-                        // A rebind can be observed through either side.
-                        let store_val = if matches!(target.kind, HirExprKind::Local(i)
-                            if self.array_move_sites.written_arrays.contains(&i))
-                        {
-                            self.snapshot_stored_array(value, store_val)?
-                        } else {
-                            self.snapshot_written_array(value, store_val)?
-                        };
                         let copy_ty = if target.ty == TypeId::ANY { ty } else { target.ty };
                         let store_val = if Self::hir_expr_is_place(&value.kind) {
                             self.copy_if_value_type(store_val, copy_ty)?
