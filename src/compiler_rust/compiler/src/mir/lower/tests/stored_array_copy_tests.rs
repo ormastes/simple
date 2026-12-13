@@ -694,3 +694,51 @@ fn holder_name_blowup_falls_back_to_copy() {
     assert_eq!(copies_in(&src, "f"), 1);
     assert!(started.elapsed().as_secs() < 30, "planning must stay bounded");
 }
+
+/// Holder paths longer than 8 steps leave `holder_names` partial, so the
+/// store is copied (bug seed_stored_array_planner_holder_names_blowup_2026-12-13).
+/// Values are pinned by the JIT twins in `tests/stored_array_values.rs`.
+const LONG_PATH_VIA_Q: &str = "fn f() -> i64:
+    var a = [1, 2, 3]
+    val rows = [a]
+    var q = [[0, 0]]
+    var l = [[[[[[[[[[0, 0]]]]]]]]]]
+    var i = 0
+    while i < 2:
+        l = [[[[[[[[q]]]]]]]]
+        var m = l[0][0][0][0][0][0][0][0]
+        m[0][1] = 5
+        l = [[[[[[[[rows]]]]]]]]
+        q = rows
+        i = i + 1
+    a[1]
+";
+
+const LONG_PATH_NO_Q: &str = "fn f() -> i64:
+    var a = [1, 2, 3]
+    val rows = [a]
+    var l = [[[[[[[[[[0, 0]]]]]]]]]]
+    var i = 0
+    while i < 2:
+        var m = l[0][0][0][0][0][0][0][0]
+        m[0][1] = 5
+        l = [[[[[[[[rows]]]]]]]]
+        i = i + 1
+    a[1]
+";
+
+const DEEP_STORE_SLOT: &str = "fn f() -> i64:
+    var a = [1, 2, 3]
+    var x = [[[[[[[[[a]]]]]]]]]
+    x[0][0][0][0][0][0][0][0][0][1] = 5
+    a[1]
+";
+
+#[test]
+fn long_holder_paths_copy_the_store() {
+    // Measured before the partial-set fix: 5, 2 and 0 (a store left uncopied
+    // in the last two; the first was already fixed by forgetting `seen`).
+    assert_eq!(copies_in(LONG_PATH_VIA_Q, "f"), 5);
+    assert_eq!(copies_in(LONG_PATH_NO_Q, "f"), 3);
+    assert_eq!(copies_in(DEEP_STORE_SLOT, "f"), 1);
+}

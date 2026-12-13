@@ -314,22 +314,24 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             return;
         }
         let src = place_pats(v).map(|(_, p)| p).unwrap_or_default();
+        // The cheap liveness test runs before the holder-name fixpoint.
         let copy = self.after(r, Probe::Changes(&src, false), rest, frames)
-            || holder.as_ref().is_some_and(|(h, slot)| {
-                // The holder, or a name it is later bound to (`rows2 = rows`,
-                // `var al = st`: a shallow copy shares what it holds), is
-                // written below the slot.
-                *h != r
-                    && holder_names(*h, slot, rest, frames).map_or(true, |names| {
-                        names
-                            .into_iter()
-                            .any(|(n, s)| self.after(n, Probe::Changes(&s, true), rest, frames))
-                    })
-            }) && (r < self.param_count
-                    || self.after(r, Probe::Mentions, rest, frames)
-                    // `val p = P(arr: a); b = a; b[0] = 9`: another container
-                    // already holds the buffer the new holder writes.
-                    || self.stores.get(&r).is_some_and(|n| *n >= 2));
+            || (r < self.param_count
+                || self.after(r, Probe::Mentions, rest, frames)
+                // `val p = P(arr: a); b = a; b[0] = 9`: another container
+                // already holds the buffer the new holder writes.
+                || self.stores.get(&r).is_some_and(|n| *n >= 2))
+                && holder.as_ref().is_some_and(|(h, slot)| {
+                    // The holder, or a name it is later bound to (`rows2 = rows`,
+                    // `var al = st`: a shallow copy shares what it holds), is
+                    // written below the slot.
+                    *h != r
+                        && holder_names(*h, slot, rest, frames).map_or(true, |names| {
+                            names
+                                .into_iter()
+                                .any(|(n, s)| self.after(n, Probe::Changes(&s, true), rest, frames))
+                        })
+                });
         if copy {
             self.out.insert(v as *const HirExpr as usize);
         }
@@ -693,7 +695,8 @@ const MAX_HOLDER_NAMES: usize = 256;
 ///   -> `slot_m` and `[Any] ++ slot_m` (it may return `m` or wrap it).
 /// A fixpoint over rebinding chains (`r2 = rows; r3 = r2`).
 ///
-/// `None` when the set outgrows [`MAX_HOLDER_NAMES`]: the caller then copies,
+/// `None` when a tracked path exceeds 8 steps (the set would be partial) or
+/// the set outgrows [`MAX_HOLDER_NAMES`]: the caller then copies,
 /// the pre-planner behaviour. A long method body whose locals all derive from
 /// `self` grew the set without bound and `add` deduped it linearly, so one
 /// 1,745-line function never finished planning (Stage 2 timeout,
@@ -708,8 +711,16 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
         out.extend_from_slice(p);
         out
     }
-    /// Slots a value `v` holds, given the tracked set.
+    /// Slots a value `v` holds, given the tracked set, without duplicates: a
+    /// call yields `p` and `[Any] ++ p`, so nested calls would otherwise
+    /// double the list at every level.
     fn held(v: &HirExpr, set: &Set) -> Vec<Vec<Pat>> {
+        let mut out = held_raw(v, set);
+        let mut uniq = HashSet::new();
+        out.retain(|p| uniq.insert(p.clone()));
+        out
+    }
+    fn held_raw(v: &HirExpr, set: &Set) -> Vec<Vec<Pat>> {
         if is_scalar(v.ty) {
             return Vec::new();
         }
@@ -775,6 +786,9 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
     }
     fn walk(list: &[HirStmt], set: &mut Set, seen: &mut HashSet<(usize, Vec<Pat>)>) {
         for s in list {
+            if set.len() > MAX_HOLDER_NAMES {
+                return;
+            }
             match s {
                 HirStmt::Let {
                     local_index,
@@ -812,8 +826,13 @@ fn holder_names(h: usize, slot: &[Pat], rest: &[HirStmt], frames: &[Frame<'_>]) 
             return None;
         }
         // Bound the path growth of self-feeding chains (`x = [x]` in a loop).
-        // `seen` keeps dropped paths so they are not re-added each round.
+        // A dropped path leaves the set partial, and a partial set would read
+        // as "no write": give up instead, so the caller copies.
+        let tracked = set.len();
         set.retain(|(_, p)| p.len() <= 8);
+        if set.len() != tracked {
+            return None;
+        }
         if set.len() == before {
             return Some(set);
         }

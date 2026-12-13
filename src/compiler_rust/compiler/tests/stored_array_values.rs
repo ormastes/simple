@@ -184,3 +184,57 @@ fn main() -> i64:
     let hir = lowerer.lower_module(&ast).expect("HIR");
     assert_eq!(execute_hir(hir), 19);
 }
+
+/// Holder paths longer than 8 steps (bug
+/// seed_stored_array_planner_holder_names_blowup_2026-12-13): `m` aliases
+/// `rows`, whose first element is `a`, so writing `m[0][1]` must not reach `a`.
+#[test]
+fn long_holder_path_through_loop_keeps_source_value() {
+    let source = r#"
+fn main() -> i64:
+    var a = [1, 2, 3]
+    val rows = [a]
+    var q = [[0, 0]]
+    var l = [[[[[[[[[[0, 0]]]]]]]]]]
+    var i = 0
+    while i < 2:
+        l = [[[[[[[[q]]]]]]]]
+        var m = l[0][0][0][0][0][0][0][0]
+        m[0][1] = 5
+        l = [[[[[[[[rows]]]]]]]]
+        q = rows
+        i = i + 1
+    a[1]
+"#;
+    assert_eq!(execute(source), 2);
+}
+
+#[test]
+fn long_holder_path_without_second_source_keeps_source_value() {
+    let source = r#"
+fn main() -> i64:
+    var a = [1, 2, 3]
+    val rows = [a]
+    var l = [[[[[[[[[[0, 0]]]]]]]]]]
+    var i = 0
+    while i < 2:
+        var m = l[0][0][0][0][0][0][0][0]
+        m[0][1] = 5
+        l = [[[[[[[[rows]]]]]]]]
+        i = i + 1
+    a[1]
+"#;
+    assert_eq!(execute(source), 2);
+}
+
+#[test]
+fn store_slot_deeper_than_eight_keeps_source_value() {
+    let source = r#"
+fn main() -> i64:
+    var a = [1, 2, 3]
+    var x = [[[[[[[[[a]]]]]]]]]
+    x[0][0][0][0][0][0][0][0][0][1] = 5
+    a[1]
+"#;
+    assert_eq!(execute(source), 2);
+}
