@@ -4,7 +4,7 @@
 - **Found:** 2026-12-13, lanes sub4 push / seedab / me-topup
 - **Component:** Stage 2 compiler (compiled-in MIR lowering), bootstrap gate
   `scripts/check/check-bootstrap-stage2-struct-receiver.shs`
-- **Status:** open (cause not isolated; gate now bounded)
+- **Status:** fixed (cause isolated 2026-12-14; fix `e3f0d9df087`; verification below)
 
 ## Symptom
 
@@ -82,3 +82,83 @@ never ends. Concurrency only raises the hit rate, through memory pressure or
 page-content variance.
 
 Next step: catch a spinning copy as a gdb child while 3 peers run, and sample `bt`.
+
+## Root cause (2026-12-14)
+
+A use-after-free of the custom-primitive registry `custom_primitive_names`
+(`src/compiler/10.frontend/core/types.spl:781`). Two commits combine:
+
+1. **Latent defect, since `53afb8c62cb` (2026-10-16).** `type_pools_promote_hir_owners`
+   (`types.spl:1917` before the fix) promoted each registry through a one-element
+   array literal: `_type_pool_promote_root_text([custom_primitive_names])`, then
+   `rt_array_free(root)`. This is correct only while the literal aliases the registry.
+2. **Trigger, seed commit `36070c45cdf` (#16705, 2026-12-13 17:26).**
+   `snapshot_stored_array` (`src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs:201`,
+   called from `lowering_expr_collection.rs:454`) makes the seed emit `rt_array_copy` for
+   every array-typed place stored in an array literal. The seed compiles Stage 2, so in
+   Stage 2 the literal now holds a copy. The copy is promoted and the real registry stays
+   stamped with the parser's transient scope.
+
+`driver_end_transient_parse_scope` (`src/compiler/80.driver/driver_source_parse_support.spl:431`)
+then frees the registry, and the module global keeps the dead handle. The next reader is
+`custom_primitive_find` (`types.spl:951`), reached from
+`mir_method_receiver_is_handle_word_v1` (`src/compiler/50.mir/_MirLowering/module_lowering.spl:168`)
+in `prescan_one_function_v1`. Its loop `while i < custom_primitive_names.len()` reads the
+length from whatever now occupies the freed header; each `rt_array_get` fails the heap
+registry check and yields nil, so the loop only ends when `i` reaches that value.
+
+This explains every observed outcome:
+
+| Freed slot now holds | `len` read | Outcome |
+|---|---|---|
+| nothing new (frontend cache warm, few allocations) | the old length | pass in 5 s |
+| a small heap object or zeros | small or 0 | pass |
+| an array buffer of tagged pointers | 412,152,657 | "slow": about 120 s |
+| text bytes (paths, sha256 hex from cache manifests) | about 7e18 | spins forever |
+
+The hit rate follows allocation volume after the free, which is why a cold cache scope
+and concurrent copies raise it and ASLR does not matter. `stage2_5fc6704` never hung
+because its seed predates `36070c45cdf`.
+
+## Evidence
+
+Harness and logs: `~/.claude/handover/sub4-20261213/hang/rootcause/`. All runs are
+`stage2_3a326b0_probehang` launched as a gdb child, 4 at a time, a fresh
+`SIMPLE_CACHE_SCOPE` per copy, SIGINT after 20–40 s.
+
+- 73 of 96 runs spun. Every backtrace is the same (`spin_bt_r_0_1.log`, `spin_bt_r_1_1.log`):
+  `rt_array_get` ← `custom_primitive_is_name` ← `mir_method_receiver_is_handle_word_v1`
+  ← `MirLowering.prescan_one_function_v1` ← `prescan_module_functions_v1`
+  ← `prescan_module_struct_names` ← `CompilerDriver.lower_to_mir_with_target_context`.
+- At the stop, the handle in `custom_primitive_names` points at memory that is not an
+  array header: `0x1898f311 0x1898f351 …` (`spin1.txt`), or ASCII such as
+  `src/app/llm_caret/claude_full/br` (`spin_ascii_header_*.log`).
+- At entry to `prescan_module_struct_names` the old binary's handle is a registered live
+  array (`len 0, cap 16`) in 3 of 3 runs. The new binary's handle address holds a
+  different object each run (an unrelated 12-element array, a non-array object, zeros)
+  and was unregistered in 1 of 3 (`prescan_entry_{old,new}_*.log`).
+- Disassembly of `type_pools_promote_hir_owners`: the old binary calls
+  `rt_array_new, rt_array_push_i64_raw, rt_transient_heap_promote, rt_array_free` per
+  registry; the new one calls `rt_array_copy` first.
+- No segfault was captured in these 96 runs. The earlier rc 139 fits the same stale
+  handle (a reused slot that passes the header check and yields a non-text element), but
+  that path has no backtrace.
+
+## Fix
+
+`e3f0d9df087` (already on `release/1.0.0`, found independently by another session on the
+same binary; tracking row `stage2_prescan_hang_array_literal_promote_root_copy_2026-12-13`)
+passes the registry handle itself to `rt_transient_heap_promote`, with no literal, in
+`types.spl`, `_Ast/decl_nodes.spl`, `_ParserDecls/enum_module_body.spl` and
+`_ParserDecls/extend_decls.spl`. None of the hanging binaries contain it.
+`c1f908a9197` also replaced the seed's unconditional snapshot with write-analysed copies.
+The remaining literal-wrapped promote sites (`provider_metadata.spl:278`,
+`switch_operators_calls.spl:187`, `ast_coverage_inventory.spl:68`) wrap Dict or text
+values, which the snapshot never copied.
+
+Regression test: `STAGE2_RECEIVER_STRESS_COPIES=4 sh
+scripts/check/check-bootstrap-stage2-struct-receiver.shs <stage2> <runtime> <target> <backend>`
+runs receiver-only probes 4 at a time for 3 rounds, each in a fresh cache scope and bounded
+by `STAGE2_RECEIVER_STRESS_TIMEOUT_SECONDS`. The unit-level check is
+`test/01_unit/compiler/frontend/flat_type_pool_scope_owner_spec.spl` (3 of 3 pass at this
+head).
