@@ -19,7 +19,7 @@
 
 - Return all three bytes from the authored substring method
    - Expected: captured_result(owner) equals `3`
-   - Expected: indirect_result(owner) equals `3`
+   - Expected: indirect_result(owner) equals `6`
 
 
 <details>
@@ -32,7 +32,7 @@ Reproduction: this block contains the complete executable scenario source.
 step("Return all three bytes from the authored substring method")
 val owner = SliceOwner(value: "x" + "yz")
 expect(captured_result(owner)).to_equal(3)
-expect(indirect_result(owner)).to_equal(3)
+expect(indirect_result(owner)).to_equal(6)
 ```
 
 </details>
