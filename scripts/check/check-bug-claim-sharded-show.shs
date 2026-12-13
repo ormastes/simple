@@ -38,10 +38,16 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 contains() { grep -Fq -- "$2" "$1" || fail "$1 lacks $2"; }
 no_temporary_state() {
     [ ! -e "$BUG_CLAIM_DB.lock" ] || fail "claim lock leaked"
-    [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ] || fail "merged/work temporary files leaked"
+    leftover=$(find "$TMPDIR" -mindepth 1 -print -quit) || fail "cannot inspect temporary files"
+    [ -z "$leftover" ] || fail "merged/work temporary files leaked"
     cmp -s "$BUG_CLAIM_DB" "$fixture/legacy.before" || fail "legacy database changed"
 }
 
+if (TMPDIR="$fixture/missing"; no_temporary_state) 2>"$fixture/missing.log"; then
+    fail "accepted a missing temporary directory"
+fi
+contains "$fixture/missing.log" 'cannot inspect temporary files'
+checked=0
 for bug in ACTIVE LEGACY; do
     rc=0
     sh "$CLAIM" show "$bug" --intent for_fixing --session fixture/owner > "$fixture/$bug.show" 2>&1 || rc=$?
@@ -59,6 +65,7 @@ for bug in ACTIVE LEGACY; do
     contains "$fixture/$bug.show" 'state=fixing session=fixture/owner'
     [ -f "$fixture/db/$bug.sdn" ] || fail "claim shard missing"
     no_temporary_state
+    checked=$((checked + 1))
 done
 contains "$fixture/ACTIVE.show" 'ACTIVE, 2, "Real temporary shard"'
 contains "$fixture/ACTIVE.show" 'ACTIVE, unknown, windows, candidate, fixture'
@@ -91,4 +98,5 @@ sh "$CLAIM" status ACTIVE > "$fixture/released.status"
 contains "$fixture/released.status" 'state=released'
 contains "$fixture/released.status" 'status=open'
 no_temporary_state
-echo 'PASS: sharded claim-and-show, both tables, details, refresh, refusal, read-only, release and cleanup'
+[ "$checked" -eq 2 ] || fail "nothing was checked for one or both claim tables"
+echo "PASS: $checked tables checked, sharded claim-and-show, both tables, details, refresh, refusal, read-only, release and cleanup"

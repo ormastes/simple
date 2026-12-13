@@ -387,3 +387,17 @@ valid defaults under inherited path overrides. It now isolates defaults,
 requires an unambiguous value per checked field and checks refusal status.
 The seven cases in test/01_unit/scripts/simpleos_build_and_atomic_guards_test.shs
 passed, including real host and cross compiler probes. Wider census open.
+
+## 2026-12-14 Inventory errors and focused fixture selection
+
+TODO 1277 has 29 remaining findings outside the 37-entry baseline, down
+from 34. The baseline is unchanged. Comment-policy checks now distinguish
+an empty change set (SKIP) from failed Git discovery. Differential checks
+validate selected paths and manifest row counts. Nine comment-policy cases
+and five differential inventory cases passed. The differential fixture
+checks discovery with a stub driver and makes no compiler parity claim.
+
+Phase 4 scheduling fixtures rejected partial discovery and counted six
+regular receipt files. The sharded claim test checked both tables and
+rejected a missing temporary directory. The focused shard harness passed
+with an explicit tracked entry after its obsolete fallback was removed.

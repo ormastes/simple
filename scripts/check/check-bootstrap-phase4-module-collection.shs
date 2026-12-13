@@ -59,8 +59,17 @@ run_case() {
 row() {
   grep -q "entry=src/$1.spl|result=$2|status=$3|" "$summary" || die "missing $1 $2/$3 in $case_dir"
 }
+# Count regular files only. An empty calls directory is required for some
+# refusal cases, so distinguish it from a failed or partial traversal.
+fixture_count() (
+  find "$@" -type f -exec sh -c 'for path do printf x || exit 1; done' sh {} + >"$scratch/count.bytes" || exit 2
+  wc -c <"$scratch/count.bytes"
+)
+if (find() { printf xxx; return 1; }; fixture_count "$scratch") >/dev/null; then
+  die 'accepted a partial fixture inventory'
+fi
 calls() {
-  actual_calls=$(find "$case_dir/calls" -type f | wc -l | tr -d ' ')
+  actual_calls=$(fixture_count "$case_dir/calls") || die "cannot inventory $case_dir/calls"
   [ "$actual_calls" -eq "$1" ] || die "expected $1 calls, got $actual_calls in $case_dir"
 }
 
@@ -309,9 +318,9 @@ verdict_status=0
 ( . "$scratch/verdict.shs" ) || verdict_status=$?
 [ "$verdict_status" -eq 1 ] || die 'production aggregate exited zero'
 grep -q '^overall=FAIL$' "$summary" || die 'production overall failure missing'
-command_receipts=$(find "$work_root" -name command.argv | wc -l | tr -d ' ')
+command_receipts=$(fixture_count "$work_root" -name command.argv) || die "cannot inventory command.argv"
 [ "$command_receipts" -eq 3 ] || die 'per-module command receipts missing'
-producer_receipts=$(find "$work_root" -name producer.env | wc -l | tr -d ' ')
+producer_receipts=$(fixture_count "$work_root" -name producer.env) || die "cannot inventory producer.env"
 [ "$producer_receipts" -eq 3 ] || die 'child producer receipts missing'
 [ "$(grep -c '^task=module_compile_object|' "$summary" || :)" = 0 ] || die 'workers wrote to parent summary'
 
@@ -384,4 +393,6 @@ run_failed_binary_module_inventory 2>"$case_dir/discovery.log" || discovery_stat
 [ "$discovery_status" -ne 0 ] || die 'find failure masked by successful sort'
 calls 0
 mv "$source_root/src/lib.saved" "$source_root/src/lib"
-printf '%s\n' 'PASS: Phase4 module orchestration, ordered parallel failures, policy overrides, compatible cache retention and snapshot guards (fixtures only)'
+receipt_count=$((command_receipts + producer_receipts))
+[ "$receipt_count" -gt 0 ] || die 'nothing was checked'
+printf 'PASS: %d receipt(s) checked. %s\n' "$receipt_count" 'Phase4 module orchestration, ordered parallel failures, policy overrides, compatible cache retention and snapshot guards (fixtures only)'

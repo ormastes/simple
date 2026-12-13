@@ -127,15 +127,26 @@ nid_find_seed() {
 # specs — one directory, one feature, and a census that says nothing about the
 # rest. Striding across each root spreads the sample over directories.
 nid_curate_root() {
-  find "$1" -name '*_spec.spl' -type f 2>/dev/null | sort | while IFS= read -r f; do
-      lines=$(wc -l < "$f" 2>/dev/null | tr -d ' ')
-      [ "${lines:-0}" -ge 20 ] || continue
-      [ "${lines:-0}" -le 140 ] || continue
-      if grep -qiE 'gpu|vulkan|metal|cuda|torch|process_run|shell|http|socket|tcp|listen|renderdoc|egl|wgpu|device' "$f"; then
-        continue
-      fi
-      printf '%s\n' "$f"
-    done | awk -v s="$2" 'NR % s == 1'
+  case "$2" in ''|*[!0-9]*) return 2 ;; esac
+  [ "$2" -gt 0 ] || return 2
+  find "$1" -name '*_spec.spl' -type f > "$inventory/found" || return 2
+  [ -s "$inventory/found" ] || return 2
+  sort "$inventory/found" > "$inventory/sorted" || return 2
+  while IFS= read -r f; do
+    lines=$(wc -l < "$f") || return 2
+    [ "$lines" -ge 20 ] && [ "$lines" -le 140 ] || continue
+    if grep -iE 'gpu|vulkan|metal|cuda|torch|process_run|shell|http|socket|tcp|listen|renderdoc|egl|wgpu|device' "$f" >/dev/null; then
+      continue
+    else
+      [ "$?" -eq 1 ] || return 2
+    fi
+    printf '%s\n' "$f" || return 2
+  done < "$inventory/sorted" > "$inventory/eligible" || return 2
+  awk -v s="$2" '(NR - 1) % s == 0' "$inventory/eligible"
+}
+
+nid_read_list() {
+  awk '!/^#/ && NF { print }' "$1"
 }
 
 # Pinned rows are compared on EVERY run, never stride-sampled away. A spec that
@@ -149,17 +160,18 @@ NID_PINNED_FILE=${NID_PINNED_FILE:-config/check/native_interp_differential_pinne
 
 nid_curate_pinned() {
   [ -f "$NID_PINNED_FILE" ] || return 0
-  grep -v '^#' "$NID_PINNED_FILE" 2>/dev/null | grep -v '^[[:space:]]*$' | while IFS= read -r f; do
-      [ -f "$f" ] && printf '%s\n' "$f"
-    done
+  nid_read_list "$NID_PINNED_FILE" > "$inventory/pinned" || return 2
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    printf '%s\n' "$f" || return 2
+  done < "$inventory/pinned"
 }
 
 nid_curate() {
-  {
-    nid_curate_pinned
-    nid_curate_root test/01_unit/lib/common "${NID_STRIDE_LIB:-9}"
-    nid_curate_root test/01_unit/compiler "${NID_STRIDE_COMPILER:-23}"
-  } | awk '!seen[$0]++'
+  nid_curate_pinned > "$inventory/all" || return 2
+  nid_curate_root test/01_unit/lib/common "${NID_STRIDE_LIB:-9}" >> "$inventory/all" || return 2
+  nid_curate_root test/01_unit/compiler "${NID_STRIDE_COMPILER:-23}" >> "$inventory/all" || return 2
+  awk '!seen[$0]++' "$inventory/all"
 }
 
 nid_slug() { printf '%s\n' "$1" | tr '/.' '__'; }
@@ -303,45 +315,38 @@ if [ "$SELFTEST" = 1 ]; then
 fi
 
 if [ -n "$OUT_DIR" ]; then
-  work=$OUT_DIR; mkdir -p "$work"
+  work=$OUT_DIR; mkdir -p "$work" || { echo "ERROR — nothing was checked (cannot create work directory)"; exit 2; }
 else
   work=$(mktemp -d "${TMPDIR:-/tmp}/nid.XXXXXX") || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
 fi
 
+nid_error() { echo "ERROR — nothing was checked ($1)"; exit 2; }
+inventory=$(mktemp -d "${TMPDIR:-/tmp}/nid-list.XXXXXXXX") || nid_error "cannot create inventory"
+trap 'rm -rf "$inventory"' EXIT
 if [ -n "$SPECS_FILE" ]; then
-  [ -f "$SPECS_FILE" ] || { echo "ERROR — nothing was checked (specs file not found: $SPECS_FILE)"; exit 2; }
-  specs=$(grep -v '^#' "$SPECS_FILE" | grep -v '^[[:space:]]*$')
+  [ -f "$SPECS_FILE" ] || nid_error "specs file not found: $SPECS_FILE"
+  nid_read_list "$SPECS_FILE" > "$inventory/list" || nid_error "cannot read specs file"
 else
-  specs=$(nid_curate)
+  nid_curate > "$inventory/list" || nid_error "spec discovery failed or source root empty"
 fi
-if [ "$LIMIT" != 0 ]; then
-  specs=$(printf '%s\n' "$specs" | head -"$LIMIT")
-fi
-
-n=$(printf '%s\n' "$specs" | grep -c .)
-if [ "${n:-0}" -eq 0 ]; then
-  echo "ERROR — nothing was checked (curated spec set is empty)"
-  exit 2
-fi
+case "$LIMIT" in ''|*[!0-9]*) nid_error "invalid spec limit" ;; esac
+awk -v n="$LIMIT" 'n == 0 || NR <= n' "$inventory/list" > "$inventory/selected" || nid_error "cannot select specs"
+n=$(awk 'END {print NR}' "$inventory/selected") || nid_error "cannot count selected specs"
+[ "$n" -gt 0 ] || nid_error "curated spec set is empty"
+while IFS= read -r spec; do
+  [ -f "$spec" ] && [ -r "$spec" ] || nid_error "missing or unreadable spec: $spec"
+done < "$inventory/selected"
 echo "comparing $n spec(s), timeout ${SPEC_TIMEOUT}s each, work dir $work"
-
-: > "$work/manifest.tsv"
 i=0
-for spec in $specs; do
-  [ -n "$spec" ] || continue
-  [ -f "$spec" ] || continue
+while IFS= read -r spec; do
   i=$((i + 1))
-  slug=$(nid_slug "$spec")
+  slug=$(nid_slug "$spec") || nid_error "cannot derive spec slug"
   echo "  [$i/$n] $spec" >&2
-  nid_run_one "$spec" "$slug" "$work" >> "$work/manifest.tsv"
-done
-
-rows=$(grep -c . "$work/manifest.tsv" 2>/dev/null || echo 0)
-if [ "${rows:-0}" -eq 0 ]; then
-  echo "ERROR — nothing was checked (0 specs produced a manifest row)"
-  exit 2
-fi
-
+  nid_run_one "$spec" "$slug" "$work" || nid_error "cannot record $spec"
+done < "$inventory/selected" > "$work/manifest.tsv" || nid_error "cannot write manifest"
+rows=$(awk -F '\t' 'NF != 6 {exit 2} END {print NR}' "$work/manifest.tsv") || nid_error "invalid manifest"
+[ "$rows" -eq "$n" ] || nid_error "expected $n manifest rows, got $rows"
+echo "OK — $rows spec path(s) checked against the manifest" >&2
 report_dir=${SIMPLE_NID_REPORT_DIR:-$work}
 "$SEED" run src/app/test/native_interp_differential.spl \
   --work "$work" --report-dir "$report_dir" --seed-id "${SEED}#${seed_sha}"
