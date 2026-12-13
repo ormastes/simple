@@ -11,7 +11,7 @@ cd "$ROOT_DIR"
 # --- Build-failure reporting.
 #
 # WHY A DEDICATED REPORTER: every native-build log this script produces --
-# control AND both absent-case ([default], [strict]) logs -- is ~1200 lines of
+# control AND all keyword/attribute absent-case logs -- is ~1200 lines of
 # seed banner, lint warnings and gc-warnings, and the ACTUAL error is the LAST
 # few lines. Printing `sed -n '1,20p'` surfaces nothing but the "this is a
 # bootstrap seed" banner and an `export use *` lint warning, so an operator
@@ -377,7 +377,7 @@ EOF
         fi
     done
 
-    # Drive the regular CLI through both absent-case branches. A real
+    # Drive both spellings through the regular CLI under both policies. A real
     # executable containing the fabricated symbol must make the gate fail.
     cat >"$st_dir/compiler" <<'EOF'
 #!/bin/sh
@@ -395,8 +395,8 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$threads" = 1 ] || exit 92
 case "$output" in
-    */absent-default) [ "${SIMPLE_NO_STUB_FALLBACK+set}" != set ] || exit 93 ;;
-    */absent-strict) [ "${SIMPLE_NO_STUB_FALLBACK:-}" = 1 ] || exit 94 ;;
+    */absent-default|*/absent-attribute-default) [ "${SIMPLE_NO_STUB_FALLBACK+set}" != set ] || exit 93 ;;
+    */absent-strict|*/absent-attribute-strict) [ "${SIMPLE_NO_STUB_FALLBACK:-}" = 1 ] || exit 94 ;;
 esac
 echo "$entry" >>"$PROBE_CALLS"
 case "$entry" in
@@ -420,6 +420,20 @@ BIN
         esac
         chmod +x "$output" ;;
     *)
+        case "$output" in
+            */absent-attribute-*)
+                [ "${entry##*/}" = attribute.spl ] || exit 95
+                grep -q '^@extern fn lane_definitely_absent_probe(' "$entry" || exit 96
+                case "$PROBE_MODE" in
+                    attribute_frontend)
+                        echo "E-SFFI-016: missing return in non-unit function lane_definitely_absent_probe" >&2
+                        exit 1 ;;
+                    attribute_leftover)
+                        printf '#!/bin/sh\nexit 0\n' >"$output"
+                        chmod +x "$output" ;;
+                esac ;;
+            *) [ "${entry##*/}" = main.spl ] || exit 97 ;;
+        esac
         if [ "$PROBE_MODE" = fabricated ]; then
             cp "$PROBE_BIN" "$output"
         else
@@ -433,7 +447,7 @@ BIN
 esac
 EOF
     chmod +x "$st_dir/compiler"
-    for mode in fabricated refused killed split terminated timeout; do
+    for mode in fabricated refused killed split terminated timeout attribute_frontend attribute_leftover; do
         rc=0
         calls="$st_dir/$mode.calls"
         SIMPLE_HIR_SHARDING=1 SIMPLE_MIR_SHARDING=1 SIMPLE_PARSE_SHARDING=1 \
@@ -441,17 +455,19 @@ EOF
             WORK_DIR="$st_dir/$mode" sh "$ROOT_DIR/scripts/check/check-native-extern-fabrication.shs" >"$st_dir/result" 2>&1 || rc=$?
         st_checked=$((st_checked + 1))
         want_rc=1
+        want_messages=1
         case "$mode" in
-            fabricated) want_calls=3; diagnostic='native-build linked the absent extern' ;;
-            refused) want_calls=3; want_rc=0; diagnostic='PASS — native control ran' ;;
+            fabricated) want_calls=5; want_messages=4; diagnostic='native-build linked the absent extern' ;;
+            refused) want_calls=5; want_rc=0; diagnostic='PASS — native control ran' ;;
+            attribute_frontend) want_calls=5; want_messages=2; diagnostic='build failed without a missing-symbol diagnostic' ;;
+            attribute_leftover) want_calls=5; want_messages=2; diagnostic='failed build left an executable' ;;
             killed) want_calls=1; diagnostic='build exit=137' ;;
             split) want_calls=1; diagnostic='actual:   stdout=ctrl-ok exit=0' ;;
             terminated) want_calls=2; diagnostic='build exit=143' ;;
             timeout) want_calls=2; diagnostic='native-build WORKER TIMEOUT' ;;
         esac
         if [ "$rc" -ne "$want_rc" ] || [ ! -f "$calls" ] || [ "$(wc -l <"$calls")" -ne "$want_calls" ] ||
-                ! grep -Fq "$diagnostic" "$st_dir/result" ||
-                { [ "$mode" = fabricated ] && [ "$(grep -c 'native-build linked the absent extern' "$st_dir/result")" -ne 2 ]; }; then
+                [ "$(grep -Fc "$diagnostic" "$st_dir/result" || :)" -ne "$want_messages" ]; then
             echo "SELFTEST FAIL — $mode: expected exit $want_rc and $want_calls compiler calls"
             cat "$st_dir/result"
             st_fail=1
@@ -473,6 +489,7 @@ fi
 SIMPLE_BINARY="${SIMPLE_BINARY:-bin/simple}"
 WORK_DIR="${WORK_DIR:-/tmp/check-native-extern-fabrication.$$}"
 ABSENT_FIXTURE="test/fixtures/native_extern_fabrication_probe/main.spl"
+ATTRIBUTE_FIXTURE="test/fixtures/native_extern_fabrication_probe/attribute.spl"
 CONTROL_FIXTURE="test/fixtures/native_extern_fabrication_probe/control.spl"
 ABSENT_SYMBOL="lane_definitely_absent_probe"
 
@@ -513,7 +530,7 @@ probe_build control \
 if [ "$ctrl_build_rc" -ne 0 ]; then
     echo "FAIL — control fixture (no extern) no longer builds under native-build"
     report_build_failure "$ctrl_log" "$ctrl_build_rc" "control"
-    # A broken control invalidates both probes. Do not launch two more
+    # A broken control invalidates all probes. Do not launch more
     # expensive workers after a timeout or out-of-memory termination.
     exit 1
 fi
@@ -527,12 +544,14 @@ if [ "$ctrl_out" != "ctrl-ok" ] || [ "$ctrl_rc" -ne 7 ]; then
 fi
 
 check_absent_case() {
-    label="$1"
+    policy="$1"
+    entry="$2"
+    label="$3"
     bin_path="$WORK_DIR/absent-$label"
     log_path="$WORK_DIR/absent-$label.log"
     build_rc=0
-    probe_build "$label" \
-        --source test/fixtures --entry-closure --entry "$ABSENT_FIXTURE" \
+    probe_build "$policy" \
+        --source test/fixtures --entry-closure --entry "$entry" \
         --cache-dir "$WORK_DIR/cache-$label" --output "$bin_path" >"$log_path" 2>&1 || build_rc=$?
 
     if [ "$build_rc" -ne 0 ]; then
@@ -542,6 +561,11 @@ check_absent_case() {
             echo "FAIL — [$label] native-build did not complete normally"
             report_build_failure "$log_path" "$build_rc" "[$label] absent-case"
             exit 1
+        fi
+        if [ -x "$bin_path" ]; then
+            echo "FAIL — [$label] failed build left an executable for $ABSENT_SYMBOL"
+            fail=1
+            return 0
         fi
         if extern_refused "$log_path" "$ABSENT_SYMBOL"; then
             echo "[$label] unresolved external diagnosed: $ABSENT_SYMBOL"
@@ -580,11 +604,13 @@ check_absent_case() {
     fail=1
 }
 
-check_absent_case "default"
-check_absent_case "strict"
+check_absent_case default "$ABSENT_FIXTURE" default
+check_absent_case strict "$ABSENT_FIXTURE" strict
+check_absent_case default "$ATTRIBUTE_FIXTURE" attribute-default
+check_absent_case strict "$ATTRIBUTE_FIXTURE" attribute-strict
 
 if [ "$fail" -ne 0 ]; then
     exit 1
 fi
 
-echo "PASS — native control ran and both builds rejected the absent external"
+echo "PASS — native control ran and both declaration forms rejected the absent external in default and strict modes"
