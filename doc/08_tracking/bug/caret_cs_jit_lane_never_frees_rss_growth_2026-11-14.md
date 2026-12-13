@@ -346,36 +346,42 @@ param array set in a callee, a slice copy, and nested lambdas.
 ### 2026-12-14: idle growth attributed (RC=3 build, macOS `heap`/`leaks`/`malloc_history`)
 
 Private idle copy of the `SIMPLE_NATIVE_TEXT_RC=3` `cs` binary, 0 agents,
-`MallocStackLogging=1`, 261 s logged. RSS went from 8.5 MB to 41 MB, about
-6.4 MB/min. Live malloc blocks went from about 11k to 359k (29 MB).
-**`leaks`: 0 leaks.** Every growing block is still referenced from somewhere,
-so this is not a lost-pointer leak. The likely cause is that RC never reaches 0
-or the blocks stay in a runtime registry; this has not been confirmed.
+`MallocStackLogging=1`, 261 s logged. Measurements:
+- RSS 8.5 -> 41 MB, about 7.5 MB/min.
+- Malloc bytes grew about 6.4 MB/min; live blocks went from 12.3k to 359k.
+- Physical footprint 4.9 -> 36.7 MB.
 
-Top growth sources (call tree, rates over 261 s):
+6.4 MB/min is about 0.38 GB/h, close to the pre-RC 0.4-0.46 GB/h measured
+above. RC=3 has barely moved the idle rate.
+
+**`leaks` reports 0 leaks, but this proves nothing.** The immortal registry
+(`runtime_native.c:2383-2385`, `rt_core_register_immortal_ptr` at :3300)
+stores every object's address in `rt_core_immortal_shards[64]` (:2429), so
+`leaks` sees every block as reachable whatever happens. The registry masks the
+leak. The real problem is objects that are never released. Objects leave the
+registry only through `rt_core_unregister_immortal_ptr` (:3443) or transient /
+scope reclaim (:3460-3505).
+
+Top growth sources (call tree; stacks are only one Simple frame deep; rates
+over 261 s):
 
 | ~MB/min | Simple caller | allocator | note |
 |---|---|---|---|
-| 1.7 | `utf8.char_from_code` (85,654 calls) | array/bytes block helper next to `rt_string_bytes` | one 1-char text per code point; reached via `text_codepoints` and `cs_run_live` |
-| 1.2 | `text_bytes.text_byte_buffer` (3,612) | same helper, ~1.4 KB each, plus `rt_enum_new` wrapper | byte buffers from `external_text` / `file_session_read_bounded_fd` |
-| 0.7 | various (64 blocks of 48 KB) | static helper at `+0xb5d4bc` | large array growth buffers |
+| 1.5 | `utf8.char_from_code` (85,654 calls) | array helper next to `rt_string_bytes` | the local `[u8]` scratch array (`utf8.spl:411`; 48 B header + 32 B data); local `[u8]` temporaries never released |
+| 1.2 | `text_bytes.text_byte_buffer` (3,612) | same helper, ~1.4 KB each, plus an `rt_enum_new` wrapper | byte buffers from `external_text` / `file_session_read_bounded_fd` |
+| 0.7 | (registry) | `calloc(cap+1, 8)`, cap 4096 (:3279) | the registry's own tables: 64 x 48 KB = `RT_CORE_IMMORTAL_SHARDS` 64 (:2407) |
 | 0.6 | `_paint`, `cs_frame_rows`, `terminal_get_size`, `make_style`, `cs_a2ui_tick` | small (~40 B) block at `+0xb67294` | struct/tuple temporaries |
-| 0.45 | `rt_string_bytes` <- `text_codepoints` | malloc | `[i64]` code-point arrays |
+| 0.4 | `rt_string_bytes` <- `text_codepoints` | malloc | `[u8]` arrays |
 | 0.25 | `_cs_fit_impl` | `rt_string_repeat` | padding text |
 | 0.2 | `external_text`, `text_byte_buffer`, `file_read_borrowed_bytes` | `rt_enum_new` | Option/Result wrappers |
 | 0.1 | `terminal_get_size`, `terminal_read_stdin_timeout` | `rt_tuple_new` | one tuple per 50 ms poll |
 
-What this means for RC coverage:
-- The biggest item is per-character text built inside the `text_codepoints` /
-  `char_from_code` loops. Those texts are referenced but never released, so
-  either loop-carried and array-element text is not decremented, or the runtime
-  keeps them registered.
-- Enum wrappers, tuples and struct temporaries have no RC at all (gap already
-  listed above).
+Only about 8.5k `rt_string_new` blocks are live, so text values are not the
+main source. Local `[u8]` arrays, enum wrappers, tuples and struct temporaries
+are never released or unregistered (the RC gaps listed above).
 
-**Recommended next fix:** remove the per-code-point text allocation from the
-idle path. The paint and fit code should work on byte offsets rather than
-`char_from_code` + `text_codepoints`. Then cover enum and tuple temporaries
-(`rt_enum_new` / `rt_tuple_new` drop at scope end). A separate open question:
-why `leaks` sees these blocks as reachable at all (a runtime array registry is
-a suspect).
+**Recommended next fix:**
+1. Release or unregister local `[u8]` scratch arrays at scope end (start with
+   `char_from_code` and `text_byte_buffer`).
+2. Add scope-end drops for `rt_enum_new` / `rt_tuple_new` temporaries.
+3. Then re-measure, keeping in mind that the registry blinds `leaks`.
