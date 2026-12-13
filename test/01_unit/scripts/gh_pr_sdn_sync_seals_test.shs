@@ -1,0 +1,77 @@
+#!/bin/sh
+# Verify sync verdicts against committed heads, independent of working files.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+sync="$root/scripts/vcs/gh-pr-sdn-sync.shs"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+export SDN_SEAL_ALGO=crc32 SDN_SYNC_REMOTE=fixture
+mkdir "$work/bin" "$work/repo"
+cat >"$work/bin/gh" <<'SH'
+#!/bin/sh
+[ "$1 $2" = "pr view" ] || exit 2
+echo '{"headRefName":"work/probe","baseRefName":"release/test","isCrossRepository":false,"state":"OPEN"}'
+SH
+chmod +x "$work/bin/gh"
+export PATH="$work/bin:$PATH"
+cd "$work/repo"
+git init -q
+git config user.name fixture
+git config user.email fixture@example.invalid
+git config core.autocrlf false
+git remote add fixture .
+mkdir -p config/check
+printf "seal_policy |glob, algo|\n    *.sdn, crc32\n" >config/check/sdn_seal_policy.sdn
+printf '#sdn-crc32:0\nitems |id, state|\n    one, open\n' >todo_db.sdn
+sh "$root/scripts/check/reseal-sdn-crc32.shs" --no-selftest todo_db.sdn >/dev/null
+git add -A
+git commit -qm base
+git branch release/test
+git branch work/probe
+check_sync() {
+    rc=0
+    sh "$sync" 42 --dry-run >"$work/result" 2>&1 || rc=$?
+    if [ "$rc" -ne "$1" ] || ! grep -Fq "$2" "$work/result"; then
+        cat "$work/result"
+        echo "FAIL — expected exit $1 with $2, got $rc"
+        exit 1
+    fi
+}
+# The checkout remains clean while only the PR head carries a duplicate.
+: >todo_db.crc32_00000000.csm
+git add todo_db.crc32_00000000.csm
+git commit -qm duplicate
+git branch -f work/probe HEAD
+git checkout -q --detach release/test
+check_sync 1 'MERGED_UNSEALED'
+
+# Uncommitted sidecars must not affect validation of the fetched PR head.
+git branch -f work/probe release/test
+: >todo_db.crc32_00000000.csm
+check_sync 0 'seals verified'
+rm todo_db.crc32_00000000.csm
+
+# Exercise a real merge-tree dry run without changing either branch remotely.
+echo base >base.txt
+git add base.txt
+git commit -qm base-change
+git branch -f release/test HEAD
+git checkout -q work/probe
+echo head >head.txt
+git add head.txt
+git commit -qm head-change
+check_sync 0 'seals verified (dry-run, not pushed)'
+
+# Simulate a checker that prints a plausible success but exits with an error.
+mkdir -p "$work/scripts/check" "$work/scripts/vcs"
+cp "$root/scripts/check/sdn-seal-lib.shs" "$work/scripts/check/"
+cp "$sync" "$work/scripts/vcs/"
+sync="$work/scripts/vcs/gh-pr-sdn-sync.shs"
+cat >"$work/scripts/check/check-sdn-crc32-sealed.shs" <<'SH'
+#!/bin/sh
+echo "PASS — 1 sealed .sdn file(s) checked at $3, 0 stale"
+exit 2
+SH
+check_sync 1 '(exit 2)'
+echo 'PASS — 4 committed sync seal verdicts checked'
