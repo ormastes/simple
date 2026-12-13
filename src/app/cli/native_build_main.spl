@@ -293,12 +293,18 @@ fn abs_path(rel: text) -> text:
     # windows_native_path).
     windows_native_path("{here}/{rel}")
 
-# A Windows drive-absolute path ("C:\..." or "C:/..."). Detected by the
-# drive-colon at index 1 so this needs no backslash literal.
+fn native_drive_letter(octet: i64) -> bool:
+    (octet >= 65 and octet <= 90) or (octet >= 97 and octet <= 122)
+
+# Only an ASCII drive letter, colon and separator form an absolute drive root.
+# C:foo is relative to the current directory on drive C.
 fn is_drive_absolute(p: text) -> bool:
-    if p.len() < 3:
+    if p.byte_len() < 3:
         return false
-    p.substring(1).starts_with(":")
+    if not native_drive_letter(p.byte_at(0)) or p.byte_at(1) != 58:
+        return false
+    val separator = p.byte_at(2)
+    separator == 47 or separator == 92
 
 # MSYS2/Git-bash hand argv[0] in POSIX form ("/c/Users/.../simple.exe").
 # CreateProcess cannot parse that — the spawn dies with "The filename,
@@ -308,11 +314,9 @@ fn is_drive_absolute(p: text) -> bool:
 # "/c/foo" never has an existing "C:/foo" twin, so this is a no-op there;
 # no env probe is involved.
 fn windows_native_path(p: text) -> text:
-    if p.len() >= 3 and p.starts_with("/") and p.substring(2).starts_with("/"):
-        val drive = p.substring(1, 2)
-        val lower = drive.lower()
-        if lower >= "a" and lower <= "z":
-            val candidate = drive.upper() + ":" + p.substring(2)
+    if p.byte_len() >= 3 and p.starts_with("/") and p.byte_at(2) == 47:
+        if native_drive_letter(p.byte_at(1)):
+            val candidate = p.substring(1, 2).upper() + ":" + p.substring(2)
             if file_exists(candidate):
                 return candidate
     p
@@ -325,6 +329,11 @@ fn abs_if_needed(p: text) -> text:
     # spawn failed.
     if p.starts_with("/") or is_drive_absolute(p):
         return windows_native_path(p)
+    # A drive-relative worker depends on Windows per-drive state. Reject
+    # it here so the caller reports an unavailable binary instead of
+    # building a path such as D:/repo/C:worker.exe.
+    if p.byte_len() >= 2 and native_drive_letter(p.byte_at(0)) and p.byte_at(1) == 58:
+        return ""
     abs_path(p)
 
 # Opt-in parent-side receipt for distinguishing a worker that was never
@@ -518,7 +527,7 @@ fn output_path_arg(args: [text]) -> text:
             return args[i + 1]
         elif a.starts_with("--output="):
             return a.substring(9)
-        elif a.starts_with("-o") and a.len() > 2:
+        elif a.starts_with("-o") and a.byte_len() > 2:
             return a.substring(2)
         i = i + 1
     ""
@@ -656,7 +665,7 @@ pub fn native_build_frontend_cache_dir_for_v1(args: [text], lane: text) -> text:
         val a = args[i]
         if a == "--cache-dir" and i + 1 < args.len():
             return "{args[i + 1]}/{lane_name}/frontend"
-        elif a.starts_with("--cache-dir=") and a.len() > 12:
+        elif a.starts_with("--cache-dir=") and a.byte_len() > 12:
             return "{a.substring(12)}/{lane_name}/frontend"
         elif native_build_is_value_consuming_flag(a) and i + 1 < args.len():
             i = i + 1
@@ -5176,8 +5185,7 @@ fn _run_native_build_entry_inner_v1(raw_args: [text]) -> i64:
                 eprint "error: {arg} requires an absolute path"
                 return 2
             val value = raw_args[group_index + 1]
-            val drive_rooted = is_drive_absolute(value) and value.len() >= 3 and
-                (value[2:3] == "/" or value[2:3] == "\\")
+            val drive_rooted = is_drive_absolute(value)
             if value == "" or not (value.starts_with("/") or drive_rooted) or
                     value.contains("\0") or value.contains("\n"):
                 eprint "error: {arg} requires an absolute path"
