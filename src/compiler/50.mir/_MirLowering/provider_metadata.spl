@@ -1818,32 +1818,55 @@ impl MirLowering:
 
     me trait_receiver_identity(receiver: HirExpr, method: text = "") -> text:
         """Canonical trait identity when the receiver's STATIC type is a
-        trait (a trait-object value), else "". Sources, in order: the
-        expression's inferred type, a typed local/param binding, and a field
-        access's resolved field symbol. A receiver typed `Trait?` counts only
-        when that trait declares `method` (see the Optional arm below)."""
+        trait (a trait-object value), else "". Sources, in order: a typed
+        local/param binding or declared field type (authoritative over stale
+        shared-body expression types), the expression's inferred type, and a
+        field access's resolved field symbol. A receiver typed `Trait?` counts
+        only when that trait declares `method` (see the Optional arm below)."""
         var candidates: [HirType] = []
-        if receiver.has_type_:
-            candidates = candidates.push(receiver.type_)
         val declared = self.receiver_declared_type(receiver)
-        if declared != None:
-            candidates = candidates.push(declared ?? receiver.type_)
+        var has_concrete_declared = false
+        if val declared_ty = declared:
+            if declared_ty != None and declared_ty != 0:
+                val declared_kind: HirTypeKind = declared_ty.kind
+                match declared_kind:
+                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                    case _:
+                        has_concrete_declared = true
+                        candidates = candidates.push(declared_ty)
+        var skip_receiver_type = false
+        var has_concrete_field = false
+        var field_resolved: SymbolId? = None
         val receiver_kind: HirExprKind = receiver.kind
         match receiver_kind:
+            case Var(_) | NamedVar(_, _):
+                if has_concrete_declared:
+                    skip_receiver_type = true
             case Field(base, field_name, resolved):
-                if resolved != None:
-                    val field_id = resolved ?? SymbolId(id: -1)
-                    if field_id.id >= 0 and self.symbols.symbols.has(field_id.id):
-                        # Presence does not unwrap HirSymbol?: a Some box used as concrete HirSymbol reads its enum header as a struct header (4710b22a991 class).
-                        val optional_field_symbol: HirSymbol? = self.symbols.get_symbol_raw(field_id.id)
-                        if val present_field_symbol = optional_field_symbol:
-                            val field_symbol: HirSymbol = present_field_symbol
-                            if field_symbol.type_ != None:
-                                candidates = candidates.push(field_symbol.type_ ?? receiver.type_)
+                field_resolved = resolved
                 val field_type = self.declared_field_hir_type(base, field_name)
-                if field_type != None:
-                    candidates = candidates.push(field_type ?? receiver.type_)
+                if val field_ty = field_type:
+                    if field_ty != None and field_ty != 0:
+                        val field_kind: HirTypeKind = field_ty.kind
+                        match field_kind:
+                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                            case _:
+                                has_concrete_field = true
+                                skip_receiver_type = true
+                                if not has_concrete_declared:
+                                    candidates = candidates.push(field_ty)
             case _: ()
+        if receiver.has_type_ and not skip_receiver_type:
+            candidates = candidates.push(receiver.type_)
+        if not has_concrete_field:
+            if val field_id = field_resolved:
+                if field_id.id >= 0 and self.symbols.symbols.has(field_id.id):
+                    # Presence does not unwrap HirSymbol?: a Some box used as concrete HirSymbol reads its enum header as a struct header (4710b22a991 class).
+                    val optional_field_symbol: HirSymbol? = self.symbols.get_symbol_raw(field_id.id)
+                    if val present_field_symbol = optional_field_symbol:
+                        val field_symbol: HirSymbol = present_field_symbol
+                        if field_symbol.type_ != None:
+                            candidates = candidates.push(field_symbol.type_ ?? receiver.type_)
         for candidate in candidates:
             var trait_id: i64 = -1
             val candidate_kind: HirTypeKind = candidate.kind
