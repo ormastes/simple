@@ -102,7 +102,7 @@ selftest_only=0
 self_path=$(cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
 
 # --------------------------------------------------------------------------
-# Self-check. Twelve fixtures, each a throwaway git repo scanned by THIS
+# Self-check. Thirteen fixtures, each a throwaway git repo scanned by THIS
 # script through its normal entry point, so neutering any branch above turns
 # the selftest red.
 #   1. clean tree                -> must PASS, exit 0, count > 0
@@ -120,6 +120,7 @@ self_path=$(cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
 #  10. doc-only declarations and commented aliases cannot resolve live references
 #  11. scoped public declarations must resolve in the existence index
 #  12. public callback fields resolve, unrelated missing methods still fail
+#  13. unit declarations resolve, missing and doc-only units still fail
 # --------------------------------------------------------------------------
 selftest_repo() {
     _st_dir=$1
@@ -132,6 +133,34 @@ selftest_repo() {
     printf 'fn beta():\n    pass\n' > "$_st_dir/src/lib/beta.spl"
     printf 'fn gamma():\n    pass\n' > "$_st_dir/src/lib/gamma.spl"
     ( cd "$_st_dir" && git add -A && git commit -qm fixture ) >/dev/null 2>&1
+}
+
+selftest_unit_declarations() {
+    _units=$1
+    selftest_repo "$_units" || return 1
+    cat > "$_units/src/lib/alpha.spl" <<'SPL'
+"""
+pub unit DocOnlyUnit: i64
+"""
+pub unit CapabilityFlag: bool
+pub(package) unit DeadlineMillis: i64
+unit InternalCount: i64
+SPL
+    cat > "$_units/src/lib/beta.spl" <<'SPL'
+use lib.alpha.{CapabilityFlag, DeadlineMillis, InternalCount,
+    DocOnlyUnit, MissingUnit}
+SPL
+    _units_out=$(cd "$_units" && DANGLING_REF_SELFTEST_CHILD=1 sh "$self_path" 2>&1)
+    case "$?:$_units_out" in
+        1:*"FAIL -- 2 dangling reference(s) in 3 file(s)"*) : ;;
+        *) echo "selftest: FIXTURE 13 (unit declarations) failed: $_units_out" >&2; return 1 ;;
+    esac
+    for _missing in DocOnlyUnit MissingUnit; do
+        case "$_units_out" in
+            *"SYMBOL: imported name \`$_missing\`"*) : ;;
+            *) echo "selftest: FIXTURE 13 missed $_missing" >&2; return 1 ;;
+        esac
+    done
 }
 
 selftest_callback_fields() {
@@ -406,6 +435,7 @@ SELFTEST_AWK
     esac
 
     selftest_triple_interpolation "$_st_root/triple" || _st_fail=$((_st_fail + 1))
+    selftest_unit_declarations "$_st_root/units" || _st_fail=$((_st_fail + 1))
     selftest_callback_fields "$_st_root/callbacks" || _st_fail=$((_st_fail + 1))
     selftest_visibility "$_st_root/visibility" || _st_fail=$((_st_fail + 1))
     selftest_definition_lexing "$_st_root/definitions" || _st_fail=$((_st_fail + 1))
@@ -444,7 +474,7 @@ done
 if [ "${DANGLING_REF_SELFTEST_CHILD:-0}" != 1 ]; then
     run_selftest || exit 2
 fi
-[ "$selftest_only" -eq 1 ] && { echo "check-dangling-references: selftest 12/12 fixtures correct"; exit 0; }
+[ "$selftest_only" -eq 1 ] && { echo "check-dangling-references: selftest 13/13 fixtures correct"; exit 0; }
 
 repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || {
     echo "check-dangling-references: ERROR -- nothing was checked: not inside a git repository"
@@ -745,6 +775,15 @@ FNR == 1 {
         nm = decl_name(line)
         # A method body is not a field list -- leave any enclosing type body.
         if (nm != "") { in_type_block = 0; emit_fn(nm); emit_def(nm); next }
+    }
+    # Scalar units declare a name without opening a field or variant list.
+    # Scoped visibility has already been normalized to pub above.
+    if (match(line, /^[ \t]*(pub[ \t]+)?unit[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*:/)) {
+        s = substr(line, RSTART, RLENGTH)
+        sub(/^[ \t]*(pub[ \t]+)?unit[ \t]+/, "", s)
+        sub(/[ \t]*:$/, "", s)
+        emit_def(s)
+        next
     }
     # `extern` and `abstract` are real declaration modifiers here -- 20 and 2
     # uses in src respectively. Omitting them made every `extern class X`
