@@ -16200,6 +16200,37 @@ void rt_bdd_note_skip(void) {
     rt_bdd_skipped += 1;
 }
 
+/* Legacy literal skip tags carry no tracked justification. Match the
+ * interpreter and JIT policy at execution time, including cached builds. */
+static int rt_bdd_skip_tag_rejected(void) {
+    const char* raw = spl_env_get("SIMPLE_SAFETY_PROFILE");
+    if (!raw) return 0;
+    while (*raw && (unsigned char)*raw <= ' ') raw++;
+    char profile[32];
+    size_t n = 0;
+    while (*raw && (unsigned char)*raw > ' ') {
+        if (n + 1 == sizeof(profile)) return 0;
+        profile[n++] = rt_ascii_lower((unsigned char)*raw++);
+    }
+    while (*raw && (unsigned char)*raw <= ' ') raw++;
+    if (*raw) return 0;
+    profile[n] = 0;
+    return !strcmp(profile, "critical") || !strcmp(profile, "verified") ||
+           !strcmp(profile, "mission-critical") || !strcmp(profile, "mission_critical");
+}
+
+void rt_bdd_skip_tag_rv(int64_t name_rv) {
+    if (rt_bdd_skip_tag_rejected()) {
+        rt_bdd_it_start_rv(name_rv);
+        fputs(" (skip tag requires a tracked reason under critical)", stdout);
+        rt_bdd_it_end(0);
+    } else {
+        rt_bdd_note_skip();
+        rt_bdd_print_text(name_rv);
+        fputs(" (skipped)\n", stdout);
+    }
+}
+
 /* std.spec fail(msg) twin of the Rust rt_bdd_fail_rv. */
 void rt_bdd_fail_rv(int64_t msg_rv) {
     rt_bdd_current_failed = 1;
