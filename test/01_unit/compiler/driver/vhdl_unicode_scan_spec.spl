@@ -1,0 +1,43 @@
+# VHDL expression scanners return byte offsets for substring callers.
+use compiler.driver.driver_compile_vhdl_util.{
+    _is_decimal_literal, _simple_decimal_to_i64, _simple_split_top_level,
+    _simple_find_top_level, _simple_find_matching_paren,
+    _simple_is_wrapped_parenthesized, _simple_vhdl_identifier
+}
+
+describe "VHDL source scanning after multibyte text":
+    it "finds ASCII separators after nested multibyte arguments":
+        val expression = "関数(λ,雪),port"
+        val index = _simple_find_top_level(expression, ",").unwrap()
+        expect(index).to_equal("関数(λ,雪)".byte_len())
+        expect(expression.substring(index + 1, expression.byte_len())).to_equal("port")
+        val parts = _simple_split_top_level(expression, ",")
+        expect(parts.len()).to_equal(2)
+        expect(parts[0]).to_equal("関数(λ,雪)")
+        expect(parts[1]).to_equal("port")
+
+    it "matches nested parentheses and rejects separate wrapped terms":
+        val close = _simple_find_matching_paren("関数((雪))", "関数".byte_len())
+        expect(close.unwrap()).to_equal("関数((雪)".byte_len())
+        expect(_simple_is_wrapped_parenthesized(" ((雪)) ")).to_equal(true)
+        expect(_simple_is_wrapped_parenthesized("(雪)(a)")).to_equal(false)
+
+    it "keeps ASCII identifier suffixes and replaces each unsupported scalar once":
+        expect(_simple_vhdl_identifier(" 2λ雪_signal9 ")).to_equal("out_2___signal9")
+        expect(_simple_vhdl_identifier("clk_1")).to_equal("clk_1")
+
+    it "only accepts nonempty ASCII decimals":
+        expect(_is_decimal_literal("")).to_equal(false)
+        expect(_is_decimal_literal("1２3")).to_equal(false)
+        expect(_is_decimal_literal("1203")).to_equal(true)
+        expect(_simple_decimal_to_i64("1203")).to_equal(1203)
+
+    it "keeps byte positions through four-byte characters and rejects malformed widths":
+        val expr = "(😀),z"
+        expect(_simple_find_top_level(expr, ",").unwrap()).to_equal(6)
+        expect(_simple_find_matching_paren(expr, 0).unwrap()).to_equal(5)
+        expect(_simple_split_top_level(expr, ",")[1]).to_equal("z")
+        expect(_simple_is_wrapped_parenthesized("(😀)")).to_equal(true)
+        expect(_simple_decimal_to_i64("1雪2")).to_equal(0)
+        expect(_is_decimal_literal("1😀")).to_equal(false)
+        expect(_simple_decimal_to_i64("4096")).to_equal(4096)

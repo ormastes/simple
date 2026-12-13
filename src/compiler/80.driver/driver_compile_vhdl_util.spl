@@ -2,7 +2,7 @@
 #
 # Extracted from driver_public_compile.spl. Contains:
 # - Text/character predicates (_is_decimal_digit, _is_ascii_letter, _is_decimal_literal)
-# - Numeric conversion (_simple_decimal_to_i64, _simple_decimal_digit_value)
+# - Numeric conversion (_simple_decimal_to_i64)
 # - Top-level text splitting (_simple_split_top_level, _simple_find_top_level, _simple_find_matching_paren, _simple_is_wrapped_parenthesized)
 # - VHDL identifier sanitization (_simple_vhdl_identifier, _simple_param_vhdl_name)
 # - List helpers (vhdl_text_list_contains, _text_list_index, _text_list_index_from)
@@ -18,11 +18,13 @@ fn _is_decimal_digit(ch: text) -> bool:
     ch == "0" or ch == "1" or ch == "2" or ch == "3" or ch == "4" or ch == "5" or ch == "6" or ch == "7" or ch == "8" or ch == "9"
 
 fn _is_decimal_literal(value: text) -> bool:
-    if value.len() == 0:
+    if value == "":
         return false
     var i = 0
-    while i < value.len():
-        if not _is_decimal_digit(value.substring(i, i + 1)):
+    val end_byte = value.byte_len()
+    while i < end_byte:
+        val digit = value.byte_at(i)
+        if digit < 48 or digit > 57:
             return false
         i = i + 1
     true
@@ -43,52 +45,44 @@ fn _simple_join_text(items: [text], sep: text) -> text:
 fn _simple_decimal_to_i64(value: text) -> i64:
     var out = 0
     var i = 0
-    while i < value.len():
-        out = out * 10 + _simple_decimal_digit_value(value.substring(i, i + 1))
+    val end_byte = value.byte_len()
+    while i < end_byte:
+        val digit = value.byte_at(i)
+        if digit < 48 or digit > 57:
+            return 0
+        out = out * 10 + (digit - 48)
         i = i + 1
     out
-
-fn _simple_decimal_digit_value(ch: text) -> i64:
-    match ch:
-        case "0": 0
-        case "1": 1
-        case "2": 2
-        case "3": 3
-        case "4": 4
-        case "5": 5
-        case "6": 6
-        case "7": 7
-        case "8": 8
-        case "9": 9
-        case _: 0
 
 fn _simple_split_top_level(value: text, sep: text) -> [text]:
     var parts: [text] = []
     var start = 0
     var depth = 0
     var i = 0
-    while i < value.len():
-        val ch = value.substring(i, i + 1)
-        if ch == "(":
+    val end_byte = value.byte_len()
+    while i < end_byte:
+        val ch = value.byte_at(i)
+        if ch == 40:
             depth = depth + 1
-        if ch == ")":
+        if ch == 41:
             depth = depth - 1
-        if depth == 0 and ch == sep:
+        if depth == 0 and sep.byte_len() == 1 and ch == sep.byte_at(0):
             parts = parts.push(value.substring(start, i))
             start = i + 1
         i = i + 1
-    parts.push(value.substring(start, value.byte_len()))
+    parts.push(value.substring(start, end_byte))
 
 fn _simple_find_top_level(value: text, needle: text) -> Option<i64>:
     var depth = 0
     var i = 0
-    while i < value.len():
-        val ch = value.substring(i, i + 1)
-        if ch == "(":
+    val end_byte = value.byte_len()
+    while i < end_byte:
+        val ch = value.byte_at(i)
+        if ch == 40:
             depth = depth + 1
-        if ch == ")":
+        if ch == 41:
             depth = depth - 1
-        if depth == 0 and ch == needle:
+        if depth == 0 and needle.byte_len() == 1 and ch == needle.byte_at(0):
             return Some(i)
         i = i + 1
     None
@@ -96,11 +90,12 @@ fn _simple_find_top_level(value: text, needle: text) -> Option<i64>:
 fn _simple_find_matching_paren(value: text, open_index: i64) -> Option<i64>:
     var depth = 0
     var i = open_index
-    while i < value.len():
-        val ch = value.substring(i, i + 1)
-        if ch == "(":
+    val end_byte = value.byte_len()
+    while i < end_byte:
+        val ch = value.byte_at(i)
+        if ch == 40:
             depth = depth + 1
-        if ch == ")":
+        if ch == 41:
             depth = depth - 1
             if depth == 0:
                 return Some(i)
@@ -113,13 +108,14 @@ fn _simple_is_wrapped_parenthesized(value: text) -> bool:
         return false
     var depth = 0
     var i = 0
-    while i < trimmed.len():
-        val ch = trimmed.substring(i, i + 1)
-        if ch == "(":
+    val end_byte = trimmed.byte_len()
+    while i < end_byte:
+        val ch = trimmed.byte_at(i)
+        if ch == 40:
             depth = depth + 1
-        if ch == ")":
+        if ch == 41:
             depth = depth - 1
-            if depth == 0 and i != trimmed.len() - 1:
+            if depth == 0 and i != end_byte - 1:
                 return false
         i = i + 1
     depth == 0
@@ -129,14 +125,12 @@ fn _simple_vhdl_identifier(name: text) -> text:
     if trimmed == "":
         return ""
     var out = ""
-    var i = 0
-    while i < trimmed.len():
-        val ch = trimmed.substring(i, i + 1)
+    # Map each non-ASCII scalar to one replacement, independent of UTF-8 width.
+    for ch in trimmed.chars():
         if _is_ascii_letter(ch) or _is_decimal_digit(ch):
             out = out + ch
         else:
             out = out + "_"
-        i = i + 1
     val first = out.substring(0, 1)
     if _is_decimal_digit(first):
         out = "out_" + out
