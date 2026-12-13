@@ -102,12 +102,13 @@ static void owned_darwin_pin_release(uint64_t ref);
 #define RT_OWNED_ABI_MAX_TIMEOUT_MS 3600000
 #define RT_OWNED_ABI_MAX_OUTPUT_BYTES (16U * 1024U * 1024U)
 
-#if defined(__linux__) || defined(RT_OWNED_DARWIN_V4)
+/* Host allocator hooks are used on every POSIX host (FreeBSD included). */
 #ifndef RT_OWNED_HOST_MALLOC
 #define RT_OWNED_HOST_MALLOC malloc
 #define RT_OWNED_HOST_CALLOC calloc
 #define RT_OWNED_HOST_FREE free
 #endif
+#if defined(__linux__) || defined(RT_OWNED_DARWIN_V4)
 typedef struct RtOwnedTreeSample {
     int64_t charge_bytes;
     int64_t io_read_bytes;
