@@ -1184,3 +1184,15 @@ b0_e probe, i32-collapses-to-i64 row.
   - `test/01_unit/compiler/hir/primitive_method_identity_spec.spl`: `3 total, 3 passed, 0 failed`.
   - `test/01_unit/compiler/35.semantics/primitive_receiver_intrinsic_ufcs_precedence_spec.spl`: `6 total, 6 passed, 0 failed`.
 - **Remaining check:** Rebuild Stage-3/Stage-4 `bin/simple` and run `native-build --backend llvm` on `test/fixtures/compiler/primitive_trait_identity/main.spl` (`--source src/lib --source test/fixtures/compiler/primitive_trait_identity`) expecting exit code `0`.
+
+## 2026-12-13 rc-74 LLVM native verification receipt (blocked on post-c2c22c2fa55 Stage 3 rebuild)
+
+- **Status:** `verification_pending` (blocked on Stage 3 compiler rebuilt after `c2c22c2fa55e5192280276fbb21c0777a5f7de2a`).
+- **Compiler binary:** `/dev/shm/rc_p34_goal_20261213/rc74-readonly/unpack/simple-bootstrap-1.0.0-rc.74-linux-aarch64/bin/simple` (`da3618d33f3e1bd44482cfab9abe8398bf0c1505`, `rc-1.0.0-rc.74`).
+- **Empirical `rc-74` run (`test/fixtures/compiler/primitive_trait_identity/main.spl`):**
+  - Command: `simple native-build --backend llvm --runtime-bundle core-c-bootstrap --entry-closure --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled --source src/compositions/core_host_slim --source src/compositions/backends_host_only --source src/compiler --source src/app --source src/lib --source test/fixtures/compiler/primitive_trait_identity --entry test/fixtures/compiler/primitive_trait_identity/main.spl --output .../primitive_trait_identity_bin`
+  - Build: `BUILD_EXIT=0` (wall `0:38.23`, max RSS `438900 kB`).
+  - Run: `RUN_EXIT=8` (wall `0:00.00`, max RSS `1060 kB`), corresponding to line 16 (`if "x".inherited() != 1002: return 8`) after lines 8-15 (`i32`, `i64`, `text.mark()`, `i64.inherited()`, `Control.mark()`, `Narrow.mark()`, `Narrow.inherited()`) passed. (Running without `--source test/fixtures/compiler/primitive_trait_identity` fails HIR lowering with `missing module surface for provider`, `BUILD_EXIT=1`, max RSS `401484 kB`.)
+- **Root-cause / commit timeline check (`da3618d33f3e1bd44482cfab9abe8398bf0c1505..origin/release/1.0.0`):**
+  - `c2c22c2fa55` (2026-12-07, `fix(mir,bug-db): resolve batch A1-4 compiler bugs and close verified seeds`) is **NOT** an ancestor of `da3618d33f3` (`rc-74`).
+  - The Dec 7 fix in `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl:3318-3338` (`enum_match_expr_type` treating `Var`/`NamedVar` with `SymbolKind.Trait` explicit type as `weak_explicit`) IS present at `HEAD` (`402dcc7b8e90`). No additional compiler defect was found at `HEAD` for this exit-8 failure; verifying the fix natively requires a Stage 3 binary built post-`c2c22c2fa55`.

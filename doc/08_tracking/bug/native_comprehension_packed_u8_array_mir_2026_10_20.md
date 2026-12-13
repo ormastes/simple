@@ -36,3 +36,18 @@ the phase-3 MIR owner (agent a508755bae341480a).
   (`PASS comprehension_packed_u8 65,66`). Engine control: `test/01_unit/compiler/mir/comprehension_packed_u8_engine_native.spl`
   must print `PASS comprehension-packed-u8-engine`.
 - Retire the while-loop workaround in `frontend_advisory_preprocess_port_v1.spl:90` after the repro passes.
+
+## 2026-12-13 rc-74 LLVM native verification receipt (kept verification_pending)
+
+- **Status:** `verification_pending` (NOT closed — `test/fixtures/native/comprehension_packed_u8/main.spl` fails HIR lowering on `rc-74` because it lacks a `text_to_bytes` import).
+- **Compiler binary:** `/dev/shm/rc_p34_goal_20261213/rc74-readonly/unpack/simple-bootstrap-1.0.0-rc.74-linux-aarch64/bin/simple` (`da3618d33f3e1bd44482cfab9abe8398bf0c1505`, `rc-1.0.0-rc.74`).
+- **Fixture probe (`test/fixtures/native/comprehension_packed_u8/main.spl`, with `--source src/lib`):**
+  - Command: `simple native-build --backend llvm --runtime-bundle core-c-bootstrap --entry-closure --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled --source src/compositions/core_host_slim --source src/compositions/backends_host_only --source src/compiler --source src/app --source src/lib --entry test/fixtures/native/comprehension_packed_u8/main.spl --output .../comprehension_packed_u8_bin`
+  - Result: `BUILD_EXIT=1` (wall `1:05.40`, max RSS `651868 kB`). Error: `HIR lowering error in .../test/fixtures/native/comprehension_packed_u8/main.spl: unresolved name: text_to_bytes at .../test/fixtures/native/comprehension_packed_u8/main.spl:2:23`.
+- **Direct comprehension probe (temp `_tmp_comprehension_packed_u8_probe.spl` importing `use std.common.string_core.{text_to_bytes}`, deleted after test):**
+  - Exercised `[value as i64 for value in bytes]`, `[value as i64 for value in bytes if value > 65]`, and `[value as i64 for value in text_to_bytes(source)]`.
+  - Build: `BUILD_EXIT=0` (wall `1:00.82`, max RSS `712376 kB`).
+  - Run: `RUN_EXIT=0` (wall `0:00.00`, max RSS `1060 kB`), stdout: `PASS direct_comprehension_packed_u8 65,66`.
+- **Tip source & specs check:**
+  - `src/compiler/10.frontend/frontend_advisory_preprocess_port_v1.spl:94`: `@workaround` was already retired in `96d24fd9636` (2026-11-26) and refactored to `sha256_bytes(text_to_bytes(source))` in `ecefd1b0ff1`.
+  - Distinct `*_spec.spl` files at tip: `test/01_unit/compiler/mir/comprehension_packed_u8_spec.spl`, `test/01_unit/compiler/wa_src_lane3_workarounds_spec.spl`, and `test/01_unit/repro/verify_sweep/verify_sweep_reopened_spec.spl`.

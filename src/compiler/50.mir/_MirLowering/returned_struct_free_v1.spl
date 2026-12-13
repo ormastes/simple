@@ -2312,6 +2312,7 @@ impl MirLowering:
         var top: [i64] = self.returned_struct_release_frames[top_idx]
         top = top.push(sym_id)
         self.returned_struct_release_frames[top_idx] = top
+        self.rsf_record_object_unscoped_v1(sym_id, bound_local)
 
     me release_struct_arg_temps_v1(resolved_name: text, args: [HirCallArg], positions: [i64], regs: [i64], producers: [text], result: LocalId):
         """The direct call `resolved_name(args)` lowered to `result`. Free each fresh struct temporary
@@ -4581,6 +4582,7 @@ impl MirLowering:
         """Precompute Case (b) `val r = fresh()` locals eligible for scope/exit `rt_free`."""
         self.returned_struct_release_syms = {}
         self.returned_struct_bound_locals = {}
+        self.returned_struct_scope_tokens = {}
         self.returned_struct_inner_syms = {}
         self.returned_struct_wrapped_syms = {}
         self.returned_struct_wrapped_array_syms = {}
@@ -5038,6 +5040,7 @@ impl MirLowering:
         var top: [i64] = self.returned_struct_release_frames[top_idx]
         top = top.push(sym_id)
         self.returned_struct_release_frames[top_idx] = top
+        self.rsf_record_object_unscoped_v1(sym_id, bound_local)
 
     me maybe_register_struct_return_let_v1(sym_id: i64, init_expr: HirExpr, init_local: LocalId, bound_local: LocalId):
         # maybe_register_literal_object_let_v1 consumes the literal dest, so read it first.
@@ -5080,6 +5083,7 @@ impl MirLowering:
         var top: [i64] = self.returned_struct_release_frames[top_idx]
         top = top.push(sym_id)
         self.returned_struct_release_frames[top_idx] = top
+        self.rsf_record_object_unscoped_v1(sym_id, bound_local)
 
     me emit_pending_struct_releases_for_return_v1():
         if (not self.free_returned_structs and not self.free_literal_object_locals) or self.returned_struct_release_frames.len() == 0:
@@ -5805,6 +5809,46 @@ impl MirLowering:
                 kept.push(name)
         kept
 
+    me rsf_record_object_unscoped_v1(sym_id: i64, bound_local: LocalId):
+        """Capture rt_object_unscoped creation token for scope-safe block-end release (todo 1149 parity)."""
+        if bound_local.id < 0 or self.builder.current_block_has_explicit_terminator() or self.builder.loop_view_capture_v1.? or self.builder.unwind_target.?:
+            return
+        var b = self.builder
+        val word = b.emit_bitcast(mir_operand_copy(bound_local), MirType.i64())
+        val untag_mask = b.emit_const_int(-8)
+        val untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(untag_mask), MirType.i64())
+        val zero = b.emit_const_int(0)
+        val non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(untagged), mir_operand_copy(zero), MirType.bool())
+        val special_mask = b.emit_const_int(6)
+        val special_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_copy(special_mask), MirType.i64())
+        val tag_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(special_bits), mir_operand_copy(zero), MirType.bool())
+        val is_obj_ptr = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok), MirType.bool())
+        val token_local = b.new_temp(MirType.i64())
+        val init_zero = b.emit_const_int(0)
+        b.emit_copy(token_local, init_zero)
+        val probe_block = b.new_block(Some("obj_unscoped_probe"))
+        val join_block = b.new_block(Some("obj_unscoped_done"))
+        b.terminate_if(mir_operand_copy(is_obj_ptr), probe_block, join_block)
+        b.switch_to_block(probe_block)
+        val tag_one = b.emit_const_int(1)
+        val tagged = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(word), mir_operand_copy(tag_one), MirType.i64())
+        val probed_opt = b.emit_call(rsf_rt_operand_v1("rt_object_unscoped", [MirType.i64()], MirType.i64()),
+            [mir_operand_copy(tagged)], MirType.i64())
+        if val probed = probed_opt:
+            b.emit_copy(token_local, probed)
+        b.terminate_goto(join_block)
+        b.switch_to_block(join_block)
+        self.builder = b
+        self.returned_struct_scope_tokens[sym_id] = token_local.id
+
+    me emit_object_release_body_v1(sid: i64, lid: i64):
+        """Emit wrapped or guarded-struct release for `sid`/`lid`."""
+        if self.returned_struct_wrapped_syms.has(sid):
+            self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_syms[sid], self.returned_struct_inner_syms.get(sid) ?? [])
+        else:
+            val inner_fields: [i64] = self.returned_struct_inner_syms.get(sid) ?? []
+            self.emit_guarded_struct_free_with_inner_v1(LocalId(id: lid), inner_fields)
+
     me emit_object_release_for_sym_v1(sid: i64):
         """One release of a registered sym on the current edge."""
         if not self.returned_struct_bound_locals.has(sid) or self.object_release_revoked_syms.has(sid):
@@ -5821,11 +5865,30 @@ impl MirLowering:
         if self.returned_struct_wrapped_array_syms.has(sid):
             self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_array_syms[sid], [], true)
             return
-        if self.returned_struct_wrapped_syms.has(sid):
-            self.emit_wrapped_release_v1(LocalId(id: lid), self.returned_struct_wrapped_syms[sid], self.returned_struct_inner_syms.get(sid) ?? [])
-        else:
-            val inner_fields: [i64] = self.returned_struct_inner_syms.get(sid) ?? []
-            self.emit_guarded_struct_free_with_inner_v1(LocalId(id: lid), inner_fields)
+        if self.returned_struct_scope_tokens.has(sid):
+            var b = self.builder
+            if b.current_block_has_explicit_terminator() or b.loop_view_capture_v1.? or b.unwind_target.?:
+                return
+            val tok_id = self.returned_struct_scope_tokens[sid]
+            val ok_opt = b.emit_call(rsf_rt_operand_v1("rt_object_release_ok", [MirType.i64()], MirType.i64()),
+                [mir_operand_copy(LocalId(id: tok_id))], MirType.i64())
+            if val ok_val = ok_opt:
+                val one = b.emit_const_int(1)
+                val release_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(ok_val), mir_operand_copy(one), MirType.bool())
+                val release_block = b.new_block(Some("obj_scope_release"))
+                val join_block = b.new_block(Some("obj_scope_release_done"))
+                b.terminate_if(mir_operand_copy(release_ok), release_block, join_block)
+                b.switch_to_block(release_block)
+                self.builder = b
+                self.emit_object_release_body_v1(sid, lid)
+                b = self.builder
+                if not b.current_block_has_explicit_terminator():
+                    b.terminate_goto(join_block)
+                b.switch_to_block(join_block)
+                self.builder = b
+                return
+            self.builder = b
+        self.emit_object_release_body_v1(sid, lid)
 
     me emit_pending_struct_releases_for_loop_exit_v1():
         """`break` / `continue`: release every frame opened inside the innermost
