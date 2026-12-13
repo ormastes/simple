@@ -160,12 +160,13 @@ expect(wine_proton_runtime_readiness_gate(wine_proton_fixture_wine_gates(), wine
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 9 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 val evidence = proton_fixture_non_wine_runtime_evidence()
 expect(proton_non_wine_runtime_gate(evidence)).to_equal("ready")
+expect(proton_non_wine_feature_evidence(evidence).contains("wine-full")).to_equal(false)
 expect(proton_non_wine_feature_evidence(evidence)).to_contain("steam-runtime")
 expect(proton_non_wine_feature_evidence(evidence)).to_contain("pressure-vessel-container")
 expect(proton_non_wine_feature_evidence(evidence)).to_contain("dxvk")
@@ -198,20 +199,26 @@ expect(plan.runtime_features).to_contain("vkd3d-proton")
 
 </details>
 
-### REQ-PROTON-009: non-executing launch handoff
+### REQ-PROTON-009: local launch handoff
 
-#### should emit a dry-run handoff and keep real execution blocked
+The local pressure-vessel fixture validates the container and command.
+The dispatch result records the handoff without starting Wine or a game.
+
+#### should distinguish dry-run planning from local container dispatch
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 9 lines folded for reproduction.
+Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 val request = proton_session_request_new("480", "steamapps/compatdata/480/pfx", "hl2.exe", ["-novid"])
 val plan = proton_session_plan(request, proton_fixture_non_wine_runtime_evidence())
-expect(proton_session_launch_handoff(plan, false).error).to_equal("execution-not-implemented")
+val dispatched = proton_session_launch_handoff(plan, false)
+expect(dispatched.ok).to_equal(true)
+expect(dispatched.status).to_equal("exec-dispatched")
+expect(dispatched.launch_command).to_equal("wine64 hl2.exe -novid")
 val handoff = proton_session_launch_handoff(plan, true)
 expect(handoff.status).to_equal("dry-run-ready")
 expect(handoff.container_profile).to_contain("pressure-vessel")
@@ -263,7 +270,7 @@ Tests covering:
 - REQ-PROTON-006: structured runtime evidence
 - REQ-PROTON-007: non-Wine Proton subsystem evidence
 - REQ-PROTON-008: non-Wine launch session planning
-- REQ-PROTON-009: non-executing launch handoff
+- REQ-PROTON-009: local launch handoff
 
 ## Scenario Summary
 
