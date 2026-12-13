@@ -452,6 +452,11 @@ impl<'a> MirLowerer<'a> {
                     // `val y: f64 = 3` — the literal is a float constant.
                     let vreg = self.float_slot_from_int_literal(effective_declared_ty, val, raw_vreg)?;
                     let local_idx = *local_index;
+                    if self.slice_lambda_candidates.contains(&local_idx) && matches!(val.kind, HirExprKind::Lambda { .. })
+                        && self.closure_returns_fresh_slice(vreg)?
+                    {
+                        self.fresh_text_lambdas.insert(local_idx);
+                    }
                     let value_ty = if vreg != raw_vreg { effective_declared_ty } else { val.ty };
 
                     // Bug (seed_array_local_alias_cow_bypass_2026-07-17): `var c = arr`
@@ -749,11 +754,7 @@ impl<'a> MirLowerer<'a> {
                     // emitted. Observe its allocation owner after the store.
                     if vreg == raw_vreg
                         && self.struct_return_releases.scalar_option_locals.contains(&local_idx)
-                        && self.with_func(|func, current_block| {
-                            func.block_mut(current_block).is_some_and(|block| {
-                                matches!(block.instructions.last(), Some(MirInst::OptionSome { dest, .. }) if *dest == vreg)
-                            })
-                        })?
+                        && self.is_fresh_option_reg(vreg)?
                     {
                         self.struct_release_ready.insert(local_idx);
                     }
@@ -1699,6 +1700,20 @@ impl<'a> MirLowerer<'a> {
                         let release_old_array = released_array_target
                             && (fresh_call.is_some()
                                 || matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }));
+                        let option_write = match &target.kind {
+                            HirExprKind::Local(local)
+                                if self.struct_release_ready.contains(local)
+                                    && self.struct_return_releases.scalar_option_locals.contains(local) =>
+                            {
+                                Some((*local, store_val == raw_val_reg && self.is_fresh_option_reg(store_val)?))
+                            }
+                            _ => None,
+                        };
+                        // The RHS may read the old payload. Release its shell
+                        // only after a distinct fresh producer is confirmed.
+                        if let Some((local, true)) = option_write {
+                            self.emit_struct_release_of_local(local)?;
+                        }
                         let old_ty = target.ty;
                         let addr_reg = self.lower_lvalue(target)?;
                         self.with_func(|func, current_block| {
@@ -1735,6 +1750,16 @@ impl<'a> MirLowerer<'a> {
                                 }
                             }
                         })?;
+                        if let Some((local, fresh)) = option_write {
+                            let token = if fresh {
+                                self.emit_object_unscoped_answer(store_val)?
+                            } else {
+                                // An unconfirmed producer can still return the
+                                // old shell. The new store carries no proof.
+                                self.lower_expr(&HirExpr { kind: HirExprKind::Integer(0), ty: TypeId::I64 })?
+                            };
+                            self.store_object_owner_token(local, token)?;
+                        }
                     }
                 }
 
@@ -3543,6 +3568,11 @@ impl<'a> MirLowerer<'a> {
     /// that address from a reused one. Same shape as `rt_closure_unscoped`
     /// (todo 1124) and `rt_string_unscoped` (todo 1125).
     fn record_object_unscoped(&mut self, local_index: usize, value: VReg) -> MirLowerResult<()> {
+        let token = self.emit_object_unscoped_answer(value)?;
+        self.store_object_owner_token(local_index, token)
+    }
+
+    fn store_object_owner_token(&mut self, local_index: usize, token: VReg) -> MirLowerResult<()> {
         if !self.object_token_addresses.contains_key(&local_index) {
             let addr = self.with_func(|func, _| {
                 let (zero, addr) = (func.new_vreg(), func.new_vreg());
@@ -3559,16 +3589,23 @@ impl<'a> MirLowerer<'a> {
             })?;
             self.object_token_addresses.entry(local_index).or_default().push(addr);
         }
-        let flag = self.emit_object_unscoped_answer(value)?;
         let addr = self.with_func(|func, current_block| {
             let addr = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::LocalAddr { dest: addr, local_index: 0 });
-            block.instructions.push(MirInst::Store { addr, value: flag, ty: TypeId::I64 });
+            block.instructions.push(MirInst::Store { addr, value: token, ty: TypeId::I64 });
             addr
         })?;
         self.object_token_addresses.entry(local_index).or_default().push(addr);
         Ok(())
+    }
+
+    fn is_fresh_option_reg(&mut self, value: VReg) -> MirLowerResult<bool> {
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).is_some_and(|block| {
+                matches!(block.instructions.last(), Some(MirInst::OptionSome { dest, .. }) if *dest == value)
+            })
+        })
     }
 
     /// Todo 1149: `rt_object_unscoped(value)`, asked right after `value` (a
@@ -3710,6 +3747,25 @@ impl<'a> MirLowerer<'a> {
                 });
             }
         })
+    }
+
+    /// Confirm the stored closure's outlined entry exits directly with the actual
+    /// fresh slicing call's register. Branches, coercions and other dispatches fail closed.
+    fn closure_returns_fresh_slice(&mut self, closure: VReg) -> MirLowerResult<bool> {
+        let result = self.with_func(|func, current| {
+            let entry = func.block(current)?.instructions.iter().rev().find_map(|inst| match inst {
+                MirInst::ClosureCreate { dest, body_block, .. } if *dest == closure => *body_block,
+                _ => None,
+            })?;
+            let body = func.block(entry)?;
+            let Terminator::Return(Some(returned)) = body.terminator else { return None; };
+            body.instructions.iter().find_map(|inst| match inst {
+                MirInst::Call { dest: Some(dest), target, .. }
+                    if *dest == returned && target.name() == "rt_string_slice_fresh" => Some(returned),
+                _ => None,
+            })
+        })?;
+        Ok(result.is_some_and(|reg| self.fresh_text_call_regs.contains(&reg)))
     }
 
     /// A `return` inside a lambda body (`\:` lambda, trailing block) leaves

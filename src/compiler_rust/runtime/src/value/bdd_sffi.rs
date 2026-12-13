@@ -341,6 +341,27 @@ pub extern "C" fn rt_bdd_note_skip() {
     BDD_SKIPPED.with(|cell| *cell.borrow_mut() += 1);
 }
 
+/// Literal skip tags have no tracked justification. Match the critical
+/// profile rejection of skip_it in std.spec.skip_governance.
+pub fn skip_tag_rejected() -> bool {
+    matches!(
+        std::env::var("SIMPLE_SAFETY_PROFILE").unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+        "critical" | "verified" | "mission-critical" | "mission_critical"
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn rt_bdd_skip_tag_rv(name: i64) {
+    if skip_tag_rejected() {
+        rt_bdd_it_start_rv(name);
+        push_bdd_failure("Skip tag requires a tracked reason under critical".to_string());
+        rt_bdd_it_end(0);
+    } else {
+        rt_bdd_note_skip();
+        println!("  {} (skipped)", unsafe { rv_to_string(RuntimeValue(name as u64)) });
+    }
+}
+
 /// Skipped examples counted by `rt_bdd_note_skip` since the last clear.
 pub fn rt_bdd_skipped_count() -> usize {
     BDD_SKIPPED.with(|cell| *cell.borrow())

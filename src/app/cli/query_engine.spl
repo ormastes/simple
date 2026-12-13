@@ -19,7 +19,7 @@ use app.cli.query_rich_common.{query_file_read_rich}
 use app.lsp.nogc_sync_mut.lsp_bounded_search.{lsp_bounded_search_budget_default_v1,
     lsp_bounded_search_word_v1, lsp_bounded_search_decl_v1,
     lsp_bounded_search_truncation_note_v1}
-use app.cli.query_helpers.{_extract_params_from, _extract_ident_from, _extract_return_from, _count_indent}
+use app.cli.query_helpers.{_query_ident_byte, _extract_params_from, _extract_ident_from, _extract_return_from, _count_indent}
 use app.cli.query_outline.{OutlineSymbol, OutlineImport, OutlineSnapshot,
     OutlineOptions, parse_outline_file, parse_outline_snapshot,
     parse_outline_import_lines}
@@ -629,27 +629,25 @@ fn _resolve_module_path(mod_path: text) -> text:
     ""
 
 fn _contains_word(line: text, word: text) -> bool:
-    # Check if line contains the word with word boundary-like checks
+    # Compare bytes without slicing inside a multibyte character.
+    val width = word.byte_len()
+    val size = line.byte_len()
+    if width == 0 or width > size:
+        return false
+    val first = word.byte_at(0)
     var pos = 0
-    while pos <= line.len() - word.len():
-        val candidate = line.substring(pos, pos + word.len())
-        if candidate == word:
-            # Check boundaries
-            var left_ok = true
-            var right_ok = true
-            if pos > 0:
-                val lch = line.substring(pos - 1, pos)
-                left_ok = not _is_word_char(lch)
-            if pos + word.len() < line.len():
-                val rch = line.substring(pos + word.len(), pos + word.len() + 1)
-                right_ok = not _is_word_char(rch)
-            if left_ok and right_ok:
-                return true
+    while pos + width <= size:
+        if line.byte_at(pos) == first:
+            var matched = 1
+            while matched < width and line.byte_at(pos + matched) == word.byte_at(matched):
+                matched = matched + 1
+            if matched == width:
+                val left_ok = pos == 0 or not _query_ident_byte(line.byte_at(pos - 1) as i64)
+                val right_ok = pos + width == size or not _query_ident_byte(line.byte_at(pos + width) as i64)
+                if left_ok and right_ok:
+                    return true
         pos = pos + 1
     false
-
-fn _is_word_char(ch: text) -> bool:
-    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
 
 fn _list_contains(items: [text], item: text) -> bool:
     for x in items:

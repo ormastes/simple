@@ -670,6 +670,36 @@ mcp_bd_selftest() {
     || { echo "FAIL selftest: item3 - colon-path sidecar was not written" >&2; mcp_bd_selftest_failed=1; }
   rm -rf "${item3_root}"
 
+  # Exercise the actual build launcher without building or deploying a server.
+  # The compiler must receive admitted worker settings and no caller-only key.
+  cat >"${tmp}/probe-compiler" <<'PROBE'
+#!/bin/sh
+set -eu
+test "$1" = native-build
+test "${MCP_BD_CALLER_ONLY+x}" != x
+test "${SIMPLE_NO_STUB_FALLBACK:-}" = 1
+test "${SIMPLE_HIR_SHARDING:-}" = 1
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --output ]; then
+    printf '%s\n' 'launcher checked' >"$2"
+    exit 0
+  fi
+  shift
+done
+exit 1
+PROBE
+  chmod +x "${tmp}/probe-compiler"
+  if ! (
+    export MCP_BD_CALLER_ONLY=1 SIMPLE_HIR_SHARDING=1
+    MCP_BD_COMPILER="${tmp}/probe-compiler"
+    MCP_BD_CACHE_DIR="${tmp}/cache"
+    MCP_BD_OUTPUT_DIR="${tmp}"
+    mcp_bd_build_one env-probe src/app/mcp/main.spl "${tmp}/probe output"
+  ); then
+    echo "FAIL selftest: MCP native-build worker environment" >&2
+    mcp_bd_selftest_failed=1
+  fi
+
   rm -rf "${tmp}"
   trap - EXIT
 
@@ -677,7 +707,7 @@ mcp_bd_selftest() {
     echo "FAIL — bootstrap-mcp-build-deploy.shs selftest: one or more fixtures failed"
     return 1
   fi
-  echo "PASS — bootstrap-mcp-build-deploy.shs selftest: 34 fixture(s) checked, 0 failed"
+  echo "PASS — bootstrap-mcp-build-deploy.shs selftest: 35 fixture(s) checked, 0 failed"
   return 0
 }
 
@@ -698,16 +728,22 @@ mcp_bd_build_one() {
   extra_source=${4:-}
   rm -f "${output}"
   set +e
-  env SIMPLE_NO_STUB_FALLBACK=1 \
-    "${MCP_BD_COMPILER}" native-build \
-    ${MCP_BD_TARGET:+--target "${MCP_BD_TARGET}"} \
-    ${MCP_BD_BACKEND:+--backend "${MCP_BD_BACKEND}"} \
-    --source src/compiler --source src/app --source src/lib \
-    ${extra_source:+--source "${extra_source}"} --entry-closure \
-    --entry "${entry}" --threads "${MCP_BD_JOBS:-1}" \
-    --cache-dir "${MCP_BD_CACHE_DIR}" \
-    ${MCP_BD_RUNTIME_PATH:+--runtime-path "${MCP_BD_RUNTIME_PATH}"} \
-    --output "${output}" >"${MCP_BD_OUTPUT_DIR}/${name}.build.log" 2>&1
+  # The HIR pool refuses unrecognized environment keys. Use the same
+  # admitted environment as Phase C and confine its exec to this child.
+  (
+    . "${script_dir}/phase-c-backend-commands.shs" || exit 1
+    export SIMPLE_NO_STUB_FALLBACK=1
+    bootstrap_phase_c_tool_row_exec \
+      "${MCP_BD_COMPILER}" native-build \
+      ${MCP_BD_TARGET:+--target "${MCP_BD_TARGET}"} \
+      ${MCP_BD_BACKEND:+--backend "${MCP_BD_BACKEND}"} \
+      --source src/compiler --source src/app --source src/lib \
+      ${extra_source:+--source "${extra_source}"} --entry-closure \
+      --entry "${entry}" --threads "${MCP_BD_JOBS:-1}" \
+      --cache-dir "${MCP_BD_CACHE_DIR}" \
+      ${MCP_BD_RUNTIME_PATH:+--runtime-path "${MCP_BD_RUNTIME_PATH}"} \
+      --output "${output}"
+  ) >"${MCP_BD_OUTPUT_DIR}/${name}.build.log" 2>&1
   status=$?
   set -e
   if [ "${status}" -ne 0 ] || [ ! -s "${output}" ]; then

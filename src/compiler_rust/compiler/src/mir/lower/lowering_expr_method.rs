@@ -2392,6 +2392,12 @@ impl<'a> MirLowerer<'a> {
                         dest
                     })?
                 };
+                // The slice ABI takes raw byte offsets. Untyped lambda
+                // parameters carry tagged integers, just as at a declared
+                // i64 call boundary. Leave the implicit open end untouched.
+                let mut bounds = [start_reg, end_reg];
+                self.coerce_args_for_param_slots(&[TypeId::I64; 2], args, &mut bounds[..args.len()], false)?;
+                let [start_reg, end_reg] = bounds;
                 let step_reg = self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     func.block_mut(current_block)
@@ -3898,15 +3904,15 @@ mod enum_discriminant_abi_tests {
     /// The builtin Result/Option discriminants now AGREE with the MIR `.spl`
     /// lowering's DECLARED ORDINAL (`Ok`/`Some` = 0, `Err`/`None` = 1), closing
     /// enum_discriminant_convention_split_hashed_seed_vs_positional_pure_simple_2026-08-08.
-    /// User variants remain name-derived in the seed (no enum order at every
-    /// lowering site) and must never alias the builtin slots.
+    /// Only an unregistered variant uses the hash fallback. Ordinary names
+    /// like Circle may already have a declared ordinal in the shared registry.
     #[test]
     fn seed_builtin_discriminants_are_the_declared_ordinal() {
         assert_eq!(MirLowerer::enum_variant_discriminant("Ok"), 0);
         assert_eq!(MirLowerer::enum_variant_discriminant("Err"), 1);
         assert_eq!(MirLowerer::enum_variant_discriminant("Some"), 0);
         assert_eq!(MirLowerer::enum_variant_discriminant("None"), 1);
-        assert!(MirLowerer::enum_variant_discriminant("Circle") > 1);
+        assert!(MirLowerer::enum_variant_discriminant("UnregisteredSeedOrdinalProbe") > 1);
     }
 }
 

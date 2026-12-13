@@ -125,3 +125,17 @@ The renderer passed the text and JSON path-escaping smoke. The standalone
 check source execution timed out while lowering its 560-module closure.
 The original diagnostic contract remains open for a source-matched CLI run
 of the updated integration specs.
+
+## 2026-12-13 public parser diagnostics
+
+The public check handler still printed raw parser errors and dropped them
+from JSON output. It now calls the same E0002 formatter as the standalone
+check entry point. Missing and malformed input diagnostics retain file order
+in the public summary.
+
+The direct interpreter library reported five passing parser-renderer examples.
+A focused harness executed the source handlers with controlled file-read and
+parser errors. Before the fix it produced raw parse text and only E0001 in
+JSON. Afterward it printed E0002 with help and the JSON summary retained both
+errors. Two CLI integration examples cover those paths. The full public CLI
+and semantic type mismatch contract still need source-matched verification.

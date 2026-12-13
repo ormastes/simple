@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 11 | 11 | 0 | 0 |
+| 13 | 13 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -343,6 +343,97 @@ expect(absent(w)).to_be_nil()
 
 </details>
 
+#### releases private local-lambda slices and preserves shared or retained strings
+
+- Read proper three-byte slices without growing the live string count
+   - Expected: local_slice_reads(source, 1000) equals `3000`
+   - Expected: live_strings() - before <= 10 is true
+- Preserve cached short strings and the aliased full-range receiver
+   - Expected: local_slice_reads("", 2) equals `0`
+   - Expected: local_slice_reads("a", 2) equals `2`
+   - Expected: local_slice_reads(whole, 2) equals `6`
+   - Expected: alias equals `abc`
+- Keep all stored slices and the field returned by a user method
+   - Expected: local_slice_kept(source, 4) equals `4`
+   - Expected: live_strings() - before_keep >= 4 is true
+   - Expected: size equals `3`
+   - Expected: after_user >= before_user is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 23 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Read proper three-byte slices without growing the live string count")
+val source = "abc" + "de"
+val before = live_strings()
+expect(local_slice_reads(source, 1000)).to_equal(3000)
+expect(live_strings() - before <= 10).to_equal(true)
+step("Preserve cached short strings and the aliased full-range receiver")
+expect(local_slice_reads("", 2)).to_equal(0)
+expect(local_slice_reads("a", 2)).to_equal(2)
+val whole = "a" + "bc"
+val alias = whole
+expect(local_slice_reads(whole, 2)).to_equal(6)
+expect(alias).to_equal("abc")
+step("Keep all stored slices and the field returned by a user method")
+STASH = []
+val before_keep = live_strings()
+expect(local_slice_kept(source, 4)).to_equal(4)
+expect(live_strings() - before_keep >= 4).to_equal(true)
+val field = "x" + "yz"
+val before_user = live_strings()
+val size = local_user_slice(field)
+val after_user = live_strings()
+expect(size).to_equal(3)
+expect(after_user >= before_user).to_equal(true)
+```
+
+</details>
+
+#### releases text read through a factory-returned callback's private alias
+
+- Apply the returned reader to fresh slices and concatenations
+   - Expected: call_selected_reader(false, w, 1000) equals `5000`
+   - Expected: live_strings() - before <= 10 is true
+- Select the retaining target through the same alias and call sites
+   - Expected: call_selected_reader(true, w, 2) equals `10`
+   - Expected: STASH.len() equals `4`
+   - Expected: live_strings() - before_keep >= 4 is true
+- Select a fresh reader again after the retaining call
+   - Expected: call_selected_reader(false, w, 100) equals `500`
+   - Expected: live_strings() - again <= 10 is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 15 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Apply the returned reader to fresh slices and concatenations")
+val w = "a" + "b"
+val before = live_strings()
+expect(call_selected_reader(false, w, 1000)).to_equal(5000)
+expect(live_strings() - before <= 10).to_equal(true)
+step("Select the retaining target through the same alias and call sites")
+STASH = []
+val before_keep = live_strings()
+expect(call_selected_reader(true, w, 2)).to_equal(10)
+expect(STASH.len()).to_equal(4)
+expect(live_strings() - before_keep >= 4).to_equal(true)
+step("Select a fresh reader again after the retaining call")
+val again = live_strings()
+expect(call_selected_reader(false, w, 100)).to_equal(500)
+expect(live_strings() - again <= 10).to_equal(true)
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -362,8 +453,8 @@ Tests covering seed JIT frees residual fresh-text forms (todo 1125).
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 11 |
-| Active scenarios | 11 |
+| Total scenarios | 13 |
+| Active scenarios | 13 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

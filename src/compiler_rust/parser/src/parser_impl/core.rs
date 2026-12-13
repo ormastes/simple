@@ -1200,7 +1200,15 @@ impl<'a> Parser<'a> {
                     // capability-scoped form above preserves capability names;
                     // this branch stays capability-empty and therefore cannot
                     // grant FFI authority accidentally.
-                    let _capability_header = self.parse_expression()?;
+                    // A named header still requires a colon. An ordinary
+                    // contextual call can end at a statement boundary.
+                    let named_header = matches!(&self.peek_nth(2).kind,
+                        TokenKind::Identifier { name, .. } if name == "reason" || name == "capabilities")
+                        && self.peek_nth(3).kind == TokenKind::Colon;
+                    let call = self.parse_expression()?;
+                    if !named_header && !self.check(&TokenKind::Colon) {
+                        return Ok(Node::Expression(call));
+                    }
                     self.expect(&TokenKind::Colon)?;
                     let block = self.parse_block()?;
                     Ok(Node::Expression(Expr::UnsafeBlock(block.statements, vec![])))

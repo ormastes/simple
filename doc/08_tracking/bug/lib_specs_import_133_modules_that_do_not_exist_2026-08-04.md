@@ -350,3 +350,33 @@ suite would neutralise it". No untagged spec with a missing import remains in th
 census scope; the record stays `open` for the 39 missing `std.*` module paths
 across the 28 already-tagged `@tag:in-development` specs (blocked on re-merge of
 modules set aside in fcbec1c3b62/e9da588ee61 or first implementation).
+
+## 2026-12-13 Wine RTL string bridge
+
+Restored the bounded Wine startup model from 7676f37e14c after its removal
+with the other Wine modules in 2cca0bc59c4. Prefixed private helpers to
+avoid collisions with sibling modules. The catalog still exports the RTL
+string dispatch gate. Reactivated wine_rtl_string_spec.spl and added empty
+and truncated sequence coverage. A direct compiler library probe loaded the
+real imports and evaluated all 29 comparisons from five examples. The
+standalone self-hosted test runner was unavailable. Other imports remain open.
+
+## 2026-12-13 PostgreSQL wire protocol session limits
+
+Restored linux_limits and scalar_limits from the parent of fcbec1c3b62.
+The resource configuration retains the original 8 MiB response limit
+locally because the historical wire encoder is absent. Reactivated
+postgres_mimic_scalar_limits_spec.spl. Direct compiler library evaluation
+loaded the two std imports and passed nine comparisons across five examples,
+including source mutation, invalid buffer size and negative capacity. The
+self-hosted suite was unavailable. Other missing library imports remain open.
+
+## 2026-12-13 UI step projection
+
+Recovered common.spec.evidence.ui_step_render from 56c0324a706 and restored
+the spec to the active suite. The current Markdown renderer splits table
+cells before escaping them, so the projection encodes captured separators
+and line breaks before assembling state rows. Direct compiler library
+evaluation passed 25 comparisons in five examples, including audience
+filtering, then reproduced and fixed the two-comparison delimiter example.
+The self-hosted runner was unavailable. Other library imports remain open.

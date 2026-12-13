@@ -1,6 +1,20 @@
 # SMF writer/kernel trailer layout skew: toolchain cannot emit a kernel-recognized role-2 library
 
-**Status:** FIXING — projected from `bug_db.sdn` status `fixing` on 2026-12-11; this record had no Status line.
+**Status** Fixed 2026-12-13 for explicitly requested SimpleOS native library envelopes.
+
+The compiler driver now exposes `generate_simpleos_library_smf` for a linked
+native library and an explicit target. The linker emits a v1.3 reloadable
+trailer and preserves the native bytes. Executable and aspect-pack defaults
+are unchanged. The kernel still checks the native format and architecture.
+
+A direct Cranelift probe passed the 416-byte ELF fixture through the driver,
+linker and kernel extraction functions. Wrong architecture, executable role
+and invalid native magic were rejected. The compiler header reader also
+recovered both offsets for a 257-byte AArch64 test stub. The full loader
+registry and in-guest execution were outside the probe.
+
+## Historical investigation
+
 ## Open 2026-11-25 — the 2026-09-16 "Closed" header was bookkeeping, not a fix; mechanism has since changed (see triage below)
 
 ## Triage 2026-11-25 (work/p2w5-ac-20261125) — still OPEN, but the skew mechanism is gone

@@ -139,6 +139,7 @@ mod tests {
         // failed on Windows. Use a real tempdir (like the sibling single-file
         // tests) so the asserted parent is correct on every host.
         let dir = tempfile::tempdir().unwrap();
+        let _scope = crate::fs_probe::isolate_project_fixture(dir.path());
         let file = dir.path().join("test.spl");
         let resolver = ModuleResolver::single_file(&file);
         assert_eq!(resolver.project_root(), dir.path());

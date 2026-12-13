@@ -1458,6 +1458,17 @@ pub(super) fn eval_bdd_builtin(
             // Use extract_desc_str to avoid evaluating FString interpolations in the test
             // description (e.g. `it "encodes {a:1} as bytes"` must not crash on `a`).
             let name_str = extract_desc_str(args, "unnamed");
+            if simple_parser::test_analyzer::has_skip_tag(args) {
+                if simple_runtime::value::bdd_sffi::skip_tag_rejected() {
+                    println!("  {name_str} FAILED (skip tag requires a tracked reason under critical)");
+                    BDD_COUNTS.with(|cell| cell.borrow_mut().1 += 1);
+                    record_test_result(get_current_describe_path(), name_str, false, false);
+                } else {
+                    println!("  {name_str} (skipped)");
+                    record_describe_level_skip(name_str);
+                }
+                return Ok(Some(Value::Nil));
+            }
             // For limited_it, extract named resource_limits argument
             let mut resource_limits = None;
             let mut block_index = trailing_block_index(args);

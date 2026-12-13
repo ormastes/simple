@@ -1964,7 +1964,7 @@ pub fn exempt_tool_entry_from_option_eq_precheck(path: &Path) {
 /// code the way `simple run` would, by lowering a copy with the entry
 /// synthesized, so every lane refuses the same comparisons. Literal range errors use
 /// the same lowering pass: an interpreter coercion would lose the offending
-/// value. Other lowering errors stay the interpreter's business.
+/// value. Concrete callable result contracts also use the HIR proof here.
 /// Only this file's own bodies are lowered; its imports give types through the
 /// module resolver, so a violation inside an imported helper file is not seen
 /// here (lowering the flattened import closure cost ~+0.1 s per spec).
@@ -1993,7 +1993,8 @@ fn reject_static_type_errors_in_interpreted_code(items: &[simple_parser::ast::No
     match lowered {
         Err(e) => {
             let message = e.to_string();
-            if message.contains(simple_compiler::hir::OPTION_VS_BARE_EQ_MARKER)
+            if matches!(e, simple_compiler::hir::LowerError::CallableResultMismatch(_))
+                || message.contains(simple_compiler::hir::OPTION_VS_BARE_EQ_MARKER)
                 || (message.contains(simple_compiler::hir::LOWERING_TYPE_ERROR_TAG)
                     && message.contains("literal") && message.contains("out of range for"))
             {

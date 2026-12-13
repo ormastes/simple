@@ -11693,9 +11693,12 @@ int rt_array_is_byte_packed(SplArray* value) {
     return (array->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
 }
 
+static int core_rc_explicit_free_admits(void* ptr);
+
 void rt_array_free(SplArray* value) {
     RtCoreArray* array = rt_core_as_registered_array((int64_t)(uintptr_t)value);
-    if (!array || !rt_core_unregister_array(array)) return;
+    if (!array || !core_rc_explicit_free_admits(array)) return;
+    if (!rt_core_unregister_array(array)) return;
     core_aux_array_data_free(array);
     free(array);
 }
@@ -11874,6 +11877,8 @@ static int rt_core_deep_free_plan_push(RtCoreDeepFreePlan* plan, void* ptr, int 
  * rt_core_as_enum use. Requiring RT_VALUE_TAG_HEAP (rather than also accepting
  * the untagged array form rt_core_as_array tolerates) additionally keeps a
  * TAG_INT payload from ever being mistaken for an array pointer. */
+static int core_rc_is_rooted(void* ptr);
+
 static int rt_core_deep_free_classify(int64_t value, void** out_ptr) {
     uintptr_t raw = (uintptr_t)value;
     *out_ptr = NULL;
@@ -11885,12 +11890,15 @@ static int rt_core_deep_free_classify(int64_t value, void** out_ptr) {
         if (kind == RT_VALUE_HEAP_ARRAY) {
             RtCoreArray* a = rt_core_as_array((int64_t)raw);
             if (!a) return RT_CORE_DEEP_FREE_REFUSE;
+            if (core_rc_is_rooted(a)) return RT_CORE_DEEP_FREE_REFUSE;
             *out_ptr = a;
             return RT_CORE_DEEP_FREE_ARRAY;
         }
         if (kind == RT_VALUE_HEAP_STRING) {
             RtCoreString* s = (RtCoreString*)p;
             if (s->reserved & RT_CORE_STRING_FLAG_SHARED) return RT_CORE_DEEP_FREE_REFUSE;
+            /* an rc root is freed only by its last count (rt_rc_release) */
+            if (core_rc_is_rooted(s)) return RT_CORE_DEEP_FREE_REFUSE;
             *out_ptr = s;
             return RT_CORE_DEEP_FREE_STRING;
         }
@@ -12039,6 +12047,7 @@ int64_t rt_array_free_deep(int64_t value) {
     if ((root_raw & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_HEAP) return 0;
     RtCoreArray* root = rt_core_as_registered_array(value);
     if (!root) return 0;
+    if (core_rc_is_rooted(root)) return 0;
     return rt_core_deep_free_run(root, RT_CORE_DEEP_FREE_ARRAY);
 }
 
@@ -12113,6 +12122,7 @@ int64_t rt_string_free(int64_t value) {
     RtCoreString* s = rt_core_as_string(value);
     if (!s) return 0;
     if (s->reserved & RT_CORE_STRING_FLAG_SHARED) return 0;
+    if (!core_rc_explicit_free_admits(s)) return 0;
     if (!rt_core_unregister_string(s)) return 0;
     free(s);
     return 1;
@@ -12332,6 +12342,58 @@ static int core_rc_child_node(int64_t value, RtCoreRcNode* node) {
     node->kind = RT_CORE_RC_RAW;
     node->bytes = rt_ptrmap_pack(rt_ptrmap_size((size_t)stored), rt_ptrmap_bits((size_t)stored));
     return 1;
+}
+
+/* Root form for the rt_rc_* entry points: also accepts a string's interior
+ * data pointer, which is how native LLVM code carries most `text` values
+ * (rt_interp_cstr unwraps the handle at production). The registry probe in
+ * rt_core_string_from_data_pointer rejects rodata literals and raw rt_strcat
+ * buffers, so those never gain a row and are never freed. Graph child edges
+ * keep the tagged-only core_rc_node. */
+static int core_rc_root_node(int64_t value, RtCoreRcNode* node) {
+    if (core_rc_node(value, node)) return 1;
+    /* native code also carries arrays as untagged registered pointers */
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) == 0 && value != 0 &&
+            rt_core_is_registered_immortal_ptr((void*)(uintptr_t)value) &&
+            rt_core_registered_object_kind((void*)(uintptr_t)value) == RT_VALUE_HEAP_ARRAY) {
+        node->ptr = (void*)(uintptr_t)value;
+        node->kind = RT_VALUE_HEAP_ARRAY;
+        return 1;
+    }
+    RtCoreString* s = rt_core_string_from_data_pointer(value);
+    if (!s) return 0;
+    node->ptr = s;
+    node->kind = RT_VALUE_HEAP_STRING;
+    return 1;
+}
+
+/* Explicit frees (rt_string_free / rt_array_free) consult the rc table: an
+ * rc root is freed only by the holder dropping its LAST count, and its row is
+ * erased first so a reused address never inherits a stale count. Returns 1
+ * when the caller may free `ptr`, 0 when other counts remain (one dropped). */
+static int core_rc_explicit_free_admits(void* ptr) {
+    if (__atomic_load_n(&rt_core_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 1;
+    int admit = 1;
+    rt_core_heap_lifecycle_acquire();
+    uint32_t* rc = core_rc_set_find(&rt_core_rc_table, (uintptr_t)ptr);
+    if (rc) {
+        if (*rc > 1) {
+            (*rc)--;
+            admit = 0;
+        } else {
+            core_rc_set_erase(&rt_core_rc_table, (uintptr_t)ptr);
+        }
+    }
+    rt_core_heap_lifecycle_release();
+    return admit;
+}
+
+static int core_rc_is_rooted(void* ptr) {
+    if (__atomic_load_n(&rt_core_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
+    rt_core_heap_lifecycle_acquire();
+    int rooted = core_rc_set_find(&rt_core_rc_table, (uintptr_t)ptr) != NULL;
+    rt_core_heap_lifecycle_release();
+    return rooted;
 }
 
 static uint32_t* core_rc_scope_slot(const RtCoreRcNode* n) {
@@ -12560,7 +12622,7 @@ int8_t rt_rc_share(int64_t value) {
     int8_t ok = 0;
     rt_core_heap_lifecycle_acquire();
     core_rc_raw_walk_load();
-    if (!core_rc_node(value, &root)) goto out;
+    if (!core_rc_root_node(value, &root)) goto out;
     if (core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr)) { ok = 1; goto out; }
     if (root.kind == RT_VALUE_HEAP_STRING &&
             (((RtCoreString*)root.ptr)->reserved & RT_CORE_STRING_FLAG_SHARED)) goto out;
@@ -12590,8 +12652,11 @@ out:
 int8_t rt_rc_retain(int64_t value) {
     RtCoreRcNode root;
     int8_t ok = 0;
+    /* Compiler-emitted retains run at every copy site: with no rc root alive
+     * there is nothing to count, so skip the lock and registry probe. */
+    if (__atomic_load_n(&rt_core_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
     rt_core_heap_lifecycle_acquire();
-    if (core_rc_node(value, &root)) {
+    if (core_rc_root_node(value, &root)) {
         uint32_t* rc = core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr);
         if (rc && *rc < UINT32_MAX) { (*rc)++; ok = 1; }
     }
@@ -12603,7 +12668,7 @@ int8_t rt_rc_release(int64_t value) {
     RtCoreRcNode root;
     rt_core_heap_lifecycle_acquire();
     core_rc_raw_walk_load();
-    uint32_t* rc = core_rc_node(value, &root)
+    uint32_t* rc = core_rc_root_node(value, &root)
         ? core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr) : NULL;
     if (!rc) { rt_core_heap_lifecycle_release(); return 0; }
     if (--(*rc) > 0) { rt_core_heap_lifecycle_release(); return 1; }
@@ -12656,11 +12721,69 @@ int8_t rt_rc_release(int64_t value) {
     return 1;
 }
 
+/* Compiler-emitted retain (native LLVM rc_retain_v1): one i64 word in and
+ * out, so the call never collides with a user `extern fn rt_rc_retain(text)`
+ * whose text argument is split into (ptr, len). */
+int64_t rt_rc_retain_value(int64_t value) {
+    return rt_rc_retain(value) ? 1 : 0;
+}
+
+/* Compiler-emitted release (native LLVM rc_text_release_v1); no lock while
+ * no rc root is alive. SHALLOW: at count 0 it frees the root and drops one
+ * count from each rc-root child (cascading), but never frees a non-root
+ * child -- compiled code makes every value it stores a root, and a non-root
+ * child may still have an uncounted holder elsewhere (it leaks instead). */
+int64_t rt_rc_release_value(int64_t value) {
+    if (__atomic_load_n(&rt_core_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
+    RtCoreRcNode root;
+    rt_core_heap_lifecycle_acquire();
+    uint32_t* rc = core_rc_root_node(value, &root)
+        ? core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr) : NULL;
+    if (!rc) { rt_core_heap_lifecycle_release(); return 0; }
+    if (--(*rc) > 0) { rt_core_heap_lifecycle_release(); return 1; }
+    core_rc_set_erase(&rt_core_rc_table, (uintptr_t)root.ptr);
+    RtCoreRcWalk dead = {0};
+    int ok = core_rc_walk_push(&dead, root);
+    for (size_t k = 0; ok && k < dead.len; k++) {
+        RtCoreRcNode n = dead.nodes[k];
+        int64_t count = core_rc_child_count(&n);
+        for (int64_t j = 0; ok && j < count; j++) {
+            int64_t child_value;
+            RtCoreRcNode child;
+            if (!core_rc_child_at(&n, j, &child_value) || !core_rc_root_node(child_value, &child)) continue;
+            uint32_t* krc = core_rc_set_find(&rt_core_rc_table, (uintptr_t)child.ptr);
+            if (krc && --(*krc) == 0) {
+                core_rc_set_erase(&rt_core_rc_table, (uintptr_t)child.ptr);
+                ok = core_rc_walk_push(&dead, child);
+            }
+        }
+    }
+    for (size_t i = 0; i < dead.len; i++) core_rc_free_node(dead.nodes[i]);
+    core_rc_walk_free(&dead);
+    rt_core_heap_lifecycle_release();
+    return 1;
+}
+
+/* Compiler-emitted birth of a proven-fresh runtime string or array
+ * (rt_raw_i64_to_string, rt_strcat_tagged, rt_array_new): an rc root with
+ * count 1. Strings and arrays only; a value that is
+ * already a root is left alone (0), so a non-fresh value never gains a count
+ * here. */
+int64_t rt_rc_share_fresh_value(int64_t value) {
+    RtCoreRcNode root;
+    rt_core_heap_lifecycle_acquire();
+    int ok = core_rc_root_node(value, &root) && (root.kind == RT_VALUE_HEAP_STRING || root.kind == RT_VALUE_HEAP_ARRAY) &&
+        !core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr);
+    rt_core_heap_lifecycle_release();
+    if (!ok) return 0;
+    return rt_rc_share(value) ? 1 : 0;
+}
+
 int64_t rt_rc_count(int64_t value) {
     RtCoreRcNode root;
     int64_t count = -1;
     rt_core_heap_lifecycle_acquire();
-    if (core_rc_node(value, &root)) {
+    if (core_rc_root_node(value, &root)) {
         uint32_t* rc = core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr);
         if (rc) count = (int64_t)*rc;
     }
@@ -12676,7 +12799,7 @@ int64_t rt_heap_graph_bytes(int64_t value) {
     int64_t total = -1;
     rt_core_heap_lifecycle_acquire();
     core_rc_raw_walk_load();
-    if (core_rc_node(value, &root)) {
+    if (core_rc_root_node(value, &root)) {
         RtCoreRcWalk owned = {0};
         if (core_rc_collect(root, core_rc_active_scope(), &owned, NULL)) {
             total = 0;
@@ -16075,6 +16198,37 @@ int64_t rt_bdd_has_failure(void) {
 
 void rt_bdd_note_skip(void) {
     rt_bdd_skipped += 1;
+}
+
+/* Legacy literal skip tags carry no tracked justification. Match the
+ * interpreter and JIT policy at execution time, including cached builds. */
+static int rt_bdd_skip_tag_rejected(void) {
+    const char* raw = spl_env_get("SIMPLE_SAFETY_PROFILE");
+    if (!raw) return 0;
+    while (*raw && (unsigned char)*raw <= ' ') raw++;
+    char profile[32];
+    size_t n = 0;
+    while (*raw && (unsigned char)*raw > ' ') {
+        if (n + 1 == sizeof(profile)) return 0;
+        profile[n++] = rt_ascii_lower((unsigned char)*raw++);
+    }
+    while (*raw && (unsigned char)*raw <= ' ') raw++;
+    if (*raw) return 0;
+    profile[n] = 0;
+    return !strcmp(profile, "critical") || !strcmp(profile, "verified") ||
+           !strcmp(profile, "mission-critical") || !strcmp(profile, "mission_critical");
+}
+
+void rt_bdd_skip_tag_rv(int64_t name_rv) {
+    if (rt_bdd_skip_tag_rejected()) {
+        rt_bdd_it_start_rv(name_rv);
+        fputs(" (skip tag requires a tracked reason under critical)", stdout);
+        rt_bdd_it_end(0);
+    } else {
+        rt_bdd_note_skip();
+        rt_bdd_print_text(name_rv);
+        fputs(" (skipped)\n", stdout);
+    }
 }
 
 /* std.spec fail(msg) twin of the Rust rt_bdd_fail_rv. */

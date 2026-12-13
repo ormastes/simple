@@ -127,13 +127,14 @@ widget_source = WIDGET_KIND.read_text(encoding="utf-8", errors="ignore")
 renderer_source = HTML_RENDERER.read_text(encoding="utf-8", errors="ignore")
 renderdoc_fixture_source = RENDERDOC_FIXTURE.read_text(encoding="utf-8", errors="ignore") if RENDERDOC_FIXTURE.exists() else ""
 
-wire_pairs = re.findall(r"WidgetKind\.([A-Za-z0-9_]+)\s*=>\s*\"([^\"]+)\"", widget_source)
-widgets = []
-seen_wires = set()
-for enum_name, wire in wire_pairs:
-    if wire not in seen_wires:
-        widgets.append((enum_name, wire))
-        seen_wires.add(wire)
+# Treat the enum as the inventory. Discovering widgets only from to_wire
+# would hide a new variant whose mapping was omitted or commented out.
+enum = re.search(r"^(?:pub )?enum WidgetKind:[ \t]*\n((?:[ \t].*\n|\n)*)", widget_source, re.M)
+variants = [line.partition("#")[0].strip() for line in enum.group(1).splitlines()] if enum else []
+variants = [name for name in variants if name]
+widgets = re.findall(r'^\s*WidgetKind\.(\w+)\s*=>\s*"([^"]+)"', widget_source, re.M)
+wire_names = [wire for _, wire in widgets]
+mapped = [name for name, _ in widgets]
 
 match = re.search(r"fn render_html_widget\(.*?\n(.*?)\nfn render_html_tree_widget", renderer_source, re.S)
 dispatch_block = match.group(1) if match else ""
@@ -228,7 +229,13 @@ for enum_name, wire in widgets:
 
 status = "pass"
 reason = "pass"
-if missing_dispatch:
+if not variants or not widgets:
+    status = "error"
+    reason = "empty-widget-inventory"
+elif sorted(variants) != sorted(mapped) or len(set(wire_names)) != len(wire_names) or len(set(mapped)) != len(mapped):
+    status = "fail"
+    reason = "inconsistent-widget-wire-mapping"
+elif missing_dispatch:
     status = "fail"
     reason = "missing-render-html-widget-dispatch"
 elif missing_renderer_class:
@@ -299,6 +306,8 @@ reason="$(sed -n 's/^gui_widget_rendering_fixture_coverage_reason=//p' "$OUT_ENV
 
 cat "$OUT_ENV"
 
-if [ "$status" != "pass" ]; then
-    exit 1
-fi
+case "$status" in
+    pass) echo "PASS — $(sed -n 's/^gui_widget_rendering_fixture_coverage_widget_kind_count=//p' "$OUT_ENV") widget kinds checked" ;;
+    fail) echo "FAIL — $reason" >&2; exit 1 ;;
+    *) echo "ERROR — nothing was checked ($reason)" >&2; exit 2 ;;
+esac

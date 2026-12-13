@@ -96,8 +96,8 @@ describe "HIR interpreter: mut container parameter copy-out":
     it "skips a place rooted at a call result without failing the call":
         expect(mco_run("struct H:\n    data: [i64]\n\nfn mk() -> H:\n    H(data: [1, 2])\n\nfn set0(mut xs: [i64]) -> i64:\n    xs[0] = 9\n    xs[0]\n\nfn main() -> i64:\n    set0(mk().data)\n")).to_equal("int:9")
 
-    it "evaluates a side-effecting index argument once":
-        expect(mco_run("var hits: i64 = 0\n\nfn pick() -> i64:\n    hits = hits + 1\n    0\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var rows = [[1, 2], [3, 4]]\n    set0(rows[pick()])\n    hits\n")).to_equal("int:1")
+    it "evaluates a side-effecting index once and writes to the selected element":
+        expect(mco_run("var hits: i64 = 0\n\nfn pick() -> i64:\n    hits = hits + 1\n    0\n\nfn set0(mut xs: [i64]):\n    xs[0] = 9\n\nfn main() -> i64:\n    var rows = [[1, 2], [3, 4]]\n    set0(rows[pick()])\n    hits * 100 + rows[0][0] * 10 + rows[1][0]\n")).to_equal("int:193")
 
     it "writes back a mut array param of a class instance method":
         expect(mco_run("class K:\n    n: i64\n\n    fn put(mut xs: [i64]):\n        xs[0] = self.n\n\nfn main() -> i64:\n    val k = K(n: 6)\n    var a = [1, 2]\n    k.put(a)\n    a[0]\n")).to_equal("int:6")
@@ -196,9 +196,12 @@ describe "HIR interpreter: mut container parameter copy-out":
 
     # `ks[0].put(..)` is not a declared-type variable receiver, so lowering
     # leaves it Unresolved and the interpreter reaches the user-method fallback,
-    # whose arguments were evaluated before the call (copyout_pin_args_if_pure).
+    # which now pins each argument before evaluating the next.
     it "pins a module-level index at an unresolved user-method site with pure args":
         expect(mco_run("var g: i64 = 0\n\nstruct K:\n    n: i64\n\nimpl K:\n    fn put(mut xs: [i64]):\n        xs[0] = 9\n        g = 1\n\nfn main() -> i64:\n    val ks = [K(n: 1)]\n    var rows = [[1, 2], [3, 4]]\n    ks[0].put(rows[g])\n    rows[0][0] * 10 + rows[1][0]\n")).to_equal("int:93")
 
-    it "fails closed at an unresolved user-method site when a later arg is impure":
-        expect(mco_run("var g: i64 = 0\n\nfn bump() -> i64:\n    g = 1\n    0\n\nstruct K:\n    n: i64\n\nimpl K:\n    fn put(mut xs: [i64], k: i64):\n        xs[0] = 9\n\nfn main() -> i64:\n    val ks = [K(n: 1)]\n    var rows = [[1, 2], [3, 4]]\n    ks[0].put(rows[g], bump())\n    rows[0][0] * 10 + rows[1][0]\n")).to_equal("int:13")
+    it "retains the original index at an unresolved method when a later argument changes it":
+        expect(mco_run("var g: i64 = 0\n\nfn bump() -> i64:\n    g = 1\n    0\n\nstruct K:\n    n: i64\n\nimpl K:\n    fn put(mut xs: [i64], k: i64):\n        xs[0] = 9\n\nfn main() -> i64:\n    val ks = [K(n: 1)]\n    var rows = [[1, 2], [3, 4]]\n    ks[0].put(rows[g], bump())\n    rows[0][0] * 10 + rows[1][0]\n")).to_equal("int:93")
+
+    it "retains distinct computed indices when two arguments call the same selector":
+        expect(mco_run("var hits: i64 = 0\n\nfn pick() -> i64:\n    hits = hits + 1\n    hits - 1\n\nfn pair(mut a: [i64], mut b: [i64]):\n    a[0] = 8\n    b[0] = 9\n\nfn main() -> i64:\n    var rows = [[1], [2]]\n    pair(rows[pick()], rows[pick()])\n    hits * 100 + rows[0][0] * 10 + rows[1][0]\n")).to_equal("int:289")

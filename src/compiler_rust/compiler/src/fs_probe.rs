@@ -206,9 +206,55 @@ pub(crate) fn clear_fs_probe_cache() {
     DIR_LISTING_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
+/// Give an outside-project fixture a project-free ancestry even if TEMP
+/// lives inside a checkout or the drive root has a src directory. Only
+/// markers above the fixture are hidden, in this thread's probe cache.
+#[cfg(test)]
+pub(crate) fn isolate_project_fixture(root: &Path) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            clear_fs_probe_cache();
+        }
+    }
+    clear_fs_probe_cache();
+    PATH_KIND_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        for ancestor in root.ancestors().skip(1) {
+            for marker in ["src", "Cargo.toml"] {
+                let path = ancestor.join(marker);
+                if !root.starts_with(&path) {
+                    cache.insert(path, ABSENT);
+                }
+            }
+        }
+    });
+    Reset
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_fixture_masks_only_outer_markers_until_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path();
+        let fixture = outer.join("scratch");
+        std::fs::create_dir(outer.join("src")).unwrap();
+        std::fs::write(outer.join("Cargo.toml"), "").unwrap();
+        std::fs::create_dir_all(fixture.join("src")).unwrap();
+        std::fs::write(fixture.join("Cargo.toml"), "").unwrap();
+        {
+            let _scope = isolate_project_fixture(&fixture);
+            assert!(!p_is_dir(&outer.join("src")));
+            assert!(!p_is_file(&outer.join("Cargo.toml")));
+            assert!(p_is_dir(&fixture.join("src")));
+            assert!(p_is_file(&fixture.join("Cargo.toml")));
+        }
+        assert!(p_is_dir(&outer.join("src")));
+        assert!(p_is_file(&outer.join("Cargo.toml")));
+    }
 
     fn kind(p: &Path) -> (bool, bool, bool) {
         let k = path_kind(p);

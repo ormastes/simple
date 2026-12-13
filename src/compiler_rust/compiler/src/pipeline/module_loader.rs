@@ -4082,6 +4082,64 @@ pub fn collect_duplicate_struct_defs(module: &Module) -> HashMap<String, Vec<Vec
     by_name.into_iter().filter(|(_, v)| v.len() > 1).collect()
 }
 
+/// Two selective imports into one scope cannot overload solely by return
+/// type. Check the original owner edges before either engine collapses them
+/// into a single binding. Glob imports and distinct aliases stay independent.
+fn reject_return_only_imports(module: &Module) -> Result<(), CompileError> {
+    let mut imports = HashMap::new();
+    let mut conflicts = HashMap::new();
+    for item in &module.items {
+        let Node::Const(marker) = item else { continue };
+        let Some((scope, local, owner, name)) = crate::interpreter::decode_import_binding_marker(&marker.name) else {
+            continue;
+        };
+        if local == "*" {
+            continue;
+        }
+        let first = *imports.entry((scope, local)).or_insert((owner, name));
+        if first != (owner, name) {
+            let providers = conflicts.entry((scope, local)).or_insert_with(|| vec![first]);
+            if !providers.contains(&(owner, name)) {
+                providers.push((owner, name));
+            }
+        }
+    }
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    let mut definitions = HashMap::new();
+    for item in &module.items {
+        if let Node::Function(f) = item {
+            if f.return_type.is_some() && f.generic_params.is_empty() && f.params.iter().all(|p| p.ty.is_some()) {
+                definitions
+                    .entry((function_owner_module(f), f.name.as_str()))
+                    .or_insert_with(Vec::new)
+                    .push(f);
+            }
+        }
+    }
+    for ((scope, local), providers) in conflicts {
+        for (i, first) in providers.iter().enumerate() {
+            let Some(left) = definitions.get(first) else { continue };
+            for second in &providers[i + 1..] {
+                let Some(right) = definitions.get(second) else { continue };
+                for a in left {
+                    if right.iter().any(|b| {
+                        a.return_type != b.return_type
+                            && a.params.iter().map(|p| &p.ty).eq(b.params.iter().map(|p| &p.ty))
+                    }) {
+                        return Err(CompileError::semantic(format!(
+                            "ambiguous import of `{local}` in {scope}: {} and {} differ only in return type; use distinct aliases",
+                            first.0, second.0
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn load_module_with_imports_for_target(
     path: &Path,
     visited: &mut HashSet<PathBuf>,
@@ -4089,6 +4147,7 @@ pub fn load_module_with_imports_for_target(
 ) -> Result<Module, CompileError> {
     let mut module = load_module_with_imports_internal(path, visited, None, true, target_arch)?;
     append_root_import_binding_markers(&mut module, path);
+    reject_return_only_imports(&module)?;
     // Advisory collision reports describe the loaded closure. For `lint|fix|fmt`
     // that closure is the linter itself, not the linted file: stay quiet.
     if !simple_common::tool_closure_quiet::tool_closure_quiet() {
@@ -6811,6 +6870,7 @@ mod tests {
     #[test]
     fn project_import_from_importer_outside_any_project_resolves_via_cwd_project_root() {
         let temp = tempfile::tempdir().unwrap();
+        let _scope = crate::fs_probe::isolate_project_fixture(temp.path());
         let project = temp.path().join("proj");
         let span_file = project.join("src/compiler/00.common/diagnostics/span.spl");
         fs::create_dir_all(span_file.parent().unwrap()).unwrap();

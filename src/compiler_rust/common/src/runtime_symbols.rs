@@ -1813,6 +1813,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_bdd_it_start_rv",
     "rt_bdd_note_skip",
     "rt_bdd_record_result",
+    "rt_bdd_skip_tag_rv",
     "rt_bytes_u8_set",
     "rt_cargo_build",
     "rt_cargo_check",

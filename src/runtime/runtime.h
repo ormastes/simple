@@ -1971,6 +1971,7 @@ int64_t  rt_bdd_executed_total(void);
 int64_t  rt_bdd_failed_total(void);
 int64_t  rt_bdd_has_failure(void);
 void     rt_bdd_note_skip(void);
+void     rt_bdd_skip_tag_rv(int64_t name_rv);
 void     rt_bdd_expect_fail(int64_t msg_ptr, int64_t msg_len);
 void     rt_bdd_fail_rv(int64_t msg_rv);
 void     rt_bdd_expect_eq_rv(int64_t actual, int64_t expected);

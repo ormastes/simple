@@ -224,7 +224,7 @@ fn main() -> i64:
             assert_eq!(releases("main"), if jit_lane { 3 } else { 0 });
             assert_eq!(releases("qualified"), usize::from(jit_lane));
             assert_eq!(releases("keep"), 0);
-            assert_eq!(releases("reassign"), 0);
+            assert_eq!(releases("reassign"), if jit_lane { 2 } else { 0 });
         })
         .unwrap();
         assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 42);
@@ -263,5 +263,74 @@ fn main() -> i64:
             }).unwrap();
             assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), expected);
         }
+    }
+}
+
+#[test]
+fn scalar_option_overwrites_preserve_old_reads_and_exclude_escapes() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn conditional(i: i64) -> i64:
+    var item: Option<i64> = Some(i)
+    if i < 0:
+        return item.unwrap()
+    var j: i64 = 0
+    while j < 4:
+        j = j + 1
+        if j == 2:
+            continue
+        item = Option.Some(item.unwrap() + j)
+        if j == 3:
+            break
+    item.unwrap()
+
+fn retained(i: i64) -> Option<i64>:
+    var item: Option<i64> = Some(i)
+    val old = item
+    item = Some(i + 1)
+    old
+
+fn assigned_to_self(i: i64) -> i64:
+    var item: Option<i64> = Some(i)
+    item = item
+    item.unwrap()
+
+fn reset(i: i64) -> i64:
+    var item: Option<i64> = Some(i)
+    item = None
+    if item.is_none():
+        return 1
+    0
+
+fn captured(i: i64) -> i64:
+    var item: Option<i64> = Some(i)
+    val read_old = \: item.unwrap()
+    item = Some(i + 1)
+    read_old()
+
+fn flat(i: i64) -> i64:
+    var item: i64? = Some(i)
+    item = i + 1
+    item.unwrap()
+
+fn main() -> i64:
+    val c = captured(9)
+    val f = flat(1)
+    conditional(5) + conditional(-1) + retained(5).unwrap() + assigned_to_self(7) + reset(1) + c + f
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |module| {
+            let releases = |name: &str| {
+                module.functions.iter().find(|f| f.name == name).unwrap().blocks.iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_option_release_local"))
+                    .count()
+            };
+            assert_eq!(releases("conditional"), if jit_lane { 3 } else { 0 });
+            for name in ["retained", "assigned_to_self", "reset", "captured", "flat"] {
+                assert_eq!(releases(name), 0, "{name}");
+            }
+        })
+        .unwrap();
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 32);
     }
 }
