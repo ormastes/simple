@@ -280,10 +280,24 @@ fn build_vreg_types(
                             Some("to_u64") => { types_map.insert(*dest, TypeId::U64); }
                             _ => {}
                         }
-                        if dotted.rsplit('.').next().is_some_and(|m| super::super::scalar_float_methods::is_native_unary(m) || super::super::scalar_float_methods::rt_math_unary(m).is_some() || super::super::scalar_float_methods::rt_math_binary(m).is_some()) {
+                        if dotted.rsplit('.').next().is_some_and(|m| {
+                            super::super::scalar_float_methods::is_native_unary(m)
+                                || super::super::scalar_float_methods::rt_math_unary(m).is_some()
+                        }) {
                             if let Some(ty @ (TypeId::F32 | TypeId::F64)) = types_map.get(receiver).copied() {
                                 types_map.insert(*dest, ty);
                             }
+                        }
+                    } else if args.len() == 1
+                        && dotted.rsplit('.').next().is_some_and(|m| {
+                            super::super::scalar_float_methods::rt_math_binary(m).is_some()
+                        })
+                    {
+                        // The receiver is separate from the single RHS. Keep the
+                        // result in a float slot so a typed store never converts
+                        // the runtime word's bits as a signed integer.
+                        if let Some(ty @ (TypeId::F32 | TypeId::F64)) = types_map.get(receiver).copied() {
+                            types_map.insert(*dest, ty);
                         }
                     }
                 }
