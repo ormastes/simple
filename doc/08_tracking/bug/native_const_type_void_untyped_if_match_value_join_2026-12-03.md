@@ -162,3 +162,11 @@ Stage I compiler fix landed 2026-12-13:
 
 ## Update 2026-12-13 (agy-rc-p34)
 - Status moved to erification_pending (waiting_verify, tracked by TODO 1226): MIR untyped if/match value-join slot typing and eb9421da2fd driver site verified on release/1.0.0; moved to verification_pending awaiting rebuilt Stage 3/4 self-hosted producer qualification.
+
+## Update 2026-12-13 (`work/rel100-p1-hir-llvm-qual-20261213`)
+- Fixture `test/fixtures/native_untyped_if_match_value_join/main.spl` (`--backend=llvm`) compiled & exited `0` on both `stage2-admitted/simple` (`Dec 11` `s2tip`) and `rc74-linux-aarch64/bin/simple` (`Dec 2`).
+- Existing BE1 specs passed on `bin/local/simple --mode=interpreter`: `untyped_if_match_value_join_slot_spec.spl` (`5/5`), `untyped_if_match_value_join_acceptance_spec.spl` (`4/4`), `native_const_type_void_checked_join_host_facade_spec.spl` (`10/10`), and `native_untyped_if_match_value_join_spec.spl` (`1/1` with `SIMPLE_TEST_BINARY=.../stage2-admitted/simple`).
+- Attempted temporary removal of `TODO-F1-WA-REMOVE` at `src/compiler/80.driver/driver_source_parse_selected.spl:377`:
+  - `rc74-linux-aarch64/bin/simple` (current `phase-ladder` `linux-aarch64` producer, `Dec 2`, pre-dates `50.mir` F1 fix) failed HIR lowering on `compiler.mir.mir_data` with a worker ICE (`ice_receipt.tsv`, `hir_claimed=68`, `mir_claimed=0`).
+  - `stage2-admitted/simple` (`Dec 11` `s2tip`, also pre-dates Dec 13 `50.mir` F1 fix) failed `load_sources` on `src/compiler/70.backend/backend/simple_core_runtime_archive.spl:3` (`unresolved import 'compiler.linker.archive_parser'`).
+- **Decision:** Kept `TODO-F1-WA-REMOVE` intact in `src/compiler/80.driver/driver_source_parse_selected.spl`, and kept BE1 `verification_pending` and Todo `1227` `blocked` until a rebuilt Stage 3/4 producer carrying the Dec 13 `50.mir` F1 fix lands (BG3/Todo 1235/Todo 1237).
