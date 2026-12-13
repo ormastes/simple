@@ -725,7 +725,7 @@ impl<'a> Parser<'a> {
     /// Used to distinguish typed patterns (x: Int) from match arm separators (case x:).
     ///
     /// For typed patterns in match arms like `case x: Int -> body`, after the type
-    /// we expect a separator (`->`, `=>`), guard (`if`), or newline+block.
+    /// we expect a separator (`:`, `->`, `=>`), guard (`if`), or newline+block.
     /// For match arm bodies like `case x: foo(1)` or `case x: None`, we should NOT
     /// interpret this as a typed pattern.
     pub(crate) fn peek_is_type_start(&mut self) -> bool {
@@ -752,8 +752,8 @@ impl<'a> Parser<'a> {
                     TokenKind::LParen => false,
                     // `ident<` - generic type like `Option<T>`
                     TokenKind::Lt => true,
-                    // `ident ->` or `ident =>` - typed pattern separator, so it IS a type
-                    TokenKind::Arrow | TokenKind::FatArrow => true,
+                    // A second colon separates the typed binder from its arm body.
+                    TokenKind::Colon | TokenKind::Arrow | TokenKind::FatArrow => true,
                     // `ident if` - guard clause, so the ident was a type
                     TokenKind::If => true,
                     // `ident\n` or `ident,` etc - ambiguous, default to NOT a type

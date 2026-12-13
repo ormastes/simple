@@ -20,6 +20,8 @@ impl<'a> MirLowerer<'a> {
             if let Some(HirType::Union { variants }) = registry.get(target_ty) {
                 // Check if value_ty is one of the union variants
                 if let Some(type_index) = variants.iter().position(|&v| v == value_ty) {
+                    // rt_enum_payload expects a tagged scalar slot.
+                    let value = self.box_enum_payload_if_needed(value, value_ty)?;
                     // Emit UnionWrap instruction
                     let dest = self.with_func(|func, current_block| {
                         let dest = func.new_vreg();

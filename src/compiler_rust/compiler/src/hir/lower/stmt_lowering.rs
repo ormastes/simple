@@ -3331,6 +3331,23 @@ impl Lowerer {
             other => other,
         };
         let mut binding_stmts = Vec::new();
+        if let Pattern::Typed { pattern, ty } = binding_pattern {
+            if let Some((_, member_ty)) = self.union_member(subject_ty, ty) {
+                let payload = HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_enum_payload".to_string(),
+                        args: vec![HirExpr {
+                            kind: HirExprKind::Local(subject_idx),
+                            ty: subject_ty,
+                        }],
+                    },
+                    ty: member_ty,
+                };
+                let types = bindings.iter().cloned().collect();
+                self.bind_subpattern(&payload, pattern, &types, ctx, &mut binding_stmts);
+                return binding_stmts;
+            }
+        }
         if let Pattern::Identifier(name) | Pattern::MutIdentifier(name) = binding_pattern {
             if bindings.iter().any(|(binding, _)| binding == name) {
                 let Some(&local_index) = ctx.local_map.get(name) else {
@@ -4742,7 +4759,12 @@ impl Lowerer {
                 kind: HirExprKind::Bool(true),
                 ty: TypeId::BOOL,
             }),
-            Pattern::Typed { pattern, .. } => self.lower_pattern_condition_stmt(subject_idx, subject_ty, pattern, ctx),
+            Pattern::Typed { pattern, ty } => {
+                if let Some((index, _)) = self.union_member(subject_ty, ty) {
+                    return Ok(Self::union_member_test(&subject_ref, index));
+                }
+                self.lower_pattern_condition_stmt(subject_idx, subject_ty, pattern, ctx)
+            }
             // Array patterns get a real length discriminator; tuple patterns do
             // not (arity is fixed by the type, and `rt_array_len` returns -1 on
             // a Tuple heap object). Both get element tests. See

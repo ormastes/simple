@@ -428,6 +428,7 @@ impl<'a> MirLowerer<'a> {
             let Some(arg_expr) = args.get(i) else {
                 continue;
             };
+            *arg_reg = self.emit_union_wrap_if_needed(param_ty, arg_expr.ty, *arg_reg)?;
             // `takef(3)` / `takef(-3)` into `x: f64` passes a float constant.
             let float_reg = self.float_slot_from_int_literal(param_ty, arg_expr, *arg_reg)?;
             if float_reg != *arg_reg {
