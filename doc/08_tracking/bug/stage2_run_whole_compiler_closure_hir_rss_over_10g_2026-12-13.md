@@ -90,11 +90,11 @@ and interpreter index building together add 43 MB on xray. With a trivial
 
 ## Fix
 
-- `395053ab099`: `EvalContext.backend` is typed `InterpreterBackendImpl`,
+- `c72640f2d45`: `EvalContext.backend` is typed `InterpreterBackendImpl`,
   the type it actually holds, so the `backend_api` edge is gone. The edit
   is in `env.spl`. It is two lines on line 13 and line 93, in a file another
   lane is editing for aliasing.
-- `8cbe91de628`: the nine HIR files import from
+- `1a674f3bd0b`: the nine HIR files import from
   `compiler.core.{ast,ast_stmt,ast_expr,tokens,types}` instead of the
   facade.
 - Margin, not on this branch: `7abf3afabf4` (branch
