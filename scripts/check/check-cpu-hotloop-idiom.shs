@@ -402,7 +402,7 @@ if [ -s "$existing" ]; then
 fi
 
 filtered_code="$tmp_dir/filtered_code.txt"
-awk -F'\t' -v DL="$doclines" '
+awk -F'\t' -v DL="$doclines" -v BYTES="$u8_file_names" '
     # Strip trailing comment and blank out string contents, so what remains is
     # the code portion of the line. Quote state is tracked so a `#` inside a
     # string is not treated as a comment start.
@@ -421,6 +421,7 @@ awk -F'\t' -v DL="$doclines" '
         }
         return out;
     }
+    FILENAME==BYTES { byte_name[$1 SUBSEP $2] = 1; next }
     FILENAME==DL { doc[$1 SUBSEP $2] = 1; next }
     {
         if (($2 SUBSEP $3) in doc) next
@@ -428,9 +429,20 @@ awk -F'\t' -v DL="$doclines" '
         if (cls == "LOOP") { print; next }
         if (cls == "CHAIN"  && code ~ /\.(for_each|map|each)[ \t]*\(/) { print; next }
         if (cls == "SUBSTR" && code ~ /\.substring\((pos|i|idx|j)[ \t]*[,+]/) { print; next }
-        if (cls == "BYTE"   && code ~ /\[/) { print; next }
+        if (cls == "BYTE") {
+            # A bracket elsewhere on the line does not prove the byte read
+            # survived removal of quoted text and comments.
+            while (match(code, /[A-Za-z_][A-Za-z0-9_]*\[[A-Za-z0-9_]/)) {
+                name = substr(code, RSTART, RLENGTH - 2)
+                if (($2 SUBSEP name) in byte_name && !(($2 SUBSEP $3 SUBSEP name) in seen)) {
+                    seen[$2 SUBSEP $3 SUBSEP name] = 1
+                    print
+                }
+                code = substr(code, RSTART + RLENGTH - 1)
+            }
+        }
     }
-' "$doclines" "$filtered" >"$filtered_code"
+' "$u8_file_names" "$doclines" "$filtered" >"$filtered_code"
 mv "$filtered_code" "$filtered"
 
 # Content-key: remove source comments and trim each rawcontent consistently (expand tabs -> single space,
