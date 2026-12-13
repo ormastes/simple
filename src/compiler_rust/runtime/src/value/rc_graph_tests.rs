@@ -127,3 +127,37 @@ fn hundred_k_graph_share_release_linear() {
         t2 - t1
     );
 }
+
+/// Twin of `core_rc_root_node`: native code passes a string's interior data
+/// pointer and an untagged array pointer to the rc entry points.
+#[test]
+fn root_forms_data_pointer_and_untagged_array() {
+    use crate::value::collections::{rt_array_free, rt_string_data};
+    let text = s("rc-data-pointer-text");
+    let data = RuntimeValue::from_raw(rt_string_data(text) as u64);
+    assert_eq!(rt_rc_share_fresh_value(data), 1, "data pointer is a fresh string root");
+    assert_eq!(rt_rc_count(text), 1, "count lives on the string header");
+    assert_eq!(rt_rc_retain_value(data), 1);
+    assert_eq!(rt_rc_count(data), 2);
+    assert_eq!(rt_rc_release_value(data), 1);
+    assert!(live(text));
+    assert_eq!(rt_rc_release_value(data), 1);
+    assert!(!live(text), "last release through the data pointer frees the string");
+
+    let array = rt_array_new(0);
+    let untagged = RuntimeValue::from_raw(array.as_heap_ptr() as u64);
+    assert_eq!(rt_rc_share_fresh_value(untagged), 1, "untagged array is a fresh root");
+    assert_eq!(rt_rc_count(array), 1);
+    assert!(rt_rc_retain(untagged));
+    rt_array_free(untagged);
+    assert!(live(array), "explicit free of an untagged rc root drops one count");
+    assert_eq!(rt_rc_count(array), 1);
+    assert_eq!(rt_rc_release_value(untagged), 1);
+    assert!(!live(array));
+
+    // Rejected like C: unregistered pointers, rodata, and odd tags.
+    let lit = b"rodata literal\0";
+    assert_eq!(rt_rc_share_fresh_value(RuntimeValue::from_raw(lit.as_ptr() as u64 & !7)), 0);
+    assert_eq!(rt_rc_release_value(RuntimeValue::from_raw(0x1000)), 0);
+    assert_eq!(rt_rc_retain_value(RuntimeValue::from_raw(42 << 3)), 0);
+}
