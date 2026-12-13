@@ -253,25 +253,26 @@ expect(combined).to_contain("\"change the annotation or use a value with the dec
 
 #### prints stable warning code and help in text output
 
-1. seed unresolved import source
-   - Expected: code equals `0`
-   - Expected: combined does not contain `All checks passed`
-
+The fixture puts a triple-quote delimiter in a comment before the import
+and an inline note after it. The only warning must identify the module on
+line 2 without including the note.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 seed_unresolved_import_source()
 
-val (stdout, stderr, code) = rt_process_run(SIMPLE_BIN, ["check", WARNING_FIXTURE_PATH])
+val path = get_temp_path("warning.spl")
+val (stdout, stderr, code) = run_check([path])
 val combined = stdout + stderr
 
 expect(code).to_equal(0)
 expect(combined).to_contain("warning[W0410]")
+expect(combined).to_contain("warning.spl:2:1: warning[W0410]")
 expect(combined).to_contain("unresolved import 'definitely.missing.module'")
 expect(combined).to_contain("= help: check the module path or add the source root with --source-root")
 expect(combined).to_contain("1 warning(s) found in 1 file(s)")
@@ -282,26 +283,28 @@ expect(combined.contains("All checks passed")).to_equal(false)
 
 #### serializes warning status and help in JSON output
 
-1. seed unresolved import source
-   - Expected: code equals `0`
-
+The fixture puts a triple-quote delimiter in a comment before the import
+and an inline note after it. The only warning must identify the module on
+line 2 without including the note.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 seed_unresolved_import_source()
 
-val (stdout, stderr, code) = rt_process_run(SIMPLE_BIN, ["check", "--json", WARNING_FIXTURE_PATH])
+val path = get_temp_path("warning.spl")
+val (stdout, stderr, code) = run_check(["--json", path])
 val combined = stdout + stderr
 
 expect(code).to_equal(0)
-expect(combined).to_contain("\"status\": \"warning\"")
+expect(combined).to_contain("\"status\":\"warning\"")
 expect(combined).to_contain("\"severity\": \"warning\"")
 expect(combined).to_contain("\"code\": \"W0410\"")
+expect(combined).to_contain("\"line\": 2")
 expect(combined).to_contain("\"unresolved import 'definitely.missing.module'")
 expect(combined).to_contain("\"check the module path or add the source root with --source-root\"")
 ```
