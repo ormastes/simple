@@ -125,6 +125,20 @@ duplicate_leaf_symbols() {
         END {for (s in count) if (count[s] > 1) print s ":" owners[s]}' | sort
 }
 
+# A zero status proves the liveness checks passed, but an allocator can
+# satisfy them without ever exercising address reuse. Native print can join
+# adjacent records. Require the same observations as the prevention SSpec.
+scope_reuse_observed() {
+    LC_ALL=C awk '
+        { sub(/\r$/, ""); output = output $0 }
+        END {
+            promoted = "promoted reuse=1 first=1 repeated=0 live=1 scoped=0"
+            paused = "paused reuses=([1-9]|[12][0-9]|3[0-2]) live=32 scoped=0"
+            exit !(output ~ ("^" promoted paused promoted "$"))
+        }
+    ' "$1"
+}
+
 scrs_selftest() {
     st_dir="$(mktemp -d)"
     trap 'rm -rf "$st_dir"' EXIT HUP INT TERM
@@ -226,6 +240,28 @@ scrs_selftest() {
         "$st_cc" -c -o "$st_dir/realdup/$st_p/p.o" "$st_dir/realdup/$st_p/p.c" >/dev/null 2>&1
     done
     st_dup_case "real-leaf-collision-still-fails" dup "$st_dir/realdup"
+
+    st_reuse_case() {
+        st_checked=$((st_checked + 1))
+        printf '%b' "$3" > "$st_dir/reuse.log"
+        if scope_reuse_observed "$st_dir/reuse.log"; then st_got=pass; else st_got=fail; fi
+        if [ "$st_got" = "$2" ]; then
+            echo "selftest ok: $1"
+        else
+            echo "selftest FAIL: $1 expected=$2 got=$st_got"
+            st_fail=$((st_fail + 1))
+        fi
+    }
+    promoted='promoted reuse=1 first=1 repeated=0 live=1 scoped=0'
+    paused='paused reuses=1 live=32 scoped=0'
+    st_reuse_case reuse-lines pass "$promoted\r\n$paused\r\n$promoted\r\n"
+    st_reuse_case reuse-joined pass "${promoted}paused reuses=32 live=32 scoped=0$promoted"
+    st_reuse_case reuse-empty fail ""
+    st_reuse_case reuse-never-paused fail "${promoted}paused reuses=0 live=32 scoped=0$promoted"
+    st_reuse_case reuse-impossible-count fail "${promoted}paused reuses=33 live=32 scoped=0$promoted"
+    st_reuse_case reuse-missing-growth fail "$promoted$paused"
+    st_reuse_case reuse-no-promotion fail "promoted reuse=0 first=1 repeated=0 live=1 scoped=0$paused$promoted"
+    st_reuse_case reuse-lost-replacement fail "${promoted}paused reuses=1 live=31 scoped=0$promoted"
 
     rm -rf "$st_dir"
     if [ "$st_checked" -eq 0 ]; then
@@ -561,9 +597,14 @@ if ! "$SIMPLE_BINARY" native-build \
     exit 1
 fi
 SCOPE_REUSE_STATUS=0
-"$SCOPE_REUSE_BIN" >"$BUILD_DIR/scope_reuse_run.log" 2>&1 || SCOPE_REUSE_STATUS=$?
+"$SCOPE_REUSE_BIN" >"$BUILD_DIR/scope_reuse_run.log" 2>"$BUILD_DIR/scope_reuse_run.err" || SCOPE_REUSE_STATUS=$?
 if [ "$SCOPE_REUSE_STATUS" -ne 0 ]; then
-    echo "simple_core_scope_reuse=false status=$SCOPE_REUSE_STATUS log=$BUILD_DIR/scope_reuse_run.log"
+    echo "simple_core_scope_reuse=false status=$SCOPE_REUSE_STATUS log=$BUILD_DIR/scope_reuse_run.log stderr=$BUILD_DIR/scope_reuse_run.err"
+    exit 1
+fi
+
+if ! scope_reuse_observed "$BUILD_DIR/scope_reuse_run.log"; then
+    echo "simple_core_scope_reuse=false error=missing_reuse_evidence log=$BUILD_DIR/scope_reuse_run.log stderr=$BUILD_DIR/scope_reuse_run.err"
     exit 1
 fi
 
