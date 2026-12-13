@@ -39,6 +39,7 @@ pub(super) fn check_definitions(
     if funcs.contains_key(PINNED_GETTER) {
         for name in [
             "rt_seed_closure_abi_v1",
+            "rt_trap_div_zero",
             "rt_closure_new",
             "rt_closure_new_text_borrow",
             "rt_closure_set_capture",
