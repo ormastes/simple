@@ -1,9 +1,16 @@
 # Pure mapping from the authoritative runner options into a trace snapshot.
 # @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
 use app.test_runner.nogc_async_mut.test_runner_types.{TestExecutionMode, TestOptions, TestLevel}
+use app.test_runner_new.spec_timeout.{SpecTimeoutSecs, spec_timeout_from_source}
+use std.common.crypto.sha256.{sha256_u8_hex}
 use std.common.traceability.execution_config.{TraceExecutionConfiguration}
 use std.common.traceability.execution_config_codec.{trace_execution_configuration_id}
 use std.common.traceability.envelope_types_v1.*
+
+pub struct TraceSpecSource:
+    path: text
+    content: text
+    source_sha256: text
 
 pub struct TraceExecutionConfigCapture:
     configuration: TraceExecutionConfiguration
@@ -23,14 +30,14 @@ fn _trace_cache_policy(options: TestOptions) -> text:
     if options.no_cache: return "disabled"
     "unresolved"
 
-fn _trace_unresolved_fields(options: TestOptions) -> [text]:
-    var fields = [
-        "effective_timeout_per_file",
-        "slow_file_timeout_adjustment",
-        "spec_timeout_header_directive",
-        "worker_environment",
-        "feature_gate_disposition"
-    ]
+fn _trace_unresolved_fields(options: TestOptions, fixed_timeout: bool) -> [text]:
+    var fields: [text] = []
+    if not fixed_timeout:
+        fields.push("effective_timeout_per_file")
+        fields.push("slow_file_timeout_adjustment")
+        fields.push("spec_timeout_header_directive")
+    fields.push("worker_environment")
+    fields.push("feature_gate_disposition")
     if not options.no_cache:
         fields.push("effective_cache_policy")
     if options.native_backend == "":
@@ -66,18 +73,37 @@ pub fn capture_trace_execution_configuration(
     lane_id: text,
     shard_id: text,
     shard_index: i64,
-    shard_count: i64
+    shard_count: i64,
+    sources: [TraceSpecSource] = []
 ) -> Result<TraceExecutionConfigCapture, text>:
     if selected_paths.len() == 0:
         return Err("trace configuration capture requires selected paths")
+    # v1 has one timeout per shard. Never silently raise a shorter member's budget.
+    val fixed_timeout = sources.len() > 0
+    var timeout = options.timeout
+    if fixed_timeout:
+        if sources.len() != selected_paths.len():
+            return Err("trace source count differs from selected paths")
+        if options.fuzz_mode or options.chaos_mode:
+            return Err("trace source timeout cannot bind fuzz or chaos budgets")
+        for i in 0..sources.len():
+            val snapshot = sources[i]
+            if snapshot.path != selected_paths[i]:
+                return Err("trace source path differs from selected path")
+            if snapshot.source_sha256 != "sha256:" + sha256_u8_hex(snapshot.content.to_bytes()):
+                return Err("trace source digest mismatch")
+            val effective = spec_timeout_from_source(snapshot.content, SpecTimeoutSecs(value: options.timeout))
+            if i > 0 and timeout != effective.value:
+                return Err("trace shard needs separate per-file timeouts")
+            timeout = effective.value
     val parallel = options.parallel and not options.sequential
     val workers = if parallel and options.max_workers > 0: options.max_workers else: if parallel: 0 else: 1
     val config = TraceExecutionConfiguration(
         execution_mode: _trace_mode_name(options.mode),
         backend: if options.native_backend == "": "default" else: options.native_backend,
         lane_id: lane_id,
-        timeout_secs: TraceTimeoutSecsV1(value: options.timeout),
-        timeout_binding: "per_file_unresolved",
+        timeout_secs: TraceTimeoutSecsV1(value: timeout),
+        timeout_binding: if fixed_timeout: "fixed" else: "per_file_unresolved",
         slow_policy: if options.only_slow: "only_slow" else: "include_slow",
         seed: TraceSeedV1(value: options.seed),
         seed_set: (if options.seed_set: TraceSeedStateV1.Set else: TraceSeedStateV1.Unset),
@@ -89,7 +115,7 @@ pub fn capture_trace_execution_configuration(
         shard_index: TraceShardIndexV1(value: shard_index),
         shard_count: TraceShardCountV1(value: shard_count),
         shard_membership: selected_paths,
-        unresolved_fields: _trace_unresolved_fields(options),
+        unresolved_fields: _trace_unresolved_fields(options, fixed_timeout),
         unsupported_fields: _trace_unsupported_fields(options))
     val config_id = trace_execution_configuration_id(config)?
     Ok(TraceExecutionConfigCapture(configuration: config, configuration_id: config_id))
