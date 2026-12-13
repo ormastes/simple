@@ -317,3 +317,58 @@ next step.
   off. A full `cs` build at level 3 compiled all 1063 objects; the earlier
   HIR/MIR errors did not recur. It stopped at link on `_rt_package_chmod`, a
   runtime-bundle/source mismatch with no RC involvement.
+
+### 2026-12-13: stage 3 leak gaps from review (opt-in, `SIMPLE_NATIVE_TEXT_RC=3`)
+
+All four review findings were safe leaks; the fixes keep the rule "when
+unsure, retain".
+
+- **Displaced elements.** A *clean* array is born fresh in the function
+  (`rt_array_new` or a literal) and is used only as an array receiver, a
+  shallow `rt_array_free`, or a Copy/Move/Cast into another clean local. For a
+  clean array, `rt_array_set` reads the old element with `rt_array_get` and
+  releases it after the set, and a `rt_array_pop` / `rt_array_remove` result
+  adopts the slot's count. Other arrays keep leaking, because a param, field
+  or runtime-copied array may hold an element word without its count.
+  `rt_array_clear` still leaks the cleared elements, since no loop is emitted.
+- **Pushed copies are roots.** `rt_string_new` is fresh at stage 3. Pushing
+  text copies it, and that copy was a non-root that RC could never free. A
+  fresh value whose only use is a push / set / insert or an array literal is
+  shared at birth, and the slot adopts that count.
+- **User-call results in an erased i64/u64 word** (generic `T`) are holders.
+  A discarded or word-bound result now drops the callee's `Ret` count;
+  `rt_*` callee names are excluded.
+- **Array borrows.** Arrays passed to `rt_contains`, `rt_array_index_of`,
+  `rt_array_join_any`, `rt_array_len_safe` or `rt_array_is_byte_packed` are no
+  longer retained. I read the C bodies: they neither store the array nor copy
+  element words out. Any other runtime callee still retains its arguments
+  permanently.
+- **Nested lambdas.** `MirLowering.native_rc_lifts` carries the RC opt-in into
+  a lift's child lowering, so a lambda nested in a lambda runs
+  `native_text_rc_v1`. With the flag unset this changes nothing; a
+  nested-lambda program disassembles identically.
+
+Peak RSS, macOS arm64, 1M iterations:
+
+| Repro | flag 0 | flag 3 before | flag 3 after |
+|---|---|---|---|
+| `a[0] = i.to_string()` | 107 MB | 62 MB | 1.6 MB |
+| `a.push(i.to_string()); val q = a.pop()` | 180 MB | 107 MB | 150 MB |
+| `keep(i.to_string())` (generic, discarded) | 56 MB | 100 MB | 98 MB |
+
+Open, recorded rather than fixed:
+
+- **pop regression (107 -> 150 MB).** `a.pop()` lowers to
+  `rt_array_get` + `rt_enum_new` (Some), and `rt_enum_new` is an unknown
+  callee that retains its payload permanently. The pushed copy is now an rc
+  root that never reaches 0, so each iteration also leaves an rc-table entry.
+- **Generic boxing.** Passing text to a generic `T` param goes through runtime
+  calls outside the borrow lists (`rt_string_data`, among others). Each one
+  retains the argument permanently, about 9 counts per call. This is why the
+  generic loop uses more memory at flag 3 than at flag 0.
+
+Fixture `test/fixtures/native_rc_level3_gaps/main.spl` and spec
+`test/01_unit/compiler/mir/native_rc_level3_gaps_spec.spl` cover these cases.
+They run under MallocScribble / MallocGuardEdges: a displaced-element count
+drop, a discarded generic result that stays balanced, pop, `a[i] = a[j]`, a
+param array set in a callee, a slice copy, and nested lambdas.

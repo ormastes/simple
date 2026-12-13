@@ -205,6 +205,21 @@ fn rc_retain_v1(func: MirFunction, level: i64 = 1) -> MirFunction:
 # Release is SHALLOW (rt_rc_release_value): at 0 the root is freed and its
 # rc-root children lose one count; a non-root child is never freed.
 # Holders are zeroed at entry so the first release sees no garbage.
+#   - stage 3, a CLEAN array (born fresh here, never escaping: every use is
+#     the receiver of an array call or a Copy/Move/Cast to another clean
+#     local) owns one count per slot, since every slot was written by an
+#     instrumented push / set / insert or a literal. rt_array_set releases the
+#     displaced element (read with rt_array_get before the set, released after
+#     it); rt_array_pop / rt_array_remove results ADOPT the slot's count. Any
+#     other array keeps leaking displaced elements: a param, field or runtime
+#     copied array may hold an element word without its count. rt_array_clear
+#     still leaks the cleared elements (no loop is emitted).
+#   - stage 3: a fresh value (rt_string_new: a pushed text is a copy) whose
+#     only use stores it into an array slot is shared at birth and the slot
+#     ADOPTS that count (no retain at the store).
+#   - stage 2+: a user-call result in an erased i64 / u64 word (generic `T`)
+#     is a holder too, so a discarded or word-bound result drops the callee's
+#     Ret count at overwrite / exit (rt_* names excluded).
 # Fail closed: a function with an unmodelled instruction kind or terminator
 # gets stage 1 retains only. A local an existing explicit free touches
 # (RCS_FREE_FNS, with its aliases) is never shared or released.
@@ -214,16 +229,65 @@ val RCS_RELEASE_FN: text = "rt_rc_release_value"
 val RCS_SHARE_FN: text = "rt_rc_share_fresh_value"
 val RCS_FRESH_FNS: [text] = ["rt_raw_i64_to_string", "rt_raw_u64_to_string", "rt_i64_to_hex"]
 # Stage 3 (SIMPLE_NATIVE_TEXT_RC=3) adds fresh concatenations and fresh arrays.
-val RCS_FRESH_FNS_V3: [text] = ["rt_strcat_tagged", "rt_array_new"]
+# rt_string_new copies its bytes (pushing text copies it this way); a cached
+# short string is process-shared and rt_rc_share_fresh_value refuses it.
+val RCS_FRESH_FNS_V3: [text] = ["rt_strcat_tagged", "rt_array_new", "rt_string_new"]
 # Array calls whose first argument is only read or mutated in place (the
 # array keeps its holders); other text / array arguments are stored.
 val RCS_ARRAY_RECEIVER_FNS: [text] = ["rt_array_get", "rt_array_len", "rt_array_push", "rt_array_set", "rt_array_pop", "rt_array_insert", "rt_array_clear", "rt_array_remove"]
+# Stage 3: calls whose result is an element taken out of their array; the
+# result is a holder whatever its (possibly erased) type.
+val RCS_ARRAY_ELEMENT_OUT_FNS: [text] = ["rt_array_get", "rt_array_pop", "rt_array_remove"]
+# Runtime calls that only read their arguments (no store, no element word
+# copied out or returned). Read from runtime_native.c: rt_contains and
+# rt_array_index_of compare, rt_array_join_any builds a new string,
+# rt_array_len_safe / rt_array_is_byte_packed read the header.
+val RCS_ARRAY_BORROWING_FNS: [text] = ["rt_contains", "rt_array_index_of", "rt_array_join_any", "rt_array_len_safe", "rt_array_is_byte_packed"]
 
 fn rcs_local_is_array(l: MirLocal) -> bool:
     match l.type_.kind:
         case Array(_, _): true
         case Slice(_): true
         case _: false
+
+fn rcs_word_type(t: MirType) -> bool:
+    match t.kind:
+        case I8: false
+        case I16: false
+        case I32: false
+        case U8: false
+        case U16: false
+        case U32: false
+        case F32: false
+        case F64: false
+        case Bool: false
+        case Char: false
+        case Unit: false
+        case _: true
+
+fn rcs_clean_candidate_type(l: MirLocal) -> bool:
+    """An array whose element can carry a heap reference (narrow and f64
+    elements are excluded: rt_array_get may box a packed f64)."""
+    match l.type_.kind:
+        case Array(elem, _): rcs_word_type(elem)
+        case Slice(elem): rcs_word_type(elem)
+        case _: false
+
+fn rcs_erased_word(l: MirLocal) -> bool:
+    """A pointer-width integer local (an erased generic `T`), never an
+    aggregate."""
+    match l.type_.kind:
+        case I64: true
+        case U64: true
+        case _: false
+
+fn rcs_const_name(op: MirOperand) -> text:
+    match op.kind:
+        case Const(value, _):
+            match value:
+                case Str(name): name
+                case _: ""
+        case _: ""
 
 fn rcs_counted_type(l: MirLocal, level: i64) -> bool:
     rcr_local_is_text(l) or (level >= 3 and rcs_local_is_array(l))
@@ -358,6 +422,8 @@ fn rcs_escaping_values(inst: MirInst, level: i64) -> [i64]:
                 return []
             if RCS_BORROWING_FNS.contains(name) or RCS_FREE_FNS.contains(name):
                 return []
+            if level >= 3 and RCS_ARRAY_BORROWING_FNS.contains(name):
+                return []
             if level >= 3 and RCS_ARRAY_RECEIVER_FNS.contains(name) and args.len() > 0:
                 # The array is borrowed; push / set / insert store their LAST
                 # argument, the other arguments are indices.
@@ -414,6 +480,118 @@ fn rcs_birth_of(inst: MirInst, level: i64) -> RcsBirth:
             RcsBirth(start: dest.id, fresh: array_literal, user: false)
         case _: RcsBirth(start: -1, fresh: false, user: false)
 
+fn rcs_array_get_inst(dest: i64, array: MirOperand, index: MirOperand, span: Span?) -> MirInst:
+    val callee = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str("rt_array_get"),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    val d: LocalId? = Some(LocalId(id: dest))
+    MirInst(kind: MirInstKind.Call(d, callee, [array, index]), span: span)
+
+fn rcs_clean_use(inst: MirInst, r: i64, clean: Dict<i64, bool>) -> bool:
+    """`r` is only the receiver of an array call, or the source of an alias
+    into another clean local."""
+    match inst.kind:
+        case Call(_, func_op, args):
+            val name = rcr_callee_name(func_op)
+            # rt_array_free: the shallow free at the array's death.
+            if not RCS_ARRAY_RECEIVER_FNS.contains(name) and not RCS_ARRAY_BORROWING_FNS.contains(name) and name != "rt_array_free":
+                return false
+            if args.len() == 0 or rcr_operand_local(args[0]) != r:
+                return false
+            var i = 1
+            while i < args.len():
+                if rcr_operand_local(args[i]) == r:
+                    return false
+                i = i + 1
+            true
+        case _:
+            val a = rcr_alias_of(inst)
+            a.src == r and a.dest >= 0 and clean.contains(a.dest)
+
+fn rcs_clean_arrays(func: MirFunction, cand: Dict<i64, bool>, deep_freed: Dict<i64, bool>) -> Dict<i64, bool>:
+    """Stage 3 clean arrays (see the header): non-param array locals whose
+    every def is a fresh array (rt_array_new, array literal) or an alias of a
+    clean local, and whose every use is a receiver or a clean alias."""
+    var born: Dict<i64, bool> = {}
+    var dead: Dict<i64, bool> = {}
+    var alias_edges: [RcrAlias] = []
+    for id in deep_freed.keys():
+        dead[id] = true
+    for block in func.blocks:
+        for inst in block.instructions:
+            val d = rcs_inst_shape(inst).def_id
+            if d >= 0 and cand.contains(d):
+                val birth = rcs_birth_of(inst, 3)
+                val a = rcr_alias_of(inst)
+                # On an array-typed dest a fresh birth is rt_array_new or a literal.
+                if birth.start == d and birth.fresh:
+                    born[d] = true
+                elif a.dest == d and a.src >= 0:
+                    born[d] = true
+                    alias_edges.push(a)
+                else:
+                    dead[d] = true
+    var changed = true
+    while changed:
+        changed = false
+        var cur: Dict<i64, bool> = {}
+        for id in born.keys():
+            if not dead.contains(id):
+                cur[id] = true
+        var drop: [i64] = []
+        for e in alias_edges:
+            if not cur.contains(e.src):
+                drop.push(e.dest)
+        for block in func.blocks:
+            for inst in block.instructions:
+                for r in rcs_inst_shape(inst).reads:
+                    if cur.contains(r) and not rcs_clean_use(inst, r, cur):
+                        drop.push(r)
+            match rcs_term_reads(block.terminator):
+                case Some(reads):
+                    for r in reads:
+                        if cur.contains(r):
+                            drop.push(r)
+                case None: ()
+        for id in drop:
+            if cur.contains(id) and not dead.contains(id):
+                dead[id] = true
+                changed = true
+    var clean: Dict<i64, bool> = {}
+    for id in born.keys():
+        if not dead.contains(id):
+            clean[id] = true
+    clean
+
+fn rcs_slot_store_of(inst: MirInst, v: i64) -> bool:
+    """`inst` stores `v` into an array slot, and reads it nowhere else."""
+    match inst.kind:
+        case Call(_, func_op, args):
+            val name = rcr_callee_name(func_op)
+            if not RCR_STORING_CALLS.contains(name) or name == "rt_closure_set_capture" or args.len() < 2:
+                return false
+            if rcr_operand_local(args[args.len() - 1]) != v:
+                return false
+            var i = 0
+            while i < args.len() - 1:
+                if rcr_operand_local(args[i]) == v:
+                    return false
+                i = i + 1
+            true
+        case Aggregate(_, kind, ops):
+            val is_array = match kind:
+                case Array(_): true
+                case _: false
+            if not is_array:
+                return false
+            var n = 0
+            for op in ops:
+                if rcr_operand_local(op) == v:
+                    n = n + 1
+            n == 1
+        case _: false
+
 struct RcsPos:
     block: i64
     index: i64
@@ -440,12 +618,20 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
             text_local[l.id.id] = true
             if rcr_is_arg(l):
                 text_args.push(l.id.id)
-    if text_local.len() == 0:
+    if text_local.len() == 0 and word_local.len() == 0:
         return rc_retain_v1(func, level)
+    var erased_word: Dict<i64, bool> = {}
+    var array_cand: Dict<i64, bool> = {}
+    for l in func.locals:
+        if rcs_erased_word(l):
+            erased_word[l.id.id] = true
+        if level >= 3 and rcs_clean_candidate_type(l) and not rcr_is_arg(l):
+            array_cand[l.id.id] = true
     # Shapes, use counts, positions; fail closed on anything unmodelled.
     var use_count: Dict<i64, i64> = {}
     var use_pos: Dict<i64, RcsPos> = {}
     var freed: Dict<i64, bool> = {}
+    var deep_freed: Dict<i64, bool> = {}
     var alias_edges: [RcrAlias] = []
     var bi = 0
     for block in func.blocks:
@@ -471,12 +657,22 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
                     if RCS_FREE_FNS.contains(name):
                         for r in rcs_ops(args):
                             freed[r] = true
+                            # rt_array_free is shallow (buffer and header
+                            # only): it never touches an element's count.
+                            if name != "rt_array_free":
+                                deep_freed[r] = true
                     # Stage 3: an element read out of an array is a holder
                     # whatever its (possibly erased) type.
-                    if level >= 3 and (name == "rt_array_get" or name == "rt_array_pop"):
+                    if level >= 3 and RCS_ARRAY_ELEMENT_OUT_FNS.contains(name):
                         val d = rcs_opt_dest(dest)
                         if d >= 0 and word_local.contains(d):
                             text_local[d] = true
+                    # A user call's erased-word result carries the callee's
+                    # Ret count (the callee retains every word it returns):
+                    # make it a holder so it adopts and later releases it.
+                    val ud = rcs_opt_dest(dest)
+                    if ud >= 0 and erased_word.contains(ud) and rcs_birth_of(inst, level).user and not rcs_const_name(func_op).starts_with("rt_"):
+                        text_local[ud] = true
                 case _: ()
             ii = ii + 1
         match rcs_term_reads(block.terminator):
@@ -487,6 +683,8 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
             case None:
                 return rc_retain_v1(func, level)
         bi = bi + 1
+    if text_local.len() == 0:
+        return rc_retain_v1(func, level)
     # Text-ness and freed-ness both flow along alias edges.
     var round = 0
     while round < 3:
@@ -497,6 +695,10 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
                 freed[e.dest] = true
             if freed.contains(e.dest):
                 freed[e.src] = true
+            if deep_freed.contains(e.src):
+                deep_freed[e.dest] = true
+            if deep_freed.contains(e.dest):
+                deep_freed[e.src] = true
         round = round + 1
     # Counted holders: EVERY local carrying a counted value (named or not; a
     # `val` binding is often a temporary bound by name, so a Var-only rule let
@@ -513,9 +715,11 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
     for a in text_args:
         if not freed.contains(a):
             counted_args.push(a)
+    val clean = rcs_clean_arrays(func, array_cand, deep_freed)
     # Birth / adoption chains.
     var share_after: Dict<text, i64> = {}
     var adopt_at: Dict<text, i64> = {}
+    var store_adopt: Dict<text, i64> = {}
     bi = 0
     for block in func.blocks:
         var ii = 0
@@ -548,6 +752,22 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
                     adopt_at[target_pos] = target
                     if fresh:
                         share_after["{bi}:{ii}"] = start
+                elif fresh and level >= 3 and (use_count.get(cur) ?? 0) == 1 and not freed.contains(cur):
+                    # Stage 3: a fresh value whose only use stores it into an
+                    # array slot (push / set / insert, array literal): the
+                    # slot adopts the birth count instead of retaining.
+                    val sp = use_pos[cur]
+                    if sp.block == bi and sp.index >= 0 and rcs_slot_store_of(func.blocks[sp.block].instructions[sp.index], cur):
+                        store_adopt["{sp.block}:{sp.index}"] = cur
+                        share_after["{bi}:{ii}"] = start
+            # A clean array's pop / remove result takes over the slot's count.
+            match inst.kind:
+                case Call(dest, func_op, args):
+                    val name = rcr_callee_name(func_op)
+                    val d = rcs_opt_dest(dest)
+                    if (name == "rt_array_pop" or name == "rt_array_remove") and args.len() >= 1 and d >= 0 and counted.contains(d) and clean.contains(rcr_operand_local(args[0])):
+                        adopt_at["{bi}:{ii}"] = d
+                case _: ()
             ii = ii + 1
         bi = bi + 1
     # One private slot per counted local holds the value being overwritten.
@@ -573,8 +793,19 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
                 insts.push(rcr_retain_inst(a, first_span))
         var ii = 0
         for inst in block.instructions:
+            # rt_array_set on a clean array: read the displaced element first.
+            var displaced = -1
+            match inst.kind:
+                case Call(_, func_op, args):
+                    if rcr_callee_name(func_op) == "rt_array_set" and args.len() == 3 and clean.contains(rcr_operand_local(args[0])):
+                        displaced = next_id
+                        next_id = next_id + 1
+                        locals.push(MirLocal(id: LocalId(id: displaced), name: Some("rc_displaced_{displaced}"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                        insts.push(rcs_array_get_inst(displaced, args[0], args[1], inst.span))
+                case _: ()
+            val skip_retain = store_adopt.get("{bi}:{ii}") ?? -1
             for v in rcs_escaping_values(inst, level):
-                if text_local.contains(v) or word_local.contains(v):
+                if v != skip_retain and (text_local.contains(v) or word_local.contains(v)):
                     insts.push(rcr_retain_inst(v, inst.span))
             val key = "{bi}:{ii}"
             val d = rcs_inst_shape(inst).def_id
@@ -591,6 +822,8 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
                     insts.push(rcr_retain_inst(d, inst.span))
             if val shared = share_after.get(key):
                 insts.push(rcs_call_inst(RCS_SHARE_FN, shared, inst.span))
+            if displaced >= 0:
+                insts.push(rcs_call_inst(RCS_RELEASE_FN, displaced, inst.span))
             ii = ii + 1
         match block.terminator:
             case Ret(value):
