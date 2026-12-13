@@ -1,7 +1,7 @@
 # Seed JIT lane shares arrays stored into containers
 
 **Filed:** 2026-12-13 (lane sub4-s2-rss, Fable review)
-**Status:** verification_pending (release had "fixed" via #16705; reset — seed not redeployed). Source fixed 2026-12-13 on work/sub4-seed-arrays-20261213 (one mechanism: stored_array_copy.rs, #16705 snapshots removed); awaits a seed redeploy. The reproducer prints the Stage 2 line on both JIT and interpreter. Still open: loop stores of an outer array, shallow struct copies, returned parameters (see "Open after this fix"). Before redeploy: native-build Stage 2 A/B on peak RSS and wall time.
+**Status:** verification_pending (release had "fixed" via #16705; reset — seed not redeployed). Source fixed 2026-12-13 on work/sub4-seed-arrays-20261213 (one mechanism: stored_array_copy.rs, #16705 snapshots removed); awaits a seed redeploy. The reproducer prints the Stage 2 line on both JIT and interpreter. Still open: the JIT never frees a holder's replaced copy (separate bug), h_tempdead leak, returned/written parameters, enum/tuple payloads (see "Open after this fix"). Before redeploy: native-build Stage 2 A/B on peak RSS and wall time.
 **Area:** Rust seed MIR lowering, JIT lane (`src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs`).
 The original "seed interpreter" attribution was wrong, see the correction below.
 
@@ -475,9 +475,47 @@ the source but not the holder side.
 
 - `compiler/tests/stored_array_values.rs`: 6/6 under this mechanism.
 - `test/01_unit/compiler/stored_array_values_spec.spl`: 1/1.
-- `repeated_store_keeps_distinct_rows` is dropped (along with its line in
-  the system spec). It stores `rows[i] = row` in a loop over an outer
-  `row`, which is the open t9 class: a never-freed copy per iteration.
+- `repeated_store_keeps_distinct_rows` and its system-spec line are kept
+  UNCHANGED, and both pass.
+
+**Ruling (2026-12-13).** The owner asked for the real fix, and Fable ruled
+(c): the leak wins on w_lit_store and l4 come from the write analysis, not
+from the loop exclusion. That exclusion only suppressed copies where the
+source IS written, which is exactly where sharing gives a wrong value.
+
+- The blanket loop early-return is deleted. A loop store of an outer
+  source now copies when the write probe hits; the probe already scans
+  enclosing loop bodies and conditions.
+- A holder that is later bound to another name (`rows2 = rows`,
+  `var q3 = p3`) is tracked through that name. A write below the slot
+  through the alias counts.
+- Each copy is live data. The one a holder REPLACES on the next iteration
+  is never freed by the JIT, which is the residual leak filed as
+  `jit_replaced_holder_array_copy_never_freed_2026-12-13`.
+
+Rerun, from seed `e4cb2ff16c657aab` built from `ad6012d0409`
+(`seedarr_vs_16705.txt`):
+
+| probe | deployed | #16705 | this branch |
+|---|---|---|---|
+| w_lit_store | 30.2 MB | 6.35 GB | 37.1 MB |
+| l4 | 34.5 MB | 3.89 GB | 41.6 MB |
+| w1 (`b[0] = i; st = S(buf: b)`, x65536) | 29.2 MB | 2140.4 MB | 2140.1 MB |
+
+- **Semantics.** On every probe line where #16705 matches the interpreter,
+  this branch matches too (0 regressions). This branch is additionally
+  right on 12 tokens. t9 now prints `[1, 2, 3]`, and rv3 n7 now prints
+  `g=[1, 2, 3]`.
+- **Tests.**
+  - `cargo check` is clean.
+  - `mir::lower::tests` passes 987/987.
+  - `stored_array_values` passes 7/7, including
+    `repeated_store_keeps_distinct_rows`.
+  - `stored_array_value_semantics_spec` passes 2/2, with `loop_seen=` and
+    `rebound_holder=` asserted on the JIT.
+  - The engine-differential probe output is byte-identical between the
+    JIT and the interpreter, and the other 45 fixtures match the base.
+  - The macho specs pass 8/8, 2/2 and 11/11.
 
 Rebased evidence:
 
@@ -495,24 +533,28 @@ the seed is not redeployed, and the open list below stands.
 
 These are not paid for with never-freed copies:
 
-- **t9 / `loop_seen=` / #16705's `repeated_store_keeps_distinct_rows`.** A
-  loop stores an array declared outside it. Fixing it needs the JIT to free
-  the replaced copy.
+- **Residual leak.** The JIT never frees a holder's replaced copy (w1:
+  2.14 GB, the same as #16705). It is filed as
+  `doc/08_tracking/bug/jit_replaced_holder_array_copy_never_freed_2026-12-13.md`.
 - **h_tempdead, an open LEAK, not bounded.** `peek(S(buf: a, n: i)); a[0] = n`
   makes a never-freed copy on every call: 4096 elements x 20000 calls is
   651 MB deployed vs 1286 MB with the fix (Fable's rv4), and 667 vs 1317 MB
   above. Eliding it soundly needs escape analysis of the callee, because
   `get` / `keep` / `first` can return or keep `s.buf`.
-- **Holder aliases.** These alias on both binaries, because struct and
-  container copies are shallow:
-  - t3: `var al = st; al.buf[0] = 9`;
+- **Holder aliases that still alias.** Struct and container copies are
+  shallow. The source is now protected for t3, rv3 n3 and n7, and xs_sem
+  x5, but the holder and its alias still share:
+  - t3: `var q3 = p3` -> `p3.arr` changes;
+  - rv3 n3: `s3.buf` changes;
+  - n7: `rows`;
+  - x5: `vs0`.
+
+  These still alias with the source too:
   - t8: `[p]`, ruled acceptable as open;
-  - `rows2 = rows`;
-  - `i8 = s8.inner`;
-  - `bb = s5.b`;
-  - `cp = vs`, then `cp[0].buf[0] = 9`;
-  - rv3 n3 / n5 / n7;
-  - `zs.push(S(buf: c, log: [])); zs[1].buf.push(4)`.
+  - rv3 n5: `In` bound to a local, then nested;
+  - rv3 n8: `i8 = s8.inner`;
+  - rv4 t5: `bb = s5.b`;
+  - xs_sem x3: `zs.push(S(buf: c, log: [])); zs[1].buf.push(4)`.
 - **Returned or written parameters:**
   - t4: `keep(a) -> a`;
   - rv3 d1: `get(S(buf: a))` result written;
