@@ -129,6 +129,31 @@ impl MirLowering:
         frame.lexical_ids = ids
         target
 
+    me materialize_default_constant_v1(value: MirConstValue, const_type: MirType, param_type: HirType) -> LocalId:
+        val target_type = self.lower_type(param_type)
+        val emit_type = match target_type.kind:
+            case MirTypeKind.Unit | MirTypeKind.Never | MirTypeKind.Opaque(_):
+                const_type
+            case _:
+                match value:
+                    case MirConstValue.Int(_) | MirConstValue.Zero: target_type
+                    case MirConstValue.Float(_):
+                        match target_type.kind:
+                            case MirTypeKind.F32 | MirTypeKind.F64: target_type
+                            case _: const_type
+                    case MirConstValue.Bool(_):
+                        match target_type.kind:
+                            case MirTypeKind.Bool: target_type
+                            case _: const_type
+                    case _: const_type
+        var builder = self.builder
+        val materialized = builder.new_temp(emit_type)
+        builder.emit_const(materialized, value, emit_type)
+        self.builder = builder
+        if self.find_local_hir_type(materialized.id) == None:
+            self.remember_local_hir_type(materialized.id, param_type, 0, 0)
+        materialized
+
     me declaration_default_bind_operand_v1(source: SymbolId, operand: MirOperand,
             frame: MirHirDefaultBindingFrameV1):
         val target = self.declaration_default_allocate_lexical_v1(source, frame)
@@ -148,13 +173,27 @@ impl MirLowering:
 
     me declaration_default_bind_parameter_v1(param: MirHirParamDeclarationV1, operand: MirOperand,
             frame: MirHirDefaultBindingFrameV1):
-        self.declaration_default_bind_operand_v1(param.symbol, operand, frame)
+        val remapped_type = self.remap_declaration_default_type_v1(param.type_, frame)
         if frame.failed: return
+        val kind: MirOperandKind = operand.kind
+        match kind:
+            case MirOperandKind.Const(value, const_type):
+                val target = self.declaration_default_allocate_lexical_v1(param.symbol, frame)
+                if target.id < 0: return
+                var local = self.materialize_default_constant_v1(value, const_type, remapped_type)
+                match remapped_type.kind:
+                    case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                        local = self.box_runtime_value(local)
+                    case _: ()
+                self.bind_local(target.id, local)
+            case _:
+                self.declaration_default_bind_operand_v1(param.symbol, operand, frame)
+                if frame.failed: return
         val target_id = frame.lexical_ids[param.symbol.id]
         var target: HirSymbol = self.symbols.symbols[target_id]
         # HirParam is the callable signature's authority, including inferred
         # callable types and explicit mutability not duplicated in SymbolTable.
-        target.type_ = Some(self.remap_declaration_default_type_v1(param.type_, frame))
+        target.type_ = Some(remapped_type)
         target.is_mutable = param.is_mutable
         self.symbols.symbols[target_id] = target
 
