@@ -178,3 +178,18 @@ to zero. Inputs above 65,536 bytes now take the split stored-chunk path
 before dispatch. `lzma2_typed_chunk_size_spec.spl` passed 2/2 on Linux,
 including exact headers and a byte-for-byte decode of 65,537 identical
 and periodic bytes.
+
+## 2026-12-14 compressed continuations
+
+The raw encoder now chooses stored or compressed output separately for each
+64 KiB chunk. It reuses the preceding byte for literal contexts and resets
+the probability model at each compressed continuation. The shared XZ writer
+packs up to two chunks per block.
+
+Three raw boundary examples and two XZ examples passed through the compiler
+library. Host `xz` independently decoded all five streams byte for byte.
+The 65,716-byte input compressed to 102 raw bytes. The 131,073-byte input
+produced two XZ blocks in 252 bytes. The first compressed chunk after an
+incompressible full chunk (0xc0) still needs dedicated interoperability
+evidence. Lazy or optimal match selection and carrying the probability model
+across chunks remain open.

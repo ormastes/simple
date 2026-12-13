@@ -1,5 +1,3 @@
-use std.common.compress.types.{CompressionError}
-
 fn _lcl_write_u16_be(buf: [u8], value: u16) -> [u8]:
     var result = buf
     result.push(((value >> 8) & 0xFFu16).to_u8())
@@ -17,7 +15,6 @@ fn _lcl_append_bytes(buf: [u8], bytes: [u8]) -> [u8]:
 
 
 use std.common.compress.lzma2_range_coder.{_lzma_init_probs, _lzma_pos_specific_offset, _lzma_state_after_literal, _lzma_state_after_match, _lzma_state_after_rep, _lzma_state_after_short_rep, LZMA_TOP_MASK, LZMA_PROBS_TOTAL, LZMA_PROBS_LITERAL_BASE, LZMA_PROBS_IS_MATCH_BASE, LZMA_PROBS_IS_REP_BASE, LZMA_PROBS_IS_REP_G0_BASE, LZMA_PROBS_IS_REP_G1_BASE, LZMA_PROBS_IS_REP_G2_BASE, LZMA_PROBS_IS_REP0_LONG_BASE, LZMA_PROBS_POS_SLOT_BASE, LZMA_PROBS_POS_SPECIFIC_BASE, LZMA_PROBS_POS_ALIGN_BASE, LZMA_PROBS_LEN_BASE, LZMA_PROBS_REP_LEN_BASE, LZMA_MATCH_MIN_LEN, LZMA_LEN_NUM_LOW_BITS, LZMA_LEN_NUM_LOW_SYMBOLS, LZMA_LEN_NUM_MID_BITS, LZMA_LEN_NUM_MID_SYMBOLS, LZMA_LEN_NUM_HIGH_BITS, LZMA_START_POS_MODEL_INDEX, LZMA_END_POS_MODEL_INDEX, LZMA_NUM_LEN_TO_POS_STATES}
-use std.common.compress.lzma2_chunk_decoder.{_encode_lzma2_uncompressed_payload}
 
 class LzmaRangeEncoder:
     low_v: u64
@@ -194,10 +191,9 @@ fn _finish_lzma_range_encoder(enc: LzmaRangeEncoder) -> LzmaRangeEncoder:
         i = i + 1
     out
 
-fn _encode_lzma2_single_byte_run_payload(input: [u8]) -> [u8]?:
+fn _encode_lzma2_single_byte_run_payload(input: [u8], previous: u8) -> [u8]?:
     if input.len() < 2 or not _all_bytes_same(input):
         return None
-    val fallback = _encode_lzma2_uncompressed_payload(input)
     var probs = _lzma_init_probs(LZMA_PROBS_TOTAL)
     var enc = _lzma_range_encoder_init()
     var state = 0
@@ -206,7 +202,7 @@ fn _encode_lzma2_single_byte_run_payload(input: [u8]) -> [u8]?:
     val first_match = _lzma_encode_bit(enc, probs, LZMA_PROBS_IS_MATCH_BASE, 0)
     enc = first_match.0
     probs = first_match.1
-    val literal_step = _lzma_encode_literal(enc, probs, 0u8, input[0])
+    val literal_step = _lzma_encode_literal(enc, probs, previous, input[0])
     enc = literal_step.0
     probs = literal_step.1
     state = _lzma_state_after_literal(state)
@@ -247,18 +243,7 @@ fn _encode_lzma2_single_byte_run_payload(input: [u8]) -> [u8]?:
         state = _lzma_state_after_rep(state)
 
     val finished = _finish_lzma_range_encoder(enc)
-    if finished.out.len() < 5:
-        return None
-
-    var payload: [u8] = [0xE0u8]
-    payload = _lcl_write_u16_be(payload, (input.len() - 1).to_u16())
-    payload = _lcl_write_u16_be(payload, (finished.out.len() - 1).to_u16())
-    payload.push(0x5Du8)
-    payload = _lcl_append_bytes(payload, finished.out)
-    payload.push(0x00u8)
-    if payload.len() >= fallback.len():
-        return None
-    payload
+    finished.out
 
 fn _lzma_encode_small_period_distance(enc: LzmaRangeEncoder, probs: [u32], length: i64, distance: i64) -> (LzmaRangeEncoder, [u32])?:
     val pos_slot = _small_periodic_distance_pos_slot(distance)
@@ -279,11 +264,10 @@ fn _lzma_encode_small_period_distance(enc: LzmaRangeEncoder, probs: [u32], lengt
         remainder
     )
 
-fn _encode_lzma2_small_period_payload(input: [u8]) -> [u8]?:
+fn _encode_lzma2_small_period_payload(input: [u8], previous: u8) -> [u8]?:
     val period = _find_small_period(input)
     if period == nil:
         return None
-    val fallback = _encode_lzma2_uncompressed_payload(input)
     var probs = _lzma_init_probs(LZMA_PROBS_TOTAL)
     var enc = _lzma_range_encoder_init()
     var state = 0
@@ -296,7 +280,7 @@ fn _encode_lzma2_small_period_payload(input: [u8]) -> [u8]?:
         val matched = _lzma_encode_bit(enc, probs, match_idx, 0)
         enc = matched.0
         probs = matched.1
-        val prev_byte = if produced == 0: 0u8 else: input[produced - 1]
+        val prev_byte = if produced == 0: previous else: input[produced - 1]
         val literal_step = _lzma_encode_literal(enc, probs, prev_byte, input[produced])
         enc = literal_step.0
         probs = literal_step.1
@@ -359,18 +343,7 @@ fn _encode_lzma2_small_period_payload(input: [u8]) -> [u8]?:
         state = _lzma_state_after_rep(state)
 
     val finished = _finish_lzma_range_encoder(enc)
-    if finished.out.len() < 5:
-        return None
-
-    var payload: [u8] = [0xE0u8]
-    payload = _lcl_write_u16_be(payload, (input.len() - 1).to_u16())
-    payload = _lcl_write_u16_be(payload, (finished.out.len() - 1).to_u16())
-    payload.push(0x5Du8)
-    payload = _lcl_append_bytes(payload, finished.out)
-    payload.push(0x00u8)
-    if payload.len() >= fallback.len():
-        return None
-    payload
+    finished.out
 
 # --- General LZ encoder -----------------------------------------------------
 # Greedy parse over hash chains of 3-byte prefixes (bounded depth), with
@@ -451,11 +424,10 @@ fn _lzma_encode_matched_literal(enc: LzmaRangeEncoder, probs: [u32], prev_byte: 
         bit_idx = bit_idx - 1
     c
 
-fn _encode_lzma2_lz_payload(input: [u8]) -> [u8]?:
+fn _encode_lzma2_lz_payload(input: [u8], previous: u8) -> [u8]?:
     val n = input.len()
     if n < 4 or n > 65536:
         return None
-    val fallback = _encode_lzma2_uncompressed_payload(input)
     var head: [i64] = []
     while head.len() < LZ_HASH_SIZE:
         head.push(-1)
@@ -540,7 +512,7 @@ fn _encode_lzma2_lz_payload(input: [u8]) -> [u8]?:
             state = _lzma_state_after_short_rep(state)
         else:
             c = _lz_bit(c, match_idx, 0)
-            val prev_byte = if pos == 0: 0u8 else: input[pos - 1]
+            val prev_byte = if pos == 0: previous else: input[pos - 1]
             if state < 7:
                 c = _lzma_encode_literal(c.0, c.1, prev_byte, input[pos])
             else:
@@ -556,24 +528,39 @@ fn _encode_lzma2_lz_payload(input: [u8]) -> [u8]?:
         pos = pos + step
 
     val finished = _finish_lzma_range_encoder(c.0)
-    if finished.out.len() < 5 or finished.out.len() > 65536:
-        return None
-    var payload: [u8] = [0xE0u8]
-    payload = _lcl_write_u16_be(payload, (n - 1).to_u16())
-    payload = _lcl_write_u16_be(payload, (finished.out.len() - 1).to_u16())
-    payload.push(0x5Du8)
-    payload = _lcl_append_bytes(payload, finished.out)
-    payload.push(0x00u8)
-    if payload.len() >= fallback.len():
-        return None
-    payload
+    finished.out
 
 pub fn _encode_lzma2_payload(input: [u8]) -> [u8]:
-    # Each compressed fast path emits 0xe0 and only the low 16 size bits.
-    # Store larger inputs in bounded chunks before trying any of those paths.
-    if input.len() > 65536:
-        return _encode_lzma2_uncompressed_payload(input)
-    _encode_lzma2_single_byte_run_payload(input) ??
-        _encode_lzma2_small_period_payload(input) ??
-        _encode_lzma2_lz_payload(input) ??
-        _encode_lzma2_uncompressed_payload(input)
+    # Reset the probability model for each chunk. The dictionary survives,
+    # so the first literal still uses the previous chunk's last byte. Full
+    # chunks are multiples of four, preserving the pb=2 position context.
+    var out: [u8] = []
+    var pos = 0
+    var have_props = false
+    while pos < input.len():
+        val size = if input.len() - pos > 65536: 65536 else: input.len() - pos
+        val chunk = if size == input.len(): input else: input.slice(pos, pos + size)
+        val previous = if pos == 0: 0u8 else: input[pos - 1]
+        val body: [u8] = _encode_lzma2_single_byte_run_payload(chunk, previous) ??
+            _encode_lzma2_small_period_payload(chunk, previous) ??
+            _encode_lzma2_lz_payload(chunk, previous) ?? []
+        val overhead = if have_props: 5 else: 6
+        if body.len() >= 5 and body.len() + overhead < size + 3:
+            # First compressed chunk after stored data needs properties but
+            # must not discard the existing dictionary (0xc0).
+            val control = if pos == 0: 0xE0u8 else: (if have_props: 0xA0u8 else: 0xC0u8)
+            out.push(control)
+            out = _lcl_write_u16_be(out, (size - 1).to_u16())
+            out = _lcl_write_u16_be(out, (body.len() - 1).to_u16())
+            if not have_props:
+                out.push(0x5Du8)
+                have_props = true
+            out = _lcl_append_bytes(out, body)
+        else:
+            val stored = if pos == 0: 0x01u8 else: 0x02u8
+            out.push(stored)
+            out = _lcl_write_u16_be(out, (size - 1).to_u16())
+            out = _lcl_append_bytes(out, chunk)
+        pos = pos + size
+    out.push(0x00u8)
+    out
