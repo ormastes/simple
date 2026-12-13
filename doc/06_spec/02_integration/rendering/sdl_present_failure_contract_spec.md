@@ -60,7 +60,7 @@ expect(runtime).to_contain("return presented;")
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 14 lines folded for reproduction.
+Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -70,14 +70,15 @@ val app_ffi = rt_file_read_text("src/app/io/window_ffi.spl") ?? ""
 val app_sffi = rt_file_read_text("src/app/io/window_sffi.spl") ?? ""
 val lib_sffi = rt_file_read_text("src/lib/nogc_sync_mut/io/window_sffi.spl") ?? ""
 
-expect(app_ffi).to_contain("export use app.io.window_sffi.")
-expect(app_ffi).to_not_contain("extern fn rt_sdl2_present_rgba")
+expect(app_ffi).to_contain("export use std.nogc_sync_mut.io.window_sffi.")
 expect(app_sffi).to_contain("export use std.nogc_sync_mut.io.window_sffi.")
-expect(app_sffi).to_not_contain("extern fn rt_sdl2_present_rgba")
+expect(app_ffi).to_contain("rt_sdl2_present_rgba")
+expect(app_sffi).to_contain("rt_sdl2_present_rgba")
+expect(app_ffi.contains("extern fn rt_sdl2_")).to_be(false)
+expect(app_sffi.contains("extern fn rt_sdl2_")).to_be(false)
 expect(lib_sffi).to_contain("extern fn rt_sdl2_present_rgba(window_handle: i64, pixels: [i64], width: i64, height: i64) -> bool")
-expect(app_ffi).to_not_contain("rt_sdl2_present_rgba(window.handle, pixels, width, height)\n        true")
-expect(app_sffi).to_not_contain("rt_sdl2_present_rgba(window.handle, pixels, width, height)\n        true")
-expect(lib_sffi).to_not_contain("rt_sdl2_present_rgba(window.handle, pixels, width, height)\n        true")
+expect(lib_sffi).to_contain("presented = rt_sdl2_present_rgba(window.handle, pixels, width, height)\n        presented")
+expect(lib_sffi.contains("rt_sdl2_present_rgba(window.handle, pixels, width, height)\n        true")).to_be(false)
 ```
 
 </details>
