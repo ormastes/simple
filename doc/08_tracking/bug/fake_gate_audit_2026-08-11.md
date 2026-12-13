@@ -392,3 +392,13 @@ zero-expectation baseline.
 Within that same sample 451 files have at least one V2 constant assertion.
 A recognized helper call alone cannot establish useful coverage. TODO 1264
 tracks the remaining V0 review and TODO 1265 tracks constant assertions.
+
+### 2026-12-14 — Negated and postfix assertions
+
+The compiler-library interpreter failed both intentionally wrong controls
+(`expect_not true` and a two-element array length compared to five).
+Recognizing negated statements and known postfix matchers on simple call
+chains removes five false positives from the original sample. They cover
+audio pitch, both chained matcher specs, disk boot and QEMU smoke. This
+classifies source syntax only. The OS tests were not executed.
+TODO 1264 retains 60 candidates for review.
