@@ -3,7 +3,7 @@
 **Date:** 2026-09-18
 **Found by:** Fable, while writing the linker design
 (`doc/05_design/compiler/linker/mold_mdsocpp_linker_design.md` §4).
-**Status:** fix-implemented-verification-pending (2026-12-11 — see end; latent defect fixed by lane A4b, dynlib pin added)
+**Status** Fixed and verified on 2026-12-13. See the Stage 2 results below.
 
 ## Symptom (static analysis)
 
@@ -66,3 +66,18 @@ close, and stays within rel32 range of the code segment. Not done here; it
 fails closed today.
 
 Evidence binary /home/yoon/dev/simple/bin/local/simple (55214880 bytes, mtime 2026-12-07 14:41:41, --version: Rust bootstrap seed warning banner).
+
+## Stage 2 verification on 2026-12-13
+
+On Linux aarch64 the self-hosted Stage 2 compiler built from the private
+integration commit `950aebdc22d` ran both specs with runner `8ae6fa5f8144`.
+The compiler SHA-256 was `e8b12e9455a38bbddb253427d74bf60e52e0ea1ede0751ee555c47a0a63ddd65`.
+
+- Both dynlib cases passed. Wire 4 left the site unchanged and the Rel32
+  control wrote the expected bytes.
+- Two of five wire-4 cases passed before the cleanup fix. All five passed
+  on `99e3165dbd3` (PR #16610), including unmap, replacement and reload.
+  The ledger and mailbox now receive their capacities during construction.
+
+This closes the incorrect relocation value defect. Dynlib still rejects
+GOTPCREL images. The full compiler matrix was deferred for this build.
