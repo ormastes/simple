@@ -99,6 +99,9 @@ fn compile_user_function_call<M: Module>(
         let attempt = builder.ins().call_indirect(sig, constructor, &[*array, len]);
         let handle = builder.inst_results(attempt)[0];
         let accepted = builder.ins().icmp_imm(IntCC::NotEqual, handle, simple_runtime::value::RuntimeValue::NIL.to_raw() as i64);
+        if let Some(d) = dest.filter(|d| ctx.func.dead_reader_sources.contains(d)) {
+            ctx.reader_sources.insert(d, (*array, accepted));
+        }
         let fallback = builder.create_block();
         let done = builder.create_block();
         builder.append_block_param(done, types::I64);

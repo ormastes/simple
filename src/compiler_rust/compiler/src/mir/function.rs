@@ -191,6 +191,9 @@ pub struct MirFunction {
     /// destinations are filled after this module's definitions are declared.
     pub(crate) fresh_closure_call_ids: Option<HashMap<VReg, (u32, Option<u32>)>>,
 
+    /// Indexed readers whose caller retains exclusive access to its source literal.
+    pub(crate) dead_reader_sources: HashSet<VReg>,
+
     next_vreg: u32,
     next_block: u32,
 }
@@ -227,6 +230,7 @@ impl MirFunction {
             builtin_text_slices: HashSet::new(),
             closure_box_releases: false,
             fresh_closure_call_ids: None,
+            dead_reader_sources: HashSet::new(),
             next_vreg: 0,
             next_block: 1,
         }

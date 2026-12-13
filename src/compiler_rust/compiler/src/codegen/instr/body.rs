@@ -875,6 +875,7 @@ pub fn compile_function_body<M: Module>(
     let closure_release_plan = super::closures_structs::closure_release_plan(func);
     let mut closure_result_release: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
     let mut pinned_text = super::pinned_text::FreshSlices::new(func, !func_ids.pinned_text_readers().is_empty());
+    let mut reader_sources = HashMap::new();
     let mut closure_create_unscoped: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
 
     for i in 0..implicit_param_slots {
@@ -1387,6 +1388,7 @@ pub fn compile_function_body<M: Module>(
                     closure_result_release: &mut closure_result_release,
                     pinned_text: &mut pinned_text,
                     closure_create_unscoped: &mut closure_create_unscoped,
+                    reader_sources: &mut reader_sources,
                     vreg_from_local: &mut vreg_from_local,
                     func,
                     entry_block,
@@ -1440,6 +1442,7 @@ pub fn compile_function_body<M: Module>(
                     closure_result_release: &mut closure_result_release,
                     pinned_text: &mut pinned_text,
                     closure_create_unscoped: &mut closure_create_unscoped,
+                    reader_sources: &mut reader_sources,
                     vreg_from_local: &mut vreg_from_local,
                     func,
                     entry_block,
@@ -1516,7 +1519,18 @@ pub fn compile_function_body<M: Module>(
                     builder.switch_to_block(release);
                     builder.seal_block(release);
                     let release_ref = module.declare_func_in_func(release_id, builder.func);
-                    builder.ins().call(release_ref, &[closure]);
+                    let call = builder.ins().call(release_ref, &[closure]);
+                    if let (Some(&(source, accepted)), Some(&free_id)) = (reader_sources.get(v), runtime_funcs.get("rt_array_free")) {
+                        let released = builder.inst_results(call)[0];
+                        let released = builder.ins().icmp_imm(IntCC::NotEqual, released, 0);
+                        let may_free = builder.ins().band(released, accepted);
+                        let free = builder.create_block();
+                        builder.ins().brif(may_free, free, &[], cont, &[]);
+                        builder.switch_to_block(free);
+                        builder.seal_block(free);
+                        let free_ref = module.declare_func_in_func(free_id, builder.func);
+                        builder.ins().call(free_ref, &[source]);
+                    }
                     builder.ins().jump(cont, &[]);
                     builder.switch_to_block(cont);
                     builder.seal_block(cont);

@@ -179,6 +179,9 @@ pub struct InstrContext<'a, M: Module> {
     /// `rt_closure_unscoped` answer taken at its creation; the block-end
     /// release is guarded by it.
     pub pinned_text: &'a mut pinned_text::FreshSlices,
+    /// A private scalar snapshot succeeded. Keep its source and success flag
+    /// until block end, when all allowed source writes have executed.
+    pub reader_sources: &'a mut HashMap<VReg, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)>,
     pub closure_create_unscoped: &'a mut HashMap<VReg, cranelift_codegen::ir::Value>,
     /// Reverse map: VReg → local_index, for VRegs produced by Load from a local.
     /// Used by push codegen to store the new array pointer back to the local Variable.
@@ -393,6 +396,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             closure_release_plan: Box::leak(Box::new(closures_structs::ClosureReleasePlan::default())),
             closure_result_release: Box::leak(Box::new(HashMap::new())),
             pinned_text: Box::leak(Box::default()),
+            reader_sources: Box::leak(Box::new(HashMap::new())),
             closure_create_unscoped: Box::leak(Box::new(HashMap::new())),
             vreg_from_local,
             func,
