@@ -15,8 +15,7 @@ answered `u(a)=0` (None arm).
 ## Operator workflow
 `bin/simple test test/02_integration/app/run/typed_optional_user_none_flat_arm_parity_spec.spl`
 (set `SIMPLE_BINARY` to the binary under test; each example spawns
-`<binary> run <fixture>` with `SIMPLE_EXECUTION_MODE` set to `interpreter` or
-`jit`).
+`<binary> run --mode=<engine> <fixture>` and verifies the runtime marker).
 
 Re-verification recipe after the seed fix lands
 (`hir/lower/expr/control.rs` + `hir/lower/stmt_lowering.rs`,
@@ -46,11 +45,10 @@ build/p3cache/fresh-seed/simple.exe):
 # @timeout_secs 300
 
 use std.spec.{step, expect}
-use std.io.{file_write, dir_create_all, file_exists}
-use std.io.{env_get, env_set}
-use std.io_runtime.{getpid, time_now_unix_micros, env_get_opt}
-use std.nogc_sync_mut.env.variables.{env_unset}
-use std.nogc_sync_mut.io.process_ops.{process_run_bounded, SIMPLE_TEST_CHILD_ENV_SCRUB_ENV}
+use std.io.{dir_create_all, file_exists}
+use std.io.{env_get}
+use std.io_runtime.{getpid, time_now_unix_micros}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe}
 
 val FIXTURE: text = "enum Q:\n    None\n    Here(i64)\n\nfn u(x: Q?) -> i64:\n    match x:\n        case Some(v):\n            return 1\n        case None:\n            return 0\n\nfn ifval(x: Q?) -> i64:\n    if val v = x:\n        return 1\n    return 0\n\nfn main() -> i64:\n    val a: Q? = Q.None\n    val c: Q? = nil\n    var r = \"u(a)=\{u(a)} u(c)=\{u(c)} ifval(a)=\{ifval(a)}\"\n    if a.?:\n        r = r + \" dotq=1\"\n    else:\n        r = r + \" dotq=0\"\n    print(r)\n    return 0\n"
 
@@ -75,31 +73,16 @@ fn fixture_path() -> text:
     val d = "build/test_fixtures/typed_optional_user_none_{getpid()}_{time_now_unix_micros()}"
     dir_create_all(d)
     val p = d + "/typed_optional_user_none.spl"
-    file_write(p, FIXTURE)
     p
 
 fn run_in_mode(mode: text) -> text:
-    # The test runner pins SIMPLE_EXECUTION_MODE in a spec child's environment
-    # and marks it SIMPLE_TEST_CHILD_ENV_SCRUB, which process_run_bounded
-    # strips back out of every spawned grandchild. This spec deliberately
-    # forces one mode per grandchild (the documented explicit-set exception),
-    # so it unsets the scrub marker first; env_set then reaches the child.
-    val _ = env_unset(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV)
-    val previous = env_get_opt("SIMPLE_EXECUTION_MODE")
-    env_set("SIMPLE_EXECUTION_MODE", mode)
-    val (out, err, code) = process_run_bounded(simple_binary(), ["run", fixture_path()], 240000, 1000000)
-    match previous:
-        case Some(value): env_set("SIMPLE_EXECUTION_MODE", value)
-        case None: env_unset("SIMPLE_EXECUTION_MODE")
-    if code != 0:
-        return "EXIT={code}\n{err}"
-    out
+    run_bounded_backend_probe(simple_binary(), fixture_path(), FIXTURE, mode)
 
 describe "typed Q? holding a user Q.None takes the None arm on every engine":
     it "interpreter mode matches the flat None arm":
-        step("Run the fixture under SIMPLE_EXECUTION_MODE=interpreter")
+        step("Run the fixture with --mode=interpreter")
         expect(run_in_mode("interpreter")).to_contain(EXPECTED)
 
     it "jit mode matches the flat None arm":
-        step("Run the fixture under SIMPLE_EXECUTION_MODE=jit")
+        step("Run the fixture with --mode=jit")
         expect(run_in_mode("jit")).to_contain(EXPECTED)
