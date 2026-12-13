@@ -6,6 +6,10 @@ use simple_parser::Parser;
 fn execute(source: &str) -> i64 {
     let ast = Parser::new(source).parse().expect("parse");
     let hir = hir::lower(&ast).expect("HIR");
+    execute_hir(hir)
+}
+
+fn execute_hir(hir: hir::HirModule) -> i64 {
     let mir = mir::lower_to_mir(&hir).expect("MIR");
 
     let mut jit = JitCompiler::new_static().expect("Cranelift");
@@ -172,5 +176,11 @@ fn main() -> i64:
     set_at(a, 0, 9)
     return rows[0][0] * 10 + a[0]
 "#;
-    assert_eq!(execute(source), 19);
+    // Strict HIR rejects direct index writes on a non-mut parameter
+    // (W1006). The lenient seed lane still lowers this program.
+    let ast = Parser::new(source).parse().expect("parse");
+    let mut lowerer = hir::Lowerer::new();
+    lowerer.set_strict_mode(false);
+    let hir = lowerer.lower_module(&ast).expect("HIR");
+    assert_eq!(execute_hir(hir), 19);
 }

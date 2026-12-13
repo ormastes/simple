@@ -572,11 +572,11 @@ fn holder_write_is_visible_to_parameter_caller_without_a_local_read() {
 
 #[test]
 fn writing_through_a_by_value_parameter_preserves_earlier_stores() {
-    let src = "fn set_at(data: [i64], i: i64, v: i64):
-    data[i] = v
+    let src = "fn push_to(data: [i64], v: i64):
+    data.push(v)
 
 fn forward(data: [i64]):
-    set_at(data, 0, 9)
+    push_to(data, 9)
 
 fn f() -> i64:
     var a = [1, 2]
