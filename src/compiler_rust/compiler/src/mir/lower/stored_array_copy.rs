@@ -113,9 +113,7 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
 enum Probe<'w> {
     /// Written in place through a path that `Pat`-extends the watched one:
     /// the stored place (source side) or the store slot (holder side).
-    /// The flag marks a NEW-HOLDER probe: binding the holder to another name
-    /// (`rows2 = rows`, `var al = st`) shares what it holds, so it counts.
-    Changes(&'w [Pat], bool),
+    Changes(&'w [Pat]),
     /// Mentioned at all.
     Mentions,
 }
@@ -298,11 +296,16 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             return;
         }
         let src = place_pats(v).map(|(_, p)| p).unwrap_or_default();
-        let copy = self.after(r, Probe::Changes(&src, false), rest, frames)
-            || holder
-                .as_ref()
-                .is_some_and(|(h, slot)| *h != r && self.after(*h, Probe::Changes(slot, true), rest, frames))
-                && (self.after(r, Probe::Mentions, rest, frames)
+        let copy = self.after(r, Probe::Changes(&src), rest, frames)
+            || holder.as_ref().is_some_and(|(h, slot)| {
+                // The holder, or a name it is later bound to (`rows2 = rows`,
+                // `var al = st`: a shallow copy shares what it holds), is
+                // written below the slot.
+                *h != r
+                    && holder_names(*h, rest, frames)
+                        .into_iter()
+                        .any(|n| self.after(n, Probe::Changes(slot), rest, frames))
+            }) && (self.after(r, Probe::Mentions, rest, frames)
                     // `val p = P(arr: a); b = a; b[0] = 9`: another container
                     // already holds the buffer the new holder writes.
                     || self.stores.get(&r).is_some_and(|n| *n >= 2));
@@ -315,8 +318,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// that writes it shares the caller's array, as the tree-walk interpreter
     /// does (`fn set_at(data, i, v): data[i] = v` is seen by the caller).
     fn callee_keeps_param(&self, callee: &str, pos: usize) -> bool {
-        (self.callee_param)(callee, pos)
-            .is_some_and(|(body, idx)| !self.scan_list(body, idx, Probe::Changes(&[], false)))
+        (self.callee_param)(callee, pos).is_some_and(|(body, idx)| !self.scan_list(body, idx, Probe::Changes(&[])))
     }
 
     /// An array-typed local, or a field/index place rooted at a local (`st.data`,
@@ -372,12 +374,12 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         match stmt {
             HirStmt::Let { value, .. } => match value {
                 // `val b = r` copies (or moves a dead `r`): not a write.
-                Some(v) if is_local(v, r) => probe == Probe::Mentions || matches!(probe, Probe::Changes(_, true)),
+                Some(v) if is_local(v, r) => probe == Probe::Mentions,
                 Some(v) => self.expr_hits(v, r, probe),
                 None => false,
             },
             HirStmt::Assign { target, value } => {
-                if let Probe::Changes(watch, _) = probe {
+                if let Probe::Changes(watch) = probe {
                     // A write strictly below the watched place writes its buffer.
                     if place_pats(target)
                         .is_some_and(|(t, w)| t == r && w.len() > watch.len() && pats_prefix(watch, &w))
@@ -390,8 +392,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     _ => self.place_hits(target, r, probe),
                 };
                 let value_hits = if is_local(value, r) {
-                    // A store of `r` is planned on its own; rebinding a holder shares it.
-                    probe == Probe::Mentions || matches!(probe, Probe::Changes(_, true))
+                    // A store of `r` is planned on its own.
+                    probe == Probe::Mentions
                 } else {
                     self.expr_hits(value, r, probe)
                 };
@@ -434,7 +436,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             HirExprKind::MethodCall {
                 receiver, method, args, ..
             } if root_local(receiver) == Some(r) => {
-                let deep = matches!(probe, Probe::Changes(watch, _)
+                let deep = matches!(probe, Probe::Changes(watch)
                     if place_pats(receiver).is_some_and(|(_, w)| pats_prefix(watch, &w)));
                 deep && MUTATING_METHODS.contains(&method.as_str()) || args.iter().any(|a| self.expr_hits(a, r, probe))
             }
@@ -443,7 +445,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 if args.iter().enumerate().any(|(pos, a)| {
                     root_local(a) == Some(r)
                             && !is_scalar(a.ty)
-                            && matches!(probe, Probe::Changes(watch, _)
+                            && matches!(probe, Probe::Changes(watch)
                                 if place_pats(a).is_some_and(|(_, w)| pats_prefix(watch, &w) || pats_prefix(&w, watch)))
                             && (self.mut_param)(callee, pos)
                 })) =>
@@ -557,6 +559,42 @@ fn is_scalar(ty: TypeId) -> bool {
             | TypeId::F64
             | TypeId::STRING
     )
+}
+
+/// `h` plus every local bound to it by a bare `val n = h` / `n = h` in the
+/// code after the store (one level; a chain re-runs through `after`).
+fn holder_names(h: usize, rest: &[HirStmt], frames: &[Frame<'_>]) -> Vec<usize> {
+    fn walk(list: &[HirStmt], h: usize, out: &mut Vec<usize>) {
+        for s in list {
+            match s {
+                HirStmt::Let {
+                    local_index,
+                    value: Some(v),
+                    ..
+                } if is_local(v, h) => out.push(*local_index),
+                HirStmt::Assign { target, value } if is_local(value, h) => {
+                    if let HirExprKind::Local(n) = target.kind {
+                        out.push(n);
+                    }
+                }
+                _ => {}
+            }
+            for l in child_stmt_lists(s) {
+                walk(l, h, out);
+            }
+        }
+    }
+    let mut out = vec![h];
+    walk(rest, h, &mut out);
+    for f in frames {
+        walk(f.rest, h, &mut out);
+        if let Some(b) = f.loop_body {
+            walk(b, h, &mut out);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 fn is_local(e: &HirExpr, r: usize) -> bool {
