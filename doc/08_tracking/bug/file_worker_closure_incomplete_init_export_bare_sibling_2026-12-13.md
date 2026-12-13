@@ -261,3 +261,33 @@ candidate only when its surface `canonical_path` equals `<dir>/<q>.spl` or
 check, which rejects a non-sibling whenever the sibling exists on disk. A
 wrong name can no longer select another file. No further code change: the
 remaining proof is a full-CLI admit run at `fcaff3c` or later.
+
+## Recurrence at 969ce7c: fcaff3c did not close it (2026-12-13)
+
+The 969ce7c admit run (which carries #16545 and #16563) failed the same way:
+`source_index=3437` (lib `diagnostics/__init__.spl`), `target_index=1209`
+(compiler `severity.spl`), `inspected_edges=7`. With the phase profile reaching
+the worker this time, the worker 1/2 trace shows:
+
+- `phase2:surface:missing-direct-edge kind=export` from the lib `__init__` to
+  the compiler `severity.spl` AND to the compiler `span.spl`. Both are the two
+  single-member exports (`export severity.Severity`, `export span.Span`); the
+  braced exports are not affected.
+- The lib `severity.spl` / `span.spl` were never parsed in that worker (no
+  `phase2:surface:file` rows), while the compiler copies were.
+- The lib sibling files exist on disk at the snapshot path the worker uses.
+
+The only writer of `export_route_target_indices` is the route loop in
+`module_surfaces_freeze` (`module_surface_registry_index.spl`), and both its
+branches resolve through `module_surface_resolve_export_sibling_key`, whose
+fail-closed check (sibling exists on disk, target path differs -> "") should
+make the index -1. So the Stage 2 native worker does not behave as the source
+reads; static reading and seed probes cannot say which step diverges (the
+fail-closed probe, the `__init__` candidate check, or the name lookup).
+
+A diagnostic is added: with `SIMPLE_COMPILER_PHASE_PROFILE=1` (allowlisted
+for the admit row), any `__init__` export route that leaves its own directory
+prints `[init-export-route] init=... item=... target=... target_index=...
+target_path=... preferred=... package=... probe=... probe_exists=...`. The
+next admit run names the target key and the on-disk probe result.
+Status unchanged: fix-implemented-verification-pending.
