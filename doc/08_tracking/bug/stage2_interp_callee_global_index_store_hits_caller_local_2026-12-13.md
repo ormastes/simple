@@ -55,3 +55,25 @@ caller's local. Once the caller returns, the global still holds its initial
 This predates the lane: old Stage 2 `23f794da` has the same resolution order.
 A fix needs a frame base for lookups, so that a callee resolves only its own
 scopes and then the globals.
+
+## 2026-12-13 release/1.0.0 source fix and verification
+
+The existing slim Stage 2 reproduced the report with the program above.
+The caller observed both arrays as `[50, 60, 9]`. The global remained
+`[1, 2, 3]` after the call.
+
+Named and closure calls now save and restore an active frame base, including
+on error exits. Ordinary reads, assignments and index-store resolution search
+the active frame and then globals. Capture walks only the active frame.
+Explicit references still use absolute scope indices, and uninitialized
+bindings are tracked by slot and name to keep shadowed bindings independent.
+
+- `test/01_unit/compiler/backend/interpreter_lexical_frame_spec.spl` exercises
+  the reported global stores, default arguments, scalar writes and closures.
+  The slim Stage 2 lacks the optional test command (exit 2).
+- `test/fixtures/interpreter_frame_base/main.spl` exercises the environment
+  directly. An isolated Stage 2 native build using the production methods
+  from `scope_depth` through `define_global` and a reduced Int/Nil value
+  model printed `PASS lexical call frames` and exited 0.
+- Keep open until a rebuilt Stage 2 runs the original program and the caller
+  sees `[7, 8, 9]` while both global reads return `[50, 60, 3]`.
