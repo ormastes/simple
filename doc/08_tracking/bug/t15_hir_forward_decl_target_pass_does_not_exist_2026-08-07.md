@@ -173,3 +173,9 @@ opt-in `simple desugar <file>` CLI subcommand
 
 **Recommendation:** keep the code; status stays `blocked`; schedule under the
 post-1.0 zero-cost-layers C2 milestone.
+
+**Stage I Verification (2026-12-13, Windows x86_64, `win-gnu/bootstrap/simple.exe` seed):**
+- Verify TC: `test/01_unit/compiler/hir/hir_forward_decl_spec.spl` — 4/4 PASS
+- Acceptance Test SSpec: `test/03_system/compiler/hir/hir_forward_decl_acceptance_spec.spl` — 4/4 PASS
+- Mirrored Scenario Manual: `doc/06_spec/03_system/compiler/hir/hir_forward_decl_acceptance_spec.md` (0 stubs)
+- Stage II follow-up (`TODO-F4`): land native C2/M4 parser grammar (`alias fn/me` / `fn name = target`), wire HIR lowering + MIR forwarding-collapse pass, retire `src/app/desugar/forwarding.spl` phase-by-phase, and verify under the pure-Simple self-hosted release binary before transitioning out of `blocked`.
