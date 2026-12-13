@@ -22,7 +22,8 @@ pub use compiler.driver.driver_public_compile.{
 }
 
 use compiler.backend.interpreter.{InterpreterBackendImpl}
-use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_types.{HirModule, HirTypeKind}
+use compiler.hir.hir_definitions.{HirFunction}
 use compiler.borrow.borrow_check.hir_ownership.{check_hir_ownership_with_live_providers_v1}
 use compiler.semantics.param_effects.ownership_source_authority.{ownership_provider_index_v1}
 use compiler.backend.sdn.{SdnBackendImpl}
@@ -144,6 +145,13 @@ impl CompilerDriver:
             case Ok(execution):
                 if self.ctx.options.capture_interpreter_command_status:
                     return _interpret_command_completion(execution)
+                if self.ctx.options.capture_interpreter_script_status:
+                    # A unit main can end with an expression whose value the
+                    # interpreter retains. Only an integer main supplies status.
+                    for item in hir_module.functions.values():
+                        val entry: HirFunction = item
+                        if entry.name == "main":
+                            return _interpret_script_completion(entry.return_type.kind, execution)
             case Err(e):
                 var at = ""
                 if val s = e.span: at = " at {s.file}:{s.line}:{s.col}"
@@ -151,8 +159,13 @@ impl CompilerDriver:
 
         CompileResult.Success(None)
 
-# Only the argument-aware command entry uses the success payload as an exit
-# status. Ordinary interpretation and compile output keep their existing ABI.
+fn _interpret_script_completion(kind: HirTypeKind, execution: BackendResult) -> CompileResult:
+    match kind:
+        case HirTypeKind.Int(_, _): _interpret_command_completion(execution)
+        case _: CompileResult.Success(None)
+
+# Commands always require a status. Ordinary interpretation and compile
+# output keep their existing ABI.
 fn _interpret_command_completion(execution: BackendResult) -> CompileResult:
     match execution:
         case BackendResult.Value(Value.Int(status)):

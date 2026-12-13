@@ -49,3 +49,17 @@ self-hosted `run` reads every failure as success. That is fail-open.
 
 Find where the self-hosted CLI `run` path drops `main`'s i64 return value
 before `exit`. Not fixed in the lane that found it.
+
+## Implementation follow-up
+
+The script entry selected non-capturing interpretation, and CLI success
+reporting ignored the status payload. Script runs now capture integer main
+results using the driver's 0–255 command status contract. A unit main keeps
+its normal success or spec verdict even when the backend retains an expression
+value. The script argv shape and cached SMF admission policy are unchanged.
+
+Eight direct Cranelift checks of the completion and CLI success arms passed
+using reduced type definitions and a pass-through verdict. The integration
+spec now includes bare-file and argument-bearing i64 cases. The available
+x86-64 Stage 2 stopped at SCV git-status admission before execution in this
+worktree. Keep open until a rebuilt Stage 2 passes both process-level routes.
