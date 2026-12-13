@@ -124,16 +124,20 @@ expect(orphan_extraction_exit_code_v1(stale)).to_equal(1)
 
 </details>
 
-#### ships a reviewed allowlist and a gate wrapper for the real tree
+#### ships a reviewed allowlist and a gate wrapper that passes on the real tree
 
 - Read the committed allowlist and wrapper
    - Expected: `allow_text` contains `# reason`
    - Expected: `scripts/check/check-orphan-extractions.shs` contains `orphan_extraction_entry.spl`
+   - Expected: `allow.len() >= 29` and `allow` contains `src/lib/common/date/timezone.spl`
+- Verify real-tree orphan detection and allowlist admission on `src/lib/common/date/timezone.spl`
+   - Expected (adverse, empty allowlist): `unallowlisted.new_orphans` equals `["src/lib/common/date/timezone.spl"]` and exit code equals `1`
+   - Expected (committed allowlist): `live_report.new_orphans` equals `[]`, `live_report.stale_allowlist` equals `[]`, and exit code equals `0`
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 5 lines folded for reproduction.
+Runnable source: 34 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -142,6 +146,35 @@ step("Read the committed allowlist and wrapper")
 val allow_text = file_read("scripts/check/orphan_extraction_allowlist.txt")
 expect(allow_text).to_contain("# reason")
 expect(file_read("scripts/check/check-orphan-extractions.shs")).to_contain("orphan_extraction_entry.spl")
+val allow = orphan_allowlist_parse(allow_text)
+expect(allow.len() >= 29).to_equal(true)
+expect(allow.contains("src/lib/common/date/timezone.spl")).to_equal(true)
+step("Verify real-tree orphan detection and allowlist admission on src/lib/common/date/timezone.spl")
+val (files_out, _ferr, files_rc) = process_run("git", ["ls-files", "--", "src/lib/common/date/timezone.spl"])
+expect(files_rc).to_equal(0)
+val (grep_out, _gerr, grep_rc) = process_run("git", ["grep", "-I", "-E",
+    "^[[:space:]]*(pub +)?(use|export|import) .*timezone", "--",
+    "src/*.spl", "test/*.spl", "examples/*.spl"])
+expect(grep_rc == 0 or grep_rc == 1).to_equal(true)
+var live_files: [text] = []
+for raw in files_out.replace("\r", "").split("\n"):
+    if raw.trim() != "":
+        live_files.push(raw)
+var live_imports: [text] = []
+for raw in grep_out.replace("\r", "").split("\n"):
+    if raw.trim() != "":
+        live_imports.push(raw)
+val unallowlisted = orphan_extraction_report_v1(live_files, live_imports, [])
+expect(unallowlisted.new_orphans).to_equal(["src/lib/common/date/timezone.spl"])
+expect(orphan_extraction_exit_code_v1(unallowlisted)).to_equal(1)
+var scoped_allow: [text] = []
+for entry in allow:
+    if live_files.contains(entry):
+        scoped_allow.push(entry)
+val live_report = orphan_extraction_report_v1(live_files, live_imports, scoped_allow)
+expect(live_report.new_orphans).to_equal([])
+expect(live_report.stale_allowlist).to_equal([])
+expect(orphan_extraction_exit_code_v1(live_report)).to_equal(0)
 ```
 
 </details>

@@ -467,7 +467,7 @@ Re-checked the four residuals on `origin/release/1.0.0` @ `4a2650cbef6`:
    Pure logic `src/app/audit/orphan_extraction.spl`, entry
    `scripts/check/orphan_extraction_entry.spl`, wrapper
    `scripts/check/check-orphan-extractions.shs`, allowlist
-   `scripts/check/orphan_extraction_allowlist.txt` (28 baseline entries, each
+   `scripts/check/orphan_extraction_allowlist.txt` (29 baseline entries, each
    with a reason). Tracked `src/**/{common,shared,util,utils}/**.spl` modules
    with no `use/export/import` reference from any other tracked file
    (src/test/examples; a same-directory `__init__.spl`/`mod.spl` re-export does
@@ -478,5 +478,5 @@ Re-checked the four residuals on `origin/release/1.0.0` @ `4a2650cbef6`:
    Verify TC: `test/01_unit/app/audit/orphan_extraction_spec.spl`; acceptance:
    `test/03_system/app/audit/feature/orphan_extraction_gate_spec.spl`.
 
-Not wired into a push-tier gate (extended CI, like the library-unit drift
-gate). Stage I seed evidence (bootstrap seed runner only): `orphan_extraction_spec.spl` 7/7 PASS, `lsp_framing_spec.spl` 4/4 PASS, `orphan_extraction_gate_spec.spl` 5/5 PASS (mirrored manual `doc/06_spec/03_system/app/audit/feature/orphan_extraction_gate_spec.md`). Status is `verification_pending` until Stage II verifies on the self-hosted `simple` binary and closes as `fixed`.
+Manual / on-demand CLI gate (not yet wired into push-tier or extended CI;
+extended-CI workflow wiring deferred to Stage II/III). Stage I seed evidence (bootstrap seed runner only): `orphan_extraction_spec.spl` 7/7 PASS, `lsp_framing_spec.spl` 4/4 PASS, `orphan_extraction_gate_spec.spl` 5/5 PASS (mirrored manual `doc/06_spec/03_system/app/audit/feature/orphan_extraction_gate_spec.md`), plus live CLI `orphan_extraction_entry.spl` PASS (0 new, 0 stale). Status is `verification_pending` until Stage II verifies on the self-hosted `simple` binary and closes as `fixed`.
