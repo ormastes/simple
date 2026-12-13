@@ -402,3 +402,11 @@ chains removes five false positives from the original sample. They cover
 audio pitch, both chained matcher specs, disk boot and QEMU smoke. This
 classifies source syntax only. The OS tests were not executed.
 TODO 1264 retains 60 candidates for review.
+
+### 2026-12-14 — Configuration and environment
+
+The four skipped config_env scenarios now read the environment and parse a
+typed SDN fixture. The compiler-library interpreter passed all four. Changing
+the worker count and supplying the missing key broke three scenarios as
+expected. The manual now includes the executed source. Removing this case
+from the 60 outstanding candidates leaves 59 for TODO 1264.
