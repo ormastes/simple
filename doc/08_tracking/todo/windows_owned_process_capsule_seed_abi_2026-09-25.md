@@ -43,5 +43,25 @@
 3. **Remove the Windows branch** in `process_run_observed_bounded` once a native probe shows the
    capsule returns exit code, stdout and a non-`Unavailable` evidence quality on Windows.
 
+## Re-scope 2026-12-13 (todo 984): both mismatches are already fixed in source
+
+- **Argument shape:** both owned capsules are in `process_c_runtime_arg_indices`
+  (`src/compiler_rust/compiler/src/codegen/instr/calls.rs`, landed 2026-10-20, with a unit test).
+- **Result shape:** since 2026-10-20 every `*_value` branch, the Win32 one included
+  (`runtime_process_owned.c`, `owned_tuple3_value`), returns a REGISTERED tuple, and both seed
+  backends destructure with `rt_tuple_get` (cranelift `instr/*.rs`, LLVM `llvm/functions.rs`).
+  The pure-Simple backend keeps its raw 3-word contract through `rt_process_run_owned_observed_bounded_text`.
+- So step 1 (a new `*_array` wrapper) is no longer needed; adding it would only add a new
+  c-only symbol to the dual-implementation ratchet.
+- **Evidence:** `src/compiler_rust/runtime/tests/windows_owned_observed_capsule.rs` calls the
+  C owner linked into the seed runtime with the 5-word shape on Windows (`cmd.exe /c echo`) and
+  asserts a registered tuple, 30 fields, lifecycle_error 0, exit 0, stdout, and evidence flags
+  that are not Unavailable. Green on Windows 11 x86_64 (clang-cl), 2026-12-13. It was green on
+  first run (no red), which is consistent with the earlier fixes.
+- **Still open:** step 2 (Rust twins: a Rust `rt_process_run_owned_*` in `runtime/src` would
+  clash with the C symbol the seed runtime already links, so twins need a design choice, not a
+  mechanical port), and step 3 (remove the Windows branch only after a native probe on a
+  qualified Stage-2+ artifact). The fallback stays.
+
 **Done when:** that probe passes and the stage-2 `compiler_bootstrap_tests` row reports resource
 evidence on Windows.
