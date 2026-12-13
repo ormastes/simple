@@ -198,3 +198,7 @@ Limits of this evidence:
   stored-array planner bound `9778a302b70` (#16926), which `d37a01a4f79` and the current
   release tip have. It is unrelated to this bug; rebase onto the release tip before
   building from this branch.
+
+Unit-level red/green: `test/01_unit/compiler/frontend/type_pool_promote_by_handle_contract_spec.spl`
+pins the carrier form in `type_pools_promote_hir_owners`. It fails (0 of 1) against
+`types.spl` from `e3f0d9df087~1` and passes (1 of 1) at this head.
