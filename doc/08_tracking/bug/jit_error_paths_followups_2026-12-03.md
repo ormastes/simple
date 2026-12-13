@@ -2,7 +2,7 @@
 
 - **Filed:** 2026-12-03
 - **Severity:** P2
-- **Status:** FIXED (all 15 items resolved or verified as intended; see § 16)
+- **Status:** CLOSED (all 15 items resolved or verified as intended; Linux ARM64 verified 2026-12-13; see § 16)
 - **Parent:** `doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md`
   (fixed by PR #13970; independent review verdict LAND-WITH-FOLLOWUP).
 - **Affects:** seed Cranelift JIT lane; items 5 and 6 touch every lane.
