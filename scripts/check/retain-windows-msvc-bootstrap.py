@@ -281,10 +281,12 @@ def collect(args):
     collector = Collector(Path(args.workspace), desc, args.mode,
                           max_bytes=256 * 1024**2 if critical else 32 * 1024**3)
     if critical and not early:
-        roots = [(Path(desc["matrix_root"]), Path("matrix")),
-                 (Path(desc["matrix_log"]), Path("stage2-compiler-tests.log")),
+        # Copy bounded individual diagnostics before a recursive matrix walk
+        # can consume the entire entry or byte budget.
+        roots = [(Path(desc["matrix_log"]), Path("stage2-compiler-tests.log")),
                  (Path(desc["build_root"]) / "bootstrap-progress.state", Path("bootstrap-progress.state")),
-                 (Path(desc["build_root"]) / "bootstrap-build-progress.events", Path("bootstrap-build-progress.events"))]
+                 (Path(desc["build_root"]) / "bootstrap-build-progress.events", Path("bootstrap-build-progress.events")),
+                 (Path(desc["matrix_root"]), Path("matrix"))]
     elif not critical and not early:
         roots = [(Path(desc[key]), Path(key)) for key in ("build_root", "evidence_root")]
         roots += [(pinned / "build" / "phase_snapshots", Path("phase_snapshots"))]

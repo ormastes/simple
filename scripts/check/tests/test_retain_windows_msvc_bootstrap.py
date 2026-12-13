@@ -32,6 +32,30 @@ class RetentionTests(unittest.TestCase):
     def collector(self, **kwargs):
         return OWNER.Collector(self.workspace, self.desc, "payload", **kwargs)
 
+    def test_critical_log_survives_matrix_entry_exhaustion(self):
+        build = Path(self.desc["build_root"])
+        matrix = build / "stage2-compiler-tests" / OWNER.TARGET
+        matrix.mkdir(parents=True)
+        for index in range(6):
+            (matrix / str(index)).mkdir()
+        log = build / "stage2-compiler-tests.log"
+        log.write_bytes(b"failing task")
+        sha = self.desc["source"]
+        (Path(self.desc["pinned_root"]) / ".bootstrap-pinned-sha").write_text(sha)
+        self.desc.update(schema="msvc-retention-roots-v1", target=OWNER.TARGET,
+                         matrix_root=str(matrix), matrix_log=str(log))
+        descriptor = self.workspace / "roots.sdn"
+        OWNER.write_sdn(descriptor, self.desc, self.workspace)
+        args = SimpleNamespace(workspace=self.workspace, descriptor=descriptor,
+                               source=sha, mode="critical", github_output=None)
+        collector = OWNER.Collector(self.workspace, self.desc, "critical", max_entries=5)
+        with mock.patch.object(OWNER.subprocess, "check_output", return_value=sha), \
+                mock.patch.object(OWNER, "Collector", return_value=collector):
+            OWNER.collect(args)
+        self.assertGreater(collector.counts["omissions"], 0)
+        self.assertEqual((collector.destination / log.name).read_bytes(), b"failing task")
+        self.assertEqual(OWNER.read_sdn(collector.destination / "retention.sdn")["status"], "PARTIAL")
+
     def test_regular_bytes_and_hash_preserve_source(self):
         source = Path(self.desc["build_root"]) / "object.obj"
         source.write_bytes(b"real produced bytes")
@@ -239,7 +263,11 @@ class RetentionTests(unittest.TestCase):
         self.assertIn('actions/cache/save@v4', workflow)
         self.assertIn('${{ env.CARGO_HOME }}/registry', workflow)
         self.assertIn('${{ env.CARGO_TARGET_DIR }}', workflow)
-        self.assertEqual(workflow.count('include-hidden-files: true'), 2)
+        steps = workflow.split("\n      - name: ")
+        for mode in ("critical", "payload"):
+            uploads = [step for step in steps if f"path: .msvc-retention/{mode}/" in step]
+            self.assertEqual(len(uploads), 1, mode)
+            self.assertIn("include-hidden-files: true", uploads[0])
         self.assertLess(workflow.index('Upload critical canonical MSVC evidence independently'), workflow.index('Package declared canonical MSVC bytes'))
 
     def test_empty_directories_consume_streamed_entry_budget(self):
