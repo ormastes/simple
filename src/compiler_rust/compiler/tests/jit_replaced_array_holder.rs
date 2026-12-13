@@ -156,3 +156,27 @@ fn main() -> i64:
 "#);
     assert_eq!(answer, 42);
 }
+
+#[test]
+fn scalar_projection_of_temporary_does_not_retain_array_snapshots() {
+    let (answer, retained) = run(r#"
+struct Holder:
+    buf: [i64]
+    n: i64
+
+fn peek(s: Holder) -> i64:
+    s.n
+
+fn main() -> i64:
+    var b = [0; 4096]
+    var total: i64 = 0
+    for i in 0..2048:
+        val n = peek(Holder(buf: b, n: i))
+        b[0] = n
+        total = total + b[0]
+    total
+"#);
+    assert_eq!(answer, 2_096_128);
+    // Copying on each call retains 64 MiB, excluding small holder allocations.
+    assert!(retained < 4 * 1024 * 1024, "retained {retained} bytes");
+}

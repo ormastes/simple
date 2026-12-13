@@ -1,7 +1,7 @@
 # JIT never frees a holder's replaced array copy
 
 **Filed:** 2026-12-13 (lane sub4-seedarr, Fable ruling (c) on seed_shares_stored_arrays_value_semantics_2026-12-13)
-**Status:** open
+**Status:** fixed for the two reported JIT cases
 **Area:** Rust seed MIR lowering / JIT runtime (`src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs`, array release)
 
 When a stored array source is written in place after the store, the store
@@ -56,6 +56,17 @@ retained 65,536 bytes. A 65,536-iteration probe retained the same 65,536
 bytes and reached 38,672 KiB peak RSS. The regression suite is
 `src/compiler_rust/compiler/tests/jit_replaced_array_holder.rs`.
 
-The temporary passed into a call in the h_tempdead case has no replacement
-store. It still requires evidence that the callee cannot retain the buffer.
-Keep this item open for that case.
+## Temporary holder
+
+For h_tempdead the callee only projects an independent i64 field. MIR
+can share the source buffer for that single call when the literal builds
+a known value struct without an injected constructor. Returning a buffer,
+forwarding the holder and injected construction still require copies.
+
+Before this change 2,048 calls retained 67,141,632 auxiliary bytes.
+The Linux x86_64 Cranelift JIT probe at 3390cd8314dc used the test above
+with the scalar projection loop extended to 20,000 calls and the expected
+sum adjusted to 199,990,000. It retained 32,768 bytes and peaked at
+59,704 KiB RSS. Four focused MIR checks and two Simple examples passed.
+The probe linked the compiler library directly with exported runtime
+symbols. The separate shared-library link exceeded the disk quota.
