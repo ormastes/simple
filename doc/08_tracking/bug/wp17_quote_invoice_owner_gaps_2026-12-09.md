@@ -1,6 +1,6 @@
 # WP-17 quote -> invoice: steps with no owner (2026-12-09)
 
-Status: OPEN (order tax, multi-line invoice and invoice numbering closed 2026-12-09; single-line quote closed 2026-12-10; multi-line quote accept/partial-payment open). Lane: WP-17 business slice ("End-to-end CRM -> quote ->
+Status: OPEN (order tax, multi-line invoice and invoice numbering closed 2026-12-09; single-line quote closed 2026-12-10; multi-line quote accept fix-implemented-verification-pending 2026-12-13; partial-payment open). Lane: WP-17 business slice ("End-to-end CRM -> quote ->
 invoice/order through qualified DB").
 
 ## What exists (probed green)
@@ -130,7 +130,7 @@ invoice/order through qualified DB").
 
 | Gap | Where it would live | Probe | Unblock condition |
 |-----|--------------------|-------|-------------------|
-| multi-line quote cannot be accepted | `enterprise_sale/quote.spl` `quote_accept`, the `lines.len() != 1` rung (denies `invalid-record`) | RED, `@tag:in-development`: `enterprise_quote_multiline_accept_spec.spl` (AR 15811 expected) | a multi-line ORDER path (`sale_issue_invoice` is multi-line but invoice-only: no order row, no stock reservation); then `quote_accept` places one order for all lines |
+| multi-line quote cannot be accepted | `enterprise_sale/quote.spl` `quote_accept` (was the `lines.len() != 1` rung) | fix-implemented-verification-pending 2026-12-13: `goods_sale.sale_place_order_lines` books one order for all lines (per-line round-half-up tax, one revenue pair, one reserve move per line, refund returns every line); `enterprise_quote_multiline_accept_spec.spl` green on the seed, in-development tag removed | native self-hosted run of the spec |
 | a squatted order id blocks accept | `quote_accept` books order `<q>-R<rev>`; a caller who already placed an order under that id makes `sale_place_order_taxed` deny `invalid-record`, so the quote can never be accepted | not probed (record only) | an order-number allocator owned by the order path |
 | no reprice path after price/rate drift | `quote_accept` denies `conflict` when catalog price or tax rate changed since entry; revising copies the stale frozen price | not probed (record only) | `quote_revise` (or a reprice command) re-reads catalog price and rate into the new revision |
 | customer-side accept not modelled | `quote_accept` is gated by the seller role (`sale.order.place`); no customer actor/portal | not probed (record only) | a customer identity + action in the RBAC registry |

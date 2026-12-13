@@ -26,10 +26,10 @@ quote id and a revision number. Each revision has its own state:
   - accepting twice (any idempotency key) returns the same order id, and a
     retry after a failure between the order and the `accepted` event replays
     the order rather than booking a second one.
-- **Single-line accept only.** `sale_place_order_taxed` books ONE sku; a
-  multi-line quote can be drafted, sent, revised and totalled, but its accept
-  is denied `invalid-record` until a multi-line order owner exists
-  (doc/08_tracking/bug/wp17_quote_invoice_owner_gaps_2026-12-09.md).
+- **Multi-line accept.** A one-line quote converts through
+  `sale_place_order_taxed`; a quote of several lines converts through
+  `sale_place_order_lines` — ONE order, per-line tax, receivable = the
+  quote's gross total (doc/08_tracking/bug/wp17_quote_invoice_owner_gaps_2026-12-09.md).
 - **Guarded sequence** (frozen contract, like goods_sale):
   session -> rbac -> domain validation -> idempotency -> effects in one UoW.
   RBAC: a quote is the pre-image of an order, so quote actions are granted to
@@ -59,7 +59,7 @@ use std.nogc_sync_mut.enterprise_sale.foundation.{
     accepted, denied, session_valid, role_allows
 }
 use std.nogc_sync_mut.enterprise_sale.goods_sale.{
-    sale_product_price, sale_place_order_taxed, sale_order_status, sale_order_jurisdiction
+    sale_product_price, sale_place_order_taxed, sale_place_order_lines, sale_order_status, sale_order_jurisdiction
 }
 
 struct QuoteLine:
@@ -396,31 +396,39 @@ fn quote_accept(store: EnterpriseStore, session: SessionContext, tenant: TenantC
     if now_epoch > quote_valid_until(store, tenant.tenant_id, quote_id, rev):
         return denied("invalid-transition", quote_id + ":expired")
     val lines = quote_lines_of(store, tenant.tenant_id, quote_id, rev)
-    if lines.len() != 1:
-        return denied("invalid-record", quote_id + ":multi-line")
-    val line = lines[0]
+    if lines.len() == 0:
+        return denied("invalid-record", quote_id + ":empty")
     # Same totals: the order owner books at the catalog price and the current
     # rate, so a drift since the quote was drafted is refused, never re-priced.
-    if sale_product_price(store, tenant.tenant_id, line.sku) != line.unit_price_cents:
-        return denied("conflict", quote_id + ":price")
-    var rate_now: i64 = 0
-    if line.jurisdiction != "":
-        rate_now = tax_effective_rate_bp(store, tenant.tenant_id, line.jurisdiction, "goods")
-    if rate_now != line.rate_bp:
-        return denied("conflict", quote_id + ":rate")
+    var skus: [text] = []
+    var qtys: [i64] = []
+    var jurisdictions: [text] = []
+    for line in lines:
+        if sale_product_price(store, tenant.tenant_id, line.sku) != line.unit_price_cents:
+            return denied("conflict", quote_id + ":price")
+        var rate_now: i64 = 0
+        if line.jurisdiction != "":
+            rate_now = tax_effective_rate_bp(store, tenant.tenant_id, line.jurisdiction, "goods")
+        if rate_now != line.rate_bp:
+            return denied("conflict", quote_id + ":rate")
+        skus.push(line.sku)
+        qtys.push(line.qty)
+        jurisdictions.push(line.jurisdiction)
     val order_id = quote_order_id(quote_id, rev)
     val order_env = CommandEnvelope(request_id: envelope.request_id, idempotency_key: "quote-accept:" + quote_id + ":r{rev}", action: "sale.order.place", payload: quote_id)
-    val placed = sale_place_order_taxed(store, session, tenant, who, order_env, order_id, line.sku, line.qty, line.jurisdiction)
+    val single = lines.len() == 1
+    val placed = if single: sale_place_order_taxed(store, session, tenant, who, order_env, order_id, skus[0], qtys[0], jurisdictions[0]) else: sale_place_order_lines(store, session, tenant, who, order_env, order_id, skus, qtys, jurisdictions)
     if not placed.ok:
         return placed
     # The derived key lives in the shared per-tenant idempotency namespace: if
     # an unrelated command already used it, the order path "replays" that
     # command and books nothing. Accept only when the result names THIS order
-    # and the order really exists with the quoted jurisdiction; otherwise the
-    # quote stays sent.
+    # and the order really exists (single-line: with the quoted jurisdiction;
+    # a multi-line order has none); otherwise the quote stays sent.
+    val want_jurisdiction = if single: jurisdictions[0] else: ""
     if placed.detail != order_id or
             sale_order_status(store, tenant.tenant_id, order_id) == "" or
-            sale_order_jurisdiction(store, tenant.tenant_id, order_id) != line.jurisdiction:
+            sale_order_jurisdiction(store, tenant.tenant_id, order_id) != want_jurisdiction:
         return denied("conflict", quote_id + ":order-key")
     quote_write_event(store, tenant, who, envelope, quote_id, rev, "accepted", order_id, order_id)
 
