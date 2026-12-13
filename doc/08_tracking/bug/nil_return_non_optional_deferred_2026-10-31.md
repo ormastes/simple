@@ -238,3 +238,11 @@ Deferred, with reasons:
   - `test/01_unit/lib/common/bytes_to_text_nil_return_guard_spec.spl`: **4/4 PASS**
   - `test/01_unit/lib/common/encoding/bytes_to_text_checked_spec.spl`: **5/5 PASS**
   - `test/01_unit/compiler/lint/nil_return_non_optional_rule_spec.spl`: **16/16 PASS**
+
+## 2026-12-13 launcher wire decoder
+
+Invalid app ID and argument bytes triggered a nil contract failure in `_text`.
+The decoder now rejects conversion failures while preserving empty arguments.
+The interpreter library harness passed all three examples in
+`test/01_unit/os/services/launcher/launcher_wire_utf8_spec.spl` after two failed
+before the change. Other non-optional return sites remain open.

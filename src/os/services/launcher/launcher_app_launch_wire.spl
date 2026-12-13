@@ -7,7 +7,7 @@
 
 use std.nogc_sync_mut.composition.types.{SimpleAppLaunchV1}
 
-extern fn rt_bytes_to_text(data: [u8]) -> text
+extern fn rt_bytes_to_text(data: [u8]) -> text?
 
 val SIMPLE_APP_LAUNCH_V1_SIZE: u32 = 32
 val SIMPLE_APP_LAUNCH_V1_MAX_ARGUMENTS: i64 = 4096
@@ -90,7 +90,7 @@ fn _text(data: [u8], offset: i64, length: i64) -> text:
     while i < length:
         raw.push(data[offset + i])
         i = i + 1
-    rt_bytes_to_text(raw)
+    rt_bytes_to_text(raw) ?? ""
 
 fn _read_text_field(data: [u8], offset: i64, limit: i64) -> _TextFieldV1:
     if offset < 0 or offset + 4 > limit:
@@ -99,7 +99,10 @@ fn _read_text_field(data: [u8], offset: i64, limit: i64) -> _TextFieldV1:
     val payload = offset + 4
     if length <= 0 or length > 65535 or length > limit - payload:
         return _TextFieldV1(false, "", offset)
-    _TextFieldV1(true, _text(data, payload, length), payload + length)
+    val decoded = _text(data, payload, length)
+    if decoded == "":
+        return _TextFieldV1(false, "", offset)
+    _TextFieldV1(true, decoded, payload + length)
 
 fn _arena_error_v1(diagnostic: text) -> LauncherAppLaunchArenaV1:
     LauncherAppLaunchArenaV1(false, _empty_descriptor_v1(), [], diagnostic)
@@ -235,7 +238,10 @@ fn decode_launcher_app_launch_v1(data: [u8]) -> LauncherAppLaunchViewV1:
         cursor = cursor + 4
         if length > args_limit - cursor:
             return _view_error_v1("app-launch-argument-bounds-invalid")
-        args.push(_text(data, cursor, length))
+        val argument = _text(data, cursor, length)
+        if length > 0 and argument == "":
+            return _view_error_v1("app-launch-argument-utf8-invalid")
+        args.push(argument)
         cursor = cursor + length
         argument_index = argument_index + 1
     if cursor != args_limit:
