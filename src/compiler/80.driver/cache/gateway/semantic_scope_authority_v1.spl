@@ -77,6 +77,7 @@ pub enum SemanticScopePreflightErrorV1:
     DependencyEnumerationMismatch
     UnsupportedProfile
     BoundsExceeded
+    RecoveryAuthorityUnavailable
 
 pub struct SemanticScopePublicSummaryBindingV1:
     object_digest: text
@@ -397,11 +398,15 @@ pub fn writer_semantic_scope_preflight_v1(
             binding.attempt_seal.snapshot_digest != binding.snapshot_semantic_digest or
             binding.attempt_seal.source_digest != binding.source_content_digest):
         return Err(SemanticScopePreflightErrorV1.InvalidBinding)
-    val recovered = verified_generation_recovery_projection_v1(pins, closure, durable)
-    if (not recovered.ok or closure.generation != binding.root.generation or
+    if (closure.generation != binding.root.generation or
             closure.root_manifest_digest != binding.root.manifest_digest or
             closure.verifier_registry_digest != binding.verifier_registry_digest or
             not _closure_exact_v1(binding.root, manifest, closure)):
+        return Err(SemanticScopePreflightErrorV1.PinOrClosureMismatch)
+    val recovered = verified_generation_recovery_projection_v1(pins, closure, durable)
+    if not recovered.ok:
+        if recovered.error == "recovery_host_issuer_unavailable":
+            return Err(SemanticScopePreflightErrorV1.RecoveryAuthorityUnavailable)
         return Err(SemanticScopePreflightErrorV1.PinOrClosureMismatch)
     if val summary_error = _summary_set_exact_v1(binding, manifest, summaries):
         return Err(summary_error)
@@ -511,6 +516,7 @@ fn _preflight_fallback_v1(error: SemanticScopePreflightErrorV1
     match error:
         case UnsupportedProfile: ThreePayloadFallbackV1.UnsupportedSemantics
         case BoundsExceeded: ThreePayloadFallbackV1.BoundsExceeded
+        case RecoveryAuthorityUnavailable: ThreePayloadFallbackV1.AuthorityUnavailable
         case ExactManifestMismatch | PinOrClosureMismatch:
             ThreePayloadFallbackV1.ScopeGenerationMismatch
         case PublicSummaryMismatch | DependencyEnumerationMismatch:
