@@ -74,24 +74,34 @@ verify_relocations() {
   [ "$relocation_failed" -eq 0 ]
 }
 
-verify_no_stale_relocation_imports() {
+verify_no_stale_relocation_imports() (
   check_root=$1
   check_map=$2
-  old_modules=${TMPDIR:-/tmp}/simple-phase5-old-modules.$$
-  import_lines=${TMPDIR:-/tmp}/simple-phase5-import-lines.$$
+  incomplete() { echo "ERROR — nothing was checked ($1)" >&2; exit 2; }
+  work=$(mktemp -d) || incomplete "cannot create inventory"
+  trap 'rm -rf "$work"' EXIT
+  old_modules=$work/modules
+  import_lines=$work/imports
   awk -F '\t' 'NF == 2 {
     path = $1
     sub(/^src\/compiler\/70[.]backend\/backend\//, "", path)
     sub(/[.]spl$/, "", path)
     gsub(/\//, ".", path)
     print "compiler.backend." path
-  }' "$check_map" >"$old_modules"
-  : >"$import_lines"
+  }' "$check_map" >"$old_modules" || incomplete "cannot read relocation map"
+  [ -s "$old_modules" ] || incomplete "empty relocation map"
+  count=0
   for source_root in src/compiler src/plugins src/compositions; do
-    [ -d "$check_root/$source_root" ] || continue
-    find "$check_root/$source_root" -type f -name '*.spl' \
-      -exec grep -HnE '^[[:space:]]*(export[[:space:]]+)?use[[:space:]]+compiler[.]backend[.]' {} + \
-      >>"$import_lines" 2>/dev/null || true
+    find "$check_root/$source_root" -type f -name '*.spl' -print0 >"$work/files" ||
+      incomplete "cannot enumerate $source_root"
+    [ -s "$work/files" ] || incomplete "empty $source_root"
+    xargs -0 sh -c '
+      grep -HnE "^[[:space:]]*(export[[:space:]]+)?use[[:space:]]+compiler[.]backend[.]" "$@"
+      [ "$?" -le 1 ]
+    ' sh <"$work/files" >>"$import_lines" || incomplete "cannot scan $source_root"
+    tr -cd '\000' <"$work/files" >"$work/count" || incomplete "count failed"
+    n=$(wc -c <"$work/count") || incomplete "count failed"
+    count=$((count + n))
   done
   stale_imports=$(awk '
     NR == FNR { old[$1] = 1; next }
@@ -106,14 +116,14 @@ verify_no_stale_relocation_imports() {
         if (path == module || index(path, module ".") == 1) print $0
       }
     }
-  ' "$old_modules" "$import_lines")
-  rm -f "$old_modules" "$import_lines"
+  ' "$old_modules" "$import_lines") || incomplete "import analysis failed"
   [ -z "$stale_imports" ] || {
     echo "FAIL — relocated backend imports still use compiler-owned module paths" >&2
     echo "$stale_imports" >&2
     return 1
   }
-}
+  echo "PASS — $count source files checked for obsolete imports"
+)
 
 verify_committed_file() {
   check_root=$1
@@ -180,9 +190,23 @@ if [ "${1:-}" = --selftest ]; then
   fi
   rm "$fixture/src/plugins/backend_fixture/moved.spl"
   printf 'fn moved() -> bool: true\n' >"$fixture/src/plugins/backend_fixture/moved.spl"
+  mkdir -p "$fixture/src/compositions"
+  printf 'fn entry(): 1\n' >"$fixture/src/compositions/entry.spl"
+  printf 'fn run(): 1\n' >"$fixture/src/compiler/run.spl"
+  rc=0
+  (find() { command find "$@"; return 3; }; verify_no_stale_relocation_imports "$fixture" "$fixture_map") >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 2 ] || { echo "FAIL — partial source inventory returned $rc" >&2; exit 1; }
+  rm "$fixture/src/compiler/run.spl"
+  rc=0
+  verify_no_stale_relocation_imports "$fixture" "$fixture_map" >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 2 ] || { echo "FAIL — empty compiler root returned $rc" >&2; exit 1; }
+  printf 'fn run(): 1\n' >"$fixture/src/compiler/run.spl"
+  verify_no_stale_relocation_imports "$fixture" "$fixture_map"
   printf 'use compiler.backend.moved.{moved}\n' \
     >"$fixture/src/plugins/backend_fixture/stale_import.spl"
-  if verify_no_stale_relocation_imports "$fixture" "$fixture_map" >/dev/null 2>&1; then
+  rc=0
+  verify_no_stale_relocation_imports "$fixture" "$fixture_map" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" != 1 ]; then
     echo 'FAIL — stale compiler-owned import mutation was accepted' >&2
     exit 1
   fi
@@ -222,8 +246,6 @@ grep -Fxq '  k1_policy: llvm-cranelift' "$closure"
 if ! verify_relocations "$root" "$relocation_map" "$misplaced_report" 71; then
   failed=1
 fi
-if ! verify_no_stale_relocation_imports "$root" "$relocation_map"; then
-  failed=1
-fi
+verify_no_stale_relocation_imports "$root" "$relocation_map" || exit $?
 [ "$failed" -eq 0 ] || exit 1
 echo 'PASS — selected LLVM+Cranelift K1 root matches the committed snapshot and 71 non-bootstrap backends live under plugins'

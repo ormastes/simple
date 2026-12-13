@@ -21,7 +21,7 @@ root=$repo; cc=clang; selftest=0; tus=
 while [ $# -gt 0 ]; do
   case $1 in
     --selftest) selftest=1 ;;
-    --root) shift; root=$(cd "${1:-.}" && pwd) || { echo "ERROR — bad --root"; exit 2; } ;;
+    --root) shift; root=$(cd "${1:-.}" && pwd) || { echo "ERROR — nothing was checked (bad --root)"; exit 2; } ;;
     --cc) shift; cc=${1:-clang} ;;
     --tu) shift; [ $# -gt 0 ] && tus="$tus$1
 " ;;
@@ -32,15 +32,37 @@ done
 
 run_contract() { # root cc tus -> stdout of the awk program, exit status passed through
   _root=$1; _cc=$2; _tus=$3
-  _tmp=$(mktemp -d) || { echo "ERROR — mktemp failed"; return 2; }
+  _tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
   _to=
   command -v timeout >/dev/null 2>&1 && _to="timeout 300"
-  find "$_root/src" -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.m' -o -name '*.mm' -o -name '*.h' -o -name '*.rs' -o -name '*.spl' \) 2>/dev/null |
-    RT_ROOT=$_root RT_CC=$_cc RT_TMP=$_tmp RT_TUS=$_tus RT_TIMEOUT=$_to RT_UNAME=$(uname -sm) \
-      awk -v MODE=contract -f "$here/lib/rt-scan.awk"
+  if ! find "$_root/src" -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.m' -o -name '*.mm' -o -name '*.h' -o -name '*.rs' -o -name '*.spl' \) > "$_tmp/inventory" ||
+      [ ! -s "$_tmp/inventory" ]; then
+    rm -rf "$_tmp"
+    echo "ERROR — nothing was checked (empty or failed source enumeration)"
+    return 2
+  fi
+  RT_ROOT=$_root RT_CC=$_cc RT_TMP=$_tmp RT_TUS=$_tus RT_TIMEOUT=$_to RT_UNAME=$(uname -sm) \
+    awk -v MODE=contract -f "$here/lib/rt-scan.awk" < "$_tmp/inventory" > "$_tmp/report"
   _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    cat "$_tmp/report"
+    echo "ERROR — nothing was checked (contract scan failed)"
+    rm -rf "$_tmp"
+    return 2
+  fi
+  # Report-only: count actual rows, including FAIL and UNTESTED, without
+  # changing the final machine-readable line consumed by run-rt-map-checks.
+  _rows=$(awk '/^RT_C_CONTRACT compile=/ { n++ }
+      /^RT_C_CONTRACT_COMPILE / { for (i=1; i<=NF; i++) if ($i ~ /^rows=/) rows=substr($i,6) }
+      END { if (!n || rows != n) exit 2; print n }' "$_tmp/report") || {
+    rm -rf "$_tmp"
+    echo "ERROR — nothing was checked (empty or incomplete contract report)"
+    return 2
+  }
+  echo "OK — $_rows contract row(s) checked (report only)" >&2
+  cat "$_tmp/report" || _rc=2
   rm -rf "$_tmp"
-  return $_rc
+  return "$_rc"
 }
 
 if [ "$selftest" = 0 ]; then
