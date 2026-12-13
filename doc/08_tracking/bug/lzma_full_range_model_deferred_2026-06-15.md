@@ -142,3 +142,16 @@ host `xz -d`.
   (`xz -6`: 11956 B). Encode takes about 6 s on the seed interpreter.
 - Still deferred: the typed scaffold (`typed/lzma2_typed.spl:9-10`: no carry cache,
   no `lzma2_compress_compressed`), optimal/lazy parsing, and multi-chunk LZMA2 within one xz block.
+
+## 2026-12-13 typed range carry
+
+Two 32-bit inputs corrupted decoded bits when normalization discarded a carry.
+The typed encoder now increments the buffered prefix through trailing 0xff
+bytes and shifts only the remaining low 24 bits. It preserves the existing
+four-byte initial code and trailing pad.
+
+The Linux interpreter library harness ran
+`test/01_unit/lib/common/compress/typed/lzma2_typed_carry_spec.spl` (2/4 before,
+4/4 after) and `test/01_unit/lib/common/compress/typed/lzma2_typed_spec.spl`
+(30/30 after). Typed compressed chunks and the remaining parsing and multi-chunk
+work above are still open.
