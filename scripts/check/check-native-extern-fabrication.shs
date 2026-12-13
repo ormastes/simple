@@ -377,13 +377,23 @@ EOF
     # executable containing the fabricated symbol must make the gate fail.
     cat >"$st_dir/compiler" <<'EOF'
 #!/bin/sh
+# Every control and absent build must bound its own worker fan-out even
+# when a surrounding bootstrap selected parallel workers.
+[ "${SIMPLE_HIR_SHARDING:-}:${SIMPLE_MIR_SHARDING:-}:${SIMPLE_PARSE_SHARDING:-}" = "0:0:0" ] || exit 91
+threads=
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --threads) threads=$2; shift ;;
         --output) output=$2; shift ;;
         --entry) entry=$2; shift ;;
     esac
     shift
 done
+[ "$threads" = 1 ] || exit 92
+case "$output" in
+    */absent-default) [ "${SIMPLE_NO_STUB_FALLBACK+set}" != set ] || exit 93 ;;
+    */absent-strict) [ "${SIMPLE_NO_STUB_FALLBACK:-}" = 1 ] || exit 94 ;;
+esac
 echo "$entry" >>"$PROBE_CALLS"
 case "$entry" in
     */control.spl)
@@ -422,6 +432,7 @@ EOF
     for mode in fabricated refused killed split terminated timeout; do
         rc=0
         calls="$st_dir/$mode.calls"
+        SIMPLE_HIR_SHARDING=1 SIMPLE_MIR_SHARDING=1 SIMPLE_PARSE_SHARDING=1 \
         PROBE_CALLS="$calls" PROBE_MODE=$mode PROBE_BIN="$st_dir/mangled_weak.bin" SIMPLE_BINARY="$st_dir/compiler" \
             WORK_DIR="$st_dir/$mode" sh "$ROOT_DIR/scripts/check/check-native-extern-fabrication.shs" >"$st_dir/result" 2>&1 || rc=$?
         st_checked=$((st_checked + 1))
@@ -467,6 +478,23 @@ trap 'rm -rf "$WORK_DIR"' EXIT HUP INT TERM
 
 fail=0
 
+# These probes each contain one source file. A parallel bootstrap's shard
+# pool can exceed the hook budget before the control even reaches the linker.
+# Keep the runtime and linker policy intact, including the strict/default
+# distinction below. Restrict these settings to each compiler subprocess.
+probe_build() (
+    case "$1" in
+        control) ;;
+        default) unset SIMPLE_NO_STUB_FALLBACK ;;
+        strict) export SIMPLE_NO_STUB_FALLBACK=1 ;;
+        *) exit 2 ;;
+    esac
+    shift
+    unset SIMPLE_BOOTSTRAP
+    export SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0 SIMPLE_PARSE_SHARDING=0
+    exec "$SIMPLE_BINARY" native-build --threads 1 "$@"
+)
+
 # --- Control: an entry with NO extern reference must still build & run
 #     correctly under native-build, so this gate cannot be vacuously green
 #     because native-build itself is broken.
@@ -475,7 +503,7 @@ ctrl_log="$WORK_DIR/control.log"
 # rc is captured on its own line, never read through a pipe (a pipeline's $? is
 # the LAST element's status and has produced false greens in this repo before).
 ctrl_build_rc=0
-env -u SIMPLE_BOOTSTRAP "$SIMPLE_BINARY" native-build \
+probe_build control \
     --source test/fixtures --entry-closure --entry "$CONTROL_FIXTURE" \
     --cache-dir "$WORK_DIR/cache-ctrl" --output "$ctrl_bin" >"$ctrl_log" 2>&1 || ctrl_build_rc=$?
 if [ "$ctrl_build_rc" -ne 0 ]; then
@@ -496,11 +524,10 @@ fi
 
 check_absent_case() {
     label="$1"
-    extra_env="$2"
     bin_path="$WORK_DIR/absent-$label"
     log_path="$WORK_DIR/absent-$label.log"
     build_rc=0
-    env -u SIMPLE_BOOTSTRAP -u SIMPLE_NO_STUB_FALLBACK $extra_env "$SIMPLE_BINARY" native-build \
+    probe_build "$label" \
         --source test/fixtures --entry-closure --entry "$ABSENT_FIXTURE" \
         --cache-dir "$WORK_DIR/cache-$label" --output "$bin_path" >"$log_path" 2>&1 || build_rc=$?
 
@@ -549,8 +576,8 @@ check_absent_case() {
     fail=1
 }
 
-check_absent_case "default" ""
-check_absent_case "strict" "SIMPLE_NO_STUB_FALLBACK=1"
+check_absent_case "default"
+check_absent_case "strict"
 
 if [ "$fail" -ne 0 ]; then
     exit 1
