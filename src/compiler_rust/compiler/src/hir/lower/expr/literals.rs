@@ -238,6 +238,25 @@ impl Lowerer {
                     // Lower the expression
                     let expr_hir = self.lower_expr(e, ctx)?;
 
+                    // Plain array lookup interpolation displays the element
+                    // or nil. Unwrap the canonical Option but keep the payload
+                    // tagged so integer 3 remains distinct from the nil word.
+                    let expr_hir = match &expr_hir.kind {
+                        HirExprKind::MethodCall { receiver, method, .. }
+                            if matches!(method.as_str(), "get" | "at")
+                                && matches!(self.module.types.get(receiver.ty), Some(HirType::Array { .. })) =>
+                        {
+                            HirExpr {
+                                kind: HirExprKind::BuiltinCall {
+                                    name: "rt_unwrap_or_self".to_string(),
+                                    args: vec![expr_hir],
+                                },
+                                ty: TypeId::ANY,
+                            }
+                        }
+                        _ => expr_hir,
+                    };
+
                     // If it's already a string, use it directly; otherwise convert
                     let string_expr = if expr_hir.ty == TypeId::STRING
                         || matches!(self.module.types.get(expr_hir.ty), Some(HirType::String))
