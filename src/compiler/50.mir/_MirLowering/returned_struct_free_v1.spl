@@ -3336,7 +3336,7 @@ impl MirLowering:
                                 var ok_ty = true
                                 if val dt = type_opt:
                                     match dt.kind:
-                                        case HirTypeKind.Infer(_, _): ()
+                                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
                                         case _: ok_ty = self.rsf_array_prim_elem_v1(dt)
                                 if not ok_ty:
                                     return false
@@ -3389,7 +3389,7 @@ impl MirLowering:
             return false
         var self_assign_pushes: i64 = 0
         if layout == RSF_PRIM_LAYOUT_V1:
-            self_assign_pushes = rsf_self_assign_push_count_v1(fn_def.body, sid)
+            self_assign_pushes = self.rsf_self_assign_push_count_v1(fn_def.body, sid)
             if self_assign_pushes < 0:
                 return false
         val (pushes, owned) = self.rsf_push_scan_v1(fn_def.body, sid, layout, true, self_assign_pushes)
@@ -4424,7 +4424,7 @@ impl MirLowering:
                 if rsf_let_type_present_v1(stmt.kind):
                     val declared_param_copy: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
                     match declared_param_copy.kind:
-                        case HirTypeKind.Infer(_, _): ()
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
                         case _:
                             if not self.rsf_array_prim_elem_v1(declared_param_copy):
                                 return
@@ -4506,14 +4506,18 @@ impl MirLowering:
                 return
             # For a buffer-only callee, element words remain valid after release.
             owned = link == "" or not rsf_buffer_only_layout_v1(self.fresh_array_returns[link])
-        elif mode >= 4 and is_push_copy:
+        elif mode == 6:
+            if bound_local.id == init_local.id or not self.local_is_runtime_array(bound_local):
+                return
+            owned = false
+        elif (mode == 4 or mode == 5) and is_push_copy:
             if not self.local_is_runtime_array(bound_local):
                 return
             val is_chain = self.rsf_pushed_chain_depth_v1(init_expr) >= 2
             if not is_chain and bound_local.id == init_local.id:
                 return
             owned = false
-        elif mode >= 4:
+        elif mode == 4 or mode == 5:
             # `var r: [T] = []`: the empty literal is always a fresh buffer; element ownership is the plan's
             # (every push a fresh block), never the literal's vacuous `array_lit_owned`.
             match init_expr.kind:
@@ -4525,10 +4529,6 @@ impl MirLowering:
             if not self.array_lit_owned.has(init_local.id):
                 return
             owned = mode == 5
-        elif mode == 6:
-            if bound_local.id == init_local.id or not self.local_is_runtime_array(bound_local):
-                return
-            owned = false
         else:
             if not self.array_lit_owned.has(init_local.id):
                 return

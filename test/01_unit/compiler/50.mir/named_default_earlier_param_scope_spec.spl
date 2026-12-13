@@ -30,7 +30,8 @@ use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.{HirCallArg, HirExpr, HirExprKind, HirParam}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_types.{MirSignature, MirType, LocalId}
-use compiler.mir.mir_instructions.{MirOperand, MirOperandKind, MirConstValue}
+use compiler.mir.mir_instructions.{MirInstKind, MirOperand, MirOperandKind, MirConstValue}
+use compiler.mir.mir_instruction_support.{MirBinOp}
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir.hir_declaration_types_v1.{MirHirModuleDeclarationsV1, MirHirParamDeclarationV1}
 use compiler.mir._MirLowering.module_lowering.*
@@ -69,6 +70,13 @@ fn ndep_lower_source(src: text) -> (MirLowering, MirModule, [text]):
         err_msgs.push("mir: " + merr.message)
     (ml, mir, err_msgs)
 
+val MUT_EARLIER_SOURCE = "fn bump_default(x: mut i64, y: i64 = x + 10, z: i64 = 0) -> i64:\n    x = x + 1\n    y + z\n\nfn main() -> i64:\n    var v = 4\n    val r = bump_default(v, z: 3)\n    r * 10 + v\n"
+
+fn ndep_operand_local(op: MirOperand) -> i64:
+    match op.kind:
+        case MirOperandKind.Copy(l) | MirOperandKind.Move(l): l.id
+        case _: -1
+
 describe "named call earlier-parameter default scoping":
     it "lowers omitted defaults referencing earlier parameters without caller shadowing":
         val res = ndep_lower_source(EARLIER_PARAM_SOURCE)
@@ -76,6 +84,7 @@ describe "named call earlier-parameter default scoping":
         expect(errors.len()).to_equal(0)
         val ir = MirToLlvm.create("app.main", CodegenTarget.X86_64, None).translate_module(res.1)
         expect(ir.contains("define ")).to_equal(true)
+        expect(ir.contains("add i64")).to_equal(true)
 
     it "admits and materializes earlier-parameter defaults on the bootstrap path with Const operands":
         var provider_syms = SymbolTable.new()
@@ -120,6 +129,96 @@ describe "named call earlier-parameter default scoping":
         expect(ml.find_local(caller_local_sym.id).id).to_equal(caller_local.id)
         expect(ml.find_local_hir_type(caller_local.id).is_some()).to_equal(true)
         expect(ml.is_runtime_value_local(caller_local.id)).to_equal(true)
+        val b_local_id = ndep_operand_local(completed[1])
+        expect(b_local_id >= 0).to_equal(true)
+        var const5_id = -1
+        var binop_add_lhs = -1
+        var all_insts: [MirInst] = []
+        for blk in ml.builder.blocks:
+            for inst in blk.instructions:
+                all_insts.push(inst)
+        for inst in ml.builder.instructions:
+            all_insts.push(inst)
+        for inst in all_insts:
+            match inst.kind:
+                case MirInstKind.Const(dest, MirConstValue.Int(5), _):
+                    const5_id = dest.id
+                case MirInstKind.BinOp(dest, MirBinOp.Add, left, _):
+                    if dest.id == b_local_id:
+                        binop_add_lhs = ndep_operand_local(left)
+                case _: ()
+        expect(const5_id >= 0).to_equal(true)
+        expect(binop_add_lhs).to_equal(const5_id)
+
+    it "loads stack-slot address before evaluating mutable primitive earlier-parameter defaults":
+        val res = ndep_lower_source(MUT_EARLIER_SOURCE)
+        val errors = res.2
+        expect(errors.len()).to_equal(0)
+        val mir = res.1
+        var found_main_loaded_add = false
+        for fn_ in mir.functions.values():
+            if fn_.name == "main" or fn_.name.ends_with(".main") or fn_.name.ends_with("__main"):
+                var loaded_locals: [i64] = []
+                for block in fn_.blocks:
+                    for inst in block.instructions:
+                        match inst.kind:
+                            case MirInstKind.Load(dest, _):
+                                loaded_locals.push(dest.id)
+                            case MirInstKind.BinOp(_, MirBinOp.Add, left, right):
+                                if loaded_locals.contains(ndep_operand_local(left)) or loaded_locals.contains(ndep_operand_local(right)):
+                                    found_main_loaded_add = true
+                            case _: ()
+        expect(found_main_loaded_add).to_equal(true)
+        val ir = MirToLlvm.create("app.main", CodegenTarget.X86_64, None).translate_module(mir)
+        expect(ir.contains("add i64")).to_equal(true)
+
+    it "isolates caller verification_default_frames and presence_word_locals across named default lowering":
+        var syms = SymbolTable.new()
+        val caller_fn = syms.define("caller", SymbolKind.Function, None, ndep_span(), Visibility.Public, false, Some("ndep.iso"))
+        val callee_fn = syms.define("callee", SymbolKind.Function, None, ndep_span(), Visibility.Public, false, Some("ndep.iso"))
+        val p_a = syms.define("a", SymbolKind.Parameter, Some(ndep_i64_type()), ndep_span(), Visibility.Private, true, Some("ndep.iso"))
+        val p_b = syms.define("b", SymbolKind.Parameter, Some(ndep_i64_type()), ndep_span(), Visibility.Private, false, Some("ndep.iso"))
+        val p_c = syms.define("c", SymbolKind.Parameter, Some(ndep_i64_type()), ndep_span(), Visibility.Private, false, Some("ndep.iso"))
+        val zero_lit = HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: true, type_: ndep_i64_type(), span: ndep_span())
+        val ref_a = HirExpr(kind: HirExprKind.NamedVar(p_a, "a"), has_type_: true, type_: ndep_i64_type(), span: ndep_span())
+        val iso_params = [
+            HirParam(symbol: p_a, name: "a", type_: ndep_i64_type(), has_default: false, default: zero_lit, span: ndep_span(), is_mutable: true),
+            HirParam(symbol: p_b, name: "b", type_: ndep_i64_type(), has_default: true, default: ref_a, span: ndep_span(), is_mutable: false),
+            HirParam(symbol: p_c, name: "c", type_: ndep_i64_type(), has_default: true, default: zero_lit, span: ndep_span(), is_mutable: false)
+        ]
+        var ml = MirLowering.new(syms)
+        ml.current_module_id = "ndep.iso"
+        ml.module_fn_params[callee_fn.id] = iso_params
+        var b = ml.builder
+        b.begin_function(caller_fn, "caller", MirSignature(params: [], return_type: MirType.i64(), is_variadic: false), ndep_span())
+        val existing_a = b.emit_const_int(11)
+        val existing_c = b.emit_const_int(22)
+        ml.builder = b
+        ml.presence_word_locals[existing_a.id] = 7
+        var seeded_frame: Dict<i64, LocalId> = {}
+        seeded_frame[9001] = existing_a
+        ml.verification_default_frames = [seeded_frame]
+        ml.verification_default_symbols = [callee_fn.id]
+        ml.verification_default_indices = [1]
+        ml.verification_default_depth = 1
+
+        val slots = ml.named_call_slots_v1("callee", [
+            HirCallArg(has_name: false, name: "", value: zero_lit, span: ndep_span()),
+            HirCallArg(has_name: true, name: "c", value: zero_lit, span: ndep_span())
+        ], callee_fn)
+        expect(slots).to_equal(Ok([0, 2]))
+        val completed = ml.complete_named_call_operands_v1("callee", [
+            MirOperand(kind: MirOperandKind.Copy(existing_a)),
+            MirOperand(kind: MirOperandKind.Copy(existing_c))
+        ], slots.unwrap(), callee_fn)
+        expect(ml.errors.len()).to_equal(0)
+        expect(completed.len()).to_equal(3)
+        expect(ml.verification_default_depth).to_equal(1)
+        expect(ml.verification_default_frames.len()).to_equal(1)
+        expect(ml.verification_default_frames[0][9001].id).to_equal(existing_a.id)
+        expect(ml.verification_default_symbols).to_equal([callee_fn.id])
+        expect(ml.verification_default_indices).to_equal([1])
+        expect(ml.presence_word_locals[existing_a.id]).to_equal(7)
 
     it "prevents caller locals and forward parameters from leaking into omitted defaults":
         var syms = SymbolTable.new()

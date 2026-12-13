@@ -18,6 +18,9 @@ struct MirNamedDefaultScopeV1:
     saved_local_symbol_ids: [i64]
     saved_local_symbol_values: [LocalId]
     saved_local_symbol_index_slots: [i64]
+    saved_verification_default_frames: [Dict<i64, LocalId>]
+    saved_verification_default_symbols: [i64]
+    saved_verification_default_indices: [i64]
     saved_verification_default_depth: i64
     next_local_before: i64
     saved_hir_type_ids: [i64]
@@ -25,6 +28,7 @@ struct MirNamedDefaultScopeV1:
     saved_hir_type_isolation_states: [i64]
     saved_hir_type_resource_states: [i64]
     saved_runtime_value_local_ids: [i64]
+    saved_presence_word_locals: Dict<i64, i64>
 
 impl MirLowering:
     me _begin_named_default_scope_v1() -> MirNamedDefaultScopeV1:
@@ -43,23 +47,45 @@ impl MirLowering:
         var rt_ids: [i64] = []
         for rid in self.runtime_value_local_ids:
             rt_ids.push(rid)
+        var saved_vframes: [Dict<i64, LocalId>] = []
+        for vf in self.verification_default_frames:
+            var vf_copy: Dict<i64, LocalId> = {}
+            for vk in vf.keys():
+                vf_copy[vk] = vf[vk]
+            saved_vframes.push(vf_copy)
+        var saved_vsyms: [i64] = []
+        for vs in self.verification_default_symbols:
+            saved_vsyms.push(vs)
+        var saved_vidx: [i64] = []
+        for vi in self.verification_default_indices:
+            saved_vidx.push(vi)
+        var saved_presence: Dict<i64, i64> = {}
+        for pk in self.presence_word_locals.keys():
+            saved_presence[pk] = self.presence_word_locals[pk]
         val scope = MirNamedDefaultScopeV1(
             saved_local_symbol_ids: self.local_symbol_ids,
             saved_local_symbol_values: self.local_symbol_values,
             saved_local_symbol_index_slots: self.local_symbol_index_slots,
+            saved_verification_default_frames: saved_vframes,
+            saved_verification_default_symbols: saved_vsyms,
+            saved_verification_default_indices: saved_vidx,
             saved_verification_default_depth: self.verification_default_depth,
             next_local_before: self.builder.next_local_id,
             saved_hir_type_ids: hir_ids,
             saved_hir_type_values: hir_values,
             saved_hir_type_isolation_states: hir_iso,
             saved_hir_type_resource_states: hir_res,
-            saved_runtime_value_local_ids: rt_ids
+            saved_runtime_value_local_ids: rt_ids,
+            saved_presence_word_locals: saved_presence
         )
         # Isolate parameter-default lowering from caller locals while keeping
         # builder instructions and newly created default locals intact.
         self.local_symbol_ids = []
         self.local_symbol_values = []
         self.local_symbol_index_slots = []
+        self.verification_default_frames = []
+        self.verification_default_symbols = []
+        self.verification_default_indices = []
         self.verification_default_depth = 0
         scope
 
@@ -67,12 +93,18 @@ impl MirLowering:
         self.local_symbol_ids = scope.saved_local_symbol_ids
         self.local_symbol_values = scope.saved_local_symbol_values
         self.local_symbol_index_slots = scope.saved_local_symbol_index_slots
+        self.verification_default_frames = scope.saved_verification_default_frames
+        self.verification_default_symbols = scope.saved_verification_default_symbols
+        self.verification_default_indices = scope.saved_verification_default_indices
         self.verification_default_depth = scope.saved_verification_default_depth
         var next_hir_ids = scope.saved_hir_type_ids
         var next_hir_values = scope.saved_hir_type_values
         var next_hir_iso = scope.saved_hir_type_isolation_states
         var next_hir_res = scope.saved_hir_type_resource_states
         var next_rt_ids = scope.saved_runtime_value_local_ids
+        var next_presence: Dict<i64, i64> = {}
+        for pk in scope.saved_presence_word_locals.keys():
+            next_presence[pk] = scope.saved_presence_word_locals[pk]
         if keep_new_locals:
             var hi = 0
             while hi < self.local_hir_type_ids.len():
@@ -85,38 +117,64 @@ impl MirLowering:
             for rid in self.runtime_value_local_ids:
                 if rid >= scope.next_local_before:
                     next_rt_ids.push(rid)
+            for nk in self.presence_word_locals.keys():
+                if nk >= scope.next_local_before:
+                    next_presence[nk] = self.presence_word_locals[nk]
         self.local_hir_type_ids = next_hir_ids
         self.local_hir_type_values = next_hir_values
         self.local_hir_type_isolation_states = next_hir_iso
         self.local_hir_type_resource_states = next_hir_res
         self.runtime_value_local_ids = next_rt_ids
+        self.presence_word_locals = next_presence
 
     me _bind_named_default_param_v1(param: HirParam, param_type: HirType, operand: MirOperand,
             need_param_remap: bool, param_remap: Dict<i64, i64>) -> Dict<i64, i64>:
         var next_remap = param_remap
         var target_symbol_id = param.symbol.id
+        val mut_ref_inner_opt = mir_mut_ref_primitive_inner_v1(param_type)
+        var effective_type = param_type
+        var is_mut_ref_param = false
+        if val ref_inner = mut_ref_inner_opt:
+            effective_type = ref_inner
+            is_mut_ref_param = true
+        var allocated_fresh_symbol = false
         if need_param_remap and param.symbol.id >= 0:
             val expected_id = self.symbols.next_symbol_id
             val allocation_name = "__mir_default_{expected_id}_{param.name}"
-            val target = self.symbols.define_with_binding(allocation_name, SymbolKind.Parameter,
-                Some(param_type), param.span, Visibility.Private, param.is_mutable,
+            val sym_kind = SymbolKind.Parameter
+            val sym_mut = if is_mut_ref_param: false else: param.is_mutable
+            val target = self.symbols.define_with_binding(allocation_name, sym_kind,
+                Some(effective_type), param.span, Visibility.Private, sym_mut,
                 Some(self.current_module_id), false)
             self.symbol_write_ledger = mir_symbol_write_record(self.symbol_write_ledger, "default_binding_writes", allocation_name, target.id)
             next_remap[param.symbol.id] = target.id
             target_symbol_id = target.id
+            allocated_fresh_symbol = true
         val kind: MirOperandKind = operand.kind
         val local = match kind:
-            case MirOperandKind.Copy(value) | MirOperandKind.Move(value): value
+            case MirOperandKind.Copy(value) | MirOperandKind.Move(value):
+                if is_mut_ref_param:
+                    var ref_bldr = self.builder
+                    val loaded = ref_bldr.emit_load(mir_operand_copy(value), self.lower_type(effective_type))
+                    self.builder = ref_bldr
+                    loaded
+                else:
+                    value
             case MirOperandKind.Const(value, const_type):
-                var materialized = self.materialize_default_constant_v1(value, const_type, param_type)
-                match param_type.kind:
+                var materialized = self.materialize_default_constant_v1(value, const_type, effective_type)
+                match effective_type.kind:
                     case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                         materialized = self.box_runtime_value(materialized)
                     case _: ()
                 materialized
-        if local.id >= 0 and self.find_local_hir_type(local.id) == None:
-            self.remember_local_hir_type(local.id, param_type, 0, 0)
+        if local.id >= 0 and (is_mut_ref_param or self.find_local_hir_type(local.id) == None):
+            self.remember_local_hir_type(local.id, effective_type, 0, 0)
         if target_symbol_id >= 0 and local.id >= 0:
+            if is_mut_ref_param and allocated_fresh_symbol and self.symbols.symbols.has(target_symbol_id):
+                var sym_rec: HirSymbol = self.symbols.symbols[target_symbol_id]
+                sym_rec.type_ = Some(effective_type)
+                sym_rec.is_mutable = false
+                self.symbols.symbols[target_symbol_id] = sym_rec
             self.bind_local(target_symbol_id, local)
         next_remap
 

@@ -11,6 +11,7 @@ use compiler.hir.hir_symbol_table_methods.*
 use compiler.hir.hir_symbol_table_methods.{_hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir.mir_lowering_stmts.{mir_mut_ref_primitive_inner_v1}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instructions.*
 use compiler.mir.hir_declaration_types_v1.{MirHirParamDeclarationV1, MirHirFunctionDeclarationV1,
@@ -175,17 +176,35 @@ impl MirLowering:
             frame: MirHirDefaultBindingFrameV1):
         val remapped_type = self.remap_declaration_default_type_v1(param.type_, frame)
         if frame.failed: return
+        val mut_ref_inner_opt = mir_mut_ref_primitive_inner_v1(remapped_type)
+        var effective_type = remapped_type
+        var is_mut_ref_param = false
+        if val ref_inner = mut_ref_inner_opt:
+            effective_type = ref_inner
+            is_mut_ref_param = true
         val kind: MirOperandKind = operand.kind
         match kind:
             case MirOperandKind.Const(value, const_type):
                 val target = self.declaration_default_allocate_lexical_v1(param.symbol, frame)
                 if target.id < 0: return
-                var local = self.materialize_default_constant_v1(value, const_type, remapped_type)
-                match remapped_type.kind:
+                var local = self.materialize_default_constant_v1(value, const_type, effective_type)
+                match effective_type.kind:
                     case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                         local = self.box_runtime_value(local)
                     case _: ()
                 self.bind_local(target.id, local)
+            case MirOperandKind.Copy(slot_local) | MirOperandKind.Move(slot_local):
+                if is_mut_ref_param:
+                    val target = self.declaration_default_allocate_lexical_v1(param.symbol, frame)
+                    if target.id < 0: return
+                    var ref_bldr = self.builder
+                    val loaded = ref_bldr.emit_load(mir_operand_copy(slot_local), self.lower_type(effective_type))
+                    self.builder = ref_bldr
+                    self.remember_local_hir_type(loaded.id, effective_type, 0, 0)
+                    self.bind_local(target.id, loaded)
+                else:
+                    self.declaration_default_bind_operand_v1(param.symbol, operand, frame)
+                    if frame.failed: return
             case _:
                 self.declaration_default_bind_operand_v1(param.symbol, operand, frame)
                 if frame.failed: return
@@ -193,8 +212,8 @@ impl MirLowering:
         var target: HirSymbol = self.symbols.symbols[target_id]
         # HirParam is the callable signature's authority, including inferred
         # callable types and explicit mutability not duplicated in SymbolTable.
-        target.type_ = Some(remapped_type)
-        target.is_mutable = param.is_mutable
+        target.type_ = Some(effective_type)
+        target.is_mutable = if is_mut_ref_param: false else: param.is_mutable
         self.symbols.symbols[target_id] = target
 
     me declaration_default_global_symbol_v1(source: HirSymbol,

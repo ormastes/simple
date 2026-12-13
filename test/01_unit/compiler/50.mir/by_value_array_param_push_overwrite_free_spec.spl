@@ -28,7 +28,7 @@ use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir.mir_instructions.*
 
-val ARRAY_PARAM_PUSH_SRC = "var STASH_ARR: [[i64]] = []\n\nfn push_one(xs: [i64], v: i64) -> [i64]:\n    var out = xs\n    out = out.push(v)\n    out\n\nfn push_stash(xs: [i64], v: i64) -> [i64]:\n    STASH_ARR.push(xs)\n    var out = xs\n    out = out.push(v)\n    out\n\nfn loop_threaded(limit: i64) -> i64:\n    var acc: [i64] = []\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len()\n\nfn param_init_threaded(init_xs: [i64], limit: i64) -> i64:\n    var acc = init_xs\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len()\n\nfn loop_escaping(limit: i64) -> i64:\n    var acc: [i64] = []\n    var i: i64 = 0\n    while i < limit:\n        acc = push_stash(acc, i)\n        i = i + 1\n    acc.len()\n"
+val ARRAY_PARAM_PUSH_SRC = "var STASH_ARR: [[i64]] = []\n\nfn push_one(xs: [i64], v: i64) -> [i64]:\n    var out = xs\n    out = out.push(v)\n    out\n\nfn push_stash(xs: [i64], v: i64) -> [i64]:\n    STASH_ARR.push(xs)\n    var out = xs\n    out = out.push(v)\n    out\n\nfn loop_threaded(limit: i64) -> i64:\n    var acc: [i64] = []\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len()\n\nfn param_init_copied_threaded(init_xs: [i64], limit: i64) -> i64:\n    var acc = init_xs\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len() + init_xs.len()\n\nfn param_init_threaded(init_xs: [i64], limit: i64) -> i64:\n    var acc = init_xs\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len()\n\nfn mut_param_init_threaded(mut init_xs: [i64], limit: i64) -> i64:\n    var acc = init_xs\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len()\n\nfn loop_escaping(limit: i64) -> i64:\n    var acc: [i64] = []\n    var i: i64 = 0\n    while i < limit:\n        acc = push_stash(acc, i)\n        i = i + 1\n    acc.len()\n"
 
 fn lower_array_param_push_mir() -> MirModule:
     val ast = parse_full_frontend(ARRAY_PARAM_PUSH_SRC, "app/main.spl", "app.main", Logger(level: 0))
@@ -67,9 +67,17 @@ describe "by-value array param push overwrite release":
         val mir = lower_array_param_push_mir()
         expect(rt_array_free_calls_in(mir, "loop_threaded")).to_equal(2)
 
-    it "frees superseded param-copied acc buffer on acc = push_one(acc, i)":
+    it "frees superseded param-copied acc buffer when init_xs stays live":
+        val mir = lower_array_param_push_mir()
+        expect(rt_array_free_calls_in(mir, "param_init_copied_threaded")).to_equal(2)
+
+    it "frees superseded param-copied acc buffer when acc copies init_xs":
         val mir = lower_array_param_push_mir()
         expect(rt_array_free_calls_in(mir, "param_init_threaded")).to_equal(2)
+
+    it "skips overwrite free when source parameter is mutable":
+        val mir = lower_array_param_push_mir()
+        expect(rt_array_free_calls_in(mir, "mut_param_init_threaded")).to_equal(0)
 
     it "keeps acc when callee retains the passed parameter":
         val mir = lower_array_param_push_mir()

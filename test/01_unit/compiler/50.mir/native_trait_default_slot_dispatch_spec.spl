@@ -39,6 +39,8 @@ use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir.native_trait_metadata.*
 use compiler.mir.mir_instruction_kinds.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
 
 val SINGLE_MOD_SRC = "struct PolicyInfo:\n    label: text\n    level: i64\n\ntrait Block:\n    fn kind() -> text\n    fn policy() -> text:\n        \"default\"\n    fn format(prefix: text, delta: i64) -> text:\n        \"\{prefix\}:\{self.kind()\}:\{self.policy()\}:\{delta\}\"\n    fn info_opt(flag: bool) -> PolicyInfo?:\n        if flag:\n            Some(PolicyInfo(label: self.kind(), level: 7))\n        else:\n            None\n\nstruct Plain:\n    tag: text\n\nstruct PlainTwo:\n    id: i64\n\nstruct Custom:\n    tag: text\n\nimpl Block for Plain:\n    fn kind() -> text: \"plain\"\n\nimpl Block for PlainTwo:\n    fn kind() -> text: \"plain2\"\n\nimpl Block for Custom:\n    fn kind() -> text: \"custom\"\n    fn policy() -> text: \"override\"\n\nfn render(b: Block) -> text:\n    val head = b.kind() + \":\" + b.policy() + \"|\" + b.format(\"p\", 3)\n    if val info = b.info_opt(true):\n        return head + \"|\" + info.label\n    head + \"|none\"\n\nfn main() -> i64:\n    val a = render(Plain(tag: \"a\"))\n    val b = render(PlainTwo(id: 2))\n    val c = render(Custom(tag: \"c\"))\n    if a != \"plain:default|p:plain:default:3|plain\": return 1\n    if b != \"plain2:default|p:plain2:default:3|plain2\": return 2\n    if c != \"custom:override|p:custom:override:3|custom\": return 3\n    0\n"
 
@@ -59,6 +61,20 @@ struct LoweredDefaultProbe:
     impl_methods_by_owner: Dict<text, [text]>
     method_thunks: i64
     indirect_calls: i64
+    llvm_ir: text
+
+fn extract_ir_fn(ir: text, frag: text) -> text:
+    var out = ""
+    var inside = false
+    for line in ir.split("\n"):
+        val l: text = line
+        if l.starts_with("define ") and (l.contains("." + frag + "(") or l.contains("__" + frag + "(")):
+            inside = true
+        if inside:
+            out = out + l + "\n"
+            if l.len() == 1:
+                inside = false
+    out
 
 fn lower_single(src: text) -> LoweredDefaultProbe:
     val log = Logger(level: 0)
@@ -77,7 +93,8 @@ fn lower_single(src: text) -> LoweredDefaultProbe:
     var ml = MirLowering.new(hir.symbols)
     ml.prescan_module_struct_names(hm, "app.main")
     val mir = ml.lower_module(hir, [], true)
-    collect_probe(hir, ml, mir, hir_errors)
+    val ir = MirToLlvm.create("app.main", CodegenTarget.X86_64, None).translate_module(mir)
+    collect_probe(hir, ml, mir, hir_errors, ir)
 
 fn lower_cross_module() -> LoweredDefaultProbe:
     val log = Logger(level: 0)
@@ -112,9 +129,10 @@ fn lower_cross_module() -> LoweredDefaultProbe:
     var ml = MirLowering.new(m_hir.symbols)
     ml.prescan_module_struct_names(hm, "pkg.xm_main")
     val mir = ml.lower_module(m_hir, [t_hir, i_hir], true)
-    collect_probe(t_hir, ml, mir, hir_errors)
+    val ir = MirToLlvm.create("pkg.xm_main", CodegenTarget.X86_64, None).translate_module(mir)
+    collect_probe(t_hir, ml, mir, hir_errors, ir)
 
-fn collect_probe(trait_hir_mod: HirModule, ml: MirLowering, mir: MirModule, hir_errors: [text]) -> LoweredDefaultProbe:
+fn collect_probe(trait_hir_mod: HirModule, ml: MirLowering, mir: MirModule, hir_errors: [text], llvm_ir: text) -> LoweredDefaultProbe:
     var mir_errors: [text] = []
     for err in ml.errors:
         mir_errors.push(err.message)
@@ -166,7 +184,8 @@ fn collect_probe(trait_hir_mod: HirModule, ml: MirLowering, mir: MirModule, hir_
         impl_rejections: impl_rejections,
         impl_methods_by_owner: impl_methods_by_owner,
         method_thunks: method_thunks,
-        indirect_calls: indirect_calls
+        indirect_calls: indirect_calls,
+        llvm_ir: llvm_ir
     )
 
 describe "native trait default slot synthesis and dispatch":
@@ -185,6 +204,14 @@ describe "native trait default slot synthesis and dispatch":
         expect(probe.impl_methods_by_owner["app.main::Custom"]).to_contain("app.main.Custom.policy")
         expect(probe.method_thunks).to_be_greater_than(0)
         expect(probe.indirect_calls).to_be_greater_than(0)
+        val plain_policy_ir = extract_ir_fn(probe.llvm_ir, "Plain.policy")
+        val custom_policy_ir = extract_ir_fn(probe.llvm_ir, "Custom.policy")
+        expect(probe.llvm_ir.contains("@app.main.Plain.policy")).to_equal(true)
+        expect(probe.llvm_ir.contains("@app.main.Custom.policy")).to_equal(true)
+        expect(plain_policy_ir != "").to_equal(true)
+        expect(custom_policy_ir != "").to_equal(true)
+        expect(probe.llvm_ir.contains("default")).to_equal(true)
+        expect(probe.llvm_ir.contains("override")).to_equal(true)
 
     it "supports mutable `me` trait default methods with self calls":
         val probe = lower_single(MUT_TRAIT_SRC)
@@ -193,6 +220,8 @@ describe "native trait default slot synthesis and dispatch":
         expect(probe.impl_rejections.len()).to_equal(0)
         expect(probe.trait_default_receiver_owners).to_equal(["add_twice=true:Counter"])
         expect(probe.impl_methods_by_owner["app.main::Box"]).to_contain("app.main.Box.add_twice")
+        expect(probe.llvm_ir.contains("Box_dot_add_twice") or probe.llvm_ir.contains("Box.add_twice")).to_equal(true)
+        expect(probe.llvm_ir.contains("add i64")).to_equal(true)
 
     it "lowers cross-module omitted trait defaults and overrides without signature rejection":
         val probe = lower_cross_module()
