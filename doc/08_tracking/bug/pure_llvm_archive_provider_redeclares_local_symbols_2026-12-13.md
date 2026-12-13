@@ -15,3 +15,19 @@ SIMPLE_BINARY="$stage2" BUILD_DIR="$out/smoke" \
 The script reports `archive_part_failed:core_array`. Its `core_array.log` identifies an `invalid redefinition of function 'rt_array_get'`. The retained IR begins with `declare i64 @rt_array_get(ptr, i64)` and also contains `define i64 @rt_array_get(i64 %l1, i64 %l2)`. The no-mangle archive path assigns the provider definition the same link name as the hard-coded external declaration. The Cranelift alternative was unqualified on that host.
 
 The LLVM provider emitter needs to emit the local definition for a symbol it owns and keep declarations for external providers. Verify the canonical archive build, then run the text ownership smoke with the built archive.
+
+## Source verification on Linux x86-64
+
+The translator collects final provider names after processing exports and
+global placement. The runtime prelude omits declarations for these exact
+names. Ordinary mangled locals keep the external runtime declarations.
+Signature discovery still runs before lowering calls.
+
+Clang reproduced the invalid redefinition on the pre-fix x86-64 MIR fixture.
+After the fix only the duplicate declaration disappeared. Clang emitted a
+global rt_array_get definition for both x86-64 and AArch64. The AArch64
+fixture uses the provider's two i64 arguments.
+
+The source-level fixtures use the compiler-library interpreter. Keep this
+issue open for the canonical archive and ownership smoke with a rebuilt
+Stage 2. The retained local Stage 2 predates this emitter change.
