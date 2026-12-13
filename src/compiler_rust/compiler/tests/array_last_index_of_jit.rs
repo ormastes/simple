@@ -61,6 +61,17 @@ fn array_last_index_of_native_cranelift() {
 #[cfg(target_os = "linux")]
 #[test]
 fn pinned_reverse_lookup() {
+    pinned_array_fixture("array_last_index_of", "array-last-index-of PASS");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pinned_array_membership() {
+    pinned_array_fixture("array_membership", "array-membership PASS");
+}
+
+#[cfg(target_os = "linux")]
+fn pinned_array_fixture(fixture: &str, expected: &str) {
     use simple_common::target::NativeCodegenBackend;
     use simple_compiler::linker::NativeBinaryOptions;
     use simple_compiler::pipeline::CompilerPipeline;
@@ -87,12 +98,12 @@ fn pinned_reverse_lookup() {
         .output(&executable)
         .backend(NativeCodegenBackend::Cranelift);
     options.select_core_c_capsule(&capsule).expect("verified C capsule");
-    let source = repo.join("test/fixtures/native/array_last_index_of/main.spl");
+    let source = repo.join("test/fixtures/native").join(fixture).join("main.spl");
     CompilerPipeline::new()
         .unwrap()
         .compile_file_to_native_binary(&source, &executable, Some(options))
         .expect("compile against pinned C runtime");
     let run = Command::new(executable).output().unwrap();
     assert!(run.status.success(), "pinned failure mask: {}", run.status);
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "array-last-index-of PASS");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
 }
