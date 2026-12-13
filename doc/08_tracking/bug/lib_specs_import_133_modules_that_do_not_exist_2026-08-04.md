@@ -394,3 +394,18 @@ passed the existing 40 comparisons in five examples. The new invalid
 namespace case failed before the correction. All 11 added comparisons
 then passed, including generation reuse in the last valid namespace.
 The full self-hosted suite remains unrun. Other library imports remain open.
+
+## Stage 4 tooling contracts
+
+Recovered nogc_sync_mut.tooling.bootstrap_stage_split from 4c1b300a837
+and reactivated its tooling spec. The restored duplicate check accepted
+both src/app and ./src/app spellings for one source with different
+object paths. The check now compares a shared relative key. Source
+paths also reject empty, dot and parent segments after the optional
+leading ./ prefix.
+
+Direct compiler-library evaluation resolved the tooling and SHA-256
+imports and passed nine historical comparisons in four examples.
+The new alias check failed before the change. All seven additional
+comparisons passed afterward. Full self-hosted suite execution remains
+outstanding. Other missing library imports remain open.
