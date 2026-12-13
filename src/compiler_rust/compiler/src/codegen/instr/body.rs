@@ -874,6 +874,7 @@ pub fn compile_function_body<M: Module>(
     let float_closure_creates = super::closures_structs::float_closure_creates(func);
     let closure_release_plan = super::closures_structs::closure_release_plan(func);
     let mut closure_result_release: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
+    let mut pinned_float = super::pinned_float::FreshArguments::new(func, !func_ids.pinned_float_readers().is_empty());
     let mut pinned_text = super::pinned_text::FreshSlices::new(func, !func_ids.pinned_text_readers().is_empty());
     let mut reader_sources = HashMap::new();
     let mut closure_create_unscoped: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
@@ -1387,6 +1388,7 @@ pub fn compile_function_body<M: Module>(
                     closure_release_plan: &closure_release_plan,
                     closure_result_release: &mut closure_result_release,
                     pinned_text: &mut pinned_text,
+                    pinned_float: &mut pinned_float,
                     closure_create_unscoped: &mut closure_create_unscoped,
                     reader_sources: &mut reader_sources,
                     vreg_from_local: &mut vreg_from_local,
@@ -1441,6 +1443,7 @@ pub fn compile_function_body<M: Module>(
                     closure_release_plan: &closure_release_plan,
                     closure_result_release: &mut closure_result_release,
                     pinned_text: &mut pinned_text,
+                    pinned_float: &mut pinned_float,
                     closure_create_unscoped: &mut closure_create_unscoped,
                     reader_sources: &mut reader_sources,
                     vreg_from_local: &mut vreg_from_local,

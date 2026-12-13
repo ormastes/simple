@@ -743,12 +743,13 @@ pub(crate) fn compile_indirect_call<M: Module>(
         let is_call_box = ctx.closure_release_plan.call_owned_boxes.contains(arg);
         // A call-owned MIR `BoxFloat` is already a `HeapFloat` box; never
         // re-box its tagged pointer as if it were an integer payload.
-        let boxed = if is_call_box {
+        let pinned_box = ctx.pinned_float.is_fresh(*arg);
+        let boxed = if is_call_box || pinned_box {
             raw
         } else {
             box_for_closure_boundary(ctx, builder, raw, ty)
         };
-        if boxes_here || (boxed == raw && is_call_box) {
+        if !pinned_box && (boxes_here || (boxed == raw && is_call_box)) {
             owned_boxes.push((i, boxed));
         }
         call_args.push(boxed);
@@ -783,6 +784,19 @@ pub(crate) fn compile_indirect_call<M: Module>(
 
     let call = builder.ins().call_indirect(sig_ref, fn_ptr, &call_args);
     let tagged_result = builder.inst_results(call)[0];
+    if let [arg] = args {
+        if let Some(token) = ctx.pinned_float.token(*arg) {
+            let zero = builder.ins().iconst(types::I64, 0);
+            let mut admitted = zero;
+            for &entry in ctx.func_ids.pinned_float_readers() {
+                let entry_ref = ctx.module.declare_func_in_func(entry, builder.func);
+                let expected = builder.ins().func_addr(types::I64, entry_ref);
+                let hit = builder.ins().icmp(IntCC::Equal, fn_ptr, expected);
+                admitted = builder.ins().select(hit, token, admitted);
+            }
+            call_runtime_2(ctx, builder, "rt_float_release_fresh_unless_returned", admitted, tagged_result);
+        }
+    }
     // The callee's entry consumed the box: nothing can reach it any more.
     if let Some((word, valid)) = facts {
         for (i, boxed) in owned_boxes {

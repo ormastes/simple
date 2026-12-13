@@ -169,10 +169,29 @@ impl<M: Module> CodegenBackend<M> {
 
     fn emit_one_boxed_entry(&mut self, lambda: &MirFunction) -> BackendResult<()> {
         let name = boxed_entry_name(&lambda.name);
+        let new_entry = !self.func_ids.contains_key(&name);
         let candidate = self.runtime_funcs.contains_key(super::closure_abi::PINNED_GETTER)
-            && !self.func_ids.contains_key(&name)
+            && new_entry
             && super::instr::pinned_text::is_reader(lambda);
         self.emit_boxed_entry_for(lambda, true)?;
+        if new_entry && self.pinned_float_add && super::instr::pinned_float::is_unary_add(lambda)
+            && crate::linker::NativeCapsule::FLOAT_ADD_FAMILY.iter().all(|&name| {
+                // The descriptor getter is stored under a private compiler key.
+                let key = if name == "rt_seed_closure_abi_v1" { super::closure_abi::PINNED_GETTER } else { name };
+                self.runtime_funcs.get(key).is_some_and(|id| {
+                    let decl = self.module.declarations().get_function_decl(*id);
+                    decl.linkage == Linkage::Import && decl.name.as_deref() == Some(name)
+                        && self.func_ids.get(name).is_none_or(|local| local == id)
+                })
+            })
+        {
+            if let Some(&entry) = self.func_ids.get(&name) {
+                let decl = self.module.declarations().get_function_decl(entry);
+                if decl.linkage == Linkage::Local {
+                    self.func_ids.add_pinned_float_reader(entry);
+                }
+            }
+        }
         if candidate {
             if let Some(&entry) = self.func_ids.get(&name) {
                 self.func_ids.add_pinned_text_reader(entry);
