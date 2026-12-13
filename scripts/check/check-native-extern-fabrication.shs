@@ -118,6 +118,18 @@ extern_refused() {
         BEGIN { pattern = "(^|[^[:alnum:]_])_?" symbol "([^[:alnum:]_]|$)" }
         {
             line = tolower($0)
+            # Linkers may downgrade unresolved symbols to warnings. Such a
+            # line neither supplies nor introduces a Darwin continuation.
+            if (line ~ /(^|[[:space:]:])warning([[:space:]]+lnk[[:digit:]]+)?[[:space:]]*:/) {
+                darwin = 0
+                next
+            }
+            if (index(line, "extern declaration(s) have no implementation and were emitted as weak, empty (zero-size) definitions in ")) {
+                names = $0
+                if (sub(/^.*: \[/, "", names) && sub(/\].*$/, "", names) && names ~ pattern) found = 1
+                darwin = 0
+                next
+            }
             refused_stub = line ~ /internal simple symbol[(]s[)] have no implementation and would be fabricated as weak stubs/
             if ((darwin || refused_stub || line ~ /undefined (symbol|reference)|unresolved external|unresolved symbol/) && $0 ~ pattern) found = 1
             darwin = line ~ /undefined symbols for architecture/
@@ -376,6 +388,52 @@ EOF
             st_fail=1
         fi
     done
+
+    # A diagnostic about the probe is not a refusal when its severity is
+    # only a warning and an unrelated error caused the failing status.
+    for diagnostic in \
+        "warning: undefined symbol: $st_sym" \
+        "/usr/bin/ld: warning: undefined reference to '$st_sym'" \
+        "test.obj : warning LNK4217: unresolved external symbol _$st_sym" \
+        "ld: warning: Undefined symbols for architecture arm64:\n  \"_$st_sym\", referenced from:" \
+        "Undefined symbols for architecture arm64:\nld: warning: undefined symbol: $st_sym"
+    do
+        printf '%b\n%s\n' "$diagnostic" "error: unrelated failure" > "$st_dir/link.log"
+        st_checked=$((st_checked + 1))
+        if extern_refused "$st_dir/link.log" "$st_sym"; then
+            echo "SELFTEST FAIL — accepted warning: $diagnostic"
+            st_fail=1
+        fi
+    done
+    # A warning must not mask a subsequent fatal linker diagnostic.
+    for diagnostic in \
+        "/usr/bin/ld: main.o: undefined reference to '$st_sym'" \
+        "main.obj : error LNK2019: unresolved external symbol _$st_sym referenced in function main" \
+        "Undefined symbols for architecture arm64:\n  \"_$st_sym\", referenced from:"
+    do
+        printf '%s\n%b\n' "ld: warning: unused argument" "$diagnostic" > "$st_dir/link.log"
+        st_checked=$((st_checked + 1))
+        if ! extern_refused "$st_dir/link.log" "$st_sym"; then
+            echo "SELFTEST FAIL — missed linker error: $diagnostic"
+            st_fail=1
+        fi
+    done
+
+    # The hosted object guard identifies the offending declarations after
+    # the object path. A path containing the probe name is insufficient.
+    empty_def="native-build: 1 extern declaration(s) have NO implementation and were emitted as weak, empty (zero-size) definitions in"
+    printf '%s\n' "$empty_def main.o: [$st_sym]. Linking would succeed" >"$st_dir/link.log"
+    st_checked=$((st_checked + 1))
+    if ! extern_refused "$st_dir/link.log" "$st_sym"; then
+        echo "SELFTEST FAIL — missed empty weak definition"
+        st_fail=1
+    fi
+    printf '%s\n' "$empty_def $st_sym/main.o: [another_symbol]. Linking would succeed" >"$st_dir/link.log"
+    st_checked=$((st_checked + 1))
+    if extern_refused "$st_dir/link.log" "$st_sym"; then
+        echo "SELFTEST FAIL — accepted symbol from the object path"
+        st_fail=1
+    fi
 
     # Drive both spellings through the regular CLI under both policies. A real
     # executable containing the fabricated symbol must make the gate fail.

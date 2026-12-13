@@ -816,9 +816,9 @@ _start:
     /// slipped through despite the #97 guard, and why narrowing/widening the `rt_` prefix
     /// filter alone fixes nothing.
     ///
-    /// A weak, zero-size FUNCTION symbol has no body by construction, so this test needs no
-    /// heuristic and cannot false-positive on a real function: Cranelift's `Preemptible`
-    /// linkage also yields weak symbols, but a real function always carries a non-zero size.
+    /// The compiler-generated main object gives real Cranelift Preemptible
+    /// functions nonzero sizes. This convention need not hold for arbitrary
+    /// assembler inputs, so the check is scoped to that object.
     ///
     /// Freestanding targets are deliberately skipped. Baremetal/SimpleOS intrinsics (the
     /// `@extern("bare", ...)` family) are legitimately absent at compile time and are
@@ -833,18 +833,38 @@ _start:
         ) {
             return Ok(());
         }
-        // MSVC toolchains report symbols in a different format; skip rather than misparse.
-        if is_msvc_compiler(&detect_c_compiler(&self.options.target)) {
-            return Ok(());
-        }
-        let Some(defined) = self.nm_defined_with_sizes(obj_path) else {
-            return Ok(()); // could not inspect; fail open rather than block uninspectable targets
+        // GNU nm omits a zero size while llvm-nm prints it explicitly.
+        // Read ELF symbol metadata from the same bytes written to main.o.
+        let fabricated: Vec<String> = if self.object_code.starts_with(b"\x7fELF") {
+            let object = object::File::parse(self.object_code.as_slice())
+                .map_err(|e| LinkerError::LinkFailed(format!("cannot inspect ELF extern definitions: {e}")))?;
+            object
+                .symbols()
+                .filter(|sym| {
+                    // Section-backed STT_NOTYPE labels also appear as W in nm,
+                    // although object does not classify them as definitions.
+                    matches!(sym.section(), object::SymbolSection::Section(_) | object::SymbolSection::Absolute)
+                        && sym.is_weak()
+                        && sym.size() == 0
+                        && matches!(sym.kind(), object::SymbolKind::Text | object::SymbolKind::Unknown)
+                })
+                .map(|sym| String::from_utf8_lossy(sym.name_bytes().unwrap_or(b"<unnamed>")).into_owned())
+                .collect()
+        } else {
+            // Non-ELF formats may lack symbol sizes. Retain the existing
+            // platform-specific inspector for these targets.
+            if is_msvc_compiler(&detect_c_compiler(&self.options.target)) {
+                return Ok(());
+            }
+            let Some(defined) = self.nm_defined_with_sizes(obj_path) else {
+                return Ok(());
+            };
+            defined
+                .into_iter()
+                .filter(|(_, ty, has_size)| *ty == 'W' && !*has_size)
+                .map(|(name, _, _)| name)
+                .collect()
         };
-        let fabricated: Vec<String> = defined
-            .into_iter()
-            .filter(|(_, ty, has_size)| *ty == 'W' && !*has_size)
-            .map(|(name, _, _)| name)
-            .collect();
         if fabricated.is_empty() {
             return Ok(());
         }
@@ -1146,6 +1166,71 @@ static inline int64_t _rt_wall_nanos(void) {{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elf_untyped_weak_label_has_no_implementation() {
+        use object::write::{Object as Writer, StandardSection, Symbol, SymbolSection};
+        use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope};
+        use simple_common::target::Target;
+
+        let mut obj = Writer::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+        let text = obj.section_id(StandardSection::Text);
+        obj.add_symbol(Symbol {
+            name: b"weak_label".to_vec(),
+            value: 0,
+            size: 0,
+            kind: SymbolKind::Unknown,
+            scope: SymbolScope::Linkage,
+            weak: true,
+            section: SymbolSection::Section(text),
+            flags: SymbolFlags::Elf {
+                st_info: (object::elf::STB_WEAK << 4) | object::elf::STT_NOTYPE,
+                st_other: 0,
+            },
+        });
+        let builder = NativeBinaryBuilder::new(obj.write().unwrap())
+            .target(Target::new(TargetArch::X86_64, TargetOS::Linux));
+        let error = builder.check_no_fabricated_extern_definitions(Path::new("label.o")).unwrap_err();
+        assert!(error.to_string().contains("[weak_label]"));
+    }
+
+    #[test]
+    fn elf_weak_extern_uses_object_size_without_nm() {
+        use object::write::{Object as Writer, StandardSection, Symbol, SymbolSection};
+        use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope};
+        use simple_common::target::Target;
+
+        for empty in [true, false] {
+            let mut obj = Writer::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+            let text = obj.section_id(StandardSection::Text);
+            obj.append_section_data(text, &[0xc3], 1);
+            let section = SymbolSection::Section(text);
+            for (name, size, kind, location) in [
+                ("probe", if empty { 0 } else { 1 }, SymbolKind::Text, section),
+                ("weak_import", 0, SymbolKind::Text, SymbolSection::Undefined),
+                ("weak_data", 0, SymbolKind::Data, section),
+            ] {
+                obj.add_symbol(Symbol {
+                    name: name.as_bytes().to_vec(),
+                    value: 0,
+                    size,
+                    kind,
+                    scope: SymbolScope::Linkage,
+                    weak: true,
+                    section: location,
+                    flags: SymbolFlags::None,
+                });
+            }
+            let builder = NativeBinaryBuilder::new(obj.write().unwrap())
+                .target(Target::new(TargetArch::X86_64, TargetOS::Linux));
+            let result = builder.check_no_fabricated_extern_definitions(Path::new("object-not-on-disk.o"));
+            if empty {
+                assert!(result.unwrap_err().to_string().contains("[probe]"));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 
     #[test]
     fn exit_and_pure_stdout_skip_spl_init_args_and_runtime_lifecycle() {
