@@ -25,4 +25,23 @@ SHA-256 4dc3aa0fb4808fdac86926e3ce5b6b0be49f7f579372ac8aa89252dda75c536b.
 GPT-6.3 Astra reviewed the shared HIR defect at 84f03523c407b7061de37fbeec3f0e9740af31a4.
 Rebasing to dfe99747394ad4a3999639c45a0bd86ef9c34bd3 changed only the release base's pure runtime smoke script.
 The root cause precedes target code generation. The Linux x86_64 receipt
-covers common closure. Independent AArch64 qualification remains outstanding.
+covers common closure.
+
+## Linux AArch64 qualification
+
+A fresh Cranelift seed built from release merge
+`39832d26485c34ba975b9b6e569b959525c70919` compiled the three native
+executables against the selected C archive. Each linker snapshot matched the
+archive byte for byte. The C runtime sources used by this archive and its
+producer script were unchanged from its 77-check build at `70b4c6cd581`.
+
+| Control | AArch64 executable result |
+| --- | --- |
+| Original focused literal and effectful calls | All four membership results were true. The counter advanced to 1 after `has` and to 2 after `contains`. |
+| Official native membership fixture | Printed `array-membership PASS` and exited 0. |
+| Expanded contextual fixture at `a161825c662` | Exited 0, advancing past its earlier exit 12. |
+
+The focused MIR uses `Array.contains` for both spellings. The seed SHA-256 was
+`26d4144c93302608b52ab6ef2790ac47727d0803e9ce98f57ed945f4365abbab` and
+the C archive SHA-256 was
+`60a460465f82f54d30abd75a52cc1357262aede2e3d19862e5939744a3df16db`.
