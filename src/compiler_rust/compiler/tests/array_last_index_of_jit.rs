@@ -57,3 +57,42 @@ fn array_last_index_of_native_cranelift() {
         run.status
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pinned_reverse_lookup() {
+    use simple_common::target::NativeCodegenBackend;
+    use simple_compiler::linker::NativeBinaryOptions;
+    use simple_compiler::pipeline::CompilerPipeline;
+    use std::process::Command;
+
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let temporary = tempfile::tempdir().unwrap();
+    let capsule = match std::env::var_os("SIMPLE_REVERSE_TEST_CAPSULE") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let producer = repo.join("scripts/check/build-core-c-bootstrap-runtime-capsule.shs");
+            let status = Command::new("sh")
+                .arg(producer)
+                .arg("--output")
+                .arg(temporary.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "capsule producer failed: {status}");
+            temporary.path().join("core-c-bootstrap")
+        }
+    };
+    let executable = temporary.path().join("pinned");
+    let mut options = NativeBinaryOptions::new()
+        .output(&executable)
+        .backend(NativeCodegenBackend::Cranelift);
+    options.select_core_c_capsule(&capsule).expect("verified C capsule");
+    let source = repo.join("test/fixtures/native/array_last_index_of/main.spl");
+    CompilerPipeline::new()
+        .unwrap()
+        .compile_file_to_native_binary(&source, &executable, Some(options))
+        .expect("compile against pinned C runtime");
+    let run = Command::new(executable).output().unwrap();
+    assert!(run.status.success(), "pinned failure mask: {}", run.status);
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "array-last-index-of PASS");
+}
