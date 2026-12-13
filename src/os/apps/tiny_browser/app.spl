@@ -10,12 +10,12 @@ use std.tiny.engine2d.pixel_format.{TINY_PIXEL_ARGB8888}
 use std.tiny.engine2d.software.{TinySoftware2D}
 use std.tiny.gui.component.{TINY_COMPONENT_BUTTON, TINY_COMPONENT_CHECKBOX, TINY_COMPONENT_TEXT_INPUT}
 use std.tiny.gui.state.{TinyGuiDispatchReceipt, TinyGuiNode, TinyGuiState, TINY_KEY_TAB}
-use std.tiny.web.css.{TinyCssArena}
-use std.tiny.web.layout.{TinyWebLayoutArena, TinyWebLayoutResult}
-use std.tiny.web.model.{TINY_WEB_BUTTON, TINY_WEB_INPUT}
-use std.tiny.web.paint.{TinyWebPaintArena, tiny_web_paint_to_draw}
-use std.tiny.web.parser.{TinyWebParseArena}
-use std.tiny.web.token.{TinyHtmlTokenArena}
+use std.tiny.web.css.{TinyCssReceipt, tiny_css_parse}
+use std.tiny.web.layout.{TinyWebLayoutResult, tiny_web_layout_with_css}
+use std.tiny.web.model.{TinyWebReceipt, TINY_WEB_BUTTON, TINY_WEB_INPUT}
+use std.tiny.web.paint.{TinyWebPaintResult, tiny_web_paint, tiny_web_paint_to_draw}
+use std.tiny.web.parser.{tiny_web_parse}
+use std.tiny.web.token.{TinyHtmlTokenResult, tiny_html_tokenize}
 use std.tiny.web.navigation.{TinyNavigationReceipt, TINY_NAV_LOCAL, tiny_navigation_request}
 use std.tiny.web.resource.{TinyWebMemoryHost, tiny_resource_request, tiny_web_host_read_v2}
 use std.tiny.web.scroll.{TinyScrollReceipt, TinyScrollState, tiny_scroll_by}
@@ -26,6 +26,94 @@ use os.apps.tiny_browser.memory_ports.{TinyMemoryPresent}
 const TINY_BROWSER_CONTROL_DISABLED: i32 = 1
 const TINY_BROWSER_CONTROL_MAX_LENGTH_SHIFT: i32 = 1
 const TINY_BROWSER_CONTROL_MAX_LENGTH_LIMIT: i32 = 16382
+
+class TinyHtmlTokenArena:
+    capacity: i32
+    token_count: i32
+    allocation_count: i32
+    reuse_count: i32
+
+    static fn bounded(capacity: i32) -> TinyHtmlTokenArena:
+        TinyHtmlTokenArena(capacity: capacity, token_count: 0, allocation_count: 0, reuse_count: 0)
+
+    me tokenize(source: text, max_text_bytes: i32) -> TinyHtmlTokenResult:
+        val res = tiny_html_tokenize(source, self.capacity, max_text_bytes)
+        if self.allocation_count > 0:
+            self.reuse_count = self.reuse_count + 1
+        self.allocation_count = self.allocation_count + 1
+        self.token_count = res.tokens.len().to_i32()
+        res
+
+class TinyWebParseArena:
+    max_nodes: i32
+    max_depth: i32
+    node_count: i32
+    allocation_count: i32
+    reuse_count: i32
+
+    static fn bounded(max_nodes: i32, max_depth: i32) -> TinyWebParseArena:
+        TinyWebParseArena(max_nodes: max_nodes, max_depth: max_depth, node_count: 0, allocation_count: 0, reuse_count: 0)
+
+    me parse_source(source: text, max_text_bytes: i32, max_nodes: i32, max_depth: i32) -> TinyWebReceipt:
+        val res = tiny_web_parse(source, max_nodes, max_depth, max_text_bytes)
+        if self.allocation_count > 0:
+            self.reuse_count = self.reuse_count + 1
+        self.allocation_count = self.allocation_count + 1
+        self.node_count = res.nodes.len().to_i32()
+        res
+
+class TinyCssArena:
+    capacity: i32
+    declaration_count: i32
+    allocation_count: i32
+    reuse_count: i32
+
+    static fn bounded(capacity: i32) -> TinyCssArena:
+        TinyCssArena(capacity: capacity, declaration_count: 0, allocation_count: 0, reuse_count: 0)
+
+    me parse(source: text, max_rules: i32) -> TinyCssReceipt:
+        val res = tiny_css_parse(source, max_rules, self.capacity)
+        if self.allocation_count > 0:
+            self.reuse_count = self.reuse_count + 1
+        self.allocation_count = self.allocation_count + 1
+        self.declaration_count = res.declarations.len().to_i32()
+        res
+
+class TinyWebLayoutArena:
+    capacity: i32
+    node_count: i32
+    style_count: i32
+    allocation_count: i32
+    reuse_count: i32
+
+    static fn bounded(capacity: i32) -> TinyWebLayoutArena:
+        TinyWebLayoutArena(capacity: capacity, node_count: 0, style_count: 0, allocation_count: 0, reuse_count: 0)
+
+    me layout(document: TinyWebReceipt, css: TinyCssReceipt, viewport: TinyRect, line_height: i32) -> TinyWebLayoutResult:
+        val res = tiny_web_layout_with_css(document, css, viewport, line_height, self.capacity)
+        if self.allocation_count > 0:
+            self.reuse_count = self.reuse_count + 1
+        self.allocation_count = self.allocation_count + 1
+        self.node_count = res.nodes.len().to_i32()
+        self.style_count = res.styles.len().to_i32()
+        res
+
+class TinyWebPaintArena:
+    capacity: i32
+    record_count: i32
+    allocation_count: i32
+    reuse_count: i32
+
+    static fn bounded(capacity: i32) -> TinyWebPaintArena:
+        TinyWebPaintArena(capacity: capacity, record_count: 0, allocation_count: 0, reuse_count: 0)
+
+    me paint(layout: TinyWebLayoutResult) -> TinyWebPaintResult:
+        val res = tiny_web_paint(layout, self.capacity)
+        if self.allocation_count > 0:
+            self.reuse_count = self.reuse_count + 1
+        self.allocation_count = self.allocation_count + 1
+        self.record_count = res.records.len().to_i32()
+        res
 
 class TinyBrowserReceipt:
     status: TinyStatus
@@ -167,9 +255,12 @@ class TinyBrowser:
 
     me render_document(source: text, preserve_controls: bool) -> TinyBrowserReceipt:
         val token_result = self.token_arena.tokenize(source, 16384)
-        val document = self.parse_arena.parse_tokens(token_result, 16384, self.max_nodes, 32)
+        if not token_result.status.is_ok():
+            return self.failed_receipt(token_result.status, 0, 0)
+        val document = self.parse_arena.parse_source(source, 16384, self.max_nodes, 32)
+        val doc_node_count = document.nodes.len().to_i32()
         if not document.status.is_ok() and document.unsupported_count == 0:
-            return self.failed_receipt(document.status, document.node_count, document.unsupported_count)
+            return self.failed_receipt(document.status, doc_node_count, document.unsupported_count)
         val viewport = TinyRect(x: 0, y: -self.scroll.offset_y, width: self.width, height: self.height)
         val css = self.css_arena.parse(document.style_source, self.max_nodes)
         val layout = self.layout_arena.layout(document, css, viewport, 16)
@@ -178,43 +269,43 @@ class TinyBrowser:
             css_unsupported_count = layout.css_status.detail_id
         if not layout.status.is_ok():
             return self.failed_receipt_with_css(
-                layout.status, document.node_count, document.unsupported_count,
+                layout.status, doc_node_count, document.unsupported_count,
                 layout.css_status, css_unsupported_count, 0,
             )
         val controls = self.install_controls_from_layout_preserving(layout, preserve_controls)
         if not controls.is_ok():
             return self.failed_receipt_with_css(
-                controls, document.node_count, document.unsupported_count,
+                controls, doc_node_count, document.unsupported_count,
                 layout.css_status, css_unsupported_count, self.last_control_unsupported_count,
             )
         self.scroll = TinyScrollState(offset_y: self.scroll.offset_y, viewport_height: self.height, content_height: layout.content_height)
         val paint = self.paint_arena.paint(layout)
         if not paint.status.is_ok():
-            return self.failed_receipt_with_css(paint.status, document.node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
+            return self.failed_receipt_with_css(paint.status, doc_node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
         val draw = tiny_web_paint_to_draw(paint, self.max_draw_words)
         if not draw.status.is_ok():
-            return self.failed_receipt_with_css(draw.status, document.node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
+            return self.failed_receipt_with_css(draw.status, doc_node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
         val envelope = TinyDrawStreamV1.create_counted(draw.stream, draw.word_count, TINY_2D_CAP_DRAW_STREAM_V1)
         val rendered = self.renderer.execute(envelope)
         if not rendered.is_ok():
-            return self.failed_receipt_with_css(rendered, document.node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
+            return self.failed_receipt_with_css(rendered, doc_node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
         val overlay = self.execute_gui_overlay(-1)
         if not overlay.is_ok():
-            return self.failed_receipt_with_css(overlay, document.node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
+            return self.failed_receipt_with_css(overlay, doc_node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
         val rooted = self.wm.set_root(self.root_content_id)
         if not rooted.is_ok():
-            return self.failed_receipt_with_css(rooted, document.node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
+            return self.failed_receipt_with_css(rooted, doc_node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
         val frame = self.wm.frame_receipt()
         val begun = self.present.begin_frame(frame.damage, frame.damage_count)
         if not begun.is_ok():
-            return self.failed_receipt_with_css(begun, document.node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
+            return self.failed_receipt_with_css(begun, doc_node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
         val surface = self.renderer.rendered_surface()
         val presented = self.present.present(surface)
         if not presented.is_ok():
-            return self.failed_receipt_with_css(presented, document.node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
+            return self.failed_receipt_with_css(presented, doc_node_count, document.unsupported_count, layout.css_status, css_unsupported_count, 0)
         TinyBrowserReceipt(
-            status: TinyStatus.ok(), checksum: self.renderer.checksum(), parsed_nodes: document.node_count,
-            paint_records: paint.record_count, draw_words: draw.word_count,
+            status: TinyStatus.ok(), checksum: self.renderer.checksum(), parsed_nodes: doc_node_count,
+            paint_records: paint.records.len().to_i32(), draw_words: draw.word_count,
             unsupported_count: document.unsupported_count + css_unsupported_count,
             frame: frame, surface_id: surface.surface_id, frame_id: surface.frame_id,
             presented_checksum: self.present.last_surface.checksum,
@@ -304,11 +395,11 @@ class TinyBrowser:
         val previous_count = self.gui.node_count
         self.gui.reset()
         self.last_control_unsupported_count = 0
-        if layout.rendered_count != layout.node_count:
-            return TinyStatus.error(TINY_ERR_INVALID, layout.rendered_count)
+        if layout.rendered.len() != layout.nodes.len():
+            return TinyStatus.error(TINY_ERR_INVALID, layout.rendered.len().to_i32())
         val parent = TinyHandle.invalid()
         var web_index = 0
-        while web_index < layout.node_count:
+        while web_index < layout.nodes.len().to_i32():
             val node = layout.nodes[web_index]
             if not layout.rendered[web_index]:
                 web_index = web_index + 1
