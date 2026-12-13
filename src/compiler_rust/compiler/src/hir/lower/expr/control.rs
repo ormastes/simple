@@ -1928,6 +1928,42 @@ impl Lowerer {
         })
     }
 
+    // UnionWrap stores the member position as the runtime enum id and
+    // always uses variant zero. Use the declared order, independent of arm order.
+    pub(crate) fn union_member(&self, subject: TypeId, ty: &ast::Type) -> Option<(i64, TypeId)> {
+        let HirType::Union { variants } = self.module.types.get(subject)? else {
+            return None;
+        };
+        let ast::Type::Simple(name) = ty else {
+            return None;
+        };
+        let member = self.module.types.lookup(name)?;
+        let index = variants.iter().position(|&v| v == member)?;
+        Some((index as i64, member))
+    }
+
+    pub(crate) fn union_member_test(subject: &HirExpr, index: i64) -> HirExpr {
+        // rt_enum_check_variant treats id zero as a wildcard. Here zero
+        // denotes the first member, so compare the stored index exactly.
+        HirExpr {
+            kind: HirExprKind::Binary {
+                op: BinOp::Eq,
+                left: Box::new(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_enum_id".to_string(),
+                        args: vec![subject.clone()],
+                    },
+                    ty: TypeId::I64,
+                }),
+                right: Box::new(HirExpr {
+                    kind: HirExprKind::Integer(index),
+                    ty: TypeId::I64,
+                }),
+            },
+            ty: TypeId::BOOL,
+        }
+    }
+
     /// Generate a condition expression for pattern matching
     fn lower_pattern_condition(
         &mut self,
@@ -2266,7 +2302,12 @@ impl Lowerer {
                 kind: HirExprKind::Bool(true),
                 ty: TypeId::BOOL,
             }),
-            Pattern::Typed { pattern, .. } => self.lower_pattern_condition(subject_idx, subject_ty, pattern, ctx),
+            Pattern::Typed { pattern, ty } => {
+                if let Some((index, _)) = self.union_member(subject_ty, ty) {
+                    return Ok(Self::union_member_test(&subject_ref, index));
+                }
+                self.lower_pattern_condition(subject_idx, subject_ty, pattern, ctx)
+            }
             // Kept in sync with the statement-form twin
             // `lower_pattern_condition_stmt` (hir/lower/stmt_lowering.rs): match
             // ARMS route through that one, this is the expression form.
@@ -4412,9 +4453,9 @@ impl Lowerer {
                     self.collect_pattern_bindings(first, expected_ty, in_slot, bindings);
                 }
             }
-            Pattern::Typed { pattern, ty: _ } => {
-                // Type annotation on pattern - recurse into inner pattern
-                self.collect_pattern_bindings(pattern, expected_ty, in_slot, bindings);
+            Pattern::Typed { pattern, ty } => {
+                let member_ty = self.union_member(expected_ty, ty).map_or(expected_ty, |(_, member)| member);
+                self.collect_pattern_bindings(pattern, member_ty, in_slot, bindings);
             }
             // Patterns that don't introduce bindings
             Pattern::Wildcard

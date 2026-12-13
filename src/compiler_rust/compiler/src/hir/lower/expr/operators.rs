@@ -410,6 +410,11 @@ impl Lowerer {
     ) -> LowerResult<HirExpr> {
         self.check_unit_binary(op, left, right, ctx)?;
         let mut left_hir = self.lower_expr(left, ctx)?;
+        if let (ast::BinOp::Is, Expr::Identifier(name)) = (op, right) {
+            if let Some((index, _)) = self.union_member(left_hir.ty, &ast::Type::Simple(name.clone())) {
+                return Ok(Self::union_member_test(&left_hir, index));
+            }
+        }
         let mut right_hir = self.lower_expr(right, ctx)?;
         // Compare a guarded sequence to a bare sequence by value. Comparisons
         // with nil and other Option values must still check the original tags.

@@ -694,3 +694,27 @@ impl<'a> Parser<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod typed_arm_tests {
+    use super::*;
+
+    #[test]
+    fn colon_after_type_belongs_to_match_arm() {
+        for src in ["n: i64: n", "s: text: s.len()", "n: i64:\n    n"] {
+            let mut parser = Parser::new(src);
+            let pattern = parser.parse_pattern().unwrap();
+            assert!(matches!(pattern, Pattern::Typed { .. }), "{src}: {pattern:?}");
+            assert!(parser.check(&TokenKind::Colon), "{src}");
+        }
+    }
+
+    #[test]
+    fn ordinary_arm_bodies_are_not_type_annotations() {
+        for src in ["n: f(n)", "n: None", "n: n + 1", "n:\n    n"] {
+            let mut parser = Parser::new(src);
+            assert!(matches!(parser.parse_pattern().unwrap(), Pattern::Identifier(_)), "{src}");
+            assert!(parser.check(&TokenKind::Colon), "{src}");
+        }
+    }
+}
