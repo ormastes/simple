@@ -7878,7 +7878,13 @@ int64_t rt_text_find(int64_t value, int64_t needle, int64_t start) {
     return -1;
 }
 
+static int64_t rt_array_search_index(RtCoreArray* packed, int64_t value, int reverse);
+
 int64_t rt_string_rfind(int64_t value, int64_t needle) {
+    /* Existing seed objects use this symbol for both text rfind and array
+     * last_index_of. Select the receiver before interpreting the needle. */
+    RtCoreArray* array = rt_core_array_ptr((SplArray*)(uintptr_t)value);
+    if (array) return rt_array_search_index(array, needle, 1);
     const char* s_data;
     size_t s_len;
     const char* n_data;
@@ -16140,15 +16146,15 @@ int64_t rt_array_any(SplArray* array, int64_t closure_value) {
  * rt_array_index_of, whose -1 doubles as the receiver-mismatch sentinel. This
  * had a runtime_sffi spec and a Rust definition but no definition here at all,
  * so `arr.index_of(v)` was an unresolved symbol on the C lane. */
-int64_t rt_array_index_of(SplArray* array, int64_t value) {
-    RtCoreArray* packed = rt_core_array_ptr(array);
-    if (!packed) return -1;
+static int64_t rt_array_search_index(RtCoreArray* packed, int64_t value, int reverse) {
+    const int64_t len = packed->len;
     if (packed->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         /* rt_native_eq of two floats is `==` (NaN never matches, -0.0
          * matches 0.0); a float never equals a non-float needle. */
         if (!rt_core_is_float(value)) return -1;
         double want = rt_core_as_float(value);
-        for (int64_t i = 0; i < packed->len; i++) {
+        for (int64_t offset = 0; offset < len; offset++) {
+            const int64_t i = reverse ? len - 1 - offset : offset;
             if (((const double*)packed->data)[i] == want) return i;
         }
         return -1;
@@ -16176,17 +16182,24 @@ int64_t rt_array_index_of(SplArray* array, int64_t value) {
         } else {
             return -1;
         }
-        for (int64_t i = 0; i < packed->len; i++) {
+        for (int64_t offset = 0; offset < len; offset++) {
+            const int64_t i = reverse ? len - 1 - offset : offset;
             uint64_t slot = is_bytes ? (uint64_t)((uint8_t*)packed->data)[i]
                                      : ((uint64_t*)packed->data)[i];
             if (slot == want) return i;
         }
         return -1;
     }
-    for (int64_t i = 0; i < rt_array_len(array); i++) {
-        if (rt_native_eq(rt_array_get(array, i), value)) return i;
+    for (int64_t offset = 0; offset < len; offset++) {
+        const int64_t i = reverse ? len - 1 - offset : offset;
+        if (rt_native_eq(rt_array_get((SplArray*)packed, i), value)) return i;
     }
     return -1;
+}
+
+int64_t rt_array_index_of(SplArray* array, int64_t value) {
+    RtCoreArray* packed = rt_core_array_ptr(array);
+    return packed ? rt_array_search_index(packed, value, 0) : -1;
 }
 
 /* Receiver-polymorphic index_of: array first, then text. Dispatch is by trial
