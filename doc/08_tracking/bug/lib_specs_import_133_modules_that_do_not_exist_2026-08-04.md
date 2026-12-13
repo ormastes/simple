@@ -360,3 +360,13 @@ string dispatch gate. Reactivated wine_rtl_string_spec.spl and added empty
 and truncated sequence coverage. A direct compiler library probe loaded the
 real imports and evaluated all 29 comparisons from five examples. The
 standalone self-hosted test runner was unavailable. Other imports remain open.
+
+## 2026-12-13 PostgreSQL wire protocol session limits
+
+Restored linux_limits and scalar_limits from the parent of fcbec1c3b62.
+The resource configuration retains the original 8 MiB response limit
+locally because the historical wire encoder is absent. Reactivated
+postgres_mimic_scalar_limits_spec.spl. Direct compiler library evaluation
+loaded the two std imports and passed nine comparisons across five examples,
+including source mutation, invalid buffer size and negative capacity. The
+self-hosted suite was unavailable. Other missing library imports remain open.
