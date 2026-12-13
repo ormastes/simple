@@ -58,3 +58,29 @@ writes a field fails the same way.
    still owed from the now-closed
    `backend_interp_mut_array_param_index_store_lost_2026-12-12`, per the Fable
    ruling of 2026-12-13.
+
+## Verification (2026-12-13, lane sub4-s2-me-receiver, in progress)
+
+Fix: branch `work/sub4-s2-me-receiver-20261213`. A `me` method publishes its final
+receiver (param 0) through the `mut`-param copy-out (`call_hir_function`,
+`interp_copyout_receiver_param`), and `copyout_finish` writes it back to the receiver
+place: local, field chain, index, global, or an enclosing `self`. The `store_place`
+refusal is removed, and the slice4 pin now expects `int:5`.
+
+On Stage 2 `stage2_2594297` (sha256 `a445e0af488ac1f0...`, built from `259429723dc`):
+`run me_self.spl` prints `x 5` (the seed prints the same).
+`interpreter_me_receiver_copyback_direct_spec` passes 3/3.
+`interpreter_mut_param_copyout_direct_spec` passes 2/2 and
+`interpreter_array_index_store_alias_direct_spec` passes 9/9.
+The macho specs pass: xray 8/8 (155 s, 5.74 GB, same as before), alias 2/2, item4 11/11.
+
+The specs that run the frontend inside the interpreter now get past the refusal, then
+stop at two separate gaps:
+- `interpreter_mut_param_copyout_spec` and `interpreter_backend_index_store_owned_spec`:
+  [`backend_interp_unbound_extern_allocation_owner_identity_2026-12-13`](backend_interp_unbound_extern_allocation_owner_identity_2026-12-13.md)
+  (binding added on the same branch, pending a Stage 2 rebuild).
+- `interpreter_backend_walker_slice4_spec`:
+  [`specs_import_removed_parser_types_module_2026-12-13`](specs_import_removed_parser_types_module_2026-12-13.md)
+  (fails identically before and after; slice4's import fixed on the branch).
+
+Closing gate item 2 (full `interpreter_mut_param_copyout_spec` on Stage 2) is still owed.

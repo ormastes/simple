@@ -5,7 +5,7 @@
   `interpreter_mut_param_copyout_spec`, run directly)
 - **Component:** pure-Simple backend interpreter copy-out
   (`src/compiler/70.backend/backend/interpreter_control.spl`, `copyout_place_kind` / `copyout_stable_index`)
-- **Status:** open
+- **Status:** closed (2026-12-13, lane sub4-s2-me-receiver; see Verification)
 
 ## Reproduction
 
@@ -57,3 +57,21 @@ skip the write-back.
 
 `g99.spl` prints `r=1 rows00=9` on a Stage 2 binary. Guard 99 in
 `interpreter_mut_param_copyout_spec` is updated to expect the write-back.
+
+## Verification (2026-12-13, lane sub4-s2-me-receiver)
+
+Fix: branch `work/sub4-s2-me-receiver-20261213` (`interpreter_control.spl`
+`copyout_prepin_place` / `copyout_prepin_arg_at`, wired in `interpreter_expr.spl`,
+`interpreter_optional.spl`, `eval_builtin_method`). The call-computed index is evaluated
+once and pinned as a literal before the place is read, so write-back targets that element.
+
+| Binary | `run g99.spl` |
+|---|---|
+| seed | `r=1 rows00=9` |
+| Stage 2 `stage2_2594297` (sha256 `a445e0af488ac1f0...`) | `r=1 rows00=9` |
+
+`test/01_unit/compiler/backend/interpreter_me_receiver_copyback_direct_spec.spl` 3/3 on
+that Stage 2. Guard 99 of `interpreter_mut_param_copyout_spec` now expects the write-back
+(`int:193`), 55/55 on seed. Known divergence: an index call that reassigns the indexed
+variable itself (`rows = ...` inside `pick()`): seed 57 (writes into the stale array),
+Stage 2 97.
