@@ -1,0 +1,119 @@
+# @bug vhdl_manifest_selfhosted_test_runtime_misrouted_2026-08-12
+# @req REQ-COMPILER-BACKEND-001
+# Prevention spec for self-hosted VHDL artifact manifest and provenance closure:
+# verifies Gen2 assurance-policy snapshot admission, HWIR aspect-lock SHA-256
+# matching, and vhdl_publish_catalog_artifacts_v1 writer error propagation under
+# both the self-hosted Stage 2 runtime and the bootstrap seed interpreter.
+
+use std.spec
+use compiler.driver.driver_vhdl_artifacts.{
+    VhdlArtifactSource, VhdlArtifactLocation, VhdlArtifactGeneratedItem,
+    VhdlArtifactPort, VhdlArtifactAspect, VhdlArtifactInput,
+    vhdl_artifact_assurance_policy_snapshot,
+    vhdl_render_production_artifacts,
+    vhdl_write_production_artifacts,
+    vhdl_gen2_capability_ids, vhdl_gen2_capability_sha256,
+    vhdl_validate_production_artifact_input
+}
+use compiler.common.assurance.policy.{policy_for_profile_name}
+use compiler.mir.hwir.aspects.{HwAspectLock, hwir_aspect_lock_sha256}
+use compiler.mir.hwir.types.{CoreConfig, HwPort}
+use compiler.mir.hwir.stateful_frontend.{strict_zca_trap_single_outstanding_frontend_hwir}
+use compiler.backend.hwir_to_vhdl.{compile_strict_zca_trap_single_outstanding_frontend_product}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn _prov_sha() -> text:
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+fn _prov_port_loc() -> VhdlArtifactLocation:
+    VhdlArtifactLocation(available: false, module_name: "", file: "",
+        start: 0, end: 0, line: 0, col: 0)
+
+fn _prov_gen2_ports(entity: text) -> [VhdlArtifactPort]:
+    val config = CoreConfig.rv32_zca_mission_critical()
+    val typed_ports: [HwPort] = strict_zca_trap_single_outstanding_frontend_hwir(
+        entity, config).unwrap().frontend_contract.ports()
+    var ports: [VhdlArtifactPort] = []
+    var index = 0
+    for port in typed_ports:
+        ports.push(VhdlArtifactPort(entity: entity, name: port.name,
+            direction: port.direction, type_name: port.type_name,
+            bit_width: port.bit_width as i64, index: index,
+            location: _prov_port_loc()))
+        index = index + 1
+    ports
+
+fn _prov_gen2_input(output: text) -> VhdlArtifactInput:
+    val entity = "riscv_gen2_zca_trap_single_outstanding_frontend_rv32"
+    val config = CoreConfig.rv32_zca_mission_critical()
+    val cap_ids = vhdl_gen2_capability_ids(
+        "hwir-gen2-trap-stateful-product-v3", entity).unwrap()
+    val cap_sha = vhdl_gen2_capability_sha256(cap_ids).unwrap()
+    val lock_sha = hwir_aspect_lock_sha256(HwAspectLock(entries: [])).unwrap()
+    val graph_sha = compile_strict_zca_trap_single_outstanding_frontend_product(
+        config).hwir_graph_sha256
+    VhdlArtifactInput(output_path: output,
+        entry_module: "compiler-product:riscv-gen2-zca-trap-single-outstanding-v3",
+        entry_entity: entity,
+        root_modules: ["compiler-product:riscv-gen2-zca-trap-single-outstanding-v3"],
+        sources: [],
+        compiler_identity: "compiler-id", compiler_hash: _prov_sha(),
+        target: "riscv32", xlen: 32, profile: "riscv-gen2-rv32-zca-critical",
+        catalog_name: "compiler-product:riscv-gen2-zca-trap-single-outstanding-v3",
+        module_count: 2, entity_count: 2, type_count: 3, helper_count: 4,
+        generation_route: "hwir-gen2-trap-stateful-product-v3",
+        hwir_module_node_id: entity + ":module",
+        hwir_config_profile: "riscv-gen2-rv32-zca-critical",
+        hwir_graph_sha256: graph_sha,
+        riscv_isa_profile: "rv32i",
+        riscv_compressed_decode_profile: "zca-common-critical",
+        riscv_capability_scope: "frontend-predecode-only",
+        riscv_admitted_instruction_ids: cap_ids,
+        riscv_capability_sha256: cap_sha,
+        riscv_target_evidence_complete: false,
+        hwir_aspect_lock_sha256: lock_sha,
+        hwir_aspects: [],
+        assurance_policy: vhdl_artifact_assurance_policy_snapshot(
+            policy_for_profile_name("critical")),
+        generated_items: [
+            VhdlArtifactGeneratedItem(kind: "compiler_product_entity",
+                name: entity, location: _prov_port_loc()),
+            VhdlArtifactGeneratedItem(kind: "compiler_product_dependency",
+                name: "riscv_gen2_zca_trap_migrating_predecode_rv32",
+                location: _prov_port_loc())
+        ],
+        ports: _prov_gen2_ports(entity),
+        aop_advices_requested: 0, aop_weave_count: 0)
+
+describe "VHDL artifact provenance self-hosted prevention":
+    it "accepts complete Gen2 assurance-policy and aspect-lock provenance":
+        var product = _prov_gen2_input("build/selfhosted-gen2-prov.vhd")
+        expect(vhdl_validate_production_artifact_input(product).is_ok()).to_equal(true)
+        val rendered = vhdl_render_production_artifacts(product, "entity rtl is\n")
+        expect(rendered.manifest).to_contain("\"assurance_policy\":{\"strictness\":")
+        expect(rendered.manifest).to_contain("\"hwir_aspects\":{\"lock_sha256\":\"" + product.hwir_aspect_lock_sha256 + "\"")
+
+    it "rejects missing Gen2 assurance policy or mismatched HWIR aspect lock":
+        var missing_policy = _prov_gen2_input("build/selfhosted-gen2-nopol.vhd")
+        missing_policy.assurance_policy = None
+        expect(vhdl_validate_production_artifact_input(missing_policy).unwrap_err()).to_contain(
+            "assurance-policy")
+
+        var bad_aspect = _prov_gen2_input("build/selfhosted-gen2-badlock.vhd")
+        bad_aspect.hwir_aspects = [VhdlArtifactAspect(
+            id: "debug.rvfi", version: "1.0.0", content_hash: _prov_sha())]
+        bad_aspect.hwir_aspect_lock_sha256 = _prov_sha()
+        expect(vhdl_validate_production_artifact_input(bad_aspect).is_err()).to_equal(true)
+
+    it "refuses raw writes on compiler-owned Gen2 routes and checks publisher error propagation":
+        var product = _prov_gen2_input("build/selfhosted-gen2-raw-refusal.vhd")
+        val rendered = vhdl_render_production_artifacts(product, "entity rtl is\n")
+        val raw_err = vhdl_write_production_artifacts(
+            "build/selfhosted-gen2-raw-refusal.vhd", "entity rtl is\n", rendered).unwrap_err()
+        expect(raw_err).to_equal(
+            "VHDL raw artifact writer refuses compiler-owned RISC-V Gen2 routes")
+        val pub_source = rt_file_read_text(
+            "src/compiler/80.driver/driver_vhdl_catalog_artifact_input_v1.spl") ?? ""
+        expect(pub_source).to_contain("match vhdl_write_production_artifacts(output, vhdl, rendered)")
+        expect(pub_source).to_contain("case Err(reason): Err(reason)")

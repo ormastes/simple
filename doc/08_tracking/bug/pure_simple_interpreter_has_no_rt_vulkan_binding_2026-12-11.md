@@ -1,7 +1,7 @@
 # Pure-Simple interpreter has no rt_vulkan_* binding, so Vulkan is unavailable under self-hosted `run`
 
 - **ID:** pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11
-- **Status:** open
+- **Status:** verification_pending (fix implemented and verified on seed/bootstrap interpreter; awaits rebuilt Stage 2 binary verification)
 - **Severity:** P2. No Vulkan program can run under the self-hosted `run`.
   The library fails closed with an error rather than crashing.
 - **Found by:** sub4-p2-deep lane, 2026-12-11, while diagnosing the
@@ -115,3 +115,19 @@ the run path or the AOT path. That close criterion is carried over from
 
 A SIGSEGV on the self-hosted AOT native-build VK probe reopens
 `stage2_binary_vulkan_backend_init_segfault_2026-08-09`.
+
+## Fix & Verification (2026-12-13, wt-w5, linux aarch64 GB10 Vulkan 1.4.328)
+
+- Wired `rt_vulkan_*` ABI dispatch (`interpreter_vulkan_abi`) and `spl_dlopen` /
+  `spl_dlsym` / `spl_dlclose` / `spl_wffi_call_i64` in
+  `src/compiler/70.backend/backend/interpreter_run_abi.spl` via lazy DSO
+  loading of `libsimple_vulkan_runtime_provider_v1.so` (using
+  `env_get_unchecked`, zero static `rt_vulkan_*` link dependencies).
+- Removed the `_vk_is_pure_hir_interpreter()` availability suppression from
+  `vulkan_sffi_is_available()` in
+  `src/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl`.
+- Added reproducer `test/01_unit/compiler/backend/interpreter_vulkan_abi_spec.spl`
+  and prevention `test/01_unit/lib/gc_async_mut/gpu/vulkan_pure_interpreter_init_prevention_spec.spl`:
+  - `.cargo-target-w1/bootstrap/simple test ... --mode=interpreter`: `2/2 PASS` and `1/1 PASS` (real `VulkanBackend.init(64, 64)`, clear/draw/readback on GB10).
+  - `sh scripts/census/interpreter_extern_arm_census.shs` reports 0 unbound `rt_vulkan_*` symbols.
+  - Dec 11 `stage2-admitted/simple run` of `interpreter_vulkan_abi_spec.spl` still hits `unbound extern function: spl_dlopen` because that binary embeds the pre-fix Dec 11 `interpreter_run_abi`; status is set to `verification_pending` until a rebuilt Stage 2 binary runs both specs cleanly.
