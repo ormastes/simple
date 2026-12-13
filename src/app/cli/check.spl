@@ -22,6 +22,8 @@ use app.io.source_input_diagnostic.{source_input_read_error_text, source_input_r
 use std.nogc_sync_mut.io.file_discovery.{find_spl_files}
 use app.cli.repo_hygiene_gate.{run_repo_hygiene_gate}
 use app.cli.check_options.{check_option_error}
+use app.check.check_options.{check_source_roots}
+use app.check.import_warnings.{unresolved_import_diagnostics}
 use app.check.sspec_source.{check_sspec_guidance}
 use app.check.concurrency_lint.{run_concurrency_api_lint}
 use compiler.semantics.lint.param_tag.{check_attribute_tags_source}
@@ -49,6 +51,7 @@ fn log_options_help() -> [text]:
         "--progress <summary|count|dot|none>",
         "--dots | --count | --no-progress",
         "--quiet | --verbose",
+        "--source-root <dir>          Add a directory for import warnings (repeatable)",
         "--syntax-only                Parse only; semantic coverage is not claimed",
         "--check-literals             Validate checked text literals and attribute tags without codegen"
     ]
@@ -264,19 +267,19 @@ fn _concurrency_api_lint_errors(source: text) -> [text]:
         msgs.push("error[E-PAR-006]: multicore_green_spawn_sliced closure must not capture shared mutable state")
     msgs
 
-fn _check_path(path: text, as_json: bool, syntax_only: bool) -> (i64, text):
+fn _check_path(path: text, as_json: bool, syntax_only: bool, source_roots: [text]) -> (i64, text, i64):
     val source = match file_read_result(path):
         case Ok(content): content
         case Err(_):
             if as_json:
-                return (1, source_input_read_error_json(path))
+                return (1, source_input_read_error_json(path), 0)
             print source_input_read_error_text(path)
-            return (1, "")
+            return (1, "", 0)
     val sspec_guidance = check_sspec_guidance(source, path)
     if sspec_guidance != "":
         if not as_json:
             print sspec_guidance
-        return (1, "")
+        return (1, "", 0)
     ast_reset()
     parse_module(source, path)
     val errors = parser_get_errors()
@@ -289,6 +292,13 @@ fn _check_path(path: text, as_json: bool, syntax_only: bool) -> (i64, text):
             literal_tag_errors.push("{tf.code} (line {tf.line_num}, col {tf.col}): {tf.message} — {tf.hint}")
 
     if errors.len() == 0 and host_gpu_errors.len() == 0 and concurrency_errors.len() == 0 and literal_tag_errors.len() == 0 and not parser_has_errors():
+        val import_warnings = unresolved_import_diagnostics(source, path, source_roots)
+        var import_json: [text] = []
+        for warning in import_warnings:
+            if as_json:
+                import_json.push(check_diagnostic_json(warning))
+            else:
+                print check_diagnostic_text(warning)
         if not syntax_only:
             ast_reset()
             val check_result = check_file(path)
@@ -300,11 +310,11 @@ fn _check_path(path: text, as_json: bool, syntax_only: bool) -> (i64, text):
                     if check_errors.len() == 0:
                         print "{path}: semantic check incomplete"
                 val count = if check_errors.len() > 0: check_errors.len() else: 1
-                return (count, "")
+                return (count, import_json.join(","), import_warnings.len())
         if not as_json:
             for warning in host_gpu_warnings:
                 print "{path}: {warning}"
-        return (0, "")
+        return (0, import_json.join(","), import_warnings.len())
 
     var parser_diagnostics: [text] = []
     for err in errors:
@@ -326,7 +336,7 @@ fn _check_path(path: text, as_json: bool, syntax_only: bool) -> (i64, text):
             print "{path}: check failed"
     val total = errors.len() + host_gpu_errors.len() + concurrency_errors.len() + literal_tag_errors.len()
     val count = if total > 0: total else: 1
-    (count, parser_diagnostics.join(","))
+    (count, parser_diagnostics.join(","), 0)
 
 fn run_check(args: [text]) -> i64:
     val option_error = check_option_error(args)
@@ -338,6 +348,7 @@ fn run_check(args: [text]) -> i64:
         print "ERROR: {log_opts.error}"
         return 1
 
+    val source_roots = check_source_roots(args)
     var file_args: [text] = []
     var ai = 0
     while ai < args.len():
@@ -347,7 +358,7 @@ fn run_check(args: [text]) -> i64:
             return 0
         elif arg == "check":
             ai = ai
-        elif arg == "--log-mode" or arg == "--surface" or arg == "--progress":
+        elif arg == "--log-mode" or arg == "--surface" or arg == "--progress" or arg == "--source-root":
             ai = ai + 1
         elif _is_log_option(arg):
             ai = ai
@@ -366,6 +377,8 @@ fn run_check(args: [text]) -> i64:
         return 1
 
     var total_errors: i64 = 0
+    var warnings_total: i64 = 0
+    var files_with_warnings: i64 = 0
     var files_checked: i64 = 0
     var files_with_errors: i64 = 0
     var input_diagnostics: [text] = []
@@ -385,13 +398,16 @@ fn run_check(args: [text]) -> i64:
             files_checked = files_checked + 1
             if not as_json:
                 print "Checking {source_file}... "
-            val (failed, file_diagnostics) = _check_path(source_file, as_json, syntax_only)
+            val (failed, file_diagnostics, warning_count) = _check_path(source_file, as_json, syntax_only, source_roots)
+            if warning_count > 0:
+                warnings_total = warnings_total + warning_count
+                files_with_warnings = files_with_warnings + 1
             if file_diagnostics != "":
                 input_diagnostics.push(file_diagnostics)
             if failed != 0:
                 total_errors = total_errors + failed
                 files_with_errors = files_with_errors + 1
-            elif not as_json:
+            elif not as_json and warning_count == 0:
                 print "OK"
 
     # Run repo hygiene gate (forbidden file types, naming, secrets)
@@ -410,7 +426,12 @@ fn run_check(args: [text]) -> i64:
         if as_json:
             val coverage = if syntax_only: "syntax-only" else: "semantic"
             val semantic_complete = if syntax_only: "false" else: "true"
-            print "{\"command\":\"check\",\"status\":\"ok\",\"coverage\":\"{coverage}\",\"semantic_complete\":{semantic_complete},\"checked\":{files_checked},\"files\":{file_args.len()},\"errors\":0,\"files_with_errors\":0}"
+            val result_status = if warnings_total > 0: "warning" else: "ok"
+            val diagnostics = if input_diagnostics.len() > 0: ",\"diagnostics\":[" + input_diagnostics.join(",") + "]" else: ""
+            print "{\"command\":\"check\",\"status\":\"{result_status}\",\"coverage\":\"{coverage}\",\"semantic_complete\":{semantic_complete},\"checked\":{files_checked},\"files\":{file_args.len()},\"errors\":0,\"files_with_errors\":0{diagnostics}}"
+            return 0
+        if warnings_total > 0:
+            print "{warnings_total} warning(s) found in {files_with_warnings} file(s)"
             return 0
         if syntax_only:
             print "\n✓ Syntax-only check passed ({files_checked} file(s)); semantic coverage was not requested"
