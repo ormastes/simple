@@ -69,6 +69,14 @@ pub fn handle_compile(args: &[String]) -> i32 {
         }
     };
 
+    if capsule.is_some()
+        && (driver_mode.is_some()
+            || backend.as_deref().is_some_and(|name| parse_native_backend_name(name).is_err()))
+    {
+        eprintln!("error: --c-runtime-capsule requires the standalone native executable path");
+        return 1;
+    }
+
     // GPU source/assembly backends.
     if let Some(ref b) = backend {
         if b == "cuda" || b == "ptx" {
@@ -111,7 +119,7 @@ pub fn handle_compile(args: &[String]) -> i32 {
         }
     };
 
-    if capsule.is_some() && (driver_mode.is_some() || should_compile_as_wasm(backend.as_deref(), target.as_ref())) {
+    if capsule.is_some() && should_compile_as_wasm(backend.as_deref(), target.as_ref()) {
         eprintln!("error: --c-runtime-capsule requires the standalone native executable path");
         return 1;
     }

@@ -40,6 +40,8 @@ const FAMILY: &[&str] = &[
     "rt_session_heap_begin",
     "rt_session_heap_end",
     "rt_heap_registry_count",
+    "spl_init_args",
+    "rt_set_args",
 ];
 
 pub(crate) struct NativeCapsule {

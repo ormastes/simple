@@ -129,6 +129,9 @@ impl NativeBinaryBuilder {
         let linker_flavor = self.options.target.linker_flavor();
         let mut builder = LinkerBuilder::new().target(self.options.target);
 
+        if self.options.capsule.is_some() {
+            builder = builder.require_explicit_objects();
+        }
         let runtime_free_object = !self.object_has_undefined_symbols(obj_path);
 
         if !runtime_free_object && crt_files.len() >= 2 {
@@ -182,7 +185,8 @@ impl NativeBinaryBuilder {
         abi_inputs.extend(extra_stubs.iter().cloned());
         crate::linker::abi_symbol_guard::check_unique_abi_definitions(&abi_inputs)?;
 
-        if !extra_stubs.is_empty()
+        if self.options.capsule.is_none()
+            && !extra_stubs.is_empty()
             && runtime_dir.is_some()
             && linker_flavor == LinkerFlavor::Gnu
             && !matches!(self.options.target.os, TargetOS::MacOS)
