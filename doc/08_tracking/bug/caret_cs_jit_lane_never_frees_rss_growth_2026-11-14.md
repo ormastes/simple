@@ -221,3 +221,39 @@ without a compiler redeploy (bootstrap), which was off-limits during this sessio
   each missed alias into a use-after-free. It must also reconcile the existing explicit
   frees (`text_accum_release_v1`, `rt_string_free` call sites, `returned_struct_free_v1`
   array/struct frees, transient scopes). Not done in this pass; open.
+
+### 2026-12-13 (later): RC wiring feasibility probe — blocked on the native text representation
+
+Probed with the deployed compiler (`bin/release/aarch64-apple-darwin{,-macho}/simple`,
+Dec 13 08:02), `native-build --backend llvm`, macOS arm64. Nothing deployed or landed.
+
+- **The primitive works on tagged handles.** A hand-written loop (`extern fn ... (v: i64)`)
+  that `rt_rc_share`s an `rt_raw_i64_to_string` result, retains it into a kept slot and
+  releases the previous one: max RSS **1.6 MB at 1M and 1.6 MB at 2M** iterations (flat),
+  final count 1, ~0.85 us/iter for share + retain + 2 releases. Single-char strings stay
+  unshared (process cache, `FLAG_SHARED`) by design.
+- **Compiled `text` values are mostly not tagged handles.** `otool -tV` of
+  `val s = k.to_string()` shows `rt_raw_i64_to_string` immediately followed by
+  `rt_interp_cstr`, i.e. the local holds the string's interior `data` pointer. Through a
+  `text`-typed extern, `rt_rc_share` returned 0 for a `to_string()` local, a function-
+  returned text and an `a[1]` element read; only a `+` concat (`rt_strcat_tagged`) result
+  was accepted. A `text` local can therefore be a tagged handle, an interior data pointer,
+  a rodata literal, or a raw `rt_strcat` malloc. `core_rc_node` (runtime_native.c ~12284)
+  accepts only the first, so a compiler retain at a copy site would silently no-op for the
+  others, and enabling release would turn every such alias into a use-after-free.
+- **`rt_string_free` / `rt_array_free` do not touch the rc table** (runtime_native.c
+  ~12110, ~11694): freeing a shared object leaves a stale row the next allocation at that
+  address inherits. Every existing explicit free site must be made rc-aware or kept
+  disjoint from shared values before any release is enabled.
+
+Prerequisites before Stage 1 (retain-only) is meaningful:
+1. Normalise in the RC entry points: `core_rc_node` should map an interior data pointer to
+   its `RtCoreString` via `rt_core_string_from_data_pointer` (a registry probe; returns NULL
+   for rodata and raw `rt_strcat` buffers, so those stay leaked, never freed). Twin in
+   `src/compiler_rust/runtime/src/value/rc_graph.rs`. Needs the native runtime archive
+   rebuilt and redeployed alongside the compiler.
+2. Make `rt_string_free` / `rt_array_free` release (or refuse) rc-rowed objects.
+3. Only then add a type-keyed post-lowering pass (AOT LLVM only, gated like
+   `free_returned_structs`) that emits `rt_rc_retain` at Copy / param / field-store /
+   push / element-read / capture / return, with a spec asserting `rt_rc_count` rises per
+   alias kind.
