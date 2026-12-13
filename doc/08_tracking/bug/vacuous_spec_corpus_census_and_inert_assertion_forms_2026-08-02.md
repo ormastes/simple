@@ -2823,3 +2823,19 @@ Verified via `SIMPLE_LIB=src SIMPLE_BIN=/home/yoon/dev/simple/bin/local/simple t
   - `test/01_unit/lib/nogc_async_mut/concurrent_wrappers_spec.spl`: replaced 4 `check(true)` assertions (`sleep`, `yield`, `try_lock`, `try_read`) with real assertions (`40/41` PASS; 1 pre-existing missing `rt_thread_spawn_isolated2` extern at line 204).
 - All 26 touched `test/**` files checked by `scripts/check/check-spec-missing-path-vacuity.shs` (`PASS -- 26 specs checked, 0 missing-path references`).
 - **Status:** `open` (large corpus backlog remains).
+
+## 2026-12-13 release/1.0.0 detached matcher follow-up
+
+Five RVV specs still contained 52 whitespace-separated matchers. Restored
+the dot in rvv_float (10), rvv_int_emit (12), rvv_mask_emit (14), rvv_misc
+(8) and rvv_widen (8). No operands or expected bytes changed.
+
+The census guard now reports V7_MISSING_DOT for a detached to_* call after
+a balanced expectation on the same line. Its 24 fixtures passed, including
+nested calls, quoted delimiters and valid statement-form controls.
+Scanning the five files before and after the edits reported 52 findings and
+zero respectively. A static calculation using the emitter arguments and
+little-endian field layout agreed with all 52 comparisons. This checks the
+existing encoder contract only. The self-hosted Simple executable was
+unavailable, so these specs still need an execution run. The wider census
+remains open.
