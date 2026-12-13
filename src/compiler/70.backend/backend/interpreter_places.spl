@@ -16,6 +16,19 @@ use compiler.backend.interpreter.{
     interp_enum_discriminant_raw
 }
 
+# Depth of receiver write-backs in progress (write_back of a mutating method
+# such as `self.f.push(x)`). A plain `fn` frame may then rebind its local
+# `self` copy; it is never published to the caller. A direct `self.f = v`
+# outside a `me` frame is not a write-back and stays refused.
+var _interp_receiver_write_back_depth: i64 = 0
+
+fn interp_receiver_write_back_enter():
+    _interp_receiver_write_back_depth = _interp_receiver_write_back_depth + 1
+
+fn interp_receiver_write_back_exit():
+    if _interp_receiver_write_back_depth > 0:
+        _interp_receiver_write_back_depth = _interp_receiver_write_back_depth - 1
+
 fn _interp_index_elems(elems: [Value], i: i64, oob_message: text, span: Span) -> Result<Value, BackendError>:
     """Bounds-checked element read. `elems` is a parameter so the caller's
     array is not copied (a typed `val` rebind of a place copies it)."""
@@ -691,7 +704,8 @@ impl InterpreterBackendImpl:
         if name == "":
             return self.assign_compound_place(place, None, value, ctx, span)
         # Only a me frame publishes the new receiver to its caller.
-        if (name == "self" or name == "me") and ctx.env.resolve_binding("<me:struct>").scope_index < 0:
+        if (name == "self" or name == "me") and _interp_receiver_write_back_depth == 0 and
+                ctx.env.resolve_binding("<me:struct>").scope_index < 0:
             return Err(BackendError.not_implemented("struct field assignment through self is not written back to the caller"))
         val binding: ResolvedBinding = ctx.env.resolve_binding(name)
         if val cur_v = binding.value:
