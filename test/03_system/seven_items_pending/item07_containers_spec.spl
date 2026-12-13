@@ -11,7 +11,7 @@ use std.nogc_sync_mut.src.collections.adaptive_text_set.{
     AdaptiveSetAlgorithm, AdaptiveSetAttribute, AdaptiveSetProfile, AdaptiveSetWorkloadProfile,
     AdaptiveTextSet, adaptive_set_clear_feedback
 }
-use app.optimize.collection_plan_cli.{collection_plan_source_sites, collection_plan_explain_file}
+use app.optimize.collection_plan_cli.{CollectionPlanSourceSite, collection_plan_source_sites, collection_plan_explain_file}
 use app.io.collection_profile_run.{collection_run_options, collection_run_publish}
 use app.optimize.sprof_collection_profile.{
     sprof_serialize_collection_profile, sprof_load_collection_profile_text,
@@ -127,9 +127,13 @@ fn _ac06_replay(codes: [i64], op_keys: [i64], op_values: [i64], first: i64) -> i
         _ac06_check(map, keys, values)
     codes.len()
 
-# Source-derived identity of the single attributed site in a program.
+# The planner view (site identity and declared attribute) of the single
+# attributed site in a program.
+fn _i07_plan(source_path: text) -> CollectionPlanSourceSite:
+    collection_plan_source_sites(file_read(source_path), source_path).unwrap()[0]
+
 fn _i07_site(source_path: text) -> text:
-    collection_plan_source_sites(file_read(source_path), source_path).unwrap()[0].site_id
+    _i07_plan(source_path).site_id
 
 # The runtime form of a source-attributed declaration: the attribute is applied
 # at the site, and any installed prior workload for that site is consumed.
@@ -202,6 +206,7 @@ describe "Umbrella container feedback execution":
         step("Arrange: The same auto-attributed program and exact site identities have two measured workloads A/B with justified different choices; record real collection metrics.")
         val source_path = "test/fixtures/profile_switchable/two_workload_probe.spl"
         val site = _i07_site(source_path)
+        val attribute = _i07_plan(source_path).attribute
         val identity = sprof_source_module_identity(source_path)
         val root = get_temp_dir() + "/simple_item07_ac02_{time_now_unix_micros()}"
         expect(dir_create(root, true)).to_be(true)
@@ -213,7 +218,7 @@ describe "Umbrella container feedback execution":
         var second_initial: [AdaptiveSetAlgorithm] = []
         for w in 0..workloads.len():
             adaptive_set_clear_feedback()
-            var first = _i07_set(site, "auto")
+            var first = _i07_set(site, attribute)
             val first_results = _i07_workload(first, item_counts[w], lookup_counts[w])
             val profile_path = root + "/{workloads[w]}.sprof"
             val options = collection_run_options(["app.spl", "--collection-profile-out={profile_path}", "--collection-workload={workloads[w]}", "--collection-target=t"])
@@ -222,7 +227,7 @@ describe "Umbrella container feedback execution":
             expect(collection_run_publish(options, identity, _i07_rows(snapshot))).to_be(true)
             val body = file_read(profile_path)
             expect(sprof_load_and_install_collection_feedback_text(body, identity, workloads[w], "t")).to_be(true)
-            var second = _i07_set(site, "auto")
+            var second = _i07_set(site, attribute)
             second_initial.push(second.selected_algorithm())
             val second_results = _i07_workload(second, item_counts[w], lookup_counts[w])
             expect(second_results.trace).to_equal(first_results.trace)
@@ -243,7 +248,7 @@ describe "Umbrella container feedback execution":
         val hotspot_only = "header;schema=sprof-v2;module={identity};workload=hot\nfunction;key=main;count=100000"
         expect(sprof_load_collection_profile_text(hotspot_only, identity, "hot").samples.len()).to_equal(0)
         expect(sprof_load_and_install_collection_feedback_text(hotspot_only, identity, "hot", "t")).to_be(false)
-        var cold = _i07_set(site, "auto")
+        var cold = _i07_set(site, attribute)
         expect(cold.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Linear)
         val hotspot_path = root + "/hot.sprof"
         expect(file_write(hotspot_path, hotspot_only)).to_be(true)
@@ -260,9 +265,10 @@ describe "Umbrella container feedback execution":
         val source = file_read("test/fixtures/profile_switchable/two_workload_probe.spl")
         expect(file_write(source_path, source)).to_be(true)
         val site = _i07_site(source_path)
+        val attribute = _i07_plan(source_path).attribute
         val identity = sprof_source_module_identity(source_path)
         adaptive_set_clear_feedback()
-        var measured = _i07_set(site, "auto")
+        var measured = _i07_set(site, attribute)
         val reference = _i07_workload(measured, 40, 100)
         val profile_path = root + "/app.sprof"
         val options = collection_run_options(["app.spl", "--collection-profile-out={profile_path}", "--collection-workload=w", "--collection-target=t"])
@@ -279,7 +285,7 @@ describe "Umbrella container feedback execution":
         expect(explicit_report).to_contain("selected=ordered\n")
         expect(explicit_report).to_contain("evidence=source-attribute\n")
         expect(sprof_load_and_install_collection_feedback_text(body, identity, "w", "t")).to_be(true)
-        var explicit_set = _i07_set(site, "ordered")
+        var explicit_set = _i07_set(site, _i07_plan(source_path).attribute)
         val explicit_run = _i07_workload(explicit_set, 40, 100)
         expect(explicit_run.set.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Ordered)
         expect(explicit_run.trace).to_equal(reference.trace)
