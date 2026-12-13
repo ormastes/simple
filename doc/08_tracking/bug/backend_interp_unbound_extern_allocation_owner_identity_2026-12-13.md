@@ -38,3 +38,21 @@ interpreter's binding table.
 
 `interpreter_backend_index_store_owned_spec` runs past this call on a Stage 2 binary
 (the extern is bound to the allocator's real owner identity; no zero backfill).
+
+## Progress (2026-12-13, lane sub4-s2-me-receiver)
+
+The binding was added in `interpreter_run_abi.spl` on branch
+`work/sub4-s2-me-receiver-20261213` (`5fc67046a9b`). It forwards to the host
+`allocation_owner_key_v1()`, never a zero.
+
+Stage 2 `stage2_5fc6704` (sha256 `5283886b1a3527394376e614eb28b653854af8ae833e8537b6b8d590fdea0ce9`)
+gets past that call. `interpreter_mut_param_copyout_spec` then stops at the next unbound
+extern: `unbound extern function: rt_array_free (no runtime binding) at :38:8`
+(372 s, 5,961,248 KiB).
+
+`rt_array_free<T>` is declared in `20.hir/hir_lowering/module_surface_registry_index.spl:18`
+and `10.frontend/core/_ParserDecls/enum_module_body.spl:1565`. This is a class problem:
+the interpreted frontend and HIR declare explicit-free and ownership externs that the
+interpreter ABI table does not bind. Bind them as a set, with a census of the externs in
+the spec's module closure against the `interpreter_run_abi` table, rather than one per
+Stage 2 rebuild. Stays open.
