@@ -1,4 +1,5 @@
 use std.spec.*
+use app.test_runner_new.cover_admission.{cover_admitted_files, cover_append_failures}
 use std.common.perf.execution_metrics.{ResourcePresence}
 use app.test_runner.nogc_async_mut.test_runner_types.{TestFileResult, TestRunResult}
 use app.test_runner.nogc_sync_mut.test_db_record.{test_db_run_record_from_result, test_db_run_record_encode, test_db_run_record_decode}
@@ -45,3 +46,26 @@ describe "test-db run record":
         match test_db_run_record_decode("run\t1\t1\t0\t0\t0\t0\n"):
             case Ok(_): fail("headerless record was accepted")
             case Err(reason): expect(reason).to_contain("not a test-db run record")
+
+    it "keeps missing coverage out of per-test history without hiding real failures":
+        val mixed = cover_append_failures(_run(), ["rejected.spl"])
+        val record = test_db_run_record_from_result(mixed, 10, 20)
+        val restored = test_db_run_record_decode(test_db_run_record_encode(record)).unwrap()
+        expect(mixed.files.len()).to_equal(4)
+        expect(restored.files.len()).to_equal(3)
+        expect(restored.test_count.value).to_equal(3)
+        expect(restored.failed.value).to_equal(2)
+        expect(restored.files[0].status).to_equal("passed")
+        expect(restored.files[1].status).to_equal("failed")
+        expect(restored.files[2].status).to_equal("in_development")
+
+    it "keeps a fully rejected selection unsuccessful without creating test rows":
+        val paths = ["a.spl", "b.spl"]
+        expect(cover_admitted_files(paths, paths).len()).to_equal(0)
+        val empty = TestRunResult(files: [], total_passed: 0, total_failed: 0, total_skipped: 0,
+            total_pending: 0, total_timed_out: 0, total_duration_ms: 0, total_setup_ms: 0, total_cached: 0)
+        val rejected = cover_append_failures(empty, paths)
+        val record = test_db_run_record_from_result(rejected, 10, 20)
+        expect(rejected.is_ok()).to_equal(false)
+        expect(record.test_count.value).to_equal(0)
+        expect(record.files.len()).to_equal(0)
