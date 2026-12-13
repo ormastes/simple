@@ -1,7 +1,7 @@
 # Stage 2 `run` of a spec that imports the whole compiler peaks above 10 GB
 
 - **Id:** stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13
-- **Status:** open
+- **Status:** closed (2026-12-13, closure trim; see "Result")
 - **Severity:** P2 (breaks the 6 GB owner rule; such specs cannot run on Stage 2)
 - **Found:** 2026-12-13, lane sub4-s2-leak, as the residual of
   `stage2_interp_copyout_spec_segv_over_8g_2026-12-13` (closed for the
@@ -43,3 +43,105 @@ HIR) does not apply to `run`. That is why this bug is filed separately.
 
 `~/.claude/handover/sub4-20261213/leak_s2_copyout_spec.{log,time}`, and the
 `interpreter_backend_index_store_owned_spec` run in `leak_s2_summary.txt`.
+
+## Diagnosis (2026-12-13, lane sub4-s2-closure)
+
+Binary: Stage 2 `badde2e15245e4bf` (`stage2_d471afe`). Runs used
+`MemoryMax=10G`, `SIMPLE_PHASE_RSS=1`, and either `SIMPLE_MEM_SNAPSHOT_FILE`
+or a gdb launcher (`prof.py`, which breaks at the per-module lowering
+boundaries and reads VmRSS and `rt_heap_registry_count`).
+
+**The closure was the dominant term, and most of it was dead weight.**
+`imports_only.spl` has the spec's nine `use` lines and a trivial `main`.
+It lowers 802 modules: parse ends at 3.06 GB, HIR ends at 9.51 GB, and the
+run peaks at 10.50 GB (the cap) after 922 s. Two import edges pulled in
+code that no interpreter spec runs:
+
+- **`env.spl` → `backend_api` (286 modules).** `env.spl` imported
+  `backend_api.{Backend}` only to type `EvalContext.backend`. Every
+  constructor actually stores the interpreter there (`backend: self`,
+  `self.interp`), and nothing reads the field as a `CompilerBackend`.
+  `backend_api` imports `backend_helpers` and `codegen_factory`, which
+  bring in all of MIR lowering, the 48 `mir_opt` modules and the LLVM
+  backend. That is 103 `50.mir`, 56 `60.mir_opt` and 45 `70.backend`
+  modules, among others.
+- **The `compiler.core` facade (54 modules).** Nine HIR lowering files took
+  `decl_get_*`, `stmt_*`, `expr_*`, `TOK_*` and `int_to_str` from the
+  `compiler.core` package root. That root declares every frontend core
+  module, so it also brings in the 26-module legacy tree interpreter (with
+  `app.debug`, `units`, `testing.mock`). `lowering_helpers.spl` already
+  imported the same names from the leaf modules.
+
+**Per-module HIR retention is object count, not fragmentation.** On the
+296-module xray closure, gdb puts net retention at about 4.7M heap objects
+(about 1.2 GB, roughly 260 B of RSS per object in both the parse and HIR
+phases). The split:
+
+- the promoted, re-parsed `ParserModule` (`unstub_reparse`): 1.08M objects,
+  155 MB;
+- lowering (HIR bodies, symbol tables and memos): 3.84M objects net.
+
+Mass arrives in spikes. The median per-module RSS step is 56 KiB, but
+some single modules cost 35-153 MB on first touch.
+
+**The post-HIR jump is execution garbage, not setup.** The ownership check
+and interpreter index building together add 43 MB on xray. With a trivial
+`main`, xray's peak is 2.22 GB, against 5.6 GB with its 8 examples.
+
+## Fix
+
+- `bbaead236ca`: `EvalContext.backend` is typed `InterpreterBackendImpl`,
+  the type it actually holds, so the `backend_api` edge is gone. The edit
+  is in `env.spl`. It is two lines on line 13 and line 93, in a file another
+  lane is editing for aliasing.
+- `a6ae49afd00`: the nine HIR files import from
+  `compiler.core.{ast,ast_stmt,ast_expr,tokens,types}` instead of the
+  facade.
+- `7abf3afabf4`: the driver's `unstub_reparse` parses inside the per-file
+  HIR transient scope (`lower_retained_reparsed_source_v1`), as the streaming
+  and shard paths already do. The re-parsed AST now dies with the scope
+  instead of staying resident beside `ctx.modules[name]`. This is a compiled
+  change and needs a Stage 2 rebuild.
+
+The two import edits take effect on the existing binary, because `run`
+lowers the spec's closure from source.
+
+## Result (source fixes on Stage 2 `badde2e1`, before the rebuild)
+
+| run | modules | parse end | HIR end | peak | wall | terminal |
+|---|---|---|---|---|---|---|
+| `imports_only.spl`, base | 802 | 3.06 GB | 9.51 GB | 10,504,468 KiB (cap) | 922.6 s | `ok` |
+| `imports_only.spl`, `env.spl` edge cut | 516 | 2.06 GB | 4.92 GB | 5,108,228 KiB | 395.3 s | `ok` |
+| `interpreter_mut_param_copyout_spec`, `env.spl` edge cut | 516 | 2.06 GB | 4.92 GB | 6,334,116 KiB | 467.9 s | me-receiver refusal |
+| `interpreter_mut_param_copyout_spec`, both edges cut | 462 | 1.74 GB | 4.32 GB | **4,737,740 KiB** | 332.3 s | me-receiver refusal |
+| `interpreter_backend_index_store_owned_spec`, both edges cut | 462 | 1.76 GB | 4.34 GB | **5,896,868 KiB** | 308.6 s | me-receiver refusal |
+
+The terminal error is unchanged: `struct field assignment through self is
+not written back to the caller`, as on `76a9ee98`. Both specs now run under
+6 GB, and wall time falls by about 2.8x.
+
+Regressions on the seed (`bin/local/simple` `54d7f96f51a6733b`), same-binary
+A/B against the base sources, warm:
+
+| spec | base | fixed |
+|---|---|---|
+| xray | 8/8, 3.04 s, 335,772 KiB | 8/8, 3.13 s, 335,800 KiB |
+| alias | 2/2, 2.14 s, 336,112 KiB | 2/2, 2.03 s, 335,384 KiB |
+| item4 | 11/11, 2.23 s, 335,944 KiB | 11/11, 2.20 s, 336,108 KiB |
+| `interpreter_array_index_store_alias_direct_spec` | 9/9, 2.13 s, 334,868 KiB | 9/9, 2.12 s, 334,980 KiB |
+
+`stage3_hir_lowerer_reuse_contract_spec`, which pins the driver helper's
+text, passes 7/7 on the seed.
+
+**What this close does and does not cover.** It covers the two specs as they
+run today: they abort in their first example on the `me` struct-receiver
+refusal (`backend_interp_me_struct_receiver_no_copy_back_2026-12-13`). The
+peak above HIR end is that example's own interpreted work: +0.4 GB for the
+copy-out spec and +1.55 GB for the index-store spec. Once the me-receiver
+bug is fixed, the specs will run all their examples (50 and 4). Interpreter
+execution garbage is the remaining term (xray: +3.4 GB over 8 examples), so
+the 6 GB rule has to be re-measured then.
+
+Evidence: `~/.claude/handover/sub4-20261213/closure_rss/`.
+
+close_evidence reproducer=test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl prevention=test/01_unit/compiler/backend/interpreter_backend_index_store_owned_spec.spl stage2=badde2e15245e4bf peak_kib=5896868 limit=6GB
