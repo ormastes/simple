@@ -390,3 +390,14 @@ implementations with reduced platform types and a runtime UTF-8 adapter.
 Checks included Korean, accented and supplementary characters, empty and
 adjacent fields, cross-endian CRLF conversion and an out-of-range octet.
 Other scanner scopes remain open.
+
+## Bridge session keys and task IDs
+
+The bridge sanitizer collapsed both `/日本//café-a` and `/日本//café-b`
+to `-日本`. The task collector also cut through a multibyte character when
+removing the suffix from `café.task`. The bridge now collapses separators
+by character, and the collector uses byte lengths for substring offsets.
+
+Seven direct JIT cases covered both failures, supplementary characters,
+and ASCII controls. Two focused interpreter examples verified distinct
+session retrieval and explicit task ID precedence. Other scanner rows remain open.
