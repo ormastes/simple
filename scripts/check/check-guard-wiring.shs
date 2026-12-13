@@ -1154,6 +1154,10 @@ comm -23 "$WD/orphans" "$WD/optout" > "$WD/unjustified"
 # mean the baseline is lying about the tree, so both fail.
 comm -12 "$WD/optout" "$WD/reached" > "$WD/optout_now_wired"
 comm -23 "$WD/optout" "$WD/guards" > "$WD/optout_gone"
+# The reachability graph coalesces basenames. A second path with the same
+# name must not inherit the first guard's opt-out, including across trees.
+sed 's#.*/##' "$WD/guardpaths" | sort | uniq -d > "$WD/shared_names"
+comm -12 "$WD/optout" "$WD/shared_names" > "$WD/optout_ambiguous"
 
 : > "$WD/baseline"
 if [ -f "$BASELINE" ]; then
@@ -1184,6 +1188,7 @@ n_base_gone=$(wc -l < "$WD/baseline_gone" | tr -d ' ')
 n_unjust=$(wc -l < "$WD/unjustified" | tr -d ' ')
 n_wired_now=$(wc -l < "$WD/optout_now_wired" | tr -d ' ')
 n_gone=$(wc -l < "$WD/optout_gone" | tr -d ' ')
+n_ambiguous=$(wc -l < "$WD/optout_ambiguous" | tr -d ' ')
 n_noreason=$(wc -l < "$WD/optout_noreason" | tr -d ' ')
 
 echo "guard_total=$n_guards"
@@ -1271,6 +1276,16 @@ if [ "$n_base_wired" -gt 0 ] || [ "$n_base_gone" -gt 0 ]; then
     status=1
 fi
 
+if [ "$n_ambiguous" -gt 0 ]; then
+    echo "guard_wiring_ok=false"
+    echo "== opt-outs matching multiple guard paths =="
+    while IFS= read -r b; do
+        echo "ambiguous_optout=$b"
+    done < "$WD/optout_ambiguous"
+    echo "Give each exempt guard a unique basename or remove its opt-out and wire it."
+    status=1
+fi
+
 if [ "$n_noreason" -gt 0 ]; then
     echo "guard_wiring_ok=false"
     echo "== opt-out entries with no reason =="
@@ -1317,7 +1332,7 @@ fi
 if [ "$status" -ne 0 ]; then
     echo "check-guard-wiring: FAIL — $n_guards guard(s) checked, $n_unjust_new NEW unwired" \
          "($n_baselined baselined as known debt)," \
-         "$((n_wired_now + n_gone + n_noreason + n_base_wired + n_base_gone)) stale/bad baseline or opt-out line(s)," \
+         "$((n_wired_now + n_gone + n_noreason + n_ambiguous + n_base_wired + n_base_gone)) stale/bad baseline or opt-out line(s)," \
          "$n_badhooks copied hook(s)"
     exit 1
 fi
