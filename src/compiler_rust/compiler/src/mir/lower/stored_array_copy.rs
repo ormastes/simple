@@ -355,6 +355,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     fn scan_list(&self, list: &[HirStmt], r: usize, probe: Probe<'_>) -> bool {
         for stmt in list {
             let rebinds = match stmt {
+                // `val n = h` binding a holder alias STARTS `n`'s life as a holder
+                // (`holder_names`), so it does not end the scan for `n`.
+                HirStmt::Let { value: Some(v), .. } if matches!(v.kind, HirExprKind::Local(_)) => false,
                 HirStmt::Let { local_index, .. } => *local_index == r,
                 HirStmt::Assign { target, .. } => matches!(target.kind, HirExprKind::Local(t) if t == r),
                 _ => false,
