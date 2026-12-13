@@ -455,3 +455,22 @@ with the 100/101-pair boundary, three lazy import checks and four existing
 UTF-8 diagnostic and query cases. These compiler-library interpreter runs
 used an unavailable SIMPLE_BINARY to isolate editing from post-edit checks.
 Native diagnostics and stdio verification remain under TODO 1267.
+
+## 2026-12-14 — Native interface dependency slices
+
+The last dot of `東京.資料.Icon` is at byte 13 but character 5. The
+extractor used the byte position in a character slice, lost the binding
+and treated the import as affecting every consumer. On the parent branch,
+changing only the package changed the interface digest of a function
+returning `i64` even though it never referenced `Icon`.
+
+The scanner now visits bytes for ASCII delimiters and identifier runs and
+uses byte offsets for substring extraction. The separate non-ASCII fallback
+and seven mixed-unit baseline rows were removed. The identifier alphabet
+is unchanged.
+
+The compiler-library interpreter confirmed that re-pointing the import now
+changes a dependent digest and preserves the unrelated digest. It also
+passed the grouped import, alias, visibility, multiline string, trailing
+attribute and five existing interface-index cases. Native build qualification
+remains under TODO 1267.
