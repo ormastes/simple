@@ -351,3 +351,19 @@ a scoped `test/` corpus) and then wire it into `code-idiom-gates.yml`;
   - `sh scripts/check/check-vacuous-specs.shs --selftest` -> `PASS — selftest only, 22 fixtures checked, 0 flagged in corpus`.
   - `test/01_unit/app/tooling/command_dispatch_spec.spl` -> `144 total, 144 passed, 0 failed`.
 - `check-vacuous-specs.shs` still exits 0 unconditionally on corpus scan and remains unwired; sections 2+ of `command_dispatch_spec.spl` and V0 baseline ratchet remain open.
+
+## 2026-12-14 release branch update
+
+The code-idiom workflow runs `check-vacuous-specs.shs --range BASE..HEAD`
+on committed changes under `test/`. A new spec without assertions or a spec
+that loses its last assertion fails. Existing V0 files can be edited without
+introducing a second frozen inventory. Other lexical findings remain advisory.
+Use `--root DIR` to enforce V0 across a directory or add `--report-only`
+for a census. A missing corpus or unreadable revision remains an error.
+
+The range fixture covers committed and working-tree differences, new and
+existing findings, deletion, empty files and incomplete scans. All 144
+command-dispatch examples passed in the compiler-library interpreter.
+Replacing the production daemon fallback with the test runner path in a
+temporary copy failed the new route assertion. TODO 1264 covers the remaining
+literal-only blocks and legacy V0 triage.
