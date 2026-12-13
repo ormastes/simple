@@ -209,6 +209,10 @@ fn find_project_root_hint(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn native_single_file_project_hint(source_path: &Path) -> Option<PathBuf> {
+    single_file_hint_with_lookup(source_path, find_project_root_hint)
+}
+
+fn single_file_hint_with_lookup(source_path: &Path, lookup: impl Fn(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
     let normalized = if source_path.is_absolute() {
         source_path.to_path_buf()
     } else {
@@ -217,11 +221,11 @@ pub fn native_single_file_project_hint(source_path: &Path) -> Option<PathBuf> {
     if !normalized.starts_with(std::env::temp_dir()) {
         return None;
     }
-    if find_project_root_hint(source_path).is_some() {
+    if lookup(source_path).is_some() {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    find_project_root_hint(&cwd)
+    lookup(&cwd)
 }
 
 fn runtime_bundle_env_requests_removed_hosted() -> bool {
@@ -1341,19 +1345,27 @@ mod tests {
         runtime_bundle_env_lock_for_tests as runtime_bundle_env_lock, single_file_prefers_runtime_only,
     };
     use crate::linker::NativeBinaryOptions;
-    use simple_common::target::{Target, TargetArch, TargetOS};
+    use simple_common::target::{LinkerFlavor, Target, TargetArch, TargetOS};
 
     #[test]
     fn native_single_file_project_hint_only_applies_to_temp_sources() {
         let cwd_root = find_project_root_hint(&std::env::current_dir().expect("cwd")).expect("project root hint");
-        let temp_source = std::env::temp_dir().join("simple_native_probe_hint_test.spl");
+        let fixture = tempfile::tempdir().unwrap();
+        let temp_source = fixture.path().join("probe.spl");
         let external_source = std::env::current_dir().expect("cwd").join("outside-project.spl");
 
-        let temp_hint = native_single_file_project_hint(&temp_source);
+        // TEMP may itself be inside a project. Isolate only the external
+        // source lookup while leaving the cwd project discovery intact.
+        let temp_hint = super::single_file_hint_with_lookup(&temp_source, |path| {
+            find_project_root_hint(path).filter(|root| !path.starts_with(fixture.path()) || root.starts_with(fixture.path()))
+        });
         let external_hint = native_single_file_project_hint(&external_source);
 
         assert_eq!(temp_hint.as_deref(), Some(cwd_root.as_path()));
         assert!(external_hint.is_none());
+
+        std::fs::create_dir(fixture.path().join("src")).unwrap();
+        assert!(native_single_file_project_hint(&temp_source).is_none());
     }
 
     #[test]
@@ -1631,15 +1643,44 @@ mod tests {
         assert!(format!("{err}").contains("unsupported payload version"), "{err}");
     }
 
+    // Native parity tests run the result on this machine. MSYSTEM may
+    // select GNU tools even when Cargo built the runtime for MSVC.
+    fn parity_target(mut host: Target, build_abi: LinkerFlavor) -> Target {
+        if host.os == TargetOS::Windows && host.linker_flavor() != build_abi {
+            host.linker_flavor_hint = Some(build_abi);
+        }
+        host
+    }
+
+    #[test]
+    fn native_parity_targets_follow_windows_build_abi() {
+        for (ambient, built) in [
+            (LinkerFlavor::Gnu, LinkerFlavor::Msvc),
+            (LinkerFlavor::Msvc, LinkerFlavor::Gnu),
+        ] {
+            let windows = Target {
+                os: TargetOS::Windows,
+                linker_flavor_hint: Some(ambient),
+                ..Target::host()
+            };
+            assert_eq!(parity_target(windows, built).linker_flavor(), built);
+            assert_eq!(parity_target(windows, ambient), windows);
+        }
+    }
+
     /// Build `source` as a standalone native binary, run it, return stdout.
     fn native_stdout(source: &str) -> String {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("parity.spl");
         let bin = dir.path().join("parity.bin");
         std::fs::write(&src, source).unwrap();
+        let build_abi = if cfg!(target_env = "gnu") { LinkerFlavor::Gnu } else { LinkerFlavor::Msvc };
+        let target = parity_target(Target::host(), build_abi);
+        let options = NativeBinaryOptions::for_native_executable().output(&bin);
+        let options = if target == options.target { options } else { options.target(target) };
         crate::CompilerPipeline::new()
             .unwrap()
-            .compile_file_to_native_binary(&src, &bin, None)
+            .compile_file_to_native_binary(&src, &bin, Some(options))
             .expect("native build");
         let out = std::process::Command::new(&bin).output().expect("run native binary");
         assert!(out.status.success(), "native binary failed: {:?}", out);
