@@ -664,3 +664,13 @@ One further note for whoever owns the CI job: `require_report_key` uses `rg`
 (ripgrep). If a runner lacks it the gate fails loudly (`rg` exits 127, the
 negated test adds a failure) rather than silently passing, so this is a visible
 red, not a new fail-open.
+
+## 2026-12-13 GUI widget rendering fixture coverage
+
+Required CI now checks widget coverage and includes the referenced inputs
+in its sparse checkout. Previously an empty widget inventory reported a
+pass with zero widget kinds. The guard now compares declared variants with
+their wire mappings. An empty inventory is an error, and incomplete or
+duplicate mappings fail. The workflow commands checked 43 real widgets and
+four negative controls in an isolated fixture tree. This covers static HTML
+and rendering fixtures. Other exemptions remain open.
