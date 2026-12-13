@@ -431,3 +431,16 @@ not qualify full source export. A matching self-hosted CLI was unavailable.
 The unit graph showed no new upward imports. The two new forward edges
 to c-tools and c-semantics are declared. Unrelated graph and inventory
 drift remains outside this change.
+
+## 2026-12-14 Startup, trait and evidence guard coverage
+
+TODO 1277 now has 19 findings outside the unchanged baseline. The live
+trait guard counted 3214 nonempty compiler files. Caret checked 19 push
+scripts. The dedicated-host structural check read 231 backend files and
+both CRT variants while keeping the Stage 4 stdout marker intact.
+
+Sixteen isolated controls covered partial traversal, spaced paths, empty
+inventories and negative wiring cases. The Linux diagnostic adapter checked
+six bundles, the matrix collector rejected the specific missing FreeBSD
+owner, and all nine retention scenarios passed. These are host tests.
+They do not establish guest execution or rendered output.
