@@ -1,0 +1,51 @@
+use std.spec.*
+use common.c_parser.c_lexer.{c_tokenize}
+
+describe "C header lexer":
+    it "distinguishes declaration keywords from identifier prefixes":
+        val tokens = c_tokenize("struct class union enum typedef unsigned signed public private protected struct2")
+        var kinds: [text] = []
+        for token in tokens:
+            kinds.push(token.kind)
+        expect(kinds).to_equal(["kw_struct", "kw_class", "kw_union", "kw_enum", "kw_typedef",
+            "kw_unsigned", "kw_signed", "kw_public", "kw_private", "kw_protected", "ident"])
+
+    it "skips both comment forms without splitting Unicode identifiers":
+        val tokens = c_tokenize("/* 前 */名_2// 😀\n*π;")
+        expect(tokens.len()).to_equal(4)
+        expect(tokens[0].value).to_equal("名_2")
+        expect(tokens[1].kind).to_equal("*")
+        expect(tokens[2].value).to_equal("π")
+        expect(tokens[3].value).to_equal(";")
+
+    it "keeps directive bodies together across CRLF and LF continuations":
+        val tokens = c_tokenize("# define SIZE 1 + \\\r\n2\n#include \\\n<api.h>\nint")
+        expect(tokens.len()).to_equal(3)
+        expect(tokens[0].kind).to_equal("pp_define")
+        expect(tokens[0].value).to_equal("SIZE 1 + 2")
+        expect(tokens[1].kind).to_equal("pp_include")
+        expect(tokens[1].value).to_equal("<api.h>")
+        expect(tokens[2].value).to_equal("int")
+
+    it "normalizes the hexadecimal prefix and leaves neighboring punctuation alone":
+        val tokens = c_tokenize("0XAf,0x03/12")
+        expect(tokens[0].kind).to_equal("number")
+        expect(tokens[0].value).to_equal("0xAf")
+        expect(tokens[2].value).to_equal("0x03")
+        expect(tokens[3].kind).to_equal("/")
+        expect(tokens[4].value).to_equal("12")
+
+    it "preserves escaped quotes and comment markers inside literals":
+        val tokens = c_tokenize("\"東\\\"//\" '\\n'")
+        expect(tokens.len()).to_equal(2)
+        expect(tokens[0].kind).to_equal("string")
+        expect(tokens[0].value).to_equal("\"東\\\"//\"")
+        expect(tokens[1].kind).to_equal("char")
+        expect(tokens[1].value).to_equal("'\\n'")
+
+    it "reports missing digits, empty characters and unterminated literals or comments":
+        val tokens = c_tokenize("0X '' 'x\n\"字\n/*未完")
+        expect(tokens.len()).to_equal(5)
+        for token in tokens:
+            expect(token.kind).to_equal("error")
+        expect(tokens[4].value).to_equal("/*未完")

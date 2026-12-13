@@ -43,30 +43,25 @@ import_c_match_spec -> std
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 1 line folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_name_match.spl")
-expect(src.contains("fn normalize_c_name(name: text) -> text")).to_equal(true)
-expect(src.contains("ch != \"_\"")).to_equal(true)
-expect(src.contains("ch != \"-\"")).to_equal(true)
+expect(normalize_c_name("Packet_ID-2")).to_equal("packetid2")
 ```
 
 </details>
 
-#### lowercases via char_code_at + 32
+#### lowercases ASCII letters around Unicode text
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 3 lines folded for reproduction.
+Runnable source: 1 line folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_name_match.spl")
-expect(src.contains("ch >= \"A\" and ch <= \"Z\"")).to_equal(true)
-expect(src.contains("code + 32")).to_equal(true)
+expect(normalize_c_name("A文Z")).to_equal("a文z")
 ```
 
 </details>
@@ -82,8 +77,8 @@ Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_name_match.spl")
-expect(src.contains("normalize_c_name(simple_name) == normalize_c_name(c_name)")).to_equal(true)
+expect(c_names_match("pkt_len", "PktLen")).to_equal(true)
+expect(c_names_match("pkt_len", "PktID")).to_equal(false)
 ```
 
 </details>
@@ -97,8 +92,8 @@ Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val src = read_text("src/lib/common/c_parser/c_name_match.spl")
-expect(src.contains("simple_name == c_name")).to_equal(true)
+expect(c_names_match_strict("PktLen", "PktLen")).to_equal(true)
+expect(c_names_match_strict("pkt_len", "PktLen")).to_equal(false)
 ```
 
 </details>
