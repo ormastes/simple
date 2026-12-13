@@ -444,3 +444,18 @@ inventories and negative wiring cases. The Linux diagnostic adapter checked
 six bundles, the matrix collector rejected the specific missing FreeBSD
 owner, and all nine retention scenarios passed. These are host tests.
 They do not establish guest execution or rendered output.
+
+## 2026-12-14 Structural mutations, source scanning and link evidence
+
+TODO 1277 now tracks 13 findings outside the existing baseline. The M3
+suite rejected 25 mutations and the reverse-reference suite rejected 14.
+The checks follow the current parse support owner, conditional path
+comparison and indexed SCC publisher. Both suites require a rejection
+status of 1 and count only mutations that actually changed the source.
+
+Three controls covered unexpected checker exits and duplicate line cursors
+in one scanner. The host allocation model passed for two distinct scanners.
+Four SCV driver controls covered empty expectations and partial command
+results. Seven font inventory controls stopped at compiler invocation.
+Six link-plan controls used compiled fixture objects. Full SCV execution,
+font raster parity and live GPU execution were outside these controls.
