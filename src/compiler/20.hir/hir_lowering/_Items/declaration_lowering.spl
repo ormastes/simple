@@ -200,9 +200,33 @@ impl HirLowering:
         val saved_fn_prescan_parameters = self.prescan_type_parameters
         var type_params: [HirTypeParam] = []
         var tpi = 0
+        val direct = not fn_.is_method and not fn_.is_static and not fn_.is_extern
         while tpi < fn_.type_params.len():
-            type_params = type_params.push(self.lower_type_param(fn_.type_params[tpi]))
+            type_params = type_params.push(self.lower_type_param(fn_.type_params[tpi], direct))
             tpi = tpi + 1
+        # Resolve the RHS only after all binders are in scope (I: Iter<Item=T>, T).
+        # Use the actual trait symbol, since erased builtin bounds shift indices.
+        if direct:
+            for index in 0..fn_.type_params.len():
+                val formal: ParserTypeParam = fn_.type_params[index]
+                if formal.associated_bindings.len() == 0: continue
+                var lowered: HirTypeParam = type_params[index]
+                var equalities: [HirAssociatedBinding] = []
+                for binding in formal.associated_bindings:
+                    if binding.bound_index < 0 or binding.bound_index >= formal.bounds.len():
+                        self.error("invalid associated type bound index", formal.span)
+                        continue
+                    val owner = self.lower_type(formal.bounds[binding.bound_index])
+                    match owner.kind:
+                        case HirTypeKind.Named(trait_id, args):
+                            if args.len() != 0:
+                                self.error("parameterized trait equality requires argument-aware solver admission", formal.span)
+                                continue
+                            equalities.push(HirAssociatedBinding(trait_symbol: trait_id, member: binding.member,
+                                target: self.lower_type(binding.target)))
+                        case _: self.error("associated type equality requires a named trait", formal.span)
+                lowered.associated_bindings = equalities
+                type_params[index] = lowered
         if bootstrap_diag:
             eprint("[hir-lower] lower_function:type_params {fn_.name}")
 
