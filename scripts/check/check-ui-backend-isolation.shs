@@ -80,7 +80,6 @@ EXCLUDE_GLOBS="--glob !**/vendor/** --glob !**/node_modules/** --glob !src/app/i
 UI_INCLUDE_GLOBS="--glob **/ui/**/*.spl --glob **/gui*.spl --glob **/*_gui.spl --glob **/wm_*.spl --glob **/*_wm.spl --glob **/render*/**/*.spl --glob **/*render*.spl --glob **/*backend*.spl"
 
 RT_PATTERN='(extern\s+fn\s+rt_[a-z0-9_]+|\brt_[a-z0-9_]+\s*\()'
-BACKEND_PATTERN='\b(MetalBackend|VulkanBackend|DirectXBackend|SoftwareBackend)\s*\('
 
 # Post-filter for the rg passes above. rg cannot tell a comment from code, so a
 # candidate line is re-checked after its `#`-comment tail is removed. A `#`
@@ -127,12 +126,33 @@ run_selftest() {
     _st_dir=$(mktemp -d) || return 2
     mkdir -p "$_st_dir/ui" || { rm -rf "$_st_dir"; return 2; }
     printf 'pub fn rt_selftest_local() -> i64:\n    1\nfn call_local() -> i64:\n    rt_selftest_local()\n' > "$_st_dir/ui/local.spl"
+    cat >"$_st_dir/ui/prose.spl" <<'PROSE'
+fn present():
+    """Present via VulkanBackend (honest
+    device readback) or SoftwareBackend (CPU).
+    MetalBackend() is an example.""" # """ DirectXBackend()
+    1
+PROSE
     if _st_local_output=$(sh "$0" --scan-dir "$_st_dir" 2>&1); then
         _st_local_rc=0
     else
         _st_local_rc=$?
     fi
     printf 'extern fn rt_selftest_backend() -> i64\nfn call_backend() -> i64:\n    rt_selftest_backend()\n' > "$_st_dir/ui/local.spl"
+    cat >"$_st_dir/ui/interpolation.spl" <<'INTERPOLATION'
+fn build():
+    """Show # {VulkanBackend()}"""
+INTERPOLATION
+    cat >"$_st_dir/ui/trailing.spl" <<'TRAILING'
+fn build():
+    """Description
+    ends here."""; SoftwareBackend()
+TRAILING
+    cat >"$_st_dir/ui/following.spl" <<'FOLLOWING'
+fn build():
+    """Description.""" # """
+    DirectXBackend()
+FOLLOWING
     if _st_backend_output=$(sh "$0" --scan-dir "$_st_dir" 2>&1); then
         _st_backend_rc=0
     else
@@ -164,6 +184,12 @@ STUB
             *) echo "selftest: $_st_case must report ERROR, got $_st_rc: $_st_output" >&2; _st_failed=1 ;;
         esac
     done
+    for name in interpolation trailing following; do
+        case "$_st_backend_output" in
+            *"ui_backend_isolation_new_violation=BACKEND:$_st_dir/ui/$name.spl"*) ;;
+            *) echo "selftest: backend construction missed in $name.spl" >&2; _st_failed=1 ;;
+        esac
+    done
     rm -rf "$_st_dir"
     if [ "$_st_local_rc" -ne 0 ]; then
         echo "selftest: local Simple rt_* definition/call must PASS, got rc=$_st_local_rc output='$_st_local_output'" >&2
@@ -179,7 +205,7 @@ STUB
         esac
     fi
     [ "$_st_failed" -eq 0 ] || return 1
-    echo "PASS — check-ui-backend-isolation: selftest 5/5 fixtures correct"
+    echo "PASS — check-ui-backend-isolation: selftest 9/9 fixtures correct"
 }
 
 UPDATE_BASELINE=0
@@ -260,7 +286,6 @@ else
     tr '\n' '\0' <"$tmp_dir/selected" >"$ui_files" || scan_error "path conversion failed"
     scanner=grep
     RT_PATTERN=$CODE_RT_RE
-    BACKEND_PATTERN=$CODE_BACKEND_RE
 fi
 [ -s "$ui_files" ] || scan_error "no eligible UI files under $*"
 tr -cd '\0' <"$ui_files" >"$tmp_dir/count" || scan_error "inventory count failed"
@@ -283,7 +308,50 @@ search_ui() {
     code_only "$2" <"$tmp_dir/hits" >"$3" || scan_error "code filtering failed"
 }
 search_ui "$RT_PATTERN" "$CODE_RT_RE" "$raw_rt_hits"
-search_ui "$BACKEND_PATTERN" "$CODE_BACKEND_RE" "$backend_hits"
+# Constructor matches need the opening and closing lines even when neither
+# mentions a backend. Read in file order and mask only standalone docstring
+# prose. Keep expressions between braces and code after a closing delimiter.
+xargs -0 awk -v pat="$CODE_BACKEND_RE" '
+    FNR == 1 { triple = 0; doc = 0; braces = 0 }
+    !index($0, "\"\"\"") && !doc && $0 !~ pat { next }
+    {
+        code = ""
+        quote = ""
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            if (quote != "") {
+                code = code c
+                if (c == "\\") { i++; code = code substr($0, i, 1) }
+                else if (c == quote) quote = ""
+                continue
+            }
+            if (substr($0, i, 3) == "\"\"\"") {
+                triple = !triple
+                doc = triple && code ~ /^[[:blank:]]*$/
+                braces = 0
+                code = code " "
+                i += 2
+                continue
+            }
+            if (triple && !braces) {
+                if (c == "\\" || substr($0, i, 2) == "{{") { i++; continue }
+                if (c == "{") braces++
+                else if (doc) continue
+            } else {
+                if (c == "#") break
+                if (c == "\"" || c == "\047") quote = c
+                if (braces && c == "{") braces++
+                if (braces && c == "}") braces--
+            }
+            code = code c
+        }
+        if (code ~ pat) {
+            path = FILENAME
+            gsub(/\\/, "/", path)
+            print path ":" FNR ":" $0
+        }
+    }
+' <"$ui_files" >"$backend_hits" || scan_error "backend scan failed"
 
 # An rt_* call is a backend bypass only when an extern declaration owns the
 # symbol. Index declarations from the source tree and any fixture scan root;

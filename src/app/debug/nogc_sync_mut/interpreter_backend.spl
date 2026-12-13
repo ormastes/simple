@@ -5,15 +5,12 @@
 
 use compiler.core.{String, Result, Bool}
 use std.nogc_sync_mut.debug.coordinator.{DebugBackend, FrameInfo, VarInfo, LocationInfo}
-use std.nogc_sync_mut.io.debug_stubs.{
-    rt_debug_set_active, rt_debug_add_breakpoint_at, rt_debug_remove_breakpoint_at,
-    rt_debug_remove_all_breakpoints, rt_debug_set_step_mode_val,
-    rt_debug_continue_exec, rt_debug_pause_exec, rt_debug_stack_trace_lines,
-    rt_debug_local_vars, rt_debug_get_current_file, rt_debug_get_current_line
+use std.nogc_sync_mut.sffi.cli.{cli_run_file}
+use lib.nogc_sync_mut.io.debug_state.{
+    ds_set_active, ds_add_breakpoint, ds_remove_breakpoint,
+    ds_remove_all_breakpoints, ds_set_step_mode, ds_continue_exec, ds_pause_exec,
+    ds_stack_trace, ds_local_vars, ds_get_current_file, ds_get_current_line
 }
-
-@unsafe(reason: "raw CLI path/argument-array execution status ABI", capabilities: [ffi])
-extern fn rt_cli_run_file(path: String, args: [String], debug: Bool, verbose: Bool) -> i64
 
 # Interpreter debug backend
 class InterpreterBackend:
@@ -36,59 +33,58 @@ impl DebugBackend for InterpreterBackend:
         self.program_path = program_path
         self.args = args
         self.attached = true
-        rt_debug_set_active(true)
+        ds_set_active(true)
         Ok(())
 
     me detach() -> Result<(), String>:
-        rt_debug_set_active(false)
-        rt_debug_remove_all_breakpoints()
+        ds_set_active(false)
+        ds_remove_all_breakpoints()
         self.attached = false
         Ok(())
 
     fn run() -> Result<(), String>:
         if not self.attached:
             return Err("Not attached to a program")
-        rt_debug_set_active(true)
+        ds_set_active(true)
         # The interpreter will check debug hooks via should_stop()
         # on each statement execution.
-        val status = unsafe(capabilities: [ffi]):
-            rt_cli_run_file(self.program_path, self.args, true, false)
+        val status = cli_run_file(self.program_path, self.args, true, false)
         if status != 0:
             return Err("interpreter debug run failed")
         Ok(())
 
     fn pause() -> Result<(), String>:
-        rt_debug_pause_exec()
+        ds_pause_exec()
         Ok(())
 
     fn resume() -> Result<(), String>:
-        rt_debug_continue_exec()
+        ds_continue_exec()
         Ok(())
 
     fn step_over() -> Result<(), String>:
-        rt_debug_set_step_mode_val(1)  # StepOver
+        ds_set_step_mode(1)  # StepOver
         Ok(())
 
     fn step_in() -> Result<(), String>:
-        rt_debug_set_step_mode_val(2)  # StepIn
+        ds_set_step_mode(2)  # StepIn
         Ok(())
 
     fn step_out() -> Result<(), String>:
-        rt_debug_set_step_mode_val(3)  # StepOut
+        ds_set_step_mode(3)  # StepOut
         Ok(())
 
     me add_breakpoint(file: String, line: Int) -> Result<Int, String>:
-        val bp_id = rt_debug_add_breakpoint_at(file, line)
+        val bp_id = ds_add_breakpoint(file, line)
         if bp_id <= 0:
             return Err("debug breakpoint rejected")
         Ok(bp_id)
 
     me remove_breakpoint(file: String, line: Int) -> Result<(), String>:
-        rt_debug_remove_breakpoint_at(file, line)
+        ds_remove_breakpoint(file, line)
         Ok(())
 
     fn stack_trace() -> Result<[FrameInfo], String>:
-        val raw_frames = rt_debug_stack_trace_lines()
+        val raw_frames = ds_stack_trace()
         var frames: [FrameInfo] = []
         var idx = 0
         for raw in raw_frames:
@@ -98,7 +94,7 @@ impl DebugBackend for InterpreterBackend:
         Ok(frames)
 
     fn locals() -> Result<[VarInfo], String>:
-        val raw_locals = rt_debug_local_vars()
+        val raw_locals = ds_local_vars()
         var vars: [VarInfo] = []
         for raw in raw_locals:
             # Format: "name = value : type"
@@ -117,7 +113,7 @@ impl DebugBackend for InterpreterBackend:
     fn evaluate(expr: String) -> Result<String, String>:
         if not self.attached:
             return Err("not attached — cannot evaluate expressions")
-        val locals = rt_debug_local_vars()
+        val locals = ds_local_vars()
         for local in locals:
             val parts = local.split(" = ")
             if parts.len() >= 2 and parts[0] == expr:
@@ -125,6 +121,6 @@ impl DebugBackend for InterpreterBackend:
         Err("expression eval requires compiled mode or GDB backend")
 
     fn current_location() -> Result<LocationInfo, String>:
-        val file = rt_debug_get_current_file()
-        val line = rt_debug_get_current_line()
+        val file = ds_get_current_file()
+        val line = ds_get_current_line()
         Ok(LocationInfo.at(file, line, ""))
