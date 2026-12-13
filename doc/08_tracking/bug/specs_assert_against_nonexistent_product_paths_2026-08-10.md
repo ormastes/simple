@@ -410,3 +410,20 @@ Of the nine previously failing examples, seven reported unresolved
 case). A direct owner module probe saw a ready provider and a positive mutex,
 while an explicit import reported the missing module variable
 `_DBFS_DEVICE_OWNER_MUTEX`. The separate root mount returned a mount error.
+
+## 2026-12-13 SOSIX I/O consumers
+
+The x86 runtime HAL boundary spec concatenated a read of the retired
+`src/os/sosix/io.spl` into a negative check. It now includes `io_state.spl`
+and `io_compat.spl` alongside `io_rw.spl`. A separate SOSIX spec requires
+positive evidence from each file and checks the original raw-call exclusions.
+
+The Linux interpreter library reported 3/3 passing examples on current
+sources. A temporary tree removed the state owner, changed the console
+write call, and introduced a raw port declaration in the compatibility
+wrapper. All three examples failed as intended.
+
+The original in-development x86 spec reported 2/5 before the path edit.
+The CPU modules still declare raw CR3 operations, and the port declarations
+moved to the common x86 owner. Those independent failures remain unresolved.
+No hardware execution was attempted.
