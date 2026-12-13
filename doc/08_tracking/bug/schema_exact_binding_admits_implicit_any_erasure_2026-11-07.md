@@ -65,3 +65,8 @@ Conclusion: the schema-binding fix is complete. rc.71's interpreter route cannot
 parses source in-process. That is a separate rc.71 interpreter defect, still open, and its fix comes
 in a follow-up. Status stays fix-implemented-verification-pending. These runs are NOT before-fix
 evidence: no assertion executed, and no test-DB `TestRunId` was written.
+
+### 2026-12-13 scope correction
+The note above is too narrow on two points. It is not only imported `[i64]` globals: on rc.71 every
+index store leaves a non-integer slot, including locals and top-level arrays. The `probe_gen` `+` failure happened
+during module initialisation, not in `main`. Tracked as interpreter_index_store_leaves_unknown_value_rc71_2026-12-13.
