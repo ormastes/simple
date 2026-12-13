@@ -225,3 +225,22 @@ PR states verified merged via `gh pr view` (#16506, #16517, #16529, #16530, #165
 | Phase 2 build | hours (unmeasured) |
 | TODO closes after Phase 2 | ~1-2 h |
 | Native bug closes | ~10 min each |
+
+## Status 2026-12-13 (rc.71 native verification pass)
+
+Binary: `build/rc-qualified/rc71/simple-stage4-1.0.0-rc.71-windows-x86_64-msvc.exe`, sha256 `3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f` (matches PROVENANCE), source `8d226d6a95bd`. Spec files were read from worktree `f19f55e68616` (origin/release/1.0.0). Note: `8d226d6a95bd` is not an ancestor of origin/release/1.0.0; it is on `work/*` branches only.
+
+**Closed: 0.** 30 bug rows were still `verification_pending` or `fix-implemented-verification-pending`.
+
+Ran under rc.71, one spec at a time:
+- `schema_exact_binding_admits_implicit_any_erasure_2026-11-07` (fix e4a2595a08ea is in rc.71). `data_schema_unbound_name_erasure_prevention_spec.spl`: exit 1, 0 passed / 1 failed (file-level, child exit 1, 630 s). `data_semantic_type_identity_v1_spec.spl`: exit 1, 0/1 (525 s). Not green; stays pending. New finding: under the rc.71 interpreter route, the spec child exits 1 without recording any assertion.
+
+Skipped, by reason:
+- Need Stage 2 or bootstrap evidence (cannot run): BUG-STAGE3-RESUME-SOURCE-POLICY-20261011, windows_bootstrap_cmp_authority_missing, bootstrap_rust_toolchain_sysroot_resolution_2026-09-08, stage2_new3_native_build_worker_av_c01_2026-11-07, stage2_parent_runtime_inheritance_fails_under_parallel_load_2026-11-14, windows_runtime_file_publish_noreplace_long_path_2026-09-14, bootstrap_scv_literal_brace_source_identity_2026_10_12, windows_materialized_consumer_head_inventory_bound_2026-11-08, windows_native_checkout_symlinks_materializer_contract_2026_10_12, unwrap_still_rebinds_to_poll_unwrap_at_closure_scale_2026-09-13, BUG-WIN-HIR-WORKER-DIAGNOSTICS-20261010, armv7_windows_backend_plugin_target_rejected_2026_10_26, cross_target_link_no_runtime_2026_10_26, native_build_inprocess_link_access_violation_2026-11-05, bootstrap-builder-owner-native-string-methods-2026-09-30.
+- Fix not in rc.71: 2026-11-15_ctx_capture_truncation_windows_bounded_run_timeout (456376805ce4); seed_f64_option_inline_pass_compile_cost_on_option_dense_input_2026-11-28 (db894161b67).
+- Fix lives in the Rust seed, not the stage4: smux_owner_jit_file_read_empty_2026-11-04, native_cache_misses_identical_second_build_2026-09-13.
+- Closure criterion is not a spec run: pure_simple_ctype_perf_gap_2026-05-18 (perf floor); bug_claim_cross_namespace_lock_recovery_2026_11_29 (needs WSL writers, see TODO 986); mem_infra_parity_specs_cranelift_arm_demotes_to_interpreter_2026-08-09 (needs native-build cranelift parity); windows_extern_census_symbol_sources_2026-11-07, windows_stage_runnable_pe_admission_2026-11-07 and windows_unresolved_runtime_guard_ignores_pe_import_owners_2026-11-07 (need deployed-compiler census or stage guard plus frozen symbol artifacts).
+- C selfcheck only, no SSpec pair: windows_env_snapshot_drops_explicit_empty_2026_11_10, trace_owned_process_windows_adapter_no_c_unit_test_2026-11-06, windows_core_http_client_unavailable_2026_10_27.
+- test_single_spec_dir_mcdc_manifest_contract_panic_2026-11-07: needs 4 explicit acceptance scenarios; not run because the rc.71 interpreter spec route failed above.
+- Closure gate: `bug-resolve` also requires `--pre-fix-run`, a TestDB run that proves the reproducer failed before the fix. No pre-fix producer run exists for any of these rows.
+- TODOs: none closable. 767, 904 and 998 need FullCLI or P3/P4 admission; 1156 and 934 are seed work; the rest are blocked on Phase 2, hardware or the owner.
