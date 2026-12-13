@@ -18,7 +18,7 @@ use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_unsigned, interp_trace_enabled, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
 use compiler.backend.interpreter_places.{interp_string_segments}
-use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pure_arg}
+use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -1149,10 +1149,20 @@ impl InterpreterBackendImpl:
         val um_pin: HirExpr? = match recv:
             case Value.Struct(_, _): self.copyout_pin_place(receiver, ctx)
             case _: None
+        var um_pargs: [HirCallArg] = []
+        var um_i = 0
         var a: [Value] = []
         for arg in args:
             val arg_t: HirCallArg = arg
-            a.push(self.eval_expr(arg_t.value, ctx)?)
+            if self.copyout_computed_index(arg_t.value):
+                val captured = self.eval_computed_index_arg(arg_t.value, ctx)?
+                a.push(captured.value)
+                um_pargs = self.copyout_replace_arg(um_pargs, args, um_i, captured.place)
+            else:
+                a.push(self.eval_expr(arg_t.value, ctx)?)
+                if interp_copyout_pin_candidate(arg_t.value):
+                    um_pargs = self.copyout_pin_arg_at(um_pargs, args, um_i, ctx)
+            um_i = um_i + 1
         match recv:
             case Value.String(s):
                 match method_name:
@@ -1815,12 +1825,10 @@ impl InterpreterBackendImpl:
                 val stored = ctx.env.store.class_name_of(ov.handle)
                 if stored != "": stored else: ov.class_name
             case _: recv.type_name()
-        # Args were evaluated before this point (not per-argument), so pin only
-        # when no argument can have changed a module index (fail closed).
-        val um_pargs = self.copyout_pin_args_if_pure(args, ctx)
+        val um_args: [HirCallArg] = if um_pargs.len() > 0: um_pargs else: args
         val um_depth = self.copyout_begin(ctx)
         if val found = self.call_method_by_key("{owner_type}::{method_name}", with_self, ctx):
-            return self.copyout_finish(found, true, um_pin ?? receiver, um_pargs, um_depth, ctx, span)
+            return self.copyout_finish(found, true, um_pin ?? receiver, um_args, um_depth, ctx, span)
         # A user enum with no own to_text / to_string prints its variant
         # (owner decision 2026-12-07), the interpolation text.
         if a.len() == 0 and (method_name == "to_text" or method_name == "to_string"):
@@ -1950,16 +1958,19 @@ impl InterpreterBackendImpl:
         the common path); callers use `call_args` while it stays empty."""
         val ca: HirCallArg = call_args[i]
         if val p = self.copyout_pin_place(ca.value, ctx):
-            var out: [HirCallArg] = pargs
-            if out.len() == 0:
-                out = []
-                for c in call_args:
-                    out.push(c)
-            var c2: HirCallArg = ca
-            c2.value = p
-            out[i] = c2
-            return out
+            return self.copyout_replace_arg(pargs, call_args, i, p)
         pargs
+
+    fn copyout_replace_arg(pargs: [HirCallArg], call_args: [HirCallArg], i: i64, place: HirExpr) -> [HirCallArg]:
+        var out: [HirCallArg] = pargs
+        if out.len() == 0:
+            out = []
+            for c in call_args:
+                out.push(c)
+        var updated: HirCallArg = call_args[i]
+        updated.value = place
+        out[i] = updated
+        out
 
     fn copyout_pin_gate(callee: HirExpr, ctx: EvalContext) -> bool:
         """Call arm: false when the callee is a same-module user fn with no
@@ -1972,23 +1983,6 @@ impl InterpreterBackendImpl:
                         return interp_fn_has_copyout_param(f)
                 true
             case _: true
-
-    fn copyout_pin_args_if_pure(call_args: [HirCallArg], ctx: EvalContext) -> [HirCallArg]:
-        """For a site whose arguments were evaluated elsewhere (unresolved user
-        method): pin only when every argument is a literal, a variable or a
-        Field/Index chain over literal/variable indices, so no argument
-        evaluation can have changed a module index after another argument was
-        evaluated. Otherwise fail closed: the unpinned list leaves a
-        module-indexed place unwritten (copyout_place_kind 0)."""
-        for c in call_args:
-            if not interp_copyout_pure_arg(c.value):
-                return call_args
-        var pargs: [HirCallArg] = []
-        var i = 0
-        while i < call_args.len():
-            pargs = self.copyout_pin_arg_at(pargs, call_args, i, ctx)
-            i = i + 1
-        if pargs.len() > 0: pargs else: call_args
 
     fn copyout_place_kind(target: HirExpr, ctx: EvalContext) -> i64:
         """0: not a place copy-out may store into (rooted at a call result, or

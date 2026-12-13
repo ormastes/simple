@@ -113,7 +113,46 @@ fn interp_string_segments(value: text) -> [text]:
         _interp_str_seg_cache_len = _interp_str_seg_cache_len + 1
     segments
 
+struct EvaluatedIndexArgument:
+    value: Value
+    place: HirExpr
+
 impl InterpreterBackendImpl:
+    fn copyout_computed_index(e: HirExpr) -> bool:
+        match e.kind:
+            case HirExprKind.Index(_, key):
+                match key.kind:
+                    case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) | HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None): false
+                    case _: true
+            case _: false
+
+    fn eval_computed_index_arg(e: HirExpr, ctx: EvalContext) -> Result<EvaluatedIndexArgument, BackendError>:
+        # Evaluate the base before the key, as eval_index_expr does. Pin the
+        # base now because evaluating the key can itself change a module index.
+        match e.kind:
+            case HirExprKind.Index(base, index):
+                val base_e: HirExpr = base
+                val key_e: HirExpr = index
+                val raw_base = self.eval_expr(base_e, ctx)?
+                val owner = match raw_base:
+                    case Value.Ref(_, _): self.deref_value(raw_base, ctx)
+                    case _: raw_base
+                val pinned_base = self.copyout_pin_place(base_e, ctx) ?? base_e
+                val raw_key = self.eval_expr(key_e, ctx)?
+                val key = match raw_key:
+                    case Value.Ref(_, _): self.deref_value(raw_key, ctx)
+                    case _: raw_key
+                val selected = self.read_index_value(owner, key, e.span)?
+                var literal = key_e
+                match key:
+                    case Value.Int(i): literal.kind = HirExprKind.IntLit(i, None)
+                    case Value.String(s): literal.kind = HirExprKind.StringLit(s, None)
+                    case _: return Err(BackendError.type_error("index must be text or int", Some(e.span)))
+                var place = e
+                place.kind = HirExprKind.Index(pinned_base, literal)
+                Ok(EvaluatedIndexArgument(value: selected, place: place))
+            case _: Err(BackendError.type_error("expected indexed argument", Some(e.span)))
+
     fn eval_interpolated_string(value: text, interps: [HirInterpolation], ctx: EvalContext) -> Result<Value, BackendError>:
         val segments = interp_string_segments(value)
         val n_interps = interps.len()
@@ -179,6 +218,9 @@ impl InterpreterBackendImpl:
         val idx_key_v = match raw_key_v:
             case Value.Ref(_, _): self.deref_value(raw_key_v, ctx)
             case _: raw_key_v
+        self.read_index_value(idx_base_v, idx_key_v, span)
+
+    fn read_index_value(idx_base_v: Value, idx_key_v: Value, span: Span) -> Result<Value, BackendError>:
         match idx_base_v:
             case Value.Array(arr_elems):
                 # Pass the payload to a typed parameter instead of rebinding it

@@ -57,3 +57,17 @@ skip the write-back.
 
 `g99.spl` prints `r=1 rows00=9` on a Stage 2 binary. Guard 99 in
 `interpreter_mut_param_copyout_spec` is updated to expect the write-back.
+
+## Implementation follow-up
+
+For an argument of the form `rows[pick()]`, argument evaluation now captures
+the integer or text key and constructs a literal index for the existing
+write-back path. Unresolved methods pin arguments as they are evaluated.
+Guard 99 checks the hit count and both rows. The spec also checks independent
+selectors and a later argument changing an earlier module index.
+
+A direct Cranelift probe used the production capture methods with reduced
+HIR and value types and a test evaluator. It observed one selector invocation
+and the expected literal index. The Stage 2 gate above remains outstanding.
+This change targets arguments with a computed outer index. Computed indices
+inside a further field or index chain and method receivers remain separate.
