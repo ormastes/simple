@@ -1,0 +1,39 @@
+# @req REQ-SSPEC-UNIT
+use std.spec.{describe, it, expect}
+use lib.common.compress.lzma2_xz_format.{lzma2_decode_stream}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+use lib.common.bytes.span.{ByteSpan}
+use lib.common.compress.typed.lzma2_typed.{lzma2_compress_compressed, lzma2_decompress}
+
+fn sample_text() -> ByteSpan:
+    ByteSpan.new(file_read_bytes("test/fixtures/compress/zstd/text.raw")).slice(0, 192)
+
+describe "Typed raw LZMA2 chunks":
+    it "decodes the host xz raw text fixture byte for byte":
+        val fixture = file_read_bytes("test/fixtures/compress/lzma2/text192.lzma2")
+        expect(fixture.len()).to_equal(96)
+        expect(lzma2_decompress(ByteSpan.new(fixture)).to_bytes()).to_equal(sample_text().to_bytes())
+
+    it "compresses a non-periodic text sample and restores every byte":
+        val input = sample_text()
+        val encoded = lzma2_compress_compressed(input)
+        expect(encoded.len()).to_be_less_than(192)
+        expect(encoded.get(0).to_i64()).to_equal(224)
+        expect(lzma2_decompress(encoded).to_bytes()).to_equal(input.to_bytes())
+
+    it "keeps the stored fallback for a single byte":
+        val encoded = lzma2_compress_compressed(ByteSpan.new([65]))
+        expect(encoded.to_bytes()).to_equal([1, 0, 0, 65, 0])
+        expect(lzma2_decompress(encoded).to_bytes()).to_equal([65])
+
+    it "rejects a missing end marker and bytes beyond the end marker":
+        var data = file_read_bytes("test/fixtures/compress/lzma2/text192.lzma2")
+        expect(lzma2_decompress(ByteSpan.new(data).slice(0, 95)).len()).to_equal(0)
+        data.push(1)
+        expect(lzma2_decompress(ByteSpan.new(data)).len()).to_equal(0)
+
+describe "raw stream boundary":
+    it "accepts only exact streams and distinguishes empty success":
+        expect(lzma2_decode_stream([0u8]).unwrap()).to_equal([])
+        expect(lzma2_decode_stream([0u8, 1u8]).is_err()).to_equal(true)
+        expect(lzma2_decompress(ByteSpan.new([1, 0, 1, 65, 66, 0])).to_bytes()).to_equal([65, 66])

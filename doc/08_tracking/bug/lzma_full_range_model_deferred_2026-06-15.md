@@ -155,3 +155,26 @@ The Linux interpreter library harness ran
 4/4 after) and `test/01_unit/lib/common/compress/typed/lzma2_typed_spec.spl`
 (30/30 after). Typed compressed chunks and the remaining parsing and multi-chunk
 work above are still open.
+
+## 2026-12-13 typed raw compressed chunks
+
+`lzma2_compress_compressed` now uses the shared encoder with stored fallback.
+`lzma2_decompress` uses the XZ chunk reader and requires the raw stream to
+end exactly after the marker. The typed XZ writer still uses stored chunks.
+
+The Linux interpreter library harness passed all four examples in
+`test/01_unit/lib/common/compress/typed/lzma2_typed_compressed_spec.spl`,
+including an independent xz-produced stream. A separate interop probe
+confirmed the shared XZ round trip and stored chunk continuation rules.
+Host `xz --format=raw --lzma2 -dc` restored the first 256 bytes of
+`test/fixtures/compress/zstd/text.raw` exactly from 109 typed encoder bytes.
+
+The tested stream starts with 0xe0, which resets the dictionary and
+properties. Encoding continuation controls 0x80–0xbf within a multi-chunk
+block and the parsing improvements above remain open.
+
+Review found that both repetitive fast paths hardcoded the high size bits
+to zero. Inputs above 65,536 bytes now take the split stored-chunk path
+before dispatch. `lzma2_typed_chunk_size_spec.spl` passed 2/2 on Linux,
+including exact headers and a byte-for-byte decode of 65,537 identical
+and periodic bytes.

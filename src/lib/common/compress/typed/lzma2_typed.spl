@@ -6,7 +6,7 @@
 #   C4.2 XZ container framing (stream header + footer magic + CRC32, round-trip)
 #   C4.3 RangeCoder scaffold (encoder/decoder, bit round-trip proven)
 #
-# Full LZMA literal/match range model deferred — see:
+# Raw compressed chunks use the shared literal and match codec. Remaining work:
 #   doc/08_tracking/bug/lzma_full_range_model_deferred_2026-06-15.md
 #
 # Known language limitations worked around here:
@@ -20,6 +20,8 @@
 
 use lib.common.bytes.span.{ByteSpan, ByteBuffer}
 use lib.common.bytes.checksum.{Crc32}
+use std.common.compress.lzma2_encoder.{_encode_lzma2_payload}
+use std.common.compress.lzma2_xz_format.{lzma2_decode_stream}
 
 # ============================================================================
 # C4.1 LZMA2 uncompressed chunk framing
@@ -90,63 +92,15 @@ pub fn lzma2_compress_uncompressed(input: ByteSpan) -> ByteSpan:
     out.push(LZMA2_CTRL_END.to_u8())
     ByteSpan.new(out)
 
+pub fn lzma2_compress_compressed(input: ByteSpan) -> ByteSpan:
+    """Encode raw LZMA2, falling back to stored chunks when compression would not help."""
+    ByteSpan.new(_encode_lzma2_payload(input.to_bytes()))
+
 pub fn lzma2_decompress(input: ByteSpan) -> ByteSpan:
-    """Parse LZMA2 uncompressed chunks and return the concatenated payload.
-
-    Handles:
-      0x00 — end-of-stream (stop)
-      0x01 — uncompressed chunk, reset dict (dict reset is a no-op here)
-      0x02 — uncompressed chunk, no dict reset
-
-    Returns the decompressed bytes as a ByteSpan.
-    On malformed chunk metadata, payload, control byte, missing end marker, or
-    trailing bytes after the end marker, returns empty.
-    """
-    var out: [u8] = []
-    var pos = 0
-    val n = input.len()
-    var seen_end = false
-    var seen_chunk = false
-
-    while pos < n:
-        var ctrl_b = input.get(pos)
-        val ctrl = ctrl_b.to_i64()
-        pos = pos + 1
-
-        if ctrl == LZMA2_CTRL_END:
-            seen_end = true
-            if pos != n:
-                return ByteSpan.empty()
-            break
-
-        if ctrl == LZMA2_CTRL_UNCMPR_RESET or ctrl == LZMA2_CTRL_UNCMPR_NRESET:
-            if ctrl == LZMA2_CTRL_UNCMPR_NRESET and not seen_chunk:
-                return ByteSpan.empty()
-            seen_chunk = true
-            # Need at least 2 more bytes for the size field
-            if pos + 1 >= n:
-                return ByteSpan.empty()
-            var hi_b = input.get(pos)
-            var lo_b = input.get(pos + 1)
-            val sz_hi = hi_b.to_i64()
-            val sz_lo = lo_b.to_i64()
-            pos = pos + 2
-            val chunk_sz = ((sz_hi << 8) | sz_lo) + 1
-
-            # Copy chunk_sz bytes of payload
-            var i = 0
-            while i < chunk_sz:
-                if pos >= n:
-                    return ByteSpan.empty()
-                out.push(input.get(pos))
-                pos = pos + 1
-                i = i + 1
-        else:
-            return ByteSpan.empty()
-
-    if not seen_end:
-        return ByteSpan.empty()
-    ByteSpan.new(out)
+    """Decode one complete raw LZMA2 stream. Return empty on error or trailing data."""
+    match lzma2_decode_stream(input.to_bytes()):
+        case Ok(payload): ByteSpan.new(payload)
+        case Err(_): ByteSpan.empty()
 
 # ============================================================================
 # C4.2 XZ container framing
