@@ -7,6 +7,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.snapshot_links.{snapshot_symlink_create_nofollow_v1}
 use compiler.driver.driver_build.native_full_inventory_sources.{NativeFullInventorySourcesV1}
 use compiler.driver.driver_admitted_epoch.*
+use compiler.driver.driver_entry_closure_core.{_driver_collect_explicit_compiler_source, _driver_collect_requested_entry_source}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use compiler.driver.driver_admitted_compile.{driver_admitted_epoch_compile_v1}
 use compiler.driver.driver_source_loading.{_driver_cached_entry_source_scan,
@@ -463,3 +464,27 @@ describe "Frozen admitted entry":
         epoch_test_restore(saved)
         expect(compiled.unwrap_err()).to_equal("admitted-epoch-source-content-mismatch")
         expect(ended.is_err()).to_be(true)
+
+    it "loads verified aliases without discarding a dependency scan":
+        val saved = epoch_test_save()
+        val dir = epoch_test_directory("alias-only")
+        val identity = dir + "/item.spl"
+        val code = "use std.first\nfn item() -> i64: 1\n"
+        val owner = driver_admitted_epoch_begin_v1(epoch_test_publish([identity], [code])).unwrap()
+        val path = driver_admitted_epoch_task_begin_v1(owner, identity).unwrap()
+        driver_entry_scan_cache_reset()
+        val explicit = _driver_collect_explicit_compiler_source(path)
+        val requested = _driver_collect_requested_entry_source(path)
+        expect(explicit[0].content).to_equal(code)
+        expect(requested[0].content).to_equal(code)
+        expect(driver_entry_scan_cache_scan_count()).to_equal(0)
+        val (loaded, imports, _, _) = _driver_cached_entry_source_scan(path)
+        expect(loaded).to_equal(code)
+        expect(imports).to_equal(["std.first"])
+        expect(driver_entry_scan_cache_scan_count()).to_equal(1)
+        expect(file_write(path, code.replace(": 1", ": 2"))).to_be(true)
+        expect(_driver_collect_explicit_compiler_source(path).len()).to_equal(0)
+        expect(driver_admitted_epoch_error_v1()).to_equal("admitted-epoch-source-content-mismatch")
+        expect(driver_admitted_epoch_task_finish_v1(owner).is_err()).to_be(true)
+        expect(driver_admitted_epoch_end_v1(owner).is_err()).to_be(true)
+        epoch_test_restore(saved)
