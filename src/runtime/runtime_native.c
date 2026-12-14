@@ -12907,13 +12907,19 @@ int64_t rt_rc_release_value(int64_t value) {
 
 /* Compiler-emitted birth of a proven-fresh runtime string or array
  * (rt_raw_i64_to_string, rt_strcat_tagged, rt_array_new): an rc root with
- * count 1. Strings and arrays only; a value that is
- * already a root is left alone (0), so a non-fresh value never gains a count
- * here. */
+ * count 1. Strings, arrays (tuples are arrays) and, at stage 3, enum boxes
+ * (rt_enum_new); a value that is already a root is left alone (0), so a
+ * non-fresh value never gains a count here. An enum box is refused when
+ * another holder may share it (core_rc_enum_box_private). The box's payload
+ * stays a separate rc-root child: the box owns one count of it, dropped by
+ * the release cascade when the box dies. */
+static int core_rc_enum_box_private(const void* ptr, int64_t value);
 int64_t rt_rc_share_fresh_value(int64_t value) {
     RtCoreRcNode root;
     rt_core_heap_lifecycle_acquire();
-    int ok = core_rc_root_node(value, &root) && (root.kind == RT_VALUE_HEAP_STRING || root.kind == RT_VALUE_HEAP_ARRAY) &&
+    int ok = core_rc_root_node(value, &root) &&
+        (root.kind == RT_VALUE_HEAP_STRING || root.kind == RT_VALUE_HEAP_ARRAY ||
+         (root.kind == RT_VALUE_HEAP_ENUM && core_rc_enum_box_private(root.ptr, value))) &&
         !core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr);
     rt_core_heap_lifecycle_release();
     if (!ok) return 0;
@@ -15464,6 +15470,18 @@ int64_t rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload)
     return value;
 }
 
+/* Lifecycle lock held; `ptr` is a registered enum box and `value` its tagged
+ * handle. 1 when no other holder can be handed this box, so rt_rc_share may
+ * make it an rc root: not a unit-payload singleton, not the interned box for
+ * its key, not a raw-f64 Some (rt_option_release_local frees those
+ * directly). */
+static int core_rc_enum_box_private(const void* ptr, int64_t value) {
+    const RtCoreEnum* e = (const RtCoreEnum*)ptr;
+    if (enum_payload_is_unit(e->payload)) return 0;
+    if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) return 0;
+    return enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) != value;
+}
+
 /* Free the box of an enum value the compiler proved the caller drops: a
  * `Result`/`Option` a call returned (bug native_struct_arg_per_call_leak_2026-12-01,
  * "Result/Option wrappers"). The compiler cannot prove the BOX is private,
@@ -15473,12 +15491,14 @@ int64_t rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload)
  *   - a unit-payload singleton (None, Ok(true), Err(0), ...);
  *   - the interned box for its key: rt_enum_new hands the same pointer to
  *     every later construction with an equal payload (Err(-9) every call);
- *   - owned by a transient scope or session heap, whose end frees it.
+ *   - owned by a transient scope or session heap, whose end frees it;
+ *   - an rc root (stage 3): its count owns it, rt_rc_release_value frees it.
  * Otherwise it unregisters and frees the box (never its payload) and
  * returns 1. */
 int64_t rt_enum_release_fresh(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     if (!e) return 0;
+    if (core_rc_is_rooted(e)) return 0;
     if (enum_payload_is_unit(e->payload)) return 0;
     if (e->transient_scope_id != 0) return 0;
     if (enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value) return 0;
@@ -15500,6 +15520,7 @@ int64_t rt_enum_release_fresh(int64_t value) {
 int64_t rt_enum_box_free(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     if (!e) return 0;
+    if (core_rc_is_rooted(e)) return 0; /* an rc root: its count owns it */
     if (enum_payload_is_unit(e->payload)) return 0;
     if (enum_intern_find((int32_t)e->enum_id, (int32_t)e->discriminant, e->payload) == value) return 0;
     if (!rt_core_unregister_immortal_ptr(e)) return 0;
