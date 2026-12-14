@@ -10,3 +10,16 @@
 -/
 import CacheIdentity.Model
 import CacheIdentity.Theorems
+
+/-! ## Plan 8 §9.1 Obligations (Claim Class: SourceRefined)
+    Covers L-CACHE-01 (freshness_sound). -/
+namespace CacheIdentity
+
+/-- L-CACHE-01: Equal encoded cache digests imply equality of all canonical semantic inputs. -/
+theorem freshness_sound (k1 k2 : ActionKey)
+    (h : encode k1 = encode k2) : canonKey k1 = canonKey k2 :=
+  encode_determines_canon k1 k2 h
+
+#print axioms freshness_sound
+
+end CacheIdentity

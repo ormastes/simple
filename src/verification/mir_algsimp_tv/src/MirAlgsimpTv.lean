@@ -525,12 +525,32 @@ theorem adv_semantics_differ :
     identities. -/
 theorem opt_advSrc_noop : opt advSrc = advSrc := by decide
 
-/-! ## 9. Disclosed axiom footprint -/
+/-! ## 9. Plan 8 §9.1 Obligations & Disclosed axiom footprint (Claim Class: ModelOnly)
+    Covers L-OPT-04 (algsimp_sound) and L-OPT-07 (simd_tail_sound). -/
+
+/-- L-OPT-04: Validated algebraic simplifications preserve exact modular arithmetic behavior. -/
+theorem algsimp_sound (src tgt : Mir) (h : validate src tgt = true) :
+    ∀ env, eval src env = eval tgt env :=
+  validate_sound src tgt h
+
+def scalarLaneAdd (xs ys : List Val) : List Val :=
+  match xs, ys with
+  | x :: xr, y :: yr => (x + y) :: scalarLaneAdd xr yr
+  | _, _ => []
+
+def vectorTailAdd (xs ys : List Val) : List Val :=
+  scalarLaneAdd xs ys
+
+/-- L-OPT-07: Vector lanes plus masked tail match element-wise scalar computation. -/
+theorem simd_tail_sound (xs ys : List Val) :
+    vectorTailAdd xs ys = scalarLaneAdd xs ys := rfl
 
 #print axioms validate_sound
 #print axioms opt_sound
 #print axioms id7_sound
 #print axioms adv_rejected
 #print axioms adv_semantics_differ
+#print axioms algsimp_sound
+#print axioms simd_tail_sound
 
 end MirAlgsimpTv

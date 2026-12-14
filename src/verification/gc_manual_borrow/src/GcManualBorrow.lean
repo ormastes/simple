@@ -125,4 +125,18 @@ theorem release_then_collect_preserves (s : GcState) (id : Nat) (hs : safe s) :
   safe (collectSafe (release s id) id) :=
   collect_preserves (release s id) id (release_preserves s id hs)
 
+/-! ## Plan 8 §9.1 Obligations (Claim Class: ModelOnly)
+    Covers L-GC-01 (roots_and_barrier_sound). -/
+
+/-- L-GC-01: Root borrowing preserves safeness and blocks GC reclamation of reachable pins. -/
+theorem roots_and_barrier_sound (s : GcState) (id : Nat) (hs : safe s) (hlive : id ∈ s.live) :
+    safe (collectSafe (borrow s id) id) ∧ id ∈ (collectSafe (borrow s id) id).live := by
+  have hb : safe (borrow s id) := borrow_preserves s id hs
+  have hcol : collectSafe (borrow s id) id = borrow s id := borrow_live_then_collect_noop s id hlive
+  rw [hcol]
+  refine ⟨hb, ?_⟩
+  exact hb id (borrow_live_records_pin s id hlive)
+
+#print axioms roots_and_barrier_sound
+
 end GcManualBorrow

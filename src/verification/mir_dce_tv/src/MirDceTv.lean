@@ -356,10 +356,17 @@ theorem wrap_overflow : maxU64 + 1 = 0 := by decide
 #eval evalResult advBadTgt (fun _ => 0)           -- 0x0000000000000000#64
 #eval evalResult deadSrc (fun _ => 0)             -- 0x0000000000000007#64
 
-/-! ## 11. Disclosed axiom footprint -/
+/-! ## 11. Plan 8 §9.1 Obligations & Disclosed axiom footprint (Claim Class: ModelOnly)
+    Covers L-OPT-02 (dce_effect_sound). -/
+
+/-- L-OPT-02: Validated DCE preserves all observable result register evaluations. -/
+theorem dce_effect_sound (src tgt : Mir) (h : validate src tgt = true) :
+    ∀ env, evalResult src env = evalResult tgt env :=
+  validate_sound src tgt h
 
 #print axioms validate_sound
 #print axioms dce_validates
 #print axioms adv_rejected
+#print axioms dce_effect_sound
 
 end MirDceTv
