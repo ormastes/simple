@@ -1,0 +1,66 @@
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# doc/08_tracking/bug/stage2_run_lane_unbound_rt_enum_discriminant_2026-12-15.md
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn interpret_discriminant(source: text) -> text:
+    val input = "extern fn rt_enum_discriminant<T>(value: T) -> i64\n\n" + source
+    val module = parse_full_frontend(input, "enum_disc_main.spl", "enum_disc_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("enum_disc_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter runtime enum discriminants":
+    it "uses declaration order for unit and payload variants":
+        val source = "enum Shape:\n    Zebra\n    Box(i64)\n    Apple\n\n" +
+            "fn main() -> i64:\n" +
+            "    val z = rt_enum_discriminant(Shape.Zebra)\n" +
+            "    val b = rt_enum_discriminant(Shape.Box(17))\n" +
+            "    val c = rt_enum_discriminant(Shape.Box(88))\n" +
+            "    val a = rt_enum_discriminant(Shape.Apple)\n" +
+            "    1000 * z + 100 * b + 10 * c + a\n"
+        expect(interpret_discriminant(source)).to_equal("int:112")
+
+    it "uses the enum owner to distinguish same-named variants":
+        val source = "enum First:\n    Shared\n    Other\n\nenum Second:\n    Other\n    Shared\n\n" +
+            "fn main() -> i64:\n" +
+            "    val first = rt_enum_discriminant(First.Shared)\n" +
+            "    val second = rt_enum_discriminant(Second.Shared)\n" +
+            "    10 * first + second\n"
+        expect(interpret_discriminant(source)).to_equal("int:1")
+
+    it "returns the runtime sentinel for a non-enum":
+        expect(interpret_discriminant("fn main() -> i64:\n    rt_enum_discriminant(42)\n")).to_equal("int:-1")
+
+    it "preserves the built-in Option discriminants":
+        val source = "fn main() -> i64:\n" +
+            "    val present: i64? = Some(42)\n" +
+            "    val absent: i64? = None\n" +
+            "    10 * rt_enum_discriminant(present) + rt_enum_discriminant(absent)\n"
+        expect(interpret_discriminant(source)).to_equal("int:1")
+
+    it "preserves the built-in Result discriminants":
+        val source = "fn main() -> i64:\n" +
+            "    val succeeded: Result<i64, text> = Ok(42)\n" +
+            "    val failed: Result<i64, text> = Err(\"failure\")\n" +
+            "    10 * rt_enum_discriminant(succeeded) + rt_enum_discriminant(failed)\n"
+        expect(interpret_discriminant(source)).to_equal("int:1")
+
+    it "continues numbering after an explicit integer tag":
+        val source = "enum Level:\n    Base = 7\n    Next\n\n" +
+            "fn main() -> i64:\n" +
+            "    10 * rt_enum_discriminant(Level.Base) + rt_enum_discriminant(Level.Next)\n"
+        expect(interpret_discriminant(source)).to_equal("int:78")

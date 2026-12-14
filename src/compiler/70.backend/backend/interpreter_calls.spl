@@ -481,6 +481,39 @@ fn interp_cache_scope_unbound(cache: Dict<text, bool>, name: text):
     """Record that a module's scope gives `name` no owner."""
     cache[name] = true
 
+# Value.Enum stores the guest's names. The host Value tag identifies only
+# the wrapper and cannot distinguish variants of the interpreted enum.
+fn interp_guest_discriminant(args: [Value], ctx: EvalContext) -> Result<Value, BackendError>:
+    if args.len() != 1:
+        return Err(BackendError.runtime_error("rt_enum_discriminant expects one argument", None))
+    match args[0]:
+        case Value.Option(inner):
+            if inner.?: return Ok(Value.Int(0))
+            return Ok(Value.Int(1))
+        case Value.Result(ok, _):
+            if ok.?: return Ok(Value.Int(0))
+            return Ok(Value.Int(1))
+        case Value.Enum(type_name, variant, _):
+            if type_name == "Option" and variant == "Some": return Ok(Value.Int(0))
+            if type_name == "Option" and variant == "None": return Ok(Value.Int(1))
+            if type_name == "Result" and variant == "Ok": return Ok(Value.Int(0))
+            if type_name == "Result" and variant == "Err": return Ok(Value.Int(1))
+            for e_ in ctx.module.enums.values():
+                val e: HirEnum = e_
+                if e.name == type_name:
+                    var tag: i64 = 0
+                    for v_ in e.variants:
+                        val v: HirVariant = v_
+                        if v.has_discriminant:
+                            match v.discriminant.kind:
+                                case HirExprKind.IntLit(n, _): tag = n
+                                case _:
+                                    return Err(BackendError.runtime_error("unsupported discriminant expression for {type_name}.{v.name}", Some(v.span)))
+                        if v.name == variant: return Ok(Value.Int(tag))
+                        tag = tag + 1
+            return Err(BackendError.runtime_error("missing enum declaration for {type_name}.{variant}", None))
+        case _: return Ok(Value.Int(-1))
+
 impl InterpreterBackendImpl:
     fn resolve_function_by_name(name: text, ctx: EvalContext) -> HirFunction?:
         val hit: HirFunction? = ctx.fn_by_name.get(name)
@@ -768,7 +801,7 @@ impl InterpreterBackendImpl:
                 case _: ()
             # Todo 1138: a body-less `@extern("runtime", "rt_x")` alias binds `rt_x`.
             val abi_name = if fn_.extern_link_name != "": fn_.extern_link_name else: fn_.name
-            if val result = self.try_owned_run_abi_typed(abi_name, owner, true, args, optional_return):
+            if val result = self.try_extern_run_abi(abi_name, owner, args, optional_return, ctx):
                 if has_aop:
                     match result:
                         case Ok(value): self.interp_aop_run_after(fn_, ctx, value)
@@ -1428,6 +1461,11 @@ impl InterpreterBackendImpl:
 
             case BuiltinTag.Unknown:
                 None
+
+    fn try_extern_run_abi(name: text, owner: text, args: [Value], optional_return: bool, ctx: EvalContext) -> Result<Value, BackendError>?:
+        if name == "rt_enum_discriminant":
+            return Some(interp_guest_discriminant(args, ctx))
+        self.try_owned_run_abi_typed(name, owner, true, args, optional_return)
 
     fn try_owned_run_abi(name: text, owner: text, external: bool, args: [Value]) -> Result<Value, BackendError>?:
         interpreter_run_abi_typed(name, owner, external, args, self.program_args, false)
