@@ -32,6 +32,8 @@ impl Unifier:
         """Unify two types, updating substitutions."""
         val t1 = self.resolve(t1)
         val t2 = self.resolve(t2)
+        if t1 == t2:
+            return Ok(())
 
         match (t1, t2):
             case (Var(id1), Var(id2)):
@@ -132,32 +134,32 @@ impl Unifier:
                 Ok(())
 
             case (t, Union(types)):
-                # A concrete type is compatible with a union if it structurally
-                # matches any member. We check structural equality (after resolve)
-                # rather than trial unification to avoid corrupting substitutions.
-                for member in types:
-                    val resolved_member = self.resolve(member)
-                    val resolved_t = self.resolve(t)
-                    if _types_structurally_equal(resolved_t, resolved_member):
-                        return Ok(())
-                # No exact match found — the type is assignable to the union,
-                # so accept it (union is a supertype of each member)
-                Ok(())
+                if self.matches_member(t, types):
+                    return Ok(())
+                Err(UnifyError.CannotUnify(t1, t2))
 
             case (Union(types), t):
-                # Symmetric case: union on the left
-                for member in types:
-                    val resolved_member = self.resolve(member)
-                    val resolved_t = self.resolve(t)
-                    if _types_structurally_equal(resolved_t, resolved_member):
-                        return Ok(())
-                Ok(())
+                if self.matches_member(t, types):
+                    return Ok(())
+                Err(UnifyError.CannotUnify(t1, t2))
 
             case (Bool, Bool) | (Str, Str) | (Nil, Nil) | (Unit, Unit):
                 Ok(())
 
             case _:
                 Err(UnifyError.CannotUnify(t1, t2))
+
+    fn matches_member(t: Type, types: [Type]) -> bool:
+        # A candidate may bind variables before failing on a later field.
+        # Keep those bindings local to each membership check.
+        for member in types:
+            var trial = Unifier.empty()
+            trial.next_var = self.next_var
+            for key in self.substitutions.keys():
+                trial.substitutions[key] = self.substitutions[key]
+            if trial.unify(t, member).is_ok():
+                return true
+        false
 
     fn resolve(ty: Type) -> Type:
         """Follow substitution chain to find the resolved type."""
@@ -221,26 +223,3 @@ impl Unifier:
             case Simd(lanes, elem):
                 Type.Simd(lanes: lanes, element: self.apply(elem))
             case _: ty
-
-# ============================================================================
-# Structural Equality (for union member matching)
-# ============================================================================
-
-fn _types_structurally_equal(a: Type, b: Type) -> bool:
-    """Check if two resolved types are structurally equal.
-
-    Used for union member matching during unification to avoid
-    corrupting the substitution environment with trial unifications.
-    """
-    match (a, b):
-        case (Int(b1, s1), Int(b2, s2)): b1 == b2 and s1 == s2
-        case (Float(b1), Float(b2)): b1 == b2
-        case (Bool, Bool): true
-        case (Str, Str): true
-        case (Nil, Nil): true
-        case (Unit, Unit): true
-        case (Named(n1), Named(n2)): n1 == n2
-        case (Array(e1, _), Array(e2, _)): _types_structurally_equal(e1, e2)
-        case (Optional(i1), Optional(i2)): _types_structurally_equal(i1, i2)
-        case (Var(_), _) | (_, Var(_)): true  # Type vars are compatible with anything
-        case _: false
