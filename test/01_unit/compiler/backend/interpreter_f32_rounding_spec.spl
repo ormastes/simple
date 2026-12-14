@@ -1,0 +1,92 @@
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_convert.spl
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn f32_rounding_run(src: text) -> text:
+    val module = parse_full_frontend(src, "f32_rounding_main.spl", "f32_rounding_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("f32_rounding_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+# pure_stage2_interpreter_f32_literal_rounding_2026-12-14
+describe "HIR interpreter binary32 precision":
+    it "rounds an explicit literal before scalar comparison and array lookup":
+        val program = r"""fn main() -> i64:
+    val values: [f32] = [16777216.0f32]
+    val needle: f32 = 16777217.0f32
+    if needle != 16777216.0f32:
+        return 1
+    if not values.contains(16777216.0f32):
+        return 2
+    if not values.contains(16777217.0f32):
+        return 3
+    if not values.contains(needle):
+        return 4
+    if values.contains(16777218.0f32):
+        return 5
+    0
+"""
+        expect(f32_rounding_run(program)).to_equal("int:0")
+
+    it "rounds midpoint casts in both directions without narrowing f64":
+        val program = r"""fn main() -> i64:
+    val x = 16777219.0
+    val y = 16777217
+    if (x as f32) != 16777220.0:
+        return 1
+    if (y as f32) != 16777216.0:
+        return 2
+    if (y as f64) != 16777217.0:
+        return 3
+    if (x as f64) != 16777219.0:
+        return 4
+    0
+"""
+        expect(f32_rounding_run(program)).to_equal("int:0")
+
+    it "converts text and evaluates a numeric conversion argument exactly once":
+        val program = r"""var calls: i64 = 0
+
+fn next_value() -> i64:
+    calls = calls + 1
+    16777217
+
+fn main() -> i64:
+    val x = f32(next_value())
+    if calls != 1:
+        return 1
+    if x != 16777216.0:
+        return 2
+    if f32("16777219.0") != 16777220.0:
+        return 3
+    if f64("16777219.0") != 16777219.0:
+        return 4
+    0
+"""
+        expect(f32_rounding_run(program)).to_equal("int:0")
+
+    it "preserves negative zero and rounds a large integer without an intermediate f64":
+        val program = r"""extern fn spl_f64_to_bits(value: f64) -> i64
+
+fn main() -> i64:
+    val negative = -0.0
+    if spl_f64_to_bits((negative as f32) as f64) >= 0:
+        return 1
+    val n: i64 = 4611686293305294849
+    if ((n as f32) as f64) <= 4611686018427387904.0:
+        return 2
+    0
+"""
+        expect(f32_rounding_run(program)).to_equal("int:0")
