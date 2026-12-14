@@ -12,6 +12,7 @@ use std.nogc_sync_mut.sffi.collection_capture.{
 use std.nogc_sync_mut.io.retained_file_abi.{rt_file_open_under_root_read_v1}
 use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_close, io_file_seek, io_file_read_all_binary}
 use std.sffi.system_env_core.{env_remove}
+use std.nogc_sync_mut.sffi.host_target_code.{get_host_target_code}
 use std.sffi.platform.{package_host_evidence_raw, platform_name_raw}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_walk_native}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_apply_staged_mode_under_root,
@@ -684,6 +685,8 @@ extern fn rt_file_read_text(path: text) -> text?
 @unsafe(reason: "raw file-read ABI; contract: nil means the read failed", capabilities: [ffi])
 extern fn rt_file_read_bytes(path: text) -> [u8]?
 extern fn rt_file_write_text(path: text, content: text) -> bool
+@unsafe(reason: "positioned UTF-8 write ABI; returns byte count or -1", capabilities: [ffi])
+extern fn rt_file_write_text_at(path: text, offset: i64, data: text) -> i64
 @unsafe(reason: "raw env-read ABI; contract: nil means the variable is unset", capabilities: [ffi])
 extern fn rt_env_get(name: text) -> text?
 extern fn rt_env_set(name: text, value: text) -> bool
@@ -1709,6 +1712,12 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         if optional_return:
             return Some(Ok(backend_value_option_v1(Some(args[0]))))
         return Some(Ok(args[0]))
+    if name == "rt_get_host_target_code" and module_name == "lib.nogc_sync_mut.sffi.host_target_code":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_get_host_target_code takes no arguments", None)))
+        val target_code = unsafe(capabilities: [ffi]):
+            get_host_target_code()
+        return Some(Ok(Value.Int(target_code)))
     # rt_platform_name had no binding here, so the extern's empty body returned
     # nil (unregistered_extern_silent_nil class) and host_path called .lower()
     # on it. Every declarer types it as non-optional text; the name is one
@@ -1944,6 +1953,21 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
                     return Some(Ok(backend_value_option_v1(None)))
                 return Some(Ok(Value.Nil))
     if module_name == "lib.nogc_sync_mut.io.file_ops":
+        if name == "rt_file_write_text_at":
+            if args.len() != 3:
+                return Some(Err(BackendError.runtime_error("rt_file_write_text_at takes three arguments", None)))
+            match (args[0], args[1], args[2]):
+                case (Value.String(path), Value.Int(offset), Value.String(data)):
+                    # Preserve file_append's no-open contract across providers.
+                    if offset < 0:
+                        return Some(Ok(Value.Int(-1)))
+                    if data == "":
+                        return Some(Ok(Value.Int(0)))
+                    val written = unsafe(capabilities: [ffi]):
+                        rt_file_write_text_at(path, offset, data)
+                    return Some(Ok(Value.Int(written)))
+                case _:
+                    return Some(Err(BackendError.type_error("rt_file_write_text_at expects (text, int, text)", None)))
         if name == "rt_file_read_regular_no_follow_bounded_bytes":
             return Some(interpreter_bounded_binary_read_abi(args))
         if name == "rt_dir_is_root_owned_no_follow_tagged_v1" and args.len() == 1:
