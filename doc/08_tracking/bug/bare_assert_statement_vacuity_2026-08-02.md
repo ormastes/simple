@@ -8,9 +8,7 @@ remains is OPEN 1 — the pure-Simple compiler discards bare `assert` — which
 needs the two coordinated changes plus a full bootstrap described below.
 
 **Date:** 2026-08-02
-**Status:** interpreter bare-`assert` FIXED (`7d73d4dd3a6e`); OPEN 2 FIXED
-(`62c075bbe3cf`); OPEN 3 FIXED (`f93a9abb5d0d`); **OPEN 1 still OPEN** — it
-needs more than the parser change first assumed, see the revised section below
+**Status:** closed — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64 (`da3618d33f`). Previously: interpreter bare-`assert` FIXED (`7d73d4dd3a6e`); OPEN 2 FIXED (`62c075bbe3cf`); OPEN 3 FIXED (`f93a9abb5d0d`); OPEN 1 fixed by `ad6d83e2542` + `0e0c4bb59b7`.
 **Related:** `doc/08_tracking/bug/` spec-DSL false-green family; shim-vacuity findings
 
 ## What was fixed

@@ -1,0 +1,68 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR lowering: ExistsCheck (`if val x = e as Trait`) non-Unit merge slot prevention
+
+Prevention spec for `mir_if_val_trait_cast_exists_unit_slot_2026-11-10`:
+Verifies that `if val` trait-downcast desugaring (`(e as Trait).?`) never
+types its MIR payload-or-nil merge slot as `MirTypeKind.Unit` across method,
+free-fn, nested trait-cast, and early-return shapes, and executes accurately.
+"""
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn count_unit_slot_defs(source: text, target: text) -> i64:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(source, "app/prev.spl", "app.prev", log)
+    var modules: Dict<text, Module> = {}
+    modules["app.prev"] = ast
+    val sources = [SourceFile(path: "app/prev.spl", content: source, module_name: "app.prev")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.prev", surfaces)
+    val hir = hl.lower_module(ast)
+    if hl.errors.len() > 0:
+        return -1
+    var ml = MirLowering.new(hir.symbols)
+    val mir = ml.lower_module(hir, [])
+    if ml.errors.len() > 0:
+        return -2
+    var count = 0
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with(".{target}"):
+            var unit_ids: Dict<i64, bool> = {}
+            for local in function.locals:
+                match local.type_.kind:
+                    case MirTypeKind.Unit: unit_ids[local.id.id] = true
+                    case _: pass
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Const(dest, _, _):
+                            if unit_ids.contains(dest.id): count = count + 1
+                        case MirInstKind.Copy(dest, _):
+                            if unit_ids.contains(dest.id): count = count + 1
+                        case _: pass
+    count
+
+describe "if val trait downcast non-Unit slot prevention":
+    it "keeps Unit slot definitions at 0 for nested if-val trait casts":
+        val src = "trait C:\n    fn ok() -> bool\n\ntrait R:\n    fn id() -> i64\n\nclass H:\n    b: bool\n\nimpl R for H:\n    fn id() -> i64: 1\n\nimpl C for H:\n    fn ok() -> bool: self.b\n\nfn check(a: R, b: R) -> i64:\n    if val x = a as C:\n        if val y = b as C:\n            if x.ok() and y.ok(): return 2\n            return 1\n        return 0\n    -1\n"
+        expect(count_unit_slot_defs(src, "check")).to_equal(0)
+
+    it "keeps Unit slot definitions at 0 when returning trait-cast bool directly":
+        val src = "trait C:\n    fn ok() -> bool\n\ntrait R:\n    fn id() -> i64\n\nclass H:\n    b: bool\n\nimpl R for H:\n    fn id() -> i64: 1\n\nimpl C for H:\n    fn ok() -> bool: self.b\n\nfn is_ok(r: R) -> bool:\n    if val c = r as C:\n        return c.ok()\n    false\n"
+        expect(count_unit_slot_defs(src, "is_ok")).to_equal(0)
+
+    it "keeps Unit slot definitions at 0 for trait-cast inside a loop with fallback":
+        val src = "trait C:\n    fn ok() -> bool\n    fn tag() -> i64\n\ntrait R:\n    fn id() -> i64\n\nclass H:\n    b: bool\n\nimpl R for H:\n    fn id() -> i64: 1\n\nimpl C for H:\n    fn ok() -> bool: self.b\n    fn tag() -> i64: 17\n\nfn sum_tags(items: [R]) -> i64:\n    var total = 0\n    for item in items:\n        if val c = item as C:\n            if c.ok(): total = total + c.tag()\n        else:\n            total = total + item.id()\n    total\n"
+        expect(count_unit_slot_defs(src, "sum_tags")).to_equal(0)

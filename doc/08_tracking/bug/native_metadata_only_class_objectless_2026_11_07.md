@@ -1,8 +1,6 @@
 # Metadata-only classes incorrectly require native objects
 
-Status: OPEN. The source repair is provisionally reviewed; native qualification
-against the changed compiler remains pending. This is not an Item 5 completion
-or compiler admission claim.
+Status: closed — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64 (`da3618d33f`). Previously: OPEN; source repair provisionally reviewed (`204128b335a`).
 
 ## Observed failure
 

@@ -1,0 +1,54 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR lowering: bare `assert` desugars to `__assert` and emits abort lowering
+
+Prevention spec for `bare_assert_statement_vacuity_2026-08-02`:
+Ensures bare `assert <cond>` and `assert <cond>, <msg>` do not get discarded
+by `parser_stmts.spl` and lower in `MirLowering` to explicit branch +
+`rt_panic` in an `assert_failure` block, rather than being dropped as a no-op.
+"""
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+
+fn lower_assert_prevention_mir(source: text, target: text) -> (text, text):
+    val parsed = parse_full_frontend(source, "bare_assert_prev.spl", "bare_assert_prev", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("bare_assert_prev.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var errors = ""
+    for err in hir_lowering.errors:
+        errors = errors + "hir: " + err.message + "\n"
+    for err in mir_lowering.errors:
+        errors = errors + "mir: " + err.message + "\n"
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with(".{target}"):
+            return (serialize_mir_function(function), errors)
+    ("", errors)
+
+describe "bare assert native MIR lowering prevention":
+    it "lowers bare assert with message into assert_success/assert_failure + rt_panic":
+        val src = "fn check_val(x: i64) -> i64:\n" +
+            "    assert x > 0, \"bare assert sentinel\"\n" +
+            "    x\n"
+        val (mir, errors) = lower_assert_prevention_mir(src, "check_val")
+        expect(errors).to_equal("")
+        expect(mir).to_contain("assert_success")
+        expect(mir).to_contain("assert_failure")
+        expect(mir).to_contain("rt_panic")
+
+    it "lowers bare assert without message inside nested control flow":
+        val src = "fn guard_nested(flag: bool, n: i64) -> i64:\n" +
+            "    if n > 0:\n" +
+            "        assert flag\n" +
+            "    n\n"
+        val (mir, errors) = lower_assert_prevention_mir(src, "guard_nested")
+        expect(errors).to_equal("")
+        expect(mir).to_contain("assert_failure")
+        expect(mir).to_contain("rt_panic")

@@ -3,7 +3,7 @@
 Date: 2026-10-16
 Bug: BUG-NATIVE-NESTED-STRUCT-NIL-COPY-20261016
 Database registration: pending; no admitted database tool available.
-Status: source workaround proposed; native qualification UNRUN.
+Status: closed — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64 (`da3618d33f`). Previously: source workaround proposed; native qualification UNRUN.
 Recover: 6ba18bacb6c431956ade4156b10397250d8e550a
 
 The first TCO control execution of strict candidate 5735AC33C7D49EFEDFBCD6DE1E2F6BC0D638716D89AAE7A6BB063B1643307296 failed with 0xC0000005. The retained Windows dump and mapped COFF place the read of address 3 inside the by-value MirFunction copy at entry to TailCallOptimization.run_on_function, before its source body. Actual captured stack slots contain has_driver_manifest_attr=0 and driver_manifest_attr=3. Heap-record pages were unavailable; no heap inspection is claimed.
