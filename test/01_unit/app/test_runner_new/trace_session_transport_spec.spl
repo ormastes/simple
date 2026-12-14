@@ -1,0 +1,36 @@
+# @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
+use std.spec.*
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner_new.trace_execution_config.{TraceExecutionConfigCapture, capture_trace_execution_configuration}
+
+fn capture_session_request(flags: [text]) -> TraceExecutionConfigCapture:
+    val options = parse_test_args(["--no-cache", "--timeout=90"] + flags)
+    capture_trace_execution_configuration(options, ["test/a_spec.spl"], "lane", "shard", 0, 1).unwrap()
+
+describe "Trace execution session transport requests":
+    it "records the daemon and sharing defaults as unsupported":
+        val default_request = capture_session_request([])
+        val explicit_daemon = capture_session_request(["--session-daemon"])
+        expect(default_request.configuration.unsupported_fields).to_contain("session_daemon")
+        expect(default_request.configuration.unsupported_fields).to_contain("session_share")
+        expect(default_request.configuration_id).to_equal(explicit_daemon.configuration_id)
+
+    it "clears both session requests when the daemon is disabled":
+        val default_request = capture_session_request([])
+        val direct = capture_session_request(["--no-session-daemon"])
+        expect(direct.configuration.unsupported_fields.contains("session_daemon")).to_equal(false)
+        expect(direct.configuration.unsupported_fields.contains("session_share")).to_equal(false)
+        expect(direct.configuration_id == default_request.configuration_id).to_equal(false)
+        expect(direct.configuration.unresolved_fields).to_contain("worker_environment")
+
+    it "distinguishes daemon-only and share-only requests from direct execution":
+        val direct = capture_session_request(["--no-session-daemon"])
+        val daemon = capture_session_request(["--session-daemon", "--no-session-share"])
+        val shared = capture_session_request(["--no-session-daemon", "--session-share"])
+        expect(daemon.configuration.unsupported_fields).to_contain("session_daemon")
+        expect(daemon.configuration.unsupported_fields.contains("session_share")).to_equal(false)
+        expect(shared.configuration.unsupported_fields).to_contain("session_share")
+        expect(shared.configuration.unsupported_fields.contains("session_daemon")).to_equal(false)
+        expect(daemon.configuration_id == direct.configuration_id).to_equal(false)
+        expect(shared.configuration_id == direct.configuration_id).to_equal(false)
+        expect(shared.configuration_id == daemon.configuration_id).to_equal(false)

@@ -8,9 +8,11 @@
 
 use app.bug.closure_gate.{TestCaseIdV1, BackendIdV1, SnapshotDigestV1, BugRunPhaseV1, BugRunOutcomeV1, BugTestRunV1}
 use std.common.traceability.model.{trace_sorted_ids}
+use std.common.traceability.run_plan.{TraceRunPlan, TraceCaseEventFile, trace_plan_with_sources, reconcile_trace_case_events}
+use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
 use std.common.traceability.test_query.{TestCasePath, TestCaseName, TestCaseKey, TestRunId, TestQueryRow, TestQueryStatus, TestQueryError, TestQueryErrorKind, project_run_case_rows}
 use std.database.test_extended.source_revision.{TestSourceRevision}
-use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb, prepared_sspec_digests}
 use app.test_runner_new.test_query_cli.{TestDbFilePath, open_test_db_read_only}
 
 pub struct BugTestDbRunLoadV1:
@@ -101,6 +103,18 @@ pub fn bug_test_runs_from_query_rows_v1(rows: [TestQueryRow], phase: BugRunPhase
         ))
     out
 
+fn _closure_source_plan(owner: RunnerTestDb, plan: TraceRunPlan) -> Result<TraceRunPlan, text>:
+    if not plan.binary_id.starts_with("worker-sha256:"):
+        return Ok(plan)
+    for item in plan.cases:
+        if item.source_sha256 == "":
+            val metadata = match owner.db.get_trace_sspec_metadata(plan.run_id)?:
+                case Some(value): value
+                case None: return Err("pinned worker plan has no prepared source digest for " + item.test_path)
+            # The database validates the metadata against this exact plan.
+            return Ok(trace_plan_with_sources(plan, prepared_sspec_digests(metadata)))
+    Ok(plan)
+
 fn _load_one_run(owner: RunnerTestDb, run_id: TestRunId, phase: BugRunPhaseV1, phase_label: text) -> Result<BugTestDbRunLoadV1, TestQueryError>:
     val _known = owner.select_query_run_ids(Some(run_id))?
     val source = owner.run_source_revision(run_id.value)
@@ -110,8 +124,34 @@ fn _load_one_run(owner: RunnerTestDb, run_id: TestRunId, phase: BugRunPhaseV1, p
     val by_path = match owner.db.get_trace_case_events_by_path(run_id.value):
         case Ok(grouped): grouped
         case Err(reason): return Err(TestQueryError(kind: TestQueryErrorKind.StoreUnreadable, detail: reason))
+    val paths = trace_sorted_ids(by_path.keys())
+    match plan:
+        case Some(frozen):
+            # Recording retains partial observations even when completion is
+            # refused. They remain queryable as history but cannot close bugs.
+            var completed = false
+            for run in owner.list_runs("completed"):
+                if run.run_id == run_id.value and run.end_time != "":
+                    completed = true
+                    break
+            if not completed:
+                return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has not completed"]))
+            var streams: [TraceCaseEventFile] = []
+            for path in paths:
+                streams.push(TraceCaseEventFile(test_path: path, events: by_path.get(path) ?? []))
+            val source_plan = match _closure_source_plan(owner, frozen):
+                case Ok(value): value
+                case Err(reason):
+                    return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {reason}"]))
+            match reconcile_trace_case_events(source_plan, streams):
+                case Ok(completion):
+                    if completion.complete != TraceCompletenessV1.Complete:
+                        return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {completion.reason}"]))
+                case Err(reason):
+                    return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {reason}"]))
+        case None: pass
     var rows: [TestQueryRow] = []
-    for path_str in trace_sorted_ids(by_path.keys()):
+    for path_str in paths:
         val path = TestCasePath(value: path_str)
         val events = by_path.get(path_str) ?? []
         var seen_names: Dict<text, bool> = {}
