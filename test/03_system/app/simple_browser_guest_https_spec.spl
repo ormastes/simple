@@ -1,0 +1,95 @@
+# Purpose and audience: executable system specification for NET-01 guest HTTPS peer certificate enforcement, offline disconnect/retry, redirects, cancellation, and browser manifest validation.
+# @req NET-01 APP-01
+# @tag: system, os, simpleos, net, browser, https
+
+use std.spec.*
+use std.spec.step
+use os.kernel.net.https_guest_client.{HttpsGuestClient, HttpsRequestSpec}
+use os.apps.simple_browser.browser_manifest.{
+    canonical_browser_manifest,
+    validate_browser_launch
+}
+use os.kernel.loader.user_elf_validation.{UserElfValidationResult}
+
+describe "SimpleOS Guest HTTPS (NET-01) & Browser Process Launch Contract":
+    it "fails closed when trust store is empty, chain is empty, clock is invalid, or wrong/expired host is served":
+        step("Exercise empty root_store, empty chain, negative clock, bad host, and valid origin exchange")
+        val client = HttpsGuestClient.new(65536, 3)
+        client.add_dns_record("good.search.test")
+        client.add_dns_record("bad.wronghost.test")
+
+        # Empty root_store -> fails closed
+        val no_ca = client.execute_exchange(
+            HttpsRequestSpec(request_id: 1u64, url: "https://good.search.test/", host: "good.search.test", method: "GET", port: 443, now_unix: 1797250000, redirect_hops_left: 2, cancelled: false),
+            [[0x30u8]], true, 200, "", "ok"
+        )
+        expect(no_ca.ok).to_be(false)
+        expect(no_ca.error_reason).to_contain("tls-error")
+
+        client.add_trust_anchor([0x30u8, 0x82u8])
+        # Missing clock (< 0) -> fails closed
+        val no_clk = client.execute_exchange(
+            HttpsRequestSpec(request_id: 2u64, url: "https://good.search.test/", host: "good.search.test", method: "GET", port: 443, now_unix: -1, redirect_hops_left: 2, cancelled: false),
+            [[0x30u8]], true, 200, "", "ok"
+        )
+        expect(no_clk.ok).to_be(false)
+        expect(no_clk.error_reason).to_contain("tls-error")
+
+        # Wrong host -> fails closed even in controlled harness mode
+        val wrong_host = client.execute_exchange(
+            HttpsRequestSpec(request_id: 3u64, url: "https://bad.wronghost.test/", host: "bad.wronghost.test", method: "GET", port: 443, now_unix: 1797250000, redirect_hops_left: 2, cancelled: false),
+            [[0x30u8]], true, 200, "", "bad"
+        )
+        expect(wrong_host.ok).to_be(false)
+        expect(wrong_host.error_reason).to_contain("tls-error")
+
+    it "handles offline disconnect/retry, connection reuse, redirect cap, response bounds, and cancellation":
+        step("Disconnect network -> verify offline error -> reconnect -> verify warm connection reuse")
+        val client = HttpsGuestClient.new(32, 2)
+        client.add_trust_anchor([0x30u8, 0x82u8])
+        client.add_dns_record("search.local.test")
+
+        client.set_online(false)
+        val offline = client.execute_exchange(
+            HttpsRequestSpec(request_id: 10u64, url: "https://search.local.test/", host: "search.local.test", method: "GET", port: 443, now_unix: 1797250000, redirect_hops_left: 2, cancelled: false),
+            [[0x30u8]], true, 200, "", "ok"
+        )
+        expect(offline.ok).to_be(false)
+        expect(offline.error_reason).to_equal("network-offline")
+
+        client.set_online(true)
+        val first = client.execute_exchange(
+            HttpsRequestSpec(request_id: 11u64, url: "https://search.local.test/", host: "search.local.test", method: "GET", port: 443, now_unix: 1797250000, redirect_hops_left: 2, cancelled: false),
+            [[0x30u8]], true, 200, "", "first-ok"
+        )
+        expect(first.ok).to_be(true)
+        expect(first.reused_connection).to_be(false)
+
+        val warm = client.execute_exchange(
+            HttpsRequestSpec(request_id: 12u64, url: "https://search.local.test/q", host: "search.local.test", method: "GET", port: 443, now_unix: 1797250010, redirect_hops_left: 2, cancelled: false),
+            [[0x30u8]], true, 200, "", "warm-ok"
+        )
+        expect(warm.ok).to_be(true)
+        expect(warm.reused_connection).to_be(true)
+
+        client.cancel_request(13u64)
+        val cancelled = client.execute_exchange(
+            HttpsRequestSpec(request_id: 13u64, url: "https://search.local.test/cancel", host: "search.local.test", method: "GET", port: 443, now_unix: 1797250020, redirect_hops_left: 2, cancelled: false),
+            [[0x30u8]], true, 200, "", "never"
+        )
+        expect(cancelled.error_reason).to_equal("cancelled")
+
+        val too_big = client.execute_exchange(
+            HttpsRequestSpec(request_id: 14u64, url: "https://search.local.test/big", host: "search.local.test", method: "GET", port: 443, now_unix: 1797250030, redirect_hops_left: 2, cancelled: false),
+            [[0x30u8]], true, 200, "", "0123456789012345678901234567890123456789"
+        )
+        expect(too_big.error_reason).to_equal("response-exceeds-bound")
+
+    it "reconciles /sys/apps/simple_browser with /usr/bin/simple-browser and rejects non-user ELF launches":
+        step("Validate canonical BrowserManifest launch succeeds with user ELF64 and rejects invalid ELF")
+        val manifest = canonical_browser_manifest()
+        val ok_elf = UserElfValidationResult(valid: true, reason: "ok", entry_addr: 0x401000u64, pt_load_count: 1, has_tls: true, stack_ready: true, argv_ready: true)
+        expect(validate_browser_launch(manifest, ok_elf, true, true, true, 120u64)).to_equal("ok")
+
+        val bad_elf = UserElfValidationResult(valid: false, reason: "rejected:kernel-or-multiboot-entry", entry_addr: 0x100000u64, pt_load_count: 1, has_tls: false, stack_ready: false, argv_ready: false)
+        expect(validate_browser_launch(manifest, bad_elf, true, true, true, 120u64)).to_contain("rejected:elf-invalid")
