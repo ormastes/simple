@@ -3,6 +3,7 @@ set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
+. "$ROOT_DIR/scripts/lib/host.shs"
 
 SIMPLE_BINARY="${SIMPLE_BINARY:-bin/simple}"
 BUILD_DIR="${BUILD_DIR:-build/simple-core-smoke}"
@@ -160,12 +161,7 @@ build_smoke_executable() (
 )
 
 scope_reuse_digest() (
-    if command -v sha256sum >/dev/null 2>&1; then
-        result=$(sha256sum <"$2") || exit 1
-    else
-        result=$(shasum -a 256 <"$2") || exit 1
-    fi
-    digest=${result%% *}
+    digest=$(host_sha256_file "$2") || exit 1
     case "$digest" in *[!0-9a-f]*) exit 1 ;; esac
     [ "${#digest}" -eq 64 ] || exit 1
     printf 'simple_core_scope_reuse_%s_sha256=%s\n' "$1" "$digest"
@@ -277,11 +273,13 @@ scrs_selftest() {
         st_checked=$((st_checked + 1))
         st_out="$st_dir/old smoke $1"
         cp "$st_dir/producer" "$st_out"
-        if SIMPLE_BINARY="$st_dir/producer" build_smoke_executable "$st_out" "$1" 2>"$st_dir/link.err"; then
+        if SIMPLE_BINARY="$st_dir/producer" SIMPLE_SMOKE_HOST_LIB="$ROOT_DIR/scripts/lib/host.shs" \
+            build_smoke_executable "$st_out" "$1" 2>"$st_dir/link.err"; then
             st_got=pass
         else
             st_got=fail
         fi
+        if [ "$1" = symlink ] && [ ! -L "$st_out" ]; then st_got=invalid-fixture; fi
         if [ "$st_got" = "$2" ]; then
             echo "selftest ok: link-$1"
         else
@@ -297,7 +295,7 @@ case "$2" in
     stale) exit 0 ;;
     empty) : >"$4"; chmod +x "$4" ;;
     text) echo invalid >"$4" ;;
-    symlink) ln -s "$0" "$4" ;;
+    symlink) . "$SIMPLE_SMOKE_HOST_LIB"; host_symlink "$0" "$4" ;;
     failed) cp "$0" "$4"; exit 1 ;;
     fresh) cp "$0" "$4" ;;
 esac
@@ -310,8 +308,8 @@ PRODUCER
     st_checked=$((st_checked + 1))
     printf abc >"$st_dir/digest-input"
     if [ "$(scope_reuse_digest source "$st_dir/digest-input")" = "simple_core_scope_reuse_source_sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" ] &&
-        ! (sha256sum() { echo broken; }; scope_reuse_digest bad "$st_dir/digest-input") &&
-        ! (sha256sum() { echo failed; return 1; }; scope_reuse_digest failed "$st_dir/digest-input"); then
+        ! (host_sha256_file() { echo broken; }; scope_reuse_digest bad "$st_dir/digest-input") &&
+        ! (host_sha256_file() { echo failed; return 1; }; scope_reuse_digest failed "$st_dir/digest-input"); then
         echo "selftest ok: scope-reuse-digest"
     else
         echo "selftest FAIL: scope-reuse-digest"
