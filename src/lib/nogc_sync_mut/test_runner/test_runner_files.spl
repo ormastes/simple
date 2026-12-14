@@ -6,7 +6,7 @@ use std.nogc_sync_mut.test_runner.test_runner_types.{SkipFeatureInfo, TestExecut
 use std.nogc_sync_mut.test_runner.test_cache_entry.{TestCacheEntry}
 use std.nogc_sync_mut.io.sysinfo_ops.{path_basename}
 use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
-use std.io_runtime.{dir_walk, read_file_text_result}
+use std.io_runtime.{cwd, dir_walk, read_file_text_result}
 use std.spec.platform_os.{is_os_platform_tag}
 use std.nogc_sync_mut.path.{normalize_path}
 use std.common.path_pure.{to_slash}
@@ -372,28 +372,43 @@ pub fn file_has_di_test_tag(file_path: text) -> bool:
 pub fn extract_cover_annotations(file_path: text) -> [text]:
     """Extract # @cover annotations from a spec's header (everything before
     the first `use`/`describe` line -- see extract_cover_annotations_for_coverage)."""
+    if not file_exists(file_path):
+        return []
     extract_cover_annotations_for_coverage(file_path)
 
 # Legacy exemption list: checked-in, reviewed, sorted, shrink-only. Specs on it
 # run without a header `# @cover`; every other system spec still needs one.
 val COVER_EXEMPTIONS_PATH = "config/test/cover_exemptions.txt"
 
-fn cover_exemption_key(norm: text) -> text:
-    """Repo-relative `test/...` key for a normalized spec path."""
-    if norm.starts_with("test/"):
-        return norm
-    val parts = norm.split("/test/")
-    if parts.len() < 2:
-        return norm
-    var key = "test"
-    var i = 1
-    while i < parts.len():
-        key = key + "/" + parts[i]
-        i = i + 1
-    key
+# Exemptions belong to the checkout containing the loaded configuration.
+# A different tree may have the same test/... suffix.
+fn cover_selection_path(norm: text, root: text) -> text:
+    val path = normalize_path(norm)
+    if path.starts_with(root):
+        return path.slice(root.byte_len(), path.byte_len())
+    path
+
+fn cover_policy_applies(path: text) -> bool:
+    val scoped = "/" + path
+    if not scoped.contains("/system/") and not scoped.contains("/03_system/"):
+        return false
+    # Preserve the exclusion for test/fixtures and test/helpers as well
+    # as helper directories within the selected system suite.
+    if path.starts_with("test/"):
+        return not scoped.contains("/helpers/") and not scoped.contains("/fixtures/")
+    var system = false
+    for part in path.split("/"):
+        if part == "system" or part == "03_system":
+            system = true
+        elif system and (part == "helpers" or part == "fixtures"):
+            return false
+    system
 
 fn load_cover_exemptions() -> Dict<text, bool>:
     var set: Dict<text, bool> = {}
+    # Standalone projects need not ship the repository legacy list.
+    if not file_exists(COVER_EXEMPTIONS_PATH):
+        return set
     val content = file_read(COVER_EXEMPTIONS_PATH) ?? ""
     for line in content.split("\n"):
         val t = line.trim()
@@ -406,13 +421,13 @@ pub fn validate_system_test_covers(files: [text]) -> [text]:
     excluding the legacy exemption list (config/test/cover_exemptions.txt)."""
     var missing: [text] = []
     val exempt = load_cover_exemptions()
+    val base = normalize_path(cwd())
+    val root = if base == "/": "/" else: base + "/"
     for f in files:
-        val norm = f.replace("\\", "/")
-        if not norm.contains("/system/") and not norm.contains("/03_system/"):
+        val path = cover_selection_path(f, root)
+        if not cover_policy_applies(path):
             continue
-        if norm.contains("/helpers/") or norm.contains("/fixtures/"):
-            continue
-        if exempt.contains_key(cover_exemption_key(norm)):
+        if not has_parent_path_component(f) and exempt.contains_key(path):
             continue
         val covers = extract_cover_annotations(f)
         if covers.len() == 0:
