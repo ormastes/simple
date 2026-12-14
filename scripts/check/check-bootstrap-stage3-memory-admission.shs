@@ -50,6 +50,9 @@ runner_executable=$(host_readlink_f "$(command -v sh)")
 [ -x "$runner_executable" ] && [ ! -L "$runner_executable" ] ||
     fail "could not resolve runner fixture executable"
 cat >"$test_dir/native-build" <<'EOF'
+if [ "$#" -gt 0 ]; then
+    printf '%s\n' "$$" >"$1"
+fi
 sleep 2
 :
 EOF
@@ -121,28 +124,29 @@ assert_value 15728640 sample_3_cgroup_available_kib "$ready_evidence"
 assert_value "$runner" stage3_runner_pid "$ready_evidence"
 assert_value "$runner_executable" stage3_runner_executable "$ready_evidence"
 
-# The transcribed launcher publishes the PID that execs the requested binary,
-# not the background shell-function PID waiting around it.
+# Record the live executable running under the transcribed launcher.
+# The fixture publishes its own PID after exec, independently of the wrapper.
 observed_evidence="$test_dir/observed-runner.env"
 bootstrap_stage3_memory_admission_preflight "$observed_evidence" ||
     fail "observed-runner preflight failed"
 mkdir "$test_dir/observed-home" "$test_dir/observed-tmp"
+# The launcher resolves its RSS policy and watchdog from the source directory.
+host_symlink "$repo_root/scripts" "$test_dir/scripts"
 observed_pid_file="$test_dir/observed-runner.pid"
-BOOTSTRAP_STAGE3_RUNNER_PID_FILE="$observed_pid_file" \
 bootstrap_stage3_run_transcribed "$test_dir/observed.transcript" \
     "$test_dir" "$test_dir/observed.log" "$test_dir/observed-home" \
     "$test_dir/observed-tmp" /usr/bin:/bin -- \
-    "$runner_executable" native-build &
+    "$runner_executable" native-build "$observed_pid_file" &
 observed_wrapper=$!
 observed_wait=0
 while [ ! -s "$observed_pid_file" ] && [ "$observed_wait" -lt 5 ]; do
     sleep 1
     observed_wait=$((observed_wait + 1))
 done
-[ -s "$observed_pid_file" ] || fail "launcher did not publish executable PID"
+[ -s "$observed_pid_file" ] || fail "transcribed executable did not publish its PID"
 observed_runner=$(sed -n '1p' "$observed_pid_file")
 [ "$observed_runner" != "$observed_wrapper" ] ||
-    fail "launcher published shell-function PID"
+    fail "transcribed executable PID matched the wrapper"
 observed_recorded=0
 observed_wait=0
 while [ "$observed_wait" -lt 5 ]; do
