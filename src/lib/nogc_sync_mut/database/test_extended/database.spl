@@ -892,6 +892,27 @@ class TestDatabaseExtended:
                 found = Some(revision)
         found
 
+    # A failed worker launch is terminal, but is not a failed test case.
+    # Leave the original plan, source_head and all observation counts intact.
+    me interrupt_trace_run(run_id: text) -> Result<(), text>:
+        self.validate_trace_run_active(run_id)?
+        var runs = match self.db.get_table("test_runs"):
+            case Some(table): table
+            case None: return Err("interrupted trace has no run table")
+        var row = match runs.get_row(run_id):
+            case Some(existing): existing
+            case None: return Err("interrupted trace lost its run row")
+        if not runs.columns.contains("source_head") or row.get("source_head") != Some(""):
+            return Err("interrupted trace already has a source revision")
+        for column in ["test_count", "passed", "failed", "crashed", "timed_out"]:
+            if row.get(column) != Some("0"):
+                return Err("interrupted trace has prior run counts")
+        row.set("status", "crashed")
+        row.set("end_time", "{timestamp_now()}")
+        runs.update_row_checked(run_id, row)?
+        self.db.set_table("test_runs", runs)
+        Ok(())
+
     # Complete the run and bind its verified revision together. The caller owns
     # event reconciliation and the subsequent database save.
     me complete_verified_trace_run(

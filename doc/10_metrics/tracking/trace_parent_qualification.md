@@ -87,3 +87,21 @@ Binary input, digest and object mismatches, input length, clipped output,
 missing root and ordinary no-input capture were exercised. The interpreter
 could not launch the pinned DB helper. Repeat that test on a deployed
 runner before enabling the public trace path.
+
+## Interrupted worker qualification
+
+After preparation returns a validated run ID, exercise a worker launch
+failure and a malformed worker response in separate disposable checkouts.
+Keep the reported run ID and the original diagnostic. Reload TestDB and
+check that the run has status `crashed`, a terminal timestamp, zero case
+counts, no source revision and no case observations. The saved plan should
+remain available for diagnosis. Resuming it must fail.
+
+Use a real failing expectation as the control. Its run should complete with
+the verified revision, failure observations and failed test history. Test
+the stale writer case separately. A conflicting plan or existing observations
+must prevent interruption from overwriting another result.
+
+If preparation fails before the parent verifies the acknowledgment, it has
+no trusted run ID. Preserve the checkout and helper logs for investigation.
+Do not infer ownership from the most recent running row.
