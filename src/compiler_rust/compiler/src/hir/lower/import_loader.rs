@@ -3174,6 +3174,12 @@ mod imported_module_ast_memo_tests {
     /// budget is noise. N visits to one path must yield exactly ONE parse.
     #[test]
     fn repeated_import_of_the_same_module_parses_it_exactly_once() {
+        if !crate::test_helpers::in_isolated_test_process(
+            module_path!(),
+            "repeated_import_of_the_same_module_parses_it_exactly_once",
+        ) {
+            return;
+        }
         crate::perf_counters::set_enabled(true);
         crate::interpreter::clear_parsed_source_cache();
         crate::perf_counters::IMPORT_AST_PARSES.store(0, Ordering::Relaxed);
