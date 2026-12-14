@@ -1,0 +1,88 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR chained value-struct method receiver prevention
+Bug: mir_simd_chained_struct_method_unresolved_2026-11-06 -- same-module struct
+instance method dispatch miscompiled `self.struct_method_syms[k].id` in a single
+expression, breaking chained struct methods (`make_vec().add(v2).scale(3).sum()`)
+and `<simd_op>(...).to_array()` calls in native MIR lowering.
+Prevention: verify chained value-struct methods resolve cleanly with zero
+HIR/MIR errors and produce real MIR calls across free-call, nested-call,
+static-call, and method-call result receivers.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct ChainedMirAudit:
+    errors: [text]
+    probe_functions: i64
+    call_count: i64
+
+fn audit_chained_struct(src: text) -> ChainedMirAudit:
+    val file = "testdata/fixture_chained_struct_value_receiver.spl"
+    val parsed = parse_full_frontend(src, file, "fixture_chained_struct_value_receiver", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    val target_context = driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(hir.symbols, target_context)
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for e in hir_lowering.errors:
+        errors.push("HIR: " + e.message)
+    for e in lowering.errors:
+        errors.push("MIR: " + e.message)
+    var probe_functions = 0
+    var call_count = 0
+    for function in mir.functions.values():
+        if function.name != "probe" and not function.name.ends_with(".probe"):
+            continue
+        probe_functions = probe_functions + 1
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, _, _):
+                        call_count = call_count + 1
+                    case _: ()
+    ChainedMirAudit(errors: errors, probe_functions: probe_functions, call_count: call_count)
+
+val vec2_module = "struct Vec2:\n    x: i64\n    y: i64\n\nimpl Vec2:\n    static fn splat(v: i64) -> Vec2:\n        Vec2(x: v, y: v)\n    fn add(other: Vec2) -> Vec2:\n        Vec2(x: self.x + other.x, y: self.y + other.y)\n    fn scale(k: i64) -> Vec2:\n        Vec2(x: self.x * k, y: self.y * k)\n    fn sum() -> i64:\n        self.x + self.y\n    fn to_array() -> [i64]:\n        [self.x, self.y]\n\nfn make_vec(x: i64, y: i64) -> Vec2:\n    Vec2(x: x, y: y)\n\nfn combine_vecs(a: Vec2, b: Vec2) -> Vec2:\n    Vec2(x: a.x + b.x, y: a.y + b.y)\n\n"
+
+describe "chained value-struct method receiver resolution":
+    it "resolves free-call result chained through add/scale/sum":
+        val audit = audit_chained_struct(vec2_module + "fn probe() -> i64:\n    val v2 = Vec2(x: 3, y: 4)\n    make_vec(1, 2).add(v2).scale(3).sum()\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.probe_functions).to_equal(1)
+        expect(audit.call_count).to_be_greater_than(3)
+
+    it "resolves nested-call result chained through scale and to_array":
+        val audit = audit_chained_struct(vec2_module + "fn probe() -> i64:\n    val arr = combine_vecs(make_vec(2, 5), Vec2.splat(3)).scale(2).to_array()\n    arr[0] + arr[1]\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.probe_functions).to_equal(1)
+        expect(audit.call_count).to_be_greater_than(4)
+
+    it "resolves static-call result chained through add/scale/sum":
+        val audit = audit_chained_struct(vec2_module + "fn probe() -> i64:\n    Vec2.splat(4).add(Vec2(x: 1, y: 2)).scale(3).sum()\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.probe_functions).to_equal(1)
+        expect(audit.call_count).to_be_greater_than(3)
+
+    it "resolves method-call result chained through scale and sum":
+        val audit = audit_chained_struct(vec2_module + "fn probe(v1: Vec2, v2: Vec2) -> i64:\n    v1.add(v2).scale(3).sum()\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.probe_functions).to_equal(1)
+        expect(audit.call_count).to_be_greater_than(2)
+
+    it "resolves simd-style free-call and nested-call .to_array() receivers":
+        val simd_like = "struct Vec4i:\n    a: i32\n    b: i32\n    c: i32\n    d: i32\n\nimpl Vec4i:\n    static fn splat(x: i32) -> Vec4i:\n        Vec4i(a: x, b: x, c: x, d: x)\n    fn to_array() -> [i32]:\n        [self.a, self.b, self.c, self.d]\n\nfn simd_add(x: Vec4i, y: Vec4i) -> Vec4i:\n    Vec4i(a: x.a + y.a, b: x.b + y.b, c: x.c + y.c, d: x.d + y.d)\n\nfn simd_mul(x: Vec4i, y: Vec4i) -> Vec4i:\n    Vec4i(a: x.a * y.a, b: x.b * y.b, c: x.c * y.c, d: x.d * y.d)\n\n"
+        val audit = audit_chained_struct(simd_like + "fn probe() -> i64:\n    val w = Vec4i.splat(3i32)\n    val sums = simd_add(w, w).to_array()\n    val scaled = simd_mul(simd_add(w, w), w).to_array()\n    (sums[0] + scaled[1]).to_i64()\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.probe_functions).to_equal(1)
+        expect(audit.call_count).to_be_greater_than(4)
