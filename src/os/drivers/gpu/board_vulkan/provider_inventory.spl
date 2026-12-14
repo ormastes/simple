@@ -255,28 +255,34 @@ pub struct BoardVulkanPackagedProviderV1:
     manifest: ProviderManifest
     artifact_path: text
 
+pub enum BoardVulkanArtifactRoleV1:
+    Driver
+    Compiler
+    Renderer
+    Unknown
+
 pub struct BoardVulkanPackageEvidenceV1:
     source_package: text
     artifact_hash: text
     independence_group: text
-    vulkan_driver: bool
+    role: BoardVulkanArtifactRoleV1
 
 pub struct BoardVulkanIndependenceV1:
     reference_groups: [text]
     driver_groups: [text]
 
-fn board_vulkan_package_group_v1(source: text, artifact: text) -> (text, bool):
+fn board_vulkan_package_group_v1(source: text, artifact: text) -> (text, BoardVulkanArtifactRoleV1):
     if source == "mesa" and artifact in ["libvulkan_intel.so", "libvulkan_intel_hasvk.so",
             "libvulkan_lvp.so", "libvulkan_radeon.so", "libvulkan_nouveau.so",
             "libvulkan_asahi.so", "libvulkan_virtio.so"]:
-        return (INDEPENDENCE_GROUP_MESA, true)
+        return (INDEPENDENCE_GROUP_MESA, BoardVulkanArtifactRoleV1.Driver)
     if source == "glslang" and (artifact == "glslang" or artifact == "glslangValidator"):
-        return (INDEPENDENCE_GROUP_KHRONOS_GLSLANG, false)
+        return (INDEPENDENCE_GROUP_KHRONOS_GLSLANG, BoardVulkanArtifactRoleV1.Compiler)
     if source == "virglrenderer" and (artifact == "virgl_test_server" or artifact.starts_with("libvirglrenderer.so.")):
-        return (INDEPENDENCE_GROUP_VIRGLRENDERER, false)
+        return (INDEPENDENCE_GROUP_VIRGLRENDERER, BoardVulkanArtifactRoleV1.Renderer)
     if source.starts_with("nvidia-graphics-drivers-") and artifact.starts_with("libGLX_nvidia.so."):
-        return (INDEPENDENCE_GROUP_NVIDIA_PROPRIETARY, true)
-    ("", false)
+        return (INDEPENDENCE_GROUP_NVIDIA_PROPRIETARY, BoardVulkanArtifactRoleV1.Driver)
+    ("", BoardVulkanArtifactRoleV1.Unknown)
 
 pub fn provider_inventory_package_evidence_v1(artifact_path: text) -> Result<BoardVulkanPackageEvidenceV1, text>:
     if not artifact_path.starts_with("/") or artifact_path.contains("\n"):
@@ -299,7 +305,7 @@ pub fn provider_inventory_package_evidence_v1(artifact_path: text) -> Result<Boa
     if show_status != 0 or fields.len() != 2 or fields[1] != "installed" or source_result.trim().contains("\n"):
         return Err("could not establish installed source package for '{path}'")
     val source = fields[0]
-    val (group, driver) = board_vulkan_package_group_v1(source, path_basename(path))
+    val (group, role) = board_vulkan_package_group_v1(source, path_basename(path))
     if group == "":
         return Err("unrecognized board Vulkan artifact '{path}' from source package '{source}'")
     val (hash_result, _, hash_status) = process_run_timeout("/usr/bin/sha256sum", ["--", path], 10000)
@@ -307,7 +313,7 @@ pub fn provider_inventory_package_evidence_v1(artifact_path: text) -> Result<Boa
     if hash_status != 0 or digest.byte_len() != 64:
         return Err("could not hash packaged artifact '{path}'")
     Ok(BoardVulkanPackageEvidenceV1(source_package: source, artifact_hash: "sha256:" + digest,
-        independence_group: group, vulkan_driver: driver))
+        independence_group: group, role: role))
 
 pub fn provider_inventory_verified_packaging_v1(selected: [BoardVulkanPackagedProviderV1]) -> Result<BoardVulkanIndependenceV1, text>:
     var references: [text] = []
@@ -329,5 +335,5 @@ pub fn provider_inventory_verified_packaging_v1(selected: [BoardVulkanPackagedPr
                 return Err("{manifest.provider_id}: identical artifact bytes cannot certify separate groups")
         digest_groups[evidence.artifact_hash] = group
         if not references.contains(group): references.push(group)
-        if evidence.vulkan_driver and not drivers.contains(group): drivers.push(group)
+        if evidence.role == BoardVulkanArtifactRoleV1.Driver and not drivers.contains(group): drivers.push(group)
     Ok(BoardVulkanIndependenceV1(reference_groups: references, driver_groups: drivers))
