@@ -80,10 +80,25 @@ fi
 # Stage 3 already refuses concurrent heavy work; apply the SAME scan and gate
 # (scripts/check/lib/bootstrap-stage3/memory-admission.shs, this script's own
 # copy) before anything is superseded, so a busy-host refusal (exit 75) is
-# never recorded as a compiler rejection. There is no override, as for Stage 3:
-# run heavy lanes one at a time. SIMPLE_BOOTSTRAP_STAGE3_PROCESS_SNAPSHOT is the
-# shared test fixture hook. The gate's QEMU budget term gets the published cap,
-# else the largest row cap (62914560 KiB, the conservative bound).
+# never recorded as a compiler rejection. The shared gate requires live
+# memory evidence for QEMU overlap and prices the largest published row.
+BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY=${BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY:-1}
+export BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY
+admit_plan_build() {
+  # Use the same whole-build policy as bootstrap-from-scratch, including
+  # worker fit and any explicitly supplied cap.
+  admit_threads=${BOOTSTRAP_VERIFY_BUILD_THREADS:-8}
+  case "$admit_threads" in
+    ''|*[!0-9]*|0) echo "admit-stage2: BOOTSTRAP_VERIFY_BUILD_THREADS must be a positive decimal, got '$admit_threads'" >&2; return 64 ;;
+  esac
+  admit_cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || :)
+  case "$admit_cpus" in ''|*[!0-9]*|0) ;; *) [ "$admit_threads" -le "$admit_cpus" ] || admit_threads=$admit_cpus ;; esac
+  . "$src/scripts/bootstrap/lib/tree-rss-policy.shs"
+  bootstrap_tree_rss_whole_build_export "$admit_threads" "$src" || {
+    echo "admit-stage2: $bootstrap_tree_rss_refusal" >&2
+    return 125
+  }
+}
 BOOTSTRAP_STAGE3_FACADE_PATH=$(CDPATH= cd -- "$admit_dir/../check/lib" && pwd -P)/bootstrap-stage3-provenance.shs
 export BOOTSTRAP_STAGE3_FACADE_PATH
 . "$BOOTSTRAP_STAGE3_FACADE_PATH"
@@ -92,11 +107,35 @@ admit_scan="$root/concurrency-scan.env"
 : >"$admit_scan"
 bootstrap_stage3_memory_append_processes "$admit_scan" ||
   { echo "admit-stage2: concurrent heavy work scan unavailable; refusing (exit 75); see $admit_scan" >&2; exit 75; }
-admit_scan_status=0
-bootstrap_stage3_memory_require_exclusive_heavy "$admit_scan" \
-  "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-62914560}" || admit_scan_status=$?
-[ "$admit_scan_status" -eq 0 ] ||
-  { echo "admit-stage2: refused: concurrent heavy work on this host (Stage 3 / native-build / bootstrap peer; same gate as Stage 3 memory admission), status $admit_scan_status; run heavy lanes one at a time; see $admit_scan" >&2; exit 75; }
+admit_refuse_busy() {
+  echo "admit-stage2: refused: concurrent heavy work on this host (Stage 3 / native-build / bootstrap peer; same gate as Stage 3 memory admission), status $1; see $admit_scan" >&2
+  exit 75
+}
+bootstrap_stage3_memory_require_no_build_peers "$admit_scan" || admit_refuse_busy "$?"
+admit_plan_ready=0
+if [ "$bootstrap_stage3_memory_exclusive_qemu" -gt 0 ]; then
+  (bootstrap_stage3_memory_admission_preflight "$admit_scan") &&
+    [ "$(bootstrap_stage3_manifest_value status "$admit_scan")" = ready ] &&
+    [ "$(bootstrap_stage3_manifest_value provider "$admit_scan")" = linux-proc-meminfo-cgroup-v2 ] &&
+    [ "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" = enforce ] ||
+    { echo "admit-stage2: QEMU overlap memory preflight refused (exit 75); see $admit_scan" >&2; exit 75; }
+  admit_caller_dir=$(pwd -P)
+  cd "$src"
+  admit_plan_build ||
+    { echo "admit-stage2: QEMU overlap could not price the compiler verification (exit 75)" >&2; exit 75; }
+  cd "$admit_caller_dir"
+  admit_plan_ready=1
+  admit_overlap_cap=$SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB
+  admit_row_cap=${SIMPLE_BOOTSTRAP_TREE_RSS_CLI_ROW_CAP_KIB:-0}
+  if [ "$admit_row_cap" -gt "$admit_overlap_cap" ]; then
+    admit_overlap_cap=$admit_row_cap
+  fi
+  bootstrap_stage3_memory_require_exclusive_heavy "$admit_scan" "$admit_overlap_cap" ||
+    admit_refuse_busy "$?"
+else
+  bootstrap_stage3_memory_require_exclusive_heavy "$admit_scan" \
+    "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-62914560}" || admit_refuse_busy "$?"
+fi
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e "$root/rejection.env" ]; then
   mv "$root/rejection.env" "$root/rejection.env.superseded-$stamp"
@@ -134,7 +173,6 @@ trap 'admit_on_signal 143' TERM
 status=0
 (
   cd "$src"
-  BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY="${BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY:-1}"
   BOOTSTRAP_STAGE2_TEST_DELEGATE="${BOOTSTRAP_STAGE2_TEST_DELEGATE:-0}"
   # Older source roots resolve the repo for Windows metadata launches only
   # through SIMPLE_PROJECT_ROOT (Phase2 loads no Stage3 facade); the verifier
@@ -147,29 +185,8 @@ status=0
   # always expired there (exit=-2). Host-scaled default, env-overridable.
   # Published after the whole-build plan below, scaled by its worker fit.
   case "$plat" in *windows*) native_internal_default=14400 ;; *) native_internal_default=1800 ;; esac
-  export BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY BOOTSTRAP_STAGE2_TEST_DELEGATE SIMPLE_PROJECT_ROOT
-  # Same whole-build phase pricing bootstrap-from-scratch.sh gives this gate.
-  # Without it the campaign watchdog fell to its literal 5859375 KiB default
-  # and killed the single in-process full-CLI build at HIR module 9/3005
-  # (2026-11-05, data point 6 of doc/08_tracking/bug/tree_rss_floor_kills_
-  # stage2_compiler_tests_on_large_hosts_2026-10-15.md). The requested thread
-  # count is an upper bound (8 = the from-scratch lane's hard ceiling, never
-  # above the CPU count); the policy reduces it to what the host budget holds
-  # at the per-worker floor and refuses, naming the requirement, when not
-  # even one worker fits. An explicit cap in the environment is kept as-is.
-  admit_threads=${BOOTSTRAP_VERIFY_BUILD_THREADS:-8}
-  # A typo must not quietly become a different worker count (the verifier
-  # would die on it anyway): refuse non-numeric, never substitute.
-  case "$admit_threads" in
-    ''|*[!0-9]*|0) echo "admit-stage2: BOOTSTRAP_VERIFY_BUILD_THREADS must be a positive decimal, got '$admit_threads'" >&2; exit 64 ;;
-  esac
-  admit_cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || :)
-  case "$admit_cpus" in ''|*[!0-9]*|0) ;; *) [ "$admit_threads" -le "$admit_cpus" ] || admit_threads=$admit_cpus ;; esac
-  . "$src/scripts/bootstrap/lib/tree-rss-policy.shs"
-  bootstrap_tree_rss_whole_build_export "$admit_threads" "$src" || {
-    echo "admit-stage2: $bootstrap_tree_rss_refusal" >&2
-    exit 125
-  }
+  export BOOTSTRAP_STAGE2_TEST_DELEGATE SIMPLE_PROJECT_ROOT
+  [ "$admit_plan_ready" = 1 ] || admit_plan_build || exit $?
   # Same worker-fit timeout scaling bootstrap-from-scratch.sh applies: the
   # native internal, row and campaign (verifier default 7200 s) budgets were
   # calibrated for the requested workers, so scale them by ceil(requested /
