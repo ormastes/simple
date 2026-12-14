@@ -41,9 +41,42 @@ pub struct TraceCaseEventFile:
 fn _trace_case_scope_key(test_path: text, case_name: text) -> text:
     "{test_path.len()}:{test_path}{case_name}"
 
+# Only this namespace binds a single worker executable across a run. Older
+# binary IDs are opaque and cannot establish which executable ran.
+val TRACE_WORKER_PREFIX = "worker-sha256:"
+
+pub fn validate_trace_worker_id(identity: text) -> Result<(), text>:
+    if not identity.starts_with(TRACE_WORKER_PREFIX):
+        return Ok(())
+    val prefix_size = TRACE_WORKER_PREFIX.byte_len()
+    if identity.byte_len() != prefix_size + 64:
+        return Err("planned worker digest must contain 64 lowercase hex digits")
+    val bytes = identity.bytes()
+    for i in prefix_size..bytes.len():
+        val ch = bytes[i].to_i64()
+        if not ((ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102)):
+            return Err("invalid planned worker digest")
+    Ok(())
+
+# The plan is validated before recording or reconciliation. Never fill a
+# missing worker fact from the plan or from the recorder's own executable.
+pub fn check_trace_worker_events(identity: text, events: [TraceCaseEvent]) -> Result<(), text>:
+    if not identity.starts_with(TRACE_WORKER_PREFIX):
+        return Ok(())
+    for event in events:
+        val facts = event.facts ?? TraceCaseFacts()
+        match facts.binary_digest:
+            case Some(digest):
+                if TRACE_WORKER_PREFIX + digest.value != identity:
+                    return Err("worker binary digest differs from prepared plan")
+            case None:
+                return Err("prepared plan requires a worker binary digest")
+    Ok(())
+
 pub fn validate_trace_run_plan(plan: TraceRunPlan) -> Result<(), text>:
     if plan.run_id == "" or plan.subject_id == "" or plan.configuration_id == "" or plan.expectation_id == "" or plan.binary_id == "":
         return Err("trace run plan identity is incomplete")
+    validate_trace_worker_id(plan.binary_id)?
     if plan.cases.len() == 0:
         return Err("feature trace run plan requires at least one planned case")
     if plan.cases.len() > TRACE_RUN_PLAN_MAX_CASES:
@@ -112,6 +145,7 @@ pub fn reconcile_trace_case_events(plan: TraceRunPlan, actual_files: [TraceCaseE
         event_count += file_events.events.len()
         if event_count > plan.cases.len() * 2:
             return Err("trace event count exceeds frozen plan budget")
+        check_trace_worker_events(plan.binary_id, file_events.events)?
         # Paths are unique above, so each start index belongs to this file.
         for position in 0..file_events.events.len():
             val event = file_events.events[position]

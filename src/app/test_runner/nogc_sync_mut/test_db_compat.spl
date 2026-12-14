@@ -23,7 +23,7 @@ use app.test_runner.nogc_sync_mut.test_db_record.{TestDbFileRow}
 use std.common.traceability.case_events.{decode_trace_case_events}
 use app.test_runner.nogc_sync_mut.trace_digests.{trace_events_for_recording}
 use std.io_runtime.{file_exists, file_hash_sha256_or_empty}
-use std.common.traceability.run_plan.{TraceRunPlan}
+use std.common.traceability.run_plan.{TraceRunPlan, check_trace_worker_events}
 use std.common.traceability.test_query.{TestQuery, TestQueryPage, TestQueryRow, TestQueryError, TestQueryErrorKind, TestRunId, TestPlannedCaseId, TestPlannedCaseIdentity, TestCasePath, TestCaseName, TestCaseKey, TestScopedQuery, project_run_case_rows, paginate_test_query_rows, scoped_test_query_identity, test_path_in_levels, TestLevelMatch}
 use std.common.traceability.model.{trace_sorted_ids}
 use std.common.traceability.run_request.{TraceRunRequest, validate_trace_run_request, materialize_trace_run_plan}
@@ -54,6 +54,7 @@ class RunnerTestDb:
     db: TestDatabaseExtended
     current_run_id: text
     _trace_prepare_failed: bool = false
+    _trace_binary_id: text = ""
     _trace_prepared_run_id: text = ""
     _trace_prepared_digests: Dict<text, text> = {}
 
@@ -85,6 +86,7 @@ class RunnerTestDb:
                 Err("trace SSpec intent was not durably prepared: " + reason)
             case Ok(_):
                 self._trace_prepared_digests = prepared_sspec_digests(metadata)
+                self._trace_binary_id = plan.binary_id
                 self._trace_prepared_run_id = run_id
                 Ok(plan)
 
@@ -134,6 +136,7 @@ class RunnerTestDb:
         match self.save():
             case Ok(_):
                 self._trace_prepared_digests = digests
+                self._trace_binary_id = plan.binary_id
                 self._trace_prepared_run_id = plan.run_id
                 Ok(())
             case Err(reason):
@@ -152,11 +155,12 @@ class RunnerTestDb:
     static fn resume_trace_run(run_id: text) -> Result<RunnerTestDb, text>:
         RunnerTestDb.resume_trace_owner(run_id, false)
 
-    static fn resume_trace_owner(run_id: text, require_sspec: bool) -> Result<RunnerTestDb, text>:
-        var owner = RunnerTestDb.load()?
+    static fn resume_trace_owner(run_id: text, require_sspec: bool, base: text = "doc/08_tracking/test/test_db") -> Result<RunnerTestDb, text>:
+        var owner = RunnerTestDb.load_at(base)?
         owner.db.validate_trace_run_active(run_id)?
         match owner.db.get_trace_run_plan(run_id)? :
-            case Some(_):
+            case Some(plan):
+                owner._trace_binary_id = plan.binary_id
                 match owner.db.get_trace_sspec_metadata(run_id)?:
                     case Some(metadata):
                         owner._trace_prepared_digests = prepared_sspec_digests(metadata)
@@ -209,6 +213,7 @@ class RunnerTestDb:
             return Err("trace events cannot be an empty execution claim")
         var prepared_digest = ""
         if self._trace_prepared_run_id == run_id:
+            check_trace_worker_events(self._trace_binary_id, events)?
             prepared_digest = self._trace_prepared_digests.get(test_file) ?? ""
         val attributed = trace_events_for_recording(events, prepared_digest)?
         self.db.record_trace_case_events(run_id, test_file, attributed)
