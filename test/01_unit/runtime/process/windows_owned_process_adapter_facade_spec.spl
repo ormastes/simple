@@ -13,9 +13,27 @@ adapter in src/runtime/runtime_process_owned.c from Simple code.
 use std.spec.*
 use std.spec.step
 use std.nogc_sync_mut.io.process_ops.{process_owned_start_v3}
-use std.nogc_sync_mut.time_prim.{thread_sleep}
+use std.nogc_sync_mut.io.process_ops.{OwnedProcessLease}
 
 const CMD_EXE: text = "C:/Windows/System32/cmd.exe"
+
+# The owned-process contract is poll-driven: `poll` advances the adapter
+# (drains pipes, observes exit, enforces the deadline) and delivers retained
+# output; `collect` only consumes a lease that is terminal with every kept
+# byte delivered (otherwise EAGAIN 11 / EBUSY 16, reaped=false). Returns the
+# stdout bytes delivered, or an error text.
+fn drive_to_terminal(lease: OwnedProcessLease) -> Result<i64, text>:
+    var delivered = 0
+    var tries = 0
+    while tries < 600:
+        match lease.poll(50, 65536, 65536):
+            case Err(reason): return Err("poll failed: {reason}")
+            case Ok(p):
+                delivered = delivered + p.stdout.len()
+                if p.terminal and p.stdout_delivered == p.stdout_kept and p.stderr_delivered == p.stderr_kept:
+                    return Ok(delivered)
+        tries = tries + 1
+    Err("lease never became terminal")
 
 describe "Windows owned-process facade runs a real child":
     it "should collect the exact exit code and output counts of an owned child":
@@ -27,28 +45,20 @@ describe "Windows owned-process facade runs a real child":
                 expect(receipt.accepted).to_equal(true)
                 expect(receipt.version).to_equal(1)
                 var lease = receipt.lease()
-                step("Collect until the child is reaped")
-                var reaped = false
-                var exit_code = -1
-                var stdout_seen = 0
-                var tries = 0
-                while not reaped and tries < 600:
-                    match lease.collect():
-                        case Err(reason): fail("collect failed: {reason}")
-                        case Ok(result):
-                            reaped = result.reaped
-                            exit_code = result.exit_code
-                            stdout_seen = result.stdout_seen
-                            if reaped:
-                                expect(result.timed_out).to_equal(false)
-                                expect(result.runtime_error).to_equal(0)
-                    tries = tries + 1
-                    if not reaped:
-                        thread_sleep(50)
-                step("Verify exit 7 and that stdout bytes were observed")
-                expect(reaped).to_equal(true)
-                expect(exit_code).to_equal(7)
-                expect(stdout_seen).to_be_greater_than(0)
+                step("Poll until terminal, draining stdout")
+                match drive_to_terminal(lease):
+                    case Err(reason): fail(reason)
+                    case Ok(delivered): expect(delivered).to_be_greater_than(0)
+                step("Collect the reaped child")
+                match lease.collect():
+                    case Err(reason): fail("collect failed: {reason}")
+                    case Ok(result):
+                        step("Verify exit 7 and that stdout bytes were observed")
+                        expect(result.reaped).to_equal(true)
+                        expect(result.timed_out).to_equal(false)
+                        expect(result.runtime_error).to_equal(0)
+                        expect(result.exit_code).to_equal(7)
+                        expect(result.stdout_seen).to_be_greater_than(0)
 
 describe "Windows owned-process facade rejects bad admission":
     it "should reject a missing executable without granting a lease":
@@ -65,18 +75,13 @@ describe "Windows owned-process facade rejects bad admission":
             case Err(reason): fail("owned start failed: {reason}")
             case Ok(receipt):
                 var lease = receipt.lease()
-                var reaped = false
-                var timed_out = false
-                var tries = 0
-                while not reaped and tries < 600:
-                    match lease.collect():
-                        case Err(reason): fail("collect failed: {reason}")
-                        case Ok(result):
-                            reaped = result.reaped
-                            timed_out = result.timed_out
-                    tries = tries + 1
-                    if not reaped:
-                        thread_sleep(50)
-                step("Verify the deadline was enforced")
-                expect(reaped).to_equal(true)
-                expect(timed_out).to_equal(true)
+                step("Poll until the deadline is enforced and the child is terminal")
+                match drive_to_terminal(lease):
+                    case Err(reason): fail(reason)
+                    case Ok(_): pass
+                match lease.collect():
+                    case Err(reason): fail("collect failed: {reason}")
+                    case Ok(result):
+                        step("Verify the deadline was enforced")
+                        expect(result.reaped).to_equal(true)
+                        expect(result.timed_out).to_equal(true)

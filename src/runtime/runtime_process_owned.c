@@ -6733,7 +6733,12 @@ static size_t owned_win_quote_arg(const char* arg, char* dst) {
     return w;
 }
 
-/* argv[0] is the program; the caller guarantees a NULL terminator. */
+/* argv[0] is the program; the caller guarantees a NULL terminator.
+ * The program token is written with `\` separators: cmd.exe scans its whole
+ * raw command line for switches, ignoring quotes, so `C:/Windows/System32/
+ * cmd.exe /c ...` matches `/c` inside `/cmd.exe` and runs `md.exe ...`
+ * ("The syntax of the command is incorrect."). The application name is
+ * resolved separately (owned_win_resolve_exe), so only the token changes. */
 static char* owned_win_build_cmdline(const char* const* argv) {
     size_t total = 0;
     for (size_t i = 0; argv[i]; i++) {
@@ -6745,7 +6750,11 @@ static char* owned_win_build_cmdline(const char* const* argv) {
     size_t w = 0;
     for (size_t i = 0; argv[i]; i++) {
         if (i) line[w++] = ' ';
+        size_t start = w;
         w += owned_win_quote_arg(argv[i], line + w);
+        if (i == 0) {
+            for (size_t k = start; k < w; k++) if (line[k] == '/') line[k] = '\\';
+        }
     }
     line[w] = '\0';
     return line;
