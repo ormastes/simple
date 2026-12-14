@@ -25,3 +25,16 @@ now emits `INT64_MAX` for the parser's synthetic IntLit(-1) omitted-end sentinel
 this C path (flat bridge fails loudly), so no array sibling. Spec:
 `test/01_unit/compiler/codegen/text_slice_omitted_end_codegen_spec.spl`.
 Verify: with a stage3 binary run that spec; then native-build `s[1:]` and check it equals s minus first byte.
+
+## Verification & Closure 2026-12-14 (Wave 5 Lane 2 — `rc-74` aarch64)
+
+- **Status:** `closed` (updated 2026-12-14)
+- **RC binary:** `simple-bootstrap-1.0.0-rc.74-linux-aarch64` (digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`, ancestor `da3618d33f3e1bd44482cfab9abe8398bf0c1505`)
+- **Fix commit:** `8eeddbfde8` is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505`.
+- **Workarounds:** `git grep -n "@workaround.*text_slice_omitted_end" src/` -> none.
+- **Native `rc-74` LLVM `--entry-closure` probe (`text_slice_probe.spl`, `exit=0`):**
+  - Build: 36.82s wall, 621412 kB peak RSS; Run: 0.00s wall, 1120 kB peak RSS.
+  - Output: `omitted_mid=bcd`, `omitted_zero=abcd`, `omitted_end=`, `explicit_neg=bc`, `method_neg=`, `empty_omitted=`, `utf8_omitted=Z`.
+- **Interpreter specs (`--mode=interpreter`, `SIMPLE_BIN=$RC74_SIMPLE`):**
+  - `reproducer=test/01_unit/compiler/codegen/text_slice_omitted_end_codegen_spec.spl`: `3/3` PASS (`exit=0`).
+  - `prevention=test/01_unit/compiler/codegen/text_slice_explicit_negative_and_bounds_prevention_spec.spl`: `3/3` PASS (`exit=0`).
