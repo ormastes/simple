@@ -1,22 +1,33 @@
 # hello_rs — SimpleOS Cargo smoke fixture
 
-`#![no_std]` Rust binary that targets `x86_64-unknown-simpleos`. Serves as the
-minimum viable fixture for the Rust cross-compile smoke (see
-`test/02_integration/os/port/rust/smoke_rustc_spec.spl`).
+This freestanding Rust program defines an x86-64 ELF entry point and a
+panic handler. Both loop forever. The smoke test inspects the binary without
+running it.
 
 ## Build
 
-    cd examples/simpleos_hello_rs
-    ../../scripts/cargo_simpleos.shs build --release
+Use nightly Cargo with the matching rust-src component, Clang and LLD.
+Set SIMPLEOS_SYSROOT to an absolute path containing lib/libsimpleos_c.a.
+The offline configuration uses the repository vendor directory by default.
+If it lacks dependencies from the nightly standard library lockfile, set
+SIMPLEOS_RUST_VENDOR to an absolute path to a matching Cargo vendor tree.
+To prepare that tree on a connected host, run the following outside the
+repository with the same nightly toolchain.
 
-Produces `target/x86_64-unknown-simpleos/release/hello_rs` (a tiny `_start`-entry ELF).
+    cargo vendor --locked --manifest-path "$(rustc --print sysroot)/lib/rustlib/src/rust/library/Cargo.toml" "$SIMPLEOS_RUST_VENDOR"
 
-## Interface contracts used
+Run from the repository root with that vendor tree.
 
-- IF-04 (Rust libstd PAL) — at `#![no_std]` level, no libstd surface touched.
-- IF-05 (LLVM sysroot) — consumed via `scripts/cargo_simpleos.shs` linker env.
-- IF-10 (Cargo vendored registry) — `.cargo/config.toml` pins offline mode.
+    cd examples/09_embedded/simpleos_hello_rs
+    cargo rustc --locked --release --config "source.vendored-sources.directory='$SIMPLEOS_RUST_VENDOR'" -- "-Lnative=$SIMPLEOS_SYSROOT/lib"
 
-## Expected output size
+Omit the --config argument to use the repository vendor directory.
+The output is target/x86_64-unknown-simpleos/release/hello_rs.
 
-Under 50 KB release build (LTO + strip). Panic handler is the only non-trivial code.
+## Integration test
+
+Run test/02_integration/os/port/rust/smoke_rustc_spec.spl from the repository
+root. It builds in a fresh temporary directory and checks ELF magic, class,
+endianness, executable type and architecture. The build case skips if the
+sysroot is unset or RUST_BUILD_DRY_RUN=1. The separate forked compiler check
+requires RUST_SRC/bin/rustc.
