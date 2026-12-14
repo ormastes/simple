@@ -1372,3 +1372,11 @@ those operations. The UI toolkit owns text shaping and OpenType layout beside
 its font renderer. Skia imports both sets of primitives through their existing
 module paths. These assignments remove four back edges. The 12 remaining rows
 come from Windows admission and file or runtime imports.
+
+**Stage 1 host adapters, 2026-12-14.** The file-system unit owns the hosted C
+include reader alongside the common C parser. The I/O boundary owns font
+registry reads. The UI toolkit owns the font rasterizer and its reexports.
+The security unit owns provider publication beside dynamic library admission.
+The graph now has nine backward imports, including six Windows admission
+imports still subject to D13 S4. The generated render2d manifest also includes
+the four existing glyph and coverage sources omitted by the previous snapshot.
