@@ -1,0 +1,74 @@
+# @req REQ-GENERIC-BOUND-TRANSPORT
+use std.spec.*
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_scoped}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_infer.*
+use compiler.types.type_infer_types.{HmInferContext, TypeInferError}
+
+fn constructor_errors(entry: text) -> [TypeInferError]:
+    val source = """
+trait Iterator:
+    type Item
+struct Counter:
+    label: text
+    value: i64
+    stride: i64 = 1
+impl Iterator for Counter:
+    type Item = i64
+fn keep_item<I, T>(iterator: I, item: T) -> T where I: Iterator<Item=T>:
+    item
+""" + entry
+    val parsed = parse_and_build_module_scoped(source, "constructors.spl", false)
+    expect(parser_has_errors()).to_equal(false)
+    var lowering = HirLowering.with_filename("constructors.spl")
+    val module = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    var context = HmInferContext.with_builtins()
+    context.infer_module(module)
+    expect(context.pending_bound_calls.len()).to_equal(0)
+    context.errors
+
+describe "HM inference for local struct constructors":
+    it "checks mixed and reordered fields and resolves the resulting iterator":
+        val errors = constructor_errors("""
+fn main() -> i64:
+    val a = keep_item(Counter(value: 0, label: "named"), 42)
+    val b = keep_item(Counter(1, label: "mixed"), a)
+    val c = keep_item(Counter(..Counter("spread", 0), value: 2), b)
+    c
+""")
+        for error in errors:
+            fail(error.message())
+        expect(errors.len()).to_equal(0)
+
+    it "reports the failed associated equality after resolving the local constructor":
+        val errors = constructor_errors("""
+fn main() -> text:
+    keep_item(Counter("items", 0), "wrong item")
+""")
+        expect(errors.len()).to_equal(1)
+        match errors[0]:
+            case TypeInferError.TraitNotImplemented(_, name, _): expect(name).to_equal("Iterator")
+            case error: fail(error.message())
+
+    it "checks field arguments and rejects unknown, duplicate, and extra fields":
+        val errors = constructor_errors("""
+fn wrong_value() -> Counter:
+    Counter(label: "counter", value: "not an integer")
+fn wrong_name() -> Counter:
+    Counter(label: "counter", value: 0, unknown: 1)
+fn duplicate_name() -> Counter:
+    Counter(label: "counter", label: "again", value: 1)
+fn extra_value() -> Counter:
+    Counter("counter", 1, 2, 3)
+""")
+        expect(errors.len()).to_equal(4)
+        var text = ""
+        for error in errors:
+            text = text + error.message() + "\n"
+        expect(text).to_contain("type mismatch")
+        expect(text).to_contain("unknown field 'unknown'")
+        expect(text).to_contain("duplicate field 'label'")
+        expect(text).to_contain("too many positional fields")
