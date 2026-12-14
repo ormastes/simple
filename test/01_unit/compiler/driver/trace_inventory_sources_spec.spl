@@ -1,0 +1,48 @@
+use std.spec.{describe, it, expect, fail}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.scv.compile_source_inventory_core.{
+    CompileSourceInventoryEntryV1, CompileSourceInventoryV1,
+    compile_source_inventory_digest_v1
+}
+use compiler.driver.driver_build.native_full_inventory_sources.{NativeFullInventorySourcesV1, native_full_inventory_select_v1, FrozenTraceEntryV1}
+
+val ENTRY = "test/01_unit/example_spec.spl"
+
+fn select_worker_rows(paths: [text], requested: text, digest: text) -> Result<NativeFullInventorySourcesV1, text>:
+    var entries: [CompileSourceInventoryEntryV1] = []
+    var lines: [text] = []
+    for path in paths:
+        val hash = sha256_text(path)
+        entries.push(CompileSourceInventoryEntryV1(path, hash, hash, hash, hash, hash, path.byte_len()))
+        lines.push("{path}|sha256_{hash}|{path.byte_len()}")
+    val inventory = CompileSourceInventoryV1(1, entries.len(), entries)
+    val rows = lines.join("\n")
+    var entry: FrozenTraceEntryV1? = None
+    if requested != "": entry = Some(FrozenTraceEntryV1(identity: requested, digest: digest))
+    native_full_inventory_select_v1("/snapshot", rows, inventory, sha256_text(rows),
+        compile_source_inventory_digest_v1(inventory), sha256_text("receipt"), entries.len(), entry)
+
+describe "Frozen SSpec inventory selection":
+    val providers = ["src/lib/nogc_sync_mut/spec.spl", "src/lib/nogc_sync_mut/spec/trace_events.spl",
+        "src/lib/nogc_sync_mut/spec/evidence_path.spl"]
+    it "accepts the exact test and framework inventory without unrelated OS modules":
+        val rows = select_worker_rows(providers + [ENTRY], ENTRY, sha256_text(ENTRY))
+        if rows.is_err():
+            fail(rows.unwrap_err())
+            return
+        expect(rows.unwrap().source_identities).to_contain(ENTRY)
+
+    it "retains the OS requirement for ordinary native inventory selection":
+        expect(select_worker_rows(providers + [ENTRY], "", "").unwrap_err()).to_equal("full-inventory-os-source-absent")
+
+    it "refuses an absent or changed spec even if an OS module exists":
+        val paths = providers + ["src/os/boot.spl"]
+        expect(select_worker_rows(paths, ENTRY, sha256_text(ENTRY)).unwrap_err()).to_equal("trace-inventory-entry-absent")
+        expect(select_worker_rows(paths + [ENTRY], ENTRY, sha256_text("stale")).unwrap_err()).to_equal("trace-inventory-entry-digest-mismatch")
+
+    it "refuses an inventory missing any evidence provider":
+        for omitted in providers:
+            var paths = [ENTRY]
+            for path in providers:
+                if path != omitted: paths.push(path)
+            expect(select_worker_rows(paths, ENTRY, sha256_text(ENTRY)).unwrap_err()).to_equal("trace-inventory-framework-absent:" + omitted)
