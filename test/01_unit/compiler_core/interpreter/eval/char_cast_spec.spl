@@ -1,0 +1,71 @@
+# Core evaluator casts between char and integer code points.
+#
+# A char is a one-scalar text in the core interpreter (ADR-005 char literals
+# lower to the same node): `c as i64` decodes its UTF-8 scalar, `n as char`
+# encodes code point n. Malformed UTF-8 (overlong, surrogate, > U+10FFFF) and
+# non-scalar code points are rejected.
+
+use std.spec.{describe, it, expect}
+use compiler.core.interpreter.mod.{core_jit_interpret}
+use compiler.core.interpreter.eval.{eval_has_error, eval_get_error}
+use compiler.core.interpreter.value.{val_is_int, val_get_int}
+
+# jit_init disables the JIT at threshold >= 999999: this selects the tree-walking
+# core evaluator under test.
+fn guest_result(source: text) -> i64:
+    val result = core_jit_interpret(source, "char_cast_guest.spl", 999999)
+    if eval_has_error():
+        print "guest error: {eval_get_error()}"
+        return -1000
+    if not val_is_int(result): return -1001
+    val_get_int(result)
+
+fn guest_error(source: text) -> text:
+    core_jit_interpret(source, "char_cast_guest.spl", 999999)
+    if not eval_has_error(): return ""
+    eval_get_error()
+
+describe "core evaluator char to integer casts":
+    it "casts an ASCII char to its code point":
+        expect(guest_result("fn main() -> i64:\n    val a = 'A'\n    a as i64\n")).to_equal(65)
+
+    it "decodes a two-byte char":
+        expect(guest_result("fn main() -> i64:\n    val e = 'é'\n    e as i64\n")).to_equal(233)
+
+    it "decodes a three-byte char":
+        expect(guest_result("fn main() -> i64:\n    val c = '€'\n    c as i64\n")).to_equal(8364)
+
+    it "decodes a four-byte char":
+        expect(guest_result("fn main() -> i64:\n    val c = '😀'\n    c as i64\n")).to_equal(128512)
+
+    it "rejects a multi-scalar text":
+        val err = guest_error("fn main() -> i64:\n    val s = \"ab\"\n    s as i64\n")
+        expect(err.contains("cast operand")).to_equal(true)
+
+describe "core evaluator integer to char casts":
+    it "encodes an ASCII code point":
+        expect(guest_result("fn main() -> i64:\n    val c = 65 as char\n    if c != 'A': return 1\n    0\n")).to_equal(0)
+
+    it "encodes a three-byte code point":
+        expect(guest_result("fn main() -> i64:\n    val c = 8364 as char\n    if c != '€': return 1\n    0\n")).to_equal(0)
+
+    it "round-trips code points through char":
+        val source = "fn main() -> i64:\n    if ((233 as char) as i64) != 233: return 1\n    if ((128512 as char) as i64) != 128512: return 2\n    if (('€' as i64) as char) != '€': return 3\n    0\n"
+        expect(guest_result(source)).to_equal(0)
+
+    it "rejects a surrogate code point":
+        val err = guest_error("fn main() -> i64:\n    val c = 0xD800 as char\n    0\n")
+        expect(err.contains("not a Unicode scalar value")).to_equal(true)
+
+    it "rejects a code point above U+10FFFF":
+        val err = guest_error("fn main() -> i64:\n    val c = 0x110000 as char\n    0\n")
+        expect(err.contains("not a Unicode scalar value")).to_equal(true)
+
+    it "rejects a negative code point":
+        val err = guest_error("fn main() -> i64:\n    val n = 0 - 1\n    val c = n as char\n    0\n")
+        expect(err.contains("not a Unicode scalar value")).to_equal(true)
+
+describe "core evaluator enum casts":
+    it "still casts an enum variant to its discriminant":
+        val source = "enum Color:\n    Red\n    Green\n    Blue\nfn main() -> i64:\n    val c = Color.Blue\n    c as i64\n"
+        expect(guest_result(source)).to_equal(2)
