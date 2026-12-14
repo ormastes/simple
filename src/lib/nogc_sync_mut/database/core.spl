@@ -19,7 +19,7 @@
 #   use app.io (file_write)
 #   file_write("doc/08_tracking/bug/bug_db.sdn", content)  // ❌ Race condition!
 
-use nogc_sync_mut.database.atomic (atomic_write, atomic_write_exclusive, atomic_read)
+use nogc_sync_mut.database.atomic (FileLock, atomic_write, atomic_write_exclusive, atomic_read)
 use std.convert (try_parse_int, try_parse_i32)
 
 use std.nogc_sync_mut.database.csm_seal.{csm_load_body, csm_seal_add, csm_seal_prune, csm_writer_algo}
@@ -34,6 +34,7 @@ struct StringId:
 extern fn rt_file_write_text(path: text, content: text) -> bool
 extern fn rt_file_exists(path: text) -> bool
 use std.io_runtime.{file_rename}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded, file_lock, file_unlock, file_atomic_write_bytes_durable}
 # Canonical text read: std.io_runtime's single blessed `pub fn file_read`; absent
 # or unreadable still yields "" for this module's callers. Not redefined here
 # (doc/08_tracking/bug/file_read_has_23_definitions_with_two_return_types_2026-08-16.md).
@@ -501,6 +502,9 @@ class SdnDatabase:
     modified: bool
     wal: WriteAheadLog?
     metrics: DbMetrics?
+    # Only snapshot owners retain the exact text parsed before normalization.
+    _published_snapshot: text? = None
+    _snapshot_wal: text? = None
 
     # Create new database
     static fn new(path: text) -> SdnDatabase:
@@ -515,10 +519,19 @@ class SdnDatabase:
 
     # Load existing database
     static fn load(path: text) -> SdnDatabase?:
+        SdnDatabase.load_snapshot(path, false)
+
+    static fn load_snapshot(path: text, retain: bool) -> SdnDatabase?:
         if not file_exists(path):
             return None
 
-        val raw_content = file_read(path)
+        var raw_content = ""
+        if retain:
+            match file_read_regular_no_follow_bounded(path, 500 * 1024 * 1024):
+                case Ok(data): raw_content = data
+                case Err(_): return None
+        else:
+            raw_content = file_read(path)
         if raw_content == "":
             return None
 
@@ -532,6 +545,8 @@ class SdnDatabase:
 
         var db = SdnDatabase(path: path, tables: {}, interner: StringInterner(str_to_id: {}, id_to_str: {}, next_id: StringId(value: 0)), modified: false, wal: None, metrics: None)
 
+        if retain:
+            db._published_snapshot = Some(raw_content)
         val normalized: text = content.replace("\r\n", "\n")
         val sections: [text] = normalized.split("\n\n")
         for section in sections:
@@ -564,7 +579,16 @@ class SdnDatabase:
 
         # Replay WAL for crash recovery: re-apply any entries written after last checkpoint
         var db_wal = WriteAheadLog.open(path)
-        val pending = db_wal.replay()
+        var pending: [WalEntry] = []
+        if retain:
+            val journal = atomic_read(db_wal.path)
+            if val bytes = journal:
+                db._snapshot_wal = Some(bytes)
+                pending = db_wal.replay_content(bytes)
+            elif file_exists(db_wal.path):
+                return None
+        else:
+            pending = db_wal.replay()
         if pending.len() > 0:
             for entry in pending:
                 if entry.entry_type == WalEntryType.Insert or entry.entry_type == WalEntryType.Update:
@@ -615,6 +639,55 @@ class SdnDatabase:
             sections.push(typed_table.to_sdn())
 
         sections.join("\n\n") + "\n\n"
+
+    # Extended TestDB shares the OS sidecar lock used by TestDbFileLock.
+    # atomic_write uses a different create-exclusive marker at the same path,
+    # so publication here must not acquire that marker inside this lock.
+    me save_snapshot() -> bool:
+        val content = self.serialized_content()
+        val handle = file_lock(self.path + ".lock", 10)
+        if handle < 0: return false
+        # Take the journal marker second, just as append/checkpoint writers do.
+        var journal_lock = FileLock.for_file(self.path + ".wal")
+        if not journal_lock.try_acquire(10000):
+            val _ = file_unlock(handle)
+            return false
+        val published = self.publish_snapshot_locked(content)
+        journal_lock.release()
+        val released = file_unlock(handle)
+        published and released
+
+    me publish_snapshot_locked(content: text) -> bool:
+        val journal_path = self.path + ".wal"
+        if val before = self._snapshot_wal:
+            val now = file_read_regular_no_follow_bounded(journal_path, before.byte_len())
+            if now.is_err() or now.unwrap() != before: return false
+        elif file_exists(journal_path):
+            return false
+        if val expected = self._published_snapshot:
+            val current = file_read_regular_no_follow_bounded(self.path, expected.byte_len())
+            if current.is_err() or current.unwrap() != expected: return false
+            if csm_load_body(self.path, expected).is_none(): return false
+        elif file_exists(self.path):
+            return false
+
+        val seal = csm_seal_add(self.path, content, csm_writer_algo(self.path))
+        if seal == "": return false
+        val written = if self._published_snapshot.?:
+            file_atomic_write_bytes_durable(self.path, content.to_bytes())
+        else:
+            atomic_write_exclusive(self.path, content)
+        if not written: return false
+        csm_seal_prune(self.path, seal)
+        self._published_snapshot = Some(content)
+        if val loaded = self.wal:
+            var journal = loaded
+            val checkpoint = journal.write_checkpoint(true)
+            if checkpoint.is_none(): return false
+            self._snapshot_wal = checkpoint
+            self.wal = Some(journal)
+        self.modified = false
+        true
 
     # Save to disk (atomic with file locking)
     me save() -> bool:

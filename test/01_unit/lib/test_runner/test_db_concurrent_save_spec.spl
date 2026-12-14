@@ -1,0 +1,212 @@
+# @req REQ-SSPEC-LIB
+# @cover src/lib/nogc_sync_mut/database/test_extended/database.spl
+use std.spec.{describe, it, expect}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use std.database.test_extended.source_revision.{TestSourceRevision}
+use std.database.test_extended.types.{TestRunCount}
+use std.nogc_sync_mut.database.csm_seal.{CSM_OK, csm_list, csm_verify, csm_write_sealed}
+use std.nogc_sync_mut.database.wal.{WalEntry, WalEntryType, wal_entry_from_line, wal_entry_to_line}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text, secure_temp_dir, file_remove, file_write}
+
+val FIRST_HEAD = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val SECOND_HEAD = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+val ONE = TestRunCount(value: 1)
+val ZERO = TestRunCount(value: 0)
+
+describe "Concurrent TestDB owner saves":
+    it "refuses a stale loaded owner and preserves the winning run and matching seal":
+        val directory = secure_temp_dir(get_temp_dir(), "test-db-stale-owner-").unwrap()
+        val base = directory + "/test_db"
+        val path = base + ".sdn"
+        var initial = RunnerTestDb.load_at(base).unwrap()
+        initial.save().unwrap()
+
+        var first = RunnerTestDb.load_at(base).unwrap()
+        var stale = RunnerTestDb.load_at(base).unwrap()
+        val first_run = first.start_run(Some(TestSourceRevision(value: FIRST_HEAD)))
+        val stale_run = stale.start_run(Some(TestSourceRevision(value: SECOND_HEAD)))
+        expect(first_run != stale_run).to_equal(true)
+        first.save().unwrap()
+        val winning_bytes = file_read_text(path).unwrap()
+        expect(csm_verify(path, winning_bytes).state).to_equal(CSM_OK)
+
+        val refused = stale.save()
+        val final_bytes = file_read_text(path).unwrap()
+        val seal_state = csm_verify(path, final_bytes).state
+        val reloaded = RunnerTestDb.load_at(base).unwrap()
+        dir_remove_all(directory)
+        expect(refused.is_err()).to_equal(true)
+        expect(final_bytes).to_equal(winning_bytes)
+        expect(seal_state).to_equal(CSM_OK)
+        expect(reloaded.run_source_revision(first_run)).to_equal(Some(TestSourceRevision(value: FIRST_HEAD)))
+        expect(reloaded.run_source_revision(stale_run).is_none()).to_equal(true)
+
+    it "refuses a second creator that observed the same absent database":
+        val directory = secure_temp_dir(get_temp_dir(), "test-db-creation-race-").unwrap()
+        val base = directory + "/test_db"
+        val path = base + ".sdn"
+        var first = RunnerTestDb.load_at(base).unwrap()
+        var stale = RunnerTestDb.load_at(base).unwrap()
+        expect(file_exists(path)).to_equal(false)
+        val first_run = first.start_run(Some(TestSourceRevision(value: FIRST_HEAD)))
+        val stale_run = stale.start_run(Some(TestSourceRevision(value: SECOND_HEAD)))
+        expect(first_run != stale_run).to_equal(true)
+        first.save().unwrap()
+        val winning_bytes = file_read_text(path).unwrap()
+
+        val refused = stale.save()
+        val final_bytes = file_read_text(path).unwrap()
+        val seal_state = csm_verify(path, final_bytes).state
+        val reloaded = RunnerTestDb.load_at(base).unwrap()
+        dir_remove_all(directory)
+        expect(refused.is_err()).to_equal(true)
+        expect(final_bytes).to_equal(winning_bytes)
+        expect(seal_state).to_equal(CSM_OK)
+        expect(reloaded.run_source_revision(first_run)).to_equal(Some(TestSourceRevision(value: FIRST_HEAD)))
+        expect(reloaded.run_source_revision(stale_run).is_none()).to_equal(true)
+
+    it "allows the same owner to complete a run and save again":
+        val directory = secure_temp_dir(get_temp_dir(), "test-db-owner-resave-").unwrap()
+        val base = directory + "/test_db"
+        val path = base + ".sdn"
+        var owner = RunnerTestDb.load_at(base).unwrap()
+        val run_id = owner.start_run(Some(TestSourceRevision(value: FIRST_HEAD)))
+        owner.save().unwrap()
+        owner.complete_run(run_id, ONE, ONE, ZERO, ZERO)
+        val second_save = owner.save()
+        val final_bytes = file_read_text(path).unwrap()
+        val seal_state = csm_verify(path, final_bytes).state
+        val reloaded = RunnerTestDb.load_at(base).unwrap()
+        dir_remove_all(directory)
+        expect(second_save.is_ok()).to_equal(true)
+        expect(seal_state).to_equal(CSM_OK)
+        val completed = reloaded.list_runs("completed")
+        expect(completed.len()).to_equal(1)
+        expect(completed[0].run_id).to_equal(run_id)
+        expect(completed[0].passed.value).to_equal(1)
+
+    it "refreshes a loaded owner's revision on each save and refuses it after another owner saves":
+        val directory = secure_temp_dir(get_temp_dir(), "test-db-loaded-owner-resave-").unwrap()
+        val base = directory + "/test_db"
+        val path = base + ".sdn"
+        var initial = RunnerTestDb.load_at(base).unwrap()
+        initial.save().unwrap()
+
+        var owner = RunnerTestDb.load_at(base).unwrap()
+        var owned_runs: [text] = []
+        for _ in 0..3:
+            val run_id = owner.start_run(Some(TestSourceRevision(value: FIRST_HEAD)))
+            owned_runs.push(run_id)
+            owner.save().unwrap()
+
+        var successor = RunnerTestDb.load_at(base).unwrap()
+        val successor_run = successor.start_run(Some(TestSourceRevision(value: SECOND_HEAD)))
+        successor.save().unwrap()
+        val winning_bytes = file_read_text(path).unwrap()
+
+        val refused_run = owner.start_run()
+        val refused = owner.save()
+        val final_bytes = file_read_text(path).unwrap()
+        val seal_state = csm_verify(path, final_bytes).state
+        val reloaded = RunnerTestDb.load_at(base).unwrap()
+        dir_remove_all(directory)
+        expect(refused.is_err()).to_equal(true)
+        expect(final_bytes).to_equal(winning_bytes)
+        expect(seal_state).to_equal(CSM_OK)
+        expect(reloaded.list_runs("running").len()).to_equal(4)
+        for run_id in owned_runs:
+            expect(reloaded.run_source_revision(run_id)).to_equal(Some(TestSourceRevision(value: FIRST_HEAD)))
+        expect(reloaded.run_source_revision(successor_run)).to_equal(Some(TestSourceRevision(value: SECOND_HEAD)))
+        for run in reloaded.list_runs("running"):
+            expect(run.run_id == refused_run).to_equal(false)
+
+    it "refuses equal-length replacement bytes and never resurrects a removed database":
+        val directory = secure_temp_dir(get_temp_dir(), "test-db-replace-").unwrap()
+        val base = directory + "/test_db"
+        val path = base + ".sdn"
+        var creator = RunnerTestDb.load_at(base).unwrap()
+        val run_id = creator.start_run(Some(TestSourceRevision(value: FIRST_HEAD)))
+        creator.save().unwrap()
+        var old = RunnerTestDb.load_at(base).unwrap()
+        val original = file_read_text(path).unwrap()
+        val changed = original.replace(FIRST_HEAD, SECOND_HEAD)
+        expect(changed != original).to_equal(true)
+        expect(changed.byte_len()).to_equal(original.byte_len())
+        expect(csm_write_sealed(path, changed)).to_equal(true)
+        old.complete_run(run_id, ONE, ONE, ZERO, ZERO)
+        expect(old.save().is_err()).to_equal(true)
+        expect(file_read_text(path).unwrap()).to_equal(changed)
+        expect(csm_verify(path, changed).state).to_equal(CSM_OK)
+        var current = RunnerTestDb.load_at(base).unwrap()
+        expect(file_remove(path)).to_equal(true)
+        current.complete_run(run_id, ONE, ONE, ZERO, ZERO)
+        expect(current.save().is_err()).to_equal(true)
+        expect(file_exists(path)).to_equal(false)
+        dir_remove_all(directory)
+
+    it "refuses a stale owner after a WAL-only change without changing published files":
+        val directory = secure_temp_dir(get_temp_dir(), "test-db-wal-owner-").unwrap()
+        val base = directory + "/test_db"
+        val path = base + ".sdn"
+        val wal_path = path + ".wal"
+        var creator = RunnerTestDb.load_at(base).unwrap()
+        val run_id = creator.start_run(Some(TestSourceRevision(value: FIRST_HEAD)))
+        creator.save().unwrap()
+
+        val initial_entry = WalEntry(sequence: 1, entry_type: WalEntryType.Insert, table_name: "changes",
+            row_key: "900", data: "900,1,1,fixture,old,new", timestamp: 1)
+        val added_entry = WalEntry(sequence: 2, entry_type: WalEntryType.Insert, table_name: "changes",
+            row_key: "901", data: "901,1,2,fixture,old,new", timestamp: 2)
+        val initial_line = wal_entry_to_line(initial_entry)
+        val added_line = wal_entry_to_line(added_entry)
+        expect(wal_entry_from_line(initial_line.trim()).unwrap().row_key).to_equal("900")
+        expect(wal_entry_from_line(added_line.trim()).unwrap().row_key).to_equal("901")
+        val initial_wal = "#wal-version:2\n" + initial_line
+        expect(file_write(wal_path, initial_wal)).to_equal(true)
+        var old = RunnerTestDb.load_at(base).unwrap()
+        expect(file_read_text(wal_path).unwrap()).to_equal(initial_wal)
+        val main_before = file_read_text(path).unwrap()
+        val seals_before = csm_list(path)
+        expect(seals_before.len()).to_equal(1)
+        expect(csm_verify(path, main_before).state).to_equal(CSM_OK)
+
+        val changed_wal = initial_wal + added_line
+        expect(file_write(wal_path, changed_wal)).to_equal(true)
+        expect(file_read_text(wal_path).unwrap()).to_equal(changed_wal)
+        expect(file_read_text(path).unwrap()).to_equal(main_before)
+
+        old.complete_run(run_id, ONE, ONE, ZERO, ZERO)
+        val refused = old.save()
+        val main_after = file_read_text(path).unwrap()
+        val wal_after = file_read_text(wal_path).unwrap()
+        val seals_after = csm_list(path)
+        val seal_state = csm_verify(path, main_after).state
+        dir_remove_all(directory)
+        expect(refused.is_err()).to_equal(true)
+        expect(main_after).to_equal(main_before)
+        expect(wal_after).to_equal(changed_wal)
+        expect(seals_after).to_equal(seals_before)
+        expect(seal_state).to_equal(CSM_OK)
+
+    it "loads a cleared WAL and refreshes the exact checkpoint after a save":
+        val directory = secure_temp_dir(get_temp_dir(), "test-db-checkpoint-").unwrap()
+        val base = directory + "/test_db"
+        val wal_path = base + ".sdn.wal"
+        var creator = RunnerTestDb.load_at(base).unwrap()
+        creator.save().unwrap()
+        expect(file_write(wal_path, "")).to_equal(true)
+        var owner = RunnerTestDb.load_at(base).unwrap()
+        val run_id = owner.start_run(Some(TestSourceRevision(value: FIRST_HEAD)))
+        owner.save().unwrap()
+        val first = file_read_text(wal_path).unwrap()
+        owner.complete_run(run_id, ONE, ONE, ZERO, ZERO)
+        val second = owner.save()
+        val final_wal = file_read_text(wal_path).unwrap()
+        val reloaded = RunnerTestDb.load_at(base).unwrap()
+        dir_remove_all(directory)
+        expect(first).to_contain("1|Checkpoint|")
+        expect(second.is_ok()).to_equal(true)
+        expect(final_wal).to_contain("2|Checkpoint|")
+        expect(reloaded.run_source_revision(run_id)).to_equal(Some(TestSourceRevision(value: FIRST_HEAD)))
