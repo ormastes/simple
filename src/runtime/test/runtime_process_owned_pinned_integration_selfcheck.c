@@ -13,6 +13,7 @@ int main(void) { return 0; }
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 typedef struct TestText { int64_t handle; uint8_t* bytes; int64_t length; } TestText;
 static TestText texts[16];
@@ -92,7 +93,10 @@ int main(int argc, char** argv) {
 
     /* Compatibility: the established raw-FD contract remains hashable via
      * /proc/self/fd and closable by its legacy close API. */
-    int64_t legacy = rt_process_pin_executable("/proc/self/exe");
+    char* self_path = realpath("/proc/self/exe", NULL);
+    assert(self_path);
+    int64_t legacy = rt_process_pin_executable(self_path);
+    free(self_path);
     assert(legacy >= 3);
     char legacy_path[64];
     int path_length = snprintf(legacy_path, sizeof(legacy_path), "/proc/self/fd/%lld", (long long)legacy);
@@ -100,7 +104,30 @@ int main(int argc, char** argv) {
     assert(rt_process_close_pinned_executable(legacy));
     assert(!rt_process_close_pinned_executable(legacy));
 
-    int64_t owned = rt_process_pin_executable_owned("/proc/self/exe");
+    /* The preparation child must run the image held across request staging,
+     * even if a later build replaces the original executable pathname. */
+    char image[] = "/tmp/trace-image-XXXXXX";
+    char replacement[] = "/tmp/trace-replacement-XXXXXX";
+    int fd = mkstemp(image);
+    assert(fd >= 0);
+    int source = open("/proc/self/exe", O_RDONLY);
+    assert(source >= 0);
+    char buffer[16384];
+    ssize_t n;
+    while ((n = read(source, buffer, sizeof(buffer))) > 0) {
+        assert(write(fd, buffer, (size_t)n) == n);
+    }
+    assert(n == 0);
+    assert(close(source) == 0);
+    assert(fchmod(fd, 0700) == 0);
+    assert(close(fd) == 0);
+    int64_t owned = rt_process_pin_executable_owned(image);
+    int other = mkstemp(replacement);
+    assert(other >= 0);
+    assert(close(other) == 0);
+    assert(rename(replacement, image) == 0);
+    assert(rt_process_pin_executable_owned(image) <= 0);
+    assert(unlink(image) == 0);
     assert(owned > 0 && owned != legacy);
     SplArray* start = rt_process_owned_v3_start_pinned_value(owned, array_of(args, 1),
         array_of(input_values, 3), 2000, 20, 1024);
@@ -121,7 +148,7 @@ int main(int argc, char** argv) {
     assert(terminal && saw_bytes);
     SplArray* result = rt_process_owned_v3_collect_value(process);
     assert(field(result, 1) == 0 && field(result, 6) && field(result, 7));
-    assert(rt_process_close_pinned_executable(owned));
+    assert(rt_process_close_pinned_executable_owned(owned));
     assert(rt_process_acquire_pinned_executable(owned) < 0);
     start = rt_process_owned_v3_start_pinned_value(owned, array_of(args, 1),
         array_of(input_values, 3), 1000, 20, 0);

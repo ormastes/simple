@@ -5,7 +5,7 @@
 use app.test_runner.nogc_async_mut.test_runner_types.{TestOptions}
 use app.test_runner_new.trace_execution_config.{TraceSpecSource, capture_trace_execution_configuration}
 use std.common.traceability.envelope_types_v1.{TraceShardIndexV1, TraceShardCountV1}
-use std.common.traceability.run_plan.{TraceRunPlan, trace_plan_with_sources}
+use std.common.traceability.run_plan.{TraceRunPlan, trace_plan_with_sources, validate_trace_worker_id}
 use app.test_runner.nogc_sync_mut.trace_source_snapshot.{capture_trace_source_hashes}
 use std.common.traceability.run_request.{TraceRunRequest, materialize_trace_run_plan}
 use std.common.traceability.run_request_codec.{encode_trace_run_request}
@@ -17,7 +17,8 @@ use std.common.traceability.sspec_inventory_codec.{encode_trace_sspec_planned_re
 use std.common.traceability.sspec_preparation.{TraceWorkerExitCodeV1, verify_trace_sspec_preparation}
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_create_exclusive, file_atomic_write, file_remove}
-use std.nogc_sync_mut.io.process_ops.{OwnedProcessLease}
+use std.nogc_sync_mut.io.process_ops.{OwnedExecutablePin}
+use std.nogc_sync_mut.sosix.memory_executable_v1.{sosix_memory_digest_matches_v1}
 
 val TRACE_PREPARATION_OUTPUT_MAX: i64 = 1048576
 val TRACE_PREPARATION_TIMEOUT_MS: i64 = 60000
@@ -43,9 +44,9 @@ pub fn verify_trace_preparation_output(request: TraceRunRequest, stdout: text, e
 
 # Retain byte output until explicit UTF-8 validation. Terminal process state
 # alone is insufficient: drain all retained stdout/stderr before collection.
-fn preparation_child_output(binary: text, request_path: text, option: text) -> Result<text, text>:
+fn preparation_child_output(binary: OwnedExecutablePin, request_path: text, option: text) -> Result<text, text>:
     val args = ["run", "src/app/test_runner_new/test_db_lane_main.spl", option + request_path]
-    val started = OwnedProcessLease.start(binary, args, [], TRACE_PREPARATION_TIMEOUT_MS, 1000, TRACE_PREPARATION_OUTPUT_MAX)?
+    val started = binary.start(args, [], TRACE_PREPARATION_TIMEOUT_MS, 1000, TRACE_PREPARATION_OUTPUT_MAX)?
     var lease = started.lease()
     var output: [u8] = []
     var drained = false
@@ -104,14 +105,38 @@ fn preparation_child_output(binary: text, request_path: text, option: text) -> R
     if failure != "": return Err(failure)
     validated_utf8_bytes_to_text_linear(output)
 
+# Compare the digest from the retained handle, not the path of the DB
+# helper. A worker request never acquires authority from an opaque ID.
+fn verify_trace_worker_digest(identity: text, digest: [u8]) -> Result<(), text>:
+    validate_trace_worker_id(identity)?
+    val prefix = "worker-sha256:"
+    if not identity.starts_with(prefix):
+        return Err("trace worker pin requires a worker-sha256 identity")
+    if not sosix_memory_digest_matches_v1(digest, identity.substring(prefix.byte_len())):
+        return Err("trace worker pin differs from requested binary")
+    Ok(())
+
+# The caller retains the worker pin across preparation and must use that
+# same live handle for dispatch. This check alone does not authorize execution.
+fn verify_trace_worker_pin(identity: text, worker: OwnedExecutablePin?) -> Result<(), text>:
+    if val pin = worker:
+        return verify_trace_worker_digest(identity, pin.digest()?)
+    if identity.starts_with("worker-sha256:"):
+        return Err("trace preparation requires the retained worker pin")
+    Ok(())
+
+# binary is the canonical absolute path to the DB helper. Hosts without
+# native executable pins cannot prepare a run through this transport.
 # request_path must be in a caller-owned temporary directory. Exclusive
 # reservation prevents clobbering an existing entry; directory ownership is
 # still required to exclude external replacement between facade operations.
 # After reservation, all paths attempt cleanup before returning. A transport
 # failure may leave a prepared DB run; it never authorizes test dispatch.
-pub fn prepare_trace_run_via_db_lane(request: TraceRunRequest, selected_paths: [text], binary: text, request_path: text) -> Result<TraceRunPlan, text>:
+pub fn prepare_trace_run_via_db_lane(request: TraceRunRequest, selected_paths: [text], binary: text, request_path: text,
+        worker: OwnedExecutablePin? = None) -> Result<TraceRunPlan, text>:
     validate_trace_request_selection(request, selected_paths)?
     val source = encode_trace_run_request(request)?
+    verify_trace_worker_pin(request.binary_id, worker)?
     val stdout = prepare_trace_payload(binary, request_path, source, "--prepare-request=")?
     verify_trace_preparation_output(request, stdout, 0)
 
@@ -170,8 +195,10 @@ pub fn encode_trace_sspec_inputs(metadata: TraceSspecPlannedRequest, inputs: Tra
             return Err("trace preparation definition splits UTF-8 character")
     Ok(payload)
 
-pub fn prepare_trace_sspec_run_via_db_lane(metadata: TraceSspecPlannedRequest, inputs: TraceSspecInputs, binary: text, request_path: text) -> Result<TraceRunPlan, text>:
+pub fn prepare_trace_sspec_run_via_db_lane(metadata: TraceSspecPlannedRequest, inputs: TraceSspecInputs, binary: text, request_path: text,
+        worker: OwnedExecutablePin? = None) -> Result<TraceRunPlan, text>:
     val source = encode_trace_sspec_inputs(metadata, inputs)?
+    verify_trace_worker_pin(metadata.request.binary_id, worker)?
     val stdout = prepare_trace_payload(binary, request_path, source, "--prepare-sspec-request=")?
     verify_trace_sspec_preparation(metadata, stdout, TraceWorkerExitCodeV1(value: 0))
 
@@ -185,6 +212,15 @@ fn prepare_trace_payload(binary: text, request_path: text, source: text, option:
                 return Err("trace preparation binary or request path contains a protocol control byte")
     if file_exists(request_path):
         return Err("trace preparation request path already exists")
+    # Retain the preparation executable independently before staging bytes.
+    # The DB helper can differ from the worker named in the run plan.
+    var helper = OwnedExecutablePin.pin(binary)?
+    val result = stage_trace_payload(helper, request_path, source, option)
+    if helper.close().is_err():
+        return Err("trace preparation executable pin close failed")
+    result
+
+fn stage_trace_payload(binary: OwnedExecutablePin, request_path: text, source: text, option: text) -> Result<text, text>:
     if not file_create_exclusive(request_path, ""):
         return Err("trace preparation could not exclusively reserve request path")
     if not file_atomic_write(request_path, source):
