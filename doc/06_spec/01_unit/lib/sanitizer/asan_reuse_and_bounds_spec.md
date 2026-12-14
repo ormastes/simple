@@ -143,4 +143,4 @@ expect(asan_error_count()).to_equal(2)  # oracle: exactly the two rejected probe
 
 ## Provenance
 
-Source: `test/01_unit/lib/sanitizer/asan_reuse_and_bounds_spec.spl`; SHA-256: `d29ce1c8503ef89a0ae8f3adb75f45c608129ebc801c3c32f629c05284ff8365`.
+Source: `test/01_unit/lib/sanitizer/asan_reuse_and_bounds_spec.spl`; SHA-256: `d9115c0eb3c11e3c370c2281cc29b97c73224b259385168a2f0d16632e7c9855`.

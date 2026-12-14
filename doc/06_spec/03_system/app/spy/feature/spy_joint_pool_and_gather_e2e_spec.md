@@ -32,7 +32,7 @@ Scope: app.spy.session_cli_v1, std.common.rt_base.checked_ops_v1, std.common.tra
 Requirements: REQ-SAN-002, REQ-SAN-007, REQ-SAN-019, REQ-SAN-020, REQ-SPY-002, REQ-SPY-009, REQ-SPY-012, REQ-SPY-017, REQ-JNT-001, REQ-JNT-002
 Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
 Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
-Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon.md
 Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
 
 ## Assumptions and preconditions
@@ -238,4 +238,4 @@ expect(capture_perf).to_contain("pass=100")
 
 ## Provenance
 
-Source: `test/03_system/app/spy/feature/spy_joint_pool_and_gather_e2e_spec.spl`; SHA-256: `e5cdad5d75dfab9977f782ff227f89bcb46a50d1c10fc95497bdd236cdd15c85`.
+Source: `test/03_system/app/spy/feature/spy_joint_pool_and_gather_e2e_spec.spl`; SHA-256: `7ae57f637c19a79b6562be38001a0b26ddfb4dea23141577594108fda3ce66fa`.

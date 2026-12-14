@@ -31,7 +31,7 @@ Scope: std.nogc_async_mut.sanitizer.{msan_two_plane_v1, tsan_fasttrack_v1, lsan_
 Requirements: REQ-SAN-012, REQ-SAN-014, REQ-SAN-015, REQ-SAN-016, REQ-SAN-017, REQ-SAN-026, REQ-SAN-027, REQ-SAN-029, REQ-SPY-010
 Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
 Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
-Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon.md
 Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
 
 ## Assumptions and preconditions
@@ -198,4 +198,4 @@ expect(capture_lsan).to_contain("ov=true")
 
 ## Provenance
 
-Source: `test/01_unit/lib/sanitizer/msan_tsan_lsan_engines_spec.spl`; SHA-256: `42df5becec97d2e12b40966e50deba171ddca2b72042f309b156c523afd113cd`.
+Source: `test/01_unit/lib/sanitizer/msan_tsan_lsan_engines_spec.spl`; SHA-256: `65e733803ca869bb94caddb7f80b1133c15cd046da904a0ddae4570225ce6ba2`.

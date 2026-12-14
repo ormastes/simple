@@ -1,9 +1,9 @@
 # Pure Simple M4-M5 ABI Cutover, Reproducibility & Cross-Host Qualification — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [pure_simple_abi_cutover_and_qualification_spec.spl](../../../../../../test/03_system/app/runtime/feature/pure_simple_abi_cutover_and_qualification_spec.spl))
-**Source SHA-256:** `d89fb878d2a5a1cab68a625b217e539d80423269f39cf3d4ff13b801590004a1`
+**Source SHA-256:** `6825cb36a9ee7d729f8dcb415962d6756b75619fca119b91e97e0c2490b5342b`
 **Requirements Covered:** `REQ-PRSB-002`, `REQ-PRSB-005`, `REQ-PRSB-006`, `REQ-PRSB-007`, `NFR-PRSB-001`, `NFR-PRSB-003`
-**Plan, Architecture & Design:** [pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md](../../../../../03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) · [pure_simple_runtime_startup_bootstrap_carbon_v1.md](../../../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md) · [pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md](../../../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md](../../../../../03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) · [pure_simple_runtime_startup_bootstrap_carbon.md](../../../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon.md) · [pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md](../../../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md)
 
 ## Purpose
 

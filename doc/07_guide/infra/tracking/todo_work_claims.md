@@ -76,4 +76,4 @@ and passing receipts (`todo_acceptance_receipts`) live in side tables inside
 `.wal` check and `.csm` sidecar resealing). Fix/completion closures MUST pass
 `simple tracking close todo <todo_id> ...` under
 [tracking_acceptance_policy.md](tracking_acceptance_policy.md) and
-[tracking_db_v2.md](../../../05_design/infra/tracking/tracking_db_v2.md).
+[tracking_db.md](../../../05_design/infra/tracking/tracking_db.md).

@@ -1,9 +1,9 @@
 # CID Pilots CLI, UI & Config Parity — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [cid_pilots_cli_ui_config_parity_spec.spl](../../../../../test/02_integration/app/interface/cid_pilots_cli_ui_config_parity_spec.spl))
-**Source SHA-256:** `2556c49cda7bae353a960afb34c24e3d436ab683dc5bbd26f68023e9caa48014`
+**Source SHA-256:** `954ebed118c1fcb9d28e30eeefa82b1e205256c271e1aaa61ada7897ded50fdf`
 **Requirements Covered:** `REQ-CID-001`, `REQ-CID-007`, `REQ-CID-014`
-**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon_v1.md](../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon.md](../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
 
 ## Purpose
 

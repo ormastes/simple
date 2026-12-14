@@ -4,7 +4,7 @@
 **Status:** Active Design (`release/1.0.0`, synced `f53641eedff`)
 **Source Decision Plan:** [plan4_common_bootstrap_linux_plan_2026-12-11.md](../../03_plan/release/1.0.0/plan4_common_bootstrap_linux_plan_2026-12-11.md)
 **Carbon Replan:** [plan4_common_bootstrap_linux_carbon_review_replan_2026-12-11.md](../../03_plan/release/1.0.0/plan4_common_bootstrap_linux_carbon_review_replan_2026-12-11.md)
-**Carbon Architecture v1:** [plan4_common_bootstrap_linux_carbon_v1.md](../../04_architecture/infra/plan4_common_bootstrap_linux_carbon_v1.md)
+**Carbon Architecture v1:** [plan4_common_bootstrap_linux_carbon.md](../../04_architecture/infra/plan4_common_bootstrap_linux_carbon.md)
 
 ---
 

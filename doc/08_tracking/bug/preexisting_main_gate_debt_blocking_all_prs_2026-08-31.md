@@ -188,3 +188,7 @@ main-gate debt ledger; bookkeeping record, not a per-lane fix.
 ## Release update 2026-12-14
 
 [Hygiene investigation](../../10_metrics/tracking/repo_hygiene_17064.md) separates five stale fingerprints from changed files. Three clean Git snapshots verified warning and failure behavior. The gate remains open with 219 forbidden files and one changed-path audit failure. TODOs 1286 and 1287 track those repairs.
+
+## Numbered artifact repair 2026-12-14
+
+The [release comparison](../../10_metrics/tracking/numbered_artifacts_17067.md) passed 6,700 paths with zero numbered artifacts after 31 document moves. TODO 1287 is complete. The separate forbidden-extension findings remain under TODO 1286.

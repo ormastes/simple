@@ -2,8 +2,8 @@
 
 **Date:** 2026-12-13
 **Feature ID:** `tracking_database_v2`
-**Architecture:** [tracking_database_v2.md](../04_architecture/tracking_database_v2.md)
-**Canonical Spec:** [tracking_db_v2.md](infra/tracking/tracking_db_v2.md)
+**Architecture:** [tracking_database.md](../04_architecture/tracking_database.md)
+**Canonical Spec:** [tracking_db.md](infra/tracking/tracking_db.md)
 **Acceptance Policy:** [tracking_acceptance_policy.md](../07_guide/infra/tracking/tracking_acceptance_policy.md)
 
 ---

@@ -1,9 +1,9 @@
 # SPK Service Package & DevServer REST API Router — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [api_router_and_spk_package_spec.spl](../../../../test/01_unit/app/dev_server/api_router_and_spk_package_spec.spl))
-**Source SHA-256:** `1e5ff74cf6d7bb3e130585339ab10207eeb9fb8a39f410f743d5e60f8f59b61e`
+**Source SHA-256:** `ce5b80dd62c405647620b02e4b901618ce6df85904ca63eb76f1720f86347e8c`
 **Requirements Covered:** `REQ-SDS-004`, `REQ-SDS-005`, `REQ-SDS-006`, `REQ-SDS-008`, `REQ-SDS-009`, `REQ-SDS-010`, `REQ-SDS-011`, `REQ-SDS-013`
-**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon_v1.md](../../../04_architecture/simple_developer_server_carbon_v1.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
+**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon.md](../../../../04_architecture/simple_developer_server_carbon.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
 
 ## Purpose
 

@@ -1,6 +1,6 @@
 # Detail Design — Simple Developer Server (Carbon, 2026-12-09)
 
-**Architecture:** [simple_developer_server_carbon_v1.md](../04_architecture/simple_developer_server_carbon_v1.md)
+**Architecture:** [simple_developer_server_carbon.md](../04_architecture/simple_developer_server_carbon.md)
 **Policy File:** [developer_server_policy_v1.sdn](../../config/dev_server/developer_server_policy_v1.sdn)
 
 ## 1. Module Inventory (`src/app/dev_server/`)

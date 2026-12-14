@@ -1,9 +1,9 @@
 # Unified 8-State Traceability & IFTR Lint Suppression — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [cid_trace_lint_suppression_spec.spl](../../../../../test/01_unit/lib/common/structural/cid_trace_lint_suppression_spec.spl))
-**Source SHA-256:** `614c89c027f616fcabd4430523f8eea6c02678ebf0a1bf2b9afe63fa4c7b4dbe`
+**Source SHA-256:** `0e79a235112dfd537b4761f273072bfaf1f4e2959d7498869696fe7464bc1cad`
 **Requirements Covered:** `REQ-CID-011`, `REQ-CID-012`
-**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon_v1.md](../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon.md](../../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
 
 ## Purpose
 

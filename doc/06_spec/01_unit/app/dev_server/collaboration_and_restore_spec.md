@@ -1,9 +1,9 @@
 # Messenger, Visual Meetings, Scale Gates & 13-Owner Restore — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [collaboration_and_restore_spec.spl](../../../../test/01_unit/app/dev_server/collaboration_and_restore_spec.spl))
-**Source SHA-256:** `ba2b776a88c084ce723f56a318d380ee398bfaaf2ad027fd5ba7c9635efed46e`
+**Source SHA-256:** `2e56ca9756dbce37868bc821c90a3057995451e9eee187fc34cf0e98ecd7708f`
 **Requirements Covered:** `REQ-SDS-013`, `REQ-SDS-014`
-**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon_v1.md](../../../04_architecture/simple_developer_server_carbon_v1.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
+**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon.md](../../../../04_architecture/simple_developer_server_carbon.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
 
 ## Purpose
 

@@ -3,7 +3,7 @@
 **Design and migration plan · 10 December 2026**  
 **Source baseline** `ormastes/simple`, `release/1.0.0`, [commit b81fd1855da1](https://github.com/ormastes/simple/tree/b81fd1855da13c411acd66f5fea4821de359004b). The inventory below comes from source inspection at that commit. Earlier binary measurements are labeled with their producer. This plan does not qualify a build or change a release.
 
-**Carbon Replan & Design Suite (synced to `b3e6a1b885d`):** [Carbon Review & Replan](pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) · [Carbon Architecture v1](../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md) · [Carbon Detail Design](../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md) · [Agent Tasks](../../agent_tasks/pure_simple_runtime_startup_bootstrap_carbon.md) · [System Test Plan](../../sys_test/pure_simple_runtime_startup_bootstrap_carbon.md)
+**Carbon Replan & Design Suite (synced to `b3e6a1b885d`):** [Carbon Review & Replan](pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) · [Carbon Architecture v1](../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon.md) · [Carbon Detail Design](../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md) · [Agent Tasks](../../agent_tasks/pure_simple_runtime_startup_bootstrap_carbon.md) · [System Test Plan](../../sys_test/pure_simple_runtime_startup_bootstrap_carbon.md)
 
 ## 1. The finished system
 

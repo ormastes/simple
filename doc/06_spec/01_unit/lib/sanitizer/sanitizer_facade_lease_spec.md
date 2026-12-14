@@ -31,7 +31,7 @@ Scope: std.nogc_async_mut.{mem_tracker, sanitizer}, std.sanitizer.mod
 Requirements: REQ-SAN-001, REQ-SAN-004, REQ-SAN-008, REQ-SAN-009, REQ-SAN-025, REQ-SAN-030
 Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
 Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
-Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon.md
 Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
 
 ## Assumptions and preconditions
@@ -213,4 +213,4 @@ expect(capture_sat).to_contain("drop=3")
 
 ## Provenance
 
-Source: `test/01_unit/lib/sanitizer/sanitizer_facade_lease_spec.spl`; SHA-256: `988dc850deb5aaf5cdca0b5b2a40ddbb6909e497da79fb360a6c0e58754e3dc7`.
+Source: `test/01_unit/lib/sanitizer/sanitizer_facade_lease_spec.spl`; SHA-256: `89f5b784707eb16a3d1631f303637876391819afc99c6f588f4ad6dabb4411e0`.

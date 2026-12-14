@@ -3,7 +3,7 @@
 **Date:** 2026-12-10
 **Branch / Audited Baseline:** `origin/release/1.0.0` (`e9f42912c2a`)
 **Source Decision Document:** [checked_text_literals_and_tags.md](checked_text_literals_and_tags.md)
-**Carbon Architecture v1:** [checked_text_literals_and_tags_carbon_v1.md](../../04_architecture/language/checked_text_literals_and_tags_carbon_v1.md)
+**Carbon Architecture v1:** [checked_text_literals_and_tags_carbon.md](../../04_architecture/language/checked_text_literals_and_tags_carbon.md)
 **Carbon Detail Design:** [checked_text_literals_and_tags_carbon_design_2026-12-10.md](../../05_design/language/checked_text_literals_and_tags_carbon_design_2026-12-10.md)
 **Agent Tasks:** [checked_text_literals_and_tags_carbon.md](../agent_tasks/checked_text_literals_and_tags_carbon.md)
 **SPipe System Test Plan:** [checked_text_literals_and_tags.md](../sys_test/checked_text_literals_and_tags.md)

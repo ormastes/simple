@@ -65,5 +65,5 @@ While retaining all December 9 evidence above intact, workstreams `C2`, `C3`, `C
 
 ## 2026-12-11 Addendum — Plan 4 Common Bootstrap on Linux (Carbon Sync)
 
-All `76` open common Linux bootstrap records (`26` TODOs + `50` Bugs pinned at `7dfdc5d890`) are tracked under the synchronized [Plan 4 Decision Plan](plan4_common_bootstrap_linux_plan_2026-12-11.md), [Plan 4 Carbon Review & Replan](plan4_common_bootstrap_linux_carbon_review_replan_2026-12-11.md) (`f53641eedff`), [Plan 4 Carbon Architecture v1](../../../04_architecture/infra/plan4_common_bootstrap_linux_carbon_v1.md), and [Plan 4 Carbon Detail Design v1](../../../05_design/infra/plan4_common_bootstrap_linux_carbon_design_2026-12-11.md).
+All `76` open common Linux bootstrap records (`26` TODOs + `50` Bugs pinned at `7dfdc5d890`) are tracked under the synchronized [Plan 4 Decision Plan](plan4_common_bootstrap_linux_plan_2026-12-11.md), [Plan 4 Carbon Review & Replan](plan4_common_bootstrap_linux_carbon_review_replan_2026-12-11.md) (`f53641eedff`), [Plan 4 Carbon Architecture v1](../../../04_architecture/infra/plan4_common_bootstrap_linux_carbon.md), and [Plan 4 Carbon Detail Design v1](../../../05_design/infra/plan4_common_bootstrap_linux_carbon_design_2026-12-11.md).
 

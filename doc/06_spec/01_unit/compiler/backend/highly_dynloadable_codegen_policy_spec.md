@@ -33,7 +33,7 @@ Scope: std.common.rt_base.codegen_contracts_v1, compiler.common.backend_plugin.d
 Requirements: REQ-CG-001, REQ-CG-002, REQ-CG-006, REQ-CG-009, REQ-CG-024
 Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
 Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
-Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon.md
 Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
 
 ## Assumptions and preconditions
@@ -252,4 +252,4 @@ expect(capture_soak).to_contain("soak=true")
 
 ## Provenance
 
-Source: `test/01_unit/compiler/backend/highly_dynloadable_codegen_policy_spec.spl`; SHA-256: `b0e957408d6b5e21056aca61631b13f72cce022febe526271865ebffab373865`.
+Source: `test/01_unit/compiler/backend/highly_dynloadable_codegen_policy_spec.spl`; SHA-256: `6132678496a157162696ffcc4a9b9a57eea6455bd04bb2ecc3d5383a2db4d123`.

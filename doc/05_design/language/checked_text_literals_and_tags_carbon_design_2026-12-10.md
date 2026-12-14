@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-10
 **Status:** Active Implementation (`release/1.0.0`)
-**Architecture:** [checked_text_literals_and_tags_carbon_v1.md](../../04_architecture/language/checked_text_literals_and_tags_carbon_v1.md)
+**Architecture:** [checked_text_literals_and_tags_carbon.md](../../04_architecture/language/checked_text_literals_and_tags_carbon.md)
 
 ---
 

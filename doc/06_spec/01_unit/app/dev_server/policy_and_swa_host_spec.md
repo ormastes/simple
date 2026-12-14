@@ -1,9 +1,9 @@
 # Policy & Hosted SWA Archive/Router — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [policy_and_swa_host_spec.spl](../../../../test/01_unit/app/dev_server/policy_and_swa_host_spec.spl))
-**Source SHA-256:** `854bf15a03bd4d158faf94e6684a034e56e7aa2c59e5f540ba34fa83dd207ad4`
+**Source SHA-256:** `67634f296f4f39422a0d98499319f1ea82d805355aefbff3ca781e0f4985cf03`
 **Requirements Covered:** `REQ-SDS-003`
-**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon_v1.md](../../../04_architecture/simple_developer_server_carbon_v1.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
+**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon.md](../../../../04_architecture/simple_developer_server_carbon.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
 
 ## Purpose
 

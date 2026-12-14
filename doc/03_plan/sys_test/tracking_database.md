@@ -4,7 +4,7 @@
 **Feature ID:** `tracking_database_v2`
 **System Spec:** `test/03_system/app/tracking/feature/tracking_database_v2_spec.spl`
 **Generated Manual:** `doc/06_spec/03_system/app/tracking/feature/tracking_database_v2_spec.md`
-**Canonical Spec:** [tracking_db_v2.md](../../05_design/infra/tracking/tracking_db_v2.md)
+**Canonical Spec:** [tracking_db.md](../../05_design/infra/tracking/tracking_db.md)
 
 ---
 

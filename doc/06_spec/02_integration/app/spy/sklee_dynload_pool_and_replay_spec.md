@@ -33,7 +33,7 @@ Scope: std.nogc_sync_mut.trace.spy_sklee_dynloader_v1, std.common.trace.{sklee_e
 Requirements: REQ-SKL-001, REQ-SKL-004, REQ-SKL-005, REQ-SKL-006
 Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
 Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
-Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon.md
 Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
 
 ## Assumptions and preconditions
@@ -334,4 +334,4 @@ expect(capture_rep).to_contain("mir=true|nat=true|unavail=backend_unavailable")
 
 ## Provenance
 
-Source: `test/02_integration/app/spy/sklee_dynload_pool_and_replay_spec.spl`; SHA-256: `74b79e496fdd3348360dc65ae4841aaa58f52f24acfe6c25f8f81eeb62884d4d`.
+Source: `test/02_integration/app/spy/sklee_dynload_pool_and_replay_spec.spl`; SHA-256: `cc217501e05108972466686b299317ea66a3f5ca2b33a9a3cd3edf140365e2d4`.

@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-10 (synchronized 2026-12-11 KST)  
 **Status:** Active Design (`release/1.0.0`, synced `b3e6a1b885d`)  
-**Architecture:** [pure_simple_runtime_startup_bootstrap_carbon_v1.md](../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md)  
+**Architecture:** [pure_simple_runtime_startup_bootstrap_carbon.md](../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon.md)\
 **Carbon Replan:** [pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md](../../03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md)
 
 ---

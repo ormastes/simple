@@ -1,9 +1,9 @@
 # Simple Developer Server End-to-End Qualification — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [simple_developer_server_e2e_spec.spl](../../../../../test/03_system/app/dev_server/feature/simple_developer_server_e2e_spec.spl))
-**Source SHA-256:** `bde8af5f329ac726f2c4d429f922372c56a0acffe2e109869801569afb31110f`
+**Source SHA-256:** `e2a97cc82232b6412f6847491cd9d1dd1731f6656beed0ee966343306ddb3877`
 **Requirements Covered:** `REQ-SDS-001`, `REQ-SDS-002`, `REQ-SDS-003`, `REQ-SDS-004`, `REQ-SDS-005`, `REQ-SDS-006`, `REQ-SDS-007`, `REQ-SDS-008`, `REQ-SDS-009`, `REQ-SDS-010`, `REQ-SDS-011`, `REQ-SDS-012`, `REQ-SDS-013`, `REQ-SDS-014`
-**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon_v1.md](../../../../04_architecture/simple_developer_server_carbon_v1.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
+**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon.md](../../../../../04_architecture/simple_developer_server_carbon.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
 
 ## Purpose
 
