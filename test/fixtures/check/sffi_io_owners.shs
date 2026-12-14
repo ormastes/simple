@@ -1,0 +1,39 @@
+#!/bin/sh
+# Mutate private copies to ensure both I/O facade owners remain audited.
+set -eu
+cd "$(dirname "$0")/../../.."
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+guard=scripts/audit/io-sffi-authority.shs
+module=src/lib/nogc_sync_mut/sffi/io.spl
+leaf=src/lib/nogc_sync_mut/sffi/path_absolute.spl
+registry=src/compiler_rust/compiler/src/codegen/runtime_sffi.rs
+interp=src/compiler_rust/compiler/src/interpreter_extern/mod.rs
+for file in "$guard" "$module" "$leaf" "$registry" "$interp"; do
+    mkdir -p "$scratch/$(dirname "$file")"
+    cp "$file" "$scratch/$file"
+done
+
+checks=0
+reject() {
+    rc=0
+    sh "$scratch/$guard" >"$scratch/result" 2>&1 || rc=$?
+    if [ "$rc" -ne "$1" ] || ! grep -Fq "$2" "$scratch/result"; then
+        cat "$scratch/result" >&2
+        exit 1
+    fi
+    checks=$((checks+1))
+}
+sed '/insert_simple!("rt_path_absolute"/d' "$interp" >"$scratch/$interp"
+reject 1 'symbols with native+interpreter providers'
+cp "$interp" "$scratch/$interp"
+sed '/^export use .*sffi\.path_absolute/d' "$module" >"$scratch/$module"
+reject 1 'absolute path API re-export'
+cp "$module" "$scratch/$module"
+sed '/^@unsafe(reason: "raw path text/d' "$leaf" >"$scratch/$leaf"
+reject 1 'externs missing an @unsafe'
+sed '/^@always_inline/d' "$leaf" >"$scratch/$leaf"
+reject 1 'mandatory-inline wrappers'
+rm "$scratch/$leaf"
+reject 2 'nothing was checked'
+echo "PASS $checks I/O owner controls"
