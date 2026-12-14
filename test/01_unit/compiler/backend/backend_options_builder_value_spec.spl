@@ -1,0 +1,52 @@
+# BackendOptions `with_*` builders are value builders (fn-self ruling 2026-12-14).
+#
+# A struct `fn` method receives `self` as a value copy
+# (doc/07_guide/quick_reference/syntax_quick_reference.md:1828-1838); the
+# builders used to store through `self` (refused by seed E1052 in strict mode,
+# silently tolerated by the lenient run/native lanes). They now build a copy
+# and return it. This spec pins the observable contract on every lane: the
+# returned value carries the new field, every other field is preserved, and
+# the receiver binding is NOT changed.
+# Plan: doc/03_plan/language/memory_safety/fn_self_mutation_migration_plan_2026-12-14.md
+
+use compiler.backend.backend.backend_selector.{BackendOptions, BackendMode, TargetArch}
+use compiler.backend.backend.optimization_passes.{OptimizationLevel}
+
+describe "BackendOptions with_* builders":
+    it "with_target returns a copy carrying the new target":
+        val base = BackendOptions.aot("out.o")
+        val next = base.with_target(TargetArch.Riscv64)
+        expect(next.target == TargetArch.Riscv64).to_equal(true)
+        expect(next.kind == BackendMode.Aot).to_equal(true)
+        expect(next.is_pic).to_equal(base.is_pic)
+
+    it "with_optimization returns a copy carrying the new level":
+        val base = BackendOptions.jit()
+        val next = base.with_optimization(OptimizationLevel.Debug)
+        expect(next.optimization == OptimizationLevel.Debug).to_equal(true)
+        expect(next.kind == BackendMode.Jit).to_equal(true)
+
+    it "with_profiling / with_coverage / with_pic set their flag":
+        val base = BackendOptions.jit()
+        expect(base.with_profiling(true).enable_profiling).to_equal(true)
+        expect(base.with_coverage(true).enable_coverage).to_equal(true)
+        expect(base.with_pic(true).is_pic).to_equal(true)
+
+    it "with_interpreter_mode sets the mode":
+        val base = BackendOptions.interpreter()
+        expect(base.with_interpreter_mode("classic").interpreter_mode).to_equal("classic")
+
+    it "chained builders compose":
+        val opts = BackendOptions.jit().with_pic(true).with_coverage(true).with_target(TargetArch.Aarch64)
+        expect(opts.is_pic).to_equal(true)
+        expect(opts.enable_coverage).to_equal(true)
+        expect(opts.target == TargetArch.Aarch64).to_equal(true)
+
+    it "does not change the receiver binding":
+        val base = BackendOptions.jit()
+        val _a = base.with_pic(false)
+        val _b = base.with_coverage(true)
+        val _c = base.with_interpreter_mode("classic")
+        expect(base.is_pic).to_equal(true)   # jit() is PIC
+        expect(base.enable_coverage).to_equal(false)
+        expect(base.interpreter_mode).to_equal("optimized")

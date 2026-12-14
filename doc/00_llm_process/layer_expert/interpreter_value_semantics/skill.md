@@ -188,3 +188,20 @@ fast path must classify "no declared type" separately from "declared unit".
 Pinned by `fast_fn_undeclared_*` Rust tests and
 `test/01_unit/compiler/interp_untyped_return_value_spec.spl`. Bug:
 `doc/08_tracking/bug/interp_fast_fn_untyped_return_nil_2026-12-09.md`.
+
+## 2026-12-14 — plain `fn` writing `self`: lanes diverge (fn-self ruling)
+
+Ruling (Fable): a struct `fn` method's receiver is a value copy; mutators
+must be `me`. The seed interpreter (`test` / `run`) does NOT apply it to a
+store through `self` in a plain `fn`: `BackendOptions.jit().with_coverage(true)`
+mutated the RECEIVER binding (measured; pinned red->green by
+`test/01_unit/compiler/backend/backend_options_builder_value_spec.spl`). Strict
+lowering refuses the store (E1052, `memory_check.rs`
+`check_self_mutation_in_fn_method`) but native/run set `lenient_types` and skip
+it. Builders: `var c = self; c.f = v; c` (does not alias on the seed). Trap
+while probing: check the constructor defaults first — `BackendOptions.jit()`
+is already `is_pic: true`, which looked like aliasing. Lint
+`W-FN-SELF-STORE` / `W-FN-SELF-MUTATOR` (`35.semantics/lint/fn_self_mutation.spl`)
+names the sites; census and migration: bug
+`doc/08_tracking/bug/fn_self_mutation_migration_2026-12-14.md`, plan
+`doc/03_plan/language/memory_safety/fn_self_mutation_migration_plan_2026-12-14.md`.
