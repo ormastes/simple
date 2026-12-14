@@ -2,7 +2,7 @@
 
 **Filed:** 2026-12-14 (lane sub4-s2-push-own)
 **Re-investigated:** 2026-12-14 (lane sub4-call-rss, branch `work/sub4-call-rss-20261214`)
-**Status:** open. The release regression in the call path is fixed in source and waiting on a Stage 2 build. The baseline (target ≤ 2 KB/call) is not reached.
+**Status:** open. The release per-call regression (478 → 440 allocations per call against release a38e299) is fixed on `work/sub4-call-rss-20261214`. The ≤ 2 KB/call target is not reached: about 40 KB/call remains, and it needs escape-aware site-J entry copies in the seed (todo 1468).
 
 ## Original report (kept for reference)
 
@@ -88,106 +88,74 @@ does not track it.
 
 ## Per-call regression in release source (fixed here)
 
-I counted allocations with the shim, every 97th allocation sampled, from
-20k to 60k calls of probe B, and attributed each to its calling function.
-648069e makes about 465 allocations per call; the control about 563.
-
-The release part of the difference has one mechanism. The Rust seed
-deep-copies a non-`mut` value-struct parameter on entry (site J,
-`copy_param_if_value_type`) unless the body is a read-only leaf
-(`struct_param_is_read_only_leaf` / `leaf_expr_ok`, `lowering_core.rs`).
-That predicate does not admit `rt_enum_payload`.
+Mechanism: the Rust seed deep-copies a non-`mut` value-struct parameter on
+entry (site J, `copy_param_if_value_type`) unless the body is a read-only leaf
+(`struct_param_is_read_only_leaf` / `leaf_expr_ok`, `lowering_core.rs`). That
+predicate does not admit `rt_enum_payload`. Three release copy-out helpers bind
+an enum payload of their by-value HIR argument, so every call deep-copies it.
+None of those copies is ever freed.
 
 - **`interp_copyout_param_eligible`.** Release changed
   `case HirTypeKind.Ref(_, _): false` to `case HirTypeKind.Ref(_, mutable): mutable`.
-  - The function grew from 244 bytes with 0 `rt_alloc` sites to 1,408 bytes
-    with 9 sites: a deep copy of `HirParam`, then `type_`, `kind`, `default`, and so on.
-  - It also lost the `param.is_mutable` short-circuit in the
-    `call_hir_function` bind loop, so it now runs for every parameter of every call.
-  - About 72 allocations per call on the control.
-- **`copyout_computed_index`** (`d3bd24d21cb`). It runs for every call argument,
-  binds the `Index` payload, and so deep-copies the `HirExpr` argument on
-  entry. About 10 allocations per call.
-- **Lane only, not release:** the `interp_fn_has_copyout_param` call in
-  `call_hir_function` (about 13 per call) and `xfer_plan`, publish and
-  `_fast_hir_var_name` (about 17 per call). These belong to the push-ownership lane.
+  - The function went from 244 bytes with 0 `rt_alloc` sites to 1,408 bytes
+    with 9 sites: a deep copy of `HirParam`.
+  - The `call_hir_function` bind loop now calls it for every parameter, not
+    only `mut` ones.
+- **`copyout_computed_index`** (`d3bd24d21cb`). It runs for every call
+  argument and binds the `Index` payload.
+- **`copyout_prepin_expr` / `interp_copyout_prepin_needed`.** These run for
+  every method receiver and bind the `Index` payload.
 
-The fix, on `work/sub4-call-rss-20261214`:
+The per-function attribution was sampled on `stage2_1ae6978_ctl`, which has
+the same helpers. That binary is not a valid release baseline (see the
+corrections above), so its counts are not used below.
 
-- the bind loop reads the copy-out answer inline, so there is no call and no
-  entry copy;
-- each `copyout_computed_index(x)` call site is gated by
-  `interp_copyout_is_index(x)`, which checks the variant only and so is a leaf
-  with no copy.
+The fix, on `work/sub4-call-rss-20261214`. All three are statically
+equivalent rewrites:
 
-Semantics are unchanged: the inline form computes exactly what
-`interp_copyout_param_eligible` computes.
+- the bind loop computes the copy-out answer inline, so there is no call and
+  no entry copy;
+- each `copyout_computed_index(x)` call site is gated by the variant-only leaf
+  `interp_copyout_is_index(x)`;
+- each `copyout_prepin_expr(r)` call site is gated by the leaf
+  `interp_copyout_pin_candidate(r)`. `interp_copyout_prepin_needed` is false
+  for anything but a Field/Index chain.
 
-### Stage 2 verification of the fix (build 1, `c2f204db13d`, base release `91d371ef06f`)
+## Result against release (warm runs, 2026-12-15)
 
-`~/.claude/handover/sub4-20261213/stage2_callrss_c2f204db13d9`, measured in
-`callrss_measure_c2f204db13d9/`:
+Binaries in `~/.claude/handover/sub4-20261213/`:
 
-- **Allocations per call:** (28,781,178 − 10,781,102) / 40k = **450**, against
-  440 on 648069e and 549 on the control. Malloc'd bytes are 34 KB/call
-  (648069e: 33.7).
-- **Attribution:** `interp_copyout_param_eligible` and `copyout_computed_index`
-  no longer appear among the sampled allocation sites.
-- **Peak KiB at 10k/20k/30k/40k/60k/80k calls:**
-  794,508 / 1,003,636 / 1,244,240 / 1,774,744 / 2,283,592 / 3,351,448.
-  - That is **37.4 KB/call** averaged over 10k to 80k (648069e: 39.5;
-    control: 43.6).
-  - 80k calls peak at 3.35 GB (control: 6.29 GB).
-- **Intercept:** the 643 KB pack copies are gone. The 20k peak is 1.0 GB, as
-  on 648069e (control: 3.69 GB).
-- **Specs on this Stage 2 binary:**
-  - `interpreter_mut_param_copyout_direct_spec` passes 2/2.
-  - `interpreter_mut_param_copyout_spec` and
-    `..._alias_structured_spec` cannot run on any Stage 2 binary built from
-    base `91d371ef06f`. It fails to parse its own
-    `interpreter_control.spl:1906` (`if val (method, owner) = ...`, from
-    `76708040e78`); that is gone from the release tip.
-- **Specs on the seed:** with the fix they pass 61/61 and 3/3, and
-  `interpreter_me_receiver_copyback_direct_spec` passes 5/5.
+- **Baseline:** release control `stage2_relctl_a38e299`, which includes #17232.
+- **Branch:** `stage2_callrss_47b4bc59c473`, the fix on release `5ed626912be`.
 
-### Same class, second pass (`interp_copyout_prepin_needed`)
+Probe B, `MemoryMax=10G`, peaks run twice in alternating order:
 
-Build 1 still showed two more release-only entry-copy sites:
+| metric | release a38e299 | branch 47b4bc5 |
+|---|---|---|
+| allocations per call (shim, 20k→60k) | **478.0** | **440.0** |
+| peak at 10k calls (KiB, warm) | 615,720–616,108 | 602,116–602,900 |
+| peak at 80k calls (KiB, warm) | 3,418,164–3,418,520 | 3,354,736–3,355,120 |
+| peak slope, 10k→80k (B/call) | 41,000 | 40,262 |
 
-- `interp_copyout_prepin_needed`, about 8 allocations per call;
-- `copyout_prepin_expr`, about 5 per call. It is called for every method
-  receiver (`xs.len()`).
+The fix removes 38 never-freed blocks per call (−7.9%). The 80k peak drops
+from 3.42 to 3.35 GB.
 
-`interp_copyout_prepin_needed` returns false for anything but a Field/Index
-chain. So each of the five `copyout_prepin_expr` call sites is now gated by
-the leaf `interp_copyout_pin_candidate`, with the same result and no entry
-copy.
+The peak-RSS slope barely moves (−1.8%), because registry-table doubling
+steps dominate it. A peak-RSS ratchet spec was tried and dropped: it passed
+once and failed once on release, and had 1.8% headroom on the branch. No
+deterministic per-call allocation counter is reachable from a Stage 2 spec
+(`rt_heap_alloc_count` is unbound in the `run` lane), so this fix has no
+regression check yet.
 
-Stage 2 build 2 (`47b4bc59c47`, rebased on release `5ed626912be`):
-`stage2_callrss_47b4bc59c473`, measured in `callrss_measure_47b4bc59c473/`.
+Spec status on Stage 2:
 
-- **Allocations per call:** **440**, the same as 648069e (build 1: 450;
-  control: 549).
-- **Peak KiB at 10k/20k/30k/40k/60k/80k calls:**
-  798,076 / 998,900 / 1,236,892 / 1,776,972 / 2,267,216 / 3,354,980.
-  That is **36.5 KB/call** averaged over 10k to 80k.
-- **Specs on this Stage 2 binary:**
-  - the ratchet spec passes 2/2;
-  - `interpreter_mut_param_copyout_direct_spec` passes 2/2;
-  - `interpreter_me_receiver_copyback_direct_spec` passes 5/5.
-- **Specs that cannot run on this Stage 2 binary:**
-  - `interpreter_mut_param_copyout_spec` stops with
-    `unbound extern function: rt_enum_discriminant`. That is the long-standing
-    `extern fn` in `interpreter.spl:35`, which the Stage 2 `run` lane does not
-    bind; `interpreter.spl` is unchanged here.
-  - `..._alias_structured_spec` stops with `dict key not found` in
-    `src/compiler/20.hir`.
-  - Both fail inside the lane's own interpretation of compiler modules, before
-    any copy-out case runs. Both pass on the seed with this change (61/61 and 3/3).
-
-Ratchet: `test/05_perf/compiler/interp_call_rss/interp_call_rss_slope_spec.spl`.
-It checks the peak-RSS slope from 10k to 80k calls against 41,000 B/call.
-That budget is a ratchet at the measured value, not the 2 KB target.
+- `interpreter_mut_param_copyout_direct_spec` passes 2/2, and
+  `interpreter_me_receiver_copyback_direct_spec` passes 5/5. The review
+  probes rv1–rv6 and `rv_probe` give the same output on release and branch.
+- `interpreter_mut_param_copyout_spec` cannot run on any current Stage 2
+  binary: `unbound extern function: rt_enum_discriminant`. It is filed as
+  `stage2_run_lane_unbound_rt_enum_discriminant_2026-12-15`, and it passes
+  61/61 on the seed with this change.
 
 ## Baseline, still open
 
@@ -206,7 +174,7 @@ need a copy. Getting to about 0 means one of:
   decision of 2026-12-05 ("copy only real dup places");
 - freeing at frame exit.
 
-That is a seed-wide codegen change. It is not done here, and the ≤ 2 KB/call
+That is a seed-wide codegen change, tracked as todo 1468. It is not done here, and the ≤ 2 KB/call
 target remains open.
 
 ## Evidence files (scratch, not committed)
