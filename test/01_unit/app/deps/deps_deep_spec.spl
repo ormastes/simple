@@ -36,14 +36,14 @@ use std.spec.step
 
 use std.spec
 use std.spec.step
-use std.io_runtime.{file_exists, file_size}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
 use app.deps.deep_report.{deps_deep_report_lines, deps_deep_report}
 
 
 val JSON_SPL = "src/lib/nogc_sync_mut/mcp_sdk/core/json.spl"
 val JSONRPC_SPL = "src/lib/nogc_sync_mut/mcp_sdk/core/jsonrpc.spl"
-val JSON_SMF = "src/lib/nogc_sync_mut/mcp_sdk/core/json.smf"
-val JSONRPC_SMF = "src/lib/nogc_sync_mut/mcp_sdk/core/jsonrpc.smf"
 
 fn make_closure() -> [text]:
     [JSON_SPL, JSONRPC_SPL]
@@ -118,23 +118,35 @@ describe "deps_deep_report_lines":
         val joined = all_lines_joined(rpt)
         expect(joined.contains("SECTION 2: SMF")).to_equal(true)
 
-    it "json.smf exists flag matches actual file presence":
+    it "reports a missing sibling SMF with zero artifact bytes":
         # @req REQ-SSPEC-UNIT
-        step("json.smf exists flag matches actual file presence")
-        val actually_exists = file_exists(JSON_SMF)
-        val rpt = deps_deep_report_lines(make_closure(), JSON_SPL)
-        val joined = all_lines_joined(rpt)
-        if actually_exists:
-            expect(joined.contains("smf_exists: yes")).to_equal(true)
-        else:
-            expect(joined.contains("smf_exists: no")).to_equal(true)
+        step("Create a source in an isolated directory without a sibling artifact")
+        val root = secure_temp_dir(get_temp_dir(), "deps-deep-smf-missing-").unwrap()
+        val source = root + "/module.spl"
+        expect(file_write(source, "val example = 1\n")).to_equal(true)
+        val report = deps_deep_report_lines([source], source)
+        dir_remove_all(root)
+        expect(find_line(report, "smf_artifact:").trim()).to_equal("smf_artifact: " + root + "/module.smf")
+        expect(find_line(report, "smf_exists:").trim()).to_equal("smf_exists: no")
+        expect(find_line(report, "smf_size_bytes:").trim()).to_equal("smf_size_bytes: 0")
+        expect(find_line(report, "artifacts_present:").trim()).to_equal("artifacts_present: 0 of 1")
 
-    it "smf size is non-negative when present":
+    it "reports a present sibling SMF with its exact artifact byte size":
         # @req REQ-SSPEC-UNIT
-        step("smf size is non-negative when present")
-        val rpt = deps_deep_report_lines(make_closure(), JSON_SPL)
-        val joined = all_lines_joined(rpt)
-        expect(joined.contains("smf_size_bytes:")).to_equal(true)
+        step("Create an isolated source and a sibling artifact with a known byte size")
+        val root = secure_temp_dir(get_temp_dir(), "deps-deep-smf-present-").unwrap()
+        val source = root + "/module.spl"
+        val artifact = root + "/module.smf"
+        expect(file_write(source, "val example = 1\n")).to_equal(true)
+        # This report measures the file; it does not decode SMF contents.
+        expect(file_write(artifact, "artifact-bytes")).to_equal(true)
+        val report = deps_deep_report_lines([source], source)
+        dir_remove_all(root)
+        expect(find_line(report, "smf_artifact:").trim()).to_equal("smf_artifact: " + artifact)
+        expect(find_line(report, "smf_exists:").trim()).to_equal("smf_exists: yes")
+        expect(find_line(report, "smf_size_bytes:").trim()).to_equal("smf_size_bytes: 14")
+        expect(find_line(report, "artifacts_present:").trim()).to_equal("artifacts_present: 1 of 1")
+        expect(find_line(report, "total_artifact_bytes:").trim()).to_equal("total_artifact_bytes: 14")
 
     # --- Section 3: NATIVE ---
 
