@@ -49,7 +49,7 @@ _## Registry & Fail-Closed CLI Controls_
 - Inspect all registered formal models for uniqueness
    - Expected: seen_ids does not contain `m.model_id`
    - Expected: file_exists(m.cfg_or_root) is true
-   - Expected: tla_count equals `14`
+   - Expected: tla_count equals `16`
 
 
 <details>
@@ -75,7 +75,7 @@ for m in models:
         expect(file_exists(m.cfg_or_root)).to_equal(true)
     else:
         fail("unexpected backend: " + m.backend)
-expect(tla_count).to_equal(14)
+expect(tla_count).to_equal(16)
 expect(lean_count).to_be_greater_than(15)
 ```
 
