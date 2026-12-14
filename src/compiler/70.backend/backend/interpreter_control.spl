@@ -11,7 +11,8 @@ use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1,
 # doc/08_tracking/bug/native_cli_test_cannot_run_std_spec_2026-11-15.md
 
 use compiler.hir.hir.*
-use compiler.hir.hir_types.{HirType, SymbolId}
+use compiler.hir.hir_types.{HirType, SymbolId, SymbolKind}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
@@ -19,7 +20,7 @@ use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope,
 use compiler.backend.interpreter_binop.{interp_repeat_text}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
-use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_prepin_needed, interp_copyout_index_is_plain}
+use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -1902,6 +1903,10 @@ impl InterpreterBackendImpl:
                                 return Err(BackendError.type_error("text.from_char_code expects one integer code point", Some(span)))
                 if val built = interp_generic_enum_ctor_value(receiver, method_name, args, a, ctx):
                     return Ok(built)
+                if val (method, owner) = self.imported_static_method(receiver, method_name, ctx):
+                    val depth = self.copyout_begin(ctx)
+                    val result = self.dispatch_hir_call(method, a, self.module_context(owner, ctx))
+                    return self.copyout_finish(result, false, receiver, um_args, depth, ctx, span)
             case _: ()
         var near = ""
         var near_n = 0
@@ -1914,6 +1919,39 @@ impl InterpreterBackendImpl:
                         near = near + " " + nm.name + ":" + nf.name
                         near_n = near_n + 1
         Err(BackendError.runtime_error("unresolved method call: {method_name} (receiver kind {recv.type_name()}) at {span.file}:{span.line}:{span.col}; candidates:{near}", Some(span)))
+
+    fn imported_static_method(receiver: HirExpr, method_name: text, ctx: EvalContext) -> (HirFunction, HirModule)?:
+        # Unresolved calls on imported types may evaluate the type name as a
+        # constructor function. Use the receiver's actual declaration so a
+        # local function value cannot select a static method by spelling alone.
+        val symbol_id = match receiver.kind:
+            case HirExprKind.NamedVar(id, _): id.id
+            case HirExprKind.Var(id): id.id
+            case _: -1
+        val symbol_opt = ctx.module.symbols.get_symbol_raw(symbol_id)
+        if not symbol_opt.?:
+            return None
+        val symbol = symbol_opt.unwrap()
+        if symbol.kind != SymbolKind.Class and symbol.kind != SymbolKind.Struct:
+            return None
+        val type_owner = hir_symbol_owner_module(symbol.defining_module ?? "")
+        if type_owner == "" or type_owner == hir_symbol_owner_module(ctx.module.name):
+            return None
+        val key = "{symbol.name}::{method_name}"
+        val method_opt = ctx.provider_method_by_key.get(key)
+        val owner_opt = ctx.provider_method_owner.get(key)
+        if not method_opt.? or not owner_opt.?:
+            return None
+        val method = method_opt.unwrap()
+        val owner = owner_opt.unwrap()
+        if not method.is_static:
+            return None
+        # An impl in another module can publish this method if it binds the
+        # same type declaration, rather than a different same-named type.
+        if hir_symbol_owner_module(owner.name) != type_owner and
+                hir_symbol_owner_module(interp_scope_binding_owner(owner, symbol.name)) != type_owner:
+            return None
+        Some((method, owner))
 
     fn eval_desugared_plus_merge(receiver: HirExpr, recv: Value, addend: HirExpr, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """`x.__plus_merge__(y)` is collection_desugar's Pattern B spelling of
