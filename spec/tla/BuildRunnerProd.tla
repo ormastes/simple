@@ -82,6 +82,8 @@ NoStalePublication == \A t \in Tasks : state[t] = "Published" => publishedEpoch[
 SingleOwner == \A w \in Workers : Cardinality({t \in Tasks : owner[t] = w}) <= 1
 MonotonicBatchPass == \A t \in Tasks : state[t] = "Published" => publishedEpoch[t] > 0
 NoEvictActiveSessionEntries == (activeCache \cap evictedTasks) = {}
+TypeOK == globalEpoch >= 1
+UniqueActiveClaim == SingleOwner /\ NoInvalidPublication
 Spec == Init /\ [][Next]_vars /\ WF_vars(Work)
 Completion == <>Terminal
 ====

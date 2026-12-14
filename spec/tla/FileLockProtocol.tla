@@ -40,6 +40,7 @@ ReclaimDeadLock(c) == /\ procState[c] = "Alive"
 Work == \E c \in Clients :
             AcquireAtomic(c) \/ ReleaseOwn(c) \/ StopProc(c) \/ DieProc(c) \/ ReclaimDeadLock(c)
 Next == Work \/ UNCHANGED vars
+TypeOK == lockEpoch \in 0..MaxEpoch
 MutualExclusion == \A c1, c2 \in Clients :
     (clientEpoch[c1] = lockEpoch /\ lockOwner = c1 /\ clientEpoch[c2] = lockEpoch /\ lockOwner = c2) => c1 = c2
 NoStaleRelease == \A c \in Clients : lockOwner = c => clientEpoch[c] = lockEpoch

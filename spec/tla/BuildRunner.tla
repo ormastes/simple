@@ -33,6 +33,7 @@ TypeOK == /\ state \in [Tasks -> {"Pending", "Running", "Published", "Failed", "
 NoInvalidPublication == \A t \in Tasks : state[t] = "Published" => Ready(t)
 OwnerMatchesState == \A t \in Tasks : (owner[t] # NoWorker) <=> (state[t] = "Running")
 SingleOwner == \A w \in Workers : Cardinality({t \in Tasks : owner[t] = w}) <= 1
+UniqueActiveClaim == SingleOwner /\ NoInvalidPublication
 NoStuckNonterminal == Terminal \/ ENABLED Work
 Spec == Init /\ [][Next]_vars /\ WF_vars(Work)
 Completion == <>Terminal
