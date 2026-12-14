@@ -1394,6 +1394,7 @@ mod backend_aware_spawn_tests {
     /// nil — silently, with no error. This asserts the exact reported symptom.
     #[test]
     fn native_backend_spawn_result_survives_join() {
+        let _guard = lock_test_registry();
         set_concurrent_registry(ConcurrentProviderRegistry::new(ConcurrentBackend::Native));
 
         let handle = alloc_thread_handle_id();
@@ -1418,6 +1419,7 @@ mod backend_aware_spawn_tests {
     /// divergence between the allocate/store/read halves, fails here.
     #[test]
     fn spawn_and_join_agree_for_every_backend_and_value_shape() {
+        let _guard = lock_test_registry();
         let shapes = vec![
             Value::Int(7),
             Value::text("hello".to_string()),
@@ -1494,6 +1496,7 @@ mod backend_aware_spawn_tests {
 
     #[test]
     fn join_isolated_thread_propagates_e3017_panic_payload() {
+        let _guard = lock_test_registry();
         let handle_id = alloc_thread_handle_id();
         let worker = std::thread::spawn(move || -> Result<Value, CompileError> {
             std::panic::panic_any("worker boom");

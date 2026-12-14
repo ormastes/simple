@@ -1326,6 +1326,13 @@ mod tests {
         "clang".to_string()
     }
 
+    #[cfg(windows)]
+    fn is_msvc_c_driver(compiler: &str) -> bool {
+        let normalized = compiler.replace('\\', "/");
+        let base = normalized.rsplit('/').next().unwrap_or(compiler);
+        matches!(base.to_ascii_lowercase().as_str(), "cl" | "cl.exe" | "clang-cl" | "clang-cl.exe")
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn backend_plugin_bridge_runs_real_v1_fixture_and_packs_canonical_envelope() {
@@ -1333,23 +1340,60 @@ mod tests {
         let fixture = repo.join("test/01_unit/compiler/backend_plugin/fixtures/backend_plugin_v1_fixture.c");
         let abi = repo.join("src/compiler/70.backend/backend_plugin/abi");
         #[cfg(unix)]
-        let (compiler, flags, ext) = ("cc".to_string(), vec!["-std=c11", "-fPIC", "-shared", "-I"], "so");
+        let ext = "so";
         #[cfg(windows)]
-        let (compiler, flags, ext) = (
-            resolve_windows_c_compiler(),
-            vec!["-std=c11", "-shared", "-I"],
-            "dll",
-        );
-        let output = std::env::temp_dir().join(format!("simple-backend-plugin-v1-{}.{ext}", std::process::id()));
-        let status = std::process::Command::new(&compiler)
-            .args(&flags)
+        let ext = "dll";
+        let stem = format!("simple-backend-plugin-v1-{}", std::process::id());
+        let temp_dir = std::env::temp_dir();
+        let output = temp_dir.join(format!("{stem}.{ext}"));
+        let mut cmd_output_files = vec![output.clone()];
+
+        #[cfg(unix)]
+        let compile = std::process::Command::new("cc")
+            .args(["-std=c11", "-fPIC", "-shared", "-I"])
             .arg(&abi)
             .arg(&fixture)
             .arg("-o")
             .arg(&output)
-            .status()
+            .output()
             .expect("compile real backend plugin fixture");
-        assert!(status.success());
+
+        #[cfg(windows)]
+        let compile = {
+            let compiler = resolve_windows_c_compiler();
+            if is_msvc_c_driver(&compiler) {
+                let obj = temp_dir.join(format!("{stem}.obj"));
+                let implib = temp_dir.join(format!("{stem}.lib"));
+                let exp = temp_dir.join(format!("{stem}.exp"));
+                cmd_output_files.extend([obj.clone(), implib.clone(), exp]);
+                std::process::Command::new(&compiler)
+                    .args(["/nologo", "/std:c11", "/LD", "/I"])
+                    .arg(&abi)
+                    .arg(format!("/Fo{}", obj.display()))
+                    .arg(&fixture)
+                    .arg(format!("/Fe{}", output.display()))
+                    .arg("/link")
+                    .arg(format!("/IMPLIB:{}", implib.display()))
+                    .output()
+                    .expect("compile real backend plugin fixture")
+            } else {
+                std::process::Command::new(&compiler)
+                    .args(["-std=c11", "-shared", "-I"])
+                    .arg(&abi)
+                    .arg(&fixture)
+                    .arg("-o")
+                    .arg(&output)
+                    .output()
+                    .expect("compile real backend plugin fixture")
+            }
+        };
+        assert!(
+            compile.status.success(),
+            "compile real backend plugin fixture failed ({}): stdout={} stderr={}",
+            compile.status,
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr),
+        );
 
         let mut request = Vec::new();
         request.extend_from_slice(&1u32.to_le_bytes());
@@ -1373,7 +1417,9 @@ mod tests {
         assert_eq!(u64::from_le_bytes(wire[24..32].try_into().unwrap()), 18);
         assert_eq!(&wire[32..41], b"object-ok");
         assert_eq!(&wire[41..], b"fixture-diagnostic");
-        let _ = std::fs::remove_file(output);
+        for path in cmd_output_files {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     fn run_status(args: &[Value]) -> i32 {

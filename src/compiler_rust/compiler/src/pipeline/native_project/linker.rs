@@ -4492,13 +4492,17 @@ mod linker_tests {
         )
         .unwrap();
         let cc = std::env::var("CC").unwrap_or_else(|_| "clang-cl".to_string());
-        assert!(std::process::Command::new(&cc)
-            .arg("-c")
-            .arg(&source)
-            .arg(format!("-Fo{}", object.display()))
-            .status()
-            .unwrap()
-            .success());
+        let cc_norm = cc.replace('\\', "/");
+        let cc_base = cc_norm.rsplit('/').next().unwrap_or(&cc).to_ascii_lowercase();
+        let msvc_driver = matches!(cc_base.as_str(), "cl" | "cl.exe" | "clang-cl" | "clang-cl.exe");
+        let mut cmd = std::process::Command::new(&cc);
+        cmd.arg("-c").arg(&source);
+        if msvc_driver {
+            cmd.arg(format!("-Fo{}", object.display()));
+        } else {
+            cmd.arg("-o").arg(&object);
+        }
+        assert!(cmd.status().unwrap().success());
         assert!(read_coff_relocatable_globals(&object).unwrap().is_some());
 
         let output = nm_command().unwrap().arg("-g").arg(&object).output().unwrap();

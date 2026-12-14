@@ -589,17 +589,61 @@ mod tests {
         assert!(matches!(bad, Value::Nil));
     }
 
-    /// Windows has only the ABI-complete fail-closed seam
-    /// (`windows_unsupported` in runtime/src/cache_host_authority_v1.rs): the
-    /// descriptor-anchored root cannot be opened, so even a real directory is
-    /// refused rather than emulated by pathname.
+    /// Windows ports the C cache-host root/read/temp/publish/close authority
+    /// (`cache_host_authority_v1.rs`, todo 934d): real absolute directories
+    /// open and serve sealed/read handles while relative paths fail closed.
     #[cfg(windows)]
     #[test]
     fn windows_open_root_fails_closed_even_for_a_real_directory() {
         let temp = tempfile::tempdir().unwrap();
-        let root_text = temp.path().canonicalize().unwrap().to_string_lossy().to_string();
-        let handle = dispatch("rt_cache_host_open_root_v1", &[Value::text(root_text)]).unwrap();
-        assert_eq!(handle.as_int().unwrap(), -1);
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("payload"), b"0123456789").unwrap();
+        let root_text = root.to_string_lossy().to_string();
+
+        let handle = dispatch("rt_cache_host_open_root_v1", &[Value::text(root_text)])
+            .unwrap()
+            .as_int()
+            .unwrap();
+        assert!(handle > 0, "real Windows root must open, got {handle}");
+        let missing = dispatch("rt_cache_host_open_root_v1", &[Value::text("relative/root")])
+            .unwrap()
+            .as_int()
+            .unwrap();
+        assert_eq!(missing, -1);
+
+        let read = dispatch("rt_cache_host_open_read_v1", &[Value::Int(handle), Value::text("payload")])
+            .unwrap()
+            .as_int()
+            .unwrap();
+        assert!(read > 0, "open_read beneath live root must succeed, got {read}");
+        assert_eq!(
+            dispatch("rt_cache_host_size_v1", &[Value::Int(read), Value::Int(16)])
+                .unwrap()
+                .as_int()
+                .unwrap(),
+            10
+        );
+        assert_eq!(
+            dispatch("rt_cache_host_close_v1", &[Value::Int(read)])
+                .unwrap()
+                .as_int()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            dispatch("rt_cache_host_close_v1", &[Value::Int(handle)])
+                .unwrap()
+                .as_int()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            dispatch("rt_cache_host_close_v1", &[Value::Int(handle)])
+                .unwrap()
+                .as_int()
+                .unwrap(),
+            -1
+        );
     }
 
     #[test]
