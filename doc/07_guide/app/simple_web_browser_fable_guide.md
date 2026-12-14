@@ -238,5 +238,9 @@ Every PR / lane submission MUST pass these exact repository gates before complet
   - `src/app/browser/vulkan_delivery_telemetry.spl`: Paint/upload/readback/present telemetry, `64x64` dirty tile damage grid, UHD 60/120 Hz + pixel-monotonicity gate (TODO 1436), and epoch-safe swapchain/device-loss recovery.
   - `src/app/browser/resource_loading_and_storage.spl`: Subresource milestone graph (`nosniff`, SRI, classic/defer/module ordering), HTTP cache + epoch cancellation, and origin-partitioned `HttpOnly`/`Secure`/quota cookie & storage vault.
   - `src/app/browser_qual/paired_chrome_rank_and_render_credit.spl`: 1,600-slot rank importer (rejects DNS substitution/tail fabrication), alternating paired Chrome `(region, origin)` sharder, §6 evidence scrubber & earliest-divergence reducer, and DrawIR render-credit oracle (TODO 1340), qualified in `test/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.spl`.
+- **Wave 5 Runtime Coordinator, CSS/JS Conformance, Aqua Contact Sheets & Showcase Matrix:**
+  - `src/app/browser/live_runtime_coordinator.spl`: Coordinates panel state, Vulkan damage/recovery, and HTTP cache/SRI/origin storage; hardens `browser_error_page_html` against XSS and exposes 8 runtime verbs in `agent_steps_runner.spl`.
+  - `src/app/browser_qual/css_layout_invalidation_and_geometry.spl` & `js_event_loop_and_input_conformance.spl`: Style batching/flush, live pixel & negative `z-index` parity, `<= 1px` geometry, deterministic event loop, Shadow DOM/transformed hit routing, Hangul IME guards, live JS + 5 §5 family proofs.
+  - `src/app/browser_qual/aqua_contact_sheet_and_a11y_audit.spl` & `src/app/liquid_showcase/theme_scale_matrix.spl`: Multi-scale DPI/WCAG/i18n/11-scene Engine2D contact sheet audit plus shared 7-theme showcase cycling and 46-app/17-action icon catalog audit (`test/03_system/app/browser/feature/simple_browser_runtime_engine_aqua_qual_spec.spl`).
 
 

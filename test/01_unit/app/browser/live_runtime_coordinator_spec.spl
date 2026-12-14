@@ -1,0 +1,299 @@
+# @tag: browser, live_runtime, coordinator, req_sbvp_013
+# @cover src/app/browser/live_runtime_coordinator.spl 90%
+# @cover src/app/browser/navigation_controller.spl 80%
+# @cover src/app/browser/service/agent_steps_runner.spl 85%
+# @req REQ-SBVP-013
+"""
+Unit specification for LiveBrowserRuntimeCoordinator, XSS-safe browser_error_page_html,
+and live runtime verb delegation in agent_steps_runner.
+"""
+
+use std.spec.{describe, context, it, expect}
+use std.common.sdn.parser.{parse}
+use app.browser.browser_types.{
+    BrowserBookmarkItem, BrowserFlag
+}
+use app.browser.browser_shell_panels.{
+    BrowserErrorCategory, BrowserRecoveryTab
+}
+use app.browser.live_runtime_coordinator.{
+    LiveBrowserRuntimeCoordinator,
+    LIVE_RUNTIME_BUNDLE_SCHEMA
+}
+use app.browser.navigation_controller.{browser_error_page_html}
+use app.browser.render_lane.{BROWSER_GPU_TIER_GPU_DIRECT}
+use app.browser.resource_loading_and_storage.{
+    CacheLookupOutcome, ResourceKind, ResourceLoadState,
+    compute_sri_sha256
+}
+use app.browser.service.agent_steps_runner.{
+    AgentStepOptions, execute_agent_step_script,
+    format_agent_run_report_sdn
+}
+use app.browser.vulkan_delivery_telemetry.{VulkanSurfaceRecoveryState}
+
+fn _agent_opts() -> AgentStepOptions:
+    AgentStepOptions(
+        script_path: "inline_runtime.sdn",
+        output_format: "sdn",
+        render_mode: "none",
+        capture_path: "",
+        theme_id: "aqua_light",
+        width: 1280,
+        height: 720,
+        show_help: false
+    )
+
+describe "LiveBrowserRuntimeCoordinator (REQ-SBVP-013)":
+
+    context "Coordinated navigation epoch, URL safety, and form edit preservation":
+        it "blocks unsafe schemes with scheme_blocked error surface without advancing epoch":
+            var coord = LiveBrowserRuntimeCoordinator.create(1280, 720)
+            val initial_epoch = coord.active_nav_epoch
+            val res = coord.begin_coordinated_navigation("javascript:alert(1)", BrowserFlag.On)
+            expect(res.is_err()).to_be(true)
+            val surf = res.err().unwrap()
+            expect(surf.category).to_equal(BrowserErrorCategory.SchemeBlocked)
+            expect(surf.error_code).to_equal("scheme_blocked")
+            expect(surf.rendered_html).to_contain("data-untrusted-origin=\"true\"")
+            expect(coord.active_nav_epoch).to_equal(initial_epoch)
+            expect(coord.last_error_surface.is_some()).to_be(true)
+
+        it "advances http_cache and recovery epochs, resets resource graph, and marks full damage dirty":
+            var coord = LiveBrowserRuntimeCoordinator.create(1280, 720)
+            coord.recovery.set_uncommitted_form_edits(BrowserFlag.On)
+            val res1 = coord.begin_coordinated_navigation("https://app.example.test/one", BrowserFlag.Off)
+            expect(res1.is_ok()).to_be(true)
+            val e1 = res1.unwrap()
+            expect(e1).to_equal(2)
+            expect(coord.active_nav_epoch).to_equal(2)
+            expect(coord.http_cache.epoch()).to_equal(2)
+            expect(coord.recovery.active_nav_epoch).to_equal(2)
+            expect(coord.recovery.uncommitted_form_edits).to_equal(BrowserFlag.On)
+            expect(coord.resource_graph.document_url).to_equal("https://app.example.test/one")
+            expect(coord.damage_grid.dirty_count).to_equal(coord.damage_grid.total_tiles)
+            expect(coord.last_error_surface.is_none()).to_be(true)
+
+            val res2 = coord.begin_coordinated_navigation("https://app.example.test/two", BrowserFlag.On)
+            expect(res2.is_ok()).to_be(true)
+            expect(res2.unwrap()).to_equal(3)
+            expect(coord.recovery.uncommitted_form_edits).to_equal(BrowserFlag.Off)
+
+    context "Subresource loading, HTTP cache, nosniff, SRI, and history visit commit":
+        it "caches cacheable responses, enforces nosniff and sha256 SRI, and executes scripts deterministically":
+            var coord = LiveBrowserRuntimeCoordinator.create(1280, 720)
+            val _ = coord.begin_coordinated_navigation("https://site.example.test/", BrowserFlag.On)
+
+            val defer_body = "window.deferReady = true;"
+            val defer_sri = compute_sri_sha256(defer_body)
+            val classic_body = "window.classicReady = true;"
+            val classic_sri = compute_sri_sha256(classic_body)
+
+            val d_out = coord.commit_subresource(
+                "defer_1", ResourceKind.DeferScript, "https://site.example.test/defer.js",
+                defer_sri, BrowserFlag.On, 200,
+                "Content-Type: application/javascript\r\nCache-Control: max-age=120",
+                defer_body, 1000
+            )
+            expect(d_out.state).to_equal(ResourceLoadState.Loaded)
+            expect(coord.http_cache.lookup("https://site.example.test/defer.js", 1050).outcome).to_equal(CacheLookupOutcome.FreshHit)
+
+            val bad_mime = coord.commit_subresource(
+                "bad_mime", ResourceKind.ClassicScript, "https://site.example.test/bad_mime.js",
+                "", BrowserFlag.On, 200,
+                "Content-Type: text/plain\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store",
+                "alert(1);", 1000
+            )
+            expect(bad_mime.state).to_equal(ResourceLoadState.BlockedMimeNosniff)
+            expect(coord.http_cache.lookup("https://site.example.test/bad_mime.js", 1005).outcome).to_equal(CacheLookupOutcome.Miss)
+
+            val bad_sri = coord.commit_subresource(
+                "bad_sri", ResourceKind.ClassicScript, "https://site.example.test/tampered.js",
+                classic_sri, BrowserFlag.On, 200,
+                "Content-Type: application/javascript",
+                "tampered();", 1000
+            )
+            expect(bad_sri.state).to_equal(ResourceLoadState.BlockedSriMismatch)
+
+            val http_err = coord.commit_subresource(
+                "missing_css", ResourceKind.Stylesheet, "https://site.example.test/missing.css",
+                "", BrowserFlag.On, 404, "Content-Type: text/css", "", 1000
+            )
+            expect(http_err.state).to_equal(ResourceLoadState.Failed)
+
+            val c_out = coord.commit_subresource(
+                "classic_1", ResourceKind.ClassicScript, "https://site.example.test/classic.js",
+                classic_sri, BrowserFlag.On, 200,
+                "Content-Type: application/javascript",
+                classic_body, 1000
+            )
+            expect(c_out.state).to_equal(ResourceLoadState.Executed)
+
+            val executed = coord.finish_navigation_and_record_visit("https://site.example.test/", "Site Home", 5000)
+            expect(executed).to_equal(["classic_1", "defer_1"])
+            expect(coord.history.count()).to_equal(1)
+
+            val unsafe_exec = coord.finish_navigation_and_record_visit("javascript:alert(1)", "Evil", 6000)
+            expect(unsafe_exec).to_equal(["classic_1", "defer_1"])
+            expect(coord.history.count()).to_equal(1)
+
+    context "Dirty tile damage admission, telemetry, and stale-frame rejection":
+        it "computes partial upload bytes, clears damage on accepted present, and retains damage when stale":
+            var coord = LiveBrowserRuntimeCoordinator.create(1280, 720)
+            val (admit_ok, tel_ok) = coord.admit_damage_and_frame(
+                0, 0, 64, 64, 1, 1, 1, "AMD Radeon RX 7900 XT", BROWSER_GPU_TIER_GPU_DIRECT, 4200
+            )
+            expect(admit_ok.accepted).to_equal(BrowserFlag.On)
+            expect(tel_ok.damaged_tiles).to_equal(1)
+            expect(tel_ok.bytes_uploaded).to_equal(64 * 64 * 4)
+            expect(coord.damage_grid.dirty_count).to_equal(0)
+
+            val (admit_stale, tel_stale) = coord.admit_damage_and_frame(
+                64, 64, 64, 64, 1, 1, 1, "AMD Radeon RX 7900 XT", BROWSER_GPU_TIER_GPU_DIRECT, 4200
+            )
+            expect(admit_stale.accepted).to_equal(BrowserFlag.Off)
+            expect(admit_stale.reason).to_equal("stale_frame_seq")
+            expect(tel_stale.damaged_tiles).to_equal(1)
+            expect(coord.damage_grid.dirty_count).to_equal(1)
+
+    context "Session bundle SDN export and signed-out clean profile reset":
+        it "exports parseable session bundle SDN and resets all profile state cleanly":
+            var coord = LiveBrowserRuntimeCoordinator.create(1280, 720)
+            val _ = coord.history.record_visit("https://docs.example.test/", "Docs", 12000)
+            val _ = coord.storage.local_set("https://docs.example.test/", "theme", "dark")
+            val _ = coord.storage.local_set("https://shop.example.test/", "cart", "2")
+            val _ = coord.http_cache.store_response(
+                "https://docs.example.test/app.js", 200, "Cache-Control: max-age=60", "console.log(1)", 100
+            )
+
+            val tabs = [
+                BrowserRecoveryTab(
+                    tab_id: "tab-1",
+                    url: "https://docs.example.test/",
+                    title: "Docs",
+                    pinned: BrowserFlag.On,
+                    active: BrowserFlag.On,
+                    scroll_y: 120
+                )
+            ]
+            val bundle_res = coord.export_session_bundle_sdn(tabs)
+            expect(bundle_res.is_ok()).to_be(true)
+            val bundle_sdn = bundle_res.unwrap()
+            expect(bundle_sdn).to_contain(LIVE_RUNTIME_BUNDLE_SCHEMA)
+            expect(bundle_sdn).to_contain("https://docs.example.test/")
+            expect(parse(bundle_sdn).is_ok()).to_be(true)
+
+            val bad_tabs = [
+                BrowserRecoveryTab(
+                    tab_id: "tab-bad",
+                    url: "javascript:alert(1)",
+                    title: "Bad",
+                    pinned: BrowserFlag.Off,
+                    active: BrowserFlag.On,
+                    scroll_y: 0
+                )
+            ]
+            expect(coord.export_session_bundle_sdn(bad_tabs).is_err()).to_be(true)
+
+            val cleared = coord.reset_clean_signed_out_profile()
+            expect(cleared).to_equal(2)
+            expect(coord.storage.origin_count().value).to_equal(0)
+            expect(coord.history.count()).to_equal(0)
+            expect(coord.http_cache.entry_count().value).to_equal(0)
+
+    context "Direct dispatch_agent_runtime_verb coverage for all 8 verbs":
+        it "handles autocomplete, history_record, history_clear, download_verify, storage_set, cookie_set, device_loss_recover, and profile_reset":
+            var coord = LiveBrowserRuntimeCoordinator.create(1280, 720)
+            val bookmarks = [
+                BrowserBookmarkItem(url: "https://simple.lang.test/guide", title: "Simple Guide")
+            ]
+
+            val h1 = coord.dispatch_agent_runtime_verb("history_record", "https://simple.lang.test/news", "News", "", 1000, 0, [])
+            expect(h1.is_ok()).to_be(true)
+            expect(coord.dispatch_agent_runtime_verb("history_record", "javascript:alert(1)", "Evil", "", 2000, 0, []).is_err()).to_be(true)
+
+            val ac = coord.dispatch_agent_runtime_verb("autocomplete", "simple", "", "", 5, 0, bookmarks)
+            expect(ac.is_ok()).to_be(true)
+            expect(coord.last_top_suggestion).to_equal("https://simple.lang.test/guide")
+            expect(ac.unwrap()).to_contain("suggestions=3")
+
+            val hc = coord.dispatch_agent_runtime_verb("history_clear", "", "", "", 500, 1500, [])
+            expect(hc.is_ok()).to_be(true)
+            expect(hc.unwrap()).to_contain("removed=1")
+            expect(coord.history.count()).to_equal(0)
+
+            val payload = "verified-binary-payload"
+            val sri_hex = compute_sri_sha256(payload).slice(7, 71)
+            val dl_ok = coord.dispatch_agent_runtime_verb("download_verify", "https://dl.test/pkg.bin", "../../evil.bin|{sri_hex}", payload, 0, 0, [])
+            expect(dl_ok.is_ok()).to_be(true)
+            expect(dl_ok.unwrap()).to_contain("filename=download.bin")
+
+            val dl_bad = coord.dispatch_agent_runtime_verb("download_verify", "https://dl.test/pkg.bin", "pkg.bin|{sri_hex}", "tampered", 0, 0, [])
+            expect(dl_bad.is_err()).to_be(true)
+
+            val st_ok = coord.dispatch_agent_runtime_verb("storage_set", "https://app.test/", "mode", "compact", 0, 0, [])
+            expect(st_ok.is_ok()).to_be(true)
+            expect(coord.storage.local_get("https://app.test/", "mode")).to_equal(Some("compact"))
+
+            val ck_ok = coord.dispatch_agent_runtime_verb("cookie_set", "https://app.test/", "sid=secret123; HttpOnly; Secure", "", 0, 0, [])
+            expect(ck_ok.is_ok()).to_be(true)
+            expect(coord.storage.cookies_for_http_request("https://app.test/")).to_contain("sid=secret123")
+            expect(coord.storage.cookies_for_document_script("https://app.test/")).to_equal("")
+
+            val ck_bad = coord.dispatch_agent_runtime_verb("cookie_set", "http://plain.example.test/", "sid=leak; Secure", "", 0, 0, [])
+            expect(ck_bad.is_err()).to_be(true)
+
+            val rec_ok = coord.dispatch_agent_runtime_verb("device_loss_recover", "VK_ERROR_DEVICE_LOST", "", "", 5, 3200, [])
+            expect(rec_ok.is_ok()).to_be(true)
+            expect(coord.recovery.state).to_equal(VulkanSurfaceRecoveryState.Healthy)
+            expect(coord.recovery.recovery_count).to_equal(1)
+
+            val rst_ok = coord.dispatch_agent_runtime_verb("profile_reset", "", "", "", 0, 0, [])
+            expect(rst_ok.is_ok()).to_be(true)
+            expect(rst_ok.unwrap()).to_contain("cleared_partitions=1")
+
+            expect(coord.dispatch_agent_runtime_verb("no_such_verb", "", "", "", 0, 0, []).is_err()).to_be(true)
+
+    context "XSS-escaped browser_error_page_html":
+        it "classifies error categories, preserves structure, and escapes XSS payloads in url and reason":
+            val xss_url = "javascript:<script>alert(1)</script>"
+            val xss_reason = "blocked scheme \" onclick=\"alert(2)\" <img src=x onerror=alert(3)>"
+            val html = browser_error_page_html(xss_url, xss_reason)
+            expect(html).to_contain("<title>Load Error</title>")
+            expect(html).to_contain("Page Not Loaded")
+            expect(html).to_contain("data-error-category=\"scheme_blocked\"")
+            expect(html).to_contain("data-untrusted-origin=\"true\"")
+            expect(html).to_contain("Could not load javascript:&lt;script&gt;alert(1)&lt;/script&gt;:")
+            expect(html.contains("<script>")).to_be(false)
+            expect(html.contains("<img")).to_be(false)
+            expect(html).to_contain("&lt;script&gt;alert(1)&lt;/script&gt;")
+
+            val tls_html = browser_error_page_html("https://expired.test/", "TLS certificate expired")
+            expect(tls_html).to_contain("data-error-category=\"tls_cert_invalid\"")
+            val dns_html = browser_error_page_html("https://missing.test/", "DNS host not found")
+            expect(dns_html).to_contain("data-error-category=\"dns_not_found\"")
+            val unk_html = browser_error_page_html("https://odd.test/", "unexpected failure")
+            expect(unk_html).to_contain("data-error-category=\"unknown_error\"")
+
+    context "agent_steps_runner runtime verb delegation and scrubbing":
+        it "executes all 8 runtime verbs via SDN script and scrubs sensitive tokens/cookies":
+            val script_lines = [
+                "steps:",
+                "  history_record url=\"https://portal.test/app?token=topsecret999&tab=home\" title=\"Portal\" visited_at_ms=1000",
+                "  autocomplete query=\"portal\" max=5",
+                "  storage_set url=\"https://portal.test/\" key=\"pref\" value=\"Bearer mysecretvalue\" area=\"local\"",
+                "  cookie_set url=\"https://portal.test/\" header=\"session=cookie_secret_val; HttpOnly; Secure\"",
+                "  download_verify url=\"https://portal.test/data.txt\" filename=\"data.txt\" payload=\"ok\"",
+                "  history_clear start_ms=0 end_ms=2000",
+                "  device_loss_recover reason=\"simulated_loss\" frame_seq=2 frame_time_us=3500",
+                "  profile_reset"
+            ]
+            val report = execute_agent_step_script(script_lines.join("\n"), _agent_opts())
+            expect(report.verdict).to_equal("PASS")
+            expect(report.step_count).to_equal(8)
+            expect(report.passed_steps).to_equal(8)
+            val sdn_out = format_agent_run_report_sdn(report)
+            expect(sdn_out.contains("topsecret999")).to_be(false)
+            expect(sdn_out.contains("cookie_secret_val")).to_be(false)
+            expect(sdn_out.contains("mysecretvalue")).to_be(false)
+            expect(sdn_out).to_contain("token=[REDACTED]")

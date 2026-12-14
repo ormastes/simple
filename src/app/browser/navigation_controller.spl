@@ -8,6 +8,7 @@
 
 use std.common.encoding.utf8.{text_without_last_codepoint}
 use std.common.types.{DurationMs}
+use std.common.web.html_escape.{html_escape_core}
 use std.gc_async_mut.web.browser_session.{
     BrowserSession, BrowserBookmarkSnapshot, BrowserResponse,
     browser_bookmark_title_or_url
@@ -41,6 +42,9 @@ use app.browser.subresource_pump.{browser_drain_subresources}
 use app.browser.bookmark_store.{
     bookmark_store_items_from_snapshot, bookmark_store_load_into_session,
     bookmark_store_save_from_session
+}
+use app.browser.browser_shell_panels.{
+    classify_browser_error_surface, is_safe_browser_url
 }
 
 pub val BROWSER_HOME_HTML: text = "<html><head><title>Simple Browser</title></head><body><div class=\"browser-page\"><h1 class=\"browser-page-title\">Hello, World!</h1><p class=\"browser-page-lede\">Welcome to Simple Browser.</p></div></body></html>"
@@ -123,9 +127,32 @@ fn _merge_hop_headers(sanitized_prev: text, session_headers: text) -> text:
         parts.push(trimmed)
     parts.join("\r\n")
 
+fn _infer_browser_error_kind(url: text, reason: text) -> text:
+    val r = reason.trim().to_lower()
+    val u = url.trim().to_lower()
+    if (r.contains("scheme") or r.contains("javascript:") or
+        u.starts_with("javascript:") or u.starts_with("file:") or u.starts_with("data:") or
+        u.starts_with("blob:") or u.starts_with("vbscript:") or
+        (u.contains(":") and not u.starts_with("http://") and not u.starts_with("https://") and not u.starts_with("simple://") and is_safe_browser_url(url) == BrowserFlag.Off)):
+        return "scheme_blocked"
+    if r.contains("tls") or r.contains("cert") or r.contains("ssl") or r.contains("certificate"):
+        return "tls_cert_invalid"
+    if r.contains("dns") or r.contains("resolve") or r.contains("not found") or r.contains("nxdomain") or r.contains("host"):
+        return "dns_not_found"
+    if r.contains("blocked"):
+        return "scheme_blocked"
+    "unknown_error"
+
 pub fn browser_error_page_html(url: text, reason: text) -> text:
-    """Honest local error page HTML for refused/failed loads."""
-    "<html><head><title>Load Error</title></head><body><div class=\"browser-page\"><h1 class=\"browser-page-title\">Page Not Loaded</h1><p class=\"browser-page-lede\">Could not load {url}: {reason}</p></div></body></html>"
+    """Honest local error page HTML for refused/failed loads with XSS escaping and origin badging."""
+    val kind = _infer_browser_error_kind(url, reason)
+    val surf = classify_browser_error_surface(kind, url, reason, 0)
+    val esc_url = html_escape_core(url)
+    val esc_reason = html_escape_core(reason)
+    val esc_origin = html_escape_core(surf.origin_label)
+    val esc_code = html_escape_core(surf.error_code)
+    val esc_heading = html_escape_core(surf.heading)
+    "<html><head><title>Load Error</title></head><body><div class=\"browser-page\" data-error-category=\"{esc_code}\"><h1 class=\"browser-page-title\">Page Not Loaded</h1><div class=\"origin-badge\" data-untrusted-origin=\"true\">Untrusted Origin: {esc_origin}</div><p class=\"browser-page-subtitle\">{esc_heading}</p><p class=\"browser-page-lede\">Could not load {esc_url}: {esc_reason}</p></div></body></html>"
 
 pub class BrowserNavigationController:
     session: BrowserSession

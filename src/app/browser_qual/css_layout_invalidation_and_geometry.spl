@@ -1,0 +1,512 @@
+# CSS Layout Invalidation, Incremental Pixel Parity, <= 1px Geometry & Hit-Target Gate (REQ-SBVP-014)
+#
+# Owns:
+#   - `CssLayoutInvalidationTracker` combining batched dirty-counter tracking,
+#     subtree reuse, 64x64 `DirtyTileDamageGrid` damage deduplication, and
+#     forced-reflow flush tracking only on observable layout metric reads.
+#   - Live `render_html_to_pixel_array` incremental-vs-full pixel parity verifier.
+#   - `<= 1px` CSS box delta and unmasked hit-target verifier (`compare_key_boxes_and_hit_targets`).
+#   - Live negative `z-index` stacking probe, tall block/flex DrawIR scroll probe,
+#     7-script SFNT width evaluation, and canonical SDN report formatter.
+
+use app.browser.browser_types.{BrowserFlag}
+use app.browser.vulkan_delivery_telemetry.{
+    DirtyTileDamageGrid,
+    VULKAN_TILE_BYTES_RGBA8
+}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{render_html_to_pixel_array}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time
+}
+use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
+use std.nogc_sync_mut.ui.studio_font_kit.{
+    StudioMultiScriptFonts,
+    studio_resolve_multiscript_fonts,
+    studio_multiscript_text_width_px
+}
+
+pub val CSS_INVALIDATION_REPORT_SCHEMA: text = "simple.browser-css-invalidation-report/v1"
+pub val CSS_BOX_PARITY_TOLERANCE_PX: i64 = 1
+
+# =========================================================================
+# 1. Public Data Types
+# =========================================================================
+
+@allow(primitive_api)  # Incremental CSS invalidation counters, byte upload volume, and tile damage grid
+pub struct CssLayoutInvalidationTracker:
+    dirty_nodes: i64
+    dirty_selectors: i64
+    dirty_layout_roots: i64
+    dirty_display_items: i64
+    reused_subtrees: i64
+    damaged_tiles: i64
+    bytes_uploaded: i64
+    pending_writes: i64
+    flush_count: i64
+    damage_grid: DirtyTileDamageGrid
+
+@allow(primitive_api)  # Pixel-by-pixel comparison verdict between incremental and full HTML renders
+pub struct IncrementalParityVerdict:
+    status: text
+    reason: text
+    expected_pixels: i64
+    actual_pixels: i64
+    differing_pixels: i64
+    first_diff_index: i64
+    first_diff_x: i64
+    first_diff_y: i64
+
+@allow(primitive_api)  # Reference vs candidate CSS layout box bounds for <= 1px geometry verification
+pub struct CssBoxSample:
+    element_id: text
+    ref_x: i64
+    ref_y: i64
+    ref_width: i64
+    ref_height: i64
+    cand_x: i64
+    cand_y: i64
+    cand_width: i64
+    cand_height: i64
+
+@allow(primitive_api)  # Hit-test probe ensuring primary controls are correctly targeted and unobscured
+pub struct HitTargetProbe:
+    probe_id: text
+    x: i64
+    y: i64
+    expected_target_id: text
+    observed_target_id: text
+    obscured_primary_control: BrowserFlag
+
+@allow(primitive_api)  # Summary report for <= 1px box parity and hit-target masking checks
+pub struct GeometryParityReport:
+    status: text
+    reason: text
+    boxes_checked: i64
+    box_failures: i64
+    max_box_delta_px: i64
+    worst_box_id: text
+    hit_probes_checked: i64
+    hit_failures: i64
+    first_bad_hit_probe_id: text
+
+@allow(primitive_api)  # Measured pixel advance width for a single script sample using resolved SFNT fonts
+pub struct MultiScriptWidthSample:
+    script_name: text
+    sample_text: text
+    width_px: i64
+
+@allow(primitive_api)  # Live CSS negative z-index, tall DrawIR scroll, and multi-script SFNT probe summary
+pub struct CssLiveProbeSummary:
+    status: text
+    reason: text
+    z_index_pixel_30_10: u32
+    z_index_pixel_10_10: u32
+    z_index_ok: BrowserFlag
+    tall_max_scroll_y: i64
+    tall_draw_commands: i64
+    tall_scroll_ok: BrowserFlag
+    multiscript_samples: [MultiScriptWidthSample]
+    multiscript_positive_count: i64
+    multiscript_ok: BrowserFlag
+
+# =========================================================================
+# 2. Internal Helpers
+# =========================================================================
+
+fn _abs_i64(v: i64) -> i64:
+    if v < 0: -v else: v
+
+fn _min_i64(a: i64, b: i64) -> i64:
+    if a < b: a else: b
+
+fn _max_i64(a: i64, b: i64) -> i64:
+    if a > b: a else: b
+
+fn _flag_str(flag: BrowserFlag) -> text:
+    if flag == BrowserFlag.On:
+        return "true"
+    "false"
+
+fn _sanitize_sdn(raw: text) -> text:
+    raw.replace("\"", "'").replace("\n", " ").replace("\r", " ")
+
+fn _is_observable_layout_metric(metric_name: text) -> bool:
+    if (
+        metric_name == "getBoundingClientRect" or
+        metric_name == "offsetWidth" or
+        metric_name == "offsetHeight" or
+        metric_name == "clientWidth" or
+        metric_name == "scrollTop" or
+        metric_name == "getComputedStyle_layout"
+    ):
+        return true
+    false
+
+# =========================================================================
+# 3. CssLayoutInvalidationTracker
+# =========================================================================
+
+impl CssLayoutInvalidationTracker:
+    @allow(primitive_api)  # Creates a CSS layout invalidation tracker sized to viewport_width x viewport_height
+    pub static fn create(viewport_width: i64 = 1280, viewport_height: i64 = 720) -> CssLayoutInvalidationTracker:
+        """Create a clean CSS invalidation tracker backed by a 64x64 DirtyTileDamageGrid."""
+        CssLayoutInvalidationTracker(
+            dirty_nodes: 0,
+            dirty_selectors: 0,
+            dirty_layout_roots: 0,
+            dirty_display_items: 0,
+            reused_subtrees: 0,
+            damaged_tiles: 0,
+            bytes_uploaded: 0,
+            pending_writes: 0,
+            flush_count: 0,
+            damage_grid: DirtyTileDamageGrid.create(viewport_width, viewport_height, 1000)
+        )
+
+    @allow(primitive_api)  # Records a style mutation, updates tile damage, and batches pending writes without flushing
+    pub me queue_style_write(
+        node_id: i64,
+        selector_impact: i64,
+        affects_layout: BrowserFlag,
+        rect_x: i64,
+        rect_y: i64,
+        rect_w: i64,
+        rect_h: i64
+    ):
+        """Queue a style write, accumulating dirty counters and tile damage without forcing a flush."""
+        val safe_impact = if selector_impact > 0: selector_impact else: 0
+        if node_id >= 0:
+            self.dirty_nodes = self.dirty_nodes + 1
+        self.dirty_selectors = self.dirty_selectors + safe_impact
+        self.dirty_display_items = self.dirty_display_items + 1
+        if affects_layout == BrowserFlag.On:
+            self.dirty_layout_roots = self.dirty_layout_roots + 1
+        else:
+            self.reused_subtrees = self.reused_subtrees + 1
+        val newly_dirtied = self.damage_grid.mark_damage_rect(rect_x, rect_y, rect_w, rect_h)
+        self.damaged_tiles = self.damage_grid.dirty_count
+        self.bytes_uploaded = self.bytes_uploaded + newly_dirtied * VULKAN_TILE_BYTES_RGBA8
+        self.pending_writes = self.pending_writes + 1
+
+    @allow(primitive_api)  # Synchronously flushes pending writes for observable layout reads; no-op flush on non-layout reads
+    pub me read_observable_layout_metric(metric_name: text) -> i64:
+        """Read a DOM/layout metric; observable layout reads flush pending writes synchronously."""
+        if _is_observable_layout_metric(metric_name):
+            if self.pending_writes > 0:
+                self.flush_count = self.flush_count + 1
+                self.pending_writes = 0
+            return self.flush_count
+        0
+
+    pub me present_and_clear_damage():
+        """Clear pending dirty tiles on the backing damage grid after a frame present."""
+        self.damage_grid.clear_after_present()
+        self.damaged_tiles = 0
+
+    @allow(primitive_api)  # Verifies incremental pixel buffer against a live full render_html_to_pixel_array pass
+    pub fn verify_incremental_vs_full_pixels(
+        incremental_pixels: [u32],
+        html: text,
+        width: i32,
+        height: i32
+    ) -> IncrementalParityVerdict:
+        """Compare incremental pixels against a fresh full render via `render_html_to_pixel_array`."""
+        if width <= 0 or height <= 0:
+            return IncrementalParityVerdict(
+                status: "FAIL_INCREMENTAL_DIVERGENCE",
+                reason: "invalid_viewport_dimensions",
+                expected_pixels: 0,
+                actual_pixels: incremental_pixels.len(),
+                differing_pixels: incremental_pixels.len(),
+                first_diff_index: 0,
+                first_diff_x: 0,
+                first_diff_y: 0
+            )
+
+        val full_pixels = render_html_to_pixel_array(html, width, height)
+        val expected_len = full_pixels.len()
+        val actual_len = incremental_pixels.len()
+        if expected_len == 0:
+            return IncrementalParityVerdict(
+                status: "FAIL_INCREMENTAL_DIVERGENCE",
+                reason: "empty_full_render",
+                expected_pixels: 0,
+                actual_pixels: actual_len,
+                differing_pixels: actual_len,
+                first_diff_index: 0,
+                first_diff_x: 0,
+                first_diff_y: 0
+            )
+
+        val common_len = _min_i64(expected_len, actual_len)
+        val w64 = width.to_i64()
+        var diff_count: i64 = _abs_i64(expected_len - actual_len)
+        var first_idx: i64 = -1
+        var first_x: i64 = -1
+        var first_y: i64 = -1
+        var i: i64 = 0
+        while i < common_len:
+            if incremental_pixels[i] != full_pixels[i]:
+                if first_idx < 0:
+                    first_idx = i
+                    first_x = i % w64
+                    first_y = i / w64
+                diff_count = diff_count + 1
+            i = i + 1
+
+        if actual_len != expected_len and first_idx < 0:
+            first_idx = common_len
+            first_x = common_len % w64
+            first_y = common_len / w64
+
+        if diff_count == 0:
+            return IncrementalParityVerdict(
+                status: "PASS",
+                reason: "exact_pixel_parity",
+                expected_pixels: expected_len,
+                actual_pixels: actual_len,
+                differing_pixels: 0,
+                first_diff_index: -1,
+                first_diff_x: -1,
+                first_diff_y: -1
+            )
+
+        val reason = if actual_len != expected_len: "pixel_count_mismatch" else: "pixel_divergence"
+        IncrementalParityVerdict(
+            status: "FAIL_INCREMENTAL_DIVERGENCE",
+            reason: reason,
+            expected_pixels: expected_len,
+            actual_pixels: actual_len,
+            differing_pixels: diff_count,
+            first_diff_index: first_idx,
+            first_diff_x: first_x,
+            first_diff_y: first_y
+        )
+
+# =========================================================================
+# 4. <= 1px Box Geometry & Hit-Target Gate
+# =========================================================================
+
+pub fn compare_key_boxes_and_hit_targets(
+    boxes: [CssBoxSample],
+    hit_probes: [HitTargetProbe]
+) -> GeometryParityReport:
+    """Enforce <= 1px box geometry delta and verify unobscured hit-test target identity."""
+    if boxes.len() == 0 and hit_probes.len() == 0:
+        return GeometryParityReport(
+            status: "FAIL_EMPTY_PARITY_INPUT",
+            reason: "no boxes or hit probes provided",
+            boxes_checked: 0,
+            box_failures: 0,
+            max_box_delta_px: 0,
+            worst_box_id: "",
+            hit_probes_checked: 0,
+            hit_failures: 0,
+            first_bad_hit_probe_id: ""
+        )
+
+    var box_failures: i64 = 0
+    var max_delta: i64 = 0
+    var worst_id: text = ""
+    for b in boxes:
+        val dx = _abs_i64(b.cand_x - b.ref_x)
+        val dy = _abs_i64(b.cand_y - b.ref_y)
+        val dw = _abs_i64(b.cand_width - b.ref_width)
+        val dh = _abs_i64(b.cand_height - b.ref_height)
+        val box_max = _max_i64(_max_i64(dx, dy), _max_i64(dw, dh))
+        if box_max > max_delta or worst_id == "":
+            max_delta = box_max
+            worst_id = b.element_id
+        if box_max > CSS_BOX_PARITY_TOLERANCE_PX:
+            box_failures = box_failures + 1
+
+    var hit_failures: i64 = 0
+    var first_bad_probe: text = ""
+    for probe in hit_probes:
+        val target_ok = probe.expected_target_id != "" and probe.observed_target_id == probe.expected_target_id
+        val clear_ok = probe.obscured_primary_control == BrowserFlag.Off
+        if not target_ok or not clear_ok:
+            hit_failures = hit_failures + 1
+            if first_bad_probe == "":
+                first_bad_probe = probe.probe_id
+
+    if hit_failures > 0:
+        return GeometryParityReport(
+            status: "FAIL_HIT_TARGET_MISMATCH",
+            reason: "hit target mismatch or obscured primary control at {first_bad_probe}",
+            boxes_checked: boxes.len(),
+            box_failures: box_failures,
+            max_box_delta_px: max_delta,
+            worst_box_id: worst_id,
+            hit_probes_checked: hit_probes.len(),
+            hit_failures: hit_failures,
+            first_bad_hit_probe_id: first_bad_probe
+        )
+
+    if box_failures > 0:
+        return GeometryParityReport(
+            status: "FAIL_BOX_GEOMETRY_DRIFT",
+            reason: "box {worst_id} drifted by {max_delta}px (> 1px)",
+            boxes_checked: boxes.len(),
+            box_failures: box_failures,
+            max_box_delta_px: max_delta,
+            worst_box_id: worst_id,
+            hit_probes_checked: hit_probes.len(),
+            hit_failures: 0,
+            first_bad_hit_probe_id: ""
+        )
+
+    GeometryParityReport(
+        status: "PASS",
+        reason: "all boxes <= 1px and all hit targets unmasked",
+        boxes_checked: boxes.len(),
+        box_failures: 0,
+        max_box_delta_px: max_delta,
+        worst_box_id: worst_id,
+        hit_probes_checked: hit_probes.len(),
+        hit_failures: 0,
+        first_bad_hit_probe_id: ""
+    )
+
+# =========================================================================
+# 5. Live CSS Stacking, Tall Scroll DrawIR, Multi-Script SFNT & SDN Report
+# =========================================================================
+
+fn _sample_multiscript_widths(fonts: StudioMultiScriptFonts) -> [MultiScriptWidthSample]:
+    val scripts: [(text, text)] = [
+        ("Latin", "Simple Browser"),
+        ("Hangul", "한국어"),
+        ("Japanese", "日本語"),
+        ("Traditional Chinese", "繁體中文"),
+        ("Arabic", "العربية"),
+        ("Devanagari", "हिन्दी"),
+        ("Thai", "ภาษาไทย")
+    ]
+    var out: [MultiScriptWidthSample] = []
+    for entry in scripts:
+        val w = studio_multiscript_text_width_px(entry.1, fonts, 16)
+        out.push(MultiScriptWidthSample(
+            script_name: entry.0,
+            sample_text: entry.1,
+            width_px: w
+        ))
+    out
+
+pub fn run_live_css_and_multiscript_probes() -> CssLiveProbeSummary:
+    """Run live negative z-index rasterization, tall block/flex DrawIR scroll, and 7-script SFNT probes."""
+    # 1. Negative z-index stacking HTML at 80x40:
+    #    In-flow green block (#00aa00) at x=20..60, y=0..24 covers the z-index:-1
+    #    red box (#aa0000) at x=0..60, y=0..30; (30,10) must be #00aa00 and (10,10) #aa0000.
+    val z_html = (
+        "<!doctype html><html><body style=\"margin:0;background:#ffffff\">" +
+        "<div style=\"margin-left:20px;width:40px;height:24px;background:#00aa00\"></div>" +
+        "<div style=\"position:absolute;z-index:-1;left:0;top:0;width:60px;height:30px;background:#aa0000\"></div>" +
+        "</body></html>"
+    )
+    val z_pixels = render_html_to_pixel_array(z_html, 80, 40)
+    var px_30_10: u32 = 0u32
+    var px_10_10: u32 = 0u32
+    var z_ok = BrowserFlag.Off
+    if z_pixels.len() == 80 * 40:
+        px_30_10 = z_pixels[10 * 80 + 30]
+        px_10_10 = z_pixels[10 * 80 + 10]
+        val rgb_30_10 = px_30_10 & 0xFFFFFFu32
+        val rgb_10_10 = px_10_10 & 0xFFFFFFu32
+        if rgb_30_10 == 0x00AA00u32 and rgb_10_10 == 0xAA0000u32:
+            z_ok = BrowserFlag.On
+
+    # 2. Tall block/flex DrawIR layout probe via simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time
+    val tall_html = (
+        "<!doctype html><html><body style=\"margin:0;background:#ffffff\">" +
+        "<div style=\"display:flex;flex-direction:column\">" +
+        "<div style=\"height:120px;background:#1d4ed8\">Top</div>" +
+        "<div style=\"height:160px;background:#0f766e\">Mid</div>" +
+        "<div style=\"height:160px;background:#b91c1c\">Bottom</div>" +
+        "</div></body></html>"
+    )
+    val draw_res = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time(
+        tall_html, 120, 80, 0, 0, browser_text_input_overlay_empty()
+    )
+    var cmd_count: i64 = 0
+    for batch in draw_res.composition.batches:
+        cmd_count = cmd_count + batch.commands.len()
+    val max_scroll: i64 = draw_res.max_scroll_y.to_i64()
+    val tall_ok = if not draw_res.render_degraded and max_scroll > 0 and cmd_count > 1:
+        BrowserFlag.On
+    else:
+        BrowserFlag.Off
+
+    # 3. 7-script SFNT width probe
+    val fonts = studio_resolve_multiscript_fonts()
+    val samples = _sample_multiscript_widths(fonts)
+    var positive_count: i64 = 0
+    for s in samples:
+        if s.width_px > 0:
+            positive_count = positive_count + 1
+    val ms_ok = if positive_count == samples.len() and samples.len() == 7:
+        BrowserFlag.On
+    else:
+        BrowserFlag.Off
+
+    var status = "PASS"
+    var reason = "live negative z-index, tall DrawIR scroll, and 7-script SFNT probes passed"
+    if z_ok != BrowserFlag.On:
+        status = "FAIL_Z_INDEX_STACKING"
+        reason = "expected (30,10)=#00aa00 and (10,10)=#aa0000 in 80x40 render"
+    elif tall_ok != BrowserFlag.On:
+        status = "FAIL_TALL_SCROLL_DRAW_IR"
+        reason = "expected positive max_scroll_y and non-blank DrawIR batches"
+    elif ms_ok != BrowserFlag.On:
+        status = "FAIL_MULTISCRIPT_WIDTH"
+        reason = "expected positive SFNT width for all 7 scripts"
+
+    CssLiveProbeSummary(
+        status: status,
+        reason: reason,
+        z_index_pixel_30_10: px_30_10,
+        z_index_pixel_10_10: px_10_10,
+        z_index_ok: z_ok,
+        tall_max_scroll_y: max_scroll,
+        tall_draw_commands: cmd_count,
+        tall_scroll_ok: tall_ok,
+        multiscript_samples: samples,
+        multiscript_positive_count: positive_count,
+        multiscript_ok: ms_ok
+    )
+
+pub fn format_css_invalidation_report_sdn(
+    tracker: CssLayoutInvalidationTracker,
+    parity: IncrementalParityVerdict,
+    geometry: GeometryParityReport,
+    live_probe: CssLiveProbeSummary
+) -> text:
+    """Format CSS layout invalidation, pixel parity, geometry parity, and live probe telemetry as SDN."""
+    var lines: [text] = [
+        "schema: \"{CSS_INVALIDATION_REPORT_SCHEMA}\"",
+        "requirement_id: \"REQ-SBVP-014\"",
+        "dirty_nodes: {tracker.dirty_nodes}",
+        "dirty_selectors: {tracker.dirty_selectors}",
+        "dirty_layout_roots: {tracker.dirty_layout_roots}",
+        "dirty_display_items: {tracker.dirty_display_items}",
+        "reused_subtrees: {tracker.reused_subtrees}",
+        "damaged_tiles: {tracker.damaged_tiles}",
+        "bytes_uploaded: {tracker.bytes_uploaded}",
+        "pending_writes: {tracker.pending_writes}",
+        "flush_count: {tracker.flush_count}",
+        "incremental_parity_status: \"{_sanitize_sdn(parity.status)}\"",
+        "incremental_differing_pixels: {parity.differing_pixels}",
+        "geometry_status: \"{_sanitize_sdn(geometry.status)}\"",
+        "geometry_max_box_delta_px: {geometry.max_box_delta_px}",
+        "geometry_hit_failures: {geometry.hit_failures}",
+        "live_probe_status: \"{_sanitize_sdn(live_probe.status)}\"",
+        "z_index_ok: {_flag_str(live_probe.z_index_ok)}",
+        "tall_max_scroll_y: {live_probe.tall_max_scroll_y}",
+        "tall_draw_commands: {live_probe.tall_draw_commands}",
+        "tall_scroll_ok: {_flag_str(live_probe.tall_scroll_ok)}",
+        "multiscript_positive_count: {live_probe.multiscript_positive_count}",
+        "multiscript_ok: {_flag_str(live_probe.multiscript_ok)}"
+    ]
+    for s in live_probe.multiscript_samples:
+        val key = s.script_name.lower().replace(" ", "_")
+        lines.push("script_width_px_{key}: {s.width_px}")
+    lines.join("\n")

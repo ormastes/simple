@@ -29,6 +29,7 @@ use app.browser.browser_types.{
     BrowserScrollOffset, BrowserShellConfig, BrowserViewportExtent
 }
 use app.browser.interactive_shell.{BrowserShellSession}
+use app.browser.live_runtime_coordinator.{LiveBrowserRuntimeCoordinator}
 use app.browser.render_lane.{
     BROWSER_GPU_TIER_SOFTWARE, BROWSER_GPU_TIER_GPU_READBACK
 }
@@ -543,6 +544,7 @@ pub fn execute_agent_step_script(sdn_src: text, opts: AgentStepOptions) -> Agent
     var backend_used = if opts.render_mode == "none": "none" else: opts.render_mode
     var tier_used = "none"
     var capture_written = opts.capture_path
+    var runtime_coord = LiveBrowserRuntimeCoordinator.create(opts.width.to_i64(), opts.height.to_i64())
     var traces: [AgentStepTraceRow] = []
 
     var step_i = 0
@@ -860,6 +862,84 @@ pub fn execute_agent_step_script(sdn_src: text, opts: AgentStepOptions) -> Agent
                 traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "ime", status: "FAIL", detail: "expected={expected} actual={commit_count}"))
                 return _report_error(opts, "PRODUCT_FAIL", "assert_commit_count mismatch: expected={expected} actual={commit_count}", shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
             traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "ime", status: "PASS", detail: "commits={commit_count}"))
+            continue
+
+        if (verb == "autocomplete" or verb == "history_record" or verb == "history_clear" or
+            verb == "download_verify" or verb == "storage_set" or verb == "cookie_set" or
+            verb == "profile_reset" or verb == "device_loss_recover"):
+            var rt_arg1 = ""
+            var rt_arg2 = ""
+            var rt_arg3 = ""
+            var rt_num1: i64 = 0
+            var rt_num2: i64 = 0
+            var rt_target = ""
+            if verb == "autocomplete":
+                val q = if _cmd_get(cmd, "query") != "": _cmd_get(cmd, "query") else: _cmd_get(cmd, "_arg")
+                val max_s = if _cmd_get(cmd, "max") != "": _cmd_get(cmd, "max") else: _cmd_get(cmd, "limit")
+                rt_arg1 = q
+                rt_num1 = if max_s != "": (max_s.to_i64() ?? 10) else: 10
+                rt_target = agent_scrub_sensitive_text(q)
+            elif verb == "history_record":
+                val u = _cmd_get(cmd, "url")
+                val ts_s = if _cmd_get(cmd, "visited_at_ms") != "": _cmd_get(cmd, "visited_at_ms") else: _cmd_get(cmd, "ts")
+                rt_arg1 = u
+                rt_arg2 = _cmd_get(cmd, "title")
+                rt_num1 = if ts_s != "": (ts_s.to_i64() ?? 1000) else: 1000
+                rt_target = agent_scrub_sensitive_url(u)
+            elif verb == "history_clear":
+                val start_s = if _cmd_get(cmd, "start_ms") != "": _cmd_get(cmd, "start_ms") else: _cmd_get(cmd, "start")
+                val end_s = if _cmd_get(cmd, "end_ms") != "": _cmd_get(cmd, "end_ms") else: _cmd_get(cmd, "end")
+                rt_num1 = if start_s != "": (start_s.to_i64() ?? 0) else: 0
+                rt_num2 = if end_s != "": (end_s.to_i64() ?? 9223372036854775807) else: 9223372036854775807
+                rt_target = "history"
+            elif verb == "download_verify":
+                val u = _cmd_get(cmd, "url")
+                val fname = _cmd_get(cmd, "filename")
+                val sha = if _cmd_get(cmd, "sha256") != "": _cmd_get(cmd, "sha256") else: _cmd_get(cmd, "expected_sha256")
+                val payload = if _cmd_get(cmd, "payload") != "": _cmd_get(cmd, "payload") else: _cmd_get(cmd, "body")
+                rt_arg1 = u
+                rt_arg2 = if sha != "": "{fname}|{sha}" else: fname
+                rt_arg3 = payload
+                rt_target = agent_scrub_sensitive_url(u)
+            elif verb == "storage_set":
+                val u = _cmd_get(cmd, "url")
+                val area_s = _cmd_get(cmd, "area").trim().lower()
+                rt_arg1 = u
+                rt_arg2 = _cmd_get(cmd, "key")
+                rt_arg3 = _cmd_get(cmd, "value")
+                rt_num1 = if area_s == "session": 1 else: 0
+                rt_target = agent_scrub_sensitive_url(u)
+            elif verb == "cookie_set":
+                val u = _cmd_get(cmd, "url")
+                val hdr = if _cmd_get(cmd, "header") != "": _cmd_get(cmd, "header") else: _cmd_get(cmd, "cookie")
+                rt_arg1 = u
+                if hdr != "":
+                    rt_arg2 = hdr
+                else:
+                    rt_arg2 = _cmd_get(cmd, "name")
+                    rt_arg3 = _cmd_get(cmd, "value")
+                rt_target = agent_scrub_sensitive_url(u)
+            elif verb == "profile_reset":
+                rt_target = "profile"
+            elif verb == "device_loss_recover":
+                val seq_s = _cmd_get(cmd, "frame_seq")
+                val ft_s = _cmd_get(cmd, "frame_time_us")
+                rt_arg1 = _cmd_get(cmd, "reason")
+                rt_num1 = if seq_s != "": (seq_s.to_i64() ?? 0) else: 0
+                rt_num2 = if ft_s != "": (ft_s.to_i64() ?? 0) else: 0
+                rt_target = "vulkan"
+
+            val rt_res = runtime_coord.dispatch_agent_runtime_verb(
+                verb, rt_arg1, rt_arg2, rt_arg3, rt_num1, rt_num2, shell.controller.bookmarks()
+            )
+            match rt_res:
+                Ok(detail):
+                    val safe_detail = agent_scrub_sensitive_text(agent_scrub_sensitive_url(detail))
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: rt_target, status: "PASS", detail: safe_detail))
+                Err(err_msg):
+                    val safe_err = agent_scrub_sensitive_text(agent_scrub_sensitive_url(err_msg))
+                    traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: rt_target, status: "FAIL", detail: safe_err))
+                    return _report_error(opts, "PRODUCT_FAIL", safe_err, shell.controller.session.current_url, shell.controller.session.current_title, shell.scroll_y.value, commit_count, submit_count, find_matches, traces)
             continue
 
         traces.push(AgentStepTraceRow(step_no: step_no, verb: verb, target: "", status: "FAIL", detail: "unknown verb: {verb}"))

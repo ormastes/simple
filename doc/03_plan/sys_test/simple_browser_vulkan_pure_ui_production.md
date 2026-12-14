@@ -1,7 +1,7 @@
 # System Test Plan — Simple Browser Vulkan Production, Studio UI & Agent CLI
 
-**Spec File:** `test/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.spl` · `test/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.spl`
-**Generated Manual:** `doc/06_spec/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.md`
+**Spec File:** `test/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.spl` · `test/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.spl` · `test/03_system/app/browser/feature/simple_browser_runtime_engine_aqua_qual_spec.spl`
+**Generated Manual:** `doc/06_spec/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_runtime_engine_aqua_qual_spec.md`
 
 ## Coverage Matrix
 
@@ -15,3 +15,7 @@
 | Stream E Vulkan Delivery Telemetry | `REQ-SBVP-010` | `33,177,600` 4K RGBA8 transfer math, 64x64 dirty tile damage savings (`>99%`), UHD 60/120 Hz monotonicity gate, swapchain resize + device-loss recovery preserving form edits |
 | Stream F Loading, Cache & Origin Storage | `REQ-SBVP-011` | `nosniff` MIME rejection, SRI sha256 verification, classic-before-defer script ordering, `no-store`/`304`/offline/epoch cancellation, cross-port/`HttpOnly`/`Secure` storage isolation |
 | Stream G/B6 Chrome Ranking & DrawIR Credit | `REQ-SBVP-012` | Incomplete rank manifest import without fabricated tails, `(region, domain)` single-writer Chrome/Simple paired schedule, replay failure preservation & §6 scrubbing, earliest-divergence reducer, `observed_rendered` vs `structural_only` DrawIR render credit |
+| W5 Live Runtime Coordinator & Agent Verbs | `REQ-SBVP-013` | `LiveBrowserRuntimeCoordinator` epoch coordination across cache/storage/damage/recovery, XSS-escaped `browser_error_page_html`, and 8 runtime verbs delegated through `agent_steps_runner` |
+| W5 CSS Invalidation & <=1px Geometry | `REQ-SBVP-014` | Write batching vs observable layout flush, live pixel parity vs single-pixel divergence, `<= 1px` box & hit-target gate, live negative `z-index` pixels & 7-script SFNT advances |
+| W5 JS Event Loop, Hit/Shadow & 5 §5 Families | `REQ-SBVP-015` | `Task -> MicrotaskCheckpoint -> MutationObserver -> rAF -> PaintCommit` + starvation/epoch abort, transformed hit routing, Shadow DOM dispatch, Hangul IME Enter suppression, live JS + 5 §5 family proofs |
+| W5 Aqua Contact Sheets & Showcase 7-Theme/Icon Audit | `REQ-SBVP-016` | `100/125/150/200%` DPI chrome/hit parity, 8x5 WCAG 2.1 matrix, i18n RTL/CJK/DE, 11-scene Engine2D contact sheets, `liquid_showcase` 7-theme cycling & 46-app/17-action 10pt icon catalog audit |
