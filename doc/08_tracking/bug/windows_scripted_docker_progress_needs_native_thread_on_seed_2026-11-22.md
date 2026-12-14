@@ -49,3 +49,27 @@ Phase 1 on this Windows host: `Results: 22 total, 22 passed, 0 failed, 1 skipped
 `windows-command-canonical-thread-required`. The native-lane run of this example has not
 been done yet. It needs a native test runner (Phase 4 full CLI); the Phase 2 bootstrap CLI
 has no `test`.
+
+## Same refusal in two orchestrator system specs (2026-12-14, OPEN: needs owner decision)
+
+Re-run singly on Windows 11 (build 26300), base `25ba811a151`, seed
+`simple-local-20261205-lazyjit-beta.exe`:
+
+- `test/03_system/app/orchestrator/feature/host_execution_windows_progress_v4_spec.spl`:
+  6 total, 1 passed, 5 failed. The passing example uses the finite
+  `host_authorized_execute_v2` path. The 5 failing ones use the cooperative v4 path.
+- `test/03_system/app/orchestrator/feature/host_agent_terminal_context_v2_spec.spl`: the
+  first example fails with `expected windows-command-canonical-thread-required to equal`.
+  Two later examples fail on `terminal_retained_cleanup_v2.is_none()` because the first left
+  the carrier set.
+
+A probe on the same fixture (`host_windows_progress_fixture_v4`) printed
+`windows-command-canonical-thread-required` for all of
+`windows_command_registry_thread_v4(true)`, `simple_container_execution_begin_v4` and
+`host_authorized_execution_begin_v4`. The cause is the one above: the guard stays strict,
+and the seed returns `0`.
+
+Under decision (b) these examples are native-lane only. They are NOT gated yet. A
+describe-level `skip` gate like the one in `docker_server_network_v6_spec.spl` needs the
+owner to approve extending (b) to these two specs. Until then they stay RED on the Windows
+seed lane. No product code was changed.
