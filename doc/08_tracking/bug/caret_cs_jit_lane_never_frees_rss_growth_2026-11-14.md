@@ -451,3 +451,63 @@ array literal (~56 B/call). That gap is open. Spec:
 `test/01_unit/compiler/mir/native_rc_level3_bytes_spec.spl`, fixture
 `test/fixtures/native_rc_level3_bytes/main.spl`. With the old compiler the
 fixture prints `born=-1`.
+
+### 2026-12-14 (later): fresh `text?` from `rt_bytes_to_text` adopted at stage 3
+
+**Attribution correction.** The CJK leak that remained after the `[u8]` fix
+(about 50 B/call) came from the TEXT returned by `rt_bytes_to_text(..) ?? ""`.
+The `[i64]` returned by `utf8_encode_one` was not the leak. Probes at flag 3
+on the unpatched compiler:
+- `utf8_encode_one` alone, its literal, and a caller indexing it: all flat at
+  1.6 MB for 1M calls.
+- `rt_bytes_to_text(b) ?? ""` alone: 53.3 / 101.5 MB for 1M / 2M calls,
+  `rt_rc_count` = -1.
+
+**Cause.** `f(..) ?? d` lowers to `t = f(..)`, `rt_is_some(t)` / `If`, then
+`rt_unwrap_or_self(t)` and a `Copy` into the result in the Some block. The
+extern is a Foreign-origin call, so the birth was never recognised as fresh.
+`rt_is_some` and `rt_unwrap_or_self` were also treated as escapes, which
+retained `t` permanently.
+
+**Fix (`rc_retain_v1.spl`, stage 3 only).** `RCS_FRESH_OPTION_FNS` holds
+`rt_bytes_to_text`. Its result is a fresh rc root
+(`spl_text_from_utf8_strict` -> `rt_string_new`, the same as the
+`rt_string_new` birth; nil and cached strings are refused by
+`rt_rc_share_fresh_value`).
+
+The root is adopted by the counted holder that the Some arm's
+`rt_unwrap_or_self` result is copied into, but only when all of these hold:
+- `t` has no other definition, and its only other reads are `rt_is_some`
+  calls in the birth block, after the birth and before the unwrap;
+- there is exactly one unwrap;
+- the unwrap is in the birth block, or in a block whose only predecessor is
+  the birth block, which ends in `If`. So it runs at most once per birth.
+
+The `rt_is_some` / unwrap reads of an adopted birth do not retain. Every
+other `rt_is_some` / `rt_unwrap_or_self` keeps its retain.
+
+Peak RSS, MallocScribble + MallocGuardEdges, output unchanged:
+
+| probe | before | after |
+|---|---|---|
+| `char_from_codepoint(0x4E2D..)` 1M / 2M | 52.9 / 101.8 MB | 1.7 / 1.7 MB |
+| `rt_bytes_to_text(b) ?? ""` 1M / 2M | 53.3 / 101.5 MB | 1.7 / 1.6 MB |
+| fixture (200k: coalesce through an overwritten holder + CJK) | 32.4 MB | 1.6 MB |
+
+Flags 0 and 2 are unchanged (about 115 MB on the fixture). Spec:
+`test/01_unit/compiler/mir/native_rc_level3_option_text_spec.spl`, fixture
+`test/fixtures/native_rc_level3_option_text/main.spl`. With the old compiler
+the fixture prints `born=-1`.
+
+**Still open (diagnosed, not fixed):**
+1. `text_byte_buffer`: 1.85 GB per 1M x 1400-byte buffers (`rt_rc_count` = -1).
+   - Its `rt_byte_array_new` is a Foreign-origin call (an `extern fn` in
+     `text_bytes.spl`), so `rcs_birth_of` (Runtime names only) misses it.
+   - The `[u8]?` goes through `rt_is_none` + `rt_is_some` + an unwrap two
+     blocks away.
+   - The array then escapes as the payload of `Ok(..)` (`rt_enum_new`) and is
+     returned. `rt_enum_new` interns boxes by payload and holds its payload
+     permanently. A caller-side "drop the payload when the Result dies" rule
+     is unsound while a callee may return a stored enum.
+   - Freeing this needs enum boxes as rc roots in all three runtimes. That is
+     the same work as source (3) (`rt_enum_new` / `rt_tuple_new` wrappers).
