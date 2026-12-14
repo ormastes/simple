@@ -1,0 +1,23 @@
+# Architecture — Simple Browser Vulkan Production, Pure-Simple Studio UI & Agent CLI
+
+**Status:** Wave 3 SPipe Architecture
+**MDSOC Alignment:** Preserves B1 (Browser Shell & Studio Chrome), B2 (Simple Web Navigation Controller, DOM & Text Search), and B3 (Engine2D Vulkan / Software Compositor & Font Rasterizer), plus isolated `browser_qual` qualification harness.
+
+## 1. Module Graph
+
+```
+src/app/cli/browser.spl ──(process_run_timeout: simple run src/app/browser/main.spl run-steps)──> src/app/browser/main.spl
+                                                                                                           │
+                                                                                                           ▼
+src/lib/common/encoding/{sfnt,text_search_bmh}.spl ◄── src/lib/nogc_sync_mut/ui/studio_*.spl ◄── src/app/browser/interactive_shell.spl
+                                                                                                           │
+                                                                                                           ▼
+src/app/browser_qual/vulkan_live_qual_gate.spl ──► config/ui/browser_vulkan_*.sdn             src/app/browser/navigation_controller.spl
+```
+
+## 2. Single-Truth Ownership
+
+1. **Chrome Bounds & Input Routing (`browser_tabs_and_find.spl`, `interactive_shell.spl`):** One `BrowserChromeLayout` drives both painted Studio geometry and pointer hit-testing.
+2. **History State (`navigation_controller.spl`):** `BrowserSession` remains the DOM/history owner while `BrowserNavigationController` snapshots departing scroll offsets (`history_scroll_*`) and form edits (`history_form_*`) keyed by `(history_index, url)` and restores them on `go_back` / `go_forward`.
+3. **Offscreen Agent Automation (`service/agent_steps_runner.spl`):** Drives `BrowserShellSession` headlessly (`presentation_mode: "headless_offscreen"`, `counts_toward_window_release: false`), enforces challenge-DOM `EXTERNAL_BLOCK` halts, and scrubs secrets to `[REDACTED]`.
+4. **Qualification Provenance (`browser_qual/vulkan_live_qual_gate.spl`):** Separates Dec-14 15-market / 1,600-slot / 4-tier GPU hardware qualification cleanly from Dec-08 `*_v1.sdn` policy specs.
