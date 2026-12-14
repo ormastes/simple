@@ -2267,6 +2267,7 @@ impl MirLowering:
         (`param_copy_bind_lets`) as confirmed, or marks its parameter bad: the entry copy is then kept."""
         val copied = bound_local.id >= 0 and bound_local.id != init_local.id and self.last_struct_value_copy_local == bound_local.id
         self.last_struct_value_copy_local = -1
+        self.last_array_value_copy_local = -1
         val actual_copied_tree = self.rsf_last_copied_struct_inner_tree_v1()
         if copied and self.returned_struct_inner_syms.has(sym_id):
             self.returned_struct_inner_syms[sym_id] = rsf_intersect_indices_v1(
@@ -2559,8 +2560,16 @@ impl MirLowering:
                     case _:
                         return ""
                 val sid = direct_symbol.id
-                if sid >= 0 and self.find_local(sid).id >= 0:
-                    return ""
+                if sid >= 0:
+                    if self.find_local(sid).id >= 0:
+                        return ""
+                    if not self.global_symbol_ids.contains(sid):
+                        if val info = self.symbols.get_symbol_raw(sid):
+                            val sym_info: HirSymbol = info
+                            if sym_info.kind != SymbolKind.Function:
+                                return ""
+                        else:
+                            return ""
                 val source_name = if direct_name != "": direct_name else: self.bootstrap_resolved_call_name(direct_symbol)
                 self.provider_callable_symbol_name(direct_symbol, source_name)
             case _: ""
@@ -3322,6 +3331,8 @@ impl MirLowering:
 
     fn rsf_param_safe_for_overwrite_arg_v1(fn_def: HirFunction, psid: i64, layout: text) -> bool:
         """True when parameter `psid` never escapes except as a deep-copied `Let` initializer or scalar/len read."""
+        if self.nogc_strict:
+            return false
         var init_mentions: i64 = 0
         var work: [HirNode] = hir_children_of_block(fn_def.body)
         var index = 0
@@ -3330,17 +3341,22 @@ impl MirLowering:
             index = index + 1
             match node:
                 case HirNode.Stmt(stmt):
+                    if rsf_let_symbol_id_v1(stmt.kind) >= 0:
+                        val init: HirExpr = rsf_let_init_v1(stmt.kind, rsf_dummy_expr_v1())
+                        if rsf_bare_symbol_v1(init) == psid:
+                            var ok_ty = true
+                            if rsf_let_type_present_v1(stmt.kind):
+                                val dt: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
+                                match dt.kind:
+                                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                                    case _: ok_ty = self.rsf_array_prim_elem_v1(dt)
+                            if not ok_ty:
+                                return false
+                            init_mentions = init_mentions + 1
                     match stmt.kind:
-                        case HirStmtKind.Let(_, type_opt, init):
-                            if rsf_bare_symbol_v1(init) == psid:
-                                var ok_ty = true
-                                if val dt = type_opt:
-                                    match dt.kind:
-                                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
-                                        case _: ok_ty = self.rsf_array_prim_elem_v1(dt)
-                                if not ok_ty:
-                                    return false
-                                init_mentions = init_mentions + 1
+                        case HirStmtKind.Assign(target, _, _):
+                            if rsf_mentioned_v1(HirNode.Expr(target), psid):
+                                return false
                         case _: ()
                 case _: ()
             for child in hir_children_of(node):
@@ -3368,17 +3384,17 @@ impl MirLowering:
                 case HirNode.Stmt(stmt):
                     if rsf_let_symbol_id_v1(stmt.kind) == sid:
                         lets = lets + 1
-                        val init_expr = rsf_let_init_v1(stmt.kind, rsf_dummy_expr_v1())
+                        val init_expr: HirExpr = rsf_let_init_v1(stmt.kind, rsf_dummy_expr_v1())
                         match init_expr.kind:
                             case HirExprKind.ArrayLit(elems, _):
                                 empty_init = elems.len() == 0
                             case HirExprKind.Var(psym) | HirExprKind.NamedVar(psym, _):
-                                if layout == RSF_PRIM_LAYOUT_V1 and self.rsf_is_non_mut_prim_array_param_v1(fn_def, psym.id):
+                                if not self.nogc_strict and layout == RSF_PRIM_LAYOUT_V1 and self.rsf_is_non_mut_prim_array_param_v1(fn_def, psym.id):
                                     var ok_ty = true
                                     if rsf_let_type_present_v1(stmt.kind):
-                                        val dt = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
+                                        val dt: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
                                         match dt.kind:
-                                            case HirTypeKind.Infer(_, _): ()
+                                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
                                             case _: ok_ty = self.rsf_array_prim_elem_v1(dt)
                                     param_init = ok_ty
                             case _: ()
@@ -3486,8 +3502,16 @@ impl MirLowering:
                     case _:
                         return ""
                 val sid = direct_symbol.id
-                if sid >= 0 and self.find_local(sid).id >= 0:
-                    return ""
+                if sid >= 0:
+                    if self.find_local(sid).id >= 0:
+                        return ""
+                    if not self.global_symbol_ids.contains(sid):
+                        if val info = self.symbols.get_symbol_raw(sid):
+                            val sym_info: HirSymbol = info
+                            if sym_info.kind != SymbolKind.Function:
+                                return ""
+                        else:
+                            return ""
                 val source_name = if direct_name != "": direct_name else: self.bootstrap_resolved_call_name(direct_symbol)
                 val resolved_name = self.provider_callable_symbol_name(direct_symbol, source_name)
                 if resolved_name != "" and self.fresh_array_returns.has(resolved_name):
@@ -3570,8 +3594,6 @@ impl MirLowering:
                 var layout = self.rsf_array_value_elem_layout_v1(fn_def.return_type)
                 if layout == "" and self.rsf_array_prim_elem_v1(fn_def.return_type):
                     layout = RSF_PRIM_LAYOUT_V1
-                if layout == "" and self.rsf_array_text_elem_v1(fn_def.return_type):
-                    layout = RSF_TEXT_LAYOUT_V1
                 if layout == "" or not self.rsf_def_returns_fresh_array_v1(fn_def, layout):
                     bad_names[fn_def.name] = true
                     bad_links[link_name] = true
@@ -3584,7 +3606,7 @@ impl MirLowering:
                     layouts[link_name] = layout
                     bare_of[link_name] = fn_def.name
                     order.push(link_name)
-                    if layout == RSF_PRIM_LAYOUT_V1:
+                    if layout == RSF_PRIM_LAYOUT_V1 and not self.nogc_strict:
                         var safe_flags: [bool] = []
                         for p in fn_def.params:
                             val p_ok = (not p.is_mutable and p.name != "self" and p.name != "me"
@@ -3978,7 +4000,7 @@ impl MirLowering:
                 var ai = 0
                 while ai < args.len():
                     val arg: HirCallArg = args[ai]
-                    if not arg.name.? and ai < safe_flags.len() and safe_flags[ai] and rsf_bare_symbol_v1(arg.value) == sid:
+                    if not arg.has_name and ai < safe_flags.len() and safe_flags[ai] and rsf_bare_symbol_v1(arg.value) == sid:
                         count = count + 1
                     ai = ai + 1
             case _: ()
@@ -4419,7 +4441,7 @@ impl MirLowering:
                 mode = 4
                 is_push_copy_candidate = true
             case HirExprKind.Var(psym) | HirExprKind.NamedVar(psym, _):
-                if psym.id == sid or not self.rsf_is_non_mut_prim_array_param_v1(fn_, psym.id):
+                if self.nogc_strict or psym.id == sid or not self.rsf_is_non_mut_prim_array_param_v1(fn_, psym.id):
                     return
                 if rsf_let_type_present_v1(stmt.kind):
                     val declared_param_copy: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
@@ -4481,7 +4503,7 @@ impl MirLowering:
                 dest.id == bound_local.id and src.id == init_local.id
             case _: false
 
-    me maybe_register_array_let_v1(sym_id: i64, init_expr: HirExpr, init_local: LocalId, bound_local: LocalId):
+    me maybe_register_array_let_v1(sym_id: i64, init_expr: HirExpr, init_local: LocalId, bound_local: LocalId, array_copy_dest: i64 = -1):
         """The Let of an admitted fresh array just lowered: register it with the release frame only when its
         binding holds exactly the register the plan assumed, the `ArrayLit` aggregate this literal emitted or
         the plain fresh-array call result (never a `maybe_copy_array_value` deep copy). Elements are freed
@@ -4507,7 +4529,8 @@ impl MirLowering:
             # For a buffer-only callee, element words remain valid after release.
             owned = link == "" or not rsf_buffer_only_layout_v1(self.fresh_array_returns[link])
         elif mode == 6:
-            if bound_local.id == init_local.id or not self.local_is_runtime_array(bound_local):
+            val effective_array_copy = if array_copy_dest >= 0: array_copy_dest else: self.last_array_value_copy_local
+            if self.nogc_strict or bound_local.id != effective_array_copy or bound_local.id == init_local.id or not self.local_is_runtime_array(bound_local):
                 return
             owned = false
         elif (mode == 4 or mode == 5) and is_push_copy:
@@ -4725,6 +4748,7 @@ impl MirLowering:
         self.literal_struct_lend_count = {}
         self.literal_bind_params = {}
         self.last_struct_value_copy_local = -1
+        self.last_array_value_copy_local = -1
         self.array_release_syms = {}
         self.array_release_owned = {}
         self.array_lit_owned = {}
@@ -5178,11 +5202,13 @@ impl MirLowering:
 
     me maybe_register_struct_return_let_v1(sym_id: i64, init_expr: HirExpr, init_local: LocalId, bound_local: LocalId):
         # maybe_register_literal_object_let_v1 consumes the literal dest, so read it first.
+        # confirm_param_bind_let_v1 clears last_array_value_copy_local, so capture it first too.
         val literal_dest = self.last_literal_object_local
+        val array_copy_dest = self.last_array_value_copy_local
         val bind_copied = self.confirm_param_bind_let_v1(sym_id, init_local, bound_local)
         self.maybe_register_literal_object_let_v1(sym_id, init_local, bound_local)
         self.maybe_register_literal_struct_let_v1(sym_id, init_local, bound_local, literal_dest, bind_copied)
-        self.maybe_register_array_let_v1(sym_id, init_expr, init_local, bound_local)
+        self.maybe_register_array_let_v1(sym_id, init_expr, init_local, bound_local, array_copy_dest)
         self.maybe_register_wrapped_array_let_v1(sym_id, init_expr, init_local, bound_local)
         if not self.free_returned_structs or not self.returned_struct_release_syms.has(sym_id):
             return

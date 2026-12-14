@@ -7879,6 +7879,20 @@ impl MirLowering:
             if construct_type_param_names.len() > 0:
                 instance_is_generic = true
         var construct_bindings: Dict<text, HirType> = {}
+        if construct_type_param_names.len() > 0:
+            var pre_fi = 0
+            var pre_pos_i = 0
+            while pre_fi < field_names.len():
+                val pre_want = field_names[pre_fi]
+                val pre_has_named = named_args.has(pre_want)
+                if pre_has_named or pre_pos_i < positional_args.len():
+                    val pre_chosen = if pre_has_named: named_args[pre_want] else: positional_args[pre_pos_i]
+                    if not pre_has_named:
+                        pre_pos_i = pre_pos_i + 1
+                    if pre_fi < field_hir_types.len():
+                        if val pre_hir = self.scalar_trait_receiver_type_v1(pre_chosen):
+                            construct_bindings = self.bind_struct_type_params(field_hir_types[pre_fi], pre_hir, construct_type_param_names, construct_bindings)
+                pre_fi = pre_fi + 1
         var instance_field_types: [MirType] = []
         var fi = 0
         var pos_i = 0
@@ -7963,15 +7977,24 @@ impl MirLowering:
                                 match field_hir_types[fi].kind:
                                     case HirTypeKind.Function(_, _, _): default_function_slot = true
                                     case _: ()
-                            var def_v = if default_function_slot:
+                            var def_v: LocalId? = None
+                            if default_function_slot:
                                 val declared_slot = self.declared_field_type_in_current_table(struct_name, fi, field_hir_types[fi])
                                 if not lambda_abi_type_resolved(declared_slot):
                                     self.error_fatal("function field initializer has no complete consumer signature", Some(default_expr.span))
                                     return None
-                                self.lower_expr_for_slot(default_expr, declared_slot)
+                                val prev_construct_cb_bindings = if construct_bindings.len() > 0:
+                                    erased_callback_hir_bindings_swap_v1(construct_bindings)
+                                else:
+                                    {}
+                                def_v = self.adapt_erased_typeparam_callable_local_v1(default_expr, declared_slot)
+                                if not def_v.?:
+                                    def_v = Some(self.lower_expr_for_slot(default_expr, declared_slot))
+                                if construct_bindings.len() > 0:
+                                    val _restored_construct_cb_bindings = erased_callback_hir_bindings_swap_v1(prev_construct_cb_bindings)
                             else:
                                 val declared = if fi < field_hir_types.len(): Some(field_hir_types[fi]) else: None
-                                self.lower_struct_array_initializer_v1(default_expr, struct_name, fi, declared)
+                                def_v = self.lower_struct_array_initializer_v1(default_expr, struct_name, fi, declared)
                             if def_v != None:
                                 if fi < field_hir_types.len():
                                     match field_hir_types[fi].kind:
@@ -8053,21 +8076,15 @@ impl MirLowering:
                 if not lambda_abi_type_resolved(declared_slot):
                     self.error_fatal("function field initializer has no complete consumer signature", Some(chosen.span))
                     return None
-                if val adapted_field = self.adapt_erased_typeparam_callable_arg_v1(chosen, declared_slot):
-                    match adapted_field.kind:
-                        case MirOperandKind.Const(_, lambda_type):
-                            var lambda_builder = self.builder
-                            val adapted_local = lambda_builder.emit_cast(adapted_field, lambda_type)
-                            self.builder = lambda_builder
-                            self.remember_local_hir_type(adapted_local.id, declared_slot, 0, 0)
-                            v_opt = Some(adapted_local)
-                        case MirOperandKind.Copy(adapted_local) | MirOperandKind.Move(adapted_local):
-                            self.remember_local_hir_type(adapted_local.id, declared_slot, 0, 0)
-                            v_opt = Some(adapted_local)
-                        case _: ()
+                val prev_construct_cb_bindings = if construct_bindings.len() > 0:
+                    erased_callback_hir_bindings_swap_v1(construct_bindings)
+                else:
+                    {}
+                v_opt = self.adapt_erased_typeparam_callable_local_v1(chosen, declared_slot)
                 if not v_opt.?:
-                    val slot_local: LocalId = self.lower_expr_for_slot(chosen, declared_slot)
-                    v_opt = Some(slot_local)
+                    v_opt = Some(self.lower_expr_for_slot(chosen, declared_slot))
+                if construct_bindings.len() > 0:
+                    val _restored_construct_cb_bindings = erased_callback_hir_bindings_swap_v1(prev_construct_cb_bindings)
             else:
                 val declared = if fi < field_hir_types.len(): Some(field_hir_types[fi]) else: None
                 v_opt = self.lower_struct_array_initializer_v1(chosen, struct_name, fi, declared)
@@ -10753,20 +10770,52 @@ impl MirLowering:
                             if binder_name != "":
                                 # An erased binder arrives as the tagged
                                 # word; a record passes through as its
-                                # handle. Give it the call site's layout
-                                # and concrete non-scalar HIR type from the generic receiver.
-                                lw.mark_runtime_value_local(argument_local.id)
+                                # handle. Decode known concrete scalar params
+                                # from their boxed RuntimeValue word, and keep
+                                # records promoted to their concrete HIR type.
+                                var decoded_concrete_scalar = false
+                                var param_concrete_hir: HirType? = None
+                                if qi < params.len():
+                                    val lam_param_hir = params[qi].type_
+                                    if lam_param_hir != None:
+                                        match lam_param_hir.kind:
+                                            case HirTypeKind.Infer(_, _) | HirTypeKind.Any: ()
+                                            case _:
+                                                if self.erased_type_param_name_v1(lam_param_hir) == "":
+                                                    param_concrete_hir = Some(lam_param_hir)
+                                if not param_concrete_hir.?:
+                                    if val bound_hir_check = erased_callback_hir_binding_lookup_v1(binder_name):
+                                        if self.erased_type_param_name_v1(bound_hir_check) == "":
+                                            match bound_hir_check.kind:
+                                                case HirTypeKind.Infer(_, _) | HirTypeKind.Any: ()
+                                                case _:
+                                                    param_concrete_hir = Some(bound_hir_check)
+                                if val resolved_concrete_hir = param_concrete_hir:
+                                    if not self.erased_hir_binding_promotable_v1(resolved_concrete_hir):
+                                        argument_local = lw.decode_runtime_value(argument_local, lw.lower_type(resolved_concrete_hir))
+                                        param_hir = resolved_concrete_hir
+                                        decoded_concrete_scalar = true
+                                if not decoded_concrete_scalar:
+                                    lw.mark_runtime_value_local(argument_local.id)
                                 if (_sffi_env_get("SIMPLE_MIR_FIELD_TRACE") ?? "") == "1":
-                                    print "[erased-callback-lift] param={qi} binder={binder_name} bound={self.erased_callback_record_bindings.contains(binder_name)}"
-                                if self.erased_callback_record_bindings.contains(binder_name):
+                                    print "[erased-callback-lift] param={qi} binder={binder_name} bound={self.erased_callback_record_bindings.contains(binder_name)} decoded={decoded_concrete_scalar}"
+                                if not decoded_concrete_scalar and self.erased_callback_record_bindings.contains(binder_name):
                                     lw.struct_value_syms[argument_local.id] = self.erased_callback_record_bindings[binder_name]
-                                if val bound_hir = erased_callback_hir_binding_lookup_v1(binder_name):
-                                    if not lw.struct_value_syms.contains(argument_local.id):
-                                        val bound_record = self.optional_payload_struct_name(bound_hir)
-                                        if bound_record != "":
-                                            lw.struct_value_syms[argument_local.id] = bound_record
-                                    if self.erased_hir_binding_promotable_v1(bound_hir):
-                                        param_hir = bound_hir
+                                if not decoded_concrete_scalar:
+                                    if val resolved_promotable = param_concrete_hir:
+                                        if not lw.struct_value_syms.contains(argument_local.id):
+                                            val resolved_record = self.optional_payload_struct_name(resolved_promotable)
+                                            if resolved_record != "":
+                                                lw.struct_value_syms[argument_local.id] = resolved_record
+                                        if self.erased_hir_binding_promotable_v1(resolved_promotable):
+                                            param_hir = resolved_promotable
+                                    elif val bound_hir = erased_callback_hir_binding_lookup_v1(binder_name):
+                                        if not lw.struct_value_syms.contains(argument_local.id):
+                                            val bound_record = self.optional_payload_struct_name(bound_hir)
+                                            if bound_record != "":
+                                                lw.struct_value_syms[argument_local.id] = bound_record
+                                        if self.erased_hir_binding_promotable_v1(bound_hir):
+                                            param_hir = bound_hir
                             else:
                                 match mir_hir_type_at_v1(declared_params, qi).kind:
                                     case HirTypeKind.Named(_, _):
@@ -11308,6 +11357,23 @@ impl MirLowering:
         val adapter_body = HirExpr(kind: HirExprKind.Call(arg_value, adapter_args, []), has_type_: true, type_: actual_ret, span: arg_value.span)
         val adapter = HirExpr(kind: HirExprKind.Lambda(adapter_params, adapter_body, []), has_type_: false, type_: expected_fn_type, span: arg_value.span)
         self.lower_lambda_value_for_type(adapter, Some(expected_fn_type))
+
+    me adapt_erased_typeparam_callable_local_v1(arg_value: HirExpr, expected_fn_type: HirType) -> LocalId?:
+        """Materialize `adapt_erased_typeparam_callable_arg_v1` as a `LocalId`
+        for struct field and expression-slot lowering."""
+        if val adapted_field = self.adapt_erased_typeparam_callable_arg_v1(arg_value, expected_fn_type):
+            match adapted_field.kind:
+                case MirOperandKind.Const(_, lambda_type):
+                    var lambda_builder = self.builder
+                    val adapted_local = lambda_builder.emit_cast(adapted_field, lambda_type)
+                    self.builder = lambda_builder
+                    self.remember_local_hir_type(adapted_local.id, expected_fn_type, 0, 0)
+                    return Some(adapted_local)
+                case MirOperandKind.Copy(adapted_local) | MirOperandKind.Move(adapted_local):
+                    self.remember_local_hir_type(adapted_local.id, expected_fn_type, 0, 0)
+                    return Some(adapted_local)
+                case _: ()
+        None
 
     me call_has_thread_transfer_boundary(name: text, symbol: SymbolId) -> bool:
         if name != "spawn" and name != "spawn_actor":
