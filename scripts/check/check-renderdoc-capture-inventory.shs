@@ -1,0 +1,40 @@
+#!/bin/sh
+# Select only from this invocation's new capture directory. An empty
+# inventory is distinct from an unreadable one for Chrome diagnostics.
+set -eu
+root=$1
+list=$2
+preferred=${3:-}
+error() { echo "ERROR: nothing was checked reliably ($*)" >&2; exit 2; }
+[ -d "$root" ] && [ ! -L "$root" ] || error missing-directory
+work=$(mktemp -d) || error scratch
+trap 'rm -r "$work"' EXIT
+# Reject aliases and ambiguous paths before writing a line-oriented list.
+find "$root" -name '*.rdc' \( ! -type f -o ! -links 1 -o ! -size +0c \) -print >"$work/invalid" ||
+    error traversal
+[ ! -s "$work/invalid" ] || error invalid-capture
+find "$root" -type f -name '*.rdc' -links 1 -size +0c -exec sh -c '
+    for path do
+        case "$path" in *"
+"*) exit 1 ;; esac
+        printf "%s\n" "$path" || exit 1
+    done
+' captures {} + >"$work/raw" || error enumeration
+LC_ALL=C sort "$work/raw" >"$work/sorted" || error sort
+count=0
+selected=
+while IFS= read -r path; do
+    [ -f "$path" ] && [ ! -L "$path" ] && [ -r "$path" ] || error unreadable
+    magic=$(dd if="$path" bs=4 count=1 2>/dev/null) || error read
+    [ "$magic" = RDOC ] || error bad-magic
+    if [ -z "$selected" ] || [ "$path" = "$preferred" ]; then selected=$path; fi
+    count=$((count + 1))
+done <"$work/sorted"
+[ "$count" -eq "$(wc -l <"$work/raw")" ] || error incomplete
+mv "$work/sorted" "$list" || error publication
+if [ "$count" -eq 0 ]; then
+    echo "FAIL: nothing was checked (no captures)" >&2
+    exit 1
+fi
+echo "OK: $count RenderDoc capture files checked" >&2
+printf '%s\n' "$selected"
