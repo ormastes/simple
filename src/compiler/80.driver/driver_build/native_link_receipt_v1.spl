@@ -34,7 +34,7 @@ use std.io_runtime.{file_read_bytes_at, file_size, file_exists, file_read, file_
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read_regular_no_follow_bounded}
 use std.io_runtime.{file_hash_sha256_or_empty, is_file, dir_list_or_empty, env_get_opt}
 use std.nogc_sync_mut.io.process_ops.{eprint}
-use compiler.backend.llvm_native_link.{link_llvm_native, link_llvm_native_with_receipt_v2, NativeLinkOptions}
+use compiler.backend.llvm_native_link.{hosted_check_no_fabricated_extern_definitions, link_llvm_native, link_llvm_native_with_receipt_v2, NativeLinkOptions}
 use compiler.backend.llvm_native_link_hosted_support.{llvm_native_prefers_size_linker_v1}
 use compiler.backend.linker.native_config.{NativeLinkConfig}
 use compiler.backend.linker.linker_wrapper.{link_to_shared}
@@ -80,7 +80,8 @@ pub fn native_link_options_text_v1(opts: NativeLinkOptions) -> text:
 pub fn native_link_key_v1(object_digests: [text], output: text, options_text: text,
         runtime_digests: [text]) -> text:
     var parts: [text] = ["simple.link.key.v1", "archive-policy=embedded-only-v1",
-        "publication=observed-before-and-after-v1", "output=" + output, options_text]
+        "publication=observed-before-and-after-v1", "extern-policy=hosted-objects-v1",
+        "output=" + output, options_text]
     for digest in object_digests:
         parts.push("obj=" + digest)
     for digest in runtime_digests:
@@ -525,6 +526,11 @@ pub fn native_shared_link_with_receipt_v1(objects: [text], output: text,
                 object_digests = []
                 break
             object_digests.push(digest)
+    # Shared links bypass the executable wrapper. Inspect the same user
+    # objects before accepting a cached library or creating a new one.
+    match hosted_check_no_fabricated_extern_definitions(objects, output):
+        case Err(reason): return Err(reason)
+        case Ok(_): ()
     val key = if receipt_active and object_digests.len() == objects.len() and objects.len() > 0:
         _observed_link_key_v1(object_digests, output, native_shared_link_config_text_v1(config),
             config.runtime_path, config.libraries, config.library_paths, config.pie, false)
