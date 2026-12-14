@@ -1,0 +1,709 @@
+# Browser Stream E: Vulkan Delivery Telemetry, Dirty Tile Damage Grid,
+# UHD 4K Budget & Monotonicity Gate, and Swapchain/Device-Loss Recovery.
+#
+# Implements Dec-14 Plan §2 Stream E, §4 Vulkan Delivery & Phase 3 TODO 1436
+# (`web_showcase_4k_frame_time_unbudgeted_2026-09-13`) in pure Simple.
+
+use app.browser.browser_types.{BrowserFlag}
+use app.browser.render_lane.{
+    BROWSER_GPU_TIER_SOFTWARE,
+    BROWSER_GPU_TIER_CPU_UPLOAD,
+    BROWSER_GPU_TIER_GPU_READBACK,
+    BROWSER_GPU_TIER_GPU_DIRECT,
+    browser_vulkan_is_hardware_device_name
+}
+
+# =========================================================================
+# Constants: 4K RGBA8 Transfer, Refresh Budgets & Tile Geometry
+# =========================================================================
+
+pub val VULKAN_4K_WIDTH: i64 = 3840
+pub val VULKAN_4K_HEIGHT: i64 = 2160
+pub val VULKAN_RGBA8_BPP: i64 = 4
+pub val VULKAN_FULL_4K_RGBA8_BYTES: i64 = 33177600
+pub val VULKAN_MIB_BYTES: i64 = 1048576
+pub val VULKAN_HZ_60: i64 = 60
+pub val VULKAN_HZ_120: i64 = 120
+
+pub val VULKAN_TILE_SIZE_PX: i64 = 64
+pub val VULKAN_TILE_BYTES_RGBA8: i64 = 16384
+
+pub val VULKAN_UHD_60HZ_P95_BUDGET_US: i64 = 16700
+pub val VULKAN_UHD_120HZ_P95_BUDGET_US: i64 = 8333
+
+# =========================================================================
+# 1. Paint / Upload / Readback / Present Telemetry
+# =========================================================================
+
+@allow(primitive_api)  # Vulkan frame telemetry counters, byte transfers, timings, and epochs
+pub struct VulkanFrameTelemetryRecord:
+    gpu_device_name: text
+    driver_label: text
+    paint_tier: text
+    draw_ir_commands: i64
+    document_gpu_draws: i64
+    chrome_gpu_draws: i64
+    bytes_uploaded: i64
+    bytes_readback: i64
+    damaged_tiles: i64
+    total_tiles: i64
+    fallback_area_px: i64
+    frame_time_us: i64
+    nav_epoch: i64
+    layout_epoch: i64
+    gpu_submission_seq: i64
+
+@allow(primitive_api)  # Pure integer arithmetic for full RGBA8 framebuffer byte size
+pub fn vulkan_full_rgba8_frame_bytes(width: i64, height: i64) -> i64:
+    """Compute uncompressed RGBA8 framebuffer byte size (width * height * 4)."""
+    if width <= 0 or height <= 0:
+        return 0
+    width * height * VULKAN_RGBA8_BPP
+
+@allow(primitive_api)  # Returns constant 3840x2160x4 RGBA8 byte size (33,177,600)
+pub fn vulkan_full_4k_rgba8_bytes() -> i64:
+    """Return full RGBA8 4K (3840x2160) frame byte size: 33,177,600 bytes."""
+    VULKAN_FULL_4K_RGBA8_BYTES
+
+@allow(primitive_api)  # Pure bandwidth math returning MiB/s at given refresh rate
+pub fn vulkan_transfer_bandwidth_mib_per_sec(bytes_per_frame: i64, refresh_hz: i64) -> f64:
+    """Compute transfer bandwidth in MiB/s (1 MiB = 1,048,576 B) at `refresh_hz`."""
+    if bytes_per_frame <= 0 or refresh_hz <= 0:
+        return 0.0
+    (bytes_per_frame.to_f64() * refresh_hz.to_f64()) / 1048576.0
+
+@allow(primitive_api)  # Pure fixed-point bandwidth math returning milli-MiB/s
+pub fn vulkan_transfer_bandwidth_milli_mib_per_sec(bytes_per_frame: i64, refresh_hz: i64) -> i64:
+    """Compute transfer bandwidth in milli-MiB/s using exact integer arithmetic."""
+    if bytes_per_frame <= 0 or refresh_hz <= 0:
+        return 0
+    (bytes_per_frame * refresh_hz * 1000) / VULKAN_MIB_BYTES
+
+fn _sanitize_sdn_text(raw: text) -> text:
+    raw.replace("\"", "'").replace("\n", " ").replace("\r", " ")
+
+fn _format_milli_decimal(milli: i64) -> text:
+    val safe = if milli < 0: 0 else: milli
+    val whole = safe / 1000
+    val frac = safe % 1000
+    val frac_str = if frac < 10:
+        "00{frac}"
+    elif frac < 100:
+        "0{frac}"
+    else:
+        "{frac}"
+    "{whole}.{frac_str}"
+
+fn _flag_sdn_str(flag: BrowserFlag) -> text:
+    if flag == BrowserFlag.On:
+        return "true"
+    "false"
+
+fn _nonneg(v: i64) -> i64:
+    if v < 0: 0 else: v
+
+pub fn format_vulkan_telemetry_sdn(record: VulkanFrameTelemetryRecord) -> text:
+    """Format a Vulkan frame telemetry record and derived 4K/bandwidth metrics as SDN."""
+    val uploaded = _nonneg(record.bytes_uploaded)
+    val readback = _nonneg(record.bytes_readback)
+    val total_transfer = uploaded + readback
+    val bw_60_milli = vulkan_transfer_bandwidth_milli_mib_per_sec(total_transfer, VULKAN_HZ_60)
+    val bw_120_milli = vulkan_transfer_bandwidth_milli_mib_per_sec(total_transfer, VULKAN_HZ_120)
+    val full_4k_bytes = vulkan_full_4k_rgba8_bytes()
+    val full_4k_60_milli = vulkan_transfer_bandwidth_milli_mib_per_sec(full_4k_bytes, VULKAN_HZ_60)
+    val full_4k_120_milli = vulkan_transfer_bandwidth_milli_mib_per_sec(full_4k_bytes, VULKAN_HZ_120)
+    val is_hw = browser_vulkan_is_hardware_device_name(record.gpu_device_name)
+    val counts_release = if (
+        is_hw == BrowserFlag.On and
+        record.paint_tier == BROWSER_GPU_TIER_GPU_DIRECT and
+        readback == 0 and
+        record.document_gpu_draws > 0
+    ):
+        BrowserFlag.On
+    else:
+        BrowserFlag.Off
+
+    val lines: [text] = [
+        "gpu_device_name: \"{_sanitize_sdn_text(record.gpu_device_name)}\"",
+        "driver_label: \"{_sanitize_sdn_text(record.driver_label)}\"",
+        "paint_tier: \"{_sanitize_sdn_text(record.paint_tier)}\"",
+        "is_hardware_gpu: {_flag_sdn_str(is_hw)}",
+        "counts_toward_gpu_release: {_flag_sdn_str(counts_release)}",
+        "draw_ir_commands: {record.draw_ir_commands}",
+        "document_gpu_draws: {record.document_gpu_draws}",
+        "chrome_gpu_draws: {record.chrome_gpu_draws}",
+        "bytes_uploaded: {uploaded}",
+        "bytes_readback: {readback}",
+        "total_transfer_bytes: {total_transfer}",
+        "damaged_tiles: {record.damaged_tiles}",
+        "total_tiles: {record.total_tiles}",
+        "fallback_area_px: {record.fallback_area_px}",
+        "frame_time_us: {record.frame_time_us}",
+        "nav_epoch: {record.nav_epoch}",
+        "layout_epoch: {record.layout_epoch}",
+        "gpu_submission_seq: {record.gpu_submission_seq}",
+        "full_4k_rgba8_bytes: {full_4k_bytes}",
+        "transfer_bw_60hz_mib_s: \"{_format_milli_decimal(bw_60_milli)}\"",
+        "transfer_bw_120hz_mib_s: \"{_format_milli_decimal(bw_120_milli)}\"",
+        "full_4k_bw_60hz_mib_s: \"{_format_milli_decimal(full_4k_60_milli)}\"",
+        "full_4k_bw_120hz_mib_s: \"{_format_milli_decimal(full_4k_120_milli)}\""
+    ]
+    lines.join("\n")
+
+# =========================================================================
+# 2. Dirty Tile Damage Grid (64x64 tiles)
+# =========================================================================
+
+@allow(primitive_api)  # Tile grid dimensions, tile counts, and deduplication counters
+pub struct DirtyTileDamageGrid:
+    width: i64
+    height: i64
+    dpi_scale_milli: i64
+    tile_size: i64
+    cols: i64
+    rows: i64
+    total_tiles: i64
+    dirty_tiles: [BrowserFlag]
+    dirty_count: i64
+    dedup_hits: i64
+    full_invalidation_count: i64
+
+fn _tile_grid_dims(width: i64, height: i64) -> (i64, i64, i64):
+    if width <= 0 or height <= 0:
+        return (0, 0, 0)
+    val cols = (width + VULKAN_TILE_SIZE_PX - 1) / VULKAN_TILE_SIZE_PX
+    val rows = (height + VULKAN_TILE_SIZE_PX - 1) / VULKAN_TILE_SIZE_PX
+    (cols, rows, cols * rows)
+
+fn _make_tile_flags(total: i64, fill: BrowserFlag) -> [BrowserFlag]:
+    var flags: [BrowserFlag] = []
+    var i: i64 = 0
+    while i < total:
+        flags.push(fill)
+        i = i + 1
+    flags
+
+fn _min_i64(a: i64, b: i64) -> i64:
+    if a < b: a else: b
+
+fn _max_i64(a: i64, b: i64) -> i64:
+    if a > b: a else: b
+
+impl DirtyTileDamageGrid:
+    @allow(primitive_api)  # Creates a 64x64 dirty tile damage grid for width x height viewport
+    pub static fn create(width: i64, height: i64, dpi_scale_milli: i64 = 1000) -> DirtyTileDamageGrid:
+        """Create a clean 64x64 dirty-tile grid covering `width` x `height`."""
+        val safe_w = _nonneg(width)
+        val safe_h = _nonneg(height)
+        val safe_dpi = if dpi_scale_milli > 0: dpi_scale_milli else: 1000
+        val (cols, rows, total) = _tile_grid_dims(safe_w, safe_h)
+        DirtyTileDamageGrid(
+            width: safe_w,
+            height: safe_h,
+            dpi_scale_milli: safe_dpi,
+            tile_size: VULKAN_TILE_SIZE_PX,
+            cols: cols,
+            rows: rows,
+            total_tiles: total,
+            dirty_tiles: _make_tile_flags(total, BrowserFlag.Off),
+            dirty_count: 0,
+            dedup_hits: 0,
+            full_invalidation_count: 0
+        )
+
+    @allow(primitive_api)  # Marks all 64x64 tiles overlapping the rect dirty, returning newly dirtied count
+    pub me mark_damage_rect(x: i64, y: i64, w: i64, h: i64) -> i64:
+        """Mark tiles overlapping (x, y, w, h) dirty; deduplicates already-dirty tiles."""
+        if w <= 0 or h <= 0 or self.width <= 0 or self.height <= 0 or self.total_tiles <= 0:
+            return 0
+        val x0 = _max_i64(0, x)
+        val y0 = _max_i64(0, y)
+        val x1 = _min_i64(self.width, x + w)
+        val y1 = _min_i64(self.height, y + h)
+        if x1 <= x0 or y1 <= y0:
+            return 0
+
+        val col_start = x0 / VULKAN_TILE_SIZE_PX
+        val col_end = (x1 - 1) / VULKAN_TILE_SIZE_PX
+        val row_start = y0 / VULKAN_TILE_SIZE_PX
+        val row_end = (y1 - 1) / VULKAN_TILE_SIZE_PX
+
+        var newly_dirtied: i64 = 0
+        var r = row_start
+        while r <= row_end:
+            var c = col_start
+            while c <= col_end:
+                val idx = r * self.cols + c
+                if self.dirty_tiles[idx] == BrowserFlag.On:
+                    self.dedup_hits = self.dedup_hits + 1
+                else:
+                    self.dirty_tiles[idx] = BrowserFlag.On
+                    self.dirty_count = self.dirty_count + 1
+                    newly_dirtied = newly_dirtied + 1
+                c = c + 1
+            r = r + 1
+        newly_dirtied
+
+    pub me mark_all_dirty():
+        """Mark every tile in the grid dirty and record a full invalidation."""
+        var i: i64 = 0
+        while i < self.total_tiles:
+            self.dirty_tiles[i] = BrowserFlag.On
+            i = i + 1
+        self.dirty_count = self.total_tiles
+        self.full_invalidation_count = self.full_invalidation_count + 1
+
+    pub me clear_after_present():
+        """Reset all dirty tiles after a frame present completes."""
+        var i: i64 = 0
+        while i < self.total_tiles:
+            self.dirty_tiles[i] = BrowserFlag.Off
+            i = i + 1
+        self.dirty_count = 0
+
+    @allow(primitive_api)  # Rebuilds grid on viewport resize and marks full grid dirty
+    pub me on_resize(new_width: i64, new_height: i64):
+        """Handle viewport resize by updating grid geometry and marking all tiles dirty."""
+        val safe_w = _nonneg(new_width)
+        val safe_h = _nonneg(new_height)
+        if safe_w != self.width or safe_h != self.height:
+            self.width = safe_w
+            self.height = safe_h
+            val (cols, rows, total) = _tile_grid_dims(safe_w, safe_h)
+            self.cols = cols
+            self.rows = rows
+            self.total_tiles = total
+            self.dirty_tiles = _make_tile_flags(total, BrowserFlag.On)
+            self.dirty_count = total
+            self.full_invalidation_count = self.full_invalidation_count + 1
+        else:
+            self.mark_all_dirty()
+
+    @allow(primitive_api)  # Marks full grid dirty on DPI scale change
+    pub me on_dpi_change(new_dpi_scale_milli: i64):
+        """Handle DPI scale change by marking full grid dirty."""
+        if new_dpi_scale_milli <= 0:
+            return
+        if new_dpi_scale_milli != self.dpi_scale_milli:
+            self.dpi_scale_milli = new_dpi_scale_milli
+            self.mark_all_dirty()
+
+    pub me on_device_loss():
+        """Handle Vulkan device loss by marking full grid dirty."""
+        self.mark_all_dirty()
+
+    @allow(primitive_api)  # Bounds-checked tile dirty query by (col, row)
+    pub fn is_tile_dirty(col: i64, row: i64) -> BrowserFlag:
+        """Return BrowserFlag.On when tile (col, row) is dirty."""
+        if col < 0 or col >= self.cols or row < 0 or row >= self.rows:
+            return BrowserFlag.Off
+        self.dirty_tiles[row * self.cols + col]
+
+    @allow(primitive_api)  # Returns full uncompressed RGBA8 frame byte size
+    pub fn full_frame_bytes() -> i64:
+        """Return full viewport RGBA8 byte size."""
+        vulkan_full_rgba8_frame_bytes(self.width, self.height)
+
+    @allow(primitive_api)  # Computes total RGBA8 upload bytes for currently dirty tiles
+    pub fn damaged_upload_bytes() -> i64:
+        """Compute RGBA8 upload bytes for dirty tiles, clamping edge tiles to viewport bounds."""
+        if self.dirty_count <= 0 or self.total_tiles <= 0:
+            return 0
+        if self.dirty_count == self.total_tiles:
+            return self.full_frame_bytes()
+        var total_bytes: i64 = 0
+        var r: i64 = 0
+        while r < self.rows:
+            val y0 = r * VULKAN_TILE_SIZE_PX
+            val y1 = _min_i64(self.height, y0 + VULKAN_TILE_SIZE_PX)
+            val th = y1 - y0
+            var c: i64 = 0
+            while c < self.cols:
+                if self.dirty_tiles[r * self.cols + c] == BrowserFlag.On:
+                    val x0 = c * VULKAN_TILE_SIZE_PX
+                    val x1 = _min_i64(self.width, x0 + VULKAN_TILE_SIZE_PX)
+                    val tw = x1 - x0
+                    total_bytes = total_bytes + (tw * th * VULKAN_RGBA8_BPP)
+                c = c + 1
+            r = r + 1
+        total_bytes
+
+    @allow(primitive_api)  # Computes byte savings vs full-frame copy
+    pub fn copy_savings_bytes() -> i64:
+        """Compute bytes saved by dirty-tile upload compared to a full-frame copy."""
+        val full = self.full_frame_bytes()
+        val damaged = self.damaged_upload_bytes()
+        if damaged >= full:
+            return 0
+        full - damaged
+
+    @allow(primitive_api)  # Computes byte savings ratio in basis points (0..10000)
+    pub fn savings_bps() -> i64:
+        """Compute dirty-tile upload savings in basis points (10000 = 100.00%)."""
+        val full = self.full_frame_bytes()
+        if full <= 0:
+            return 0
+        (self.copy_savings_bytes() * 10000) / full
+
+# =========================================================================
+# 3. UHD Showcase Frame-Time & Monotonicity Gate (TODO 1436)
+# =========================================================================
+
+@allow(primitive_api)  # Resolution geometry and measured p95 frame time sample
+pub struct UhdResolutionSample:
+    width: i64
+    height: i64
+    p95_frame_time_us: i64
+
+@allow(primitive_api)  # Gate verdict carrying code, reason, budget threshold, and observed max time
+pub struct UhdBudgetGateVerdict:
+    passed: BrowserFlag
+    code: text
+    reason: text
+    budget_us: i64
+    observed_max_us: i64
+    sample_count: i64
+
+fn _uhd_fail(code: text, reason: text, budget_us: i64, observed_max_us: i64, sample_count: i64) -> UhdBudgetGateVerdict:
+    UhdBudgetGateVerdict(
+        passed: BrowserFlag.Off,
+        code: code,
+        reason: reason,
+        budget_us: budget_us,
+        observed_max_us: observed_max_us,
+        sample_count: sample_count
+    )
+
+fn _budget_us_for_refresh(refresh_hz: i64) -> i64:
+    if refresh_hz == VULKAN_HZ_60:
+        return VULKAN_UHD_60HZ_P95_BUDGET_US
+    if refresh_hz == VULKAN_HZ_120:
+        return VULKAN_UHD_120HZ_P95_BUDGET_US
+    0
+
+fn _sort_samples_by_pixels(samples: [UhdResolutionSample]) -> [UhdResolutionSample]:
+    var sorted: [UhdResolutionSample] = []
+    for s in samples:
+        sorted.push(s)
+    val n = sorted.len()
+    var i: i64 = 1
+    while i < n:
+        val key = sorted[i]
+        val key_px = key.width * key.height
+        var j = i - 1
+        while j >= 0 and (sorted[j].width * sorted[j].height) > key_px:
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        sorted[j + 1] = key
+        i = i + 1
+    sorted
+
+@allow(primitive_api)  # Evaluates UHD frame-time p95 budget (60/120 Hz), monotonicity, and GPU delivery constraints
+pub fn evaluate_uhd_frame_budget_and_monotonicity(
+    telemetry: VulkanFrameTelemetryRecord,
+    samples: [UhdResolutionSample],
+    target_refresh_hz: i64
+) -> UhdBudgetGateVerdict:
+    """Enforce 60/120 Hz UHD p95 frame-time budgets, resolution monotonicity, and hardware GPU direct present."""
+    val budget_us = _budget_us_for_refresh(target_refresh_hz)
+    val sample_count = samples.len().to_i64()
+    if budget_us <= 0:
+        return _uhd_fail(
+            "FAIL_UNSUPPORTED_REFRESH_HZ",
+            "unsupported refresh rate {target_refresh_hz} Hz (expected 60 or 120)",
+            0,
+            telemetry.frame_time_us,
+            sample_count
+        )
+
+    if browser_vulkan_is_hardware_device_name(telemetry.gpu_device_name) == BrowserFlag.Off:
+        return _uhd_fail(
+            "FAIL_SOFTWARE_ICD",
+            "software or empty Vulkan device '{telemetry.gpu_device_name}' is disqualified",
+            budget_us,
+            telemetry.frame_time_us,
+            sample_count
+        )
+
+    if telemetry.bytes_readback > 0 or telemetry.paint_tier == BROWSER_GPU_TIER_GPU_READBACK:
+        return _uhd_fail(
+            "FAIL_ROUTINE_READBACK",
+            "routine device readback ({telemetry.bytes_readback} B, tier={telemetry.paint_tier}) is disqualified",
+            budget_us,
+            telemetry.frame_time_us,
+            sample_count
+        )
+
+    if telemetry.paint_tier != BROWSER_GPU_TIER_GPU_DIRECT:
+        return _uhd_fail(
+            "FAIL_NON_DIRECT_PAINT_TIER",
+            "paint_tier '{telemetry.paint_tier}' is not '{BROWSER_GPU_TIER_GPU_DIRECT}'",
+            budget_us,
+            telemetry.frame_time_us,
+            sample_count
+        )
+
+    if telemetry.document_gpu_draws <= 0:
+        return _uhd_fail(
+            "FAIL_ZERO_DOCUMENT_GPU_DRAWS",
+            "document_gpu_draws={telemetry.document_gpu_draws} must be > 0",
+            budget_us,
+            telemetry.frame_time_us,
+            sample_count
+        )
+
+    if telemetry.frame_time_us <= 0:
+        return _uhd_fail(
+            "FAIL_INVALID_TIMING",
+            "telemetry frame_time_us={telemetry.frame_time_us} must be > 0",
+            budget_us,
+            telemetry.frame_time_us,
+            sample_count
+        )
+
+    if sample_count == 0:
+        return _uhd_fail(
+            "FAIL_MISSING_RESOLUTION_SAMPLES",
+            "at least one resolution timing sample is required",
+            budget_us,
+            telemetry.frame_time_us,
+            0
+        )
+
+    var observed_max = telemetry.frame_time_us
+    for s in samples:
+        if s.width <= 0 or s.height <= 0 or s.p95_frame_time_us <= 0:
+            return _uhd_fail(
+                "FAIL_INVALID_SAMPLE",
+                "invalid resolution sample {s.width}x{s.height} @ {s.p95_frame_time_us} us",
+                budget_us,
+                observed_max,
+                sample_count
+            )
+        if s.p95_frame_time_us > observed_max:
+            observed_max = s.p95_frame_time_us
+
+    val sorted = _sort_samples_by_pixels(samples)
+    var idx: i64 = 1
+    while idx < sorted.len():
+        val prev = sorted[idx - 1]
+        val curr = sorted[idx]
+        val prev_px = prev.width * prev.height
+        val curr_px = curr.width * curr.height
+        if prev_px < curr_px and prev.p95_frame_time_us > curr.p95_frame_time_us:
+            return _uhd_fail(
+                "FAIL_NON_MONOTONIC_RESOLUTION_COST",
+                "smaller viewport {prev.width}x{prev.height} ({prev.p95_frame_time_us} us) exceeded larger {curr.width}x{curr.height} ({curr.p95_frame_time_us} us)",
+                budget_us,
+                observed_max,
+                sample_count
+            )
+        idx = idx + 1
+
+    if telemetry.frame_time_us > budget_us:
+        return _uhd_fail(
+            "FAIL_FRAME_TIME_BUDGET_EXCEEDED",
+            "telemetry frame_time_us={telemetry.frame_time_us} us exceeded {target_refresh_hz} Hz budget {budget_us} us",
+            budget_us,
+            observed_max,
+            sample_count
+        )
+
+    for s in sorted:
+        if s.p95_frame_time_us > budget_us:
+            return _uhd_fail(
+                "FAIL_FRAME_TIME_BUDGET_EXCEEDED",
+                "viewport {s.width}x{s.height} p95={s.p95_frame_time_us} us exceeded {target_refresh_hz} Hz budget {budget_us} us",
+                budget_us,
+                observed_max,
+                sample_count
+            )
+
+    UhdBudgetGateVerdict(
+        passed: BrowserFlag.On,
+        code: "PASS",
+        reason: "hardware direct present within {target_refresh_hz} Hz ({budget_us} us) budget and monotonic across {sample_count} resolution(s)",
+        budget_us: budget_us,
+        observed_max_us: observed_max,
+        sample_count: sample_count
+    )
+
+# =========================================================================
+# 4. Swapchain & Device-Loss Recovery State Machine
+# =========================================================================
+
+pub enum VulkanSurfaceRecoveryState:
+    Healthy
+    SwapchainResizePending
+    MinimizedPaused
+    DeviceLost
+    Restored
+
+@allow(primitive_api)  # Frame admission result carrying frame sequence and stale drop count
+pub struct VulkanFrameAdmitResult:
+    accepted: BrowserFlag
+    reason: text
+    retained_frame_seq: i64
+    dropped_stale_frames: i64
+    uncommitted_form_edits: BrowserFlag
+
+@allow(primitive_api)  # Swapchain/device-loss state machine tracking epochs, sequences, and dimensions
+pub struct VulkanSurfaceRecoveryMachine:
+    state: VulkanSurfaceRecoveryState
+    width: i64
+    height: i64
+    active_nav_epoch: i64
+    active_layout_epoch: i64
+    last_valid_frame_seq: i64
+    dropped_stale_frames: i64
+    uncommitted_form_edits: BrowserFlag
+    recovery_count: i64
+    last_loss_reason: text
+
+impl VulkanSurfaceRecoveryMachine:
+    @allow(primitive_api)  # Initializes recovery machine in Healthy state for width x height surface
+    pub static fn create(width: i64, height: i64) -> VulkanSurfaceRecoveryMachine:
+        """Create a Healthy Vulkan surface recovery state machine."""
+        VulkanSurfaceRecoveryMachine(
+            state: VulkanSurfaceRecoveryState.Healthy,
+            width: _nonneg(width),
+            height: _nonneg(height),
+            active_nav_epoch: 1,
+            active_layout_epoch: 1,
+            last_valid_frame_seq: 0,
+            dropped_stale_frames: 0,
+            uncommitted_form_edits: BrowserFlag.Off,
+            recovery_count: 0,
+            last_loss_reason: ""
+        )
+
+    pub me set_uncommitted_form_edits(flag: BrowserFlag):
+        """Set or clear the uncommitted form edit preservation flag."""
+        self.uncommitted_form_edits = flag
+
+    @allow(primitive_api)  # Advances navigation epoch; optionally clears form edit flag
+    pub me advance_navigation_epoch(new_nav_epoch: i64, clear_form_edits: BrowserFlag):
+        """Advance navigation epoch when monotonically newer; preserves form edits unless cleared."""
+        if new_nav_epoch > self.active_nav_epoch:
+            self.active_nav_epoch = new_nav_epoch
+            self.active_layout_epoch = 0
+            if clear_form_edits == BrowserFlag.On:
+                self.uncommitted_form_edits = BrowserFlag.Off
+
+    @allow(primitive_api)  # Advances layout epoch within the current navigation
+    pub me advance_layout_epoch(new_layout_epoch: i64):
+        """Advance layout epoch while preserving last valid frame sequence and form edits."""
+        if new_layout_epoch > self.active_layout_epoch:
+            self.active_layout_epoch = new_layout_epoch
+
+    @allow(primitive_api)  # Transitions Healthy/Restored -> SwapchainResizePending
+    pub me begin_resize(new_width: i64, new_height: i64) -> Result<VulkanSurfaceRecoveryState, text>:
+        """Begin swapchain resize without losing last valid frame seq or form edit state."""
+        if new_width <= 0 or new_height <= 0:
+            return Err("invalid-resize-extent")
+        if self.state == VulkanSurfaceRecoveryState.DeviceLost:
+            return Err("cannot-resize-while-device-lost")
+        self.width = new_width
+        self.height = new_height
+        self.state = VulkanSurfaceRecoveryState.SwapchainResizePending
+        Ok(self.state)
+
+    pub me minimize() -> Result<VulkanSurfaceRecoveryState, text>:
+        """Pause swapchain presentation when window is minimized."""
+        if self.state == VulkanSurfaceRecoveryState.DeviceLost:
+            return Err("cannot-minimize-while-device-lost")
+        self.state = VulkanSurfaceRecoveryState.MinimizedPaused
+        Ok(self.state)
+
+    pub me notify_device_lost(reason: text) -> Result<VulkanSurfaceRecoveryState, text>:
+        """Transition into DeviceLost while preserving last valid frame seq and form edits."""
+        self.last_loss_reason = reason
+        self.state = VulkanSurfaceRecoveryState.DeviceLost
+        Ok(self.state)
+
+    pub me complete_restore() -> Result<VulkanSurfaceRecoveryState, text>:
+        """Complete recovery from ResizePending, MinimizedPaused, or DeviceLost into Restored."""
+        match self.state:
+            case VulkanSurfaceRecoveryState.SwapchainResizePending:
+                self.state = VulkanSurfaceRecoveryState.Restored
+                self.recovery_count = self.recovery_count + 1
+                Ok(self.state)
+            case VulkanSurfaceRecoveryState.MinimizedPaused:
+                self.state = VulkanSurfaceRecoveryState.Restored
+                self.recovery_count = self.recovery_count + 1
+                Ok(self.state)
+            case VulkanSurfaceRecoveryState.DeviceLost:
+                self.state = VulkanSurfaceRecoveryState.Restored
+                self.recovery_count = self.recovery_count + 1
+                Ok(self.state)
+            case VulkanSurfaceRecoveryState.Healthy:
+                Err("already-healthy")
+            case VulkanSurfaceRecoveryState.Restored:
+                Err("already-restored")
+
+    pub me mark_healthy() -> Result<VulkanSurfaceRecoveryState, text>:
+        """Promote Restored surface back to Healthy once swapchain is ready."""
+        match self.state:
+            case VulkanSurfaceRecoveryState.Restored:
+                self.state = VulkanSurfaceRecoveryState.Healthy
+                Ok(self.state)
+            case VulkanSurfaceRecoveryState.Healthy:
+                Ok(self.state)
+            case _:
+                Err("surface-recovery-incomplete")
+
+    @allow(primitive_api)  # Admits frame against nav_epoch, layout_epoch, and submission seq; drops stale frames
+    pub me admit_frame(nav_epoch: i64, layout_epoch: i64, frame_seq: i64) -> VulkanFrameAdmitResult:
+        """Admit a rendered frame if surface is ready and epochs/sequence are current; drop stale frames."""
+        if nav_epoch < self.active_nav_epoch:
+            self.dropped_stale_frames = self.dropped_stale_frames + 1
+            return VulkanFrameAdmitResult(
+                accepted: BrowserFlag.Off,
+                reason: "stale_nav_epoch",
+                retained_frame_seq: self.last_valid_frame_seq,
+                dropped_stale_frames: self.dropped_stale_frames,
+                uncommitted_form_edits: self.uncommitted_form_edits
+            )
+        if nav_epoch == self.active_nav_epoch and layout_epoch < self.active_layout_epoch:
+            self.dropped_stale_frames = self.dropped_stale_frames + 1
+            return VulkanFrameAdmitResult(
+                accepted: BrowserFlag.Off,
+                reason: "stale_layout_epoch",
+                retained_frame_seq: self.last_valid_frame_seq,
+                dropped_stale_frames: self.dropped_stale_frames,
+                uncommitted_form_edits: self.uncommitted_form_edits
+            )
+        if frame_seq <= self.last_valid_frame_seq:
+            self.dropped_stale_frames = self.dropped_stale_frames + 1
+            return VulkanFrameAdmitResult(
+                accepted: BrowserFlag.Off,
+                reason: "stale_frame_seq",
+                retained_frame_seq: self.last_valid_frame_seq,
+                dropped_stale_frames: self.dropped_stale_frames,
+                uncommitted_form_edits: self.uncommitted_form_edits
+            )
+        val ready = (
+            self.state == VulkanSurfaceRecoveryState.Healthy or
+            self.state == VulkanSurfaceRecoveryState.Restored
+        )
+        if not ready:
+            return VulkanFrameAdmitResult(
+                accepted: BrowserFlag.Off,
+                reason: "surface_not_ready",
+                retained_frame_seq: self.last_valid_frame_seq,
+                dropped_stale_frames: self.dropped_stale_frames,
+                uncommitted_form_edits: self.uncommitted_form_edits
+            )
+
+        self.active_nav_epoch = nav_epoch
+        self.active_layout_epoch = layout_epoch
+        self.last_valid_frame_seq = frame_seq
+        if self.state == VulkanSurfaceRecoveryState.Restored:
+            self.state = VulkanSurfaceRecoveryState.Healthy
+        VulkanFrameAdmitResult(
+            accepted: BrowserFlag.On,
+            reason: "ok",
+            retained_frame_seq: self.last_valid_frame_seq,
+            dropped_stale_frames: self.dropped_stale_frames,
+            uncommitted_form_edits: self.uncommitted_form_edits
+        )
