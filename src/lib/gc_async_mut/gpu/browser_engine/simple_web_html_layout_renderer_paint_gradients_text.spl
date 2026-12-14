@@ -8,8 +8,8 @@ use std.gc_async_mut.gpu.engine2d.backend_emu.{gradient_corner_dir_q16, radial_g
 use std.gpu.engine2d.color.{blend as engine2d_color_blend}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.*
 use std.common.encoding.sfnt.{
-    OtFont, parse_offset_table, read_u16_be, read_i16_be,
-    sfnt_face_blob, font_face_spec_path, font_face_spec_index,
+    OtFont, parse_offset_table, parse_ttc_offset_table, sfnt_is_ttc,
+    read_u16_be, read_i16_be, font_face_spec_path, font_face_spec_index,
     font_unmanaged_identity_face_spec
 }
 use std.common.encoding.sfnt_cmap.{CmapFormat4, CmapFormat12, parse_cmap_format4, parse_cmap_format12, cmap_lookup, cmap12_lookup}
@@ -1119,12 +1119,13 @@ fn _pgt_load_face_spec(spec: text) -> i32:
     val raw = _pgt_read_blob(path)
     if raw.len() < 12:
         return -1
-    val face_blob = if idx > 0 or raw.len() >= 4:
-        val extracted = sfnt_face_blob(raw, idx)
-        if extracted.len() > 0: extracted else: raw
+    val font_opt = if sfnt_is_ttc(raw):
+        parse_ttc_offset_table(raw, idx)
+    elif idx == 0:
+        parse_offset_table(raw)
     else:
-        raw
-    val font = match parse_offset_table(face_blob):
+        None
+    val font = match font_opt:
         Some(f): f
         None: return -1
     var has_head = false
@@ -1138,6 +1139,7 @@ fn _pgt_load_face_spec(spec: text) -> i32:
     var hmtx_len: i64 = 0
     var has_loca = false
     var has_glyf = false
+    var has_cff = false
     var ti: i64 = 0
     val tn = font.tables.len()
     while ti < tn:
@@ -1159,9 +1161,12 @@ fn _pgt_load_face_spec(spec: text) -> i32:
             has_loca = true
         elif t == 1735162214u32:
             has_glyf = true
+        elif t == 1128678944u32:
+            has_cff = true
         ti = ti + 1
     val blob_len = font.blob.len()
-    if (not has_head or not has_hhea or not has_hmtx or not has_loca or not has_glyf or
+    val has_outlines = (has_loca and has_glyf) or has_cff
+    if (not has_head or not has_hhea or not has_hmtx or not has_outlines or
         head_off < 0 or head_len < 54 or head_off + head_len > blob_len or
         hhea_off < 0 or hhea_len < 36 or hhea_off + hhea_len > blob_len or
         hmtx_off < 0 or hmtx_len < 4 or hmtx_off + hmtx_len > blob_len):

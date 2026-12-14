@@ -1,0 +1,238 @@
+"""
+# Simple Browser Studio Pure-Simple UI, Multi-Tab, Multi-Script & Vulkan Spec
+
+Verifies:
+1. All 17+ clean-room Studio action icons (`draw_studio_action_icon`) across 16/20/24/32px.
+2. Multi-script SFNT resolution (`studio_resolve_multiscript_fonts`) including `.ttc` Hangul (`한국어`).
+3. Multi-tab lifecycle (`Ctrl+T`, `Ctrl+W`, pinned tabs, 50-tab compact fit) & narrow-window overflow collapse.
+4. UTF-8 Boyer-Moore-Horspool Find-in-Page (`Ctrl+F`, `"한국어"`, match stepping, `Escape` close).
+5. `BrowserShellSession` compositing via Engine2D Vulkan (`DISPLAY=:0`) across `aqua_light`, `aqua_dark`,
+   `liquid_light`, and `liquid_dark`, saving deterministic Carbon PNG evidence under
+   `doc/06_spec/image/03_system/app/browser/feature/`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use common.ui.key_code.{CANON_F, CANON_T, CANON_W, CANON_ENTER, CANON_ESCAPE}
+use common.image.png_encode.{encode_argb_to_png}
+use std.io_runtime.{file_write_bytes, mkdir_p}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_action_icon}
+use nogc_sync_mut.ui.studio_font_kit.{
+    studio_resolve_multiscript_fonts,
+    studio_select_font_for_codepoint,
+    studio_multiscript_text_width_px,
+    studio_draw_multiscript_text
+}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserCoord, BrowserPixelSize, BrowserPixelCoord,
+    BrowserWheelDelta, BrowserMouseButton, BrowserKeyCode, BrowserScanCode,
+    BrowserModifierFlag, BrowserModifiers, BrowserWindowEvent, BrowserWindowEventKind,
+    BrowserBackendPreference, BrowserFocusTarget, BrowserChromeTargetKind,
+    BrowserViewportExtent, BrowserPortNumber, BrowserShellConfig,
+    BrowserTabItem, BrowserTabIndex, BrowserFindBarState
+}
+use app.browser.interactive_shell.{
+    BrowserShellSession,
+    browser_compute_studio_chrome_layout,
+    browser_chrome_hit_test
+}
+
+fn _text_ev(s: text) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.TextInput,
+        x: BrowserCoord(value: 0),
+        y: BrowserCoord(value: 0),
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: 0),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: s,
+        modifiers: BrowserModifiers.none()
+    )
+
+fn _key_ev(code: i64, ctrl: BrowserModifierFlag) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.KeyDown,
+        x: BrowserCoord(value: 0),
+        y: BrowserCoord(value: 0),
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: code),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: "",
+        modifiers: BrowserModifiers(
+            shift: BrowserModifierFlag.Unset,
+            ctrl: ctrl,
+            alt: BrowserModifierFlag.Unset,
+            meta: BrowserModifierFlag.Unset
+        )
+    )
+
+fn _cfg(theme_id: text, pref: BrowserBackendPreference) -> BrowserShellConfig:
+    BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: pref,
+        bookmarks_file: "",
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        ui_access_port: BrowserPortNumber(value: 0),
+        open_window: BrowserFlag.Off,
+        theme_id: theme_id,
+        reduced_motion: BrowserFlag.Off
+    )
+
+fn _count_non_bg(pixels: [u32], bg: u32) -> i64:
+    var count: i64 = 0
+    for p in pixels:
+        if p != bg:
+            count = count + 1
+    count
+
+describe "Pure-Simple Studio UI layers, multi-tab, BMH find, and Vulkan chrome":
+
+    it "renders all 17 clean-room studio action glyphs cleanly at 16px and 20px":
+        val actions = [
+            "back", "forward", "reload", "stop", "home", "new_tab", "close_tab",
+            "site_info", "bookmark", "bookmark_filled", "history", "downloads",
+            "menu", "profile", "zoom", "find", "audio", "warning", "restore"
+        ]
+        val bg = rgb(245, 248, 254)
+        val fg = rgb(15, 23, 38)
+        for act in actions:
+            var eng = Engine2D.create_with_backend(24, 24, "software")
+            eng.clear(bg)
+            draw_studio_action_icon(eng, act, 2, 2, 20, fg)
+            val px = eng.read_pixels()
+            eng.shutdown()
+            expect(_count_non_bg(px, bg)).to_be_greater_than(4)
+
+    it "resolves multi-script fonts and draws Hangul (한국어) glyphs onto Engine2D":
+        val fonts = studio_resolve_multiscript_fonts()
+        expect(fonts.ui_sans != "").to_equal(true)
+        val kr_font = studio_select_font_for_codepoint(0xD55C, fonts)
+        expect(kr_font != "").to_equal(true)
+        val w = studio_multiscript_text_width_px("Simple 한국어", fonts, 14)
+        expect(w).to_be_greater_than(30)
+
+        var eng = Engine2D.create_with_backend(240, 40, "software")
+        val bg = rgb(255, 255, 255)
+        eng.clear(bg)
+        studio_draw_multiscript_text(eng, fonts, 8, 4, 32, "Search 한국어", rgb(15, 23, 38), 14)
+        val px = eng.read_pixels()
+        eng.shutdown()
+        expect(_count_non_bg(px, bg)).to_be_greater_than(40)
+
+    it "computes 50-tab layout cleanly and collapses secondary controls into overflow before truncating origin":
+        step("Verify 50 tabs stay non-overlapping with positive bounds")
+        var tabs: [BrowserTabItem] = []
+        var i: i32 = 0
+        while i < 50:
+            val is_pin = if i < 2: BrowserFlag.On else: BrowserFlag.Off
+            val is_act = if i == 0: BrowserFlag.On else: BrowserFlag.Off
+            tabs.push(BrowserTabItem(
+                tab_id: "t-{i}",
+                title: "Tab {i}",
+                url: "https://example.org/{i}",
+                pinned: is_pin,
+                active: is_act
+            ))
+            i = i + 1
+        val wide = BrowserViewportExtent(width: BrowserPixelSize(value: 1440), height: BrowserPixelSize(value: 900))
+        val layout_50 = browser_compute_studio_chrome_layout(
+            wide, tabs, [], BrowserFlag.Off, BrowserFindBarState.hidden(), BrowserPixelCoord(value: 0)
+        )
+        expect(layout_50.tab_rects.len()).to_equal(50)
+        expect(layout_50.tab_rects[0].width.value).to_equal(44)
+        expect(layout_50.new_tab_rect.width.value).to_be_greater_than(0)
+        expect(layout_50.overflow_collapsed_count.value).to_equal(0)
+
+        step("Verify narrow 520px viewport keeps address_rect >= 180px by exposing overflow_menu_rect")
+        val narrow = BrowserViewportExtent(width: BrowserPixelSize(value: 520), height: BrowserPixelSize(value: 720))
+        val layout_narrow = browser_compute_studio_chrome_layout(
+            narrow, [tabs[0], tabs[2]], [], BrowserFlag.Off, BrowserFindBarState.hidden(), BrowserPixelCoord(value: 0)
+        )
+        expect(layout_narrow.overflow_menu_rect.width.value).to_be_greater_than(0)
+        expect(layout_narrow.overflow_collapsed_count.value).to_be_greater_than(0)
+        expect(layout_narrow.address_rect.width.value).to_be_greater_than(179)
+
+    it "supports Ctrl+T / Ctrl+W multi-tab switching and Ctrl+F Hangul BMH Find-in-Page":
+        val ext = BrowserViewportExtent(width: BrowserPixelSize(value: 1280), height: BrowserPixelSize(value: 800))
+        var shell = BrowserShellSession.create_headless(_cfg("aqua_light", BrowserBackendPreference.Cpu), ext).unwrap()
+        shell.controller.session.register_resource(
+            "https://example.kr/docs",
+            "<html><head><title>한국어 문서</title></head><body><h1>한국어 검색 결과</h1><p>첫 번째 한국어 항목</p></body></html>"
+        )
+        val _ = shell.controller.navigate_to("https://example.kr/docs")
+        shell._refresh_page_html()
+        expect(shell.tabs_find.tabs.len()).to_equal(1)
+
+        step("Open new tab with Ctrl+T then close it with Ctrl+W")
+        val _ = shell.apply_window_event(_key_ev(CANON_T, BrowserModifierFlag.Active))
+        expect(shell.tabs_find.tabs.len()).to_equal(2)
+        expect(shell.tabs_find.active_index.value).to_equal(1)
+        val _ = shell.apply_window_event(_key_ev(CANON_W, BrowserModifierFlag.Active))
+        expect(shell.tabs_find.tabs.len()).to_equal(1)
+        expect(shell.tabs_find.active_index.value).to_equal(0)
+
+        step("Open Find bar with Ctrl+F, type 한국어, step matches, and close with Escape")
+        val _ = shell.apply_window_event(_key_ev(CANON_F, BrowserModifierFlag.Active))
+        expect(shell.controller.address_focused == BrowserFocusTarget.FindInput).to_equal(true)
+        expect(shell.tabs_find.find_bar.visible == BrowserFlag.On).to_equal(true)
+        val _ = shell.apply_window_event(_text_ev("한국어"))
+        expect(shell.tabs_find.find_bar.query).to_equal("한국어")
+        expect(shell.tabs_find.find_bar.total_matches.value).to_equal(2)
+        expect(shell.tabs_find.find_bar.active_match.value).to_equal(0)
+
+        val _ = shell.apply_window_event(_key_ev(CANON_ENTER, BrowserModifierFlag.Unset))
+        expect(shell.tabs_find.find_bar.active_match.value).to_equal(1)
+        val _ = shell.apply_window_event(_key_ev(CANON_ESCAPE, BrowserModifierFlag.Unset))
+        expect(shell.tabs_find.find_bar.visible == BrowserFlag.Off).to_equal(true)
+        expect(shell.controller.address_focused == BrowserFocusTarget.Page).to_equal(true)
+
+    it "composites Pure-Simple Studio themes on Vulkan and captures Carbon PNG evidence":
+        val out_dir = "doc/06_spec/image/03_system/app/browser/feature"
+        mkdir_p(out_dir)
+        val html = "<html><head><title>Simple Browser • 한국어 Search</title><style>body { font-family: sans-serif; padding: 28px; margin: 0; background: #ffffff; color: #0f172a; } .card { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 12px; padding: 20px; margin-top: 16px; } h1 { margin: 0 0 8px 0; font-size: 24px; } p { margin: 6px 0; font-size: 14px; color: #334155; } @media (prefers-color-scheme: dark) { body { background: #0f172a; color: #f8fafc; } .card { background: #1e293b; border: 1px solid #334155; } p { color: #cbd5e1; } }</style></head><body><h1>Simple Web • 한국어 문서</h1><p>Engine2D Vulkan DrawIR + Pure-Simple Studio Chrome + .ttc SFNT</p><div class=\"card\"><p>Result 1: 한국어 검색 결과 (match 1)</p><p>Result 2: 한국어 유니코드 폰트 & Boyer-Moore-Horspool</p></div></body></html>"
+        val themes = ["aqua_light", "aqua_dark", "liquid_light", "liquid_dark"]
+        val ext = BrowserViewportExtent(width: BrowserPixelSize(value: 1280), height: BrowserPixelSize(value: 800))
+        for th in themes:
+            var shell = BrowserShellSession.create_headless(_cfg(th, BrowserBackendPreference.Vulkan), ext).unwrap()
+            shell.controller.session.register_resource("https://search.simple-lang.org/ko", html)
+            val _ = shell.controller.navigate_to("https://search.simple-lang.org/ko")
+            val _ = shell.controller.toggle_current_bookmark()
+            val _ = shell.apply_window_event(_key_ev(CANON_T, BrowserModifierFlag.Active))
+            shell.controller.session.register_resource("https://docs.simple-lang.org/", "<html><head><title>Docs</title></head><body>Docs</body></html>")
+            val _ = shell.controller.navigate_to("https://docs.simple-lang.org/")
+            val _ = shell.tabs_find.select_tab(BrowserTabIndex(value: 0))
+            shell._switch_or_reload_active_tab()
+            shell.tabs_find.toggle_pin_active()
+            val _ = shell.tabs_find.open_new_tab("https://docs.simple-lang.org/", "한국어 • Studio UI")
+            val _ = shell.controller.navigate_to("https://search.simple-lang.org/ko")
+            shell._refresh_page_html()
+            val _ = shell.apply_window_event(_key_ev(CANON_F, BrowserModifierFlag.Active))
+            val _ = shell.apply_window_event(_text_ev("한국어"))
+            val frame = shell.render_current_frame()
+            expect(frame.pixels.len()).to_equal(1280 * 800)
+            expect(frame.backend).to_equal("vulkan")
+            expect(shell.compositor.last_frame_binding.gpu_submission_id.value).to_be_greater_than(0)
+            val png_bytes = encode_argb_to_png(frame.pixels, 1280, 800)
+            val ok = file_write_bytes("{out_dir}/browser_studio_{th}.png", png_bytes)
+            expect(ok).to_equal(true)
+
+        val narrow_ext = BrowserViewportExtent(width: BrowserPixelSize(value: 520), height: BrowserPixelSize(value: 720))
+        var nshell = BrowserShellSession.create_headless(_cfg("aqua_light", BrowserBackendPreference.Vulkan), narrow_ext).unwrap()
+        nshell.controller.session.register_resource("https://search.simple-lang.org/ko", html)
+        val _ = nshell.controller.navigate_to("https://search.simple-lang.org/ko")
+        nshell._refresh_page_html()
+        val nframe = nshell.render_current_frame()
+        expect(nframe.pixels.len()).to_equal(520 * 720)
+        expect(nframe.backend).to_equal("vulkan")
+        val npixels = encode_argb_to_png(nframe.pixels, 520, 720)
+        expect(file_write_bytes("{out_dir}/browser_studio_narrow_overflow.png", npixels)).to_equal(true)

@@ -4,6 +4,7 @@
 
 > **Carbon Replan, Baseline & Shared Architecture Artifacts:**
 > - **Carbon Beauty, Hardening & Headless Agent CLI Replan (2026-12-14):** [simple_browser_vulkan_beauty_hardening_agent_cli_carbon_replan_2026-12-14.md](simple_browser_vulkan_beauty_hardening_agent_cli_carbon_replan_2026-12-14.md)
+> - **Phase 3 Bug & Verification TODO Closure Plan (2026-12-14):** [simple_browser_phase3_bug_and_verification_todo_closure_plan_2026-12-14.md](simple_browser_phase3_bug_and_verification_todo_closure_plan_2026-12-14.md)
 > - **8 December 2026 Baseline Plan & Carbon Replan:** [simple_browser_production_and_web_compatibility_plan_2026-12-08.md](simple_browser_production_and_web_compatibility_plan_2026-12-08.md) · [simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md](simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md)
 > - **T32 / Caret / Browser Service Design:** [simple_browser_t32_semantic_caret_suite.md](../../../05_design/simple_browser_t32_semantic_caret_suite.md)
 > - **Fable Browser Architecture Guide:** [simple_web_browser_fable_guide.md](../../../07_guide/app/simple_web_browser_fable_guide.md)

@@ -5,6 +5,7 @@
 # variable-font default-master advance gaps), falling back cleanly to repo OFL fonts.
 
 use std.io_runtime.{env_get, file_exists}
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
 use std.gc_async_mut.gpu.engine2d.engine.{
     Engine2D,
     engine2d_sfnt_resolve_path,
@@ -16,6 +17,13 @@ use std.gc_async_mut.gpu.engine2d.engine.{
 struct StudioFontPaths:
     ui_sans: text
     code_mono: text
+
+struct StudioMultiScriptFonts:
+    ui_sans: text
+    code_mono: text
+    cjk_hangul: text
+    arabic: text
+    devanagari: text
 
 fn _studio_resolve_asset(rel_path: text) -> text:
     if file_exists(rel_path):
@@ -89,3 +97,122 @@ fn studio_draw_text_centered(
     else:
         val ty = box_y + (box_h - size_px) / 2
         eng.draw_text(tx.to_i32(), ty.to_i32(), txt, color, size_px.to_i32())
+
+fn studio_resolve_multiscript_fonts() -> StudioMultiScriptFonts:
+    val base = studio_resolve_fonts()
+    val bundled_sc = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosanssc/NotoSansSC[wght].ttf")
+    val sys_cjk = _studio_first_existing([
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        "C:/Windows/Fonts/malgun.ttf",
+        "C:/Windows/Fonts/meiryo.ttc"
+    ])
+    val cjk = if sys_cjk != "": sys_cjk elif bundled_sc != "": bundled_sc else: base.ui_sans
+    val bundled_ar = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosansarabic/NotoSansArabic[wdth,wght].ttf")
+    val ar = if bundled_ar != "": bundled_ar else: base.ui_sans
+    val bundled_dev = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosansdevanagari/NotoSansDevanagari[wdth,wght].ttf")
+    val dev = if bundled_dev != "": bundled_dev else: base.ui_sans
+    StudioMultiScriptFonts(
+        ui_sans: base.ui_sans,
+        code_mono: base.code_mono,
+        cjk_hangul: cjk,
+        arabic: ar,
+        devanagari: dev
+    )
+
+fn studio_select_font_for_codepoint(cp: i64, fonts: StudioMultiScriptFonts) -> text:
+    if ((cp >= 0xAC00 and cp <= 0xD7A3) or
+        (cp >= 0x1100 and cp <= 0x11FF) or
+        (cp >= 0x3130 and cp <= 0x318F) or
+        (cp >= 0x3000 and cp <= 0x9FFF) or
+        (cp >= 0xF900 and cp <= 0xFAFF)):
+        return fonts.cjk_hangul
+    if (cp >= 0x0600 and cp <= 0x06FF) or (cp >= 0x0750 and cp <= 0x08FF):
+        return fonts.arabic
+    if cp >= 0x0900 and cp <= 0x097F:
+        return fonts.devanagari
+    fonts.ui_sans
+
+fn _studio_split_script_runs(txt: text, fonts: StudioMultiScriptFonts) -> [(text, text)]:
+    val cps = text_codepoints(txt)
+    if cps.len() == 0:
+        return []
+    var runs: [(text, text)] = []
+    var cur_font = ""
+    var cur_parts: [text] = []
+    var i: i64 = 0
+    while i < cps.len():
+        val cp = cps[i]
+        val f = if cp == 32 and cur_font != "": cur_font else: studio_select_font_for_codepoint(cp, fonts)
+        if f != cur_font and cur_parts.len() > 0:
+            runs.push((cur_font, cur_parts.join("")))
+            cur_parts = []
+        cur_font = f
+        cur_parts.push(char_from_codepoint(cp))
+        i = i + 1
+    if cur_parts.len() > 0:
+        runs.push((cur_font, cur_parts.join("")))
+    runs
+
+fn studio_multiscript_text_width_px(txt: text, fonts: StudioMultiScriptFonts, size_px: i64) -> i64:
+    if txt == "" or size_px <= 0:
+        return 0
+    val runs = _studio_split_script_runs(txt, fonts)
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < runs.len():
+        total = total + studio_text_width_px(runs[i].1, runs[i].0, size_px)
+        i = i + 1
+    total
+
+fn studio_draw_multiscript_text(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    box_x: i64,
+    box_y: i64,
+    box_h: i64,
+    txt: text,
+    color: u32,
+    size_px: i64
+):
+    if txt == "" or size_px <= 0:
+        return
+    val runs = _studio_split_script_runs(txt, fonts)
+    var pen_x = box_x
+    var i: i64 = 0
+    while i < runs.len():
+        val font_path = runs[i].0
+        val seg = runs[i].1
+        if font_path != "":
+            val asc_i: i64 = (engine2d_sfnt_ascender_px(size_px.to_f64(), font_path) + 0.5) as i64
+            val desc_i: i64 = (engine2d_sfnt_descender_px(size_px.to_f64(), font_path) + 0.5) as i64
+            val baseline = box_y + (box_h + asc_i - desc_i) / 2 - 1
+            eng.draw_text_sfnt_baseline_aa(pen_x.to_i32(), baseline.to_i32(), seg, color, size_px.to_f64(), font_path)
+        else:
+            val ty = box_y + (box_h - size_px) / 2
+            eng.draw_text(pen_x.to_i32(), ty.to_i32(), seg, color, size_px.to_i32())
+        pen_x = pen_x + studio_text_width_px(seg, font_path, size_px)
+        i = i + 1
+
+fn studio_draw_multiscript_text_centered(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    box_x: i64,
+    box_y: i64,
+    box_w: i64,
+    box_h: i64,
+    txt: text,
+    color: u32,
+    size_px: i64
+):
+    if txt == "" or size_px <= 0:
+        return
+    val tw = studio_multiscript_text_width_px(txt, fonts, size_px)
+    val tx = box_x + (box_w - tw) / 2
+    studio_draw_multiscript_text(eng, fonts, tx, box_y, box_h, txt, color, size_px)
+
+export StudioFontPaths, StudioMultiScriptFonts
+export studio_resolve_fonts, studio_resolve_multiscript_fonts, studio_select_font_for_codepoint
+export studio_text_width_px, studio_multiscript_text_width_px
+export studio_draw_text_centered, studio_draw_multiscript_text, studio_draw_multiscript_text_centered
