@@ -1,0 +1,101 @@
+#!/bin/sh
+# Verify committed-tree discovery, including Git failures after usable output.
+set -eu
+cd "$(dirname "$0")/../../.."
+checker="$PWD/scripts/check/check-sdn-crc32-sealed.shs"
+. scripts/check/sdn-seal-lib.shs
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+export SDN_SEAL_ALGO=crc32
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+repo="$scratch/source tree"
+mkdir -p "$repo/doc" "$repo/config/check" "$scratch/bin"
+export REAL_GIT="$(command -v git)"
+cat > "$scratch/bin/git" <<'SH'
+#!/bin/sh
+case "$FAULT:$*" in
+    move:*ls-tree*)
+        "$REAL_GIT" "$@" || exit $?
+        "$REAL_GIT" update-ref refs/heads/moving HEAD
+        touch "$PROBE"
+        exit 0 ;;
+esac
+case " $* " in
+    *" $FAULT "*) ;;
+    *) exec "$REAL_GIT" "$@" ;;
+esac
+# A late failure after valid output must still invalidate the inventory.
+"$REAL_GIT" "$@" || exit $?
+touch "$PROBE"
+exit 9
+SH
+chmod +x "$scratch/bin/git"
+cd "$repo"
+git init -q
+git config user.email fixture@example.com
+git config user.name fixture
+git config core.autocrlf false
+git config core.quotePath true
+snapshot() {
+    git add -A
+    git commit -qm fixture
+}
+checks=0
+failures=0
+check() {
+    fault=$1 expected=$2 message=$3
+    shift 3
+    rc=0
+    checks=$((checks + 1))
+    probe="$scratch/seen-$checks"
+    FAULT="$fault" PROBE="$probe" PATH="$scratch/bin:$PATH" \
+        sh "$checker" --no-selftest --root "$repo" "$@" >"$scratch/log" 2>&1 || rc=$?
+    if [ "$rc" -ne "$expected" ] || ! grep -Fq "$message" "$scratch/log" ||
+        { [ "$fault" != none ] && [ ! -f "$probe" ]; }; then
+        echo "FAIL $checks fault=$fault expected=$expected actual=$rc ($message)" >&2
+        tail -2 "$scratch/log" >&2
+        failures=$((failures + 1))
+    fi
+}
+# An absent policy defaults to xxh3 for sidecars. A valid legacy CRC
+# header exercises the optional policy path without requiring that hasher.
+printf 'bugs |id|\n    a\n' >"$scratch/body"
+crc=$(gzip -c -n "$scratch/body" | tail -c 8 | head -c 4 | od -An -tu4 | tr -d ' \n')
+{ printf '#sdn-crc32:%s\n' "$crc"; cat "$scratch/body"; } >doc/legacy.sdn
+snapshot
+check none 0 'PASS' --rev HEAD
+rm doc/legacy.sdn
+cp "$scratch/body" doc/기록.sdn
+csm_seal_file doc/기록.sdn crc32 >/dev/null
+
+# Match the legacy search without introducing an actual legacy header.
+printf 'bugs |id|\n    b\n#sdn-crc32:0\n' >doc/control.sdn
+csm_seal_file doc/control.sdn crc32 >/dev/null
+policy=config/check/sdn_seal_policy.sdn
+printf 'seal_policy |glob, algo|\n    doc/control.sdn, crc32\n    doc/기록.sdn, crc32\n' >"$policy"
+snapshot
+check none 0 'PASS' --rev HEAD
+for fault in ls-tree grep show; do
+    check "$fault" 2 'ERROR' --rev HEAD
+done
+check diff 2 'ERROR' --range HEAD~1..HEAD
+
+printf '    changed\n' >>doc/기록.sdn
+snapshot
+check none 1 'CORRUPT doc/기록.sdn' --range HEAD~1..HEAD
+git branch moving HEAD~1
+check move 0 'PASS' --rev moving
+test "$(git rev-parse moving)" = "$(git rev-parse HEAD)"
+csm_seal_file doc/기록.sdn crc32 >/dev/null
+printf 'bugs |id|\n    c\n' >'doc/policy item.sdn'
+printf '    doc/policy item.sdn, crc32\n' >>"$policy"
+snapshot
+check none 1 'MISSING seal for policy-listed doc/policy item.sdn' --rev HEAD
+csm_seal_file 'doc/policy item.sdn' crc32 >/dev/null
+snapshot
+check none 0 'PASS' --rev HEAD
+if [ "$failures" -gt 0 ]; then
+    echo "FAIL $failures of $checks committed inventory controls"
+    exit 1
+fi
+echo "PASS $checks committed inventory controls"
