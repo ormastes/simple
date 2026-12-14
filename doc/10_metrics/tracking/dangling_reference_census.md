@@ -31,3 +31,19 @@ and edited specs before reaching the changed assertions. The interpreter
 could not resolve `_block_device_identity_owner_v1` inside the mutex call.
 Recheck these ten cases on the deployed runner. Keep the overall issue
 open until the outstanding owners and registration audit are resolved.
+
+## SPK input and shared list mapping, 2026-12-15
+
+The scan with these changes on e5f940a585aa found 46 references across
+21,503 files and exited 1. Compared with the 49 findings above, only the
+two list mapper imports and the package reader import disappeared. The
+standard library and tools group now has 14 findings. The package CLI has
+none. The other four groups are unchanged.
+
+Two compiler-library interpreter examples reproduced the missing mapper
+and passed after both consumers imported the sibling implementation.
+Five SPK examples exercised the production read loop with injected file
+operations, including short binary reads, EOF, an oversized package and
+open, read and close failures. Guest verification of the actual descriptor
+calls and CLI remains open. Prior wiring and registration checks reported
+success with existing debt, including unregistered non-bare sites.
