@@ -2445,16 +2445,29 @@ pub(package) fn driver_file_natively_owns_in_memory_v1(path: text, content: text
     if not ended: panic("in-memory owner scratch end failed")
     owns
 
-fn _driver_epoch_file_natively_owns_v1(path: text, module_name: text) -> bool:
-    if not path.ends_with(".spl"): return false
+# Alias collection only needs source bytes. An epoch must reverify each
+# read, so pre-scanning imports here cannot save work on the later BFS visit.
+fn _driver_epoch_alias_content_v1(path: text) -> text:
     val key = _driver_entry_scan_key_v1(path)
     val loaded = driver_admitted_epoch_read_v1(path, key)
     if loaded.is_err():
         eprint("[epoch-read-fail] path={path} key={key} reason={loaded.unwrap_err()}")
-        return false
+        return ""
     var content = loaded.unwrap()
     if _g_spec_prelude_entry_key != "" and key == _g_spec_prelude_entry_key:
         content = driver_spec_prelude_source(content)
+    _g_entry_scan_read_count = _g_entry_scan_read_count + 1
+    content
+
+fn _driver_alias_source_content_v1(path: text) -> text:
+    if driver_admitted_epoch_active_v1():
+        return _driver_epoch_alias_content_v1(path)
+    val (content, _, _, _) = _driver_cached_entry_source_scan(path)
+    content
+
+fn _driver_epoch_file_natively_owns_v1(path: text, module_name: text) -> bool:
+    if not path.ends_with(".spl"): return false
+    val content = _driver_epoch_alias_content_v1(path)
     if content == "": return false
     for source in _driver_module_aliases_with_closure(path, content, _driver_module_name_from_path(path), true):
         if source.module_name == module_name: return true
@@ -2922,7 +2935,7 @@ pub fn _driver_collect_explicit_compiler_source(p: text) -> [SourceFile]:
     if not p.ends_with(".spl"):
         eprint("[explicit-source] rejected non-spl path={p}")
         return []
-    val (content, _, _, _) = _driver_cached_entry_source_scan(p)
+    val content = _driver_alias_source_content_v1(p)
     if content == "":
         # Empty source was read successfully; read failures abort above.
         return []
@@ -2997,7 +3010,7 @@ fn _driver_collect_entry_import_source_untimed(
     _driver_load_entry_aliases_v1(p, entry_closure)
 
 fn _driver_load_entry_aliases_v1(p: text, entry_closure: bool) -> [SourceFile]:
-    val (content, _, _, _) = _driver_cached_entry_source_scan(p)
+    val content = _driver_alias_source_content_v1(p)
     if content == "":
         return []
     _driver_module_aliases_with_closure(
