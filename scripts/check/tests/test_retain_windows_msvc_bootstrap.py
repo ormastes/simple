@@ -56,7 +56,7 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual((collector.destination / log.name).read_bytes(), b"failing task")
         self.assertEqual(OWNER.read_sdn(collector.destination / "retention.sdn")["status"], "PARTIAL")
 
-    def collect_controller_fixture(self, mode, max_entries, *, with_rejection=False, with_admitted=False):
+    def collect_controller_fixture(self, mode, max_entries, *, with_rejection=False, with_admitted=False, dangling_admitted=False):
         build = Path(self.desc["build_root"])
         matrix = build / "stage2-compiler-tests" / OWNER.TARGET
         matrix.mkdir(parents=True, exist_ok=True)
@@ -77,6 +77,8 @@ class RetentionTests(unittest.TestCase):
         if with_admitted:
             (build / "windows-stage3-planner-admission-v2.env").write_bytes(b"planner receipt")
             (admitted / "simple.exe").write_bytes(b"receipt-bound stage2 candidate")
+        if dangling_admitted:
+            (admitted / "simple.exe").symlink_to("missing-simple.exe")
         log = build / "stage2-compiler-tests.log"
         diagnostics = [log, build / "bootstrap-progress.state", build / "bootstrap-build-progress.events"]
         for path in diagnostics:
@@ -141,6 +143,19 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual((admitted / "simple.exe").read_bytes(), b"receipt-bound stage2 candidate")
         self.assertEqual((admitted / "admission.env").read_bytes(), b"stage2 metadata")
         self.assertFalse((build / "stage2" / OWNER.TARGET / "simple.exe").exists())
+
+    @unittest.skipIf(os.name == "nt", "fixture requires permission to create a symlink")
+    def test_payload_falls_back_from_dangling_admitted_stage2(self):
+        collector = self.collect_controller_fixture("payload", 5, dangling_admitted=True)
+        build = collector.destination / "build_root"
+        self.assertEqual((build / "stage2" / OWNER.TARGET / "simple.exe").read_bytes(), b"stage2 candidate")
+        self.assertGreater(collector.counts["omissions"], 0)
+        fields = OWNER.read_sdn(collector.destination / "retention.sdn")
+        self.assertEqual(fields["status"], "PARTIAL")
+        admitted = Path(self.desc["build_root"]) / "stage3" / OWNER.TARGET / "stage2-admitted" / "simple.exe"
+        states = [fields[key.replace(".logical", ".state")] for key, value in fields.items()
+                  if key.endswith(".logical") and value == str(admitted)]
+        self.assertEqual(states, ["MISSING"])
 
     def test_stage3_resume_planner_survives_tree_exhaustion(self):
         collector = self.collect_controller_fixture("payload", 5, with_admitted=True)

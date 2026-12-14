@@ -221,6 +221,7 @@ class Collector:
             if limit != info.st_size:
                 self.counts["omissions"] += 1
             self.record(state="RETAINED" if limit == info.st_size else "TRUNCATED", logical=str(source), resolved=str(resolved), path=relative.as_posix(), bytes=limit, source_bytes=info.st_size, sha256=sha, hardlinks=info.st_nlink)
+            return limit == info.st_size
         except FileNotFoundError:
             self.counts["missing"] += 1
             self.record(state="MISSING", logical=str(source), staged_path=str(relative) if dest else "", staged_bytes=written, staged_sha256=digest.hexdigest() if digest else "")
@@ -301,6 +302,7 @@ def collect(args):
                           max_bytes=256 * 1024**2 if critical else 32 * 1024**3)
     controller = Path(args.workspace) / "build" / "msvc-producer-controller"
     priority = []
+    stage2_fallback = None
     if not early:
         priority = [(controller / name, Path("controller") / name)
                     for name in ("retention-roots.sdn", "projection.env")]
@@ -325,8 +327,11 @@ def collect(args):
         build = Path(desc["build_root"])
         admitted = Path("stage3") / TARGET / "stage2-admitted"
         candidate = admitted / "simple.exe"
-        if not os.path.lexists(build / candidate):
-            candidate = Path("stage2") / TARGET / "simple.exe"
+        raw = Path("stage2") / TARGET / "simple.exe"
+        if os.path.lexists(build / candidate):
+            stage2_fallback = (build / raw, Path("build_root") / raw)
+        else:
+            candidate = raw
         priority.append((build / candidate, Path("build_root") / candidate))
         # The producer passes the planner receipt to the Stage 3 resume.
         # Both receipts are optional when the build stopped before admission.
@@ -341,9 +346,13 @@ def collect(args):
         collector.record(state="UNAVAILABLE", reason="canonical pin/storage prepare descriptor was not published; workspace Cargo scope only")
     # Reserve the shared budget for explicit evidence before walking trees.
     # Exclude only those staged paths from recursion, including nested files.
-    for source, relative in priority:
-        collector.copy(source, relative, file_limit=file_limit, file_only=True)
     priority_paths = {relative for _, relative in priority}
+    for source, relative in priority:
+        retained = collector.copy(source, relative, file_limit=file_limit, file_only=True)
+        if stage2_fallback is not None and relative == Path("build_root") / admitted / "simple.exe" and not retained:
+            fallback_source, fallback_relative = stage2_fallback
+            collector.copy(fallback_source, fallback_relative, file_limit=file_limit, file_only=True)
+            priority_paths.add(fallback_relative)
     roots += [(controller, Path("controller"))]
     if not critical:
         if not early:
