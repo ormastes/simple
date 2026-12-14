@@ -1,0 +1,57 @@
+#!/bin/sh
+# Isolate the source scan and selection count. Do not launch bootstrap.
+set -eu
+cd "$(dirname "$0")/../../.."
+guard=scripts/check/check-bootstrap-portability.shs
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+{
+    echo 'set -eu'
+    sed -n '/^fail() {$/,/^}$/p; /^check_runtime_helper_owners() {$/,/^}$/p; /^backend_use_count=/,/^\[ .*backend_use_count/p; /^check_runtime_helper_owners$/p' "$guard"
+} >"$tmp/probe"
+cd "$tmp"
+mkdir -p src/compiler src/app src/lib scripts/bootstrap shims
+printf '%s\n' 'fn ok():' >src/app/main.spl
+printf '%s\n' 'fn rt_array_new_extra():' >src/compiler/code.spl
+printf '%s\n' 'fn ok():' >'src/lib/a file.spl'
+printf '%s\n' 'fn rt_dict_new():' >src/lib/ignored.txt
+for stage in 1 2 3 4; do
+    echo '--backend "${backend}"'
+done > scripts/bootstrap/bootstrap-from-scratch.sh
+export REAL_FIND="$(command -v find)" REAL_GREP="$(command -v grep)"
+cat >shims/find <<'SH'
+#!/bin/sh
+"$REAL_FIND" "$@" || exit $?
+if [ "$FAULT" = traversal ]; then exit 8; fi
+SH
+cat >shims/grep <<'SH'
+#!/bin/sh
+case "$FAULT:$1" in
+    reader:-E) exit 2 ;;
+    count:-Fc) echo 4; exit 2 ;;
+esac
+exec "$REAL_GREP" "$@"
+SH
+chmod +x shims/*
+checks=0
+check() {
+    rc=0
+    FAULT=$1 PATH="$tmp/shims:$PATH" sh probe >result 2>&1 || rc=$?
+    if [ "$rc" -ne "$2" ] || ! grep -Fq "$3" result; then
+        echo "unexpected result for $1 (rc=$rc)" >&2
+        cat result >&2
+        exit 1
+    fi
+    checks=$((checks + 1))
+}
+check clean 0 'OK: checked 3 Simple files'
+check traversal 2 'incomplete scan'
+check reader 2 'incomplete scan'
+check count 2 'cannot count backend selections'
+echo '    pub fn rt_array_new<T>():' >'src/lib/a file.spl'
+check forbidden 1 'guarded compiler-generated runtime helper in src/lib'
+rm 'src/lib/a file.spl'
+check empty 2 'nothing was checked in src/lib'
+rm -r src/lib
+check missing 2 'incomplete scan of src/lib'
+echo "PASS $checks bootstrap portability scan controls"
