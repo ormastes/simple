@@ -1,0 +1,48 @@
+use std.spec.{describe, it, expect}
+use app.test_runner_new.trace_git_tree.{trace_git_tree_blobs}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_write}
+
+fn fixture_git(root: text, args: [text]) -> text:
+    val (output, problem, status) = process_run_bounded("git", ["-C", root] + args, 10000, 32768)
+    if status != 0: panic("Git fixture setup failed: " + problem)
+    output.trim()
+
+describe "trace Git tree blobs":
+    it "reads pinned regular blobs through multiple batches and rejects symlink and absent rows":
+        val root = secure_temp_dir(get_temp_dir(), "trace-git-tree-").unwrap()
+        val _ = fixture_git(root, ["init", "-q", "--object-format=sha1"])
+        var paths = ["odd café 🦊.spl", "executable.spl", "-literal.spl"]
+        for i in 0..66:
+            paths.push("item_{i}.spl")
+        for path in paths:
+            expect(file_write(root + "/" + path, "pinned:{path}\n")).to_equal(true)
+        val _ = fixture_git(root, ["--literal-pathspecs", "add", "--"] + paths)
+        val _ = fixture_git(root, ["update-index", "--chmod=+x", "--", "executable.spl"])
+        val link_oid = fixture_git(root, ["hash-object", "-w", "--", paths[0]])
+        val _ = fixture_git(root, ["update-index", "--add", "--cacheinfo", "120000," + link_oid + ",link.spl"])
+        val _ = fixture_git(root, ["-c", "user.name=Trace fixture", "-c", "user.email=trace@example.test",
+            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=", "commit", "-qm", "pinned fixture"])
+        val tree = fixture_git(root, ["write-tree"])
+        val old_blob = fixture_git(root, ["rev-parse", "HEAD:" + paths[0]])
+        expect(file_write(root + "/" + paths[0], "changed checkout")).to_equal(true)
+        val checked = trace_git_tree_blobs(root, tree, paths).unwrap()
+        expect(checked.len()).to_equal(paths.len())
+        expect(checked[paths[0]]).to_equal(old_blob)
+        expect(checked[paths[paths.len() - 1]]).to_equal(fixture_git(root, ["rev-parse", "HEAD:" + paths[paths.len() - 1]]))
+        expect(trace_git_tree_blobs(root, tree, ["link.spl"]).unwrap_err()).to_contain("not a regular file")
+        expect(trace_git_tree_blobs(root, tree, [paths[0], "absent.spl"]).unwrap_err()).to_contain("missing")
+        val _ = dir_remove_all(root)
+
+    it "rejects unsafe paths, duplicate selection and noncanonical tree IDs before lookup":
+        val root = get_temp_dir()
+        val tree = "a".repeat(40)
+        for path in ["/entry.spl", "../entry.spl", "pkg/./entry.spl", "pkg//entry.spl", "pkg/entry\t.spl",
+                     "pkg\\entry.spl", "pkg/\"entry.spl", "entry.spl/"]:
+            expect(trace_git_tree_blobs(root, tree, [path]).unwrap_err()).to_contain("unsafe or duplicate")
+        expect(trace_git_tree_blobs(root, tree, ["entry.spl", "entry.spl"]).unwrap_err()).to_contain("duplicate")
+        expect(trace_git_tree_blobs(root, tree.upper(), ["entry.spl"]).unwrap_err()).to_contain("lowercase")
+        expect(trace_git_tree_blobs(root, tree.substring(0, 39), ["entry.spl"]).unwrap_err()).to_contain("full lowercase")

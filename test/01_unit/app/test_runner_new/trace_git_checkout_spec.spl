@@ -1,0 +1,72 @@
+use std.spec.{describe, it, expect, fail}
+use app.test_runner_new.trace_git_checkout.{trace_git_checkout}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.io_runtime.{env_get_opt, env_remove_process}
+
+fn checkout_git(root: text, args: [text]) -> text:
+    val (stdout, stderr, status) = process_run_bounded("git", ["-C", root] + args, 5000, 8192)
+    if status != 0:
+        fail("Git fixture setup failed: " + stderr)
+    stdout.trim()
+
+fn checkout_fixture(format: text) -> text:
+    val temp = secure_temp_dir(get_temp_dir(), "trace-git-checkout-").unwrap()
+    checkout_git(temp, ["init", "--quiet", "--template=", "--object-format=" + format])
+    expect(file_write(temp + "/tracked.spl", "val value = 1\n")).to_equal(true)
+    checkout_git(temp, ["add", "--", "tracked.spl"])
+    checkout_git(temp, ["-c", "user.name=Trace Fixture", "-c", "user.email=trace@example.invalid",
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "fixture"])
+    checkout_git(temp, ["rev-parse", "--show-toplevel"])
+
+describe "Clean Git checkout identity for trace preparation":
+    it "returns exact SHA-1 and SHA-256 Git commit and tree identities":
+        for format in ["sha1", "sha256"]:
+            val root = checkout_fixture(format)
+            expect(file_write(root + "/untracked.txt", "untracked data\n")).to_equal(true)
+            val expected_commit = checkout_git(root, ["rev-parse", "HEAD"])
+            val expected_tree = checkout_git(root, ["log", "-1", "--format=%T", "HEAD", "--"])
+            val result = trace_git_checkout(root)
+            dir_remove_all(root)
+            val captured = result.unwrap()
+            val width = if format == "sha1": 40 else: 64
+            expect(captured.root).to_equal(root)
+            expect(captured.commit_id).to_equal(expected_commit)
+            expect(captured.tree_id).to_equal(expected_tree)
+            expect(captured.commit_id.byte_len()).to_equal(width)
+            expect(captured.tree_id.byte_len()).to_equal(width)
+
+    it "refuses a dirty checkout and a subdirectory of a clean checkout":
+        val root = checkout_fixture("sha1")
+        val subdir = root + "/subdir"
+        expect(dir_create_all(subdir)).to_equal(true)
+        val nested = trace_git_checkout(subdir)
+        expect(file_write(root + "/tracked.spl", "val value = 2\n")).to_equal(true)
+        val dirty = trace_git_checkout(root)
+        dir_remove_all(root)
+        expect(nested.unwrap_err()).to_contain("root")
+        expect(dirty.unwrap_err()).to_contain("tracked changes")
+
+    it "refuses index flags that can hide tracked changes":
+        val root = checkout_fixture("sha1")
+        checkout_git(root, ["update-index", "--assume-unchanged", "--", "tracked.spl"])
+        expect(file_write(root + "/tracked.spl", "val value = 2\n")).to_equal(true)
+        val result = trace_git_checkout(root)
+        dir_remove_all(root)
+        expect(result.unwrap_err()).to_contain("index")
+
+    it "refuses Git environment redirects before inspecting the checkout":
+        val root = checkout_fixture("sha1")
+        val key = "GIT_INDEX_FILE"
+        val previous = env_get_opt(key)
+        expect(env_set(key, root + "/elsewhere.index")).to_equal(true)
+        val result = trace_git_checkout(root)
+        if previous.is_some():
+            expect(env_set(key, previous.unwrap())).to_equal(true)
+        else:
+            expect(env_remove_process(key)).to_equal(true)
+        dir_remove_all(root)
+        expect(result.unwrap_err()).to_contain(key)
