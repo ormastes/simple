@@ -52,3 +52,9 @@ it stays nullable on both Let and symbol. Added a nested-optional case (marked
 test/01_unit/compiler/mir/optional_array_ifval_payload_spec.spl` -> `outcome=OK
 executed=8 passed=8`. Remaining verification: native-build of the
 `_native.spl.repro` fixture on a fresh stage3 (not run; stage3 builds owned elsewhere).
+
+**2026-12-14 (rc-p34-w5-lane3, `rc-74`):** Kept `verification_pending`.
+- Fix commits `28f102a1bcc` / `7100aa590c2` / `f0e90cc96bf` are ancestors of RC commit `da3618d33f`, and zero `@workaround.*optional_array_ifval` markers remain in `src/`.
+- Native `rc-74` (digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`) LLVM `--entry-closure` build and run of `opt_arr_ifval_probe.spl` (`[i64]?`, `[text]?`, and `[i64]??` single-layer unwrap) PASSED: build `exit=0` (37.67s, peak RSS 620632 KB), run `exit=0` (0.00s, peak RSS 1268 KB), stdout: `i64_hit:42`, `i64_nil:ok`, `text_hit:alpha,beta`, `text_nil:ok`, `nested_2:30`, `nested_1:inner_nil`, `nested_0:outer_nil`, `OPT_ARR_IFVAL_OK`.
+- `prevention=test/01_unit/compiler/mir/optional_array_ifval_else_nil_word_prevention_spec.spl` (`--mode=interpreter`): 4/4 PASS.
+- `reproducer=test/01_unit/compiler/mir/optional_array_ifval_payload_spec.spl` (`--mode=interpreter`): 8/9 PASS, 1 FAIL (`outcome=ERROR`) — cases 2–9 pass, while case 1 (`lowers mixed boxed-array iteration after an optional function call`) failed `expect(optional_array_mir_only(errors)).to_equal([])` because `MirLowering` now emits `MIR: E-MIR-TYPE-Any` census warnings for `[any]?` in safe code (`function_lowering.spl:2394`), so closure gate (4) is not met without re-scoping that spec for `E-MIR-TYPE-Any`.
