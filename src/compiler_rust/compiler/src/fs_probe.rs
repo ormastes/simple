@@ -81,6 +81,8 @@ thread_local! {
     /// Each frame collects the parent directories of every path probed while
     /// it is at the top of the stack (even on `PATH_KIND_CACHE` hits).
     static PROBED_PARENTS_STACK: RefCell<Vec<HashSet<PathBuf>>> = const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static MASKED_OUTER_MARKERS: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
 }
 
 pub(crate) fn push_probe_parent_scope() {
@@ -108,6 +110,10 @@ fn record_probe_parent(path: &Path) {
 pub(crate) fn path_kind(path: &Path) -> PathKind {
     record_probe_parent(path);
     STAT_CALLS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    if MASKED_OUTER_MARKERS.with(|masked| masked.borrow().contains(path)) {
+        return ABSENT;
+    }
     if let Some(kind) = PATH_KIND_CACHE.with(|cache| cache.borrow().get(path).copied()) {
         return kind;
     }
@@ -150,7 +156,11 @@ fn listing_kind(path: &Path) -> Option<PathKind> {
     if parent.as_os_str().is_empty() {
         return None;
     }
-    if !path_kind(parent).is_dir {
+    #[cfg(test)]
+    let parent_masked = MASKED_OUTER_MARKERS.with(|masked| masked.borrow().contains(parent));
+    #[cfg(not(test))]
+    let parent_masked = false;
+    if !parent_masked && !path_kind(parent).is_dir {
         return Some(ABSENT);
     }
     let found = DIR_LISTING_CACHE.with(|cache| {
@@ -214,19 +224,22 @@ pub(crate) fn isolate_project_fixture(root: &Path) -> impl Drop {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
+            MASKED_OUTER_MARKERS.with(|masked| masked.borrow_mut().clear());
             clear_fs_probe_cache();
         }
     }
     clear_fs_probe_cache();
-    PATH_KIND_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
+    MASKED_OUTER_MARKERS.with(|masked| {
+        let mut masked = masked.borrow_mut();
+        masked.clear();
         for ancestor in root.ancestors().skip(1) {
             for marker in ["src", "Cargo.toml"] {
                 let path = ancestor.join(marker);
                 // TEMP may itself be under a checkout's src directory.
-                // Keep the fixture root visible, but hide that outer marker.
+                // Keep the fixture root and its descendants visible, while
+                // hiding the outer marker itself.
                 if path != root {
-                    cache.insert(path, ABSENT);
+                    masked.insert(path);
                 }
             }
         }

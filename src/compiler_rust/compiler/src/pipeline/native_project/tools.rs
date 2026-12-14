@@ -1179,7 +1179,7 @@ fn build_sqlite_runtime_object_with_include(build_dir: &Path, sqlite_include: Op
 /// not on clang-cl's default include path, so stage ONLY `sqlite3.h` from an
 /// installed MSYS2 SDK into a private directory (a whole MinGW include tree
 /// would select foreign stdint/stdlib headers). Pure-Simple lanes never use this.
-#[cfg(all(target_os = "windows", target_env = "msvc"))]
+#[cfg(target_os = "windows")]
 fn stage_windows_sqlite_header_include(build_dir: &Path) -> Option<PathBuf> {
     for prefix in ["C:/msys64/clang64", "C:/msys64/ucrt64", "C:/msys64/mingw64"] {
         let header = Path::new(prefix).join("include/sqlite3.h");
@@ -1194,7 +1194,7 @@ fn stage_windows_sqlite_header_include(build_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-#[cfg(not(all(target_os = "windows", target_env = "msvc")))]
+#[cfg(not(target_os = "windows"))]
 fn stage_windows_sqlite_header_include(_build_dir: &Path) -> Option<PathBuf> {
     None
 }
@@ -5530,7 +5530,7 @@ mod llvm_tool_policy_tests {
         assert!(super::run_core_c_command(std::process::Command::new("/bin/sh").args(["-c", "exit 0"])).is_ok());
     }
 
-    #[cfg(all(target_os = "windows", target_env = "msvc"))]
+    #[cfg(target_os = "windows")]
     #[test]
     fn stage4_runtime_sqlite_header_staging_exposes_only_sqlite3_h() {
         let directory = tempfile::tempdir().unwrap();
