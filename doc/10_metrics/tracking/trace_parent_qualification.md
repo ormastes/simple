@@ -60,6 +60,18 @@ the inventory. Historical runs remain queryable. Re-run older tests through
 the prepared worker to obtain eligible evidence. These checks establish
 consistency within TestDB and do not authenticate an arbitrary database.
 
+A closure request validates stored plans, metadata, and events once for
+the selected run IDs. It still checks unrelated rows for corruption and
+projects cases in caller order. Each request builds a fresh index, including
+requests that reuse a TestDB owner.
+
+A Linux compiler-library benchmark selected one failing pre-fix run and
+two passing post-fix runs in reverse file order from the same five-run
+TestDB. With the same read-only and closure assertions, elapsed time fell
+from 123.86 to 41.61 seconds and peak RSS from 110,768 to 109,260 KiB.
+These measurements include interpreter startup. Measure the deployed
+worker separately.
+
 The resolver and the read-only closure checker require a failing
 run from a strict ancestor of the candidate commit. Supply full commit IDs.
 If a shallow checkout hides the ancestry, fetch the missing history before

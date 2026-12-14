@@ -1,0 +1,57 @@
+# @req REQ-TRC-012 REQ-TRC-013
+# @cover src/app/bug/closure_testdb.spl
+use std.spec.{describe, it, expect, fail}
+use app.bug.closure_testdb.{bug_closure_load_selected_runs_v1}
+use app.bug.closure_gate.{BugRunPhaseV1, BugRunOutcomeV1}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use std.common.traceability.storage_scalar.{decode_trace_storage_scalar}
+use std.common.traceability.test_query.{TestRunId}
+use std.database.test_extended.database.{TestDatabaseExtended}
+use std.database.test_extended.source_revision.{TestSourceRevision}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use test.helpers.closure_worker_fixture.{record_closure_worker_fixture}
+
+val HEAD = "0123456789abcdef0123456789abcdef01234567"
+val FIRST = "test/first_spec.spl"
+val SECOND = "test/second_spec.spl"
+val UNRELATED = "test/unrelated_spec.spl"
+
+describe "bug closure batch snapshot":
+    it "projects selected runs in caller order and refuses corrupt unrelated metadata on reuse":
+        val root = secure_temp_dir(get_temp_dir(), "closure-batch-snapshot").unwrap()
+        var owner = RunnerTestDb(db: TestDatabaseExtended.create(root + "/test_db.sdn"), current_run_id: "")
+        val revision = Some(TestSourceRevision(value: HEAD))
+        val first = owner.start_run(revision)
+        record_closure_worker_fixture(owner, first, [(FIRST, "first", "passed", "interpreter")])
+        val second = owner.start_run(revision)
+        record_closure_worker_fixture(owner, second, [(SECOND, "second", "passed", "interpreter")])
+        val unrelated = owner.start_run(revision)
+        record_closure_worker_fixture(owner, unrelated, [(UNRELATED, "unrelated", "passed", "interpreter")])
+        val selection = [TestRunId(value: second), TestRunId(value: first)]
+        val before = bug_closure_load_selected_runs_v1(owner, None, selection)
+        var metadata = owner.db.db.get_table("trace_sspec_metadata").unwrap()
+        val duplicate = metadata.rows[2]
+        expect(decode_trace_storage_scalar(duplicate.get("run_id").unwrap()).unwrap()).to_equal(unrelated)
+        metadata.add_row(duplicate)
+        owner.db.db.set_table("trace_sspec_metadata", metadata)
+        val after = bug_closure_load_selected_runs_v1(owner, None, selection)
+        dir_remove_all(root)
+        if before.is_err():
+            fail(before.unwrap_err().detail)
+            return
+        var projected: [text] = []
+        val loaded = before.unwrap()
+        expect(loaded.notes.len()).to_equal(0)
+        for row in loaded.runs:
+            projected.push(row.case_id.value)
+            expect(row.phase).to_equal(BugRunPhaseV1.PostFix)
+            expect(row.outcome).to_equal(BugRunOutcomeV1.Passed)
+            expect(row.backend.value).to_equal("interpreter")
+            expect(row.source.value).to_equal(HEAD)
+        expect(projected).to_equal([SECOND + "::suite > second", SECOND, FIRST + "::suite > first", FIRST])
+        if after.is_ok():
+            fail("corrupt unrelated metadata was accepted on reuse of the same DB owner")
+            return
+        expect(after.unwrap_err().detail).to_contain("duplicate trace SSpec metadata run identity")

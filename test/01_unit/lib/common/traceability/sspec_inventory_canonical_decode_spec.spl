@@ -1,0 +1,47 @@
+use std.spec.{describe, it, expect}
+use std.common.traceability.envelope_types_v1.*
+use std.common.traceability.run_plan.{TracePlannedCase}
+use std.common.traceability.run_request.{TraceRunRequest}
+use std.common.traceability.sspec_inventory.{TraceSspecCase, TraceSspecPlannedDefinition, TraceSspecPlannedRequest,
+    trace_sspec_definition_id, trace_sspec_planned_case_id, trace_sspec_inventory_digest}
+use std.common.traceability.sspec_inventory_codec.{encode_trace_sspec_planned_request,
+    decode_trace_sspec_planned_request, decode_canonical_trace_sspec_planned_request}
+
+fn canonical_wire_fixture() -> TraceSspecPlannedRequest:
+    val source_sha = "sha256:" + "a".repeat(64)
+    val extractor = "simple.sspec.literal-ast/v1"
+    val definition = TraceSspecCase(test_path: "test/chapter_spec.spl", case_name: "suite > chapitre",
+        leaf_name: "chapitre", kind: "normal", suite_path: ["suite"], context_path: [],
+        start_byte: TraceByteOffsetV1(value: 4), end_byte: TraceByteOffsetV1(value: 50),
+        line: TraceLineNumberV1(value: 2), column: TraceColumnNumberV1(value: 5))
+    val definition_id = trace_sspec_definition_id(source_sha, extractor, definition)
+    val case_id = trace_sspec_planned_case_id("subject", "configuration", "expectation", "binary", "lane", definition_id)
+    val planned = TracePlannedCase(case_id: case_id, test_path: definition.test_path, case_name: definition.case_name,
+        test_definition_id: definition_id, lane_id: "lane")
+    val request = TraceRunRequest(subject_id: "subject", configuration_id: "configuration", expectation_id: "expectation",
+        binary_id: "binary", cases: [planned])
+    val record = TraceSspecPlannedDefinition(case_id: case_id, test_definition_id: definition_id, source_sha256: source_sha,
+        extractor_version: extractor, definition: definition)
+    TraceSspecPlannedRequest(request: request, definitions: [record],
+        inventory_digest: trace_sspec_inventory_digest(request, [record]).unwrap(), evidence_validity: "unverified")
+
+describe "canonical stored SSpec metadata decoder":
+    it "accepts exact outer bytes and rejects an equivalent whitespace variant":
+        val metadata = canonical_wire_fixture()
+        val canonical = encode_trace_sspec_planned_request(metadata).unwrap()
+        val decoded = decode_canonical_trace_sspec_planned_request(canonical).unwrap()
+        expect(decoded.inventory_digest).to_equal(metadata.inventory_digest)
+        val padded = "  " + canonical
+        expect(decode_trace_sspec_planned_request(padded).is_ok()).to_equal(true)
+        match decode_canonical_trace_sspec_planned_request(padded):
+            case Err(reason): expect(reason).to_equal("stored trace SSpec metadata is not canonical SDN")
+            case Ok(_): fail("accepted noncanonical outer SDN")
+
+    it "still rejects a canonical-shaped document containing a modified inventory digest":
+        val metadata = canonical_wire_fixture()
+        val canonical = encode_trace_sspec_planned_request(metadata).unwrap()
+        val changed = canonical.replace(metadata.inventory_digest, "sha256:" + "0".repeat(64))
+        expect(changed == canonical).to_equal(false)
+        match decode_canonical_trace_sspec_planned_request(changed):
+            case Err(reason): expect(reason).to_contain("inventory digest mismatch")
+            case Ok(_): fail("accepted invalid metadata digest")

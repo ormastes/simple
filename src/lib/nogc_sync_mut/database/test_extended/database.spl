@@ -11,7 +11,7 @@ use std.common.traceability.run_plan.{TraceRunPlan}
 use std.common.traceability.run_plan_codec.{encode_trace_run_plan, decode_trace_run_plan}
 use std.common.traceability.run_request.{materialize_trace_run_plan}
 use std.common.traceability.sspec_inventory.{TraceSspecPlannedRequest}
-use std.common.traceability.sspec_inventory_codec.{encode_trace_sspec_planned_request, decode_trace_sspec_planned_request}
+use std.common.traceability.sspec_inventory_codec.{encode_trace_sspec_planned_request, decode_canonical_trace_sspec_planned_request}
 use std.common.traceability.storage_scalar.{encode_trace_storage_scalar, decode_trace_storage_scalar}
 use std.database.stats.{Stats, stats_from_values, is_flaky}
 use std.database.test_extended.stubs.{timestamp_now, process_id, host_name}
@@ -34,6 +34,12 @@ use std.database.test_extended.database_queries.{
 # Most timing runs any single test needs: collect_timing_runs' widest caller
 # asks for 100. Nothing above this is ever read.
 pub val TIMING_RUNS_PER_TEST_CAP: i64 = 100
+
+# One read operation owns this projection. Never reuse it after a DB write.
+pub struct TraceReadBatch:
+    plans: Dict<text, TraceRunPlan>
+    metadata: Dict<text, TraceSspecPlannedRequest>
+    events: Dict<text, Dict<text, [TraceCaseEvent]>>
 
 struct TraceStoredEvent:
     event_id: text
@@ -400,18 +406,26 @@ class TestDatabaseExtended:
     # disappear behind a lookup filter. The existing owner controls persistence.
     fn get_trace_sspec_metadata(run_id: text) -> Result<Option<TraceSspecPlannedRequest>, text>:
         if run_id == "": return Err("trace SSpec metadata lookup identity is empty")
+        var selected: Dict<text, bool> = {}
+        selected[run_id] = true
+        val metadata = self.selected_trace_metadata(selected, None)?
+        Ok(metadata.get(run_id))
+
+    fn selected_trace_metadata(selected: Dict<text, bool>, checked_plans: Dict<text, TraceRunPlan>?) -> Result<Dict<text, TraceSspecPlannedRequest>, text>:
+        var found: Dict<text, TraceSspecPlannedRequest> = {}
         val table = match self.db.get_table("trace_sspec_metadata"):
             case Some(existing): existing
-            case None: return Ok(nil)
+            case None: return Ok(found)
         val columns = ["run_id", "schema", "metadata_sdn", "evidence_validity"]
         if table.name != "trace_sspec_metadata" or table.columns.len() != columns.len():
             return Err("incompatible trace SSpec metadata table schema")
         for i in 0..columns.len():
             if table.columns[i] != columns[i]: return Err("incompatible trace SSpec metadata table columns")
         var seen: Dict<text, bool> = {}
-        if table.rows.len() == 0: return Ok(nil)
-        val plans = self.validated_trace_plans("")?
-        var found: TraceSspecPlannedRequest? = None
+        if table.rows.len() == 0: return Ok(found)
+        val plans = match checked_plans:
+            case Some(index): index
+            case None: self.validated_trace_plans("")?
         for row in table.rows:
             if row.fields.len() != columns.len(): return Err("unexpected trace SSpec metadata row fields")
             if (row.get("schema") ?? "") != "simple.trace.sspec-metadata-storage/v1" or (row.get("evidence_validity") ?? "") != "unverified":
@@ -420,16 +434,14 @@ class TestDatabaseExtended:
             if stored_id == "" or seen.contains_key(stored_id): return Err("missing or duplicate trace SSpec metadata run identity")
             seen[stored_id] = true
             val source = decode_trace_storage_scalar(row.get("metadata_sdn") ?? "")?
-            val metadata = decode_trace_sspec_planned_request(source)?
-            if encode_trace_sspec_planned_request(metadata)? != source:
-                return Err("stored trace SSpec metadata is not canonical SDN")
+            val metadata = decode_canonical_trace_sspec_planned_request(source)?
             val plan = match plans.get(stored_id):
                 case Some(existing): existing
                 case None: return Err("stored trace SSpec metadata has no frozen run plan")
             val projected = materialize_trace_run_plan(metadata.request, stored_id)?
             if encode_trace_run_plan(projected)? != encode_trace_run_plan(plan)?:
                 return Err("stored trace SSpec metadata differs from frozen run plan")
-            if stored_id == run_id: found = Some(metadata)
+            if selected.contains_key(stored_id): found[stored_id] = metadata
         Ok(found)
 
     # Attach definition metadata before observations. All failure-prone work
@@ -536,23 +548,42 @@ class TestDatabaseExtended:
     fn get_trace_case_events_by_path(run_id: text) -> Result<Dict<text, [TraceCaseEvent]>, text>:
         if run_id == "":
             return Err("trace event lookup identity is incomplete")
-        var grouped: Dict<text, [TraceCaseEvent]> = {}
+        var selected: Dict<text, bool> = {}
+        selected[run_id] = true
+        val events = self.selected_trace_events(selected)?
+        val empty: Dict<text, [TraceCaseEvent]> = {}
+        Ok(events.get(run_id) ?? empty)
+
+    # Validate unrelated rows too. Only retain selected runs for projection.
+    fn read_trace_batch(selected: Dict<text, bool>) -> Result<TraceReadBatch, text>:
+        val plans = self.validated_trace_plans("")?
+        val metadata = self.selected_trace_metadata(selected, Some(plans))?
+        val events = self.selected_trace_events(selected)?
+        var requested: Dict<text, TraceRunPlan> = {}
+        for id in selected.keys():
+            if val plan = plans.get(id): requested[id] = plan
+        Ok(TraceReadBatch(plans: requested, metadata: metadata, events: events))
+
+    fn selected_trace_events(selected: Dict<text, bool>) -> Result<Dict<text, Dict<text, [TraceCaseEvent]>>, text>:
+        var result: Dict<text, Dict<text, [TraceCaseEvent]>> = {}
         val table = match self.db.get_table("trace_case_events"):
             case Some(existing): existing
-            case None: return Ok(grouped)
+            case None: return Ok(result)
         val stored_events = decode_trace_stored_events(table)?
         val facts = trace_fact_index(self.db)?
         for stored in stored_events:
-            if stored.run_id != run_id:
+            if not selected.contains_key(stored.run_id):
                 continue
             var event = stored.event
             match facts.get(encode_trace_storage_scalar(stored.event_id)?):
                 case Some(found): event = TraceCaseEvent(case_name: event.case_name, phase: event.phase, outcome: event.outcome, facts: Some(found))
                 case None: pass
+            var grouped: Dict<text, [TraceCaseEvent]> = result.get(stored.run_id) ?? {}
             var bucket = grouped.get(stored.test_path) ?? []
             bucket.push(event)
             grouped[stored.test_path] = bucket
-        Ok(grouped)
+            result[stored.run_id] = grouped
+        Ok(result)
     interner: StringInterner
     next_file_id: i64
     next_suite_id: i64
