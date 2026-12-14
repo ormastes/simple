@@ -12,8 +12,35 @@ fn _is_word_char(ch: text) -> bool:
     (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
         (ch >= "0" and ch <= "9") or ch == "_"
 
-# `line_num` and `col` are 1-based, as the LSP query CLI receives them.
-# Returns "" when the position carries no identifier.
+fn _is_word_byte(byte: i64) -> bool:
+    (byte >= 97 and byte <= 122) or (byte >= 65 and byte <= 90) or
+        (byte >= 48 and byte <= 57) or byte == 95
+
+fn _lsp_word_span(line: text, character: i64) -> (text, i64, i64):
+    val width = line.byte_len()
+    var cursor = 0
+    var units = 0
+    while cursor < width and units < character:
+        val byte = line.byte_at(cursor)
+        val scalar_width = if byte < 128: 1 elif byte < 224: 2 elif byte < 240: 3 else: 4
+        units = units + (if scalar_width == 4: 2 else: 1)
+        cursor = cursor + scalar_width
+    if cursor >= width or units != character:
+        return ("", 0, 0)
+
+    var start = cursor
+    while start > 0 and _is_word_byte(line.byte_at(start - 1)):
+        start = start - 1
+    var end_pos = cursor
+    while end_pos < width and end_pos - cursor < 200 and _is_word_byte(line.byte_at(end_pos)):
+        end_pos = end_pos + 1
+    if end_pos <= start:
+        return ("", 0, 0)
+    # Every byte in the ASCII identifier contributes one UTF-16 unit.
+    (line.substring(start, end_pos), character - (cursor - start), character + (end_pos - cursor))
+
+# Input lines and UTF-16 columns are 1-based.
+# Falls back to the first identifier when no identifier is at the cursor.
 fn lsp_query_symbol_at_v1(file: text, line_num: i64, col: i64) -> text:
     val content = file_read_text(file) ?? ""
     if content == "":
@@ -24,23 +51,9 @@ fn lsp_query_symbol_at_v1(file: text, line_num: i64, col: i64) -> text:
     val target_line = lines[line_num - 1]
     if target_line.trim() == "":
         return ""
-    if col > 0 and col <= target_line.len():
-        var start = col - 1
-        var end_pos = col - 1
-        for _i in range(0, col):
-            if start <= 0:
-                break
-            if not _is_word_char(target_line.substring(start - 1, start)):
-                break
-            start = start - 1
-        for _i in range(0, 200):
-            if end_pos >= target_line.len():
-                break
-            if not _is_word_char(target_line.substring(end_pos, end_pos + 1)):
-                break
-            end_pos = end_pos + 1
-        if end_pos > start:
-            return target_line.substring(start, end_pos)
+    val (symbol, _, _) = _lsp_word_span(target_line, col - 1)
+    if symbol != "":
+        return symbol
     val trimmed = target_line.trim()
     var rest = trimmed
     if rest.starts_with("fn "):
@@ -68,12 +81,8 @@ fn lsp_query_symbol_at_v1(file: text, line_num: i64, col: i64) -> text:
 
 export lsp_query_symbol_at_v1
 
-# 1-based `line_num`/`col`, as the LSP query CLI receives them. Returns the
-# identifier word at the position plus its 0-based half-open character span
-# (`start` inclusive, `end` exclusive) for direct use in an LSP Range, or
-# `("", 0, 0)` when the position carries no identifier. The scan alphabet and
-# bounds mirror `lsp_query_symbol_at_v1` so the two can never disagree about
-# what the identifier at a position is.
+# Input lines and UTF-16 columns are 1-based. Returns the identifier and its
+# 0-based half-open UTF-16 span for direct use in an LSP Range.
 fn lsp_query_word_span_at_v1(file: text, line_num: i64, col: i64) -> (text, i64, i64):
     val content = file_read_text(file) ?? ""
     if content == "":
@@ -84,23 +93,6 @@ fn lsp_query_word_span_at_v1(file: text, line_num: i64, col: i64) -> (text, i64,
     val target_line = lines[line_num - 1]
     if target_line.trim() == "":
         return ("", 0, 0)
-    if col > 0 and col <= target_line.len():
-        var start = col - 1
-        var end_pos = col - 1
-        for _i in range(0, col):
-            if start <= 0:
-                break
-            if not _is_word_char(target_line.substring(start - 1, start)):
-                break
-            start = start - 1
-        for _i in range(0, 200):
-            if end_pos >= target_line.len():
-                break
-            if not _is_word_char(target_line.substring(end_pos, end_pos + 1)):
-                break
-            end_pos = end_pos + 1
-        if end_pos > start:
-            return (target_line.substring(start, end_pos), start, end_pos)
-    ("", 0, 0)
+    _lsp_word_span(target_line, col - 1)
 
 export lsp_query_word_span_at_v1
