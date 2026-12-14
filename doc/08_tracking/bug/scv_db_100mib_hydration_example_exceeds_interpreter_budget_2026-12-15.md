@@ -29,7 +29,7 @@ one spec process at a time:
 | plain | 4 MiB | 1024 s | 1033 s | 1120 s | 3195 s | 625 MB |
 | `SIMPLE_JIT_SPEC_ENTRY=1` | 1 MiB | 259 s | 258 s | 282 s | 808 s | 626 MB |
 
-Phase timings are linear, about 256-280 s per MiB per pass. That is about
+Phase timings are linear, about 256-282 s per MiB per pass. That is about
 4 KB/s. Peak memory was flat across 1 and 4 MiB. The probe did not run
 `check_item2_hydration_big` or the 91 examples before this one, so it does
 not rule out retention in those.

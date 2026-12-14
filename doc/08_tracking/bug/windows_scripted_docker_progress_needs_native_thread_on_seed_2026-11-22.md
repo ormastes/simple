@@ -1,6 +1,6 @@
 # Scripted Windows Docker cooperative progress refuses under the seed on a Windows host
 
-- **Status:** RESOLVED (2026-11-22) by owner decision (b): native lane only, the guard stays strict
+- **Status:** RESOLVED (2026-11-22) by owner decision (b): native lane only, the guard stays strict; follow-up OPEN (2026-12-14): two orchestrator system specs, see last section
 - **Component:** `src/lib/nogc_sync_mut/io/windows_command_domain_v4.spl:10-16`
   (`windows_command_registry_thread_v4`), used by
   `src/lib/nogc_async_mut/container/providers/windows/docker_runtime_v1.spl:525-575`
