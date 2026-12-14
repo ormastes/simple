@@ -131,29 +131,65 @@ fn llvm_external_provider_retained_symbols(providers: [text]) -> Result<[text], 
             return Ok([vulkan_availability])
     Ok([])
 
+pub struct Stage4NmBatchRequest:
+    nm_tool: text
+    objects: [text]
+
+pub struct Stage4NmBatchPlan:
+    batches: [[text]]
+
+pub fn llvm_stage4_plan_nm_batches(req: Stage4NmBatchRequest) -> Stage4NmBatchPlan:
+    """Partition object paths by both max count (256) and cumulative quoted command-line byte budget (16384).
+
+    Windows CreateProcessW caps lpCommandLine at 32,767 UTF-16 code units; 256
+    160-byte cache paths (~41.7 KiB) exceed that limit and fail process spawn.
+    """
+    var batches: [[text]] = []
+    if req.objects.len() == 0:
+        return Stage4NmBatchPlan(batches: batches)
+    val max_batch_size = 256
+    val max_cmdline_bytes = 16384
+    val base_bytes = req.nm_tool.byte_len() + 8
+    var start = 0
+    while start < req.objects.len():
+        var batch: [text] = []
+        var index = start
+        var cmdline_bytes = base_bytes
+        while index < req.objects.len() and index < start + max_batch_size:
+            val obj_path = req.objects[index]
+            val next_bytes = cmdline_bytes + obj_path.byte_len() + 3
+            if index > start and next_bytes > max_cmdline_bytes:
+                break
+            batch = batch.push(obj_path)
+            cmdline_bytes = next_bytes
+            index = index + 1
+        batches = batches.push(batch)
+        start = index
+    Stage4NmBatchPlan(batches: batches)
+
 fn llvm_stage4_final_requested_symbols(objects: [text]) -> Result<[text], text>:
     if objects.len() == 0:
         return Err("Stage4 final object closure is empty")
     val nm = find_nm_portable()
     if nm == "":
         return Err("Stage4 final object symbol scan requires llvm-nm or nm")
-    # process_run joins argv into one popen -c string, which Linux caps at 128 KiB
-    # (MAX_ARG_STRLEN); ~1000 object paths exceed it. Exec argv directly and
-    # batch so each nm output stays under the 64 MiB capture cap.
-    val batch_size = 256
+    # process_run_bounded joins argv into one command line on Windows CreateProcessW
+    # (32,767 UTF-16 code-unit limit; 256 * 160-byte cache paths = ~41.7 KiB) and
+    # caps stdout capture at 64 MiB. Cap each batch by both count (<= 256) and
+    # cumulative quoted command-line bytes (<= 16384).
+    val plan = llvm_stage4_plan_nm_batches(Stage4NmBatchRequest(
+        nm_tool: nm,
+        objects: objects
+    ))
     var nm_chunks: [text] = []
-    var start = 0
-    while start < objects.len():
+    for batch in plan.batches:
         var args: [text] = ["-g"]
-        var index = start
-        while index < objects.len() and index < start + batch_size:
-            args = args.push(objects[index])
-            index = index + 1
+        for obj_path in batch:
+            args = args.push(obj_path)
         val (batch_out, nm_err, nm_code) = process_run_bounded(nm, args, 0, 67108864)
         if nm_code != 0:
             return Err("Stage4 final object symbol scan failed: {nm_err}")
         nm_chunks = nm_chunks.push(batch_out)
-        start = index
     val nm_out = nm_chunks.join("\n") + "\n"
     val requested = stage4_requested_from_nm_output(nm_out, (host_os() == "macos"))
     if requested.len() == 0:
