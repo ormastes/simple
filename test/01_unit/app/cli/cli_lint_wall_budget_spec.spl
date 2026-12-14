@@ -1,0 +1,54 @@
+# @tag:linux
+# @req REQ-LINT-SCAN-001
+use std.spec
+use app.io.cli_parallel_children.{CliChildBudget, cli_child_duration, cli_run_children_bounded, cli_run_children_ordered}
+use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
+
+describe "Parallel lint wall budget":
+    it "uses precise fractional seconds and never extends the child timeout":
+        expect(cli_child_duration(30, 1)).to_equal("0.001")
+        expect(cli_child_duration(30, 90)).to_equal("0.090")
+        expect(cli_child_duration(30, 1250)).to_equal("1.250")
+        expect(cli_child_duration(1, 1250)).to_equal("1")
+        expect(cli_child_duration(30, 0)).to_equal("30")
+
+    it "returns ordered unstarted results when the deadline already passed":
+        val start = time_now_monotonic_ms() - 100
+        val runs = cli_run_children_bounded("sh", [["-c", "echo a"], ["-c", "echo b"]], CliChildBudget(
+            max_workers: 2, started_ms: start, wall_ms: 1, child_s: 30))
+        expect(runs.len()).to_equal(2)
+        for run in runs:
+            expect(run.spawned).to_equal(false)
+            expect(run.exit).to_equal(124)
+            expect(run.stdout).to_equal("")
+
+    it "limits an active child and leaves the next queued file unstarted":
+        val start = time_now_monotonic_ms()
+        val runs = cli_run_children_bounded("sh", [["-c", "sleep 5"], ["-c", "echo late"]], CliChildBudget(
+            max_workers: 1, started_ms: start, wall_ms: 500, child_s: 30))
+        expect(runs[0].spawned).to_equal(true)
+        expect(runs[0].exit).to_equal(124)
+        expect(runs[1].spawned).to_equal(false)
+        expect(time_now_monotonic_ms() - start < 4000).to_equal(true)
+
+    it "preserves output order without limits":
+        val runs = cli_run_children_ordered("sh", [["-c", "printf a"], ["-c", "printf b"]], 2)
+        expect(runs[0].stdout).to_equal("a")
+        expect(runs[1].stdout).to_equal("b")
+
+    it "bounds the cleanup grace period for a worker that ignores TERM":
+        val start = time_now_monotonic_ms()
+        val runs = cli_run_children_bounded("sh", [["-c", "trap '' TERM; exec sleep 6"]], CliChildBudget(
+            max_workers: 1, started_ms: start, wall_ms: 500, child_s: 30))
+        expect(runs[0].spawned).to_equal(true)
+        expect(runs[0].exit == 0).to_equal(false)
+        expect(time_now_monotonic_ms() - start < 4500).to_equal(true)
+
+    it "runs both jobs inside the same named wall budget":
+        val budget = CliChildBudget(max_workers: 2, started_ms: time_now_monotonic_ms(),
+            wall_ms: 3000, child_s: 20)
+        val runs = cli_run_children_bounded("sh", [["-c", "printf first"], ["-c", "printf second"]], budget)
+        expect(runs[0].exit).to_equal(0)
+        expect(runs[1].exit).to_equal(0)
+        expect(runs[0].stdout).to_equal("first")
+        expect(runs[1].stdout).to_equal("second")

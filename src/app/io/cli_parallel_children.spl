@@ -22,6 +22,12 @@ use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
 val CLI_CHILD_RSS_ESTIMATE_KB: i64 = 524288
 val CLI_CHILD_POLL_MS: i64 = 1
 
+struct CliChildBudget:
+    max_workers: i64
+    started_ms: i64
+    wall_ms: i64
+    child_s: i64
+
 struct CliChildResult:
     stdout: text
     stderr: text
@@ -151,6 +157,27 @@ fn _cli_tmp_dir() -> text:
 # Run `exe <argv>` for every entry of `argvs`, at most `max_workers` at a time.
 # Results are index-aligned with `argvs` (input order), regardless of finish order.
 pub fn cli_run_children_ordered(exe: text, argvs: [[text]], max_workers: i64) -> [CliChildResult]:
+    cli_run_children_bounded(exe, argvs, CliChildBudget(
+        max_workers: max_workers, started_ms: 0, wall_ms: 0, child_s: 0))
+
+# Format GNU timeout seconds without rounding subsecond budgets to zero
+# (which disables timeout). Compare before scaling to avoid overflow.
+fn cli_child_duration(child_s: i64, remaining_ms: i64) -> text:
+    if remaining_ms <= 0 or (child_s > 0 and child_s <= remaining_ms / 1000):
+        return child_s.to_text()
+    val secs = remaining_ms / 1000
+    val ms = remaining_ms % 1000
+    val pad = if ms < 10: "00" elif ms < 100: "0" else: ""
+    "{secs}.{pad}{ms}"
+
+# A wall budget applies to the entire queue, including time spent waiting
+# for slots. An expired slot retains its index without launching a process.
+pub fn cli_run_children_bounded(exe: text, argvs: [[text]], budget: CliChildBudget) -> [CliChildResult]:
+    val child_s = budget.child_s
+    val wall_ms = budget.wall_ms
+    val started_ms = budget.started_ms
+    val max_workers = budget.max_workers
+    val has_timeout = (child_s > 0 or wall_ms > 0) and file_exists("/usr/bin/timeout")
     val n = argvs.len()
     val tmp = _cli_tmp_dir()
     val stamp = "{getpid()}_{time_now_monotonic_ms()}"
@@ -175,7 +202,24 @@ pub fn cli_run_children_ordered(exe: text, argvs: [[text]], max_workers: i64) ->
     while finished < n:
         while next < n and running < cap:
             # sh -c 'o=$1; e=$2; shift 2; exec "$@" >"$o" 2>"$e"' sh OUT ERR EXE ARGS...
-            var sh_args: [text] = ["-c", "o=$1; e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\"", "sh", outs[next], errs[next], exe]
+            var sh_args: [text] = ["-c", "o=$1; e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\"", "sh", outs[next], errs[next]]
+            var remaining_ms = 0
+            if wall_ms > 0:
+                remaining_ms = wall_ms - (time_now_monotonic_ms() - started_ms)
+                if remaining_ms <= 0 or not has_timeout:
+                    results[next] = CliChildResult(stdout: "", stderr: "", exit: 124, spawned: false)
+                    done[next] = true
+                    finished = finished + 1
+                    next = next + 1
+                    continue
+            if has_timeout:
+                sh_args.push("/usr/bin/timeout")
+                if wall_ms > 0:
+                    # Allow cleanup after TERM, but a stalled child cannot hold the queue forever.
+                    sh_args.push("-k")
+                    sh_args.push("1")
+                sh_args.push(cli_child_duration(child_s, remaining_ms))
+            sh_args.push(exe)
             for a in argvs[next]:
                 sh_args.push(a)
             val pid = process_spawn_async("sh", sh_args)
