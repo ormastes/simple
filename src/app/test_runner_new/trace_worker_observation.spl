@@ -1,0 +1,42 @@
+# Capture standalone process inputs before runner initialization. Keep this
+# module independent of the compiler and of the parent process launcher.
+use app.io.env_ops.{env_vars, cwd}
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args, project_sdn_trace_worker_argv}
+
+pub struct TraceWorkerObservation:
+    raw_args: [text]
+    args: [text]
+    directory: text
+    environment: [(text, text)]
+    result_path: text
+
+pub fn observe_trace_worker_inputs(argv: [text], directory: text, snapshot: [(text, text)]) -> Result<TraceWorkerObservation, text>:
+    if argv.len() < 4 or argv.len() > 4096 or directory == "" or snapshot.len() > 1024:
+        return Err("invalid standalone trace worker inputs")
+    var seen: Dict<text, text> = {}
+    var keys: [text] = []
+    var remaining = 131072
+    for item in snapshot:
+        val key = item.0
+        val value = item.1
+        remaining -= key.byte_len() + value.byte_len() + 2
+        if remaining < 0 or key == "" or key.contains("=") or key.contains("\0") or value.contains("\0") or seen.contains_key(key):
+            return Err("invalid standalone trace worker environment")
+        seen[key] = value
+        keys.push(key)
+    for key in ["SIMPLE_TEST_SDN_WORKER_AUTH", "SIMPLE_TEST_DEPTH", "SIMPLE_TRACE_CASE_EVENTS"]:
+        if not seen.contains_key(key) or seen[key] != "1":
+            return Err("missing or changed standalone trace worker control")
+    # Ordering is the only normalization allowed for observed values.
+    var ordered: [(text, text)] = []
+    for key in keys.sort():
+        ordered.push((key, seen[key]))
+    val raw = argv[1:argv.len()]
+    val parsed = parse_private_sdn_worker_args(raw, true)?
+    val args = project_sdn_trace_worker_argv(argv, parsed.result_path, true)?
+    Ok(TraceWorkerObservation(raw_args: raw, args: args, directory: directory, environment: ordered, result_path: parsed.result_path))
+
+pub fn capture_trace_worker_observation(argv: [text]) -> Result<TraceWorkerObservation, text>:
+    val snapshot = unsafe(capabilities: [ffi]): env_vars()
+    if not snapshot.?: return Err("standalone worker environment unavailable")
+    observe_trace_worker_inputs(argv, cwd(), snapshot ?? [])
