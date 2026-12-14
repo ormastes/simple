@@ -18,7 +18,11 @@ interpreter, which is correct here. Set SIMPLE_BIN to target a binary.
 use std.spec.step
 
 use std.spipe.*
-use std.io_runtime.{process_run, env_get, env_set_process, env_remove_process, file_exists}
+use std.io_runtime.{env_get, file_exists, file_read, file_delete, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe, marked_backend_source, backend_probe_matches}
+
+val OPTION_FIXTURE = "test/fixtures/jit_differential/erased_option_text_form.spl"
 
 fn simple_binary() -> text:
     for key in ["SIMPLE_BIN", "SIMPLE_BINARY"]:
@@ -31,15 +35,18 @@ fn simple_binary() -> text:
     "bin/simple"
 
 fn run_engine(mode: text) -> text:
-    val prev_mode = env_get("SIMPLE_EXECUTION_MODE")
-    val _set = env_set_process("SIMPLE_EXECUTION_MODE", mode)
-    val (stdout, stderr, code) = process_run(simple_binary(), ["run", "test/fixtures/jit_differential/erased_option_text_form.spl"])
-    if prev_mode != "":
-        val _restore = env_set_process("SIMPLE_EXECUTION_MODE", prev_mode)
-    else:
-        val _restore = env_remove_process("SIMPLE_EXECUTION_MODE")
-    expect(code).to_equal(0)
-    stdout + stderr
+    val dir = get_temp_dir().replace("\\", "/")
+    val path = "{dir}/jit-erased-option-{getpid()}-{time_now_unix_micros()}-{mode}.spl"
+    val output = run_bounded_backend_probe(simple_binary(), path, file_read(OPTION_FIXTURE), mode)
+    val _ = file_delete(path)
+    output
+
+describe "Erased option engine marker":
+    it "requires JIT even if the unmarked program prints the expected Option":
+        val marked = marked_backend_source(file_read(OPTION_FIXTURE), "jit")
+        expect(marked).to_contain("if rt_is_jit_runtime(): print(\"backend=jit\")")
+        expect(backend_probe_matches("backend=jit\nparsed=Option::Some(12)\n", "jit")).to_equal(true)
+        expect(backend_probe_matches("parsed=Option::Some(12)\n", "jit")).to_equal(false)
 
 describe "erased optional text form under the JIT":
     it "prints a parsed Some like the interpreter":

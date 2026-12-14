@@ -1,0 +1,23 @@
+# Strict option probes must distinguish a JIT fallback from a real JIT result.
+use std.io_runtime.{file_write, file_delete, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use test.helpers.backend_mode_probe.{marked_backend_source, backend_probe_matches}
+use test.helpers.execution_intent_process_fixture.{strict_execution_fixture_v1}
+
+pub fn strict_probe_payload(out: text, err: text, rc: i64, mode: text) -> (text, i64):
+    if rc != 0: return (err + out, rc)
+    val normalized = out.replace("\r\n", "\n")
+    if not backend_probe_matches(normalized, mode):
+        return ("Expected one {mode} runtime marker: {err} {out}", 1)
+    (normalized.substring(("backend=" + mode + "\n").len()).trim(), 0)
+
+pub fn run_strict_backend_probe(binary: text, name: text, source: text, mode: text) -> (text, i64):
+    val dir = get_temp_dir().replace("\\", "/")
+    val path = "{dir}/simple-{name}-{mode}-{getpid()}-{time_now_unix_micros()}.spl"
+    if not file_write(path, marked_backend_source(source, mode)):
+        return ("Cannot write {path}", 1)
+    val strict = if mode == "jit": "1" else: "0"
+    val (out, err, rc) = strict_execution_fixture_v1(["run", "--mode=" + mode, path],
+        mode, "0", backend_strict: strict, executable_override: binary)
+    val _ = file_delete(path)
+    strict_probe_payload(out, err, rc, mode)
