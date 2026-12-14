@@ -1380,3 +1380,16 @@ The security unit owns provider publication beside dynamic library admission.
 The graph now has nine backward imports, including six Windows admission
 imports still subject to D13 S4. The generated render2d manifest also includes
 the four existing glyph and coverage sources omitted by the previous snapshot.
+
+**Stage 1 library back edges, 2026-12-14.** The Windows primary connection
+admission and deployment owners now share the container unit with machine
+authority and observation. The host-adapters unit owns enrollment, private
+metadata, private receipts and local authority policy alongside the durable
+journal records and Docker policy codec. Deployment still validates the
+current journal root on each use. This resolves the D13 dependency without
+introducing the proposed capability constructor or changing module paths.
+
+The library graph reports zero backward imports across 9,495 files. The 55
+upward imports remain separately tracked. Activation tests exercise both the
+container deployment import and refusal of an undeclared core-to-crypto
+import. Full activation and bootstrap memory measurements remain in TODO 1216.
