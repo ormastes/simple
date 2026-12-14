@@ -349,6 +349,25 @@ fn md_lsp_completion_raw(params_json: text, req_id: text, workspace: MdWorkspace
 # Hover
 # ---------------------------------------------------------------------------
 
+# Markdown delimiters are ASCII. Keep the offsets and the slice in UTF-8 bytes.
+fn _md_lsp_link_target(line: text, anchor_only: bool) -> text:
+    val bytes = string_to_byte_array(line)
+    var marker = 0
+    while marker + 1 < bytes.len():
+        if bytes[marker] == 93 and bytes[marker + 1] == 40:
+            var start = marker + 2
+            if anchor_only:
+                if start >= bytes.len() or bytes[start] != 35:
+                    marker = start
+                    continue
+                start += 1
+            var stop = start
+            while stop < bytes.len() and bytes[stop] != 41:
+                stop += 1
+            return string_from_byte_array(bytes[start:stop])
+        marker += 1
+    ""
+
 fn md_lsp_hover_raw(params_json: text, req_id: text, workspace: MdWorkspace) -> text:
     val uri = _md_lsp_extract_uri(params_json)
     val pos = _md_lsp_extract_position(params_json)
@@ -361,22 +380,12 @@ fn md_lsp_hover_raw(params_json: text, req_id: text, workspace: MdWorkspace) -> 
     var hover_text = ""
 
     if line.starts_with("#"):
-        # Heading line: report level
         var level = 0
-        var i = 0
-        while i < line.len() and line.char_at(i) == "#":
-            level = level + 1
-            i = i + 1
+        while level < line.byte_len() and line.byte_at(level) == 35:
+            level += 1
         hover_text = "Heading level " + str(level)
     elif line.contains("]("):
-        # Link: extract URL from [text](url)
-        val paren_idx = line.index_of("](") ?? -1
-        if paren_idx >= 0:
-            var url_start = paren_idx + 2
-            var url_end = url_start
-            while url_end < line.len() and line.char_at(url_end) != ")":
-                url_end = url_end + 1
-            hover_text = line.substring(url_start, url_end)
+        hover_text = _md_lsp_link_target(line, false)
 
     if hover_text == "":
         return _md_lsp_ok_response(req_id, "null")
@@ -402,15 +411,9 @@ fn md_lsp_definition_raw(params_json: text, req_id: text, workspace: MdWorkspace
     if not line.contains("](#"):
         return _md_lsp_ok_response(req_id, "null")
 
-    val hash_pos = line.index_of("](#") ?? -1
-    if hash_pos < 0:
+    val anchor = _md_lsp_link_target(line, true)
+    if anchor == "":
         return _md_lsp_ok_response(req_id, "null")
-
-    var anchor_start = hash_pos + 3
-    var anchor_end = anchor_start
-    while anchor_end < line.len() and line.char_at(anchor_end) != ")":
-        anchor_end = anchor_end + 1
-    val anchor = line.substring(anchor_start, anchor_end)
 
     # Find the line number of the heading whose slug matches
     val heading_blocks = doc.ast
