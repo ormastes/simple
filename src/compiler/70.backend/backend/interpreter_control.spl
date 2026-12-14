@@ -599,6 +599,12 @@ fn interp_generic_enum_ctor_value(receiver: HirExpr, variant: text, args: [HirCa
             return None
     None
 
+# An impl in another module may publish a method of the same type
+# declaration by binding that type in its own scope.
+fn interp_static_provider_binds_type(provider: HirModule, type_name: text, type_owner: text) -> bool:
+    hir_symbol_owner_module(provider.name) == type_owner or
+        hir_symbol_owner_module(interp_scope_binding_owner(provider, type_name)) == type_owner
+
 impl InterpreterBackendImpl:
     fn try_exec_fast_while_loop(cond: HirExpr, body: HirBlock, ctx: EvalContext) -> Result<bool, BackendError>:
         """PR #14231 parity fast paths for tight integer, array-push, array-sum, and string-build while loops."""
@@ -1947,14 +1953,19 @@ impl InterpreterBackendImpl:
             return None
         val method = method_opt.unwrap()
         val owner = owner_opt.unwrap()
-        if not method.is_static:
-            return None
-        # An impl in another module can publish this method if it binds the
-        # same type declaration, rather than a different same-named type.
-        if hir_symbol_owner_module(owner.name) != type_owner and
-                hir_symbol_owner_module(interp_scope_binding_owner(owner, symbol.name)) != type_owner:
-            return None
-        Some((method, owner))
+        var selected: (HirFunction, HirModule)? = None
+        if method.is_static and interp_static_provider_binds_type(owner, symbol.name, type_owner):
+            selected = Some((method, owner))
+        if val collisions = ctx.provider_method_collisions.get(key):
+            for candidate_owner in collisions:
+                if not interp_static_provider_binds_type(candidate_owner, symbol.name, type_owner):
+                    continue
+                val index = self.ensure_module_index(candidate_owner, ctx)
+                if val candidate = index.method_by_key.get(key):
+                    if candidate.is_static:
+                        if selected.is_some(): return None
+                        selected = Some((candidate, candidate_owner))
+        selected
 
     fn eval_desugared_plus_merge(receiver: HirExpr, recv: Value, addend: HirExpr, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """`x.__plus_merge__(y)` is collection_desugar's Pattern B spelling of
