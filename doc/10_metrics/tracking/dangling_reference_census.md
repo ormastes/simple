@@ -96,3 +96,19 @@ findings. The five parser examples cover original query spelling, local
 HTTP, missing authorities, unsupported schemes, ports, IPv6 framing and whitespace.
 No network request was sent. The remaining groups are native object cache
 (14), parser capability (7) and the legacy UI examples (10).
+
+## Counter example, 2026-12-15
+
+The scan on cdbf608bf42d with the counter migration reported 30 findings
+in 21,505 files and exited 1. Only the old widget_renderer import dropped.
+Nine findings remain in the other UI examples, 14 in the object cache
+and seven in parser capability checks.
+
+The original counter failed to parse at its first button closure. The
+example now uses the current widget tree and synchronous terminal facade.
+Two interpreter examples checked shortcuts, step selection, reset, mouse
+hit regions and repeated rendering. A Linux PTY reproduced a lost mouse
+sequence when mixing buffered and timed reads. After switching to a single
+timed reader, it verified keyboard and click updates and terminal restoration.
+A second PTY case verified a batched click, shortcut and Escape. Windows
+and deployed native execution remain unverified.
