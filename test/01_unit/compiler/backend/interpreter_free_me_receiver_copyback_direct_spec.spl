@@ -1,0 +1,66 @@
+# Ordinary source entry for the self-hosted backend interpreter.
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# doc/08_tracking/bug/backend_interp_free_me_fn_self_not_copied_back_2026-12-14.md
+
+use std.spec.{describe, it, expect}
+
+struct FreeMePayload:
+    x: i64
+    items: [i64]
+
+impl FreeMePayload:
+    me set_and_bump(value: i64):
+        self.x = value
+        self.items.push(value)
+        self.x = self.x + 1
+
+struct FreeMeLoader:
+    cfg: FreeMePayload
+    n: i64
+
+impl FreeMeLoader:
+    me begin(value: i64) -> i64:
+        self.n = self.n + 1
+        self.cfg.set_and_bump(value)
+        self.n
+
+fn empty_free_me_loader() -> FreeMeLoader:
+    FreeMeLoader(cfg: FreeMePayload(x: 0, items: []), n: 0)
+
+me free_me_begin(self: FreeMeLoader, value: i64) -> i64:
+    self.begin(value)
+
+fn plain_fn_begin(self: FreeMeLoader, value: i64) -> i64:
+    self.begin(value)
+
+me free_me_bump(self: FreeMeLoader, value: i64) -> i64:
+    self.n = self.n + value
+    self.n
+
+var free_me_picks: i64 = 0
+
+fn free_me_pick() -> i64:
+    free_me_picks = free_me_picks + 1
+    1
+
+describe "free me receiver copy-back (direct)":
+    it "writes back a struct receiver changed by nested methods":
+        var loader = empty_free_me_loader()
+        expect(free_me_begin(loader, 8)).to_equal(1)
+        expect(loader.n).to_equal(1)
+        expect(loader.cfg.x).to_equal(9)
+        expect(loader.cfg.items).to_equal([8])
+
+    it "writes a direct self field store through a computed argument place once":
+        free_me_picks = 0
+        var loaders = [empty_free_me_loader(), empty_free_me_loader()]
+        expect(free_me_bump(loaders[free_me_pick()], 7)).to_equal(7)
+        expect(free_me_picks).to_equal(1)
+        expect(loaders[0].n).to_equal(0)
+        expect(loaders[1].n).to_equal(7)
+
+    it "does not copy a plain fn self parameter back to its caller":
+        var loader = empty_free_me_loader()
+        expect(plain_fn_begin(loader, 8)).to_equal(1)
+        expect(loader.n).to_equal(0)
+        expect(loader.cfg.x).to_equal(0)

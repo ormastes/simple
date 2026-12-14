@@ -143,9 +143,8 @@ fn interp_copyout_pin_candidate(e: HirExpr) -> bool:
         case HirExprKind.Field(_, _, _): true
         case _: false
 
-fn interp_copyout_struct_receiver(mutable_method: bool, name: text, value: Value) -> bool:
-    # HIR carries the me flag on the function, not the implicit self parameter.
-    if not mutable_method or (name != "self" and name != "me"):
+fn interp_copyout_struct_receiver(name: text, value: Value) -> bool:
+    if name != "self" and name != "me":
         return false
     match value:
         case Value.Struct(_, _): true
@@ -186,8 +185,13 @@ fn interp_copyout_prepin_needed(e: HirExpr) -> bool:
     false
 
 fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
-    if fn_.is_method and fn_.is_mutable and not fn_.is_static:
-        return true
+    if fn_.is_mutable and not fn_.is_static:
+        if fn_.is_method:
+            return true
+        if fn_.params.len() > 0:
+            val first_name = fn_.params[0].name
+            if first_name == "self" or first_name == "me":
+                return true
     for p in fn_.params:
         if interp_copyout_param_eligible(p):
             return true
@@ -803,8 +807,9 @@ impl InterpreterBackendImpl:
             # Env is name-keyed (iteration 21, target (a)); HirParam.name is
             # reliable while param.symbol is a corrupt looked-up handle.
             ctx.env.define(param.name, value)
-            if i == 0 and i < n_args and fn_.is_method and not fn_.is_static:
-                copy_receiver = interp_copyout_struct_receiver(fn_.is_mutable, param.name, value)
+            # HIR carries me on the function for implicit and explicit receivers.
+            if i == 0 and i < n_args and fn_.is_mutable and not fn_.is_static:
+                copy_receiver = interp_copyout_struct_receiver(param.name, value)
                 if copy_receiver:
                     # A non-source binding scoped to this frame authorizes self stores.
                     ctx.env.define("<me:struct>", Value.Bool(true))
