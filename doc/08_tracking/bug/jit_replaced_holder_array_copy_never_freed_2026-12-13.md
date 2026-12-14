@@ -70,3 +70,41 @@ sum adjusted to 199,990,000. It retained 32,768 bytes and peaked at
 59,704 KiB RSS. Four focused MIR checks and two Simple examples passed.
 The probe linked the compiler library directly with exported runtime
 symbols. The separate shared-library link exceeded the disk quota.
+
+## 2026-12-14 — Real-binary check and residual holder shapes
+
+Re-measured through the seed CLI (`simple run --mode=jit`), not the
+compiler-library harness. Seed built from `87a02954c01` (release/1.0.0, no
+local change), sha256 prefix `4d35634bf19c3b95`; "before" is `seed_arrfix`
+(`a3382e8eeae`, sha256 prefix `f095f11ba7d72ba4`). `/usr/bin/time %M`, 4,096
+elements:
+
+| probe (holder shape) | iterations | before JIT | after JIT | interpreter | output |
+|---|---|---|---|---|---|
+| w1: `st = S(buf: b, n: i)` local value struct | 65,536 | 2,140,352 KB | 35,428 KB | 34,356 KB | equal |
+| h_tempdead_big: `proj(S(buf: b, n: i))` | 20,000 | 674,892 KB | 32,756 KB | 30,132 KB | equal |
+| `st.buf = b` direct field store | 65,536 | 31,856 KB | 31,656 KB | 34,708 KB | equal |
+| `o = O(s: S(buf: b, n: i), k: i)` nested struct | 65,536 | 2,144,412 KB | 2,143,896 KB | 34,772 KB | equal |
+| `c = C(buf: b, n: i)` class holder | 65,536 | 2,140,536 KB | 2,140,112 KB | 34,420 KB | equal |
+| `h = b` plain array local | 65,536 | 2,136,008 KB | 2,135,540 KB | 34,388 KB | equal |
+
+The two reported shapes stay fixed. The release covers only a single
+value-struct local whose literal directly holds a scalar-array snapshot. The
+last three rows still leak one buffer per iteration. Freeing them needs an
+ownership decision that the snapshot guard does not cover:
+
+- A nested value struct requires recursive owned-field release through the
+  outer literal.
+- A class requires refcount or uniqueness proof for the object.
+- A plain local requires block-release-style escape proof for a reassigned
+  array local.
+
+Use-after-free probes matched the interpreter: an alias taken before
+replacement (`t = st`), `keep.push(st.buf)`, `hs.push(st)`, a closure over
+`st`, and a callee returning `s.buf`. `rv2`-`rv5`, `n_sem` and `n_dead`
+produce byte-identical JIT output before and after. Their known interpreter
+differences predate this fix. The `stored_array_values`, `holder_snapshot_escape`
+and `holder_scalar_projection` specs pass. `backend/stored_array_value_semantics_spec`
+fails identically on both seeds, because its subprocess output is missing in a
+worktree without `bin/simple`. `cargo test` was not rerun here because the
+shared disk dropped below 15 GB. The seed is not redeployed.
