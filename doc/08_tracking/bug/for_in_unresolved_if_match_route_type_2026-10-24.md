@@ -1,6 +1,8 @@
 # for_in_unresolved_if_match_route_type
 
-Status: wait-verify (workaround retired; unit specs pass, native Stage-3 verification pending). Found in Phase-3 run-11 (8ab7cd693d8) MIR stage.
+Status: closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
+
+> Historical note: previously `wait-verify (workaround retired; unit specs pass, native Stage-3 verification pending)`. Found in Phase-3 run-11 (8ab7cd693d8) MIR stage.
 
 Symptom: for-in over non-array iterables unsupported (#143), collection mir type I64 (driver_source_pipeline_loading.spl:568,577,654): 'val route = if..: match..Ok(v): v else: call()' initializer type unresolved, so route.* fields are I64.
 

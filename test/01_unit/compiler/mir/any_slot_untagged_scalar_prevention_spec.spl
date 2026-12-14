@@ -1,0 +1,75 @@
+# Prevention spec for any_slot_holds_untagged_scalar_2026-08-05.
+# Guards scalar boxing and tagged RuntimeValue decoding across Any-typed
+# locals, parameters, returns, and re-assignments in both execution and MIR.
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_serialization.{serialize_mir_module}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_any_prevention_mir(source: text, name: text) -> text:
+    val filename = "any_slot_prevention_" + name + ".spl"
+    val module = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    serialize_mir_module(mir)
+
+fn pass_any(x: Any) -> Any:
+    x
+
+fn make_any_int(x: i64) -> Any:
+    x
+
+fn make_any_bool(b: bool) -> Any:
+    b
+
+fn make_any_float(f: f64) -> Any:
+    f
+
+describe "any slot untagged scalar prevention":
+    it "preserves scalar equality, inequality, and reverse equality on Any slots":
+        val b_true: Any = true
+        val b_false: Any = false
+        val i_neg: Any = -42
+        val i_zero: Any = 0
+        val f_val: Any = 12.5
+        expect(b_true == true).to_equal(true)
+        expect(b_false == false).to_equal(true)
+        expect(b_true != false).to_equal(true)
+        expect(i_neg == -42).to_equal(true)
+        expect(-42 == i_neg).to_equal(true)
+        expect(i_zero == 0).to_equal(true)
+        expect(f_val == 12.5).to_equal(true)
+        expect(12.5 == f_val).to_equal(true)
+        expect(make_any_bool(true) == true).to_equal(true)
+        expect(make_any_int(-42) == -42).to_equal(true)
+        expect(make_any_float(12.5) == 12.5).to_equal(true)
+        expect(pass_any(false) == false).to_equal(true)
+
+    it "renders scalar Any locals and reassigned vars via to_text":
+        var slot: Any = true
+        expect(slot.to_text()).to_equal("true")
+        slot = false
+        expect(slot.to_text()).to_equal("false")
+        slot = 42
+        expect(slot.to_text()).to_equal("42")
+        slot = 10.0
+        expect(slot.to_text()).to_equal("10.0")
+        slot = "ok"
+        expect(slot.to_text()).to_equal("ok")
+
+    it "emits RuntimeValue boxing and tagged eq/to_string in MIR for mixed Any boundaries":
+        val mir = lower_any_prevention_mir(
+            "fn f(p: Any) -> text:\n    var v: Any = 7\n    v = 9\n    if p == 9 and v == 9:\n        return v.to_text()\n    p.to_text()\n",
+            "mixed"
+        )
+        expect(mir).to_contain("rt_value_int_wide")
+        expect(mir).to_contain("rt_native_eq")
+        expect(mir).to_contain("rt_value_to_string")

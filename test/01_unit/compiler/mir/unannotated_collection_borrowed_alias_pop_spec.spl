@@ -1,0 +1,96 @@
+"""Prevention for residual `&T` field and list-alias collection `.pop()` cases.
+
+Companion to `test/01_unit/compiler/mir/unannotated_collection_pop_spec.spl`
+for `mir_unannotated_collection_element_type_lost_2026_10_20`: verifies that
+borrowed `&T` struct/class array fields (matching `route_capability_scope.spl`),
+list aliases (`var alias = xs; alias.pop()`), and unannotated `coordinator.spl`
+worklist literals lower through `rt_array_pop` + `rt_is_some` without
+unresolved-method errors, while mixed-type unannotated literals fail closed.
+"""
+# @req REQ-MIR-COLLECTION-ELEM
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLowering/provider_metadata.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+struct LoweredMir:
+    errors: [text]
+    ir_text: text
+
+fn lower_to_mir_text(src: text, tag: text) -> LoweredMir:
+    val filename = "ucb_" + tag + ".spl"
+    val parsed = parse_full_frontend(src, filename, filename, Logger(level: 0))
+    var hl = HirLowering.with_filename(filename)
+    val hir = hl.lower_module(parsed)
+    var ml = MirLowering.new(hir.symbols)
+    val mir = ml.lower_module(hir)
+    var errors: [text] = []
+    for e in hl.errors:
+        errors.push("hir: " + e.message)
+    for e in ml.errors:
+        if e.fatal:
+            errors.push("mir: " + e.message)
+    var ir_text = ""
+    for func in mir.functions.values():
+        ir_text = ir_text + serialize_mir_function(func)
+    LoweredMir(errors: errors, ir_text: ir_text)
+
+fn count_substr(haystack: text, needle: text) -> i64:
+    haystack.split(needle).len() - 1
+
+describe "borrowed &T field and list-alias collection pop lowering":
+    it "lowers .pop().unwrap() on a &Class struct-array field":
+        val src = (
+            "struct Cap:\n    descriptor: i64\n\n" +
+            "class Scope:\n    capabilities: [Cap]\n\n" +
+            "fn transfer_last(scope: &Scope) -> i64:\n" +
+            "    val capability = scope.capabilities.pop().unwrap()\n" +
+            "    capability.descriptor\n"
+        )
+        val res = lower_to_mir_text(src, "ref_class_field")
+        expect(res.errors).to_equal([])
+        expect(count_substr(res.ir_text, "rt_array_pop")).to_equal(1)
+        expect(count_substr(res.ir_text, "rt_is_some")).to_equal(1)
+
+    it "lowers .pop() ?? default on a &Struct text-array field":
+        val src = (
+            "struct Boxed:\n    items: [text]\n\n" +
+            "fn take_text(b: &Boxed) -> text:\n" +
+            "    b.items.pop() ?? \"\"\n"
+        )
+        val res = lower_to_mir_text(src, "ref_struct_field")
+        expect(res.errors).to_equal([])
+        expect(count_substr(res.ir_text, "rt_array_pop")).to_equal(1)
+        expect(count_substr(res.ir_text, "rt_is_some")).to_equal(1)
+
+    it "preserves element type across list aliases of unannotated literals":
+        val src = (
+            "fn alias_text(x: text) -> text:\n" +
+            "    var pending = [x]\n" +
+            "    var alias = pending\n" +
+            "    alias.pop() ?? \"\"\n\n" +
+            "fn alias_int(a: i64, b: i64) -> i64:\n" +
+            "    var nums = [a, b]\n" +
+            "    var alias = nums\n" +
+            "    alias.pop().unwrap()\n"
+        )
+        val res = lower_to_mir_text(src, "list_alias")
+        expect(res.errors).to_equal([])
+        expect(count_substr(res.ir_text, "rt_array_pop")).to_equal(2)
+        expect(count_substr(res.ir_text, "rt_is_some")).to_equal(2)
+
+    it "fails closed when popping an unannotated heterogeneous literal":
+        val src = (
+            "fn mixed(a: i64, s: text) -> i64:\n" +
+            "    var xs = [a, s]\n" +
+            "    xs.pop()\n    0\n"
+        )
+        val res = lower_to_mir_text(src, "mixed_fail_closed")
+        expect(res.errors.len()).to_be_greater_than(0)

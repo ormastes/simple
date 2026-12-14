@@ -95,6 +95,8 @@ use compiler.driver.driver_hir_pipeline_support.{
 }
 use compiler.driver.driver_hir_pipeline_passes.{
     run_typecheck_warn_pass,
+    run_fn_value_typecheck_gate_pass,
+    collect_streaming_module_typecheck_receipt_v1,
     run_safety_warn_pass,
     run_any_escape_pass,
     run_enum_contract_pass, run_representation_manifest_pass,
@@ -283,12 +285,14 @@ var _streaming_miss_interface_applied_v1: bool = false
 var _streaming_miss_cache_stored_v1: bool = false
 var _streaming_miss_dropped_bodies_v1: i64 = 0
 var _streaming_miss_rep_receipt_v1: HirTypecheckReceiptV1? = None
+var _streaming_miss_tc_receipt_v1: HirTypecheckReceiptV1? = None
 
 fn _streaming_miss_residency_reset_v1():
     _streaming_miss_interface_applied_v1 = false
     _streaming_miss_cache_stored_v1 = false
     _streaming_miss_dropped_bodies_v1 = 0
     _streaming_miss_rep_receipt_v1 = None
+    _streaming_miss_tc_receipt_v1 = None
 
 fn driver_streaming_representation_bind_scoped_v1(
     contexts: Dict<text, RepresentationSourceContextV1>,
@@ -325,6 +329,28 @@ fn driver_streaming_representation_receipt_scoped_v1(
         if not paused or not owned or not ended:
             eprint("[hir-loop-scope] WARNING representation-receipt promotion failed (paused={paused} owned={owned} ended={ended}); recomputing UNSCOPED: module={name}")
             receipt = collect_module_representation_receipt_v1(name, module, strictness)
+    receipt
+
+fn driver_streaming_typecheck_receipt_scoped_v1(
+    ctx: CompileContext,
+    name: text,
+    module: HirModule,
+    project_modules: Dict<text, HirModule>
+) -> HirTypecheckReceiptV1:
+    val receipt_scoped: bool = driver_hir_loop_aux_scope_begin_v1("typecheck-receipt", name)
+    var receipt: HirTypecheckReceiptV1 = collect_streaming_module_typecheck_receipt_v1(
+        ctx, name, module, project_modules)
+    if receipt_scoped:
+        val paused = transient_scope_pause()
+        val owned = paused and transient_promote(receipt) and
+            transient_promote(receipt.messages) and
+            transient_promote(receipt.warnings) and
+            transient_promote(receipt.errors)
+        val ended = transient_scope_end()
+        if not paused or not owned or not ended:
+            eprint("[hir-loop-scope] WARNING typecheck-receipt promotion failed (paused={paused} owned={owned} ended={ended}); recomputing UNSCOPED: module={name}")
+            receipt = collect_streaming_module_typecheck_receipt_v1(
+                ctx, name, module, project_modules)
     receipt
 
 fn driver_streaming_layout_projection_v1(
@@ -756,6 +782,7 @@ impl CompilerDriver:
         var miss_cache_stored = false
         var miss_dropped_bodies: i64 = 0
         var miss_rep_receipt: HirTypecheckReceiptV1? = None
+        var miss_tc_receipt: HirTypecheckReceiptV1? = None
         if interface_only:
             var miss_warnings: [text] = []
             var miss_has_fatal = false
@@ -786,6 +813,8 @@ impl CompilerDriver:
                 hir_module.representation_declarations = rep_decls
                 miss_rep_receipt = Some(collect_module_representation_receipt_v1(
                     source.module_name, hir_module, self.ctx.assurance_policy.strictness))
+                miss_tc_receipt = Some(collect_streaming_module_typecheck_receipt_v1(
+                    self.ctx, source.module_name, hir_module, {}))
                 # Drop bodies only once the cache holds them: the claim loop's
                 # reload (hir_cache_reload_body_v1) has no re-lower fallback.
                 if miss_cache_stored:
@@ -828,6 +857,17 @@ impl CompilerDriver:
             driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
             val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
             return Err("HIR representation receipt ownership promotion failed for {source.path}")
+        var tc_receipt_owned = true
+        if val Some(tc_receipt) = miss_tc_receipt:
+            tc_receipt_owned = rt_transient_heap_promote(miss_tc_receipt) and
+                rt_transient_heap_promote(tc_receipt) and
+                rt_transient_heap_promote(tc_receipt.messages) and
+                rt_transient_heap_promote(tc_receipt.warnings) and
+                rt_transient_heap_promote(tc_receipt.errors)
+        if not tc_receipt_owned:
+            driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
+            val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
+            return Err("HIR typecheck receipt ownership promotion failed for {source.path}")
         if not lowering.promote_diagnostics_transient_owner():
             driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
             val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
@@ -860,6 +900,7 @@ impl CompilerDriver:
         _streaming_miss_cache_stored_v1 = miss_cache_stored
         _streaming_miss_dropped_bodies_v1 = miss_dropped_bodies
         _streaming_miss_rep_receipt_v1 = miss_rep_receipt
+        _streaming_miss_tc_receipt_v1 = miss_tc_receipt
         Ok(hir_module)
 
     me lower_streaming_hir_shard_transaction_v1(
@@ -1015,6 +1056,10 @@ impl CompilerDriver:
                 source.module_name, module, self.ctx.assurance_policy.strictness)
             for message in representation_receipt.warnings: warnings.push(message)
             for message in representation_receipt.errors: errors.push(message)
+            val tc_receipt = collect_streaming_module_typecheck_receipt_v1(
+                self.ctx, source.module_name, module, {})
+            for message in tc_receipt.warnings: warnings.push(message)
+            for message in tc_receipt.errors: errors.push(message)
         # One complete-body encode per registered module, shared by the parser
         # transaction store and the body archive below (both run in this same
         # owned scope, on the same unchanged module). Before, each publication
@@ -1684,6 +1729,7 @@ impl CompilerDriver:
             var hir_module: HirModule = nil
             var hir_cache_stored: bool = hir_stream_cached.is_some()
             var miss_prebound_receipt: HirTypecheckReceiptV1? = None
+            var miss_prebound_tc_receipt: HirTypecheckReceiptV1? = None
             var hir_stream_body_dropped = false
             if hir_stream_cached.is_some():
                 self.capture_native_parsed_objectless_v1(hir_cache_last_parser_objectless(), source)
@@ -1834,6 +1880,7 @@ impl CompilerDriver:
                 val miss_dropped_bodies = _streaming_miss_dropped_bodies_v1
                 hir_stream_body_dropped = miss_interface_applied and miss_cache_stored
                 miss_prebound_receipt = _streaming_miss_rep_receipt_v1
+                miss_prebound_tc_receipt = _streaming_miss_tc_receipt_v1
                 _streaming_miss_residency_reset_v1()
                 if miss_interface_applied:
                     if miss_cache_stored:
@@ -1862,6 +1909,19 @@ impl CompilerDriver:
                 if hir_stream_terminal_due and not hir_shard_finish(source.path, "FAILED", false):
                     hir_shard_guard_block("representation diagnostic receipt publication failed")
                     self.ctx.add_error("representation diagnostic receipt publication failed")
+                return false
+            val tc_receipt = if miss_prebound_tc_receipt.?:
+                miss_prebound_tc_receipt.unwrap()
+            elif not hir_stream_interface_only:
+                driver_streaming_typecheck_receipt_scoped_v1(
+                    self.ctx, source.module_name, hir_module, phase_hir_modules)
+            else:
+                HirTypecheckReceiptV1(messages: [], warnings: [], errors: [])
+            publish_module_typecheck_receipt_v1(self.ctx, tc_receipt)
+            if tc_receipt.errors.len() > 0:
+                if hir_stream_terminal_due and not hir_shard_finish(source.path, "FAILED", false):
+                    hir_shard_guard_block("typecheck diagnostic receipt publication failed")
+                    self.ctx.add_error("typecheck diagnostic receipt publication failed")
                 return false
             if not driver_hir_mem_snapshot(
                 "hir-post-diagnostics", source_index, source.path,
@@ -3070,6 +3130,10 @@ impl CompilerDriver:
             while tcw_idx < tc_warnings.len():
                 log_warn(tc_warnings[tcw_idx], diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                 tcw_idx = tcw_idx + 1
+        else:
+            log_phase("phase3:hir:typecheck_fn_value:start", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            val fn_value_diags = run_fn_value_typecheck_gate_pass(self.ctx, phase_hir_modules)
+            log_phase("phase3:hir:typecheck_fn_value:done diags={fn_value_diags.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
 
         # Profile-gated unsafe-context pass. Advisory remains log-only; robust
         # warns; critical fails the build — unless SIMPLE_ASSURANCE_WARNING_PHASE

@@ -1,0 +1,67 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR lowering: nested record nil-copy guard prevention
+
+Prevention spec for `BUG-NATIVE-NESTED-STRUCT-NIL-COPY-20261016`:
+Verifies that by-value copying of a record containing a nested record
+(`copy_struct_value_recursive` via `MirLowering`) lowers through the
+absence/tag/none guard (`structcopy_tagcheck` -> `structcopy_nonecheck` ->
+`structcopy_present` -> `structcopy_merge`) without dereferencing a null or
+tagged-nil carrier, and preserves `has_inner == false` at runtime.
+"""
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+
+struct PrevInner:
+    kind: i64
+    id: i64
+
+struct PrevOuter:
+    has_inner: bool
+    inner: PrevInner
+    label: text
+
+fn prev_copy_outer(o: PrevOuter) -> PrevOuter:
+    o
+
+describe "nested record nil-copy guard prevention":
+    it "emits absence + tagcheck + nonecheck guards for nested record by-value copy":
+        val src = "struct Inner:\n" +
+            "    kind: i64\n" +
+            "    id: i64\n\n" +
+            "struct Outer:\n" +
+            "    has_inner: bool\n" +
+            "    inner: Inner\n\n" +
+            "fn copy_outer(o: Outer) -> Outer:\n" +
+            "    o\n"
+        val parsed = parse_full_frontend(src, "nested_nil_prev.spl", "nested_nil_prev", Logger(level: 0))
+        var hl = HirLowering.with_filename("nested_nil_prev.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+        var ml = MirLowering.new(hir.symbols)
+        val mir = ml.lower_module(hir)
+        expect(ml.errors.len()).to_equal(0)
+        var found = false
+        for function in mir.functions.values():
+            if function.name == "copy_outer" or function.name.ends_with(".copy_outer"):
+                found = true
+                val text_mir = serialize_mir_function(function)
+                expect(text_mir).to_contain("structcopy_tagcheck")
+                expect(text_mir).to_contain("structcopy_nonecheck")
+                expect(text_mir).to_contain("structcopy_present")
+                expect(text_mir).to_contain("structcopy_merge")
+        expect(found).to_equal(true)
+
+    it "preserves absent nested payload flags across by-value record copy":
+        val o = PrevOuter(has_inner: false, inner: PrevInner(kind: 0, id: 0), label: "ok")
+        val dup = prev_copy_outer(o)
+        expect(dup.has_inner).to_equal(false)
+        expect(dup.inner.kind).to_equal(0)
+        expect(dup.inner.id).to_equal(0)
+        expect(dup.label).to_equal("ok")

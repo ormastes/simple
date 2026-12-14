@@ -51,32 +51,50 @@ fn copy_probe_target(function: MirFunction, input_word: i64) -> MirBlock:
         match local.kind:
             case LocalKind.Arg(0): words[local.id.id] = input_word
             case _: ()
-    var selected = -1
-    for block in function.blocks:
-        if block.id.id != function.entry_block.id: continue
-        for instruction in block.instructions:
-            match instruction.kind:
-                case MirInstKind.Const(dest, MirConstValue.Int(value), _): words[dest.id] = value
-                case MirInstKind.Const(dest, MirConstValue.Zero, _): words[dest.id] = 0
-                case MirInstKind.Bitcast(dest, source, _): words[dest.id] = copy_probe_word(source, words)
-                case MirInstKind.BinOp(dest, op, left, right):
-                    val a = copy_probe_word(left, words)
-                    val b = copy_probe_word(right, words)
-                    match op:
-                        case MirBinOp.Ne: words[dest.id] = if a != b: 1 else: 0
-                        case MirBinOp.BitAnd: words[dest.id] = a & b
-                        case _: panic("unexpected copy guard operation")
-                case MirInstKind.GetField(_, _, _): panic("record read before absence guard")
-                case MirInstKind.Aggregate(_, _, _): panic("record allocation before absence guard")
-                case MirInstKind.Alloc(_, _) | MirInstKind.Store(_, _): ()
-                case _: panic("unexpected copy guard instruction")
-        match block.terminator:
-            case MirTerminator.If(condition, present, absent):
-                selected = if copy_probe_word(condition, words) != 0: present.id else: absent.id
-            case _: panic("record copy entry does not branch")
-    for block in function.blocks:
-        if block.id.id == selected: return block
-    panic("record guard destination missing")
+    var current_id = function.entry_block.id
+    var hops = 0
+    while hops < 4:
+        var found_block = false
+        for block in function.blocks:
+            if block.id.id != current_id: continue
+            found_block = true
+            for instruction in block.instructions:
+                match instruction.kind:
+                    case MirInstKind.Const(dest, MirConstValue.Int(value), _): words[dest.id] = value
+                    case MirInstKind.Const(dest, MirConstValue.Zero, _): words[dest.id] = 0
+                    case MirInstKind.Bitcast(dest, source, _): words[dest.id] = copy_probe_word(source, words)
+                    case MirInstKind.BinOp(dest, op, left, right):
+                        val a = copy_probe_word(left, words)
+                        val b = copy_probe_word(right, words)
+                        match op:
+                            case MirBinOp.Ne: words[dest.id] = if a != b: 1 else: 0
+                            case MirBinOp.Eq: words[dest.id] = if a == b: 1 else: 0
+                            case MirBinOp.BitAnd: words[dest.id] = a & b
+                            case _: panic("unexpected copy guard operation")
+                    case MirInstKind.GetField(_, _, _): panic("record read before absence guard")
+                    case MirInstKind.Aggregate(_, _, _): panic("record allocation before absence guard")
+                    case MirInstKind.Alloc(_, _) | MirInstKind.Store(_, _): ()
+                    case _: panic("unexpected copy guard instruction")
+            var selected = -1
+            match block.terminator:
+                case MirTerminator.If(condition, present, absent):
+                    selected = if copy_probe_word(condition, words) != 0: present.id else: absent.id
+                case _: panic("record copy guard block does not branch")
+            var next_is_tagcheck = false
+            for target_block in function.blocks:
+                if target_block.id.id == selected:
+                    if (target_block.label ?? "") == "structcopy_tagcheck":
+                        next_is_tagcheck = true
+                    else:
+                        return target_block
+            if not next_is_tagcheck:
+                panic("record guard destination missing")
+            current_id = selected
+            hops = hops + 1
+            break
+        if not found_block:
+            panic("record guard block missing")
+    panic("record guard exceeded hop limit")
 
 fn copy_probe_nil_word(function: MirFunction) -> i64:
     # The only integer constant in the guard comes from the real NilLit owner.

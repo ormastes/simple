@@ -1,6 +1,6 @@
 # Failed exclusive pin creation deletes another reader lease
 
-Status: wait-verify (2026-12-08 ARM64: `shared_generation_publication_spec.spl` 2/14 under seed `bin/local/simple` due to seed-interpreter gaps `parse_i64` / `rt_file_write`; source guard present, gated on compiled/pure-Simple runtime). Severity: P1.
+Status: wait-verify (2026-12-14 rc-74 LLVM native pin-collision probe PASS exit=0 `SHARED_GEN_COLLISION_OK`, 11:29.98 / 1924616 kB RSS; `shared_generation_publication_spec.spl` still 2/14 under host seed `bin/simple --mode=interpreter` due to seed-interpreter gaps `parse_i64` / `rt_file_write`; gated on self-hosted interpreter/test runner). Severity: P1.
 
 At reviewed directory prerequisite fe67a12, shared_generation_pin_current_owned_v1
 combined failed file_create_excl with fsync failures and unconditionally deleted

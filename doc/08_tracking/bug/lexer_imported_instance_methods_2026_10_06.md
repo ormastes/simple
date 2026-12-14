@@ -1,6 +1,6 @@
 # Imported CoreLexer instance methods fail in the test generator
 
-Status: wait-verify (2026-12-08 ARM64 audit; interpreter lookups verified, Stage 2->3 native rebuild + `imported_lexer` native run pending).
+Status: closed — verified on `rc-74` (`da3618d33f`, digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`) after retiring `core_lexer_*` wrapper calls in `src/compiler/10.frontend/core/lexer.spl` and `outline_lexer.spl`; `close_evidence reproducer=test/01_unit/compiler/mir/imported_instance_method_optional_lookup_spec.spl prevention=test/01_unit/compiler/mir/declared_record_method_recovery_spec.spl`.
 Producer29f26fc8b054abc170d198d6a837b9e1d348476379266546c5c89577efa0f07a,
 sourceb4a202, generator packet six-products-b4a202-29f-j40-preparation.
 Closed compile exit1 reports disable_forced_indentation, pop_indent,
