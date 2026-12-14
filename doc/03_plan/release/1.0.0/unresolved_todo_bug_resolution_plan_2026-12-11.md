@@ -459,3 +459,14 @@ verification, 10 blocked and one deferred. The 439 TODOs include 156 open,
 The register preserves queue routing and claim history. Consult the current
 tracker before starting work. A linked bug can be fixed while its TODO still
 has separate acceptance criteria.
+
+## Plan 7 Reconciliation — Phase 3 Tool Bug-Fix and Verification Closure (2026-12-14)
+
+- **Plan document:** [plan7_phase3_tool_bugfix_verification_closure_2026-12-14.md](plan7_phase3_tool_bugfix_verification_closure_2026-12-14.md)
+- **Refreshed baseline (`release/1.0.0` @ `6e511674a830`):** `+26` commits over the `ea91105e8c77` audit snapshot (`228 open`, `10 blocked`, `627 verification_pending` incl. `2 fix-implemented-verification-pending`, `1 deferred`; `Open bugs: 228 without active TODO: 0`; TODO DB `1,185` total = `552 closed`, `350 open`, `264 blocked`, `16 in_progress`, `2 verification_pending`, `1 deferred`).
+- **Execution model:** Source-matched admitted Phase 3 self-hosted compiler (`Gate P3-0`, coordinating with `TODO 1235`), isolated per-tool executable/carrier qualification (`Gate P3-1` / `P3-2`), and §9 v2 tracking closure (`classification` + `acceptance` + `acceptance_receipts` + CU-015 `close_evidence` pairs), reserving Phase 4 (`TODO 1238`, `1223`, `1445`) strictly for final umbrella CLI assembly, release matrix, and full-workload budgets.
+- **Lane partition:**
+  - Active (`L0`–`L7`, `L9`): SCV, Build Runner, Simple Container, Simple Orchestrator, Caret Suite, Simple Compiler, Interpreter, Test Runner, and Tracking/Closure QA.
+  - Excluded (`L8` — Simple Browser): Owned concurrently by another agent (PR `#17148`, `work/browser-vulkan-beauty-agent-cli-plan-20261214`).
+- **Progress log:**
+  - `2026-12-14` Wave 0 initialized on `release/1.0.0 @ 6e511674a830` (`work/p3-tool-closure-w0-plan7-20261214`); canonical counts refreshed and Gate `P3-0` compiler admission started.
