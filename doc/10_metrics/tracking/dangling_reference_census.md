@@ -84,3 +84,15 @@ the synchronous host text convention. A temporary directory and Unicode
 filename exercised the aliases with host file operations. A wiring check
 covers the legacy exports and callers. End-to-end async project discovery
 was not exercised.
+
+## Legacy HTTP URL imports, 2026-12-15
+
+The scan on f26259faf0fe with the URL provider found 31 references
+across 21,505 files and exited 1. Only the two missing HttpUrl findings
+disappeared. A separate import probe rejected the unqualified units.url
+path. The corrected std.units.url import passed under the legacy root,
+and a scoped scan of the provider and all three consumers reported zero
+findings. The five parser examples cover original query spelling, local
+HTTP, missing authorities, unsupported schemes, ports, IPv6 framing and whitespace.
+No network request was sent. The remaining groups are native object cache
+(14), parser capability (7) and the legacy UI examples (10).
