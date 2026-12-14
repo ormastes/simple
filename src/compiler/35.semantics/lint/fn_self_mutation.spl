@@ -121,6 +121,63 @@ fn _fs_paren_delta(t: text) -> i64:
         i = i + 1
     d
 
+# Only direct fields with an unambiguous local class declaration prove
+# reference semantics. Keep imported types, aliases and type parameters unknown.
+fn _fs_local_class_fields(lines: [text]) -> Dict<text, bool>:
+    var classes: Dict<text, bool> = {}
+    var fields: Dict<text, text> = {}
+    var owner = ""
+    var member_indent = -1
+    var in_doc = false
+    for line in lines:
+        val t = line.trim()
+        if not in_doc and (t == "" or t.starts_with("#")):
+            continue
+        val triples = _fs_triple_count(t)
+        if in_doc or triples > 0:
+            if triples % 2 == 1:
+                in_doc = not in_doc
+            continue
+        val ind = _fs_indent(line)
+        if ind == 0:
+            owner = ""
+            member_indent = -1
+            val decl = _fs_decl_kind_name(t)
+            if decl != "":
+                val name = decl.substring(decl.find("::") + 2, decl.byte_len())
+                classes[name] = decl.starts_with("class::") and not classes.contains_key(name)
+                if decl.starts_with("struct::") and _fs_strip_vis(t).starts_with("struct " + name + ":"):
+                    owner = name
+            continue
+        if owner == "":
+            continue
+        if member_indent < 0:
+            member_indent = ind
+        if ind != member_indent:
+            continue
+        val field = _fs_strip_prefix(_fs_strip_prefix(_fs_strip_vis(t), "var "), "val ")
+        val key = _fs_ident_at(field, 0)
+        if key == "" or not field.starts_with(key + ":"):
+            continue
+        val annotation = field.substring(key.byte_len() + 1, field.byte_len()).trim()
+        val ty = _fs_ident_at(annotation, 0)
+        val suffix = annotation.substring(ty.byte_len(), annotation.byte_len()).trim()
+        if ty != "" and (suffix == "" or suffix.starts_with("#") or suffix.starts_with("=")):
+            fields[owner + "." + key] = ty
+    var refs: Dict<text, bool> = {}
+    for key in fields.keys():
+        val ty = fields[key]
+        if classes.contains_key(ty) and classes[ty]:
+            refs[key] = true
+    refs
+
+fn _fs_mutator_allowed(previous: text) -> bool:
+    val marker = "# lint:allow(fn_self_mutator)"
+    val comment = previous.trim()
+    if not comment.starts_with(marker + " "):
+        return false
+    comment.substring(marker.byte_len(), comment.byte_len()).trim() != ""
+
 fn _fs_is_mutator(name: text) -> bool:
     val names = "|push|pop|clear|insert|remove|set|sort|reverse|append|extend|push_front|pop_front|push_back|pop_back|truncate|resize|swap|retain|drain|dedup|fill|shift|unshift|add|discard|delete|splice|sort_by|remove_at|insert_at|take|put|update|merge|"
     names.contains("|" + name + "|")
@@ -268,6 +325,8 @@ pub fn check_fn_self_mutation_lines_kind(file_path: text, lines: [text], kinds: 
     `target_kind` ("struct", or "class" for the E1052 census) selects which
     blocks are checked; an `impl` of a type missing from `kinds` is skipped."""
     var out: [FnSelfMutationWarning] = []
+    var refs: Dict<text, bool> = {}
+    var indexed = false
     var cur_type = ""
     var cur_is_struct = false
     var in_doc = false
@@ -375,6 +434,14 @@ pub fn check_fn_self_mutation_lines_kind(file_path: text, lines: [text], kinds: 
             continue
         if p.segs == 0 or not _fs_is_mutator(p.call):
             continue
+        if line_num > 1 and _fs_mutator_allowed(lines[line_num - 2]):
+            continue
+        if target_kind == "struct" and p.segs == 1 and body.starts_with("self.") and "|set|add|update|merge|put|take|".contains("|" + p.call + "|"):
+            if not indexed:
+                refs = _fs_local_class_fields(lines)
+                indexed = true
+            if refs.contains_key(cur_type + "." + body.substring(5, p.end)):
+                continue
         val target = body.substring(0, p.end) + "." + p.call
         if bound_name:
             if _fs_returns_element(p.call):
