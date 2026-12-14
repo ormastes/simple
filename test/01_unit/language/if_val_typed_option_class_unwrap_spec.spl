@@ -22,7 +22,9 @@
 # exit status and stdout. Expected to FAIL until a seed carrying the fix is
 # deployed; do not weaken the assertions.
 use std.spec
-use std.io_runtime.{process_run, file_write, dir_create_all, env_get, env_set}
+use std.io_runtime.{file_write, file_remove, dir_create_all, env_get, getpid}
+use test.helpers.backend_mode_probe.{marked_backend_source, backend_probe_matches}
+use test.helpers.execution_intent_process_fixture.{strict_execution_fixture_v1}
 
 val COUNTER_CLASS = """class Counter:
     n: i64
@@ -43,17 +45,15 @@ fn compiler_binary() -> text:
     val configured = env_get("SIMPLE_BINARY")
     if configured == "": "bin/simple" else: configured
 
-# Run `source` through the seed's JIT lane. Strict JIT so a codegen failure
-# surfaces as a non-zero exit instead of a silent interpreter fallback.
 fn run_jit(name: text, source: text) -> (text, i64):
-    val path = work_dir() + "/" + name + ".spl"
-    assert_true(file_write(path, source))
-    env_set("SIMPLE_EXECUTION_MODE", "jit")
-    env_set("SIMPLE_JIT_STRICT_ALL", "1")
-    env_set("SIMPLE_RUST_SEED_WARNING", "0")
-    env_set("SIMPLE_TIMEOUT_SECONDS", "0")
-    val ran = process_run(compiler_binary(), ["run", path])
-    (ran[0].trim(), ran[2])
+    val path = work_dir() + "/{name}_{getpid()}.spl"
+    assert_true(file_write(path, marked_backend_source(source, "jit")))
+    val (out, _err, rc) = strict_execution_fixture_v1(["run", "--mode=jit", path], "jit",
+        "0", backend_strict: "1", executable_override: compiler_binary())
+    file_remove(path)
+    val normalized = out.replace("\r\n", "\n")
+    assert_true(backend_probe_matches(normalized, "jit"))
+    (normalized.substring("backend=jit\n".len()).trim(), rc)
 
 describe "if val unwrap of an explicitly typed Option<T> subject (seed JIT)":
     it "reads a field through an annotated Option<Class> local":

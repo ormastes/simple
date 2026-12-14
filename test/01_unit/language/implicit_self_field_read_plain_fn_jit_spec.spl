@@ -10,11 +10,13 @@
 # case runs a fixture through the compiler binary in JIT mode and asserts
 # stdout/exit code. The binary is `SIMPLE_BINARY` or `bin/simple`.
 use std.spec
-use std.io_runtime.{process_run, file_write, dir_create_all, env_get, env_set}
+use std.io_runtime.{file_write, file_remove, dir_create_all, env_get, getpid}
+use test.helpers.backend_mode_probe.{marked_backend_source, backend_probe_matches}
+use app.io.process_ops.{process_run_bounded}
 use std.env.platform.{get_temp_dir}
 
 # get_temp_dir (TMPDIR -> TMP -> TEMP -> LOCALAPPDATA) replaces the old
-# `TMPDIR ?? "/tmp"` fallback: the fixtures are run through process_run, which
+# `TMPDIR ?? "/tmp"` fallback: the fixtures are run through a child process, which
 # passes the path raw to the child binary, and a bare MSYS "/tmp" does not
 # exist for a Windows child (Cannot read ... os error 3).
 fn work_dir() -> text:
@@ -22,33 +24,38 @@ fn work_dir() -> text:
     dir_create_all(dir)
     dir
 
-fn run_jit(name: text, source: text) -> (text, i64):
-    val path = work_dir() + "/" + name + ".spl"
-    assert_true(file_write(path, source))
-    env_set("SIMPLE_EXECUTION_MODE", "jit")
-    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+fn run_jit(name: text, source: text, enters_main: bool = true) -> (text, text, i64):
+    val path = work_dir() + "/{name}_{getpid()}.spl"
+    val fixture = if enters_main: marked_backend_source(source, "jit") else: source
+    assert_true(file_write(path, fixture))
     val configured = env_get("SIMPLE_BINARY")
     val bin = if configured == "": "bin/simple" else: configured
-    val ran = process_run(bin, ["run", path])
-    (ran.0.trim(), ran.2)
+    val (out, err, rc) = process_run_bounded(bin, ["run", "--mode=jit", path], 90000, 131072)
+    file_remove(path)
+    if not enters_main:
+        return (out.trim(), err, rc)
+    val normalized = out.replace("\r\n", "\n")
+    assert_true(backend_probe_matches(normalized, "jit"))
+    (normalized.substring("backend=jit\n".len()).trim(), err, rc)
 
 describe "implicit self field read in a plain fn method (JIT lane)":
     it "resolves the bare read to the receiver field":
         # Doc repro: must print code=4 and exit 0.
-        val (out, rc) = run_jit("plain_fn_read", "class Box:\n    kind: text\n\n    fn code() -> i64:\n        if kind == \"a\":\n            4\n        else:\n            1\n\nfn main() -> i64:\n    val b = Box(kind: \"a\")\n    print \"code={{b.code()}}\"\n    0\n")
+        val (out, _err, rc) = run_jit("plain_fn_read", "class Box:\n    kind: text\n\n    fn code() -> i64:\n        if kind == \"a\":\n            4\n        else:\n            1\n\nfn main() -> i64:\n    val b = Box(kind: \"a\")\n    print \"code={{b.code()}}\"\n    0\n")
         assert_equal(rc, 0)
         assert_equal(out, "code=4")
 
     it "takes the else branch when the field does not match":
-        val (out, rc) = run_jit("plain_fn_read_else", "class Box:\n    kind: text\n\n    fn code() -> i64:\n        if kind == \"a\":\n            4\n        else:\n            1\n\nfn main() -> i64:\n    val b = Box(kind: \"z\")\n    print \"code={{b.code()}}\"\n    0\n")
+        val (out, _err, rc) = run_jit("plain_fn_read_else", "class Box:\n    kind: text\n\n    fn code() -> i64:\n        if kind == \"a\":\n            4\n        else:\n            1\n\nfn main() -> i64:\n    val b = Box(kind: \"z\")\n    print \"code={{b.code()}}\"\n    0\n")
         assert_equal(rc, 0)
         assert_equal(out, "code=1")
 
     it "resolves the bare read in a me method the same way":
-        val (out, rc) = run_jit("me_method_read", "class Counter:\n    score: i64\n\n    me fn bump() -> i64:\n        score + 1\n\nfn main() -> i64:\n    val c = Counter(score: 41)\n    print \"score={{c.bump()}}\"\n    0\n")
+        val (out, _err, rc) = run_jit("me_method_read", "class Counter:\n    score: i64\n\n    me fn bump() -> i64:\n        score + 1\n\nfn main() -> i64:\n    val c = Counter(score: 41)\n    print \"score={{c.bump()}}\"\n    0\n")
         assert_equal(rc, 0)
         assert_equal(out, "score=42")
 
     it "still fails closed on a genuinely unknown name in a method":
-        val (_out, rc) = run_jit("unknown_name_guard", "class C:\n    x: i64\n\n    fn f() -> i64:\n        y\n\nfn main() -> i64:\n    val c = C(x: 1)\n    print \"r={{c.f()}}\"\n    0\n")
+        val (_out, err, rc) = run_jit("unknown_name_guard", "class C:\n    x: i64\n\n    fn f() -> i64:\n        y\n\nfn main() -> i64:\n    val c = C(x: 1)\n    print \"r={{c.f()}}\"\n    0\n", false)
         assert_not_equal(rc, 0)
+        assert_true(err.contains("'y'") or err.contains("`y`"))

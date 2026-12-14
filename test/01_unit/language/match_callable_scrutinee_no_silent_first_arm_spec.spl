@@ -15,7 +15,8 @@
 # (enum_param_rejects_callable_value_spec.spl), and this spec pins the
 # match-arm check itself.
 use std.spec
-use std.io_runtime.{process_run, file_write, dir_create_all, env_get, env_set}
+use std.io_runtime.{file_write, dir_create_all, env_get}
+use test.helpers.execution_intent_process_fixture.{strict_execution_fixture_v1}
 
 fn work_dir() -> text:
     val tmp = env_get("TMPDIR")
@@ -27,13 +28,22 @@ fn work_dir() -> text:
 fn run_interp(name: text, source: text) -> (text, text, i64):
     val path = work_dir() + "/" + name + ".spl"
     assert_true(file_write(path, source))
-    env_set("SIMPLE_EXECUTION_MODE", "interpret")
-    env_set("SIMPLE_RUST_SEED_WARNING", "0")
-    env_set("SIMPLE_TIMEOUT_SECONDS", "0")
-    val configured = env_get("SIMPLE_BINARY")
+    val configured = env_get("SIMPLE_BINARY") ?? ""
     val bin = if configured == "": "bin/simple" else: configured
-    val ran = process_run(bin, ["run", path])
-    (ran[0].trim(), ran[1], ran[2])
+    val (out, err, rc) = strict_execution_fixture_v1(["run", "--mode=interpreter", path],
+        "interpreter", "0", executable_override: bin)
+    assert_true(confirmed_interpreter_receipt(err))
+    (out.trim(), err, rc)
+
+fn confirmed_interpreter_receipt(stderr: text) -> bool:
+    stderr.replace("\r\n", "\n").split("\n").contains(
+        "simple_execution_mode_v1 requested=interpreter actual=interpreter fallback=false")
+
+describe "Match scrutinee interpreter engine control":
+    it "requires an exact interpreter receipt for the scrutinee probe":
+        assert_true(confirmed_interpreter_receipt("simple_execution_mode_v1 requested=interpreter actual=interpreter fallback=false\r\n"))
+        assert_false(confirmed_interpreter_receipt("simple_execution_mode_v1 requested=jit actual=interpreter fallback=true\n"))
+        assert_false(confirmed_interpreter_receipt("diagnostic: simple_execution_mode_v1 requested=interpreter actual=interpreter fallback=false\n"))
 
 describe "match on a constructor/function scrutinee":
     it "refuses a constructor value instead of taking the first arm":
