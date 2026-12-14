@@ -26,6 +26,20 @@ Use a single sequential interpreter selection without caching, session
 sharing or a daemon. The entry does not change resource limits. The V1
 configuration check rejects unresolved worker caps.
 
+## Worker wall timeout
+
+The V4 clock starts with the provider request. The runner must observe the
+single-file worker exit strictly before its deadline. Startup, test execution
+and result writing share that budget. Diagnostic draining and cleanup can
+finish later. A missing clock, mismatched deadline or late exit invalidates
+the result even when the process returns zero.
+
+The CLI defaults to 900 seconds. A slow test raises the minimum to 600 seconds
+and a source timeout directive can raise it further. The effective timeout
+must be 1 through 3600 seconds. Qualification should include a delayed
+worker with `--timeout=1`. Confirm that the run is interrupted and publishes
+neither case evidence nor a source revision.
+
 ## Evidence
 
 On completed execution, stdout contains one canonical SDN document with schema
