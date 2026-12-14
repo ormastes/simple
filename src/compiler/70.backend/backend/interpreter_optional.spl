@@ -254,6 +254,12 @@ impl InterpreterBackendImpl:
         Ok(backend_value_struct_v1(type_name, filled))
 
     fn eval_enum_lit(type_: HirType, variant: text, payload: HirEnumPayload?, ctx: EvalContext) -> Result<Value, BackendError>:
+        # Only an unqualified wrapper or its own declared type may use
+        # the compact Option/Result representation. Other enums can reuse
+        # these spellings at different discriminants.
+        val type_name = interp_hir_type_name(type_, ctx)
+        val option_owner = type_name == "" or type_name == "Option"
+        val result_owner = type_name == "" or type_name == "Result"
         if val p = payload:
             match p:
                 case HirEnumPayload.Tuple(exprs):
@@ -262,14 +268,14 @@ impl InterpreterBackendImpl:
                     for e in payload_exprs:
                         val e_t: HirExpr = e
                         values.push(self.eval_expr(e_t, ctx)?)
-                    if values.len() == 1:
+                    if values.len() == 1 and ((option_owner and variant == "Some") or
+                            (result_owner and (variant == "Ok" or variant == "Err"))):
                         val wrapped = self.construct_wrapper(variant, values)
                         if wrapped.?:
                             return Ok(wrapped.unwrap())
-                    if variant == "None" and values.len() == 0:
+                    if option_owner and variant == "None" and values.len() == 0:
                         val none_v: Value? = None
                         return Ok(backend_value_option_v1(none_v))
-                    val type_name = interp_hir_type_name(type_, ctx)
                     val ep: EnumPayloadValue = EnumPayloadValue.Tuple(values)
                     val ep_opt: EnumPayloadValue? = Some(ep)
                     return Ok(Value.Enum(type_name, variant, ep_opt))
@@ -280,17 +286,15 @@ impl InterpreterBackendImpl:
                         val fname: text = f[0]
                         val fexpr: HirExpr = f[1]
                         named[fname] = self.eval_expr(fexpr, ctx)?
-                    if variant == "None":
+                    if option_owner and variant == "None":
                         val none_v: Value? = None
                         return Ok(backend_value_option_v1(none_v))
-                    val type_name = interp_hir_type_name(type_, ctx)
                     val ep: EnumPayloadValue = EnumPayloadValue.Struct(named)
                     val ep_opt: EnumPayloadValue? = Some(ep)
                     return Ok(Value.Enum(type_name, variant, ep_opt))
-        if variant == "None":
+        if option_owner and variant == "None":
             val none_v: Value? = None
             return Ok(backend_value_option_v1(none_v))
-        val type_name = interp_hir_type_name(type_, ctx)
         val no_payload: EnumPayloadValue? = None
         Ok(Value.Enum(type_name, variant, no_payload))
 
