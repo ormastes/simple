@@ -1,0 +1,58 @@
+use std.spec
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.statements.*
+
+fn binding_probe_type(kind: HirTypeKind) -> HirType:
+    HirType(kind: kind, span: Span.empty())
+
+fn binding_probe_expr(kind: HirExprKind, ty: HirType, typed: bool) -> HirExpr:
+    HirExpr(kind: kind, has_type_: typed, type_: ty, span: Span.empty())
+
+describe "Result tuple and early-return binding types":
+    it "retains a typed Result operand even without its declaration in the local table":
+        var lowering = HirLowering.new()
+        val owner = binding_probe_type(HirTypeKind.Named(SymbolId(id: 77), []))
+        val text_type = binding_probe_type(HirTypeKind.Str)
+        val pair = binding_probe_type(HirTypeKind.Tuple([owner, text_type]))
+        val result = binding_probe_type(HirTypeKind.Result(pair, text_type))
+        val operand = binding_probe_expr(HirExprKind.Var(SymbolId(id: 9001)), result, true)
+        val expr = binding_probe_expr(HirExprKind.Try(operand), text_type, false)
+        val inferred = lowering.binding_source_type(expr)
+        match inferred.kind:
+            case HirTypeKind.Tuple(elements):
+                expect(elements.len()).to_equal(2)
+                match elements[0].kind:
+                    case HirTypeKind.Named(id, _): expect(id.id).to_equal(77)
+                    case _: fail("lost the first tuple element owner")
+            case _: fail("lost the tuple payload")
+
+    it "unwraps exactly one optional on the only surviving branch":
+        var lowering = HirLowering.new()
+        val inner = binding_probe_type(HirTypeKind.Optional(binding_probe_type(HirTypeKind.Str)))
+        val outer = binding_probe_type(HirTypeKind.Optional(inner))
+        val left = binding_probe_expr(HirExprKind.Var(SymbolId(id: 9002)), outer, true)
+        val stop = binding_probe_expr(HirExprKind.Return(None), inner, false)
+        val expr = binding_probe_expr(HirExprKind.NullCoalesce(left, stop), outer, false)
+        val inferred = lowering.binding_source_type(expr)
+        match inferred.kind:
+            case HirTypeKind.Optional(payload):
+                match payload.kind:
+                    case HirTypeKind.Str: expect(payload.kind).to_equal(HirTypeKind.Str)
+                    case _: fail("wrong optional payload")
+            case _: fail("lost inner optional")
+
+    it "does not project a live optional fallback or a Result as an Option":
+        var lowering = HirLowering.new()
+        val txt = binding_probe_type(HirTypeKind.Str)
+        val opt = binding_probe_type(HirTypeKind.Optional(txt))
+        val slot = HirExprKind.Var(SymbolId(id: 9003))
+        val left = binding_probe_expr(slot, opt, true)
+        val live = binding_probe_expr(HirExprKind.NullCoalesce(left, left), txt, false)
+        expect(lowering.binding_source_type(live).kind).to_equal(HirTypeKind.Error)
+        val result = binding_probe_expr(slot, binding_probe_type(HirTypeKind.Result(txt, txt)), true)
+        val stop = binding_probe_expr(HirExprKind.Return(None), txt, false)
+        val invalid = binding_probe_expr(HirExprKind.NullCoalesce(result, stop), txt, false)
+        expect(lowering.binding_source_type(invalid).kind).to_equal(HirTypeKind.Error)
