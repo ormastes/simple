@@ -9,12 +9,14 @@
 use app.io.process_ops.{process_run_timeout}
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid_checked}
 use std.io_runtime.{file_read_bytes}
-use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use compiler.common.assurance.scoped_verification.{TrustedAdmissionPolicyV1, qualify_scoped_receipt}
 use plugins.backend_tla.manifest.{TlaJobRequest, tla_manifest_v174_pinned}
 use plugins.backend_tla.tlc_adapter.{classify_tlc_run}
+use app.verify.model_registry.{find_registered_formal_model_v1, registered_formal_models_v1}
 
 val VERIFY_TLC_DEFAULT_JAR_REL = "/.local/share/tla/tla2tools.jar"
 val VERIFY_TLC_PRODUCER = "backend.verification.tla"
@@ -37,15 +39,17 @@ pub struct VerifyTlcRunResult:
 fn verify_tlc_model_bases(selector: text) -> [text]:
     val sel = selector.trim()
     if sel == "" or sel == "all":
-        return ["spec/tla/BuildRunner", "spec/tla/BuildRunnerProd", "spec/tla/ProviderLoader", "spec/tla/FileLockProtocol"]
-    if sel == "build.runner":
-        return ["spec/tla/BuildRunner"]
-    if sel == "build.runner.prod":
-        return ["spec/tla/BuildRunnerProd"]
-    if sel == "provider.loader":
-        return ["spec/tla/ProviderLoader"]
-    if sel == "file.lock":
-        return ["spec/tla/FileLockProtocol"]
+        var bases: [text] = []
+        for m in registered_formal_models_v1():
+            if m.backend == "tla" and file_exists(m.path + ".tla"):
+                bases.push(m.path)
+        return bases
+    match find_registered_formal_model_v1(sel):
+        case Some(m):
+            if m.backend == "tla":
+                return [m.path]
+        case None:
+            pass_dn
     if sel.ends_with(".tla"):
         return [sel.substring(0, sel.byte_len() - 4)]
     [sel]
@@ -92,10 +96,14 @@ fn verify_tlc_check_model(jar: text, base: text, idx: i64) -> text:
     val pid = match getpid_checked():
         case Ok(v): v
         case Err(_): 0
-    val metadir = "/tmp/simple-verify-tlc-run-{pid}-{idx}"
+    var tmp_root_raw = env_get("TMPDIR").trim()
+    if tmp_root_raw == "":
+        tmp_root_raw = env_get("TEMP").trim()
+    val tmp_root = if tmp_root_raw != "": tmp_root_raw.replace("\\", "/") else: "/tmp"
+    val metadir = "{tmp_root}/simple-verify-tlc-run-{pid}-{idx}"
     val argv = ["-Xmx512m", "-cp", jar, "tlc2.TLC", "-tool", "-workers", "1", "-metadir", metadir, "-config", cfg_file, tla_file]
     val (stdout, stderr, code) = process_run_timeout("java", argv, 60000)
-    val (_rm_out, _rm_err, _rm_code) = process_run_timeout("rm", ["-rf", metadir], 5000)
+    val _removed_meta = dir_remove_all(metadir)
     val tlc_exit = code as i64
     val cfg_text = file_read(cfg_file)
     val req = TlaJobRequest(base, "tla.cfg", file_read(tla_file), cfg_text,

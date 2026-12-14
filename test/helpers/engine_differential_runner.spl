@@ -1,0 +1,345 @@
+# Reusable Differential Execution Runner for Simple Engines (Plan 8 §7).
+# Compares independent oracle expectations against multiple real execution lanes
+# (P1-seed-interpreter, P3-llvm-aot, P3-llvm-aot-opt, P3-cranelift-aot) with
+# explicit binary SHA-256 receipts and zero silent interpreter fallback.
+
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_unset}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.env.platform.{is_windows}
+use std.io_runtime.{file_read_bytes, getpid}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use app.io.process_ops.{process_run_timeout}
+
+var _diff_nonce_v1: i64 = 0
+
+pub struct DiffEngineConfigV1:
+    engine_id: text        # e.g. "P1-seed-interpreter", "P3-llvm-aot", "P3-llvm-aot-opt"
+    kind: text             # "interpreter" | "native-build"
+    binary_path: text
+    backend: text          # "" | "llvm" | "cranelift"
+    opt_level: text        # "" | "none" | "standard" | "aggressive"
+
+pub struct DiffEngineOutcomeV1:
+    engine_id: text
+    binary_path: text
+    binary_sha256: text
+    artifact_sha256: text
+    build_exit_code: i64
+    exec_exit_code: i64
+    normalized_stdout: text
+    stderr: text
+    oracle_matched: bool
+    diagnostic: text
+
+pub struct DiffComparisonReportV1:
+    fixture_path: text
+    expected_exit: i64
+    expected_stdout: text
+    parity_ok: bool
+    mismatch_reason: text
+    outcomes: [DiffEngineOutcomeV1]
+
+pub fn resolve_p1_seed_binary_v1() -> text:
+    val env_p1 = env_get("SIMPLE_P1_BINARY").trim()
+    if env_p1 != "" and file_exists(env_p1):
+        return env_p1
+    val env_bin = env_get("SIMPLE_BINARY").trim()
+    if env_bin != "" and file_exists(env_bin):
+        return env_bin
+    val candidates = [
+        "build/plan6-seed-target/release/simple.exe",
+        "C:/dev/simple/build/plan6-seed-target/release/simple.exe",
+        "bin/simple.exe",
+        "bin/simple"
+    ]
+    for c in candidates:
+        if file_exists(c):
+            return c
+    ""
+
+pub fn resolve_p3_compiler_binary_v1() -> text:
+    val env_p3 = env_get("SIMPLE_P3_BINARY").trim()
+    if env_p3 != "" and file_exists(env_p3):
+        return env_p3
+    val candidates = [
+        "build/rc-qualified/rc75/simple-stage3-1.0.0-rc.75-windows-x86_64-msvc.exe",
+        "C:/dev/simple/build/rc-qualified/rc75/simple-stage3-1.0.0-rc.75-windows-x86_64-msvc.exe",
+        "bin/simple"
+    ]
+    for c in candidates:
+        if file_exists(c):
+            return c
+    ""
+
+pub fn default_p1_p3_engines_v1() -> [DiffEngineConfigV1]:
+    [
+        DiffEngineConfigV1(
+            engine_id: "P1-seed-interpreter",
+            kind: "interpreter",
+            binary_path: resolve_p1_seed_binary_v1(),
+            backend: "",
+            opt_level: ""
+        ),
+        DiffEngineConfigV1(
+            engine_id: "P3-llvm-aot",
+            kind: "native-build",
+            binary_path: resolve_p3_compiler_binary_v1(),
+            backend: "llvm",
+            opt_level: "none"
+        )
+    ]
+
+pub fn normalize_diff_output_v1(raw: text, temp_scope: text) -> text:
+    var norm = raw.replace("\r\n", "\n")
+    if temp_scope != "":
+        norm = norm.replace(temp_scope, "<TEMP>")
+        norm = norm.replace(temp_scope.replace("/", "\\"), "<TEMP>")
+    # Strip known Rust bootstrap seed preamble warning banner on stdout/stderr if present.
+    var kept: [text] = []
+    for line in norm.split("\n"):
+        if line == "WARNING: this Rust-built Simple binary is a bootstrap seed only; do not use it as the normal tool.":
+            continue
+        if line == "Build and use the pure-Simple bin/simple instead.":
+            continue
+        kept.push(line)
+    kept.join("\n").trim()
+
+fn _file_sha256_or_empty(path: text) -> text:
+    if path == "" or not file_exists(path):
+        return ""
+    sha256_u8_hex(file_read_bytes(path))
+
+fn _save_and_set_p3_env_v1() -> [text]:
+    val unset_keys = [
+        "SIMPLE_BINARY",
+        "SIMPLE_BIN",
+        "SIMPLE_EXECUTION_MODE",
+        "SIMPLE_RUNTIME_MODE",
+        "SIMPLE_MCDC_MODE",
+        "SIMPLE_MCDC_MODE_ERROR",
+        "SIMPLE_TEST_CHILD_ENV_SCRUB",
+        "SIMPLE_TEST_RESULT_FILE",
+        "SIMPLE_TEST_BINARY",
+        "SIMPLE_DI_TEST",
+        "SIMPLE_JIT_SPEC_ENTRY"
+    ]
+    val set_keys = [
+        "SIMPLE_BOOTSTRAP_WHOLE_PROGRAM",
+        "SIMPLE_PARSE_SHARDING",
+        "SIMPLE_HIR_SHARDING",
+        "SIMPLE_MIR_SHARDING",
+        "SIMPLE_HOST_MEM_RESERVE_FREE_MIB"
+    ]
+    val set_vals = ["1", "0", "0", "0", "4096"]
+    var prevs: [text] = []
+    var u = 0
+    while u < unset_keys.len():
+        prevs.push(env_get(unset_keys[u]))
+        val _uu = env_unset(unset_keys[u])
+        u = u + 1
+    var i = 0
+    while i < set_keys.len():
+        prevs.push(env_get(set_keys[i]))
+        val _s = env_set(set_keys[i], set_vals[i])
+        i = i + 1
+    prevs
+
+fn _restore_p3_env_v1(prevs: [text]):
+    val all_keys = [
+        "SIMPLE_BINARY",
+        "SIMPLE_BIN",
+        "SIMPLE_EXECUTION_MODE",
+        "SIMPLE_RUNTIME_MODE",
+        "SIMPLE_MCDC_MODE",
+        "SIMPLE_MCDC_MODE_ERROR",
+        "SIMPLE_TEST_CHILD_ENV_SCRUB",
+        "SIMPLE_TEST_RESULT_FILE",
+        "SIMPLE_TEST_BINARY",
+        "SIMPLE_DI_TEST",
+        "SIMPLE_JIT_SPEC_ENTRY",
+        "SIMPLE_BOOTSTRAP_WHOLE_PROGRAM",
+        "SIMPLE_PARSE_SHARDING",
+        "SIMPLE_HIR_SHARDING",
+        "SIMPLE_MIR_SHARDING",
+        "SIMPLE_HOST_MEM_RESERVE_FREE_MIB"
+    ]
+    var i = 0
+    while i < all_keys.len():
+        val prev = if i < prevs.len(): prevs[i] else: ""
+        if prev == "":
+            val _u = env_unset(all_keys[i])
+        else:
+            val _s = env_set(all_keys[i], prev)
+        i = i + 1
+
+fn _run_one_engine(cfg: DiffEngineConfigV1, fixture_path: text, temp_scope: text, extra_roots: [text], expected_exit: i64, expected_stdout: text, idx: i64) -> DiffEngineOutcomeV1:
+    if cfg.binary_path == "" or not file_exists(cfg.binary_path):
+        return DiffEngineOutcomeV1(
+            engine_id: cfg.engine_id,
+            binary_path: cfg.binary_path,
+            binary_sha256: "",
+            artifact_sha256: "",
+            build_exit_code: -1,
+            exec_exit_code: -1,
+            normalized_stdout: "",
+            stderr: "",
+            oracle_matched: false,
+            diagnostic: "engine binary missing: " + cfg.binary_path
+        )
+    val bin_sha = _file_sha256_or_empty(cfg.binary_path)
+    if cfg.kind == "interpreter":
+        val (out, err, code) = process_run_timeout(cfg.binary_path, ["run", "--mode=interpreter", fixture_path], 120000)
+        val exec_code = code as i64
+        val norm_out = normalize_diff_output_v1(out, temp_scope)
+        val norm_exp = normalize_diff_output_v1(expected_stdout, temp_scope)
+        val ok = exec_code == expected_exit and norm_out == norm_exp
+        val diag = if ok: "" else: "oracle mismatch: got exit={exec_code} stdout='{norm_out}'"
+        return DiffEngineOutcomeV1(
+            engine_id: cfg.engine_id,
+            binary_path: cfg.binary_path,
+            binary_sha256: bin_sha,
+            artifact_sha256: "",
+            build_exit_code: 0,
+            exec_exit_code: exec_code,
+            normalized_stdout: norm_out,
+            stderr: err.trim(),
+            oracle_matched: ok,
+            diagnostic: diag
+        )
+    # native-build lane (P3 / P4)
+    val ext = if is_windows(): ".exe" else: ""
+    val out_bin = temp_scope + "/p_" + idx.to_text() + ext
+    val use_backend = if cfg.backend != "": cfg.backend else: "llvm"
+    var build_args: [text] = [
+        "native-build",
+        "--backend", use_backend,
+        "--refresh-source-authority",
+        "--entry-closure",
+        "--source", temp_scope
+    ]
+    for r in extra_roots:
+        if r.trim() != "":
+            build_args.push("--source")
+            build_args.push(r.trim())
+    if cfg.opt_level != "":
+        build_args.push("--opt-level=" + cfg.opt_level)
+    build_args.push("--entry")
+    build_args.push(fixture_path)
+    build_args.push("--runtime-bundle")
+    build_args.push("core-c-bootstrap")
+    build_args.push("--threads")
+    build_args.push("1")
+    build_args.push("--cache-dir")
+    build_args.push("build/p3c")
+    build_args.push("--output")
+    build_args.push(out_bin)
+    val prev_p3_env = _save_and_set_p3_env_v1()
+    val (b_out, b_err, b_code) = process_run_timeout(cfg.binary_path, build_args, 360000)
+    _restore_p3_env_v1(prev_p3_env)
+    val build_rc = b_code as i64
+    if build_rc != 0 or not file_exists(out_bin):
+        val norm_bout = normalize_diff_output_v1(b_out, temp_scope)
+        val norm_berr = normalize_diff_output_v1(b_err, temp_scope)
+        return DiffEngineOutcomeV1(
+            engine_id: cfg.engine_id,
+            binary_path: cfg.binary_path,
+            binary_sha256: bin_sha,
+            artifact_sha256: "",
+            build_exit_code: build_rc,
+            exec_exit_code: -1,
+            normalized_stdout: norm_bout,
+            stderr: b_err.trim(),
+            oracle_matched: false,
+            diagnostic: "native-build failed (rc={build_rc}) err={norm_berr} out={norm_bout}"
+        )
+    val art_sha = _file_sha256_or_empty(out_bin)
+    val (e_out, e_err, e_code) = process_run_timeout(out_bin, [], 60000)
+    val exec_rc = e_code as i64
+    val norm_out = normalize_diff_output_v1(e_out, temp_scope)
+    val norm_exp = normalize_diff_output_v1(expected_stdout, temp_scope)
+    val ok = exec_rc == expected_exit and norm_out == norm_exp
+    val diag = if ok: "" else: "oracle mismatch: got exit={exec_rc} stdout='{norm_out}'"
+    DiffEngineOutcomeV1(
+        engine_id: cfg.engine_id,
+        binary_path: cfg.binary_path,
+        binary_sha256: bin_sha,
+        artifact_sha256: art_sha,
+        build_exit_code: build_rc,
+        exec_exit_code: exec_rc,
+        normalized_stdout: norm_out,
+        stderr: e_err.trim(),
+        oracle_matched: ok,
+        diagnostic: diag
+    )
+
+pub fn run_differential_source_with_roots_v1(
+    source_code: text,
+    expected_exit: i64,
+    expected_stdout: text,
+    engines: [DiffEngineConfigV1],
+    extra_roots: [text]
+) -> DiffComparisonReportV1:
+    _diff_nonce_v1 = _diff_nonce_v1 + 1
+    val pid = getpid()
+    val scope = "build/tmp/d-" + pid.to_text() + "-" + _diff_nonce_v1.to_text()
+    val _mk_cache = dir_create_all("build/p3c")
+    if not dir_create_all(scope):
+        return DiffComparisonReportV1(
+            fixture_path: "",
+            expected_exit: expected_exit,
+            expected_stdout: expected_stdout,
+            parity_ok: false,
+            mismatch_reason: "temp scope creation failed: " + scope,
+            outcomes: []
+        )
+    val fixture_path = scope + "/f.spl"
+    if not file_write(fixture_path, source_code):
+        val _rm = dir_remove_all(scope)
+        return DiffComparisonReportV1(
+            fixture_path: fixture_path,
+            expected_exit: expected_exit,
+            expected_stdout: expected_stdout,
+            parity_ok: false,
+            mismatch_reason: "failed to write fixture source",
+            outcomes: []
+        )
+    var outcomes: [DiffEngineOutcomeV1] = []
+    var all_ok = engines.len() > 0
+    var reason = ""
+    var idx = 0
+    for eng in engines:
+        val res = _run_one_engine(eng, fixture_path, scope, extra_roots, expected_exit, expected_stdout, idx)
+        outcomes.push(res)
+        if not res.oracle_matched:
+            all_ok = false
+            if reason == "":
+                reason = eng.engine_id + ": " + res.diagnostic
+        idx = idx + 1
+    if all_ok and outcomes.len() > 1:
+        val first = outcomes[0]
+        var k = 1
+        while k < outcomes.len():
+            val cur = outcomes[k]
+            if cur.exec_exit_code != first.exec_exit_code or cur.normalized_stdout != first.normalized_stdout:
+                all_ok = false
+                if reason == "":
+                    reason = "pairwise divergence between " + first.engine_id + " and " + cur.engine_id
+            k = k + 1
+    val _rm = dir_remove_all(scope)
+    DiffComparisonReportV1(
+        fixture_path: fixture_path,
+        expected_exit: expected_exit,
+        expected_stdout: expected_stdout,
+        parity_ok: all_ok,
+        mismatch_reason: reason,
+        outcomes: outcomes
+    )
+
+pub fn run_differential_source_v1(
+    source_code: text,
+    expected_exit: i64,
+    expected_stdout: text,
+    engines: [DiffEngineConfigV1]
+) -> DiffComparisonReportV1:
+    run_differential_source_with_roots_v1(source_code, expected_exit, expected_stdout, engines, [])
