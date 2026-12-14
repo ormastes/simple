@@ -1,0 +1,33 @@
+use std.spec.{describe, it, expect}
+use common.rich_text.attributed_text.{RichDocument, DocBlock, BlockKind, TextSpan, InlineStyle}
+use app.office.word.mail_merge.{merge_fields}
+use app.office.word.edit_ops.{document_find, document_replace}
+
+fn paragraph(content: text) -> DocBlock:
+    val span = TextSpan(text: content, style: InlineStyle.Normal, link_url: "", footnote_id: "", comment_id: "")
+    DocBlock(kind: BlockKind.Paragraph, spans: [span])
+
+fn placeholder(name: text) -> text:
+    "{" + "{" + name + "}" + "}"
+
+describe "Writer Unicode offsets":
+    it "discovers fields after multibyte text and up to the last closing brace":
+        val line = "한글😀 " + placeholder("name") + " 東京 " + placeholder("도시")
+        val doc = RichDocument(title: "", blocks: [paragraph(line), paragraph(placeholder("name"))], comments: [], revisions: [])
+        expect(merge_fields(doc)).to_equal(["name", "도시"])
+
+    it "reports character positions for overlapping hits and resets at block boundaries":
+        val doc = RichDocument(title: "", blocks: [paragraph("한글😀 aaa"), paragraph("éaa")], comments: [], revisions: [])
+        expect(document_find(doc, "aa")).to_equal(["0:4", "0:5", "1:1"])
+
+    it "matches multi-byte needles without counting continuation bytes":
+        val doc = RichDocument(title: "", blocks: [paragraph("a😀😀é😀")], comments: [], revisions: [])
+        expect(document_find(doc, "😀")).to_equal(["0:1", "0:2", "0:4"])
+
+    it "preserves multibyte text around repeated field replacements":
+        val field = placeholder("도시")
+        val line = "한글😀 " + field + "é" + field
+        val doc = RichDocument(title: "", blocks: [paragraph(line)], comments: [], revisions: [])
+        val merged = document_replace(doc, field, "東京")
+        expect(merged.blocks[0].spans[0].text).to_equal("한글😀 東京é東京")
+        expect(document_replace(doc, "", "x").blocks[0].spans[0].text).to_equal(line)
