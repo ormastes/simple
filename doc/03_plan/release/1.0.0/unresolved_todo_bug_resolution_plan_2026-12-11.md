@@ -481,3 +481,12 @@ has separate acceptance criteria.
 - **Progress log:**
   - `2026-12-14` Wave 0 (`P8-W0`) initialized in isolated worktree `C:\dev\wt\plan8-verification-20261214` (`work/plan8-w0-carbon-plan-inventory-20261214`); Plan 8, Carbon Replan, Architecture, Detail Design, System Test Plan, Agent Tasks, and M0 Inventory SDN authored.
   - `2026-12-14` Waves `P8-W0`–`P8-W6` merged (`#17185`, `#17201`, `#17227`, `#17235`, `#17240`, `#17243`, `#17248`) and Wave `P8-W7` finalized: `plan8_verification_inventory_2026-12-14.sdn` bound to actual specs/PRs, `owned_lease_short_view_static_contract_gap_2026-10-21.md` and `rc76_borrowed_slice_len_bootstrap_compat_2026-12-13.md` annotated with `2026-12-14` receipts (preserving open boundaries and `rc.76` shims), and full completion report recorded in [compiler_interpreter_verification_completion_2026-12-14.md](../../../09_report/compiler_interpreter_verification_completion_2026-12-14.md); `P4-artifact-pending` (`rc.71` stale) and live JVM TLC (`ToolUnavailable` exit `2`) remain explicitly open.
+
+## SimpleOS Completion & Performance Qualification Reconciliation (2026-12-14)
+
+- **Plan document:** [simpleos_completion_design_perf_qual_plan_2026-12-14.md](simpleos_completion_design_perf_qual_plan_2026-12-14.md)
+- **Carbon Review & Replan:** [simpleos_completion_design_perf_qual_carbon_review_replan_2026-12-14.md](simpleos_completion_design_perf_qual_carbon_review_replan_2026-12-14.md)
+- **M0 Inventory:** [simpleos_completion_inventory_2026-12-14.sdn](simpleos_completion_inventory_2026-12-14.sdn)
+- **Synchronized Baseline (`release/1.0.0` @ `3e5ba646867b`):** +218 commits over draft snapshot `7fdca2b42f13`, re-anchored on `thor` (`aarch64` host: `x86_64` QEMU under TCG, headless TTY, no host Vulkan ICD / QEMU 8.2.2 Venus) across Waves `SOC-W0`–`SOC-W7`.
+- **Progress log:**
+  - `2026-12-14` Wave `SOC-W0` initialized in isolated worktree `/home/yoon/dev/simple-wt-simpleos-carbon-20261214` (`work/simpleos-c-w0-carbon-plan-20261214`); Saved Plan, Carbon Replan, Research, Requirements/NFRs, Architecture, GUI/TUI/Detail Design, System Test Plan, Agent Tasks, and M0 Inventory SDN authored.
