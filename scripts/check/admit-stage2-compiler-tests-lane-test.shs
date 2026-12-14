@@ -26,7 +26,9 @@ src="$scratch/src"
 mkdir -p "$src/scripts/bootstrap/lib"
 cat >"$src/scripts/bootstrap/lib/tree-rss-policy.shs" <<'EOF'
 bootstrap_tree_rss_whole_build_export() {
+  [ "$(pwd -P)" = "$2" ] || { bootstrap_tree_rss_refusal='wrong source directory'; return 1; }
   SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=1 BOOTSTRAP_VERIFY_BUILD_THREADS=$1
+  SIMPLE_BOOTSTRAP_TREE_RSS_CLI_ROW_CAP_KIB=${ADMIT_FIXTURE_ROW_CAP:-0}
   bootstrap_tree_rss_plan_summary=fixture
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB BOOTSTRAP_VERIFY_BUILD_THREADS
 }
@@ -222,6 +224,60 @@ SIMPLE_BOOTSTRAP_STAGE3_PROCESS_SNAPSHOT="$scratch/one.snapshot" ADMIT_FIXTURE_M
     >"$scratch/o7.out" 2>"$scratch/o7.err" || rc=$?
 [ "$rc" = 1 ] || fail "one-coordinator: exit $rc, want 1 (stub verifier rejects)"
 [ -f "$scratch/one.leftover" ] || fail 'one-coordinator: verifier never ran'
+checked=$((checked + 1))
+
+# The Linux overlap gate requires sampled headroom and a live guest identity.
+(
+  qemu_pid=6201
+  export SIMPLE_BOOTSTRAP_STAGE3_PROCESS_SNAPSHOT="$scratch/qemu.snapshot"
+  export SIMPLE_BOOTSTRAP_STAGE3_PROC_ROOT="$scratch/proc"
+  export SIMPLE_BOOTSTRAP_STAGE3_MEMORY_PLATFORM=Linux
+  export SIMPLE_BOOTSTRAP_STAGE3_MEMORY_SAMPLE_INTERVAL_SECONDS=0
+  export SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB=12288
+  export SIMPLE_BOOTSTRAP_STAGE3_MEMORY_SAMPLE_FIXTURE="$scratch/qemu-memory"
+  export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
+  export ADMIT_FIXTURE_ROW_CAP=63500000
+  mkdir -p "$SIMPLE_BOOTSTRAP_STAGE3_PROC_ROOT/$qemu_pid"
+  printf '%s|1|1000|qemu-system-aarch64 -m 6G\n' "$qemu_pid" >"$SIMPLE_BOOTSTRAP_STAGE3_PROCESS_SNAPSHOT"
+  printf '%s (qemu-system-aarch64) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 701\n' "$qemu_pid" \
+    >"$SIMPLE_BOOTSTRAP_STAGE3_PROC_ROOT/$qemu_pid/stat"
+  printf 'qemu-system-aarch64\000-m\0006G\000' >"$SIMPLE_BOOTSTRAP_STAGE3_PROC_ROOT/$qemu_pid/cmdline"
+  # 95.5M KiB covers the obsolete 60 GiB estimate and misses the planned row.
+  for available in 110000000 95500000; do
+    sample="linux|134217728|$available|0|max|10|fixture"
+    printf '%s\n' "$sample" "$sample" "$sample" >"$SIMPLE_BOOTSTRAP_STAGE3_MEMORY_SAMPLE_FIXTURE"
+    qemu_output="$scratch/o-qemu-$available"
+    mkout "o-qemu-$available" "$plat"
+    qemu_evidence="$qemu_output/stage2-compiler-tests/$plat"
+    mkdir -p "$qemu_evidence"
+    printf 'prior\n' >"$qemu_evidence/rejection.env"
+    rc=0
+    ADMIT_FIXTURE_MODE="qemu-$available" sh "$admit" \
+      --source-root="$src" --output="$qemu_output" --platform="$plat" \
+      >"$qemu_output.out" 2>"$qemu_output.err" || rc=$?
+    grep -qx 'sample_3_status=ready' "$qemu_evidence/concurrency-scan.env" ||
+      fail 'qemu: final memory sample missing'
+    if [ "$available" = 110000000 ]; then
+      [ "$rc" = 1 ] || fail "qemu with headroom: exit $rc, want 1 (stub verifier rejects)"
+      [ -f "$scratch/qemu-$available.leftover" ] || fail 'qemu with headroom: verifier never ran'
+    else
+      [ "$rc" = 75 ] || fail "qemu below overlap budget: exit $rc, want 75"
+      grep -q 'QEMU overlap needs 95796140KiB' "$qemu_output.err" ||
+        fail 'qemu: overlap budget omitted the planned row'
+      [ ! -f "$scratch/qemu-$available.leftover" ] || fail 'qemu below overlap budget: verifier ran'
+      [ "$(cat "$qemu_evidence/rejection.env")" = prior ] || fail 'qemu: prior rejection superseded'
+    fi
+  done
+)
+checked=$((checked + 2))
+
+mkout o-invalid-cap "$plat"
+rc=0
+SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=0 ADMIT_FIXTURE_MODE=invalid-cap \
+  sh "$admit" --source-root="$src" --output="$scratch/o-invalid-cap" --platform="$plat" \
+  >"$scratch/o-invalid-cap.out" 2>"$scratch/o-invalid-cap.err" || rc=$?
+[ "$rc" = 75 ] || fail "invalid cap: exit $rc, want 75"
+[ ! -f "$scratch/invalid-cap.leftover" ] || fail 'invalid cap: verifier ran'
 checked=$((checked + 1))
 
 # --defer-stage2-compiler-tests: the admit lane runs the full matrix on a
