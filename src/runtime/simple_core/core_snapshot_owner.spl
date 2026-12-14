@@ -19,6 +19,12 @@ extern fn snapshot_set_invocation_active(active: bool)
 extern fn snapshot_owner_array_reclaim(owner: i64, value: i64)
 @unsafe(reason: "releases a registered numeric box only when the owner identity matches", capabilities: [ffi])
 extern fn snapshot_owner_box_reclaim(owner: i64, value: i64)
+@unsafe(reason: "updates a validated array header during a no-fail ownership commit", capabilities: [ffi])
+extern fn snapshot_array_transfer_checked(value: i64, parent: i64)
+@unsafe(reason: "updates a validated numeric header during a no-fail ownership commit", capabilities: [ffi])
+extern fn snapshot_box_transfer_checked(value: i64, parent: i64)
+@unsafe(reason: "checks membership in the terminal transfer's validated scratch ledger", capabilities: [ffi, raw_ptr])
+extern fn snapshot_transfer_contains(rows: i64, cap: i64, value: i64) -> bool
 
 const OWNER_PARENT: i64 = 0
 const OWNER_ID: i64 = 8
@@ -44,6 +50,22 @@ fn owner_write(ptr: i64, offset: i64, value: i64):
 
 fn owner_matches(id: i64) -> bool:
     id > 0 and snapshot_active_owner != 0 and owner_read(snapshot_active_owner, OWNER_ID) == id
+
+fn owner_reserve(owner: i64, count: i64) -> i64:
+    if count > OWNER_MAX_ITEMS: return 0
+    val cap = owner_read(owner, OWNER_CAP)
+    val items = owner_read(owner, OWNER_ITEMS)
+    if count <= cap: return items
+    var next_cap = if cap == 0: 16 else: cap
+    while next_cap < count:
+        next_cap = next_cap * 2
+    var next = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        next = realloc(items, next_cap * 16)
+    if next == 0: return 0
+    owner_write(owner, OWNER_ITEMS, next)
+    owner_write(owner, OWNER_CAP, next_cap)
+    next
 
 # reason: internal invocation ABI returns a scalar identity token
 @allow(primitive_api)
@@ -71,16 +93,10 @@ pub fn snapshot_owner_record(id: i64, value: i64, kind: i64) -> i64:
     val owner = snapshot_active_owner
     val len = owner_read(owner, OWNER_LENGTH)
     if len >= OWNER_MAX_ITEMS: return 0
-    val cap = owner_read(owner, OWNER_CAP)
-    var items = owner_read(owner, OWNER_ITEMS)
     unsafe(capabilities: [ffi, raw_ptr]):
         if snapshot_note_disjoint(value & -8, kind) < 0: return 0
-        if len == cap:
-            val next_cap = if cap == 0: 16 else: cap * 2
-            items = realloc(items, next_cap * 16)
-            if items == 0: return 0
-            owner_write(owner, OWNER_ITEMS, items)
-            owner_write(owner, OWNER_CAP, next_cap)
+    val items = owner_reserve(owner, len + 1)
+    if items == 0: return 0
     owner_write(items, len * 16, value)
     owner_write(items, len * 16 + 8, kind)
     owner_write(owner, OWNER_LENGTH, len + 1)
@@ -92,9 +108,7 @@ pub fn snapshot_owner_mark(id: i64) -> i64:
     if not owner_matches(id): return -1
     owner_read(snapshot_active_owner, OWNER_LENGTH)
 
-# reason: internal codec rolls back allocations after a validated position
-@allow(primitive_api)
-pub fn snapshot_owner_rewind(id: i64, mark: i64) -> i64:
+fn owner_rewind(id: i64, mark: i64, moved: i64, cap: i64) -> i64:
     if not owner_matches(id) or mark < 0: return 0
     val owner = snapshot_active_owner
     var len = owner_read(owner, OWNER_LENGTH)
@@ -103,19 +117,27 @@ pub fn snapshot_owner_rewind(id: i64, mark: i64) -> i64:
     while len > mark:
         len = len - 1
         val value = owner_read(items, len * 16)
-        val kind = owner_read(items, len * 16 + 8)
-        unsafe(capabilities: [ffi]):
-            if kind == 2:
-                snapshot_owner_array_reclaim(id, value)
-            else:
-                snapshot_owner_box_reclaim(id, value)
+        var transferred = false
+        if moved != 0:
+            unsafe(capabilities: [ffi, raw_ptr]):
+                transferred = snapshot_transfer_contains(moved, cap, value)
+        if not transferred:
+            val kind = owner_read(items, len * 16 + 8)
+            unsafe(capabilities: [ffi]):
+                if kind == 2:
+                    snapshot_owner_array_reclaim(id, value)
+                else:
+                    snapshot_owner_box_reclaim(id, value)
     owner_write(owner, OWNER_LENGTH, len)
     1
 
-# reason: internal invocation ABI closes the matching active identity
+# reason: internal codec rolls back allocations after a validated position
 @allow(primitive_api)
-pub fn rt_simple_core_snapshot_owner_end_v1(id: i64) -> i64:
-    if snapshot_owner_rewind(id, 0) == 0: return 0
+pub fn snapshot_owner_rewind(id: i64, mark: i64) -> i64:
+    owner_rewind(id, mark, 0, 0)
+
+fn owner_end(id: i64, moved: i64, cap: i64) -> i64:
+    if owner_rewind(id, 0, moved, cap) == 0: return 0
     val owner = snapshot_active_owner
     snapshot_active_owner = owner_read(owner, OWNER_PARENT)
     snapshot_owner_depth = snapshot_owner_depth - 1
@@ -127,3 +149,47 @@ pub fn rt_simple_core_snapshot_owner_end_v1(id: i64) -> i64:
         if items != 0: free(items)
         free(owner)
     1
+
+# reason: internal invocation ABI closes the matching active identity
+@allow(primitive_api)
+pub fn rt_simple_core_snapshot_owner_end_v1(id: i64) -> i64:
+    owner_end(id, 0, 0)
+
+# reason: internal transfer ABI checks the two active invocation identities
+@allow(primitive_api)
+pub fn snapshot_owner_parent_matches(child: i64, parent: i64) -> bool:
+    if parent <= 0 or not owner_matches(child): return false
+    val active_parent = owner_read(snapshot_active_owner, OWNER_PARENT)
+    active_parent != 0 and owner_read(active_parent, OWNER_ID) == parent
+
+# Caller supplies a completed, bounded transfer plan. Reserve the parent's
+# storage before writing any owner header. Commit and child teardown do not
+# allocate, run application callbacks, or examine arbitrary array edges.
+# reason: internal terminal transfer consumes a validated raw plan and owner identities
+@allow(primitive_api)
+pub fn snapshot_owner_return_plan(child: i64, parent: i64, rows: i64, cap: i64, len: i64, moves: i64) -> i64:
+    if not snapshot_owner_parent_matches(child, parent): return 0
+    if rows == 0 or moves < 0 or moves > len or len <= 0 or len > cap: return 0
+    val parent_ptr = owner_read(snapshot_active_owner, OWNER_PARENT)
+    var count = owner_read(parent_ptr, OWNER_LENGTH)
+    if moves > OWNER_MAX_ITEMS - count: return 0
+    if moves > 0:
+        val items = owner_reserve(parent_ptr, count + moves)
+        if items == 0: return 0
+        var i = 0
+        while i < len:
+            val row = i * 32
+            if owner_read(rows, row + 24) == child:
+                val value = owner_read(rows, row)
+                val kind = owner_read(rows, row + 8)
+                unsafe(capabilities: [ffi]):
+                    if kind == 2:
+                        snapshot_array_transfer_checked(value, parent)
+                    else:
+                        snapshot_box_transfer_checked(value, parent)
+                owner_write(items, count * 16, value)
+                owner_write(items, count * 16 + 8, kind)
+                count = count + 1
+            i = i + 1
+        owner_write(parent_ptr, OWNER_LENGTH, count)
+    owner_end(child, rows, cap)
