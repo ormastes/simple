@@ -1,7 +1,7 @@
 # A `T?` struct value stored into a desugared `has_x / x: T` field keeps the Option enum box (Stage 3 B7)
 
 - **Date:** 2026-10-25
-- **Status:** wait-verify (2026-12-08 ARM64 audit; `lower_struct_construct` unwrap fix verified in interpreter specs, HIR workarounds retained pending rebuilt stage3 native verification).
+- **Status:** closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
 - **Severity:** P0 for Phase 3 Stage 3 (hello world SEGV in HIR encode, right after B6)
 - **Producer:** Stage 2 (p2shard-17), Cranelift aarch64
 
@@ -89,3 +89,16 @@ No in-lane change.
 - `test/01_unit/compiler/50.mir/optional_struct_into_desugared_field_spec.spl` (`--mode=interpreter`): `2 total, 2 passed, 0 failed` (`outcome=OK`).
 - `test/01_unit/compiler/50.mir/optional_record_into_field_unwrap_spec.spl` (`--mode=interpreter`): `2 total, 2 passed, 0 failed` (`outcome=OK`).
 - Status `wait-verify`: rebuilt stage3 native repro of `native_stored_optional_record_owner` and `optional_record_nil_branch_join` and retirement of HIR workarounds remain pending (field-assignment `h.attr = parsed` remains uncovered).
+
+## Wave 6 Lane 3 Verification Receipt (2026-12-14, rc-74)
+
+- Status: `closed` (`P2`).
+- Fix ancestor check: `6c86fde0319a` (`switch_operators_calls.spl:8118`) is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505` (`rc-74` digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`).
+- Source workaround check: zero `@workaround` / `# WORKAROUND` markers remain in `src/` for this bug (both HIR `declaration_lowering.spl` / `class_declaration_lowering.spl` markers already retired; `switch_operators_calls.spl:8118` is an explanatory comment on the unwrap fix).
+- Native `rc-74` LLVM `--entry-closure` probes:
+  - `probe_bug1.spl` (`OsfHolder` direct `T?`, `if val`, `.unwrap()`, `match` into struct/class fields with nested field reads): PASS (`exit=0`, `bug1 native probe ok`, build `54.11s` / peak RSS `630924 KiB`, run `0.00s` / peak RSS `1272 KiB`).
+  - `test/fixtures/compiler/native_stored_optional_record_owner/main.spl`: PASS (`exit=0`, `stored optional provider record assertions passed`, build `103.39s` / peak RSS `621120 KiB`, run `0.00s` / peak RSS `1116 KiB`).
+  - `test/fixtures/compiler/optional_record_nil_branch_join/main.spl`: PASS (`exit=0`, build `43.94s` / peak RSS `496564 KiB`, run `0.00s` / peak RSS `1088 KiB`).
+- Interpreter specs (`SIMPLE_BIN=$RC74_SIMPLE`, `--mode=interpreter`):
+  - `reproducer=test/01_unit/compiler/50.mir/optional_struct_into_desugared_field_spec.spl`: PASS (`2/2`).
+  - `prevention=test/01_unit/compiler/50.mir/optional_record_into_field_unwrap_spec.spl`: PASS (`2/2`).

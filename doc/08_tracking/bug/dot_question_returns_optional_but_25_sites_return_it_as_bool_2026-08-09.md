@@ -1,8 +1,7 @@
 # `.?` yields `T?`, but 25 `-> bool` functions return it directly
 
-Status: RESOLVED 2026-11-25 (see verification note at bottom) — all known
-sites converged and the durable checker diagnostic is in place.
-Earlier status: FIX PR #6980 — "wait verification" (host-side native verification pending)
+Status: closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
+Earlier status: RESOLVED 2026-11-25; FIX PR #6980 — "wait verification" (host-side native verification pending)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 
 **Filed:** 2026-08-09 (stream F3)
@@ -327,3 +326,15 @@ pinning specs could not be executed here):
 The `.?`-yields-`T?` contract ruling the doc asked for is effectively settled:
 all call sites were converged to `!= nil` / explicit comparisons and the
 checker now enforces the contract at the tail position. Marking RESOLVED.
+
+## Wave 6 Lane 3 Verification Receipt (2026-12-14, rc-74)
+
+- Status: `closed` (`P2`).
+- Fix ancestor check: `66424b654831` (`inference_control.spl:1074-1085`) and `88aac2ffe286` (`inference_expr.spl:614-618`) are ancestors of `da3618d33f3e1bd44482cfab9abe8398bf0c1505` (`rc-74` digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`).
+- Source `@workaround` check: zero active workarounds in `src/`; all 9 `src/` lines referencing this bug ID (`hir_codec_key_order.spl`, `inference_control.spl`, `inference_expr.spl`, `type_infer_types.spl`, `operators.spl`, and the 3 `simple_parser_api.spl` copies) are settled `.?`-returns-`T?` contract comments.
+- Native `rc-74` probes:
+  - Positive LLVM `--entry-closure` probe (`probe_bug2_pos.spl`, `.?` yielding `T?` and `!= nil` in `-> bool` fns): PASS (`exit=0`, `bug2 positive native probe ok`, build `52.72s` / peak RSS `633464 KiB`, run `0.00s` / peak RSS `1100 KiB`).
+  - Negative `rc-74` compile probe (`probe_bug2_neg.spl`, `fn bad(x: i64?) -> bool: x.?`) via `$RC74_SIMPLE compile --format=smf` with `SIMPLE_TYPECHECK_PROFILE=critical`: PASS (`exit=1`, `0.77s` / peak RSS `25952 KiB`, emits `[ERROR] [typecheck] ... optional value of type '' cannot satisfy the non-optional return type '' of function 'bad' ('.?' yields T? -- the payload if present, nil if absent)`).
+- Interpreter specs (`SIMPLE_BIN=$RC74_SIMPLE`, `--mode=interpreter`):
+  - `reproducer=test/01_unit/compiler/semantics/bool_fn_tail_exists_check_spec.spl`: PASS (`14/14`, after updating `nogc_async_mut/database/bug.spl` check to match its `export use std.nogc_sync_mut.database.bug` facade).
+  - `prevention=test/01_unit/compiler/type_infer/non_optional_return_optional_payload_spec.spl`: PASS (`8/8`).
