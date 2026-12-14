@@ -849,3 +849,107 @@ fn main() -> i64:
     );
     assert!(copies_in_prefix(&src, "g") >= 1);
 }
+
+/// A user free function reached through UFCS on a builtin receiver
+/// (`n.fill_into(a)` binds `fill_into(v: i64, xs: [i64])`) writes `xs`, so
+/// the builtin-receiver exemption must not hide it.
+#[test]
+fn ufcs_on_builtin_receiver_writing_its_parameter_copies_the_store() {
+    let src = "fn fill_into(v: i64, xs: [i64]):
+    xs.push(v)
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val n = 9
+    n.fill_into(a)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// A call through a function value has no body to scan: it may write.
+#[test]
+fn closure_value_callee_counts_as_a_write() {
+    let src = "fn poke(xs: [i64]):
+    xs.push(9)
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val cb = poke
+    cb(a)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// `T.poke(a)` on a type parameter resolves to no single body: a write.
+#[test]
+fn type_param_static_call_counts_as_a_write() {
+    let src = "trait Poker:
+    static fn poke(d: [i64])
+
+class W:
+    n: i64
+
+impl Poker for W:
+    static fn poke(d: [i64]):
+        d.push(9)
+
+fn g<T: Poker>() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    T.poke(a)
+    rows[0][0]
+
+fn main() -> i64:
+    g<W>()
+";
+    assert_eq!(copies_in(src, "g"), 1);
+}
+
+/// An extern (`rt_*`) callee has no body in this module: it may write.
+#[test]
+fn extern_callee_counts_as_a_write() {
+    let src = "extern fn rt_array_set(arr: [any], index: i64, value: any) -> bool
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    rt_array_set(a, 0, 9)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// UFCS on a builtin receiver also writes the RECEIVER when the free
+/// function writes its first parameter (`a.my_fill(9)` binds `my_fill(xs, v)`).
+#[test]
+fn ufcs_writing_its_receiver_copies_the_store() {
+    let src = "fn my_fill(xs: [i64], v: i64):
+    xs.push(v)
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    a.my_fill(9)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// A UFCS free function that only reads its receiver is not a write.
+#[test]
+fn ufcs_reading_its_receiver_does_not_copy() {
+    let src = "fn my_first(xs: [i64]) -> i64:
+    xs[0]
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val x = a.my_first()
+    rows[0][0] + x
+";
+    assert_eq!(copies_in(src, "f"), 0);
+}

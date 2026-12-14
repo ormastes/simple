@@ -335,3 +335,34 @@ fn main() -> i64:
     );
     assert_eq!(execute_lenient(&source), 19);
 }
+
+
+#[test]
+fn closure_value_write_keeps_a_stored_snapshot() {
+    let source = r#"
+fn poke(xs: [i64]):
+    xs[0] = 9
+
+fn main() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val cb = poke
+    cb(a)
+    return rows[0][0] * 10 + a[0]
+"#;
+    assert_eq!(execute_lenient(source), 19);
+}
+
+#[test]
+fn extern_write_keeps_a_stored_snapshot() {
+    let source = r#"
+extern fn rt_array_set(arr: [any], index: i64, value: any) -> bool
+
+fn main() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    rt_array_set(a, 0, 9)
+    return rows[0][0] * 10 + a[0]
+"#;
+    assert_eq!(execute_lenient(source), 19);
+}
