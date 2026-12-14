@@ -25,22 +25,22 @@ val W = 320
 val H = 240
 val HTML = "<html><body><style>body { background-color: white; width: 320px; height: 240px; } div { width: 160px; height: 120px; background-color: red; }</style><div></div></body></html>"
 
-fn write_ppm(path: text, w: i64, h: i64, pixels: [u32]):
+fn write_ppm(path: text, w: i64, h: i64, pixels: [u32]) -> bool:
     var out = "P3\n{w} {h}\n255\n"
     var i = 0
     while i < w * h:
-        val p = pixels[i] as i64
-        out = out + "{(p / 65536) % 256} {(p / 256) % 256} {p % 256}\n"
+        val p = pixels[i]
+        out = out + "{(p >> 16) & 255u32} {(p >> 8) & 255u32} {p & 255u32}\n"
         i = i + 1
     file_write(path, out)
 
 fn main():
     print("lane_selected={browser_render_lane_selected()}")
     val page = browser_render_html_to_pixel_array(HTML, W, H)
-    print("page_first={page[0]} page_len={page.len()}")
     if page.len() != W * H:
         print("verdict=error:browser_lane_pixel_count_{page.len()}")
         return
+    print("page_first={page[0]} page_len={page.len()}")
     var b = VulkanBackend.create()
     if not b.init(W as i32, H as i32):
         print("vulkan_init=0")
@@ -55,6 +55,10 @@ fn main():
     if rb.source != "device_readback":
         b.shutdown()
         print("verdict=error:readback_source_{rb.source}")
+        return
+    if rb.pixels.len() != page.len():
+        b.shutdown()
+        print("verdict=error:readback_pixel_count_{rb.pixels.len()}")
         return
     # fidelity: device readback must equal the browser's rendered pixels (RGB)
     # foreground = the red div's pixels — any non-white pixel. Not an exact
@@ -83,7 +87,9 @@ fn main():
     val cv_status = compare_view_inspect("browser_vulkan_evidence", "browser_lane_cpu", page, W as i32, H as i32, "vulkan_device_readback", rb.pixels, W as i32, H as i32)
     print("compare_view={cv_status}")
     val ppm = "build/browser-vulkan-docker/browser_vulkan_readback.ppm"
-    write_ppm(ppm, W, H, rb.pixels)
+    if not write_ppm(ppm, W, H, rb.pixels):
+        print("verdict=error:write_ppm")
+        return
     print("evidence_ppm={ppm}")
     if nonbg == 0 or other == 0:
         print("verdict=error:page_not_two_tone nonred={other}")
