@@ -143,6 +143,15 @@ fn interp_copyout_pin_candidate(e: HirExpr) -> bool:
         case HirExprKind.Field(_, _, _): true
         case _: false
 
+fn interp_copyout_is_index(e: HirExpr) -> bool:
+    """Gate for copyout_computed_index at every call argument. Discriminant
+    only, so the seed keeps this a read-only leaf (no entry copy of `e`);
+    copyout_computed_index binds the Index payload and deep-copies its
+    HirExpr argument on entry, which every argument paid before."""
+    match e.kind:
+        case HirExprKind.Index(_, _): true
+        case _: false
+
 fn interp_copyout_struct_receiver(name: text, value: Value) -> bool:
     if name != "self" and name != "me":
         return false
@@ -789,7 +798,16 @@ impl InterpreterBackendImpl:
         while i < n_params:
             val param = fn_.params[i]
             if i < n_args and not has_mut_param:
-                has_mut_param = interp_copyout_param_eligible(param)
+                # Same answer as interp_copyout_param_eligible, read inline:
+                # its `Ref(_, mutable)` payload binding is not a read-only leaf
+                # for the seed's site-J gate, so each call there deep-copied
+                # the HirParam on entry (~8 never-freed blocks per parameter).
+                var copyout_candidate = param.is_mutable
+                match param.type_.kind:
+                    case HirTypeKind.Ref(_, ref_mutable): copyout_candidate = ref_mutable
+                    case _: ()
+                if copyout_candidate:
+                    has_mut_param = param.name != "self" and param.name != "me"
             val value = if i < n_args:
                 args[i]
             elif param.has_default:
