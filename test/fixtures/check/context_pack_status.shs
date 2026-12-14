@@ -1,0 +1,41 @@
+#!/bin/sh
+# Verify the real gate's exit status with two sampled files and a controlled runner.
+set -eu
+cd "$(dirname "$0")/../../.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/context-pack-status.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+mkdir -p "$work/scripts/check" "$work/src/app/context"
+cp scripts/check/check-context-pack-reduces.shs "$work/scripts/check/"
+cd "$work"
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+git init -q
+: >src/app/context/main.spl
+for name in a b; do
+    awk 'BEGIN {for (i=0;i<1000;i++) print "# sample " i}' >"src/app/$name.spl"
+done
+git add src
+cat >runner <<'RUN'
+#!/bin/sh
+set -eu
+test "$1" = run && test "$2" = src/app/context/main.spl || exit 3
+case "$3:$MODE" in
+    src/app/b.spl:error) exit 6 ;;
+    src/app/b.spl:empty) exit 0 ;;
+    src/app/b.spl:near) head -c 11602 "$3" ;;  # 90% of 12890 plus one byte
+    src/app/b.spl:echo) cat "$3" ;;
+    *) echo 'summary' ;;
+esac
+RUN
+chmod +x runner
+for scenario in error:2 empty:2 echo:1 near:1 digest:0; do
+    rc=0
+    MODE=${scenario%:*} SIMPLE_BIN="$work/runner" CONTEXT_PACK_SAMPLE_N=2 CONTEXT_PACK_MIN_REDUCTION_PCT=10 \
+        sh scripts/check/check-context-pack-reduces.shs >log 2>&1 || rc=$?
+    if [ "$rc" != "${scenario#*:}" ]; then
+        cat log >&2
+        echo "$scenario got $rc" >&2
+        exit 1
+    fi
+done
+echo 'PASS context pack sample status (5 scenarios)'

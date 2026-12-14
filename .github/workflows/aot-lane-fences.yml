@@ -140,25 +140,10 @@ jobs:
           cargo build --profile bootstrap -p simple-native-all --features driver-compat,llvm
           cargo build --profile bootstrap -p simple-compiler-backfill
 
-      # Context-pack reduction gate.
-      #
-      # Wired HERE, not in repo-hygiene.yml, because this guard EXECUTES the
-      # packer and so needs a runnable bin/simple. The hygiene lane is a
-      # source-text lane with no built binary: the guard correctly refused to
-      # report a pass there ("ERROR — nothing was checked: no runnable
-      # bin/simple; absence of a runner is absence of evidence"), which is the
-      # fail-closed behaviour we want, in the wrong place.
-      #
-      # Why it exists: src/app/context/main.spl advertises "90% reduction in
-      # LLM context tokens" while context_generate echoed the whole file and
-      # never filtered by target, so packs came out LARGER than their input
-      # (raw=9338 pack=9497) and stayed green. Fixed 2026-08-31; this gate
-      # asserts the size property so it cannot regress unnoticed.
-      - name: Context-pack reduction gate
-        if: ${{ !cancelled() }}
+      - name: Configure the build host and check context-pack status handling
         run: |
           sh scripts/setup/setup.shs || true
-          sh scripts/check/check-context-pack-reduces.shs
+          sh test/fixtures/check/context_pack_status.shs
 
       - name: Build self-hosted stage3 compiler (native-build capable)
         id: pure_simple_bootstrap
@@ -176,7 +161,7 @@ jobs:
             --stop-after-stage2 \
             --no-mcp \
             --jobs=2
-          stage2="$(find build/bootstrap/stage2 -type f -name simple -print -quit)"
+          stage2="$(find build/bootstrap/stage2 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
           test -n "$stage2"
           set -o pipefail
           mkdir -p build/check/aggregate-empty-option
@@ -197,7 +182,7 @@ jobs:
             --bootstrap-receipt="$bootstrap_receipt" \
             --no-mcp \
             --jobs=2
-          stage2="$(find build/bootstrap/stage2 -type f -name simple -print -quit)"
+          stage2="$(find build/bootstrap/stage2 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
           test -n "$stage2"
           bootstrap_receipt="$PWD/build/bootstrap/aot-stage3-planner-admission-v2.env"
           sh scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs \
@@ -223,7 +208,7 @@ jobs:
       - name: Run empty aggregate and sealed dynlib checks on pure-Simple Stage 3
         timeout-minutes: 15
         run: |
-          stage3="$(find build/bootstrap/stage3 -type f -name simple -print -quit)"
+          stage3="$(find build/bootstrap/stage3 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
           test -n "$stage3"
           chmod +x "$stage3"
           set -o pipefail
@@ -245,13 +230,22 @@ jobs:
           path: build/check/aggregate-empty-option/*.log
           retention-days: 14
 
+      # The packer executes Simple source. A fresh checkout has no bin/simple.
+      - name: Context-pack reduction gate on the self-hosted compiler
+        run: |
+          stage3="$(find build/bootstrap/stage3 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
+          test -x "$stage3"
+          SIMPLE_BIN="$(readlink -f "$stage3")" SIMPLE_LIB="$PWD/src" \
+            SIMPLE_RUNTIME_PATH="$PWD/src/compiler_rust/target/bootstrap" \
+            sh scripts/check/check-context-pack-reduces.shs
+
       - name: Check roster exit codes
         run: sh test/fixtures/check/aot_roster_status.shs
 
       - name: Run AOT-lane fence aggregator
         id: aot_fences
         run: |
-          stage3="$(find build/bootstrap/stage3 -type f -name simple -print -quit)"
+          stage3="$(find build/bootstrap/stage3 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
           test -n "$stage3"
           chmod +x "$stage3"
           rc=0
