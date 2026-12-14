@@ -243,9 +243,17 @@ class Collector:
             output_parent(Path(directory), self.workspace)
             for name in children + files:
                 path = Path(directory) / name
-                ordinary(path)
+                info = ordinary(path)
                 if not under(path.resolve(strict=True), self.destination.resolve(strict=True)):
                     raise ValueError("staged payload escape")
+                if stat.S_ISDIR(info.st_mode):
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("non-regular staged file: " + str(path))
+                # A readable directory can contain files denied by a Windows ACL.
+                # Probe access before authorizing upload without rehashing the tree.
+                with path.open("rb") as staged:
+                    staged.read(1)
 
     def selected_cargo(self, target):
         """Stream selection too: unmatched Cargo entries also consume budget."""
