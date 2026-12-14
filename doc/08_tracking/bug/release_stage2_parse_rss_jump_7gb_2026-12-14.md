@@ -114,3 +114,32 @@ Close-evidence specs pin the seed tests and the planner check:
   (prevention, 2/2)
 
 Both were run on `stage2_parserss`.
+
+## Fable review follow-up (2026-12-14)
+
+The first fix (`c4f48acbf39`) was NO-GO. The exemption let a read-only
+parameter alias a buffer that another argument of the same call writes:
+`addret(mut xs, ys)` called as `addret(b, b)` returned 303, where the interpreter
+gives 302. The exemption now applies only when the call passes no other
+non-scalar argument (`sole_buffer`). Generator, future, actor, yield and await
+bodies count as retention, like closures. New MIR and JIT value tests cover
+m1-m4, m9 and `val c = b; addret(c, b)`; they fail on the old rule (303 vs 302)
+and pass now.
+
+Re-verified on `stage2_parserss2` (`a22bf51d56f4c4c1`, built from `184cb44f8f6`):
+
+| Check | Result |
+|---|---|
+| copy-out direct spec | 918,448 KiB, 2/2; `parse:returned` at 557,136 KiB |
+| xray | 8/8 at 5,343,840 KiB |
+| `tldr_pack_open_bytes_v1` | 1 copy |
+
+After rebasing on release (PR #17197 does not touch `stored_array_copy.rs`),
+these pass:
+- `mir::lower::tests` 1011/1011
+- `jit_replaced_array_holder` 17/17
+- `stored_array_values` 20/20
+
+The review probes m/ and k/ show no regression against base.
+
+Status stays open until this lands.
