@@ -37,6 +37,14 @@ extern fn rt_simple_core_snapshot_box_i64_v1(scope: i64, value: i64) -> i64
 extern fn rt_simple_core_snapshot_box_u64_v1(scope: i64, bits: i64) -> i64
 @unsafe(reason: "constructs an exact float word for the caller's validated scratch scope", capabilities: [ffi])
 extern fn snapshot_box_f64_bits(scope: i64, bits: i64) -> i64
+@unsafe(reason: "allocates a validated layout in the current invocation owner", capabilities: [ffi])
+extern fn snapshot_owner_array_new(owner: i64, capacity: i64, flags: i64) -> i64
+@unsafe(reason: "boxes a numeric word under the current invocation owner", capabilities: [ffi])
+extern fn snapshot_owner_box(owner: i64, kind: i64, bits: i64) -> i64
+@unsafe(reason: "reads a rollback position for the current invocation owner", capabilities: [ffi])
+extern fn snapshot_owner_mark(owner: i64) -> i64
+@unsafe(reason: "releases partial restoration allocations to a matching ledger position", capabilities: [ffi])
+extern fn snapshot_owner_rewind(owner: i64, mark: i64) -> i64
 @unsafe(reason: "borrows the bounded inline payload of a live managed closure", capabilities: [ffi, raw_ptr])
 extern fn snapshot_managed_span(closure: i64, offset: i64, words: i64, write: bool) -> i64
 @unsafe(reason: "loads one word at a validated index within a live snapshot or array", capabilities: [ffi, raw_ptr])
@@ -171,7 +179,7 @@ pub fn rt_simple_core_snapshot_array_encode_v1(closure: i64, offset: i64, words:
     snapshot_store(dst, 0, rank)
     1
 
-fn snapshot_decode_node(scope: i64, src: i64, cursor: i64, end: i64, rank: i64, kind: i64) -> i64:
+fn snapshot_decode_node(owner: i64, invocation: bool, src: i64, cursor: i64, end: i64, rank: i64, kind: i64) -> i64:
     if snapshot_nodes_left <= 0 or end - cursor < 3:
         return 0
     snapshot_nodes_left = snapshot_nodes_left - 1
@@ -189,7 +197,9 @@ fn snapshot_decode_node(scope: i64, src: i64, cursor: i64, end: i64, rank: i64, 
 
     var result = 0
     unsafe(capabilities: [ffi]):
-        if layout == 8:
+        if invocation:
+            result = snapshot_owner_array_new(owner, len, layout)
+        elif layout == 8:
             result = rt_byte_array_new(len)
         elif layout == 16:
             result = rt_array_new_with_cap_u64(len)
@@ -206,7 +216,7 @@ fn snapshot_decode_node(scope: i64, src: i64, cursor: i64, end: i64, rank: i64, 
             val child_words = snapshot_load(src, next + 2)
             if child_words < 3 or child_words > end - next: return 0
             val child_end = next + child_words
-            val child = snapshot_decode_node(scope, src, next, child_end, rank - 1, kind)
+            val child = snapshot_decode_node(owner, invocation, src, next, child_end, rank - 1, kind)
             if child == 0: return 0
             snapshot_store(items, i, child)
             next = child_end
@@ -220,12 +230,14 @@ fn snapshot_decode_node(scope: i64, src: i64, cursor: i64, end: i64, rank: i64, 
             else:
                 var value = 3
                 unsafe(capabilities: [ffi]):
-                    if kind == 1:
-                        value = rt_simple_core_snapshot_box_i64_v1(scope, bits)
+                    if invocation:
+                        value = snapshot_owner_box(owner, kind, bits)
+                    elif kind == 1:
+                        value = rt_simple_core_snapshot_box_i64_v1(owner, bits)
                     elif kind == 2:
-                        value = rt_simple_core_snapshot_box_u64_v1(scope, bits)
+                        value = rt_simple_core_snapshot_box_u64_v1(owner, bits)
                     else:
-                        value = snapshot_box_f64_bits(scope, bits)
+                        value = snapshot_box_f64_bits(owner, bits)
                 if value == 3: return 0
                 snapshot_store(items, i, value)
             next = next + 1
@@ -235,19 +247,44 @@ fn snapshot_decode_node(scope: i64, src: i64, cursor: i64, end: i64, rank: i64, 
         set_array_len(result, len)
     result
 
+fn snapshot_restore_span(closure: i64, offset: i64, words: i64, rank: i64, kind: i64) -> i64:
+    if not snapshot_shape_valid(rank, kind, words): return 0
+    var src = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        src = snapshot_managed_span(closure, offset, words, false)
+    if src == 0: return 0
+    if snapshot_load(src, 0) != rank or snapshot_load(src, 1) != kind:
+        return 0
+    src
+
 # Restore fresh arrays in the caller's matching active scope. On either
 # outcome the caller ends that scope, which also reclaims partial restores.
 # reason: native snapshot ABI takes allocator identity and returns a tagged handle
 @allow(primitive_api)
 pub fn rt_simple_core_snapshot_array_restore_v1(scope: i64, closure: i64, offset: i64, words: i64, rank: i64, kind: i64) -> i64:
-    if scope <= 0 or not snapshot_shape_valid(rank, kind, words):
-        return 0
-    var src = 0
-    unsafe(capabilities: [ffi, raw_ptr]):
+    if scope <= 0: return 0
+    unsafe(capabilities: [ffi]):
         if scope != rt_allocation_owner_identity_v1(): return 0
-        src = snapshot_managed_span(closure, offset, words, false)
+    val src = snapshot_restore_span(closure, offset, words, rank, kind)
     if src == 0: return 0
-    if snapshot_load(src, 0) != rank or snapshot_load(src, 1) != kind:
-        return 0
     snapshot_nodes_left = SNAPSHOT_NODE_LIMIT
-    snapshot_decode_node(scope, src, 2, words, rank, kind)
+    snapshot_decode_node(scope, false, src, 2, words, rank, kind)
+
+# Restore into the active invocation owner, even while another invocation or
+# transient scope owns unrelated allocations. A failed restore only rewinds
+# this attempt. The result is borrowed until that owner ends.
+# reason: compiler ABI accepts an invocation token and a closure word span
+@allow(primitive_api)
+pub fn rt_simple_core_snapshot_array_restore_owned_v1(owner: i64, closure: i64, offset: i64, words: i64, rank: i64, kind: i64) -> i64:
+    var mark = -1
+    unsafe(capabilities: [ffi]):
+        mark = snapshot_owner_mark(owner)
+    if mark < 0: return 0
+    val src = snapshot_restore_span(closure, offset, words, rank, kind)
+    if src == 0: return 0
+    snapshot_nodes_left = SNAPSHOT_NODE_LIMIT
+    val array = snapshot_decode_node(owner, true, src, 2, words, rank, kind)
+    if array == 0:
+        unsafe(capabilities: [ffi]):
+            snapshot_owner_rewind(owner, mark)
+    array

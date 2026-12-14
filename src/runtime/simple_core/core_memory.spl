@@ -69,6 +69,10 @@ extern fn float_is_valid(value: i64) -> i64
 extern fn float_reclaim_transient(ptr: i64)
 extern fn snapshot_integer_box_is_valid(value: i64) -> i64
 extern fn snapshot_integer_box_reclaim(ptr: i64)
+@unsafe(reason: "reads ownership from a registry-validated array header", capabilities: [ffi, raw_ptr])
+extern fn snapshot_array_owner_checked(ptr: i64) -> i64
+@unsafe(reason: "queries ownership of a tagged numeric word through its registry", capabilities: [ffi])
+extern fn snapshot_box_owner(value: i64) -> i64
 
 # ----------------------------------------------------------------------------
 # Struct-allocation registry (spec: runtime_native.c rt_struct_alloc_register /
@@ -350,6 +354,24 @@ pub fn rt_simple_core_transient_note(ptr: i64, kind: i64) -> i64:
         return -1
     return tobj_note(ptr, kind, rt_allocation_owner_identity_v1())
 
+# An explicit invocation allocation may reuse a retired transient address.
+# Preserve unrelated active-scope allocations while clearing its stale owner.
+# reason: allocator handoff provides a raw address and object classification
+@allow(primitive_api)
+pub fn snapshot_note_disjoint(ptr: i64, kind: i64) -> i64:
+    if transient_scope_active == 0: return 0
+    if ptr < 1 or kind < 1 or kind > 255: return -1
+    tobj_note(ptr, kind, 0)
+
+# The owner stack publishes only its empty/nonempty transitions, so ordinary
+# promotion checks a local flag without calling into the invocation ledger.
+var snapshot_invocation_active: bool = false
+
+# reason: invocation ownership publishes a cross-module runtime state bit
+@allow(primitive_api)
+pub fn snapshot_set_invocation_active(active: bool):
+    snapshot_invocation_active = active
+
 # ----------------------------------------------------------------------------
 # Public ABI: scope lifecycle (spec: runtime_native.c :1286-:1324)
 # ----------------------------------------------------------------------------
@@ -459,6 +481,9 @@ pub fn rt_simple_core_snapshot_promote_integer_v1(scope: i64, value: i64) -> i8:
     rt_transient_promotion_stats_reset()
     if (value & 7) == 0: return 1
     if snapshot_integer_box_is_valid(value) < 1: return 0
+    if snapshot_invocation_active:
+        unsafe(capabilities: [ffi]):
+            if snapshot_box_owner(value) != 0: return 0
     val entry = tobj_find(value & -8)
     if entry >= 0:
         val row = entry * 24
@@ -479,7 +504,8 @@ pub fn rt_simple_core_snapshot_promote_integer_v1(scope: i64, value: i64) -> i8:
 var classify_ptr: i64 = 0
 var classify_bytes: i64 = 0
 
-# Returns the node kind (see the table above), or 0 for an immediate,
+# Returns a negative result for a borrowed invocation value, the node kind,
+# or 0 for an immediate,
 # persistent string, or otherwise untracked value. The raw-alloc registry is
 # consulted FIRST, and for a tagged value the tag bits are stripped before the
 # raw lookup, exactly as in C (:2018-2027): the selfcheck promotes a raw
@@ -527,6 +553,9 @@ fn transient_classify(value: i64) -> i64:
     # promote rooted at a persistent container succeeds and traverses it);
     # strings are plan nodes only while transient-flagged (C :2048-2054).
     if array_is_valid(value) > 0:
+        if snapshot_invocation_active:
+            unsafe(capabilities: [ffi, raw_ptr]):
+                if snapshot_array_owner_checked(ptr) != 0: return -1
         classify_ptr = ptr
         classify_bytes = 0
         return 2
@@ -539,6 +568,9 @@ fn transient_classify(value: i64) -> i64:
         classify_bytes = 0
         return 4
     if float_is_valid(value) > 0:
+        if snapshot_invocation_active:
+            unsafe(capabilities: [ffi]):
+                if snapshot_box_owner(value) != 0: return -1
         classify_ptr = ptr
         classify_bytes = 0
         return 5
@@ -552,6 +584,9 @@ fn transient_classify(value: i64) -> i64:
         classify_ptr = sptr
         classify_bytes = 0
         return 1
+    if snapshot_invocation_active:
+        unsafe(capabilities: [ffi]):
+            if snapshot_box_owner(value) != 0: return -1
     return 0
 
 # Plan of nodes reachable from the promote root. Doubles as the seen-set
@@ -591,7 +626,7 @@ fn plan_push(ptr: i64, kind: i64, bytes: i64) -> i64:
 fn transient_add(value: i64) -> i64:
     val kind = transient_classify(value)
     if kind < 1:
-        return 1
+        return if kind == 0: 1 else: 0
     if plan_seen(classify_ptr) > 0:
         return 1
     return plan_push(classify_ptr, kind, classify_bytes)
@@ -655,9 +690,10 @@ pub fn rt_transient_heap_promote(value: i64) -> i8:
     # The ROOT must itself classify as a tracked node (spec :2127-:2128):
     # promote of an immediate or of a persistent/non-transient string returns
     # 0, while promote rooted at a persistent container returns 1.
-    if transient_classify(value) < 1:
+    val root_kind = transient_classify(value)
+    if root_kind < 1:
         ok = 0
-    if ok > 0 and transient_add(value) < 1:
+    elif plan_push(classify_ptr, root_kind, classify_bytes) < 1:
         ok = 0
     var i = 0
     while ok > 0 and i < plan_len:
