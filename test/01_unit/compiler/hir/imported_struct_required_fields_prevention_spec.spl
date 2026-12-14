@@ -1,0 +1,41 @@
+# Prevention: an imported struct whose fields carry no default must be
+# constructed with every field named, or full-CLI HIR lowering fails with
+# E_ATTR_REQUIRED_UNINIT (bug
+# full_cli_hir_attr_required_uninit_imported_struct_constructions_2026-12-12,
+# fixed by PRs #16443, #16448, #16463). Pins the cross-module shape of the
+# class: std's fs_driver MountOptions (no defaults) constructed from src/os.
+# Distinct from the reproducer required_init_construction_sites_source_spec.spl,
+# which pins individual decision-valued sites.
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+
+val MOUNT_OPTIONS_FULL_FIELDS = "read_only: false, want_caps: 0, require_caps: 0, noexec: false, allow_untrusted_exec: false)"
+
+fn count_of(src: text, needle: text) -> i64:
+    src.split(needle).len() - 1
+
+describe "imported struct construction names every required field":
+    it "keeps MountOptions fields required in the std declaration":
+        step("Read the imported declaration")
+        val src = file_read("src/lib/nogc_sync_mut/fs_driver/types.spl")
+        expect(src.contains("struct MountOptions:")).to_equal(true)
+        expect(src.contains("    read_only:    bool\n")).to_equal(true)
+        step("Default constructor names all five fields")
+        expect(src.contains("        MountOptions(" + MOUNT_OPTIONS_FULL_FIELDS)).to_equal(true)
+
+    it "constructs MountOptions with all fields at kernel boot":
+        step("Read the importing kernel module")
+        val src = file_read("src/os/kernel/boot/boot_fs.spl")
+        expect(src.contains("MountOptions(" + MOUNT_OPTIONS_FULL_FIELDS)).to_equal(true)
+        step("No partial construction remains")
+        expect(src.contains("MountOptions(read_only: false)")).to_equal(false)
+
+    it "constructs MountOptions with all fields in the NVFS connector":
+        step("Read the importing VFS module")
+        val src = file_read("src/os/services/vfs/nvfs_connector.spl")
+        val sites = count_of(src, "MountOptions(")
+        val full = count_of(src, "noexec: false, allow_untrusted_exec: false)")
+        step("Every construction site names noexec and allow_untrusted_exec")
+        expect(sites > 0).to_equal(true)
+        expect(full).to_equal(sites)
