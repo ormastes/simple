@@ -1,6 +1,6 @@
 # OPEN: colon slice omitted end disagrees with native legacy provider
 
-Status: OPEN. Severity: P1. Source fix not landed or executed by a source-containing producer.
+Status: fix-implemented-verification-pending. Severity: P1.
 
 Core colon parser emits -1 for omitted end and cg_slice_expr forwards it unchanged to spl_str_slice. Core colon interpreter treats negative end as text length. The actual linked runtime_legacy_core.o instead clamps negative end to start, returning empty. The Phase4 process-limit validator consequently accepts an overflow input incorrectly. Original object/probe/GDB evidence: /mnt/c/Temp/simple-process-limit-native-probe-20261012/omitted-end-baseline; producer d3563806c3babfe69358380aa752a0b90b65f7119a7b83cb441a97a969ca9791.
 
@@ -28,7 +28,7 @@ Verify: with a stage3 binary run that spec; then native-build `s[1:]` and check 
 
 ## Verification & Closure 2026-12-14 (Wave 5 Lane 2 — `rc-74` aarch64)
 
-- **Status:** `closed` (updated 2026-12-14)
+- **Status:** `fix-implemented-verification-pending` (updated 2026-12-14; unretired `# WORKAROUND` remains at `src/app/test_runner/nogc_sync_mut/resource_policy.spl:18-20`)
 - **RC binary:** `simple-bootstrap-1.0.0-rc.74-linux-aarch64` (digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`, ancestor `da3618d33f3e1bd44482cfab9abe8398bf0c1505`)
 - **Fix commit:** `8eeddbfde8` is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505`.
 - **Workarounds:** `git grep -n "@workaround.*text_slice_omitted_end" src/` -> none.

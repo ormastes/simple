@@ -1,6 +1,6 @@
 # Class scoped visibility stops WEB native compilation
 
-Status: OPEN (P1)
+Status: closed (P1) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
 
 Actual a0 source/aa404 producer WEB closure fails worker_owner229, h2_connection116, worker_wire36 at pub(package) me/static/field declarations. The class parser consumed pub only, leaving the parenthesis for the class member dispatcher. The top-level visibility owner already consumes this syntax and returns package. Source repair shares that owner and stores its exact result on methods. Tests are AUTHORED_UNEXECUTED.
 
