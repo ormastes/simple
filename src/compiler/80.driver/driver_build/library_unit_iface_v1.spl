@@ -23,7 +23,7 @@ use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.io_runtime.{file_exists, file_read, list_dir, is_dir, dir_create_all}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
-use compiler.common.cache.canonical_identity.{canonical_identity_frame_v1, canonical_identity_sort_texts}
+use compiler.common.cache.canonical_identity.{canonical_identity_frame_v1, canonical_identity_sort_texts, canonical_identity_text_lt}
 use compiler.driver.cache.action_key.{interface_digest_of}
 use compiler.driver.cache.native_interface_slice.{native_interface_decls_v1, native_interface_whole_digest_v1}
 use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1, library_unit_decl_parse_v1}
@@ -85,6 +85,26 @@ fn _library_unit_collect_sources(root: text, rel_dir: text, mut out: [text], mut
 fn _library_unit_path_within_v1(path: text, prefix: text) -> bool:
     path == prefix or path.starts_with(prefix + "/")
 
+# Generated manifests and directory walks are already close to byte order.
+# Bound insertion work to one shift per entry on average, then use the
+# canonical heap sort for arbitrary user-provided manifest order.
+pub fn library_unit_source_order_v1(paths: [text]) -> [text]:
+    var ordered = paths
+    val count = ordered.len()
+    var shifts = 0
+    for i in 1..count:
+        val path = ordered[i]
+        var pos = i
+        while pos > 0 and canonical_identity_text_lt(path, ordered[pos - 1]):
+            ordered[pos] = ordered[pos - 1]
+            pos = pos - 1
+            shifts = shifts + 1
+        if pos != i:
+            ordered[pos] = path
+            if shifts >= count:
+                return canonical_identity_sort_texts(ordered)
+    ordered
+
 # Every `.spl` of the unit rooted at `root`, unit-relative, sorted, deduped;
 # dot-directories skipped. When `{root}/simple.sdn` lists `project.source_paths`
 # the walk covers exactly those directories and files (paths may then start
@@ -101,6 +121,10 @@ pub fn library_unit_source_files_result_v1(root: text) -> Result<[text], text>:
             case Err(e): return Err(e)
         if decl.sources.len() > 0:
             entries = decl.sources
+    library_unit_enumerate_entries_v1(root, entries)
+
+# Entries have already been normalized relative to the manifest directory.
+pub fn library_unit_enumerate_entries_v1(root: text, entries: [text]) -> Result<[text], text>:
     var out: [text] = []
     var claimed: [text] = []
     for entry in entries:
@@ -130,7 +154,7 @@ pub fn library_unit_source_files_result_v1(root: text) -> Result<[text], text>:
                 break
         if not owned_elsewhere:
             kept.push(path)
-    Ok(canonical_identity_sort_texts(kept))
+    Ok(library_unit_source_order_v1(kept))
 
 # `entries` are `(unit-relative path, source text)`.
 pub fn library_unit_source_digest_v1(entries: [(text, text)]) -> text:
