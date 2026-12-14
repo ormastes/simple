@@ -949,23 +949,49 @@ impl MirBuilder:
             span: self.current_span
         ))
 
-    fn resource_closed_in_block_v1(local: LocalId) -> bool:
-        """A prior Drop in this block consumes the handle until reassignment.
-        Earlier blocks may belong to mutually exclusive branches.
-        """
-        var i = self.instructions.len()
+    fn resource_write_state_v1(ops: [MirInst], local: LocalId) -> bool?:
+        """Some(true) for a drop, Some(false) for replacement, None to consult predecessors."""
+        var i = ops.len()
         while i > 0:
             i = i - 1
-            match self.instructions[i].kind:
+            match ops[i].kind:
                 case MirInstKind.Drop(dropped):
-                    if dropped.id == local.id: return true
+                    if dropped.id == local.id: return Some(true)
                 case MirInstKind.Copy(dest, _) | MirInstKind.Move(dest, _):
-                    if dest.id == local.id: return false
+                    if dest.id == local.id: return Some(false)
                 case MirInstKind.Call(dest, _, _) | MirInstKind.CallIndirect(dest, _, _, _):
                     if val result_local = dest:
-                        if result_local.id == local.id: return false
+                        if result_local.id == local.id: return Some(false)
                 case _: ()
-        false
+        None
+
+    fn resource_closed_in_block_v1(local: LocalId) -> bool:
+        """Prove a drop on every incoming path, stopping at a replacement.
+        Unknown call results and backward edges are not proof of closure.
+        """
+        if val state = self.resource_write_state_v1(self.instructions, local):
+            return state
+        if self.blocks.len() == 0: return false
+        var pending: [i64] = [self.current_block.id]
+        var index = 0
+        while index < pending.len():
+            val target = pending[index]
+            index = index + 1
+            if target == self.blocks[0].id.id: return false
+            var incoming = false
+            for block in self.blocks:
+                if not self.block_targets_v1(block, target): continue
+                incoming = true
+                if block.id.id >= target: return false
+                match block.terminator:
+                    case MirTerminator.CallTerminator(_, _, _, _, _, _, _): return false
+                    case _: ()
+                if val prior = self.resource_write_state_v1(block.instructions, local):
+                    if not prior: return false
+                elif not pending.contains(block.id.id):
+                    pending.push(block.id.id)
+            if not incoming: return false
+        true
 
     me emit_drop(local: LocalId):
         """WP-E: emit a drop edge for an owned `resource`-typed local (see
@@ -2355,21 +2381,25 @@ impl MirBuilder:
             return false
         val target = self.current_block.id
         for block in self.blocks:
-            match block.terminator:
-                case Goto(goto_target):
-                    if goto_target.id == target: return false
-                case If(_, then_target, else_target):
-                    if then_target.id == target or else_target.id == target: return false
-                case Switch(_, cases, default_target):
-                    if default_target.id == target: return false
-                    for case_entry in cases:
-                        if case_entry.target.id == target: return false
-                case CallTerminator(_, _, _, normal_target, unwind_target, _, _):
-                    if normal_target.id == target: return false
-                    if val unwind_block = unwind_target:
-                        if unwind_block.id == target: return false
-                case _: ()
+            if self.block_targets_v1(block, target): return false
         true
+
+    fn block_targets_v1(block: MirBlock, target: i64) -> bool:
+        match block.terminator:
+            case Goto(goto_target):
+                if goto_target.id == target: return true
+            case If(_, then_target, else_target):
+                if then_target.id == target or else_target.id == target: return true
+            case Switch(_, cases, default_target):
+                if default_target.id == target: return true
+                for case_entry in cases:
+                    if case_entry.target.id == target: return true
+            case CallTerminator(_, _, _, normal_target, unwind_target, _, _):
+                if normal_target.id == target: return true
+                if val unwind_block = unwind_target:
+                    if unwind_block.id == target: return true
+            case _: ()
+        false
 
     # ========================================================================
     # Convenience Methods (for interpreter compatibility)
