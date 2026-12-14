@@ -1,0 +1,33 @@
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn float_div_run(src: text) -> text:
+    val module = parse_full_frontend(src, "float_div_main.spl", "float_div_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("float_div_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter division":
+    it "respects the divisor sign for positive and negative floating zero":
+        expect(float_div_run("fn main() -> i64:\n    val pos = 1.0 / 0.0\n    val neg = 1.0 / -0.0\n    val flipped = -1.0 / -0.0\n    if pos > 1e300 and neg < -1e300 and flipped > 1e300:\n        return 1\n    0\n")).to_equal("int:1")
+
+    it "produces a NaN for floating zero divided by zero":
+        expect(float_div_run("fn main() -> i64:\n    val n = 0.0 / 0.0\n    if n != n:\n        return 1\n    0\n")).to_equal("int:1")
+
+    it "promotes mixed division to floating point in either order":
+        expect(float_div_run("fn main() -> i64:\n    val left = 1 / 0.0\n    val right = 1.0 / 0\n    if left > 1e300 and right > 1e300:\n        return 1\n    0\n")).to_equal("int:1")
+
+    it "keeps the integer zero divisor error":
+        expect(float_div_run("fn main() -> i64:\n    1 / 0\n")).to_equal("err:division by zero")
