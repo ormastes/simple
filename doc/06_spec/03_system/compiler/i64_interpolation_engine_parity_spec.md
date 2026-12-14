@@ -53,7 +53,7 @@ interpreter and never routes through the cranelift/JIT backend, even with
 `SIMPLE_EXECUTION_MODE=jit` in its own environment. An in-body assertion can
 therefore only ever observe the engine that was already correct -- it would
 pass with the fix removed. The only way a spec can witness this defect is to
-run the probe fixture as a child process under each engine and compare.
+run the probe fixture as a child process under each engine and compare. Require exit zero and a matching runtime marker first.
 
 See doc/08_tracking/bug/stage3_numeric_interpolation_slot_corruption_2026-08-13.md.
 
