@@ -11,10 +11,9 @@ Run `simple run test/01_unit/app/io/rt_hal_v3_plan_provenance_spec.spl` after
 touching `src/app/io/rt_hal_isolated_host.spl`, the env-access plan identity
 code, or the RT/HAL process-task-arena lifecycle helpers.
 ## Compatibility and limitations
-The pinned-host fixture (`/bin/true` plan identity) requires Linux; on other
-hosts the scenario keeps one real product assertion and returns early. Two
-complete plans deliberately share every reduced host knob and assurance rank;
-only the authoritative operation selector differs.
+The synthetic provider must never be opened. Both plans use the same
+provider identity, plan ID and assurance rank. Only the operation adapter
+differs. Every platform exercises the same admission checks.
 ## Verification guidance and troubleshooting
 `RTHAL-E-EXIT-SEAL-REQUIRED` is the required verdict for an unsealed but
 otherwise valid plan; `RTHAL-E-PLAN-PROVENANCE` is required when plan and
@@ -29,12 +28,11 @@ identity is a sha256 hex digest, so its length is fixed at 64.
 # doc/05_design/rt_hal_typed_exit_protocol.md
 
 use std.spec.{step}
-use std.io_runtime.{file_hash_sha256_or_shell, host_os}
 use std.common.env_access.model.*
 use std.common.env_access.plan_sdn.*
 use app.io.rt_hal_isolated_host.{rt_hal_install_isolated_exact_host_from_plan_v3}
 use std.nogc_sync_mut.rt_hal.process_task_arena.{
-    rt_hal_process_lifecycle_is_ready, rt_hal_process_controller_claim,
+    rt_hal_process_host_installed, rt_hal_process_controller_claim,
     rt_hal_process_arena_shutdown
 }
 
@@ -53,7 +51,7 @@ fn plan(plan_id: text, executable: text) -> EnvAccessPlan:
         instructions: [], max_total_bytes: 512, max_processes: 1,
         allowed_tools: [EnvToolIdentity(
             tool_id: "c-provider", canonical_path: executable,
-            identity_hash: "sha256:" + file_hash_sha256_or_shell(executable)
+            identity_hash: "sha256:" + "a".repeat(64)
         )], allowed_hardware_probes: []
     )
 
@@ -74,20 +72,13 @@ describe "RT/HAL V3 direct plan provenance":
         step("Build two complete same-rank plans that differ only in the operation selector")
         # The direct host API receives no compiler-owned exit schema. It must
         # reject before pinning an executable or leaving a partial Installing
-        # lifecycle behind; /bin/true is only a stable plan identity fixture.
-        if host_os() != "linux":
-            # NOTE: RTHAL-SKIP-NONLINUX — the pinned-host fixture requires Linux
-            # (/bin/true plan identity). This real assertion keeps the scenario
-            # non-vacuous on other hosts; it replaces the former pass_do_nothing
-            # scaffold (ORA-001 blocker) without weakening the Linux-path checks.
-            expect(host_os() != "linux").to_equal(true)
-            return
-        val executable = "/bin/true"
+        # lifecycle behind. This provider deliberately does not exist.
+        val executable = "/workspace/providers/fixture"
         # The two complete plans deliberately share every reduced host knob
         # and assurance rank.  Only the authoritative operation selector
         # differs, which is enough to require a distinct Ready lifecycle.
         val plan_a = plan("same-rank-a", executable)
-        val plan_b = plan("same-rank-b", executable)
+        val plan_b = plan("same-rank-a", executable)
         val operations_a = [operation(1)]
         val operations_b = [operation(2)]
         val identity_a = env_access_plan_canonical_identity_v1(
@@ -105,7 +96,7 @@ describe "RT/HAL V3 direct plan provenance":
             plan_a, true, false, "c-provider", "", 1, 1, 100, 512, 2,
             identity_a, operations_a
         )).to_equal("RTHAL-E-EXIT-SEAL-REQUIRED")
-        expect(rt_hal_process_lifecycle_is_ready()).to_equal(false)
+        expect(rt_hal_process_host_installed()).to_equal(false)
         expect(rt_hal_install_isolated_exact_host_from_plan_v3(
             plan_b, true, false, "c-provider", "", 1, 1, 100, 512, 2,
             identity_b, operations_b
