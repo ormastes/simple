@@ -953,3 +953,130 @@ fn f() -> i64:
 ";
     assert_eq!(copies_in(src, "f"), 0);
 }
+
+/// release_stage2_parse_rss_jump_7gb_2026-12-14: a callee that only reads
+/// scalar elements and the length of its parameter cannot keep the caller's
+/// buffer, so passing the array is not a store and needs no snapshot, even
+/// when the caller writes the source afterwards.
+#[test]
+fn argument_to_scalar_reader_callee_keeps_no_copy() {
+    let src = "fn slice(bytes: [i64], off: i64, n: i64) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < n and off + i < bytes.len():
+        out.push(bytes[off + i])
+        i = i + 1
+    out
+
+fn f() -> i64:
+    var a = [1, 2, 3]
+    val s = slice(a, 0, 2)
+    a[1] = 20
+    s[1]
+";
+    assert_eq!(copies_in(src, "f"), 0);
+}
+
+/// The Stage 2 shape: a parameter sliced in a loop while an imported /
+/// extern callee (counted as a possible writer) also takes it. Each slice
+/// call copied the whole buffer and never freed it (TLDR pack open: 0.7 GB
+/// -> 7.1 GB).
+#[test]
+fn parameter_sliced_in_loop_beside_foreign_reader_keeps_no_copy() {
+    let src = "extern fn rt_peek(xs: [i64], at: i64) -> i64
+
+fn slice(bytes: [i64], off: i64, n: i64) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < n:
+        out.push(bytes[off + i])
+        i = i + 1
+    out
+
+fn open(bytes: [i64]) -> i64:
+    var total = 0
+    var k = 0
+    while k < 100:
+        total = total + rt_peek(bytes, k)
+        val s = slice(bytes, k, 4)
+        total = total + s.len()
+        k = k + 1
+    total
+";
+    assert_eq!(copies_in(src, "open"), 0);
+}
+
+/// The narrowing keeps the retaining case: a callee that also returns or
+/// stores the parameter itself still keeps it.
+#[test]
+fn argument_to_callee_reading_and_returning_param_still_copies() {
+    let src = "fn pick(xs: [i64], i: i64) -> [i64]:
+    if xs[i] > 0:
+        return xs
+    []
+
+fn f() -> i64:
+    var a = [1, 2, 3]
+    val o = pick(a, 0)
+    a[1] = 20
+    o[1]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// Fable review m1/m3/m4/m9: the scalar-reader exemption applies only when no
+/// other non-scalar argument of the call can reach (and write) the buffer.
+#[test]
+fn reader_beside_another_buffer_argument_still_copies() {
+    let m1 = "fn addret(mut xs: [i64], ys: [i64]) -> i64:
+    xs.push(9)
+    xs.len() * 100 + ys.len()
+
+fn f() -> i64:
+    var b: [i64] = [1, 2]
+    val r = addret(b, b)
+    b.push(3)
+    r
+";
+    assert!(copies_in(m1, "f") >= 1);
+    let m3 = "fn wr(xs: [i64], ys: [i64]) -> i64:
+    xs.push(50)
+    ys.len()
+
+fn f() -> i64:
+    var a: [i64] = [1, 2]
+    val r = wr(a, a)
+    a[1] = 7
+    r
+";
+    assert!(copies_in(m3, "f") >= 1);
+    let m4 = "struct S:
+    data: [i64]
+
+fn g(mut s: S, ys: [i64]) -> i64:
+    s.data.push(9)
+    ys[0] * 100 + ys.len()
+
+fn f() -> i64:
+    var a: [i64] = [1, 2]
+    var s = S(data: a)
+    val r = g(s, s.data)
+    s.data[1] = 7
+    r
+";
+    assert!(copies_in(m4, "f") >= 1);
+    let m9 = "struct H:
+    rows: [[i64]]
+
+fn mix(mut h: H, i: i64, ys: [i64]) -> i64:
+    h.rows[i].push(9)
+    ys.len()
+
+fn f() -> i64:
+    var h = H(rows: [[1, 2]])
+    val r = mix(h, 0, h.rows[0])
+    h.rows[0][0] = 4
+    r
+";
+    assert!(copies_in(m9, "f") >= 1);
+}

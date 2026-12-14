@@ -291,12 +291,19 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // callee may declare one, so neither is copied.
         let passed: Vec<&HirExpr> = match &e.kind {
             HirExprKind::Call { func, args } if !is_wrap_ctor(func) => match &func.kind {
-                HirExprKind::Global(callee) => args
-                    .iter()
-                    .enumerate()
-                    .filter(|(pos, _)| !(self.ro)(callee, *pos, args.len()) && self.callee_keeps_param(callee, *pos))
-                    .map(|(_, a)| a)
-                    .collect(),
+                // The scalar-reader exemption holds only when no other
+                // argument can reach (and so write) the buffer during the
+                // call: `addret(mut xs, ys)` called as `addret(b, b)`.
+                HirExprKind::Global(callee) => {
+                    let sole_buffer = args.iter().filter(|a| !is_scalar(a.ty)).count() <= 1;
+                    args.iter()
+                        .enumerate()
+                        .filter(|(pos, _)| {
+                            !(self.ro)(callee, *pos, args.len()) && self.callee_keeps_param(callee, *pos, sole_buffer)
+                        })
+                        .map(|(_, a)| a)
+                        .collect()
+                }
                 _ => Vec::new(),
             },
             _ => Vec::new(),
@@ -363,8 +370,16 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// The callee keeps its parameter without writing it in place. A callee
     /// that writes it shares the caller's array, as the tree-walk interpreter
     /// does (`fn set_at(data, i, v): data[i] = v` is seen by the caller).
-    fn callee_keeps_param(&self, callee: &str, pos: usize) -> bool {
-        (self.callee_param)(callee, pos).is_some_and(|(body, idx)| !self.param_written(body, idx))
+    /// A callee that only reads scalar elements and the length of the
+    /// parameter cannot keep it, so the argument is no store: copying it there
+    /// leaked one whole buffer per call (`_tldrp_slice_bytes(bytes, ..)` in a
+    /// loop, 0.7 -> 7.1 GB; release_stage2_parse_rss_jump_7gb_2026-12-14).
+    /// `sole_buffer`: no other argument of the call is non-scalar, so nothing
+    /// else can write the buffer while the callee reads it.
+    fn callee_keeps_param(&self, callee: &str, pos: usize, sole_buffer: bool) -> bool {
+        (self.callee_param)(callee, pos).is_some_and(|(body, idx)| {
+            !self.param_written(body, idx) && !(sole_buffer && param_only_scalar_reads(body, idx))
+        })
     }
 
     /// A non-mut parameter can still write through the shared handle. Keep
@@ -1031,6 +1046,51 @@ fn mentions(e: &HirExpr, r: usize) -> bool {
     let mut children = Vec::new();
     expr_children(e, &mut children);
     children.into_iter().any(|c| mentions(c, r))
+}
+
+/// Every mention of parameter `r` in `body` is a scalar element read
+/// (`p[i]`) or `p.len()` / `p.is_empty()`, and no closure appears (a capture
+/// could keep it). Such a callee cannot retain the caller's buffer.
+fn param_only_scalar_reads(body: &[HirStmt], r: usize) -> bool {
+    body.iter().all(|s| stmt_scalar_reads(s, r))
+}
+
+fn stmt_scalar_reads(stmt: &HirStmt, r: usize) -> bool {
+    !matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
+        && stmt_direct_exprs(stmt).into_iter().all(|e| expr_scalar_reads(e, r))
+        && child_stmt_lists(stmt)
+            .into_iter()
+            .all(|l| l.iter().all(|s| stmt_scalar_reads(s, r)))
+}
+
+fn expr_scalar_reads(e: &HirExpr, r: usize) -> bool {
+    match &e.kind {
+        HirExprKind::Local(x) => *x != r,
+        // A closure or a suspended body (generator, future, actor, yield,
+        // await) can carry the parameter past the call.
+        HirExprKind::Lambda { .. }
+        | HirExprKind::GeneratorCreate { .. }
+        | HirExprKind::FutureCreate { .. }
+        | HirExprKind::ActorSpawn { .. }
+        | HirExprKind::Yield(_)
+        | HirExprKind::Await(_) => false,
+        HirExprKind::Index { receiver, index } if is_local(receiver, r) => {
+            is_scalar(e.ty) && expr_scalar_reads(index, r)
+        }
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } if is_local(receiver, r) && (method == "len" || method == "is_empty") => {
+            args.iter().all(|a| expr_scalar_reads(a, r))
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts.iter().all(|s| stmt_scalar_reads(s, r))
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().all(|c| expr_scalar_reads(c, r))
+        }
+    }
 }
 
 fn stmt_mentions(stmt: &HirStmt, r: usize) -> bool {
