@@ -1,7 +1,7 @@
 # native-build --backend llvm: "llc not found" x1427 although llc.exe is on PATH
 
 - **Registered:** 2026-11-16
-- **Status:** fix-implemented-verification-pending
+Status: closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
 - **Severity:** P2
 
 ## Symptom
@@ -106,3 +106,13 @@ occurrences through HIR+MIR; codegen confirmation is pending.
   - `test/01_unit/compiler/95.interp/llvm_find_tool_cache_spec.spl`: `1/1` PASS
 - Fixed top-level `Status:` markdown formatting so `check-bug-status-consistency.shs` parses it cleanly.
 - Status remains `fix-implemented-verification-pending` (`wait-verify`): full Phase 2 `native-build --backend llvm` load verification remains pending.
+
+## Verification 2026-12-14 (w6-lane2, `simple-bootstrap-1.0.0-rc.74-linux-aarch64`)
+
+- Pinned RC binary digest: `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`, ancestor commit: `da3618d33f3e1bd44482cfab9abe8398bf0c1505`.
+- Commits `18a1f28937` and `115bd321a4` verified ancestors of `da3618d33f`. Zero `@workaround` / `# WORKAROUND` markers remain for this bug in `src/`.
+- Multi-module `rc-74` `native-build --entry-closure --backend llvm` probe (`helper_a`, `helper_b`, `helper_c`, `std.common.sdn.value`, `main`): PASS (`exit=0`, `56.29s`, peak RSS `493944` kB, `0` `llc not found` diagnostics on stdout/stderr; run `exit=0`, `0.00s`, peak RSS `1096` kB, stdout `MULTI_MODULE_LLC_PROBE_PASS a=13 b=18 c=36`).
+- Interpreter specs (`--mode=interpreter` with `SIMPLE_BIN=$RC74_SIMPLE`):
+  - `test/01_unit/compiler/interp/llvm_tool_probe_transient_cache_spec.spl`: 13/13 PASS (`exit=0`)
+  - `test/01_unit/compiler/backend/llvm_llc_tool_resolution_cache_spec.spl`: 5/5 PASS (`exit=0`)
+  - `test/01_unit/compiler/backend/llvm_llc_probe_diagnostic_spec.spl`: 3/3 PASS (`exit=0`)

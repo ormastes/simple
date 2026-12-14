@@ -72,3 +72,12 @@ and observe exit 0 plus `PASS signed narrow binop checks=15`. Replay the existin
 `cranelift_narrow_negation/negate_narrow.spl` fixture because unary normalization
 now shares the helper. Preserve producer identity, compile log and executable
 output. Source inspection and whitespace checks alone are not a runtime PASS.
+
+## Verification 2026-12-14 (w6-lane2, `simple-bootstrap-1.0.0-rc.74-linux-aarch64`)
+
+- Pinned RC binary digest: `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`, ancestor commit: `da3618d33f3e1bd44482cfab9abe8398bf0c1505`.
+- Fix commit `e4c8830efc` verified ancestor of `da3618d33f`. Zero `@workaround` / `# WORKAROUND` markers remain for this bug in `src/`.
+- `native-build --entry-closure --backend cranelift` on `test/fixtures/compiler/cranelift_narrow_negation/negate_narrow.spl`: FAIL (`exit=1`, `86.79s`, peak RSS `612852` kB) — `worker exit status -134; runtime NAMED TRAP 'spl_cranelift_new_aot_module_config_v2' fired` (producer trap stub).
+- `native-build --entry-closure --backend cranelift` on `test/fixtures/compiler/cranelift_narrow_binop/wrap_signed.spl`: FAIL (`exit=1`, `31.11s`, peak RSS `297940` kB) — same `spl_cranelift_new_aot_module_config_v2` producer trap stub.
+- Control `native-build --entry-closure --backend llvm` on `test/fixtures/compiler/cranelift_narrow_negation/negate_narrow.spl`: PASS (build `exit=0`, `36.51s`, peak RSS `314944` kB; run `exit=0`, `0.00s`, peak RSS `1092` kB, stdout `-1`, `1`, `-1`, `-2147483648`, `7`, `-128`, `-32768`, `-300`).
+- Status remains `fix-implemented-verification-pending` (`verification_pending`) because the required native `--backend cranelift` checks cannot execute on `rc-74`.
