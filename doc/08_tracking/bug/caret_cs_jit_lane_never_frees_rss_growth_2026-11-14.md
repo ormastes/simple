@@ -511,3 +511,88 @@ the fixture prints `born=-1`.
      is unsound while a callee may return a stored enum.
    - Freeing this needs enum boxes as rc roots in all three runtimes. That is
      the same work as source (3) (`rt_enum_new` / `rt_tuple_new` wrappers).
+
+### 2026-12-14 (later): enum boxes are rc roots at stage 3; `text_byte_buffer` freed
+
+Open item 1 above (`text_byte_buffer`, 1.85 GB / 1M x 1400-byte buffers) is
+fixed at `SIMPLE_NATIVE_TEXT_RC=3`. Levels 0-2 are unchanged.
+
+**Runtimes.**
+- `runtime_native.c`: `rt_rc_share_fresh_value` now also admits an enum box.
+  It refuses a box another holder may be handed
+  (`core_rc_enum_box_private`): a unit-payload singleton, the interned box for
+  its key, or a raw-f64 Some. Interning is not changed, so enum equality is
+  unchanged. The first <=4096 interned boxes stay immortal and pin their
+  payloads, which is a bounded cost. Release needed no change: the cascade
+  already walks the enum payload as an rc-root child.
+- `rt_enum_release_fresh` and `rt_enum_box_free` refuse an rc-rooted box, in
+  C and in the Rust twin (`release_owned_enum_box`). Without that, a rooted box
+  could be freed under its count.
+- Rust twin (`rc_graph.rs`): `rt_rc_share_fresh_value` admits Enum and Tuple
+  and refuses raw-f64 boxes. Rust never interns, so every box it builds is
+  fresh.
+- `runtime.c`: has no `rt_rc_*` lane (its weak `rt_enum_new` is a bare
+  malloc), so it needs nothing.
+- Selfchecks: `src/runtime/test/rt_rc_selfcheck.c` ("enum box roots") and
+  `rc_graph_tests.rs::enum_box_root_releases_payload`.
+
+**Pass (`rc_retain_v1.spl`, level 3 only).**
+- `rt_enum_new`, `rt_enum_new_none` and `rt_tuple_new` are fresh births. Their
+  word dest is a holder.
+- Box readers borrow (`RCS_BOX_BORROWING_FNS_V3`). Payload or slot reads
+  (`rt_enum_payload`, `rt_unwrap_*`, `rt_tuple_get`) are holders.
+- `rt_tuple_set` stores its value.
+- Explicit box frees mark their local freed.
+- A user call's `Result` / enum result adopts the callee's Ret count.
+- The payload argument is retained by the escape rule. That count is the
+  box's, and the box's release cascade drops it.
+- A local that is moved out of is never counted, because a release would read
+  it after the move.
+- `Nop` and the `ResultMatchSemantic` ghost witness are modelled. Before this,
+  every function containing a `match` on a Result fell back to stage 1.
+- The flat-option birth adoption now also covers the foreign
+  `rt_byte_array_new` (`[u8]?`). The probes may be `rt_is_none`, `rt_is_some`
+  or `rt_is_present`, through single-def copies, in blocks that run at most
+  once per birth (`rcs_once_tree`). All of them must run before the single
+  unwrap.
+- `rt_array_data_ptr` borrows.
+
+Peak RSS at flag 3, MallocScribble + MallocGuardEdges, output unchanged:
+
+| probe | before | after |
+|---|---|---|
+| `text_byte_buffer(1400)` + match, 1M / 2M | 1806 / 3617 MB | 88 / 167 MB |
+| `make(i) -> Result<[i64], text>` + match, 1M | (leaked the box and payload) | 2.5 MB |
+| fixture `native_rc_level3_enum_box` (20k iterations) | 63 MB | 21 MB |
+
+The remaining ~80 B per `text_byte_buffer` call is the `Capacity(..)`
+struct argument and other struct temporaries. That is source (3) of the idle
+table and is still open.
+
+**Still open.**
+- **Tuples built by value.** `("a{i}", "b{i}")` lowers to an `Aggregate`
+  (by-value struct), not `rt_tuple_new`. Its text slots are retained as
+  escapes and never released: 238 MB per 1M `pair(i)` calls at flag 3. This
+  needs a model in which an aggregate local owns its slots.
+- **Runtime-built tuples** (`terminal_get_size`, `rt_tuple_new` inside C) are
+  not compiled births and stay unrooted.
+
+Spec: `test/01_unit/compiler/mir/native_rc_level3_enum_box_spec.spl`.
+Fixture: `test/fixtures/native_rc_level3_enum_box/main.spl`, which covers:
+- more than 4096 boxes;
+- a box stored in an array and in a struct field;
+- a match binding that outlives its box;
+- the Err path;
+- the same payload boxed twice;
+- `Some(3) == Some(3)`;
+- a tuple destructure.
+
+Review fixes (Fable review):
+- A moved-out holder still retains at def. It leaks rather than dangles.
+- `rt_array_data_ptr` is borrowed only when its result is used purely for
+  comparison (`rcs_compare_only`).
+- The flat-option adoption is skipped when the generic birth path already
+  shared the birth.
+
+All eight `native_rc_*` fixtures print their spec outputs under
+MallocScribble + MallocGuardEdges.

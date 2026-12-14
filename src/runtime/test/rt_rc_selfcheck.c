@@ -20,6 +20,9 @@ extern int64_t rt_string_len(int64_t value);
 extern int64_t rt_heap_registry_count(void);
 extern int64_t rt_dict_new(int64_t cap_hint);
 extern int8_t rt_dict_set(int64_t dict, int64_t key, int64_t value);
+extern int64_t rt_rc_share_fresh_value(int64_t value);
+extern int64_t rt_rc_retain_value(int64_t value);
+extern int64_t rt_rc_release_value(int64_t value);
 
 static int failures = 0;
 
@@ -250,6 +253,30 @@ int main(int argc, char** argv) {
             rt_rc_release(unmapped_inner);
         }
         set_raw_graph(0);
+    }
+
+    printf("enum box roots (native RC stage 3):\n");
+    {
+        int64_t payload = arr();
+        check(rt_rc_share_fresh_value(payload) == 1, "payload array is a fresh root");
+        check(rt_rc_share_fresh_value(rt_enum_new(1, 1, rt_value_nil())) == 0,
+              "a unit-payload singleton is refused");
+        int64_t interned = rt_enum_new(0, 0, payload);
+        check(rt_rc_share_fresh_value(interned) == 0, "the interned box for its key is refused");
+        /* Fill the intern table: later boxes are private allocations. */
+        for (int64_t i = 1; i <= 4096; i++) rt_enum_new(9, 0, rt_value_int(i));
+        int64_t boxed = rt_enum_new(0, 1, payload);
+        rt_rc_retain_value(payload); /* the box's count of its payload */
+        check(rt_rc_share_fresh_value(boxed) == 1 && rt_rc_count(boxed) == 1,
+              "a private enum box is an rc root");
+        check(rt_enum_release_fresh(boxed) == 0 && rt_enum_box_free(boxed) == 0,
+              "explicit box frees refuse a rooted box");
+        check(rt_rc_release_value(payload) == 1 && rt_rc_count(payload) == 1,
+              "the creator's release leaves the box's count");
+        int64_t before = rt_heap_registry_count();
+        check(rt_rc_release_value(boxed) == 1 && rt_rc_count(payload) == -1 &&
+              rt_heap_registry_count() == before - 2,
+              "the box's last release frees it and cascades into its payload");
     }
 
     if (failures) printf("SELFCHECK FAILED (%d failures)\n", failures);

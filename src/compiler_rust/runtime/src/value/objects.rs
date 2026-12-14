@@ -807,6 +807,9 @@ pub extern "C" fn rt_enum_release_fresh(value: RuntimeValue) -> i64 {
     let Some(ptr) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
         return 0;
     };
+    if super::rc_graph::rc_is_rooted(value) {
+        return 0;
+    }
     let payload = unsafe { (*ptr).payload };
     if payload.is_nil() || payload.to_raw() == 0 || payload.is_bool() {
         return 0;
@@ -904,6 +907,11 @@ fn release_owned_wide_int_payload(payload: RuntimeValue) {
 
 fn release_owned_enum_box(ptr: *const RuntimeEnum) -> i64 {
     let ptr = ptr.cast_mut();
+    // An rc root (native RC stage 3) is owned by its count: rt_rc_release_value frees it.
+    // SAFETY: `ptr` is a registered enum box (checked by every caller).
+    if super::rc_graph::rc_is_rooted(unsafe { RuntimeValue::from_heap_ptr(ptr as *mut HeapHeader) }) {
+        return 0;
+    }
     if !super::heap::unregister_heap_ptr_checked_typed(ptr as *mut HeapHeader, HeapObjectType::Enum) {
         return 0;
     }
