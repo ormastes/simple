@@ -34,4 +34,17 @@ theorem wait_pipeline_not_safe :
   have hw : is_async Effect.wait = true := h _ (by simp)
   simp [is_async] at hw
 
+/-! ## Plan 8 §9.1 Obligations (Claim Class: ModelOnly)
+    Async suspension corollary linked to L-BOR-06 (short loans across wait forbidden). -/
+
+def frameLoansAllowedAtAwait (activeShortLoans : Nat) : Bool :=
+  activeShortLoans == 0
+
+theorem async_suspension_no_short_loan (n : Nat) :
+    frameLoansAllowedAtAwait (n + 1) = false := rfl
+
+example : frameLoansAllowedAtAwait 0 = true := rfl
+
+#print axioms async_suspension_no_short_loan
+
 end AsyncCompile

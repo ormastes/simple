@@ -193,4 +193,40 @@ theorem release_ok (s : BorrowState) (hv : valid s) :
     case isFalse => trivial
   · simp
 
+/-! ## Plan 8 §9.1 Obligations (Claim Class: ModelOnly)
+    Covers L-BOR-02 (loan_exclusivity) and L-BOR-07 (lease_region_fresh). -/
+
+/-- L-BOR-02: No valid borrow state permits an exclusive loan alongside any active shared loan. -/
+theorem loan_exclusivity (s : BorrowState) (hv : valid s) (hex : s.exclusive = true) :
+    s.shared = 0 :=
+  valid_exclusive_has_no_shared s hv hex
+
+structure LeaseEpoch where
+  ownerEpoch : Nat
+  activeViewEpoch : Option Nat
+  revoked : Bool
+  deriving DecidableEq, Repr
+
+def beginLeaseView (st : LeaseEpoch) : LeaseEpoch × Nat :=
+  let nextEp := st.ownerEpoch + 1
+  ({ ownerEpoch := nextEp, activeViewEpoch := some nextEp, revoked := false }, nextEp)
+
+def revokeLeaseView (st : LeaseEpoch) : LeaseEpoch :=
+  { st with activeViewEpoch := none, revoked := true }
+
+def leaseViewIsFresh (st : LeaseEpoch) (ep : Nat) : Bool :=
+  (!st.revoked) && (st.activeViewEpoch == some ep)
+
+/-- L-BOR-07: Sequential lease views advance epoch monotonically and revocation invalidates prior views. -/
+theorem lease_region_fresh (st : LeaseEpoch) :
+    let r1 := beginLeaseView st
+    let r2 := beginLeaseView (revokeLeaseView r1.1)
+    r2.2 > r1.2 ∧ leaseViewIsFresh (revokeLeaseView r1.1) r1.2 = false := by
+  simp [beginLeaseView, revokeLeaseView, leaseViewIsFresh]
+
+example : leaseViewIsFresh (revokeLeaseView (beginLeaseView ⟨0, none, false⟩).1) 1 = false := rfl
+
+#print axioms loan_exclusivity
+#print axioms lease_region_fresh
+
 end ManualPointerBorrow
