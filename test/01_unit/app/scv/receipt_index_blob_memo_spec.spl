@@ -1,0 +1,78 @@
+# Per-plan (head, path) blob memo used by _receipt_index_plan.
+use std.spec.*
+use app.scv.db.receipt_index_git.*
+use app.scv.db.receipt_index_git.{_receipt_index_plan, DbReceiptIndexBlobMemo, DbReceiptIndexBlobRead, db_receipt_index_blob_memo_new, db_receipt_index_blob_memo_find, db_receipt_index_blob_memo_store, db_receipt_index_blob_cached}
+use compiler.driver.scv.db_receipt.*
+use compiler.driver.scv.db_receipt_index.*
+use compiler.driver.scv.distributed_identity_map.{IdentityMapHighWater}
+use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
+use std.common.crypto.sha256.{sha256_text}
+
+fn memo_plan_authority() -> DbReceiptAuthority:
+    val (seed, public_key) = pure_ed25519_keypair_from_seed([42u8;32])
+    DbReceiptAuthority(repository: "repo", namespace: "00112233445566778899aabbccddeeff", epoch: 1, remote: "https://github.com/example/data", settled_ref: "refs/heads/settled", key_id: "settlement-key", public_key: public_key, schema_revision: "s1", reducer_revision: "r1")
+
+fn memo_plan_receipt(head: text) -> DbSettlementReceipt:
+    val authority = memo_plan_authority()
+    var receipt = DbSettlementReceipt(repository: authority.repository, namespace: authority.namespace, epoch: authority.epoch, remote: authority.remote, settled_ref: authority.settled_ref, previous_receipt: "", previous_head: "", accepted_head: head, accepted_tree: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", object_format: "sha1", high_water: [IdentityMapHighWater(entity_kind: "bug", sequence: 1)], schema_revision: "s1", reducer_revision: "r1", batch_digests: [sha256_text(head)], signer: authority.key_id, signature: [])
+    val (seed, public_key) = pure_ed25519_keypair_from_seed([42u8;32])
+    receipt.signature = pure_ed25519_sign(seed, public_key, db_receipt_signing_bytes(receipt).unwrap())
+    receipt
+
+val MEMO_HEAD = "0123456789abcdef0123456789abcdef01234567"
+val MEMO_OTHER_HEAD = "fedcba9876543210fedcba9876543210fedcba98"
+# Never a git directory: any real read against it must fail, never succeed.
+val MEMO_BOGUS_ROOT = "Z:/scv-receipt-index-memo-spec/no-such-root"
+
+describe "receipt index per-plan blob memo":
+    it "returns the identical stored value on a hit without touching git":
+        var memo = db_receipt_index_blob_memo_new()
+        memo = db_receipt_index_blob_memo_store(memo, MEMO_HEAD, "entries/x", Some("entry-bytes\n"))
+        memo = db_receipt_index_blob_memo_store(memo, MEMO_HEAD, "cursor", Some(""))
+        memo = db_receipt_index_blob_memo_store(memo, MEMO_HEAD, "by-commit/y", None)
+        val hit = db_receipt_index_blob_cached(memo, MEMO_BOGUS_ROOT, MEMO_HEAD, "entries/x").unwrap()
+        expect(hit.value.unwrap()).to_equal("entry-bytes\n")
+        expect(hit.memo.reads).to_equal(0)
+        val empty = db_receipt_index_blob_cached(memo, MEMO_BOGUS_ROOT, MEMO_HEAD, "cursor").unwrap()
+        expect(empty.value.is_some()).to_equal(true)
+        expect(empty.value.unwrap()).to_equal("")
+        val absent = db_receipt_index_blob_cached(memo, MEMO_BOGUS_ROOT, MEMO_HEAD, "by-commit/y").unwrap()
+        expect(absent.value.is_none()).to_equal(true)
+        expect(absent.memo.reads).to_equal(0)
+
+    it "keys on the full (head, path) and sends every miss to the real reader":
+        var memo = db_receipt_index_blob_memo_new()
+        memo = db_receipt_index_blob_memo_store(memo, MEMO_HEAD, "entries/x", Some("entry-bytes\n"))
+        expect(db_receipt_index_blob_memo_find(memo, MEMO_HEAD, "entries/x")).to_equal(0)
+        expect(db_receipt_index_blob_memo_find(memo, MEMO_OTHER_HEAD, "entries/x")).to_equal(-1)
+        expect(db_receipt_index_blob_memo_find(memo, MEMO_HEAD, "entries/x2")).to_equal(-1)
+        expect(db_receipt_index_blob_memo_find(memo, MEMO_HEAD, "entries/")).to_equal(-1)
+        # A miss is a real git read; against a non-repository it must fail
+        # closed and must not be cached.
+        val other = db_receipt_index_blob_cached(memo, MEMO_BOGUS_ROOT, MEMO_OTHER_HEAD, "entries/x")
+        expect(other.is_err()).to_equal(true)
+        expect(db_receipt_index_blob_memo_find(memo, MEMO_OTHER_HEAD, "entries/x")).to_equal(-1)
+
+    it "replays a plan's read sequence and re-reads nothing already read":
+        # head "" is the genesis plan: the real reader answers absent without
+        # spawning git, so every miss below is a genuine reader invocation.
+        var memo = db_receipt_index_blob_memo_new()
+        val paths = ["entries/d", "entries/d", "by-commit/c", "sequence/00000000000000000001", "entries/d", "by-commit/c", "sequence/00000000000000000001"]
+        for path in paths:
+            val read = db_receipt_index_blob_cached(memo, MEMO_BOGUS_ROOT, "", path).unwrap()
+            expect(read.value.is_none()).to_equal(true)
+            memo = read.memo
+        expect(memo.reads).to_equal(3)
+
+    it "drives the rewired genesis plan to the same result as an all-absent lookup":
+        # head "" reads nothing from git; this executes the memoized digest read,
+        # the cached request lookup and the hand-off to db_receipt_index_plan.
+        val receipt = memo_plan_receipt("1111111111111111111111111111111111111111")
+        val authority = memo_plan_authority()
+        val request = DbReceiptIndexGitRequest(source_root: MEMO_BOGUS_ROOT, remote: authority.remote, scratch_parent: MEMO_BOGUS_ROOT, expected_head: "", receipt: receipt, authority: authority)
+        val plan = _receipt_index_plan(MEMO_BOGUS_ROOT, "", request).unwrap()
+        val direct = db_receipt_index_plan(DbReceiptIndexCursor(count: 0, last_receipt: None), receipt, authority, DbReceiptIndexLookup(by_digest: None, by_commit: None, by_sequence: None), []).unwrap()
+        expect(plan.replay).to_be(false)
+        expect(plan.entry.sequence).to_equal(1u64)
+        expect(plan.encoded).to_equal(direct.encoded)
+        expect(plan.sequence_path).to_equal(direct.sequence_path)
