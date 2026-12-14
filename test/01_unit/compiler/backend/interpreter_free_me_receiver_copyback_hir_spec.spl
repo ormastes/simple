@@ -1,0 +1,48 @@
+use std.spec.{describe, it, expect, fail}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param}
+use compiler.backend.env.{Environment, EvalContext}
+use compiler.backend.backend_types.{Value}
+use compiler.hir.hir.*
+use compiler.common.diagnostics.span.{Span}
+
+fn test_copyout(mutable: bool):
+    val span = Span.default()
+    val ty = HirType(kind: HirTypeKind.Unit, span: span)
+    val caller = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 1), "owner"), has_type_: false, type_: ty, span: span)
+    val self_var = HirExpr(kind: HirExprKind.NamedVar(SymbolId(id: 2), "self"), has_type_: false, type_: ty, span: span)
+    val field = HirExpr(kind: HirExprKind.Field(self_var, "n", None), has_type_: false, type_: ty, span: span)
+    val seven = HirExpr(kind: HirExprKind.IntLit(7, None), has_type_: false, type_: ty, span: span)
+    val nil_value = HirExpr(kind: HirExprKind.NilLit, has_type_: false, type_: ty, span: span)
+    val setter = HirFunction(
+        symbol: SymbolId(id: 3), name: "set_number", type_params: [],
+        params: [HirParam(symbol: SymbolId(id: 2), name: "self", type_: ty, has_default: false, default: nil_value, span: span, is_mutable: false)],
+        return_type: ty, body: HirBlock(stmts: [HirStmt(kind: HirStmtKind.Assign(field, None, seven), span: span)], has: true, value: seven, span: span),
+        effects: [], visibility: Visibility.Public, is_async: false, is_static: false, is_public: true, is_method: false,
+        is_mutable: mutable, is_const: false, is_extern: false, func_attr: FunctionAttr.default(), has_suspension: false,
+        has_doc_comment: false, doc_comment: "", span: span, is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_generic_template: false
+    )
+    expect(interp_fn_has_copyout_param(setter)).to_equal(mutable)
+    val backend = InterpreterBackendImpl.new()
+    val hir = HirModule(name: "receiver_copyout", path: "receiver_copyout.spl", symbols: SymbolTable.new(), aop_advices: [])
+    val ctx = EvalContext(env: Environment.new(), module: hir, backend: backend, names: {}, fn_by_name: {}, has_fn_index: false, strict_mem: false)
+    val original = Value.Struct("Counter", {"n": Value.Int(0)})
+    ctx.env.define("owner", original)
+    val depth = backend.copyout_begin(ctx)
+    val result = backend.call_hir_function(setter, [original], ctx)
+    val args = [HirCallArg(has_name: false, name: "", value: caller, span: span)]
+    val finished = backend.copyout_finish(result, false, caller, args, depth, ctx, span)
+    if mutable:
+        expect(finished).to_equal(Ok(Value.Int(7)))
+        expect(ctx.env.lookup("owner")).to_equal(Some(Value.Struct("Counter", {"n": Value.Int(7)})))
+    else:
+        match finished:
+            case Err(error): expect(error.message).to_contain("struct field assignment through self is not written back")
+            case Ok(_): fail("plain fn self store unexpectedly succeeded")
+        expect(ctx.env.lookup("owner")).to_equal(Some(original))
+
+describe "backend free self copy-out":
+    it "commits a struct self store from free me and rejects the corresponding plain fn store":
+        test_copyout(true)
+        test_copyout(false)
