@@ -7,7 +7,7 @@
 # and the compiler lexer) and compiler closure/call-graph analysis.
 # Keep this module off compiler.* and the runner's front half.
 
-use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb, load_test_db_compat}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
 use app.test_runner.nogc_sync_mut.test_db_types.{TestStatus}
 use std.database.test_extended.{TestRunCount, TestRunAgeHours, TestDurationMs, current_test_source_revision}
 use app.test_runner.nogc_sync_mut.test_db_record.{TestDbRunRecord}
@@ -16,13 +16,13 @@ use std.common.traceability.run_plan.{TraceCaseEventFile}
 use app.test_runner.nogc_sync_mut.trace_summary.{validate_trace_summary}
 use std.common.perf.execution_metrics.{ResourcePresence}
 
-pub fn update_test_database_from_record(record: TestDbRunRecord, trace_run_id: text = "", trace_input_error: text = "") -> Result<RunnerTestDb, text>:
+pub fn update_test_database_from_record(record: TestDbRunRecord, trace_run_id: text = "", trace_input_error: text = "", base: text = "doc/08_tracking/test/test_db") -> Result<RunnerTestDb, text>:
     """Record one run into the test database. The core runner reaches this
     through src/app/test_runner_new/test_db_lane_main.spl (a child process) so
     the database modules stay out of its static closure; the row status
     (in_development / passed / failed) was classified from the full
     TestFileResult by test_db_record.test_db_file_row_from_result."""
-    val db_result = if trace_run_id == "": load_test_db_compat() else: RunnerTestDb.resume_trace_run(trace_run_id)
+    val db_result = if trace_run_id == "": RunnerTestDb.load_at(base) else: RunnerTestDb.resume_trace_owner(trace_run_id, false, base)
     var db = match db_result:
         case Ok(loaded): loaded
         case Err(reason):
@@ -45,27 +45,6 @@ pub fn update_test_database_from_record(record: TestDbRunRecord, trace_run_id: t
             match db.record_trace_case_events(run_id, row.path, row.trace_case_events_sdn):
                 case Ok(_): pass
                 case Err(reason): trace_errors.push("{row.path}: {reason}")
-        val status = if row.status == "in_development":
-            TestStatus.InDevelopment
-        elif row.status == "blocked":
-            TestStatus.Blocked
-        elif row.status == "feature_gated":
-            TestStatus.FeatureGated
-        elif row.status == "passed":
-            TestStatus.Passed
-        else:
-            TestStatus.Failed
-        db.update_test_result(
-            test_name: row.path,
-            test_file: row.path,
-            suite_name: "spec",
-            category: "",
-            status: status,
-            duration_ms: TestDurationMs(value: row.duration_ms.value.to_f64()),
-            cohort_id: row.cohort_id
-        )
-        if row.has_resource == ResourcePresence.Present:
-            db.record_resource_row(run_id, row)
 
     if trace_run_id != "":
         match db.db.get_trace_run_plan(run_id):
@@ -75,15 +54,40 @@ pub fn update_test_database_from_record(record: TestDbRunRecord, trace_run_id: t
                     case Err(reason): trace_errors.push(reason)
             case Ok(_): trace_errors.push("frozen execution plan is missing")
             case Err(reason): trace_errors.push(reason)
-    # Persist partial observations without claiming the planned run completed.
+    # Partial worker events still belong in the trace ledger. A prepared
+    # summary must reconcile before it can change ordinary verdict history,
+    # counters, or the timing baseline.
     if trace_run_id == "" or trace_errors.len() == 0:
+        for row in record.files:
+            val status = if row.status == "in_development":
+                TestStatus.InDevelopment
+            elif row.status == "blocked":
+                TestStatus.Blocked
+            elif row.status == "feature_gated":
+                TestStatus.FeatureGated
+            elif row.status == "passed":
+                TestStatus.Passed
+            else:
+                TestStatus.Failed
+            db.update_test_result(
+                test_name: row.path,
+                test_file: row.path,
+                suite_name: "spec",
+                category: "",
+                status: status,
+                duration_ms: TestDurationMs(value: row.duration_ms.value.to_f64()),
+                cohort_id: row.cohort_id
+            )
+            if row.has_resource == ResourcePresence.Present:
+                db.record_resource_row(run_id, row)
         db.complete_run(run_id, TestRunCount(value: record.test_count.value), TestRunCount(value: record.passed.value), TestRunCount(value: record.failed.value), TestRunCount(value: record.timed_out.value))
     db.cleanup_stale_runs(TestRunAgeHours(value: 48))
     val save_result = db.save()
     match save_result:
         case Ok(_):
             if trace_errors.len() > 0:
-                return Err("trace event persistence failed after summary save: " + trace_errors.join("; "))
+                val message = if trace_run_id == "": "trace event persistence failed after summary save: " else: "prepared trace summary was not recorded: "
+                return Err(message + trace_errors.join("; "))
             Ok(db)
         case Err(reason):
             print "Warning: Could not save test database: {reason}"
