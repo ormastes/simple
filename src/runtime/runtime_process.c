@@ -5524,9 +5524,11 @@ static SplArray* input_receipt_v1(int count){
 #endif
     return byte_endpoint_receipt_v1(count);
 }
-#define INPUT_REF_ARGS int64_t pid,int64_t generation,const char* root,int64_t root_bytes,const char* identity,int64_t identity_bytes
 #define INPUT_REF_PASS pid,generation,root,root_bytes,identity,identity_bytes
-SplArray* rt_process_input_enable_v1(INPUT_REF_ARGS){
+/* Keep exported signatures explicit for the runtime ABI scanner. */
+SplArray* rt_process_input_enable_v1(
+        int64_t pid, int64_t generation, const char* root, int64_t root_bytes,
+        const char* identity, int64_t identity_bytes){
     SplArray* a=input_receipt_v1(2);if(!a)return NULL;int status=-4;
 #if defined(__linux__)
     status=byte_endpoint_lock_v1();if(!status){
@@ -5541,7 +5543,10 @@ SplArray* rt_process_input_enable_v1(INPUT_REF_ARGS){
 #endif
     byte_endpoint_word_v1(a,0,status);return a;
 }
-SplArray* rt_process_input_install_v1(INPUT_REF_ARGS,const char* target,int64_t target_bytes,
+SplArray* rt_process_input_install_v1(
+        int64_t pid, int64_t generation, const char* root, int64_t root_bytes,
+        const char* identity, int64_t identity_bytes,
+        const char* target,int64_t target_bytes,
         const char* nonce,int64_t nonce_bytes,int64_t revision,int64_t expires){
     SplArray* a=input_receipt_v1(2);if(!a)return NULL;int status=-4;
 #if defined(__linux__)
@@ -5569,7 +5574,10 @@ SplArray* rt_process_input_install_v1(INPUT_REF_ARGS,const char* target,int64_t 
 #endif
     byte_endpoint_word_v1(a,0,status);return a;
 }
-SplArray* rt_process_input_revoke_v1(INPUT_REF_ARGS,const char* target,int64_t target_bytes,
+SplArray* rt_process_input_revoke_v1(
+        int64_t pid, int64_t generation, const char* root, int64_t root_bytes,
+        const char* identity, int64_t identity_bytes,
+        const char* target,int64_t target_bytes,
         const char* nonce,int64_t nonce_bytes,int64_t revision){
     SplArray* a=input_receipt_v1(2);if(!a)return NULL;int status=-4;
 #if defined(__linux__)
@@ -5587,7 +5595,9 @@ SplArray* rt_process_input_revoke_v1(INPUT_REF_ARGS,const char* target,int64_t t
 #endif
     byte_endpoint_word_v1(a,0,status);return a;
 }
-SplArray* rt_process_input_state_v1(INPUT_REF_ARGS){
+SplArray* rt_process_input_state_v1(
+        int64_t pid, int64_t generation, const char* root, int64_t root_bytes,
+        const char* identity, int64_t identity_bytes){
     SplArray* a=input_receipt_v1(268);if(!a)return NULL;int status=-4;
 #if defined(__linux__)
     status=byte_endpoint_lock_v1();if(!status){
@@ -5612,7 +5622,10 @@ SplArray* rt_process_input_state_v1(INPUT_REF_ARGS){
 #endif
     byte_endpoint_word_v1(a,0,status);return a;
 }
-SplArray* rt_process_input_write_some_v1(INPUT_REF_ARGS,const char* target,int64_t target_bytes,
+SplArray* rt_process_input_write_some_v1(
+        int64_t pid, int64_t generation, const char* root, int64_t root_bytes,
+        const char* identity, int64_t identity_bytes,
+        const char* target,int64_t target_bytes,
         const char* nonce,int64_t nonce_bytes,int64_t revision,int64_t attempt,
         const char* data,int64_t data_bytes,int64_t offset,int64_t maximum){
     SplArray* a=input_receipt_v1(4);if(!a)return NULL;int status=-4;
@@ -5675,7 +5688,6 @@ SplArray* rt_process_input_write_some_v1(INPUT_REF_ARGS,const char* target,int64
 #endif
     byte_endpoint_word_v1(a,0,status);return a;
 }
-#undef INPUT_REF_ARGS
 #undef INPUT_REF_PASS
 
 #ifdef _WIN32
