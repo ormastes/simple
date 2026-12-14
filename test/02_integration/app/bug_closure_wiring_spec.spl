@@ -31,7 +31,7 @@ use std.nogc_sync_mut.io.env_ops.{cwd}
 use std.database.test_extended.database.{TestDatabaseExtended}
 use std.database.test_extended.source_revision.{TestSourceRevision}
 use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
-use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestBackendName}
+use test.helpers.closure_worker_fixture.{record_closure_worker_fixture}
 use app.bug.workaround_index.{WorkaroundIndex, WorkaroundLink, WorkaroundLineNumber, WorkaroundCompleteness, encode_workaround_index}
 
 val CLI_RUN_TIMEOUT_MS: i64 = 120000
@@ -247,27 +247,22 @@ describe "bug-closure-check":
         step("No invocation changed the bug database")
         expect(file_read_text(DB_PATH)).to_equal(clean_before)
 
-fn _record_run_events(owner: RunnerTestDb, run_id: text, path: text, case_name: text, outcome: text, backend_name: text):
-    val start_facts = TraceCaseFacts(backend: Some(TestBackendName(value: backend_name)))
-    val events = [
-        TraceCaseEvent(case_name: case_name, phase: "started", outcome: "not_finished", facts: Some(start_facts)),
-        TraceCaseEvent(case_name: case_name, phase: "finished", outcome: outcome)
-    ]
-    match owner.db.record_trace_case_events(run_id, path, events):
-        case Ok(_): pass
-        case Err(reason): fail("fixture trace write failed: {reason}")
-
 fn _setup_observed_testdb(pre_repro_outcome: text, post_head: text, split: bool = false, db_name: text = "test_db.sdn") -> (text, text, text, text):
     val test_db_path = FIXTURE_DIR + "/" + db_name
     var owner = RunnerTestDb(db: TestDatabaseExtended.create(test_db_path), current_run_id: "")
     val pre_run = owner.start_run(Some(TestSourceRevision(value: _fixture_pre_head())))
-    _record_run_events(owner, pre_run, "test/repro_spec.spl", "reproduces", pre_repro_outcome, "interpreter")
     val post_run = owner.start_run(Some(TestSourceRevision(value: post_head)))
-    _record_run_events(owner, post_run, "test/repro_spec.spl", "reproduces", "passed", "interpreter")
     val prevention_run = if split: owner.start_run(Some(TestSourceRevision(value: post_head))) else: post_run
-    if pre_run == "" or post_run == "" or prevention_run == "" or pre_run == post_run or (split and prevention_run == post_run):
+    if pre_run == "" or post_run == "" or prevention_run == "" or pre_run == post_run or (split and (prevention_run == pre_run or prevention_run == post_run)):
         fail("fixture did not allocate distinct run IDs")
-    _record_run_events(owner, prevention_run, "test/prevent_spec.spl", "prevents", "passed", "interpreter")
+    record_closure_worker_fixture(owner, pre_run, [("test/repro_spec.spl", "reproduces", pre_repro_outcome, "interpreter")])
+    val repro_row = ("test/repro_spec.spl", "reproduces", "passed", "interpreter")
+    val prevention_row = ("test/prevent_spec.spl", "prevents", "passed", "interpreter")
+    if split:
+        record_closure_worker_fixture(owner, post_run, [repro_row])
+        record_closure_worker_fixture(owner, prevention_run, [prevention_row])
+    else:
+        record_closure_worker_fixture(owner, post_run, [repro_row, prevention_row])
     match owner.save():
         case Ok(_): pass
         case Err(reason): fail("fixture TestDB save failed: {reason}")
