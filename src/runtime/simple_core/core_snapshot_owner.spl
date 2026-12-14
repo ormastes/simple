@@ -1,0 +1,129 @@
+# Private single-thread invocation owners for temporary snapshot restores.
+# Nested invocations close in stack order independently of transient scopes.
+
+@unsafe(reason: "allocates an invocation record and returns zero on failure", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: i64, size: i64) -> i64
+@unsafe(reason: "grows the private allocation ledger; zero leaves the old buffer owned", capabilities: [ffi, raw_ptr])
+extern fn realloc(ptr: i64, size: i64) -> i64
+@unsafe(reason: "releases a ledger or invocation record allocated by this module", capabilities: [ffi, raw_ptr])
+extern fn free(ptr: i64)
+@unsafe(reason: "reads a word within a live private invocation allocation", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(ptr: i64, byte_offset: i64) -> i64
+@unsafe(reason: "writes a word within a live private invocation allocation", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(ptr: i64, byte_offset: i64, value: i64)
+@unsafe(reason: "neutralizes a stale transient row for a newly owned raw address", capabilities: [ffi, raw_ptr])
+extern fn snapshot_note_disjoint(ptr: i64, kind: i64) -> i64
+@unsafe(reason: "publishes transitions between empty and nonempty invocation stacks", capabilities: [ffi])
+extern fn snapshot_set_invocation_active(active: bool)
+@unsafe(reason: "releases a registered array only when the owner identity matches", capabilities: [ffi])
+extern fn snapshot_owner_array_reclaim(owner: i64, value: i64)
+@unsafe(reason: "releases a registered numeric box only when the owner identity matches", capabilities: [ffi])
+extern fn snapshot_owner_box_reclaim(owner: i64, value: i64)
+
+const OWNER_PARENT: i64 = 0
+const OWNER_ID: i64 = 8
+const OWNER_ITEMS: i64 = 16
+const OWNER_LENGTH: i64 = 24
+const OWNER_CAP: i64 = 32
+const OWNER_MAX_DEPTH: i64 = 4096
+const OWNER_MAX_ITEMS: i64 = 16777216
+
+var snapshot_active_owner: i64 = 0
+var snapshot_next_owner_id: i64 = 1
+var snapshot_owner_depth: i64 = 0
+
+@always_inline
+fn owner_read(ptr: i64, offset: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_load_i64(ptr, offset)
+
+@always_inline
+fn owner_write(ptr: i64, offset: i64, value: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_store_i64(ptr, offset, value)
+
+fn owner_matches(id: i64) -> bool:
+    id > 0 and snapshot_active_owner != 0 and owner_read(snapshot_active_owner, OWNER_ID) == id
+
+# reason: internal invocation ABI returns a scalar identity token
+@allow(primitive_api)
+pub fn rt_simple_core_snapshot_owner_begin_v1() -> i64:
+    val id = snapshot_next_owner_id
+    if id == 0 or snapshot_owner_depth >= OWNER_MAX_DEPTH: return 0
+    var owner = 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        owner = calloc(1, 40)
+    if owner == 0: return 0
+    snapshot_next_owner_id = if id == 9223372036854775807: 0 else: id + 1
+    owner_write(owner, OWNER_PARENT, snapshot_active_owner)
+    owner_write(owner, OWNER_ID, id)
+    snapshot_active_owner = owner
+    snapshot_owner_depth = snapshot_owner_depth + 1
+    if snapshot_owner_depth == 1:
+        unsafe(capabilities: [ffi]):
+            snapshot_set_invocation_active(true)
+    id
+
+# reason: allocator handoff supplies a tagged handle and its known object kind
+@allow(primitive_api)
+pub fn snapshot_owner_record(id: i64, value: i64, kind: i64) -> i64:
+    if not owner_matches(id) or (value & 7) != 1: return 0
+    val owner = snapshot_active_owner
+    val len = owner_read(owner, OWNER_LENGTH)
+    if len >= OWNER_MAX_ITEMS: return 0
+    val cap = owner_read(owner, OWNER_CAP)
+    var items = owner_read(owner, OWNER_ITEMS)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if snapshot_note_disjoint(value & -8, kind) < 0: return 0
+        if len == cap:
+            val next_cap = if cap == 0: 16 else: cap * 2
+            items = realloc(items, next_cap * 16)
+            if items == 0: return 0
+            owner_write(owner, OWNER_ITEMS, items)
+            owner_write(owner, OWNER_CAP, next_cap)
+    owner_write(items, len * 16, value)
+    owner_write(items, len * 16 + 8, kind)
+    owner_write(owner, OWNER_LENGTH, len + 1)
+    1
+
+# reason: internal codec saves a scalar ledger position before restoring
+@allow(primitive_api)
+pub fn snapshot_owner_mark(id: i64) -> i64:
+    if not owner_matches(id): return -1
+    owner_read(snapshot_active_owner, OWNER_LENGTH)
+
+# reason: internal codec rolls back allocations after a validated position
+@allow(primitive_api)
+pub fn snapshot_owner_rewind(id: i64, mark: i64) -> i64:
+    if not owner_matches(id) or mark < 0: return 0
+    val owner = snapshot_active_owner
+    var len = owner_read(owner, OWNER_LENGTH)
+    if mark > len: return 0
+    val items = owner_read(owner, OWNER_ITEMS)
+    while len > mark:
+        len = len - 1
+        val value = owner_read(items, len * 16)
+        val kind = owner_read(items, len * 16 + 8)
+        unsafe(capabilities: [ffi]):
+            if kind == 2:
+                snapshot_owner_array_reclaim(id, value)
+            else:
+                snapshot_owner_box_reclaim(id, value)
+    owner_write(owner, OWNER_LENGTH, len)
+    1
+
+# reason: internal invocation ABI closes the matching active identity
+@allow(primitive_api)
+pub fn rt_simple_core_snapshot_owner_end_v1(id: i64) -> i64:
+    if snapshot_owner_rewind(id, 0) == 0: return 0
+    val owner = snapshot_active_owner
+    snapshot_active_owner = owner_read(owner, OWNER_PARENT)
+    snapshot_owner_depth = snapshot_owner_depth - 1
+    if snapshot_owner_depth == 0:
+        unsafe(capabilities: [ffi]):
+            snapshot_set_invocation_active(false)
+    val items = owner_read(owner, OWNER_ITEMS)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if items != 0: free(items)
+        free(owner)
+    1
