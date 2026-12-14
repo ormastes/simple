@@ -11,8 +11,7 @@
 #
 # WHAT IT DOES
 #   For every *_spec.spl under test/, extract literal paths consumed by file-read/existence APIs
-#   (directly or through literal val/var bindings), and report the ones that do not exist in
-#   the committed tree (git ls-files) nor on disk.
+#   (directly or through literal val/var bindings), and report missing on-disk inputs.
 #
 # NON-VACUITY / FAIL-CLOSED CONTRACT
 #   * --selftest runs BEFORE every scan and is FATAL. It plants a fixture spec
@@ -37,8 +36,8 @@
 #     src/ scripts/ test/ tools/ examples/ config/ bin/ doc/ .spipe/
 #   * Literals containing interpolation ({...}), globs (*?[]), or a trailing
 #     path separator are skipped --- they are not single concrete paths.
-#   * A path is considered PRESENT if git ls-files matches it exactly, or if it
-#     is a tracked DIRECTORY prefix, or if it exists on disk (build outputs).
+#   * The filesystem is authoritative. Index entries cannot supply the bytes
+#     of deleted files or dangling symbolic links.
 #
 # Usage:
 #   sh scripts/check/check-spec-missing-path-vacuity.shs [--selftest-only] [ROOT...]
@@ -55,16 +54,8 @@ REPO=$(git rev-parse --show-toplevel) || scan_error "cannot resolve the reposito
 cd "$REPO" || scan_error "cannot enter the repository root"
 
 WORK=$(mktemp -d) || scan_error "cannot create the scan workspace"
+WORK=$(cd "$WORK" && pwd -P) || scan_error "cannot resolve the scan workspace"
 trap 'rm -rf "$WORK"' EXIT INT TERM
-
-TRACKED="$WORK/tracked.txt"
-git -c core.quotePath=false ls-files > "$TRACKED" || scan_error "cannot list tracked files"
-[ -s "$TRACKED" ] || scan_error "no tracked files found"
-
-# Directory prefixes of every tracked file, so a spec naming a directory counts.
-awk '{ n = split($0, seg, "/"); acc = seg[1]; for (i = 2; i < n; i++) { print acc; acc = acc "/" seg[i] } if (n > 1) print acc }' \
-  "$TRACKED" > "$WORK/dirs.txt" || scan_error "cannot list tracked directories"
-sort -u "$TRACKED" "$WORK/dirs.txt" > "$WORK/known.txt" || scan_error "cannot sort known paths"
 
 list_specs() {
   find "$@" -name '*_spec.spl' -type f
@@ -73,7 +64,7 @@ list_specs() {
 # extract_paths <listfile> -> stdout: "path<TAB>spec" per candidate, ONE awk pass over all specs
 extract_paths() {
   tr '\n' '\000' < "$1" > "$1.nul" || return 2
-  xargs -0 awk '
+  LC_ALL=C xargs -0 awk '
     function reset() {
       split("", kinds); split("", values); split("", scopes); split("", parent)
       split("", bound); split("", scope_stack); split("", indents)
@@ -178,18 +169,22 @@ scan() {
   if [ "$_nspecs" -gt 0 ]; then
     extract_paths "$_out.files" > "$_cand" || return 2
   fi
-  # Batch existence check: one pass over the known-path set, not one grep per
-  # candidate (a per-candidate grep over 110k tracked paths does not terminate).
+  # Check each distinct path once, including tracked paths. Keep every
+  # referring spec when multiple readers share a missing input.
   if [ -s "$_cand" ]; then
-    sort -u "$_cand" > "$_cand.s" || return 2
-    awk -F'\t' 'NR==FNR { known[$0]=1; next } { if (!($1 in known)) print $2 "\t" $1 }' \
-      "$WORK/known.txt" "$_cand.s" > "$_cand.missing" || return 2
-    # second gate: present on disk but untracked (build outputs) is NOT a miss
-    while IFS="$(printf '\t')" read -r sp pp; do
-      [ -n "$pp" ] || continue
-      [ -e "$pp" ] && continue
-      printf '%s\t%s\n' "$sp" "$pp" >> "$_out" || return 2
-    done < "$_cand.missing" || return 2
+    LC_ALL=C sort -u "$_cand" > "$_cand.s" || return 2
+    _last=
+    _present=0
+    _tab=$(printf '\t')
+    while IFS="$_tab" read -r pp sp; do
+      [ -n "$pp" ] && [ -n "$sp" ] || return 2
+      if [ "$pp" != "$_last" ]; then
+        _last=$pp
+        if [ -e "$pp" ]; then _present=1; else _present=0; fi
+      fi
+      [ "$_present" = 1 ] && continue
+      printf '%s\t%s\n' "$sp" "$pp" || return 2
+    done < "$_cand.s" > "$_out" || return 2
   fi
   echo "$_nspecs"
 }
@@ -277,8 +272,13 @@ EOF
   [ "$nr" = "1" ] && [ ! -s "$st/nonread.hits" ] || {
     echo "selftest: FAILED -- non-read/comment/docstring literals harvested"; ok=0;
   }
+  # Reuse a known tracked path from an empty worktree view. The repository
+  # index must not hide its absence in the directory where the spec runs.
+  mkdir "$st/empty" || return 1
+  (cd "$st/empty" && scan "$st/neg.list" "$st/absent.hits") >/dev/null || return 1
+  [ -s "$st/absent.hits" ] || { echo "selftest: FAILED -- absent tracked path was accepted"; ok=0; }
   [ "$ok" = "1" ] || return 1
-  echo "selftest: OK -- 6 controls (discovery, missing, present, comment, bound/multiline, non-read discrimination)"
+  echo "selftest: OK -- 7 controls (discovery, missing, present, comment, bound/multiline, non-read discrimination, absent tracked file)"
   return 0
 }
 
@@ -289,7 +289,7 @@ fi
 
 case "${1:-}" in
   --selftest-only)
-    echo "PASS -- selftest only, 6 controls checked"
+    echo "PASS -- selftest only, 7 controls checked"
     exit 0
     ;;
 esac
