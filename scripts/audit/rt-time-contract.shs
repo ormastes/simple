@@ -36,6 +36,7 @@ verdict() {
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 binding="$root/src/lib/nogc_async_mut/io/time_ops.spl"
+wall="$root/src/lib/sffi/wall_clock.spl"
 sync_facade="$root/src/lib/nogc_sync_mut/io/time_ops.spl"
 rust="$root/src/compiler_rust/runtime/src/value/sffi/time.rs"
 runtime_value_mod="$root/src/compiler_rust/runtime/src/value/mod.rs"
@@ -48,15 +49,18 @@ bootstrap_time="$root/src/compiler_rust/lib/std/src/sys/sffi/time.spl"
 progress="$root/src/compiler_rust/lib/std/src/spec/progress.spl"
 timestamp_c="$root/src/runtime/runtime_timestamp.c"
 L='rt time contract'
-for f in "$binding" "$sync_facade" "$rust" "$runtime_value_mod" "$interpreter" "$interpreter_registry" \
+for f in "$wall" "$binding" "$sync_facade" "$rust" "$runtime_value_mod" "$interpreter" "$interpreter_registry" \
          "$runtime_c" "$context_manager" "$test_runner" "$bootstrap_time" "$progress" "$timestamp_c"; do
     need_file "$f" "$L"
 done
 
+ck 'async facade exports wall clock owner' grep -Eq '^export use std[.]sffi[.]wall_clock[.][{]([^}]*, *)?time_now_unix_micros[,}]' "$binding"
 for symbol in rt_time_now_unix_micros rt_time_now_nanos rt_time_now_micros; do
+    owner=$binding
+    if [ "$symbol" = rt_time_now_unix_micros ]; then owner=$wall; fi
     ck "$symbol extern declares negative sentinel is failure" \
-        sh -c 'grep -B1 -F "extern fn $1" "$2" | grep -q "negative sentinel is failure"' _ "$symbol" "$binding"
-    ckeq "$symbol call sites in binding" "$(cnt "$symbol()" "$binding")" 2
+        sh -c 'grep -B1 -F "extern fn $1" "$2" | grep -q "negative sentinel is failure"' _ "$symbol" "$owner"
+    ckeq "$symbol call sites in binding" "$(cnt "$symbol()" "$owner")" 2
 done
 
 # 4 lexically scoped raw clock calls, not 3: the fourth is `time_now_seconds()`
@@ -66,13 +70,18 @@ done
 # it is a whole-second clock with no negative sentinel contract, so it is
 # correctly excluded from the sentinel loop above. Pinned by identity as well
 # as by count so a fifth, unrelated block cannot hide inside the total.
-ckeq 'lexically scoped raw clock calls' "$(cnt 'unsafe(capabilities: \[ffi\]):' "$binding")" 4
+ckeq 'wall clock scoped raw call' "$(cnt 'unsafe(capabilities: \[ffi\]):' "$wall")" 1
+ckeq 'remaining scoped raw clock calls' "$(cnt 'unsafe(capabilities: \[ffi\]):' "$binding")" 3
 ck 'legacy seconds provider annotated' grep -Fq '@unsafe(reason: "raw wall-clock second provider", capabilities: [ffi])' "$binding"
 ck 'legacy seconds wrapper present' grep -q '^pub fn time_now_seconds() -> i64:$' "$binding"
 ck 'sync facade delegates to async owner' grep -q '^export use std\.nogc_async_mut\.io\.time_ops\.{' "$sync_facade"
 ck 'sync facade re-exports time_now_seconds' grep -q 'time_now_seconds,' "$sync_facade"
-ckeq 'sentinel-lifting error codes' "$(cnt 'E-SFFI-TIME-00[123]' "$binding")" 3
-ckeq 'raw clock externs' "$(cnt '^extern fn rt_time_now_' "$binding")" 4
+ckeq 'wall sentinel' "$(cnt 'E-SFFI-TIME-001' "$wall")" 1
+for code in 002 003; do
+    ckeq "monotonic sentinel $code" "$(cnt "E-SFFI-TIME-$code" "$binding")" 1
+done
+ckeq 'raw wall clock extern' "$(cnt '^extern fn rt_time_now_' "$wall")" 1
+ckeq 'remaining raw clock externs' "$(cnt '^extern fn rt_time_now_' "$binding")" 3
 
 for wrapper in try_rt_time_now_unix_micros try_rt_time_now_nanos try_rt_time_now_micros; do
     ck "$wrapper lifts to Option" grep -q "pub fn $wrapper() -> Option<i64>" "$rust"

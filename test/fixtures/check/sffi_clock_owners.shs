@@ -1,0 +1,39 @@
+#!/bin/sh
+# Keep the public re-export, raw call boundary and sentinel lifts independently pinned.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+guard=scripts/audit/rt-time-contract.shs
+mkdir -p "$tmp/scripts/audit"
+cp "$guard" "$tmp/$guard"
+wall=src/lib/sffi/wall_clock.spl
+binding=src/lib/nogc_async_mut/io/time_ops.spl
+mkdir -p "$tmp/src/lib/sffi" "$tmp/src/lib/nogc_async_mut/io"
+for tree in compiler_rust runtime lib/nogc_sync_mut; do
+    ln -s "$PWD/src/$tree" "$tmp/src/$tree"
+done
+cp "$wall" "$tmp/$wall"
+cp "$binding" "$tmp/$binding"
+reject() {
+    rc=0
+    sh "$tmp/$guard" > "$tmp/log" 2>&1 || rc=$?
+    if [ "$rc" != "$1" ] || ! grep -Fq "$2" "$tmp/log"; then
+        cat "$tmp/log"
+        exit 1
+    fi
+}
+sed '/^export use std.sffi.wall_clock/d' "$binding" >"$tmp/$binding"
+reject 1 'async facade exports'
+sed 's/TIME-002/TIME-003/' "$binding" >"$tmp/$binding"
+reject 1 'monotonic sentinel 002'
+cp "$binding" "$tmp/$binding"
+sed 's/negative sentinel is failure/unknown/' "$wall" >"$tmp/$wall"
+reject 1 'rt_time_now_unix_micros extern declares'
+sed 's/TIME-001/TIME-003/' "$wall" >"$tmp/$wall"
+reject 1 'wall sentinel'
+sed '/^    unsafe(/d' "$wall" >"$tmp/$wall"
+reject 1 'wall clock scoped raw call'
+rm "$tmp/$wall"
+reject 2 'missing'
+echo 'PASS 6 clock ownership controls'

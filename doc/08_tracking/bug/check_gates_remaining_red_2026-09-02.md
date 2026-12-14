@@ -252,3 +252,7 @@ bodyless-parity remain red on the merits).
 ### 2026-12-14 — Guard repairs
 
 Core purity and the seed registry passed in the earlier release work recorded in this bug shard. The I/O authority child now checks the extracted path owner and passed 18 assertions plus five mutation controls. Bodyless fixtures now use isolated source directories under the checkout. Six simulated controls passed. TODO 1284 still requires a source-matched compiler for live parity. The full SFFI aggregate is outstanding.
+
+### 2026-12-14 — SFFI authority passed
+
+All 40 active guards passed on Linux with the existing inventory limits. [Audit evidence](../../10_metrics/tracking/sffi_authority_17063.md) records each child result. Live bodyless parity remains open under TODO 1284.
