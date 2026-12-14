@@ -20859,8 +20859,18 @@ static char* rt_core_text_arg_to_cstr(const uint8_t* ptr, uint64_t len) {
     return out;
 }
 
+/* An environment operand containing NUL must not alias its C-string prefix. */
+static char* rt_core_env_arg_to_cstr(const uint8_t* ptr, uint64_t len) {
+    char* out = rt_core_text_arg_to_cstr(ptr, len);
+    if (out && memchr(out, '\0', (size_t)len)) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
 /* Only file paths inherit the Windows /tmp mount. Environment keys and
- * values use rt_core_text_arg_to_cstr directly and must remain literal. */
+ * values use rt_core_env_arg_to_cstr and remain literal. */
 static char* rt_core_path_arg_to_cstr(const uint8_t* ptr, uint64_t len) {
 #if defined(_WIN32)
     if ((!ptr && len != 0) || len > SIZE_MAX - 1) return NULL;
@@ -20951,7 +20961,7 @@ static int64_t rt_env_get_cstr(const char* key) {
 #endif
 }
 int64_t rt_env_get(const uint8_t* key_ptr, uint64_t key_len) {
-    char* key = rt_core_text_arg_to_cstr(key_ptr, key_len);
+    char* key = rt_core_env_arg_to_cstr(key_ptr, key_len);
     int64_t result = rt_env_get_cstr(key);
     free(key);
     return result;
@@ -20968,10 +20978,10 @@ int64_t rt_env_get_raw(const uint8_t* key_ptr, uint64_t key_len) {
 }
 
 int64_t rt_env_get_value(int64_t key) {
-    char* name = rt_text_cstr_dup(key);
-    int64_t result = rt_env_get_cstr(name);
-    free(name);
-    return result;
+    const char* data;
+    size_t len;
+    if (!rt_text_view_abi(key, &data, &len)) return rt_core_nil();
+    return rt_env_get((const uint8_t*)data, (uint64_t)len);
 }
 
 SPL_BSS_SECTION("spl_lexer") static atomic_flag rt_lexer_source_lock = ATOMIC_FLAG_INIT;
@@ -21089,7 +21099,7 @@ int64_t rt_lexer_source_slice(int64_t start, int64_t end) {
 }
 
 int64_t rt_env_get_i64(const uint8_t* key_ptr, uint64_t key_len, int64_t default_value) {
-    char* key = rt_core_text_arg_to_cstr(key_ptr, key_len);
+    char* key = rt_core_env_arg_to_cstr(key_ptr, key_len);
     if (!key) return default_value;
     char* value = rt_env_owned(key);
     if (!value || value[0] == '\0') {
@@ -21122,8 +21132,8 @@ static bool rt_win_env_fits(const char* key, const char* value) {
 #endif
 
 bool rt_env_set(const uint8_t* key_ptr, uint64_t key_len, const uint8_t* value_ptr, uint64_t value_len) {
-    char* key = rt_core_text_arg_to_cstr(key_ptr, key_len);
-    char* value = rt_core_text_arg_to_cstr(value_ptr, value_len);
+    char* key = rt_core_env_arg_to_cstr(key_ptr, key_len);
+    char* value = rt_core_env_arg_to_cstr(value_ptr, value_len);
     if (!key || !value) {
         free(key);
         free(value);
@@ -21155,7 +21165,7 @@ bool rt_env_set(const uint8_t* key_ptr, uint64_t key_len, const uint8_t* value_p
  * SimpleOS cross-link could not resolve it. Signature is the (ptr,len) text
  * ABI, matching rt_env_set directly above: &[I64,I64] -> &[I8]. */
 int8_t rt_env_remove(const uint8_t* key_ptr, uint64_t key_len) {
-    char* key = rt_core_text_arg_to_cstr(key_ptr, key_len);
+    char* key = rt_core_env_arg_to_cstr(key_ptr, key_len);
     if (!key) return 0;
 #if defined(_WIN32)
     wchar_t* wide_key = native_env_widen(key);
