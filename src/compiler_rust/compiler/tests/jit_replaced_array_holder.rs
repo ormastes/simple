@@ -180,3 +180,248 @@ fn main() -> i64:
     // Copying on each call retains 64 MiB, excluding small holder allocations.
     assert!(retained < 4 * 1024 * 1024, "retained {retained} bytes");
 }
+
+fn main_mir(src: &str) -> String {
+    let ast = Parser::new(src).parse().unwrap();
+    let hir = hir::lower(&ast).unwrap();
+    let module = mir::lower_to_mir_jit(&hir).unwrap();
+    let main = module.functions.iter().find(|f| f.name == "main").unwrap();
+    format!("{:?}", main.blocks)
+}
+
+const NESTED: &str = r#"
+struct S:
+    buf: [i64]
+    n: i64
+struct O:
+    s: S
+    k: i64
+"#;
+
+const CLASS: &str = r#"
+class C:
+    buf: [i64]
+    n: i64
+
+    fn myself() -> C:
+        self
+"#;
+
+#[test]
+fn nested_inline_snapshot_replacement() {
+    let (answer, retained) = run(&format!(
+        "{NESTED}
+fn main() -> i64:
+    var b = [0; 4096]
+    var o = O(s: S(buf: [0], n: 0), k: 0)
+    for i in 0..2048:
+        b[0] = i
+        o = O(s: S(buf: b, n: i), k: i)
+    b[0] = 77
+    o.s.n + o.s.buf[0] + o.k
+"
+    ));
+    assert_eq!(answer, 2047 * 3);
+    // 2048 unreleased nested snapshots cost 64 MiB.
+    assert!(retained < 4 * 1024 * 1024, "retained {retained} bytes");
+}
+
+#[test]
+fn nested_field_writes_keep_their_buffers() {
+    for store in ["o.s.buf = [50]", "o.s = S(buf: [50], n: 0)"] {
+        let src = format!(
+            "{NESTED}
+fn main() -> i64:
+    var b = [3, 4]
+    var o = O(s: S(buf: [1], n: 0), k: 0)
+    for i in 0..4:
+        b[0] = i
+        o = O(s: S(buf: b, n: i), k: i)
+        {store}
+    o.s.buf[0]
+"
+        );
+        assert!(!main_mir(&src).contains("rt_array_free"), "{store}");
+        assert_eq!(run(&src).0, 50, "{store}");
+    }
+}
+
+#[test]
+fn nested_reads_before_replacement_keep_their_values() {
+    for (bind, read) in [
+        ("val x = o.s.buf", "x[0]"),
+        ("val x = [o.s.buf]", "x[0][0]"),
+        ("val x = o", "x.s.buf[0]"),
+        ("val x = \\: o.s.buf[0]", "x()"),
+    ] {
+        let src = format!(
+            "{NESTED}
+fn main() -> i64:
+    var b = [1, 2]
+    var o = O(s: S(buf: [0], n: 0), k: 0)
+    o = O(s: S(buf: b, n: 1), k: 1)
+    {bind}
+    b[0] = 5
+    o = O(s: S(buf: b, n: 2), k: 2)
+    b[0] = 9
+    {read} * 10 + o.s.buf[0]
+"
+        );
+        // Every binding, the by-value capture included, keeps the old buffer
+        // (1); the interpreter prints the same.
+        assert_eq!(run(&src).0, 15, "{bind}");
+    }
+}
+
+#[test]
+fn nested_self_reference_and_growth() {
+    let (answer, _) = run(&format!(
+        "{NESTED}
+fn main() -> i64:
+    var b = [42]
+    var o = O(s: S(buf: b, n: 0), k: 0)
+    b[0] = 0
+    o = O(s: S(buf: o.s.buf, n: 1), k: 1)
+    var t = 0
+    for i in 0..6:
+        b[0] = i
+        o = O(s: S(buf: b, n: o.s.buf[0] + o.s.n), k: i)
+        o.s.buf.push(i)
+        t = t + o.s.buf.len()
+    t * 100 + o.s.buf[0]
+"
+    ));
+    assert_eq!(answer, 1205);
+}
+
+#[test]
+fn class_snapshot_replacement() {
+    let (answer, retained) = run(&format!(
+        "{CLASS}
+fn main() -> i64:
+    var b = [0; 4096]
+    var c = C(buf: [0], n: 0)
+    for i in 0..2048:
+        b[0] = i
+        c = C(buf: b, n: i)
+    b[0] = 77
+    c.n + c.buf[0]
+"
+    ));
+    assert_eq!(answer, 4094);
+    assert!(retained < 4 * 1024 * 1024, "retained {retained} bytes");
+}
+
+#[test]
+fn class_references_before_replacement_keep_their_values() {
+    for (bind, read) in [
+        ("val x = c.buf", "x[0]"),
+        ("val x = c", "x.buf[0]"),
+        ("val x = c.myself()", "x.buf[0]"),
+        ("val x = [c]", "x[0].buf[0]"),
+        ("val x = \\: c.buf[0]", "x()"),
+    ] {
+        let src = format!(
+            "{CLASS}
+fn main() -> i64:
+    var b = [1, 2]
+    var c = C(buf: [0], n: 0)
+    c = C(buf: b, n: 1)
+    {bind}
+    b[0] = 5
+    c = C(buf: b, n: 2)
+    b[0] = 9
+    {read} * 10 + c.buf[0]
+"
+        );
+        // Every binding, the by-value capture included, keeps the old buffer
+        // (1); the interpreter prints the same.
+        assert_eq!(run(&src).0, 15, "{bind}");
+    }
+}
+
+#[test]
+fn plain_local_snapshot_overwrite() {
+    let (answer, retained) = run(r#"
+fn main() -> i64:
+    var b = [0; 4096]
+    var h = [0]
+    for i in 0..2048:
+        b[0] = i
+        h = b
+    b[0] = 77
+    h[0] + b[0]
+"#);
+    assert_eq!(answer, 2047 + 77);
+    assert!(retained < 4 * 1024 * 1024, "retained {retained} bytes");
+}
+
+#[test]
+fn plain_local_escapes_keep_their_values() {
+    for (bind, read) in [
+        ("val x = h", "x[0]"),
+        ("val x = [h]", "x[0][0]"),
+        ("val x = \\: h[0]", "x()"),
+    ] {
+        let src = format!(
+            "
+fn main() -> i64:
+    var b = [1, 2]
+    var h = [0]
+    h = b
+    {bind}
+    b[0] = 5
+    h = b
+    b[0] = 9
+    {read} * 10 + h[0]
+"
+        );
+        // Every binding, the by-value capture included, keeps the old buffer
+        // (1); the interpreter prints the same.
+        assert_eq!(run(&src).0, 15, "{bind}");
+    }
+    let (answer, _) = run(r#"
+fn id(x: [i64]) -> [i64]:
+    x
+
+fn main() -> i64:
+    var b = [1, 2]
+    var h = [0]
+    var t = 0
+    for i in 0..6:
+        b[0] = i
+        if i % 2 == 0:
+            h = b
+        t = t + h[0]
+        h = h
+    h = id(b)
+    b[0] = 9
+    t * 10 + h[0]
+"#);
+    assert_eq!(answer, 125);
+}
+
+#[test]
+fn mixed_nested_snapshot_keeps_direct_field_store_release() {
+    // A nested snapshot must not take the holder off the direct field-store
+    // release path (`field_release_structs`): each `o.arr = ..` still frees
+    // the replaced buffer.
+    let (answer, retained) = run(r#"
+struct S:
+    buf: [i64]
+    n: i64
+struct O:
+    arr: [i64]
+    s: S
+
+fn main() -> i64:
+    var b = [1, 2]
+    var o = O(arr: [0], s: S(buf: b, n: 0))
+    b[0] = 5
+    for i in 0..2048:
+        o.arr = [i; 4096]
+    o.arr[0] * 10 + o.s.buf[0]
+"#);
+    assert_eq!(answer, 20471);
+    assert!(retained < 4 * 1024 * 1024, "retained {retained} bytes");
+}

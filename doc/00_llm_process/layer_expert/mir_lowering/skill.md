@@ -2034,3 +2034,22 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
 - **Limits:** `substring` (identity fast path returns the receiver),
   `replace` (no MIR emission site), untyped lambda receivers, method/lambda
   call arguments. Design: `seed_jit_array_reclamation.md` section 5c.
+
+## 2026-12-14 — Replaced holder snapshots: nested, class, plain local
+
+Bug `jit_replaced_holder_array_copy_never_freed_2026-12-13`. The fix is
+static only, with no refcount and no struct header:
+
+- **Nested:** `Analysis::inline_owned` (`array_move.rs`) collects buffers
+  inside inline nested value-struct literals, met across every write. They
+  are freed via `OwnedKind::Inline`, which frees fields and never the shell.
+  A nested non-primitive read in a holder-creating context adds the root to
+  `nested_read_roots`, and that root's nested buffers are kept.
+- **Class:** `replaced_snapshots` no longer requires `is_value_struct`. Rule
+  (3) of `release_bad` makes a surviving class local the sole reference.
+- **Plain local:** `fresh_array_overwrite` admits `h = b` when `b` is in
+  `copies`. The `Assign` arm checks that the stored register is that
+  `rt_array_copy`, and a hard internal error is raised if it is not.
+- **Trap:** a test that pins `b = a` as an alias must not write `b` in place
+  afterwards. A later write makes the planner snapshot `a`, and then `b` is
+  released (A10 in `array_release_tests.rs`).
