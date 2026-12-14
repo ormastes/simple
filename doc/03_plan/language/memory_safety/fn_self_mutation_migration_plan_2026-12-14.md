@@ -33,7 +33,9 @@ mutators must be `me`. Bug: `doc/08_tracking/bug/fn_self_mutation_migration_2026
 | 1b | Remaining src/compiler sites found by the diagnostic: `ModuleResolver` (resolution.spl, 32 stores; struct declared in types.spl), `CoreLexer.char_slice` (4 mutator calls on the `slice_parts` scratch buffer) | open | 1455 |
 | 2 | src/lib + src/os: 97 stores (todo 1450), 40 mutator calls (todo 1451); includes `ReflinkTable.bump` / `DedupRefcountTable.bump`, pinned by `test/01_unit/os/services/nvfs/reflink_fn_self_ruling_spec.spl` (in-development) | open | 1450, 1451 |
 | 2b | Legacy `src/compiler_rust/lib/std` (247 stores, 47 mutators, scanned on its own): `interpreter_module/path_resolution.rs:968` still lists it as a fallback — migrate or delete the tree, decide later | open | 1452 |
-| 3 | Flip the lenient exemption at `memory_check.rs:327` (`check_self_mutation_in_fn_method`) for BOTH lanes (native `pipeline/native_project/compiler.rs:830`, run `pipeline/execution.rs:1221`) in ONE PR, after steps 1-2 reach zero. E1052 has no struct/class test, so the flip ALSO refuses class plain-fn stores (lib 343, os 130, compiler 47, legacy 597 — `class_store` column of the scan): migrate those to `me` or scope E1052 to struct receivers first (decision part of this step) | blocked on 1-2 | 1453 |
+| 3 | Give E1052 (`check_self_mutation_in_fn_method`) a receiver-kind test and flip the lenient exemption at `memory_check.rs:327` for STRUCT receivers only, for BOTH lanes (native `pipeline/native_project/compiler.rs:830`, run `pipeline/execution.rs:1221`) in ONE PR, once struct `store=0` for every compiled root. Not gated on the class sites | blocked on 1-2 | 1453 |
+| 3b | Classes (Fable ruling 2026-12-14): a class `fn` store is visible but breaches the "`fn` is non-mutating" contract — no permanent exemption. Add warn-level `W-FN-SELF-CLASS-STORE` (the scan's `class_store` column: lib 343, os 130, compiler 47, legacy 597), migrate classes to `me` mechanically, then flip E1052 for classes in a later PR | open | 1456 |
+| 3c | `W-FN-SELF-MUTATOR` precision: it also fires on reference-typed (class) fields (`self.count.set`, `self.headers.set`); drop set/add/update/merge/put/take when the field type is a class, or add a per-line allow | open | 1457 |
 | 4 | Seed redeploy carrying the flip | blocked on 3 | 1454 |
 
 ## Verification recipe
@@ -44,9 +46,9 @@ bin/local/simple run src/app/fn_self_lint/fn_self_scan.spl -- --root=src/lib --r
 bin/local/simple run src/app/fn_self_lint/fn_self_scan.spl -- --root=src/compiler_rust/lib/std   # own run: reuses type names
 ```
 
-Step 3 is admissible only when the scan reports `store=0` AND `class_store=0`
-(or E1052 is scoped to struct receivers) for every root that is still
-compiled, or the legacy tree is deleted.
+Step 3 (struct flip) is admissible when the scan reports `store=0` for every
+root that is still compiled (or the legacy tree is deleted); the class flip
+(3b) waits for `class_store=0`.
 
 ## Progress log
 

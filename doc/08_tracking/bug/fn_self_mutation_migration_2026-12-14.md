@@ -4,12 +4,13 @@
 **Plan:** `doc/03_plan/language/memory_safety/fn_self_mutation_migration_plan_2026-12-14.md`
 **Todos:** 1450 (src/lib + src/os stores), 1451 (mutator calls), 1452 (legacy
 `src/compiler_rust/lib/std`), 1453 (lenient-exemption flip, both lanes, one PR),
-1454 (seed redeploy), 1455 (remaining src/compiler sites + Stage 2 verification)
+1454 (seed redeploy), 1455 (remaining src/compiler sites + Stage 2 verification),
+1456 (class stores: warn, migrate, later flip), 1457 (mutator precision on class fields)
 
 ## Ruling
 
 A struct `fn` method's receiver is a value copy
-(`doc/07_guide/quick_reference/syntax_quick_reference.md`, "fn vs me"); mutators
+(`doc/07_guide/quick_reference/syntax_quick_reference.md:1828-1838`); mutators
 must be `me`. A direct `self.f = v` / `self.f[i] = v` in a plain `fn` is refused
 by the strict seed (E1052, `src/compiler_rust/compiler/src/hir/lower/memory_check.rs`
 `check_self_mutation_in_fn_method`), but the native/run lanes set
@@ -17,7 +18,12 @@ by the strict seed (E1052, `src/compiler_rust/compiler/src/hir/lower/memory_chec
 `pipeline/execution.rs:1221`) and skip it (`memory_check.rs:327`), so the lanes
 diverge. A mutator call on a self field in a plain `fn` mutates only the local
 copy and is invisible to E1052. E1052 itself has no struct/class test
-(`has_self && !is_me_method`), so the flip also refuses class plain-fn stores.
+(`has_self && !is_me_method`). Class ruling (Fable, 2026-12-14): a class `fn`
+store is visible but breaches the "`fn` is non-mutating" contract; no permanent
+exemption, but the struct flip is not gated on the 1117 class sites — E1052
+gets a receiver-kind test and flips for structs first (todo 1453); classes get
+warn-level `W-FN-SELF-CLASS-STORE`, a mechanical `me` migration and a later
+flip (todo 1456). `W-FN-SELF-MUTATOR` precision on class-typed fields: todo 1457.
 
 Measured on the seed (2026-12-14): `BackendOptions.jit().with_coverage(true)`
 mutated the RECEIVER binding (the builder wrote through `self`), pinned red by
