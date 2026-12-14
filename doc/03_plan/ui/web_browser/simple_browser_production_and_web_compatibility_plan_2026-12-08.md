@@ -2,7 +2,8 @@
 Decision proposal · 8 December 2026 · ormastes/simple, release/1.0.0
 
 > **Carbon Review, Architecture & SPipe Artifacts:**
-> - Carbon Review & Replan: [simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md](simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md)
+> - **Next-Phase Execution Plan (2026-12-14 Vulkan, Aqua/Liquid Beauty, Hardening & Headless Agent CLI):** [simple_browser_vulkan_production_and_live_site_qualification_plan_2026-12-14.md](simple_browser_vulkan_production_and_live_site_qualification_plan_2026-12-14.md) · [simple_browser_vulkan_beauty_hardening_agent_cli_carbon_replan_2026-12-14.md](simple_browser_vulkan_beauty_hardening_agent_cli_carbon_replan_2026-12-14.md)
+> - Carbon Review & Replan (2026-12-08): [simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md](simple_browser_production_and_web_compatibility_carbon_review_replan_2026-12-08.md)
 > - Carbon Architecture v1: [simple_browser_production_web_compatibility_carbon_v1.md](../../../04_architecture/simple_browser_production_web_compatibility_carbon_v1.md)
 > - Carbon Detail Design: [simple_browser_production_web_compatibility_carbon_design_2026-12-08.md](../../../05_design/ui/web/simple_browser_production_web_compatibility_carbon_design_2026-12-08.md)
 > - GUI Theme & W1-W4 Carbon Design: [simple_browser_gui_theme_carbon_design_2026-12-08.md](../../../05_design/ui/web/simple_browser_gui_theme_carbon_design_2026-12-08.md)
