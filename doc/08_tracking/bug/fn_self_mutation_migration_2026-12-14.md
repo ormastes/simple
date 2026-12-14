@@ -2,7 +2,7 @@
 
 **Severity:** P2 · **Status:** open (tracked migration) · **Ruling:** Fable, 2026-12-14
 **Plan:** `doc/03_plan/language/memory_safety/fn_self_mutation_migration_plan_2026-12-14.md`
-**Todos:** 1450 (src/lib + src/os stores), 1451 (mutator calls), 1452 (legacy
+**Todos:** 1458 (src/lib + src/os stores), 1451 (mutator calls), 1452 (legacy
 `src/compiler_rust/lib/std`), 1453 (lenient-exemption flip, both lanes, one PR),
 1454 (seed redeploy), 1455 (remaining src/compiler sites + Stage 2 verification),
 1456 (class stores: warn, migrate, later flip), 1457 (mutator precision on class fields)
