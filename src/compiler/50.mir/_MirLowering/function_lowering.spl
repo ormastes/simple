@@ -1460,10 +1460,22 @@ impl MirLowering:
                         case _: ()
             case _: ()
         var narrow_return_literal: i64? = None
+        var narrow_return_enum_match = false
         match tail_return_type.kind:
             case HirTypeKind.Int(bits, _):
                 if bits > 0 and bits < 64 and fn_.body.has:
                     narrow_return_literal = hir_unsuffixed_int_literal_value(fn_.body.value)
+                    match fn_.body.value.kind:
+                        case HirExprKind.MatchCase(_, arms):
+                            narrow_return_enum_match = arms.len() > 0
+                            for arm in arms:
+                                if arm.has_guard or not arm.body.has or hir_unsuffixed_int_literal_value(arm.body.value).is_none():
+                                    narrow_return_enum_match = false
+                                match arm.pattern.kind:
+                                    case HirPatternKind.Enum(_, _, payload):
+                                        if payload.is_some(): narrow_return_enum_match = false
+                                    case _: narrow_return_enum_match = false
+                        case _: ()
             case _: ()
         # ... and for a `-> f32/f64` function whose tail is an int literal, so
         # lower_block_expected lowers it as a float constant, not an i64.
@@ -1522,9 +1534,7 @@ impl MirLowering:
         if fn_tail_conditional_into_plain_tuple or fn_tail_array_lit_into_u8 or fn_tail_into_result:
             tail_block_expected = tail_plain_expected
         val has_narrow_return_literal = narrow_return_literal.is_some()
-        if has_narrow_return_literal:
-            self.check_integer_block_value(fn_.body, tail_return_type)
-        val result = if has_narrow_return_literal or fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait or fn_tail_array_lit_into_u8 or fn_tail_into_result or fn_tail_into_u64_option_ctor:
+        val result = if has_narrow_return_literal or narrow_return_enum_match or fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait or fn_tail_array_lit_into_u8 or fn_tail_into_result or fn_tail_into_u64_option_ctor:
             self.lower_block_expected(fn_.body, tail_block_expected, narrow_return_literal)
         else:
             # This path lowers the tail without an expected type. Check the
@@ -2589,7 +2599,8 @@ impl MirLowering:
                         var tail_packed_u8_literal: LocalId? = None
                         if val tail_expected_hir = expected_type:
                             if val literal = narrow_return_literal:
-                                # The declared return slot fixes the unsuffixed literal's width.
+                                # The declared slot fixes the unsuffixed literal's width.
+                                self.check_integer_literal_range(value.kind, tail_expected_hir, value.span)
                                 val literal_type = self.lower_type(tail_expected_hir)
                                 var builder = self.builder
                                 val literal_local = builder.new_temp(literal_type)
