@@ -1,0 +1,59 @@
+#!/bin/sh
+# Exercise the actual workflow shell with synthetic release merge commits.
+set -eu
+cd "$(dirname "$0")/../../.."
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export RUNNER_TEMP="$tmp"
+awk '
+  /^      - name: Verify seals in the release merge tree$/ { step=1; next }
+  /^      - name:/ { step=0 }
+  step && /^        run: [|]$/ { body=1; next }
+  step && body && /^          / { print substr($0,11) }
+' .github/workflows/required-gates.yml > "$tmp/gate"
+test -s "$tmp/gate"
+mkdir -p "$tmp/repo/scripts/check" "$tmp/repo/doc/08_tracking/todo"
+cp scripts/check/check-sdn-crc32-sealed.shs scripts/check/sdn-seal-lib.shs \
+   scripts/check/check-todo-db-ids.shs "$tmp/repo/scripts/check/"
+cd "$tmp/repo"
+git init -q
+git config user.email fixture@example.invalid
+git config user.name fixture
+todo=doc/08_tracking/todo/todo_db.sdn
+printf 'todos |id, type|\n    1, TODO\n' > "$todo"
+printf 'records |id|\n    1\n' > "$tmp/content"
+crc=$(gzip -n -c "$tmp/content" | tail -c 8 | head -c 4 | od -An -tu4 | tr -d ' \n')
+{ printf '#sdn-crc32:%s\n' "$crc"; cat "$tmp/content"; } > doc/record.sdn
+cp doc/record.sdn "$tmp/valid"
+printf '    2\n' >> doc/record.sdn
+git add .
+git commit -qm 'Base with inherited drift'
+QUEUE_BASE=$(git rev-parse HEAD)
+export QUEUE_BASE
+
+check_merge() {
+    event=$1
+    expected=$2
+    git add .
+    git commit -qm "Candidate $event"
+    PR_HEAD=$(git rev-parse HEAD)
+    GITHUB_SHA=$(git commit-tree 'HEAD^{tree}' -p "$QUEUE_BASE" -p "$PR_HEAD" -m merge)
+    export PR_HEAD GITHUB_SHA
+    git checkout -q --detach "$GITHUB_SHA"
+    code=0
+    GITHUB_EVENT_NAME=$event sh "$tmp/gate" > "$tmp/out" 2>&1 || code=$?
+    if [ "$code" != "$expected" ] || ! grep -Fq "$3" "$tmp/out"; then
+        echo "FAIL $event expected $expected and $3, got $code"
+        tail -8 "$tmp/out"
+        exit 1
+    fi
+    git checkout -q --detach "$QUEUE_BASE"
+}
+echo note > note.txt
+check_merge pull_request 1 '1 stale: doc/record.sdn'
+printf '    2, TODO\n' >> "$todo"
+check_merge merge_group 1 '1 stale: doc/record.sdn'
+cp "$tmp/valid" doc/record.sdn
+check_merge pull_request 0 '0 stale'
+echo "PASS — inherited seal drift blocked in PR and merge queue, repair accepted"
