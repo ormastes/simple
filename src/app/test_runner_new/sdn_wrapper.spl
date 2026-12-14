@@ -11,6 +11,7 @@ use app.io.cli_ops.{cli_current_exe_path}
 use app.io.env_ops.{cwd, env_get, env_vars}
 use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args, project_sdn_trace_worker_argv}
 use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner_new.trace_worker_response.{expected_trace_response}
 use app.test_runner_new.sdn_worker_protocol.{TestRunnerSdnMessage, validate_test_runner_sdn_message}
 use app.test_runner_new.trace_execution_config.{TraceExecutionConfigCapture, TraceSpecSource, verify_trace_worker_binding}
 use app.test_runner_new.trace_worker_input.{TraceWorkerInput, encode_trace_worker_input}
@@ -53,7 +54,7 @@ pub fn test_sdn_group_retirement_preflight(capability_bits: i64) -> Result<(), t
 fn _sdn_exit(code: i64) -> i32:
     if code > 0 and code <= 2147483647: code as i32 else: 1
 
-pub fn verify_test_sdn_result_frame(source: text, worker_exit_code: i64) -> Result<TestSdnFrame, text>:
+pub fn verify_test_sdn_result_frame(source: text, worker_exit_code: i64, plan: TraceRunPlan? = None) -> Result<TestSdnFrame, text>:
     if worker_exit_code < 0:
         return Err("SDN worker has no valid process exit status")
     val message = validate_test_runner_sdn_message(source)?
@@ -70,6 +71,13 @@ pub fn verify_test_sdn_result_frame(source: text, worker_exit_code: i64) -> Resu
             fields["spec"] = output.spec
             fields["spl_doctest"] = output.spl_doctest
             fields["sdoctest"] = output.sdoctest
+            if val prepared = plan:
+                val expected_exit = if output.success: 0 else: 1
+                if worker_exit_code != expected_exit: return Err("trace verdict contradicts process exit")
+                val expected = expected_trace_response(prepared, output.spec)?
+                if expected != sdn_encode_canonical(SdnValue.Dict(fields)):
+                    return Err("trace report differs from the reconciled case events")
+                return Ok(TestSdnFrame(document: expected, exit_code: code))
         case TestRunnerSdnMessage.Failure(failure):
             if failure.worker_exit_code != worker_exit_code:
                 return Err("SDN failure envelope disagrees with its observed process exit")
@@ -325,7 +333,8 @@ fn _sdn_run(args: [text], prepared: SdnPreparedTraceDispatch? = None) -> TestSdn
         if read.is_err():
             frame = test_sdn_failure_frame("SDN worker result is missing, nonregular, linked, or oversized", capture.exit_code)
         else:
-            val verified = verify_test_sdn_result_frame(read.unwrap(), capture.exit_code)
+            val plan = if val trace = prepared: Some(trace.plan) else: None
+            val verified = verify_test_sdn_result_frame(read.unwrap(), capture.exit_code, plan)
             frame = if verified.is_ok(): verified.unwrap() else:
                 test_sdn_failure_frame("SDN worker result is malformed or contradicts its process exit", capture.exit_code)
     if capture.cleanup_safe:
