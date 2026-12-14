@@ -88,10 +88,10 @@ enum BuiltinTag:
     Unknown
 
 # ============================================================================
-# `mut` container parameter copy-out (seed parity: write_back_mutable_arguments
+# `mut` parameter copy-out (seed parity: write_back_mutable_arguments
 # in src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs).
-# A callee binds its arguments by value, so an indexed/field store into a
-# `mut name: [T]` / Dict / Struct / Tuple parameter builds a new value in the
+# A callee binds arguments by value. Assigning a scalar or updating a field
+# or index of a mutable parameter creates a new value in the
 # callee's own binding. `call_hir_function` publishes the final value of each
 # such parameter here, tagged with the callee's frame depth (the caller's
 # `scope_depth()` at dispatch, since every EvalContext shares one Environment).
@@ -116,8 +116,13 @@ fn interp_copyout_publish(depth: i64, idx: [i64], vals: [Value]):
     _interp_copyout_idx = idx
     _interp_copyout_vals = vals
 
-fn interp_copyout_is_container(v: Value) -> bool:
+fn interp_copyout_supported_value(v: Value) -> bool:
     match v:
+        case Value.Int(_): true
+        case Value.Float(_): true
+        case Value.Bool(_): true
+        case Value.Char(_): true
+        case Value.String(_): true
         case Value.Array(_): true
         case Value.Dict(_): true
         case Value.Struct(_, _): true
@@ -150,20 +155,18 @@ fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
     if fn_.is_method and fn_.is_mutable and not fn_.is_static:
         return true
     for p in fn_.params:
-        if p.is_mutable and interp_copyout_param_eligible(p):
+        if interp_copyout_param_eligible(p):
             return true
     false
 
 fn interp_copyout_param_eligible(param: HirParam) -> bool:
-    """`mut name: T` only. `x: mut T` lowers to Ref(T, true) and keeps its own
-    by-reference semantics; struct receivers use the method gate instead."""
-    if not param.is_mutable:
-        return false
+    # Both parameter spellings bind plain argument values in this interpreter.
+    # Explicit runtime references are excluded by interp_copyout_supported_value.
     if param.name == "self" or param.name == "me":
         return false
     match param.type_.kind:
-        case HirTypeKind.Ref(_, _): false
-        case _: true
+        case HirTypeKind.Ref(_, mutable): mutable
+        case _: param.is_mutable
 
 fn interp_binop_disc(op: HirBinOp) -> i64:
     match op:
@@ -747,7 +750,7 @@ impl InterpreterBackendImpl:
         var i = 0
         while i < n_params:
             val param = fn_.params[i]
-            if param.is_mutable and i < n_args and not has_mut_param:
+            if i < n_args and not has_mut_param:
                 has_mut_param = interp_copyout_param_eligible(param)
             val value = if i < n_args:
                 args[i]
@@ -789,7 +792,7 @@ impl InterpreterBackendImpl:
 
         if ctx.env.scope_depth() != frame_depth + 1:
             ctx.env.truncate_scopes(frame_depth + 1)
-        # Read `mut` container params from the parameter frame itself (after
+        # Read `mut` params from the parameter frame itself (after
         # unwinding any early-return blocks, before the frame is popped), so a
         # shadowing inner local is never mistaken for the parameter.
         var out_idx: [i64] = []
@@ -800,7 +803,7 @@ impl InterpreterBackendImpl:
                 val mp = fn_.params[j]
                 if (j == 0 and copy_receiver) or interp_copyout_param_eligible(mp):
                     if val final_v = ctx.env.resolve_binding(mp.name).value:
-                        if interp_copyout_is_container(final_v):
+                        if interp_copyout_supported_value(final_v):
                             out_idx.push(j)
                             out_vals.push(final_v)
                 j = j + 1
@@ -821,7 +824,7 @@ impl InterpreterBackendImpl:
         ctx.env.scope_depth()
 
     fn copyout_finish(result: Result<Value, BackendError>, has_recv: bool, recv: HirExpr, call_args: [HirCallArg], depth: i64, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        """Store each `mut` container param the immediate callee published back
+        """Store each `mut` param the immediate callee published back
         into the caller's argument place (best-effort: never fails the call). Parameter 0 maps to `recv` when the
         call has a receiver (instance method / UFCS), else to `call_args[0]`.
         Non-place arguments (literals, calls) are skipped."""
