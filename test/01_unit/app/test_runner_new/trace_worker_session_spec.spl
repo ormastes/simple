@@ -122,3 +122,25 @@ describe "interpreter worker preparation from the actual CLI":
             args: args, directory: "/work", environment: [("LANG", "C")])
         val request = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()).unwrap()
         expect(request.capture.configuration.timeout_secs.value).to_equal(3600)
+
+fn mixed_trace_session(args: [text], filter: text) -> text:
+    val content = "use std.spec.*\ndescribe \"math\":\n    it \"adds\":\n        expect(2 + 2).to_equal(4)\n    slow_it \"multiplies\":\n        expect(2 * 3).to_equal(6)\n"
+    val source = TraceSpecSource(path: "test/example_spec.spl", content: content,
+        source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes()))
+    val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected",
+        lane_id: "lane", shard_id: "one", source: source, executable: "/bin/simple",
+        args: args, directory: "/work", environment: [("SIMPLE_TEST_FILTER", filter)])
+    match plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()):
+        case Err(reason): reason
+        case Ok(planned): planned.metadata.request.cases.len().to_text()
+
+describe "Frozen trace session case selection":
+    it "rejects a slow-only request before preparing the full inventory":
+        expect(mixed_trace_session(["--only-slow"] + session_args(), "")).to_contain("requires all planned cases")
+
+    it "rejects inherited filters that suppress planned examples":
+        expect(mixed_trace_session(session_args(), "slow")).to_contain("requires all planned cases")
+        expect(mixed_trace_session(session_args(), "skipped")).to_contain("requires all planned cases")
+
+    it "keeps normal and slow examples in the unfiltered plan":
+        expect(mixed_trace_session(session_args(), "")).to_equal("2")
