@@ -142,7 +142,69 @@ impl HmInferContext:
                     if names[slot] == name: return slot
         fallback
 
+    fn local_constructor(callee: HirExpr) -> HirStruct?:
+        val context = self.function_bound_context
+        if context.is_none(): return None
+        val constructors = context.unwrap().local_structs
+        match callee.kind:
+            case Var(symbol) | NamedVar(symbol, _):
+                match constructors.get(symbol):
+                    case Some(record):
+                        if record.type_params.len() == 0: return Some(record)
+                    case None: ()
+            case _: ()
+        None
+
+    me infer_local_constructor(record: HirStruct, args: [HirCallArg], type_args: [HirType], span: Span) -> Result<HirType, TypeInferError>:
+        if type_args.len() > 0:
+            return Err(TypeInferError.Other("non-generic struct '{record.name}' does not accept type arguments", span))
+        val result = HirType(kind: HirTypeKind.Named(record.symbol, []), span: span)
+        # Match MIR construction: named arguments reserve fields before
+        # positional arguments fill the remaining fields in declaration order.
+        var named: Dict<text, bool> = {}
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if not arg.has_name: continue
+            if named.has(arg.name):
+                return Err(TypeInferError.Other("duplicate field '{arg.name}' in constructor '{record.name}'", arg.span))
+            named[arg.name] = true
+        var position = 0
+        var has_spread = false
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            var field_index = -1
+            if arg.has_name:
+                for index in 0..record.fields.len():
+                    if record.fields[index].name == arg.name:
+                        field_index = index
+                        break
+                if field_index < 0:
+                    return Err(TypeInferError.Other("unknown field '{arg.name}' in constructor '{record.name}'", arg.span))
+            else:
+                match arg.value.kind:
+                    case Range(start, end, _, _):
+                        if start.is_none() and end.is_some():
+                            if has_spread:
+                                return Err(TypeInferError.Other("multiple spread bases in constructor '{record.name}'", arg.span))
+                            self.check_expr(end.unwrap(), result)?
+                            has_spread = true
+                            continue
+                    case _: ()
+                while position < record.fields.len() and named.has(record.fields[position].name):
+                    position = position + 1
+                if position >= record.fields.len():
+                    return Err(TypeInferError.Other("too many positional fields in constructor '{record.name}'", arg.span))
+                field_index = position
+                position = position + 1
+            val field: HirField = record.fields[field_index]
+            self.check_expr(arg.value, field.type_)?
+        # Field defaults and omitted-slot initialization remain owned by
+        # constructor lowering. HM checks the explicit values and spread.
+        Ok(result)
+
     me infer_function_call(callee: HirExpr, args: [HirCallArg], type_args: [HirType], span: Span) -> Result<HirType, TypeInferError>:
+        if val record = self.local_constructor(callee):
+            return self.infer_local_constructor(record, args, type_args, span)
         val direct_symbol = self.direct_function_symbol(callee)
         match self._infer_expr_synth(callee, direct_symbol.?):
             case Ok(synthesized_callee):
