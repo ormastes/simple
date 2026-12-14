@@ -113,6 +113,17 @@ Tests (red before, green after):
   run on the JIT lane at all (`Function 'i64.fill_into' not found`, a
   separate dispatch gap), so only the MIR test pins that case.
 
+Review of that follow-up (commit 2 of #17143) found the UFCS receiver still
+missed: `a.my_fill(9)` with `fn my_fill(xs: [i64], v: i64)` writing `xs`
+planned 0 copies, because only the arguments were resolved. Now the receiver
+of a builtin-receiver method that binds a same-named in-module function is
+checked as that function's first parameter (`param_written`); an overload or an
+imported function of that name counts as a write. A same-named overload called
+as a free function (`foreign_callee`) is a write too. Tests:
+`ufcs_writing_its_receiver_copies_the_store` (0 -> 1 copy) and
+`ufcs_reading_its_receiver_does_not_copy` (stays 0);
+`type_param_static_call_counts_as_a_write` now pins exactly 1 copy in `g`.
+
 ## Known cost (P2, open)
 
 Treating every callee with no body in this module as a write over-copies: an

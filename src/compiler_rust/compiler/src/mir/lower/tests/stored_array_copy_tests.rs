@@ -906,7 +906,7 @@ fn g<T: Poker>() -> i64:
 fn main() -> i64:
     g<W>()
 ";
-    assert!(copies_in_prefix(src, "g") >= 1);
+    assert_eq!(copies_in(src, "g"), 1);
 }
 
 /// An extern (`rt_*`) callee has no body in this module: it may write.
@@ -921,4 +921,35 @@ fn f() -> i64:
     rows[0][0]
 ";
     assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// UFCS on a builtin receiver also writes the RECEIVER when the free
+/// function writes its first parameter (`a.my_fill(9)` binds `my_fill(xs, v)`).
+#[test]
+fn ufcs_writing_its_receiver_copies_the_store() {
+    let src = "fn my_fill(xs: [i64], v: i64):
+    xs.push(v)
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    a.my_fill(9)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// A UFCS free function that only reads its receiver is not a write.
+#[test]
+fn ufcs_reading_its_receiver_does_not_copy() {
+    let src = "fn my_first(xs: [i64]) -> i64:
+    xs[0]
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val x = a.my_first()
+    rows[0][0] + x
+";
+    assert_eq!(copies_in(src, "f"), 0);
 }
