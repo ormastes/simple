@@ -1,5 +1,7 @@
 # @cover src/app/optimize/sprof_collection_profile.spl
 # @cover src/lib/nogc_sync_mut/src/collections/adaptive_text_set.spl
+# @cover src/lib/nogc_sync_mut/src/collections/adaptive_map.spl
+# @cover src/lib/nogc_sync_mut/src/collections/adaptive_text_map.spl
 """
 ## Purpose and audience
 Loader sample bound and hot-container feedback searches, for the collection
@@ -17,8 +19,11 @@ feedback table.
 use std.spec.*
 use app.optimize.sprof_collection_profile.{sprof_load_collection_profile_text}
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{
-    AdaptiveTextSet, adaptive_set_clear_feedback, adaptive_set_feedback_search_count
+    AdaptiveTextSet, AdaptiveSetWorkloadProfile, adaptive_set_clear_feedback,
+    adaptive_set_feedback_search_count, adaptive_set_install_feedback
 }
+use std.nogc_sync_mut.src.collections.adaptive_map.AdaptiveMap
+use std.nogc_sync_mut.src.collections.adaptive_text_map.AdaptiveTextMap
 
 fn profile_with_samples(count: i64) -> text:
     var lines: [text] = ["header;schema=sprof-v2;module=m;workload=w"]
@@ -46,3 +51,28 @@ describe "collection profile admission bound and hot path":
             expect(set.contains("k{i}")).to_be(true)
             expect(set.remove("k{i}")).to_be(true)
         expect(adaptive_set_feedback_search_count() - constructed).to_equal(0)
+
+    it "searches the feedback table at map construction only, with feedback installed":
+        adaptive_set_clear_feedback()
+        val prior = AdaptiveSetWorkloadProfile(
+            site_id: "ast://m#1", target_profile_id: "t", sample_count: 1,
+            size_p95: 64, lookup_count_p95: 256, hit_count_p95: 256, miss_count_p95: 0
+        )
+        expect(adaptive_set_install_feedback("t", [prior])).to_be(true)
+        val before = adaptive_set_feedback_search_count()
+        var typed: AdaptiveMap<i64, i64> = AdaptiveMap.attributed_at_site(AdaptiveMap.new(), "auto", "ast://m#1")
+        var texts = AdaptiveTextMap.attributed_at_site(AdaptiveTextMap.new(), "auto", "ast://m#1")
+        val constructed = adaptive_set_feedback_search_count()
+        expect(constructed - before).to_equal(2)
+        for i in 0..64:
+            expect(typed.put(i, i * 10)).to_be(true)
+            expect(texts.put("k{i}", "v{i}")).to_be(true)
+        for i in 0..64:
+            expect(typed.get(i)).to_equal(Some(i * 10))
+            expect(texts.get("k{i}")).to_equal(Some("v{i}"))
+            expect(typed.remove(i)).to_equal(Some(i * 10))
+            expect(texts.remove("k{i}")).to_equal(Some("v{i}"))
+        expect(typed.len()).to_equal(0)
+        expect(texts.len()).to_equal(0)
+        expect(adaptive_set_feedback_search_count() - constructed).to_equal(0)
+        adaptive_set_clear_feedback()

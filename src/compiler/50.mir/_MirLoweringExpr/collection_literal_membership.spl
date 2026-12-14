@@ -14,34 +14,47 @@ fn collection_literal_i64(type_: HirType) -> bool:
         case HirTypeKind.Int(bits, signed): bits == 64 and signed
         case _: false
 
-fn collection_literal_keys(entries: [(HirExpr, HirExpr)]) -> bool:
-    if entries.len() > 8: return false
-    for entry in entries:
-        match entry.0.kind:
+# Names why a literal key/element refuses the linear substitution; "" admits.
+# This is the single admission predicate for both literal consumers.
+fn collection_literal_key_contract(keys: [HirExpr]) -> text:
+    if keys.len() > 8: return "literal-exceeds-8-keys"
+    for key in keys:
+        match key.kind:
             case HirExprKind.IntLit(value, suffix):
+                if suffix != None and suffix != Some("i64"):
+                    return "integer-width-not-i64"
                 # Immediate tagged integers have canonical equality. Wide
                 # integers can be separately heap boxed: pointer equality is
                 # not integer equality. Their lowering remains Original.
                 if value < -1152921504606846976 or value > 1152921504606846975:
-                    return false
-                if suffix != None and suffix != Some("i64"):
-                    return false
-            case _: return false
-    true
+                    return "wide-integer-boxed-equality"
+            case HirExprKind.FloatLit(_, _): return "float-equality-not-canonical"
+            case HirExprKind.StringLit(_, _): return "text-equality-not-modelled"
+            case HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.NilLit | HirExprKind.UnitLit:
+                return "key-type-unsupported"
+            case _: return "non-literal-key-order-effect-unproved"
+    ""
+
+fn collection_literal_keys(entries: [(HirExpr, HirExpr)]) -> bool:
+    var keys: [HirExpr] = []
+    for entry in entries:
+        keys.push(entry.0)
+    collection_literal_key_contract(keys) == ""
 
 fn collection_array_literal_elements(elements: [HirExpr]) -> bool:
-    if elements.len() > 8: return false
-    for elem in elements:
-        match elem.kind:
-            case HirExprKind.IntLit(value, suffix):
-                if value < -1152921504606846976 or value > 1152921504606846975:
-                    return false
-                if suffix != None and suffix != Some("i64"):
-                    return false
-            case _: return false
-    true
+    collection_literal_key_contract(elements) == ""
+
+fn collection_key_contract_line(refusal: text) -> text:
+    if refusal == "": return "key_contract=admitted\n"
+    "key_contract=refused:" + refusal + "\n"
 
 impl MirLowering:
+    fn collection_key_contract(keys: [HirExpr], probe: HirExpr) -> text:
+        val literal = collection_literal_key_contract(keys)
+        if literal != "": return literal
+        if not self.collection_probe_is_i64(probe): return "probe-not-i64"
+        ""
+
     fn collection_expression_identity(expr: HirExpr) -> text:
         match expr.kind:
             case HirExprKind.IntLit(value, _): "i64=" + value.to_text()
@@ -130,6 +143,10 @@ impl MirLowering:
         val site = identity + "/" + ordinal.to_text()
         var report = collection_plan_explain(site, target.arch + "-" + target.os + "-" + target.abi, facts, decision)
         report = report + "target.admitted={target.collection_target_admitted}\n"
+        var keys: [HirExpr] = []
+        for entry in entries:
+            keys.push(entry.0)
+        report = report + collection_key_contract_line(self.collection_key_contract(keys, probe))
         if decision.selected != CollectionPlanAlgorithm.Linear:
             report = report + "\ntyped_mir=original"
             var original_builder = self.builder
@@ -213,6 +230,7 @@ impl MirLowering:
         val site = identity + "/" + ordinal.to_text()
         var report = collection_plan_explain(site, target.arch + "-" + target.os + "-" + target.abi, facts, decision)
         report = report + "target.admitted={target.collection_target_admitted}\n"
+        report = report + collection_key_contract_line(self.collection_key_contract(elements, probe))
         if decision.selected != CollectionPlanAlgorithm.Linear:
             report = report + "\ntyped_mir=original"
             var original_builder = self.builder
