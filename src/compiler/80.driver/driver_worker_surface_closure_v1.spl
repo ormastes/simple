@@ -684,10 +684,17 @@ fn _worker_unit_owner_picks_root_v1(queue: text) -> text:
 fn _worker_unit_owner_picks_dir_v1(queue: text, owner: text) -> text:
     "{queue}/owner_picks/{sha256_text(owner)}"
 
-fn _worker_unit_pick_cursor_read_slot_v1(queue: text, slot: i64, workers: i64, limit: i64) -> i64:
+# Provider-first start: slot s begins at batch window s of the deps-first
+# order, so the pool's first picks are the first workers*batch rows and every
+# later pick stays within one window band of its peers. A slot that started
+# at (slot * limit) / workers (the old disjoint stride) picked importers from
+# the middle of the order before any of their providers were sealed, so each
+# of its units lowered those providers inline with no interface sidecar (bug
+# file_worker_mid_order_slot_start_no_sidecar_2026-12-14).
+fn _worker_unit_pick_cursor_read_slot_v1(queue: text, slot: i64, workers: i64, limit: i64, batch: i64) -> i64:
     if limit <= 0:
         return 0
-    val default_start = if workers > 1 and slot > 0 and slot < workers: (slot * limit) / workers else: 0
+    val default_start = if workers > 1 and slot > 0 and slot < workers and batch > 0: (slot * batch) % limit else: 0
     val path = _worker_unit_pick_cursor_path_for_slot_v1(queue, slot, workers)
     if not file_exists(path):
         return default_start
@@ -832,7 +839,7 @@ pub fn worker_unit_pick_v1(queue: text, owner: text, paths: [text], order: [i64]
         return Ok(picked)
     val (slot, workers) = _worker_unit_owner_stride_slot_v1(owner)
     val cursor_path = _worker_unit_pick_cursor_path_for_slot_v1(queue, slot, workers)
-    val start_cursor = _worker_unit_pick_cursor_read_slot_v1(queue, slot, workers, total)
+    val start_cursor = _worker_unit_pick_cursor_read_slot_v1(queue, slot, workers, total, batch)
     var visited: [bool] = []
     var vi = 0
     while vi < total:
@@ -883,6 +890,10 @@ pub fn worker_unit_pick_v1(queue: text, owner: text, paths: [text], order: [i64]
                 next_cursor = (idx + 1) % total
     if picked.len() == 0:
         next_cursor = 0
+    elif workers > 1:
+        # Skip the peers' windows of this band: interleaved batch windows
+        # keep picks lockstep-disjoint without leaving the deps-first front.
+        next_cursor = (next_cursor + (workers - 1) * batch) % total
     val _cursor_saved = file_atomic_write(cursor_path, "{next_cursor}")
     if picked.len() == 0:
         if not file_atomic_write(worker_unit_drained_path_v1(queue, owner), owner):
