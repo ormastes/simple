@@ -45,8 +45,7 @@ pub fn verify_trace_preparation_output(request: TraceRunRequest, stdout: text, e
 
 # Retain byte output until explicit UTF-8 validation. Terminal process state
 # alone is insufficient: drain all retained stdout/stderr before collection.
-fn preparation_child_output(binary: OwnedExecutablePin, request_path: text, option: text) -> Result<text, text>:
-    val args = ["run", "src/app/test_runner_new/test_db_lane_main.spl", option + request_path]
+pub fn run_pinned_trace_db_lane(binary: OwnedExecutablePin, args: [text]) -> Result<text, text>:
     val started = binary.start(args, [], TRACE_PREPARATION_TIMEOUT_MS, 1000, TRACE_PREPARATION_OUTPUT_MAX)?
     var lease = started.lease()
     var output: [u8] = []
@@ -195,6 +194,14 @@ pub fn prepare_trace_sspec_run_via_db_lane(metadata: TraceSspecPlannedRequest, i
     val stdout = prepare_trace_payload(binary, request_path, source, "--prepare-sspec-request=")?
     verify_trace_sspec_preparation(metadata, stdout, TraceWorkerExitCodeV1(value: 0))
 
+# The session owner retains both executable pins until the prepared run is recorded.
+pub fn prepare_pinned_trace_sspec(metadata: TraceSspecPlannedRequest, inputs: TraceSspecInputs,
+        helper: OwnedExecutablePin, request_path: text, worker: OwnedExecutablePin) -> Result<TraceRunPlan, text>:
+    val source = encode_trace_sspec_inputs(metadata, inputs)?
+    verify_trace_worker_pin(metadata.request.binary_id, Some(worker))?
+    val stdout = stage_trace_payload(helper, request_path, source, "--prepare-sspec-request=")?
+    verify_trace_sspec_preparation(metadata, stdout, TraceWorkerExitCodeV1(value: 0))
+
 # Shared reservation, process lifetime and cleanup for both typed payloads.
 fn prepare_trace_payload(binary: text, request_path: text, source: text, option: text) -> Result<text, text>:
     if binary == "" or request_path == "":
@@ -220,7 +227,7 @@ fn stage_trace_payload(binary: OwnedExecutablePin, request_path: text, source: t
         if not file_remove(request_path):
             return Err("trace preparation write failed and owned request cleanup failed")
         return Err("trace preparation request atomic write failed")
-    val captured = preparation_child_output(binary, request_path, option)
+    val captured = run_pinned_trace_db_lane(binary, ["run", "src/app/test_runner_new/test_db_lane_main.spl", option + request_path])
     if not file_remove(request_path):
         return Err("trace preparation owned request cleanup failed")
     captured

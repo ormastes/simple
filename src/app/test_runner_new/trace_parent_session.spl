@@ -1,0 +1,70 @@
+# Single-owner entry for callers with an authorized selection and retained
+# source. Ordinary CLI requests remain gated until revision binding is proven.
+# @req REQ-TRC-012 REQ-TRC-013
+use app.test_runner_new.trace_worker_session.{TraceWorkerSessionIntent, prepare_pinned_trace_worker, dispatch_prepared_trace_worker}
+use app.test_runner_new.trace_worker_response.{trace_parent_result}
+use app.test_runner_new.trace_parent_record.{persist_trace_parent_record}
+use app.test_runner_new.trace_inventory_binding.{trace_inventory_source_count}
+use app.test_runner_new.sdn_wrapper.{test_sdn_provider_preflight, test_sdn_worker_environment}
+use app.io.env_ops.{cwd, env_vars}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{OwnedExecutablePin}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult}
+
+fn verify_parent_launch(intent: TraceWorkerSessionIntent) -> Result<(), text>:
+    val expected = test_sdn_worker_environment(intent.environment)?
+    var observed: Dict<text, text> = {}
+    for item in expected:
+        observed[item.key] = item.value
+    if not observed.contains_key("SIMPLE_TRACE_CASE_EVENTS") or observed["SIMPLE_TRACE_CASE_EVENTS"] != "1":
+        return Err("parent requires explicit trace mode")
+    if observed.contains_key("SIMPLE_TEST_RESULT_FILE"):
+        return Err("inherited framework evidence path")
+    val _count = trace_inventory_source_count(observed)?
+    if intent.directory == "" or cwd() != intent.directory:
+        return Err("trace parent working directory changed")
+    val _provider = test_sdn_provider_preflight()?
+    val snapshot = unsafe(capabilities: [ffi]): env_vars()
+    if not snapshot.?: return Err("trace parent environment unavailable")
+    val current = test_sdn_worker_environment(snapshot ?? [])?
+    if current.len() != expected.len(): return Err("trace parent environment changed")
+    for item in current:
+        if not observed.contains_key(item.key) or observed[item.key] != item.value:
+            return Err("trace parent environment changed")
+    Ok(())
+
+fn execute_trace_parent(intent: TraceWorkerSessionIntent, worker: OwnedExecutablePin,
+        helper: OwnedExecutablePin, root: text) -> Result<TestRunResult, text>:
+    val prepared = prepare_pinned_trace_worker(intent, worker, helper, root + "/prepare.sdn")?
+    val start = time_now_unix_micros()
+    val frame = dispatch_prepared_trace_worker(intent, prepared, worker)
+    val end = time_now_unix_micros()
+    val result = trace_parent_result(prepared.plan, frame)?
+    persist_trace_parent_record(helper, root, prepared.plan, result, start, end)?
+    Ok(result)
+
+fn with_trace_parent_directory(intent: TraceWorkerSessionIntent, worker: OwnedExecutablePin,
+        helper: OwnedExecutablePin) -> Result<TestRunResult, text>:
+    val root = secure_temp_dir(intent.directory, "simple-trace-parent")?
+    val result = execute_trace_parent(intent, worker, helper, root)
+    if not dir_remove_all(root): return Err("trace parent directory cleanup failed")
+    result
+
+# Pin the standalone worker and the Simple CLI used for the TestDB lane
+# independently. No failure may fall back to an ordinary unprepared run.
+pub fn run_trace_parent_session(intent: TraceWorkerSessionIntent, db_binary: text) -> Result<TestRunResult, text>:
+    verify_parent_launch(intent)?
+    var worker = OwnedExecutablePin.pin(intent.executable)?
+    val pinned = OwnedExecutablePin.pin(db_binary)
+    if pinned.is_err():
+        if worker.close().is_err(): return Err("trace worker close failed after DB pin refusal")
+        return Err(pinned.unwrap_err())
+    var helper = pinned.unwrap()
+    val result = with_trace_parent_directory(intent, worker, helper)
+    val helper_close = helper.close()
+    val worker_close = worker.close()
+    if helper_close.is_err() or worker_close.is_err():
+        return Err("trace parent executable pin cleanup failed")
+    result
