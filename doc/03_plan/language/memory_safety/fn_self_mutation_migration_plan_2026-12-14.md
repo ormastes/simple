@@ -35,7 +35,7 @@ mutators must be `me`. Bug: `doc/08_tracking/bug/fn_self_mutation_migration_2026
 | 2b | Legacy `src/compiler_rust/lib/std` (247 stores, 47 mutators, scanned on its own): `interpreter_module/path_resolution.rs:968` still lists it as a fallback — migrate or delete the tree, decide later | open | 1452 |
 | 3 | Give E1052 (`check_self_mutation_in_fn_method`) a receiver-kind test and flip the lenient exemption at `memory_check.rs:327` for STRUCT receivers only, for BOTH lanes (native `pipeline/native_project/compiler.rs:830`, run `pipeline/execution.rs:1221`) in ONE PR, once struct `store=0` for every compiled root. Not gated on the class sites | blocked on 1-2 | 1453 |
 | 3b | Classes (Fable ruling 2026-12-14): a class `fn` store is visible but breaches the "`fn` is non-mutating" contract — no permanent exemption. Add warn-level `W-FN-SELF-CLASS-STORE` (the scan's `class_store` column: lib 343, os 130, compiler 47, legacy 597), migrate classes to `me` mechanically, then flip E1052 for classes in a later PR | open | 1456 |
-| 3c | `W-FN-SELF-MUTATOR` precision: it also fires on reference-typed (class) fields (`self.count.set`, `self.headers.set`); drop set/add/update/merge/put/take when the field type is a class, or add a per-line allow | open | 1457 |
+| 3c | Direct local class fields and a single-call allowance with a reason. See [lint evidence](../../../10_metrics/tracking/fn_self_reference_fields.md). | done | 1457 |
 | 4 | Seed redeploy carrying the flip | blocked on 3 | 1454 |
 
 ## Verification recipe
