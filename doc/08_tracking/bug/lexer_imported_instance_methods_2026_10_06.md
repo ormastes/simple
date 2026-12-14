@@ -87,3 +87,14 @@ actual-generator rerun with receiver-owner trace (producer SHA-256
 - `test/01_unit/compiler/mir/declared_record_method_recovery_spec.spl`: `10/10` PASS (`RC=0`) via `bin/local/simple --mode=interpreter`.
 - `test/01_unit/compiler/50.mir/imported_struct_instance_methods_from_slot_spec.spl` and `test/01_unit/compiler/20.hir/entry_module_instance_method_hir_resolution_spec.spl` timed out (`>59s`, `RC=124`) under seed interpreter.
 - Remains `wait-verify` pending Stage 2->3 native rebuild and `test/fixtures/native_stage2_workaround_shapes/imported_lexer` native run.
+
+## Verification 2026-12-14 (Wave 6 Lane 4, `rc-74` aarch64)
+
+- **Status:** `verification_pending` (kept open; active wrapper workaround unretired in `src/`).
+- **RC binary:** `simple-bootstrap-1.0.0-rc.74-linux-aarch64` (digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`, ancestor `da3618d33f3e1bd44482cfab9abe8398bf0c1505`).
+- **Fix ancestry:** `e5d2b7936c7` is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505`.
+- **Workaround check:** `b521925b381` removed the `# @workaround bug=lexer_imported_instance_methods_2026_10_06` comment tag, but the active `core_lexer_*` free-function wrapper routing remains unretired in `src/compiler/10.frontend/core/lexer.spl:24-26,399-412,737,862-892` and `src/compiler/10.frontend/core/lexer_struct.spl:2279-2343` (and `lexer_struct.spl:2341-2343` still notes imported instance-method transport is intentionally not qualified).
+- **Native `rc-74` LLVM `--entry-closure` probe (`test/fixtures/native_stage2_workaround_shapes/imported_lexer/main.spl`):** PASS (build 100.17s / 621972 kB max RSS, run `exit=0` / 1124 kB max RSS, stdout `1 x` matches `test/fixtures/native_stage2_workaround_shapes/expected_output.txt`).
+- **Interpreter specs (`--mode=interpreter`, `SIMPLE_BIN=$RC74_SIMPLE`):**
+  - `test/01_unit/compiler/mir/imported_instance_method_optional_lookup_spec.spl`: `4/4` PASS (`12787ms`).
+  - `test/01_unit/compiler/mir/declared_record_method_recovery_spec.spl`: `10/10` PASS (`10365ms`).
