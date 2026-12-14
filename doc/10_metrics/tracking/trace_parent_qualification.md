@@ -33,10 +33,12 @@ On completed execution, stdout contains one canonical SDN document with schema
 `source_head`, `configuration_id`, and `exit_code`. Both a passing run and an
 observed assertion failure produce a receipt. Use the reported run ID to
 read back the exact TestDB run for `--pre-fix-run` or `--post-fix-run` in bug
-closure. A failure on the same revision as the fix cannot establish a
-pre-fix failure. The gate checks that the revisions differ. It does not
-prove Git ancestry. An infrastructure error emits a diagnostic instead of a completion
-receipt. If report publication or cleanup fails after saving the run, the
+closure. The resolver and the read-only closure checker require a failing
+run from a strict ancestor of the candidate commit. Supply full commit IDs.
+If a shallow checkout hides the ancestry, fetch the missing history before
+retrying. Both commands ignore replacement refs and reject grafted history.
+
+An infrastructure error emits a diagnostic instead of a completion receipt. If report publication or cleanup fails after saving the run, the
 diagnostic includes the saved run ID.
 
 Run `sh test/01_unit/scripts/trace_qualification_entry_test.shs PARENT`

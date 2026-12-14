@@ -1,6 +1,6 @@
 # Capture local checkout identity. This observation neither proves which
 # source bytes a frozen worker executed nor binds a revision in TestDB.
-use app.io.env_ops.{env_vars}
+use app.io.git_observation.{require_local_git_environment}
 use std.common.traceability.git_changeset_freshness_v1.{git_oid_parse_v1}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 
@@ -8,14 +8,6 @@ pub struct TraceGitCheckout:
     root: text
     commit_id: text
     tree_id: text
-
-val GIT_REDIRECTS = [
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG",
-    "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM", "GIT_DIR", "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_REPLACE_REF_BASE",
-    "GIT_SHALLOW_FILE", "GIT_WORK_TREE"
-]
 
 fn checkout_git(root: text, args: [text], output_limit: i64) -> Result<text, text>:
     val (stdout, stderr, status) = process_run_bounded("git",
@@ -29,12 +21,7 @@ pub fn trace_git_checkout(root: text) -> Result<TraceGitCheckout, text>:
     val absolute = root.starts_with("/") or (root.byte_len() >= 3 and root.substring(1, 3) == ":/")
     if not absolute or root.contains("\0") or root.contains("\n") or root.contains("\r"):
         return Err("trace checkout requires an absolute physical root")
-    val snapshot = unsafe(capabilities: [ffi]): env_vars()
-    if snapshot.is_none():
-        return Err("trace checkout Git environment unavailable")
-    for (key, _) in snapshot.unwrap():
-        if GIT_REDIRECTS.contains(key.upper()):
-            return Err("trace checkout refuses Git environment redirect: " + key)
+    require_local_git_environment("trace checkout")?
 
     val toplevel = checkout_git(root, ["rev-parse", "--show-toplevel"], 8192)?
     if toplevel != root + "\n" and toplevel != root + "\r\n":

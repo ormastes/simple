@@ -1,0 +1,46 @@
+# The database records run IDs and source revisions, but only the checkout
+# can establish that the pre-fix commit belongs to the candidate's history.
+use std.common.bug.closure_gate_v1.{BugTestRunV1, BugRunPhaseV1, SnapshotDigestV1}
+use std.common.traceability.git_changeset_freshness_v1.{git_oid_parse_v1}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.io_runtime.{file_exists}
+use app.io.git_observation.{require_local_git_environment}
+
+fn ancestry_git(root: text, args: [text]) -> Result<text, text>:
+    val (out, err, status) = process_run_bounded("git",
+        ["--no-replace-objects", "-c", "core.commitGraph=false", "-c", "advice.graftFileDeprecated=true", "-C", root] + args,
+        10000, 8192)
+    if status == 1 and args[0] == "merge-base":
+        return Err("pre-fix revision is not an ancestor of the candidate")
+    if status != 0 or err != "" or out.byte_len() >= 8192:
+        return Err("cannot verify bug closure history with git " + args[0])
+    Ok(out.trim())
+
+fn exact_commit(root: text, raw: text) -> Result<(), text>:
+    if raw.trim() != raw or git_oid_parse_v1(raw).is_err():
+        return Err("bug closure requires full canonical Git commit IDs")
+    val resolved = ancestry_git(root, ["rev-parse", "--verify", "--end-of-options", raw + "^0"])?
+    if resolved != raw:
+        return Err("bug closure source is not an exact commit ID")
+    Ok(())
+
+pub fn verify_bug_run_ancestry(root: text, head: SnapshotDigestV1, runs: [BugTestRunV1]) -> Result<(), text>:
+    # One requested pre-fix run can supply many case events. Prove its
+    # source once and leave absent evidence to the common closure gate.
+    var earlier = ""
+    for run in runs:
+        if run.phase == BugRunPhaseV1.PreFix:
+            if run.source.value == "" or run.source.value == head.value:
+                return Err("pre-fix evidence requires a distinct source revision")
+            if earlier != "" and earlier != run.source.value:
+                return Err("pre-fix evidence contains inconsistent source revisions")
+            earlier = run.source.value
+    if earlier == "": return Ok(())
+    require_local_git_environment("bug closure")?
+    val grafts = ancestry_git(root, ["rev-parse", "--path-format=absolute", "--git-path", "info/grafts"])?
+    if grafts == "" or file_exists(grafts):
+        return Err("bug closure requires unmodified Git history without grafts")
+    exact_commit(root, earlier)?
+    exact_commit(root, head.value)?
+    val _ = ancestry_git(root, ["merge-base", "--is-ancestor", earlier, head.value])?
+    Ok(())
