@@ -366,3 +366,120 @@ fn main() -> i64:
 "#;
     assert_eq!(execute_lenient(source), 19);
 }
+
+/// Fable review of the scalar-reader exemption (release_stage2_parse_rss_jump_7gb_2026-12-14):
+/// a read-only parameter must not alias a buffer another argument of the SAME
+/// call writes. Expected values are the tree-walk interpreter's.
+#[test]
+fn reader_param_does_not_alias_a_buffer_the_same_call_writes() {
+    let m1 = r#"
+fn addret(mut xs: [i64], ys: [i64]) -> i64:
+    xs.push(9)
+    xs.len() * 100 + ys.len()
+
+fn main() -> i64:
+    var b: [i64] = [1, 2]
+    val r = addret(b, b)
+    b.push(3)
+    r
+"#;
+    assert_eq!(execute(m1), 302);
+    let m2 = r#"
+fn rdw(ys: [i64], mut xs: [i64]) -> i64:
+    xs[0] = 50
+    xs.push(9)
+    ys[0] * 100 + ys.len()
+
+fn main() -> i64:
+    var b: [i64] = [1, 2]
+    val r = rdw(b, b)
+    b[1] = 7
+    r
+"#;
+    assert_eq!(execute(m2), 102);
+    let m3 = r#"
+fn wr(xs: [i64], ys: [i64]) -> i64:
+    xs.push(50)
+    ys.len()
+
+fn main() -> i64:
+    var a: [i64] = [1, 2]
+    val r = wr(a, a)
+    a[1] = 7
+    r
+"#;
+    assert_eq!(execute(m3), 2);
+    let m4 = r#"
+struct S:
+    data: [i64]
+
+fn g(mut s: S, ys: [i64]) -> i64:
+    s.data.push(9)
+    s.data[0] = 50
+    ys[0] * 100 + ys.len()
+
+fn main() -> i64:
+    var a: [i64] = [1, 2]
+    var s = S(data: a)
+    val r = g(s, s.data)
+    s.data[1] = 7
+    r
+"#;
+    assert_eq!(execute(m4), 102);
+    let m9 = r#"
+struct H:
+    rows: [[i64]]
+
+fn mix(mut h: H, i: i64, ys: [i64]) -> i64:
+    h.rows[i].push(9)
+    ys.len()
+
+fn main() -> i64:
+    var h = H(rows: [[1, 2]])
+    val r = mix(h, 0, h.rows[0])
+    h.rows[0][0] = 4
+    r
+"#;
+    assert_eq!(execute(m9), 2);
+    let alias = r#"
+fn addret(mut xs: [i64], ys: [i64]) -> i64:
+    xs.push(9)
+    xs.len() * 100 + ys.len()
+
+fn main() -> i64:
+    var b: [i64] = [1, 2]
+    val c = b
+    val r = addret(c, b)
+    b.push(3)
+    r
+"#;
+    assert_eq!(execute(alias), 302);
+}
+
+/// The exemption itself: a scalar reader called in a loop with the source
+/// written later keeps the slice values.
+#[test]
+fn scalar_reader_slice_keeps_values() {
+    let src = r#"
+fn slice(bytes: [i64], off: i64, n: i64) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < n:
+        out.push(bytes[off + i])
+        i = i + 1
+    out
+
+fn main() -> i64:
+    var a = [1, 2, 3, 4]
+    var t = 0
+    var k = 0
+    while k < 3:
+        val s = slice(a, k, 2)
+        t = t + s[0] * 10 + s[1]
+        k = k + 1
+    a[0] = 100
+    val s2 = slice(a, 0, 1)
+    t + s2[0]
+"#;
+    assert_eq!(execute(src), 12 + 23 + 34 + 100);
+}

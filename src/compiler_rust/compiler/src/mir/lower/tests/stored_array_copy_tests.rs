@@ -1023,3 +1023,60 @@ fn f() -> i64:
 ";
     assert_eq!(copies_in(src, "f"), 1);
 }
+
+/// Fable review m1/m3/m4/m9: the scalar-reader exemption applies only when no
+/// other non-scalar argument of the call can reach (and write) the buffer.
+#[test]
+fn reader_beside_another_buffer_argument_still_copies() {
+    let m1 = "fn addret(mut xs: [i64], ys: [i64]) -> i64:
+    xs.push(9)
+    xs.len() * 100 + ys.len()
+
+fn f() -> i64:
+    var b: [i64] = [1, 2]
+    val r = addret(b, b)
+    b.push(3)
+    r
+";
+    assert!(copies_in(m1, "f") >= 1);
+    let m3 = "fn wr(xs: [i64], ys: [i64]) -> i64:
+    xs.push(50)
+    ys.len()
+
+fn f() -> i64:
+    var a: [i64] = [1, 2]
+    val r = wr(a, a)
+    a[1] = 7
+    r
+";
+    assert!(copies_in(m3, "f") >= 1);
+    let m4 = "struct S:
+    data: [i64]
+
+fn g(mut s: S, ys: [i64]) -> i64:
+    s.data.push(9)
+    ys[0] * 100 + ys.len()
+
+fn f() -> i64:
+    var a: [i64] = [1, 2]
+    var s = S(data: a)
+    val r = g(s, s.data)
+    s.data[1] = 7
+    r
+";
+    assert!(copies_in(m4, "f") >= 1);
+    let m9 = "struct H:
+    rows: [[i64]]
+
+fn mix(mut h: H, i: i64, ys: [i64]) -> i64:
+    h.rows[i].push(9)
+    ys.len()
+
+fn f() -> i64:
+    var h = H(rows: [[1, 2]])
+    val r = mix(h, 0, h.rows[0])
+    h.rows[0][0] = 4
+    r
+";
+    assert!(copies_in(m9, "f") >= 1);
+}

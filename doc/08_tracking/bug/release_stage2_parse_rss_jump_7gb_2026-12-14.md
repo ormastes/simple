@@ -6,7 +6,7 @@
 - **Component:** Rust seed MIR lowering (`stored_array_copy.rs`), which emits the Stage 2 code;
   first seen in the Stage 2 frontend/driver parse phase (native code, not the
   backend interpreter)
-- **Status:** closed 2026-12-14 (fixed in the Rust seed copy planner, branch `work/sub4-parse-rss-20261214`)
+- **Status:** open, reopened after Fable review (fix in progress on `work/sub4-parse-rss-20261214`)
 
 ## Evidence
 
