@@ -1,0 +1,192 @@
+"""
+# Interactive Shell Live Panels & Runtime Coordinator Wiring Spec (REQ-SBVP-017)
+
+Verifies:
+1. `BrowserShellSession` live autocomplete ranking (bookmarks > history > search fallback, including Hangul).
+2. `record_current_visit` and `open_fixture_html` safety filtering + `damage_grid` invalidation.
+3. `export_crash_recovery_sdn` / `restore_crash_recovery_sdn` round-trip preserving pinned-first order, active tab, active scroll offset, and tab-0 fallback.
+4. `latest_vulkan_telemetry_record` binding to `compositor.last_frame_binding` epochs and `runtime_coord.damage_grid` byte/tile counts, plus resize propagation.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.browser.browser_types.{
+    BrowserBackendPreference, BrowserCoord, BrowserFlag, BrowserPixelSize,
+    BrowserPortNumber, BrowserScrollOffset, BrowserShellConfig,
+    BrowserTabIndex, BrowserViewportExtent, BrowserWindowEvent,
+    BrowserWindowEventKind, BrowserWheelDelta, BrowserMouseButton,
+    BrowserKeyCode, BrowserScanCode, BrowserModifiers
+}
+use app.browser.browser_shell_panels.{
+    BrowserCompletionSource, BrowserRecoveryTab, format_tab_recovery_sdn
+}
+use app.browser.interactive_shell.{BrowserShellSession}
+
+fn _cfg() -> BrowserShellConfig:
+    BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: BrowserBackendPreference.Cpu,
+        bookmarks_file: "",
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        ui_access_port: BrowserPortNumber(value: 0),
+        open_window: BrowserFlag.Off,
+        theme_id: "aqua_light",
+        reduced_motion: BrowserFlag.Off
+    )
+
+fn _extent(w: i32, h: i32) -> BrowserViewportExtent:
+    BrowserViewportExtent(
+        width: BrowserPixelSize(value: w),
+        height: BrowserPixelSize(value: h)
+    )
+
+describe "BrowserShellSession live runtime coordinator wiring (REQ-SBVP-017)":
+
+    it "ranks bookmarks ahead of history and search fallback with Hangul queries":
+        var shell = BrowserShellSession.create_headless(_cfg(), _extent(1280, 800)).unwrap()
+
+        step("Open and bookmark a Hangul documentation fixture")
+        val bm_url = "https://docs.simple-lang.org/ko"
+        val bm_html = "<html><head><title>한국어 공식 문서</title></head><body><h1>Simple 한국어</h1></body></html>"
+        expect(shell.open_fixture_html(bm_url, bm_html).is_ok()).to_equal(true)
+        expect(shell.runtime_coord.damage_grid.dirty_count).to_equal(shell.runtime_coord.damage_grid.total_tiles)
+        expect(shell.runtime_coord.damage_grid.total_tiles).to_be_greater_than(0)
+        val _ = shell.controller.toggle_current_bookmark()
+
+        step("Open a second Hangul page recorded only in history")
+        val hist_url = "https://wiki.simple-lang.org/guide"
+        val hist_html = "<html><head><title>한국어 튜토리얼</title></head><body><p>가이드</p></body></html>"
+        expect(shell.open_fixture_html(hist_url, hist_html).is_ok()).to_equal(true)
+        expect(shell.record_current_visit(1700000000100)).to_equal(BrowserFlag.On)
+
+        step("Focus address bar, type Hangul query, and verify ranked completions")
+        shell.controller.focus_address_bar(BrowserFlag.On)
+        expect(shell.controller.type_address_text("한국어")).to_equal(BrowserFlag.On)
+        val completions = shell.address_completions(5)
+        expect(completions.len()).to_equal(3)
+        expect(completions[0].url).to_equal(bm_url)
+        expect(completions[0].source == BrowserCompletionSource.Bookmark).to_equal(true)
+        expect(completions[1].url).to_equal(hist_url)
+        expect(completions[1].source == BrowserCompletionSource.History).to_equal(true)
+        expect(completions[2].source == BrowserCompletionSource.SearchFallback).to_equal(true)
+
+    it "records safe current visits and skips about:blank or unsafe URLs":
+        var shell = BrowserShellSession.create_headless(_cfg(), _extent(800, 600)).unwrap()
+
+        step("Record safe current page visit twice and verify visit_count increments")
+        expect(shell.open_fixture_html("https://example.org/app", "<html><head><title>App Page</title></head><body>ok</body></html>").is_ok()).to_equal(true)
+        expect(shell.runtime_coord.history.list_entries()[0].visit_count).to_equal(1)
+        expect(shell.record_current_visit(1000)).to_equal(BrowserFlag.On)
+        expect(shell.record_current_visit(2000)).to_equal(BrowserFlag.On)
+        val entries = shell.runtime_coord.history.list_entries()
+        expect(entries.len()).to_equal(1)
+        expect(entries[0].url).to_equal("https://example.org/app")
+        expect(entries[0].visit_count).to_equal(3)
+        expect(entries[0].visited_at_ms).to_equal(2000)
+
+        step("Reject about:blank and javascript: URLs")
+        shell.controller.session.current_url = "about:blank"
+        expect(shell.record_current_visit(3000)).to_equal(BrowserFlag.Off)
+        shell.controller.session.current_url = "javascript:alert(1)"
+        expect(shell.record_current_visit(4000)).to_equal(BrowserFlag.Off)
+        expect(shell.runtime_coord.history.count()).to_equal(1)
+
+    it "round-trips crash recovery SDN preserving pinned order, active tab, and active scroll":
+        var shell = BrowserShellSession.create_headless(_cfg(), _extent(1024, 768)).unwrap()
+
+        step("Set up unpinned tab 0, pinned tab 1, and active scrolled tab 2")
+        expect(shell.open_fixture_html("https://alpha.example.org/", "<html><head><title>Alpha</title></head><body>A</body></html>").is_ok()).to_equal(true)
+        val _ = shell.tabs_find.open_new_tab("https://pinned.example.org/", "Pinned Docs")
+        shell.tabs_find.toggle_pin_active()
+        val _ = shell.tabs_find.open_new_tab("https://active.example.org/read", "Active Article")
+        shell.scroll_y = BrowserScrollOffset(value: 240)
+
+        val sdn_res = shell.export_crash_recovery_sdn()
+        expect(sdn_res.is_ok()).to_equal(true)
+        val sdn = sdn_res.unwrap()
+
+        step("Restore into a fresh shell session and verify pinned-first order and scroll")
+        var restored = BrowserShellSession.create_headless(_cfg(), _extent(1024, 768)).unwrap()
+        restored.compositor.chrome_dirty = BrowserFlag.Off
+        restored.compositor.page_dirty = BrowserFlag.Off
+        val count_res = restored.restore_crash_recovery_sdn(sdn)
+        expect(count_res.is_ok()).to_equal(true)
+        expect(count_res.unwrap()).to_equal(3)
+
+        expect(restored.tabs_find.tabs.len()).to_equal(3)
+        expect(restored.tabs_find.tabs[0].url).to_equal("https://pinned.example.org/")
+        expect(restored.tabs_find.tabs[0].pinned == BrowserFlag.On).to_equal(true)
+        expect(restored.tabs_find.tabs[0].active == BrowserFlag.Off).to_equal(true)
+        expect(restored.tabs_find.tabs[2].url).to_equal("https://active.example.org/read")
+        expect(restored.tabs_find.tabs[2].active == BrowserFlag.On).to_equal(true)
+        expect(restored.tabs_find.active_index.value).to_equal(2)
+        expect(restored.scroll_y.value).to_equal(240)
+        expect(restored.compositor.chrome_dirty == BrowserFlag.On).to_equal(true)
+        expect(restored.compositor.page_dirty == BrowserFlag.On).to_equal(true)
+
+        step("Fall back to tab 0 when no tab is marked active in SDN")
+        val no_active_sdn = format_tab_recovery_sdn([
+            BrowserRecoveryTab(
+                tab_id: "t-a",
+                url: "https://first.example.org/",
+                title: "First",
+                pinned: BrowserFlag.Off,
+                active: BrowserFlag.Off,
+                scroll_y: 85
+            ),
+            BrowserRecoveryTab(
+                tab_id: "t-b",
+                url: "https://second.example.org/",
+                title: "Second",
+                pinned: BrowserFlag.Off,
+                active: BrowserFlag.Off,
+                scroll_y: 120
+            )
+        ]).unwrap()
+        val fallback_res = restored.restore_crash_recovery_sdn(no_active_sdn)
+        expect(fallback_res.is_ok()).to_equal(true)
+        expect(fallback_res.unwrap()).to_equal(2)
+        expect(restored.tabs_find.active_index.value).to_equal(0)
+        expect(restored.tabs_find.tabs[0].active == BrowserFlag.On).to_equal(true)
+        expect(restored.scroll_y.value).to_equal(85)
+
+    it "binds latest_vulkan_telemetry_record to compositor frame epochs and damage grid":
+        var shell = BrowserShellSession.create_headless(_cfg(), _extent(640, 480)).unwrap()
+        expect(shell.open_fixture_html("https://gpu.example.org/frame", "<html><head><title>GPU</title></head><body>Hi</body></html>").is_ok()).to_equal(true)
+
+        val frame = shell.render_current_frame()
+        expect(frame.pixels.len()).to_equal(640 * 480)
+
+        val rec = shell.latest_vulkan_telemetry_record("AMD Radeon RX 7900 XTX", 6400)
+        val binding = shell.compositor.last_frame_binding
+        expect(rec.gpu_device_name).to_equal("AMD Radeon RX 7900 XTX")
+        expect(rec.frame_time_us).to_equal(6400)
+        expect(rec.nav_epoch).to_equal(binding.navigation_id.value)
+        expect(rec.layout_epoch).to_equal(binding.layout_epoch.value)
+        expect(rec.gpu_submission_seq).to_equal(binding.gpu_submission_id.value)
+        expect(rec.gpu_submission_seq).to_be_greater_than(0)
+        expect(rec.paint_tier).to_equal(binding.paint_tier)
+        expect(rec.damaged_tiles).to_equal(shell.runtime_coord.damage_grid.dirty_count)
+        expect(rec.total_tiles).to_equal(shell.runtime_coord.damage_grid.total_tiles)
+        expect(rec.damaged_tiles).to_be_greater_than(0)
+        expect(rec.bytes_uploaded).to_equal(shell.runtime_coord.damage_grid.damaged_upload_bytes())
+        expect(rec.bytes_uploaded).to_equal(640 * 480 * 4)
+
+        step("Verify window resize propagates to runtime_coord.damage_grid")
+        val resize_ev = BrowserWindowEvent(
+            kind: BrowserWindowEventKind.Resized,
+            x: BrowserCoord(value: 0),
+            y: BrowserCoord(value: 0),
+            width: BrowserPixelSize(value: 800),
+            height: BrowserPixelSize(value: 600),
+            wheel_x: BrowserWheelDelta(value: 0),
+            wheel_y: BrowserWheelDelta(value: 0),
+            button: BrowserMouseButton(value: 0),
+            keycode: BrowserKeyCode(value: 0),
+            scancode: BrowserScanCode(value: 0),
+            text_ch: "",
+            modifiers: BrowserModifiers.none()
+        )
+        expect(shell.apply_window_event(resize_ev)).to_equal(BrowserFlag.On)
+        expect(shell.runtime_coord.damage_grid.width).to_equal(800)
+        expect(shell.runtime_coord.damage_grid.height).to_equal(600)
