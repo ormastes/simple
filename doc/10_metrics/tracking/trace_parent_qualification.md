@@ -38,3 +38,30 @@ revisions. Match each stored case, configuration, revision and worker
 receipt to its input. Check the framework inventory cost and stale-writer
 refusal. Preserve any saved run if report publication or cleanup fails.
 Do not infer that an error means no database mutation occurred.
+
+## Isolated source checks
+
+Use `test/fixtures/trace_inventory_cost/main.spl` to time the frozen
+source inventory and Git verification separately. Supply the same SCV
+and Git environment as the parent plus three explicit values.
+
+- `TRACE_BENCH_ROOT` is the physical Git checkout root.
+- `TRACE_BENCH_SPEC` is the repository-relative spec selected for the run.
+- `TRACE_BENCH_SHA256` is its lowercase SHA-256 without a prefix.
+
+The fixture prints TRACE_INVENTORY after reopening the inventory. Only a
+subsequent TRACE_GIT line and exit zero establish content verification.
+This diagnostic does not launch a worker or write TestDB.
+
+To test reader visibility in a separate source tree, pass the command
+prefix to `sh test/01_unit/scripts/trace_bounded_reads_test.shs`. It copies
+the file reader outside the private import baseline and invokes the
+compiler snapshot metadata reader against a five-byte file.
+
+On 2026-12-15 the Linux compiler-library interpreter reopened 106 frozen
+sources (1,302,553 bytes) in 8,889 ms. The process timed out at 240.01 s
+with peak RSS 105,116 KiB before completing Git content verification.
+The negative control rejected a different commit after inventory admission.
+The standalone entry with the pinned fixture stopped at the unavailable
+V4 process provider without creating the TestDB directory. These are
+interpreter observations. Deployed parent qualification remains open.
