@@ -1,0 +1,30 @@
+# @cover src/lib/nogc_sync_mut/database/test_extended/database.spl
+use std.spec.{describe, it, expect}
+use std.database.test_extended.database.{TestDatabaseExtended}
+use std.common.traceability.case_events.{TraceCaseEvent}
+
+describe "Trace event batches":
+    it "isolates run and path buckets without changing single-run reads":
+        var db = TestDatabaseExtended.create("target/trace-event-batch.sdn")
+        val a = db.start_run()
+        val b = db.start_run()
+        val c = db.start_run()
+        val first = "test/first_spec.spl"
+        val second = "test/second_spec.spl"
+        for row in [(a, first, "a1"), (b, first, "b1"), (a, second, "a2"), (c, first, "c1")]:
+            val events = [TraceCaseEvent(case_name: row.2, phase: "started", outcome: "not_finished"),
+                TraceCaseEvent(case_name: row.2, phase: "finished", outcome: "passed")]
+            expect(db.record_trace_case_events(row.0, row.1, events).is_ok()).to_equal(true)
+        var ids: Dict<text, bool> = {}
+        ids[b] = true
+        ids[a] = true
+        val batch = db.read_trace_batch(ids).unwrap()
+        expect(batch.events.len()).to_equal(2)
+        expect(batch.events.contains_key(c)).to_equal(false)
+        expect(batch.events[b].len()).to_equal(1)
+        expect(batch.events[b][first][0].case_name).to_equal("b1")
+        val single = db.get_trace_case_events_by_path(a).unwrap()
+        expect(single.len()).to_equal(2)
+        for path in [first, second]:
+            expect(batch.events[a][path][1].case_name).to_equal(single[path][0].case_name)
+            expect(single[path][1].outcome).to_equal("passed")
