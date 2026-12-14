@@ -53,6 +53,13 @@ SECTIONS {
         . += 4;
     } > RAM
 
+    /* The NVMe firmware references 64 NAND words. Other kernels use no storage. */
+    .nandram (NOLOAD) : ALIGN(16) {
+        PROVIDE(_nandram_start = .);
+        . += DEFINED(_nandram_start) ? 256 : 0;
+        _nandram_end = .;
+    } > RAM
+
     .stack (NOLOAD) : ALIGN(16) {
         _stack_bottom = .;
         . += 32K;

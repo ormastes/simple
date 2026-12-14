@@ -39,7 +39,36 @@ check_markers() {
     done
 }
 
+inventory_error() {
+    echo "ERROR — nothing was checked ($*)" >&2
+    exit 2
+}
+
+rtl_inventory() {
+    work=$(mktemp -d) || inventory_error "cannot create RTL inventory"
+    trap 'rm -rf "$work"' EXIT
+    trap 'exit 2' INT TERM HUP
+    rtl=${BRAM_LD%/*}
+    find "$rtl" -maxdepth 1 -type f \( -name '*.vhd' -o -name '*.ld' \) -print >"$work/paths" ||
+        inventory_error "RTL traversal failed"
+    LC_ALL=C sort "$work/paths" >"$work/sorted" || inventory_error "RTL sort failed"
+    # A linker script alone is not evidence of any VHDL. Require the actual
+    # inputs of the exact-BRAM firmware smoke before admitting this inventory.
+    for required in "$BRAM_LD" "$rtl/rv32_exec_core.vhd" "$rtl/tb_rv32_nvme_fw_smoke.vhd"; do
+        grep -Fx "$required" "$work/sorted" >/dev/null ||
+            inventory_error "missing RTL input: $required"
+    done
+    rtl_count=0
+    while IFS= read -r source; do
+        digest=$(host_sha256_file "$source") || inventory_error "cannot hash $source"
+        printf '%s  %s\n' "$digest" "$source" || inventory_error "cannot write RTL digest"
+        rtl_count=$((rtl_count + 1))
+    done <"$work/sorted" >"$work/rtl.sha256"
+    [ "$rtl_count" -gt 0 ] || inventory_error "empty RTL inventory"
+}
+
 self_test() {
+    rtl_inventory
     for file in "$ENTRY" "$LOGIC" "$BRAM_LD" "$QEMU_LD"; do
         [ -f "$file" ] || fail "missing $file"
     done
@@ -51,8 +80,6 @@ self_test() {
     grep -Fq "_nandram_start" "$BRAM_LD" || fail "BRAM NAND region missing"
     grep -Fq "_nandram_start" "$QEMU_LD" || fail "QEMU NAND region missing"
 
-    work=$(mktemp -d)
-    trap 'rm -rf "$work"' EXIT INT TERM
     printf '%s\n' \
         "NAND STARTUP PASS" "NAND ADMINQ PASS" "NAND IOQ PASS" \
         "NAND ERASE PASS" "NAND PROGRAM PASS" "NAND READ PASS" \
@@ -70,10 +97,11 @@ self_test() {
         fail "duplicate transcript accepted"
     fi
     check_markers "$work/complete.log"
-    echo "STATUS: PASS rv32-nvme-nand-recovery self-test"
+    echo "STATUS: PASS rv32-nvme-nand-recovery self-test files=$rtl_count checked"
 }
 
 ghdl_run() {
+    rtl_inventory
     require_self_hosted "$SIMPLE_BINARY" "rv32-nvme compiler"
     SIMPLE_BINARY="$SELF_HOSTED_BIN"
     cd "$ROOT"
@@ -101,11 +129,9 @@ ghdl_run() {
             "$ROOT/scripts/fpga/ghdl_rv32_nvme_axi_ram.shs" \
             "$ROOT/scripts/fpga/ghdl_rv32_k26_ddr_boot.shs" \
             "$ROOT/scripts/fpga/ghdl_rv32_nvme_bram_soc.shs"
-        find "$ROOT/examples/09_embedded/fpga_riscv/rtl" -maxdepth 1 -type f \
-            \( -name '*.vhd' -o -name '*.ld' \) -print |
-            LC_ALL=C sort |
-            while IFS= read -r source; do sha256sum "$source"; done
-    } >"$evidence/manifest.txt"
+        cat "$work/rtl.sha256"
+    } >"$work/manifest.txt"
+    mv "$work/manifest.txt" "$evidence/manifest.txt"
     if ! FW_ELF="$ROOT/build/nvme_fw_rv32.elf" sh scripts/fpga/ghdl_rv32_nvme_fw.shs >"$evidence/exact-bram.log" 2>&1; then
         cat "$evidence/exact-bram.log"
         fail "exact-BRAM GHDL run failed"
@@ -123,7 +149,7 @@ ghdl_run() {
         "$ROOT/build/test-artifacts/nvme_rv32_bram_soc/clean/sim.log" \
         "$ROOT/build/test-artifacts/nvme_rv32_bram_soc/garbage/sim.log" \
         >>"$evidence/manifest.txt"
-    echo "STATUS: PASS rv32-nvme-nand-recovery ghdl"
+    echo "STATUS: PASS rv32-nvme-nand-recovery ghdl files=$rtl_count checked"
 }
 
 fpga_run() {
@@ -142,7 +168,7 @@ fpga_run() {
     raw_log=$(ls -1t "$out"/tiny_bram_transcript_*.log | head -1)
     fw_elf="$ROOT/build/ghdl/rv32_nvme_fw/nvme_fw_rv32_bram.elf"
     sha256sum "$fw_elf" "$bit" "$decoder" "$raw_log" >"$out/sha256.txt"
-    echo "STATUS: PASS rv32-nvme-nand-recovery fpga"
+    echo "STATUS: PASS rv32-nvme-nand-recovery fpga files=$rtl_count checked"
 }
 
 case "${1:---self-test}" in
