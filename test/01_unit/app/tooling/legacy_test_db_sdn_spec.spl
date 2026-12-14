@@ -1,0 +1,54 @@
+use std.spec.{describe, it, expect}
+use compiler_rust.lib.std.src.db.atomic.{acquire_lock, atomic_read_file, atomic_update_file}
+use compiler_rust.lib.std.src.db.test_db.{TestRun, append_test_run, load_test_db, save_test_db}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, secure_temp_dir}
+
+fn append_note(content: text) -> text:
+    content + "note\n"
+
+describe "Legacy test database SDN persistence":
+    it "keeps lock ownership on the sidecar and does not create a database on read":
+        val root = secure_temp_dir(get_temp_dir(), "legacy-test-db-lock-").unwrap()
+        val path = root + "/test_db.sdn"
+        val read = atomic_read_file(path)
+        val data_created = file_exists(path)
+        var lock = acquire_lock(path, 0).unwrap()
+        val sidecar_exists = file_exists(path + ".lock")
+        lock.release()
+        val reacquired = acquire_lock(path, 0)
+        if reacquired.is_ok():
+            var next = reacquired.unwrap()
+            next.release()
+        dir_remove_all(root)
+        expect(read.unwrap()).to_equal("")
+        expect(data_created).to_equal(false)
+        expect(sidecar_exists).to_equal(true)
+        expect(reacquired.is_ok()).to_equal(true)
+
+    it "updates existing bytes under the provider lock":
+        val root = secure_temp_dir(get_temp_dir(), "legacy-test-db-update-").unwrap()
+        val path = root + "/test_db.sdn"
+        val saved = save_test_db(path, "seed\n")
+        val updated = atomic_update_file(path, append_note)
+        val content = load_test_db(path)
+        dir_remove_all(root)
+        expect(saved.is_ok()).to_equal(true)
+        expect(updated.is_ok()).to_equal(true)
+        expect(content.unwrap()).to_equal("seed\nnote\n")
+
+    it "writes both legacy SDN run rows under one header":
+        val root = secure_temp_dir(get_temp_dir(), "legacy-test-db-runs-").unwrap()
+        val path = root + "/test_db.sdn"
+        val first = append_test_run(path, TestRun.new(1, "start-1", "end-1", 3, 3, 0, 0))
+        val second = append_test_run(path, TestRun.new(2, "start-2", "end-2", 2, 1, 1, 0))
+        val content = load_test_db(path)
+        dir_remove_all(root)
+        expect(first.is_ok()).to_equal(true)
+        expect(second.is_ok()).to_equal(true)
+        val rows = content.unwrap().split("\n")
+        expect(rows.len()).to_equal(4)
+        expect(rows[0]).to_start_with("test_runs |run_id, start_time, end_time")
+        expect(rows[1].trim()).to_equal("1, \"start-1\", \"end-1\", 0, \"simple-runner\", \"completed\", 3, 3, 0, 0, 0")
+        expect(rows[2].trim()).to_equal("2, \"start-2\", \"end-2\", 0, \"simple-runner\", \"completed\", 2, 1, 1, 0, 0")

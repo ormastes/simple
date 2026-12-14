@@ -64,3 +64,23 @@ a two-limb boundary. These probes do not establish full-width P-521
 correctness or timing properties. Keep full-size vectors outstanding.
 The cache digest preimages remain unresolved. The parser capability
 provider and companion AVX2 lowering module still require implementation.
+
+## Legacy database, discovery and type inference, 2026-12-15
+
+The scan on 3c5bfd168a97 with this patch found 33 references across
+21,504 files and exited 1. Six reports disappeared and none were added.
+The remaining groups are cache (14), parser capability (7), legacy UI
+examples (10) and legacy deployment HTTP URL imports (2).
+
+The legacy database never used the missing simple_sdn imports. Reading
+an absent database could write the lock marker into the data path.
+Three interpreter examples verified sidecar locking, updates and
+two appended SDN rows. Four type inference cases exercised tuple order,
+arity failure, successful unification and variable binding. The previous
+success path evaluated an unbound Unit value.
+
+Explicit path casts failed in the interpreter. The path aliases follow
+the synchronous host text convention. A temporary directory and Unicode
+filename exercised the aliases with host file operations. A wiring check
+covers the legacy exports and callers. End-to-end async project discovery
+was not exercised.
