@@ -1,0 +1,69 @@
+# Prevention spec for cross_import_const_no_hir_linkage_2026-07-25.
+# Guards cross-module HIR/MIR linkage for pub val constants across brace
+# imports, qualified module imports, and multi-consumer compilation without
+# duplicate unmangled global definitions.
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+
+fn lower_cross_const(provider: text, consumer: text) -> (text, text, [text]):
+    val log = Logger(level: 0)
+    var modules: Dict<text, Module> = {}
+    modules["pkg.owner"] = parse_full_frontend(provider, "pkg/owner.spl", "pkg.owner", log)
+    val sources = [SourceFile(path: "pkg/owner.spl", content: provider, module_name: "pkg.owner")]
+    val consumer_ast = parse_full_frontend(consumer, "app/use_const.spl", "app.use_const", log)
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var consumer_lowering = hirlowering_for_module("app.use_const", surfaces)
+    val consumer_hir = consumer_lowering.lower_module(consumer_ast)
+    var provider_lowering = hirlowering_for_module("pkg.owner", surfaces)
+    val provider_hir = provider_lowering.lower_module(modules["pkg.owner"])
+    var errs = ""
+    for he in consumer_lowering.errors:
+        errs = errs + "HIR:" + he.message + ";"
+    var mir_lowering = MirLowering.new(consumer_hir.symbols)
+    val consumer_mir = mir_lowering.lower_module(consumer_hir, [provider_hir])
+    for merr in mir_lowering.errors:
+        errs = errs + "MIR:" + merr.message + ";"
+    var loads = ""
+    for func in consumer_mir.functions.values():
+        for block in func.blocks:
+            for ins in block.instructions:
+                match ins.kind:
+                    case MirInstKind.LoadGlobal(_, sym):
+                        loads = loads + consumer_hir.symbols.symbol_name_scalar_raw(sym.id) + "@" + consumer_hir.symbols.symbol_defining_module_scalar_raw(sym.id) + ";"
+                    case _: ()
+    var static_names: [text] = []
+    for st in consumer_mir.statics.values():
+        static_names.push(st.name)
+    (errs, loads, static_names)
+
+val CONST_OWNER_SRC = "pub val BASE: i64 = 5\npub val FLAG: bool = true\npub val LABEL = \"owner-const\"\n"
+
+describe "cross-import const HIR/MIR linkage prevention":
+    it "links brace-imported i64, bool, and text pub vals with zero HIR/MIR errors":
+        val consumer = "use pkg.owner.\{BASE, FLAG, LABEL\}\n\nfn read_all() -> i64:\n    if FLAG and LABEL == \"owner-const\":\n        return BASE\n    0\n"
+        val (errs, loads, _) = lower_cross_const(CONST_OWNER_SRC, consumer)
+        expect(errs).to_equal("")
+        expect(loads).to_contain("BASE@pkg.owner;")
+        expect(loads).to_contain("FLAG@pkg.owner;")
+        expect(loads).to_contain("LABEL@pkg.owner;")
+
+    it "emits only mangled provider-owned statics without duplicating globals across import forms":
+        val consumer = "use pkg.owner.\{BASE\}\nuse pkg.owner\n\nfn sum_forms() -> i64:\n    BASE + owner.BASE\n"
+        val (errs, loads, static_names) = lower_cross_const(CONST_OWNER_SRC, consumer)
+        expect(errs).to_equal("")
+        expect(loads).to_contain("BASE@pkg.owner;")
+        expect(static_names).to_contain("pkg_owner__BASE")
+        expect(static_names.contains("BASE")).to_equal(false)
+        expect(static_names.len()).to_equal(1)

@@ -1,0 +1,66 @@
+# Prevention spec for enum_payload_type_mismatch_untyped_map_2026-10-24.
+# Guards placeholder-lambda field projection `.map(_.field)` typed element
+# arrays passed directly into enum variant payloads (matching traits.spl:134
+# `hir_fn.params.map(_.type_)` into HirTypeKind.Function).
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+
+struct ProbeTy:
+    id: i64
+
+struct ProbeParam:
+    name: text
+    type_: ProbeTy
+
+enum ProbeTypeKind:
+    Function([ProbeTy], ProbeTy, [text])
+    Other
+
+fn lower_map_enum_errors(source: text) -> [text]:
+    val filename = "enum_map_prevention.spl"
+    val parsed = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var errs: [text] = []
+    for err in hir_lowering.errors:
+        errs.push("HIR: " + err.message)
+    for err in mir_lowering.errors:
+        errs.push("MIR: " + err.message)
+    if mir.functions.len() == 0:
+        errs.push("no lowered functions")
+    errs
+
+describe "enum payload untyped map projection prevention":
+    it "preserves [Ty] and [text] element types for traits.spl-shaped enum constructors in MIR":
+        step("Lower params.map(_.type_) and params.map(_.name) into an enum Function payload")
+        val src = "struct Ty:\n    id: i64\n\nstruct Param:\n    name: text\n    type_: Ty\n\nstruct FnDecl:\n    params: [Param]\n    ret: Ty\n\nenum TypeKind:\n    Function([Ty], Ty, [text])\n    Unit\n\nfn sig_kind(f: FnDecl) -> TypeKind:\n    TypeKind.Function(f.params.map(_.type_), f.ret, f.params.map(_.name))\n"
+        expect(lower_map_enum_errors(src)).to_equal([])
+
+    it "executes placeholder-lambda .map projections passed directly into enum payloads":
+        val params = [
+            ProbeParam(name: "a", type_: ProbeTy(id: 10)),
+            ProbeParam(name: "b", type_: ProbeTy(id: 32))
+        ]
+        val kind = ProbeTypeKind.Function(params.map(_.type_), ProbeTy(id: 0), params.map(_.name))
+        var total = 0
+        var joined = ""
+        match kind:
+            case ProbeTypeKind.Function(tys, ret, names):
+                total = ret.id
+                for t in tys:
+                    total = total + t.id
+                joined = names.join(",")
+            case ProbeTypeKind.Other:
+                total = -1
+        expect(total).to_equal(42)
+        expect(joined).to_equal("a,b")
