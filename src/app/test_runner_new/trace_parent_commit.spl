@@ -3,7 +3,9 @@
 use app.test_runner_new.trace_git_checkout.{TraceGitCheckout}
 use app.test_runner_new.trace_worker_session.{PreparedTraceWorkerSession}
 use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch, TraceSpecSource, verify_trace_worker_binding}
-use app.test_runner.nogc_sync_mut.test_db_update.{VerifiedTraceCompletion, update_verified_trace_record}
+use app.test_runner.nogc_sync_mut.test_db_update.{VerifiedTraceCompletion, update_verified_trace_record, interrupt_verified_trace}
+use app.test_runner_new.trace_worker_response.{trace_parent_result}
+use app.test_runner_new.sdn_failure_frame.{TestSdnFrame}
 use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
 use app.test_runner.nogc_sync_mut.test_db_record.{test_db_run_record_from_result, test_db_run_record_attach_trace_events}
 use app.test_runner.nogc_sync_mut.test_db_trace_record.{TestDbTraceFile}
@@ -55,3 +57,26 @@ pub fn record_verified_parent_result(admission: TraceParentAdmission, prepared: 
     val observations = TestDbTraceFile(path: file.path, events_sdn: file.trace_case_events_sdn)
     val record = test_db_run_record_attach_trace_events(summary, [observations])?
     update_verified_trace_record(record, binding, base)
+
+fn trace_interruption_error(admission: TraceParentAdmission, prepared: PreparedTraceWorkerSession,
+        reason: text, base: text) -> text:
+    val context = "trace run " + prepared.plan.run_id + ": " + reason
+    val binding = completion_binding(admission, prepared)
+    if binding.is_err():
+        return context + " / interruption refused: " + binding.unwrap_err()
+    match interrupt_verified_trace(binding.unwrap(), base):
+        case Ok(_): return context + " / marked crashed"
+        case Err(problem): return context + " / interruption not saved: " + problem
+
+# Only infrastructure errors take the interruption path. An observed test
+# failure is a valid execution and must retain its evidence and revision.
+@allow(primitive_api)  # reason: TestDB run boundaries use microsecond timestamps
+pub fn finish_trace_parent_frame(admission: TraceParentAdmission, prepared: PreparedTraceWorkerSession,
+        frame: TestSdnFrame, start: i64, end: i64,
+        base: text = "doc/08_tracking/test/test_db") -> Result<(TestRunResult, RunnerTestDb), text>:
+    val result = match trace_parent_result(prepared.plan, frame):
+        case Ok(value): value
+        case Err(reason): return Err(trace_interruption_error(admission, prepared, reason, base))
+    match record_verified_parent_result(admission, prepared, result, start, end, base):
+        case Ok(database): return Ok((result, database))
+        case Err(reason): return Err(trace_interruption_error(admission, prepared, reason, base))
