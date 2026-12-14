@@ -1,0 +1,693 @@
+# OpenType CFF ('OTTO' / 'CFF ') Type-2 Charstring outline decoder.
+# Decodes CID-keyed (FDSelect + FDArray) and single-FD CFF fonts with O(1) indexed
+# glyph lookup so 65,535-glyph CJK/Hangul OpenType collections (NotoSansCJK.ttc)
+# rasterize without copying or scanning the full CharStrings INDEX.
+
+use std.common.encoding.sfnt.{
+    OtFont, OtTable, find_table, read_u16_be, read_i16_be, read_u32_be
+}
+
+pub val SFNT_CFF_MOVE: i64 = 0
+pub val SFNT_CFF_LINE: i64 = 1
+pub val SFNT_CFF_QUAD: i64 = 2
+pub val SFNT_CFF_CLOSE: i64 = 3
+
+class SfntCffRawCmd:
+    verb: i64
+    x1: f64
+    y1: f64
+    x2: f64
+    y2: f64
+
+class _CffIndexView:
+    ok: bool
+    count: i64
+    off_size: i64
+    offsets_pos: i64
+    data_base: i64
+    next_pos: i64
+
+class _CffSpan:
+    ok: bool
+    start: i64
+    end_pos: i64
+
+class _CffFdSubrs:
+    has_subrs: bool
+    lsubrs: _CffIndexView
+
+class _CffParsedFace:
+    valid: bool
+    blob_len: i64
+    cff_start: i64
+    cff_end: i64
+    charstrings: _CffIndexView
+    gsubrs: _CffIndexView
+    has_lsubrs: bool
+    lsubrs: _CffIndexView
+    fdselect_pos: i64
+    fd_subrs: [_CffFdSubrs]
+
+class _CffDictEntry:
+    op0: i64
+    op1: i64
+    operands: [i64]
+
+class _CffExecState:
+    cx: f64
+    cy: f64
+    stems: i64
+    have_width: bool
+    open_contour: bool
+    ended: bool
+    abort: bool
+    stack: [f64]
+    cmds: [SfntCffRawCmd]
+
+var _cff_cached_face: _CffParsedFace = _CffParsedFace(
+    valid: false,
+    blob_len: 0,
+    cff_start: 0,
+    cff_end: 0,
+    charstrings: _CffIndexView(ok: false, count: 0, off_size: 0, offsets_pos: 0, data_base: 0, next_pos: 0),
+    gsubrs: _CffIndexView(ok: false, count: 0, off_size: 0, offsets_pos: 0, data_base: 0, next_pos: 0),
+    has_lsubrs: false,
+    lsubrs: _CffIndexView(ok: false, count: 0, off_size: 0, offsets_pos: 0, data_base: 0, next_pos: 0),
+    fdselect_pos: -1,
+    fd_subrs: []
+)
+
+fn _cff_empty_index(pos: i64) -> _CffIndexView:
+    _CffIndexView(ok: false, count: 0, off_size: 0, offsets_pos: 0, data_base: 0, next_pos: pos)
+
+fn _cff_read_be(blob: [u8], pos: i64, nbytes: i64) -> i64:
+    if pos < 0 or pos + nbytes > blob.len() or nbytes <= 0 or nbytes > 4:
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < nbytes:
+        acc = (acc << 8) | (blob[pos + i] as i64)
+        i = i + 1
+    acc
+
+fn _cff_parse_index(blob: [u8], pos: i64, limit: i64) -> _CffIndexView:
+    if pos < 0 or pos + 2 > limit:
+        return _cff_empty_index(pos)
+    val count = read_u16_be(blob, pos) as i64
+    if count == 0:
+        return _CffIndexView(ok: true, count: 0, off_size: 0, offsets_pos: 0, data_base: pos + 2, next_pos: pos + 2)
+    if pos + 3 > limit:
+        return _cff_empty_index(pos)
+    val off_size = blob[pos + 2] as i64
+    if off_size < 1 or off_size > 4:
+        return _cff_empty_index(pos)
+    val offsets_pos = pos + 3
+    val offsets_end = offsets_pos + (count + 1) * off_size
+    if offsets_end > limit:
+        return _cff_empty_index(pos)
+    val data_base = offsets_end - 1
+    val last_off = _cff_read_be(blob, offsets_pos + count * off_size, off_size)
+    if last_off < 1 or data_base + last_off > limit:
+        return _cff_empty_index(pos)
+    _CffIndexView(
+        ok: true,
+        count: count,
+        off_size: off_size,
+        offsets_pos: offsets_pos,
+        data_base: data_base,
+        next_pos: data_base + last_off
+    )
+
+fn _cff_index_span(blob: [u8], view: _CffIndexView, idx: i64, limit: i64) -> _CffSpan:
+    if not view.ok or idx < 0 or idx >= view.count:
+        return _CffSpan(ok: false, start: 0, end_pos: 0)
+    val o0 = _cff_read_be(blob, view.offsets_pos + idx * view.off_size, view.off_size)
+    val o1 = _cff_read_be(blob, view.offsets_pos + (idx + 1) * view.off_size, view.off_size)
+    if o0 < 1 or o1 < o0:
+        return _CffSpan(ok: false, start: 0, end_pos: 0)
+    val start = view.data_base + o0
+    val end_pos = view.data_base + o1
+    if end_pos > limit:
+        return _CffSpan(ok: false, start: 0, end_pos: 0)
+    _CffSpan(ok: true, start: start, end_pos: end_pos)
+
+fn _cff_parse_dict(blob: [u8], start: i64, end_pos: i64) -> [_CffDictEntry]:
+    var out: [_CffDictEntry] = []
+    var operands: [i64] = []
+    var i = start
+    while i < end_pos:
+        val b0 = blob[i] as i64
+        if b0 <= 21:
+            if b0 == 12:
+                if i + 1 >= end_pos:
+                    return out
+                val b1 = blob[i + 1] as i64
+                out.push(_CffDictEntry(op0: 12, op1: b1, operands: operands))
+                operands = []
+                i = i + 2
+            else:
+                out.push(_CffDictEntry(op0: b0, op1: -1, operands: operands))
+                operands = []
+                i = i + 1
+        elif b0 == 28:
+            if i + 2 >= end_pos:
+                return out
+            operands.push(read_i16_be(blob, i + 1) as i64)
+            i = i + 3
+        elif b0 == 29:
+            if i + 4 >= end_pos:
+                return out
+            val raw = read_u32_be(blob, i + 1) as i64
+            val signed = if raw >= 2147483648: raw - 4294967296 else: raw
+            operands.push(signed)
+            i = i + 5
+        elif b0 == 30:
+            i = i + 1
+            while i < end_pos:
+                val nib = blob[i] as i64
+                i = i + 1
+                if (nib >> 4) == 15 or (nib & 15) == 15:
+                    break
+            operands.push(0)
+        elif b0 >= 32 and b0 <= 246:
+            operands.push(b0 - 139)
+            i = i + 1
+        elif b0 >= 247 and b0 <= 250:
+            if i + 1 >= end_pos:
+                return out
+            operands.push((b0 - 247) * 256 + (blob[i + 1] as i64) + 108)
+            i = i + 2
+        elif b0 >= 251 and b0 <= 254:
+            if i + 1 >= end_pos:
+                return out
+            operands.push(0 - (b0 - 251) * 256 - (blob[i + 1] as i64) - 108)
+            i = i + 2
+        else:
+            i = i + 1
+    out
+
+fn _cff_dict_find(entries: [_CffDictEntry], op0: i64, op1: i64) -> Option<[i64]>:
+    for entry in entries:
+        if entry.op0 == op0 and entry.op1 == op1:
+            return Some(entry.operands)
+    None
+
+fn _cff_parse_private_subrs(blob: [u8], cff_start: i64, cff_end: i64, dict_entries: [_CffDictEntry]) -> _CffFdSubrs:
+    val priv_ops = match _cff_dict_find(dict_entries, 18, -1):
+        Some(v): v
+        None: return _CffFdSubrs(has_subrs: false, lsubrs: _cff_empty_index(0))
+    if priv_ops.len() < 2:
+        return _CffFdSubrs(has_subrs: false, lsubrs: _cff_empty_index(0))
+    val priv_size = priv_ops[0]
+    val priv_off = cff_start + priv_ops[1]
+    if priv_size <= 0 or priv_off < cff_start or priv_off + priv_size > cff_end:
+        return _CffFdSubrs(has_subrs: false, lsubrs: _cff_empty_index(0))
+    val pdict = _cff_parse_dict(blob, priv_off, priv_off + priv_size)
+    val subr_ops = match _cff_dict_find(pdict, 19, -1):
+        Some(v): v
+        None: return _CffFdSubrs(has_subrs: false, lsubrs: _cff_empty_index(0))
+    if subr_ops.len() < 1:
+        return _CffFdSubrs(has_subrs: false, lsubrs: _cff_empty_index(0))
+    val lsubr_pos = priv_off + subr_ops[0]
+    val view = _cff_parse_index(blob, lsubr_pos, cff_end)
+    _CffFdSubrs(has_subrs: view.ok and view.count > 0, lsubrs: view)
+
+fn _cff_get_face(font: OtFont, cff_table: OtTable) -> Option<_CffParsedFace>:
+    val cff_start = cff_table.offset as i64
+    val cff_len = cff_table.length as i64
+    val cff_end = cff_start + cff_len
+    val blob = font.blob
+    if cff_start < 0 or cff_len < 4 or cff_end > blob.len():
+        return None
+    if (_cff_cached_face.valid and _cff_cached_face.blob_len == blob.len() and
+        _cff_cached_face.cff_start == cff_start and _cff_cached_face.cff_end == cff_end):
+        return Some(_cff_cached_face)
+    val major = blob[cff_start] as i64
+    val hdr_size = blob[cff_start + 2] as i64
+    if major != 1 or hdr_size < 4 or cff_start + hdr_size > cff_end:
+        return None
+    val name_idx = _cff_parse_index(blob, cff_start + hdr_size, cff_end)
+    if not name_idx.ok:
+        return None
+    val top_idx = _cff_parse_index(blob, name_idx.next_pos, cff_end)
+    if not top_idx.ok or top_idx.count < 1:
+        return None
+    val top_span = _cff_index_span(blob, top_idx, 0, cff_end)
+    if not top_span.ok:
+        return None
+    val top_dict = _cff_parse_dict(blob, top_span.start, top_span.end_pos)
+    val str_idx = _cff_parse_index(blob, top_idx.next_pos, cff_end)
+    if not str_idx.ok:
+        return None
+    val gsubrs = _cff_parse_index(blob, str_idx.next_pos, cff_end)
+    val cs_ops = match _cff_dict_find(top_dict, 17, -1):
+        Some(v): v
+        None: return None
+    if cs_ops.len() < 1:
+        return None
+    val charstrings = _cff_parse_index(blob, cff_start + cs_ops[0], cff_end)
+    if not charstrings.ok or charstrings.count <= 0:
+        return None
+    val top_priv = _cff_parse_private_subrs(blob, cff_start, cff_end, top_dict)
+    var fdselect_pos: i64 = -1
+    if val Some(fds_ops) = _cff_dict_find(top_dict, 12, 37):
+        if fds_ops.len() >= 1:
+            fdselect_pos = cff_start + fds_ops[0]
+    var fd_subrs: [_CffFdSubrs] = []
+    if val Some(fda_ops) = _cff_dict_find(top_dict, 12, 36):
+        if fda_ops.len() >= 1:
+            val fda_view = _cff_parse_index(blob, cff_start + fda_ops[0], cff_end)
+            if fda_view.ok:
+                var fi: i64 = 0
+                while fi < fda_view.count:
+                    val fspan = _cff_index_span(blob, fda_view, fi, cff_end)
+                    if fspan.ok:
+                        val fdict = _cff_parse_dict(blob, fspan.start, fspan.end_pos)
+                        fd_subrs.push(_cff_parse_private_subrs(blob, cff_start, cff_end, fdict))
+                    else:
+                        fd_subrs.push(_CffFdSubrs(has_subrs: false, lsubrs: _cff_empty_index(0)))
+                    fi = fi + 1
+    val parsed = _CffParsedFace(
+        valid: true,
+        blob_len: blob.len(),
+        cff_start: cff_start,
+        cff_end: cff_end,
+        charstrings: charstrings,
+        gsubrs: gsubrs,
+        has_lsubrs: top_priv.has_subrs,
+        lsubrs: top_priv.lsubrs,
+        fdselect_pos: fdselect_pos,
+        fd_subrs: fd_subrs
+    )
+    _cff_cached_face = parsed
+    Some(parsed)
+
+fn _cff_lookup_fd(blob: [u8], face: _CffParsedFace, gid: i64) -> i64:
+    val pos = face.fdselect_pos
+    if pos < face.cff_start or pos >= face.cff_end:
+        return -1
+    val fmt = blob[pos] as i64
+    if fmt == 0:
+        val off = pos + 1 + gid
+        if off >= face.cff_end:
+            return -1
+        return blob[off] as i64
+    if fmt == 3:
+        if pos + 3 > face.cff_end:
+            return -1
+        val n_ranges = read_u16_be(blob, pos + 1) as i64
+        if n_ranges <= 0 or pos + 3 + n_ranges * 3 + 2 > face.cff_end:
+            return -1
+        var lo: i64 = 0
+        var hi: i64 = n_ranges - 1
+        while lo <= hi:
+            val mid = (lo + hi) / 2
+            val rpos = pos + 3 + mid * 3
+            val first = read_u16_be(blob, rpos) as i64
+            val next_first = read_u16_be(blob, rpos + 3) as i64
+            if gid < first:
+                hi = mid - 1
+            elif gid >= next_first:
+                lo = mid + 1
+            else:
+                return blob[rpos + 2] as i64
+    -1
+
+fn _cff_subr_bias(count: i64) -> i64:
+    if count < 1240: 107
+    elif count < 33900: 1131
+    else: 32768
+
+fn _cff_emit_quad_from_cubic(mut st: _CffExecState, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64):
+    val qx = (3.0 * (x1 + x2) - (x0 + x3)) * 0.25
+    val qy = (3.0 * (y1 + y2) - (y0 + y3)) * 0.25
+    st.cmds.push(SfntCffRawCmd(verb: SFNT_CFF_QUAD, x1: qx, y1: qy, x2: x3, y2: y3))
+
+fn _cff_emit_cubic_half(mut st: _CffExecState, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64):
+    val abx = 0.5 * (x0 + x1)
+    val aby = 0.5 * (y0 + y1)
+    val bcx = 0.5 * (x1 + x2)
+    val bcy = 0.5 * (y1 + y2)
+    val cdx = 0.5 * (x2 + x3)
+    val cdy = 0.5 * (y2 + y3)
+    val r0x = 0.5 * (abx + bcx)
+    val r0y = 0.5 * (aby + bcy)
+    val r1x = 0.5 * (bcx + cdx)
+    val r1y = 0.5 * (bcy + cdy)
+    val mx = 0.5 * (r0x + r1x)
+    val my = 0.5 * (r0y + r1y)
+    _cff_emit_quad_from_cubic(st, x0, y0, abx, aby, r0x, r0y, mx, my)
+    _cff_emit_quad_from_cubic(st, mx, my, r1x, r1y, cdx, cdy, x3, y3)
+
+fn _cff_cubic_rel(mut st: _CffExecState, dx1: f64, dy1: f64, dx2: f64, dy2: f64, dx3: f64, dy3: f64):
+    val x0 = st.cx
+    val y0 = st.cy
+    val x1 = x0 + dx1
+    val y1 = y0 + dy1
+    val x2 = x1 + dx2
+    val y2 = y1 + dy2
+    val x3 = x2 + dx3
+    val y3 = y2 + dy3
+    val abx = 0.5 * (x0 + x1)
+    val aby = 0.5 * (y0 + y1)
+    val bcx = 0.5 * (x1 + x2)
+    val bcy = 0.5 * (y1 + y2)
+    val cdx = 0.5 * (x2 + x3)
+    val cdy = 0.5 * (y2 + y3)
+    val r0x = 0.5 * (abx + bcx)
+    val r0y = 0.5 * (aby + bcy)
+    val r1x = 0.5 * (bcx + cdx)
+    val r1y = 0.5 * (bcy + cdy)
+    val mx = 0.5 * (r0x + r1x)
+    val my = 0.5 * (r0y + r1y)
+    _cff_emit_cubic_half(st, x0, y0, abx, aby, r0x, r0y, mx, my)
+    _cff_emit_cubic_half(st, mx, my, r1x, r1y, cdx, cdy, x3, y3)
+    st.cx = x3
+    st.cy = y3
+
+fn _cff_line_rel(mut st: _CffExecState, dx: f64, dy: f64):
+    st.cx = st.cx + dx
+    st.cy = st.cy + dy
+    st.cmds.push(SfntCffRawCmd(verb: SFNT_CFF_LINE, x1: st.cx, y1: st.cy, x2: 0.0, y2: 0.0))
+
+fn _cff_close_if_open(mut st: _CffExecState):
+    if st.open_contour:
+        st.cmds.push(SfntCffRawCmd(verb: SFNT_CFF_CLOSE, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0))
+        st.open_contour = false
+
+fn _cff_move_rel(mut st: _CffExecState, dx: f64, dy: f64):
+    _cff_close_if_open(st)
+    st.cx = st.cx + dx
+    st.cy = st.cy + dy
+    st.cmds.push(SfntCffRawCmd(verb: SFNT_CFF_MOVE, x1: st.cx, y1: st.cy, x2: 0.0, y2: 0.0))
+    st.open_contour = true
+
+fn _cff_consume_stems(mut st: _CffExecState):
+    val n = st.stack.len()
+    if not st.have_width:
+        st.have_width = true
+    st.stems = st.stems + (n / 2)
+    st.stack = []
+
+fn _cff_exec_span(
+    blob: [u8],
+    face: _CffParsedFace,
+    lsubrs: _CffIndexView,
+    has_lsubrs: bool,
+    start: i64,
+    end_pos: i64,
+    depth: i64,
+    mut st: _CffExecState
+):
+    if depth > 64 or st.abort:
+        st.abort = true
+        return
+    var pos = start
+    while pos < end_pos and not st.abort and not st.ended:
+        val b0 = blob[pos] as i64
+        if b0 == 28:
+            if pos + 2 >= end_pos:
+                st.abort = true
+                return
+            st.stack.push(read_i16_be(blob, pos + 1) as f64)
+            pos = pos + 3
+        elif b0 == 255:
+            if pos + 4 >= end_pos:
+                st.abort = true
+                return
+            val raw = read_u32_be(blob, pos + 1) as i64
+            val signed = if raw >= 2147483648: raw - 4294967296 else: raw
+            st.stack.push((signed as f64) / 65536.0)
+            pos = pos + 5
+        elif b0 >= 32 and b0 <= 246:
+            st.stack.push((b0 - 139) as f64)
+            pos = pos + 1
+        elif b0 >= 247 and b0 <= 250:
+            if pos + 1 >= end_pos:
+                st.abort = true
+                return
+            st.stack.push(((b0 - 247) * 256 + (blob[pos + 1] as i64) + 108) as f64)
+            pos = pos + 2
+        elif b0 >= 251 and b0 <= 254:
+            if pos + 1 >= end_pos:
+                st.abort = true
+                return
+            st.stack.push((0 - (b0 - 251) * 256 - (blob[pos + 1] as i64) - 108) as f64)
+            pos = pos + 2
+        elif b0 == 10:
+            # callsubr
+            if not has_lsubrs or st.stack.len() < 1:
+                st.abort = true
+                return
+            val s_num = st.stack.pop()
+            val idx = (s_num as i64) + _cff_subr_bias(lsubrs.count)
+            val span = _cff_index_span(blob, lsubrs, idx, face.cff_end)
+            if not span.ok:
+                st.abort = true
+                return
+            _cff_exec_span(blob, face, lsubrs, has_lsubrs, span.start, span.end_pos, depth + 1, st)
+            pos = pos + 1
+        elif b0 == 29:
+            # callgsubr
+            if not face.gsubrs.ok or st.stack.len() < 1:
+                st.abort = true
+                return
+            val g_num = st.stack.pop()
+            val idx = (g_num as i64) + _cff_subr_bias(face.gsubrs.count)
+            val span = _cff_index_span(blob, face.gsubrs, idx, face.cff_end)
+            if not span.ok:
+                st.abort = true
+                return
+            _cff_exec_span(blob, face, lsubrs, has_lsubrs, span.start, span.end_pos, depth + 1, st)
+            pos = pos + 1
+        elif b0 == 11:
+            return
+        elif b0 == 14:
+            # endchar
+            _cff_close_if_open(st)
+            st.stack = []
+            st.ended = true
+            return
+        elif b0 == 1 or b0 == 3 or b0 == 18 or b0 == 23:
+            _cff_consume_stems(st)
+            pos = pos + 1
+        elif b0 == 19 or b0 == 20:
+            if st.stack.len() > 0:
+                _cff_consume_stems(st)
+            val mask_bytes = (st.stems + 7) / 8
+            pos = pos + 1 + mask_bytes
+        elif b0 == 21:
+            # rmoveto
+            val n = st.stack.len()
+            if n >= 2:
+                val base = if (not st.have_width) and (n > 2): 1 else: 0
+                st.have_width = true
+                _cff_move_rel(st, st.stack[base], st.stack[base + 1])
+            st.stack = []
+            pos = pos + 1
+        elif b0 == 22:
+            # hmoveto
+            val n = st.stack.len()
+            if n >= 1:
+                val base = if (not st.have_width) and (n > 1): 1 else: 0
+                st.have_width = true
+                _cff_move_rel(st, st.stack[base], 0.0)
+            st.stack = []
+            pos = pos + 1
+        elif b0 == 4:
+            # vmoveto
+            val n = st.stack.len()
+            if n >= 1:
+                val base = if (not st.have_width) and (n > 1): 1 else: 0
+                st.have_width = true
+                _cff_move_rel(st, 0.0, st.stack[base])
+            st.stack = []
+            pos = pos + 1
+        elif b0 == 5:
+            # rlineto
+            val n = st.stack.len()
+            var i: i64 = 0
+            while i + 1 < n:
+                _cff_line_rel(st, st.stack[i], st.stack[i + 1])
+                i = i + 2
+            st.stack = []
+            pos = pos + 1
+        elif b0 == 6:
+            # hlineto
+            val n = st.stack.len()
+            var horiz = true
+            var i: i64 = 0
+            while i < n:
+                if horiz:
+                    _cff_line_rel(st, st.stack[i], 0.0)
+                else:
+                    _cff_line_rel(st, 0.0, st.stack[i])
+                horiz = not horiz
+                i = i + 1
+            st.stack = []
+            pos = pos + 1
+        elif b0 == 7:
+            # vlineto
+            val n = st.stack.len()
+            var horiz = false
+            var i: i64 = 0
+            while i < n:
+                if horiz:
+                    _cff_line_rel(st, st.stack[i], 0.0)
+                else:
+                    _cff_line_rel(st, 0.0, st.stack[i])
+                horiz = not horiz
+                i = i + 1
+            st.stack = []
+            pos = pos + 1
+        elif b0 == 8:
+            # rrcurveto
+            val n = st.stack.len()
+            var i: i64 = 0
+            while i + 5 < n:
+                _cff_cubic_rel(st, st.stack[i], st.stack[i + 1], st.stack[i + 2], st.stack[i + 3], st.stack[i + 4], st.stack[i + 5])
+                i = i + 6
+            st.stack = []
+            pos = pos + 1
+        elif b0 == 24:
+            # rcurveline
+            val n = st.stack.len()
+            var i: i64 = 0
+            while i + 7 < n:
+                _cff_cubic_rel(st, st.stack[i], st.stack[i + 1], st.stack[i + 2], st.stack[i + 3], st.stack[i + 4], st.stack[i + 5])
+                i = i + 6
+            if i + 1 < n:
+                _cff_line_rel(st, st.stack[i], st.stack[i + 1])
+            st.stack = []
+            pos = pos + 1
+        elif b0 == 25:
+            # rlinecurve
+            val n = st.stack.len()
+            var i: i64 = 0
+            while i + 7 < n:
+                _cff_line_rel(st, st.stack[i], st.stack[i + 1])
+                i = i + 2
+            if i + 5 < n:
+                _cff_cubic_rel(st, st.stack[i], st.stack[i + 1], st.stack[i + 2], st.stack[i + 3], st.stack[i + 4], st.stack[i + 5])
+            st.stack = []
+            pos = pos + 1
+        elif b0 == 26:
+            # vvcurveto
+            val n = st.stack.len()
+            var i: i64 = 0
+            var first_dx = 0.0
+            if (n % 4) == 1 and n >= 5:
+                first_dx = st.stack[0]
+                i = 1
+            while i + 3 < n:
+                _cff_cubic_rel(st, first_dx, st.stack[i], st.stack[i + 1], st.stack[i + 2], 0.0, st.stack[i + 3])
+                first_dx = 0.0
+                i = i + 4
+            st.stack = []
+            pos = pos + 1
+        elif b0 == 27:
+            # hhcurveto
+            val n = st.stack.len()
+            var i: i64 = 0
+            var first_dy = 0.0
+            if (n % 4) == 1 and n >= 5:
+                first_dy = st.stack[0]
+                i = 1
+            while i + 3 < n:
+                _cff_cubic_rel(st, st.stack[i], first_dy, st.stack[i + 1], st.stack[i + 2], st.stack[i + 3], 0.0)
+                first_dy = 0.0
+                i = i + 4
+            st.stack = []
+            pos = pos + 1
+        elif b0 == 30 or b0 == 31:
+            # vhcurveto (30) / hvcurveto (31)
+            val n = st.stack.len()
+            var vert = b0 == 30
+            var i: i64 = 0
+            while i + 3 < n:
+                val rem = n - i
+                val extra = rem == 5
+                if vert:
+                    val dy3 = if extra: st.stack[i + 4] else: 0.0
+                    _cff_cubic_rel(st, 0.0, st.stack[i], st.stack[i + 1], st.stack[i + 2], st.stack[i + 3], dy3)
+                else:
+                    val dx3 = if extra: st.stack[i + 4] else: 0.0
+                    _cff_cubic_rel(st, st.stack[i], 0.0, st.stack[i + 1], st.stack[i + 2], dx3, st.stack[i + 3])
+                i = if extra: i + 5 else: i + 4
+                vert = not vert
+            st.stack = []
+            pos = pos + 1
+        elif b0 == 12:
+            if pos + 1 >= end_pos:
+                st.abort = true
+                return
+            val esc = blob[pos + 1] as i64
+            val n = st.stack.len()
+            if esc == 34 and n >= 7:
+                # hflex: dx1, dx2, dy2, dx3, dx4, dx5, dx6
+                val dy2 = st.stack[2]
+                _cff_cubic_rel(st, st.stack[0], 0.0, st.stack[1], dy2, st.stack[3], 0.0)
+                _cff_cubic_rel(st, st.stack[4], 0.0, st.stack[5], 0.0 - dy2, st.stack[6], 0.0)
+            elif esc == 35 and n >= 13:
+                # flex
+                _cff_cubic_rel(st, st.stack[0], st.stack[1], st.stack[2], st.stack[3], st.stack[4], st.stack[5])
+                _cff_cubic_rel(st, st.stack[6], st.stack[7], st.stack[8], st.stack[9], st.stack[10], st.stack[11])
+            elif esc == 36 and n >= 9:
+                # hflex1: dx1, dy1, dx2, dy2, dx3, dx4, dx5, dy5, dx6
+                val dy_end = 0.0 - (st.stack[1] + st.stack[3] + st.stack[7])
+                _cff_cubic_rel(st, st.stack[0], st.stack[1], st.stack[2], st.stack[3], st.stack[4], 0.0)
+                _cff_cubic_rel(st, st.stack[5], 0.0, st.stack[6], st.stack[7], st.stack[8], dy_end)
+            elif esc == 37 and n >= 11:
+                # flex1
+                val sx = st.stack[0] + st.stack[2] + st.stack[4] + st.stack[6] + st.stack[8]
+                val sy = st.stack[1] + st.stack[3] + st.stack[5] + st.stack[7] + st.stack[9]
+                val ax = if sx < 0.0: 0.0 - sx else: sx
+                val ay = if sy < 0.0: 0.0 - sy else: sy
+                val dx6 = if ax > ay: st.stack[10] else: 0.0 - sx
+                val dy6 = if ax > ay: 0.0 - sy else: st.stack[10]
+                _cff_cubic_rel(st, st.stack[0], st.stack[1], st.stack[2], st.stack[3], st.stack[4], st.stack[5])
+                _cff_cubic_rel(st, st.stack[6], st.stack[7], st.stack[8], st.stack[9], dx6, dy6)
+            st.stack = []
+            pos = pos + 2
+        else:
+            st.stack = []
+            pos = pos + 1
+
+# reason: low-level OpenType CFF Type-2 Charstring outline decoder takes raw u32 glyph_id
+# @allow(primitive_api)
+pub fn parse_sfnt_cff_outline_commands(font: OtFont, glyph_id: u32) -> Option<[SfntCffRawCmd]>:
+    val cff_table = match find_table(font, 1128678944u32):
+        Some(t): t
+        None: return None
+    val face = match _cff_get_face(font, cff_table):
+        Some(f): f
+        None: return None
+    val gid = glyph_id as i64
+    if gid < 0 or gid >= face.charstrings.count:
+        return None
+    val span = _cff_index_span(font.blob, face.charstrings, gid, face.cff_end)
+    if not span.ok:
+        return None
+    var use_has_lsubrs = face.has_lsubrs
+    var use_lsubrs = face.lsubrs
+    if face.fdselect_pos >= 0 and face.fd_subrs.len() > 0:
+        val fd = _cff_lookup_fd(font.blob, face, gid)
+        if fd >= 0 and fd < face.fd_subrs.len():
+            use_has_lsubrs = face.fd_subrs[fd].has_subrs
+            use_lsubrs = face.fd_subrs[fd].lsubrs
+    var st = _CffExecState(
+        cx: 0.0,
+        cy: 0.0,
+        stems: 0,
+        have_width: false,
+        open_contour: false,
+        ended: false,
+        abort: false,
+        stack: [],
+        cmds: []
+    )
+    _cff_exec_span(font.blob, face, use_lsubrs, use_has_lsubrs, span.start, span.end_pos, 0, st)
+    if st.abort:
+        return None
+    _cff_close_if_open(st)
+    Some(st.cmds)

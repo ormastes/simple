@@ -1,4 +1,5 @@
 use std.common.encoding.sfnt.{OtFont, OtTable, read_u16_be, read_i16_be, read_u32_be, find_table, parse_offset_table}
+use std.common.encoding.sfnt_cff.{SfntCffRawCmd, parse_sfnt_cff_outline_commands}
 use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id, sfnt_cmap_glyph_ids_into}
 use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair_size_milli_px, SFNT_RASTER_MAX_SIZE_PX}
 use std.common.encoding.sfnt_af_latin.{
@@ -441,6 +442,27 @@ fn _sfnt_outline_memo(font: OtFont, glyph_id: u32) -> Option<SfntGlyfOutline>:
     _sfnt_memo_outline_count = _sfnt_memo_outline_count + 1
     Some(outline)
 
+fn _parse_cff_outline_into_glyf(font: OtFont, glyph_id: u32) -> Option<SfntGlyfOutline>:
+    val raw_cmds = match parse_sfnt_cff_outline_commands(font, glyph_id):
+        Some(c): c
+        None: return None
+    var commands: [SfntGlyfCommand] = []
+    var points: [i64] = []
+    for rc in raw_cmds:
+        commands.push(_command(rc.verb, rc.x1, rc.y1, rc.x2, rc.y2))
+        if rc.verb == SFNT_GLYF_MOVE or rc.verb == SFNT_GLYF_LINE:
+            points.push(_round_glyf_metric(rc.x1))
+            points.push(_round_glyf_metric(rc.y1))
+            points.push(1)
+        elif rc.verb == SFNT_GLYF_QUAD:
+            points.push(_round_glyf_metric(rc.x1))
+            points.push(_round_glyf_metric(rc.y1))
+            points.push(0)
+            points.push(_round_glyf_metric(rc.x2))
+            points.push(_round_glyf_metric(rc.y2))
+            points.push(1)
+    Some(SfntGlyfOutline(commands: commands, components: 0, sgo_points: points))
+
 fn parse_sfnt_glyf_outline(font: OtFont, glyph_id: u32) -> Option<SfntGlyfOutline>:
     val head_table = match find_table(font, 1751474532):
         Some(value): value
@@ -448,17 +470,23 @@ fn parse_sfnt_glyf_outline(font: OtFont, glyph_id: u32) -> Option<SfntGlyfOutlin
     val maxp_table = match find_table(font, 1835104368):
         Some(value): value
         None: return None
-    val loca_table = match find_table(font, 1819239265):
-        Some(value): value
-        None: return None
-    val glyf_table = match find_table(font, 1735162214):
-        Some(value): value
-        None: return None
-    if not _table_is_bounded(font, head_table, 54) or not _table_is_bounded(font, maxp_table, 6) or not _table_is_bounded(font, loca_table, 2) or not _table_is_bounded(font, glyf_table, 0):
+    if not _table_is_bounded(font, head_table, 54) or not _table_is_bounded(font, maxp_table, 6):
         return None
     val num_glyphs = read_u16_be(font.blob, maxp_table.offset as i64 + 4) as i64
+    if num_glyphs <= 0 or glyph_id as i64 >= num_glyphs:
+        return None
+    val loca_opt = find_table(font, 1819239265)
+    val glyf_opt = find_table(font, 1735162214)
+    if loca_opt.is_none() or glyf_opt.is_none():
+        if find_table(font, 1128678944u32).is_some():
+            return _parse_cff_outline_into_glyf(font, glyph_id)
+        return None
+    val loca_table = loca_opt.unwrap()
+    val glyf_table = glyf_opt.unwrap()
+    if not _table_is_bounded(font, loca_table, 2) or not _table_is_bounded(font, glyf_table, 0):
+        return None
     val format = read_i16_be(font.blob, head_table.offset as i64 + 50)
-    if num_glyphs <= 0 or glyph_id as i64 >= num_glyphs or (format != 0 and format != 1):
+    if format != 0 and format != 1:
         return None
     val entry_size: i64 = if format == 1: 4 else: 2
     if (loca_table.length as i64) < (num_glyphs + 1) * entry_size:
