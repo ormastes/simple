@@ -571,6 +571,34 @@ fn eval_integer_cast_type(type_tag: i64) -> bool:
     if type_tag == TYPE_U32 or type_tag == TYPE_U64 or type_tag == TYPE_I8: return true
     type_tag == TYPE_I16 or type_tag == TYPE_I32
 
+# Code point of a text holding exactly one UTF-8 scalar, else -1.
+fn eval_single_scalar_code_point(s: text) -> i64:
+    val n = s.byte_len()
+    if n < 1 or n > 4: return -1
+    val b0 = s.byte_at(0) as i64
+    var width = 0
+    var cp = 0
+    if b0 < 0x80:
+        width = 1
+        cp = b0
+    elif b0 >= 0xC2 and b0 < 0xE0:
+        width = 2
+        cp = b0 - 0xC0
+    elif b0 >= 0xE0 and b0 < 0xF0:
+        width = 3
+        cp = b0 - 0xE0
+    elif b0 >= 0xF0 and b0 < 0xF5:
+        width = 4
+        cp = b0 - 0xF0
+    if width != n: return -1
+    var i = 1
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b < 0x80 or b >= 0xC0: return -1
+        cp = cp * 64 + (b - 0x80)
+        i = i + 1
+    cp
+
 fn eval_cast_expr(eid: i64) -> i64:
     val cast_node = expr_get(eid)
     # `raw as Port` for a constrained unit (`unit Port: u16 where ...` /
@@ -599,6 +627,12 @@ fn eval_cast_expr(eid: i64) -> i64:
     if eval_post_call_trap_active(): return -1
     if val_is_int(value):
         return value
+    # A char is a one-scalar text in the core interpreter (ADR-005 char
+    # literals lower to the same node), so `c as i64` is its code point.
+    if val_get_kind(value) == VAL_TEXT:
+        val code_point = eval_single_scalar_code_point(val_get_text(value))
+        if code_point >= 0:
+            return val_make_int(code_point)
     if val_is_struct(value):
         val full_name = val_get_struct_name(value)
         val sep_opt = full_name.index_of("::")
