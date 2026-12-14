@@ -119,8 +119,8 @@ impl GdbMiParser:
         if comma_pos < 0:
             return (raw, {})
 
-        val cls_val = raw[0:comma_pos]
-        val rest = raw[comma_pos + 1:]
+        val cls_val = raw.substring(0, comma_pos)
+        val rest = raw.substring(comma_pos + 1)
         val data = GdbMiParser.parse_kv_pairs(rest)
         (cls_val, data)
 
@@ -129,7 +129,7 @@ impl GdbMiParser:
     static fn parse_kv_pairs(raw: text) -> Dict<text, text>:
         var result: Dict<text, text> = {}
         var pos = 0
-        val len = raw.len()
+        val len = raw.byte_len()
 
         while pos < len:
             # Find key
@@ -137,42 +137,42 @@ impl GdbMiParser:
             if eq_pos < 0:
                 break
 
-            val key = raw[pos:eq_pos].trim()
+            val key = raw.substring(pos, eq_pos).trim()
             pos = eq_pos + 1
 
             if pos >= len:
                 break
 
             # Parse value
-            val ch = raw[pos:pos + 1]
-            if ch == '"':
+            val ch = raw.byte_at(pos)
+            if ch == 34:
                 # Quoted string
                 val end = GdbMiParser.find_closing_quote(raw, pos + 1)
-                val value = GdbMiParser.unescape_mi_string(raw[pos + 1:end])
+                val value = GdbMiParser.unescape_mi_string(raw.substring(pos + 1, end))
                 result[key] = value
                 pos = end + 1
-            elif ch == '{':
+            elif ch == 123:
                 # Tuple
                 val end = GdbMiParser.find_matching_brace(raw, pos)
-                result[key] = raw[pos:end + 1]
+                result[key] = raw.substring(pos, end + 1)
                 pos = end + 1
-            elif ch == '[':
+            elif ch == 91:
                 # List
                 val end = GdbMiParser.find_matching_bracket(raw, pos)
-                result[key] = raw[pos:end + 1]
+                result[key] = raw.substring(pos, end + 1)
                 pos = end + 1
             else:
                 # Unquoted value - read until comma or end
                 val comma = GdbMiParser.find_char(raw, ',', pos)
                 if comma < 0:
-                    result[key] = raw[pos:]
+                    result[key] = raw.substring(pos)
                     pos = len
                 else:
-                    result[key] = raw[pos:comma]
+                    result[key] = raw.substring(pos, comma)
                     pos = comma
 
             # Skip comma separator
-            if pos < len and raw[pos:pos + 1] == ',':
+            if pos < len and raw.byte_at(pos) == 44:
                 pos = pos + 1
 
         result
@@ -185,27 +185,27 @@ impl GdbMiParser:
         # Remove outer brackets if present
         var inner = trimmed
         if inner.starts_with("["):
-            inner = inner[1:]
+            inner = inner.substring(1)
         if inner.ends_with("]"):
-            inner = inner[0:inner.len() - 1]
+            inner = inner.substring(0, inner.byte_len() - 1)
 
         if inner.trim().len() == 0:
             return result
 
         # Split by top-level tuples
         var pos = 0
-        val len = inner.len()
+        val len = inner.byte_len()
         while pos < len:
             # Skip whitespace and commas
-            while pos < len and (inner[pos:pos + 1] == ',' or inner[pos:pos + 1] == ' '):
+            while pos < len and (inner.byte_at(pos) == 44 or inner.byte_at(pos) == 32):
                 pos = pos + 1
 
             if pos >= len:
                 break
 
-            if inner[pos:pos + 1] == '{':
+            if inner.byte_at(pos) == 123:
                 val end = GdbMiParser.find_matching_brace(inner, pos)
-                val tuple_str = inner[pos + 1:end]
+                val tuple_str = inner.substring(pos + 1, end)
                 val data = GdbMiParser.parse_kv_pairs(tuple_str)
                 result.push(data)
                 pos = end + 1
@@ -218,10 +218,9 @@ impl GdbMiParser:
     static fn unescape_string(raw: text) -> text:
         var s = raw.trim()
         if s.starts_with("\""):
-            s = s[1:]
+            s = s.substring(1)
         if s.ends_with("\""):
-            val slen = s.len()
-            s = s[0:slen - 1]
+            s = s.substring(0, s.byte_len() - 1)
         GdbMiParser.unescape_mi_string(s)
 
     # Unescape MI string escape sequences
@@ -255,42 +254,29 @@ impl GdbMiParser:
             start = position
         result + raw.substring(start)
 
-    # Find char at top level (not inside quotes/braces/brackets).
-    #
-    # Byte-indexed 1-byte slices throughout this function and its 3
-    # siblings below (find_closing_quote/find_matching_brace/
-    # find_matching_bracket), not single-index `raw[pos]`. Single-index
-    # text access is CHARACTER-indexed on this engine (confirmed:
-    # `"café"[3]` returns the whole "é", not a byte) while every caller of
-    # these functions (parse_class_and_data/parse_kv_pairs/
-    # parse_tuple_records) feeds the returned `pos` straight into a
-    # byte-indexed `raw[a:b]` slice -- so a character-indexed `pos` silently
-    # desyncs from the byte-indexed slices the moment any multi-byte
-    # content (e.g. a non-ASCII debuggee string value GDB is reporting)
-    # appears before the match. Same bug class already fixed in
-    # scv/structural_match.spl and app/devhub/convert_storage.spl; see
-    # doc/08_tracking/bug/bracket_slice_byte_index_survey_2026-07-29.md.
+    # Find an ASCII delimiter at top level and return its byte offset.
     static fn find_char(raw: text, ch: text, start: i32) -> i32:
         var pos = start
         var in_quote = false
         var depth = 0
-        val len = raw.len()
+        val delimiter = ch.byte_at(0)
+        val len = raw.byte_len()
 
         while pos < len:
-            val c = raw[pos:pos + 1]
+            val c = raw.byte_at(pos)
             if in_quote:
-                if c == '\\':
+                if c == 92:
                     pos = pos + 1  # skip escaped char
-                elif c == '"':
+                elif c == 34:
                     in_quote = false
             else:
-                if c == '"':
+                if c == 34:
                     in_quote = true
-                elif c == '{' or c == '[':
+                elif c == 123 or c == 91:
                     depth = depth + 1
-                elif c == '}' or c == ']':
+                elif c == 125 or c == 93:
                     depth = depth - 1
-                elif c == ch and depth == 0:
+                elif c == delimiter and depth == 0:
                     return pos
             pos = pos + 1
 
@@ -299,12 +285,12 @@ impl GdbMiParser:
     # Find closing quote (handles escapes)
     static fn find_closing_quote(raw: text, start: i32) -> i32:
         var pos = start
-        val len = raw.len()
+        val len = raw.byte_len()
         while pos < len:
-            val c = raw[pos:pos + 1]
-            if c == '\\':
+            val c = raw.byte_at(pos)
+            if c == 92:
                 pos = pos + 1  # skip escaped char
-            elif c == '"':
+            elif c == 34:
                 return pos
             pos = pos + 1
         len  # fallback: end of string
@@ -314,20 +300,20 @@ impl GdbMiParser:
         var depth = 0
         var pos = start
         var in_quote = false
-        val len = raw.len()
+        val len = raw.byte_len()
         while pos < len:
-            val c = raw[pos:pos + 1]
+            val c = raw.byte_at(pos)
             if in_quote:
-                if c == '\\':
+                if c == 92:
                     pos = pos + 1
-                elif c == '"':
+                elif c == 34:
                     in_quote = false
             else:
-                if c == '"':
+                if c == 34:
                     in_quote = true
-                elif c == '{':
+                elif c == 123:
                     depth = depth + 1
-                elif c == '}':
+                elif c == 125:
                     depth = depth - 1
                     if depth == 0:
                         return pos
@@ -339,20 +325,20 @@ impl GdbMiParser:
         var depth = 0
         var pos = start
         var in_quote = false
-        val len = raw.len()
+        val len = raw.byte_len()
         while pos < len:
-            val c = raw[pos:pos + 1]
+            val c = raw.byte_at(pos)
             if in_quote:
-                if c == '\\':
+                if c == 92:
                     pos = pos + 1
-                elif c == '"':
+                elif c == 34:
                     in_quote = false
             else:
-                if c == '"':
+                if c == 34:
                     in_quote = true
-                elif c == '[':
+                elif c == 91:
                     depth = depth + 1
-                elif c == ']':
+                elif c == 93:
                     depth = depth - 1
                     if depth == 0:
                         return pos
