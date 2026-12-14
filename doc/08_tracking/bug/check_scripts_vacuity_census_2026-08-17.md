@@ -486,6 +486,6 @@ selects NEON and RVV targets explicitly and exercises the UART probe for
 ARM32, AArch64 and RISC-V. Three independent branch mutations failed as
 expected. Eight C inventory controls and 28 PR-fast controls passed.
 
-Eight macOS evidence controls, eleven guest-script controls and thirty
+Eight macOS evidence controls, fourteen guest-script controls and thirty
 RISC-V render self-test fixtures passed. These cover the checkers only.
 No VM, real display, notarization or signing service was used.
