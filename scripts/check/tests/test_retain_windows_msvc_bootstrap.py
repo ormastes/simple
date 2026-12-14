@@ -75,6 +75,7 @@ class RetentionTests(unittest.TestCase):
         admitted.mkdir(parents=True)
         (admitted / "admission.env").write_bytes(b"stage2 metadata")
         if with_admitted:
+            (build / "windows-stage3-planner-admission-v2.env").write_bytes(b"planner receipt")
             (admitted / "simple.exe").write_bytes(b"receipt-bound stage2 candidate")
         log = build / "stage2-compiler-tests.log"
         diagnostics = [log, build / "bootstrap-progress.state", build / "bootstrap-build-progress.events"]
@@ -140,6 +141,13 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual((admitted / "simple.exe").read_bytes(), b"receipt-bound stage2 candidate")
         self.assertEqual((admitted / "admission.env").read_bytes(), b"stage2 metadata")
         self.assertFalse((build / "stage2" / OWNER.TARGET / "simple.exe").exists())
+
+    def test_stage3_resume_planner_survives_tree_exhaustion(self):
+        collector = self.collect_controller_fixture("payload", 5, with_admitted=True)
+        build = collector.destination / "build_root"
+        planner = build / "windows-stage3-planner-admission-v2.env"
+        self.assertEqual(planner.read_bytes(), b"planner receipt")
+        self.assertGreater(collector.counts["omissions"], 0)
 
     def test_priority_files_are_copied_once(self):
         collector = self.collect_controller_fixture("critical", 100)
