@@ -29,7 +29,8 @@ use compiler.backend.simpleos_sysroot_receipt.{simpleos_user_receipt_inputs_v1}
 # leaves implicit. The toolchain part of the key (linker binary, CRT objects,
 # explicit and implicit libraries by content) is described at _toolchain_digests_v1.
 use std.common.crypto.sha256.{sha256_text}
-use std.io_runtime.{file_exists, file_read, file_rename, file_delete, getpid}
+use compiler.backend.linker.archive_parser.{ar_check_thin_magic}
+use std.io_runtime.{file_read_bytes_at, file_size, file_exists, file_read, file_rename, file_delete, getpid}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read_regular_no_follow_bounded}
 use std.io_runtime.{file_hash_sha256_or_empty, is_file, dir_list_or_empty, env_get_opt}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -78,7 +79,7 @@ pub fn native_link_options_text_v1(opts: NativeLinkOptions) -> text:
 # Pure key: object digests in link order + output + options + runtime digests.
 pub fn native_link_key_v1(object_digests: [text], output: text, options_text: text,
         runtime_digests: [text]) -> text:
-    var parts: [text] = ["simple.link.key.v1", "output=" + output, options_text]
+    var parts: [text] = ["simple.link.key.v1", "archive-policy=embedded-only-v1", "output=" + output, options_text]
     for digest in object_digests:
         parts.push("obj=" + digest)
     for digest in runtime_digests:
@@ -109,15 +110,27 @@ fn _file_digest_v1(path: text) -> text:
         return ""
     file_hash_sha256_or_empty(path)
 
-fn _runtime_digests_v1(runtime_path: text) -> [text]:
+# A thin archive records paths, so the outer digest cannot prove the bytes
+# that the linker and weak-symbol scan will see. Never cache such inputs.
+pub fn native_link_input_digest_v1(path: text) -> text:
+    val header = match file_read_bytes_at(path, 0, 8):
+        case Some(bytes): bytes
+        case None: return ""
+    if ar_check_thin_magic(header): return ""
+    if header.len() < 8 and header.len() != file_size(path): return ""
+    _file_digest_v1(path)
+
+fn _runtime_digests_v1(runtime_path: text) -> [text]?:
     var out: [text] = []
     if runtime_path == "":
-        return out
+        return Some(out)
     for name in dir_list_or_empty(runtime_path):
         val path = runtime_path + "/" + name
         if is_file(path):
-            out.push(name + "=" + _file_digest_v1(path))
-    out
+            val digest = native_link_input_digest_v1(path)
+            if digest == "": return None
+            out.push(name + "=" + digest)
+    Some(out)
 
 # ---------------------------------------------------------------------------
 # Toolchain part of the link key (live_object_key.sdn gaps
@@ -165,12 +178,13 @@ pub fn native_link_library_rows_v1(explicit: [text], implicit: [text], dirs: [te
     for name in explicit:
         val path = _resolve_library_v1(name, dirs)
         if path == "": return nil
-        val digest = _file_digest_v1(path)
+        val digest = native_link_input_digest_v1(path)
         if digest == "": return nil
         rows.push("lib:" + name + "=" + digest)
     for name in implicit:
         val path = _resolve_library_v1(name, dirs)
-        val digest = if path == "": "" else: _file_digest_v1(path)
+        val digest = if path == "": "" else: native_link_input_digest_v1(path)
+        if path != "" and digest == "": return None
         rows.push("sys:" + name + "=" + (if digest == "": "absent" else: digest))
     Some(rows)
 
@@ -213,7 +227,9 @@ fn _toolchain_digests_v1(libraries: [text], library_paths: [text], pie: bool, pr
     val crt = find_crt_files(pie, false)
     for crt_path in [crt.crt1, crt.crti, crt.crtn, crt.crtbegin, crt.crtend]:
         if crt_path != "":
-            rows.push("crt=" + _file_digest_v1(crt_path))
+            val digest = native_link_input_digest_v1(crt_path)
+            if digest == "": return None
+            rows.push("crt=" + digest)
     rows.push("dynamic-linker=" + crt.dynamic_linker)
     match native_link_library_rows_v1(libraries, LINK_IMPLICIT_LIBRARIES_V1,
             native_link_search_dirs_v1(library_paths, crt.lib_dirs)):
@@ -263,7 +279,7 @@ pub fn native_link_with_receipt_v2(objects: [text], output: text,
         return link_llvm_native_with_receipt_v2(objects, output, opts)
     var object_digests: [text] = []
     for object in objects:
-        val digest = _file_digest_v1(object)
+        val digest = native_link_input_digest_v1(object)
         if digest == "":
             return link_llvm_native_with_receipt_v2(objects, output, opts)
         object_digests.push(digest)
@@ -271,7 +287,9 @@ pub fn native_link_with_receipt_v2(objects: [text], output: text,
         opts.library_paths, opts.pie, llvm_native_prefers_size_linker_v1(opts, objects.len()))
     if toolchain == nil:
         return link_llvm_native_with_receipt_v2(objects, output, opts)
-    var key_inputs = _runtime_digests_v1(opts.runtime_path)
+    var key_inputs = match _runtime_digests_v1(opts.runtime_path):
+        case Some(rows): rows
+        case None: return link_llvm_native_with_receipt_v2(objects, output, opts)
     for row in toolchain!: key_inputs.push(row)
     val key = native_link_key_v1(object_digests, output, native_link_options_text_v1(opts), key_inputs)
     val receipt_path = output + ".link-receipt"
@@ -492,13 +510,15 @@ pub fn native_shared_link_with_receipt_v1(objects: [text], output: text,
     var key_inputs: [text] = []
     if receipt_active:
         for object in objects:
-            val digest = _file_digest_v1(object)
+            val digest = native_link_input_digest_v1(object)
             if digest == "":
                 object_digests = []
                 break
             object_digests.push(digest)
         toolchain = _toolchain_digests_v1(config.libraries, config.library_paths, config.pie, false)
-        key_inputs = _runtime_digests_v1(config.runtime_path)
+        match _runtime_digests_v1(config.runtime_path):
+            case Some(rows): key_inputs = rows
+            case None: toolchain = None
         for row in toolchain ?? []: key_inputs.push(row)
     val keyed = receipt_active and object_digests.len() == objects.len() and objects.len() > 0 and toolchain.is_some()
     val key = if keyed: native_link_key_v1(object_digests, output,
