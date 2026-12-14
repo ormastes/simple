@@ -1,6 +1,6 @@
-# borrowing_spec
+# Borrowing and Reference Capabilities Specification
 
-> Reference Capabilities and Borrowing Specification
+> System-level verification of Simple's short, synchronous, non-retaining borrow
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
@@ -9,47 +9,65 @@
 <details>
 <summary>Full Scenario Manual</summary>
 
-# borrowing_spec
+# Borrowing and Reference Capabilities Specification
 
-Reference Capabilities and Borrowing Specification
+System-level verification of Simple's short, synchronous, non-retaining borrow
 
 ## At a Glance
 
 | Field | Value |
 |-------|-------|
-| Category | Memory Management |
-| Status | In Progress |
+| Category | Language Features |
+| Status | Active |
 | Source | `test/03_system/feature/usage/borrowing_spec.spl` |
-| Updated | 2026-08-26 |
+| Updated | 2026-12-14 |
 | Generator | `simple spipe-docgen` (Simple) |
 
-Reference Capabilities and Borrowing Specification
+System-level verification of Simple's short, synchronous, non-retaining borrow
+semantics across shared reads, exclusive helper mutations, strict ownership moves,
+fresh-epoch owned leases, and call-scoped runtime pinning (`BOR-01`..`BOR-22`).
 
-Tests for the borrowing system including mutable (mut T), isolated (iso T),
-and immutable reference capabilities. Verifies proper ownership transfer,
-mutable access restrictions, and isolation guarantees.
+@cover src/compiler/55.borrow/borrow_check/hir_ownership.spl
+@cover src/compiler/55.borrow/borrow_check/borrow_graph.spl
+@cover src/lib/nogc_sync_mut/ptr/lease.spl
+@cover src/lib/nogc_sync_mut/ptr/pin.spl
 
 ## Scenarios
 
 ### Borrowing and Reference Capabilities
+_End-to-end borrowing, lease isolation, and ownership transfer behaviors._
 
 #### Immutable references
 
 #### allows multiple immutable borrows
 
-- allows multiple immutable borrows
+- Verify multiple shared reads on the same owner without consuming it
+   - Expected: first_sum equals `30`
+   - Expected: second_sum equals `30`
+   - Expected: data[2] equals `30`
+   - Expected: graph.has_errors() is false
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 1 line folded for reproduction.
+Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-SYSTEM
-step("allows multiple immutable borrows")
-skip
+step("Verify multiple shared reads on the same owner without consuming it")
+val data = [10, 20, 30]
+val first_sum = _borrow_sum_short(data)
+val second_sum = _borrow_sum_short(data)
+expect(first_sum).to_equal(30)
+expect(second_sum).to_equal(30)
+expect(data[2]).to_equal(30)
+
+var graph = BorrowGraph.create()
+val place = place_local(1)
+graph.record_borrow(1, place, BorrowKind.Shared)
+graph.record_borrow(2, place, BorrowKind.Shared)
+expect(graph.has_errors()).to_equal(false)
 ```
 
 </details>
@@ -58,19 +76,33 @@ skip
 
 #### prevents simultaneous immutable and mutable borrows
 
-- prevents simultaneous immutable and mutable borrows
+- Reject conflicting shared + exclusive borrows while permitting sequential writes
+   - Expected: check_call_loans(10, 0, [read_loan, write_loan], []).len() equals `1`
+   - Expected: graph.has_errors() is true
+   - Expected: _borrow_sum_short(items) equals `101`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 3 lines folded for reproduction.
+Runnable source: 14 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-SYSTEM
-step("prevents simultaneous immutable and mutable borrows")
-skip
+step("Reject conflicting shared + exclusive borrows while permitting sequential writes")
+val place = place_local(2)
+val read_loan = CallLoan(place: place, kind: BorrowKind.Shared, contract_known: true)
+val write_loan = CallLoan(place: place, kind: BorrowKind.Mutable, contract_known: true)
+expect(check_call_loans(10, 0, [read_loan, write_loan], []).len()).to_equal(1)
+
+var graph = BorrowGraph.create()
+graph.record_borrow(10, place, BorrowKind.Shared)
+graph.record_borrow(10, place, BorrowKind.Mutable)
+expect(graph.has_errors()).to_equal(true)
+
+var items = [1, 2]
+_borrow_mutate_first(items, 99)
+expect(_borrow_sum_short(items)).to_equal(101)
 ```
 
 </details>
@@ -79,19 +111,39 @@ skip
 
 #### ensures exclusive access to isolated values
 
-- ensures exclusive access to isolated values
+- Reject use after move in strict HIR and isolate lease view epochs
+   - Expected: res.unwrap() equals `78`
+   - Expected: lease_view_read(g_borrowing_leaked_view.unwrap()).is_none() is true
+   - Expected: lease_release(lease) is true
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 3 lines folded for reproduction.
+Runnable source: 20 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-SYSTEM
-step("ensures exclusive access to isolated values")
-skip
+step("Reject use after move in strict HIR and isolate lease view epochs")
+val move_errors = _borrow_hir_check_errors("fn main() -> i64:\n    val iso_buf = [4, 5]\n    val taken = iso_buf\n    iso_buf[0]\n")
+expect(move_errors.join("\n")).to_contain("Use of moved value")
+
+weak_reset()
+val target = weak_register(77)
+val wref = weak_create(target)
+val lease = weak_upgrade_owned(wref).unwrap()
+var g_reset_ok = true
+g_borrowing_leaked_view = None
+val res = lease_with_view_result(lease, \view:
+    g_borrowing_leaked_view = Some(view)
+    match lease_view_read(view):
+        case Some(v): Ok(v + 1)
+        case None: Err("missing")
+)
+expect(res.unwrap()).to_equal(78)
+expect(lease_view_read(g_borrowing_leaked_view.unwrap()).is_none()).to_equal(true)
+expect(lease_release(lease)).to_equal(true)
+weak_invalidate(target)
 ```
 
 </details>
@@ -100,19 +152,48 @@ skip
 
 #### transfers ownership correctly through function calls
 
-- transfers ownership correctly through function calls
+- Preserve owners across short calls while pinning resources cleanly
+   - Expected: legal_errors.len() equals `0`
+   - Expected: pin_resource_release(handle) is false
+   - Expected: pin_out.unwrap() equals `246`
+   - Expected: pin_token_read(g_borrowing_saved_token.unwrap()).is_none() is true
+   - Expected: pin_resource_release(handle) is true
+   - Expected: pin_acquire_count() equals `1`
+   - Expected: pin_enter_count() equals `1`
+   - Expected: pin_exit_count() equals `1`
+   - Expected: pin_release_count() equals `1`
+   - Expected: pin_blocked_release_count() equals `1`
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 3 lines folded for reproduction.
+Runnable source: 22 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req REQ-SSPEC-SYSTEM
-step("transfers ownership correctly through function calls")
-skip
+step("Preserve owners across short calls while pinning resources cleanly")
+val legal_errors = _borrow_hir_check_errors("fn read_head(xs: [i64]) -> i64:\n    xs[0]\n\nfn main() -> i64:\n    val buf = [42, 8]\n    val head = read_head(buf)\n    buf[1]\n")
+expect(legal_errors.len()).to_equal(0)
+
+pin_table_reset()
+val handle = pin_resource_acquire(123)
+g_borrowing_saved_token = None
+val pin_out = pin_with_foreign_borrow_result(handle, \tok:
+    g_borrowing_saved_token = Some(tok)
+    expect(pin_resource_release(handle)).to_equal(false)
+    match pin_token_read(tok):
+        case Some(v): Ok(v * 2)
+        case None: Err("unpinned")
+)
+expect(pin_out.unwrap()).to_equal(246)
+expect(pin_token_read(g_borrowing_saved_token.unwrap()).is_none()).to_equal(true)
+expect(pin_resource_release(handle)).to_equal(true)
+expect(pin_acquire_count()).to_equal(1)
+expect(pin_enter_count()).to_equal(1)
+expect(pin_exit_count()).to_equal(1)
+expect(pin_release_count()).to_equal(1)
+expect(pin_blocked_release_count()).to_equal(1)
 ```
 
 </details>
@@ -129,55 +210,3 @@ skip
 
 
 </details>
-
-<!-- sspec-maintain:traceability:start -->
-## Traceability
-
-Requirements covered by the scenarios in this manual:
-
-- `REQ-SSPEC-SYSTEM`
-<!-- sspec-maintain:traceability:end -->
-
-<!-- sspec-maintain:provenance:start -->
-## Generation history
-
-- Canonical SPipe generation for source `1a9615307a2cdaa6591030f23b81e72846da89898f7c9b3e0667fc3ee52c3ca4`; maintenance tool `1`, rules `ssdoc-rules/1`.
-
-Source SHA-256: `1a9615307a2cdaa6591030f23b81e72846da89898f7c9b3e0667fc3ee52c3ca4`.
-<!-- sspec-maintain:provenance:end -->
-
-<!-- sspec-maintain:scorecard:start -->
-## SSpec documentization scorecard
-
-Source SHA-256: `1a9615307a2cdaa6591030f23b81e72846da89898f7c9b3e0667fc3ee52c3ca4`  
-Analyzer: `1`; rules: `ssdoc-rules/1`  
-Raw score: **82/100**; effective score: **49/100**; blockers: **1**.
-
-SSpec documentization score: 49/100
-source: test/03_system/feature/usage/borrowing_spec.spl
-mirror: doc/06_spec/03_system/feature/usage/borrowing_spec.md (current)
-findings: 6 blockers: 1
-  narrative=100 structure=100 oracle=50
-  traceability=100 evidence=70 coverage=100 maintainability=70
-  cache=not-used suppressed=0
-  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-  raw=82; blocker cap makes effective=49
-doc/06_spec/03_system/feature/usage/borrowing_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
-  why: Operators need recovery and evidence interpretation guidance.
-  improve: Author verification and recovery facts in SSpec and regenerate.
-doc/06_spec/03_system/feature/usage/borrowing_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: purpose, audience, scope, assumptions/preconditions, primary workflow, evidence, unsupported/limitations, recovery/troubleshooting
-  why: A test dump is not a complete professional specification manual.
-  improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-test/03_system/feature/usage/borrowing_spec.spl:1:1: blocker SSDOC-ORA-001 [oracle] (-50): no real executed assertion or compiler oracle
-  why: A passing-looking document without an oracle is not conformance evidence.
-  improve: Replace placeholders with an observable production assertion.
-test/03_system/feature/usage/borrowing_spec.spl:26:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'allows multiple immutable borrows' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-test/03_system/feature/usage/borrowing_spec.spl:32:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'prevents simultaneous immutable and mutable borrows' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-test/03_system/feature/usage/borrowing_spec.spl:38:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'ensures exclusive access to isolated values' has no retained capture or evidence
-  why: Professional manuals need retained observable evidence.
-  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-<!-- sspec-maintain:scorecard:end -->
