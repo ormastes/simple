@@ -516,7 +516,10 @@ pub fn native_dynlib_replace_by_rename_v1(temp_output: text, output: text) -> bo
 # Drop-in for link_to_shared at the driver's shared-library site.
 pub fn native_shared_link_with_receipt_v1(objects: [text], output: text,
         config: NativeLinkConfig) -> Result<text, text>:
-    val mode = env_get_opt("SIMPLE_LINK_RECEIPT") ?? ""
+    native_shared_link_with_runner_v1(objects, output, config, env_get_opt("SIMPLE_LINK_RECEIPT") ?? "", link_to_shared)
+
+pub fn native_shared_link_with_runner_v1(objects: [text], output: text, config: NativeLinkConfig,
+        mode: text, run_link: fn([text], text, NativeLinkConfig) -> Result<text, text>) -> Result<text, text>:
     val receipt_active = mode == "1" or mode == "shadow"
     var object_digests: [text] = []
     if receipt_active:
@@ -552,27 +555,33 @@ pub fn native_shared_link_with_receipt_v1(objects: [text], output: text,
     if not dir_create_all(temp_dir):
         return Err("cannot create dynlib temp directory {temp_dir}")
     val temp_output = temp_dir + "/" + base
-    val linked = match link_to_shared(objects, temp_output, config):
+    val linked = match run_link(objects, temp_output, config):
         case Ok(_): true
         case Err(e):
             val _cleanup = file_delete(temp_output)
             val _cleanup_dir = dir_remove_all(temp_dir)
             return Err("{e}")
+    # Check the staged result before moving the previous library. A missing
+    # toolchain key disables reuse but does not invalidate an object snapshot.
+    val produced = if keyed: _file_digest_v1(temp_output) else: ""
+    val exports = if keyed: _exports_digest_v1(objects) else: ""
+    val support_changed = keyed and key != _observed_link_key_v1(object_digests, output,
+        native_shared_link_config_text_v1(config), config.runtime_path, config.libraries,
+        config.library_paths, config.pie, false)
+    if support_changed or (object_digests.len() > 0 and not native_link_object_digests_match_v1(objects, object_digests)):
+        val _cleanup_dir = dir_remove_all(temp_dir)
+        return Err("shared library inputs changed during link: {output}")
     if not linked or not native_dynlib_replace_by_rename_v1(temp_output, output):
         val _cleanup = file_delete(temp_output)
         val _cleanup_dir = dir_remove_all(temp_dir)
         return Err("cannot replace {output} with the newly linked dynlib")
     val _cleanup_dir = dir_remove_all(temp_dir)
     if keyed:
-        val produced = _file_digest_v1(output)
-        val exports = _exports_digest_v1(objects)
         if hit:
             eprint("[link-receipt] shadow: would skip dynlib relink; fresh output identical={produced == recorded} ({output})")
         if recorded_exports != "" and exports != "unknown":
             eprint("[link-receipt] dynlib exports changed={exports != recorded_exports} ({output})")
-        if produced != "" and native_link_object_digests_match_v1(objects, object_digests) and
-                key == _observed_link_key_v1(object_digests, output, native_shared_link_config_text_v1(config),
-                    config.runtime_path, config.libraries, config.library_paths, config.pie, false):
+        if produced != "" and _file_digest_v1(output) == produced:
             val _published = _publish_receipt_v1(receipt_path,
                 native_shared_receipt_render_v1(key, produced, exports))
     Ok(output)
