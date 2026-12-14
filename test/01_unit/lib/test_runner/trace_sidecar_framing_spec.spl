@@ -1,0 +1,52 @@
+# @req REQ-TRC-012 REQ-TRC-013
+use std.spec.*
+use std.io.{file_write, file_delete, file_read, time_now_unix_micros}
+use std.env.platform.{get_temp_dir}
+use app.test_runner.nogc_sync_mut.test_executor_parsing.{make_result_from_structured_evidence}
+use app.test_runner.nogc_sync_mut.trace_transport.{validate_requested_trace_transport}
+use std.common.traceability.case_events.{TraceCaseEvent, encode_trace_case_event}
+
+extern fn rt_getpid() -> i64
+
+describe "Worker trace sidecar framing":
+    val start = encode_trace_case_event(TraceCaseEvent(case_name: "one", phase: "started", outcome: "not_finished"))
+    val finish = encode_trace_case_event(TraceCaseEvent(case_name: "one", phase: "finished", outcome: "passed"))
+    val stream = "SIMPLE_TRACE_CASE_EVENT {start}\nSIMPLE_TRACE_CASE_EVENT {finish}\n"
+    it "rejects two documents packed into one frame and retains the original":
+        val path = get_temp_dir() + "/trace_frame_{rt_getpid()}_{time_now_unix_micros()}"
+        val sidecar = path + ".trace-events.sdnstream"
+        val packed = start + ", " + finish + "\n"
+        expect(file_write(path, "simple-bdd-v1\n1\n0\n")).to_equal(true)
+        expect(file_write(sidecar, packed)).to_equal(true)
+        val row = make_result_from_structured_evidence("one_spec.spl", stream, "", 0, 1, 30, path, true)
+        expect(row.error).to_contain("TRACE-CASE-EVENT-CORRUPT")
+        expect(row.trace_case_events_sdn).to_equal("")
+        expect(validate_requested_trace_transport([row]).is_err()).to_equal(true)
+        expect(file_read(sidecar)).to_equal(packed)
+        file_delete(sidecar)
+        file_delete(path)
+
+    it "accepts separate complete frames and consumes the file":
+        val path = get_temp_dir() + "/trace_good_{rt_getpid()}_{time_now_unix_micros()}"
+        val sidecar = path + ".trace-events.sdnstream"
+        expect(file_write(path, "simple-bdd-v1\n1\n0\n")).to_equal(true)
+        expect(file_write(sidecar, start + "\n" + finish + "\n")).to_equal(true)
+        val row = make_result_from_structured_evidence("one_spec.spl", "", "", 0, 1, 30, path, true)
+        expect(row.error).to_equal("")
+        expect(row.trace_case_events_sdn).to_equal("[" + start + ", " + finish + "]")
+        expect(validate_requested_trace_transport([row]).is_ok()).to_equal(true)
+        expect(file_read(sidecar)).to_equal("")
+        file_delete(path)
+
+    it "retains an unterminated final frame even with a valid stdout copy":
+        val path = get_temp_dir() + "/trace_torn_{rt_getpid()}_{time_now_unix_micros()}"
+        val sidecar = path + ".trace-events.sdnstream"
+        val torn = start + "\n" + finish
+        expect(file_write(path, "simple-bdd-v1\n1\n0\n")).to_equal(true)
+        expect(file_write(sidecar, torn)).to_equal(true)
+        val row = make_result_from_structured_evidence("one_spec.spl", stream, "", 0, 1, 30, path, true)
+        expect(row.error).to_contain("TRACE-CASE-EVENT-CORRUPT")
+        expect(row.trace_case_events_sdn).to_equal("")
+        expect(file_read(sidecar)).to_equal(torn)
+        file_delete(sidecar)
+        file_delete(path)
