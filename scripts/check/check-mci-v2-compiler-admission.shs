@@ -16,11 +16,30 @@ regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
 resolve() { case "$1" in /*) printf '%s\n' "$1";; *) printf '%s/%s\n' "$root" "$1";; esac; }
 canonical_below_root() { p=$(resolve "$1"); [ ! -L "$p" ] && [ "$(readlink -f "$p")" = "$p" ] && case "$p" in "$root"/*) :;; *) return 1;; esac; }
 snapshot() { src=$1 dst=$2; regular "$src" || return 1; before=$(stat -Lc '%d:%i:%s:%Y:%Z' "$src")/$(hash_file "$src"); cp "$src" "$dst"; [ "$before" = "$(stat -Lc '%d:%i:%s:%Y:%Z' "$src")/$(hash_file "$src")" ] && [ "$(hash_file "$src")" = "$(hash_file "$dst")" ]; }
+check_live_source_status() {
+  source_status=$(git status --porcelain --untracked-files=all -- src/compiler src/app src/lib) ||
+    fail "nothing was checked (source status unavailable)"
+  [ -z "$source_status" ] || fail dirty-or-untracked-build-inputs
+}
+
 derive_live_source_manifest() {
   list=$1 manifest=$2
-  git ls-files $(printf '%s' "$source_roots" | tr ':' ' ') | LC_ALL=C sort > "$list" || return 1
-  [ -s "$list" ] || return 1
-  : > "$manifest"
+  # Keep the signed manifest globally ordered. Check each policy root before
+  # sorting so an empty root or late Git failure cannot yield a partial list.
+  case "$source_roots" in ''|:*|*:|*::*) return 1 ;; esac
+  remaining=$source_roots
+  : > "$list.raw" || return 1
+  while [ -n "$remaining" ]; do
+    source_dir=${remaining%%:*}
+    case "$remaining" in *:*) remaining=${remaining#*:} ;; *) remaining= ;; esac
+    [ -d "$root/$source_dir" ] || return 1
+    git ls-files -- "$source_dir" > "$list.root" || return 1
+    [ -s "$list.root" ] || return 1
+    cat "$list.root" >> "$list.raw" || return 1
+  done
+  LC_ALL=C sort "$list.raw" > "$list" || return 1
+  : > "$manifest" || return 1
+  source_count=0
   while IFS= read -r f; do
     if [ -L "$root/$f" ]; then
       resolved=$(readlink -f "$root/$f") || return 1
@@ -28,8 +47,20 @@ derive_live_source_manifest() {
     else
       regular "$root/$f" || return 1
     fi
-    if [ -f "$root/$f" ]; then printf '%s=%s\n' "$f" "$(hash_file "$root/$f")" >> "$manifest" || return 1; fi
-  done < "$list"
+    if [ -f "$root/$f" ]; then
+      digest=$(host_sha256_file "$root/$f") || return 1
+      [ -n "$digest" ] || return 1
+      printf '%s=%s\n' "$f" "$digest" >> "$manifest" || return 1
+      source_count=$((source_count + 1))
+    fi
+  done < "$list" || return 1
+  [ "$source_count" -gt 0 ] || return 1
+  # A tree made up entirely of directory symlinks contributes no hashes.
+  awk -v roots="$source_roots" '
+    BEGIN { n = split(roots, r, ":") }
+    { for (i = 1; i <= n; i++) if (index($0, r[i] "/") == 1) hashed[i] = 1 }
+    END { for (i = 1; i <= n; i++) if (!hashed[i]) exit 1 }
+  ' "$manifest" || return 1
 }
 snapshot_source_entry() {
   src=$1 dst=$2
@@ -48,7 +79,7 @@ case "$run_id" in ''|*[!A-Za-z0-9._-]*) usage;; esac; case "$captured$valid${now
 awk -v a="$captured" -v n="$now" -v z="$valid" 'BEGIN{exit !(a<=n&&n<=z&&z-a<=86400000000000)}' || fail stale-or-invalid-lifetime
 regular "$policy" || fail missing-live-policy
 if [ "$mode" = live ] && [ "$(field provisioning_status "$policy")" != provisioned ]; then fail live-trust-policy-unprovisioned; fi
-if [ "$mode" = live ] && [ -n "$(git status --porcelain --untracked-files=all -- src/compiler src/app src/lib)" ]; then fail dirty-or-untracked-build-inputs; fi
+if [ "$mode" = live ]; then check_live_source_status; fi
 compiler=$(resolve "$compiler"); provenance=$(resolve "$provenance"); signature=$(resolve "$signature"); trust_key=$(resolve "$trust_key"); parent=$(resolve "$parent"); parent_signature=$(resolve "$parent_signature"); parent_key=$(resolve "$parent_key")
 for f in "$compiler" "$provenance" "$signature" "$trust_key" "$parent" "$parent_signature" "$parent_key"; do canonical_below_root "$f" && regular "$f" || fail unsafe-input-path; done
 [ -x "$compiler" ] || fail compiler-not-executable
@@ -59,7 +90,7 @@ work=$(mktemp -d "$root/build/mci-compiler.XXXXXX"); trap 'rm -rf "$work"' EXIT 
 snapshot "$compiler" "$work/compiler" && snapshot "$provenance" "$work/provenance" && snapshot "$signature" "$work/signature" && snapshot "$trust_key" "$work/key" && snapshot "$parent" "$work/parent" && snapshot "$parent_signature" "$work/parent.sig" && snapshot "$parent_key" "$work/parent.key" || fail aba-or-input-mutation
 chmod 500 "$work/compiler"; compiler_hash=$(hash_file "$work/compiler"); key_hash=$(hash_file "$work/key")
 source_roots=$(field source_roots "$policy"); source_manifest=$work/source.manifest
-derive_live_source_manifest "$work/source.files.before" "$work/source.live.before" || fail source-manifest-derivation-failed
+derive_live_source_manifest "$work/source.files.before" "$work/source.live.before" || fail "source-manifest-derivation-failed (nothing was checked)"
 mkdir -p "$work/source"
 : > "$source_manifest"
 while IFS= read -r f; do
@@ -70,9 +101,11 @@ while IFS= read -r f; do
   if [ -f "$work/source/$f" ]; then printf '%s=%s\n' "$f" "$(hash_file "$work/source/$f")" >> "$source_manifest"; fi
 done < "$work/source.files.before"
 cmp -s "$work/source.live.before" "$source_manifest" || fail source-snapshot-mismatch
-derive_live_source_manifest "$work/source.files.after" "$work/source.live.after" || fail source-manifest-revalidation-failed
+derive_live_source_manifest "$work/source.files.after" "$work/source.live.after" || fail "source-manifest-revalidation-failed (nothing was checked)"
 cmp -s "$work/source.files.before" "$work/source.files.after" && cmp -s "$source_manifest" "$work/source.live.after" || fail source-mutated-during-snapshot
-source_hash=$(hash_file "$source_manifest"); config_manifest=$work/config.manifest
+source_hash=$(host_sha256_file "$source_manifest") || fail source-manifest-hash-failed
+echo "OK: verified $source_count source files against the compiler snapshot"
+config_manifest=$work/config.manifest
 fixture=$(field fixture_path "$policy"); expected=$(field fixture_stdout "$policy"); minimum=$(field minimum_emitted_function_count "$policy"); required_symbol=$(field required_symbol "$policy"); canonical_below_root "$fixture" && regular "$root/$fixture" || fail unsafe-fixed-fixture
 snapshot "$root/$fixture" "$work/fixture.spl" || fail fixture-aba-or-mutation; fixture_hash=$(hash_file "$work/fixture.spl")
 { echo policy_sha256=$(hash_file "$policy"); echo producer_sha256=$(hash_file "$root/scripts/check/check-mci-v2-compiler-admission.shs"); echo mode="$mode"; echo source_roots="$source_roots"; echo fixture_sha256="$fixture_hash"; echo fixture_stdout="$expected"; echo required_symbol="$required_symbol"; echo toolchain_identity="$("${CC:-clang}" --version 2>/dev/null | head -1 | hash_text)"; echo dependency_manifest_sha256="$(hash_file "$work/parent")"; echo environment_identity_sha256="$(printf 'LC_ALL=C\nPATH=%s\n' "$PATH" | hash_text)"; } > "$config_manifest"; config_hash=$(hash_file "$config_manifest")
