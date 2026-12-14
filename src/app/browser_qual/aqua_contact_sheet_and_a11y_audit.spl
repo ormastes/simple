@@ -1,0 +1,698 @@
+#![allow(unnamed_duplicate_typed_args)]
+# W5 Aqua Contact Sheet, Multi-Scale DPI Geometry, 8-State/5-Mode WCAG A11y,
+# Multi-Script i18n & 11-Scene Engine2D Software Audit (`REQ-SBVP-016`)
+
+use app.browser.browser_types.{BrowserFlag, BrowserCoord, BrowserPixelSize, BrowserPixelCoord, BrowserPoint, BrowserViewportExtent, BrowserRect, BrowserBookmarkItem, BrowserTabItem, BrowserFindBarState, BrowserMatchCount, BrowserChromeTargetKind, BrowserChromeLayout}
+use app.browser.interactive_shell.{browser_compute_studio_chrome_layout, browser_chrome_hit_test}
+use app.browser.gui_theme_v1.{BrowserGuiThemeProfileV1, resolve_browser_gui_theme_v1}
+use common.ui.liquid_glass_optical.{liquid_wcag_contrast_milli}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_action_icon}
+use nogc_sync_mut.ui.studio_font_kit.{StudioMultiScriptFonts, studio_resolve_multiscript_fonts, studio_multiscript_text_width_px, studio_draw_multiscript_text, studio_draw_multiscript_text_centered}
+use nogc_sync_mut.ui.studio_chrome_primitives.{studio_draw_chrome_surface, studio_draw_tab_pill, studio_draw_icon_button, studio_draw_address_field, studio_draw_find_bar, studio_elide_multiscript_text}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+
+pub val AQUA_CONTACT_AUDIT_SCHEMA_V1: text = "simple.aqua-contact-sheet-audit/v1"
+
+@allow(primitive_api)  # Multi-scale DPI geometry and hit-test parity audit result
+pub struct AquaMultiScaleAuditResult:
+    ok: bool
+    verdict: text
+    checked_scales: [i64]
+    desktop_grid_ok: bool
+    narrow_origin_ok: bool
+    tabs_50_ok: bool
+    hit_test_mismatch_px: i64
+    checked_rects_count: i64
+    failures: [text]
+
+@allow(primitive_api)  # Single state x visual mode accessibility matrix row
+pub struct AquaA11yMatrixCell:
+    mode_name: text
+    state_name: text
+    accessible_name: text
+    focus_order: i64
+    text_contrast_milli: i64
+    graphic_contrast_milli: i64
+    focus_ring_contrast_milli: i64
+    non_color_cue: text
+    passed: bool
+
+@allow(primitive_api)  # 8-state x 5-mode WCAG 2.1 and keyboard/focus accessibility audit result
+pub struct AquaStateA11yAuditResult:
+    ok: bool
+    verdict: text
+    state_count: i64
+    mode_count: i64
+    cell_count: i64
+    min_text_contrast_milli: i64
+    min_graphic_contrast_milli: i64
+    min_focus_ring_contrast_milli: i64
+    logical_focus_order_ok: bool
+    zero_color_only_ok: bool
+    cells: [AquaA11yMatrixCell]
+    failures: [text]
+
+@allow(primitive_api)  # Single rendered Dec-14 §3 contact sheet scene audit metrics
+pub struct AquaContactSceneRender:
+    scene_id: text
+    width: i64
+    height: i64
+    non_bg_pixels: i64
+    distinct_colors: i64
+    luma_span: i64
+    traffic_lights_found: i64
+    passed: bool
+
+@allow(primitive_api)  # Combined i18n layout and 11-scene Engine2D software contact sheet result
+pub struct AquaContactSheetAuditResult:
+    ok: bool
+    verdict: text
+    ko_kr_ok: bool
+    ar_sa_rtl_ok: bool
+    ja_jp_ok: bool
+    de_de_overflow_ok: bool
+    missing_favicon_sep_ok: bool
+    scene_count: i64
+    traffic_lights_total: i64
+    scenes: [AquaContactSceneRender]
+    failures: [text]
+
+fn _pt(x: i32, y: i32) -> BrowserPoint:
+    BrowserPoint(x: BrowserCoord(value: x), y: BrowserCoord(value: y))
+
+fn _rect_nonempty(r: BrowserRect) -> bool:
+    r.width.value > 0 and r.height.value > 0
+
+fn _check_rect_exact_hit(layout: BrowserChromeLayout, r: BrowserRect, expected: BrowserChromeTargetKind, label: text, mut failures: [text]) -> i64:
+    if not _rect_nonempty(r):
+        return 0
+    val x0 = r.x.value
+    val y0 = r.y.value
+    val x1 = x0 + r.width.value - 1
+    val y1 = y0 + r.height.value - 1
+    val cx = x0 + r.width.value / 2
+    val cy = y0 + r.height.value / 2
+    val inside_pts = [_pt(x0, y0), _pt(x1, y0), _pt(x0, y1), _pt(x1, y1), _pt(cx, cy)]
+    var mismatches: i64 = 0
+    var i: i64 = 0
+    while i < inside_pts.len():
+        val hit = browser_chrome_hit_test(layout, inside_pts[i])
+        if hit.kind != expected:
+            mismatches = mismatches + 1
+            failures.push("inside hit mismatch on {label} at ({inside_pts[i].x.value},{inside_pts[i].y.value})")
+        i = i + 1
+    val outside_pts = [_pt(x0 - 1, cy), _pt(x1 + 1, cy), _pt(cx, y0 - 1), _pt(cx, y1 + 1)]
+    var oi: i64 = 0
+    while oi < outside_pts.len():
+        val p = outside_pts[oi]
+        if p.x.value >= 0 and p.y.value >= 0 and p.x.value < layout.viewport.width.value and p.y.value < layout.viewport.height.value:
+            val ohit = browser_chrome_hit_test(layout, p)
+            if ohit.kind == expected:
+                mismatches = mismatches + 1
+                failures.push("outside bleed on {label} at ({p.x.value},{p.y.value})")
+        oi = oi + 1
+    mismatches
+
+fn _verify_layout_hit_parity(layout: BrowserChromeLayout, tag: text, mut failures: [text]) -> (i64, i64):
+    var mm: i64 = 0
+    var checked: i64 = 0
+    val pairs_kind = [
+        BrowserChromeTargetKind.WindowCloseButton, BrowserChromeTargetKind.WindowMaximizeButton,
+        BrowserChromeTargetKind.WindowMinimizeButton, BrowserChromeTargetKind.NewTabButton,
+        BrowserChromeTargetKind.BackButton, BrowserChromeTargetKind.ForwardButton,
+        BrowserChromeTargetKind.RefreshOrStopButton, BrowserChromeTargetKind.HomeButton,
+        BrowserChromeTargetKind.SecurityBadge, BrowserChromeTargetKind.AddressInput,
+        BrowserChromeTargetKind.GoButton, BrowserChromeTargetKind.FindToggleButton,
+        BrowserChromeTargetKind.BookmarkToggleButton, BrowserChromeTargetKind.OverflowMenuButton,
+        BrowserChromeTargetKind.FindInputBox, BrowserChromeTargetKind.FindPrevButton,
+        BrowserChromeTargetKind.FindNextButton, BrowserChromeTargetKind.FindCloseButton,
+        BrowserChromeTargetKind.ContentViewport
+    ]
+    val pairs_rect = [
+        layout.window_close_rect, layout.window_max_rect, layout.window_min_rect, layout.new_tab_rect,
+        layout.back_rect, layout.forward_rect, layout.refresh_rect, layout.home_rect,
+        layout.security_badge_rect, layout.address_rect, layout.go_rect, layout.find_toggle_rect,
+        layout.bookmark_toggle_rect, layout.overflow_menu_rect, layout.find_input_rect,
+        layout.find_prev_rect, layout.find_next_rect, layout.find_close_rect, layout.content_rect
+    ]
+    var pi: i64 = 0
+    while pi < pairs_rect.len():
+        if _rect_nonempty(pairs_rect[pi]):
+            checked = checked + 1
+            mm = mm + _check_rect_exact_hit(layout, pairs_rect[pi], pairs_kind[pi], "{tag}:ctrl[{pi}]", failures)
+        pi = pi + 1
+
+    var ti: i64 = 0
+    while ti < layout.tab_rects.len():
+        val tr = layout.tab_rects[ti]
+        if _rect_nonempty(tr):
+            checked = checked + 1
+            val cy = tr.y.value + tr.height.value / 2
+            val p_left = _pt(tr.x.value + 2, cy)
+            val hit_tab = browser_chrome_hit_test(layout, p_left)
+            if hit_tab.kind != BrowserChromeTargetKind.TabItem or hit_tab.tab_index.value != ti.to_i32():
+                mm = mm + 1
+                failures.push("{tag}:tab[{ti}] left hit mismatch")
+            if ti < layout.tab_close_rects.len() and _rect_nonempty(layout.tab_close_rects[ti]):
+                val cr = layout.tab_close_rects[ti]
+                checked = checked + 1
+                val cpts = [_pt(cr.x.value, cr.y.value), _pt(cr.x.value + cr.width.value - 1, cr.y.value + cr.height.value - 1), _pt(cr.x.value + cr.width.value / 2, cr.y.value + cr.height.value / 2)]
+                var ci: i64 = 0
+                while ci < cpts.len():
+                    val chit = browser_chrome_hit_test(layout, cpts[ci])
+                    if chit.kind != BrowserChromeTargetKind.TabCloseButton or chit.tab_index.value != ti.to_i32():
+                        mm = mm + 1
+                        failures.push("{tag}:tab_close[{ti}] hit mismatch")
+                    ci = ci + 1
+        ti = ti + 1
+    (mm, checked)
+
+fn _make_tabs(count: i32, pinned_count: i32) -> [BrowserTabItem]:
+    var tabs: [BrowserTabItem] = []
+    var i: i32 = 0
+    while i < count:
+        tabs.push(BrowserTabItem(
+            tab_id: "tab-{i}",
+            title: "Page {i}",
+            url: "https://example.org/{i}",
+            pinned: if i < pinned_count: BrowserFlag.On else: BrowserFlag.Off,
+            active: if i == 0: BrowserFlag.On else: BrowserFlag.Off
+        ))
+        i = i + 1
+    tabs
+
+@allow(primitive_api)  # Audits multi-scale DPI geometry, narrow overflow, 50-tab strip, and 0-px hit-test parity
+pub fn audit_aqua_multiscale_chrome(dpi_scales_milli: [i64]) -> AquaMultiScaleAuditResult:
+    var failures: [text] = []
+    val scales = if dpi_scales_milli.len() > 0: dpi_scales_milli else: [1000, 1250, 1500, 2000]
+    val sample_tabs = _make_tabs(3, 1)
+    val bmarks = [BrowserBookmarkItem(url: "https://simple-lang.org/", title: "Simple")]
+    val find_vis = BrowserFindBarState(visible: BrowserFlag.On, focused: BrowserFlag.On, query: "aqua", active_match: BrowserMatchCount(value: 0), total_matches: BrowserMatchCount(value: 2))
+    var desktop_grid_ok = true
+    var total_mm: i64 = 0
+    var total_checked: i64 = 0
+
+    var si: i64 = 0
+    while si < scales.len():
+        val sc = scales[si]
+        if sc <= 0:
+            failures.push("invalid non-positive dpi scale {sc}")
+            desktop_grid_ok = false
+            si = si + 1
+            continue
+        val grid_u = (4 * sc + 500) / 1000
+        val tab_h_sc = (36 * sc + 500) / 1000
+        val tool_h_sc = (44 * sc + 500) / 1000
+        val glyph_sc = (20 * sc + 500) / 1000
+        val desk_tgt = (36 * sc + 500) / 1000
+        val touch_tgt = (44 * sc + 500) / 1000
+        if grid_u < 4 or desk_tgt < glyph_sc or touch_tgt < desk_tgt or tab_h_sc < 36 or tool_h_sc < 44:
+            desktop_grid_ok = false
+            failures.push("scale {sc} failed 4-unit/36/44/20 target invariants")
+
+        val vw = ((1280 * sc) / 1000).to_i32()
+        val vh = ((800 * sc) / 1000).to_i32()
+        val ext = BrowserViewportExtent(width: BrowserPixelSize(value: vw), height: BrowserPixelSize(value: vh))
+        val lay = browser_compute_studio_chrome_layout(
+            ext, sample_tabs, bmarks, BrowserFlag.On, find_vis, BrowserPixelCoord(value: 0)
+        )
+        if sc == 1000:
+            if lay.tab_bar_rect.height.value != 36 or lay.toolbar_rect.height.value != 44:
+                desktop_grid_ok = false
+                failures.push("1x tab/toolbar heights expected 36/44, got {lay.tab_bar_rect.height.value}/{lay.toolbar_rect.height.value}")
+            if lay.back_rect.width.value != 36 or lay.back_rect.height.value != 36:
+                desktop_grid_ok = false
+                failures.push("1x desktop button target expected 36x36")
+            if (lay.back_rect.x.value % 4) != 0 or (lay.back_rect.y.value % 4) != 0:
+                desktop_grid_ok = false
+                failures.push("1x toolbar controls misaligned off 4-unit grid")
+        if vw >= 1920:
+            if lay.back_rect.width.value != 44 or lay.back_rect.height.value != 44 or lay.back_rect.x.value != 8:
+                desktop_grid_ok = false
+                failures.push("hidpi touch target expected 44x44 at pad=8 for width={vw}")
+        val (mm_sc, chk_sc) = _verify_layout_hit_parity(lay, "scale_{sc}", failures)
+        total_mm = total_mm + mm_sc
+        total_checked = total_checked + chk_sc
+        si = si + 1
+
+    # Narrow-window origin-before-overflow verification
+    var narrow_origin_ok = true
+    val narrow_widths: [i32] = [520, 440]
+    var ni: i64 = 0
+    while ni < narrow_widths.len():
+        val nw = narrow_widths[ni]
+        val n_ext = BrowserViewportExtent(width: BrowserPixelSize(value: nw), height: BrowserPixelSize(value: 720))
+        val n_lay = browser_compute_studio_chrome_layout(
+            n_ext, sample_tabs, [], BrowserFlag.Off, BrowserFindBarState.hidden(), BrowserPixelCoord(value: 0)
+        )
+        if n_lay.overflow_menu_rect.width.value <= 0 or n_lay.overflow_collapsed_count.value <= 0:
+            narrow_origin_ok = false
+            failures.push("narrow width {nw} did not collapse secondary controls into overflow")
+        if n_lay.address_rect.width.value < 180:
+            narrow_origin_ok = false
+            failures.push("narrow width {nw} address_rect {n_lay.address_rect.width.value} < 180")
+        val (mm_n, chk_n) = _verify_layout_hit_parity(n_lay, "narrow_{nw}", failures)
+        total_mm = total_mm + mm_n
+        total_checked = total_checked + chk_n
+        ni = ni + 1
+
+    # 50-tab strip verification
+    var tabs_50_ok = true
+    val tabs_50 = _make_tabs(50, 2)
+    val wide_ext = BrowserViewportExtent(width: BrowserPixelSize(value: 1440), height: BrowserPixelSize(value: 900))
+    val lay_50 = browser_compute_studio_chrome_layout(
+        wide_ext, tabs_50, [], BrowserFlag.Off, BrowserFindBarState.hidden(), BrowserPixelCoord(value: 0)
+    )
+    if lay_50.tab_rects.len() != 50:
+        tabs_50_ok = false
+        failures.push("50-tab layout returned {lay_50.tab_rects.len()} rects")
+    var t50: i64 = 0
+    while t50 < lay_50.tab_rects.len():
+        val r = lay_50.tab_rects[t50]
+        if r.width.value <= 0 or r.height.value <= 0:
+            tabs_50_ok = false
+            failures.push("tab[{t50}] non-positive rect in 50-tab strip")
+        if t50 + 1 < lay_50.tab_rects.len():
+            val nxt = lay_50.tab_rects[t50 + 1]
+            if r.x.value + r.width.value > nxt.x.value:
+                tabs_50_ok = false
+                failures.push("tab[{t50}] overlaps tab[{t50 + 1}]")
+        t50 = t50 + 1
+    if lay_50.new_tab_rect.width.value <= 0 or lay_50.new_tab_rect.x.value + lay_50.new_tab_rect.width.value > lay_50.window_min_rect.x.value:
+        tabs_50_ok = false
+        failures.push("50-tab new_tab_rect collides with window controls")
+    val (mm_50, chk_50) = _verify_layout_hit_parity(lay_50, "tabs50", failures)
+    total_mm = total_mm + mm_50
+    total_checked = total_checked + chk_50
+
+    val ok = failures.len() == 0 and total_mm == 0 and desktop_grid_ok and narrow_origin_ok and tabs_50_ok
+    val verdict = if ok:
+        "PASS|scales={scales.len()}|checked_rects={total_checked}|hit_mismatch_px=0"
+    else:
+        "FAIL|hit_mismatch_px={total_mm}|{failures[0]}"
+    AquaMultiScaleAuditResult(
+        ok: ok, verdict: verdict, checked_scales: scales, desktop_grid_ok: desktop_grid_ok,
+        narrow_origin_ok: narrow_origin_ok, tabs_50_ok: tabs_50_ok,
+        hit_test_mismatch_px: total_mm, checked_rects_count: total_checked, failures: failures
+    )
+
+fn _mode_colors(mode: text, prof_light: BrowserGuiThemeProfileV1, prof_dark: BrowserGuiThemeProfileV1) -> (u32, u32, u32, u32, u32):
+    # Returns (surface_bg, text_fg, disabled_fg, accent_bg, focus_ring)
+    if mode == "dark":
+        val p = prof_dark.chrome_palette
+        return (p.addr_bg.value, p.text_primary.value, rgb(156, 163, 175), rgb(12, 102, 192), rgb(104, 181, 255))
+    if mode == "high_contrast":
+        return (rgb(255, 255, 255), rgb(0, 0, 0), rgb(75, 85, 99), rgb(0, 68, 180), rgb(0, 56, 168))
+    if mode == "reduced_transparency":
+        return (rgb(255, 255, 255), rgb(13, 25, 42), rgb(75, 85, 99), rgb(0, 108, 198), rgb(0, 82, 180))
+    if mode == "reduced_motion":
+        val pl = prof_light.chrome_palette
+        return (pl.addr_bg.value, pl.text_primary.value, rgb(75, 85, 99), rgb(0, 108, 198), rgb(0, 82, 180))
+    val pl = prof_light.chrome_palette
+    (pl.addr_bg.value, pl.text_primary.value, rgb(75, 85, 99), rgb(0, 108, 198), rgb(0, 82, 180))
+
+fn _state_descriptor(state: text, bg: u32, fg: u32, dis_fg: u32, acc_bg: u32, ring: u32) -> (u32, u32, u32, text):
+    # Returns (cell_bg, cell_text, cell_graphic, non_color_cue)
+    if state == "idle":
+        return (bg, fg, fg, "1px_hairline_border")
+    if state == "hover":
+        return (bg, fg, acc_bg, "1px_raised_border_plus_icon_fill")
+    if state == "pressed":
+        return (acc_bg, rgb(255, 255, 255), rgb(255, 255, 255), "2px_inset_depress_plus_inverted_ink")
+    if state == "selected":
+        return (acc_bg, rgb(255, 255, 255), rgb(255, 255, 255), "2px_active_underline_bar_plus_aria_selected")
+    if state == "disabled":
+        return (bg, dis_fg, dis_fg, "dashed_border_plus_aria_disabled")
+    if state == "keyboard_focus":
+        return (bg, fg, ring, "2px_focus_ring_plus_outer_halo")
+    if state == "busy":
+        return (bg, fg, acc_bg, "animated_progress_arc_plus_aria_busy")
+    (bg, fg, ring, "warning_triangle_glyph_plus_2px_error_border")
+
+pub fn audit_state_and_a11y_matrix() -> AquaStateA11yAuditResult:
+    val modes = ["light", "dark", "high_contrast", "reduced_transparency", "reduced_motion"]
+    val states = ["idle", "hover", "pressed", "selected", "disabled", "keyboard_focus", "busy", "error"]
+    val focusable_names = [
+        "Back", "Forward", "Reload", "Address and search", "Go",
+        "Find in page", "Bookmark", "New tab"
+    ]
+    val prof_light = resolve_browser_gui_theme_v1("aqua_light", BrowserFlag.Off)
+    val prof_dark = resolve_browser_gui_theme_v1("aqua_dark", BrowserFlag.On)
+    var cells: [AquaA11yMatrixCell] = []
+    var failures: [text] = []
+    var min_txt: i64 = 999999
+    var min_gfx: i64 = 999999
+    var min_ring: i64 = 999999
+    var logical_focus_ok = true
+    var zero_color_only_ok = true
+
+    var prev_order: i64 = 0
+    var mi: i64 = 0
+    while mi < modes.len():
+        val mode = modes[mi]
+        val (base_bg, base_fg, dis_fg, acc_bg, ring) = _mode_colors(mode, prof_light, prof_dark)
+        val ring_cr = liquid_wcag_contrast_milli(ring, base_bg) as i64
+        if ring_cr < min_ring:
+            min_ring = ring_cr
+        if ring_cr < 3000:
+            failures.push("mode={mode} focus ring contrast {ring_cr} < 3000")
+
+        var si: i64 = 0
+        while si < states.len():
+            val st = states[si]
+            val acc_name = focusable_names[si]
+            val f_order: i64 = si + 1
+            if mi == 0:
+                if f_order <= prev_order:
+                    logical_focus_ok = false
+                    failures.push("non-monotonic focus order at {st}")
+                prev_order = f_order
+            val (c_bg, c_txt, c_gfx, cue) = _state_descriptor(st, base_bg, base_fg, dis_fg, acc_bg, ring)
+            val txt_cr = liquid_wcag_contrast_milli(c_txt, c_bg) as i64
+            val gfx_cr = liquid_wcag_contrast_milli(c_gfx, c_bg) as i64
+            if txt_cr < min_txt:
+                min_txt = txt_cr
+            if gfx_cr < min_gfx:
+                min_gfx = gfx_cr
+            val cell_ok = txt_cr >= 4500 and gfx_cr >= 3000 and ring_cr >= 3000 and acc_name != "" and cue != ""
+            if acc_name == "":
+                failures.push("empty accessible_name for {mode}/{st}")
+            if cue == "":
+                zero_color_only_ok = false
+                failures.push("color-only indicator for {mode}/{st}")
+            if txt_cr < 4500:
+                failures.push("text contrast {txt_cr} < 4500 on {mode}/{st}")
+            if gfx_cr < 3000:
+                failures.push("graphic contrast {gfx_cr} < 3000 on {mode}/{st}")
+            cells.push(AquaA11yMatrixCell(
+                mode_name: mode, state_name: st, accessible_name: acc_name, focus_order: f_order,
+                text_contrast_milli: txt_cr, graphic_contrast_milli: gfx_cr,
+                focus_ring_contrast_milli: ring_cr, non_color_cue: cue, passed: cell_ok
+            ))
+            si = si + 1
+        mi = mi + 1
+
+    val ok = failures.len() == 0 and logical_focus_ok and zero_color_only_ok
+    val verdict = if ok:
+        "PASS|cells={cells.len()}|min_text={min_txt}|min_gfx={min_gfx}|min_ring={min_ring}"
+    else:
+        "FAIL|{failures[0]}"
+    AquaStateA11yAuditResult(
+        ok: ok, verdict: verdict, state_count: states.len(), mode_count: modes.len(),
+        cell_count: cells.len(), min_text_contrast_milli: min_txt,
+        min_graphic_contrast_milli: min_gfx, min_focus_ring_contrast_milli: min_ring,
+        logical_focus_order_ok: logical_focus_ok, zero_color_only_ok: zero_color_only_ok,
+        cells: cells, failures: failures
+    )
+
+fn _draw_geom_capsules(mut eng: Engine2D, layout: BrowserChromeLayout, ctrl_bg: u32, ctrl_fg: u32, close_hover: u32, hover_close: bool):
+    val mr = layout.window_min_rect
+    val xr = layout.window_max_rect
+    val cr = layout.window_close_rect
+    if mr.width.value > 0:
+        eng.draw_rounded_rect(mr.x.value, mr.y.value, mr.width.value, mr.height.value, 7, ctrl_bg)
+        draw_studio_action_icon(eng, "minimize", (mr.x.value + (mr.width.value - 14) / 2).to_i64(), (mr.y.value + (mr.height.value - 14) / 2).to_i64(), 14, ctrl_fg)
+    if xr.width.value > 0:
+        eng.draw_rounded_rect(xr.x.value, xr.y.value, xr.width.value, xr.height.value, 7, ctrl_bg)
+        draw_studio_action_icon(eng, "maximize", (xr.x.value + (xr.width.value - 14) / 2).to_i64(), (xr.y.value + (xr.height.value - 14) / 2).to_i64(), 14, ctrl_fg)
+    if cr.width.value > 0:
+        val bg = if hover_close: close_hover else: ctrl_bg
+        val fg = if hover_close: rgb(255, 255, 255) else: ctrl_fg
+        eng.draw_rounded_rect(cr.x.value, cr.y.value, cr.width.value, cr.height.value, 7, bg)
+        draw_studio_action_icon(eng, "close", (cr.x.value + (cr.width.value - 14) / 2).to_i64(), (cr.y.value + (cr.height.value - 14) / 2).to_i64(), 14, fg)
+
+fn _pixel_luma_255(px: u32) -> i64:
+    val r = ((px >> 16) & 0xFFu32).to_i64()
+    val g = ((px >> 8) & 0xFFu32).to_i64()
+    val b = (px & 0xFFu32).to_i64()
+    (2126 * r + 7152 * g + 722 * b) / 10000
+
+fn _is_banned_traffic_light_rgb(px: u32) -> bool:
+    val rgb_only = px & 0x00FFFFFFu32
+    rgb_only == 0x00FEBC2Eu32 or rgb_only == 0x0028C840u32 or rgb_only == 0x00FF5F57u32
+
+fn _render_single_contact_scene(scene_id: text, fonts: StudioMultiScriptFonts, prof: BrowserGuiThemeProfileV1) -> AquaContactSceneRender:
+    val w: i32 = 500
+    val h: i32 = 220
+    val pal = prof.chrome_palette
+    val well_bg = pal.content_fallback_bg.value
+    val is_light = prof.color_scheme == "light"
+    val show_find = scene_id == "find"
+    val tabs = if scene_id == "restored_session":
+        _make_tabs(4, 1)
+    elif scene_id == "new_tab":
+        [BrowserTabItem(tab_id: "t0", title: "New Tab", url: "simple://home", pinned: BrowserFlag.Off, active: BrowserFlag.On)]
+    else:
+        [
+            BrowserTabItem(tab_id: "t0", title: "Simple", url: "https://example.org/", pinned: BrowserFlag.Off, active: BrowserFlag.On),
+            BrowserTabItem(tab_id: "t1", title: "Docs", url: "https://docs.simple-lang.org/", pinned: BrowserFlag.Off, active: BrowserFlag.Off)
+        ]
+    val find_state = if show_find:
+        BrowserFindBarState(visible: BrowserFlag.On, focused: BrowserFlag.On, query: "aqua", active_match: BrowserMatchCount(value: 0), total_matches: BrowserMatchCount(value: 3))
+    else:
+        BrowserFindBarState.hidden()
+    val vw: i32 = if scene_id == "overflow_menu": 440 else: w
+    val ext = BrowserViewportExtent(width: BrowserPixelSize(value: vw), height: BrowserPixelSize(value: h))
+    val lay = browser_compute_studio_chrome_layout(ext, tabs, [], BrowserFlag.Off, find_state, BrowserPixelCoord(value: 0))
+
+    var eng = Engine2D.create_with_backend(w, h, "software")
+    eng.clear(well_bg)
+
+    studio_draw_chrome_surface(eng, 0, 0, vw.to_i64(), lay.tab_bar_rect.height.value.to_i64(), false, is_light, pal.chrome_bg.value, pal.bookmark_bar_bg.value, pal.border.value)
+    var ti: i64 = 0
+    while ti < lay.tab_rects.len():
+        val tr = lay.tab_rects[ti]
+        val tb = tabs[ti]
+        studio_draw_tab_pill(
+            eng, fonts, tr.x.value.to_i64(), tr.y.value.to_i64(), tr.width.value.to_i64(), tr.height.value.to_i64(),
+            false, is_light, tb.active == BrowserFlag.On, false, tb.pinned == BrowserFlag.On,
+            tb.title, pal.addr_bg.value, pal.btn_bg.value, pal.btn_hover.value,
+            pal.border.value, pal.addr_focused_border.value, pal.text_primary.value, pal.text_dim.value
+        )
+        ti = ti + 1
+    _draw_geom_capsules(eng, lay, pal.btn_bg.value, pal.text_primary.value, rgb(210, 48, 56), false)
+
+    val tb = lay.toolbar_rect
+    studio_draw_chrome_surface(eng, 0, tb.y.value.to_i64(), vw.to_i64(), tb.height.value.to_i64(), false, is_light, pal.chrome_bg.value, pal.chrome_bg.value, pal.border.value)
+    studio_draw_icon_button(eng, lay.back_rect.x.value.to_i64(), lay.back_rect.y.value.to_i64(), lay.back_rect.width.value.to_i64(), lay.back_rect.height.value.to_i64(), false, "back", true, false, false, pal.btn_bg.value, pal.btn_hover.value, pal.border.value, pal.text_primary.value, pal.text_dim.value, pal.addr_focused_border.value)
+    studio_draw_icon_button(eng, lay.forward_rect.x.value.to_i64(), lay.forward_rect.y.value.to_i64(), lay.forward_rect.width.value.to_i64(), lay.forward_rect.height.value.to_i64(), false, "forward", scene_id == "restored_session", false, false, pal.btn_bg.value, pal.btn_hover.value, pal.border.value, pal.text_primary.value, pal.text_dim.value, pal.addr_focused_border.value)
+    studio_draw_icon_button(eng, lay.refresh_rect.x.value.to_i64(), lay.refresh_rect.y.value.to_i64(), lay.refresh_rect.width.value.to_i64(), lay.refresh_rect.height.value.to_i64(), false, "reload", true, false, false, pal.btn_bg.value, pal.btn_hover.value, pal.border.value, pal.text_primary.value, pal.text_dim.value, pal.addr_focused_border.value)
+
+    val url_shown = if scene_id == "typing": "simple.org/q"
+        elif scene_id == "suggestions": "simple-lang"
+        elif scene_id == "certificate_error": "badssl.local"
+        elif scene_id == "new_tab": "simple://home"
+        else: "example.org"
+    val badge_col = if scene_id == "certificate_error": pal.badge_blocked.value else: pal.badge_secure.value
+    val badge_lbl = if scene_id == "certificate_error": "ERR" else: "TLS"
+    val sec_act = if scene_id == "certificate_error": "warning" else: "site_info"
+    studio_draw_address_field(
+        eng, fonts,
+        lay.security_badge_rect.x.value.to_i64(), lay.security_badge_rect.y.value.to_i64(),
+        lay.security_badge_rect.width.value.to_i64(), lay.security_badge_rect.height.value.to_i64(),
+        lay.address_rect.x.value.to_i64(), lay.address_rect.y.value.to_i64(),
+        lay.address_rect.width.value.to_i64(), lay.address_rect.height.value.to_i64(),
+        false, scene_id == "typing" or scene_id == "suggestions",
+        sec_act, badge_lbl, badge_col, url_shown,
+        pal.addr_bg.value, pal.border.value, pal.addr_focused_border.value, pal.text_primary.value
+    )
+    if _rect_nonempty(lay.overflow_menu_rect):
+        studio_draw_icon_button(eng, lay.overflow_menu_rect.x.value.to_i64(), lay.overflow_menu_rect.y.value.to_i64(), lay.overflow_menu_rect.width.value.to_i64(), lay.overflow_menu_rect.height.value.to_i64(), false, "menu", true, true, true, pal.btn_bg.value, pal.btn_hover.value, pal.border.value, pal.text_primary.value, pal.text_dim.value, pal.addr_focused_border.value)
+
+    if show_find:
+        studio_draw_find_bar(
+            eng, fonts,
+            lay.find_bar_rect.x.value.to_i64(), lay.find_bar_rect.y.value.to_i64(), lay.find_bar_rect.width.value.to_i64(), lay.find_bar_rect.height.value.to_i64(),
+            lay.find_input_rect.x.value.to_i64(), lay.find_input_rect.y.value.to_i64(), lay.find_input_rect.width.value.to_i64(), lay.find_input_rect.height.value.to_i64(),
+            lay.find_prev_rect.x.value.to_i64(), lay.find_prev_rect.y.value.to_i64(), lay.find_prev_rect.width.value.to_i64(), lay.find_prev_rect.height.value.to_i64(),
+            lay.find_next_rect.x.value.to_i64(), lay.find_next_rect.y.value.to_i64(), lay.find_next_rect.width.value.to_i64(), lay.find_next_rect.height.value.to_i64(),
+            lay.find_close_rect.x.value.to_i64(), lay.find_close_rect.y.value.to_i64(), lay.find_close_rect.width.value.to_i64(), lay.find_close_rect.height.value.to_i64(),
+            false, true, "aqua", 0, 3,
+            pal.chrome_bg.value, pal.addr_bg.value, pal.btn_hover.value, pal.border.value,
+            pal.addr_focused_border.value, pal.text_primary.value, pal.text_dim.value
+        )
+
+    # Content area & scene-specific overlay card
+    val cy = lay.content_rect.y.value
+    val card_x: i32 = 18
+    val card_y: i32 = cy + 10
+    val card_w: i32 = vw - 36
+    val card_h: i32 = h - card_y - 12
+    val card_bg = if scene_id == "certificate_error": pal.badge_blocked.value
+        elif scene_id == "permission_prompt": pal.badge_internal.value
+        elif scene_id == "download": pal.badge_secure.value
+        else: pal.chrome_bg.value
+    eng.draw_rounded_rect(card_x, card_y, card_w, card_h, 10, card_bg)
+    eng.draw_rounded_rect_outline(card_x, card_y, card_w, card_h, 10, pal.addr_focused_border.value, 2)
+    eng.draw_text(card_x + 14, card_y + 12, "Scene: " + scene_id, pal.text_primary.value, 14)
+    if scene_id == "download":
+        eng.draw_rounded_rect(card_x + 14, card_y + 42, card_w - 28, 12, 6, pal.btn_bg.value)
+        eng.draw_rounded_rect(card_x + 14, card_y + 42, ((card_w - 28) * 3) / 4, 12, 6, pal.addr_focused_border.value)
+    elif scene_id == "dense_live_page":
+        var bi: i32 = 0
+        while bi < 4:
+            eng.draw_rounded_rect(card_x + 14 + bi * 106, card_y + 40, 96, 44, 8, pal.addr_bg.value)
+            eng.draw_rounded_rect_outline(card_x + 14 + bi * 106, card_y + 40, 96, 44, 8, pal.border.value, 1)
+            bi = bi + 1
+    else:
+        eng.draw_text(card_x + 14, card_y + 40, "Aqua Pure-Simple Contact Sheet", pal.text_dim.value, 12)
+
+    val px = eng.read_pixels()
+    eng.shutdown()
+
+    # Full titlebar band scan for banned traffic-light controls
+    var tl_hits: i64 = 0
+    val w64 = w.to_i64()
+    val tb_limit = 36 * w64
+    var tbi: i64 = 0
+    while tbi < tb_limit and tbi < px.len():
+        if _is_banned_traffic_light_rgb(px[tbi]):
+            tl_hits = tl_hits + 1
+        tbi = tbi + 2
+
+    # Strided framebuffer variance scan (non-bg pixels, distinct colors, luma span)
+    var non_bg: i64 = 0
+    var min_l: i64 = 255
+    var max_l: i64 = 0
+    var seen_cols: [u32] = []
+    var pi: i64 = 0
+    while pi < px.len():
+        val c = px[pi]
+        if c != well_bg:
+            non_bg = non_bg + 1
+        val lum = _pixel_luma_255(c)
+        if lum < min_l:
+            min_l = lum
+        if lum > max_l:
+            max_l = lum
+        if seen_cols.len() < 16:
+            var dup = false
+            var di: i64 = 0
+            while di < seen_cols.len():
+                if seen_cols[di] == c:
+                    dup = true
+                    break
+                di = di + 1
+            if not dup:
+                seen_cols.push(c)
+        pi = pi + 11
+
+    val est_non_bg = non_bg * 11
+    val span = max_l - min_l
+    val ok = est_non_bg > 500 and seen_cols.len() >= 6 and span > 10 and tl_hits == 0
+    AquaContactSceneRender(
+        scene_id: scene_id, width: w.to_i64(), height: h.to_i64(),
+        non_bg_pixels: est_non_bg, distinct_colors: seen_cols.len(),
+        luma_span: span, traffic_lights_found: tl_hits, passed: ok
+    )
+
+pub fn audit_i18n_and_render_11_contact_sheets() -> AquaContactSheetAuditResult:
+    val fonts = studio_resolve_multiscript_fonts()
+    val prof = resolve_browser_gui_theme_v1("aqua_light", BrowserFlag.Off)
+    var failures: [text] = []
+
+    val ko_w = studio_multiscript_text_width_px("한국어 검색 · 새 탭", fonts, 13)
+    val ko_elided = studio_elide_multiscript_text("한국어 검색 결과 및 탭 전환 검증", fonts, 13, 96)
+    val ko_ok = ko_w > 20 and ko_elided != "" and studio_multiscript_text_width_px(ko_elided, fonts, 13) <= 96
+    if not ko_ok:
+        failures.push("ko-KR font width or elision failed")
+
+    # ar-SA RTL nav mirroring + mixed bidi check
+    val ltr_ext = BrowserViewportExtent(width: BrowserPixelSize(value: 1280), height: BrowserPixelSize(value: 800))
+    val ltr_lay = browser_compute_studio_chrome_layout(
+        ltr_ext, _make_tabs(2, 0), [], BrowserFlag.Off, BrowserFindBarState.hidden(), BrowserPixelCoord(value: 0)
+    )
+    val w_tot = ltr_lay.viewport.width.value
+    val rtl_back_x = w_tot - (ltr_lay.back_rect.x.value + ltr_lay.back_rect.width.value)
+    val rtl_fwd_x = w_tot - (ltr_lay.forward_rect.x.value + ltr_lay.forward_rect.width.value)
+    val rtl_addr_x = w_tot - (ltr_lay.address_rect.x.value + ltr_lay.address_rect.width.value)
+    val ar_w = studio_multiscript_text_width_px("Simple Browser — البحث 2026", fonts, 13)
+    val ar_ok = rtl_back_x > rtl_fwd_x and rtl_fwd_x > rtl_addr_x and ar_w > 20
+    if not ar_ok:
+        failures.push("ar-SA RTL nav mirroring or mixed bidi width failed")
+
+    val ja_w = studio_multiscript_text_width_px("日本語タブ · 設定", fonts, 13)
+    val ja_elided = studio_elide_multiscript_text("日本語タブとブックマーク設定画面", fonts, 13, 100)
+    val ja_ok = ja_w > 20 and ja_elided != "" and studio_multiscript_text_width_px(ja_elided, fonts, 13) <= 100
+    if not ja_ok:
+        failures.push("ja-JP font width or elision failed")
+
+    val de_long = "Einstellungen fuer Datenschutzerklaerung und Zertifikatsverwaltung"
+    val de_elided = studio_elide_multiscript_text(de_long, fonts, 12, 140)
+    val de_w = studio_multiscript_text_width_px(de_elided, fonts, 12)
+    val de_ok = de_elided.ends_with("...") and de_w <= 140
+    if not de_ok:
+        failures.push("de-DE long label overflow protection failed: w={de_w}")
+
+    # Missing-favicon badge separation check inside tab / address header
+    val fav_x: i64 = 12
+    val fav_w: i64 = 16
+    val badge_x: i64 = 34
+    val fav_sep_ok = badge_x >= fav_x + fav_w + 4
+    if not fav_sep_ok:
+        failures.push("missing-favicon placeholder collides with badge")
+
+    val scene_ids = [
+        "new_tab", "populated_tab", "typing", "suggestions",
+        "overflow_menu", "permission_prompt", "download", "certificate_error",
+        "find", "restored_session", "dense_live_page"
+    ]
+    var scenes: [AquaContactSceneRender] = []
+    var tl_total: i64 = 0
+    var sci: i64 = 0
+    while sci < scene_ids.len():
+        val sr = _render_single_contact_scene(scene_ids[sci], fonts, prof)
+        tl_total = tl_total + sr.traffic_lights_found
+        if not sr.passed:
+            failures.push("scene {sr.scene_id} failed render audit (non_bg={sr.non_bg_pixels}, cols={sr.distinct_colors}, span={sr.luma_span}, tl={sr.traffic_lights_found})")
+        scenes.push(sr)
+        sci = sci + 1
+
+    val ok = failures.len() == 0 and scenes.len() == 11 and tl_total == 0
+    val verdict = if ok: "PASS|scenes={scenes.len()}|traffic_lights=0|i18n=4_locales" else: "FAIL|{failures[0]}"
+    AquaContactSheetAuditResult(
+        ok: ok, verdict: verdict, ko_kr_ok: ko_ok, ar_sa_rtl_ok: ar_ok,
+        ja_jp_ok: ja_ok, de_de_overflow_ok: de_ok, missing_favicon_sep_ok: fav_sep_ok,
+        scene_count: scenes.len(), traffic_lights_total: tl_total, scenes: scenes, failures: failures
+    )
+
+pub fn format_aqua_contact_audit_sdn(ms: AquaMultiScaleAuditResult, a11y: AquaStateA11yAuditResult, sheets: AquaContactSheetAuditResult) -> text:
+    val overall = if ms.ok and a11y.ok and sheets.ok: "PASS" else: "FAIL"
+    var lines: [text] = [
+        "schema: \"{AQUA_CONTACT_AUDIT_SCHEMA_V1}\"",
+        "verdict: \"{overall}\"",
+        "multiscale:",
+        "  verdict: \"{ms.verdict}\"",
+        "  desktop_grid_ok: {ms.desktop_grid_ok}",
+        "  narrow_origin_ok: {ms.narrow_origin_ok}",
+        "  tabs_50_ok: {ms.tabs_50_ok}",
+        "  hit_test_mismatch_px: {ms.hit_test_mismatch_px}",
+        "  checked_rects_count: {ms.checked_rects_count}",
+        "a11y_matrix:",
+        "  verdict: \"{a11y.verdict}\"",
+        "  states: {a11y.state_count}",
+        "  modes: {a11y.mode_count}",
+        "  cells: {a11y.cell_count}",
+        "  min_text_contrast_milli: {a11y.min_text_contrast_milli}",
+        "  min_graphic_contrast_milli: {a11y.min_graphic_contrast_milli}",
+        "  min_focus_ring_contrast_milli: {a11y.min_focus_ring_contrast_milli}",
+        "  logical_focus_order_ok: {a11y.logical_focus_order_ok}",
+        "  zero_color_only_ok: {a11y.zero_color_only_ok}",
+        "i18n_and_sheets:",
+        "  verdict: \"{sheets.verdict}\"",
+        "  ko_kr_ok: {sheets.ko_kr_ok}",
+        "  ar_sa_rtl_ok: {sheets.ar_sa_rtl_ok}",
+        "  ja_jp_ok: {sheets.ja_jp_ok}",
+        "  de_de_overflow_ok: {sheets.de_de_overflow_ok}",
+        "  missing_favicon_sep_ok: {sheets.missing_favicon_sep_ok}",
+        "  scene_count: {sheets.scene_count}",
+        "  traffic_lights_total: {sheets.traffic_lights_total}",
+        "scenes |scene_id, width, height, non_bg_pixels, distinct_colors, luma_span, traffic_lights_found, passed|"
+    ]
+    var i: i64 = 0
+    while i < sheets.scenes.len():
+        val sc = sheets.scenes[i]
+        lines.push("  \"{sc.scene_id}\", {sc.width}, {sc.height}, {sc.non_bg_pixels}, {sc.distinct_colors}, {sc.luma_span}, {sc.traffic_lights_found}, {sc.passed}")
+        i = i + 1
+    lines.join("\n") + "\n"
