@@ -56,12 +56,26 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual((collector.destination / log.name).read_bytes(), b"failing task")
         self.assertEqual(OWNER.read_sdn(collector.destination / "retention.sdn")["status"], "PARTIAL")
 
-    def collect_controller_fixture(self, mode, max_entries):
+    def collect_controller_fixture(self, mode, max_entries, *, with_rejection=False, with_admitted=False):
         build = Path(self.desc["build_root"])
         matrix = build / "stage2-compiler-tests" / OWNER.TARGET
         matrix.mkdir(parents=True, exist_ok=True)
         for index in range(9):
             (matrix / str(index)).mkdir(exist_ok=True)
+        verification = matrix / "verification"
+        verification.mkdir()
+        (verification / "summary.env").write_bytes(b"task=matrix|result=FAIL")
+        (verification / "detail.log").write_bytes(b"matrix task output")
+        if with_rejection:
+            (matrix / "rejection.env").write_bytes(b"status=rejected")
+        stage2 = build / "stage2" / OWNER.TARGET
+        stage2.mkdir(parents=True)
+        (stage2 / "simple.exe").write_bytes(b"stage2 candidate")
+        admitted = build / "stage3" / OWNER.TARGET / "stage2-admitted"
+        admitted.mkdir(parents=True)
+        (admitted / "admission.env").write_bytes(b"stage2 metadata")
+        if with_admitted:
+            (admitted / "simple.exe").write_bytes(b"receipt-bound stage2 candidate")
         log = build / "stage2-compiler-tests.log"
         diagnostics = [log, build / "bootstrap-progress.state", build / "bootstrap-build-progress.events"]
         for path in diagnostics:
@@ -103,10 +117,35 @@ class RetentionTests(unittest.TestCase):
     def test_payload_controller_survives_tree_exhaustion(self):
         self.assert_controller_survives_exhaustion("payload")
 
-    def test_controller_files_are_copied_once(self):
+    def test_critical_matrix_receipts_survive_tree_exhaustion(self):
+        collector = self.collect_controller_fixture("critical", 7, with_rejection=True)
+        matrix = collector.destination / "matrix"
+        self.assertEqual((matrix / "verification" / "summary.env").read_bytes(), b"task=matrix|result=FAIL")
+        self.assertEqual((matrix / "rejection.env").read_bytes(), b"status=rejected")
+        self.assertGreater(collector.counts["omissions"], 0)
+        self.assertEqual(OWNER.read_sdn(collector.destination / "retention.sdn")["status"], "PARTIAL")
+
+    def test_payload_stage2_candidate_survives_tree_exhaustion(self):
+        collector = self.collect_controller_fixture("payload", 4)
+        build = collector.destination / "build_root"
+        self.assertEqual((build / "stage2" / OWNER.TARGET / "simple.exe").read_bytes(), b"stage2 candidate")
+        self.assertEqual((build / "stage3" / OWNER.TARGET / "stage2-admitted" / "admission.env").read_bytes(), b"stage2 metadata")
+        self.assertGreater(collector.counts["omissions"], 0)
+        self.assertEqual(OWNER.read_sdn(collector.destination / "retention.sdn")["status"], "PARTIAL")
+
+    def test_payload_prefers_receipt_bound_stage2_candidate(self):
+        collector = self.collect_controller_fixture("payload", 4, with_admitted=True)
+        build = collector.destination / "build_root"
+        admitted = build / "stage3" / OWNER.TARGET / "stage2-admitted"
+        self.assertEqual((admitted / "simple.exe").read_bytes(), b"receipt-bound stage2 candidate")
+        self.assertEqual((admitted / "admission.env").read_bytes(), b"stage2 metadata")
+        self.assertFalse((build / "stage2" / OWNER.TARGET / "simple.exe").exists())
+
+    def test_priority_files_are_copied_once(self):
         collector = self.collect_controller_fixture("critical", 100)
         self.assertEqual((collector.destination / "controller" / "nested" / "projection.env").read_bytes(), b"other")
-        self.assertEqual(collector.counts["files"], 6)
+        self.assertEqual((collector.destination / "matrix" / "verification" / "detail.log").read_bytes(), b"matrix task output")
+        self.assertEqual(collector.counts["files"], 8)
         self.assertEqual(OWNER.read_sdn(collector.destination / "retention.sdn")["status"], "COMPLETE")
 
     def test_unreadable_staged_controller_does_not_authorize_upload(self):
