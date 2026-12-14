@@ -27,7 +27,9 @@ runner-selected SIMPLE_BINARY, else bin/simple (see run_probe).
 # @manual_section: Call-result place roots that alias storage
 
 use std.spec.*
-use std.io_runtime.{process_run, env_get}
+use std.io_runtime.{read_file, env_get}
+use test.helpers.backend_mode_probe.{backend_probe_matches}
+use test.helpers.strict_backend_mode_probe.{run_marked_backend_child}
 use std.env.variables.{env_set}
 use compiler.core.interpreter.mod.{core_interpret}
 use compiler.core.interpreter.value.{val_get_int}
@@ -56,20 +58,18 @@ val REFUSED_CASES: [text] = ["plain", "compound", "nested"]
 # (measured 2026-12-08: bin/simple.exe @41dbae93225 cannot parse
 # `@representation_boundary`, so every interpreter-mode probe failed to
 # compile before the refusal/write-through behavior was even reached).
-fn run_probe(case_name: text, mode: text) -> text:
-    var bin = env_get("SIMPLE_BIN")
-    if bin == "":
-        bin = env_get("SIMPLE_BINARY")
-    if bin == "":
-        bin = "bin/simple"
-    # Quote the binary path: SIMPLE_BINARY on Windows arrives with native
-    # backslashes (C:\dev\...), and an unquoted backslash word in `sh -c`
-    # loses every separator (measured: `C:devkeepseeds...exe: command not
-    # found`).
-    val cmd = "SIMPLE_CR_CASE=" + case_name + " SIMPLE_RUST_SEED_WARNING=0 SIMPLE_JIT_STRICT=1 SIMPLE_EXECUTION_MODE=" + mode + " " +
-        "\"" + bin + "\" run " + PROBE_PATH + " 2>&1"
-    val out = process_run("sh", ["-c", cmd])
-    out.0
+fn run_probe(case_name: text, mode: text) -> (text, text, i64):
+    var binary = env_get("SIMPLE_BIN")
+    if binary == "":
+        binary = env_get("SIMPLE_BINARY")
+    if binary == "":
+        binary = "bin/simple"
+    val (out, err, code) = run_marked_backend_child(binary, "call-root-shared-write", read_file(PROBE_PATH), mode, case_name)
+    val normalized = out.replace("\r\n", "\n")
+    if not backend_probe_matches(normalized, mode):
+        fail("Expected {mode} runtime marker for {case_name}: {out} {err}")
+        return ("", "", 0)
+    (normalized, err, code)
 
 fn mismatched_cases(raw: text) -> [text]:
     var bad: [text] = []
@@ -113,8 +113,10 @@ describe "Call-result place root over shared storage":
     it "accepts a fresh root on both seed engines":
         # @req REQ-ATTR-16
         step("Write through a call that returns a fresh array")
-        val interp = run_probe("fresh", "interpreter")
-        val jit = run_probe("fresh", "jit")
+        val (interp, _, interp_rc) = run_probe("fresh", "interpreter")
+        val (jit, _, jit_rc) = run_probe("fresh", "jit")
+        expect(interp_rc).to_equal(0)
+        expect(jit_rc).to_equal(0)
         expect(interp).to_contain("CASE fresh_root=ok want=ok")
         expect(jit).to_contain("CASE fresh_root=ok want=ok")
 
@@ -123,7 +125,12 @@ describe "Call-result place root over shared storage":
         step("Run each shared-root case on the seed JIT with strict fallback")
         var bad: [text] = []
         for c in SHARED_CASES:
-            val out = run_probe(c, "jit")
+            val (out, _, code) = run_probe(c, "jit")
+            if code != 0:
+                bad.push(c + ": unexpected exit " + code.to_text())
+            val expected = if c == "plain": "CASE shared_plain=9 want=9" else: "CASE shared_compound=7 want=7"
+            if not out.split("\n").contains(expected):
+                bad.push(c + ": missing exact write-through evidence")
             if not out.contains("PROBE_DONE"):
                 bad.push(c + ": no PROBE_DONE")
             for m in mismatched_cases(out):
@@ -135,9 +142,11 @@ describe "Call-result place root over shared storage":
         step("Run each shared-root case on the seed interpreter")
         var bad: [text] = []
         for c in REFUSED_CASES:
-            val out = run_probe(c, "interpreter")
-            if not out.contains("call-result place root"):
+            val (out, err, code) = run_probe(c, "interpreter")
+            if code == 0:
+                bad.push(c + ": unexpected success")
+            if not (out + err).contains("call-result place root"):
                 bad.push(c + ": not refused")
-            if out.contains("CASE "):
+            if (out + err).contains("CASE "):
                 bad.push(c + ": ran past the write")
         expect(bad.join("|")).to_equal("")

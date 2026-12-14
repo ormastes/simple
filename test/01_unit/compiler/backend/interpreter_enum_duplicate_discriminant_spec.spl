@@ -1,0 +1,42 @@
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn interpret_tag_parity(source: text) -> text:
+    val input = "extern fn rt_enum_discriminant<T>(value: T) -> i64\n\n" + source
+    val module = parse_full_frontend(input, "enum_disc_main.spl", "enum_disc_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("enum_disc_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "guest enum discriminant declaration validation":
+    it "rejects duplicate explicit tags even when the requested variant comes first":
+        val declaration = "enum Tag:\n    First = 7\n    Alias = 7\n\n"
+        for variant in ["First", "Alias"]:
+            val source = declaration + "fn main() -> i64:\n    rt_enum_discriminant(Tag." + variant + ")\n"
+            expect(interpret_tag_parity(source)).to_contain("duplicate enum discriminant")
+
+    it "rejects an explicit tag that aliases an earlier implicit successor":
+        val source = "enum Tag:\n    First = 7\n    Second\n    Alias = 8\n\n" +
+            "fn main() -> i64:\n    rt_enum_discriminant(Tag.Second)\n"
+        expect(interpret_tag_parity(source)).to_contain("duplicate enum discriminant")
+
+    it "rejects a later implicit tag past the runtime limit":
+        val source = "enum Tag:\n    Last = 2147483647\n    Overflow\n\n" +
+            "fn main() -> i64:\n    rt_enum_discriminant(Tag.Last)\n"
+        expect(interpret_tag_parity(source)).to_contain("outside portable runtime range")
+
+    it "keeps unique tags and permits an explicit reset after the maximum":
+        val source = "enum Tag:\n    Last = 2147483647\n    Reset = 4\n    Next\n\n" +
+            "fn main() -> i64:\n    rt_enum_discriminant(Tag.Next)\n"
+        expect(interpret_tag_parity(source)).to_equal("int:5")
