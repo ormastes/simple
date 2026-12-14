@@ -3,7 +3,11 @@
 # @req REQ-TRC-012 REQ-TRC-013
 use app.test_runner_new.trace_worker_session.{TraceWorkerSessionIntent, prepare_pinned_trace_worker, dispatch_prepared_trace_worker}
 use app.test_runner_new.trace_worker_response.{trace_parent_result}
-use app.test_runner_new.trace_parent_record.{persist_trace_parent_record}
+use app.test_runner_new.trace_parent_commit.{TraceParentAdmission, record_verified_parent_result}
+use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch}
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args, sdn_trace_launch_args}
+use app.test_runner.nogc_async_mut.doc_generator.{generate_test_result_md}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use app.test_runner_new.trace_inventory_binding.{trace_inventory_source_count}
 use app.test_runner_new.trace_frozen_sources.{trace_frozen_sources}
 use app.test_runner_new.trace_git_revision.{verify_trace_git_revision}
@@ -15,7 +19,7 @@ use std.nogc_sync_mut.io.process_ops.{OwnedExecutablePin}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult}
 
-fn verify_parent_launch(intent: TraceWorkerSessionIntent) -> Result<(), text>:
+fn verify_parent_launch(intent: TraceWorkerSessionIntent) -> Result<TraceParentAdmission, text>:
     val expected = test_sdn_worker_environment(intent.environment)?
     var observed: Dict<text, text> = {}
     for item in expected:
@@ -41,37 +45,42 @@ fn verify_parent_launch(intent: TraceWorkerSessionIntent) -> Result<(), text>:
     # The configuration digest binds both Git pins and all SCV pins to this
     # launch. The child reopens that inventory and hashes each source it uses.
     val rows = trace_frozen_sources(intent.directory, observed, intent.source)?
-    val _checkout = verify_trace_git_revision(intent.directory, observed, rows, intent.source)?
-    Ok(())
+    val checkout = verify_trace_git_revision(intent.directory, observed, rows, intent.source)?
+    val parsed = parse_private_sdn_worker_args(intent.args, false)?
+    val launch = TraceWorkerLaunch(environment: expected, directory: intent.directory,
+        args: sdn_trace_launch_args(intent.executable, parsed))
+    Ok(TraceParentAdmission(checkout: checkout, launch: launch, source: intent.source))
 
-fn execute_trace_parent(intent: TraceWorkerSessionIntent, worker: OwnedExecutablePin,
+fn execute_trace_parent(intent: TraceWorkerSessionIntent, admission: TraceParentAdmission, worker: OwnedExecutablePin,
         helper: OwnedExecutablePin, root: text) -> Result<TestRunResult, text>:
     val prepared = prepare_pinned_trace_worker(intent, worker, helper, root + "/prepare.sdn")?
     val start = time_now_unix_micros()
     val frame = dispatch_prepared_trace_worker(intent, prepared, worker)
     val end = time_now_unix_micros()
     val result = trace_parent_result(prepared.plan, frame)?
-    persist_trace_parent_record(helper, root, prepared.plan, result, start, end)?
+    val database = record_verified_parent_result(admission, prepared, result, start, end)?
+    if not file_atomic_write("doc/08_tracking/test/test_result.md", generate_test_result_md(database)):
+        return Err("verified TestDB run saved but report publication failed")
     Ok(result)
 
-fn with_trace_parent_directory(intent: TraceWorkerSessionIntent, worker: OwnedExecutablePin,
+fn with_trace_parent_directory(intent: TraceWorkerSessionIntent, admission: TraceParentAdmission, worker: OwnedExecutablePin,
         helper: OwnedExecutablePin) -> Result<TestRunResult, text>:
     val root = secure_temp_dir(intent.directory, "simple-trace-parent")?
-    val result = execute_trace_parent(intent, worker, helper, root)
+    val result = execute_trace_parent(intent, admission, worker, helper, root)
     if not dir_remove_all(root): return Err("trace parent directory cleanup failed")
     result
 
 # Pin the standalone worker and the Simple CLI used for the TestDB lane
 # independently. No failure may fall back to an ordinary unprepared run.
 pub fn run_trace_parent_session(intent: TraceWorkerSessionIntent, db_binary: text) -> Result<TestRunResult, text>:
-    verify_parent_launch(intent)?
+    val admission = verify_parent_launch(intent)?
     var worker = OwnedExecutablePin.pin(intent.executable)?
     val pinned = OwnedExecutablePin.pin(db_binary)
     if pinned.is_err():
         if worker.close().is_err(): return Err("trace worker close failed after DB pin refusal")
         return Err(pinned.unwrap_err())
     var helper = pinned.unwrap()
-    val result = with_trace_parent_directory(intent, worker, helper)
+    val result = with_trace_parent_directory(intent, admission, worker, helper)
     val helper_close = helper.close()
     val worker_close = worker.close()
     if helper_close.is_err() or worker_close.is_err():
