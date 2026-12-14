@@ -1,0 +1,36 @@
+# @req REQ-SSPEC-LIB
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.database.csm_seal.{csm_policy_row_from, csm_sidecar_path, csm_list, csm_parse_tag, csm_write_sealed, csm_verify, CSM_OK, CSM_CORRUPT}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+
+describe "Unicode database sidecar paths":
+    it "matches a policy below a multibyte checkout directory":
+        val policy = "    doc/db/*.sdn, xxh3\n"
+        expect(csm_policy_row_from(policy, "/한글🙂/資料文書🙂🙂🙂/doc/db/a.sdn")).to_equal("xxh3")
+        expect(csm_policy_row_from(policy, "C:\\한글🙂\\資料文書🙂🙂🙂\\doc\\db\\a.sdn")).to_equal("xxh3")
+
+    it "lists a seal in a multibyte directory with a dotted Unicode file name":
+        val root = secure_temp_dir(".", "unicode-seal").unwrap()
+        val parent = root + "/한글🙂資料"
+        expect(dir_create_all(parent)).to_equal(true)
+        val path = parent + "/보고.文.sdn"
+        val expected = parent + "/보고.文.crc32_aabbccdd.csm"
+        expect(csm_sidecar_path(path, "crc32", "aabbccdd")).to_equal(expected)
+        expect(file_write(expected, "")).to_equal(true)
+        val found = csm_list(path)
+        dir_remove_all(root)
+        expect(found).to_equal([expected])
+        expect(csm_parse_tag(expected)).to_equal(("crc32", "aabbccdd"))
+
+    it "replaces the old seal when rewriting a Unicode database":
+        val root = secure_temp_dir(".", "rewrite-seal").unwrap()
+        val parent = root + "/資料文書한글🙂"
+        expect(dir_create_all(parent)).to_equal(true)
+        val path = parent + "/台帳.新.sdn"
+        expect(csm_write_sealed(path, "version: 1\n")).to_equal(true)
+        expect(csm_write_sealed(path, "version: 2\n")).to_equal(true)
+        expect(csm_list(path).len()).to_equal(1)
+        expect(csm_verify(path, "version: 2\n").state).to_equal(CSM_OK)
+        expect(csm_verify(path, "version: 1\n").state).to_equal(CSM_CORRUPT)
+        dir_remove_all(root)
