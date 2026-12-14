@@ -39,7 +39,8 @@
 # actual `bin/simple test` subprocess.
 
 use std.nogc_sync_mut.io.file_ops.{file_read, file_write}
-use app.io.mod.{shell, ProcessResult}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_unset}
+use app.io.process_ops.{process_run_timeout}
 
 pub struct MutationCheck:
     req_id: text
@@ -133,10 +134,22 @@ fn _extract_results_line(stdout: text) -> text:
             return line.trim()
     "<no Results: line found>"
 
+fn _resolve_simple_binary() -> text:
+    val override_bin = env_get("SIMPLE_BINARY").trim()
+    if override_bin != "":
+        return override_bin
+    "bin/simple"
+
 fn _run_spec(spec_path: text) -> PhaseResult:
-    val cmd = "cd /home/ormastes/dev/pub/simple && timeout 180 bin/simple test {spec_path} 2>&1"
-    val r: ProcessResult = shell(cmd)
-    PhaseResult(phase: "", results_line: _extract_results_line(r.stdout), exit_code: r.exit_code)
+    val bin = _resolve_simple_binary()
+    val prev_depth = env_get("SIMPLE_TEST_DEPTH")
+    if prev_depth != "":
+        val _u = env_unset("SIMPLE_TEST_DEPTH")
+    val (stdout, stderr, code) = process_run_timeout(bin, ["test", spec_path, "--no-db", "--no-session-daemon"], 180000)
+    if prev_depth != "":
+        val _s = env_set("SIMPLE_TEST_DEPTH", prev_depth)
+    val combined = if stderr != "": stdout + "\n" + stderr else: stdout
+    PhaseResult(phase: "", results_line: _extract_results_line(combined), exit_code: code as i64)
 
 pub fn run_one_check(check: MutationCheck) -> MutationCheckOutcome:
     val original = file_read(check.target_file)
