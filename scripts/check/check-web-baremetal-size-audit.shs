@@ -247,31 +247,25 @@ bytes_of() {
     fi
 }
 
-lines_of_tree() {
-    dir="$1"
-    if [ -d "$dir" ]; then
-        find "$dir" -type f -name '*.spl' -print0 | xargs -0 wc -l 2>/dev/null | awk 'END {print $1 + 0}'
-    else
-        echo 0
-    fi
-}
-
-bytes_of_tree() {
-    dir="$1"
-    if [ -d "$dir" ]; then
-        find "$dir" -type f -name '*.spl' -print0 | xargs -0 wc -c 2>/dev/null | awk 'END {print $1 + 0}'
-    else
-        echo 0
-    fi
-}
-
-file_count_tree() {
-    dir="$1"
-    if [ -d "$dir" ]; then
-        find "$dir" -type f -name '*.spl' | wc -l | tr -d ' '
-    else
-        echo 0
-    fi
+# Collect all three measures from the same traversal. wc reads stdin so
+# filenames (including newlines) never enter the numeric stream.
+measure_tree() {
+    dir_to_measure=$1
+    measurements=$(find "$1" -type f -name '*.spl' -exec sh -c '
+        for file do wc -lc < "$file" || exit 1; done
+    ' sh {} +) || audit_untestable "source-scan-failed:$1"
+    [ -n "$measurements" ] || audit_untestable "nothing was checked:$1"
+    totals=$(printf '%s\n' "$measurements" | awk '
+        NF != 2 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ { exit 1 }
+        { lines += $1; bytes += $2 }
+        END { printf "%d %.0f %.0f", NR, lines, bytes }
+    ') || audit_untestable "invalid-source-counts:$1"
+    set -- $totals
+    [ "$#" -eq 3 ] || audit_untestable "missing-source-counts"
+    tree_files=$1
+    tree_lines=$2
+    tree_bytes=$3
+    printf "OK source inventory: %s file(s) checked in %s\n" "$tree_files" "$dir_to_measure" >&2
 }
 
 check_simple_file() {
@@ -432,27 +426,37 @@ require_nonzero() {
 
 browser_cluster_rows="$BUILD_DIR/browser_cluster_rows.md"
 : >"$browser_cluster_rows"
-for dir in \
-    examples/11_advanced/browser/feature/paint \
-    examples/11_advanced/browser/feature/script \
-    examples/11_advanced/browser/feature/net \
-    examples/11_advanced/browser/feature/parser \
-    examples/11_advanced/browser/feature/layout \
-    examples/11_advanced/browser/feature/dom \
-    examples/11_advanced/browser/feature/style \
-    src/lib/gc_async_mut/web \
-    src/lib/gc_async_mut/gpu/browser_engine
+browser_example=examples/11_advanced/browser
+BROWSER_EXAMPLE_SOURCE_FILES=n/a
+BROWSER_EXAMPLE_SOURCE_LINES=n/a
+BROWSER_EXAMPLE_SOURCE_BYTES=n/a
+if [ -d "$browser_example" ] || [ -n "$MAX_BROWSER_EXAMPLE_SOURCE_BYTES" ] || [ "$SKIP_NATIVE_BUILDS" != 1 ]; then
+    measure_tree "$browser_example"
+    BROWSER_EXAMPLE_SOURCE_FILES=$tree_files
+    BROWSER_EXAMPLE_SOURCE_LINES=$tree_lines
+    BROWSER_EXAMPLE_SOURCE_BYTES=$tree_bytes
+fi
+for dir in "$browser_example"/feature/paint \
+    "$browser_example"/feature/script \
+    "$browser_example"/feature/net \
+    "$browser_example"/feature/parser \
+    "$browser_example"/feature/layout \
+    "$browser_example"/feature/dom \
+    "$browser_example"/feature/style src/lib/gc_async_mut/web src/lib/gc_async_mut/gpu/browser_engine
 do
-    printf '| `%s` | %s | %s | %s |\n' \
-        "$dir" \
-        "$(file_count_tree "$dir")" \
-        "$(lines_of_tree "$dir")" \
-        "$(bytes_of_tree "$dir")" >>"$browser_cluster_rows"
+    case "$dir" in
+        "$browser_example"/*)
+            if [ ! -d "$dir" ]; then
+                printf '| `%s` | n/a | n/a | n/a |\n' "$dir" >>"$browser_cluster_rows"
+                continue
+            fi ;;
+    esac
+    measure_tree "$dir"
+    printf '| `%s` | %s | %s | %s |\n' "$dir" "$tree_files" "$tree_lines" "$tree_bytes" >>"$browser_cluster_rows"
+    if [ "$dir" = src/lib/gc_async_mut/gpu/browser_engine ]; then
+        BROWSER_ENGINE_SOURCE_BYTES=$tree_bytes
+    fi
 done
-
-BROWSER_EXAMPLE_SOURCE_BYTES="$(bytes_of_tree examples/11_advanced/browser)"
-BROWSER_EXAMPLE_SOURCE_LINES="$(lines_of_tree examples/11_advanced/browser)"
-BROWSER_ENGINE_SOURCE_BYTES="$(bytes_of_tree src/lib/gc_async_mut/gpu/browser_engine)"
 X86_64_STUB="examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c"
 X86_64_STUB_BYTES="$(bytes_of "$X86_64_STUB")"
 X86_64_STUB_LINES="$(wc -l <"$X86_64_STUB" 2>/dev/null | tr -d ' ' || echo n/a)"
@@ -1238,7 +1242,7 @@ require_le "baremetal_system_api_source_exceeds_budget" "$BAREMETAL_SYSTEM_API_B
     echo
     echo "| Surface | Files | Lines | Bytes |"
     echo "|---|---:|---:|---:|"
-    echo "| \`examples/11_advanced/browser\` | $(file_count_tree examples/11_advanced/browser) | $BROWSER_EXAMPLE_SOURCE_LINES | $BROWSER_EXAMPLE_SOURCE_BYTES |"
+    echo "| \`examples/11_advanced/browser\` | $BROWSER_EXAMPLE_SOURCE_FILES | $BROWSER_EXAMPLE_SOURCE_LINES | $BROWSER_EXAMPLE_SOURCE_BYTES |"
     echo "| \`$X86_64_STUB\` | 1 | $X86_64_STUB_LINES | $X86_64_STUB_BYTES |"
     echo "| \`$ARM64_STUB\` | 1 | $ARM64_STUB_LINES | $ARM64_STUB_BYTES |"
     echo "| \`$ARM32_STUB\` | 1 | $ARM32_STUB_LINES | $ARM32_STUB_BYTES |"

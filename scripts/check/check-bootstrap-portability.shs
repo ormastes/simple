@@ -10,6 +10,44 @@ fail() {
   exit 1
 }
 
+# A missing tree or unreadable batch cannot establish absence. Keep pathnames
+# as arguments, including spaces, and count only successfully scanned files.
+check_runtime_helper_owners() {
+  helper_pattern='^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]+(rt_array_new|rt_array_new_with_cap|rt_array_new_with_cap_u64|rt_byte_array_new|rt_array_push|rt_dict_new|rt_dict_insert|rt_tuple_new|rt_tuple_set|rt_enum_new)[[:space:]<(]'
+  helper_files=0
+  for owner_root in src/compiler src/app src/lib; do
+    batches=$(find -L "$owner_root" -type f -name '*.spl' -exec sh -c '
+      pattern=$1
+      shift
+      # No -q here: it can hide a later read error in the same batch.
+      if grep -E -- "$pattern" "$@" >/dev/null; then
+        echo match
+      elif [ "$?" -eq 1 ]; then
+        echo "$#"
+      else
+        exit 2
+      fi
+    ' scan "$helper_pattern" {} +) || {
+      echo "ERROR — nothing was checked reliably (incomplete scan of $owner_root)" >&2
+      return 2
+    }
+    root_files=0
+    for batch in $batches; do
+      case "$batch" in
+        match) fail "owned code defines a guarded compiler-generated runtime helper in $owner_root before MIR call origin exists" ;;
+        *[!0-9]*) echo "ERROR — invalid scan count for $owner_root" >&2; return 2 ;;
+        *) root_files=$((root_files + batch)) ;;
+      esac
+    done
+    if [ "$root_files" -eq 0 ]; then
+      echo "ERROR — nothing was checked in $owner_root (no Simple sources)" >&2
+      return 2
+    fi
+    helper_files=$((helper_files + root_files))
+  done
+  echo "OK: checked $helper_files Simple files for guarded runtime helper definitions"
+}
+
 sh -n scripts/check/bootstrap-diagnostic-sweep.shs || fail "diagnostic sweep is not portable POSIX shell"
 grep -Fq -- '--diagnostic-sweep' scripts/bootstrap/bootstrap-from-scratch.sh || fail "bootstrap diagnostic mode help missing"
 grep -Fq -- '--cache-dir="${output_dir}/diagnostic-cache"' scripts/bootstrap/bootstrap-from-scratch.sh || fail "diagnostic cache isolation wiring missing"
@@ -133,7 +171,12 @@ grep -Fq 'static SIMPLE_KEEP_RT_HEAP_REGISTRY_COUNT: extern "C" fn() -> i64 = va
 if grep -q 'stage4_backend' scripts/bootstrap/bootstrap-from-scratch.sh; then
   fail "Stage 4 still overrides the selected backend"
 fi
-backend_use_count=$(grep -F -- '--backend "${backend}"' scripts/bootstrap/bootstrap-from-scratch.sh | wc -l | tr -d ' ')
+backend_use_count=$(grep -Fc -- '--backend "${backend}"' scripts/bootstrap/bootstrap-from-scratch.sh) || {
+  if [ "$?" -ne 1 ]; then
+    echo "ERROR — cannot count backend selections" >&2
+    exit 2
+  fi
+}
 [ "${backend_use_count}" -ge 4 ] || fail "not every bootstrap stage honors the selected backend"
 if grep -q -- '--backend cranelift' scripts/bootstrap/bootstrap-from-scratch.sh; then
   fail "bootstrap still hardcodes Cranelift"
@@ -680,9 +723,7 @@ for rust_constructor_owner in \
   src/compiler_rust/compiler/src/interpreter_call/core/class_instantiation.rs; do
   [ "$(grep -Fc "'${rust_constructor_owner}'" "${core_pipeline}")" -eq 2 ] || fail "Rust constructor owner must trigger push and pull-request checks: ${rust_constructor_owner}"
 done
-if grep -R -E --include='*.spl' '^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]+(rt_array_new|rt_array_new_with_cap|rt_array_new_with_cap_u64|rt_byte_array_new|rt_array_push|rt_dict_new|rt_dict_insert|rt_tuple_new|rt_tuple_set|rt_enum_new)[[:space:]<(]' src/compiler src/app src/lib >/dev/null; then
-  fail "owned code defines a guarded compiler-generated runtime helper before MIR call origin exists"
-fi
+check_runtime_helper_owners
 grep -q 'bootstrap-from-scratch.sh' "${multiplatform}" || fail "multiplatform workflow bypasses canonical bootstrap"
 grep -q '^  native-architectures:' "${multiplatform}" || fail "pure-Simple native architecture job missing"
 grep -q 'name: bootstrap-Linux x86_64-llvm-' "${multiplatform}" || fail "native architecture job does not consume Linux LLVM pure stage"
