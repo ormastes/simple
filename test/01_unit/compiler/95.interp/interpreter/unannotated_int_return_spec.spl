@@ -7,22 +7,20 @@
 # text values. Verified fixed on release/1.0.0 (15adcb8142f).
 use std.spec.{describe, it, expect}
 use std.spec.step
-use std.io_runtime.{write_file, file_exists, env_get, env_set_process}
+use std.io_runtime.{file_exists, file_remove, env_get, getpid}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
-use app.io.process_ops.{process_run_timeout}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe}
 
 fn binary() -> text:
     val env_bin = env_get("SIMPLE_BINARY") ?? ""
     if env_bin != "": return env_bin
     if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
 
-fn run_src(tag: text, src: text, mode: text) -> (text, i64):
-    val file = get_temp_dir().replace("\\", "/") + "/unannotated_int_ret_" + tag + ".spl"
-    val _w = write_file(file, src)
-    val _e = env_set_process("SIMPLE_EXECUTION_MODE", mode)
-    val (out, err, rc) = process_run_timeout(binary(), [file], 300000)
-    val _r = env_set_process("SIMPLE_EXECUTION_MODE", "")
-    (out + err, rc)
+fn run_src(tag: text, src: text, mode: text) -> text:
+    val path = get_temp_dir().replace("\\", "/") + "/unannotated_int_return_{getpid()}_{tag}_{mode}.spl"
+    val output = run_bounded_backend_probe(binary(), path, src, mode)
+    file_remove(path)
+    output
 
 fn dbl(x: i64):
     x * 2
@@ -33,15 +31,15 @@ fn idt(x: i64):
 fn f(k):
     k
 
-val PROBE = "fn dbl(x: i64):\n" +
-    "    x * 2\n" +
-    "fn idt(x: i64):\n" +
-    "    x\n" +
-    "fn f(k):\n" +
-    "    k\n" +
-    "fn main():\n" +
-    "    print \"dbl={dbl(4)} idt={idt(8)} f={f(8)} ftext={f(\"s\")}\"\n" +
-    "main()\n"
+val PROBE = """fn dbl(x: i64):
+    x * 2
+fn idt(x: i64):
+    x
+fn f(k):
+    k
+fn main():
+    print "dbl={dbl(4)} idt={idt(8)} f={f(8)} ftext={f("s")}"
+"""
 
 describe "unannotated function return inference":
     it "returns int tail values and text tail values":
@@ -56,9 +54,7 @@ describe "interpreter and JIT agree on unannotated int returns":
     it "prints identical output under both execution modes":
         # @req REQ-SSPEC-UNIT
         step("prints identical output under both execution modes")
-        val (oi, rci) = run_src("p", PROBE, "interpreter")
-        val (oj, rcj) = run_src("p", PROBE, "jit")
-        expect(rci).to_equal(0)
-        expect(rcj).to_equal(0)
+        val oi = run_src("p", PROBE, "interpreter")
+        val oj = run_src("p", PROBE, "jit")
         expect(oi.contains("dbl=8 idt=8 f=8 ftext=s")).to_equal(true)
         expect(oi).to_equal(oj)

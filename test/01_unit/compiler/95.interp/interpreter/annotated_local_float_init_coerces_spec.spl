@@ -11,7 +11,7 @@
 # `var ix0: i64 = min_x` rasterized with a zeroed origin).
 #
 # In-process pins run in the spec-runner interpreter; the differential
-# examples spawn the same binary under SIMPLE_EXECUTION_MODE=interpreter and
+# examples spawn the same binary with explicit interpreter and
 # =jit and require byte-identical output.
 #
 # Patch-only seed fix (src/compiler_rust): interpreter binding coercion in
@@ -24,22 +24,20 @@
 #   SIMPLE_BINARY=<repo>/build/p3cache/engspec/cargo-target/release/simple.exe \
 #     bin/simple test test/01_unit/compiler/95.interp/interpreter/annotated_local_float_init_coerces_spec.spl --mode=interpreter
 use std.spec.{describe, it, expect}
-use std.io_runtime.{write_file, file_exists, env_get, env_set_process}
+use std.io_runtime.{file_exists, file_remove, env_get, getpid}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
-use app.io.process_ops.{process_run_timeout}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe}
 
 fn binary() -> text:
     val env_bin = env_get("SIMPLE_BINARY") ?? ""
     if env_bin != "": return env_bin
     if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
 
-fn run_src(tag: text, src: text, mode: text) -> (text, i64):
-    val file = get_temp_dir().replace("\\", "/") + "/annot_float_" + tag + ".spl"
-    val _w = write_file(file, src)
-    val _e = env_set_process("SIMPLE_EXECUTION_MODE", mode)
-    val (out, err, rc) = process_run_timeout(binary(), [file], 300000)
-    val _r = env_set_process("SIMPLE_EXECUTION_MODE", "")
-    (out + err, rc)
+fn run_src(tag: text, src: text, mode: text) -> text:
+    val path = get_temp_dir().replace("\\", "/") + "/annotated_local_float_init_coerces_{getpid()}_{tag}_{mode}.spl"
+    val output = run_bounded_backend_probe(binary(), path, src, mode)
+    file_remove(path)
+    output
 
 # The whole pinned program as one main: annotated float initializers feed an
 # array index, arithmetic, and width narrowing; output must be identical on
@@ -60,8 +58,7 @@ val PROBE = "fn main():\n" +
     "    val u: u32 = 7.9\n" +
     "    print(u as i64)\n" +
     "    val big: u8 = 300.0\n" +
-    "    print(big as i64)\n" +
-    "main()\n"
+    "    print(big as i64)\n"
 
 describe "annotated local with an f64 initializer":
     it "converts at the binding: the annotated type wins, not the RHS":
@@ -87,8 +84,7 @@ describe "annotated local with an f64 initializer":
 
 describe "interpreter and JIT agree on annotated float initializers":
     it "prints identical output under both execution modes":
-        val (oi, rci) = run_src("p", PROBE, "interpreter")
-        val (oj, rcj) = run_src("p", PROBE, "jit")
-        expect(rci).to_equal(0)
-        expect(rcj).to_equal(0)
+        val oi = run_src("p", PROBE, "interpreter")
+        val oj = run_src("p", PROBE, "jit")
+        expect(oi.trim()).to_equal("10\n2\n7\n-7\n127\n7\n255")
         expect(oi).to_equal(oj)

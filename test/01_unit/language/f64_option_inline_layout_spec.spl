@@ -23,7 +23,8 @@
 # - memory: peak RSS after 4e7 `Some` + `??` + `.unwrap()` iterations must not
 #   exceed the peak after 2e6 by 64 MB (it grew by 1.85 GB before the fix).
 use std.spec
-use std.io_runtime.{process_run, file_write, dir_create_all, env_get, env_set_process, env_remove_process, file_exists}
+use std.io_runtime.{env_get, file_exists}
+use test.helpers.strict_backend_mode_probe.{run_strict_backend_probe}
 
 val CARRIERS = """extern fn spl_f64_to_bits(value: f64) -> i64
 extern fn spl_bits_to_f64(bits: i64) -> f64
@@ -307,19 +308,7 @@ fn main():
     print("scope a={a} b={b} k={k ?? -2.0} t={t}")
 """
 
-fn _temp_dir() -> text:
-    for key in ["TEMP", "TMPDIR", "TMP"]:
-        val v = env_get(key)
-        if v != "":
-            return v
-    "/tmp"
-
-fn work_dir() -> text:
-    val dir = _temp_dir() + "/simple-spec-f64-option-inline"
-    dir_create_all(dir)
-    dir
-
-fn _seed_binary() -> text:
+fn simple_binary() -> text:
     for key in ["SIMPLE_BIN", "SIMPLE_BINARY"]:
         val v = env_get(key)
         if v != "" and file_exists(v):
@@ -329,30 +318,8 @@ fn _seed_binary() -> text:
             return candidate
     "bin/simple"
 
-fn _restore_env(key: text, prev: text):
-    if prev != "":
-        env_set_process(key, prev)
-    else:
-        env_remove_process(key)
-
 fn run_fixture(name: text, source: text, mode: text) -> (text, i64):
-    val path = work_dir() + "/" + name + "_" + mode + ".spl"
-    assert_true(file_write(path, source))
-    val prev_mode = env_get("SIMPLE_EXECUTION_MODE")
-    val prev_strict = env_get("SIMPLE_JIT_STRICT")
-    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING")
-    val prev_to = env_get("SIMPLE_TIMEOUT_SECONDS")
-    env_set_process("SIMPLE_EXECUTION_MODE", mode)
-    if mode == "jit":
-        env_set_process("SIMPLE_JIT_STRICT", "1")
-    env_set_process("SIMPLE_RUST_SEED_WARNING", "0")
-    env_set_process("SIMPLE_TIMEOUT_SECONDS", "0")
-    val ran = process_run(_seed_binary(), ["run", path])
-    _restore_env("SIMPLE_EXECUTION_MODE", prev_mode)
-    _restore_env("SIMPLE_JIT_STRICT", prev_strict)
-    _restore_env("SIMPLE_RUST_SEED_WARNING", prev_warn)
-    _restore_env("SIMPLE_TIMEOUT_SECONDS", prev_to)
-    (ran[0].trim(), ran[2])
+    run_strict_backend_probe(simple_binary(), name, source, mode)
 
 describe "typed f64? inline (tag, bits) layout":
     it "keeps exact bits through every carrier on the JIT, including the nil-word denormal":
@@ -361,7 +328,7 @@ describe "typed f64? inline (tag, bits) layout":
         assert_equal(out, "mismatch 0 nilword 0")
 
     it "keeps exact bits through every carrier in the interpreter":
-        val (out, rc) = run_fixture("carriers", CARRIERS, "interpret")
+        val (out, rc) = run_fixture("carriers", CARRIERS, "interpreter")
         assert_equal(rc, 0)
         assert_equal(out, "mismatch 0 nilword 0")
 
