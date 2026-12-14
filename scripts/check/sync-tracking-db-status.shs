@@ -24,7 +24,9 @@
 # TODO SIDE (doc/08_tracking/todo/todo_db.sdn)
 #   todo-scan is broken (segfaults after DB write and renumbers ids -- see
 #   doc/08_tracking/bug/todo_scan_segfaults_after_db_write_and_renumbers_ids_2026-09-12.md)
-#   so it cannot be used to re-derive this db. For every row: if the row's
+#   so it cannot be used to re-derive this db. Directory scopes and tasks
+#   linked to open bugs are curated work. Keep them even without a marker.
+#   For the remaining rows, if the row's
 #   `file` no longer exists, or exists but no longer contains the row's
 #   `description` text anywhere in it, the marker is gone -> set status
 #   `closed`. A row whose marker is still present is left untouched even if
@@ -108,7 +110,8 @@ bug_rows() {
 # task's own (see header comment).
 doc_classes() {
     _dir="$1"; _dbfile="$2"
-    awk -v dir="$_dir" -v dbfile="$_dbfile" '
+    find "$_dir" -maxdepth 1 -name '*.md' -print >"$3" || return 1
+    awk -v paths="$3" -v dbfile="$_dbfile" '
     function normdoc2(s) {
         if (s ~ /^RESOLVED/)     return "fixed"
         if (s ~ /^FIXED/)        return "fixed"
@@ -122,7 +125,7 @@ doc_classes() {
     }
     BEGIN {
         tbl = ""
-        while ((getline line < dbfile) > 0) {
+        while ((db_rc = (getline line < dbfile)) > 0) {
             if (line ~ /^[a-z_]+ \|/) { split(line, h, " "); tbl = h[1]; continue }
             if (line !~ /^    [A-Za-z0-9_.\-]+,/) continue
             if (tbl != "bugs" && tbl != "bugs_active") continue
@@ -130,10 +133,9 @@ doc_classes() {
             id = f[1]; gsub(/^[ \t]+|[ \t]+$/, "", id)
             haverow[id] = 1
         }
+        if (db_rc < 0) exit 2
         close(dbfile)
-
-        cmd = "ls -1 \"" dir "\"/*.md 2>/dev/null"
-        while ((cmd | getline path) > 0) {
+        while ((path_rc = (getline path < paths)) > 0) {
             base = path; sub(/^.*\//, "", base)
             if (base == "recent_bugs.md" || base ~ /^triage_/ || base ~ /^bug_report/) continue
             id = base; sub(/\.md$/, "", id)
@@ -141,7 +143,7 @@ doc_classes() {
 
             found = 0; val = ""; generated = 0
             n = 0
-            while ((getline l < path) > 0) {
+            while ((doc_rc = (getline l < path)) > 0) {
                 n++
                 if (n <= 6 && l ~ /\*\*Generated:\*\*|^Generated:/) { generated = 1; break }
                 if (!found &&
@@ -153,25 +155,31 @@ doc_classes() {
                     found = n
                 }
             }
+            if (doc_rc < 0) exit 2
             close(path)
             if (generated) continue
             if (!found) continue
             cls = normdoc2(val)
             printf "%s\t%s\n", id, cls
         }
-        close(cmd)
+        if (path_rc < 0) exit 2
+        close(paths)
     }'
 }
 
 # db -> "lineno\tid\tstatus\tfile\tdescription\tsrcline" for every row of
 # `todos`. Quote-aware split: description commonly contains embedded commas.
 todo_rows() {
-    awk '
+    awk -v bugs="${2:-}" '
     function qsplit(line, arr,    i, c, field, n, inquote, L) {
         n = 0; field = ""; inquote = 0; L = length(line)
         for (i = 1; i <= L; i++) {
             c = substr(line, i, 1)
             if (inquote) {
+                if (c == "\\" && i < L && substr(line,i+1,1) ~ /[\\"]/) {
+                    field = field substr(line,++i,1)
+                    continue
+                }
                 if (c == "\"") {
                     if (substr(line, i + 1, 1) == "\"") { field = field "\""; i++ }
                     else inquote = 0
@@ -183,35 +191,49 @@ todo_rows() {
             }
         }
         n++; arr[n] = field
-        return n
+        return inquote ? 0 : n
     }
-    BEGIN { tbl = "" }
+    BEGIN {
+        tbl = ""
+        if (bugs != "") {
+            while ((rc = (getline row < bugs)) > 0) {
+                split(row, b, "\t")
+                if (b[3] == "open") active[b[2]]=1
+            }
+            if (rc < 0) exit 2
+            close(bugs)
+        }
+    }
     {
         line = $0
         if (line ~ /^[a-z_]+ \|/) { split(line, h, " "); tbl = h[1]; next }
         if (tbl != "todos") next
         if (line !~ /^    [0-9]+,/) next
         m = qsplit(line, f)
-        if (m < 11) next
+        if (m != 11) exit 2
+        issue = f[8]; gsub(/^[ \t]+|[ \t]+$/, "", issue)
         id = f[1];   gsub(/^[ \t]+|[ \t]+$/, "", id)
         desc = f[5]; gsub(/^[ \t]+|[ \t]+$/, "", desc); gsub(/\t/, " ", desc)
         file = f[6]; gsub(/^[ \t]+|[ \t]+$/, "", file)
         srcline = f[7]; gsub(/^[ \t]+|[ \t]+$/, "", srcline)
         st = f[10];  gsub(/^[ \t]+|[ \t]+$/, "", st)
-        printf "%d\t%s\t%s\t%s\t%s\t%s\n", NR, id, st, file, desc, srcline
+        printf "%d\t%s\t%s\t%d\t%s\t%s\t%s\n", NR, id, st, (issue in active), file, desc, srcline
     }' "$1"
 }
 
 # root -> stream of "CHECKED\t1" and "CHANGE\t<db>\t<id>\t<old>\t<new>\t<lineno>"
-compute_bug_changes() {
+compute_bug_changes() (
     _root="$1"
     _bugdb="$2"
     _bugdir="$_root/doc/08_tracking/bug"
-    _clstmp=$(mktemp) || return 1
-    doc_classes "$_bugdir" "$_bugdb" > "$_clstmp"
-    bug_rows "$_bugdb" | awk -F'\t' -v clsfile="$_clstmp" '
+    scan=$(mktemp -d) || return 1
+    trap 'rm -rf "$scan"' EXIT
+    doc_classes "$_bugdir" "$_bugdb" "$scan/docs" >"$scan/classes" || return 1
+    bug_rows "$_bugdb" >"$scan/rows" || return 1
+    awk -F'\t' -v clsfile="$scan/classes" '
     BEGIN {
-        while ((getline p < clsfile) > 0) { split(p, kv, "\t"); cls[kv[1]] = kv[2] }
+        while ((rc = (getline p < clsfile)) > 0) { split(p, kv, "\t"); cls[kv[1]] = kv[2] }
+        if (rc < 0) exit 2
         close(clsfile)
     }
     {
@@ -222,30 +244,50 @@ compute_bug_changes() {
         if (c != "fixed" && c != "closed") next
         if (c == st) next
         printf "CHANGE\tdoc/08_tracking/bug/bug_db.sdn\t%s\t%s\t%s\t%s\n", id, st, c, $1
-    }'
-    rm -f "$_clstmp"
-}
+    }' "$scan/rows"
+)
 
 # root -> same stream shape, for todo_db.sdn
-compute_todo_changes() {
+# A non-match is ordinary. A failed read cannot establish marker absence.
+marker_present() {
+    grep -F -- "$1" "$2" >/dev/null
+}
+
+compute_todo_changes() (
     _root="$1"
     _tododb="$_root/doc/08_tracking/todo/todo_db.sdn"
-    todo_rows "$_tododb" | while IFS="$(printf '\t')" read -r lineno id st file desc srcline; do
+    scan=$(mktemp -d) || return 1
+    trap 'rm -rf "$scan"' EXIT
+    bug_rows "$2" >"$scan/bugs" || return 1
+    todo_rows "$_tododb" "$scan/bugs" >"$scan/rows" || return 1
+    while IFS="$(printf '\t')" read -r lineno id st linked file desc srcline; do
         [ -n "${lineno:-}" ] || continue
         echo "CHECKED	1"
+        [ "$linked" != 1 ] || continue
         [ -n "$desc" ] || continue
         target="$_root/$file"
         gone=0
+        # Some curated rows point at a directory, with no literal marker.
+        if [ -d "$target" ]; then continue; fi
         if [ ! -f "$target" ]; then
+            parent=$target
+            while [ ! -e "$parent" ]; do
+                [ ! -L "$parent" ] && [ "$parent" != "$_root" ] || return 1
+                parent=${parent%/*}
+            done
+            [ -d "$parent" ] && [ -x "$parent" ] && [ -r "$parent" ] || return 1
             gone=1
         else
             found=0
-            grep -qF -- "$desc" "$target" 2>/dev/null && found=1
+            if marker_present "$desc" "$target"; then found=1
+            else [ "$?" -eq 1 ] || return 1
+            fi
             if [ "$found" -eq 0 ]; then
                 # quote-style drift (`'"`` interchanged) must not read as "gone".
-                ndesc=$(printf '%s' "$desc" | tr "\"'\`" "QQQ")
-                if tr "\"'\`" "QQQ" < "$target" | grep -qF -- "$ndesc" 2>/dev/null; then
-                    found=1
+                ndesc=$(printf '%s' "$desc" | tr "\"'\`" "QQQ") || return 1
+                tr "\"'\`" "QQQ" <"$target" >"$scan/normalized" || return 1
+                if marker_present "$ndesc" "$scan/normalized"; then found=1
+                else [ "$?" -eq 1 ] || return 1
                 fi
             fi
             if [ "$found" -eq 0 ]; then
@@ -253,9 +295,11 @@ compute_todo_changes() {
                 # staying open; its leading "(tag)" (e.g. "(sosix A5)") is the
                 # stable anchor across rewordings, so a hit on just the tag
                 # also counts as "still present" (never as "still absent").
-                tag=$(printf '%s' "$desc" | sed -n 's/^(\([^)]*\)).*/(\1)/p')
-                if [ -n "$tag" ] && grep -qF -- "$tag" "$target" 2>/dev/null; then
-                    found=1
+                tag=$(printf '%s' "$desc" | sed -n 's/^(\([^)]*\)).*/(\1)/p') || return 1
+                if [ -n "$tag" ]; then
+                    if marker_present "$tag" "$target"; then found=1
+                    else [ "$?" -eq 1 ] || return 1
+                    fi
                 fi
             fi
             if [ "$found" -eq 0 ] && [ "$srcline" = "1" ]; then
@@ -275,8 +319,8 @@ compute_todo_changes() {
         if [ "$gone" -eq 1 ] && [ "$st" != "closed" ]; then
             printf 'CHANGE\tdoc/08_tracking/todo/todo_db.sdn\t%s\t%s\tclosed\t%s\n' "$id" "$st" "$lineno"
         fi
-    done
-}
+    done <"$scan/rows"
+)
 
 # dbfile, fieldnum(1-based), changes-tsv(db\tid\told\tnew\tlineno lines) -> rewrite in place
 apply_changes_to_db() {
@@ -290,6 +334,7 @@ apply_changes_to_db() {
             inquote = 0; fieldidx = 1; start = 1; L = length(line)
             for (i = 1; i <= L; i++) {
                 c = substr(line, i, 1)
+                if (inquote && c == "\\" && i < L && substr(line,i+1,1) ~ /[\\"]/) { i++; continue }
                 if (c == "\"") { inquote = !inquote; continue }
                 if (!inquote && c == ",") {
                     starts[fieldidx] = start; ends[fieldidx] = i - 1
@@ -307,7 +352,8 @@ apply_changes_to_db() {
             return pre lead newval post
         }
         BEGIN {
-            while ((getline p < pairsfile) > 0) { split(p, kv, "\t"); newst[kv[1] + 0] = kv[2] }
+            while ((rc = (getline p < pairsfile)) > 0) { split(p, kv, "\t"); newst[kv[1] + 0] = kv[2] }
+            if (rc < 0) exit 2
             close(pairsfile)
         }
         { if ((NR in newst)) print replace_field($0, fieldnum + 0, newst[NR]); else print $0 }
@@ -358,14 +404,15 @@ run_sync() (
 
     _bugout=$(compute_bug_changes "$_root" "$_bugdb") ||
         { echo "ERROR — could not compute bug changes"; return 2; }
-    _todoout=$(compute_todo_changes "$_root")
+    _todoout=$(compute_todo_changes "$_root" "$_bugdb") ||
+        { echo "ERROR — could not compute TODO changes"; return 2; }
 
-    _bug_checked=$(printf '%s\n' "$_bugout" | grep -c '^CHECKED\b')
-    _todo_checked=$(printf '%s\n' "$_todoout" | grep -c '^CHECKED\b')
-    _bug_changes=$(printf '%s\n' "$_bugout" | grep '^CHANGE\b' | cut -f2-)
-    _todo_changes=$(printf '%s\n' "$_todoout" | grep '^CHANGE\b' | cut -f2-)
-    _bug_change_n=$(printf '%s\n' "$_bug_changes" | grep -c '^doc/')
-    _todo_change_n=$(printf '%s\n' "$_todo_changes" | grep -c '^doc/')
+    _bug_checked=$(printf '%s\n' "$_bugout" | awk '/^CHECKED\t/ {n++} END {print n+0}') || return 2
+    _todo_checked=$(printf '%s\n' "$_todoout" | awk '/^CHECKED\t/ {n++} END {print n+0}') || return 2
+    _bug_changes=$(printf '%s\n' "$_bugout" | awk 'sub(/^CHANGE\t/, "")') || return 2
+    _todo_changes=$(printf '%s\n' "$_todoout" | awk 'sub(/^CHANGE\t/, "")') || return 2
+    _bug_change_n=$(printf '%s\n' "$_bug_changes" | awk 'NF {n++} END {print n+0}') || return 2
+    _todo_change_n=$(printf '%s\n' "$_todo_changes" | awk 'NF {n++} END {print n+0}') || return 2
 
     _checked=$((_bug_checked + _todo_checked))
     _changed=$((_bug_change_n + _todo_change_n))
@@ -485,8 +532,9 @@ EOF
     cat > "$_t/doc/08_tracking/todo/todo_db.sdn" <<'EOF'
 todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|
     0, TODO, general, P3, "marker still present, with a comma", src/x.spl, 1, , "", open, true
-    1, TODO, general, P3, "marker is gone now", src/y.spl, 2, , "", open, true
+    1, TODO, general, P3, "marker \"is gone, now", src/y.spl, 2, , "", open, true
     2, TODO, general, P3, "already closed marker gone", src/z.spl, 3, , "", closed, true
+    4, TODO, general, P2, "curated, missing source", src/missing.spl, 9, bug_c, "", blocked, true
     3, TODO, general, P3, "curated backlog note reworded in place, not literal", src/w.spl, 1, , "", open, true
 EOF
     printf 'let a = 1 # TODO: marker still present, with a comma\n' > "$_t/src/x.spl"
@@ -498,7 +546,7 @@ EOF
     _dryout=$(run_sync "$_t" "dry-run"); _dryrc=$?
     _verdict=$(printf '%s\n' "$_dryout" | tail -1)
     case "$_verdict" in
-        'PASS — 12 row(s) checked, 8 changed') ;;
+        'PASS — 13 row(s) checked, 8 changed') ;;
         *) echo "selftest FAIL: dry-run verdict = $_verdict"; _fails=$((_fails + 1)) ;;
     esac
     for want in \
@@ -521,6 +569,57 @@ EOF
     printf '%s\n' "$_dryout" | grep -qF 'todo_db.sdn	3	' && { echo "selftest FAIL: dry-run touched todo row 3 (line=1 reworded-in-place, no reliable anchor)"; _fails=$((_fails + 1)); }
     if ! cmp -s "$_t/doc/08_tracking/bug/bug_db.sdn" "$_t/doc/08_tracking/bug/bug_db.sdn"; then :; fi
     grep -q '^    bug_a, P1, open,' "$_t/doc/08_tracking/bug/bug_db.sdn" || { echo "selftest FAIL: dry-run mutated bug_db.sdn"; _fails=$((_fails + 1)); }
+
+    # Directory references are curated scopes, never deleted source files.
+    _dir_changes=$(
+        todo_rows() { printf '1\t99\topen\t0\tsrc\tdirectory scope\t1\n'; }
+        compute_todo_changes "$_t" "$_t/doc/08_tracking/bug/bug_db.sdn"
+    ) || _fails=$((_fails + 1))
+    [ "$_dir_changes" = "$(printf 'CHECKED\t1')" ] || {
+        echo 'selftest FAIL: existing directory marked gone'; _fails=$((_fails + 1))
+    }
+
+    # Each reader can produce an actionable row before failing. The other DB
+    # must stay untouched too, even when all of its rows were read successfully.
+    for _reader in bug_rows todo_rows find marker_present; do
+        _partial="$_t/partial-$_reader"
+        mkdir "$_partial" && cp -R "$_t/doc" "$_t/src" "$_partial" || {
+            echo "selftest FAIL: cannot initialize $_reader failure fixture"
+            _fails=$((_fails + 1))
+            continue
+        }
+        _partial_out=$(
+            case "$_reader" in
+                bug_rows)
+                    bug_rows() {
+                        awk '/^    bug_a,/ { print NR "\tbug_a\topen"; exit }' "$1"
+                        return 7
+                    }
+                    ;;
+                todo_rows)
+                    todo_rows() {
+                        awk '/^    1, TODO,/ { print NR "\t1\topen\t0\tsrc/y.spl\tmarker is gone now\t2"; exit }' "$1"
+                        return 7
+                    }
+                    ;;
+                find)
+                    find() { printf '%s/bug_a.md\n' "$1"; return 7; }
+                    ;;
+                marker_present)
+                    marker_present() { return 2; }
+                    ;;
+            esac
+            run_sync "$_partial" apply
+        ); _partial_rc=$?
+        if [ "$_partial_rc" -ne 2 ] || printf '%s\n' "$_partial_out" | grep -q '^PASS'; then
+            echo "selftest FAIL: partial $_reader output returned $_partial_rc ($_partial_out)"
+            _fails=$((_fails + 1))
+        fi
+        if ! diff -r "$_t/doc/08_tracking" "$_partial/doc/08_tracking" >/dev/null; then
+            echo "selftest FAIL: partial $_reader output changed tracking files"
+            _fails=$((_fails + 1))
+        fi
+    done
 
     # Larger than a Linux single argument. Verify the last row and a mismatch.
     large_rows() { awk 'BEGIN { for (i=1;i<=12000;i++) print i "\t" i "\topen" }'; }
@@ -570,7 +669,7 @@ EOF
     _applyout=$(run_sync "$_t" "apply"); _applyrc=$?
     _averdict=$(printf '%s\n' "$_applyout" | tail -1)
     case "$_averdict" in
-        'PASS — 12 row(s) checked, 8 changed') ;;
+        'PASS — 13 row(s) checked, 8 changed') ;;
         *) echo "selftest FAIL: apply verdict = $_averdict"; _fails=$((_fails + 1)) ;;
     esac
 
@@ -599,10 +698,11 @@ EOF
     check_todo 1 closed
     check_todo 2 closed
     check_todo 3 open
+    check_todo 4 blocked
 
     # ids stable: same id set, same count of data rows, nothing renumbered
     _idcount=$(printf '%s\n' "$_newtodorows" | grep -c '.')
-    [ "$_idcount" -eq 4 ] || { echo "selftest FAIL: todo row count changed to $_idcount"; _fails=$((_fails + 1)); }
+    [ "$_idcount" -eq 5 ] || { echo "selftest FAIL: todo row count changed to $_idcount"; _fails=$((_fails + 1)); }
 
     # reseal: bug_db.sdn must now verify against its .csm sidecar and carry no header; todo_db.sdn stays unstamped
     _bdb="$_t/doc/08_tracking/bug/bug_db.sdn"
@@ -616,7 +716,7 @@ EOF
     _applyout2=$(run_sync "$_t" "apply")
     _averdict2=$(printf '%s\n' "$_applyout2" | tail -1)
     case "$_averdict2" in
-        'PASS — 12 row(s) checked, 0 changed') ;;
+        'PASS — 13 row(s) checked, 0 changed') ;;
         *) echo "selftest FAIL: second apply not idempotent: $_averdict2"; _fails=$((_fails + 1)) ;;
     esac
 
