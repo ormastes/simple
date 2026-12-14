@@ -714,6 +714,16 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_aes_rcon", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_aes128_encrypt_block_into", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_tls13_aes128_gcm_encrypt", &[I64, I64, I64, I64], &[I64]),
+    // Native feature probes return C bool. The profile name is a tagged RuntimeValue.
+    RuntimeFuncSpec::new("rt_simd_has_sse", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_simd_has_avx", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_simd_has_avx2", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_simd_has_neon", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_simd_has_rvv", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_simd_detect_profile", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_simd_profile_name", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_simd_engine2d_neon_hits", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_simd_engine2d_neon_reset", &[], &[I64]),
     // =========================================================================
     // SIMD AES round intrinsics (Vec16u8 -> Vec16u8, RuntimeValue handles)
     // =========================================================================
@@ -3218,6 +3228,25 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simd_queries_preserve_native_return_widths() {
+        for (name, result) in [
+            ("rt_simd_has_sse", I8),
+            ("rt_simd_has_avx", I8),
+            ("rt_simd_has_avx2", I8),
+            ("rt_simd_has_neon", I8),
+            ("rt_simd_has_rvv", I8),
+            ("rt_simd_detect_profile", I64),
+            ("rt_simd_profile_name", I64),
+            ("rt_simd_engine2d_neon_hits", I64),
+            ("rt_simd_engine2d_neon_reset", I64),
+        ] {
+            let spec = spec_for(name).unwrap_or_else(|| panic!("missing contract for {name}"));
+            assert!(spec.params.is_empty(), "{name}");
+            assert_eq!(spec.returns, [result], "{name}");
+        }
+    }
 
     #[test]
     fn linux_owner_machine_signatures_preserve_all_ptr_len_pairs() {
