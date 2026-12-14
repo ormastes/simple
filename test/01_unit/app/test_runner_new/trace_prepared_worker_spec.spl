@@ -54,3 +54,25 @@ describe "Prepared worker provenance":
         expect(owner.record_trace_case_events(plan.run_id, path, worker_observation(digest, digest)).is_err()).to_equal(true)
         expect(owner.record_trace_case_events(plan.run_id, path, worker_observation(digest, source)).is_ok()).to_equal(true)
         dir_remove_all(dir)
+
+    it "preserves the original worker source hash across restart and source replacement":
+        val dir = "target/trace-resume-source-hash"
+        dir_remove_all(dir)
+        dir_create_all(dir)
+        val base = dir + "/test_db"
+        val path = dir + "/work_spec.spl"
+        file_write(path, "original")
+        val original = file_hash_sha256_or_empty(path)
+        val digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        var owner = RunnerTestDb(db: TestDatabaseExtended.create(base + ".sdn"), current_run_id: "")
+        val request = TraceRunRequest(subject_id: "subject", configuration_id: "config", expectation_id: "expect", binary_id: "worker-sha256:" + digest, cases: [
+            TracePlannedCase(case_id: "case", test_path: path, case_name: "work", test_definition_id: "def", lane_id: "lane")])
+        val plan = owner.prepare_trace_request(request).unwrap()
+        file_write(path, "replacement")
+        val changed = file_hash_sha256_or_empty(path)
+        expect(original == changed).to_equal(false)
+        var resumed = RunnerTestDb.resume_trace_owner(plan.run_id, false, base).unwrap()
+        expect(resumed.record_trace_case_events(plan.run_id, path, worker_observation(digest, changed)).is_err()).to_equal(true)
+        expect(resumed.record_trace_case_events(plan.run_id, path, worker_observation(digest)).is_err()).to_equal(true)
+        expect(resumed.record_trace_case_events(plan.run_id, path, worker_observation(digest, original)).is_ok()).to_equal(true)
+        dir_remove_all(dir)
