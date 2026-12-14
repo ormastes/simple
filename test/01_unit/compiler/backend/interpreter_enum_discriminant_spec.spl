@@ -64,3 +64,48 @@ describe "HIR interpreter runtime enum discriminants":
             "fn main() -> i64:\n" +
             "    10 * rt_enum_discriminant(Level.Base) + rt_enum_discriminant(Level.Next)\n"
         expect(interpret_discriminant(source)).to_equal("int:78")
+
+    it "reads a single payload without a tuple wrapper":
+        val source = "extern fn rt_enum_payload(value: Item) -> i64?\n" +
+            "enum Item:\n    Empty\n    One(i64)\n\n" +
+            "fn main() -> i64:\n" +
+            "    if val unused = rt_enum_payload(Item.Empty): return -2\n" +
+            "    if val n = rt_enum_payload(Item.One(37)): return n\n" +
+            "    return -1\n"
+        expect(interpret_discriminant(source)).to_equal("int:37")
+
+    it "reads positional fields by index through the compiler tuple ABI":
+        val source = "extern fn rt_enum_payload<T>(value: T) -> i64\n" +
+            "extern fn rt_tuple_get<T>(tuple: i64, index: i64) -> T?\n" +
+            "enum Item:\n    Pair(i64, i64)\n\n" +
+            "fn main() -> i64:\n" +
+            "    val pair = rt_enum_payload(Item.Pair(4, 9))\n" +
+            "    if val bad = rt_tuple_get<i64>(pair, -1): return -2\n" +
+            "    if val bad = rt_tuple_get<i64>(pair, 2): return -3\n" +
+            "    if val a = rt_tuple_get<i64>(pair, 0):\n" +
+            "        if val b = rt_tuple_get<i64>(pair, 1): return 10 * a + b\n" +
+            "    return -1\n"
+        expect(interpret_discriminant(source)).to_equal("int:49")
+
+    it "projects active wrapper values and treats non-enums as absent":
+        val source = "extern fn rt_enum_payload<T>(value: T) -> i64?\n" +
+            "fn main() -> i64:\n" +
+            "    val present: i64? = Some(5)\n" +
+            "    val absent: i64? = None\n" +
+            "    val failed: Result<i64, i64> = Err(8)\n" +
+            "    val success: Result<i64, i64> = Ok(3)\n" +
+            "    if val bad = rt_enum_payload(77): return -2\n" +
+            "    if val bad = rt_enum_payload(absent): return -3\n" +
+            "    if val a = rt_enum_payload(present):\n" +
+            "        if val b = rt_enum_payload(failed):\n" +
+            "            if val c = rt_enum_payload(success): return 100 * a + 10 * b + c\n" +
+            "    return -1\n"
+        expect(interpret_discriminant(source)).to_equal("int:583")
+
+    it "reads array slots and refuses a non-tuple":
+        val source = "extern fn rt_tuple_get<T>(tuple: T, index: i64) -> i64?\n" +
+            "fn main() -> i64:\n" +
+            "    if val bad = rt_tuple_get(45, 0): return -2\n" +
+            "    if val n = rt_tuple_get([11, 12], 1): return n\n" +
+            "    return -1\n"
+        expect(interpret_discriminant(source)).to_equal("int:12")
