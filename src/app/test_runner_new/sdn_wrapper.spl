@@ -9,7 +9,7 @@
 # This transport is not provenance admission or proof of test/source closure.
 use app.io.cli_ops.{cli_current_exe_path}
 use app.io.env_ops.{cwd, env_get, env_vars}
-use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args, project_sdn_trace_worker_argv}
 use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
 use app.test_runner_new.sdn_worker_protocol.{TestRunnerSdnMessage, validate_test_runner_sdn_message}
 use app.test_runner_new.trace_execution_config.{TraceExecutionConfigCapture, verify_trace_worker_binding}
@@ -294,8 +294,6 @@ fn _sdn_run(args: [text], prepared: SdnPreparedTraceDispatch? = None) -> TestSdn
         val requested = parse_test_args(parsed.unwrap().forwarded_args)
         if paths.len() != 1 or requested.paths.len() != 1 or requested.path != paths[0]:
             return test_sdn_failure_frame("SDN trace worker source argument differs from the prepared path", -1)
-        val binding = verify_trace_worker_binding(trace.capture, trace.plan.configuration_id, environment.unwrap(), directory, [binary] + args)
-        if binding.is_err(): return test_sdn_failure_frame(binding.unwrap_err(), -1)
     val created = secure_temp_dir(parent, "simple-test-sdn")
     if created.is_err(): return test_sdn_failure_frame("SDN worker private temporary directory creation failed", -1)
     val owned_directory = created.unwrap()
@@ -308,6 +306,15 @@ fn _sdn_run(args: [text], prepared: SdnPreparedTraceDispatch? = None) -> TestSdn
         val _removed_file = file_remove(result_path)
         val _removed_directory = dir_remove(owned_directory, false)
         return test_sdn_failure_frame("SDN worker complete argv exceeds its framing bounds", -1)
+    if val trace = prepared:
+        val projected = project_sdn_trace_worker_argv([binary] + worker_args.unwrap(), result_path, true)
+        val binding = match projected:
+            case Err(problem): Err(problem)
+            case Ok(argv): verify_trace_worker_binding(trace.capture, trace.plan.configuration_id, environment.unwrap(), directory, argv)
+        if binding.is_err():
+            val _removed_file = file_remove(result_path)
+            val _removed_directory = dir_remove(owned_directory, false)
+            return test_sdn_failure_frame(binding.unwrap_err(), -1)
     val capture = if val trace = prepared:
         _sdn_launch(trace.worker, binary, directory, worker_args.unwrap(), environment.unwrap(), provider.capability_bits)
     else:
