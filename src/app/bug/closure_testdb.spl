@@ -171,6 +171,16 @@ fn _load_one_run(owner: RunnerTestDb, run_id: TestRunId, phase: BugRunPhaseV1, p
 
 pub fn bug_closure_load_testdb_runs_v1(owner: RunnerTestDb, pre_fix_run: TestRunId?, post_fix_run: TestRunId?) -> Result<BugTestDbRunLoadV1, TestQueryError>:
     """Read-only extraction of pre-fix and post-fix BugTestRunV1 rows from an open RunnerTestDb."""
+    var selected: [TestRunId] = []
+    match post_fix_run:
+        case Some(id): selected.push(id)
+        case None: pass
+    bug_closure_load_selected_runs_v1(owner, pre_fix_run, selected)
+
+# Each frozen worker executes one file. Load its siblings through the same
+# database snapshot and reject competing verdicts for any file/backend.
+pub fn bug_closure_load_selected_runs_v1(owner: RunnerTestDb, pre_fix_run: TestRunId?,
+        post_fix_runs: [TestRunId]) -> Result<BugTestDbRunLoadV1, TestQueryError>:
     var runs: [BugTestRunV1] = []
     var notes: [text] = []
     match pre_fix_run:
@@ -179,15 +189,35 @@ pub fn bug_closure_load_testdb_runs_v1(owner: RunnerTestDb, pre_fix_run: TestRun
             for r in loaded.runs: runs.push(r)
             for n in loaded.notes: notes.push(n)
         case None: pass
-    match post_fix_run:
-        case Some(run_id):
-            val loaded = _load_one_run(owner, run_id, BugRunPhaseV1.PostFix, "post_fix")?
-            for r in loaded.runs: runs.push(r)
-            for n in loaded.notes: notes.push(n)
-        case None: pass
+    var post_source = ""
+    var owners: Dict<text, text> = {}
+    var seen: Dict<text, bool> = {}
+    for run_id in post_fix_runs:
+        if seen.contains_key(run_id.value):
+            return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "duplicate post-fix run " + run_id.value))
+        seen[run_id.value] = true
+        val loaded = _load_one_run(owner, run_id, BugRunPhaseV1.PostFix, "post_fix")?
+        if post_fix_runs.len() > 1 and loaded.runs.len() == 0:
+            return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "no usable post-fix evidence for " + run_id.value))
+        for r in loaded.runs:
+            if post_source != "" and post_source != r.source.value:
+                return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "post-fix runs have different source revisions"))
+            post_source = r.source.value
+            # Each projection includes file aggregates as well as named cases.
+            val key = "{r.backend.value.byte_len()}:" + r.backend.value + r.case_id.value
+            if owners.contains_key(key) and owners[key] != run_id.value:
+                return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "overlapping post-fix evidence for " + r.case_id.value))
+            owners[key] = run_id.value
+            runs.push(r)
+        for n in loaded.notes: notes.push(n)
     Ok(BugTestDbRunLoadV1(runs: runs, notes: notes))
 
 pub fn bug_closure_load_testdb_runs_from_path_v1(path: TestDbFilePath, pre_fix_run: TestRunId?, post_fix_run: TestRunId?) -> Result<BugTestDbRunLoadV1, TestQueryError>:
     """Open the TestDB read-only and map the named pre-fix / post-fix runs into BugTestRunV1."""
     val owner = open_test_db_read_only(path)?
     bug_closure_load_testdb_runs_v1(owner, pre_fix_run, post_fix_run)
+
+pub fn bug_closure_load_selected_from_path_v1(path: TestDbFilePath, pre_fix_run: TestRunId?,
+        post_fix_runs: [TestRunId]) -> Result<BugTestDbRunLoadV1, TestQueryError>:
+    val owner = open_test_db_read_only(path)?
+    bug_closure_load_selected_runs_v1(owner, pre_fix_run, post_fix_runs)
