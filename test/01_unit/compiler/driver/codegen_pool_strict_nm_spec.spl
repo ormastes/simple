@@ -1,0 +1,52 @@
+# Strict native tool admission keeps the parallel codegen pool.
+#
+# Regression for bug codegen_pool_serial_under_strict_nm_2026-12-14: the
+# pool refused strict mode because the admitted-nm symbol check only ran in
+# the serial lane, so Stage 2 `compiler_cli_build` compiled 4430 modules one
+# at a time and blew its 4h budget. The nm check now runs on every pooled
+# object before publication; a failing nm keeps the object unpublished.
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read, file_write, env_get, env_set, env_remove_process}
+use compiler.driver.driver_aot_codegen_pool_v1.{
+    _driver_codegen_pool_lane_reason_v1,
+    _driver_codegen_pool_strict_symbol_check_v1,
+    _driver_codegen_pool_publish_object_v1}
+
+describe "codegen pool under strict native tool admission":
+    it "no longer forces the serial lane for the nm symbol check":
+        step("Lane admission no longer names the serial nm lane")
+        val reason = _driver_codegen_pool_lane_reason_v1("llvm", false, true, "")
+        expect(reason.contains("nm symbol check")).to_equal(false)
+        val src = file_read("src/compiler/80.driver/driver_aot_codegen_pool_v1.spl")
+        expect(src.contains("nm symbol check runs in the serial lane")).to_equal(false)
+
+    it "runs the strict nm check before publishing a pooled object":
+        step("Publish gates on the strict symbol check")
+        val src = file_read("src/compiler/80.driver/driver_aot_codegen_pool_v1.spl")
+        expect(src).to_contain("if not _driver_codegen_pool_strict_symbol_check_v1(staged_path, bytes):")
+        expect(src).to_contain("extract_symbols_nm_checked_v1(obj_path)")
+
+    it "passes every object when strict admission is off":
+        val garbage: [u8] = [1, 2, 3, 4, 5]
+        expect(_driver_codegen_pool_strict_symbol_check_v1("/nonexistent/obj.o", garbage)).to_equal(true)
+
+    it "refuses to publish an object the admitted nm cannot vouch for":
+        step("Enable strict admission with an unusable authority")
+        val prev = env_get("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+        env_set("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", "/nonexistent/strict-nm-authority")
+        val staged = "build/tmp_codegen_pool_strict_nm_staged.o"
+        val dest = "build/tmp_codegen_pool_strict_nm_published.o"
+        file_write(staged, "not an object file")
+        val garbage: [u8] = [0x6E, 0x6F, 0x74, 0x20]
+        val checked = _driver_codegen_pool_strict_symbol_check_v1(staged, garbage)
+        val published = _driver_codegen_pool_publish_object_v1(staged, dest)
+        step("LLVM bitcode stays exempt as in the serial lane")
+        val bitcode: [u8] = [0x42, 0x43, 0xC0, 0xDE]
+        val bc_ok = _driver_codegen_pool_strict_symbol_check_v1(staged, bitcode)
+        if prev == "":
+            env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+        else:
+            env_set("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH", prev)
+        expect(checked).to_equal(false)
+        expect(published).to_equal(false)
+        expect(bc_ok).to_equal(true)
