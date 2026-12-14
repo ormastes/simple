@@ -1,0 +1,135 @@
+# @req match_expr_panic_first_arm_drops_result_2026-10-25
+"""
+# Prevention spec: MIR lowering of match expressions with diverging/unit first arms
+
+Verifies that `match` expressions whose first arm calls `panic(...)`, returns
+early (`return`), or evaluates a `Unit` expression do not poison the merge slot
+with `Unit`/`Never` or drop later concrete arms across:
+- scalar matches
+- `Result<Struct, text>` and `Result<i64, text>` enum matches
+- guarded catch-all matches
+- all-unit matches (must emit zero `Const`/`Copy` defs into `Unit` locals)
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val helper_lib_source = "pub struct Adm:\n    id: i64\n    name: text\n\npub fn admit(ok: bool) -> Result<Adm, text>:\n    if not ok:\n        return Err(\"no\")\n    Ok(Adm(id: 7, name: \"ok\"))\n\npub fn admit_i64(ok: bool) -> Result<i64, text>:\n    if not ok:\n        return Err(\"no\")\n    Ok(41)\n"
+
+var last_fn_found = false
+var last_void_word_defs = 0
+var last_value_ret_count = 0
+var last_non_unit_copy_defs = 0
+
+fn analyze_match_mir(body: text, fn_name: text) -> text:
+    val consumer_source = "use lib.data.*\n\n" + body
+    val log = Logger(level: 0)
+    val data_ast = parse_full_frontend(helper_lib_source, "lib/data.spl", "lib.data", log)
+    val consumer_ast = parse_full_frontend(consumer_source, "app/main.spl", "app.main", log)
+    var modules: Dict<text, Module> = {}
+    modules["lib.data"] = data_ast
+    modules["app.main"] = consumer_ast
+    val sources = [
+        SourceFile(path: "lib/data.spl", content: helper_lib_source, module_name: "lib.data"),
+        SourceFile(path: "app/main.spl", content: consumer_source, module_name: "app.main")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var data_lowering = hirlowering_for_module(data_ast.name, surfaces)
+    var consumer_lowering = hirlowering_for_module(consumer_ast.name, surfaces)
+    val data_hir = data_lowering.lower_module(data_ast)
+    val consumer_hir = consumer_lowering.lower_module(consumer_ast)
+    var mir_lowering = MirLowering.new(consumer_hir.symbols)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["data_hir"] = data_hir
+    prescan_mods["consumer_hir"] = consumer_hir
+    mir_lowering.prescan_module_struct_names(prescan_mods, "data_hir")
+    mir_lowering.prescan_module_struct_names(prescan_mods, "consumer_hir")
+    val mir_mod = mir_lowering.lower_module(consumer_hir, [data_hir, consumer_hir])
+    last_fn_found = false
+    last_void_word_defs = 0
+    last_value_ret_count = 0
+    last_non_unit_copy_defs = 0
+    for function in mir_mod.functions.values():
+        if function.name == fn_name or function.name.ends_with("." + fn_name):
+            last_fn_found = true
+            var payloadless_ids: Dict<i64, bool> = {}
+            for local in function.locals:
+                match local.type_.kind:
+                    case MirTypeKind.Unit | MirTypeKind.Never:
+                        payloadless_ids[local.id.id] = true
+                    case _: pass
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Const(dest, _, _):
+                            if payloadless_ids.contains(dest.id):
+                                last_void_word_defs = last_void_word_defs + 1
+                        case MirInstKind.Copy(dest, _):
+                            if payloadless_ids.contains(dest.id):
+                                last_void_word_defs = last_void_word_defs + 1
+                            else:
+                                last_non_unit_copy_defs = last_non_unit_copy_defs + 1
+                        case _: pass
+                match block.terminator:
+                    case MirTerminator.Ret(Some(_)):
+                        last_value_ret_count = last_value_ret_count + 1
+                    case _: pass
+    var errs = ""
+    for e in consumer_lowering.errors:
+        errs = errs + "hir: " + e.message + "\n"
+    for e in mir_lowering.errors:
+        if e.message.starts_with("non-exhaustive enum match on '"):
+            continue
+        errs = errs + "mir: " + e.message + "\n"
+    errs
+
+describe "MIR match lowering with diverging/unit first arms":
+    it "keeps non-Unit result slot for scalar match with panic first arm":
+        val src = "fn scalar_probe(k: i64) -> i64:\n    val n = match k:\n        case 0: panic(\"zero\")\n        case _: k * 10\n    n + 5\n"
+        expect(analyze_match_mir(src, "scalar_probe")).to_equal("")
+        expect(last_fn_found).to_equal(true)
+        expect(last_void_word_defs).to_equal(0)
+        expect(last_non_unit_copy_defs).to_be_greater_than(0)
+        expect(last_value_ret_count).to_be_greater_than(0)
+
+    it "keeps non-Unit result slot for Result<Adm, text> match with panic first arm":
+        val src = "fn struct_probe(ok: bool) -> i64:\n    val a: Adm = match admit(ok):\n        case Err(reason): panic(reason)\n        case Ok(value): value\n    a.id + a.name.len()\n"
+        expect(analyze_match_mir(src, "struct_probe")).to_equal("")
+        expect(last_fn_found).to_equal(true)
+        expect(last_void_word_defs).to_equal(0)
+        expect(last_non_unit_copy_defs).to_be_greater_than(0)
+        expect(last_value_ret_count).to_be_greater_than(0)
+
+    it "keeps non-Unit result slot for Result<i64, text> match with return first arm":
+        val src = "fn return_probe(ok: bool) -> i64:\n    val n = match admit_i64(ok):\n        case Err(_): return -1\n        case Ok(value): value\n    n + 3\n"
+        expect(analyze_match_mir(src, "return_probe")).to_equal("")
+        expect(last_fn_found).to_equal(true)
+        expect(last_void_word_defs).to_equal(0)
+        expect(last_non_unit_copy_defs).to_be_greater_than(0)
+        expect(last_value_ret_count).to_be_greater_than(0)
+
+    it "keeps non-Unit result slot for guarded catch-all match with panic first arm":
+        val src = "fn guarded_probe(k: i64) -> i64:\n    val n = match k:\n        case x if x < 0: panic(\"neg\")\n        case x if x > 10: x + 100\n        case _: k + 50\n    n + 1\n"
+        expect(analyze_match_mir(src, "guarded_probe")).to_equal("")
+        expect(last_fn_found).to_equal(true)
+        expect(last_void_word_defs).to_equal(0)
+        expect(last_non_unit_copy_defs).to_be_greater_than(0)
+        expect(last_value_ret_count).to_be_greater_than(0)
+
+    it "never writes Const or Copy to Unit locals when all match arms are unit":
+        val src = "fn all_unit_probe(ok: bool):\n    match admit_i64(ok):\n        case Err(_): print(\"err\")\n        case Ok(_): print(\"ok\")\n"
+        expect(analyze_match_mir(src, "all_unit_probe")).to_equal("")
+        expect(last_fn_found).to_equal(true)
+        expect(last_void_word_defs).to_equal(0)

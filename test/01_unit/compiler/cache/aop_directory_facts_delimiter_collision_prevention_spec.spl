@@ -1,0 +1,106 @@
+# @req aop_directory_facts_field_collision_2026_11_14
+"""
+# Prevention spec: AOP directory facts v2 byte-framed identity & table roundtrip
+
+Guards against delimiter aliasing (`|`, `\t`, `:`, spaces, and empty fields) in
+`DirectoryJoinPointFactsV1` (`aop-point-fact/v2` and `aop-dir-facts/v2`) and
+verifies lossless encode/decode roundtrip through `directory_join_point_table_v3`.
+"""
+
+# @tag: unit, compiler, cache
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache_contract.aspect_match_shard_v1.*
+use compiler.common.cache_contract.directory_join_point_table_v3.{
+    directory_join_point_table_budget_v3, directory_join_point_table_put_v3,
+    directory_join_point_table_read_v3}
+use compiler.common.cache_contract.physical_tld_v1.{
+    ThreePayloadContractReaderV1, three_payload_contract_budget_v1}
+
+fn make_colliding_facts(scope: text, members: [text], id: text, symbol: text, owner: text, attrs: [text], body: text) -> DirectoryJoinPointFactsV1:
+    val jp = JoinPointFactV1(
+        id: id,
+        kind: "forward",
+        symbol: symbol,
+        attrs: attrs,
+        owner_file: owner,
+        base_body_digest: body
+    )
+    directory_join_point_facts_v1(scope, members, [jp], ["sha256:" + sha256_text("child")], true)
+
+describe "AOP directory facts v2 delimiter collision prevention":
+    it "separates pipe, tab, colon, and space boundary shifts between symbol and owner":
+        val pipe_a = make_colliding_facts("pkg|1", ["c", "b|c"], "mod::p", "a|b", "c", [], "")
+        val pipe_b = make_colliding_facts("pkg|1", ["c", "b|c"], "mod::p", "a", "b|c", [], "")
+        expect(pipe_a.facts_key == pipe_b.facts_key).to_equal(false)
+
+        val tab_a = make_colliding_facts("pkg\t1", ["c", "b\tc"], "mod::t", "a\tb", "c", [], "")
+        val tab_b = make_colliding_facts("pkg\t1", ["c", "b\tc"], "mod::t", "a", "b\tc", [], "")
+        expect(tab_a.facts_key == tab_b.facts_key).to_equal(false)
+
+        val colon_a = make_colliding_facts("pkg:1", ["c", "b:c"], "mod::c", "a:b", "c", [], "")
+        val colon_b = make_colliding_facts("pkg:1", ["c", "b:c"], "mod::c", "a", "b:c", [], "")
+        expect(colon_a.facts_key == colon_b.facts_key).to_equal(false)
+
+        val space_a = make_colliding_facts("pkg 1", ["c", "b c"], "mod::s", "a b", "c", [], "")
+        val space_b = make_colliding_facts("pkg 1", ["c", "b c"], "mod::s", "a", "b c", [], "")
+        expect(space_a.facts_key == space_b.facts_key).to_equal(false)
+
+        val sel = pointcut_selector_parse_v1("a")
+        expect(pointcut_match_identity_v1(sel, pipe_a) == pointcut_match_identity_v1(sel, pipe_b)).to_equal(false)
+        val first = pointcut_match_cache_acquire_v1(pointcut_match_cache_new_v1(), sel, pipe_a)
+        val second = pointcut_match_cache_acquire_v1(first.cache, sel, pipe_b)
+        expect(first.shard.sorted_matching_ids.len()).to_equal(0)
+        expect(second.hit).to_equal(false)
+        expect(second.shard.sorted_matching_ids).to_equal(["mod::p"])
+
+    it "distinguishes attribute boundaries and empty attribute entries":
+        val attr_a = make_colliding_facts("pkg", ["owner.spl"], "mod::a", "sym", "owner.spl", ["a|b", "c"], "")
+        val attr_b = make_colliding_facts("pkg", ["owner.spl"], "mod::a", "sym", "owner.spl", ["a", "b|c"], "")
+        val attr_colon_a = make_colliding_facts("pkg", ["owner.spl"], "mod::a", "sym", "owner.spl", ["a:b", "c"], "")
+        val attr_colon_b = make_colliding_facts("pkg", ["owner.spl"], "mod::a", "sym", "owner.spl", ["a", "b:c"], "")
+        val attr_empty = make_colliding_facts("pkg", ["owner.spl"], "mod::a", "sym", "owner.spl", [], "")
+        val attr_blank = make_colliding_facts("pkg", ["owner.spl"], "mod::a", "sym", "owner.spl", [""], "")
+
+        expect(attr_a.facts_key == attr_b.facts_key).to_equal(false)
+        expect(attr_colon_a.facts_key == attr_colon_b.facts_key).to_equal(false)
+        expect(attr_empty.facts_key == attr_blank.facts_key).to_equal(false)
+
+    it "distinguishes scope and member-file delimiter shifts while ignoring base_body_digest":
+        val m_a = make_colliding_facts("pkg|a", ["b", "c"], "mod::m", "sym", "b", [], "")
+        val m_b = make_colliding_facts("pkg", ["a|b", "c"], "mod::m", "sym", "a|b", [], "")
+        expect(m_a.facts_key == m_b.facts_key).to_equal(false)
+
+        val body_edit = make_colliding_facts("pkg|a", ["b", "c"], "mod::m", "sym", "b", [], "sha256:" + sha256_text("body-v2"))
+        expect(m_a.facts_key).to_equal(body_edit.facts_key)
+
+    it "roundtrips delimiter-colliding fields and empty body digest through table v3":
+        val original = make_colliding_facts(
+            "scope|with:colons\tand spaces",
+            ["dir/a|b:c\td e.spl", "dir/z .spl"],
+            "mod::jp|1:2\t3 ",
+            "sym|a:b\tc d",
+            "dir/a|b:c\td e.spl",
+            ["attr\t3", "attr 4", "attr:1", "attr|2"],
+            ""
+        )
+        val budget = three_payload_contract_budget_v1()
+        expect(directory_join_point_table_budget_v3(original, budget)).to_equal(true)
+        val bytes = directory_join_point_table_put_v3([], original)
+        val reader = ThreePayloadContractReaderV1(
+            data: bytes, offset: 0, ok: true, error: "", retained_text_bytes: 0, retained_items: 0
+        )
+        val decoded = directory_join_point_table_read_v3(reader)
+        expect(reader.ok).to_equal(true)
+        expect(reader.offset).to_equal(bytes.len())
+        expect(decoded.scope_id).to_equal(original.scope_id)
+        expect(decoded.sorted_member_files).to_equal(original.sorted_member_files)
+        expect(decoded.facts_key).to_equal(original.facts_key)
+        expect(directory_facts_key_v1(decoded)).to_equal(original.facts_key)
+        expect(decoded.sorted_join_points.len()).to_equal(1)
+        expect(decoded.sorted_join_points[0].id).to_equal(original.sorted_join_points[0].id)
+        expect(decoded.sorted_join_points[0].symbol).to_equal(original.sorted_join_points[0].symbol)
+        expect(decoded.sorted_join_points[0].owner_file).to_equal(original.sorted_join_points[0].owner_file)
+        expect(decoded.sorted_join_points[0].attrs).to_equal(original.sorted_join_points[0].attrs)
+        expect(decoded.sorted_join_points[0].base_body_digest).to_equal("")

@@ -1,0 +1,153 @@
+# Prevention: bug optional_array_ifval_type_and_nil_constant_2026_10_12.
+# Verifies MIR lowering of ExistsCheck else-arm nil word for [i64]?, [text]?,
+# and [i64]?? without typed Array/Slice Int(3) constants and with nullable
+# Optional(Array) retention on unmarked bindings and outer layers.
+use std.spec
+use compiler.common.config.Logger
+use compiler.common.diagnostics.span.Span
+use compiler.common.dependency.visibility.Visibility
+use compiler.common.driver_core_types.driver_core_compile_options_default
+use compiler.driver.driver_mir_target.driver_mir_target_context
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.frontend.parser_types_expr.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.statements.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.MirLowering
+use compiler.mir.mir_json.{serialize_mir_function}
+
+fn lower_opt_arr_mir(source: text) -> (Dict<text, text>, [text]):
+    val parsed = parse_full_frontend(source, "opt_arr_else_nil.spl", "opt_arr_else_nil", Logger(level: 0))
+    var hir_owner = HirLowering.with_filename("opt_arr_else_nil.spl")
+    val hir = hir_owner.lower_module(parsed)
+    var mir_owner = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = mir_owner.lower_module(hir)
+    var errs: [text] = []
+    for err in hir_owner.errors:
+        errs.push("HIR: " + err.message)
+    for err in mir_owner.errors:
+        errs.push("MIR: " + err.message)
+    var mir_by_fn: Dict<text, text> = {}
+    for function in mir.functions.values():
+        mir_by_fn[function.name] = serialize_mir_function(function)
+    (mir_by_fn, errs)
+
+fn find_opt_arr_fn_mir(mir_by_fn: Dict<text, text>, target: text) -> text:
+    for name in mir_by_fn.keys():
+        if name == target or name.ends_with("." + target):
+            return mir_by_fn[name]
+    ""
+
+fn has_typed_array_or_slice_nil_const(mir_json: text) -> bool:
+    val lbrace = "{"
+    val arr_pat = "\"value\":3,\"type\":" + lbrace + "\"Array\""
+    val slice_pat = "\"value\":3,\"type\":" + lbrace + "\"Slice\""
+    mir_json.contains(arr_pat) or mir_json.contains(slice_pat)
+
+fn has_iter_error(errors: [text]) -> bool:
+    for msg in errors:
+        if msg.contains("for-in over non-array iterables"):
+            return true
+    false
+
+fn describe_hir_type(t: HirType) -> text:
+    match t.kind:
+        case HirTypeKind.Optional(inner):
+            return "Optional(" + describe_hir_type(inner) + ")"
+        case HirTypeKind.Array(elem, _):
+            return "Array(" + describe_hir_type(elem) + ")"
+        case HirTypeKind.Int(_, _):
+            return "Int"
+        case HirTypeKind.Str:
+            return "Str"
+        case _:
+            return "Other"
+
+fn lower_exists_binding_type_shape(input_type: HirType, bind_payload: bool) -> text:
+    val span = Span.empty()
+    var hir = HirLowering.new()
+    hir.symbols.define("input", SymbolKind.Parameter, input_type, span, Visibility.Private, false, nil)
+    val base = Expr(kind: ExprKind.Ident("input"), span: span)
+    val checked = Expr(kind: ExprKind.ExistsCheck(base), span: span)
+    val lowered = hir.lower_hir_stmt(Stmt(kind: StmtKind.Val("items", nil, checked), span: span, bind_optional_payload: bind_payload))
+    if hir.errors.len() > 0:
+        return "hir-errors"
+    match lowered.kind:
+        case HirStmtKind.Let(symbol, annotation, _):
+            val sym_ty = hir.symbols.get_symbol_type_raw(symbol.id)
+            val let_desc = if val ann = annotation: describe_hir_type(ann) else: "none"
+            val sym_desc = if val st = sym_ty: describe_hir_type(st) else: "none"
+            return let_desc + "|" + sym_desc
+        case _:
+            "not-let"
+
+describe "ExistsCheck else-arm nil word and nullable Optional(Array) retention":
+    it "emits raw I64 sentinel 3 instead of typed Array/Slice Int(3) for [i64]?":
+        val src = "fn sum_opt(input: [i64]?) -> i64:\n    if val xs = input:\n        var total = 0\n        for x in xs:\n            total = total + x\n        return total\n    -1\n"
+        val res = lower_opt_arr_mir(src)
+        val mir_by_fn = res.0
+        val errs = res.1
+        expect(errs).to_equal([])
+
+        val fn_mir = find_opt_arr_fn_mir(mir_by_fn, "sum_opt")
+        expect(fn_mir.len()).to_be_greater_than(0)
+        expect(fn_mir).to_contain("exists_check_some")
+        expect(fn_mir).to_contain("exists_check_none")
+        expect(has_typed_array_or_slice_nil_const(fn_mir)).to_equal(false)
+        expect(fn_mir).to_contain("\"value\":3,\"type\":\"I64\"")
+
+    it "emits raw I64 sentinel 3 instead of typed Array/Slice Int(3) for [text]?":
+        val src = "fn count_text_opt(input: [text]?) -> i64:\n    if val ss = input:\n        var n = 0\n        for s in ss:\n            if s != \"\":\n                n = n + 1\n        return n\n    -1\n"
+        val res = lower_opt_arr_mir(src)
+        val mir_by_fn = res.0
+        val errs = res.1
+        expect(errs).to_equal([])
+
+        val fn_mir = find_opt_arr_fn_mir(mir_by_fn, "count_text_opt")
+        expect(fn_mir.len()).to_be_greater_than(0)
+        expect(fn_mir).to_contain("exists_check_some")
+        expect(fn_mir).to_contain("exists_check_none")
+        expect(has_typed_array_or_slice_nil_const(fn_mir)).to_equal(false)
+        expect(fn_mir).to_contain("\"value\":3,\"type\":\"I64\"")
+
+    it "lowers [i64]?? single-layer unwrap without typed Array/Slice Int(3) constants":
+        val src = "fn nested_sum(input: [i64]??) -> i64:\n    if val inner = input:\n        if val xs = inner:\n            var total = 0\n            for x in xs:\n                total = total + x\n            return total\n        return -2\n    -1\n"
+        val res = lower_opt_arr_mir(src)
+        val mir_by_fn = res.0
+        val errs = res.1
+        expect(errs).to_equal([])
+
+        val fn_mir = find_opt_arr_fn_mir(mir_by_fn, "nested_sum")
+        expect(fn_mir.len()).to_be_greater_than(0)
+        expect(fn_mir).to_contain("exists_check_some")
+        expect(fn_mir).to_contain("exists_check_none")
+        expect(has_typed_array_or_slice_nil_const(fn_mir)).to_equal(false)
+        expect(fn_mir).to_contain("\"value\":3,\"type\":\"I64\"")
+
+    it "retains Optional(Array) on unmarked ExistsCheck and single-layer [i64]?? unwrap":
+        val span = Span.empty()
+        val arr_i64 = HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Int(64, true), span: span), nil), span: span)
+        val opt_arr_i64 = HirType(kind: HirTypeKind.Optional(arr_i64), span: span)
+        val nested_opt_arr_i64 = HirType(kind: HirTypeKind.Optional(opt_arr_i64), span: span)
+        val arr_str = HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Str, span: span), nil), span: span)
+        val opt_arr_str = HirType(kind: HirTypeKind.Optional(arr_str), span: span)
+
+        expect(lower_exists_binding_type_shape(opt_arr_i64, false)).to_equal("Optional(Array(Int))|Optional(Array(Int))")
+        expect(lower_exists_binding_type_shape(opt_arr_str, false)).to_equal("Optional(Array(Str))|Optional(Array(Str))")
+        expect(lower_exists_binding_type_shape(opt_arr_i64, true)).to_equal("Array(Int)|Array(Int)")
+        expect(lower_exists_binding_type_shape(nested_opt_arr_i64, false)).to_equal("Optional(Optional(Array(Int)))|Optional(Optional(Array(Int)))")
+        expect(lower_exists_binding_type_shape(nested_opt_arr_i64, true)).to_equal("Optional(Array(Int))|Optional(Array(Int))")
+
+        val unmarked_any_src = "fn bad_unmarked(input: [any]?) -> i64:\n    val items = input.?\n    for x in items:\n        return 1\n    0\n"
+        val unmarked_any_res = lower_opt_arr_mir(unmarked_any_src)
+        expect(has_iter_error(unmarked_any_res.1)).to_equal(true)
+
+        val pass_outer_src = "fn pass_outer_nested(input: [i64]??) -> [i64]?:\n    if val inner = input:\n        return inner\n    nil\n"
+        val pass_outer_res = lower_opt_arr_mir(pass_outer_src)
+        expect(pass_outer_res.1).to_equal([])
+        val pass_outer_mir = find_opt_arr_fn_mir(pass_outer_res.0, "pass_outer_nested")
+        expect(pass_outer_mir.len()).to_be_greater_than(0)
+        expect(has_typed_array_or_slice_nil_const(pass_outer_mir)).to_equal(false)
+        expect(pass_outer_mir).to_contain("\"value\":3,\"type\":\"I64\"")
