@@ -1393,3 +1393,18 @@ The library graph reports zero backward imports across 9,495 files. The 55
 upward imports remain separately tracked. Activation tests exercise both the
 container deployment import and refusal of an undeclared core-to-crypto
 import. Full activation and bootstrap memory measurements remain in TODO 1216.
+
+**Packaging activated manifests, 2026-12-14.** A listed unit carries its
+project source paths in two coordinate systems derived from the same SDN
+document. The planner uses workspace-relative `sources`. The partitioner
+enumerates manifest-relative `source_entries` so that an in-memory activation
+cannot silently switch back to the inactive manifest on disk. Callers that
+construct a listed manifest directly must provide both lists. Directory
+units keep both lists empty. Filesystem checks still reject missing entries
+and respect nested manifests during enumeration.
+
+The partitioner preserves unit-relative byte ordering before converting
+paths to workspace coordinates. Generated lists are usually nearly sorted.
+Insertion sort handles short displacements and switches to canonical heap
+sort after a linear number of shifts, preserving worst-case O(n log n)
+comparison complexity.
