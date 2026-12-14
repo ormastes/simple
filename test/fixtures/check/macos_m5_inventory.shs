@@ -1,0 +1,59 @@
+#!/bin/sh
+# Exercise only the production inventory helpers, without the signing simulation.
+set -eu
+cd "$(dirname "$0")/../../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export work
+mkdir -p "$work/bin" "$work/evidence" "$work/out/one"
+sed -n '/^sha256_file() {$/,/^cat >"\$work\/bin\/lipo"/p' scripts/check/check-macos-universal-m5.shs |
+    sed '$d' >"$work/helpers"
+cat >>"$work/helpers" <<'RUN'
+"$@"
+RUN
+export REAL_FIND=$(command -v find)
+export REAL_SHA=$(command -v shasum || command -v sha256sum)
+cat >"$work/bin/find" <<'FIND'
+#!/bin/sh
+"$REAL_FIND" "$@" || exit 7
+[ "$FAULT" != traversal ] || exit 9
+FIND
+cat >"$work/bin/shasum" <<'SHA'
+#!/bin/sh
+shift 2
+case "$REAL_SHA" in
+    */shasum) "$REAL_SHA" -a 256 "$@" ;;
+    *) "$REAL_SHA" "$@" ;;
+esac
+[ "$FAULT" != hash ] || exit 9
+SHA
+chmod +x "$work/bin/"*
+cases=0
+check() {
+    rc=0
+    FAULT=$1 PATH="$work/bin:$PATH" sh -eu "$work/helpers" "$4" "$5" >"$work/outcome" 2>&1 || rc=$?
+    if [ "$rc" -ne "$2" ] || ! grep -F "$3" "$work/outcome" >/dev/null; then
+        cat "$work/outcome" >&2
+        echo "FAIL $4 ($1) expected $2 $3 got $rc" >&2
+        exit 1
+    fi
+    cases=$((cases + 1))
+}
+dir=$work/evidence
+echo ignored >"$dir/status.env"
+check none 2 'empty evidence' write_evidence_inventory "$dir"
+echo retained >"$dir/evidence-files.sha256"
+echo first >"$dir/one file"
+echo second >"$dir/two"
+check traversal 2 'traversal failed' write_evidence_inventory "$dir"
+check hash 2 'cannot hash' write_evidence_inventory "$dir"
+grep -qx retained "$dir/evidence-files.sha256"
+check none 0 2 write_evidence_inventory "$dir"
+[ "$(wc -l <"$dir/evidence-files.sha256")" -eq 2 ]
+check traversal 2 'traversal failed' only_candidate "$work/out"
+check none 0 "$work/out/one" only_candidate "$work/out"
+mkdir "$work/out/two"
+check none 2 'ambiguous' only_candidate "$work/out"
+rmdir "$work/out/one" "$work/out/two"
+check none 2 'missing candidate' only_candidate "$work/out"
+echo "PASS — $cases M5 inventory cases checked"
