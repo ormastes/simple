@@ -1,8 +1,11 @@
 # Single-owner entry for callers with an authorized selection and retained
 # source. Ordinary CLI requests remain gated until revision binding is proven.
 # @req REQ-TRC-012 REQ-TRC-013
-use app.test_runner_new.trace_worker_session.{TraceWorkerSessionIntent, prepare_pinned_trace_worker, dispatch_prepared_trace_worker}
-use app.test_runner_new.trace_parent_commit.{TraceParentAdmission, finish_trace_parent_frame}
+use std.nogc_sync_mut.crypto.entropy_platform.{entropy_platform_bytes}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use app.test_runner_new.trace_preparation.{prepare_pinned_trace_sspec}
+use app.test_runner_new.trace_worker_session.{TraceWorkerSessionIntent, plan_trace_worker_single_owner, dispatch_prepared_trace_worker}
+use app.test_runner_new.trace_parent_commit.{TraceParentAdmission, finish_trace_parent_frame, accept_trace_preparation}
 use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch}
 use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args, sdn_trace_launch_args}
 use app.test_runner.nogc_async_mut.doc_generator.{generate_test_result_md}
@@ -52,7 +55,11 @@ fn verify_parent_launch(intent: TraceWorkerSessionIntent) -> Result<TraceParentA
 
 fn execute_trace_parent(intent: TraceWorkerSessionIntent, admission: TraceParentAdmission, worker: OwnedExecutablePin,
         helper: OwnedExecutablePin, root: text) -> Result<TestRunResult, text>:
-    val prepared = prepare_pinned_trace_worker(intent, worker, helper, root + "/prepare.sdn")?
+    val planned = plan_trace_worker_single_owner(intent, worker.digest()?)?
+    val nonce = sha256_u8_hex(entropy_platform_bytes(32u64)?)
+    val path = root + "/prepare-" + nonce + ".sdn"
+    val receipt = prepare_pinned_trace_sspec(planned.metadata, planned.inputs, helper, path, worker)
+    val prepared = accept_trace_preparation(admission, planned, path, receipt)?
     val start = time_now_unix_micros()
     val frame = dispatch_prepared_trace_worker(intent, prepared, worker)
     val end = time_now_unix_micros()

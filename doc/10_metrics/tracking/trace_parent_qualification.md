@@ -102,6 +102,15 @@ the verified revision, failure observations and failed test history. Test
 the stale writer case separately. A conflicting plan or existing observations
 must prevent interruption from overwriting another result.
 
-If preparation fails before the parent verifies the acknowledgment, it has
-no trusted run ID. Preserve the checkout and helper logs for investigation.
-Do not infer ownership from the most recent running row.
+For the pinned helper, suppress stdout after saving the plan. The parent
+draws 32 bytes of platform entropy before staging the request. Both processes
+derive the same run ID from the exact private request path. Only an
+acknowledgment for that ID may authorize dispatch. A missing or mismatched
+reply must return an error even when the parent can mark its run crashed.
+
+Check a second run with identical metadata and a distinct path. It must
+remain running. A reused path must fail allocation. Missing rows, changed
+source, completed runs and conflicting observations must prevent recovery.
+Preserve the original error and any interruption failure in the helper logs.
+The isolated TestDB spec exercises this boundary. Qualification still needs
+a deployed helper with interrupted output and the pinned worker transport.

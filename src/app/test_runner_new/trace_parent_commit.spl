@@ -1,5 +1,8 @@
 # The dedicated parent owns the verified completion. Keep this dependency
 # outside the ordinary runner. The DB child CLI cannot submit source claims.
+use std.common.traceability.sspec_preparation.{trace_recovery_plan, owned_trace_run_id}
+use std.common.traceability.run_plan.{TraceRunPlan}
+use app.test_runner_new.trace_worker_session.{TraceWorkerSessionRequest}
 use app.test_runner_new.trace_git_checkout.{TraceGitCheckout}
 use app.test_runner_new.trace_worker_session.{PreparedTraceWorkerSession}
 use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch, TraceSpecSource, verify_trace_worker_binding}
@@ -80,3 +83,23 @@ pub fn finish_trace_parent_frame(admission: TraceParentAdmission, prepared: Prep
     match record_verified_parent_result(admission, prepared, result, start, end, base):
         case Ok(database): return Ok((result, database))
         case Err(reason): return Err(trace_interruption_error(admission, prepared, reason, base))
+
+# A missing or mismatched acknowledgment can only lead to interruption.
+# Never authorize dispatch with a plan reconstructed from the request.
+pub fn accept_trace_preparation(admission: TraceParentAdmission, planned: TraceWorkerSessionRequest,
+        request_path: text, receipt: Result<TraceRunPlan, text>,
+        base: text = "doc/08_tracking/test/test_db") -> Result<PreparedTraceWorkerSession, text>:
+    if planned.inputs.sources.len() != 1 or request_path == "":
+        return Err("trace preparation requires one frozen source and an owned path")
+    val retained = planned.inputs.sources[0]
+    val reason = match receipt:
+        case Ok(plan):
+            if plan.run_id == owned_trace_run_id(request_path):
+                return Ok(PreparedTraceWorkerSession(inventory_digest: planned.metadata.inventory_digest,
+                    plan: plan, capture: planned.capture, source: retained))
+            "trace preparation acknowledged a different run"
+        case Err(problem): problem
+    val expected = trace_recovery_plan(planned.metadata, request_path)?
+    val candidate = PreparedTraceWorkerSession(inventory_digest: planned.metadata.inventory_digest,
+        plan: expected, capture: planned.capture, source: retained)
+    Err(trace_interruption_error(admission, candidate, reason, base))
