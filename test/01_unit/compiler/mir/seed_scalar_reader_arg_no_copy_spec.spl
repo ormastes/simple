@@ -1,0 +1,35 @@
+"""
+release_stage2_parse_rss_jump_7gb_2026-12-14 reproducer pin.
+
+The Rust seed emits Stage 2. Its stored-array copy planner copied the whole
+TLDR pack before every `_tldrp_slice_bytes(bytes, ..)` call in
+`tldr_pack_open_bytes_v1`, which took Stage 2 from 0.7 GB to 7.1 GB at the end of
+parse. The seed MIR tests named here lower that shape and require 0
+`rt_array_copy`. This spec keeps them, and their expected counts, in the tree.
+"""
+extern fn rt_file_read_text(path: text) -> text?
+fn read_source(path: text) -> text:
+    rt_file_read_text(path) ?? ""
+
+fn test_body(source: text, name: text) -> text:
+    val parts = source.split("fn {name}()")
+    if parts.len() < 2:
+        return ""
+    parts[1].split("#[test]")[0]
+
+describe "seed copy planner: scalar-reader callee argument (Stage 2 parse RSS)":
+    it "pins the Stage 2 shape: a parameter sliced in a loop beside a foreign reader keeps no copy":
+        val source = read_source("src/compiler_rust/compiler/src/mir/lower/tests/stored_array_copy_tests.rs").replace("\r\n", "\n")
+        val body = test_body(source, "parameter_sliced_in_loop_beside_foreign_reader_keeps_no_copy")
+        expect(body).to_contain("extern fn rt_peek(xs: [i64], at: i64) -> i64")
+        expect(body).to_contain("val s = slice(bytes, k, 4)")
+        expect(body).to_contain("assert_eq!(copies_in(src, \"open\"), 0);")
+
+    it "pins a local written after a scalar-reader call keeping no copy, and the retaining guard":
+        val source = read_source("src/compiler_rust/compiler/src/mir/lower/tests/stored_array_copy_tests.rs").replace("\r\n", "\n")
+        val reader = test_body(source, "argument_to_scalar_reader_callee_keeps_no_copy")
+        expect(reader).to_contain("val s = slice(a, 0, 2)")
+        expect(reader).to_contain("assert_eq!(copies_in(src, \"f\"), 0);")
+        val guard = test_body(source, "argument_to_callee_reading_and_returning_param_still_copies")
+        expect(guard).to_contain("return xs")
+        expect(guard).to_contain("assert_eq!(copies_in(src, \"f\"), 1);")

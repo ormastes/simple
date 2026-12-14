@@ -106,3 +106,11 @@ has 4280 copy sites in total.
 | `stage2_parserss` (fixed) | macho_internal_linker_darwin_flags_xray | 5,350,224 KiB | 944,752 KiB | 8/8 |
 
 Each row ran alone under `systemd-run --user --scope -p MemoryMax=10G`.
+
+Close-evidence specs pin the seed tests and the planner check:
+- `test/01_unit/compiler/mir/seed_scalar_reader_arg_no_copy_spec.spl`
+  (reproducer, 2/2)
+- `test/01_unit/compiler/mir/seed_copy_planner_retention_prevention_spec.spl`
+  (prevention, 2/2)
+
+Both were run on `stage2_parserss`.
