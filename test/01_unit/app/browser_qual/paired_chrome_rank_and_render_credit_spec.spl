@@ -1,0 +1,471 @@
+use std.spec.{describe, context, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use app.browser.browser_types.{BrowserFlag}
+use app.browser_qual.paired_chrome_rank_and_render_credit.{
+    BROWSER_RANK_MANIFEST_SCHEMA_V1,
+    BROWSER_EVIDENCE_ROW_SCHEMA_V1,
+    BROWSER_DRAW_IR_RENDER_CREDIT_SCHEMA_V1,
+    RankLedgerEntry,
+    EvidenceRowInput,
+    FailureObservation,
+    FeatureDrawIrCreditInput,
+    validate_and_import_rank_manifest_sdn,
+    build_paired_run_schedule,
+    scrub_sensitive_evidence_text,
+    format_immutable_evidence_row_sdn,
+    classify_earliest_divergence_stage,
+    reduce_failure_earliest_divergence,
+    evaluate_feature_draw_ir_render_credit
+}
+
+fn _sixteen_regions() -> [text]:
+    ["GLOBAL", "KR", "JP", "TW", "IN", "TH", "SA", "DE", "FR", "BR", "US", "CN", "ID", "MX", "GB", "TR"]
+
+fn _build_full_1600_manifest_sdn() -> text:
+    var lines: [text] = [
+        "schema: \"{BROWSER_RANK_MANIFEST_SCHEMA_V1}\"",
+        "period: \"2026-12\"",
+        "primary_source: \"similarweb_visits\"",
+        "region_lists |region, declared_source, source_depth, list_status, runner_region, runner_mode|"
+    ]
+    val regions = _sixteen_regions()
+    for reg in regions:
+        val rreg = if reg == "GLOBAL": "US" else: reg
+        val rmode = if reg == "CN": "locale_emulation_only" else: "in_country_runner"
+        lines.push("    {reg}, similarweb_visits, 100, complete, {rreg}, {rmode}")
+
+    lines.push("core_slots |region, rank, actual_source, original_domain, canonical_origin, registrable_domain, availability, runner_region, runner_mode, provenance|")
+    for reg in regions:
+        var rank: i64 = 1
+        while rank <= 100:
+            val dom = if rank <= 3: "shared-top-{rank}.com" else: "site-{reg.lower()}-{rank}.example"
+            val can = "https://www.{dom}"
+            val avail = if reg == "KR" and rank == 42:
+                "restricted"
+            elif reg == "KR" and rank == 43:
+                "inaccessible"
+            elif reg == "US" and rank == 88:
+                "inaccessible"
+            elif reg == "SA" and rank == 17:
+                "restricted"
+            elif reg == "TR" and rank == 99:
+                "non_page"
+            else:
+                "available"
+            # Intentionally test runner mismatch: KR rank 5 uses US runner -> must tag locale_emulation_only
+            val rreg = if reg == "GLOBAL":
+                "US"
+            elif reg == "KR" and rank == 5:
+                "US"
+            else:
+                reg
+            val rmode = if reg == "CN": "locale_emulation_only" else: "in_country_runner"
+            lines.push("    {reg}, {rank}, similarweb_visits, {dom}, {can}, {dom}, {avail}, {rreg}, {rmode}, licensed_visit")
+            rank = rank + 1
+
+    lines.push("dns_signal_slots |region, rank, actual_source, domain, registrable_domain|")
+    lines.push("    GLOBAL, 1, cloudflare_radar_dns, cloudflare.com, cloudflare.com")
+    lines.push("    KR, 1, cloudflare_radar_dns, naver.com, naver.com")
+
+    lines.push("supplementary_sites |region, site_id, original_domain, canonical_origin, registrable_domain, cohort, runner_region, runner_mode, overwrites_slot_rank|")
+    var s: i64 = 1
+    while s <= 18:
+        lines.push("    KR, supp_dev_{s}, local-dev-{s}.kr, https://local-dev-{s}.kr, local-dev-{s}.kr, dev, KR, in_country_runner, 0")
+        s = s + 1
+    lines.push("    JP, supp_hold_1, holdout-jp-1.jp, https://holdout-jp-1.jp, holdout-jp-1.jp, holdout, JP, in_country_runner, 0")
+    lines.push("    US, supp_hold_2, holdout-us-2.us, https://holdout-us-2.us, holdout-us-2.us, holdout, US, in_country_runner, 0")
+    lines.join("\n")
+
+fn _make_ledger_entry(region: text, rank: i64, dom: text, avail: text, runner_tag: text) -> RankLedgerEntry:
+    RankLedgerEntry(
+        slot_kind: "core",
+        region: region,
+        rank: rank,
+        declared_source: "similarweb_visits",
+        actual_source: "similarweb_visits",
+        original_domain: dom,
+        canonical_origin: "https://{dom}",
+        registrable_domain: dom,
+        availability: avail,
+        runner_region: region,
+        runner_tag: runner_tag,
+        cohort: "core",
+        provenance: "licensed_visit"
+    )
+
+fn _make_obs(
+    slot_id: text,
+    region: text,
+    origin: text,
+    live_verdict: text,
+    replay_verdict: text,
+    f_res: BrowserFlag,
+    f_js: BrowserFlag,
+    f_dom: BrowserFlag,
+    f_lay: BrowserFlag,
+    f_hit: BrowserFlag,
+    f_gpu: BrowserFlag,
+    sig: text
+) -> FailureObservation:
+    FailureObservation(
+        slot_id: slot_id,
+        region: region,
+        registrable_origin: origin,
+        live_verdict: live_verdict,
+        replay_verdict: replay_verdict,
+        missing_resource_failed: f_res,
+        script_dependency_failed: f_js,
+        dom_mutation_failed: f_dom,
+        style_layout_failed: f_lay,
+        hit_test_failed: f_hit,
+        gpu_present_failed: f_gpu,
+        root_signature: sig
+    )
+
+describe "Stream G Paired Chrome Scheduler, Rank Importer, §6 Evidence & DrawIR Render-Credit Oracle":
+
+    context "1,600-slot ranking manifest importer (§5)":
+        it "imports 1,600 core slots, preserves inaccessible/restricted slots, tags runners, keeps DNS separate, and verifies >=10% holdout":
+            val raw = _build_full_1600_manifest_sdn()
+            val res = validate_and_import_rank_manifest_sdn(raw)
+            expect(res.ok).to_be(true)
+            expect(res.verdict).to_equal("PASS")
+            expect(res.core_slot_count).to_equal(1600)
+            expect(res.preserved_unavailable_count).to_equal(5)
+            expect(res.available_core_slot_count).to_equal(1595)
+            expect(res.dns_signal_count).to_equal(2)
+            expect(res.supplementary_total_count).to_equal(20)
+            expect(res.supplementary_dev_count).to_equal(18)
+            expect(res.supplementary_holdout_count).to_equal(2)
+            expect(res.supplementary_holdout_bps).to_equal(1000)
+            # CN has 100 locale_emulation_only + KR rank 5 mismatch (US runner on KR) = 101
+            expect(res.locale_emulation_only_count).to_equal(101)
+            expect(res.in_country_runner_count).to_equal(1499)
+
+            # Verify inaccessible/restricted slots remain in core_entries ledger
+            var found_kr_42 = false
+            var found_kr_5_tag = ""
+            for e in res.core_entries:
+                if e.region == "KR" and e.rank == 42:
+                    found_kr_42 = e.availability == "restricted"
+                if e.region == "KR" and e.rank == 5:
+                    found_kr_5_tag = e.runner_tag
+            expect(found_kr_42).to_be(true)
+            expect(found_kr_5_tag).to_equal("locale_emulation_only")
+
+        it "rejects silent Cloudflare Radar DNS substitution into similarweb_visits core slots":
+            val bad_dns = [
+                "schema: \"{BROWSER_RANK_MANIFEST_SCHEMA_V1}\"",
+                "period: \"2026-12\"",
+                "primary_source: \"similarweb_visits\"",
+                "core_slots |region, rank, actual_source, original_domain, canonical_origin, registrable_domain, availability, runner_region, runner_mode, provenance|",
+                "    KR, 1, cloudflare_radar_dns, example.kr, https://example.kr, example.kr, available, KR, in_country_runner, dns_signal"
+            ].join("\n")
+            val res = validate_and_import_rank_manifest_sdn(bad_dns)
+            expect(res.ok).to_be(false)
+            expect(res.verdict).to_equal("FAIL_DNS_SUBSTITUTION")
+
+        it "rejects fabricated tail ranks 51..100 on truncated 50-row lists while allowing explicitly marked incomplete 50-row lists":
+            val fabricated_tail = [
+                "schema: \"{BROWSER_RANK_MANIFEST_SCHEMA_V1}\"",
+                "period: \"2026-12\"",
+                "primary_source: \"similarweb_visits\"",
+                "region_lists |region, declared_source, source_depth, list_status, runner_region, runner_mode|",
+                "    TH, similarweb_visits, 50, truncated_50, TH, in_country_runner",
+                "core_slots |region, rank, actual_source, original_domain, canonical_origin, registrable_domain, availability, runner_region, runner_mode, provenance|",
+                "    TH, 50, similarweb_visits, real50.th, https://real50.th, real50.th, available, TH, in_country_runner, licensed_visit",
+                "    TH, 51, similarweb_visits, fake51.th, https://fake51.th, fake51.th, available, TH, in_country_runner, licensed_visit"
+            ].join("\n")
+            val fab_res = validate_and_import_rank_manifest_sdn(fabricated_tail)
+            expect(fab_res.ok).to_be(false)
+            expect(fab_res.verdict).to_equal("FAIL_FABRICATED_TAIL_RANKS")
+
+            val explicit_incomplete = [
+                "schema: \"{BROWSER_RANK_MANIFEST_SCHEMA_V1}\"",
+                "period: \"2026-12\"",
+                "primary_source: \"similarweb_visits\"",
+                "region_lists |region, declared_source, source_depth, list_status, runner_region, runner_mode|",
+                "    TH, similarweb_visits, 50, incomplete, TH, in_country_runner",
+                "core_slots |region, rank, actual_source, original_domain, canonical_origin, registrable_domain, availability, runner_region, runner_mode, provenance|",
+                "    TH, 1, similarweb_visits, real1.th, https://real1.th, real1.th, available, TH, in_country_runner, licensed_visit",
+                "supplementary_sites |region, site_id, original_domain, canonical_origin, registrable_domain, cohort, runner_region, runner_mode, overwrites_slot_rank|",
+                "    TH, s1, sup1.th, https://sup1.th, sup1.th, dev, TH, in_country_runner, 0",
+                "    TH, s2, sup2.th, https://sup2.th, sup2.th, holdout, TH, in_country_runner, 0"
+            ].join("\n")
+            val inc_res = validate_and_import_rank_manifest_sdn(explicit_incomplete)
+            expect(inc_res.ok).to_be(true)
+            expect(inc_res.verdict).to_equal("INCOMPLETE_LIST")
+            expect(inc_res.incomplete_region_count).to_equal(1)
+
+        it "rejects supplementary sites overwriting core slots and rejects <10% supplementary holdout":
+            val overwrite = [
+                "schema: \"{BROWSER_RANK_MANIFEST_SCHEMA_V1}\"",
+                "period: \"2026-12\"",
+                "primary_source: \"similarweb_visits\"",
+                "core_slots |region, rank, actual_source, original_domain, canonical_origin, registrable_domain, availability, runner_region, runner_mode, provenance|",
+                "    KR, 42, similarweb_visits, blocked.kr, https://blocked.kr, blocked.kr, restricted, KR, in_country_runner, licensed_visit",
+                "supplementary_sites |region, site_id, original_domain, canonical_origin, registrable_domain, cohort, runner_region, runner_mode, overwrites_slot_rank|",
+                "    KR, s_bad, fill.kr, https://fill.kr, fill.kr, holdout, KR, in_country_runner, 42"
+            ].join("\n")
+            val ow_res = validate_and_import_rank_manifest_sdn(overwrite)
+            expect(ow_res.ok).to_be(false)
+            expect(ow_res.verdict).to_equal("FAIL_CORE_SLOT_OVERWRITTEN")
+
+            var low_holdout_lines = [
+                "schema: \"{BROWSER_RANK_MANIFEST_SCHEMA_V1}\"",
+                "period: \"2026-12\"",
+                "primary_source: \"similarweb_visits\"",
+                "supplementary_sites |region, site_id, original_domain, canonical_origin, registrable_domain, cohort, runner_region, runner_mode, overwrites_slot_rank|"
+            ]
+            var idx: i64 = 1
+            while idx <= 10:
+                low_holdout_lines.push("    US, sd_{idx}, d{idx}.us, https://d{idx}.us, d{idx}.us, dev, US, in_country_runner, 0")
+                idx = idx + 1
+            low_holdout_lines.push("    US, sh_1, h1.us, https://h1.us, h1.us, holdout, US, in_country_runner, 0")
+            val low_res = validate_and_import_rank_manifest_sdn(low_holdout_lines.join("\n"))
+            expect(low_res.ok).to_be(false)
+            expect(low_res.verdict).to_equal("FAIL_SUPPLEMENTARY_HOLDOUT_UNDER_10PCT")
+
+    context "Paired Chrome alternating scheduler & (region, origin) sharder (§6, §8)":
+        it "schedules alternating cold/warm pairs and guarantees single-writer serialization per (region, origin)":
+            val entries = [
+                _make_ledger_entry("KR", 1, "naver.com", "available", "in_country_runner"),
+                _make_ledger_entry("KR", 7, "naver.com", "available", "in_country_runner"),
+                _make_ledger_entry("KR", 42, "blocked.kr", "restricted", "in_country_runner"),
+                _make_ledger_entry("JP", 1, "naver.com", "available", "in_country_runner"),
+                _make_ledger_entry("US", 1, "example.com", "available", "in_country_runner")
+            ]
+            val sched = build_paired_run_schedule(entries, 3)
+            expect(sched.ok).to_be(true)
+            expect(sched.verdict).to_equal("PASS")
+            expect(sched.skipped_unavailable_count).to_equal(1)
+            expect(sched.scheduled_slot_count).to_equal(4)
+            expect(sched.total_pairs).to_equal(8)
+            expect(sched.total_engine_visits).to_equal(16)
+            expect(sched.cold_pair_count).to_equal(4)
+            expect(sched.warm_pair_count).to_equal(4)
+            expect(sched.simple_then_chrome_count).to_equal(4)
+            expect(sched.chrome_then_simple_count).to_equal(4)
+            expect(sched.distinct_shard_count).to_equal(3)
+            expect(sched.single_writer_verified == BrowserFlag.On).to_be(true)
+
+            # KR|naver.com ranks 1 and 7 must serialize on the exact same worker_id with seq 1..4
+            var kr_naver_wids: [i64] = []
+            var kr_naver_seqs: [i64] = []
+            var jp_naver_shard_found = false
+            for t in sched.tasks:
+                if t.shard_key == "KR|naver.com":
+                    kr_naver_wids.push(t.worker_id)
+                    kr_naver_seqs.push(t.sequence_in_shard)
+                if t.shard_key == "JP|naver.com":
+                    jp_naver_shard_found = true
+            expect(kr_naver_wids.len()).to_equal(4)
+            expect(kr_naver_wids[0]).to_equal(kr_naver_wids[1])
+            expect(kr_naver_wids[1]).to_equal(kr_naver_wids[2])
+            expect(kr_naver_wids[2]).to_equal(kr_naver_wids[3])
+            expect(kr_naver_seqs[0]).to_equal(1)
+            expect(kr_naver_seqs[1]).to_equal(2)
+            expect(kr_naver_seqs[2]).to_equal(3)
+            expect(kr_naver_seqs[3]).to_equal(4)
+            expect(jp_naver_shard_found).to_be(true)
+
+            # Check alternating cold/warm order on first slot
+            expect(sched.tasks[0].cache_state).to_equal("cold")
+            expect(sched.tasks[0].engine_order).to_equal("Simple_then_Chrome")
+            expect(sched.tasks[1].cache_state).to_equal("warm")
+            expect(sched.tasks[1].engine_order).to_equal("Chrome_then_Simple")
+
+        it "schedules full 1,600-slot manifest into 3,190 pairs (6,380 visits) across 16 workers":
+            val imported = validate_and_import_rank_manifest_sdn(_build_full_1600_manifest_sdn())
+            val sched = build_paired_run_schedule(imported.core_entries, 16)
+            expect(sched.ok).to_be(true)
+            expect(sched.scheduled_slot_count).to_equal(1595)
+            expect(sched.skipped_unavailable_count).to_equal(5)
+            expect(sched.total_pairs).to_equal(3190)
+            expect(sched.total_engine_visits).to_equal(6380)
+            expect(sched.simple_then_chrome_count).to_equal(1595)
+            expect(sched.chrome_then_simple_count).to_equal(1595)
+            expect(sched.single_writer_verified == BrowserFlag.On).to_be(true)
+
+    context "Immutable §6 evidence scrubber & earliest-divergence failure reducer":
+        it "scrubs cookies, Bearer tokens, and all 8 sensitive query params without mangling benign params":
+            val dirty_url = "https://auth.example.com/cb?q=hangul&token=tok_1&key=k_2&secret=s_3&password=pw_4&auth=a_5&session=ss_6&sig=sg_7&cookie=ck_8&author=kim&keyboard=kr#done"
+            val scrubbed = scrub_sensitive_evidence_text(dirty_url)
+            expect(scrubbed).to_contain("q=hangul")
+            expect(scrubbed).to_contain("author=kim")
+            expect(scrubbed).to_contain("keyboard=kr")
+            expect(scrubbed).to_contain("token=[REDACTED]")
+            expect(scrubbed).to_contain("key=[REDACTED]")
+            expect(scrubbed).to_contain("secret=[REDACTED]")
+            expect(scrubbed).to_contain("password=[REDACTED]")
+            expect(scrubbed).to_contain("auth=[REDACTED]")
+            expect(scrubbed).to_contain("session=[REDACTED]")
+            expect(scrubbed).to_contain("sig=[REDACTED]")
+            expect(scrubbed).to_contain("cookie=[REDACTED]")
+
+            val dirty_hdrs = "Cookie: sid=super_secret_cookie; theme=dark\nAuthorization: Bearer eyJhbGci.jwt.tok\nSet-Cookie: csrftoken=xyz987; Secure"
+            val hdr_scrubbed = scrub_sensitive_evidence_text(dirty_hdrs)
+            expect(hdr_scrubbed).to_contain("Cookie: [REDACTED]")
+            expect(hdr_scrubbed).to_contain("Bearer [REDACTED]")
+            expect(hdr_scrubbed).to_contain("Set-Cookie: [REDACTED]")
+
+        it "enforces that a replay PASS never overwrites a live PRODUCT_FAIL in immutable §6 evidence rows":
+            val row = format_immutable_evidence_row_sdn(EvidenceRowInput(
+                build_id: "build-2026-12-14",
+                slot_id: "KR:12",
+                region: "KR",
+                rank: 12,
+                journey_id: "search_ime",
+                attempt: 1,
+                engine: "Simple",
+                cache_state: "cold",
+                paint_mode: "gpu_paint_direct_present",
+                frame_id: "frame-42",
+                url: "https://shop.kr/search?q=tv&token=secret99&session=sess1",
+                live_verdict: "PRODUCT_FAIL",
+                replay_verdict: "PASS",
+                stage_outcomes: "missing_resource=ok;script_dependency=fail",
+                critical_resource_outcomes: "app.js=200",
+                event_trace: "Authorization: Bearer secret_jwt_token",
+                exception_fingerprint: "TypeError at app.js:10",
+                headers_summary: "Cookie: session=abc123",
+                screenshot_path: "artifacts/kr_12.png",
+                diff_path: "artifacts/kr_12_diff.png",
+                reference_status: "chrome_pass",
+                issue_id: "ISSUE-101",
+                owner: "stream-c",
+                timestamp_ms: 1734160000000
+            ))
+            expect(row.schema).to_equal(BROWSER_EVIDENCE_ROW_SCHEMA_V1)
+            expect(row.effective_verdict).to_equal("PRODUCT_FAIL")
+            expect(row.replay_preserved_live_failure == BrowserFlag.On).to_be(true)
+            expect(row.scrubbed_url).to_contain("token=[REDACTED]")
+            expect(row.scrubbed_event_trace).to_equal("Authorization: Bearer [REDACTED]")
+            expect(row.scrubbed_headers_summary).to_equal("Cookie: [REDACTED]")
+            expect(row.row_sha256.byte_len()).to_equal(64)
+            expect(row.sdn_row).to_contain("effective_verdict: \"PRODUCT_FAIL\"")
+
+        it "reduces cascading failures by earliest divergence stage and preserves live PRODUCT_FAILs":
+            val o1 = _make_obs(
+                "KR:10", "KR", "shop.kr", "PRODUCT_FAIL", "PASS",
+                BrowserFlag.Off, BrowserFlag.On, BrowserFlag.On, BrowserFlag.On, BrowserFlag.On, BrowserFlag.On,
+                "module_eval_err"
+            )
+            val o2 = _make_obs(
+                "JP:20", "JP", "news.jp", "PRODUCT_FAIL", "",
+                BrowserFlag.Off, BrowserFlag.On, BrowserFlag.Off, BrowserFlag.On, BrowserFlag.Off, BrowserFlag.Off,
+                "module_eval_err"
+            )
+            val o3 = _make_obs(
+                "US:5", "US", "portal.us", "PRODUCT_FAIL", "",
+                BrowserFlag.On, BrowserFlag.On, BrowserFlag.On, BrowserFlag.On, BrowserFlag.On, BrowserFlag.On,
+                "css_404"
+            )
+            val o4 = _make_obs(
+                "DE:8", "DE", "ok.de", "PASS", "",
+                BrowserFlag.Off, BrowserFlag.Off, BrowserFlag.Off, BrowserFlag.Off, BrowserFlag.Off, BrowserFlag.Off,
+                ""
+            )
+            expect(classify_earliest_divergence_stage(o1)).to_equal("script_dependency")
+            expect(classify_earliest_divergence_stage(o3)).to_equal("missing_resource")
+            expect(classify_earliest_divergence_stage(o4)).to_equal("none")
+
+            val report = reduce_failure_earliest_divergence([o1, o2, o3, o4])
+            expect(report.total_observations).to_equal(4)
+            expect(report.effective_failure_count).to_equal(3)
+            expect(report.preserved_live_product_fails).to_equal(1)
+            expect(report.group_count).to_equal(2)
+            expect(report.groups[0].earliest_stage).to_equal("script_dependency")
+            expect(report.groups[0].affected_slot_count).to_equal(2)
+            expect(report.groups[0].affected_region_count).to_equal(2)
+            expect(report.groups[1].earliest_stage).to_equal("missing_resource")
+            expect(report.groups[1].affected_slot_count).to_equal(1)
+
+    context "Per-feature DrawIR render-credit oracle (TODO 1340)":
+        it "grants observed_rendered credit with bound digests and revision for genuine painted witness":
+            val control_scene = "<div id='root'>box</div>"
+            val witness_scene = "<div id='root' style='background:#2563eb;border:2px solid #1e40af;border-radius:8px'>box</div>"
+            val c_sha = sha256_text(control_scene).lower()
+            val w_sha = sha256_text(witness_scene).lower()
+            val v = evaluate_feature_draw_ir_render_credit(FeatureDrawIrCreditInput(
+                feature_id: "css_border_radius_fill",
+                fixture_id: "full_goal_border_radius_01",
+                source_revision: "rev-2026-12-14-g1",
+                witness_scene_payload: witness_scene,
+                witness_sha256: w_sha,
+                control_scene_payload: control_scene,
+                control_sha256: c_sha,
+                witness_draw_ops: 14,
+                control_draw_ops: 4,
+                witness_ink_pixels: 1280,
+                control_ink_pixels: 120
+            ))
+            expect(v.schema).to_equal(BROWSER_DRAW_IR_RENDER_CREDIT_SCHEMA_V1)
+            expect(v.verdict).to_equal("observed_rendered")
+            expect(v.rendered_credit).to_be(true)
+            expect(v.rendered_credit_flag == BrowserFlag.On).to_be(true)
+            expect(v.draw_ops_delta).to_equal(10)
+            expect(v.ink_pixels_delta).to_equal(1160)
+            expect(v.sdn_verdict).to_contain("verdict: \"observed_rendered\"")
+            expect(v.sdn_verdict).to_contain("rendered_credit: true")
+            expect(v.sdn_verdict).to_contain("source_revision: \"rev-2026-12-14-g1\"")
+            expect(v.sdn_verdict).to_contain("witness_sha256: \"{w_sha}\"")
+            expect(v.sdn_verdict).to_contain("control_sha256: \"{c_sha}\"")
+
+        it "denies credit as structural_only for syntax, comment, attribute, and zero-ink decoys":
+            val ctrl = "<div id='root'>box</div>"
+            val c_sha = sha256_text(ctrl).lower()
+
+            # 1. Comment-only decoy: draw_ops_delta == 0, ink_pixels_delta == 0
+            val comment_decoy = "<!-- display: grid; gap: 16px --><div id='root'>box</div>"
+            val v_comment = evaluate_feature_draw_ir_render_credit(FeatureDrawIrCreditInput(
+                feature_id: "css_grid_gap",
+                fixture_id: "decoy_comment_01",
+                source_revision: "rev-2026-12-14-g1",
+                witness_scene_payload: comment_decoy,
+                witness_sha256: sha256_text(comment_decoy).lower(),
+                control_scene_payload: ctrl,
+                control_sha256: c_sha,
+                witness_draw_ops: 4,
+                control_draw_ops: 4,
+                witness_ink_pixels: 120,
+                control_ink_pixels: 120
+            ))
+            expect(v_comment.verdict).to_equal("structural_only")
+            expect(v_comment.rendered_credit).to_be(false)
+            expect(v_comment.sdn_verdict).to_contain("rendered_credit: false")
+
+            # 2. Syntax/attribute-only decoy with extra no-op DrawIR push/pop (draw_ops_delta > 0, ink_pixels_delta == 0)
+            val attr_decoy = "<div id='root' data-css-grid='true'>box</div>"
+            val v_attr = evaluate_feature_draw_ir_render_credit(FeatureDrawIrCreditInput(
+                feature_id: "css_grid_gap",
+                fixture_id: "decoy_attr_zero_ink_01",
+                source_revision: "rev-2026-12-14-g1",
+                witness_scene_payload: attr_decoy,
+                witness_sha256: sha256_text(attr_decoy).lower(),
+                control_scene_payload: ctrl,
+                control_sha256: c_sha,
+                witness_draw_ops: 6,
+                control_draw_ops: 4,
+                witness_ink_pixels: 120,
+                control_ink_pixels: 120
+            ))
+            expect(v_attr.verdict).to_equal("structural_only")
+            expect(v_attr.rendered_credit).to_be(false)
+
+            # 3. Unbound / tampered digest fails closed
+            val v_tampered = evaluate_feature_draw_ir_render_credit(FeatureDrawIrCreditInput(
+                feature_id: "css_grid_gap",
+                fixture_id: "decoy_tampered_01",
+                source_revision: "rev-2026-12-14-g1",
+                witness_scene_payload: comment_decoy,
+                witness_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+                control_scene_payload: ctrl,
+                control_sha256: c_sha,
+                witness_draw_ops: 10,
+                control_draw_ops: 4,
+                witness_ink_pixels: 500,
+                control_ink_pixels: 120
+            ))
+            expect(v_tampered.verdict).to_equal("FAIL_DIGEST_MISMATCH")
+            expect(v_tampered.rendered_credit).to_be(false)
