@@ -84,8 +84,45 @@ JIT ran as 99. Commit 2 closes it.
   - JIT: `trait_receiver_method_write_keeps_a_stored_snapshot`,
     `generic_receiver_method_write_keeps_a_stored_snapshot`.
 
+## Follow-up (2026-12-14): builtin UFCS and callees with no body
+
+A second Opus review of the merged fix (#17090) found two more missed-copy
+shapes, both closed by the follow-up PR:
+
+- **UFCS on a builtin receiver.** The builtin-receiver exemption returned "no
+  write" before any lookup, but a user free function binds to a builtin
+  receiver through UFCS: `n.fill_into(a)` with `fn fill_into(v: i64, xs: [i64])`
+  writing `xs`. Now a builtin-receiver method that names an in-module function
+  resolves to it (argument position + 1, the receiver is its first parameter)
+  and goes through the same `param_written` scan; a same-named overload or an
+  imported function of that name counts as a write.
+- **Callees with no body to scan.** A call through a function value (`cb(a)`),
+  a trait static on a type parameter (`T.poke(a)`, `TypeParamStaticCall`), and
+  an `extern fn` / `rt_*` callee or function-value global all count as writes
+  when an argument reaches the watched place. No read-only runtime allowlist
+  existed, so none was invented: every such callee is treated as writing.
+
+Tests (red before, green after):
+
+- MIR: `ufcs_on_builtin_receiver_writing_its_parameter_copies_the_store`,
+  `closure_value_callee_counts_as_a_write`,
+  `type_param_static_call_counts_as_a_write`,
+  `extern_callee_counts_as_a_write` (0 copies before, 1 after);
+- JIT: `closure_value_write_keeps_a_stored_snapshot`,
+  `extern_write_keeps_a_stored_snapshot`. UFCS on an `i64` receiver does not
+  run on the JIT lane at all (`Function 'i64.fill_into' not found`, a
+  separate dispatch gap), so only the MIR test pins that case.
+
+## Known cost (P2, open)
+
+Treating every callee with no body in this module as a write over-copies: an
+imported read-only helper (`sum(a)`) or a read-only `rt_*` call after a store
+now forces a copy at that store, and on the JIT lane such copies are never
+freed (the leak class the module header describes). Narrowing it needs a
+read-only summary for imported and runtime callees.
+
 ## Not claimed
 
 This is not proof that the planner has no other missed copies. It closes the
-method-call and imported-callee shapes named here. Closure-value calls
-(`cb(a)` through a local function value) are still not counted as writes.
+method-call, UFCS, imported, extern, function-value and type-parameter callee
+shapes named here.

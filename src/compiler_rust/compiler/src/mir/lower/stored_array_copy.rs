@@ -25,10 +25,13 @@
 //!   index-store target or of a `push` receiver) is, while `r` is still
 //!   mentioned or already held by another container.
 //!
-//! A write is POSITIVE only: an index store through the local, a
-//! `MUTATING_METHODS` call on it, an owner method, or passing it to a writing parameter of an
-//! in-module function. Reads, comparisons, captures, returns, stores into
-//! other holders and read-only hand-offs are not writes; sharing that remains
+//! A write is: an index store through the local, a `MUTATING_METHODS` call on
+//! it, an owner method, passing it to a writing or `mut` parameter of an
+//! in-module function or method (UFCS on a builtin receiver included), or
+//! passing it to a callee with no body to scan here (imported, `extern` /
+//! `rt_*`, a function value, a trait or type-parameter method, `T.f(..)`).
+//! Reads, comparisons, captures, returns, stores into other holders and
+//! hand-offs to read-only in-module bodies are not writes; sharing that remains
 //! through such escapes is documented as open in the bug doc rather than paid
 //! for with never-freed copies.
 //!
@@ -43,8 +46,8 @@
 //! the literal is its sole holder. A temporary passed to a proven scalar
 //! projection also cannot retain the array. Other holders need separate proofs.
 //!
-//! Not planned either: arguments to a `mut` parameter (an alias by contract,
-//! copy-out) or to a callee outside this module (it may declare one).
+//! Arguments to a `mut` parameter are an alias by contract: the store before
+//! the call is copied, the call itself never copies.
 
 use std::collections::HashSet;
 
@@ -104,13 +107,14 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// `(callee, arg position)` names a `mut` parameter of an in-module function.
     pub mut_param: &'p dyn Fn(&str, usize) -> bool,
     /// `(receiver type, method, arg position)`: `None` for a builtin receiver
-    /// (its methods never write an argument), `Some(None)` when the call may
+    /// method (it never writes an argument) unless a user free function of that
+    /// name binds through UFCS, `Some(None)` when the call may
     /// write it (a `mut` parameter, or no single resolvable body: trait or
     /// type-parameter receiver, another module, overloads), else that body and
     /// the parameter's local index.
     pub method_param: &'p dyn Fn(TypeId, &str, usize) -> Option<Option<(&'p [HirStmt], usize)>>,
-    /// An imported function with no body in this module: it may write a
-    /// by-value array argument.
+    /// A callee with no body in this module (imported, `extern` / `rt_*`, a
+    /// function-value global): it may write a by-value array argument.
     pub foreign_callee: &'p dyn Fn(&str) -> bool,
     /// Addresses of the stored value expressions that get `rt_array_copy`.
     pub out: HashSet<usize>,
@@ -524,6 +528,14 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             {
                 true
             }
+            // A callee with no body to scan -- a function value (`cb(a)`) or a
+            // trait static on a type parameter (`T.poke(a)`) -- may write.
+            HirExprKind::Call { func, args }
+                if !matches!(func.kind, HirExprKind::Global(_)) && args.iter().any(|a| arg_reaches(a, r, probe)) =>
+            {
+                true
+            }
+            HirExprKind::TypeParamStaticCall { args, .. } if args.iter().any(|a| arg_reaches(a, r, probe)) => true,
             HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
                 stmts.iter().any(|s| self.stmt_hits(s, r, probe))
             }
@@ -647,6 +659,21 @@ impl<'a> MirLowerer<'a> {
                         | HirType::Void
                 )
             ) {
+                // ..but a user free function reaches a builtin receiver through
+                // UFCS (`n.fill_into(a)` binds `fill_into(v, xs)`, receiver first).
+                if self.private_dup_overloads.contains_key(method) {
+                    return Some(None);
+                }
+                if let Some(f) = self.hir_functions_by_name.get(method) {
+                    let Some((idx, p)) = f.params.iter().enumerate().filter(|(_, p)| p.name != "self").nth(pos + 1)
+                    else {
+                        return Some(None);
+                    };
+                    return Some((!p.is_mutable()).then_some((f.body.as_slice(), idx)));
+                }
+                if self.imported_function_names.contains(method) {
+                    return Some(None);
+                }
                 return None;
             }
             // Anything else with no single scannable body (a trait or
@@ -678,7 +705,11 @@ impl<'a> MirLowerer<'a> {
             mut_param: &mut_param,
             method_param: &method_param,
             foreign_callee: &|callee| {
-                !self.hir_functions_by_name.contains_key(callee) && self.imported_function_names.contains(callee)
+                !self.hir_functions_by_name.contains_key(callee)
+                    && (self.imported_function_names.contains(callee)
+                        || self.extern_fn_name_set.contains(callee)
+                        || self.function_value_globals.contains(callee)
+                        || callee.starts_with("rt_"))
             },
             out: HashSet::new(),
             stores: Default::default(),

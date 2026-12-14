@@ -849,3 +849,76 @@ fn main() -> i64:
     );
     assert!(copies_in_prefix(&src, "g") >= 1);
 }
+
+/// A user free function reached through UFCS on a builtin receiver
+/// (`n.fill_into(a)` binds `fill_into(v: i64, xs: [i64])`) writes `xs`, so
+/// the builtin-receiver exemption must not hide it.
+#[test]
+fn ufcs_on_builtin_receiver_writing_its_parameter_copies_the_store() {
+    let src = "fn fill_into(v: i64, xs: [i64]):
+    xs.push(v)
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val n = 9
+    n.fill_into(a)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// A call through a function value has no body to scan: it may write.
+#[test]
+fn closure_value_callee_counts_as_a_write() {
+    let src = "fn poke(xs: [i64]):
+    xs.push(9)
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val cb = poke
+    cb(a)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// `T.poke(a)` on a type parameter resolves to no single body: a write.
+#[test]
+fn type_param_static_call_counts_as_a_write() {
+    let src = "trait Poker:
+    static fn poke(d: [i64])
+
+class W:
+    n: i64
+
+impl Poker for W:
+    static fn poke(d: [i64]):
+        d.push(9)
+
+fn g<T: Poker>() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    T.poke(a)
+    rows[0][0]
+
+fn main() -> i64:
+    g<W>()
+";
+    assert!(copies_in_prefix(src, "g") >= 1);
+}
+
+/// An extern (`rt_*`) callee has no body in this module: it may write.
+#[test]
+fn extern_callee_counts_as_a_write() {
+    let src = "extern fn rt_array_set(arr: [any], index: i64, value: any) -> bool
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    rt_array_set(a, 0, 9)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
