@@ -1,0 +1,44 @@
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# doc/08_tracking/bug/stage2_run_lane_unbound_rt_enum_discriminant_2026-12-15.md
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn owner_tag(source: text) -> text:
+    val input = "extern fn rt_enum_discriminant<T>(value: T) -> i64\n\n" + source
+    val module = parse_full_frontend(input, "enum_disc_main.spl", "enum_disc_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("enum_disc_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+
+describe "Guest enum variants with wrapper spellings":
+    it "keeps the declared owner for a named Some payload":
+        val source = "enum State:\n    Idle\n    Waiting\n    Some(value: i64)\n\n" +
+            "fn main() -> i64:\n    rt_enum_discriminant(State.Some(value: 37))\n"
+        expect(owner_tag(source)).to_equal("int:2")
+    it "keeps an ordinary Ok variant distinct from Result":
+        val source = "enum State:\n    Idle\n    Ok(i64)\n\n" +
+            "fn main() -> i64:\n    rt_enum_discriminant(State.Ok(9))\n"
+        expect(owner_tag(source)).to_equal("int:1")
+    it "preserves a unit None declared first":
+        val source = "enum State:\n    None\n    Ready\n\n" +
+            "fn main() -> i64:\n    rt_enum_discriminant(State.None)\n"
+        expect(owner_tag(source)).to_equal("int:0")
+    it "keeps built-in wrappers and a declared Err distinct in one function":
+        val source = "enum State:\n    First\n    Second\n    Err(i64)\n\n" +
+            "fn main() -> i64:\n    val x: i64? = None\n    val y: Result<i64, i64> = Err(7)\n" +
+            "    100 * rt_enum_discriminant(State.Err(3)) + 10 * rt_enum_discriminant(x) + rt_enum_discriminant(y)\n"
+        expect(owner_tag(source)).to_equal("int:211")
