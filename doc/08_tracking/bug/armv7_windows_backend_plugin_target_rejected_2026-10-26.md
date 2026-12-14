@@ -1,7 +1,7 @@
 # armv7-w64-mingw32: backend plugin load rejected (2026-10-26)
 
 **Date:** 2026-10-26
-**Status:** open
+**Status:** verification_pending (2026-12-14 wave8-lane5 HELD: rc-74 da3618d33f admission passes but llc lacks thumbv7-w64-windows-gnu target; versioned_backend_plugin_selection_spec.spl 12/15 PASS, 3 FAIL)
 **Evidence:** `C:/dev/hircfg-probe/logs/`, `C:/dev/hircfg-probe/summary.txt`
 **Compiler:** `build/s2hw/stage2.exe`, run as `native-build --source src --entry src/hello.spl --target <triple> --cache-dir C:/dev/hircfg-probe/cache --emit-object`
 **Severity:** P2

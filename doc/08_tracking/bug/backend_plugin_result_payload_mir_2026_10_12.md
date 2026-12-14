@@ -1,6 +1,6 @@
 # Backend plugin Result error payload extraction fails MIR lowering
 
-Status: actual original RED and private native caller-workaround PASS; authoritative bug DB reconciliation pending. Shared workaround commit must be bound by the applying owner. No full Phase3 qualification.
+Status: CLOSED (2026-12-14 wave8-lane5: Batch E8 retirement 1bf7e5bf7e6 verified in rc-74 da3618d33f LLVM native probe PASS 6/6 exit=0; receipt_payload_spec.spl 1/1 PASS, backend_plugin_contract_spec.spl 5/5 PASS)
 
 Local workaround commit: `1d86da45a9c1df82ac5de32eded182dcb42cd5d9` on `release_phase3`. Shared receipt SHA-256 `1c97861642f6bb73696efd977c6d7c3bab7193e2a6f93b2292b83c06e4e863b3` exactly matches the native-tested candidate. Remote landing and producer deployment remain pending; existing cohorts retain their immutable compiler/source inputs.
 
