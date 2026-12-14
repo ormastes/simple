@@ -63,11 +63,18 @@ fn execute_trace_parent(intent: TraceWorkerSessionIntent, admission: TraceParent
         return Err("verified TestDB run saved but report publication failed")
     Ok(result)
 
+# Cleanup runs after the TestDB transaction. Keep the original verdict
+# visible so callers can distinguish a saved run from a preflight refusal.
+fn trace_parent_cleanup_error(result: Result<TestRunResult, text>, detail: text) -> text:
+    match result:
+        case Ok(_): "verified TestDB run saved but " + detail
+        case Err(reason): reason + " / " + detail
+
 fn with_trace_parent_directory(intent: TraceWorkerSessionIntent, admission: TraceParentAdmission, worker: OwnedExecutablePin,
         helper: OwnedExecutablePin) -> Result<TestRunResult, text>:
     val root = secure_temp_dir(intent.directory, "simple-trace-parent")?
     val result = execute_trace_parent(intent, admission, worker, helper, root)
-    if not dir_remove_all(root): return Err("trace parent directory cleanup failed")
+    if not dir_remove_all(root): return Err(trace_parent_cleanup_error(result, "trace parent directory cleanup failed"))
     result
 
 # Pin the standalone worker and the Simple CLI used for the TestDB lane
@@ -77,12 +84,12 @@ pub fn run_trace_parent_session(intent: TraceWorkerSessionIntent, db_binary: tex
     var worker = OwnedExecutablePin.pin(intent.executable)?
     val pinned = OwnedExecutablePin.pin(db_binary)
     if pinned.is_err():
-        if worker.close().is_err(): return Err("trace worker close failed after DB pin refusal")
+        if worker.close().is_err(): return Err(pinned.unwrap_err() + " / trace worker close failed after DB pin refusal")
         return Err(pinned.unwrap_err())
     var helper = pinned.unwrap()
     val result = with_trace_parent_directory(intent, admission, worker, helper)
     val helper_close = helper.close()
     val worker_close = worker.close()
     if helper_close.is_err() or worker_close.is_err():
-        return Err("trace parent executable pin cleanup failed")
+        return Err(trace_parent_cleanup_error(result, "trace parent executable pin cleanup failed"))
     result
