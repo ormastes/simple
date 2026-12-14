@@ -5,6 +5,8 @@ use app.test_runner_new.trace_worker_session.{TraceWorkerSessionIntent, prepare_
 use app.test_runner_new.trace_worker_response.{trace_parent_result}
 use app.test_runner_new.trace_parent_record.{persist_trace_parent_record}
 use app.test_runner_new.trace_inventory_binding.{trace_inventory_source_count}
+use app.test_runner_new.trace_frozen_sources.{trace_frozen_sources}
+use app.test_runner_new.trace_git_revision.{verify_trace_git_revision}
 use app.test_runner_new.sdn_wrapper.{test_sdn_provider_preflight, test_sdn_worker_environment}
 use app.io.env_ops.{cwd, env_vars}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
@@ -23,6 +25,8 @@ fn verify_parent_launch(intent: TraceWorkerSessionIntent) -> Result<(), text>:
     if observed.contains_key("SIMPLE_TEST_RESULT_FILE"):
         return Err("inherited framework evidence path")
     val _count = trace_inventory_source_count(observed)?
+    if not observed.contains_key("SIMPLE_TRACE_GIT_HEAD") or not observed.contains_key("SIMPLE_TRACE_GIT_TREE"):
+        return Err("trace parent requires explicit Git commit and tree pins")
     if intent.directory == "" or cwd() != intent.directory:
         return Err("trace parent working directory changed")
     val _provider = test_sdn_provider_preflight()?
@@ -33,6 +37,11 @@ fn verify_parent_launch(intent: TraceWorkerSessionIntent) -> Result<(), text>:
     for item in current:
         if not observed.contains_key(item.key) or observed[item.key] != item.value:
             return Err("trace parent environment changed")
+    # Verify the content before TestDB preparation can modify tracked files.
+    # The configuration digest binds both Git pins and all SCV pins to this
+    # launch. The child reopens that inventory and hashes each source it uses.
+    val rows = trace_frozen_sources(intent.directory, observed, intent.source)?
+    val _checkout = verify_trace_git_revision(intent.directory, observed, rows, intent.source)?
     Ok(())
 
 fn execute_trace_parent(intent: TraceWorkerSessionIntent, worker: OwnedExecutablePin,
