@@ -1,6 +1,6 @@
 # scv_settlement_queue_journal_file_order_2026-12-14
 
-**Status:** FIX IMPLEMENTED; queue IT examples 1-5 verified green on Windows 2026-12-14 (log C:/dev/keep/sweep-logs/goal-settle-queue/queue_after.log); examples 6-10 not yet run (3600 s file budget exhausted inside example 6).
+**Status:** FIX IMPLEMENTED, NOT CLOSED. Queue IT examples 1-5 printed passing lines on Windows 2026-12-14, but only as partial output of a run that hit its 3600 s file budget (file verdict UNVERIFIED, timeout=1, passed=0; log C:/dev/keep/sweep-logs/goal-settle-queue/queue_after.log). Examples 6-10 have never completed, before or after the fix, so the example-6 timeout is not proven unrelated to this change.
 
 `test/02_integration/app/scv_db_settlement_queue_it_spec.spl` example
 "retains prepared uncertainty when the remote history cannot prove publication
@@ -31,6 +31,10 @@ Specs:
   identically, idempotent, content stays bound to path).
 - Integration: the queue IT example above.
 
-Not changed: `db_settlement_prepare` (`settlement_journal.spl`) takes caller
-files as given; a multi-file caller in non-canonical order has the same latent
-in-memory vs reopened mismatch.
+Coverage gap: the unit spec fails without the fix only because the helper does
+not exist. Reverting just the two call-site edits in `settlement_resume_local.spl`
+leaves it green; only queue IT example 2 covers them.
+
+`db_settlement_prepare` (`settlement_journal.spl`) needs no change: it returns
+through `db_settlement_journal_decode`, so its view is already canonical.
+No `bug_db.sdn` row exists for this bug.
