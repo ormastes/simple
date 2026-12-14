@@ -91,48 +91,53 @@ list_spec_files() {
         ! -path '*/src/app/test_runner_new/*' \
         ! -path '*/src/compiler_rust/lib/std/*' \
         ! -path '*/vendor/*' \
-        -type f 2>/dev/null
+        -type f -print0
 }
 
 # ---------------------------------------------------------------- SELFTEST
-# Fatal. Three fixtures, each pinning one leg of the defect class:
-#   1. a tree with a real footgun  -> must be DETECTED (scanned > 0, hits > 0)
-#   2. a clean non-empty tree      -> must PASS with scanned > 0
-#   3. an EMPTY tree (0 files)     -> must yield scanned == 0, so the caller is
-#      forced to ERROR. This is the incident replay: the old code reported this
-#      case as "No footgun patterns found" + exit 0.
+# Preserve path boundaries and distinguish grep's no-match result from errors.
+scan_specs() {
+    list_spec_files "$1" > "$2" || return 2
+    SCANNED=$(tr -cd '\000' < "$2" | wc -c | tr -d ' ')
+    [ "$SCANNED" -gt 0 ] || return 2
+    xargs -0 sh -c '
+        pattern=$1
+        shift
+        grep -HnE "$pattern" "$@" || [ "$?" -eq 1 ]
+    ' sh "$FOOTGUN_RE" < "$2" > "$3" || return 2
+    COUNT=$(wc -l < "$3" | tr -d ' ')
+}
+
 run_selftest() {
     st_tmp="$(mktemp -d)" || { echo "ERROR -- nothing was checked (mktemp failed)"; exit 2; }
     st_fail=0
-
-    # fixture 1: dirty
-    mkdir -p "$st_tmp/dirty/test" "$st_tmp/dirty/src"
-    printf 'expect(a == b).to_equal(true)\n' > "$st_tmp/dirty/test/x_spec.spl"
-    d_files=$(list_spec_files "$st_tmp/dirty" | wc -l | tr -d ' ')
-    d_hits=$(list_spec_files "$st_tmp/dirty" | xargs grep -hnE "$FOOTGUN_RE" 2>/dev/null | wc -l | tr -d ' ')
-    if [ "$d_files" -lt 1 ] || [ "$d_hits" -lt 1 ]; then
-        echo "selftest: FIXTURE 1 (dirty) expected files>0 and hits>0, got files=$d_files hits=$d_hits" >&2
-        st_fail=$((st_fail + 1))
+    mkdir -p "$st_tmp/test" "$st_tmp/src" || exit 2
+    spec="$st_tmp/test/has space_spec.spl"
+    printf 'expect(a == b).to_equal(true)\n' > "$spec"
+    if ! scan_specs "$st_tmp" "$st_tmp/files" "$st_tmp/hits" || [ "$SCANNED:$COUNT" != "1:1" ]; then
+        echo "selftest: missed dirty spec with a space in its path" >&2
+        st_fail=1
     fi
-
-    # fixture 2: clean but non-empty
-    mkdir -p "$st_tmp/clean/test" "$st_tmp/clean/src"
-    printf 'expect(a).to_equal(b)\n' > "$st_tmp/clean/test/y_spec.spl"
-    c_files=$(list_spec_files "$st_tmp/clean" | wc -l | tr -d ' ')
-    c_hits=$(list_spec_files "$st_tmp/clean" | xargs grep -hnE "$FOOTGUN_RE" 2>/dev/null | wc -l | tr -d ' ')
-    if [ "$c_files" -lt 1 ] || [ "$c_hits" -ne 0 ]; then
-        echo "selftest: FIXTURE 2 (clean) expected files>0 and hits=0, got files=$c_files hits=$c_hits" >&2
-        st_fail=$((st_fail + 1))
+    printf 'expect(a).to_equal(b)\n' > "$spec"
+    if ! scan_specs "$st_tmp" "$st_tmp/files" "$st_tmp/hits" || [ "$SCANNED:$COUNT" != "1:0" ]; then
+        echo "selftest: clean spec failed" >&2
+        st_fail=1
     fi
-
-    # fixture 3: empty tree -- the incident replay
-    mkdir -p "$st_tmp/empty/test" "$st_tmp/empty/src"
-    e_files=$(list_spec_files "$st_tmp/empty" | wc -l | tr -d ' ')
-    if [ "$e_files" -ne 0 ]; then
-        echo "selftest: FIXTURE 3 (empty) expected files=0, got files=$e_files" >&2
-        st_fail=$((st_fail + 1))
+    if (FOOTGUN_RE='['; scan_specs "$st_tmp" "$st_tmp/files" "$st_tmp/hits") 2>/dev/null; then
+        echo "selftest: grep error passed" >&2
+        st_fail=1
     fi
-
+    rmdir "$st_tmp/src"
+    if scan_specs "$st_tmp" "$st_tmp/files" "$st_tmp/hits" 2>/dev/null; then
+        echo "selftest: incomplete traversal passed" >&2
+        st_fail=1
+    fi
+    mkdir "$st_tmp/src"
+    rm "$spec"
+    if scan_specs "$st_tmp" "$st_tmp/files" "$st_tmp/hits"; then
+        echo "selftest: empty tree passed" >&2
+        st_fail=1
+    fi
     rm -rf "$st_tmp"
     if [ "$st_fail" -gt 0 ]; then
         echo "ERROR -- nothing was checked (selftest failed with $st_fail fixture failure(s))"
@@ -143,27 +148,19 @@ run_selftest() {
 
 run_selftest
 if [ "$SELFTEST_ONLY" -eq 1 ]; then
-    echo "PASS -- 3 selftest fixture(s) checked, 0 failures"
+    echo "PASS -- 5 selftest fixture(s) checked, 0 failures"
     exit 0
 fi
 
 cd "$ROOT_DIR" || { echo "ERROR -- nothing was checked (cannot cd to $ROOT_DIR)"; exit 2; }
 
 FILE_LIST="$(mktemp)" || { echo "ERROR -- nothing was checked (mktemp failed)"; exit 2; }
-list_spec_files "$ROOT_DIR" > "$FILE_LIST"
-SCANNED=$(wc -l < "$FILE_LIST" | tr -d ' ')
-
-# NON-VACUITY: a run that fed zero files to grep proves nothing. This is the
-# whole point of the 2026-08-17 fix -- never report it as a pass.
-if [ "$SCANNED" -eq 0 ]; then
-    rm -f "$FILE_LIST"
-    echo "ERROR -- nothing was checked (0 spec files found under $ROOT_DIR/{test,src}; wrong root, or the tree is being rewritten)"
+HIT_LIST="$(mktemp)" || { rm -f "$FILE_LIST"; echo "ERROR -- nothing was checked (mktemp failed)"; exit 2; }
+if ! scan_specs "$ROOT_DIR" "$FILE_LIST" "$HIT_LIST"; then
+    rm -f "$FILE_LIST" "$HIT_LIST"
+    echo "ERROR -- nothing was checked reliably (incomplete scan or zero spec files)"
     exit 2
 fi
-
-HIT_LIST="$(mktemp)" || { rm -f "$FILE_LIST"; echo "ERROR -- nothing was checked (mktemp failed)"; exit 2; }
-xargs -a "$FILE_LIST" grep -nE "$FOOTGUN_RE" > "$HIT_LIST" 2>/dev/null
-COUNT=$(wc -l < "$HIT_LIST" | tr -d ' ')
 
 if [ "$COUNT" -gt 0 ]; then
     echo "EXPECT-FOOTGUN: Found $COUNT footgun pattern(s) in $SCANNED scanned file(s):"
