@@ -1,0 +1,52 @@
+# Settlement journal file order: the persisted journal is a canonical map, so
+# an in-memory journal must carry its files in that same canonical order.
+# Reproducer for the queue spec failure "retains prepared uncertainty ...":
+# the reopened queue's journal files came back reordered and the retained view
+# compared unequal to the prepared view although every byte matched.
+use std.spec.{describe, it, expect, step}
+use compiler.driver.scv.db_receipt.*
+use app.scv.db.git_candidate.{DbGitCandidateFile}
+use app.scv.db.settlement_journal_codec.*
+
+fn order_receipt() -> DbSettlementReceipt:
+    val head = "1111111111111111111111111111111111111111"
+    DbSettlementReceipt(repository: "repo", namespace: "00112233445566778899aabbccddeeff", epoch: 1, remote: "remote.git", settled_ref: "refs/heads/settled", previous_receipt: "", previous_head: "", accepted_head: head, accepted_tree: "2222222222222222222222222222222222222222", object_format: "sha1", high_water: [], schema_revision: "s1", reducer_revision: "r1", batch_digests: [], signer: "authority", signature: [7u8;64])
+
+fn order_journal(files: [DbGitCandidateFile]) -> DbSettlementJournal:
+    DbSettlementJournal(receipt: order_receipt(), files: files, projection_digest: db_settlement_projection_digest(files).unwrap(), phase: DbSettlementPhase.Prepared, index_ref: "", index_head: "", index_receipt_digest: "")
+
+fn order_paths(files: [DbGitCandidateFile]) -> [text]:
+    var paths: [text] = []
+    for file in files: paths.push(file.path)
+    paths
+
+# Producer order of db_settlement_snapshot_files.
+fn snapshot_producer_files() -> [DbGitCandidateFile]:
+    [DbGitCandidateFile(path: "scv/semantic.snapshot", content: "semantic\n"), DbGitCandidateFile(path: "scv/identity.snapshot", content: "identity\n"), DbGitCandidateFile(path: "scv/settled.snapshot", content: "settled\n")]
+
+describe "settlement journal file order":
+    it "round-trips a canonical-order journal exactly, unlike the snapshot producer order":
+        step("Encode the three snapshot files in producer order and reopen them")
+        val raw = order_journal(snapshot_producer_files())
+        val reopened_raw = db_settlement_journal_decode(db_settlement_journal_encode(raw).unwrap()).unwrap()
+        # The wire is a canonical map keyed by framed path (length, then bytes).
+        expect(order_paths(reopened_raw.files)).to_equal(["scv/settled.snapshot", "scv/identity.snapshot", "scv/semantic.snapshot"])
+        expect(reopened_raw == raw).to_equal(false)
+        step("Canonicalize before building the journal; the reopened journal is identical")
+        val canonical = order_journal(db_settlement_files_canonical(snapshot_producer_files()).unwrap())
+        val reopened = db_settlement_journal_decode(db_settlement_journal_encode(canonical).unwrap()).unwrap()
+        expect(reopened).to_equal(canonical)
+        expect(canonical.projection_digest).to_equal(raw.projection_digest)
+
+    it "orders every permutation identically and keeps each path bound to its content":
+        val a = DbGitCandidateFile(path: "b", content: "short key\n")
+        val b = DbGitCandidateFile(path: "aa", content: "longer key\n")
+        val c = DbGitCandidateFile(path: "ab", content: "same length\n")
+        val expected = [a, b, c]
+        for files in [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]]:
+            val ordered = db_settlement_files_canonical(files).unwrap()
+            expect(ordered).to_equal(expected)
+            expect(db_settlement_files_canonical(ordered).unwrap()).to_equal(ordered)
+            val journal = order_journal(ordered)
+            expect(db_settlement_journal_decode(db_settlement_journal_encode(journal).unwrap()).unwrap()).to_equal(journal)
+        expect(db_settlement_files_canonical([]).unwrap().len()).to_equal(0)
