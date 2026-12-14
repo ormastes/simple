@@ -320,9 +320,11 @@ def collect(args):
         if not os.path.lexists(build / candidate):
             candidate = Path("stage2") / TARGET / "simple.exe"
         priority.append((build / candidate, Path("build_root") / candidate))
-        receipt = admitted / "admission.env"
-        if os.path.lexists(build / receipt):
-            priority.append((build / receipt, Path("build_root") / receipt))
+        # The producer passes the planner receipt to the Stage 3 resume.
+        # Both receipts are optional when the build stopped before admission.
+        for receipt in (admitted / "admission.env", Path("windows-stage3-planner-admission-v2.env")):
+            if os.path.lexists(build / receipt):
+                priority.append((build / receipt, Path("build_root") / receipt))
         roots = [(build, Path("build_root")), (Path(desc["evidence_root"]), Path("evidence_root"))]
         roots += [(pinned / "build" / "phase_snapshots", Path("phase_snapshots"))]
     else:
