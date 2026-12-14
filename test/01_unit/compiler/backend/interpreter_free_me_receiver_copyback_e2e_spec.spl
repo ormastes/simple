@@ -1,0 +1,37 @@
+# Source -> self-hosted frontend -> HIR -> backend interpreter: a free `me`
+# function publishes its final receiver to the caller.
+# @cover src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# doc/08_tracking/bug/backend_interp_free_me_fn_self_not_copied_back_2026-12-14.md
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn fme_run(src: text) -> text:
+    val module = parse_full_frontend(src, "fme_main.spl", "fme_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("fme_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+val FME_TYPES = "struct L:\n    n: i64\n\nimpl L:\n    me inc(v: i64):\n        self.n = self.n + v\n\n"
+
+describe "free me receiver copy-back (self-hosted pipeline)":
+    it "publishes a receiver changed through a nested me method":
+        val src = FME_TYPES + "me free_inc(self: L, v: i64) -> i64:\n    self.inc(v)\n    self.n\n\nfn main() -> i64:\n    var l = L(n: 0)\n    val a = free_inc(l, 8)\n    l.n * 100 + a\n"
+        expect(fme_run(src)).to_equal("int:808")
+
+    it "publishes a direct self field store":
+        val src = FME_TYPES + "me free_store(self: L, v: i64) -> i64:\n    self.n = self.n + v\n    self.n\n\nfn main() -> i64:\n    var l = L(n: 2)\n    val b = free_store(l, 5)\n    l.n * 100 + b\n"
+        expect(fme_run(src)).to_equal("int:707")
+
+    it "rejects a self field store in a plain fn":
+        val src = FME_TYPES + "fn plain_store(self: L, v: i64) -> i64:\n    self.n = self.n + v\n    self.n\n\nfn main() -> i64:\n    var l = L(n: 2)\n    plain_store(l, 5)\n    l.n\n"
+        expect(fme_run(src)).to_contain("struct field assignment through self is not written back")

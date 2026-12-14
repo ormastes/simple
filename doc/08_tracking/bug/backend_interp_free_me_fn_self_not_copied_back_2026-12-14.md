@@ -2,8 +2,10 @@
 
 - **Severity:** P2 (silent lost write: no error, no warning)
 - **Found:** 2026-12-14, Fable review of lane sub4-s2-me-topup
-- **Component:** `src/compiler/70.backend/backend/interpreter_calls.spl` `call_hir_function`
-- **Status:** open (predates the lane; found while reviewing it)
+- **Component:** `src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl` `convert_decl_fn`
+  (the interpreter gate in `interpreter_calls.spl` `call_hir_function` was the first suspect)
+- **Status:** fixed in source 2026-12-15 (work/free-me-copyback-20261215); open until a rebuilt
+  Stage 2 passes the closing gate below
 
 ## Reproduction
 
@@ -59,6 +61,45 @@ A free `me f(self: T, …)` function is `is_mutable` with an explicit `self` par
 it is not `is_method`. Its final `self` is never published, so the caller's value is not
 updated. Git blame traces the gate to release commit `915f1d28127`, before this lane.
 
+**Update 2026-12-15: the gate was not the whole cause.** `b2e211abe4e` changed the gate to
+`fn_.is_mutable and not fn_.is_static`, and Stage 2 `stage2_relctl_3c5bfd1` (which contains
+it) still failed the direct spec. The frontend never set `is_mutable` on a free `me`:
+
+- `core/_ParserDecls/fn_struct_decls.spl` `parse_fn_decl` consumed the `me` keyword and
+  kept no marker; every module-level route reaches it (the plain `me` branch in
+  `enum_module_body.spl`, `static me`, and the `@effect`/`@rt`/`@advice`/`@noalloc`/`@gpu`
+  decorator routes). The decl's ASYNC slot cannot carry it: for a method that slot is the
+  0/1/2 receiver mode, but for a free function it is read as `is_async`
+  (`convert_decl_fn`, `shb_extractor`, the `eval_calls` fast path).
+- `_FlatAstBridge/convert_nodes.spl` `convert_decl_fn` passed a literal `false` for
+  `is_mutable`, so `HirFunction.is_mutable` was false and `call_hir_function` never set
+  `copy_receiver`.
+
+Fix: `DECL_FLAG_FREE_ME` (`core/_Ast/decl_nodes.spl`, `decl_set_free_me` /
+`decl_get_is_free_me`, carried by the flat-pool blob with the other `decl_flags`) is set
+by `parse_fn_decl` when the declaration opens with `me`, and becomes
+`ParserFunction.is_mutable` in the bridge (methods keep their own mode-2 override in
+`convert_decl_method_fn`). Evidence on the seed (source-built pipeline):
+`test/01_unit/compiler/frontend/free_me_fn_is_mutable_spec.spl` (plain and decorated `me`)
+and `test/01_unit/compiler/backend/interpreter_free_me_receiver_copyback_e2e_spec.spl`
+went red to green. `HirFunction.is_mutable` now also reaches MIR for free `me`: its `self`
+takes the same no-copy binding as a free function's `mut` struct parameter
+(`function_lowering.spl`, `is_me_receiver`); the native lane is not re-verified.
+
+Related gaps found while fixing, not fixed here:
+
+- `pub me f(self: T)` at module level reports `expected declaration after visibility
+  modifier` in the self-hosted parser (`parse_module_decl_with_visibility` has no `me`
+  arm; recovery still yields the function). No source in `src/` uses it.
+- The direct spec also fails on the Rust seed. Probes: a free `me` writes back when the
+  seed runs `main` through its JIT, or interprets a script with no `std.spec` import; it
+  loses the write when `std.spec` is imported and the run falls back to the seed
+  interpreter (`[engine-demotion]`). Without the import the seed interpreter also writes
+  back a struct argument of a plain `fn`. Likely cause: the Rust parser routes a
+  top-level `me` to `parse_function`, so `is_me_method` stays false and
+  `function_exec.rs` `func_has_writeback_candidates` does not treat `self` as a `me`
+  receiver.
+
 ## Impact
 
 `#17196` introduced exactly this wrapper shape in
@@ -70,3 +111,11 @@ interpreter loses the loader's state changes.
 
 A direct spec with the free-`me` shape above prints `n=1 cfgx=9` on a Stage 2 binary, and
 a plain free `fn f(self: T)` still publishes nothing.
+
+## Stage 2 status (2026-12-15)
+
+Run on `stage2_relctl_3c5bfd1` (sha256 prefix `1a85c2219d96d344`, built before this fix):
+the HIR spec no longer reports the 18 `E_ATTR_REQUIRED_UNINIT` errors on its `HirModule`
+literal, but stops at runtime with `unbound extern function: rt_enum_discriminant` at
+`:35:8`, tracked as `stage2_run_lane_unbound_rt_enum_discriminant_2026-12-15`. The direct spec needs a Stage 2
+rebuilt from this fix.
