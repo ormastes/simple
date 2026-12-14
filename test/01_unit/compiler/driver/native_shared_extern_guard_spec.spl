@@ -1,0 +1,47 @@
+use std.spec.*
+use std.io_runtime.{file_write, file_exists, process_run}
+use std.nogc_async_mut.io.env_ops.{host_os}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.backend.linker.native_config.{NativeLinkConfig}
+use compiler.driver.driver_build.native_link_receipt_v1.{native_shared_link_with_receipt_v1}
+
+describe "hosted shared-library extern definitions":
+    it "rejects a fabricated definition before publishing the library or a receipt":
+        if host_os() != "linux":
+            pending("requires a Linux ELF assembler")
+        else:
+            val root = secure_temp_dir(get_temp_dir(), "shared-extern-").unwrap()
+            val src = root + "/weak.s"
+            val obj = root + "/weak.o"
+            val output = root + "/weak.so"
+            file_write(src, ".text\n.weak missing_shared_impl\n.type missing_shared_impl, @function\nmissing_shared_impl:\n")
+            val (_, err, rc) = process_run("cc", ["-c", "-fPIC", src, "-o", obj])
+            if rc != 0: fail(err)
+            val result = native_shared_link_with_receipt_v1([obj], output, NativeLinkConfig.default())
+            val published = file_exists(output) or file_exists(output + ".link-receipt")
+            val _cleanup = dir_remove_all(root)
+            match result:
+                case Ok(_): fail("published an empty weak extern")
+                case Err(reason): expect(reason).to_contain("missing_shared_impl")
+            expect(published).to_equal(false)
+
+    it "links an implemented external function":
+        if host_os() != "linux":
+            pending("requires Linux shared linking")
+        else:
+            val root = secure_temp_dir(get_temp_dir(), "shared-strong-").unwrap()
+            val src = root + "/strong.c"
+            val obj = root + "/strong.o"
+            val output = root + "/strong.so"
+            file_write(src, "int real_shared_impl(void) { return 42; }\n")
+            val (_, err, rc) = process_run("cc", ["-c", "-fPIC", src, "-o", obj])
+            if rc != 0: fail(err)
+            val result = native_shared_link_with_receipt_v1([obj], output, NativeLinkConfig.default())
+            val published = file_exists(output)
+            val _cleanup = dir_remove_all(root)
+            match result:
+                case Ok(path): expect(path).to_equal(output)
+                case Err(reason): fail(reason)
+            expect(published).to_equal(true)
