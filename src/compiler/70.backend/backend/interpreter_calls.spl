@@ -16,6 +16,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendError, Value}
 use compiler.backend.env.{
     EvalContext,
+    ResolvedBinding,
     Environment,
     InterpModuleIndex,
     SymbolNameMap,
@@ -27,7 +28,7 @@ use compiler.backend.env.{
     ModuleByNameMap,
     invoke_jit_dispatch
 }
-use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled}
+use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled, interp_block_tail_push_name, resolve_sym_name}
 
 extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 use compiler.backend.spy_hir_interp_hook_v1.{
@@ -36,6 +37,7 @@ use compiler.backend.spy_hir_interp_hook_v1.{
 }
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use compiler.backend.interpreter_aop_weave.*
+use compiler.hir.generated.hir_visitor.{HirWalkNode, walk_hir_block}
 use compiler.backend.interpreter_run_abi.{interpreter_run_abi_typed}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.fault_detection.{
@@ -110,9 +112,20 @@ enum BuiltinTag:
 # bug: doc/08_tracking/bug/backend_interp_mut_array_param_index_store_lost_2026-12-12.md
 # ============================================================================
 
+# Shared empty results for the per-call slot helpers (the native runtime does
+# not free, so a fresh `[]` per call is a leak per call).
+var _interp_empty_i64: [i64] = []
+var _interp_empty_bool: [bool] = []
+# The shared-group params of the last mut_args_prepare (read right after it).
+var _interp_margs_owned: [i64] = []
+var _interp_empty_values: [Value] = []
+var _interp_empty_text: [text] = []
+
 var _interp_copyout_depth: i64 = -1
 var _interp_copyout_idx: [i64] = []
 var _interp_copyout_vals: [Value] = []
+# A published index also carries two flags (interp_copyout_pack): the callee
+# still owned the array on exit, and its body's tail push returned it.
 
 fn interp_copyout_clear():
     if _interp_copyout_depth >= 0:
@@ -124,6 +137,158 @@ fn interp_copyout_publish(depth: i64, idx: [i64], vals: [Value]):
     _interp_copyout_depth = depth
     _interp_copyout_idx = idx
     _interp_copyout_vals = vals
+
+val INTERP_COPYOUT_OWNED_FLAG: i64 = 1048576
+val INTERP_COPYOUT_LENT_FLAG: i64 = 2097152
+
+fn interp_copyout_pack(param_idx: i64, owned: bool, lent: bool) -> i64:
+    var packed = param_idx
+    if owned:
+        packed = packed + INTERP_COPYOUT_OWNED_FLAG
+    if lent:
+        packed = packed + INTERP_COPYOUT_LENT_FLAG
+    packed
+
+# ============================================================================
+# Call ownership transfer for `mut` array params. A call site whose plain
+# local argument owns its array (Environment.owns_array), and is named by no
+# other argument, hands that ownership to the callee: the argument is read
+# without forgetting ownership, kept only if still owned after every argument
+# was evaluated (an argument like `wrap(a)` reads `a` and revokes it), then
+# forgotten by the caller and published here, tagged with the callee's frame
+# depth. call_hir_function takes the slot first thing and marks the matching
+# eligible `mut` param owned, so its pushes and index stores write in place.
+# On exit it reports whether each param still owned its array; copyout_finish
+# makes the caller own the stored array again. Globals never transfer.
+# On an Err exit there is no copy-out: in-place growth made by the callee stays
+# visible in the caller's binding (it shared the handle).
+# ============================================================================
+
+
+var _interp_xfer_depth: i64 = -1
+var _interp_xfer_idx: [i64] = []
+
+fn interp_xfer_clear():
+    """Clears both call-site slots (transfer and argument expressions)."""
+    if _interp_xfer_depth >= 0:
+        _interp_xfer_depth = -1
+        _interp_xfer_idx = _interp_empty_i64
+    interp_callsite_clear()
+
+fn interp_xfer_publish(depth: i64, idx: [i64]):
+    if idx.len() > 0:
+        _interp_xfer_depth = depth
+        _interp_xfer_idx = idx
+
+fn interp_call_publish(depth: i64, idx: [i64], has_recv: bool, recv: HirExpr, call_args: [HirCallArg]):
+    """Both call-site slots for the dispatch entering at `depth`."""
+    interp_xfer_publish(depth, idx)
+    interp_callsite_publish(depth, has_recv, recv, call_args)
+
+fn interp_call_publish_vals(depth: i64, idx: [i64], has_recv: bool, recv: HirExpr, call_args: [HirCallArg], vals: [Value]):
+    """interp_call_publish when the argument values (receiver first) are known:
+    with nothing transferred and no array argument the callee has nothing to
+    read, so both slots stay empty and the callee skips its prologue."""
+    if idx.len() == 0:
+        # The callee re-reads or shares only array arguments, and only after
+        # an argument ran code (one array) or when two arrays may share a name.
+        var arrays = 0
+        for v in vals:
+            match v:
+                case Value.Array(_): arrays = arrays + 1
+                case _: ()
+        var needed = arrays >= 2
+        if arrays == 1:
+            if has_recv and not interp_xfer_simple_arg(recv):
+                needed = true
+            for ca in call_args:
+                if not needed and not interp_xfer_simple_arg(ca.value):
+                    needed = true
+        if not needed:
+            # A slot a builtin left untaken must not reach this callee.
+            if _interp_xfer_depth >= 0 or _interp_cs_depth >= 0:
+                interp_xfer_clear()
+            return
+    interp_xfer_publish(depth, idx)
+    interp_callsite_publish(depth, has_recv, recv, call_args)
+
+# The call site's argument expressions, for the callee to read its `mut`
+# array params after every argument was evaluated (a later argument may have
+# changed the variable through its own copy-out: `add(b, addlen(b, 40))`).
+# Published with the same depth tag as the transfer slot; taken first thing.
+var _interp_cs_depth: i64 = -1
+var _interp_cs_has_recv: bool = false
+var _interp_cs_recv: [HirExpr] = []
+var _interp_cs_args: [HirCallArg] = []
+
+fn interp_callsite_publish(depth: i64, has_recv: bool, recv: HirExpr, call_args: [HirCallArg]):
+    _interp_cs_depth = depth
+    _interp_cs_has_recv = has_recv
+    if has_recv:
+        # One reused slot: no per-call allocation.
+        if _interp_cs_recv.len() == 0:
+            _interp_cs_recv.push(recv)
+        else:
+            _interp_cs_recv[0] = recv
+    _interp_cs_args = call_args
+
+fn interp_callsite_clear():
+    if _interp_cs_depth >= 0:
+        _interp_cs_depth = -1
+
+fn interp_plain_var_arg(e: HirExpr) -> bool:
+    match e.kind:
+        case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_): true
+        case _: false
+
+fn interp_xfer_simple_arg(e: HirExpr) -> bool:
+    """A literal or a plain variable: evaluating it runs no code."""
+    match e.kind:
+        case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_): true
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.StringLit(_, None) |
+                HirExprKind.BoolLit(_) | HirExprKind.CharLit(_): true
+        case _: false
+
+fn interp_xfer_take(depth: i64) -> [i64]:
+    """The param indices handed over to the call entering at `depth`; always
+    clears the slot."""
+    if _interp_xfer_depth < 0:
+        return _interp_empty_i64
+    val idx = if _interp_xfer_depth == depth: _interp_xfer_idx else: _interp_empty_i64
+    _interp_xfer_depth = -1
+    _interp_xfer_idx = _interp_empty_i64
+    idx
+
+# A discarded call whose callee's body tail pushed onto a transferred param:
+# copyout_finish records the caller's place and the call's span here;
+# eval_discarded_expr gives the place ownership back only for its own span.
+var _interp_lent_tail_name: text = ""
+var _interp_lent_tail_start: i64 = -1
+var _interp_lent_tail_end: i64 = -1
+var _interp_lent_tail_line: i64 = -1
+var _interp_lent_tail_col: i64 = -1
+
+fn interp_lent_tail_record(name: text, span: Span):
+    _interp_lent_tail_name = name
+    _interp_lent_tail_start = span.start
+    _interp_lent_tail_end = span.end
+    _interp_lent_tail_line = span.line
+    _interp_lent_tail_col = span.col
+
+fn interp_lent_tail_clear():
+    if _interp_lent_tail_name != "":
+        _interp_lent_tail_name = ""
+
+fn interp_lent_tail_take(span: Span) -> text:
+    """The recorded place when the record was made for this very call
+    expression (same non-empty span); always clears the record."""
+    if _interp_lent_tail_name == "":
+        return ""
+    val name = _interp_lent_tail_name
+    _interp_lent_tail_name = ""
+    if span.end > 0 and _interp_lent_tail_start == span.start and _interp_lent_tail_end == span.end and _interp_lent_tail_line == span.line and _interp_lent_tail_col == span.col:
+        return name
+    ""
 
 fn interp_copyout_supported_value(v: Value) -> bool:
     match v:
@@ -160,6 +325,113 @@ fn interp_copyout_is_index(e: HirExpr) -> bool:
     match e.kind:
         case HirExprKind.Index(_, _): true
         case _: false
+
+# ---- Does a callee write a parameter? (transfer only into writers) ----
+# A transferred array is marked owned in the callee only when the callee may
+# write that parameter. "Write" is conservative: any use of the name other than
+# `name.len()` / `name.is_empty()` counts (index or field stores, any other
+# method, passing it on, a closure capture, aliasing, iteration), as does an
+# assignment rooted at it and any name the walk cannot resolve. An untouched
+# parameter still holds the caller's unique array on return, so the caller
+# keeps owning it (interp_copyout_pack owned flag) without the callee paying
+# the owned-mark and scope-pop bookkeeping.
+
+struct InterpParamUse:
+    name: text
+    total: i64
+    safe: i64
+    written: bool
+    ctx: EvalContext
+
+fn interp_expr_names(e: HirExpr, name: text, ctx: EvalContext) -> bool:
+    match e.kind:
+        case HirExprKind.NamedVar(_, n): n == name
+        case HirExprKind.Var(sym): resolve_sym_name(sym, ctx) == name
+        case _: false
+
+fn interp_expr_rooted_at(e: HirExpr, name: text, ctx: EvalContext) -> bool:
+    match e.kind:
+        case HirExprKind.NamedVar(_, n): n == name
+        case HirExprKind.Var(sym): resolve_sym_name(sym, ctx) == name
+        case HirExprKind.Field(b, _, _): interp_expr_rooted_at(b, name, ctx)
+        case HirExprKind.Index(b, _): interp_expr_rooted_at(b, name, ctx)
+        case _: false
+
+fn interp_param_use_visit(node: HirWalkNode, state: InterpParamUse) -> InterpParamUse:
+    var st = state
+    match node:
+        case HirWalkNode.Expr(e):
+            match e.kind:
+                case HirExprKind.NamedVar(_, n):
+                    if n == st.name:
+                        st.total = st.total + 1
+                case HirExprKind.Var(sym):
+                    val vn = resolve_sym_name(sym, st.ctx)
+                    if vn == st.name or vn == "":
+                        st.total = st.total + 1
+                case HirExprKind.MethodCall(recv, mname, margs, _):
+                    if margs.len() == 0 and (mname == "len" or mname == "is_empty") and interp_expr_names(recv, st.name, st.ctx):
+                        st.safe = st.safe + 1
+                case _: ()
+        case HirWalkNode.Stmt(stmt):
+            match stmt.kind:
+                case HirStmtKind.Assign(target, _, _):
+                    if interp_expr_rooted_at(target, st.name, st.ctx):
+                        st.written = true
+                case _: ()
+        case _: ()
+    st
+
+struct InterpParamWrites:
+    """One function's verdicts, keyed by its defining module and symbol.
+    Identity is checked on every hit (module path, name, span) so two
+    same-named functions in different modules never share a verdict."""
+    module_path: text
+    name: text
+    start: i64
+    end: i64
+    written: [bool]
+
+# Symbol id -> verdicts of every function with that id (ids repeat across modules).
+var _interp_param_writes: Dict<i64, [InterpParamWrites]> = {}
+
+fn interp_param_writes_hit(sym: i64, module_path: text, name: text, start: i64, end: i64) -> [bool]:
+    """A cached verdict for exactly this function, else empty."""
+    if val bucket = _interp_param_writes.get(sym):
+        for e in bucket:
+            if e.module_path == module_path and e.name == name and e.start == start and e.end == end:
+                return e.written
+    _interp_empty_bool
+
+fn interp_param_writes(fn_: HirFunction, ctx: EvalContext) -> [bool]:
+    """Per parameter: the body may write it. Computed once per function and
+    cached under (defining module, symbol). The defining module is ctx.module
+    only when that module's own table holds this exact function; otherwise
+    (a call dispatched under another module's context) every parameter counts
+    as written and nothing is cached, which keeps the transfer sound."""
+    var all_written: [bool] = []
+    for p0 in fn_.params:
+        all_written.push(true)
+    val sym = fn_.symbol.id
+    if sym < 0:
+        return all_written
+    if val own = ctx.module.functions.get(fn_.symbol):
+        if own.name != fn_.name or own.span.start != fn_.span.start or own.span.end != fn_.span.end or own.params.len() != fn_.params.len():
+            return all_written
+    else:
+        return all_written
+    var written: [bool] = []
+    for p in fn_.params:
+        val use0 = InterpParamUse(name: p.name, total: 0, safe: 0, written: false, ctx: ctx)
+        val use1 = walk_hir_block<InterpParamUse>(fn_.body, use0, interp_param_use_visit)
+        written.push(use1.written or use1.total > use1.safe)
+    var bucket: [InterpParamWrites] = []
+    if val old = _interp_param_writes.get(sym):
+        for e in old:
+            bucket.push(e)
+    bucket.push(InterpParamWrites(module_path: ctx.module.path, name: fn_.name, start: fn_.span.start, end: fn_.span.end, written: written))
+    _interp_param_writes[sym] = bucket
+    written
 
 fn interp_copyout_struct_receiver(is_method: bool, name: text, value: Value) -> bool:
     # A method binds its receiver as self/me. Param 0 of a free me fn is the
@@ -912,6 +1184,31 @@ impl InterpreterBackendImpl:
         self.call_hir_function(fn_, args, ctx)
 
     fn call_hir_function(fn_: HirFunction, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>:
+        # First: params whose caller handed over its owned array (call
+        # ownership transfer); taken before advice or defaults can call.
+        var xfer_idx: [i64] = _interp_empty_i64
+        var cs_names: [text] = _interp_empty_text
+        if _interp_cs_depth >= 0 or _interp_xfer_depth >= 0:
+            xfer_idx = interp_xfer_take(ctx.env.scope_depth())
+            cs_names = self.callsite_take_names(ctx, args)
+            if cs_names.len() > 0:
+                # Only now (an argument can change something): does the callee
+                # have a `mut` param (inline: no HirFunction entry copy).
+                var cs_wants = false
+                for cs_p in fn_.params:
+                    var cs_mut = cs_p.is_mutable
+                    match cs_p.type_.kind:
+                        case HirTypeKind.Ref(_, cs_ref_mut): cs_mut = cs_ref_mut
+                        case _: ()
+                    if cs_mut and cs_p.name != "self" and cs_p.name != "me":
+                        cs_wants = true
+                if not cs_wants:
+                    cs_names = _interp_empty_text
+        # `mut` array params read their argument variable now, after every
+        # argument was evaluated, in the caller's scope (before enter_frame).
+        # Two `mut` params naming the same variable share one copy of it.
+        val call_vals: [Value] = if cs_names.len() > 0: self.mut_args_prepare(fn_, args, cs_names, xfer_idx, ctx) else: args
+        val m_owned: [i64] = if cs_names.len() > 0: _interp_margs_owned else: _interp_empty_i64
         if not increment_recursion_depth():
             val depth_limit = get_max_recursion_depth()
             return Err(BackendError.runtime_error("stack overflow: recursion depth exceeded limit ({depth_limit}) in {fn_.name}", Some(fn_.span)))
@@ -964,6 +1261,7 @@ impl InterpreterBackendImpl:
         # bool read per parameter and nothing after the body.
         var has_mut_param = false
         var copy_receiver = false
+        var xfer_untouched: [i64] = _interp_empty_i64
         var i = 0
         while i < n_params:
             val param = fn_.params[i]
@@ -979,7 +1277,7 @@ impl InterpreterBackendImpl:
                 if copyout_candidate:
                     has_mut_param = param.name != "self" and param.name != "me"
             val value = if i < n_args:
-                args[i]
+                call_vals[i]
             elif param.has_default:
                 val def_chk = if (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance) or hir_local_annotation_state(ctx.module, param.symbol) != 0):
                     self.validate_contextual_integer_slot(param.default, param.type_, ctx)
@@ -1009,6 +1307,28 @@ impl InterpreterBackendImpl:
             val param_has_decl = (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance)) or hir_local_annotation_state(ctx.module, param.symbol) != 0
             val tracked_param_ty: HirType? = if param_has_decl and rt_heap_ref_wellformed(param.type_): Some(param.type_) else: None
             ctx.env.set_declared_type(param.name, tracked_param_ty)
+            # Same answer as interp_copyout_param_eligible, read inline (no
+            # HirParam entry copy), and only when a transfer or a shared group
+            # names this position.
+            var bind_mut = false
+            if (xfer_idx.len() > 0 and xfer_idx.contains(i)) or (m_owned.len() > 0 and m_owned.contains(i)):
+                bind_mut = param.is_mutable
+                match param.type_.kind:
+                    case HirTypeKind.Ref(_, bind_ref_mut): bind_mut = bind_ref_mut
+                    case _: ()
+                bind_mut = bind_mut and param.name != "self" and param.name != "me"
+            if bind_mut and xfer_idx.len() > 0 and xfer_idx.contains(i):
+                var xfer_writes = interp_param_writes_hit(fn_.symbol.id, ctx.module.path, fn_.name, fn_.span.start, fn_.span.end)
+                if xfer_writes.len() == 0:
+                    xfer_writes = interp_param_writes(fn_, ctx)
+                if i < xfer_writes.len() and not xfer_writes[i]:
+                    if xfer_untouched.len() == 0:
+                        xfer_untouched = []
+                    xfer_untouched.push(i)
+                else:
+                    ctx.env.mark_owned_array(param.name, frame_depth)
+            if bind_mut and m_owned.len() > 0 and m_owned.contains(i):
+                ctx.env.mark_shared_mut(param.name, frame_depth)
             # HIR carries me on the function for implicit and explicit receivers.
             if i == 0 and i < n_args and fn_.is_mutable and not fn_.is_static:
                 copy_receiver = interp_copyout_struct_receiver(fn_.is_method, param.name, value)
@@ -1052,14 +1372,20 @@ impl InterpreterBackendImpl:
         # shadowing inner local is never mistaken for the parameter.
         var out_idx: [i64] = []
         var out_vals: [Value] = []
+        # "Lent" only for the push that IS the body's tail expression (its value
+        # is the call's result), never a mark left by an earlier statement.
         if has_mut_param:
+            val tail_push = if ctx.env.lent_array != "": interp_block_tail_push_name(fn_.body, ctx) else: ""
             var j = 0
             while j < n_params and j < n_args:
                 val mp = fn_.params[j]
                 if (j == 0 and copy_receiver) or interp_copyout_param_eligible(mp):
+                    # Peeked before resolve_binding forgets it.
+                    val mp_owned = ctx.env.owns_array(mp.name, frame_depth) or (xfer_untouched.len() > 0 and xfer_untouched.contains(j))
+                    val mp_lent = tail_push != "" and tail_push == mp.name and ctx.env.lent_is(mp.name)
                     if val final_v = ctx.env.resolve_binding(mp.name).value:
                         if interp_copyout_supported_value(final_v):
-                            out_idx.push(j)
+                            out_idx.push(interp_copyout_pack(j, mp_owned, mp_lent))
                             out_vals.push(final_v)
                 j = j + 1
         ctx.env.spy_active_fn = prev_spy_fn
@@ -1073,6 +1399,210 @@ impl InterpreterBackendImpl:
             interp_copyout_publish(frame_depth, out_idx, out_vals)
         Ok(result)
 
+    # ---- call ownership transfer (see interp_xfer_take) ----
+
+    fn callsite_take_names(ctx: EvalContext, args: [Value]) -> [text]:
+        """The plain variable each argument names (receiver first), when the
+        call-site slot was published for this call, the callee has `mut`
+        params, and mut_args_prepare can change something: an argument ran
+        code after an earlier argument was read, or one variable is named
+        twice. Empty otherwise (no allocation); always clears the slot."""
+        if _interp_cs_depth < 0:
+            return _interp_empty_text
+        if _interp_cs_depth != ctx.env.scope_depth():
+            interp_callsite_clear()
+            return _interp_empty_text
+        # Only an array argument can be re-read or shared: none, nothing to do.
+        var arrays = 0
+        for av in args:
+            match av:
+                case Value.Array(_): arrays = arrays + 1
+                case _: ()
+        if arrays == 0:
+            interp_callsite_clear()
+            return _interp_empty_text
+        val has_recv = _interp_cs_has_recv and _interp_cs_recv.len() > 0
+        var runs_code = has_recv and not interp_xfer_simple_arg(_interp_cs_recv[0])
+        var plain = if has_recv and interp_plain_var_arg(_interp_cs_recv[0]): 1 else: 0
+        for sa in _interp_cs_args:
+            if not runs_code and not interp_xfer_simple_arg(sa.value):
+                runs_code = true
+            if interp_plain_var_arg(sa.value):
+                plain = plain + 1
+        if not runs_code and (arrays < 2 or plain < 2 or not self.callsite_names_repeat(has_recv, ctx)):
+            interp_callsite_clear()
+            return _interp_empty_text
+        var names: [text] = []
+        if has_recv:
+            names.push(self.copyout_bare_name(_interp_cs_recv[0], ctx))
+        for ca in _interp_cs_args:
+            names.push(self.copyout_bare_name(ca.value, ctx))
+        interp_callsite_clear()
+        names
+
+    fn callsite_names_repeat(has_recv: bool, ctx: EvalContext) -> bool:
+        """Some caller variable reaches two argument positions (no allocation)."""
+        val n = _interp_cs_args.len() + (if has_recv: 1 else: 0)
+        var i = 0
+        while i < n:
+            val ei = if has_recv and i == 0: _interp_cs_recv[0] else: _interp_cs_args[i - (if has_recv: 1 else: 0)].value
+            if interp_plain_var_arg(ei):
+                val ni = self.copyout_bare_name(ei, ctx)
+                if ni != "":
+                    var j = i + 1
+                    while j < n:
+                        val ej: HirExpr = _interp_cs_args[j - (if has_recv: 1 else: 0)].value
+                        if interp_plain_var_arg(ej) and self.copyout_bare_name(ej, ctx) == ni:
+                            return true
+                        j = j + 1
+            i = i + 1
+        false
+
+    fn mut_args_prepare(fn_: HirFunction, args: [Value], names: [text], xfer_idx: [i64], ctx: EvalContext) -> [Value]:
+        """Each eligible `mut` array param named by a plain variable reads that
+        variable now (in the caller's scope, after every argument ran), so a
+        later argument's own copy-out is not lost. Two `mut` params naming the
+        same variable share one copy of it and own it together (both publish;
+        copyout_merge_aliases merges identical forks once). Returns `args`
+        itself, and allocates nothing, when no argument changes."""
+        var vals: [Value] = _interp_empty_values
+        var copied = false
+        var owned: [i64] = _interp_empty_i64
+        var follow: [i64] = _interp_empty_i64
+        val n = if fn_.params.len() < args.len(): fn_.params.len() else: args.len()
+        # Per position: an eligible `mut` param (interp_copyout_param_eligible, inline).
+        var elig: [bool] = []
+        for ep in fn_.params:
+            var e_mut = ep.is_mutable
+            match ep.type_.kind:
+                case HirTypeKind.Ref(_, e_ref_mut): e_mut = e_ref_mut
+                case _: ()
+            elig.push(e_mut and ep.name != "self" and ep.name != "me")
+        var i = 0
+        while i < n:
+            val nm = if i < names.len(): names[i] else: ""
+            if nm != "" and elig[i] and not (follow.len() > 0 and follow.contains(i)):
+                val arg_i = if copied: vals[i] else: args[i]
+                var is_array = false
+                match arg_i:
+                    case Value.Array(_): is_array = true
+                    case _: ()
+                # Arrays only: a later argument's copy-out can grow an array
+                # variable, while a scalar/text/struct argument keeps the value
+                # it had when evaluated (seed parity: two(gx, bump_gx()) = 12).
+                # A transferred argument is already the variable's array.
+                if is_array and not xfer_idx.contains(i):
+                    if val cur = ctx.env.lookup(nm):
+                        match cur:
+                            case Value.Array(_):
+                                if not copied:
+                                    vals = interp_copyout_copy_values(args)
+                                    copied = true
+                                vals[i] = cur
+                            case _: ()
+                if is_array:
+                    var has_member = false
+                    var j = i + 1
+                    while j < n and not has_member:
+                        if j < names.len() and names[j] == nm and elig[j]:
+                            has_member = true
+                        j = j + 1
+                    if has_member:
+                        val cur_i = if copied: vals[i] else: args[i]
+                        match cur_i:
+                            case Value.Array(ae):
+                                if not copied:
+                                    vals = interp_copyout_copy_values(args)
+                                    copied = true
+                                if owned.len() == 0:
+                                    owned = []
+                                    follow = []
+                                val shared = backend_value_array_v1(interp_copyout_copy_values(ae))
+                                vals[i] = shared
+                                owned.push(i)
+                                j = i + 1
+                                while j < n:
+                                    if j < names.len() and names[j] == nm and elig[j]:
+                                        vals[j] = shared
+                                        owned.push(j)
+                                        follow.push(j)
+                                    j = j + 1
+                            case _: ()
+            i = i + 1
+        _interp_margs_owned = owned
+        if copied: vals else: args
+
+    fn xfer_plan(has_recv: bool, recv: HirExpr, call_args: [HirCallArg], ctx: EvalContext) -> [text]:
+        """Per param position (the receiver first when `has_recv`): the plain
+        local argument that owns its array and is named by no other plain
+        argument, else "". Empty when nothing is owned (the common case)."""
+        if not ctx.env.has_owned_arrays():
+            return _interp_empty_text
+        # Only when every argument is a literal or a plain variable: any other
+        # argument (a call, a push, a field read) runs code after a peeked
+        # argument was read and could grow or alias it.
+        if has_recv and not interp_xfer_simple_arg(recv):
+            return _interp_empty_text
+        for sa in call_args:
+            if not interp_xfer_simple_arg(sa.value):
+                return _interp_empty_text
+        # One pass, no allocation until a position is picked: a position names
+        # an owned array that no other argument names.
+        val n_pos = call_args.len() + (if has_recv: 1 else: 0)
+        var plan: [text] = _interp_empty_text
+        var p = 0
+        while p < n_pos:
+            val nm = self.copyout_bare_name(self.xfer_pos_expr(has_recv, recv, call_args, p), ctx)
+            if nm != "" and ctx.env.owned_name(nm):
+                var unique = true
+                var q = 0
+                while q < n_pos and unique:
+                    if q != p and self.copyout_bare_name(self.xfer_pos_expr(has_recv, recv, call_args, q), ctx) == nm:
+                        unique = false
+                    q = q + 1
+                if unique:
+                    val b: ResolvedBinding = ctx.env.resolve_binding_peek(nm)
+                    if b.scope_index >= 0 and ctx.env.owns_array(nm, b.scope_index):
+                        if plan.len() == 0:
+                            plan = []
+                            var f = 0
+                            while f < n_pos:
+                                plan.push("")
+                                f = f + 1
+                        plan[p] = nm
+            p = p + 1
+        plan
+
+    fn xfer_pos_expr(has_recv: bool, recv: HirExpr, call_args: [HirCallArg], p: i64) -> HirExpr:
+        if has_recv:
+            if p == 0:
+                return recv
+            return call_args[p - 1].value
+        call_args[p].value
+
+    fn xfer_arg_value(plan: [text], pos: i64, ctx: EvalContext) -> Value:
+        """A planned argument's value (plan[pos] != ""), read without
+        forgetting its ownership."""
+        ctx.env.resolve_binding_peek(plan[pos]).value ?? Value.Nil
+
+    fn xfer_release(plan: [text], ctx: EvalContext) -> [i64]:
+        """After every argument was evaluated: the planned positions whose
+        binding still owns its array. The caller forgets each (the callee owns
+        it for the call, or the value escaped into a non-call use)."""
+        if plan.len() == 0:
+            return _interp_empty_i64
+        var kept: [i64] = []
+        var p = 0
+        while p < plan.len():
+            val nm = plan[p]
+            if nm != "":
+                val b: ResolvedBinding = ctx.env.resolve_binding_peek(nm)
+                if b.scope_index >= 0 and ctx.env.owns_array(nm, b.scope_index):
+                    kept.push(p)
+                ctx.env.forget_owned_array(nm)
+            p = p + 1
+        kept
+
     fn copyout_begin(ctx: EvalContext) -> i64:
         """Call-site half of `mut` param copy-out: drop any stale publication
         and return the depth tag the immediate callee will publish under."""
@@ -1084,8 +1614,13 @@ impl InterpreterBackendImpl:
         into the caller's argument place (best-effort: never fails the call). Parameter 0 maps to `recv` when the
         call has a receiver (instance method / UFCS), else to `call_args[0]`.
         Non-place arguments (literals, calls) are skipped."""
+        # A transfer the callee never took (builtin, closure, extern, JIT)
+        # must not reach a later call at this depth.
+        if _interp_xfer_depth >= 0 or _interp_cs_depth >= 0:
+            interp_xfer_clear()
         if _interp_copyout_depth != depth:
             return result
+        # Flags are decoded where used (interp_copyout_pack): no per-call lists.
         val idx = _interp_copyout_idx
         val vals = _interp_copyout_vals
         interp_copyout_clear()
@@ -1096,7 +1631,7 @@ impl InterpreterBackendImpl:
         var has_target: [bool] = []
         var k = 0
         while k < idx.len():
-            val pi = idx[k]
+            val pi = idx[k] % INTERP_COPYOUT_OWNED_FLAG
             if has_recv and pi == 0:
                 targets.push(recv)
                 has_target.push(true)
@@ -1120,7 +1655,20 @@ impl InterpreterBackendImpl:
             # place that cannot take the store never changes the call result.
             if not skip and has_target[k] and self.copyout_place_kind(targets[k], ctx) != 0:
                 match self.write_back(targets[k], vals[k], ctx, span):
-                    case Ok(_): ()
+                    case Ok(_):
+                        # The callee's frame is gone: a plain local that took
+                        # an array the callee still owned holds it alone.
+                        val k_owned = (idx[k] / INTERP_COPYOUT_OWNED_FLAG) % 2 == 1
+                        val k_lent = (idx[k] / INTERP_COPYOUT_LENT_FLAG) % 2 == 1
+                        if k_owned or k_lent:
+                            val back_name = self.copyout_bare_name(targets[k], ctx)
+                            if back_name != "":
+                                val back_idx = ctx.env.resolve_binding_peek(back_name).scope_index
+                                if back_idx >= 0:
+                                    if k_owned:
+                                        ctx.env.mark_owned_array(back_name, back_idx)
+                                    elif k_lent:
+                                        interp_lent_tail_record(back_name, span)
                     case Err(_): ()
             k = k + 1
         result
@@ -1183,7 +1731,17 @@ impl InterpreterBackendImpl:
             # Explicit copies: the merge must never write through to `base` or a fork.
             var merged: [Value] = interp_copyout_copy_values(base)
             var changed = false
+            var seen_forks: [i64] = []
             for m in members:
+                # Two `mut` params bound to one shared copy (mut_args_prepare)
+                # publish the same array twice: merge it once.
+                var dup_fork = false
+                for sm in seen_forks:
+                    if self.copyout_same_array(vals[sm], vals[m]):
+                        dup_fork = true
+                seen_forks.push(m)
+                if dup_fork:
+                    continue
                 match vals[m]:
                     case Value.Array(fe):
                         var prefix_same = fe.len() >= base_len
@@ -1215,6 +1773,23 @@ impl InterpreterBackendImpl:
                 consumed[m] = true
             gi = gi + 1
         consumed
+
+    fn copyout_same_array(a: Value, b: Value) -> bool:
+        """Element-wise equal arrays."""
+        match a:
+            case Value.Array(ae):
+                match b:
+                    case Value.Array(be):
+                        if ae.len() != be.len():
+                            return false
+                        var t = 0
+                        while t < ae.len():
+                            if not self.values_equal(ae[t], be[t]):
+                                return false
+                            t = t + 1
+                        true
+                    case _: false
+            case _: false
 
     fn call_function_by_id(method_id: SymbolId, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         self.call_function_by_id_with_hir_args(method_id, [], false, 0, args, ctx, span)

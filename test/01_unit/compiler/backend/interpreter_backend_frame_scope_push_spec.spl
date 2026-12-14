@@ -1,0 +1,47 @@
+# HIR interpreter: a callee resolves names in its own frame, then module
+# globals, so a caller's same-named local never shadows a global it stores to
+# (Environment.frame_base); `push` on a plain variable keeps value semantics
+# (eval_named_array_push). Embedded-frontend twin of
+# interpreter_frame_scope_push_alias_direct_spec.spl.
+#
+# @cover src/compiler/70.backend/backend/env.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+#
+# doc/08_tracking/bug/stage2_interp_callee_global_index_store_hits_caller_local_2026-12-13.md
+# doc/08_tracking/bug/stage2_interp_push_aliases_shared_array_2026-12-13.md
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn iso_run(src: text) -> text:
+    val module = parse_full_frontend(src, "iso_main.spl", "iso_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("iso_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+
+describe "HIR interpreter call-frame resolution and push":
+    it "stores a callee's index writes in the global, not the caller's local":
+        expect(iso_run("var a: [i64] = [1, 2, 3]\n\nfn touch():\n    a[0] = 50\n    a[1] = 60\n\nfn read_g() -> [i64]:\n    a\n\nfn caller() -> i64:\n    var a = [7, 8, 9]\n    touch()\n    val g = read_g()\n    a[0] * 1000 + g[0] * 10 + g[2]\n\nfn main() -> i64:\n    val c = caller()\n    val g = read_g()\n    c * 1000 + g[1] * 10 + g[2]\n")).to_equal("int:7503603")
+
+    it "resolves a global inside a closure called under a shadowing local":
+        expect(iso_run("var a: [i64] = [4, 5]\n\nfn reader() -> i64:\n    val f = \\: a[0]\n    f()\n\nfn main() -> i64:\n    var a = [9]\n    reader() * 10 + a[0]\n")).to_equal("int:49")
+
+    it "pushes onto a copy when the array is shared":
+        expect(iso_run("fn main() -> i64:\n    var b = [1, 2, 3]\n    var c = b\n    c.push(5)\n    for i in 0..100:\n        c.push(i)\n    b.len() * 1000 + c.len()\n")).to_equal("int:3104")
+
+    it "pushes onto a module global from a callee under a shadowing local":
+        expect(iso_run("var g: [i64] = []\n\nfn add(v: i64):\n    g.push(v)\n\nfn main() -> i64:\n    add(1)\n    val s = g\n    add(2)\n    var g = [9]\n    add(3)\n    s.len() * 100 + g.len() * 10 + g[0]\n")).to_equal("int:119")
+
+    it "transfers an owned array into a mut param and keeps earlier aliases":
+        expect(iso_run("fn add(mut xs: [i64], v: i64):\n    xs.push(v)\n\nfn main() -> i64:\n    var a: [i64] = []\n    a.push(1)\n    val snap = a\n    a.push(2)\n    for i in 0..50:\n        add(a, i)\n    var b: [i64] = []\n    b.push(4)\n    add(b, b.len())\n    snap.len() * 10000 + a.len() * 10 + b[1]\n")).to_equal("int:10521")
