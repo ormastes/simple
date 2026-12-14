@@ -120,6 +120,20 @@ impl MirToC:
                     mir_runtime_owned_local_symbol(source_function.name)
                 else:
                     source_function.name
+        # Keep the Simple ABI for calls within the module. Only the hosted
+        # entry wrapper has the C++-required int return type.
+        var entry_symbol = ""
+        var entry_void = false
+        if self.source_function_symbols.has("main"):
+            for entry_key in module.functions.keys():
+                val entry = module.functions[entry_key]
+                if entry.name == "main" and entry.blocks.len() > 0 and entry.signature.params.len() == 0:
+                    entry_symbol = "spl_program_entry_v1"
+                    while self.source_function_symbols.has(entry_symbol):
+                        entry_symbol = entry_symbol + "_"
+                    self.source_function_symbols["main"] = entry_symbol
+                    entry_void = self.type_mapper.map_return_type(entry.signature.return_type) == "void"
+                    break
         # Emit header preamble
         self.builder.emit_header_file_header()
 
@@ -153,6 +167,16 @@ impl MirToC:
 
         # Emit extern "C" wrappers for @export("C") functions and classes
         self.emit_export_wrappers(module)
+        if entry_symbol != "":
+            self.builder.emit_raw(r"#ifndef SPL_SHARED_LIBRARY")
+            self.builder.start_function("int", "main", "void")
+            if entry_void:
+                self.builder.emit(entry_symbol + "();")
+                self.builder.emit_return(Some("0"))
+            else:
+                self.builder.emit_return(Some("static_cast<int>(" + entry_symbol + "())"))
+            self.builder.end_function()
+            self.builder.emit_raw(r"#endif")
 
         self.builder.build()
 
@@ -635,9 +659,9 @@ impl MirToC:
     me translate_operand(operand: MirOperand) -> text:
         match operand.kind:
             case Copy(local):
-                self.get_local(local)
+                self.get_local(local.id)
             case Move(local):
-                self.get_local(local)
+                self.get_local(local.id)
             case Const(value, type_):
                 self.translate_const_value(value)
             case _:
