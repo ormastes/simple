@@ -10,7 +10,11 @@
 use app.io.cli_ops.{cli_current_exe_path}
 use app.io.env_ops.{cwd, env_get, env_vars}
 use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
 use app.test_runner_new.sdn_worker_protocol.{TestRunnerSdnMessage, validate_test_runner_sdn_message}
+use app.test_runner_new.trace_execution_config.{TraceExecutionConfigCapture, verify_trace_worker_binding}
+use app.test_runner_new.trace_worker_identity.{verify_trace_worker_digest}
+use std.common.traceability.run_plan.{TraceRunPlan, validate_trace_run_plan}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
@@ -20,9 +24,8 @@ use std.common.process.observation_v4.{PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS
     ProcessObservationEnforcementKindV4, ProcessObservationDescendantPolicyV4,
     process_observation_monitor_group_gap_v4,
     freeze_process_observation_receipt_v4, freeze_process_observation_cleanup_receipt_v4}
-use std.nogc_sync_mut.io.process_observation_v4.{OwnedCwdPinV4,
-    ProcessObservationStartV4, process_observation_capabilities_v4}
-use std.nogc_sync_mut.sosix.memory_executable_v1.{SosixMemoryExecutableV1}
+use std.nogc_sync_mut.io.process_observation_v4.{OwnedCwdPinV4, OwnedExecutablePin,
+    ProcessObservationStartV4, process_observation_capabilities_v4, process_observation_start_pinned_v4}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_remove,
     file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
@@ -211,14 +214,9 @@ fn _sdn_collect(started: ProcessObservationStartV4) -> SdnChildCapture:
     if _sdn_diagnostics(receipt).is_err(): failure = "SDN worker diagnostics are oversized or invalid UTF-8"
     SdnChildCapture(exit_code: packet.exit_code, failure: failure, cleanup_safe: safe)
 
-fn _sdn_launch(binary: text, directory: text, arguments: [text], environment: [ProcessObservationEnvironmentV4], capabilities: i64) -> SdnChildCapture:
-    val executable_result = SosixMemoryExecutableV1.prepare(binary)
-    if executable_result.is_err():
-        return SdnChildCapture(exit_code: -1, failure: "SDN worker executable pin failed", cleanup_safe: true)
-    var executable = executable_result.unwrap()
+fn _sdn_launch(executable: OwnedExecutablePin, binary: text, directory: text, arguments: [text], environment: [ProcessObservationEnvironmentV4], capabilities: i64) -> SdnChildCapture:
     val cwd_result = OwnedCwdPinV4.pin(directory)
     if cwd_result.is_err():
-        val _closed = executable.close()
         return SdnChildCapture(exit_code: -1, failure: "SDN worker cwd pin failed", cleanup_safe: true)
     var cwd_pin = cwd_result.unwrap()
     # The owner replaces all placeholder pin identities/digests with its sealed
@@ -231,17 +229,32 @@ fn _sdn_launch(binary: text, directory: text, arguments: [text], environment: [P
         stdout_limit_bytes: SDN_DIAGNOSTIC_LIMIT, stderr_limit_bytes: SDN_DIAGNOSTIC_LIMIT,
         memory_limit_bytes: 0, enforcement_kind: ProcessObservationEnforcementKindV4.None,
         descendant_policy: ProcessObservationDescendantPolicyV4.ProcessGroup, max_clock_resolution_ns: 1000000000)
-    val started = executable.start(cwd_pin, request)
+    val started = process_observation_start_pinned_v4(executable, cwd_pin, request)
     # A malformed start receipt may describe an already spawned child. Retain
     # the directory when ownership cannot be recovered; never guess no spawn.
     var capture = if started.is_ok(): _sdn_collect(started.unwrap()) else:
         SdnChildCapture(exit_code: -1, failure: "SDN worker process start failed without a validated receipt", cleanup_safe: false)
     val closed_cwd = cwd_pin.close()
-    val closed_executable = executable.close()
-    if closed_cwd.is_err() or closed_executable.is_err(): capture.failure = "SDN worker pin close failed"
+    if closed_cwd.is_err(): capture.failure = "SDN worker pin close failed"
     capture
 
-fn _sdn_run(args: [text]) -> TestSdnFrame:
+fn _sdn_launch_file(binary: text, directory: text, arguments: [text], environment: [ProcessObservationEnvironmentV4], capabilities: i64) -> SdnChildCapture:
+    val executable_result = OwnedExecutablePin.pin(binary)
+    if executable_result.is_err():
+        return SdnChildCapture(exit_code: -1, failure: "SDN worker executable pin failed", cleanup_safe: true)
+    var executable = executable_result.unwrap()
+    var capture = _sdn_launch(executable, binary, directory, arguments, environment, capabilities)
+    val closed = executable.close()
+    if closed.is_err(): capture.failure = "SDN worker pin close failed"
+    capture
+
+struct SdnPreparedTraceDispatch:
+    binary: text
+    plan: TraceRunPlan
+    capture: TraceExecutionConfigCapture
+    worker: OwnedExecutablePin
+
+fn _sdn_run(args: [text], prepared: SdnPreparedTraceDispatch? = None) -> TestSdnFrame:
     if args.len() > 4096: return test_sdn_failure_frame("SDN test argument count exceeds its bound", -1)
     var remaining: i64 = 1048576
     for arg in args:
@@ -264,7 +277,9 @@ fn _sdn_run(args: [text]) -> TestSdnFrame:
     if snapshot == nil: return test_sdn_failure_frame("SDN worker environment snapshot failed", -1)
     val environment = test_sdn_worker_environment(snapshot ?? [])
     if environment.is_err(): return test_sdn_failure_frame("SDN worker environment is invalid or oversized", -1)
-    val binary = cli_current_exe_path()
+    val binary = match prepared:
+        case Some(trace): trace.binary
+        case None: cli_current_exe_path()
     val directory = cwd()
     if binary == "" or directory == "": return test_sdn_failure_frame("SDN worker executable or cwd is unavailable", -1)
     var parent = env_get("TMPDIR")
@@ -273,6 +288,13 @@ fn _sdn_run(args: [text]) -> TestSdnFrame:
     for path in [binary, directory, parent]:
         if path.len() > 4096 or path.contains("\0") or path.contains("\r") or path.contains("\n"):
             return test_sdn_failure_frame("SDN worker path is invalid or oversized", -1)
+    if val trace = prepared:
+        val paths = trace.capture.configuration.shard_membership
+        # A directory could rediscover entries outside the prepared snapshot.
+        if paths.len() != 1 or parse_test_args(parsed.unwrap().forwarded_args).path != paths[0]:
+            return test_sdn_failure_frame("SDN trace worker source argument differs from the prepared path", -1)
+        val binding = verify_trace_worker_binding(trace.capture, trace.plan.configuration_id, environment.unwrap(), directory, [binary] + args)
+        if binding.is_err(): return test_sdn_failure_frame(binding.unwrap_err(), -1)
     val created = secure_temp_dir(parent, "simple-test-sdn")
     if created.is_err(): return test_sdn_failure_frame("SDN worker private temporary directory creation failed", -1)
     val owned_directory = created.unwrap()
@@ -285,7 +307,10 @@ fn _sdn_run(args: [text]) -> TestSdnFrame:
         val _removed_file = file_remove(result_path)
         val _removed_directory = dir_remove(owned_directory, false)
         return test_sdn_failure_frame("SDN worker complete argv exceeds its framing bounds", -1)
-    val capture = _sdn_launch(binary, directory, worker_args.unwrap(), environment.unwrap(), provider.capability_bits)
+    val capture = if val trace = prepared:
+        _sdn_launch(trace.worker, binary, directory, worker_args.unwrap(), environment.unwrap(), provider.capability_bits)
+    else:
+        _sdn_launch_file(binary, directory, worker_args.unwrap(), environment.unwrap(), provider.capability_bits)
     var frame = test_sdn_failure_frame(capture.failure, capture.exit_code)
     if capture.failure == "" and capture.cleanup_safe:
         val read = file_read_regular_no_follow_bounded(result_path, SDN_RESULT_LIMIT)
@@ -308,3 +333,38 @@ pub fn run_test_sdn_wrapper(args: [text]) -> i32:
     val frame = _sdn_run(args)
     print frame.document
     frame.exit_code
+
+fn verify_sdn_trace_selection(plan: TraceRunPlan, paths: [text]) -> Result<(), text>:
+    validate_trace_run_plan(plan)?
+    if not plan.binary_id.starts_with("worker-sha256:"):
+        return Err("SDN trace dispatch requires a prepared worker digest")
+    var selected: Dict<text, bool> = {}
+    for path in paths:
+        if selected.has(path):
+            return Err("SDN trace dispatch repeats a selected path")
+        selected[path] = false
+    var represented = 0
+    for planned in plan.cases:
+        if planned.source_sha256 == "":
+            return Err("SDN trace dispatch requires a prepared source digest for " + planned.test_path)
+        if not selected.has(planned.test_path):
+            return Err("SDN trace dispatch selected paths differ from the prepared plan")
+        if not selected[planned.test_path]:
+            selected[planned.test_path] = true
+            represented += 1
+    if represented != paths.len():
+        return Err("SDN trace dispatch selected paths differ from the prepared plan")
+    Ok(())
+
+# Dispatch borrows the same retained executable the caller supplied during
+# preparation. The argv0 label is carried to V4 but never opened on this path.
+pub fn run_trace_test_sdn_worker(args: [text], binary: text, plan: TraceRunPlan,
+        capture: TraceExecutionConfigCapture, worker: OwnedExecutablePin) -> TestSdnFrame:
+    val selection = verify_sdn_trace_selection(plan, capture.configuration.shard_membership)
+    if selection.is_err(): return test_sdn_failure_frame(selection.unwrap_err(), -1)
+    val digest = worker.digest()
+    if digest.is_err(): return test_sdn_failure_frame(digest.unwrap_err(), -1)
+    val identity = verify_trace_worker_digest(plan.binary_id, digest.unwrap())
+    if identity.is_err(): return test_sdn_failure_frame(identity.unwrap_err(), -1)
+    val prepared = SdnPreparedTraceDispatch(binary: binary, plan: plan, capture: capture, worker: worker)
+    _sdn_run(args, Some(prepared))

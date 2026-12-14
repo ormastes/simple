@@ -1,7 +1,7 @@
 # @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
 use std.spec.*
 use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
-use app.test_runner_new.trace_execution_config.{TraceSpecSource, capture_trace_execution_configuration}
+use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch, TraceSpecSource, capture_trace_execution_configuration}
 use app.test_runner_new.trace_preparation.{TraceSspecInputs, encode_trace_sspec_inputs, prepare_trace_sspec_run_via_db_lane}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use std.common.traceability.envelope_types_v1.*
@@ -22,7 +22,7 @@ fn _inputs(body: text) -> TraceSspecInputs:
 fn _planned(inputs: TraceSspecInputs, lane: text) -> TraceSspecPlannedRequest:
     val snapshot = inputs.sources[0]
     val config = capture_trace_execution_configuration(inputs.options, inputs.selected_paths,
-        inputs.lane_id, inputs.shard_id, 0, 1, inputs.sources).unwrap()
+        inputs.lane_id, inputs.shard_id, 0, 1, inputs.sources, inputs.launch).unwrap()
     val item = TraceSspecCase(test_path: snapshot.path, case_name: "suite > case", leaf_name: "case",
         kind: "normal", suite_path: ["suite"], context_path: [], start_byte: TraceByteOffsetV1(value: 37),
         end_byte: TraceByteOffsetV1(value: snapshot.content.byte_len()), line: TraceLineNumberV1(value: 3),
@@ -83,3 +83,20 @@ describe "Trace inventory binding before database transport":
         metadata.request.cases = [planned]
         metadata.inventory_digest = trace_sspec_inventory_digest(metadata.request, metadata.definitions).unwrap()
         expect(encode_trace_sspec_inputs(metadata, inputs).unwrap_err()).to_contain("definition exceeds source")
+
+describe "trace launch binding before database transport":
+    it "rejects a changed executable label or unsupported execution options before staging":
+        var inputs = _inputs("expect(2 + 2).to_equal(4)")
+        var options = parse_test_args(["--mode=interpreter", "--timeout=90", "--no-cache",
+            "--sequential", "--no-session-daemon", "--no-session-share", "--no-limits"])
+        options.native_backend = "llvm"
+        inputs.options = options
+        val path = inputs.selected_paths[0]
+        inputs.launch = Some(TraceWorkerLaunch(environment: [], directory: "/work", args: ["simple", "test", path]))
+        val metadata = _planned(inputs, "lane")
+        expect(encode_trace_sspec_inputs(metadata, inputs).is_ok()).to_equal(true)
+        inputs.launch = Some(TraceWorkerLaunch(environment: [], directory: "/work", args: ["other", "test", path]))
+        expect(encode_trace_sspec_inputs(metadata, inputs).unwrap_err()).to_contain("configuration differs")
+        options.fork_mode = true
+        inputs.options = options
+        expect(encode_trace_sspec_inputs(_planned(inputs, "lane"), inputs).unwrap_err()).to_contain("unsupported fields")
