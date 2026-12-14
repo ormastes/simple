@@ -10,7 +10,7 @@ This is the *class* guard for the defect its sibling reproducer pins
 magnitude or type. It asserts a structural invariant:
 
   **Every `KEY=value` line the probe fixture emits must be byte-identical
-  between `SIMPLE_EXECUTION_MODE=interpreter` and `SIMPLE_EXECUTION_MODE=jit`.**
+  between `--mode=interpreter` and `--mode=jit`.**
 
 The defect class is "a scalar-to-text renderer reached through string
 interpolation loses information on one engine but not the other". There are
@@ -37,26 +37,23 @@ regression including for the very 2^60 value it asserts.
 WHY SUBPROCESSES: `bin/simple test` is the tree-walking interpreter and never
 routes through the cranelift/JIT backend regardless of its own
 `SIMPLE_EXECUTION_MODE`. A spec body cannot exercise a JIT defect at all;
-only a child-process comparison can. `env` is invoked directly because the
-resource test-slot wrapper does not propagate environment variables to the
-child binary.
+only a child-process comparison can. Each child must exit successfully and report the requested runtime before the spec compares payloads.
 """
 
 use std.spec.step
 
 use std.spec.{describe, it, assert_equal, assert_true}
-use std.io_runtime.{process_run, env_get_or}
+use std.io_runtime.{env_get_or, file_read}
+use std.spec.{fail}
+use test.helpers.strict_backend_mode_probe.{run_strict_backend_probe}
 
 val PROBE_PATH: text = "test/fixtures/repro/compiler/scalar_interpolation/scalar_interp_engine_parity_probe.spl"
-# The binary under test. Defaults to the deployed `bin/simple`; override with
-# SIMPLE_PARITY_BIN to point at an isolated build (never redeploy bin/simple --
-# ~15 lanes share this checkout).
-fn simple_bin() -> text:
-    return env_get_or("SIMPLE_PARITY_BIN", "bin/simple")
 
 fn run_probe(mode: text) -> text:
-    val result = process_run("env", ["SIMPLE_EXECUTION_MODE=" + mode, simple_bin(), "run", PROBE_PATH])
-    return result.0
+    val binary = env_get_or("SIMPLE_PARITY_BIN", "bin/simple")
+    val (payload, rc) = run_strict_backend_probe(binary, "scalar-interp", file_read(PROBE_PATH), mode)
+    if rc != 0: fail("{mode} probe failed ({rc}): {payload}")
+    return payload
 
 # Keep only the `KEY=value` payload lines, dropping the seed's warning banner
 # and any blank lines, so the comparison is over probe output alone.
