@@ -1,6 +1,6 @@
 # scv_settlement_queue_journal_file_order_2026-12-14
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING (full queue IT run on Windows).
+**Status:** FIX IMPLEMENTED; queue IT examples 1-5 verified green on Windows 2026-12-14 (log C:/dev/keep/sweep-logs/goal-settle-queue/queue_after.log); examples 6-10 not yet run (3600 s file budget exhausted inside example 6).
 
 `test/02_integration/app/scv_db_settlement_queue_it_spec.spl` example
 "retains prepared uncertainty when the remote history cannot prove publication
