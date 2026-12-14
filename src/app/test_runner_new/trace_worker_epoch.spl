@@ -2,7 +2,7 @@
 use app.test_runner_new.trace_worker_input.{TraceWorkerInput}
 use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch, verify_trace_worker_binding}
 use app.test_runner_new.trace_frozen_worker.{TraceFrozenWorkerReceipt, trace_run_frozen_sspec_worker_v1}
-use compiler.driver.driver_build.native_full_inventory_sources.{native_full_inventory_source_paths_v1}
+use compiler.driver.driver_build.native_full_inventory_sources.{native_full_inventory_source_paths_v1, FrozenTraceEntryV1}
 use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_begin_v1, driver_admitted_epoch_end_v1}
 use compiler.common.driver_compile_options.{driver_core_compile_options_default}
 use compiler.common.driver_core_modes.{CompileMode}
@@ -30,10 +30,14 @@ pub fn run_trace_worker_in_local_epoch(input: TraceWorkerInput, launch: TraceWor
     val count = count_text.to_i64() ?? -1
     if count < 1 or count > 20000 or "{count}" != count_text:
         return Err("frozen worker source count is invalid")
+    var trace_entry: FrozenTraceEntryV1? = None
+    if input.source.path.ends_with("_spec.spl"):
+        if not input.source.source_sha256.starts_with("sha256:"): return Err("missing frozen source digest")
+        trace_entry = Some(FrozenTraceEntryV1(identity: input.source.path, digest: input.source.source_sha256.substring(7)))
     val rows = native_full_inventory_source_paths_v1(launch.directory, observed["SIMPLE_SCV_SNAPSHOT_ROOT"],
         observed["SIMPLE_SCV_REVISION_ID"], observed["SIMPLE_SCV_COMMIT_ID"], observed["SIMPLE_SCV_TREE_ID"],
         observed["SIMPLE_SCV_INVENTORY_DIGEST"], observed["SIMPLE_SCV_SOURCE_INVENTORY_DIGEST"],
-        observed["SIMPLE_SCV_RECEIPT_DIGEST"], count, observed["SIMPLE_SCV_INVENTORY_GENERATION"])?
+        observed["SIMPLE_SCV_RECEIPT_DIGEST"], count, observed["SIMPLE_SCV_INVENTORY_GENERATION"], trace_entry)?
     var options = driver_core_compile_options_default()
     options.mode = CompileMode.Interpret
     options.cli_mode_text = "interpret"
@@ -47,6 +51,7 @@ pub fn run_trace_worker_in_local_epoch(input: TraceWorkerInput, launch: TraceWor
 # Never reuse the SDN response file or consume an inherited result path.
 pub fn run_trace_worker_with_evidence(input: TraceWorkerInput, launch: TraceWorkerLaunch,
         parent: text) -> Result<TraceCaseEventFile, text>:
+    if not input.source.path.ends_with("_spec.spl"): return Err("worker evidence requires an SSpec entry")
     var requested = false
     for item in launch.environment:
         if item.key == "SIMPLE_TRACE_CASE_EVENTS" and item.value == "1": requested = true
