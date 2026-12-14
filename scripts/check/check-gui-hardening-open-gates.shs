@@ -158,69 +158,94 @@ artifact_dir_manifest="$BUILD_DIR/artifact-dirs.txt"
 artifact_restore_log="$BUILD_DIR/artifact-restore.log"
 artifacts_snapshotted=0
 
+inventory_error() {
+    echo "ERROR — nothing was checked ($*)" >&2
+    exit 2
+}
+
+# Complete each traversal before consuming it. Some optional roots do not
+# exist until a spec runs, but every existing root must occur in its listing.
+artifact_inventory() {
+    files=$1
+    dirs=$2
+    : >"$files.raw"
+    : >"$dirs.raw"
+    for root in $ARTIFACT_ROOTS; do
+        case "/$root/" in */../*) inventory_error "invalid artifact root: $root" ;; esac
+        [ ! -L "$root" ] || inventory_error "symlink artifact root: $root"
+        if [ ! -d "$root" ]; then
+            [ ! -e "$root" ] || inventory_error "invalid artifact root: $root"
+            continue
+        fi
+        find "$root" -depth \( -type d -o -type f \) -print >"$BUILD_DIR/paths" ||
+            inventory_error "artifact traversal failed: $root"
+        seen_root=0
+        while IFS= read -r path; do
+            case "$path" in
+                "$root") seen_root=1 ;;
+                "$root"/*) ;;
+                *) inventory_error "invalid artifact path: $path" ;;
+            esac
+            if [ -d "$path" ]; then
+                printf '%s\n' "$path" >>"$dirs.raw"
+            elif [ -f "$path" ] && [ -r "$path" ]; then
+                printf '%s\n' "$path" >>"$files.raw"
+            else
+                inventory_error "unreadable artifact: $path"
+            fi
+        done <"$BUILD_DIR/paths"
+        [ "$seen_root" = 1 ] || inventory_error "incomplete artifact traversal: $root"
+    done
+    LC_ALL=C sort -u "$files.raw" >"$files" || inventory_error "cannot sort artifact files"
+    LC_ALL=C sort -u "$dirs.raw" >"$dirs" || inventory_error "cannot sort artifact directories"
+}
+
 snapshot_artifacts() {
     rm -rf "$artifact_snapshot_dir"
     mkdir -p "$artifact_snapshot_dir"
-    : >"$artifact_file_manifest"
-    : >"$artifact_dir_manifest"
     : >"$artifact_restore_log"
-
-    for root in $ARTIFACT_ROOTS; do
-        if [ -d "$root" ]; then
-            find "$root" -type d | sort >>"$artifact_dir_manifest"
-            find "$root" -type f | sort >>"$artifact_file_manifest"
-        fi
-    done
-
+    artifact_inventory "$artifact_file_manifest" "$artifact_dir_manifest"
+    artifact_count=0
     while IFS= read -r path; do
-        [ -n "$path" ] || continue
-        mkdir -p "$artifact_snapshot_dir/$(dirname "$path")"
-        cp -p "$path" "$artifact_snapshot_dir/$path"
+        mkdir -p "$artifact_snapshot_dir/${path%/*}"
+        cp -p "$path" "$artifact_snapshot_dir/$path" || inventory_error "cannot snapshot $path"
+        artifact_count=$((artifact_count + 1))
     done <"$artifact_file_manifest"
-
+    [ "$artifact_count" -gt 0 ] || inventory_error "empty artifact inventory"
     artifacts_snapshotted=1
 }
 
-manifest_has() {
-    manifest="$1"
-    path="$2"
-    grep -Fx -- "$path" "$manifest" >/dev/null 2>&1
-}
-
 restore_artifacts() {
-    [ "$artifacts_snapshotted" = "1" ] || return 0
-
-    for root in $ARTIFACT_ROOTS; do
-        if [ -d "$root" ]; then
-            find "$root" -type f | while IFS= read -r path; do
-                if ! manifest_has "$artifact_file_manifest" "$path"; then
-                    rm -f "$path"
-                    echo "removed new artifact: $path" >>"$artifact_restore_log"
-                fi
-            done
-        fi
-    done
-
+    [ "$artifacts_snapshotted" = 1 ] || return 0
+    artifacts_snapshotted=0
+    # Restore known paths even if subsequent cleanup discovery fails.
     while IFS= read -r path; do
-        [ -n "$path" ] || continue
-        if [ -f "$artifact_snapshot_dir/$path" ]; then
-            mkdir -p "$(dirname "$path")"
-            cp -p "$artifact_snapshot_dir/$path" "$path"
-        fi
+        [ ! -L "$path" ] && mkdir -p "$path" || inventory_error "cannot restore directory $path"
+    done <"$artifact_dir_manifest"
+    while IFS= read -r path; do
+        [ ! -d "$path" ] && [ ! -L "$path" ] && cp -p "$artifact_snapshot_dir/$path" "$path" ||
+            inventory_error "cannot restore file $path"
     done <"$artifact_file_manifest"
 
-    for root in $ARTIFACT_ROOTS; do
-        if [ -d "$root" ]; then
-            find "$root" -depth -type d | while IFS= read -r path; do
-                if ! manifest_has "$artifact_dir_manifest" "$path"; then
-                    rmdir "$path" 2>/dev/null && echo "removed empty artifact dir: $path" >>"$artifact_restore_log" || true
-                fi
-            done
-        fi
-    done
+    artifact_inventory "$BUILD_DIR/current-files" "$BUILD_DIR/current-dirs"
+    LC_ALL=C comm -13 "$artifact_file_manifest" "$BUILD_DIR/current-files" >"$BUILD_DIR/new-files" ||
+        inventory_error "cannot compare artifact files"
+    LC_ALL=C comm -13 "$artifact_dir_manifest" "$BUILD_DIR/current-dirs" >"$BUILD_DIR/new-dirs" ||
+        inventory_error "cannot compare artifact directories"
+    LC_ALL=C sort -r "$BUILD_DIR/new-dirs" >"$BUILD_DIR/remove-dirs" ||
+        inventory_error "cannot order artifact cleanup"
+    while IFS= read -r path; do
+        rm -f "$path" || inventory_error "cannot remove new artifact: $path"
+        echo "removed new artifact: $path" >>"$artifact_restore_log"
+    done <"$BUILD_DIR/new-files"
+    while IFS= read -r path; do
+        rmdir "$path" || inventory_error "cannot remove new artifact directory: $path"
+        echo "removed empty artifact dir: $path" >>"$artifact_restore_log"
+    done <"$BUILD_DIR/remove-dirs"
 }
 
-trap restore_artifacts EXIT HUP INT TERM
+trap restore_artifacts EXIT
+trap 'exit 2' HUP INT TERM
 snapshot_artifacts
 
 run_capture() {
@@ -277,6 +302,7 @@ for spec in $BROWSER_CORPUS_SPECS; do
     run_spec_capture "$spec"
 done
 
+restore_artifacts
 overall="pass"
 if [ "$standalone_timer_status" != "pass" ]; then
     overall="fail"
@@ -327,4 +353,5 @@ echo "gui_hardening_open_gates_report=$REPORT_PATH"
 echo "gui_hardening_browser_corpus_specs=$browser_specs_status"
 echo "gui_hardening_standalone_event_loop_set_timeout=$standalone_timer_status"
 
-[ "$overall" = "pass" ]
+[ "$overall" = "pass" ] || exit 1
+echo "PASS — $artifact_count artifact files restored and checked"
