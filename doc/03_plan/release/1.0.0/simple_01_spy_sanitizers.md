@@ -8,7 +8,7 @@
 > - **Domain Research:** [spy_sessions_and_sanitizers_carbon.md](../../../01_research/domain/spy_sessions_and_sanitizers_carbon.md)
 > - **Feature & NFR Requirements:** [Feature Requirements](../../../02_requirements/feature/spy_sessions_and_sanitizers_carbon.md) · [NFR Requirements](../../../02_requirements/nfr/spy_sessions_and_sanitizers_carbon.md)
 > - **Carbon Review & Replan (`SPY-C1`–`SPY-C12`, `WP-0A`..`1E`):** [spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md](spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md)
-> - **Carbon Architecture v1:** [spy_sessions_and_sanitizers_carbon_v1.md](../../../04_architecture/spy_sessions_and_sanitizers_carbon_v1.md)
+> - **Carbon Architecture v1:** [spy_sessions_and_sanitizers_carbon.md](../../../04_architecture/spy_sessions_and_sanitizers_carbon.md)
 > - **Carbon Detail Design v1:** [spy_sessions_and_sanitizers_carbon_design_2026-12-11.md](../../../05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md)
 > - **TUI & GUI Mockups:** [TUI Design](../../../05_design/spy_sessions_and_sanitizers_carbon_tui.md) · [GUI Design](../../../05_design/spy_sessions_and_sanitizers_carbon_gui.md)
 > - **System Test Plan & Agent Tasks:** [System Test Plan](../../sys_test/spy_sessions_and_sanitizers_carbon.md) · [Agent Tasks](../../agent_tasks/spy_sessions_and_sanitizers_carbon.md)

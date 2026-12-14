@@ -1,9 +1,9 @@
 # CID Contracts and Bidirectional Sync — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [cid_contract_and_sync_spec.spl](../../../../../test/01_unit/lib/common/structural/cid_contract_and_sync_spec.spl))
-**Source SHA-256:** `f5b6a5167577dc78c5a0fe3f4b6e0fe4084f7dea34401199136f125e86449b6b`
+**Source SHA-256:** `fd61f91ad75c9d732bb974c73bf17eedb9884aa689d816f2303048c6595070f2`
 **Requirements Covered:** `REQ-CID-001`, `REQ-CID-002`, `REQ-CID-004`
-**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon_v1.md](../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon.md](../../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
 
 ## Purpose
 

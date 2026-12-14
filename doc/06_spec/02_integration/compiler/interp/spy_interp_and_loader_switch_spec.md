@@ -31,7 +31,7 @@ Scope: compiler.interp.spy_checked_dispatch_v1, compiler.loader.spy_variant_swit
 Requirements: REQ-SAN-006, REQ-SAN-010, REQ-SAN-011, REQ-SAN-013, REQ-SAN-018, REQ-SAN-028, REQ-SPY-004, REQ-SPY-006, REQ-SPY-011
 Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
 Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
-Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon.md
 Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
 
 ## Assumptions and preconditions
@@ -235,4 +235,4 @@ expect(capture_gpu).to_contain("premature=true")
 
 ## Provenance
 
-Source: `test/02_integration/compiler/interp/spy_interp_and_loader_switch_spec.spl`; SHA-256: `a78659af3a364ce88a894403b77c31230d4675e400b52c0901e8f2144cedda40`.
+Source: `test/02_integration/compiler/interp/spy_interp_and_loader_switch_spec.spl`; SHA-256: `499eb094abe3058f91321cdb4577d45dfc2b793461ccc9f1024f38f3d13ce0ef`.

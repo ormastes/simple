@@ -3,9 +3,9 @@
 **Date:** 2026-12-10 (synchronized 2026-12-11 KST)  
 **Audited & Synchronized Base:** `origin/release/1.0.0` at `b3e6a1b885d43faa73739e3d22269f8e115f39ee` (`b3e6a1b885d`, synchronizing source baseline `b81fd1855da13c411acd66f5fea4821de359004b`)  
 **Source Decision Plan:** [pure_simple_runtime_startup_bootstrap_plan_2026-12-10.md](pure_simple_runtime_startup_bootstrap_plan_2026-12-10.md)  
-**Carbon Architecture v1:** [pure_simple_runtime_startup_bootstrap_carbon_v1.md](../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md)  
+**Carbon Architecture v1:** [pure_simple_runtime_startup_bootstrap_carbon.md](../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon.md)\
 **Carbon Detail Design v1:** [pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md](../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md)  
-**Agent Tasks:** [pure_simple_runtime_startup_bootstrap_carbon.md](../../agent_tasks/pure_simple_runtime_startup_bootstrap_carbon.md)  
+**Agent Tasks:** [pure_simple_runtime_startup_bootstrap_carbon.md](../../agent_tasks/pure_simple_runtime_startup_bootstrap_carbon.md)\
 **System Test Plan:** [pure_simple_runtime_startup_bootstrap_carbon.md](../../sys_test/pure_simple_runtime_startup_bootstrap_carbon.md)
 
 ---

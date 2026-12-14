@@ -1,9 +1,9 @@
 # Separate-Artifact Effect Dual-Run & Dual-Baseline Release Gates — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [pure_simple_dual_effect_and_perf_gate_spec.spl](../../../../test/03_system/runtime/pure_simple_dual_effect_and_perf_gate_spec.spl))
-**Source SHA-256:** `cac0db0bd8de241a36fa091aaf01c0983901e4eb5c4b8f9ca278899769d67e72`
+**Source SHA-256:** `2a006e7a785307dd2f129dfc399c8173eda797a4b64dcc96d6297f6ad275fcf7`
 **Requirements Covered:** `REQ-PRSB-011`, `REQ-PRSB-012`, `NFR-PRSB-004`, `NFR-PRSB-005`
-**Plan, Architecture & Design:** [pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md](../../../03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) · [pure_simple_runtime_startup_bootstrap_carbon_v1.md](../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md) · [pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md](../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md](../../../03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) · [pure_simple_runtime_startup_bootstrap_carbon.md](../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon.md) · [pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md](../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md)
 
 ## Purpose
 

@@ -2,7 +2,7 @@
 
 **Status:** Normative Policy Guide
 **Date:** 2026-12-13
-**Schema Spec:** [tracking_db_v2.md](../../../05_design/infra/tracking/tracking_db_v2.md)
+**Schema Spec:** [tracking_db.md](../../../05_design/infra/tracking/tracking_db.md)
 **Policy Implementation:** [tracking_policy_v2.spl](../../../../src/lib/common/database/tracking_policy_v2.spl)
 
 ---

@@ -111,4 +111,4 @@ then close via `simple tracking close bug <bug_id> --disposition=fixed --decisio
 - `unknown` applicability or `unreviewed`/`candidate` scope refuses fix closure (`needs_triage` / `refused_unreviewed_scope`).
 - Any reproducible `fail` receipt blocks closure (`refused_contradictory_failure`) until fixed or split.
 - Reviewed `common` closes globally on one eligible passing lane (`allowed_common_global`), while keeping other-OS release qualification gates independent (`release_qualification_independent=true`).
-- See [tracking_acceptance_policy.md](tracking_acceptance_policy.md) and [tracking_db_v2.md](../../../05_design/infra/tracking/tracking_db_v2.md).
+- See [tracking_acceptance_policy.md](tracking_acceptance_policy.md) and [tracking_db.md](../../../05_design/infra/tracking/tracking_db.md).

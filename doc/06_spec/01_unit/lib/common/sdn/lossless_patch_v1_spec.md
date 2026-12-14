@@ -1,9 +1,9 @@
 # Lossless SDN Patch Engine v1 — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [lossless_patch_v1_spec.spl](../../../../../test/01_unit/lib/common/sdn/lossless_patch_v1_spec.spl))
-**Source SHA-256:** `6e4d46116335d728cb94be6cc9cbe365fed615fae58f288f4f7a3f6575820a2c`
+**Source SHA-256:** `1e3e5b1d879de2aaf93d3e57b01bfd1ab7bacd4a38ca5ccbad42592683f560d4`
 **Requirements Covered:** `REQ-CID-004`, `REQ-CID-015`
-**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon_v1.md](../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon.md](../../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
 
 ## Purpose
 

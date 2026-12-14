@@ -31,7 +31,7 @@ Scope: std.common.trace.{observer_config_v1, observer_event_codec_v1, sanitizer_
 Requirements: REQ-SPY-001, REQ-SPY-013, REQ-SPY-014
 Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
 Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
-Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon.md
 Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
 
 ## Assumptions and preconditions
@@ -183,4 +183,4 @@ expect(capture_sklee).to_contain("rt_ep=false")
 
 ## Provenance
 
-Source: `test/01_unit/lib/trace/sanitizer_profile_strict_spec.spl`; SHA-256: `3fdb751dcab873a76d5ea2658117d60c6ecd5cf99b12afed6578d4da6c440ab6`.
+Source: `test/01_unit/lib/trace/sanitizer_profile_strict_spec.spl`; SHA-256: `3b92517c0dc0bf6619f9e2481400e5aa6bb10dccae51b8353a12d488a0d79950`.

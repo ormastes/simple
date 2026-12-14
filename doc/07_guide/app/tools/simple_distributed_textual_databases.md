@@ -140,7 +140,7 @@ synthetic ambiguous alias, and checked the adapter's 65,536-row bound. The
 adapter deliberately maps resolver failures to `issue_unavailable`; the
 fixture is not a direct assertion of every individual resolver error string.
 The batch contract above is source-reviewed; this receipt does not qualify
-its full traversal/error matrix. See [owner design and native receipt](../../../05_design/app/devhub/issue_snapshot_read_v1.md)
+its full traversal/error matrix. See [owner design and native receipt](../../../05_design/app/devhub/issue_snapshot_read.md)
 and [resolver source](../../../../src/lib/scv/db_identity_resolve.spl). The
 source module, adapter and fixture are byte-identical to the tested source at
 this review pin; hosted authorization, installed import and cross-backend

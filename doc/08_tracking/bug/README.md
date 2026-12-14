@@ -59,7 +59,7 @@ All 8 canonical v2 side tables are registered in `bug_shard_tables()` alongside 
 - `bug_disposition |bug_id, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|`
 - `bug_blockers |bug_id, blocker_id, kind, target_ref, resume_condition, recorded_at|`
 
-Use `simple tracking classify bug <id> ...`, `simple tracking estimate bug <id> ...`, `simple tracking acceptance bug <id> ...`, `simple tracking verify bug <id> ...`, and `simple tracking close bug <id> ...` (SDN output by default). See `doc/05_design/infra/tracking/tracking_db_v2.md` and `doc/07_guide/infra/tracking/tracking_acceptance_policy.md`.
+Use `simple tracking classify bug <id> ...`, `simple tracking estimate bug <id> ...`, `simple tracking acceptance bug <id> ...`, `simple tracking verify bug <id> ...`, and `simple tracking close bug <id> ...` (SDN output by default). See `doc/05_design/infra/tracking/tracking_db.md` and `doc/07_guide/infra/tracking/tracking_acceptance_policy.md`.
 
 ### strings
 Shared string table for efficient storage:

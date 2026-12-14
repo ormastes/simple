@@ -3,7 +3,7 @@
 **Date:** 2026-12-13
 **Feature ID:** `tracking_database_v2`
 **Architecture Profile:** MDSOC+ (Views/CLI -> Queries/Adapters -> Pure Domain -> SDN Storage; strict acyclic downward dependencies; **zero** domain -> GUI/LLM dependencies)
-**Authoritative Spec:** [tracking_db_v2.md](../05_design/infra/tracking/tracking_db_v2.md)
+**Authoritative Spec:** [tracking_db.md](../05_design/infra/tracking/tracking_db.md)
 **Acceptance Policy:** [tracking_acceptance_policy.md](../07_guide/infra/tracking/tracking_acceptance_policy.md)
 
 ---

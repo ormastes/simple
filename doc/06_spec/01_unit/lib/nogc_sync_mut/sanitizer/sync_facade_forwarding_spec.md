@@ -173,4 +173,4 @@ expect(entry.tag).to_equal("compiler")
 
 ## Provenance
 
-Source: `test/01_unit/lib/nogc_sync_mut/sanitizer/sync_facade_forwarding_spec.spl`; SHA-256: `eb5d8982c3a67eca098052104114e90f50704f21e22934f28581920a99d476b9`.
+Source: `test/01_unit/lib/nogc_sync_mut/sanitizer/sync_facade_forwarding_spec.spl`; SHA-256: `f7dae6828f47997a2f1427ab82348181e198bd320b0362fb264fde4dfb618a21`.

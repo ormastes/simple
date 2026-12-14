@@ -3,7 +3,7 @@
 **Status:** source review at `c0fec8f1643`; hosted read not implemented.
 Do not attach an evidence route to an unverified transport. This document
 records the outstanding composition required by the existing
-[issue-evidence read contract](issue_evidence_read_v1.md).
+[issue-evidence read contract](issue_evidence_read.md).
 
 ## Observed owner boundaries
 

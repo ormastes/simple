@@ -33,7 +33,7 @@ Scope: compiler.backend.native.checked_native_pilot_v1, std.common.rt_base.codeg
 Requirements: REQ-CG-004, REQ-CG-007, REQ-CG-008, REQ-CG-010, REQ-CG-011, REQ-CG-012, REQ-CG-013, REQ-CG-017, REQ-CG-018, REQ-CG-019, REQ-CG-020, REQ-CG-021, REQ-CG-022, REQ-CG-023
 Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
 Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
-Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon.md
 Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
 
 ## Assumptions and preconditions
@@ -441,4 +441,4 @@ expect(capture_gpu).to_contain("wg=513|h2d=1048584|cancel_pub=false|dup=1")
 
 ## Provenance
 
-Source: `test/02_integration/compiler/backend/checked_native_simd_and_gpu_kernel_spec.spl`; SHA-256: `34ca9fa36701fc3d661c4762f513689fed48f3c56bacb8e5a8ba8017893a638f`.
+Source: `test/02_integration/compiler/backend/checked_native_simd_and_gpu_kernel_spec.spl`; SHA-256: `a4642804950fc1fd1a729533d3c7aa41957c463e4439746bb7bb7434a0fa20e4`.

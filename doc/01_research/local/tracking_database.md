@@ -3,7 +3,7 @@
 **Date:** 2026-12-13
 **Feature ID:** `tracking_database_v2`
 **Sidecar Exploration:** `N/A` (coherent single-domain schema/library lane directly audited and reviewed)
-**Canonical Spec:** [tracking_db_v2.md](../../05_design/infra/tracking/tracking_db_v2.md)
+**Canonical Spec:** [tracking_db.md](../../05_design/infra/tracking/tracking_db.md)
 
 ---
 

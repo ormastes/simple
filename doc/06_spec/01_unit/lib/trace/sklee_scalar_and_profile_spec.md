@@ -33,7 +33,7 @@ Scope: std.common.trace.{sklee_profile_strict_v1, sklee_engine_v1}
 Requirements: REQ-SKL-001, REQ-SKL-002, REQ-SKL-003, REQ-SKL-005
 Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
 Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
-Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon.md
 Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
 
 ## Assumptions and preconditions
@@ -324,4 +324,4 @@ expect(capture_eng).to_contain("prefix=2|stale=1|quar=1")
 
 ## Provenance
 
-Source: `test/01_unit/lib/trace/sklee_scalar_and_profile_spec.spl`; SHA-256: `a364978bcbaa0d4a6d84aa9e9bb9fa8ea3f258582bb89f80eb5892b3e63da641`.
+Source: `test/01_unit/lib/trace/sklee_scalar_and_profile_spec.spl`; SHA-256: `bdcc7859743b0f15a85cf15a1fa1228fc7382bb6e8fbd17b1bd782d4f1969e72`.

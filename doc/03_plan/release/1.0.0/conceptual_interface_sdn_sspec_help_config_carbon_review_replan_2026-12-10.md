@@ -3,7 +3,7 @@
 **Date:** 2026-12-10 (KST)
 **Audited & Synchronized Base:** `origin/release/1.0.0` at `6510f4de3fb2eb0a7f1dba8975a2fc7a64bd7706`
 **Source Decision Plan:** [conceptual_interface_sdn_sspec_help_config_plan_2026-12-10.md](conceptual_interface_sdn_sspec_help_config_plan_2026-12-10.md)
-**Carbon Architecture v1:** [conceptual_interface_sdn_sspec_help_config_carbon_v1.md](../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md)
+**Carbon Architecture v1:** [conceptual_interface_sdn_sspec_help_config_carbon.md](../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon.md)
 **Carbon Detail Design v1:** [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
 **TUI / GUI Mockups:** [TUI Design](../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_tui.md) · [GUI Design](../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_gui.md)
 **System Test Plan & Agent Tasks:** [System Test Plan](../../sys_test/conceptual_interface_sdn_sspec_help_config_carbon.md) · [Agent Tasks](../../agent_tasks/conceptual_interface_sdn_sspec_help_config_carbon.md)

@@ -3,7 +3,7 @@
 **Date:** 2026-12-09 (KST)
 **Audited Base:** `origin/release/1.0.0` at `065804c17d0` (synchronizing the `aec2253adb01` baseline)
 **Source Decision Document:** [simple_developer_server_plan_2026-12-09.md](simple_developer_server_plan_2026-12-09.md)
-**Carbon Architecture v1:** [simple_developer_server_carbon_v1.md](../../../04_architecture/simple_developer_server_carbon_v1.md)
+**Carbon Architecture v1:** [simple_developer_server_carbon.md](../../../04_architecture/simple_developer_server_carbon.md)
 **Carbon Detail Design:** [simple_developer_server_carbon_design_2026-12-09.md](../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
 **GUI / TUI Theme Mockups:** [simple_developer_server_gui.md](../../../05_design/simple_developer_server_gui.md) · [simple_developer_server_tui.md](../../../05_design/simple_developer_server_tui.md)
 **Carbon Agent Tasks:** [simple_developer_server.md](../../agent_tasks/simple_developer_server.md)

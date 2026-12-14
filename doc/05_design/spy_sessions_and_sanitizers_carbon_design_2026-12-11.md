@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-11 (KST)
 **Audited & Synchronized Base:** `origin/release/1.0.0` at `b3e6a1b885d43faa73739e3d22269f8e115f39ee`
-**Architecture v1:** [spy_sessions_and_sanitizers_carbon_v1.md](../04_architecture/spy_sessions_and_sanitizers_carbon_v1.md)
+**Architecture v1:** [spy_sessions_and_sanitizers_carbon.md](../04_architecture/spy_sessions_and_sanitizers_carbon.md)
 **Carbon Review & Replan:** [spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md](../03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md)
 
 ---

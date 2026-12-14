@@ -31,7 +31,7 @@ Scope: compiler.frontend.sanitize_attrs_v1, compiler.common.attributes, compiler
 Requirements: REQ-SAN-022, REQ-SAN-023, REQ-SAN-024, REQ-SKL-001
 Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
 Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
-Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon.md
 Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
 
 ## Assumptions and preconditions
@@ -194,4 +194,4 @@ expect(capture_sklee).to_contain(E_SKLEE_EMPTY_PROFILE)
 
 ## Provenance
 
-Source: `test/01_unit/compiler/frontend/sanitize_attribute_tag_spec.spl`; SHA-256: `6d1f9c238e3e7a6d20bb5e70cf71e089ffaa0b195de063b423f2e7a56ab5a128`.
+Source: `test/01_unit/compiler/frontend/sanitize_attribute_tag_spec.spl`; SHA-256: `f975040bd8cf08c353aa08c6347ddbdcb1305948d4ed9cf44328b10bb2ea36cf`.

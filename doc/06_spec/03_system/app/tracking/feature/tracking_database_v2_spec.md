@@ -19,10 +19,10 @@ End-to-end SPipe system specification for Simple Tracking Database v2 (`simple t
 |-------|-------|
 | Category | Application |
 | Status | Active |
-| Requirements | [tracking_database_v2.md](../../../../doc/02_requirements/feature/tracking_database_v2.md) |
-| Plan | [tracking_database_v2.md](../../../../doc/03_plan/sys_test/tracking_database_v2.md) |
-| Design | [tracking_db_v2.md](../../../../doc/05_design/infra/tracking/tracking_db_v2.md) |
-| Research | [tracking_database_v2.md](../../../../doc/01_research/local/tracking_database_v2.md) |
+| Requirements | [tracking_database.md](../../../../../02_requirements/feature/tracking_database.md) |
+| Plan | [tracking_database.md](../../../../../03_plan/sys_test/tracking_database.md) |
+| Design | [tracking_db.md](../../../../../05_design/infra/tracking/tracking_db.md) |
+| Research | [tracking_database.md](../../../../../01_research/local/tracking_database.md) |
 | Source | `test/03_system/app/tracking/feature/tracking_database_v2_spec.spl` |
 | Updated | 2026-12-13 |
 | Generator | `simple spipe-docgen` (Simple) |
@@ -37,10 +37,10 @@ migration dry-runs, byte-preserving `.csm` updates, and 500-row scale sanity.
 Audience: engineers maintaining `src/app/tracking/main.spl` and the tracking v2
 database owner libraries.
 
-**Requirements:** [tracking_database_v2.md](../../../../doc/02_requirements/feature/tracking_database_v2.md)
-**Plan:** [tracking_database_v2.md](../../../../doc/03_plan/sys_test/tracking_database_v2.md)
-**Design:** [tracking_db_v2.md](../../../../doc/05_design/infra/tracking/tracking_db_v2.md)
-**Research:** [tracking_database_v2.md](../../../../doc/01_research/local/tracking_database_v2.md)
+**Requirements:** [tracking_database.md](../../../../../02_requirements/feature/tracking_database.md)
+**Plan:** [tracking_database.md](../../../../../03_plan/sys_test/tracking_database.md)
+**Design:** [tracking_db.md](../../../../../05_design/infra/tracking/tracking_db.md)
+**Research:** [tracking_database.md](../../../../../01_research/local/tracking_database.md)
 
 ## Syntax and Examples
 Run with:
@@ -317,10 +317,10 @@ expect(dir_remove_all(root)).to_equal(true)
 
 ## Related Documentation
 
-- **Requirements:** `[tracking_database_v2.md](../../../../doc/02_requirements/feature/tracking_database_v2.md)`
-- **Plan:** `[tracking_database_v2.md](../../../../doc/03_plan/sys_test/tracking_database_v2.md)`
-- **Design:** `[tracking_db_v2.md](../../../../doc/05_design/infra/tracking/tracking_db_v2.md)`
-- **Research:** `[tracking_database_v2.md](../../../../doc/01_research/local/tracking_database_v2.md)`
+- **Requirements:** `[tracking_database.md](../../../../../02_requirements/feature/tracking_database.md)`
+- **Plan:** `[tracking_database.md](../../../../../03_plan/sys_test/tracking_database.md)`
+- **Design:** `[tracking_db.md](../../../../../05_design/infra/tracking/tracking_db.md)`
+- **Research:** `[tracking_database.md](../../../../../01_research/local/tracking_database.md)`
 
 
 </details>

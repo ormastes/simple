@@ -4,7 +4,7 @@
 **Feature Slug:** `pure_simple_runtime_startup_bootstrap`  
 **Source Decision Plan:** [pure_simple_runtime_startup_bootstrap_plan_2026-12-10.md](../release/1.0.0/pure_simple_runtime_startup_bootstrap_plan_2026-12-10.md)  
 **Carbon Replan:** [pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md](../release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md)  
-**Carbon Architecture v1:** [pure_simple_runtime_startup_bootstrap_carbon_v1.md](../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md)  
+**Carbon Architecture v1:** [pure_simple_runtime_startup_bootstrap_carbon.md](../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon.md)\
 **Carbon Detail Design:** [pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md](../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md)
 
 **Planned Executable SPipe Targets (execution waves):**

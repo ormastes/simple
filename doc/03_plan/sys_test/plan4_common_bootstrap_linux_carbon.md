@@ -3,7 +3,7 @@
 **Date:** 2026-12-11 (KST)
 **Source Decision Plan:** [plan4_common_bootstrap_linux_plan_2026-12-11.md](../release/1.0.0/plan4_common_bootstrap_linux_plan_2026-12-11.md)
 **Requirements:** [Feature Reqs](../../02_requirements/feature/plan4_common_bootstrap_linux_carbon.md) · [NFR Reqs](../../02_requirements/nfr/plan4_common_bootstrap_linux_carbon.md)
-**Architecture & Design:** [Carbon Architecture v1](../../04_architecture/infra/plan4_common_bootstrap_linux_carbon_v1.md) · [Carbon Detail Design v1](../../05_design/infra/plan4_common_bootstrap_linux_carbon_design_2026-12-11.md)
+**Architecture & Design:** [Carbon Architecture v1](../../04_architecture/infra/plan4_common_bootstrap_linux_carbon.md) · [Carbon Detail Design v1](../../05_design/infra/plan4_common_bootstrap_linux_carbon_design_2026-12-11.md)
 
 ---
 

@@ -1,7 +1,7 @@
 # Detail Design v1 — Conceptual Interface, SDN Contracts, SSpec Help & Configuration Architecture (Carbon)
 
 **Date:** 2026-12-10 (KST)
-**Architecture:** [conceptual_interface_sdn_sspec_help_config_carbon_v1.md](../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md)
+**Architecture:** [conceptual_interface_sdn_sspec_help_config_carbon.md](../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon.md)
 **Synchronized Baseline:** `origin/release/1.0.0` at `6510f4de3fb`
 
 ---

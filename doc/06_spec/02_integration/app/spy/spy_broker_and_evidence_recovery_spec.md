@@ -31,7 +31,7 @@ Scope: std.common.trace.{spy_session_contract_v1, spy_evidence_codec_v1}, app.cl
 Requirements: REQ-SPY-005, REQ-SPY-007, REQ-SPY-008, REQ-SPY-015, REQ-SPY-016, REQ-SAN-021
 Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
 Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
-Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon.md
 Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
 
 ## Assumptions and preconditions
@@ -204,4 +204,4 @@ expect(capture_soak).to_contain("final_leases=0")
 
 ## Provenance
 
-Source: `test/02_integration/app/spy/spy_broker_and_evidence_recovery_spec.spl`; SHA-256: `12ff7a050d0ee1a9cd1ae7e61e8f8961a1494db74160e1d48fae3ec5e9720261`.
+Source: `test/02_integration/app/spy/spy_broker_and_evidence_recovery_spec.spl`; SHA-256: `7fae7262296ea444fb70aa488490364e5c729386ada54dc60d5bf84a4ffa513e`.

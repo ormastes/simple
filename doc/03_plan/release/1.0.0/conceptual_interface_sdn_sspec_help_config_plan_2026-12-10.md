@@ -10,7 +10,7 @@
 > - **Domain Research:** [conceptual_interface_sdn_sspec_help_config_carbon.md](../../../01_research/domain/conceptual_interface_sdn_sspec_help_config_carbon.md)
 > - **Feature & NFR Requirements:** [Feature Requirements](../../../02_requirements/feature/conceptual_interface_sdn_sspec_help_config_carbon.md) · [NFR Requirements](../../../02_requirements/nfr/conceptual_interface_sdn_sspec_help_config_carbon.md)
 > - **Carbon Review & Replan (WP0–WP11):** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md)
-> - **Carbon Architecture v1:** [conceptual_interface_sdn_sspec_help_config_carbon_v1.md](../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md)
+> - **Carbon Architecture v1:** [conceptual_interface_sdn_sspec_help_config_carbon.md](../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon.md)
 > - **Carbon Detail Design v1:** [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
 > - **TUI & GUI Mockups:** [TUI Design](../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_tui.md) · [GUI Design](../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_gui.md)
 > - **System Test Plan & Agent Tasks:** [System Test Plan](../../sys_test/conceptual_interface_sdn_sspec_help_config_carbon.md) · [Agent Tasks](../../agent_tasks/conceptual_interface_sdn_sspec_help_config_carbon.md)

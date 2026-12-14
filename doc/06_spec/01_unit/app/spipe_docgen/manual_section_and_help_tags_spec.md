@@ -1,9 +1,9 @@
 # SPipe Docgen Help Metadata & Manual Section Parser — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [manual_section_and_help_tags_spec.spl](../../../../../test/01_unit/app/spipe_docgen/manual_section_and_help_tags_spec.spl))
-**Source SHA-256:** `f96ab6af9bc591d32ba3f9b3153b24c025c4682004e16c9425196cfbe820e3a7`
+**Source SHA-256:** `205863c2ac424c4d85a80b9e39f1b2c3a37f10e4be116901563f2464d63b9564`
 **Requirements Covered:** `REQ-CID-005`
-**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon_v1.md](../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon.md](../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
 
 ## Purpose
 

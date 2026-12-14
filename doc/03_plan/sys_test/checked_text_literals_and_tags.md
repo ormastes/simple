@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-10
 **Feature Slug:** `checked_text_literals_and_tags`
-**Architecture:** [checked_text_literals_and_tags_carbon_v1.md](../../04_architecture/language/checked_text_literals_and_tags_carbon_v1.md)
+**Architecture:** [checked_text_literals_and_tags_carbon.md](../../04_architecture/language/checked_text_literals_and_tags_carbon.md)
 **Feature Requirements:** [checked_text_literals_and_tags.md](../../02_requirements/feature/checked_text_literals_and_tags.md)
 **NFR Requirements:** [checked_text_literals_and_tags.md](../../02_requirements/nfr/checked_text_literals_and_tags.md)
 **Detail Design:** [checked_text_literals_and_tags_carbon_design_2026-12-10.md](../../05_design/language/checked_text_literals_and_tags_carbon_design_2026-12-10.md)

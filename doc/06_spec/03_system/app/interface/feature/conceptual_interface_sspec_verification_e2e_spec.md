@@ -1,9 +1,9 @@
 # Conceptual Interface SSpec End-to-End Verification — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [conceptual_interface_sspec_verification_e2e_spec.spl](../../../../../../test/03_system/app/interface/feature/conceptual_interface_sspec_verification_e2e_spec.spl))
-**Source SHA-256:** `bdb29f2c5f1417819dacfe9f84cc1c476efd5d15ec9169db8fd8438d516f7714`
+**Source SHA-256:** `4843fba11be7a1eaaa3c02890f0775255ca25641eb5b7ca4b80c88b5eb11fec3`
 **Requirements Covered:** `REQ-CID-003`, `REQ-CID-005`, `REQ-CID-006`, `REQ-CID-011`, `REQ-CID-012`, `REQ-CID-014`
-**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon_v1.md](../../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon.md](../../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
 
 ## Purpose
 

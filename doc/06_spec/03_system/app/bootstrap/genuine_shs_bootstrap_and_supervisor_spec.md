@@ -1,9 +1,9 @@
 # Genuine SHS Bootstrap, Seed Trust Anchor & SOSIX Supervisor — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [genuine_shs_bootstrap_and_supervisor_spec.spl](../../../../../test/03_system/app/bootstrap/genuine_shs_bootstrap_and_supervisor_spec.spl))
-**Source SHA-256:** `994f40f82c1baab19bfd2c4bcfc687a3744b80839bd0af99a8ede526343c24ac`
+**Source SHA-256:** `4c41354642b4478582dd021951be6ec0dd4179e2f0bc219cce0ce95f382342da`
 **Requirements Covered:** `REQ-PRSB-008`, `REQ-PRSB-009`, `REQ-PRSB-010`, `NFR-PRSB-006`
-**Plan, Architecture & Design:** [pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) · [pure_simple_runtime_startup_bootstrap_carbon_v1.md](../../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md) · [pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md](../../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) · [pure_simple_runtime_startup_bootstrap_carbon.md](../../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon.md) · [pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md](../../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md)
 
 ## Purpose
 

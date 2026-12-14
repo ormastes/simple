@@ -1,9 +1,9 @@
 # CID Config Async Single-Flight Runtime — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [cid_config_async_runtime_spec.spl](../../../../../test/01_unit/lib/common/structural/cid_config_async_runtime_spec.spl))
-**Source SHA-256:** `fac6da1c51bd15338d9b5a5a7c9c00b259e6799ba28f3d355cde2d89a1ea120a`
+**Source SHA-256:** `dc8f1b94cbb0fa1de75b10ef5ea9c835ac68665634c5292798267283bd205bdc`
 **Requirements Covered:** `REQ-CID-007`, `REQ-CID-013`
-**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon_v1.md](../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon.md](../../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
 
 ## Purpose
 

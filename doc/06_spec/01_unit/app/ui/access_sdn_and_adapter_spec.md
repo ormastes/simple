@@ -1,9 +1,9 @@
 # UI Access SDN Grammar, Adapter Registry & Semantic Bindings — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [access_sdn_and_adapter_spec.spl](../../../../../test/01_unit/app/ui/access_sdn_and_adapter_spec.spl))
-**Source SHA-256:** `0c406b3508c1eccede1aa91d80ba7a66804bfa81d738726f703f313ca92cfe93`
+**Source SHA-256:** `8ae6e8220f85a421bac6051c1c6e9adf654f75f79a34b7c63e6c80058ed5df8a`
 **Requirements Covered:** `REQ-CID-008`, `REQ-CID-009`, `REQ-CID-010`
-**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon_v1.md](../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon.md](../../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
 
 ## Purpose
 

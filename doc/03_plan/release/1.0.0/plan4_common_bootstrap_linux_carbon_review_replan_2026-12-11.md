@@ -4,7 +4,7 @@
 **Pinned Plan Snapshot:** `origin/release/1.0.0` @ `7dfdc5d890bcc08165a690383caa75f53a71683d` (`PR #15981`)
 **Audited & Synchronized Base:** `origin/release/1.0.0` @ `f53641eedff` (`PR #15986`)
 **Source Decision Plan:** [plan4_common_bootstrap_linux_plan_2026-12-11.md](plan4_common_bootstrap_linux_plan_2026-12-11.md)
-**Carbon Architecture v1:** [plan4_common_bootstrap_linux_carbon_v1.md](../../../04_architecture/infra/plan4_common_bootstrap_linux_carbon_v1.md)
+**Carbon Architecture v1:** [plan4_common_bootstrap_linux_carbon.md](../../../04_architecture/infra/plan4_common_bootstrap_linux_carbon.md)
 **Carbon Detail Design v1:** [plan4_common_bootstrap_linux_carbon_design_2026-12-11.md](../../../05_design/infra/plan4_common_bootstrap_linux_carbon_design_2026-12-11.md)
 **Research & Requirements:** [Local Research](../../../01_research/local/plan4_common_bootstrap_linux_carbon.md) · [Domain Research](../../../01_research/domain/plan4_common_bootstrap_linux_carbon.md) · [Feature Reqs](../../../02_requirements/feature/plan4_common_bootstrap_linux_carbon.md) · [NFR Reqs](../../../02_requirements/nfr/plan4_common_bootstrap_linux_carbon.md)
 **Agent Tasks & System Test Plan:** [Agent Tasks](../../agent_tasks/plan4_common_bootstrap_linux_carbon.md) · [System Test Plan](../../sys_test/plan4_common_bootstrap_linux_carbon.md)

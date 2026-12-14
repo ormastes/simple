@@ -1,9 +1,9 @@
 # Pure Simple Startup Selection, Naked Twin & Channel Matrix — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [pure_simple_startup_and_crt_spec.spl](../../../../test/03_system/runtime/pure_simple_startup_and_crt_spec.spl))
-**Source SHA-256:** `092c2420fdd1f3771e948b60e97f3afdcdc17aa8e500c95c663fa3400023ab2f`
+**Source SHA-256:** `bda5c91b65447ccea6de8a8334b2c880f4fbba23d45edb36166c0319c51eded8`
 **Requirements Covered:** `REQ-PRSB-006`, `REQ-PRSB-007`
-**Plan, Architecture & Design:** [pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md](../../../03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) · [pure_simple_runtime_startup_bootstrap_carbon_v1.md](../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md) · [pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md](../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md](../../../03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) · [pure_simple_runtime_startup_bootstrap_carbon.md](../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon.md) · [pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md](../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md)
 
 ## Purpose
 

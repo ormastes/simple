@@ -1,9 +1,9 @@
 # Pure Simple Runtime Owner, Layout, Provenance & ABI Cutover — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [pure_simple_runtime_owner_and_abi_spec.spl](../../../../test/03_system/runtime/pure_simple_runtime_owner_and_abi_spec.spl))
-**Source SHA-256:** `0a692f803f06507354397bbaf24e33412e27b74b12414678b5e9ff06ffb3ed70`
+**Source SHA-256:** `841cc753bc4c477274f2bfc4f54d30c4df9d45b061cfc16fcac2b992684e8d2b`
 **Requirements Covered:** `REQ-PRSB-001`, `REQ-PRSB-002`, `REQ-PRSB-003`, `REQ-PRSB-004`, `REQ-PRSB-005`, `NFR-PRSB-001`, `NFR-PRSB-002`
-**Plan, Architecture & Design:** [pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md](../../../03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) · [pure_simple_runtime_startup_bootstrap_carbon_v1.md](../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon_v1.md) · [pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md](../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md](../../../03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_carbon_review_replan_2026-12-10.md) · [pure_simple_runtime_startup_bootstrap_carbon.md](../../../04_architecture/runtime/pure_simple_runtime_startup_bootstrap_carbon.md) · [pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md](../../../05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md)
 
 ## Purpose
 

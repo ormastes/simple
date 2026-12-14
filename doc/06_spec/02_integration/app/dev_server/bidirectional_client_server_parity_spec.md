@@ -1,9 +1,9 @@
 # Bidirectional DevHub Remote Client & Server Parity — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [bidirectional_client_server_parity_spec.spl](../../../../test/02_integration/app/dev_server/bidirectional_client_server_parity_spec.spl))
-**Source SHA-256:** `cac7c9c0ea62c6b9b9de91f60332017eab7239f0aec2cc15372fe6ccd6c06f60`
+**Source SHA-256:** `ea041c11a7e6f955491779a61d7245992fa8a75617910c5be61e2c8b0b51b52b`
 **Requirements Covered:** `REQ-SDS-006`, `REQ-SDS-014`
-**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon_v1.md](../../../04_architecture/simple_developer_server_carbon_v1.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
+**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon.md](../../../../04_architecture/simple_developer_server_carbon.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
 
 ## Purpose
 

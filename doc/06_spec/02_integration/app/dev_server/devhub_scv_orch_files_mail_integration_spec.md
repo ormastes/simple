@@ -1,9 +1,9 @@
 # DevHub, Identity, Project Apps, SCV, Orchestrator, Files & Mail Integration — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [devhub_scv_orch_files_mail_integration_spec.spl](../../../../test/02_integration/app/dev_server/devhub_scv_orch_files_mail_integration_spec.spl))
-**Source SHA-256:** `cafe20ea102585f3f9b64faa32ea335e2e791f323b977f8ba22b9e8c04ade30e`
+**Source SHA-256:** `3b1ec8d04c4c0e37a7f9c59f7f67253630d6b22784fc54b4375514f83eff66a1`
 **Requirements Covered:** `REQ-SDS-001`, `REQ-SDS-006`, `REQ-SDS-007`, `REQ-SDS-008`, `REQ-SDS-009`, `REQ-SDS-010`, `REQ-SDS-011`, `REQ-SDS-012`
-**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon_v1.md](../../../04_architecture/simple_developer_server_carbon_v1.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
+**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon.md](../../../../04_architecture/simple_developer_server_carbon.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
 
 ## Purpose
 

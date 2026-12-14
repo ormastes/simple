@@ -1,9 +1,9 @@
 # CLI Help Alignment — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [cli_help_alignment_spec.spl](../../../../test/01_unit/app/cli_help_alignment_spec.spl))
-**Source SHA-256:** `f2f50df78f0582e6b5c44f85da246bb951ef0849189aba33c91a0275168b28bf`
+**Source SHA-256:** `854262719d017a5687d2dfbfcc8235fa20ec59a2ba742be0e85f7ed0e58728b9`
 **Requirements Covered:** `REQ-CID-007`
-**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon_v1.md](../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon_v1.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
+**Plan, Architecture & Design:** [conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md](../../../03_plan/release/1.0.0/conceptual_interface_sdn_sspec_help_config_carbon_review_replan_2026-12-10.md) · [conceptual_interface_sdn_sspec_help_config_carbon.md](../../../04_architecture/conceptual_interface_sdn_sspec_help_config_carbon.md) · [conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md](../../../05_design/conceptual_interface_sdn_sspec_help_config_carbon_design_2026-12-10.md)
 
 ## Purpose
 

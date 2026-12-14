@@ -3,7 +3,7 @@
 **Date:** 2026-12-11 (KST)
 **Audited & Synchronized Base:** `origin/release/1.0.0` at `b3e6a1b885d43faa73739e3d22269f8e115f39ee`
 **Source Decision Reports:** [0. Shared Spy Contract](simple_00_spy_contract.md) · [1. LLVM-Independent Sanitizers](simple_01_spy_sanitizers.md) · [2. SKLEE](simple_02_sklee.md) · [3. Native Codegen](simple_03_native_codegen.md)
-**Carbon Architecture v1:** [spy_sessions_and_sanitizers_carbon_v1.md](../../../04_architecture/spy_sessions_and_sanitizers_carbon_v1.md)
+**Carbon Architecture v1:** [spy_sessions_and_sanitizers_carbon.md](../../../04_architecture/spy_sessions_and_sanitizers_carbon.md)
 **Carbon Detail Design v1:** [spy_sessions_and_sanitizers_carbon_design_2026-12-11.md](../../../05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md)
 **TUI / GUI Mockups:** [TUI Design](../../../05_design/spy_sessions_and_sanitizers_carbon_tui.md) · [GUI Design](../../../05_design/spy_sessions_and_sanitizers_carbon_gui.md)
 **System Test Plan & Agent Tasks:** [System Test Plan](../../sys_test/spy_sessions_and_sanitizers_carbon.md) · [Agent Tasks](../../agent_tasks/spy_sessions_and_sanitizers_carbon.md)

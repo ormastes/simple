@@ -31,7 +31,7 @@ Scope: std.common.rt_base.{checked_ops_v1, semantic_origin_v1}
 Requirements: REQ-SAN-003, REQ-SAN-005, REQ-SPY-003
 Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
 Plan: doc/03_plan/release/1.0.0/spy_sessions_and_sanitizers_carbon_review_replan_2026-12-11.md
-Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon_v1.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon.md
 Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
 
 ## Assumptions and preconditions
@@ -217,4 +217,4 @@ expect(k2).to_contain("pool_handle_read#2") # explained: discriminator 2 names t
 
 ## Provenance
 
-Source: `test/01_unit/lib/rt_base/checked_ops_arith_spec.spl`; SHA-256: `0846932247370ca7bac07efe48e8dcd11ea6f4cca4cab83eb7bb31f4a76e5d25`.
+Source: `test/01_unit/lib/rt_base/checked_ops_arith_spec.spl`; SHA-256: `e5bba1060aff128b5af09a354d08b4282eb150f1792b676f7186a484e6ece131`.
