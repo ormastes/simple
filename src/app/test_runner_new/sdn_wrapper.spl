@@ -12,7 +12,9 @@ use app.io.env_ops.{cwd, env_get, env_vars}
 use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args, project_sdn_trace_worker_argv}
 use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
 use app.test_runner_new.sdn_worker_protocol.{TestRunnerSdnMessage, validate_test_runner_sdn_message}
-use app.test_runner_new.trace_execution_config.{TraceExecutionConfigCapture, verify_trace_worker_binding}
+use app.test_runner_new.trace_execution_config.{TraceExecutionConfigCapture, TraceSpecSource, verify_trace_worker_binding}
+use app.test_runner_new.trace_worker_input.{TraceWorkerInput, encode_trace_worker_input}
+use app.test_runner_new.trace_input_file.{write_trace_input, remove_trace_input}
 use app.test_runner_new.trace_worker_identity.{verify_trace_worker_digest}
 use std.common.traceability.run_plan.{TraceRunPlan, validate_trace_run_plan}
 use std.common.sdn.value.{SdnValue}
@@ -253,6 +255,7 @@ struct SdnPreparedTraceDispatch:
     plan: TraceRunPlan
     capture: TraceExecutionConfigCapture
     worker: OwnedExecutablePin
+    frame: text
 
 fn _sdn_run(args: [text], prepared: SdnPreparedTraceDispatch? = None) -> TestSdnFrame:
     if args.len() > 4096: return test_sdn_failure_frame("SDN test argument count exceeds its bound", -1)
@@ -301,8 +304,18 @@ fn _sdn_run(args: [text], prepared: SdnPreparedTraceDispatch? = None) -> TestSdn
     if not file_create_exclusive(result_path, ""):
         val _removed = dir_remove(owned_directory, false)
         return test_sdn_failure_frame("SDN worker result reservation failed", -1)
-    val worker_args = test_sdn_worker_argv(binary, result_path, parsed.unwrap().forwarded_args)
+    var forwarded = parsed.unwrap().forwarded_args
+    if val trace = prepared:
+        val digest = write_trace_input(result_path, trace.frame)
+        if digest.is_err():
+            val _removed_result = file_remove(result_path)
+            val _removed_dir = dir_remove(owned_directory, false)
+            return test_sdn_failure_frame(digest.unwrap_err(), -1)
+        forwarded = ["--test-sdn-trace-sha256=" + digest.unwrap()] + forwarded
+    val worker_args = test_sdn_worker_argv(binary, result_path, forwarded)
     if worker_args.is_err():
+        if prepared.?:
+            val _removed_input = remove_trace_input(result_path)
         val _removed_file = file_remove(result_path)
         val _removed_directory = dir_remove(owned_directory, false)
         return test_sdn_failure_frame("SDN worker complete argv exceeds its framing bounds", -1)
@@ -312,6 +325,7 @@ fn _sdn_run(args: [text], prepared: SdnPreparedTraceDispatch? = None) -> TestSdn
             case Err(problem): Err(problem)
             case Ok(argv): verify_trace_worker_binding(trace.capture, trace.plan.configuration_id, environment.unwrap(), directory, argv)
         if binding.is_err():
+            val _removed_input = remove_trace_input(result_path)
             val _removed_file = file_remove(result_path)
             val _removed_directory = dir_remove(owned_directory, false)
             return test_sdn_failure_frame(binding.unwrap_err(), -1)
@@ -329,9 +343,10 @@ fn _sdn_run(args: [text], prepared: SdnPreparedTraceDispatch? = None) -> TestSdn
             frame = if verified.is_ok(): verified.unwrap() else:
                 test_sdn_failure_frame("SDN worker result is malformed or contradicts its process exit", capture.exit_code)
     if capture.cleanup_safe:
+        val removed_input = if prepared.?: remove_trace_input(result_path) else: true
         val removed_file = file_remove(result_path)
         val removed_directory = dir_remove(owned_directory, false)
-        if not removed_file or not removed_directory:
+        if not removed_input or not removed_file or not removed_directory:
             frame = test_sdn_failure_frame("SDN worker owned temporary cleanup failed", capture.exit_code)
     else:
         stderr_write("SDN worker directory retained because process retirement is unconfirmed: " + owned_directory + "\n")
@@ -367,12 +382,15 @@ fn verify_sdn_trace_selection(plan: TraceRunPlan, paths: [text]) -> Result<(), t
 # Dispatch borrows the same retained executable the caller supplied during
 # preparation. The argv0 label is carried to V4 but never opened on this path.
 pub fn run_trace_test_sdn_worker(args: [text], binary: text, plan: TraceRunPlan,
-        capture: TraceExecutionConfigCapture, worker: OwnedExecutablePin) -> TestSdnFrame:
+        capture: TraceExecutionConfigCapture, worker: OwnedExecutablePin, source: TraceSpecSource? = None) -> TestSdnFrame:
     val selection = verify_sdn_trace_selection(plan, capture.configuration.shard_membership)
     if selection.is_err(): return test_sdn_failure_frame(selection.unwrap_err(), -1)
     val digest = worker.digest()
     if digest.is_err(): return test_sdn_failure_frame(digest.unwrap_err(), -1)
     val identity = verify_trace_worker_digest(plan.binary_id, digest.unwrap())
     if identity.is_err(): return test_sdn_failure_frame(identity.unwrap_err(), -1)
-    val prepared = SdnPreparedTraceDispatch(binary: binary, plan: plan, capture: capture, worker: worker)
+    if not source.?: return test_sdn_failure_frame("SDN trace worker requires retained source bytes", -1)
+    val encoded = encode_trace_worker_input(TraceWorkerInput(plan: plan, capture: capture, source: source.unwrap()))
+    if encoded.is_err(): return test_sdn_failure_frame(encoded.unwrap_err(), -1)
+    val prepared = SdnPreparedTraceDispatch(binary: binary, plan: plan, capture: capture, worker: worker, frame: encoded.unwrap())
     _sdn_run(args, Some(prepared))
