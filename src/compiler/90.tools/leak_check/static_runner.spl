@@ -6,7 +6,7 @@
 
 use std.io_runtime.{file_exists, read_file_text}
 
-use compiler.driver.build.{check_alloc_imports}
+use compiler.common.gc_config.{gc_mode_from_family_prefix}
 use compiler.tools.leak_check.types.*
 
 class StaticFunctionSummary:
@@ -175,16 +175,38 @@ fn summarize_functions(source_text: text) -> [StaticFunctionSummary]:
         summaries
     )
 
+fn _allocating_import_target(use_spec: text) -> text:
+    val gc = gc_mode_from_family_prefix(use_spec)
+    if gc.explicit:
+        if gc.is_gc():
+            return use_spec
+        return ""
+
+    # Legacy aliases may specify allocation in their first source line.
+    val root = use_spec.split(".")[1].split(" ")[0]
+    for module_name in ["string", "text", "array", "path", "effects"]:
+        if root == module_name:
+            val path = "src/lib/" + module_name + ".spl"
+            if not file_exists(path): return ""
+            val lines = read_file_text(path).split("\n")
+            if lines.len() > 0 and lines[0] == "# @alloc":
+                return path
+    ""
+
 fn analyze_static_source_text(source_text: text) -> [StaticViolation]:
     var violations: [StaticViolation] = []
 
-    for err in check_alloc_imports(source_text, false):
-        violations.push(StaticViolation(
-            function_name: "(module)",
-            category: "alloc_import",
-            detail: err.message,
-            source_line: 0
-        ))
+    for line in source_text.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with("use std.") or trimmed.starts_with("use lib."):
+            val target = _allocating_import_target(trimmed[4:trimmed.len()])
+            if target != "":
+                violations.push(StaticViolation(
+                    function_name: "(module)",
+                    category: "alloc_import",
+                    detail: "alloc module '" + target + "' imported in no-alloc build",
+                    source_line: 0
+                ))
 
     val summaries = summarize_functions(source_text)
     var names: [text] = []
