@@ -1,0 +1,180 @@
+# @req native_entry_closure_common_import_type_loss_2026-07-27
+"""
+# Prevention spec: entry-closure bare-tier `common.*` import resolution and type retention
+
+Covers `ModuleResolver.resolve` bare-tier fallback (`Strategy bare-tier`),
+HIR field-type retention across `common.*` imports, and native `--entry-closure`
+execution of `test/fixtures/entry_closure_bare_common_import/main.spl`:
+- When `stdlib_root` is `None` (entry-closure builds), a nested lib consumer
+  importing `common.ui.draw_ir` resolves to `src/lib/common/ui/draw_ir.spl`.
+- Bare tier imports for canonical tiers (`common`, `nogc_sync_mut`) resolve
+  against `source_root/lib/<tier>` when `stdlib_root` is `None`.
+- Bare-tier resolution remains LAST RESORT: `source_root/common/*` beats
+  `source_root/lib/common/*`.
+- HIR lowering of a nested consumer importing `Simple2dDrawIrPlan` via bare
+  `common.ui.draw_ir` retains field types (`plan.batch_id`) without degrading
+  to `ANY`.
+- Native `--entry-closure` build and run of
+  `test/fixtures/entry_closure_bare_common_import/main.spl` prints
+  `bare-common-import ok 3`.
+"""
+
+# @tag: unit, compiler, loader, module_resolver
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{file_write, process_run, env_get}
+use compiler.loader.module_resolver.types.{ModuleResolver, ModulePath, moduleresolver_new}
+use compiler.loader.module_resolver.resolution
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+
+val DRAW_IR_STUB_SRC: text = r"""
+pub struct Simple2dDrawIrPlan:
+    schema: text
+    batch_id: text
+    width: i32
+"""
+
+val DRAW_IR_ADV_STUB_SRC: text = r"""
+use common.ui.draw_ir.{Simple2dDrawIrPlan}
+
+pub fn read_batch_id(plan: Simple2dDrawIrPlan) -> text:
+    plan.batch_id
+"""
+
+fn cleanup_dir(dir: text):
+    val _ = process_run("rm", ["-rf", dir])
+
+describe "entry-closure bare-tier common import resolution and type retention":
+
+    it "resolves bare common.ui.draw_ir from nested lib consumer when stdlib_root is None":
+        step("Create ModuleResolver for repo src/ without src/lib/std/src")
+        var resolver = moduleresolver_new(".", "src")
+        expect(resolver.stdlib_root).to_be_nil()
+
+        step("Resolve common.ui.draw_ir from src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl")
+        var resolved_path = ""
+        match resolver.resolve(
+            ModulePath(segments: ["common", "ui", "draw_ir"]),
+            "src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl"
+        ):
+            Ok(resolved): resolved_path = resolved.path
+            Err(_): resolved_path = ""
+        expect(resolved_path).to_end_with("lib/common/ui/draw_ir.spl")
+
+    it "resolves bare canonical tier imports across common and nogc_sync_mut when stdlib_root is None":
+        step("Resolve common.text and nogc_sync_mut.io.file_ops from nested lib files")
+        var resolver = moduleresolver_new(".", "src")
+        expect(resolver.stdlib_root).to_be_nil()
+
+        var common_text_path = ""
+        match resolver.resolve(
+            ModulePath(segments: ["common", "text"]),
+            "src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl"
+        ):
+            Ok(resolved): common_text_path = resolved.path
+            Err(_): common_text_path = ""
+        expect(common_text_path).to_end_with("lib/common/text.spl")
+
+        var nogc_io_path = ""
+        match resolver.resolve(
+            ModulePath(segments: ["nogc_sync_mut", "io", "file_ops"]),
+            "src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl"
+        ):
+            Ok(resolved): nogc_io_path = resolved.path
+            Err(_): nogc_io_path = ""
+        expect(nogc_io_path).to_end_with("lib/nogc_sync_mut/io/file_ops.spl")
+
+    it "keeps bare-tier as last resort so source_root/common wins over source_root/lib/common":
+        val root = "build/test-artifacts/entry_closure_common_precedence"
+        cleanup_dir(root)
+        val _ = process_run("mkdir", [
+            "-p",
+            root + "/src/common",
+            root + "/src/lib/common",
+            root + "/src/lib/gc_async_mut/consumer"
+        ])
+        file_write(root + "/src/common/shadow_probe.spl", "pub val OWNER: text = \"top\"\n")
+        file_write(root + "/src/lib/common/shadow_probe.spl", "pub val OWNER: text = \"tier\"\n")
+        file_write(root + "/src/lib/common/tier_only_probe.spl", "pub val OWNER: text = \"tier_only\"\n")
+        file_write(root + "/src/lib/gc_async_mut/consumer/entry.spl", "fn main():\n    pass\n")
+
+        var resolver = moduleresolver_new(root, root + "/src")
+        expect(resolver.stdlib_root).to_be_nil()
+
+        val consumer_file = root + "/src/lib/gc_async_mut/consumer/entry.spl"
+        var shadowed_path = ""
+        match resolver.resolve(
+            ModulePath(segments: ["common", "shadow_probe"]),
+            consumer_file
+        ):
+            Ok(resolved): shadowed_path = resolved.path
+            Err(_): shadowed_path = ""
+        expect(shadowed_path).to_end_with("src/common/shadow_probe.spl")
+
+        var tier_only_path = ""
+        match resolver.resolve(
+            ModulePath(segments: ["common", "tier_only_probe"]),
+            consumer_file
+        ):
+            Ok(resolved): tier_only_path = resolved.path
+            Err(_): tier_only_path = ""
+        expect(tier_only_path).to_end_with("src/lib/common/tier_only_probe.spl")
+        cleanup_dir(root)
+
+    it "retains Simple2dDrawIrPlan field types across bare common import in HIR lowering":
+        val log = Logger(level: 0)
+        val draw_ir_ast = parse_full_frontend(
+            DRAW_IR_STUB_SRC,
+            "common/ui/draw_ir.spl",
+            "common.ui.draw_ir",
+            log
+        )
+        val adv_ast = parse_full_frontend(
+            DRAW_IR_ADV_STUB_SRC,
+            "gc_async_mut/gpu/engine2d/draw_ir_adv.spl",
+            "gc_async_mut.gpu.engine2d.draw_ir_adv",
+            log
+        )
+        var modules: Dict<text, Module> = {}
+        modules["common.ui.draw_ir"] = draw_ir_ast
+        modules["gc_async_mut.gpu.engine2d.draw_ir_adv"] = adv_ast
+        val sources = [
+            SourceFile(path: "common/ui/draw_ir.spl", content: DRAW_IR_STUB_SRC, module_name: "common.ui.draw_ir"),
+            SourceFile(path: "gc_async_mut/gpu/engine2d/draw_ir_adv.spl", content: DRAW_IR_ADV_STUB_SRC, module_name: "gc_async_mut.gpu.engine2d.draw_ir_adv")
+        ]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var adv_lowering = hirlowering_for_module(adv_ast.name, surfaces)
+        val _ = adv_lowering.lower_module(adv_ast)
+        var errs = ""
+        for e in adv_lowering.errors:
+            errs = errs + e.message + "\n"
+        expect(errs).to_equal("")
+
+    it "builds and runs entry_closure_bare_common_import natively with bare common.text import":
+        val dir = "build/test-artifacts/entry_closure_bare_common_import"
+        val bin_out = dir + "/bare_common_import.bin"
+        cleanup_dir(dir)
+        val _ = process_run("mkdir", ["-p", dir])
+
+        var bin = env_get("SIMPLE_BIN")
+        if bin == "":
+            bin = "bin/simple"
+
+        val build_cmd = ("unset SIMPLE_BINARY SIMPLE_BIN SIMPLE_MCDC_MODE SIMPLE_COVERAGE; " +
+            "SIMPLE_BOOTSTRAP=1 nice -n 19 " + bin +
+            " native-build --source src/lib --source test/fixtures/entry_closure_bare_common_import" +
+            " --entry test/fixtures/entry_closure_bare_common_import/main.spl" +
+            " --entry-closure --backend llvm -o " + bin_out + " >/dev/null 2>&1; " +
+            "test -x " + bin_out + " && ./" + bin_out + " 2>&1 || echo BUILD-FAILED")
+        val out = process_run("sh", ["-c", build_cmd])
+        cleanup_dir(dir)
+
+        expect(out.0).to_contain("bare-common-import ok 3")
+        expect(out.0.contains("BUILD-FAILED")).to_equal(false)

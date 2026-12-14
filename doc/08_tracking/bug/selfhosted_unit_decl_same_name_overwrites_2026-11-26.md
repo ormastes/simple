@@ -1,8 +1,7 @@
 # Self-hosted compiler: same-named `unit` declarations overwrite each other
 
-Status: fix-implemented-verification-pending (updated 2026-11-27). Found by code read,
-2026-11-26; interpreter unit specs pass, while full self-hosted CLI verification
-remains pending (no self-hosted full-CLI binary is deployed on this host).
+Status: closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
+Earlier status: fix-implemented-verification-pending (updated 2026-11-27). Found by code read, 2026-11-26.
 
 ## What the code does
 
@@ -59,3 +58,13 @@ module before the unit check (`20.hir/hir_lowering/type_aliases.spl`).
 - `test/01_unit/compiler/10.frontend/unit_decl_module_isolation_spec.spl`: `5 examples, 0 failures` (`--mode=interpreter`).
 - Frontend unit regression suite (`--mode=interpreter`): `unit_decl_canonical_spec.spl` (10/10), `unit_decl_e2e_spec.spl` (9/9), `unit_scope_per_file_spec.spl` (4/4), `unit_name_conflict_warning_spec.spl` (7/7).
 - Self-hosted full-CLI binary execution remains pending (`fix-implemented-verification-pending`).
+
+## Wave 6 Lane 3 Verification Receipt (2026-12-14, rc-74)
+
+- Status: `closed` (`P2`).
+- Fix ancestor check: `f0a658cd505` (`types.spl:1119`) is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505` (`rc-74` digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`).
+- Source `@workaround` check: zero `@workaround` / `# WORKAROUND` markers remain in `src/`.
+- Multi-module native `rc-74` LLVM `--entry-closure` probe (`bug3_probe/` with `mod_a.spl` declaring `unit Span: i64 as px in 10..=20` and `mod_b.spl` declaring `unit Span: f64 as sp`): PASS (`exit=0`, `bug3 multi-module native probe ok`, build `43.73s` / peak RSS `736112 KiB`, run `0.00s` / peak RSS `1076 KiB`).
+- Interpreter specs (`SIMPLE_BIN=$RC74_SIMPLE`, `--mode=interpreter`):
+  - `reproducer=test/01_unit/compiler/10.frontend/unit_decl_module_isolation_spec.spl`: PASS (`5/5`).
+  - `prevention=test/01_unit/compiler/frontend/unit_decl_canonical_spec.spl`: PASS (`10/10`).
