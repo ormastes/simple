@@ -9,7 +9,7 @@
 //! extern fn rt_webgpu_shutdown() -> bool
 //! extern fn rt_webgpu_create_surface(width: i32, height: i32) -> i64
 //! extern fn rt_webgpu_destroy_surface(handle: i64) -> bool
-//! extern fn rt_webgpu_upload_pixels(handle: i64, pixels: [u32], w: i32, h: i32) -> bool
+//! extern fn rt_webgpu_upload_pixels(handle: i64, pixels_ptr: *const u32, pixel_count: usize, w: i32, h: i32) -> bool
 //! extern fn rt_webgpu_present(handle: i64) -> bool
 //! extern fn rt_webgpu_compute_draw(handle: i64, op_kind: i32, x: i32, y: i32,
 //!                                  w: i32, h: i32, color: u32) -> bool
@@ -425,9 +425,9 @@ mod imp {
 }
 
 // ---------------------------------------------------------------------------
-// SFFI exports. Signatures match the `extern fn rt_webgpu_*` decls in
-// backend_webgpu.spl. The `pixels: [u32]` Simple parameter is lowered to
-// `(ptr: *const u32, pixel_count: usize)` at the C ABI boundary.
+// webgpu_sffi.spl stages the pixels in contiguous u32 storage and passes
+// the pointer and pixel count explicitly. The caller owns this storage and
+// releases it when the synchronous upload returns.
 // ---------------------------------------------------------------------------
 
 #[no_mangle]

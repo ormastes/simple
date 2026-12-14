@@ -132,9 +132,26 @@ function in_spl_tops(rel, excl,    t) {
 }
 
 # ---------------------------------------------------------------- C text normalisation
+# Join local buffers in pairs. Appending each token to the accumulated file
+# repeatedly copies the entire prefix on awk implementations such as mawk.
+function join_chunks(parts, n,    i, j) {
+  if (!n) return ""
+  while (n > 1) {
+    j = 0
+    for (i = 1; i <= n; i += 2)
+      parts[++j] = parts[i] (i < n ? parts[i + 1] : "")
+    n = j
+  }
+  return parts[1]
+}
+function lines_text(lines, n,    i, parts) {
+  for (i = 1; i <= n; i++) parts[i] = lines[i] "\n"
+  return join_chunks(parts, n)
+}
+
 # kstr: keep "..." literals verbatim, else blank them; chr: treat '...' literals as noise;
 # keepnl: a comment becomes " " plus its newlines (else a single " "). Returns the text.
-function strip_c(L, n, kstr, chr, keepnl,    ln, buf, out, i, rem, k, s0, c, c2, p, cm, nl, j, ch, ok, qq) {
+function strip_c(L, n, kstr, chr, keepnl,    ln, buf, out, i, rem, k, s0, c, c2, p, cm, nl, j, ch, ok, qq, chunks, count) {
   out = ""
   for (ln = 1; ln <= n; ln++) {
     buf = L[ln]; i = 1
@@ -191,8 +208,11 @@ function strip_c(L, n, kstr, chr, keepnl,    ln, buf, out, i, rem, k, s0, c, c2,
       } else { out = out c; i++ }
     }
     out = out "\n"
+    if (length(out) >= 4096) { chunks[++count] = out; out = "" }
   }
-  return out
+  if (!count) return out
+  chunks[++count] = out
+  return join_chunks(chunks, count)
 }
 
 # __attribute__((...)) removal; trail=1 also eats following blanks (pointer map ATTR)
@@ -452,8 +472,7 @@ function host_pass(h, definite,    sp, f, n, i, line, s, qi, name, dir, child, W
     wn = 0
     for (i = 1; i <= n; i++) W[++wn] = blank_str(V[i])
     if (HASATTR[f]) {
-      txt = ""
-      for (i = 1; i <= wn; i++) txt = txt W[i] "\n"
+      txt = lines_text(W, wn)
       txt = strip_attr(txt, " ", 0)
       wn = split(txt, W, "\n"); if (wn > 0 && W[wn] == "") wn--
     }
@@ -1283,7 +1302,7 @@ function judge_tu(tu_rel, symlist, nsym,    tu_abs, nc, i, s, j, base_fail, rc, 
     return
   }
   split("", ACTIVE)
-  txt_ = ""; for (i = 1; i <= ppn; i++) txt_ = txt_ PPL[i] "\n"
+  txt_ = lines_text(PPL, ppn)
   defined_symbols_text(txt_, ACTIVE)
   split("", TESTP); split("", TESTSPL); split("", TESTN); nt = 0; split("", TKEYS)
   for (i = 1; i <= nc; i++) {
@@ -1588,7 +1607,22 @@ function pt_par(idx, c, spl, wc, wsrt, wnar, wsn, wunp,    got, codes, nsrt) {
   return 1
 }
 function P_UNPARSED() { return set_count(PUNP) }
+# Cross multiple chunk boundaries, including an odd final chunk and blank line.
+function test_chunked_source(    lines, i, expected, original, label) {
+  if (lines_text(lines, 0) != "") return 0
+  for (i = 1; i <= 5; i++) {
+    label = sprintf("%s%4096s", i, "x")
+    lines[i] = label "/*discard*/"
+    original = original lines[i] "\n"
+    expected = expected label " \n"
+  }
+  lines[6] = ""
+  lines[7] = "int end;"
+  return lines_text(lines, 7) == original "\nint end;\n" && \
+         strip_c(lines, 7, 0, 1, 1) == expected "\nint end;\n"
+}
 function run_selftest_ptr(    nilc, okc, enf, i, t, n_ret, n_enf, n_par, got, brow, held) {
+  if (!test_chunked_source()) { print "ERROR — chunked source changed"; return 2 }
   nilc = "char *rt_x(void) {\n  if (a) return NULL;\n  return b;\n}\n"
   okc = "char *rt_x(void) {\n  return b;\n}\n"
   n_ret = 15; n_enf = 8; n_par = 28
