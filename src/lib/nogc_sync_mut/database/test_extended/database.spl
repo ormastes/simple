@@ -892,6 +892,57 @@ class TestDatabaseExtended:
                 found = Some(revision)
         found
 
+    # Complete the run and bind its verified revision together. The caller owns
+    # event reconciliation and the subsequent database save.
+    me complete_verified_trace_run(
+        run_id: text,
+        test_count: TestRunCount,
+        passed: TestRunCount,
+        failed: TestRunCount,
+        timed_out: TestRunCount,
+        revision: TestSourceRevision
+    ) -> Result<(), text>:
+        self.validate_trace_run_active(run_id)?
+        if stored_test_source_revision(Some(revision.value)).is_none():
+            return Err("verified trace revision requires a full Git object ID")
+        val metadata = match self.get_trace_sspec_metadata(run_id)?:
+            case Some(value): value
+            case None: return Err("verified trace completion requires prepared SSpec metadata")
+        val case_count = metadata.definitions.len()
+        if timed_out.value != 0 or passed.value < 0 or passed.value > case_count or failed.value != case_count - passed.value:
+            return Err("verified trace terminal case counts differ from prepared definitions")
+        var file_paths: Dict<text, bool> = {}
+        for item in metadata.request.cases:
+            file_paths[item.test_path] = true
+        if test_count.value != file_paths.len():
+            return Err("verified trace file count differs from prepared paths")
+
+        var runs = match self.db.get_table("test_runs"):
+            case Some(table): table
+            case None: return Err("verified trace completion has no run table")
+        var row = match runs.get_row(run_id):
+            case Some(existing): existing
+            case None: return Err("verified trace completion lost its run row")
+        if not runs.columns.contains("source_head") or row.get("source_head") != Some(""):
+            return Err("verified trace completion requires an empty source revision field")
+        val end_time = "{timestamp_now()}"
+        row.set("source_head", revision.value)
+        row.set("status", "completed")
+        row.set("end_time", end_time)
+        row.set("test_count", "{test_count.value}")
+        row.set("passed", "{passed.value}")
+        row.set("failed", "{failed.value}")
+        row.set("timed_out", "0")
+        runs.update_row_checked(run_id, row)?
+        val updated = match runs.get_row(run_id):
+            case Some(existing): existing
+            case None: return Err("verified trace completion lost its updated run row")
+        for column in ["source_head", "status", "end_time", "test_count", "passed", "failed", "timed_out"]:
+            if updated.get(column) != row.get(column):
+                return Err("verified trace completion did not update " + column)
+        self.db.set_table("test_runs", runs)
+        Ok(())
+
     # Complete test run
     me complete_run(
         run_id: text,

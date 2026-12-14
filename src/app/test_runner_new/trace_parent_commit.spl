@@ -1,0 +1,57 @@
+# The dedicated parent owns the verified completion. Keep this dependency
+# outside the ordinary runner. The DB child CLI cannot submit source claims.
+use app.test_runner_new.trace_git_checkout.{TraceGitCheckout}
+use app.test_runner_new.trace_worker_session.{PreparedTraceWorkerSession}
+use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch, TraceSpecSource, verify_trace_worker_binding}
+use app.test_runner.nogc_sync_mut.test_db_update.{VerifiedTraceCompletion, update_verified_trace_record}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use app.test_runner.nogc_sync_mut.test_db_record.{test_db_run_record_from_result, test_db_run_record_attach_trace_events}
+use app.test_runner.nogc_sync_mut.test_db_trace_record.{TestDbTraceFile}
+use std.database.test_extended.source_revision.{stored_test_source_revision}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult}
+
+pub struct TraceParentAdmission:
+    checkout: TraceGitCheckout
+    launch: TraceWorkerLaunch
+    source: TraceSpecSource
+
+# Recheck that the plan acknowledged by the database describes the launch
+# whose retained source and full inventory were verified before preparation.
+fn completion_binding(admission: TraceParentAdmission,
+        prepared: PreparedTraceWorkerSession) -> Result<VerifiedTraceCompletion, text>:
+    val launch = admission.launch
+    val checkout = admission.checkout
+    verify_trace_worker_binding(prepared.capture, prepared.plan.configuration_id,
+        launch.environment, launch.directory, launch.args)?
+    var pins: Dict<text, text> = {}
+    for item in launch.environment:
+        pins[item.key] = item.value
+    if launch.directory != checkout.root or (pins["SIMPLE_TRACE_GIT_HEAD"] ?? "") != checkout.commit_id or
+            (pins["SIMPLE_TRACE_GIT_TREE"] ?? "") != checkout.tree_id:
+        return Err("verified checkout differs from the prepared Git selection")
+    val source = admission.source
+    if source.path != prepared.source.path or source.source_sha256 != prepared.source.source_sha256 or
+            source.content != prepared.source.content:
+        return Err("prepared source differs from verified entry")
+    for item in prepared.plan.cases:
+        if item.test_path != source.path or "sha256:" + item.source_sha256 != source.source_sha256:
+            return Err("prepared case differs from verified entry")
+    val revision = match stored_test_source_revision(Some(checkout.commit_id)):
+        case Some(value): value
+        case None: return Err("invalid verified Git revision")
+    Ok(VerifiedTraceCompletion(plan: prepared.plan, inventory_digest: prepared.inventory_digest, revision: revision))
+
+@allow(primitive_api)  # reason: TestDB run boundaries use the existing microsecond timestamps
+pub fn record_verified_parent_result(admission: TraceParentAdmission, prepared: PreparedTraceWorkerSession,
+        result: TestRunResult, start: i64, end: i64,
+        base: text = "doc/08_tracking/test/test_db") -> Result<RunnerTestDb, text>:
+    val binding = completion_binding(admission, prepared)?
+    if start < 0 or end < start or result.files.len() != 1 or result.carried_from_checkpoint:
+        return Err("verified trace requires a current singleton execution")
+    val file = result.files[0]
+    if file.cached or file.timed_out or file.error != "" or file.pending != 0 or file.skipped != 0:
+        return Err("trace file is not a complete current execution")
+    val summary = test_db_run_record_from_result(result, start, end)
+    val observations = TestDbTraceFile(path: file.path, events_sdn: file.trace_case_events_sdn)
+    val record = test_db_run_record_attach_trace_events(summary, [observations])?
+    update_verified_trace_record(record, binding, base)
