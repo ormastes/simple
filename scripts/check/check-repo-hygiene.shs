@@ -1,7 +1,7 @@
 #!/bin/sh
 # Repo Hygiene Regression Gate
 # Scans for policy violations that indicate clutter or drift.
-# Exit 0 = clean, exit 1 = violations found.
+# Exit 0 = clean, exit 1 = violations found, exit 2 = incomplete inventory.
 set -eu
 
 sha256_symlink_target() {
@@ -19,7 +19,11 @@ sha256_symlink_target() {
     fi
 }
 
-scan_forbidden_extension_files() {
+scan_error() { echo "ERROR: nothing was checked ($*)" >&2; exit 2; }
+
+scan_forbidden_extension_files() (
+    listing=$(mktemp) || scan_error "cannot create extension inventory"
+    trap 'rm -f "$listing"' EXIT
     {
         find . \( -type f -o -type l \) -name '*.py' \
             -not -path './.git/*' \
@@ -27,7 +31,7 @@ scan_forbidden_extension_files() {
             -not -path '*/vendor/*' \
             -not -path '*/node_modules/*' \
             -not -path '*/__pycache__/*' \
-            -not -path '*/build/*'
+            -not -path '*/build/*' || scan_error 'Python inventory failed'
         # Sanctioned bootstrap scripts (.claude/rules/bootstrap.md, "Sanctioned bootstrap
         # shell scripts"): the resume-stage* scripts and lib/stage3-native-build-worker.sh
         # are exec'd by bootstrap-from-scratch.sh, are POSIX sh, and are named by ~150
@@ -46,9 +50,10 @@ scan_forbidden_extension_files() {
             -not -path './scripts/bootstrap/resume-stage2-from-cache.sh' \
             -not -path './scripts/bootstrap/resume-stage3-from-admitted.sh' \
             -not -path './scripts/bootstrap/resume-stage4-from-admitted.sh' \
-            -not -path './scripts/bootstrap/lib/stage3-native-build-worker.sh'
-    } 2>/dev/null | LC_ALL=C sort -u
-}
+            -not -path './scripts/bootstrap/lib/stage3-native-build-worker.sh' || scan_error 'shell inventory failed'
+    } >"$listing"
+    LC_ALL=C sort -u "$listing" || scan_error 'cannot sort extensions'
+)
 
 # Regular files are hashed in ONE batched sha256 invocation (xargs), not one
 # subshell+hash+awk spawn per file: on hosts with slow process start (Windows
@@ -267,8 +272,9 @@ FORBIDDEN_TMP=$(mktemp -d)
 trap 'rm -rf "$FORBIDDEN_TMP"' 0 1 2 3 15
 
 scan_forbidden_extension_files > "$FORBIDDEN_TMP/files"
-fingerprint_forbidden_extension_files < "$FORBIDDEN_TMP/files" \
-    | LC_ALL=C sort > "$FORBIDDEN_TMP/current"
+fingerprint_forbidden_extension_files < "$FORBIDDEN_TMP/files" >"$FORBIDDEN_TMP/fingerprints" ||
+    scan_error 'extension fingerprinting failed'
+LC_ALL=C sort "$FORBIDDEN_TMP/fingerprints" > "$FORBIDDEN_TMP/current"
 
 if [ ! -f "$FORBIDDEN_BASELINE" ]; then
     log_violation "missing exact path/hash baseline: $FORBIDDEN_BASELINE"
@@ -322,48 +328,49 @@ while IFS= read -r entry; do
 done < "$FORBIDDEN_TMP/stale"
 
 # --- Check 2: Stale .smf placeholders (179 bytes = empty stub) ---
-STALE_SMF=$(find src/ -name '*.smf' -size 179c 2>/dev/null | head -50 || true)
-STALE_SMF_COUNT=0
-if [ -n "$STALE_SMF" ]; then
-    STALE_SMF_COUNT=$(echo "$STALE_SMF" | wc -l)
-    # This is a warning, not a violation — stale stubs are expected during migration
+find src/ -name '*.smf' -size 179c -print >"$FORBIDDEN_TMP/stale_smf" || scan_error 'SMF inventory failed'
+if [ -s "$FORBIDDEN_TMP/stale_smf" ]; then
+    STALE_SMF_COUNT=$(wc -l <"$FORBIDDEN_TMP/stale_smf")
     log_warning "$STALE_SMF_COUNT stale 179-byte .smf placeholder(s) found"
 fi
 
-# --- Check 3: Uncommitted report/doc clutter in tracked dirs ---
-# Reports should not be auto-committed; check for untracked .md in doc/09_report
-REPORT_CLUTTER=$(find doc/09_report/ -name '*.md' -newer doc/09_report/.gitkeep 2>/dev/null \
-    | head -20 || true)
-# Note: .gitkeep may not exist; this check is best-effort
+# --- Check 3: Report clutter is advisory when a reference timestamp exists ---
+if [ -f doc/09_report/.gitkeep ]; then
+    find doc/09_report/ -name '*.md' -newer doc/09_report/.gitkeep -print >"$FORBIDDEN_TMP/reports" ||
+        scan_error 'report inventory failed'
+    if [ -s "$FORBIDDEN_TMP/reports" ]; then
+        log_warning "reports newer than .gitkeep: $(wc -l <"$FORBIDDEN_TMP/reports")"
+    fi
+fi
 
 # --- Check 4: Naming convention in src/lib — dirs should be snake_case ---
-# One grep over the whole listing (final path component only), not three
-# spawns per directory (~700 dirs x basename/echo/grep). On Windows Git Bash
-# (2026-11-30) the single grep runs in 7.9 s, and the full gate went from
-# rc=124 at 1200 s to a verdict in 974 s with this and the batched hashing.
-BAD_LIB_DIRS=$(find src/lib/ -mindepth 2 -maxdepth 2 -type d 2>/dev/null \
-    | grep -E '/[^/]*([A-Z]|-)[^/]*$' || true)
-if [ -n "$BAD_LIB_DIRS" ]; then
-    for d in $BAD_LIB_DIRS; do
-        log_violation "non-snake_case dir in src/lib/: $d"
-    done
-fi
+find src/lib/ -mindepth 2 -maxdepth 2 -type d -print >"$FORBIDDEN_TMP/dirs" ||
+    scan_error 'library inventory failed'
+grep -E '/[^/]*([A-Z]|-)[^/]*$' "$FORBIDDEN_TMP/dirs" >"$FORBIDDEN_TMP/bad_dirs" ||
+    [ "$?" -eq 1 ] || scan_error 'library name filter failed'
+while IFS= read -r d; do
+    log_violation "non-snake_case dir in src/lib/: $d"
+done <"$FORBIDDEN_TMP/bad_dirs"
 
 # --- Check 5: Credentials / secrets leak guard ---
-SECRET_FILES=$(find . -maxdepth 3 \
+find . -maxdepth 3 \
     \( -name '.env' -o -name 'credentials.json' -o -name '*.pem' -o -name '*.key' \) \
-    -not -path './.git/*' \
-    -not -path './vendor/*' \
-    2>/dev/null || true)
-if [ -n "$SECRET_FILES" ]; then
-    for f in $SECRET_FILES; do
-        log_violation "potential secret/credential file: $f"
-    done
-fi
+    -not -path './.git/*' -not -path './vendor/*' -print >"$FORBIDDEN_TMP/secrets" ||
+    scan_error 'credential inventory failed'
+while IFS= read -r f; do
+    log_violation "potential secret/credential file: $f"
+done <"$FORBIDDEN_TMP/secrets"
 
-# --- Check 6: TODO/FIXME items in .spl files that should be tracked ---
-# Just count — not a violation, but surface for awareness
-TODO_COUNT=$(grep -r 'TODO\|FIXME' src/ --include='*.spl' 2>/dev/null | wc -l || echo 0)
+# --- Check 6: Count nonempty Simple files and TODO lines in the same batches ---
+find src/ -type f -name '*.spl' -exec awk '
+    FNR == 1 { files++ }
+    /TODO|FIXME/ { todos++ }
+    END { print files + 0, todos + 0 }
+' {} + >"$FORBIDDEN_TMP/counts" || scan_error 'Simple source scan failed'
+awk '{ files += $1; todos += $2 } END { print files + 0, todos + 0 }' \
+    "$FORBIDDEN_TMP/counts" >"$FORBIDDEN_TMP/totals" || scan_error 'cannot count sources'
+read -r SOURCE_FILES TODO_COUNT <"$FORBIDDEN_TMP/totals" || scan_error 'missing source counts'
+[ "$SOURCE_FILES" -gt 0 ] || scan_error 'empty Simple source inventory'
 
 # --- Check 7: Live KMS workflow must remain manual and credential-gated ---
 if ! sh scripts/check/check-live-kms-security-workflow.shs; then
@@ -405,5 +412,5 @@ if [ "$VIOLATIONS" -gt 0 ]; then
     exit 1
 fi
 
-echo "PASSED: repository is clean"
+echo "PASS: repository is clean, files=$SOURCE_FILES checked"
 exit 0
