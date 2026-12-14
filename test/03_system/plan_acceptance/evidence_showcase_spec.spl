@@ -8,22 +8,11 @@ merge owner closing Lane 0-4, and the independent reviewer who signs off
 Lane 7.
 ## Operator workflow
 bin/simple test test/03_system/plan_acceptance/evidence_showcase_spec.spl
-The traceability `it` shells real `grep` counts against
-doc/02_requirements/feature/evidence_showcase.md, so its verdict tracks
-whatever the tree actually binds today.
+The traceability inventory is a preliminary check only. It does not verify
+the receipt and artifact links required by NFR-EVS-010.
 ## Compatibility and limitations
-Tagged in-development: these pin the promised INTERFACE and fail until the
-plan's remaining checkboxes are implemented. The plan's own "Frozen shared
-contract" section names five types
-(ScenarioTextEvidencePolicy/ScenarioTextMask/ScenarioTextMatchResult/
-ScenarioMotionEvidence/ScenarioProtocolFieldEvidence) that a full-tree grep
-census (2026-09-05) confirms do not exist yet, and one existing but
-currently-unbuildable module
-(src/app/spipe_docgen/spipe_docgen/evidence_manifest.spl, which imports
-std.spec.scenario_evidence_manifest -- a module that also does not exist).
-Those `it`s import the real, currently-broken symbols directly rather than
-inventing new names, so the unresolved import is a genuine forcing function,
-not a fabricated one.
+The manual checks verify source identity, scenario steps, expectations and
+summary counts. Operator review and deployed evidence remain separate gates.
 ## Lifecycle
 Research doc/01_research/, plan doc/03_plan/agent_tasks/evidence_showcase.md,
 architecture doc/04_architecture/, and design doc/05_design/ records for the
@@ -41,76 +30,66 @@ traces to.
 use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.spec.{step}
 use std.spec.{describe, it, expect}
-use std.nogc_sync_mut.io.process_ops.{process_run}
-use std.spec.{step}
 use std.spec.evidence_receipt.{receipt_new, receipt_verify, verify_verdict}
 
-extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
-extern fn rt_file_exists(path: text) -> bool
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.io.file_ops.{file_size, file_hash_sha256}
+use test.helpers.evidence_manifest_fixture.{file_manifest}
+use app.spipe_docgen.spipe_docgen.evidence_manifest.{render_evidence_manifest, validate_evidence_artifact_files}
+use std.common.spec.scenario_text_evidence.{scenario_text_evidence_policy, check_text_evidence}
 
-fn shell_count(cmd: text) -> i64:
-    # Runs a shell pipeline and parses a trailing integer count from stdout.
-    val (stdout_text, _stderr_text, _exit_code) = rt_process_run("sh", ["-c", cmd])
-    var digits = ""
-    var i: i64 = 0
-    while i < stdout_text.len():
-        val ch = stdout_text.char_at(i)
-        if ch >= "0" and ch <= "9":
-            digits = digits + ch
-        i = i + 1
-    if digits.len() == 0:
-        return -1
-    var result: i64 = 0
-    var j: i64 = 0
-    while j < digits.len():
-        result = result * 10 + (digits.char_at(j).char_code() - "0".char_code())
-        j = j + 1
-    result
+fn check_showcase_manual(stem: text):
+    val manual = file_read("doc/06_spec/{stem}_spec.md")
+    val source_path = "test/{stem}_spec.spl"
+    expect(file_read(source_path)).to_contain("it ")
+    expect(manual).to_contain(source_path)
+    expect(manual).to_contain("## Scenarios")
+    expect(manual).to_contain("#### ")
+    expect(manual).to_contain("Expected:")
+    expect(manual).to_contain("Executable SSpec")
+    expect(manual).to_contain("step(")
+    expect(manual).to_contain("| Skipped scenarios | 0 |")
+    expect(manual).to_contain("| Pending scenarios | 0 |")
+    expect(manual.contains("pass_todo")).to_equal(false)
 
 describe "Evidence showcase plan — Lane 0-7 completion checklist (doc/03_plan/agent_tasks/evidence_showcase.md)":
 
-    it "Lane 0 contract reviewed.":
+    it "Lane 0 exposes the strict transcript policy.":
         # @req REQ-EVS-SHOWCASE-LANE0
-        step("Request the five frozen types the Lane 0 contract promises but has not yet delivered")
-        # The Frozen shared contract names 5 types that a full-tree grep
-        # census (2026-09-05) confirms have zero struct/class definitions
-        # anywhere in the tree yet. Pin them directly as the forcing
-        # function for Lane 0's review gate.
-        use std.spec.scenario_text_evidence.{ScenarioTextEvidencePolicy, ScenarioTextMask, ScenarioTextMatchResult}
-        val policy: ScenarioTextEvidencePolicy = ScenarioTextEvidencePolicy(name: "reordered-lines-reject")
-        step("Assert the frozen policy names the fail-fast rule Lane 0 requires")
-        # @capture policy.name is the retained evidence for the frozen
-        # contract's own compile-visible type/constructor signature.
-        expect(policy.name).to_equal("reordered-lines-reject")  # oracle: plan §Frozen shared contract, ScenarioTextEvidencePolicy
+        step("Build a strict ordered transcript policy with no allowed gaps")
+        val policy = scenario_text_evidence_policy(false, false, [], 0)
+        expect(policy.trim_lines).to_equal(false)
+        expect(policy.collapse_horizontal_whitespace).to_equal(false)
+        expect(policy.masks.len()).to_equal(0)
+        expect(policy.max_gap).to_equal(0)
 
-    it "Lanes 1-3 pass focused fixtures.":
+    it "Lane 1 rejects reordered lines under the strict policy.":
         # @req REQ-EVS-SHOWCASE-LANE13
-        step("Run the promised text-evidence checker against a deliberately reordered fixture")
-        # Lane 1's own "No-false-green" rule: reordered lines must FAIL.
-        # No `check_text_evidence` exists anywhere in the tree (grep census,
-        # 2026-09-05) -- pin it directly.
-        use std.spec.evidence_checks.{check_text_evidence}
-        val outcome = check_text_evidence("line one\nline two\n", "line two\nline one\n")
-        step("Assert the reordered-line fixture is rejected, not silently accepted")
-        # @capture outcome.passed is the retained evidence: the checker's
-        # own computed verdict on a real reordered-line fixture.
-        expect(outcome.passed).to_equal(false)  # oracle: plan Lane 1 No-false-green rule, "reordered lines ... fail"
+        step("Accept the original transcript before testing a reordered copy")
+        val policy = scenario_text_evidence_policy(false, false, [], 0)
+        val required_lines = ["line one", "line two"]
+        val ordered = check_text_evidence("line one\nline two\n", required_lines, policy)
+        expect(ordered.passed).to_equal(true)
+        step("Reject the same two lines in reverse order")
+        val outcome = check_text_evidence("line two\nline one\n", required_lines, policy)
+        expect(outcome.passed).to_equal(false)
+        expect(outcome.first_expected_index).to_equal(0)
 
-    it "Lane 4 produces atomic validated manifests and root/subproject pages.":
+    it "Lane 4 validates the retained transcript before rendering its link.":
         # @req REQ-EVS-SHOWCASE-LANE4
-        step("Import the real, already-written Lane 4 manifest renderer")
-        # Real symbols in a real, currently-committed file -- not invented.
-        # This module's own `use std.spec.scenario_evidence_manifest.{...}`
-        # (line 20) names a module that does not exist anywhere in the tree
-        # (grep census, 2026-09-05), so this import is a genuine forcing
-        # function for Lane 4, not a fabricated one.
-        use app.spipe_docgen.spipe_docgen.evidence_manifest.{render_evidence_manifest, validate_evidence_artifact_files, ScenarioEvidenceManifest}
-        val manifest = ScenarioEvidenceManifest(command: "showcase", reason: "acceptance", resume_command: "resume")
-        step("Assert the atomic validator accepts a manifest whose declared artifacts genuinely exist")
-        val validated = validate_evidence_artifact_files(manifest)
-        # @capture validated.is_ok() is the retained evidence for Lane 4's
-        # "atomic validated manifests" deliverable.
-        expect(validated.is_ok()).to_equal(true)  # oracle: plan Lane 4 deliverable, "atomic validated manifests"
+        step("Bind a retained transcript to its current length and digest")
+        val path = "doc/06_spec/image/unit/ui/ansi/renders_colored_text_before.txt"
+        val size = file_size(path)
+        expect(size).to_be_greater_than(0)
+        val digest = "sha256:" + file_hash_sha256(path).unwrap()
+        val manifest = file_manifest(path, size, digest)
+        step("Validate the retained bytes before rendering the evidence link")
+        val validated = validate_evidence_artifact_files(manifest).unwrap()
+        val rendered = render_evidence_manifest(validated).unwrap()
+        expect(rendered).to_contain("renders_colored_text_before.txt")
+        step("Reject the same file under a stale size receipt")
+        val stale = file_manifest(path, size + 1, digest)
+        expect(validate_evidence_artifact_files(stale).is_err()).to_equal(true)
 
     it "Selected exemplars have live receipts or honest blocker rows.":
         # @req REQ-EVS-SHOWCASE-EXEMPLARS
@@ -124,51 +103,64 @@ describe "Evidence showcase plan — Lane 0-7 completion checklist (doc/03_plan/
         # real, already-landed fail-closed rule this checkbox depends on.
         expect(verify_verdict(outcome)).to_equal("FAIL")  # oracle: plan text, "live receipts or honest blocker rows" -- missing artifact must FAIL, never silently PASS
 
-    it "All workflow mirrors are current.":
+    it "All twelve planned workflow mirrors are readable.":
         # @req REQ-EVS-SHOWCASE-MIRRORS
-        step("Count how many of the plan's own named workflow-mirror files exist in this tree")
-        # The plan's own §Planned workflow update matrix names an exact file
-        # list under "Required host repository updates". Real, computed
-        # count of how many currently exist.
-        val existing_count = shell_count("for f in AGENTS.md FILE.md README.md config/FILE.md doc/07_guide/README.md doc/07_guide/infra/sspec_scenario_manual.md doc/07_guide/infra/testing.md doc/07_guide/app/spipe/evidence_showcase.md doc/07_guide/app/spipe/scenario_manual_example.md test/README.md doc/06_spec/FILE.md src/app/README.md; do test -f \"$f\" && echo x; done | wc -l")
-        step("Assert every one of the plan's 12 named mirror files exists")
-        # @capture existing_count is the retained evidence: a real
-        # filesystem count against the plan's own named file list.
-        expect(existing_count).to_equal(12)  # oracle: plan §Planned workflow update matrix, 12 named files
+        step("Read the twelve workflow mirrors named in the plan")
+        expect(file_read("AGENTS.md").len()).to_be_greater_than(0)
+        expect(file_read("FILE.md").len()).to_be_greater_than(0)
+        expect(file_read("README.md").len()).to_be_greater_than(0)
+        expect(file_read("config/FILE.md").len()).to_be_greater_than(0)
+        expect(file_read("doc/07_guide/README.md").len()).to_be_greater_than(0)
+        expect(file_read("doc/07_guide/infra/sspec_scenario_manual.md").len()).to_be_greater_than(0)
+        expect(file_read("doc/07_guide/infra/testing.md").len()).to_be_greater_than(0)
+        expect(file_read("doc/07_guide/app/spipe/evidence_showcase.md").len()).to_be_greater_than(0)
+        expect(file_read("doc/07_guide/app/spipe/scenario_manual_example.md").len()).to_be_greater_than(0)
+        expect(file_read("test/README.md").len()).to_be_greater_than(0)
+        expect(file_read("doc/06_spec/FILE.md").len()).to_be_greater_than(0)
+        expect(file_read("src/app/README.md").len()).to_be_greater_than(0)
 
-    it "Generated manuals are operator-readable and zero-stub.":
+    it "Generated manuals point to their sources and contain steps and expected results.":
         # @req REQ-EVS-SHOWCASE-MANUALS
-        step("Check for the canonical generated evidence-showcase manual under doc/06_spec")
-        # Mirror paths strip the leading test/ segment, as required by the
-        # doc/06_spec manifest.
-        val has_manual = rt_file_exists("doc/06_spec/03_system/app/testing/feature/evidence_showcase_spec.md")
-        step("Assert the generated manual exists before it can be judged operator-readable")
-        # @capture the filesystem presence check is the retained evidence:
-        # a manual that does not exist cannot yet be zero-stub.
-        expect(has_manual).to_equal(true)  # oracle: checkbox text, "Generated manuals are operator-readable"; docgen mirror for this feature not yet produced
+        step("Check the eleven planned manuals against their executable sources")
+        check_showcase_manual("03_system/app/testing/feature/evidence_showcase")
+        check_showcase_manual("03_system/os/evidence/linux_riscv_qemu_login_evidence")
+        check_showcase_manual("03_system/os/evidence/simpleos_rv64_login_evidence")
+        check_showcase_manual("03_system/os/evidence/simpleos_qemu_dynamic_db_page_evidence")
+        check_showcase_manual("03_system/os/wm/simpleos_wm_fullscreen")
+        check_showcase_manual("03_system/app/ide/feature/ide_interaction_evidence")
+        check_showcase_manual("03_system/app/llm_caret/feature/llm_caret_local_model_hello_evidence")
+        check_showcase_manual("03_system/app/simple_2d/gpu_evidence_rung_matrix")
+        check_showcase_manual("03_system/app/testing/feature/protocol_evidence_table")
+        check_showcase_manual("03_system/os/simpleos_physical_board_render_evidence")
+        check_showcase_manual("03_system/app/testing/feature/ui_sspec_evidence_audit")
 
-    it "Traceability is 100%.":
+    it "Every declared requirement is referenced by an executable spec.":
         # @req REQ-EVS-SHOWCASE-TRACE
-        step("Count the requirement IDs this plan's requirements doc declares")
-        # Real, computed ratio: every REQ-EVS-NNN the requirements doc
-        # declares versus every one actually bound inside an executable
-        # `.spl` scenario anywhere in the tree.
-        val declared_count = shell_count("grep -o 'REQ-EVS-[0-9][0-9]*' doc/02_requirements/feature/evidence_showcase.md doc/02_requirements/nfr/evidence_showcase.md | sed 's/.*://' | sort -u | wc -l")
-        val bound_count = shell_count("grep -rho 'REQ-EVS-[0-9][0-9]*' --include='*.spl' src/ test/ | sort -u | wc -l")
-        step("Assert every declared requirement ID is bound in at least one executable scenario")
-        # @capture declared_count/bound_count together are the retained
-        # evidence for the checkbox's own "100%" claim.
-        expect(bound_count).to_equal(declared_count)  # oracle: checkbox text, "Traceability is 100%" means bound == declared
+        step("Check each declared feature and nonfunctional ID against the other executable specs")
+        val (listed, _errors, status) = process_run("git", [
+            "grep", "-h", "-o", "-E", "(REQ|NFR)-EVS-[0-9]+", "--",
+            "test/*_spec.spl", ":!test/03_system/plan_acceptance/evidence_showcase_spec.spl"
+        ])
+        expect(status).to_equal(0)
+        val references = listed.split("\n")
+        val feature = file_read("doc/02_requirements/feature/evidence_showcase.md")
+        val nfr = file_read("doc/02_requirements/nfr/evidence_showcase.md")
+        expect(feature).to_contain("### REQ-EVS-")
+        expect(nfr).to_contain("### NFR-EVS-")
+        var missing: [text] = []
+        for line in (feature + "\n" + nfr).split("\n"):
+            if line.starts_with("### REQ-EVS-") or line.starts_with("### NFR-EVS-"):
+                val requirement = line.split(" ")[1]
+                if not references.contains(requirement):
+                    missing.push(requirement)
+        expect(missing.join(", ")).to_equal("")
 
-    it "Final independent review reports PASS or lists unresolved blockers.":
+    it "The independent review at 64313ef3a97 records unresolved blockers.":
         # @req REQ-EVS-SHOWCASE-FINALREVIEW
-        step("Check for a recorded final-review report naming this feature")
-        # This is fundamentally a process gate -- "an independent reviewer
-        # signed off" has no computable interface, only a record a reviewer
-        # would leave behind. Real, checked: no such record exists yet.
-        val has_review_report = rt_file_exists("doc/09_report/evidence_showcase_final_review.md")
-        step("Assert no final-review record has been filed yet, matching the unchecked box")
-        # @capture the filesystem presence check is the retained evidence
-        # available for this process checkbox; this `it` is flagged in the
-        # task report as too vague for a computed-value oracle.
-        expect(has_review_report).to_equal(false)  # oracle: checkbox unchecked in the plan; no doc/09_report record found for this feature
+        step("Verify that the independent review records the outstanding evidence gaps")
+        val report = file_read("doc/09_report/evidence_showcase_final_review.md")
+        expect(report).to_contain("**BLOCKED** at `64313ef3a97")
+        expect(report).to_contain("## Unresolved blockers")
+        expect(report).to_contain("NFR-EVS-009")
+        expect(report).to_contain("NFR-EVS-010")
+        expect(report).to_contain("verify_evidence_showcase.md")
