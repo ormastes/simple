@@ -1,0 +1,159 @@
+# CSO-01: Configuration discovery precedence, host override, unavailable path, and child parity.
+# @cover src/app/orchestrator/server_config_load_v1.spl
+# @cover src/app/llm_caret/cs_orchestrator_v1.spl
+# @req REQ-CSO-01
+use std.spec.*
+use app.orchestrator.server_config_load_v1.{ServerConfigLoadHooksV1, server_config_load_with_hooks_v1, server_host_reference_for_v1}
+use app.llm_caret.cs_orchestrator_v1.{CsOrchLaunchModeV1, cs_orchestrator_child_env_for_v1,
+    cs_orchestrator_resolve_spawn_with_standalone_v1}
+
+fn _sample_servers_sdn(ctx_name: text, host_ip: text) -> text:
+    ("version: 1\ncurrentContext: " + ctx_name + "\nservers:\n" +
+     "    local:\n        transport: local\n" +
+     "    shared:\n        transport: ssh\n        host: " + host_ip + "\n        port: 22\n" +
+     "        authRef: \"secret://work/login\"\n        tlsRef: \"trust://work/known-hosts\"\n" +
+     "        remoteExecutable: /opt/simple/bin/simple-orchestrator\n" +
+     "contexts:\n    " + ctx_name + ":\n        sharedServer: shared\n        consumers:\n            caret: shared\n")
+
+fn _make_hooks(env_map: Dict<text, text>, home_dir: text, files: Dict<text, text>) -> ServerConfigLoadHooksV1:
+    ServerConfigLoadHooksV1(
+        env_fn: \k: env_map[k] ?? "",
+        home_fn: \: home_dir,
+        exists_fn: \p: files.contains_key(p),
+        read_fn: \p:
+            if files.contains_key(p):
+                Ok(files[p])
+            else:
+                Err("missing:" + p)
+    )
+
+describe "CSO-01 Server configuration discovery and child service parity":
+    it "resolves explicit > SIMPLE_SERVERS_CONFIG > SIMPLE_SERVERS_SDN > SIMPLE_HOST_CONFIG + SIMPLE_HOST_SERVER_CONFIG > default":
+        val files: Dict<text, text> = {
+            "/etc/simple/explicit.sdn": _sample_servers_sdn("explicit-ctx", "192.0.2.10"),
+            "/etc/simple/env-servers.sdn": _sample_servers_sdn("env-ctx", "192.0.2.11"),
+            "/etc/simple/host.sdn": "host_config:\n    schema: \"simple-host-config-v1\"\n    server_config: \"/etc/simple/host-ref.sdn\"\n",
+            "/etc/simple/host-ref.sdn": _sample_servers_sdn("host-ref-ctx", "192.0.2.12"),
+            "/etc/simple/host-override.sdn": _sample_servers_sdn("host-override-ctx", "192.0.2.13"),
+            "/home/dev/.config/simple/servers.sdn": _sample_servers_sdn("default-ctx", "192.0.2.14")
+        }
+        val full_env: Dict<text, text> = {
+            "SIMPLE_SERVERS_CONFIG": "/etc/simple/env-servers.sdn",
+            "SIMPLE_SERVERS_SDN": _sample_servers_sdn("inline-ctx", "192.0.2.15"),
+            "SIMPLE_HOST_CONFIG": "/etc/simple/host.sdn",
+            "SIMPLE_HOST_SERVER_CONFIG": "/etc/simple/host-override.sdn"
+        }
+        val explicit_cfg = server_config_load_with_hooks_v1(
+            "/etc/simple/explicit.sdn", "linux", _make_hooks(full_env, "/home/dev", files)
+        ).unwrap()
+        expect(explicit_cfg.current_context).to_equal("explicit-ctx")
+
+        val env_cfg = server_config_load_with_hooks_v1(
+            "-", "linux", _make_hooks(full_env, "/home/dev", files)
+        ).unwrap()
+        expect(env_cfg.current_context).to_equal("env-ctx")
+
+        val sdn_env: Dict<text, text> = {
+            "SIMPLE_SERVERS_SDN": _sample_servers_sdn("container-inline", "192.0.2.15"),
+            "SIMPLE_HOST_CONFIG": "/etc/simple/host.sdn",
+            "SIMPLE_HOST_SERVER_CONFIG": "/etc/simple/host-override.sdn"
+        }
+        # Client container environment without HOME and without host config paths.
+        val inline_cfg = server_config_load_with_hooks_v1(
+            "", "linux", _make_hooks(sdn_env, "", {})
+        ).unwrap()
+        expect(inline_cfg.current_context).to_equal("container-inline")
+
+        val host_override_env: Dict<text, text> = {
+            "SIMPLE_HOST_CONFIG": "/etc/simple/host.sdn",
+            "SIMPLE_HOST_SERVER_CONFIG": "/etc/simple/host-override.sdn"
+        }
+        val override_cfg = server_config_load_with_hooks_v1(
+            "", "linux", _make_hooks(host_override_env, "/home/dev", files)
+        ).unwrap()
+        expect(override_cfg.current_context).to_equal("host-override-ctx")
+
+        val host_ref_env: Dict<text, text> = {
+            "SIMPLE_HOST_CONFIG": "/etc/simple/host.sdn"
+        }
+        val host_ref_cfg = server_config_load_with_hooks_v1(
+            "", "linux", _make_hooks(host_ref_env, "/home/dev", files)
+        ).unwrap()
+        expect(host_ref_cfg.current_context).to_equal("host-ref-ctx")
+
+        val default_cfg = server_config_load_with_hooks_v1(
+            "", "linux", _make_hooks({}, "/home/dev", files)
+        ).unwrap()
+        expect(default_cfg.current_context).to_equal("default-ctx")
+
+        val builtin_cfg = server_config_load_with_hooks_v1(
+            "", "linux", _make_hooks({}, "/home/dev", {})
+        ).unwrap()
+        expect(builtin_cfg.current_context).to_equal("local")
+
+    it "fails closed on invalid explicit or override configuration and supports Windows host paths":
+        val bad_explicit = server_config_load_with_hooks_v1(
+            "relative/servers.sdn", "linux", _make_hooks({}, "/home/dev", {})
+        )
+        expect(bad_explicit.unwrap_err()).to_equal("server-config-absolute-path-required")
+
+        val missing_explicit = server_config_load_with_hooks_v1(
+            "/etc/simple/nonexistent.sdn", "linux", _make_hooks({}, "/home/dev", {})
+        )
+        expect(missing_explicit.unwrap_err()).to_equal("server-config-unavailable")
+
+        val bad_override = server_config_load_with_hooks_v1(
+            "", "windows", _make_hooks({"SIMPLE_HOST_SERVER_CONFIG": "relative/path.sdn"}, "C:/Users/dev", {})
+        )
+        expect(bad_override.unwrap_err()).to_equal("server-host-server-config-invalid")
+
+        val win_ref = server_host_reference_for_v1(
+            "host_config:\n    schema: \"simple-host-config-v1\"\n    server_config: \"C:/Users/dev/.config/simple/servers.sdn\"\n",
+            "windows"
+        ).unwrap()
+        expect(win_ref).to_equal("C:/Users/dev/.config/simple/servers.sdn")
+
+    it "forwards SIMPLE_HOST_SERVER_CONFIG to spawned services without copying full host env and matches CS endpoint resolution":
+        val files: Dict<text, text> = {
+            "/etc/simple/host.sdn": "host_config:\n    schema: \"simple-host-config-v1\"\n    server_config: \"/etc/simple/host-ref.sdn\"\n",
+            "/etc/simple/host-ref.sdn": _sample_servers_sdn("host-ref-ctx", "192.0.2.12"),
+            "/etc/simple/host-override.sdn": _sample_servers_sdn("host-override-ctx", "192.0.2.99")
+        }
+        val parent_env: Dict<text, text> = {
+            "HOME": "/home/dev",
+            "SIMPLE_HOST_CONFIG": "/etc/simple/host.sdn",
+            "SIMPLE_HOST_SERVER_CONFIG": "/etc/simple/host-override.sdn",
+            "SIMPLE_ORCHESTRATOR_BINARY": "/opt/simple/bin/simple-orchestrator",
+            "SIMPLE_ORCHESTRATOR_RUNTIME_DIR": "/tmp/cso-rt",
+            "AWS_SECRET_ACCESS_KEY": "must-never-leak-to-child"
+        }
+        val child_env = cs_orchestrator_child_env_for_v1(
+            "/repo", "linux", CsOrchLaunchModeV1.SourceEntry, \k: parent_env[k] ?? ""
+        ).unwrap()
+        expect(child_env["SIMPLE_HOST_SERVER_CONFIG"]).to_equal("/etc/simple/host-override.sdn")
+        expect(child_env["SIMPLE_ORCHESTRATOR_BINARY"]).to_equal("/opt/simple/bin/simple-orchestrator")
+        expect(child_env["SIMPLE_ORCHESTRATOR_RUNTIME_DIR"]).to_equal("/tmp/cso-rt")
+        expect(child_env["SIMPLE_EXECUTION_MODE"]).to_equal("interpreter")
+        expect(child_env.contains_key("AWS_SECRET_ACCESS_KEY")).to_equal(false)
+
+        val cs_cfg = server_config_load_with_hooks_v1(
+            "", "linux", _make_hooks(parent_env, "/home/dev", files)
+        ).unwrap()
+        val child_cfg = server_config_load_with_hooks_v1(
+            "", "linux", _make_hooks(child_env, child_env["HOME"] ?? "", files)
+        ).unwrap()
+        expect(child_cfg.current_context).to_equal(cs_cfg.current_context)
+        expect(child_cfg.servers[1].host).to_equal(cs_cfg.servers[1].host)
+
+        val bad_child = cs_orchestrator_child_env_for_v1(
+            "/repo", "linux", CsOrchLaunchModeV1.NativeBinary,
+            \k: if k == "SIMPLE_HOST_SERVER_CONFIG": "relative/bad.sdn" else: ""
+        )
+        expect(bad_child.unwrap_err()).to_equal("server-host-override-path-invalid")
+
+    it "reports clear binary discovery errors naming SIMPLE_ORCHESTRATOR_BINARY and SIMPLE_BINARY":
+        val err = cs_orchestrator_resolve_spawn_with_standalone_v1(
+            "linux", "/missing/orch", "/missing/simple", "", [], [], [], [], {}
+        ).unwrap_err()
+        expect(err).to_contain("SIMPLE_ORCHESTRATOR_BINARY")
+        expect(err).to_contain("SIMPLE_BINARY")

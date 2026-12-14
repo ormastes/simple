@@ -8,7 +8,7 @@
 use app.io.mod.{env_get, file_exists, dir_exists, dir_create_all,
     process_spawn_async_env, process_is_running, sleep_ms, cwd, host_arch}
 use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_host_os, sosix_which}
-use std.nogc_sync_mut.fs.host_path.{host_path_canonical, host_path_canonical_for, host_path_native_for}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical, host_path_canonical_for, host_path_native_for, host_path_is_absolute_for}
 use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{macos_seatbelt_canonical_path_v1}
 use app.orchestrator.caret_session_protocol_v1.{orchestrator_caret_server_info_load_v1,
     orchestrator_caret_client_call_v1, orchestrator_caret_parse_dict_v1,
@@ -256,7 +256,7 @@ fn _cs_orch_resolve_spawn_impl_v1(host_os: text, orch_bin: text, simple_bin: tex
             if orch_main != "":
                 return Ok((candidate, [orch_main, "caret-serve"] + extra_args))
             return Ok((candidate, ["orchestrator", "caret-serve"] + extra_args))
-    Err("no Simple or Orchestrator binary found (set SIMPLE_BINARY or SIMPLE_ORCHESTRATOR_BINARY)")
+    Err("no Simple or Orchestrator binary found (checked standalone='" + orch_bin + "', simple='" + simple_bin + "', candidates=" + standalone_candidates.len().to_text() + "+" + simple_candidates.len().to_text() + "; set SIMPLE_ORCHESTRATOR_BINARY or SIMPLE_BINARY)")
 
 pub fn cs_orchestrator_resolve_spawn_for_v1(host_os: text, orch_bin: text, simple_bin: text,
         orch_main: text, candidates: [text], extra_args: [text],
@@ -284,6 +284,46 @@ fn _cs_orch_resolve_spawn_v1(extra_args: [text]) -> Result<(text, [text]), text>
     _cs_orch_resolve_spawn_impl_v1(host_os_name, env_get("SIMPLE_ORCHESTRATOR_BINARY") ?? "",
         env_get("SIMPLE_BINARY") ?? "", orch_main, standalone_cands, simple_cands,
         extra_args, file_exists, sosix_which)
+
+pub enum CsOrchLaunchModeV1:
+    NativeBinary
+    SourceEntry
+
+pub fn cs_orchestrator_child_env_for_v1(repo_root_fallback: text, platform: text,
+        mode: CsOrchLaunchModeV1, env_fn: fn(text) -> text) -> Result<Dict<text, text>, text>:
+    val repo_root_env = env_fn("SIMPLE_CS_REPO_ROOT")
+    val host_server_override = env_fn("SIMPLE_HOST_SERVER_CONFIG")
+    if host_server_override != "":
+        if (host_server_override.trim() != host_server_override or
+                host_server_override.contains("\0") or
+                host_server_override.contains("\n") or
+                host_server_override.contains("\r") or
+                not host_path_is_absolute_for(host_server_override, platform)):
+            return Err("server-host-override-path-invalid")
+    var child_env: Dict<text, text> = {
+        "SIMPLE_RUST_SEED_WARNING": "0",
+        "SIMPLE_LOG": "error",
+        "RUST_LOG": "error",
+        "SIMPLE_CS_REPO_ROOT": (if repo_root_env != "": repo_root_env else: repo_root_fallback)
+    }
+    for key in ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LOCALAPPDATA", "APPDATA",
+            "USERPROFILE", "SYSTEMROOT", "COMSPEC", "PATHEXT",
+            "USER", "TERM", "SIMPLE_LIB", "SIMPLE_BINARY",
+            "SIMPLE_ORCHESTRATOR_BINARY", "SIMPLE_ORCHESTRATOR_MAIN",
+            "SIMPLE_ORCHESTRATOR_RUNTIME_DIR",
+            "SIMPLE_EXECUTION_MODE",
+            "SIMPLE_HOST_CONFIG", "SIMPLE_HOST_SERVER_CONFIG",
+            "SIMPLE_SERVERS_CONFIG", "SIMPLE_SERVERS_SDN",
+            "SIMPLE_CONTAINER_SESSION_ROOT", "CS_PANE_BACKEND"]:
+        val v = env_fn(key)
+        if v != "":
+            child_env[key] = v
+    match mode:
+        case CsOrchLaunchModeV1.SourceEntry:
+            if not child_env.contains_key("SIMPLE_EXECUTION_MODE"):
+                child_env["SIMPLE_EXECUTION_MODE"] = "interpreter"
+        case CsOrchLaunchModeV1.NativeBinary: ()
+    Ok(child_env)
 
 pub fn cs_orchestrator_start_v1(session: text, words: [text]) -> text:
     var runtime_dir = cs_orchestrator_runtime_dir_v1(session)
@@ -322,26 +362,16 @@ pub fn cs_orchestrator_start_v1(session: text, words: [text]) -> text:
     val resolved = match _cs_orch_resolve_spawn_v1(serve_args):
         case Ok(pair): pair
         case Err(reason): return "orchestrator start failed: " + reason
-    val use_source_entry = resolved.1.len() > 0 and resolved.1[0].ends_with(".spl")
-    val repo_root_env = env_get("SIMPLE_CS_REPO_ROOT") ?? ""
-    var child_env: {text: text} = {
-        "SIMPLE_RUST_SEED_WARNING": "0",
-        "SIMPLE_LOG": "error",
-        "RUST_LOG": "error",
-        "SIMPLE_CS_REPO_ROOT": (if repo_root_env != "": repo_root_env else: cwd())
-    }
-    for key in ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LOCALAPPDATA", "APPDATA",
-            "USERPROFILE", "SYSTEMROOT", "COMSPEC", "PATHEXT",
-            "USER", "TERM", "SIMPLE_LIB", "SIMPLE_BINARY",
-            "SIMPLE_ORCHESTRATOR_BINARY", "SIMPLE_ORCHESTRATOR_MAIN",
-            "SIMPLE_EXECUTION_MODE",
-            "SIMPLE_HOST_CONFIG", "SIMPLE_SERVERS_CONFIG", "SIMPLE_SERVERS_SDN",
-            "SIMPLE_CONTAINER_SESSION_ROOT", "CS_PANE_BACKEND"]:
-        val v = env_get(key) ?? ""
-        if v != "":
-            child_env[key] = v
-    if use_source_entry and not child_env.contains_key("SIMPLE_EXECUTION_MODE"):
-        child_env["SIMPLE_EXECUTION_MODE"] = "interpreter"
+    val launch_mode = if resolved.1.len() > 0 and resolved.1[0].ends_with(".spl"):
+        CsOrchLaunchModeV1.SourceEntry
+    else:
+        CsOrchLaunchModeV1.NativeBinary
+    val child_env_res = cs_orchestrator_child_env_for_v1(
+        cwd(), sosix_platform(), launch_mode, \k: env_get(k) ?? ""
+    )
+    val child_env = match child_env_res:
+        case Ok(env_map): env_map
+        case Err(reason): return "orchestrator start failed: " + reason
     val spawn_cmd = cs_orchestrator_spawn_command_for_v1(sosix_platform(), resolved.0, resolved.1)
     val pid = process_spawn_async_env(spawn_cmd.0, spawn_cmd.1, child_env)
     if pid <= 0:
@@ -671,5 +701,6 @@ export cs_orchestrator_resolve_spawn_for_v1, cs_orchestrator_resolve_spawn_with_
 export cs_orchestrator_match_file_for_v1, cs_orchestrator_spawn_command_for_v1
 export cs_orchestrator_default_runtime_dir_v1, cs_orchestrator_runtime_dir_v1
 export cs_orchestrator_start_v1, cs_orchestrator_dispatch_v1
+export CsOrchLaunchModeV1, cs_orchestrator_child_env_for_v1
 export cs_orchestrator_remote_poll_v1, cs_orchestrator_remote_close_v1
 export cs_orchestrator_pane_visible_v1, cs_orchestrator_pane_surface_v1
