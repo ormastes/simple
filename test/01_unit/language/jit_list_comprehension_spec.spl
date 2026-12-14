@@ -5,26 +5,27 @@
 # interpreter, so each case runs a fixture through the compiler binary in JIT
 # mode and asserts stdout. The binary is `SIMPLE_BINARY` or `bin/simple`.
 use std.spec
-use std.io_runtime.{process_run, file_write, dir_create_all, env_get, env_set}
-
-fn work_dir() -> text:
-    val tmp = env_get("TMPDIR")
-    val root = if tmp != "": tmp else: "/tmp"
-    val dir = root + "/simple-spec-jit-list-comprehension"
-    dir_create_all(dir)
-    dir
+use std.io_runtime.{env_get, file_delete, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe, marked_backend_source, backend_probe_matches}
 
 fn run_jit(name: text, source: text) -> text:
-    val path = work_dir() + "/" + name + ".spl"
-    assert_true(file_write(path, source))
-    env_set("SIMPLE_EXECUTION_MODE", "jit")
-    env_set("SIMPLE_RUST_SEED_WARNING", "0")
-    val configured = env_get("SIMPLE_BINARY")
+    val dir = get_temp_dir().replace("\\", "/")
+    val path = "{dir}/list-comprehension-{name}-{getpid()}-{time_now_unix_micros()}.spl"
+    val configured = env_get("SIMPLE_BINARY") ?? ""
     val bin = if configured == "": "bin/simple" else: configured
-    val ran = process_run(bin, ["run", path])
-    ran[0].trim()
+    val out = run_bounded_backend_probe(bin, path, source, "jit")
+    val _ = file_delete(path)
+    out.trim()
 
-describe "list comprehension on the default run lane":
+describe "List comprehension engine control":
+    it "places the JIT predicate before comprehension output":
+        val marked = marked_backend_source("fn main():\n    print([x for x in [4, 5]].len())\n", "jit")
+        assert_true(marked.contains("fn main():\n    if rt_is_jit_runtime(): print(\"backend=jit\")\n    print("))
+        assert_true(backend_probe_matches("backend=jit\n2\n", "jit"))
+        assert_false(backend_probe_matches("2\n", "jit"))
+
+describe "list comprehension on the JIT lane":
     it "keeps the length of an inline comprehension":
         val out = run_jit("inline_len", """fn main():
     print("{[x * 2 for x in [1, 2, 3]].len()}")

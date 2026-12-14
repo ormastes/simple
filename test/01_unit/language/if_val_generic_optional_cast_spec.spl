@@ -19,7 +19,9 @@
 # The negative cases pin that ERR-01 itself is NOT weakened: the un-narrowed
 # generic optional cast is still rejected.
 use std.spec
-use std.io_runtime.{process_run, file_write, dir_create_all, env_get, env_set}
+use std.io_runtime.{file_write, file_remove, dir_create_all, env_get, getpid}
+use test.helpers.backend_mode_probe.{marked_backend_source, backend_probe_matches}
+use test.helpers.execution_intent_process_fixture.{strict_execution_fixture_v1}
 
 val PICK = """fn pick<T>(v: T, ok: bool) -> T?:
     if ok:
@@ -40,24 +42,22 @@ fn compiler_binary() -> text:
     val configured = env_get("SIMPLE_BINARY")
     if configured == "": "bin/simple" else: configured
 
-# Returns (stdout, stderr, exit status). `mode` is `jit` (strict, so a
-# codegen failure is a non-zero exit, not a silent interpreter fallback) or
-# `interpret` (the lane the sspec runner itself forces).
-fn run_mode(mode: text, name: text, source: text) -> (text, text, i64):
-    val path = work_dir() + "/" + name + "_" + mode + ".spl"
-    assert_true(file_write(path, source))
-    env_set("SIMPLE_EXECUTION_MODE", mode)
-    if mode == "jit":
-        env_set("SIMPLE_JIT_STRICT_ALL", "1")
-    else:
-        env_set("SIMPLE_JIT_STRICT_ALL", "0")
-    env_set("SIMPLE_RUST_SEED_WARNING", "0")
-    env_set("SIMPLE_TIMEOUT_SECONDS", "0")
-    val ran = process_run(compiler_binary(), ["run", path])
-    (ran[0].trim(), ran[1], ran[2])
+fn run_mode(mode: text, name: text, source: text, enters_main: bool = true) -> (text, text, i64):
+    val path = work_dir() + "/{name}_{getpid()}_{mode}.spl"
+    val fixture = if enters_main: marked_backend_source(source, mode) else: source
+    assert_true(file_write(path, fixture))
+    val backend_strict = if mode == "jit": "1" else: "0"
+    val (out, err, rc) = strict_execution_fixture_v1(["run", "--mode=" + mode, path], mode,
+        "0", backend_strict: backend_strict, executable_override: compiler_binary())
+    file_remove(path)
+    if not enters_main:
+        return (out.trim(), err, rc)
+    val normalized = out.replace("\r\n", "\n")
+    assert_true(backend_probe_matches(normalized, mode))
+    (normalized.substring(("backend=" + mode + "\n").len()).trim(), err, rc)
 
-fn run_jit(name: text, source: text) -> (text, text, i64):
-    run_mode("jit", name, source)
+fn run_jit(name: text, source: text, enters_main: bool = true) -> (text, text, i64):
+    run_mode("jit", name, source, enters_main)
 
 val PICK_ALL = PICK + """fn drain(ok: bool) -> i64:
     if val m = pick(41, ok):
@@ -122,7 +122,7 @@ fn main():
         assert_equal(out, "got 30")
 
     it "computes the same if/elif/expression values on the interpreter lane":
-        val (out, err, rc) = run_mode("interpret", "pick_all", PICK_ALL)
+        val (out, err, rc) = run_mode("interpreter", "pick_all", PICK_ALL)
         assert_equal(err.contains("ERR-01"), false)
         assert_equal(rc, 0)
         assert_equal(out, "got 42 0 14 -1 9")
@@ -130,7 +130,7 @@ fn main():
     # interp_while_val_binds_option_not_payload_2026-11-13: the interpreter's
     # statement `while val` bound the whole `Option::Some(x)`, not the payload.
     it "narrows while val on the interpreter lane (generic and concrete optional)":
-        val (out, err, rc) = run_mode("interpret", "pick_while", PICK + """fn pk(v: i64, ok: bool) -> i64?:
+        val (out, err, rc) = run_mode("interpreter", "pick_while", PICK + """fn pk(v: i64, ok: bool) -> i64?:
     if ok:
         v
     else:
@@ -176,7 +176,7 @@ fn main():
     pick(41, true) as i64
 fn main():
     print("got {bad()}")
-""")
+""", false)
         assert_equal(rc == 0, false)
         assert_equal(err.contains("ERR-01"), true)
 
@@ -186,6 +186,6 @@ fn main():
     m as i64
 fn main():
     print("got {bad()}")
-""")
+""", false)
         assert_equal(rc == 0, false)
         assert_equal(err.contains("ERR-01"), true)
