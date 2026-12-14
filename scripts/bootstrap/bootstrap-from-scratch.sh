@@ -5305,7 +5305,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       ) || exit 1
     fi
   fi
-  # Per-file native-build timeout for the strict Stage 2 invocation. OPT-IN via
+  # Per-file native-build timeout shared by fresh Stage 2 and Stage 3. OPT-IN via
   # SIMPLE_NATIVE_FILE_TIMEOUT (unset => empty => pinned argv byte-identical),
   # mirroring stage3_timeout_args in resume-stage3-from-admitted.sh, whose
   # stage2 args-hash formula must stay word-for-word identical to this one.
@@ -5557,6 +5557,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       ${bootstrap_slim_source_args---source src/compositions/core_host_slim} \
       --source src/compiler --source src/app --source src/lib \
       --entry-closure --threads "${selfhost_jobs}" \
+      ${stage2_timeout_args} \
       --cache-dir "${stage3_cache_absolute}" --mode "${bootstrap_mode}" \
       $([ "${NATIVE_LOW_MEMORY}" = 0 ] || printf -- --low-memory) \
       --runtime-path "${stage_runtime_absolute}" \
@@ -6774,6 +6775,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     --source src/compiler --source src/app --source src/lib \
     --entry-closure \
     --threads "${selfhost_jobs}" \
+    ${stage2_timeout_args} \
     --cache-dir "${stage3_cache_absolute}" \
     --mode "${bootstrap_mode}" \
     $([ "${NATIVE_LOW_MEMORY}" = 0 ] || printf -- --low-memory) \

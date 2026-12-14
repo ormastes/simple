@@ -1,57 +1,92 @@
 #!/bin/sh
-# Focused contract: Stage 2/3 bootstrap builds must bind their per-file timeout
-# into both the recorded argument digest and the transcribed command.
+# Exercise timeout selection and the argument slices used by fresh and resumed builds.
 set -eu
+cd "$(dirname "$0")/../.."
+producer=scripts/bootstrap/bootstrap-from-scratch.sh
+resume=scripts/bootstrap/resume-stage3-from-admitted.sh
+worker=scripts/bootstrap/lib/stage3-native-build-worker.sh
+lib=scripts/check/lib/bootstrap-stage3
+work=$(mktemp -d "${TMPDIR:-/tmp}/native-timeout.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+fail() { echo "bootstrap-native-build-timeout-contract: FAIL: $*" >&2; exit 1; }
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
-producer="$root/scripts/bootstrap/bootstrap-from-scratch.sh"
-verifier="$root/scripts/check/lib/bootstrap-stage3/manifest-verify.shs"
-
-fail() {
-  echo "bootstrap-native-build-timeout-contract: FAIL: $*" >&2
-  exit 1
+# Capture the arguments between threads and cache in each real command. Both
+# fresh stages must have one digest and one launch. Resume hashes in the parent
+# and executes in the worker.
+capture() {
+    awk -v thread="$2" -v cache="$3" -v count="$4" '
+        /^[[:space:]]*#/ { next }
+        index($0,"--threads \"" thread "\"") { body=""; active=1; next }
+        active && index($0,"--cache-dir \"" cache "\"") {
+            sub(/^[[:space:]]*/,"")
+            sub(/ --mode .*/, "")
+            sub(/[[:space:]]*\\$/, "")
+            print "emit " body $0
+            found++; active=0
+            next
+        }
+        active && /\\$/ { sub(/\\$/, ""); body=body $0; next }
+        { active=0 }
+        END { if (found!=count) exit 1 }
+    ' "$1" >"$5" || fail "missing argument vector in $1 for $3"
 }
+capture "$producer" '${jobs}' '${stage2_cache_absolute}' 2 "$work/stage2"
+capture "$producer" '${selfhost_jobs}' '${stage3_cache_absolute}' 2 "$work/stage3"
+capture "$resume" '$stage3_threads' '$stage3_cache' 1 "$work/resume"
+capture "$worker" '$threads' '$cache' 1 "$work/worker"
+sed -n '/^  case "${SIMPLE_NATIVE_FILE_TIMEOUT:-}" in$/,/^  esac$/p' "$producer" >"$work/select"
+sed -n '/^stage3_timeout_args=$/,/^esac$/p' "$resume" >"$work/select-resume"
+sed -n '/^timeout_args=$/{p;n;p;}' "$worker" >"$work/select-worker"
+# Each containment route must pass the selected scalar to the worker.
+grep -Fxq 'stage3_timeout_seconds=${SIMPLE_NATIVE_FILE_TIMEOUT:-}' "$resume" || fail 'worker timeout selection'
+[ "$(grep -Fc '"$stage3_timeout_seconds" "$stage3_cache" "$runtime" "$candidate"' "$resume")" = 4 ] ||
+    fail 'worker timeout forwarding'
+for script in select select-resume; do
+    if SIMPLE_NATIVE_FILE_TIMEOUT=invalid sh "$work/$script" >/dev/null 2>&1; then
+        fail "$script accepted malformed seconds"
+    fi
+done
+emit() { printf '%s\n' "$@"; }
+native_verbose_arg=
+stage2_cache_absolute=cache stage3_cache_absolute=cache stage3_cache=cache cache=cache
+for seconds in '' 0 19; do
+    SIMPLE_NATIVE_FILE_TIMEOUT=$seconds
+    stage2_timeout_args=
+    . "$work/select"
+    . "$work/select-resume"
+    timeout_seconds=$seconds
+    . "$work/select-worker"
+    set -- --cache-dir cache
+    if [ -n "$seconds" ]; then set -- --timeout "$seconds" "$@"; fi
+    emit "$@" >"$work/one"
+    emit "$@" "$@" >"$work/two"
+    for part in stage2 stage3 resume worker; do
+        case "$part" in stage*) expected=two ;; *) expected=one ;; esac
+        . "$work/$part" >"$work/got"
+        cmp -s "$work/$expected" "$work/got" || fail "$part argv for seconds='$seconds'"
+    done
+done
 
-grep -Fq 'native_build_timeout="${SIMPLE_BOOTSTRAP_NATIVE_BUILD_TIMEOUT_SECONDS:-0}"' \
-  "$producer" || fail "missing disabled-by-default timeout policy"
-grep -Fq -- '--native-build-timeout=*)' "$producer" || \
-  fail "missing explicit wrapper option"
 
-stage2_hash=$(sed -n '/stage2_build_args_sha256=$(/{:a;p;n;/stage3_evidence_run_id=/q;ba}' "$producer")
-stage2_run=$(sed -n '/bootstrap_stage3_run_transcribed \\/{:a;p;n;/stage2_status=\$?/q;ba}' "$producer")
-stage3_hash=$(sed -n '/stage3_build_args_sha256=$(/{:a;p;n;/rm -f "${stage2_bin}"/q;ba}' "$producer")
-stage3_run=$(sed -n '/# Stage 3: stage2 recompiles/{:a;p;n;/stage3_status=\$?/q;ba}' "$producer")
-
-assert_timeout_precedes_cache() {
-  label=$1
-  block=$2
-  timeout_line=$(printf '%s\n' "$block" | grep -n -m1 -- '--timeout "${native_build_timeout}"' | cut -d: -f1)
-  cache_line=$(printf '%s\n' "$block" | grep -n -m1 -- '--cache-dir' | cut -d: -f1)
-  [ -n "$timeout_line" ] && [ -n "$cache_line" ] &&
-    [ "$timeout_line" -lt "$cache_line" ] ||
-    fail "$label digest/transcript argument order disagrees"
-}
-
-printf '%s\n' "$stage2_hash" | grep -Fq -- '--timeout "${native_build_timeout}"' || \
-  fail "Stage 2 digest omits timeout"
-printf '%s\n' "$stage2_run" | grep -Fq -- '--timeout "${native_build_timeout}"' || \
-  fail "Stage 2 transcript command omits timeout"
-printf '%s\n' "$stage3_hash" | grep -Fq -- '--timeout "${native_build_timeout}"' || \
-  fail "Stage 3 digest omits timeout"
-printf '%s\n' "$stage3_run" | grep -Fq -- '--timeout "${native_build_timeout}"' || \
-  fail "Stage 3 transcript command omits timeout"
-assert_timeout_precedes_cache "Stage 2 digest" "$stage2_hash"
-assert_timeout_precedes_cache "Stage 2 transcript" "$stage2_run"
-assert_timeout_precedes_cache "Stage 3 digest" "$stage3_hash"
-assert_timeout_precedes_cache "Stage 3 transcript" "$stage3_run"
-
-grep -Fq '"$bootstrap_stage3_stage2_transcript" --timeout' "$verifier" || \
-  fail "manifest verifier does not read Stage 2 timeout"
-grep -Fq '"$bootstrap_stage3_stage3_transcript" --timeout' "$verifier" || \
-  fail "manifest verifier does not read Stage 3 timeout"
-grep -Fq -- '--timeout "$bootstrap_stage3_stage2_timeout"' "$verifier" || \
-  fail "manifest verifier does not bind Stage 2 timeout"
-grep -Fq -- '--timeout "$bootstrap_stage3_stage3_timeout"' "$verifier" || \
-  fail "manifest verifier does not bind Stage 3 timeout"
-
-echo "bootstrap-native-build-timeout-contract: PASS"
+# Replay through the actual manifest helpers, including the pre-change format.
+. "$lib/command-snapshot.shs"
+. "$lib/manifest-verify.shs"
+. "$lib/manifest-write.shs"
+bootstrap_stage3_manifest=$work/manifest
+for seconds in '' 0 19; do
+    BSTAGE3_FOCUSED_STAGE2_TIMEOUT=$seconds
+    bootstrap_stage3_write_focused_timeouts >"$bootstrap_stage3_manifest"
+    for phase in stage2 stage3; do
+        actual=$(bootstrap_stage3_focused_timeout "$phase") || fail "cannot replay $phase"
+        [ "$actual" = "$seconds" ] || fail "$phase timeout mismatch"
+    done
+done
+echo 'focused_stage2_timeout=19' >"$bootstrap_stage3_manifest"
+actual=$(bootstrap_stage3_focused_timeout stage3) || fail 'legacy receipt refused'
+[ -z "$actual" ] || fail 'legacy receipt acquired a Stage 3 timeout'
+for bad in '' 20 invalid 19; do
+    printf 'focused_stage2_timeout=19\nfocused_stage3_timeout=%s\n' "$bad" >"$bootstrap_stage3_manifest"
+    if [ "$bad" = 19 ]; then echo 'focused_stage3_timeout=19' >>"$bootstrap_stage3_manifest"; fi
+    if bootstrap_stage3_focused_timeout stage3 >/dev/null; then fail 'accepted inconsistent timeout'; fi
+done
+echo 'PASS bootstrap native timeout argument vectors and focused manifest replay'
