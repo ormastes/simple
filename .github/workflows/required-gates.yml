@@ -416,6 +416,24 @@ jobs:
       - name: Check bug record preservation and evidence digests
         shell: sh
         run: |
+          # The acceptance matrix hashes every spec the SimpleOS case registry
+          # names (70 files across 39 test dirs). Materialize exactly those
+          # files from HEAD, blobs fetched in one batch, instead of widening
+          # the cone (~1.7k files) or letting the matrix fail on absent inputs.
+          _reg_files=$(grep -o 'test/[^|]*\.spl' scripts/check/simpleos-nonbootstrap-case-registry.shs | sort -u)
+          _reg_pf=$(mktemp -d "$RUNNER_TEMP/case-registry.XXXXXX")
+          git ls-tree HEAD -- $_reg_files | awk '$2 == "blob" { print $3 }' | sort -u > "$_reg_pf/want"
+          git cat-file --batch-all-objects --unordered --batch-check='%(objectname)' | sort -u > "$_reg_pf/have"
+          comm -23 "$_reg_pf/want" "$_reg_pf/have" > "$_reg_pf/missing"
+          if [ -s "$_reg_pf/missing" ]; then
+            git -c fetch.negotiationAlgorithm=noop fetch origin --no-tags --no-write-fetch-head \
+                --recurse-submodules=no --filter=blob:none --quiet --stdin < "$_reg_pf/missing"
+          fi
+          for _f in $_reg_files; do
+            mkdir -p "$(dirname "$_f")"
+            git cat-file blob "HEAD:$_f" > "$_f"
+          done
+          rm -rf "$_reg_pf"
           timeout 30 sh test/01_unit/scripts/bug_record_inventory_test.shs
           timeout 60 sh test/01_unit/scripts/sosix_evidence_failures_test.shs
           timeout 180 sh test/01_unit/scripts/simpleos_acceptance_failures_test.shs --with-matrix
