@@ -18,6 +18,10 @@
 | `src/app/browser/interactive_shell.spl` | B1 Shell Compositor | Composits Studio chrome + scrolled Engine2D Vulkan/CPU page with 4-tier provenance (`software`, `cpu_paint_vulkan_present`, `gpu_paint_diag_readback`, `gpu_paint_direct_present`) and `BrowserChromeLayout` single truth for paint and hit-testing. |
 | `src/app/browser/service/agent_steps_runner.spl` | Headless Agent CLI | `simple browser run-steps` executes SDN action scripts headlessly with SDN default output, `--format=json`, `[REDACTED]` scrubbing, and `EXTERNAL_BLOCK` challenge halts. |
 | `src/app/browser_qual/vulkan_live_qual_gate.spl` | Qualification Gate | Enforces Dec-14 15-market 1,600-slot ledger, 25-fixture SHA-256 CAS pilot manifest, hardware Vulkan 4-tier release rules, and all 9 Section 6.5 negative controls. |
+| `src/app/browser/browser_shell_panels.spl` | Stream A Panels | Address autocomplete, UTF-8 history ledger SDN, download manager with traversal sanitization & SHA-256 check, 6-category error classifier, and tab crash recovery SDN. |
+| `src/app/browser/vulkan_delivery_telemetry.spl` | Stream E Vulkan Telemetry | 4K bandwidth & paint/upload/readback telemetry, `64x64` dirty tile damage grid, UHD 60/120 Hz & monotonicity gate (TODO 1436), and swapchain/device-loss epoch recovery. |
+| `src/app/browser/resource_loading_and_storage.spl` | Stream F Loading & Storage | Subresource milestone graph (`nosniff`, SRI, classic/defer/module ordering), HTTP cache/ETag/offline/epoch cancellation, and origin-partitioned cookie & Web Storage vault. |
+| `src/app/browser_qual/paired_chrome_rank_and_render_credit.spl` | Stream G & B6 Credit | 1,600-slot ranking importer (rejects DNS substitution/tail fabrication), alternating Chrome `(region, origin)` sharder, §6 evidence scrubber/reducer, and DrawIR render-credit oracle (TODO 1340). |
 
 ## 2. Boundary Constraints
 
