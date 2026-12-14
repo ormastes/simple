@@ -68,10 +68,14 @@ db_seal_kind() {
 
 # Sharded bug DB: <legacy> -> path to read. When <dir>/db/ exists the merged
 # view (legacy + shards) is materialised into a temp file; otherwise <legacy>.
+bug_shard_command() {
+    sh "$SELFDIR/bug-db-shard.shs" "$@"
+}
+
 merged_bugdb() {
     if [ -d "$(dirname "$1")/db" ]; then
         _mb=$(mktemp) || return 1
-        sh "$SELFDIR/bug-db-shard.shs" merged "$1" > "$_mb" || return 1
+        bug_shard_command merged "$1" > "$_mb" || { rm -f "$_mb"; return 1; }
         echo "$_mb"
     else
         echo "$1"
@@ -201,8 +205,7 @@ todo_rows() {
 # root -> stream of "CHECKED\t1" and "CHANGE\t<db>\t<id>\t<old>\t<new>\t<lineno>"
 compute_bug_changes() {
     _root="$1"
-    _bugdb="$_root/doc/08_tracking/bug/bug_db.sdn"
-    _bugdb=$(merged_bugdb "$_bugdb")   # sharded bug DB: read the merged view
+    _bugdb="$2"
     _bugdir="$_root/doc/08_tracking/bug"
     _clstmp=$(mktemp) || return 1
     doc_classes "$_bugdir" "$_bugdb" > "$_clstmp"
@@ -320,7 +323,22 @@ apply_changes_to_db() {
 # root, mode(dry-run|apply) -> prints change lines (dry-run) / does the write
 # (apply) + reseal + verify, then always prints the verdict as the last
 # line. Returns 0 PASS / 1 FAIL / 2 ERROR; never calls exit itself.
-run_sync() {
+# Keep the inventory out of argv. The release TODO rows already exceed
+# Linux's single argument limit and can contain literal backslashes.
+verify_updates() (
+    inventory=$(mktemp) || return 2
+    trap 'rm -f "$inventory"' EXIT
+    "$1" "$2" >"$inventory" || return 2
+    awk -F '\t' '
+        FILENAME == ARGV[1] { have[$2]=$3; next }
+        !($2 in have) || have[$2] != $4 { print $2; bad++ }
+        END { if (bad) exit 1 }
+    ' "$inventory" - <<EOF
+$3
+EOF
+)
+
+run_sync() (
     _root="$1"; _mode="$2"
     _bugdb="$_root/doc/08_tracking/bug/bug_db.sdn"
     _tododb="$_root/doc/08_tracking/todo/todo_db.sdn"
@@ -328,11 +346,18 @@ run_sync() {
     # Sharded bug DB (doc/05_design/infra/tracking/bug_db_shards.md): work on
     # the merged view; the legacy file is frozen, changed bugs become shards.
     _bugdb_legacy="$_bugdb"
-    _bugdb=$(merged_bugdb "$_bugdb_legacy")
     _bugdb_before=""
-    if [ "$_bugdb" != "$_bugdb_legacy" ]; then _bugdb_before=$(mktemp); cp "$_bugdb" "$_bugdb_before"; fi
+    _published_bugdb=""
+    trap '
+        [ -z "$_bugdb" ] || [ "$_bugdb" = "$_bugdb_legacy" ] || rm -f "$_bugdb"
+        [ -z "$_bugdb_before" ] || rm -f "$_bugdb_before"
+        [ -z "$_published_bugdb" ] || [ "$_published_bugdb" = "$_bugdb_legacy" ] || rm -f "$_published_bugdb"
+    ' EXIT
+    _bugdb=$(merged_bugdb "$_bugdb_legacy") ||
+        { echo "ERROR — could not read merged bug DB"; return 2; }
 
-    _bugout=$(compute_bug_changes "$_root")
+    _bugout=$(compute_bug_changes "$_root" "$_bugdb") ||
+        { echo "ERROR — could not compute bug changes"; return 2; }
     _todoout=$(compute_todo_changes "$_root")
 
     _bug_checked=$(printf '%s\n' "$_bugout" | grep -c '^CHECKED\b')
@@ -357,35 +382,38 @@ run_sync() {
         return 0
     fi
 
-    # apply
+    # Compute every shard ID before writing a shard or changing the TODO DB.
     if [ "$_bug_change_n" -gt 0 ]; then
+        if [ "$_bugdb" != "$_bugdb_legacy" ]; then
+            _bugdb_before=$(mktemp) && cp "$_bugdb" "$_bugdb_before" ||
+                { echo "ERROR — could not preserve merged bug DB"; return 2; }
+        fi
         apply_changes_to_db "$_bugdb" 3 "$_bug_changes" || { echo "FAIL — could not write $_bugdb"; return 1; }
         if [ -n "$_bugdb_before" ]; then
-            for _sid in $(sh "$SELFDIR/bug-db-shard.shs" changed "$_bugdb_before" "$_bugdb"); do
-                sh "$SELFDIR/bug-db-shard.shs" write "$_sid" "$_bugdb" "$_bugdb_legacy" >/dev/null || { echo "FAIL — could not write shard $_sid"; return 1; }
-            done
+            _shard_ids=$(bug_shard_command changed "$_bugdb_before" "$_bugdb") ||
+                { echo "ERROR — could not determine changed bug shards"; return 2; }
+            [ -n "$_shard_ids" ] ||
+                { echo "ERROR — no changed bug shards for planned edits"; return 2; }
+            while IFS= read -r _sid; do
+                bug_shard_command write "$_sid" "$_bugdb" "$_bugdb_legacy" >/dev/null ||
+                    { echo "FAIL — could not write shard $_sid"; return 1; }
+            done <<EOF
+$_shard_ids
+EOF
+            _published_bugdb=$(merged_bugdb "$_bugdb_legacy") ||
+                { echo "FAIL — could not re-read published bug shards"; return 1; }
+            [ "$_published_bugdb" != "$_bugdb_legacy" ] ||
+                { echo "FAIL — published bug shard directory disappeared"; return 1; }
         fi
-    fi
-    if [ "$_todo_change_n" -gt 0 ]; then
-        apply_changes_to_db "$_tododb" 10 "$_todo_changes" || { echo "FAIL — could not write $_tododb"; return 1; }
-    fi
 
-    # verify: re-read the changed rows back and confirm the new value stuck
-    if [ "$_bug_change_n" -gt 0 ]; then
-        _got=$(bug_rows "$_bugdb")
-        _bad=$(printf '%s\n' "$_bug_changes" | awk -F'\t' -v got="$(printf '%s\n' "$_got")" '
-            BEGIN { n = split(got, garr, "\n"); for (i = 1; i <= n; i++) { split(garr[i], gf, "\t"); have[gf[2]] = gf[3] } }
-            { if (have[$2] != $4) { print $2; bad++ } }
-            END { if (bad + 0 > 0) exit 1 }')
+        # Verify against published contents instead of the edited scratch view.
+        _bad=$(verify_updates bug_rows "${_published_bugdb:-$_bugdb}" "$_bug_changes")
         _vrc=$?
         if [ "$_vrc" -ne 0 ]; then echo "FAIL — verification mismatch after write: $_bad"; return 1; fi
     fi
     if [ "$_todo_change_n" -gt 0 ]; then
-        _got=$(todo_rows "$_tododb")
-        _bad=$(printf '%s\n' "$_todo_changes" | awk -F'\t' -v got="$(printf '%s\n' "$_got")" '
-            BEGIN { n = split(got, garr, "\n"); for (i = 1; i <= n; i++) { split(garr[i], gf, "\t"); have[gf[2]] = gf[3] } }
-            { if (have[$2] != $4) { print $2; bad++ } }
-            END { if (bad + 0 > 0) exit 1 }')
+        apply_changes_to_db "$_tododb" 10 "$_todo_changes" || { echo "FAIL — could not write $_tododb"; return 1; }
+        _bad=$(verify_updates todo_rows "$_tododb" "$_todo_changes")
         _vrc=$?
         if [ "$_vrc" -ne 0 ]; then echo "FAIL — todo verification mismatch after write: $_bad"; return 1; fi
     fi
@@ -418,7 +446,7 @@ run_sync() {
 
     echo "PASS — $_checked row(s) checked, $_changed changed"
     return 0
-}
+)
 
 # ------------------------------------------------------------------ selftest
 selftest() {
@@ -493,6 +521,50 @@ EOF
     printf '%s\n' "$_dryout" | grep -qF 'todo_db.sdn	3	' && { echo "selftest FAIL: dry-run touched todo row 3 (line=1 reworded-in-place, no reliable anchor)"; _fails=$((_fails + 1)); }
     if ! cmp -s "$_t/doc/08_tracking/bug/bug_db.sdn" "$_t/doc/08_tracking/bug/bug_db.sdn"; then :; fi
     grep -q '^    bug_a, P1, open,' "$_t/doc/08_tracking/bug/bug_db.sdn" || { echo "selftest FAIL: dry-run mutated bug_db.sdn"; _fails=$((_fails + 1)); }
+
+    # Larger than a Linux single argument. Verify the last row and a mismatch.
+    large_rows() { awk 'BEGIN { for (i=1;i<=12000;i++) print i "\t" i "\topen" }'; }
+    verify_updates large_rows unused "$(printf 'db\t12000\told\topen')" ||
+        { echo "selftest FAIL: large published inventory"; _fails=$((_fails+1)); }
+    if verify_updates large_rows unused "$(printf 'db\t12000\told\tfixed')" >/dev/null; then
+        echo "selftest FAIL: large inventory mismatch accepted"; _fails=$((_fails+1))
+    fi
+
+    # A failed diff must not publish partial stdout. A successful write must
+    # be verified through the next merge, even if the helper returned zero.
+    _sharded="$_t/sharded"
+    mkdir "$_sharded"
+    cp -R "$_t/doc" "$_t/src" "$_sharded"
+    mkdir "$_sharded/doc/08_tracking/bug/db"
+    for _scenario in changed-fails write-noop; do
+        _shard_out=$(
+            bug_shard_command() {
+                case "$1:$_scenario" in
+                    merged:*) cat "$2" ;;
+                    changed:changed-fails) echo bug_a; return 1 ;;
+                    changed:write-noop) echo bug_a ;;
+                    write:*) touch "$_sharded/write-called" ;;
+                esac
+            }
+            run_sync "$_sharded" apply
+        ); _shard_rc=$?
+        case "$_scenario" in
+            changed-fails)
+                [ "$_shard_rc" -eq 2 ] && [ ! -e "$_sharded/write-called" ] &&
+                    [ "$_shard_out" = "ERROR — could not determine changed bug shards" ] ||
+                    { echo "selftest FAIL: changed failure was masked"; _fails=$((_fails + 1)); }
+                ;;
+            write-noop)
+                [ "$_shard_rc" -eq 1 ] && [ -e "$_sharded/write-called" ] &&
+                    printf '%s\n' "$_shard_out" | grep -q '^FAIL — verification mismatch after write:' ||
+                    { echo "selftest FAIL: missing published rows accepted"; _fails=$((_fails + 1)); }
+                ;;
+        esac
+        for _db_path in doc/08_tracking/bug/bug_db.sdn doc/08_tracking/todo/todo_db.sdn; do
+            cmp -s "$_sharded/$_db_path" "$_t/$_db_path" ||
+                { echo "selftest FAIL: blocked sharded apply changed $_db_path"; _fails=$((_fails + 1)); }
+        done
+    done
 
     # ---- apply: assert the write, ids stable, reseal applied ----
     _applyout=$(run_sync "$_t" "apply"); _applyrc=$?
