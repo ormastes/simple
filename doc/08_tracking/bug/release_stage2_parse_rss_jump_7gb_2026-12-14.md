@@ -1,0 +1,108 @@
+# Release Stage 2 jumps from 0.4 GB to 6.8 GB at the end of parse on a small spec
+
+- **Severity:** P1 (owner rule 2026-12-07: a build or test RSS over 6 GB is a bug; this
+  blocks every Stage 2 direct-spec gate, and xray is killed at 10 GB)
+- **Found:** 2026-12-14, lane sub4-s2-me-topup (rebasing the me-receiver core)
+- **Component:** Rust seed MIR lowering (`stored_array_copy.rs`), which emits the Stage 2 code;
+  first seen in the Stage 2 frontend/driver parse phase (native code, not the
+  backend interpreter)
+- **Status:** closed 2026-12-14 (fixed in the Rust seed copy planner, branch `work/sub4-parse-rss-20261214`)
+
+## Evidence
+
+The same spec (`test/01_unit/compiler/backend/interpreter_mut_param_copyout_direct_spec.spl`,
+2 examples) and the same source tree (`work/sub4-s2-me-topup-20261213` @ `21961fd736f`) were
+run alone, each under `systemd-run --user --scope -p MemoryMax=10G` with `/usr/bin/time %M`:
+
+| Stage 2 | Built from | Peak RSS | Result |
+|---|---|---|---|
+| `stage2_9fc1eef` (sha256 `21842ff93135c90c`) | `9fc1eef0872` (release base `3987e0a59d4` + core) | 844,324 KiB | 2/2 |
+| `stage2_21961fd` (sha256 `eea1c638c042a4a7`) | `21961fd736f` (release base `9f08ee197f5` + core) | 7,161,116 KiB | 2/2 |
+| `stage2_1ae6978_ctl` (sha256 `0ed49048a8ded36d`) | `1ae69785490` (release only, no lane core) | 7,161,460 KiB | 2/2 |
+
+With `SIMPLE_PHASE_RSS=1 SIMPLE_COMPILER_PHASE_PROFILE=1`, both new binaries show:
+
+```
++4793ms phase2:parse:file:done  (last file)  rss_kib=403584
++11049ms phase2:parse:returned               rss_kib=6800256   (+6.2 GB in ~6.3 s)
+```
+
+The release-only control reproduces the jump exactly, so it comes from release, not
+from the lane's backend-interpreter diff. In `stage_parse`
+(`src/compiler/80.driver/driver_orchestration.spl:449`), between the last per-file
+parse marker and `phase2:parse:returned`, `parse_all_committing_impl()` allocates
+about 6.2 GB after the final file is parsed.
+
+Other specs on `stage2_21961fd`: alias_direct 7.41 GB, me-receiver direct 7.37 GB,
+alias 7.15 GB, item4 9.59 GB, and xray killed at the 10 GB cap (rc 143).
+
+## Commit range
+
+`3987e0a59d4..1ae69785490` (177 commits). It was not bisected. `fbab91d69c6`
+(the TODO-F1-WA-REMOVE refactor of `driver_source_parse_selected.spl`) was checked:
+it keeps the scratch release inline, so it is not an obvious culprit.
+
+## Closing gate
+
+The same spec on a release Stage 2 peaks below 1 GB again (as on `stage2_9fc1eef`),
+and `macho_internal_linker_darwin_flags_xray_spec` passes under 6 GB.
+
+## Root cause (2026-12-14, lane sub4-parse-rss)
+
+The memory is not allocated by parse. After the last file, `parse_all_committing_impl`
+seals the TLDR pack (`driver_ir_shm_coordinator_seal_tldr_pack_v1` ->
+`tldr_pack_seal_v1` -> `tldr_pack_open_bytes_v1`,
+`src/compiler/80.driver/cache/tldr_summary_v1.spl:829`). A gdb backtrace taken at
+2.8 GB RSS stops in `rt_array_copy` called from `tldr_pack_open_bytes_v1`.
+That function calls `_tldrp_slice_bytes(bytes, ..)` once per module and per
+section, and the release Stage 2 copies the whole pack `bytes` before every
+slice and never frees the copy. RSS grows at about 3.4 GB/s, which is memcpy
+bandwidth. `tldr_pack_open_bytes_v1` has 8 `rt_array_copy` calls in
+`stage2_1ae6978_ctl` and 1 in `stage2_a5806bd` / `stage2_9fc1eef`. Over the
+whole binary there are 4459 copy sites against 4053.
+
+Stage 2 code is emitted by the Rust seed (`SIMPLE_NATIVE_BUILD_RUST=1`), so the
+culprit is a seed change. `a5806bd` (1 copy) contains every release candidate except
+`a630863265e` and `3655970d9da` (seed stored-array copy planner). **`3655970d9da`**
+("treat unresolvable method and imported callees as array writes") added
+`foreign_callee`: an imported function now counts as a possible writer of its
+array argument. In `tldr_pack_open_bytes_v1`, `bytes` is passed to the
+imported `bytes_read_le_at` inside the loops, so the planner now sees `bytes` as
+"written after". The planner already treated
+`_tldrp_slice_bytes(bytes, ..)` as a STORE, because `callee_keeps_param` was
+true for any in-module callee that does not write the parameter, even one that
+only reads its elements. Store plus later write produced a copy per call
+(`src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs:366`).
+
+## Fix
+
+`callee_keeps_param` now also requires that the callee can retain the
+parameter. A body whose every mention of the parameter is a scalar element
+read (`p[i]`) or `p.len()` / `p.is_empty()`, and that has no closure, cannot
+keep the caller's buffer, so the argument is not a store
+(`param_only_scalar_reads`). Callees that return or store the parameter still
+copy. The `foreign_callee` soundness rule is unchanged.
+
+Seed MIR pins (`mir/lower/tests/stored_array_copy_tests.rs`):
+- `argument_to_scalar_reader_callee_keeps_no_copy` (red 1 -> green 0)
+- `parameter_sliced_in_loop_beside_foreign_reader_keeps_no_copy` (the Stage 2
+  shape, red 1 -> green 0)
+- `argument_to_callee_reading_and_returning_param_still_copies` (guard, 1)
+
+Results: `stored_array_copy` + `array_move` 78/78, `stored_array_values` 18/18.
+
+## Close evidence
+
+Stage 2 rebuilt from `15c43dd3c29` (release `281e263137c` + fix) with the
+sanctioned `bootstrap-from-scratch.sh --full-bootstrap --stop-after-stage2
+--defer-stage2-compiler-tests --jobs=1`. Result: `stage2_parserss`, sha256
+`4bdd804a8870769e`. `tldr_pack_open_bytes_v1` is back to 1 copy, and the binary
+has 4280 copy sites in total.
+
+| Stage 2 | spec | Peak RSS | phase2:parse:returned | Result |
+|---|---|---|---|---|
+| `stage2_1ae6978_ctl` (before) | interpreter_mut_param_copyout_direct | 7,161,460 KiB | 6,800,256 KiB | 2/2 |
+| `stage2_parserss` (fixed) | interpreter_mut_param_copyout_direct | 911,704 KiB | 551,008 KiB | 2/2 |
+| `stage2_parserss` (fixed) | macho_internal_linker_darwin_flags_xray | 5,350,224 KiB | 944,752 KiB | 8/8 |
+
+Each row ran alone under `systemd-run --user --scope -p MemoryMax=10G`.
