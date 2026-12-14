@@ -618,6 +618,13 @@ struct Analysis<'a> {
     /// Exact HIR expression addresses that lowering will snapshot.
     copies: Option<&'a HashSet<usize>>,
     snapshot_holders: HashSet<usize>,
+    /// Per field-release candidate, the buffers inside inline nested
+    /// value-struct literals that EVERY write created (`inline_owned`),
+    /// met across writes. Only consulted for `snapshot_holders`.
+    nested_owned: HashMap<usize, Vec<super::object_borrow::OwnedField>>,
+    /// Roots of a nested non-primitive place read (`o.s.buf`) that may
+    /// become a second holder: their `nested_owned` buffers stay unreleased.
+    nested_read_roots: HashSet<usize>,
     /// A direct field write needs the separate field-store ownership proof.
     field_mutations: HashSet<usize>,
     poisoned: bool,
@@ -1014,6 +1021,8 @@ pub(crate) fn compute_borrow_summary(
                 release_bad: HashSet::new(),
                 copies: None,
                 snapshot_holders: HashSet::new(),
+                nested_owned: HashMap::new(),
+                nested_read_roots: HashSet::new(),
                 field_mutations: HashSet::new(),
                 poisoned: false,
                 borrow: None,
@@ -1707,6 +1716,8 @@ fn compute_fresh_returns(
                 release_bad: HashSet::new(),
                 copies: None,
                 snapshot_holders: HashSet::new(),
+                nested_owned: HashMap::new(),
+                nested_read_roots: HashSet::new(),
                 field_mutations: HashSet::new(),
                 poisoned: false,
                 borrow: Some(borrow),
@@ -1996,6 +2007,8 @@ fn compute_fresh_texts(
                                 release_bad: HashSet::new(),
                                 copies: None,
                                 snapshot_holders: HashSet::new(),
+                                nested_owned: HashMap::new(),
+                                nested_read_roots: HashSet::new(),
                                 field_mutations: HashSet::new(),
                                 poisoned: false,
                                 borrow: Some(borrow),
@@ -2452,6 +2465,8 @@ pub(crate) fn compute_array_move_sites(
             release_bad: HashSet::new(),
             copies,
             snapshot_holders: HashSet::new(),
+            nested_owned: HashMap::new(),
+            nested_read_roots: HashSet::new(),
             field_mutations: HashSet::new(),
             poisoned: false,
             borrow,
@@ -2497,8 +2512,14 @@ pub(crate) fn compute_array_move_sites(
             // Require the existing whole-function escape proof for every
             // write, including the initializer. Only release array payloads;
             // the object shell follows its own ownership protocol.
+            //
+            // A class local qualifies too (no struct header / refcount): rule
+            // (3) of `release_bad` leaves only a local that was never aliased,
+            // passed, used as a method receiver or captured, so it is the sole
+            // reference to its object, and every write is a literal of its own
+            // type whose array fields got private buffers (rule 1).
             for &idx in a.snapshot_holders.intersection(&sites.field_release_structs) {
-                if !a.is_value_struct(a.local_ty(idx)) || a.let_counts[&idx] != 1 || a.field_mutations.contains(&idx) {
+                if a.let_counts[&idx] != 1 || a.field_mutations.contains(&idx) {
                     continue;
                 }
                 if let Some(fields) = a.release_struct_fields(a.local_ty(idx)) {
@@ -2511,6 +2532,9 @@ pub(crate) fn compute_array_move_sites(
                                 kind: super::object_borrow::OwnedKind::Array,
                             });
                         }
+                    }
+                    if !a.nested_read_roots.contains(&idx) {
+                        owned.extend(a.nested_owned.get(&idx).cloned().unwrap_or_default());
                     }
                     if !owned.is_empty() {
                         sites.replaced_snapshots.insert(idx, owned);
@@ -2919,7 +2943,7 @@ impl<'a> Analysis<'a> {
         let Some(decl) = self.release_struct_fields(self.local_ty(idx)) else {
             return false;
         };
-        match &value.kind {
+        let ok = match &value.kind {
             HirExprKind::StructInit { ty, fields } => {
                 *ty == self.local_ty(idx)
                     && !self.has_inject_ctor(*ty)
@@ -2928,10 +2952,7 @@ impl<'a> Analysis<'a> {
                         if !self.is_array(*fty) || struct_arg_gets_private_buffer(&f.kind, true, &self.handed_over) {
                             return true;
                         }
-                        if matches!(f.kind, HirExprKind::Local(_))
-                            && matches!(self.registry.get(*fty), Some(HirType::Array { element, .. }) if is_release_scalar(*element))
-                            && self.copies.is_some_and(|sites| sites.contains(&(f as *const HirExpr as usize)))
-                        {
+                        if self.is_planned_scalar_snapshot(f, *fty) {
                             self.snapshot_holders.insert(idx);
                             return true;
                         }
@@ -2939,7 +2960,92 @@ impl<'a> Analysis<'a> {
                     })
             }
             _ => false,
+        };
+        if ok {
+            // Nested inline value-struct literals (`O(s: S(buf: b, n: i))`):
+            // their buffers are released only when EVERY write created them.
+            let mut snapshot = false;
+            let nested = self.inline_owned(value, false, &mut snapshot);
+            if snapshot {
+                self.snapshot_holders.insert(idx);
+            }
+            let met = match self.nested_owned.get(&idx) {
+                Some(prev) => super::object_borrow::meet_owned(prev, &nested),
+                None => nested,
+            };
+            self.nested_owned.insert(idx, met);
         }
+        ok
+    }
+
+    /// `f` is an array local the stored-copy planner snapshots into a
+    /// scalar-element array slot `fty`: the slot gets a private buffer.
+    fn is_planned_scalar_snapshot(&self, f: &HirExpr, fty: TypeId) -> bool {
+        matches!(f.kind, HirExprKind::Local(_))
+            && matches!(self.registry.get(fty), Some(HirType::Array { element, .. }) if is_release_scalar(*element))
+            && self
+                .copies
+                .is_some_and(|sites| sites.contains(&(f as *const HirExpr as usize)))
+    }
+
+    /// The buffers a struct literal creates inside its inline nested
+    /// value-struct field literals: a field declared as a value struct with no
+    /// `@inject` constructor, initialised by a literal of exactly that type
+    /// (lowering builds it in place, `is_inline_struct_literal_block`), owns
+    /// its scalar-array fields that get a private buffer (fresh literal,
+    /// handed-over `var`, planned snapshot) and, recursively, its own inline
+    /// nested literals. `own_arrays` is false at the root, whose array fields
+    /// the caller already plans. Shells are never owned. `snapshot` records
+    /// whether a planned snapshot was found.
+    fn inline_owned(
+        &self,
+        value: &HirExpr,
+        own_arrays: bool,
+        snapshot: &mut bool,
+    ) -> Vec<super::object_borrow::OwnedField> {
+        use super::object_borrow::{OwnedField, OwnedKind};
+        let HirExprKind::StructInit { ty, fields } = &value.kind else {
+            return Vec::new();
+        };
+        let Some(decl) = self.release_struct_fields(*ty) else {
+            return Vec::new();
+        };
+        if fields.len() != decl.len() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (index, (f, (_, fty))) in fields.iter().zip(decl).enumerate() {
+            let scalar_array =
+                matches!(self.registry.get(*fty), Some(HirType::Array { element, .. }) if is_release_scalar(*element));
+            if scalar_array {
+                if !own_arrays {
+                    continue;
+                }
+                let fresh = struct_arg_gets_private_buffer(&f.kind, true, &self.handed_over);
+                let snap = !fresh && self.is_planned_scalar_snapshot(f, *fty);
+                if fresh || snap {
+                    *snapshot |= snap;
+                    out.push(OwnedField {
+                        index,
+                        ty: *fty,
+                        kind: OwnedKind::Array,
+                    });
+                }
+            } else if self.is_value_struct(*fty)
+                && !self.has_inject_ctor(*fty)
+                && matches!(&f.kind, HirExprKind::StructInit { ty: lit, .. } if lit == fty)
+            {
+                let sub = self.inline_owned(f, true, snapshot);
+                if !sub.is_empty() {
+                    out.push(OwnedField {
+                        index,
+                        ty: *fty,
+                        kind: OwnedKind::Inline(sub),
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// Rule (2): what an `st.f = value` store into an array-typed field may be.
@@ -3111,6 +3217,14 @@ impl<'a> Analysis<'a> {
                         self.disqualify(*idx);
                     }
                 } else {
+                    // A nested place read (`o.s.buf`) can become a second
+                    // holder of a buffer an inline nested literal owns
+                    // (`inline_owned`): rule (3) for those buffers only.
+                    if matches!(ctx, Ctx::Bare | Ctx::Stmt) && !is_primitive(e.ty) {
+                        if let Some(root) = root_local(receiver) {
+                            self.nested_read_roots.insert(root);
+                        }
+                    }
                     self.scan_expr(receiver, Ctx::ProjectionBase);
                 }
             }
@@ -3929,6 +4043,18 @@ impl ReleaseScan<'_, '_> {
             HirExprKind::Array(items) if items.is_empty() => self.a.is_array(value.ty),
             HirExprKind::Array(items) => same_elem && items.iter().all(|it| is_release_scalar(it.ty)),
             HirExprKind::ArrayRepeat { value: item, .. } => same_elem && is_release_scalar(item.ty),
+            // `x = b`: another array local the stored-copy planner snapshots
+            // here (`stored_array_copy.rs`), so `x` receives a private
+            // `rt_array_copy`. Not `x = x`. Lowering confirms the stored
+            // register is that copy (the `Assign` arm, `array_copy_overwrite`).
+            HirExprKind::Local(src) => {
+                same_elem
+                    && *src != idx
+                    && self
+                        .a
+                        .copies
+                        .is_some_and(|c| c.contains(&(value as *const HirExpr as usize)))
+            }
             // `x = f(..)` where every definition of `f` returns a fresh
             // array of the slot's element type (`BorrowSummary::returns_fresh`).
             // Lowering confirms the stored register is that plain call's

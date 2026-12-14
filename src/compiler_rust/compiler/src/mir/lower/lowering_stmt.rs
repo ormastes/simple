@@ -1700,8 +1700,23 @@ impl<'a> MirLowerer<'a> {
                                 )));
                             }
                         }
+                        // `x = b` with a planned snapshot of `b`
+                        // (`ReleaseScan::fresh_array_overwrite`): the stored
+                        // register must be that `rt_array_copy`, or `x` would
+                        // alias `b` and the release would free `b`'s buffer.
+                        let array_copy_overwrite = released_array_target
+                            && matches!(value.kind, HirExprKind::Local(_))
+                            && self.stored_array_copies.contains(&(value as *const HirExpr as usize));
+                        if array_copy_overwrite && !(store_val == raw_val_reg && self.is_array_copy_reg(store_val)?) {
+                            return Err(super::lowering_core::MirLowerError::Unsupported(
+                                "internal: an array local that the release proof admitted as a snapshot overwrite \
+                                 was not stored as that planned `rt_array_copy`"
+                                    .to_string(),
+                            ));
+                        }
                         let release_old_array = released_array_target
                             && (fresh_call.is_some()
+                                || array_copy_overwrite
                                 || matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }));
                         let option_write = match &target.kind {
                             HirExprKind::Local(local)
@@ -3619,6 +3634,19 @@ impl<'a> MirLowerer<'a> {
         self.with_func(|func, current_block| {
             func.block_mut(current_block).is_some_and(|block| {
                 matches!(block.instructions.last(), Some(MirInst::OptionSome { dest, .. }) if *dest == value)
+            })
+        })
+    }
+
+    /// `value` is defined in the current block by `rt_array_copy`
+    /// (`copy_stored_array`): a buffer no other binding holds.
+    fn is_array_copy_reg(&mut self, value: VReg) -> MirLowerResult<bool> {
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).is_some_and(|block| {
+                block.instructions.iter().any(|inst| {
+                    matches!(inst, MirInst::Call { dest: Some(dest), target, .. }
+                        if *dest == value && target.name() == "rt_array_copy")
+                })
             })
         })
     }

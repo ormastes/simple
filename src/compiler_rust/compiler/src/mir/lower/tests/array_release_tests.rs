@@ -732,8 +732,25 @@ fn keeps_push_into_another_array() {
 
 #[test]
 fn keeps_plain_assign_alias_and_reassigned_var() {
-    // A10
-    keeps("    var b = [0]\n", "        val a = [i, 1, 2]\n        b = a\n        b[0] = 9\n        acc = acc + a[0]\n");
+    // A10: with no later in-place write, `b = a` stores `a`'s handle (no
+    // snapshot is planned), so `b` aliases `a` and neither is released.
+    keeps(
+        "    var b = [0]\n",
+        "        val a = [i, 1, 2]\n        b = a\n        acc = acc + a[0] + b[0]\n",
+    );
+    // `b[0] = 9` after it makes the stored-copy planner snapshot `a` into `b`
+    // (`stored_array_copy.rs`): `b` holds a private copy, so the overwrite
+    // frees the replaced one and the function end frees the last
+    // (bug jit_replaced_holder_array_copy_never_freed_2026-12-13, plain local).
+    // `a` is still mentioned bare and is kept.
+    assert_eq!(
+        jit_frees(
+            "    var b = [0]\n",
+            "        val a = [i, 1, 2]\n        b = a\n        b[0] = 9\n        acc = acc + a[0]\n"
+        ),
+        2,
+        "overwrite + block-end release of the snapshot holder"
+    );
     // Todo 878: a `var` overwritten by a fresh literal is now released
     // (`releases_var_overwritten_by_fresh_literals`); aliasing it is not.
     keeps("", "        var a = [i]\n        val b = a\n        a = [i, 2]\n        acc = acc + a[0] + b[0]\n");

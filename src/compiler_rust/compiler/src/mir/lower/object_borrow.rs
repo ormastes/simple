@@ -1320,6 +1320,10 @@ pub(crate) enum OwnedKind {
     Str,
     /// A nested class literal: its own owned fields, then `rt_free`.
     Object(Vec<OwnedField>),
+    /// A nested value-struct literal built in place
+    /// (`array_move::Analysis::inline_owned`): its own owned fields only;
+    /// the shell is never freed.
+    Inline(Vec<OwnedField>),
 }
 
 /// One field of a constructor literal whose value that literal created.
@@ -1680,7 +1684,7 @@ pub(crate) fn compute_field_dirty(
 
 /// Fields present in both plans with the same type and kind; nested object
 /// plans are met recursively.
-fn meet_owned(a: &[OwnedField], b: &[OwnedField]) -> Vec<OwnedField> {
+pub(super) fn meet_owned(a: &[OwnedField], b: &[OwnedField]) -> Vec<OwnedField> {
     a.iter()
         .filter_map(|fa| {
             let fb = b.iter().find(|fb| fb.index == fa.index && fb.ty == fa.ty)?;
@@ -1688,6 +1692,7 @@ fn meet_owned(a: &[OwnedField], b: &[OwnedField]) -> Vec<OwnedField> {
                 (OwnedKind::Array, OwnedKind::Array) => OwnedKind::Array,
                 (OwnedKind::Str, OwnedKind::Str) => OwnedKind::Str,
                 (OwnedKind::Object(sa), OwnedKind::Object(sb)) => OwnedKind::Object(meet_owned(sa, sb)),
+                (OwnedKind::Inline(sa), OwnedKind::Inline(sb)) => OwnedKind::Inline(meet_owned(sa, sb)),
                 _ => return None,
             };
             Some(OwnedField {
@@ -2045,6 +2050,11 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
                         ty: field.ty,
                         kind: OwnedKind::Object(self.confirm_owned_fields(sub, reg)),
                     }),
+                    OwnedKind::Inline(sub) => self.struct_init_raw_fields.contains_key(&reg).then(|| OwnedField {
+                        index: field.index,
+                        ty: field.ty,
+                        kind: OwnedKind::Inline(self.confirm_owned_fields(sub, reg)),
+                    }),
                 }
             })
             .collect()
@@ -2073,6 +2083,7 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
                     let reg = self.lower_expr(&access)?;
                     self.emit_object_release_reg(reg)?;
                 }
+                OwnedKind::Inline(sub) => self.emit_owned_field_releases(&access, sub)?,
                 OwnedKind::Array => {
                     let reg = self.lower_expr(&access)?;
                     self.with_func(|func, current_block| {

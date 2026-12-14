@@ -108,3 +108,82 @@ and `holder_scalar_projection` specs pass. `backend/stored_array_value_semantics
 fails identically on both seeds, because its subprocess output is missing in a
 worktree without `bin/simple`. `cargo test` was not rerun here because the
 shared disk dropped below 15 GB. The seed is not redeployed.
+
+## 2026-12-14 — Residual shapes fixed statically (verification_pending)
+
+Ruling: fix all three without a runtime refcount (no struct header ABI). Each
+write to the holder is either a fresh buffer or a planned snapshot in
+`copies`. No read can create a second holder, and only scalar-element payloads
+are freed. Object shells are not touched.
+
+- **Nested value struct** (`o = O(s: S(buf: b, n: i), k: i)`).
+  `Analysis::inline_owned` (`array_move.rs`) records the buffers inside an
+  inline nested value-struct literal that has no `@inject` constructor:
+  private scalar-array fields, and recursively their own inline literals. The
+  result is met across every write (`nested_owned`) and joins the holder's
+  `replaced_snapshots` plan. The new `OwnedKind::Inline` (`object_borrow.rs`)
+  frees those fields through the nested field path and never frees the shell.
+  It is the field path in tree form. The `let_counts == 1` and
+  `field_mutations` gates still apply, so `o.s = ..` and `o.s.buf = ..` both
+  poison the root (MIR-asserted). A nested non-primitive place read in a
+  holder-creating context (`[o.s.buf]`, `f(o.s.buf)`) adds the root to
+  `nested_read_roots`, and that root's nested buffers stay unreleased.
+- **Class** (`c = C(buf: b, n: i)`). The `is_value_struct` filter on
+  `replaced_snapshots` is dropped, and `has_inject_ctor` is kept. Rule (3) of
+  `release_bad` already disqualifies plain-assign aliases, call and struct
+  arguments, method receivers and captures. A surviving class local is
+  therefore the only reference to its object.
+- **Plain array local** (`h = b`). `ReleaseScan::fresh_array_overwrite`
+  admits an `Assign` whose RHS is another array local in `copies` (not
+  `h = h`). This extends the todo 878 overwrite path, which is equivalent to
+  the separate `array_overwrite_locals` set that was proposed. The local must
+  still be a `block_release_locals` member with a fresh `Let`. Lowering
+  confirms that the stored register is that `rt_array_copy` (otherwise it is a
+  hard internal error, never an alias free). It frees the old buffer after the
+  RHS is evaluated and stored.
+
+Seed built from this branch (base `c13c44e7faf`; no `src/compiler_rust`
+change since `87a02954c01`), sha256 prefix `cbec2b4c2eff076a` (source `90ca606b6c1` minus this doc line; the measured table used a whitespace-only earlier build, `7d872551f8c4a3d4`, re-checked on the final one: 40,224 / 35,240 / 30,696 KB), kept at
+`~/.claude/handover/sub4-20261213/seed_jitfree2`. "Before" is `seed_jitfree`
+(`4d35634bf19c3b95`). `simple run --mode=jit`, 65,536 iterations, 4,096
+elements, `/usr/bin/time %M`:
+
+| probe | before | after | output |
+|---|---|---|---|
+| r_nested | 2,143,448 KB / 0.98 s | 39,780 KB / 0.10 s | equal |
+| r_class | 2,139,764 KB / 0.75 s | 35,340 KB / 0.09 s | equal |
+| r_plain | 2,135,556 KB / 0.94 s | 30,916 KB / 0.07 s | equal |
+| w1 (already fixed) | 35,368 KB | 35,368 KB | equal |
+| r_field | 31,396 KB | 31,188 KB | equal |
+
+Negatives: 25 CLI probes (`jitfree2_probes/`), and their JIT output equals
+`SIMPLE_EXECUTION_MODE=interpreter` on both seeds. Per shape they cover:
+`val x = <holder place>` (copied `Let`), `[holder.buf]`, `keep.push(..)`,
+`hs.push(c)`, an alias before replacement, a by-value closure capture, a
+callee returning the buffer, a class method returning `self`, a
+self-referential rebuild (`O(s: S(buf: o.s.buf, ..))`), an RHS reading the
+old buffer, `o.s.buf.push(i)` growth between replacements, `o.s.buf = ..` and
+`o.s = ..` stores, `h = b` under an `if`, `h = h`, and `h = id(b)`.
+
+Results:
+
+- `tests/jit_replaced_array_holder.rs`: 16/16 pass (8 new: three retained-byte
+  positives, each under 4 MiB against 64 MiB unreleased, plus negatives).
+- `mir::lower::tests`: 1007/1007 pass. A10 in `array_release_tests.rs` now
+  pins both forms. With no later write, `b = a` is an alias and is kept. With
+  `b[0] = 9` after it, `b` holds a snapshot and is freed twice: on overwrite
+  and at the block end.
+- The `stored_array_values` specs (unit and system),
+  `holder_snapshot_escape`, and `holder_scalar_projection` pass.
+  `backend/stored_array_value_semantics` passes 2/2 with
+  `SIMPLE_BIN=<seed>`.
+- The three macho specs pass (8, 2 and 11 tests).
+- The 34 engine-differential programs give byte-identical JIT output before
+  and after, apart from nondeterministic type-warning lines. The 12
+  `.expected` files match 6/12 on both seeds.
+- Compile-heavy A/B (`item4_linker_macho_dylib_spec`, alternating order):
+  1.44 to 1.98 s and about 343 MB after, against 1.53 to 2.01 s and about
+  343 MB before.
+
+The seed is not redeployed. These three shapes stay `verification_pending`
+until a redeployed seed reproduces the numbers above.
