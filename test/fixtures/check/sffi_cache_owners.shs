@@ -1,0 +1,38 @@
+#!/bin/sh
+# Exercise the cache guards against private source mutations only.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+facade=src/lib/io_runtime.spl
+owner=src/lib/nogc_sync_mut/io_runtime.spl
+mkdir -p "$tmp/scripts/audit" "$tmp/src/lib/nogc_sync_mut" "$tmp/src/compiler/80.driver/cache/gc"
+checks=0
+check() {
+    rc=0
+    sh "$tmp/$guard" >"$tmp/result" 2>&1 || rc=$?
+    if [ "$rc" -ne "$1" ] || ! grep -Fq "$2" "$tmp/result"; then
+        cat "$tmp/result" >&2
+        exit 1
+    fi
+    checks=$((checks+1))
+}
+for name in admission mark-sweep; do
+    guard="scripts/audit/compiler-cache-$name-sffi-authority.shs"
+    module="src/compiler/80.driver/cache/gc/$(echo "$name" | tr - _).spl"
+    for f in "$guard" "$module" "$facade" "$owner"; do cp "$f" "$tmp/$f"; done
+    check 0 'PASS'
+    sed '/^use .*file_read_nullable/s/std.io_runtime/std.nogc_sync_mut.io_runtime/' "$module" >"$tmp/$module"
+    check 1 'canonical nullable-read facade imported'
+    sed '/^use /s/file_read_nullable/file_read_nullable_extra/' "$module" >"$tmp/$module"
+    check 1 'canonical nullable-read facade imported'
+    sed 's/file_read_nullable(path)$/file_read_nullable(path) ?? ""/' "$module" >"$tmp/$module"
+    check 1 'nullable reads preserve the optional value'
+    cp "$module" "$tmp/$module"
+    sed '/^export .*file_read_nullable/s/nogc_sync_mut.io_runtime/unrelated.io_runtime/' "$facade" >"$tmp/$facade"
+    check 1 'nullable-read facade re-exports the sync owner'
+    cp "$facade" "$tmp/$facade"
+    sed '/^pub fn file_read_nullable(/s/text?:/text:/' "$owner" >"$tmp/$owner"
+    check 1 'nullable-read owner retains optional text'
+done
+echo "PASS $checks cache SFFI owner controls"

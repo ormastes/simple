@@ -1,0 +1,82 @@
+#!/bin/sh
+# Exercise child verdicts and committed baseline comparisons in an isolated repo.
+set -eu
+cd "$(dirname "$0")/../../.."
+aggregate=$PWD/scripts/check/check-sffi-v2-authority.shs
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+repo=$tmp/repo
+mkdir -p "$repo/scripts/audit" "$repo/src" "$tmp/bin"
+git -C "$repo" init -q
+echo source >"$repo/src/marker"
+echo scripts/audit/foo.shs >"$tmp/list"
+child=$repo/scripts/audit/foo.shs
+commit_fixture() {
+    git -C "$repo" add -A
+    git -C "$repo" -c user.name=fixture -c user.email=fixture@example.org \
+        -c core.hooksPath=/dev/null -c commit.gpgSign=false commit -qm "$1"
+    git -C "$repo" rev-parse HEAD
+}
+cases=0
+check() {
+    label=$1
+    expected=$2
+    shift 2
+    rc=0
+    SFFI_V2_SELFTEST_CHILD=1 sh "$aggregate" --root "$repo" --guard-list "$tmp/list" "$@" >"$tmp/report" 2>&1 || rc=$?
+    if [ "$rc" -ne "$expected" ] || { [ "$expected" -eq 0 ] && ! grep -q '^sffi-v2-authority: PASS' "$tmp/report"; }; then
+        cat "$tmp/report" >&2
+        echo "FAIL $label expected $expected got $rc" >&2
+        exit 1
+    fi
+    cases=$((cases + 1))
+}
+
+echo 'exit 0' >"$child"
+check silent 2
+unusable=$(commit_fixture silent)
+echo 'echo "foo: FAIL — rejected"' >"$child"
+check false_success 2
+printf '%s\n' 'echo "foo: FAIL: PASS" ' >"$child"
+check conflicting 2
+echo "exit 1" >"$child"
+check silent_failure 2
+printf '%s\n' 'echo "foo: PASS" ' "exit 1" >"$child"
+check false_failure 2
+printf '%s\n' 'echo "foo: PASS — tested"' 'echo "trailing junk"' >"$child"
+check trailing 2
+printf '%s\n' 'echo "foo: ERROR — unavailable"' 'exit 2' >"$child"
+check unavailable 2
+echo 'echo "foo: PASS — tested"' >"$child"
+check success 0
+good=$(commit_fixture clean)
+check unusable_baseline 2 --rev "$good" --baseline-rev "$unusable"
+printf '%s\n' 'echo "foo: FAIL — rejected"' 'exit 1' >"$child"
+check failure 1
+bad=$(commit_fixture failure)
+check newly_failing 1 --rev "$bad" --baseline-rev "$good"
+echo changed >"$repo/src/marker"
+unchanged=$(commit_fixture unchanged)
+check unchanged_failure 0 --rev "$unchanged" --baseline-rev "$bad"
+grep -Fq '1 existing failure(s)' "$tmp/report"
+
+export HIT="$tmp/hit"
+for tool in comm sort; do
+    cat >"$tmp/bin/$tool" <<'TOOL'
+#!/bin/sh
+touch "$HIT"
+exit 9
+TOOL
+    chmod +x "$tmp/bin/$tool"
+    PATH="$tmp/bin:$PATH" check "failed_$tool" 2 --rev "$unchanged" --baseline-rev "$bad"
+    test -f "$HIT"
+    rm "$HIT" "$tmp/bin/$tool"
+done
+# Preserve scripts/ in the archive so the missing child is the only fault.
+echo held >"$repo/scripts/marker"
+rm "$child"
+missing=$(commit_fixture missing)
+check missing_tip 2 --rev "$missing" --baseline-rev "$bad"
+check missing_baseline 2 --rev "$good" --baseline-rev "$missing"
+echo "PASS — $cases SFFI child verdict cases checked"

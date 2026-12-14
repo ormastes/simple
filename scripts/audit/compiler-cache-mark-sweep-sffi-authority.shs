@@ -45,6 +45,10 @@ verdict() { # verdict <summary>
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 module="$root/src/compiler/80.driver/cache/gc/mark_sweep.spl"
 require_module "$module"
+facade="$root/src/lib/io_runtime.spl"
+owner="$root/src/lib/nogc_sync_mut/io_runtime.spl"
+require_module "$facade"
+require_module "$owner"
 
 owners=$(grep -c 'unsafe(capabilities: \[ffi\]):' "$module")
 externs=$(grep -c '^extern fn rt_' "$module")
@@ -64,7 +68,12 @@ chk "raw-owner unsafe(ffi) block count" 5 "$owners"
 chk "each unsafe(ffi) block wraps exactly one call" "$owners" "$wrapped"
 chk "every 'extern fn rt_' carries an @unsafe(capabilities: [ffi]) tag" "$externs" "$tagged"
 chk_le "raw rt_* extern declarations (ratchet ceiling; migration may only lower it)" 7 "$externs"
-chk_grep "canonical nullable-read facade imported" '^use std.nogc_sync_mut.io_runtime.{[a-z_, ]*file_read_nullable[a-z_, ]*}$' "$module"
+# TODO 957 moved callers to the neutral facade. Verify the exact symbol
+# through its re-export, including the nullable result on the owner.
+chk_grep "canonical nullable-read facade imported" '^use std\.io_runtime\.{\([a-z_0-9]*, *\)*file_read_nullable\(, *[a-z_0-9]*\)*}$' "$module"
+chk_grep "nullable-read facade re-exports the sync owner" '^export \([a-z_0-9]*, *\)*file_read_nullable\(, *[a-z_0-9]*\)* from nogc_sync_mut\.io_runtime$' "$facade"
+chk_grep "nullable-read owner retains optional text" '^pub fn file_read_nullable(path: text) -> text?:$' "$owner"
+chk "nullable reads preserve the optional value" 2 "$(grep -c '^[[:space:]]*val [a-zA-Z_0-9]* = file_read_nullable(path)$' "$module")"
 chk_ngrep "no duplicate raw text-read binding" '^extern fn rt_file_read_text' "$module"
 chk_ngrep "pin read must not swallow errors with ?? \"\"" 'file_read_nullable(path) ?? ""' "$module"
 chk_grep "pin read sentinel-failure code present" 'E-SFFI-CACHE-PINS-READ' "$module"

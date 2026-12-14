@@ -1,0 +1,78 @@
+#!/bin/sh
+# Check only the aggregate's archive path, with no checkout or production scan.
+set -eu
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+repo="$tmp/source tree"
+mkdir -p "$tmp/bin" "$repo/scripts/audit" "$repo/src"
+printf '%s\n' scripts/audit/probe.shs >"$tmp/list"
+cat >"$repo/scripts/audit/probe.shs" <<'SH'
+#!/bin/sh
+set -eu
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+cd "$(dirname "$0")/../.."
+if [ -f src/expect_optional ]; then
+    test -f test/input && test -f examples/input || exit 1
+fi
+echo 'PASS 1 probe'
+SH
+touch "$repo/src/input"
+git init -q "$repo"
+commit_tree() {
+    git -C "$repo" add -A
+    git -C "$repo" -c user.email=fixture@example.com -c user.name=fixture commit -qm fixture
+    git -C "$repo" rev-parse HEAD
+}
+base=$(commit_tree)
+mkdir "$repo/test" "$repo/examples"
+touch "$repo/src/expect_optional" "$repo/test/input" "$repo/examples/input"
+tip=$(commit_tree)
+rm -r "$repo/scripts/audit"
+touch "$repo/scripts/other"
+missing=$(commit_tree)
+
+export REAL_GIT="$(command -v git)" REAL_TAR="$(command -v tar)" REAL_COMM="$(command -v comm)"
+cat >"$tmp/bin/git" <<'SH'
+#!/bin/sh
+"$REAL_GIT" "$@" || exit $?
+case "$FAULT:$1" in
+    archive:archive|listing:ls-tree) exit 8 ;;
+esac
+SH
+cat >"$tmp/bin/tar" <<'SH'
+#!/bin/sh
+"$REAL_TAR" "$@" || exit $?
+if [ "$FAULT" = extraction ]; then exit 9; fi
+SH
+cat >"$tmp/bin/comm" <<'SH'
+#!/bin/sh
+"$REAL_COMM" "$@" || exit $?
+if [ "$FAULT" = comparison ]; then exit 9; fi
+SH
+chmod +x "$tmp/bin/"*
+checks=0
+check() {
+    fault=$1 expected=$2 message=$3
+    shift 3
+    rc=0
+    PATH="$tmp/bin:$PATH" FAULT="$fault" SFFI_V2_SELFTEST_CHILD=1 \
+        sh scripts/check/check-sffi-v2-authority.shs --root "$repo" --guard-list "$tmp/list" \
+        "$@" >"$tmp/result" 2>&1 || rc=$?
+    if [ "$rc" -ne "$expected" ] || ! grep -Fq "$message" "$tmp/result"; then
+        echo "unexpected result for $fault (rc=$rc)" >&2
+        cat "$tmp/result" >&2
+        exit 1
+    fi
+    checks=$((checks+1))
+}
+check complete 0 '0 newly failing' --rev "$tip" --baseline-rev "$base"
+check listing 2 'cannot enumerate optional trees' --rev "$tip"
+check archive 2 'cannot archive' --rev "$tip"
+check extraction 2 'cannot extract' --rev "$tip"
+check missing 2 'cannot materialise scripts/audit' --rev "$missing"
+check archive 2 'could not measure baseline' --rev "$tip" --baseline-rev "$base"
+check extraction 2 'could not measure baseline' --rev "$tip" --baseline-rev "$base"
+check comparison 2 'cannot compare baseline' --rev "$tip" --baseline-rev "$base"
+echo "PASS $checks SFFI revision controls"

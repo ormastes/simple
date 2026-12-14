@@ -3,12 +3,12 @@
 # PR 75. This list is intentionally explicit: check-guard-wiring.shs can prove
 # every child is reachable, and a missing or renamed child fails closed.
 #
-# Flags: --rev <REV>       run the 44 guards against the COMMITTED tree at REV
+# Flags: --rev <REV>       run the 40 guards against the COMMITTED tree at REV
 #        --baseline-rev <R> push ratchet: reject failures absent at committed R
 #        --root <DIR>      treat DIR as the repository root
 #        --selftest        fixtures only, no real scan
 #        --guard-list <F>  selftest only: drive the loop from a file of
-#                          repo-relative guard paths instead of the frozen 44
+#                          repo-relative guard paths instead of the frozen 40
 #
 # Why --rev exists (2026-09-07). As a `tree`-mode push row this BLOCKING gate
 # ran the 46 sub-guards against the shared WORKING CHECKOUT, not the commit
@@ -88,26 +88,48 @@ cleanup() {
     rm -rf "$run_tmp"
 }
 trap cleanup EXIT HUP INT TERM
-[ -n "$FAILURE_LIST" ] && : > "$FAILURE_LIST"
+incomplete() {
+    echo "sffi-v2-authority: ERROR — incomplete measurement ($1)" >&2
+    exit 2
+}
+
+if [ -n "$FAILURE_LIST" ]; then
+    : > "$FAILURE_LIST" || incomplete "cannot initialize failures"
+fi
 
 run_guard() {
     guard_rel=$1
     guard_count=$((guard_count + 1))
     if [ ! -f "$ROOT/$guard_rel" ]; then
         echo "sffi-v2-authority: MISSING $guard_rel"
-        guard_failures=$((guard_failures + 1))
-        [ -n "$FAILURE_LIST" ] && printf '%s\n' "$guard_rel" >> "$FAILURE_LIST"
-        return
-    fi
-    echo "sffi-v2-authority: RUN $guard_rel"
-    : > "$guard_output"
-    if sh "$ROOT/$guard_rel" >"$guard_output" 2>&1; then
-        tail -n 1 "$guard_output"
+        # An absent checker cannot establish comparable debt.
+        [ -z "$FAILURE_LIST" ] || incomplete "missing $guard_rel"
     else
+        echo "sffi-v2-authority: RUN $guard_rel"
+        guard_rc=0
+        sh "$ROOT/$guard_rel" >"$guard_output" 2>&1 || guard_rc=$?
+        verdict=$(tail -n 1 "$guard_output") || incomplete "cannot read $guard_rel verdict"
+        # Only a measured violation can be carried as pre-existing debt.
+        # A crash, empty log or inconsistent terminal verdict is inconclusive.
+        case "$guard_rc" in
+            0) expected=PASS ;;
+            1) expected=FAIL ;;
+            *) cat "$guard_output"; incomplete "$guard_rel returned $guard_rc" ;;
+        esac
+        if ! printf '%s\n' "$verdict" | grep -Eq "^([^:]+: )?$expected( |$)"; then
+            cat "$guard_output"
+            incomplete "$guard_rel returned $guard_rc without a final $expected"
+        fi
+        if [ "$guard_rc" -eq 0 ]; then
+            printf '%s\n' "$verdict"
+            return 0
+        fi
         cat "$guard_output"
         echo "sffi-v2-authority: FAIL $guard_rel"
-        guard_failures=$((guard_failures + 1))
-        [ -n "$FAILURE_LIST" ] && printf '%s\n' "$guard_rel" >> "$FAILURE_LIST"
+    fi
+    guard_failures=$((guard_failures + 1))
+    if [ -n "$FAILURE_LIST" ]; then
+        printf '%s\n' "$guard_rel" >> "$FAILURE_LIST" || incomplete "cannot record $guard_rel"
     fi
 }
 
@@ -224,38 +246,51 @@ if [ -n "$BASELINE_REV" ]; then
     [ -f "$base_failures" ] || { echo "sffi-v2-authority: ERROR — nothing was checked (baseline failure set absent)"; exit 2; }
     tip_failures="$run_tmp/tip.failures"
     FAILURE_LIST="$tip_failures"
-    : > "$FAILURE_LIST"
+    : > "$FAILURE_LIST" || incomplete "cannot initialize tip failures"
 fi
 
-# --rev: run the guards against the COMMITTED tree. See the header for why an
-# extraction is used rather than a detached worktree, and why repointing ROOT
-# is what makes the sub-guards' own $0 resolve inside it.
+revision_error() {
+    echo "sffi-v2-authority: ERROR — nothing was checked ($1)"
+    exit 2
+}
+
+# Run the copies inside the extraction so each guard resolves its own $0.
 if [ -n "$REV" ]; then
-    if ! ( cd "$ROOT" && git rev-parse --verify --quiet "$REV^{commit}" ) >/dev/null 2>&1; then
-        echo "sffi-v2-authority: ERROR — nothing was checked (not a commit in $ROOT: $REV)"
-        exit 2
-    fi
-    mkdir -p "$run_tmp/rev"
-    # One tolerant invocation per tree: `git archive` fails the WHOLE archive
-    # on a pathspec that matches nothing, so folding these together would
-    # break any revision lacking one of them (and did break the fixtures).
-    # The required trees are asserted immediately after.
-    for _tree in src scripts test examples; do
-        ( cd "$ROOT" && git archive "$REV" -- "$_tree" \
-            ':(exclude,glob)src/compiler_rust/vendor/**' \
-            ':(exclude,glob)src/runtime/vendor/**' ) 2>/dev/null \
-          | tar -x -C "$run_tmp/rev" 2>/dev/null || true
+    commit=$(cd "$ROOT" && git rev-parse --verify --quiet "$REV^{commit}") ||
+        revision_error "not a commit in $ROOT: $REV"
+    mkdir -p "$run_tmp/rev" || revision_error "cannot create revision directory"
+    # Optional trees may be absent, but their presence must be determined
+    # from a complete listing of the same commit that we archive.
+    trees=$(cd "$ROOT" && git ls-tree --name-only "$commit" -- test examples) ||
+        revision_error "cannot enumerate optional trees at $REV"
+    set -- src scripts
+    for tree in $trees; do
+        case "$tree" in
+            test|examples) set -- "$@" "$tree" ;;
+            *) revision_error "unexpected tree at $REV: $tree" ;;
+        esac
     done
-    if [ ! -d "$run_tmp/rev/scripts/audit" ] || [ ! -d "$run_tmp/rev/src" ]; then
-        echo "sffi-v2-authority: ERROR — nothing was checked (could not materialise $REV)"
-        exit 2
-    fi
+
+    # POSIX sh reports only tar's pipeline status. Record producer success
+    # separately to catch even a readable archive followed by a Git error,
+    # without retaining a second copy of the extracted source tree.
+    (
+        ( cd "$ROOT" && git archive "$commit" -- "$@" \
+            ':(exclude,glob)src/compiler_rust/vendor/**' \
+            ':(exclude,glob)src/runtime/vendor/**' ) &&
+            : > "$run_tmp/archive.ok"
+    ) | tar -x -C "$run_tmp/rev" || revision_error "cannot extract $REV"
+    [ -f "$run_tmp/archive.ok" ] || revision_error "cannot archive $REV"
+    for tree in "$@" scripts/audit; do
+        [ -d "$run_tmp/rev/$tree" ] && [ ! -L "$run_tmp/rev/$tree" ] ||
+            revision_error "cannot materialise $tree at $REV"
+    done
     ROOT="$run_tmp/rev"
 fi
 
 if [ -n "$GUARD_LIST_FILE" ]; then
     # Selftest path only: drive the real loop from a supplied list so the
-    # fixtures do not have to reproduce all 44 production guards.
+    # fixtures do not have to reproduce all 40 production guards.
     [ -f "$GUARD_LIST_FILE" ] || { echo "sffi-v2-authority: ERROR — nothing was checked (no guard list $GUARD_LIST_FILE)"; exit 2; }
     expected_guards=$(grep -c . "$GUARD_LIST_FILE")
     [ "$expected_guards" -gt 0 ] || { echo "sffi-v2-authority: ERROR — nothing was checked (empty guard list)"; exit 2; }
@@ -319,10 +354,12 @@ if [ "$guard_count" -ne "$expected_guards" ]; then
     exit 2
 fi
 if [ -n "$BASELINE_REV" ]; then
-    sort -u "$base_failures" -o "$base_failures"
-    sort -u "$tip_failures" -o "$tip_failures"
-    comm -23 "$tip_failures" "$base_failures" > "$run_tmp/new.failures"
-    new_failures=$(wc -l < "$run_tmp/new.failures" | tr -d ' ')
+    sort -u "$base_failures" -o "$base_failures" || incomplete "cannot sort baseline"
+    sort -u "$tip_failures" -o "$tip_failures" || incomplete "cannot sort tip"
+    comm -23 "$tip_failures" "$base_failures" > "$run_tmp/new.failures" ||
+        revision_error "cannot compare baseline and tip failure sets"
+    new_failures=$(awk 'END {print NR}' "$run_tmp/new.failures") ||
+        revision_error "cannot count new failures"
     if [ "$new_failures" -ne 0 ]; then
         echo "sffi-v2-authority: FAIL — $new_failures newly failing guard(s) versus base $BASELINE_REV: $(tr '\n' ' ' < "$run_tmp/new.failures")"
         exit 1
