@@ -1,5 +1,7 @@
 # `bin/simple lint` reports "all files clean" on a module that does not parse
 
+**Status:** FIXED (P2). Projected from the recorded tracker disposition.
+
 ## 2026-12-13 release verification
 
 Release commit `2a9d0213eb0` routes attributed public declarations through the
@@ -23,7 +25,7 @@ like; did not re-derive further. Left OPEN.
 
 
 Date: 2026-08-09
-Status: OPEN (P2)
+Historical status: OPEN (P2)
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 see "Fresh investigation" below; not the fail-open bug it looks like)
 Severity: high — lint is fail-open, so a green lint is not evidence the file compiles.

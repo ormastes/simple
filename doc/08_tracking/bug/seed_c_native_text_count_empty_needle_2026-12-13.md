@@ -1,5 +1,7 @@
 # Empty needles in seed text.count
 
+**Status:** FIXED (P2). Projected from the recorded tracker disposition.
+
 The C split helper returns one part per scalar for an empty delimiter.
 Subtracting one from its array length returned 1 for é🙂 and -1 for empty
 text. The direct JIT helper also omitted the final boundary.

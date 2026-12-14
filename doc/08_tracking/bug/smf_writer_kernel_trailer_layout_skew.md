@@ -1,5 +1,7 @@
 # SMF writer/kernel trailer layout skew: toolchain cannot emit a kernel-recognized role-2 library
 
+**Status:** FIXED (P2). Projected from the recorded tracker disposition.
+
 **Status** Fixed 2026-12-13 for explicitly requested SimpleOS native library envelopes.
 
 The compiler driver now exposes `generate_simpleos_library_smf` for a linked

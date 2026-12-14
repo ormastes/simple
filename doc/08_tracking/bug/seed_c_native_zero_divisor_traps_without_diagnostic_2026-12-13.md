@@ -1,5 +1,7 @@
 # Zero divisors in native Cranelift builds with a verified C runtime
 
+**Status:** FIXED (P2). Projected from the recorded tracker disposition.
+
 The seed compiler reserved the integer zero-divisor reporter for the JIT.
 On Linux x86_64, division by zero in the hosted arithmetic fixture raised
 SIGILL with empty stderr. The verified C capsule now selects the same

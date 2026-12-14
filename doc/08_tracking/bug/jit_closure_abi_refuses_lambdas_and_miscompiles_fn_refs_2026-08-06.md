@@ -1,5 +1,7 @@
 # JIT closure ABI: lambdas refuse the whole module, and named-fn refs SILENTLY MISCOMPILE
 
+**Status:** CLOSED (P2). Projected from the recorded tracker disposition.
+
 ## 2026-12-13 — direct closure returns through any
 
 The checked-in f08 fixture returns a function type. A direct Cranelift probe
@@ -41,7 +43,7 @@ evidence found in the body. This is bookkeeping, not verification.
   mechanism, and `test/01_unit/language/jit_lambda_and_fn_ref_value_spec.spl`
   for an interpreter-lane regression lock (`Results: 3 total, 3 passed, 0
   failed`).
-- Status: OPEN (P2)
+- Historical status: OPEN (P2)
 - Status re-verified 2026-08-17 by source inspection (triage shard 02).
   (2026-08-07, unit T7 — see "T7 landed" below). The ABI itself (this doc's
   "Fix direction" item 1) remains unfixed; the loud fallback (item 2) is

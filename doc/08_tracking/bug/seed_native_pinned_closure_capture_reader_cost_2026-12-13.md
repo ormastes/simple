@@ -1,5 +1,7 @@
 # Open · Pinned C closure capture reads cost 35% more CPU on the tight reader fixture
 
+**Status:** OPEN (P2). Projected from the recorded tracker disposition.
+
 Todo 1125. On Linux AArch64, an 80-million-call reader took median user CPU from 0.69 s to 0.93 s when generated Cranelift closure operations used the verified C descriptor. The retained-argument check and numeric output agreed. This measures a hot loop repeatedly reading one captured integer, with no text allocations inside that loop.
 
 ## Reproduce

@@ -1,5 +1,7 @@
 # Seed JIT returns the wrong text length for a captured class method
 
+**Status:** FIXED (P2). Projected from the recorded tracker disposition.
+
 The class's authored `substring` method returns its original three-byte field.
 Calling it on an instance captured by a local lambda reports `-1` for the result's
 length. Constructing the receiver inside the lambda reports `3`.
