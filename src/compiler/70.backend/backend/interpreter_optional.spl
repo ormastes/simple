@@ -14,7 +14,7 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext}
 use compiler.backend.interpreter.{InterpreterBackendImpl, resolve_sym_name}
-use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_copyout_is_index}
+use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate, interp_copyout_is_index, interp_guest_enum_identity}
 
 fn interp_absent(v: Value) -> bool:
     """True for nil and None."""
@@ -258,6 +258,9 @@ impl InterpreterBackendImpl:
         # the compact Option/Result representation. Other enums can reuse
         # these spellings at different discriminants.
         val type_name = interp_hir_type_name(type_, ctx)
+        val type_identity = match type_.kind:
+            case HirTypeKind.Named(symbol, _): interp_guest_enum_identity(type_name, symbol, ctx)
+            case _: type_name
         val option_owner = type_name == "" or type_name == "Option"
         val result_owner = type_name == "" or type_name == "Result"
         if val p = payload:
@@ -278,7 +281,7 @@ impl InterpreterBackendImpl:
                         return Ok(backend_value_option_v1(none_v))
                     val ep: EnumPayloadValue = EnumPayloadValue.Tuple(values)
                     val ep_opt: EnumPayloadValue? = Some(ep)
-                    return Ok(Value.Enum(type_name, variant, ep_opt))
+                    return Ok(Value.Enum(type_identity, variant, ep_opt))
                 case HirEnumPayload.Struct(fields):
                     var named: Dict<text, Value> = {}
                     val struct_fields: [(text, HirExpr)] = fields
@@ -291,12 +294,12 @@ impl InterpreterBackendImpl:
                         return Ok(backend_value_option_v1(none_v))
                     val ep: EnumPayloadValue = EnumPayloadValue.Struct(named)
                     val ep_opt: EnumPayloadValue? = Some(ep)
-                    return Ok(Value.Enum(type_name, variant, ep_opt))
+                    return Ok(Value.Enum(type_identity, variant, ep_opt))
         if option_owner and variant == "None":
             val none_v: Value? = None
             return Ok(backend_value_option_v1(none_v))
         val no_payload: EnumPayloadValue? = None
-        Ok(Value.Enum(type_name, variant, no_payload))
+        Ok(Value.Enum(type_identity, variant, no_payload))
 
     fn eval_cast(inner: HirExpr, target: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         val v = self.eval_expr(inner, ctx)?
@@ -418,7 +421,6 @@ impl InterpreterBackendImpl:
             tm_prec = self.copyout_prepin_expr(receiver, ctx)?
         val recv = self.eval_expr(tm_prec, ctx)?
         val type_name = match recv:
-            case Value.Enum(t, _, _): t
             case Value.Object(ov): ctx.env.store.class_name_of(ov.handle)
             case _: recv.type_name()
         var arg_values: [Value] = [recv]
