@@ -346,10 +346,57 @@ fi
 # --- Check 4: Naming convention in src/lib — dirs should be snake_case ---
 find src/lib/ -mindepth 2 -maxdepth 2 -type d -print >"$FORBIDDEN_TMP/dirs" ||
     scan_error 'library inventory failed'
-grep -E '/[^/]*([A-Z]|-)[^/]*$' "$FORBIDDEN_TMP/dirs" >"$FORBIDDEN_TMP/bad_dirs" ||
-    [ "$?" -eq 1 ] || scan_error 'library name filter failed'
-while IFS= read -r d; do
-    log_violation "non-snake_case dir in src/lib/: $d"
+# Package IDs are project names from the generator, not source modules.
+# Require a declared ID, the matching generated project, and no other files.
+manifests=src/lib/unit_manifests
+unit_map=/dev/null
+: >"$FORBIDDEN_TMP/entries"
+if [ -d "$manifests" ]; then
+    unit_map=scripts/check/lib_unit_graph/unit_map.txt
+    find "$manifests" -mindepth 1 -maxdepth 2 -print >"$FORBIDDEN_TMP/entries" ||
+        scan_error 'library package inventory failed'
+    find "$manifests" -mindepth 1 -maxdepth 2 \( -type l -o ! \( -type d -o -type f \) \) -print >"$FORBIDDEN_TMP/special" ||
+        scan_error 'library package type check failed'
+    [ ! -s "$FORBIDDEN_TMP/special" ] || scan_error 'unexpected library package entry type'
+fi
+awk -v base="$manifests/" '
+    FILENAME == ARGV[1] {
+        if ($1 == "order" && $2 != "simple-std") declared[base $2] = $2
+        next
+    }
+    FILENAME == ARGV[2] {
+        if (index($0, base) == 1) dirs[$0] = 1
+        else if ($0 ~ /\/[^/]*[A-Z-][^/]*$/) print "non-snake_case dir in src/lib/: " $0
+        next
+    }
+    {
+        if ($0 in dirs) next
+        dir = $0
+        sub(/\/[^/]*$/, "", dir)
+        if (!(dir in dirs) || $0 != dir "/simple.sdn") {
+            print "unexpected library unit entry: " $0
+            next
+        }
+        projects = names = matched = 0
+        while ((rc = (getline line < $0)) > 0) {
+            if (line == "project:") projects++
+            if (line ~ /^  name:/) names++
+            if (line == "  name: std-" declared[dir]) matched++
+        }
+        close($0)
+        if (rc < 0) exit 2
+        if (projects == 1 && names == 1 && matched == 1) valid[dir] = 1
+    }
+    END {
+        for (d in dirs) {
+            if (!declared[d]) print "undeclared library unit: " d
+            else if (!valid[d]) print "invalid library unit manifest: " d
+        }
+    }
+' "$unit_map" "$FORBIDDEN_TMP/dirs" "$FORBIDDEN_TMP/entries" >"$FORBIDDEN_TMP/bad_dirs" ||
+    scan_error 'library name validation failed'
+while IFS= read -r message; do
+    log_violation "$message"
 done <"$FORBIDDEN_TMP/bad_dirs"
 
 # --- Check 5: Credentials / secrets leak guard ---
