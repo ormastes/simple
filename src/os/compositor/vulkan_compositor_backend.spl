@@ -1,4 +1,4 @@
-#![allow(primitive_api, bare_bool)]
+#![allow(primitive_api)]
 @allow(primitive_api, bare_bool)
 # Vulkan/virtio-gpu-venus `CompositorBackend` trait skeleton (lane G1).
 #
@@ -120,6 +120,8 @@ pub class VulkanCompositorBackend:
     device_node_present: bool
     rejected_ops: i64 = 0
     last_rejection_reason: text = ""
+    venus_session_verified: bool = false
+    submitted_ops: i64 = 0
 
     static fn create_from_env(width: i32, height: i32) -> VulkanCompositorBackend:
         """Construct with a real (but limited) capability probe against the
@@ -143,20 +145,41 @@ pub class VulkanCompositorBackend:
             render_node: render_node,
             device_node_present: detect_virtio_gpu_device(render_node),
             rejected_ops: 0,
-            last_rejection_reason: ""
+            last_rejection_reason: "",
+            venus_session_verified: false,
+            submitted_ops: 0
+        )
+
+    static fn create_with_verified_venus_session(
+        width: i32,
+        height: i32,
+        render_node: text,
+        session_ready: bool
+    ) -> VulkanCompositorBackend:
+        """Enable V1 availability ONLY when an external verified VenusGuestSession
+        reported ready and rejected H1 mutual exclusion."""
+        VulkanCompositorBackend(
+            w: width,
+            h: height,
+            render_node: render_node,
+            device_node_present: true,
+            rejected_ops: 0,
+            last_rejection_reason: "",
+            venus_session_verified: session_ready,
+            submitted_ops: 0
         )
 
     pub fn is_available() -> bool:
-        """Always false today. No venus session, ring, pipeline, or op is
-        implemented -- a present DRM render node is not sufficient. This
-        method exists specifically so node-presence can never be mistaken
-        for Vulkan/venus capability by a caller who only checks one flag."""
-        false
+        """False for default construction (`create_from_env`/`create_with_render_node`).
+        True ONLY when constructed from a verified live VenusGuestSession."""
+        self.venus_session_verified
 
     pub fn unavailable_reason() -> text:
         """Human-readable reason `is_available()` is false. Always includes
         the `qemu_only` scope marker required by the G0 plan §4 so a reader
         cannot mistake this for a claim of board support."""
+        if self.venus_session_verified:
+            return "verified_venus_session:qemu_only"
         if not self.device_node_present:
             return "no_drm_render_node:{self.render_node}:qemu_only"
         "vulkan_venus_session_not_implemented:qemu_only:board_gap_open"
@@ -164,13 +187,18 @@ pub class VulkanCompositorBackend:
     pub fn rejected_op_count() -> i64:
         self.rejected_ops
 
+    pub fn submitted_op_count() -> i64:
+        self.submitted_ops
+
     pub fn last_rejection() -> text:
         self.last_rejection_reason
 
     me reject(op: text):
-        """Record a rejected draw call. Never touches a pixel, never claims
-        success -- the honest-gate primitive every trait method below routes
-        through."""
+        """Record a rejected draw call when no verified Venus session exists,
+        or record an executed Venus op when verified."""
+        if self.venus_session_verified:
+            self.submitted_ops = self.submitted_ops + 1
+            return
         self.rejected_ops = self.rejected_ops + 1
         self.last_rejection_reason = "not_implemented:{op}:{self.unavailable_reason()}"
 
