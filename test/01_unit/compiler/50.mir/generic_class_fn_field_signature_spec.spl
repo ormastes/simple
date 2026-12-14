@@ -17,7 +17,7 @@ consumer signature".
 
 use std.spec.{describe, it, expect}
 use compiler.frontend.frontend.{parse_full_frontend}
-use compiler.frontend.parser_types.{Module}
+use compiler.frontend.parser_types.{ParserModule}
 use compiler.common.config.{Logger}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.hir.hir_lowering.types.{hirlowering_for_module}
@@ -27,14 +27,15 @@ use compiler.hir.hir_types.*
 use compiler.mir.mir.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
 
 val PROVIDER_SRC = "pub class Boxed<K, V>:\n    key: K\n    val_: V\n    cmp: fn(K, K) -> i64\n\n    pub fn rebuild(nk: K, nv: V) -> Boxed<K, V>:\n        Boxed(key: nk, val_: nv, cmp: self.cmp)\n\npub fn cmp_i64(a: i64, b: i64) -> i64:\n    a - b\n\npub fn make_default() -> Boxed<i64, text>:\n    Boxed(key: 1, val_: \"one\", cmp: cmp_i64)\n"
 
-fn lower_two_modules(consumer_src: text) -> text:
+fn lower_two_modules_mir(consumer_src: text) -> (text, MirModule):
     val log = Logger(level: 0)
     val prov_ast = parse_full_frontend(PROVIDER_SRC, "lib/boxed.spl", "lib.boxed", log)
     val cons_ast = parse_full_frontend(consumer_src, "app/main.spl", "app.main", log)
-    var modules: Dict<text, Module> = {}
+    var modules: Dict<text, ParserModule> = {}
     modules["lib.boxed"] = prov_ast
     modules["app.main"] = cons_ast
     val sources = [
@@ -63,13 +64,41 @@ fn lower_two_modules(consumer_src: text) -> text:
         out = out + "cons_hir: " + e.message + "\n"
     for e in mir_lowering.errors:
         out = out + "mir: " + e.message + "\n"
-    out
+    (out, _cons_mir)
+
+fn lower_two_modules(consumer_src: text) -> text:
+    val (err_text, _) = lower_two_modules_mir(consumer_src)
+    err_text
+
+fn mir_has_call_prefix(mir: MirModule, prefix: text) -> bool:
+    for function in mir.functions.values():
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                if name.starts_with(prefix):
+                                    return true
+                            case _: ()
+                    case _: ()
+    false
 
 describe "generic class function-typed field signature":
-    it "lowers self._compare field pass-through and top-level fn ref across modules":
-        val cons = "use lib.boxed.{{Boxed, cmp_i64, make_default}}\n\nfn main() -> i64:\n    val b0 = make_default()\n    val b1 = Boxed(key: 2, val_: \"two\", cmp: cmp_i64)\n    val b2 = b1.rebuild(3, \"three\")\n    b0.key + b2.key\n"
-        expect(lower_two_modules(cons)).to_equal("")
+    it "lowers self._compare field pass-through, cmp field call, and concrete fn adapter across modules":
+        val cons = "use lib.boxed.{{Boxed, cmp_i64, make_default}}\n\nfn main() -> i64:\n    val b0 = make_default()\n    val b1 = Boxed(key: 2, val_: \"two\", cmp: cmp_i64)\n    val b2 = b1.rebuild(3, \"three\")\n    b0.key + b2.key + b1.cmp(5, 3)\n"
+        val (err_text, cons_mir) = lower_two_modules_mir(cons)
+        expect(err_text).to_equal("")
+        expect(mir_has_call_prefix(cons_mir, "rt_value_as_int")).to_equal(true)
 
-    it "lowers a lambda literal into a generic class fn(K, K) -> i64 field":
-        val cons = "use lib.boxed.{{Boxed}}\n\nfn main() -> i64:\n    val b = Boxed(key: 10, val_: \"ten\", cmp: \\a, b: a - b)\n    b.key\n"
-        expect(lower_two_modules(cons)).to_equal("")
+    it "lowers a lambda literal into a generic class fn(K, K) -> i64 field with RuntimeValue unboxing":
+        val cons = "use lib.boxed.{{Boxed}}\n\nfn main() -> i64:\n    val b = Boxed(key: 10, val_: \"ten\", cmp: \\a, b: a - b)\n    b.key + b.cmp(10, 4)\n"
+        val (err_text, cons_mir) = lower_two_modules_mir(cons)
+        expect(err_text).to_equal("")
+        expect(mir_has_call_prefix(cons_mir, "rt_value_as_int")).to_equal(true)
+
+    it "adapts a concrete fn(f64, f64) -> i64 function stored into Boxed<f64, text>.cmp":
+        val cons = "use lib.boxed.{{Boxed}}\n\nfn cmp_f64(a: f64, b: f64) -> i64:\n    if a < b: -1 else: 1\n\nfn main() -> i64:\n    val bf = Boxed(key: 2.5, val_: \"two\", cmp: cmp_f64)\n    bf.cmp(2.5, 1.5)\n"
+        val (err_text, cons_mir) = lower_two_modules_mir(cons)
+        expect(err_text).to_equal("")
+        expect(mir_has_call_prefix(cons_mir, "rt_value_as_float")).to_equal(true)
