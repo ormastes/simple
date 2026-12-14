@@ -1,26 +1,8 @@
-# @tag:in-development
-# Tracks: todo 1458 (src/lib + src/os plain-fn self stores -> `me`), bug fn_self_mutation_migration_2026-12-14
-#
-# Pins `ReflinkTable.bump` / `DedupRefcountTable.bump` under the fn-self
-# ruling (2026-12-14): a struct `fn` method's receiver is a value copy, so a
-# refcount bump must be a `me` method to persist. Both `bump`s are still plain
-# `fn` with `self.refs.push(..)` / `self.refs[idx] = ..`; they persist today
-# only because the seed interpreter (`bin/simple test` / `run`) and the
-# lenient native lane do not apply the value-copy rule to them (seed E1052 is
-# skipped under `lenient_types`, memory_check.rs check_self_mutation_in_fn_method).
-#
-# Status today (2026-12-14, seed): the behaviour examples are GREEN (the lenient
-# lanes write back); the declaration example is RED (both bumps are flagged
-# W-FN-SELF-STORE / W-FN-SELF-MUTATOR). Under the ruling, once the exemption
-# flips, the behaviour examples go red too until the site migrates to `me`.
-# Drop the in-development tag when reflink.spl declares `me bump` and the
-# declaration example passes.
-
 use std.io_runtime.{file_read}
-use os.services.nvfs.core.reflink.{ReflinkTable}
+use os.services.nvfs.core.reflink.{ReflinkTable, DedupRefcountTable}
 use compiler.semantics.lint.fn_self_mutation.{check_fn_self_mutation_source}
 
-describe "ReflinkTable.bump under the fn-self ruling":
+describe "NVFS reference count writeback":
     it "persists repeated bumps on a var-bound table":
         var tbl = ReflinkTable.new()
         val r1 = tbl.bump(55)
@@ -32,9 +14,27 @@ describe "ReflinkTable.bump under the fn-self ruling":
 
     it "declares every refcount mutator as `me` (no plain-fn self writes left)":
         val path = "src/os/services/nvfs/core/reflink.spl"
-        val warnings = check_fn_self_mutation_source(path, file_read(path))
-        var bump_sites = 0
-        for w in warnings:
-            if w.method == "bump":
-                bump_sites = bump_sites + 1
-        expect(bump_sites).to_equal(0)
+        val source = file_read(path)
+        expect(source).to_contain("me bump(arena_id:")
+        expect(source).to_contain("me bump(content_hash:")
+        expect(check_fn_self_mutation_source(path, source).len()).to_equal(0)
+
+    it "retains the replacement arena and its decremented count":
+        var tbl = ReflinkTable.new()
+        tbl.bump(55)
+        tbl.replace_arena(55, 71, 3u32)
+        expect(tbl.get(55)).to_equal(1)
+        expect(tbl.get(71)).to_equal(3)
+        expect(tbl.drop(71)).to_equal(false)
+        expect(tbl.get(71)).to_equal(2)
+
+    it "writes back hash increments and removes the last reference":
+        var tbl = DedupRefcountTable.new()
+        val key = [1u8, 2u8]
+        expect(tbl.bump(key)).to_equal(2)
+        expect(tbl.bump(key)).to_equal(3)
+        expect(tbl.dec(key)).to_equal(false)
+        expect(tbl.get(key)).to_equal(2)
+        expect(tbl.dec(key)).to_equal(false)
+        expect(tbl.dec(key)).to_equal(true)
+        expect(tbl.get(key)).to_equal(0)
