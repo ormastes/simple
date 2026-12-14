@@ -78,3 +78,17 @@ the next occurrence.
 ## Related
 - `native_const_type_void_checked_join_host_facade_2026-11-07.md` (same error
   class, native-only, else-less if in loop / early-return enum tail).
+
+## 2026-12-14 rc-74 LLVM wave5 lane1 verification receipt (kept `verification_pending`)
+
+- **Compiler binary:** `simple-bootstrap-1.0.0-rc.74-linux-aarch64/bin/simple` (`da3618d33f3e1bd44482cfab9abe8398bf0c1505`, runtime sha256 `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`).
+- **Workarounds in `src/`:** `0` remaining `@workaround bug=native_const_type_void_unit_tail_if_join_2026-11-13` markers (`lint_entry.spl` and `enum_module_body.spl` retired).
+- **Interpreter specs (`--mode=interpreter`):**
+  - `test/01_unit/compiler/50.mir/native_const_type_void_unit_tail_if_join_spec.spl`: `12/12` PASS.
+  - `test/01_unit/compiler/wa_src_lane3_workarounds_spec.spl`: `7/7` PASS.
+- **Native LLVM `rc-74` repro (`test/fixtures/native_const_void_join/main.spl`):**
+  - Command: `native-build --source src/lib --source test/fixtures/native_const_void_join --entry test/fixtures/native_const_void_join/main.spl --entry-closure --backend llvm`
+  - Result: **FAIL** (`BUILD_EXIT=1`, `0:30.04`, max RSS `473792 kB`). `test.fixtures.native_const_void_join.main` passed codegen, while `test.fixtures.native_const_void_join.unit_decl` failed with:
+    `E-BACKEND-LLVM-CONST-TYPE: integer constant cannot define void; use an explicit MIR Cast for numeric conversion (dest=_56 const_type=i64 value=0) [module=test.fixtures.native_const_void_join.unit_decl function=test.fixtures.native_const_void_join.unit_decl.p1_exact at=:0:0]`
+  - Standalone probe of `v_a_help`, `v_b_decl`, `v_f_two` (without `unit_decl.p1_exact`) passed (`BUILD_EXIT=0`, `0:34.13`, max RSS `501404 kB`; `RUN_EXIT=0`, `0:00.00`, max RSS `1096 kB`, stdout `a1\n\nreset\nf1\nPASS unit_tail_only`).
+- **Disposition:** Kept `verification_pending` because `unit_decl.p1_exact` still fails `E-BACKEND-LLVM-CONST-TYPE` on `rc-74` (note post-`rc-74` MIR join-slot hardening `9857250a0b2` landed 2026-12-13 after `da3618d33f`).

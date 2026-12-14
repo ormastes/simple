@@ -64,3 +64,15 @@ the phase-3 MIR owner (agent a508755bae341480a).
 - **Engine native fixture (`test/01_unit/compiler/mir/comprehension_packed_u8_engine_native.spl`):**
   - Pulls in 563 compiler+lib modules (`--source src/lib --source src/compiler --source test/01_unit/compiler/mir`) and did not complete within the lane time budget on `rc-74` (default per-file pool completed 93/563 MIR shards in 24m; single-process route reached 150/563 HIR modules in 10.7m; `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` / `SIMPLE_FILE_WORKERS=0` failed in 26-44s on `parse-shard` excluded/empty `comprehension_packed_u8_engine_fixture.spl` and MIR admission memory refusal `86333952 kB`).
 - **Disposition:** Kept `verification_pending` until `wa_src_lane3_workarounds_spec.spl` and `comprehension_packed_u8_engine_native.spl` both pass.
+
+## 2026-12-14 rc-74 LLVM wave5 lane1 follow-up (kept `verification_pending`)
+
+- **Required-gate check:** `test/01_unit/compiler/mir/comprehension_packed_u8_engine_native.spl` is an original required gate from the 2026-11-04 section above (`Engine control: ... must print PASS comprehension-packed-u8-engine`), not a Wave-4 extra check.
+- **Interpreter checks (`--mode=interpreter`):**
+  - `test/01_unit/compiler/mir/comprehension_packed_u8_spec.spl`: `1/1` PASS.
+  - `test/01_unit/compiler/wa_src_lane3_workarounds_spec.spl`: `7/7` PASS (after passing `path` / `""` to `parse_full_frontend`).
+  - `test/01_unit/compiler/mir/comprehension_packed_u8_engine_native.spl`: `RUN_EXIT=0`, stdout `PASS comprehension-packed-u8-engine`.
+- **Native `rc-74` LLVM (`da3618d33f`, sha256 `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`):**
+  - `test/fixtures/native/comprehension_packed_u8/main.spl` (`--source src/lib --entry-closure --backend llvm`): `BUILD_EXIT=0` (`1:17.31`, max RSS `622316 kB`), `RUN_EXIT=0` (`0:00.00`, max RSS `1120 kB`), stdout `PASS comprehension_packed_u8 65,66`.
+  - `test/01_unit/compiler/mir/comprehension_packed_u8_engine_native.spl` (`--source src/lib --source src/compiler --source test/01_unit/compiler/mir --entry-closure --backend llvm`, `timeout 300s`): **TIMED OUT** (`exit=124` at 5m0s; 563-module compiler graph completed `mir_done=6`, `codegen_done=5`).
+- **Disposition:** Kept `verification_pending` (`updated_at=2026-12-14`) because the original 2026-11-04 native engine control gate did not complete within 300s on `rc-74`.
