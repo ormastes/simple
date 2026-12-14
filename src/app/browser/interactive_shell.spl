@@ -1110,6 +1110,21 @@ impl BrowserShellSession:
         session._refresh_page_html()
         Ok(session)
 
+    me refresh_page_view():
+        self._refresh_page_html()
+        self.compositor.mark_page_dirty()
+
+    me open_fixture_html(raw_url: text, html: text) -> Result<BrowserFlag, text>:
+        val _ = self.controller.commit_fixture_html(raw_url, html)?
+        self.scroll_y = BrowserScrollOffset(value: 0)
+        self._refresh_page_html()
+        self.compositor.mark_page_dirty()
+        Ok(BrowserFlag.On)
+
+    me select_render_backend(pref: BrowserBackendPreference):
+        self.compositor.backend_preference = pref
+        self.compositor.initialized = BrowserFlag.Off
+
     me _refresh_page_html():
         if self.controller.last_error != "" and self.controller.session.current_url == "about:blank":
             self.page_html = browser_error_page_html(
@@ -1133,12 +1148,13 @@ impl BrowserShellSession:
         val layout = self.current_chrome_layout()
         val cw = layout.content_rect.width.value
         val ch = layout.content_rect.height.value
-        if cw > 0 and ch > 0 and self.controller.live_fetch_enabled == BrowserFlag.On:
+        if cw > 0 and ch > 0 and (self.controller.live_fetch_enabled == BrowserFlag.On or self.controller.session.source_html != ""):
             val probe = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time(
                 self.page_html, cw, ch, 0, self.scroll_y.value, browser_text_input_overlay_empty()
             )
             self.max_scroll_y = BrowserScrollOffset(value: if probe.max_scroll_y > 0: probe.max_scroll_y else: 0)
             self.scroll_y = BrowserScrollOffset(value: probe.resolved_scroll_y)
+            self.controller.set_scroll_offset(self.scroll_y)
         self.tabs_find.sync_active_tab(
             self.controller.session.current_url,
             self.controller.session.current_title,
@@ -1164,6 +1180,7 @@ impl BrowserShellSession:
         if self.max_scroll_y.value >= 0 and next > self.max_scroll_y.value:
             next = self.max_scroll_y.value
         self.scroll_y = BrowserScrollOffset(value: next)
+        self.controller.set_scroll_offset(self.scroll_y)
         self.tabs_find.sync_active_tab(
             self.controller.session.current_url,
             self.controller.session.current_title,
@@ -1218,7 +1235,7 @@ impl BrowserShellSession:
             case BrowserChromeTargetKind.BackButton:
                 val out = self.controller.go_back()
                 if out.rendered == BrowserFlag.On:
-                    self.scroll_y = BrowserScrollOffset(value: 0)
+                    self.scroll_y = self.controller.current_scroll_offset()
                     self.compositor.nav_seq = _bump_rev(self.compositor.nav_seq)
                     self._refresh_page_html()
                     self.compositor.mark_page_dirty()
@@ -1228,7 +1245,7 @@ impl BrowserShellSession:
             case BrowserChromeTargetKind.ForwardButton:
                 val out = self.controller.go_forward()
                 if out.rendered == BrowserFlag.On:
-                    self.scroll_y = BrowserScrollOffset(value: 0)
+                    self.scroll_y = self.controller.current_scroll_offset()
                     self.compositor.nav_seq = _bump_rev(self.compositor.nav_seq)
                     self._refresh_page_html()
                     self.compositor.mark_page_dirty()
@@ -1566,7 +1583,7 @@ impl BrowserShellSession:
         if canon == CANON_LEFT or canon == CANON_BACKSPACE:
             val out = self.controller.go_back()
             if out.rendered == BrowserFlag.On:
-                self.scroll_y = BrowserScrollOffset(value: 0)
+                self.scroll_y = self.controller.current_scroll_offset()
                 self.compositor.nav_seq = _bump_rev(self.compositor.nav_seq)
                 self._refresh_page_html()
                 self.compositor.mark_page_dirty()
@@ -1576,7 +1593,7 @@ impl BrowserShellSession:
         if canon == CANON_RIGHT:
             val out = self.controller.go_forward()
             if out.rendered == BrowserFlag.On:
-                self.scroll_y = BrowserScrollOffset(value: 0)
+                self.scroll_y = self.controller.current_scroll_offset()
                 self.compositor.nav_seq = _bump_rev(self.compositor.nav_seq)
                 self._refresh_page_html()
                 self.compositor.mark_page_dirty()
@@ -1686,7 +1703,11 @@ impl BrowserShellSession:
     me ui_access_act(request: WinTextActionRequest) -> WinTextActionResult:
         val res = self.controller.session.ui_access_act(request)
         if res.ok:
-            if request.action == "click" or request.action == "submit":
+            if request.action == "set_value" or request.action == "type":
+                self.controller.record_form_value(request.target_id, request.text_value)
+                self._refresh_page_html()
+                self.compositor.mark_page_dirty()
+            elif request.action == "click" or request.action == "submit":
                 if self.controller.session.is_loading and self.controller.live_fetch_enabled == BrowserFlag.On:
                     val _ = self.controller.pump_pending_document()
                 self._refresh_page_html()
