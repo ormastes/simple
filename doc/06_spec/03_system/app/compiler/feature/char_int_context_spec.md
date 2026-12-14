@@ -11,7 +11,7 @@
 
 # Char Integer-Context Diagnostic Acceptance Specification
 
-Acceptance slice of the ADR-005 char integer-context diagnostic (`W-CHAR-INT-CONTEXT` / `E-CHAR-INT-CONTEXT`) for compiler maintainers and library authors. `text[i]` yields a `char`; a char has no implicit integer value. Scenarios CI-ACC-01 to CI-ACC-05 lower small programs through the real frontend and HIR lowering and inspect the reported diagnostics: the silent-zero shapes (`s[i].to_i64()`, `h * 31 + s[i]`) are reported, the explicit forms (`.ord()`, `as i64`, `char_code_at`, `byte_at`) are not, the error mode is fatal, and the default mode stays `warn` until the ADR-005 Phase 3 gate opens.
+Acceptance slice of the ADR-005 char integer-context diagnostic (`W-CHAR-INT-CONTEXT` / `E-CHAR-INT-CONTEXT`) for compiler maintainers and library authors. `text[i]` yields a `char`; a char has no implicit integer value. Scenarios CI-ACC-01 to CI-ACC-05 lower small programs through the real frontend and HIR lowering and inspect the reported diagnostics: the silent-zero shapes (`s[i].to_i64()`, `h * 31 + s[i]`) are reported, the explicit forms (`.ord()`, `as i64`, `char_code_at`, `byte_at`) are not, the error mode is fatal, and the default mode is `error` following the ADR-005 Phase 3 promotion (`TODO 1236`).
 
 ## At a Glance
 
@@ -24,12 +24,12 @@ Acceptance slice of the ADR-005 char integer-context diagnostic (`W-CHAR-INT-CON
 | Bug Record | `doc/08_tracking/bug/text_index_char_int_context_warning_to_error_2026-11-03.md` |
 | Unit Verify TC | `test/01_unit/compiler/hir/char_int_context_spec.spl` |
 | Source | `test/03_system/app/compiler/feature/char_int_context_spec.spl` |
-| Updated | 2026-12-13 |
+| Updated | 2026-12-14 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
 
-`text[i]` yields a `char`. Arithmetic on it (`h * 31 + s[i]`, `c + 1`) and integer-parse conversions (`s[0].to_i64()`, `s[0].to_u8()`) silently evaluate to zero if treated as integers. HIR lowering diagnoses these shapes as `W-CHAR-INT-CONTEXT` in `warn` mode (current Stage I default) or fatal `E-CHAR-INT-CONTEXT` under `SIMPLE_CHAR_INT_CONTEXT=error` or `SIMPLE_SAFETY_PROFILE=critical|verified`. Explicit conversions (`.ord()`, `as i64`, `char_code_at`, `byte_at`) and text slice concatenation (`s[0..2] + "x"`) remain silent in error mode.
+`text[i]` yields a `char`. Arithmetic on it (`h * 31 + s[i]`, `c + 1`) and integer-parse conversions (`s[0].to_i64()`, `s[0].to_u8()`) silently evaluate to zero if treated as integers. HIR lowering diagnoses these shapes as fatal `E-CHAR-INT-CONTEXT` by default (promoted after ADR-005 Phase 3 / `TODO 1236`) or as recovered `W-CHAR-INT-CONTEXT` under explicit `SIMPLE_CHAR_INT_CONTEXT=warn` (still forced to error under `SIMPLE_SAFETY_PROFILE=critical|verified`). Explicit conversions (`.ord()`, `as i64`, `char_code_at`, `byte_at`) and text slice concatenation (`s[0..2] + "x"`) remain silent in error mode.
 
 ### Operator Workflow
 
@@ -43,7 +43,7 @@ Each scenario writes a one-function program, lowers it through `parse_full_front
 
 ### Compatibility and Limitations
 
-The default mode is `warn`; bug `text_index_char_int_context_warning_to_error_2026-11-03` tracks the one-line default flip in `ci_default_mode()` (`src/compiler/20.hir/exhaustiveness/char_int_context.spl` line 26) after the ADR-005 Phase 3 receipt passes. CI-ACC-05 pins the current default and must be updated in the flip change (`TODO-F5-FLIP`). Arithmetic `+` is reported only against a known integer, because `+` is also text concatenation.
+The default mode is `error` (promoted in `ci_default_mode()` at `src/compiler/20.hir/exhaustiveness/char_int_context.spl` line 26 after the ADR-005 Phase 3 receipt passed with zero stage3 hits; bug `text_index_char_int_context_warning_to_error_2026-11-03` / `TODO-F5-FLIP`). Explicit `SIMPLE_CHAR_INT_CONTEXT=warn` remains available outside `critical`/`verified` safety profiles. CI-ACC-05 pins the promoted `error` default and overrides. Arithmetic `+` is reported only against a known integer, because `+` is also text concatenation.
 
 ### Verification Guidance and Troubleshooting
 
@@ -154,28 +154,30 @@ expect(ci_message("error", 2, 13, "to_i64")).to_contain("help: use `.ord()`")
 
 </details>
 
-#### CI-ACC-05 keeps the default at warn until the ADR-005 gate opens
+#### CI-ACC-05 enforces error by default after ADR-005 Phase 3 promotion
 
 - lower with the mode unset
-   - Expected: `char_int_report_count("    val x = s[i].to_i64()\n", "", false)` equals `1`
-   - Expected: `char_int_report_count("    val x = s[i].to_i64()\n", "", true)` equals `0`
-- check the single switch point
-   - Expected: `ci_default_mode()` equals `warn`
-   - Expected: `ci_mode_resolve("", "critical")` equals `error`
+   - Expected: `char_int_report_count("    val x = s[i].to_i64()\n", "", true)` equals `1`
+   - Expected: `char_int_report_count("    val x = s[i].to_i64()\n", "", false)` equals `0`
+- check the single switch point and overrides
+   - Expected: `ci_default_mode()` equals `error`
+   - Expected: `ci_mode_resolve("warn", "")` equals `warn`
+   - Expected: `ci_mode_resolve("warn", "critical")` equals `error`
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 7 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 step("lower with the mode unset")
-expect(char_int_report_count("    val x = s[i].to_i64()\n", "", false)).to_equal(1)
-expect(char_int_report_count("    val x = s[i].to_i64()\n", "", true)).to_equal(0)
-step("check the single switch point")
-expect(ci_default_mode()).to_equal("warn")
-expect(ci_mode_resolve("", "critical")).to_equal("error")
+expect(char_int_report_count("    val x = s[i].to_i64()\n", "", true)).to_equal(1)
+expect(char_int_report_count("    val x = s[i].to_i64()\n", "", false)).to_equal(0)
+step("check the single switch point and overrides")
+expect(ci_default_mode()).to_equal("error")
+expect(ci_mode_resolve("warn", "")).to_equal("warn")
+expect(ci_mode_resolve("warn", "critical")).to_equal("error")
 ```
 
 </details>
