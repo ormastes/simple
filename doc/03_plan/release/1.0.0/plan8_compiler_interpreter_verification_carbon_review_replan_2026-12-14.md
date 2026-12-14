@@ -85,3 +85,12 @@
 | **P8-W5** | `w5-lean4-proofs-axiom-audit-20261214` | Extend `src/verification/*` for `L-FE-01..L-CACHE-01`, live `Lake`/`Lean 4.30.0`, `#print axioms` (`0 sorryAx`), mutant rejection | None (verification packages only) | `lake build` + `#print axioms` + mutant rejection integration spec PASS, PR merged |
 | **P8-W6** | `w6-tla-models-fv2-bindings-20261214` | `spec/tla/*` (`TLA-01..12`), guard-mutant traces, `TlaActionMappingV1` replay, truthful `ToolUnavailable`, FV2 SDN sidecars | None / `app/verify` | TLA structural/replay & FV2 binding specs PASS, PR merged |
 | **P8-W7** | `w7-tracker-reconcile-final-receipts-20261214` | Reconcile §2.1 shards/TODOs, mandatory repo audits & MCP smoke, Completion Report & Plan 8 checklist update, main sync | None | All gates PASS, PR merged, `C:\dev\simple` synced (`0 0`), worktree removed |
+
+
+---
+
+## Execution Completion Note — 2026-12-14 (`P8-W0`–`P8-W7`)
+
+- **Merged waves (`origin/release/1.0.0`):** `P8-W0` (`#17185`), `P8-W1` (`#17201`), `P8-W2` (`#17227`), `P8-W3` (`#17235`), `P8-W4` (`#17240`), `P8-W5` (`#17243`), `P8-W6` (`#17248`), finalized by `P8-W7`.
+- **Carbon status:** `compiler_hir`, `compiler_mir`, `compiler_driver`, and `simple_nogc_sync_mut` bumped and `config/build/carbon_lib_packs.sdn` resealed (`xxh3_713de9935a2a5672`; `16 packs, 0 version_bump_required`).
+- **Open external/deferred items:** `P4-artifact-pending` (`rc.71` stale CLI) and live JVM TLC execution (`ToolUnavailable` exit `2` on Windows host without Java/`tla2tools.jar`). See [completion report](../../../09_report/compiler_interpreter_verification_completion_2026-12-14.md).
