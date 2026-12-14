@@ -359,6 +359,7 @@ fn start_delayed_backpressure_wait(
 
 // Call while holding STATE. The observer captures its ticket before it
 // announces that it is about to lock STATE for its native fence query.
+#[cfg(test)]
 fn start_poll_before_fence_query(session: i64, token: i64) -> std::thread::JoinHandle<i64> {
     let (querying, query) = std::sync::mpsc::channel();
     let observer = std::thread::spawn(move || {

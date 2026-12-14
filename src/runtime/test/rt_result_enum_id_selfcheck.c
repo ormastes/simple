@@ -2,7 +2,7 @@
  * from rt_result_ok/err). A user enum's declared index is 0/1 for its first
  * two variants, so an erased `?` (expected id 0, Err index 1) must not treat
  * it as Err, and the Result readers must accept the C id 2.
- * Build like check_enum_mixed_owner.sh: runtime runtime_native runtime_memory
+ * Build like check_enum_mixed_owner.shs: runtime runtime_native runtime_memory
  * runtime_memtrack objects + this file, -Wl,--allow-multiple-definition. */
 #include <stdio.h>
 #include <stdint.h>

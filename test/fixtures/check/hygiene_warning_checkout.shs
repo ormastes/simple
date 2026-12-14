@@ -1,0 +1,47 @@
+#!/bin/sh
+# The release tree contains unrelated violations. Exercise the real guard
+# in clean committed snapshots with exactly one historical fingerprint.
+set -eu
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR NUMBERED_ARTIFACT_BASE_REF
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+repo=$tmp/source
+guard=scripts/check/check-repo-hygiene.shs
+for file in "$guard" scripts/check/check-live-kms-security-workflow.shs \
+    scripts/check-workspace-root-guard.shs scripts/audit/numbered-artifact-guard.shs \
+    scripts/lib/host.shs .github/workflows/live-kms-security.yml; do
+    mkdir -p "$repo/$(dirname "$file")"
+    cp "$file" "$repo/$file"
+done
+cd "$repo"
+git init -q
+echo "## Root Files" >FILE.md
+for entry in FILE.md src scripts .github historical.sh; do
+    printf '| `%s` | fixture |\n' "$entry"
+done >>FILE.md
+git config user.name fixture
+git config user.email fixture@example.com
+mkdir -p src/lib/common/example doc/09_report
+echo '# sample' >src/lib/common/example/source.spl
+echo '# fixture' >historical.sh
+printf 'file:%s  ./historical.sh\n' "$(sha256sum historical.sh | cut -d' ' -f1)" >scripts/check/repo_hygiene_forbidden_extensions_baseline.txt
+snapshot() {
+    git add -A
+    git -c core.hooksPath=/dev/null -c commit.gpgSign=false commit -qm "$1"
+    test -z "$(git status --porcelain)"
+    rc=0
+    sh "$guard" >"$tmp/result" 2>&1 || rc=$?
+    if [ "$rc" -ne "$2" ] || ! grep -Fq "$3" "$tmp/result"; then
+        cat "$tmp/result" >&2
+        exit 1
+    fi
+}
+snapshot exact 0 'Warnings:   1'
+grep -Fq 'Violations: 0' "$tmp/result"
+echo '# edited' >>historical.sh
+snapshot modified 1 'new or modified forbidden-extension file: ./historical.sh'
+grep -q 'stale forbidden-extension baseline row' "$tmp/result"
+rm historical.sh
+snapshot deleted 1 'stale forbidden-extension baseline row'
+echo 'PASS 3 clean checkout fingerprint cases'

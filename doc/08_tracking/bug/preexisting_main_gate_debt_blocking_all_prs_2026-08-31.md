@@ -184,3 +184,7 @@ main-gate debt ledger; bookkeeping record, not a per-lane fix.
 
 - Verified `sh scripts/check/check-context-pack-reduces.shs`: selftest `4/4` passed (whole-tree scan exited `2` in worktree lacking `bin/simple`).
 - Repo-hygiene forbidden-extension debt remains `open`.
+
+## Release update 2026-12-14
+
+[Hygiene investigation](../../10_metrics/tracking/repo_hygiene_17064.md) separates five stale fingerprints from changed files. Three clean Git snapshots verified warning and failure behavior. The gate remains open with 219 forbidden files and one changed-path audit failure. TODOs 1286 and 1287 track those repairs.

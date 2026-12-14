@@ -37,7 +37,7 @@ the legacy hosted fallback policy remain owned by each generated wrapper.
 | gemini-ui-design | Google Gemini CLI | Step 3 | TUI/GUI mockup design generation | New |
 
 **Plugin location:** `tools/claude-plugin/<plugin-name>/`
-**Build:** `tools/claude-plugin/<plugin-name>/build.sh`
+**Build:** `tools/claude-plugin/<plugin-name>/build.shs`
 
 ## Cooperative Pipeline
 
