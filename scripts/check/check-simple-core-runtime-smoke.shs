@@ -169,6 +169,37 @@ scope_reuse_digest() (
     printf 'simple_core_scope_reuse_%s_sha256=%s\n' "$1" "$digest"
 )
 
+# Read once and check the tool exit status before filtering. Undefined
+# references do not supply an ABI owner. Preserve source underscores on
+# ELF and COFF, dropping only the additional Mach-O external prefix.
+read_archive_definitions() (
+    if command -v llvm-nm >/dev/null 2>&1; then
+        listing=$(llvm-nm -g --defined-only "$1") || exit 2
+    else
+        listing=$(nm -g "$1") || exit 2
+    fi
+    printf '%s\n' "$listing" | awk -v host="$(uname -s)" '
+        NF >= 3 && $(NF-2) ~ /^[[:xdigit:]]+$/ && $(NF-1) != "U" {
+            if (host == "Darwin") sub(/^_/, "", $NF)
+            print $NF
+        }'
+)
+
+read_archive_index() (
+    listing=$(llvm-nm --print-armap "$1") || exit 2
+    printf '%s\n' "$listing" | awk -v host="$(uname -s)" '
+        /^Archive map/ { in_map=1; next }
+        !NF { in_map=0 }
+        in_map && $2 == "in" {
+            if (host == "Darwin") sub(/^_/, "", $1)
+            print $1
+        }'
+)
+
+archive_has_symbol() {
+    printf '%s\n' "$archive_definitions" | grep -Fqx -- "$1"
+}
+
 scrs_selftest() {
     st_dir="$(mktemp -d)"
     trap 'rm -rf "$st_dir"' EXIT HUP INT TERM
@@ -202,6 +233,25 @@ scrs_selftest() {
     fi
     "$st_cc" -c -o "$st_dir/clean.o" "$st_dir/clean.c" >/dev/null 2>&1
     st_case "clean-object-passes" 0 "$st_dir/clean.o"
+
+    # An unresolved atomic call is not a definition. The forbidden entry
+    # aggregator has two real leading underscores in its ABI name.
+    cat >"$st_dir/atomic.c" <<'EOF'
+extern int rt_atomic_int_load(void);
+int __simple_call_module_inits(void) { return rt_atomic_int_load(); }
+EOF
+    "$st_cc" -c "$st_dir/atomic.c" -o "$st_dir/atomic.o"
+    ar rcs "$st_dir/atomic.a" "$st_dir/atomic.o"
+    archive_definitions=$(read_archive_definitions "$st_dir/atomic.a")
+    st_checked=$((st_checked + 1))
+    if archive_has_symbol __simple_call_module_inits &&
+       ! archive_has_symbol rt_atomic_int_load &&
+       ! archive_has_symbol simple_call_module_inits; then
+        echo "selftest ok: archive-owners-and-entry-init"
+    else
+        echo "selftest FAIL: archive-owners-and-entry-init"
+        st_fail=$((st_fail + 1))
+    fi
 
     # (1) Reproducing fixture for the defect class: tools unavailable. The old
     #     code returned a CLEAN verdict here on marker-bearing input.
@@ -440,23 +490,19 @@ else
     exit 1
 fi
 
-archive_has_symbol() {
-    # Apple nm has no GNU --defined-only flag and prefixes external symbols
-    # with an underscore.  Compare the final field after normalizing that
-    # platform prefix so this gate proves every required ABI owner on both
-    # macOS and GNU hosts.
-    nm -g "$CORE_ARCHIVE" 2>/dev/null |
-        awk '{print $NF}' |
-        sed 's/^_//' |
-        rg -q -x "$1"
+archive_definitions=$(read_archive_definitions "$CORE_ARCHIVE") || {
+    echo "simple_core_archive_complete=unknown"
+    echo "error=archive_symbol_scan_failed:$CORE_ARCHIVE"
+    exit 2
 }
 
-for required_symbol in \
+archive_required_symbols="\
     rt_string_replace rt_to_string rt_array_new rt_array_extend_i64 rt_math_sqrt stdin_read_char \
     rt_atexit_check rt_signal_check rt_thread_sleep \
     rt_atomic_int_new rt_atomic_int_load rt_atomic_int_compare_exchange \
     rt_process_spawn_async rt_process_spawn_guarded rt_process_wait rt_process_is_running rt_process_kill \
-    spl_thread_cpu_count text_dot_from_char_code rt_char_from_code rt_u32s_from_raw; do
+    spl_thread_cpu_count text_dot_from_char_code rt_char_from_code rt_u32s_from_raw"
+for required_symbol in $archive_required_symbols; do
     if ! archive_has_symbol "$required_symbol"; then
         echo "simple_core_archive_complete=false"
         echo "error=missing_required_symbol:$required_symbol"
@@ -471,32 +517,24 @@ done
 # See doc/08_tracking/bug/simple_core_archive_missing_rt_slice_text_bytes_2026-11-22.md
 CORE_REQUIRED_SOURCE="$ROOT_DIR/src/compiler_rust/common/src/runtime_symbols.rs"
 core_required_symbols="$(awk '/pub const CORE_REQUIRED_RUNTIME_SYMBOLS/{f=1;next} f&&/^\];/{exit} f' "$CORE_REQUIRED_SOURCE" 2>/dev/null |
-    grep -oE '"[A-Za-z0-9_]+"' | tr -d '"' | sed 's/^_*//' | sort -u)"
+    grep -oE '"[A-Za-z0-9_]+"' | tr -d '"' | sort -u)"
 if [ -z "$core_required_symbols" ]; then
     echo "simple_core_archive_complete=unknown"
     echo "error=core_required_symbol_list_unreadable:$CORE_REQUIRED_SOURCE"
     exit 2
 fi
 core_required_symbols="$core_required_symbols rt_mutex_new rt_mutex_lock rt_mutex_try_lock rt_mutex_unlock"
-# Same normalisation as the seed's archive_defined_symbols/runtime_archive_has_core_required_symbols:
-# strip ALL leading underscores on both sides (`__simple_runtime_init` is required as-is).
-# Defined entries only (undefined `U` lines have no address field), and the
-# archive symbol index must list the name, which is what the linker consults.
-# Use llvm-nm when present: GNU nm shows a COFF weak-external definition as an
-# address-less `w` line, indistinguishable from an undefined weak reference.
-if command -v llvm-nm >/dev/null 2>&1; then
-    core_defined_symbols="$(llvm-nm -g --defined-only "$CORE_ARCHIVE" 2>/dev/null | awk 'NF >= 3 {print $NF}' | sed 's/^_*//' | sort -u)"
-else
-    core_defined_symbols="$(nm -g "$CORE_ARCHIVE" 2>/dev/null | awk 'NF >= 3 {print $NF}' | sed 's/^_*//' | sort -u)"
-fi
-# llvm-nm prints the index as "Archive map" / "<sym> in <member>"; other nm
-# flavours (or none) leave this empty and the index check is skipped.
+# Check the exact names a linker can pull, including weak COFF owners.
 core_indexed_symbols=""
 if command -v llvm-nm >/dev/null 2>&1; then
-    core_indexed_symbols="$(llvm-nm --print-armap "$CORE_ARCHIVE" 2>/dev/null | sed -n '/^Archive map/,/^$/p' | awk 'NF >= 3 {print $1}' | sed 's/^_*//' | sort -u)"
+    if ! core_indexed_symbols=$(read_archive_index "$CORE_ARCHIVE") || [ -z "$core_indexed_symbols" ]; then
+        echo "simple_core_archive_complete=unknown"
+        echo "error=archive_index_unreadable:$CORE_ARCHIVE"
+        exit 2
+    fi
 fi
-for required_symbol in $core_required_symbols rt_string_unscoped rt_string_release_fresh rt_interp_cstr rt_string_char_count rt_text_eq_any rt_println rt_strlen rt_stdin_read_line rt_trap_div_zero; do
-    if ! printf '%s\n' "$core_defined_symbols" | grep -qx -- "$required_symbol"; then
+for required_symbol in $archive_required_symbols $core_required_symbols rt_string_unscoped rt_string_release_fresh rt_interp_cstr rt_string_char_count rt_text_eq_any rt_println rt_strlen rt_stdin_read_line rt_trap_div_zero; do
+    if ! archive_has_symbol "$required_symbol"; then
         echo "simple_core_archive_complete=false"
         echo "error=missing_core_required_symbol:$required_symbol"
         exit 1
