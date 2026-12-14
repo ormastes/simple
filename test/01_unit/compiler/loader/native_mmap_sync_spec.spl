@@ -1,0 +1,32 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{cwd, dir_remove, file_delete, file_write_bytes}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.sffi.platform.{platform_name_raw}
+use compiler.loader.smf_mmap_native.{MAP_PRIVATE, PROT_READ, native_mmap_file,
+    native_mlock, native_msync, native_msync_flags_for_v1, native_munlock, native_munmap}
+
+fn verify_linux_mapped_sync():
+    val root = secure_temp_dir(cwd(), "loader-msync-").unwrap()
+    val path = root + "/mapped"
+    expect(file_write_bytes(path, [65u8])).to_equal(true)
+    val mapped = native_mmap_file(path, PROT_READ, MAP_PRIVATE, 0, 1)
+    expect(mapped[0]).to_be_greater_than(0)
+    # Linux rejects MS_INVALIDATE on locked pages. A synchronous flush of
+    # the same mapping works and distinguishes the previously swapped flags.
+    unsafe(capabilities: [raw_ptr]):
+        expect(native_mlock(mapped[0], mapped[1])).to_equal(true)
+        expect(native_msync(mapped[0], mapped[1], false)).to_equal(true)
+        expect(native_munlock(mapped[0], mapped[1])).to_equal(true)
+        expect(native_munmap(mapped[0], mapped[1])).to_equal(true)
+    expect(file_delete(path)).to_equal(true)
+    expect(dir_remove(root, false)).to_equal(true)
+
+describe "loader mapping synchronization":
+    it "selects Linux MS_SYNC and preserves the other host flag selections":
+        expect(native_msync_flags_for_v1("linux", false)).to_equal(4)
+        expect(native_msync_flags_for_v1("linux", true)).to_equal(1)
+        for host in ["windows", "macos", "freebsd", "openbsd", "netbsd", "solaris", "illumos", "simpleos"]:
+            expect(native_msync_flags_for_v1(host, false)).to_equal(2)
+            expect(native_msync_flags_for_v1(host, true)).to_equal(1)
+        if platform_name_raw() == "linux":
+            verify_linux_mapped_sync()
