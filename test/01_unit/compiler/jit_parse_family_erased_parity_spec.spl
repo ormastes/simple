@@ -14,7 +14,8 @@ erased `relay(x)`, `match x: Some(v)`, and `??`.
 interpreter. Set `SIMPLE_BIN` (or `SIMPLE_BINARY`) to target a binary.
 """
 use std.spec
-use std.io_runtime.{process_run, file_write, dir_create_all, env_get, env_set_process, env_remove_process, file_exists}
+use std.io_runtime.{env_get, file_exists, getpid, file_delete}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe}
 
 val FIXTURE = """fn erased_text(x) -> text:
     "{x}"
@@ -96,48 +97,20 @@ fn _temp_dir() -> text:
             return v
     "/tmp"
 
-fn fixture_file() -> text:
-    val dir = _temp_dir() + "/simple-spec-parse-erased-parity"
-    dir_create_all(dir)
-    val path = dir + "/parse_erased_parity.spl"
-    assert_true(file_write(path, FIXTURE))
-    path
-
-fn _restore_env(key: text, prev: text):
-    if prev != "":
-        env_set_process(key, prev)
-    else:
-        env_remove_process(key)
-
-fn run_mode(mode: text) -> (text, i64):
-    val path = fixture_file()
-    val prev_mode = env_get("SIMPLE_EXECUTION_MODE")
-    val prev_strict = env_get("SIMPLE_JIT_STRICT")
-    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING")
-    val prev_to = env_get("SIMPLE_TIMEOUT_SECONDS")
-    env_set_process("SIMPLE_EXECUTION_MODE", mode)
-    if mode == "jit":
-        env_set_process("SIMPLE_JIT_STRICT", "1")
-    env_set_process("SIMPLE_RUST_SEED_WARNING", "0")
-    env_set_process("SIMPLE_TIMEOUT_SECONDS", "0")
-    val ran = process_run(simple_binary(), ["run", path])
-    _restore_env("SIMPLE_EXECUTION_MODE", prev_mode)
-    _restore_env("SIMPLE_JIT_STRICT", prev_strict)
-    _restore_env("SIMPLE_RUST_SEED_WARNING", prev_warn)
-    _restore_env("SIMPLE_TIMEOUT_SECONDS", prev_to)
-    (ran[0].trim(), ran[2])
+fn run_mode(mode: text) -> text:
+    val path = _temp_dir() + "/simple-parse-erased-parity-{getpid()}-{mode}.spl"
+    val result = run_bounded_backend_probe(simple_binary(), path, FIXTURE, mode)
+    val _ = file_delete(path)
+    result.trim()
 
 describe "parse_* family erased boundary and pattern parity":
-    it "matches interpreter output in strict JIT mode across all parse_* variants":
-        val (interp_out, interp_rc) = run_mode("interpreter")
-        val (jit_out, jit_rc) = run_mode("jit")
-        assert_equal(interp_rc, 0)
-        assert_equal(jit_rc, 0)
+    it "matches interpreter output in verified JIT mode across all parse_* variants":
+        val interp_out = run_mode("interpreter")
+        val jit_out = run_mode("jit")
         assert_equal(jit_out, interp_out)
 
     it "renders Option::Some / Option::None through erased_text and relay under JIT":
-        val (jit_out, jit_rc) = run_mode("jit")
-        assert_equal(jit_rc, 0)
+        val jit_out = run_mode("jit")
         expect(jit_out).to_contain("et_int=Option::Some(3)|Option::Some(12)|Option::None")
         expect(jit_out).to_contain("et_i32=Option::Some(12)|Option::None")
         expect(jit_out).to_contain("et_i64=Option::Some(12)|Option::None")
@@ -148,8 +121,7 @@ describe "parse_* family erased boundary and pattern parity":
         expect(jit_out).to_contain("relay_safe=Option::Some(3.5)|Option::None")
 
     it "binds match Some(v) and ?? coalesce values identically under JIT":
-        val (jit_out, jit_rc) = run_mode("jit")
-        assert_equal(jit_rc, 0)
+        val jit_out = run_mode("jit")
         expect(jit_out).to_contain("match_int=103|112|-1|112|112|-1")
         expect(jit_out).to_contain("match_flt=flt:3.0|flt:none|flt:12.0|flt:3.5|flt:none")
         expect(jit_out).to_contain("coalesce=3|12|-9|12|12|3.0|-1.0|12.0|3.5|-1.0")

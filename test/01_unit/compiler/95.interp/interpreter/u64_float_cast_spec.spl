@@ -7,22 +7,20 @@
 # -9223372036854775808.0 for `2^63`.
 use std.spec.{describe, it, expect}
 use std.spec.step
-use std.io_runtime.{write_file, file_exists, env_get, env_set_process}
+use std.io_runtime.{file_exists, env_get, getpid, file_delete}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
-use app.io.process_ops.{process_run_timeout}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe}
 
 fn binary() -> text:
     val env_bin = env_get("SIMPLE_BINARY") ?? ""
     if env_bin != "": return env_bin
     if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
 
-fn run_src(tag: text, src: text, mode: text) -> (text, i64):
-    val file = get_temp_dir().replace("\\", "/") + "/u64_float_cast_" + tag + ".spl"
-    val _w = write_file(file, src)
-    val _e = env_set_process("SIMPLE_EXECUTION_MODE", mode)
-    val (out, err, rc) = process_run_timeout(binary(), [file], 300000)
-    val _r = env_set_process("SIMPLE_EXECUTION_MODE", "")
-    (out + err, rc)
+fn run_src(mode: text) -> text:
+    val path = get_temp_dir().replace("\\", "/") + "/u64_float_cast_{getpid()}_{mode}.spl"
+    val result = run_bounded_backend_probe(binary(), path, PROBE, mode)
+    val _ = file_delete(path)
+    result
 
 fn u2f32(u: u64) -> f32:
     u as f32
@@ -42,8 +40,7 @@ val PROBE = "fn u2f32(u: u64) -> f32:\n" +
     "    print(u2f64(umax) == 18446744073709551616.0)\n" +
     "    print((umax as f32) == 18446744073709551616.0 as f32)\n" +
     "    print((u2f32(high) as f64) == 9223372036854775808.0)\n" +
-    "    print((umax as i64) == -1)\n" +
-    "main()\n"
+    "    print((umax as i64) == -1)\n"
 
 describe "u64 to float casts use the unsigned magnitude":
     it "converts u64::MAX and 2^63 to positive f64 and f32 values":
@@ -68,8 +65,8 @@ describe "interpreter and JIT agree on u64 to float casts":
     it "prints identical boolean results under both execution modes":
         # @req REQ-SSPEC-UNIT
         step("prints identical boolean results under both execution modes")
-        val (oi, rci) = run_src("p", PROBE, "interpreter")
-        val (oj, rcj) = run_src("p", PROBE, "jit")
-        expect(rci).to_equal(0)
-        expect(rcj).to_equal(0)
-        expect(oi).to_equal(oj)
+        val interp = run_src("interpreter")
+        val jit = run_src("jit")
+        expect(interp.split("true").len()).to_equal(7)
+        expect(interp.replace("true", "").trim()).to_equal("")
+        expect(jit).to_equal(interp)
