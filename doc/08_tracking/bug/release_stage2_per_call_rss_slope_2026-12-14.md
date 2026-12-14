@@ -123,6 +123,50 @@ The fix, on `work/sub4-call-rss-20261214`:
 Semantics are unchanged: the inline form computes exactly what
 `interp_copyout_param_eligible` computes.
 
+### Stage 2 verification of the fix (build 1, `c2f204db13d`, base release `91d371ef06f`)
+
+`~/.claude/handover/sub4-20261213/stage2_callrss_c2f204db13d9`, measured in
+`callrss_measure_c2f204db13d9/`:
+
+- **Allocations per call:** (28,781,178 − 10,781,102) / 40k = **450**, against
+  440 on 648069e and 549 on the control. Malloc'd bytes are 34 KB/call
+  (648069e: 33.7).
+- **Attribution:** `interp_copyout_param_eligible` and `copyout_computed_index`
+  no longer appear among the sampled allocation sites.
+- **Peak KiB at 10k/20k/30k/40k/60k/80k calls:**
+  794,508 / 1,003,636 / 1,244,240 / 1,774,744 / 2,283,592 / 3,351,448.
+  - That is **37.4 KB/call** averaged over 10k to 80k (648069e: 39.5;
+    control: 43.6).
+  - 80k calls peak at 3.35 GB (control: 6.29 GB).
+- **Intercept:** the 643 KB pack copies are gone. The 20k peak is 1.0 GB, as
+  on 648069e (control: 3.69 GB).
+- **Specs on this Stage 2 binary:**
+  - `interpreter_mut_param_copyout_direct_spec` passes 2/2.
+  - `interpreter_mut_param_copyout_spec` and
+    `..._alias_structured_spec` cannot run on any Stage 2 binary built from
+    base `91d371ef06f`. It fails to parse its own
+    `interpreter_control.spl:1906` (`if val (method, owner) = ...`, from
+    `76708040e78`); that is gone from the release tip.
+- **Specs on the seed:** with the fix they pass 61/61 and 3/3, and
+  `interpreter_me_receiver_copyback_direct_spec` passes 5/5.
+
+### Same class, second pass (`interp_copyout_prepin_needed`)
+
+Build 1 still showed two more release-only entry-copy sites:
+
+- `interp_copyout_prepin_needed`, about 8 allocations per call;
+- `copyout_prepin_expr`, about 5 per call. It is called for every method
+  receiver (`xs.len()`).
+
+`interp_copyout_prepin_needed` returns false for anything but a Field/Index
+chain. So each of the five `copyout_prepin_expr` call sites is now gated by
+the leaf `interp_copyout_pin_candidate`, with the same result and no entry
+copy.
+
+Ratchet: `test/05_perf/compiler/interp_call_rss/interp_call_rss_slope_spec.spl`.
+It checks the peak-RSS slope from 10k to 80k calls against 41,000 B/call.
+That budget is a ratchet at the measured value, not the 2 KB target.
+
 ## Baseline, still open
 
 About **52%** of 648069e's per-call allocations are entry copies in function
