@@ -18,6 +18,7 @@ use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_unsigned, interp_trace_enabled, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
 use compiler.backend.interpreter_places.{interp_string_segments}
+use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
 use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
@@ -1314,6 +1315,7 @@ impl InterpreterBackendImpl:
                         case Value.String(t):
                             match method_name:
                                 case "contains": return Ok(backend_value_bool_v1(s.contains(t)))
+                                case "count": return Ok(backend_value_int_v1(text_count_non_overlapping(s, t)))
                                 case "starts_with": return Ok(backend_value_bool_v1(s.starts_with(t)))
                                 case "ends_with":
                                     # bug=pin_ends_with_i64_bool_arg_2026-11-21: the frozen native Phase 2
@@ -1882,6 +1884,19 @@ impl InterpreterBackendImpl:
         # enum's NamedVar, which evaluates to a function value (TODO 1007).
         match recv:
             case Value.Function(_):
+                if method_name == "from_char_code" and a.len() == 1:
+                    var recv_name = ""
+                    match receiver.kind:
+                        case HirExprKind.NamedVar(_, rn): recv_name = rn
+                        case HirExprKind.Var(rs): recv_name = resolve_sym_name(rs, ctx)
+                        case _: ()
+                    if recv_name == "text":
+                        match a[0]:
+                            case Value.Int(code):
+                                val ch = if code < 0 or code > 0x10FFFF or (code >= 0xD800 and code <= 0xDFFF): char_from_code_inline(0) else: char_from_code_inline(code)
+                                return Ok(backend_value_string_v1(ch))
+                            case _:
+                                return Err(BackendError.type_error("text.from_char_code expects one integer code point", Some(span)))
                 if val built = interp_generic_enum_ctor_value(receiver, method_name, args, a, ctx):
                     return Ok(built)
             case _: ()

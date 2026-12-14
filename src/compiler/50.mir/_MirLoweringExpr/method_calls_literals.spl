@@ -3919,7 +3919,9 @@ impl MirLowering:
             method == "to_lower" or method == "to_upper" or method == "split" or
             method == "rpartition" or method == "slice" or method == "substring" or
             method == "replace" or method == "rfind" or method == "find" or method == "index_of" or
-            method == "contains" or mir_text_parse_float_alias_v1(method) or
+            method == "contains" or
+            (method == "count" and args.len() == 1 and resolution_is_unresolved and static_receiver_name == "") or
+            mir_text_parse_float_alias_v1(method) or
             method == "upper" or method == "chars" or method == "to_float" or
             method == "to_f64" or method == "to_f32" or
             method == "split_lines" or method == "lines" or
@@ -4505,6 +4507,38 @@ impl MirLowering:
                 self.remember_local_hir_type(length.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 2, 0)
                 return length
             return text_local
+
+        if method == "count" and args.len() == 1 and text_builtin_resolution_allowed and resolution_is_unresolved and static_receiver_name == "" and not predicate_has_custom_owner:
+            val count_receiver = if has_prelowered_method_receiver: prelowered_method_receiver else: self.lower_expr(receiver)
+            val count_needle = self.lower_expr(args[0].value)
+            if not self.local_is_str(count_needle) and not self.local_hir_type_is_str(count_needle):
+                self.error_fatal("text.count requires a text needle", Some(args[0].value.span))
+                var b_invalid_count = self.builder
+                val invalid_count = b_invalid_count.emit_const_int(0)
+                self.builder = b_invalid_count
+                return invalid_count
+            val count_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_string_count"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val count_len_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_string_len"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_count = self.builder
+            val counted_text = b_count.emit_bitcast(mir_operand_copy(count_receiver), MirType.i64())
+            val counted_needle = b_count.emit_bitcast(mir_operand_copy(count_needle), MirType.i64())
+            val matches = b_count.emit_call_value(count_op, [mir_operand_copy(counted_text), mir_operand_copy(counted_needle)], MirType.i64())
+            val needle_width = b_count.emit_call_value(count_len_op, [mir_operand_copy(counted_needle)], MirType.i64())
+            val zero = b_count.emit_const_int(0)
+            val is_empty_needle = b_count.emit_binop(MirBinOp.Eq, mir_operand_copy(needle_width), mir_operand_copy(zero), MirType.bool())
+            # The runtime counts code points for an empty needle. The text
+            # method counts the extra boundary after the last code point.
+            val extra_boundary = b_count.emit_cast(mir_operand_copy(is_empty_needle), MirType.i64())
+            val count_result = b_count.emit_binop(MirBinOp.Add, mir_operand_copy(matches), mir_operand_copy(extra_boundary), MirType.i64())
+            self.builder = b_count
+            self.remember_local_hir_type(count_result.id, HirType(kind: HirTypeKind.Int(64, true), span: receiver.span), 2, 0)
+            return count_result
 
         # Built-in collections implement Len.is_empty() as `self.len() == 0`.
         # The native MIR path already has concrete runtime dispatch for len,
