@@ -322,7 +322,7 @@ const char* rt_file_read_text_at(const char* path, int64_t offset, int64_t size)
 int64_t  rt_file_read_text_at_checked(int64_t path_value, int64_t offset, int64_t size);
 /* Tagged text handles and a raw byte offset. */
 int64_t     rt_file_write_text_at(int64_t path_value, int64_t offset, int64_t data_value);
-int         rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len);
+bool         rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len);
 int         rt_file_fsync_cached(const uint8_t* path_ptr, uint64_t path_len);
 /* Nullable tagged RuntimeValue: nil on failure, owned byte array on success. */
 int64_t     rt_file_mmap_read_bytes(const uint8_t* path_ptr, uint64_t path_len);
@@ -2055,7 +2055,7 @@ int64_t     rt_file_exists_probe_test_seed_counters(int64_t total, int64_t faile
 #endif
 bool         rt_file_is_regular_no_follow(const uint8_t* path_ptr, uint64_t path_len);
 int         rt_file_is_char_device(const uint8_t* path_ptr, uint64_t path_len);
-int         rt_dir_exists(const uint8_t* path_ptr, uint64_t path_len);
+bool         rt_dir_exists(const uint8_t* path_ptr, uint64_t path_len);
 int         rt_dir_is_real_no_follow(const uint8_t* path_ptr, uint64_t path_len);
 int32_t     rt_win_compare_object_handles(int64_t first, int64_t second);
 /* Encoded byte-array RuntimeValues, not semantic text pointer/length pairs. */
@@ -2088,7 +2088,7 @@ int64_t     rt_shell_exec_tuple(int64_t cmd_value);
 int         rt_file_move(const uint8_t* src_ptr, uint64_t src_len,
                          const uint8_t* dst_ptr, uint64_t dst_len);
 int64_t     rt_file_size(const uint8_t* path_ptr, uint64_t path_len);
-int         rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len);
+bool         rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len);
 int         rt_file_fsync_cached(const uint8_t* path_ptr, uint64_t path_len);
 int         rt_file_sync(const uint8_t* path_ptr, uint64_t path_len);
 int         rt_dir_sync(const uint8_t* path_ptr, uint64_t path_len);

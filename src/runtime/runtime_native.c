@@ -17953,7 +17953,7 @@ SPL_CORE_C_WEAK int64_t rt_remove(int64_t path_value) {
 #endif
 /* fsync worker rt_fsync_path: one body shared with runtime.c. */
 #include "runtime_file_fsync_impl.h"
-SPL_CORE_C_WEAK int rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len) {
+SPL_CORE_C_WEAK bool rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len) {
     char path[RT_TEXT_PATH_MAX];
     if (!rt_text_arg_to_path(path_ptr, path_len, path, sizeof(path))) return 0;
     return rt_fsync_path(path);
@@ -23756,7 +23756,7 @@ int rt_dir_delete(const char* path) {
     return rt_dir_remove_all((const uint8_t*)path, (uint64_t)strlen(path)) ? 1 : 0;
 }
 
-int rt_dir_exists(const uint8_t* path_ptr, uint64_t path_len) {
+bool rt_dir_exists(const uint8_t* path_ptr, uint64_t path_len) {
     char path[RT_TEXT_PATH_MAX];
     if (!rt_text_arg_to_path(path_ptr, path_len, path, sizeof(path))) return 0;
     return rt_is_dir(path) ? 1 : 0;
