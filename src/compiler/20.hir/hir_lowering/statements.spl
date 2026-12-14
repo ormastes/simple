@@ -108,7 +108,25 @@ impl HirLowering:
         val source_kind = hir_binding_transparent_kind(raw_kind)
         match source_kind:
             case HirExprKind.Try(operand):
+                # Imported calls can carry a resolved Result even when this
+                # module cannot reconstruct the signature from the callee.
+                if operand.has_type_:
+                    if val payload = hir_binding_try_payload(operand.type_):
+                        if hir_const_type_settled(payload):
+                            return payload
                 return hir_binding_try_payload(self.binding_kind_type(operand.kind, span)) ?? unknown
+            case HirExprKind.NullCoalesce(left, fallback):
+                # In opt ?? return Err(...) only the present edge reaches
+                # the binding. A live default still requires a real join.
+                if not self.binding_expr_diverges(fallback.kind):
+                    return unknown
+                val carrier: HirType = if left.has_type_ and hir_const_type_settled(left.type_):
+                    left.type_
+                else:
+                    self.binding_kind_type(left.kind, span)
+                match carrier.kind:
+                    case HirTypeKind.Optional(inner): return inner
+                    case _: return unknown
             # `xs[i]` is typed by the base's declared element type. Index
             # lowering attaches one only when the lowered base is already
             # typed; a parameter / module-global base is a bare symbol, so

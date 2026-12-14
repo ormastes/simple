@@ -85,3 +85,34 @@ describe "optional record coalesce owner":
     it "rejects a fallback with a different record owner":
         val source = "struct First:\n    value: i64\nstruct Second:\n    value: i64\nfn read(value: First?) -> i64:\n    val payload = value ?? Second(value: 3)\n    payload.value\n"
         expect(coalesce_owner_diagnostics(source)).to_contain("null coalesce fallback does not match declared record owner")
+
+    it "retains the enum payload owner when the absent edge returns":
+        val span = Span.empty()
+        val owner = SymbolId(id: 77)
+        val payload = HirType(kind: HirTypeKind.Named(owner, []), span: span)
+        val optional = HirType(kind: HirTypeKind.Optional(payload), span: span)
+        val unknown = HirType(kind: HirTypeKind.Error, span: span)
+        var symbols = SymbolTable.new()
+        symbols.register_preserved_symbol(HirSymbol(id: owner, name: "Value",
+            kind: SymbolKind.Enum, type_: nil, scope: ScopeId(id: 0), span: span,
+            visibility: Visibility.Public, is_public: true, is_mutable: false,
+            defining_module: Some("provider")))
+        var lowering = MirLowering.new(symbols)
+        var builder = lowering.builder
+        builder.begin_function(SymbolId(id: 90), "early_return", MirSignature(params: [],
+            return_type: MirType.unit(), is_variadic: false), span)
+        val slot = builder.new_temp(MirType.i64())
+        lowering.builder = builder
+        lowering.bind_local(20, slot)
+        lowering.remember_local_hir_type(slot.id, optional, 0, 0)
+        val left = HirExpr(kind: HirExprKind.Var(SymbolId(id: 20)), has_type_: false, type_: unknown, span: span)
+        val stop = HirExpr(kind: HirExprKind.Return(None), has_type_: false, type_: unknown, span: span)
+        val expr = HirExpr(kind: HirExprKind.NullCoalesce(left, stop), has_type_: false, type_: unknown, span: span)
+        val result = lowering.lower_expr(expr)
+        expect(lowering.errors.len()).to_equal(0)
+        var found_owner = -1
+        if val retained = lowering.find_local_hir_type(result.id):
+            match retained.kind:
+                case HirTypeKind.Named(symbol, _): found_owner = symbol.id
+                case _: ()
+        expect(found_owner).to_equal(owner.id)
