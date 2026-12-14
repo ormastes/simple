@@ -6,11 +6,11 @@
 **Screener Module:** `src/app/browser_qual/phase_three_backlog_screener.spl` (`simple.browser-phase-three-screener/v1`)  
 **Verification Spec:** `test/01_unit/app/browser_qual/phase_three_backlog_screener_spec.spl`
 
-> **Honesty & Closure Disclaimer:** Waves 1–6 have built pure-Simple qualification harnesses, telemetry, and host-interpreter regression specs. **Zero `doc/08_tracking/**` bug or TODO database rows have been closed, and zero physical hardware Vulkan GPU, SimpleOS guest, or M1–M4 live-site qualification runs have been certified.**
+> **Honesty & Closure Disclaimer:** Waves 1–7 have built and verified pure-Simple qualification harnesses, telemetry, host-interpreter + physical `NVIDIA GB10` `gpu_paint_diag_readback` + live Chrome 159 parity captures, and WPT/ECMA/15-market execution suites. **Zero `doc/08_tracking/**` bug or TODO database rows have been closed (`db_rows_closed: 0`), and `gpu_paint_direct_present` swapchain release, SimpleOS guest targets, admitted P3 native benchmarks, and M1–M4 live-site qualification runs remain open.**
 
 ---
 
-## 1. Waves 1–6 Accomplishments on `release/1.0.0`
+## 1. Waves 1–7 Accomplishments on `release/1.0.0`
 
 | Wave / Stream | Key Commits & Modules | Verified Host / Source Capabilities |
 |---|---|---|
@@ -18,6 +18,7 @@
 | **W2–W4 (Streams A, E, F, G & Coordinator)** | `c35ddb87cb6`, `cc7ed99a07a`, `3b0e01b1ed8`, `e7a7b1dbff7`, `bf1c5a3f014` (`src/app/browser/`, `src/app/browser_qual/paired_chrome_rank_and_render_credit.spl`) | Stream A shell panels, Stream E 64x64 `DirtyTileDamageGrid` + UHD 4K budget & recovery telemetry, Stream F resource milestone graph / HTTP cache / SRI, Stream G 1,600-slot rank importer + paired Chrome scheduler + §6 evidence scrubber + per-feature DrawIR render-credit oracle (`TODO 1340` oracle), and live runtime coordinator (`REQ-SBVP-013`). |
 | **W5 (`REQ-SBVP-014`..`016`)** | `2f32aaba890`, `46817858af0`, `fce0c1e882b` (`css_layout_invalidation_and_geometry.spl`, `js_event_loop_and_input_conformance.spl`, `aqua_contact_sheet_and_a11y_audit.spl`) | Incremental CSS layout invalidation & pixel parity, `<= 1px` geometry & hit-target gate, negative `z-index` live probe, 5-phase JS event-loop scheduler, transformed hit-testing, shadow DOM dispatch, IME & repo-family proofs, multi-DPI Aqua contact sheets (`100/125/150/200%`), 8-state x 5-mode WCAG matrix, and icon catalog audit. |
 | **W6 (`REQ-SBVP-020` Backlog Screener)** | `src/app/browser_qual/phase_three_backlog_screener.spl`, `test/01_unit/app/browser_qual/phase_three_backlog_screener_spec.spl` | Canonical deduplicated inventory of all 41 browser bugs, 2 shared dependency bugs, and 47 TODO records; fail-closed tracking v2 §9/§10 closure gate (`evaluate_tracking_v2_closure_gate`); canonical SDN backlog report (`format_phase_three_backlog_report_sdn`). |
+| **W7 (`REQ-SBVP-021`..`024` Aqua Capsules, Physical Vulkan + Chrome 159 & WPT/ECMA/15-Market Qual)** | `src/lib/nogc_sync_mut/ui/studio_chrome_primitives.spl`, `src/lib/common/ui/compare_view.spl`, `src/app/browser/vulkan_cpu_chrome_bench.spl`, `src/app/browser_qual/physical_vulkan_and_chrome_live_qual.spl`, `wpt_ecma_and_country_suite.spl` | Replaced `aqua_*` traffic-light dots with geometric `─ □ ×` satin capsules (`version_bump_required: 0`), fixed `compare_view.spl` narrowing, verified `NVIDIA GB10` `device_readback` + live Chrome 159 parity + 4-column comparison PNG + `browser_liquid_dark_vulkan_rendered.png`, and ran 8 WPT (`Worker` reported `unsupported`), 8 ECMA/event-loop/IME, 15-market 25-fixture CAS corpus, and Korean vertical search/back milestone suites. |
 
 ---
 

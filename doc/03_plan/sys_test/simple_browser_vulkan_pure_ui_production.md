@@ -1,7 +1,7 @@
 # System Test Plan — Simple Browser Vulkan Production, Studio UI & Agent CLI
 
-**Spec File:** `test/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.spl` · `test/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.spl` · `test/03_system/app/browser/feature/simple_browser_runtime_engine_aqua_qual_spec.spl` · `test/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec.spl`
-**Generated Manual:** `doc/06_spec/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_runtime_engine_aqua_qual_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec.md`
+**Spec File:** `test/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.spl` · `test/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.spl` · `test/03_system/app/browser/feature/simple_browser_runtime_engine_aqua_qual_spec.spl` · `test/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec.spl` · `test/03_system/app/browser/feature/simple_browser_physical_vulkan_chrome_wpt_qual_spec.spl`
+**Generated Manual:** `doc/06_spec/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_runtime_engine_aqua_qual_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_physical_vulkan_chrome_wpt_qual_spec.md`
 
 ## Coverage Matrix
 
@@ -23,3 +23,6 @@
 | W6 Shared Memory-Bounded Cache | `REQ-SBVP-018` | `BoundedByteLruCache` entry+byte eviction (`RejectedOversize`, `hit_rate_bps`, SDN) shared via `search_studio_catalog_cached` in `liquid_showcase` |
 | W6 Rendered Browser & Icon PNG Proofs | `REQ-SBVP-019` | 5 committed Pure-Simple PNG proofs (`aqua_light`, `aqua_dark`, `liquid_light`, `liquid_dark`, `browser_studio_icons_ladder`) with visual inspection, PNG IHDR checks & live theme/icon render verification |
 | W6 Phase-Three Backlog Screener | `REQ-SBVP-020` | Exact `41` browser bugs + `2` shared dependency bugs + `47` TODOs inventory with §9/§10 `evaluate_tracking_v2_closure_gate` blocking `bootstrap_seed`, software Vulkan & host-only SimpleOS guest runs |
+| W7 Patent-Clean Aqua Capsules & `compare_view` Fix | `REQ-SBVP-021` | `aqua_light`/`aqua_dark` geometric `─ □ ×` satin capsules (0 traffic-light dots), `compare_view.spl` `Length.value.to_i32()` narrowing, and all 7 PNG signatures/IHDR bounds |
+| W7 Physical `NVIDIA GB10` Vulkan & Live Chrome 159 Parity | `REQ-SBVP-022`, `REQ-SBVP-023` | Hardware `NVIDIA GB10` `device_readback` (`Shell` `bytes_readback` + `agent_steps_runner` `--render=vulkan`), headless Chrome 159 PNG parity & 4-column `CPU | Vulkan | Chrome | Diff` visual capture |
+| W7 WPT, ECMA & 15-Country Korean Vertical Suite | `REQ-SBVP-024` | 8 pinned WPT cases (`7 pass / 1 unsupported Worker`), 8 ECMA/event-loop/IME cases, 15-market 25-fixture CAS corpus, 5 §5 families, and Korean search/back round-trip |

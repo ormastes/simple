@@ -20,8 +20,8 @@ Covers requirements `REQ-SBVP-017` through `REQ-SBVP-020` alongside [simple_web_
 
 ## Assumptions and Preconditions
 
-- All 5 PNG visual proof artifacts exist under `doc/06_spec/image/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec/` and pass header/dimension checks.
-- Upstream `src/lib/` remains unmodified per Carbon pack policy; visual inspection of `aqua_*` captures explicitly records the pre-existing `studio_draw_window_capsules` traffic-light behavior for `src/lib` follow-up.
+- All 5 Wave 6 PNG visual proof artifacts exist under `doc/06_spec/image/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec/` and pass header/dimension checks.
+- Wave 6 originally surfaced an upstream `studio_draw_window_capsules` traffic-light bug on `aqua_*`; Wave 7 (`REQ-SBVP-021`, [simple_browser_physical_vulkan_chrome_wpt_qual_spec.md](simple_browser_physical_vulkan_chrome_wpt_qual_spec.md)) replaced those dots with geometric `─ □ ×` satin capsules and re-rendered `aqua_light`/`aqua_dark` alongside physical Vulkan + Chrome 159 PNGs.
 
 ## Primary Workflow
 
