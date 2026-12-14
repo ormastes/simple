@@ -1,5 +1,7 @@
 # Pure hosted TUI links require missing runtime functions
 
+**Status:** OPEN (P2). Projected from the recorded tracker disposition.
+
 The canonical standalone and app TUI entry closures both compiled to native objects with the retained pure Stage 2 producer at `5fc67046a9b4`. The release hosted LLVM linker selected the pure archive by SHA-256 and then reported missing runtime functions.
 
 - Standalone TUI requires `rt_mutex_new` from the synchronous `mutex_new_gate` path. The pure stdout writer in #16819 resolves `rt_println`.

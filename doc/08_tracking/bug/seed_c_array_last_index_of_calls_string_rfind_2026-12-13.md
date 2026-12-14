@@ -1,5 +1,7 @@
 # Seed array reverse lookup
 
+**Status:** FIXED (P2). Projected from the recorded tracker disposition.
+
 The signed and floating array wrappers previously returned -1 for repeated
 values. HIR lost the converted needle during dynamic fallback. MIR passed a
 raw scalar and tried to unbox the raw position. Typed array calls now use

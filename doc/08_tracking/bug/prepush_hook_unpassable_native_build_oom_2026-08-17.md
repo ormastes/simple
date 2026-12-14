@@ -1,5 +1,7 @@
 # Pre-push hook is unpassable: check-native-extern-fabrication depends on native-build, which is SIGKILLed at >24 GB
 
+**Status:** FIXED (P1). Projected from the recorded tracker disposition.
+
 **Fixed for the release pre-push path on 2026-12-13.** Historical interpreted-worker memory use remains independently tracked.
 
 ## Symptom

@@ -1,5 +1,7 @@
 # Pure LLVM archive builds declare symbols they also define
 
+**Status:** OPEN (P2). Projected from the recorded tracker disposition.
+
 The pure-Simple Stage 2 compiler pinned at `5fc67046a9b4` fails to build the pure `simple-core` archive from release source `66bd7010afa`. The compiler's LLVM output declares `rt_array_get` as an external function and then defines it in the same provider module. Clang rejects the IR before the archive is linked. This blocks native verification of the pure-Simple text ownership ABI in todo 1125.
 
 ## Reproduce

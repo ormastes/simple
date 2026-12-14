@@ -1,5 +1,7 @@
 # CPU hot-loop gate and baseline stability
 
+**Status:** CLOSED (P3). Projected from the recorded tracker disposition.
+
 **Closed 2026-12-14.** All 20 gate scenarios passed, including the production
 file set, moved-loop keys, prose handling, and rejection of new unannotated
 loops. The shell search fixtures passed. The baseline remains unchanged.

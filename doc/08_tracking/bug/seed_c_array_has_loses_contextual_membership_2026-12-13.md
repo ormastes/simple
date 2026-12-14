@@ -1,5 +1,7 @@
 # Seed array membership alias
 
+**Status:** FIXED (P2). Projected from the recorded tracker disposition.
+
 A typed array accepted contains as a boolean builtin. The has spelling
 fell through to dynamic dispatch and lost the converted numeric argument.
 The compiler now selects contains for a one-argument has call after it has

@@ -1,5 +1,7 @@
 # Seed native runtime selection does not bind the requested archive
 
+**Status:** FIXED (P2). Projected from the recorded tracker disposition.
+
 A Linux AArch64 seed at `b73f80c0d57` linked and ran an executable that
 required `rt_seed_closure_abi_v1` despite a supplied runtime root whose
 archive did not define it. An open trace showed only the generated
