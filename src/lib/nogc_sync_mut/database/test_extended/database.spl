@@ -840,23 +840,27 @@ class TestDatabaseExtended:
     # `source` is the commit the run executes against (see source_revision.spl);
     # None records an empty source_head, i.e. no source claim.
     me start_run(source: TestSourceRevision? = None) -> text:
-        val run_id = "run_{timestamp_now()}"
+        self.start_run_at(timestamp_now(), source)
 
-        var runs_table_opt = self.db.get_table_mut("test_runs")
-        if not runs_table_opt.?:
-            return run_id
-        var runs_table = match runs_table_opt:
-            case Some(table):
-                table
-            case None:
-                return run_id
+    # Wall time can repeat or move backwards. Check the loaded history before
+    # appending, including rows from a previous owner at the same tick.
+    me start_run_at(started: i64, source: TestSourceRevision? = None) -> text:
+        var runs_table = match self.db.get_table_mut("test_runs"):
+            case Some(table): table
+            case None: return ""
+        val prefix = "run_{started}"
+        var run_id = prefix
+        var suffix = 0
+        while runs_table.get_row(run_id).?:
+            suffix = suffix + 1
+            run_id = "{prefix}_{suffix}"
         if not runs_table.columns.contains("source_head"):
             var run_columns = runs_table.columns
             run_columns.push("source_head")
             runs_table.columns = run_columns
         val row = SdnRow.empty()
         row.set("run_id", run_id)
-        row.set("start_time", "{timestamp_now()}")
+        row.set("start_time", "{started}")
         row.set("end_time", "")
         row.set("pid", "{process_id()}")
         row.set("hostname", host_name())
