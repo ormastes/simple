@@ -1,0 +1,53 @@
+# @req REQ-TRC-003 REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
+use std.spec.{describe, it, expect, fail}
+use std.common.traceability.run_plan.{TracePlannedCase, TraceRunPlan}
+use std.common.traceability.run_plan_codec.{encode_trace_run_plan, decode_trace_run_plan}
+
+val SOURCE_DIGEST = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+val V1_SOURCE = r"{binary_id: bin, cases: [{case_id: first, case_name: example, lane_id: unit, test_definition_id: definition, test_path: test/first.spl}], configuration_id: config, expectation_id: expected, run_id: run, schema: simple.trace.run-plan/v1, subject_id: subject}"
+
+fn digest_plan(cases: [TracePlannedCase], binary_id: text = "bin") -> TraceRunPlan:
+    TraceRunPlan(run_id: "run", subject_id: "subject", configuration_id: "config",
+        expectation_id: "expected", binary_id: binary_id, cases: cases)
+
+fn digest_case(id: text, source_sha256: text) -> TracePlannedCase:
+    TracePlannedCase(case_id: id, test_path: "test/" + id + ".spl", case_name: "example",
+        test_definition_id: "definition", lane_id: "unit", source_sha256: source_sha256)
+
+fn expect_plan_decode_error(source: text, fragment: text):
+    match decode_trace_run_plan(source):
+        case Ok(_): fail("invalid run-plan document decoded")
+        case Err(reason): expect(reason).to_contain(fragment)
+
+describe "frozen run-plan source digest codec":
+    it "preserves the canonical v1 bytes with no digest":
+        match encode_trace_run_plan(digest_plan([digest_case("first", "")])):
+            case Ok(encoded): expect(encoded).to_equal(V1_SOURCE)
+            case Err(reason): fail(reason)
+        match decode_trace_run_plan(V1_SOURCE):
+            case Ok(decoded): expect(decoded.cases[0].source_sha256).to_equal("")
+            case Err(reason): fail(reason)
+
+    it "uses v2 for mixed digests and explicitly encodes empty digests":
+        val plan = digest_plan([digest_case("first", SOURCE_DIGEST), digest_case("second", "")], "worker-sha256:" + SOURCE_DIGEST)
+        match encode_trace_run_plan(plan):
+            case Err(reason): fail(reason)
+            case Ok(encoded):
+                expect(encoded).to_contain("schema: simple.trace.run-plan/v2")
+                expect(encoded).to_contain("source_sha256: " + SOURCE_DIGEST)
+                expect(encoded).to_contain("source_sha256: \"\"")
+                match decode_trace_run_plan(encoded):
+                    case Ok(decoded):
+                        expect(decoded.cases[0].source_sha256).to_equal(SOURCE_DIGEST)
+                        expect(decoded.cases[1].source_sha256).to_equal("")
+                    case Err(reason): fail(reason)
+
+    it "requires the exact schema row fields and at least one v2 digest":
+        val no_field = V1_SOURCE.replace("run-plan/v1", "run-plan/v2")
+        val empty_field = no_field.replace("test_definition_id:", "source_sha256: \"\", test_definition_id:")
+        val wrong_type = no_field.replace("test_definition_id:", "source_sha256: 7, test_definition_id:")
+        val extra_v1 = empty_field.replace("run-plan/v2", "run-plan/v1")
+        expect_plan_decode_error(no_field, "unexpected or missing fields")
+        expect_plan_decode_error(empty_field, "requires a nonempty source_sha256")
+        expect_plan_decode_error(wrong_type, "field must be text: source_sha256")
+        expect_plan_decode_error(extra_v1, "unexpected or missing fields")
