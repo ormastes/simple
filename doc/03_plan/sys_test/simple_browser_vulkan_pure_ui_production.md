@@ -1,7 +1,7 @@
 # System Test Plan — Simple Browser Vulkan Production, Studio UI & Agent CLI
 
-**Spec File:** `test/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.spl` · `test/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.spl` · `test/03_system/app/browser/feature/simple_browser_runtime_engine_aqua_qual_spec.spl`
-**Generated Manual:** `doc/06_spec/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_runtime_engine_aqua_qual_spec.md`
+**Spec File:** `test/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.spl` · `test/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.spl` · `test/03_system/app/browser/feature/simple_browser_runtime_engine_aqua_qual_spec.spl` · `test/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec.spl`
+**Generated Manual:** `doc/06_spec/03_system/app/browser/feature/simple_browser_vulkan_pure_ui_production_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_runtime_engine_aqua_qual_spec.md` · `doc/06_spec/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec.md`
 
 ## Coverage Matrix
 
@@ -19,3 +19,7 @@
 | W5 CSS Invalidation & <=1px Geometry | `REQ-SBVP-014` | Write batching vs observable layout flush, live pixel parity vs single-pixel divergence, `<= 1px` box & hit-target gate, live negative `z-index` pixels & 7-script SFNT advances |
 | W5 JS Event Loop, Hit/Shadow & 5 §5 Families | `REQ-SBVP-015` | `Task -> MicrotaskCheckpoint -> MutationObserver -> rAF -> PaintCommit` + starvation/epoch abort, transformed hit routing, Shadow DOM dispatch, Hangul IME Enter suppression, live JS + 5 §5 family proofs |
 | W5 Aqua Contact Sheets & Showcase 7-Theme/Icon Audit | `REQ-SBVP-016` | `100/125/150/200%` DPI chrome/hit parity, 8x5 WCAG 2.1 matrix, i18n RTL/CJK/DE, 11-scene Engine2D contact sheets, `liquid_showcase` 7-theme cycling & 46-app/17-action 10pt icon catalog audit |
+| W6 Interactive Shell Live Wiring | `REQ-SBVP-017` | `BrowserShellSession` live Hangul `address_completions`, `record_current_visit`, `export/restore_crash_recovery_sdn`, and `latest_vulkan_telemetry_record` frame binding |
+| W6 Shared Memory-Bounded Cache | `REQ-SBVP-018` | `BoundedByteLruCache` entry+byte eviction (`RejectedOversize`, `hit_rate_bps`, SDN) shared via `search_studio_catalog_cached` in `liquid_showcase` |
+| W6 Rendered Browser & Icon PNG Proofs | `REQ-SBVP-019` | 5 committed Pure-Simple PNG proofs (`aqua_light`, `aqua_dark`, `liquid_light`, `liquid_dark`, `browser_studio_icons_ladder`) with visual inspection, PNG IHDR checks & live theme/icon render verification |
+| W6 Phase-Three Backlog Screener | `REQ-SBVP-020` | Exact `41` browser bugs + `2` shared dependency bugs + `47` TODOs inventory with §9/§10 `evaluate_tracking_v2_closure_gate` blocking `bootstrap_seed`, software Vulkan & host-only SimpleOS guest runs |
