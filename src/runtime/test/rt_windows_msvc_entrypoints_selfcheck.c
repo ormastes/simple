@@ -108,7 +108,7 @@ extern _Bool   rt_file_delete(const uint8_t* path_ptr, uint64_t path_len);
 
 /* --- directories ------------------------------------------------------ */
 extern unsigned char rt_dir_create_cpath(const char* path, unsigned char recursive);
-extern int           rt_dir_exists(const uint8_t* path_ptr, uint64_t path_len);
+extern _Bool         rt_dir_exists(const uint8_t* path_ptr, uint64_t path_len);
 extern int64_t       rt_dir_list(const uint8_t* path_ptr, uint64_t path_len);
 extern unsigned char rt_dir_remove(const uint8_t* path_ptr, uint64_t path_len,
                                    unsigned char recursive);

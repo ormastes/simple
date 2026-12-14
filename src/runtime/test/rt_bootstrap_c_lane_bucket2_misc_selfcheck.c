@@ -48,7 +48,7 @@ extern int64_t rt_time_now_seconds(void);
  * C-string pointer -- box the path with rt_string_new before calling it. */
 extern int64_t rt_remove(int64_t path_value);
 extern int64_t rt_string_new(const uint8_t* bytes, uint64_t len);
-extern int rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len);
+extern bool rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len);
 
 extern int64_t rt_progress_clock_now_nanos(void);
 extern bool rt_progress_tls_is_initialized(void);
