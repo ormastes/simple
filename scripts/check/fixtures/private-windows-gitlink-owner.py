@@ -74,6 +74,7 @@ class PrivateWindowsGitlink(unittest.TestCase):
         head = git("rev-parse", "HEAD").decode().strip()
         pin_owner = REPO / "scripts/bootstrap/bootstrap-pin-archive.shs"
         owner_hash = hashlib.sha256(pin_owner.read_bytes()).hexdigest()
+        self.assertEqual(pin_owner.read_bytes(), git("show", revision + ":scripts/bootstrap/bootstrap-pin-archive.shs", cwd=REPO))
         pin_parent = owner / "pins"
         arguments = [BASH, pin_owner.as_posix(), host.as_posix(), head, pin_parent.as_posix(), "--private-windows-gitlink"]
         rc, error = invoke("prepare-private", arguments, timeout=180)
@@ -96,6 +97,7 @@ class PrivateWindowsGitlink(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("refuses an existing or published pin", error)
         self.assertEqual((pin / ".git/private-windows-gitlink.sdn").read_bytes(), prepared)
+        (evidence / "private-windows-gitlink.sdn").write_bytes(prepared)
         git("config", "core.symlinks", "false")
         refused_parent = owner / "worktree-refused"
         rc, error = invoke("reject-worktree", [*arguments[:4], refused_parent.as_posix(), arguments[-1]])
@@ -160,7 +162,7 @@ class PrivateWindowsGitlink(unittest.TestCase):
                                            receipt.as_posix(), evidence.as_posix(), pin.as_posix()])
         self.assertEqual(rc, 0, error[-2000:])
         wrapper = owner / "consume.shs"
-        wrapper.write_text('set -eu\n. "$1"\nbootstrap_stage3_materialized_git_state "$(cygpath -au "$2")" "$(cygpath -au "$3")" "$(cygpath -au "$4")"\n')
+        wrapper.write_bytes(b'set -eu\n. "$1"\nbootstrap_stage3_materialized_git_state "$(cygpath -au "$2")" "$(cygpath -au "$3")" "$(cygpath -au "$4")"\n')
         results = []
 
         def consume(name, accepted, diagnostic=""):
