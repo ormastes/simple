@@ -71,7 +71,7 @@ describe "W-FN-SELF-STORE: store through self in a plain struct fn":
         expect(_fs_count(ws, "W-FN-SELF-STORE")).to_equal(1)
         expect(_fs_count(ws, "W-FN-SELF-MUTATOR")).to_equal(0)
 
-    it "does not flag me methods, static fns, classes or local copies":
+    it "does not flag me methods, static fns, class stores as struct stores, or local copies":
         val ws = _fs_check([
             "struct Counter:",
             "    n: i64",
@@ -92,7 +92,9 @@ describe "W-FN-SELF-STORE: store through self in a plain struct fn":
             "    fn bump():",
             "        self.n = self.n + 1"
         ])
-        expect(ws.len()).to_equal(0)
+        expect(_fs_count(ws, "W-FN-SELF-STORE")).to_equal(0)
+        expect(_fs_count(ws, "W-FN-SELF-MUTATOR")).to_equal(0)
+        expect(_fs_count(ws, "W-FN-SELF-CLASS-STORE")).to_equal(1)
 
     it "ignores docstrings and comments":
         val ws = _fs_check([
@@ -241,3 +243,54 @@ describe "Reference fields in value receivers":
         expect(ws[0].line_num).to_equal(6)
         expect(ws[1].line_num).to_equal(8)
         expect(ws[2].code).to_equal("W-FN-SELF-STORE")
+
+describe "W-FN-SELF-CLASS-STORE: store through self in a plain class fn (todo 1456)":
+    it "flags class fn stores in inline and impl blocks with their own message":
+        val ws = _fs_check([
+            "class Box:",
+            "    var n: i64 = 0",
+            "    var rows: [i64] = []",
+            "    fn bump():",
+            "        self.n = self.n + 1",
+            "impl Box:",
+            "    fn put(i: i64, v: i64):",
+            "        self.rows[i] += v"
+        ])
+        expect(ws.len()).to_equal(2)
+        expect(ws[0].code).to_equal("W-FN-SELF-CLASS-STORE")
+        expect(ws[0].line_num).to_equal(5)
+        expect(ws[0].type_name).to_equal("Box")
+        expect(ws[0].target).to_equal("self.n")
+        expect(ws[0].message.contains("value copy")).to_equal(false)
+        expect(ws[1].code).to_equal("W-FN-SELF-CLASS-STORE")
+        expect(ws[1].method).to_equal("put")
+
+    it "does not flag class me methods, static fns or class mutator calls":
+        val ws = _fs_check([
+            "class Box:",
+            "    var n: i64 = 0",
+            "    var rows: [i64] = []",
+            "    me bump():",
+            "        self.n = self.n + 1",
+            "    static fn zero() -> Box:",
+            "        Box()",
+            "    fn record(v: i64):",
+            "        self.rows.push(v)",
+            "        val top = self.rows.pop()"
+        ])
+        expect(ws.len()).to_equal(0)
+
+    it "keeps struct stores as W-FN-SELF-STORE beside a class in one file":
+        val ws = _fs_check([
+            "class Box:",
+            "    var n: i64 = 0",
+            "    fn bump():",
+            "        self.n = 1",
+            "struct Pair:",
+            "    a: i64",
+            "    fn set_a(v: i64):",
+            "        self.a = v"
+        ])
+        expect(_fs_count(ws, "W-FN-SELF-CLASS-STORE")).to_equal(1)
+        expect(_fs_count(ws, "W-FN-SELF-STORE")).to_equal(1)
+        expect(ws[1].type_name).to_equal("Pair")

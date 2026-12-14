@@ -5,6 +5,11 @@
 # W-FN-SELF-MUTATOR  a mutator call (push/pop/clear/insert/remove/...) on a
 #                    `self` field whose result is discarded, inside a plain
 #                    `fn` method of a STRUCT                         WARNING
+# W-FN-SELF-CLASS-STORE  a store through `self` inside a plain `fn` method
+#                    of a CLASS (todo 1456): visible to the caller, but it
+#                    breaches the "`fn` is non-mutating" contract    WARNING
+#                    Mutator calls on class fields write through and are
+#                    not flagged.
 #
 # A struct `fn` method receives `self` as a value copy
 # (doc/07_guide/quick_reference/syntax_quick_reference.md:1828-1838); only a
@@ -312,23 +317,28 @@ fn _fs_warn(code: text, path: text, line: i64, ty: text, method: text, target: t
     if code == "W-FN-SELF-STORE":
         message = "store `{target} = ...` in plain `fn {ty}.{method}` writes to a value copy of `self` (refused by E1052 once the lenient exemption is flipped)"
         hint = "declare the method `me`, or build and return a copy (`var c = self; c.f = v; c`)"
+    elif code == "W-FN-SELF-CLASS-STORE":
+        message = "store `{target} = ...` in plain `fn {ty}.{method}` mutates a class instance from a non-mutating method (refused by E1052 once classes are flipped, todo 1456)"
+        hint = "declare the method `me`"
     FnSelfMutationWarning(code: code, severity: "warning", message: message, hint: hint,
         type_name: ty, method: method, target: target, line_num: line, file_path: path)
 
-pub fn check_fn_self_mutation_lines(file_path: text, lines: [text], kinds: Dict<text, text>) -> [FnSelfMutationWarning]:
-    """Warnings for one file over STRUCT methods (the ruling's scope)."""
-    check_fn_self_mutation_lines_kind(file_path, lines, kinds, "struct")
+fn _fs_kind_selected(kind: text, target_kind: text) -> bool:
+    if kind != "struct" and kind != "class":
+        return false
+    target_kind == "both" or kind == target_kind
 
 pub fn check_fn_self_mutation_lines_kind(file_path: text, lines: [text], kinds: Dict<text, text>,
         target_kind: text) -> [FnSelfMutationWarning]:
     """Warnings for one file. `kinds` maps a type name to "struct" or "class";
-    `target_kind` ("struct", or "class" for the E1052 census) selects which
-    blocks are checked; an `impl` of a type missing from `kinds` is skipped."""
+    `target_kind` ("struct", "class", or "both") selects which blocks are
+    checked; an `impl` of a type missing from `kinds` is skipped. Class blocks
+    yield only W-FN-SELF-CLASS-STORE (class field mutators write through)."""
     var out: [FnSelfMutationWarning] = []
     var refs: Dict<text, bool> = {}
     var indexed = false
     var cur_type = ""
-    var cur_is_struct = false
+    var cur_kind = ""
     var in_doc = false
     var m_name = ""
     var m_indent = -1
@@ -369,13 +379,13 @@ pub fn check_fn_self_mutation_lines_kind(file_path: text, lines: [text], kinds: 
             val impl_ty = fnself_impl_type(t)
             if decl != "":
                 cur_type = decl.substring(decl.find("::") + 2, decl.byte_len())
-                cur_is_struct = decl.starts_with(target_kind + "::")
+                cur_kind = decl.substring(0, decl.find("::"))
             elif impl_ty != "":
                 cur_type = impl_ty
-                cur_is_struct = kinds.contains_key(impl_ty) and kinds[impl_ty] == target_kind
+                cur_kind = if kinds.contains_key(impl_ty): kinds[impl_ty] else: ""
             else:
                 cur_type = ""
-                cur_is_struct = false
+                cur_kind = ""
             continue
         val triples = _fs_triple_count(t)
         if triples > 0:
@@ -383,7 +393,7 @@ pub fn check_fn_self_mutation_lines_kind(file_path: text, lines: [text], kinds: 
             if triples % 2 == 1:
                 in_doc = true
             continue
-        if not cur_is_struct:
+        if not _fs_kind_selected(cur_kind, target_kind):
             continue
         if m_header_open:
             m_paren = m_paren + _fs_paren_delta(t)
@@ -429,14 +439,15 @@ pub fn check_fn_self_mutation_lines_kind(file_path: text, lines: [text], kinds: 
             continue
         if p.call == "":
             if not bound_name and p.segs > 0 and _fs_is_store_op(body, p.end):
-                out.push(_fs_warn("W-FN-SELF-STORE", file_path, line_num, cur_type, m_name,
+                val code = if cur_kind == "class": "W-FN-SELF-CLASS-STORE" else: "W-FN-SELF-STORE"
+                out.push(_fs_warn(code, file_path, line_num, cur_type, m_name,
                     body.substring(0, p.end)))
             continue
-        if p.segs == 0 or not _fs_is_mutator(p.call):
+        if cur_kind == "class" or p.segs == 0 or not _fs_is_mutator(p.call):
             continue
         if line_num > 1 and _fs_mutator_allowed(lines[line_num - 2]):
             continue
-        if target_kind == "struct" and p.segs == 1 and body.starts_with("self.") and "|set|add|update|merge|put|take|".contains("|" + p.call + "|"):
+        if p.segs == 1 and body.starts_with("self.") and "|set|add|update|merge|put|take|".contains("|" + p.call + "|"):
             if not indexed:
                 refs = _fs_local_class_fields(lines)
                 indexed = true
@@ -467,4 +478,4 @@ pub fn check_fn_self_mutation_source(file_path: text, source: text) -> [FnSelfMu
     for entry in fnself_collect_type_kinds_lines(lines):
         val sep = entry.find("::")
         kinds[entry.substring(sep + 2, entry.byte_len())] = entry.substring(0, sep)
-    check_fn_self_mutation_lines(file_path, lines, kinds)
+    check_fn_self_mutation_lines_kind(file_path, lines, kinds, "both")

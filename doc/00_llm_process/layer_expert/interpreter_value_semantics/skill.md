@@ -202,6 +202,7 @@ it. Builders: `var c = self; c.f = v; c` (does not alias on the seed). Trap
 while probing: check the constructor defaults first — `BackendOptions.jit()`
 is already `is_pic: true`, which looked like aliasing. Lint
 `W-FN-SELF-STORE` / `W-FN-SELF-MUTATOR` (`35.semantics/lint/fn_self_mutation.spl`)
-names the sites; census and migration: bug
+names the sites; `W-FN-SELF-CLASS-STORE` names class plain-`fn` stores
+(visible to callers, but they breach the `fn` contract; todo 1456); census and migration: bug
 `doc/08_tracking/bug/fn_self_mutation_migration_2026-12-14.md`, plan
 `doc/03_plan/language/memory_safety/fn_self_mutation_migration_plan_2026-12-14.md`.
