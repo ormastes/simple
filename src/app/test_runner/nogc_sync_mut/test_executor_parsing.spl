@@ -9,7 +9,8 @@ use std.nogc_sync_mut.test_runner.test_runner_types.{
     TestFileResult, TestOptions, TestOmissionEvidence, TestOmissionStatus
 }
 use std.nogc_sync_mut.test_runner.test_runner_files.{strip_ansi, read_file_content}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, file_delete, file_size, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, file_delete}
+use app.test_runner.nogc_sync_mut.trace_sidecar.{read_trace_case_event_sidecar}
 use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
 use nogc_sync_mut.io.crypto_sffi.{random_hex as coverage_wrapper_random_hex}
 use app.test_runner.common.wrapper_filename.{coverage_wrapper_filename}
@@ -1297,42 +1298,13 @@ fn _validate_trace_case_event_sdn(source: text) -> (text, text):
     # observation; qualification checks planned-case completeness separately.
     (source, "")
 
-fn _read_trace_case_event_sidecar(evidence_path: text) -> (text, text, bool):
-    if evidence_path == "": return ("", "", false)
-    val path = evidence_path + ".trace-events.sdnstream"
-    if not file_exists(path): return ("", "", false)
-    val size = file_size(path)
-    if size < 0 or size > 4194304:
-        return ("", "TRACE-CASE-EVENT-CORRUPT: sidecar size is invalid or exceeds 4 MiB; retained at {path}", true)
-    val read = file_read_regular_no_follow_bounded(path, 4194304)
-    match read:
-        case Ok(content):
-            # Joining first would accept multiple events in one frame. Keep
-            # crash prefixes with complete starts, but never repair torn writes.
-            val problem = "TRACE-CASE-EVENT-CORRUPT: invalid event frame; retained at {path}"
-            if not content.ends_with("\n"): return ("", problem, true)
-            var frames: [text] = []
-            for line in content.split("\n"):
-                val frame = line.trim()
-                if frame == "": continue
-                if frames.len() >= 65536: return ("", problem, true)
-                val decoded = decode_trace_case_events("[" + frame + "]")
-                if decoded.is_err(): return ("", problem, true)
-                if decoded.unwrap().len() != 1: return ("", problem, true)
-                frames.push(frame)
-            if frames.len() == 0: return ("", problem, true)
-            val events = "[" + frames.join(", ") + "]"
-            if events.byte_len() > 4194304: return ("", problem, true)
-            file_delete(path)
-            (events, "", true)
-        case Err(_): ("", "TRACE-CASE-EVENT-CORRUPT: sidecar could not be read; retained at {path}", true)
-
 fn _attach_structured_trace_case_events(result: TestFileResult, stdout: text, stderr: text, evidence_path: text) -> TestFileResult:
     if _trace_append_failed(stdout) or _trace_append_failed(stderr):
         return _reject_trace_append(result, evidence_path)
     var output = result
-    val (sidecar, sidecar_problem, sidecar_present) = _read_trace_case_event_sidecar(evidence_path)
+    val (sidecar, sidecar_problem, sidecar_present) = read_trace_case_event_sidecar(evidence_path)
     if sidecar_present:
+        if sidecar_problem == "": file_delete(evidence_path + ".trace-events.sdnstream")
         output.trace_case_events_sdn = sidecar
         if sidecar_problem != "":
             if output.error == "": output.error = sidecar_problem
