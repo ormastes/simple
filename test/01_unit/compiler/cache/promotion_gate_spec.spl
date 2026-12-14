@@ -10,6 +10,7 @@
 # plus cherry-pick, force-push-away, pre-rebase receipts, and the structural
 # read-only developer rule.
 
+use std.spec
 use compiler.driver.cache.promotion.git_provenance.{
     GitProvenanceFacts, git_provenance_admits, git_origin_main_is_stale,
     MERGE_NORMAL_MERGE, MERGE_FAST_FORWARD, MERGE_SQUASH, MERGE_CHERRY_PICK,
@@ -17,7 +18,7 @@ use compiler.driver.cache.promotion.git_provenance.{
 }
 use compiler.driver.cache.promotion.promotion_receipt.{
     PromotionReceipt, TrustedBuilder,
-    promotion_receipt_from_facts, promotion_receipt_sign, promotion_receipt_verify
+    promotion_receipt_from_facts, promotion_receipt_sign, promotion_receipt_verify, promotion_receipt_encode_unsigned
 }
 use compiler.driver.cache.promotion.promotion_gate.{
     promotion_gate_admit, promotion_attestation_full
@@ -87,20 +88,23 @@ fn main_namespace() -> CacheNamespace:
         workspace_id: ""
     )
 
-fn signed_receipt(facts: GitProvenanceFacts) -> PromotionReceipt:
+fn signed_receipt(facts: GitProvenanceFacts, action: text = "action0001", manifest: text = "manifest0001") -> PromotionReceipt:
     val unsigned = promotion_receipt_from_facts(
         facts: facts,
-        action_digest: "action0001",
-        result_manifest_digest: "manifest0001",
+        action_digest: action,
+        result_manifest_digest: manifest,
         toolchain_digest: "toolchain0001",
         external_parameters: "",
         timestamp: 1010
     )
     promotion_receipt_sign(unsigned, SIGNING_KEY)
 
-fn admit(facts: GitProvenanceFacts) -> bool:
-    val r = promotion_gate_admit(main_ci_policy(), main_namespace(), facts, signed_receipt(facts), builders(), promotion_attestation_full())
+fn admits_receipt(facts: GitProvenanceFacts, receipt: PromotionReceipt) -> bool:
+    val r = promotion_gate_admit(main_ci_policy(), main_namespace(), facts, receipt, builders(), promotion_attestation_full())
     r.admitted
+
+fn admit(facts: GitProvenanceFacts) -> bool:
+    admits_receipt(facts, signed_receipt(facts))
 
 fn deny_reason(facts: GitProvenanceFacts) -> text:
     val r = promotion_gate_admit(main_ci_policy(), main_namespace(), facts, signed_receipt(facts), builders(), promotion_attestation_full())
@@ -213,6 +217,57 @@ describe "promotion gate — tree, identity and builder trust":
         val v = promotion_receipt_verify(r, builders())
         assert_false(v.valid)
 
+describe "promotion receipt identity and provenance":
+    it "rejects a signed receipt with no action digest":
+        val facts = good_facts(MERGE_NORMAL_MERGE)
+        val receipt = signed_receipt(facts, "", "manifest0001")
+        assert_false(admits_receipt(facts, receipt))
+
+    it "rejects a signed receipt with no result manifest digest":
+        val facts = good_facts(MERGE_NORMAL_MERGE)
+        val receipt = signed_receipt(facts, "action0001", "")
+        assert_false(admits_receipt(facts, receipt))
+
+    it "rejects a valid signature from a different repository":
+        val facts = good_facts(MERGE_NORMAL_MERGE)
+        var other = good_facts(MERGE_NORMAL_MERGE)
+        other.repository_id = "repoid0002"
+        val receipt = signed_receipt(other)
+        assert_true(promotion_receipt_verify(receipt, builders()).valid)
+        assert_false(admits_receipt(facts, receipt))
+
+    it "does not publish matching facts and receipt to a different repository":
+        val facts = good_facts(MERGE_NORMAL_MERGE)
+        var target = main_namespace()
+        target.repository_id = "repoid0002"
+        val result = promotion_gate_admit(main_ci_policy(), target, facts, signed_receipt(facts), builders(), promotion_attestation_full())
+        assert_false(result.admitted)
+
+    it "rejects a clean tree digest from another build of the same commit":
+        val facts = good_facts(MERGE_NORMAL_MERGE)
+        var other = good_facts(MERGE_NORMAL_MERGE)
+        other.clean_tree_digest = "cleantree0002"
+        val receipt = signed_receipt(other)
+        assert_true(promotion_receipt_verify(receipt, builders()).valid)
+        assert_false(admits_receipt(facts, receipt))
+
+    it "rejects a different authenticated fetch at the same tip and time":
+        val facts = good_facts(MERGE_NORMAL_MERGE)
+        var other = good_facts(MERGE_NORMAL_MERGE)
+        other.repository_url = "https://github.com/ormastes/simple.git"
+        val receipt = signed_receipt(other)
+        assert_true(promotion_receipt_verify(receipt, builders()).valid)
+        assert_false(admits_receipt(facts, receipt))
+
+    it "rejects another still-fresh fetch of the same tip":
+        val facts = good_facts(MERGE_NORMAL_MERGE)
+        var other = good_facts(MERGE_NORMAL_MERGE)
+        other.fetch_epoch_seconds = 1001
+        assert_true(git_provenance_admits(other).admitted)
+        val receipt = signed_receipt(other)
+        assert_true(promotion_receipt_verify(receipt, builders()).valid)
+        assert_false(admits_receipt(facts, receipt))
+
 describe "namespace policy — read-only developer mode":
     """
     As a developer building locally, I want to read the shared main cache but
@@ -242,3 +297,24 @@ describe "namespace policy — read-only developer mode":
         val facts = good_facts(MERGE_NORMAL_MERGE)
         val r = promotion_gate_admit(namespace_policy_developer_default("ormastes"), main_namespace(), facts, signed_receipt(facts), builders(), promotion_attestation_full())
         assert_false(r.admitted)
+
+describe "promotion receipt schema and trust":
+    it "preserves the legacy encoding without treating it as fetch evidence":
+        var legacy = signed_receipt(good_facts(MERGE_NORMAL_MERGE))
+        expect(promotion_receipt_encode_unsigned(legacy)).to_contain("simple/promotion-receipt/v2")
+        legacy.fetch_epoch_seconds = 0
+        legacy.fetch_evidence_digest = ""
+        expect(promotion_receipt_encode_unsigned(legacy)).to_contain("simple/promotion-receipt/v1")
+        assert_false(promotion_receipt_verify(promotion_receipt_sign(legacy, SIGNING_KEY), builders()).valid)
+
+    it "authenticates the fetch epoch even inside the freshness window":
+        var changed = signed_receipt(good_facts(MERGE_NORMAL_MERGE))
+        changed.fetch_epoch_seconds = 1001
+        assert_false(promotion_receipt_verify(changed, builders()).valid)
+
+    it "requires one builder with the approved workflow":
+        val receipt = signed_receipt(good_facts(MERGE_NORMAL_MERGE))
+        val wrong = TrustedBuilder(builder_id: BUILDER, signing_key: SIGNING_KEY, approved_workflow_digests: ["other"])
+        assert_false(promotion_receipt_verify(receipt, [wrong]).valid)
+        val builder = builders()[0]
+        assert_false(promotion_receipt_verify(receipt, [builder, builder]).valid)
