@@ -71,23 +71,31 @@ export LC_ALL
 GREP=grep
 [ -x /usr/bin/grep ] && GREP=/usr/bin/grep
 
-# Extract every fixed-string pattern occurrence from stdin. Same reason as the
-# recursive scan below: this runs once per matched file (943 of them on this
-# tree) with ~1,500 -F patterns, and BSD grep is pathological at that. Verified
-# byte-identical output against `/usr/bin/grep -o -F -f` over 25 real guard
-# scripts before switching.
-if command -v rg >/dev/null 2>&1; then
-    _fixed_strings_only() { rg -o -F -f "$1" --no-line-number --no-filename 2>/dev/null; }
-else
-    _fixed_strings_only() { $GREP -o -F -f "$1" 2>/dev/null; }
-fi
-
-# Drop standalone shell comments without discarding command text inside a
-# multiline quote or here-document. This is intentionally a bounded lexical
-# recognizer, not a shell parser: uncertain constructs stay in the scan, which
-# can over-credit an edge but cannot hide a real invocation.
-_without_shell_comment_lines() {
-    awk '
+# Compile the guard patterns once per census. Keep filenames outside the
+# searched text so a guard cannot become reachable by matching its own path.
+_guard_candidates() {
+    awk -v files="$1/reffiles" -v arms="$1/deadarms" -v owners="$1/owners" '
+        BEGIN {
+            while ((getline path < files) > 0) ARGV[ARGC++] = path
+            close(files)
+            while ((getline row < arms) > 0) {
+                split(row, fields, "\t")
+                for (j = fields[1]; j <= fields[2]; j++) dead[j] = 1
+            }
+            close(arms)
+        }
+        function emit() {
+            # All guard basenames end in .sh or .shs. Ignore operator notes.
+            if (index($0, ".sh") && $0 !~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*_(report_note|note|report)="/) {
+                print FILENAME > owners
+                print
+            }
+        }
+        FNR == 1 {
+            quote = ""; escape = pending = count = 0
+            dispatcher = (FILENAME ~ /\/check-push-must-pass[.]shs$/)
+        }
+        dispatcher && (FNR in dead) { next }
         function here_doc(line,    i, n, c, q, word, strip_tabs) {
             n = length(line)
             q = ""
@@ -126,13 +134,13 @@ _without_shell_comment_lines() {
             if (pending < count) {
                 body = $0
                 if (tabstrip[pending + 1]) sub(/^\t+/, "", body)
-                print
+                emit()
                 if (body == delimiter[pending + 1]) pending++
                 if (pending == count) { pending = 0; count = 0 }
                 next
             }
             if (!quote && $0 ~ /^[[:space:]]*#/) next
-            print
+            emit()
 
             # Track multiline single/double/backtick strings conservatively.
             for (i = 1; i <= length($0); i++) {
@@ -270,7 +278,6 @@ scan_wiring() {
     _manifest_file="$_root/config/check/must_check_gates.sdn"
     _dispatcher="$_root/scripts/check/check-push-must-pass.shs"
     : > "$_wd/deadarms"
-    : > "$_wd/deadsed"
     if [ -f "$_dispatcher" ] && [ -f "$_manifest_file" ]; then
         awk -F, '/^[[:space:]]+[a-z0-9][a-z0-9-]*,[[:space:]]*push,/ {
             id = $1; mode = $4; cmd = $5
@@ -315,10 +322,6 @@ scan_wiring() {
                 }
                 next
             }' "$_dispatcher" > "$_wd/deadarms"
-        # Whole-span deletion, not just the pattern line: the guard's basename
-        # appears on the run_push_gate line inside the arm too, so excluding the
-        # pattern alone would leave the phantom edge standing.
-        awk -F'\t' '{print $1 "," $2 "d"}' "$_wd/deadarms" > "$_wd/deadsed"
     fi
 
     : > "$_wd/hits"
@@ -356,34 +359,28 @@ scan_wiring() {
             $GREP -r -I -l -F -f "$_wd/guards" $(cat "$_wd/searchdirs") \
                 2>/dev/null > "$_wd/reffiles" || :
         fi
-        while IFS= read -r _f; do
-            # Drop human-facing report/help-text prose lines before matching.
-            # A handful of aggregate guards (e.g. check-metal-generated-2d-
-            # readback.shs) build a single-line string like
-            # metal_report_note="... run sh scripts/check/check-x.shs ..." that
-            # tells an OPERATOR what to run next -- it is not an executed
-            # invocation. Textually that line contains a real basename
-            # substring (even "sh <path>"), which without this filter creates
-            # a phantom wiring edge. The line shape is narrow and specific
-            # (an assignment to a `*_note=`/`*_report=`/`*_report_note=`
-            # variable) so it cannot swallow genuine `sh script.shs`,
-            # `. script.shs`, or `run_child ... "script.shs" ...` call sites,
-            # which never start with that shape.
-            # Dead dispatch arms are cut out first, by line span, so the sed
-            # addresses still refer to the raw file (see step 3a).
-            if [ "${_f##*/}" = check-push-must-pass.shs ] && [ -s "$_wd/deadsed" ]; then
-                sed -f "$_wd/deadsed" "$_f" 2>/dev/null
-            else
-                cat "$_f" 2>/dev/null
-            fi |
-            _without_shell_comment_lines |
-            $GREP -v -E '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*_(report_note|note|report)="' \
-                2>/dev/null |
-                _fixed_strings_only "$_wd/guards" |sort -u |
-                while IFS= read -r _b; do
-                    printf '%s\t%s\n' "$_f" "$_b"
-                done
-        done < "$_wd/reffiles" >> "$_wd/hits"
+        : > "$_wd/owners"
+        _guard_candidates "$_wd" </dev/null > "$_wd/candidates" || exit 2
+        _status=0
+        if command -v rg >/dev/null 2>&1; then
+            rg --no-config --color never -a -n -o -F -f "$_wd/guards" --no-filename \
+                < "$_wd/candidates" > "$_wd/matches" || _status=$?
+        else
+            $GREP -a -n -o -F -f "$_wd/guards" \
+                < "$_wd/candidates" > "$_wd/matches" || _status=$?
+        fi
+        [ "$_status" -le 1 ] || exit 2
+        # Numbered matches arrive in order, possibly several on one line.
+        awk -v owners="$_wd/owners" '{
+            colon = index($0, ":")
+            line = substr($0, 1, colon - 1) + 0
+            if (line < 1 || line < current) exit 2
+            while (current < line) {
+                if ((getline path < owners) <= 0) exit 2
+                current++
+            }
+            print path "\t" substr($0, colon + 1)
+        }' "$_wd/matches" > "$_wd/hits" || exit 2
     fi
 
     # 3b. MANIFEST-DRIVEN INVOCATION IS REAL WIRING, and the textual BFS above
