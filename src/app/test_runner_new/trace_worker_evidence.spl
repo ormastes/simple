@@ -2,14 +2,15 @@
 use app.test_runner.nogc_sync_mut.trace_sidecar.{read_trace_case_event_sidecar}
 use app.test_runner.nogc_sync_mut.trace_digests.{trace_events_for_recording}
 use std.common.traceability.case_events.{decode_trace_case_events}
-use std.common.traceability.run_plan.{TraceRunPlan, TraceCaseEventFile, reconcile_trace_case_events}
-use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
+use std.common.traceability.run_plan.{TraceRunPlan, TraceCaseEventFile}
+use app.test_runner_new.trace_worker_output.{frozen_worker_result}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 
 # The source digest must come from the completed interpreter receipt.
 # The binary digest must already be present on every emitted event.
 pub fn read_frozen_case_evidence(plan: TraceRunPlan, test_path: text, executed_sha256: text,
-        evidence_path: text) -> Result<TraceCaseEventFile, text>:
+        evidence_path: text) -> Result<TestRunResult, text>:
     if not plan.binary_id.starts_with("worker-sha256:") or plan.cases.len() == 0 or executed_sha256 == "":
         return Err("frozen evidence requires worker and source identities")
     for item in plan.cases:
@@ -20,16 +21,10 @@ pub fn read_frozen_case_evidence(plan: TraceRunPlan, test_path: text, executed_s
     if problem != "": return Err(problem)
     val events = trace_events_for_recording(decode_trace_case_events(raw)?, executed_sha256)?
     val file = TraceCaseEventFile(test_path: test_path, events: events)
-    val completion = reconcile_trace_case_events(plan, [file])?
-    if completion.complete != TraceCompletenessV1.Complete:
-        return Err(completion.reason)
-    var passed = 0
-    var failed = 0
-    for attempt in completion.attempts:
-        if attempt.outcome == "passed": passed += 1
-        elif attempt.outcome == "failed": failed += 1
-        else: return Err("nonterminal frozen case outcome")
+    val run = frozen_worker_result(plan, file)?
+    val passed = run.total_passed
+    val failed = run.total_failed
     val tally = file_read_regular_no_follow_bounded(evidence_path, 128)?
     if tally != "simple-bdd-v1\n{passed}\n{failed}\n":
         return Err("framework tally differs from observed outcomes")
-    Ok(file)
+    Ok(run)

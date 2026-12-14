@@ -1,3 +1,6 @@
+use app.test_runner.nogc_sync_mut.test_runner_output_core.{test_run_result_sdn}
+use app.test_runner_new.sdn_wrapper.{verify_test_sdn_result_frame}
+use std.common.traceability.case_events.{decode_trace_case_events}
 # Isolated diagnostic. Verify the Simple framework's stream without relying
 # on the compiler-library harness's built-in describe/it interception.
 use app.test_runner_new.trace_worker_evidence.{read_frozen_case_evidence}
@@ -20,14 +23,19 @@ fn main() -> i64:
             test_definition_id: "definition-" + name, lane_id: "lane", source_sha256: digest))
     val plan = TraceRunPlan(run_id: "run", subject_id: "subject", configuration_id: "config",
         expectation_id: "expected", binary_id: "worker-sha256:" + binary.value, cases: cases)
-    val file = match read_frozen_case_evidence(plan, source, digest, path):
+    val run = match read_frozen_case_evidence(plan, source, digest, path):
         case Err(reason):
             print reason
             return 11
         case Ok(value): value
-    if file.events.len() != 4 or file.events[1].outcome != "passed" or file.events[3].outcome != "failed": return 12
-    if file.events[3].facts.unwrap().failure.unwrap().value != "deliberate fixture failure": return 13
-    if file.events[0].facts.unwrap().definition_digest.unwrap().value != digest: return 14
+    if run.total_passed != 1 or run.total_failed != 1 or run.is_ok(): return 23
+    val events = decode_trace_case_events(run.files[0].trace_case_events_sdn).unwrap()
+    if events.len() != 4 or events[1].outcome != "passed" or events[3].outcome != "failed": return 12
+    if events[3].facts.unwrap().failure.unwrap().value != "deliberate fixture failure": return 24
+    val document = test_run_result_sdn(run).unwrap()
+    val response = verify_test_sdn_result_frame(document, 1).unwrap()
+    if response.exit_code != 1 or not response.document.contains("deliberate fixture failure"): return 25
+    if events[0].facts.unwrap().definition_digest.unwrap().value != digest: return 14
     if read_frozen_case_evidence(plan, source, "changed", path).is_ok(): return 15
     val scratch = secure_temp_dir(".", "trace-evidence-check").unwrap()
     val copy = scratch + "/result"
@@ -40,6 +48,15 @@ fn main() -> i64:
     val lines = file_read(stream).split("\n")
     if not file_write(stream, lines[0] + "\n"): return 19
     if read_frozen_case_evidence(plan, source, digest, copy).is_ok(): return 20
+    val passing = TraceRunPlan(run_id: "run", subject_id: "subject", configuration_id: "config",
+        expectation_id: "expected", binary_id: plan.binary_id, cases: [cases[0]])
+    if not file_write(stream, lines[0] + "\n" + lines[1] + "\n"): return 26
+    if not file_write(copy, "simple-bdd-v1\n1\n0\n"): return 27
+    val green = read_frozen_case_evidence(passing, source, digest, copy).unwrap()
+    if not green.is_ok() or green.total_passed != 1 or green.files[0].path != source: return 28
+    val success = test_run_result_sdn(green).unwrap()
+    if verify_test_sdn_result_frame(success, 0).unwrap().exit_code != 0: return 29
+    if verify_test_sdn_result_frame(success, 1).is_ok(): return 30
     if not dir_remove_all(scratch): return 22
     print "TRACE_WORKER_EVIDENCE_OK"
     0
