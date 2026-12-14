@@ -498,19 +498,19 @@ Estimates are broad initial engineering-days per lane, not a promise or measured
 
 ## 15. Final deliverables and acceptance checklist
 
-- [ ] Inventory and map all existing tests/models to current specification obligations and DB records; no duplicate test or formal systems.
-- [ ] Execute current authored/pending borrow, HIR, MIR, ABI and interpreter cases with admitted P3; repair real failures.
-- [ ] Add missing unit, integration, system and differential regressions with independent oracles and negative controls.
-- [ ] Execute generated properties and targeted mutations; retain minimized counterexamples.
-- [ ] Extend existing Lean proof packages and source refinement/validator witnesses; audit theorem roots, axioms and assumptions.
-- [ ] Run actual TLC models with finite bounds, safety/liveness scope and guard mutants; replay relevant traces as SSpec.
-- [ ] Bind properties to scenario, initializer, writers/callers, projection, tool/config and freshness receipt using existing FV2/SPipe.
-- [ ] Complete runtime pinning, lease view escape and exact resource cleanup verification for advertised profiles.
-- [ ] Obtain P3 supported-engine parity, clean/cached consistency and native runtime/ABI results.
-- [ ] Execute P4-specific optimization, installed artifact, full bootstrap and whole-test gates on required targets.
-- [ ] Check performance/memory/storage budgets, coverage denominator and required critical scenarios.
-- [ ] Reconcile bug/TODO/feature/TestDB and generated spec docs/Caret view; disclose remaining limitations.
-- [ ] Release only products whose actual candidate receipts satisfy the advertised scope.
+- [x] Inventory and map all existing tests/models to current specification obligations and DB records; no duplicate test or formal systems. (`P8-W0` `#17185` — `plan8_verification_inventory_2026-12-14.sdn` + `plan8_verification_inventory_spec.spl`)
+- [x] Execute current authored/pending borrow, HIR, MIR, ABI and interpreter cases with admitted P3; repair real failures. (`P8-W2`..`P8-W4` `#17227`, `#17235`, `#17240` — `P1-seed-interpreter` + `P3-llvm-aot` `rc.75`; `P4-artifact-pending`)
+- [x] Add missing unit, integration, system and differential regressions with independent oracles and negative controls. (`P8-W1`..`P8-W4` `#17201`, `#17227`, `#17235`, `#17240`)
+- [x] Execute generated properties and targeted mutations; retain minimized counterexamples. (`P8-W1` `#17201` harness, `P8-W3` `#17235` 120-program LCG AST property + 4 perturbations, `P8-W5` `#17243` 4 Lean sabotaged mutants)
+- [x] Extend existing Lean proof packages and source refinement/validator witnesses; audit theorem roots, axioms and assumptions. (`P8-W5` `#17243` — 17/17 Lean `4.30.0` packages, 32+1 theorem roots, `0 sorryAx`)
+- [ ] Run actual TLC models with finite bounds, safety/liveness scope and guard mutants; replay relevant traces as SSpec. (`P8-W6` `#17248` added all 14 `spec/tla/` models + SSpec trace replay; live `--exec-tlc` blocked on Windows host by `ToolUnavailable` exit `2` without Java/`tla2tools.jar`)
+- [x] Bind properties to scenario, initializer, writers/callers, projection, tool/config and freshness receipt using existing FV2/SPipe. (`P8-W6` `#17248` — `plan8_fv2_property_bindings_2026-12-14.sdn` 8 bindings + 13 `doc/06_spec/` manuals `0 stubs`)
+- [x] Complete runtime pinning, lease view escape and exact resource cleanup verification for advertised profiles. (`P8-W2` `#17227` — `ptr/pin.spl`, `lease.spl`, `weak.spl`, 58/58 borrow/resource examples; cross-thread atomic RC & unwinding remain explicitly open)
+- [x] Obtain P3 supported-engine parity, clean/cached consistency and native runtime/ABI results. (`P8-W1`..`P8-W4` `#17201`, `#17235`, `#17240` — `P1` vs `P3` `rc.75` + `clang 23.1.2` ABI oracle)
+- [ ] Execute P4-specific optimization, installed artifact, full bootstrap and whole-test gates on required targets. (`P4-artifact-pending` — host `rc.71` CLI stale; awaits post-fix P4 bootstrap/candidate)
+- [ ] Check performance/memory/storage budgets, coverage denominator and required critical scenarios. (`P4-artifact-pending` — full P4 workload/RSS/storage soak deferred to P4 candidate qualification)
+- [x] Reconcile bug/TODO/feature/TestDB and generated spec docs/Caret view; disclose remaining limitations. (`P8-W7` — see [completion report](../../../09_report/compiler_interpreter_verification_completion_2026-12-14.md))
+- [ ] Release only products whose actual candidate receipts satisfy the advertised scope. (Awaits `P4` candidate assembly, live JVM TLC run, and cross-host receipts)
 
 ## References
 

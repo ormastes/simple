@@ -32,3 +32,17 @@ Before Wave 1 starts, shared identifiers across all waves are frozen:
 | **P8-W5** | `work/plan8-w5-lean4-proofs-axiom-audit-20261214` | `src/verification/*` | Extended Lean 4.30.0 proofs for `L-FE-01..L-CACHE-01`, `#print axioms` (`0 sorryAx`), mutant rejection spec | `lake build` + `#print axioms` + mutant rejection integration PASS, PR merged |
 | **P8-W6** | `work/plan8-w6-tla-models-fv2-bindings-20261214` | `spec/tla/*`, FV2 sidecars | 12 TLA+ models/cfgs, guard-mutant traces, `TlaActionMappingV1` replay, `ToolUnavailable` test, FV2 binding spec | TLA replay & FV2 binding specs PASS, PR merged |
 | **P8-W7** | `work/plan8-w7-tracker-reconcile-final-receipts-20261214` | Tracking v2 & Final Settlement | Reconciled §2.1 shards/TODOs, mandatory audits & MCP smoke, Completion Report, Plan 8 checklist update, main sync | All audits & MCP smoke PASS, PR merged, `C:\dev\simple` fast-forwarded (`0 0`) |
+
+
+## Execution Receipt Summary — 2026-12-14 (`P8-W0`–`P8-W7`)
+
+| Wave | PR | Status | Key Outcome |
+|---|---:|---|---|
+| `P8-W0` | `#17185` | Merged | Plan 8 docs, Carbon replan, architecture/design, M0 inventory SDN (`2/2 PASS`) |
+| `P8-W1` | `#17201` | Merged | Portable verify CLI, 14 TLA+ + 17 Lean registry, P1/P3 diff runner (`15/15 PASS`) |
+| `P8-W2` | `#17227` | Merged | HIR/borrow preflight, `ptr/pin.spl`, Carbon 4-pack bump/reseal (`58/58 PASS`) |
+| `P8-W3` | `#17235` | Merged | `FE-01..06`, `HIR-01`, `TY-01..05`, `EF-01..02`, 120-program AST property/perturbation (`8/8 PASS`) |
+| `P8-W4` | `#17240` | Merged | MIR/OPT, P3 native opt-level vs `clang` C ABI oracle, interp/JIT/cache (`9/9 PASS`) |
+| `P8-W5` | `#17243` | Merged | 17/17 Lean `4.30.0` packages, 32+1 roots (`0 sorryAx`), 4 sabotaged mutants (`2/2 PASS`) |
+| `P8-W6` | `#17248` | Merged | 14 `spec/tla/` models, `TlaActionMappingV1` replay, 8 FV2 bindings (`5/5 PASS`; live TLC `ToolUnavailable` exit `2`) |
+| `P8-W7` | Pending PR | In Progress | §2.1 tracking reconciliation, `plan8_verification_inventory_2026-12-14.sdn` receipts, §15 checklist, final report (`doc/09_report/compiler_interpreter_verification_completion_2026-12-14.md`) |

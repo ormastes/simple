@@ -72,3 +72,13 @@ under `_MSC_VER`, and `__attribute__((weak))` elsewhere (guarded by
 `!defined(SIMPLE_RUNTIME_PACKAGE_CHMOD_OWNER)`) — resolves `rc.75`/`rc.76`
 links while letting `runtime_package_chmod.c` win as the strong definition on all
 post-`fa97ebcaa21` builds.
+
+## 2026-12-14 Plan 8 Verification Receipt
+
+Appended by Plan 8 Wave 2/7 (`P8-W2` PR `#17227`):
+
+- **Observed `rc.75` (`P3-llvm-aot`) producer boundary:**
+  - Direct `native-build` probes using `build/rc-qualified/rc75/simple-stage3-1.0.0-rc.75-windows-x86_64-msvc.exe` confirmed that `rc.75` compiles `src/lib/nogc_sync_mut/ptr/{weak,lease,pin}.spl` cleanly while its compiled-in MIR checker still rejects `@no_gc(strict)` helpers using `values[0]` indexing, `ClosureCreate`, or `to_text()`.
+  - `TODO 1142` (`verified_cas_short_borrow_non_escape_spec.spl`) and `strict_preflight_native_gate_spec.spl` pass against the source-tree compiler updates via `P1`/`P3` checks, whereas the prebuilt `rc.75` binary preserves the old MIR check behavior until rebuilt from post-fix sources.
+- **Baseline retention decision:**
+  - Retain this bootstrap compatibility workaround (`values.len()`, indexed element checks, and weak `rt_package_chmod` fallback) until the published minimum bootstrap producer baseline exceeds `rc.75`/`rc.76` and a fresh admitted `P3`/`P4` compiler binary is qualified.
