@@ -2545,6 +2545,21 @@ impl MirLowering:
         acc = self.emit_raw_strcat(acc, close_paren)
         acc
 
+    me box_runtime_value_local_is_native_enum(local: LocalId) -> bool:
+        """True when `local` carries a remembered HIR type naming a registered
+        native enum. Such a slot always holds the rt_enum_new handle (payloadless
+        variants included; see decode_declared_enum_payload_slot), even when an
+        untyped if/match join erased its MIR type to I64 and dropped the
+        runtime-value mark (`val v = if c: f()? else: param`). Int-boxing it
+        stored `handle << 3` into the container, which read back as no variant
+        (bug native_index_store_miscompile_rc71_2026-12-13)."""
+        if val enum_hir_type = self.find_local_hir_type(local.id):
+            match enum_hir_type.kind:
+                case HirTypeKind.Named(enum_owner, _):
+                    return enum_payload_nominal_kind(enum_owner, self.symbols) == 3 and self.enum_constructor_symbol_owner(enum_owner) != ""
+                case _: ()
+        false
+
     me box_runtime_value_local_is_record(local: LocalId) -> bool:
         """True when `local` is known to hold a struct/class value although
         its MIR type may be the erased I64: a struct-name provenance entry, or
@@ -3240,7 +3255,9 @@ impl MirLowering:
         # the pointer into `ptr << 3` before rt_dict_set / rt_array_push
         # (doc/08_tracking/bug/record_local_int_boxed_as_wide_int_2026-10-25.md).
         # A Struct-typed local already passes through via `case _` below.
-        if self.box_runtime_value_local_is_record(local):
+        # A registered native enum local is an rt_enum_new handle for the same
+        # reason (bug native_index_store_miscompile_rc71_2026-12-13).
+        if self.box_runtime_value_local_is_record(local) or self.box_runtime_value_local_is_native_enum(local):
             self.builder = b
             return local
         val boxed = match type_.kind:

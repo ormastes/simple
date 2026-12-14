@@ -1,0 +1,117 @@
+# @req native_index_store_miscompile_rc71_2026-12-13
+"""
+# A registered native enum local is never int-boxed into a container
+
+Bug native_index_store_miscompile_rc71_2026-12-13 (P1). The rc.71 natively
+built interpreter left `<unknown>` in every slot after `a[i] = v`. The
+interpreter store (8d226d6a95bd) did:
+
+    val ival = if op.?: self.apply_assign_op(..)? else: value
+    updated = updated.push(if ei == i: ival else: elements[ei])
+
+The untyped if-join erased the enum slot to I64 and dropped the
+runtime-value mark (only the `?` arm carried it), so the container boxing
+path called `rt_value_int_wide` on the rt_enum_new handle and stored
+`handle << 3`. The poisoned `ival` then also poisoned the push join, so every
+slot was wrong. Measured on the rc.71 producer: `val ival = if ..? else: v`
+then push -> bad slot; the same without `?` -> good.
+
+Each case lowers a function and counts `rt_value_int_wide` calls. Enum joins
+must have none; an i64 control must still box (keeps the detector live).
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val data_source = "pub enum Val:\n    Int(v: i64)\n    Str(s: text)\n    Nil\n\npub fn bump(x: Val) -> Result<Val, text>:\n    Ok(x)\n"
+
+fn int_wide_boxes(body: text, fn_name: text) -> i64:
+    val consumer_source = "use lib.data.*\n\n" + body
+    val log = Logger(level: 0)
+    val data_ast = parse_full_frontend(data_source, "lib/data.spl", "lib.data", log)
+    val consumer_ast = parse_full_frontend(consumer_source, "app/main.spl", "app.main", log)
+    var modules: Dict<text, Module> = {}
+    modules["lib.data"] = data_ast
+    modules["app.main"] = consumer_ast
+    val sources = [
+        SourceFile(path: "lib/data.spl", content: data_source, module_name: "lib.data"),
+        SourceFile(path: "app/main.spl", content: consumer_source, module_name: "app.main")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var data_lowering = hirlowering_for_module(data_ast.name, surfaces)
+    var consumer_lowering = hirlowering_for_module(consumer_ast.name, surfaces)
+    val data_hir = data_lowering.lower_module(data_ast)
+    val consumer_hir = consumer_lowering.lower_module(consumer_ast)
+    var mir_lowering = MirLowering.new(consumer_hir.symbols)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["data_hir"] = data_hir
+    prescan_mods["consumer_hir"] = consumer_hir
+    mir_lowering.prescan_module_struct_names(prescan_mods, "data_hir")
+    mir_lowering.prescan_module_struct_names(prescan_mods, "consumer_hir")
+    val mir = mir_lowering.lower_module(consumer_hir, [data_hir, consumer_hir])
+    if mir_lowering.errors.len() > 0:
+        return -1
+    var found = false
+    var boxes = 0
+    for function in mir.functions.values():
+        if function.name == fn_name or function.name.ends_with("." + fn_name):
+            found = true
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(value, _):
+                                    match value:
+                                        case MirConstValue.Str(name):
+                                            if name == "rt_value_int_wide":
+                                                boxes = boxes + 1
+                                        case _: pass
+                                case _: pass
+                        case _: pass
+    if not found:
+        return -2
+    boxes
+
+# The rc.71 reduction: a `?` arm joined with a plain enum parameter.
+val try_join_push = "fn pick(op: i64?, value: Val) -> Result<[Val], text>:\n    val ival = if op.?: bump(value)? else: value\n    var updated: [Val] = []\n    updated = updated.push(ival)\n    Ok(updated)\n"
+
+# The original store loop: the poisoned join feeds a second push join.
+val try_join_rebuild = "fn store(elements: [Val], i: i64, op: i64?, value: Val) -> Result<[Val], text>:\n    val ival = if op.?: bump(value)? else: value\n    var updated: [Val] = []\n    var ei = 0\n    while ei < elements.len():\n        updated = updated.push(if ei == i: ival else: elements[ei])\n        ei = ei + 1\n    Ok(updated)\n"
+
+# Same join written to a dict slot.
+val try_join_dict = "fn put(op: i64?, value: Val) -> Result<Dict<text, Val>, text>:\n    val ival = if op.?: bump(value)? else: value\n    var out: Dict<text, Val> = {}\n    out[\"k\"] = ival\n    Ok(out)\n"
+
+# A match-expression join with a `?` arm.
+val try_match_join = "fn pick_m(op: i64?, value: Val) -> Result<[Val], text>:\n    val ival = match op:\n        case Some(_): bump(value)?\n        case _: value\n    var updated: [Val] = []\n    updated = updated.push(ival)\n    Ok(updated)\n"
+
+# Control: an i64 element must still be boxed.
+val int_control = "fn ints(xs: [i64], i: i64) -> [i64]:\n    var updated: [i64] = []\n    var ei = 0\n    while ei < xs.len():\n        updated = updated.push(if ei == i: 9 else: xs[ei])\n        ei = ei + 1\n    updated\n"
+
+describe "native enum join is not int-boxed (native_index_store_miscompile_rc71_2026-12-13)":
+    it "keeps a Try-arm enum join as a handle when pushed":
+        expect(int_wide_boxes(try_join_push, "pick")).to_equal(0)
+
+    it "keeps both slots of the rebuilt store loop as handles":
+        expect(int_wide_boxes(try_join_rebuild, "store")).to_equal(0)
+
+    it "keeps a Try-arm enum join as a handle in a dict store":
+        expect(int_wide_boxes(try_join_dict, "put")).to_equal(0)
+
+    it "keeps a match-arm Try enum join as a handle when pushed":
+        expect(int_wide_boxes(try_match_join, "pick_m")).to_equal(0)
+
+    it "still boxes i64 elements (control)":
+        expect(int_wide_boxes(int_control, "ints")).to_be_greater_than(0)
