@@ -3,6 +3,9 @@
 set -eu
 cd "$(dirname "$0")/../.."
 . scripts/lib/host.shs
+root=$(pwd -P)
+BOOTSTRAP_STAGE3_FACADE_PATH="$root/scripts/check/lib/bootstrap-stage3-provenance.shs"
+. "$BOOTSTRAP_STAGE3_FACADE_PATH"
 work=$(mktemp -d "${TMPDIR:-/tmp}/stage2-parse-rss.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 2' HUP INT TERM
@@ -72,6 +75,8 @@ producer_snapshot() (
     source_hash=$(hash_file "$source_path") || exit 1
     test "$(field source_snapshot_sha256 "$admission")" = "$source_hash" || exit 1
     test "$(field source_snapshot_sha256 "$parent")" = "$source_hash" || exit 1
+    bootstrap_stage3_source_snapshot "$work/source-observed" "$3" || exit 1
+    test "$(hash_file "$work/source-observed")" = "$source_hash" || exit 1
     printf '%s\n' "$source_hash"
 )
 
@@ -106,13 +111,23 @@ if [ "${1:-}" = --selftest ]; then
     reject 2 1000000000 zero
     echo '[BOOTSTRAP-PHASE] +8ms phase2:parse:returned ok=true errors=0 peak_kib=123' >"$p.log"
     reject 2 1000000000 missing
+    fixture_root="$work/checkout"
+    for dir in src/compiler src/app src/lib src/os src/runtime src/package_ownership \
+        src/plugins src/compositions examples/10_tooling scripts/bootstrap scripts/check/lib \
+        test/03_system/app/bootstrap_builder/feature test/fixtures/bootstrap_builder; do
+        mkdir -p "$fixture_root/$dir"
+    done
+    printf '%s\n' cli >"$fixture_root/scripts/bootstrap/stage2-build-input-app-dirs.txt"
+    printf '%s\n' 'val answer = 42' >"$fixture_root/src/compiler/fixture.spl"
+    fixture_snapshot="$work/admitted.snapshot"
+    bootstrap_stage3_source_snapshot "$fixture_snapshot" "$fixture_root"
     candidate=$(hash_file "$p.result")
-    source_hash=$(hash_file "$p.log")
+    source_hash=$(hash_file "$fixture_snapshot")
     cat >"$work/admission" <<EOF
 schema=simple-bootstrap-stage2-admission-v2
 status=admitted
 candidate_sha256=$candidate
-source_snapshot_path=$p.log
+source_snapshot_path=$fixture_snapshot
 source_snapshot_sha256=$source_hash
 EOF
     cat >"$work/parent" <<EOF
@@ -124,13 +139,16 @@ source_snapshot_sha256=$source_hash
 admission_receipt_path=$work/admission
 admission_receipt_sha256=$(hash_file "$work/admission")
 EOF
-    test "$(producer_snapshot "$work/parent" "$candidate")" = "$source_hash"
+    test "$(producer_snapshot "$work/parent" "$candidate" "$fixture_root")" = "$source_hash"
     refuse_producer() {
-        if producer_snapshot "$1" "$2" >/dev/null; then
+        if producer_snapshot "$1" "$2" "$fixture_root" >/dev/null; then
             echo "unexpected producer acceptance: $3" >&2
             exit 1
         fi
     }
+    printf '%s\n' 'val answer = 43' >"$fixture_root/src/compiler/fixture.spl"
+    refuse_producer "$work/parent" "$candidate" stale-checkout
+    printf '%s\n' 'val answer = 42' >"$fixture_root/src/compiler/fixture.spl"
     refuse_producer "$work/parent" "$source_hash" wrong-compiler
     sed '/^admission_receipt_/d' "$work/parent" >"$work/missing"
     refuse_producer "$work/missing" "$candidate" missing-admission
@@ -142,7 +160,7 @@ EOF
     echo changed >>"$work/admission"
     refuse_producer "$work/parent" "$candidate" changed-admission
     sed -i '$d' "$work/admission"
-    echo changed >>"$p.log"
+    echo changed >>"$fixture_snapshot"
     refuse_producer "$work/parent" "$candidate" changed-source
     echo 'PASS Stage 2 parse RSS measurement controls'
     exit 0
@@ -153,7 +171,7 @@ stage2=${1:?expected a Stage 2 executable}
 test -x "$stage2"
 receipt=$(dirname "$stage2")/stage2-provenance.receipt
 digest=$(hash_file "$stage2")
-snapshot=$(producer_snapshot "$receipt" "$digest") || {
+snapshot=$(producer_snapshot "$receipt" "$digest" "$root") || {
     echo 'FAIL Stage 2 producer admission or source snapshot mismatch' >&2
     exit 1
 }
@@ -168,7 +186,7 @@ measure() {
     rc=0
     SIMPLE_PHASE_RSS=1 SIMPLE_COMPILER_PHASE_PROFILE=1 SIMPLE_LIB="$PWD/src" \
         SIMPLE_TEST_RESULT_FILE="$p.result" timeout 600 /usr/bin/time -f '%M' -o "$p.peak" \
-        "$stage2" run "$spec" --mode=interpreter >"$p.log" 2>&1 || rc=$?
+        "$stage2" run --mode=interpreter "$spec" >"$p.log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ] || ! verify_measurement "$p" "$2" "$3"; then
         echo "FAIL $spec exit=$rc" >&2
         tail -n 8 "$p.log" >&2
