@@ -1,7 +1,7 @@
 # JIT never frees a holder's replaced array copy
 
 **Filed:** 2026-12-13 (lane sub4-seedarr, Fable ruling (c) on seed_shares_stored_arrays_value_semantics_2026-12-13)
-**Status:** fixed for the two reported JIT cases
+**Status:** fixed for the two reported JIT cases; nested / class / plain-local holder shapes fixed in source, verification_pending (seed not redeployed)
 **Area:** Rust seed MIR lowering / JIT runtime (`src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs`, array release)
 
 When a stored array source is written in place after the store, the store
@@ -143,7 +143,7 @@ are freed. Object shells are not touched.
   RHS is evaluated and stored.
 
 Seed built from this branch (base `c13c44e7faf`; no `src/compiler_rust`
-change since `87a02954c01`), sha256 prefix `cbec2b4c2eff076a` (source `90ca606b6c1` minus this doc line; the measured table used a whitespace-only earlier build, `7d872551f8c4a3d4`, re-checked on the final one: 40,224 / 35,240 / 30,696 KB), kept at
+change since `87a02954c01`), sha256 prefix `9af3909e2ff49e94` (source: the follow-up commit on `work/sub4-jit-holder-shapes-20261214`; the table below was measured on an earlier build of the first commit and re-checked on the final one: 39,900 / 35,444 / 30,996 KB), kept at
 `~/.claude/handover/sub4-20261213/seed_jitfree2`. "Before" is `seed_jitfree`
 (`4d35634bf19c3b95`). `simple run --mode=jit`, 65,536 iterations, 4,096
 elements, `/usr/bin/time %M`:
@@ -156,7 +156,7 @@ elements, `/usr/bin/time %M`:
 | w1 (already fixed) | 35,368 KB | 35,368 KB | equal |
 | r_field | 31,396 KB | 31,188 KB | equal |
 
-Negatives: 25 CLI probes (`jitfree2_probes/`), and their JIT output equals
+Negatives: 25 CLI probes at first (31 with the follow-up below) (`jitfree2_probes/`), and their JIT output equals
 `SIMPLE_EXECUTION_MODE=interpreter` on both seeds. Per shape they cover:
 `val x = <holder place>` (copied `Let`), `[holder.buf]`, `keep.push(..)`,
 `hs.push(c)`, an alias before replacement, a by-value closure capture, a
@@ -167,7 +167,7 @@ old buffer, `o.s.buf.push(i)` growth between replacements, `o.s.buf = ..` and
 
 Results:
 
-- `tests/jit_replaced_array_holder.rs`: 16/16 pass (8 new: three retained-byte
+- `tests/jit_replaced_array_holder.rs`: 16/16 pass at first (8 new: three retained-byte
   positives, each under 4 MiB against 64 MiB unreleased, plus negatives).
 - `mir::lower::tests`: 1007/1007 pass. A10 in `array_release_tests.rs` now
   pins both forms. With no later write, `b = a` is an alias and is kept. With
@@ -185,5 +185,25 @@ Results:
   1.44 to 1.98 s and about 343 MB after, against 1.53 to 2.01 s and about
   343 MB before.
 
+Regression found in review and fixed in a follow-up commit. At first, a
+holder whose only snapshot was nested joined `snapshot_holders`. That removed
+it from `field_release_structs`, so its direct field stores stopped freeing.
+Measured with `O(arr: [0], s: S(buf: b, n: 0))` and 65,536 runs of
+`o.arr = [i; 4096]`: 28,872 KB before the change, 2,136,424 KB after it.
+Nested evidence now lives in `nested_snapshot_holders`. Only the
+`replaced_snapshots` loop reads it, and the probe measures 32,252 KB. The
+regression is pinned by `mixed_nested_snapshot_keeps_direct_field_store_release`
+(17/17 now).
+
+Sentinel negatives replace the holder twice and then allocate 64 `[777, 777]`
+arrays before reading the earlier binding, so a dangling alias would show the
+reused block. These probes are `s_nn_place`, `s_c_place`, `s_p_place` and
+`s_c_alias`. Two class stash probes cover a method that pushes `self` into a
+returned list and one that pushes it into a global (`c_stash_list`,
+`c_stash_global`). All 31 negatives equal the interpreter. The specs, macho
+specs and the 34 fixture programs were rerun on the final binary with the
+same results.
+
 The seed is not redeployed. These three shapes stay `verification_pending`
-until a redeployed seed reproduces the numbers above.
+until a redeployed seed reproduces the numbers above. The `bugs` row stays
+`closed`, because its closure covers the two reported shapes.

@@ -625,6 +625,10 @@ struct Analysis<'a> {
     /// Roots of a nested non-primitive place read (`o.s.buf`) that may
     /// become a second holder: their `nested_owned` buffers stay unreleased.
     nested_read_roots: HashSet<usize>,
+    /// Holders whose only snapshot evidence is inside a nested literal. Kept
+    /// apart from `snapshot_holders` so they keep the direct field-store
+    /// release path (`field_release_structs`) they had before.
+    nested_snapshot_holders: HashSet<usize>,
     /// A direct field write needs the separate field-store ownership proof.
     field_mutations: HashSet<usize>,
     poisoned: bool,
@@ -1023,6 +1027,7 @@ pub(crate) fn compute_borrow_summary(
                 snapshot_holders: HashSet::new(),
                 nested_owned: HashMap::new(),
                 nested_read_roots: HashSet::new(),
+                nested_snapshot_holders: HashSet::new(),
                 field_mutations: HashSet::new(),
                 poisoned: false,
                 borrow: None,
@@ -1718,6 +1723,7 @@ fn compute_fresh_returns(
                 snapshot_holders: HashSet::new(),
                 nested_owned: HashMap::new(),
                 nested_read_roots: HashSet::new(),
+                nested_snapshot_holders: HashSet::new(),
                 field_mutations: HashSet::new(),
                 poisoned: false,
                 borrow: Some(borrow),
@@ -2009,6 +2015,7 @@ fn compute_fresh_texts(
                                 snapshot_holders: HashSet::new(),
                                 nested_owned: HashMap::new(),
                                 nested_read_roots: HashSet::new(),
+                                nested_snapshot_holders: HashSet::new(),
                                 field_mutations: HashSet::new(),
                                 poisoned: false,
                                 borrow: Some(borrow),
@@ -2467,6 +2474,7 @@ pub(crate) fn compute_array_move_sites(
             snapshot_holders: HashSet::new(),
             nested_owned: HashMap::new(),
             nested_read_roots: HashSet::new(),
+            nested_snapshot_holders: HashSet::new(),
             field_mutations: HashSet::new(),
             poisoned: false,
             borrow,
@@ -2518,7 +2526,13 @@ pub(crate) fn compute_array_move_sites(
             // passed, used as a method receiver or captured, so it is the sole
             // reference to its object, and every write is a literal of its own
             // type whose array fields got private buffers (rule 1).
-            for &idx in a.snapshot_holders.intersection(&sites.field_release_structs) {
+            let holders: Vec<usize> = a
+                .snapshot_holders
+                .union(&a.nested_snapshot_holders)
+                .copied()
+                .filter(|idx| sites.field_release_structs.contains(idx))
+                .collect();
+            for idx in holders {
                 if a.let_counts[&idx] != 1 || a.field_mutations.contains(&idx) {
                     continue;
                 }
@@ -2967,7 +2981,7 @@ impl<'a> Analysis<'a> {
             let mut snapshot = false;
             let nested = self.inline_owned(value, false, &mut snapshot);
             if snapshot {
-                self.snapshot_holders.insert(idx);
+                self.nested_snapshot_holders.insert(idx);
             }
             let met = match self.nested_owned.get(&idx) {
                 Some(prev) => super::object_borrow::meet_owned(prev, &nested),

@@ -400,3 +400,28 @@ fn main() -> i64:
 "#);
     assert_eq!(answer, 125);
 }
+
+#[test]
+fn mixed_nested_snapshot_keeps_direct_field_store_release() {
+    // A nested snapshot must not take the holder off the direct field-store
+    // release path (`field_release_structs`): each `o.arr = ..` still frees
+    // the replaced buffer.
+    let (answer, retained) = run(r#"
+struct S:
+    buf: [i64]
+    n: i64
+struct O:
+    arr: [i64]
+    s: S
+
+fn main() -> i64:
+    var b = [1, 2]
+    var o = O(arr: [0], s: S(buf: b, n: 0))
+    b[0] = 5
+    for i in 0..2048:
+        o.arr = [i; 4096]
+    o.arr[0] * 10 + o.s.buf[0]
+"#);
+    assert_eq!(answer, 20471);
+    assert!(retained < 4 * 1024 * 1024, "retained {retained} bytes");
+}
