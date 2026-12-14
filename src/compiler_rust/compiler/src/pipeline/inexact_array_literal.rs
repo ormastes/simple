@@ -23,7 +23,7 @@ fn integer_literal(expr: &Expr) -> Option<i128> {
 
 #[derive(Default)]
 struct Check<'a> {
-    scopes: Vec<HashMap<String, (Option<NumericKind>, Option<String>)>>,
+    scopes: Vec<Option<HashMap<String, (Option<NumericKind>, Option<String>)>>>,
     functions: HashMap<&'a str, Option<&'a FunctionDef>>,
     fields: HashMap<&'a str, &'a [Field]>,
     method_results: HashMap<(&'a str, &'a str), Option<&'a Type>>,
@@ -81,7 +81,10 @@ impl<'a> Check<'a> {
     }
 
     fn lookup(&self, name: &str) -> Option<&(Option<NumericKind>, Option<String>)> {
-        self.scopes.iter().rev().find_map(|scope| scope.get(name))
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.as_ref().and_then(|map| map.get(name)))
     }
 
     fn callable(&self, callee: &Expr) -> Option<&'a FunctionDef> {
@@ -155,7 +158,9 @@ impl<'a> Check<'a> {
             None => value.and_then(|v| self.class_name(v)).map(str::to_owned),
             _ => None,
         };
-        self.scopes.last_mut().unwrap().insert(name.to_owned(), (kind, class));
+        if let Some(slot) = self.scopes.last_mut() {
+            slot.get_or_insert_with(HashMap::new).insert(name.to_owned(), (kind, class));
+        }
     }
 
     fn bind_pattern(&mut self, pat: &Pattern, ty: Option<&Type>, value: Option<&Expr>) {
@@ -178,7 +183,7 @@ impl<'a> Check<'a> {
 
 impl AstVisitor for Check<'_> {
     fn enter_block(&mut self) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(None);
     }
     fn leave_block(&mut self) {
         self.scopes.pop();
@@ -371,11 +376,83 @@ fn literal_span(candidates: &[Span], statement: Option<Span>) -> Option<Span> {
     }
 }
 
+#[cfg(test)]
+mod wave2_prefilter_tests {
+    use super::*;
+
+    #[test]
+    fn long_integer_prefilter_matches_long_decimals_and_hex_only() {
+        assert!(!has_long_integer_token("val a = [1, 2, 1_234_567]"));
+        assert!(!has_long_integer_token("val a = [_1234567, 0x123456]"));
+        assert!(has_long_integer_token("val a = [16777216]"));
+        assert!(has_long_integer_token("val a = [16_777_217]"));
+        assert!(has_long_integer_token("val a = [0x1000000]"));
+        assert!(has_long_integer_token("val a = [0X1_000_000]"));
+        assert!(has_long_integer_token("val a = [0o100000000]"));
+        assert!(has_long_integer_token("val a = [0b1_0000_0000_0000_0000_0000_0000]"));
+    }
+
+    #[test]
+    fn lazy_scopes_defer_hashmap_allocation_until_declare() {
+        let mut check = Check::default();
+        check.enter_block();
+        check.enter_block();
+        assert_eq!(check.scopes.len(), 2);
+        assert!(check.scopes[0].is_none());
+        assert!(check.scopes[1].is_none());
+        check.declare("x", Some(&Type::Simple("i64".into())), None);
+        assert!(check.scopes[0].is_none());
+        assert!(check.scopes[1].is_some());
+        check.enter_block();
+        assert!(check.scopes[2].is_none());
+        assert!(check.lookup("x").is_some());
+        check.leave_block();
+        check.leave_block();
+        check.leave_block();
+        assert!(check.scopes.is_empty());
+    }
+}
+
+fn has_long_integer_token(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    let mut digits = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            if b == b'0' && digits == 0 && matches!(bytes.get(i + 1), Some(b'x' | b'X')) {
+                i += 2;
+                let mut hex = 0usize;
+                while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    hex += 1;
+                    if hex >= 7 {
+                        return true;
+                    }
+                    i += 1;
+                }
+                digits = 0;
+                continue;
+            }
+            digits += 1;
+            if digits >= 8 {
+                return true;
+            }
+        } else if b == b'_' && digits > 0 {
+            // Underscores inside numeric literals do not add digits.
+        } else {
+            digits = 0;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(super) fn report(module: &Module, source: &str, path: &Path) {
     // Even f32 represents every integer through 2^24. Avoid visiting modules
     // without an array and a sufficiently long decimal, hex, binary or octal token.
     static CANDIDATE: OnceLock<Regex> = OnceLock::new();
     if !source.contains('[')
+        || !has_long_integer_token(source)
         || !CANDIDATE
             .get_or_init(|| Regex::new(r"(?i)[0-9][0-9_]{7}|0x[0-9a-f_]{7}").unwrap())
             .is_match(source)

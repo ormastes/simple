@@ -184,6 +184,83 @@ fn main() -> i64:
 }
 
 #[test]
+fn scalar_option_locals_release_wide_i64_and_u64_some_boxes() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn wide_i64(i: i64) -> i64:
+    var opt: Option<i64> = Some((1 << 62) + i)
+    opt.unwrap() - (1 << 62)
+
+fn wide_u64(i: i64) -> u64:
+    var opt: Option<u64> = Some((i as u64) + 1u64)
+    opt.unwrap()
+
+fn temp_u64(i: i64) -> u64:
+    (Some((i as u64) + 2u64) as Option<u64>).unwrap()
+
+fn sum_wide_i64() -> i64:
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < 10:
+        s = s + wide_i64(i)
+        i = i + 1
+    s
+
+fn sum_wide_u64() -> i64:
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < 10:
+        s = s + (wide_u64(i) as i64)
+        i = i + 1
+    s
+
+fn sum_temp_u64() -> i64:
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < 10:
+        s = s + (temp_u64(i) as i64)
+        i = i + 1
+    s
+
+fn main() -> i64:
+    sum_wide_i64() + sum_wide_u64() + sum_temp_u64()
+"#;
+
+    for jit_lane in [false, true] {
+        let mut counts = std::collections::HashMap::<String, usize>::new();
+        let jit = compile(source, jit_lane, |mir| {
+            for func in &mir.functions {
+                let releases = func
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| {
+                        matches!(
+                            inst,
+                            mir::MirInst::Call { target, .. } if target.name() == "rt_option_release_local"
+                        )
+                    })
+                    .count();
+                counts.insert(func.name.clone(), releases);
+            }
+        })
+        .unwrap_or_else(|e| panic!("jit_lane={jit_lane}: {e}"));
+        let releases = |name: &str| {
+            counts
+                .iter()
+                .find_map(|(k, v)| (k == name || k.ends_with(&format!("::{name}"))).then_some(*v))
+                .unwrap_or(0)
+        };
+        assert_eq!(releases("wide_i64"), usize::from(jit_lane), "jit_lane={jit_lane}");
+        assert_eq!(releases("wide_u64"), usize::from(jit_lane), "jit_lane={jit_lane}");
+        assert_eq!(releases("temp_u64"), usize::from(jit_lane), "jit_lane={jit_lane}");
+        assert_eq!(unsafe { jit.call_i64_void("sum_wide_i64") }.unwrap(), 45, "jit_lane={jit_lane}");
+        assert_eq!(unsafe { jit.call_i64_void("sum_wide_u64") }.unwrap(), 55, "jit_lane={jit_lane}");
+        assert_eq!(unsafe { jit.call_i64_void("sum_temp_u64") }.unwrap(), 65, "jit_lane={jit_lane}");
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 165, "jit_lane={jit_lane}");
+    }
+}
+
+#[test]
 fn scalar_option_locals_release_only_private_boxes() {
     let _guard = SERIAL.lock().unwrap();
     let source = r#"fn keep(i: i64) -> Option<i64>:

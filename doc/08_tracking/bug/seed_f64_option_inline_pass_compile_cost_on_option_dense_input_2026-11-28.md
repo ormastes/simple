@@ -1,7 +1,7 @@
 # seed_f64_option_inline_pass_compile_cost_on_option_dense_input_2026-11-28
 
 - Bug ID: `seed_f64_option_inline_pass_compile_cost_on_option_dense_input_2026-11-28`
-- Status: wait-verify (2026-12-08: `src/compiler_rust` fix committed + `cargo test` PASS; awaiting seed rebuild/redeploy of `bin/local/simple`)
+- Status: fixed (2026-12-13: verified on rebuilt Windows x86_64 `--release` seed; 3000-fn `f64?` benchmark ON vs `SIMPLE_NO_F64_OPTION_INLINE=1` +0.17% RSS within 2% budget; CU-015 specs PASS interpret & strict JIT)
 - Priority: P3
 - Canonical record: [doc/08_tracking/bug/db/seed_f64_option_inline_pass_compile_cost_on_option_dense_input_2026-11-28.sdn](db/seed_f64_option_inline_pass_compile_cost_on_option_dense_input_2026-11-28.sdn) (exact ID `seed_f64_option_inline_pass_compile_cost_on_option_dense_input_2026-11-28`).
 - Source: [src/compiler_rust/compiler/src/mir/float_option_inline.rs](../../../src/compiler_rust/compiler/src/mir/float_option_inline.rs); historical source line `0`.

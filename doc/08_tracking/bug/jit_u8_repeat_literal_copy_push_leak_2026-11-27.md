@@ -1,6 +1,6 @@
 # Seed JIT: [0u8; n] copy-then-push leaks more than a push-built [u8] (2026-11-27)
 
-Status: wait-verify (2026-12-08 A3-V1: `cargo test -p simple-compiler --test jit_u8_repeat_literal_copy_push` 4/4 PASS on `thor`; seed rebuild + `pbkdf2.spl` `@workaround` retirement pending). Seed: /home/yoon/.cache/cargo-target-wr-seed1126b/release/simple, SIMPLE_EXECUTION_MODE=jit.
+Status: fixed (2026-12-13: verified on rebuilt Windows x86_64 `--release` seed; `pbkdf2.spl` `@workaround` retired (`_pbkdf2_u8_pad_buf` uses `[0u8; total_len]`), Cargo test 4/4 + CU-015 specs 2/2 PASS interpret & strict JIT, strict-JIT 20k iter HWM 103.6 MB)
 
 ## Repro
 In `_pbkdf2_cat_u8(a, b)` (`var r: [u8] = a` then `r.push(b[i])`), pass `a` as a 64-byte pad built

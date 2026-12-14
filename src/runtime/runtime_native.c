@@ -15509,7 +15509,8 @@ int64_t rt_enum_box_free(int64_t value) {
 
 /* A compiler-proven private canonical Some. The generic C cleanup keeps
  * unit singletons and any interned boxes alive; non-interned raw-f64 boxes
- * are owned by this constructor and always safe to free. */
+ * are owned by this constructor and always safe to free, and freed scalar
+ * Some boxes also reclaim a direct wide HeapInt/HeapUInt payload box. */
 int64_t rt_option_release_local(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     if (!e || e->enum_id != 1 || !(e->discriminant == 0 || e->discriminant == RT_DISC_SOME)) return 0;
@@ -15518,7 +15519,14 @@ int64_t rt_option_release_local(int64_t value) {
         free(e);
         return 1;
     }
-    return rt_enum_box_free(value);
+    int64_t payload = e->payload;
+    if (rt_enum_box_free(value) != 1) return 0;
+    void* wide = rt_core_as_heap_int(payload);
+    if (!wide) wide = rt_core_as_heap_uint(payload);
+    if (wide && rt_core_unregister_immortal_ptr(wide)) {
+        free(wide);
+    }
+    return 1;
 }
 
 /* Reclaim the cached $word or fresh call-returned box of an inline f64?/f32?

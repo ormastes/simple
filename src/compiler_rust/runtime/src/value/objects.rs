@@ -852,17 +852,54 @@ pub extern "C" fn rt_enum_box_free(value: RuntimeValue) -> i64 {
 }
 
 /// Reclaim the box of a direct Some constructor proved private by the
-/// compiler. Rust's Some constructor allocates even for zero and booleans.
-/// The C runtime's implementation retains any shared singleton.
+/// compiler. Rust's Some constructor allocates even for zero and booleans,
+/// and wide i64/u64 values allocate a fresh HeapInt/HeapUInt payload box
+/// exclusively for that constructor; release that owned payload too when
+/// present.
 #[no_mangle]
 pub extern "C" fn rt_option_release_local(value: RuntimeValue) -> i64 {
     let Some(ptr) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
         return 0;
     };
-    if unsafe { (*ptr).enum_id != OPTION_ENUM_ID || (*ptr).discriminant != hash_variant_discriminant("Some") } {
+    let (enum_id, discriminant, payload, reserved) = unsafe {
+        ((*ptr).enum_id, (*ptr).discriminant, (*ptr).payload, (*ptr).header.reserved)
+    };
+    if enum_id != OPTION_ENUM_ID || discriminant != hash_variant_discriminant("Some") {
         return 0;
     }
-    release_owned_enum_box(ptr)
+    let freed = release_owned_enum_box(ptr);
+    if freed == 1 && (reserved & RT_ENUM_FLAG_RAW_F64_PAYLOAD) == 0 {
+        release_owned_wide_int_payload(payload);
+    }
+    freed
+}
+
+fn release_owned_wide_int_payload(payload: RuntimeValue) {
+    if !payload.is_heap() {
+        return;
+    }
+    let ptr = payload.as_heap_ptr();
+    match payload.heap_type() {
+        Some(HeapObjectType::Int) => {
+            if super::heap::unregister_heap_ptr_checked_typed(ptr, HeapObjectType::Int) {
+                unsafe {
+                    let layout =
+                        std::alloc::Layout::from_size_align(std::mem::size_of::<super::heap::HeapInt>(), 8).unwrap();
+                    std::alloc::dealloc(ptr as *mut u8, layout);
+                }
+            }
+        }
+        Some(HeapObjectType::UInt) => {
+            if super::heap::unregister_heap_ptr_checked_typed(ptr, HeapObjectType::UInt) {
+                unsafe {
+                    let layout =
+                        std::alloc::Layout::from_size_align(std::mem::size_of::<super::heap::HeapUInt>(), 8).unwrap();
+                    std::alloc::dealloc(ptr as *mut u8, layout);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn release_owned_enum_box(ptr: *const RuntimeEnum) -> i64 {
