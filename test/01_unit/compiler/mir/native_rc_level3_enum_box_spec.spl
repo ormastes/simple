@@ -1,0 +1,31 @@
+"""
+rc_text_release_v1 level 3, enum and tuple boxes (SIMPLE_NATIVE_TEXT_RC=3,
+AOT LLVM): an rt_enum_new / rt_tuple_new box is an rc root (the C runtime
+refuses unit singletons and interned boxes) that owns one count of its
+payload, so dropping a `Result<[u8], E>` frees the box and its payload.
+text_bytes.text_byte_buffer's foreign rt_byte_array_new `[u8]?` birth is
+adopted through rt_is_none / rt_is_some / rt_unwrap_or_self. The fixture
+runs past the 4096-entry enum intern table under MallocScribble /
+MallocGuardEdges, so a premature free shows up as a wrong byte or text
+(caret_cs_jit_lane_never_frees_rss_growth_2026-11-14).
+Set SIMPLE_NATIVE_COMPILER to an admitted self-hosted compiler.
+"""
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+
+describe "native text RC stage 3 enum and tuple boxes":
+    it "roots fresh boxes, releases payloads with the box, and frees nothing early":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        expect(compiler.len()).to_be_greater_than(0)
+        val directory = "build/test/native_rc_level3_enum_box_{getpid()}_{time_now_unix_micros()}"
+        val output = directory + "/probe"
+        expect(dir_create_all(directory)).to_equal(true)
+        val (build_out, build_err, build_code) = process_run_timeout("env", ["SIMPLE_NATIVE_TEXT_RC=3", compiler,
+            "native-build", "--backend", "llvm", "--threads", "1",
+            "-o", output,
+            "test/fixtures/native_rc_level3_enum_box/main.spl"
+        ], 360000)
+        expect(build_code).to_equal(0)
+        val (native_out, native_err, native_code) = process_run_timeout("env", ["MallocScribble=1", "MallocGuardEdges=1", "./" + output], 120000)
+        expect(native_code).to_equal(0)
+        expect(native_out).to_equal("held=1 7 kept=5 ksum=404 sum=1549940 bad=0\nbuf_rc=2\n")

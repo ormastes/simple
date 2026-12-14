@@ -357,11 +357,26 @@ pub extern "C" fn rt_rc_release_value(value: RuntimeValue) -> i64 {
 }
 
 /// Compiler-emitted birth of a proven-fresh runtime string: rc root with
-/// count 1. Strings and arrays only (any `rc_root` form); an existing root is left alone. Twin of
+/// count 1. Strings, arrays, tuples and (native RC stage 3) enum boxes, in
+/// any `rc_root` form; an existing root is left alone. An enum box carrying a
+/// raw f64 payload is refused (its release helpers free it directly). The C
+/// twin also refuses unit-payload singletons and interned boxes; Rust never
+/// shares a box, `rt_enum_new` always allocates. Twin of
 /// `rt_rc_share_fresh_value` in runtime_native.c.
 #[no_mangle]
 pub extern "C" fn rt_rc_share_fresh_value(value: RuntimeValue) -> i64 {
-    let Some((value, HeapObjectType::String | HeapObjectType::Array)) = rc_root(value) else { return 0 };
+    let Some((value, kind)) = rc_root(value) else { return 0 };
+    match kind {
+        HeapObjectType::String | HeapObjectType::Array | HeapObjectType::Tuple => {}
+        HeapObjectType::Enum => {
+            // SAFETY: rc_root checked the registry and the Enum header type.
+            let flags = unsafe { (*value.as_heap_ptr()).reserved };
+            if flags & super::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD != 0 {
+                return 0;
+            }
+        }
+        _ => return 0,
+    }
     if with_table(|table| table.contains_key(&addr(value))) {
         return 0;
     }

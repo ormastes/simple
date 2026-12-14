@@ -161,3 +161,26 @@ fn root_forms_data_pointer_and_untagged_array() {
     assert_eq!(rt_rc_release_value(RuntimeValue::from_raw(0x1000)), 0);
     assert_eq!(rt_rc_retain_value(RuntimeValue::from_raw(42 << 3)), 0);
 }
+
+/// Native RC stage 3: a fresh enum box is an rc root that owns one count of
+/// its payload; the box's last release frees the box and drops that count.
+/// The explicit box frees refuse a rooted box. Twin of the enum case in
+/// src/runtime/test/rt_rc_selfcheck.c.
+#[test]
+fn enum_box_root_releases_payload() {
+    use crate::value::{rt_enum_box_free, rt_enum_new, rt_enum_release_fresh};
+    let payload = rt_array_new(4);
+    assert_eq!(rt_rc_share_fresh_value(payload), 1);
+    let boxed = rt_enum_new(0, 0, payload);
+    assert!(rt_rc_retain(payload), "the box takes one count of its payload");
+    assert_eq!(rt_rc_share_fresh_value(boxed), 1, "fresh enum box is an rc root");
+    assert_eq!(rt_rc_count(boxed), 1);
+    assert_eq!(rt_enum_release_fresh(boxed), 0, "a rooted box is owned by its count");
+    assert_eq!(rt_enum_box_free(boxed), 0);
+    assert!(live(boxed));
+    assert_eq!(rt_rc_release_value(payload), 1, "the creator drops its count");
+    assert!(live(payload), "the box still holds the payload");
+    assert_eq!(rt_rc_release_value(boxed), 1);
+    assert!(!live(boxed), "last release frees the box");
+    assert!(!live(payload), "and cascades into the payload");
+}
