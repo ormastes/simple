@@ -1,0 +1,68 @@
+use std.spec.{describe, it, expect}
+use app.test_runner_new.trace_parent_record.{stage_trace_parent_record}
+use app.test_runner_new.trace_worker_output.{frozen_worker_result}
+use app.test_runner.nogc_sync_mut.test_db_record.{test_db_run_record_decode}
+use app.test_runner.nogc_sync_mut.test_db_trace_record.{test_db_trace_record_decode}
+use std.common.traceability.case_events.{
+    TraceCaseEvent, TraceCaseFacts, TestBinaryDigest, TestDefinitionDigest, decode_trace_case_events}
+use std.common.traceability.run_plan.{TraceRunPlan, TracePlannedCase, TraceCaseEventFile}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_exists, file_read}
+
+val worker = "a".repeat(64)
+val source = "b".repeat(64)
+val entry = "test/retained_spec.spl"
+
+fn prepared_run() -> TraceRunPlan:
+    TraceRunPlan(run_id: "prepared-run-42", subject_id: "subject", configuration_id: "config",
+        expectation_id: "expectation", binary_id: "worker-sha256:" + worker,
+        cases: [TracePlannedCase(case_id: "case", test_path: entry, case_name: "suite > case",
+            test_definition_id: "definition", lane_id: "lane", source_sha256: source)])
+
+fn observed_cases() -> [TraceCaseEvent]:
+    val facts = Some(TraceCaseFacts(binary_digest: Some(TestBinaryDigest(value: worker)),
+        definition_digest: Some(TestDefinitionDigest(value: source))))
+    [TraceCaseEvent(case_name: "suite > case", phase: "started", outcome: "not_finished", facts: facts),
+     TraceCaseEvent(case_name: "suite > case", phase: "finished", outcome: "failed", facts: facts)]
+
+describe "prepared trace parent recording":
+    it "stages the summary and observed facts for the original run ID":
+        val root = secure_temp_dir(get_temp_dir(), "trace-parent-record-").unwrap()
+        val plan = prepared_run()
+        val observed = observed_cases()
+        val result = frozen_worker_result(plan, TraceCaseEventFile(test_path: entry, events: observed)).unwrap()
+        val args = stage_trace_parent_record(root, plan, result, 50, 80).unwrap()
+        expect(args).to_equal(["run", "src/app/test_runner_new/test_db_lane_main.spl",
+            "--record=" + root + "/record.txt", "--trace-record=" + root + "/trace.sdn", "--trace-run=prepared-run-42"])
+        val summary = test_db_run_record_decode(file_read(root + "/record.txt")).unwrap()
+        expect(summary.files[0].path).to_equal(entry)
+        expect(summary.files[0].status).to_equal("failed")
+        expect(summary.failed.value).to_equal(1)
+        expect(summary.run_start.value).to_equal(50)
+        expect(summary.run_end.value).to_equal(80)
+        val sidecar = test_db_trace_record_decode(file_read(root + "/trace.sdn")).unwrap()
+        expect(sidecar.files[0].path).to_equal(entry)
+        expect(decode_trace_case_events(sidecar.files[0].events_sdn).unwrap()).to_equal(observed)
+        expect(stage_trace_parent_record(root, plan, result, 90, 100).is_err()).to_equal(true)
+        expect(test_db_run_record_decode(file_read(root + "/record.txt")).unwrap().run_start.value).to_equal(50)
+        val _ = dir_remove_all(root)
+
+    it "refuses mismatched worker, source or summary before staging any bytes":
+        val root = secure_temp_dir(get_temp_dir(), "trace-parent-record-").unwrap()
+        val plan = prepared_run()
+        var result = frozen_worker_result(plan, TraceCaseEventFile(test_path: entry, events: observed_cases())).unwrap()
+        var wrong_worker = plan
+        wrong_worker.binary_id = "worker-sha256:" + "c".repeat(64)
+        expect(stage_trace_parent_record(root, wrong_worker, result, 50, 80).is_err()).to_equal(true)
+        var wrong_source = plan
+        var planned = wrong_source.cases[0]
+        planned.source_sha256 = "d".repeat(64)
+        wrong_source.cases = [planned]
+        expect(stage_trace_parent_record(root, wrong_source, result, 50, 80).is_err()).to_equal(true)
+        result.total_failed = 0
+        expect(stage_trace_parent_record(root, plan, result, 50, 80).is_err()).to_equal(true)
+        expect(file_exists(root + "/record.txt")).to_equal(false)
+        expect(file_exists(root + "/trace.sdn")).to_equal(false)
+        val _ = dir_remove_all(root)

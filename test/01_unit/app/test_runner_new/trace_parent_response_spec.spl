@@ -1,0 +1,86 @@
+# @req REQ-TRC-012 REQ-TRC-013
+# @cover src/app/test_runner_new/trace_worker_response.spl
+use std.spec.{describe, it, expect}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestBinaryDigest,
+    TestDefinitionDigest, decode_trace_case_events}
+use std.common.traceability.run_plan.{TraceCaseEventFile, TracePlannedCase, TraceRunPlan,
+    trace_plan_with_sources}
+use std.common.traceability.run_request.{TraceRunRequest, materialize_trace_run_plan}
+use app.test_runner.nogc_sync_mut.test_runner_output_core.{test_run_result_sdn}
+use app.test_runner_new.sdn_failure_frame.{TestSdnFrame, test_sdn_failure_frame}
+use app.test_runner_new.sdn_worker_protocol.{validate_test_runner_sdn_message}
+use app.test_runner_new.trace_worker_output.{frozen_worker_result}
+use app.test_runner_new.trace_worker_response.{trace_parent_result}
+
+val PATH = "test/frozen_fixture_spec.spl"
+val CASE = "computes a frozen result"
+val WORKER = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val SOURCE = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+val OTHER_SOURCE = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+fn response_plan(source_hash: text = SOURCE) -> TraceRunPlan:
+    val request = TraceRunRequest(subject_id: "subject", configuration_id: "configuration",
+        expectation_id: "expectation", binary_id: "worker-sha256:" + WORKER, cases: [
+            TracePlannedCase(case_id: "case-1", test_path: PATH, case_name: CASE,
+                test_definition_id: "definition-1", lane_id: "lane")])
+    val plan = materialize_trace_run_plan(request, "run-allocated").unwrap()
+    val sources: Dict<text, text> = {PATH: source_hash}
+    trace_plan_with_sources(plan, sources)
+
+fn response_frame(plan: TraceRunPlan, terminal: text) -> TestSdnFrame:
+    val facts = Some(TraceCaseFacts(binary_digest: Some(TestBinaryDigest(value: WORKER)),
+        definition_digest: Some(TestDefinitionDigest(value: SOURCE))))
+    val file = TraceCaseEventFile(test_path: PATH, events: [
+        TraceCaseEvent(case_name: CASE, phase: "started", outcome: "not_finished", facts: facts),
+        TraceCaseEvent(case_name: CASE, phase: "finished", outcome: terminal, facts: facts)])
+    val result = frozen_worker_result(plan, file).unwrap()
+    val exit_code: i32 = if terminal == "passed": 0 else: 1
+    TestSdnFrame(document: test_run_result_sdn(result).unwrap(), exit_code: exit_code)
+
+describe "Frozen trace parent worker response":
+    it "returns the typed passing result and preserves observed provenance":
+        val plan = response_plan()
+        val result = trace_parent_result(plan, response_frame(plan, "passed")).unwrap()
+        expect(result.total_passed).to_equal(1)
+        expect(result.total_failed).to_equal(0)
+        expect(result.files.len()).to_equal(1)
+        expect(result.files[0].path).to_equal(PATH)
+        val events = decode_trace_case_events(result.files[0].trace_case_events_sdn).unwrap()
+        expect(events.len()).to_equal(2)
+        expect(events[0].case_name).to_equal(CASE)
+        expect(events[0].phase).to_equal("started")
+        expect(events[1].outcome).to_equal("passed")
+        expect(events[1].facts.unwrap().binary_digest.unwrap().value).to_equal(WORKER)
+        expect(events[1].facts.unwrap().definition_digest.unwrap().value).to_equal(SOURCE)
+
+    it "returns a reported assertion failure as a completed failing result":
+        val plan = response_plan()
+        val result = trace_parent_result(plan, response_frame(plan, "failed")).unwrap()
+        expect(result.total_passed).to_equal(0)
+        expect(result.total_failed).to_equal(1)
+        val events = decode_trace_case_events(result.files[0].trace_case_events_sdn).unwrap()
+        expect(events[1].outcome).to_equal("failed")
+
+    it "rejects both mismatches between the observed exit and event verdict":
+        val plan = response_plan()
+        val passing = response_frame(plan, "passed")
+        val failing = response_frame(plan, "failed")
+        expect(trace_parent_result(plan, TestSdnFrame(document: passing.document, exit_code: 1)).is_err()).to_equal(true)
+        expect(trace_parent_result(plan, TestSdnFrame(document: failing.document, exit_code: 0)).is_err()).to_equal(true)
+
+    it "rejects a complete response for another prepared source digest":
+        val frame = response_frame(response_plan(), "passed")
+        expect(trace_parent_result(response_plan(OTHER_SOURCE), frame).is_err()).to_equal(true)
+
+    it "rejects canonical worker output with totals forged against unchanged case events":
+        val plan = response_plan()
+        val frame = response_frame(plan, "passed")
+        val forged = frame.document.replace("total_passed: 1", "total_passed: 2")
+        expect(forged != frame.document).to_equal(true)
+        expect(validate_test_runner_sdn_message(forged).is_ok()).to_equal(true)
+        expect(trace_parent_result(plan, TestSdnFrame(document: forged, exit_code: 0)).is_err()).to_equal(true)
+
+    it "refuses a transport failure frame as execution evidence":
+        val failure = test_sdn_failure_frame("worker could not open frozen input", 2)
+        expect(validate_test_runner_sdn_message(failure.document).is_ok()).to_equal(true)
+        expect(trace_parent_result(response_plan(), failure).is_err()).to_equal(true)

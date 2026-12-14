@@ -28,7 +28,7 @@ use std.common.process.observation_v4.{PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS
     process_observation_monitor_group_gap_v4,
     freeze_process_observation_receipt_v4, freeze_process_observation_cleanup_receipt_v4}
 use std.nogc_sync_mut.io.process_observation_v4.{OwnedCwdPinV4, OwnedExecutablePin,
-    ProcessObservationStartV4, process_observation_capabilities_v4, process_observation_start_pinned_v4}
+    ProcessObservationStartV4, ProcessObservationCapabilitiesV4, process_observation_capabilities_v4, process_observation_start_pinned_v4}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_remove,
     file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
@@ -251,6 +251,19 @@ struct SdnPreparedTraceDispatch:
     worker: OwnedExecutablePin
     frame: text
 
+pub fn test_sdn_provider_preflight() -> Result<ProcessObservationCapabilitiesV4, text>:
+    if env_get("SIMPLE_TEST_DEPTH") != "" and env_get("SIMPLE_TEST_DEPTH") != "0":
+        return Err("Recursive SDN test wrapper invocation refused")
+    val capabilities = process_observation_capabilities_v4()
+    if capabilities.is_err(): return Err("SDN worker requires the scoped-environment V4 process owner")
+    val provider = capabilities.unwrap()
+    if not provider.available or provider.runtime_error != 0 or provider.max_capture_bytes < SDN_DIAGNOSTIC_LIMIT or provider.max_caller_wait_ns < SDN_CALLER_WAIT_NS:
+        return Err("SDN worker scoped-environment process provider is unavailable or insufficient")
+    match test_sdn_group_retirement_preflight(provider.capability_bits):
+        case Err(reason): return Err(reason)
+        case Ok(_): pass
+    Ok(provider)
+
 fn _sdn_run(args: [text], prepared: SdnPreparedTraceDispatch? = None) -> TestSdnFrame:
     if args.len() > 4096: return test_sdn_failure_frame("SDN test argument count exceeds its bound", -1)
     var remaining: i64 = 1048576
@@ -260,16 +273,9 @@ fn _sdn_run(args: [text], prepared: SdnPreparedTraceDispatch? = None) -> TestSdn
         remaining -= arg.len()
     val parsed = parse_private_sdn_worker_args(args, false)
     if parsed.is_err(): return test_sdn_failure_frame("Invalid public SDN test arguments", -1)
-    if env_get("SIMPLE_TEST_DEPTH") != "" and env_get("SIMPLE_TEST_DEPTH") != "0":
-        return test_sdn_failure_frame("Recursive SDN test wrapper invocation refused", -1)
-    val capabilities = process_observation_capabilities_v4()
-    if capabilities.is_err(): return test_sdn_failure_frame("SDN worker requires the scoped-environment V4 process owner", -1)
-    val provider = capabilities.unwrap()
-    if not provider.available or provider.runtime_error != 0 or provider.max_capture_bytes < SDN_DIAGNOSTIC_LIMIT or provider.max_caller_wait_ns < SDN_CALLER_WAIT_NS:
-        return test_sdn_failure_frame("SDN worker scoped-environment process provider is unavailable or insufficient", -1)
-    match test_sdn_group_retirement_preflight(provider.capability_bits):
+    val capability_bits = match test_sdn_provider_preflight():
+        case Ok(provider): provider.capability_bits
         case Err(reason): return test_sdn_failure_frame(reason, -1)
-        case Ok(_): pass
     val snapshot = unsafe(capabilities: [ffi]): env_vars()
     if snapshot == nil: return test_sdn_failure_frame("SDN worker environment snapshot failed", -1)
     val environment = test_sdn_worker_environment(snapshot ?? [])
@@ -324,9 +330,9 @@ fn _sdn_run(args: [text], prepared: SdnPreparedTraceDispatch? = None) -> TestSdn
             val _removed_directory = dir_remove(owned_directory, false)
             return test_sdn_failure_frame(binding.unwrap_err(), -1)
     val capture = if val trace = prepared:
-        _sdn_launch(trace.worker, binary, directory, worker_args.unwrap(), environment.unwrap(), provider.capability_bits)
+        _sdn_launch(trace.worker, binary, directory, worker_args.unwrap(), environment.unwrap(), capability_bits)
     else:
-        _sdn_launch_file(binary, directory, worker_args.unwrap(), environment.unwrap(), provider.capability_bits)
+        _sdn_launch_file(binary, directory, worker_args.unwrap(), environment.unwrap(), capability_bits)
     var frame = test_sdn_failure_frame(capture.failure, capture.exit_code)
     if capture.failure == "" and capture.cleanup_safe:
         val read = file_read_regular_no_follow_bounded(result_path, SDN_RESULT_LIMIT)
