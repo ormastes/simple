@@ -1,0 +1,523 @@
+# Caret TUI workbench — pure Host Picker state machine & modal renderer (Lane P1a).
+#
+# Pure leaf module: separates creation_target_id (default "local") from
+# selected_session_id, preserves creation target across controller connect and
+# session selection, renders "Local · <hostname>" separately from
+# "<worker> · managed", handles shared_capacity_of ("shared") and -1 metrics
+# ("unavailable"), disables placement on stale/offline/draining/revoked/
+# unsupported hosts while keeping Refresh/Test/Details enabled, and emits
+# explicit CaretHitControlV1 hit-boxes.
+
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+use std.common.layout.text_metrics.{codepoint_cells}
+use app.llm_caret.workbench.mouse_router.{
+    CaretRectV1, CaretUiActionV1, CaretHitControlV1, caret_rect_v1
+}
+
+# reason: host inventory snapshot fields (metrics, capacity, heartbeat age, and availability flags)
+@allow(primitive_api)
+pub struct CaretHostEntryV1:
+    target_id: text
+    is_local_client_host: bool
+    managed_worker: bool
+    alias: text
+    hostname: text
+    os_name: text
+    os_version: text
+    arch: text
+    cpu_model: text
+    cores: i64
+    threads: i64
+    cpu_pct: i64
+    ram_used_gib_tenths: i64
+    ram_total_gib_tenths: i64
+    shared_capacity_of: text
+    disk_free_gib: i64
+    engine_name: text
+    image_platforms: [text]
+    provider_entitlements: [text]
+    heartbeat_age_ms: i64
+    stale_limit_ms: i64
+    online: bool
+    draining: bool
+    revoked: bool
+    unsupported_reason: text
+    last_error: text
+
+# reason: picker cursor index and modal visibility flags
+@allow(primitive_api)
+pub struct CaretHostPickerStateV1:
+    client_hostname: text
+    creation_target_id: text
+    selected_session_id: text
+    picker_cursor: i64
+    dialog_open: bool
+    details_open: bool
+    hosts: [CaretHostEntryV1]
+
+pub fn new_host_picker_state_v1(client_hostname: text, hosts: [CaretHostEntryV1]) -> CaretHostPickerStateV1:
+    CaretHostPickerStateV1(
+        client_hostname: client_hostname,
+        creation_target_id: "local",
+        selected_session_id: "",
+        picker_cursor: 0,
+        dialog_open: false,
+        details_open: false,
+        hosts: hosts
+    )
+
+pub fn host_picker_open_v1(state: CaretHostPickerStateV1) -> CaretHostPickerStateV1:
+    CaretHostPickerStateV1(
+        client_hostname: state.client_hostname,
+        creation_target_id: state.creation_target_id,
+        selected_session_id: state.selected_session_id,
+        picker_cursor: state.picker_cursor,
+        dialog_open: true,
+        details_open: false,
+        hosts: state.hosts
+    )
+
+pub fn host_picker_close_v1(state: CaretHostPickerStateV1) -> CaretHostPickerStateV1:
+    CaretHostPickerStateV1(
+        client_hostname: state.client_hostname,
+        creation_target_id: state.creation_target_id,
+        selected_session_id: state.selected_session_id,
+        picker_cursor: state.picker_cursor,
+        dialog_open: false,
+        details_open: false,
+        hosts: state.hosts
+    )
+
+pub fn host_picker_toggle_details_v1(state: CaretHostPickerStateV1) -> CaretHostPickerStateV1:
+    CaretHostPickerStateV1(
+        client_hostname: state.client_hostname,
+        creation_target_id: state.creation_target_id,
+        selected_session_id: state.selected_session_id,
+        picker_cursor: state.picker_cursor,
+        dialog_open: state.dialog_open,
+        details_open: not state.details_open,
+        hosts: state.hosts
+    )
+
+pub fn host_picker_on_controller_connected_v1(state: CaretHostPickerStateV1, hosts: [CaretHostEntryV1]) -> CaretHostPickerStateV1:
+    # Connecting to a controller updates host inventory ONLY and must NEVER
+    # alter the user's creation_target_id.
+    var next_cursor = state.picker_cursor
+    if next_cursor >= hosts.len():
+        next_cursor = 0
+    CaretHostPickerStateV1(
+        client_hostname: state.client_hostname,
+        creation_target_id: state.creation_target_id,
+        selected_session_id: state.selected_session_id,
+        picker_cursor: next_cursor,
+        dialog_open: state.dialog_open,
+        details_open: state.details_open,
+        hosts: hosts
+    )
+
+pub fn host_picker_select_session_v1(state: CaretHostPickerStateV1, session_id: text) -> CaretHostPickerStateV1:
+    # Selecting/clicking a session row changes selected_session_id ONLY and
+    # must NEVER silently move creation_target_id.
+    CaretHostPickerStateV1(
+        client_hostname: state.client_hostname,
+        creation_target_id: state.creation_target_id,
+        selected_session_id: session_id,
+        picker_cursor: state.picker_cursor,
+        dialog_open: state.dialog_open,
+        details_open: state.details_open,
+        hosts: state.hosts
+    )
+
+# reason: predicates host heartbeat age against its staleness threshold
+@allow(primitive_api)
+pub fn host_is_stale_v1(host: CaretHostEntryV1) -> bool:
+    host.stale_limit_ms >= 0 and host.heartbeat_age_ms > host.stale_limit_ms
+
+# reason: placement eligibility predicate checking online, draining, revoked, unsupported, and staleness
+@allow(primitive_api)
+pub fn host_can_select_for_placement_v1(host: CaretHostEntryV1) -> bool:
+    if not host.online:
+        return false
+    if host.draining:
+        return false
+    if host.revoked:
+        return false
+    if host.unsupported_reason != "":
+        return false
+    if host_is_stale_v1(host):
+        return false
+    true
+
+pub fn host_find_entry_v1(hosts: [CaretHostEntryV1], target_id: text) -> Option<CaretHostEntryV1>:
+    var i = 0
+    while i < hosts.len():
+        if hosts[i].target_id == target_id:
+            return Some(hosts[i])
+        i = i + 1
+    None
+
+# reason: returns 0-based host slice index or -1 when missing
+@allow(primitive_api)
+pub fn host_find_index_v1(hosts: [CaretHostEntryV1], target_id: text) -> i64:
+    var i = 0
+    while i < hosts.len():
+        if hosts[i].target_id == target_id:
+            return i
+        i = i + 1
+    -1
+
+# reason: returns true when target_id requires controller/worker orchestration rather than local execution
+@allow(primitive_api)
+pub fn host_target_requires_orchestration_v1(state: CaretHostPickerStateV1) -> bool:
+    val entry_opt = host_find_entry_v1(state.hosts, state.creation_target_id)
+    if entry_opt.is_some():
+        val entry = entry_opt.unwrap()
+        if entry.is_local_client_host and not entry.managed_worker:
+            return false
+        return true
+    state.creation_target_id != "local"
+
+pub fn host_picker_select_target_v1(state: CaretHostPickerStateV1, target_id: text) -> CaretHostPickerStateV1:
+    val entry_opt = host_find_entry_v1(state.hosts, target_id)
+    if entry_opt.is_none():
+        return state
+    val entry = entry_opt.unwrap()
+    if not host_can_select_for_placement_v1(entry):
+        return state
+    val idx = host_find_index_v1(state.hosts, target_id)
+    val cursor = if idx >= 0: idx else: state.picker_cursor
+    CaretHostPickerStateV1(
+        client_hostname: state.client_hostname,
+        creation_target_id: target_id,
+        selected_session_id: state.selected_session_id,
+        picker_cursor: cursor,
+        dialog_open: state.dialog_open,
+        details_open: state.details_open,
+        hosts: state.hosts
+    )
+
+# reason: moves picker cursor by delta without altering creation_target_id
+@allow(primitive_api)
+pub fn host_picker_move_cursor_v1(state: CaretHostPickerStateV1, delta: i64) -> CaretHostPickerStateV1:
+    val n = state.hosts.len()
+    if n == 0:
+        return state
+    var next_idx = state.picker_cursor + delta
+    if next_idx < 0:
+        next_idx = 0
+    if next_idx >= n:
+        next_idx = n - 1
+    CaretHostPickerStateV1(
+        client_hostname: state.client_hostname,
+        creation_target_id: state.creation_target_id,
+        selected_session_id: state.selected_session_id,
+        picker_cursor: next_idx,
+        dialog_open: state.dialog_open,
+        details_open: state.details_open,
+        hosts: state.hosts
+    )
+
+pub fn host_picker_highlighted_v1(state: CaretHostPickerStateV1) -> Option<CaretHostEntryV1>:
+    if state.hosts.len() == 0:
+        return None
+    var idx = state.picker_cursor
+    if idx < 0 or idx >= state.hosts.len():
+        idx = 0
+    Some(state.hosts[idx])
+
+pub fn host_picker_confirm_cursor_v1(state: CaretHostPickerStateV1) -> CaretHostPickerStateV1:
+    val cur_opt = host_picker_highlighted_v1(state)
+    if cur_opt.is_none():
+        return state
+    val cur = cur_opt.unwrap()
+    if not host_can_select_for_placement_v1(cur):
+        return state
+    CaretHostPickerStateV1(
+        client_hostname: state.client_hostname,
+        creation_target_id: cur.target_id,
+        selected_session_id: state.selected_session_id,
+        picker_cursor: state.picker_cursor,
+        dialog_open: false,
+        details_open: false,
+        hosts: state.hosts
+    )
+
+pub fn host_display_label_v1(host: CaretHostEntryV1, client_hostname: text) -> text:
+    if host.is_local_client_host:
+        val name = if host.hostname != "": host.hostname else: client_hostname
+        return "Local · " + name
+    if host.managed_worker:
+        return host.target_id + " · managed"
+    val suffix = if host.hostname != "": host.hostname else: host.alias
+    host.target_id + " · " + suffix
+
+pub fn host_cpu_pct_text_v1(host: CaretHostEntryV1) -> text:
+    if host.cpu_pct < 0:
+        return "unavailable"
+    host.cpu_pct.to_text() + "%"
+
+fn _format_tenths(tenths: i64) -> text:
+    val whole = tenths / 10
+    val frac = tenths % 10
+    if frac == 0:
+        return whole.to_text()
+    whole.to_text() + "." + frac.to_text()
+
+pub fn host_ram_text_v1(host: CaretHostEntryV1) -> text:
+    if host.shared_capacity_of != "":
+        return "shared"
+    if host.ram_used_gib_tenths < 0 or host.ram_total_gib_tenths < 0:
+        return "unavailable"
+    _format_tenths(host.ram_used_gib_tenths) + "/" + _format_tenths(host.ram_total_gib_tenths) + " GiB"
+
+pub fn host_disk_free_text_v1(host: CaretHostEntryV1) -> text:
+    if host.disk_free_gib < 0:
+        return "unavailable"
+    host.disk_free_gib.to_text() + " GiB"
+
+pub fn host_cores_threads_text_v1(host: CaretHostEntryV1) -> text:
+    if host.cores < 0 or host.threads < 0:
+        return "unavailable"
+    host.cores.to_text() + "c/" + host.threads.to_text() + "t"
+
+pub fn host_availability_tag_v1(host: CaretHostEntryV1) -> text:
+    if host.revoked:
+        return "revoked"
+    if host.unsupported_reason != "":
+        return "unsupported: " + host.unsupported_reason
+    if not host.online:
+        return "offline"
+    if host.draining:
+        return "draining"
+    if host_is_stale_v1(host):
+        return "stale"
+    if host.shared_capacity_of != "":
+        return "shared"
+    "ready"
+
+# reason: Unicode codepoint cell clipping/padding helper keeping display width <= target_w
+@allow(primitive_api)
+pub fn clip_and_pad_cells_v1(s: text, target_w: i64) -> text:
+    if target_w <= 0:
+        return ""
+    val cps = text_codepoints(s)
+    var out = ""
+    var used: i64 = 0
+    var i: i64 = 0
+    while i < cps.len():
+        val cp = cps[i]
+        if cp < 32 or cp == 127 or (cp >= 0x80 and cp <= 0x9F):
+            i = i + 1
+            continue
+        val w = codepoint_cells(cp)
+        if w == 0:
+            if used > 0:
+                out = out + char_from_codepoint(cp)
+        else:
+            if used + w > target_w:
+                break
+            out = out + char_from_codepoint(cp)
+            used = used + w
+        i = i + 1
+    while used < target_w:
+        out = out + " "
+        used = used + 1
+    out
+
+fn _repeat_str(ch: text, count: i64) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < count:
+        out = out + ch
+        i = i + 1
+    out
+
+fn _box_line(inner: text, width: i64) -> text:
+    if width <= 2:
+        return clip_and_pad_cells_v1(inner, width)
+    "| " + clip_and_pad_cells_v1(inner, width - 4) + " |"
+
+fn _box_border(width: i64) -> text:
+    if width <= 2:
+        return _repeat_str("-", width)
+    "+" + _repeat_str("-", width - 2) + "+"
+
+fn _join_csv(items: [text]) -> text:
+    if items.len() == 0:
+        return "unavailable"
+    var out = ""
+    var i: i64 = 0
+    while i < items.len():
+        if i > 0:
+            out = out + ","
+        out = out + items[i]
+        i = i + 1
+    out
+
+pub fn render_host_picker_modal_v1(state: CaretHostPickerStateV1, bounds: CaretRectV1) -> ([text], [CaretHitControlV1]):
+    val w = if bounds.w < 20: 20 else: bounds.w
+    val h = if bounds.h < 6: 6 else: bounds.h
+    var rows: [text] = []
+    var controls: [CaretHitControlV1] = []
+
+    rows.push(_box_border(w))
+    val add_btn = "[+ Add SSH host]"
+    val add_btn_w = 16
+    val add_x = bounds.x + w - 2 - add_btn_w
+    controls.push(CaretHitControlV1(
+        control_id: "host_picker:add_ssh",
+        rect: caret_rect_v1(add_x, bounds.y + 1, add_btn_w, 1),
+        action: CaretUiActionV1.OpenAddSshHost,
+        enabled: true
+    ))
+    val hdr_gap = w - 4 - 11 - add_btn_w
+    val hdr_line = "Host picker" + _repeat_str(" ", if hdr_gap > 1: hdr_gap else: 1) + add_btn
+    rows.push(_box_line(hdr_line, w))
+    rows.push(_box_line("  Target            Hostname   OS / arch     CPU     RAM used    Status", w))
+
+    val max_host_rows = h - 5
+    var hi = 0
+    while hi < state.hosts.len() and hi < max_host_rows:
+        val host = state.hosts[hi]
+        val row_y = bounds.y + rows.len()
+        val mark = if hi == state.picker_cursor: "> " else: "  "
+        val cur_star = if host.target_id == state.creation_target_id: "*" else: " "
+        val label = host_display_label_v1(host, state.client_hostname)
+        val os_arch = host.os_name + " " + host.arch
+        val cpu_s = host_cpu_pct_text_v1(host)
+        val ram_s = host_ram_text_v1(host)
+        val status_s = host_availability_tag_v1(host)
+        val line = (mark + cur_star + clip_and_pad_cells_v1(label, 18) + " " +
+            clip_and_pad_cells_v1(host.hostname, 10) + " " +
+            clip_and_pad_cells_v1(os_arch, 13) + " " +
+            clip_and_pad_cells_v1(cpu_s, 11) + " " +
+            clip_and_pad_cells_v1(ram_s, 11) + " " + status_s)
+        rows.push(_box_line(line, w))
+        val selectable = host_can_select_for_placement_v1(host)
+        controls.push(CaretHitControlV1(
+            control_id: "host_picker:row:" + host.target_id,
+            rect: caret_rect_v1(bounds.x + 1, row_y, w - 2, 1),
+            action: CaretUiActionV1.SelectHostTarget(host.target_id),
+            enabled: selectable
+        ))
+        hi = hi + 1
+
+    while rows.len() < h - 2:
+        rows.push(_box_line("", w))
+
+    val footer_y = bounds.y + rows.len()
+    val highlighted_opt = host_picker_highlighted_v1(state)
+    val can_confirm = if highlighted_opt.is_some(): host_can_select_for_placement_v1(highlighted_opt.unwrap()) else: false
+    val footer_txt = "[Refresh]  [Test connection]  [Details]   [Cancel] [Select]"
+    rows.push(_box_line(footer_txt, w))
+
+    val bx = bounds.x + 2
+    controls.push(CaretHitControlV1(
+        control_id: "host_picker:refresh",
+        rect: caret_rect_v1(bx, footer_y, 9, 1),
+        action: CaretUiActionV1.RefreshHosts,
+        enabled: true
+    ))
+    controls.push(CaretHitControlV1(
+        control_id: "host_picker:test",
+        rect: caret_rect_v1(bx + 11, footer_y, 17, 1),
+        action: CaretUiActionV1.TestHostConnection,
+        enabled: true
+    ))
+    controls.push(CaretHitControlV1(
+        control_id: "host_picker:details",
+        rect: caret_rect_v1(bx + 30, footer_y, 9, 1),
+        action: CaretUiActionV1.ShowHostDetails,
+        enabled: true
+    ))
+    controls.push(CaretHitControlV1(
+        control_id: "host_picker:cancel",
+        rect: caret_rect_v1(bx + 42, footer_y, 8, 1),
+        action: CaretUiActionV1.CancelDialog,
+        enabled: true
+    ))
+    controls.push(CaretHitControlV1(
+        control_id: "host_picker:select",
+        rect: caret_rect_v1(bx + 51, footer_y, 8, 1),
+        action: CaretUiActionV1.ConfirmDialog,
+        enabled: can_confirm
+    ))
+
+    rows.push(_box_border(w))
+    (rows, controls)
+
+pub fn render_host_details_panel_v1(host: CaretHostEntryV1, client_hostname: text, bounds: CaretRectV1) -> ([text], [CaretHitControlV1]):
+    val w = if bounds.w < 20: 20 else: bounds.w
+    val h = if bounds.h < 8: 8 else: bounds.h
+    var rows: [text] = []
+    var controls: [CaretHitControlV1] = []
+
+    rows.push(_box_border(w))
+    rows.push(_box_line("Host details: " + host_display_label_v1(host, client_hostname), w))
+    rows.push(_box_line("OS: " + host.os_name + " " + host.os_version + " (" + host.arch + ") | Engine: " + host.engine_name, w))
+    rows.push(_box_line("CPU: " + host.cpu_model + " | " + host_cores_threads_text_v1(host) + " | Load: " + host_cpu_pct_text_v1(host), w))
+    rows.push(_box_line("RAM: " + host_ram_text_v1(host) + " | Disk free: " + host_disk_free_text_v1(host), w))
+    rows.push(_box_line("Platforms: " + _join_csv(host.image_platforms) + " | Providers: " + _join_csv(host.provider_entitlements), w))
+    val hb_text = if host.heartbeat_age_ms < 0: "unavailable" else: host.heartbeat_age_ms.to_text() + "ms"
+    val err_text = if host.last_error == "": "none" else: host.last_error
+    rows.push(_box_line("Status: " + host_availability_tag_v1(host) + " | Heartbeat: " + hb_text + " | Err: " + err_text, w))
+
+    while rows.len() < h - 2:
+        rows.push(_box_line("", w))
+
+    val fy = bounds.y + rows.len()
+    rows.push(_box_line("[Refresh]  [Test connection]  [Close]", w))
+    val bx = bounds.x + 2
+    controls.push(CaretHitControlV1(
+        control_id: "host_details:refresh",
+        rect: caret_rect_v1(bx, fy, 9, 1),
+        action: CaretUiActionV1.RefreshHosts,
+        enabled: true
+    ))
+    controls.push(CaretHitControlV1(
+        control_id: "host_details:test",
+        rect: caret_rect_v1(bx + 11, fy, 17, 1),
+        action: CaretUiActionV1.TestHostConnection,
+        enabled: true
+    ))
+    controls.push(CaretHitControlV1(
+        control_id: "host_details:close",
+        rect: caret_rect_v1(bx + 30, fy, 7, 1),
+        action: CaretUiActionV1.CancelDialog,
+        enabled: true
+    ))
+    rows.push(_box_border(w))
+    (rows, controls)
+
+pub fn host_picker_key_action_v1(state: CaretHostPickerStateV1, key: text) -> (CaretHostPickerStateV1, CaretUiActionV1):
+    if key == "Escape":
+        return (host_picker_close_v1(state), CaretUiActionV1.CancelDialog)
+    if key == "Up":
+        return (host_picker_move_cursor_v1(state, -1), CaretUiActionV1.NoOp)
+    if key == "Down":
+        return (host_picker_move_cursor_v1(state, 1), CaretUiActionV1.NoOp)
+    if key == "Enter":
+        val cur_opt = host_picker_highlighted_v1(state)
+        if cur_opt.is_some():
+            val cur = cur_opt.unwrap()
+            if host_can_select_for_placement_v1(cur):
+                return (host_picker_confirm_cursor_v1(state), CaretUiActionV1.SelectHostTarget(cur.target_id))
+        return (state, CaretUiActionV1.NoOp)
+    if key == "r":
+        return (state, CaretUiActionV1.RefreshHosts)
+    if key == "t":
+        return (state, CaretUiActionV1.TestHostConnection)
+    if key == "d":
+        return (host_picker_toggle_details_v1(state), CaretUiActionV1.ShowHostDetails)
+    (state, CaretUiActionV1.NoOp)
+
+export CaretHostEntryV1, CaretHostPickerStateV1,
+    new_host_picker_state_v1, host_picker_open_v1, host_picker_close_v1,
+    host_picker_toggle_details_v1, host_picker_on_controller_connected_v1,
+    host_picker_select_session_v1, host_is_stale_v1, host_can_select_for_placement_v1,
+    host_find_entry_v1, host_find_index_v1, host_target_requires_orchestration_v1,
+    host_picker_select_target_v1, host_picker_move_cursor_v1, host_picker_highlighted_v1,
+    host_picker_confirm_cursor_v1, host_display_label_v1, host_cpu_pct_text_v1,
+    host_ram_text_v1, host_disk_free_text_v1, host_cores_threads_text_v1,
+    host_availability_tag_v1, clip_and_pad_cells_v1,
+    render_host_picker_modal_v1, render_host_details_panel_v1, host_picker_key_action_v1

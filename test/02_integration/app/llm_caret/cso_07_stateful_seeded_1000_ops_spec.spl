@@ -1,0 +1,371 @@
+# CSO-07: Stateful seeded 1,000-op single-writer lease fencing and 50-session cached switch benchmark.
+# @cover src/app/orchestrator/caret_pane_mux_v1.spl
+# @cover src/app/llm_caret/workbench/remote_pane_writer_v1.spl
+# @req REQ-CSO-07
+"""
+## Purpose and audience
+Purpose: Deterministic 1,000-operation stateful model verification of `CaretPaneMuxRegistryV1`
+across 5 logical hosts and multiple sessions/clients (attach, detach, take_control, release,
+input, resize, output_burst, reorder, switch, restart), asserting `active_writers <= 1`,
+strict `(session_id, generation)` input isolation, and viewer mutation rejection at every step,
+plus a 50-session cached-frame selection benchmark verifying `p95 <= 100 ms`.
+Audience: Caret Suite orchestrator, mux, and integration verification engineers.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.sosix.time.{sosix_time_now_monotonic_ms}
+use app.orchestrator.caret_pane_mux_v1.{
+    CaretPanePermissionV1,
+    CaretWriterLeaseV1,
+    CaretPaneOutputFrameV1,
+    CaretPaneClientQueueV1,
+    CaretPaneSessionMuxV1,
+    CaretPaneMuxRegistryV1,
+    pane_mux_registry_new_v1,
+    pane_mux_active_writer_count_v1,
+    pane_mux_attach_v1,
+    pane_mux_take_control_v1,
+    pane_mux_release_control_v1,
+    pane_mux_push_output_v1,
+    pane_mux_read_output_v1,
+    pane_mux_apply_input_v1,
+    pane_mux_apply_resize_v1,
+    pane_mux_detach_v1,
+    pane_mux_restart_recover_v1,
+    pane_mux_reconcile_recovered_v1
+}
+
+fn _next_rng(seed: i64) -> i64:
+    val next = (seed * 1103515245 + 12345) % 2147483647
+    if next < 0: -next else: next
+
+fn _sort_i64(values: [i64]) -> [i64]:
+    var arr = values
+    var i: i64 = 0
+    while i < arr.len():
+        var j: i64 = i + 1
+        while j < arr.len():
+            if arr[j] < arr[i]:
+                val tmp = arr[i]
+                arr[i] = arr[j]
+                arr[j] = tmp
+            j = j + 1
+        i = i + 1
+    arr
+
+describe "CSO-07 Stateful seeded 1,000-op pane mux & 50-session cached switch":
+
+    it "REQ-CSO-07: preserves <= 1 writer, generation/session isolation, and viewer immutability across 1,000 seeded ops":
+        step("Initialize 5 logical hosts, 5 sessions, and 4 clients in CaretPaneMuxRegistryV1")
+        val hosts = ["host-a", "host-b", "host-c", "host-d", "host-e"]
+        val session_ids = ["sess-0", "sess-1", "sess-2", "sess-3", "sess-4"]
+        val client_ids = ["client-0", "client-1", "client-2", "client-3"]
+        val user_ids = ["user-0", "user-1", "user-2", "user-3"]
+
+        var reg = pane_mux_registry_new_v1()
+        var shadow_gen: Dict<text, i64> = {}
+        var shadow_cols: Dict<text, i64> = {}
+        var shadow_rows: Dict<text, i64> = {}
+        var shadow_applied: Dict<text, i64> = {}
+        var shadow_input_seq: Dict<text, i64> = {}
+
+        var si: i64 = 0
+        while si < 5:
+            val sid = session_ids[si]
+            val wid = hosts[si]
+            val pid = "pane-" + si.to_text()
+            reg = pane_mux_attach_v1(reg, wid, sid, pid, 1, user_ids[0], client_ids[0], 120, 40).unwrap()
+            shadow_gen[sid] = 1
+            shadow_cols[sid] = 120
+            shadow_rows[sid] = 40
+            shadow_applied[sid] = 0
+            shadow_input_seq[sid] = 0
+            si = si + 1
+
+        step("Execute 1,000 deterministic PRNG-seeded mux operations and check invariants at every step")
+        var seed: i64 = 20261214
+        var now_ms: i64 = 10000
+        var lease_seq: i64 = 0
+        var ops_executed: i64 = 0
+        var invariant_failures: i64 = 0
+        var last_failure_msg = ""
+
+        var step_idx: i64 = 0
+        while step_idx < 1000:
+            seed = _next_rng(seed)
+            val op_kind = seed % 10
+            seed = _next_rng(seed)
+            val s_idx = seed % 5
+            seed = _next_rng(seed)
+            val c_idx = seed % 4
+            seed = _next_rng(seed)
+            val dt = 50 + (seed % 350)
+            now_ms = now_ms + dt
+
+            val sid = session_ids[s_idx]
+            val wid = hosts[s_idx]
+            val pid = "pane-" + s_idx.to_text()
+            val cid = client_ids[c_idx]
+            val uid = user_ids[c_idx]
+            val cur_gen = shadow_gen[sid]
+            val cur_sess = reg.sessions[sid]
+
+            if op_kind == 0:
+                val prior_lease = cur_sess.writer_lease
+                val res = pane_mux_attach_v1(reg, wid, sid, pid, cur_gen, uid, cid, 120, 40)
+                if res.is_ok():
+                    reg = res.unwrap()
+                    val after_lease = reg.sessions[sid].writer_lease
+                    if prior_lease.is_none() and after_lease.is_some():
+                        invariant_failures = invariant_failures + 1
+                        last_failure_msg = "attach self-promoted writer at step " + step_idx.to_text()
+                else:
+                    invariant_failures = invariant_failures + 1
+                    last_failure_msg = "valid attach failed at step " + step_idx.to_text() + ": " + res.unwrap_err()
+
+            elif op_kind == 1:
+                val res = pane_mux_detach_v1(reg, sid, cid)
+                if res.is_ok():
+                    reg = res.unwrap()
+                else:
+                    invariant_failures = invariant_failures + 1
+                    last_failure_msg = "detach failed at step " + step_idx.to_text()
+
+            elif op_kind == 2:
+                # Ensure client is attached first for realistic take-control test
+                if not cur_sess.clients.contains_key(cid) or not cur_sess.clients[cid].attached:
+                    reg = pane_mux_attach_v1(reg, wid, sid, pid, cur_gen, uid, cid, 120, 40).unwrap()
+                seed = _next_rng(seed)
+                val force = (seed % 5) == 0
+                lease_seq = lease_seq + 1
+                val lid = "lease-" + lease_seq.to_text()
+                val before_epoch = reg.sessions[sid].latest_epoch
+                val had_active_other = match reg.sessions[sid].writer_lease:
+                    case None: false
+                    case Some(l): l.client_id != cid and now_ms < l.expires_at_ms
+                val res = pane_mux_take_control_v1(reg, sid, cur_gen, uid, cid, lid, now_ms, 800, force)
+                if had_active_other and not force:
+                    if res.is_ok():
+                        invariant_failures = invariant_failures + 1
+                        last_failure_msg = "dual writer take_control succeeded at step " + step_idx.to_text()
+                else:
+                    if res.is_ok():
+                        val tup = res.unwrap()
+                        reg = tup.0
+                        val granted = tup.1
+                        if granted.epoch <= before_epoch:
+                            invariant_failures = invariant_failures + 1
+                            last_failure_msg = "non-monotonic epoch at step " + step_idx.to_text()
+                    else:
+                        invariant_failures = invariant_failures + 1
+                        last_failure_msg = "expected take_control success failed at step " + step_idx.to_text()
+
+            elif op_kind == 3:
+                val attempt_epoch = match cur_sess.writer_lease:
+                    case None: 1
+                    case Some(l): l.epoch
+                val is_owner = match cur_sess.writer_lease:
+                    case None: false
+                    case Some(l): l.client_id == cid
+                val res = pane_mux_release_control_v1(reg, sid, cid, attempt_epoch)
+                if is_owner:
+                    if res.is_ok():
+                        reg = res.unwrap()
+                    else:
+                        invariant_failures = invariant_failures + 1
+                        last_failure_msg = "owner release failed at step " + step_idx.to_text()
+                else:
+                    if res.is_ok():
+                        invariant_failures = invariant_failures + 1
+                        last_failure_msg = "non-owner release succeeded at step " + step_idx.to_text()
+
+            elif op_kind == 4:
+                val next_seq = (shadow_input_seq[sid] ?? 0) + 1
+                val payload = "tag:" + sid + ":g" + cur_gen.to_text() + ":seq=" + next_seq.to_text()
+                val attempt_lid = match cur_sess.writer_lease:
+                    case None: "no-lease"
+                    case Some(l): l.lease_id
+                val attempt_epoch = match cur_sess.writer_lease:
+                    case None: 1
+                    case Some(l): l.epoch
+                val is_valid_writer = match cur_sess.writer_lease:
+                    case None: false
+                    case Some(l): l.client_id == cid and now_ms < l.expires_at_ms
+                val res = pane_mux_apply_input_v1(reg, sid, cur_gen, cid, attempt_lid, attempt_epoch, next_seq, payload, now_ms)
+                if is_valid_writer:
+                    if res.is_ok():
+                        val tup = res.unwrap()
+                        reg = tup.0
+                        if tup.1 == "applied":
+                            shadow_input_seq[sid] = next_seq
+                            shadow_applied[sid] = (shadow_applied[sid] ?? 0) + 1
+                            val applied_list = reg.sessions[sid].applied_inputs
+                            val tail_item = applied_list[applied_list.len() - 1]
+                            if not tail_item.starts_with("tag:" + sid + ":g" + cur_gen.to_text() + ":"):
+                                invariant_failures = invariant_failures + 1
+                                last_failure_msg = "input landed in wrong session/gen at step " + step_idx.to_text()
+                    else:
+                        invariant_failures = invariant_failures + 1
+                        last_failure_msg = "valid writer input failed at step " + step_idx.to_text() + ": " + res.unwrap_err()
+                else:
+                    if res.is_ok():
+                        invariant_failures = invariant_failures + 1
+                        last_failure_msg = "viewer/expired input succeeded at step " + step_idx.to_text()
+
+            elif op_kind == 5:
+                seed = _next_rng(seed)
+                val new_cols = 80 + (seed % 80)
+                seed = _next_rng(seed)
+                val new_rows = 24 + (seed % 32)
+                val attempt_lid = match cur_sess.writer_lease:
+                    case None: "no-lease"
+                    case Some(l): l.lease_id
+                val attempt_epoch = match cur_sess.writer_lease:
+                    case None: 1
+                    case Some(l): l.epoch
+                val is_valid_writer = match cur_sess.writer_lease:
+                    case None: false
+                    case Some(l): l.client_id == cid and now_ms < l.expires_at_ms
+                val res = pane_mux_apply_resize_v1(reg, sid, cur_gen, cid, attempt_lid, attempt_epoch, new_cols, new_rows, now_ms)
+                if is_valid_writer:
+                    if res.is_ok():
+                        reg = res.unwrap()
+                        shadow_cols[sid] = new_cols
+                        shadow_rows[sid] = new_rows
+                    else:
+                        invariant_failures = invariant_failures + 1
+                        last_failure_msg = "valid writer resize failed at step " + step_idx.to_text()
+                else:
+                    if res.is_ok():
+                        invariant_failures = invariant_failures + 1
+                        last_failure_msg = "viewer mutated PTY size at step " + step_idx.to_text()
+
+            elif op_kind == 6:
+                var bi: i64 = 0
+                while bi < 3:
+                    val line = "out:" + sid + ":" + step_idx.to_text() + ":" + bi.to_text()
+                    val snap = "snap:" + sid + ":seq=" + (reg.sessions[sid].latest_seq + 1).to_text()
+                    reg = pane_mux_push_output_v1(reg, sid, line, snap).unwrap()
+                    bi = bi + 1
+
+            elif op_kind == 7:
+                # Reorder / duplicate input_seq test on active writer if present
+                match cur_sess.writer_lease:
+                    case Some(l):
+                        if now_ms < l.expires_at_ms:
+                            val prev = shadow_input_seq[sid] ?? 0
+                            if prev >= 1:
+                                val dup_res = pane_mux_apply_input_v1(
+                                    reg, sid, cur_gen, l.client_id, l.lease_id, l.epoch,
+                                    prev, "dup-payload", now_ms
+                                )
+                                if dup_res.is_ok():
+                                    val tup = dup_res.unwrap()
+                                    reg = tup.0
+                                    if tup.1 != "duplicate-ignored":
+                                        invariant_failures = invariant_failures + 1
+                                        last_failure_msg = "duplicate seq was not ignored at step " + step_idx.to_text()
+                                else:
+                                    invariant_failures = invariant_failures + 1
+                                    last_failure_msg = "duplicate seq errored at step " + step_idx.to_text()
+                    case None:
+                        # Stale-generation input attempt must fail
+                        val stale_res = pane_mux_apply_input_v1(reg, sid, cur_gen + 99, cid, "fake", 1, 1, "stale", now_ms)
+                        if stale_res.is_ok():
+                            invariant_failures = invariant_failures + 1
+                            last_failure_msg = "stale generation input accepted at step " + step_idx.to_text()
+
+            elif op_kind == 8:
+                val read_tup = pane_mux_read_output_v1(reg, sid, cid)
+                reg = read_tup.0
+                val snap_opt = read_tup.2
+                match snap_opt:
+                    case Some(snap_frame):
+                        if not snap_frame.is_snapshot or snap_frame.cols != shadow_cols[sid] or snap_frame.rows != shadow_rows[sid]:
+                            invariant_failures = invariant_failures + 1
+                            last_failure_msg = "snapshot frame mismatch at step " + step_idx.to_text()
+                    case None:
+                        val _ok = true
+
+            else:
+                val next_gen = cur_gen + 1
+                reg = pane_mux_restart_recover_v1(reg, sid, next_gen).unwrap()
+                shadow_gen[sid] = next_gen
+                val rec_sess = reg.sessions[sid]
+                if rec_sess.writer_lease.is_some() or not rec_sess.recovery_required:
+                    invariant_failures = invariant_failures + 1
+                    last_failure_msg = "restart did not clear lease/set recovery at step " + step_idx.to_text()
+                # Old generation input must be rejected after restart
+                val old_res = pane_mux_apply_input_v1(reg, sid, cur_gen, cid, "old-lease", 1, 999, "stale", now_ms)
+                if old_res.is_ok():
+                    invariant_failures = invariant_failures + 1
+                    last_failure_msg = "old-generation input succeeded after restart at step " + step_idx.to_text()
+                reg = pane_mux_reconcile_recovered_v1(reg, sid).unwrap()
+
+            # Check global invariants across ALL 5 sessions after EVERY step
+            var chk_i: i64 = 0
+            while chk_i < 5:
+                val chk_sid = session_ids[chk_i]
+                val chk_s = reg.sessions[chk_sid]
+                if pane_mux_active_writer_count_v1(chk_s) > 1:
+                    invariant_failures = invariant_failures + 1
+                    last_failure_msg = "more than 1 active writer on " + chk_sid + " at step " + step_idx.to_text()
+                if chk_s.pty_cols != shadow_cols[chk_sid] or chk_s.pty_rows != shadow_rows[chk_sid]:
+                    invariant_failures = invariant_failures + 1
+                    last_failure_msg = "pty dimension drift on " + chk_sid + " at step " + step_idx.to_text()
+                if chk_s.generation != shadow_gen[chk_sid]:
+                    invariant_failures = invariant_failures + 1
+                    last_failure_msg = "generation drift on " + chk_sid + " at step " + step_idx.to_text()
+                if chk_s.applied_inputs.len() != shadow_applied[chk_sid]:
+                    invariant_failures = invariant_failures + 1
+                    last_failure_msg = "applied_inputs count drift on " + chk_sid + " at step " + step_idx.to_text()
+                for c_key in chk_s.clients.keys():
+                    val cq = chk_s.clients[c_key]
+                    if cq.ring.len() > reg.max_queue_frames or cq.ring_bytes > reg.max_queue_bytes:
+                        invariant_failures = invariant_failures + 1
+                        last_failure_msg = "client ring exceeded cap on " + chk_sid + "/" + c_key
+                chk_i = chk_i + 1
+
+            ops_executed = ops_executed + 1
+            step_idx = step_idx + 1
+
+        expect(ops_executed).to_equal(1000)
+        expect(last_failure_msg).to_equal("")
+        expect(invariant_failures).to_equal(0)
+
+    it "REQ-CSO-07: benchmarks 50 sessions across 5 logical hosts for cached-frame switch p95 <= 100 ms":
+        step("Populate 50 sessions across 5 logical hosts with cached snapshots and frames")
+        val hosts = ["host-a", "host-b", "host-c", "host-d", "host-e"]
+        var reg = pane_mux_registry_new_v1()
+        var bench_ids: [text] = []
+        var i: i64 = 0
+        while i < 50:
+            val host = hosts[i % 5]
+            val sid = "bench-sess-" + i.to_text()
+            bench_ids.push(sid)
+            reg = pane_mux_attach_v1(reg, host, sid, "pane-" + i.to_text(), 1, "u1", "c-main", 120, 40).unwrap()
+            reg = pane_mux_push_output_v1(reg, sid, "line-" + i.to_text(), "cached-frame-" + sid).unwrap()
+            i = i + 1
+
+        expect(reg.sessions.len()).to_equal(50)
+
+        step("Measure 100 cached-frame switch lookups across the 50 sessions using monotonic clock")
+        var latencies: [i64] = []
+        var k: i64 = 0
+        while k < 100:
+            val target_sid = bench_ids[(k * 7) % 50]
+            val t0 = sosix_time_now_monotonic_ms()
+            val sess = reg.sessions[target_sid]
+            val snap = sess.last_snapshot
+            val read_res = pane_mux_read_output_v1(reg, target_sid, "c-main")
+            reg = read_res.0
+            val t1 = sosix_time_now_monotonic_ms()
+            expect(snap).to_contain(target_sid)
+            val elapsed = if t1 >= t0: t1 - t0 else: 0
+            latencies.push(elapsed)
+            k = k + 1
+
+        val sorted = _sort_i64(latencies)
+        val p95 = sorted[94]
+        expect(p95).to_be_less_than(101)

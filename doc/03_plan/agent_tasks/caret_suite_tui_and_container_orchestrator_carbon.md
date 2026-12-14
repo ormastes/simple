@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-14 (KST)
 **Target Branch:** `release/1.0.0` (synchronized `49fb9e2bc99f680eb2231195b555e13b3e9c6abe`)
-**Sidecar Lanes:** `N/A` (executed directly inside isolated worktree `C:\dev\wt\caret-orchestrator-carbon-20261214` to keep leaf closures, SoSix invariants, and zero-secret SSH orchestration consistent)
+**Sidecar Lanes:** 4 disjoint parallel implementation lanes (`Mouse TUI Engineer`, `SSH Setup Wizard Engineer`, `Worker Dispatch Engineer`, `Remote Pane Writer Engineer`) executing simultaneously inside `C:\dev\wt\caret-orchestrator-carbon-20261214` with strict file ownership and zero `git` mutations, followed by Coordinator outer-shell wiring, review, and PR landing.
 **Merge Owner:** Primary `/goal` execution session (`work/cso-w<0..4>-*-20261214`)
 **Final Reviewer:** Exact-head `gh pr diff` review + Carbon 16-pack check + SoSix/env/seal audits + zero-credential scan (`P0=0`, `P1=0`) prior to `gh pr merge --admin --merge`
 
