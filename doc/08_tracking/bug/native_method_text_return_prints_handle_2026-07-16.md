@@ -126,3 +126,14 @@ only the pinned Rust seed v1.0.0-rc.1, which is bootstrap-only and cannot
 drive the pure-Simple native-build parity harness. The strict-cranelift
 "Failed to declare module statics" blocker noted above is unchanged and
 separately owned. Not independently re-verified here.
+
+## Verification 2026-12-14 (Wave 7 Lane 4, rc-74)
+
+- Confirmed zero active workarounds in `src/` (`src/compiler/20.hir/hir_lowering/_Items/declaration_lowering.spl:146` is an explanatory comment only).
+- `simple-bootstrap-1.0.0-rc.74-linux-aarch64` `--entry-closure --backend llvm`:
+  - `test/fixtures/repro/verify_sweep2/b03_method_text.spl`: built and ran `PASS method_text` / `hi bob`, `exit=0`.
+  - `test/fixtures/repro/verify_sweep/b0_f.spl`: built and ran `PASS` (`Widget(name: "w1").describe() == "widget:w1"`), `exit=0`.
+- Specs (`--mode=interpreter`, `SIMPLE_BIN=$RC74_SIMPLE`):
+  - `test/01_unit/compiler/50.mir/method_text_return_decode_prevention_spec.spl`: `2/2` PASS.
+  - `test/01_unit/compiler/hir/method_text_return_hir_typing_repro_spec.spl`: `1/1` PASS.
+- `simple-bootstrap-1.0.0-rc.74-linux-aarch64` `--entry-closure --backend cranelift` on `test/fixtures/repro/verify_sweep2/b03_method_text.spl`: failed in codegen worker (`exit status -134`, SIGABRT, runtime NAMED TRAP `spl_cranelift_new_aot_module_config_v2` trap stub). Because this record explicitly requires dual-backend / non-LLVM native verification, status remains `verification_pending`.
