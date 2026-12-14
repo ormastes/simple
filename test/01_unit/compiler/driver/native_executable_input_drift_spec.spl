@@ -1,0 +1,67 @@
+use std.spec.*
+use std.io_runtime.{file_write, file_read, file_exists, process_run}
+use std.nogc_async_mut.io.env_ops.{host_os}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.backend.llvm_native_link.{NativeLinkOptions}
+use compiler.common.cache_contract.native_initializer_result_v2.{NativeLinkedArtifactV2}
+use compiler.driver.driver_build.native_link_receipt_v1.{native_executable_link_with_runner_v1, native_link_input_digest_v1}
+
+fn replace_input(objects: [text], output: text, opts: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
+    if not file_write(output, "unchecked executable"): return Err("fixture write failed")
+    if not file_write(objects[0], "different object"): return Err("fixture mutation failed")
+    Ok(NativeLinkedArtifactV2(output_path: output, startup: None))
+
+fn failed_runner(objects: [text], output: text, opts: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
+    file_write(output, "incomplete")
+    Err("link error")
+
+describe "executable input stability":
+    it "restores a previous executable and leaves its receipt untouched on object drift":
+        val root = secure_temp_dir(get_temp_dir(), "exe-drift-").unwrap()
+        val obj = root + "/input.o"
+        val output = root + "/app"
+        file_write(obj, "original object")
+        file_write(output, "previous executable")
+        file_write(output + ".link-receipt", "previous receipt")
+        val result = native_executable_link_with_runner_v1([obj], output, NativeLinkOptions.default(),
+            [native_link_input_digest_v1(obj)], "fixture", "", replace_input)
+        val observed = file_read(output)
+        val receipt = file_read(output + ".link-receipt")
+        val changed = file_read(obj)
+        val _cleanup = dir_remove_all(root)
+        expect(changed).to_equal("different object")
+        expect(observed).to_equal("previous executable")
+        expect(receipt).to_equal("previous receipt")
+        match result:
+            case Ok(_): fail("accepted changed input")
+            case Err(reason): expect(reason).to_contain("object inputs changed")
+
+    it "removes an unverified first executable on object drift":
+        val root = secure_temp_dir(get_temp_dir(), "exe-first-").unwrap()
+        val obj = root + "/input.o"
+        val output = root + "/app"
+        file_write(obj, "original object")
+        val result = native_executable_link_with_runner_v1([obj], output, NativeLinkOptions.default(),
+            [native_link_input_digest_v1(obj)], "fixture", "", replace_input)
+        val present = file_exists(output) or file_exists(output + ".link-receipt")
+        val _cleanup = dir_remove_all(root)
+        expect(present).to_equal(false)
+        match result:
+            case Ok(_): fail("accepted a first link with changed input")
+            case Err(reason): expect(reason).to_contain("object inputs changed")
+
+    it "restores executable permissions after linker failure":
+        if host_os() != "linux":
+            pending("requires POSIX permissions")
+        else:
+            val root = secure_temp_dir(get_temp_dir(), "restore-").unwrap()
+            val output = root + "/app"
+            file_write(output, "#!/bin/sh\nexit 0\n")
+            expect(process_run("chmod", ["755", output]).2).to_equal(0)
+            val result = native_executable_link_with_runner_v1([], output, NativeLinkOptions.default(), [], "fixture", "", failed_runner)
+            expect(result.is_err()).to_equal(true)
+            expect(process_run("test", ["-x", output]).2).to_equal(0)
+            expect(file_read(output)).to_contain("exit 0")
+            val _clean = dir_remove_all(root)
