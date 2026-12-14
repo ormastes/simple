@@ -97,3 +97,16 @@ any FUTURE manifest whose author does not do that verification by hand.
 ## Triage 2026-09-13 (BUGFIX-7 lane)
 
 Out of lane: needs real Vulkan-capable GPU hardware to verify device independence; unavailable on this host. No change made.
+
+## 2026-12-14 package verification
+
+The archived counter now checks identity, pin and the audited group before
+counting a manifest. New Debian artifacts use
+`provider_inventory_verified_packaging_v1` to resolve installed package
+ownership and source lineage and compare the SHA-256 digest and declared
+group. The host check counted Mesa once across Intel and lavapipe.
+glslang contributes a separate compiler reference and no driver group.
+
+[Focused evidence](../../10_metrics/tracking/vulkan_provider_groups_1304.md)
+covers the relabeling regression and installed packages. The bug remains
+open for observed pre-fix and post-fix TestDB runs.

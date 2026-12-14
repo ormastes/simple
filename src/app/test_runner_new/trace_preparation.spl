@@ -3,9 +3,10 @@
 # The v1 request is unverified intent, not proof of source/selector closure.
 # This legacy source-entry invocation does not admit a deployed artifact.
 use app.test_runner.nogc_async_mut.test_runner_types.{TestOptions}
-use app.test_runner_new.trace_execution_config.{TraceSpecSource, capture_trace_execution_configuration}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource, TraceWorkerLaunch, capture_trace_execution_configuration}
+use std.common.traceability.execution_config.{validate_trace_execution_configuration}
 use std.common.traceability.envelope_types_v1.{TraceShardIndexV1, TraceShardCountV1}
-use std.common.traceability.run_plan.{TraceRunPlan, trace_plan_with_sources, validate_trace_worker_id}
+use std.common.traceability.run_plan.{TraceRunPlan, trace_plan_with_sources}
 use app.test_runner.nogc_sync_mut.trace_source_snapshot.{capture_trace_source_hashes}
 use std.common.traceability.run_request.{TraceRunRequest, materialize_trace_run_plan}
 use std.common.traceability.run_request_codec.{encode_trace_run_request}
@@ -18,7 +19,7 @@ use std.common.traceability.sspec_preparation.{TraceWorkerExitCodeV1, verify_tra
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_create_exclusive, file_atomic_write, file_remove}
 use std.nogc_sync_mut.io.process_ops.{OwnedExecutablePin}
-use std.nogc_sync_mut.sosix.memory_executable_v1.{sosix_memory_digest_matches_v1}
+export use app.test_runner_new.trace_worker_identity.{verify_trace_worker_digest}
 
 val TRACE_PREPARATION_OUTPUT_MAX: i64 = 1048576
 val TRACE_PREPARATION_TIMEOUT_MS: i64 = 60000
@@ -105,17 +106,6 @@ fn preparation_child_output(binary: OwnedExecutablePin, request_path: text, opti
     if failure != "": return Err(failure)
     validated_utf8_bytes_to_text_linear(output)
 
-# Compare the digest from the retained handle, not the path of the DB
-# helper. A worker request never acquires authority from an opaque ID.
-fn verify_trace_worker_digest(identity: text, digest: [u8]) -> Result<(), text>:
-    validate_trace_worker_id(identity)?
-    val prefix = "worker-sha256:"
-    if not identity.starts_with(prefix):
-        return Err("trace worker pin requires a worker-sha256 identity")
-    if not sosix_memory_digest_matches_v1(digest, identity.substring(prefix.byte_len())):
-        return Err("trace worker pin differs from requested binary")
-    Ok(())
-
 # The caller retains the worker pin across preparation and must use that
 # same live handle for dispatch. This check alone does not authorize execution.
 fn verify_trace_worker_pin(identity: text, worker: OwnedExecutablePin?) -> Result<(), text>:
@@ -148,6 +138,7 @@ pub struct TraceSspecInputs:
     shard_id: text
     shard_index: TraceShardIndexV1
     shard_count: TraceShardCountV1
+    launch: TraceWorkerLaunch? = None
 
 fn _trace_source_boundary(content: text, offset: i64) -> bool:
     if offset == content.byte_len():
@@ -170,7 +161,9 @@ pub fn encode_trace_sspec_inputs(metadata: TraceSspecPlannedRequest, inputs: Tra
             return Err("trace preparation source outside byte budget")
         total += size
     val captured = capture_trace_execution_configuration(inputs.options, inputs.selected_paths,
-        inputs.lane_id, inputs.shard_id, inputs.shard_index.value, inputs.shard_count.value, inputs.sources)?
+        inputs.lane_id, inputs.shard_id, inputs.shard_index.value, inputs.shard_count.value, inputs.sources, inputs.launch)?
+    if inputs.launch.?:
+        validate_trace_execution_configuration(captured.configuration)?
     if captured.configuration_id != metadata.request.configuration_id:
         return Err("trace preparation configuration differs from planned request")
     # The codec checks the ordered case projection, inventory digest and IDs.

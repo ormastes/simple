@@ -56,14 +56,9 @@ counts NVIDIA's proprietary driver as a second, genuinely independent one.
 ## Evidence and Provenance
 
 Executable against `src/os/drivers/gpu/board_vulkan/provider_inventory.spl`.
-The refusal scenarios at the end are the reason this file exists, and they
-prove two different things on purpose: the empty-hash gate and the ABI-version
-gate genuinely reject a bad manifest; the third scenario proves the OPPOSITE
-for `independence_group` — that field is an unverified declaration today, and
-a relabelled manifest silently inflates the independent-reference count with
-nothing to catch it. That gap is filed as
-`doc/08_tracking/bug/board_vulkan_independence_group_is_unverified_declaration_2026-08-11.md`
-rather than papered over.
+The refusal scenarios cover malformed manifests and misleading historical
+group declarations. The historical count admits only the frozen provider
+identity and its independently recorded source group.
 
 ## Recovery and Troubleshooting
 
@@ -77,11 +72,9 @@ virglrenderer/vtest (the host-side venus transport) was not found installed
 on this host as of this measurement and is therefore not in the inventory —
 recorded as unavailable rather than guessed. See `VIRGLRENDERER_NOTE`.
 
-`independence_group` is a hand-authored declaration, not derived from the host
-— see the bug filed above. Every value in THIS file's inventory was manually
-cross-checked against `dpkg -S <pinned .so>` at authoring time (all six Mesa
-libraries resolve to package `mesa-vulkan-drivers`; glslang resolves to
-`glslang-tools`), but nothing enforces that check for a future edit.
+The historical evidence pins the provider identity to the artifact measured at
+authoring time. Newly installed packages and artifacts use
+`provider_inventory_verified_packaging_v1` for live verification.
 """
 
 use std.spec.step
@@ -209,30 +202,30 @@ describe("board vulkan host provider inventory — sabotage proofs"):
         assert_true(failures.len() > 0)
         assert_contains(failures.join(";"), "abi_version=")
 
-    it("does NOT catch a relabelled lavapipe — independence_group is an unverified declaration"):
-        step("relabel lavapipe's independence_group away from mesa, changing nothing else")
-        val faked_lavapipe = ProviderManifest(
-            provider_id: provider_lavapipe().provider_id,
-            provider_kind: provider_lavapipe().provider_kind,
-            independence_group: "lavapipe-pretends-independent",
-            abi_version: provider_lavapipe().abi_version,
-            version: provider_lavapipe().version,
-            artifact_hash: provider_lavapipe().artifact_hash,
-            license_spdx: provider_lavapipe().license_spdx,
-            components: provider_lavapipe().components
-        )
-        step("the frozen rejection gate does not notice: it only checks the field is non-empty")
-        assert_equal(provider_manifest_rejections(faked_lavapipe).len(), 0)
-        step("the honest count for an all-Mesa selection is 1")
-        val honest_selection = [provider_anv(), provider_radv(), provider_lavapipe()]
-        assert_equal(provider_inventory_independent_reference_count(honest_selection), 1)
-        step("mixing in the relabelled manifest silently inflates the count to 2 — undetected")
-        val selection = [provider_anv(), provider_radv(), faked_lavapipe]
-        assert_equal(provider_inventory_independent_reference_count(selection), 2)
-        step(
-            "this is the failure independence_group exists to prevent, demonstrated as an "
-            + "open gap (doc/08_tracking/bug/board_vulkan_independence_group_is_unverified_"
-            + "declaration_2026-08-11.md), not as a caught sabotage — nothing in this module "
-            + "or in provider_manifest_rejections derives or verifies independence_group "
-            + "against the host today"
-        )
+    it("ignores relabeled and unverified providers when counting pinned historical references"):
+        step("Change lavapipe's group without changing its measured identity")
+        var relabeled = provider_lavapipe()
+        relabeled.independence_group = "lavapipe-pretends-independent"
+        assert_equal(provider_manifest_rejections(relabeled).len(), 0)
+        assert_equal(provider_inventory_independent_reference_count([relabeled]), 0)
+
+        step("Keep the known Mesa group when the relabeled copy is selected alongside it")
+        val honest = [provider_anv(), provider_radv(), provider_lavapipe()]
+        assert_equal(provider_inventory_independent_reference_count(honest), 1)
+        assert_equal(provider_inventory_independent_reference_count([provider_anv(), relabeled]), 1)
+
+        step("Reject an unrecognized provider identity and a changed artifact pin")
+        var unknown = provider_glslang()
+        unknown.provider_id = "unverified-glslang"
+        var changed = provider_nvidia_proprietary()
+        changed.artifact_hash = provider_glslang().artifact_hash
+        assert_equal(provider_inventory_independent_reference_count([unknown, changed]), 0)
+        assert_equal(provider_inventory_independent_reference_count([provider_anv(), unknown, changed]), 1)
+
+describe("board vulkan inventory — archived package coverage"):
+    it("admits every archived provider independently and deduplicates the full selection"):
+        val inventory = provider_inventory_all()
+        assert_equal(inventory.len(), 8)
+        for manifest in inventory:
+            assert_equal(provider_inventory_independent_reference_count([manifest]), 1)
+        assert_equal(provider_inventory_independent_reference_count(inventory), 3)

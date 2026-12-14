@@ -1,0 +1,68 @@
+# @req REQ-TRC-012 REQ-TRC-013
+# @cover src/app/test_runner/nogc_sync_mut/test_db_update.spl
+use std.spec.{describe, expect, it}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use app.test_runner.nogc_sync_mut.test_db_record.{test_db_run_record_from_result}
+use app.test_runner.nogc_sync_mut.test_db_update.{update_test_database_from_record}
+use app.test_runner.nogc_async_mut.test_runner_types.{TestFileResult, TestRunResult}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestBinaryDigest, TestDefinitionDigest, encode_trace_case_event}
+use std.common.traceability.run_plan.{TracePlannedCase}
+use std.common.traceability.run_request.{TraceRunRequest}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.io_runtime.{file_hash_sha256_or_empty}
+
+val WORKER = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+fn verify_planned_summary_history(dir: text, claimed_outcome: text, observed_outcome: text):
+    dir_remove_all(dir)
+    dir_create_all(dir)
+    val base = dir + "/test_db"
+    val path = dir + "/work_spec.spl"
+    file_write(path, "fixture for prepared source identity")
+    val source = file_hash_sha256_or_empty(path)
+    var owner = RunnerTestDb.load_at(base).unwrap()
+    val request = TraceRunRequest(subject_id: "subject", configuration_id: "config", expectation_id: "expect",
+        binary_id: "worker-sha256:" + WORKER, cases: [
+        TracePlannedCase(case_id: "case", test_path: path, case_name: "work", test_definition_id: "def", lane_id: "lane")])
+    val plan = owner.prepare_trace_request(request).unwrap()
+    val facts = TraceCaseFacts(binary_digest: Some(TestBinaryDigest(value: WORKER)),
+        definition_digest: Some(TestDefinitionDigest(value: source)))
+    val started = TraceCaseEvent(case_name: "work", phase: "started", outcome: "not_finished", facts: Some(facts))
+    val finished = TraceCaseEvent(case_name: "work", phase: "finished", outcome: observed_outcome, facts: Some(facts))
+    val failed = if claimed_outcome == "failed": 1 else: 0
+    val row = TestFileResult(path: path, passed: 1 - failed, failed: failed, skipped: 0, pending: 0,
+        duration_ms: 4, setup_ms: 0, error: "", timed_out: false, cached: false)
+    val summary = TestRunResult(files: [row], total_passed: 1 - failed, total_failed: failed,
+        total_skipped: 0, total_pending: 0, total_timed_out: 0, total_duration_ms: 4, total_setup_ms: 0, total_cached: 0)
+    var record = test_db_run_record_from_result(summary, 1, 5)
+    var record_row = record.files[0]
+    record_row.trace_case_events_sdn = "[" + encode_trace_case_event(started) + "," + encode_trace_case_event(finished) + "]"
+    record.files[0] = record_row
+
+    val result = update_test_database_from_record(record, plan.run_id, "", base)
+    val reloaded = RunnerTestDb.load_at(base).unwrap()
+    val events = reloaded.db.get_trace_case_events(plan.run_id, path).unwrap()
+    val tests = reloaded.all_test_info()
+    val run_active = reloaded.db.validate_trace_run_active(plan.run_id).is_ok()
+    dir_remove_all(dir)
+
+    expect(events.len()).to_equal(2)
+    expect(events[1].outcome).to_equal(observed_outcome)
+    if claimed_outcome == observed_outcome:
+        expect(result.is_ok()).to_equal(true)
+        expect(run_active).to_equal(false)
+        expect(tests.len()).to_equal(1)
+        if tests.len() == 1:
+            expect(tests[0].status).to_equal(observed_outcome)
+    else:
+        expect(result.is_err()).to_equal(true)
+        expect(run_active).to_equal(true)
+        expect(tests.len()).to_equal(0)
+
+describe "prepared trace TestDB history":
+    it "preserves a failed observation without publishing its contradictory passing summary":
+        verify_planned_summary_history("target/trace-summary-rejected-history", "passed", "failed")
+
+    it "publishes a reconciled failed summary as failed":
+        verify_planned_summary_history("target/trace-summary-accepted-history", "failed", "failed")

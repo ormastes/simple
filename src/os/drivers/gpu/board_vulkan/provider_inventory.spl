@@ -24,6 +24,9 @@ use std.common.spec.evidence.counterpart.model.{
     provider_manifest_rejections
 }
 
+use std.common.path_pure.{path_basename}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
+
 # One nominal component per provider so `provider_manifest_rejections`'s
 # "declares no components" clause does not fire on a real, otherwise-complete
 # manifest. The sibling lanes (glslang, Mesa enumeration, lavapipe) register
@@ -200,19 +203,39 @@ pub fn provider_inventory_all() -> [ProviderManifest]:
 # Independence predicate — the point of this lane
 # ---------------------------------------------------------------------------
 
-# Given a set of selected providers, how many INDEPENDENT references do they
-# actually constitute? Counted by distinct `independence_group`, never by
-# provider count — six Mesa drivers selected together still return 1.
+# The archived package audit maps these measured provider identities to their
+# source groups independently of their manifest declarations.
+fn historical_packaged_group_v1(provider_id: text) -> text:
+    if provider_id in ["host-mesa-anv", "host-mesa-lavapipe", "host-mesa-radv",
+            "host-mesa-nouveau", "host-mesa-asahi", "host-mesa-venus-guest"]:
+        return INDEPENDENCE_GROUP_MESA
+    if provider_id == "host-khronos-glslang": return INDEPENDENCE_GROUP_KHRONOS_GLSLANG
+    if provider_id == "host-nvidia-proprietary": return INDEPENDENCE_GROUP_NVIDIA_PROPRIETARY
+    ""
+
+fn historical_provider_pin_matches_v1(manifest: ProviderManifest, pinned: ProviderManifest) -> bool:
+    manifest.provider_id == pinned.provider_id and
+        manifest.provider_kind == pinned.provider_kind and
+        manifest.abi_version == pinned.abi_version and
+        manifest.version == pinned.version and
+        manifest.artifact_hash == pinned.artifact_hash and
+        manifest.license_spdx == pinned.license_spdx
+
+# Count only statements that agree with the frozen inventory and package audit.
+# New packages must use provider_inventory_verified_packaging_v1.
 pub fn provider_inventory_independent_reference_count(selected: [ProviderManifest]) -> i64:
+    val inventory = provider_inventory_all()
     var groups: [text] = []
     for manifest in selected:
-        if manifest.independence_group != "":
-            var seen = false
-            for existing in groups:
-                if existing == manifest.independence_group:
-                    seen = true
-            if not seen:
-                groups.push(manifest.independence_group)
+        val group = historical_packaged_group_v1(manifest.provider_id)
+        if group == "" or manifest.independence_group != group or groups.contains(group):
+            continue
+        if provider_manifest_rejections(manifest).len() != 0:
+            continue
+        for pin in inventory:
+            if historical_provider_pin_matches_v1(manifest, pin):
+                groups.push(group)
+                break
     groups.len()
 
 # Every rejection across the whole measured inventory, using the frozen
@@ -225,3 +248,92 @@ pub fn provider_inventory_rejections() -> [text]:
         for failure in provider_manifest_rejections(manifest):
             failures.push(manifest.provider_id + ": " + failure)
     failures
+
+# Live Debian packaging can disagree with the historical measurement above.
+# Recompute package ownership and verify the artifact pin before counting it.
+pub struct BoardVulkanPackagedProviderV1:
+    manifest: ProviderManifest
+    artifact_path: text
+
+pub enum BoardVulkanArtifactRoleV1:
+    Driver
+    Compiler
+    Renderer
+    Unknown
+
+pub struct BoardVulkanPackageEvidenceV1:
+    source_package: text
+    artifact_hash: text
+    independence_group: text
+    role: BoardVulkanArtifactRoleV1
+
+pub struct BoardVulkanIndependenceV1:
+    reference_groups: [text]
+    driver_groups: [text]
+
+fn board_vulkan_package_group_v1(source: text, artifact: text) -> (text, BoardVulkanArtifactRoleV1):
+    if source == "mesa" and artifact in ["libvulkan_intel.so", "libvulkan_intel_hasvk.so",
+            "libvulkan_lvp.so", "libvulkan_radeon.so", "libvulkan_nouveau.so",
+            "libvulkan_asahi.so", "libvulkan_virtio.so"]:
+        return (INDEPENDENCE_GROUP_MESA, BoardVulkanArtifactRoleV1.Driver)
+    if source == "glslang" and (artifact == "glslang" or artifact == "glslangValidator"):
+        return (INDEPENDENCE_GROUP_KHRONOS_GLSLANG, BoardVulkanArtifactRoleV1.Compiler)
+    if source == "virglrenderer" and (artifact == "virgl_test_server" or artifact.starts_with("libvirglrenderer.so.")):
+        return (INDEPENDENCE_GROUP_VIRGLRENDERER, BoardVulkanArtifactRoleV1.Renderer)
+    if source.starts_with("nvidia-graphics-drivers-") and artifact.starts_with("libGLX_nvidia.so."):
+        return (INDEPENDENCE_GROUP_NVIDIA_PROPRIETARY, BoardVulkanArtifactRoleV1.Driver)
+    ("", BoardVulkanArtifactRoleV1.Unknown)
+
+pub fn provider_inventory_package_evidence_v1(artifact_path: text) -> Result<BoardVulkanPackageEvidenceV1, text>:
+    if not artifact_path.starts_with("/") or artifact_path.contains("\n"):
+        return Err("package verification requires an absolute artifact path")
+    val (resolved, _, resolved_status) = process_run_timeout("/usr/bin/realpath", ["-e", "--", artifact_path], 10000)
+    val path = resolved.trim()
+    if resolved_status != 0 or not path.starts_with("/") or path.contains("\n"):
+        return Err("could not resolve packaged artifact '{artifact_path}'")
+    val (owner_result, _, search_status) = process_run_timeout("/usr/bin/dpkg-query", ["--search", "--", path], 10000)
+    val owner = owner_result.trim()
+    val separator = owner.find(": ")
+    if search_status != 0 or separator <= 0 or owner.contains("\n") or owner.substring(separator + 2) != path:
+        return Err("no unique Debian package owns '{path}'")
+    val package = owner.substring(0, separator)
+    if package.contains(","):
+        return Err("multiple Debian packages own '{path}'")
+    val (source_result, _, show_status) = process_run_timeout("/usr/bin/dpkg-query",
+        ["--show", r"--showformat=${source:Package}\t${db:Status-Status}\n", "--", package], 10000)
+    val fields = source_result.trim().split("\t")
+    if show_status != 0 or fields.len() != 2 or fields[1] != "installed" or source_result.trim().contains("\n"):
+        return Err("could not establish installed source package for '{path}'")
+    val source = fields[0]
+    val (group, role) = board_vulkan_package_group_v1(source, path_basename(path))
+    if group == "":
+        return Err("unrecognized board Vulkan artifact '{path}' from source package '{source}'")
+    val (hash_result, _, hash_status) = process_run_timeout("/usr/bin/sha256sum", ["--", path], 10000)
+    val digest = hash_result.split(" ")[0]
+    if hash_status != 0 or digest.byte_len() != 64:
+        return Err("could not hash packaged artifact '{path}'")
+    Ok(BoardVulkanPackageEvidenceV1(source_package: source, artifact_hash: "sha256:" + digest,
+        independence_group: group, role: role))
+
+pub fn provider_inventory_verified_packaging_v1(selected: [BoardVulkanPackagedProviderV1]) -> Result<BoardVulkanIndependenceV1, text>:
+    var references: [text] = []
+    var drivers: [text] = []
+    var digest_groups: Dict<text, text> = {}
+    for entry in selected:
+        val manifest = entry.manifest
+        val rejections = provider_manifest_rejections(manifest)
+        if rejections.len() > 0:
+            return Err(manifest.provider_id + ": " + rejections.join(", "))
+        val evidence = provider_inventory_package_evidence_v1(entry.artifact_path)?
+        val group = evidence.independence_group
+        if manifest.artifact_hash != evidence.artifact_hash:
+            return Err("{manifest.provider_id}: artifact hash differs from packaged artifact '{entry.artifact_path}'")
+        if manifest.independence_group != group:
+            return Err("{manifest.provider_id}: declared independence group '{manifest.independence_group}' disagrees with source package '{evidence.source_package}' (group '{group}')")
+        if val previous = digest_groups.get(evidence.artifact_hash):
+            if previous != group:
+                return Err("{manifest.provider_id}: identical artifact bytes cannot certify separate groups")
+        digest_groups[evidence.artifact_hash] = group
+        if not references.contains(group): references.push(group)
+        if evidence.role == BoardVulkanArtifactRoleV1.Driver and not drivers.contains(group): drivers.push(group)
+    Ok(BoardVulkanIndependenceV1(reference_groups: references, driver_groups: drivers))
