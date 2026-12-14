@@ -222,6 +222,42 @@ without a compiler redeploy (bootstrap), which was off-limits during this sessio
   frees (`text_accum_release_v1`, `rt_string_free` call sites, `returned_struct_free_v1`
   array/struct frees, transient scopes). Not done in this pass; open.
 
+### 2026-12-13 (later): RC wiring feasibility probe — blocked on the native text representation
+
+Probed with the deployed compiler (`bin/release/aarch64-apple-darwin{,-macho}/simple`,
+Dec 13 08:02), `native-build --backend llvm`, macOS arm64. Nothing deployed or landed.
+
+- **The primitive works on tagged handles.** A hand-written loop (`extern fn ... (v: i64)`)
+  that `rt_rc_share`s an `rt_raw_i64_to_string` result, retains it into a kept slot and
+  releases the previous one: max RSS **1.6 MB at 1M and 1.6 MB at 2M** iterations (flat),
+  final count 1, ~0.85 us/iter for share + retain + 2 releases. Single-char strings stay
+  unshared (process cache, `FLAG_SHARED`) by design.
+- **Compiled `text` values are mostly not tagged handles.** `otool -tV` of
+  `val s = k.to_string()` shows `rt_raw_i64_to_string` immediately followed by
+  `rt_interp_cstr`, i.e. the local holds the string's interior `data` pointer. Through a
+  `text`-typed extern, `rt_rc_share` returned 0 for a `to_string()` local, a function-
+  returned text and an `a[1]` element read; only a `+` concat (`rt_strcat_tagged`) result
+  was accepted. A `text` local can therefore be a tagged handle, an interior data pointer,
+  a rodata literal, or a raw `rt_strcat` malloc. `core_rc_node` (runtime_native.c ~12284)
+  accepts only the first, so a compiler retain at a copy site would silently no-op for the
+  others, and enabling release would turn every such alias into a use-after-free.
+- **`rt_string_free` / `rt_array_free` do not touch the rc table** (runtime_native.c
+  ~12110, ~11694): freeing a shared object leaves a stale row the next allocation at that
+  address inherits. Every existing explicit free site must be made rc-aware or kept
+  disjoint from shared values before any release is enabled.
+
+Prerequisites before Stage 1 (retain-only) is meaningful:
+1. Normalise in the RC entry points: `core_rc_node` should map an interior data pointer to
+   its `RtCoreString` via `rt_core_string_from_data_pointer` (a registry probe; returns NULL
+   for rodata and raw `rt_strcat` buffers, so those stay leaked, never freed). Twin in
+   `src/compiler_rust/runtime/src/value/rc_graph.rs`. Needs the native runtime archive
+   rebuilt and redeployed alongside the compiler.
+2. Make `rt_string_free` / `rt_array_free` release (or refuse) rc-rowed objects.
+3. Only then add a type-keyed post-lowering pass (AOT LLVM only, gated like
+   `free_returned_structs`) that emits `rt_rc_retain` at Copy / param / field-store /
+   push / element-read / capture / return, with a spec asserting `rt_rc_count` rises per
+   alias kind.
+
 ## Status 2026-12-13: native text/array RC, opt-in (`SIMPLE_NATIVE_TEXT_RC`)
 
 The flag is folded into `native_build_cache_scope_key`, so flag-on and flag-off
@@ -386,3 +422,32 @@ are never released or unregistered (the RC gaps listed above).
    `char_from_code` and `text_byte_buffer`).
 2. Add scope-end drops for `rt_enum_new` / `rt_tuple_new` temporaries.
 3. Then re-measure, keeping in mind that the registry blinds `leaks`.
+
+### 2026-12-14: `[u8]` scratch arrays counted at stage 3 (`char_from_code`)
+
+Cause: a `var b: [u8] = []` lowers to `rt_byte_array_new` and its pushes to
+`rt_typed_bytes_u8_push` (packed bytes), not `rt_array_new` / `rt_array_push`.
+Neither name was in the stage-3 sets, so the array was never an rc root
+(`rt_rc_count` = -1). The push and the `rt_bytes_to_text` call were treated
+as escapes. Fix (`rc_retain_v1.spl`):
+- `rt_byte_array_new` is a fresh birth;
+- `rt_typed_bytes_u8_push` is an array receiver (it stores an int byte);
+- `rt_bytes_to_text` borrows its array. Its C (`runtime_native.c`,
+  `runtime.c`) and Rust bodies all copy the bytes.
+
+A byte-packed array has no rc children (`core_rc_child_count` is 0), so a
+shallow release frees only the array.
+
+Peak RSS at flag 3, `char_from_codepoint` loop, MallocScribble, output
+unchanged:
+
+| loop | before | after |
+|---|---|---|
+| ASCII 1M / 2M | 71.5 / 139 MB | 1.6 / 1.6 MB |
+| U+4E2D 1M / 2M | 124 / 240 MB | 56 / 108 MB |
+
+The CJK loop still leaks the `[i64]` that `utf8_encode_one` returns as an
+array literal (~56 B/call). That gap is open. Spec:
+`test/01_unit/compiler/mir/native_rc_level3_bytes_spec.spl`, fixture
+`test/fixtures/native_rc_level3_bytes/main.spl`. With the old compiler the
+fixture prints `born=-1`.
