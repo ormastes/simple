@@ -1,0 +1,208 @@
+"""
+## Purpose and audience
+Unit specification for `REQ-SBVP-020`: W6 Phase-Three Backlog Readiness Screener &
+Tracking v2 Closure Gate (`src/app/browser_qual/phase_three_backlog_screener.spl`).
+
+## Operator workflow
+Run `SIMPLE_LIB=src /home/yoon/dev/simple/bin/simple test test/01_unit/app/browser_qual/phase_three_backlog_screener_spec.spl --mode=interpreter`.
+"""
+
+use std.spec.{describe, context, it, expect}
+use app.browser.browser_types.{BrowserFlag}
+use app.browser_qual.phase_three_backlog_screener.{
+    PHASE_THREE_SCREENER_SCHEMA,
+    TrackingV2ClosureInput,
+    phase_three_bug_candidates,
+    phase_three_shared_dependency_bugs,
+    phase_three_todo_entries,
+    summarize_phase_three_backlog,
+    evaluate_tracking_v2_closure_gate,
+    format_phase_three_backlog_report_sdn
+}
+
+fn _valid_common_input() -> TrackingV2ClosureInput:
+    TrackingV2ClosureInput(
+        bug_id: "web_render_negative_z_index_parsed_positive_2026-11-28",
+        proof_route: "p3_native_host",
+        producer_kind: "admitted_p3",
+        is_hardware_gpu: BrowserFlag.Off,
+        gpu_device_name: "",
+        is_target_guest: BrowserFlag.Off,
+        confidence: "reviewed",
+        applicability: "common",
+        review_ref: "review-b2-zindex-20261214",
+        root_owner_ref: "browser_engine.layout",
+        acceptance_count: 1,
+        executed_count: 12,
+        fail_receipts: 0,
+        source_sha: "ea91105e8c775dd909b4145a092ae4eb544c715d",
+        evidence_ref: "test/01_unit/app/browser_qual/css_layout_invalidation_and_geometry_spec.spl",
+        environment_id: "linux-x86_64-p3"
+    )
+
+describe "REQ-SBVP-020 W6 Phase-Three Backlog Readiness Screener":
+
+    context "Audited Dec-14 Phase 3 inventory counts and ID uniqueness":
+        it "returns exact 41 bugs (16 open + 25 verification_pending; 4 P1 / 10 P2 / 27 P3), 2 shared deps, and 47 TODOs (20 blocked + 27 open)":
+            val summary = summarize_phase_three_backlog()
+            expect(summary.total_bugs).to_equal(41)
+            expect(summary.open_bugs).to_equal(16)
+            expect(summary.verification_pending_bugs).to_equal(25)
+            expect(summary.p1_bugs).to_equal(4)
+            expect(summary.p2_bugs).to_equal(10)
+            expect(summary.p3_bugs).to_equal(27)
+            expect(summary.shared_dependency_bugs).to_equal(2)
+            expect(summary.total_todos).to_equal(47)
+            expect(summary.blocked_todos).to_equal(20)
+            expect(summary.open_todos).to_equal(27)
+            expect(summary.host_interpreter_prequalified_count + summary.awaiting_p3_or_hw_count).to_equal(41)
+            expect(summary.host_interpreter_prequalified_count).to_be_greater_than(0)
+            expect(summary.awaiting_p3_or_hw_count).to_be_greater_than(0)
+
+        it "contains zero duplicate bug_id or todo_id records and matches TODO priority breakdown":
+            val bugs = phase_three_bug_candidates()
+            val shared = phase_three_shared_dependency_bugs()
+            val todos = phase_three_todo_entries()
+            expect(bugs.len()).to_equal(41)
+            expect(shared.len()).to_equal(2)
+            expect(todos.len()).to_equal(47)
+
+            var seen_bug_ids: [text] = []
+            for b in bugs:
+                expect(seen_bug_ids.contains(b.bug_id)).to_be(false)
+                seen_bug_ids.push(b.bug_id)
+            for s in shared:
+                expect(seen_bug_ids.contains(s.bug_id)).to_be(false)
+                seen_bug_ids.push(s.bug_id)
+            expect(seen_bug_ids.len()).to_equal(43)
+
+            var seen_todo_ids: [i64] = []
+            var p0: i64 = 0
+            var p1: i64 = 0
+            var p2: i64 = 0
+            var p3: i64 = 0
+            var n2: i64 = 0
+            for t in todos:
+                expect(seen_todo_ids.contains(t.todo_id)).to_be(false)
+                seen_todo_ids.push(t.todo_id)
+                if t.priority == "P0": p0 = p0 + 1
+                elif t.priority == "P1": p1 = p1 + 1
+                elif t.priority == "P2": p2 = p2 + 1
+                elif t.priority == "P3": p3 = p3 + 1
+                elif t.priority == "N2": n2 = n2 + 1
+            expect(seen_todo_ids.len()).to_equal(47)
+            expect(p0).to_equal(1)
+            expect(p1).to_equal(5)
+            expect(p2).to_equal(18)
+            expect(p3).to_equal(22)
+            expect(n2).to_equal(1)
+
+    context "Tracking v2 closure gate blocks, rejections, and allow verdicts":
+        it "blocks bootstrap_seed, non-hardware/software-ICD Vulkan, and host-only SimpleOS guest runs":
+            var seed_in = _valid_common_input()
+            seed_in.producer_kind = "bootstrap_seed"
+            val seed_v = evaluate_tracking_v2_closure_gate(seed_in)
+            expect(seed_v.allowed).to_be(false)
+            expect(seed_v.verdict).to_equal("BLOCKED_AWAITING_ADMITTED_P3_PRODUCER")
+
+            var vk_off = _valid_common_input()
+            vk_off.bug_id = "browser_has_no_vulkan_render_lane_2026-08-15"
+            vk_off.proof_route = "p3_physical_vulkan"
+            vk_off.is_hardware_gpu = BrowserFlag.Off
+            val vk_off_v = evaluate_tracking_v2_closure_gate(vk_off)
+            expect(vk_off_v.allowed).to_be(false)
+            expect(vk_off_v.verdict).to_equal("BLOCKED_PHYSICAL_VULKAN_REQUIRED")
+
+            var vk_sw = vk_off
+            vk_sw.is_hardware_gpu = BrowserFlag.On
+            vk_sw.gpu_device_name = "llvmpipe (LLVM 19.1.0, 256 bits)"
+            val vk_sw_v = evaluate_tracking_v2_closure_gate(vk_sw)
+            expect(vk_sw_v.allowed).to_be(false)
+            expect(vk_sw_v.verdict).to_equal("BLOCKED_PHYSICAL_VULKAN_REQUIRED")
+
+            var guest_off = _valid_common_input()
+            guest_off.bug_id = "wm_guest_css_var_unresolved_blocks_material_admission_2026-08-09"
+            guest_off.proof_route = "p3_guest_simpleos"
+            guest_off.is_target_guest = BrowserFlag.Off
+            val guest_v = evaluate_tracking_v2_closure_gate(guest_off)
+            expect(guest_v.allowed).to_be(false)
+            expect(guest_v.verdict).to_equal("BLOCKED_GUEST_TARGET_REQUIRED")
+
+        it "rejects tracking v2 §9/§10 violations with FAIL_TRACKING_V2_POLICY":
+            var unreviewed = _valid_common_input()
+            unreviewed.confidence = "candidate"
+            expect(evaluate_tracking_v2_closure_gate(unreviewed).verdict).to_equal("FAIL_TRACKING_V2_POLICY")
+
+            var unk_app = _valid_common_input()
+            unk_app.applicability = "unknown"
+            expect(evaluate_tracking_v2_closure_gate(unk_app).verdict).to_equal("FAIL_TRACKING_V2_POLICY")
+
+            var no_ref = _valid_common_input()
+            no_ref.review_ref = ""
+            expect(evaluate_tracking_v2_closure_gate(no_ref).verdict).to_equal("FAIL_TRACKING_V2_POLICY")
+
+            var no_owner = _valid_common_input()
+            no_owner.root_owner_ref = ""
+            expect(evaluate_tracking_v2_closure_gate(no_owner).verdict).to_equal("FAIL_TRACKING_V2_POLICY")
+
+            var no_acc = _valid_common_input()
+            no_acc.acceptance_count = 0
+            expect(evaluate_tracking_v2_closure_gate(no_acc).verdict).to_equal("FAIL_TRACKING_V2_POLICY")
+
+            var zero_exec = _valid_common_input()
+            zero_exec.executed_count = 0
+            expect(evaluate_tracking_v2_closure_gate(zero_exec).verdict).to_equal("FAIL_TRACKING_V2_POLICY")
+
+            var has_fail = _valid_common_input()
+            has_fail.fail_receipts = 1
+            expect(evaluate_tracking_v2_closure_gate(has_fail).verdict).to_equal("FAIL_TRACKING_V2_POLICY")
+
+            var no_sha = _valid_common_input()
+            no_sha.source_sha = ""
+            expect(evaluate_tracking_v2_closure_gate(no_sha).verdict).to_equal("FAIL_TRACKING_V2_POLICY")
+
+            var no_ev = _valid_common_input()
+            no_ev.evidence_ref = ""
+            expect(evaluate_tracking_v2_closure_gate(no_ev).verdict).to_equal("FAIL_TRACKING_V2_POLICY")
+
+        it "allows ELIGIBLE_COMMON_GLOBAL and ELIGIBLE_PLATFORM_SELECTOR only when all gates pass":
+            val common_v = evaluate_tracking_v2_closure_gate(_valid_common_input())
+            expect(common_v.allowed).to_be(true)
+            expect(common_v.verdict).to_equal("ELIGIBLE_COMMON_GLOBAL")
+            expect(common_v.release_qualification_independent).to_be(true)
+
+            var vk_ok = _valid_common_input()
+            vk_ok.bug_id = "browser_has_no_vulkan_render_lane_2026-08-15"
+            vk_ok.proof_route = "p3_physical_vulkan"
+            vk_ok.is_hardware_gpu = BrowserFlag.On
+            vk_ok.gpu_device_name = "NVIDIA GeForce RTX 4080"
+            vk_ok.applicability = "platform_specific"
+            vk_ok.review_ref = ""
+            vk_ok.root_owner_ref = ""
+            val vk_ok_v = evaluate_tracking_v2_closure_gate(vk_ok)
+            expect(vk_ok_v.allowed).to_be(true)
+            expect(vk_ok_v.verdict).to_equal("ELIGIBLE_PLATFORM_SELECTOR")
+
+            var guest_ok = _valid_common_input()
+            guest_ok.bug_id = "wm_guest_css_var_unresolved_blocks_material_admission_2026-08-09"
+            guest_ok.proof_route = "p3_guest_simpleos"
+            guest_ok.is_target_guest = BrowserFlag.On
+            guest_ok.applicability = "environment_specific"
+            val guest_ok_v = evaluate_tracking_v2_closure_gate(guest_ok)
+            expect(guest_ok_v.allowed).to_be(true)
+            expect(guest_ok_v.verdict).to_equal("ELIGIBLE_PLATFORM_SELECTOR")
+
+    context "Canonical SDN backlog report":
+        it "formats schema, exact counts, and honest zero DB-row closure":
+            val sdn = format_phase_three_backlog_report_sdn()
+            expect(sdn).to_contain(PHASE_THREE_SCREENER_SCHEMA)
+            expect(sdn).to_contain("REQ-SBVP-020")
+            expect(sdn).to_contain("total_bugs: 41")
+            expect(sdn).to_contain("open_bugs: 16")
+            expect(sdn).to_contain("verification_pending_bugs: 25")
+            expect(sdn).to_contain("shared_dependency_bugs: 2")
+            expect(sdn).to_contain("total_todos: 47")
+            expect(sdn).to_contain("blocked_todos: 20")
+            expect(sdn).to_contain("open_todos: 27")
+            expect(sdn).to_contain("db_rows_closed: 0")
+            expect(sdn).to_contain("physical_vulkan_qualified: false")
