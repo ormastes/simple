@@ -67,6 +67,8 @@ extern fn string_reclaim_transient(ptr: i64) -> i64
 extern fn rt_string_len(value: i64) -> i64
 extern fn float_is_valid(value: i64) -> i64
 extern fn float_reclaim_transient(ptr: i64)
+extern fn snapshot_integer_box_is_valid(value: i64) -> i64
+extern fn snapshot_integer_box_reclaim(ptr: i64)
 
 # ----------------------------------------------------------------------------
 # Struct-allocation registry (spec: runtime_native.c rt_struct_alloc_register /
@@ -180,7 +182,7 @@ var transient_promote_share_open: i64 = 0
 # The hash buckets follow the rows and store one-based row indices.
 # Kinds mirror the C RtCoreTransientNode kinds:
 #   1 = string, 2 = array, 3 = dict, 4 = enum, 5 = float, 6 = closure, 7 = raw.
-# UINT boxes remain pre-existing unregistered leaves and classify as immediates.
+# Kind 9 is a private snapshot integer leaf. It uses typed promotion only.
 var transient_objects_items: i64 = 0
 var transient_objects_len: i64 = 0
 var transient_objects_cap: i64 = 0
@@ -432,6 +434,39 @@ pub fn rt_transient_scope_promoted_bytes() -> i64:
 pub fn rt_transient_promotion_stats_reset():
     transient_last_promoted_node_count = 0
     transient_last_promoted_byte_count = 0
+
+@always_inline
+fn transient_record_promotion(nodes: i64, bytes: i64):
+    transient_last_promoted_node_count = nodes
+    transient_last_promoted_byte_count = bytes
+    # Scope totals saturate independently from the most recent operation.
+    if nodes > 9223372036854775807 - transient_scope_promoted_node_count:
+        transient_scope_promoted_node_count = 9223372036854775807
+    else:
+        transient_scope_promoted_node_count = transient_scope_promoted_node_count + nodes
+    if bytes > 9223372036854775807 - transient_scope_promoted_byte_count:
+        transient_scope_promoted_byte_count = 9223372036854775807
+    else:
+        transient_scope_promoted_byte_count = transient_scope_promoted_byte_count + bytes
+
+# Preserve a validated integer leaf across the end of this paused scope.
+# Tagged immediates never reach the raw-pointer lookup used by graph promotion.
+# reason: native snapshot ABI takes the allocator scope id and tagged word
+@allow(primitive_api)
+pub fn rt_simple_core_snapshot_promote_integer_v1(scope: i64, value: i64) -> i8:
+    if transient_scope_active < 1 or transient_scope_paused < 1 or scope != transient_scope_id:
+        return 0
+    rt_transient_promotion_stats_reset()
+    if (value & 7) == 0: return 1
+    if snapshot_integer_box_is_valid(value) < 1: return 0
+    val entry = tobj_find(value & -8)
+    if entry >= 0:
+        val row = entry * 24
+        val kind = spl_load_i64(transient_objects_items, row + 8) & 255
+        if kind == 9 and spl_load_i64(transient_objects_items, row + 16) == scope:
+            spl_store_i64(transient_objects_items, row + 16, 0)
+            transient_record_promotion(1, 16)
+    return 1
 
 # ----------------------------------------------------------------------------
 # Promotion (spec: runtime_native.c rt_transient_heap_promote :2122-:2218,
@@ -707,18 +742,7 @@ pub fn rt_transient_heap_promote(value: i64) -> i8:
                 else:
                     promoted_bytes = promoted_bytes + bytes
             k = k + 1
-        transient_last_promoted_node_count = promoted_nodes
-        transient_last_promoted_byte_count = promoted_bytes
-        # scope_* accumulates the last_* tallies with the same saturation
-        # (spec :2202-:2211); it is never zeroed here nor by the reset above.
-        if promoted_nodes > 9223372036854775807 - transient_scope_promoted_node_count:
-            transient_scope_promoted_node_count = 9223372036854775807
-        else:
-            transient_scope_promoted_node_count = transient_scope_promoted_node_count + promoted_nodes
-        if promoted_bytes > 9223372036854775807 - transient_scope_promoted_byte_count:
-            transient_scope_promoted_byte_count = 9223372036854775807
-        else:
-            transient_scope_promoted_byte_count = transient_scope_promoted_byte_count + promoted_bytes
+        transient_record_promotion(promoted_nodes, promoted_bytes)
     plan_len = 0
     return if ok > 0: 1 else: 0
 
@@ -759,6 +783,8 @@ fn transient_reclaim_objects(scope: i64):
                     float_reclaim_transient(ptr)
             elif kind == 6:
                 closure_reclaim_transient(ptr)
+            elif kind == 9:
+                snapshot_integer_box_reclaim(ptr)
         val buckets = transient_objects_items + transient_objects_cap * 24
         spl_store_i64(buckets, (bucket_and_kind >> 8) * 8, 0)
         i = i + 1
