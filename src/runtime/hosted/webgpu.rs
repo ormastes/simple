@@ -425,9 +425,9 @@ mod imp {
 }
 
 // ---------------------------------------------------------------------------
-// SFFI exports. Signatures match the `extern fn rt_webgpu_*` decls in
-// backend_webgpu.spl. The `pixels: [u32]` Simple parameter is lowered to
-// `(ptr: *const u32, pixel_count: usize)` at the C ABI boundary.
+// webgpu_sffi.spl stages the pixels in contiguous u32 storage and passes
+// the pointer and pixel count explicitly. The caller owns this storage and
+// releases it when the synchronous upload returns.
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
