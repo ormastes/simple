@@ -95,6 +95,73 @@ fn _close_all(session_id: text, window_id: text, agents: [PaneAgent]):
         if a.pane_id != "":
             val _closed = smux_close_pane(session_id, window_id, a.pane_id)
 
+pub struct PaneLaunchBatch:
+    plans: [AgentLaunchPlan]
+    kimi_executable: text
+
+# Finish all CLI checks before creating a session. Keep exactly one plan per
+# request so pane creation consumes the same argv that passed admission.
+pub fn prepare_pane_launches(requests: [AgentLaunchRequest], kimi_path: text) -> Result<PaneLaunchBatch, text>:
+    # Reject unsupported requests before probing a CLI or opening any panes.
+    var needs_kimi = false
+    var plans: [AgentLaunchPlan] = []
+    for req in requests:
+        if req.provider == "kimi" or req.provider == "kimi_cli":
+            if req.extra_args.len() != 0:
+                return Err("agent-cli-extra-args-unsupported")
+            needs_kimi = true
+        else:
+            val plan = build_agent_launch_plan(req)
+            if not is_known_agent_provider(plan.provider):
+                return Err("unknown_provider:" + plan.provider)
+            val plan_error = agent_plan_launch_error_v1(plan)
+            if plan_error != "":
+                return Err(plan_error)
+            plans.push(plan)
+
+    # Probe one explicit executable per team. Kimi's prompt flag runs a
+    # noninteractive task whose stream-json output is visible in the pane.
+    var kimi_executable = kimi_path
+    if needs_kimi:
+        if kimi_executable == "": kimi_executable = "kimi"
+        if not kimi_executable.contains("/") and not kimi_executable.contains("\\"):
+            match sosix_which_checked(kimi_executable):
+                case Ok(hit): kimi_executable = hit ?? ""
+                case Err(_): return Err("agent-cli-resolution-failed")
+        if kimi_executable == "" or kimi_executable.contains("\0"):
+            return Err("agent-cli-executable-missing")
+        if sosix_platform() == "windows" and not kimi_executable.lower().ends_with(".exe"):
+            return Err("agent-cli-direct-executable-required")
+        val digest = file_hash_sha256(kimi_executable) ?? ""
+        if digest == "":
+            return Err("agent-cli-executable-digest-invalid")
+        val probe = sosix_run_bounded_checked(kimi_executable, ["--version"], 5000, 4096)
+        if probe.is_err():
+            return Err("agent-cli-version-probe-failed")
+        val version = probe.unwrap()
+        if version.exit_code != 0:
+            return Err("agent-cli-version-probe-failed")
+        val capability = agent_cli_capability_v1("kimi", version.stdout, digest)
+        if capability.is_err():
+            return Err(capability.unwrap_err())
+        val caps = capability.unwrap()
+        var ordered: [AgentLaunchPlan] = []
+        var regular_idx = 0
+        for req in requests:
+            if req.provider == "kimi" or req.provider == "kimi_cli":
+                val checked = build_checked_agent_launch_plan_v1(req, caps, "noninteractive")
+                if checked.is_err():
+                    return Err(checked.unwrap_err())
+                ordered.push(checked.unwrap().plan)
+            else:
+                ordered.push(plans[regular_idx])
+                regular_idx = regular_idx + 1
+        plans = ordered
+        if (file_hash_sha256(kimi_executable) ?? "") != digest:
+            return Err("agent-cli-executable-changed")
+
+    Ok(PaneLaunchBatch(plans: plans, kimi_executable: kimi_executable))
+
 # Launches one pane per agent, all-or-nothing. The pane's child IS the agent.
 pub fn launch_pane_team(manager_id: text, requests: [AgentLaunchRequest],
         capacity: i64, claude_path: text, codex_path: text, gemini_path: text,
@@ -108,56 +175,11 @@ pub fn launch_pane_team(manager_id: text, requests: [AgentLaunchRequest],
     if requests.len() > capacity:
         return _failed(manager_id, capacity, "capacity_exceeded")
 
-    # Reject unsupported requests before probing a CLI or opening any panes.
-    var needs_kimi = false
-    for req in requests:
-        if req.provider == "kimi" or req.provider == "kimi_cli":
-            if req.extra_args.len() != 0:
-                return _failed(manager_id, capacity, "agent-cli-extra-args-unsupported")
-            needs_kimi = true
-        else:
-            val plan = build_agent_launch_plan(req)
-            if not is_known_agent_provider(plan.provider):
-                return _failed(manager_id, capacity, "unknown_provider:" + plan.provider)
-            val plan_error = agent_plan_launch_error_v1(plan)
-            if plan_error != "":
-                return _failed(manager_id, capacity, plan_error)
-
-    # Probe one explicit executable per team. Kimi's prompt flag runs a
-    # noninteractive task whose stream-json output is visible in the pane.
-    var kimi_executable = kimi_path
-    var kimi_plans: [AgentLaunchPlan] = []
-    if needs_kimi:
-        if kimi_executable == "": kimi_executable = "kimi"
-        if not kimi_executable.contains("/") and not kimi_executable.contains("\\"):
-            match sosix_which_checked(kimi_executable):
-                case Ok(hit): kimi_executable = hit ?? ""
-                case Err(_): return _failed(manager_id, capacity, "agent-cli-resolution-failed")
-        if kimi_executable == "" or kimi_executable.contains("\0"):
-            return _failed(manager_id, capacity, "agent-cli-executable-missing")
-        if sosix_platform() == "windows" and not kimi_executable.lower().ends_with(".exe"):
-            return _failed(manager_id, capacity, "agent-cli-direct-executable-required")
-        val digest = file_hash_sha256(kimi_executable) ?? ""
-        if digest == "":
-            return _failed(manager_id, capacity, "agent-cli-executable-digest-invalid")
-        val probe = sosix_run_bounded_checked(kimi_executable, ["--version"], 5000, 4096)
-        if probe.is_err():
-            return _failed(manager_id, capacity, "agent-cli-version-probe-failed")
-        val version = probe.unwrap()
-        if version.exit_code != 0:
-            return _failed(manager_id, capacity, "agent-cli-version-probe-failed")
-        val capability = agent_cli_capability_v1("kimi", version.stdout, digest)
-        if capability.is_err():
-            return _failed(manager_id, capacity, capability.unwrap_err())
-        val caps = capability.unwrap()
-        for req in requests:
-            if req.provider == "kimi" or req.provider == "kimi_cli":
-                val checked = build_checked_agent_launch_plan_v1(req, caps, "noninteractive")
-                if checked.is_err():
-                    return _failed(manager_id, capacity, checked.unwrap_err())
-                kimi_plans.push(checked.unwrap().plan)
-        if (file_hash_sha256(kimi_executable) ?? "") != digest:
-            return _failed(manager_id, capacity, "agent-cli-executable-changed")
+    val prepared = prepare_pane_launches(requests, kimi_path)
+    if prepared.is_err():
+        return _failed(manager_id, capacity, prepared.unwrap_err())
+    val batch = prepared.unwrap()
+    val kimi_executable = batch.kimi_executable
 
     val session = smux_create_session(manager_id)
     if session.id == "":
@@ -171,7 +193,6 @@ pub fn launch_pane_team(manager_id: text, requests: [AgentLaunchRequest],
     var agents: [PaneAgent] = []
     var seen_ids: [text] = []
     var idx = 0
-    var kimi_idx = 0
     var failure = ""
     for req in requests:
         if failure == "":
@@ -183,12 +204,7 @@ pub fn launch_pane_team(manager_id: text, requests: [AgentLaunchRequest],
                     aid = req.agent_md_path + "#" + idx.to_text()
             seen_ids = seen_ids + [req.agent_md_path]
 
-            val plan = if req.provider == "kimi" or req.provider == "kimi_cli":
-                val prepared = kimi_plans[kimi_idx]
-                kimi_idx = kimi_idx + 1
-                prepared
-            else:
-                build_agent_launch_plan(req)
+            val plan = batch.plans[idx]
             if plan.provider == "team":
                 failure = "team_plan_not_executable"
             elif not is_known_agent_provider(plan.provider):
