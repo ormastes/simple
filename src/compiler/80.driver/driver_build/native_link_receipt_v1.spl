@@ -79,7 +79,8 @@ pub fn native_link_options_text_v1(opts: NativeLinkOptions) -> text:
 # Pure key: object digests in link order + output + options + runtime digests.
 pub fn native_link_key_v1(object_digests: [text], output: text, options_text: text,
         runtime_digests: [text]) -> text:
-    var parts: [text] = ["simple.link.key.v1", "archive-policy=embedded-only-v1", "output=" + output, options_text]
+    var parts: [text] = ["simple.link.key.v1", "archive-policy=embedded-only-v1",
+        "publication=observed-before-and-after-v1", "output=" + output, options_text]
     for digest in object_digests:
         parts.push("obj=" + digest)
     for digest in runtime_digests:
@@ -242,6 +243,29 @@ fn _toolchain_digests_v1(libraries: [text], library_paths: [text], pie: bool, pr
 fn _publish_receipt_v1(path: text, content: text) -> bool:
     file_atomic_write(path, content)
 
+# Observe the same supporting inputs both before and after an actual link.
+# A cache hit never needs a second toolchain or runtime scan.
+fn _observed_link_key_v1(object_digests: [text], output: text, options_text: text,
+        runtime_path: text, libraries: [text], library_paths: [text], pie: bool,
+        prefer_size_linker: bool) -> text:
+    val toolchain = _toolchain_digests_v1(libraries, library_paths, pie, prefer_size_linker)
+    if not toolchain.?: return ""
+    var rows = match _runtime_digests_v1(runtime_path):
+        case Some(inputs): inputs
+        case None: return ""
+    for row in toolchain.unwrap(): rows.push(row)
+    native_link_key_v1(object_digests, output, options_text, rows)
+
+@allow(primitive_api) # reason: boolean admission predicate for ordered linker input paths and digests
+pub fn native_link_object_digests_match_v1(objects: [text], expected: [text]) -> bool:
+    if objects.len() != expected.len(): return false
+    var index = 0
+    while index < objects.len():
+        val observed = native_link_input_digest_v1(objects[index])
+        if observed == "" or observed != expected[index]: return false
+        index = index + 1
+    true
+
 # Drop-in for link_llvm_native at the driver's final-link sites.
 pub fn native_link_with_receipt_v1(objects: [text], output: text,
         opts: NativeLinkOptions) -> Result<text, text>:
@@ -283,15 +307,10 @@ pub fn native_link_with_receipt_v2(objects: [text], output: text,
         if digest == "":
             return link_llvm_native_with_receipt_v2(objects, output, opts)
         object_digests.push(digest)
-    val toolchain = _toolchain_digests_v1(opts.libraries + opts.unit_dynlibs,
-        opts.library_paths, opts.pie, llvm_native_prefers_size_linker_v1(opts, objects.len()))
-    if toolchain == nil:
-        return link_llvm_native_with_receipt_v2(objects, output, opts)
-    var key_inputs = match _runtime_digests_v1(opts.runtime_path):
-        case Some(rows): rows
-        case None: return link_llvm_native_with_receipt_v2(objects, output, opts)
-    for row in toolchain!: key_inputs.push(row)
-    val key = native_link_key_v1(object_digests, output, native_link_options_text_v1(opts), key_inputs)
+    val prefer_size = llvm_native_prefers_size_linker_v1(opts, objects.len())
+    val key = _observed_link_key_v1(object_digests, output, native_link_options_text_v1(opts),
+        opts.runtime_path, opts.libraries + opts.unit_dynlibs, opts.library_paths, opts.pie, prefer_size)
+    if key == "": return link_llvm_native_with_receipt_v2(objects, output, opts)
     val receipt_path = output + ".link-receipt"
     val content = match file_read_regular_no_follow_bounded(receipt_path, 16777216):
         case Ok(value): value
@@ -313,17 +332,10 @@ pub fn native_link_with_receipt_v2(objects: [text], output: text,
     val produced = _file_digest_v1(output)
     if hit:
         eprint("[link-receipt] shadow: would skip relink; fresh output identical={produced == current_output} ({output})")
-    # Only the new metadata claim requires stable input observations around
-    # linking. A failed/missing observation never fabricates an empty startup.
-    var publication_inputs_stable = true
-    if final_startup.is_some():
-        var index = 0
-        while index < objects.len():
-            if _file_digest_v1(objects[index]) != object_digests[index]:
-                final_startup = None
-                publication_inputs_stable = false
-            index = index + 1
-    if produced != "" and publication_inputs_stable:
+    # Both receipt versions bind the output to the pre-link object bytes.
+    if produced != "" and native_link_object_digests_match_v1(objects, object_digests) and
+            key == _observed_link_key_v1(object_digests, output, native_link_options_text_v1(opts),
+                opts.runtime_path, opts.libraries + opts.unit_dynlibs, opts.library_paths, opts.pie, prefer_size):
         var published_content = native_link_receipt_render_v1(key, produced)
         if final_startup.is_some():
             val complete = native_link_receipt_render_v2(key, produced, object_digests, final_startup.unwrap())
@@ -506,8 +518,6 @@ pub fn native_shared_link_with_receipt_v1(objects: [text], output: text,
     val mode = env_get_opt("SIMPLE_LINK_RECEIPT") ?? ""
     val receipt_active = mode == "1" or mode == "shadow"
     var object_digests: [text] = []
-    var toolchain: [text]? = None
-    var key_inputs: [text] = []
     if receipt_active:
         for object in objects:
             val digest = native_link_input_digest_v1(object)
@@ -515,14 +525,11 @@ pub fn native_shared_link_with_receipt_v1(objects: [text], output: text,
                 object_digests = []
                 break
             object_digests.push(digest)
-        toolchain = _toolchain_digests_v1(config.libraries, config.library_paths, config.pie, false)
-        match _runtime_digests_v1(config.runtime_path):
-            case Some(rows): key_inputs = rows
-            case None: toolchain = None
-        for row in toolchain ?? []: key_inputs.push(row)
-    val keyed = receipt_active and object_digests.len() == objects.len() and objects.len() > 0 and toolchain.is_some()
-    val key = if keyed: native_link_key_v1(object_digests, output,
-        native_shared_link_config_text_v1(config), key_inputs) else: ""
+    val key = if receipt_active and object_digests.len() == objects.len() and objects.len() > 0:
+        _observed_link_key_v1(object_digests, output, native_shared_link_config_text_v1(config),
+            config.runtime_path, config.libraries, config.library_paths, config.pie, false)
+    else: ""
+    val keyed = key != ""
     val receipt_path = output + ".link-receipt"
     val (recorded, recorded_exports) = if keyed and file_exists(receipt_path):
         native_shared_receipt_read_v1(file_read(receipt_path), key)
@@ -557,7 +564,9 @@ pub fn native_shared_link_with_receipt_v1(objects: [text], output: text,
             eprint("[link-receipt] shadow: would skip dynlib relink; fresh output identical={produced == recorded} ({output})")
         if recorded_exports != "" and exports != "unknown":
             eprint("[link-receipt] dynlib exports changed={exports != recorded_exports} ({output})")
-        if produced != "":
+        if produced != "" and native_link_object_digests_match_v1(objects, object_digests) and
+                key == _observed_link_key_v1(object_digests, output, native_shared_link_config_text_v1(config),
+                    config.runtime_path, config.libraries, config.library_paths, config.pie, false):
             val _published = _publish_receipt_v1(receipt_path,
                 native_shared_receipt_render_v1(key, produced, exports))
     Ok(output)
