@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../../.."
+guard=$PWD/scripts/check/check-wm-provider-freshness.shs
+tmp=$(mktemp -d)
+trap 'rm -r "$tmp"' EXIT
+cd "$tmp"
+mkdir 'source dir' empty bin
+printf data >'source dir/a'
+printf data >b
+printf data >lib
+printf data >bridge
+touch -t 202501010000 'source dir/a' b
+touch -t 202502010000 lib bridge
+check() {
+    expected=$1
+    shift
+    rc=0
+    sh "$guard" "$@" >out 2>err || rc=$?
+    if [ "$expected" = error ]; then
+        [ "$rc" = 2 ] && [ ! -s out ] && grep -q 'nothing was checked' err || exit 1
+    else
+        [ "$rc" = 0 ] && grep -Fxq "$expected" out && grep -q '2 WM provider inputs' err || exit 1
+    fi
+}
+check current lib bridge -- 'source dir' b
+check rebuild missing -- 'source dir' b
+touch -t 202412010000 bridge
+check rebuild lib bridge -- 'source dir' b
+check rebuild bridge lib -- 'source dir' b
+check error lib -- 'source dir' empty
+check error lib -- unknown
+check error lib --
+printf '#!/bin/sh\nprintf x\nexit 9\n' >bin/find
+chmod +x bin/find
+PATH="$tmp/bin:$PATH" check error lib -- b
+check error --simple lib -- 'source dir'
+touch -t 202401010000 'source dir/a.spl' 'source dir/b.spl'
+touch -t 202601010000 'source dir/unrelated'
+check current --simple lib -- 'source dir'
+echo 'PASS - 10 WM provider freshness cases'

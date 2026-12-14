@@ -1,0 +1,45 @@
+#!/bin/sh
+# A provider is current only if all outputs cover every input tree.
+set -eu
+error() { echo "ERROR: nothing was checked reliably ($*)" >&2; exit 2; }
+pattern='*'
+if [ "${1:-}" = --simple ]; then pattern='*.spl'; shift; fi
+oldest=
+result=current
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+    if [ ! -f "$1" ] || [ ! -s "$1" ]; then
+        result=rebuild
+    elif [ -z "$oldest" ] || [ "$oldest" -nt "$1" ]; then
+        oldest=$1
+    fi
+    shift
+done
+[ "${1:-}" = -- ] || error 'missing separator'
+shift
+[ -n "$oldest" ] || [ "$result" = rebuild ] || error 'no outputs'
+count=0
+for root do
+    # One marker per file, independent of spaces or line breaks in paths.
+    marks=$(find "$root" -type f -name "$pattern" -exec sh -c '
+        reference=$1
+        shift
+        for file do
+            [ -r "$file" ] || exit 1
+            if [ -z "$reference" ] || [ "$file" -nt "$reference" ]; then
+                printf n || exit 1
+            elif [ "$?" -eq 1 ]; then
+                printf x || exit 1
+            else
+                exit 1
+            fi
+        done
+    ' freshness "$oldest" {} +) || error "cannot inspect $root"
+    case "$marks" in
+        ''|*[!nx]*) error "invalid or empty source inventory in $root" ;;
+        *n*) result=rebuild ;;
+    esac
+    count=$((count + ${#marks}))
+done
+[ "$count" -gt 0 ] || error 'no inputs'
+echo "OK: $count WM provider inputs checked" >&2
+echo "$result"
