@@ -50,6 +50,7 @@ export LC_ALL
 
 undetermined() {
     printf '%s\n' "check-jit-runtime-symbol-manifest: $1" >&2
+    echo "Incomplete scan, nothing was checked reliably" >&2
     echo "RESULT: UNDETERMINED"
     exit 2
 }
@@ -73,6 +74,16 @@ find "$runtime_src" -name '*.rs' -type f -print0 > "$work/runtime_paths" ||
     undetermined "cannot list runtime sources"
 [ -s "$work/codegen_paths" ] || undetermined "no codegen source files"
 [ -s "$work/runtime_paths" ] || undetermined "no runtime source files"
+
+# Count files, not matches. A complete codegen inventory can legitimately
+# emit no runtime symbols. Count NUL delimiters so paths may contain newlines.
+source_count() {
+    tr -cd '\000' < "$1" > "$work/separators" || return 1
+    wc -c < "$work/separators"
+}
+codegen_n=$(source_count "$work/codegen_paths") || undetermined "cannot count codegen files"
+runtime_n=$(source_count "$work/runtime_paths") || undetermined "cannot count runtime files"
+[ "$codegen_n" -gt 0 ] && [ "$runtime_n" -gt 0 ] || undetermined "empty source inventory"
 
 # ---------------------------------------------------------------- manifest --
 # Mirror the Rust manifest scanner: ignore line comments before looking for
@@ -204,6 +215,72 @@ awk -F'\t' '
     }
 ' "$work/gated_mods" "$work/def_sites" > "$work/def_sites_ungated" || undetermined "cannot filter gated definitions"
 
+# The no_std observer is compiled separately for the core-C capsule. Its raw
+# pointer ABI cannot be registered as a RuntimeValue export. Require the JIT
+# replacement even if removing the dispatch also removed the last literal.
+observer="$runtime_src/piped_process_observer.rs"
+: > "$work/bridged" || undetermined "cannot initialize observer inventory"
+if [ -f "$observer" ]; then
+    [ -f "$codegen/jit.rs" ] && [ -f "$codegen/jit_sffi_bridges.rs" ] ||
+        undetermined "missing compiler-owned observer bridge sources"
+    awk '
+        BEGIN {
+            split("stdout_state piped_exit_status_value spawn_piped_environment_v1 wait_readable_v1 spawn_piped_split_v1 read_stdout_bytes_v1 read_stderr_bytes_v1 read_stderr stderr_state_v1 write_stdin_bytes_some_v1 close_stdin_v1", suffix, " ")
+            for (i in suffix) wanted["rt_process_" suffix[i]] = 1
+        }
+        {
+            sub(/^[ \t]+/, "")
+            sub(/[ \t]*\/\/.*/, "")
+            sub(/[ \t\r]+$/, "")
+            if (/^\/\*/) comment = 1
+            if (comment) { if (/\*\//) comment = 0; next }
+        }
+        FILENAME == ARGV[1] {
+            if (/^fn compiler_owned_symbol\(name: &str\)/) dispatch = 1
+            if (dispatch && $0 == "match name {") arms = 1
+            if (/^pub const COMPILER_OWNED_RUNTIME_SYMBOLS: .* = &\[$/) names = 1
+            for (s in wanted) {
+                if (arms && $0 == "\"" s "\" => Some(jit_" s " as *const u8),") routed[s]++
+                if (names && $0 == "\"" s "\",") registered[s]++
+            }
+            if ($0 == "}") dispatch = arms = 0
+            if ($0 == "];") names = 0
+            next
+        }
+        /^pub\(crate\) extern "C" fn jit_/ {
+            body = $0
+            sub(/^.* fn jit_/, "", body)
+            sub(/\(.*/, "", body)
+            next
+        }
+        body && ($0 ~ ("^(match |let value = )system::" body "\\(")) { implementation[body] = 1 }
+        /^}/ { body = "" }
+        END {
+            for (s in wanted)
+                if (routed[s] == 1 && registered[s] == 1 && implementation[s]) print s
+        }
+    ' "$codegen/jit.rs" "$codegen/jit_sffi_bridges.rs" > "$work/bridged" ||
+        undetermined "cannot inspect compiler-owned observer bridges"
+fi
+
+# Filter definition sites individually. A second ordinary runtime definition
+# of the very same name must still participate in the manifest comparison.
+awk -F'\t' -v observer="$observer" -v errors="$work/bridge_errors" '
+    FILENAME == ARGV[1] { bridged[$0] = 1; next }
+    $1 == observer {
+        if (!($2 in bridged)) print $2 > errors
+        next
+    }
+    { print }
+' "$work/bridged" "$work/def_sites_ungated" > "$work/runtime_sites" ||
+    undetermined "cannot classify observer sites"
+if [ -s "$work/bridge_errors" ]; then
+    echo "Missing or unverified standalone observer bridges:"
+    cat "$work/bridge_errors"
+    echo "RESULT: FAIL"
+    exit 1
+fi
+
 # A symbol is always-defined if some site has no feature cfg, or if it has
 # both a positive and a negative feature-cfg site (complementary stubs).
 awk -F'\t' '
@@ -213,7 +290,7 @@ awk -F'\t' '
       else neg[sym] = 1
       seen[sym] = 1 }
     END { for (s in seen) if (none[s] || (pos[s] && neg[s])) print s }
-' "$work/def_sites_ungated" > "$work/always_defined_raw" || undetermined "cannot classify runtime definitions"
+' "$work/runtime_sites" > "$work/always_defined_raw" || undetermined "cannot classify runtime definitions"
 sort -u "$work/always_defined_raw" > "$work/always_defined" || undetermined "cannot sort runtime definitions"
 
 # -------------------------------------------------------------- the gate --
@@ -248,5 +325,8 @@ if [ "$missing_n" -gt 0 ]; then
 fi
 
 echo
+[ -s "$work/def_sites" ] || undetermined "no runtime definition sites"
+[ "$manifest_n" -gt 0 ] || undetermined "no runtime manifest entries"
+echo "OK: checked $codegen_n codegen files and $runtime_n runtime files"
 echo "RESULT: PASS"
 exit 0

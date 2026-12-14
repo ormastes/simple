@@ -347,6 +347,7 @@ pub fn symbol_tier_of(name: &str) -> RuntimeSymbolTier {
         || name.starts_with("rt_to_string")
         || name == "rt_raw_u64_to_string"
         || name == "rt_raw_i64_to_string"
+        || name == "rt_raw_f32_to_string"
         || name.starts_with("rt_cstring_to_text")
         || name.starts_with("rt_object_")
         || name.starts_with("rt_closure_")
@@ -661,6 +662,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_string_index_of",
     "rt_string_eq",
     "rt_string_contains",
+    "rt_string_count",
+    "rt_string_slice_fresh",
     "rt_string_starts_with",
     "rt_string_ends_with",
     "rt_utf8_count_codepoints",
@@ -1540,6 +1543,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_to_string",
     "rt_raw_u64_to_string",
     "rt_raw_i64_to_string",
+    "rt_raw_f32_to_string",
     "rt_value_to_string",
     "rt_value_eq",
     "rt_native_eq",
@@ -3056,6 +3060,14 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jit_string_exports_are_registered_once() {
+        for name in ["rt_raw_f32_to_string", "rt_string_count", "rt_string_slice_fresh"] {
+            assert_eq!(RUNTIME_SYMBOL_NAMES.iter().filter(|&&n| n == name).count(), 1, "{name}");
+            assert_eq!(symbol_tier_of(name), RuntimeSymbolTier::Alloc, "{name}");
+        }
+    }
 
     #[test]
     fn native_perf_dump_is_in_the_runtime_manifest() {

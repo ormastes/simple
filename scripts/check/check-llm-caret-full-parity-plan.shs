@@ -23,17 +23,31 @@ if [ ! -d "$src_root" ]; then
   exit 2
 fi
 
-source_files=$(find "$src_root" -type f | wc -l | tr -d ' ')
-file_rows=$(tail -n +2 "$file_matrix" | wc -l | tr -d ' ')
-feature_rows=$(tail -n +2 "$feature_matrix" | wc -l | tr -d ' ')
-symbol_rows=$(tail -n +2 "$symbol_matrix" | wc -l | tr -d ' ')
+error() { echo "ERROR — nothing was checked ($*)" >&2; exit 2; }
+tmp=$(mktemp -d) || error "cannot create inventory directory"
+trap 'rm -rf "$tmp"' EXIT
+find "$src_root" -type f -print >"$tmp/files" || error "Claude source enumeration failed"
+source_files=$(awk 'END { print NR }' "$tmp/files") || error "cannot count sources"
+[ "$source_files" -gt 0 ] || error "empty Claude source snapshot"
+matrix_rows() {
+  awk 'END { if (NR <= 1) exit 2; print NR - 1 }' "$1" || error "empty or unreadable matrix: $1"
+}
+file_rows=$(matrix_rows "$file_matrix")
+feature_rows=$(matrix_rows "$feature_matrix")
+symbol_rows=$(matrix_rows "$symbol_matrix")
 
 echo "claude_source_files=$source_files"
 echo "full_parity_file_rows=$file_rows"
 echo "full_parity_feature_rows=$feature_rows"
 echo "full_parity_symbol_rows=$symbol_rows"
 
-if [ "$source_files" -ne "$file_rows" ]; then
+# Equal row counts can hide a duplicate path replacing an omitted file.
+awk -F '\t' -v root="$src_root" 'NR > 1 { print root "/" $1 }' "$file_matrix" >"$tmp/planned" ||
+  error "cannot extract planned paths"
+LC_ALL=C sort "$tmp/planned" >"$tmp/expected" || error "cannot sort planned paths"
+LC_ALL=C sort "$tmp/files" >"$tmp/actual" || error "cannot sort source paths"
+if ! cmp -s "$tmp/expected" "$tmp/actual"; then
+  echo "source_inventory_mismatch=true"
   echo "STATUS: FAIL llm-caret-full-parity-plan"
   exit 1
 fi
@@ -88,4 +102,4 @@ awk -F '\t' '
   exit 1
 }
 
-echo "STATUS: PASS llm-caret-full-parity-plan"
+echo "STATUS: PASS llm-caret-full-parity-plan files=$source_files checked features=$feature_rows symbols=$symbol_rows"
