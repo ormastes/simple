@@ -1,0 +1,79 @@
+# @req BUG-003
+use std.spec.{describe, it, expect}
+use app.bug.closure_ancestry.{verify_bug_run_ancestry}
+use std.common.bug.closure_gate_v1.{BugTestRunV1, BugRunPhaseV1, BugRunOutcomeV1, SnapshotDigestV1, TestCaseIdV1, BackendIdV1}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_atomic_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+fn fixture_git(root: text, args: [text]) -> text:
+    val (out, err, status) = process_run_bounded("git", ["-C", root,
+        "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "core.hooksPath="] + args, 10000, 8192)
+    if status != 0: panic(err)
+    out.trim()
+
+fn red(source: text) -> BugTestRunV1:
+    BugTestRunV1(case_id: TestCaseIdV1(value: "case"), backend: BackendIdV1(value: "interp"),
+        phase: BugRunPhaseV1.PreFix, outcome: BugRunOutcomeV1.Failed, source: SnapshotDigestV1(value: source))
+
+describe "observed bug closure ancestry":
+    it "accepts either parent of a merge and rejects sibling or reversed history":
+        val root = secure_temp_dir(get_temp_dir(), "closure-ancestry").unwrap()
+        val _ = fixture_git(root, ["init", "-q"])
+        val tree = fixture_git(root, ["write-tree"])
+        val base = fixture_git(root, ["commit-tree", tree, "-m", "base"])
+        val a = fixture_git(root, ["commit-tree", tree, "-p", base, "-m", "a"])
+        val b = fixture_git(root, ["commit-tree", tree, "-p", base, "-m", "b"])
+        val merged = fixture_git(root, ["commit-tree", tree, "-p", a, "-p", b, "-m", "merge"])
+        val head = SnapshotDigestV1(value: merged)
+        verify_bug_run_ancestry(root, head, [red(a), red(a)]).unwrap()
+        verify_bug_run_ancestry(root, head, [red(b)]).unwrap()
+        verify_bug_run_ancestry(root, head, [red(base)]).unwrap()
+        expect(verify_bug_run_ancestry(root, head, [red(a), red(b)]).is_err()).to_equal(true)
+        expect(verify_bug_run_ancestry(root, SnapshotDigestV1(value: a), [red(b)]).unwrap_err()).to_contain("not an ancestor")
+        expect(verify_bug_run_ancestry(root, SnapshotDigestV1(value: a), [red(merged)]).is_err()).to_equal(true)
+        expect(verify_bug_run_ancestry(root, head, [red(merged)]).is_err()).to_equal(true)
+        val _ = fixture_git(root, ["tag", "-a", "old", "-m", "old", a])
+        val tag = fixture_git(root, ["rev-parse", "refs/tags/old"])
+        expect(verify_bug_run_ancestry(root, head, [red(tag)]).unwrap_err()).to_contain("exact commit")
+        for invalid in [a.substring(0, 10), a + " ", "e".repeat(40), tree, "HEAD"]:
+            expect(verify_bug_run_ancestry(root, head, [red(invalid)]).is_err()).to_equal(true)
+        dir_remove_all(root)
+
+    it "refuses ancestry introduced by replace refs or legacy grafts":
+        val root = secure_temp_dir(get_temp_dir(), "closure-graft").unwrap()
+        val _ = fixture_git(root, ["init", "-q"])
+        val tree = fixture_git(root, ["write-tree"])
+        val a = fixture_git(root, ["commit-tree", tree, "-m", "first"])
+        val b = fixture_git(root, ["commit-tree", tree, "-m", "other"])
+        val head = SnapshotDigestV1(value: b)
+        val _ = fixture_git(root, ["replace", "--graft", b, a])
+        expect(fixture_git(root, ["merge-base", a, b])).to_equal(a)
+        expect(verify_bug_run_ancestry(root, head, [red(a)]).is_err()).to_equal(true)
+        val _ = fixture_git(root, ["replace", "-d", b])
+        expect(file_atomic_write(root + "/.git/info/grafts", b + " " + a + "\n")).to_equal(true)
+        expect(verify_bug_run_ancestry(root, head, [red(a)]).is_err()).to_equal(true)
+        dir_remove_all(root)
+
+    it "blocks a shallow boundary that hides the required ancestry":
+        val root = secure_temp_dir(get_temp_dir(), "closure-shallow").unwrap()
+        val _ = fixture_git(root, ["init", "-q"])
+        val tree = fixture_git(root, ["write-tree"])
+        val base = fixture_git(root, ["commit-tree", tree, "-m", "base"])
+        val tip = fixture_git(root, ["commit-tree", tree, "-p", base, "-m", "tip"])
+        expect(file_atomic_write(root + "/.git/shallow", tip + "\n")).to_equal(true)
+        expect(verify_bug_run_ancestry(root, SnapshotDigestV1(value: tip), [red(base)]).is_err()).to_equal(true)
+        dir_remove_all(root)
+
+    it "accepts full 64-digit SHA-256 IDs and rejects 40-digit abbreviations":
+        val root = secure_temp_dir(get_temp_dir(), "closure-sha256").unwrap()
+        val _ = fixture_git(root, ["init", "-q", "--object-format=sha256"])
+        val tree = fixture_git(root, ["write-tree"])
+        val base = fixture_git(root, ["commit-tree", tree, "-m", "base"])
+        val tip = fixture_git(root, ["commit-tree", tree, "-p", base, "-m", "tip"])
+        expect(base.byte_len()).to_equal(64)
+        verify_bug_run_ancestry(root, SnapshotDigestV1(value: tip), [red(base)]).unwrap()
+        expect(verify_bug_run_ancestry(root, SnapshotDigestV1(value: tip), [red(base.substring(0, 40))]).is_err()).to_equal(true)
+        dir_remove_all(root)
