@@ -103,10 +103,15 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     pub callee_param: &'p dyn Fn(&str, usize) -> Option<(&'p [HirStmt], usize)>,
     /// `(callee, arg position)` names a `mut` parameter of an in-module function.
     pub mut_param: &'p dyn Fn(&str, usize) -> bool,
-    /// `(receiver type, method, arg position)` of an in-module user method:
-    /// `None` when unresolved, `Some(None)` for a `mut` parameter, else that
-    /// body and the parameter's local index.
+    /// `(receiver type, method, arg position)`: `None` for a builtin receiver
+    /// (its methods never write an argument), `Some(None)` when the call may
+    /// write it (a `mut` parameter, or no single resolvable body: trait or
+    /// type-parameter receiver, another module, overloads), else that body and
+    /// the parameter's local index.
     pub method_param: &'p dyn Fn(TypeId, &str, usize) -> Option<Option<(&'p [HirStmt], usize)>>,
+    /// An imported function with no body in this module: it may write a
+    /// by-value array argument.
+    pub foreign_callee: &'p dyn Fn(&str) -> bool,
     /// Addresses of the stored value expressions that get `rt_array_copy`.
     pub out: HashSet<usize>,
     /// Store sites per source local (pass 1).
@@ -512,6 +517,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 if args.iter().enumerate().any(|(pos, a)| {
                     arg_reaches(a, r, probe)
                             && ((self.mut_param)(callee, pos)
+                                || (self.foreign_callee)(callee)
                                 || (self.callee_param)(callee, pos)
                                     .is_some_and(|(body, idx)| self.param_written(body, idx)))
                 })) =>
@@ -623,13 +629,45 @@ impl<'a> MirLowerer<'a> {
                 })
         };
         let method_param = |recv: TypeId, method: &str, pos: usize| -> Option<Option<(&[HirStmt], usize)>> {
-            let name = format!("{}.{method}", registry.get_type_name(recv)?);
-            if self.private_dup_overloads.contains_key(&name) {
-                // Several bodies share the name: assume one writes.
+            // Builtin receivers: their methods never write an argument.
+            if matches!(
+                registry.get(recv),
+                Some(
+                    HirType::Array { .. }
+                        | HirType::Dict { .. }
+                        | HirType::String
+                        | HirType::Int { .. }
+                        | HirType::Float { .. }
+                        | HirType::Bool
+                        | HirType::Char
+                        | HirType::Tuple(_)
+                        | HirType::LabeledTuple(_)
+                        | HirType::Simd { .. }
+                        | HirType::Nil
+                        | HirType::Void
+                )
+            ) {
+                return None;
+            }
+            // Anything else with no single scannable body (a trait or
+            // type-parameter receiver, a method from another module, several
+            // same-named bodies, a trait declaration) may write: `Some(None)`.
+            let Some(type_name) = registry.get_type_name(recv) else {
+                return Some(None);
+            };
+            if self.trait_infos.is_some_and(|t| t.contains_key(type_name)) {
                 return Some(None);
             }
-            let f = self.hir_functions_by_name.get(&name)?;
-            let (idx, p) = f.params.iter().enumerate().filter(|(_, p)| p.name != "self").nth(pos)?;
+            let name = format!("{type_name}.{method}");
+            if self.private_dup_overloads.contains_key(&name) {
+                return Some(None);
+            }
+            let Some(f) = self.hir_functions_by_name.get(&name) else {
+                return Some(None);
+            };
+            let Some((idx, p)) = f.params.iter().enumerate().filter(|(_, p)| p.name != "self").nth(pos) else {
+                return Some(None);
+            };
             Some((!p.is_mutable()).then_some((f.body.as_slice(), idx)))
         };
         let mut planner = StoredArrayCopyPlanner {
@@ -639,6 +677,9 @@ impl<'a> MirLowerer<'a> {
             callee_param: &callee_param,
             mut_param: &mut_param,
             method_param: &method_param,
+            foreign_callee: &|callee| {
+                !self.hir_functions_by_name.contains_key(callee) && self.imported_function_names.contains(callee)
+            },
             out: HashSet::new(),
             stores: Default::default(),
             counting: false,

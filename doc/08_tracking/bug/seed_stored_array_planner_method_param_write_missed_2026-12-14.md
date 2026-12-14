@@ -46,17 +46,46 @@ All were already closed on the tip and are pinned by existing tests:
 
 ## Fix
 
-`expr_hits` now treats a `MethodCall` argument that reaches the watched place
-as a write when `Type.method` resolves to an in-module function whose
-parameter is `mut`, or whose body writes the parameter (`param_written`, the
-same memoized scan used for free functions). Several same-named bodies count
-as a write. An unresolved method keeps the previous behaviour (no write).
+`expr_hits` treats a method-call argument that reaches the watched place as a
+write unless the call is proven not to write it:
+
+- **Builtin receivers** (array, dict, string, numbers, bool, char, tuples,
+  SIMD, nil): their methods never write an argument, so these are not writes.
+- **A single resolvable in-module method** (`Type.method`): a write when the
+  parameter is `mut`, or when its body writes it (the same memoized
+  `param_written` scan used for free functions).
+- **Everything else counts as a write:** a trait-typed or type-parameter
+  receiver, a receiver type with no name, a method not found in this module
+  (another module, a trait default), same-named overloads, a trait
+  declaration, or a position past the declared parameters.
+
+Free-function calls get the same rule for **imported callees with no body in
+this module** (`imported_function_names`): a write.
+
+This is conservative. Where the planner cannot see a body, it copies, which
+is the behaviour before #16816.
+
+The first version of this fix (commit 1) still treated an unresolved method
+as "no write". An Opus review found the trait/type-parameter counterexample,
+`fn f(p: Putter): ... p.put(a)`, which the seed lowered with 0 copies and the
+JIT ran as 99. Commit 2 closes it.
 
 ## Evidence
 
-- New tests, failing before the fix and passing after:
+- New tests, failing before the fix and passing after (trait and generic cases added in commit 2):
   - MIR: `method_writing_its_parameter_copies_the_store` (0 -> 1 copy, source
     and holder sides); `method_reading_its_parameter_does_not_copy` stays 0;
   - JIT: `method_writing_its_parameter_keeps_a_stored_snapshot`,
     `method_writing_the_holder_slot_keeps_the_source` (99 -> 19).
 - Pending: a Stage 2 build with this seed.
+- Commit 2 tests (0 copies / JIT 99 before, passing after):
+  - MIR: `trait_receiver_method_argument_counts_as_a_write`,
+    `generic_receiver_method_argument_counts_as_a_write`;
+  - JIT: `trait_receiver_method_write_keeps_a_stored_snapshot`,
+    `generic_receiver_method_write_keeps_a_stored_snapshot`.
+
+## Not claimed
+
+This is not proof that the planner has no other missed copies. It closes the
+method-call and imported-callee shapes named here. Closure-value calls
+(`cb(a)` through a local function value) are still not counted as writes.

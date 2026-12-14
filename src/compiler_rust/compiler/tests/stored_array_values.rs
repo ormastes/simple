@@ -289,3 +289,49 @@ fn main() -> i64:
 "#;
     assert_eq!(execute_lenient(source), 19);
 }
+
+const PUTTER: &str = r#"
+trait Putter:
+    fn put(d: [i64])
+
+class W:
+    n: i64
+
+impl Putter for W:
+    fn put(d: [i64]):
+        d[0] = 9
+"#;
+
+#[test]
+fn trait_receiver_method_write_keeps_a_stored_snapshot() {
+    let source = format!(
+        "{PUTTER}
+fn f(p: Putter) -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    p.put(a)
+    return rows[0][0] * 10 + a[0]
+
+fn main() -> i64:
+    f(W(n: 0))
+"
+    );
+    assert_eq!(execute_lenient(&source), 19);
+}
+
+#[test]
+fn generic_receiver_method_write_keeps_a_stored_snapshot() {
+    let source = format!(
+        "{PUTTER}
+fn g<T: Putter>(w: T) -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    w.put(a)
+    return rows[0][0] * 10 + a[0]
+
+fn main() -> i64:
+    g(W(n: 0))
+"
+    );
+    assert_eq!(execute_lenient(&source), 19);
+}
