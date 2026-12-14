@@ -47,3 +47,20 @@ operations, including short binary reads, EOF, an oversized package and
 open, read and close failures. Guest verification of the actual descriptor
 calls and CLI remains open. Prior wiring and registration checks reported
 success with existing debt, including unregistered non-bare sites.
+
+## Filesystem, network and prime inversion, 2026-12-15
+
+The scan on 9379d8482a81 with this patch found 39 references across
+21,503 files and exited 1. Four legacy filesystem imports now resolve to
+fs_sffi. A shell regression checks the re-exports and every native call
+name in the three common consumers. Two NetError examples passed for the
+legacy provider. Live TCP and UDP tests still require core.result and
+the legacy runtime. The remaining groups are cache (14), loader (7),
+legacy UI examples (10) and legacy library and tools (8).
+
+Both inversion adapters failed on the absent mod_exp before the change.
+Three examples passed using fixed.mod_inv_ct with small prime moduli and
+a two-limb boundary. These probes do not establish full-width P-521
+correctness or timing properties. Keep full-size vectors outstanding.
+The cache digest preimages remain unresolved. The parser capability
+provider and companion AVX2 lowering module still require implementation.
