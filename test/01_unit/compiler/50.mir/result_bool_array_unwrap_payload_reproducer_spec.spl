@@ -1,0 +1,69 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# MIR lowering: Result<bool, E> and Result<[T], E> unwrap + alias-isolation reproducer
+
+Reproduces bug `result_bool_array_unwrap_payload_rejected_2026-10-05`:
+1. `Result<bool, text>.unwrap()` and `Result<[i64], text>.unwrap()` / `unwrap_err()`
+   must lower cleanly without `unsupported Result unwrap payload type` and emit
+   wrong-variant `rt_panic` guards.
+2. Binding `var first: [i64] = pending.unwrap()` from a `Result` place must emit
+   an isolated array copy (`rt_array_new`) so mutating `first` cannot mutate
+   `pending`'s stored payload.
+"""
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+
+fn lower_result_unwrap_mir(source: text, target: text) -> (text, text):
+    val parsed = parse_full_frontend(source, "result_unwrap_repro.spl", "result_unwrap_repro", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("result_unwrap_repro.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var errors = ""
+    for err in hir_lowering.errors:
+        errors = errors + "hir: " + err.message + "\n"
+    for err in mir_lowering.errors:
+        errors = errors + "mir: " + err.message + "\n"
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with(".{target}"):
+            return (serialize_mir_function(function), errors)
+    ("", errors)
+
+describe "Result bool and array unwrap payload reproducer":
+    it "lowers Result<bool, text>.unwrap() with enum decode and Err panic":
+        val src = "fn check_bool(r: Result<bool, text>) -> bool:\n" +
+            "    not r.unwrap()\n"
+        val (mir, errors) = lower_result_unwrap_mir(src, "check_bool")
+        expect(errors).to_equal("")
+        expect(mir).to_contain("rt_enum_discriminant")
+        expect(mir).to_contain("rt_enum_payload")
+        expect(mir).to_contain("rt_panic")
+        expect(mir).to_contain("called `.unwrap()` on an Err Result")
+
+    it "lowers Result<[i64], text>.unwrap() and isolates place-bound array copy":
+        val src = "fn isolate(pending: Result<[i64], text>) -> i64:\n" +
+            "    var first: [i64] = pending.unwrap()\n" +
+            "    val second: [i64] = pending.unwrap()\n" +
+            "    first[0] = 99\n" +
+            "    second[0]\n"
+        val (mir, errors) = lower_result_unwrap_mir(src, "isolate")
+        expect(errors).to_equal("")
+        expect(mir).to_contain("rt_enum_payload")
+        expect(mir).to_contain("rt_array_new")
+        expect(mir).to_contain("called `.unwrap()` on an Err Result")
+
+    it "lowers Result<text, [i64]>.unwrap_err() with array handle and Ok panic":
+        val src = "fn err_head(r: Result<text, [i64]>) -> i64:\n" +
+            "    val failure: [i64] = r.unwrap_err()\n" +
+            "    failure[0]\n"
+        val (mir, errors) = lower_result_unwrap_mir(src, "err_head")
+        expect(errors).to_equal("")
+        expect(mir).to_contain("rt_enum_payload")
+        expect(mir).to_contain("rt_array_new")
+        expect(mir).to_contain("called `.unwrap_err()` on an Ok Result")
