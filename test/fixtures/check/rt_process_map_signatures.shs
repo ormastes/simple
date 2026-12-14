@@ -1,0 +1,27 @@
+#!/bin/sh
+# Check real C definitions (including unsupported-host stubs) against Simple.
+set -eu
+tree=$(mktemp -d)
+trap 'rm -rf "$tree"' EXIT
+mkdir -p "$tree/src/runtime" "$tree/src/lib"
+cp src/runtime/runtime_process.c src/runtime/runtime_privdrop_v1.c "$tree/src/runtime/"
+cp src/lib/nogc_sync_mut/io/privdrop_v1.spl src/lib/nogc_sync_mut/io/process_input_control_v1.spl "$tree/src/lib/"
+scan() {
+    sh scripts/check/check-rt-pointer-ref-map.shs --root "$tree"
+}
+scan >"$tree/report" || { cat "$tree/report"; exit 1; }
+grep -Eq '^param coverage: edges=[1-9][0-9]* ptr_params=[1-9][0-9]* unparsed=0 SRT003=0 ' "$tree/report"
+# Confirm both interfaces actually participate in the join.
+for symbol in rt_process_input_enable_v1 rt_privspawn_arg_v1; do
+    for source in "$tree"/src/lib/*.spl; do
+        sed "s/extern fn $symbol(/extern fn $symbol(extra: i64, second: i64, /" "$source" >"$tree/edit"
+        mv "$tree/edit" "$source"
+    done
+done
+rc=0
+scan >"$tree/report" || rc=$?
+[ "$rc" = 1 ] || { cat "$tree/report"; exit 1; }
+for symbol in rt_process_input_enable_v1 rt_privspawn_arg_v1; do
+    grep -q "^SRT003 new param count mismatch: .*:$symbol " "$tree/report" || { cat "$tree/report"; exit 1; }
+done
+echo 'PASS — process map signatures and two mismatched declarations'
