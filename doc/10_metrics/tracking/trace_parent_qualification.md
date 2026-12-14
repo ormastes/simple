@@ -65,3 +65,25 @@ The negative control rejected a different commit after inventory admission.
 The standalone entry with the pinned fixture stopped at the unavailable
 V4 process provider without creating the TestDB directory. These are
 interpreter observations. Deployed parent qualification remains open.
+
+## Git content verification after the timeout
+
+The same Linux interpreter fixture completed in 19.46 seconds at 126,056
+KiB peak RSS. Inventory admission took 8,987 ms and Git verification took
+8,729 ms. The pinned commit was fd792d400640d2d1af3c6e04b3690f5112794a89
+and the tree was f6bf7808620912005093073190a2d95010503588.
+
+The parent uses the same Git command lookup as the checkout queries.
+It starts one bounded hash-object process per SHA-1 blob between 512 bytes
+and the V3 input limit of 16 MiB inclusive. This avoids the interpreter's
+per-round SHA-1 cost. The process receives captured bytes on stdin with
+filters disabled. The parent checks the receipt digest, input length,
+write completion, process result and exact object ID. Small and oversized
+inputs and SHA-256 repositories retain in-process verification. The
+10-second timeout applies per Git helper. The benchmark also used an
+external 240-second process budget.
+
+Binary input, digest and object mismatches, input length, clipped output,
+missing root and ordinary no-input capture were exercised. The interpreter
+could not launch the pinned DB helper. Repeat that test on a deployed
+runner before enabling the public trace path.

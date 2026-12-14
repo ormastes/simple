@@ -1,0 +1,81 @@
+# Shared terminal-state, drain and release checks for bounded V3 trace helpers.
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.common.binary_inspect.{bytes_to_hex}
+use std.nogc_sync_mut.io.process_ops.{OwnedProcessReceipt}
+
+@allow(primitive_api) # reason: compare the original byte count directly with the V3 accepted and written i64 counters
+pub struct TraceCapturedInput:
+    size: i64
+    digest: text
+
+# @allow(primitive_api) reason: the output ceiling is the exact byte budget used at V3 launch
+pub fn collect_trace_output(started: OwnedProcessReceipt, limit: i64, input: TraceCapturedInput?) -> Result<text, text>:
+    var lease = started.lease()
+    var output: [u8] = []
+    var drained = false
+    var failure = ""
+    var polls = 0
+    while not drained:
+        polls += 1
+        if polls > 2401:
+            failure = "trace child process polling budget exhausted"
+            break
+        val polled = lease.poll(25, 65536, 65536)
+        if polled.is_err():
+            failure = "trace child process poll failed"
+            break
+        val poll = polled.unwrap()
+        if poll.timed_out or poll.stdout_truncated or poll.stderr_truncated or poll.runtime_error != 0:
+            failure = "trace child process timed out, truncated output, or failed"
+            break
+        for byte in poll.stdout:
+            if output.len() >= limit:
+                failure = "trace child stdout exceeds capture limit"
+                break
+            output.push(byte)
+        drained = poll.terminal and poll.stdout_delivered == poll.stdout_kept and poll.stderr_delivered == poll.stderr_kept
+        if failure != "": break
+    if not drained:
+        lease.cancel()
+        var cleanup_polls = 0
+        while not drained and cleanup_polls < 1201:
+            cleanup_polls += 1
+            val polled = lease.poll(25, 65536, 65536)
+            if polled.is_err(): break
+            val poll = polled.unwrap()
+            drained = poll.terminal and poll.stdout_delivered == poll.stdout_kept and poll.stderr_delivered == poll.stderr_kept
+        if not drained:
+            failure = "trace child process cleanup could not be confirmed"
+    val completed = lease.result()
+    if completed.is_err():
+        failure = "trace child process result is unavailable"
+    if completed.is_ok():
+        val result = completed.unwrap()
+        if not result.reaped or result.timed_out or result.cancel_requested or result.exit_code != 0 or result.runtime_error != 0 or result.stdout_truncated or result.stderr_truncated:
+            if failure == "": failure = "trace child process failed or was not reaped intact"
+        if failure == "" and (result.stdout_seen != output.len() or result.stdout_kept != output.len()):
+            failure = "trace child stdout was not completely collected"
+    if val expected = input:
+        val receipt = lease.input_receipt()
+        if receipt.is_err():
+            failure = "trace child input receipt unavailable"
+        else:
+            val actual = receipt.unwrap()
+            if not actual.terminal or not actual.reaped or not actual.stdin_closed or actual.runtime_error != 0 or
+                    actual.accepted != expected.size or actual.written != expected.size or
+                    bytes_to_hex(actual.digest) != expected.digest:
+                failure = "trace child did not receive the frozen source"
+        if completed.is_ok() and completed.unwrap().stderr_seen != 0:
+            failure = "unexpected trace child diagnostic"
+    val collected = lease.collect()
+    if collected.is_err():
+        failure = "trace child process collection failed"
+    if collected.is_ok():
+        val result = collected.unwrap()
+        if not result.reaped or result.runtime_error != 0:
+            failure = "trace child process collection did not confirm reaping"
+    val released = lease.release()
+    if released.is_err():
+        failure = "trace child process lease release failed"
+    if failure != "": return Err(failure)
+    validated_utf8_bytes_to_text_linear(output)
