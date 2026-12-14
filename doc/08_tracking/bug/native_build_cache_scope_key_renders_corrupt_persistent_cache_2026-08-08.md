@@ -1,5 +1,7 @@
 # Persistent native-build cache has no GC and a key that has rendered corrupt
 
+Status: closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
+
 ## Verified closed 2026-11-25 (p2w3-af lane, release/1.0.0 @ 1457ddaa176)
 
 Header was stale ("Open 2026-09-16 — needs owner triage") while the body
@@ -381,4 +383,16 @@ Closed the remaining persistent-cache unbounded growth vectors in driver/CLI sto
    - `BuildCache.load` and `BuildCache.save` (`build_cache_persist`, prior to entering the transient serialization scope and reverse-reference receipt generation) prune cached entries whose non-empty `outputs` list references any missing artifact on disk (`not incremental_file_exists(out)`), bounding `build_cache.sdn` to live objects while preserving empty-output source-only dependency rows.
 4. **Verification**:
    - Covered in `test/01_unit/lib/nogc_sync_mut/io/disk_bound_spec.spl` (`closure-request-*` prefix eviction, `min_age_s` concurrency protection, `SIMPLE_KEEP_CLOSURE_REQUEST` retirement gate, and save/load stale `BuildCache` row pruning).
+
+## Verification 2026-12-14 (Wave 7 Lane 4, rc-74)
+
+- Verified fix ancestry (`b04204312b4` and `1e39b625b2f` are ancestors of `da3618d33f3e1bd44482cfab9abe8398bf0c1505`) and zero active workarounds in `src/`.
+- Verified `simple-bootstrap-1.0.0-rc.74-linux-aarch64` `native-build --entry-closure --backend llvm` with isolated `--cache-dir`:
+  - Cold build (`provider_hello.spl`): `exit=0`, output `hello`.
+  - Warm rebuild (`provider_hello.spl`): `native_cache` `cached=1`, `exit=0`, output `hello`.
+  - Second entry build (`b0_f.spl`): `exit=0`, output `PASS`, deterministic scope dir `s473b1805610964ae39a08028aa465562`, clean `build_cache.sdn` and `manifest.sdn`.
+- Verified specs (`--mode=interpreter`, `SIMPLE_BIN=$RC74_SIMPLE`):
+  - `test/01_unit/lib/nogc_sync_mut/io/disk_bound_spec.spl`: `20/20` PASS.
+  - `test/01_unit/compiler/driver/build_cache_scope_key_pruning_prevention_spec.spl`: `2/2` PASS.
+  - `test/01_unit/compiler/driver/cache_scope_cpu_tier_spec.spl`: `14/14` PASS.
 

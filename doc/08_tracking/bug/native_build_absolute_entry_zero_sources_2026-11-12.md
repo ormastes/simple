@@ -1,6 +1,6 @@
 # native-build with an absolute entry under `/test/` collects zero source files (2026-11-12)
 
-Status: fix-implemented (requested entry bypasses the packaging filter); native proof pending a Stage 2 rebuild. Severity P2.
+Status: closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
 
 ## Symptom
 Stage 2 (aarch64) `native-build <abs>/test/.../x.spl` fails at `phase=load_sources`:
@@ -74,3 +74,14 @@ Spec: `test/01_unit/compiler/driver/requested_entry_test_tree_spec.spl` (1/1).
 - Updated stale missing-file expectation in `test/01_unit/compiler/driver/requested_entry_test_tree_spec.spl` to match fail-closed `driver_entry_source_read_v1` (commit `6c66b29c293`) using `test/fixtures/compiler/entry_closure_empty_source.spl` and `driver_entry_source_read_v1("./test/does_not_exist.spl").is_err()`.
 - Re-verified `test/01_unit/compiler/driver/requested_entry_test_tree_spec.spl` (`1/1` PASS in `--mode=interpreter` on ARM64 Linux).
 - Status remains `fix-implemented-verification-pending` (`wait-verify`): Stage 2/3 pure-Simple binary `native-build <abs>/test/.../x.spl` verification remains pending.
+
+## Addendum 2026-12-14 (Wave 7 Lane 4, rc-74)
+
+- Verified fix ancestry (`6c66b29c29` and `f8ad54b284` are ancestors of `da3618d33f3e1bd44482cfab9abe8398bf0c1505`) and zero active workarounds in `src/` (`src/compiler/80.driver/driver_entry_closure_core.spl:2981` is an explanatory docstring only).
+- Verified `simple-bootstrap-1.0.0-rc.74-linux-aarch64` `native-build --entry-closure --backend llvm` with absolute `/test/` entry paths:
+  - `$WT/test/01_unit/app/provider_cli/fixtures/provider_hello.spl`: built and ran `hello`, `exit=0`.
+  - `$WT/test/fixtures/repro/verify_sweep/b0_f.spl`: built and ran `PASS`, `exit=0`.
+  - `$WT/test/fixtures/compiler/entry_closure_empty_source.spl` (0 bytes): failed closed `exit=1` (`collected zero source files`).
+- Verified dual specs (`--mode=interpreter`, `SIMPLE_BIN=$RC74_SIMPLE`):
+  - `test/01_unit/compiler/driver/requested_entry_test_tree_spec.spl`: `1/1` PASS.
+  - `test/01_unit/compiler/driver/absolute_test_tree_entry_admission_prevention_spec.spl`: `2/2` PASS.

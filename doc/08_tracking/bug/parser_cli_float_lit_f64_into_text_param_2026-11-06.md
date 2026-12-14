@@ -1,6 +1,7 @@
 # parser_cli passes an f64 to expr_float_lit(value: text) — cranelift call-ABI reject (2026-11-06)
 
-**Status:** fix-implemented-verification-pending (2026-11-06; closes when a Stage 2 `compiler_cli_build` row passes)
+**Status:** verification_pending (2026-12-14 — primary parser_cli fix verified in rc-74; open f64-into-text typecheck/native-build side finding still reproduces)
+**Earlier status:** fix-implemented-verification-pending (2026-11-06; closes when a Stage 2 `compiler_cli_build` row passes)
 
 Found while verifying `mir_generic_trait_bound_receiver_unresolved_2026-11-06`: a Stage 2 compiler
 built from release/1.0.0 + that fix lowered the whole `tldr_table_fill_v1.spl` closure through MIR
@@ -43,3 +44,19 @@ Red -> green, run-10 Stage 2 compiler (sha256 `43f9a6fc68ac232f...`), the phase-
 - After the CALL-ABI error the worker died with SIGABRT (-134) and the driver reported
   "worker terminated with signal 6 ... NOT a compile failure" plus an attributed ICE, i.e.
   a genuine compile error was classified as a worker crash.
+
+## Wave 7 Lane 1 Verification Receipt (2026-12-14, rc-74)
+
+- Status: `verification_pending` (`P1`).
+- Fix ancestor check: `31b88dbb9ba` (`src/compiler/10.frontend/core/parser_cli.spl:226`) is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505` (`rc-74` digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`).
+- Source `@workaround` check: zero `@workaround` / `# WORKAROUND` markers for this bug remain in `src/`.
+- Primary `parser_cli` verification on `$RC74_SIMPLE`:
+  - `compile src/compiler/10.frontend/core/parser_cli.spl --format=smf`: PASS (`exit=0`, `177/177` modules).
+  - Authored `test/01_unit/compiler/frontend/parser_cli_float_lit_spec.spl`: PASS (`3/3` on `rc-74 --mode=interpreter`).
+  - Note: `native-build --entry-closure` of `parser_cli` on `HEAD` is blocked by unrelated `src/compiler/10.frontend/core/ast.spl:91` (`[hir-reexport-chase-unresolved]` for `_decl_pool_promote_i64`/`_decl_pool_promote_text` deleted by `e3f0d9df087`).
+- Side findings tested on `$RC74_SIMPLE` (passing `f64` `1.5` into `fn take_text(s: text) -> i64`):
+  - `compile --format=smf` (default profile): STILL ADMITTED (`exit=0`; `Advisory` pass severity drops HM mismatch).
+  - `compile --format=smf` (`SIMPLE_TYPECHECK_PROFILE=critical`): REJECTED (`exit=1`, `[typecheck] ... type mismatch`).
+  - `native-build --backend llvm --entry-closure` (both default and cold-cache `SIMPLE_TYPECHECK_PROFILE=critical`): STILL ADMITTED (`build exit=0` in `35.97s` / peak RSS `763924 KiB`); running the emitted binary crashes with `SIGSEGV at address 0x3ff8000000000000` (`exit=139`).
+  - `native-build --backend cranelift --entry-closure`: producer capability trap `spl_cranelift_new_aot_module_config_v2` (`exit=-134`).
+  - Authored `test/01_unit/compiler/type_infer/f64_into_text_param_receipt_spec.spl`: PASS (`3/3`); existing `test/01_unit/compiler/backend/cranelift_aot_call_abi_refusal_spec.spl`: PASS (`6/6`).

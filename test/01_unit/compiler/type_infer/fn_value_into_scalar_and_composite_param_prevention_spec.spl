@@ -1,0 +1,79 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec for E-TYPE-FN-VALUE across scalar, composite, and optional parameters
+
+Verifies `collect_module_typecheck_receipt_v1` (`typecheck_accepts_fn_value_for_text_param_2026-11-06`)
+rejects function values passed into all plain data parameter slots (i64, f64, bool,
+char, text, [i64], Dict<text, i64>, (i64, text), i64?, [text]?) even at Advisory
+severity, while accepting valid `fn_ref()` calls and legitimate higher-order calls,
+and leaving Named/TypeParam slots at pass severity.
+"""
+# @tag: unit, compiler, type_infer
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+
+fn fn_prev_prelude() -> text:
+    "struct Boxed:\n    v: i64\n\n" +
+    "fn take_i64(x: i64) -> i64:\n    x\n\n" +
+    "fn take_f64(x: f64) -> i64:\n    0\n\n" +
+    "fn take_bool(x: bool) -> i64:\n    0\n\n" +
+    "fn take_text(x: text) -> i64:\n    x.len()\n\n" +
+    "fn take_arr(x: [i64]) -> i64:\n    x.len()\n\n" +
+    "fn take_dict(x: Dict<text, i64>) -> i64:\n    0\n\n" +
+    "fn take_tup(x: (i64, text)) -> i64:\n    0\n\n" +
+    "fn take_opt_i64(x: i64?) -> i64:\n    0\n\n" +
+    "fn take_opt_arr(x: [text]?) -> i64:\n    0\n\n" +
+    "fn take_struct(x: Boxed) -> i64:\n    x.v\n\n" +
+    "fn take_generic<T>(x: T) -> i64:\n    0\n\n" +
+    "fn take_fn(cb: fn(i64) -> i64) -> i64:\n    cb(1)\n\n" +
+    "fn fn_i64(x: i64) -> i64:\n    x + 1\n\n" +
+    "fn fn_text() -> text:\n    \"ok\"\n\n"
+
+fn fn_prev_count(body: text) -> i64:
+    val src = fn_prev_prelude() + "fn main() -> i64:\n" + body
+    val module = parse_full_frontend(src, "fn_prev.spl", "fn_prev.spl", Logger(level: 0))
+    var hl = HirLowering.with_filename("fn_prev.spl")
+    val hir = hl.lower_module(module)
+    val receipt = collect_module_typecheck_receipt_v1("fn_prev", hir, TypecheckPassSeverity.Advisory)
+    var count = 0
+    for err in receipt.errors:
+        if err.contains("E-TYPE-FN-VALUE"):
+            count = count + 1
+    count
+
+fn fn_prev_total_errors(body: text) -> i64:
+    val src = fn_prev_prelude() + "fn main() -> i64:\n" + body
+    val module = parse_full_frontend(src, "fn_prev.spl", "fn_prev.spl", Logger(level: 0))
+    var hl = HirLowering.with_filename("fn_prev.spl")
+    val hir = hl.lower_module(module)
+    collect_module_typecheck_receipt_v1("fn_prev", hir, TypecheckPassSeverity.Advisory).errors.len()
+
+describe "E-TYPE-FN-VALUE scalar and composite parameter prevention":
+    it "rejects fn value passed to scalar parameters (i64, f64, bool, text)":
+        expect(fn_prev_count("    take_i64(fn_i64)\n")).to_equal(1)
+        expect(fn_prev_count("    take_f64(fn_i64)\n")).to_equal(1)
+        expect(fn_prev_count("    take_bool(fn_i64)\n")).to_equal(1)
+        expect(fn_prev_count("    take_text(fn_text)\n")).to_equal(1)
+
+    it "rejects fn value passed to composite parameters (array, dict, tuple)":
+        expect(fn_prev_count("    take_arr(fn_i64)\n")).to_equal(1)
+        expect(fn_prev_count("    take_dict(fn_i64)\n")).to_equal(1)
+        expect(fn_prev_count("    take_tup(fn_i64)\n")).to_equal(1)
+
+    it "rejects fn value passed to nested optional plain data parameters":
+        expect(fn_prev_count("    take_opt_i64(fn_i64)\n")).to_equal(1)
+        expect(fn_prev_count("    take_opt_arr(fn_i64)\n")).to_equal(1)
+
+    it "accepts invoked fn_ref() returning text and higher-order fn parameters":
+        expect(fn_prev_total_errors("    take_text(fn_text())\n")).to_equal(0)
+        expect(fn_prev_total_errors("    take_fn(fn_i64)\n")).to_equal(0)
+
+    it "keeps Named struct and generic TypeParam slots out of E-TYPE-FN-VALUE at Advisory":
+        expect(fn_prev_count("    take_struct(fn_i64)\n")).to_equal(0)
+        expect(fn_prev_count("    take_generic(fn_i64)\n")).to_equal(0)

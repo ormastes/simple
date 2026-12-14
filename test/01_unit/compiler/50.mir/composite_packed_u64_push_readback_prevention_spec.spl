@@ -1,0 +1,110 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Composite packed [u64] push and index readback prevention
+Bug: native_composite_packed_u64_readback_exit31_2026_11_07 -- packed [u64]
+arrays inside composite structs/classes routed `.push` through generic boxed
+`rt_array_push` while reading raw words via `rt_typed_words_u64_at`, corrupting
+values on readback (fixed by PR #7741).
+Prevention: verify composite struct/class `[u64]` field pushes, direct
+`rt_array_new_with_cap_u64` high-bit 64-bit pushes (`> 2^62`), and index
+readbacks route through `rt_typed_words_u64_push` / `rt_typed_words_u64_at`
+while boxed `[i64]`/`[u32]` controls keep generic boxed routing.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct CompositeU64Audit:
+    errors: [text]
+    matched_functions: i64
+    callees: [text]
+
+fn audit_composite_u64(source: text, fn_names: [text]) -> CompositeU64Audit:
+    val filename = "testdata/composite_packed_u64_push_readback.spl"
+    val ast = parse_full_frontend(source, filename, "composite_packed_u64_push_readback", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(ast)
+    val target_context = driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(hir.symbols, target_context)
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for e in hir_lowering.errors:
+        errors.push("HIR: " + e.message)
+    for e in lowering.errors:
+        errors.push("MIR: " + e.message)
+    var matched_functions = 0
+    var callees: [text] = []
+    for function in mir.functions.values():
+        var matched = false
+        for target in fn_names:
+            if function.name == target or function.name.ends_with("." + target):
+                matched = true
+        if not matched:
+            continue
+        matched_functions = matched_functions + 1
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees.push(name)
+                            case _: ()
+                    case _: ()
+    CompositeU64Audit(errors: errors, matched_functions: matched_functions, callees: callees)
+
+fn count_callee(names: [text], target: text) -> i64:
+    var count = 0
+    for name in names:
+        if name == target:
+            count = count + 1
+    count
+
+describe "composite packed [u64] push and readback lowering":
+    it "routes struct [u64] field push and readback through typed u64 providers":
+        val src = "extern fn rt_array_new_with_cap_u64(cap: i64) -> [u64]\nstruct PackedBox:\n    words: [u64]\nimpl PackedBox:\n    me push_word(w: u64):\n        self.words.push(w)\n    fn read_word(idx: i64) -> u64:\n        self.words[idx]\n\nfn probe() -> u64:\n    var b = PackedBox(words: rt_array_new_with_cap_u64(4))\n    b.words.push(8u64)\n    b.words[0]\n"
+        val audit = audit_composite_u64(src, ["push_word", "read_word", "probe"])
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.matched_functions).to_equal(3)
+        expect(count_callee(audit.callees, "rt_typed_words_u64_push")).to_equal(2)
+        expect(count_callee(audit.callees, "rt_typed_words_u64_at")).to_equal(2)
+        expect(count_callee(audit.callees, "rt_array_push")).to_equal(0)
+        expect(count_callee(audit.callees, "rt_value_int_wide")).to_equal(0)
+
+    it "routes class [u64] field push and readback through typed u64 providers":
+        val src = "class PackedClass:\n    words: [u64]\n    me append_word(w: u64):\n        self.words.push(w)\n    fn get_word(idx: i64) -> u64:\n        self.words[idx]\n"
+        val audit = audit_composite_u64(src, ["append_word", "get_word"])
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.matched_functions).to_equal(2)
+        expect(count_callee(audit.callees, "rt_typed_words_u64_push")).to_equal(1)
+        expect(count_callee(audit.callees, "rt_typed_words_u64_at")).to_equal(1)
+        expect(count_callee(audit.callees, "rt_array_push")).to_equal(0)
+        expect(count_callee(audit.callees, "rt_value_int_wide")).to_equal(0)
+
+    it "preserves raw high-bit u64 literals (> 2^62) without boxing":
+        val src = "extern fn rt_array_new_with_cap_u64(cap: i64) -> [u64]\nfn probe() -> u64:\n    var words: [u64] = rt_array_new_with_cap_u64(4)\n    words.push(8u64)\n    words.push(0xFF000000u64)\n    words.push(0x8000000000000000u64)\n    words.push(0xFFFFFFFFFFFFFFFFu64)\n    words[0] + words[3]\n"
+        val audit = audit_composite_u64(src, ["probe"])
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.matched_functions).to_equal(1)
+        expect(count_callee(audit.callees, "rt_typed_words_u64_push")).to_equal(4)
+        expect(count_callee(audit.callees, "rt_typed_words_u64_at")).to_equal(2)
+        expect(count_callee(audit.callees, "rt_array_push")).to_equal(0)
+        expect(count_callee(audit.callees, "rt_value_int_wide")).to_equal(0)
+
+    it "keeps boxed [i64] and [u32] composite fields on generic array providers":
+        val src = "struct BoxedControls:\n    ints: [i64]\n    u32s: [u32]\nimpl BoxedControls:\n    me push_both(a: i64, b: u32):\n        self.ints.push(a)\n        self.u32s.push(b)\n    fn read_int(idx: i64) -> i64:\n        self.ints[idx]\n"
+        val audit = audit_composite_u64(src, ["push_both", "read_int"])
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.matched_functions).to_equal(2)
+        expect(count_callee(audit.callees, "rt_typed_words_u64_push")).to_equal(0)
+        expect(count_callee(audit.callees, "rt_typed_words_u64_at")).to_equal(0)
+        expect(count_callee(audit.callees, "rt_array_push")).to_equal(2)
+        expect(count_callee(audit.callees, "rt_array_get")).to_equal(1)
