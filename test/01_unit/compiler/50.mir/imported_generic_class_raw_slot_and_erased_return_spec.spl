@@ -1,0 +1,175 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, mir, generics
+#
+# Regression for doc/08_tracking/bug/hir_imported_generic_owner_method_scope_2026_10_12.md:
+# Cross-module generic classes in 50.mir must resolve owner metadata under both
+# qualified and bare keys (both HIR prescan and declaration-repository prescan)
+# so:
+# 1. Raw-slot containers like Box<T> keep raw i64 across set(42) and get()
+#    (annotated or unannotated receiver) with zero rt_value_int_wide / rt_value_as_int_wide.
+# 2. Collection-field containers like GenericRing<Op, Cpl> (`operations: [Op]`)
+#    are NOT misclassified as raw-slot containers, and decode bare TypeParam
+#    returns via rt_value_as_int_wide to match their erased callee body.
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_json.{serialize_mir_function}
+use compiler.hir.hir_codec.{hir_module_encode}
+use compiler.mir.hir_declaration_summary_v1.{MirHirDeclarationRepositoryV1, mir_hir_project_module_in_owned_scope_v1, mir_hir_declaration_repository_digest_v1, mir_hir_declaration_repository_valid_v1}
+use compiler.driver.cache.hir_owned_artifact_cache_v1.{hir_owned_artifact_context_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
+
+struct CrossModuleMirProbe:
+    errors: [text]
+    box_bare_owner: bool
+    box_qual_owner: bool
+    ring_bare_owner: bool
+    ring_qual_owner: bool
+    fn_json: Dict<text, text>
+
+fn build_decl_repo(prov_hir: HirModule) -> MirHirDeclarationRepositoryV1:
+    val context = hir_owned_artifact_context_v1()
+    val body = hir_module_encode(prov_hir)
+    val body_digest = sha256_text(body)
+    val diag_id = sha256_text("MIR-raw-slot-spec-v1\n" + body)
+    expect(transient_scope_begin()).to_equal(true)
+    val projected = mir_hir_project_module_in_owned_scope_v1(context, prov_hir, diag_id, body_digest, body_digest)
+    val paused = transient_scope_pause()
+    val owned = if paused: transient_promote(projected) else: false
+    val ended = transient_scope_end()
+    expect(paused and owned and ended).to_equal(true)
+    var repo = MirHirDeclarationRepositoryV1(artifact_context: context,
+        final_repository_authority: diag_id, ordered_modules: [prov_hir.name],
+        modules: {prov_hir.name: projected.unwrap()}, authority: "")
+    repo.authority = mir_hir_declaration_repository_digest_v1(repo)
+    expect(mir_hir_declaration_repository_valid_v1(repo)).to_equal(true)
+    repo
+
+fn lower_cross_module(use_decl_repo: bool, main_src: text) -> CrossModuleMirProbe:
+    val log = Logger(level: 0)
+    val owner_src = "pub class Box<T>:\n" +
+        "    v: T\n" +
+        "    pub static fn of(x: T) -> Box<T>:\n" +
+        "        Box(v: x)\n" +
+        "    pub me set(x: T):\n" +
+        "        self.v = x\n" +
+        "    pub fn get() -> T:\n" +
+        "        self.v\n\n" +
+        "pub class GenericRing<Op, Cpl>:\n" +
+        "    operations: [Op]\n" +
+        "    completions: [Cpl]\n\n" +
+        "impl GenericRing<Op, Cpl>:\n" +
+        "    pub fn pass_op(x: Op) -> Op:\n" +
+        "        x\n"
+    val prov_ast = parse_full_frontend(owner_src, "generic/owner.spl", "generic.owner", log)
+    val cons_ast = parse_full_frontend(main_src, "generic/main.spl", "generic.main", log)
+    var modules: Dict<text, Module> = {}
+    modules["generic.owner"] = prov_ast
+    modules["generic.main"] = cons_ast
+    val sources = [
+        SourceFile(path: "generic/owner.spl", content: owner_src, module_name: "generic.owner"),
+        SourceFile(path: "generic/main.spl", content: main_src, module_name: "generic.main")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var prov_hl = hirlowering_for_module("generic.owner", surfaces)
+    var cons_hl = hirlowering_for_module("generic.main", surfaces)
+    val prov_hir = prov_hl.lower_module(prov_ast)
+    val cons_hir = cons_hl.lower_module(cons_ast)
+    var ml = MirLowering.new_for_target(cons_hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    var providers: [HirModule] = [prov_hir, cons_hir]
+    if use_decl_repo:
+        val repo = build_decl_repo(prov_hir)
+        ml.declaration_repository = Some(repo)
+        ml.prescan_module_declarations_v1(repo.modules[prov_hir.name])
+        providers = [cons_hir]
+    else:
+        var hd: Dict<text, HirModule> = {}
+        hd["generic.owner"] = prov_hir
+        hd["generic.main"] = cons_hir
+        ml.prescan_module_struct_names(hd, "generic.owner")
+        ml.prescan_module_struct_names(hd, "generic.main")
+    val mir_cons = ml.lower_module(cons_hir, providers)
+    var errs: [text] = []
+    for e in ml.errors:
+        errs.push(e.message)
+    var fn_json: Dict<text, text> = {}
+    for f in mir_cons.functions.values():
+        fn_json[f.name] = serialize_mir_function(f)
+    CrossModuleMirProbe(
+        errors: errs,
+        box_bare_owner: ml.is_class_erased_container_owner_v1("Box"),
+        box_qual_owner: ml.is_class_erased_container_owner_v1("generic.owner.Box"),
+        ring_bare_owner: ml.is_class_erased_container_owner_v1("GenericRing"),
+        ring_qual_owner: ml.is_class_erased_container_owner_v1("generic.owner.GenericRing"),
+        fn_json: fn_json
+    )
+
+fn get_fn_mir(p: CrossModuleMirProbe, name: text) -> text:
+    if p.fn_json.has(name):
+        return p.fn_json[name]
+    for k in p.fn_json.keys():
+        if k.ends_with("." + name) or k.ends_with("::" + name):
+            return p.fn_json[k]
+    "MISSING:{name}:keys={p.fn_json.keys()}"
+
+val TYPED_MAIN = r"use generic.owner.{Box, GenericRing}" + "\n\n" +
+    "fn check_box(b: Box<i64>) -> i64:\n" +
+    "    b.set(42)\n" +
+    "    b.get()\n\n" +
+    "fn check_ring(r: GenericRing<i64, text>) -> i64:\n" +
+    "    r.pass_op(99)\n\n" +
+    "fn check_unannotated() -> i64:\n" +
+    "    var b = Box.of(10)\n" +
+    "    b.set(42)\n" +
+    "    b.get()\n"
+
+describe "imported generic class raw-slot vs erased-container ABI":
+    it "preserves raw i64 Box slots and encodes/decodes GenericRing under HIR prescan":
+        val p = lower_cross_module(false, TYPED_MAIN)
+        expect(p.errors).to_equal([])
+        expect(p.box_bare_owner).to_equal(true)
+        expect(p.box_qual_owner).to_equal(true)
+        expect(p.ring_bare_owner).to_equal(false)
+        expect(p.ring_qual_owner).to_equal(false)
+        val box_mir = get_fn_mir(p, "check_box")
+        expect(box_mir).to_contain("Box.set")
+        expect(box_mir).to_contain("Box.get")
+        expect(box_mir.contains("rt_value_int_wide")).to_equal(false)
+        expect(box_mir.contains("rt_value_as_int_wide")).to_equal(false)
+        val unann_mir = get_fn_mir(p, "check_unannotated")
+        expect(unann_mir).to_contain("Box.get")
+        expect(unann_mir.contains("rt_value_int_wide")).to_equal(false)
+        expect(unann_mir.contains("rt_value_as_int_wide")).to_equal(false)
+        val ring_mir = get_fn_mir(p, "check_ring")
+        expect(ring_mir).to_contain("GenericRing.pass_op")
+        expect(ring_mir).to_contain("rt_value_int_wide")
+        expect(ring_mir).to_contain("rt_value_as_int_wide")
+
+    it "preserves raw i64 Box slots and encodes/decodes GenericRing under declaration repository prescan":
+        val p = lower_cross_module(true, TYPED_MAIN)
+        expect(p.errors).to_equal([])
+        expect(p.box_bare_owner).to_equal(true)
+        expect(p.box_qual_owner).to_equal(true)
+        expect(p.ring_bare_owner).to_equal(false)
+        expect(p.ring_qual_owner).to_equal(false)
+        val box_mir = get_fn_mir(p, "check_box")
+        expect(box_mir).to_contain("Box.set")
+        expect(box_mir).to_contain("Box.get")
+        expect(box_mir.contains("rt_value_int_wide")).to_equal(false)
+        expect(box_mir.contains("rt_value_as_int_wide")).to_equal(false)
+        val unann_mir = get_fn_mir(p, "check_unannotated")
+        expect(unann_mir).to_contain("Box.get")
+        expect(unann_mir.contains("rt_value_int_wide")).to_equal(false)
+        expect(unann_mir.contains("rt_value_as_int_wide")).to_equal(false)
+        val ring_mir = get_fn_mir(p, "check_ring")
+        expect(ring_mir).to_contain("GenericRing.pass_op")
+        expect(ring_mir).to_contain("rt_value_int_wide")
+        expect(ring_mir).to_contain("rt_value_as_int_wide")

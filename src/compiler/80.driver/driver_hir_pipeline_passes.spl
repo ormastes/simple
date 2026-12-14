@@ -2,7 +2,7 @@
 
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.common.api_signature_facts_v1.{ApiSignatureFactsV1, ApiCallableFactV1, ApiSignatureNodeV1}
-use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_typecheck_receipt_v1}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_typecheck_receipt_v1, collect_module_fn_value_receipt_v1}
 use compiler.driver.driver_unit_profile.{unit_profile_policy, unit_profile_apply, unit_profile_drain_diagnostics}
 use compiler.driver.hir_semantic_consumer_v1.{collect_module_safety_receipt_v1,
     collect_module_any_escape_receipt_v1, collect_module_enum_contract_receipt_v1,
@@ -189,6 +189,37 @@ pub fn run_typecheck_warn_pass(
             ctx.api_exposure[module_name] = apply_api_export_closure_v1(ctx.api_exposure[module_name], closure)
     out
 
+pub fn collect_streaming_module_typecheck_receipt_v1(
+    ctx: CompileContext,
+    name: text,
+    module: HirModule,
+    project_modules: Dict<text, HirModule> = {}
+) -> HirTypecheckReceiptV1:
+    """Typecheck receipt selector shared by streaming HIR lanes: runs the full
+    pass when a non-Advisory profile or SIMPLE_TYPECHECK_WARN=1 is requested,
+    and otherwise runs only the Advisory-safe E-TYPE-FN-VALUE gate."""
+    val severity = typecheck_pass_severity()
+    val full_enforced = match severity:
+        case TypecheckPassSeverity.Advisory: false
+        case _: true
+    if ((env_get("SIMPLE_TYPECHECK_WARN")) == "1") or full_enforced:
+        val script_mode = ctx.options.mode == CompileMode.Interpret
+        return collect_module_typecheck_receipt_v1(name, module, severity, false, script_mode, project_modules)
+    collect_module_fn_value_receipt_v1(name, module, project_modules)
+
+pub fn run_fn_value_typecheck_gate_pass(
+    ctx: CompileContext,
+    hir_modules: Dict<text, HirModule>
+) -> [text]:
+    """Fail-closed E-TYPE-FN-VALUE gate for default Advisory compiles."""
+    var out: [text] = []
+    for name in hir_modules.keys():
+        val receipt = _fn_value_receipt_scoped_v1(name, hir_modules[name], hir_modules)
+        for message in receipt.messages:
+            out = out.push(message)
+        publish_module_typecheck_receipt_v1(ctx, receipt)
+    out
+
 pub fn run_safety_warn_pass(ctx: CompileContext,
         hir_modules: Dict<text, HirModule>) -> [text]:
     # Keep the existing warning-phase downgrade and shared transfer policy.
@@ -279,6 +310,19 @@ fn _typecheck_receipt_scoped_v1(name: text, module: HirModule,
     if paused and owned and ended: return receipt
     _hir_pass_scope_failed_v1("typecheck", name, paused, owned, ended)
     collect_module_typecheck_receipt_v1(name, module, severity, collect_signatures, script_mode, project_modules)
+
+fn _fn_value_receipt_scoped_v1(name: text, module: HirModule,
+        project_modules: Dict<text, HirModule>) -> HirTypecheckReceiptV1:
+    if not _hir_pass_scope_open_v1("typecheck_fn_value", name):
+        return collect_module_fn_value_receipt_v1(name, module, project_modules)
+    val receipt: HirTypecheckReceiptV1 = collect_module_fn_value_receipt_v1(name, module, project_modules)
+    val paused = transient_scope_pause()
+    val owned = paused and transient_promote(receipt) and transient_promote(receipt.messages) and
+        transient_promote(receipt.warnings) and transient_promote(receipt.errors)
+    val ended = transient_scope_end()
+    if paused and owned and ended: return receipt
+    _hir_pass_scope_failed_v1("typecheck_fn_value", name, paused, owned, ended)
+    collect_module_fn_value_receipt_v1(name, module, project_modules)
 
 fn _safety_receipt_scoped_v1(name: text, module: HirModule,
         severity: SafetyPassSeverity,
