@@ -470,3 +470,13 @@ has separate acceptance criteria.
   - Excluded (`L8` — Simple Browser): Owned concurrently by another agent (PR `#17148`, `work/browser-vulkan-beauty-agent-cli-plan-20261214`).
 - **Progress log:**
   - `2026-12-14` Wave 0 initialized on `release/1.0.0 @ 6e511674a830` (`work/p3-tool-closure-w0-plan7-20261214`); canonical counts refreshed and Gate `P3-0` compiler admission started.
+
+## Plan 8 Reconciliation — Compiler & Interpreter Verification Completion (2026-12-14)
+
+- **Plan document:** [plan8_compiler_interpreter_verification_completion_2026-12-14.md](plan8_compiler_interpreter_verification_completion_2026-12-14.md)
+- **Carbon Review & Replan:** [plan8_compiler_interpreter_verification_carbon_review_replan_2026-12-14.md](plan8_compiler_interpreter_verification_carbon_review_replan_2026-12-14.md)
+- **M0 Inventory:** [plan8_verification_inventory_2026-12-14.sdn](plan8_verification_inventory_2026-12-14.sdn)
+- **Synchronized Baseline (`release/1.0.0` @ `87a02954c012`):** `228 open`, `10 blocked`, `627 verification_pending` (`1 Important`, `7 P0`, `179 P1`, `319 P2`, `119 P3` + `2` `fix-implemented-verification-pending`), `1 deferred`, `2,645 closed`.
+- **Execution Architecture:** Dual-lane P3 native (`build/rc-qualified/rc75` `native-build`) + explicitly labeled P1 diagnostic SSpec runner (`build/plan6-seed-target/release/simple.exe`), live `Lean 4.30.0` / `Lake 5.0.0` proofs across the 44 existing `src/verification/*` packages (`#print axioms`, `0 sorryAx`), finite `spec/tla/` protocol models + `TlaActionMappingV1` trace replays (with truthful `ToolUnavailable` where JVM/TLC is absent), and FV2 `ScenarioPropertyRegistryV1` bindings across Waves `P8-W0`–`P8-W7`.
+- **Progress log:**
+  - `2026-12-14` Wave 0 (`P8-W0`) initialized in isolated worktree `C:\dev\wt\plan8-verification-20261214` (`work/plan8-w0-carbon-plan-inventory-20261214`); Plan 8, Carbon Replan, Architecture, Detail Design, System Test Plan, Agent Tasks, and M0 Inventory SDN authored.
