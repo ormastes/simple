@@ -163,6 +163,28 @@ chain. So each of the five `copyout_prepin_expr` call sites is now gated by
 the leaf `interp_copyout_pin_candidate`, with the same result and no entry
 copy.
 
+Stage 2 build 2 (`47b4bc59c47`, rebased on release `5ed626912be`):
+`stage2_callrss_47b4bc59c473`, measured in `callrss_measure_47b4bc59c473/`.
+
+- **Allocations per call:** **440**, the same as 648069e (build 1: 450;
+  control: 549).
+- **Peak KiB at 10k/20k/30k/40k/60k/80k calls:**
+  798,076 / 998,900 / 1,236,892 / 1,776,972 / 2,267,216 / 3,354,980.
+  That is **36.5 KB/call** averaged over 10k to 80k.
+- **Specs on this Stage 2 binary:**
+  - the ratchet spec passes 2/2;
+  - `interpreter_mut_param_copyout_direct_spec` passes 2/2;
+  - `interpreter_me_receiver_copyback_direct_spec` passes 5/5.
+- **Specs that cannot run on this Stage 2 binary:**
+  - `interpreter_mut_param_copyout_spec` stops with
+    `unbound extern function: rt_enum_discriminant`. That is the long-standing
+    `extern fn` in `interpreter.spl:35`, which the Stage 2 `run` lane does not
+    bind; `interpreter.spl` is unchanged here.
+  - `..._alias_structured_spec` stops with `dict key not found` in
+    `src/compiler/20.hir`.
+  - Both fail inside the lane's own interpretation of compiler modules, before
+    any copy-out case runs. Both pass on the seed with this change (61/61 and 3/3).
+
 Ratchet: `test/05_perf/compiler/interp_call_rss/interp_call_rss_slope_spec.spl`.
 It checks the peak-RSS slope from 10k to 80k calls against 41,000 B/call.
 That budget is a ratchet at the measured value, not the 2 KB target.
