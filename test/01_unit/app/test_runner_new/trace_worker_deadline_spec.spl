@@ -1,0 +1,58 @@
+use std.spec.{describe, it, expect}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource, capture_trace_execution_configuration, trace_worker_wall_budget_ns}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.process.observation_v4.*
+use std.common.process.deadline_v4.{ProcessObservationPhaseV4}
+use app.test_runner_new.trace_worker_deadline.{TraceWorkerBudgetNs, verify_trace_worker_deadline}
+
+fn deadline_packet(waited: i64, deadline: i64 = 150, clock_bits: i64 = POV4_VALID_CLOCK, reaped: bool = true) -> ProcessObservationPacketV4:
+    val eof = ProcessObservationStreamV4(state: ProcessObservationStreamStateV4.Eof,
+        errno_value: 0, seen_bytes: 0, retained_bytes: 0, delivered_bytes: 0)
+    ProcessObservationPacketV4(packet_kind: ProcessObservationPacketKindV4.Frozen,
+        status: ProcessObservationStatusV4.Terminal, request_id_high: 1, request_id_low: 2,
+        ticket_high: 3, ticket_low: 4, phase: ProcessObservationPhaseV4.Frozen,
+        validity_bits: clock_bits, failure_phase: ProcessObservationFailurePhaseV4.Unknown,
+        failure_reason: ProcessObservationFailureReasonV4.Unknown, errno_value: 0,
+        exec_state: ProcessObservationExecStateV4.Confirmed, exec_errno: 0, pid: 42,
+        raw_wait_status: 0, exit_code: 0, signal_number: 0,
+        request_started_ns: 100, prepared_ns: 110, process_started_ns: 120,
+        exec_confirmed_ns: 121, leader_waited_ns: waited, tree_empty_ns: 180,
+        execution_deadline_ns: deadline, kill_deadline_ns: 170, cleanup_deadline_ns: 200,
+        term_attempted: false, term_sent: false, kill_attempted: false, kill_sent: false,
+        clock_kind: ProcessObservationClockKindV4.Monotonic, clock_nominal_resolution_ns: 1,
+        clock_effective_resolution_ns: 1, clock_cpu_resolution_ns: 1, user_cpu_ns: 0,
+        system_cpu_ns: 0, total_cpu_ns: 0, child_direct_rss_bytes: 0,
+        tree_metric_kind: ProcessObservationTreeMetricKindV4.Unknown, tree_peak_bytes: 0,
+        enforcement_kind: ProcessObservationEnforcementKindV4.None, memory_limit_bytes: 0,
+        limit_event_bits: 0, tree_accounting_available: false, tree_control_available: true,
+        leader_reaped: reaped, tree_empty: true, stdout: eof, stderr: eof, eintr_retries: 0)
+
+describe "trace worker execution deadline":
+    it "accepts an exit observed before the request deadline even if cleanup finishes later":
+        expect(verify_trace_worker_deadline(deadline_packet(149), TraceWorkerBudgetNs(value: 50)).is_ok()).to_equal(true)
+
+    it "rejects clean zero exits observed exactly at or after the deadline":
+        expect(verify_trace_worker_deadline(deadline_packet(150), TraceWorkerBudgetNs(value: 50)).is_err()).to_equal(true)
+        expect(verify_trace_worker_deadline(deadline_packet(151), TraceWorkerBudgetNs(value: 50)).is_err()).to_equal(true)
+
+    it "rejects absent clock validity, an unreaped child and unordered or missing timestamps":
+        expect(verify_trace_worker_deadline(deadline_packet(149, clock_bits: 0), TraceWorkerBudgetNs(value: 50)).is_err()).to_equal(true)
+        expect(verify_trace_worker_deadline(deadline_packet(149, reaped: false), TraceWorkerBudgetNs(value: 50)).is_err()).to_equal(true)
+        expect(verify_trace_worker_deadline(deadline_packet(119), TraceWorkerBudgetNs(value: 50)).is_err()).to_equal(true)
+        expect(verify_trace_worker_deadline(deadline_packet(-1), TraceWorkerBudgetNs(value: 50)).is_err()).to_equal(true)
+
+    it "rejects stamp mismatches and unbounded requests":
+        expect(verify_trace_worker_deadline(deadline_packet(149, deadline: 170), TraceWorkerBudgetNs(value: 50)).is_err()).to_equal(true)
+        expect(verify_trace_worker_deadline(deadline_packet(149, deadline: 0), TraceWorkerBudgetNs(value: 50)).is_err()).to_equal(true)
+        expect(verify_trace_worker_deadline(deadline_packet(149), TraceWorkerBudgetNs(value: 0)).is_err()).to_equal(true)
+        expect(verify_trace_worker_deadline(deadline_packet(149), TraceWorkerBudgetNs(value: 3600000000001)).is_err()).to_equal(true)
+
+    it "checks the receipt against the typed budget from the actual capture":
+        val options = parse_test_args(["--timeout=1", "--no-cache"])
+        val source = TraceSpecSource(path: "one_spec.spl", content: "plain",
+            source_sha256: "sha256:" + sha256_u8_hex("plain".to_bytes()))
+        val capture = capture_trace_execution_configuration(options, [source.path], "lane", "one", 0, 1, [source]).unwrap()
+        val budget = trace_worker_wall_budget_ns(capture.configuration).unwrap()
+        expect(verify_trace_worker_deadline(deadline_packet(140, deadline: 1000000100), budget).is_ok()).to_equal(true)
+        expect(verify_trace_worker_deadline(deadline_packet(140, deadline: 1000000101), budget).is_err()).to_equal(true)

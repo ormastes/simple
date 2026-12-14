@@ -1,5 +1,6 @@
 # Pure mapping from the authoritative runner options into a trace snapshot.
 # @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
+use app.test_runner_new.trace_worker_deadline.{TraceWorkerBudgetNs}
 use app.test_runner.nogc_async_mut.test_runner_types.{TestExecutionMode, TestOptions, TestLevel}
 use app.test_runner_new.trace_worker_observation.{TraceWorkerObservation}
 use app.test_runner_new.spec_timeout.{SpecTimeoutSecs, spec_timeout_from_source, spec_declared_exec_limit, spec_has_jit_entry}
@@ -7,7 +8,7 @@ use std.spec.requires_feature.{spec_required_features}
 use std.nogc_sync_mut.test_runner.test_runner_files.{file_get_platform_tags}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use std.common.traceability.execution_config.{TraceExecutionConfiguration, validate_trace_execution_configuration}
-use std.common.process.observation_v4.{ProcessObservationEnvironmentV4}
+use std.common.process.observation_v4.{ProcessObservationEnvironmentV4, PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS}
 use std.common.traceability.execution_config_codec.{trace_execution_configuration_id}
 use std.common.traceability.envelope_types_v1.*
 
@@ -147,7 +148,8 @@ pub fn capture_trace_execution_configuration(
                 unsupported.push("jit_spec_entry")
             if not unsupported.contains("exec_limit") and spec_declared_exec_limit(snapshot.content).value > 0:
                 unsupported.push("exec_limit")
-            val effective = spec_timeout_from_source(snapshot.content, SpecTimeoutSecs(value: options.timeout))
+            val effective = spec_timeout_from_source(snapshot.content, SpecTimeoutSecs(value: options.timeout),
+                SpecTimeoutSecs(value: TRACE_WORKER_MAX_SECONDS))
             if i > 0 and timeout != effective.value:
                 return Err("trace shard needs separate per-file timeouts")
             timeout = effective.value
@@ -224,3 +226,14 @@ pub fn observed_trace_launch(worker: TraceWorkerObservation) -> TraceWorkerLaunc
     for item in worker.environment:
         environment.push(ProcessObservationEnvironmentV4(key: item.0, value: item.1))
     TraceWorkerLaunch(environment: environment, directory: worker.directory, args: worker.args)
+
+pub const TRACE_WORKER_MAX_SECONDS: i64 = PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS / 1000000000
+
+pub fn trace_worker_wall_budget_ns(config: TraceExecutionConfiguration) -> Result<TraceWorkerBudgetNs, text>:
+    """Bound the one-file worker lifetime, including startup, before converting units."""
+    val seconds = config.timeout_secs.value
+    if config.timeout_binding != "fixed" or seconds < 1:
+        return Err("SDN trace worker requires a fixed positive timeout")
+    if seconds > TRACE_WORKER_MAX_SECONDS:
+        return Err("SDN trace timeout exceeds the V4 worker wall budget")
+    Ok(TraceWorkerBudgetNs(value: seconds * 1000000000))

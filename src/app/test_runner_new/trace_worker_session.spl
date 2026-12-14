@@ -4,7 +4,7 @@ use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args, test_args_v
 use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args, sdn_trace_launch_args}
 use app.test_runner_new.sdn_wrapper.{test_sdn_worker_environment, TestSdnFrame, run_trace_test_sdn_worker}
 use app.test_runner_new.trace_execution_config.{TraceExecutionConfigCapture, TraceSpecSource, TraceWorkerLaunch,
-    capture_trace_execution_configuration, verify_trace_worker_binding}
+    capture_trace_execution_configuration, verify_trace_worker_binding, trace_worker_wall_budget_ns, TRACE_WORKER_MAX_SECONDS}
 use app.test_runner_new.trace_preparation.{TraceSspecInputs, prepare_trace_sspec_run_via_db_lane}
 use app.traceability.extract.sspec_run_request.{TraceSspecPlanningContext, TraceSspecSource, build_sspec_trace_request_single_owner}
 use std.common.binary_inspect.{byte_to_hex}
@@ -43,6 +43,7 @@ pub fn plan_trace_worker_single_owner(intent: TraceWorkerSessionIntent, digest: 
     val parsed = parse_private_sdn_worker_args(intent.args, false)?
     val error = test_args_validation_error(parsed.forwarded_args)
     if error != "": return Err(error)
+    _validate_trace_timeout_args(parsed.forwarded_args)?
     val options = parse_test_args(parsed.forwarded_args)
     val snapshot = intent.source
     if options.paths.len() != 1 or options.path != snapshot.path or not snapshot.path.ends_with("_spec.spl") or options.list or options.no_db:
@@ -57,6 +58,7 @@ pub fn plan_trace_worker_single_owner(intent: TraceWorkerSessionIntent, digest: 
         intent.shard_id, 0, 1, inputs.sources, inputs.launch)?
     if capture.configuration.execution_mode != "interpreter":
         return Err("frozen trace session requires interpreter mode")
+    val _wall_budget = trace_worker_wall_budget_ns(capture.configuration)?
     verify_trace_worker_binding(capture, capture.configuration_id, environment, intent.directory, launch.args)?
     val context = TraceSspecPlanningContext(subject_id: intent.subject_id, expectation_id: intent.expectation_id,
         configuration_id: capture.configuration_id, binary_id: identity, lane_id: intent.lane_id)
@@ -78,3 +80,25 @@ pub fn prepare_trace_worker_single_owner(intent: TraceWorkerSessionIntent, worke
 pub fn dispatch_prepared_trace_worker(intent: TraceWorkerSessionIntent, prepared: PreparedTraceWorkerSession,
         worker: OwnedExecutablePin) -> TestSdnFrame:
     run_trace_test_sdn_worker(intent.args, intent.executable, prepared.plan, prepared.capture, worker, Some(prepared.source))
+
+# Validate before the generic integer parser can turn overflow into zero.
+fn _validate_trace_timeout_args(args: [text]) -> Result<(), text>:
+    for i in 0..args.len():
+        val arg = args[i]
+        var raw = ""
+        if arg == "--timeout":
+            if i + 1 >= args.len(): return Err("missing trace timeout")
+            raw = args[i + 1]
+        elif arg.starts_with("--timeout="):
+            raw = arg.substring(10)
+        else:
+            continue
+        if raw == "": return Err("missing trace timeout")
+        var seconds: i64 = 0
+        for byte in raw.to_bytes():
+            val digit = byte.to_i64() - 48
+            if digit < 0 or digit > 9: return Err("invalid trace timeout")
+            seconds = seconds * 10 + digit
+            if seconds > TRACE_WORKER_MAX_SECONDS:
+                return Err("SDN trace timeout exceeds the V4 worker wall budget")
+    Ok(())
