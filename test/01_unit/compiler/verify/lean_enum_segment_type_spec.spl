@@ -1,0 +1,42 @@
+use std.spec.{describe, it, expect}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_instructions.{MirModule, MirFunction, BlockId, MirInst, MirInstKind}
+use compiler.mir.mir_types.{MirType, MirTypeKind, LocalKind, MirLocal, LocalId, MirSignature}
+use plugins.backend_lean.lean_type_declarations.{lean_plan_type_declarations}
+use plugins.backend_lean.lean_nominal_body.{lean_nominal_emitter_for_function_v1, lean_enum_segment_emitter_v1}
+
+fn diagnostic_local_function(kind: LocalKind) -> MirFunction:
+    val diagnostic = MirType(kind: MirTypeKind.Opaque("str"))
+    val temp = MirLocal(id: LocalId(id: 7), name: nil, type_: diagnostic, kind: kind, is_ghost: false)
+    var params: [MirType] = []
+    match kind:
+        case Arg(_): params.push(diagnostic)
+        case _: pass
+    MirFunction(symbol: SymbolId(id: 5), name: "flag",
+        signature: MirSignature(params: params, return_type: MirType.i64(), is_variadic: false, params_known: true),
+        locals: [temp], blocks: [], entry_block: BlockId(id: 0), span: Span.default(),
+        generic_params: [], is_generic_template: false, specialization_of: nil, type_bindings: {},
+        layout_phase: nil, is_kernel: false, gpu_target: "", gpu_backend_order: "", is_export_c: false,
+        export_name: "", has_fast_math: false, unroll_factor: 0, pipeline_ii: 0, memory_banks: 0)
+
+describe "Lean enum segment type checking":
+    it "defers a native diagnostic temp and rejects its use in a retained term":
+        val module = MirModule(name: "flag", functions: {}, statics: {}, constants: {}, types: {})
+        val context = lean_plan_type_declarations(module, "Simple.Flag").unwrap().context
+        val function = diagnostic_local_function(LocalKind.Temp)
+        expect(lean_nominal_emitter_for_function_v1(function, context).is_err()).to_equal(true)
+        var emitter = lean_enum_segment_emitter_v1(function, context).unwrap()
+        val drop = MirInst(kind: MirInstKind.Drop(LocalId(id: 7)), span: nil)
+        val error = emitter.instruction(drop).unwrap_err()
+        expect(error.message).to_contain("Opaque")
+        val arg = diagnostic_local_function(LocalKind.Arg(0))
+        expect(lean_enum_segment_emitter_v1(arg, context).is_err()).to_equal(true)
+
+    it "refuses a function whose parameter list was not retained":
+        val module = MirModule(name: "flag", functions: {}, statics: {}, constants: {}, types: {})
+        val context = lean_plan_type_declarations(module, "Simple.Flag").unwrap().context
+        var function = diagnostic_local_function(LocalKind.Temp)
+        function.signature = MirSignature(params: [], return_type: MirType.i64(), is_variadic: false, params_known: false)
+        val error = lean_enum_segment_emitter_v1(function, context).unwrap_err()
+        expect(error.message).to_contain("requires a known nonvariadic signature")
