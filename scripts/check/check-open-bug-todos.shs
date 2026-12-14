@@ -1,0 +1,111 @@
+#!/bin/sh
+# Report missing active todos.issue links in the shard-overridden bug view.
+set -eu
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 2' HUP INT TERM
+
+check_links() {
+    LC_ALL=C awk '
+    function parse_fields(   n, i, part, row, line) {
+        # Only commas outside quoted SDN text separate columns.
+        # Consume escaped backslashes in pairs before escaped quotes.
+        # The tracking keys are plain identifiers and need no unescaping.
+        line = $0
+        gsub(/\\\\/, "_", line)
+        gsub(/\\"/, "_", line)
+        n = split(line, part, /"/)
+        if (n % 2 == 0) return 0
+        for (i = 1; i <= n; i++) {
+            if (i % 2 == 0) gsub(/,/, " ", part[i])
+            row = row part[i]
+        }
+        sub(/^[[:space:]]+/, "", row)
+        sub(/[[:space:]]+$/, "", row)
+        return split(row, field, /[[:space:]]*,[[:space:]]*/)
+    }
+    FNR == 1 { table = "" }
+    /^[[:alnum:]_]+[[:space:]]+\|/ {
+        table = $1
+        if (FILENAME == ARGV[1] && table == "todos") {
+            todo_headers++
+            if ($0 != "todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|") malformed++
+        }
+        if (FILENAME == ARGV[2] && (table == "bugs" || table == "bugs_active")) {
+            bug_headers++
+            if ($0 != table " |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|") malformed++
+        }
+        next
+    }
+    /^[[:space:]]*(#|$)/ { next }
+    FILENAME == ARGV[1] && table == "todos" {
+        if (parse_fields() != 11 || field[1] !~ /^[0-9]+$/) { malformed++; next }
+        if (field[10] == "" || field[11] !~ /^(true|false)$/) { malformed++; next }
+        if (field[11] == "true" && field[10] ~ /^(open|in_progress|blocked|verification_pending)$/)
+            linked[field[8]] = 1
+        next
+    }
+    FILENAME == ARGV[2] && (table == "bugs" || table == "bugs_active") {
+        if (parse_fields() != 10 || field[1] == "") { malformed++; next }
+        bug_rows++
+        if (field[3] == "" || field[10] !~ /^(true|false)$/) { malformed++; next }
+        if (field[3] != "open" || field[10] != "true") next
+        total++
+        if (!(field[1] in linked)) {
+            missing++
+            print "MISSING " field[2] " " field[1]
+        }
+    }
+    END {
+        if (malformed || todo_headers != 1 || !bug_headers || !bug_rows) {
+            print "ERROR: invalid tracking tables or rows", malformed+0
+            exit 2
+        }
+        print "Open bugs:", total+0, "without active TODO:", missing+0
+        if (missing) exit 1
+    }' "$1" "$2"
+}
+
+selftest() {
+    cat >"$tmp/bugs" <<'DATA'
+bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    alpha, P1, open, "a, b", a.spl, 1, , , , true
+    ignored, P2, open, ignored, , 0, , , , false
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    beta, P2, open, second, b.spl, 1, , , , true
+    resolved, P3, closed, resolved, , 0, , , , true
+DATA
+    cat >"$tmp/tasks" <<'DATA'
+todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|
+    1, TODO, app, P1, "mentions \"beta, only\"", a.spl, 1, alpha, "host, pending", blocked, true
+    2, TODO, app, P2, old, , 1, beta, , closed, true
+    3, TODO, app, P2, invalid, , 1, beta, , open, false
+    4, TODO, app, P2, unrelated, , 1, beta_extra, , open, true
+DATA
+    rc=0
+    check_links "$tmp/tasks" "$tmp/bugs" >"$tmp/report" || rc=$?
+    test "$rc" = 1
+    grep -qx 'MISSING P2 beta' "$tmp/report"
+    grep -qx 'Open bugs: 2 without active TODO: 1' "$tmp/report"
+    echo '    5, TODO, app, P2, test, , 1, beta, , verification_pending, true' >>"$tmp/tasks"
+    check_links "$tmp/tasks" "$tmp/bugs" >"$tmp/report"
+    grep -qx 'Open bugs: 2 without active TODO: 0' "$tmp/report"
+    head -n 1 "$tmp/bugs" >"$tmp/header"
+    rc=0
+    check_links "$tmp/tasks" "$tmp/header" >"$tmp/report" || rc=$?
+    test "$rc" = 2
+    echo '    6, TODO, incomplete' >>"$tmp/tasks"
+    rc=0
+    check_links "$tmp/tasks" "$tmp/bugs" >"$tmp/report" || rc=$?
+    test "$rc" = 2
+    echo 'PASS: exact links, lifecycle states, validity, quoted commas and malformed rows'
+}
+
+case "${1:-}" in
+    --selftest) selftest ;;
+    "") sh scripts/check/bug-db-shard.shs merged >"$tmp/bugs.sdn"
+        check_links doc/08_tracking/todo/todo_db.sdn "$tmp/bugs.sdn" ;;
+    --files) [ "$#" -eq 3 ] || exit 2
+        check_links "$2" "$3" ;;
+    *) echo "usage: $0 [--selftest | --files TODO_DB MERGED_BUG_DB]" >&2; exit 2 ;;
+esac
