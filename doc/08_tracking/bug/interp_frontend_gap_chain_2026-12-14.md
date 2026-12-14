@@ -40,3 +40,10 @@ Logs: `~/.claude/handover/sub4-20261213/me_lane/s2_gate_{1401c05,0fa4af4,af76e2f
 The full `interpreter_mut_param_copyout_spec`, `interpreter_backend_index_store_owned_spec`
 and `interpreter_backend_walker_slice4_spec` pass on a Stage 2, with peak RSS < 6 GB
 (see `interp_frontend_hir_lowering_rss_over_6gb_2026-12-14`).
+
+## Rebase note
+
+`work/interp-frontend-gaps-20261214` was cut from release *without* the core
+(`42e84544b46`). The cherry-pick conflict dropped the `rt_allocation_owner_identity_v1`
+and `rt_array_free` hunks from `d1b4addc09a`, so the branch must be rebased onto release
+once the core (`work/sub4-s2-me-topup-20261213`) lands.
