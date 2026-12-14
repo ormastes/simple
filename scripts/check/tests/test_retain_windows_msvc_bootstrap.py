@@ -157,6 +157,12 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(OWNER.read_sdn(collector.destination / "retention.sdn")["status"], "COMPLETE")
 
     def test_unreadable_staged_controller_does_not_authorize_upload(self):
+        self.assert_staged_access_required(directory=True)
+
+    def test_unreadable_staged_file_does_not_authorize_upload(self):
+        self.assert_staged_access_required(directory=False)
+
+    def assert_staged_access_required(self, directory):
         controller = self.workspace / "build" / "msvc-producer-controller"
         controller.mkdir(parents=True)
         descriptor = controller / "cargo-retention-roots.sdn"
@@ -168,15 +174,17 @@ class RetentionTests(unittest.TestCase):
         args = SimpleNamespace(workspace=self.workspace, descriptor=descriptor,
                                source=sha, mode="critical", github_output=output)
         staged = self.workspace / ".msvc-retention" / "critical" / "controller"
-        scan = os.scandir
+        target = staged if directory else staged / descriptor.name
+        owner, method = (OWNER.os, "scandir") if directory else (Path, "open")
+        original = getattr(owner, method)
 
-        def denied(path):
-            if Path(path) == staged:
+        def denied(path, *args, **kwargs):
+            if Path(path) == target and (directory or args[:1] == ("rb",)):
                 raise PermissionError("cannot verify staged controller")
-            return scan(path)
+            return original(path, *args, **kwargs)
 
         with mock.patch.object(OWNER.subprocess, "check_output", return_value=sha), \
-                mock.patch.object(OWNER.os, "scandir", denied):
+                mock.patch.object(owner, method, denied):
             with self.assertRaisesRegex(PermissionError, "cannot verify staged controller"):
                 OWNER.collect(args)
         self.assertTrue((staged / descriptor.name).is_file())
