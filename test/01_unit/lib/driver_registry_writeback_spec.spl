@@ -1,0 +1,68 @@
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_sync_mut.driver.registry.{DriverRegistry, DriverOps}
+use std.nogc_sync_mut.driver.error.{DriverError}
+use std.nogc_sync_mut.driver.manifest.{DriverManifest, DRVS_ABI_REV}
+use std.nogc_sync_mut.driver.types.{DeviceId, DriverHandle, DriverContext, IoctlCmd, ProbeResult, PowerState, DriverClass}
+
+fn fixture_abi() -> i32:
+    DRVS_ABI_REV
+
+fn fixture_init(ctx: DriverContext) -> Result<(), DriverError>:
+    if ctx.opaque != 17:
+        return Err(DriverError.BadArg)
+    Ok(())
+
+fn fixture_init_fails(ctx: DriverContext) -> Result<(), DriverError>:
+    Err(DriverError.Internal)
+
+fn fixture_probe(dev: DeviceId) -> Result<ProbeResult, DriverError>:
+    if dev.value == 23:
+        return Ok(ProbeResult.Accept)
+    Ok(ProbeResult.Reject)
+
+fn fixture_attach(dev: DeviceId) -> Result<DriverHandle, DriverError>:
+    Ok(DriverHandle(value: dev.value + 10))
+
+fn fixture_detach(handle: DriverHandle) -> Result<(), DriverError>:
+    Ok(())
+
+fn fixture_power(handle: DriverHandle, state: PowerState) -> Result<(), DriverError>:
+    Ok(())
+
+fn fixture_ioctl(handle: DriverHandle, cmd: IoctlCmd) -> Result<i64, DriverError>:
+    Ok(cmd.arg)
+
+fn fixture_ops(init: fn(DriverContext) -> Result<(), DriverError>) -> DriverOps:
+    DriverOps(self_ptr: 0, manifest_abi: fixture_abi, init_fn: init,
+        probe_fn: fixture_probe, attach_fn: fixture_attach, detach_fn: fixture_detach,
+        suspend_fn: fixture_power, resume_fn: fixture_power, ioctl_fn: fixture_ioctl)
+
+describe "Driver registry writeback":
+    it "retains a registered entry and dispatches after initialization":
+        var registry = DriverRegistry.empty()
+        val manifest = DriverManifest.for_driver("fixture", "1", DriverClass.Block, 5, [23])
+        val dev = DeviceId(value: 23, dclass: DriverClass.Block)
+        val idx = registry.register(fixture_ops(fixture_init), manifest).unwrap()
+        expect(idx).to_equal(0)
+        expect(registry.count()).to_equal(1)
+        match registry.probe_at(idx, dev):
+            case Err(DriverError.NotReady): ()
+            case _: fail("probe dispatched before initialization")
+        expect(registry.init_all(DriverContext(opaque: 17)).unwrap()).to_equal(1)
+        expect(registry.find_for_device(5, 23, DriverClass.Block)).to_equal(idx)
+        expect(registry.probe_at(idx, dev).unwrap()).to_equal(ProbeResult.Accept)
+        expect(registry.attach_at(idx, dev).unwrap().value).to_equal(33)
+        expect(registry.init_all(DriverContext(opaque: 0)).unwrap()).to_equal(0)
+
+    it "leaves a failing driver unloaded while initializing a later entry":
+        var registry = DriverRegistry.empty()
+        val broken = DriverManifest.for_driver("broken", "1", DriverClass.Block, 5, [22])
+        val working = DriverManifest.for_driver("working", "1", DriverClass.Block, 5, [23])
+        val bad_idx = registry.register(fixture_ops(fixture_init_fails), broken).unwrap()
+        val good_idx = registry.register(fixture_ops(fixture_init), working).unwrap()
+        expect(registry.init_all(DriverContext(opaque: 17)).unwrap()).to_equal(1)
+        expect(registry.find_for_device(5, 22, DriverClass.Block)).to_equal(-1)
+        expect(registry.find_for_device(5, 23, DriverClass.Block)).to_equal(good_idx)
+        expect(registry.entries[bad_idx].loaded).to_equal(false)
+        expect(registry.entries[good_idx].loaded).to_equal(true)

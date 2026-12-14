@@ -1,0 +1,47 @@
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_async_mut.async.runtime.{Runtime, get_global_runtime, spawn_sleep}
+use std.nogc_async_mut.async.future.{Future}
+use std.nogc_async_mut.async_embedded.{EmbeddedFuture, EmbeddedJoinSet, EmbeddedFuturesUnordered}
+
+describe "Async runtime owner writeback":
+    it "registers a task and consumes its ready-queue entry":
+        var runtime = Runtime.new()
+        val task = runtime.spawn(Future.from_value(()))
+        expect(runtime.tasks.contains_key(task)).to_equal(true)
+        expect(runtime.ready_queue).to_equal([task])
+        expect(runtime.run_once()).to_equal(false)
+        expect(runtime.tasks.contains_key(task)).to_equal(false)
+        expect(runtime.in_queue.contains_key(task)).to_equal(false)
+        expect(runtime.ready_queue.len()).to_equal(0)
+        expect(runtime.completed.contains_key(task)).to_equal(false)
+
+    it "stores and clears an immediate global timer through the owner":
+        val task = spawn_sleep(0)
+        var runtime = get_global_runtime()
+        expect(runtime.tasks.contains_key(task)).to_equal(true)
+        expect(runtime.timers.len()).to_equal(1)
+        expect(runtime.run_once()).to_equal(false)
+        expect(runtime.timers.len()).to_equal(0)
+        expect(runtime.tasks.contains_key(task)).to_equal(false)
+
+    it "consumes each marked JoinSet result exactly once":
+        var set = EmbeddedJoinSet<i64>.new()
+        val idx = set.add_task(4).unwrap()
+        expect(set.try_join_next().is_none()).to_equal(true)
+        set.mark_completed(idx, 29)
+        match set.try_join_next():
+            case Some(result):
+                expect(result.0).to_equal(4)
+                expect(result.1).to_equal(29)
+            case None: fail("completed task did not yield a result")
+        expect(set.try_join_next().is_none()).to_equal(true)
+
+    it "deactivates a ready embedded future while retaining a pending one":
+        var futures = EmbeddedFuturesUnordered<i64>.new()
+        val _ = futures.push(EmbeddedFuture<i64>.pending()).unwrap()
+        val _ = futures.push(EmbeddedFuture<i64>.ready(31)).unwrap()
+        expect(futures.active_count()).to_equal(2)
+        expect(futures.try_next().unwrap()).to_equal(31)
+        expect(futures.active_count()).to_equal(1)
+        expect(futures.try_next().is_none()).to_equal(true)

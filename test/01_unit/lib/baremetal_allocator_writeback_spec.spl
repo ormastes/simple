@@ -1,0 +1,52 @@
+"""Check caller-visible state after baremetal allocator operations."""
+
+use std.spec.{describe, it, expect, fail}
+use std.nogc_async_mut_noalloc.baremetal.allocator.{FreeListAllocator, FixedBlockAllocator, MultiPoolAllocator}
+
+extern fn rt_alloc(size: u64) -> u64
+extern fn rt_free(ptr: u64)
+
+describe "baremetal allocator receiver writeback":
+    it "retains free-list head and accounting across two allocations":
+        val base = rt_alloc(256)
+        if base == 0:
+            fail("test heap allocation failed")
+            return
+        var allocator = FreeListAllocator(base: base, size: 256, free_list: 0, allocated: 0, num_blocks: 0)
+        allocator.init()
+        expect(allocator.free_list).to_equal(base)
+        val first = allocator.alloc(16)
+        val second = allocator.alloc(16)
+        expect(first).to_equal(base + 16)
+        expect(second).to_equal(base + 48)
+        expect(allocator.free_list).to_equal(base + 64)
+        expect(allocator.total_allocated()).to_equal(64)
+        rt_free(base)
+
+    it "returns fixed blocks to the pool and updates counters":
+        val base = rt_alloc(32)
+        if base == 0:
+            fail("test pool allocation failed")
+            return
+        var allocator = FixedBlockAllocator(base: base, block_size: 16, capacity: 2, free_list: 0, allocated: 0)
+        allocator.init()
+        val first = allocator.alloc()
+        val second = allocator.alloc()
+        expect(first).to_equal(base)
+        expect(second).to_equal(base + 16)
+        expect(allocator.is_exhausted()).to_equal(true)
+        expect(allocator.available()).to_equal(0)
+        if first != 0:
+            allocator.dealloc(first)
+            expect(allocator.available()).to_equal(1)
+            expect(allocator.alloc()).to_equal(first)
+        rt_free(base)
+
+    it "publishes every size class for an empty multi-pool allocator":
+        var allocator = MultiPoolAllocator(base: 0, size: 0, pools: [], sizes: [], counts: [])
+        allocator.init()
+        expect(allocator.pools.len()).to_equal(8)
+        expect(allocator.sizes).to_equal([16, 32, 64, 128, 256, 512, 1024, 2048])
+        expect(allocator.counts).to_equal([0, 0, 0, 0, 0, 0, 0, 0])
+        expect(allocator.find_pool(17)).to_equal(1)
+        expect(allocator.alloc(2049)).to_equal(0)

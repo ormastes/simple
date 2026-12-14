@@ -56,3 +56,10 @@ root that is still compiled (or the legacy tree is deleted); the class flip
   1117 class plain-fn stores), 7
   compiler sites migrated; `BackendOptions` builders found to mutate the
   receiver on the seed lane (spec red -> green).
+- 2026-12-14 — The receiver checker reported no remaining struct writes or
+  mutator calls in the 26 OS and library files from the original census.
+  Pickup delegates the shared transaction update to CallbackTxBox.
+  Native verification and a fresh scan of all compiled roots remain open.
+  The compiler-library interpreter failed five generic collection examples
+  on both 6eecfd91440 and the migration because RangeStepIter.collect was
+  unresolved. The direct cursor and list iteration examples passed.
