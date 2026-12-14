@@ -1,0 +1,31 @@
+#!/bin/sh
+# An unrelated runtime entry point may be discarded, but a missing owner
+# reached by a tested function must still stop the harness before execution.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+cd "$work"
+mkdir -p scripts/check test/harness
+check=scripts/check/check-wffi-i64-checked-c.shs
+cp "$root/$check" "$check"
+fixture=test/harness/wffi_i64_checked_c_harness.c
+cat > "$fixture" <<'C'
+#include <stdio.h>
+extern int missing_runtime_owner(void);
+int unrelated_entry(void) { return missing_runtime_owner(); }
+int main(void) {
+    puts("[ ok ] reached the live fixture");
+    return 0;
+}
+C
+sh "$check" >control.log
+grep -q '^PASS .*1 checked C WFFI case' control.log
+sed 's/return 0;/return unrelated_entry();/' "$fixture" > changed.c
+mv changed.c "$fixture"
+rc=0
+sh "$check" >negative.log 2>&1 || rc=$?
+test "$rc" -eq 2
+grep -q 'missing_runtime_owner' negative.log
+if grep -q '^\[ ok \]' negative.log; then exit 1; fi
+echo 'PASS: only unreachable dependencies are discarded'
