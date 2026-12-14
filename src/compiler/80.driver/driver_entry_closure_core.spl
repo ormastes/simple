@@ -2549,13 +2549,50 @@ fn _driver_imported_local_names_v1(use_body: text, imported: Dict<text, bool>):
     if ident != "":
         imported[ident] = true
 
+fn _driver_bare_export_items_v1(line: text) -> [text]:
+    var candidates: [text] = []
+    if not line.starts_with("export ") or line.contains(" from ") or line.contains("*"):
+        return candidates
+    var list_body = line.substring(7).trim()
+    if list_body.starts_with("{") and list_body.ends_with("}"):
+        list_body = list_body.substring(1, list_body.byte_len() - 1)
+    elif list_body.contains("{") or list_body.contains("}"):
+        return candidates
+    for part in list_body.split(","):
+        val item = part.trim()
+        if item == "" or item.contains(".") or item.contains(":") or item.contains(" "):
+            continue
+        val ident = _driver_bare_ident_prefix_v1(item)
+        if ident == item:
+            candidates = candidates.push(ident)
+    candidates
+
+# Most export hits are reexports or comments. Split once on the ASCII
+# marker so non-ASCII files do not require a byte-to-character walk to
+# find these few candidates. Multiple markers on one line and lexical
+# false positives are left to the full declaration pass.
+fn _driver_may_export_bare_name_v1(selected: text) -> bool:
+    val parts = selected.split("export ")
+    if parts.len() < 2: return false
+    val leading = parts[0].split("\n")
+    var at_start = leading[leading.len() - 1].trim() == ""
+    for i in 1..parts.len():
+        val lines = parts[i].split("\n")
+        if i + 1 < parts.len() and lines.len() == 1: return true
+        if at_start:
+            val line = ("export " + lines[0].split("#")[0]).trim()
+            if not line.starts_with("export use ") and _driver_bare_export_items_v1(line).len() > 0:
+                return true
+        at_start = lines[lines.len() - 1].trim() == ""
+    false
+
 # Unqualified bare `export Name` (and `export {Name}`) items that the facade
 # neither declares nor imports itself and that no `# Re-exported from` hint
 # already routed. Qualified exports (`export m.Name`), aliases (`a:b`), and
 # `export ... from` carry their owner in the facade text and never land here.
 fn _driver_bare_export_wanted_names_v1(selected: text) -> [text]:
     var empty: [text] = []
-    if not selected.contains("export "): return empty
+    if not _driver_may_export_bare_name_v1(selected): return empty
     var declared: Dict<text, bool> = {}
     var imported: Dict<text, bool> = {}
     var candidates: [text] = []
@@ -2591,20 +2628,9 @@ fn _driver_bare_export_wanted_names_v1(selected: text) -> [text]:
         if decl_name != "":
             declared[decl_name] = true
             continue
-        if not line.starts_with("export ") or line.contains(" from ") or line.contains("*"):
-            continue
-        var list_body = line.substring(7).trim()
-        if list_body.starts_with("{") and list_body.ends_with("}"):
-            list_body = list_body.substring(1, list_body.byte_len() - 1)
-        elif list_body.contains("{") or list_body.contains("}"):
-            continue
-        for part in list_body.split(","):
-            val item = part.trim()
-            if item == "" or item.contains(".") or item.contains(":") or item.contains(" "):
-                continue
-            val ident = _driver_bare_ident_prefix_v1(item)
-            if ident == item:
-                candidates = candidates.push(ident)
+        if line.starts_with("export "):
+            for name in _driver_bare_export_items_v1(line):
+                candidates = candidates.push(name)
     if candidates.len() == 0:
         return empty
     var wanted: [text] = []
