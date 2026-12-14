@@ -811,7 +811,9 @@ fn _e2d_sfnt_run_hash(text_val: text, color: u32, font_size: f64, font_path: tex
     h = _e2d_fnv_mix_i64(h, if use_ctm: 1 else: 0)
     h = _e2d_fnv_mix_i64(h, if axis_unit_exact: 1 else: 0)
     if axis_unit_exact:
-        h = _e2d_fnv_mix_i64(h, (origin_x * 10000.0) as i64)
+        val origin_x_i = _e2d_floor_i32(origin_x)
+        val frac_x = origin_x - origin_x_i.to_f64()
+        h = _e2d_fnv_mix_i64(h, (frac_x * 10000.0) as i64)
     else:
         h = _e2d_fnv_mix_i64(h, (x * 10000.0) as i64)
         h = _e2d_fnv_mix_i64(h, (baseline_y * 10000.0) as i64)
@@ -829,14 +831,14 @@ pub fn engine2d_sfnt_last_run_image_key() -> i64:
     _e2d_sfnt_last_run_key
 
 fn _e2d_floor_i32(v: f64) -> i32:
-    val iv = v as i64
-    val r = if (iv as f64) > v: iv - 1 else: iv
-    r as i32
+    val iv = v.to_i64()
+    val r = if iv.to_f64() > v: iv - 1 else: iv
+    r.to_i32()
 
 fn _e2d_ceil_i32(v: f64) -> i32:
-    val iv = v as i64
-    val r = if (iv as f64) < v: iv + 1 else: iv
-    r as i32
+    val iv = v.to_i64()
+    val r = if iv.to_f64() < v: iv + 1 else: iv
+    r.to_i32()
 
 fn _e2d_abs_f64(v: f64) -> f64:
     if v < 0.0: 0.0 - v else: v
@@ -1181,13 +1183,18 @@ pub fn engine2d_sfnt_rasterize_run(x: f64, baseline_y: f64, text_val: text, colo
             slot.color == color and slot.font_size == font_size and
             slot.text_val == text_val and slot.font_path == font_path):
             if axis_unit_exact:
-                if slot.origin_x == origin_x:
+                val origin_x_i = _e2d_floor_i32(origin_x)
+                val frac_x = origin_x - origin_x_i.to_f64()
+                val slot_x_i = _e2d_floor_i32(slot.origin_x)
+                val slot_frac_x = slot.origin_x - slot_x_i.to_f64()
+                if _e2d_abs_f64(frac_x - slot_frac_x) < 0.0005:
                     _e2d_sfnt_last_run_key = slot.image_key
-                    if slot.bitmap.width <= 0 or slot.bitmap.height <= 0 or baseline_y_i == slot.baseline_y_i:
-                        return slot.bitmap
+                    val dx = origin_x_i - slot_x_i
                     val dy = baseline_y_i - slot.baseline_y_i
+                    if slot.bitmap.width <= 0 or slot.bitmap.height <= 0 or (dx == 0 and dy == 0):
+                        return slot.bitmap
                     return SfntRasterBitmap(
-                        x: slot.bitmap.x,
+                        x: slot.bitmap.x + dx,
                         y: slot.bitmap.y + dy,
                         width: slot.bitmap.width,
                         height: slot.bitmap.height,
@@ -5379,6 +5386,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_rounded_rect_outline(x, y, w, h, radius, color, thickness)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_rounded_rect_outline(x, y, w, h, radius, color, thickness)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             emu_draw_rounded_rect_outline(self.backend, x, y, w, h, radius, color, thickness)
 
@@ -5609,6 +5621,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_rect_blend(x, y, w, h, color)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_rect_blend(x, y, w, h, color)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             emu_draw_rect_blend(self.backend, x, y, w, h, color)
 
@@ -6121,6 +6138,11 @@ class Engine2D with DrawIrRenderTarget:
             var directx_typed: DirectXBackend = directx
             directx_typed.draw_blur_rect(x, y, w, h, radius)
             self._store_directx(directx_typed)
+        elif val Some(sw) = self.software_backend:
+            var sw_typed: SoftwareBackend = sw
+            sw_typed.draw_blur_rect(x, y, w, h, radius)
+            self.software_backend = Some(sw_typed)
+            self.backend = sw_typed
         else:
             emu_draw_blur_rect(self.backend, x, y, w, h, radius)
 
@@ -6976,7 +6998,7 @@ class Engine2D with DrawIrRenderTarget:
     me draw_text_sfnt_baseline_aa(x: i32, baseline_y: i32, text_val: text, color: u32, font_size: f64, font_path: text):
         """Draw TrueType SFNT text at exact baseline_y with 4x4 subpixel winding AA."""
         val rb = engine2d_sfnt_rasterize_run(
-            x as f64, baseline_y as f64, text_val, color, font_size, font_path,
+            x.to_f64(), baseline_y.to_f64(), text_val, color, font_size, font_path,
             false, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0
         )
         if rb.width > 0 and rb.height > 0:
@@ -6984,9 +7006,12 @@ class Engine2D with DrawIrRenderTarget:
             if img_key != 0:
                 self.hint_image_key(img_key)
             self.draw_image_blend(rb.x, rb.y, rb.width, rb.height, rb.pixels)
+        else:
+            val top_y = baseline_y - (font_size * 0.8).to_i32()
+            self.draw_text(x, top_y, text_val, color, font_size.to_i32())
 
     me draw_text_sfnt_aa(x: i32, y: i32, text_val: text, color: u32, font_size: f64, font_path: text):
         """Draw TrueType SFNT text top-aligned at y with 4x4 subpixel winding AA."""
         val asc_px = engine2d_sfnt_ascender_px(font_size, font_path)
-        val base_y = y + ((asc_px + 0.5) as i32)
+        val base_y = y + (asc_px + 0.5).to_i32()
         self.draw_text_sfnt_baseline_aa(x, base_y, text_val, color, font_size, font_path)

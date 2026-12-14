@@ -1,9 +1,12 @@
 //! Method call expression lowering (static and dynamic dispatch).
 
-use super::lowering_core::{MirLowerResult, MirLowerer};
+use super::lowering_core::{MirLowerError, MirLowerResult, MirLowerer};
 use super::lowering_di::builtin_type_name;
 use crate::hir::{BinOp, DispatchMode, HirExpr, HirExprKind, HirType, TypeId};
-use crate::mir::instructions::{MirInst, VReg};
+use crate::mir::blocks::Terminator;
+use crate::mir::effects::LocalKind;
+use crate::mir::function::MirLocal;
+use crate::mir::instructions::{BlockId, MirInst, VReg};
 
 const TEXT_HASH_OWNERS: [&str; 4] = ["text", "str", "String", "string"];
 
@@ -66,6 +69,463 @@ impl<'a> MirLowerer<'a> {
         self.copy_struct_args_for_erased_params(func_name, args, arg_regs)?;
         let params = self.function_param_types.get(func_name).cloned().unwrap_or_default();
         self.coerce_args_for_param_slots(&params, args, arg_regs, false)
+    }
+
+    /// Classes and structs of this unit that declare an INSTANCE method
+    /// `method` taking `arity` explicit arguments, as (`Owner.method`,
+    /// runtime type id), minus the owners `skip` names. Their objects are
+    /// allocated typed (`rt_struct_alloc_typed`) in a module that tests them,
+    /// so `rt_struct_check_type` can tell them apart at run time.
+    fn erased_receiver_method_owners(
+        &self,
+        method: &str,
+        arity: usize,
+        skip: impl Fn(&str) -> bool,
+    ) -> Vec<(String, i64)> {
+        let Some(registry) = self.type_registry else {
+            return Vec::new();
+        };
+        self.method_owners(method, None)
+            .into_iter()
+            .filter(|owner| !skip(owner))
+            .filter_map(|owner| {
+                let func_name = format!("{owner}.{method}");
+                let func = self.hir_functions_by_name.get(&func_name)?;
+                let instance = func.params.first().is_some_and(|p| p.name == "self");
+                if !instance || func.params.len() - 1 != arity {
+                    return None;
+                }
+                let ty = registry.lookup(owner)?;
+                if !matches!(registry.get(ty), Some(HirType::Struct { .. })) {
+                    return None;
+                }
+                let type_name = registry.get_type_name(ty)?;
+                Some((func_name, crate::codegen::shared::struct_runtime_type_id(type_name)))
+            })
+            .collect()
+    }
+
+    /// Convert a value of static type `value_ty` to the slot representation
+    /// `result_ty` shared across the branches of an erased-receiver dispatch
+    /// chain.
+    fn convert_erased_chain_value(
+        &mut self,
+        value: VReg,
+        value_ty: TypeId,
+        result_ty: TypeId,
+    ) -> MirLowerResult<VReg> {
+        if result_ty == TypeId::VOID || value_ty == result_ty {
+            return Ok(value);
+        }
+        if self.slot_holds_tagged_value(result_ty) {
+            self.box_scalar_for_tagged_slot(result_ty, value_ty, value)
+        } else {
+            self.unbox_scalar_for_raw_slot(result_ty, value_ty, value)
+        }
+    }
+
+    /// Representation returned by the bare builtin-collection fallback for
+    /// `method(args)` on an erased receiver (`rt_contains` -> raw bool,
+    /// `rt_find` non-callable -> raw i64, `rt_len` -> raw i64, `rt_get` ->
+    /// tagged ANY, etc.). Used so a fallback result can be boxed/unboxed to
+    /// match `result_ty` when a user class or trait disagrees on return type.
+    fn erased_builtin_fallback_ret_ty(&self, method: &str, args: &[HirExpr], default_ty: TypeId) -> TypeId {
+        let arg_is_callable = args.first().is_some_and(|a| {
+            matches!(a.kind, crate::hir::HirExprKind::Lambda { .. })
+                || self
+                    .type_registry
+                    .and_then(|tr| tr.get(a.ty))
+                    .is_some_and(|t| matches!(t, HirType::Function { .. }))
+        });
+        match method {
+            "contains" | "has" | "contains_key" | "has_key" | "starts_with" | "ends_with" | "is_empty"
+            | "is_some" | "is_none" | "is_ok" | "is_err" | "to_bool" => TypeId::BOOL,
+            "any" | "all" if args.len() == 1 && arg_is_callable => TypeId::BOOL,
+            "len" | "length" | "size" | "index_of" | "rfind" | "last_index_of" | "byte_len" | "char_count"
+            | "to_i64" => TypeId::I64,
+            "find" if args.len() == 1 && !arg_is_callable => TypeId::I64,
+            "get" | "remove" | "slice" | "pop" | "keys" | "values" | "items" | "entries" | "unwrap"
+            | "unwrap_or" | "expect" | "map" | "and_then" | "or_else" | "to_int" | "parse_f64"
+            | "parse_float" | "parse_f64_safe" => TypeId::ANY,
+            "to_string" | "to_text" => TypeId::STRING,
+            "to_i8" => TypeId::I8,
+            "to_i16" => TypeId::I16,
+            "to_i32" => TypeId::I32,
+            "to_u8" => TypeId::U8,
+            "to_u16" => TypeId::U16,
+            "to_u32" => TypeId::U32,
+            "to_u64" => TypeId::U64,
+            "to_f32" => TypeId::F32,
+            "to_float" | "to_f64" => TypeId::F64,
+            "push" | "append" | "insert" | "set" | "put" | "clear" => TypeId::VOID,
+            _ => default_ty,
+        }
+    }
+
+    /// Lower the builtin-collection fallback for an erased receiver when
+    /// `rt_struct_type_id(recv) == 0` (array, dict, tuple, text, primitive)
+    /// or after all class owners miss on the non-trait path. Returns a value
+    /// converted to `result_ty`.
+    fn lower_erased_collection_fallback(
+        &mut self,
+        receiver_reg: VReg,
+        method: &str,
+        args: &[HirExpr],
+        arg_regs: &[VReg],
+        result_ty: TypeId,
+    ) -> MirLowerResult<VReg> {
+        if method == "get" && args.len() == 1 {
+            let index = self.box_runtime_key_by_hir_type(arg_regs[0], args[0].ty)?;
+            let unwrapped = self.with_func(|func, current_block| {
+                let raw = func.new_vreg();
+                let unwrapped = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: Some(raw),
+                    target: crate::mir::effects::CallTarget::from_name("rt_get"),
+                    args: vec![receiver_reg, index],
+                });
+                // `rt_get` returns a boxed Option (`Some(elem)` / `None`) for an
+                // array receiver while dict/tuple/text return the flat element
+                // (or nil). On an erased (`ANY`) receiver the call is not typed
+                // `T?`, so unwrap one Option layer to the flat tagged value
+                // (`elem` / `nil`), matching the interpreter and keeping
+                // arithmetic (`s + b.get(i)`), `==`, `match Some`, `??`, and
+                // `.unwrap()` consistent
+                // (doc/08_tracking/bug/erased_receiver_collection_method_gaps_2026-12-09.md).
+                block.instructions.push(MirInst::Call {
+                    dest: Some(unwrapped),
+                    target: crate::mir::effects::CallTarget::from_name("rt_unwrap_or_self"),
+                    args: vec![raw],
+                });
+                unwrapped
+            })?;
+            return self.convert_erased_chain_value(unwrapped, TypeId::ANY, result_ty);
+        }
+        if matches!(method, "contains" | "has" | "contains_key" | "has_key")
+            && args.len() == 1
+            && matches!(
+                args[0].ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+            )
+        {
+            let needle = self.box_runtime_key_by_hir_type(arg_regs[0], args[0].ty)?;
+            let raw = self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::effects::CallTarget::from_name("rt_contains"),
+                    args: vec![receiver_reg, needle],
+                });
+                dest
+            })?;
+            return self.convert_erased_chain_value(raw, TypeId::BOOL, result_ty);
+        }
+        let mut fallback_args = arg_regs.to_vec();
+        self.box_method_args_for_any_params(method, args, &mut fallback_args)?;
+        let raw = self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::MethodCallStatic {
+                dest: Some(dest),
+                receiver: receiver_reg,
+                func_name: method.to_string(),
+                args: fallback_args,
+            });
+            dest
+        })?;
+        let fb_ret_ty = self.erased_builtin_fallback_ret_ty(method, args, result_ty);
+        self.convert_erased_chain_value(raw, fb_ret_ty, result_ty)
+    }
+
+    /// For a method call on a receiver of unknown type: read the receiver's
+    /// runtime struct type id ONCE (`rt_struct_type_id`, 0 for anything that
+    /// is not a typed struct), and when it is non-zero compare it inline with
+    /// each `owners` entry; on a hit call that owner's method directly. A
+    /// collection receiver therefore pays one runtime call whatever the
+    /// number of owners. When `untyped_collection_method` is `Some(method)`
+    /// (the erased trait-virtual path for a builtin collection name), the
+    /// `actual_id == 0` branch takes the builtin collection fallback directly
+    /// and merges into `merge_block`, while `actual_id != 0` after all owner
+    /// misses reaches `fallback_block` (the vtable call). The result is
+    /// converted to `result_ty` and kept in a temp local (omitted when
+    /// `result_ty == TypeId::VOID`). Leaves the builder in `fallback_block`,
+    /// where the caller lowers its fallback and hands the result to
+    /// [`Self::finish_erased_receiver_owner_chain`].
+    /// `arg_regs` are the arguments as lowered, before any coercion.
+    fn lower_erased_receiver_owner_chain(
+        &mut self,
+        receiver_reg: VReg,
+        args: &[HirExpr],
+        arg_regs: &[VReg],
+        owners: &[(String, i64)],
+        result_ty: TypeId,
+        untyped_collection_method: Option<&str>,
+    ) -> MirLowerResult<Option<(Option<usize>, BlockId)>> {
+        if owners.is_empty() && untyped_collection_method.is_none() {
+            return Ok(None);
+        }
+        let temp_local = if result_ty == TypeId::VOID {
+            None
+        } else {
+            Some(self.with_func(|func, _| {
+                let index = func.params.len() + func.locals.len();
+                func.locals.push(MirLocal {
+                    name: format!("__erased_method_{}", index),
+                    ty: result_ty,
+                    kind: LocalKind::Local,
+                    is_ghost: false,
+                });
+                index
+            })?)
+        };
+        let merge_block = self.with_func(|func, _| func.new_block())?;
+        let (actual_id, untyped_block, fallback_block, compare_block) = self.with_func(|func, current_block| {
+            let actual_id = func.new_vreg();
+            let zero = func.new_vreg();
+            let untyped = func.new_vreg();
+            let fallback_block = func.new_block();
+            let untyped_block = if untyped_collection_method.is_some() {
+                func.new_block()
+            } else {
+                fallback_block
+            };
+            let compare_block = if owners.is_empty() {
+                fallback_block
+            } else {
+                func.new_block()
+            };
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(actual_id),
+                target: crate::mir::effects::CallTarget::from_name("rt_struct_type_id"),
+                args: vec![receiver_reg],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            block.instructions.push(MirInst::BinOp {
+                dest: untyped,
+                op: BinOp::Eq,
+                left: actual_id,
+                right: zero,
+            });
+            block.terminator = Terminator::Branch {
+                cond: untyped,
+                then_block: untyped_block,
+                else_block: compare_block,
+            };
+            (actual_id, untyped_block, fallback_block, compare_block)
+        })?;
+        if let Some(collection_method) = untyped_collection_method {
+            self.set_current_block(untyped_block)?;
+            let value =
+                self.lower_erased_collection_fallback(receiver_reg, collection_method, args, arg_regs, result_ty)?;
+            if let Some(local_idx) = temp_local {
+                self.store_erased_chain_result(local_idx, value, result_ty)?;
+            }
+            self.finalize_block_jump(merge_block)?;
+        }
+        self.set_current_block(compare_block)?;
+        if !owners.is_empty() {
+            let last = owners.len() - 1;
+            for (position, (func_name, type_id)) in owners.iter().enumerate() {
+                let (hit_block, miss_block) = self.with_func(|func, current_block| {
+                    let id_reg = func.new_vreg();
+                    let is_owner = func.new_vreg();
+                    let hit_block = func.new_block();
+                    let miss_block = if position == last {
+                        fallback_block
+                    } else {
+                        func.new_block()
+                    };
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::ConstInt {
+                        dest: id_reg,
+                        value: *type_id,
+                    });
+                    block.instructions.push(MirInst::BinOp {
+                        dest: is_owner,
+                        op: BinOp::Eq,
+                        left: actual_id,
+                        right: id_reg,
+                    });
+                    block.terminator = Terminator::Branch {
+                        cond: is_owner,
+                        then_block: hit_block,
+                        else_block: miss_block,
+                    };
+                    (hit_block, miss_block)
+                })?;
+                self.set_current_block(hit_block)?;
+                let mut owner_args = arg_regs.to_vec();
+                self.box_method_args_for_any_params(func_name, args, &mut owner_args)?;
+                let owner_name = func_name.clone();
+                let raw = self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::MethodCallStatic {
+                        dest: Some(dest),
+                        receiver: receiver_reg,
+                        func_name: owner_name,
+                        args: owner_args,
+                    });
+                    dest
+                })?;
+                let owner_ret = self
+                    .hir_functions_by_name
+                    .get(func_name)
+                    .map(|f| f.return_type)
+                    .unwrap_or(TypeId::ANY);
+                let value = self.convert_erased_chain_value(raw, owner_ret, result_ty)?;
+                if let Some(local_idx) = temp_local {
+                    self.store_erased_chain_result(local_idx, value, result_ty)?;
+                }
+                self.finalize_block_jump(merge_block)?;
+                self.set_current_block(miss_block)?;
+            }
+        }
+        Ok(Some((temp_local, merge_block)))
+    }
+
+    /// Store the fallback result `value` (already of `result_ty`) and join the
+    /// owner chain opened by [`Self::lower_erased_receiver_owner_chain`].
+    fn finish_erased_receiver_owner_chain(
+        &mut self,
+        chain: Option<(Option<usize>, BlockId)>,
+        value: VReg,
+        result_ty: TypeId,
+    ) -> MirLowerResult<VReg> {
+        let Some((temp_local, merge_block)) = chain else {
+            return Ok(value);
+        };
+        if let Some(local_idx) = temp_local {
+            self.store_erased_chain_result(local_idx, value, result_ty)?;
+        }
+        self.finalize_block_jump(merge_block)?;
+        self.set_current_block(merge_block)?;
+        if let Some(local_idx) = temp_local {
+            self.with_func(|func, current_block| {
+                let addr = func.new_vreg();
+                let dest = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: addr,
+                    local_index: local_idx,
+                });
+                block.instructions.push(MirInst::Load {
+                    dest,
+                    addr,
+                    ty: result_ty,
+                });
+                dest
+            })
+        } else {
+            self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block)
+                    .unwrap()
+                    .instructions
+                    .push(MirInst::ConstInt { dest, value: 0 });
+                dest
+            })
+        }
+    }
+
+    fn store_erased_chain_result(&mut self, temp_local: usize, value: VReg, ty: TypeId) -> MirLowerResult<()> {
+        self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: temp_local,
+            });
+            block.instructions.push(MirInst::Store { addr, value, ty });
+        })
+    }
+
+    fn lower_text_count(&mut self, text: VReg, needle: VReg, direct: bool, release: bool) -> MirLowerResult<VReg> {
+        use crate::mir::effects::CallTarget;
+        let free_parts = self.fresh_text_runtime_result_ok("rt_array_free_deep");
+        let (entry_id, merge, addr) = self.with_func(|func, current| {
+            let index = func.params.len() + func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("$text_count_{index}"),
+                ty: TypeId::I64,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            let empty = func.new_block();
+            let nonempty = func.new_block();
+            let merge = func.new_block();
+            let addr = func.new_vreg();
+            let size = func.new_vreg();
+            let one = func.new_vreg();
+            let entry = func.block_mut(current).unwrap();
+            entry.instructions.push(MirInst::LocalAddr { dest: addr, local_index: index });
+            entry.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            entry.instructions.push(MirInst::Call {
+                dest: Some(size), target: CallTarget::from_name("rt_string_len"), args: vec![needle],
+            });
+            entry.terminator = Terminator::Branch { cond: size, then_block: nonempty, else_block: empty };
+
+            for id in [empty, nonempty] {
+                let result = func.new_vreg();
+                let raw = func.new_vreg();
+                let parts = func.new_vreg();
+                let block = func.block_mut(id).unwrap();
+                let inst = &mut block.instructions;
+                if id == empty {
+                    inst.push(MirInst::Call {
+                        dest: Some(raw), target: CallTarget::from_name("rt_string_char_count"), args: vec![text],
+                    });
+                    inst.push(MirInst::BinOp { dest: result, op: BinOp::Add, left: raw, right: one });
+                } else if direct {
+                    inst.push(MirInst::Call {
+                        dest: Some(result), target: CallTarget::from_name("rt_string_count"), args: vec![text, needle],
+                    });
+                } else {
+                    inst.push(MirInst::Call {
+                        dest: Some(parts), target: CallTarget::from_name("rt_string_split"), args: vec![text, needle],
+                    });
+                    inst.push(MirInst::Call {
+                        dest: Some(raw), target: CallTarget::from_name("rt_array_len"), args: vec![parts],
+                    });
+                    if free_parts {
+                        inst.push(MirInst::Call {
+                            dest: None, target: CallTarget::from_name("rt_array_free_deep"), args: vec![parts],
+                        });
+                    }
+                    inst.push(MirInst::BinOp { dest: result, op: BinOp::Sub, left: raw, right: one });
+                }
+                inst.push(MirInst::Store { addr, value: result, ty: TypeId::I64 });
+                block.terminator = Terminator::Jump(merge);
+            }
+            (current, merge, addr)
+        })?;
+        self.set_current_block(merge)?;
+        // Both arms jump here without retaining the receiver. Advance only
+        // the capture that was live in the entry block so lower_expr can
+        // release it once at the join. Never move an unrelated capture.
+        if direct && self.fresh_text_runtime_result_ok("rt_string_char_count") {
+            if let Some((_, Some((reg, block)))) = &mut self.fresh_text_receiver {
+                if *reg == text && *block == entry_id {
+                    *block = merge;
+                }
+            }
+        }
+        self.with_func(|func, current| {
+            let dest = func.new_vreg();
+            let block = func.block_mut(current).unwrap();
+            if release {
+                block.instructions.push(MirInst::Drop { value: needle, ty: TypeId::STRING });
+            }
+            block.instructions.push(MirInst::Load { dest, addr, ty: TypeId::I64 });
+            dest
+        })
     }
 
     fn builtin_method_receiver_name(&self, ty: TypeId) -> Option<&'static str> {
@@ -403,14 +863,103 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    /// Todo 1125: `receiver.method()` reads a string only this call holds
+    /// and the result cannot hold it: a builtin text query (never a user
+    /// `text.m` / UFCS function of that name, which could keep the receiver)
+    /// with a scalar result. JIT release lane only.
+    /// Todo 1125: the JIT release lane is on and no co-compiled function
+    /// (the pure-Simple runtime's `core_string.spl`, a user definition) is
+    /// named `runtime_name`, so a call emitted to it reaches the Rust runtime,
+    /// whose text results are never a string it was given. An `extern fn`
+    /// declaration of that name (`compiler.core` declares `rt_string_trim`
+    /// and `rt_string_replace`) binds to the runtime symbol itself, so it
+    /// does not refuse. Same test as the release analysis
+    /// (`BorrowSummary::shadows`), which the lowering of a text method
+    /// checks (`lower_expr`, fail closed).
+    pub(super) fn fresh_text_runtime_result_ok(&self, runtime_name: &str) -> bool {
+        self.block_array_release
+            && !self.hir_functions_by_name.contains_key(runtime_name)
+            && !self.borrow_summary.shadows(runtime_name)
+    }
+
+    pub(super) fn closure_text_borrow_runtime_available(&self) -> bool {
+        self.fresh_text_runtime_result_ok("rt_closure_new_text_borrow")
+            && self.fresh_text_runtime_result_ok("rt_closure_borrows_text")
+    }
+
+    pub(super) fn is_fresh_text_temp_receiver(
+        &self,
+        receiver: &HirExpr,
+        method: &str,
+        arg_count: usize,
+        result_ty: TypeId,
+    ) -> bool {
+        const TEXT_QUERIES: [&str; 14] = [
+            "len",
+            "length",
+            "byte_len",
+            "char_count",
+            "is_empty",
+            "contains",
+            "starts_with",
+            "ends_with",
+            "index_of",
+            "last_index_of",
+            "count",
+            "char_code_at",
+            "byte_at",
+            "hash",
+        ];
+        if !self.block_array_release {
+            return false;
+        }
+        // Todo 1125: a text-producing builtin (`trim`, `lower`, `upper`,
+        // `replace`) whose result never is its receiver. Only
+        // a hint: the receiver is dropped only when the call's own result
+        // register was confirmed (`fresh_text_call_regs`, set where the MIR
+        // emits the runtime function), so any other dispatch keeps it.
+        if result_ty == TypeId::STRING && super::array_move::is_fresh_text_method_name(method, arg_count) {
+            return receiver.ty == TypeId::STRING
+                && super::array_move::is_fresh_text_expr(receiver, Some(&self.borrow_summary), self.type_registry);
+        }
+        if !TEXT_QUERIES.contains(&method) || self.function_param_types.contains_key(method) {
+            return false;
+        }
+        let scalar_result = matches!(
+            result_ty,
+            TypeId::BOOL | TypeId::I32 | TypeId::I64 | TypeId::U32 | TypeId::U64 | TypeId::CHAR
+        );
+        let lambda_call = matches!(&receiver.kind, HirExprKind::Call { func, .. }
+            if matches!(&func.kind, HirExprKind::Local(idx) if self.fresh_text_lambdas.contains(idx)));
+        // A bare method on an erased (`any`) receiver may be bound by codegen's
+        // name-suffix scan to any linked `T.method`, which could keep it --
+        // EXCEPT the queries `is_bare_builtin_collection_method` routes to a
+        // tag-dispatching runtime builtin before any suffix scan. An untyped
+        // fresh-text lambda's `any` result is admitted for exactly those.
+        let erased_lambda_query = receiver.ty == TypeId::ANY
+            && lambda_call
+            && matches!(
+                (method, arg_count),
+                ("len" | "length" | "is_empty", 0) | ("starts_with" | "ends_with" | "index_of", 1)
+            )
+            && !self.borrow_summary.shadows(method);
+        (receiver.ty == TypeId::STRING || erased_lambda_query)
+            && scalar_result
+            && !TEXT_HASH_OWNERS
+                .iter()
+                .any(|owner| self.function_param_types.contains_key(&format!("{owner}.{method}")))
+            && (lambda_call || super::array_move::is_fresh_text_expr(receiver, Some(&self.borrow_summary), self.type_registry))
+    }
+
     pub(super) fn lower_method_call_expr(
         &mut self,
         receiver: &HirExpr,
         method: &str,
         args: &[HirExpr],
         dispatch: &DispatchMode,
+        expr_ty: TypeId,
     ) -> MirLowerResult<VReg> {
-        self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, &[])
+        self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, &[], expr_ty)
     }
 
     pub(super) fn lower_method_call_expr_with_generics(
@@ -420,6 +969,7 @@ impl<'a> MirLowerer<'a> {
         args: &[HirExpr],
         dispatch: &DispatchMode,
         generic_args: &[TypeId],
+        expr_ty: TypeId,
     ) -> MirLowerResult<VReg> {
         let receiver_local_ty: Option<TypeId> = self.recover_receiver_type(receiver);
 
@@ -624,36 +1174,7 @@ impl<'a> MirLowerer<'a> {
                 .unwrap_or(TypeId::ANY);
             let receiver_reg = self.lower_expr(receiver)?;
             let key_reg = self.lower_expr(&args[0])?;
-            let key_ty = args[0].ty;
-            let boxed_key = if key_ty == TypeId::U64 {
-                self.box_u64_runtime_value(key_reg)?
-            } else if matches!(
-                key_ty,
-                TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32
-            ) {
-                self.with_func(|func, current_block| {
-                    let boxed = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::BoxInt {
-                        dest: boxed,
-                        value: key_reg,
-                    });
-                    boxed
-                })?
-            } else if key_ty == TypeId::BOOL {
-                self.with_func(|func, current_block| {
-                    let boxed = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::Call {
-                        dest: Some(boxed),
-                        target: crate::mir::effects::CallTarget::from_name("rt_value_bool"),
-                        args: vec![key_reg],
-                    });
-                    boxed
-                })?
-            } else {
-                key_reg
-            };
+            let boxed_key = self.box_runtime_key_by_hir_type(key_reg, args[0].ty)?;
             return self.lower_dict_get_option(receiver_reg, boxed_key, value_ty);
         }
         if method == "get" && args.len() == 1 && self.receiver_is_dict(receiver, receiver_local_ty) {
@@ -669,6 +1190,73 @@ impl<'a> MirLowerer<'a> {
                 })
                 .unwrap_or(TypeId::ANY);
             return self.lower_index_expr(receiver, &args[0], value_ty);
+        }
+
+        // `xs.get(i)` on an array is decided HERE from the index's HIR type;
+        // the backends map the emitted call as-is. Their vreg type maps are
+        // lossy (a user method's i64 return, an imported fn's return), and an
+        // index that looks untyped there may be raw or tagged
+        // (doc/08_tracking/bug/llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md).
+        // - int index: `rt_at`, whose index is the RAW i64;
+        // - any other index (an untyped or lambda parameter holds a TAGGED
+        //   value): `rt_get`, index as-is.
+        // An erased receiver is decided in the dynamic-dispatch fallback
+        // below, after trait and owner dispatch found no user `get`.
+        //
+        // `xs.contains(n)` with an int needle: the elements are stored
+        // TAGGED, so the needle is boxed here by its HIR type
+        // (doc/08_tracking/bug/llvm_array_contains_needle_boxed_by_vreg_type_2026-12-09.md).
+        // Other needle types keep the generic path (the float-needle
+        // contract differs between the backends).
+        let int_needle = |ty: TypeId| {
+            matches!(
+                ty,
+                TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
+            )
+        };
+        if args.len() == 1
+            && (method == "get" || (method == "contains" && int_needle(args[0].ty)))
+            && self.receiver_is_array(receiver, receiver_local_ty)
+        {
+            let arg_ty = args[0].ty;
+            let receiver_reg = self.lower_expr(receiver)?;
+            let arg_reg = self.lower_expr(&args[0])?;
+            let (rt_name, arg_reg) = if method == "contains" {
+                ("rt_contains", self.box_runtime_key_by_hir_type(arg_reg, arg_ty)?)
+            } else if self.is_int_hir_type(arg_ty) {
+                ("rt_at", arg_reg)
+            } else {
+                ("rt_get", arg_reg)
+            };
+            return self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::effects::CallTarget::from_name(rt_name),
+                    args: vec![receiver_reg, arg_reg],
+                });
+                dest
+            });
+        }
+
+        // A typed array's set(index, value) uses the same raw-double write as
+        // indexed assignment. Boxing here would allocate a float that a packed
+        // destination immediately unboxes.
+        if let ("set", [index, item]) = (method, args) {
+            if self.is_f64_lane_array(receiver.ty) && index.ty == TypeId::I64 && item.ty == TypeId::F64 {
+                let array = self.lower_expr(receiver)?;
+                let index = self.lower_expr(index)?;
+                let value = self.lower_expr(item)?;
+                return self.with_func(|func, current| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current).unwrap().instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: crate::mir::CallTarget::from_name("rt_typed_f64_set"),
+                        args: vec![array, index, value],
+                    });
+                    dest
+                });
+            }
         }
 
         // `d.insert(k, v)` / `d.set(k, v)` on a Dict<K, V> are routed by
@@ -1170,55 +1758,25 @@ impl<'a> MirLowerer<'a> {
             });
         }
 
-        // `s.count(needle)` on a String: the interpreter
-        // (interpreter_method/string.rs "count") is
-        // `s.matches(&needle).count()` — the count of NON-OVERLAPPING
-        // occurrences of `needle` in `s`. There is no `rt_string_count`
-        // runtime symbol (confirmed absent from runtime/src/value/
-        // collections.rs and codegen/runtime_sffi.rs) and the task brief for
-        // this batch forbids adding new runtime Rust, so this expands over
-        // TWO existing runtime calls: `rt_string_split` (whose byte-split
-        // kernel, runtime/src/value/byte_kernels.rs
-        // `scalar_byte_split_ranges`, performs the SAME non-overlapping
-        // left-to-right scan Rust's `str::matches` does) and `rt_array_len`.
-        // `split(s, needle).len() - 1` equals the non-overlapping match
-        // count for any NON-EMPTY needle. Known divergence, documented not
-        // fixed: for an EMPTY needle (`s.count("")`), the interpreter's
-        // `matches("").count()` is `len+1` (chars + 1 boundary matches) but
-        // `scalar_byte_split_ranges` for an empty delimiter yields one range
-        // per char boundary INCLUDING the trailing one (`len+1` ranges), so
-        // this expansion computes `len+1 - 1 = len` — off by one from the
-        // interpreter for the empty-needle case only. Non-empty-needle
-        // callers (the overwhelmingly common case and the one this fix
-        // targets) match exactly.
+        // Empty needles match every Unicode scalar boundary, including the end.
+        // Both runtime count and split have different empty-delimiter contracts.
         if method == "count" && args.len() == 1 && receiver_local_ty.unwrap_or(receiver.ty) == TypeId::STRING {
             let receiver_reg = self.lower_expr(receiver)?;
             let needle_reg = self.lower_expr(&args[0])?;
-            return self.with_func(|func, current_block| {
-                let parts = func.new_vreg();
-                let len_raw = func.new_vreg();
-                let one = func.new_vreg();
-                let dest = func.new_vreg();
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::Call {
-                    dest: Some(parts),
-                    target: crate::mir::effects::CallTarget::from_name("rt_string_split"),
-                    args: vec![receiver_reg, needle_reg],
-                });
-                block.instructions.push(MirInst::Call {
-                    dest: Some(len_raw),
-                    target: crate::mir::effects::CallTarget::from_name("rt_array_len"),
-                    args: vec![parts],
-                });
-                block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
-                block.instructions.push(MirInst::BinOp {
-                    dest,
-                    op: BinOp::Sub,
-                    left: len_raw,
-                    right: one,
-                });
-                dest
-            });
+            let unshadowed = !self.borrow_summary.shadows("count")
+                && !TEXT_HASH_OWNERS
+                    .iter()
+                    .any(|owner| self.function_param_types.contains_key(&format!("{owner}.count")));
+            // Todo 1125: neither `rt_string_count` nor `rt_string_split` retains
+            // the needle, so a fresh text argument nothing else holds dies here.
+            let drop_needle = unshadowed
+                && needle_reg != receiver_reg
+                && self.is_owned_fresh_text(&args[0], needle_reg);
+            let direct = unshadowed && self.fresh_text_runtime_result_ok("rt_string_count");
+            let release = drop_needle
+                && self.fresh_text_runtime_result_ok("rt_string_len")
+                && (direct || self.fresh_text_runtime_result_ok("rt_string_split"));
+            return self.lower_text_count(receiver_reg, needle_reg, direct, release);
         }
 
         // `s.appended(x)` / `s.prepended(x)` on a String: the interpreter
@@ -1751,7 +2309,71 @@ impl<'a> MirLowerer<'a> {
                 _ => None,
             };
             if let Some(runtime_name) = unary_runtime {
-                return self.lower_builtin_call_expr(runtime_name, std::slice::from_ref(receiver), TypeId::STRING);
+                let dest =
+                    self.lower_builtin_call_expr(runtime_name, std::slice::from_ref(receiver), TypeId::STRING)?;
+                // Todo 1125: a fresh string or the shared "" (see
+                // `array_move::is_fresh_text_method`) -- unless a co-compiled
+                // definition of that name (the pure-Simple runtime's
+                // `core_string.spl` returns an empty receiver itself) could
+                // be what the call binds to.
+                if self.fresh_text_runtime_result_ok(runtime_name) {
+                    self.fresh_text_call_regs.insert(dest);
+                }
+                return Ok(dest);
+            }
+
+            // Todo 1125: `s.replace(a, b)` with text pattern and replacement,
+            // JIT release lane only. `rt_string_replace` always returns a
+            // string of its own for a text receiver, so the result is
+            // confirmed here instead of leaving it to codegen's by-name
+            // dispatch. Refused (old route, unconfirmed) when a co-compiled
+            // function could be what `replace` or the runtime name binds to.
+            if method == "replace"
+                && args.len() == 2
+                && args[0].ty == TypeId::STRING
+                && args[1].ty == TypeId::STRING
+                && self.fresh_text_runtime_result_ok("rt_string_replace")
+                && !self.borrow_summary.shadows("replace")
+                && !TEXT_HASH_OWNERS
+                    .iter()
+                    .any(|owner| self.function_param_types.contains_key(&format!("{owner}.replace")))
+            {
+                // Lowered in place (not through a cloned argument list): the
+                // receiver's own expression is what a fresh-receiver drop
+                // keys on (`fresh_text_receiver`).
+                let receiver_reg = self.lower_expr(receiver)?;
+                let pattern_reg = self.lower_expr(&args[0])?;
+                let replacement_reg = self.lower_expr(&args[1])?;
+                // Todo 1125: `rt_string_replace` copies pattern and
+                // replacement into the new string and retains neither.
+                let drop_pattern = pattern_reg != receiver_reg && self.is_owned_fresh_text(&args[0], pattern_reg);
+                let drop_replacement = replacement_reg != receiver_reg
+                    && replacement_reg != pattern_reg
+                    && self.is_owned_fresh_text(&args[1], replacement_reg);
+                let dest = self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: crate::mir::effects::CallTarget::from_name("rt_string_replace"),
+                        args: vec![receiver_reg, pattern_reg, replacement_reg],
+                    });
+                    if drop_pattern {
+                        block.instructions.push(MirInst::Drop {
+                            value: pattern_reg,
+                            ty: TypeId::STRING,
+                        });
+                    }
+                    if drop_replacement {
+                        block.instructions.push(MirInst::Drop {
+                            value: replacement_reg,
+                            ty: TypeId::STRING,
+                        });
+                    }
+                    dest
+                })?;
+                self.fresh_text_call_regs.insert(dest);
+                return Ok(dest);
             }
 
             // Canonical substring ABI: rt_slice_text_bytes(text, start, end, 1),
@@ -1776,6 +2398,12 @@ impl<'a> MirLowerer<'a> {
                         dest
                     })?
                 };
+                // The slice ABI takes raw byte offsets. Untyped lambda
+                // parameters carry tagged integers, just as at a declared
+                // i64 call boundary. Leave the implicit open end untouched.
+                let mut bounds = [start_reg, end_reg];
+                self.coerce_args_for_param_slots(&[TypeId::I64; 2], args, &mut bounds[..args.len()], false)?;
+                let [start_reg, end_reg] = bounds;
                 let step_reg = self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     func.block_mut(current_block)
@@ -1784,15 +2412,33 @@ impl<'a> MirLowerer<'a> {
                         .push(MirInst::ConstInt { dest, value: 1 });
                     dest
                 })?;
-                return self.with_func(|func, current_block| {
+                // Todo 1125: in the JIT release lane use the always-copying
+                // `rt_string_slice_fresh` (never returns its receiver for
+                // `substring(0)`) so the result can be owned and released like
+                // `trim` / `replace`. AOT keeps `rt_slice_text_bytes`.
+                let owned_slice = self.block_array_release
+                    && self.fresh_text_runtime_result_ok("rt_string_slice_fresh")
+                    && self.fresh_text_runtime_result_ok("rt_slice_text_bytes")
+                    && !self.borrow_summary.shadows("substring");
+                let runtime_name = if owned_slice {
+                    "rt_string_slice_fresh"
+                } else {
+                    "rt_slice_text_bytes"
+                };
+                let dest = self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
                         dest: Some(dest),
-                        target: crate::mir::effects::CallTarget::from_name("rt_slice_text_bytes"),
+                        target: crate::mir::effects::CallTarget::from_name(runtime_name),
                         args: vec![receiver_reg, start_reg, end_reg, step_reg],
                     });
                     dest
-                });
+                })?;
+                self.with_func(|func, _| func.builtin_text_slices.insert(dest))?;
+                if owned_slice {
+                    self.fresh_text_call_regs.insert(dest);
+                }
+                return Ok(dest);
             }
         }
 
@@ -1804,6 +2450,15 @@ impl<'a> MirLowerer<'a> {
         let mut arg_regs = Vec::new();
         for arg in args {
             arg_regs.push(self.lower_expr(arg)?);
+        }
+        // Integer `n.max(k)` / `n.min(k)` / `n.clamp(lo, hi)` compare RAW
+        // words, and HIR types the result as the receiver's int type. An
+        // untyped argument holds a TAGGED word, so `3.max(k)` with k = 8
+        // returned 64. Decode it to the receiver's int type first, as a call
+        // into a declared scalar parameter does.
+        if matches!(method, "max" | "min" | "clamp") && self.is_int_hir_type(receiver.ty) {
+            let params = vec![receiver.ty; args.len()];
+            self.coerce_args_for_param_slots(&params, args, &mut arg_regs, false)?;
         }
 
         // Function-valued struct field invoked with method syntax:
@@ -2266,7 +2921,7 @@ impl<'a> MirLowerer<'a> {
             }
         }
 
-        // Box the `[T].index_of(v)` needle for the SAME reason `push` boxes its
+        // Box forward and reverse array lookup needles for the SAME reason `push` boxes its
         // argument just above: array elements are stored TAG-BOXED (see the
         // array-literal lowering's BoxInt/BoxFloat), and `rt_array_index_of`
         // compares them with `rt_value_eq`. A raw native int needle can never
@@ -2275,7 +2930,10 @@ impl<'a> MirLowerer<'a> {
         // happened to work, because a string argument is already a tagged heap
         // pointer and needs no boxing. Gated on an array receiver so
         // `text.index_of(sub)` (which routes to rt_string_find) is untouched.
-        if method == "index_of" && args.len() == 1 && self.receiver_is_array(receiver, receiver_local_ty) {
+        if matches!(method, "index_of" | "last_index_of")
+            && args.len() == 1
+            && self.receiver_is_array(receiver, receiver_local_ty)
+        {
             let needle_ty = args[0].ty;
             let needs_needle_int_boxing = matches!(
                 needle_ty,
@@ -2320,6 +2978,19 @@ impl<'a> MirLowerer<'a> {
                     boxed
                 })?;
                 arg_regs[0] = boxed_arg;
+            }
+            // Typed arrays have a dedicated reverse search. Text and erased
+            // receivers continue through the receiver-dispatched method ABI.
+            if method == "last_index_of" {
+                return self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: crate::mir::effects::CallTarget::from_name("rt_array_last_index_of"),
+                        args: vec![receiver_reg, arg_regs[0]],
+                    });
+                    dest
+                });
             }
         }
 
@@ -2448,6 +3119,44 @@ impl<'a> MirLowerer<'a> {
             && args.len() == 1
             && self.receiver_is_array(receiver, receiver_local_ty)
         {
+            if method == "extend" {
+                let types = self.type_registry;
+                let element = |ty| match types.and_then(|registry| registry.get(ty)) {
+                    Some(HirType::Array { element, .. }) => Some(*element),
+                    _ => None,
+                };
+                let dst_element = element(receiver.ty).or_else(|| receiver_local_ty.and_then(element));
+                if matches!(dst_element, Some(TypeId::F32 | TypeId::F64)) {
+                    let bits = if dst_element == Some(TypeId::F32) { 32 } else { 64 };
+                    let source_element = element(args[0].ty)
+                        .or_else(|| self.recover_receiver_type(&args[0]).and_then(element));
+                    if !self.signed_word_lane && dst_element != source_element {
+                        return Err(MirLowerError::Unsupported(
+                            "floating array extend requires checked element conversion unavailable on this target".into(),
+                        ));
+                    }
+                    if self.signed_word_lane {
+                        let word_hint = match source_element {
+                            Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64) => -1,
+                            Some(TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64) => 1,
+                            _ => 0,
+                        };
+                        return self.with_func(|func, current_block| {
+                            let width = func.new_vreg();
+                            let hint = func.new_vreg();
+                            let block = func.block_mut(current_block).unwrap();
+                            block.instructions.push(MirInst::ConstInt { dest: width, value: bits });
+                            block.instructions.push(MirInst::ConstInt { dest: hint, value: word_hint });
+                            block.instructions.push(MirInst::Call {
+                                dest: None,
+                                target: crate::mir::effects::CallTarget::from_name("rt_float_array_extend"),
+                                args: vec![receiver_reg, arg_regs[0], width, hint],
+                            });
+                            receiver_reg
+                        });
+                    }
+                }
+            }
             return self.with_func(|func, current_block| {
                 let count = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
@@ -2507,11 +3216,11 @@ impl<'a> MirLowerer<'a> {
             if receiver.ty == TypeId::CHAR {
                 return self.emit_to_string(receiver_reg, TypeId::CHAR);
             }
-            if receiver.ty == TypeId::U64 || receiver.ty == TypeId::I64 {
-                let raw_fn = if receiver.ty == TypeId::U64 {
-                    "rt_raw_u64_to_string"
-                } else {
-                    "rt_raw_i64_to_string"
+            if matches!(receiver.ty, TypeId::U64 | TypeId::I64 | TypeId::F32) {
+                let raw_fn = match receiver.ty {
+                    TypeId::U64 => "rt_raw_u64_to_string",
+                    TypeId::F32 => "rt_raw_f32_to_string",
+                    _ => "rt_raw_i64_to_string",
                 };
                 return self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
@@ -2535,7 +3244,7 @@ impl<'a> MirLowerer<'a> {
                     | TypeId::U32
                     | TypeId::U64
             );
-            let needs_float_boxing = matches!(receiver.ty, TypeId::F32 | TypeId::F64);
+            let needs_float_boxing = receiver.ty == TypeId::F64;
             let needs_bool_boxing = receiver.ty == TypeId::BOOL;
             if needs_bool_boxing {
                 receiver_reg = self.with_func(|func, current_block| {
@@ -2972,6 +3681,62 @@ impl<'a> MirLowerer<'a> {
                             method, vtable_slot
                         );
                     }
+                    // The trait was found by NAME for a receiver of unknown
+                    // type. An object of a class that declares its own
+                    // `method` without implementing that trait carries no
+                    // vtable, and a builtin collection (array/dict/tuple/text)
+                    // has `rt_struct_type_id == 0` and no vtable either:
+                    // - `actual_id == 0` for a builtin-collection name goes to
+                    //   the collection fallback (`rt_get`+`rt_unwrap_or_self`,
+                    //   `rt_contains`, etc.);
+                    // - `actual_id != 0` tests each non-implementing owner and
+                    //   only misses take the vtable call (trait implementers).
+                    // When HIR typed the unannotated call `TypeId::ANY`, every
+                    // non-implementing owner joins the chain regardless of its
+                    // return type and the vtable result is boxed into `ANY`
+                    // (doc/08_tracking/bug/erased_receiver_collection_method_gaps_2026-12-09.md).
+                    let is_erased_trait_fallback = recv_type_name.is_none() && declared_dispatch.is_none();
+                    let chain_result_ty = if is_erased_trait_fallback && expr_ty == TypeId::ANY {
+                        TypeId::ANY
+                    } else {
+                        return_type
+                    };
+                    let erased_chain = if is_erased_trait_fallback {
+                        let implementers: Vec<String> = self
+                            .dependency_graph
+                            .get_implementations(&trait_name)
+                            .map(|impls| impls.to_vec())
+                            .unwrap_or_default();
+                        let owners: Vec<(String, i64)> = self
+                            .erased_receiver_method_owners(method, args.len(), |owner| {
+                                implementers.iter().any(|i| i == owner)
+                            })
+                            .into_iter()
+                            .filter(|(func_name, _)| {
+                                chain_result_ty == TypeId::ANY
+                                    || self
+                                        .hir_functions_by_name
+                                        .get(func_name)
+                                        .is_some_and(|f| f.return_type == return_type)
+                            })
+                            .collect();
+                        let untyped_collection =
+                            crate::codegen::instr::closures_structs::is_bare_builtin_collection_method(
+                                method,
+                                args.len(),
+                            )
+                            .then_some(method);
+                        self.lower_erased_receiver_owner_chain(
+                            receiver_reg,
+                            args,
+                            &arg_regs,
+                            &owners,
+                            chain_result_ty,
+                            untyped_collection,
+                        )?
+                    } else {
+                        None
+                    };
                     self.coerce_args_for_param_slots(&param_types, args, &mut arg_regs, false)?;
                     let dest = self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
@@ -2987,8 +3752,69 @@ impl<'a> MirLowerer<'a> {
                         });
                         dest
                     })?;
-                    Ok(dest)
+                    let vtable_val = self.convert_erased_chain_value(dest, return_type, chain_result_ty)?;
+                    self.finish_erased_receiver_owner_chain(erased_chain, vtable_val, chain_result_ty)
                 } else {
+                    // No trait or owner claimed this call on an erased
+                    // (`ANY`) receiver: test registered user-class owners
+                    // first before falling back to the builtin collection
+                    // runtime (`rt_get` + `rt_unwrap_or_self`, `rt_contains`,
+                    // `rt_find`, ...) or bare static dispatch
+                    // (doc/08_tracking/bug/erased_receiver_collection_method_gaps_2026-12-09.md).
+                    let is_erased_unknown =
+                        recv_type_name.is_none() && receiver_local_ty.unwrap_or(receiver.ty) == TypeId::ANY;
+                    if func_name == "get" && args.len() == 1 && is_erased_unknown {
+                        let owners = self.erased_receiver_method_owners(method, args.len(), |_| false);
+                        let erased_chain = self.lower_erased_receiver_owner_chain(
+                            receiver_reg,
+                            args,
+                            &arg_regs,
+                            &owners,
+                            TypeId::ANY,
+                            None,
+                        )?;
+                        let dest = self.lower_erased_collection_fallback(
+                            receiver_reg,
+                            "get",
+                            args,
+                            &arg_regs,
+                            TypeId::ANY,
+                        )?;
+                        return self.finish_erased_receiver_owner_chain(erased_chain, dest, TypeId::ANY);
+                    }
+                    if is_erased_unknown {
+                        let chain_result_ty = expr_ty;
+                        let owners: Vec<(String, i64)> = self
+                            .erased_receiver_method_owners(method, args.len(), |_| false)
+                            .into_iter()
+                            .filter(|(owner_fn, _)| {
+                                chain_result_ty == TypeId::ANY
+                                    || chain_result_ty == TypeId::VOID
+                                    || self
+                                        .hir_functions_by_name
+                                        .get(owner_fn)
+                                        .is_some_and(|f| f.return_type == chain_result_ty)
+                            })
+                            .collect();
+                        if !owners.is_empty() {
+                            let erased_chain = self.lower_erased_receiver_owner_chain(
+                                receiver_reg,
+                                args,
+                                &arg_regs,
+                                &owners,
+                                chain_result_ty,
+                                None,
+                            )?;
+                            let fb_val = self.lower_erased_collection_fallback(
+                                receiver_reg,
+                                &func_name,
+                                args,
+                                &arg_regs,
+                                chain_result_ty,
+                            )?;
+                            return self.finish_erased_receiver_owner_chain(erased_chain, fb_val, chain_result_ty);
+                        }
+                    }
                     self.box_method_args_for_any_params(&func_name, args, &mut arg_regs)?;
                     // Fallback: not a registered trait method — use static dispatch
                     let plain_name = func_name.clone();
@@ -3101,15 +3927,15 @@ mod enum_discriminant_abi_tests {
     /// The builtin Result/Option discriminants now AGREE with the MIR `.spl`
     /// lowering's DECLARED ORDINAL (`Ok`/`Some` = 0, `Err`/`None` = 1), closing
     /// enum_discriminant_convention_split_hashed_seed_vs_positional_pure_simple_2026-08-08.
-    /// User variants remain name-derived in the seed (no enum order at every
-    /// lowering site) and must never alias the builtin slots.
+    /// Only an unregistered variant uses the hash fallback. Ordinary names
+    /// like Circle may already have a declared ordinal in the shared registry.
     #[test]
     fn seed_builtin_discriminants_are_the_declared_ordinal() {
         assert_eq!(MirLowerer::enum_variant_discriminant("Ok"), 0);
         assert_eq!(MirLowerer::enum_variant_discriminant("Err"), 1);
         assert_eq!(MirLowerer::enum_variant_discriminant("Some"), 0);
         assert_eq!(MirLowerer::enum_variant_discriminant("None"), 1);
-        assert!(MirLowerer::enum_variant_discriminant("Circle") > 1);
+        assert!(MirLowerer::enum_variant_discriminant("UnregisteredSeedOrdinalProbe") > 1);
     }
 }
 

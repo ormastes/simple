@@ -1,0 +1,38 @@
+# Client for pipe_lane_xproc_spec: `<root> <daemon> <tag>`. Pings the owner three times through
+# broker_call and once through the raw socket lane; writes the outcome to <root>/client-<tag>.out.
+use std.io_runtime.{get_args, file_write}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use app.debug_broker.transport.{broker_config, broker_call, broker_dir}
+use app.debug_broker.protocol_v1.{broker_request_v1, BrokerStatusV1, request_encode}
+use app.debug_broker.lane.{IpcLaneV1, ipc_lane_transport_for}
+use app.debug_broker.sock_lane.{broker_sock_call}
+use std.nogc_sync_mut.daemon_sdk.protocol.{daemon_request_to_text, daemon_response_from_text}
+
+fn ping(daemon: text, id: text):
+    broker_request_v1(id, "ping", daemon, "", 0, "", 0, 0, 0, debug_wire_v1(id, "", "control", "debug", "ping", "text", ""))
+
+fn main():
+    val a = get_args()
+    val n = a.len()
+    val root = a[n - 3]
+    val daemon = a[n - 2]
+    val tag = a[n - 1]
+    val out = "{root}/client-{tag}.out"
+    val t = ipc_lane_transport_for(broker_dir(root, daemon))
+    match t.lane:
+        case IpcLaneV1.File:
+            file_write(out, "LANE file {t.reason}")
+            return
+        case IpcLaneV1.Socket: pass
+    val cfg = broker_config(root, daemon)
+    var ok = 0
+    for i in 0..3:
+        val r = broker_call(cfg, ping(daemon, "xp-{tag}-{i}"), 30000)
+        match r.status:
+            case BrokerStatusV1.Ok: ok = ok + 1
+            case _: pass
+    val raw = broker_sock_call(t.endpoint, daemon_request_to_text(request_encode(ping(daemon, "xp-{tag}-raw"))), 30000)
+    val back = daemon_response_from_text(raw.reply ?? "")
+    file_write(out, "PIPE OK {ok} RAW {back.request_id}")
+
+main()

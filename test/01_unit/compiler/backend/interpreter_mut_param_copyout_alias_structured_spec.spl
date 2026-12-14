@@ -1,0 +1,35 @@
+# Aliased mut array parameters must merge append and slot-edit forks even when
+# their elements are dictionaries, value structs, or class handles.
+#
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_compare.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn mcas_run(src: text) -> text:
+    val module = parse_full_frontend(src, "mcas_main.spl", "mcas_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("mcas_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter: aliased mut arrays with structured elements":
+    it "merges pushes through aliases of an array of structs":
+        expect(mcas_run("struct P:\n    x: i64\n\nfn pb(mut a: [P], mut b: [P]):\n    a.push(P(x: 7))\n    b.push(P(x: 8))\n\nfn main() -> i64:\n    var z = [P(x: 1)]\n    pb(z, z)\n    z.len() * 100 + z[1].x * 10 + z[2].x\n")).to_equal("int:378")
+
+    it "merges pushes through aliases of an array of class handles":
+        expect(mcas_run("class P:\n    x: i64\n\nfn pb(mut a: [P], mut b: [P]):\n    a.push(P(x: 7))\n    b.push(P(x: 8))\n\nfn main() -> i64:\n    var z = [P(x: 1)]\n    pb(z, z)\n    z.len() * 100 + z[1].x * 10 + z[2].x\n")).to_equal("int:378")
+
+    it "merges a slot edit with a push through aliases of an array of dicts":
+        expect(mcas_run("fn pb(mut a: [{{text: i64}}], mut b: [{{text: i64}}]):\n    a[0] = {{\"v\": 7}}\n    b.push({{\"v\": 8}})\n\nfn main() -> i64:\n    var z = [{{\"v\": 1}}]\n    pb(z, z)\n    z.len() * 100 + z[0][\"v\"] * 10 + z[1][\"v\"]\n")).to_equal("int:278")

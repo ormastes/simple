@@ -828,3 +828,42 @@ fn lambda_parameter_shadowing_global_stays_local() {
 
     assert_eq!(evaluate_loaded(&main_path), 420);
 }
+
+#[test]
+fn empty_lambdas_capture_math_variables_for_both_spellings() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    for spelling in [r"\:", r"\():", r"\ *:"] {
+        let source = format!(
+            "fn scope(x: i64, i: i64) -> i64:\n    val calc = {spelling} m{{sum(i, 1..2) (x + i)}}\n    return calc()\n\nfn main() -> i32:\n    return scope(4, 77)\n"
+        );
+        fs::write(&main_path, source).unwrap();
+        assert_eq!(evaluate_loaded(&main_path), 11, "{spelling}");
+    }
+}
+
+#[test]
+fn empty_lambdas_capture_macro_arguments_for_both_spellings() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    for spelling in [r"\:", r"\():", r"\ *:"] {
+        let source = format!(
+            "fn scope(x: i64) -> i64:\n    val make = {spelling} vec!(x + 2)\n    return make()[0]\n\nfn main() -> i32:\n    return scope(5)\n"
+        );
+        fs::write(&main_path, source).unwrap();
+        assert_eq!(evaluate_loaded(&main_path), 7, "{spelling}");
+    }
+}
+
+#[test]
+fn empty_lambdas_capture_i18n_bindings_for_both_spellings() {
+    let dir = tempdir().unwrap();
+    let main_path = dir.path().join("main.spl");
+    for spelling in [r"\:", r"\():", r"\ *:"] {
+        let source = format!(
+            "fn scope(name: text) -> i32:\n    val greet = {spelling} Greet_\"Hi {{u}}\"{{u: name}}\n    if greet() == \"Hi Ada\":\n        return 1\n    return 0\n\nfn main() -> i32:\n    return scope(\"Ada\")\n"
+        );
+        fs::write(&main_path, source).unwrap();
+        assert_eq!(evaluate_loaded(&main_path), 1, "{spelling}");
+    }
+}

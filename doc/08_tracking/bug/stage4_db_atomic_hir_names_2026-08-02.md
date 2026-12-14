@@ -1,4 +1,6 @@
 # Stage4 atomic-database HIR names
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Resolved 2026-11-25 — HIR-names fix verified; Windows lock-read divergence fixed
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

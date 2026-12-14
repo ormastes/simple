@@ -277,3 +277,49 @@ fn impl_less_trait_receiver_binds_the_only_conforming_class() {
     );
     assert_eq!(one, vec!["Full.provider_identity".to_string()]);
 }
+
+/// `var i = 1; i += k` with an untyped parameter `k: Any`: compound assignment
+/// desugars to `i = i + k`, whose RHS `i + k` lowers to `rt_any_add` returning
+/// a tagged RuntimeValue. The synthesized Binary HIR node must stay `TypeId::ANY`
+/// so `Assign` emits `UnboxInt` before storing back into raw `i: i64`.
+#[test]
+fn compound_add_assign_untyped_rhs_unboxes_before_store() {
+    let source = "fn u_addassign(k: any) -> i64:\n    var i = 1\n    i += k\n    return i\n";
+    let insts = instructions_of(source, "u_addassign");
+    let has_any_add = insts.iter().any(|inst| match inst {
+        MirInst::Call { target, .. } => target.name() == "rt_any_add",
+        _ => false,
+    });
+    let has_unbox_int = insts
+        .iter()
+        .any(|inst| matches!(inst, MirInst::UnboxInt { .. }));
+    assert!(has_any_add, "expected rt_any_add in compound assign MIR: {insts:?}");
+    assert!(
+        has_unbox_int,
+        "expected UnboxInt after rt_any_add before storing into typed i64 local: {insts:?}"
+    );
+}
+
+#[test]
+fn arithmetic_operand_releases_use_creation_tokens() {
+    let insts = instructions_of("fn h(x: any, y: any) -> any:\n    return (x * 0.5) + (y * 0.25)\n", "h");
+    let mut tokens = Vec::new();
+    for pair in insts.windows(2) {
+        let produced = match &pair[0] {
+            MirInst::BoxFloat { dest, .. } => Some(*dest),
+            MirInst::Call { dest, target, .. } if target.name() == "rt_any_mul" => *dest,
+            _ => None,
+        };
+        if let (Some(reg), MirInst::Call { dest: Some(token), target, args }) = (produced, &pair[1]) {
+            if target.name() == "rt_float_unscoped_token" && args.as_slice() == [reg] {
+                tokens.push(*token);
+            }
+        }
+    }
+    assert_eq!(tokens.len(), 4, "{insts:?}");
+    let frees = calls_to(&insts, "rt_float_release_fresh");
+    assert_eq!(frees.len(), tokens.len());
+    for token in tokens {
+        assert_eq!(frees.iter().filter(|args| args.as_slice() == [token]).count(), 1);
+    }
+}

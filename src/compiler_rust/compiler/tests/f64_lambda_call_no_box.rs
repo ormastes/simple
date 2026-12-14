@@ -359,3 +359,49 @@ fn main() -> i64:
         assert!(!err.contains("panic"), "`{call}` panicked the compiler: {err}");
     }
 }
+
+/// todo 1122: an integer variable passed to an `f64` closure parameter must be
+/// numerically converted (`fcvt_from_sint`), not bit-reinterpreted as a subnormal
+/// float, on both the raw lambda fast path and the boxed closure door.
+#[test]
+fn i64_variable_passed_to_f64_closure_param_converts_numerically() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let reassigned = "fn b(c: bool) -> f64:
+    var f: fn(f64) -> f64 = \\x: x * 2.0
+    if c:
+        f = \\x: x * 3.0
+    val i = 7
+    f(i)
+
+fn main() -> i64:
+    if b(true) == 21.0 and b(false) == 14.0:
+        return 1
+    0
+";
+    let boxed_param = "fn apply(f: fn(f64) -> f64, i: i64) -> f64:
+    f(i)
+
+fn main() -> i64:
+    val f: fn(f64) -> f64 = \\x: x * 3.0
+    if apply(f, 7) == 21.0:
+        return 1
+    0
+";
+    let narrow_int = "fn b(c: bool, n: i32) -> f64:
+    var f: fn(f64) -> f64 = \\x: x * 2.0
+    if c:
+        f = \\x: x * 3.0
+    f(n)
+
+fn main() -> i64:
+    val n: i32 = -5
+    if b(true, n) == -15.0 and b(false, n) == -10.0:
+        return 1
+    0
+";
+    check_both(&[
+        ("reassigned fn(f64) -> f64 with i64 var", reassigned, 1),
+        ("boxed-door fn(f64) -> f64 param with i64 var", boxed_param, 1),
+        ("reassigned fn(f64) -> f64 with i32 var", narrow_int, 1),
+    ]);
+}

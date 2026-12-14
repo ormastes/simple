@@ -1,7 +1,19 @@
 # Secret files are created world/group-readable, then narrowed — no write-with-mode primitive
 
-Status: OPEN (P2)
-Status re-verified 2026-08-17 by source inspection (triage shard 00).
+Status: FIXED (P2), Linux native regression verified 2026-12-12.
+
+The November triage below followed the generic file writer. The credential
+store uses `rt_file_atomic_write_mode` with `KEY_FILE_MODE = 0o600`.
+Both the native C implementation and the Rust file operations owner create
+the explicit-mode staging file with private permissions on POSIX.
+
+Run `sh scripts/check/check-runtime-file-copy-mode.shs` on Linux. The
+credential probe checks the same inode before writing, immediately before
+rename, and after publication for both creation and replacement under umask
+zero. A local mutation that created the file with 0666 failed the first
+assertion even though the later chmod still ran in the original code.
+This run exercised the native C owner. The Simple and Windows coverage
+described below is historical.
 
 - **Filed:** 2026-08-08
 - **Severity:** MED (residual after the 0600 chmod landed)

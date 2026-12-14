@@ -208,3 +208,9 @@ front-end-cache and compiler lanes as this record already states.
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with the recorded triage: BLOCKED-needs-grant for the driver_entry_import_scan_cost_spec rerun (930 s spec budget, was SIGTERMed at 897.5 s on a loaded host — inconclusive, not a failure). Residue items (path-keyed memo, ~14 s BFS body) remain owned by the front-end-cache/compiler lanes as the record states. No in-lane change.
+
+## Triage 2026-12-11 (subsystem plan 4 bootstrap-gated, a10fa9d4/sub4, base release/1.0.0 9646b50035e)
+
+Verdict: **blocked:quiet-host-930s-spec**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
+
+Artifact needed to settle this record: a quiet host and a pure-Simple `bin/simple` to run `driver_entry_import_scan_cost_spec.spl` with a budget over 930 s. A concurrent bootstrap made this host unquiet.

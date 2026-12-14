@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn rt_struct_alloc(size: i64) -> *mut u8;
     fn rt_struct_alloc_typed(size: i64, type_id: i64) -> *mut u8;
     fn rt_struct_check_type(value: i64, expected_type_id: i64) -> i8;
+    fn rt_struct_type_id(value: i64) -> i64;
 }
 
 #[cfg(feature = "runtime-symbol-table")]
@@ -43,6 +44,7 @@ fn static_runtime_symbol_entries() -> &'static [simple_runtime_abi::RuntimeSymbo
                 ("rt_struct_alloc", rt_struct_alloc as *const u8),
                 ("rt_struct_alloc_typed", rt_struct_alloc_typed as *const u8),
                 ("rt_struct_check_type", rt_struct_check_type as *const u8),
+                ("rt_struct_type_id", rt_struct_type_id as *const u8),
             ] {
                 if !entries.iter().any(|entry| entry.name == name) {
                     entries.push(simple_runtime_abi::RuntimeSymbolEntry::new(name, ptr));
@@ -183,6 +185,13 @@ static SIMPLE_KEEP_RT_RAW_U64_TO_STRING: extern "C" fn(i64) -> RuntimeValue = va
 #[cfg(feature = "runtime-symbol-table")]
 #[used]
 static SIMPLE_KEEP_RT_RAW_F32_TO_STRING: extern "C" fn(f64) -> RuntimeValue = value::rt_raw_f32_to_string;
+#[cfg(feature = "runtime-symbol-table")]
+#[used]
+static SIMPLE_KEEP_RT_STRING_SLICE_FRESH: extern "C" fn(RuntimeValue, i64, i64, i64) -> RuntimeValue =
+    value::rt_string_slice_fresh;
+#[cfg(feature = "runtime-symbol-table")]
+#[used]
+static SIMPLE_KEEP_RT_STRING_COUNT: extern "C" fn(RuntimeValue, RuntimeValue) -> i64 = value::rt_string_count;
 #[cfg(feature = "runtime-symbol-table")]
 #[used]
 static SIMPLE_KEEP_RT_RAW_I64_TO_STRING: extern "C" fn(i64) -> RuntimeValue = value::rt_raw_i64_to_string;
@@ -678,6 +687,36 @@ fn runtime_symbol_table_signature_contracts_resolve_exact_providers() {
 
 #[cfg(all(test, feature = "runtime-symbol-table"))]
 #[test]
+fn runtime_symbol_table_crypto_v2_contracts_resolve_exact_providers() {
+    for (name, expected) in [
+        (
+            "rt_tls13_aes256_gcm_encrypt",
+            value::rt_tls13_aes256_gcm_encrypt as *const u8,
+        ),
+        (
+            "rt_tls13_aes256_gcm_decrypt",
+            value::rt_tls13_aes256_gcm_decrypt as *const u8,
+        ),
+        (
+            "rt_ssh_aes256_gcm_decrypt_packet_v2",
+            value::rt_ssh_aes256_gcm_decrypt_packet_v2 as *const u8,
+        ),
+        (
+            "rt_ed25519_verify_checked",
+            value::sffi::signature::rt_ed25519_verify_checked as *const u8,
+        ),
+    ] {
+        let actual = RUNTIME_SYMBOL_ENTRIES
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} provider must be registered"))
+            .ptr;
+        assert_eq!(actual, expected, "{name} resolved to a different provider");
+    }
+}
+
+#[cfg(all(test, feature = "runtime-symbol-table"))]
+#[test]
 fn runtime_symbol_table_file_lock_contracts_resolve_exact_providers() {
     for (name, expected) in [
         ("rt_file_lock", value::sffi::file_io::rt_file_lock as *const u8),
@@ -1038,10 +1077,14 @@ pub use value::{
     rt_channel_send,
     rt_channel_try_recv,
     // Closure operations
+    rt_closure_borrows_text, rt_closure_new_text_borrow, rt_closure_boundary_facts,
     rt_closure_func_ptr,
+    rt_closure_set_boundary_facts,
     rt_closure_get_capture,
     rt_closure_new,
     rt_closure_release,
+    rt_closure_release_fresh,
+    rt_closure_unscoped,
     rt_closure_retain,
     rt_closure_set_capture,
     // Dict operations
@@ -1067,14 +1110,24 @@ pub use value::{
     rt_enum_new_none,
     rt_is_none_variant,
     rt_enum_register_name,
+    rt_enum_register_raw_f64_payload,
     rt_enum_register_renderer,
     rt_enum_payload,
     rt_enum_box_free,
+    rt_option_release_local,
     rt_enum_release_fresh,
     rt_float_release_fresh,
+    rt_float_release_fresh_unless_returned,
+    rt_float_unscoped_token,
     rt_option_float_bits,
     rt_option_float_pack,
     rt_option_float_tag,
+    rt_option_float_tagged,
+    rt_float_option_release_word,
+    rt_box_flat_i64_option_for_any,
+    rt_box_flat_bool_option_for_any,
+    rt_box_flat_f64_option_for_any,
+    rt_box_tagged_option_for_any,
     rt_free,
     // Memory operations (raw pointer)
     rt_memcpy,
@@ -1113,10 +1166,12 @@ pub use value::{
     rt_typed_words_byte_write_trap,
     rt_trap_index_oob,
     rt_trap_div_zero,
+    rt_trap_negative_exponent,
     rt_array_new_with_cap_f64,
     rt_typed_f64_at,
     rt_typed_f64_push,
     rt_typed_f64_set,
+    rt_float_array_extend, rt_float_array_numeric_input,
     rt_typed_f64_store_type_trap,
     rt_for_iterable,
     rt_index_get,
@@ -1145,6 +1200,8 @@ pub use value::{
     rt_shared_release,
     rt_slice,
     rt_slice_text_bytes,
+    rt_string_count,
+    rt_string_slice_fresh,
     // String operations
     rt_any_add,
     rt_tagged_add,

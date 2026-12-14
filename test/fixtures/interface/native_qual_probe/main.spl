@@ -1,0 +1,146 @@
+# reason: native qualification probe reports measured latency, counts, and negative-control exit codes
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Stage-2 Native Qualification Probe for Conceptual Interface SDN/SSpec/Config Carbon.
+# Compiled with admitted Stage-2 pure-Simple compiler; supports `--deliberate-red`.
+
+use std.sffi.cli_args.{cli_get_args}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.lossless_patch_v1.{
+    sdn_patch_set_scalar_v1, sdn_lossless_preview_v1, sdn_lossless_plan_v1,
+    sdn_lossless_apply_fenced_v1
+}
+use std.common.structural.cid_sdn_codec_v1.{cid_decode_bundle_sdn_v1, cid_validate_bundle_v1}
+use std.common.structural.cid_sync_v1.{CidSyncDirectionV1, cid_plan_sync_v1, cid_apply_sync_plan_transactional_v1}
+use std.common.structural.cid_config_runtime_v1.{
+    CidConfigGroupRuntimeV1, ConfigAuthorityLockV1, ConfigLayerInputV1,
+    ConfigPrecedenceLayerV1, ConfigAcquireIntentV1
+}
+use std.common.structural.cid_help_catalog_v1.{
+    HelpScenarioEntryV1, CidVerificationReceiptV1, cid_bundle_digest_v1,
+    cid_build_help_catalog_v1, help_render_cli_short_v1,
+    help_render_f1_context_v1, help_catalog_search_v1
+}
+use std.common.structural.cid_trace_verify_v1.{
+    cid_verification_state_name_v1, cid_rollup_state_names_v1,
+    cid_parse_allow_line_v1, cid_evaluate_traceability_v1
+}
+use std.common.ui.access_cli_grammar.{
+    AccessResult, ACCESS_OUTPUT_SDN, access_output_mode_is_valid, access_render_sdn
+}
+use std.common.ui.access_source.{ui_access_source_meta_empty, ui_access_adapter_target_for_snapshot}
+use std.common.ui.access_adapter.{ui_access_adapter_registry_new}
+
+fn _fail(msg: text) -> i64:
+    print "FAIL: " + msg
+    1
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.contains("--deliberate-red"):
+        print "FAIL: deliberate negative-control trigger"
+        return 1
+
+    # 1. Lossless SDN Patch
+    val sdn_src = "# comment\nschema: \"simple.config/v1\"\nexec:\n  jobs: 4  # keep\n"
+    val patched = sdn_lossless_preview_v1(sdn_src, [sdn_patch_set_scalar_v1("exec.jobs", "8")]).unwrap()
+    if not patched.contains("# comment") or not patched.contains("# keep") or not patched.contains("jobs: 8"):
+        return _fail("lossless_patch_comment_loss")
+    val noop = sdn_lossless_preview_v1(sdn_src, [sdn_patch_set_scalar_v1("exec.jobs", "4")]).unwrap()
+    if noop != sdn_src:
+        return _fail("lossless_patch_noop_changed_bytes")
+
+    # 2. Validate all 5 pilot directories
+    val pilots = ["build", "caret_messaging", "scv_config", "office_calc", "t32"]
+    var pilot_count: i64 = 0
+    for p in pilots:
+        val dir = "config/interface/pilots/" + p
+        val cid_s = file_read(dir + "/app.interface.sdn")
+        val cli_s = if p == "office_calc" or p == "caret_messaging": "" else: file_read(dir + "/cli.interface.sdn")
+        val ui_s = if p == "caret_messaging" or p == "scv_config": "" else: file_read(dir + "/ui.interface.sdn")
+        val cfg_s = if p == "office_calc" or p == "t32": "" else: file_read(dir + "/config.schema.sdn")
+        val b = cid_decode_bundle_sdn_v1(cid_s, cli_s, ui_s, cfg_s).unwrap()
+        if not cid_validate_bundle_v1(b).is_ok():
+            return _fail("pilot_validation_failed:" + p)
+        pilot_count = pilot_count + 1
+
+    # 3. Config Single-Flight (100 callers -> 1 load) & Redaction
+    val b_dir = "config/interface/pilots/caret_messaging"
+    val c_bundle = cid_decode_bundle_sdn_v1(
+        file_read(b_dir + "/app.interface.sdn"), "", "", file_read(b_dir + "/config.schema.sdn")
+    ).unwrap()
+    var rt = CidConfigGroupRuntimeV1.new(c_bundle, [])
+    match rt.begin_acquire_group("caret.messaging"):
+        case ConfigAcquireIntentV1.ShouldLoad(_): pass
+        case _: return _fail("expected_leader_load")
+    var w: i64 = 0
+    while w < 99:
+        match rt.begin_acquire_group("caret.messaging"):
+            case ConfigAcquireIntentV1.JoinInFlight(_): pass
+            case _: return _fail("expected_join_inflight")
+        w = w + 1
+    if rt.physical_load_count("caret.messaging") != 1:
+        return _fail("single_flight_load_count_not_1")
+
+    # 4. UI Access SDN + Adapter Registry
+    if not access_output_mode_is_valid(ACCESS_OUTPUT_SDN):
+        return _fail("access_output_sdn_invalid")
+    val ares = AccessResult.scalar_titled("Calc", "42")
+    val asdn = access_render_sdn(ares)
+    if not asdn.contains("simple.access/v1"):
+        return _fail("access_render_sdn_missing_schema")
+    var reg = ui_access_adapter_registry_new()
+    val tgt = ui_access_adapter_target_for_snapshot(ui_access_source_meta_empty("calc", "calc-1"), "tui", "main")
+    val missing_env = reg.adapt(tgt)
+    if missing_env.issues.len() == 0:
+        return _fail("unregistered_adapter_must_report_issue")
+    reg.register_target(tgt, "tui", "calc_adapter", true)
+    val ok_env = reg.adapt(tgt)
+    if ok_env.issues.len() != 0 or ok_env.snapshot.nodes.len() == 0:
+        return _fail("registered_adapter_must_emit_nodes")
+
+    # 5. Microbenchmark Help Lookup & Search (§10.1 Guardrails)
+    val build_b = cid_decode_bundle_sdn_v1(
+        file_read("config/interface/pilots/build/app.interface.sdn"),
+        file_read("config/interface/pilots/build/cli.interface.sdn"),
+        file_read("config/interface/pilots/build/ui.interface.sdn"),
+        file_read("config/interface/pilots/build/config.schema.sdn")
+    ).unwrap()
+    val sha = cid_bundle_digest_v1(build_b)
+    val sc = HelpScenarioEntryV1(
+        topic_id: "help.cli.build.jobs",
+        interface_id: "simple.build.jobs",
+        targets: ["cli"],
+        req_ids: ["REQ-CID-014"],
+        manual_section: "simple.build",
+        title: "Parallel build jobs",
+        steps: ["Run simple build --jobs 4"],
+        captures: ["exec"],
+        public_example: true,
+        spec_path: "spec.spl",
+        spec_sha256: sha
+    )
+    val rcpt = CidVerificationReceiptV1(
+        receipt_id: "r1", topic_id: "help.cli.build.jobs", spec_path: "spec.spl",
+        spec_sha256: sha, contract_sha256: sha, binary_sha256: "stage2",
+        target: "cli", outcome: "passed", captured_artifacts: ["exec"]
+    )
+    val catalog = cid_build_help_catalog_v1(build_b, [sc], [rcpt])
+    val t0 = time_now_unix_micros()
+    val short_h = help_render_cli_short_v1(catalog, "help.cli.build.jobs")
+    val f1_h = help_render_f1_context_v1(catalog, "ide.build.jobs")
+    val found_h = help_catalog_search_v1(catalog, "jobs")
+    val dt_us = time_now_unix_micros() - t0
+    if short_h == "" or f1_h == "" or found_h.len() == 0:
+        return _fail("help_catalog_render_empty")
+
+    # 6. 8-State Traceability & Scoped Expiry Check
+    val sup = cid_parse_allow_line_v1("# @allow(IFTR003) subject=ide.build.jobs reason=\"demo\" issue=H-1 owner=ui until=2027-01-01", "ui.sdn:1").unwrap()
+    val trep = cid_evaluate_traceability_v1(build_b, catalog, [rcpt], [sup], "2026-12-10", 0)
+    if cid_verification_state_name_v1(cid_rollup_state_names_v1(["verified", "planned"])) != "planned":
+        return _fail("eight_state_rollup_failed")
+
+    print "PASS cid_native_qual_probe pilots=" + pilot_count.to_text() + " loads=" + rt.physical_load_count("caret.messaging").to_text() + " trace_unver=" + trep.unverified_count.to_text() + " help_us=" + dt_us.to_text()
+    0

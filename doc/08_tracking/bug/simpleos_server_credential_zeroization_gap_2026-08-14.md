@@ -1,4 +1,6 @@
 # SimpleOS server credential zeroization gap
+
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
 ## 2026-09-16 ledger triage
 
 At the 2026-09-16 bug-ledger normalization pass, the body held no resolution

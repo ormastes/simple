@@ -4,6 +4,7 @@
 # Tracks file fingerprints, dependency relationships, and provides
 # a build cache with integrity checking.
 
+use compiler.backend.simple_core_runtime_archive.{hosted_simple_core_archive_v1, hosted_simple_core_bundle_v1, hosted_simple_core_family_owner_v1}
 use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
 use std.io_runtime.{file_read_nullable}
 @when(os="linux"):
@@ -33,10 +34,8 @@ fn _incremental_shadow_record_v1(source: text, dependencies: [text], outputs: [t
 fn _incremental_shadow_finish_v1():
     pass_do_nothing
 @end
-use std.nogc_sync_mut.io_runtime.{cwd, dir_create_all, dir_list_optional}
-use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
-use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
-    transient_scope_end, transient_promote, transient_session_heap_live_v1}
+use std.io_runtime.{cwd, dir_create_all, dir_list_optional}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote, transient_session_heap_live_v1}
 use std.nogc_sync_mut.io.process_ops.{eprint, process_runtime_is_aot_native_v1}
 use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_read_regular_no_follow_bounded,
     file_is_regular_no_follow, file_atomic_write, file_lock, file_unlock}
@@ -68,7 +67,7 @@ use compiler.driver.driver_build.spl_tree_fp_memo_v1.{SplFpMemoV1, spl_fp_memo_r
     spl_fp_memo_distrust_name_v1, spl_fp_memo_digest_v1, spl_fp_memo_store_v1, spl_fp_memo_racy_margin_ns_v1,
     spl_fp_stat_buffer_new_v1, spl_fp_stat_buffer_free_v1, spl_fp_stat_into_v1, spl_fp_stat_field_v1}
 use std.common.text_bytes.{text_to_bytes}
-use compiler.common.cache.canonical_identity.{canonical_identity_text_lt}
+use compiler.common.cache.canonical_identity.{canonical_identity_frame_v1, canonical_identity_sort_texts}
 use std.common.binary_inspect.{byte_to_hex}
 use compiler.driver.cache.native_object_source_key_v1.{native_scv_snapshot_root_v1, native_scv_snapshot_rebase_v1, native_object_source_key_v1}
 use compiler.common.cache.reverse_reference_facts.{
@@ -80,8 +79,8 @@ use compiler.common.cache.reverse_reference_facts.{
 }
 use std.nogc_sync_mut.io.windows_image_owner.{windows_image_path}
 use std.nogc_sync_mut.io.darwin_image_owner.{darwin_image_path}
-use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
-use std.nogc_sync_mut.sffi.platform.{platform_name_raw}
+use std.common.fs.host_path.{host_is_windows_host}
+use std.sffi.platform.{platform_name_raw}
 
 pub fn incremental_publish_direct_import_export_v1(subject: text,
         consumer: text, evidence: text):
@@ -145,49 +144,12 @@ var _frontend_portable_root_memo_v1: text = ""
 var _frontend_portable_authority_memo_v1: text = ""
 var _frontend_portable_digest_memo_v1: text = ""
 
-fn incremental_sift_down(mut values: [text], root_index: i64, heap_len: i64):
-    var root = root_index
-    while true:
-        val left = root * 2 + 1
-        if left >= heap_len:
-            return
-
-        var largest = root
-        if canonical_identity_text_lt(values[largest], values[left]):
-            largest = left
-        val right = left + 1
-        if right < heap_len and canonical_identity_text_lt(values[largest], values[right]):
-            largest = right
-        if largest == root:
-            return
-
-        val tmp = values[root]
-        values[root] = values[largest]
-        values[largest] = tmp
-        root = largest
-
+# Same comparator and heap sort as the shared canonical sort, which sorts a
+# local array: the former `mut [text]` sift helper lost its stores on the
+# self-hosted backend interpreter (bug
+# backend_interp_mut_array_param_index_store_lost_2026-12-12).
 fn incremental_sorted_text(values: [text]) -> [text]:
-    var result = values
-    if result.len() < 2:
-        return result
-
-    # Build a max heap bottom-up, then place each maximum at the shrinking
-    # suffix.  This keeps the old byte-for-byte text ordering while reducing
-    # every directory sort from quadratic comparisons to O(n log n), with no
-    # auxiliary array allocation beyond the existing value-semantics result.
-    var start = result.len() / 2
-    while start > 0:
-        start = start - 1
-        incremental_sift_down(result, start, result.len())
-
-    var end = result.len()
-    while end > 1:
-        end = end - 1
-        val tmp = result[0]
-        result[0] = result[end]
-        result[end] = tmp
-        incremental_sift_down(result, 0, end)
-    result
+    canonical_identity_sort_texts(values)
 
 fn native_build_compiler_source_fingerprint() -> text:
     """Fingerprint of the live-interpreted compiler sources (src/compiler/**/*.spl).
@@ -678,7 +640,7 @@ fn native_build_abi_receipt_field(content: text, key: text) -> Result<text, text
             if found:
                 return Err("duplicate-field:{key}")
             found = true
-            value = line.substring(prefix.len())
+            value = line.substring(prefix.byte_len())
     if not found or value == "":
         return Err("missing-field:{key}")
     Ok(value)
@@ -778,7 +740,7 @@ pub fn native_build_admitted_abi_identity(
 
 pub fn cache_key_frame(value: text) -> text:
     """Length-prefix one cache-key component value: `<len>:<value>`."""
-    "{value.len()}:{value}"
+    canonical_identity_frame_v1(value)
 
 pub fn native_build_producer_identity(executable_hash: text,
         compiler_source_fingerprint: text, runtime_provider_fingerprint: text,
@@ -1100,7 +1062,12 @@ fn native_build_identity_for_tree_rule_v1(tree_always_producer: bool,
             native_build_producer_source_term_v1("", "", false, worktree_root)
         val runtime_path = sosix_env_get_nullable("SIMPLE_RUNTIME_PATH") ?? ""
         val runtime_bundle = sosix_env_get_nullable("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
-        val runtime_fp = native_build_runtime_provider_fingerprint(runtime_path)
+        val runtime_fp = if hosted_simple_core_bundle_v1(runtime_bundle) and not hosted_simple_core_family_owner_v1() and (sosix_env_get_nullable("SIMPLE_BOOTSTRAP_STAGE4") ?? "") != "1":
+            match hosted_simple_core_archive_v1():
+                case Ok(archive): _native_build_runtime_provider_fingerprint_uncached(archive)
+                case Err(_): "unavailable-simple-core-{rt_getpid()}-{rt_time_now_unix_micros()}"
+        else:
+            native_build_runtime_provider_fingerprint(runtime_path)
         val abi_policy = sosix_env_get_nullable("SIMPLE_ABI_POLICY") ?? ""
         val abi_receipt_path = sosix_env_get_nullable("SIMPLE_ABI_ADMISSION_RECEIPT") ?? ""
         val abi_version = rt_simple_abi_version()

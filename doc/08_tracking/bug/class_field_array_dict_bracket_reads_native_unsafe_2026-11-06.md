@@ -1,5 +1,7 @@
 # class_field_array_dict_bracket_reads_native_unsafe_2026-11-06
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 **Priority:** P2 · **Status:** fix-implemented-verification-pending ·
 **Ratchet:** `scripts/check/check-class-field-dict-bracket-read.shs`
 

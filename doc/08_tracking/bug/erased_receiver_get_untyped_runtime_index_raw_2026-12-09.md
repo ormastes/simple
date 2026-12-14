@@ -1,6 +1,6 @@
 # Erased-receiver `.get(i)`: an untyped runtime-call index reaches `rt_get` raw
 
-Status: OPEN, P2 (db row `BUG-ERASED-RECEIVER-GET-UNTYPED-RUNTIME-INDEX-RAW-20261209`).
+Status: FIXED 2026-12-09 on branch `work/cranelift-inline-get-20261209`, P2 (db row `BUG-ERASED-RECEIVER-GET-UNTYPED-RUNTIME-INDEX-RAW-20261209`).
 Found 2026-12-09 in review of `work/text-array-get-index-20261209`.
 
 `.get(i)` on a receiver whose static type is erased still reaches the
@@ -25,3 +25,26 @@ into LLVM `build_vreg_types` and type `BoxInt` as ANY, as Cranelift does. First
 audit every int-dependent consumer of the LLVM map: spill slot types,
 compares, and the `rt_contains` needle gate. The same hazard already applies
 to `rt_contains` needles.
+
+## Fix (2026-12-09)
+
+MIR lowering now decides the box (`lower_method_call_expr_with_generics`,
+`mir/lower/lowering_expr_method.rs`), not the backend vreg maps. In the
+dynamic-dispatch fallback, after trait and owner dispatch found no user
+`get`, an erased (`ANY`, non-dict) receiver's `.get(i)` lowers to
+`Call rt_get(d, boxed)`. A trait-bounded generic or a trait-typed
+receiver, which also lower to `ANY`, keep their trait dispatch.
+`box_runtime_key_by_hir_type` boxes the index by its HIR type: ints are
+boxed, u64 losslessly, a bool through `rt_value_bool`, and a float or an
+untyped value is passed as-is. The typed-dict `get` shares the same helper.
+
+On the erased probe (array and `Dict<i64>` receivers with `s.len() - 2` and
+`s.len() - 7`), the tip had wrong rows on JIT 4, Cranelift 3 and LLVM 3.
+After the fix there are 0, and all four lanes give one md5. The MIR test
+`get_index_decided_in_mir::array_and_erased_get_are_decided_from_the_index_hir_type`
+(rows `erased_int` and `erased_float`) is red at the tip and green after.
+
+An erased receiver that is a user class with its own `get` method still
+reaches `rt_get`, as it already did at the tip: the JIT prints nil and the
+native lanes reject the handle. The trait-dispatched forms are right on every lane; see the `tr` row in
+`llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md`.

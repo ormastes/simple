@@ -63,6 +63,7 @@ int64_t simple_piped_owner_stream_state_v1(int64_t pid, int64_t stream);
 const char* simple_piped_owner_read_stderr_text_v1(int64_t pid);
 int64_t simple_piped_owner_write_v1(int64_t pid, const uint8_t* data, int64_t data_len,
     int64_t offset, int64_t max_bytes);
+int64_t simple_piped_owner_close_stdin_v1(int64_t pid);
 /* Packed [u8] allocation for the bytes returned by either provider lane. */
 SplArray* simple_piped_bytes_new_v1(const uint8_t* data, int64_t len);
 #endif

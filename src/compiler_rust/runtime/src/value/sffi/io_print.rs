@@ -634,10 +634,21 @@ pub extern "C" fn rt_raw_f32_to_string(v: f64) -> RuntimeValue {
 /// doc/08_tracking/bug/parse_family_strips_option_jit_native_2026-08-02.md
 #[no_mangle]
 pub extern "C" fn rt_opt_value_to_string(v: RuntimeValue) -> RuntimeValue {
-    let s = if v.is_nil() {
+    // Array get/at returns a boxed Option. Flat payloads already carry
+    // their own tag. Only the canonical Option wrapper may be removed.
+    let s = if crate::value::objects::rt_is_none(v) {
         "Option::None".to_string()
+    } else if let Some(p) = get_typed_ptr::<crate::value::objects::RuntimeEnum>(v, HeapObjectType::Enum)
+        .filter(|p| unsafe {
+            (**p).enum_id == crate::value::objects::OPTION_ENUM_ID
+                && ((**p).header.reserved & crate::value::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0
+        })
+    {
+        let payload = unsafe { (*p).payload };
+        format!("Option::Some({})", format_float_display(f64::from_bits(payload.to_raw())))
     } else {
-        format!("Option::Some({})", value_to_display_string(v))
+        let payload = crate::value::objects::rt_unwrap_or_self(v);
+        format!("Option::Some({})", value_to_display_string(payload))
     };
     unsafe { crate::value::collections::rt_string_new(s.as_ptr(), s.len() as u64) }
 }
@@ -905,9 +916,9 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
         HeapObjectType::Closure => format!("<closure@{ptr:p}>"),
         HeapObjectType::Enum => {
             let fallback = || format!("<enum@{ptr:p}>");
-            let Some((enum_id, discriminant, payload)) =
+            let Some((enum_id, discriminant, payload, reserved)) =
                 with_typed_ptr::<crate::value::objects::RuntimeEnum, _>(v, HeapObjectType::Enum, |e| unsafe {
-                    ((*e).enum_id, (*e).discriminant, (*e).payload)
+                    ((*e).enum_id, (*e).discriminant, (*e).payload, (*e).header.reserved)
                 })
             else {
                 return fallback();
@@ -920,13 +931,46 @@ fn heap_value_to_display_string(v: RuntimeValue) -> String {
                     return unsafe { String::from_utf8_lossy((*s).as_bytes()).into_owned() };
                 }
             }
+            if enum_id == crate::value::objects::OPTION_ENUM_ID {
+                if crate::value::objects::rt_is_none(v)
+                    || discriminant == 2371748697
+                    || (reserved & crate::value::objects::RT_ENUM_FLAG_NONE_VARIANT) != 0
+                {
+                    return "Option::None".to_string();
+                }
+                if (reserved & crate::value::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0
+                    || crate::value::objects::enum_payload_is_raw_f64(enum_id, discriminant)
+                {
+                    return format!("Option::Some({})", format_float_display(f64::from_bits(payload.to_raw())));
+                }
+                return format!("Option::Some({})", value_to_display_string(payload));
+            }
+            if crate::value::objects::is_result_enum_id(enum_id)
+                && (enum_id == crate::value::objects::RESULT_ENUM_ID
+                    || crate::value::objects::enum_display_name(enum_id, discriminant).is_none())
+            {
+                let is_err = discriminant == 1
+                    || discriminant == 4200179024
+                    || discriminant == crate::value::objects::hash_variant_discriminant("Err");
+                let variant = if is_err { "Result::Err" } else { "Result::Ok" };
+                if crate::value::objects::enum_payload_is_raw_f64(enum_id, discriminant) {
+                    return format!("{variant}({})", format_float_display(f64::from_bits(payload.to_raw())));
+                }
+                return format!("{variant}({})", value_to_display_string(payload));
+            }
             let Some((name, arity)) = crate::value::objects::enum_display_name(enum_id, discriminant) else {
                 return fallback();
             };
             if arity == 0 {
                 name.to_string()
             } else if arity == 1 {
-                format!("{name}({})", value_to_display_string(payload))
+                if (reserved & crate::value::objects::RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0
+                    || crate::value::objects::enum_payload_is_raw_f64(enum_id, discriminant)
+                {
+                    format!("{name}({})", format_float_display(f64::from_bits(payload.to_raw())))
+                } else {
+                    format!("{name}({})", value_to_display_string(payload))
+                }
             } else {
                 let len = crate::value::collections::rt_array_len(payload).max(0);
                 let parts: Vec<String> = (0..len)
@@ -1280,6 +1324,20 @@ mod tests {
         // Unregistered ids keep the address fallback.
         let unknown = rt_enum_new(910_002, 0, RuntimeValue::NIL);
         assert!(value_to_display_string(unknown).starts_with("<enum@"));
+    }
+
+    #[test]
+    fn enum_raw_f64_payload_displays_losslessly() {
+        use crate::value::objects::{register_enum_display_name, rt_enum_new, rt_enum_register_raw_f64_payload};
+        register_enum_display_name(910_003, 0, "Shape", "Circle", 1);
+        register_enum_display_name(910_003, 1, "Shape", "Count", 1);
+        rt_enum_register_raw_f64_payload(910_003, 0);
+        let circle = rt_enum_new(910_003, 0, RuntimeValue::from_raw(1.5f64.to_bits()));
+        assert_eq!(value_to_display_string(circle), "Shape::Circle(1.5)");
+        let precise = rt_enum_new(910_003, 0, RuntimeValue::from_raw(0.1f64.to_bits()));
+        assert_eq!(value_to_display_string(precise), "Shape::Circle(0.1)");
+        let count = rt_enum_new(910_003, 1, RuntimeValue::from_int(42));
+        assert_eq!(value_to_display_string(count), "Shape::Count(42)");
     }
 
     extern "C" fn render_shape_for_test(handle: i64) -> i64 {

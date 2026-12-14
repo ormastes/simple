@@ -25,7 +25,8 @@ use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.common.mem_infra.config.{resolve_mem_infra, mem_infra_env_assignments}
 use app.io.cli_ops.{cli_current_exe_path, cli_file_exists, _cli_eprint, _cli_print_raw, cli_execution_intent_rejected_v1}
 use app.io.cli_compile.{cli_compile, cli_native_build}
-use app.io.cli_commands.{cli_run_code, cli_run_file, cli_run_repl,
+use app.cli._CliMain.script_argv.{cli_script_argv_v1}
+use app.io.cli_commands.{cli_run_code, cli_run_file, cli_run_file_with_links, cli_run_repl,
     cli_run_verify,
     cli_run_migrate, cli_run_mcp, cli_run_caret, cli_run_lsp, cli_run_diff, cli_constr, cli_run_query, cli_info,
     cli_run_spec_coverage, cli_replay, cli_gen_lean, cli_run_feature_gen,
@@ -61,7 +62,7 @@ use app.cli.native_build_worker_entry.{run_native_build_worker_entry,
 use app.cli.native_build_main.{run_native_build_worker}
 use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_admit_v1}
 use app.cli.native_build_direct_warm_v1.{run_native_build_direct_warm_v1}
-use std.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
+use compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
 use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use app.cli.bootstrap_native_output_args.{bootstrap_native_build_output_mode, bootstrap_stage4_backend_shared_output_v1}
@@ -246,12 +247,23 @@ fn filter_internal_flags(args: [text]) -> [text]:
             skip_next = false
         elif str_eq(arg, "--max-recursion-depth") or str_eq(arg, "--timeout") or str_eq(arg, "--execution-limit") or str_eq(arg, "--interpreter-mode") or str_eq(arg, "--run-config") or str_eq(arg, "--jit-threshold") or str_eq(arg, "--mem-infra"):
             skip_next = true
-        elif not arg.starts_with("--gc") and not str_eq(arg, "--notui") and not str_eq(arg, "--lang") and not str_eq(arg, "--stack-overflow-detection") and not str_eq(arg, "--no-stack-overflow-detection") and not str_eq(arg, "--interpret") and not str_eq(arg, "--interpret-optimized") and not str_eq(arg, "--no-jit") and not str_eq(arg, "--fixed-be") and not str_eq(arg, "--mem-infra-strict"):
+        elif not arg.starts_with("--gc") and not str_eq(arg, "--notui") and not str_eq(arg, "--lang") and not str_eq(arg, "--stack-overflow-detection") and not str_eq(arg, "--no-stack-overflow-detection") and not str_eq(arg, "--interpret") and not str_eq(arg, "--interpret-optimized") and not str_eq(arg, "--no-jit") and not str_eq(arg, "--fixed-be") and not str_eq(arg, "--mem-infra-strict") and not str_eq(arg, "--allow-deprecated"):
             if not arg.starts_with("--lang=") and not arg.starts_with("--max-recursion-depth=") and not arg.starts_with("--timeout=") and not arg.starts_with("--execution-limit=") and not arg.starts_with("--interpreter-mode") and not arg.starts_with("--run-config") and not arg.starts_with("--jit-threshold=") and not arg.starts_with("--fixed-be=") and not arg.starts_with("--mem-infra="):
                 # Keep --backend flags (used by both JIT and compile commands)
                 result.push(arg)
         i = i + 1
     result
+
+# Direct script run: the program sees the seed's argv ([script, args...],
+# script_argv.spl), and `--link` libraries named after the script are loaded
+# as the seed loads them. `--target` is consumed like the seed does, but this
+# interpreter lane has no per-target runtime family to apply it to.
+fn _cli_run_script_v1(script: text, args: [text], flags: GlobalFlags) -> i64:
+    val plan = cli_script_argv_v1(args, script)
+    if plan.error != "":
+        print_error(plan.error)
+        return 1
+    cli_run_file_with_links(script, plan.program_args, flags.gc_log, flags.gc_off, plan.link_libs, script_argv: true)
 
 fn _cli_args_from(args: [text], start_idx: i64) -> [text]:
     var tail: [text] = []
@@ -461,6 +473,8 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
         # This compiled product must execute its own admitted interpreter.
         env_set("SIMPLE_NO_BOOTSTRAP_DELEGATE", "1")
     apply_fault_detection(flags)
+    if flags.allow_deprecated:
+        env_set("SIMPLE_ALLOW_DEPRECATED", "1")
 
     # native-build: pass raw args directly (bypass filter_internal_flags)
     if args.len() > 0 and str_eq(args[0], "native-build"):
@@ -545,12 +559,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
         # A new legacy branch is not executable until it has a structured
         # registry record. Existing file execution remains an explicit lane.
         if cli_file_exists(first):
-            var program_args = [first]
-            var file_arg = 1
-            while file_arg < filtered_args.len():
-                program_args.push(filtered_args[file_arg])
-                file_arg = file_arg + 1
-            return cli_run_file(first, program_args, flags.gc_log, flags.gc_off)
+            return _cli_run_script_v1(first, args, flags)
         print_error_with_help("file not found: {first}")
         return CLI_USAGE_ERROR_EXIT_CODE
     elif str_eq(first, "compile"):
@@ -634,7 +643,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
     elif str_eq(first, "lsp"):
         return cli_run_lsp(filtered_args)
     elif str_eq(first, "dap"):
-        return cli_run_file("src/lib/nogc_sync_mut/dap/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
+        return cli_run_file("src/app/dap/nogc_sync_mut/main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif str_eq(first, "diff"):
         return cli_run_diff(filtered_args)
     elif str_eq(first, "constr"):
@@ -882,12 +891,7 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
     elif str_eq(first, "cs"):
         return cli_run_file("src/app/llm_caret/cs_main.spl", _cli_args_from(filtered_args, 1), flags.gc_log, flags.gc_off)
     elif cli_file_exists(first):
-        var program_args = [first]
-        var j = 1
-        while j < filtered_args.len():
-            program_args.push(filtered_args[j])
-            j = j + 1
-        return cli_run_file(first, program_args, flags.gc_log, flags.gc_off)
+        return _cli_run_script_v1(first, args, flags)
     else:
         # `first` is neither a known subcommand (elif chain above) nor an
         # existing file (checked just above): this is a usage error

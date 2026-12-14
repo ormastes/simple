@@ -233,6 +233,7 @@ impl Lowerer {
         }
 
         let lowered_receiver = self.lower_expr(receiver, ctx)?;
+        let lowered_receiver = Self::narrowed_payload_read(lowered_receiver, ctx);
         // The bootstrap parser may erase an annotated Result local to i64
         // before expression lowering.  Recover the payload type from the
         // binding annotation recorded by statement lowering before asking the
@@ -286,6 +287,18 @@ impl Lowerer {
                     ty: TypeId::ANY,
                 });
             }
+        }
+
+        // Builtin length is a property alias for length(). Reuse the
+        // lowered receiver so calls in the receiver execute exactly once.
+        // Nominal structs retain their own length field.
+        if field == "length"
+            && matches!(
+                self.module.types.get(recv_hir.ty),
+                Some(HirType::String | HirType::Array { .. } | HirType::Dict { .. })
+            )
+        {
+            return self.lower_method_call_on_hir_receiver(*recv_hir, field, &[], &[], None, ctx);
         }
 
         // Erased record unit: `.value` on the scalar is the identity.
@@ -1213,7 +1226,8 @@ impl Lowerer {
             return self.lower_slice(receiver, start.as_deref(), end_ref, None, ctx);
         }
 
-        let recv_hir = Box::new(self.lower_expr(receiver, ctx)?);
+        let recv_hir = self.lower_expr(receiver, ctx)?;
+        let recv_hir = Box::new(self.guarded_sequence_read(recv_hir, ctx));
         self.reject_uninferred(&recv_hir, "an index expression", ctx)?;
         let idx_hir = Box::new(self.lower_expr(index, ctx)?);
         // A float is never an index: the int -> float value join (see

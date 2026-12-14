@@ -1,5 +1,7 @@
 # BUG: --emit-smf produces 219-byte stub regardless of module content
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — the 219-byte stub behaviour is gone; the SMF path now carries real object content
 
 ## 2026-11-25 — re-verified on release/1.0.0 (0819b116ecb)

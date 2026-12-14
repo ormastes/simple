@@ -1,0 +1,32 @@
+#!/bin/sh
+# Link only a minimal reference, using the firmware's section-GC settings.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -r "$tmp"' EXIT
+script=src/os/kernel/arch/riscv32/linker.ld
+symbol() {
+    readelf -sW "$tmp/$1.elf" | awk -v sym="$2" '$NF == sym {print "0x" $2; n++} END {if(n != 1) exit 1}'
+}
+for mode in kernel firmware; do
+    {
+        echo '.section .text.entry,"ax"'
+        echo '.globl _start'
+        echo '_start: ret'
+        if [ "$mode" = firmware ]; then echo '.word _nandram_start'; fi
+    } >"$tmp/$mode.s"
+    clang --target=riscv32-unknown-elf -march=rv32im -c "$tmp/$mode.s" -o "$tmp/$mode.o"
+    ld.lld -m elf32lriscv -T "$script" --no-relax --gc-sections -o "$tmp/$mode.elf" "$tmp/$mode.o"
+done
+start=$(symbol firmware _nandram_start)
+end=$(symbol firmware _nandram_end)
+smp=$(symbol firmware _smp_online_count)
+stack=$(symbol firmware _stack_bottom)
+kernel_stack=$(symbol kernel _stack_bottom)
+[ "$((start % 16))" -eq 0 ]
+[ "$((end - start))" -eq 256 ]
+[ "$((smp + 4))" -le "$((start))" ]
+[ "$((end))" -eq "$((stack))" ]
+[ "$((kernel_stack))" -eq "$((start))" ]
+readelf -SW "$tmp/firmware.elf" | grep -Eq '[.]nandram[[:space:]]+NOBITS'
+echo 'PASS - RV32 firmware reserves 64 NAND words, kernel reserves none'

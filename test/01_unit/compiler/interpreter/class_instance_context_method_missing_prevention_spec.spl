@@ -1,0 +1,87 @@
+# @req REQ-SSPEC-COMPILER
+"""
+## Purpose and audience
+
+Prevention spec for bug
+seed_interp_context_and_method_missing_skip_class_instance_2026_12_11.
+Audience: interpreter maintainers. The seed interpreter dispatched
+`context obj:` blocks and the `method_missing` hook only for the legacy
+object value, so every current class instance failed both. The reproducer
+(`test/01_unit/lib/std/core/dsl_spec.spl`) covers a bare counter context and
+an echo proxy; this spec pins different shapes: a context block whose calls
+return values and read receiver fields, a class instance reached through a
+function parameter and an array element, and a hook that consumes the
+forwarded argument values and its own receiver's fields.
+"""
+use std.spec.step
+use std.spec.*
+
+class Ledger:
+    total: i64
+    entries: i64
+
+    me deposit(n: i64) -> i64:
+        self.total = self.total + n
+        self.entries = self.entries + 1
+        self.total
+
+    fn doubled() -> i64:
+        self.total * 2
+
+class Router:
+    prefix: text
+
+    fn method_missing(name: text, args: [text]) -> text:
+        var joined = ""
+        for a in args:
+            joined = joined + "[" + a + "]"
+        "{self.prefix}/{name}{joined}"
+
+    fn route() -> text:
+        "declared:{self.prefix}"
+
+fn run_ledger_context(ledger: Ledger) -> i64:
+    var seen = 0
+    context ledger:
+        seen = deposit(10)
+        seen = deposit(32)
+    seen
+
+fn dispatch_via_param(r: Router) -> text:
+    r.lookup("a", "b")
+
+describe "context blocks and method_missing on class instances":
+    it "context block calls return values and mutate the class instance":
+        step("run two deposits inside a context block on a Ledger instance")
+        # @req REQ-SSPEC-COMPILER
+        var ledger = Ledger(total: 100, entries: 0)
+        var last = 0
+        context ledger:
+            last = deposit(5)
+            last = deposit(7)
+        expect(last).to_equal(112)
+        expect(ledger.total).to_equal(112)
+        expect(ledger.entries).to_equal(2)
+        expect(ledger.doubled()).to_equal(224)
+
+    it "context block on a class instance received as a parameter returns the last call":
+        step("enter a context block on a Ledger passed into a function")
+        # @req REQ-SSPEC-COMPILER
+        val seen = run_ledger_context(Ledger(total: 0, entries: 0))
+        expect(seen).to_equal(42)
+
+    it "method_missing receives the forwarded argument values and its own fields":
+        step("call an undeclared method with two text arguments on a Router")
+        # @req REQ-SSPEC-COMPILER
+        val r = Router(prefix: "api")
+        expect(r.users("7", "x")).to_equal("api/users[7][x]")
+        expect(r.ping()).to_equal("api/ping")
+        expect(r.route()).to_equal("declared:api")
+
+    it "method_missing dispatches on a class instance from a parameter and an array element":
+        step("reach Router instances through a function parameter and an array index")
+        # @req REQ-SSPEC-COMPILER
+        expect(dispatch_via_param(Router(prefix: "p"))).to_equal("p/lookup[a][b]")
+        val routers = [Router(prefix: "r0"), Router(prefix: "r1")]
+        expect(routers[1].fetch("z")).to_equal("r1/fetch[z]")
+        expect(routers[0].prefix).to_equal("r0")

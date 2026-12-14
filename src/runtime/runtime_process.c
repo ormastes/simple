@@ -254,6 +254,7 @@ static SplArray* process_timeout_result(const char* stdout_text, const char* std
 #include <psapi.h>
 #include "platform/windows_command_line_private.h"
 #include "platform/windows_program_resolve_private.h"
+#include "platform/win_crash_mode_private.h"
 #include "platform/spl_win_utf16_private.h"
 
 /* Peak working set (KiB) of the child reaped by the most recent
@@ -563,6 +564,7 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
     startup.StartupInfo.hStdInput = null_input;
     startup.StartupInfo.hStdOutput = stdout_write;
     startup.StartupInfo.hStdError = stderr_write;
+    rt_win_suppress_crash_modal();
     DWORD creation_flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
     if (expires_at_unix_ms > 0) {
         int admitted = win_launch_admission_check_v1(expires_at_unix_ms);
@@ -1120,6 +1122,7 @@ static int64_t win_core_rt_process_spawn_piped(struct WinPipedSlot* slot, const 
     startup.StartupInfo.hStdInput = stdin_read;
     startup.StartupInfo.hStdOutput = stdout_write;
     startup.StartupInfo.hStdError = split_stderr ? stderr_write : stdout_write;
+    rt_win_suppress_crash_modal();
     DWORD creation_flags =
         CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
     LPVOID environment_block = (LPVOID)wide_environment;
@@ -1732,6 +1735,21 @@ int64_t simple_piped_owner_write_v1(int64_t pid, const uint8_t* data, int64_t da
     return result;
 }
 
+int64_t simple_piped_owner_close_stdin_v1(int64_t pid) {
+    if (pid <= 0 || pid > UINT32_MAX) return -1;
+    AcquireSRWLockExclusive(&win_piped_lock);
+    struct WinPipedSlot* slot = win_piped_find((DWORD)pid);
+    int64_t result = -1;
+    if (slot && !slot->closing && !slot->retiring && slot->process) {
+        if (win_piped_cancel_pending(slot)) {
+            win_close_handle(&slot->stdin_write);
+            result = 0;
+        }
+    }
+    ReleaseSRWLockExclusive(&win_piped_lock);
+    return result;
+}
+
 #if !defined(SIMPLE_RUNTIME_RUST_PIPED_OBSERVER_V1)
 SplArray* rt_process_piped_exit_status_value(int64_t pid) {
     if (pid <= 0 || pid > UINT32_MAX)
@@ -1913,6 +1931,7 @@ static int64_t rt_process_spawn_piped_argv(
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/resource.h> /* setrlimit/struct rlimit on every POSIX host, not only Linux */
 #include <fcntl.h>
 #include <errno.h>
 #include <limits.h>
@@ -3744,6 +3763,24 @@ int64_t simple_piped_owner_write_v1(int64_t pid, const uint8_t* data, int64_t da
     if (pthread_mutex_lock(&s_proc_lock) != 0) return -1;
     int64_t result = posix_core_rt_process_write_stdin_some(
         pid, (const char*)data, data_len, offset, max_bytes);
+    (void)pthread_mutex_unlock(&s_proc_lock);
+    return result;
+}
+
+int64_t simple_piped_owner_close_stdin_v1(int64_t pid) {
+    if (pid <= 0 || (int64_t)(pid_t)pid != pid ||
+        pthread_mutex_lock(&s_proc_lock) != 0) return -1;
+    struct RtProcSlot* slot = proc_find((pid_t)pid);
+    int64_t result = -1;
+    if (slot && !slot->closing && !slot->stream_ticket && !slot->input_controlled) {
+        if (slot->stdin_fd >= 0) {
+            int fd = slot->stdin_fd;
+            slot->stdin_fd = -1;
+            result = close(fd) == 0 ? 0 : -1;
+        } else {
+            result = 0;
+        }
+    }
     (void)pthread_mutex_unlock(&s_proc_lock);
     return result;
 }
@@ -5748,5 +5785,8 @@ int64_t rt_process_write_stdin_bytes_some_v1(int64_t pid, SplArray* data, int64_
         chunk[i] = (uint8_t)value;
     }
     return simple_piped_owner_write_v1(pid, chunk, want, 0, want);
+}
+int64_t rt_process_close_stdin_v1(int64_t pid) {
+    return pid > 0 ? simple_piped_owner_close_stdin_v1(pid) : -1;
 }
 #endif /* C exports selected unless a bound Rust observer object is linked. */

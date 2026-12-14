@@ -54,8 +54,8 @@ bin/                # Binaries (bin/simple → release/<triple>/simple symlink)
 ## Auto-Generated Docs
 | What | Where | When |
 |------|-------|------|
-| Features | `doc/02_requirements/feature/feature.md` | Every test run |
-| Pending features | `doc/02_requirements/feature/pending_feature.md` | Every test run |
+| Feature test evidence | `build/tracking/spipe/feature.md`, `pending_feature.md`, `group/*.md` | Full test sweep |
+| Canonical feature workflow reports | `doc/08_tracking/feature/feature.md`, `lifecycle_feature.md`, request/current/done lists | `bin/simple feature-gen` |
 | Test results | `doc/08_tracking/test/test_result.md` | Every test run |
 | Test DB | `doc/08_tracking/test/test_db.sdn` | Every test run |
 | TODOs | `doc/TODO.md` | `bin/simple todo-scan` |
@@ -64,8 +64,8 @@ bin/                # Binaries (bin/simple → release/<triple>/simple symlink)
 **In-development tag (`@tag:in-development`).** Specs/features marked
 in-development are expected to FAIL, are SKIPPED in whole-suite runs, and are
 **COUNTED** in the runner summary — so the count belongs in `test_result.md` and
-`test_db.sdn`, and an in-development feature belongs in `pending_feature.md`, not
-`feature.md`. Semantics and the anti-use rules: `doc/07_guide/infra/testing.md`
+`test_db.sdn`, and an in-development feature belongs in the test evidence
+`build/tracking/spipe/pending_feature.md`, not the canonical workflow reports. Semantics and the anti-use rules: `doc/07_guide/infra/testing.md`
 § Tags and Filtering. **Enforced (verified 2026-10-19):** the directory lane
 classifies each file through `classify_in_development`
 (`src/lib/nogc_sync_mut/spec/in_development.spl`, applied by

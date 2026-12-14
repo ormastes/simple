@@ -959,6 +959,26 @@ fn test_char_gate_on_errors_point_at_raw_text() {
     assert!(first_error(&tokenize_char_mode("'e\u{301}'", true)).is_some());
 }
 
+/// Escape-set parity with the pure-Simple `CoreLexer.scan_char_literal`
+/// (src/compiler/10.frontend/core/lexer_struct.spl): both front ends must
+/// accept and reject the same char literals under the gate.
+#[test]
+fn test_char_gate_on_escape_set_matches_pure_simple() {
+    // Accepted by both: \u{...}, \xNN, octal <= 255.
+    for (src, ch) in [(r"'\u{e9}'", 'é'), (r"'\x41'", 'A'), (r"'\101'", 'A'), (r"'\377'", '\u{ff}')] {
+        assert_eq!(tokenize_char_mode(src, true), vec![TokenKind::CharLit(ch), TokenKind::Eof], "{src}");
+    }
+    // Rejected by both: bare \u (ADR-005 spells only \u{...}), surrogates,
+    // octal past 255 (two scalars), non-escapes (\a \b \f \v \: \/ \. \- \q).
+    for src in [
+        r"'\u0041'", r"'\u41'", r"'\u'", r"'\uD800'", r"'\u{D800}'", r"'\777'", r"'\a'", r"'\b'", r"'\f'", r"'\v'",
+        r"'\:'", r"'\/'", r"'\.'", r"'\-'", r"'\q'",
+    ] {
+        let kinds = tokenize_char_mode(src, true);
+        assert!(first_error(&kinds).is_some(), "{src} must be a lex error: {kinds:?}");
+    }
+}
+
 #[test]
 fn test_char_gate_on_label_unchanged() {
     let kinds = tokenize_char_mode("break 'outer", true);
@@ -1078,8 +1098,41 @@ mod brace_escape_strict {
 
     #[test]
     fn well_formed_escapes_and_holes_do_not_warn() {
+        // Well-formed `{{`/`}}` escapes never produce W-STR-BRACE-001; they do
+        // produce the W-STR-BRACE-002 raw-string advisory (asserted below).
         for src in [r#""css {{margin:0}} then {name}""#, r#""{{ {inner} }}""#, r#""{{{x}}}""#, r#""{{}}""#] {
-            assert!(lex_warnings(src).is_empty(), "{src}: {:?}", lex_warnings(src));
+            let w = lex_warnings(src);
+            assert!(!w.iter().any(|m| m.contains("W-STR-BRACE-001")), "{src}: {w:?}");
+        }
+    }
+
+    fn escape_warnings(source: &str) -> Vec<String> {
+        lex_warnings(source).into_iter().filter(|w| w.contains("W-STR-BRACE-002")).collect()
+    }
+
+    #[test]
+    fn json_closing_brace_escape_warns_w_str_brace_002() {
+        // `}}` collapses to one `}`, silently truncating the JSON payload.
+        let w = escape_warnings(r#""{\"a\":{\"b\":1}}""#);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("`}}`"), "{w:?}");
+        assert!(w[0].contains("line 1 column 17"), "{w:?}");
+        assert!(w[0].contains("r\"...\"") && w[0].contains("\"\"\"...\"\"\""), "{w:?}");
+    }
+
+    #[test]
+    fn open_brace_escape_warns_w_str_brace_002() {
+        let w = escape_warnings(r#""a {{b""#);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("`{{`") && w[0].contains("line 1 column 4"), "{w:?}");
+        // One warning per literal, even with several escapes.
+        assert_eq!(escape_warnings(r#""{{x}} {{y}}""#).len(), 1);
+    }
+
+    #[test]
+    fn raw_triple_and_interpolation_do_not_warn_w_str_brace_002() {
+        for src in [r#"r"{a:{b:1}}""#, "\"\"\"{\"a\":{\"b\":1}}\"\"\"", r#""{name}""#, r#""hi {name}!""#] {
+            assert!(escape_warnings(src).is_empty(), "{src}: {:?}", escape_warnings(src));
         }
     }
 
@@ -1144,7 +1197,7 @@ fn brace_corpus_scan() {
         let Ok(src) = std::fs::read_to_string(f) else { continue };
         let mut lexer = Lexer::new(&src);
         let tokens = lexer.tokenize();
-        for w in &lexer.brace_warnings {
+        for w in lexer.brace_warnings.iter().filter(|w| w.contains("W-STR-BRACE-001")) {
             bad += 1;
             println!("BRACE {}: {}", f.display(), w.chars().take(100).collect::<String>());
         }

@@ -18,14 +18,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{codes, CompileError, ErrorContext};
 use crate::stdlib_variant::stdlib_root_candidates_present;
 
-const STDLIB_FAMILY_DIRS: &[&str] = &[
-    "nogc_async_mut",
-    "nogc_sync_mut",
-    "nogc_async_immut",
-    "common",
-    "gc_async_mut",
-    "nogc_async_mut_noalloc",
-];
+use super::STDLIB_FAMILY_SEARCH_ORDER as STDLIB_FAMILY_DIRS;
 
 thread_local! {
     /// Per-process memo of `find_numbered_dir(parent, segment)`.

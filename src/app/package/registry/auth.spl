@@ -1,8 +1,43 @@
 # Registry Authentication
 # GitHub PAT token management for GHCR access.
 
+use std.nogc_sync_mut.io.env_ops.{env_get, home}
+use std.io_runtime.{file_exists, file_read, dir_create_all}
+use std.nogc_sync_mut.io.dir_ops.{is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, package_chmod, file_is_regular_no_follow}
 use app.package.registry.types (Credentials)
 use app.package.registry.config (default_config)
+
+fn _expand_home(path: text) -> text:
+    if path == "~":
+        return home()
+    if path.starts_with("~/"):
+        return home() + path.substring(1, path.byte_len())
+    path
+
+fn _parent_dir(path: text) -> text:
+    var last = -1
+    var i = 0
+    val n = path.byte_len()
+    while i < n:
+        if path.byte_at(i) == 47:
+            last = i
+        i = i + 1
+    if last <= 0:
+        return ""
+    path.substring(0, last)
+
+fn _valid_token_text(token: text) -> bool:
+    val n = token.byte_len()
+    if n == 0 or n > 4096:
+        return false
+    var i = 0
+    while i < n:
+        val b = token.byte_at(i)
+        if b < 33 or b == 127:
+            return false
+        i = i + 1
+    true
 
 pub fn has_credentials() -> bool:
     val creds = resolve_credentials()
@@ -16,10 +51,48 @@ pub fn get_token() -> text:
     val creds = resolve_credentials()
     creds.token
 
-fn resolve_credentials() -> Credentials:
-    val token = std.env.get("SIMPLE_TOKEN") ?? ""
-    Credentials(token: token, token_type: "Bearer")
+pub fn resolve_credentials_from(credentials_path: text) -> Credentials:
+    val env_token = env_get("SIMPLE_TOKEN")
+    if env_token != "":
+        return Credentials(token: env_token, token_type: "Bearer")
+    val expanded = _expand_home(credentials_path)
+    if expanded == "" or not file_exists(expanded) or not file_is_regular_no_follow(expanded):
+        return Credentials(token: "", token_type: "Bearer")
+    val content = file_read(expanded)
+    var token = ""
+    var token_type = "Bearer"
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line.starts_with("token:"):
+            token = line.substring(6, line.byte_len()).trim()
+        elif line.starts_with("type:"):
+            val parsed_type = line.substring(5, line.byte_len()).trim()
+            if parsed_type != "":
+                token_type = parsed_type
+    Credentials(token: token, token_type: token_type)
 
-fn save_token(token: text) -> bool:
-    # Token persistence requires filesystem access; return false as stub
-    false
+fn resolve_credentials() -> Credentials:
+    val cfg = default_config()
+    resolve_credentials_from(cfg.credentials_path)
+
+@allow(primitive_api) # reason: boolean credential persistence status matches existing save_token signature
+pub fn save_token_to(token: text, credentials_path: text) -> bool:
+    if not _valid_token_text(token):
+        return false
+    val expanded = _expand_home(credentials_path)
+    if expanded == "":
+        return false
+    val parent = _parent_dir(expanded)
+    if parent != "" and not is_dir(parent):
+        if not dir_create_all(parent):
+            return false
+    val body = "registry:\n  token: {token}\n  type: Bearer\n"
+    if not file_atomic_write(expanded, body):
+        return false
+    val _ = package_chmod(expanded, 0o600)
+    true
+
+@allow(primitive_api) # reason: boolean credential persistence status matches existing save_token signature
+pub fn save_token(token: text) -> bool:
+    val cfg = default_config()
+    save_token_to(token, cfg.credentials_path)

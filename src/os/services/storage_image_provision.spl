@@ -6,10 +6,8 @@
 
 use std.fs_driver.block_device.{BlockDevice}
 use std.common.structural.digest.hash256.{hash256_hex_valid}
-use os.crypto.sha256.{
-    sha256_with_len, sha256_stream_new, sha256_stream_update,
-    sha256_stream_finish
-}
+use std.common.crypto.sha256.{sha256_stream_v1_new}
+use os.crypto.sha256.{sha256_with_len}
 
 pub struct StorageImagePlan:
     lba_size: u32
@@ -39,21 +37,13 @@ fn _storage_hex_digit(value: i64) -> text:
         _: ""
 
 fn storage_sha256_hex(bytes: [u8]) -> Result<text, text>:
-    val stream = sha256_stream_new()
-    val updated = sha256_stream_update(stream, bytes)
-    if updated.is_err():
-        return Err(updated.unwrap_err())
-    val digest = sha256_stream_finish(stream)
-    if digest.is_err():
-        return Err(digest.unwrap_err())
-    var out = ""
-    var index: i64 = 0
-    while index < digest.unwrap().len():
-        val value = digest.unwrap()[index] as i64
-        out = (out + _storage_hex_digit((value >> 4) & 15) +
-            _storage_hex_digit(value & 15))
-        index = index + 1
-    Ok(out)
+    var stream = sha256_stream_v1_new()
+    if not stream.update(bytes):
+        return Err("storage-image-sha256-update-failed")
+    val digest_hex = stream.finish_hex()
+    if not digest_hex.?:
+        return Err("storage-image-sha256-finish-failed")
+    Ok(digest_hex.unwrap())
 
 fn _storage_sha256_one_shot_hex(bytes: [u8]) -> text:
     val digest = sha256_with_len(bytes, bytes.len().to_u64())
@@ -174,20 +164,19 @@ fn storage_image_verify_readback(
     val sector_size = plan.lba_size.to_u64()
     val first_lba = plan.byte_start / sector_size
     val sector_count = plan.image_size / sector_size
-    val stream = sha256_stream_new()
+    var stream = sha256_stream_v1_new()
     var sector_index: u64 = 0u64
     while sector_index < sector_count:
         val readback = dev.read_sector(first_lba + sector_index)
         if readback.is_err() or readback.unwrap().len().to_u64() != sector_size:
             return Err("storage-image-readback")
-        val updated = sha256_stream_update(stream, readback.unwrap())
-        if updated.is_err():
-            return Err(updated.unwrap_err())
+        if not stream.update(readback.unwrap()):
+            return Err("storage-image-sha256-update-failed")
         sector_index = sector_index + 1u64
-    val digest = sha256_stream_finish(stream)
-    if digest.is_err():
-        return Err(digest.unwrap_err())
-    val observed = storage_sha256_hex_from_digest(digest.unwrap())
+    val observed_opt = stream.finish_hex()
+    if not observed_opt.?:
+        return Err("storage-image-sha256-finish-failed")
+    val observed = observed_opt.unwrap()
     if observed != plan.expected_sha256:
         return Err("storage-image-readback-digest-mismatch")
     Ok("sha256=" + observed + " bytes=" + plan.image_size.to_text() +

@@ -1,5 +1,7 @@
 # Direct native AArch64 silently lowers scalar floats as integers
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Priority: P2. Status: fixing; source diagnosis, native post-fix validation pending.
 
 The direct native AArch64 backend `a64_isel_binop` emits integer ADD/SUB/MUL/SDIV without float dispatch; `a64_lower_const` emits zero for float constants. The direct `compile_native_aarch64` route can therefore silently produce wrong scalar floating-point behavior. This is distinct from the September 5 default Stage-2 f64 report: equivalence of its producer/backend has not been established.

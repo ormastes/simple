@@ -1,0 +1,47 @@
+# Prevention: the `simple run` verdict of a spec file counts examples across
+# every top-level describe, so a failure in the LAST describe still ends the
+# run non-zero, and a failure in an early describe is not masked by a later
+# passing one.
+# Bug: doc/08_tracking/bug/stage2_run_spec_failed_examples_exit_zero_2026-12-13.md
+use std.spec.{describe, it, expect}
+use std.io.{process_run, env_get, env_set}
+
+val FIXTURES = "test/fixtures/lib/spec_run_exit_status"
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "":
+        return configured
+    "bin/simple"
+
+fn run_bare(fixture: text) -> (text, text, i64):
+    val previous = env_get("SIMPLE_TEST_RESULT_FILE") ?? ""
+    val previous_marker = env_get("SIMPLE_TEST_CHILD_ENV_SCRUB") ?? ""
+    env_set("SIMPLE_TEST_RESULT_FILE", "")
+    env_set("SIMPLE_TEST_CHILD_ENV_SCRUB", "")
+    val result = process_run(simple_binary(), ["run", "{FIXTURES}/{fixture}"])
+    env_set("SIMPLE_TEST_CHILD_ENV_SCRUB", previous_marker)
+    env_set("SIMPLE_TEST_RESULT_FILE", previous)
+    result
+
+describe "simple run verdict across top-level describes":
+    it "a failure in the last describe exits non-zero with the file total":
+        val (stdout, stderr, code) = run_bare("late_failure.spl")
+        expect(code != 0).to_equal(true)
+        expect(stdout + stderr).to_contain("1 of 3 example(s) failed")
+
+    it "a failure in the first describe is not masked by a later passing one":
+        val (stdout, stderr, code) = run_bare("early_failure.spl")
+        expect(code != 0).to_equal(true)
+        expect(stdout + stderr).to_contain("example(s) failed")
+
+    it "an early failure does not stop later describes; the verdict is reported once":
+        # Gap 2 of run_lane_spec_verdict_gaps_2026-12-13: the verdict is the
+        # file total at the end of the run, so the second describe runs (2
+        # examples, not 1) and at most one `Results:` line is printed.
+        val (stdout, stderr, code) = run_bare("early_failure.spl")
+        expect(code != 0).to_equal(true)
+        expect(stdout + stderr).to_contain("1 of 2 example(s) failed")
+        expect(stdout.split("Results:").len() <= 2).to_equal(true)

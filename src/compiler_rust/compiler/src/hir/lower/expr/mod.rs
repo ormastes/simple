@@ -7,6 +7,7 @@ mod helpers;
 mod inference;
 mod literals;
 mod memory;
+mod numeric_array;
 mod operators;
 mod simd;
 mod tensor;
@@ -21,6 +22,13 @@ use crate::hir::types::*;
 use crate::value::BUILTIN_SPAWN;
 
 impl Lowerer {
+    fn explicit_type_args_on_value(&self, name: &str, ctx: &FunctionContext) -> bool {
+        match ctx.lookup(name) {
+            Some(slot) => !ctx.generic_function_slots.contains(&slot),
+            None => self.declared_function_value_types.contains_key(name),
+        }
+    }
+
     fn builtin_numeric_method_result_type(&self, receiver_ty: TypeId, method: &str) -> Option<TypeId> {
         let is_numeric = matches!(
             receiver_ty,
@@ -498,8 +506,22 @@ impl Lowerer {
             Expr::I18nString { name, default_text } => self.lower_i18n_string(name, default_text),
             Expr::I18nTemplate { name, parts, args } => self.lower_i18n_template(name, parts, args),
             Expr::I18nRef(name) => self.lower_i18n_ref(name),
-            Expr::Identifier(name) => self.lower_identifier(name, ctx),
-            Expr::GenericInst { expr, .. } => self.lower_expr(expr, ctx),
+            Expr::Identifier(name) => {
+                let lowered = self.lower_identifier(name, ctx)?;
+                Ok(Self::narrowed_value_use(lowered, ctx))
+            }
+            Expr::GenericInst { expr, .. } => {
+                // `a<b>` on a local is never a generic instantiation: the
+                // comparison chain `a < b > (c)` (Fable ruling 2026-12-11 item 1).
+                if let Expr::Identifier(name) = expr.as_ref() {
+                    if self.explicit_type_args_on_value(name, ctx) {
+                        return Err(LowerError::Unsupported(
+                            crate::hir::lower::explicit_type_args_on_value_message(name),
+                        ));
+                    }
+                }
+                self.lower_expr(expr, ctx)
+            }
             Expr::Symbol(name) => {
                 if ctx.lookup(name).is_some()
                     || self.globals.contains_key(name)
@@ -666,6 +688,89 @@ impl Lowerer {
     // Identifier expressions
     // ============================================================================
 
+    /// A presence guard (`if x.?:`) rebinds `x` to a payload shadow local so
+    /// reads THROUGH it (`x.field`, `x.method()`, `slot = x`) see the object.
+    /// A bare `x` used as a value is different: it flows into a slot whose
+    /// type is inferred from it (`[x]`, `(x, 1)`, `Some(x)`, a block value, an
+    /// argument), and typing that slot with the payload disagrees with every
+    /// sibling that still holds `T?` -- a later reader then takes a boxed
+    /// `Some` for the payload. So a value use resolves to the `T?` view of the
+    /// narrowed name (the unwrapped payload, typed as the Option); the sites
+    /// that read through the name or know their slot type pick the payload or
+    /// the original Option back with `narrowed_payload_read` /
+    /// `narrowed_value_for_slot`.
+    /// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
+    fn narrowed_value_use(expr: HirExpr, ctx: &mut FunctionContext) -> HirExpr {
+        let HirExprKind::Local(narrowed) = expr.kind else { return expr };
+        let Some(&(view, _)) = ctx.narrowed_option_views.get(&narrowed) else { return expr };
+        *ctx.narrowed_view_uses.entry(view).or_insert(0) += 1;
+        HirExpr {
+            kind: HirExprKind::Local(view),
+            ty: ctx.locals[view].ty,
+        }
+    }
+
+    fn narrowed_view_retarget(expr: HirExpr, to_subject: bool, ctx: &mut FunctionContext) -> HirExpr {
+        let HirExprKind::Local(view) = expr.kind else { return expr };
+        let Some(&narrowed) = ctx.narrowed_view_payloads.get(&view) else { return expr };
+        let Some(&(_, subject)) = ctx.narrowed_option_views.get(&narrowed) else { return expr };
+        if let Some(uses) = ctx.narrowed_view_uses.get_mut(&view) {
+            *uses = uses.saturating_sub(1);
+        }
+        let target = if to_subject { subject } else { narrowed };
+        HirExpr {
+            kind: HirExprKind::Local(target),
+            ty: ctx.locals[target].ty,
+        }
+    }
+
+    /// The narrowed name read as its payload: a receiver, or a value written
+    /// into a non-optional slot.
+    pub(in crate::hir::lower) fn narrowed_payload_read(expr: HirExpr, ctx: &mut FunctionContext) -> HirExpr {
+        Self::narrowed_view_retarget(expr, false, ctx)
+    }
+
+    // A guarded sequence can arrive as either Some(payload) or a bare lift.
+    // Unwrap at the read site so a later Option operation still sees the box,
+    // and an assignment that killed the presence proof cannot reuse a shadow.
+    fn guarded_sequence_inner(&self, expr: &HirExpr, ctx: &FunctionContext) -> Option<TypeId> {
+        let HirExprKind::Local(index) = expr.kind else { return None };
+        if !ctx.presence_guarded.contains(&index) {
+            return None;
+        }
+        let inner = self.module.types.optional_inner(expr.ty).or_else(|| self.optional_enum_payload_inner(expr.ty))?;
+        matches!(self.module.types.get(inner), Some(HirType::String | HirType::Array { .. })).then_some(inner)
+    }
+
+    fn guarded_sequence_read(&self, expr: HirExpr, ctx: &FunctionContext) -> HirExpr {
+        let Some(ty) = self.guarded_sequence_inner(&expr, ctx) else { return expr };
+        HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: "rt_unwrap_or_self".to_string(),
+                args: vec![expr],
+            },
+            ty,
+        }
+    }
+
+    /// The narrowed name written into a slot of declared type `slot`: the
+    /// original Option for a `T?` slot, the payload for any other typed slot,
+    /// the `T?` view when the slot has no type of its own.
+    pub(in crate::hir::lower) fn narrowed_value_for_slot(&self, expr: HirExpr, slot: TypeId, ctx: &mut FunctionContext) -> HirExpr {
+        if self.is_optional_source_type(slot) {
+            Self::narrowed_view_retarget(expr, true, ctx)
+        } else if matches!(
+            self.module.types.get(slot),
+            None | Some(HirType::Any) | Some(HirType::Nil) | Some(HirType::Void)
+        ) {
+            expr
+        } else if matches!(self.module.types.get(slot), Some(HirType::String | HirType::Array { .. })) {
+            self.guarded_sequence_read(expr, ctx)
+        } else {
+            Self::narrowed_view_retarget(expr, false, ctx)
+        }
+    }
+
     fn lower_identifier(&mut self, name: &str, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
         // Handle "None" as alias for nil (Python compatibility)
         if name == "None" {
@@ -736,6 +841,8 @@ impl Lowerer {
                 kind: HirExprKind::Global(symbol),
                 ty,
             })
+        } else if let Some(declaration) = self.owner_scoped_extern_alias(name)?.cloned() {
+            Ok(self.extern_alias_value(declaration))
         } else if let Some((symbol, ty)) = self.resolve_flatten_owned_callable(name).and_then(|symbol| {
             // Flattened unit, cross-module same-named free function: the bare
             // name is ambiguous once flattening merges every module's
@@ -859,6 +966,9 @@ impl Lowerer {
                     kind: HirExprKind::ConstGeneric(name.to_string()),
                     ty: TypeId::I64,
                 });
+            }
+            if self.hidden_private_extern_aliases.contains(name) {
+                return Err(LowerError::UnknownVariable(format!("extern alias '{name}' is outside this module's scope")));
             }
             if self.lenient_types {
                 // In lenient mode, treat unknown variables as globals with type ANY.
@@ -1001,14 +1111,24 @@ impl Lowerer {
             .resolve_function_alias(name)
             .map(str::to_string)
             .unwrap_or_else(|| name.to_string());
-        if let Some(function) = self.module.functions.iter().find(|function| function.name == target) {
-            return Some(self.module.types.register(HirType::Function {
-                params: function.params.iter().map(|param| param.ty).collect(),
-                ret: function.return_type,
-            }));
+        if let Some(ty) = self.lowered_fn_value_type(&target) {
+            return Some(ty);
+        }
+        // Not lowered yet: the signature recorded at registration, so
+        // `val f = later_fn` (a function declared after the use) is the
+        // function, not its `globals` RESULT type (todo 1123 review). The
+        // lowered function above wins once it exists: an unannotated result
+        // is VOID at registration but inferred by lowering.
+        if let Some(ty) = self.declared_function_value_types.get(&target).copied() {
+            return Some(ty);
         }
 
         match self.globals.get(&target).copied() {
+            // A declared function's `globals` entry is its RETURN type; a
+            // function declared in this unit was answered above from its
+            // registered signature (todo 1126: a forward `fn mk() -> fn(i64)
+            // -> i64` is not its result). What remains is a function-typed
+            // global value.
             Some(ty) if matches!(self.module.types.get(ty), Some(HirType::Function { .. })) => Some(ty),
             _ => self.imported_function_value_types.get(&target).copied(),
         }
@@ -1746,6 +1866,12 @@ impl Lowerer {
 
         // Check for SIMD vector instance methods
         let receiver_hir = self.lower_expr(receiver, ctx)?;
+        let receiver_hir = Self::narrowed_payload_read(receiver_hir, ctx);
+        let receiver_hir = if super::stmt_lowering::keeps_option_receiver(method) {
+            receiver_hir
+        } else {
+            self.guarded_sequence_read(receiver_hir, ctx)
+        };
 
         // Collapse an immediate Result.ok()/err().unwrap() before dispatching
         // `unwrap` on the payload. The Result projection has already bound its
@@ -1837,6 +1963,46 @@ impl Lowerer {
         // Check for builtin collection/string methods
         if let Some(result) = self.lower_builtin_method_call(&receiver_hir, method, args, ctx)? {
             return Ok(result);
+        }
+
+        // todo 1130: `t.f(args)` where `f` labels an element of a labeled
+        // tuple. A tuple has no user methods, so once no builtin tuple method
+        // took the name this is a load of that element plus a call through
+        // it (an ordinary call: MIR refuses a non-callable element, and the
+        // fn-value argument check applies). It used to be a runtime method
+        // dispatch on `Tuple.f`, which exists on neither engine.
+        let labeled_field = match self.module.types.get(receiver_hir.ty) {
+            Some(HirType::LabeledTuple(fields)) => fields
+                .iter()
+                .enumerate()
+                .find(|(_, (label, _))| label == method)
+                .map(|(i, (_, ty))| (i, *ty)),
+            _ => None,
+        };
+        if let Some((index, field_ty)) = labeled_field {
+            let ret_ty = match self.module.types.get(field_ty) {
+                Some(HirType::Function { ret, .. }) => *ret,
+                _ => TypeId::ANY,
+            };
+            let func = HirExpr {
+                kind: HirExprKind::Index {
+                    receiver: Box::new(receiver_hir),
+                    index: Box::new(HirExpr {
+                        kind: HirExprKind::Integer(index as i64),
+                        ty: TypeId::I64,
+                    }),
+                },
+                ty: field_ty,
+            };
+            let args_hir = self.lower_call_args(args, ctx)?;
+            self.check_fn_value_call_args(field_ty, args, &args_hir, method, ctx)?;
+            return Ok(HirExpr {
+                kind: HirExprKind::Call {
+                    func: Box::new(func),
+                    args: args_hir,
+                },
+                ty: ret_ty,
+            });
         }
 
         self.reject_unknown_result_method(receiver_hir.ty, method)?;
@@ -1942,7 +2108,8 @@ impl Lowerer {
             // The float-into-int check can only reject a float argument.
             let has_float_arg = positional && hir_args.iter().any(|a| matches!(a.ty, TypeId::F32 | TypeId::F64));
             // The `[u8]`-into-word-array check can only reject a `[u8]` argument.
-            let has_u8_array_arg = hir_args.iter().any(|a| self.is_u8_array_value(a));
+            let has_range_arg = hir_args.iter().any(|arg| Self::value_int_literals(arg).is_some());
+            let has_array_arg = hir_args.iter().any(|a| self.array_argument_needs_slot_check(a));
             if let Some(HirType::Struct { name: owner, .. }) = self.module.types.get(receiver_hir.ty) {
                 let bare_owner = owner.rsplit('.').next().unwrap_or(owner).to_string();
                 let declared_here = positional
@@ -1950,12 +2117,12 @@ impl Lowerer {
                         .struct_decl_files
                         .get(&bare_owner)
                         .is_some_and(|decl_file| *decl_file == self.current_file);
-                if has_u8_array_arg {
+                if has_array_arg {
                     if let Some(row) = self.method_param_array_elems.get(&format!("{bare_owner}.{method}")) {
                         self.reject_u8_arrays_in_row(row, row_args, &hir_args, &format!("{bare_owner}.{method}"))?;
                     }
                 }
-                if declared_here || has_float_arg {
+                if declared_here || has_float_arg || (has_range_arg && (positional || row_args.is_none())) {
                     let slot_types: Vec<Option<TypeId>> = self
                         .method_param_type_names
                         .get(&format!("{bare_owner}.{method}"))
@@ -1967,18 +2134,24 @@ impl Lowerer {
                             if declared_here {
                                 self.reject_callable_for_enum_slot(*pty, arg, &slot)?;
                             }
-                            // Float-into-int needs only a primitive slot type,
-                            // so it also holds for an imported owner.
-                            self.reject_float_for_int_slot(*pty, arg, &slot)?;
+                            if positional || row_args.is_none() {
+                                self.reject_out_of_range_literal(*pty, arg, &slot)?;
+                            }
+                            // Preserve the existing positional float rule when a
+                            // named integer literal triggers this admission pass.
+                            if declared_here || has_float_arg {
+                                self.reject_float_for_int_slot(*pty, arg, &slot)?;
+                            }
                         }
                     }
                 }
             }
-            if has_float_arg || has_u8_array_arg {
+            if has_float_arg || has_array_arg || has_range_arg {
                 if let Some((trait_name, names, array_row)) = self.trait_method_param_rows(&receiver_hir, method, ctx) {
                     self.reject_u8_arrays_in_row(&array_row, row_args, &hir_args, &format!("{trait_name}.{method}"))?;
-                    if positional {
-                        for (i, (arg, name)) in hir_args.iter().zip(names.iter()).enumerate() {
+                    self.reject_trait_literal_ranges(&names, row_args, &hir_args, &format!("{trait_name}.{method}"))?;
+                    if positional && has_float_arg {
+                        for (i, (arg, (_, name))) in hir_args.iter().zip(&names).enumerate() {
                             if let Some(pty) = name.as_deref().and_then(|n| self.module.types.lookup(n)) {
                                 self.reject_float_for_int_slot(pty, arg, &format!("argument {} of `{trait_name}.{method}`", i + 1))?;
                             }
@@ -2000,9 +2173,10 @@ impl Lowerer {
 
         // Look up return type from module functions
         let recv_ty = receiver_hir.ty;
+        let unannotated_erased = self.is_unannotated_erased_receiver(&receiver_hir, ctx);
         let mut return_ty = match tuple_get_return_ty {
             Some(ty) => ty,
-            None => self.method_return_type_marking_guess(recv_ty, method),
+            None => self.method_return_type_marking_guess_with_erased(recv_ty, method, unannotated_erased),
         };
         if let Some(&first_generic) = resolved_generic_args.first() {
             if first_generic != TypeId::ANY
@@ -2096,7 +2270,16 @@ impl Lowerer {
     }
 
     pub(in crate::hir::lower) fn method_return_type_marking_guess(&mut self, recv_ty: TypeId, method: &str) -> TypeId {
-        let ty = self.lookup_method_return_type(recv_ty, method);
+        self.method_return_type_marking_guess_with_erased(recv_ty, method, false)
+    }
+
+    fn method_return_type_marking_guess_with_erased(
+        &mut self,
+        recv_ty: TypeId,
+        method: &str,
+        unannotated_erased: bool,
+    ) -> TypeId {
+        let ty = self.lookup_method_return_type_with_erased(recv_ty, method, unannotated_erased);
         // A suffix-GUESSED `Result` return is tagged too, so the unknown-method
         // check never rejects code typed only by a guess.
         if self.last_method_return_guessed.get()
@@ -2164,8 +2347,17 @@ impl Lowerer {
 
     /// Look up the return type of a method from pre-registered signatures.
     fn lookup_method_return_type(&self, recv_ty: TypeId, method: &str) -> TypeId {
+        self.lookup_method_return_type_with_erased(recv_ty, method, false)
+    }
+
+    fn lookup_method_return_type_with_erased(
+        &self,
+        recv_ty: TypeId,
+        method: &str,
+        unannotated_erased: bool,
+    ) -> TypeId {
         self.last_method_return_guessed.set(false);
-        let ret = self.lookup_method_return_type_inner(recv_ty, method);
+        let ret = self.lookup_method_return_type_inner_with_erased(recv_ty, method, unannotated_erased);
         if std::env::var("SIMPLE_DEBUG_METHOD_DISPATCH").is_ok() {
             eprintln!(
                 "[HIR-METHOD-RET] .{} recv_ty={:?} recv_hir={:?} -> {:?} ({:?})",
@@ -2177,6 +2369,41 @@ impl Lowerer {
             );
         }
         ret
+    }
+
+    /// True when `receiver` is an unannotated parameter (`fn g(b, i)`) or an
+    /// explicitly `Any`-annotated local (`b: Any`), rather than a declared
+    /// trait-typed receiver (`x: Trait`, `val h = make_host()`, `Trait?`,
+    /// `self.backend`). Such a receiver can hold a builtin collection, a trait
+    /// implementer, or an unrelated class whose method returns another type.
+    fn is_unannotated_erased_receiver(&self, receiver: &HirExpr, ctx: &FunctionContext) -> bool {
+        if receiver.ty != TypeId::ANY {
+            return false;
+        }
+        let HirExprKind::Local(idx) = receiver.kind else {
+            return false;
+        };
+        let Some(local) = ctx.locals.get(idx) else {
+            return false;
+        };
+        if local.trait_dispatch_owner.is_some() {
+            return false;
+        }
+        ctx.uninferred_locals.contains_key(&idx)
+            || matches!(local.type_name_hint.as_deref(), Some("Any" | "any"))
+            || matches!(
+                ctx.local_type_names.get(&local.name).map(String::as_str),
+                Some("Any" | "any")
+            )
+    }
+
+    /// True when `method_return_types` records any owner for `.method` whose
+    /// declared return type differs from `expected_ty`.
+    fn has_disagreeing_method_owner(&self, method: &str, expected_ty: TypeId) -> bool {
+        let suffix = format!(".{method}");
+        self.method_return_types
+            .iter()
+            .any(|(name, &rt)| name.ends_with(&suffix) && rt != expected_ty)
     }
 
     /// The declared return type of `method` when every trait that declares it
@@ -2227,6 +2454,15 @@ impl Lowerer {
     }
 
     fn lookup_method_return_type_inner(&self, recv_ty: TypeId, method: &str) -> TypeId {
+        self.lookup_method_return_type_inner_with_erased(recv_ty, method, false)
+    }
+
+    fn lookup_method_return_type_inner_with_erased(
+        &self,
+        recv_ty: TypeId,
+        method: &str,
+        unannotated_erased: bool,
+    ) -> TypeId {
         // Optional unwrap: `T?` is represented as `Pointer { inner: T }`
         // (type_resolver.rs). `.unwrap()`/`.expect(...)` on such a value yields
         // the inner `T`. Genuine `Option<T>`/`Result<T,E>` enum cases are already
@@ -2354,6 +2590,9 @@ impl Lowerer {
             || matches!(self.module.types.get(recv_ty), Some(HirType::Pointer { inner, .. }) if *inner == TypeId::ANY);
         if trait_like_receiver {
             if let Some(return_type) = self.agreed_trait_method_return_type(method) {
+                if unannotated_erased && self.has_disagreeing_method_owner(method, return_type) {
+                    return TypeId::ANY;
+                }
                 return return_type;
             }
         }
@@ -2382,6 +2621,9 @@ impl Lowerer {
             }
         }
         if impls_disagree {
+            if unannotated_erased {
+                return TypeId::ANY;
+            }
             for trait_info in self.canonical_trait_infos() {
                 if let Some(sig) = trait_info.methods.get(method) {
                     if sig.return_type != TypeId::ANY && sig.return_type != TypeId::VOID {
@@ -2616,7 +2858,7 @@ impl Lowerer {
         receiver: &HirExpr,
         method: &str,
         ctx: &FunctionContext,
-    ) -> Option<(String, Vec<Option<String>>, Vec<Option<WordArraySlot>>)> {
+    ) -> Option<(String, Vec<(String, Option<String>)>, Vec<Option<WordArraySlot>>)> {
         if let HirExprKind::Local(idx) = receiver.kind {
             let local = ctx.locals.get(idx)?;
             let d = local.trait_dispatch_owner.clone().or_else(|| {
@@ -2648,16 +2890,48 @@ impl Lowerer {
         &self,
         d: &crate::hir::HirTraitDispatch,
         method: &str,
-    ) -> Option<(String, Vec<Option<String>>, Vec<Option<WordArraySlot>>)> {
+    ) -> Option<(String, Vec<(String, Option<String>)>, Vec<Option<WordArraySlot>>)> {
         let m = d.declaration.methods.iter().find(|m| m.name == method)?;
         let user = if m.params.first().is_some_and(|p| p.name == "self") { &m.params[1..] } else { &m.params[..] };
         (!user.iter().any(|p| p.variadic)).then(|| {
             (
                 d.declaration.name.clone(),
-                user.iter().map(|p| Self::simple_param_type_name(p.ty.as_ref())).collect(),
+                user.iter().map(|p| (p.name.clone(), Self::simple_param_type_name(p.ty.as_ref()))).collect(),
                 self.numeric_array_param_row(user),
             )
         })
+    }
+
+    /// Match named arguments to the declaration that supplied the trait slot.
+    /// Positional arguments occupy the remaining slots in declaration order.
+    fn reject_trait_literal_ranges(
+        &self,
+        params: &[(String, Option<String>)],
+        source: Option<&[ast::Argument]>,
+        values: &[HirExpr],
+        callee: &str,
+    ) -> LowerResult<()> {
+        let source = source.filter(|args| args.iter().any(|a| a.name.is_some()));
+        let mut next = 0;
+        for (i, value) in values.iter().enumerate() {
+            let index = match source.and_then(|args| args.get(i)).and_then(|a| a.name.as_deref()) {
+                Some(name) => match params.iter().position(|p| p.0 == name) {
+                    Some(index) => index,
+                    None => continue,
+                },
+                None => {
+                    while params.get(next).is_some_and(|p| source.is_some_and(|args| args.iter().any(|a| a.name.as_ref() == Some(&p.0)))) {
+                        next += 1;
+                    }
+                    next += 1;
+                    next - 1
+                }
+            };
+            if let Some(ty) = params.get(index).and_then(|p| p.1.as_deref()).and_then(|n| self.module.types.lookup(n)) {
+                self.reject_out_of_range_literal(ty, value, &format!("argument {} of `{callee}`", index + 1))?;
+            }
+        }
+        Ok(())
     }
 
     /// Handle builtin method calls on strings, arrays
@@ -2672,6 +2946,14 @@ impl Lowerer {
         let element_ty = match self.module.types.get(receiver.ty) {
             Some(HirType::Array { element, .. }) => Some(*element),
             _ => None,
+        };
+        // Array membership aliases share contextual numeric conversion,
+        // boolean result typing and backend dispatch. Leave dictionaries,
+        // user methods and other arities to their own resolution paths.
+        let method = if element_ty.is_some() && method == "has" && args.len() == 1 {
+            "contains"
+        } else {
+            method
         };
         let callback_param_ty = element_ty.or_else(|| {
             if method != "map" {
@@ -2694,7 +2976,7 @@ impl Lowerer {
             }
         });
         let hir_args = match (method, element_ty.or(callback_param_ty), args) {
-            ("map" | "filter", Some(element_ty), [arg]) => {
+            ("map" | "filter" | "any" | "all", Some(element_ty), [arg]) => {
                 if let Expr::Lambda {
                     params,
                     body,
@@ -2717,14 +2999,39 @@ impl Lowerer {
                     self.lower_call_args(args, ctx)?
                 }
             }
+            ("push" | "append", Some(target @ (TypeId::F64 | TypeId::F32)), [arg]) if element_ty.is_some() => {
+                let value = self.lower_expr(&arg.value, ctx)?;
+                vec![self.float_array_input(value, target, ctx)?]
+            }
+            ("set" | "insert", Some(target @ (TypeId::F64 | TypeId::F32)), [index, item]) if element_ty.is_some() => {
+                let index = self.lower_expr(&index.value, ctx)?;
+                let item = self.lower_expr(&item.value, ctx)?;
+                vec![index, self.float_array_input(item, target, ctx)?]
+            }
+            ("extend", Some(TypeId::F64 | TypeId::F32), [other])
+                if element_ty.is_some() && matches!(&other.value, Expr::Array(_) | Expr::ArrayRepeat { .. }) =>
+            {
+                let previous = self.expected_target_type.replace(receiver.ty);
+                let value = self.lower_expr(&other.value, ctx);
+                self.expected_target_type = previous;
+                vec![value?]
+            }
+            ("has" | "contains" | "index_of" | "last_index_of", Some(target @ (TypeId::F64 | TypeId::F32)), [arg]) if element_ty.is_some() => {
+                let needle = self.lower_expr(&arg.value, ctx)?;
+                vec![numeric_array::float_lookup_needle(needle, target, ctx)]
+            }
             _ => self.lower_call_args(args, ctx)?,
         };
 
         // A trait method named like a builtin (`put`, `push`) is lowered
         // here, so its declared word-array parameters are checked here too.
-        if !args.iter().any(|a| matches!(a.value, Expr::Spread(_))) && hir_args.iter().any(|a| self.is_u8_array_value(a)) {
-            if let Some((trait_name, _, array_row)) = self.trait_method_param_rows(&receiver, method, ctx) {
-                self.reject_u8_arrays_in_row(&array_row, Some(args), &hir_args, &format!("{trait_name}.{method}"))?;
+        if !args.iter().any(|a| matches!(a.value, Expr::Spread(_)))
+            && hir_args.iter().any(|a| self.array_argument_needs_slot_check(a) || Self::value_int_literals(a).is_some())
+        {
+            if let Some((trait_name, names, array_row)) = self.trait_method_param_rows(&receiver, method, ctx) {
+                let callee = format!("{trait_name}.{method}");
+                self.reject_u8_arrays_in_row(&array_row, Some(args), &hir_args, &callee)?;
+                self.reject_trait_literal_ranges(&names, Some(args), &hir_args, &callee)?;
             }
         }
 
@@ -2785,12 +3092,33 @@ impl Lowerer {
         if method == "unwrap_or"
             && !crate::mir::float_option_inline::disabled()
             && args.len() == 1
-            && self.module.types.optional_inner(receiver.ty) == Some(TypeId::F64)
+            && matches!(
+                self.module.types.optional_inner(receiver.ty),
+                Some(TypeId::F64 | TypeId::F32)
+            )
             && matches!(receiver.kind, HirExprKind::Local(_))
             && matches!(args[0].value, ast::Expr::Float(_) | ast::Expr::Identifier(_))
         {
+            let inner_ty = self.module.types.optional_inner(receiver.ty).unwrap();
             let default = self.lower_expr(&args[0].value, ctx)?;
-            if default.ty == TypeId::F64 && matches!(default.kind, HirExprKind::Float(_) | HirExprKind::Local(_)) {
+            let default_ok = if inner_ty == TypeId::F64 {
+                default.ty == TypeId::F64 && matches!(default.kind, HirExprKind::Float(_) | HirExprKind::Local(_))
+            } else {
+                (default.ty == TypeId::F32 && matches!(default.kind, HirExprKind::Float(_) | HirExprKind::Local(_)))
+                    || (default.ty == TypeId::F64 && matches!(default.kind, HirExprKind::Float(_)))
+            };
+            if default_ok {
+                let else_expr = if default.ty != inner_ty {
+                    HirExpr {
+                        kind: HirExprKind::Cast {
+                            expr: Box::new(default),
+                            target: inner_ty,
+                        },
+                        ty: inner_ty,
+                    }
+                } else {
+                    default
+                };
                 return Ok(Some(HirExpr {
                     kind: HirExprKind::If {
                         condition: Box::new(HirExpr {
@@ -2805,11 +3133,11 @@ impl Lowerer {
                                 name: "rt_unwrap_or_self".to_string(),
                                 args: vec![receiver.clone()],
                             },
-                            ty: TypeId::F64,
+                            ty: inner_ty,
                         }),
-                        else_branch: Some(Box::new(default)),
+                        else_branch: Some(Box::new(else_expr)),
                     },
-                    ty: TypeId::F64,
+                    ty: inner_ty,
                 }));
             }
         }
@@ -3273,11 +3601,7 @@ impl Lowerer {
                 // `s.count(needle)` (interpreter_method/string.rs "count") is
                 // `s.matches(&needle).count()`, a raw i64 — same "raw i64
                 // needs BoxInt before generic print/use" gap class as
-                // `index_of` above. The MIR lowering (lowering_expr_method.rs,
-                // task: jit_method_dispatch_audit_2026-07-29) expands this to
-                // `split(needle).len() - 1` (no `rt_string_count` runtime
-                // symbol exists); see that file for the documented
-                // empty-needle edge-case divergence.
+                // `index_of` above.
                 "count" => Some(TypeId::I64),
                 // `.bytes()` returns UTF-8 bytes as an array of ints (see
                 // interpreter_method/string.rs `"bytes" => Vec<Value::Int>`,
@@ -3407,6 +3731,11 @@ impl Lowerer {
                 // "length" synonym — see the string-methods comment above.
                 "len" | "length" => Some(TypeId::I64),
                 "push" => Some(receiver.ty), // Returns the new array (same type)
+                // Commit the checked floating inputs lowered above. Falling
+                // through to generic dispatch would lower the AST arguments
+                // again and hand the original erased value to the store.
+                "set" if matches!(element_ty, Some(TypeId::F32 | TypeId::F64)) => Some(TypeId::BOOL),
+                "append" | "extend" if matches!(element_ty, Some(TypeId::F32 | TypeId::F64)) => Some(receiver.ty),
                 "clear" => Some(TypeId::VOID),
                 // `[T].reserve(additional)` is the std `Reserve` trait's
                 // capacity hint: unit return, never touches `len`. Without
@@ -3449,9 +3778,8 @@ impl Lowerer {
                 // an already-tagged RuntimeValue and misdecoded by its bit
                 // pattern (0 -> "0", 1 -> "nil", 2 -> "0.0", -1 ->
                 // "<value:0xffffffffffffffff>"). Typing it I64 restores the
-                // BoxInt and picks static dispatch, which codegen already
-                // routes to `rt_index_of`.
-                "index_of" => Some(TypeId::I64),
+                // BoxInt and preserves the converted needle from float_lookup_needle.
+                "index_of" | "last_index_of" => Some(TypeId::I64),
                 // `arr.sum()` (interpreter_method/collections.rs "sum")
                 // accumulates signed and unsigned ints into an Int — same
                 // "raw i64 needs BoxInt" gap class as `index_of` above. The
@@ -3483,6 +3811,22 @@ impl Lowerer {
                 // when `i` is out of range) — see the MIR expansion in
                 // lowering_expr_method.rs.
                 "take" | "skip" | "drop" | "insert" => Some(receiver.ty),
+                // `[T].enumerate()` yields `[(i64, T)]`: `rt_array_enumerate`
+                // pushes a `rt_tuple_new(2)` of `(index, element)` per slot,
+                // the same entry shape `Dict` iteration uses. Typing it `ANY`
+                // left `for (i, v) in arr.enumerate()` bindings untyped, so a
+                // struct `v` aliased the array element on the JIT.
+                "enumerate" => match self.module.types.get(receiver.ty) {
+                    Some(HirType::Array { element, .. }) => {
+                        let element = *element;
+                        let pair = self.module.types.register(HirType::Tuple(vec![TypeId::I64, element]));
+                        Some(self.module.types.register(HirType::Array {
+                            element: pair,
+                            size: None,
+                        }))
+                    }
+                    _ => Some(TypeId::ANY),
+                },
                 // `[T].at(i)` is the bounds-checked accessor and is the ONE
                 // array method here whose result is genuinely optional, so it
                 // types as `T?` (`HirType::Pointer`) rather than bare `T`.
@@ -3709,7 +4053,35 @@ impl Lowerer {
             // Dict receiver is never a trait object.
             let result_ty = match result_ty {
                 Some(builtin_ty) if dict_kv.is_none() => {
-                    Some(self.agreed_trait_method_return_type(method).unwrap_or(builtin_ty))
+                    if self.is_unannotated_erased_receiver(&receiver, ctx) {
+                        // An unannotated/Any receiver may hold a builtin
+                        // collection, a trait implementer, or an unrelated
+                        // class whose method returns another type. Keep ANY
+                        // when the builtin itself is polymorphic (`get`,
+                        // `remove`, ...) or when any trait/class owner
+                        // disagrees on the return type, so MIR can box each
+                        // branch into ANY instead of reinterpreting it as the
+                        // trait's or builtin's return type. Declared trait
+                        // receivers (`ScreenHost`, `RenderBackend`, `Trait?`)
+                        // take the `else` arm unchanged.
+                        let trait_ret = self.agreed_trait_method_return_type(method);
+                        let effective = if builtin_ty == TypeId::ANY {
+                            TypeId::ANY
+                        } else if let Some(tr) = trait_ret {
+                            if tr != builtin_ty || self.has_disagreeing_method_owner(method, tr) {
+                                TypeId::ANY
+                            } else {
+                                tr
+                            }
+                        } else if self.has_disagreeing_method_owner(method, builtin_ty) {
+                            TypeId::ANY
+                        } else {
+                            builtin_ty
+                        };
+                        Some(effective)
+                    } else {
+                        Some(self.agreed_trait_method_return_type(method).unwrap_or(builtin_ty))
+                    }
                 }
                 other => other,
             };

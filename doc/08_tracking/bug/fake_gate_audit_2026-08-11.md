@@ -351,3 +351,62 @@ a scoped `test/` corpus) and then wire it into `code-idiom-gates.yml`;
   - `sh scripts/check/check-vacuous-specs.shs --selftest` -> `PASS — selftest only, 22 fixtures checked, 0 flagged in corpus`.
   - `test/01_unit/app/tooling/command_dispatch_spec.spl` -> `144 total, 144 passed, 0 failed`.
 - `check-vacuous-specs.shs` still exits 0 unconditionally on corpus scan and remains unwired; sections 2+ of `command_dispatch_spec.spl` and V0 baseline ratchet remain open.
+
+## 2026-12-14 release branch update
+
+The code-idiom workflow runs `check-vacuous-specs.shs --range BASE..HEAD`
+on committed changes under `test/`. A new spec without assertions or a spec
+that loses its last assertion fails. Existing V0 files can be edited without
+introducing a second frozen inventory. Other lexical findings remain advisory.
+Use `--root DIR` to enforce V0 across a directory or add `--report-only`
+for a census. A missing corpus or unreadable revision remains an error.
+
+The range fixture covers committed and working-tree differences, new and
+existing findings, deletion, empty files and incomplete scans. All 144
+command-dispatch examples passed in the compiler-library interpreter.
+Replacing the production daemon fallback with the test runner path in a
+temporary copy failed the new route assertion. TODO 1264 covers the remaining
+literal-only blocks and legacy V0 triage.
+
+## 2026-12-14 dispatch and assertion triage
+
+The dispatch suite now has 35 examples covering the registry, help routing,
+optional tools and actual test-client arguments. It retains the source-file
+and multi-target checks. The previous 144 examples included simulations of
+contradictory Rust fallback decisions. A temporary copy with a Rust override,
+missing shared-provider verb and incorrect worker-count handling failed all
+three targeted checks. The separate three-example path integrity suite passed.
+The same compiler-library table probe took 6.68 seconds before and 1.33
+seconds after building one path lookup per projection. These timings include
+interpreter startup and do not measure native CLI latency.
+
+A report-only scan under `test/` covered 25,113 files and identified 525 V0
+candidates. Both `check(false)` and `check_msg(false, ...)` from `std.spec`
+failed in the compiler-library interpreter. The scan now recognizes imported
+helpers while excluding unrelated methods and locally shadowed functions.
+Reclassifying the original 525 files left 65 V0 candidates. These include
+10 unit, 3 integration, 39 system, 4 feature and 1 performance spec plus 8
+fixtures. Only two of the original 525 paths also appeared in the runner's
+zero-expectation baseline.
+
+Within that same sample 451 files have at least one V2 constant assertion.
+A recognized helper call alone cannot establish useful coverage. TODO 1264
+tracks the remaining V0 review and TODO 1265 tracks constant assertions.
+
+### 2026-12-14 — Negated and postfix assertions
+
+The compiler-library interpreter failed both intentionally wrong controls
+(`expect_not true` and a two-element array length compared to five).
+Recognizing negated statements and known postfix matchers on simple call
+chains removes five false positives from the original sample. They cover
+audio pitch, both chained matcher specs, disk boot and QEMU smoke. This
+classifies source syntax only. The OS tests were not executed.
+TODO 1264 retains 60 candidates for review.
+
+### 2026-12-14 — Configuration and environment
+
+The four skipped config_env scenarios now read the environment and parse a
+typed SDN fixture. The compiler-library interpreter passed all four. Changing
+the worker count and supplying the missing key broke three scenarios as
+expected. The manual now includes the executed source. Removing this case
+from the 60 outstanding candidates leaves 59 for TODO 1264.

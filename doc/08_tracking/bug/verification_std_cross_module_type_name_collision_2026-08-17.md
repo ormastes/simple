@@ -1,4 +1,6 @@
 # Cross-module type-name collision: `ContractExpr`/`ContractExprKind` resolve to the wrong module
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — Status FIXED 2026-08-17; spec re-run 5/5 green; row declared CLOSED in body
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

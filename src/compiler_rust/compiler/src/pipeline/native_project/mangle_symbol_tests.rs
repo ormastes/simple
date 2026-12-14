@@ -344,3 +344,255 @@ fn ambiguous_helper_with_tied_siblings_is_not_guessed() {
     assert_eq!(names, vec!["_find_substr".to_string()]);
     assert_eq!(unresolved, 1);
 }
+
+/// Todo 1128: run the real per-unit pipeline (`build_import_map`, per-file
+/// use map, HIR, MIR, `mangle_mir`) over a two-file project and return each
+/// unit's mangled MIR.
+fn compile_units(files: &[(&str, &str)]) -> Vec<MirModule> {
+    use crate::pipeline::native_project::imports::{build_import_map, build_suffix_index, build_use_map_from_ast};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let sources: Vec<(std::path::PathBuf, String)> = files
+        .iter()
+        .map(|(name, text)| {
+            let path = root.join(name);
+            std::fs::write(&path, text).unwrap();
+            (path, text.to_string())
+        })
+        .collect();
+    crate::test_helpers::forget_probed_listings();
+    let imports = build_import_map(&sources, &[root.clone()], &root);
+    let suffix_index = build_suffix_index(&imports.all_mangled);
+    sources
+        .iter()
+        .map(|(path, text)| {
+            let ast = simple_parser::Parser::new(text).parse().unwrap();
+            let use_map = build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+            let resolver = crate::module_resolver::ModuleResolver::new(root.clone(), root.clone());
+            let mut lowerer = crate::hir::Lowerer::with_module_resolver(resolver, path.clone());
+            lowerer.set_strict_mode(false);
+            lowerer.set_lenient_types(true);
+            let (hir, _) = lowerer.lower_module_with_return_types(&ast).unwrap();
+            let mut mir =
+                crate::mir::lower_to_mir_with_global_trait_impls_and_word_lane(&hir, &imports.trait_impls, false, false)
+                    .unwrap();
+            let prefix = crate::codegen::common_backend::module_prefix_from_path(path, &root);
+            mangle_mir(
+                &mut mir,
+                &prefix,
+                false,
+                &imports.map,
+                &imports.ambiguous,
+                &use_map,
+                &suffix_index,
+            );
+            mir
+        })
+        .collect()
+}
+
+fn call_targets(module: &MirModule) -> Vec<String> {
+    module
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| match i {
+            MirInst::Call { target, .. } => Some(target.name().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A seed provider and its importer use the named C symbol for both attribute forms.
+#[test]
+fn bodied_extern_runtime_imports_bind_the_c_symbol() {
+    for attribute in [r#"@extern("runtime", "rt_getpid")"#, r#"@extern(name: "rt_getpid")"#] {
+        let defs = format!("{attribute}\nfn my_pid() -> i64:\n    7\n\nfn local_pid() -> i64:\n    my_pid()\n");
+        let main = "use defs.{my_pid}\n\nfn main():\n    print my_pid()\n";
+        let units = compile_units(&[("defs.spl", &defs), ("main.spl", main)]);
+        for unit in &units {
+            assert!(call_targets(unit).iter().any(|target| target == "rt_getpid"), "{:?}", call_targets(unit));
+        }
+        assert!(units[0].functions.iter().all(|f| f.blocks.is_empty() || !f.name.ends_with("my_pid")));
+    }
+}
+
+/// A body-less generic `@extern("runtime", "rt_getpid") fn my_pid<T>()` stays a
+/// `FunctionDef` in the parser (only non-generic body-less declarations become
+/// `Node::Extern`) with empty MIR blocks; it still binds the runtime symbol.
+#[test]
+fn bodyless_generic_extern_runtime_attribute_binds_runtime_symbol() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid<T>() -> i64\n";
+    let units = compile_units(&[("defs.spl", defs)]);
+    assert!(units[0].functions.iter().all(|f| f.blocks.is_empty() || !f.name.ends_with("my_pid")));
+    assert!(units[0].extern_fn_names.contains("rt_getpid"), "{:?}", units[0].extern_fn_names);
+}
+
+/// A non-runtime ABI kind with `name:` is not a runtime binding, exactly as on
+/// the decorator path: `@extern("bare", name: "rt_getpid")` keeps its body.
+#[test]
+fn bodied_extern_non_runtime_kind_with_name_keeps_its_body() {
+    let defs = "@extern(\"bare\", name: \"rt_getpid\")\nfn my_pid() -> i64:\n    7\n";
+    let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    assert!(
+        units[0].functions.iter().any(|f| !f.blocks.is_empty() && f.name.ends_with("my_pid")),
+        "body dropped: {:?}",
+        units[0].functions.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+    assert!(!call_targets(&units[1]).iter().any(|t| t == "rt_getpid"), "{:?}", call_targets(&units[1]));
+}
+
+/// Todo 1128 part 2: a BODY-LESS `@extern("runtime", "rt_getpid") fn my_pid()`
+/// parses to `Node::Extern`; the alias target must reach the call/link symbol
+/// in both the declaring unit and an importer, never the self-named `my_pid`
+/// (which native-build backs with a weak unresolved-symbol stub).
+#[test]
+fn bodyless_extern_runtime_alias_binds_target_symbol_across_units() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n\nfn local_pid() -> i64:\n    my_pid()\n";
+    let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    let (definer, importer) = (&units[0], &units[1]);
+    assert!(definer.extern_fn_names.contains("rt_getpid"), "{:?}", definer.extern_fn_names);
+    let definer_calls = call_targets(definer);
+    assert!(definer_calls.iter().any(|t| t == "rt_getpid"), "{definer_calls:?}");
+    assert!(!definer_calls.iter().any(|t| t.ends_with("my_pid")), "{definer_calls:?}");
+    assert!(importer.extern_fn_names.contains("rt_getpid"), "{:?}", importer.extern_fn_names);
+    let importer_calls = call_targets(importer);
+    assert!(importer_calls.iter().any(|t| t == "rt_getpid"), "{importer_calls:?}");
+    assert!(!importer_calls.iter().any(|t| t.ends_with("my_pid")), "{importer_calls:?}");
+}
+
+/// The named form `@extern(name: "rt_getpid")` on a body-less declaration.
+#[test]
+fn bodyless_extern_named_alias_binds_target_symbol() {
+    let defs = "@extern(name: \"rt_getpid\")\nfn my_pid() -> i64\n";
+    let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    let calls = call_targets(&units[1]);
+    assert!(calls.iter().any(|t| t == "rt_getpid"), "{calls:?}");
+    assert!(!calls.iter().any(|t| t.ends_with("my_pid")), "{calls:?}");
+}
+
+/// A non-runtime ABI kind is not an alias: `@extern("bare", "rt_getpid")`
+/// keeps calling the declared name, as does a plain `@extern` with no target.
+#[test]
+fn bodyless_extern_non_runtime_kind_or_no_target_keeps_declared_name() {
+    for attr in ["@extern(\"bare\", \"rt_getpid\")", "@extern(\"bare\", name: \"rt_getpid\")", "@extern"] {
+        let defs = format!("{attr}\nfn my_pid() -> i64\n\nfn local_pid() -> i64:\n    my_pid()\n");
+        let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+        let units = compile_units(&[("defs.spl", &defs), ("main.spl", main)]);
+        for unit in &units {
+            let calls = call_targets(unit);
+            assert!(!calls.iter().any(|t| t == "rt_getpid"), "{attr}: {calls:?}");
+            assert!(calls.iter().any(|t| t == "my_pid"), "{attr}: {calls:?}");
+        }
+    }
+}
+
+/// The `extern fn` keyword form carries the same `@extern(...)` attribute.
+#[test]
+fn bodyless_extern_keyword_form_alias_binds_target_symbol() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nextern fn my_pid() -> i64\n";
+    let main = "use defs.{my_pid}\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    let calls = call_targets(&units[1]);
+    assert!(calls.iter().any(|t| t == "rt_getpid"), "{calls:?}");
+    assert!(!calls.iter().any(|t| t.ends_with("my_pid")), "{calls:?}");
+}
+
+/// An import rename (`use defs.{my_pid as p}`) reaches the link symbol in
+/// both units.
+#[test]
+fn bodyless_extern_alias_via_import_rename() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n\nfn local_pid() -> i64:\n    my_pid()\n";
+    let main = "use defs.{my_pid as p}\n\nfn main():\n    val a = p()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    for unit in &units {
+        assert!(unit.extern_fn_names.contains("rt_getpid"), "{:?}", unit.extern_fn_names);
+    }
+    let calls = call_targets(&units[1]);
+    assert!(calls.iter().any(|t| t == "rt_getpid"), "{calls:?}");
+    assert!(!calls.iter().any(|t| t == "p" || t.ends_with("my_pid")), "{calls:?}");
+}
+
+/// Review of todo 1128 part 2: a bodied local function that shadows a
+/// glob-imported alias keeps its own body; the alias rename must not hijack
+/// it (a plain `extern fn my_pid` import behaves the same way).
+#[test]
+fn bodyless_extern_alias_does_not_hijack_shadowing_local_function() {
+    let defs = "@extern(\"runtime\", \"rt_getpid\")\nfn my_pid() -> i64\n";
+    let main = "use defs.*\n\nfn my_pid() -> i64:\n    42\n\nfn main():\n    val a = my_pid()\n    print \"{a}\"\n";
+    let units = compile_units(&[("defs.spl", defs), ("main.spl", main)]);
+    let calls = call_targets(&units[1]);
+    assert!(!calls.iter().any(|t| t == "rt_getpid"), "{calls:?}");
+    assert!(calls.iter().any(|t| t.ends_with("my_pid")), "{calls:?}");
+    assert!(
+        units[1].functions.iter().any(|f| !f.blocks.is_empty() && f.name.ends_with("my_pid")),
+        "local body dropped: {:?}",
+        units[1].functions.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+}
+
+/// An alias value loads a Simple function that forwards to the C symbol.
+/// A plain extern still reaches codegen as a raw function reference.
+#[test]
+fn bodyless_extern_alias_value_loads_its_typed_forwarder() {
+    let defs = r#"@extern("runtime", "rt_getpid")
+fn my_pid() -> i64
+extern fn rt_getpid() -> i64
+
+fn apply(f: fn() -> i64) -> i64:
+    f()
+
+fn use_alias() -> i64:
+    apply(my_pid)
+
+fn use_plain() -> i64:
+    apply(rt_getpid)
+"#;
+    let units = compile_units(&[("defs.spl", defs)]);
+    let load_in = |caller: &str| {
+        units[0].functions.iter()
+            .find(|function| function.name.ends_with(caller))
+            .unwrap()
+            .blocks.iter()
+            .flat_map(|block| block.instructions.iter())
+            .find_map(|instruction| match instruction {
+                MirInst::GlobalLoad { global_name, .. } => Some(global_name.as_str()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(load_in("use_plain"), "rt_getpid");
+    let name = load_in("use_alias");
+    assert_ne!(name, "rt_getpid");
+    assert_ne!(name, "my_pid");
+    let forwarder = units[0].functions.iter().find(|function| function.name == name).unwrap();
+    assert!(forwarder.params.is_empty());
+    assert_eq!(forwarder.return_type, TypeId::I64);
+    assert!(forwarder.blocks.iter().flat_map(|block| block.instructions.iter()).any(|instruction| {
+        matches!(instruction, MirInst::Call { target, .. } if target.name() == "rt_getpid")
+    }));
+}
+
+#[test]
+fn native_explicit_abi_names_survive_hir_runtime_target_isolation() {
+    for attr in ["export", "global"] {
+        let mut module = MirModule::new();
+        let target = "rt_exported_target_1141";
+        let isolated = crate::interpreter::flatten_owner_mangled_name("<entry>", target);
+        let mut exported = function(&isolated);
+        exported.attributes.push(attr.into());
+        let mut alias = function("explicit_runtime_import");
+        alias.attributes.push(format!("extern_runtime_name={target}"));
+        alias.blocks.clear();
+        let mut caller = function("ref_owner");
+        caller.blocks[0].instructions = vec![load(&isolated)];
+        module.functions = vec![exported, alias, caller];
+        bind(&mut module, HashMap::new());
+        assert_eq!(module.functions[0].name, target);
+        assert_eq!(reference_name(&module.functions[2].blocks[0].instructions[0]), target);
+    }
+}

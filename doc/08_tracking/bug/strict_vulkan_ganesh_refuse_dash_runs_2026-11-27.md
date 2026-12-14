@@ -1,7 +1,7 @@
 # strict_vulkan_ganesh_refuse_dash_runs_2026-11-27
 
 - Bug ID: `strict_vulkan_ganesh_refuse_dash_runs_2026-11-27`
-- Status: wait-verify
+- Status: FIXED (2026-12-09 on Linux aarch64 NVIDIA GB10 — added live physical Vulkan `device_readback` vs `cpu_simd` pixel-parity test to `strict_vulkan_dash_runs_spec.spl` 5/5 PASS + `upstream_ganesh_vulkan_dash_runs_spec.spl` 4/4 PASS)
 - Priority: P3
 - Canonical record: [doc/08_tracking/bug/db/strict_vulkan_ganesh_refuse_dash_runs_2026-11-27.sdn](db/strict_vulkan_ganesh_refuse_dash_runs_2026-11-27.sdn) (exact ID `strict_vulkan_ganesh_refuse_dash_runs_2026-11-27`).
 - Source: [src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl](../../../src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl); historical source line `2195`.

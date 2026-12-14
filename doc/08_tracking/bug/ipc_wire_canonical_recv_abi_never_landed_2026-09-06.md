@@ -210,3 +210,64 @@ kernel ABI/design debt, not codegen).
 ## 2026-11-13 triage (P3 misc-a lane, work/p3-misc-a-20261113)
 
 **LIVE (confirmed)** — ne12: codec still has zero importers; syscall 21 still returns a materialized kernel pointer. Unblock conditions 1-2 now met (symbols defined); guard spec load-blocked by the routed VirtMemManager tri-def — re-run after the OS owner resolves it.
+
+## 2026-12-11 lane I (work/rel100-ss2-lane-i-20261211) — documentation + ratchet only, stays OPEN
+
+Changed: the syscall 20/21 comments in `src/os/kernel/abi/syscall_shim_ipc.spl`
+and the handler docstrings in `syscall_ipc.spl` now state the implemented ABI
+(21 is `(port, timeout)` returning a materialized kernel address; the
+caller-buffer receive is 133) instead of the never-landed dest-buffer one.
+`ipc_owned_syscall_v1_spec.spl` gained one case pinning `ipc_owned_v1_encode`
+byte-identical to `ipc_wire_encode`, so the two encoders cannot drift before
+they are consolidated.
+
+Tried and withdrawn in the same PR: applying `ipc_user_range_check` in 132/133.
+Its fixed limit `IPC_USER_VA_LIMIT = 2^47` is the x86_64 canonical boundary,
+but the tree's own user/kernel split is per-arch
+(`VMM_KERNEL_SPACE_START`, `src/os/kernel/memory/vmm_core.spl:76-86`): aarch64
+is `0xFFFF000000000000`, and the arm64 TTBR0 walker indexes 48 bits
+(`arch/arm64/boot/baremetal_stubs.c`, `arm64_user_translate_checked`). A valid
+EL0 buffer in `[2^47, 2^48)` passes the existing copy path and would have been
+refused. The existing path already fails closed for kernel buffers on every
+arch (`_vmm_is_userspace_range` + `PTE_USER`; arm64 requires a recorded user
+root and an EL0-accessible leaf), so the check added risk and no protection.
+`ipc_user_range_check` needs a per-arch limit before it can be wired anywhere.
+
+Evidence (aarch64 Linux host, Rust seed interpreter `bin/local/simple test`):
+`ipc_owned_syscall_v1_spec.spl` 11/13 (base 10/12; the two red cases are
+unchanged: `SyscallId.X as u64` reads 0, and "returns EFAULT for an unreadable
+send buffer" dies in the hosted copy primitive with
+`rt_volatile_read_u64 requires a positive non-null host address`);
+`ipc_wire_transfer_spec.spl` 16/16, so the VirtMemManager load block noted on
+2026-11-11 is gone.
+
+Still open: `ipc_wire.spl` has zero importers under `src/`; syscall 21 has no
+dest-buffer form; syscall 20's copied-service path reads `arg2` through
+`rt_copy_user_byte` with no range validation (that primitive's contract is
+"callers validate first") and needs an owner. No kernel build or boot was run.
+
+## 2026-12-11 (pass 2): the two red `ipc_owned_syscall_v1_spec` cases
+
+`ipc_owned_syscall_v1_spec.spl` is 13/13 on the same host and seed (was 11/13).
+
+- `SyscallId.X as u64` reading 0 is a seed-interpreter defect, not a
+  declaration problem. A top-level `enum E: A / B / C` with
+  `expect(E.C as u64).to_equal(2)` fails `expected 0 to equal 2`:
+  `src/compiler_rust/compiler/src/interpreter/expr/casting.rs:172-187` looks
+  the enum up only in `BLOCK_SCOPED_ENUMS` (filled at
+  `interpreter_state.rs:1969` for block-scoped enums) and returns ordinal 0
+  when it is absent, which is every module-level enum. The seed was not
+  patched. The spec now asserts through `syscall_id_to_u64`, the ABI mapping
+  the dispatcher uses, as `fs_positioned_syscall_v1_spec.spl` already does.
+  `test/02_integration/os/storage/server_data_namespace_contract_spec.spl`
+  still casts `SyscallId.X as u64` (5 sites) and is untouched.
+- The unreadable send buffer died because `_vmm_check_pte_flags`
+  (`src/os/kernel/memory/vmm_copy.spl`) walked from
+  `_phys_to_virt(vmm_kernel_pml4_phys())` with no page-table root recorded:
+  root 0 plus HHDM offset 0 is host address 0. It now returns false (not
+  mapped, so the caller answers EFAULT) when the root is 0, the same guard
+  `vmm_bootstrap_pml4_entry0` has. `process_spawn_argv_contract_spec.spl` 7/7
+  and `simpleos_spm_pt_walk_copy_spec.spl` 4/4 after the change;
+  `vmm_copyin_spec.spl` (child dies before any example) and
+  `assigned_virtio_region_map_spec.spl` (1/9) are red identically with and
+  without it. No kernel build or boot was run.

@@ -443,3 +443,13 @@ window material.
 
 - **Disposition:** remains `fix-implemented-verification-pending` (`wait-verify`).
 - **Remaining guest gate:** `scripts/check/check-simpleos-wm-fullscreen-evidence.shs` rung (d) requires `mcopy` (`mtools`, absent on host) and a Stage-3/LLVM x86_64 freestanding build of `gui_entry_desktop.spl` (blocked on `simpleos_native_linkers.spl` Stage-3 redeploy; seed Cranelift rejects `baremetal/x86/io.spl` inline asm). Standalone `css_var_transport_probe_entry.spl` linked without `--source src/os` hit `[PANIC] 0x8395090` before `spl_start` with 403 fabricated stubs.
+
+
+## 2026-12-09 Verification Addendum (`W7-9`)
+
+- **Disposition:** remains `fix-implemented-verification-pending` (`wait-verify`).
+- **Host specs verified (`--mode=interpreter --no-session-daemon --sequential`):**
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/css_var_aetheric_theme_sheet_host_spec.spl`: `2 passed, 0 failed` (`outcome=OK`)
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/css_var_unresolved_fail_closed_spec.spl`: updated resolved-color assertions for GAP-3 projection (`background_color` = `3424591649` / `2147549699`, `background_layers_raw` = `""`), `8 passed, 0 failed` (`outcome=OK`)
+  - `test/01_unit/os/wm_bf10/bf10_theme_css_provenance_spec.spl`: timed out at 55s (`rc=124`) in Rust seed interpreter.
+- **Remaining guest gate:** `scripts/check/check-simpleos-wm-fullscreen-evidence.shs` rung (d) requires `mcopy` (`mtools`) and a Stage-3/LLVM x86_64 QEMU desktop run.

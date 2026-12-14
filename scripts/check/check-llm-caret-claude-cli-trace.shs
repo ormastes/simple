@@ -4,9 +4,11 @@ set -eu
 report="doc/09_report/llm_caret_claude_cli_traceability.md"
 symbol_inventory="doc/09_report/llm_caret_claude_cli_symbols.tsv"
 src_dir="src/app/llm_caret"
-symbols_file=$(mktemp)
-counts_file=$(mktemp)
-trap 'rm -f "$symbols_file" "$counts_file"' EXIT
+error() { echo "ERROR — nothing was checked ($*)" >&2; exit 2; }
+tmp=$(mktemp -d) || error "cannot create inventory directory"
+trap 'rm -rf "$tmp"' EXIT
+symbols_file=$tmp/symbols
+counts_file=$tmp/counts
 failed=0
 
 if [ ! -f "$report" ]; then
@@ -15,18 +17,24 @@ if [ ! -f "$report" ]; then
   exit 1
 fi
 
-total=$(find "$src_dir" -maxdepth 1 -name '*.spl' | wc -l | tr -d ' ')
+find "$src_dir" -maxdepth 1 -type f -name '*.spl' -print >"$tmp/files" ||
+  error "Caret source enumeration failed"
+total=0
 mapped=0
 total_loc=0
 mapped_loc=0
-for file in "$src_dir"/*.spl; do
-  file_loc=$(wc -l < "$file" | tr -d ' ')
+while IFS= read -r file; do
+  file_loc=$(awk 'END { print NR }' "$file") || error "cannot read $file"
+  total=$((total + 1))
   total_loc=$((total_loc + file_loc))
-  if grep -q "| \`$file\` |" "$report"; then
+  if grep -F "| \`$file\` |" "$report" >/dev/null; then
     mapped=$((mapped + 1))
     mapped_loc=$((mapped_loc + file_loc))
+  else
+    [ "$?" -eq 1 ] || error "cannot scan $report"
   fi
-done
+done <"$tmp/files"
+[ "$total" -gt 0 ] && [ "$total_loc" -gt 0 ] || error "empty Caret source inventory"
 
 percent=$((mapped * 100 / total))
 loc_percent=$((mapped_loc * 100 / total_loc))
@@ -55,7 +63,7 @@ for symbol in "function:main" "class:QueryEngine" "type:QueryEngineConfig" "type
   fi
 done
 
-for file in "$src_dir"/*.spl; do
+while IFS= read -r file; do
   awk -v file="$file" '
   /^extern fn / { name=$3; sub(/\(.*/, "", name); print file "\t" "extern:" name }
   /^pub extern fn / { name=$4; sub(/\(.*/, "", name); print file "\t" "extern:" name }
@@ -63,10 +71,11 @@ for file in "$src_dir"/*.spl; do
   /^pub struct / { name=$3; sub(/:.*/, "", name); print file "\t" "struct:" name }
   /^pub fn / { name=$3; sub(/\(.*/, "", name); print file "\t" "fn:" name }
   /^fn / { name=$2; sub(/\(.*/, "", name); print file "\t" "fn:" name }
-  ' "$file"
-done | sort -u > "$symbols_file"
-
-symbol_total=$(wc -l < "$symbols_file" | tr -d ' ')
+  ' "$file" || error "cannot scan symbols in $file"
+done <"$tmp/files" >"$tmp/raw"
+LC_ALL=C sort -u "$tmp/raw" >"$symbols_file" || error "cannot sort symbols"
+symbol_total=$(awk 'END { print NR }' "$symbols_file") || error "cannot count symbols"
+[ "$symbol_total" -gt 0 ] || error "empty Caret symbol inventory"
 symbol_traced=0
 if [ ! -f "$symbol_inventory" ]; then
   echo "llm_caret_symbol_inventory=missing"
@@ -76,12 +85,13 @@ else
     BEGIN {
       traced = 0
       stale = 0
-      while ((getline line < inv) > 0) {
+      while ((rc = getline line < inv) > 0) {
         sub(/\r$/, "", line)
         inv_seen[line] = 1
       }
+      if (rc < 0) exit 2
       close(inv)
-      while ((getline line < sym) > 0) {
+      while ((rc = getline line < sym) > 0) {
         sub(/\r$/, "", line)
         sym_seen[line] = 1
         if (line in inv_seen) {
@@ -91,8 +101,9 @@ else
           print "missing_symbol_trace=" parts[1] ":" parts[2]
         }
       }
+      if (rc < 0) exit 2
       close(sym)
-      while ((getline line < inv) > 0) {
+      while ((rc = getline line < inv) > 0) {
         sub(/\r$/, "", line)
         if (!(line in sym_seen)) {
           split(line, parts, "\t")
@@ -100,11 +111,12 @@ else
           stale = 1
         }
       }
+      if (rc < 0) exit 2
       close(inv)
       printf "%d %d\n", traced, stale > counts
       close(counts)
     }
-  '
+  ' || error "cannot compare symbols"
   read -r symbol_traced stale_found < "$counts_file"
   if [ "${stale_found:-0}" -ne 0 ]; then
     failed=1
@@ -123,4 +135,4 @@ if [ "$failed" -ne 0 ]; then
   exit 1
 fi
 
-echo "STATUS: PASS llm-caret-claude-cli-trace"
+echo "STATUS: PASS llm-caret-claude-cli-trace files=$total checked symbols=$symbol_total"

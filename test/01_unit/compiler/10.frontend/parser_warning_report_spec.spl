@@ -1,0 +1,110 @@
+# Purpose and audience: executable specification evidence for compiler frontend and CLI engineers.
+# @req REQ-SSPEC-UNIT
+"""
+# Parser Warning Reporting In Normal Runs
+
+**Bug:** parser_deprecation_warnings_only_printed_under_frontend_trace_2026-12-11
+**Ruling:** Fable 2026-12-11 item 2.
+
+## Overview
+
+Parser warnings used to print only under frontend trace, so legacy syntax was
+accepted silently. A non-silent parse now reports them on stderr for files of
+the entry's own package (nearest `simple.sdn`, or none for the implicit client
+unit), never for the stdlib or other dependencies, at most 20 lines per run
+plus one "N more" line. LOG001 is lint-only. `--allow-deprecated` (pure CLI,
+same switch as the seed) and SIMPLE_ALLOW_DEPRECATED=1 silence them.
+Implementation: src/compiler/10.frontend/core/parser_warning_report.spl.
+"""
+use std.spec.*
+use std.spec.step
+use std.nogc_async_mut.io.env_ops.{env_set}
+use std.io_runtime.{cwd}
+use compiler.frontend.core.parser_warning_report.*
+use app.cli._CliMain.args_and_os_commands.{parse_global_flags}
+
+val ENTRY = "test/01_unit/compiler/10.frontend/fixtures/stmt_juxtaposed.spl"
+val SIBLING = "test/01_unit/compiler/10.frontend/fixtures/deref_scalar.spl"
+val STDLIB = "src/lib/common/parser/ast.spl"
+
+fn reset():
+    env_set("SIMPLE_ALLOW_DEPRECATED", "")
+    env_set("SIMPLE_NO_DEPRECATED_WARNINGS", "")
+    val _ = parser_warning_report_finish_line()
+
+describe "parser warning report scope":
+    it "prints nothing before an entry is registered":
+        # @req REQ-SSPEC-UNIT
+        step("tools and silent parses never print")
+        reset()
+        expect(parser_warning_report_lines(ENTRY, ["line 1:1: W-STMT-END-001: x"]).len()).to_equal(0)
+
+    it "prints the entry package's warnings and skips the stdlib":
+        # @req REQ-SSPEC-UNIT
+        step("same package prints, src/lib (its own simple.sdn) stays quiet")
+        reset()
+        parser_warning_report_begin(ENTRY)
+        val own = parser_warning_report_lines(SIBLING, ["line 2:5: Deprecated syntax for type parameters"])
+        expect(own.len()).to_equal(1)
+        expect(own[0]).to_contain(SIBLING)
+        expect(own[0]).to_contain("Deprecated syntax")
+        expect(parser_warning_report_lines(STDLIB, ["line 3:1: Deprecated syntax for type parameters"]).len()).to_equal(0)
+
+    it "never prints LOG001 in a run":
+        # @req REQ-SSPEC-UNIT
+        step("LOG001 belongs to simple lint / check")
+        reset()
+        parser_warning_report_begin(ENTRY)
+        expect(parser_warning_report_lines(ENTRY, ["line 1:1: LOG001: use log() instead of print() in non-script code"]).len()).to_equal(0)
+
+    it "caps a run at 20 lines and summarises the rest once":
+        # @req REQ-SSPEC-UNIT
+        step("25 warnings -> 20 lines + one '5 more' line")
+        reset()
+        parser_warning_report_begin(ENTRY)
+        var ws: [text] = []
+        var i = 0
+        while i < 25:
+            ws.push("line {i + 1}:1: W-STMT-END-001: expected end of statement")
+            i = i + 1
+        expect(parser_warning_report_lines(ENTRY, ws).len()).to_equal(20)
+        expect(parser_warning_report_finish_line()).to_contain("5 more parser warning(s) not shown")
+
+    it "matches a relative entry against an absolute import path":
+        # @req REQ-SSPEC-UNIT
+        step("both resolve to the same package root")
+        reset()
+        parser_warning_report_begin(ENTRY)
+        val abs_sibling = cwd() + "/" + SIBLING
+        expect(parser_warning_report_lines(abs_sibling, ["line 1:1: W-STMT-END-001: x"]).len()).to_equal(1)
+        expect(parser_warning_report_lines("./" + SIBLING, ["line 1:1: W-STMT-END-001: x"]).len()).to_equal(1)
+
+    it "prints through report_file and finish without failing":
+        # @req REQ-SSPEC-UNIT
+        step("the stderr path runs")
+        reset()
+        parser_warning_report_begin(ENTRY)
+        var ws: [text] = []
+        var i = 0
+        while i < 2:
+            ws.push("line {i + 1}:1: W-STMT-END-001: expected end of statement")
+            i = i + 1
+        parser_warning_report_file(ENTRY, ws)
+        parser_warning_report_finish()
+        expect(parser_warning_report_finish_line()).to_equal("")
+
+describe "parser warning silencing":
+    it "is silenced by SIMPLE_ALLOW_DEPRECATED=1":
+        # @req REQ-SSPEC-UNIT
+        step("the seed's env name")
+        reset()
+        parser_warning_report_begin(ENTRY)
+        env_set("SIMPLE_ALLOW_DEPRECATED", "1")
+        expect(parser_warning_report_lines(ENTRY, ["line 1:1: Deprecated syntax for type parameters"]).len()).to_equal(0)
+        reset()
+
+    it "accepts --allow-deprecated on the pure CLI":
+        # @req REQ-SSPEC-UNIT
+        step("the seed's switch name")
+        expect(parse_global_flags(["--allow-deprecated", "run", "x.spl"]).allow_deprecated).to_equal(true)
+        expect(parse_global_flags(["run", "x.spl"]).allow_deprecated).to_equal(false)

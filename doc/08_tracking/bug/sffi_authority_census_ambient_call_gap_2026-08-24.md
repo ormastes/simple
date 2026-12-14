@@ -98,3 +98,12 @@ shell census stays labelled partial.
 - `test/03_system/compiler/sffi_ambient_census_acceptance_spec.spl`: 2/2 PASS (`--mode=interpreter`).
 - `test/01_unit/compiler/tools/sffi_hir_call_rows_spec.spl`: timed out (>50s) in Rust seed interpreter.
 - Pending: native binary run of all 3 specs, whole-tree `sffi_hir_call_rows` run, and cross-runtime contract ID consumption (criterion 4).
+
+## 2026-12-09 Verification (w7-5 bugs-3, branch `work/goal-w7-p2-sffi-895-910-911-20261209`)
+
+- **Status:** `wait-verify`
+- `test/01_unit/compiler/tools/sffi_hir_call_rows_spec.spl`: 6/6 PASS (`--mode=interpreter`, `SIMPLE_LIB=$PWD/src`, completed in ~106s).
+- `test/02_integration/compiler/sffi_hir_call_rows_spec.spl`: 1/1 PASS (`--mode=interpreter`).
+- `test/03_system/compiler/sffi_ambient_census_acceptance_spec.spl`: 2/2 PASS (`--mode=interpreter`).
+- `sh scripts/audit/sffi-call-authority-census.shs --summary`: PASS (`22992 raw_call_sites`, `4251 distinct_called_symbols`, `14772 missing`, `4183 lexical_unsafe`, `2121 ambient`, `1916 function_unsafe`).
+- Remaining (unchanged): native binary run of all 3 specs, whole-tree `sffi_hir_call_rows` execution, and cross-runtime contract ID consumption (criterion 4).

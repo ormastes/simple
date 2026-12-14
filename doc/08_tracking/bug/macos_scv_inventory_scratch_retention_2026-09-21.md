@@ -129,3 +129,11 @@ fabricated-receipt negatives refuse before producer invocation. Full admission
 of the previously selected producer currently fails the sanity version binding
 (`1.0.1-beta.1` receipt versus `1.0.0-beta.14` checkout). Consequently the prior
 MIR row remains diagnostic history, and no new native qualification is claimed.
+
+
+## Apple M4 Host Probe (2026-12-09, Wave 4)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `BuildVersion 25F71`, 24 GiB RAM)
+- **Observed behavior on `release/1.0.0` (`simple`):**
+  - SCV parse-closure scratch cleanup runs during `native-build`: `[parse-closure] parent_walks=1 selected=92 ... scratch=reclaimed` (though multi-module `native_build_worker` exited 1 with `native-build closure request differs from inherited source authority` on uncommitted tree edits when testing `test/fixtures/scv_inventory_memory/profile.spl`).
+  - `scripts/check/check-scv-inventory-resource-profile.shs` requires an admitted Stage-2 compiler (`stage2-provenance.receipt` + `stage2-sanity.receipt`). Full Stage3 `jobs=8` verification awaits Wave 5 bootstrap.

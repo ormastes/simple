@@ -33,6 +33,7 @@ use compiler.core.parser.{parser_advance, parser_expect, parser_error, parser_pa
 use compiler.core.parser.{parser_fixed_array_elem, parser_fixed_array_size}
 use compiler.core.parser.{parser_legacy_let_decl_ahead, parser_consume_legacy_let_prefix}
 use compiler.core.parser.{par_prof_enabled}
+use compiler.core.parser.{parser_warn_bracket_generic}
 use compiler.frontend.core.lexer.{lex_token_start_get, lex_source_slice}
 use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_commit, lex_snapshot_rollback}
 use compiler.core.parser.{parser_tok_save, parser_tok_restore}
@@ -49,7 +50,7 @@ use compiler.core.ast.{decl_fn, decl_impl_block, decl_ce_block, decl_set_impl_tr
 use compiler.frontend.core._Ast.decl_nodes.{decl_impl_block_typed}
 use compiler.core.ast.{decl_set_param_defaults, decl_set_param_muts, decl_encode_assoc_type_entry, decl_set_assoc_types}
 use compiler.frontend.core.parser_identifiers.{declaration_identifier_text}
-use std.nogc_sync_mut.io_runtime.{time_now_unix_micros}
+use std.nogc_async_mut.io.time_ops.{time_now_unix_micros}
 use std.string_core.{char_code}
 
 # ---------------------------------------------------------------------------
@@ -166,7 +167,13 @@ fn _export_record_reexport_surface(reexport_decl: i64, is_wildcard: bool = false
         if reexport_source_module != "":
             var qualified_items: [text] = []
             for reexported_item in reexported_items:
-                qualified_items.push(reexport_source_module + "." + reexported_item)
+                # The unbraced `export use a.b.name [as alias]` records the
+                # whole path as both source and item; qualifying it again
+                # would double the path.
+                if reexported_item == reexport_source_module or reexported_item.starts_with(reexport_source_module + ":"):
+                    qualified_items.push(reexported_item)
+                else:
+                    qualified_items.push(reexport_source_module + "." + reexported_item)
             module_add_decl(decl_export_names(qualified_items, 0))
         else:
             module_add_decl(decl_export_names(reexported_items, 0))
@@ -831,6 +838,8 @@ fn parse_impl_target_type(has_explicit_params: bool, collect_leaf: bool = false)
     # parse_type_params only accepts names/constraints and stops at the '<'
     # of a nested application such as Result<T, E>.
     val square = k == TOK_LBRACKET
+    if square:
+        parser_warn_bracket_generic("type parameters", name)
     parser_advance()
     while true:
         val arg_is_ident = par_kind_get() == TOK_IDENT

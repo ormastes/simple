@@ -1,0 +1,114 @@
+"""
+## Purpose and audience
+Executable contract for the root of a session snapshot: the projection from
+`ui_access_session_describe` is a tree, not a flat list. Its surface names a
+synthetic root node, every session node is a child of that root, and tree
+consumers such as `ui_access_render_compact_tree` (the non-visual semantic
+textual interface) render it. Written for owners of `common.ui.access` and
+for adapter authors who walk session snapshots.
+## Operator workflow
+bin/simple run test/01_unit/lib/common/ui/access_session_root_spec.spl
+## Compatibility and limitations
+The root is synthetic and view-independent: it is not a session node, carries
+no actions, and its id (`<session>#root`) cannot be created or targeted by a
+command. Sessions are flat below the root; nested session nodes do not exist.
+"""
+# Lifecycle: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# Bug: doc/08_tracking/bug/ui_access_session_snapshot_has_no_root_2026-12-11.md
+use std.spec.step
+use std.spec.{describe, it, expect}
+use common.types.{Count}
+use common.ui.access.{
+    UiAccessSession,
+    UiAccessSnapshot,
+    UiAccessSessionErrorKind,
+    UiAccessNodeRef,
+    UiAccessCommand,
+    UiCompactRenderOptions,
+    ui_access_session_new,
+    ui_access_session_attach_view,
+    ui_access_session_execute,
+    ui_access_session_describe,
+    ui_access_find_node,
+    ui_access_render_compact_tree,
+    ui_access_snapshot_to_json
+}
+
+fn _cmd(kind: text, node_id: text, generation: i64, value: text) -> UiAccessCommand:
+    UiAccessCommand(kind: kind, target: UiAccessNodeRef(node_id: node_id, generation: generation), value: value)
+
+fn session_with_nodes(count: i64) -> UiAccessSession:
+    var s = ui_access_session_new("sheet:s1", "office_sheets", "budget.ssheet")
+    s = ui_access_session_attach_view(s, "tui-1", "tui").unwrap()
+    s = ui_access_session_attach_view(s, "llm-1", "llm").unwrap()
+    var i: i64 = 0
+    while i < count:
+        s = ui_access_session_execute(s, _cmd("create", "N{i}", 0, "v{i}"), s.revision).unwrap()
+        i = i + 1
+    s
+
+fn _render_options() -> UiCompactRenderOptions:
+    UiCompactRenderOptions(surface_id: "", root_id: "", frame_id: "", max_depth: Count(value: -1), max_nodes: Count(value: 0), include_unsupported: true)
+
+fn reachable_from_root(snapshot: UiAccessSnapshot) -> [text]:
+    var seen: [text] = []
+    var queue: [text] = [snapshot.surfaces[0].root_canonical_id]
+    var at = 0
+    while at < queue.len():
+        val id = queue[at]
+        at = at + 1
+        if seen.contains(id):
+            continue
+        val found = ui_access_find_node(snapshot, id)
+        if found.is_some():
+            seen.push(id)
+            for child in found!.child_ids:
+                queue.push(child)
+    seen
+
+# @manual_section: Session snapshot root
+describe "session snapshot root":
+    it "renders both nodes of a two-node session through the compact tree":
+        # @req REQ-WP01-001
+        # @capture(statistics): compact tree lines for a two-node session snapshot
+        step("Build a session with two nodes and describe it for the TUI view")
+        val snapshot = ui_access_session_describe(session_with_nodes(2), "tui-1").unwrap()
+        step("Render the snapshot with the compact semantic tree renderer")
+        val compact = ui_access_render_compact_tree(snapshot, _render_options())
+        expect(compact.lines.len()).to_equal(3)
+        expect(compact.returned_nodes.value).to_equal(3)
+        expect(compact.lines[0]).to_contain("document \"budget.ssheet\" ref=sheet:s1#root")
+        expect(compact.lines[1]).to_contain("ref=sheet:s1#N0")
+        expect(compact.lines[2]).to_contain("ref=sheet:s1#N1")
+
+    it "gives every session snapshot a resolvable root that reaches every node":
+        # @req REQ-WP01-001
+        # @capture(statistics): root id, node count and reachable count for 0..4 node sessions and both views
+        var count: i64 = 0
+        while count <= 4:
+            step("Describe a session with {count} node(s) for each attached view")
+            val s = session_with_nodes(count)
+            for view_id in ["tui-1", "llm-1"]:
+                val snapshot = ui_access_session_describe(s, view_id).unwrap()
+                val root_id = snapshot.surfaces[0].root_canonical_id
+                expect(root_id != "").to_equal(true)
+                val root = ui_access_find_node(snapshot, root_id)
+                expect(root.is_some()).to_equal(true)
+                expect(root!.action_names.len()).to_equal(0)
+                expect(root!.child_ids.len()).to_equal(count)
+                expect(snapshot.nodes.len()).to_equal(count + 1)
+                expect(reachable_from_root(snapshot).len()).to_equal(snapshot.nodes.len())
+                expect(ui_access_snapshot_to_json(snapshot)).to_contain("\"root_canonical_id\":\"sheet:s1#root\"")
+            count = count + 1
+
+    it "refuses every command aimed at the root":
+        # @req REQ-WP01-003
+        # @capture(statistics): typed rejection and unchanged revision for create and set_value on the root
+        step("Send create and set_value at the root id at the current revision")
+        val s = session_with_nodes(1)
+        val created = ui_access_session_execute(s, _cmd("create", "root", 0, "x"), s.revision)
+        expect(created.unwrap_err().kind == UiAccessSessionErrorKind.ReservedNode).to_equal(true)
+        val written = ui_access_session_execute(s, _cmd("set_value", "sheet:s1#root", 1, "x"), s.revision)
+        expect(written.unwrap_err().kind == UiAccessSessionErrorKind.ReservedNode).to_equal(true)
+        step("The snapshot still has exactly one root and one session node")
+        expect(ui_access_session_describe(s, "tui-1").unwrap().nodes.len()).to_equal(2)

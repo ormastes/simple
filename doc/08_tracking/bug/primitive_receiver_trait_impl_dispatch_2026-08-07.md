@@ -1,5 +1,52 @@
 # Trait `impl` blocks on PRIMITIVE Self types are honoured only by the interpreter
 
+## 2026-12-13 — MIR `trait_receiver_identity` concrete declared-type precedence fix (`fix-implemented-verification-pending`)
+
+- Root cause of the `rc-74` `RUN_EXIT=8` (`"x".inherited() != 1002`) failure in
+  `test/fixtures/compiler/primitive_trait_identity/provider.spl`: inside cloned
+  trait default methods (`clone_trait_default_for_impl` in
+  `src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl`), `Var(self)`
+  / `NamedVar(self)` in the shared `default_fn.body` still carried
+  `receiver.type_ = Named(Marker)` (`SymbolKind.Trait`), while
+  `self.receiver_declared_type(receiver)` recovers the function-local concrete
+  parameter binding (`Str`, `Int(32, true)`, `Named(Control)`, etc.) from
+  `local_hir_types`.
+- `MirLowering.trait_receiver_identity`
+  (`src/compiler/50.mir/_MirLowering/provider_metadata.spl`) previously pushed
+  `receiver.type_` first into `candidates`, misclassifying `self.mark()` in
+  `impl Marker for text` as a trait-object call and devirtualizing it to
+  `Control.mark(self)`.
+- Fix:
+  1. `MirLowering.trait_receiver_identity` now queries
+     `self.receiver_declared_type(receiver)` first, promotes concrete
+     (non-`Infer`, non-`Error`) declared types ahead of `receiver.type_`,
+     suppresses stale `receiver.type_` when `Var`/`NamedVar` has a concrete
+     declared binding, and consults `self.declared_field_hir_type(base, field_name)`
+     for `Field` receivers so a concrete field type is not shadowed by stale
+     `receiver.type_` or `field_symbol.type_`.
+  2. `MirLowering.lower_module`
+     (`src/compiler/50.mir/_MirLowering/module_lowering.spl`) now calls
+     `self.reset_function_local_tracking()` on return (matching
+     `lower_module_in_transient_scope_v1`) so stale `LocalId`-indexed
+     `local_hir_types` entries from the last lowered function do not leak into
+     subsequent manual builder probes.
+- Verification (interpreter mode, `SIMPLE_LIB="$WT/src"`):
+  - `test/01_unit/compiler/mir/primitive_trait_identity_mir_spec.spl`: 4/4 passed
+    (verifies `provider.spl` `text` and `i32` `inherited` `self.mark()` emit
+    concrete calls with `devirtualized_calls == 0`, while trait-object
+    `use_dyn(m: Marker)` preserves `CallIndirect` / `trait_receiver_identity`
+    devirtualization).
+  - `test/02_integration/compiler/primitive_trait_identity_hir_spec.spl`: 1/1 passed.
+  - `test/01_unit/compiler/mir/primitive_trait_default_self_mir_spec.spl`: 2/2 passed.
+  - `test/01_unit/compiler/50.mir/native_trait_default_slot_dispatch_spec.spl`: 3/3 passed.
+  - `test/01_unit/compiler/mir/option_trait_payload_receiver_spec.spl`: 7/7 passed.
+  - `test/01_unit/compiler/50.mir/trait_typed_receiver_dispatch_spec.spl`: 27/27 passed.
+  - `test/01_unit/compiler/50.mir/mut_primitive_param_by_reference_spec.spl`: 20/22
+    passed (the devirtualized trait receiver test passes; 2 unrelated pre-existing
+    `alloc`-count default-arg tests fail identically).
+- Native Stage 3/4 rebuild and live execution of
+  `test/fixtures/compiler/primitive_trait_identity/main.spl` remain pending.
+
 ## 2026-11-26 — WA-S7 Disposition (`KEPT-WITH-REASON`)
 
 - Checked `src/lib/nogc_sync_mut/src/hash.spl` (`:325`, `hash_text_fnv1a`) and
@@ -1184,3 +1231,15 @@ b0_e probe, i32-collapses-to-i64 row.
   - `test/01_unit/compiler/hir/primitive_method_identity_spec.spl`: `3 total, 3 passed, 0 failed`.
   - `test/01_unit/compiler/35.semantics/primitive_receiver_intrinsic_ufcs_precedence_spec.spl`: `6 total, 6 passed, 0 failed`.
 - **Remaining check:** Rebuild Stage-3/Stage-4 `bin/simple` and run `native-build --backend llvm` on `test/fixtures/compiler/primitive_trait_identity/main.spl` (`--source src/lib --source test/fixtures/compiler/primitive_trait_identity`) expecting exit code `0`.
+
+## 2026-12-13 rc-74 LLVM native verification receipt (blocked on post-c2c22c2fa55 Stage 3 rebuild)
+
+- **Status:** `verification_pending` (blocked on Stage 3 compiler rebuilt after `c2c22c2fa55e5192280276fbb21c0777a5f7de2a`).
+- **Compiler binary:** `/dev/shm/rc_p34_goal_20261213/rc74-readonly/unpack/simple-bootstrap-1.0.0-rc.74-linux-aarch64/bin/simple` (`da3618d33f3e1bd44482cfab9abe8398bf0c1505`, `rc-1.0.0-rc.74`).
+- **Empirical `rc-74` run (`test/fixtures/compiler/primitive_trait_identity/main.spl`):**
+  - Command: `simple native-build --backend llvm --runtime-bundle core-c-bootstrap --entry-closure --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled --source src/compositions/core_host_slim --source src/compositions/backends_host_only --source src/compiler --source src/app --source src/lib --source test/fixtures/compiler/primitive_trait_identity --entry test/fixtures/compiler/primitive_trait_identity/main.spl --output .../primitive_trait_identity_bin`
+  - Build: `BUILD_EXIT=0` (wall `0:38.23`, max RSS `438900 kB`).
+  - Run: `RUN_EXIT=8` (wall `0:00.00`, max RSS `1060 kB`), corresponding to line 16 (`if "x".inherited() != 1002: return 8`) after lines 8-15 (`i32`, `i64`, `text.mark()`, `i64.inherited()`, `Control.mark()`, `Narrow.mark()`, `Narrow.inherited()`) passed. (Running without `--source test/fixtures/compiler/primitive_trait_identity` fails HIR lowering with `missing module surface for provider`, `BUILD_EXIT=1`, max RSS `401484 kB`.)
+- **Root-cause / commit timeline check (`da3618d33f3e1bd44482cfab9abe8398bf0c1505..origin/release/1.0.0`):**
+  - `c2c22c2fa55` (2026-12-07, `fix(mir,bug-db): resolve batch A1-4 compiler bugs and close verified seeds`) is **NOT** an ancestor of `da3618d33f3` (`rc-74`).
+  - The Dec 7 fix in `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl:3318-3338` (`enum_match_expr_type` treating `Var`/`NamedVar` with `SymbolKind.Trait` explicit type as `weak_explicit`) IS present at `HEAD` (`402dcc7b8e90`). No additional compiler defect was found at `HEAD` for this exit-8 failure; verifying the fix natively requires a Stage 3 binary built post-`c2c22c2fa55`.

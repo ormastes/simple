@@ -1,6 +1,6 @@
 # no-direct-rt: standalone src/ count exceeds the frozen baseline (owner decision)
 
-Status: OPEN (P3). Filed 2026-11-30 (lane p3-x4). Split out of
+Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P3). Filed 2026-11-30 (lane p3-x4). Split out of
 `rt_gate_never_existed_on_origin_hook_requires_it_2026-08-18.md`, whose
 structural finding (gate not on origin, not run) is resolved.
 

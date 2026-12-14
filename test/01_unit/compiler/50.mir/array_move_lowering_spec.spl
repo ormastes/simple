@@ -32,6 +32,7 @@ use compiler.hir.hir_types.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir.mir_data.*
+use std.env.variables.{env_get, env_has, env_set, env_unset}
 
 struct MoveLowered:
     errors: text
@@ -88,6 +89,15 @@ fn copies_of(lines: [text]) -> i64:
     print "errors: [{low.errors}] copies={low.copies} news={low.array_news} insts={low.insts}"
     expect(low.errors).to_equal("")
     low.copies
+
+fn copies_of_under_profile(lines: [text], profile: text) -> i64:
+    val had = env_has("SIMPLE_SAFETY_PROFILE")
+    val prev = env_get("SIMPLE_SAFETY_PROFILE")
+    expect(env_set("SIMPLE_SAFETY_PROFILE", profile)).to_equal(true)
+    val n = copies_of(lines)
+    val restored = if had: env_set("SIMPLE_SAFETY_PROFILE", prev) else: env_unset("SIMPLE_SAFETY_PROFILE")
+    expect(restored).to_equal(true)
+    n
 
 val ST = [
     "struct St:",
@@ -753,15 +763,8 @@ describe "array move lowering: struct-construction field args":
         expect(n).to_equal(0)
 
     it "param, val and projection args add no copy":
-        # The val fixture is annotated (`val v: [i64] = [1, 2]`) because an
-        # unannotated val array literal currently resolves its binding type
-        # to Any and trips the E-MIR-TYPE-Any census at MIR lowering, while
-        # the identical `var` binding infers [i64] (asymmetry filed as
-        # doc/08_tracking/bug/val_array_literal_binding_any_2026-12-08.md).
-        # The annotation does not change what this example pins: struct
-        # construction from a val local must add no copy.
         expect(copies_of(with_st(["fn run(p: [i64]) -> i64:", "    val st = St(output: p, count: 0)", "    st.output.len()"]))).to_equal(0)
-        expect(copies_of(with_st(["fn run() -> i64:", "    val v: [i64] = [1, 2]", "    val st = St(output: v, count: 0)", "    st.output.len() + v.len()"]))).to_equal(0)
+        expect(copies_of(with_st(["fn run() -> i64:", "    val v = [1, 2]", "    val st = St(output: v, count: 0)", "    st.output.len() + v.len()"]))).to_equal(0)
         expect(copies_of(with_st(["fn run(p: St) -> i64:", "    val st = St(output: p.output, count: 0)", "    st.output.len()"]))).to_equal(0)
 
     it "the functional-update idiom S(data: st.data, ...) adds no copy":
@@ -830,15 +833,9 @@ describe "array move lowering: struct-construction field args":
         expect(n).to_equal(1)
 
     it "a struct built from a val local is not owned (copy kept)":
-        # `val v: [i64] = [1]` is annotated: an unannotated val array literal
-        # currently resolves its binding type to Any (E-MIR-TYPE-Any census),
-        # unlike the identical `var` binding; filed as
-        # doc/08_tracking/bug/val_array_literal_binding_any_2026-12-08.md.
-        # What is pinned here — the struct is not owned, the copy is kept —
-        # is unchanged by the annotation (measured copies=1 either way).
         val n = copies_of(with_st([
             "fn run() -> i64:",
-            "    val v: [i64] = [1]",
+            "    val v = [1]",
             "    var st = St(output: v, count: 0)",
             "    var o = st.output",
             "    o.push(2)",
@@ -947,3 +944,60 @@ describe "array move lowering: struct-construction field args":
             "    st.output.len()"
         ]))
         expect(n).to_equal(0)
+
+describe "array move lowering: unannotated val/var literal parity":
+    # Regression for doc/08_tracking/bug/val_array_literal_binding_any_2026-12-08.md:
+    # the parser used to synthesize TYPE_ARRAY_ANY for `val v = [...]` only,
+    # which HIR treated as an explicit `[Any]` annotation (E-MIR-TYPE-Any).
+    it "unannotated val and var integer array literals infer [i64] with no errors and no copies":
+        for kw in ["val", "var"]:
+            expect(copies_of(["fn run() -> i64:", "    " + kw + " v = [1]", "    v.len()"])).to_equal(0)
+            expect(copies_of(["fn run() -> i64:", "    " + kw + " v = [1, 2, 3]", "    v[0] + v.len()"])).to_equal(0)
+            expect(copies_of([
+                "fn take(a: [i64]) -> i64:",
+                "    a.len()",
+                "",
+                "fn run() -> i64:",
+                "    " + kw + " v = [1, 2]",
+                "    take(v) + v.len()"
+            ])).to_equal(0)
+            expect(copies_of(with_st([
+                "fn run() -> i64:",
+                "    " + kw + " v = [1]",
+                "    val st = St(output: v, count: 0)",
+                "    st.output.len() + v.len()"
+            ]))).to_equal(0)
+
+    it "unannotated val and var integer array literals lower cleanly under critical":
+        for kw in ["val", "var"]:
+            expect(copies_of_under_profile([
+                "fn run() -> i64:",
+                "    " + kw + " v = [1]",
+                "    v.len()"
+            ], "critical")).to_equal(0)
+            expect(copies_of_under_profile(with_st([
+                "fn run() -> i64:",
+                "    " + kw + " v = [1]",
+                "    val st = St(output: v, count: 0)",
+                "    st.output.len() + v.len()"
+            ]), "critical")).to_equal(0)
+
+    it "unannotated val stays shared (copy kept) while a dead var moves under critical":
+        expect(copies_of_under_profile(with_st([
+            "fn run() -> i64:",
+            "    val v = [1]",
+            "    var st = St(output: v, count: 0)",
+            "    var o = st.output",
+            "    o.push(2)",
+            "    st = St(output: o, count: 1)",
+            "    st.output.len() + v.len()"
+        ]), "critical")).to_equal(1)
+        expect(copies_of_under_profile(with_st([
+            "fn run() -> i64:",
+            "    var v = [1]",
+            "    var st = St(output: v, count: 0)",
+            "    var o = st.output",
+            "    st = St(output: [], count: 0)",
+            "    o.push(2)",
+            "    st.output.len() + o.len()"
+        ]), "critical")).to_equal(0)

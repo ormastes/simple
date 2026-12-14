@@ -1507,28 +1507,31 @@ mod run_mode_tests {
     #[test]
     fn explicit_mode_after_file_is_extracted() {
         let args = ["run", "probe.spl", "--mode=jit", "--arg"].map(str::to_string);
-        let (mode, file, file_args) = parse_run_args(&args).unwrap();
+        let (mode, file, file_args, link_libs) = parse_run_args(&args).unwrap();
         assert_eq!(mode.as_deref(), Some("jit"));
         assert_eq!(file, "probe.spl");
         assert_eq!(file_args, vec!["probe.spl", "--arg"]);
+        assert!(link_libs.is_empty());
     }
 
     #[test]
     fn explicit_mode_before_file_is_extracted() {
         let args = ["run", "--mode", "interpreter", "probe.spl"].map(str::to_string);
-        let (mode, file, file_args) = parse_run_args(&args).unwrap();
+        let (mode, file, file_args, link_libs) = parse_run_args(&args).unwrap();
         assert_eq!(mode.as_deref(), Some("interpreter"));
         assert_eq!(file, "probe.spl");
         assert_eq!(file_args, vec!["probe.spl"]);
+        assert!(link_libs.is_empty());
     }
 
     #[test]
     fn mode_after_double_dash_stays_program_arg() {
         let args = ["run", "probe.spl", "--", "--mode=jit"].map(str::to_string);
-        let (mode, file, file_args) = parse_run_args(&args).unwrap();
+        let (mode, file, file_args, link_libs) = parse_run_args(&args).unwrap();
         assert_eq!(mode, None);
         assert_eq!(file, "probe.spl");
         assert_eq!(file_args, vec!["probe.spl", "--", "--mode=jit"]);
+        assert!(link_libs.is_empty());
     }
 
     #[test]

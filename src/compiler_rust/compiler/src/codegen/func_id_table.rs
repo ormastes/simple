@@ -45,6 +45,10 @@ use super::xlate_view;
 #[derive(Debug, Default, Clone)]
 pub struct FuncIdTable {
     map: BTreeMap<String, FuncId>,
+    /// Private boxed entries the pinned C pipeline actually emitted for verified text readers.
+    pinned_text_readers: Vec<FuncId>,
+    pinned_float_readers: Vec<FuncId>,
+    pub(super) fold_wrappers: Vec<(FuncId, FuncId)>,
     /// tail -> keys of `map` that match a probe with that tail. A key appears
     /// once per tail it qualifies for (see `qualified_tails`), never twice
     /// under the same tail.
@@ -82,6 +86,29 @@ impl From<BTreeMap<String, FuncId>> for FuncIdTable {
 impl FuncIdTable {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn add_pinned_float_reader(&mut self, entry: FuncId) {
+        if self.pinned_float_readers.len() < 4 { self.pinned_float_readers.push(entry); }
+    }
+
+    pub(crate) fn fold_wrappers(&self) -> &[(FuncId, FuncId)] {
+        &self.base.as_deref().unwrap_or(self).fold_wrappers
+    }
+
+    pub(crate) fn pinned_float_readers(&self) -> &[FuncId] {
+        self.base.as_deref().unwrap_or(self).pinned_float_readers.as_slice()
+    }
+
+    pub(crate) fn add_pinned_text_reader(&mut self, entry: FuncId) {
+        // Limit the number of generated comparisons at each indirect call.
+        if self.pinned_text_readers.len() < 4 {
+            self.pinned_text_readers.push(entry);
+        }
+    }
+
+    pub(crate) fn pinned_text_readers(&self) -> &[FuncId] {
+        self.base.as_deref().unwrap_or(self).pinned_text_readers.as_slice()
     }
 
     /// A translation view over `base` (see the type docs).

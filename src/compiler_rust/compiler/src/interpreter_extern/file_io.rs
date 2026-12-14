@@ -137,10 +137,51 @@ fn make_none() -> Value {
     }
 }
 
+/// Map an MSYS/Git-Bash style POSIX path to a native Windows path (TODO #1156,
+/// `windows_path_duality_native_vs_shell_tmp_2026-09-18`). `/c` and `/c/x` become
+/// `C:/` and `C:/x`; `/tmp` and `/tmp/x` become `<temp>` and `<temp>/x`, which is
+/// where the Git-Bash `usertemp` mount points `/tmp`. Anything else (including
+/// already-native `C:\..`, UNC and relative paths) returns `None` (unchanged).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn msys_to_windows_path(path: &str, temp: Option<&str>) -> Option<String> {
+    let rest = path.strip_prefix('/')?;
+    let (head, tail) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if head.len() == 1 && head.as_bytes()[0].is_ascii_alphabetic() {
+        let drive = head.to_ascii_uppercase();
+        let tail = if tail.is_empty() { "/" } else { tail };
+        return Some(format!("{}:{}", drive, tail));
+    }
+    if head == "tmp" {
+        let temp = temp?.trim_end_matches(|c| c == '/' || c == '\\');
+        if temp.is_empty() {
+            return None;
+        }
+        return Some(format!("{}{}", temp, tail));
+    }
+    None
+}
+
+/// Central seed path normaliser: every rt_file_*/rt_dir_* extern that takes a
+/// host path must route it through here, including externs registered from
+/// other modules (native_sffi, cranelift, bootstrap_runtime).
+#[cfg(windows)]
+pub(crate) fn normalize_host_path(path: String) -> String {
+    let temp = std::env::var("TEMP").ok();
+    msys_to_windows_path(&path, temp.as_deref()).unwrap_or(path)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn normalize_host_path(path: String) -> String {
+    path
+}
+
 // Helper to extract path from first argument
 fn extract_path(args: &[Value], idx: usize) -> Result<String, CompileError> {
     match args.get(idx) {
-        Some(Value::Str(s)) => Ok(s.as_ref().clone()),
+        Some(Value::Str(s)) => Ok(normalize_host_path(s.as_ref().clone())),
         _ => {
             let ctx = ErrorContext::new()
                 .with_code(codes::TYPE_MISMATCH)
@@ -1221,6 +1262,45 @@ pub fn rt_mem_snapshot_record(args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Bool(ok))
 }
 
+/// Binary-safe append of one `[u8]` record to a claimed sink handle. Same
+/// contract as the native `rt_mem_trace_append_array`: a non-integer element
+/// fails the call, records are 1..=4096 bytes, written through (no fsync).
+/// The handle must be one claimed by `rt_mem_snapshot_open` (table-gated).
+pub fn rt_mem_trace_append_array(args: &[Value]) -> Result<Value, CompileError> {
+    let handle = match snapshot_int(args, 0) {
+        Some(v) => v,
+        None => return Ok(Value::Bool(false)),
+    };
+    let bytes: Vec<u8> = if let Some(view) = args.get(1).and_then(Value::byte_array_view) {
+        view.to_vec()
+    } else {
+        match args.get(1) {
+            Some(Value::Array(arr)) | Some(Value::FrozenArray(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for v in arr.iter() {
+                    match v {
+                        Value::Int(i) => out.push(*i as u8),
+                        Value::UInt { value, .. } => out.push(*value as u8),
+                        _ => return Ok(Value::Bool(false)),
+                    }
+                }
+                out
+            }
+            _ => return Ok(Value::Bool(false)),
+        }
+    };
+    if bytes.is_empty() || bytes.len() > 4096 {
+        return Ok(Value::Bool(false));
+    }
+    let mut files = MEM_SNAPSHOT_FILES.lock().expect("memory snapshot lock");
+    let ok = files
+        .1
+        .get_mut(&handle)
+        .map(|file| file.write_all(&bytes).is_ok())
+        .unwrap_or(false);
+    Ok(Value::Bool(ok))
+}
+
 pub fn rt_mem_snapshot_close(args: &[Value]) -> Result<Value, CompileError> {
     let handle = match snapshot_int(args, 0) {
         Some(v) => v,
@@ -1941,7 +2021,7 @@ fn parse_smf_relocs_from_bytes(args: &[Value], data: &[u8]) -> Result<Value, Com
 /// time out in interpreter mode for large (>1 MB) SMF files.
 pub fn rt_smf_relocs_from_path(args: &[Value]) -> Result<Value, CompileError> {
     let path = match args.first() {
-        Some(Value::Str(s)) => s.clone(),
+        Some(Value::Str(s)) => normalize_host_path(s.as_ref().clone()),
         _ => return Ok(Value::array(vec![])),
     };
     let sections_off = match args.get(1) {
@@ -2613,6 +2693,77 @@ pub fn rt_file_publish_noreplace(args: &[Value]) -> Result<Value, CompileError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msys_path_maps_drive_and_tmp() {
+        let t = Some("C:\\Users\\u\\Temp\\");
+        assert_eq!(msys_to_windows_path("/c/dev/x", t).as_deref(), Some("C:/dev/x"));
+        assert_eq!(msys_to_windows_path("/d", t).as_deref(), Some("D:/"));
+        assert_eq!(msys_to_windows_path("/tmp", t).as_deref(), Some("C:\\Users\\u\\Temp"));
+        assert_eq!(msys_to_windows_path("/tmp/a/b", t).as_deref(), Some("C:\\Users\\u\\Temp/a/b"));
+    }
+
+    #[test]
+    fn msys_path_leaves_other_paths_alone() {
+        let t = Some("C:\\T");
+        assert_eq!(msys_to_windows_path("C:\\dev\\x", t), None);
+        assert_eq!(msys_to_windows_path("rel/x", t), None);
+        assert_eq!(msys_to_windows_path("/usr/bin", t), None);
+        assert_eq!(msys_to_windows_path("/tmpx/a", t), None);
+        assert_eq!(msys_to_windows_path("/tmp/a", None), None);
+        assert_eq!(msys_to_windows_path("//server/share", t), None);
+    }
+
+    /// TODO #1156 reproducer: rt_file_* externs registered outside file_io
+    /// (rt_file_delete, rt_file_copy_create_excl_no_follow, ...) bypassed the
+    /// central normaliser, so `/tmp/x` resolved to `C:\tmp\x` on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn non_file_io_rt_file_externs_map_msys_tmp() {
+        let temp = std::env::var("TEMP").expect("TEMP");
+        let name = format!("simple_pathnorm_{}", std::process::id());
+        let native = std::path::Path::new(&temp).join(&name);
+        std::fs::write(&native, b"x").unwrap();
+        let msys = Value::Str(format!("/tmp/{}", name).into());
+        let copy_name = format!("{}_copy", name);
+        let msys_copy = Value::Str(format!("/tmp/{}", copy_name).into());
+        let copied = super::super::bootstrap_runtime::rt_file_copy_create_excl_no_follow(&[
+            msys.clone(),
+            msys_copy.clone(),
+        ])
+        .unwrap();
+        let copy_native = std::path::Path::new(&temp).join(&copy_name);
+        let copy_exists = copy_native.exists();
+        let deleted = super::super::native_sffi::rt_file_delete(&[msys]).unwrap();
+        let _ = super::super::native_sffi::rt_file_delete(&[msys_copy]);
+        let _ = std::fs::remove_file(&native);
+        let _ = std::fs::remove_file(&copy_native);
+        assert!(matches!(copied, Value::Bool(true)), "copy via /tmp failed");
+        assert!(copy_exists, "copy did not land in %TEMP%");
+        assert!(matches!(deleted, Value::Bool(true)), "delete via /tmp failed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rt_file_publish_noreplace_maps_msys_tmp() {
+        let temp = std::env::var("TEMP").expect("TEMP");
+        let name = format!("simple_pathnorm_pub_{}", std::process::id());
+        let staged = std::path::Path::new(&temp).join(&name);
+        let dest_name = format!("{}_dest", name);
+        let dest = std::path::Path::new(&temp).join(&dest_name);
+        let _ = std::fs::remove_file(&dest);
+        std::fs::write(&staged, b"x").unwrap();
+        let rc = rt_file_publish_noreplace(&[
+            Value::Str(format!("/tmp/{}", name).into()),
+            Value::Str(format!("/tmp/{}", dest_name).into()),
+        ])
+        .unwrap();
+        let landed = dest.exists();
+        let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_file(&dest);
+        assert!(matches!(rc, Value::Int(1)), "publish via /tmp failed: {rc:?}");
+        assert!(landed, "publish did not land in %TEMP%");
+    }
 
     /// Replays seed_file_read_bytes_nil_after_in_process_write_2026-11-12: a
     /// file this process just wrote is briefly held with share mode 0 (what an

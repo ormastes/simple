@@ -61,6 +61,8 @@ check_tool() {
     fi
 }
 
+[ -d "$HOME/.local/bin" ] && export PATH="$HOME/.local/bin:$PATH"
+
 check_tool gcc
 check_tool g++
 check_tool cmake
@@ -144,6 +146,9 @@ ensure_perl_json() {
 # ── Check Vulkan loader (required for both builds) ────────────────────────────
 VULKAN_FOUND=false
 for candidate in \
+    /lib/aarch64-linux-gnu/libvulkan.so.1 \
+    /usr/lib/aarch64-linux-gnu/libvulkan.so.1 \
+    /lib/x86_64-linux-gnu/libvulkan.so.1 \
     /usr/lib/x86_64-linux-gnu/libvulkan.so.1 \
     /usr/lib/libvulkan.so.1 \
     /usr/local/lib/libvulkan.so.1; do
@@ -285,9 +290,14 @@ else
             log_info "Cloning dxvk-native ..."
             DXVK_SRC="$DX_BUILD/dxvk"
             if [ ! -d "$DXVK_SRC/.git" ]; then
-                git clone --depth=1 https://github.com/doitsujin/dxvk.git "$DXVK_SRC" 2>&1 || {
+                git clone --depth=1 --recursive --shallow-submodules https://github.com/doitsujin/dxvk.git "$DXVK_SRC" 2>&1 || {
                     record_blocker "dxvk-clone" "git clone of doitsujin/dxvk failed; check network"
                     DXVK_SRC=""
+                }
+            elif [ ! -f "$DXVK_SRC/subprojects/dxbc-spirv/meson.build" ] || [ ! -f "$DXVK_SRC/include/vulkan/include/vulkan/vulkan.h" ]; then
+                log_info "Initializing dxvk submodules ..."
+                git -C "$DXVK_SRC" submodule update --init --depth=1 --recursive 2>&1 || {
+                    record_blocker "dxvk-submodules" "git submodule update of doitsujin/dxvk failed"
                 }
             fi
             if [ -n "$DXVK_SRC" ] && [ -d "$DXVK_SRC" ]; then
@@ -295,24 +305,46 @@ else
                 log_info "Configuring dxvk-native with meson ..."
                 # Note: dxvk 2.x removed 'enable_tests' and 'dxvk_native'; plain native
                 # Linux build requires no cross-file — platform detection handles it.
-                # Probe for SPIRV headers for dxvk (needs spirv/unified1/spirv.hpp)
+                # Fallback probe for external SPIRV and Vulkan headers if submodule dirs absent.
                 DXVK_SPIRV_INCLUDE=""
                 for _sp in \
+                    "${DX_SPIRV_INCLUDE:-}" \
+                    "$DXVK_SRC/include/spirv/include" \
                     /usr/include \
+                    "$HOME/dev/vulkan/SPIRV-Headers/include" \
                     /usr/lib/android-sdk/ndk/26.2.11394342/sources/third_party/shaderc/third_party/spirv-tools/external/spirv-headers/include \
                     /usr/lib/android-sdk/ndk/27.2.12479018/sources/third_party/shaderc/third_party/spirv-tools/external/spirv-headers/include; do
-                    if [ -f "$_sp/spirv/unified1/spirv.hpp" ]; then
+                    if [ -n "$_sp" ] && [ -f "$_sp/spirv/unified1/spirv.hpp" ]; then
                         DXVK_SPIRV_INCLUDE="$_sp"
                         log_info "dxvk: using SPIRV headers from: $_sp"
                         break
                     fi
                 done
-                DXVK_MESON_ARGS="--prefix=$DX_PREFIX --libdir=lib --buildtype=release"
-                if [ -n "$DXVK_SPIRV_INCLUDE" ]; then
-                    DXVK_MESON_ARGS="$DXVK_MESON_ARGS -Dcpp_args=-I$DXVK_SPIRV_INCLUDE -Dc_args=-I$DXVK_SPIRV_INCLUDE"
+                DXVK_VULKAN_INCLUDE=""
+                for _vk in \
+                    "${DX_VULKAN_INCLUDE:-}" \
+                    "$DXVK_SRC/include/vulkan/include" \
+                    /usr/include \
+                    "$HOME/dev/vulkan/Vulkan-Headers/include"; do
+                    if [ -n "$_vk" ] && [ -f "$_vk/vulkan/vulkan.h" ]; then
+                        DXVK_VULKAN_INCLUDE="$_vk"
+                        log_info "dxvk: using Vulkan headers from: $_vk"
+                        break
+                    fi
+                done
+                DXVK_EXTRA_CPATH=""
+                if [ -n "$DXVK_SPIRV_INCLUDE" ] && [ "$DXVK_SPIRV_INCLUDE" != "/usr/include" ] && [ "$DXVK_SPIRV_INCLUDE" != "$DXVK_SRC/include/spirv/include" ]; then
+                    DXVK_EXTRA_CPATH="$DXVK_SPIRV_INCLUDE"
                 fi
+                if [ -n "$DXVK_VULKAN_INCLUDE" ] && [ "$DXVK_VULKAN_INCLUDE" != "/usr/include" ] && [ "$DXVK_VULKAN_INCLUDE" != "$DXVK_SRC/include/vulkan/include" ] && [ "$DXVK_VULKAN_INCLUDE" != "$DXVK_SPIRV_INCLUDE" ]; then
+                    DXVK_EXTRA_CPATH="${DXVK_EXTRA_CPATH:+$DXVK_EXTRA_CPATH:}$DXVK_VULKAN_INCLUDE"
+                fi
+                DXVK_MESON_ARGS="--prefix=$DX_PREFIX --libdir=lib --buildtype=release"
                 # Wipe prior failed setup dir so meson doesn't complain about stale config.
                 rm -rf "$DXVK_BUILD_DIR"
+                if [ -n "$DXVK_EXTRA_CPATH" ]; then
+                    export CPATH="${DXVK_EXTRA_CPATH}${CPATH:+:$CPATH}"
+                fi
                 # shellcheck disable=SC2086
                 meson setup "$DXVK_BUILD_DIR" "$DXVK_SRC" $DXVK_MESON_ARGS 2>&1 && \
                 ninja -C "$DXVK_BUILD_DIR" -j"$DX_JOBS" install 2>&1 && {

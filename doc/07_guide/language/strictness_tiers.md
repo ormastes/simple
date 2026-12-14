@@ -5,7 +5,7 @@ Simple has **two independent classification axes**. Do not conflate them:
 | Axis | Controls | Values |
 |------|----------|--------|
 | **Stdlib memory tier** | runtime / allocation / async model | `nogc_sync_mut`, `nogc_async_mut`, `gc_async_mut`, `nogc_async_mut_noalloc` (see `.claude/rules/structure.md`) |
-| **Strictness tier** (this guide) | code-quality strictness: which lints fire, at what severity, and whether proof-coverage is gated | `moderate`, `lib`, `reliable` |
+| **Strictness tier** (this guide) | code-quality strictness: which lints fire, at what severity, and whether proof-coverage is gated | `moderate`, `strict` (alias `lib`), `robust` (alias `reliable`), `critical` |
 
 A build target picks one value on **each** axis; they compose freely — e.g. a
 `nogc_async_mut_noalloc` baremetal module can be built under `reliable`.
@@ -34,18 +34,20 @@ A build target picks one value on **each** axis; they compose freely — e.g. a
 Three sources, **most-local-wins** precedence (`@lint_profile` > `--profile` > sdn):
 
 ```sdn
-# simple.sdn — project default
-[lints]
-profile = "reliable"
-primitive_api = "deny"   # explicit per-lint override still wins over the tier
+# simple.sdn — project default (canonical SDN lints block)
+lints:
+  profile: robust
+  primitive_api: deny   # explicit per-lint override still wins over the tier
 ```
 
+> Legacy note: `lib` (`strict`) and `reliable` (`robust`) remain accepted with a deprecation warning; `[lints]` TOML headers are superseded by canonical SDN `lints:` blocks.
+
 ```bash
-simple lint src/foo.spl --profile=reliable   # CLI override
+simple lint src/foo.spl --profile=robust   # CLI override
 ```
 
 ```simple:skip
-@lint_profile(reliable)   # file-header attribute (top of file, before defs)
+@lint_profile(robust)   # file-header attribute (top of file, before defs)
 
 # NOTE: distinct from @profile(critical), the R9 must-use annotation.
 ```
@@ -56,12 +58,18 @@ baseline) — selecting a tier is opt-in.
 ## Per-lint configuration
 
 Every lint code now maps to a stable config name, so any lint is governable via
-`[lints]` / `@allow(...)` / `@warn(...)` / `@deny(...)`. Newly-configurable
+`lints:` / `@allow(...) # reason: <text>` / `@warn(...)` / `@deny(...)`. Newly-configurable
 families include: `unused_code` (W001-3), `style_convention` (ST001-3),
 `unsafe_pattern` (S001-3), `concurrency_misuse` (CC001-2), `closure_capture`
 (CLOS001), `ignored_return` (RET001), `multiline_bool` (BOOL001),
 `memory_safety` (SAFE001/3), `visibility_boundary` (W0401-3),
-`database_integrity` (D001), `tracking_traceability` (TRK001).
+`database_integrity` (D001), `tracking_traceability` (TRK001), and
+conceptual interface traceability (`IFTR001..IFTR010`: `interface_missing_concept`,
+`interface_dangling_link`, `interface_missing_help`, `interface_missing_scenario`,
+`interface_stale_artifact`, `interface_orphan_topic`, `interface_unverified_claim`,
+`interface_mapping_drift`, `interface_missing_binding`, `interface_invalid_suppression`).
+
+File-header suppressions require an immediate reason comment (`@allow(interface_missing_help) # reason: ...`); SSpec scenario-level suppressions use `# @allow(IFTR003) # reason: ... subject=<id> edge=<edge> target=<target> issue=<id> owner=<team> until=YYYY-MM-DD`.
 
 ## Relationship to the rejected "High-robustness mode"
 

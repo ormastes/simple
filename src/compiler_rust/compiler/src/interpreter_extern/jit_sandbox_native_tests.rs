@@ -981,6 +981,8 @@ fn runtime_functions_linked_without_the_deadline_thunk() {
         // Packed [f64] element access: float ABI, constant time.
         "rt_typed_f64_at", "rt_typed_f64_push", "rt_typed_f64_set", "rt_value_as_float",
         "rt_value_float",
+        // Float-ABI scalar conversions: constant time, no guest-data loop.
+        "rt_float_array_numeric_input", "rt_raw_f32_to_string",
     ];
     let unreviewed: Vec<&str> = LANGUAGE_RUNTIME
         .iter()
@@ -1159,21 +1161,34 @@ fn bool_and_any_cross_the_boundary_both_ways() {
 
 #[test]
 fn step_limit_is_exact_across_slice_refill_with_calls() {
-    // Non-tail-call recursion: cannot use fuel_in_register, crosses FUEL_SLICE.
+    // Non-tail-call recursion repeated in a calling loop: neither function
+    // can use `fuel_in_register`, crosses `FUEL_SLICE`, and fits comfortably
+    // within Windows' smaller Win64 stack frame budget.
     let source = concat!(
         "fn step(n: i64) -> i64:\n",
         "    if n <= 0:\n        return 0\n",
-        "    step(n - 1) + 1\n"
+        "    step(n - 1) + 1\n",
+        "\n",
+        "fn run(reps: i64) -> i64:\n",
+        "    var i = 0\n",
+        "    var acc = 0\n",
+        "    while i < reps:\n",
+        "        acc = acc + step(100)\n",
+        "        i = i + 1\n",
+        "    acc\n"
     );
     let h = compiled("", source);
-    let n = crate::codegen::jit_sandbox::FUEL_SLICE + 17;
-    // step(n) enters `step` exactly n + 1 times.
-    set_budget(h, n + 1, 0);
-    assert_eq!(call1(h, "step", n), (0, n));
-    assert_eq!(steps_used(h), n + 1);
-    set_budget(h, n, 0);
-    assert_eq!(call1(h, "step", n).0, TRAP_STEPS);
-    assert_eq!(steps_used(h), n);
+    let reps = 200;
+    // run(200) pays: 1 entry tick + 200 * (101 `step` entry ticks + 1 loop back-edge tick)
+    // = 20,401 ticks (> FUEL_SLICE = 16,384).
+    let exact = 1 + reps * (101 + 1);
+    assert!(exact > crate::codegen::jit_sandbox::FUEL_SLICE);
+    set_budget(h, exact, 0);
+    assert_eq!(call1(h, "run", reps), (0, reps * 100));
+    assert_eq!(steps_used(h), exact);
+    set_budget(h, exact - 1, 0);
+    assert_eq!(call1(h, "run", reps).0, TRAP_STEPS);
+    assert_eq!(steps_used(h), exact - 1);
     cleanup(h);
 }
 

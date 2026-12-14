@@ -537,3 +537,400 @@ fn spl_pat_001_location_names_defining_module_not_importer_file() {
         );
     }
 }
+
+#[test]
+fn hir_rejects_unguarded_option_assign_to_non_optional_named_or_trait() {
+    let cases = [
+        (
+            "struct local",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    slot = opt\n    slot.v\n",
+        ),
+        (
+            "struct field",
+            "struct Item:\n    v: i64\nclass Holder:\n    slot: Item\n    me put(opt: Item?):\n        self.slot = opt\n",
+        ),
+        (
+            "enum local",
+            "enum Kind:\n    A\n    B\nfn f(opt: Kind?) -> i64:\n    var slot = Kind.A\n    slot = opt\n    0\n",
+        ),
+        (
+            "trait local",
+            "trait Tag:\n    fn tag() -> i64\nclass Impl:\n    n: i64\n    fn tag() -> i64:\n        self.n\nfn f(opt: Tag?) -> i64:\n    var slot: Tag = Impl(n: 1)\n    slot = opt\n    slot.tag()\n",
+        ),
+        (
+            "trait field from trait optional",
+            "trait Tag:\n    fn tag() -> i64\nclass Impl:\n    n: i64\n    fn tag() -> i64:\n        self.n\nclass Box:\n    slot: Tag\n    me put(opt: Tag?):\n        self.slot = opt\n",
+        ),
+        (
+            "trait field from struct optional",
+            "trait Tag:\n    fn tag() -> i64\nclass Impl:\n    n: i64\n    fn tag() -> i64:\n        self.n\nclass Box:\n    slot: Tag\n    me put(opt: Impl?):\n        self.slot = opt\n",
+        ),
+    ];
+    for (label, src) in cases {
+        let msg = lower_err(src);
+        assert!(
+            msg.contains("E-OPTION-UNGUARDED-ASSIGN") && msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG),
+            "{label}: expected E1003 E-OPTION-UNGUARDED-ASSIGN, got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn hir_accepts_guarded_and_optional_target_option_assignments() {
+    let cases = [
+        (
+            "early return is_none struct",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    if opt.is_none():\n        return 0\n    slot = opt\n    slot.v\n",
+        ),
+        (
+            "early return eq nil struct",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    if opt == nil:\n        return 0\n    slot = opt\n    slot.v\n",
+        ),
+        (
+            "early return not exists enum",
+            "enum Kind:\n    A\n    B\nfn f(opt: Kind?) -> i64:\n    var slot = Kind.A\n    if not opt.?:\n        return 0\n    slot = opt\n    1\n",
+        ),
+        (
+            "early return is_none trait",
+            "trait Tag:\n    fn tag() -> i64\nclass Impl:\n    n: i64\n    fn tag() -> i64:\n        self.n\nclass Box:\n    slot: Tag\n    me put(opt: Tag?) -> i64:\n        if opt.is_none():\n            return 0\n        self.slot = opt\n        self.slot.tag()\n",
+        ),
+        (
+            "positive ne nil then branch",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    if opt != nil:\n        slot = opt\n    slot.v\n",
+        ),
+        (
+            "positive is_some then branch",
+            "trait Tag:\n    fn tag() -> i64\nclass Impl:\n    n: i64\n    fn tag() -> i64:\n        self.n\nfn f(opt: Tag?) -> i64:\n    var slot: Tag = Impl(n: 1)\n    if opt.is_some():\n        slot = opt\n    slot.tag()\n",
+        ),
+        (
+            "negative is_none else branch",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    if opt.is_none():\n        return 0\n    else:\n        slot = opt\n    slot.v\n",
+        ),
+        (
+            "optional target slot",
+            "struct Item:\n    v: i64\nclass Box:\n    slot: Item?\n    me put(opt: Item?):\n        self.slot = opt\n",
+        ),
+        (
+            "explicit unwrap",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    slot = opt.unwrap()\n    slot.v\n",
+        ),
+        (
+            "if val binding",
+            "struct Item:\n    v: i64\nfn f(opt: Item?) -> i64:\n    var slot = Item(v: 1)\n    if val v = opt:\n        slot = v\n    slot.v\n",
+        ),
+    ];
+    for (label, src) in cases {
+        parse_and_lower(src).unwrap_or_else(|e| panic!("{label}: expected HIR pass, got: {e}"));
+    }
+    let mutable_var_src = "struct Item:\n    v: i64\nfn f(init: Item?) -> i64:\n    var opt = init\n    var slot = Item(v: 1)\n    slot = opt\n    slot.v\n";
+    super::parse_and_lower_lenient(mutable_var_src)
+        .unwrap_or_else(|e| panic!("mutable var optional source: expected lenient HIR pass, got: {e}"));
+}
+
+/// Locals of `function` in `source`, as `(name, is_struct_payload)`.
+fn local_payload_views(source: &str, function: &str) -> Vec<(String, bool)> {
+    let module = parse_and_lower(source).unwrap_or_else(|e| panic!("expected HIR pass, got: {e}\n{source}"));
+    let function = module
+        .functions
+        .iter()
+        .find(|f| f.name == function)
+        .unwrap_or_else(|| panic!("function {function} exists"));
+    function
+        .locals
+        .iter()
+        .map(|local| {
+            let is_struct = matches!(module.types.get(local.ty), Some(crate::hir::types::HirType::Struct { .. }));
+            (local.name.clone(), is_struct)
+        })
+        .collect()
+}
+
+/// A presence guard narrows its Option subject to the payload inside the
+/// guarded block. When the block's own value IS the subject (`if l.?: l else:
+/// other()` as a match-arm value), narrowing typed the whole join -- and the
+/// `val` it initialises -- as the payload struct while the sibling arm still
+/// produced `P?`; `if val a = r` then read the Option box as a `P`. This is
+/// the shape of `right_element` in the pure-Simple array-concat lowering, and
+/// made the seed-built Stage 2 reject every typed `a.concat(b)`.
+/// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
+#[test]
+fn presence_guard_keeps_option_view_when_guarded_block_yields_the_subject() {
+    const PRELUDE: &str = "struct P:\n    kind: i64\n    span: i64\nfn other() -> P?:\n    Some(P(kind: 7, span: 9))\n";
+    let yielding = [
+        (
+            "then-arm yields the subject",
+            "fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.?: l else: other()\n        case _: other()\n    if val a = r:\n        return a.kind\n    0\n",
+        ),
+        (
+            "nested tail if yields the subject",
+            "fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.?:\n                if k > 0: l else: other()\n            else:\n                other()\n        case _: other()\n    if val a = r:\n        return a.kind\n    0\n",
+        ),
+        (
+            "else-arm of an absence test yields the subject",
+            "fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.is_none(): other() else: l\n        case _: other()\n    if val a = r:\n        return a.kind\n    0\n",
+        ),
+    ];
+    for (label, body) in yielding {
+        let locals = local_payload_views(&format!("{PRELUDE}{body}"), "pick");
+        assert!(
+            !locals.iter().any(|(name, is_struct)| name == "l" && *is_struct),
+            "{label}: subject must not be narrowed to the payload: {locals:?}"
+        );
+        assert!(
+            locals.iter().any(|(name, is_struct)| name == "r" && !*is_struct),
+            "{label}: the joined value keeps its Option type: {locals:?}"
+        );
+    }
+
+    // Non-vacuity: a guarded block that only reads through the subject is
+    // still narrowed (the behaviour the guard exists for).
+    let reading = "fn pick(l: P?, k: i64) -> i64:\n    if l.?:\n        return l.kind\n    0\n";
+    let locals = local_payload_views(&format!("{PRELUDE}{reading}"), "pick");
+    assert!(
+        locals.iter().any(|(name, is_struct)| name == "l" && *is_struct),
+        "field read under a presence guard still narrows: {locals:?}"
+    );
+}
+
+/// Shape of a type for the presence-guard tests: `P`, `Opt(P)`, `[Opt(P)]`,
+/// `(Opt(P), i64)`.
+fn type_shape(module: &crate::hir::HirModule, ty: crate::hir::TypeId) -> String {
+    use crate::hir::types::HirType;
+    if let Some(inner) = module.types.optional_inner(ty) {
+        return format!("Opt({})", type_shape(module, inner));
+    }
+    match module.types.get(ty) {
+        Some(HirType::Struct { name, .. }) => name.clone(),
+        Some(HirType::Enum { name, .. }) if name == "Option" => "Opt(?)".to_string(),
+        Some(HirType::Array { element, .. }) => format!("[{}]", type_shape(module, *element)),
+        Some(HirType::Tuple(items)) => {
+            let items: Vec<String> = items.iter().map(|item| type_shape(module, *item)).collect();
+            format!("({})", items.join(", "))
+        }
+        Some(HirType::Int { .. }) => "i64".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// `(module, function)` for a lowered source.
+fn lowered_function(source: &str, function: &str) -> (crate::hir::HirModule, crate::hir::HirFunction) {
+    let module = parse_and_lower(source).unwrap_or_else(|e| panic!("expected HIR pass, got: {e}\n{source}"));
+    let found = module
+        .functions
+        .iter()
+        .find(|f| f.name == function)
+        .unwrap_or_else(|| panic!("function {function} exists"))
+        .clone();
+    (module, found)
+}
+
+/// Type shape of local `name` (the last slot of that name) in `function`.
+fn local_shape(source: &str, function: &str, name: &str) -> String {
+    let (module, function) = lowered_function(source, function);
+    let local = function
+        .locals
+        .iter()
+        .rev()
+        .find(|local| local.name == name)
+        .unwrap_or_else(|| panic!("local {name} exists"));
+    type_shape(&module, local.ty)
+}
+
+/// Type shape of the first bare local (`HirExpr { kind: Local(N), .. }`) that
+/// follows `marker` in the body's HIR dump.
+fn local_shape_after(source: &str, function: &str, marker: &str) -> String {
+    let (module, function) = lowered_function(source, function);
+    let dump = format!("{:?}", function.body);
+    let needle = "HirExpr { kind: Local(";
+    let from = dump
+        .find(marker)
+        .unwrap_or_else(|| panic!("`{marker}` not in HIR of {source}:\n{dump}"))
+        + marker.len();
+    let start = from
+        + dump[from..]
+            .find(needle)
+            .unwrap_or_else(|| panic!("no local after `{marker}` in HIR of {source}:\n{dump}"))
+        + needle.len();
+    let digits: String = dump[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    let index: usize = digits.parse().expect("local index");
+    let slots: Vec<_> = function.params.iter().chain(function.locals.iter()).collect();
+    type_shape(&module, slots[index].ty)
+}
+
+const GUARD_PRELUDE: &str = "struct P:\n    kind: i64\n    span: i64\nfn other() -> P?:\n    Some(P(kind: 7, span: 9))\nfn take(x: P?) -> i64:\n    if val a = x:\n        return a.kind\n    0\nfn use_p(x: P) -> i64:\n    x.kind\n";
+
+/// A presence guard narrows its subject for reads THROUGH it only. Used as a
+/// bare value the name is still the Option: an aggregate element, a `Some(..)`
+/// payload, a returned value or an argument is typed from it, and typing that
+/// slot with the payload disagreed with every sibling still holding `P?`
+/// (`if l.?: [l] else: [other()]` joined as `[P]` over a boxed `Some`).
+/// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
+#[test]
+fn presence_guard_value_uses_of_the_subject_keep_the_option_type() {
+    let joined = |then_value: &str, else_value: &str| {
+        format!(
+            "{GUARD_PRELUDE}fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.?: {then_value} else: {else_value}\n        case _: {else_value}\n    0\n"
+        )
+    };
+    for (label, then_value, else_value, expected) in [
+        ("array element", "[l]", "[other()]", "[Opt(P)]"),
+        ("tuple element", "(l, 1)", "(other(), 1)", "(Opt(P), i64)"),
+    ] {
+        assert_eq!(local_shape(&joined(then_value, else_value), "pick", "r"), expected, "{label}");
+    }
+
+    let some = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        val r = Some(l)\n        return 1\n    0\n");
+    assert_eq!(local_shape_after(&some, "pick", "Global(\"Some\")"), "Opt(P)", "Some payload");
+
+    // The else arm of an absence test is guarded the same way.
+    let absent_else = format!(
+        "{GUARD_PRELUDE}fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.is_none(): [other()] else: [l]\n        case _: [other()]\n    0\n"
+    );
+    assert_eq!(local_shape(&absent_else, "pick", "r"), "[Opt(P)]", "absence else arm");
+
+    // After a diverging absence guard the rest of the block is guarded too.
+    let after_guard = format!(
+        "{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.is_none():\n        return 0\n    val r = [l]\n    val k = l.kind\n    k\n"
+    );
+    assert_eq!(local_shape(&after_guard, "pick", "r"), "[Opt(P)]", "after a diverging absence guard");
+
+    // A read through the subject and a yield of it in one block.
+    let mixed = format!(
+        "{GUARD_PRELUDE}fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.?:\n                val z = l.kind\n                l\n            else:\n                other()\n        case _: other()\n    0\n"
+    );
+    assert_eq!(local_shape(&mixed, "pick", "r"), "Opt(P)", "mixed read + yield");
+    let mixed_aggregate = format!(
+        "{GUARD_PRELUDE}fn pick(l: P?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.?:\n                val z = l.kind\n                (l, z)\n            else:\n                (other(), 0)\n        case _: (other(), 0)\n    0\n"
+    );
+    assert_eq!(local_shape(&mixed_aggregate, "pick", "r"), "(Opt(P), i64)", "mixed read + aggregate yield");
+    assert_eq!(local_shape(&mixed_aggregate, "pick", "l"), "P", "the field read still goes through the payload");
+
+    // `return l` from a `-> P?` function and `take(l)` into a `P?` parameter
+    // hand over the Option, not the payload shadow.
+    let returned = format!("{GUARD_PRELUDE}fn pick(l: P?) -> P?:\n    if l.?:\n        return l\n    other()\n");
+    assert_eq!(local_shape_after(&returned, "pick", "Return(Some("), "Opt(P)", "return into P?");
+    let passed = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        return take(l)\n    0\n");
+    assert_eq!(local_shape_after(&passed, "pick", "Global(\"take\")"), "Opt(P)", "argument for a P? parameter");
+}
+
+/// Slots that declare the payload still receive it.
+#[test]
+fn presence_guard_typed_payload_slots_still_receive_the_payload() {
+    let returned = format!("{GUARD_PRELUDE}fn pick(l: P?, d: P) -> P:\n    if l.?:\n        return l\n    d\n");
+    assert_eq!(local_shape_after(&returned, "pick", "Return(Some("), "P", "return into P");
+    let passed = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        return use_p(l)\n    0\n");
+    assert_eq!(local_shape_after(&passed, "pick", "Global(\"use_p\")"), "P", "argument for a P parameter");
+    let typed_array = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        val a: [P] = [l]\n        return a.len()\n    0\n");
+    assert_eq!(local_shape(&typed_array, "pick", "a"), "[P]", "typed array literal");
+    let alias = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        val a = l\n        return a.kind\n    0\n");
+    assert_eq!(local_shape(&alias, "pick", "a"), "P", "bare alias inherits the narrowing");
+    let optional_let = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        val a: P? = l\n        return take(a)\n    0\n");
+    assert_eq!(local_shape(&optional_let, "pick", "a"), "Opt(P)", "declared optional let");
+}
+
+/// Type shapes of the implicit return values of `function`: the body's tail
+/// expression, through tail `if`/`else` arms.
+fn tail_value_shapes(source: &str, function: &str) -> Vec<String> {
+    fn walk(module: &crate::hir::HirModule, body: &[crate::hir::HirStmt], out: &mut Vec<String>) {
+        match body.last() {
+            Some(crate::hir::HirStmt::Expr(expr)) => out.push(type_shape(module, expr.ty)),
+            Some(crate::hir::HirStmt::If { then_block, else_block, .. }) => {
+                walk(module, then_block, out);
+                if let Some(else_block) = else_block {
+                    walk(module, else_block, out);
+                }
+            }
+            other => out.push(format!("{other:?}")),
+        }
+    }
+    let (module, function) = lowered_function(source, function);
+    let mut out = Vec::new();
+    walk(&module, &function.body, &mut out);
+    out
+}
+
+/// A presence-guarded name that is the implicit return value of a `-> P`
+/// function is written into the return slot, so it is the payload: `fn h(l:
+/// P?, d: P) -> P: if l.?: l else: d` returned the Option box as a `P`
+/// (`h(Some(P(7, 8)), d).kind` read the box header), because the tail-value
+/// rule that keeps the Option view for an untyped join also switched the
+/// narrowing off here.
+/// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
+#[test]
+fn presence_guard_tail_value_of_a_payload_returning_function_is_the_payload() {
+    let cases = [
+        ("inline if/else on a parameter", "fn pick(l: P?, d: P) -> P:\n    if l.?: l else: d\n", 2),
+        ("block if/else on a parameter", "fn pick(l: P?, d: P) -> P:\n    if l.?:\n        l\n    else:\n        d\n", 2),
+        ("local alias", "fn pick(l: P?, d: P) -> P:\n    val m = l\n    if m.?: m else: d\n", 2),
+        ("absence test, else arm", "fn pick(l: P?, d: P) -> P:\n    if l.is_none(): d else: l\n", 2),
+        ("nested tail if", "fn pick(l: P?, d: P) -> P:\n    if l.?:\n        if d.kind > 0: l else: d\n    else:\n        d\n", 3),
+        ("after a diverging absence guard", "fn pick(l: P?, d: P) -> P:\n    if l.is_none():\n        return d\n    l\n", 1),
+    ];
+    for (label, body, arms) in cases {
+        let shapes = tail_value_shapes(&format!("{GUARD_PRELUDE}{body}"), "pick");
+        assert_eq!(shapes, vec!["P"; arms], "{label}: every implicit return value is the payload");
+    }
+
+    // An Option-returning function still hands the Option on.
+    let optional = format!("{GUARD_PRELUDE}fn pick(l: P?) -> P?:\n    if l.?: l else: other()\n");
+    assert_eq!(tail_value_shapes(&optional, "pick"), vec!["Opt(P)"; 2], "-> P? keeps the Option");
+    // A non-tail `if` with the same arms is not the return value.
+    let inner = format!("{GUARD_PRELUDE}fn pick(l: P?, d: P) -> P:\n    val r = if l.?: l else: other()\n    d\n");
+    assert_eq!(local_shape(&inner, "pick", "r"), "Opt(P)", "a `val` join keeps the Option");
+    // A scalar return slot is not a payload slot: a guarded `P?` returned
+    // through `-> i64` is still the E1003 type error it was before.
+    let scalar = format!("{GUARD_PRELUDE}fn pick(l: P?, d: P) -> i64:\n    if l.?: l else: d\n");
+    let msg = lower_err(&scalar);
+    assert!(
+        msg.contains(crate::hir::LOWERING_TYPE_ERROR_TAG),
+        "-> i64 with a guarded P? tail must stay a type error, got: {msg}"
+    );
+}
+
+/// A presence guard narrows a tuple payload (`(i64, i64)?`) like a struct
+/// one. Before, the subject was never narrowed, so `return l` from a
+/// `-> (i64, i64)` function handed the Option box over as the tuple, in the
+/// statement form and the tail form alike (#16035 review P2).
+/// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
+#[test]
+fn presence_guard_narrows_a_tuple_payload() {
+    const PAIR: &str = "(i64, i64)";
+    let returned = format!("{GUARD_PRELUDE}fn pick(l: {PAIR}?, d: {PAIR}) -> {PAIR}:\n    if l.?:\n        return l\n    d\n");
+    assert_eq!(local_shape_after(&returned, "pick", "Return(Some("), PAIR, "return into a tuple slot");
+    let tail = format!("{GUARD_PRELUDE}fn pick(l: {PAIR}?, d: {PAIR}) -> {PAIR}:\n    if l.?: l else: d\n");
+    assert_eq!(tail_value_shapes(&tail, "pick"), vec![PAIR; 2], "tail value into a tuple slot");
+    let after_guard = format!("{GUARD_PRELUDE}fn pick(l: {PAIR}?, d: {PAIR}) -> {PAIR}:\n    if l.is_none():\n        return d\n    l\n");
+    assert_eq!(tail_value_shapes(&after_guard, "pick"), vec![PAIR], "after a diverging absence guard");
+    let index = format!("{GUARD_PRELUDE}fn pick(l: {PAIR}?) -> i64:\n    if l.?:\n        return l.0\n    0\n");
+    assert_eq!(local_shape(&index, "pick", "l"), PAIR, "an element read goes through the payload");
+
+    // Option slots and untyped aggregates keep the Option, as for structs.
+    let optional = format!("{GUARD_PRELUDE}fn pick(l: {PAIR}?, d: {PAIR}?) -> {PAIR}?:\n    if l.?: l else: d\n");
+    assert_eq!(tail_value_shapes(&optional, "pick"), vec![format!("Opt({PAIR})"); 2], "-> T? keeps the Option");
+    let joined = format!(
+        "{GUARD_PRELUDE}fn pick(l: {PAIR}?, d: {PAIR}?, k: i64) -> i64:\n    val r = match k:\n        case 1:\n            if l.?: [l] else: [d]\n        case _: [d]\n    0\n"
+    );
+    assert_eq!(local_shape(&joined, "pick", "r"), format!("[Opt({PAIR})]"), "untyped array element");
+
+    // A tuple-target assignment to the subject leaves it un-narrowed.
+    let reassigned = format!(
+        "{GUARD_PRELUDE}fn pick(p: {PAIR}?, q: {PAIR}?) -> i64:\n    var l = p\n    var x = 0\n    if l.?:\n        (l, x) = (q, 1)\n        return x\n    0\n"
+    );
+    // A `var` of a shared `T?` is W1003 in strict lowering; lenient keeps the HIR.
+    let l_shapes = |source: &str| -> Vec<String> {
+        let module = super::parse_and_lower_lenient(source).unwrap_or_else(|e| panic!("expected lenient HIR pass, got: {e}"));
+        let function = module.functions.iter().find(|f| f.name == "pick").expect("pick exists");
+        function.locals.iter().filter(|local| local.name == "l").map(|local| type_shape(&module, local.ty)).collect()
+    };
+    assert_eq!(l_shapes(&reassigned), vec![format!("Opt({PAIR})")], "a subject reassigned through a tuple target is not narrowed");
+    // Control: the same guarded `var` without the tuple assignment narrows.
+    let control = reassigned.replace("(l, x) = (q, 1)", "x = 1");
+    assert_eq!(l_shapes(&control), vec![format!("Opt({PAIR})"), PAIR.to_string()], "guarded var control narrows");
+
+    // Tuple shapes that already narrowed: a typed tuple literal element
+    // receives the payload, and a name bound by tuple destructuring narrows.
+    let typed_literal = format!("{GUARD_PRELUDE}fn pick(l: P?) -> i64:\n    if l.?:\n        val t: (P, i64) = (l, 1)\n        return t.1\n    0\n");
+    assert_eq!(local_shape(&typed_literal, "pick", "t"), "(P, i64)", "typed tuple literal");
+    let destructured = format!("{GUARD_PRELUDE}fn pick(t: (P?, i64)) -> i64:\n    val (a, b) = t\n    if a.?:\n        return a.kind\n    b\n");
+    assert_eq!(local_shape(&destructured, "pick", "a"), "P", "tuple-destructured optional");
+}

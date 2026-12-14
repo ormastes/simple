@@ -6,14 +6,16 @@
 #
 # Resolver logic mirrors src/compiler/10.frontend/core/interpreter/module_loader_resolve.spl.
 
-use compiler.dependency.graph.{
+use compiler.common.dependency.graph.{
     ImportGraph, ImportEdge, ImportKind, CyclicDependencyError,
     importgraph_new, importgraph_add_edge, importgraph_find_cycles
 }
 
+use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1}
 use std.io_runtime.{file_exists}
 use std.io_runtime.{read_file_text}
 use std.io_runtime.{dir_list_or_empty}
+use app.io.env_ops.{env_get}
 
 # ===== Minimal module resolver =====
 
@@ -33,14 +35,11 @@ fn _deps_path_join(a: text, b: text) -> text:
         return b
     a + "/" + b
 
-# Tier directories directly under src/lib/. Mirrors the `fams` list in
-# src/compiler/10.frontend/core/interpreter/module_loader_resolve.spl so that
-# `common.X` and `std.common.X` resolve to the same file. Order matters: it is
-# the same search order the real module resolver uses for `std.X`/`lib.X`.
+# Tier directories directly under src/lib/, in the canonical search order the
+# real module resolver uses for `std.X`/`lib.X` (SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1),
+# so that `common.X` and `std.common.X` resolve to the same file.
 fn _deps_lib_tiers() -> [text]:
-    ["nogc_async_mut", "nogc_async_immut", "nogc_sync_immut", "nogc_sync_mut",
-     "common", "gc_async_mut", "gc_async_immut", "gc_sync_mut", "gc_sync_immut",
-     "nogc_async_mut_noalloc"]
+    SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1
 
 fn _deps_is_lib_tier(segment: text) -> bool:
     var found = false
@@ -214,9 +213,7 @@ fn _deps_resolve_module_nofold(module_name: text, current_file: text) -> text:
         return r2
 
     # 2. SIMPLE_LIB environment variable
-    # rt_env_get returns nil for an unset variable in some lanes; `?? ""`
-    # keeps every downstream path helper off a nil receiver.
-    val simple_lib = rt_env_get("SIMPLE_LIB") ?? ""
+    val simple_lib = env_get("SIMPLE_LIB")
     val simple_lib_ok = simple_lib != ""
     if simple_lib_ok:
         val lib_spl = _deps_path_join(simple_lib, relpath + ".spl")
@@ -291,7 +288,8 @@ fn _deps_resolve_module_nofold(module_name: text, current_file: text) -> text:
     if relpath.starts_with("lib/"):
         tier_relpath = relpath.substring(4)
     elif parts.len() >= 2 and _deps_is_lib_tier(parts[0]):
-        tier_relpath = relpath.substring(parts[0].len() + 1)
+        val first_part = parts[0]
+        tier_relpath = relpath.substring(first_part.byte_len() + 1)
     if tier_relpath != "":
         val lib_subdirs = _deps_lib_tiers()
         val base_name = tier_relpath
@@ -460,7 +458,7 @@ fn _use_lines_of(content: text) -> [text]:
 # Scan a file and recursively collect all transitive file paths into visited dict.
 # visited: {text: bool} — keys are file paths already processed.
 # Returns updated visited dict.
-fn _scan_file_recursive(file_path: text, visited: {text: bool}) -> {text: bool}:
+fn _scan_file_recursive(file_path: text, mut visited: {text: bool}) -> {text: bool}:
     if visited.has(file_path):
         return visited
     visited[file_path] = true

@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status: OPEN (audit only — nothing wired this session; see "Why nothing was wired")**
+**Status: CLOSED 2026-12-13 (Stage I residuals and Stage II self-hosted binary verification PASS — `orphan_extraction_spec.spl` 7/7, `lsp_framing_spec.spl` 4/4, `orphan_extraction_gate_spec.spl` 5/5, `check-orphan-extractions.shs` PASS; closed as `fixed` — see the dated section at the bottom; the original audit body below is kept as history)**
 
 ## Pathology
 
@@ -425,3 +425,60 @@ Shard `doc/08_tracking/bug/db/unwired_extractions_audit_2026-08-11.sdn` updated 
 ## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
 
 - Verified `test/01_unit/os/multiarch/arch_common_wave3_sbi_dedupe_spec.spl`: `12/12 PASS` (`--mode=interpreter`). Remaining umbrella items stay `open`.
+
+
+## 2026-12-13 — release/1.0.0 lane `work/rel100-unwired-extractions` (residuals resolved)
+
+Re-checked the four residuals on `origin/release/1.0.0` @ `4a2650cbef6`:
+
+1. **`src/compiler_rust/lib/std/src/mcp/mcp_common.spl` — NOT an orphan
+   (reclassified, no code change).** Symbol-level search (this doc's own
+   method rule) shows its definitions are consumed by siblings of the legacy
+   `mcp` advanced split through sibling resolution: `get_metadata_key` and
+   `_metadata_overlays` by `mcp_extended.spl:241-262`, the `_rt_process_run`
+   extern by `mcp_transform.spl:44`. It is also recorded in
+   `src/compiler_rust/source_inventory.lock` and checked by the library-unit
+   drift closure (see item 2). Only the trailing `McpAdvanced` struct is
+   unconsumed; trimming it would touch the bootstrap-only seed tree and its
+   hashed `raw_sffi_unsafe_baseline.tsv` row for no behavioural gain, so it is
+   left as-is. Not an unwired extraction.
+2. **`src/lib/simple.sdn dependencies:` — now traversed (resolved upstream).**
+   `library_unit_manifest_closure_v1`
+   (`src/compiler/80.driver/driver_build/library_unit_manifest_v1.spl:96`)
+   walks `project.dependencies` recursively (cycle / missing manifest = error)
+   and feeds `simple build units`, `simple build doctor`
+   (`src/app/build/doctor_cli.spl`, `units_cli.spl`) and
+   `scripts/check/check-library-unit-drift.shs`; covered by
+   `test/01_unit/compiler/80.driver/library_unit_manifest_closure_v1_spec.spl`
+   and `test/01_unit/app/build/build_units_cli_spec.spl`. The `../compiler_rust`
+   edge was set deliberately by `bcff2e52db7`. A recursive *compile/link* graph
+   over these edges is a separate feature gap already tracked in
+   `.claude/rules/commands.md` (stale "No build path traverses" sentence
+   corrected there in this change).
+3. **mcpgdb Content-Length framing — wired to the shared transport.**
+   `src/app/mcpgdb/json_helpers.spl` (`read_stdin_message`,
+   `write_stdout_message`) and `backend_common.spl` (`send_clangd_message`,
+   `find_lsp_message_for_id`) now use `lsp_frame_message`, `lsp_parse_frame`
+   and the new `pub lsp_parse_content_length_header` from
+   `std.editor.services.lsp_transport`; the private
+   `parse_content_length_header` was deleted. Regression:
+   `test/01_unit/app/mcpgdb/lsp_framing_spec.spl`.
+4. **Systemic orphan-extraction gate — added, fails on violations.**
+   Pure logic `src/app/audit/orphan_extraction.spl`, entry
+   `scripts/check/orphan_extraction_entry.spl`, wrapper
+   `scripts/check/check-orphan-extractions.shs`, allowlist
+   `scripts/check/orphan_extraction_allowlist.txt` (29 baseline entries, each
+   with a reason). Tracked `src/**/{common,shared,util,utils}/**.spl` modules
+   with no `use/export/import` reference from any other tracked file
+   (src/test/examples; a same-directory `__init__.spl`/`mod.spl` re-export does
+   not count) are orphans. New orphan or stale allowlist entry -> FAIL exit 1;
+   nothing checked -> ERROR exit 2. Reporting gate only (fail-open signal);
+   never a deletion order. The baseline independently re-finds the audit's
+   lower-confidence `verification_codegen.spl` and `string_extract.spl`.
+   Verify TC: `test/01_unit/app/audit/orphan_extraction_spec.spl`; acceptance:
+   `test/03_system/app/audit/feature/orphan_extraction_gate_spec.spl`.
+
+Manual / on-demand CLI gate (not yet wired into push-tier or extended CI;
+extended-CI workflow wiring deferred to Stage II/III). Stage I seed evidence (bootstrap seed runner only): `orphan_extraction_spec.spl` 7/7 PASS, `lsp_framing_spec.spl` 4/4 PASS, `orphan_extraction_gate_spec.spl` 5/5 PASS (mirrored manual `doc/06_spec/03_system/app/audit/feature/orphan_extraction_gate_spec.md`), plus live CLI `orphan_extraction_entry.spl` PASS (0 new, 0 stale).
+
+Stage II self-hosted verification (2026-12-13, `stage2-admitted/simple run`): `test/01_unit/app/audit/orphan_extraction_spec.spl` 7/7 PASS, `test/01_unit/app/mcpgdb/lsp_framing_spec.spl` 4/4 PASS, `test/03_system/app/audit/feature/orphan_extraction_gate_spec.spl` 5/5 PASS. Updated `scripts/check/orphan_extraction_allowlist.txt` for pre-existing comment-only placeholder `src/lib/common/date/timezone.spl` and verified `check-orphan-extractions.shs` PASS (`1957 candidate(s), 29 orphan(s), 0 new, 0 stale`). Status: CLOSED (`fixed`).

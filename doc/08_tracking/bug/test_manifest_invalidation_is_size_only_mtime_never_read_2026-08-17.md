@@ -1,6 +1,6 @@
 # Test manifest invalidation is size-ONLY — the "mtime" column is a second copy of the size
 
-Status: OPEN (P1)
+Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P1)
 Filed: 2026-08-17 (lane CACHE)
 Engine: `bin/simple test` via `bin/release/x86_64-unknown-linux-gnu/simple`.
 Scope: the **spec-file** side of the test manifest (`.simple/test-manifest.idx`,

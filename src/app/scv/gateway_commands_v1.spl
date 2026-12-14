@@ -7,25 +7,25 @@ use app.scv.gateway_publish_client_v2.{scv_gateway_publish_client_command_v2}
 use app.scv.gateway_publish_commands_v2.{scv_gateway_publish_command_v2}
 use app.scv.gateway_config_v1.{scv_gateway_env_name_valid_v1, scv_gateway_bearer_valid_v1}
 use app.scv.gateway_client_v1.{ScvGatewayClientConfigV1, scv_gateway_client_call_v1}
-use std.scv.gateway_protocol_v1.{ScvGatewayRequestV1, scv_gateway_response_encode_v1}
+use compiler.driver.scv.gateway_protocol_v1.{ScvGatewayRequestV1, scv_gateway_response_encode_v1}
 use app.io.mod.{env_get, file_read_regular_no_follow_bounded_bytes, file_write_bytes, file_fsync, directory_fsync, secure_temp_dir}
 use app.scv.gateway_draft_service_v1.{scv_gateway_draft_config_load_v1,
     scv_gateway_draft_grants_resolve_v1, scv_gateway_draft_serve_v1}
 use app.scv.gateway_draft_client_v1.{ScvGatewayDraftClientConfigV1, ScvGatewaySnapshotClientConfigV1,
     scv_gateway_draft_client_put_v1, scv_gateway_draft_client_get_v1,
     scv_gateway_snapshot_client_replicate_v1, scv_gateway_snapshot_client_fetch_pin_v1}
-use std.scv.gateway_snapshot_replication_v1.{ScvGatewaySnapshotManifestV1,
+use compiler.driver.scv.gateway_snapshot_replication_v1.{ScvGatewaySnapshotManifestV1,
     ScvGatewaySnapshotObjectRefV1, SCV_GATEWAY_SNAPSHOT_MAX_MANIFEST_BYTES_V1,
     scv_gateway_snapshot_manifest_decode_v1, scv_gateway_snapshot_manifest_encode_v1,
     scv_gateway_snapshot_manifest_validate_v1}
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
-use std.scv.compile_snapshot_values_v1.{scv_compile_snapshot_revision_id_v1,
+use compiler.driver.scv.compile_snapshot_values_v1.{scv_compile_snapshot_revision_id_v1,
     scv_compile_snapshot_revision_id_v2, scv_compile_snapshot_provenance_v1,
     scv_compile_snapshot_provenance_v2, scv_compile_snapshot_receipt_v1,
     scv_compile_snapshot_metadata_matches_v2}
-use std.scv.core.{scv_worktree_path_safe}
-use std.scv.gateway_draft_protocol_v1.{SCV_GATEWAY_DRAFT_MAX_BLOB_BYTES_V1}
+use compiler.driver.scv.core.{scv_worktree_path_safe}
+use compiler.driver.scv.gateway_draft_protocol_v1.{SCV_GATEWAY_DRAFT_MAX_BLOB_BYTES_V1}
 use std.nogc_sync_mut.io.file_ops.{file_publish_noreplace}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove_all}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_identity_contains, path_entry_present}
@@ -40,7 +40,7 @@ struct ScvGatewaySnapshotPackageV1:
     objects: Dict<text, [u8]>
 
 fn scv_gateway_command_help_v1() -> text:
-    "scv gateway serve --config <native.sdn> (--development-loopback | --tls-terminated-proxy) --reason <audit reason> (read-only loopback); scv gateway read --endpoint <URI/scv/v1> --repository <logical-id> --method <capabilities|read_ref|read_commit|read_blob> --id <request-id> --token-env <name> [--selector <ref-or-oid>] [--tls-address <IPv4>] [--development-loopback]; scv gateway publish <prepare|reconcile|topic|landing-reconcile> ...; scv gateway draft serve --config <native.sdn> --development-loopback --reason <audit reason>; scv gateway draft put|get --endpoint <URI/scv/draft/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --file <path>|--digest <sha256> --output <absolute-new-path> [--tls-address <IPv4>] [--development-loopback]; scv gateway snapshot replicate --endpoint <URI/scv/snapshot/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --snapshot-root <frozen-dir> --config-digest <sha256>; scv gateway snapshot fetch --endpoint <URI/scv/snapshot/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --snapshot-id <pin-id> --store-root <private-preprovisioned-dir>"
+    "scv gateway serve --config <native.sdn> (--development-loopback | --tls-terminated-proxy) --reason <audit reason> (read-only loopback); scv gateway read --endpoint <URI/scv/v1> --repository <logical-id> --method <capabilities|read_ref|read_commit|read_blob> --id <request-id> --token-env <name> [--selector <ref-or-oid>] [--tls-address <IPv4>] [--development-loopback]; scv gateway publish <prepare|reconcile|topic|enqueue|landing-reconcile|queue-status|queue-tick> ...; scv gateway draft serve --config <native.sdn> --development-loopback --reason <audit reason>; scv gateway draft put|get --endpoint <URI/scv/draft/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --file <path>|--digest <sha256> --output <absolute-new-path> [--tls-address <IPv4>] [--development-loopback]; scv gateway snapshot replicate --endpoint <URI/scv/snapshot/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --snapshot-root <frozen-dir> --config-digest <sha256>; scv gateway snapshot fetch --endpoint <URI/scv/snapshot/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --snapshot-id <pin-id> --store-root <private-preprovisioned-dir>"
 
 fn _gateway_snapshot_provenance_value_v1(lines: [text], index: i64, prefix: text) -> Result<text, text>:
     if index >= lines.len() or not lines[index].starts_with(prefix): return Err("snapshot_provenance_invalid")
@@ -209,7 +209,7 @@ fn scv_gateway_command_v1(args: [text]) -> ScvGatewayCommandResultV1:
     if args.len() == 0 or (args.len() == 1 and args[0] == "--help"):
         return _gateway_command_result_v1(0, "usage", scv_gateway_command_help_v1())
     if args[0] == "publish":
-        if args.len() > 1 and args[1] == "serve":
+        if args.len() > 1 and ["serve", "queue-status", "queue-tick"].contains(args[1]):
             val pub_srv = scv_gateway_publish_command_v2(args[1:])
             return ScvGatewayCommandResultV1(exit_code: pub_srv.exit_code, output: pub_srv.output)
         val pub_cli = scv_gateway_publish_client_command_v2(args[1:])

@@ -13,6 +13,7 @@
 #   V3 TAUTOLOGY       expect(X).to_equal(X) — same expression both sides
 #   V4 WEAK_CONTAIN    to_contain("<=3 chars") as a block's only assertion
 #   V5 SHAPE_ONLY      block asserts only .len()/is_empty/truthiness, never content
+#   V7 MISSING_DOT     whitespace detaches a matcher from expect(...)
 #   V6 STUB_HELPER     block's only assertion routes to a fail("TODO") helper stub
 #
 # Tier B (inputs that never exercise the claimed failure mode: all-happy-path
@@ -30,7 +31,11 @@
 #
 # Usage:
 #   sh scripts/check/check-vacuous-specs.shs [--selftest] [--root DIR]
-#                                            [--expect-files N] [--tsv]
+#                                            [--expect-files N] [--tsv] [--report-only]
+#   sh scripts/check/check-vacuous-specs.shs --range BASE..HEAD
+# A corpus fails on V0. Other lexical findings remain advisory. --report-only
+# emits REPORT instead of a gate verdict. CI compares committed test/ specs
+# with their own base blobs so it does not freeze a second debt inventory.
 # Verdict is always the LAST line of stdout:
 #   PASS  — <n> files scanned, <m> flagged   (exit 0)
 #   FAIL  — ...                              (exit 1)
@@ -42,12 +47,24 @@ ROOT=""
 EXPECT_FILES=""
 SELFTEST=0
 TSV=0
+REPORT_ONLY=0
+RANGE=""
+
+scan_error() {
+    echo "$*" >&2
+    echo "ERROR — nothing was checked"
+    exit 2
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --selftest) SELFTEST=1 ;;
-        --root) ROOT="${2:-}"; shift ;;
-        --expect-files) EXPECT_FILES="${2:-}"; shift ;;
+        --root) [ -n "${2:-}" ] || scan_error "missing root"; ROOT=$2; shift ;;
+        --range) [ -n "${2:-}" ] || scan_error "missing range"; RANGE=$2; shift ;;
+        --report-only) REPORT_ONLY=1 ;;
+        --expect-files)
+            case "${2:-}" in ""|*[!0-9]*) scan_error "invalid file count" ;; esac
+            EXPECT_FILES=$2; shift ;;
         --tsv) TSV=1 ;;
         *) echo "unknown argument: $1" >&2; echo "ERROR — nothing was checked"; exit 2 ;;
     esac
@@ -199,6 +216,9 @@ function builtin_assert(s) {
     if (s ~ /(^|[^a-zA-Z0-9_])should_[a-zA-Z0-9_]+[ \t]*\(/) return 1
     if (s ~ /(^|[^a-zA-Z0-9_])capture[ \t]*\(/) return 1
     if (s ~ /^[ \t]*assert[ \t]+[^ \t(]/) return 1
+    # Postfix SSpec on a call result. Limit this to standalone statements
+    # and known matchers so a conversion like x.get().to_text() is ignored.
+    if (s ~ /^[ \t]*[a-zA-Z_][a-zA-Z0-9_.]*\([^()]*\)(\.[a-zA-Z_][a-zA-Z0-9_]*\([^()]*\))*\.to_(equal|not_equal|be|be_greater_than|be_less_than|be_gte|be_lte|contain|not_contain|start_with|end_with)[ \t]*\(/) return 1
     # Paren-less statement form: `expect diagram_args.len() == 3`, and after a
     # match arm: `case nil: expect false`. `expect` is a registered builtin of
     # arity 1 (src/compiler/30.types/type_system/builtin_registry.spl:155) and
@@ -206,7 +226,7 @@ function builtin_assert(s) {
     # `expect false` reports executed=2 passed=0 failed=2, exit 1. 33,564 uses
     # across 1,322 corpus files, so missing it made V1_ZERO_ASSERT fire falsely
     # on real assertions.
-    if (s ~ /(^|[^a-zA-Z0-9_])expect[ \t]+[^ \t(=]/) return 1
+    if (s ~ /(^|[^a-zA-Z0-9_.])expect(_not)?[ \t]+[^ \t(=]/) return 1
     return 0
 }
 
@@ -219,8 +239,20 @@ function calls_assertfn(s,   nm) {
     return 0
 }
 
+# Only credit the unqualified std.spec helpers. A method called
+# object.check(), a string literal or a shadowing local is not evidence.
+function spec_check_call(s,   nm) {
+    if (!SPEC_CHECK["check"] && !SPEC_CHECK["check_msg"]) return ""
+    if (s !~ /check/) return ""
+    s = mask_strings(s)
+    if (!match(s, /(^|:)[ \t]*check(_msg)?[ \t]*\(/)) return ""
+    nm = substr(s, RSTART, RLENGTH)
+    gsub(/[: \t(]/, "", nm)
+    return SPEC_CHECK[nm] ? nm : ""
+}
+
 function has_assert(s) {
-    if (builtin_assert(s)) return 1
+    if (builtin_assert(s) || spec_check_call(s) != "") return 1
     if (calls_assertfn(s)) return 1
     return 0
 }
@@ -229,6 +261,14 @@ function has_assert(s) {
 # asserting helper (`check(<expr>)`) or of assert_true/assert_false. Returns ""
 # when the line is not that shape.
 function assert_subject(s,   nm, p, q, a) {
+    nm = spec_check_call(s)
+    if (nm != "") {
+        q = RSTART + RLENGTH
+        a = balanced_arg(s, q)
+        if (G_end == 0) return ""
+        if (nm == "check_msg") sub(/,.*/, "", a)
+        return a
+    }
     for (nm in ASSERTFN) {
         p = match(mask_strings(s), ("(^|[^a-zA-Z0-9_])" nm "[ \t]*\\("))
         if (p == 0) continue
@@ -243,9 +283,9 @@ function assert_subject(s,   nm, p, q, a) {
         if (G_end != 0) return a
     }
     # paren-less `expect <expr>` — the rest of the line is the subject
-    if (match(mask_strings(s), /(^|[^a-zA-Z0-9_])expect[ \t]+[^ \t(=]/)) {
+    if (match(mask_strings(s), /(^|[^a-zA-Z0-9_.])expect(_not)?[ \t]+[^ \t(=]/)) {
         a = substr(s, RSTART)
-        sub(/^[^a-zA-Z]*expect[ \t]+/, "", a)
+        sub(/^[^a-zA-Z]*expect(_not)?[ \t]+/, "", a)
         return a
     }
     return ""
@@ -316,12 +356,29 @@ function process_file(   i, s, raw, ind, in_doc, n, itstart, itindent, itname,
             if (n > 0 && only_call) STUBFN[hname] = 1
         }
     }
+    # The framework also exports check and check_msg directly. Resolve
+    # whole-module and explicit imports per file before following wrappers.
+    delete SPEC_CHECK
+    for (i = 1; i <= NLINES; i++) {
+        s = trim(CODE[i])
+        if (s ~ /^use[ \t]+std\.spec(\.\*)?$/) {
+            SPEC_CHECK["check"] = SPEC_CHECK["check_msg"] = 1
+        } else if (s ~ /^use[ \t]+std\.spec\.\{[^}]*\}$/) {
+            if (s ~ /[{,][ \t]*check[ \t]*[,}]/) SPEC_CHECK["check"] = 1
+            if (s ~ /[{,][ \t]*check_msg[ \t]*[,}]/) SPEC_CHECK["check_msg"] = 1
+        }
+    }
+    for (i = 1; i <= NLINES; i++) {
+        s = trim(CODE[i])
+        if (s ~ /^(pub[ \t]+)?(fn|val|var|let)[ \t]+check([^a-zA-Z0-9_]|$)/) delete SPEC_CHECK["check"]
+        if (s ~ /^(pub[ \t]+)?(fn|val|var|let)[ \t]+check_msg([^a-zA-Z0-9_]|$)/) delete SPEC_CHECK["check_msg"]
+    }
     # Two rounds so a helper that delegates to another helper still resolves.
     for (n = 0; n < 2; n++) {
         for (hname in FN_START) {
             if (hname in ASSERTFN) continue
             for (j = FN_START[hname]; j <= FN_END[hname]; j++) {
-                if (builtin_assert(CODE[j]) || calls_assertfn(CODE[j])) {
+                if (has_assert(CODE[j])) {
                     ASSERTFN[hname] = 1
                     break
                 }
@@ -367,7 +424,12 @@ function process_file(   i, s, raw, ind, in_doc, n, itstart, itindent, itname,
                 a = balanced_arg(s, q + 1)
                 if (G_end > 0) {
                     rest = substr(s, G_end + 1)
-                    if (match(rest, /^\.[a-z_]+\(/)) {
+                    # Without the dot, an adjacent matcher is not invoked on
+                    # the expectation. Only inspect text after its balanced
+                    # closing parenthesis, never strings inside the subject.
+                    if (rest ~ /^[ \t]+to_[a-z_]+[ \t]*\(/) {
+                        flag("V7_MISSING_DOT", CUR, j, "it=" itname " | detached matcher after expect(...)")
+                    } else if (match(rest, /^\.[a-z_]+\(/)) {
                         matcher = substr(rest, 2, RLENGTH - 2)
                         b = balanced_arg(rest, RSTART + RLENGTH)
                         if (matcher == "to_equal" || matcher == "to_be") {
@@ -728,6 +790,23 @@ describe "slow escaped single token":
         expect(actual).to_equal("9f2c41ab")
 EOF
 
+    mkdir -p "$st_dir/f23" "$st_dir/f24"
+    cat > "$st_dir/f23/detached_spec.spl" <<'EOF'
+describe "matcher syntax":
+    it "drops the matcher on a nested argument":
+        expect(encode(")")[0]) to_equal(5)
+    it "allows more than one space":
+        expect(actual)   to_be (expected)
+EOF
+    cat > "$st_dir/f24/attached_spec.spl" <<'EOF'
+describe "matcher syntax":
+    it "keeps live spellings and ignores quoted examples":
+        val hint = "expect(actual) to_equal(expected)"
+        expect(encode(") to_equal(")[0]).to_equal(5)
+        expect actual == expected
+        expect(actual).to eq(expected)
+EOF
+
     st_fail=0
     st_list=$(discover_specs "$st_dir") || { echo "selftest: fixture discovery failed"; return 1; }
     if discover_specs "$st_dir" "$st_dir/nonexistent" > "$st_dir/partial.list" 2>/dev/null ||
@@ -735,7 +814,7 @@ EOF
         echo "selftest: partial spec discovery succeeded or leaked its results"
         st_fail=1
     fi
-    st_raw=$(printf '%s\n' "$st_list" | xargs awk "$AWK_PROG" 2>/dev/null)
+    st_raw=$(printf '%s\n' "$st_list" | tr '\n' '\0' | xargs -0 awk "$AWK_PROG" 2>/dev/null) || return 1
     st_scanned=$(echo "$st_raw" | sed -n 's/^#SCANNED\t//p' | awk '{t+=$1} END{print t+0}')
     # Strip the bookkeeping lines (#SCANNED count, #FILE-per-file markers) before
     # matching fixture names below — a #FILE marker line for e.g. f8's path
@@ -743,7 +822,7 @@ EOF
     # "was flagged" check regardless of whether V-codes were actually emitted.
     st_out=$(echo "$st_raw" | /usr/bin/grep -av '^#SCANNED' | /usr/bin/grep -av '^#FILE')
 
-    [ "$st_scanned" = "22" ] || { echo "selftest: expected 22 files scanned, got '$st_scanned'"; st_fail=1; }
+    [ "$st_scanned" = "24" ] || { echo "selftest: expected 24 files scanned, got '$st_scanned'"; st_fail=1; }
     echo "$st_out" | /usr/bin/grep -aq "V0_NO_ASSERT_FILE.*f9/quoted_assertion_spec.spl" || { echo "selftest: F9 quoted builtin text counted as a file assertion"; st_fail=1; }
     echo "$st_out" | /usr/bin/grep -aq "V1_ZERO_ASSERT.*f9/quoted_assertion_spec.spl" || { echo "selftest: F9 quoted builtin text counted as a block assertion"; st_fail=1; }
     echo "$st_out" | /usr/bin/grep -aq "V1_ZERO_ASSERT.*f10/quoted_helper_spec.spl" || { echo "selftest: F10 quoted helper text counted as delegation"; st_fail=1; }
@@ -805,13 +884,69 @@ EOF
         }
     done
 
+    if [ "$(echo "$st_out" | /usr/bin/grep -ac "V7_MISSING_DOT.*f23/detached_spec.spl")" -ne 2 ]; then
+        echo "selftest: F23 expected both detached matchers"; st_fail=1
+    fi
+    if echo "$st_out" | /usr/bin/grep -aq "f24/attached_spec.spl"; then
+        echo "selftest: F24 live assertions or quoted matcher text were flagged"; st_fail=1
+    fi
+
     if [ "$st_fail" -ne 0 ]; then
         echo "SELFTEST FAILED — detector is not trustworthy, refusing to scan"
         return 1
     fi
-    echo "selftest: 22/22 fixtures behaved correctly (F1,F3,F4,F6,F9,F10,F12,F15,F17,F19,F21 flagged; F2,F5,F7,F8,F11,F13,F14,F16,F18,F20,F22 clean)"
+    echo "selftest: 24/24 fixtures behaved correctly (F1,F3,F4,F6,F9,F10,F12,F15,F17,F19,F21,F23 flagged; F2,F5,F7,F8,F11,F13,F14,F16,F18,F20,F22,F24 clean)"
     return 0
 }
+
+# Use blob IDs from the raw diff, never worktree paths. A spec with no
+# records does not trigger awk FNR==1, so classify an empty blob explicitly.
+blob_v0() {
+    git cat-file blob "$1" > "$st_dir/blob" || scan_error "cannot read spec blob $1"
+    if [ ! -s "$st_dir/blob" ]; then echo 1; return; fi
+    awk "$AWK_PROG" "$st_dir/blob" > "$st_dir/result" || scan_error "cannot scan spec blob $1"
+    awk -F '\t' '
+        $1 == "#SCANNED" { scanned += $2 }
+        $1 == "V0_NO_ASSERT_FILE" { zero = 1 }
+        END { if (scanned != 1) exit 2; print zero + 0 }
+    ' "$st_dir/result"
+}
+
+scan_range() {
+    case "$RANGE" in *...*|..*|*..) scan_error "expected BASE..HEAD" ;;
+        *..*) ;; *) scan_error "expected BASE..HEAD" ;; esac
+    base=$(git rev-parse --verify --end-of-options "${RANGE%%..*}^{commit}") || scan_error "invalid base"
+    head=$(git rev-parse --verify --end-of-options "${RANGE#*..}^{commit}") || scan_error "invalid head"
+    git diff --raw --no-abbrev --no-renames --diff-filter=AMT "$base" "$head" -- 'test/*_spec.spl' > "$st_dir/diff" ||
+        scan_error "cannot list changed specs"
+    checked=0
+    regressions=0
+    while read -r old_mode mode old_blob blob change path; do
+        case "$mode" in 100644|100755) ;; *) scan_error "not a regular spec: $path" ;; esac
+        current=$(blob_v0 "$blob") || scan_error "failed to scan $path"
+        checked=$((checked + 1))
+        [ "$current" = 1 ] || continue
+        if [ "$change" = M ]; then
+            previous=$(blob_v0 "$old_blob") || scan_error "failed to scan base of $path"
+            if [ "$previous" = 1 ]; then continue; fi
+        fi
+        printf 'V0_NO_ASSERT_FILE\t%s\n' "$path"
+        regressions=$((regressions + 1))
+    done < "$st_dir/diff" || scan_error "cannot read changed spec list"
+    if [ "$regressions" -gt 0 ]; then
+        echo "FAIL — $regressions new assertion-free specs among $checked changed specs"
+        exit 1
+    fi
+    if [ "$checked" -eq 0 ]; then
+        echo "SKIP — no added or modified test specs in range"
+    else
+        echo "PASS — $checked changed specs, no new assertion-free files"
+    fi
+}
+
+if [ -n "$RANGE" ] && { [ -n "$ROOT$EXPECT_FILES" ] || [ "$REPORT_ONLY$TSV$SELFTEST" != 000 ]; }; then
+    scan_error "--range must be used alone"
+fi
 
 # --selftest is ALWAYS run before any scan, and is fatal.
 if ! run_selftest; then
@@ -819,8 +954,12 @@ if ! run_selftest; then
     exit 2
 fi
 
+if [ -n "$RANGE" ]; then
+    scan_range
+    exit 0
+fi
 if [ "$SELFTEST" -eq 1 ]; then
-    echo "PASS — selftest only, 22 fixtures checked, 0 flagged in corpus"
+    echo "PASS — selftest only, 24 fixtures checked, 0 flagged in corpus"
     exit 0
 fi
 
@@ -855,7 +994,7 @@ list=$(discover_specs "$ROOT") || {
     echo "ERROR — nothing was checked"
     exit 2
 }
-nfiles=$(printf '%s\n' "$list" | /usr/bin/grep -ac . || true)
+nfiles=$(printf '%s\n' "$list" | awk 'length { n++ } END { print n+0 }') || scan_error "count failed"
 if [ "${nfiles:-0}" -eq 0 ]; then
     echo "no *_spec.spl files found under $ROOT (build/ and .git/ excluded) — a zero-candidate sweep is not a pass"
     echo "ERROR — nothing was checked"
@@ -884,14 +1023,14 @@ fi
 # target, not missed by the scan; it lowers the required count instead of
 # erroring. This does not weaken detection: every file that still exists gets
 # scanned, exactly as before.
-rawout=$(printf '%s\n' "$list" | xargs awk "$AWK_PROG")
+rawout=$(printf '%s\n' "$list" | tr '\n' '\0' | xargs -0 awk "$AWK_PROG") || scan_error "spec scanner failed"
 scanned=$(printf '%s\n' "$rawout" | sed -n 's/^#SCANNED\t//p' | awk '{t+=$1} END{print t+0}')
 findings=$(printf '%s\n' "$rawout" | /usr/bin/grep -av '^#SCANNED' | /usr/bin/grep -av '^#FILE')
 
 # comm needs real files, not process substitution — this script targets
 # POSIX /bin/sh (dash on this host), which has no <(...).
 recon_dir=$(mktemp -d 2>/dev/null) || { echo "ERROR — nothing was checked"; exit 2; }
-trap 'rm -rf "$recon_dir"' EXIT
+trap 'rm -rf "$st_dir" "$recon_dir"' EXIT
 printf '%s\n' "$rawout" | sed -n 's/^#FILE\t//p' | sort -u > "$recon_dir/scanned_files"
 printf '%s\n' "$list" | sort -u > "$recon_dir/listed_files"
 missing_files=$(comm -23 "$recon_dir/listed_files" "$recon_dir/scanned_files")
@@ -914,6 +1053,7 @@ fi
 
 effective_nfiles=$((nfiles - dropped))
 
+[ "$scanned" -gt 0 ] || scan_error "no specs remained checkable"
 if [ "$real_gap" -ne 0 ]; then
     echo "scanned=$scanned but $nfiles files were listed ($real_gap still exist and were never scanned) — refusing to report a partial sweep"
     echo "ERROR — nothing was checked"
@@ -930,7 +1070,7 @@ if [ -n "$EXPECT_FILES" ] && [ "$scanned" -ne "$EXPECT_FILES" ]; then
     exit 2
 fi
 
-nflag=$(printf '%s\n' "$findings" | /usr/bin/grep -ac . || true)
+nflag=$(printf '%s\n' "$findings" | awk 'length { n++ } END { print n+0 }') || scan_error "count failed"
 
 if [ "$TSV" -eq 1 ]; then
     printf '%s\n' "$findings"
@@ -942,5 +1082,13 @@ fi
 if [ "$dropped" -ne 0 ]; then
     echo "note: $dropped file(s) were deleted/renamed by concurrent activity during the scan and were excluded, not skipped-and-ignored"
 fi
-echo "PASS — $scanned files scanned, ${nflag:-0} flagged"
+v0=$(printf '%s\n' "$rawout" | awk -F '\t' '$1 == "V0_NO_ASSERT_FILE" {n++} END {print n+0}') || scan_error "cannot count V0 findings"
+if [ "$REPORT_ONLY" -eq 1 ]; then
+    echo "REPORT — $scanned files scanned, $nflag flagged, $v0 assertion-free"
+elif [ "$v0" -gt 0 ]; then
+    echo "FAIL — $scanned files scanned, $v0 assertion-free"
+    exit 1
+else
+    echo "PASS — $scanned files scanned, $nflag advisory findings"
+fi
 exit 0

@@ -186,3 +186,160 @@ fn compose_with_one_integer_operand_is_rejected_on_both_engines() {
         assert!(jit_run(&src).is_err(), "jit accepted {src:?}");
     }
 }
+
+const ADD2: &str = "fn add(a: i64, b: i64) -> i64:\n    a + b\n\n";
+
+/// Todo 1126: a local that aliases a function value (`val g2 = g`) is itself
+/// statically fn-valued, so `g2 >> g2` composes on the JIT too.
+#[test]
+fn composing_function_aliases_on_both_engines() {
+    let alias_named = format!("{ADD1}fn main() -> i64:\n    val f = add1\n    val f2 = f\n    val h = f2 >> dbl\n    h(5)\n");
+    let alias_var = format!("{ADD1}fn main() -> i64:\n    var f = add1\n    val f2 = f\n    f = dbl\n    val h = f2 >> f\n    h(5)\n");
+    check_both(&[
+        ("fn main() -> i64:\n    val g = \\x: x + 1\n    val g2 = g\n    val h = g2 >> g2\n    h(1)\n", 3),
+        ("fn main() -> i64:\n    val g = \\x: x + 1\n    val g2 = g\n    val g3 = g2\n    (g3 >> g2)(1)\n", 3),
+        (alias_named.as_str(), 12),
+        (alias_var.as_str(), 12),
+    ]);
+}
+
+/// Todo 1126: a call composes when its callee DECLARES a function return type,
+/// whichever order the two functions are declared in.
+#[test]
+fn composing_declared_function_results_on_both_engines() {
+    let before = "fn mk() -> fn(i64) -> i64:\n    |x: i64| x + 1\n\nfn main() -> i64:\n    val h = mk() >> mk()\n    h(1)\n";
+    let after = "fn main() -> i64:\n    val h = mk() >> mk()\n    h(1)\n\nfn mk() -> fn(i64) -> i64:\n    |x: i64| x + 1\n";
+    let named = format!("{ADD1}fn pick() -> fn(i64) -> i64:\n    add1\n\nfn main() -> i64:\n    (pick() >> dbl)(5)\n");
+    // a forward call to a function returning a function is typed as that
+    // function, not as its result (a declared function's `globals` entry is
+    // its return type)
+    let forward_call = "fn main() -> i64:\n    val h = mk()\n    h(1)\n\nfn mk() -> fn(i64) -> i64:\n    |x: i64| x + 1\n";
+    let back = format!("{ADD1}fn pick() -> fn(i64) -> i64:\n    add1\n\nfn main() -> i64:\n    (pick() << dbl)(5)\n");
+    check_both(&[(before, 3), (after, 3), (named.as_str(), 12), (back.as_str(), 11), (forward_call, 2)]);
+}
+
+/// Todo 1126 decision: a call to a function with NO return annotation has an
+/// unknown type when its callers are lowered (returns are pre-registered as
+/// unknown and a forward-referenced callee is not lowered yet), so `>>` is not
+/// guessed to be composition. The JIT refuses the program with a compile error
+/// (an unannotated function returning a closure cannot cross the closure ABI;
+/// a forward reference is "not callable"), never a wrong value. The fix is to
+/// declare the return type (above). The interpreter composes dynamically.
+#[test]
+fn composing_unannotated_function_results_is_a_jit_compile_error() {
+    let before = "fn mk():\n    |x: i64| x + 1\n\nfn main() -> i64:\n    val h = mk() >> mk()\n    h(1)\n";
+    let after = "fn main() -> i64:\n    val h = mk() >> mk()\n    h(1)\n\nfn mk():\n    |x: i64| x + 1\n";
+    let named = format!("{ADD1}fn pick():\n    add1\n\nfn main() -> i64:\n    (pick() >> dbl)(5)\n");
+    for (src, want) in [(before, 3), (after, 3), (named.as_str(), 12)] {
+        assert_eq!(interp_run(src), Ok(want), "interpreter: {src:?}");
+        assert!(jit_run(src).is_err(), "jit accepted {src:?}");
+    }
+}
+
+/// Todo 1126 decision: an unannotated parameter's type is unknown in the body,
+/// so `f >> g` / `f << g` over them is never guessed to be composition. The
+/// JIT lane requires the annotation (a compile error, for an integer use too);
+/// annotated `fn(..)` parameters compose.
+#[test]
+fn untyped_parameter_shift_or_compose_is_a_jit_compile_error() {
+    for op in [">>", "<<"] {
+        let comp = format!("{ADD1}fn comp(f, g):\n    f {op} g\n\nfn main() -> i64:\n    val h = comp(add1, dbl)\n    h(5)\n");
+        let sh = format!("fn sh(x, n):\n    x {op} n\n\nfn main() -> i64:\n    sh(96, 5)\n");
+        for src in [comp, sh] {
+            let err = jit_run(&src).expect_err(&src);
+            assert!(err.contains("requires explicit type annotation"), "{src:?}: {err}");
+        }
+    }
+    let typed = format!(
+        "{ADD1}fn comp(f: fn(i64) -> i64, g: fn(i64) -> i64) -> fn(i64) -> i64:\n    f << g\n\nfn main() -> i64:\n    comp(add1, dbl)(5)\n"
+    );
+    check_both(&[(typed.as_str(), 11)]);
+}
+
+/// Todo 1126: `(f >> g)(a, b)` = `g(f(a, b))` — the composition takes what
+/// its left operand takes.
+#[test]
+fn composing_a_two_argument_left_operand_on_both_engines() {
+    let named = format!("{ADD1}{ADD2}fn main() -> i64:\n    (add >> dbl)(2, 3)\n");
+    let bound = format!("{ADD1}{ADD2}fn main() -> i64:\n    val h = add >> dbl >> add1\n    h(2, 3)\n");
+    let lambda = format!("{ADD1}fn main() -> i64:\n    val m = \\a, b: a * b\n    val h = m >> dbl\n    h(3, 4)\n");
+    let back = format!("{ADD1}{ADD2}fn main() -> i64:\n    (dbl << add)(2, 3)\n");
+    check_both(&[
+        (named.as_str(), 10),
+        (bound.as_str(), 11),
+        (lambda.as_str(), 24),
+        (back.as_str(), 10),
+    ]);
+}
+
+/// Todo 1126: backward composition `f << g` = `\x: f(g(x))` between function
+/// values; an integer `<<` stays a shift.
+#[test]
+fn backward_composition_on_both_engines() {
+    // order matters: add1(dbl(5)) = 11, dbl(add1(5)) = 12
+    let named = format!("{ADD1}fn main() -> i64:\n    (add1 << dbl)(5)\n");
+    let named_rev = format!("{ADD1}fn main() -> i64:\n    val h = dbl << add1\n    h(5)\n");
+    let chain = format!("{ADD1}fn main() -> i64:\n    val h = add1 << dbl << add1\n    h(1)\n");
+    let mixed = format!("{ADD1}fn main() -> i64:\n    val h = (add1 << dbl) >> dbl\n    h(5)\n");
+    let into_fn_local = format!("{ADD1}fn main() -> i64:\n    var f = add1\n    f = f << dbl\n    f(5)\n");
+    check_both(&[
+        (named.as_str(), 11),
+        (named_rev.as_str(), 12),
+        (chain.as_str(), 5),
+        (mixed.as_str(), 22),
+        (into_fn_local.as_str(), 11),
+        ("fn main() -> i64:\n    val g = \\x: x + 1\n    val d = \\x: x * 3\n    val h = g << d\n    h(2)\n", 7),
+        ("fn main() -> i64:\n    val a = 3\n    a << 4\n", 48),
+        ("fn main() -> i64:\n    var a = 1\n    a = a << 10\n    a\n", 1024),
+        ("fn sh(x: i64, n: i64) -> i64:\n    x << n\n\nfn main() -> i64:\n    sh(3, 5)\n", 96),
+        ("fn main() -> i64:\n    val g = \\x: x + 1\n    g(7) << 2\n", 32),
+    ]);
+}
+
+/// Integer `<<` still lowers to one plain MIR shift (no closure, no call).
+#[test]
+fn integer_shift_left_lowers_to_a_plain_mir_shift() {
+    use simple_compiler::mir::MirInst;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let main_path = dir.path().join("main.spl");
+    fs::write(
+        &main_path,
+        "fn sh(x: i64, n: i64) -> i64:\n    x << n\n\nfn main() -> i64:\n    sh(3, 5)\n",
+    )
+    .unwrap();
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    let module =
+        simple_compiler::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new()).unwrap();
+    let mir_module = mir::lower_to_mir(&hir::lower(&module).unwrap()).unwrap();
+    let sh = mir_module
+        .functions
+        .iter()
+        .find(|f| f.name == "sh")
+        .expect("sh lowered");
+    let insts: Vec<&MirInst> = sh.blocks.iter().flat_map(|b| b.instructions.iter()).collect();
+    let shifts = insts
+        .iter()
+        .filter(|i| matches!(i, MirInst::BinOp { op, .. } if format!("{op:?}") == "ShiftLeft"))
+        .count();
+    assert_eq!(shifts, 1, "{insts:#?}");
+    assert!(
+        !insts.iter().any(|i| matches!(
+            i,
+            MirInst::ClosureCreate { .. } | MirInst::IndirectCall { .. } | MirInst::Call { .. }
+        )),
+        "{insts:#?}"
+    );
+}
+
+/// A `<<` with exactly one function operand is an error on both engines.
+#[test]
+fn backward_compose_with_one_integer_operand_is_rejected_on_both_engines() {
+    for body in ["val r = 5 << add1\n    r", "val r = add1 << 5\n    7"] {
+        let src = format!("{ADD1}fn main() -> i64:\n    {body}\n");
+        assert!(interp_run(&src).is_err(), "interpreter accepted {src:?}");
+        assert!(jit_run(&src).is_err(), "jit accepted {src:?}");
+    }
+}
+
+

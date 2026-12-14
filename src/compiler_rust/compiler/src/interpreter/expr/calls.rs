@@ -1177,13 +1177,18 @@ pub(super) fn eval_call_expr(
                 // Enum type field access - construct enum variants
                 // EnumName.VariantName syntax
                 Value::EnumType { ref enum_name } => {
-                    // Check module-level enums, block-scoped enums, and the cross-module
+                    if crate::interpreter::block_enum_uninitialized(env, enum_name) {
+                        return Err(crate::interpreter::block_enum_uninitialized_error(enum_name));
+                    }
+                    // Check block-local (lexical), module-level, block-scoped, and the cross-module
                     // GLOBAL_ENUMS registry. Without the GLOBAL_ENUMS fallback an
                     // enum whose name is never imported into the local scope (e.g.
                     // `Architecture` from `os.kernel.arch.arch_context` when a spec
                     // only imports the `std.spec.arch.Architecture` struct) fails
                     // to resolve its variants.
-                    let enum_def = crate::interpreter::owner_module_enum(enum_name).or_else(|| enums.get(enum_name).cloned())
+                    let enum_def = crate::interpreter::block_enum_def_in_scope(env, enum_name)
+                        .or_else(|| crate::interpreter::owner_module_enum(enum_name))
+                        .or_else(|| enums.get(enum_name).cloned())
                         .or_else(|| BLOCK_SCOPED_ENUMS.with(|cell| cell.borrow().get(enum_name).cloned()))
                         .or_else(|| GLOBAL_ENUMS.with(|cell| cell.borrow().get(enum_name).cloned()));
                     if let Some(enum_def) = enum_def {

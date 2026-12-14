@@ -32,7 +32,7 @@ the runtime/process provider maintainer and prepared Windows/macOS hosts.
   parser checks as unit tests.
 - [ ] Complete and run the Windows Job Object rows in
   `simple_build_test_abnormality_windows_job_receipt_2026-08-24.md`.
-- [ ] Complete and run the macOS process-group rows in
+- [x] Complete and run the macOS process-group rows in
   `simple_build_test_abnormality_macos_receipt_2026-08-24.md`.
 
 ## Completion gate
@@ -51,3 +51,6 @@ Resume from
 `test/03_system/app/perf/feature/simple_build_test_abnormality_detection_spec.spl`
 and `doc/03_plan/sys_test/simple_build_test_abnormality_detection.md`. Do not
 mark AC-3, AC-12, AC-13, or the feature complete until this checklist closes.
+
+## 2026-12-09 — macOS process-group receipt update
+The macOS process-group receipt item (`simple_build_test_abnormality_macos_receipt_2026-08-24.md` / TODO 331) is closed and verified on Apple M4 macOS 26.5 (`DARWIN_RESOURCE_SCOPE_PASS direct_rss=2146304 tree_rss=4489216 pids_peak=3`). Non-macOS rows (REQ-005/006/007/011/014, live Linux cgroup fixtures, Windows Job Object rows, Stage-4 manual regeneration) remain open.

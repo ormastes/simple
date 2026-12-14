@@ -1,0 +1,251 @@
+"""
+## Purpose and audience
+Slide transition timing contract of Simple Slides: each slide carries a
+transition duration and a CSS easing (linear, ease, ease-in, ease-out,
+ease-in-out, cubic-bezier(x1, y1, x2, y2) with x1, x2 in [0, 1]); the
+presenter maps elapsed milliseconds to an eased fraction in [0, 1]; the timing
+survives a deck save/load round-trip; old decks load with no timing; malformed
+timing lines are refused and reported, never silently dropped; pptx export
+reports the timing as dropped. Audience: office app authors and reviewers of
+the WP-14 Slides row.
+## Operator workflow
+bin/simple test test/01_unit/app/office/slides/slides_transition_easing_spec.spl
+## Compatibility and limitations
+Easing math is the shared CSS owner `std.common.animation.timing`
+(`parse_timing_function` / `evaluate_timing`); this module adds no bezier
+solver. `steps(...)` easings are refused for slide transitions. The transition
+kind stays the existing `Slide.transition` text (`""` / `none` = no
+transition, progress is 1 immediately).
+## Verification guidance and troubleshooting
+`TransitionTiming`, `transition_timing_new`, `transition_progress` in
+src/app/office/slides/transitions.spl; `@transition-timing:` lines and
+`deck_transition_problems` in src/app/office/slides/deck_format.spl;
+`SlidesApp.present_transition_progress` in src/app/office/slides/slides_app.spl.
+Bug record: doc/08_tracking/bug/slides_presenter_build_nav_gap_2026-12-09.md (gap 4).
+"""
+# doc-path: doc/03_plan/app/universal_platform/simple_universal_software_infrastructure_plan_2026-12-08.md
+# @manual_section: slides-transition-easing
+
+use std.spec
+use app.office.slides.slides_app.{SlidesApp}
+use app.office.slides.slide.{Presentation, Slide, set_slide_transition, set_slide_transition_timing}
+use app.office.slides.transitions.{TransitionTiming, transition_timing_new, transition_progress}
+use app.office.slides.deck_format.{parse_deck, deck_to_text, deck_transition_problems}
+use app.office.office_api.{slides_dropped_features}
+
+# oracle tolerance: the shared solver stops at |x(u) - t| < 1e-9; every
+# curve below has |dy/dx| <= 3 at the probed points, so 1e-6 is ample.
+fn _near(actual: f64, expected: f64) -> bool:
+    (actual - expected).abs() < 0.000001
+
+fn _timing(duration_ms: i32, easing: text) -> TransitionTiming:
+    match transition_timing_new(duration_ms, easing):
+        Ok(t):
+            t
+        Err(_):
+            TransitionTiming(duration_ms: -999, easing: "refused")
+
+fn _refusal(duration_ms: i32, easing: text) -> text:
+    match transition_timing_new(duration_ms, easing):
+        Ok(_):
+            "accepted"
+        Err(reason):
+            reason
+
+# progress at 0, mid (duration/2), end (duration) for one easing, 400 ms
+fn _three(kind: text, easing: text) -> [f64]:
+    val tt = _timing(400, easing)
+    [transition_progress(kind, tt, 0), transition_progress(kind, tt, 200), transition_progress(kind, tt, 400)]
+
+describe "slides transition: eased progress per easing":
+    it "maps_start_mid_and_end_exactly_for_every_named_easing":
+        # @req REQ-WP14-022
+        step("Evaluate a 400 ms fade at t = 0, 200, 400 ms for each named easing")
+        # oracle: CSS Easing L1 — linear y=x; ease-in = cubic-bezier(0.42,0,1,1),
+        # ease-out = cubic-bezier(0,0,0.58,1), ease-in-out = cubic-bezier(0.42,0,0.58,1).
+        # Mid values hand-solved by 110-step bisection in bc (scale=30):
+        # ease-in(0.5)=0.315356812572539, ease-out(0.5)=0.684643187427461
+        # (= 1 - ease-in(0.5), the curve rotated 180 degrees), ease-in-out(0.5)=0.5.
+        val lin = _three("fade", "linear")
+        val ein = _three("fade", "ease-in")
+        val eout = _three("fade", "ease-out")
+        val eio = _three("fade", "ease-in-out")
+        # @capture(text): progress triples
+        step("Verify 0 at the start, the hand-solved value at mid, 1 at the end")
+        expect(_near(lin[0], 0.0) and _near(lin[1], 0.5) and _near(lin[2], 1.0)).to_equal(true)
+        expect(_near(ein[0], 0.0) and _near(ein[1], 0.315356812572539) and _near(ein[2], 1.0)).to_equal(true)
+        expect(_near(eout[0], 0.0) and _near(eout[1], 0.684643187427461) and _near(eout[2], 1.0)).to_equal(true)
+        expect(_near(eio[0], 0.0) and _near(eio[1], 0.5) and _near(eio[2], 1.0)).to_equal(true)
+
+    it "solves_a_custom_cubic_bezier_through_the_shared_solver":
+        # @req REQ-WP14-022
+        step("Use cubic-bezier(0, 1, 0, 1): x(u) = u^3, y(u) = 1 - (1-u)^3")
+        # oracle: t = 0.125 -> u = 0.5 -> y = 1 - 0.125 = 0.875 exactly;
+        # t = 0.5 -> u = 0.5^(1/3) -> y = 0.991220003109989 (bc, scale=30)
+        val tt = _timing(800, "cubic-bezier(0, 1, 0, 1)")
+        step("Verify start, t=100 ms (0.125), mid, end")
+        expect(_near(transition_progress("push", tt, 0), 0.0)).to_equal(true)
+        expect(_near(transition_progress("push", tt, 100), 0.875)).to_equal(true)
+        expect(_near(transition_progress("push", tt, 400), 0.991220003109989)).to_equal(true)
+        expect(_near(transition_progress("push", tt, 800), 1.0)).to_equal(true)
+
+    it "generalizes_to_an_off_center_point_of_ease_in_out":
+        # @req REQ-WP14-022
+        step("Evaluate ease-in-out at a quarter of a 1000 ms transition")
+        # oracle: cubic-bezier(0.42,0,0.58,1) at t=0.25 = 0.129161931047320 (bc
+        # bisection); by point symmetry t=0.75 -> 1 - 0.129161931047320
+        val tt = _timing(1000, "ease-in-out")
+        expect(_near(transition_progress("fade", tt, 250), 0.12916193104732)).to_equal(true)
+        expect(_near(transition_progress("fade", tt, 750), 0.87083806895268)).to_equal(true)
+
+    it "clamps_progress_to_the_unit_interval":
+        # @req REQ-WP14-023
+        step("Evaluate an overshooting curve mid-way and times outside the duration")
+        # oracle: cubic-bezier(0.5, 1.5, 0.5, 1.5) at u = 0.5 has x = 0.5 and
+        # y = 3*0.125*1.5*2 + 0.125 = 1.25 -> clamped to 1
+        val over = _timing(400, "cubic-bezier(0.5, 1.5, 0.5, 1.5)")
+        expect(transition_progress("fade", over, 200)).to_equal(1.0)
+        val lin = _timing(400, "linear")
+        expect(transition_progress("fade", lin, -50)).to_equal(0.0)
+        expect(transition_progress("fade", lin, 5000)).to_equal(1.0)
+
+    it "completes_immediately_for_zero_duration_or_no_transition":
+        # @req REQ-WP14-023
+        step("Evaluate a 0 ms transition and a 'none' / empty kind at t = 0")
+        val zero = _timing(0, "ease-in")
+        expect(transition_progress("fade", zero, 0)).to_equal(1.0)
+        val tt = _timing(400, "linear")
+        expect(transition_progress("none", tt, 0)).to_equal(1.0)
+        expect(transition_progress("", tt, 0)).to_equal(1.0)
+
+describe "slides transition: invalid timing is refused":
+    it "refuses_control_points_outside_zero_one_and_other_bad_input":
+        # @req REQ-WP14-024
+        step("Try out-of-range x control points, steps, junk, a negative duration and an embedded newline")
+        # oracle: CSS Easing L1 — x1 and x2 of cubic-bezier must lie in [0, 1]
+        expect(_refusal(400, "cubic-bezier(1.2, 0, 0.5, 1)")).to_contain("easing")
+        expect(_refusal(400, "cubic-bezier(0.2, 0, -0.1, 1)")).to_contain("easing")
+        expect(_refusal(400, "steps(4)")).to_contain("easing")
+        expect(_refusal(400, "bounce")).to_contain("easing")
+        expect(_refusal(400, "linear\n---")).to_contain("easing")
+        expect(_refusal(-1, "linear")).to_contain("duration")
+        step("Verify y control points outside [0, 1] stay legal")
+        expect(_refusal(400, "cubic-bezier(0.5, 1.5, 0.5, -0.5)")).to_equal("accepted")
+
+describe "slides transition: an unvalidated timing cannot inject deck structure":
+    it "refuses_an_injected_easing_in_the_slide_setter":
+        # @req REQ-WP14-029
+        step("Set a hand-built timing whose easing carries a separator and a notes directive")
+        val parsed = parse_deck("A\n---\nB")
+        val bad = TransitionTiming(duration_ms: 5, easing: "linear\n---\nInjected\n@notes: pwn")
+        val a = set_slide_transition_timing(set_slide_transition(parsed[0], "fade"), bad)
+        step("Verify the setter refuses it: the slide keeps the default timing")
+        expect(a.transition_timing.duration_ms).to_equal(0)
+        expect(a.transition_timing.easing).to_equal("linear")
+
+    it "escapes_an_injected_easing_on_save_and_reports_it_on_load":
+        # @req REQ-WP14-029
+        step("Bypass the setter with a direct Slide constructor, then save and reload")
+        val parsed = parse_deck("A\n---\nB")
+        val p = parsed[0]
+        val bad = TransitionTiming(duration_ms: 5, easing: "linear\n---\nInjected\n@notes: pwn")
+        val a = Slide(id: p.id, layout: p.layout, elements: p.elements, notes: p.notes, background: p.background, transition: "fade", builds: p.builds, transition_timing: bad)
+        val slides: [Slide] = [a, parsed[1]]
+        val saved = deck_to_text(slides)
+        val back = parse_deck(saved)
+        # @capture(text): saved deck text
+        step("Verify still two slides, no injected notes, and the refused line is reported")
+        # oracle: the input deck has exactly 2 slides and no notes
+        expect(back.len()).to_equal(2)
+        expect(back[0].notes).to_equal("")
+        expect(back[1].notes).to_equal("")
+        expect(back[0].transition_timing.duration_ms).to_equal(0)
+        expect(deck_transition_problems(saved).len()).to_equal(1)
+
+describe "slides transition: presenter progress":
+    it "reports_the_shown_slides_eased_progress":
+        # @req REQ-WP14-025
+        step("Present slide B, which has a 400 ms ease-in push")
+        val parsed = parse_deck("A\n---\nB")
+        val b = set_slide_transition_timing(set_slide_transition(parsed[1], "push"), _timing(400, "ease-in"))
+        val slides: [Slide] = [parsed[0], b]
+        var app = SlidesApp.new()
+        app.presentation = Presentation(title: "Deck", slides: slides, active_slide: 1, theme_name: "default")
+        step("Verify progress follows slide B's easing; slide A (no transition) is complete at once")
+        expect(_near(app.present_transition_progress(200), 0.315356812572539)).to_equal(true)
+        expect(app.present_transition_progress(400)).to_equal(1.0)
+        app.navigate_slide(0)
+        expect(app.present_transition_progress(0)).to_equal(1.0)
+
+describe "slides deck: transition timing persists":
+    it "round_trips_duration_and_easing_exactly":
+        # @req REQ-WP14-026
+        step("Save a deck with a cubic-bezier push and an ease-out fade, then load it")
+        val parsed = parse_deck("A\n---\nB\n---\nC")
+        val a = set_slide_transition_timing(set_slide_transition(parsed[0], "push"), _timing(650, "cubic-bezier(0.1, 0.7, 1, 0.1)"))
+        val b = set_slide_transition_timing(set_slide_transition(parsed[1], "fade"), _timing(300, "ease-out"))
+        val slides: [Slide] = [a, b, parsed[2]]
+        val saved = deck_to_text(slides)
+        val back = parse_deck(saved)
+        # @capture(text): saved deck text
+        step("Verify kind, duration, easing per slide and a byte-stable second save")
+        expect(back.len()).to_equal(3)
+        expect(back[0].transition).to_equal("push")
+        expect(back[0].transition_timing.duration_ms).to_equal(650)
+        expect(back[0].transition_timing.easing).to_equal("cubic-bezier(0.1, 0.7, 1, 0.1)")
+        expect(back[1].transition_timing.duration_ms).to_equal(300)
+        expect(back[1].transition_timing.easing).to_equal("ease-out")
+        expect(back[2].transition_timing.duration_ms).to_equal(0)
+        expect(deck_to_text(back)).to_equal(saved)
+        expect(deck_transition_problems(saved).len()).to_equal(0)
+
+    it "loads_an_old_deck_with_no_timing":
+        # @req REQ-WP14-026
+        step("Parse a deck written before transition timing existed")
+        val back = parse_deck("Old\n@transition: fade\n---\nTwo")
+        step("Verify default timing (0 ms, linear) and no timing line is written back")
+        expect(back[0].transition).to_equal("fade")
+        expect(back[0].transition_timing.duration_ms).to_equal(0)
+        expect(back[0].transition_timing.easing).to_equal("linear")
+        expect(deck_to_text(back).contains("@transition-timing:")).to_equal(false)
+
+    it "reports_each_malformed_timing_line_and_keeps_it_out_of_the_body":
+        # @req REQ-WP14-027
+        step("Load a deck with one good and three malformed timing lines")
+        val content = "A\n@transition-timing: 400 ease-in\n---\nB\n@transition-timing: fast ease-in\n@transition-timing: 400 cubic-bezier(2, 0, 0, 1)\n---\nC\n@transition-timing: 400"
+        val back = parse_deck(content)
+        val problems = deck_transition_problems(content)
+        # @capture(text): reported problems
+        step("Verify the good timing loads, bad ones fall back to default, each is reported by line")
+        # oracle: line 5 (non-integer duration), 6 (x1 = 2 outside [0, 1]), 9 (no easing)
+        expect(back[0].transition_timing.easing).to_equal("ease-in")
+        expect(back[1].transition_timing.duration_ms).to_equal(0)
+        expect(back[1].elements.len()).to_equal(back[2].elements.len())
+        expect(problems.len()).to_equal(3)
+        expect(problems[0]).to_start_with("line 5: ")
+        expect(problems[1]).to_start_with("line 6: ")
+        expect(problems[2]).to_start_with("line 9: ")
+
+    it "reports_a_second_valid_timing_line_on_one_slide_as_a_duplicate":
+        # @req REQ-WP14-027
+        step("Load a deck whose slide A has two valid timing lines and slide B one")
+        val content = "A\n@transition-timing: 400 ease-in\n@transition-timing: 900 linear\n---\nB\n@transition-timing: 300 ease-out"
+        val back = parse_deck(content)
+        val problems = deck_transition_problems(content)
+        # @capture(text): reported problems
+        step("Verify the first line wins and only the second line of slide A is reported")
+        # oracle: line 3 is the second valid line of section A; line 6 is the
+        # first (only) line of section B and is not a duplicate
+        expect(back[0].transition_timing.duration_ms).to_equal(400)
+        expect(back[1].transition_timing.duration_ms).to_equal(300)
+        expect(problems.len()).to_equal(1)
+        expect(problems[0]).to_start_with("line 3: duplicate")
+
+    it "reports_timing_as_dropped_on_pptx_export_but_kept_by_deck":
+        # @req REQ-WP14-028
+        step("Ask which features a deck with eased transitions would lose per format")
+        val parsed = parse_deck("A")
+        val slides: [Slide] = [set_slide_transition_timing(set_slide_transition(parsed[0], "fade"), _timing(400, "ease-in"))]
+        # oracle: deck writes `@transition-timing:`; pptx writes no duration/easing
+        expect(slides_dropped_features(slides, "pptx").contains("transition_timing")).to_equal(true)
+        expect(slides_dropped_features(slides, "deck").contains("transition_timing")).to_equal(false)

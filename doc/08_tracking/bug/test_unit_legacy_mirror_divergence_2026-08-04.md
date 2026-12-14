@@ -1,4 +1,6 @@
 # `test/unit/` is a rotting legacy mirror of `test/01_unit/` — and BOTH run
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ...enuinely ahead.** ## 5. What was resolved here The only content `test/unit` holds that `te
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

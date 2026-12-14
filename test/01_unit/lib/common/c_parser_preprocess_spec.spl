@@ -1,0 +1,56 @@
+use std.spec.*
+use common.c_parser.c_preprocessor.{c_preprocess}
+use std.nogc_sync_mut.c_parser.{c_preprocess_with_include_root}
+
+describe "C header preprocessing":
+    it "keeps nested branches within their parent and updates active constants":
+        val source = "#ifndef OS\n#if 1\n#error hidden\n#endif\n#elif defined(OS)\n#define SIZE 0x10U\n#else\n#define SIZE 0\n#endif\n#undef OS\n#ifdef OS\n#error stale\n#endif\nint a[SIZE];"
+        val r = c_preprocess(source, {"OS": "1"})
+        expect(r.2).to_equal([])
+        expect(r.0).to_equal("int a[0x10U];")
+        expect(r.1.len()).to_equal(1)
+        expect(r.1[0].name).to_equal("SIZE")
+        expect(r.1[0].is_integer).to_equal(true)
+        expect(r.1[0].int_value).to_equal(16)
+
+    it "substitutes whole identifiers outside comments and quoted literals":
+        val r = c_preprocess("N NN \"N\" 'N' // N\n/* N\n#define N 8\n*/ N", {"N": "7"})
+        expect(r.0).to_equal("7 NN \"N\" 'N' // N\n/* N\n#define N 8\n*/ 7")
+        expect(r.2.len()).to_equal(0)
+
+    it "reports invalid nesting":
+        val r = c_preprocess("#else\n#if !defined(A)\n#else\n#else", {})
+        expect(r.2).to_equal(["unmatched #else", "branch after #else", "missing #endif"])
+
+    it "requires an explicit root and refuses parent traversal":
+        val request = "#include \"x.h\""
+        val disabled = c_preprocess(request, {})
+        expect(disabled.2).to_equal(["include requires an explicit include root"])
+        val refused = c_preprocess_with_include_root("#include \"../x.h\"", {}, "test")
+        expect(refused.2).to_equal(["unsafe include path"])
+
+    it "shares include guards across bounded local header reads":
+        val root = "test/fixtures/scv_merge_corpus/27_cpp_include_guard_divergent/base"
+        val r = c_preprocess_with_include_root("#include \"x.h\"\n#include \"x.h\"", {}, root)
+        expect(r.2).to_equal([])
+        expect(r.0.trim()).to_equal("int x(void);")
+        expect(r.1[0].name).to_equal("H_X")
+
+describe "C macro expansion guards":
+    it "resolves nested constants and leaves the caller's table untouched":
+        val initial = {"OS": "1", "N": "2"}
+        val r = c_preprocess("#undef OS\n#define N 3 /* updated */\n#define LEN N // nested\n#if LEN\nint xs[LEN];\n#endif", initial)
+        expect(r.2).to_equal([])
+        expect(r.0).to_equal("int xs[3];")
+        expect(initial["N"]).to_equal("2")
+        expect(initial.contains_key("OS")).to_equal(true)
+
+    it "rejects unsupported conditions without emitting either alternative":
+        val r = c_preprocess("#if 0\nA\n#elif X > 2\nB\n#else\nC\n#endif\nD", {"X": "4"})
+        expect(r.0).to_equal("D")
+        expect(r.2).to_equal(["unsupported #if condition: X > 2"])
+
+    it "stops mutual recursion and preserves the next independent line":
+        val r = c_preprocess("#define X Y\n#define Y X\nX\nok", {})
+        expect(r.0).to_equal("ok")
+        expect(r.2).to_equal(["recursive macro or expansion depth exceeded: X"])

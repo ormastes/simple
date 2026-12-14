@@ -1,0 +1,103 @@
+# Operator-owned project RBAC configuration. Identity, active-session checks,
+# capability containment and permit minting stay with their existing owners.
+use app.devhub.project_authority_v1.{DevHubProjectOperationV1, DevHubProjectScopeV1,
+    devhub_project_operation_v1, devhub_project_resource_v1, devhub_project_current_session_v1, devhub_project_authorize_v1}
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, PrincipalId,
+    ExecutionPermitV1, AuditDurabilityObligation}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.security.types.SecurityContext
+use std.security.enforcement.capability.{Capability, CapabilityStore}
+use std.security.enforcement.resolver.PermissionResolver
+use std.security.enforcement.gate.CapabilityGate
+
+pub struct DevHubProjectRoleV1:
+    name: text
+    operations: [DevHubProjectOperationV1]
+
+pub struct DevHubProjectRoleMemberV1:
+    principal: PrincipalId
+    role: text
+
+# The captured lookup can select only previously installed roles. It takes
+# the current principal ID and has no session, clock or permit-issuing API.
+struct ProjectMemberPolicyV1:
+    gate: CapabilityGate
+    roles: [text]
+
+pub struct DevHubProjectPermitIssuerV1:
+    _scope: DevHubProjectScopeV1
+    _member: fn(PrincipalId) -> Result<ProjectMemberPolicyV1, text>
+
+    @allow(primitive_api)  # Same current authority millisecond clock as immediate effect admission.
+    pub fn issue(self, store: AuthorityStoreV1, caller: AuthenticatedSessionV1, scope: DevHubProjectScopeV1,
+            operation: DevHubProjectOperationV1, now_ms: i64) -> Result<ExecutionPermitV1, text>:
+        if scope.realm.value != self._scope.realm.value or scope.project_id != self._scope.project_id or
+                scope.policy_revision != self._scope.policy_revision:
+            return Err("project_permit_scope")
+        val current = devhub_project_current_session_v1(store, caller, scope, operation, now_ms)
+        if current.is_err(): return Err(current.unwrap_err().code)
+        val session = current.unwrap()
+        val lookup = self._member
+        val policy = lookup(session.principal)?
+        val ctx = SecurityContext(peer_addr: "", session_id: session.session_id.value,
+            user_id: session.principal.value, correlation_id: "", capabilities: [])
+        val name = devhub_project_operation_v1(operation)
+        val resource = devhub_project_resource_v1(scope)
+        val required = Capability.Custom(name: name, scope: resource)
+        # The positive difference bounds the addition even near signed max.
+        val expiry = if session.expires_at_ms - now_ms > 5000: now_ms + 5000 else: session.expires_at_ms
+        val durability = if operation == DevHubProjectOperationV1.Read: AuditDurabilityObligation.Buffered else: AuditDurabilityObligation.DurableIntentBeforeEffect
+        val admitted = policy.gate.admit_operation(ctx, policy.roles, required, name, resource,
+            session.session_generation, store.policy_revision, expiry, now_ms, durability)
+        if admitted.is_err(): return Err(admitted.unwrap_err().code)
+        val permit = admitted.unwrap()
+        if permit.expires_at_ms != expiry or permit.durability != durability: return Err("project_permit_binding")
+        val checked = devhub_project_authorize_v1(store, caller, scope, operation, permit, now_ms)
+        if checked.is_err(): return Err(checked.unwrap_err().code)
+        Ok(permit)
+
+fn _project_role_atom_v1(value: text) -> bool:
+    if value == "" or value.byte_len() > 128: return false
+    for i in 0..value.byte_len():
+        val b = value.byte_at(i)
+        if not ((b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95): return false
+    true
+
+# The operator installs one immutable configuration per resolved project and
+# authority policy revision. No context, caller-supplied grants or permit is
+# accepted at issuance. Replacing a live policy requires a new owner revision.
+pub fn devhub_project_permit_issuer_v1(store: AuthorityStoreV1, scope: DevHubProjectScopeV1,
+        roles: [DevHubProjectRoleV1], assignments: [DevHubProjectRoleMemberV1]) -> Result<DevHubProjectPermitIssuerV1, text>:
+    if scope.realm.value == "" or scope.project_id == "" or scope.realm.value != store.realm or
+            scope.policy_revision <= 0 or scope.policy_revision != store.policy_revision: return Err("project_permit_scope")
+    if roles.len() > 64 or assignments.len() > 256: return Err("project_permit_policy_bound")
+    val resource = devhub_project_resource_v1(scope)
+    var resolver = PermissionResolver.new(CapabilityStore.new())
+    var names: Dict<text, bool> = {}
+    for role in roles:
+        if not _project_role_atom_v1(role.name) or names.contains_key(role.name) or role.operations.len() > 7: return Err("project_permit_role")
+        names[role.name] = true
+        var capabilities: [Capability] = []
+        var seen: Dict<text, bool> = {}
+        for operation in role.operations:
+            val name = devhub_project_operation_v1(operation)
+            if seen.contains_key(name): return Err("project_permit_role")
+            seen[name] = true
+            capabilities.push(Capability.Custom(name: name, scope: resource))
+        resolver.add_role(role.name, capabilities)
+    var members: Dict<text, [text]> = {}
+    for assignment in assignments:
+        val principal = assignment.principal.value
+        if principal == "" or principal.byte_len() > 256 or not store.principals.contains_key(principal) or
+                store.principals[principal].value != assignment.principal.value or not names.contains_key(assignment.role):
+            return Err("project_permit_assignment")
+        var assigned: [text] = []
+        if members.contains_key(principal): assigned = members[principal]
+        if assigned.contains(assignment.role): return Err("project_permit_assignment")
+        assigned.push(assignment.role)
+        members[principal] = assigned
+    val gate = CapabilityGate.new(resolver)
+    val member = fn(principal: PrincipalId) -> Result<ProjectMemberPolicyV1, text>:
+        if not members.contains_key(principal.value): return Err("project_permit_denied")
+        Ok(ProjectMemberPolicyV1(gate: gate, roles: members[principal.value]))
+    Ok(DevHubProjectPermitIssuerV1(_scope: scope, _member: member))

@@ -9,13 +9,14 @@ use app.scv.gateway_github_v1.{ScvGithubReadPolicyV1, ScvGithubReadRequestV1,
     ScvGithubReadResultV1,
     scv_gateway_github_read_live_v1}
 use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2,
-    ScvGatewayGithubPublishRequestV2, scv_gateway_github_publish_candidate_for_outbox_v2}
+    ScvGatewayGithubPublishRequestV2, scv_gateway_github_publish_candidate_for_outbox_v2,
+    scv_gateway_github_topic_ref_v2}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use app.io.mod.{process_run_bounded, process_bounded_timed_out}
 use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_type,
-    json_value_get, json_value_as_text, json_value_as_i64}
+    json_value_get, json_value_as_text, json_value_as_i64, json_value_as_array}
 
 pub struct ScvGithubTopicRefObservationV1:
     repository_id: text
@@ -45,6 +46,10 @@ pub struct ScvGatewayGithubTopicResultV1:
     content_sha256: text
     transport: text
 
+pub struct ScvGatewayGithubTopicPublishObservedV1:
+    result: ScvGatewayGithubTopicResultV1
+    observation: ScvGithubTopicRefObservationV1?
+
 fn _scv_gh_topic_request_id_v1(value: text) -> bool:
     if value == "" or value.len() > 128: return false
     for code in value.bytes():
@@ -55,8 +60,7 @@ fn _scv_gh_topic_request_id_v1(value: text) -> bool:
 
 fn _scv_gh_topic_ref_v1(policy: ScvGatewayGithubPublishPolicyV2,
         scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2) -> text:
-    val subject = "scv-gateway-github-topic-v2\n{policy.repository.repository_id.len()}:{policy.repository.repository_id}\n{scope.principal_id.len()}:{scope.principal_id}\n{request.request_id.len()}:{request.request_id}\n"
-    "refs/heads/scv/" + sha256_text(subject)[0:32]
+    scv_gateway_github_topic_ref_v2(policy.repository.repository_id, scope.principal_id, request.request_id)
 
 fn _scv_gh_topic_scope_v1(policy: ScvGatewayGithubPublishPolicyV2,
         scope: ScvDraftBlobAdmittedScopeV1,
@@ -238,6 +242,49 @@ fn _scv_gh_topic_repo_identity_v1(policy: ScvGithubReadPolicyV1,
         return Err("SCV_GH_TOPIC_REPOSITORY_IDENTITY")
     Ok(true)
 
+fn _scv_gh_topic_exact_oid_v1(parsed: JsonValue, selector: text) -> Result<text, text>:
+    if json_value_type(parsed) != "object": return Err("SCV_GH_TOPIC_RESPONSE_JSON")
+    if _scv_gh_topic_json_text_v1(parsed, "ref")? != selector:
+        return Err("SCV_GH_TOPIC_READBACK_IDENTITY")
+    val object = _scv_gh_topic_json_field_v1(parsed, "object")?
+    if _scv_gh_topic_json_text_v1(object, "type")? != "commit":
+        return Err("SCV_GH_TOPIC_READBACK_TYPE")
+    val oid = _scv_gh_topic_json_text_v1(object, "sha")?
+    if oid.len() != 40: return Err("SCV_GH_TOPIC_READBACK_OID")
+    for code in oid.bytes():
+        if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)):
+            return Err("SCV_GH_TOPIC_READBACK_OID")
+    Ok(oid)
+
+# A 404 from an exact ref lookup may be a permissions-masked response.
+# Only a successful Contents-read matching-ref query can establish absence;
+# the API may return prefix matches, so inspect the exact selector.
+@allow(primitive_api)  # HTTP status code and exact provider existence result at the transport decoder boundary
+pub fn scv_gateway_github_topic_matching_ref_v1(status: i64, body: text,
+        selector: text) -> Result<(bool, text), text>:
+    if status != 200 or not _scv_gh_topic_selector_valid_v1(selector):
+        return Err("SCV_GH_TOPIC_ABSENCE_UNCONFIRMED")
+    _scv_gh_topic_json_depth_v1(body)?
+    val parsed = match json_parse_value_strict(body):
+        case Ok(value): value
+        case Err(_): return Err("SCV_GH_TOPIC_RESPONSE_JSON")
+    val items = match json_value_as_array(parsed):
+        case Some(value): value
+        case _: return Err("SCV_GH_TOPIC_RESPONSE_JSON")
+    if items.len() > 512: return Err("SCV_GH_TOPIC_RESPONSE_BOUND")
+    var found = false
+    var oid = ""
+    for item in items:
+        val name = _scv_gh_topic_json_text_v1(item, "ref")?
+        if not name.starts_with(selector) or not _scv_gh_topic_selector_valid_v1(name):
+            return Err("SCV_GH_TOPIC_READBACK_IDENTITY")
+        val item_oid = _scv_gh_topic_exact_oid_v1(item, name)?
+        if name == selector:
+            if found: return Err("SCV_GH_TOPIC_READBACK_IDENTITY")
+            found = true
+            oid = item_oid
+    Ok((found, oid))
+
 pub fn scv_gateway_github_topic_read_ref_live_v1(policy: ScvGithubReadPolicyV1,
         selector: text, lease_held: fn() -> bool) -> Result<ScvGithubTopicRefObservationV1, text>:
     if policy.allowlist.len() != 1: return Err("SCV_GH_TOPIC_POLICY")
@@ -246,27 +293,11 @@ pub fn scv_gateway_github_topic_read_ref_live_v1(policy: ScvGithubReadPolicyV1,
         return Err("SCV_GH_TOPIC_READ_SCOPE")
     if not _scv_gh_topic_selector_valid_v1(selector): return Err("SCV_GH_TOPIC_READ_SCOPE")
     _scv_gh_topic_repo_identity_v1(policy, lease_held)?
-    val endpoint = "repositories/{repository.github_repository_id}/git/ref/{selector[5:]}"
+    # One Contents-read request between two identity checks; do not exceed
+    # the existing three-request per-view budget with an extra fallback call.
+    val endpoint = "repositories/{repository.github_repository_id}/git/matching-refs/{selector[5:]}"
     val (status, body) = _scv_gh_topic_http_v1(policy, endpoint, lease_held)?
-    var exists = false
-    var oid = ""
-    if status == 200:
-        _scv_gh_topic_json_depth_v1(body)?
-        val parsed = match json_parse_value_strict(body):
-            case Ok(value): value
-            case Err(_): return Err("SCV_GH_TOPIC_RESPONSE_JSON")
-        if json_value_type(parsed) != "object": return Err("SCV_GH_TOPIC_RESPONSE_JSON")
-        if _scv_gh_topic_json_text_v1(parsed, "ref")? != selector:
-            return Err("SCV_GH_TOPIC_READBACK_IDENTITY")
-        val object = _scv_gh_topic_json_field_v1(parsed, "object")?
-        if _scv_gh_topic_json_text_v1(object, "type")? != "commit":
-            return Err("SCV_GH_TOPIC_READBACK_TYPE")
-        oid = _scv_gh_topic_json_text_v1(object, "sha")?
-        if oid.len() != 40: return Err("SCV_GH_TOPIC_READBACK_OID")
-        for code in oid.bytes():
-            if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)):
-                return Err("SCV_GH_TOPIC_READBACK_OID")
-        exists = true
+    val (exists, oid) = scv_gateway_github_topic_matching_ref_v1(status, body, selector)?
     _scv_gh_topic_repo_identity_v1(policy, lease_held)?
     Ok(ScvGithubTopicRefObservationV1(repository_id: repository.repository_id,
         github_repository_id: repository.github_repository_id, selector: selector,
@@ -287,6 +318,14 @@ pub fn scv_gateway_github_topic_publish_v1(policy: ScvGatewayGithubPublishPolicy
         scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
         expected_content_sha256: text, port: ScvGatewayGithubTopicPortV1,
         lease_held: fn() -> bool) -> Result<ScvGatewayGithubTopicResultV1, text>:
+    val observed = scv_gateway_github_topic_publish_observed_v1(policy, scope, request,
+        expected_content_sha256, port, lease_held)?
+    Ok(observed.result)
+
+pub fn scv_gateway_github_topic_publish_observed_v1(policy: ScvGatewayGithubPublishPolicyV2,
+        scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
+        expected_content_sha256: text, port: ScvGatewayGithubTopicPortV1,
+        lease_held: fn() -> bool) -> Result<ScvGatewayGithubTopicPublishObservedV1, text>:
     _scv_gh_topic_scope_v1(policy, scope, request)?
     val topic_ref = _scv_gh_topic_ref_v1(policy, scope, request)
     # This owner proves the exact durable preparation envelope, re-establishes
@@ -295,6 +334,7 @@ pub fn scv_gateway_github_topic_publish_v1(policy: ScvGatewayGithubPublishPolicy
         scope, request, expected_content_sha256, port.read_candidate, lease_held)?
     var transport = "not_attempted"
     var state = "upstream_unknown"
+    var final_observation: ScvGithubTopicRefObservationV1? = None
     val intent = match _scv_gh_topic_intent_v1(policy, scope, request,
             expected_content_sha256, topic_ref):
         case Ok(value): value
@@ -326,6 +366,7 @@ pub fn scv_gateway_github_topic_publish_v1(policy: ScvGatewayGithubPublishPolicy
                     return Err(reason)
                 case Ok(_): pass
             if observation.exists:
+                final_observation = Some(observation)
                 state = if observation.oid == request.candidate_oid: "topic_branch_published" else: "topic_ref_conflict"
                 db_git_candidate_cleanup(candidate)?
             else:
@@ -341,6 +382,7 @@ pub fn scv_gateway_github_topic_publish_v1(policy: ScvGatewayGithubPublishPolicy
                                 return Err(reason)
                             case Ok(_): pass
                         if not base.exists or base.oid != request.expected_base_head:
+                            final_observation = Some(base)
                             state = "base_changed"
                             db_git_candidate_cleanup(candidate)?
                         else:
@@ -363,6 +405,7 @@ pub fn scv_gateway_github_topic_publish_v1(policy: ScvGatewayGithubPublishPolicy
                                                 db_git_candidate_cleanup(candidate)?
                                                 return Err(reason)
                                             case Ok(_): pass
+                                        final_observation = Some(observed)
                                         if observed.exists and observed.oid == request.candidate_oid:
                                             state = "topic_branch_published"
                                         elif observed.exists:
@@ -388,7 +431,38 @@ pub fn scv_gateway_github_topic_publish_v1(policy: ScvGatewayGithubPublishPolicy
         "prepared_content_sha256": SdnValue.String(result.content_sha256)})).bytes()
     val result_request_id = _scv_gh_topic_state_request_id_v1(state, policy, scope, request)
     _scv_gh_topic_store_v1(policy, scope, result_request_id, result_text)?
-    Ok(result)
+    Ok(ScvGatewayGithubTopicPublishObservedV1(result: result, observation: final_observation))
+
+# Record an exact authenticated observation for a committed queue attempt.
+# No provider calls and no acceptance claim. A fence has one immutable receipt.
+@allow(primitive_api)  # canonical observation record includes bounded integer fence and epoch time
+pub fn scv_gateway_github_topic_record_queue_observation_v1(policy: ScvGatewayGithubPublishPolicyV2,
+        scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
+        prepared_digest: text, job_key: text, fence: i64, now: i64,
+        observed: ScvGithubTopicRefObservationV1) -> Result<text, text>:
+    _scv_gh_topic_scope_v1(policy, scope, request)?
+    val topic_ref = _scv_gh_topic_ref_v1(policy, scope, request)
+    if observed.selector != topic_ref and observed.selector != request.base_ref:
+        return Err("SCV_GH_TOPIC_OBSERVATION")
+    _scv_gh_topic_observation_v1(policy, observed.selector, observed)?
+    if fence < 1 or fence > 16 or now < 0 or job_key.len() != 64:
+        return Err("SCV_GH_TOPIC_QUEUE_OBSERVATION")
+    for code in job_key.bytes():
+        if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)):
+            return Err("SCV_GH_TOPIC_QUEUE_OBSERVATION")
+    val wire = sdn_encode_canonical(SdnValue.Dict({
+        "version": SdnValue.Int(1), "record_type": SdnValue.String("scv_gateway_queue_observation"),
+        "publication": SdnValue.String("not_acceptance"), "job_key": SdnValue.String(job_key),
+        "fence": SdnValue.Int(fence), "observed_at": SdnValue.Int(now),
+        "repository_id": SdnValue.String(observed.repository_id),
+        "github_repository_id": SdnValue.String(observed.github_repository_id),
+        "principal_id": SdnValue.String(scope.principal_id), "request_id": SdnValue.String(request.request_id),
+        "selector": SdnValue.String(observed.selector), "exists": SdnValue.Bool(observed.exists),
+        "observed_oid": SdnValue.String(observed.oid), "candidate_oid": SdnValue.String(request.candidate_oid),
+        "prepared_content_sha256": SdnValue.String(prepared_digest)})).bytes()
+    val receipt = _scv_gh_topic_store_v1(policy, scope,
+        "queue-observation-" + sha256_text("{job_key}\n{fence}"), wire)?
+    Ok(receipt.content_sha256)
 
 pub fn scv_gateway_github_topic_git_create_v1(candidate: DbGitPreparedCandidate,
         topic_ref: text, lease_held: fn() -> bool) -> Result<DbGitCandidateTopicAttempt, text>:
@@ -411,3 +485,7 @@ export ScvGithubTopicRefObservationV1, ScvGatewayGithubTopicPortV1
 export ScvGatewayGithubTopicResultV1, scv_gateway_github_topic_publish_v1
 export scv_gateway_github_topic_git_create_v1
 export scv_gateway_github_topic_read_ref_live_v1, scv_gateway_github_topic_publish_live_v1
+export scv_gateway_github_topic_matching_ref_v1
+
+export ScvGatewayGithubTopicPublishObservedV1, scv_gateway_github_topic_publish_observed_v1
+export scv_gateway_github_topic_record_queue_observation_v1

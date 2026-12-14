@@ -6,21 +6,22 @@ use std.nogc_sync_mut.io.env_ops.{env_get, env_set, host_os}
 use app.io.cli_ops.{cli_current_exe_path}
 use app.test_runner_new.client_arg_shape.{client_flag_consumes_value, client_select_tagged, client_dropped_execution_flags}
 use app.test_runner_new.binary_override.{has_binary_override, binary_override_names}
+use app.test_runner_new.spec_timeout.{SpecTimeoutSecs, spec_timeout_from_source}
 use app.test_runner_new.timeout_budget.{client_default_timeout_secs, resolve_timeout_secs, timeout_value_is_well_formed}
 use app.test_runner_new.daemon_backlog.{daemon_backlog_bypass, count_pending_requests, daemon_platform_bypass, daemon_await_response, DAEMON_WAIT_RESPONSE, DAEMON_WAIT_WITHDRAWN, DAEMON_WAIT_DAEMON_DIED, daemon_died_verdict_line, daemon_claim_marker_path, direct_poll_backoff_ms}
 use app.test_runner_new.no_examples_gate.{no_examples_is_silent_green, no_examples_exit_code}
-use std.test_runner.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options}
-use std.test_runner.test_runner_files.{partition_serial_test_files}
-use std.test_runner.test_runner_async.{create_temp_files, cleanup_temp_files, get_cpu_count}
+use app.test_runner.nogc_async_mut.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options}
+use app.test_runner.nogc_async_mut.test_runner_files.{partition_serial_test_files}
+use app.test_runner.nogc_async_mut.test_runner_async.{create_temp_files, cleanup_temp_files, get_cpu_count}
 use std.nogc_sync_mut.sosix.test_process.{sosix_test_owned_capture}
-use std.test_runner.runner_lifecycle.{spawn_tracked_test_process, poll_tracked_process, wait_tracked_process}
+use app.test_runner.nogc_async_mut.runner_lifecycle.{spawn_tracked_test_process, poll_tracked_process, wait_tracked_process}
 use std.nogc_sync_mut.io.process_governor.{proc_slot_configure_requested_workers}
 use std.nogc_sync_mut.io.process_ops.{process_kill_tree, process_is_running}
 use std.nogc_sync_mut.io.file_ops.{file_read}
-use std.test_runner.compiler_select.{select_test_child_binary}
-use std.test_runner.test_config.{load_test_config}
-use std.test_runner.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES, TestRunOutcome, test_run_outcome_exit_code}
-use std.test_runner.test_runner_modes.{run_spl_doctest_mode}
+use std.nogc_sync_mut.test_runner.compiler_select.{select_test_child_binary}
+use app.test_runner.nogc_async_mut.test_config.{load_test_config}
+use app.test_runner.nogc_async_mut.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES, TestRunOutcome, test_run_outcome_exit_code}
+use app.test_runner.nogc_async_mut.test_runner_modes.{run_spl_doctest_mode}
 use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
 use app.test_runner_new.sdn_wrapper.{run_test_sdn_wrapper}
 use app.test_daemon.light_protocol.{ensure_daemon_at, LIGHT_REQUEST_RESPONSE_GRACE_MS, LIGHT_REQUEST_ENVIRONMENT_REROUTE_RESULT, light_response_client_result, light_request_encode_v2, light_request_expiry_micros, light_request_timeout_ms_from_seconds, timeout_verdict_line, early_death_verdict_line, bounded_run_classification, has_verdict_line, exit_code_reason}
@@ -115,6 +116,8 @@ fn count_positional_args(args: [text]) -> i64:
         n = n + 1
         i = i + 1
     n
+
+export count_positional_args
 
 fn parse_client_run(args: [text]) -> ClientRun:
     var paths: [text] = []
@@ -487,7 +490,7 @@ fn run_scoped_spl_doctest(args: [text]) -> i64:
     1
 
 # Direct spec-header read for effective_timeout_secs: bypasses the stdlib
-# text-read chain (see the note at the directive mirror below).
+# text-read chain whose flattened winner can return empty on the seed.
 @unsafe(reason: "raw nullable file-text read for the header directive; nil is read as absent", capabilities: [ffi])
 extern fn rt_file_read_text(path: text) -> text?
 
@@ -498,57 +501,7 @@ fn _spec_header_text_direct(path: text) -> text:
 # Mirror test_runner_single.spl's slow_it floor so the outer bounded wait
 # never undercuts the inner runner's raised per-file bound.
 fn effective_timeout_secs(path: text, timeout_secs: i64) -> i64:
-    val content = _spec_header_text_direct(path)
-    var effective = timeout_secs
-    if effective < 600 and content.contains("slow_it "):
-        effective = 600
-    # `# @timeout_secs <N>` header directive — mirrors the parser in
-    # test_runner_single.spl / test_runner_main.spl. Without the directive
-    # half of this mirror, a spec declaring more than 600s is still cut off
-    # out here and reports a timeout instead of a real verdict.
-    # The spec header is read through the DIRECT rt_file_read_text extern
-    # (the same admission test_runner_single's directive parser uses): the
-    # stdlib read_file_text chain has co-compiled same-name definitions whose
-    # flattened-unit winner under the seed lane comes back empty, which made
-    # the directive invisible on the seed and pinned the bound at the default
-    # budget (doc/08_tracking/bug/
-    # seed_file_write_bytes_noop_and_timeout_directive_2026-10-24.md).
-    val declared = _spec_timeout_secs_directive_text(content)
-    if declared > effective:
-        effective = declared
-    effective
-
-# Raw scan instead of index_of, for the same reason test_runner_single.spl's
-# find_raw exists: Option<i64> value 3 reads as None on the seed-JIT flat-i64
-# path (jit_option_i64_value3_reads_as_none_2026-07-24.md), so a directive
-# that happened to sit at offset 3 would silently vanish.
-fn _spec_timeout_secs_directive_text(content: text) -> i64:
-    val key = "# @timeout_secs "
-    val klen = key.byte_len()
-    val n = content.byte_len()
-    var idx = -1
-    var i = 0
-    while i + klen <= n:
-        if content.substring(i, i + klen) == key:
-            idx = i
-            break
-        i = i + 1
-    if idx < 0:
-        return 0
-    var pos = idx + klen
-    var value: i64 = 0
-    var digits = 0
-    while pos < n:
-        val c = content.char_code_at(pos)
-        if c >= 48 and c <= 57:
-            value = value * 10 + (c - 48)
-            digits = digits + 1
-            pos = pos + 1
-        else:
-            break
-    if digits == 0:
-        return 0
-    value
+    spec_timeout_from_source(_spec_header_text_direct(path), SpecTimeoutSecs(value: timeout_secs)).value
 
 # Run one spec file directly, bypassing the daemon. `--no-session-daemon`
 # routes to test_runner_single.spl (no daemon, no recursion).

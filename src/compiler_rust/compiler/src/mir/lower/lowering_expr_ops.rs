@@ -120,6 +120,7 @@ impl<'a> MirLowerer<'a> {
                             .is_some_and(|ty| matches!(ty, HirType::Enum { .. }));
                     if let (true, Some((enum_name, variant_name))) = (is_enum_rhs, enum_variant) {
                         let discriminant = self.owned_variant_discriminant(enum_name, variant_name, right.ty);
+                        let runtime_enum_name = self.canonical_enum_runtime_name(enum_name);
                         let left_reg = self.lower_expr(left)?;
                         return self.with_func(|func, current_block| {
                             let dest = func.new_vreg();
@@ -128,7 +129,7 @@ impl<'a> MirLowerer<'a> {
                                 dest,
                                 subject: left_reg,
                                 pattern: crate::mir::MirPattern::Variant {
-                                    enum_name: enum_name.to_string(),
+                                    enum_name: runtime_enum_name,
                                     variant_name: variant_name.to_string(),
                                     discriminant,
                                     payload: None,
@@ -209,16 +210,7 @@ impl<'a> MirLowerer<'a> {
                             _ => None,
                         };
                         if let Some(helper) = helper {
-                            return self.with_func(|func, current_block| {
-                                let dest = func.new_vreg();
-                                let block = func.block_mut(current_block).unwrap();
-                                block.instructions.push(MirInst::Call {
-                                    dest: Some(dest),
-                                    target: crate::mir::CallTarget::from_name(helper),
-                                    args: vec![left_reg, right_reg],
-                                });
-                                dest
-                            });
+                            return self.emit_any_helper_releasing(helper, left, right, left_reg, right_reg, None);
                         }
                     }
                     // Exactly one `ANY` side in a float-capable op: the any
@@ -258,21 +250,17 @@ impl<'a> MirLowerer<'a> {
                             _ => None,
                         };
                         if let (true, Some(helper)) = (numeric, helper) {
-                            if left_is_any {
+                            let boxed = if left_is_any {
                                 right_reg = self.box_arg_for_any_param(right_reg, right)?;
+                                right_reg
                             } else {
                                 left_reg = self.box_arg_for_any_param(left_reg, left)?;
-                            }
-                            return self.with_func(|func, current_block| {
-                                let dest = func.new_vreg();
-                                let block = func.block_mut(current_block).unwrap();
-                                block.instructions.push(MirInst::Call {
-                                    dest: Some(dest),
-                                    target: crate::mir::CallTarget::from_name(helper),
-                                    args: vec![left_reg, right_reg],
-                                });
-                                dest
-                            });
+                                left_reg
+                            };
+                            // Todo 1124: a float side was boxed (`BoxFloat`)
+                            // solely for this helper: free it right after.
+                            let boxed = matches!(concrete.ty, TypeId::F32 | TypeId::F64).then_some(boxed);
+                            return self.emit_any_helper_releasing(helper, left, right, left_reg, right_reg, boxed);
                         }
                     }
                     // Float-ness comes from a concrete side when there is one;
@@ -393,6 +381,17 @@ impl<'a> MirLowerer<'a> {
             // text. Keep identity (`is`), ANY dispatch, and all other types on
             // their existing paths.
             if matches!(op, BinOp::Eq | BinOp::NotEq) && left.ty == TypeId::STRING && right.ty == TypeId::STRING {
+                // Todo 1125: an operand only this comparison holds (a fresh
+                // string or fresh-text call result) dies here; the result is
+                // a bool, so nothing can alias it. JIT release lane only.
+                let fresh_operands: Vec<VReg> = if self.block_array_release {
+                    [(left, left_reg), (right, right_reg)]
+                        .into_iter()
+                        .filter_map(|(e, r)| self.is_owned_fresh_text(e, r).then_some(r))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 return self.with_func(|func, current_block| {
                     let equal = func.new_vreg();
                     func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
@@ -400,6 +399,12 @@ impl<'a> MirLowerer<'a> {
                         target: crate::mir::CallTarget::from_name("rt_text_eq_any"),
                         args: vec![left_reg, right_reg],
                     });
+                    for reg in fresh_operands {
+                        func.block_mut(current_block).unwrap().instructions.push(MirInst::Drop {
+                            value: reg,
+                            ty: TypeId::STRING,
+                        });
+                    }
                     if op == BinOp::Eq {
                         return equal;
                     }
@@ -421,16 +426,7 @@ impl<'a> MirLowerer<'a> {
             // go through rt_string_concat, integers use arithmetic addition.
             // This matches the interpreter's BinOp::Add runtime dispatch on Value.
             if op == BinOp::Add && left.ty == TypeId::ANY && right.ty == TypeId::ANY {
-                return self.with_func(|func, current_block| {
-                    let dest = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::Call {
-                        dest: Some(dest),
-                        target: crate::mir::CallTarget::from_name("rt_any_add"),
-                        args: vec![left_reg, right_reg],
-                    });
-                    dest
-                });
+                return self.emit_any_helper_releasing("rt_any_add", left, right, left_reg, right_reg, None);
             }
 
             // `text * int` / `int * text` is repetition (interpreter BinOp::Mul).
@@ -492,14 +488,14 @@ impl<'a> MirLowerer<'a> {
                 // boxed first (BoxInt/BoxFloat/rt_value_bool) — passing a raw
                 // i64/f64 to rt_to_string prints "<value:0xN>" (#66).
                 let left_needs_conv = left.ty != TypeId::STRING && left.ty != TypeId::ANY;
-                let left_fresh = left_needs_conv || super::array_move::is_fresh_string_expr(left);
+                let left_fresh = left_needs_conv || self.is_owned_fresh_text(left, left_reg);
                 let left_str = if left_needs_conv {
                     self.emit_to_string(left_reg, left.ty)?
                 } else {
                     left_reg
                 };
                 let right_needs_conv = right.ty != TypeId::STRING && right.ty != TypeId::ANY;
-                let right_fresh = right_needs_conv || super::array_move::is_fresh_string_expr(right);
+                let right_fresh = right_needs_conv || self.is_owned_fresh_text(right, right_reg);
                 let right_str = if right_needs_conv {
                     self.emit_to_string(right_reg, right.ty)?
                 } else {
@@ -910,6 +906,8 @@ impl<'a> MirLowerer<'a> {
         }
 
         // U64 must not go through BoxInt (sign issues); use the raw helper.
+        // F32 uses `rt_raw_f32_to_string` so it renders shortest f32 digits
+        // rather than the f64-widened double's digits.
         //
         // I64 must not either, for the SAME reason and via the signed
         // counterpart: BoxInt packs the payload as `(value << 3) | TAG_INT`,
@@ -924,11 +922,11 @@ impl<'a> MirLowerer<'a> {
         // exceed the 61-bit payload and stay on the BoxInt path.
         // See doc/08_tracking/bug/stress_f02_i64_boxing_truncation_2026-07-17.md
         // and doc/08_tracking/bug/stage3_numeric_interpolation_slot_corruption_2026-08-13.md.
-        if ty == TypeId::U64 || ty == TypeId::I64 {
-            let raw_fn = if ty == TypeId::U64 {
-                "rt_raw_u64_to_string"
-            } else {
-                "rt_raw_i64_to_string"
+        if matches!(ty, TypeId::U64 | TypeId::I64 | TypeId::F32) {
+            let raw_fn = match ty {
+                TypeId::U64 => "rt_raw_u64_to_string",
+                TypeId::F32 => "rt_raw_f32_to_string",
+                _ => "rt_raw_i64_to_string",
             };
             return self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
@@ -955,7 +953,7 @@ impl<'a> MirLowerer<'a> {
                         });
                     boxed
                 }
-                TypeId::F32 | TypeId::F64 => {
+                TypeId::F64 => {
                     let boxed = func.new_vreg();
                     func.block_mut(current_block)
                         .unwrap()
@@ -1018,7 +1016,7 @@ impl<'a> MirLowerer<'a> {
     /// The tree-walk interpreter compares fields; expand to the same
     /// field-wise comparison here so both engines agree.
     /// doc/08_tracking/bug/jit_class_equality_false_and_invalid_heap_print_2026-11-06.md
-    fn lower_struct_field_equality(
+    pub(super) fn lower_struct_field_equality(
         &mut self,
         op: BinOp,
         operand: &HirExpr,
@@ -1207,6 +1205,94 @@ impl<'a> MirLowerer<'a> {
                 target: crate::mir::CallTarget::from_name("rt_string_concat"),
                 args: vec![a, b],
             });
+            dest
+        })
+    }
+}
+
+impl<'a> MirLowerer<'a> {
+    /// `rt_any_*(left, right)` (none of them keeps an operand), then -- todo
+    /// 1124 -- `rt_float_release_fresh` of each box made solely for it: the
+    /// `BoxFloat` of a concrete f64 side (`boxed`), and an `any` operand that
+    /// is itself `+ - * / %` arithmetic whose `rt_any_*` result was just
+    /// emitted in this block (`(x * 0.5) + 1.0`: the inner product). The
+    /// runtime refuses anything but an unshared `HeapFloat`, so an int or text
+    /// result passes through untouched.
+    pub(super) fn emit_any_helper_releasing(
+        &mut self,
+        helper: &str,
+        left: &HirExpr,
+        right: &HirExpr,
+        left_reg: VReg,
+        right_reg: VReg,
+        boxed: Option<VReg>,
+    ) -> MirLowerResult<VReg> {
+        let release = self.struct_releases && self.borrow_summary.erased_operators_unshadowed();
+        let fresh_operand = |expr: &HirExpr| {
+            expr.ty == TypeId::ANY
+                && matches!(
+                    &expr.kind,
+                    HirExprKind::Binary {
+                        op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+                        ..
+                    }
+                )
+        };
+        let operand_candidates: Vec<VReg> = [(left, left_reg), (right, right_reg)]
+            .into_iter()
+            .filter(|(expr, _)| release && fresh_operand(expr))
+            .map(|(_, reg)| reg)
+            .collect();
+        self.with_func(|func, current_block| {
+            // Take ownership evidence at the defining instruction. Evaluation
+            // of the other operand may call arbitrary user code before this
+            // helper runs.
+            let instructions = &func.block_mut(current_block).unwrap().instructions;
+            let mut producers = Vec::new();
+            for reg in operand_candidates {
+                if producers.iter().any(|&(_, previous)| previous == reg) {
+                    continue;
+                }
+                if let Some(index) = instructions.iter().rposition(|inst| matches!(inst,
+                    MirInst::Call { dest: Some(dest), target, .. } if *dest == reg
+                        && matches!(target.name(), "rt_any_add" | "rt_any_sub" | "rt_any_mul" | "rt_any_div" | "rt_any_mod")
+                )) {
+                    producers.push((index, reg));
+                }
+            }
+            if let Some(reg) = boxed.filter(|_| release) {
+                if let Some(index) = instructions.iter().rposition(|inst| matches!(inst,
+                    MirInst::BoxFloat { dest, .. } if *dest == reg
+                )) {
+                    producers.push((index, reg));
+                }
+            }
+            // Descending insertion leaves the remaining producer indices valid.
+            producers.sort_unstable_by_key(|(index, _)| std::cmp::Reverse(*index));
+            let mut tokens = Vec::with_capacity(producers.len());
+            for (index, reg) in producers {
+                let token = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.insert(index + 1, MirInst::Call {
+                    dest: Some(token),
+                    target: crate::mir::CallTarget::from_name("rt_float_unscoped_token"),
+                    args: vec![reg],
+                });
+                tokens.push(token);
+            }
+            let dest = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: crate::mir::CallTarget::from_name(helper),
+                args: vec![left_reg, right_reg],
+            });
+            for token in tokens {
+                block.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: crate::mir::CallTarget::from_name("rt_float_release_fresh"),
+                    args: vec![token],
+                });
+            }
             dest
         })
     }

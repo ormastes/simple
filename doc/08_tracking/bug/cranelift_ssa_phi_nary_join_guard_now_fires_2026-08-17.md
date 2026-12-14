@@ -332,3 +332,11 @@ recorded above. Status: CLOSED.
   with `wa3_shared_bin/simple.exe` (`SIMPLE_LIB=C:\dev\wt\bf-2-compiler-mir-backend\src`):
   4/4 passed (including 3-predecessor `i64`, `Unit`, and orphan-local phi joins
   through the real Cranelift provider JIT).
+
+## Verification 2026-12-09 (ARM64 Linux `bugs-6` @ `ad8a6ed4c56`)
+
+- `SIMPLE_LIB=<worktree>/src /home/yoon/dev/simple/bin/local/simple test ... --mode=interpreter`:
+  - `test/01_unit/compiler/backend/cranelift_ssa_phi_nary_join_spec.spl`: **4 total, 4 passed, 0 failed** (`EXIT=0`).
+  - `test/feature/plugin/sugar_plugin_spec.spl`: **13 total, 13 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/compiler/backend/cranelift_aot_object_emission_spec.spl`: **5 total, 5 passed, 0 failed** (`EXIT=0`).
+- Stage-3 `/home/yoon/dev/simple/bin/simple native-build --backend=cranelift` probe failed (`CL_BUILD_RC=1`, `spl_cranelift_new_aot_module_config_v2` is a trap stub in the `core-c-bootstrap` runtime bundle). Remains `wait-verify` pending native `compile_function` AOT N-ary phi lane verification.

@@ -1,0 +1,475 @@
+# Doctest Runner
+#
+# Extracts doc comments with code blocks from Simple source files
+# and Markdown files, then runs them as test cases.
+
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_remove}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.io_runtime.{dir_walk}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult, TestOptions, TEST_OUTPUT_CAPTURE_BYTES}
+use app.test_runner.nogc_sync_mut.doctest_child_execution.{execute_doctest_child_v1}
+# PERF (2026-08-17): import find_simple_binary from its DEFINING module
+# (test_executor_parsing), not via test_runner_execute. The execute module
+# pulls test_executor_composite -> gpu_lane executors -> the whole compiler
+# backend (~300 modules, ~40s of seed-interpreter load) into every test-runner
+# process that only needed this one path helper. Same function either way —
+# test_runner_execute merely re-imports it from test_executor_parsing.
+use app.test_runner.nogc_sync_mut.test_executor_parsing.{find_simple_binary}
+use std.nogc_sync_mut.test_runner.test_runner_files.{strip_ansi}
+use std.nogc_sync_mut.test_runner.sdoctest.types.{SdoctestFileResult, SdoctestRunResult, SdoctestBlock, BlockResult, BlockStatus, should_fail_infra_reason}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.test_runner.doctest_extract.{Doctest, extract_doctests, extract_md_doctests}
+export use std.nogc_sync_mut.test_runner.doctest_extract.{Doctest, extract_doctests, extract_md_doctests}
+
+var _dt_temp_seq: i64 = 0
+
+fn _dt_get_temp_dir() -> text:
+    val tmpdir = env_get("TMPDIR")
+    if tmpdir != "" and tmpdir != nil:
+        return tmpdir
+    val tmp = env_get("TMP")
+    if tmp != "" and tmp != nil:
+        return tmp
+    val temp = env_get("TEMP")
+    if temp != "" and temp != nil:
+        return temp
+    val os_env = env_get("OS")
+    if os_env != "" and os_env != nil:
+        if os_env.lower().contains("windows"):
+            return "C:/Windows/Temp"
+    "/tmp"
+
+# Doctest extraction helpers live in doctest_extract.spl and are re-exported above.
+
+fn discover_md_doctests(dir: text) -> [Doctest]:
+    var all_doctests: [Doctest] = []
+    val files = dir_walk(dir)
+    for file_path in files:
+        if file_path.ends_with(".md"):
+            val doctests = extract_md_doctests(file_path)
+            all_doctests.merge(doctests)
+    all_doctests
+
+# =========================================================================
+# Run Doctests
+# =========================================================================
+
+fn run_doctests(file_path: text, timeout_ms: i64) -> TestFileResult:
+    val doctests = extract_doctests(file_path)
+
+    if doctests.len() == 0:
+        return TestFileResult(
+            path: file_path,
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            pending: 0,
+            duration_ms: 0,
+            setup_ms: 0,
+            error: "",
+            timed_out: false,
+            cached: false
+        )
+
+    val binary = find_simple_binary()
+    var passed = 0
+    var failed = 0
+    var total_duration = 0
+
+    for dt in doctests:
+        # Write unique temp file per process/sequence so parallel workers never collide
+        _dt_temp_seq = _dt_temp_seq + 1
+        val temp_path = "{_dt_get_temp_dir()}/simple_doctest_{getpid()}_{_dt_temp_seq}_{dt.line_number}.spl"
+        file_atomic_write(temp_path, dt.code)
+
+        val result = process_run_bounded(binary, [temp_path], timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
+        val exit_code = result.2
+
+        if exit_code == -1:
+            failed = failed + 1
+        elif dt.should_fail:
+            if exit_code != 0 and should_fail_infra_reason(exit_code, result.1) == "":
+                passed = passed + 1
+            else:
+                failed = failed + 1
+        else:
+            if exit_code == 0:
+                passed = passed + 1
+            else:
+                failed = failed + 1
+
+        file_remove(temp_path)
+
+    TestFileResult(
+        path: file_path,
+        passed: passed,
+        failed: failed,
+        skipped: 0,
+        pending: 0,
+        duration_ms: total_duration,
+        setup_ms: 0,
+        error: "",
+        timed_out: false,
+            cached: false
+    )
+
+fn run_md_doctests(file_path: text, timeout_ms: i64) -> TestFileResult:
+    val doctests = extract_md_doctests(file_path)
+
+    if doctests.len() == 0:
+        return TestFileResult(
+            path: file_path,
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            pending: 0,
+            duration_ms: 0,
+            setup_ms: 0,
+            error: "",
+            timed_out: false,
+            cached: false
+        )
+
+    val binary = find_simple_binary()
+    var passed = 0
+    var failed = 0
+
+    for dt in doctests:
+        _dt_temp_seq = _dt_temp_seq + 1
+        val temp_path = "{_dt_get_temp_dir()}/simple_md_doctest_{getpid()}_{_dt_temp_seq}_{dt.line_number}.spl"
+        file_atomic_write(temp_path, dt.code)
+
+        val result = process_run_bounded(binary, [temp_path], timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
+        val exit_code = result.2
+
+        if exit_code == -1:
+            failed = failed + 1
+        elif dt.should_fail:
+            if exit_code != 0 and should_fail_infra_reason(exit_code, result.1) == "":
+                passed = passed + 1
+            else:
+                failed = failed + 1
+        else:
+            if exit_code == 0:
+                passed = passed + 1
+            else:
+                failed = failed + 1
+
+        file_remove(temp_path)
+
+    TestFileResult(
+        path: file_path,
+        passed: passed,
+        failed: failed,
+        skipped: 0,
+        pending: 0,
+        duration_ms: 0,
+        setup_ms: 0,
+        error: "",
+        timed_out: false,
+            cached: false
+    )
+
+# =========================================================================
+# SPL Same-File Doctest Support
+# =========================================================================
+
+# Pick the first stderr line that actually says why a doctest block failed.
+#
+# The seed binary unconditionally prints a two-line "bootstrap seed only"
+# banner on stderr, and the compiler emits `warning:` / `[WARN]` /
+# `[gc-warning]` / `[INFO]` diagnostics ahead of any real error. Naively
+# reporting stderr line 1 therefore labelled EVERY non-zero-exit block with
+# the banner: in the 2026-08-24 whole-suite baseline, 216 of 226 reported
+# failure reasons were that banner, so the run's 215 doctest failures had no
+# usable diagnosis at all. This does not change any verdict — only the text
+# shown for an already-failing block.
+#
+# `stdout` is the child's captured stdout: for a block that RAN as a spec, the
+# seed prints the failing example's detail (`✗ <name>` plus its indented
+# `semantic: ...` line) there, while stderr only carries the generic
+# `spec failure: N of M example(s) failed` tail. Scanning stdout is what keeps
+# the MESSAGE in the reason instead of a bare `-->` span or a decoration
+# remnant. See doc/08_tracking/bug/
+# spl_doctest_composite_fails_wildcard_reexport_modes_2026-08-25.md
+# ("the reason line loses the message").
+fn _dt_stdout_failure_detail(stdout: text) -> text:
+    val lines = stdout.split("\n")
+    var i = 0
+    while i < lines.len():
+        val line = strip_ansi(lines[i]).trim()
+        if line.starts_with("✗") or line.starts_with("✘"):
+            # The example's detail is the first non-empty line after the ✗
+            # marker (e.g. `semantic: <path>:<line>:<col>: <message>`).
+            var j = i + 1
+            while j < lines.len():
+                val detail = strip_ansi(lines[j]).trim()
+                if detail != "":
+                    return "{line}: {detail}"
+                j = j + 1
+            return line
+        i = i + 1
+    ""
+
+fn _dt_failure_reason(stderr: text, stdout: text) -> text:
+    # Pass 1: a bare compile error (no spec wrapper) — the seed colourises
+    # `error:` with ANSI codes, so classify on the stripped text. Scanning the
+    # WHOLE stream for an `error:` line (instead of taking the first
+    # non-warning line) keeps the MESSAGE rather than a bare `-->` span: the
+    # first non-warning line in a child compile failure is usually the `-->`
+    # continuation of an earlier skipped warning, not the error.
+    for raw in stderr.split("\n"):
+        val line = strip_ansi(raw).trim()
+        if line.lower().starts_with("error"):
+            return line
+    # Pass 2: the failing example's detail from the child's spec stdout.
+    val detail = _dt_stdout_failure_detail(stdout)
+    if detail != "":
+        return detail
+    # Pass 3 (fallback, only reached when neither stream carries a real
+    # message): the LAST informative stderr line, skipping banners, every
+    # warning class, and the diagnostic decoration blocks those warnings print
+    # (span lines, gutter bars, source-gutter lines, carets). The seed prints
+    # its failure summary last, so the tail carries the message; the head is
+    # decoration.
+    var fallback = ""
+    for raw in stderr.split("\n"):
+        # The seed colourises `warning:` with ANSI codes, so the marker is not
+        # at the start of the raw line; classify on the stripped text.
+        val line = strip_ansi(raw).trim()
+        if line == "":
+            continue
+        if line.starts_with("WARNING: this Rust-built Simple binary"):
+            continue
+        if line.starts_with("Build and use the pure-Simple"):
+            continue
+        if line.starts_with("warning:") or line.starts_with("[WARN]"):
+            continue
+        if line.starts_with("[gc-warning]") or line.starts_with("[INFO]"):
+            continue
+        if line.starts_with("[use-warning]") or line.starts_with("[visibility-warning]"):
+            continue
+        if line.starts_with("[engine-demotion]") or line.starts_with("note:"):
+            continue
+        if line.starts_with("-->") or line.starts_with("|"):
+            continue
+        # Source-gutter line: "<line-no> | <code>".
+        val bar_at = line.index_of(" | ")
+        if bar_at > 0:
+            val head = line[0:bar_at].trim()
+            if head != "" and (head.to_int() ?? -1) >= 0:
+                continue
+        fallback = line
+    if fallback != "":
+        return fallback
+    "Exit code non-zero"
+
+# Empty means no fatal private-import diagnostic. Unknown private wording is
+# deliberately unverified; warning-only visibility output is never evidence.
+fn _dt_private_import_fatal_key_v1(stdout: text, stderr: text) -> text:
+    val output = stderr + "\n" + stdout
+    for raw in output.split("\n"):
+        val line = strip_ansi(raw).trim()
+        val lower = line.lower()
+        if lower.starts_with("error") or lower.starts_with("[error]"):
+            if lower.contains("private") and (lower.contains("not visible") or lower.contains("private fn") or lower.contains("private method") or lower.contains("private field")):
+                if line.contains("private fn `") and line.contains("of module `") and line.contains("is not visible to"):
+                    val fields = line.split("`")
+                    if fields.len() >= 4 and fields[1] != "" and fields[3] != "":
+                        return fields[1] + "\n" + fields[3]
+                return "?"
+    ""
+
+pub fn build_spl_doctest_code(source_content: text, dt: Doctest) -> text:
+    source_content + "\n\n# --- doctest from line {dt.line_number} ---\nuse std.spec.*\n" + dt.code
+
+# `binary` is the child compiler already resolved by the caller through
+# select_test_child_binary (std.nogc_sync_mut.test_runner.compiler_select); it is never
+# re-derived here, so --compiler=phase2 cannot be shadowed by a cached default.
+pub fn run_spl_doctests_same_file(file_path: text, timeout_ms: i64, binary: text, options: TestOptions? = None) -> SdoctestFileResult:
+    if not file_exists(file_path):
+        return SdoctestFileResult(
+            source_file: file_path,
+            blocks: [],
+            total: 0, passed: 0, failed: 0, skipped: 0, errors: 0, accepted: 0, duration_ms: 0
+        )
+
+    val source_content = file_read(file_path) ?? ""
+    if source_content == "":
+        return SdoctestFileResult(
+            source_file: file_path,
+            blocks: [],
+            total: 0, passed: 0, failed: 0, skipped: 0, errors: 0, accepted: 0, duration_ms: 0
+        )
+
+    val doctests = extract_doctests(file_path)
+    if doctests.len() == 0:
+        return SdoctestFileResult(
+            source_file: file_path,
+            blocks: [],
+            total: 0, passed: 0, failed: 0, skipped: 0, errors: 0, accepted: 0, duration_ms: 0
+        )
+
+    var block_results: [BlockResult] = []
+    var passed = 0
+    var failed = 0
+    var errors = 0
+    var total_duration = 0
+
+    for dt in doctests:
+        # Build composite file: source + doctest code
+        val composite_code = build_spl_doctest_code(source_content, dt)
+        val start = time_now_unix_micros()
+        val child = execute_doctest_child_v1(composite_code, binary, timeout_ms, options,
+            "", not dt.should_fail)
+        var stdout = child.stdout
+        var stderr = child.stderr
+        val exit_code = child.exit_code
+        var negative_origin_error = ""
+        # A private error in the prepended owner must not satisfy should_fail.
+        # Prove the exact negative body produces the SAME fatal symbol/provider
+        # in product context, using only the remaining ORIGINAL block budget.
+        if dt.should_fail and exit_code != 0 and child.infrastructure_error == "" and should_fail_infra_reason(exit_code, stderr) == "":
+            val primary_key = _dt_private_import_fatal_key_v1(stdout, stderr)
+            if primary_key != "":
+                val remaining_ms = timeout_ms - (time_now_unix_micros() - start) / 1000
+                if exit_code < 0:
+                    negative_origin_error = "Negative private-import origin unverified: primary process status is not a completed exit"
+                elif primary_key == "?":
+                    negative_origin_error = "Negative private-import origin unverified: unknown fatal diagnostic"
+                elif remaining_ms <= 0:
+                    negative_origin_error = "Negative private-import origin unverified: no remaining confirmation budget"
+                else:
+                    val confirmation = execute_doctest_child_v1("use std.spec.*\n" + dt.code,
+                        binary, remaining_ms, options)
+                    val confirmation_key = _dt_private_import_fatal_key_v1(confirmation.stdout, confirmation.stderr)
+                    stdout = stdout + "\n--- exact negative-body confirmation stdout (exit={confirmation.exit_code}) ---\n" + confirmation.stdout
+                    stderr = stderr + "\n--- exact negative-body confirmation stderr (exit={confirmation.exit_code}, remaining_budget_ms={remaining_ms}) ---\n" + confirmation.stderr
+                    if confirmation.infrastructure_error != "":
+                        negative_origin_error = "Negative private-import origin unverified: " + confirmation.infrastructure_error
+                    elif confirmation.exit_code < 0:
+                        negative_origin_error = "Negative private-import origin unverified: confirmation did not complete"
+                    elif confirmation.exit_code == 0:
+                        negative_origin_error = "Blocked source prelude: exact negative body succeeded without the owner prefix"
+                    elif should_fail_infra_reason(confirmation.exit_code, confirmation.stderr) != "":
+                        negative_origin_error = "Negative private-import origin unverified: confirmation infrastructure failure"
+                    elif confirmation_key == "" or confirmation_key == "?" or confirmation_key != primary_key:
+                        negative_origin_error = "Blocked source prelude or negative origin unverified: exact body has a different fatal diagnostic"
+        val duration_ms = (time_now_unix_micros() - start) / 1000
+
+        val block = SdoctestBlock(
+            source_file: file_path,
+            line_number: dt.line_number,
+            code: dt.code,
+            language: "spl",
+            modifiers: []
+        )
+
+        # -1 is also what a signal death looks like (a failing `assert` aborts
+        # the child, rc 134). Only a timeout or a child that never ran is an
+        # Error; a crash with diagnostics is the example failing.
+        val timed_out = stderr.contains("TIMEOUT") or stderr.contains("timed out")
+        if child.infrastructure_error != "":
+            errors = errors + 1
+            block_results.push(BlockResult(block: block, status: BlockStatus.Error,
+                duration_ms: duration_ms, stdout: stdout, stderr: stderr,
+                error: child.infrastructure_error))
+        elif exit_code == -1 and (timed_out or stderr == ""):
+            errors = errors + 1
+            val process_error = if timed_out:
+                "TIMEOUT"
+            elif stderr != "":
+                stderr
+            else:
+                "Process failed to start or returned an internal error"
+            block_results.push(BlockResult(
+                block: block, status: BlockStatus.Error,
+                duration_ms: duration_ms, stdout: stdout, stderr: stderr,
+                error: process_error
+            ))
+        elif negative_origin_error != "":
+            errors = errors + 1
+            block_results.push(BlockResult(
+                block: block, status: BlockStatus.Error,
+                duration_ms: duration_ms, stdout: stdout, stderr: stderr,
+                error: negative_origin_error
+            ))
+        elif dt.should_fail:
+            val infra = should_fail_infra_reason(exit_code, stderr)
+            if exit_code != 0 and infra != "":
+                errors = errors + 1
+                block_results.push(BlockResult(
+                    block: block, status: BlockStatus.Error,
+                    duration_ms: duration_ms, stdout: stdout, stderr: stderr,
+                    error: infra
+                ))
+            elif exit_code != 0:
+                passed = passed + 1
+                block_results.push(BlockResult(
+                    block: block, status: BlockStatus.Passed,
+                    duration_ms: duration_ms, stdout: stdout, stderr: stderr, error: ""
+                ))
+            else:
+                failed = failed + 1
+                block_results.push(BlockResult(
+                    block: block, status: BlockStatus.Failed,
+                    duration_ms: duration_ms, stdout: stdout, stderr: stderr,
+                    error: "Expected failure but block succeeded"
+                ))
+        else:
+            if exit_code == 0:
+                passed = passed + 1
+                block_results.push(BlockResult(
+                    block: block, status: BlockStatus.Passed,
+                    duration_ms: duration_ms, stdout: stdout, stderr: stderr, error: ""
+                ))
+            else:
+                failed = failed + 1
+                val error_msg = _dt_failure_reason(stderr, stdout)
+                block_results.push(BlockResult(
+                    block: block, status: BlockStatus.Failed,
+                    duration_ms: duration_ms, stdout: stdout, stderr: stderr,
+                    error: error_msg
+                ))
+
+        total_duration = total_duration + duration_ms
+
+    SdoctestFileResult(
+        source_file: file_path,
+        blocks: block_results,
+        total: doctests.len(),
+        passed: passed,
+        failed: failed,
+        skipped: 0,
+        errors: errors,
+        accepted: 0,
+        duration_ms: total_duration
+    )
+
+pub fn discover_spl_doctest_files(dirs: [text]) -> [text]:
+    var result: [text] = []
+    for dir in dirs:
+        val files = dir_walk(dir)
+        for file_path in files:
+            if not file_path.ends_with(".spl"):
+                continue
+            # Skip spec and test files
+            if file_path.ends_with("_spec.spl") or file_path.ends_with("_test.spl"):
+                continue
+            # Fast pre-check for supported source-comment and docstring forms.
+            val content = file_read(file_path) ?? ""
+            if content == "":
+                continue
+            if not content.contains("```simple") and not content.contains("```spl") and not content.contains("```sdoctest") and not content.contains("sdoctest:"):
+                continue
+            # Check for @doctest_skip marker
+            if content.contains("# @doctest_skip"):
+                continue
+            # Verify file has actual code blocks in doc comments
+            val doctests = extract_doctests(file_path)
+            if doctests.len() > 0:
+                result.push(file_path)
+    result

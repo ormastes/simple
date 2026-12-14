@@ -1,0 +1,51 @@
+# @req REQ-STRONGER-TYPES-P4-CHANNEL REQ-PROD-005
+# @cover src/lib/nogc_sync_mut/concurrent/channel.spl 0%
+"""
+# Checked channel provider ABI
+## Purpose and audience
+Verify that the Simple wrapper preserves atomic native provider outcomes
+rather than inferring a reason from the legacy boolean status.
+## Operator workflow
+Run explicitly: simple test test/fixtures/runtime/channel_checked_provider_posix_spec.spl --mode=native
+Use a qualified POSIX C runtime with bounded-channel support; Windows stubs
+and interpreter-owned handles do not satisfy this fixture. Record the producer and actual assertions.
+This fixture checks the provider boundary, not the software capacity gate.
+## Limitations
+UnsupportedTransfer requires a provider that explicitly rejects the value
+representation; this scalar fixture does not qualify that case.
+"""
+use std.spec.*
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+use std.nogc_sync_mut.concurrent.channel.{ChannelSendStatus, channel_from_id, channel_new}
+
+@unsafe(reason: "native provider test fixture allocation; bounded capacity one, returned handle is runtime-owned", capabilities: [ffi])
+extern fn rt_channel_new_bounded(capacity: i64) -> i64
+
+describe "native checked channel provider ABI":
+    it "preserves Accepted and Closed on a channel handle":
+        val ch = channel_new()
+        expect(ch.try_send_status(101)).to_equal(ChannelSendStatus.Accepted)
+        expect(ch.is_closed()).to_equal(false)
+        expect(ch.try_recv() ?? -1).to_equal(101)
+        expect(ch.try_recv()).to_be_nil()
+        ch.close()
+        expect(ch.try_send_status(404)).to_equal(ChannelSendStatus.Closed)
+
+    it "preserves Full while open and accepts the retry after draining":
+        if is_interpreter_runtime():
+            skip("preserves Full while open and accepts the retry after draining", "requires native POSIX C runtime (--mode=native); interpreter-owned handles lack bounded checked-send provider")
+            return
+        val id = unsafe(capabilities: [ffi]):
+            rt_channel_new_bounded(1)
+        expect(id).to_be_greater_than(-1)
+        val ch = channel_from_id(id)
+        expect(ch.try_send_status(101)).to_equal(ChannelSendStatus.Accepted)
+        expect(ch.try_send_status(202)).to_equal(ChannelSendStatus.Full)
+        expect(ch.is_closed()).to_equal(false)
+        expect(ch.try_send(303)).to_equal(false)
+        expect(ch.try_recv() ?? -1).to_equal(101)
+        expect(ch.try_send_status(202)).to_equal(ChannelSendStatus.Accepted)
+        expect(ch.try_recv() ?? -1).to_equal(202)
+        expect(ch.try_recv()).to_be_nil()
+        ch.close()
+        expect(ch.try_send_status(404)).to_equal(ChannelSendStatus.Closed)

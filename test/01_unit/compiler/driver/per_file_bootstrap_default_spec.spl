@@ -22,7 +22,9 @@
 
 use std.spec.*
 use std.io_runtime.{file_read, file_write, dir_create_all, getpid, process_run}
-use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_unset}
+use std.io_runtime.{env_get_nullable}
+use app.cli._CliMain.native_request_policy.{cli_native_build_uses_coordinator_policy_v1}
 use compiler.hir.hir_lowering.module_surface_source_identity.{
     module_surface_admitted_roots_v1,
     module_surface_admitted_logical_id_v1,
@@ -221,9 +223,9 @@ describe "multi-file closure unit TLDR planning across checkout and SCV snapshot
         val main_path = snap + "/src/app/p3rp/main.spl"
 
         expect(file_write(aa_path, "pub fn leaf_a() -> i64:\n    2\n")).to_be(true)
-        expect(file_write(lz_path, "pub struct LeafZeroTag:\n    code: i64\n")).to_be(true)
-        expect(file_write(fac_path, "pub use app.p3rp.aa.{{leaf_a}}\npub use app.p3rp.leaf_zero.{{LeafZeroTag}}\n")).to_be(true)
-        expect(file_write(main_path, "use app.p3rp.facade.{{leaf_a, LeafZeroTag}}\nfn main() -> i64:\n    val t = LeafZeroTag(code: 40)\n    leaf_a() + t.code\n")).to_be(true)
+        expect(file_write(lz_path, "pub fn leaf_zero_code() -> i64:\n    40\n")).to_be(true)
+        expect(file_write(fac_path, "pub use app.p3rp.aa.{{leaf_a}}\npub use app.p3rp.leaf_zero.{{leaf_zero_code}}\n")).to_be(true)
+        expect(file_write(main_path, "use app.p3rp.facade.{{leaf_a, leaf_zero_code}}\nfn main() -> i64:\n    leaf_a() + leaf_zero_code()\n")).to_be(true)
 
         val module_paths = unit_tldr_module_paths_v1(
             [main_path, fac_path, aa_path, lz_path],
@@ -270,3 +272,34 @@ describe "bootstrap per-file default and SIMPLE_FILE_WORKERS=0 opt-out":
         ])
         expect(rc_opt).to_equal(0)
         expect(out_opt).to_equal("0:env")
+
+    it "routes multi-file native-build through src->obj coordinator by default without --entry-closure or --threads":
+        val root = "build/tmp-per-file-coord-spec-{getpid()}"
+        val src_dir = root + "/src"
+        expect(dir_create_all(src_dir)).to_be(true)
+        val entry = root + "/app.spl"
+        expect(file_write(entry, "use m1\nfn main() -> i64:\n    0\n")).to_be(true)
+        for idx in 1..7:
+            expect(file_write("{src_dir}/m{idx}.spl", "val m{idx} = {idx}\n")).to_be(true)
+
+        val saved_fw = env_get_nullable("SIMPLE_FILE_WORKERS")
+        val saved_wp = env_get_nullable("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM")
+        env_unset("SIMPLE_FILE_WORKERS")
+        env_unset("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM")
+
+        val base_args = ["simple", "native-build", entry, "--source", src_dir, "-o", "{root}/app.exe"]
+        expect(cli_native_build_uses_coordinator_policy_v1(base_args, "", "", "", "", "0", "0")).to_equal(true)
+        expect(cli_native_build_uses_coordinator_policy_v1(base_args + ["--no-file-workers"], "", "", "", "", "0", "0")).to_equal(false)
+
+        env_set("SIMPLE_FILE_WORKERS", "0")
+        expect(cli_native_build_uses_coordinator_policy_v1(base_args, "", "", "", "", "0", "0")).to_equal(false)
+
+        if saved_fw.?:
+            env_set("SIMPLE_FILE_WORKERS", saved_fw.unwrap())
+        else:
+            env_unset("SIMPLE_FILE_WORKERS")
+        if saved_wp.?:
+            env_set("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM", saved_wp.unwrap())
+        else:
+            env_unset("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM")
+        val _cleaned = rt_dir_remove_all(root)

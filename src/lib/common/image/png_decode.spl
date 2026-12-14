@@ -9,6 +9,20 @@ struct PngImage:
     width: i32
     height: i32
 
+struct PngImage16:
+    """Decoded PNG at full 16-bit precision: `samples` holds R, G, B, A per
+    pixel in raster order (len = width * height * 4). Depths below 16 are
+    widened by bit replication (v * 65535 / (2^depth - 1), PNG §13.12)."""
+    samples: [u16]
+    width: i32
+    height: i32
+
+struct _PngDecoded:
+    pixels: [u32]
+    samples: [u16]
+    width: i32
+    height: i32
+
 val PNG_SIG_0: u8 = 137
 val PNG_SIG_1: u8 = 80
 val PNG_SIG_2: u8 = 78
@@ -47,7 +61,22 @@ fn decode_png_to_argb(data: [u8]) -> Result<PngImage, text>:
 fn decode_png_to_argb_bounded(data: [u8], max_pixels: i64) -> Result<PngImage, text>:
     """Strictly decode a bounded PNG: every color type / bit depth the spec
     allows (16-bit samples keep their high byte), Adam7 interlacing, and tRNS
-    transparency."""
+    transparency. Use `decode_png_to_rgba16` for full 16-bit precision."""
+    match _png_decode(data, max_pixels, false):
+        Ok(d): Ok(PngImage(pixels: d.pixels, width: d.width, height: d.height))
+        Err(message): Err(message)
+
+fn decode_png_to_rgba16(data: [u8]) -> Result<PngImage16, text>:
+    decode_png_to_rgba16_bounded(data, PNG_MAX_PIXELS)
+
+fn decode_png_to_rgba16_bounded(data: [u8], max_pixels: i64) -> Result<PngImage16, text>:
+    """Same validation as `decode_png_to_argb_bounded`, but every sample is
+    returned at 16 bits (a 16-bit PNG keeps its low byte)."""
+    match _png_decode(data, max_pixels, true):
+        Ok(d): Ok(PngImage16(samples: d.samples, width: d.width, height: d.height))
+        Err(message): Err(message)
+
+fn _png_decode(data: [u8], max_pixels: i64, wide: bool) -> Result<_PngDecoded, text>:
     if max_pixels <= 0:
         return Err("PNG pixel limit is invalid")
     val pixel_limit = if max_pixels < PNG_MAX_PIXELS: max_pixels else: PNG_MAX_PIXELS
@@ -194,7 +223,7 @@ fn decode_png_to_argb_bounded(data: [u8], max_pixels: i64) -> Result<PngImage, t
     # Filter unit `bpp`: bytes per complete pixel, at least 1.
     val filter_bpp64 = if channels * depth >= 8: channels * depth / 8 else: 1
 
-    if not interlaced and depth == 8 and (color_type == 2 or color_type == 6):
+    if not wide and not interlaced and depth == 8 and (color_type == 2 or color_type == 6):
         # 8-bit truecolor, non-interlaced: the original fast path, unchanged
         # except for the optional tRNS transparent color on RGB.
         val stride64 = w64 * channels
@@ -225,7 +254,7 @@ fn decode_png_to_argb_bounded(data: [u8], max_pixels: i64) -> Result<PngImage, t
                 a = 0
             pixels.push((a << 24) | (r << 16) | (g << 8) | b)
             i = i + 1
-        return Ok(PngImage(pixels: pixels, width: img_width, height: img_height))
+        return Ok(_PngDecoded(pixels: pixels, samples: [], width: img_width, height: img_height))
 
     # General path: any supported depth (1/2/4/8/16) and Adam7 interlacing.
     # A non-interlaced image is the single pass (0, 0, 1, 1).
@@ -248,7 +277,8 @@ fn decode_png_to_argb_bounded(data: [u8], max_pixels: i64) -> Result<PngImage, t
     if inflated.len() != expected64:
         return Err("PNG scanline data length does not match IHDR")
 
-    var pixels: [u32] = [0u32; w64 * h64]
+    var pixels: [u32] = if wide: [] else: [0u32; w64 * h64]
+    var samples: [u16] = if wide: [0u16; w64 * h64 * 4] else: []
     var offset: i64 = 0
     for ps in passes:
         val pw = _png_pass_extent(w64, ps[0], ps[2])
@@ -270,16 +300,29 @@ fn decode_png_to_argb_bounded(data: [u8], max_pixels: i64) -> Result<PngImage, t
             var col: i64 = 0
             while col < pw:
                 val x = ps[0] + col * ps[2]
-                match _png_pixel_argb(
-                    reconstructed, row_start, col, color_type, depth, channels,
-                    palette, trns, seen_trns
-                ):
-                    Ok(px): pixels[y * w64 + x] = px
-                    Err(message): return Err(message)
+                if wide:
+                    match _png_pixel_rgba16(
+                        reconstructed, row_start, col, color_type, depth, channels,
+                        palette, trns, seen_trns
+                    ):
+                        Ok(px):
+                            val at = (y * w64 + x) * 4
+                            samples[at] = px[0].to_u16()
+                            samples[at + 1] = px[1].to_u16()
+                            samples[at + 2] = px[2].to_u16()
+                            samples[at + 3] = px[3].to_u16()
+                        Err(message): return Err(message)
+                else:
+                    match _png_pixel_argb(
+                        reconstructed, row_start, col, color_type, depth, channels,
+                        palette, trns, seen_trns
+                    ):
+                        Ok(px): pixels[y * w64 + x] = px
+                        Err(message): return Err(message)
                 col = col + 1
             row = row + 1
 
-    Ok(PngImage(pixels: pixels, width: img_width, height: img_height))
+    Ok(_PngDecoded(pixels: pixels, samples: samples, width: img_width, height: img_height))
 
 fn _png_pass_extent(full: i64, start: i64, step: i64) -> i64:
     """Pixels of one Adam7 pass along an axis of length `full`."""
@@ -302,6 +345,47 @@ fn _png_sample_8bit(sample: i64, depth: i64) -> u32:
     if depth == 8:
         return sample.to_u32()
     (sample * 255 / ((1 << depth) - 1)).to_u32()
+
+fn _png_sample_16bit(sample: i64, depth: i64) -> i64:
+    """Widen a sample of `depth` bits to 0..65535 (PNG §13.12 bit replication:
+    v * 65535 / (2^depth - 1); 0xAB at depth 8 -> 0xABAB)."""
+    if depth == 16:
+        return sample
+    sample * 65535 / ((1 << depth) - 1)
+
+fn _png_pixel_rgba16(
+    row_bytes: [u8], row_start: i64, col: i64, color_type: u8, depth: i64,
+    channels: i64, palette: [u32], trns: [u8], seen_trns: bool
+) -> Result<[i64], text>:
+    """One pixel as [R, G, B, A] 16-bit samples (the full-precision twin of
+    `_png_pixel_argb`)."""
+    val base = col * channels
+    if color_type == 3:
+        val index = _png_sample(row_bytes, row_start, base, depth)
+        if index >= palette.len():
+            return Err("PNG palette index out of range")
+        val px = palette[index].to_i64()
+        val a = if index < trns.len(): trns[index].to_i64() * 257 else: 65535
+        return Ok([((px >> 16) & 255) * 257, ((px >> 8) & 255) * 257, (px & 255) * 257, a])
+    if color_type == 0 or color_type == 4:
+        val raw = _png_sample(row_bytes, row_start, base, depth)
+        val gray = _png_sample_16bit(raw, depth)
+        var a: i64 = 65535
+        if color_type == 4:
+            a = _png_sample_16bit(_png_sample(row_bytes, row_start, base + 1, depth), depth)
+        elif seen_trns and _png_trns_key(trns, 0) == raw:
+            a = 0
+        return Ok([gray, gray, gray, a])
+    val rr = _png_sample(row_bytes, row_start, base, depth)
+    val rg = _png_sample(row_bytes, row_start, base + 1, depth)
+    val rb = _png_sample(row_bytes, row_start, base + 2, depth)
+    var a: i64 = 65535
+    if color_type == 6:
+        a = _png_sample_16bit(_png_sample(row_bytes, row_start, base + 3, depth), depth)
+    elif seen_trns and _png_trns_key(trns, 0) == rr and
+         _png_trns_key(trns, 1) == rg and _png_trns_key(trns, 2) == rb:
+        a = 0
+    Ok([_png_sample_16bit(rr, depth), _png_sample_16bit(rg, depth), _png_sample_16bit(rb, depth), a])
 
 fn _png_trns_key(trns: [u8], k: i64) -> i64:
     (trns[k * 2].to_i64() << 8) | trns[k * 2 + 1].to_i64()

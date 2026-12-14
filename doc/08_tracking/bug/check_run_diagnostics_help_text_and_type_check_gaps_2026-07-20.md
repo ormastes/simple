@@ -1,4 +1,6 @@
 # `simple check`/`simple run` diagnostics: missing `help:` annotations + `check` not detecting type mismatches
+
+**Status:** OPEN (P2)
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
@@ -110,3 +112,30 @@ Execution re-verification on this host is environment-blocked (the pinned
 HEAD repo-wide, failing every spec run at the test-runner harness), so
 closure rests on the recorded 2026-11-06 seed-run evidence plus current
 source inspection. Status: CLOSED.
+
+## 2026-12-13 public CLI recheck
+
+On release `6d6cf5012e0`, the admitted Stage 2 executable reproduced two
+file-admission gaps. Running a missing source panicked without E0001 or help.
+The public check JSON summary counted an error and omitted its diagnostic.
+
+The public handlers now report E0001 with the source path and read help.
+Check preserves its summary and includes input diagnostics in JSON mode.
+The renderer passed the text and JSON path-escaping smoke. The standalone
+check source execution timed out while lowering its 560-module closure.
+The original diagnostic contract remains open for a source-matched CLI run
+of the updated integration specs.
+
+## 2026-12-13 public parser diagnostics
+
+The public check handler still printed raw parser errors and dropped them
+from JSON output. It now calls the same E0002 formatter as the standalone
+check entry point. Missing and malformed input diagnostics retain file order
+in the public summary.
+
+The direct interpreter library reported five passing parser-renderer examples.
+A focused harness executed the source handlers with controlled file-read and
+parser errors. Before the fix it produced raw parse text and only E0001 in
+JSON. Afterward it printed E0002 with help and the JSON summary retained both
+errors. Two CLI integration examples cover those paths. The full public CLI
+and semantic type mismatch contract still need source-matched verification.

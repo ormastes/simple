@@ -1,7 +1,7 @@
 //! Async/closure expression lowering: Lambda, Yield, GeneratorCreate, FutureCreate, Await, ActorSpawn.
 
-use super::lowering_core::{MirLowerResult, MirLowerer};
-use crate::hir::{HirExpr, TypeId};
+use super::lowering_core::{CaptureCleanup, MirLowerResult, MirLowerer};
+use crate::hir::{HirExpr, HirExprKind, TypeId};
 use crate::mir::instructions::{LambdaParamBinding, MirInst, VReg};
 
 impl<'a> MirLowerer<'a> {
@@ -12,12 +12,96 @@ impl<'a> MirLowerer<'a> {
         body: &HirExpr,
         captures: &[usize],
     ) -> MirLowerResult<VReg> {
+        // A captured array contributes just one scalar to `\: a.len()`.
+        // Capture that length once when the by-value capture would otherwise
+        // copy the entire buffer. Both size-changing and element writes in
+        // the enclosing code then observe the original capture semantics.
+        let body_key = body as *const HirExpr as usize;
+        let projected = if params.is_empty() && self.snapshot_captured_arrays && self.builtin_capture_length {
+            self.capture_array_length(body, captures)?
+        } else {
+            None
+        };
+        let body = projected.as_ref().map_or(body, |(body, _)| body);
+        let captures = projected.as_ref().map_or(captures, |(_, slot)| slot.as_slice());
+        // Todo 1139: a capture-all lambda (`\: ..`) lists every local in
+        // scope, an earlier `val f = \..` included. Seating `f`'s closure in
+        // this one disqualifies `f` from its block-end release
+        // (`dead_closures_by_block`), so a loop leaked one closure per
+        // iteration. An only-called closure local that this body (nested
+        // capture lists counted) never names is unreachable from it: drop it.
+        let kept_captures: Vec<usize>;
+        let captures: &[usize] = if self.snapshot_captured_arrays
+            && captures.iter().any(|&c| self.capture_plan.is_scoped_closure(c))
+        {
+            let mut named = Vec::new();
+            super::array_move::collect_local_uses_expr(body, &mut named);
+            kept_captures = captures
+                .iter()
+                .copied()
+                .filter(|c| !self.capture_plan.is_scoped_closure(*c) || named.contains(c))
+                .collect();
+            &kept_captures
+        } else {
+            captures
+        };
+
         // Save current block
         let original_block = self.with_func(|_, current_block| current_block)?;
 
         // Create body block and switch to it (like generators/futures)
         let body_block = self.with_func(|func, _| func.new_block())?;
         self.set_current_block(body_block)?;
+
+        // Todo 1139: every call starts from the captured snapshot (the
+        // interpreter drops a body's `a.push(..)` when the call returns), so a
+        // body that writes a captured array works on a private copy of its
+        // capture slot, never the closure's (or the parent's) buffer.
+        let mut entry_copy_frees: Vec<(usize, VReg)> = Vec::new();
+        if self.snapshot_captured_arrays && !captures.is_empty() {
+            let changed = super::capture_copy::body_unsafe_locals(body);
+            let body_stmts = [crate::hir::HirStmt::Expr(body.clone())];
+            let plain_frame = !super::returned_struct_free::has_defer(&body_stmts)
+                && !super::returned_struct_free::has_transient_scope_control(&body_stmts);
+            for &local_idx in captures.iter() {
+                let array_ty = if changed.contains(&local_idx) {
+                    self.local_array_ty(local_idx)?
+                } else {
+                    None
+                };
+                if let Some(array_ty) = array_ty {
+                    self.with_func(|func, current_block| {
+                        let addr = func.new_vreg();
+                        let val = func.new_vreg();
+                        let copy = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::LocalAddr {
+                            dest: addr,
+                            local_index: local_idx,
+                        });
+                        block.instructions.push(MirInst::Load {
+                            dest: val,
+                            addr,
+                            ty: array_ty,
+                        });
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(copy),
+                            target: crate::mir::effects::CallTarget::from_name("rt_array_copy"),
+                            args: vec![val],
+                        });
+                        block.instructions.push(MirInst::Store {
+                            addr,
+                            value: copy,
+                            ty: array_ty,
+                        });
+                    })?;
+                    if plain_frame && super::capture_copy::copy_stays_private(body, local_idx) {
+                        let owner = self.emit_allocation_owner()?;
+                        entry_copy_frees.push((local_idx, owner));
+                    }
+                }
+            }
+        }
 
         // Lower the lambda body INTO the body block
         let outer_lambda_params = self.lambda_param_types.len();
@@ -34,6 +118,8 @@ impl<'a> MirLowerer<'a> {
             defer_depth,
         });
         let lambda_depth = self.lambda_frames.len();
+        self.capture_copy_frees
+            .extend(entry_copy_frees.into_iter().map(|(local, owner)| (lambda_depth, local, owner)));
         if params.iter().any(|(_, ty)| *ty != TypeId::ANY) {
             let body_stmts = [crate::hir::HirStmt::Expr(body.clone())];
             let plain_frame = !super::returned_struct_free::has_defer(&body_stmts)
@@ -58,12 +144,14 @@ impl<'a> MirLowerer<'a> {
                         } else {
                             Vec::new()
                         };
+                        let unscoped = self.emit_object_unscoped_answer(copy)?;
                         self.lambda_param_copy_frees.push((
                             lambda_depth,
                             super::lowering_core::ParamCopyFree {
                                 param: param_local,
                                 incoming,
                                 copy,
+                                unscoped,
                                 ty: *param_ty,
                                 inner,
                             },
@@ -81,6 +169,7 @@ impl<'a> MirLowerer<'a> {
             Ok(())
         };
         self.lambda_param_copy_frees.retain(|(d, _)| *d < lambda_depth);
+        self.capture_copy_frees.retain(|(d, ..)| *d < lambda_depth);
         self.lambda_frames.pop();
         self.state.try_defer_stack_mut()?.truncate(defer_depth);
         self.lambda_param_types.truncate(outer_lambda_params);
@@ -140,9 +229,31 @@ impl<'a> MirLowerer<'a> {
         let capture_offsets: Vec<u32> = (0..captures.len()).map(|i| 8 + (i as u32 * 8)).collect();
         let capture_types: Vec<TypeId> = captures.iter().map(|_| TypeId::I64).collect();
 
-        // Load captured variables
+        // Load captured variables. Todo 1139: closures capture BY VALUE, so a
+        // captured array the enclosing function writes after the closure
+        // exists is snapshotted here (`rt_array_copy`); otherwise the closure
+        // shares the buffer, which nothing can observe
+        // (`capture_copy::CapturePlan`).
         let mut capture_regs = Vec::new();
         for &local_idx in captures.iter() {
+            let copy_ty = if self.capture_plan.copy_at_creation(body, local_idx) {
+                self.local_array_ty(local_idx)?
+            } else {
+                None
+            };
+            // Inlined closures forward this load directly to the body.
+            // Preserve nominal receiver identity so a user method cannot
+            // turn into an integer or text builtin. The closure slot still
+            // transports one machine word, including for float captures.
+            let local_ty = self.capture_local_ty(local_idx)?;
+            let load_ty = if matches!(
+                self.type_registry.and_then(|tr| tr.get(local_ty)),
+                Some(crate::hir::HirType::Struct { .. })
+            ) {
+                local_ty
+            } else {
+                copy_ty.unwrap_or(TypeId::I64)
+            };
             let reg = self.with_func(|func, current_block| {
                 let addr_reg = func.new_vreg();
                 let val_reg = func.new_vreg();
@@ -154,10 +265,33 @@ impl<'a> MirLowerer<'a> {
                 block.instructions.push(MirInst::Load {
                     dest: val_reg,
                     addr: addr_reg,
-                    ty: TypeId::I64,
+                    ty: load_ty,
                 });
-                val_reg
+                if copy_ty.is_none() {
+                    return val_reg;
+                }
+                let copy_reg = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: Some(copy_reg),
+                    target: crate::mir::effects::CallTarget::from_name("rt_array_copy"),
+                    args: vec![val_reg],
+                });
+                copy_reg
             })?;
+            // The body must not hand its capture out: `val f = \: a` then
+            // `out = f()` keeps the snapshot past the list end.
+            if copy_ty.is_some()
+                && self.capture_snapshot_release
+                && self.capture_plan.scoped(body)
+                && super::capture_copy::copy_stays_private(body, local_idx)
+            {
+                let owner = self.emit_allocation_owner()?;
+                self.capture_snapshot_frees
+                    .entry(body_key)
+                    .or_default()
+                    .push(CaptureCleanup { value: reg, owner, release_fn: "rt_array_free" });
+            }
             capture_regs.push(reg);
         }
 
@@ -177,7 +311,29 @@ impl<'a> MirLowerer<'a> {
             })
             .collect();
 
-        self.with_func(|func, current_block| {
+        let text_runtime_available = self.closure_text_borrow_runtime_available();
+        let boundary_facts = self
+            .struct_releases
+            .then(|| lambda_boundary_facts(params, param_local_indices, body, self.borrow_summary.erased_operators_unshadowed(), text_runtime_available.then_some(&self.borrow_summary)));
+
+        // A returned closure can pass through any number of aliases. Publish a
+        // borrow on the closure itself only when the actual body proves it.
+        let alias_length_available = text_runtime_available
+            && matches!(params, [(_, TypeId::STRING)])
+            && !self.borrow_summary.shadows("len")
+            && self.fresh_text_runtime_result_ok("rt_len")
+            && self.fresh_text_runtime_result_ok("rt_string_char_count");
+        let closure = self.with_func(|func, current_block| {
+            if let Some(mut facts) = boundary_facts {
+                if alias_length_available && facts.borrowed_text_word == 0 {
+                    if let [param] = param_local_indices {
+                        if func.block(body_block).is_some_and(|entry| reads_aliased_text_length(entry, *param, captures)) {
+                            facts.borrowed_text_word = crate::mir::LambdaBoundaryFacts::arity_field(1) as u16 | 1;
+                        }
+                    }
+                }
+                func.lambda_boundary_facts.insert(func_name.clone(), facts);
+            }
             let dest = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::ClosureCreate {
@@ -192,7 +348,129 @@ impl<'a> MirLowerer<'a> {
                 return_type: body.ty,
             });
             dest
+        })?;
+        if self.capture_snapshot_release && self.capture_plan.scoped_handle_releases.contains(&body_key) {
+            let owner = self.emit_allocation_owner()?;
+            self.capture_snapshot_frees.entry(body_key).or_default().push(CaptureCleanup {
+                value: closure, owner, release_fn: "rt_closure_release_fresh",
+            });
+        }
+        Ok(closure)
+    }
+
+    fn capture_array_length(
+        &mut self,
+        body: &HirExpr,
+        captures: &[usize],
+    ) -> MirLowerResult<Option<(HirExpr, [usize; 1])>> {
+        let HirExprKind::MethodCall { receiver, method, args, generic_args, .. } = &body.kind else {
+            return Ok(None);
+        };
+        let HirExprKind::Local(array) = receiver.kind else {
+            return Ok(None);
+        };
+        if method != "len" || !args.is_empty() || !generic_args.is_empty() || body.ty != TypeId::I64 || !captures.contains(&array)
+            || !self.capture_plan.snapshot_length(body, array)
+            || self.local_array_ty(array)?.is_none()
+        {
+            return Ok(None);
+        }
+        let length = self.lower_expr(body)?;
+        let local_index = self.with_func(|func, current_block| {
+            let local_index = func.params.len() + func.locals.len();
+            func.locals.push(crate::mir::function::MirLocal {
+                name: "$captured_array_length".into(),
+                ty: TypeId::I64,
+                kind: crate::mir::effects::LocalKind::Local,
+                is_ghost: false,
+            });
+            let addr = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr { dest: addr, local_index });
+            block.instructions.push(MirInst::Store { addr, value: length, ty: TypeId::I64 });
+            local_index
+        })?;
+        Ok(Some((HirExpr { kind: HirExprKind::Local(local_index), ty: TypeId::I64 }, [local_index])))
+    }
+
+    /// Todo 1139: who owns an object allocated now (0: nobody -- no
+    /// transient scope or session will free it, so the compiler may).
+    fn emit_allocation_owner(&mut self) -> MirLowerResult<VReg> {
+        self.with_func(|func, current_block| {
+            let owner = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: Some(owner),
+                target: crate::mir::effects::CallTarget::from_name("rt_allocation_owner_identity_v1"),
+                args: vec![],
+            });
+            owner
         })
+    }
+
+    /// Release the registered value if no transient scope or session owned
+    /// it at creation. A per-call array copy lives in the capture slot.
+    pub(super) fn emit_capture_free(&mut self, allocation: CaptureCleanup, slot: Option<usize>) -> MirLowerResult<()> {
+        let next = self.with_func(|func, current_block| {
+            let zero = func.new_vreg();
+            let unowned = func.new_vreg();
+            let free_block = func.new_block();
+            let next = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            block.instructions.push(MirInst::BinOp {
+                dest: unowned,
+                op: crate::hir::BinOp::Eq,
+                left: allocation.owner,
+                right: zero,
+            });
+            block.terminator = crate::mir::Terminator::Branch {
+                cond: unowned,
+                then_block: free_block,
+                else_block: next,
+            };
+            let value = match slot {
+                Some(local_index) => {
+                    let addr = func.new_vreg();
+                    let value = func.new_vreg();
+                    let fb = func.block_mut(free_block).unwrap();
+                    fb.instructions.push(MirInst::LocalAddr { dest: addr, local_index });
+                    fb.instructions.push(MirInst::Load {
+                        dest: value,
+                        addr,
+                        ty: TypeId::I64,
+                    });
+                    value
+                }
+                None => allocation.value,
+            };
+            let fb = func.block_mut(free_block).unwrap();
+            fb.instructions.push(MirInst::Call {
+                dest: None,
+                target: crate::mir::effects::CallTarget::from_name(allocation.release_fn),
+                args: vec![value],
+            });
+            fb.terminator = crate::mir::Terminator::Jump(next);
+            next
+        })?;
+        self.set_current_block(next)
+    }
+
+    fn capture_local_ty(&mut self, local_idx: usize) -> MirLowerResult<TypeId> {
+        self.with_func(|func, _| {
+            func.params
+                .iter()
+                .chain(func.locals.iter())
+                .nth(local_idx)
+                .map_or(TypeId::ANY, |l| l.ty)
+        })
+    }
+
+    fn local_array_ty(&mut self, local_idx: usize) -> MirLowerResult<Option<TypeId>> {
+        let ty = self.capture_local_ty(local_idx)?;
+        Ok(self
+            .type_registry
+            .is_some_and(|tr| tr.get_array_element(ty).is_some())
+            .then_some(ty))
     }
 
     pub(super) fn lower_yield_expr(&mut self, value: &HirExpr) -> MirLowerResult<VReg> {
@@ -317,4 +595,196 @@ impl<'a> MirLowerer<'a> {
         self.text_loop_char_drops = text_loop_char_drops;
         result
     }
+}
+
+/// An outlined unary reader copies its text parameter into a private slot,
+/// calls the builtin length on that slot, then returns the scalar result.
+fn reads_aliased_text_length(block: &crate::mir::MirBlock, param: usize, captures: &[usize]) -> bool {
+    let [
+        MirInst::LocalAddr { dest: param_addr, local_index: source },
+        MirInst::Load { dest: text, addr: from, ty: TypeId::STRING },
+        MirInst::LocalAddr { dest: alias_addr, local_index: alias },
+        MirInst::Store { addr: to, value: stored, ty: TypeId::STRING },
+        MirInst::LocalAddr { dest: read_addr, local_index: read_slot },
+        MirInst::Load { dest: receiver, addr: read, ty: TypeId::STRING },
+        MirInst::MethodCallStatic { dest: Some(length), receiver: queried, func_name, args },
+    ] = block.instructions.as_slice() else {
+        return false;
+    };
+    *source == param && *alias != param && !captures.contains(alias) && !captures.contains(source)
+        && param_addr == from && text == stored && alias_addr == to && alias == read_slot
+        && read_addr == read && receiver == queried && func_name == "str.len" && args.is_empty()
+        && matches!(block.terminator, crate::mir::Terminator::Return(Some(result)) if result == *length)
+}
+
+/// Todo 1124: what the boxed entry of a lambda with these parameters and body
+/// does with the `f64` boxes a call hands it and answers (see
+/// `crate::mir::LambdaBoundaryFacts`). Conservative: anything not proven
+/// is `false`, which only keeps the box alive.
+fn lambda_boundary_facts(
+    params: &[(String, TypeId)],
+    param_local_indices: &[usize],
+    body: &HirExpr,
+    erased_operators_unshadowed: bool,
+    borrow: Option<&super::array_move::BorrowSummary>,
+) -> crate::mir::LambdaBoundaryFacts {
+    let consumed_params = params
+        .iter()
+        .zip(param_local_indices)
+        .map(|((_, ty), local)| match *ty {
+            // The boxed entry decodes the box (`unbox_arg`): the body only
+            // ever sees the raw double.
+            TypeId::F64 => true,
+            TypeId::ANY => erased_operators_unshadowed && any_param_only_in_arithmetic(body, *local),
+            _ => false,
+        })
+        .collect();
+    let fresh_result = match body.ty {
+        // `box_result` boxes the raw result: a box nothing else has seen.
+        TypeId::F64 => true,
+        TypeId::ANY if erased_operators_unshadowed => {
+            let stmts = [crate::hir::HirStmt::Expr(body.clone())];
+            super::array_move::return_leaves(&stmts)
+                .is_some_and(|leaves| !leaves.is_empty() && leaves.iter().all(|leaf| is_fresh_arithmetic(leaf)))
+        }
+        _ => false,
+    };
+    // The only use of the actual parameter must be a scalar query or a direct
+    // handoff to a named function whose entire body only borrows this argument.
+    let borrowed_text_word = borrow.map_or(0, |borrow| {
+        use crate::hir::{HirExprKind, HirStmt};
+        let query = match &body.kind {
+            HirExprKind::Block(stmts) => match stmts.as_slice() {
+                [HirStmt::Expr(expr) | HirStmt::Return(Some(expr))] => expr,
+                _ => return 0,
+            },
+            _ => body,
+        };
+        if params.len() > crate::mir::LambdaBoundaryFacts::MAX_PARAMS {
+            return 0;
+        }
+        let argument = match &query.kind {
+            HirExprKind::MethodCall { receiver, method, args, .. }
+                if args.is_empty() && matches!(method.as_str(), "len" | "length" | "is_empty")
+                    && !borrow.shadows(method) && !borrow.shadows("rt_len") => receiver.as_ref(),
+            HirExprKind::Call { func, args } => {
+                let (HirExprKind::Global(name), [arg]) = (&func.kind, args.as_slice()) else { return 0; };
+                if !borrow.text_param_borrows(name, 0, 1) {
+                    return 0;
+                }
+                arg
+            }
+            _ => return 0,
+        };
+        let HirExprKind::Local(idx) = argument.kind else { return 0; };
+        let Some(pos) = param_local_indices.iter().position(|local| *local == idx) else { return 0; };
+        if !matches!(params[pos].1, TypeId::STRING | TypeId::ANY) {
+            return 0;
+        }
+        crate::mir::LambdaBoundaryFacts::arity_field(params.len()) as u16 | (1 << pos)
+    });
+    crate::mir::LambdaBoundaryFacts {
+        borrowed_text_word,
+        consumed_params,
+        fresh_result,
+    }
+}
+
+/// A number or an `any` value: the operand types whose `+ - * / %` and
+/// ordering lower to native arithmetic or an `rt_any_*` helper, never a user
+/// operator method.
+fn is_arith_operand_type(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        TypeId::ANY
+            | TypeId::I8
+            | TypeId::I16
+            | TypeId::I32
+            | TypeId::I64
+            | TypeId::U8
+            | TypeId::U16
+            | TypeId::U32
+            | TypeId::U64
+            | TypeId::F32
+            | TypeId::F64
+    )
+}
+
+/// `l op r` whose result is a NEW value: native arithmetic (boxed afresh for
+/// an `any` result) or an `rt_any_{add,sub,mul,div,mod}` result, which never
+/// returns an operand (`rt_any_add` of a text operand concatenates into a new
+/// string, which `rt_float_release_fresh` refuses anyway).
+fn is_fresh_arithmetic(e: &HirExpr) -> bool {
+    use crate::hir::{BinOp, HirExprKind};
+    matches!(
+        &e.kind,
+        HirExprKind::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod, left, right }
+            if is_arith_operand_type(left.ty) && is_arith_operand_type(right.ty)
+    )
+}
+
+/// Every mention of the `any` parameter `p` in `body` is a direct operand of
+/// `+ - * / %` or `< > <= >=` whose other operand is a number or `any` (so the
+/// op is native arithmetic or an `rt_any_*` helper; none of them keeps an
+/// operand). Any other mention -- returned, bound, stored, passed, captured
+/// by a nested lambda, compared with `==` -- may let the box outlive the
+/// call. Counted against the complete local-use census so a statement shape
+/// this walk does not visit can only make the answer `false`.
+fn any_param_only_in_arithmetic(body: &HirExpr, p: usize) -> bool {
+    use crate::hir::{BinOp, HirExprKind};
+    fn operand_mentions(e: &HirExpr, p: usize, safe: &mut usize) {
+        match &e.kind {
+            HirExprKind::Binary { op, left, right }
+                if matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::Mod
+                        | BinOp::Lt
+                        | BinOp::Gt
+                        | BinOp::LtEq
+                        | BinOp::GtEq
+                ) =>
+            {
+                for (side, other) in [(left, right), (right, left)] {
+                    if matches!(side.kind, HirExprKind::Local(q) if q == p) {
+                        if is_arith_operand_type(other.ty) {
+                            *safe += 1;
+                        }
+                    } else {
+                        operand_mentions(side, p, safe);
+                    }
+                }
+            }
+            // A nested lambda capturing `p` keeps the box: never counted.
+            HirExprKind::Lambda { .. } => {}
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                stmts_mentions(stmts, p, safe)
+            }
+            _ => {
+                let mut children = Vec::new();
+                super::array_move::expr_children(e, &mut children);
+                for child in children {
+                    operand_mentions(child, p, safe);
+                }
+            }
+        }
+    }
+    fn stmts_mentions(stmts: &[crate::hir::HirStmt], p: usize, safe: &mut usize) {
+        for stmt in stmts {
+            for e in super::array_move::stmt_direct_exprs(stmt) {
+                operand_mentions(e, p, safe);
+            }
+            for list in super::array_move::child_stmt_lists(stmt) {
+                stmts_mentions(list, p, safe);
+            }
+        }
+    }
+    let whole = crate::hir::HirStmt::Expr(body.clone());
+    let total = super::array_move::count_mentions_stmt(&whole, p);
+    let mut safe = 0;
+    operand_mentions(body, p, &mut safe);
+    safe == total
 }

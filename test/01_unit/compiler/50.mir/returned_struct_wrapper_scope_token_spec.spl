@@ -1,0 +1,259 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl
+# @cover src/compiler/70.backend/backend/llvm_backend.spl
+# @cover src/compiler/70.backend/backend/cranelift_codegen_adapter.spl
+"""
+# Returned-object scope-token guard across scope-control wrappers (pure-Simple parity)
+
+Bug: `pure_simple_returned_object_scope_parity_2026-12-11` (Todo 1149 parity).
+`rsf_has_transient_scope_control_v1` only recognizes direct calls to transient/session
+scope primitives in the current function body. When ordinary wrapper functions (`open_w()`,
+`close_w()`) control a transient scope around a block-local returned struct, struct
+literal, wrapped Option/Result, or object local, `rsf_has_transient_scope_control_v1`
+returns `false` and block-end release could fire after `close_w()` already reclaimed the
+transient scope's allocation.
+
+Each registered `Let` local now captures `rt_object_unscoped` at creation (tagging
+untagged AOT LLVM pointers when `(w & -8) != 0 and (w & 6) == 0`) and gates its
+block-exit release through `rt_object_release_ok(token) == 1`. Direct scope-control
+callers still retain their `rsf_has_transient_scope_control_v1` exclusion.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val WRAPPER_SCOPE_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    length: i64\n    inner: Inner\n\nclass Cell:\n    n: i64\n\nfn make(n: i64) -> Memo:\n    Memo(length: n, inner: Inner(v: n))\n\nfn maybe(n: i64) -> Option<Memo>:\n    if n < 0:\n        return None\n    Some(Memo(length: n, inner: Inner(v: n)))\n\nfn transient_scope_begin() -> bool:\n    true\n\nfn transient_scope_end() -> bool:\n    true\n\nfn rt_session_heap_end(id: i64) -> bool:\n    id > 0\n\nfn open_w() -> bool:\n    transient_scope_begin()\n\nfn close_w() -> bool:\n    transient_scope_end()\n\nfn wrapper_struct() -> i64:\n    open_w()\n    val r = make(7)\n    val x = r.length + r.inner.v\n    close_w()\n    x\n\nfn wrapper_literal() -> i64:\n    open_w()\n    val r = Memo(length: 7, inner: Inner(v: 3))\n    val x = r.length + r.inner.v\n    close_w()\n    x\n\nfn wrapper_wrapped(n: i64) -> i64:\n    open_w()\n    val o = maybe(n)\n    if o.is_some():\n        val x = o.unwrap().length\n        close_w()\n        return x\n    close_w()\n    0\n\nfn wrapper_obj() -> i64:\n    open_w()\n    val c = Cell(n: 7)\n    val x = c.n\n    close_w()\n    x\n\nfn wrapper_escaping() -> Memo:\n    open_w()\n    val r = make(7)\n    close_w()\n    r\n\nfn direct_transient() -> i64:\n    transient_scope_begin()\n    val r = make(7)\n    val x = r.length\n    transient_scope_end()\n    x\n\nfn direct_session() -> i64:\n    val r = make(7)\n    val x = r.length\n    rt_session_heap_end(1)\n    x\n"
+
+fn lower_wrapper_mir(ret_free: bool, lit_obj: bool) -> MirModule:
+    val ast = parse_full_frontend(WRAPPER_SCOPE_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: WRAPPER_SCOPE_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var ml = MirLowering.new(hir.symbols)
+    ml.free_returned_structs = ret_free
+    ml.free_literal_object_locals = lit_obj
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn find_mir_fn(mir: MirModule, fn_name: text) -> MirFunction?:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("__{fn_name}"):
+            return Some(f)
+    None
+
+fn block_by_id(f: MirFunction, bid: i64) -> MirBlock?:
+    for b in f.blocks:
+        if b.id.id == bid:
+            return Some(b)
+    None
+
+fn operand_local_id(op: MirOperand) -> i64:
+    match op.kind:
+        case MirOperandKind.Copy(l) | MirOperandKind.Move(l): l.id
+        case _: -1
+
+fn mir_call_count(mir: MirModule, fn_name: text, target_name: text) -> i64:
+    val f_opt = find_mir_fn(mir, fn_name)
+    expect(f_opt.is_some()).to_equal(true)
+    val f = f_opt.unwrap()
+    var count = 0
+    for b in f.blocks:
+        for inst in b.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name == target_name:
+                                count = count + 1
+                        case _: ()
+                case _: ()
+    count
+
+fn verify_scope_guard_cfg(mir: MirModule, fn_name: text, expected_guards: i64):
+    """Assert token data-flow: rt_object_unscoped -> token local -> rt_object_release_ok(token) == 1 -> then(rt_free) / else(skip)."""
+    val f_opt = find_mir_fn(mir, fn_name)
+    expect(f_opt.is_some()).to_equal(true)
+    val f = f_opt.unwrap()
+    var int_consts: Dict<i64, i64> = {}
+    var probe_tok_locals: Dict<i64, bool> = {}
+    var tok_locals: Dict<i64, bool> = {}
+    var release_ok_locals: Dict<i64, bool> = {}
+    var eq_one_locals: Dict<i64, bool> = {}
+    var free_block_counts: Dict<i64, i64> = {}
+    var total_frees = 0
+    for b in f.blocks:
+        var b_frees = 0
+        for inst in b.instructions:
+            match inst.kind:
+                case MirInstKind.Const(dest, value, _):
+                    match value:
+                        case MirConstValue.Int(iv):
+                            int_consts[dest.id] = iv
+                        case _: ()
+                case MirInstKind.Call(dest_opt, callee, args):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name == "rt_object_unscoped":
+                                if val d = dest_opt:
+                                    probe_tok_locals[d.id] = true
+                            elif name == "rt_object_release_ok":
+                                expect(args.len()).to_equal(1)
+                                val arg_id = operand_local_id(args[0])
+                                expect(tok_locals.has(arg_id)).to_equal(true)
+                                if val d = dest_opt:
+                                    release_ok_locals[d.id] = true
+                            elif name == "rt_free":
+                                b_frees = b_frees + 1
+                                total_frees = total_frees + 1
+                        case _: ()
+                case MirInstKind.Copy(dest, src):
+                    if probe_tok_locals.has(src.id):
+                        tok_locals[dest.id] = true
+                case MirInstKind.BinOp(dest, op, left, right):
+                    if op == MirBinOp.Eq:
+                        val lid = operand_local_id(left)
+                        val rid = operand_local_id(right)
+                        val left_ok_right_one = release_ok_locals.has(lid) and int_consts.has(rid) and int_consts[rid] == 1
+                        val right_ok_left_one = release_ok_locals.has(rid) and int_consts.has(lid) and int_consts[lid] == 1
+                        if left_ok_right_one or right_ok_left_one:
+                            eq_one_locals[dest.id] = true
+                case _: ()
+        if b_frees > 0:
+            free_block_counts[b.id.id] = b_frees
+
+    var blocks_by_id: Dict<i64, MirBlock> = {}
+    for b in f.blocks:
+        blocks_by_id[b.id.id] = b
+
+    var checked_branches = 0
+    var guarded_frees = 0
+    for b in f.blocks:
+        match b.terminator:
+            case MirTerminator.If(cond, then_id, else_id):
+                val cond_id = operand_local_id(cond)
+                if eq_one_locals.has(cond_id):
+                    expect(then_id.id != else_id.id).to_equal(true)
+                    expect(free_block_counts.has(else_id.id)).to_equal(false)
+                    # BFS from then_id stopping at else_id (the false join block)
+                    var work: [i64] = [then_id.id]
+                    var seen: Dict<i64, bool> = {}
+                    var branch_frees = 0
+                    while work.len() > 0:
+                        val cur_id = work[work.len() - 1]
+                        work = work[0 : work.len() - 1]
+                        if cur_id == else_id.id or seen.has(cur_id):
+                            continue
+                        seen[cur_id] = true
+                        branch_frees = branch_frees + (free_block_counts.get(cur_id) ?? 0)
+                        if blocks_by_id.has(cur_id):
+                            val cb = blocks_by_id[cur_id]
+                            match cb.terminator:
+                                case MirTerminator.Goto(t):
+                                    work = work.push(t.id)
+                                case MirTerminator.If(_, tt, te):
+                                    work = work.push(tt.id)
+                                    work = work.push(te.id)
+                                case MirTerminator.Switch(_, targets, def_id):
+                                    for sc in targets:
+                                        work = work.push(sc.target.id)
+                                    work = work.push(def_id.id)
+                                case _: ()
+                    expect(branch_frees > 0).to_equal(true)
+                    guarded_frees = guarded_frees + branch_frees
+                    checked_branches = checked_branches + 1
+            case _: ()
+    expect(checked_branches).to_equal(expected_guards)
+    expect(guarded_frees).to_equal(total_frees)
+
+describe "returned-object scope-token guard across scope wrappers":
+    it "emits rt_object_unscoped and rt_object_release_ok for wrapper-controlled AOT locals":
+        val mir = lower_wrapper_mir(true, false)
+        expect(mir_call_count(mir, "wrapper_struct", "rt_object_unscoped")).to_equal(1)
+        expect(mir_call_count(mir, "wrapper_struct", "rt_object_release_ok")).to_equal(1)
+        expect(mir_call_count(mir, "wrapper_struct", "rt_free")).to_equal(2)
+        verify_scope_guard_cfg(mir, "wrapper_struct", 1)
+
+        expect(mir_call_count(mir, "wrapper_literal", "rt_object_unscoped")).to_equal(1)
+        expect(mir_call_count(mir, "wrapper_literal", "rt_object_release_ok")).to_equal(1)
+        expect(mir_call_count(mir, "wrapper_literal", "rt_free")).to_equal(2)
+        verify_scope_guard_cfg(mir, "wrapper_literal", 1)
+
+        expect(mir_call_count(mir, "wrapper_wrapped", "rt_object_unscoped")).to_equal(1)
+        expect(mir_call_count(mir, "wrapper_wrapped", "rt_object_release_ok")).to_equal(2)
+        expect(mir_call_count(mir, "wrapper_wrapped", "rt_free")).to_equal(4)
+        verify_scope_guard_cfg(mir, "wrapper_wrapped", 2)
+
+        expect(mir_call_count(mir, "wrapper_escaping", "rt_object_unscoped")).to_equal(0)
+        expect(mir_call_count(mir, "wrapper_escaping", "rt_object_release_ok")).to_equal(0)
+        expect(mir_call_count(mir, "wrapper_escaping", "rt_free")).to_equal(0)
+
+    it "keeps direct transient/session scope callers excluded via rsf_has_transient_scope_control_v1":
+        val mir = lower_wrapper_mir(true, false)
+        expect(mir_call_count(mir, "direct_transient", "rt_object_unscoped")).to_equal(0)
+        expect(mir_call_count(mir, "direct_transient", "rt_object_release_ok")).to_equal(0)
+        expect(mir_call_count(mir, "direct_transient", "rt_free")).to_equal(0)
+
+        expect(mir_call_count(mir, "direct_session", "rt_object_unscoped")).to_equal(0)
+        expect(mir_call_count(mir, "direct_session", "rt_object_release_ok")).to_equal(0)
+        expect(mir_call_count(mir, "direct_session", "rt_free")).to_equal(0)
+
+    it "emits scope-token guard for literal-object locals on the Cranelift object lane":
+        val mir = lower_wrapper_mir(false, true)
+        expect(mir_call_count(mir, "wrapper_obj", "rt_object_unscoped")).to_equal(1)
+        expect(mir_call_count(mir, "wrapper_obj", "rt_object_release_ok")).to_equal(1)
+        expect(mir_call_count(mir, "wrapper_obj", "rt_free")).to_equal(1)
+        verify_scope_guard_cfg(mir, "wrapper_obj", 1)
+
+    it "preserves outer returned_struct_scope_tokens across nested lower_function calls":
+        val ast = parse_full_frontend(WRAPPER_SCOPE_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+        var modules: Dict<text, Module> = {}
+        modules["app.main"] = ast
+        val sources = [SourceFile(path: "app/main.spl", content: WRAPPER_SCOPE_SOURCE, module_name: "app.main")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var lowering = hirlowering_for_module("app.main", surfaces)
+        val hir = lowering.lower_module(ast)
+        var providers: Dict<text, HirModule> = {}
+        providers["app.main"] = hir
+        var ml = MirLowering.new(hir.symbols)
+        ml.free_returned_structs = true
+        ml.prescan_module_struct_names(providers, "app.main")
+        var outer_tokens: Dict<i64, i64> = {}
+        outer_tokens[9991] = 42
+        ml.returned_struct_scope_tokens = outer_tokens
+        var child_sym: i64 = -1
+        for k in hir.functions.keys():
+            val f = hir.functions[k]
+            if f.name == "wrapper_struct" or f.name.ends_with(".wrapper_struct"):
+                child_sym = k
+                val _lowered = ml.lower_function(f)
+                break
+        expect(child_sym >= 0).to_equal(true)
+        expect(ml.returned_struct_scope_tokens.has(9991)).to_equal(true)
+        expect(ml.returned_struct_scope_tokens[9991]).to_equal(42)
+
+    it "emits nothing when both release flags are off":
+        val mir = lower_wrapper_mir(false, false)
+        expect(mir_call_count(mir, "wrapper_struct", "rt_object_unscoped")).to_equal(0)
+        expect(mir_call_count(mir, "wrapper_struct", "rt_object_release_ok")).to_equal(0)
+        expect(mir_call_count(mir, "wrapper_struct", "rt_free")).to_equal(0)
+        expect(mir_call_count(mir, "wrapper_obj", "rt_object_unscoped")).to_equal(0)
+        expect(mir_call_count(mir, "wrapper_obj", "rt_object_release_ok")).to_equal(0)
+        expect(mir_call_count(mir, "wrapper_obj", "rt_free")).to_equal(0)

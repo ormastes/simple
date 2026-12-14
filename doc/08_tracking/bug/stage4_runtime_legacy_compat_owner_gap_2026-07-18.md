@@ -1,4 +1,6 @@
 # Stage4 runtime-native legacy compatibility owner gap
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ...icate and invalid ABI definitions. ## Fix The hosted pure-Simple runtime-object path now a
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

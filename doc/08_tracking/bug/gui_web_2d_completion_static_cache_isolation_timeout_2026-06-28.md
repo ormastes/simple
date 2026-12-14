@@ -1,5 +1,7 @@
 # GUI/Web/2D Completion Static Cache Isolation Timeout
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-11-25 — SSpec side of the documented fix landed
 
 The 2026-06-28 "Implemented Fix" was only half-landed: the aggregate script

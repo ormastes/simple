@@ -1,4 +1,6 @@
-# native_const_type_void_untyped_if_match_value_join_2026-12-03 (P1, workaround — lane-only source workaround active; compiler fix open)
+# native_const_type_void_untyped_if_match_value_join_2026-12-03 (P1, verification_pending — compiler fix landed; temporary driver WA kept for Stage III rc.72 -> P3 build)
+
+**Status:** VERIFICATION_PENDING (P1) — Stage I MIR join-slot fix landed 2026-12-13; seed specs pass (`5/5` unit + `4/4` acceptance). Native New P3 verification (`BG3`, tracked by TODO 1227) and temporary driver WA removal (`BG4`, `TODO-F1-WA-REMOVE`) remain pending Stage III build promotion.
 
 ## Symptom
 
@@ -71,12 +73,19 @@ method call and a `match`. The value is non-unit
 
   Both fixtures are in
   `/home/yoon/dev/p4clean-lane-20261201/tail-p3b-0353/repro/`.
-- **Hypothesis, not verified.** In the real module, the then-arm calls
-  `self.parse_target_cfg_selected_v1`, which another file's `impl
-  CompilerDriver` block defines. If the shard lowering does not resolve that
-  method's return type, the join's type falls back to void. Both fixtures
-  define the callee in the same file. The next repro should split the `impl`
-  block across two modules.
+- The historical source at `8c0969b3208` defines
+  `parse_target_cfg_selected_v1` in the same `CompilerDriver` impl file at
+  line 190. The two reduced fixtures already model this locality.
+- The checked-in [native LLVM spec](../../../test/01_unit/compiler/native/native_untyped_if_match_value_join_spec.spl)
+  checks the selected method's payload, the advisory match's rebuilt
+  payload and the mapped error after the untyped join. The reduced fixture
+  built and returned zero with the admitted Dec 8 Stage 2 producer at
+  release source `9af2176f7e5`. The historical P3a producer and its full-shard
+  artifacts were unavailable for this run.
+- An entry-object build with the exact historical method restored in the
+  current driver reached 393 of 1,299 parsed files before the 195-second
+  cap (2,289,348 KiB max RSS). The Dec 8 Stage 2 producer did not reach
+  MIR or LLVM for that attempt.
 
 ## Workaround (lane-only)
 
@@ -99,6 +108,12 @@ release step are all kept.
 Any binary built from that tree is labelled
 **diagnostic-with-workaround**. It is not an admitted Stage 3.
 
+Release commit `eb9421da2fd` independently changed the driver site to a
+selected-method early return and an explicit `Result<ParserModule, text>`
+binding assigned by a match statement. Both paths still release parser
+scratch. This sidesteps the original expression; compiler qualification
+for that expression remains open.
+
 ## Removal condition
 
 Remove the workaround once a P3 producer that carries the compiler fix
@@ -108,13 +123,34 @@ per-module native compile by that producer.
 
 ## Fix owner
 
-Open. The compiler fix belongs in the MIR join lowering
-(`src/compiler/50.mir/mir_lowering_stmts.spl` `lower_if` /
-`lower_if_chain`, and the `switch_operators_calls.spl` match join). The
-`expected_type == None` value-join path needs to take the slot type from the
-arm types, never void, and must never emit a `Const` default into a void
-slot. The 2026-11-13 hardening covered unit and payloadless slots. It did not
-cover a non-unit join whose arm type failed to resolve.
+Stage I compiler fix landed 2026-12-13:
+- `src/compiler/50.mir/mir_lowering_stmts.spl`: hardened `mir_join_slot_is_unit` /
+  `mir_join_slot_is_payloadless` with pattern-match + discriminant parity
+  against `llvm_type_text`; added `mir_expected_join_type_v1` to normalize
+  unsettled `Infer`/`Error` expected types to `None`; added
+  `emit_join_default_const_v1` and `retype_join_slot_v1` so join slots never
+  receive `Const 0:i64` into `Unit`/`Never` or transition to/from payloadless;
+  upgraded `mir_merge_arm_types` so `I64` and `Opaque("enum")` match arms unify
+  with concrete `Result`/`Enum`/aggregate arms regardless of arm order; replaced
+  the `Unit` let-type fallback with `Error` and preserved `Result`/`Enum` on
+  unannotated `val` bindings.
+- `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`: normalized
+  `Infer`/`Error` in `match_result_mir_type` and routed all match join fallback
+  defs and merge retypes through `emit_join_default_const_v1` /
+  `retype_join_slot_v1`.
+- `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`: normalized
+  `expected_if_type`, `expected_if_chain_type`, and `expected_match_type` via
+  `mir_expected_join_type_v1`.
+- Temporary driver workaround in `src/compiler/80.driver/driver_source_parse_selected.spl:377`
+  (`parse_full_frontend_unscoped_selected_v1`) is intentionally kept intact and
+  tagged `TODO-F1-WA-REMOVE` for Stage III (`rc.72 -> P3`).
+
+## Stage I Seed Verification & Stage III Gates (`BG3` / `BG4`)
+
+- Verify TC: `test/01_unit/compiler/50.mir/untyped_if_match_value_join_slot_spec.spl` — seed runner PASS `5/5`.
+- Acceptance SSpec: `test/03_system/compiler/mir/untyped_if_match_value_join_acceptance_spec.spl` — seed runner PASS `4/4` (scenario manual: `doc/06_spec/03_system/compiler/mir/untyped_if_match_value_join_acceptance_spec.md`).
+- **BG3 (manual repro without WA on New P3):** build & run `test/fixtures/native_untyped_if_match_value_join/main.spl` and compile `src/compiler/80.driver/driver_source_parse_selected.spl` with the restored `8c0969b3208` untyped `val result = if .. else: match ..` join using New P3 (`--backend llvm`).
+- **BG4 (WA removal):** remove the temporary workaround tagged `TODO-F1-WA-REMOVE` at `src/compiler/80.driver/driver_source_parse_selected.spl:377` once BG3 passes on New P3.
 
 ## Evidence
 
@@ -123,3 +159,14 @@ cover a non-unit join whose arm type failed to resolve.
   manifest, trial link command)
 - `/home/yoon/dev/p4clean-lane-20261201/tail-p3b-0353/repro/` (fixtures and
   logs)
+
+## Update 2026-12-13 (agy-rc-p34)
+- Status moved to erification_pending (waiting_verify, tracked by TODO 1226): MIR untyped if/match value-join slot typing and eb9421da2fd driver site verified on release/1.0.0; moved to verification_pending awaiting rebuilt Stage 3/4 self-hosted producer qualification.
+
+## Update 2026-12-13 (`work/rel100-p1-hir-llvm-qual-20261213`)
+- Fixture `test/fixtures/native_untyped_if_match_value_join/main.spl` (`--backend=llvm`) compiled & exited `0` on both `stage2-admitted/simple` (`Dec 11` `s2tip`) and `rc74-linux-aarch64/bin/simple` (`Dec 2`).
+- Existing BE1 specs passed on `bin/local/simple --mode=interpreter`: `untyped_if_match_value_join_slot_spec.spl` (`5/5`), `untyped_if_match_value_join_acceptance_spec.spl` (`4/4`), `native_const_type_void_checked_join_host_facade_spec.spl` (`10/10`), and `native_untyped_if_match_value_join_spec.spl` (`1/1` with `SIMPLE_TEST_BINARY=.../stage2-admitted/simple`).
+- Attempted temporary removal of `TODO-F1-WA-REMOVE` at `src/compiler/80.driver/driver_source_parse_selected.spl:377`:
+  - `rc74-linux-aarch64/bin/simple` (current `phase-ladder` `linux-aarch64` producer, `Dec 2`, pre-dates `50.mir` F1 fix) failed HIR lowering on `compiler.mir.mir_data` with a worker ICE (`ice_receipt.tsv`, `hir_claimed=68`, `mir_claimed=0`).
+  - `stage2-admitted/simple` (`Dec 11` `s2tip`, also pre-dates Dec 13 `50.mir` F1 fix) failed `load_sources` on `src/compiler/70.backend/backend/simple_core_runtime_archive.spl:3` (`unresolved import 'compiler.linker.archive_parser'`).
+- **Decision:** Kept `TODO-F1-WA-REMOVE` intact in `src/compiler/80.driver/driver_source_parse_selected.spl`, and kept BE1 `verification_pending` and Todo `1227` `blocked` until a rebuilt Stage 3/4 producer carrying the Dec 13 `50.mir` F1 fix lands (BG3/Todo 1235/Todo 1237).

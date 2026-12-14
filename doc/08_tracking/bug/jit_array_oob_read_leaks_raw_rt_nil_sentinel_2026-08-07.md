@@ -4,7 +4,7 @@
 - **Severity:** P2 — wrong text output / missing panic on bare OOB index, no
   crash, no memory-safety issue (`rt_array_get` internally bounds-checks and
   returns cleanly; confirmed 2026-08-07, see Update below)
-- Status: OPEN (P1)
+- Status: FIXED (P1), 2026-12-13
 - Status re-verified 2026-08-17 by source inspection (triage shard 02).
   Update below)
 - **Affects:** JIT/native lane only, confirmed against the currently-deployed
@@ -421,3 +421,27 @@ Still NOT fixed by this change, and explicitly not claimed:
   check cannot be added there without also making `.get()` panic. Separate fix.
 - `max`/`min` keep the bare element type; they are optional too but were not on
   the measured collision path.
+
+### 2026-12-13 · Direct Cranelift regression coverage
+
+`src/compiler_rust/compiler/tests/array_bounds_jit.rs` verifies that a bare
+read at index 9 exits with status 1 and reports the length of 3. Valid and
+negative indices still return the integer 3. Typed interpolation previously
+printed a boxed enum address inside Some for both hits and misses. The
+renderer now prints `Option::None` for misses and `Option::Some(3)` for a
+hit containing 3. The missing value also selects the fallback through `??`.
+Keep this issue open for the CLI fixture, which expects the interpreter's
+plain `nil` and `3` spellings. The direct tests cover the typed renderer.
+
+### 2026-12-13 · Original fixture passes on both compiler library engines
+
+Direct array get and at interpolation now unwraps the outer option while
+keeping its payload tagged. The fixture prints `miss=nil`, `inbounds_get=3`
+and `inbounds_idx=3` before the bounds error for index 9 in a three-element
+array. The typed option control still renders Some and None.
+
+The shell guard passed with a local driver linked to the interpreter and
+Cranelift libraries. It rejected timeout, success, a leaked 3 and an option
+wrapper in the miss row. The direct JIT subprocess test checks the original
+fixture and exit code 1. Both SSpec files parsed. A deployed CLI and the
+broader collision-class SSpec were not run.

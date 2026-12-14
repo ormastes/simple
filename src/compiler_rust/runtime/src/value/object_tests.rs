@@ -843,3 +843,141 @@ fn float_release_fresh_frees_once_and_refuses_non_float() {
     assert_eq!(rt_float_release_fresh(e), 0, "non-float heap object is refused");
     assert_eq!(rt_enum_release_fresh(e), 1);
 }
+
+/// Todo 1124: a float box made while a transient scope is live gets no
+/// ownership token (its scope may free it and the address be reused).
+#[test]
+fn float_unscoped_token_is_zero_for_a_scoped_box() {
+    use super::rt_float_unscoped_token;
+    use crate::value::{rt_transient_array_scope_begin, rt_transient_array_scope_end};
+    let f = RuntimeValue::from_float(0.25);
+    assert_eq!(rt_float_unscoped_token(f).to_raw(), f.to_raw());
+    assert_eq!(rt_float_unscoped_token(RuntimeValue::from_int(3)).to_raw(), 0);
+    assert!(rt_transient_array_scope_begin());
+    assert_eq!(rt_float_unscoped_token(f).to_raw(), f.to_raw(), "an unrelated scope does not own f");
+    let scoped = RuntimeValue::from_float(0.5);
+    let token = rt_float_unscoped_token(scoped);
+    assert!(rt_transient_array_scope_end());
+    assert_eq!(token.to_raw(), 0, "a scope-owned box has no token");
+    assert_eq!(rt_float_release_fresh(token), 0);
+    assert_eq!(rt_float_release_fresh(rt_float_unscoped_token(f)), 1);
+}
+
+#[test]
+fn closure_text_borrow_checks_arity_and_keeps_float_facts_and_captures() {
+    use super::{rt_closure_borrows_text, rt_closure_boundary_facts, rt_closure_free, rt_closure_new_text_borrow, rt_closure_set_boundary_facts};
+    let ordinary = rt_closure_new(std::ptr::null(), 1);
+    let marked = rt_closure_new_text_borrow(std::ptr::null(), 1, 0x1802);
+    assert_eq!(rt_closure_borrows_text(ordinary, 0x1802), 0);
+    assert_eq!(rt_closure_borrows_text(marked, 0x1002), 0);
+    assert_eq!(rt_closure_borrows_text(marked, 0x1801), 0);
+    assert!(rt_closure_set_capture(marked, 0, RuntimeValue::from_int(6)));
+    rt_closure_set_boundary_facts(marked, 0x9803);
+    assert_eq!(rt_closure_boundary_facts(marked), 0x9803);
+    assert_eq!(rt_closure_borrows_text(marked, 0x1802), 1);
+    assert_eq!(rt_closure_get_capture(marked, 0).as_int(), 6);
+    rt_closure_free(marked);
+    rt_closure_free(ordinary);
+}
+
+#[test]
+fn closure_boundary_facts_round_trip_and_default_zero() {
+    use super::{rt_closure_boundary_facts, rt_closure_set_boundary_facts};
+    let closure = rt_closure_new(test_closure_func as *const u8, 1);
+    assert_eq!(rt_closure_boundary_facts(closure), 0, "a new closure carries no facts");
+    assert_eq!(rt_closure_set_boundary_facts(closure, 0x9803), 1);
+    assert_eq!(rt_closure_boundary_facts(closure), 0x9803);
+    assert_eq!(rt_closure_func_ptr(closure), test_closure_func as *const u8, "the entry is untouched");
+    // Only the 16-bit word is kept.
+    assert_eq!(rt_closure_set_boundary_facts(closure, 0x1_0001), 1);
+    assert_eq!(rt_closure_boundary_facts(closure), 1);
+    // Not a closure: refused, answers 0.
+    assert_eq!(rt_closure_set_boundary_facts(RuntimeValue::from_int(5), 0x9803), 0);
+    assert_eq!(rt_closure_boundary_facts(RuntimeValue::from_int(5)), 0);
+    assert_eq!(rt_closure_boundary_facts(RuntimeValue::from_float(0.25)), 0);
+}
+
+#[test]
+fn closure_release_fresh_frees_only_an_unpinned_registered_closure() {
+    use super::{rt_closure_release, rt_closure_release_fresh, rt_closure_retain};
+    let closure = rt_closure_new(test_closure_func as *const u8, 2);
+    assert_eq!(rt_closure_release_fresh(closure), 1);
+    // Unregistered by the first release (the live count is process-wide and
+    // other tests run in parallel, so the registry refusal is the witness).
+    assert_eq!(rt_closure_release_fresh(closure), 0, "a second release is refused");
+    // A pinned closure belongs to its consumer.
+    let pinned = rt_closure_new(test_closure_func as *const u8, 0);
+    assert_eq!(rt_closure_retain(pinned), 1);
+    assert_eq!(rt_closure_release_fresh(pinned), 0);
+    assert_eq!(rt_closure_func_ptr(pinned), test_closure_func as *const u8, "still alive");
+    rt_closure_release(pinned);
+    // Not a closure: refused.
+    assert_eq!(rt_closure_release_fresh(RuntimeValue::from_int(5)), 0);
+    assert_eq!(rt_closure_release_fresh(RuntimeValue::from_float(0.5)), 0);
+}
+
+#[test]
+fn closure_unscoped_answers_zero_for_a_scope_owned_closure() {
+    use super::rt_closure_unscoped;
+    use crate::value::collections::{rt_transient_array_scope_begin, rt_transient_array_scope_end};
+    let free = rt_closure_new(test_closure_func as *const u8, 0);
+    assert_eq!(rt_closure_unscoped(free), 1);
+    assert!(rt_transient_array_scope_begin());
+    let scoped = rt_closure_new(test_closure_func as *const u8, 0);
+    assert_eq!(rt_closure_unscoped(scoped), 0, "the scope owns it and frees it at its end");
+    assert!(rt_transient_array_scope_end());
+    assert_eq!(rt_closure_unscoped(RuntimeValue::from_int(3)), 0);
+}
+
+#[test]
+fn option_release_local_reclaims_wide_int_and_uint_payload_boxes() {
+    use super::{rt_option_release_local, rt_option_some, HeapObjectType};
+
+    let wide_i = RuntimeValue::from_int((1i64 << 62) + 7);
+    assert_eq!(wide_i.heap_type(), Some(HeapObjectType::Int));
+    let opt_i = rt_option_some(wide_i);
+    assert_eq!(opt_i.heap_type(), Some(HeapObjectType::Enum));
+    assert_eq!(rt_option_release_local(opt_i), 1);
+    assert_eq!(opt_i.heap_type(), None);
+    assert_eq!(wide_i.heap_type(), None);
+    assert_eq!(rt_option_release_local(opt_i), 0);
+
+    let wide_u = RuntimeValue::from_u64(42u64);
+    assert_eq!(wide_u.heap_type(), Some(HeapObjectType::UInt));
+    let opt_u = rt_option_some(wide_u);
+    assert_eq!(opt_u.heap_type(), Some(HeapObjectType::Enum));
+    assert_eq!(rt_option_release_local(opt_u), 1);
+    assert_eq!(opt_u.heap_type(), None);
+    assert_eq!(wide_u.heap_type(), None);
+    assert_eq!(rt_option_release_local(opt_u), 0);
+}
+
+#[test]
+fn raw_f64_option_flag_formats_and_boxes_for_any() {
+    use super::{
+        rt_box_tagged_option_for_any, rt_enum_id, rt_option_float_bits, rt_option_float_pack, rt_option_float_tag,
+        rt_option_float_tagged, rt_option_release_local, OPTION_ENUM_ID, RT_ENUM_FLAG_RAW_F64_PAYLOAD,
+    };
+    use crate::value::collections::rt_string_data;
+    use crate::value::sffi::io_print::{rt_opt_value_to_string, rt_value_to_string};
+
+    let packed = rt_option_float_pack(RuntimeValue::from_raw(0), 1, 1.5);
+    assert_eq!(rt_enum_id(packed), OPTION_ENUM_ID as i64);
+    let ptr = packed.as_heap_ptr() as *const super::RuntimeEnum;
+    assert_ne!(unsafe { (*ptr).header.reserved } & RT_ENUM_FLAG_RAW_F64_PAYLOAD, 0);
+    assert_eq!(rt_option_float_tag(packed), 1);
+    assert_eq!(rt_option_float_bits(packed) as u64, 1.5_f64.to_bits());
+    assert_eq!(rt_option_float_tagged(packed).as_float(), 1.5);
+
+    let to_str = |s: RuntimeValue| unsafe {
+        let len = crate::value::collections::rt_string_len(s).max(0) as usize;
+        let bytes = std::slice::from_raw_parts(rt_string_data(s), len);
+        std::str::from_utf8(bytes).unwrap().to_owned()
+    };
+    assert_eq!(to_str(rt_value_to_string(packed)), "Option::Some(1.5)");
+    assert_eq!(to_str(rt_opt_value_to_string(packed)), "Option::Some(1.5)");
+    let boxed_for_any = rt_box_tagged_option_for_any(packed);
+    assert_eq!(to_str(rt_value_to_string(boxed_for_any)), "Option::Some(1.5)");
+    assert_eq!(rt_option_release_local(packed), 1);
+    assert_eq!(rt_option_release_local(boxed_for_any), 1);
+}

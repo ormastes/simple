@@ -1,0 +1,81 @@
+"""Offline experiment tracking. Each run owns an append-only SDN event stream."""
+
+use std.io_runtime.{time_now_unix_micros, getpid}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_append}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+struct Artifact:
+    name: text
+    type: text
+    description: text
+    metadata: Dict<text, text>
+
+fn set_mode(mode: text):
+    if mode != "offline":
+        panic("ML tracking supports only offline mode")
+
+fn _numbers(values: Dict<text, f64>) -> SdnValue:
+    var fields: Dict<text, SdnValue> = {}
+    for key in values.keys():
+        fields[key] = SdnValue.Float(values[key])
+    SdnValue.Dict(fields)
+
+fn _event(fields: Dict<text, SdnValue>) -> text:
+    sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+class Run:
+    id: text
+    project: text
+    name: text
+    path: text
+    start_time: i64
+    end_time: i64?
+
+    me log(metrics: Dict<text, f64>, step: i64) -> bool:
+        if self.end_time.?:
+            return false
+        file_append(self.path, _event({"step": SdnValue.Int(step), "metrics": _numbers(metrics)}))
+
+    me log_artifact(artifact: Artifact) -> bool:
+        if self.end_time.?:
+            return false
+        var metadata: Dict<text, SdnValue> = {}
+        for key in artifact.metadata.keys():
+            metadata[key] = SdnValue.String(artifact.metadata[key])
+        val record = _event({
+            "artifact": SdnValue.String(artifact.name),
+            "type": SdnValue.String(artifact.type),
+            "description": SdnValue.String(artifact.description),
+            "metadata": SdnValue.Dict(metadata)
+        })
+        file_append(self.path, record)
+
+    me finish() -> bool:
+        if self.end_time.?:
+            return true
+        val now = time_now_unix_micros()
+        if not file_append(self.path, _event({"end_time": SdnValue.Int(now)})):
+            return false
+        self.end_time = Some(now)
+        true
+
+fn run(project: text, name: text, config: Dict<text, f64>, tags: [text]) -> Run:
+    val start = time_now_unix_micros()
+    val id = "{getpid()}-{start}"
+    val path = ".simple/runs/{id}.sdnstream"
+    var labels: [SdnValue] = []
+    for tag in tags:
+        labels.push(SdnValue.String(tag))
+    val header = _event({
+        "project": SdnValue.String(project),
+        "name": SdnValue.String(name),
+        "config": _numbers(config),
+        "tags": SdnValue.Array(labels),
+        "start_time": SdnValue.Int(start)
+    })
+    dir_create_all(".simple/runs")
+    if not file_create_exclusive(path, header):
+        panic("Could not create tracking run {path}")
+    Run(id: id, project: project, name: name, path: path, start_time: start, end_time: None)

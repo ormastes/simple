@@ -1,0 +1,41 @@
+# Purpose and audience: executable specification evidence for compiler HIR engineers.
+# @req REQ-SSPEC-UNIT
+"""
+# Stale-Arity Enum Pattern (Pure Lane Prevention)
+
+**Bug:** seed_stale_arity_enum_pattern_silently_unmatched_2026-12-11 (P1)
+**Ruling:** Fable 2026-12-11 item 12.
+
+## Overview
+
+Prevention half of the close evidence: the pure HIR lowering
+(`expression_components.spl`) must keep rejecting an enum pattern whose slot
+count differs from the declared variant, so the lanes stay in agreement. The
+seed reproducer is `stale_arity_enum_pattern_spec.spl`.
+"""
+use std.spec.*
+use std.spec.step
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.frontend.parser_types_expr.{Pattern, PatternKind, EnumPatternPayload}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolKind}
+use compiler.hir.hir_lowering.types.{HirLowering, HirDeclaredPatternEnumSlots}
+use compiler.hir.hir_lowering._Expressions.expression_components.*
+
+describe "stale-arity enum pattern (pure HIR)":
+    it "is rejected by the pure HIR lowering as well":
+        # @req REQ-SSPEC-UNIT
+        step("pure lane: 3 positional slots against a 4-slot tuple declaration")
+        var hir = HirLowering.with_filename("stale_arity_pure")
+        val span = Span.empty()
+        val owner = hir.symbols.define("St", SymbolKind.Enum, nil, span, Visibility.Public, false, nil)
+        val int_type = HirType(kind: HirTypeKind.Int(64, true), span: span)
+        val text_type = HirType(kind: HirTypeKind.Str, span: span)
+        hir.declared_pattern_enum_slots["{owner.id}:Let"] = HirDeclaredPatternEnumSlots(tuple_types: [int_type, text_type, int_type, int_type], field_names: [], field_types: [], is_struct: false)
+        val name = Pattern(kind: PatternKind.Binding("name", false), span: span)
+        val wild = Pattern(kind: PatternKind.Wildcard, span: span)
+        val input = Pattern(kind: PatternKind.Enum("St", "Let", Some(EnumPatternPayload.Tuple([name, wild, wild]))), span: span)
+        val subject = HirType(kind: HirTypeKind.Named(owner, []), span: span)
+        hir.lower_match_pattern(input, Some(subject))
+        expect(hir.errors.len()).to_equal(1)
+        expect(hir.errors[0].message).to_contain("enum pattern payload arity differs")

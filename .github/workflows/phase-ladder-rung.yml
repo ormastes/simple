@@ -38,7 +38,7 @@ jobs:
     name: rung ${{ inputs.rung }} ${{ matrix.platform }}
     if: inputs.lanes != 'freebsd-x86_64'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 340
+    timeout-minutes: 360
     # Whole-platform CI tier policy (config/ci_platform_tiers.sdn):
     # Stable (blocking): linux-x86_64, linux-aarch64, darwin-arm64,
     # windows-x86_64, windows-x86_64-msvc.
@@ -68,13 +68,13 @@ jobs:
               case "${{ matrix.platform }}" in
                 linux-*)
                   # Start before checkout and tool setup. Reserve the last
-                  # 20 minutes of the 340-minute job for diagnostic retention.
+                  # 18 minutes of the 360-minute job for diagnostic retention.
                   read -r uptime _ </proc/uptime
-                  echo "linux_build_deadline=$((${uptime%%.*} + 320 * 60))" >> "$GITHUB_OUTPUT"
+                  echo "linux_build_deadline=$((${uptime%%.*} + 342 * 60))" >> "$GITHUB_OUTPUT"
                   ;;
                 windows-*)
                   # Use the same monotonic clock as the native telemetry wrapper.
-                  deadline=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f", 1000 * clock_gettime(CLOCK_MONOTONIC) + 320 * 60000')
+                  deadline=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f", 1000 * clock_gettime(CLOCK_MONOTONIC) + 342 * 60000')
                   echo "windows_build_deadline_ms=$deadline" >> "$GITHUB_OUTPUT"
                   ;;
               esac
@@ -198,10 +198,15 @@ jobs:
           for f in /etc/apt/sources.list.d/ubuntu.sources; do
             [ -f "$f" ] && sudo sed -i '/^Types: deb$/a Architectures: amd64' "$f"
           done
-          printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: %s %s-updates\nComponents: main universe\nArchitectures: riscv64\n' \
-            "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/riscv64-ports.sources
+          printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: %s %s-updates %s-security\nComponents: main universe\nArchitectures: riscv64\n' \
+            "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/riscv64-ports.sources
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libsqlite3-dev:riscv64 zlib1g-dev:riscv64 libzstd-dev:riscv64 libncurses-dev:riscv64
+          # Best effort: ports.ubuntu.com can lag the amd64 archive on
+          # Multi-Arch: same libs (libgcc-s1/libstdc++6 ~24.04.1 vs ~24.04.2,
+          # run 49097619134), which makes this unsatisfiable. Linking and the
+          # qemu guest use cross-arch-bootstrap.shs's rootless deb sysroot.
+          sudo apt-get install -y -qq libsqlite3-dev:riscv64 zlib1g-dev:riscv64 libzstd-dev:riscv64 libncurses-dev:riscv64 ||
+            echo "::warning::riscv64 multi-arch dev libs unavailable (ports skew); using the rootless deb sysroot"
       - name: Build tools (linux-x86_64, linux-aarch64)
         if: steps.sel.outputs.on == 'true' && (matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64')
         run: |
@@ -658,9 +663,11 @@ jobs:
               fi
               ;;
           esac
-          find build/ladder/cache -type d -name owner_picks -prune -exec rm -rf {} + 2>/dev/null || true
-          find build/ladder/cache -type d \( -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' \) -prune -exec rm -rf {} + 2>/dev/null || true
-          find build/ladder/cache -type f \( -name '*.tmp' -o -name '*.tmp.*' -o -name 'candidate-*.receipt' \) -delete 2>/dev/null || true
+          find build/ladder/cache -depth \
+            \( -name '.native-build-leases' -o -name '*.lock' -o -name owner_picks \
+               -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' \
+               -o -name '*.tmp' -o -name '*.tmp.*' -o -name 'candidate-*.receipt' \) \
+            -exec rm -rf -- {} + 2>/dev/null || true
           # Keep only the highest active phase cache dir to avoid repo cache bloat.
           if [ -d build/ladder/cache/phase4 ]; then
             rm -rf build/ladder/cache/seed-phase1 build/ladder/cache/phase2 build/ladder/cache/phase3

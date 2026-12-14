@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 Date: 2026-08-12
-Status: wait-verify (2026-12-08 ARM64 Linux audit: SkiaVulkanBackend rename, sample_host_mirror, and JIT fixtures confirmed in tree; gated on 8K 7680x4320 + SIMPLE_JIT_STRICT=1 verification and 2 distinct passing .spl specs)
+Status: FIXED (2026-12-09 on Linux aarch64 NVIDIA GB10 — `SIMPLE_JIT_STRICT=1` `jit_class_u32_array_retained_read`, `jit_vulkan_host_mirror_64_row_sample`, and `bench_vulkan_8k_retained_damage.spl` 7680x4320 200 frames PASS `p50=1.88ms p95=2.34ms sampled_parity=true`; `vulkan_sample_host_mirror_retained_spec.spl` 1/1 PASS and `vulkan_backend_spec.spl` 14/14 PASS)
 
 ## Status
 

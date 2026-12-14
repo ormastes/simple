@@ -2,14 +2,53 @@
 
 use std.skia.feature.glyph.ot_parser.OtFont
 use std.skia.feature.glyph.ot_parser_cmap.cmap_glyph_id
-use std.skia.feature.glyph.ot_parser_layout.{LayoutLookupPlan,
+use std.skia.feature.glyph.ot_parser_layout.{GsubLookup, GposLookup, LayoutLookupPlan,
     parse_gsub_skeleton, parse_gpos_skeleton, select_gsub_lookup_plan, select_gpos_lookup_plan}
 use std.skia.feature.shaper.selected_complex.{selected_bounded_hmtx, selected_units_per_em}
 use std.skia.feature.shaper.ot_layout_context.{LayoutGlyphRecord, LayoutApplyResult}
 use std.skia.feature.shaper.ot_layout_apply.{layout_validate_gsub_activations,
-    layout_apply_gsub_activations}
-use std.skia.feature.shaper.ot_layout_gpos.{gpos_validate, gpos_apply_directed}
+    layout_apply_gsub_activations, layout_apply_gsub_activations_prevalidated}
+use std.skia.feature.shaper.ot_layout_gpos.{gpos_validate, gpos_apply_directed, gpos_apply_directed_prevalidated}
 use std.skia.feature.shaper.indic_dev2.{indic_dev2_substitute}
+
+var _cached_ot_blob_len: i64 = -1
+var _cached_ot_table_count: i64 = -1
+var _cached_ot_first_offset: u32 = 0u32
+var _cached_gsub_catalog: [GsubLookup] = []
+var _cached_gsub_catalog_ready: bool = false
+var _cached_gpos_catalog: [GposLookup] = []
+var _cached_gpos_catalog_ready: bool = false
+var _cached_gsub_valid_key: text = ""
+var _cached_gsub_valid_value: bool = false
+
+fn _ot_cache_ensure_font(font: OtFont):
+    val b_len = font.blob.len()
+    val t_len = font.tables.len()
+    val first_off = if t_len > 0: font.tables[0].offset else: 0u32
+    if b_len != _cached_ot_blob_len or t_len != _cached_ot_table_count or first_off != _cached_ot_first_offset:
+        _cached_ot_blob_len = b_len
+        _cached_ot_table_count = t_len
+        _cached_ot_first_offset = first_off
+        _cached_gsub_catalog = []
+        _cached_gsub_catalog_ready = false
+        _cached_gpos_catalog = []
+        _cached_gpos_catalog_ready = false
+        _cached_gsub_valid_key = ""
+        _cached_gsub_valid_value = false
+
+fn _cached_parse_gsub_skeleton(font: OtFont) -> [GsubLookup]:
+    _ot_cache_ensure_font(font)
+    if not _cached_gsub_catalog_ready:
+        _cached_gsub_catalog = parse_gsub_skeleton(font)
+        _cached_gsub_catalog_ready = true
+    _cached_gsub_catalog
+
+fn _cached_parse_gpos_skeleton(font: OtFont) -> [GposLookup]:
+    _ot_cache_ensure_font(font)
+    if not _cached_gpos_catalog_ready:
+        _cached_gpos_catalog = parse_gpos_skeleton(font)
+        _cached_gpos_catalog_ready = true
+    _cached_gpos_catalog
 
 class CanonicalLayoutRun:
     glyphs: [LayoutGlyphRecord]
@@ -238,9 +277,9 @@ fn _resolve_dev2_run(font: OtFont, script: u32, gsub_plan: LayoutLookupPlan, gpo
     val advanced = match _recompute(font, shaped, gpos_plan, script, codepoints):
         Some(value): value
         None: return None
-    val gpos_catalog = if gpos_plan.activations.len() == 0: [] else: parse_gpos_skeleton(font)
+    val gpos_catalog = if gpos_plan.activations.len() == 0: [] else: _cached_parse_gpos_skeleton(font)
     val positioned = if gpos_plan.valid and gpos_validate(font, gpos_plan.activations, gpos_catalog, advanced):
-        gpos_apply_directed(font, gpos_plan.activations, gpos_catalog, advanced, false)
+        gpos_apply_directed_prevalidated(font, gpos_plan.activations, gpos_catalog, advanced, false)
     else:
         LayoutApplyResult(glyphs: advanced, complete: false)
     Some(CanonicalLayoutRun(glyphs: _dev2_hide_joiners(font, positioned.glyphs, codepoints), units_per_em: units,
@@ -269,24 +308,36 @@ fn resolve_canonical_layout_run(font: OtFont, script: u32, language: text, codep
     # Catalogs are parsed only when a plan activates lookups: now that real
     # fonts validate, Latin/CJK runs (no default features) would otherwise
     # parse every lookup of the face per run for nothing.
-    val gsub_catalog = if gsub_plan.activations.len() == 0: [] else: parse_gsub_skeleton(font)
-    val gpos_catalog = if gpos_plan.activations.len() == 0: [] else: parse_gpos_skeleton(font)
-    val gsub_valid = (gsub_plan.valid and
-        layout_validate_gsub_activations(font, gsub_plan.activations, gsub_catalog))
+    val gsub_catalog = if gsub_plan.activations.len() == 0: [] else: _cached_parse_gsub_skeleton(font)
+    val gpos_catalog = if gpos_plan.activations.len() == 0: [] else: _cached_parse_gpos_skeleton(font)
+    val gsub_cache_key = if explicit_features.len() == 0:
+        "{_cached_ot_blob_len}:{_cached_ot_table_count}:{_cached_ot_first_offset}:{script}:{defaults.2}:{gsub_plan.activations.len()}"
+    else:
+        ""
+    val gsub_valid = if not gsub_plan.valid:
+        false
+    elif gsub_cache_key != "" and gsub_cache_key == _cached_gsub_valid_key:
+        _cached_gsub_valid_value
+    else:
+        val ok = layout_validate_gsub_activations(font, gsub_plan.activations, gsub_catalog)
+        if gsub_cache_key != "":
+            _cached_gsub_valid_key = gsub_cache_key
+            _cached_gsub_valid_value = ok
+        ok
     val gpos_nominal = match _recompute(font, nominal, gpos_plan, script, codepoints):
         Some(value): value
         None: return None
     val gpos_valid = (gpos_plan.valid and
         gpos_validate(font, gpos_plan.activations, gpos_catalog, gpos_nominal))
     val substituted = if gsub_valid:
-        layout_apply_gsub_activations(font, gsub_plan.activations, gsub_catalog, nominal)
+        layout_apply_gsub_activations_prevalidated(font, gsub_plan.activations, gsub_catalog, nominal)
     else:
         LayoutApplyResult(glyphs: nominal, complete: false)
     val advanced = match _recompute(font, substituted.glyphs, gpos_plan, script, codepoints):
         Some(value): value
         None: return None
     val positioned = if gpos_valid:
-        gpos_apply_directed(font, gpos_plan.activations, gpos_catalog, advanced, script == layout_tag("arab"))
+        gpos_apply_directed_prevalidated(font, gpos_plan.activations, gpos_catalog, advanced, script == layout_tag("arab"))
     else:
         LayoutApplyResult(glyphs: advanced, complete: false)
     val committed = if substituted.complete and positioned.complete: positioned.glyphs else: nominal

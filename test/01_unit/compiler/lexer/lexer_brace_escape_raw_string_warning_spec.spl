@@ -1,0 +1,76 @@
+# CoreLexer W-STR-BRACE-002: a `}}` / `{{` escape in a plain "..." literal
+# collapses to one brace. That is the documented escape
+# (doc/07_guide/quick_reference/syntax_quick_reference.md), but for literal
+# brace payloads (JSON/CSS) it silently drops a brace, so the lexer warns and
+# steers the author to r"..." or """...""". Seed parity:
+# src/compiler_rust/parser/src/lexer/strings.rs BRACE_ESCAPE_WARNING_CODE.
+#
+# Fixtures are built from char codes: written inline, the spec's own `}}`
+# would collapse before CoreLexer ever saw it.
+
+use std.spec.*
+use std.spec.step
+use std.string_core.{char_from_code}
+use compiler.frontend.core.lexer_struct.{
+    CoreLexer,
+    make_core_lexer,
+    core_lexer_next_token,
+    core_lexer_brace_warnings_reset,
+    core_lexer_brace_warnings_drain
+}
+
+fn lex_escape_warnings(source: text) -> [text]:
+    core_lexer_brace_warnings_reset()
+    var lx: CoreLexer = make_core_lexer(source)
+    val r = core_lexer_next_token(lx)
+    lx = r.0
+    val all = core_lexer_brace_warnings_drain()
+    var out: [text] = []
+    for w in all:
+        if w.contains("W-STR-BRACE-002"):
+            out.push(w)
+    out
+
+describe "CoreLexer W-STR-BRACE-002 brace-escape raw-string advisory":
+    it "warns on the doubled closing-brace escape in a plain JSON literal":
+        step("lex the nested JSON literal and expect one W-STR-BRACE-002")
+        val Q = "\""
+        val BS = "\\"
+        val LB = char_from_code(123)
+        val RB = char_from_code(125)
+        val src = Q + LB + BS + Q + "a" + BS + Q + ":" + LB + BS + Q + "b" + BS + Q + ":1" + RB + RB + Q
+        expect(src.contains(RB + RB)).to_equal(true)
+        val warnings = lex_escape_warnings(src)
+        expect(warnings.len()).to_equal(1)
+        expect(warnings[0].contains("`" + RB + RB + "`")).to_equal(true)
+        expect(warnings[0].contains("line 1 column 17")).to_equal(true)
+        expect(warnings[0].contains("r" + Q + "..." + Q)).to_equal(true)
+        expect(warnings[0].contains(Q + Q + Q + "..." + Q + Q + Q)).to_equal(true)
+
+    it "warns once on the doubled opening-brace escape in a plain literal":
+        step("lex single and repeated opening-brace escapes")
+        val Q = "\""
+        val LB = char_from_code(123)
+        val RB = char_from_code(125)
+        val src = Q + "a " + LB + LB + "b" + Q
+        val warnings = lex_escape_warnings(src)
+        expect(warnings.len()).to_equal(1)
+        expect(warnings[0].contains("`" + LB + LB + "`")).to_equal(true)
+        expect(warnings[0].contains("line 1 column 4")).to_equal(true)
+        val many = Q + LB + LB + "x" + RB + RB + " " + LB + LB + "y" + RB + RB + Q
+        expect(lex_escape_warnings(many).len()).to_equal(1)
+
+    it "does not warn for r\"...\", triple-quoted, or interpolation literals":
+        step("raw, triple-quoted, and interpolation literals stay silent")
+        val Q = "\""
+        val BS = "\\"
+        val LB = char_from_code(123)
+        val RB = char_from_code(125)
+        val raw_src = "r" + Q + LB + "a:" + LB + "b:1" + RB + RB + Q
+        expect(lex_escape_warnings(raw_src).len()).to_equal(0)
+        val triple_src = Q + Q + Q + LB + Q + "a" + Q + ":" + LB + Q + "b" + Q + ":1" + RB + RB + Q + Q + Q
+        expect(lex_escape_warnings(triple_src).len()).to_equal(0)
+        val interp_src = Q + LB + "name" + RB + Q
+        expect(lex_escape_warnings(interp_src).len()).to_equal(0)
+        val bs_src = Q + BS + LB + "x" + BS + RB + Q
+        expect(lex_escape_warnings(bs_src).len()).to_equal(0)

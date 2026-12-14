@@ -266,3 +266,33 @@ Status: unchanged — `fix-implemented-verification-pending`. The admitted
 pure-Simple interpreter + native run remains the close-out condition.
 `bug_db.sdn` was not hand-edited (integrity-sealed; update via
 `bin/simple bug-add` once an admitted binary exists).
+
+---
+
+## 2026-12-13 W3-3 verification & root-cause localization (HEAD MIR + core-c-bootstrap)
+
+- Compiler MIR (`src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl:5764-5769`) passes `(tagged_text, tagged_sep, raw_i64_limit)` identically for all 8 cases to `@rt_string_split_limit(ptr, ptr, i64)` (verified in `HEAD` `MirToLlvm` IR via `opt -passes=verify`).
+- Under `/home/yoon/dev/simple/bin/simple run` (Rust seed), all 9/9 cases pass (`"abc".split("", 2)` -> `["a", "bc"]`, `"é✓日".split("", 2)` -> `["é", "✓日"]`).
+- Under `HEAD` `MirLowering` + `MirToLlvm` + `core-c-bootstrap` (`src/runtime/runtime_native.c:8248-8295`) and a direct C probe against `libsimple_rt.a`: **7/8 PASS** (`lit2`, `var2`, `lim1`, `lim0`, `lim_neg`, `missing`, `empty_in`), **empty_sep2 FAIL** (`"abc".split("", 2)` -> `len=1 ["abc"]`, `"é✓日".split("", 2)` -> `len=1 ["é✓日"]`, causing `p8[1]` out-of-bounds abort exit 1).
+- Root cause localized strictly in `src/runtime/runtime_native.c:8267-8277` (C runtime, excluded from pure-Simple campaign scope): `SplArray* parts = rt_array_new(limit);` (line 8268) returns a tagged `RtCoreArray` handle (`| RT_VALUE_TAG_HEAP`), and line 8271 reads `parts->len < limit - 1` directly through the tagged pointer instead of `rt_array_len(...)` / `rt_core_array_ptr(parts)->len`, skipping the loop so only the final `rt_array_push` runs; additionally both `src/runtime/runtime_native.c:8272` and `src/runtime/simple_core/core_string.spl:2453` slice 1 byte per step instead of UTF-8 codepoint width for `d_len == 0`.
+- Shard stays `verification_pending` (blocked on C runtime `src/runtime/runtime_native.c:8271` outside pure-Simple scope).
+
+---
+
+## 2026-12-13 Wave 4 Lane 2 — C native + pure-Simple `core_string.spl` bounded empty-separator UTF-8 fix
+
+- **C native runtime (`src/runtime/runtime_native.c:8322-8356`)**:
+  - Replaced `parts->len < limit - 1` (which dereferenced the tagged `SplArray*` handle directly and exited after 0 iterations) with an integer counter `int64_t taken = 0; while (start < (uint64_t)s_len && taken < limit - 1)`.
+  - Replaced 1-byte `start++` stepping with validated 1..4-byte UTF-8 codepoint width (`0xc2..0xdf` + 1 cont -> 2; `0xe0..0xef` + 2 cont with non-overlong `!(lead == 0xe0 && b1 < 0xa0)` and non-surrogate `!(lead == 0xed && b1 > 0x9f)` -> 3; `0xf0..0xf4` + 3 cont with `!(lead == 0xf0 && b1 < 0x90)` and `!(lead == 0xf4 && b1 > 0x8f)` -> 4; continuation bytes `0x80..0xbf`; else 1), pushing `rt_string_new((const uint8_t*)s_data + start, width)` and remainder `rt_string_new((const uint8_t*)s_data + start, (uint64_t)s_len - start)`.
+- **Pure-Simple core runtime (`src/runtime/simple_core/core_string.spl:2534-2560`)**:
+  - Replaced `while byte_start < len and _sffi_core_string_rt_array_len(result) < limit - 1` (1-byte stepping) with `var taken = 0; while byte_start < len and taken < limit - 1:` advancing by the exact same validated 1..4-byte UTF-8 codepoint width via `_sffi_core_string_spl_load_u8(data, ...) & 255`, pushing `rt_string_new(data + byte_start, width)` and remainder `rt_string_new(data + byte_start, len - byte_start)`.
+- **C runtime verification**:
+  - `clang -std=gnu11 -fsyntax-only -Isrc/runtime -Isrc/runtime/platform src/runtime/runtime_native.c`: exit 0 (`runtime_native.c syntax-only OK`).
+  - `sh scripts/check/check-c-runtime-compiles-push.shs`: `469 compiled clean, 31 skipped for unavailable external dependencies`; `runtime_native.c` compiled clean; 2 pre-existing unrelated test-file failures on this aarch64 host (`src/runtime/test/rt_freestanding_utf8_raw_index_qemu_probe.c` missing `PROBE_LANE_NAME`, `src/runtime/test/simd_x86_qemu_freestanding_test.c` x86 inline asm `=a`/`a`).
+  - Standalone C runtime test compiled with `build-core-c-bootstrap-runtime-capsule.shs` `COMMON_FLAGS` (`-DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1`) linking `runtime_native.o` and core C runtime objects: **13/13 PASS** (`"abc".split("", 2)`, `"abc".split("", 3)`, `"abc".split("", 4)`, `"é✓日".split("", 2)`, `"😀é✓".split("", 2)`, `"".split("", 2)`, `"a:b:c".split(":", 2)`, `limit=1`, `limit=0`, plus invalid/overlong/surrogate UTF-8 1-byte fallbacks).
+- **SSpec verification (`--mode=interpreter`, `SIMPLE_LIB="$WT/src"`)**:
+  - `test/01_unit/compiler/interpreter/text_split_limit_matrix_spec.spl`: **14/14 PASS**
+  - `test/01_unit/compiler/interpreter/nested_string_split_spec.spl`: **5/5 PASS**
+  - `test/01_unit/runtime/core_string_split_limit_utf8_spec.spl`: **5/5 PASS**
+  - `test/01_unit/compiler/mir/text_split_limit_raw_i64_lowering_guard_spec.spl`: **2/2 PASS**
+- **BugDB status**: `fix-implemented-verification-pending` (admitted pure-Simple native stage verification remains pending).

@@ -1,0 +1,114 @@
+#!/bin/sh
+# Contract test (todo 999): the Phase 3 `--dry-run` command text printed by
+# scripts/bootstrap/build-phase3-phase4.shs must equal the argv the live path
+# (run_stage3_step) actually hands to the producer -- including `--go-to-end`
+# under --compile-mode=shard and the position of `--backend-plugin`.
+#
+# The live argv is captured black-box: a fake producer records "$@" and exits
+# non-zero, so no real build runs. The env name is SIMPLE_* because
+# run_guarded_cmd scrubs every other variable before exec. Every build root
+# is a private scratch dir.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+script="$root/scripts/bootstrap/build-phase3-phase4.shs"
+if scratch=$(mktemp -d "${TMPDIR:-/tmp}/p3p4-dryrun-argv.XXXXXX" 2>/dev/null); then
+  :
+else
+  scratch=$(mktemp -d "/tmp/p3p4-dryrun-argv.XXXXXX")
+fi
+scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
+TMPDIR="$scratch"
+export TMPDIR
+trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
+
+checks=0
+failures=0
+
+ok() { checks=$((checks + 1)); }
+fail() {
+  checks=$((checks + 1))
+  failures=$((failures + 1))
+  printf 'FAIL [%s]: %s\n' "$checks" "$1" >&2
+}
+
+mkdir -p "$scratch/rt"
+: > "$scratch/rt/libsimple_runtime.a"
+: > "$scratch/plugin.so"
+fake="$scratch/fake-producer"
+cat > "$fake" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" > "\$SIMPLE_TEST_FAKE_ARGV_OUT"
+exit 7
+EOF
+chmod +x "$fake"
+fake_sha=$(sha256sum "$fake" | cut -d' ' -f1)
+
+case_no=0
+# check_case <phase> <compile-mode> <with-plugin:0|1>
+check_case() {
+  cc_phase=$1
+  cc_mode=$2
+  cc_plugin=$3
+  case_no=$((case_no + 1))
+  cc_dir="$scratch/case$case_no"
+  mkdir -p "$cc_dir"
+  set -- --phase="$cc_phase" --compile-mode="$cc_mode" --non-interactive \
+    --simulate-host=linux-x86_64 --runtime-path="$scratch/rt" --threads=2 \
+    --build-root="$cc_dir/br"
+  if [ "$cc_phase" = p3a ]; then
+    set -- "$@" --p2-bin="$fake"
+    cc_tag=CMD_P3A
+  else
+    set -- "$@" --p3a-bin="$fake" --p3a-sha256="$fake_sha"
+    cc_tag=CMD_P3B
+  fi
+  [ "$cc_plugin" -eq 0 ] || set -- "$@" --backend-plugin="$scratch/plugin.so"
+  cc_label="$cc_phase mode=$cc_mode plugin=$cc_plugin"
+
+  cc_dry_out=$(sh "$script" --dry-run "$@" 2>&1) || {
+    fail "$cc_label: --dry-run failed: $cc_dry_out"
+    return 0
+  }
+  cc_dry=$(printf '%s\n' "$cc_dry_out" | sed -n "s|^$cc_tag: [^ ]* ||p")
+  if [ -z "$cc_dry" ]; then
+    fail "$cc_label: no $cc_tag line in --dry-run output"
+    return 0
+  fi
+
+  SIMPLE_TEST_FAKE_ARGV_OUT="$cc_dir/argv.txt" sh "$script" "$@" >"$cc_dir/live.log" 2>&1 || :
+  if [ ! -s "$cc_dir/argv.txt" ]; then
+    fail "$cc_label: live path never reached the producer: $(tail -3 "$cc_dir/live.log")"
+    return 0
+  fi
+  cc_live=$(tr '\n' ' ' < "$cc_dir/argv.txt" | sed 's/ $//')
+
+  if [ "$cc_dry" = "$cc_live" ]; then
+    ok
+  else
+    fail "$cc_label: dry-run text differs from live argv
+  dry : $cc_dry
+  live: $cc_live"
+  fi
+
+  # Pin the todo 999 symptom explicitly: shard mode routes through --go-to-end.
+  case " $cc_dry " in
+    *" --go-to-end "*) cc_has=1 ;;
+    *) cc_has=0 ;;
+  esac
+  cc_want=0
+  [ "$cc_mode" = shard ] && cc_want=1
+  if [ "$cc_has" -eq "$cc_want" ]; then ok; else fail "$cc_label: --go-to-end in dry-run=$cc_has, expected $cc_want"; fi
+}
+
+check_case p3a file 0
+check_case p3a shard 0
+check_case p3a shard 1
+check_case p3b file 1
+check_case p3b shard 1
+
+if [ "$failures" -ne 0 ]; then
+  printf 'FAIL — %s of %s check(s) failed\n' "$failures" "$checks"
+  exit 1
+fi
+printf 'PASS — %s check(s): dry-run CMD_P3A/CMD_P3B equal the live producer argv\n' "$checks"

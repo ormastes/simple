@@ -1,5 +1,7 @@
 # Showcase lane regressions and toolchain gaps (2026-07-18 verification sweep)
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 Found while re-verifying the 3 showcase apps × standalone/host-WM lanes on
 current main with the deployed `bin/simple` (v1.0.0-beta, self-hosted).
 

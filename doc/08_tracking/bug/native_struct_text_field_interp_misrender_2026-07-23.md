@@ -1,4 +1,6 @@
 # native (entry-closure): struct text fields misrender in string interpolation
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — in-body Resolution section: MIR field projection source fix; staged execution pending
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

@@ -92,10 +92,12 @@ pub(crate) fn non_bool_literal_arg_kind(expr: &Expr) -> Option<&'static str> {
     }
 }
 
-/// Reject a literal non-`bool` argument bound to a `bool`-typed parameter
-/// before any argument is evaluated: a rejected call must not run argument
-/// side effects. Returns `None` when the admission rule does not apply.
-fn reject_bool_literal_arg(expr: &Expr, param: &Parameter) -> Option<CompileError> {
+/// Check declared boolean and narrow-integer parameters before argument evaluation.
+/// A rejected call must not run argument side effects.
+fn reject_typed_literal_arg(expr: &Expr, param: &Parameter) -> Option<CompileError> {
+    if let Some(message) = crate::impl_duplicate_check::integer_literal_range_mismatch(param.ty.as_ref()?, expr) {
+        return Some(CompileError::semantic(message));
+    }
     if !matches!(param.ty.as_ref(), Some(Type::Simple(n)) if n == "bool") {
         return None;
     }
@@ -114,24 +116,69 @@ fn reject_bool_literal_arg(expr: &Expr, param: &Parameter) -> Option<CompileErro
     ))
 }
 
-/// Static bool admission pre-scan (same bug doc as `reject_bool_literal_arg`):
+fn expr_may_have_literal_mismatch(expr: &Expr) -> bool {
+    match expr {
+        Expr::Integer(_)
+        | Expr::TypedInteger(..)
+        | Expr::Float(_)
+        | Expr::TypedFloat(..)
+        | Expr::String(_)
+        | Expr::TypedString(..)
+        | Expr::FString { .. }
+        | Expr::Array(_)
+        | Expr::ArrayRepeat { .. }
+        | Expr::Tuple(_)
+        | Expr::Dict(_)
+        | Expr::Nil => true,
+        Expr::Unary {
+            op: UnaryOp::Neg | UnaryOp::BitNot,
+            operand,
+        } => matches!(non_bool_literal_arg_kind(operand.as_ref()), Some("integer" | "float")),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_may_have_literal_mismatch(then_branch)
+                || else_branch.as_deref().is_some_and(expr_may_have_literal_mismatch)
+        }
+        Expr::Match { arms, .. } => arms.iter().any(|arm| match arm.body.statements.last() {
+            Some(simple_parser::ast::Node::Expression(value)) => expr_may_have_literal_mismatch(value),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+fn param_may_reject_literal(param: &Parameter) -> bool {
+    let Some(ty) = param.ty.as_ref() else {
+        return false;
+    };
+    matches!(ty, Type::Simple(n) if n == "bool") || crate::impl_duplicate_check::has_narrow_integer_payload(ty)
+}
+
+/// Static literal admission pre-scan:
 /// mirror the binding cursor so a literal non-bool argument at a `bool`
 /// parameter is rejected BEFORE any argument is evaluated. Spreads fan out per
 /// element with a statically unknown count, so a call containing one keeps the
 /// pure runtime contract; variadic callees are excluded by the caller.
-pub(crate) fn reject_bool_literal_args(
+pub(crate) fn reject_typed_literal_args(
     args: &[Argument],
     params_to_bind: &[&Parameter],
     named_params: &std::collections::HashSet<&str>,
 ) -> Result<(), CompileError> {
-    if args.iter().any(|a| matches!(a.value, Expr::Spread(_))) {
+    if args.is_empty()
+        || !args.iter().any(|a| expr_may_have_literal_mismatch(&a.value))
+        || !params_to_bind.iter().any(|p| param_may_reject_literal(p))
+        || args.iter().any(|a| matches!(a.value, Expr::Spread(_)))
+    {
         return Ok(());
     }
     let mut admission_idx = 0usize;
     for arg in args {
         if let Some(name) = &arg.name {
             if let Some(param) = params_to_bind.iter().find(|p| &p.name == name) {
-                if let Some(err) = reject_bool_literal_arg(&arg.value, param) {
+                if let Some(err) = reject_typed_literal_arg(&arg.value, param) {
                     return Err(err);
                 }
             }
@@ -144,7 +191,7 @@ pub(crate) fn reject_bool_literal_args(
         let Some(param) = params_to_bind.get(admission_idx) else {
             break;
         };
-        if let Some(err) = reject_bool_literal_arg(&arg.value, param) {
+        if let Some(err) = reject_typed_literal_arg(&arg.value, param) {
             return Err(err);
         }
         admission_idx += 1;
@@ -156,29 +203,44 @@ pub(crate) fn reject_bool_literal_args(
 /// that have a raw `Parameter` slice and AST `Argument` slice without prebuilt
 /// lookup sets. When `skip_self` is `true` (mirroring `SelfMode::SkipSelf`),
 /// any parameter named `self` is excluded from positional/named admission.
-pub(crate) fn reject_bool_literal_args_with_self(
+pub(crate) fn reject_typed_literal_args_with_self(
     params: &[Parameter],
     args: &[Argument],
     skip_self: bool,
 ) -> Result<(), CompileError> {
-    if args.is_empty() || args.iter().any(|a| matches!(a.value, Expr::Spread(_))) {
+    if args.is_empty()
+        || !args.iter().any(|a| expr_may_have_literal_mismatch(&a.value))
+        || args.iter().any(|a| matches!(a.value, Expr::Spread(_)))
+    {
+        return Ok(());
+    }
+    let mut has_candidate_param = false;
+    for param in params {
+        if skip_self && param.name == METHOD_SELF {
+            continue;
+        }
+        if param.variadic {
+            return Ok(());
+        }
+        if param_may_reject_literal(param) {
+            has_candidate_param = true;
+        }
+    }
+    if !has_candidate_param {
         return Ok(());
     }
     let params_to_bind: Vec<&Parameter> = params
         .iter()
         .filter(|p| !(skip_self && p.name == METHOD_SELF))
         .collect();
-    if params_to_bind.iter().any(|p| p.variadic) {
-        return Ok(());
-    }
     let named_params: std::collections::HashSet<&str> = args.iter().filter_map(|a| a.name.as_deref()).collect();
-    reject_bool_literal_args(args, &params_to_bind, &named_params)
+    reject_typed_literal_args(args, &params_to_bind, &named_params)
 }
 
 /// Convenience wrapper for pre-evaluated / static / UFCS call sites that have
 /// a raw `Parameter` slice and AST `Argument` slice without prebuilt lookup sets.
-pub(crate) fn reject_bool_literal_args_for_slice(params: &[Parameter], args: &[Argument]) -> Result<(), CompileError> {
-    reject_bool_literal_args_with_self(params, args, false)
+pub(crate) fn reject_typed_literal_args_for_slice(params: &[Parameter], args: &[Argument]) -> Result<(), CompileError> {
+    reject_typed_literal_args_with_self(params, args, false)
 }
 
 // Value-type (struct) arguments are passed by copy. Until 2026-08-21 every
@@ -500,7 +562,7 @@ fn bind_args_impl(
     let mut variadic_values = Vec::new();
 
     if variadic_param_idx.is_none() {
-        reject_bool_literal_args(args, &params_to_bind, &named_params)?;
+        reject_typed_literal_args(args, &params_to_bind, &named_params)?;
     }
 
     let coerce_param = |value: Value, ty: Option<&Type>| -> Value {
@@ -637,6 +699,21 @@ fn bind_args_impl(
             }
         } else {
             // Normal argument (not spread)
+            // A literal argument inherits its parameter's element type before
+            // evaluation. Once integer elements have widened, a later [any]
+            // parameter binding cannot recover their original tags.
+            let _array_target = if matches!(arg.value, Expr::Array(_) | Expr::ArrayRepeat { .. }) {
+                let param = if let Some(name) = &arg.name {
+                    params_to_bind.iter().copied().find(|p| &p.name == name)
+                } else {
+                    params_to_bind.iter().skip(positional_idx).copied().find(|p| !named_params.contains(p.name.as_str()))
+                };
+                param.and_then(|p| p.ty.as_ref())
+                    .filter(|ty| matches!(ty, Type::Array { .. }))
+                    .map(|ty| crate::interpreter::push_expected_target_type(Some(ty.clone())))
+            } else {
+                None
+            };
             let val = match places.as_deref_mut() {
                 Some(places) => {
                     let (val, place) = super::function_exec::evaluate_argument_with_place(
@@ -985,7 +1062,7 @@ pub(crate) fn bind_args_with_values_named(
             && !arg_exprs.iter().any(|a| matches!(a.value, Expr::Spread(_)))
         {
             for (param, arg) in params.iter().filter(is_bindable).zip(arg_exprs.iter()) {
-                if let Some(err) = reject_bool_literal_arg(&arg.value, param) {
+                if let Some(err) = reject_typed_literal_arg(&arg.value, param) {
                     return Err(err);
                 }
             }
@@ -1017,7 +1094,7 @@ pub(crate) fn bind_args_with_values_named(
         let named_params: std::collections::HashSet<&str> =
             arg_exprs.iter().filter_map(|a| a.name.as_deref()).collect();
         if variadic_idx.is_none() && !arg_exprs.is_empty() && arg_exprs.len() == args.len() {
-            reject_bool_literal_args(arg_exprs, &params_to_bind, &named_params)?;
+            reject_typed_literal_args(arg_exprs, &params_to_bind, &named_params)?;
         }
         let mut positional_idx = 0usize;
         for (idx, value) in args.iter().enumerate() {
@@ -1226,5 +1303,63 @@ mod scalar_array_param_tests {
             }
             other => panic!("pts became {other:?}"),
         }
+    }
+
+    fn parse_call_args(call_src: &str) -> Vec<Argument> {
+        let parsed = simple_parser::Parser::new(call_src).parse().expect("fixture");
+        match parsed.items.first() {
+            Some(simple_parser::ast::Node::Expression(Expr::Call { args, .. })) => args.clone(),
+            other => panic!("expected call expr in `{call_src}`, got {other:?}"),
+        }
+    }
+
+    fn parse_expr_arg(expr_src: &str) -> Vec<Argument> {
+        let src = format!("val _v = {expr_src}\n");
+        let parsed = simple_parser::Parser::new(&src).parse().expect("expr fixture");
+        let Some(simple_parser::ast::Node::Let(let_stmt)) = parsed.items.first() else {
+            panic!("expected let stmt for `{expr_src}`");
+        };
+        vec![Argument {
+            name: None,
+            value: let_stmt.value.clone().expect("initializer"),
+            span: Span::new(0, 0, 1, 1),
+            label: None,
+        }]
+    }
+
+    #[test]
+    fn literal_precheck_covers_unary_if_match_and_skips_non_literals() {
+        let non_lit = parse_call_args("f(x, true, g(1))");
+        assert!(!non_lit.iter().any(|a| expr_may_have_literal_mismatch(&a.value)));
+
+        for src in ["f(1)", "f(-1)", "f(~0)", "f(\"hi\")", "f([1])", "f(nil)"] {
+            let args = parse_call_args(src);
+            assert!(
+                expr_may_have_literal_mismatch(&args[0].value),
+                "expected precheck true for `{src}`"
+            );
+        }
+        let if_args = parse_call_args("f(if cond: 300 else: x)");
+        assert!(expr_may_have_literal_mismatch(&if_args[0].value));
+        let match_args = parse_expr_arg("match z:\n    case 1:\n        300");
+        assert!(expr_may_have_literal_mismatch(&match_args[0].value));
+
+        let plain_params = vec![
+            param("self", Some(Type::Simple("bool".into()))),
+            param("n", Some(Type::Simple("i64".into()))),
+            param("s", Some(Type::Simple("text".into()))),
+        ];
+        assert!(reject_typed_literal_args_with_self(&plain_params, &parse_call_args("f(1, \"ok\")"), true).is_ok());
+
+        let bool_params = vec![param("flag", Some(Type::Simple("bool".into())))];
+        assert!(reject_typed_literal_args_with_self(&bool_params, &parse_call_args("f(1)"), false).is_err());
+        assert!(reject_typed_literal_args_with_self(&bool_params, &parse_call_args("f(-1)"), false).is_err());
+        assert!(reject_typed_literal_args_with_self(&bool_params, &parse_call_args("f(true)"), false).is_ok());
+
+        let u8_params = vec![param("byte", Some(Type::Simple("u8".into())))];
+        assert!(reject_typed_literal_args_with_self(&u8_params, &parse_call_args("f(255)"), false).is_ok());
+        assert!(reject_typed_literal_args_with_self(&u8_params, &parse_call_args("f(300)"), false).is_err());
+        assert!(reject_typed_literal_args_with_self(&u8_params, &if_args, false).is_err());
+        assert!(reject_typed_literal_args_with_self(&u8_params, &match_args, false).is_err());
     }
 }

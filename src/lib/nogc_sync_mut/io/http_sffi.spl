@@ -1,8 +1,6 @@
 #!/usr/bin/env simple
-# HTTP Client/Server SFFI Wrapper
-#
-# SFFI pattern for HTTP client and server functionality.
-# Provides REST API client, HTTP server, and WebSocket support.
+# Public HTTP and WebSocket compatibility surface.
+# Client-only library callers import http_client_core or http_get_core.
 #
 # Documentation:
 # - reqwest (client): https://docs.rs/reqwest/
@@ -16,7 +14,7 @@
 # --- HTTP Client ---
 
 export use std.nogc_sync_mut.io.http_client_types.{HttpMethod, HttpStatus, HttpResponse, method_to_string, status_to_code, code_to_status, make_http_response}
-export use std.nogc_sync_mut.io.http_client_core.{rt_http_request, rt_http_request_v2, rt_http_download, http_request_raw, http_request_raw_timeout, http_request_v2_raw, http_get, http_post, http_post_form, http_put, http_delete, http_patch, http_head, http_request, http_download, http_get_json, http_post_json, http_is_success, http_is_redirect, http_is_client_error, http_is_server_error, url_encode, url_decode}
+export use std.nogc_sync_mut.io.http_client_core.{rt_http_request, rt_http_request_v2, rt_http_download, http_request_raw, http_request_raw_timeout, http_request_v2_raw, http_get, http_post, http_post_form, http_put, http_delete, http_patch, http_head, http_request, http_download, http_get_json, http_post_json, http_is_success, http_is_redirect, http_is_client_error, http_is_server_error, url_encode, url_decode, rt_http_upload, rt_http_client_set_header, http_client_default_headers, http_client_forget_headers}
 
 
 export use std.nogc_sync_mut.io.http_get_core.{rt_http_get}
@@ -49,18 +47,16 @@ extern fn rt_http_client_request(
 @unsafe(reason: "invalidates a generation-encoded client handle; contract: total update, no result", capabilities: [ffi])
 extern fn rt_http_client_destroy(client: i64)
 
-# --- HTTP Server / upload / client headers: pure Simple (http_server_core) ---
-
-export use std.nogc_sync_mut.io.http_server_core.{rt_http_upload, rt_http_client_set_header, http_client_default_headers, http_client_forget_headers, rt_http_server_create, rt_http_server_route, rt_http_server_static, rt_http_server_start, rt_http_server_stop, rt_http_server_destroy, HTTP_SERVER_ECHO_HANDLER}
-
-# --- Request/Response Handling ---
-
-
-
-# --- WebSocket (Optional) ---
-
-# Implemented in pure Simple over the sync TCP stream (RFC 6455 client).
-export use std.nogc_sync_mut.io.ws_client_core.{rt_ws_connect, rt_ws_send, rt_ws_receive, rt_ws_close}
+export use std.nogc_sync_mut.io.http_server_core.{
+    HttpServer, HTTP_SERVER_ECHO_HANDLER, http_server_new, http_server_route,
+    http_server_static, http_server_start, http_server_stop, http_server_destroy,
+    rt_http_server_create, rt_http_server_route, rt_http_server_static,
+    rt_http_server_start, rt_http_server_stop, rt_http_server_destroy
+}
+export use std.nogc_sync_mut.io.ws_client_core.{
+    WebSocket, ws_connect, ws_send, ws_send_handle, ws_receive, ws_close,
+    rt_ws_connect, rt_ws_send, rt_ws_receive, rt_ws_close
+}
 
 # --- Utilities ---
 
@@ -76,15 +72,6 @@ extern fn rt_http_url_decode(text: text) -> text
 # --- Core Types ---
 
 struct HttpClient:
-    handle: i64
-    is_valid: bool
-
-struct HttpServer:
-    handle: i64
-    port: i64
-    is_valid: bool
-
-struct WebSocket:
     handle: i64
     is_valid: bool
 
@@ -158,110 +145,6 @@ fn http_client_destroy(client: HttpClient):
         unsafe(capabilities: [ffi]):
             rt_http_client_destroy(client.handle)
 
-# --- HTTP Server Functions ---
-
-fn http_server_new(port: i64) -> HttpServer:
-    """
-    Create HTTP server on specified port.
-
-    Example:
-        val server = http_server_new(8080)
-        http_server_route(server, "GET", "/", "handle_index")
-        http_server_start(server)
-    """
-    val handle = unsafe(capabilities: [ffi]):
-        rt_http_server_create(port)
-    HttpServer(handle: handle, port: port, is_valid: handle > 0)
-
-# reason: positional io http_sffi API
-fn http_server_route(server: HttpServer, method: text, path: text, handler: text) -> bool:
-    """
-    Register route handler.
-    Handler is the literal response body; the reserved handler `@echo`
-    (HTTP_SERVER_ECHO_HANDLER) answers with the raw request head and body.
-    """
-    if not server.is_valid:
-        false
-    else:
-        unsafe(capabilities: [ffi]):
-            rt_http_server_route(server.handle, method, path, handler)
-
-# reason: positional io http_sffi API
-fn http_server_static(server: HttpServer, path: text, dir: text) -> bool:
-    """
-    Serve static files from directory.
-
-    Example:
-        http_server_static(server, "/static", "./public")
-    """
-    if not server.is_valid:
-        false
-    else:
-        unsafe(capabilities: [ffi]):
-            rt_http_server_static(server.handle, path, dir)
-
-fn http_server_start(server: HttpServer) -> bool:
-    """Start HTTP server (blocking)."""
-    if not server.is_valid:
-        false
-    else:
-        unsafe(capabilities: [ffi]):
-            rt_http_server_start(server.handle)
-
-fn http_server_stop(server: HttpServer) -> bool:
-    """Stop HTTP server."""
-    if server.is_valid:
-        unsafe(capabilities: [ffi]):
-            rt_http_server_stop(server.handle)
-    else:
-        true
-
-fn http_server_destroy(server: HttpServer):
-    """Release server resources."""
-    if server.is_valid:
-        unsafe(capabilities: [ffi]):
-            rt_http_server_destroy(server.handle)
-
-# --- WebSocket Functions ---
-
-fn ws_connect(url: text) -> WebSocket:
-    """Connect to WebSocket server."""
-    val handle = unsafe(capabilities: [ffi]):
-        rt_ws_connect(url)
-    WebSocket(handle: handle, is_valid: handle > 0)
-
-fn ws_send(ws: WebSocket, message: text) -> bool:
-    """Send message over WebSocket."""
-    if not ws.is_valid:
-        false
-    else:
-        unsafe(capabilities: [ffi]):
-            rt_ws_send(ws.handle, message)
-
-fn ws_send_handle(handle: i64, message: text) -> bool:
-    """Send message over an existing raw WebSocket runtime handle."""
-    if handle <= 0:
-        false
-    else:
-        unsafe(capabilities: [ffi]):
-            rt_ws_send(handle, message)
-
-fn ws_receive(ws: WebSocket) -> text:
-    """Receive message from WebSocket (blocking)."""
-    if not ws.is_valid:
-        ""
-    else:
-        unsafe(capabilities: [ffi]):
-            rt_ws_receive(ws.handle)
-
-fn ws_close(ws: WebSocket) -> bool:
-    """Close WebSocket connection."""
-    if ws.is_valid:
-        unsafe(capabilities: [ffi]):
-            rt_ws_close(ws.handle)
-    else:
-        true
-
 # --- Utility Functions ---
 
 # --- Higher-Level Helpers ---
@@ -271,6 +154,6 @@ fn ws_close(ws: WebSocket) -> bool:
 # Exports
 # ============================================================================
 
-export HttpMethod, HttpResponse, HttpStatus, HttpClient, HttpServer, WebSocket
+export HttpMethod, HttpResponse, HttpStatus, HttpClient
 export rt_http_get, rt_http_request, rt_http_request_v2, rt_http_download
 export http_request_raw, http_request_raw_timeout, http_request_v2_raw, http_get

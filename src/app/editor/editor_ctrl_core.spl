@@ -5,6 +5,7 @@
 use std.io_runtime.{read_file_text, time_now_monotonic_ms}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write_existing_parent}
 use app.editor.editor_controller_types.*
+use app.editor.editor_keymap_dispatch.{editor_drop_last_scalar}
 use app.editor.editor_controller.*
 use std.editor.buffer.buffer.*
 use std.editor.common.config.*
@@ -454,6 +455,8 @@ fn ctrl_dispatch_normal_key(ctrl: mut EditorController, key: text, rects: [Split
         return ctrl_request_active_lsp_action(ctrl, "completion")
     if key == "K":
         return ctrl_request_active_lsp_action(ctrl, "hover")
+    if key == "F8":
+        return ctrl_next_problem(ctrl)
     if key == "F12":
         return ctrl_request_active_lsp_action(ctrl, "definition")
     if key == "Ctrl+.":
@@ -694,8 +697,8 @@ fn ctrl_dispatch_palette_key(ctrl: mut EditorController, key: text) -> EditorAct
         return EditorAction(redraw: true, quit: false, status_msg: "")
     if key == "\x7f" or key == "\b":
         val q = palette_query(ctrl.palette_state)
-        if q.len() > 0:
-            ctrl.palette_state = palette_update_query(ctrl.palette_state, q.slice(0, q.len() - 1))
+        if q != "":
+            ctrl.palette_state = palette_update_query(ctrl.palette_state, editor_drop_last_scalar(q))
         return EditorAction(redraw: true, quit: false, status_msg: "")
     if key.len() == 1:
         val code = key.char_code_at(0)
@@ -739,6 +742,12 @@ fn ctrl_execute_palette_command(ctrl: mut EditorController, command_name: text, 
     if command_name == "quickfix-apply":
         val index = if command_payload == "" then 0 else: _editor_parse_i64(command_payload, 0)
         return ctrl_apply_code_action_at(ctrl, index)
+    if command_name == "next-problem":
+        return ctrl_next_problem(ctrl)
+    if command_name == "build":
+        return ctrl_run_build(ctrl)
+    if command_name == "build-cancel":
+        return ctrl_cancel_build(ctrl)
     if command_name == "problems":
         return ctrl_show_diagnostics_panel(ctrl)
     if command_name == "diagnostics-filter":
@@ -1319,7 +1328,7 @@ fn ctrl_notify_active_lsp_changed(ctrl: mut EditorController):
     buffer.clear_semantic_tokens()
     buffer.clear_code_lenses()
     ctrl.session.update_active_buffer(buffer)
-    ctrl.diagnostic_store.clear_diagnostics(doc.path())
+    ctrl.diagnostic_store.note_edit(doc.path(), content)
     if ctrl.session.dock_layout.active_right_panel() == "problems":
         ctrl_refresh_diagnostics_panel_view(ctrl)
     if doc.language_id == "markdown" and ctrl.md_lsp_state.running:

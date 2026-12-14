@@ -38,7 +38,6 @@
 set -u
 
 MUTATING_RE='git[[:space:]]+(commit|add|checkout|reset|rm|stash|update-ref|cherry-pick|rebase|merge)([[:space:]]|$)'
-ISOLATED_RE='git[[:space:]]+(-C[[:space:]]|--git-dir)'
 
 # Allowlist: scripts that legitimately mutate the invoking repo because that IS
 # their job (the landing wrapper), or that only quote the verbs in prose.
@@ -56,7 +55,7 @@ scan_tree() {
     _wd=$2
     : > "$_wd/files"
     [ -d "$_dir" ] || return 0
-    find "$_dir" -type f \( -name '*.shs' -o -name '*.sh' \) -print > "$_wd/files"
+    find "$_dir" -type f \( -name '*.shs' -o -name '*.sh' \) -print > "$_wd/files" || return 2
     : > "$_wd/offenders"
     while IFS= read -r _f; do
         [ -n "$_f" ] || continue
@@ -70,16 +69,20 @@ $_b
         esac
         # Strip comment lines: a header that merely *describes* the recipe (the
         # watchdog prints a restore recipe it never runs) is not a mutation.
-        sed 's/#.*//' "$_f" > "$_wd/code"
-        grep -Eq "$MUTATING_RE" "$_wd/code" || continue
-        # Has a private repo? `git init` anywhere, or every git call is -C /
-        # --git-dir scoped.
+        # A final static failure message can mention "git commit" without
+        # running it. Keep command substitutions and trailing commands visible.
+        # Only the hook's exact restaging operation is intentional.
+        _hook_filter=''
+        case "$_f" in
+            */scripts/check/normalize-line-endings-precommit.shs)
+                _hook_filter='/^[[:space:]]*git add -- "\$f" 2>\/dev\/null[[:space:]]*$/d' ;;
+        esac
+        sed -E -e "$_hook_filter" -e 's/[|][|][[:space:]]+fail "[a-zA-Z0-9 _.-]*"[[:space:]]*$//;s/#.*//' "$_f" > "$_wd/code" || return 2
+        # A scoped git -C does not match MUTATING_RE. It cannot excuse a
+        # second unscoped command on the same line.
+        grep -Eq "$MUTATING_RE" "$_wd/code" || { [ "$?" -eq 1 ] && continue; return 2; }
         grep -Eq 'git[[:space:]]+(-C[[:space:]][^ ]*[[:space:]]+)?init' "$_wd/code" && continue
-        grep -Eq "$MUTATING_RE" "$_wd/code" | true
-        # If every mutating line is explicitly directed elsewhere, accept.
-        if ! grep -E "$MUTATING_RE" "$_wd/code" | grep -qvE "$ISOLATED_RE"; then
-            continue
-        fi
+        [ "$?" -eq 1 ] || return 2
         echo "$_b"
     done < "$_wd/files" >> "$_wd/offenders"
     cat "$_wd/offenders"
@@ -123,8 +126,21 @@ echo hi'
     [ ! -s "$_wd/files" ] || { echo "selftest FAIL: empty tree reported files"; return 1; }
     _n=$((_n + 1))
 
+    mk "$_wd/f6/scripts/check" diagnostic.shs 'valid "$sha" || fail "cannot bind git commit provenance"'
+    mk "$_wd/f6/scripts/check" normalize-line-endings-precommit.shs 'git add -- "$f" 2>/dev/null'
+    _o=$(scan_tree "$_wd/f6/scripts/check" "$_wd") || return 1
+    [ -z "$_o" ] || { echo "selftest FAIL: diagnostic or intentional restaging flagged"; return 1; }
+    _n=$((_n + 1))
+
+    mk "$_wd/f7/scripts/check" normalize-line-endings-precommit.shs 'git -C "$other" status; git reset --hard'
+    mk "$_wd/f7/scripts/check" substitution.shs 'valid "$sha" || fail "$(git commit -m x)"'
+    _o=$(scan_tree "$_wd/f7/scripts/check" "$_wd") || return 1
+    [ "$(printf '%s\n' "$_o" | sort)" = "normalize-line-endings-precommit.shs
+substitution.shs" ] || { echo "selftest FAIL: hidden mutations missed: $_o"; return 1; }
+    _n=$((_n + 1))
+
     rm -rf "$_wd"
-    echo "check-guard-selftests-isolated: selftest $_n/5 fixtures correct"
+    echo "check-guard-selftests-isolated: selftest $_n/7 fixtures correct"
     return 0
 }
 
@@ -141,7 +157,7 @@ trap 'rm -rf "$WD"' EXIT INT TERM
 n_files=0
 for d in "$repo_root/scripts/check" "$repo_root/scripts/audit"; do
     [ -d "$d" ] || continue
-    scan_tree "$d" "$WD" >> "$WD/all_offenders"
+    scan_tree "$d" "$WD" >> "$WD/all_offenders" || { echo "ERROR — incomplete guard scan"; exit 2; }
     n_files=$((n_files + $(wc -l < "$WD/files")))
 done
 

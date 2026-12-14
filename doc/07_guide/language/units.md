@@ -79,6 +79,22 @@ Typed-literal forms that already worked (`10_i64`, `3.14_f32`,
 registered numeric or unit suffix is an error with a suggestion from
 the closest registered unit.
 
+## 2a. Checked Text Literal Suffixes (Registry Integration)
+
+`compiler.common.suffix_registry.SuffixRegistry` shares the postfix suffix registry
+between numeric units (`input_kind = "numeric"`) and checked text literals:
+
+- **Pilot checked text suffixes:** `"..."_ip` -> `IpAddr`, `"..."_ipv4` -> `Ipv4Addr`,
+  `"..."_ipv6` -> `Ipv6Addr`, and `"..."_file` -> `Path` (while existing `_path` keeps
+  its `Path` / `LazyPathTemplate` contract).
+- **Static admissibility & scoping:** `resolve_checked_visible(suffix, input_kind, from_module)`
+  enforces admitted input forms (`double_quoted`, `raw`, `multiline`), detects competing
+  visible bindings (`ambiguous` owners), and preserves existing numeric lookup (`numeric`).
+- **Pre-DCE validation & dynamic parity:** Checked text literals validate via
+  `validate_checked_text_literal` before dead-code elimination (`E_INVALID_LITERAL_FORMAT`),
+  using the same pure core as `IpAddr.parse` / `Ipv4Addr.parse` / `Ipv6Addr.parse`. See
+  [syntax.md](syntax.md#checked-text-literals-and-attribute-tags) for details.
+
 ## 3. Import Forms
 
 Two equivalent import paths resolve to the same module. Pick the shorter

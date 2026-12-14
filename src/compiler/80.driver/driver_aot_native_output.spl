@@ -18,7 +18,8 @@ use compiler.common.native_output_intent.{NativeOutputIntentV1, native_output_in
 # Backend helpers for module compilation and backend resolution
 use std.io_runtime.{dir_create, dir_list_or_empty, file_copy, file_exists, hash_text,
     file_size_raw, file_delete, getpid,
-    file_write_exact, file_read_nullable}
+    file_write_exact, file_read_nullable,
+    env_get_nullable, env_set, process_run}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_is_regular_no_follow,
     file_read_regular_no_follow_bounded,
     file_write_bytes, secure_temp_dir_raw,
@@ -58,15 +59,12 @@ use compiler.driver.driver_aot_optional_packaging_v1.{
     driver_aot_go_to_end_enabled_v1,
     driver_aot_run_go_to_end_trial_v1,
     driver_aot_package_native_group_v1}
-use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
-use std.nogc_sync_mut.sffi.transient.{transient_scope_begin,
-    transient_scope_pause, transient_scope_end, transient_promote}
-use std.nogc_sync_mut.io_runtime.{env_get_nullable, env_set, process_run}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1, transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
 use std.nogc_sync_mut.io.sysinfo_ops.{cpu_count_checked}
 use compiler.backend.backend.backend_types.{CompiledModule, CompileError}
 use compiler.backend.llvm_backend_tools.{llvm_bootstrap_last_object_path}
 use compiler.backend.runtime_compiler.{find_c_compiler, _is_msvc_cc}
-use std.io_runtime.{host_os, host_arch}
+use std.nogc_async_mut.io.env_ops.{host_os, host_arch}
 use compiler.driver.driver_log_helpers.{log_phase, log_error, build_trace_enabled,
     log_build_trace, build_trace_list, build_trace_detail, phase_elapsed_ms_v1,
     log_build_progress, codegen_progress_begin, log_codegen_progress_module_done}
@@ -128,8 +126,9 @@ use compiler.driver.cache.module_artifacts_v1.{module_artifacts_emit_driver_hold
     module_artifacts_emit_driver_hold_end_v1}
 use compiler.driver.cache.package_archive_cache.{PackageArchiveAuthorityV1}
 use compiler.driver.cache.cold_hir_native_object_persistence_v1.{
-    cold_hir_native_objects_persist_v1
+    cold_hir_native_publication_v1
 }
+use compiler.driver.driver_build.native_file_worker_v1.{library_unit_own_paths_from_env_v1}
 use compiler.driver.perf.compiler_work_counters.{compiler_work_codegen_schedule_v1}
 use compiler.driver.action_graph.scc_compile_outputs.{
     SccCompileOutputsV1, SccModuleCompileOutputV1
@@ -243,6 +242,7 @@ use compiler.driver.driver_ice_boundary.{
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.cache.native_build_environment_identity.{NativeBuildEnvironmentFingerprintV1, native_build_module_environment_fingerprint_v1,
     native_build_post_mir_environment_pair_v2, native_build_ordinary_scv_environment_pair_v1}
+use compiler.driver.driver_preclosed_alias_authority_v2.{preclosed_alias_owner_revalidate_v2}
 use compiler.driver.driver_build.native_entry_closure_receipt.{native_post_mir_source_admission_validate_v1, native_post_mir_source_admission_unpack_v1,
     native_post_mir_reuse_authority_unpack_v2, native_ordinary_scv_file_worker_transport_allowed_v1}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl}
@@ -1478,8 +1478,11 @@ pub fn driver_cold_hir_persist_verified_objects_v1(
     ctx.cold_hir_native_object_artifacts = []
     if ctx.cold_hir_typed_receipts.len() == 0:
         return ""
-    val persisted = cold_hir_native_objects_persist_v1(
-        cache_root, ctx.cold_hir_typed_receipts,
+    val own_set = library_unit_own_paths_from_env_v1()
+    if own_set.is_err():
+        return "cold-object-library-unit-own-paths-malformed: " + own_set.unwrap_err()
+    val persisted = cold_hir_native_publication_v1(
+        cache_root, ctx.cold_hir_typed_receipts, own_set.unwrap(),
         ctx.cold_hir_native_object_paths,
         ctx.cold_hir_native_capsule_identities,
         ctx.cold_hir_objectless_modules)
@@ -1498,7 +1501,9 @@ pub fn driver_cold_hir_persist_verified_objects_v1(
         print ctx.cold_hir_objectless_modules.len()
         _sffi_stdout_flush()
         return reason
-    ctx.cold_hir_native_object_artifacts = persisted.unwrap()
+    val publication = persisted.unwrap()
+    ctx.cold_hir_typed_receipts = publication.receipts
+    ctx.cold_hir_native_object_artifacts = publication.artifacts
     ""
 
 # The owner-only cache checkpoint is the ONE failure path in this file that never
@@ -1939,9 +1944,9 @@ pub fn driver_native_extern_decl_matches(rest: text, name: text) -> bool:
     """`rest` is a declaration line with the leading `extern fn ` removed."""
     if not rest.starts_with(name):
         return false
-    if rest.len() == name.len():
+    if rest.byte_len() == name.byte_len():
         return true
-    val tail = rest.substring(name.len(), name.len() + 1)
+    val tail = rest.substring(name.byte_len(), name.byte_len() + 1)
     tail == "(" or tail == " " or tail == ":" or tail == "<"
 
 pub fn driver_native_extern_decl_site_in(content: text, shown_path: text, name: text) -> text:
@@ -2442,15 +2447,23 @@ impl CompilerDriver:
         var ordinary_scv_transport_environment = ""
         var ordinary_scv_module_environment = ""
         if ctx.native_ordinary_scv_source_admission_owner_v1.len() > 0 or
-                ctx.native_ordinary_scv_authority_owner_v1.len() > 0:
+                ctx.native_ordinary_scv_authority_owner_v1.len() > 0 or ctx.native_ordinary_scv_alias_owner_v2.len() > 0:
             if post_mir_reuse_requested or (env_get_nullable("SIMPLE_NATIVE_POST_MIR_SOURCE_PROOF") ?? "") == "1":
                 return CompileResult.CodegenError("ordinary SCV source proof mode changed after admission")
             val unpacked = native_post_mir_source_admission_unpack_v1(
                 ctx.native_ordinary_scv_source_admission_owner_v1)
             if unpacked.is_err(): return CompileResult.CodegenError(unpacked.unwrap_err())
             val proof = unpacked.unwrap()
-            val checked = native_post_mir_source_admission_validate_v1(
-                proof, ctx.source_paths_owner, ctx.source_identities_owner, ctx.source_byte_lengths_owner)
+            val checked = if ctx.native_ordinary_scv_alias_owner_v2.len() > 0:
+                val physical = preclosed_alias_owner_revalidate_v2(proof.snapshot_root,
+                    ctx.native_ordinary_scv_alias_owner_v2, ctx.source_paths_owner, ctx.source_authored_paths_owner,
+                    ctx.source_module_names_owner, ctx.source_identities_owner, ctx.source_byte_lengths_owner)
+                if physical.is_err(): return CompileResult.CodegenError(physical.unwrap_err())
+                val rows = physical.unwrap()
+                native_post_mir_source_admission_validate_v1(proof, rows.paths, rows.digests, rows.byte_counts)
+            else:
+                native_post_mir_source_admission_validate_v1(
+                    proof, ctx.source_paths_owner, ctx.source_identities_owner, ctx.source_byte_lengths_owner)
             if checked.is_err(): return CompileResult.CodegenError(checked.unwrap_err())
             val authority = native_post_mir_reuse_authority_unpack_v2(
                 ctx.native_ordinary_scv_authority_owner_v1, proof)
@@ -2469,7 +2482,10 @@ impl CompilerDriver:
                     (env_get_nullable("SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_READ") ?? "") != "" or
                     (env_get_nullable("SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE") ?? "") != "")
             if ordinary_scope_allowed:
-                ordinary_scv_module_environment = pair.unwrap().1
+                ordinary_scv_module_environment = if ctx.native_ordinary_scv_alias_owner_v2.len() > 0:
+                    sha256_text("native-ordinary-scv-alias-map-witness-v2|" + pair.unwrap().1 + "|" + ctx.native_ordinary_scv_alias_owner_v2[3])
+                else:
+                    pair.unwrap().1
                 if trace:
                     print "native-ordinary-scv-module-env-v1 role=file-worker-object transport={ordinary_scv_transport_environment} projected={ordinary_scv_module_environment}"
             elif trace:
@@ -4342,7 +4358,9 @@ fn _compile_selected_module(backend_name: text, is_release: bool, opt_level: i64
         val c_ok = _sffi_file_write_text(c_path, "int main(int argc, char **argv) { (void)argc; (void)argv; return 0; }\n")
         if not c_ok:
             return Err("Failed to write bootstrap empty C file {c_path}")
-        val (_cc_out, cc_err, cc_code) = process_run("cc", ["-c", c_path, "-o", obj_path])
+        val found_cc = find_c_compiler()
+        val bootstrap_cc = if found_cc == "": "clang" else: found_cc
+        val (_cc_out, cc_err, cc_code) = process_run(bootstrap_cc, ["-c", c_path, "-o", obj_path])
         val _del_c = file_delete(c_path)
         if cc_code != 0:
             return Err("Bootstrap empty object compile failed: {cc_err}")

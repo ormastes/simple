@@ -1,0 +1,98 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/db/seed_discard_builtin_not_found_2026-11-15.sdn
+#
+# `discard <expr>` / `discard(<expr>)` evaluates the expression once for its
+# side effects and drops its value, exactly like `_ = <expr>`. Previously the
+# seed parsed `discard <expr>` as a no-paren call to an undefined function
+# `discard` (E1002 / unresolved external in JIT), and the pure-Simple parser
+# rejected it with "expected newline or ';' after statement".
+#
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+# @cover src/compiler_rust/parser/src/expressions/no_paren.rs
+
+use std.spec.{describe, it, expect, step, fail}
+use std.io_runtime.{process_run, env_get}
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.common.config.Logger
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule, HirStmtKind, HirExprKind}
+use compiler.semantics.must_use_discard.must_use_discard_scan
+
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _discard_seed_bin() -> text:
+    val override_bin = env_get("SIMPLE_BIN") ?? ""
+    if override_bin != "":
+        return override_bin
+    rt_path_absolute("bin/simple") ?? ""
+
+# Returns (combined output, exit code). Uses `sh` from PATH rather than
+# std.io_runtime.shell (which hardcodes /bin/sh and cannot spawn on Windows).
+fn _discard_run(mode_env: text) -> (text, i64):
+    val seed = _discard_seed_bin()
+    val dir = rt_path_absolute("test/fixtures/seed_discard_statement") ?? ""
+    val (out, _err, code) = process_run("sh", ["-c", "cd '{dir}' && SIMPLE_RUST_SEED_WARNING=0 SIMPLE_JIT_STRICT=1 {mode_env} '{seed}' run main.spl 2>&1"])
+    (out, code)
+
+fn _expect_discard_output(out: text):
+    expect(out).to_contain("expr_call=27")
+    expect(out).to_contain("ident=15")
+    expect(out).to_contain("effects=3")
+    expect(out.contains("not found")).to_equal(false)
+    expect(out.contains("error")).to_equal(false)
+
+fn _lower_pure(source: text) -> HirModule:
+    val parsed = parse_full_frontend(source, "discard_stmt.spl", "discard_stmt", Logger(level: 0))
+    expect(parser_has_errors()).to_be(false)
+    var lowering = HirLowering.with_filename("discard_stmt.spl")
+    val hir = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    hir
+
+describe "seed discard statement execution":
+    it "evaluates discard statements once under the strict JIT lane":
+        step("Run the discard fixture on the strict JIT lane")
+        val (out, code) = _discard_run("SIMPLE_EXECUTION_MODE=jit")
+        expect(code).to_equal(0)
+        _expect_discard_output(out)
+
+    it "agrees with the interpreter":
+        step("Run the same discard fixture interpreted")
+        val (out, code) = _discard_run("SIMPLE_EXECUTION_MODE=interpret")
+        expect(code).to_equal(0)
+        _expect_discard_output(out)
+
+describe "pure-Simple discard statement":
+    it "parses bare and parenthesized discard as a unit-valued RHS block":
+        step("Lower fn caller with both discard forms")
+        val hir = _lower_pure("fn side() -> i64:\n    42\nfn caller():\n    discard side()\n    discard(side())\n")
+        for f in hir.functions.values():
+            if f.name == "caller":
+                expect(f.body.stmts.len()).to_equal(2)
+                for stmt in f.body.stmts:
+                    match stmt.kind:
+                        case HirStmtKind.Expr(expr):
+                            match expr.kind:
+                                case HirExprKind.Block(block):
+                                    expect(block.has).to_be(false)
+                                    expect(block.stmts.len()).to_equal(1)
+                                case _: fail("discard must lower to a unit block")
+                        case _: fail("discard must lower to a unit-valued expression statement")
+
+    it "satisfies must_use for a discarded Result":
+        step("Scan discard risky() with must_use_discard_scan")
+        val hir = _lower_pure("fn risky() -> Result<i64, text>:\n    Ok(1)\nfn caller():\n    discard risky()\n")
+        expect(must_use_discard_scan({"discard_stmt": hir}, []).len()).to_equal(0)
+
+    it "keeps assignment and method calls on a variable named discard":
+        step("Parse var discard with assignment and method call")
+        val hir = _lower_pure("fn caller() -> i64:\n    var discard = [1]\n    discard.push(2)\n    discard = [3]\n    discard.len()\n")
+        var found = false
+        for f in hir.functions.values():
+            if f.name == "caller":
+                found = true
+                expect(f.body.stmts.len()).to_equal(3)
+                expect(f.body.has).to_equal(true)
+        expect(found).to_equal(true)

@@ -8,7 +8,7 @@ use simple_parser::{self as ast, Expr, Span};
 use crate::hir::lower::context::FunctionContext;
 use crate::hir::lower::deprecation_warning::DeprecationWarning;
 use crate::hir::lower::error::{LowerError, LowerResult};
-use crate::hir::lower::lowerer::Lowerer;
+use crate::hir::lower::lowerer::{LiteralRange, Lowerer};
 use crate::hir::types::*;
 use crate::value::{BUILTIN_JOIN, BUILTIN_REPLY, BUILTIN_SPAWN};
 
@@ -147,6 +147,957 @@ impl Lowerer {
         )
     }
 
+    /// The function type of a global symbol used as a value or callee, when
+    /// it is known for sure. A function whose body is not lowered yet (one
+    /// declared after the use) is typed by its RESULT in `globals`, so
+    /// `e.ty` alone would call `fn later() -> i64` an integer and
+    /// `fn mk() -> fn(i64) -> i64` a `fn(i64) -> i64`. Taken from the
+    /// lowered function (memoised per symbol: the type registry does not
+    /// intern; an unannotated result is inferred there, VOID at
+    /// registration), else the signature recorded at registration
+    /// (`declared_function_value_types`) or import; `None` for anything else
+    /// (a forward flatten-owned or generic function, a global value).
+    pub(in crate::hir::lower) fn global_fn_value_type(&mut self, e: &HirExpr) -> Option<TypeId> {
+        let HirExprKind::Global(symbol) = &e.kind else {
+            return None;
+        };
+        let symbol = symbol.clone();
+        self.lowered_fn_value_type(&symbol).or_else(|| {
+            self.declared_function_value_types
+                .get(&symbol)
+                .or_else(|| self.imported_function_value_types.get(&symbol))
+                .copied()
+        })
+    }
+
+    fn named_call_slots<T>(
+        callee: &str,
+        names: &[String],
+        args: &[ast::Argument],
+        values: impl IntoIterator<Item = T>,
+    ) -> LowerResult<Vec<Option<(usize, T)>>> {
+        // Two passes, as the interpreter binds: every NAMED argument takes its
+        // declared slot first, then positional arguments fill the lowest
+        // UNFILLED slots in order. So `f(1, c: 3, 2, 4)` is a=1, b=2, c=3, d=4
+        // and `f(2, a: 1)` is a=1, b=2. A single pass that let a positional
+        // argument claim slot 0 before a LATER `a:` collided ("parameter N
+        // more than once or beyond its arity") and demoted the whole module
+        // (seed_jit_hir_positional_after_named_arg_2026-11-04,
+        // jit_named_method_args_bound_by_position_2026-12-02).
+        // Each slot keeps the SOURCE index of the argument that fills it.
+        let mut slots: Vec<Option<(usize, T)>> = (0..names.len()).map(|_| None).collect();
+        let mut positional: Vec<(usize, T)> = Vec::new();
+        for (src, (arg, hir)) in args.iter().zip(values).enumerate() {
+            let hir = (src, hir);
+            let Some(n) = arg.name.as_deref() else {
+                positional.push(hir);
+                continue;
+            };
+            let index = names.iter().position(|p| p == n).ok_or_else(|| {
+                LowerError::Unsupported(format!("call to `{callee}` names unknown parameter `{n}`"))
+            })?;
+            match slots.get_mut(index) {
+                Some(slot @ None) => *slot = Some(hir),
+                _ => {
+                    return Err(LowerError::Unsupported(format!(
+                        "call to `{callee}` passes parameter `{n}` more than once"
+                    )));
+                }
+            }
+        }
+        let mut next_positional = 0usize;
+        for hir in positional {
+            while next_positional < slots.len() && slots[next_positional].is_some() {
+                next_positional += 1;
+            }
+            match slots.get_mut(next_positional) {
+                Some(slot) => *slot = Some(hir),
+                None => {
+                    return Err(LowerError::Unsupported(format!(
+                        "call to `{callee}` passes more arguments than its {} parameter(s)",
+                        names.len()
+                    )));
+                }
+            }
+            next_positional += 1;
+        }
+        Ok(slots)
+    }
+
+    fn literal_array_argument_targets(
+        &mut self,
+        callee: &Expr,
+        function: &HirExpr,
+        args: &[ast::Argument],
+    ) -> LowerResult<Vec<Option<TypeId>>> {
+        if !args.iter().any(|arg| matches!(arg.value, Expr::Array(_) | Expr::ArrayRepeat { .. }))
+            || args.iter().any(|arg| matches!(arg.value, Expr::Spread(_)))
+        {
+            return Ok(Vec::new());
+        }
+        let fn_ty = self.global_fn_value_type(function).unwrap_or(function.ty);
+        let Some(HirType::Function { params, .. }) = self.module.types.get(fn_ty) else { return Ok(Vec::new()) };
+        let target = |i: usize| params.get(i).copied().filter(|t| matches!(self.module.types.get(*t), Some(HirType::Array { .. })));
+        if args.iter().all(|arg| arg.name.is_none()) {
+            return Ok((0..args.len()).map(target).collect());
+        }
+        let (Expr::Identifier(name), HirExprKind::Global(symbol)) = (callee, &function.kind) else { return Ok(Vec::new()) };
+        let names = self.fn_param_names.get(symbol).or_else(|| {
+            if self.own_declared_function_names.contains(name) { return None; }
+            self.current_file.as_ref().and_then(|path| {
+                self.imported_fn_param_names.get(&crate::interpreter::normalize_path_key(path))?.get(name)
+            })
+        });
+        let Some(names) = names else { return Ok(Vec::new()) };
+        let mut by_source = vec![None; args.len()];
+        for (i, slot) in Self::named_call_slots(name, names, args, std::iter::repeat(()))?.into_iter().enumerate() {
+            if let Some((source, ())) = slot { by_source[source] = target(i); }
+        }
+        Ok(by_source)
+    }
+
+    /// The value type of the lowered function `symbol`, registered once per
+    /// symbol (the type registry does not intern). One with no annotated
+    /// result is recorded in `unannotated_fn_value_owner`.
+    pub(in crate::hir::lower) fn lowered_fn_value_type(&mut self, symbol: &str) -> Option<TypeId> {
+        if let Some(ty) = self.global_fn_value_type_memo.get(symbol) {
+            return Some(*ty);
+        }
+        let function = self.module.functions.iter().find(|f| f.name == symbol)?;
+        let fn_ty = HirType::Function {
+            params: function.params.iter().map(|param| param.ty).collect(),
+            ret: function.return_type,
+        };
+        let ty = self.module.types.register(fn_ty);
+        self.global_fn_value_type_memo.insert(symbol.to_string(), ty);
+        if self.unannotated_fn_results.contains_key(symbol) {
+            self.unannotated_fn_value_owner.insert(ty, symbol.to_string());
+        }
+        Some(ty)
+    }
+
+    /// Record return paths once while the body is available. Each fn-slot use
+    /// can then check the result without searching or walking lowered functions.
+    pub(in crate::hir::lower) fn unannotated_body_result(
+        &self,
+        body: &[HirStmt],
+        ctx: &FunctionContext,
+    ) -> Option<Vec<(TypeId, Option<LiteralRange>)>> {
+        let mut paths = Vec::new();
+        let mut complete = true;
+        super::control::walk_return_stmts(body, &mut |value| {
+            complete &= value.is_some_and(|e| self.expr_value_paths(e, ctx, &mut paths));
+        });
+        (complete && self.body_tail_value_paths(body, ctx, &mut paths) && !paths.is_empty()).then_some(paths)
+    }
+
+    /// The value of a literal expression (`5`, `-1`, `2.5`, `5i64`), whatever
+    /// type the expected-target context gave it.
+    fn literal_range(e: &HirExpr) -> Option<LiteralRange> {
+        let (neg, inner) = match &e.kind {
+            HirExprKind::Unary { op: UnaryOp::Neg, operand } => (true, operand.as_ref()),
+            _ => (false, e),
+        };
+        match inner.kind {
+            HirExprKind::Integer(n) if Self::is_int_type(inner.ty) => {
+                let v = if neg { n.checked_neg()? } else { n };
+                Some(LiteralRange::Int(v, v))
+            }
+            HirExprKind::Float(f) if Self::is_float_result(inner.ty) => {
+                let v = if neg { -f } else { f };
+                Some(LiteralRange::Float(v, v))
+            }
+            _ => None,
+        }
+    }
+
+    /// A function declared `-> <int>` returning an integer literal outside
+    /// that type's range (`-> i32` returning `5000000000`, `-> u8` returning
+    /// `300` or `-1`) is an E1003 type mismatch on every return path: the
+    /// tail, `return`, a nested `return`, an if/else tail (todo 1133). The
+    /// JIT silently truncated it. Judged by the literal's value, not by the
+    /// type the expected-target context gave it; a non-integer slot (int ->
+    /// f64 is allowed) and `u64` (a literal above `i64::MAX` is held wrapped)
+    /// are not judged.
+    ///
+    /// A value `if` / `match` behind `return` (`return if c: 5000000000
+    /// else: 7`) is judged by every literal arm (`value_int_literals`, todo
+    /// 1134).
+    pub(in crate::hir::lower) fn reject_out_of_range_return_literal(
+        &self,
+        expected: TypeId,
+        expr: &HirExpr,
+    ) -> LowerResult<()> {
+        match self.out_of_range_literal(expected, expr) {
+            Some((expected, value)) => {
+                let func = self.current_function_name.clone().unwrap_or_default();
+                let want = self.join_type_name(expected);
+                Err(LowerError::Unsupported(format!(
+                    "{} type mismatch: `{func}` is declared to return `{want}` but returns the literal `{value}`, which is out of range for `{want}`",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG
+                )))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// An integer literal stored into a narrow integer slot (a typed
+    /// binding, an assignment target, a function or method argument) must
+    /// be a value of that slot: `val y: i32 = 5000000000`, `f(300)` for a
+    /// `u8` parameter and `-1` into `u8` are E1003 (todo 1134; the JIT
+    /// truncated them). Same rule as `reject_out_of_range_return_literal`.
+    pub(in crate::hir::lower) fn reject_out_of_range_literal(
+        &self,
+        expected: TypeId,
+        value: &HirExpr,
+        slot: &str,
+    ) -> LowerResult<()> {
+        match self.out_of_range_literal(expected, value) {
+            Some((expected, literal)) => {
+                let want = self.join_type_name(expected);
+                Err(LowerError::Unsupported(format!(
+                    "{} type mismatch: {slot} is declared as `{want}` but receives the literal `{literal}`, which is out of range for `{want}`",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG
+                )))
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn has_narrow_integer_payload(&self, ty: TypeId) -> bool {
+        if let Some(inner) = self.module.types.optional_inner(ty) {
+            return self.has_narrow_integer_payload(inner);
+        }
+        match self.module.types.get(ty) {
+            Some(HirType::Array { element, .. }) => self.has_narrow_integer_payload(*element),
+            _ => matches!(ty, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32),
+        }
+    }
+
+    /// The literal `value` can produce that does not fit the integer slot
+    /// `expected`, if any. Judged by the literals' range (smallest and
+    /// largest, a negated literal included), not by the type the
+    /// expected-target context gave them; a non-integer slot (int -> f64 is
+    /// allowed) and `u64` (a literal above `i64::MAX` is held wrapped) are
+    /// not judged.
+    fn out_of_range_literal(&self, expected: TypeId, value: &HirExpr) -> Option<(TypeId, i64)> {
+        if let Some(inner) = self.module.types.optional_inner(expected) {
+            return self.out_of_range_literal(inner, value);
+        }
+        if let Some(HirType::Array { element, .. }) = self.module.types.get(expected) {
+            return match &value.kind {
+                HirExprKind::Array(values) if self.has_narrow_integer_payload(*element) => {
+                    values.iter().find_map(|v| self.out_of_range_literal(*element, v))
+                }
+                HirExprKind::ArrayRepeat { value, .. } => self.out_of_range_literal(*element, value),
+                _ => None,
+            };
+        }
+        if !Self::is_int_type(expected) || expected == TypeId::U64 {
+            return None;
+        }
+        let (lo, hi) = Self::value_int_literals(value)?;
+        if Self::literal_fits(expected, LiteralRange::Int(lo, hi)) {
+            return None;
+        }
+        Some((expected, if Self::literal_fits(expected, LiteralRange::Int(lo, lo)) { hi } else { lo }))
+    }
+
+    /// The range of every integer literal an expression yields as its
+    /// value: the literal itself, or the arms of a value `if` (a `match`
+    /// lowers to an `if` chain, possibly under a `LetIn` binding its
+    /// scrutinee) and the tail of a block arm. Computed arms are not judged.
+    pub(super) fn value_int_literals(e: &HirExpr) -> Option<(i64, i64)> {
+        fn walk(e: &HirExpr, acc: &mut Option<(i64, i64)>) {
+            if let Some(LiteralRange::Int(v, _)) = Lowerer::literal_range(e) {
+                *acc = Some(acc.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))));
+                return;
+            }
+            match &e.kind {
+                HirExprKind::If {
+                    then_branch, else_branch, ..
+                } => {
+                    walk(then_branch, acc);
+                    if let Some(else_branch) = else_branch {
+                        walk(else_branch, acc);
+                    }
+                }
+                HirExprKind::LetIn { body, .. } => walk(body, acc),
+                HirExprKind::Block(stmts) => {
+                    if let Some(HirStmt::Expr(tail)) = stmts.last() {
+                        walk(tail, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut acc = None;
+        walk(e, &mut acc);
+        acc
+    }
+
+    fn is_float_result(ty: TypeId) -> bool {
+        ty == TypeId::F32 || ty == TypeId::F64
+    }
+
+    /// Every literal in `range` is a value of `slot`: an integer range inside
+    /// the slot's bounds (`300` / `-1` are not `u8`); a float range into
+    /// `f64`, or into `f32` when every bound is finite and within f32's
+    /// range (`2.5`, `0.1` fit; `1e300` does not). No int -> float.
+    fn literal_fits(slot: TypeId, range: LiteralRange) -> bool {
+        match range {
+            LiteralRange::Int(lo, hi) => {
+                let (min, max): (i128, i128) = match slot {
+                    TypeId::I8 => (i8::MIN.into(), i8::MAX.into()),
+                    TypeId::I16 => (i16::MIN.into(), i16::MAX.into()),
+                    TypeId::I32 => (i32::MIN.into(), i32::MAX.into()),
+                    TypeId::I64 => (i64::MIN.into(), i64::MAX.into()),
+                    TypeId::U8 => (0, u8::MAX.into()),
+                    TypeId::U16 => (0, u16::MAX.into()),
+                    TypeId::U32 => (0, u32::MAX.into()),
+                    TypeId::U64 => (0, u64::MAX.into()),
+                    _ => return false,
+                };
+                min <= i128::from(lo) && i128::from(hi) <= max
+            }
+            LiteralRange::Float(lo, hi) => match slot {
+                TypeId::F64 => true,
+                TypeId::F32 => [lo, hi].iter().all(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX)),
+                _ => false,
+            },
+        }
+    }
+
+    /// Every value of integer type `value` is a value of `slot`: the same
+    /// signedness and no wider, or unsigned and strictly narrower than a
+    /// signed slot (`u8` into `i64`). `x + 5000000000` read through an `i32`
+    /// result is not (the JIT truncated it, the interpreter did not).
+    fn int_result_widens(value: TypeId, slot: TypeId) -> bool {
+        let shape = |t: TypeId| match t {
+            TypeId::I8 => (8, true),
+            TypeId::I16 => (16, true),
+            TypeId::I32 => (32, true),
+            TypeId::I64 => (64, true),
+            TypeId::U8 => (8, false),
+            TypeId::U16 => (16, false),
+            TypeId::U32 => (32, false),
+            _ => (64, false),
+        };
+        let ((vb, vs), (sb, ss)) = (shape(value), shape(slot));
+        (vs == ss && vb <= sb) || (!vs && ss && vb < sb)
+    }
+
+    /// A use before the definition is checked after all bodies are lowered.
+    pub(in crate::hir::lower) fn judge_unannotated_fn_result(
+        &mut self,
+        symbol: String,
+        slot: TypeId,
+        prefix: String,
+    ) -> LowerResult<()> {
+        if slot == TypeId::VOID || self.fn_position_is_open(slot) {
+            return Ok(());
+        }
+        if self.unannotated_fn_results.contains_key(&symbol) {
+            self.check_named_result_paths(&symbol, slot, &prefix)
+        } else {
+            self.pending_fn_result_checks.push((symbol, slot, prefix));
+            Ok(())
+        }
+    }
+
+    fn check_named_result_paths(&self, symbol: &str, slot: TypeId, prefix: &str) -> LowerResult<()> {
+        if self.unannotated_fn_results.get(symbol).and_then(Option::as_ref).is_some_and(|paths| {
+            paths.iter().all(|&(ty, literal)| self.proven_path_fits(slot, ty, literal))
+        }) {
+            return Ok(());
+        }
+        Err(LowerError::CallableResultMismatch(format!(
+            "{prefix} `{symbol}`, whose body does not return `{}` on every value path; annotate the function result to establish its type",
+            self.signature_type_name(slot),
+        )))
+    }
+
+    fn proven_path_fits(&self, slot: TypeId, ty: TypeId, literal: Option<LiteralRange>) -> bool {
+        if self.unproven_array_literals.contains(&ty)
+            || matches!(ty, TypeId::ANY | TypeId::NIL | TypeId::VOID)
+            || self.suffix_guessed_return_types.contains(&ty)
+            || matches!(self.module.types.get(ty), None | Some(HirType::Any | HirType::Nil))
+        {
+            return false;
+        }
+        if let Some(range) = literal {
+            return Self::literal_fits(slot, range);
+        }
+        if Self::is_int_type(slot) && Self::is_int_type(ty) {
+            return Self::int_result_widens(ty, slot);
+        }
+        self.literal_result_fits(slot, ty)
+    }
+
+    /// The value paths of a body's tail: the tail expression, the branches of
+    /// a tail `if` (statement or expression; a `match` lowers to one), a
+    /// block's or `LetIn`'s tail. `false` when a path yields no value. A tail
+    /// `return` was collected with the other returns; a tail that diverges
+    /// (`match` exhausted panic) yields nothing to judge.
+    fn body_tail_value_paths(&self, body: &[HirStmt], ctx: &FunctionContext, out: &mut Vec<(TypeId, Option<LiteralRange>)>) -> bool {
+        match body.last() {
+            Some(HirStmt::Return(_)) => true,
+            Some(HirStmt::Expr(e)) => self.expr_value_paths(e, ctx, out),
+            Some(HirStmt::If {
+                then_block,
+                else_block: Some(else_block),
+                ..
+            }) => self.body_tail_value_paths(then_block, ctx, out) && self.body_tail_value_paths(else_block, ctx, out),
+            _ => false,
+        }
+    }
+
+    fn expr_value_paths(&self, e: &HirExpr, ctx: &FunctionContext, out: &mut Vec<(TypeId, Option<LiteralRange>)>) -> bool {
+        if e.is_match_exhausted_panic() {
+            return true;
+        }
+        match &e.kind {
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => self.expr_value_paths(then_branch, ctx, out) && self.expr_value_paths(else_branch, ctx, out),
+            HirExprKind::If { else_branch: None, .. } => false,
+            HirExprKind::Block(stmts) => self.body_tail_value_paths(stmts, ctx, out),
+            HirExprKind::LetIn { body, .. } => self.expr_value_paths(body, ctx, out),
+            _ => {
+                if self.value_has_unproven_array(e, ctx) {
+                    return false;
+                }
+                out.push((e.ty, Self::literal_range(e)));
+                true
+            }
+        }
+    }
+
+    /// Once every body is lowered: the fn-value argument result checks that
+    /// named a function with no annotated result before its body was lowered.
+    pub(crate) fn judge_pending_fn_result_checks(&mut self) -> LowerResult<()> {
+        for (symbol, slot_ret, prefix) in std::mem::take(&mut self.pending_fn_result_checks) {
+            self.check_named_result_paths(&symbol, slot_ret, &prefix)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a lambda body result `value` is one of the declared result
+    /// `slot` up to what an array LITERAL leaves undetermined. `[]` is typed
+    /// `[i32; 0]` and `["a"]` is typed `[text; 1]`, so a body ending in
+    /// `(0, [], "")` did not match a declared `-> (i64, [text], text)`
+    /// although every value it produces is one. One direction only, and
+    /// nothing is inferred:
+    /// - the same type;
+    /// - tuples of the same arity whose elements fit;
+    /// - a zero-length array literal into an unsized `[T]` slot;
+    /// - a sized array into an unsized slot, or one of the same length, when
+    ///   the elements fit.
+    /// `[i64; 1]` into `[text]`, `f64` into `i64`, another arity, another
+    /// length and an unsized value into a sized slot stay a mismatch.
+    pub(crate) fn literal_result_fits(&self, slot: TypeId, value: TypeId) -> bool {
+        let mut visited = std::collections::HashSet::new();
+        if self.hir_types_structurally_equal(slot, value, &mut visited, 0) {
+            return true;
+        }
+        match (self.module.types.get(slot), self.module.types.get(value)) {
+            (Some(HirType::Tuple(ss)), Some(HirType::Tuple(vs))) => {
+                ss.len() == vs.len() && ss.iter().zip(vs.iter()).all(|(&s, &v)| self.literal_result_fits(s, v))
+            }
+            (Some(HirType::Array { element: es, size: ss }), Some(HirType::Array { element: ev, size: sv })) => {
+                match (ss, sv) {
+                    (None, Some(0)) => true,
+                    (None, Some(_)) => self.literal_result_fits(*es, *ev),
+                    (Some(a), Some(b)) if a == b => self.literal_result_fits(*es, *ev),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// A lambda closure whose parameters unify with the slot's and whose
+    /// body result differs from the declared result only by array literals
+    /// (`literal_result_fits`). Closures only: a named function keeps the
+    /// result type it was compiled with. Callers also establish tail-only
+    /// closure results (`closure_result_is_tail_only`) and judge every explicit
+    /// early `return` in the closure body against the slot's result
+    /// (`first_mismatched_lambda_early_return`).
+    pub(crate) fn closure_literal_result_fits(&mut self, slot_ty: TypeId, value_ty: TypeId) -> bool {
+        let (Some(HirType::Function { ret: slot_ret, .. }), Some(HirType::Function { ret: value_ret, .. })) =
+            (self.module.types.get(slot_ty).cloned(), self.module.types.get(value_ty).cloned())
+        else {
+            return false;
+        };
+        if !self.literal_result_fits(slot_ret, value_ret) {
+            return false;
+        }
+        match self.open_fn_results(slot_ty, value_ty) {
+            Some((slot_params, value_params)) => {
+                self.fn_types_equal(slot_params, value_params) || self.unify_fn_types(slot_params, value_params).is_some()
+            }
+            None => false,
+        }
+    }
+
+    /// todo 1146: a lambda closure with an untyped parameter answering an
+    /// array literal (`\x: [x, x]`, typed `fn(any) -> [any; 2]`) against a
+    /// concrete slot (`fn(f64) -> [f64]`). The parameter is an open position
+    /// and takes the slot's type. An `any` element is not proof of anything:
+    /// every element must be PROVEN (`proof`, see `array_elem_proof`) to be
+    /// the slot's element type -- the lambda's parameter itself, typed by the
+    /// slot's parameter at that position, or an element of a concrete type
+    /// that fits strictly. Array sizes follow `array_types_agree`, and a
+    /// sized slot needs exactly that many elements. Closures only; the caller
+    /// binds the closure local to the slot's signature, so it keeps that one
+    /// signature from here on ("like Rust", todo 1110).
+    pub(crate) fn closure_open_array_result_fits(
+        &mut self,
+        slot_ty: TypeId,
+        value_ty: TypeId,
+        proof: &[crate::hir::lower::context::ArrayElemProof],
+    ) -> bool {
+        use crate::hir::lower::context::ArrayElemProof;
+        let (Some(HirType::Function { params: ps, ret: slot_ret }), Some(HirType::Function { params: pv, ret: value_ret })) =
+            (self.module.types.get(slot_ty).cloned(), self.module.types.get(value_ty).cloned())
+        else {
+            return false;
+        };
+        if ps.len() != pv.len() {
+            return false;
+        }
+        let (Some(HirType::Array { element: es, size: ss }), Some(HirType::Array { element: ev, size: sv })) =
+            (self.module.types.get(slot_ret).cloned(), self.module.types.get(value_ret).cloned())
+        else {
+            return false;
+        };
+        if matches!((ss, sv), (Some(a), Some(b)) if a != b) || ss.is_some_and(|n| n != proof.len()) {
+            return false;
+        }
+        let fits = |this: &Self, t: TypeId| this.literal_result_fits(es, t);
+        // A concrete element type the closure already has (its own, or the
+        // signature a first slot bound it to) must fit as well: `\x: []`
+        // bound to `-> [text]` is not then a `-> [i64]`.
+        if !self.fn_position_is_open(ev) && !fits(self, ev) {
+            return false;
+        }
+        for p in proof {
+            let t = match *p {
+                ArrayElemProof::Param(k) => match (pv.get(k), ps.get(k)) {
+                    (Some(&v), Some(&s)) => {
+                        if self.fn_position_is_open(v) {
+                            s
+                        } else {
+                            v
+                        }
+                    }
+                    _ => return false,
+                },
+                ArrayElemProof::Typed(t) => t,
+            };
+            if !fits(self, t) {
+                return false;
+            }
+        }
+        ps.iter().zip(pv.iter()).all(|(&s, &v)| self.fn_positions_unify(s, v))
+    }
+
+    fn array_lengths_fit(&self, target: TypeId, source: TypeId) -> bool {
+        match (self.module.types.get(target), self.module.types.get(source)) {
+            (Some(HirType::Array { size: expected, element: e }), Some(HirType::Array { size: actual, element: a })) =>
+                (expected.is_none() || expected == actual) && self.array_lengths_fit(*e, *a),
+            _ => true,
+        }
+    }
+
+    /// A projected scalar can share its primitive TypeId with good values.
+    /// Follow its producer or local rather than marking that shared TypeId.
+    pub(crate) fn value_has_unproven_array(&self, value: &HirExpr, ctx: &FunctionContext) -> bool {
+        if self.unproven_array_literals.contains(&value.ty) {
+            return true;
+        }
+        match &value.kind {
+            HirExprKind::Local(i) => ctx.unproven_value_locals.contains(i),
+            HirExprKind::Index { receiver, .. } | HirExprKind::FieldAccess { receiver, .. } =>
+                self.value_has_unproven_array(receiver, ctx),
+            HirExprKind::If { then_branch, else_branch, .. } =>
+                self.value_has_unproven_array(then_branch, ctx)
+                    || else_branch.as_ref().is_some_and(|tail| self.value_has_unproven_array(tail, ctx)),
+            HirExprKind::Block(stmts) => matches!(stmts.last(), Some(HirStmt::Expr(tail)) if self.value_has_unproven_array(tail, ctx)),
+            HirExprKind::LetIn { body, .. } => self.value_has_unproven_array(body, ctx),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn stable_named_function(value: &HirExpr, owner: &str, ctx: &FunctionContext) -> bool {
+        match &value.kind {
+            HirExprKind::Global(symbol) => symbol == owner,
+            HirExprKind::Local(local) => ctx.stable_named_fn_locals.contains(local),
+            _ => false,
+        }
+    }
+
+    /// A nonuniform literal must be checked even when its inferred type
+    /// (taken from element zero) appears to match the expected signature.
+    pub(crate) fn check_callable_slot_evidence(
+        &mut self,
+        slot: TypeId,
+        actual: TypeId,
+        value: &HirExpr,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        let (Some(HirType::Function { params: expected_params, ret: wanted }), Some(HirType::Function { params: actual_params, ret })) =
+            (self.module.types.get(slot), self.module.types.get(actual))
+        else {
+            return Ok(());
+        };
+        if *wanted != TypeId::VOID && !self.fn_position_is_open(*wanted) {
+            if self.unproven_lambda_results.contains(&actual) {
+                return Err(LowerError::CallableResultMismatch(format!(
+                    "{} type mismatch: the returned value is projected from an array with unproven element types",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                )));
+            }
+            if let Some(owner) = self.unannotated_fn_value_owner.get(&actual) {
+                if !Self::stable_named_function(value, owner, ctx) {
+                    return Err(LowerError::Unsupported(format!(
+                        "{} type mismatch: the current callable's inferred result cannot be established through a mutable binding",
+                        crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                    )));
+                }
+            }
+        }
+        // A caller can pass every permitted slot argument; returned arrays
+        // must meet the slot result size. These checks run in opposite directions.
+        if !expected_params.iter().zip(actual_params).all(|(&expected, &actual)| self.array_lengths_fit(actual, expected))
+            || !self.array_lengths_fit(*wanted, *ret)
+        {
+            let detail = self.fn_signature_difference(slot, actual)
+                .unwrap_or_else(|| "a fixed array length would be required of an unsized value".to_owned());
+            return Err(LowerError::Unsupported(format!(
+                "{} type mismatch: array dimensions of `{}` do not satisfy `{}` ({detail})",
+                crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG, self.signature_type_name(actual), self.signature_type_name(slot),
+            )));
+        }
+        if !self.unproven_array_literals.contains(ret)
+            || *wanted == TypeId::VOID
+            || self.fn_position_is_open(*wanted)
+            || matches!(self.module.types.get(*wanted), Some(HirType::Array { element, .. }) if self.fn_position_is_open(*element))
+        {
+            return Ok(());
+        }
+        if self.array_elem_proof(value, ctx).is_some_and(|proof| self.closure_open_array_result_fits(slot, actual, &proof)) {
+            return Ok(());
+        }
+        Err(LowerError::CallableResultMismatch(format!(
+            "{} type mismatch: not every element of the returned array fits `{}`",
+            crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG, self.signature_type_name(slot)
+        )))
+    }
+
+    /// The element proof of a lambda whose body is exactly an array literal
+    /// (nothing before it could rebind a parameter): per element, the
+    /// lambda's own parameter, or a concrete type (not `any`, `nil`, `void`
+    /// or a suffix guess). `None` when any element proves nothing.
+    pub(crate) fn lambda_array_proof(&self, e: &HirExpr, ctx: &FunctionContext) -> Option<Vec<crate::hir::lower::context::ArrayElemProof>> {
+        use crate::hir::lower::context::ArrayElemProof;
+        let HirExprKind::Lambda { param_local_indices, body, .. } = &e.kind else {
+            return None;
+        };
+        let items = match &body.kind {
+            HirExprKind::Array(items) => items,
+            HirExprKind::Block(stmts) => match stmts.as_slice() {
+                [HirStmt::Expr(HirExpr { kind: HirExprKind::Array(items), .. })] => items,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        items
+            .iter()
+            .map(|item| {
+                let item = super::numeric_array::unconverted_any_input(item);
+                if let HirExprKind::Local(i) = item.kind {
+                    if let Some(k) = param_local_indices.iter().position(|&p| p == i) {
+                        return Some(ArrayElemProof::Param(k));
+                    }
+                }
+                let ty = item.ty;
+                let open = self.value_has_unproven_array(item, ctx)
+                    || matches!(ty, TypeId::ANY | TypeId::NIL | TypeId::VOID)
+                    || self.suffix_guessed_return_types.contains(&ty)
+                    || matches!(self.module.types.get(ty), None | Some(HirType::Any | HirType::Nil));
+                (!open).then_some(ArrayElemProof::Typed(ty))
+            })
+            .collect()
+    }
+
+    /// `lambda_array_proof` of a closure value: a lambda literal, or a local
+    /// bound to one (recorded at its binding, shared by aliases).
+    pub(crate) fn array_elem_proof(
+        &self,
+        e: &HirExpr,
+        ctx: &FunctionContext,
+    ) -> Option<Vec<crate::hir::lower::context::ArrayElemProof>> {
+        match &e.kind {
+            HirExprKind::Lambda { .. } => self.lambda_array_proof(e, ctx),
+            HirExprKind::Local(i) => ctx
+                .fn_local_array_proofs
+                .get(&ctx.canonical_fn_local(*i))
+                .or_else(|| ctx.fn_local_array_proofs.get(i))
+                .cloned(),
+            _ => None,
+        }
+    }
+
+    /// `(slot, value)` with both results opened (ANY): only the parameters
+    /// are judged by the caller, the result separately.
+    pub(in crate::hir::lower) fn open_fn_results(&mut self, slot: TypeId, value: TypeId) -> Option<(TypeId, TypeId)> {
+        let (Some(HirType::Function { params: ps, .. }), Some(HirType::Function { params: pv, .. })) =
+            (self.module.types.get(slot).cloned(), self.module.types.get(value).cloned())
+        else {
+            return None;
+        };
+        let slot = self.module.types.register(HirType::Function { params: ps, ret: TypeId::ANY });
+        let value = self.module.types.register(HirType::Function { params: pv, ret: TypeId::ANY });
+        Some((slot, value))
+    }
+
+    /// todo 1123 ("like Rust", owner decision 2026-12-08 / todo 1110): a
+    /// function value passed to a parameter declared with a function type is
+    /// judged against that type. Before this, nothing checked it, so
+    /// `apply(half, 7)` with `g: fn(i64) -> i64` and `half: fn(f64) -> f64`
+    /// lowered and the JIT called `half` with a raw i64 (garbage).
+    ///
+    /// Accepted: the same signature, or one whose open positions (`any`, a
+    /// generic parameter, an unannotated lambda parameter or result) unify
+    /// with the parameter's; an open lambda local is bound to the unified
+    /// signature from here on, as on a write into a local. A function with
+    /// no annotated result is judged by its body's result
+    /// (`unannotated_body_result`, deferred to `judge_pending_fn_result_checks`
+    /// when not lowered yet); a no-return slot, or a VOID result of unknown
+    /// origin, leaves the result unjudged.
+    /// Rejected (E1003): two concrete positions that differ, a different
+    /// arity, and a non-callable value. Function-type positions are
+    /// invariant: an int -> f64 conversion happens for a scalar argument at
+    /// the call, never inside a function type (the callee calls through its
+    /// declared parameter type, so a `fn(f64)` passed as `fn(i64)` would
+    /// receive raw i64 bits). Positional calls only (named or spread
+    /// arguments keep the old path).
+    pub(in crate::hir::lower) fn check_fn_value_call_args(
+        &mut self,
+        callee_ty: TypeId,
+        args: &[ast::Argument],
+        args_hir: &[HirExpr],
+        callee_name: &str,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<()> {
+        if args.iter().any(|a| a.name.is_some() || matches!(a.value, Expr::Spread(_))) {
+            return Ok(());
+        }
+        let Some(HirType::Function { params, .. }) = self.module.types.get(callee_ty).cloned() else {
+            return Ok(());
+        };
+        for (i, (arg, &slot_ty)) in args_hir.iter().zip(params.iter()).enumerate() {
+            if !matches!(self.module.types.get(slot_ty), Some(HirType::Function { .. })) {
+                continue;
+            }
+            // A global symbol is judged by its declared function type; one
+            // whose type is not known for sure is left alone (see
+            // `global_fn_value_type`).
+            let arg_ty = match &arg.kind {
+                HirExprKind::Global(_) => match self.global_fn_value_type(arg) {
+                    Some(ty) => ty,
+                    None => continue,
+                },
+                _ => arg.ty,
+            };
+            if matches!(self.module.types.get(arg_ty), Some(HirType::Function { .. })) {
+                let closure_sig = self.lambda_closure_signature(arg, ctx);
+                let value_ty = closure_sig.unwrap_or(arg_ty);
+                let (Some(HirType::Function { ret: slot_ret, .. }), Some(HirType::Function { ret: value_ret, .. })) =
+                    (self.module.types.get(slot_ty).cloned(), self.module.types.get(value_ty).cloned())
+                else {
+                    continue;
+                };
+                // Every explicit early `return` inside a lambda closure must
+                // fit the slot's declared result type, even when the lambda's
+                // tail expression matches (or is VOID/NIL).
+                let early_returns = self.closure_early_return_types(arg, ctx);
+                if let Some(bad_ret) = self.first_mismatched_lambda_early_return(slot_ret, &early_returns) {
+                    return Err(LowerError::Unsupported(format!(
+                        "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed a closure whose early `return` has type `{}` (expected `{}`, result differs); \
+                         a function value keeps one signature",
+                        crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                        i + 1,
+                        self.signature_type_name(slot_ty),
+                        self.signature_type_name(bad_ret),
+                        self.signature_type_name(slot_ret),
+                    )));
+                }
+                // A function with no annotated result is judged by the result
+                // its body produces (now, or once that body is lowered); a
+                // no-return slot discards any result; a VOID result of unknown
+                // origin is not evidence of a procedure. In all three cases the
+                // parameters alone are unified here.
+                let unannotated = self.unannotated_fn_value_owner.get(&value_ty).cloned();
+                let params_only = slot_ret == TypeId::VOID || unannotated.is_some() || value_ret == TypeId::VOID;
+                let (slot_cmp, value_cmp) = if params_only {
+                    match self.open_fn_results(slot_ty, value_ty) {
+                        Some(pair) => pair,
+                        None => continue,
+                    }
+                } else {
+                    (slot_ty, value_ty)
+                };
+                self.check_callable_slot_evidence(slot_ty, value_ty, arg, ctx)?;
+                let fits = self.fn_types_equal(slot_cmp, value_cmp) || self.unify_fn_types(slot_cmp, value_cmp).is_some();
+                if fits {
+                    if let (Some(symbol), false) = (unannotated, slot_ret == TypeId::VOID) {
+                        let prefix = format!(
+                            "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed the function",
+                            crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                            i + 1,
+                            self.join_type_name(slot_ty)
+                        );
+                        self.judge_unannotated_fn_result(symbol, slot_ret, prefix)?;
+                    } else if !params_only {
+                        if let (Some(_), HirExprKind::Local(source)) = (closure_sig, &arg.kind) {
+                            if let Some(unified) = self.unify_fn_types(slot_ty, value_ty) {
+                                let origin = ctx.canonical_fn_local(*source);
+                                ctx.fn_local_resolved_sigs.insert(origin, unified);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // An array literal in the closure's result (`[]`, `["a"]`) against
+                // the declared unsized array (early `return` paths were already
+                // verified against `slot_ret` above); the closure local is bound to
+                // the declared signature from here on, as on any other match.
+                if !params_only
+                    && closure_sig.is_some()
+                    && (self.closure_literal_result_fits(slot_ty, value_ty)
+                        || self
+                            .array_elem_proof(arg, ctx)
+                            .is_some_and(|proof| self.closure_open_array_result_fits(slot_ty, value_ty, &proof)))
+                {
+                    if let HirExprKind::Local(source) = &arg.kind {
+                        let origin = ctx.canonical_fn_local(*source);
+                        ctx.fn_local_resolved_sigs.insert(origin, slot_ty);
+                    }
+                    continue;
+                }
+                let detail = self
+                    .fn_signature_difference(slot_cmp, value_cmp)
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                return Err(LowerError::Unsupported(format!(
+                    "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed a function `{}`{detail}; \
+                     a function value keeps one signature",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                    i + 1,
+                    self.signature_type_name(slot_ty),
+                    self.signature_type_name(value_ty)
+                )));
+            }
+            // Same exceptions as `reject_scalar_into_function_local`: the
+            // function-valued operators are typed from an operand, and a
+            // suffix-guessed return type is not evidence.
+            if matches!(
+                arg.kind,
+                HirExprKind::Binary { op, .. }
+                    if matches!(op, BinOp::PipeForward | BinOp::LayerConnect | BinOp::Parallel)
+            ) || self.suffix_guessed_return_types.contains(&arg.ty)
+            {
+                continue;
+            }
+            let found = match self.module.types.get(arg.ty) {
+                Some(HirType::Nil) if ctx.unsafe_depth == 0 => "a nil",
+                Some(HirType::Int { .. }) => "an integer",
+                Some(HirType::Float { .. }) => "a float",
+                Some(HirType::Bool) => "a bool",
+                Some(HirType::Char) => "a char",
+                Some(HirType::String) => "a text",
+                Some(HirType::Tuple(_) | HirType::LabeledTuple(_)) => "a tuple",
+                Some(HirType::Array { .. } | HirType::Dict { .. }) => "a collection",
+                _ => continue,
+            };
+            return Err(LowerError::Unsupported(format!(
+                "{} type mismatch: argument {} of `{callee_name}` is declared `{}` but is passed {found} value, which is not callable",
+                crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                i + 1,
+                self.join_type_name(slot_ty)
+            )));
+        }
+        Ok(())
+    }
+
+    /// todo 1146 review: a direct call of a lambda local that a fn-typed slot
+    /// bound to a concrete signature (`fn_local_resolved_sigs`): an argument
+    /// in a position the lambda left open is judged against the bound
+    /// parameter, since the closure is now called through that signature
+    /// elsewhere (`val h = \x: [x, x]; apply(h, 2.5); h("s")` read text as
+    /// f64 bits). Only open positions are judged, and only a concrete
+    /// argument of another kind is a mismatch (an integer into an integer or
+    /// float parameter converts at the call).
+    fn check_bound_closure_call_args(
+        &self,
+        own_ty: TypeId,
+        bound_ty: TypeId,
+        args: &[ast::Argument],
+        args_hir: &[HirExpr],
+        callee_name: &str,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        let (Some(HirType::Function { params: own, .. }), Some(HirType::Function { params: bound, .. })) =
+            (self.module.types.get(own_ty), self.module.types.get(bound_ty))
+        else {
+            return Ok(());
+        };
+        if args.iter().any(|a| matches!(a.value, Expr::Spread(_))) && own.iter().zip(bound).any(|(&o, &b)| {
+            self.fn_position_is_open(o) && !self.fn_position_is_open(b)
+        }) {
+            return Err(LowerError::Unsupported(format!(
+                "{} type mismatch: a spread into `{callee_name}` cannot prove the bound parameter types",
+                crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+            )));
+        }
+        for (i, ((arg, &own_p), &bound_p)) in args_hir.iter().zip(own.iter()).zip(bound.iter()).enumerate() {
+            if !self.fn_position_is_open(bound_p)
+                && (self.value_has_unproven_array(arg, ctx) || !self.array_lengths_fit(bound_p, arg.ty))
+            {
+                return Err(LowerError::Unsupported(format!(
+                    "{} type mismatch: argument {} of `{callee_name}` does not establish the bound parameter type `{}`",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG, i + 1, self.signature_type_name(bound_p),
+                )));
+            }
+            if !self.fn_position_is_open(own_p) || self.fn_position_is_open(bound_p) {
+                continue;
+            }
+            let arg_ty = arg.ty;
+            if Self::is_int_type(arg_ty) && (Self::is_int_type(bound_p) || Self::is_float_result(bound_p)) {
+                continue;
+            }
+            let mut visited = std::collections::HashSet::new();
+            if self.hir_types_structurally_equal(bound_p, arg_ty, &mut visited, 0) || self.array_types_agree(bound_p, arg_ty)
+            {
+                continue;
+            }
+            return Err(LowerError::Unsupported(format!(
+                "{} type mismatch: argument {} of `{callee_name}` is `{}` (the lambda was bound to `{}`) but is passed `{}`; \
+                 a function value keeps one signature",
+                crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                i + 1,
+                self.signature_type_name(bound_p),
+                self.signature_type_name(bound_ty),
+                self.signature_type_name(arg_ty)
+            )));
+        }
+        Ok(())
+    }
+
     /// Lower a function call expression to HIR
     ///
     /// Handles:
@@ -170,6 +1121,25 @@ impl Lowerer {
             Expr::GenericInst { expr, .. } => expr.as_ref(),
             other => other,
         };
+        // `IDENT<types>(` is always a generic call (one parse rule), so a
+        // comparison chain `a < xs[i] > (c)` arrives here as a generic call on
+        // the value `a`. A local or parameter is never generic (a closure takes
+        // no type arguments), so explicit type arguments on one are a compile
+        // error, as in pure HIR (Fable ruling 2026-12-11 item 1).
+        // A declared non-generic module function (`fn foo(x: i64)` called as
+        // `foo<i64>(x)`) takes no type arguments either.
+        if let (Expr::GenericInst { .. }, Expr::Identifier(name)) = (orig_callee, callee) {
+            if self.explicit_type_args_on_value(name, ctx) {
+                return Err(LowerError::Unsupported(
+                    crate::hir::lower::explicit_type_args_on_value_message(name),
+                ));
+            }
+        }
+        if let Expr::GenericInst { type_args, .. } = orig_callee {
+            if let Some(n) = crate::hir::lower::value_named_type_arg(type_args, &|n| ctx.lookup(n).is_some()) {
+                return Err(LowerError::Unsupported(crate::hir::lower::type_arg_names_value_message(n)));
+            }
+        }
         // PAREN-FORM STRUCT SPREAD: `S(..base, field: v)`.
         // `Expr::StructSpread` is produced ONLY by `parse_arguments`, so an
         // argument list carrying one is a struct-update construction and never
@@ -415,10 +1385,33 @@ impl Lowerer {
                 .transpose()?,
             _ => None,
         };
-        let func_hir = Box::new(match call_site_pick {
+        // A body-less `@extern("runtime", "rt_x")` alias binds the target the
+        // CALLER's module sees (todo 1138), not a module-wide last-wins name.
+        let call_site_pick = match (call_site_pick, callee) {
+            (None, Expr::Identifier(name)) if ctx.lookup(name).is_none() => {
+                self.owner_scoped_extern_alias(name)?.map(|decl| HirExpr {
+                    kind: HirExprKind::Global(decl.target.clone()),
+                    ty: decl.ret,
+                })
+            }
+            (pick, _) => pick,
+        };
+        let mut func_hir = Box::new(match call_site_pick {
             Some(picked) => picked,
             None => self.lower_expr(callee, ctx)?,
         });
+        // Direct call through a bound closure local (`val e = \x: x; api(e); e(2.5)`):
+        // judge arguments and return type against the canonical bound signature.
+        let mut bound_closure_call = None;
+        if let HirExprKind::Local(local_idx) = func_hir.kind {
+            let origin = ctx.canonical_fn_local(local_idx);
+            if let Some(&bound_ty) = ctx.fn_local_resolved_sigs.get(&origin) {
+                if matches!(self.module.types.get(bound_ty), Some(HirType::Function { .. })) {
+                    bound_closure_call = Some((origin, func_hir.ty, bound_ty));
+                    func_hir.ty = bound_ty;
+                }
+            }
+        }
         // Preserve the resolved symbol even before its body has been lowered:
         // forward and recursive callees can still carry a scalar return type.
         let ret_ty = match (&func_hir.kind, callee) {
@@ -493,7 +1486,8 @@ impl Lowerer {
         let has_typed_lambda_arg = args.iter().enumerate().any(|(i, a)| {
             matches!(a.value, Expr::Lambda { .. }) && matches!(callee_fn_param_types.get(i), Some(Some(_)))
         });
-        let mut args_hir = if has_typed_lambda_arg {
+        let array_targets = self.literal_array_argument_targets(callee, &func_hir, args)?;
+        let mut args_hir = if has_typed_lambda_arg || array_targets.iter().any(Option::is_some) {
             let capability_checkpoint = proven_nonescaping.then(|| self.capability_env.clone());
             let mut out = Vec::with_capacity(args.len());
             for (i, arg) in args.iter().enumerate() {
@@ -501,6 +1495,12 @@ impl Lowerer {
                     (Expr::Lambda { params, body, capture_all, .. }, Some(Some(param_tys))) => {
                         let param_tys = param_tys.clone();
                         out.push(self.lower_lambda_with_param_types(params, body, *capture_all, ctx, &param_tys)?);
+                    }
+                    (Expr::Array(_) | Expr::ArrayRepeat { .. }, _) if array_targets.get(i).copied().flatten().is_some() => {
+                        let saved = std::mem::replace(&mut self.expected_target_type, array_targets[i]);
+                        let result = self.lower_expr(&arg.value, ctx);
+                        self.expected_target_type = saved;
+                        out.push(result?);
                     }
                     _ => out.push(self.lower_expr(&arg.value, ctx)?),
                 }
@@ -529,8 +1529,56 @@ impl Lowerer {
         } else {
             self.lower_call_args(args, ctx)?
         };
+        // A presence-narrowed name passed positionally takes the form its
+        // parameter declares: the Option for `T?`, the payload for `T`.
+        let mut args_hir = if args_hir.iter().any(|a| {
+            matches!(a.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
+                || self.guarded_sequence_inner(a, ctx).is_some()
+        })
+            && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
+        {
+            let callee_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
+            match self.module.types.get(callee_ty).cloned() {
+                Some(HirType::Function { params, .. }) => args_hir
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, arg)| match params.get(i) {
+                        Some(&param) => self.narrowed_value_for_slot(arg, param, ctx),
+                        None => arg,
+                    })
+                    .collect(),
+                _ => args_hir,
+            }
+        } else {
+            args_hir
+        };
         if let Some(checkpoint) = extern_callee_capability_checkpoint {
             self.capability_env = checkpoint;
+        }
+        // todo 1123: a function value passed to a fn-typed parameter.
+        {
+            let callee_name = match callee {
+                Expr::Identifier(name) => name.as_str(),
+                _ => "the callee",
+            };
+            // A callee declared after this call is typed by its result here.
+            let callee_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
+            self.check_fn_value_call_args(callee_ty, args, &args_hir, callee_name, ctx)?;
+            if let Some((origin, own_ty, bound_ty)) = bound_closure_call.filter(|(_, own, bound)| {
+                own != bound || args_hir.iter().any(|arg| self.value_has_unproven_array(arg, ctx)
+                    || matches!(self.module.types.get(arg.ty), Some(HirType::Array { .. })))
+            }) {
+                if args.iter().any(|arg| arg.name.is_some()) {
+                    let names = ctx.fn_local_param_names.get(&origin).cloned().ok_or_else(|| {
+                        LowerError::Unsupported(format!(
+                            "{} type mismatch: parameter names of lambda `{callee_name}` are unknown",
+                            crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                        ))
+                    })?;
+                    args_hir = self.bind_named_call_args(callee_name, &names, &[], args, args_hir, ctx)?;
+                }
+                self.check_bound_closure_call_args(own_ty, bound_ty, args, &args_hir, callee_name, ctx)?;
+            }
         }
 
         // BOOL-ARG STATIC ADMISSION (doc/08_tracking/bug/bool_typed_parameter_accepts_non_bool_and_jit_corrupts_it_2026-08-04):
@@ -702,10 +1750,26 @@ impl Lowerer {
                 Expr::Identifier(n) => n.as_str(),
                 _ => "?",
             };
+            // Only now do named arguments have the same order as the slots.
+            if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
+                && args.iter().any(|a| a.name.is_some())
+            {
+                for (arg, slot) in args_hir.iter_mut().zip(&slot_types) {
+                    if let Some(ty) = slot {
+                        if matches!(arg.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
+                            || self.guarded_sequence_inner(arg, ctx).is_some()
+                        {
+                            *arg = self.narrowed_value_for_slot(arg.clone(), *ty, ctx);
+                        }
+                    }
+                }
+            }
             for (i, (arg, pty)) in args_hir.iter().zip(slot_types.iter()).enumerate() {
                 if let Some(pty) = pty {
+                    self.check_optional_binding_argument(arg, *pty, callee_name, i, ctx)?;
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
+                    self.reject_out_of_range_literal(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                 }
             }
             // Safe code never hands a value struct to a parameter declared
@@ -763,6 +1827,35 @@ impl Lowerer {
             ty: erased_ret_ty,
         };
         Ok(self.instantiate_generic_call(call, ret_ty))
+    }
+
+    /// Check only proven optional locals at their final argument position.
+    /// An immutable match binding can carry an absent struct or enum even
+    /// when the enclosing variant matched. Guarded views use the payload.
+    fn check_optional_binding_argument(
+        &self,
+        arg: &HirExpr,
+        expected: TypeId,
+        callee: &str,
+        position: usize,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        let HirExprKind::Local(index) = arg.kind else { return Ok(()) };
+        if ctx.unsafe_depth != 0
+            || self.module.types.optional_inner(arg.ty) != Some(expected)
+            || ctx.presence_guarded.contains(&index)
+            || !ctx.locals.get(index).is_some_and(|local| local.mutability == simple_parser::ast::Mutability::Immutable)
+        {
+            return Ok(());
+        }
+        let Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) = self.module.types.get(expected) else {
+            return Ok(());
+        };
+        Err(LowerError::Unsupported(format!(
+            "{} E-OPTION-ARG: argument {} of `{callee}` expected `{name}`, found `{name}?` without a presence guard",
+            crate::hir::LOWERING_TYPE_ERROR_TAG,
+            position + 1,
+        )))
     }
 
     /// Reject a function or type (constructor) value bound to an enum-typed
@@ -838,51 +1931,7 @@ impl Lowerer {
         args_hir: Vec<HirExpr>,
         ctx: &mut FunctionContext,
     ) -> LowerResult<Vec<HirExpr>> {
-        // Two passes, as the interpreter binds: every NAMED argument takes its
-        // declared slot first, then positional arguments fill the lowest
-        // UNFILLED slots in order. So `f(1, c: 3, 2, 4)` is a=1, b=2, c=3, d=4
-        // and `f(2, a: 1)` is a=1, b=2. A single pass that let a positional
-        // argument claim slot 0 before a LATER `a:` collided ("parameter N
-        // more than once or beyond its arity") and demoted the whole module
-        // (seed_jit_hir_positional_after_named_arg_2026-11-04,
-        // jit_named_method_args_bound_by_position_2026-12-02).
-        // Each slot keeps the SOURCE index of the argument that fills it.
-        let mut slots: Vec<Option<(usize, HirExpr)>> = (0..names.len()).map(|_| None).collect();
-        let mut positional: Vec<(usize, HirExpr)> = Vec::new();
-        for (src, (arg, hir)) in args.iter().zip(args_hir).enumerate() {
-            let hir = (src, hir);
-            let Some(n) = arg.name.as_deref() else {
-                positional.push(hir);
-                continue;
-            };
-            let index = names.iter().position(|p| p == n).ok_or_else(|| {
-                LowerError::Unsupported(format!("call to `{callee}` names unknown parameter `{n}`"))
-            })?;
-            match slots.get_mut(index) {
-                Some(slot @ None) => *slot = Some(hir),
-                _ => {
-                    return Err(LowerError::Unsupported(format!(
-                        "call to `{callee}` passes parameter `{n}` more than once"
-                    )));
-                }
-            }
-        }
-        let mut next_positional = 0usize;
-        for hir in positional {
-            while next_positional < slots.len() && slots[next_positional].is_some() {
-                next_positional += 1;
-            }
-            match slots.get_mut(next_positional) {
-                Some(slot) => *slot = Some(hir),
-                None => {
-                    return Err(LowerError::Unsupported(format!(
-                        "call to `{callee}` passes more arguments than its {} parameter(s)",
-                        names.len()
-                    )));
-                }
-            }
-            next_positional += 1;
-        }
+        let slots = Self::named_call_slots(callee, names, args, args_hir)?;
         let mut out = Vec::with_capacity(slots.len());
         let mut sources: Vec<Option<usize>> = Vec::with_capacity(slots.len());
         for (index, slot) in slots.into_iter().enumerate() {

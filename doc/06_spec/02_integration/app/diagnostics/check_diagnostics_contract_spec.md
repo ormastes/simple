@@ -27,7 +27,7 @@ check_diagnostics_contract_spec -> std
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 10 | 10 | 0 | 0 |
+| 15 | 15 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -43,7 +43,7 @@ Exercises the real CLI path for diagnostics so stable error and warning codes,
 | Category | Application |
 | Status | Active |
 | Source | `test/02_integration/app/diagnostics/check_diagnostics_contract_spec.spl` |
-| Updated | 2026-06-01 |
+| Updated | 2026-12-13 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 Exercises the real CLI path for diagnostics so stable error and warning codes,
@@ -53,6 +53,30 @@ user-facing output.
 ## Scenarios
 
 ### `simple check` diagnostics
+
+#### Reports parser help from the public syntax-only command
+
+Run `simple check --syntax-only` on an incomplete assignment. Expect exit
+status 1, the source path, error E0002 and guidance to insert an expression.
+
+#### Retains missing and malformed inputs together
+
+Pass a missing file and the malformed assignment to `simple check --json
+--syntax-only`. Expect a single JSON summary reporting two files with errors.
+The diagnostics identify the missing path with E0001 and the malformed file
+with E0002 and parser help.
+
+#### Reports missing input from the public check command
+
+Run `simple check` with a missing path containing spaces. Expect exit status
+1, error code `E0001`, the complete path, and help to check that the file
+exists and is readable.
+
+#### Preserves the check summary when an input is missing
+
+Run `simple check --json` with a missing path. Expect exit status 1 and one
+JSON summary with status `error`, an error count above zero, and a diagnostic
+containing the `E0001` code, the missing path, and the read help.
 
 #### prints stable parse code and help in text output
 
@@ -229,25 +253,26 @@ expect(combined).to_contain("\"change the annotation or use a value with the dec
 
 #### prints stable warning code and help in text output
 
-1. seed unresolved import source
-   - Expected: code equals `0`
-   - Expected: combined does not contain `All checks passed`
-
+The fixture puts a triple-quote delimiter in a comment before the import
+and an inline note after it. The only warning must identify the module on
+line 2 without including the note.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 seed_unresolved_import_source()
 
-val (stdout, stderr, code) = rt_process_run(SIMPLE_BIN, ["check", WARNING_FIXTURE_PATH])
+val path = get_temp_path("warning.spl")
+val (stdout, stderr, code) = run_check([path])
 val combined = stdout + stderr
 
 expect(code).to_equal(0)
 expect(combined).to_contain("warning[W0410]")
+expect(combined).to_contain("warning.spl:2:1: warning[W0410]")
 expect(combined).to_contain("unresolved import 'definitely.missing.module'")
 expect(combined).to_contain("= help: check the module path or add the source root with --source-root")
 expect(combined).to_contain("1 warning(s) found in 1 file(s)")
@@ -258,26 +283,28 @@ expect(combined.contains("All checks passed")).to_equal(false)
 
 #### serializes warning status and help in JSON output
 
-1. seed unresolved import source
-   - Expected: code equals `0`
-
+The fixture puts a triple-quote delimiter in a comment before the import
+and an inline note after it. The only warning must identify the module on
+line 2 without including the note.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 13 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 seed_unresolved_import_source()
 
-val (stdout, stderr, code) = rt_process_run(SIMPLE_BIN, ["check", "--json", WARNING_FIXTURE_PATH])
+val path = get_temp_path("warning.spl")
+val (stdout, stderr, code) = run_check(["--json", path])
 val combined = stdout + stderr
 
 expect(code).to_equal(0)
-expect(combined).to_contain("\"status\": \"warning\"")
+expect(combined).to_contain("\"status\":\"warning\"")
 expect(combined).to_contain("\"severity\": \"warning\"")
 expect(combined).to_contain("\"code\": \"W0410\"")
+expect(combined).to_contain("\"line\": 2")
 expect(combined).to_contain("\"unresolved import 'definitely.missing.module'")
 expect(combined).to_contain("\"check the module path or add the source root with --source-root\"")
 ```
@@ -342,8 +369,8 @@ expect(combined).to_contain("\"check that the path exists and is readable\"")
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 10 |
-| Active scenarios | 10 |
+| Total scenarios | 15 |
+| Active scenarios | 15 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

@@ -1,5 +1,3 @@
-# @tag:in-development
-# Tracks: doc/08_tracking/bug/lib_specs_import_133_modules_that_do_not_exist_2026-08-04.md — missing std.database.postgres_mimic.scalar_control; set aside from src/lib by fcbec1c3b62/e9da588ee61 (2026-08-30 share-history merge rollback; work kept in the merge commits + wtsync/* branches, re-merge pending)
 # @cover src/lib/nogc_async_mut/database/postgres_mimic/scalar_control.spl 80%
 """Pure DB control owner model with scalar fields.
 
@@ -107,3 +105,29 @@ describe "pure scalar database control owner":
         val no_connection = pg_db_control_completed(registry, control)
         expect(no_connection.ok).to_equal(false)
         expect(no_connection.status).to_equal(PG_DB_CONTROL_STATUS_INVALID_ARGUMENT)
+
+    it "does not turn an invalid namespace into a second owner of namespace one":
+        var invalid = pg_db_control_registry(0, 1)
+        var oversized = pg_db_control_registry(4000001, 1)
+        var valid = pg_db_control_registry(1, 1)
+        val control = pg_db_control_create(valid, 1)
+        expect(pg_db_control_create(invalid, 1)).to_equal(0)
+        expect(pg_db_control_create(oversized, 1)).to_equal(0)
+        val foreign = pg_db_control_admit(invalid, control)
+        expect(foreign.status).to_equal(PG_DB_CONTROL_STATUS_INVALID_HANDLE)
+        val admitted = pg_db_control_admit(valid, control)
+        expect(admitted.ok).to_equal(true)
+
+    it "keeps a released handle stale when its slot is reused":
+        var registry = pg_db_control_registry(4000000, 1)
+        val old = pg_db_control_create(registry, 1)
+        expect(old).to_be_greater_than(0)
+        expect(pg_db_control_create(registry, 1)).to_equal(0)
+        expect(pg_db_control_release(registry, old)).to_equal(true)
+        val replacement = pg_db_control_create(registry, 1)
+        expect(replacement).to_be_greater_than(old)
+        val stale = pg_db_control_admit(registry, old)
+        expect(stale.status).to_equal(PG_DB_CONTROL_STATUS_INVALID_HANDLE)
+        val fresh = pg_db_control_admit(registry, replacement)
+        expect(fresh.active_count).to_equal(1)
+        expect(fresh.value).to_equal(1)

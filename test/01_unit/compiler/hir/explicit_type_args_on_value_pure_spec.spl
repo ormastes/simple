@@ -1,0 +1,100 @@
+# Purpose and audience: executable specification evidence for compiler HIR engineers.
+# @req REQ-SSPEC-UNIT
+"""
+# Explicit Type Arguments On A Value (Pure Lane)
+
+**Bugs:** pure_parser_comparison_chain_index_confirmed_as_generic_call_2026-12-11,
+seed_comparison_chain_ident_paren_runs_as_generic_call_2026-12-11
+**Ruling:** Fable 2026-12-11 item 1.
+
+## Overview
+
+`IDENT<types>(` is one parse rule, a generic call, so the comparison chain
+`a < xs[i] > (c)` is a generic call on the value `a`. Pure HIR call lowering
+(`expression_core.spl`) rejects explicit type arguments on a value callee with
+the chain hint, and the pure parser does not warn `[T]` deprecation for the
+chain's `xs[i]`. The seed lanes are covered by
+`explicit_type_args_on_value_spec.spl`.
+"""
+use std.spec.*
+use std.spec.step
+use std.env.variables.{env_set, env_get}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.frontend.core.{parse_module_silent, parser_warnings_get, parser_warnings_clear}
+
+fn pure_errors(source: text, name: text) -> [text]:
+    val filename = "type_args_" + name + ".spl"
+    val saved_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+    env_set("SIMPLE_BOOTSTRAP", "0")
+    val module = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val _ = hir_lowering.lower_module(module)
+    env_set("SIMPLE_BOOTSTRAP", saved_bootstrap)
+    var out: [text] = []
+    for err in hir_lowering.errors:
+        out.push(err.message)
+    out
+
+fn has_error(errors: [text], fragment: text) -> bool:
+    var found = false
+    for m in errors:
+        if m.contains(fragment):
+            found = true
+    found
+
+fn deprecated_count(source: text, name: text) -> i64:
+    parser_warnings_clear()
+    parse_module_silent(source, name)
+    var n = 0
+    for w in parser_warnings_get():
+        if w.contains("Deprecated syntax for type parameters"):
+            n = n + 1
+    n
+
+fn has_type_args_error(errors: [text]) -> bool:
+    var found = false
+    for m in errors:
+        if m.contains("explicit type arguments on"):
+            found = true
+    found
+
+describe "explicit type arguments on a value (pure HIR)":
+    it "rejects a < xs[i] > (c), a < b > (c) and m(a < tab[i], b > (c))":
+        # @req REQ-SSPEC-UNIT
+        step("pure HIR lowering reports the value callee")
+        expect(has_type_args_error(pure_errors("fn f(a: i64, xs: [i64], i: i64, c: i64) -> bool:\n    a < xs[i] > (c)\n", "index"))).to_equal(true)
+        expect(has_type_args_error(pure_errors("fn g(a: i64, b: i64, c: i64) -> bool:\n    a < b > (c)\n", "ident"))).to_equal(true)
+        expect(has_type_args_error(pure_errors("fn m(flag: bool) -> i64:\n    0\nfn k(a: i64, b: i64, c: i64, i: i64, tab: [i64]) -> i64:\n    m(a < tab[i], b > (c))\n", "method_arg"))).to_equal(true)
+
+    it "accepts explicit type arguments on a generic function":
+        # @req REQ-SSPEC-UNIT
+        step("negative control")
+        expect(has_type_args_error(pure_errors("fn ident<T>(x: T) -> T:\n    x\nfn h() -> i64:\n    ident<i64>(1)\n", "generic"))).to_equal(false)
+
+    it "does not warn `[T]` deprecation for the chain's xs[i]":
+        # @req REQ-SSPEC-UNIT
+        step("the error replaces the misleading 'Use angle brackets: xs<...>' warning")
+        parser_warnings_clear()
+        parse_module_silent("fn f(a: i64, xs: [i64], i: i64, c: i64) -> bool:\n    a < xs[i] > (c)\n", "type_args_warn.spl")
+        var deprecated = 0
+        for w in parser_warnings_get():
+            if w.contains("Deprecated syntax for type parameters"):
+                deprecated = deprecated + 1
+        expect(deprecated).to_equal(0)
+
+    it "keeps the `[T]` warning on a genuine generic call":
+        # @req REQ-SSPEC-UNIT
+        step("owner 12-11: warn; dropped only where the callee or bracket head is a bound value")
+        expect(deprecated_count("fn ident<T>(x: T) -> T:\n    x\nfn h(o: Option<i64>) -> Option<i64>:\n    ident<Option[i64]>(o)\n", "type_args_generic_warn.spl")).to_equal(1)
+
+    it "rejects explicit type arguments on a declared non-generic function":
+        # @req REQ-SSPEC-UNIT
+        expect(has_error(pure_errors("fn plain(x: i64) -> i64:\n    x + 1\nfn h() -> i64:\n    plain<i64>(1)\n", "nongeneric"), "explicit type arguments on `plain`")).to_equal(true)
+
+    it "rejects a type argument that names a value":
+        # @req REQ-SSPEC-UNIT
+        expect(has_error(pure_errors("fn ident<T>(x: T) -> T:\n    x\nfn h(n: i64) -> i64:\n    ident<n>(4)\n", "value_arg"), "type argument `n` names a value")).to_equal(true)

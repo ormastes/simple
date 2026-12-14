@@ -766,6 +766,8 @@ class HirLowering:
     undeclared_import_owner: text = ""
     undeclared_import_locals: [text] = []
     undeclared_import_origins: [text] = []
+    # Available only while registering and lowering a trait's methods.
+    current_trait_assoc_names: [text] = []
 
 struct HirDeclaredPatternEnumSlots:
     # Declaration-only metadata: no field symbols/default expressions.
@@ -1127,7 +1129,7 @@ impl HirLowering:
                     es.file == span.file):
                     return
         val kind = lowering_error_kind_for_message(message)
-        if hir_type_env_get("SIMPLEOS_FOCUSED_HIR_DIAG") == "1":
+        if (hir_type_env_get("SIMPLEOS_FOCUSED_HIR_DIAG") ?? "") == "1":
             eprint("[simpleos-hir-push] {message}")
         self.errors = self.errors.push(LoweringError(
             message: message,
@@ -1450,7 +1452,7 @@ impl HirLowering:
         if kind_disc_v == d_named:
             val nm: text = parser_type_kind_named_name(lt_kind)
             val nargs: [Type] = parser_type_kind_named_args(lt_kind)
-            if hir_type_env_get("SIMPLEOS_FOCUSED_HIR_DIAG") == "1":
+            if (hir_type_env_get("SIMPLEOS_FOCUSED_HIR_DIAG") ?? "") == "1":
                 eprint("[hir-type-named] {nm}")
             if nm == "":
                 self.error("internal: failed to extract named type", lt.span)
@@ -1704,6 +1706,15 @@ impl HirLowering:
         # Outside any class/impl `Self` is genuinely meaningless; recover to Any
         # (mirroring the seed's lenient branch, which is the mode the
         # bootstrap/native-build path runs in) rather than hard-erroring.
+        # The flat parser represents Self.Member as a single qualified name.
+        # Resolve only declared members of this trait, leaving module names alone.
+        if self.current_trait_assoc_names.len() > 0 and name.starts_with("Self."):
+            val member = name[5:]
+            if hir_args.len() == 0 and self.current_trait_assoc_names.contains(member):
+                if val receiver = self.current_method_self_type:
+                    return HirTypeKind.Projection(receiver, member)
+            self.error("unresolved associated type: {name}", span)
+            return HirTypeKind.Error
         if name == "Self":
             if val self_ty = self.current_method_self_type:
                 return self_ty.kind
@@ -2016,8 +2027,8 @@ impl HirLowering:
                         # `unresolved type: X` is attributed to the module
                         # being lowered, which is NOT necessarily the file the
                         # annotation came from; the span carries the real file.
-                        if hir_type_env_get("SIMPLE_HIR_UNRESOLVED_TYPE_TRACE") == "1" or
-                           hir_type_env_get("SIMPLE_HIR_PAYLOAD_LOOKUP_TRACE") == "1":
+                        if (hir_type_env_get("SIMPLE_HIR_UNRESOLVED_TYPE_TRACE") ?? "") == "1" or
+                           (hir_type_env_get("SIMPLE_HIR_PAYLOAD_LOOKUP_TRACE") ?? "") == "1":
                             eprint("[hir-unresolved-type-origin] name={name} lowering_module={self.module_filename} span_file={span.file} span_line={span.line} span_col={span.col}")
                             # PER-SITE probe (cycle-37 endgame): discriminate
                             # (a) declaring surface absent from THIS process's
@@ -2046,8 +2057,18 @@ impl HirLowering:
             result = result.push(self.lower_type(t))
         result
 
-    me lower_type_param(tp: ParserTypeParam) -> HirTypeParam:
-        val symbol = self.symbols.define(tp.name, SymbolKind.TypeParam, None, tp.span, Visibility.Private, false, None)
+    me check_associated_bindings_v1(tp: ParserTypeParam):
+        # Only local direct functions currently collect associated obligations.
+        for binding in tp.associated_bindings:
+            self.error("associated type equality is not supported yet: {tp.name}.{binding.member}", tp.span)
+
+    me lower_type_param(tp: ParserTypeParam, defer_equalities: bool = false) -> HirTypeParam:
+        if not defer_equalities: self.check_associated_bindings_v1(tp)
+        # Generics are erased today, so a const parameter would silently lower
+        # as an ordinary type parameter. Fail closed until const generics are specialized.
+        if tp.const_type.is_some():
+            self.error("const generic parameters are not supported: `const {tp.name}`", tp.span)
+        val symbol =self.symbols.define(tp.name, SymbolKind.TypeParam, None, tp.span, Visibility.Private, false, None)
         # ONE spelling for a type parameter: `HirTypeKind.TypeParam`. An
         # imported binder is published this way
         # (module_callable_types.spl project_imported_owner_type_parameters),

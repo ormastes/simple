@@ -3,13 +3,15 @@
 # T32 worker backend (M4): impl BrokerBackendV1 over the T32 bridge seam.
 # design: doc/05_design/app/t32_session_worker/design.md sections 3-5.
 # Distinctions kept: a finished job is not a halted target (no stop), a probe
-# disconnect is not running (target Unknown, session Lost), Close releases the
+# disconnect is not running (target Unknown, session Detached: the owner is alive, so never Lost), Close releases the
 # lease only (no target command). Core is bound per op via t32_bind_op.
 use std.io_runtime.{time_now_unix_micros}
 use app.debug_broker.ids.{QualifiedSessionId, qualified_id_format}
 use app.debug_broker.state.{SessionRecordV1, TargetStateV1, SessionStateV1}
 use app.debug_broker.backend.{SessionObservationV1, BrokerBackendV1, observation_v1}
 use app.mcp_t32.session_state.{MCP_T32_AREA_CURSOR, MCP_T32_SESSIONS}
+use app.debug_broker.worker_proc.{worker_lost_in, worker_lost_normalize}
+use app.debug_broker.launch_payload.{launch_payload_decode}
 use app.mcp_t32.session_worker.{T32OpBinding, t32_bind_op, T32WorkerOp, t32_lifecycle_run, T32ObservationState, T32Observation, t32_observe_with_exec}
 
 # Bridge seam. exec(local_session_id, command) -> (stdout, rc); release drops the
@@ -79,7 +81,7 @@ fn launch_core(local: text, core: text) -> text:
 
 impl BrokerBackendV1 for T32WorkerBackend:
     me fn launch(spec: {text: text}, id: QualifiedSessionId) -> Result<SessionObservationV1, text>:
-        val parts = (spec["payload"] ?? "").split(" ")
+        val parts = launch_payload_decode(spec["payload"] ?? "")
         if parts.len() < 1 or parts[0] == "":
             return Err("launch: payload must be '<host> [port] [name] [arch]'")
         val port_n = if parts.len() > 1: (parts[1].to_int() ?? 0) else: 0
@@ -91,14 +93,29 @@ impl BrokerBackendV1 for T32WorkerBackend:
         self.ids[key] = local
         self.stops[key] = 0
         self.halted[key] = false
-        self.observe(id, launch_core(local, spec["core"] ?? ""))
+        val first = self.observe(id, launch_core(local, spec["core"] ?? ""))
+        if first.is_err():
+            # No session was announced: release the port session so a failed launch leaks nothing.
+            val rel = self.port.release
+            rel(local)
+            self.ids.remove(key)
+            self.stops.remove(key)
+            self.halted.remove(key)
+        first
 
     me fn observe(id: QualifiedSessionId, core: text) -> Result<SessionObservationV1, text>:
         val bind = bind_for(self.ids, self.local_incarnation, id, core)?
         val key = qualified_id_format(id)
         val ex = self.port.exec
         val local = bind.session_id
-        val obs = t32_observe_with_exec(T32WorkerOp.Observe, bind.core, \c: ex(local, c))?
+        val obs_r = t32_observe_with_exec(T32WorkerOp.Observe, bind.core, \c: ex(local, c))
+        if obs_r.is_err():
+            return Err(worker_lost_normalize(obs_r.unwrap_err()))
+        val obs = obs_r.unwrap()
+        # R25: a remote-command child that died is a lost worker, not a disconnected probe.
+        match worker_lost_in(obs.detail):
+            case Some(l): return Err(l)
+            case None: ()
         val was_halted = self.halted[key] ?? false
         var gen = self.stops[key] ?? 0
         if is_halted(obs.state) and not was_halted:
@@ -106,7 +123,7 @@ impl BrokerBackendV1 for T32WorkerBackend:
         self.stops[key] = gen
         if not is_disconnected(obs.state):
             self.halted[key] = is_halted(obs.state)
-        val session = if is_disconnected(obs.state): SessionStateV1.Lost else: SessionStateV1.Attached
+        val session = if is_disconnected(obs.state): SessionStateV1.Detached else: SessionStateV1.Attached
         Ok(observation_v1(record_for(id, target_of(obs.state), session, gen, bind.core), now_ms(), obs.detail))
 
     me fn resume(id: QualifiedSessionId, core: text, step: bool) -> Result<SessionObservationV1, text>:
@@ -117,11 +134,14 @@ impl BrokerBackendV1 for T32WorkerBackend:
         if step:
             val r = ex(local, "Step")
             if r.1 != 0:
-                return Err("step failed: " + r.0.trim())
+                return Err(worker_lost_normalize("step failed: " + r.0.trim()))
             # A step ends in a new stop even if the target was already halted.
             self.halted[key] = false
             return self.observe(id, core)
-        val detail = t32_lifecycle_run(T32WorkerOp.Continue, false, false, false, \c: ex(local, c))?
+        val cont_r = t32_lifecycle_run(T32WorkerOp.Continue, false, false, false, \c: ex(local, c))
+        if cont_r.is_err():
+            return Err(worker_lost_normalize(cont_r.unwrap_err()))
+        val detail = cont_r.unwrap()
         self.halted[key] = false
         Ok(observation_v1(record_for(id, TargetStateV1.Running, SessionStateV1.Attached, self.stops[key] ?? 0, bind.core), now_ms(), detail))
 
@@ -134,7 +154,7 @@ impl BrokerBackendV1 for T32WorkerBackend:
         val rel = self.port.release
         rel(local)
         val target = if self.halted[key] ?? false: TargetStateV1.Stopped else: TargetStateV1.Unknown
-        val rec = record_for(id, target, SessionStateV1.Attached, self.stops[key] ?? 0, bind.core)
+        val rec = record_for(id, target, SessionStateV1.Closed, self.stops[key] ?? 0, bind.core)
         self.ids.remove(key)
         Ok(observation_v1(rec, now_ms(), detail))
 
@@ -143,11 +163,17 @@ impl BrokerBackendV1 for T32WorkerBackend:
         val key = qualified_id_format(id)
         val ex = self.port.exec
         val local = bind.session_id
-        val detail = t32_lifecycle_run(T32WorkerOp.Detach, false, false, false, \c: ex(local, c))?
+        val det_r = t32_lifecycle_run(T32WorkerOp.Detach, false, false, false, \c: ex(local, c))
+        if det_r.is_err():
+            return Err(worker_lost_normalize(det_r.unwrap_err()))
+        val detail = det_r.unwrap()
         val rel = self.port.release
         rel(local)
         val rec = record_for(id, TargetStateV1.Unknown, SessionStateV1.Detached, self.stops[key] ?? 0, bind.core)
         self.ids.remove(key)
         Ok(observation_v1(rec, now_ms(), detail))
+
+    fn output_after(id: QualifiedSessionId, after: i64, max: i64) -> text:
+        ""
 
 export T32WorkerPort, T32WorkerBackend, t32_worker_backend_new, t32_worker_backend_attach

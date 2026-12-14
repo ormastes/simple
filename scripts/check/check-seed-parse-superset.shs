@@ -99,8 +99,9 @@ cd "$ROOT_DIR"
 # whose core_*.spl belong to the core-c-bootstrap runtime bundle.
 ROOTS="${SEED_SUPERSET_ROOTS:-src/compiler src/app src/lib src/runtime}"
 
-WORK_DIR="${WORK_DIR:-${TMPDIR:-/tmp}/seed_parse_superset_check.$$}"
-mkdir -p "$WORK_DIR"
+scratch_parent=${WORK_DIR:-${TMPDIR:-/tmp}}
+mkdir -p "$scratch_parent"
+WORK_DIR=$(mktemp -d "$scratch_parent/seed_parse_superset_check.XXXXXXXX")
 trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
 
 DETECT="$WORK_DIR/detect.awk"
@@ -398,42 +399,36 @@ fi
 FILES="$WORK_DIR/files.txt"
 : > "$FILES"
 
+scan_error() { echo "ERROR — nothing was checked reliably ($*)" >&2; exit 2; }
 if [ -n "${SEED_SUPERSET_FILE_LIST:-}" ]; then
-    if [ ! -f "$SEED_SUPERSET_FILE_LIST" ]; then
-        echo "FAIL: SEED_SUPERSET_FILE_LIST=$SEED_SUPERSET_FILE_LIST does not exist" >&2
-        exit 1
-    fi
-    while IFS= read -r listed; do
+    [ -f "$SEED_SUPERSET_FILE_LIST" ] || scan_error "missing source list"
+    cat "$SEED_SUPERSET_FILE_LIST" > "$WORK_DIR/input" || scan_error "cannot read source list"
+    while IFS= read -r listed || [ -n "$listed" ]; do
         [ -n "$listed" ] || continue
-        [ -f "$listed" ] || continue
-        printf '%s\n' "$listed" >> "$FILES"
-    done < "$SEED_SUPERSET_FILE_LIST"
+        case "$listed" in *.spl) ;; *) scan_error "unsupported listed path: $listed" ;; esac
+        [ -f "$listed" ] && [ -r "$listed" ] || scan_error "missing source: $listed"
+        case "$listed" in /*) ;; *) listed="./$listed" ;; esac
+        printf '%s\0' "$listed" >> "$FILES"
+    done < "$WORK_DIR/input"
     if [ ! -s "$FILES" ]; then
-        echo "PASS: file-list mode, 0 bootstrap-path .spl files to check"
+        echo "SKIP: no staged bootstrap-path .spl files"
         exit 0
     fi
 else
     for root in $ROOTS; do
-        [ -d "$root" ] || continue
-        find "$root" -name '*.spl' -type f >> "$FILES"
+        [ -d "$root" ] || scan_error "missing root: $root"
+        find "$root" -path 'src/runtime/vendor' -prune -o -name '*.spl' -type f -print0 > "$WORK_DIR/root" ||
+            scan_error "cannot enumerate $root"
+        [ -s "$WORK_DIR/root" ] || scan_error "empty root: $root"
+        cat "$WORK_DIR/root" >> "$FILES" || scan_error "cannot append $root"
     done
-    count_roots="$(wc -l < "$FILES" | tr -d ' ')"
-    if [ "$count_roots" -eq 0 ]; then
-        echo "FAIL: no .spl files found under: $ROOTS -- the scan did not run" >&2
-        exit 1
-    fi
 fi
 
-count="$(wc -l < "$FILES" | tr -d ' ')"
-
+tr -cd '\000' < "$FILES" > "$WORK_DIR/separators" || scan_error "cannot count inputs"
+count=$(wc -c < "$WORK_DIR/separators") || scan_error "cannot count inputs"
+[ "$count" -gt 0 ] || scan_error "no bootstrap source inputs"
 REPORT="$WORK_DIR/report.txt"
-: > "$REPORT"
-# Bound the number of file arguments per awk process. Each invocation scans
-# complete files and fails if awk itself fails; detector hits go to REPORT.
-if ! tr '\n' '\000' < "$FILES" | xargs -0 -n 128 awk -f "$DETECT" >> "$REPORT"; then
-    echo "FAIL: batched bootstrap-path scan aborted" >&2
-    exit 1
-fi
+xargs -0 -n 128 awk -f "$DETECT" < "$FILES" > "$REPORT" || scan_error "batched bootstrap-path scan aborted"
 
 if [ -s "$REPORT" ]; then
     echo "FAIL: bootstrap-path source uses a line continuation the Rust seed rejects." >&2

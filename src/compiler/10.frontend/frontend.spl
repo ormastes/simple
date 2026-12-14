@@ -16,6 +16,9 @@ use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_store_phase3_im
 use compiler.frontend.frontend_shared_parse_cas_v1.{frontend_shared_parse_load_v1, frontend_shared_parse_store_v1}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_note_hit, frontend_parse_cache_note_miss}
 use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_store_unit_conflicts, frontend_parse_cache_load_unit_conflicts}
+use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_store_parser_warnings, frontend_parse_cache_load_parser_warnings}
+use compiler.frontend.core.parser_warning_report.{parser_warning_report_wants, parser_warning_report_file}
+use compiler.core.parser.{parser_warnings_get}
 use compiler.frontend.frontend_spab_cache_v1.{frontend_spab_enabled_v1, frontend_spab_load_v1, frontend_spab_store_v1,
     frontend_spab_last_verify_us_v1, frontend_spab_last_build_us_v1, frontend_spab_last_store_refusal_reason_v1}
 use compiler.frontend.flat_ast_bridge.{flat_pool_capture_take_trace, flat_pool_capture_take_refs}
@@ -33,7 +36,7 @@ use std.env.{env_get}
 # collide, so the real stripping always runs.
 use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals}
 use compiler.core.unit_constraint.{unit_constraint_set_conflict_owner, unit_constraint_conflicts_for, unit_constraint_requeue_conflicts}
-use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals_target_receipted_v1}
+use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals_target_receipted_v1, pp_declared_target}
 use compiler.frontend.frontend_target_cfg_receipt_v1.{
     FrontendCfgDecisionReceiptV1, frontend_cfg_target_from_triple_v1,
     frontend_cfg_decision_digest_v1, frontend_cfg_portable_parse_identity_v1}
@@ -101,7 +104,7 @@ fn frontend_extract_domain_blocks(source: text) -> ([DomainBlock], text):
         val line = raw_line.trim()
         val kind = frontend_domain_kind_for_line(line)
         if kind != "":
-            val payload = line.substring(kind.len() + 1, line.len() - 1).trim()
+            val payload = line.substring(kind.byte_len() + 1, line.byte_len() - 1).trim()
             blocks.push(DomainBlock(kind, payload, "module", Span.empty()))
             lines.push("")
         else:
@@ -115,6 +118,18 @@ fn frontend_extract_domain_blocks(source: text) -> ([DomainBlock], text):
 # runs unchanged. See src/compiler/10.frontend/frontend_parse_cache.spl for why
 # that makes the cache sound with no dependency-invalidation prerequisite.
 #
+# A hit replays the cold parse's warnings into the run reporter. A file the
+# reporter wants whose entry recorded none (older entry, streaming store) is
+# treated as a miss, so a warm run prints what a cold one does. Files the
+# reporter ignores (stdlib, dependencies) keep every hit.
+fn frontend_parse_cache_replay_parser_warnings(key: text, file_path: text, identity_sha: text) -> bool:
+    if not parser_warning_report_wants(file_path):
+        return true
+    if val recorded = frontend_parse_cache_load_parser_warnings(key, identity_sha):
+        parser_warning_report_file(file_path, recorded)
+        return true
+    false
+
 # Every doubt is a MISS. A missing key (source not on disk), an absent entry, a
 # foreign scope, a torn blob: all fall through to a real parse.
 fn frontend_parse_or_restore(parse_source: text, file_path: text, streaming_scope: bool,
@@ -148,9 +163,10 @@ fn frontend_parse_or_restore(parse_source: text, file_path: text, streaming_scop
             val spab_t1 = frontend_cache_boundary_profile_now()
             print("PARSECACHE\tload_ms={(spab_t1 - spab_t0) / 1000}\tverify_ms={frontend_spab_last_verify_us_v1() / 1000}\tbuild_ms={frontend_spab_last_build_us_v1() / 1000}\tformat=spab\thit={packed != nil}\tpath={file_path}")
         if val packed_hit = packed:
-            frontend_parse_cache_note_hit()
-            unit_constraint_requeue_conflicts(file_path, frontend_parse_cache_load_unit_conflicts(key))
-            return packed_hit
+            if frontend_parse_cache_replay_parser_warnings(key, file_path, parse_source_sha):
+                frontend_parse_cache_note_hit()
+                unit_constraint_requeue_conflicts(file_path, frontend_parse_cache_load_unit_conflicts(key))
+                return packed_hit
     if key != "":
         val load_t0 = if frontend_cache_boundary_profile_enabled(): frontend_cache_boundary_profile_now() else: 0
         # A-2: the xxh3 key is an index only; the line cache hit must also match
@@ -165,7 +181,7 @@ fn frontend_parse_or_restore(parse_source: text, file_path: text, streaming_scop
         if frontend_cache_boundary_profile_enabled():
             val build_t1 = frontend_cache_boundary_profile_now()
             print("PARSECACHE\tload_ms={(load_t1 - load_t0) / 1000}\tverify_ms={frontend_parse_cache_last_verify_us() / 1000}\tbuild_ms={(build_t1 - load_t1) / 1000}\tformat=fpc\tbytes={cached_blob.len()}\tpath={file_path}")
-        if cached_module.is_some():
+        if cached_module.is_some() and frontend_parse_cache_replay_parser_warnings(key, file_path, parse_source_sha):
             val hit = cached_module.unwrap()
             frontend_parse_cache_note_hit()
             unit_constraint_requeue_conflicts(file_path, frontend_parse_cache_load_unit_conflicts(key))
@@ -180,7 +196,7 @@ fn frontend_parse_or_restore(parse_source: text, file_path: text, streaming_scop
         if shared_blob != "":
             val shared_module = build_module_from_flat_pool_blob(
                 shared_blob, parse_source, file_path)
-            if shared_module.is_some():
+            if shared_module.is_some() and frontend_parse_cache_replay_parser_warnings(key, file_path, parse_source_sha):
                 val _hydrated = if fpc_identity == "": false else: frontend_parse_cache_store_phase3_immutable_v1(
                     key, shared_blob, fpc_identity)
                 frontend_parse_cache_note_hit()
@@ -197,6 +213,9 @@ fn frontend_parse_or_restore(parse_source: text, file_path: text, streaming_scop
         else:
             parse_and_build_module_scoped(parse_source, file_path, streaming_scope)
         val queued_after = unit_constraint_conflicts_for(file_path)
+        # Streaming scope reclaims parse-time strings: no sidecar, so a later
+        # hit on a reported file re-parses (see frontend_parse_cache_replay_parser_warnings).
+        val _pwarn_stored = if streaming_scope: false else: frontend_parse_cache_store_parser_warnings(key, parse_source_sha, parser_warnings_get())
         val _u006_stored = frontend_parse_cache_store_unit_conflicts(key,
             queued_after[queued_before:queued_after.len()])
         if (env_get("SIMPLE_M4_WORK_RECEIPT") ?? "") == "1":
@@ -248,6 +267,19 @@ pub fn frontend_private_parse_keyed_text_v1(source: text, preprocessed: text) ->
 pub fn frontend_private_parse_key_v1(source: text) -> text:
     xxh3_128_text(frontend_private_parse_keyed_text_v1(source, preprocess_conditionals(source)))
 
+fn _frontend_shared_target_identity_for_scope_v1(source: text, preprocessed: text) -> text:
+    val declared = pp_declared_target()
+    val triple = if declared != "": declared else: (env_get_opt("SIMPLE_NATIVE_BUILD_TARGET") ?? "")
+    if triple == "":
+        return ""
+    match frontend_cfg_target_from_triple_v1(triple):
+        case Err(_): ""
+        case Ok(target):
+            if not source.contains("@cfg") and not source.contains("@when"):
+                return frontend_cfg_portable_parse_identity_v1(preprocessed, [])
+            sha256_text("marker-target-cfg-v1|" + target.0 + "|" + target.1 + "|" +
+                preprocessed.byte_len().to_text() + ":" + preprocessed)
+
 fn parse_full_frontend_with_scope(source: text, file_path: text, module_name: text,
     log: Logger, streaming_scope: bool, borrowed_scope: bool,
     advisory_policy: FrontendAdvisoryPreprocessPolicyV1,
@@ -262,12 +294,13 @@ fn parse_full_frontend_with_scope(source: text, file_path: text, module_name: te
     # Private key: runtime XXH3-128 (local, per-scope directory). The shared
     # store keeps its SHA-256 identity, paid for only when a root is set.
     val private_key = xxh3_128_text(keyed)
-    val source_sha = if (env_get_opt("SIMPLE_SHARED_PARSE_CAS_ROOT") ?? "") == "": ""
-        else: sha256_text(keyed)
+    val shared_cas_active = (env_get_opt("SIMPLE_SHARED_PARSE_CAS_ROOT") ?? "") != ""
+    val source_sha = if not shared_cas_active: "" else: sha256_text(source)
+    val shared_target_id = if not shared_cas_active: "" else: _frontend_shared_target_identity_for_scope_v1(source, preprocessed)
     match parse_full_frontend_preprocessed_with_scope(preprocessed,
             file_path, module_name, log, streaming_scope, borrowed_scope,
             advisory_policy, advisory_owner_id, advisory_session_id,
-            advisory_generation, advisory_cache_identity, "",
+            advisory_generation, advisory_cache_identity, shared_target_id,
             private_key, source_sha, allow_cached_parse):
         case Ok(parsed): Ok(parsed[0])
         case Err(error): Err(error)

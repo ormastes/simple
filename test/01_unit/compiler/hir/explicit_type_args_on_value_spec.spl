@@ -1,0 +1,114 @@
+# Purpose and audience: executable specification evidence for compiler HIR engineers.
+# @req REQ-SSPEC-UNIT
+"""
+# Explicit Type Arguments On A Value
+
+**Bug:** pure_parser_comparison_chain_index_confirmed_as_generic_call_2026-12-11
+**Ruling:** Fable 2026-12-11 item 1.
+
+## Overview
+
+`IDENT<types>(` stays ONE deterministic parse rule: a generic call. A
+comparison chain such as `a < xs[i] > (c)` therefore parses as a generic call
+on `a`. Explicit type arguments on a callee that is a value (local, parameter,
+constant or field) are a compile error in every lane, with a hint naming the
+chain rewrite. Before, the seed warned `[T]` and returned `false` for
+`a < xs[i] > (c)`, and printed `1` for `a < b > (c)`.
+
+Seed lanes here: HIR `lower_call` and value-position GenericInst, and the
+interpreter. The pure lane is covered by `explicit_type_args_on_value_pure_spec.spl`.
+"""
+use std.spec.*
+use std.spec.step
+use app.io.mod (shell)
+
+fn run_fixture(name: text, mode: text) -> (i64, text):
+    val mode_env = if mode == "interpret": "SIMPLE_EXECUTION_MODE=interpret" else: "-u SIMPLE_EXECUTION_MODE"
+    val cmd = "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/simple.exe ]; then S=bin/simple.exe; else S=bin/simple; fi; env " + mode_env + " SIMPLE_RUST_SEED_WARNING=0 \"$S\" run test/01_unit/compiler/hir/fixtures/" + name + " 2>&1"
+    val result = shell(cmd)
+    (result.exit_code, result.stdout)
+
+fn expect_rejected(name: text, mode: text):
+    val (code, out) = run_fixture(name, mode)
+    expect(code == 0).to_equal(false)
+    expect(out).to_contain("explicit type arguments on `a`")
+    expect(out.contains("angle brackets")).to_equal(false)
+    expect(out.contains("result=")).to_equal(false)
+
+fn expect_e1003(name: text, mode: text, message: text):
+    val (code, out) = run_fixture(name, mode)
+    expect(code == 0).to_equal(false)
+    expect(out).to_contain("error[E1003] " + message)
+    expect(out.contains("result=")).to_equal(false)
+
+describe "explicit type arguments on a value (seed)":
+    it "rejects a < xs[i] > (c) on the JIT and interpreter lanes":
+        # @req REQ-SSPEC-UNIT
+        step("no more `[T]` warning plus a silent false")
+        expect_rejected("type_args_chain_index.spl", "default")
+        expect_rejected("type_args_chain_index.spl", "interpret")
+
+    it "rejects a < b > (c) on the JIT and interpreter lanes":
+        # @req REQ-SSPEC-UNIT
+        step("no more silent `1`")
+        expect_rejected("type_args_chain_ident.spl", "default")
+        expect_rejected("type_args_chain_ident.spl", "interpret")
+
+    it "refuses x.m(a < Tab[i], b > (c)) on the JIT and interpreter lanes":
+        # @req REQ-SSPEC-UNIT
+        step("the method-argument form from the bug row: the seed parser already refuses it")
+        for mode in ["default", "interpret"]:
+            val (code, out) = run_fixture("type_args_chain_method_arg.spl", mode)
+            expect(code == 0).to_equal(false)
+            expect(out.contains("result=")).to_equal(false)
+
+    it "still runs explicit type arguments on a generic function":
+        # @req REQ-SSPEC-UNIT
+        step("negative control")
+        val (code, out) = run_fixture("type_args_generic_ok.spl", "default")
+        expect(out).to_contain("result=7 true")
+        expect(code).to_equal(0)
+        val (icode, iout) = run_fixture("type_args_generic_ok.spl", "interpret")
+        expect(iout).to_contain("result=7 true")
+        expect(icode).to_equal(0)
+
+    it "still runs explicit type arguments on a generic constructor":
+        # @req REQ-SSPEC-UNIT
+        step("negative control: generic struct and enum variant constructors")
+        for mode in ["default", "interpret"]:
+            val (code, out) = run_fixture("type_args_generic_ctor_ok.spl", mode)
+            expect(out).to_contain("result=3 4")
+            expect(code).to_equal(0)
+
+    it "keeps the `[T]` warning on a genuine generic call":
+        # @req REQ-SSPEC-UNIT
+        step("owner 12-11: warn; suppressed only where the call becomes E1003")
+        for mode in ["default", "interpret"]:
+            val (code, out) = run_fixture("type_args_generic_bracket_warns.spl", mode)
+            expect(out).to_contain("Deprecated syntax for type parameters")
+            expect(out).to_contain("result=7")
+            expect(code).to_equal(0)
+
+    it "rejects explicit type arguments on a declared non-generic function":
+        # @req REQ-SSPEC-UNIT
+        for mode in ["default", "interpret"]:
+            expect_e1003("type_args_nongeneric_fn.spl", mode, "explicit type arguments on `plain`")
+
+    it "rejects explicit type arguments on a non-scalar local in both lanes":
+        # @req REQ-SSPEC-UNIT
+        step("a lambda local; the interpreter used to check scalar and array locals only")
+        for mode in ["default", "interpret"]:
+            expect_e1003("type_args_lambda_local.spl", mode, "explicit type arguments on `f`")
+
+    it "rejects a type argument that names a value":
+        # @req REQ-SSPEC-UNIT
+        for mode in ["default", "interpret"]:
+            expect_e1003("type_args_value_arg.spl", mode, "type argument `n` names a value, not a type")
+
+    it "runs a generic function declared inside another function":
+        # @req REQ-SSPEC-UNIT
+        step("invoke the local generic declaration with an explicit type argument")
+        for mode in ["default", "interpret"]:
+            val (code, out) = run_fixture("type_args_nested_generic.spl", mode)
+            expect(out).to_contain("result=5")
+            expect(code).to_equal(0)

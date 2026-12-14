@@ -1,0 +1,89 @@
+#!/bin/sh
+# Exercise the structural link plan with small real objects, without a GPU.
+set -eu
+cd "$(dirname "$0")/../../.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/web-plan.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+guard=scripts/check/check-web-host-gpu-tls-link-plan.shs
+mkdir -p "$work/scripts/check/lib" "$work/src/runtime" "$work/src/compiler_rust/common/src" \
+    "$work/src/compiler_rust/runtime" "$work/bin" "$work/include/openssl"
+cp "$guard" scripts/check/build-simple-web-server-native.shs "$work/scripts/check/"
+cp scripts/check/lib/host-gpu-provider.shs "$work/scripts/check/lib/"
+cd "$work"
+git init -q
+export SIMPLE_WEB_TLS_SUPPLEMENT_DIR="$work" SIMPLE_WEB_RUNTIME_PATH="$work"
+export SIMPLE_WEB_CRYPTO_LIBRARY="$work/fixture crypto.o" SIMPLE_WEB_OPENSSL_INCLUDE_DIR="$work/include"
+: > include/openssl/evp.h
+: > include/openssl/rand.h
+touch src/compiler_rust/common/src/runtime_symbols.rs 'src/compiler_rust/runtime/test file.rs'
+cat > src/runtime/runtime_tls_hosted.c <<'EOF'
+#include <stdint.h>
+extern int fixture_crypto(void);
+int64_t rt_byte_char(int64_t x) { return x + fixture_crypto(); }
+void rt_rsa_decrypt(void) {}
+const char *rt_wire_to_hex(const char *s) { return s; }
+const char *rt_hex_to_wire(const char *s) { return s; }
+int64_t rt_random_i64(void) { return 0; }
+EOF
+gpu=rt_cuda_available,rt_cuda_device_count,rt_cuda_init,rt_cuda_launch_kernel,rt_vulkan_provider_is_available,rt_vulkan_provider_device_count,rt_vulkan_init,rt_vulkan_compile_spirv_raw,rt_vulkan_create_compute_pipeline
+for symbol in $(echo "$gpu" | tr , ' '); do echo "void $symbol(void) {}"; done > gpu.c
+echo 'int fixture_crypto(void) { return 0; }' > crypto.c
+cc=${CC:-clang}
+"$cc" -c crypto.c -o "$SIMPLE_WEB_CRYPTO_LIBRARY"
+"$cc" -c gpu.c -o gpu.o
+ar rcs libsimple_runtime.a gpu.o
+"$cc" -c src/runtime/runtime_tls_hosted.c -o runtime_tls_hosted.o
+git add src
+. scripts/check/lib/host-gpu-provider.shs
+sources=$(host_gpu_sha256_rows src/compiler_rust/common/src/runtime_symbols.rs 'src/compiler_rust/runtime/test file.rs' src/runtime/runtime_tls_hosted.c | host_gpu_sha256_rows)
+cat > capsule.manifest <<EOF
+schema=simple-host-gpu-runtime-capsule-v1
+status=pass
+gpu_symbol_owner=libsimple_runtime.a
+gpu_archive_symbols=$gpu
+host_os=$(uname -s)
+host_provider_helper_sha256=$(host_gpu_hash_file scripts/check/lib/host-gpu-provider.shs)
+crypto_provider=$SIMPLE_WEB_CRYPTO_LIBRARY
+crypto_provider_sha256=$(host_gpu_hash_file "$SIMPLE_WEB_CRYPTO_LIBRARY")
+tls_provider_source_sha256=$(host_gpu_hash_file src/runtime/runtime_tls_hosted.c)
+tls_provider_object_sha256=$(host_gpu_hash_file runtime_tls_hosted.o)
+archive_sha256=$(host_gpu_hash_file libsimple_runtime.a)
+runtime_source_tree_sha256=${sources%% *}
+EOF
+real_git=$(command -v git)
+real_nm=$(command -v nm)
+export real_git real_nm
+cat >bin/git <<'EOF'
+#!/bin/sh
+[ "${FAULT:-}" != empty ] || exit 0
+"$real_git" "$@" || exit 2
+[ "${FAULT:-}" != git ] || exit 9
+EOF
+cat >bin/nm <<'EOF'
+#!/bin/sh
+"$real_nm" "$@" || exit 2
+[ "${FAULT:-}" != nm ] || exit 9
+EOF
+chmod +x bin/*
+export PATH="$work/bin:$PATH" NM="$work/bin/nm"
+count=0
+check() {
+    rc=0
+    FAULT="$1" sh "$guard" >log 2>&1 || rc=$?
+    if [ "$rc" != "$2" ] || ! grep -Fq "$3" log; then
+        cat log >&2
+        echo "FAIL $1 wanted $2 ($3), got $rc" >&2
+        exit 1
+    fi
+    count=$((count+1))
+}
+check git 2 'nothing was checked'
+check empty 2 'nothing was checked'
+check nm 2 'nm failed'
+check valid 0 '3 source file(s)'
+echo stale >> 'src/compiler_rust/runtime/test file.rs'
+check stale 1 'stale'
+rm 'src/compiler_rust/runtime/test file.rs'
+check missing 2 'nothing was checked'
+echo "PASS — $count hosted web plan fixtures checked"

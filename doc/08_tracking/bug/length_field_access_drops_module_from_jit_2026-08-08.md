@@ -1,11 +1,11 @@
 # Field-style `.length` (and any unlowered field access on a builtin container) drops the whole module out of JIT
-## Open 2026-09-16 — needs owner triage
+## Historical triage 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - Date: 2026-08-08
-- Status: OPEN (P2)
+- Status: FIXED (P2), 2026-12-13
 - Status re-verified 2026-08-17 by source inspection (triage shard 02).
 - Severity: performance (~100-1000x on affected modules), silent for `.length` only
 
@@ -137,3 +137,18 @@ symbol defect.) Its `Environment` is now structurally identical to the live
   `[jit-fallback]` stderr grep in `scripts/check/`) remains the correct
   owner-level next step. Severity stays perf-only and silent for `.length`;
   left OPEN for the seed/compiler owner.
+
+## 2026-12-13 · Compiler library fix
+
+The direct Cranelift probe returned 1 before the change, failing the first
+array length comparison. The current compiler can produce a wrong result
+even when lowering succeeds. The HIR now uses the existing length method
+on resolved Array, String and Dict receivers. User-defined fields retain
+normal field lookup.
+
+Both tests in `src/compiler_rust/compiler/tests/length_field_jit.rs` passed.
+The executable probe covers populated and empty arrays, dictionaries, a
+declared field, and five Unicode code points in `héllo` under the current
+text contract. The MIR probe verifies one receiver call and one runtime
+dictionary length call. No interpreter fallback was available. The SSpec
+wrappers were added but could not run without a self-hosted CLI.

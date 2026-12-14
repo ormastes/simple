@@ -293,3 +293,9 @@ Audited on macOS arm64 (`work/fix-macos-test-deploy-slot-20261126`):
 ## 2026-12-08 ARM64 Linux verification (A3-V2)
 
 - **Status:** `wait-verify` — `unsafe_inline_body_parser_spec.spl` 5/5 PASS and `macos_deploy_slot_contract_test.shs` 18/18 PASS on ARM64 Linux; awaits Stage-4 macOS full-CLI deploy verification.
+
+
+## Apple M4 Host Verification (2026-12-09, Wave 4)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `BuildVersion 25F71`, 24 GiB RAM)
+- `sh test/01_unit/scripts/macos_deploy_slot_contract_test.shs`: **PASS** (18 macOS deploy-slot contract checks).

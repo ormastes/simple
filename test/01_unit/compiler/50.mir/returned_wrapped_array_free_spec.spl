@@ -540,6 +540,40 @@ fn user_variant_res_mir() -> MirModule:
 fn variant_probe(mir: MirModule, probe: text, method: text, builtin: text) -> text:
     "user={user_calls_in(mir, probe, method)} builtin={calls_to_in(mir, probe, builtin)} rel={releases_in(mir, probe)}"
 
+describe "fresh text array buffers":
+    it "releases local and returned buffers after a read without releasing their strings":
+        val source = """
+fn build_rows(row: text) -> [text]:
+    var rows: [text] = []
+    rows.push(row)
+    rows
+
+fn use_local(row: text) -> text:
+    var rows: [text] = []
+    rows.push(row)
+    rows[0]
+
+fn use_returned(row: text) -> text:
+    val rows = build_rows(row)
+    rows[0]
+
+fn join_returned(row: text) -> text:
+    val rows = build_rows(row)
+    rows.join(",")
+
+fn keep_buffer(row: text) -> [text]:
+    val rows = build_rows(row)
+    rows
+"""
+        val mir = lower_source_to_mir(source, true)
+        expect(calls_to_in(mir, "use_local", "rt_array_free")).to_equal(1)
+        expect(calls_to_in(mir, "use_returned", "rt_array_free")).to_equal(1)
+        expect(calls_to_in(mir, "use_returned", "rt_free")).to_equal(0)
+        expect(calls_to_in(mir, "use_returned", "rt_string_free")).to_equal(0)
+        expect(calls_to_in(mir, "join_returned", "rt_array_join_any")).to_equal(1)
+        expect(calls_to_in(mir, "join_returned", "rt_array_free")).to_equal(1)
+        expect(calls_to_in(mir, "keep_buffer", "rt_array_free")).to_equal(0)
+
 describe "freeing dropped or variant-tested fresh Option/Result array returns":
     it "frees box, elements and buffer of a dropped fresh Option array":
         expect(releases_in(wa_mir(true), "drop_opt")).to_equal([1, 1, 1])

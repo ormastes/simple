@@ -1,0 +1,48 @@
+# Provider-only fixture: calls the production wide-argv helper and __spl_exit.
+# This does not exercise mainCRTStartup or the standard runtime's main argv path.
+use runtime.startup.windows.crt_windows.{spl_win_wide_argv_v1, __spl_exit}
+
+extern fn spl_load_i64(base: i64, offset: i64) -> i64
+extern fn spl_load_u8(base: i64, offset: i64) -> i64
+
+@when(arch="x86"):
+fn fixture_argv_ptr(argv: i64, index: i64) -> i64:
+    var value = 0
+    var byte = 0
+    while byte < 4:
+        value = value | (spl_load_u8(argv + (index * 4), byte) << (byte * 8))
+        byte = byte + 1
+    value
+@else:
+fn fixture_argv_ptr(argv: i64, index: i64) -> i64:
+    spl_load_i64(argv, index * 8)
+@end
+
+fn check_arg(argv: i64, index: i64, expected: text) -> bool:
+    val address = fixture_argv_ptr(argv, index)
+    if address == 0:
+        return false
+    var cursor = 0
+    while cursor < expected.byte_len():
+        if spl_load_u8(address, cursor) != expected.byte_at(cursor):
+            return false
+        cursor = cursor + 1
+    spl_load_u8(address, cursor) == 0
+
+fn main() -> i64:
+    val (argc, argv) = spl_win_wide_argv_v1()
+    if argc != 5 or argv == 0:
+        return 10
+    if fixture_argv_ptr(argv, 0) == 0:
+        return 11
+    if not check_arg(argv, 1, "quoted value"):
+        return 12
+    if not check_arg(argv, 2, ""):
+        return 13
+    if not check_arg(argv, 3, "escaped \"quote\" \\slash"):
+        return 14
+    if not check_arg(argv, 4, "한글 مرحبا"):
+        return 15
+    if fixture_argv_ptr(argv, 5) != 0:
+        return 16
+    __spl_exit(42)

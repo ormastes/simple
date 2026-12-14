@@ -3,6 +3,7 @@
 use std.io_runtime.{cwd, dir_create, file_delete, file_exists, file_read, file_read_text_at_nullable, file_size, file_write, process_run}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
 
+use std.editor.services.lsp_transport.{lsp_frame_message, lsp_parse_frame}
 use app.mcpgdb.json_helpers.{shell_bin, shell_quote, shell_sleep, find_binary, LB, RB, jp, js, jo0}
 use app.mcpgdb.state.{DebugSession, WorkspaceState, MCPGDB_WORKSPACE, MCPGDB_OPEN_FILES}
 
@@ -269,20 +270,14 @@ fn stop_clangd_workspace():
     MCPGDB_OPEN_FILES = []
 
 fn send_clangd_message(body: text) -> text:
-    val header = "Content-Length: " + str(body.len()) + "\r\n\r\n" + body
+    val framed = lsp_frame_message(body)
     val (stdout, stderr, code) =
-        process_run(shell_bin(), ["-c", "printf '%s' " + shell_quote(header) + " > " + shell_quote(MCPGDB_WORKSPACE.clangd_input_path)])
+        process_run(shell_bin(), ["-c", "printf '%s' " + shell_quote(framed) + " > " + shell_quote(MCPGDB_WORKSPACE.clangd_input_path)])
     if code != 0:
         if stderr.trim() != "":
             return stderr.trim()
         return stdout.trim()
     ""
-
-fn parse_content_length_header(header: text) -> i64:
-    if not header.starts_with("Content-Length:"):
-        return -1
-    val value = header.replace("Content-Length:", "").trim()
-    int(value) ?? -1
 
 fn read_clangd_until_id(request_id: text, timeout_ticks: i64) -> text:
     var attempts = 0
@@ -297,29 +292,17 @@ fn read_clangd_until_id(request_id: text, timeout_ticks: i64) -> text:
         attempts = attempts + 1
     ""
 
-fn find_lsp_message_for_id(buffer: text, request_id: text) -> text:
-    var cursor = 0
-    while cursor < buffer.len():
-        val header_rel = buffer.substring(cursor).index_of("Content-Length:")
-        if header_rel < 0:
+pub fn find_lsp_message_for_id(buffer: text, request_id: text) -> text:
+    var rest = buffer
+    while rest.byte_len() > 0:
+        val frame = lsp_parse_frame(rest)
+        val body = frame.0
+        val consumed = frame.1
+        if consumed <= 0:
             return ""
-        val header_idx = cursor + header_rel
-        val sep_rel = buffer.substring(header_idx).index_of("\r\n\r\n")
-        if sep_rel < 0:
-            return ""
-        val sep_idx = header_idx + sep_rel
-        val header = buffer.substring(header_idx, sep_idx)
-        val length = parse_content_length_header(header)
-        if length < 0:
-            return ""
-        val body_start = sep_idx + 4
-        val body_end = body_start + length
-        if body_end > buffer.len():
-            return ""
-        val body = buffer.substring(body_start, body_end)
         if body.contains("\"id\":" + request_id) or body.contains("\"id\": " + request_id):
             return body
-        cursor = body_end
+        rest = rest.slice(consumed, rest.byte_len())
     ""
 
 fn ensure_file_opened(path: text):

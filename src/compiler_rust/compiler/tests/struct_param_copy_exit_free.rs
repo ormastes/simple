@@ -171,15 +171,21 @@ fn frees_in(func_name: &str) -> usize {
 // ---- POSITIVE -----------------------------------------------------------------
 
 #[test]
-fn scalar_read_param_copy_frees_its_inner_block_too() {
-    assert_eq!(frees_in("reader"), 2);
+fn scalar_read_param_call_tree_elides_entry_copy() {
+    // `reader` calls only store-free `helper`: the call-tree read-only proof
+    // elides its entry copy, so there is no copy (or inner block) to free.
+    assert_eq!(frees_in("reader"), 0);
+    // `drop_relay` lends to `relay` (which returns its argument), so it keeps
+    // its entry copy and still frees both the outer and deep-copied inner block.
+    assert_eq!(frees_in("drop_relay"), 4);
 }
 
 #[test]
 fn lent_param_copy_is_freed_on_exit() {
     // dropped relay result (2) + own entry copy, outer + inner (2)
     assert_eq!(frees_in("drop_relay"), 4);
-    assert_eq!(frees_in("lend_reader"), 2);
+    // `reader` is call-tree read-only, so `lend_reader` elides its copy too.
+    assert_eq!(frees_in("lend_reader"), 0);
 }
 
 #[test]
@@ -191,9 +197,10 @@ fn param_lent_twice_in_one_call_is_freed_once() {
 
 #[test]
 fn lent_param_copy_is_freed_on_every_return() {
-    // two `Return` blocks, outer + inner on each
-    assert_eq!(frees_in("rec"), 4);
-    // two `Return` blocks (2 + 2) + the dropped relay result (2)
+    // tail-recursive `rec` only reads `m.length` and calls itself: elided.
+    assert_eq!(frees_in("rec"), 0);
+    // two `Return` blocks (2 + 2) + the dropped relay result (2); `early`
+    // reads `m.length` after `relay(m)`, so it keeps its entry copy.
     assert_eq!(frees_in("early"), 6);
 }
 
@@ -263,10 +270,11 @@ fn read_in_transient(m: Memo) -> i64:
     transient_scope_end()
     n
 "#;
-    // `reader` itself is a plain frame: outer + inner.
-    assert_eq!(frees_in_source(src, "reader"), 2);
+    // `reader` calls only store-free `helper`: entry copy elided.
+    assert_eq!(frees_in_source(src, "reader"), 0);
     assert_eq!(frees_in_source(src, "lend_in_transient"), 0);
-    // #13383 outer-only free, unchanged.
+    // Transient-scope frames stay excluded from the call-tree proof, so
+    // #13383's outer-only free is unchanged.
     assert_eq!(frees_in_source(src, "read_in_transient"), 1);
 }
 
@@ -360,8 +368,10 @@ fn param_bound_but_also_escaping_keeps_its_copy() {
     for name in ["bound_inner_out", "bound_to_mut"] {
         assert_eq!(frees_in_source(BIND_SOURCE, name), 2, "{name}");
     }
-    // A lambda frame keeps everything; a reassigned `x` is not provably private.
-    assert_eq!(frees_in_source(BIND_SOURCE, "bound_captured"), 0);
+    // `m` is captured by the lambda (its entry copy is kept); the private
+    // bound copy `x` does not escape and is freed (2). A reassigned `x` is
+    // not provably private.
+    assert_eq!(frees_in_source(BIND_SOURCE, "bound_captured"), 2);
     assert_eq!(frees_in_source(BIND_SOURCE, "bound_reassigned"), 0);
     // `mut` parameter: aliases the caller by contract, never copied nor freed.
     assert_eq!(frees_in_source(BIND_SOURCE, "bound_mut_param"), 0);

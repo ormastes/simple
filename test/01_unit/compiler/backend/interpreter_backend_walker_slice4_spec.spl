@@ -57,8 +57,17 @@ describe "HIR interpreter slice 4: struct field writes and imported constants":
     it "keeps the original struct unchanged when a copy is updated":
         expect(ws4_run("struct P:\n    x: i64\n\nfn main() -> i64:\n    val a = P(x: 1)\n    var b = a\n    b.x = 9\n    a.x * 10 + b.x\n")).to_equal("int:19")
 
-    it "reports a struct field write through self instead of losing it":
-        expect(ws4_run("struct P:\n    x: i64\n\nimpl P:\n    me set(v: i64):\n        self.x = v\n\nfn main() -> i64:\n    var p = P(x: 1)\n    p.set(5)\n    p.x\n")).to_equal("error:struct field assignment through self is not written back to the caller")
+    it "writes a me receiver back into the caller":
+        expect(ws4_run("struct P:\n    x: i64\n\nimpl P:\n    me set(v: i64):\n        self.x = v\n\nfn main() -> i64:\n    var p = P(x: 1)\n    p.set(5)\n    p.x\n")).to_equal("int:5")
+
+    it "still refuses self stores in an ordinary struct method":
+        expect(ws4_run("struct P:\n    x: i64\n\nimpl P:\n    fn set(v: i64):\n        self.x = v\n\nfn main() -> i64:\n    var p = P(x: 1)\n    p.set(5)\n    p.x\n")).to_equal("error:struct field assignment through self is not written back to the caller")
+
+    it "copies back a nested receiver and a mutable parameter on early return":
+        expect(ws4_run("struct P:\n    x: i64\n\nstruct Box:\n    p: P\n\nimpl P:\n    me set(mut xs: [i64]) -> i64:\n        self.x = 5\n        xs[0] = 7\n        return 3\n\nfn main() -> i64:\n    var b = Box(p: P(x: 1))\n    var a = [0]\n    val r = b.p.set(a)\n    b.p.x * 100 + a[0] * 10 + r\n")).to_equal("int:573")
+
+    it "updates only the selected receiver in an array":
+        expect(ws4_run("struct P:\n    x: i64\n\nimpl P:\n    me set(v: i64):\n        self.x = v\n\nfn main() -> i64:\n    var ps = [P(x: 1), P(x: 2)]\n    ps[1].set(9)\n    ps[0].x * 10 + ps[1].x\n")).to_equal("int:19")
 
     it "reads a text constant defined in an imported module":
         val dep_src = "pub val NAME_ENV: text = \"SIMPLE_WS4_NAME\"\n"

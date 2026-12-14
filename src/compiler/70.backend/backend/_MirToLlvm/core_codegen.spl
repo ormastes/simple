@@ -1,10 +1,12 @@
 use compiler.mir.mir_instruction_support.{MirCallOrigin, mir_call_origin_uses_local_symbols, mir_call_origin_uses_local_symbols_named}
 use std.common.binary_io.{f64_to_bits}
 use std.common.math.ieee754_bits.{math_f64_round_to_f32_bits, math_f32_widen_bits}
-use std.nogc_sync_mut.io_runtime.{cwd}
+use std.nogc_async_mut.io.env_ops.{cwd}
 # Part 1 of src/compiler/70.backend/backend/mir_to_llvm.spl
 use compiler.backend.mir_to_llvm.*
+use compiler.backend.backend.llvm_runtime_declarations.{llvm_pure_mutex_intrinsic_v1}
 use compiler.backend.llvm_xray_semantic_rows.{llvm_xray_semantic_attachment_v1}
+use compiler.backend.native.layout_solver.{layout_link_order}
 # MIR to LLVM IR Translation
 #
 # MirToLlvm class that translates MIR to LLVM IR.
@@ -50,7 +52,7 @@ fn xray_msvc_export_directives(ring_wrap: bool) -> [text]:
 # covered by mir_opt_facade_ssa_owner_spec.spl.
 use compiler.mir_opt.var_reassign_ssa.{ssa_var_transform_blocks, ssa_alloca_transform_blocks}
 use compiler.mir_opt.auto_vectorize_target.{auto_vectorize_target_level, AUTO_VECTORIZE_BASELINE_LEVEL}
-use std.io_runtime.{host_arch, host_os}
+use std.nogc_async_mut.io.env_ops.{host_arch, host_os}
 use compiler.backend.backend_api.*
 use compiler.backend.llvm_target.{LlvmTargetTriple, LlvmTargetConfig}
 use compiler.backend.llvm_type_mapper.LlvmTypeMapper
@@ -202,9 +204,9 @@ fn _sffi_path_absolute(path: text) -> text?:
     unsafe(capabilities: [ffi]):
         rt_path_absolute(path)
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_enum_discriminant", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_mir_inst_kind_discriminant", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
-fn _sffi_enum_discriminant(value: MirInstKind) -> i64:
+fn _sffi_mir_inst_kind_discriminant(value: MirInstKind) -> i64:
     unsafe(capabilities: [ffi]):
         rt_enum_discriminant(value)
 
@@ -254,12 +256,14 @@ fn _sffi_aggregate_kind_payload_req(tuple: i64, index: i64) -> AggregateKind:
         return present
     panic("required tuple payload slot {index} is absent")
 
+# @workaround bug=stage2_empty_list_read_as_absent_option_2026-12-12 reason=STAGE2-READS-EMPTY-LIST-AS-ABSENT-OPTION retire_after_stage2_seed=TBD; empty_list_slot_is_arity_fixed_so_absent_equals_empty_use_coalesce_not_if_val
 @always_inline
 fn _sffi_mir_operand_list_payload_req(tuple: i64, index: i64) -> [MirOperand]:
     val payload: [MirOperand]? = _sffi_tuple_get<[MirOperand]>(tuple, index)
-    if val present = payload:
-        return present
-    panic("required tuple payload slot {index} is absent")
+    # Stage 2 reads an EMPTY list as absent (`[]` literal -> zero-operand
+    # Aggregate), so `if val` panicked on every module with one. The slot is
+    # fixed by the variant arity, so absent and empty are the same value here.
+    payload ?? []
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_value_as_int", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
@@ -389,15 +393,15 @@ var _llvm_call_disc: i64 = 0
 
 fn _llvm_ensure_inst_discs():
     if not _llvm_inst_discs_ready:
-        _llvm_const_disc = _sffi_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
-        _llvm_agg_disc = _sffi_enum_discriminant(
+        _llvm_const_disc = _sffi_mir_inst_kind_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
+        _llvm_agg_disc = _sffi_mir_inst_kind_discriminant(
             MirInstKind.Aggregate(LocalId(id: 0), AggregateKind.Array(MirType.i64()), []))
-        _llvm_copy_disc = _sffi_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
-        _llvm_store_global_disc = _sffi_enum_discriminant(MirInstKind.StoreGlobal(SymbolId(id: 0), mir_operand_const_int(0)))
-        _llvm_load_global_disc = _sffi_enum_discriminant(MirInstKind.LoadGlobal(LocalId(id: 0), SymbolId(id: 0)))
+        _llvm_copy_disc = _sffi_mir_inst_kind_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
+        _llvm_store_global_disc = _sffi_mir_inst_kind_discriminant(MirInstKind.StoreGlobal(SymbolId(id: 0), mir_operand_const_int(0)))
+        _llvm_load_global_disc = _sffi_mir_inst_kind_discriminant(MirInstKind.LoadGlobal(LocalId(id: 0), SymbolId(id: 0)))
         _llvm_global_addr_disc = rt_enum_discriminant(MirInstKind.GlobalAddr(
             LocalId(id: 0), SymbolId(id: 0), false))
-        _llvm_call_disc = _sffi_enum_discriminant(MirInstKind.Call(None, mir_operand_const_int(0), []))
+        _llvm_call_disc = _sffi_mir_inst_kind_discriminant(MirInstKind.Call(None, mir_operand_const_int(0), []))
         _llvm_inst_discs_ready = true
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in llvm_emit_trace_now", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -612,30 +616,11 @@ impl MirTextCodegen for MirToLlvm:
         if bootstrap_debug:
             print "[llvm-translate] header"
         self.builder.emit_module_header()
-        if bootstrap_debug:
-            print "[llvm-translate] runtime"
-        self.emit_runtime_declarations()
-
-        val sorted_funcs = mir_module_functions_sorted(module)
-
-        # DS3: line-table debug info. Emit the DWARF compile-unit header once,
-        # up front, keyed off the first function whose MIR span carries a
-        # real source file (begin_function's caller passes fn_.span for
-        # ordinary functions -- see mir_data.spl:62 / function_lowering.spl:123).
-        # Falls back to a synthetic "<module>.spl" name for the rare synthetic
-        # functions (module init, generic specializations) built with a nil/
-        # empty span. Per-function DISubprogram + !dbg attachment happens in
-        # translate_function.
-        if self.debug_info:
-            var dbg_source_file = ""
-            for fn_dbg in sorted_funcs:
-                if fn_dbg.span.file != "":
-                    dbg_source_file = fn_dbg.span.file
-                    break
-            if dbg_source_file == "":
-                dbg_source_file = "{module.name}.spl"
-            val (dbg_filename, dbg_directory) = debug_info_split_path(debug_info_prefix_map_path(dbg_source_file, cwd()))
-            self.builder.emit_debug_info_header(dbg_filename, dbg_directory)
+        # Link order: @layout(phase=...) groups; identity without them.
+        # --layout-optimize is CompileOptions.layout_optimize: the driver
+        # stamps phases + the 4 KiB group alignment into MIR beforehand
+        # (layout_optimize_module), so no process-wide flag is read here.
+        val sorted_funcs = layout_link_order(mir_module_functions_sorted(module), false)
 
         # Origin discriminator (see mir_call_ownership.spl): record which
         # runtime-owned names this module ALSO defines a local function
@@ -673,6 +658,7 @@ impl MirTextCodegen for MirToLlvm:
         self.fn_simd_prefer_scalable = {}
         self.fn_simd_disabled = {}
         self.simd_loop_metadata_lines = []
+        var runtime_provider_symbols: Dict<text, bool> = {}
         for fn_owner in sorted_funcs:
             # Source-facing runtime aliases can also have ordinary local bodies.
             # Remember their identity before emission: callers may sort before
@@ -702,6 +688,12 @@ impl MirTextCodegen for MirToLlvm:
                 self.fn_comdat[self.llvm_function_symbol_name(fn_owner.name)] = true
             if fn_owner.is_global:
                 self.fn_global[fn_owner.name] = true
+            # Unlike rt_* locals, __simple_* helpers can retain their bare
+            # prelude names even without ABI attributes (entry or COMDAT).
+            # Compare the final spelling so qualified definitions stay distinct.
+            if not bootstrap_debug and (self.no_mangle or fn_owner.is_global or fn_owner.is_export_c or
+                    fn_owner.export_name != "" or fn_owner.name.starts_with("__simple_")):
+                runtime_provider_symbols[self.llvm_function_symbol_name(fn_owner.name)] = true
             if fn_owner.is_inline:
                 # Record @inline attribute for alwaysinline codegen
                 # translate_function receives the emitted SYMBOL (e.g. main ->
@@ -738,6 +730,35 @@ impl MirTextCodegen for MirToLlvm:
                 if fn_owner.simd_prefer_scalable:
                     self.fn_simd_prefer_scalable[fn_owner.name] = true
                     self.fn_simd_prefer_scalable[simd_sym] = true
+        if bootstrap_debug:
+            # Bootstrap bodies come from the flat function table.
+            for i in 0..bootstrap_mir_function_count():
+                val provider = bootstrap_mir_function_name_at(i)
+                if self.no_mangle or self.export_symbol_names.has(provider) or self.fn_global.has(provider) or provider.starts_with("__simple_"):
+                    runtime_provider_symbols[self.llvm_function_symbol_name(provider)] = true
+        if bootstrap_debug:
+            print "[llvm-translate] runtime"
+        self.emit_runtime_declarations(runtime_provider_symbols)
+
+        # DS3: line-table debug info. Emit the DWARF compile-unit header once,
+        # up front, keyed off the first function whose MIR span carries a
+        # real source file (begin_function's caller passes fn_.span for
+        # ordinary functions -- see mir_data.spl:62 / function_lowering.spl:123).
+        # Falls back to a synthetic "<module>.spl" name for the rare synthetic
+        # functions (module init, generic specializations) built with a nil/
+        # empty span. Per-function DISubprogram + !dbg attachment happens in
+        # translate_function.
+        if self.debug_info:
+            var dbg_source_file = ""
+            for fn_dbg in sorted_funcs:
+                if fn_dbg.span.file != "":
+                    dbg_source_file = fn_dbg.span.file
+                    break
+            if dbg_source_file == "":
+                dbg_source_file = "{module.name}.spl"
+            val (dbg_filename, dbg_directory) = debug_info_split_path(debug_info_prefix_map_path(dbg_source_file, cwd()))
+            self.builder.emit_debug_info_header(dbg_filename, dbg_directory)
+
         # XRay fail-closed admission (design A.5): LLVM sleds are admitted for
         # Linux, Darwin (aarch64/x86_64), and Windows triples; mode 1 (exit sleds
         # without tail-exit sleds) has no LLVM spelling; the debug-only bootstrap
@@ -1590,14 +1611,14 @@ impl MirTextCodegen for MirToLlvm:
     me first_unemitted_call_destination(body: MirBody) -> i64:
         """Return the first MIR Call destination without an emitted LLVM SSA
         definition, or -1 when every value-producing Call was emitted."""
-        val call_disc = _sffi_enum_discriminant(MirInstKind.Call(None, mir_operand_const_int(0), []))
+        val call_disc = _sffi_mir_inst_kind_discriminant(MirInstKind.Call(None, mir_operand_const_int(0), []))
         var block_i = 0
         while block_i < body.blocks.len():
             val instructions = body.blocks[block_i].instructions
             var instruction_i = 0
             while instruction_i < instructions.len():
                 val inst = instructions[instruction_i]
-                if _sffi_enum_discriminant<MirInstKind>(inst.kind) == call_disc:
+                if _sffi_mir_inst_kind_discriminant(inst.kind) == call_disc:
                     # Typed accessor, not raw payload/tuple decoding -- see
                     # MirInst.bootstrap_call_dest_local_id. -1 covers both a
                     # void Call and a non-Call, so nothing to account for.
@@ -1643,7 +1664,7 @@ impl MirTextCodegen for MirToLlvm:
         self.current_inst_span = inst.span
         _llvm_ensure_inst_discs()
         val inst_kind = inst.kind
-        val inst_disc = _sffi_enum_discriminant(inst_kind)
+        val inst_disc = _sffi_mir_inst_kind_discriminant(inst_kind)
         if bootstrap_debug:
             print "[mir-to-llvm] instruction:kind index={index}"
         if bootstrap_debug:
@@ -1982,7 +2003,7 @@ impl MirTextCodegen for MirToLlvm:
                 # Not a variant: every MirInstKind now has an arm above, so this
                 # is reachable only by a NEW upstream variant with no arm here,
                 # or by a mis-decoded enum handle. It used to be a silent `()`.
-                val unknown_llvm_inst_disc = _sffi_enum_discriminant(inst_kind)
+                val unknown_llvm_inst_disc = _sffi_mir_inst_kind_discriminant(inst_kind)
                 eprint("[mir-to-llvm] E-BACKEND-LLVM-INST-Unknown disc={unknown_llvm_inst_disc} at={llvm_format_span(inst.span)}")
                 self.emit_unsupported_panic("E-BACKEND-LLVM-INST-Unknown: no LLVM backend arm for MIR instruction kind (discriminant {unknown_llvm_inst_disc}) at {llvm_format_span(inst.span)}")
         self.mark_instruction_dest_defined_at(instructions, index)
@@ -2118,7 +2139,7 @@ impl MirTextCodegen for MirToLlvm:
             # word carries no value; 0 is its only sound encoding. Without this
             # arm the fallthrough recorded 'unsupported LLVM value conversion
             # from void to i64' and poisoned the whole module (measured in
-            # lib.nogc_sync_mut.test_runner.runner_lifecycle.cleanup_and_exit,
+            # app.test_runner.nogc_sync_mut.runner_lifecycle.cleanup_and_exit,
             # 2026-10-15; see site-19 addendum).
             return self.ret_value_for_type(dst_ty, "0")
         if dst_ty == "void" or dst_ty == "unit":
@@ -2337,7 +2358,24 @@ impl MirTextCodegen for MirToLlvm:
                 return "define internal i64 @" + name + "(i64 %base, i64 %offset)" + load_attrs + read_ir + "\n  ret i64 %value\n}"
             val write_ir = if name == "spl_store_i64": "  store i64 %value, ptr %address, align 1" else: "  %byte = trunc i64 %value to i8\n  store i8 %byte, ptr %address, align 1"
             return "define internal void @" + name + "(i64 %base, i64 %offset, i64 %value)" + store_attrs + write_ir + "\n  ret void\n}"
+        if name == "spl_call_void0_v1":
+            # Only the LLVM backend owns this intrinsic. Other backends retain
+            # the unresolved extern and fail at link instead of routing through
+            # rt_closure_func_ptr or silently treating the integer as a closure.
+            return "define internal void @spl_call_void0_v1(i64 %fn_ptr) alwaysinline {\n  %callee = inttoptr i64 %fn_ptr to ptr\n  call void %callee()\n  ret void\n}"
         var ret_ty = self.lookup_function_return_type(name)
+        if (name == "spl_f64_to_bits" or name == "spl_bits_to_f64") and self.function_param_types.has(name):
+            val params: [text] = self.function_param_types[name]
+            # Numeric casts lose the zero sign or the payload of a NaN.
+            if params.len() == 1:
+                if name == "spl_f64_to_bits" and params[0] == "double" and ret_ty == "i64":
+                    return "define internal i64 @spl_f64_to_bits(double %value) alwaysinline nounwind memory(none) willreturn {\n  %bits = bitcast double %value to i64\n  ret i64 %bits\n}"
+                if name == "spl_bits_to_f64" and params[0] == "i64" and ret_ty == "double":
+                    return "define internal double @spl_bits_to_f64(i64 %bits) alwaysinline nounwind memory(none) willreturn {\n  %value = bitcast i64 %bits to double\n  ret double %value\n}"
+        if name.starts_with("spl_pure_mutex_") and self.builder.size_type == "i64" and self.function_param_types.has(name):
+            val body = llvm_pure_mutex_intrinsic_v1(name, ret_ty, self.function_param_types[name])
+            if body != "":
+                return body
         if ret_ty == "" or ret_ty == "nil":
             ret_ty = "i64"
         if ret_ty != "void":
@@ -2377,6 +2415,9 @@ impl MirTextCodegen for MirToLlvm:
         self.function_param_types[name] = param_tys
 
     me remember_function_param_types_from_signature(name: text, sig: MirSignature):
+        # Only a fixed extern signature authorizes the float bitcast body.
+        if sig.is_variadic and (name == "spl_f64_to_bits" or name == "spl_bits_to_f64"):
+            return
         var param_tys: [text] = []
         for param in sig.params:
             param_tys = param_tys.push(self.valid_llvm_type(self.llvm_type_text(param)))
@@ -3021,6 +3062,33 @@ impl MirTextCodegen for MirToLlvm:
         self.builder.emit_and(masked, ty, amount, "{bits_minus_one}")
         masked
 
+    me emit_signed_div_or_rem(dest_name: text, ty: text, left_val: text, right_val: text, is_rem: bool):
+        """Emit signed integer division or remainder with INT_MIN / -1 wrap guard.
+
+        Matches seed codegen (codegen/instr/core.rs): `sdiv`/`srem` on
+        (INT_MIN, -1) is UB in LLVM IR and raises #DE on x86 idiv. Replace a
+        `-1` divisor with `1` before `sdiv`/`srem`, then select `0 - left` (div)
+        or `0` (rem) so two's-complement wrapping matches the interpreter."""
+        if not is_integer_type(ty):
+            if is_rem:
+                self.builder.emit_rem(dest_name, ty, left_val, right_val)
+            else:
+                self.builder.emit_div(dest_name, ty, left_val, right_val)
+            return
+        val is_neg_one = self.builder.fresh_local()
+        self.builder.emit_icmp_eq(is_neg_one, ty, right_val, "-1")
+        val safe_rhs = self.builder.fresh_local()
+        self.builder.emit_select(safe_rhs, is_neg_one, ty, "1", right_val)
+        val raw_res = self.builder.fresh_local()
+        if is_rem:
+            self.builder.emit_rem(raw_res, ty, left_val, safe_rhs)
+            self.builder.emit_select(dest_name, is_neg_one, ty, "0", raw_res)
+        else:
+            self.builder.emit_div(raw_res, ty, left_val, safe_rhs)
+            val negated = self.builder.fresh_local()
+            self.builder.emit_neg(negated, ty, left_val)
+            self.builder.emit_select(dest_name, is_neg_one, ty, negated, raw_res)
+
     me translate_binop(dest: LocalId, op: MirBinOp, left: MirOperand, right: MirOperand):
         """Translate binary operation. Uses nsw for signed int arithmetic."""
         val dest_id = self.local_id_value(dest)
@@ -3078,7 +3146,7 @@ impl MirTextCodegen for MirToLlvm:
                     # pattern as the negative i32 -7 (-7/2 == -3).
                     self.builder.emit_udiv(dest_name, ty, left_val, right_val)
                 else:
-                    self.builder.emit_div(dest_name, ty, left_val, right_val)
+                    self.emit_signed_div_or_rem(dest_name, ty, left_val, right_val, false)
             case Rem:
                 val left_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, bin_unsigned)
                 val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
@@ -3087,7 +3155,7 @@ impl MirTextCodegen for MirToLlvm:
                 elif self.get_operand_unsigned(left) or self.get_operand_unsigned(right):
                     self.builder.emit_urem(dest_name, ty, left_val, right_val)
                 else:
-                    self.builder.emit_rem(dest_name, ty, left_val, right_val)
+                    self.emit_signed_div_or_rem(dest_name, ty, left_val, right_val, true)
             case Pow:
                 val left_val = self.value_as_type_signed(left_raw, self.get_operand_type(left), ty, bin_unsigned)
                 val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)

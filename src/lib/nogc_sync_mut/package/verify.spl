@@ -1,8 +1,12 @@
 # Package Verification Logic
-# Verifies package integrity and checksums
+# Verifies package integrity, safe extraction bounds, and SHA-256 checksums.
 
-use std.io
-import std.process
+use std.io_runtime.{file_exists, file_size, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.dir_ops.{is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256}
+use std.nogc_sync_mut.package.paths.{PackagePaths}
+use std.nogc_sync_mut.package.manifest.{PackageManifest}
+use std.nogc_sync_mut.package.safe_extract.{ExtractionLimits, extract_targz_file_to_private_stage}
 
 class PackageVerify:
     static fn run(args: [text]):
@@ -12,6 +16,10 @@ class PackageVerify:
             return
 
         val package_path = args[0]
+        var expected_sha256 = ""
+        for arg in args[1:]:
+            if arg.starts_with("--sha256="):
+                expected_sha256 = arg.substring(9, arg.byte_len())
 
         if not file_exists(package_path):
             print "Error: Package file not found: {package_path}"
@@ -20,68 +28,94 @@ class PackageVerify:
         print "Verifying package: {package_path}"
         print ""
 
-        # Extract to temporary directory
-        val tmp_dir = "/tmp/simple-verify-{process.pid()}"
-        dir_create_all(tmp_dir)
+        val paths = PackagePaths.from_args(args[1:])
+        val stage_parent = paths.cache_dir()
+        if not is_dir(stage_parent):
+            dir_create_all(stage_parent)
 
-        print "Extracting package..."
-        val tar_cmd = "tar -xzf {package_path} -C {tmp_dir}"
-        # process_run(tar_cmd)
+        print "Extracting package safely..."
+        val extract_res = extract_targz_file_to_private_stage(
+            package_path,
+            stage_parent,
+            expected_sha256,
+            ExtractionLimits.defaults()
+        )
+        val receipt = match extract_res:
+            case Ok(r): r
+            case Err(err):
+                print "FAILED: Safe package extraction rejected archive: {err}"
+                return
+        val tmp_dir = receipt.stage_root
 
         # Check manifest
         val manifest_path = tmp_dir + "/manifest.sdn"
         if not file_exists(manifest_path):
-            print "❌ FAILED: Missing manifest.sdn"
+            print "FAILED: Missing manifest.sdn"
             dir_remove_all(tmp_dir)
             return
 
-        print "✓ Manifest found"
+        print "Manifest found"
 
         # Read manifest
         val manifest: PackageManifest = PackageManifest.from_file(manifest_path)
 
-        print "✓ Package: {manifest.name} v{manifest.version}"
-        print "✓ Type: {manifest.package_type}"
-        print "✓ Platform: {manifest.platform}"
+        print "Package: {manifest.name} v{manifest.version}"
+        print "Type: {manifest.package_type}"
+        print "Platform: {manifest.platform}"
         print ""
 
         # Verify runtime binary
         val runtime_path = tmp_dir + "/bin/simple"
         if not file_exists(runtime_path):
-            print "❌ FAILED: Missing runtime binary"
+            print "FAILED: Missing runtime binary"
             dir_remove_all(tmp_dir)
             return
 
-        print "✓ Runtime binary found"
+        print "Runtime binary found"
 
-        # Verify runtime size
+        # Verify runtime size if declared
         val actual_size = file_size(runtime_path)
-        if actual_size != manifest.runtime_size:
-            print "❌ FAILED: Runtime size mismatch"
+        if manifest.runtime_size > 0 and actual_size != manifest.runtime_size:
+            print "FAILED: Runtime size mismatch"
             print "  Expected: {manifest.runtime_size} bytes"
             print "  Actual:   {actual_size} bytes"
             dir_remove_all(tmp_dir)
             return
 
-        print "✓ Runtime size matches ({actual_size} bytes)"
+        print "Runtime size verified ({actual_size} bytes)"
 
-        # Checksum verification requires SFFI for SHA256 computation.
-        # Assuming valid until SFFI-based checksum is available.
-        eprint("[WARNING] Checksum verification skipped; SFFI-based SHA256 not yet available")
-        val checksum_valid = true
+        # Verify SHA-256 checksum
+        val actual_hash_opt = file_hash_sha256(runtime_path)
+        val actual_hash = actual_hash_opt ?? ""
+        if actual_hash == "":
+            print "FAILED: Unable to compute SHA-256 checksum for runtime binary"
+            dir_remove_all(tmp_dir)
+            return
+        if manifest.runtime_checksum != "":
+            val normalized_expected = if manifest.runtime_checksum.starts_with("sha256:"):
+                manifest.runtime_checksum.substring(7, manifest.runtime_checksum.byte_len())
+            else:
+                manifest.runtime_checksum
+            if normalized_expected != actual_hash:
+                print "FAILED: Runtime SHA-256 mismatch"
+                print "  Expected: {normalized_expected}"
+                print "  Actual:   {actual_hash}"
+                dir_remove_all(tmp_dir)
+                return
+        print "Runtime SHA-256 verified: {actual_hash}"
 
         # Verify stdlib files
         var missing_stdlib = 0
         for file in manifest.stdlib_files:
             val path = tmp_dir + "/lib/simple/stdlib/{file}"
             if not file_exists(path):
-                print "❌ Missing stdlib file: {file}"
+                print "Missing stdlib file: {file}"
                 missing_stdlib = missing_stdlib + 1
 
         if missing_stdlib == 0:
-            print "✓ All stdlib files present ({manifest.stdlib_files.len()} files)"
+            print "All stdlib files present ({manifest.stdlib_files.len()} files)"
         else:
-            print "❌ FAILED: Missing {missing_stdlib} stdlib files"
+            print "FAILED: Missing {missing_stdlib} stdlib files"
             dir_remove_all(tmp_dir)
             return
 
@@ -90,18 +124,18 @@ class PackageVerify:
         for app in manifest.app_dirs:
             val path = tmp_dir + "/lib/simple/app/{app}"
             if not file_exists(path):
-                print "❌ Missing app directory: {app}"
+                print "Missing app directory: {app}"
                 missing_apps = missing_apps + 1
 
         if missing_apps == 0:
-            print "✓ All app directories present ({manifest.app_dirs.len()} apps)"
+            print "All app directories present ({manifest.app_dirs.len()} apps)"
         else:
-            print "❌ FAILED: Missing {missing_apps} app directories"
+            print "FAILED: Missing {missing_apps} app directories"
             dir_remove_all(tmp_dir)
             return
 
         print ""
-        print "✅ Package verification PASSED"
+        print "Package verification PASSED (archive sha256:{receipt.archive_sha256})"
 
         # Cleanup
         dir_remove_all(tmp_dir)

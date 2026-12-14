@@ -105,7 +105,8 @@ use os.compositor.pixel_content_store.{
     pixel_content_store_add,
     pixel_content_store_width,
     pixel_content_store_height,
-    pixel_content_store_length,
+    pixel_content_store_draw_address,
+    pixel_content_draw_word,
     pixel_content_store_color,
     pixel_content_store_set,
     pixel_content_store_release,
@@ -2782,30 +2783,26 @@ class Compositor:
                             s.scroll_y
                         )
                     elif s.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
-                        val length = pixel_content_store_length(
+                        val pixels = pixel_content_store_draw_address(
                             self.pixel_content_registry_addr,
-                            s.content_handle
+                            s.content_handle,
+                            (content_w as i64) * (content_h as i64)
                         )
-                        if length == content_w * content_h:
-                            # ponytail: scalar fallback avoids the broken
-                            # aggregate pixel ABI; use incremental row/col to
-                            # avoid per-pixel modulo and division.
+                        if pixels != 0:
                             val base_x = s.x + 4
                             val base_y = s.y + 32
                             var pixel: i64 = 0
                             var py: i64 = 0
+                            # cpu-lane-loop-ok: scalar pixel ABI requires row traversal without an aggregate buffer.
                             while py < content_h:
                                 val dst_y = base_y + py as i32
                                 var px: i64 = 0
+                                # cpu-lane-loop-ok: backend put_pixel owns clipping for each 64-bit source word.
                                 while px < content_w:
                                     self.backend.put_pixel(
                                         base_x + px as i32,
                                         dst_y,
-                                        pixel_content_store_color(
-                                            self.pixel_content_registry_addr,
-                                            s.content_handle,
-                                            pixel
-                                        )
+                                        pixel_content_draw_word(pixels, pixel)
                                     )
                                     pixel = pixel + 1
                                     px = px + 1

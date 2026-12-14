@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use cranelift_codegen::ir::{types, InstBuilder, UserFuncName};
+use cranelift_codegen::ir::{types, AbiParam, InstBuilder, UserFuncName};
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable, Flags};
 use cranelift_codegen::Context;
@@ -164,6 +164,9 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         }
                         // The inlined `[u32]` set traps on a byte-packed `[u8]`
                         // through this cold-branch symbol, never named in MIR.
+                        if base == "rt_typed_words_i64_set" && func.fresh_closure_call_ids.is_some() {
+                            names.insert("rt_array_free".to_string());
+                        }
                         if base == "rt_typed_words_u32_set" {
                             names.insert("rt_typed_words_byte_write_trap".to_string());
                         }
@@ -184,7 +187,7 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         // on a packed `[f64]` array through this cold-branch
                         // symbol (`trap_typed_word_store_into_packed_f64`), which
                         // is never named in MIR.
-                        if base == "rt_struct_check_type" {
+                        if base == "rt_struct_check_type" || base == "rt_struct_type_id" {
                             names.insert("rt_struct_alloc_typed".to_string());
                         }
                         if matches!(
@@ -237,8 +240,15 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         op: crate::hir::BinOp::Div | crate::hir::BinOp::Mod,
                         ..
                     } => {
-                        // The JIT's zero-divisor check, a cold-branch symbol.
+                        // The hosted zero-divisor check, a cold-branch symbol.
                         names.insert("rt_trap_div_zero".to_string());
+                    }
+                    MirInst::BinOp {
+                        op: crate::hir::BinOp::Pow,
+                        ..
+                    } => {
+                        // The integer `**` negative-exponent check.
+                        names.insert("rt_trap_negative_exponent".to_string());
                     }
                     MirInst::IndexSet { .. } => {
                         names.insert("rt_index_set".to_string());
@@ -556,6 +566,9 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         // try_emit_vtable_type_switch (closures_structs.rs)
                         // falls back to rt_method_not_found on a vtable miss.
                         names.insert("rt_method_not_found".to_string());
+                        if matches!(func_name.as_str(), "Array.reduce" | "Array.fold") {
+                            names.insert("rt_typed_f64_at".to_string());
+                        }
                         let method_suffix = func_name.rsplit('.').next().unwrap_or(func_name.as_str());
                         // Same table the method lowering consults, so a method it
                         // routes to `rt_math_*` is always predeclared here.
@@ -658,6 +671,44 @@ fn make_module_init_dynamic_name(module_name: &str) -> String {
     }
 }
 
+/// Todo 1124: for each module-level `val G = F` whose closure is built over
+/// `F$boxed` by `generate_module_init`, the facts word of that thunk
+/// (`closure_boxed_entry::fn_value_thunk_facts`): from `F`'s own signature
+/// when this unit defines it, else from `G`'s function type (the import
+/// thunk is built from that type). None when releases are off (the JIT
+/// sandbox) or nothing would be freed.
+fn global_init_function_facts(
+    mir: &crate::mir::MirModule,
+    functions: &[crate::mir::MirFunction],
+) -> std::collections::HashMap<String, i64> {
+    let mut out = std::collections::HashMap::new();
+    if !functions.iter().any(|f| f.closure_box_releases) {
+        return out;
+    }
+    for (global_name, func_name) in &mir.global_init_functions {
+        let local = functions.iter().find(|f| &f.name == func_name && !f.blocks.is_empty());
+        let facts = if let Some(func) = local {
+            let params: Vec<crate::hir::TypeId> = func.params.iter().map(|p| p.ty).collect();
+            super::closure_boxed_entry::fn_value_thunk_facts(&params, func.return_type)
+        } else {
+            let fn_ty = mir
+                .globals
+                .iter()
+                .find(|(name, _, _)| name == global_name)
+                .and_then(|(_, ty, _)| mir.type_registry.get(*ty));
+            let Some(crate::hir::HirType::Function { params, ret }) = fn_ty else {
+                continue;
+            };
+            super::closure_boxed_entry::fn_value_thunk_facts(params, *ret)
+        };
+        let word = facts.encode();
+        if word != 0 {
+            out.insert(global_name.clone(), word);
+        }
+    }
+    out
+}
+
 fn find_dynamic_init_func_ids(
     func_ids: &BTreeMap<String, cranelift_module::FuncId>,
     module_name: &Option<String>,
@@ -737,6 +788,13 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             // Frees the boxed text copy after `rt_string_builder_push`
             // (`boxed_text_copy_freed_after_call`, calls.rs).
             | "rt_string_free"
+            // Todo 1125: the guarded release of a string the compiler proved
+            // dead, and its creation-time ownership answer.
+            | "rt_string_unscoped"
+            | "rt_string_release_fresh"
+            // Todo 1149: creation-time ownership answer of a released object local.
+            | "rt_object_unscoped"
+            | "rt_object_release_ok"
             | "rt_print_str"
             | "rt_println_str"
             | "rt_eprint_str"
@@ -770,6 +828,7 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_enum_new"
             | "rt_enum_new_none"
             | "rt_enum_register_name"
+            | "rt_enum_register_raw_f64_payload"
             | "rt_enum_discriminant"
             | "rt_enum_id"
             | "rt_enum_payload"
@@ -829,6 +888,12 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_opt_f64_value_to_string"
             | "rt_opt_bool_to_string"
             | "rt_opt_f64_to_string"
+            | "rt_option_float_pack"
+            | "rt_float_option_release_word"
+            | "rt_box_flat_i64_option_for_any"
+            | "rt_box_flat_bool_option_for_any"
+            | "rt_box_flat_f64_option_for_any"
+            | "rt_box_tagged_option_for_any"
             | "rt_hash_text"
             | "rt_value_bool"
             | "rt_interp_call"
@@ -868,6 +933,25 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             // module to the interpreter.
             | "rt_value_unbox_int"
             | "rt_value_as_float"
+            // Todo 1124: the indirect-call door and `UnboxFloat` free a
+            // closure-boundary f64 box the callee consumed; neither is a MIR
+            // call node, so the symbol must be declared without one.
+            | "rt_float_release_fresh"
+            // Todo 1124: a closure's boundary facts are stamped at creation
+            // and read by the indirect-call door, both straight from codegen.
+            | "rt_closure_set_boundary_facts"
+            | "rt_closure_boundary_facts"
+            | "rt_closure_new_text_borrow"
+            | "rt_closure_borrows_text"
+            // Todo 1124: a closure created and only called in one block is
+            // freed at the block's end (when its creation was unscoped),
+            // straight from codegen.
+            | "rt_closure_release_fresh"
+            | "rt_closure_unscoped"
+            // Todo 1124: raw fast-path direct blocks of `compile_indirect_call`
+            // take their unscoped token at the call door and release it after
+            // the raw body returns, straight from codegen.
+            | "rt_float_unscoped_token"
             // Runtime-facing closure convention (2026-08-21): ClosureCreate now
             // allocates a real `HeapObjectType::Closure` via rt_closure_new and
             // seats its captures with rt_closure_set_capture; the outlined body
@@ -990,6 +1074,11 @@ pub struct CodegenBackend<M: Module> {
     /// into every `InstrContext`, on the calling thread and on translation
     /// workers, as the lane marker for the JIT's runtime error reports.
     pub jit_runtime_errors: bool,
+    pub(super) trusted_closure_runtime: bool,
+    pub(super) pinned_float_add: bool,
+    pub(super) pinned_float_fold: bool,
+    pub(super) trusted_reader_runtime: bool,
+    pub(super) trusted_reader_disposal: bool,
     /// The module's ISA, for codegen workers (`module.isa()` borrows the module).
     pub codegen_isa: Option<OwnedTargetIsa>,
     /// Counters for the most recent `compile_all_functions` body loop.
@@ -1888,6 +1977,11 @@ impl<M: Module> CodegenBackend<M> {
             global_vtable_trait_redirects: std::sync::Arc::new(BTreeMap::new()),
             codegen_workers: 0,
             jit_runtime_errors: false,
+            trusted_closure_runtime: false,
+            pinned_float_add: false,
+            pinned_float_fold: false,
+            trusted_reader_runtime: false,
+            trusted_reader_disposal: false,
             codegen_isa: None,
             body_loop_stats: BodyLoopStats::default(),
             capture_code: None,
@@ -3186,6 +3280,7 @@ impl<M: Module> CodegenBackend<M> {
         // before referenced_call_names so helper callees are declared.
         let mut functions =
             super::cold_outline::outline_cold_branch_calls(functions, &self.function_return_types);
+        super::closure_boxed_entry::record_named_fn_value_facts(mir, &mut functions);
         // Mark after inlining and outlining, so generated helper bodies are
         // sandboxed too.
         if let Some(state_addr) = self.sandbox_state_addr {
@@ -3205,7 +3300,28 @@ impl<M: Module> CodegenBackend<M> {
             .filter(|func| !func.blocks.is_empty())
             .map(|func| func.name.clone())
             .collect();
-        if !Self::can_omit_runtime_imports(mir, &functions) || module_init_trace_enabled() {
+        super::closure_abi::check_definitions(&self.runtime_funcs, &locally_defined_names)?;
+        self.pinned_float_add = self.pinned_float_add && crate::linker::NativeCapsule::FLOAT_ADD_FAMILY.iter().all(|&name|
+            !locally_defined_names.contains(name) && !self.use_map.contains_key(name)
+                && !self.import_map.contains_key(name));
+        use crate::linker::NativeCapsule;
+        self.pinned_float_fold = self.pinned_float_fold && self.pinned_float_add
+            && !mir.extern_fn_names.contains(NativeCapsule::FOLD_QUERY)
+            && NativeCapsule::FLOAT_FOLD_FAMILY.iter().all(|&name| !locally_defined_names.contains(name)
+                && !self.use_map.contains_key(name) && !self.import_map.contains_key(name));
+        if self.pinned_float_fold {
+            referenced_names.extend(NativeCapsule::FLOAT_FOLD_FAMILY.iter().map(|&name| name.to_string()));
+            let mut signature = self.module.make_signature();
+            signature.params.extend([AbiParam::new(types::I64); 2]);
+            signature.returns.push(AbiParam::new(types::I8));
+            let query = self.module.declare_function(NativeCapsule::FOLD_QUERY, Linkage::Import, &signature)
+                .map_err(|error| BackendError::ModuleError(error.to_string()))?;
+            self.runtime_funcs.insert(NativeCapsule::FOLD_QUERY, query);
+        }
+        if self.pinned_float_add {
+            referenced_names.extend(crate::linker::NativeCapsule::FLOAT_ADD_FAMILY.iter().map(|&s| s.to_string()));
+        }
+        if self.pinned_float_add || !Self::can_omit_runtime_imports(mir, &functions) || module_init_trace_enabled() {
             if native_trace {
                 eprintln!(
                     "[rust-jit] compile_all runtime declarations start referenced={}",
@@ -3264,8 +3380,26 @@ impl<M: Module> CodegenBackend<M> {
         // run after `declare_functions` (every outlined lambda must already be
         // in `func_ids`) and before any body that references one.
         // See codegen/closure_boxed_entry.rs.
+        let factories = if self.trusted_closure_runtime && !crate::runtime_profile::is_profiling_active()
+            && std::env::var_os("SIMPLE_ALLOW_STUB_FALLBACK").is_none()
+        {
+            super::fresh_closure_factory::candidates(&functions, &self.func_ids, mir)
+        } else {
+            Vec::new()
+        };
         self.emit_boxed_closure_entries(&functions)?;
         self.emit_boxed_fn_value_entries(mir, &functions)?;
+        if !factories.is_empty()
+            && super::fresh_closure_factory::imports_are_canonical(&self.module, &self.func_ids, &self.runtime_funcs)
+        {
+            let readers = self.trusted_reader_runtime && super::fresh_closure_factory::reader_imports_are_canonical(
+                &self.module, &self.func_ids, &self.runtime_funcs,
+            );
+            let disposal = readers && self.trusted_reader_disposal && super::fresh_closure_factory::disposal_imports_are_canonical(
+                &self.module, &self.func_ids, &self.runtime_funcs,
+            );
+            super::fresh_closure_factory::record_calls(&mut functions, &self.func_ids, factories, readers, disposal);
+        }
         if native_trace {
             eprintln!("[rust-jit] compile_all function bodies start");
         }
@@ -3437,10 +3571,12 @@ impl<M: Module> CodegenBackend<M> {
             || !mir.global_init_structs.is_empty()
             || !dynamic_init_func_ids.is_empty()
         {
+            let init_function_facts = global_init_function_facts(mir, &functions);
             self.generate_module_init(
                 &mir.global_init_strings,
                 &mir.global_init_arrays,
                 &mir.global_init_functions,
+                &init_function_facts,
                 &mir.global_init_structs,
                 &dynamic_init_func_ids,
                 &mir.extern_fn_names,
@@ -3463,6 +3599,7 @@ impl<M: Module> CodegenBackend<M> {
         init_strings: &std::collections::HashMap<String, String>,
         init_arrays: &std::collections::HashMap<String, crate::hir::HirGlobalArrayInit>,
         init_functions: &std::collections::HashMap<String, String>,
+        init_function_facts: &std::collections::HashMap<String, i64>,
         init_structs: &std::collections::HashMap<String, crate::hir::HirGlobalStructInit>,
         dynamic_init_func_ids: &[cranelift_module::FuncId],
         extern_fn_names: &std::collections::HashSet<String>,
@@ -3913,12 +4050,23 @@ impl<M: Module> CodegenBackend<M> {
                     .runtime_funcs
                     .get("rt_closure_new")
                     .ok_or_else(|| BackendError::ModuleError("rt_closure_new not declared".into()))?;
-                let new_ref = self.module.declare_func_in_func(new_id, builder.func);
+                let create = super::closure_abi::ClosureOp::Create.bind(&mut self.module, &mut builder, &self.runtime_funcs, new_id);
                 let boxed_ref = self.module.declare_func_in_func(boxed_id, builder.func);
                 let addr = builder.ins().func_addr(types::I64, boxed_ref);
                 let count = builder.ins().iconst(types::I32, 0);
-                let call = builder.ins().call(new_ref, &[addr, count]);
-                builder.inst_results(call)[0]
+                let closure = create.emit(&mut builder, &[addr, count]);
+                // Todo 1124: the thunk's boundary facts, as a `GlobalLoad`
+                // of the function stamps them (`global_init_function_facts`).
+                if let Some(&word) = init_function_facts.get(global_name.as_str()) {
+                    let set_id = *self
+                        .runtime_funcs
+                        .get("rt_closure_set_boundary_facts")
+                        .ok_or_else(|| BackendError::ModuleError("rt_closure_set_boundary_facts not declared".into()))?;
+                    let set_ref = self.module.declare_func_in_func(set_id, builder.func);
+                    let word = builder.ins().iconst(types::I64, word);
+                    builder.ins().call(set_ref, &[closure, word]);
+                }
+                closure
             } else if is_extern {
                 let func_id = self
                     .func_ids
@@ -4893,7 +5041,7 @@ mod tests {
             backend.ensure_runtime_functions_declared(
                 &HashSet::from(["rt_string_new".to_string()]), &HashSet::new(),
             ).expect("declare runtime string allocator");
-            backend.generate_module_init(&strings, &Default::default(), &Default::default(), &Default::default(), &[], &Default::default())
+            backend.generate_module_init(&strings, &Default::default(), &Default::default(), &Default::default(), &Default::default(), &[], &Default::default())
                 .expect("compile initializer calling runtime");
             super::super::shared::create_body_stub(&mut backend.module, &mut backend.ctx, "outlined_body")
                 .expect("compile outlined body");
@@ -4916,7 +5064,7 @@ mod tests {
         let mut backend = test_backend();
         backend.set_module_prefix("init_owner".to_string());
         backend.generate_module_init(
-            &Default::default(), &Default::default(), &Default::default(),
+            &Default::default(), &Default::default(), &Default::default(), &Default::default(),
             &Default::default(), &[], &Default::default(),
         ).expect("emit module initializer");
         let bytes = backend.module.finish().emit().expect("emit COFF");

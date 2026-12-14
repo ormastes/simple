@@ -1,0 +1,56 @@
+#!/bin/sh
+# Exercise original two-argument call sites with an admitted source/candidate.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+src=$tmp/source
+lib=$src/scripts/bootstrap/lib
+mkdir -p "$lib" "$tmp/output/stage3/test-linux-gnu/stage2-admitted"
+cp "$repo/scripts/bootstrap/lib/stage2-slim-cgroup.shs" "$lib/"
+# This fixture checks routing only; the kernel gate has independent tests.
+cat >>"$lib/stage2-slim-cgroup.shs" <<'STUB'
+stage2_verification_rss_export() { printf 'matrix %s %s %s %s\n' "$1" "$3" "$4" "$5"; }
+STUB
+compiler=$tmp/output/stage3/test-linux-gnu/stage2-admitted/simple
+printf '#!/bin/sh\nexit 0\n' >"$compiler"; chmod +x "$compiler"
+sha=$(sha256sum "$compiler" | cut -d' ' -f1)
+printf 'candidate_path=%s\ncandidate_sha256=%s\n' "$compiler" "$sha" >"${compiler%/*}/admission.env"
+export repo tmp src compiler sha
+cat >"$src/scripts/bootstrap/bootstrap-from-scratch.sh" <<'CALLER'
+#!/bin/sh
+set -eu
+. "$repo/scripts/bootstrap/lib/tree-rss-policy.shs"
+bootstrap_tree_rss_whole_build_default_export() { echo generic; }
+cd "$src"
+repo_root=$src bootstrap_entry_dir=$src/scripts/bootstrap PLATFORM=test-linux-gnu
+output_dir=$tmp/output out=$output_dir plat=$PLATFORM
+stage2_status=0 stage2_tests_status=0 stage2_tests_build_threads=1 stage2_tests_workers=1 BOOTSTRAP_VERIFY_TEST_WORKERS=1
+root=$out/stage2-compiler-tests/$plat work=$root/verification
+stage2_tests_root=$root stage2_tests_work=$work stage2_tests_summary=$work/summary.env
+stage2_admitted_absolute=$compiler stage2_tests_sha=$sha stage2_tests_strategy=normal stage2_tests_profile=slim
+admit_threads=1 strategy=normal profile=slim
+if [ "${1:-}" = wrong-work ]; then stage2_tests_work=$tmp/other; work=$tmp/other; fi
+bootstrap_tree_rss_whole_build_export 1 "$src"
+CALLER
+for caller in bootstrap-from-scratch.sh admit-built-stage2-compiler-tests.shs unrelated.sh; do
+  path=$src/scripts/bootstrap/$caller
+  [ "$caller" = bootstrap-from-scratch.sh ] || cp "$src/scripts/bootstrap/bootstrap-from-scratch.sh" "$path"
+  expected='matrix 1 normal slim test-linux-gnu'
+  [ "$caller" != unrelated.sh ] || expected=generic
+  [ "$(sh "$path")" = "$expected" ]
+  [ "$(sh "$path" wrong-work)" = generic ]
+  if [ "$caller" != unrelated.sh ]; then
+    # The real script changes cwd before pricing. Both relative forms must
+    # still select the pinned launcher; a different same-named script must not.
+    [ "$(cd "$tmp" && sh "source/scripts/bootstrap/$caller")" = "$expected" ]
+    [ "$(cd "$src/scripts/bootstrap" && sh "./$caller")" = "$expected" ]
+    mkdir -p "$tmp/other"
+    cp "$path" "$tmp/other/$caller"
+    [ "$(cd "$tmp" && sh "other/$caller")" = generic ]
+  fi
+done
+printf 'changed\n' >"${compiler%/*}/admission.env"
+[ "$(sh "$src/scripts/bootstrap/bootstrap-from-scratch.sh")" = generic ]
+[ "$(sh "$src/scripts/bootstrap/admit-built-stage2-compiler-tests.shs")" = generic ]
+echo 'PASS: established cold/resume owner calls isolate the admitted matrix from legacy and unrelated callers'

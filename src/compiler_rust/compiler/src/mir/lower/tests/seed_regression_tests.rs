@@ -508,6 +508,51 @@ fn tail_if_statement_merge_slot_is_f64_when_float_and_int_arms_mix() {
     assert!(has_int_to_float_cast, "the integer arm must be converted to f64 before the merge store");
 }
 
+/// Bug: doc/08_tracking/bug/cranelift_f32_enum_payload_zero_2026-12-10.md
+/// A tail `match` over an `f32` payload with an unsuffixed float literal (`0.5`,
+/// typed `F64`) merges its arms as `F64` and widens the `F32` binding before the
+/// merge store, instead of falling back to an `I64` slot that zeroes both arms.
+#[test]
+fn tail_match_merge_slot_widens_f32_payload_and_f64_literal_to_f64() {
+    let mir = compile_to_mir(
+        "enum E:\n    A(f32)\n    B\nfn pay(e: E) -> f32:\n    match e:\n        E.A(v): v\n        E.B: 0.5\n",
+    )
+    .unwrap();
+    let func = mir.functions.iter().find(|f| f.name == "pay").expect("pay fn");
+
+    assert_eq!(if_merge_local_ty(func), Some(TypeId::F64), "f32+f64 arms must merge as f64");
+    let has_f32_to_f64_cast = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| {
+        matches!(i, crate::mir::MirInst::Cast { to_ty: TypeId::F64, from_ty: TypeId::F32, .. })
+    });
+    assert!(has_f32_to_f64_cast, "the f32 arm must be widened to f64 before the merge store");
+}
+
+/// Same bug, three arms: the nested tail merge mixes `f32` and `f64`, so the
+/// outer slot must see the nested slot's widened `F64` type (not `None`, which
+/// left the outer slot `F32` and stored the nested `F64` merge into it).
+#[test]
+fn nested_tail_match_merge_slots_widen_mixed_f32_f64_to_f64() {
+    for src in [
+        "enum T:\n    A(f32)\n    C(f32)\n    B\nfn pick(t: T) -> f32:\n    match t:\n        T.A(v): v\n        T.C(w): w\n        T.B: 0.5\n",
+        "enum T:\n    A(f32)\n    C(f32)\n    B\nfn pick(t: T) -> f32:\n    match t:\n        T.B: 0.5\n        T.A(v): v\n        T.C(w): w\n",
+    ] {
+        let mir = compile_to_mir(src).unwrap();
+        let func = mir.functions.iter().find(|f| f.name == "pick").expect("pick fn");
+        let merge_tys: Vec<TypeId> = func
+            .locals
+            .iter()
+            .filter(|l| l.name.starts_with("__if_merge_"))
+            .map(|l| l.ty)
+            .collect();
+        assert!(!merge_tys.is_empty(), "tail match must merge through __if_merge_ slots");
+        assert!(
+            merge_tys.iter().all(|t| matches!(*t, TypeId::F32 | TypeId::F64)),
+            "every merge slot must stay float, got {merge_tys:?}"
+        );
+        assert_eq!(merge_tys[0], TypeId::F64, "outer merge slot must widen to f64, got {merge_tys:?}");
+    }
+}
+
 #[test]
 fn or_suspend_keeps_eager_unconditional_evaluation() {
     let mir =
@@ -1006,5 +1051,69 @@ fn primitive_and_fixed_array_default_lower_in_mir() {
     assert!(
         !has_call(probe, "default") && !has_call(probe, "i64.default"),
         "primitive .default() should lower without dynamic dispatch"
+    );
+}
+
+#[test]
+fn unannotated_to_u64_result_ok_and_option_some_box_payload() {
+    let mir = compile_to_mir(
+        r#"fn get_u32(x: u32) -> u32:
+    x
+
+fn make_res(x: u32) -> Result<u64, text>:
+    val n = get_u32(x).to_u64()
+    Ok(n)
+
+fn make_opt(x: u32) -> Option<u64>:
+    val n = get_u32(x).to_u64()
+    Some(n)
+
+fn consume(x: u32) -> Result<u64, text>:
+    val packet_length = make_res(x)?
+    Ok(packet_length)
+"#,
+    )
+    .expect("compile_to_mir should lower unannotated to_u64() Result<u64, text> and Option<u64>");
+
+    let make_res = mir_fn(&mir, "make_res");
+    let make_opt = mir_fn(&mir, "make_opt");
+    let consume = mir_fn(&mir, "consume");
+
+    let has_u64_box_or_int_box = |f: &MirFunction| {
+        f.blocks.iter().flat_map(|b| &b.instructions).any(|inst| match inst {
+            MirInst::Call { target, .. } => target.name() == "rt_value_u64",
+            MirInst::BoxInt { .. } => true,
+            _ => false,
+        })
+    };
+    let has_result_ok = |f: &MirFunction| {
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|inst| matches!(inst, MirInst::ResultOk { .. }))
+    };
+    let has_option_some = |f: &MirFunction| {
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|inst| matches!(inst, MirInst::OptionSome { .. }))
+    };
+
+    assert!(
+        has_call(make_res, "rt_value_u64"),
+        "unannotated val n = x.to_u64(); Ok(n) must box via rt_value_u64, blocks: {:?}",
+        make_res.blocks
+    );
+    assert!(has_result_ok(make_res), "make_res must emit MirInst::ResultOk");
+    assert!(
+        has_call(make_opt, "rt_value_u64"),
+        "unannotated val n = x.to_u64(); Some(n) must box via rt_value_u64, blocks: {:?}",
+        make_opt.blocks
+    );
+    assert!(has_option_some(make_opt), "make_opt must emit MirInst::OptionSome");
+    assert!(
+        has_call(consume, "rt_value_as_u64") && has_u64_box_or_int_box(consume),
+        "consume ? + Ok(packet_length) must unbox u64 and re-box, blocks: {:?}",
+        consume.blocks
     );
 }

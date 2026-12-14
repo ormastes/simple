@@ -168,7 +168,50 @@ impl<M: Module> CodegenBackend<M> {
     }
 
     fn emit_one_boxed_entry(&mut self, lambda: &MirFunction) -> BackendResult<()> {
-        self.emit_boxed_entry_for(lambda, true)
+        let name = boxed_entry_name(&lambda.name);
+        let new_entry = !self.func_ids.contains_key(&name);
+        let candidate = self.runtime_funcs.contains_key(super::closure_abi::PINNED_GETTER)
+            && new_entry
+            && super::instr::pinned_text::is_reader(lambda);
+        self.emit_boxed_entry_for(lambda, true)?;
+        if new_entry && self.pinned_float_add {
+            if let Some(&entry) = self.func_ids.get(&name) {
+                if self.module.declarations().get_function_decl(entry).linkage == Linkage::Local {
+                    self.admit_float_entry(lambda, entry)?;
+                }
+            }
+        }
+        if candidate {
+            if let Some(&entry) = self.func_ids.get(&name) {
+                self.func_ids.add_pinned_text_reader(entry);
+            }
+        }
+        Ok(())
+    }
+
+    fn admit_float_entry(&mut self, lambda: &MirFunction, entry: cranelift_module::FuncId) -> BackendResult<()> {
+        use crate::linker::NativeCapsule;
+        let unary = super::instr::pinned_float::is_unary_add(lambda);
+        let fold = self.pinned_float_fold && self.func_ids.fold_wrappers.len() < 4 && super::pinned_fold::is_erased_add(lambda);
+        if !(unary || fold) {
+            return Ok(());
+        }
+        let canonical = |&name: &&str| {
+            let key = if name == "rt_seed_closure_abi_v1" { super::closure_abi::PINNED_GETTER } else { name };
+            self.runtime_funcs.get(key).is_some_and(|id| {
+                let decl = self.module.declarations().get_function_decl(*id);
+                decl.linkage == Linkage::Import && decl.name.as_deref() == Some(name)
+                    && self.func_ids.get(name).is_none_or(|local| local == id)
+            })
+        };
+        if NativeCapsule::FLOAT_ADD_FAMILY.iter().all(canonical) {
+            if unary {
+                self.func_ids.add_pinned_float_reader(entry);
+            } else if NativeCapsule::FLOAT_FOLD_FAMILY.iter().all(canonical) {
+                self.emit_fold_wrapper(entry)?;
+            }
+        }
+        Ok(())
     }
 
     /// `has_ctx`: the target's slot 0 is the closure ctx pointer (outlined
@@ -555,6 +598,72 @@ pub fn named_fn_value_targets(mir: &crate::mir::MirModule) -> Vec<String> {
         }
     }
     out
+}
+
+/// Todo 1124: the boundary facts of a function value's `$boxed` thunk for a
+/// target with these parameter and result types: an `f32`/`f64` parameter is
+/// decoded by the thunk (`unbox_arg`), so the caller's box is consumed; an
+/// `f32`/`f64` result is boxed afresh (`box_result`). Any other type passes
+/// the tagged word through, so nothing is claimed for it.
+pub fn fn_value_thunk_facts(params: &[TypeId], ret: TypeId) -> crate::mir::LambdaBoundaryFacts {
+    let is_float = |ty: TypeId| matches!(ty, TypeId::F32 | TypeId::F64);
+    crate::mir::LambdaBoundaryFacts {
+        borrowed_text_word: 0,
+        consumed_params: params.iter().map(|ty| is_float(*ty)).collect(),
+        fresh_result: is_float(ret),
+    }
+}
+
+/// Todo 1124: in every function that loads a named function `F` of this unit
+/// as a value (`named_fn_value_targets`), record the boundary facts of the
+/// `F$boxed` thunk the load wraps (`emit_boxed_entry_for`): an `f32`/`f64`
+/// parameter is decoded by the thunk (`unbox_arg`), so the caller's box is
+/// consumed; an `f32`/`f64` result is boxed afresh (`box_result`). Any other
+/// type passes the tagged word through, so nothing is claimed for it. The
+/// JIT stamps these on the closure `GlobalLoad` builds.
+///
+/// A function of ANOTHER unit loaded as a value (`imported_fn_value_targets`)
+/// gets the same facts from its value type: its thunk
+/// (`emit_boxed_import_entry_resolved`) decodes and boxes through the same
+/// `unbox_arg` / `box_result`.
+pub fn record_named_fn_value_facts(mir: &crate::mir::MirModule, functions: &mut [MirFunction]) {
+    let mut facts: std::collections::HashMap<String, crate::mir::LambdaBoundaryFacts> = named_fn_value_targets(mir)
+        .into_iter()
+        .filter_map(|name| {
+            let target = functions.iter().find(|f| f.name == name)?;
+            let params: Vec<TypeId> = target.params.iter().map(|p| p.ty).collect();
+            let mut facts = fn_value_thunk_facts(&params, target.return_type);
+            // A locally emitted thunk forwards a text word unchanged to this analysed body.
+            facts.borrowed_text_word = target.named_text_borrow_word;
+            (facts.encode() != 0 || facts.borrowed_text_word != 0).then_some((name, facts))
+        })
+        .collect();
+    for (name, params, ret) in imported_fn_value_targets(mir) {
+        let f = fn_value_thunk_facts(&params, ret);
+        if f.encode() != 0 {
+            facts.entry(name).or_insert(f);
+        }
+    }
+    if facts.is_empty() {
+        return;
+    }
+    // One pass over each function's instructions.
+    for func in functions.iter_mut().filter(|f| f.closure_box_releases) {
+        let mut loaded: Vec<String> = Vec::new();
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                if let crate::mir::MirInst::GlobalLoad { global_name, .. } = inst {
+                    if facts.contains_key(global_name) && !loaded.contains(global_name) {
+                        loaded.push(global_name.clone());
+                    }
+                }
+            }
+        }
+        for name in loaded {
+            let f = facts[&name].clone();
+            func.lambda_boundary_facts.insert(name, f);
+        }
+    }
 }
 
 /// Functions with NO body in this unit that some body loads as a value, with

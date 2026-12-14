@@ -1,0 +1,275 @@
+"""
+## Purpose and audience
+WP-24 video timeline edit model contract: tracks of clips placed in integer
+frames at an exact rational frame rate, with insert, ripple delete, trim
+in/out, split at playhead and move. Every edit is validated (no overlap on a
+track, in < out, within the source duration), reversible on the shared
+`CommandHistory`, and the timeline round-trips through canonical SDN, failing
+closed with named errors. Owner: `std.common.media.timeline`; timecode display
+goes through `std.common.media.timecode`. Audience: engineers building the
+video editor UI or exporter on this model.
+## Operator workflow
+bin/simple run test/01_unit/lib/common/video/timeline_edit_spec.spl
+## Compatibility and limitations
+Positions are integer frame indices; fps = fps_num / fps_den (29.97 is
+30000/1001). There is no float anywhere, so no edit drifts. Ripple delete
+shifts only the clip's own track. Keyframes, transitions, audio linking and
+compressed codecs are out of scope.
+## Verification guidance and troubleshooting
+A failing case names the frame or the error kind; recompute it from the
+`# oracle:` comment next to the expectation.
+"""
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+# @manual_section: video-timeline-contract
+
+use std.spec
+use std.spec.step
+use std.common.media.timeline.{Clip, Track, Timeline, TimelineEdit, TimelineError, TimelineSession, clip_duration, clip_end, timeline_new, timeline_apply, edit_invert, edit_insert, edit_ripple_delete, edit_trim_in, edit_trim_out, edit_split, edit_move, timeline_frame_timecode, timeline_encode, timeline_decode}
+use std.nogc_sync_mut.media.video_timeline_file.{video_timeline_save, video_timeline_load}
+
+fn _clip(id: text, source: text, start: i64, src_in: i64, src_out: i64, src_dur: i64) -> Clip:
+    Clip(id: id, source: source, start: start, source_in: src_in, source_out: src_out, source_duration: src_dur)
+
+fn _empty() -> Timeline:
+    if val Ok(tl) = timeline_new(30000, 1001, ["V1", "V2"]):
+        return tl
+    Timeline(fps_num: 0, fps_den: 0, tracks: [])
+
+fn _put(tl: Timeline, track: i64, c: Clip) -> Timeline:
+    if val Ok(next) = timeline_apply(tl, edit_insert(track, c)):
+        return next
+    tl
+
+# a: cam1 [0, 1800) of an 18000-frame source; b: cam2 [1800, 17982)
+fn _ab() -> Timeline:
+    _put(_put(_empty(), 0, _clip("a", "cam1", 0, 0, 1800, 18000)), 0, _clip("b", "cam2", 1800, 0, 16182, 20000))
+
+fn _kind(r: Result<Timeline, TimelineError>) -> text:
+    match r:
+        case Ok(_): "Ok"
+        case Err(e): e.kind()
+
+fn _edit_kind(tl: Timeline, e: Result<TimelineEdit, TimelineError>) -> text:
+    match e:
+        case Ok(edit): _kind(timeline_apply(tl, edit))
+        case Err(err): err.kind()
+
+fn _apply(tl: Timeline, e: Result<TimelineEdit, TimelineError>) -> Timeline:
+    if val Ok(edit) = e:
+        if val Ok(next) = timeline_apply(tl, edit):
+            return next
+    Timeline(fps_num: 0, fps_den: 0, tracks: [])
+
+fn _get(tl: Timeline, id: text) -> Clip:
+    for t in tl.tracks:
+        for c in t.clips:
+            if c.id == id:
+                return c
+    _clip("", "", -1, -1, -1, -1)
+
+fn _track_of(tl: Timeline, id: text) -> i64:
+    var i = 0
+    while i < tl.tracks.len():
+        for c in tl.tracks[i].clips:
+            if c.id == id:
+                return i
+        i = i + 1
+    -1
+
+fn _enc(tl: Timeline) -> text:
+    if val Ok(t) = timeline_encode(tl):
+        return t
+    "ENCODE-ERR"
+
+fn _tc(tl: Timeline, frame: i64, df: bool) -> text:
+    match timeline_frame_timecode(tl, frame, df):
+        case Ok(t): t
+        case Err(e): e.kind()
+
+describe "video timeline edits are frame exact":
+    it "clip boundaries display as SMPTE drop-frame timecode at 29.97":
+        # @req REQ-WP24-011
+        # @capture(statistics): clip end frames and their drop-frame labels
+        step("Place a 1800-frame clip and a 16182-frame clip end to end at 30000/1001")
+        val tl = _ab()
+        expect(clip_end(_get(tl, "a"))).to_equal(1800)
+        expect(clip_end(_get(tl, "b"))).to_equal(17982)
+        step("Label the boundaries through the timecode owner")
+        # oracle: SMPTE ST 12-1, frame = 30*(60m+s) + f - 2*(m - m/10): 1800 -> 00:01:00;02
+        expect(_tc(tl, 1800, true)).to_equal("00:01:00;02")
+        expect(_tc(tl, 1799, true)).to_equal("00:00:59;29")
+        # oracle: 18000 - 2*9 = 17982 -> 00:10:00;00
+        expect(_tc(tl, 17982, true)).to_equal("00:10:00;00")
+        # oracle: non-drop labels count 30 nominal frames per second: 1800 -> 00:01:00:00
+        expect(_tc(tl, 1800, false)).to_equal("00:01:00:00")
+        step("Drop-frame at 25 fps is refused by the timecode owner")
+        if val Ok(pal) = timeline_new(25, 1, ["V1"]):
+            expect(_tc(pal, 100, true)).to_equal("InvalidRate")
+            # oracle: 25 fps non-drop, 100 frames = 4 s
+            expect(_tc(pal, 100, false)).to_equal("00:00:04:00")
+        expect(_kind(timeline_new(30000, 0, ["V1"]))).to_equal("InvalidRate")
+
+    it "splitting at the playhead yields two clips whose source ranges abut exactly":
+        # @req REQ-WP24-008
+        # @capture(statistics): split durations for several playheads
+        step("Split clip a [0, 1800) at frame 900")
+        val tl = _apply(_ab(), edit_split(_ab(), "a", 900, "a2"))
+        # oracle: left = 900 - 0, right = 1800 - 900, sum 1800
+        expect(clip_duration(_get(tl, "a"))).to_equal(900)
+        expect(clip_duration(_get(tl, "a2"))).to_equal(900)
+        expect(_get(tl, "a2").start).to_equal(900)
+        expect(_get(tl, "a2").source_in).to_equal(900)
+        expect(_get(tl, "a").source_out).to_equal(900)
+        step("Generalize over playheads 1, 450, 1234, 1799")
+        for p in [1, 450, 1234, 1799]:
+            val s = _apply(_ab(), edit_split(_ab(), "a", p, "x"))
+            # oracle: left = p, right = 1800 - p, right.source_in = p
+            expect(clip_duration(_get(s, "a"))).to_equal(p)
+            expect(clip_duration(_get(s, "x"))).to_equal(1800 - p)
+            expect(_get(s, "x").source_in).to_equal(p)
+        step("A playhead on a boundary or a reused id is refused")
+        expect(_edit_kind(_ab(), edit_split(_ab(), "a", 0, "x"))).to_equal("InvalidClip")
+        expect(_edit_kind(_ab(), edit_split(_ab(), "a", 1800, "x"))).to_equal("InvalidClip")
+        expect(_edit_kind(_ab(), edit_split(_ab(), "a", 900, "b"))).to_equal("DuplicateClip")
+        expect(_edit_kind(_ab(), edit_split(_ab(), "zz", 900, "x"))).to_equal("UnknownClip")
+
+    it "ripple delete pulls every later clip on the track left by the deleted duration":
+        # @req REQ-WP24-009
+        step("Delete c2 from c1 [0,100) c2 [100,137) c3 [137,187) c4 [300,310) with v on V2")
+        var tl = _put(_empty(), 0, _clip("c1", "s", 0, 0, 100, 1000))
+        tl = _put(tl, 0, _clip("c2", "s", 100, 100, 137, 1000))
+        tl = _put(tl, 0, _clip("c3", "s", 137, 137, 187, 1000))
+        tl = _put(tl, 0, _clip("c4", "s", 300, 0, 10, 1000))
+        tl = _put(tl, 1, _clip("v", "s", 200, 0, 50, 1000))
+        val before = _enc(tl)
+        val edit = edit_ripple_delete(tl, "c2")
+        val after = _apply(tl, edit)
+        # oracle: 137 - 37 = 100 and 300 - 37 = 263; other tracks do not ripple
+        expect(_get(after, "c3").start).to_equal(100)
+        expect(_get(after, "c4").start).to_equal(263)
+        expect(_get(after, "c1").start).to_equal(0)
+        expect(_get(after, "v").start).to_equal(200)
+        expect(after.tracks[0].clips.len()).to_equal(3)
+        step("The inverse edit restores the exact original timeline")
+        if val Ok(e) = edit:
+            expect(_enc(_apply(after, Ok(edit_invert(e))))).to_equal(before)
+
+    it "trims move one edge only and refuse in >= out, past-source and overlapping results":
+        # @req REQ-WP24-012
+        step("Trim the in point of a from 0 to 30")
+        val tl = _ab()
+        val t1 = _apply(tl, edit_trim_in(tl, "a", 30))
+        # oracle: start += 30, in = 30, end stays 1800, duration 1770
+        expect(_get(t1, "a").start).to_equal(30)
+        expect(_get(t1, "a").source_in).to_equal(30)
+        expect(clip_end(_get(t1, "a"))).to_equal(1800)
+        expect(clip_duration(_get(t1, "a"))).to_equal(1770)
+        step("Trim the out point of b from 16182 to 100")
+        val t2 = _apply(tl, edit_trim_out(tl, "b", 100))
+        # oracle: start stays 1800, end = 1800 + 100
+        expect(_get(t2, "b").start).to_equal(1800)
+        expect(clip_end(_get(t2, "b"))).to_equal(1900)
+        step("Refuse invalid trims with named errors")
+        expect(_edit_kind(tl, edit_trim_in(tl, "a", 1800))).to_equal("InvalidClip")
+        expect(_edit_kind(tl, edit_trim_out(tl, "a", 18001))).to_equal("InvalidClip")
+        expect(_edit_kind(tl, edit_trim_out(tl, "a", 1801))).to_equal("Overlap")
+        expect(_edit_kind(tl, edit_trim_in(tl, "b", -1))).to_equal("InvalidClip")
+        expect(_enc(tl)).to_equal(_enc(_ab()))
+
+    it "moving a clip changes track and start and refuses landing on another clip":
+        # @req REQ-WP24-013
+        step("Move b to V2 at frame 500")
+        val tl = _ab()
+        val moved = _apply(tl, edit_move(tl, "b", 1, 500))
+        expect(_track_of(moved, "b")).to_equal(1)
+        expect(_get(moved, "b").start).to_equal(500)
+        expect(moved.tracks[0].clips.len()).to_equal(1)
+        step("Moving a onto b's range on V2 is an overlap; an unknown track is refused")
+        # oracle: a [1000, 2800) intersects b [500, 16682)
+        expect(_edit_kind(moved, edit_move(moved, "a", 1, 1000))).to_equal("Overlap")
+        expect(_edit_kind(moved, edit_move(moved, "a", 5, 0))).to_equal("UnknownTrack")
+        expect(_edit_kind(moved, edit_move(moved, "a", 0, -1))).to_equal("InvalidClip")
+
+    it "inserting an overlapping clip on one track is refused and the track is unchanged":
+        # @req REQ-WP24-010
+        step("Insert a clip overlapping frames 50..59 of an existing clip")
+        val t1 = _put(_empty(), 0, _clip("c1", "s", 0, 0, 100, 100))
+        expect(_kind(timeline_apply(t1, edit_insert(0, _clip("c2", "s", 50, 0, 10, 100))))).to_equal("Overlap")
+        expect(t1.tracks[0].clips.len()).to_equal(1)
+        step("Abutting is allowed; empty and out-of-source ranges are refused")
+        expect(_kind(timeline_apply(t1, edit_insert(0, _clip("c2", "s", 100, 0, 10, 100))))).to_equal("Ok")
+        expect(_kind(timeline_apply(t1, edit_insert(0, _clip("c2", "s", 200, 10, 10, 100))))).to_equal("InvalidClip")
+        expect(_kind(timeline_apply(t1, edit_insert(0, _clip("c2", "s", 200, 0, 101, 100))))).to_equal("InvalidClip")
+        expect(_kind(timeline_apply(t1, edit_insert(0, _clip("c1", "s", 500, 0, 10, 100))))).to_equal("DuplicateClip")
+
+    it "every edit undoes and redoes exactly through the shared CommandHistory":
+        # @req REQ-WP24-014
+        # @capture(statistics): canonical text after each step
+        step("Perform insert, insert, split, trim in, ripple delete, move")
+        var s = TimelineSession.new(_empty())
+        var snaps: [text] = [_enc(s.timeline)]
+        expect(s.perform(edit_insert(0, _clip("a", "cam1", 0, 0, 1800, 18000))).is_ok()).to_equal(true)
+        snaps.push(_enc(s.timeline))
+        expect(s.perform(edit_insert(0, _clip("b", "cam2", 1800, 0, 16182, 20000))).is_ok()).to_equal(true)
+        snaps.push(_enc(s.timeline))
+        if val Ok(e) = edit_split(s.timeline, "a", 900, "a2"):
+            expect(s.perform(e).is_ok()).to_equal(true)
+        snaps.push(_enc(s.timeline))
+        if val Ok(e) = edit_trim_in(s.timeline, "b", 10):
+            expect(s.perform(e).is_ok()).to_equal(true)
+        snaps.push(_enc(s.timeline))
+        if val Ok(e) = edit_ripple_delete(s.timeline, "a2"):
+            expect(s.perform(e).is_ok()).to_equal(true)
+        snaps.push(_enc(s.timeline))
+        # oracle: trim in moved b to 1800 + 10 = 1810; ripple delete of a2 (900 frames) -> 1810 - 900 = 910
+        expect(_get(s.timeline, "b").start).to_equal(910)
+        if val Ok(e) = edit_move(s.timeline, "b", 1, 0):
+            expect(s.perform(e).is_ok()).to_equal(true)
+        snaps.push(_enc(s.timeline))
+        expect(snaps.len()).to_equal(7)
+        expect(s.history.past.len()).to_equal(6)
+        step("A refused edit is not recorded")
+        expect(s.perform(edit_insert(1, _clip("c", "x", 5, 0, 10, 10))).is_err()).to_equal(true)
+        expect(s.history.past.len()).to_equal(6)
+        step("Undo six times, matching every earlier snapshot exactly")
+        var i = 5
+        while i >= 0:
+            expect(s.undo().is_ok()).to_equal(true)
+            expect(_enc(s.timeline)).to_equal(snaps[i])
+            i = i - 1
+        expect(s.undo().is_err()).to_equal(true)
+        step("Redo six times back to the final snapshot")
+        var j = 1
+        while j <= 6:
+            expect(s.redo().is_ok()).to_equal(true)
+            expect(_enc(s.timeline)).to_equal(snaps[j])
+            j = j + 1
+        expect(s.redo().is_err()).to_equal(true)
+
+    it "the timeline round-trips through canonical SDN and refuses damaged text by name":
+        # @req REQ-WP24-015
+        step("Encode, decode, re-encode at 30000/1001")
+        val text_a = _enc(_ab())
+        var round = "DECODE-ERR"
+        if val Ok(back) = timeline_decode(text_a):
+            round = _enc(back)
+            expect(back.fps_num).to_equal(30000)
+            expect(back.fps_den).to_equal(1001)
+            expect(clip_end(_get(back, "b"))).to_equal(17982)
+        expect(round).to_equal(text_a)
+        step("Damaged or foreign text fails closed with a named error")
+        expect(_kind(timeline_decode(text_a.slice(0, text_a.len() - 5)))).to_equal("Corrupt")
+        expect(_kind(timeline_decode(text_a.replace("simple.video_timeline", "simple.daw_session")))).to_equal("UnknownFormat")
+        expect(_kind(timeline_decode(text_a.replace("version: 1", "version: 2")))).to_equal("UnsupportedVersion")
+        # oracle: b moved to 1700 overlaps a [0, 1800)
+        expect(_kind(timeline_decode(text_a.replace("[b, cam2, 1800,", "[b, cam2, 1700,")))).to_equal("Overlap")
+        expect(_kind(timeline_decode(text_a.replace("[b, cam2,", "[a, cam2,")))).to_equal("DuplicateClip")
+        expect(_kind(timeline_decode(text_a.replace("0, 16182, 20000", "0, 20001, 20000")))).to_equal("InvalidClip")
+        step("Save and load through the atomic writer")
+        val path = "/tmp/simple_video_timeline_spec_roundtrip.sdn"
+        expect(video_timeline_save(path, _ab()).is_ok()).to_equal(true)
+        var loaded = "LOAD-ERR"
+        if val Ok(tl) = video_timeline_load(path):
+            loaded = _enc(tl)
+        expect(loaded).to_equal(text_a)
+        expect(video_timeline_load("/tmp/simple_video_timeline_spec_missing_file.sdn").is_err()).to_equal(true)

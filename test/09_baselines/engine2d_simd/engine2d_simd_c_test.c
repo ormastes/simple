@@ -8,12 +8,8 @@
  *     - engine2d_blend_pixel
  *     - engine2d_blend_into  (the NEON-vectorized path on aarch64)
  *
- * Those four helpers depend on nothing from the full runtime (only
- * int64_t/uint32_t and NEON intrinsics), so the gate runner slices that
- * block out of the source verbatim into a generated header and we #include
- * it here. That means there is a SINGLE source of truth and drift is
- * impossible -- if the kernels change, this test recompiles against the new
- * code automatically.
+ * Include the production dispatch unit to exercise its private helpers
+ * with the same feature detection and target attributes as the runtime.
  *
  * Build/run via: scripts/check/check-engine2d-simd-c-kernels.shs
  *
@@ -26,62 +22,15 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <string.h>
-#include "runtime_simd_dispatch.h"
-
-#if defined(__aarch64__) || defined(_M_ARM64)
-#  include <arm_neon.h>
-#endif
-
-/* The x86 branch of fill_into/copy_into references simd_detect_avx2(); it is
- * dead on aarch64 but must resolve if this gate is ever compiled on x86. */
-#if defined(__x86_64__) || defined(_M_X64)
-#  include <immintrin.h>
-#endif
-
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
-#  define SIMPLE_RUNTIME_TARGET_AVX2 __attribute__((target("avx2")))
-#else
-#  define SIMPLE_RUNTIME_TARGET_AVX2
-#endif
-
-/* Pull in the REAL kernel helpers, sliced verbatim from
- * src/runtime/runtime_simd_dispatch.c by the gate runner.
- * MUST stay in sync with src/runtime/runtime_simd_dispatch.c (kept in sync
- * automatically by re-extracting on every run). */
-#include "engine2d_simd_helpers.generated.h"
+#include "engine2d_simd_blend_reference.h"
+#include "runtime_simd_dispatch.c"
 
 /* -------------------------------------------------------------------------
  * Independent scalar references (the "spec"). Do NOT use the kernel helpers.
  * ------------------------------------------------------------------------- */
 
-/* src-over blend reference, Chrome 159 image rule over an opaque dst
- * (rounded straight-alpha src-over when dst alpha < 255):
- * round(s*a/255) + round(d*(255-a)/255). s/d are packed 0xAARRGGBB in the
- * low 32 bits of an int64_t. */
 static int64_t ref_blend_pixel(int64_t s, int64_t d) {
-    uint32_t sp = (uint32_t)(uint64_t)s;
-    uint32_t dp = (uint32_t)(uint64_t)d;
-    uint32_t sa = (sp >> 24) & 0xFFu;
-    if (sa == 255u) return (int64_t)(uint64_t)sp;          /* full src pixel */
-    if (sa == 0u)   return (int64_t)(uint64_t)dp;          /* full dst pixel */
-    uint32_t inv = 255u - sa;
-    uint32_t sr = (sp >> 16) & 0xFFu, sg = (sp >> 8) & 0xFFu, sb = sp & 0xFFu;
-    uint32_t dr = (dp >> 16) & 0xFFu, dg = (dp >> 8) & 0xFFu, db = dp & 0xFFu;
-    uint32_t da = (dp >> 24) & 0xFFu;
-    if (da != 255u) {
-        /* translucent dst: rounded straight-alpha src-over */
-        uint32_t dw = (da * inv + 127u) / 255u;
-        uint32_t oa = sa + dw;
-        uint32_t tr = (sr * sa + dr * dw + oa / 2u) / oa;
-        uint32_t tg = (sg * sa + dg * dw + oa / 2u) / oa;
-        uint32_t tb = (sb * sa + db * dw + oa / 2u) / oa;
-        return (int64_t)(uint64_t)((oa << 24) | (tr << 16) | (tg << 8) | tb);
-    }
-    uint32_t r = (sr * sa + 127u) / 255u + (dr * inv + 127u) / 255u;
-    uint32_t g = (sg * sa + 127u) / 255u + (dg * inv + 127u) / 255u;
-    uint32_t b = (sb * sa + 127u) / 255u + (db * inv + 127u) / 255u;
-    uint32_t out = (255u << 24) | (r << 16) | (g << 8) | b; /* opaque dst */
-    return (int64_t)(uint64_t)out;
+    return (int64_t)(uint64_t)blend_ref((uint32_t)s, (uint32_t)d);
 }
 
 static int g_failures = 0;
@@ -152,13 +101,14 @@ static void test_blend_into(void) {
         int64_t* src = (int64_t*)calloc((size_t)(n > 0 ? n : 1), sizeof(int64_t));
         int64_t* out = (int64_t*)calloc((size_t)(n > 0 ? n : 1), sizeof(int64_t));
         for (int64_t i = 0; i < n; i++) {
-            /* vary alpha across pixels including 0 and 255 boundary cases;
-               dst alpha kept nonzero so sa==0 (full dst pixel) is meaningful */
+            /* Mix opaque lanes, translucent fallbacks, and alpha endpoints. */
             uint32_t sa = (uint32_t)((i * 37) & 0xFF);
             uint32_t sr = (uint32_t)((i * 11) & 0xFF);
             uint32_t sg = (uint32_t)((i * 23) & 0xFF);
             uint32_t sb = (uint32_t)((i * 47) & 0xFF);
-            uint32_t da = 0x80u | (uint32_t)((i * 3) & 0x7F);  /* always nonzero */
+            uint32_t da = (uint32_t)((i * 3) & 0xFF);
+            if (i % 3 == 0) da = 255u;
+            if (i % 3 == 1) da = 0u;
             uint32_t dr = (uint32_t)((i * 17) & 0xFF);
             uint32_t dg = (uint32_t)((i * 29) & 0xFF);
             uint32_t db = (uint32_t)((i * 53) & 0xFF);

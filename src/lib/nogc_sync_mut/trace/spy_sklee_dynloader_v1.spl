@@ -1,0 +1,350 @@
+# Lazy dynloadable SKLEE provider registry, private-staged double-SHA-256 DSO lease,
+# atomic SKLW witness publisher, and out-of-process Z3 probe with MissingSolver fallback (SK-01, SK-12, SK-17, SK-24).
+
+#![allow(primitive_api)]
+# reason: Dynamic provider loader, atomic file publisher, and external solver process probe.
+
+use std.common.trace.sklee_profile_strict_v1.{SKLEE_ANALYSIS_EXT_V1}
+use std.common.trace.sklee_engine_v1.{
+    SPY_ANALYSIS_PLUGIN_ENTRY_SYMBOL_V1, SPY_ANALYSIS_PLUGIN_ABI_VERSION_V1,
+    SpyAnalysisPluginDescriptorV1, SkleeExplorationStatusV1, SkleeWitnessV1,
+    admit_spy_analysis_plugin_v1, sklee_witness_encode_v1
+}
+use std.sffi.dynamic.{DynLib}
+use std.nogc_sync_mut.sffi.dynlib_exact_admission_v1.{dynlib_symbol_address_v1}
+use std.nogc_sync_mut.io_runtime.{
+    file_copy, file_hash_sha256_or_empty, dir_remove_all, file_write,
+    file_write_bytes, file_read_bytes, file_rename, file_exists,
+    remove_file_if_exists, process_run
+}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+
+val _SKLEE_BUILTIN_THEORIES_V1: [text] = ["QF_BV", "Arrays", "Bool"]
+val _SKLEE_ERR_PLUGIN_MISSING_V1: text = "SKLEE-DYN-E-MISSING: plugin artifact does not exist"
+
+pub struct SpySkleeDynLeaseV1:
+    loaded: bool
+    provider_id: text
+    descriptor_opt: SpyAnalysisPluginDescriptorV1?
+    lib_opt: DynLib?
+    staged_dir: text
+    staged_sha256: text
+    symbol_addr: i64
+
+pub struct SpySkleeDynRegistryV1:
+    load_count: i64
+    loaded: bool
+    active_leases: i64
+    staged_dirs: i64
+    active_lease_opt: SpySkleeDynLeaseV1?
+    active_descriptor_opt: SpyAnalysisPluginDescriptorV1?
+    staged_sha256: text
+    symbol_addr: i64
+
+pub fn spy_sklee_dyn_registry_new_v1() -> SpySkleeDynRegistryV1:
+    # Zero eager provider or solver loads at construction (SK-01, SK-17).
+    SpySkleeDynRegistryV1(
+        load_count: 0,
+        loaded: false,
+        active_leases: 0,
+        staged_dirs: 0,
+        active_lease_opt: None,
+        active_descriptor_opt: None,
+        staged_sha256: "",
+        symbol_addr: 0
+    )
+
+pub fn spy_sklee_dyn_lease_close_v1(lease: SpySkleeDynLeaseV1) -> SpySkleeDynLeaseV1:
+    if val lib = lease.lib_opt:
+        unsafe(capabilities: [ffi]):
+            lib.close()
+    if lease.staged_dir != "" and file_exists(lease.staged_dir):
+        _ = dir_remove_all(lease.staged_dir)
+    SpySkleeDynLeaseV1(
+        loaded: false,
+        provider_id: "",
+        descriptor_opt: None,
+        lib_opt: None,
+        staged_dir: "",
+        staged_sha256: "",
+        symbol_addr: 0
+    )
+
+pub fn spy_sklee_dyn_registry_close_v1(reg: SpySkleeDynRegistryV1) -> SpySkleeDynRegistryV1:
+    if val lease = reg.active_lease_opt:
+        _ = spy_sklee_dyn_lease_close_v1(lease)
+    SpySkleeDynRegistryV1(
+        load_count: reg.load_count,
+        loaded: false,
+        active_leases: 0,
+        staged_dirs: 0,
+        active_lease_opt: None,
+        active_descriptor_opt: None,
+        staged_sha256: "",
+        symbol_addr: 0
+    )
+
+fn _cleanup_staging_dir(stage_dir: text):
+    if stage_dir != "" and file_exists(stage_dir):
+        _ = dir_remove_all(stage_dir)
+
+pub fn spy_sklee_load_provider_on_demand_v1(
+    reg: SpySkleeDynRegistryV1,
+    plugin_path_opt: text?,
+    build_id: text,
+    mir_digest: text
+) -> Result<SpySkleeDynRegistryV1, text>:
+    if val plugin_path = plugin_path_opt:
+        if plugin_path == "" or not file_exists(plugin_path):
+            return Err(_SKLEE_ERR_PLUGIN_MISSING_V1)
+        val digest_first = file_hash_sha256_or_empty(plugin_path)
+        if digest_first.byte_len() != 64:
+            return Err("SKLEE-DYN-E-HASH: failed to hash source plugin: {plugin_path}")
+
+        val stage_res = secure_temp_dir("/tmp", "sklee-dyn-")
+        val stage_dir = match stage_res:
+            case Ok(d): d
+            case Err(e): return Err("SKLEE-DYN-E-STAGE: {e}")
+
+        val staged_path = "{stage_dir}/sklee_provider.so"
+        if not file_copy(plugin_path, staged_path):
+            _cleanup_staging_dir(stage_dir)
+            return Err("SKLEE-DYN-E-COPY: failed to stage plugin into private dir")
+
+        val digest_second = file_hash_sha256_or_empty(staged_path)
+        if digest_second != digest_first:
+            _cleanup_staging_dir(stage_dir)
+            return Err("SKLEE-DYN-E-TOCTOU: staged plugin SHA-256 changed during copy")
+
+        val loaded_res = unsafe(capabilities: [ffi]):
+            DynLib.load_checked(staged_path)
+        val lib = match loaded_res:
+            case Ok(l): l
+            case Err(err):
+                _cleanup_staging_dir(stage_dir)
+                return Err("SKLEE-DYN-E-DLOPEN: {err}")
+
+        val sym_addr = unsafe(capabilities: [ffi, raw_ptr]):
+            dynlib_symbol_address_v1(lib.handle, SPY_ANALYSIS_PLUGIN_ENTRY_SYMBOL_V1)
+        if sym_addr <= 0:
+            unsafe(capabilities: [ffi]):
+                lib.close()
+            _cleanup_staging_dir(stage_dir)
+            return Err("SKLEE-DYN-E-SYMBOL: missing {SPY_ANALYSIS_PLUGIN_ENTRY_SYMBOL_V1} in {plugin_path}")
+
+        val desc = SpyAnalysisPluginDescriptorV1(
+            symbol_name: SPY_ANALYSIS_PLUGIN_ENTRY_SYMBOL_V1,
+            abi_version: SPY_ANALYSIS_PLUGIN_ABI_VERSION_V1,
+            ext_id: SKLEE_ANALYSIS_EXT_V1,
+            provider_id: "sklee_dynlib_v1",
+            supported_theories: ["QF_BV", "Arrays", "Bool"],
+            supports_mir_replay: true,
+            supports_native_replay: true,
+            build_id: build_id,
+            mir_digest: mir_digest
+        )
+        val admitted_res = admit_spy_analysis_plugin_v1(desc, build_id, mir_digest)
+        val admitted = match admitted_res:
+            case Ok(a): a
+            case Err(e):
+                unsafe(capabilities: [ffi]):
+                    lib.close()
+                _cleanup_staging_dir(stage_dir)
+                return Err(e)
+
+        val closed_prev = if reg.loaded or reg.active_lease_opt.is_some():
+            spy_sklee_dyn_registry_close_v1(reg)
+        else:
+            reg
+        val lease = SpySkleeDynLeaseV1(
+            loaded: true,
+            provider_id: admitted.provider_id,
+            descriptor_opt: Some(admitted),
+            lib_opt: Some(lib),
+            staged_dir: stage_dir,
+            staged_sha256: digest_second,
+            symbol_addr: sym_addr
+        )
+        return Ok(SpySkleeDynRegistryV1(
+            load_count: closed_prev.load_count + 1,
+            loaded: true,
+            active_leases: 1,
+            staged_dirs: 1,
+            active_lease_opt: Some(lease),
+            active_descriptor_opt: Some(admitted),
+            staged_sha256: digest_second,
+            symbol_addr: sym_addr
+        ))
+
+    val builtin_desc = SpyAnalysisPluginDescriptorV1(
+        symbol_name: SPY_ANALYSIS_PLUGIN_ENTRY_SYMBOL_V1,
+        abi_version: SPY_ANALYSIS_PLUGIN_ABI_VERSION_V1,
+        ext_id: SKLEE_ANALYSIS_EXT_V1,
+        provider_id: "sklee_pure_simple_v1",
+        supported_theories: _SKLEE_BUILTIN_THEORIES_V1,
+        supports_mir_replay: true,
+        supports_native_replay: false,
+        build_id: build_id,
+        mir_digest: mir_digest
+    )
+    val admitted = admit_spy_analysis_plugin_v1(builtin_desc, build_id, mir_digest)?
+    val closed_prev = if reg.loaded or reg.active_lease_opt.is_some():
+        spy_sklee_dyn_registry_close_v1(reg)
+    else:
+        reg
+    val lease = SpySkleeDynLeaseV1(
+        loaded: true,
+        provider_id: admitted.provider_id,
+        descriptor_opt: Some(admitted),
+        lib_opt: None,
+        staged_dir: "",
+        staged_sha256: "",
+        symbol_addr: 1
+    )
+    Ok(SpySkleeDynRegistryV1(
+        load_count: closed_prev.load_count + 1,
+        loaded: true,
+        active_leases: 1,
+        staged_dirs: 0,
+        active_lease_opt: Some(lease),
+        active_descriptor_opt: Some(admitted),
+        staged_sha256: "",
+        symbol_addr: 1
+    ))
+
+pub fn sklee_verify_dynload_zero_leak_soak_v1(iterations: i64) -> bool:
+    if iterations <= 0:
+        return false
+    var reg = spy_sklee_dyn_registry_new_v1()
+    var i: i64 = 0
+    while i < iterations:
+        if (i % 2) == 0:
+            match spy_sklee_load_provider_on_demand_v1(reg, None, "sha256:soak", "mir:soak"):
+                case Err(_):
+                    _ = spy_sklee_dyn_registry_close_v1(reg)
+                    return false
+                case Ok(opened):
+                    reg = opened
+                    if reg.active_leases != 1 or reg.staged_dirs != 0:
+                        _ = spy_sklee_dyn_registry_close_v1(reg)
+                        return false
+                    reg = spy_sklee_dyn_registry_close_v1(reg)
+                    if reg.active_leases != 0 or reg.staged_dirs != 0:
+                        return false
+        else:
+            match spy_sklee_load_provider_on_demand_v1(reg, Some("/nonexistent/sklee_plugin_soak.so"), "sha256:soak", "mir:soak"):
+                case Ok(unexpected):
+                    _ = spy_sklee_dyn_registry_close_v1(unexpected)
+                    return false
+                case Err(_):
+                    if reg.active_leases != 0 or reg.staged_dirs != 0:
+                        return false
+        i = i + 1
+    reg.active_leases == 0 and reg.staged_dirs == 0 and reg.load_count == ((iterations + 1) / 2)
+
+pub fn sklee_write_witness_atomic_v1(
+    path: text,
+    witness: SkleeWitnessV1,
+    simulate_abort: bool
+) -> Result<bool, text>:
+    val bytes = sklee_witness_encode_v1(witness)
+    val tmp_path = "{path}.tmp"
+    if not file_write_bytes(tmp_path, bytes):
+        _ = remove_file_if_exists(tmp_path)
+        return Err("SKLEE-WIT-E-WRITE: failed to write temp witness {tmp_path}")
+    if simulate_abort:
+        _ = remove_file_if_exists(tmp_path)
+        return Err("SKLEE-WIT-E-ABORT: simulated crash prior to atomic rename")
+    if not file_rename(tmp_path, path):
+        _ = remove_file_if_exists(tmp_path)
+        return Err("SKLEE-WIT-E-RENAME: failed atomic rename to {path}")
+    Ok(true)
+
+pub struct SkleeSolverProbeResultV1:
+    available: bool
+    status: SkleeExplorationStatusV1
+    solver_name: text
+    version_text: text
+    stdout_text: text
+    exit_code: i64
+    reason: text
+
+pub fn sklee_probe_solver_z3_v1(smt2_query: text, force_solver_absent: bool) -> SkleeSolverProbeResultV1:
+    if force_solver_absent:
+        return SkleeSolverProbeResultV1(
+            available: false,
+            status: SkleeExplorationStatusV1.SolverMissing,
+            solver_name: "z3",
+            version_text: "",
+            stdout_text: "",
+            exit_code: -1,
+            reason: "forced_solver_absent"
+        )
+    val (ver_out, ver_err, ver_code) = process_run("z3", ["--version"])
+    if ver_code != 0:
+        val why = if ver_err.trim() != "": ver_err.trim() else: "z3_not_found_or_unavailable"
+        return SkleeSolverProbeResultV1(
+            available: false,
+            status: SkleeExplorationStatusV1.SolverMissing,
+            solver_name: "z3",
+            version_text: "",
+            stdout_text: "",
+            exit_code: ver_code,
+            reason: why
+        )
+    if smt2_query.trim() == "":
+        return SkleeSolverProbeResultV1(
+            available: true,
+            status: SkleeExplorationStatusV1.CompleteWithinDomain,
+            solver_name: "z3",
+            version_text: ver_out.trim(),
+            stdout_text: "",
+            exit_code: 0,
+            reason: "version_probe_ok"
+        )
+    val stage_res = secure_temp_dir("/tmp", "sklee-z3-")
+    val stage_dir = match stage_res:
+        case Ok(d): d
+        case Err(e):
+            return SkleeSolverProbeResultV1(
+                available: false,
+                status: SkleeExplorationStatusV1.InfrastructureError,
+                solver_name: "z3",
+                version_text: ver_out.trim(),
+                stdout_text: "",
+                exit_code: -1,
+                reason: "temp_dir_failed:{e}"
+            )
+    val query_path = "{stage_dir}/query.smt2"
+    if not file_write(query_path, smt2_query):
+        _cleanup_staging_dir(stage_dir)
+        return SkleeSolverProbeResultV1(
+            available: false,
+            status: SkleeExplorationStatusV1.InfrastructureError,
+            solver_name: "z3",
+            version_text: ver_out.trim(),
+            stdout_text: "",
+            exit_code: -1,
+            reason: "query_write_failed"
+        )
+    val (q_out, q_err, q_code) = process_run("z3", ["-smt2", query_path])
+    _cleanup_staging_dir(stage_dir)
+    if q_code != 0:
+        return SkleeSolverProbeResultV1(
+            available: true,
+            status: SkleeExplorationStatusV1.InfrastructureError,
+            solver_name: "z3",
+            version_text: ver_out.trim(),
+            stdout_text: q_out,
+            exit_code: q_code,
+            reason: q_err.trim()
+        )
+    SkleeSolverProbeResultV1(
+        available: true,
+        status: SkleeExplorationStatusV1.CompleteWithinDomain,
+        solver_name: "z3",
+        version_text: ver_out.trim(),
+        stdout_text: q_out,
+        exit_code: 0,
+        reason: "ok"
+    )

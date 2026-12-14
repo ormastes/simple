@@ -43,8 +43,36 @@ use compiler.driver.cache.cas.verified_cas_kind_registry_v1.{
 use compiler.driver.cache.cas.verified_cas_store.{verified_cas_digest_v1,
     verified_cas_put_v1, verified_cas_object_path_v1,
     verified_cas_get_portable_hir_v1, verified_cas_put_portable_hir_v1}
+use common.cache_host_authority_v1.{cache_host_open_root_v1,
+    cache_host_open_child_v1, cache_host_open_cas_kind_v1,
+    cache_host_cas_kind_valid_v1, cache_host_close_cas_kind_v1,
+    cache_host_close_child_v1, cache_host_close_root_v1}
+use std.io_runtime.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.file_ops.{path_absolute}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_exists, file_delete}
+
+extern fn rt_getpid() -> i64
 
 fn d(label: text) -> text: sha256_text(label)
+
+# Own only a newly claimed absolute fixture root; preserve preexisting paths.
+fn registry_owned_root(suffix: text) -> Result<text, text>:
+    val root = path_absolute(get_temp_dir() + "/simple-cas-kind-registry-{rt_getpid()}-" + suffix).replace("\\", "/")
+    if file_exists(root) or is_dir(root) or not file_create_exclusive(root + ".claim", "owned cache fixture\n"):
+        return Err("existing cache fixture must be preserved")
+    if not dir_create_all(root) or not dir_is_real_no_follow(root):
+        return Err("owned cache fixture root creation failed")
+    Ok(root)
+
+fn registry_kinds() -> [text]:
+    var kinds: [text] = []
+    for row in verified_cas_verifier_registry_canonical_v1().split("\n"):
+        val fields = row.split("\u0000")
+        if fields.len() == 4:
+            kinds.push(fields[0])
+    kinds
 
 fn with_trailing_byte(bytes: [u8]) -> [u8]:
     var result = bytes
@@ -236,3 +264,21 @@ describe "Verified CAS kind registry V1":
             "portable-hir-bytes".bytes(), portable_hir_semantic_verifier_digest_v1(),
             nil).is_err()).to_equal(true)
         expect(verified_cas_object_path_v1("unused-root", "catalog", d("x")).is_err()).to_equal(true)
+
+    it "host CAS authority admits exactly the registry kind directories":
+        step("Pin runtime kind allow-list parity with the verified CAS registry")
+        val kinds = registry_kinds()
+        expect(kinds.len()).to_equal(13)
+        val base = registry_owned_root("host-kinds").unwrap()
+        val root = cache_host_open_root_v1(base)
+        val cas = cache_host_open_child_v1(root, "cas", true)
+        for kind in kinds:
+            val handle = cache_host_open_cas_kind_v1(cas, kind, true)
+            expect(cache_host_cas_kind_valid_v1(handle)).to_equal(true)
+            _ = cache_host_close_cas_kind_v1(handle)
+        expect(cache_host_cas_kind_valid_v1(
+            cache_host_open_cas_kind_v1(cas, "native_object", true))).to_equal(false)
+        _ = cache_host_close_child_v1(cas)
+        _ = cache_host_close_root_v1(root)
+        dir_remove_all(base)
+        expect(file_delete(base + ".claim")).to_equal(true)

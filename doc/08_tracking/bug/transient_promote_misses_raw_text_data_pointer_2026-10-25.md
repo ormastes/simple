@@ -1,5 +1,7 @@
 # Transient promotion misses texts held by their untagged data pointer (2026-10-25)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `verified` on 2026-12-11; this record had no Status line.
+
 ## Symptom
 Phase 3 Stage 3 (`S/r27/stage3/simple.pu6`), hello world, worker AND in-process
 route: `phase 3 FAILED ... HIR lowering error in src/app/zz_r27_t/h.spl:

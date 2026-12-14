@@ -17,9 +17,15 @@ int main(void) {
         memory_order_relaxed);
     REQUIRE(rt_transient_array_scope_begin(), 26);
     REQUIRE(rt_transient_array_scope_identity_v1() == (int64_t)UINT32_MAX - 1, 27);
+    void* live_object = rt_alloc(16);
+    REQUIRE(live_object != NULL, 34);
+    int64_t token = rt_object_unscoped((int64_t)((uintptr_t)live_object | RT_VALUE_TAG_HEAP));
+    REQUIRE(token == -rt_transient_array_scope_identity_v1() && rt_object_release_ok(token), 35);
     REQUIRE(rt_transient_array_scope_end() && rt_transient_array_scope_begin(), 28);
     REQUIRE(rt_transient_array_scope_identity_v1() == (int64_t)UINT32_MAX, 29);
+    REQUIRE(!rt_object_release_ok(token), 36);
     REQUIRE(rt_transient_array_scope_end(), 30);
+    REQUIRE(!rt_object_release_ok(token) && rt_object_release_ok(1) && !rt_object_release_ok(0), 37);
     REQUIRE(!rt_transient_array_scope_begin() && !rt_transient_array_scope_begin(), 31);
     REQUIRE(rt_transient_array_scope_identity_v1() == 0 &&
         rt_transient_array_scope_state_v1() == 0, 32);

@@ -1,17 +1,19 @@
 use compiler.hir.hir_lowering.module_surface_selected_exports_v1.{module_surface_selected_exports_build_v1, module_surface_selected_exports_project_v1}
 # Frozen registry indexes and import/export route projections.
+use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_V1}
 use compiler.common.library_mode_policy_v1.{library_mode_generic_import_v1, library_mode_import_key_v1}
 
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName, ModuleSurfaceConst, module_surface_allocate_generation, module_surface_export_origin_index_position, module_surface_declaration_authority_lookup_typed_v1, module_surface_authority_category_v1, module_surface_name_position, module_surface_parser_types_equal}
 use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_named_dependencies}
-use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_logical_name_from_path, module_surface_fold_std_alias, module_surface_package_name_from_name}
+use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_logical_name_from_path, module_surface_fold_std_alias, module_surface_package_name_from_name, module_surface_scv_snapshot_split_v1}
 use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_hex_limb, module_surface_semantic_state, module_surface_semantic_mix, module_surface_semantic_finish}
 use compiler.common.cache.native_resolution_trace.{NativeResolutionProbeV1, NativeResolutionTraceV1}
 use compiler.common.module_path_naming.{module_relative_name_from_path, module_source_relative_path}
 use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.process_ops.{eprint}
-use std.nogc_sync_mut.io_runtime.{env_get_opt}
+use std.io_runtime.{env_get_opt}
 use std.io_runtime.{hash_text}
+use std.nogc_sync_mut.io_runtime.{file_exists}
 
 extern fn rt_array_free<T>(array: [T])
 
@@ -384,7 +386,7 @@ pub(package) fn module_surface_resolve_absolute_key(
         val lib_tail = "lib." + std_tail
         candidates = candidates.push(lib_tail)
         candidates = candidates.push(lib_tail + ".__init__")
-        for tier in ["nogc_async_mut", "nogc_sync_mut", "nogc_async_immut", "common", "gc_async_mut", "nogc_async_mut_noalloc"]:
+        for tier in SOURCE_ROOT_STD_FAMILY_ORDER_V1:
             val tier_key = "lib." + tier + "." + std_tail
             candidates = candidates.push(tier_key)
             candidates = candidates.push(tier_key + ".__init__")
@@ -603,7 +605,7 @@ pub(package) fn module_surface_import_resolution_trace_with_generation_v1(
         val tail = base.substring(4)
         candidates.push("lib." + tail)
         candidates.push("lib." + tail + ".__init__")
-        for tier in ["nogc_async_mut", "nogc_sync_mut", "nogc_async_immut", "common", "gc_async_mut", "nogc_async_mut_noalloc"]:
+        for tier in SOURCE_ROOT_STD_FAMILY_ORDER_V1:
             candidates.push("lib." + tier + "." + tail)
             candidates.push("lib." + tier + "." + tail + ".__init__")
             candidates.push("std." + tier + "." + tail)
@@ -797,7 +799,7 @@ fn _msri_split_dotted_parent_member(dotted_path: text, canonical_name: text) -> 
         part_index = part_index + 1
     var parent_lookup = parent_name
     var leading_dots = 0
-    while leading_dots < dotted_path.len() and dotted_path.substring(leading_dots, leading_dots + 1) == ".":
+    while leading_dots < dotted_path.byte_len() and dotted_path.substring(leading_dots, leading_dots + 1) == ".":
         leading_dots = leading_dots + 1
     if leading_dots > 0 and leading_dots == parent_name.len() + 1:
         parent_lookup = canonical_name
@@ -820,9 +822,26 @@ fn module_surface_resolve_export_sibling_key(
     # select a same-named module there (`export platform.x` in env/__init__.spl
     # -> src/lib/platform.spl). Its physical sibling wins.
     var target_name = ""
+    var sibling_dir = ""
     if surface.canonical_path.ends_with("/__init__.spl"):
-        target_name = module_surface_resolve_relative_key(
-            registry, surface, "." + qualifier)
+        sibling_dir = surface.canonical_path[0:surface.canonical_path.len() - "/__init__.spl".len()]
+        # Accept a candidate only when it IS the physical sibling: registered
+        # as the package itself (`pkg.env`), the init's relative key climbs to
+        # `pkg.platform` and used to be returned unchecked.
+        val init_sibling_stem = sibling_dir + "/" + qualifier.replace(".", "/")
+        var init_package = surface.preferred_registry_name
+        if init_package.ends_with(".__init__"):
+            init_package = init_package[0:init_package.len() - ".__init__".len()]
+        val candidates = [
+            module_surface_resolve_absolute_key(registry, init_package + "." + qualifier),
+            module_surface_resolve_relative_key(registry, surface, "." + qualifier)]
+        for candidate in candidates:
+            if candidate != "":
+                val candidate_index = module_surface_registry_index(registry, candidate)
+                if candidate_index >= 0 and candidate_index < registry.surfaces.len():
+                    val candidate_path = registry.surfaces[candidate_index].canonical_path
+                    if module_surface_same_source_path_v1(candidate_path, init_sibling_stem + ".spl") or module_surface_same_source_path_v1(candidate_path, init_sibling_stem + "/__init__.spl"):
+                        return candidate
     val registry_package = module_surface_package_name_from_name(
         surface.preferred_registry_name)
     if target_name == "" and registry_package != "":
@@ -837,7 +856,99 @@ fn module_surface_resolve_export_sibling_key(
     if target_name == "":
         target_name = module_surface_resolve_absolute_key(
             registry, qualifier)
+    # A package `__init__.spl` whose physical sibling exists on disk but is not
+    # registered must not fall through to a same-named module elsewhere: the
+    # lib diagnostics facade's `export severity.Severity` was routed to the
+    # unbuilt compiler copy (FILE-WORKER-E-CLOSURE-INCOMPLETE). Fail closed;
+    # an `__init__` exporting a genuine non-sibling keeps the fallback.
+    # doc/08_tracking/bug/file_worker_closure_incomplete_init_export_bare_sibling_2026-12-13.md
+    if target_name != "" and sibling_dir != "":
+        val sibling_stem = sibling_dir + "/" + qualifier.replace(".", "/")
+        val sibling_file = sibling_stem + ".spl"
+        val sibling_package = sibling_stem + "/__init__.spl"
+        if file_exists(sibling_file) or file_exists(sibling_package):
+            val target_index = module_surface_registry_index(registry, target_name)
+            if target_index < 0 or target_index >= registry.surfaces.len():
+                return ""
+            val target_path = registry.surfaces[target_index].canonical_path
+            if not module_surface_same_source_path_v1(target_path, sibling_file) and not module_surface_same_source_path_v1(target_path, sibling_package):
+                return ""
+        # The whole-item route passes `severity.Severity` here: its stem
+        # `<dir>/severity/Severity` never exists, so the check above passed
+        # and the absolute key froze the compiler copy (traced in 3dbbef6).
+        # When the FIRST segment is an on-disk sibling, the target must live
+        # under this package directory.
+        val first_dot = qualifier.index_of(".")
+        if first_dot > 0:
+            val first_stem = sibling_dir + "/" + qualifier[0:first_dot]
+            if file_exists(first_stem + ".spl") or file_exists(first_stem + "/__init__.spl"):
+                val first_index = module_surface_registry_index(registry, target_name)
+                if first_index < 0 or first_index >= registry.surfaces.len():
+                    return ""
+                if not module_surface_path_under_dir_v1(registry.surfaces[first_index].canonical_path, sibling_dir):
+                    return ""
     target_name
+
+# Comparable spellings of two paths. Admitted roots include both the SCV
+# snapshot and the checkout, so an `__init__` and its true sibling can be
+# registered under different roots. Root-relative keys are used only when both
+# sides provably name ONE tree: the same snapshot root, or a snapshot and a
+# checkout path under that snapshot's own checkout root. Anything else (another
+# checkout, another revision, a bare scv-revision root with no checkout) keeps
+# the normalized full paths, so the comparison fails closed.
+fn _msri_root_rel_pair_v1(a: text, b: text) -> (text, text):
+    val na = a.replace("\\", "/")
+    val nb = b.replace("\\", "/")
+    val (checkout_a, snapshot_a, rel_a) = module_surface_scv_snapshot_split_v1(na)
+    val (checkout_b, snapshot_b, rel_b) = module_surface_scv_snapshot_split_v1(nb)
+    if rel_a != "" and rel_b != "":
+        if snapshot_a == snapshot_b:
+            return (rel_a, rel_b)
+        return (na, nb)
+    if rel_a != "" and checkout_a != "" and nb.starts_with(checkout_a + "/"):
+        return (rel_a, nb.substring(checkout_a.byte_len() + 1))
+    if rel_b != "" and checkout_b != "" and na.starts_with(checkout_b + "/"):
+        return (na.substring(checkout_b.byte_len() + 1), rel_b)
+    (na, nb)
+
+# reason: canonical_path is the registry's own text path field; these compare two
+# such paths, so a domain path type would wrap the same text on both sides.
+@allow(primitive_api)
+pub fn module_surface_same_source_path_v1(a: text, b: text) -> bool:
+    if a == b:
+        return true
+    val (key_a, key_b) = _msri_root_rel_pair_v1(a, b)
+    key_a == key_b
+
+# reason: same text canonical_path inputs as module_surface_same_source_path_v1.
+@allow(primitive_api)
+pub fn module_surface_path_under_dir_v1(path: text, dir: text) -> bool:
+    if path.starts_with(dir + "/"):
+        return true
+    val (key_path, key_dir) = _msri_root_rel_pair_v1(path, dir)
+    key_path.starts_with(key_dir + "/")
+
+# Diagnostic for the class-A residual: the fail-closed check above runs in
+# source but the Stage 2 file worker still froze `export severity.Severity`
+# to the compiler copy. Anomaly-only (an `__init__` route leaving its own
+# directory), gated on the allowlisted phase-profile variable, so the admit
+# row records which name, index and sibling probe produced the edge.
+fn _msri_trace_init_export_route_v1(registry: ModuleSurfacesByName, surface: ModuleSurface,
+        export_item: text, target_name: text, target_index: i64):
+    if target_index < 0 or target_index >= registry.surfaces.len():
+        return
+    if not surface.canonical_path.ends_with("/__init__.spl"):
+        return
+    if (env_get_opt("SIMPLE_COMPILER_PHASE_PROFILE") ?? "") != "1":
+        return
+    val init_dir = surface.canonical_path[0:surface.canonical_path.len() - "/__init__.spl".len()]
+    val target_path = registry.surfaces[target_index].canonical_path
+    if target_path.starts_with(init_dir + "/"):
+        return
+    val dot = export_item.index_of(".")
+    val head = if dot > 0: export_item.substring(0, dot) else: export_item
+    val probe = init_dir + "/" + head + ".spl"
+    eprint("[init-export-route] init={surface.canonical_path} item={export_item} target={target_name} target_index={target_index} target_path={target_path} preferred={surface.preferred_registry_name} package={surface.package_name} probe={probe} probe_exists={file_exists(probe)}")
 
 pub(package) fn module_surfaces_freeze(
     registry: ModuleSurfacesByName,
@@ -1062,11 +1173,12 @@ pub(package) fn module_surfaces_freeze(
                         else:
                             module_surface_resolve_export_sibling_key(registry, surface, source_name)
                         if whole_target != "":
+                            val whole_target_index = module_surface_registry_index(registry, whole_target)
+                            _msri_trace_init_export_route_v1(registry, surface, export_item, whole_target, whole_target_index)
                             export_route_sources = export_route_sources.push(source_name)
                             export_route_locals = export_route_locals.push("")
                             export_route_target_names = export_route_target_names.push(whole_target)
-                            export_route_target_indices = export_route_target_indices.push(
-                                module_surface_registry_index(registry, whole_target))
+                            export_route_target_indices = export_route_target_indices.push(whole_target_index)
                             export_route_is_glob = export_route_is_glob.push(true)
                             continue
                     if source_name.contains("."):
@@ -1088,6 +1200,7 @@ pub(package) fn module_surfaces_freeze(
                     var route_target_index = -1
                     if route_target_name != "":
                         route_target_index = module_surface_registry_index(registry, route_target_name)
+                    _msri_trace_init_export_route_v1(registry, surface, export_item, route_target_name, route_target_index)
                     export_route_target_indices = export_route_target_indices.push(route_target_index)
                     export_route_target_names = export_route_target_names.push(route_target_name)
                     export_route_is_glob = export_route_is_glob.push(false)

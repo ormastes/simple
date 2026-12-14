@@ -1,6 +1,6 @@
 # PersistentSortedMap.remove rebuilds an all-black tree (black-height violated)
 
-- **Status:** OPEN (pre-existing, not introduced by S8-K)
+- **Status:** FIXED 2026-12-11 — rb_remove rebuilds via rb_insert; rb_build_from_sorted deleted (interpreter check: pre-fix 717/779 bad, post-fix 0/779)
 - **Component:** `src/lib/nogc_async_immut/persistent_sorted_map/path_copy.spl`
   (`rb_remove` -> `rb_build_from_sorted`)
 

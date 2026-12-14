@@ -1,0 +1,192 @@
+# @req REQ-PERF-INTERP-INDEX-760
+# @cover src/compiler/95.interp/mir_interpreter.spl 40%
+# @tag: unit, compiler, interpreter, function-index
+"""
+Differentiating specification for P1 #760 (Interpreter canonical function index):
+1. Canonical function-index registration (`set_function_table`, `register_function`, `has_function`, `list_functions`, `function_count`)
+2. Hot replacement invalidating direct-call and ExecIR caches even when caller MIR stays identical
+3. Failed frontend recompilation retaining previous canonical mapping untouched
+4. Valid negative return values (`-1`, `-42`) distinct from missing-function lookup errors
+5. Handle/instance isolation and `clear_function_table` cleanup across alternating instances
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.interp.mir_interpreter.{MirInterpreter, InterpError}
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_types.*
+use compiler.hir.hir_types.{SymbolId}
+
+extern fn rt_env_set(key: text, value: text) -> bool
+
+fn ci_local(id: i64, kind: LocalKind) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: nil, type_: MirType.i64(), kind: kind, is_ghost: false)
+
+fn ci_fn(name: text, locals: [MirLocal], blocks: [MirBlock]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId.new(-1),
+        name: name,
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: locals,
+        blocks: blocks,
+        entry_block: BlockId.new(0),
+        span: nil,
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn ci_inst(kind: MirInstKind) -> MirInst:
+    MirInst(kind: kind, span: nil)
+
+fn ci_blk(id: i64, insts: [MirInst], term: MirTerminator) -> MirBlock:
+    MirBlock(id: BlockId.new(id), label: nil, instructions: insts, terminator: term)
+
+fn ci_lid(id: i64) -> LocalId:
+    LocalId(id: id)
+
+fn ci_callee(name: text) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(name), MirType.i64()))
+
+fn ci_const_fn(name: text, value: i64) -> MirFunction:
+    val b0 = ci_blk(0, [], MirTerminator.Ret(Some(mir_operand_const_int(value))))
+    ci_fn(name, [], [b0])
+
+fn ci_add_const_fn(name: text, addend: i64) -> MirFunction:
+    val locals = [ci_local(0, LocalKind.Arg(0)), ci_local(1, LocalKind.Temp)]
+    val b0 = ci_blk(0, [
+        ci_inst(MirInstKind.BinOp(ci_lid(1), MirBinOp.Add, mir_operand_copy(ci_lid(0)), mir_operand_const_int(addend)))
+    ], MirTerminator.Ret(Some(mir_operand_copy(ci_lid(1)))))
+    ci_fn(name, locals, [b0])
+
+fn ci_invoke_helper_fn(name: text, arg: i64) -> MirFunction:
+    val locals = [ci_local(0, LocalKind.Var)]
+    val b0 = ci_blk(0, [
+        ci_inst(MirInstKind.Call(Some(ci_lid(0)), ci_callee("helper"), [mir_operand_const_int(arg)]))
+    ], MirTerminator.Ret(Some(mir_operand_copy(ci_lid(0)))))
+    ci_fn(name, locals, [b0])
+
+fn ci_new_interp(execir_on: bool) -> MirInterpreter:
+    rt_env_set("SIMPLE_EXECIR", if execir_on: "1" else: "0")
+    val interp = MirInterpreter.create()
+    rt_env_set("SIMPLE_EXECIR", "1")
+    interp
+
+describe "P1 #760 MirInterpreter canonical function index":
+    it "registers functions and distinguishes valid negative returns from missing-function lookup errors":
+        step("Register functions including -1 and -42 returns")
+        var interp = ci_new_interp(true)
+        expect(interp.function_count()).to_equal(0)
+        expect(interp.has_function("neg_one")).to_equal(false)
+
+        interp.set_function_table({
+            "neg_one": ci_const_fn("neg_one", -1),
+            "neg_forty_two": ci_const_fn("neg_forty_two", -42),
+            "pos": ci_const_fn("pos", 17)
+        })
+        expect(interp.function_count()).to_equal(3)
+        expect(interp.has_function("neg_one")).to_equal(true)
+        expect(interp.list_functions()).to_contain("neg_forty_two")
+
+        val neg1 = interp.execute_named("neg_one")
+        expect(neg1[0] ?? 0).to_equal(-1)
+        expect(neg1[1] == nil).to_equal(true)
+
+        val neg42 = interp.execute_named("neg_forty_two")
+        expect(neg42[0] ?? 0).to_equal(-42)
+        expect(neg42[1] == nil).to_equal(true)
+
+        step("Verify missing-function lookup fails loudly instead of returning -1")
+        val missing = interp.execute_named("does_not_exist")
+        expect(missing[0] == nil).to_equal(true)
+        expect(missing[1] != nil).to_equal(true)
+        expect(missing[1].unwrap().message()).to_contain("E-INTERP-CALL-Missing")
+
+    it "hot-replaces callees and invalidates cached dispatch across ExecIR and tree-walk":
+        step("Warm caller->helper with helper=+1, then hot-replace helper=+100 while caller stays unchanged")
+        for execir_on in [true, false]:
+            var interp = ci_new_interp(execir_on)
+            val caller = ci_invoke_helper_fn("invoke", 4)
+            interp.set_function_table({
+                "helper": ci_add_const_fn("helper", 1),
+                "invoke": caller
+            })
+            val first = interp.execute_named("invoke")
+            expect(first[0] ?? -1).to_equal(5)
+            expect(first[1] == nil).to_equal(true)
+
+            interp.register_function(ci_add_const_fn("helper", 100))
+            val second = interp.execute_named("invoke")
+            expect(second[0] ?? -1).to_equal(104)
+            expect(second[1] == nil).to_equal(true)
+
+    it "retains previous canonical mapping when staged replacement fails or is empty":
+        step("Install valid table then attempt failed frontend replacement and empty replacement")
+        var interp = ci_new_interp(true)
+        interp.set_function_table({
+            "helper": ci_add_const_fn("helper", 2),
+            "invoke": ci_invoke_helper_fn("invoke", 10)
+        })
+        expect(interp.execute_named("invoke")[0] ?? -1).to_equal(12)
+
+        val failed_ok = interp.replace_function_table_checked({
+            "broken": ci_const_fn("broken", 999)
+        }, false)
+        expect(failed_ok).to_equal(false)
+        expect(interp.has_function("broken")).to_equal(false)
+        expect(interp.has_function("invoke")).to_equal(true)
+        expect(interp.function_count()).to_equal(2)
+        expect(interp.execute_named("invoke")[0] ?? -1).to_equal(12)
+
+        val empty_ok = interp.replace_function_table_checked({}, true)
+        expect(empty_ok).to_equal(false)
+        expect(interp.has_function("invoke")).to_equal(true)
+        expect(interp.execute_named("invoke")[0] ?? -1).to_equal(12)
+
+        step("Valid staged replacement swaps membership cleanly")
+        val valid_ok = interp.replace_function_table_checked({
+            "replacement": ci_const_fn("replacement", 33)
+        }, true)
+        expect(valid_ok).to_equal(true)
+        expect(interp.has_function("invoke")).to_equal(false)
+        expect(interp.has_function("replacement")).to_equal(true)
+        expect(interp.execute_named("invoke")[0] == nil).to_equal(true)
+        expect(interp.execute_named("replacement")[0] ?? -1).to_equal(33)
+
+    it "isolates handles across alternating calls and cleanup":
+        step("Create two independent MirInterpreter instances with overlapping function names")
+        var first = ci_new_interp(true)
+        var second = ci_new_interp(true)
+        first.set_function_table({
+            "helper": ci_add_const_fn("helper", 1),
+            "invoke": ci_invoke_helper_fn("invoke", 4)
+        })
+        second.set_function_table({
+            "helper": ci_add_const_fn("helper", 10),
+            "invoke": ci_invoke_helper_fn("invoke", 4)
+        })
+
+        expect(first.execute_named("invoke")[0] ?? -1).to_equal(5)
+        expect(second.execute_named("invoke")[0] ?? -1).to_equal(14)
+        expect(first.execute_named("invoke")[0] ?? -1).to_equal(5)
+
+        step("Clean up first instance and verify second remains unaffected")
+        first.clear_function_table()
+        expect(first.function_count()).to_equal(0)
+        expect(first.has_function("invoke")).to_equal(false)
+        val after_clear = first.execute_named("invoke")
+        expect(after_clear[0] == nil).to_equal(true)
+        expect(after_clear[1] != nil).to_equal(true)
+
+        expect(second.has_function("invoke")).to_equal(true)
+        expect(second.execute_named("invoke")[0] ?? -1).to_equal(14)

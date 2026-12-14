@@ -1,10 +1,10 @@
 # BUG: os.port.disk_image builder is unbuildable (both interp and native paths)
-## Open 2026-09-16 — needs owner triage
+## Original report from 2026-09-16
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** open
+**Status:** fixed on release/1.0.0, verified 2026-12-13
 **Severity:** high (blocks building any SimpleOS FAT disk image from Simple)
 **Component:** compiler (interp semantic + LLVM native codegen) / `os.port.disk_image`
 **Found:** 2026-07-08, staging a clang hello ELF onto a FAT32 image
@@ -125,3 +125,39 @@ until the seed/decorator inconsistency is resolved.
 
 **Status:** resolved (interpreter path); native-build half deferred to the
 repo-wide seed/decorator repair, not a `disk_image` defect.
+
+## 2026-12-13 Linux LLVM object regression
+
+On release revision `fa9206dda907`, the existing self-hosted Stage 2 compiler
+compiled a flat payload with the default nested list. The LLVM object defined
+`__simple_main`, `os.port.disk_image.build`, `_push_str8` and `_push_str11`.
+The duplicate local name and unresolved method diagnostics did not recur.
+The compiler reported 185 MiB RSS during code generation with one thread.
+
+Run the focused regression with a self-hosted compiler from the repository root.
+
+```sh
+SIMPLE_BIN=/path/to/simple sh scripts/check/tests/disk-image-native-object-test.shs
+```
+
+This test uses a disposable six-source Git checkout and stops at object emission.
+An independent executable build with two file workers and an explicit runtime
+archive stopped before linking. The worker treated `--runtime-path` as a source
+file and reported no MIR verdict. Native image generation remains unverified.
+
+## 2026-12-13 Linux executable and payload verification
+
+The self-hosted Stage 2 compiler linked the real builder with the default
+hosted runtime using LLVM and one thread. The resulting program printed
+`IMAGE_OK`. The new native system test passed with stub fallback disabled.
+It verified the 1 MiB length, signature, FAT headers, 8.3 filename, first
+cluster, length and the bytes of the payload. Two focused unit examples
+passed through the compiler-library interpreter, covering the default
+nested payload list and the flat 8.3 entry.
+
+The explicit-runtime two-worker failure is separate. The process trace
+showed the parent received `native-build`, but both children started with
+`--runtime-path` as their first argument. See
+[the worker routing report](stage2_file_worker_compiled_argv_route_2026-12-08.md).
+The single-thread result establishes that the builder can compile, link and
+generate a flat image. It does not verify the repaired multi-worker route.

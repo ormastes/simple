@@ -232,7 +232,7 @@ gpu:
 ```
 
 **Resolution order** (one shared helper, `resolve_gpu_mode_spec(tag, config)
--> text`, in `src/lib/nogc_sync_mut/notebook/` or alongside the composite
+-> text`, in `src/app/notebook/nogc_sync_mut/` or alongside the composite
 parser — single implementation used by notebook magics, Lab API, DAP launch
 config, and `gpu_debug_session_for` alike):
 1. Explicit full mode-spec given → use it verbatim (power users unaffected).

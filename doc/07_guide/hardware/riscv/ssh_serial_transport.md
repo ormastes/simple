@@ -31,7 +31,7 @@ print(result.stdout)
 ```simple
 use std.nogc_sync_mut.io.ssh_serial.{ssh_serial_run_native}
 
-val result = ssh_serial_run_native("/dev/ttyUSB0", 115200, "root", "cat /proc/cpuinfo")
+val result = ssh_serial_run_native("/dev/ttyUSB0", 115200, "root", "cat /proc/cpuinfo", "bin/simple")
 print(result.stdout)
 ```
 
@@ -80,8 +80,8 @@ use std.nogc_sync_mut.io.ssh_serial.{
 | `ssh_serial_exec(session, cmd)` | socat | One-shot exec |
 | `ssh_serial_run(device, baud, user, cmd)` | socat | Connect + exec in one call |
 | `ssh_serial_connect_native(device, baud, user)` | native | Build session struct |
-| `ssh_serial_exec_native(session, cmd)` | native | One-shot exec |
-| `ssh_serial_run_native(device, baud, user, cmd)` | native | Connect + exec in one call |
+| `ssh_serial_exec_native(session, cmd, simple_bin)` | native | One-shot exec; `simple_bin` runs `serial-proxy` |
+| `ssh_serial_run_native(device, baud, user, cmd, simple_bin)` | native | Connect + exec in one call |
 
 **`SshSerialExecResult` fields:** `exit_code: i64`, `stdout: text`, `stderr: text`
 

@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 13 | 13 | 0 | 0 |
+| 12 | 12 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -55,117 +55,83 @@ pinned behavior in the subject; verify with
 
 ### native-build JIT ambiguity source guards
 
-#### keeps codegen cleanup owner-specific until seed receiver typing is retired
-
-**Manual warnings:**
-- invalid manual visibility metadata: # @manual scenario evidence (expected show, folded, detail, or skip)
-
-
-- keeps codegen cleanup owner-specific until seed receiver typing is retired
-
+#### keeps codegen cleanup with the compiled module and the JIT provider
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
 ```simple
 # @req REQ-SSPEC-UNIT
-step("keeps codegen cleanup owner-specific until seed receiver typing is retired")
+step("Check the typed backend owner and the driver's static JIT route")
 val backend_src = file_read("src/compiler/70.backend/backend/compiler.spl")
 val codegen_src = file_read("src/compiler/70.backend/codegen.spl")
-val driver_src = file_read(
-    "src/compiler/80.driver/driver_pipeline_execution.spl")
+val driver_src = file_read("src/compiler/80.driver/driver_pipeline_execution.spl")
+val lane = file_read("src/compiler/70.backend/backend/static_jit_lane.spl")
+val provider = file_read("src/compiler/70.backend/backend/static_backend_cranelift_jit_lane.spl")
+val adapter = file_read("src/compiler/70.backend/backend/cranelift_codegen_adapter.spl")
 expect(backend_src).to_contain("compiled.release_codegen_module()")
 expect(codegen_src).to_contain("fn release_codegen_module():")
-expect(driver_src).to_contain("compiled.release_codegen_module()")
-expect(backend_src).to_not_contain("rt_jit_cleanup")        expect(codegen_src).to_not_contain("rt_jit_cleanup")        expect(driver_src).to_not_contain("rt_jit_cleanup")
+expect(codegen_src).to_contain("self.codegen.free_module()")
+expect(driver_src).to_contain("k1_jit_lane_run_modules_v1(modules)")
+expect(lane).to_contain("_k1_jit_lanes_v1[0].jit_run_fn(modules)")
+expect(provider).to_contain("StaticJitLaneV1(\"cranelift\", _cranelift_jit_run,")
+expect(provider).to_contain("match cranelift_jit_run_main(entry_module):")
+step("Check provider cleanup on failed finalization and after the entry call")
+val jit = adapter.split("pub fn cranelift_jit_run_main(")[1].split("pub fn cranelift_compile_module_direct(")[0]
+expect(jit).to_contain("if cranelift_finalize_module(cl_module) == 0:\n        cranelift_free_module(cl_module)")
+expect(jit).to_contain("val result = cranelift_call_function_ptr(entry, 0, 0)\n    cranelift_free_module(cl_module)\n    Ok(result)")
+for src in [backend_src, codegen_src, driver_src, lane, provider, jit]:
+    expect(src.contains("rt_jit_cleanup")).to_equal(false)
 ```
 
 </details>
 
-#### keeps template instantiation progress tracking off Set mutation assignment
-
-- keeps template instantiation progress tracking off Set mutation assignment
-
+#### reports unresolved symbols before writing linker output when deferral is disabled
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 9 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
 ```simple
 # @req REQ-SSPEC-UNIT
-step("keeps template instantiation progress tracking off Set mutation assignment")
-val src = file_read("src/compiler/40.mono/instantiation.spl")
-expect(src).to_contain("in_progress: [text]")
-expect(src).to_contain("self.in_progress = self.in_progress.push(key)")
-# Cleanup writes through the owner (COW-alias class, 2026-08-21): a
-# helper taking and returning the field aliased it and deep-copied it.
-expect(src).to_contain("self._drop_in_progress(key)")
-expect(src).to_not_contain("_template_remove_text")        expect(src).to_not_contain("in_progress: Set<text>")        expect(src).to_not_contain("self.in_progress = self.in_progress.insert(key)")        expect(src).to_not_contain("self.in_progress = self.in_progress.remove(key)")
+step("Check the unresolved symbol error before linker output")
+val src = file_read("src/compiler/70.backend/linker/link.spl")
+val sections = src.split("val write_result = self.write_output()")
+expect(sections.len()).to_equal(2)
+val before_output = sections[0]
+expect(before_output).to_contain("if not self.unresolved.is_empty() and not self.config.allow_deferred:")
+expect(before_output).to_contain("kind: LinkErrorKind.SymbolNotFound")
+expect(before_output).to_contain("return LinkResult.Error(\n                message: \"Unresolved symbols\"")
+expect(src.contains("self.lazy_inst.instantiate_all_missing(")).to_equal(false)
 ```
 
 </details>
 
-#### keeps lazy linker instantiation progress tracking off Set mutation assignment
-
-- keeps lazy linker instantiation progress tracking off Set mutation assignment
-
+#### clears JIT progress on both update failure and successful instantiation
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 7 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
 ```simple
-# @req REQ-SSPEC-UNIT
-step("keeps lazy linker instantiation progress tracking off Set mutation assignment")
-val src = file_read("src/compiler/70.backend/linker/lazy_instantiator.spl")
-expect(src).to_contain("in_progress: [text]")
-expect(src).to_contain("self.in_progress = self.in_progress.push(symbol)")
-expect(src).to_contain("lazyinstantiator_drop_in_progress(self, symbol)")
-expect(src).to_not_contain("_lazy_remove_text")        expect(src).to_not_contain("in_progress: Set<text>")        expect(src).to_not_contain("self.in_progress = self.in_progress.insert(symbol)")        expect(src).to_not_contain("self.in_progress = self.in_progress.remove(symbol)")
-```
-
-</details>
-
-#### keeps compatibility JIT progress tracking off Set mutation assignment
-
-- keeps compatibility JIT progress tracking off Set mutation assignment
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 7 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-# @req REQ-SSPEC-UNIT
-step("keeps compatibility JIT progress tracking off Set mutation assignment")
+# @req REQ-SSPEC-LOCAL-001
+step("Check list rebuilding and both JIT cleanup paths")
 val src = file_read("src/compiler/99.loader/jit_instantiator.spl")
 expect(src).to_contain("in_progress: [text]")
 expect(src).to_contain("self.in_progress = self.in_progress.push(name)")
-expect(src).to_contain("self._drop_in_progress(name)")
-expect(src).to_not_contain("_jit_remove_text")        expect(src).to_not_contain("in_progress: Set<text>")        expect(src).to_not_contain("self.in_progress = self.in_progress.insert(name)")        expect(src).to_not_contain("self.in_progress = self.in_progress.remove(name)")
+expect(src).to_contain("if self.in_progress[index] != value:\n                kept.push(self.in_progress[index])")
+expect(src).to_contain("self.in_progress = kept")
+expect(src).to_contain("case Err(update_error):\n                    self._drop_in_progress(name)\n                    self.depth = self.depth - 1\n                    return JitInstantiationResult.UpdateFailed(")
+expect(src).to_contain("self._drop_in_progress(name)\n        self.depth = self.depth - 1\n        JitInstantiationResult.Success(")
+expect(src.contains("in_progress: Set<text>")).to_equal(false)
+expect(src.contains("self.in_progress = self.in_progress.insert(name)")).to_equal(false)
+expect(src.contains("self.in_progress = self.in_progress.remove(name)")).to_equal(false)
 ```
 
 </details>
 
 #### keeps linker symbol collection and unresolved tracking receiver-explicit
 
-- keeps linker symbol collection and unresolved tracking receiver-explicit
-
-
 <details>
 <summary>Executable SSpec</summary>
-
-Runnable source: 9 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-UNIT
@@ -174,23 +140,22 @@ val src = file_read("src/compiler/70.backend/linker/link.spl")
 expect(src).to_contain("unresolved: [text]")
 expect(src).to_contain("val smf_reader: SmfReaderImpl = reader")
 expect(src).to_contain("for symbol in smf_reader.exported_symbols():")
-expect(src).to_contain("not self.unresolved.contains(symbol.name)")
+expect(src).to_contain("unresolved: []")
+expect(src).to_contain("var seen_unresolved: Dict<text, bool> = {}")
+expect(src).to_contain("for existing in self.unresolved:\n            seen_unresolved[existing] = true")
+expect(src).to_contain("if not self.symbols.has(symbol.name) and not seen_unresolved.has(symbol.name):\n                        seen_unresolved[symbol.name] = true")
 expect(src).to_contain("self.unresolved = self.unresolved.push(symbol.name)")
-expect(src).to_not_contain("unresolved: Set<text>")        expect(src).to_not_contain("for symbol in reader.exported_symbols():")        expect(src).to_not_contain("\n                        self.unresolved.push(symbol.name)")
+expect(src).to_not_contain("unresolved: Set<text>")
+expect(src).to_not_contain("for symbol in reader.exported_symbols():")
+expect(src).to_not_contain("\n                        self.unresolved.push(symbol.name)")
 ```
 
 </details>
 
 #### removes the dead generic backend run_module ambiguity surface
 
-- removes the dead generic backend run_module ambiguity surface
-
-
 <details>
 <summary>Executable SSpec</summary>
-
-Runnable source: 4 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-UNIT
@@ -203,39 +168,32 @@ expect(src).to_not_contain("fn run_module(backend: Backend, module: HirModule)")
 
 #### keeps SFFI process spec generation off the generic process_module name
 
-- keeps SFFI process spec generation off the generic process_module name
-
-
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 9 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
 ```simple
 # @req REQ-SSPEC-UNIT
-step("keeps SFFI process spec generation off the generic process_module name")
+step("Follow the process spec from its builder through the exported workspace binding")
 val workspace_src = file_read("src/compiler/90.tools/sffi_gen/sffi_gen_workspace.spl")
 val process_src = file_read("src/compiler/90.tools/sffi_gen/specs/process_mod.spl")
 val init_src = file_read("src/compiler/90.tools/sffi_gen/specs/__init__.spl")
-expect(workspace_src).to_contain("sffi_process_module()")
-expect(process_src).to_contain("fn sffi_process_module() -> ModuleSpec:")
+expect(process_src).to_contain("fn sffi_process_module() -> ModuleSpec:\n    var builder = ModuleBuilder.start(\"process\")")
+expect(init_src).to_contain("use process_mod (sffi_process_module)")
 expect(init_src).to_contain("export sffi_process_module")
-expect(workspace_src).to_not_contain("process_module()")        expect(process_src).to_not_contain("fn process_module() -> ModuleSpec:")
+expect(init_src.contains("export process_module")).to_equal(false)
+expect(workspace_src).to_contain("if crate_name == \"sffi_process\":\n        val process_spec = sffi_process_module()\n        return generate_module_source(process_spec)")
+# Strip the intended call before testing its shorter suffix.
+val other_calls = workspace_src.replace("sffi_process_module()", "")
+expect(other_calls.contains("process_module()")).to_equal(false)
+expect(process_src.contains("fn process_module() -> ModuleSpec:")).to_equal(false)
 ```
 
 </details>
 
 #### keeps VHDL codegen helpers off ambiguous array push calls
 
-- keeps VHDL codegen helpers off ambiguous array push calls
-
-
 <details>
 <summary>Executable SSpec</summary>
-
-Runnable source: 7 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-UNIT
@@ -251,14 +209,8 @@ expect(src).to_not_contain("body_lines = body_lines.push(raw_line)")        expe
 
 #### keeps EffectEnv dirty tracking off Set insert and clear
 
-- keeps EffectEnv dirty tracking off Set insert and clear
-
-
 <details>
 <summary>Executable SSpec</summary>
-
-Runnable source: 7 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-UNIT
@@ -274,20 +226,12 @@ expect(src).to_not_contain("dirty: Set<Symbol>")        expect(src).to_not_conta
 
 #### passes native-build driver inputs through fixed bootstrap slots
 
-- passes native-build driver inputs through fixed bootstrap slots
-
-
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 17 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
 ```simple
 # @req REQ-SSPEC-UNIT
-step("passes native-build driver inputs through fixed bootstrap slots")
-# Repointed 2026-08-21: driver.spl was split in 4b88aebf00b; the fixed
-# bootstrap-input block moved verbatim to driver_source_pipeline_loading.spl.
+step("Check CLI normalization and the eleven bootstrap slots consumed by source loading")
 val cli_src = file_read("src/app/io/_CliCompile/compile_targets.spl")
 val driver_src = file_read("src/compiler/80.driver/driver_source_pipeline_loading.spl")
 expect(cli_src).to_contain("fn cli_native_build_add_bootstrap_input")
@@ -296,9 +240,16 @@ expect(cli_src).to_contain("options = cli_native_build_add_bootstrap_input(optio
 expect(cli_src).to_contain("options = cli_native_build_add_bootstrap_input(options, entry_point)")
 expect(cli_src).to_contain("normalized = normalized.push(arg)")
 expect(cli_src).to_contain("normalized = normalized.push(\"simple-core\")")
-expect(cli_src).to_not_contain("bootstrap_input_0 = inputs[0]")        expect(cli_src).to_not_contain("cli_native_build_with_bootstrap_inputs")        expect(cli_src).to_not_contain("\n            normalized.push(")        expect(cli_src).to_not_contain("\n        normalized.push(arg)")        expect(driver_src).to_contain("if self.ctx.options.bootstrap_input_count > 0:")
-expect(driver_src).to_contain("driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_0]")
-expect(driver_src).to_contain("self.ctx.options.bootstrap_input_count <= 6")
+expect(cli_src.contains("bootstrap_input_0 = inputs[0]")).to_equal(false)
+expect(cli_src.contains("cli_native_build_with_bootstrap_inputs")).to_equal(false)
+expect(cli_src.contains("\n            normalized.push(")).to_equal(false)
+expect(cli_src.contains("\n        normalized.push(arg)")).to_equal(false)
+expect(cli_src).to_contain("result.bootstrap_input_count = slot + 1")
+expect(driver_src).to_contain("if self.ctx.options.bootstrap_input_count > 0 and self.ctx.options.bootstrap_input_count <= 11:")
+for slot in 0..11:
+    expect(cli_src).to_contain("slot == {slot}:\n        result.bootstrap_input_{slot} = input_path")
+    expect(driver_src).to_contain("if self.ctx.options.bootstrap_input_count > {slot}:\n                driver_inputs = driver_inputs + [self.ctx.options.bootstrap_input_{slot}]")
+expect(driver_src).to_contain("else:\n            driver_inputs = self.ctx.options.input_files")
 expect(driver_src).to_contain("val input_len = driver_inputs.len()")
 expect(driver_src).to_contain("val input_path = driver_inputs[i]")
 ```
@@ -307,67 +258,50 @@ expect(driver_src).to_contain("val input_path = driver_inputs[i]")
 
 #### parses the explicit native-build entry from fixed bootstrap inputs
 
-- parses the explicit native-build entry from fixed bootstrap inputs
-
-
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
 ```simple
 # @req REQ-SSPEC-UNIT
-step("parses the explicit native-build entry from fixed bootstrap inputs")
-# Repointed 2026-08-21: entry parsing moved to driver_source_pipeline_parsing.spl
-# in the driver.spl split (4b88aebf00b).
-val driver_src = file_read("src/compiler/80.driver/driver_source_pipeline_parsing.spl")
-expect(driver_src).to_contain("val requested_entry_match = native_entry != \"\"")
-expect(driver_src).to_contain("if native_entry_closure or requested_entry_match or _driver_is_bootstrap_entry_source")
-expect(driver_src).to_contain("if not requested_entry_match:")
+step("Check explicit entry matching and refusal of a substitute during retained parsing")
+val driver_src = file_read("src/compiler/80.driver/driver_source_parse_retained.spl")
+expect(driver_src).to_contain("val requested_entry_match = native_entry != \"\" and\n                    driver_source_matches_entry(")
+expect(driver_src).to_contain("self.ctx, source.path, source.module_name)")
+expect(driver_src).to_contain("if (native_entry_closure or requested_entry_match or\n                    driver_source_matches_entry(")
+expect(driver_src).to_contain("if native_entry != \"\" and not native_entry_closure:\n                        if not requested_entry_match:")
+expect(driver_src).to_contain("refusing silent substitution\")\n                            return (self.ctx, false)")
 ```
 
 </details>
 
-#### assigns driver source arrays after push for native JIT
-
-- assigns driver source arrays after push for native JIT
-
+#### collects unique driver sources and assigns entry and alias push results for native JIT
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 13 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
 ```simple
 # @req REQ-SSPEC-UNIT
-step("assigns driver source arrays after push for native JIT")
-# Repointed 2026-08-21: the driver.spl split (4b88aebf00b) put the
-# all_sources loop in driver_source_pipeline_loading.spl and the
-# entry_sources loop in driver_source_pipeline_parsing.spl.
-val pipeline_loading_src = file_read("src/compiler/80.driver/driver_source_pipeline_loading.spl")
-val driver_src = file_read("src/compiler/80.driver/driver_source_pipeline_parsing.spl")
-val loading_src = file_read("src/compiler/80.driver/driver_source_loading.spl")
-expect(pipeline_loading_src).to_contain("all_sources = all_sources.push(s)")
-expect(driver_src).to_contain("entry_sources = entry_sources.push(source)")
-expect(loading_src).to_contain("aliases = aliases.push(SourceFile")
-expect(loading_src).to_contain("result = result.push(s)")
-expect(pipeline_loading_src).to_not_contain("\n                    all_sources.push(s)")        expect(driver_src).to_not_contain("\n                    entry_sources.push(source)")        expect(loading_src).to_not_contain("\n        aliases.push(SourceFile")        expect(loading_src).to_not_contain("\n                result.push(s)")
+step("Check deduplicated source appends and retained entry, alias and bulk source arrays")
+val loading_src = file_read("src/compiler/80.driver/driver_source_pipeline_loading.spl")
+val parse_src = file_read("src/compiler/80.driver/driver_source_parse_retained.spl")
+val closure_src = file_read("src/compiler/80.driver/driver_entry_closure_core.spl")
+expect(loading_src).to_contain("val source_key = s.path + \"::\" + s.module_name")
+expect(loading_src).to_contain("if not seen_sources.contains_key(source_key):\n                    seen_sources[source_key] = true\n                    all_sources.append(s)")
+expect(parse_src).to_contain("entry_sources = entry_sources.push(source)")
+expect(closure_src).to_contain("aliases = aliases.push(SourceFile")
+expect(closure_src).to_contain("for s in loaded:\n                result = result.push(s)")
+expect(loading_src.contains("\n                    all_sources.push(s)")).to_equal(false)
+expect(parse_src.contains("\n                    entry_sources.push(source)")).to_equal(false)
+expect(closure_src.contains("\n        aliases.push(SourceFile")).to_equal(false)
+expect(closure_src.contains("\n                result.push(s)")).to_equal(false)
 ```
 
 </details>
 
 #### assigns native-build entrypoint argv arrays after push for native JIT
 
-- assigns native-build entrypoint argv arrays after push for native JIT
-
-
 <details>
 <summary>Executable SSpec</summary>
-
-Runnable source: 6 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-UNIT
@@ -384,8 +318,8 @@ expect(src).to_not_contain("\n        args.push(raw_args[i])")        expect(src
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 13 |
-| Active scenarios | 13 |
+| Total scenarios | 12 |
+| Active scenarios | 12 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -403,6 +337,8 @@ Requirements covered by the scenarios in this manual:
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
+
+The following generation and scorecard predate the manual update for the 12 current scenarios.
 
 - Canonical SPipe generation for source `c291c5eb9278bb48e60d9be72b9fd9b2153be2157cbd07ffe1942cc06098137f`; maintenance tool `1`, rules `ssdoc-rules/1`.
 

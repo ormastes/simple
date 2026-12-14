@@ -1,4 +1,6 @@
 # `SimpleArtifactManifest.signature` has a real Ed25519 primitive available but NO trust-anchor/key-distribution infra to call it meaningfully
+
+**Status:** CLOSED (P2) ? canonical projection of the existing superseded tracker status, recorded by `929fbab5cbc`. This migration does not assert new verification evidence.
 ## Closed 2026-11-11 — SUPERSEDED (infrastructure landed elsewhere at tip; verified this pass)
 
 The 2026-08-07 premise ("no trust-anchor, no key distribution, no wire format,
@@ -16,7 +18,7 @@ evidence found in the body. This is bookkeeping, not verification.
 > **CLAIMED-OFFHOST 2026-08-17** — do not work locally; assigned to a second host. See doc/03_plan/infra/priority_bug.md
 
 - **ID:** artifact-manifest-signature-no-trust-anchor-2026-08-07
-- Status: OPEN (P2)
+- Historical status: OPEN (P2)
 - Status re-verified 2026-08-17 by source inspection (triage shard 00).
   Wave 4) landed REAL content-hash verification
   (`manifest_verify_content_hash` in `src/os/kernel/loader/artifact_manifest.spl`)

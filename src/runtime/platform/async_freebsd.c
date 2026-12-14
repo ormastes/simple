@@ -15,60 +15,16 @@
 
 #if defined(__FreeBSD__)
 
-#include "async_driver.h"
-
-#include <sys/event.h>
-#include <sys/socket.h>
-#include <sys/uio.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <errno.h>
-#include <stdlib.h>
-#include <string.h>
-#include <pthread.h>
-#include <sched.h>
+#define SPL_ASYNC_KQUEUE_PRELUDE
+#include "async_kqueue_common.h"
 #include <aio.h>
-
-/* ================================================================
- * Operation Types
- * ================================================================ */
-
-#define OP_ACCEPT   1
-#define OP_CONNECT  2
-#define OP_RECV     3
-#define OP_SEND     4
-#define OP_SENDFILE 5
-#define OP_READ     6
-#define OP_WRITE    7
-#define OP_OPEN     8
-#define OP_CLOSE    9
-#define OP_FSYNC    10
-#define OP_TIMEOUT  11
 
 /* ================================================================
  * Pending Operation
  * ================================================================ */
 
 typedef struct {
-    int64_t       op_id;
-    int           op_type;
-    int64_t       fd;
-    char*         buf;
-    int64_t       buf_len;
-    int64_t       offset;
-    const char*   path;         /* for open: owned copy */
-    int64_t       flags;        /* for open: O_* flags */
-    int64_t       mode;         /* for open: mode_t */
-    int64_t       sock_fd;      /* for sendfile */
-    int64_t       file_fd;      /* for sendfile */
-    int64_t       timeout_ms;   /* for timeout */
-    const char*   addr;         /* for connect: owned copy */
-    int64_t       port;         /* for connect */
-    int           submitted;    /* 1 if flushed to kqueue / AIO */
-    int           completed;    /* 1 if done */
-    int64_t       result;       /* completion result */
+    SPL_KQUEUE_PENDING_OP_COMMON_FIELDS;
     struct aiocb  aio_cb;       /* for AIO operations */
 } pending_op;
 
@@ -85,6 +41,22 @@ typedef struct {
     int64_t     ops_cap;
     int64_t     ops_count;
 } kqueue_driver;
+
+static int64_t kq_platform_sendfile(pending_op* op) {
+    off_t sbytes = 0;
+    /*
+     * FreeBSD sendfile:
+     *   sendfile(fd, s, offset, nbytes, hdtr, sbytes, flags)
+     * SF_NODISKIO: return EBUSY instead of blocking on disk I/O
+     */
+    int rc = sendfile((int)op->file_fd, (int)op->sock_fd,
+                      (off_t)op->offset, (size_t)op->buf_len,
+                      NULL, &sbytes, SF_NODISKIO);
+    if (rc == 0 || (rc == -1 && (errno == EAGAIN || errno == EBUSY))) {
+        return (int64_t)sbytes;
+    }
+    return -errno;
+}
 
 #include "async_kqueue_common.h"
 
@@ -139,77 +111,10 @@ static int64_t kq_flush(spl_driver* d) {
         pending_op* op = &kd->ops[i];
         if (op->op_id == 0 || op->submitted || op->completed) continue;
 
+        if (kq_flush_net_or_timer_op(kd, op, &submitted)) {
+            continue;
+        }
         switch (op->op_type) {
-        case OP_ACCEPT: {
-            struct kevent ev;
-            EV_SET(&ev, (uintptr_t)op->fd, EVFILT_READ, EV_ADD | EV_ONESHOT,
-                   0, 0, (void*)(intptr_t)op->op_id);
-            kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-            op->submitted = 1;
-            submitted++;
-            break;
-        }
-        case OP_CONNECT: {
-            struct sockaddr_in sa;
-            memset(&sa, 0, sizeof(sa));
-            sa.sin_family = AF_INET;
-            sa.sin_port = htons((uint16_t)op->port);
-            inet_pton(AF_INET, op->addr, &sa.sin_addr);
-            set_nonblocking((int)op->fd);
-            int rc = connect((int)op->fd, (struct sockaddr*)&sa, sizeof(sa));
-            if (rc == 0) {
-                op->result = 0;
-                op->completed = 1;
-            } else if (errno == EINPROGRESS) {
-                struct kevent ev;
-                EV_SET(&ev, (uintptr_t)op->fd, EVFILT_WRITE,
-                       EV_ADD | EV_ONESHOT, 0, 0, (void*)(intptr_t)op->op_id);
-                kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-            } else {
-                op->result = -errno;
-                op->completed = 1;
-            }
-            op->submitted = 1;
-            submitted++;
-            break;
-        }
-        case OP_RECV: {
-            struct kevent ev;
-            EV_SET(&ev, (uintptr_t)op->fd, EVFILT_READ, EV_ADD | EV_ONESHOT,
-                   0, 0, (void*)(intptr_t)op->op_id);
-            kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-            op->submitted = 1;
-            submitted++;
-            break;
-        }
-        case OP_SEND: {
-            struct kevent ev;
-            EV_SET(&ev, (uintptr_t)op->fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT,
-                   0, 0, (void*)(intptr_t)op->op_id);
-            kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-            op->submitted = 1;
-            submitted++;
-            break;
-        }
-        case OP_SENDFILE: {
-            struct kevent ev;
-            EV_SET(&ev, (uintptr_t)op->sock_fd, EVFILT_WRITE,
-                   EV_ADD | EV_ONESHOT, 0, 0, (void*)(intptr_t)op->op_id);
-            kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-            op->submitted = 1;
-            submitted++;
-            break;
-        }
-        case OP_TIMEOUT: {
-            struct kevent ev;
-            EV_SET(&ev, (uintptr_t)op->op_id, EVFILT_TIMER,
-                   EV_ADD | EV_ONESHOT, 0, (intptr_t)op->timeout_ms,
-                   (void*)(intptr_t)op->op_id);
-            kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-            op->submitted = 1;
-            submitted++;
-            break;
-        }
         /* File I/O via kernel AIO with SIGEV_KEVENT */
         case OP_READ: {
             memset(&op->aio_cb, 0, sizeof(struct aiocb));
@@ -291,36 +196,13 @@ static int64_t kq_poll(spl_driver* d, spl_completion* out, int64_t max,
     int64_t count = 0;
 
     /* 1. Drain any already-completed ops (sync open/close/fsync, immediate connect) */
-    for (int64_t i = 0; i < kd->ops_cap && count < max; i++) {
-        pending_op* op = &kd->ops[i];
-        if (op->op_id != 0 && op->completed) {
-            spl_completion sc = {
-                .id = op->op_id, .result = op->result, .flags = 0,
-                .data = NULL, .data_len = 0
-            };
-            if ((op->op_type == OP_RECV || op->op_type == OP_READ) && op->result > 0) {
-                sc.data     = op->buf;
-                sc.data_len = op->result;
-                op->buf     = NULL;
-            }
-            out[count++] = sc;
-            remove_op(kd, op->op_id);
-        }
-    }
+    count = kq_drain_ready_ops(kd, out, count, max);
 
-    if (count > 0 && timeout_ms == 0) return count;
+    if (count > 0 || timeout_ms == 0) return count;
 
     /* 2. Poll kqueue for network, AIO, and timer completions */
     struct timespec ts;
-    struct timespec* ts_ptr = NULL;
-    if (timeout_ms == 0) {
-        ts = (struct timespec){0, 0};
-        ts_ptr = &ts;
-    } else if (timeout_ms > 0) {
-        ts.tv_sec = timeout_ms / 1000;
-        ts.tv_nsec = (timeout_ms % 1000) * 1000000L;
-        ts_ptr = &ts;
-    }
+    struct timespec* ts_ptr = kq_timeout_to_timespec(timeout_ms, &ts);
 
     int64_t kq_max = max - count;
     if (kq_max <= 0) return count;
@@ -345,17 +227,7 @@ static int64_t kq_poll(spl_driver* d, spl_completion* out, int64_t max,
                 op->result = -aio_err;
             }
 
-            spl_completion sc_aio = {
-                .id = op->op_id, .result = op->result, .flags = 0,
-                .data = NULL, .data_len = 0
-            };
-            if (op->op_type == OP_READ && op->result > 0) {
-                sc_aio.data     = op->buf;
-                sc_aio.data_len = op->result;
-                op->buf         = NULL;
-            }
-            out[count++] = sc_aio;
-            remove_op(kd, op_id);
+            out[count++] = kq_take_op_completion(kd, op);
             continue;
         }
 
@@ -363,76 +235,7 @@ static int64_t kq_poll(spl_driver* d, spl_completion* out, int64_t max,
         int64_t op_id = (int64_t)(intptr_t)events[i].udata;
         pending_op* op = find_op(kd, op_id);
         if (!op) continue;
-
-        switch (op->op_type) {
-        case OP_ACCEPT: {
-            struct sockaddr_in client;
-            socklen_t clen = sizeof(client);
-            int client_fd = accept((int)op->fd, (struct sockaddr*)&client, &clen);
-            if (client_fd >= 0) {
-                set_nonblocking(client_fd);
-                op->result = client_fd;
-            } else {
-                op->result = -errno;
-            }
-            break;
-        }
-        case OP_CONNECT: {
-            int err = 0;
-            socklen_t elen = sizeof(err);
-            getsockopt((int)op->fd, SOL_SOCKET, SO_ERROR, &err, &elen);
-            op->result = err ? -err : 0;
-            break;
-        }
-        case OP_RECV: {
-            op->buf = (char*)malloc((size_t)op->buf_len);
-            if (!op->buf) { op->result = -ENOMEM; break; }
-            ssize_t r = recv((int)op->fd, op->buf, (size_t)op->buf_len, 0);
-            op->result = (r >= 0) ? r : -errno;
-            break;
-        }
-        case OP_SEND: {
-            ssize_t r = send((int)op->fd, op->buf, (size_t)op->buf_len, 0);
-            op->result = (r >= 0) ? r : -errno;
-            break;
-        }
-        case OP_SENDFILE: {
-            off_t sbytes = 0;
-            /*
-             * FreeBSD sendfile:
-             *   sendfile(fd, s, offset, nbytes, hdtr, sbytes, flags)
-             * where fd = file descriptor, s = socket
-             * SF_NODISKIO: return EBUSY instead of blocking on disk I/O
-             */
-            int rc = sendfile((int)op->file_fd, (int)op->sock_fd,
-                              (off_t)op->offset, (size_t)op->buf_len,
-                              NULL, &sbytes, SF_NODISKIO);
-            if (rc == 0 || (rc == -1 && (errno == EAGAIN || errno == EBUSY))) {
-                op->result = (int64_t)sbytes;
-            } else {
-                op->result = -errno;
-            }
-            break;
-        }
-        case OP_TIMEOUT:
-            op->result = 0;
-            break;
-        default:
-            op->result = -ENOTSUP;
-            break;
-        }
-
-        spl_completion sc = {
-            .id = op->op_id, .result = op->result, .flags = 0,
-            .data = NULL, .data_len = 0
-        };
-        if ((op->op_type == OP_RECV || op->op_type == OP_READ) && op->result > 0) {
-            sc.data     = op->buf;
-            sc.data_len = op->result;
-            op->buf     = NULL;
-        }
-        out[count++] = sc;
-        remove_op(kd, op_id);
+        kq_complete_net_or_timer_op(kd, op, out, &count);
     }
 
     free(events);
@@ -453,20 +256,8 @@ static bool kq_cancel(spl_driver* d, int64_t op_id) {
         aio_cancel((int)op->fd, &op->aio_cb);
     }
     /* Remove kqueue filter if network op */
-    else if (op->op_type == OP_ACCEPT || op->op_type == OP_RECV) {
-        struct kevent ev;
-        EV_SET(&ev, (uintptr_t)op->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-        kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-    } else if (op->op_type == OP_CONNECT || op->op_type == OP_SEND ||
-               op->op_type == OP_SENDFILE) {
-        struct kevent ev;
-        int cancel_fd = (op->op_type == OP_SENDFILE) ? (int)op->sock_fd : (int)op->fd;
-        EV_SET(&ev, (uintptr_t)cancel_fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-        kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-    } else if (op->op_type == OP_TIMEOUT) {
-        struct kevent ev;
-        EV_SET(&ev, (uintptr_t)op->op_id, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
-        kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
+    else {
+        kq_cancel_net_or_timer_filter(kd, op);
     }
 
     remove_op(kd, op_id);
@@ -476,21 +267,6 @@ static bool kq_cancel(spl_driver* d, int64_t op_id) {
 /* ================================================================
  * Query
  * ================================================================ */
-
-static const char* kq_backend_name(spl_driver* d) {
-    (void)d;
-    return "kqueue";
-}
-
-static spl_backend_type kq_backend_type_fn(spl_driver* d) {
-    (void)d;
-    return SPL_BACKEND_KQUEUE;
-}
-
-static bool kq_supports_sendfile(spl_driver* d) {
-    (void)d;
-    return true;
-}
 
 static bool kq_supports_zero_copy(spl_driver* d) {
     (void)d;
@@ -502,24 +278,7 @@ static bool kq_supports_zero_copy(spl_driver* d) {
  * ================================================================ */
 
 static const spl_driver_vtable kqueue_vtable = {
-    .destroy          = kq_destroy,
-    .submit_accept    = kq_submit_accept,
-    .submit_connect   = kq_submit_connect,
-    .submit_recv      = kq_submit_recv,
-    .submit_send      = kq_submit_send,
-    .submit_sendfile  = kq_submit_sendfile,
-    .submit_read      = kq_submit_read,
-    .submit_write     = kq_submit_write,
-    .submit_open      = kq_submit_open,
-    .submit_close     = kq_submit_close,
-    .submit_fsync     = kq_submit_fsync,
-    .submit_timeout   = kq_submit_timeout,
-    .flush            = kq_flush,
-    .poll             = kq_poll,
-    .cancel           = kq_cancel,
-    .backend_name     = kq_backend_name,
-    .backend_type_fn  = kq_backend_type_fn,
-    .supports_sendfile = kq_supports_sendfile,
+    SPL_KQUEUE_VTABLE_COMMON_FIELDS,
     .supports_zero_copy = kq_supports_zero_copy,
 };
 
@@ -528,23 +287,7 @@ static const spl_driver_vtable kqueue_vtable = {
  * ================================================================ */
 
 spl_driver* spl_driver_create_kqueue(int64_t queue_depth) {
-    if (queue_depth <= 0) queue_depth = 256;
-
-    int kq = kqueue();
-    if (kq < 0) return NULL;
-
-    kqueue_driver* kd = (kqueue_driver*)calloc(1, sizeof(kqueue_driver));
-    if (!kd) { close(kq); return NULL; }
-
-    kd->base.vtable = &kqueue_vtable;
-    kd->base.next_op_id = 0;
-    kd->kq_fd = kq;
-
-    kd->ops_cap = queue_depth * 2;
-    kd->ops = (pending_op*)calloc((size_t)kd->ops_cap, sizeof(pending_op));
-    if (!kd->ops) { close(kq); free(kd); return NULL; }
-    kd->ops_count = 0;
-
+    kqueue_driver* kd = kq_alloc_driver_base(queue_depth, &kqueue_vtable, NULL);
     return (spl_driver*)kd;
 }
 

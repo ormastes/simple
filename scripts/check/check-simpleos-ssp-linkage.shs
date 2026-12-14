@@ -40,6 +40,43 @@ $CC --target=x86_64-unknown-none-elf -ffreestanding -nostdlib -fno-builtin \
     -I "$ROOT/src/os/libc/include" -c "$ROOT/src/os/libc/simpleos_cxxabi.c" \
     -o "$WORK/simpleos_cxxabi.o"
 
+# Wall time and peak RSS come from a wait4(2) helper built with the host
+# compiler this script already needs: GNU time(1) (/usr/bin/time -f) is not
+# installed on every host, and its absence used to fail the whole proof.
+# Output file: "<elapsed_s> <max_rss_kib>"; exit status is the command's
+# (128+signal when it was killed, as time(1) reports it).
+cat > "$WORK/rusage-run.c" <<'EOF'
+#include <stdio.h>
+#include <sys/resource.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    struct timeval start, end;
+    struct rusage usage;
+    int status = 0;
+    if (argc < 3) return 125;
+    gettimeofday(&start, 0);
+    pid_t child = fork();
+    if (child < 0) return 125;
+    if (child == 0) { execvp(argv[2], argv + 2); _exit(127); }
+    if (wait4(child, &status, 0, &usage) != child) return 125;
+    gettimeofday(&end, 0);
+    long rss_kib = usage.ru_maxrss;
+#ifdef __APPLE__
+    rss_kib /= 1024;
+#endif
+    FILE *out = fopen(argv[1], "w");
+    if (!out) return 125;
+    fprintf(out, "%.2f %ld\n", (double)(end.tv_sec - start.tv_sec) +
+            (double)(end.tv_usec - start.tv_usec) / 1e6, rss_kib);
+    if (fclose(out) != 0) return 125;
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return WEXITSTATUS(status);
+}
+EOF
+$CC -O2 "$WORK/rusage-run.c" -o "$WORK/rusage-run"
+
 undefined=$($NM --undefined-only "$WORK/probe.o")
 printf '%s\n' "$undefined" | grep -q '__stack_chk_fail'
 printf '%s\n' "$undefined" | grep -q '__stack_chk_guard'
@@ -49,10 +86,10 @@ if $LD --gc-sections -e _start "$WORK/probe.o" "$WORK/stubs.o" \
     echo "FAIL: SSP probe linked without the SimpleOS stack runtime" >&2
     exit 1
 fi
-/usr/bin/time -f '%e %M' -o "$WORK/baseline-time.txt" \
+"$WORK/rusage-run" "$WORK/baseline-time.txt" \
     $LD --gc-sections -e _start "$WORK/probe-baseline.o" "$WORK/stubs.o" \
     -o "$WORK/baseline.elf"
-/usr/bin/time -f '%e %M' -o "$WORK/ssp-time.txt" \
+"$WORK/rusage-run" "$WORK/ssp-time.txt" \
     $LD --gc-sections -e _start "$WORK/probe.o" "$WORK/stubs.o" \
     "$WORK/simpleos_cxxabi.o" -o "$WORK/with-runtime.elf"
 
@@ -82,7 +119,7 @@ $CC -ffunction-sections -fdata-sections -O2 -fno-stack-protector \
 $CC -Wl,--gc-sections "$WORK/fail-main.o" "$WORK/host-cxxabi.o" \
     -o "$WORK/fail-runtime"
 set +e
-(ulimit -c 0; /usr/bin/time -f '%e %M' -o "$WORK/runtime-time.txt" \
+(ulimit -c 0; "$WORK/rusage-run" "$WORK/runtime-time.txt" \
     "$WORK/fail-runtime" >"$WORK/runtime.out" 2>"$WORK/runtime.err")
 runtime_status=$?
 set -e

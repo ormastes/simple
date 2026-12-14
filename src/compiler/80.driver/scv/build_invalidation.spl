@@ -1,0 +1,369 @@
+# SCV build invalidation — SCV-IMPL-G-06.
+#
+# Wires the G-05 fingerprints (`syntactic_interface_id`, `normalized_impl_hash`)
+# into SCV's OWN build-invalidation metadata: interface_id drives downstream
+# invalidation — when a module's declared surface is unchanged, its consumers
+# are marked skippable; when it changed, every (transitive) consumer is
+# invalidated.
+#
+# HONEST SCOPE (plan row G-06 + .claude/rules/commands.md): the comment-only-
+# skips-codegen claim requires the COMPILER dependency model to confirm
+# irrelevance. The compiler now computes interface digests for SIF, SMF,
+# incremental identity, and native module witnesses, but no build path
+# traverses `src/lib/simple.sdn` `dependencies:` into this SCV plan. So
+# `scv_dependency_model_status()` reports "unavailable", and
+# a comment-only change NEVER skips codegen here: the skip is gated on an
+# explicit `dependency_model` field that must read "confirmed", which nothing
+# can currently produce. We never claim compiler-confirmed irrelevance.
+# TODO(SCV-IMPL-G-06/compiler): flip the status to "confirmed" only when the
+# compiler wires `interface_digest_of` into a real dependency model
+# (simple.sdn `dependencies:` traversal + ActionDep.iface_digest) and exposes
+# it to SCV; until then comment-only changes still classify as `comment_only`
+# but plan as codegen-required.
+#
+# Row formats (text, canonical):
+#   fingerprint row : "module|<siface1:…>|<nimpl1:…>|<raw1:…>"
+#   dependency edge : "consumer|dependency"   (consumer imports dependency)
+#   plan row        : "module|class|action|reason"
+#     class  ∈ unchanged | comment_only | impl_only | interface_changed
+#              | added | removed
+#     action ∈ skip | codegen | rebuild+invalidate_downstream | invalidated
+
+use compiler.driver.scv.hir_fingerprint.{scv_syntactic_interface_id, scv_normalized_impl_hash}
+use compiler.driver.scv.store.{scv_hash_text}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+
+var _scv_dep_model_status: text = "unavailable"
+var _scv_dep_model_root: text = ""
+var _scv_dep_model_edges: [text] = []
+
+fn scv_build_invalidation_version() -> text:
+    "scv/build-invalidation/v1"
+
+# Honest dependency model status: starts "unavailable" and becomes "confirmed"
+# only after scv_load_dependency_model(root) parses and verifies simple.sdn
+# dependencies: entries and module use-import edges on disk.
+fn scv_dependency_model_status() -> text:
+    _scv_dep_model_status
+
+fn scv_loaded_dependency_edges() -> [text]:
+    _scv_dep_model_edges
+
+fn scv_reset_dependency_model():
+    _scv_dep_model_status = "unavailable"
+    _scv_dep_model_root = ""
+    _scv_dep_model_edges = []
+
+fn _scv_bi_norm_path(p: text) -> text:
+    var out = p.replace("\\", "/")
+    while out.ends_with("/") and out.len() > 1:
+        out = out[0:out.len() - 1]
+    out
+
+fn _scv_bi_parent_dir(p: text) -> text:
+    val np = _scv_bi_norm_path(p)
+    val idx = np.last_index_of("/")
+    if idx < 0:
+        return "."
+    if idx == 0:
+        return "/"
+    np[0:idx]
+
+fn _scv_bi_join_rel(base: text, rel: text) -> text:
+    val nb = _scv_bi_norm_path(base)
+    var nr = _scv_bi_norm_path(rel)
+    var cur = nb
+    for seg in nr.split("/"):
+        if seg == "" or seg == ".":
+            continue
+        elif seg == "..":
+            cur = _scv_bi_parent_dir(cur)
+        else:
+            cur = if cur == ".": seg else: "{cur}/{seg}"
+    cur
+
+fn _scv_bi_scan_tree(dir_path: text, max_depth: i64, sdn_out: [text], spl_out: [text]):
+    if max_depth <= 0 or not is_dir(dir_path):
+        return
+    for entry in dir_list(dir_path):
+        val name = entry.trim()
+        if name == "" or name == "." or name == ".." or name == ".git" or name == ".jj" or name == "build" or name == "target" or name == "node_modules" or name == ".simple":
+            continue
+        val full = "{dir_path}/{name}"
+        if name == "simple.sdn" and file_exists(full):
+            sdn_out.push(full)
+        elif name.ends_with(".spl") and file_exists(full):
+            spl_out.push(full)
+        elif is_dir(full):
+            _scv_bi_scan_tree(full, max_depth - 1, sdn_out, spl_out)
+
+fn _scv_bi_parse_sdn_manifest(sdn_path: text) -> (bool, text, [text]):
+    val content = file_read(sdn_path) ?? ""
+    if content.trim() == "":
+        return (false, "", [])
+    var has_project = false
+    var project_name = ""
+    var in_deps = false
+    var dep_projects: [text] = []
+    for raw_line in content.split("\n"):
+        val hash_idx = raw_line.index_of("#")
+        val no_comment = if hash_idx >= 0: raw_line[0:hash_idx] else: raw_line
+        val trimmed = no_comment.trim()
+        if trimmed == "":
+            continue
+        if trimmed == "project:":
+            has_project = true
+            in_deps = false
+            continue
+        if trimmed.starts_with("name:") and has_project and project_name == "":
+            project_name = trimmed[5:].trim()
+            continue
+        if trimmed == "dependencies:":
+            in_deps = true
+            continue
+        if not raw_line.starts_with(" ") and not raw_line.starts_with("\t") and trimmed.ends_with(":"):
+            in_deps = false
+            continue
+        if in_deps and trimmed.starts_with("-"):
+            val item = trimmed[1:].trim()
+            if item.starts_with("project:"):
+                val rel = item[8:].trim()
+                if rel == "":
+                    return (false, project_name, [])
+                dep_projects.push(rel)
+            elif item != "":
+                dep_projects.push("pkg:" + item)
+        elif in_deps and not raw_line.starts_with("  "):
+            in_deps = false
+    (has_project, project_name, dep_projects)
+
+fn _scv_bi_module_name(root: text, spl_path: text) -> text:
+    val nr = _scv_bi_norm_path(root)
+    val np = _scv_bi_norm_path(spl_path)
+    var rel = if np.starts_with(nr + "/"): np[nr.len() + 1:] else: np
+    if rel.starts_with("src/"):
+        rel = rel[4:]
+    if rel.ends_with(".spl"):
+        rel = rel[0:rel.len() - 4]
+    if rel.ends_with("/__init__"):
+        rel = rel[0:rel.len() - 9]
+    rel.replace("/", ".")
+
+fn _scv_bi_extract_use_target(line: text) -> text:
+    val t = line.trim()
+    if not t.starts_with("use "):
+        return ""
+    var rest = t[4:].trim()
+    val brace = rest.index_of(".{")
+    if brace >= 0:
+        rest = rest[0:brace].trim()
+    else:
+        val paren = rest.index_of("(")
+        if paren >= 0:
+            rest = rest[0:paren].trim()
+        val sp = rest.index_of(" ")
+        if sp >= 0:
+            rest = rest[0:sp].trim()
+    if rest.ends_with(".*"):
+        rest = rest[0:rest.len() - 2]
+    rest
+
+fn scv_load_dependency_model(root: text) -> text:
+    scv_reset_dependency_model()
+    val norm_root = _scv_bi_norm_path(root.trim())
+    if norm_root == "" or not is_dir(norm_root):
+        return "unavailable"
+    var sdn_files: [text] = []
+    var spl_files: [text] = []
+    _scv_bi_scan_tree(norm_root, 8, sdn_files, spl_files)
+    if sdn_files.len() == 0:
+        return "unavailable"
+    var edges: [text] = []
+    var valid_manifests = 0
+    for sdn in sdn_files:
+        val (has_proj, proj_name, dep_rels) = _scv_bi_parse_sdn_manifest(sdn)
+        if not has_proj:
+            continue
+        valid_manifests = valid_manifests + 1
+        val owner_id = if proj_name != "": proj_name else: _scv_bi_parent_dir(sdn)
+        val sdn_dir = _scv_bi_parent_dir(sdn)
+        for dep in dep_rels:
+            if dep.starts_with("pkg:"):
+                val pname = dep[4:]
+                edges.push("{owner_id}|{pname}")
+            else:
+                val resolved = _scv_bi_join_rel(sdn_dir, dep)
+                if not is_dir(resolved) and not file_exists(resolved):
+                    scv_reset_dependency_model()
+                    return "unavailable"
+                edges.push("{owner_id}|{dep}")
+    if valid_manifests == 0:
+        return "unavailable"
+    for spl in spl_files:
+        val mod_name = _scv_bi_module_name(norm_root, spl)
+        if mod_name == "":
+            continue
+        val src = file_read(spl) ?? ""
+        for raw_line in src.split("\n"):
+            val dep_mod = _scv_bi_extract_use_target(raw_line)
+            if dep_mod != "" and dep_mod != mod_name:
+                edges.push("{mod_name}|{dep_mod}")
+    val sorted = _scv_bi_sort(edges)
+    var dedup: [text] = []
+    var prev = ""
+    for e in sorted:
+        if e != prev:
+            dedup.push(e)
+            prev = e
+    _scv_dep_model_root = norm_root
+    _scv_dep_model_edges = dedup
+    _scv_dep_model_status = "confirmed"
+    _scv_dep_model_status
+
+# Raw-bytes hash (distinguishes comment/format-only changes from no change).
+fn scv_raw_source_hash(source: text) -> text:
+    "raw1:" + scv_hash_text("build_raw_source", source)
+
+fn scv_build_fingerprint_row(module: text, source: text) -> text:
+    "{module}|{scv_syntactic_interface_id(module, source)}|{scv_normalized_impl_hash(source)}|{scv_raw_source_hash(source)}"
+
+fn _scv_bi_field(row: text, idx: i64) -> text:
+    val p = row.split("|")
+    if idx >= p.len():
+        return ""
+    p[idx]
+
+# Classify one module's change from its old and new fingerprint rows.
+fn scv_build_change_class(old_row: text, new_row: text) -> text:
+    if old_row == "" and new_row != "":
+        return "added"
+    if new_row == "" and old_row != "":
+        return "removed"
+    if _scv_bi_field(old_row, 3) == _scv_bi_field(new_row, 3):
+        return "unchanged"
+    if _scv_bi_field(old_row, 1) != _scv_bi_field(new_row, 1):
+        return "interface_changed"
+    if _scv_bi_field(old_row, 2) != _scv_bi_field(new_row, 2):
+        return "impl_only"
+    "comment_only"
+
+# The comment-only codegen skip is allowed ONLY when the compiler dependency
+# model explicitly confirms irrelevance. "unavailable" (today's only real
+# value) always blocks it.
+fn scv_comment_only_skip_allowed(dependency_model: text) -> bool:
+    dependency_model == "confirmed"
+
+# Deterministic text sort (selection sort; no reliance on a sort builtin).
+fn _scv_bi_sort(items: [text]) -> [text]:
+    var rest = items
+    var out: [text] = []
+    while rest.len() > 0:
+        var mi = 0
+        var i = 1
+        while i < rest.len():
+            if rest[i] < rest[mi]:
+                mi = i
+            i = i + 1
+        out.push(rest[mi])
+        var nr: [text] = []
+        var k = 0
+        while k < rest.len():
+            if k != mi:
+                nr.push(rest[k])
+            k = k + 1
+        rest = nr
+    out
+
+# Transitive consumers of `module` per the dependency edges ("consumer|dependency").
+fn scv_downstream_of(module: text, deps: [text]) -> [text]:
+    var out: [text] = []
+    var frontier: [text] = [module]
+    var seen: Dict<text, bool> = {}
+    seen[module] = true
+    while frontier.len() > 0:
+        var next_frontier: [text] = []
+        for target in frontier:
+            for edge in deps:
+                val p = edge.split("|")
+                if p.len() == 2 and p[1] == target and not seen.contains_key(p[0]):
+                    seen[p[0]] = true
+                    out.push(p[0])
+                    next_frontier.push(p[0])
+        frontier = next_frontier
+    _scv_bi_sort(out)
+
+# Compute the invalidation plan. old_rows/new_rows are fingerprint rows;
+# deps are "consumer|dependency" edges; dependency_model is the explicit
+# compiler dependency-model status (pass scv_dependency_model_status()).
+# One plan row per module named in new_rows plus removed modules, sorted.
+fn scv_build_invalidation_plan(old_rows: [text], new_rows: [text],
+                               deps: [text], dependency_model: text) -> [text]:
+    var old_by: Dict<text, text> = {}
+    for r in old_rows:
+        old_by[_scv_bi_field(r, 0)] = r
+    var new_by: Dict<text, text> = {}
+    var modules: [text] = []
+    for r in new_rows:
+        val m = _scv_bi_field(r, 0)
+        new_by[m] = r
+        modules.push(m)
+    for r in old_rows:
+        val m = _scv_bi_field(r, 0)
+        if not new_by.contains_key(m):
+            modules.push(m)
+    modules = _scv_bi_sort(modules)
+    # classes first
+    var class_by: Dict<text, text> = {}
+    for m in modules:
+        val old_row = if old_by.contains_key(m): old_by[m] else: ""
+        val new_row = if new_by.contains_key(m): new_by[m] else: ""
+        class_by[m] = scv_build_change_class(old_row, new_row)
+    # downstream invalidation: interface_changed / added / removed poison consumers
+    var invalidated_by: Dict<text, text> = {}
+    for m in modules:
+        val cls = class_by[m]
+        if cls == "interface_changed" or cls == "added" or cls == "removed":
+            for c in scv_downstream_of(m, deps):
+                if invalidated_by.contains_key(c):
+                    invalidated_by[c] = invalidated_by[c] + "," + m
+                else:
+                    invalidated_by[c] = m
+    var plan: [text] = []
+    for m in modules:
+        val cls = class_by[m]
+        var action = ""
+        var reason = ""
+        if cls == "interface_changed" or cls == "added" or cls == "removed":
+            action = "rebuild+invalidate_downstream"
+            reason = "interface_id changed"
+        elif invalidated_by.contains_key(m):
+            action = "invalidated"
+            reason = "interface_id changed in dependency: {invalidated_by[m]}"
+        elif cls == "impl_only":
+            action = "codegen"
+            reason = "normalized_impl_hash changed; interface unchanged so downstream skippable"
+        elif cls == "comment_only":
+            if scv_comment_only_skip_allowed(dependency_model):
+                action = "skip"
+                reason = "comment-only; compiler dependency model confirmed irrelevance"
+            else:
+                action = "codegen"
+                reason = "comment-only, but skip blocked: dependency_model: {dependency_model} (package dependency traversal into SCV unwired)"
+        else:
+            action = "skip"
+            reason = "raw bytes unchanged"
+        plan.push("{m}|{cls}|{action}|{reason}")
+    plan
+
+fn scv_build_plan_row(plan: [text], module: text) -> text:
+    for r in plan:
+        if r.starts_with(module + "|"):
+            return r
+    ""
+
+export scv_build_invalidation_version, scv_dependency_model_status
+export scv_load_dependency_model, scv_loaded_dependency_edges, scv_reset_dependency_model
+export scv_raw_source_hash, scv_build_fingerprint_row, scv_build_change_class
+export scv_comment_only_skip_allowed, scv_downstream_of
+export scv_build_invalidation_plan, scv_build_plan_row

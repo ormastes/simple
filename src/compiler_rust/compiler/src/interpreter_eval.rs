@@ -137,7 +137,7 @@ fn register_bare_source_class(
     classes.insert(source.to_string(), Arc::clone(class_def));
 }
 
-fn record_flattened_import_binding(marker: &str) {
+fn record_flattened_import_binding(marker: &str, reexported: bool) {
     // Decoder shared with HIR lowering -- see
     // `interpreter_state::decode_import_binding_marker`.
     let Some((importer, local_name, source_owner, source_name)) =
@@ -145,7 +145,39 @@ fn record_flattened_import_binding(marker: &str) {
     else {
         return;
     };
+    if reexported {
+        crate::interpreter::record_extern_reexport(importer, local_name, source_owner, source_name);
+    }
     record_resolved_import_binding(importer, local_name, source_owner, source_name);
+}
+
+/// Keep explicit imports per evaluating scope. The global function map also
+/// contains transitive definitions and therefore cannot identify collisions.
+#[derive(Default)]
+pub(super) struct SelectiveFunctions(HashMap<String, Vec<(Arc<str>, Arc<FunctionDef>)>>);
+
+impl SelectiveFunctions {
+    pub(super) fn bind(&mut self, local: &str, owner: &Arc<str>, value: &Value) -> Result<(), CompileError> {
+        let Value::Function { def, .. } = value else { return Ok(()) };
+        if def.return_type.is_none() || !def.generic_params.is_empty() || def.params.iter().any(|p| p.ty.is_none()) {
+            return Ok(());
+        }
+        let providers = self.0.entry(local.to_owned()).or_default();
+        for (previous, other) in providers.iter() {
+            if previous == owner && other.name == def.name {
+                return Ok(());
+            }
+            if other.return_type != def.return_type
+                && other.params.iter().map(|p| &p.ty).eq(def.params.iter().map(|p| &p.ty))
+            {
+                return Err(CompileError::semantic(format!(
+                    "ambiguous import of `{local}`: {previous} and {owner} differ only in return type; use distinct aliases"
+                )));
+            }
+        }
+        providers.push((Arc::clone(owner), Arc::clone(def)));
+        Ok(())
+    }
 }
 
 /// Record `importer`'s binding of `local_name` to `source_owner`'s
@@ -626,6 +658,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
     crate::interpreter::clear_entry_owner_classes();
 
     let mut env = Env::new();
+    let mut selective = SelectiveFunctions::default();
     let mut functions: HashMap<String, Arc<FunctionDef>> = HashMap::new();
     let mut classes: HashMap<String, Arc<ClassDef>> = HashMap::new();
     let mut enums: Enums = HashMap::new();
@@ -665,6 +698,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
     let mut units: Units = HashMap::new();
     let mut unit_families: UnitFamilies = HashMap::new();
     let mut traits: Traits = HashMap::new();
+    let mut imported_traits = HashMap::<String, String>::new();
     let mut trait_impls: TraitImpls = HashMap::new();
     let mut trait_impl_registry: HashMap<String, TraitImplRegistry> = HashMap::new();
 
@@ -881,9 +915,12 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
     // method whose `impl` block (or class) is declared further down, and the
     // first pass above registers constructors but not impl-block methods.
     // Everything up to the first top-level expression keeps source order.
+    // A leading module docstring is inert. Treating it as the first call
+    // would hoist impls ahead of the imports that provide trait defaults.
     let first_expr = items
         .iter()
-        .position(|n| matches!(n, Node::Expression(_)))
+        .enumerate()
+        .position(|(i, n)| matches!(n, Node::Expression(_)) && !(i == 0 && matches!(n, Node::Expression(Expr::String(_)))))
         .unwrap_or(items.len());
     let is_type_decl = |n: &&Node| {
         matches!(
@@ -1226,8 +1263,16 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
 
                     // If this is a trait implementation, verify and register it
                     if let Some(ref trait_name) = impl_block.trait_name {
-                        // Verify trait exists
-                        if let Some(trait_candidates) = traits.get(trait_name) {
+                        // Resolve the visible alias through its declaring module.
+                        // A second module may export a different trait of the same name.
+                        let imported = imported_traits.get(trait_name).and_then(|key| {
+                            super::TRAITS.with(|cell| cell.borrow().get(key).cloned())
+                        });
+                        if let Some(trait_candidates) = traits
+                            .get(trait_name)
+                            .map(Vec::as_slice)
+                            .or_else(|| imported.as_ref().map(std::slice::from_ref))
+                        {
                             // Check all abstract trait methods are implemented
                             let impl_method_names: std::collections::HashSet<_> =
                                 impl_block.methods.iter().map(|m| m.name.clone()).collect();
@@ -1321,7 +1366,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             }
             Node::Extern(ext) => {
                 extern_functions.insert(ext.name.clone(), ext.clone());
-                EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().insert(ext.name.clone()));
+                crate::interpreter::register_extern_decl(ext, None);
             }
             Node::ExternClass(ec) => {
                 // Register extern class as a type for SFFI object creation
@@ -1570,7 +1615,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 ));
             }
             Node::Const(marker) if marker.name.starts_with(FLATTEN_IMPORT_BINDING_MARKER_PREFIX) => {
-                record_flattened_import_binding(&marker.name);
+                record_flattened_import_binding(&marker.name, marker.visibility.is_public());
             }
             // HIR-lowering metadata only; the interpreter resolves namespaces itself.
             Node::Const(marker) if marker.name.starts_with(FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX) => {}
@@ -1824,6 +1869,14 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 ) {
                     Ok(value) => {
                         let mut selected_binding_claims_module_name = false;
+                        let source_owner = crate::interpreter::module_cache::module_exports_owner(&value);
+                        let mut bind_trait = |local: &str, export: &Value| {
+                            if let (Some(owner), Value::TraitType { trait_name }) = (&source_owner, export) {
+                                imported_traits.insert(local.to_owned(), format!("{owner}::{trait_name}"));
+                            } else {
+                                imported_traits.remove(local);
+                            }
+                        };
                         // Unpack module exports into current namespace
                         // For Group imports, only import specified items
                         // For Glob imports, import everything
@@ -1838,8 +1891,8 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                     // through (`use m.{Name}` of an enum several modules declare,
                                     // or of a class an already-loaded module's enum shares the
                                     // name with).
-                                    let source_owner = crate::interpreter::module_cache::module_exports_owner(&value);
-                                    let bind_entry = |local: &str, source_name: &str, imported: &Value| {
+                                    let mut bind_entry = |local: &str, source_name: &str, imported: &Value| -> Result<(), CompileError> {
+                                        bind_trait(local, imported);
                                         let binds = match imported {
                                             Value::EnumType { .. } => true,
                                             Value::Constructor { .. } => crate::interpreter::enum_name_declared(source_name),
@@ -1855,12 +1908,14 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                             _ => false,
                                         };
                                         if let (Some(owner), true) = (&source_owner, binds) {
+                                            selective.bind(local, owner, imported)?;
                                             crate::interpreter::record_owner_binding(
                                                 Arc::from("<entry>"),
                                                 local.to_owned(),
                                                 (Arc::clone(owner), source_name.to_owned()),
                                             );
                                         }
+                                        Ok(())
                                     };
                                     for item_target in items {
                                         let item_name = match item_target {
@@ -1868,7 +1923,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                             ImportTarget::Aliased { name, alias } => {
                                                 // Import with alias: {Item as alias}
                                                 if let Some(export_value) = crate::interpreter::module_dict_get(exports, name) {
-                                                    bind_entry(alias, name, &export_value);
+                                                    bind_entry(alias, name, &export_value)?;
                                                     if let Value::Function { def, .. } = &export_value {
                                                         functions.insert(alias.clone(), Arc::clone(def));
                                                     }
@@ -1883,7 +1938,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                             _ => continue, // Nested groups not supported
                                         };
                                         if let Some(export_value) = crate::interpreter::module_dict_get(exports, &item_name) {
-                                            bind_entry(&item_name, &item_name, &export_value);
+                                            bind_entry(&item_name, &item_name, &export_value)?;
                                             if let Value::Function { def, .. } = &export_value {
                                                 functions.insert(item_name.clone(), Arc::clone(def));
                                             }
@@ -1928,6 +1983,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                         if let Value::Function { def, .. } = export_value {
                                             functions.insert(name.clone(), Arc::clone(def));
                                         }
+                                        bind_trait(name, export_value);
                                         env.insert(name.clone(), export_value.clone());
                                         MODULE_GLOBALS.with(|cell| {
                                             cell.borrow_mut().insert(name.clone(), export_value.clone());

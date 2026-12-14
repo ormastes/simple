@@ -1,6 +1,6 @@
 # 26 duplicate `enum HirType` declarations collide with the canonical struct, dropping a whole module to the interpreter
 
-Status: OPEN (P3)
+Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P3)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 repro (`SIMPLE_TIMEOUT_SECONDS=0 timeout 200 bin/simple test`) now shows 0
 `irrefutable BINDING` lines; the single `[jit-fallback]` at startup is a

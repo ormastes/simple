@@ -1,0 +1,139 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# todo: 1121 (doc/08_tracking/todo/todo_db.sdn)
+#
+# Function-wide inference for top-level unannotated lambda locals in the Rust
+# seed: when every same-function write, call, and typed use agrees on one
+# concrete `fn(..) -> ..`, the local is lowered with that signature from the
+# start (`var f = \x: x; f = h.cb; f(3)` == 3 on both interpreter and JIT, and
+# `var f = \x: x - k` in an f64 accumulator loop allocates no HeapFloat boxes).
+# Genuinely polymorphic open lambdas (conflicting call-site types with no
+# concrete function write) and shadowed nested parameters keep their dynamic
+# values. Conflicting/escaping rejection is pinned in
+# `hir/lower/tests/open_lambda_local_inference_tests.rs`.
+#
+# @jit_spec_entry
+
+use std.spec.{describe, it, expect, step}
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+
+val HEAP_KIND_FLOAT: i64 = 28
+
+fn live_floats() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_FLOAT)
+
+struct Handler:
+    cb: fn(i64) -> i64
+
+fn dbl(x: i64) -> i64:
+    x * 2
+
+fn inc(x: i64) -> i64:
+    x + 1
+
+fn bang(s: text) -> text:
+    s + "!"
+
+fn apply(g: fn(i64) -> i64, v: i64) -> i64:
+    g(v)
+
+fn open_f64_loop(c: bool, n: i64) -> f64:
+    val k = 0.1
+    var f = \x: x - k
+    if c:
+        f = \x: x + k
+    var acc = 0.0
+    var i = 0
+    while i < n:
+        acc = f(acc)
+        i = i + 1
+    acc
+
+fn open_f64_expr_loop(n: i64) -> f64:
+    val k = 0.25
+    var f = \x: x * 0.5 + k
+    var acc = 0.0
+    var i = 0
+    while i < n:
+        acc = f(acc)
+        i = i + 1
+    acc
+
+describe "function-wide inference for unannotated lambda locals (todo 1121)":
+    it "var f = \\x: x assigned a struct fn field returns f(3) == 3":
+        step("Verify: field assignment binds the open lambda to fn(i64) -> i64")
+        val h = Handler(cb: dbl)
+        var f = \x: x
+        f = h.cb
+        expect(f(3)).to_equal(6)
+        f = h.cb
+        expect(f(21)).to_equal(42)
+
+    it "var f = \\x: x assigned a named fn returns f(4) == 8":
+        step("Verify: named fn assignment binds the open lambda to fn(i64) -> i64")
+        var f = \x: x
+        f = dbl
+        expect(f(4)).to_equal(8)
+
+    it "open lambda passed to a typed fn parameter and a reassigned local both work":
+        step("Verify: apply(f, 3) == 3 via call-arg unification, and var g = inc gives 4")
+        val f = \x: x
+        expect(apply(f, 3)).to_equal(3)
+        var g = \x: x
+        g = inc
+        expect(g(3)).to_equal(4)
+
+    it "open lambda assigned a constant lambda infers its parameter from the call":
+        step("Verify: f(3) == 5")
+        var f = \x: x
+        f = \x: 5
+        expect(f(3)).to_equal(5)
+
+    it "two linked unannotated lambda locals share one inferred signature":
+        step("Verify: f(3) + g(4) == 7")
+        val g = \y: y
+        var f = \x: x
+        f = g
+        expect(f(3) + g(4)).to_equal(7)
+
+    it "inferred text and bool signatures match across calls":
+        step("Verify: text identity assigned bang and i64 predicate x > 0")
+        var t = \s: s
+        t = bang
+        expect(t("hi")).to_equal("hi!")
+        var p = \x: x > 0
+        expect(p(3)).to_equal(true)
+        expect(p(-1)).to_equal(false)
+
+    it "open f64 lambda loop infers fn(f64) -> f64 and allocates no HeapFloat boxes":
+        step("Verify: 1000 accumulator calls leave live HeapFloat count unchanged")
+        var warm = open_f64_loop(true, 10)
+        val before = live_floats()
+        val r1 = open_f64_loop(true, 1000)
+        val r2 = open_f64_loop(false, 1000)
+        expect(r1 > 99.99 and r1 < 100.01).to_equal(true)
+        expect(r2 > -100.01 and r2 < -99.99).to_equal(true)
+        expect(live_floats() - before <= 2).to_equal(true)
+
+    it "open f64 expression lambda infers fn(f64) -> f64 without boxing":
+        step("Verify: x * 0.5 + 0.25 converges to 0.5 with flat HeapFloat count")
+        var warm = open_f64_expr_loop(10)
+        val before = live_floats()
+        val r = open_f64_expr_loop(2000)
+        expect(r > 0.4999 and r < 0.5001).to_equal(true)
+        expect(live_floats() - before <= 2).to_equal(true)
+
+    it "genuinely polymorphic open lambda with no concrete write keeps dynamic calls":
+        step("Verify: f(3) == 3 and f(\"hi\") == \"hi\" when no single fn type is forced")
+        var f = \x: x
+        expect(f(3)).to_equal(3)
+        expect(f("hi")).to_equal("hi")
+
+    it "shadowed nested lambda parameter does not conflict with the outer local":
+        step("Verify: outer f(3) == 6 and inner g(1.0) == 1.5")
+        val h = Handler(cb: dbl)
+        var f = \x: x
+        val g = \f: f + 0.5
+        f = h.cb
+        expect(f(3)).to_equal(6)
+        expect(g(1.0)).to_equal(1.5)

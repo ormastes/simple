@@ -1,5 +1,5 @@
 # Feature Group: compiler
 
-| ID | Status | Device | Component | Priority | Title | Pipeline Evidence |
-|----|--------|--------|-----------|----------|-------|-------------------|
-| FR-COMPILER-001 | current | compiler | compiler | P1 | Fix self-hosted binary missing CompileOptions field accessors | design |
+| ID | Lifecycle | Intake | Stored status | Device | Component | Priority | Title | Pipeline Evidence |
+|----|-----------|--------|---------------|--------|-----------|----------|-------|-------------------|
+| FR-COMPILER-001 | open | accepted | open | compiler | compiler | P1 | Fix self-hosted binary missing CompileOptions field accessors | design |

@@ -22,7 +22,7 @@ from the workspace root.
 
 ## Common Simple Language Mistakes
 
-See the full [LSP README](../../../src/lib/nogc_sync_mut/lsp/README.md#common-simple-language-mistakes--gotchas) for comprehensive tables. Key traps:
+See the full [LSP README](../../../src/app/lsp/nogc_sync_mut/README.md#common-simple-language-mistakes--gotchas) for comprehensive tables. Key traps:
 
 - **Closure mutation lost** — nested functions can read outer vars but modifications don't persist (capture-by-value)
 - **`return` in nested `match`** — doesn't propagate, silently falls through. Extract to helper fn

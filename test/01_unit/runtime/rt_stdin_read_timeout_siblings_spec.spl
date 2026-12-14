@@ -1,0 +1,103 @@
+# bug: doc/08_tracking/bug/db/stdin_read_timeout_eintr_restarts_deadline_2026_11_15.sdn
+# @cover src/runtime/runtime_core_io_exports.c
+"""
+## Purpose and audience
+Prevention spec for the sibling deadline paths of `rt_stdin_read_timeout_v1`
+(`src/runtime/runtime_core_io_exports.c`), whose fix (edc729bf51f) replaced a
+poll that restarted its full timeout after every EINTR with one monotonic
+deadline. The reproducer `rt_stdin_read_timeout_eintr_spec` pins eight
+signals against a 300 ms timeout on an unread pipe; this spec pins the
+neighbouring behaviour: data written after repeated EINTR is still returned
+promptly, 0 and negative timeouts return empty without waiting, and a signal
+storm that outlasts a short (100 ms) timeout neither stretches the deadline nor
+returns data written after it. Audience: C runtime owners.
+
+The examples compile the production C file with the fixture
+`src/runtime/test/rt_stdin_read_timeout_siblings_selfcheck.c` (recording
+`rt_array_new`/`rt_array_push` shims, unread pipe on fd 0, `pthread_kill`
+SIGUSR1 interrupter) and run it once. Compiler: `RT_STDIN_TIMEOUT_CC`, else
+`clang` from PATH (never gcc). `RT_STDIN_SIBLINGS_RUNTIME_DIR` overrides the
+runtime source directory (`src/runtime`) for a red control against an older
+`runtime_core_io_exports.c`; the fixture always comes from this tree.
+"""
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{process_run, env_get, dir_create_all}
+
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _sib_out_dir() -> text:
+    val tmp = env_get("TMPDIR")
+    val root = if tmp != "": tmp else: "/tmp"
+    val dir = root + "/simple-spec-rt-stdin-siblings"
+    dir_create_all(dir)
+    dir
+
+fn _sib_selfcheck() -> (text, i64):
+    val cc_env = env_get("RT_STDIN_TIMEOUT_CC")
+    val cc = if cc_env != "": cc_env else: "clang"
+    val rt_env = env_get("RT_STDIN_SIBLINGS_RUNTIME_DIR")
+    val rt_dir = if rt_env != "": rt_env else: (rt_path_absolute("src/runtime") ?? "src/runtime")
+    val fixture = rt_path_absolute("src/runtime/test/rt_stdin_read_timeout_siblings_selfcheck.c") ?? ""
+    val out = _sib_out_dir()
+    val script = "set -e; " +
+        "'{cc}' -std=c11 -O1 -ffunction-sections -fdata-sections -I'{rt_dir}' -c '{rt_dir}/runtime_core_io_exports.c' -o '{out}/leaf.o'; " +
+        "'{cc}' -std=c11 -O1 -pthread -I'{rt_dir}' -c '{fixture}' -o '{out}/fixture.o'; " +
+        "'{cc}' -pthread '{out}/fixture.o' '{out}/leaf.o' -Wl,--gc-sections -o '{out}/selfcheck'; " +
+        "timeout 30 '{out}/selfcheck'"
+    val (stdout, stderr, code) = process_run("sh", ["-c", script + " 2>&1"])
+    (stdout + stderr, code)
+
+fn _sib_ms(out: text, case_name: text) -> i64:
+    val key = "case=" + case_name + " elapsed_ms="
+    val at = out.index_of(key) ?? -1
+    if at < 0:
+        return -1
+    var i = at + key.len()
+    var digits = ""
+    while i < out.len() and "0123456789".contains(out[i]):
+        digits = digits + out[i]
+        i = i + 1
+    if digits == "":
+        return -1
+    int(digits)
+
+describe "rt_stdin_read_timeout_v1 sibling deadline paths (prevention)":
+    it "builds and runs the sibling selfcheck to its final PASS verdict":
+        # @req REQ-SSPEC-UNIT
+        step("Compile runtime_core_io_exports.c with the sibling fixture and run it")
+        val (out, rc) = _sib_selfcheck()
+        expect(rc).to_equal(0)
+        expect(out).to_contain("PASS — production stdin timeout sibling deadline selfcheck")
+        expect(out.contains("FAIL ")).to_equal(false)
+
+    it "returns data written after repeated EINTR before the 1000 ms deadline":
+        # @req REQ-SSPEC-UNIT
+        step("Read the data_after_eintr case: 4 signals, then \"ok\\n\" on the pipe")
+        val (out, _rc) = _sib_selfcheck()
+        expect(out).to_contain("PASS data_after_eintr: late data is returned as a nonempty byte array")
+        expect(out).to_contain("PASS data_after_eintr: returned bytes are exactly \"ok\\n\"")
+        val ms = _sib_ms(out, "data_after_eintr")
+        expect(ms >= 120).to_equal(true)
+        expect(ms < 600).to_equal(true)
+
+    it "returns empty without waiting for 0 and negative timeouts":
+        # @req REQ-SSPEC-UNIT
+        step("Read the zero_timeout and negative_timeout cases")
+        val (out, _rc) = _sib_selfcheck()
+        expect(out).to_contain("PASS zero_timeout: empty pipe with timeout 0 returns the empty byte array")
+        expect(out).to_contain("PASS negative_timeout: a negative timeout is clamped to 0 and returns empty")
+        val zero_ms = _sib_ms(out, "zero_timeout")
+        val neg_ms = _sib_ms(out, "negative_timeout")
+        expect(zero_ms >= 0 and zero_ms < 40).to_equal(true)
+        expect(neg_ms >= 0 and neg_ms < 40).to_equal(true)
+
+    it "times out a 100 ms read under a 15-signal storm instead of returning late data":
+        # @req REQ-SSPEC-UNIT
+        step("Read the storm_short case: 15 signals every 20 ms, data after the last one")
+        val (out, _rc) = _sib_selfcheck()
+        expect(out).to_contain("PASS storm_short: data written after the deadline is not returned")
+        val ms = _sib_ms(out, "storm_short")
+        expect(ms >= 80).to_equal(true)
+        expect(ms < 250).to_equal(true)

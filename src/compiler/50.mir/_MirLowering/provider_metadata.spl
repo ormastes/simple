@@ -169,7 +169,7 @@ fn mir_provider_callable_key(owner: text, name: text) -> text:
     val module_name = _hir_symbol_owner_module(owner)
     var member = name.replace("::", ".")
     if member.starts_with(module_name + "."):
-        member = member.substring(module_name.len() + 1)
+        member = member.substring(module_name.byte_len() + 1)
     "{module_name}#{member}"
 
 fn mir_provider_callable_identity(owner: text, source_name: text) -> text:
@@ -220,11 +220,14 @@ fn mir_provider_extension_owner_key(module_name: text, source_name: text) -> tex
 
 fn mir_provider_function_name(owner: text, symbols: SymbolTable, func: HirFunction, is_entry_module: bool = false) -> text:
     mir_provider_function_name_fields_v1(owner, symbols, func.symbol, func.name,
-        func.is_extern, cold_has_export_attr_v1(func.cold), func.func_attr, is_entry_module)
+        func.is_extern, cold_has_export_attr_v1(func.cold), func.func_attr, is_entry_module, func.extern_link_name)
 
 fn mir_provider_function_name_fields_v1(owner: text, symbols: SymbolTable, symbol: SymbolId,
         name: text, is_extern: bool, has_export_attr: bool, attr: FunctionAttr,
-        is_entry_module: bool = false) -> text:
+        is_entry_module: bool = false, extern_link_name: text = "") -> text:
+    # Todo 1138: a body-less `@extern("runtime", "rt_x")` alias links `rt_x`.
+    if is_extern and extern_link_name != "":
+        return extern_link_name
     # Linkage attributes are an ABI boundary, including runtime push helpers.
     if is_extern or has_export_attr or attr.is_global or attr.is_entry or (is_entry_module and name == "main"):
         return name
@@ -247,7 +250,7 @@ fn mir_provider_callable_identity_for_mode(owner: text, source_name: text, no_ma
     val name = source_name.replace("::", ".")
     val module_name = _hir_symbol_owner_module(owner)
     if module_name != "" and name.starts_with(module_name + "."):
-        return name.substring(module_name.len() + 1)
+        return name.substring(module_name.byte_len() + 1)
     name
 
 # Leaf -> defining module for this process's --no-mangle definitions. Two
@@ -343,14 +346,14 @@ impl MirLowering:
     me register_provider_callable_link(owner: text, symbols: SymbolTable, func: HirFunction, is_entry_module: bool = false):
         self.register_provider_callable_link_fields_v1(owner, symbols, func.symbol, func.name,
             func.is_extern, func.is_method, func.is_static, cold_has_export_attr_v1(func.cold),
-            func.func_attr, is_entry_module)
+            func.func_attr, is_entry_module, func.extern_link_name)
 
     me register_provider_callable_link_fields_v1(owner: text, symbols: SymbolTable,
             symbol: SymbolId, source_name: text, is_extern: bool, is_method: bool,
             is_static: bool, has_export_attr: bool, attr: FunctionAttr,
-            is_entry_module: bool = false):
+            is_entry_module: bool = false, extern_link_name: text = ""):
         val link = mir_provider_function_name_fields_v1(owner, symbols, symbol, source_name,
-            is_extern, has_export_attr, attr, is_entry_module)
+            is_extern, has_export_attr, attr, is_entry_module, extern_link_name)
         val name = symbols.symbol_display_name(symbol, source_name)
         # Nil/empty names must never enter the promoted link registry: the
         # promotion sort dereferences the key text (0xC0000005 NULL deref).
@@ -372,14 +375,15 @@ impl MirLowering:
     # imports through TLDR summaries and loads HIR only for its targets, so
     # prescan_module_struct_names never visits the provider and an imported
     # call answered MirCallOrigin.Unknown (E-BACKEND-LLVM-CALL-ORIGIN). The
-    # surface's own is_extern flag is the declaration proof. Only absent rows
-    # are filled: HIR-derived rows stay authoritative, and link names are not
-    # touched (call sites keep the established qualified fallback name).
+    # surface's own is_extern flag is the declaration proof, and a body-less
+    # `@extern("runtime", "rt_x")` alias links `extern_link_name` (`rt_x`), as
+    # in the HIR prescan and seed lanes (todo 1138). Only absent rows are
+    # filled: HIR-derived rows stay authoritative.
     # Parallel scalar arrays, not ModuleSurfaceCallable values (native
     # composite-transport hazard, same reason as prescan_one_function_v1).
     me _register_one_surface_callable_origin_v1(owner: text, name: text,
             is_extern: bool, is_method: bool, is_static: bool,
-            is_unmangled_abi: bool = false) -> bool:
+            is_unmangled_abi: bool = false, extern_link_name: text = "") -> bool:
         if owner == "" or name == "":
             return false
         # Bare method/static names (`"len"`, `"make"`) would key the wrong
@@ -391,7 +395,9 @@ impl MirLowering:
         if (not is_method and not is_static) or qualified_member:
             val key = mir_provider_callable_key(owner, name)
             if not self.callable_link_names.has(key):
-                val link = if is_extern or is_unmangled_abi:
+                val link = if is_extern and extern_link_name != "":
+                    extern_link_name
+                elif is_extern or is_unmangled_abi:
                     name
                 else:
                     mir_provider_callable_identity_for_mode(owner, name, mir_no_mangle_requested())
@@ -403,27 +409,29 @@ impl MirLowering:
 
     me register_surface_callable_origins_v1(owner: text, names: [text],
             externs: [bool], methods: [bool], statics: [bool],
-            unmangled_abis: [bool] = []) -> i64:
+            unmangled_abis: [bool] = [], extern_link_names: [text] = []) -> i64:
         if owner == "": return 0
         var added = 0
         var index = 0
         while index < names.len():
             val is_unmangled = if index < unmangled_abis.len(): unmangled_abis[index] else: false
+            val link_name = if index < extern_link_names.len(): extern_link_names[index] else: ""
             if self._register_one_surface_callable_origin_v1(owner, names[index],
-                    externs[index], methods[index], statics[index], is_unmangled):
+                    externs[index], methods[index], statics[index], is_unmangled, link_name):
                 added = added + 1
             index = index + 1
         added
 
     me register_surface_callable_origin_rows_v1(owners: [text], names: [text],
             externs: [bool], methods: [bool], statics: [bool],
-            unmangled_abis: [bool] = []) -> i64:
+            unmangled_abis: [bool] = [], extern_link_names: [text] = []) -> i64:
         var added = 0
         var index = 0
         while index < names.len():
             val is_unmangled = if index < unmangled_abis.len(): unmangled_abis[index] else: false
+            val link_name = if index < extern_link_names.len(): extern_link_names[index] else: ""
             if self._register_one_surface_callable_origin_v1(owners[index], names[index],
-                    externs[index], methods[index], statics[index], is_unmangled):
+                    externs[index], methods[index], statics[index], is_unmangled, link_name):
                 added = added + 1
             index = index + 1
         added
@@ -1810,32 +1818,55 @@ impl MirLowering:
 
     me trait_receiver_identity(receiver: HirExpr, method: text = "") -> text:
         """Canonical trait identity when the receiver's STATIC type is a
-        trait (a trait-object value), else "". Sources, in order: the
-        expression's inferred type, a typed local/param binding, and a field
-        access's resolved field symbol. A receiver typed `Trait?` counts only
-        when that trait declares `method` (see the Optional arm below)."""
+        trait (a trait-object value), else "". Sources, in order: a typed
+        local/param binding or declared field type (authoritative over stale
+        shared-body expression types), the expression's inferred type, and a
+        field access's resolved field symbol. A receiver typed `Trait?` counts
+        only when that trait declares `method` (see the Optional arm below)."""
         var candidates: [HirType] = []
-        if receiver.has_type_:
-            candidates = candidates.push(receiver.type_)
         val declared = self.receiver_declared_type(receiver)
-        if declared != None:
-            candidates = candidates.push(declared ?? receiver.type_)
+        var has_concrete_declared = false
+        if val declared_ty = declared:
+            if declared_ty != None and declared_ty != 0:
+                val declared_kind: HirTypeKind = declared_ty.kind
+                match declared_kind:
+                    case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                    case _:
+                        has_concrete_declared = true
+                        candidates = candidates.push(declared_ty)
+        var skip_receiver_type = false
+        var has_concrete_field = false
+        var field_resolved: SymbolId? = None
         val receiver_kind: HirExprKind = receiver.kind
         match receiver_kind:
+            case Var(_) | NamedVar(_, _):
+                if has_concrete_declared:
+                    skip_receiver_type = true
             case Field(base, field_name, resolved):
-                if resolved != None:
-                    val field_id = resolved ?? SymbolId(id: -1)
-                    if field_id.id >= 0 and self.symbols.symbols.has(field_id.id):
-                        # Presence does not unwrap HirSymbol?: a Some box used as concrete HirSymbol reads its enum header as a struct header (4710b22a991 class).
-                        val optional_field_symbol: HirSymbol? = self.symbols.get_symbol_raw(field_id.id)
-                        if val present_field_symbol = optional_field_symbol:
-                            val field_symbol: HirSymbol = present_field_symbol
-                            if field_symbol.type_ != None:
-                                candidates = candidates.push(field_symbol.type_ ?? receiver.type_)
+                field_resolved = resolved
                 val field_type = self.declared_field_hir_type(base, field_name)
-                if field_type != None:
-                    candidates = candidates.push(field_type ?? receiver.type_)
+                if val field_ty = field_type:
+                    if field_ty != None and field_ty != 0:
+                        val field_kind: HirTypeKind = field_ty.kind
+                        match field_kind:
+                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                            case _:
+                                has_concrete_field = true
+                                skip_receiver_type = true
+                                if not has_concrete_declared:
+                                    candidates = candidates.push(field_ty)
             case _: ()
+        if receiver.has_type_ and not skip_receiver_type:
+            candidates = candidates.push(receiver.type_)
+        if not has_concrete_field:
+            if val field_id = field_resolved:
+                if field_id.id >= 0 and self.symbols.symbols.has(field_id.id):
+                    # Presence does not unwrap HirSymbol?: a Some box used as concrete HirSymbol reads its enum header as a struct header (4710b22a991 class).
+                    val optional_field_symbol: HirSymbol? = self.symbols.get_symbol_raw(field_id.id)
+                    if val present_field_symbol = optional_field_symbol:
+                        val field_symbol: HirSymbol = present_field_symbol
+                        if field_symbol.type_ != None:
+                            candidates = candidates.push(field_symbol.type_ ?? receiver.type_)
         for candidate in candidates:
             var trait_id: i64 = -1
             val candidate_kind: HirTypeKind = candidate.kind
@@ -1962,6 +1993,27 @@ impl MirLowering:
 # consumer SymbolId or a pointer into a consumer scope. Per-module demand
 # state (provider_method_modules / _consumer / _materialized) is reset by
 # lower_module and emptied before the scope pauses.
+
+# ensure_provider_session_v1 decision codes (memory-retention accounting,
+# emitted by the driver through SIMPLE_MEM_SNAPSHOT_FILE).
+val MIR_PROVIDER_SESSION_HIT_V1: i64 = 0
+val MIR_PROVIDER_SESSION_REBUILD_EMPTY_KEY_V1: i64 = 1
+val MIR_PROVIDER_SESSION_REBUILD_KEY_CHANGED_V1: i64 = 2
+val MIR_PROVIDER_SESSION_REBUILD_COUNT_CHANGED_V1: i64 = 3
+val MIR_PROVIDER_SESSION_REBUILD_NAMES_CHANGED_V1: i64 = 4
+
+fn mir_provider_session_reuse_reason_v1(requested_key: text, installed_key: text,
+        provider_count: i64, installed_names: i64, installed_links: i64, names_match: bool) -> i64:
+    if requested_key == "":
+        return MIR_PROVIDER_SESSION_REBUILD_EMPTY_KEY_V1
+    if requested_key != installed_key:
+        return MIR_PROVIDER_SESSION_REBUILD_KEY_CHANGED_V1
+    if installed_names != provider_count or installed_links != provider_count:
+        return MIR_PROVIDER_SESSION_REBUILD_COUNT_CHANGED_V1
+    if not names_match:
+        return MIR_PROVIDER_SESSION_REBUILD_NAMES_CHANGED_V1
+    MIR_PROVIDER_SESSION_HIT_V1
+
 impl MirLowering:
     fn consumer_binds_bare_struct_v1(leaf_name: text) -> bool:
         """True when the active consumer lexically binds `leaf_name` to a
@@ -2022,17 +2074,22 @@ impl MirLowering:
         snapshot. An empty requested key never authorizes cross-call reuse;
         it builds a fresh one-shot session index for the current module."""
         val requested_key = self.provider_session_requested_key
+        var same = true
         if requested_key != "" and requested_key == self.provider_session_content_key and
                 self.provider_session_names.len() == providers.len() and self.provider_session_links_ready.len() == providers.len():
-            var same = true
             var check_i = 0
             while same and check_i < providers.len():
                 val check_module: HirModule = providers[check_i]
                 if check_module.name != self.provider_session_names[check_i]:
                     same = false
                 check_i = check_i + 1
-            if same:
-                return
+        val reason = mir_provider_session_reuse_reason_v1(requested_key, self.provider_session_content_key,
+            providers.len(), self.provider_session_names.len(), self.provider_session_links_ready.len(), same)
+        self.provider_session_last_reason = reason
+        if reason == MIR_PROVIDER_SESSION_HIT_V1:
+            self.provider_session_hit_count = self.provider_session_hit_count + 1
+            return
+        self.provider_session_build_count = self.provider_session_build_count + 1
         self.provider_session_needs_promotion = true
         self.provider_default_literal_owners_v1 = {}
         self.provider_default_literal_consts_v1 = {}

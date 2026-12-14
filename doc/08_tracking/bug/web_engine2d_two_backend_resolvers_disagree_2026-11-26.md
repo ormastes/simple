@@ -1,7 +1,7 @@
 # Browser-engine path resolves the Engine2D backend twice, independently
 
 - **Date:** 2026-11-26
-- **Status:** wait-verify (2026-11-27 W4-5; waiting-for: Linux host 2x discrete NVIDIA GPU `ulimit -n 44` verification)
+- **Status:** FIXED (2026-12-09 on Linux aarch64 NVIDIA GB10 — verified `web_engine2d_resolver_agreement_spec.spl` 4/4 PASS, `web_render_pixel_backend_queue_spec.spl` 4/4 PASS, and `ulimit -n 44` `web_engine2d_gpu_offload_parity_spec.spl` 17/17 PASS)
 - **Area:** `src/lib/gc_async_mut/ui/web_render_pixel_backend.spl`
   (`web_render_resolved_engine2d_backend_name`) and
   `src/lib/gc_async_mut/gpu/browser_engine/simple_web_engine2d_renderer.spl`

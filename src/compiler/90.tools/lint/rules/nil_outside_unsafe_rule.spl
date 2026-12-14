@@ -30,9 +30,10 @@ use compiler.tools.lint.lint_rule_api.{LintParamsV1, LintUnit, StaticLintCategor
 @allow(primitive_api)
 pub fn nil_lint_indent_of(line: text) -> i64:
     var n = 0
-    while n < line.len():
-        val ch = line.substring(n, n + 1)
-        if ch != " " and ch != "\t": break
+    val size = line.byte_len()
+    while n < size:
+        val ch = line.byte_at(n)
+        if ch != 32 and ch != 9: break
         n = n + 1
     n
 
@@ -47,15 +48,21 @@ pub fn nil_lint_blank_triple_spans(line: text) -> text:
     # Blank the body of every complete `"""..."""` span on one line.
     var out = ""
     var inside = false
+    var start = 0
+    val size = line.byte_len()
     var i = 0
-    while i < line.len():
-        if i + 3 <= line.len() and line.substring(i, i + 3) == "\"\"\"":
+    while i < size:
+        if i + 3 <= size and line.byte_at(i) == 34 and line.byte_at(i + 1) == 34 and line.byte_at(i + 2) == 34:
+            if not inside:
+                out = out + line.substring(start, i)
             inside = not inside
             out = out + "   "
             i = i + 3
+            start = i
             continue
-        out = out + (if inside: " " else: line.substring(i, i + 1))
+        if inside: out = out + " "
         i = i + 1
+    if not inside: out = out + line.substring(start)
     out
 
 # reason: scanner helper shared only with its EasyFix twin (fix/rules/impl_/lint_nil_unsafe.spl)
@@ -63,35 +70,43 @@ pub fn nil_lint_blank_triple_spans(line: text) -> text:
 pub fn nil_lint_code_of(line: text) -> text:
     # Blank out string bodies and drop a trailing comment, keeping columns.
     var out = ""
-    var quote = ""
+    # Keep unquoted spans intact and mask one space per UTF-8 byte.
+    var quote = 0
+    var start = 0
+    val size = line.byte_len()
     var i = 0
-    while i < line.len():
-        val ch = line.substring(i, i + 1)
-        if quote != "":
-            if ch == "\\":
+    while i < size:
+        val ch = line.byte_at(i)
+        if quote != 0:
+            if ch == 92 and i + 1 < size:
                 out = out + "  "
                 i = i + 2
                 continue
             if ch == quote:
-                quote = ""
-                out = out + ch
+                quote = 0
+                start = i
             else:
                 out = out + " "
-        elif ch == "\"" or ch == "'":
+        elif ch == 34 or ch == 39:
             quote = ch
-            out = out + ch
-        elif ch == "#":
-            return out
-        else:
-            out = out + ch
+            out = out + line.substring(start, i + 1)
+        elif ch == 35:
+            return out + line.substring(start, i)
         i = i + 1
+    if quote == 0: out = out + line.substring(start)
     out
+
+# Offsets straddling a UTF-8 identifier must never slice a partial scalar.
+fn nil_lint_word_at(code: text, offset: i64) -> bool:
+    val octet = code.byte_at(offset)
+    if octet >= 128: return true
+    nil_lint_is_word_char(code.substring(offset, offset + 1))
 
 fn nil_lint_ends_with_keyword(trimmed: text, keyword: text) -> bool:
     # `unsafe:` / `val p = unsafe:` / `return danger:`; not `my_unsafe:`.
     if not trimmed.ends_with(keyword): return false
-    val at = trimmed.len() - keyword.len()
-    at == 0 or not nil_lint_is_word_char(trimmed.substring(at - 1, at))
+    val at = trimmed.byte_len() - keyword.byte_len()
+    at == 0 or not nil_lint_word_at(trimmed, at - 1)
 
 fn nil_lint_opens_unsafe_block(code: text) -> bool:
     val trimmed = code.trim()
@@ -102,11 +117,11 @@ fn nil_lint_opens_unsafe_block(code: text) -> bool:
 fn nil_lint_keyword_at(code: text, keyword: text) -> i64:
     # Column of a word-bounded `keyword`, or -1.
     var start = 0
-    while start < code.len():
+    while start < code.byte_len():
         val at = code.index_of(keyword, start)
         if at < 0: return -1
-        if at == 0 or not nil_lint_is_word_char(code.substring(at - 1, at)): return at
-        start = at + keyword.len()
+        if at == 0 or not nil_lint_word_at(code, at - 1): return at
+        start = at + keyword.byte_len()
     -1
 
 fn nil_lint_inline_unsafe_column(code: text) -> i64:
@@ -129,8 +144,9 @@ fn nil_lint_is_presence_test(code: text, at: i64) -> bool:
 pub fn nil_lint_triple_quote_count(line: text) -> i64:
     var count = 0
     var i = 0
-    while i + 3 <= line.len():
-        if line.substring(i, i + 3) == "\"\"\"":
+    val size = line.byte_len()
+    while i + 3 <= size:
+        if line.byte_at(i) == 34 and line.byte_at(i + 1) == 34 and line.byte_at(i + 2) == 34:
             count = count + 1
             i = i + 3
         else:
@@ -140,11 +156,11 @@ pub fn nil_lint_triple_quote_count(line: text) -> i64:
 fn nil_lint_columns(code: text) -> [i64]:
     var cols: [i64] = []
     var start = 0
-    while start + 3 <= code.len():
+    while start + 3 <= code.byte_len():
         val at = code.index_of("nil", start)
         if at < 0: break
-        val before_ok = at == 0 or (not nil_lint_is_word_char(code.substring(at - 1, at)) and code.substring(at - 1, at) != ".")
-        val after_ok = at + 3 >= code.len() or not nil_lint_is_word_char(code.substring(at + 3, at + 4))
+        val before_ok = at == 0 or (not nil_lint_word_at(code, at - 1) and code.substring(at - 1, at) != ".")
+        val after_ok = at + 3 >= code.byte_len() or not nil_lint_word_at(code, at + 3)
         if before_ok and after_ok: cols.push(at)
         start = at + 3
     cols
@@ -154,7 +170,7 @@ fn nil_lint_unit_return_kind(code: text) -> i64:
     # `-> ()`, 2 `-> Result<Nil, E>` / `-> Result<(), E>`.
     var t = code.trim()
     for prefix in ["pub ", "export ", "static ", "async "]:
-        if t.starts_with(prefix): t = t.substring(prefix.len(), t.byte_len()).trim()
+        if t.starts_with(prefix): t = t.substring(prefix.byte_len(), t.byte_len()).trim()
     if not (t.starts_with("fn ") or t.starts_with("me ")) or not t.ends_with(":"): return -1
     val arrow = t.last_index_of("->")
     if arrow < 0: return 0

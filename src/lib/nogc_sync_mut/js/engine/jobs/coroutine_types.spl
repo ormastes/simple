@@ -108,6 +108,7 @@ class JsCoFrame:
     env: i64
     env2: i64
     aux: i64
+    label: text
     value: JsValue
     value2: JsValue
     replay: [JsValue]
@@ -121,7 +122,7 @@ class JsCoFrame:
     memo_values: [JsValue]
 
     static fn at(index: i64, env: i64) -> JsCoFrame:
-        JsCoFrame(index: index, env: env, env2: -1, aux: 0, value: JsValue.Undefined, value2: JsValue.Undefined, replay: [], replay_kinds: [], memo_index: [], memo_span: [], memo_skip: [], memo_values: [])
+        JsCoFrame(index: index, env: env, env2: -1, aux: 0, label: "", value: JsValue.Undefined, value2: JsValue.Undefined, replay: [], replay_kinds: [], memo_index: [], memo_span: [], memo_skip: [], memo_values: [])
 
 # Coroutine states.
 pub val JS_CO_STATE_START: i64 = 0
@@ -159,8 +160,57 @@ class JsCoroutine:
     static fn create(kind: i64, name: text, body: [JsStatement], env: i64, this_val: JsValue) -> JsCoroutine:
         JsCoroutine(kind: kind, name: name, body: body, env: env, this_val: this_val, state: JS_CO_STATE_START, promise_id: -1, resume_fn: -1, throw_fn: -1, frames: [], req_kinds: [], req_values: [], req_promises: [], gen_obj_id: -1, awaiting: false, ret_await: false)
 
+fn _js_collect_pattern_names(pattern: JsExpression, out: [text]):
+    match pattern:
+        JsExpression.Identifier(name):
+            out.push(name)
+        JsExpression.Assignment(inner, _):
+            _js_collect_pattern_names(inner, out)
+        JsExpression.SpreadElement(arg):
+            _js_collect_pattern_names(arg, out)
+        JsExpression.ObjectPattern(props):
+            for dp in props:
+                _js_collect_pattern_names(dp.value, out)
+        JsExpression.ArrayPattern(elements):
+            for el in elements:
+                _js_collect_pattern_names(el, out)
+        _: pass_dn
+
+fn _js_collect_stmt_lexical_names(stmt: JsStatement, out: [text]):
+    match stmt:
+        JsStatement.LetDecl(name, _):
+            out.push(name)
+        JsStatement.ConstDecl(name, _):
+            out.push(name)
+        JsStatement.DestructVarDecl(pattern, _, kind):
+            if kind != "var":
+                _js_collect_pattern_names(pattern, out)
+        JsStatement.Block(stmts):
+            for s in stmts:
+                _js_collect_stmt_lexical_names(s, out)
+        _: pass_dn
+
+# Names bound lexically (`let` / `const` / lexical destructuring) in a `for` init.
+fn js_for_init_lexical_names(init: JsStatement) -> [text]:
+    var out: [text] = []
+    _js_collect_stmt_lexical_names(init, out)
+    out
+
+fn js_for_init_opt_lexical_names(init: JsStatement?) -> [text]:
+    if val Some(stmt) = init:
+        return js_for_init_lexical_names(stmt)
+    []
+
+fn js_for_var_head(binding: text, body: [JsStatement]) -> bool:
+    if body.len() == 0:
+        return false
+    match body[0]:
+        JsStatement.VarHoist(names): names.len() == 1 and names[0] == binding
+        _: false
+
 export JS_CO_NONE, JS_CO_ASYNC, JS_CO_GENERATOR, JS_CO_ASYNC_GENERATOR
 export js_coroutine_marker, js_coroutine_mark_body, js_coroutine_kind
 export JsCoFrame, JsCoroutine
+export js_for_init_lexical_names, js_for_init_opt_lexical_names, js_for_var_head
 export JS_CO_STATE_START, JS_CO_STATE_RUNNING, JS_CO_STATE_SUSPENDED, JS_CO_STATE_DONE
 export NATIVE_CO_RESUME, NATIVE_CO_THROW, NATIVE_GEN_NEXT, NATIVE_GEN_RETURN, NATIVE_GEN_THROW, NATIVE_ITER_SELF

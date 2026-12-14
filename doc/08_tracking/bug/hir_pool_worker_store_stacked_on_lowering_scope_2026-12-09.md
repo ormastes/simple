@@ -2,7 +2,7 @@
 
 Status: FIXED by #15590 (merged 2026-12-08, `5714e177027`); follow-up on
 `work/hir-stage-followup-20261209` (cost, cleanup, cache key). The hand-off's
-per-row cost stays OPEN as `BUG-HIR-STAGE-HANDOFF-ROW-COST-20261209`. Follows
+per-row cost (`BUG-HIR-STAGE-HANDOFF-ROW-COST-20261209`) is FIXED by #15702. Follows
 `hir_pool_coordinator_unscoped_poll_growth_2026-12-08.md` "Not done": with the
 coordinator at ~0.58 GB, each HIR pool worker peaked at 4.5-5.0 GB on the full
 CLI and owned the process tree's peak.
@@ -214,7 +214,7 @@ refused 263/263; the seed's native `[text].get(i)` returns None for i >= 1,
 `seed_native_text_array_get_index1_none_2026-12-09.md`), fixed by direct
 indexing before these runs.
 
-Open, tracked as `BUG-HIR-STAGE-HANDOFF-ROW-COST-20261209` (owner rule:
+Fixed by #15702 (`bc81fccf234`), tracked as `BUG-HIR-STAGE-HANDOFF-ROW-COST-20261209` (owner rule:
 perf regressions are filed): the HIR pool on
 test_runner_new is ~6-17 % slower per row with the hand-off. Next steps, in
 order: time the write and read per module with phase marks on a quiet host;
@@ -223,6 +223,15 @@ second scope as bytes (no text encode) or mmap it; if the remainder is the
 second scope's begin/end, keep the store in the lowering scope for small
 modules (the hand-off only pays for itself on the few large sources that
 set the peak).
+
+Resolution: #15702 removed the conversion and kept small modules local. Raw C-ABI text I/O
+(`file_write_raw_text` / `file_read_raw_text_nullable`) replaced the boxed
+text<->bytes conversion, and blobs under 256 KiB stay in the lowering
+scope. An independent A/B on seed `c51f041049ac5486` measured one
+1,300,236 B row's write+take at 52.8 / 73.0 ms (old) vs 4.2 / 2.2 ms (new)
+median, process RSS ~212 MB vs ~143 MB, with byte-identical frames (ASCII
+and UTF-8). The native per-row ratio on test_runner_new was not
+re-measured; see the bug's db shard, log line 1.
 
 ### test_runner_new
 

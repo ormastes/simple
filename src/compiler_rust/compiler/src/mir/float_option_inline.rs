@@ -1,4 +1,4 @@
-//! Inline (tag, bits) layout for typed `f64?` / `Option<f64>` locals.
+//! Inline (tag, bits) layout for typed `f64?`/`f32?` / `Option<f64>`/`Option<f32>` locals.
 //!
 //! Owner decision 2026-11-27: a typed float optional is an inline tag plus the
 //! exact 64-bit payload, with no heap allocation per `Some`. Every MIR value is
@@ -43,12 +43,17 @@
 //! seed_jit_f64_option_unwrap_or_expect_try_readers_lossy_2026-11-27
 //!
 //! Function signatures, struct fields, array elements and closure captures keep
-//! the one-word form, so there is no ABI change. `f32?` is left alone.
+//! the one-word form, so there is no ABI change. `f32?` widens to `f64` for
+//! the inline `bits` slot and narrows back on typed reads.
 //! seed_typed_f64_option_some_heap_allocates_per_some_never_released_2026-11-27
+
+use std::collections::HashSet;
 
 use super::effects::{CallTarget, LocalKind};
 use super::function::{MirFunction, MirLocal};
 use super::instructions::{MirInst, VReg};
+use super::lower::array_move::BorrowSummary;
+use super::Terminator;
 use crate::hir::{BinOp, HirType, TypeId, TypeRegistry};
 
 /// What the pass did, for tracing and tests.
@@ -77,15 +82,20 @@ pub(crate) fn disabled() -> bool {
     )
 }
 
-/// `ty` is a source-level optional (`f64?`) or `Option<f64>`.
+/// `ty` is a source-level float optional (`f64?`, `f32?`) or `Option<f64>`/`Option<f32>`.
 pub fn is_f64_option_type(registry: &TypeRegistry, ty: TypeId) -> bool {
-    if registry.optional_inner(ty) == Some(TypeId::F64) {
+    is_float_option_type(registry, ty)
+}
+
+/// `ty` is a source-level float optional (`f64?`, `f32?`) or `Option<f64>`/`Option<f32>`.
+pub fn is_float_option_type(registry: &TypeRegistry, ty: TypeId) -> bool {
+    if matches!(registry.optional_inner(ty), Some(TypeId::F64 | TypeId::F32)) {
         return true;
     }
     match registry.get(ty) {
-        Some(HirType::Enum { name, variants, .. }) if name == "Option" => variants
-            .iter()
-            .any(|(variant, payload)| variant == "Some" && payload.as_deref() == Some(&[TypeId::F64][..])),
+        Some(HirType::Enum { name, variants, .. }) if name == "Option" => variants.iter().any(|(variant, payload)| {
+            variant == "Some" && matches!(payload.as_deref(), Some([TypeId::F64 | TypeId::F32]))
+        }),
         _ => false,
     }
 }
@@ -94,6 +104,17 @@ pub fn is_f64_option_type(registry: &TypeRegistry, ty: TypeId) -> bool {
 pub fn apply_float_option_inline_to_module(
     functions: &mut [MirFunction],
     registry: &TypeRegistry,
+) -> FloatOptionInlineStats {
+    apply_float_option_inline_with_lifetime(functions, registry, None, None)
+}
+
+/// Run the rewrite over every function in a module with borrow/fresh-return
+/// lifetime metadata for reclaiming hidden `$word` slots and fresh return boxes.
+pub(crate) fn apply_float_option_inline_with_lifetime(
+    functions: &mut [MirFunction],
+    registry: &TypeRegistry,
+    borrow_summary: Option<&BorrowSummary>,
+    fresh_returns: Option<&HashSet<String>>,
 ) -> FloatOptionInlineStats {
     let mut stats = FloatOptionInlineStats::default();
     if disabled() {
@@ -105,6 +126,8 @@ pub fn apply_float_option_inline_to_module(
         stats.merge(apply_float_option_inline_with_scratch(
             func,
             registry,
+            borrow_summary,
+            fresh_returns,
             &mut scratch,
             &mut addrs,
         ));
@@ -233,16 +256,73 @@ struct Forms {
     reads_boxed: usize,
 }
 
+fn is_non_escaping_float_opt_runtime_call(name: &str) -> bool {
+    matches!(
+        name,
+        "rt_is_some"
+            | "rt_is_none"
+            | "rt_is_present"
+            | "rt_is_none_variant"
+            | "rt_enum_discriminant"
+            | "rt_enum_id"
+            | "rt_enum_check_variant"
+            | "rt_enum_check_discriminant"
+            | "rt_try_is_absent"
+            | "rt_option_float_bits"
+            | "rt_option_float_tag"
+            | "rt_option_float_tagged"
+            | "rt_opt_f64_to_string"
+            | "rt_opt_f64_value_to_string"
+            | "rt_opt_value_to_string"
+            | "rt_value_as_float"
+            | "rt_value_is_float"
+            | "rt_value_is_nil"
+            | "rt_value_truthy"
+            | "rt_to_string"
+            | "rt_value_compare"
+            | "rt_value_eq"
+            | "rt_native_eq"
+            | "rt_native_neq"
+            | "rt_unwrap_or_trap"
+            | "rt_expect_or_trap"
+            | "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "rt_print"
+            | "rt_println"
+            | "rt_eprint"
+            | "rt_eprintln"
+    )
+}
+
+fn call_param_non_escaping(
+    name: &str,
+    pos: usize,
+    nargs: usize,
+    borrow_summary: Option<&BorrowSummary>,
+) -> bool {
+    if is_non_escaping_float_opt_runtime_call(name) {
+        return true;
+    }
+    borrow_summary.is_some_and(|summary| {
+        summary.any_param_non_escaping(name, pos, nargs)
+            || summary.float_opt_param_non_escaping(name, pos, nargs)
+    })
+}
+
 /// Run the rewrite over one function.
 pub fn apply_float_option_inline(func: &mut MirFunction, registry: &TypeRegistry) -> FloatOptionInlineStats {
     let mut scratch = Vec::new();
     let mut addrs = Vec::new();
-    apply_float_option_inline_with_scratch(func, registry, &mut scratch, &mut addrs)
+    apply_float_option_inline_with_scratch(func, registry, None, None, &mut scratch, &mut addrs)
 }
 
 fn apply_float_option_inline_with_scratch(
     func: &mut MirFunction,
     registry: &TypeRegistry,
+    borrow_summary: Option<&BorrowSummary>,
+    fresh_returns: Option<&HashSet<String>>,
     scratch: &mut Vec<MirInst>,
     addrs: &mut Vec<Option<VReg>>,
 ) -> FloatOptionInlineStats {
@@ -277,80 +357,100 @@ fn apply_float_option_inline_with_scratch(
     let mut defined = vec![false; vreg_bound];
     let mut redefined = false;
     let mut def_kind: Dense<Def> = Dense::new(vreg_bound);
+    let mut fresh_call_def = vec![false; vreg_bound];
+    let mut vreg_uses = vec![0usize; vreg_bound];
     let mut addr_local: Dense<usize> = Dense::new(vreg_bound);
     let mut load_dests: Vec<(VReg, VReg)> = Vec::new();
     let mut payload_dests: Vec<(VReg, VReg)> = Vec::new();
     let mut max_local_used = 0usize;
-    for inst in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
-        inst.for_each_def(|d| {
-            let idx = d.0 as usize;
-            if let Some(slot) = defined.get_mut(idx) {
-                if *slot {
-                    redefined = true;
-                } else {
-                    *slot = true;
-                }
-            } else {
-                redefined = true;
-            }
-        });
-        match inst {
-            MirInst::LocalAddr { dest, local_index } => {
-                addr_local.insert(*dest, *local_index);
-                max_local_used = max_local_used.max(*local_index + 1);
-            }
-            MirInst::Load { dest, addr, .. } => {
-                def_kind.insert(*dest, Def::Load(*addr));
-                load_dests.push((*dest, *addr));
-            }
-            MirInst::OptionSome { dest, value } => {
-                def_kind.insert(*dest, Def::Some(*value));
-            }
-            MirInst::BoxFloat { dest, value } => {
-                def_kind.insert(*dest, Def::BoxFloat(*value));
-            }
-            MirInst::ConstInt { dest, value: 3 } => {
-                def_kind.insert(*dest, Def::Nil);
-            }
-            MirInst::OptionNone { dest } => {
-                def_kind.insert(*dest, Def::NoneEnum);
-            }
-            MirInst::Cast {
-                dest,
-                from_ty: TypeId::F64,
-                to_ty: TypeId::F64,
-                ..
-            } => {
-                def_kind.insert(*dest, Def::F64Cast);
-            }
-            MirInst::Call {
-                dest: Some(dest),
-                target,
-                args,
-            } if args.len() == 1 && target.name() == "rt_unwrap_or_self" => {
-                def_kind.insert(*dest, Def::Payload(args[0]));
-                payload_dests.push((*dest, args[0]));
-            }
-            MirInst::EndScope { local_index, .. } => {
-                if let Some(slot) = is_candidate.get_mut(*local_index) {
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            inst.for_each_def(|d| {
+                let idx = d.0 as usize;
+                if let Some(slot) = defined.get_mut(idx) {
                     if *slot {
-                        *slot = false;
-                        candidate_count -= 1;
+                        redefined = true;
+                    } else {
+                        *slot = true;
+                    }
+                } else {
+                    redefined = true;
+                }
+            });
+            inst.for_each_use(|u| {
+                if let Some(cnt) = vreg_uses.get_mut(u.0 as usize) {
+                    *cnt += 1;
+                }
+            });
+            match inst {
+                MirInst::LocalAddr { dest, local_index } => {
+                    addr_local.insert(*dest, *local_index);
+                    max_local_used = max_local_used.max(*local_index + 1);
+                }
+                MirInst::Load { dest, addr, .. } => {
+                    def_kind.insert(*dest, Def::Load(*addr));
+                    load_dests.push((*dest, *addr));
+                }
+                MirInst::OptionSome { dest, value } => {
+                    def_kind.insert(*dest, Def::Some(*value));
+                }
+                MirInst::BoxFloat { dest, value } => {
+                    def_kind.insert(*dest, Def::BoxFloat(*value));
+                }
+                MirInst::ConstInt { dest, value: 3 } => {
+                    def_kind.insert(*dest, Def::Nil);
+                }
+                MirInst::OptionNone { dest } => {
+                    def_kind.insert(*dest, Def::NoneEnum);
+                }
+                MirInst::Cast {
+                    dest,
+                    from_ty: TypeId::F64 | TypeId::F32,
+                    to_ty: TypeId::F64,
+                    ..
+                } => {
+                    def_kind.insert(*dest, Def::F64Cast);
+                }
+                MirInst::Call {
+                    dest: Some(dest),
+                    target,
+                    args,
+                } => {
+                    if args.len() == 1 && target.name() == "rt_unwrap_or_self" {
+                        def_kind.insert(*dest, Def::Payload(args[0]));
+                        payload_dests.push((*dest, args[0]));
+                    } else if fresh_returns.is_some_and(|set| set.contains(target.name())) {
+                        if let Some(slot) = fresh_call_def.get_mut(dest.0 as usize) {
+                            *slot = true;
+                        }
                     }
                 }
+                MirInst::EndScope { local_index, .. } => {
+                    if let Some(slot) = is_candidate.get_mut(*local_index) {
+                        if *slot {
+                            *slot = false;
+                            candidate_count -= 1;
+                        }
+                    }
+                }
+                // Outlined bodies (future / actor / generator) and suspension
+                // points move this function's locals into a frame the pass does
+                // not model.
+                MirInst::FutureCreate { .. }
+                | MirInst::ActorSpawn { .. }
+                | MirInst::GeneratorCreate { .. }
+                | MirInst::Yield { .. }
+                | MirInst::Await { .. } => {
+                    return stats;
+                }
+                _ => {}
             }
-            // Outlined bodies (future / actor / generator) and suspension
-            // points move this function's locals into a frame the pass does
-            // not model.
-            MirInst::FutureCreate { .. }
-            | MirInst::ActorSpawn { .. }
-            | MirInst::GeneratorCreate { .. }
-            | MirInst::Yield { .. }
-            | MirInst::Await { .. } => {
-                return stats;
-            }
-            _ => {}
         }
+        block.terminator.for_each_use(|u| {
+            if let Some(cnt) = vreg_uses.get_mut(u.0 as usize) {
+                *cnt += 1;
+            }
+        });
     }
     // The rewrite relies on single definitions, and on every local index
     // naming a declared local (an inferred implicit slot would be renumbered
@@ -465,7 +565,9 @@ fn apply_float_option_inline_with_scratch(
         // A payload stays inline only if every use is a typed reader.
         let payload_aware = |inst: &MirInst| match inst {
             MirInst::Call { target, args, .. } => is_presence_probe(target.name()) && args.len() == 1,
-            MirInst::Cast { from_ty, to_ty, .. } => *from_ty == TypeId::F64 && *to_ty == TypeId::F64,
+            MirInst::Cast { from_ty, to_ty, .. } => {
+                *from_ty == TypeId::F64 && matches!(*to_ty, TypeId::F64 | TypeId::F32)
+            }
             _ => false,
         };
         for &inst in &touching {
@@ -510,7 +612,7 @@ fn apply_float_option_inline_with_scratch(
         let read_aware = |inst: &MirInst| match inst {
             MirInst::Store { addr, .. } => is_candidate_addr(addr),
             MirInst::Call { dest, target, args } if args.len() == 1 => match target.name() {
-                "rt_is_some" | "rt_is_none" | "rt_option_float_bits" => true,
+                "rt_is_some" | "rt_is_none" | "rt_option_float_bits" | "rt_option_float_tagged" => true,
                 "rt_unwrap_or_self" => dest.map_or(true, |d| {
                     let idx = d.0 as usize;
                     !kept_payload[idx] || erased_payload[idx]
@@ -599,6 +701,46 @@ fn apply_float_option_inline_with_scratch(
     }
     let mut hidden: Vec<Option<(usize, usize)>> = vec![None; declared];
     let mut word_local: Vec<Option<usize>> = vec![None; declared];
+    let mut release_word = vec![false; declared];
+    if borrow_summary.is_some() {
+        for (local, &has_word) in cached.iter().enumerate() {
+            if has_word {
+                release_word[local] = true;
+            }
+        }
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                inst.for_each_use(|u| {
+                    if !forms.needs_box.get(u.0 as usize).copied().unwrap_or(false) {
+                        return;
+                    }
+                    let Some(local) = pair_local.get(&u) else {
+                        return;
+                    };
+                    if !release_word[local] {
+                        return;
+                    }
+                    let safe = match inst {
+                        MirInst::Call { target, args, .. } => args.iter().enumerate().all(|(pos, a)| {
+                            *a != u || call_param_non_escaping(target.name(), pos, args.len(), borrow_summary)
+                        }),
+                        _ => false,
+                    };
+                    if !safe {
+                        release_word[local] = false;
+                    }
+                });
+            }
+            block.terminator.for_each_use(|u| {
+                if forms.needs_box.get(u.0 as usize).copied().unwrap_or(false) {
+                    if let Some(local) = pair_local.get(&u) {
+                        release_word[local] = false;
+                    }
+                }
+            });
+        }
+    }
+    let release_locals: Vec<usize> = (0..declared).filter(|&l| release_word[l]).collect();
     let mut locals_inlined = 0usize;
     for (local, &active) in is_candidate.iter().enumerate() {
         if !active {
@@ -658,14 +800,19 @@ fn apply_float_option_inline_with_scratch(
     let mut consumed = vec![false; vreg_bound];
     let mut next_vreg = func.new_vreg().0;
     for block_index in 0..func.blocks.len() {
+        let is_entry_block = block_index == 0 && !release_locals.is_empty();
+        let is_return_block =
+            !release_locals.is_empty() && matches!(func.blocks[block_index].terminator, Terminator::Return(_));
         // Leave blocks that touch no pair local as they are.
-        let touched = func.blocks[block_index].instructions.iter().any(|inst| match inst {
-            MirInst::LocalAddr { dest, .. } => is_candidate_addr(dest),
-            MirInst::Load { addr, .. } | MirInst::Store { addr, .. } => is_candidate_addr(addr),
-            MirInst::Call { args, .. } => args.len() == 1 && pair_of(&args[0]).is_some(),
-            MirInst::Cast { source, .. } => payload_of.contains(source),
-            _ => false,
-        });
+        let touched = is_entry_block
+            || is_return_block
+            || func.blocks[block_index].instructions.iter().any(|inst| match inst {
+                MirInst::LocalAddr { dest, .. } => is_candidate_addr(dest),
+                MirInst::Load { addr, .. } | MirInst::Store { addr, .. } => is_candidate_addr(addr),
+                MirInst::Call { args, .. } => args.len() == 1 && pair_of(&args[0]).is_some(),
+                MirInst::Cast { source, .. } => payload_of.contains(source),
+                _ => false,
+            });
         if !touched {
             continue;
         }
@@ -678,6 +825,18 @@ fn apply_float_option_inline_with_scratch(
         scratch.clear();
         scratch.extend(func.blocks[block_index].instructions.drain(..));
         let out = &mut func.blocks[block_index].instructions;
+        if is_entry_block {
+            for &local in &release_locals {
+                let word_index = word_local[local].unwrap();
+                let word_addr = hidden_addr(&mut next_vreg, out, addrs, word_index);
+                let zero = cached_const(&mut next_vreg, out, &mut zero_vreg, 0);
+                out.push(MirInst::Store {
+                    addr: word_addr,
+                    value: zero,
+                    ty: TypeId::I64,
+                });
+            }
+        }
         for inst in scratch.drain(..) {
             match &inst {
                 MirInst::LocalAddr { dest, .. } if is_candidate_addr(dest) => {}
@@ -718,18 +877,36 @@ fn apply_float_option_inline_with_scratch(
                 MirInst::Store { addr, value, .. } if is_candidate_addr(addr) => {
                     let local = addr_local.get(addr).unwrap();
                     let (tag_local, bits_local) = hidden[local].unwrap();
+                    let self_copy = pair_local.get(value) == Some(local);
+                    let is_fresh_call = fresh_call_def.get(value.0 as usize).copied().unwrap_or(false)
+                        && vreg_uses.get(value.0 as usize).copied().unwrap_or(0) == 1;
+                    if release_word[local] && !self_copy {
+                        let word_addr = hidden_addr(&mut next_vreg, out, addrs, word_local[local].unwrap());
+                        let old_word = alloc_vreg(&mut next_vreg);
+                        out.push(MirInst::Load {
+                            dest: old_word,
+                            addr: word_addr,
+                            ty: TypeId::I64,
+                        });
+                        out.push(MirInst::Call {
+                            dest: None,
+                            target: CallTarget::from_name("rt_float_option_release_word"),
+                            args: vec![old_word],
+                        });
+                    }
                     // The word follows the store: the stored word itself
                     // when it is a one-word form, else boxed here.
                     let mut word = None;
+                    let mut release_fresh_call_now = false;
                     let (tag, bits) = if let Some(pair) = pair_vregs.get(value) {
-                        if forms.needs_box[value.0 as usize] {
+                        if !release_word[local] && forms.needs_box[value.0 as usize] {
                             word = Some(*value);
                         }
                         pair
                     } else {
                         match def_kind.get(value) {
-                            // Typed `Some(x)`: the lowering marks a native f64
-                            // payload with a self-cast.
+                            // Typed `Some(x)`: the lowering marks a native f64/f32
+                            // payload with a cast to F64.
                             Some(Def::Some(payload)) if matches!(def_kind.get(&payload), Some(Def::F64Cast)) => {
                                 consumed[value.0 as usize] = true;
                                 (const_int(&mut next_vreg, out, 1), payload)
@@ -764,7 +941,10 @@ fn apply_float_option_inline_with_scratch(
                                 let tag = alloc_vreg(&mut next_vreg);
                                 let raw = alloc_vreg(&mut next_vreg);
                                 let bits = alloc_vreg(&mut next_vreg);
-                                word = Some(*value);
+                                if !release_word[local] || is_fresh_call {
+                                    word = Some(*value);
+                                }
+                                release_fresh_call_now = word_local[local].is_none() && is_fresh_call;
                                 out.push(call(tag, "rt_option_float_tag", vec![*value]));
                                 out.push(call(raw, "rt_option_float_bits", vec![*value]));
                                 out.push(MirInst::Cast {
@@ -777,6 +957,13 @@ fn apply_float_option_inline_with_scratch(
                             }
                         }
                     };
+                    if release_fresh_call_now {
+                        out.push(MirInst::Call {
+                            dest: None,
+                            target: CallTarget::from_name("rt_float_option_release_word"),
+                            args: vec![*value],
+                        });
+                    }
                     // A typed producer feeding a local that keeps a word IS that
                     // word: the `Some` / flat float / `None` / nil the one-word
                     // slot stored, built where it was built before.
@@ -802,21 +989,24 @@ fn apply_float_option_inline_with_scratch(
                         ty: TypeId::F64,
                     });
                     if let Some(word_index) = word_local[local] {
-                        let word = match word {
-                            Some(word) => word,
-                            None => {
-                                let none = cached_const(&mut next_vreg, out, &mut zero_vreg, 0);
-                                let boxed = alloc_vreg(&mut next_vreg);
-                                out.push(call(boxed, "rt_option_float_pack", vec![none, tag, bits]));
-                                boxed
-                            }
-                        };
-                        let word_addr = hidden_addr(&mut next_vreg, out, addrs, word_index);
-                        out.push(MirInst::Store {
-                            addr: word_addr,
-                            value: word,
-                            ty: TypeId::I64,
-                        });
+                        if !self_copy {
+                            let word = match word {
+                                Some(word) => word,
+                                None if release_word[local] => cached_const(&mut next_vreg, out, &mut zero_vreg, 0),
+                                None => {
+                                    let none = cached_const(&mut next_vreg, out, &mut zero_vreg, 0);
+                                    let boxed = alloc_vreg(&mut next_vreg);
+                                    out.push(call(boxed, "rt_option_float_pack", vec![none, tag, bits]));
+                                    boxed
+                                }
+                            };
+                            let word_addr = hidden_addr(&mut next_vreg, out, addrs, word_index);
+                            out.push(MirInst::Store {
+                                addr: word_addr,
+                                value: word,
+                                ty: TypeId::I64,
+                            });
+                        }
                     }
                 }
                 MirInst::Call {
@@ -848,6 +1038,12 @@ fn apply_float_option_inline_with_scratch(
                         "rt_option_float_bits" if is_read => {
                             out.push(MirInst::Copy { dest: *dest, src: bits });
                         }
+                        "rt_option_float_tagged" if is_read => {
+                            out.push(MirInst::BoxFloat {
+                                dest: *dest,
+                                value: bits,
+                            });
+                        }
                         "rt_unwrap_or_self" if is_read && forms.erased_payload[dest.0 as usize] => {
                             let tag = erased_tag(&mut next_vreg, out, tag);
                             let no_word = cached_const(&mut next_vreg, out, &mut zero_vreg, 0);
@@ -861,12 +1057,38 @@ fn apply_float_option_inline_with_scratch(
                     dest,
                     source,
                     from_ty: TypeId::F64,
-                    to_ty: TypeId::F64,
-                } if payload_of.contains(source) && pair_of(source).is_some() => {
+                    to_ty,
+                } if matches!(*to_ty, TypeId::F64 | TypeId::F32) && payload_of.contains(source) && pair_of(source).is_some() => {
                     let (_, bits) = pair_of(source).unwrap();
-                    out.push(MirInst::Copy { dest: *dest, src: bits });
+                    if *to_ty == TypeId::F32 {
+                        out.push(MirInst::Cast {
+                            dest: *dest,
+                            source: bits,
+                            from_ty: TypeId::F64,
+                            to_ty: TypeId::F32,
+                        });
+                    } else {
+                        out.push(MirInst::Copy { dest: *dest, src: bits });
+                    }
                 }
                 _ => out.push(inst),
+            }
+        }
+        if is_return_block {
+            for &local in &release_locals {
+                let word_index = word_local[local].unwrap();
+                let word_addr = hidden_addr(&mut next_vreg, out, addrs, word_index);
+                let old_word = alloc_vreg(&mut next_vreg);
+                out.push(MirInst::Load {
+                    dest: old_word,
+                    addr: word_addr,
+                    ty: TypeId::I64,
+                });
+                out.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("rt_float_option_release_word"),
+                    args: vec![old_word],
+                });
             }
         }
     }
@@ -1014,16 +1236,15 @@ fn f(x: f64) -> f64:
         assert_eq!(some, 1, "the captured local still holds the Option word");
     }
 
-    /// `f32?` is out of scope and untouched.
+    /// `f32?` locals are inlined into `(tag, bits)` just like `f64?`.
     #[test]
-    fn f32_option_is_left_alone() {
+    fn f32_option_local_some_and_coalesce_are_inlined() {
         let src = "
 fn f(x: f32) -> f32:
     val c: f32? = Some(x)
     c ?? x
 ";
-        let (some, ..) = counts(src, "f");
-        assert_eq!(some, 1);
+        assert_eq!(counts(src, "f"), (0, 0, 0, 0, 0));
     }
 
     /// `.unwrap_or(d)` on a typed local is a typed coalesce: no dynamic method
@@ -1150,5 +1371,46 @@ fn f(x: f64) -> f64:
             .count();
         assert_eq!(const_zeros, 1, "zero presence constant must be hoisted once per block");
         assert_eq!(const_threes, 1, "mask3 presence constant must be hoisted once per block");
+    }
+
+    #[test]
+    fn reassigned_escaping_float_opt_reclaims_word_cache() {
+        let src = "
+fn read_opt(c: f64?) -> f64:
+    c ?? 9.0
+
+fn run_reassign(n: i64) -> f64:
+    var acc = 0.0
+    var i = 0
+    while i < n:
+        var c: f64? = Some(i.to_f64() * 0.5 + 0.1)
+        acc = acc + read_opt(c)
+        c = Some(i.to_f64() * 0.25 + 0.3)
+        acc = acc + read_opt(c)
+        i = i + 1
+    acc
+";
+        let hir = parse_and_lower(src);
+        let non_esc = crate::mir::lower::array_move::compute_non_escaping_float_opt_params(
+            &hir.functions,
+            &hir.types,
+            &|_| false,
+        );
+        let read_opt_hir = hir.functions.iter().find(|f| f.name == "read_opt").expect("read_opt");
+        let mir = crate::mir::lower_to_mir_jit(&hir).expect("mir jit lowering");
+        let func = mir.functions.iter().find(|f| f.name == "run_reassign").expect("run_reassign");
+        let releases = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter(|inst| matches!(inst, MirInst::Call { target, .. } if target.name() == "rt_float_option_release_word"))
+            .count();
+        assert!(
+            releases > 0,
+            "expected rt_float_option_release_word in run_reassign; non_esc={:?}\naop={:?}\nread_opt_hir={:#?}",
+            non_esc,
+            hir.aop_advices,
+            read_opt_hir
+        );
     }
 }

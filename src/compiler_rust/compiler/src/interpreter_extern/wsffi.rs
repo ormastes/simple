@@ -112,6 +112,84 @@ fn backend_bytes(value: &Value) -> Option<Vec<u8>> {
         .collect()
 }
 
+const BACKEND_REQUEST_MAGIC_V1: u32 = 0x3151_4253;
+const BACKEND_REQUEST_HEADER_SIZE_V1: usize = 48;
+
+// SBQ1 slices borrow the original wire buffer through session close.
+fn decode_backend_request_v1(wire: &[u8]) -> Option<BackendRequestV1> {
+    fn word(bytes: &[u8]) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?))
+    }
+
+    fn valid_text(bytes: &[u8]) -> bool {
+        bytes.len() <= 4096 && !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+    }
+
+    fn validate_features(bytes: &[u8]) -> Option<()> {
+        let count = word(bytes)?;
+        if bytes.len() > 32768 || count > 128 {
+            return None;
+        }
+        let mut items = &bytes[4..];
+        for _ in 0..count {
+            let len = word(items)? as usize;
+            items = &items[4..];
+            if len == 0 || !valid_text(items.get(..len)?) {
+                return None;
+            }
+            items = &items[len..];
+        }
+        items.is_empty().then_some(())
+    }
+
+    if !(BACKEND_REQUEST_HEADER_SIZE_V1..=65536).contains(&wire.len())
+        || word(wire)? != BACKEND_REQUEST_MAGIC_V1
+        || word(&wire[4..])? != 1
+        || word(&wire[8..])? != BACKEND_PLUGIN_ABI_V1
+    {
+        return None;
+    }
+    let role = word(&wire[12..])?;
+    let required_capabilities = u64::from_le_bytes(wire[16..24].try_into().ok()?);
+    if !matches!(role, 1 | 2) || required_capabilities & !0xff != 0 {
+        return None;
+    }
+
+    let mut fields = [BackendSliceV1::default(); 6];
+    let mut rest = &wire[BACKEND_REQUEST_HEADER_SIZE_V1..];
+    for (index, field) in fields.iter_mut().enumerate() {
+        let len = word(&wire[24 + index * 4..])? as usize;
+        let bytes = rest.get(..len)?;
+        rest = &rest[len..];
+        if index == 3 {
+            validate_features(bytes)?;
+        } else if (index != 2 && bytes.is_empty()) || !valid_text(bytes) {
+            return None;
+        }
+        *field = BackendSliceV1 {
+            data: bytes.as_ptr(),
+            size: len as u64,
+        };
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    let [backend_name, target, cpu, features_wire, optimization, mir_abi_digest] = fields;
+    Some(BackendRequestV1 {
+        abi_version: BACKEND_PLUGIN_ABI_V1,
+        struct_size: std::mem::size_of::<BackendRequestV1>() as u32,
+        role,
+        reserved0: 0,
+        backend_name,
+        target,
+        cpu,
+        features_wire,
+        optimization,
+        mir_abi_digest,
+        required_capabilities,
+    })
+}
+
 fn backend_envelope(status: i32, result_kind: u32, payload: &[u8], diagnostic: &[u8]) -> Value {
     let mut wire = Vec::with_capacity(BACKEND_BRIDGE_HEADER_SIZE_V1 + payload.len() + diagnostic.len());
     wire.extend_from_slice(&BACKEND_BRIDGE_MAGIC_V1.to_le_bytes());
@@ -141,16 +219,20 @@ pub fn spl_backend_plugin_run_v1(args: &[Value]) -> Result<Value, CompileError> 
     if args.len() != 3 {
         return Ok(backend_envelope(100, 0, &[], &[]));
     }
-    let (Some(path_bytes), Some(request), Some(mir)) = (
+    let (Some(path_bytes), Some(request_bytes), Some(mir)) = (
         backend_bytes(&args[0]),
         backend_bytes(&args[1]),
         backend_bytes(&args[2]),
     ) else {
         return Ok(backend_envelope(100, 0, &[], &[]));
     };
-    if path_bytes.is_empty() || path_bytes.contains(&0) || request.len() < 16 || mir.is_empty() {
+    if path_bytes.is_empty() || path_bytes.contains(&0) || mir.is_empty() {
         return Ok(backend_envelope(100, 0, &[], &[]));
     }
+
+    let Some(request) = decode_backend_request_v1(&request_bytes) else {
+        return Ok(backend_envelope(100, 0, &[], &[]));
+    };
 
     #[cfg(any(unix, windows))]
     unsafe {
@@ -168,11 +250,7 @@ pub fn spl_backend_plugin_run_v1(args: &[Value]) -> Result<Value, CompileError> 
         }
         let entry: unsafe extern "C" fn() -> *const BackendDescriptorV1 = std::mem::transmute(symbol);
         let descriptor = entry();
-        let abi = u32::from_le_bytes(request[0..4].try_into().unwrap());
-        let role = u32::from_le_bytes(request[4..8].try_into().unwrap());
-        let capabilities = u64::from_le_bytes(request[8..16].try_into().unwrap());
         if descriptor.is_null()
-            || abi != BACKEND_PLUGIN_ABI_V1
             || (*descriptor).abi_version != BACKEND_PLUGIN_ABI_V1
             || (*descriptor).struct_size < std::mem::size_of::<BackendDescriptorV1>() as u32
             || (*descriptor).vtable.is_null()
@@ -191,13 +269,6 @@ pub fn spl_backend_plugin_run_v1(args: &[Value]) -> Result<Value, CompileError> 
             vtable.release_buffer,
         ) else {
             return finish(backend_envelope(105, 0, &[], &[]));
-        };
-        let request = BackendRequestV1 {
-            abi_version: abi,
-            struct_size: std::mem::size_of::<BackendRequestV1>() as u32,
-            role,
-            required_capabilities: capabilities,
-            ..Default::default()
         };
         let mut session = 0;
         let status = open(&request, &mut session);
@@ -1326,6 +1397,61 @@ mod tests {
         "clang".to_string()
     }
 
+    #[cfg(windows)]
+    fn is_msvc_c_driver(compiler: &str) -> bool {
+        let normalized = compiler.replace('\\', "/");
+        let base = normalized.rsplit('/').next().unwrap_or(compiler);
+        matches!(base.to_ascii_lowercase().as_str(), "cl" | "cl.exe" | "clang-cl" | "clang-cl.exe")
+    }
+
+    fn configured_backend_request() -> Vec<u8> {
+        let fields: [&[u8]; 6] = [
+            b"cranelift",
+            b"x86_64-pc-windows-msvc",
+            b"znver3",
+            b"\x02\0\0\0\x05\0\0\0+sse2\x04\0\0\0-avx",
+            b"speed",
+            b"mir-config-v1",
+        ];
+        let mut wire = b"SBQ1".to_vec();
+        for word in [1u32, 1, 2, 10, 0] {
+            wire.extend_from_slice(&word.to_le_bytes());
+        }
+        for field in fields {
+            wire.extend_from_slice(&(field.len() as u32).to_le_bytes());
+        }
+        for field in fields {
+            wire.extend_from_slice(field);
+        }
+        wire
+    }
+
+    #[test]
+    fn backend_plugin_rejects_invalid_requests_before_loading() {
+        let valid = configured_backend_request();
+        let reject = |request| {
+            assert_eq!(
+                run_status(&[
+                    Value::byte_array(b"missing-provider.dll".to_vec()),
+                    Value::byte_array(request),
+                    Value::byte_array(vec![1]),
+                ]),
+                100
+            );
+        };
+        for end in 0..valid.len() {
+            reject(valid[..end].to_vec());
+        }
+        for offset in [0, 4, 8, 12, 20, 24, 36, 48, 48 + 9 + 22 + 6] {
+            let mut malformed = valid.clone();
+            malformed[offset] = 0xff;
+            reject(malformed);
+        }
+        let mut trailing = valid;
+        trailing.push(0);
+        reject(trailing);
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn backend_plugin_bridge_runs_real_v1_fixture_and_packs_canonical_envelope() {
@@ -1333,28 +1459,62 @@ mod tests {
         let fixture = repo.join("test/01_unit/compiler/backend_plugin/fixtures/backend_plugin_v1_fixture.c");
         let abi = repo.join("src/compiler/70.backend/backend_plugin/abi");
         #[cfg(unix)]
-        let (compiler, flags, ext) = ("cc".to_string(), vec!["-std=c11", "-fPIC", "-shared", "-I"], "so");
+        let ext = "so";
         #[cfg(windows)]
-        let (compiler, flags, ext) = (
-            resolve_windows_c_compiler(),
-            vec!["-std=c11", "-shared", "-I"],
-            "dll",
-        );
-        let output = std::env::temp_dir().join(format!("simple-backend-plugin-v1-{}.{ext}", std::process::id()));
-        let status = std::process::Command::new(&compiler)
-            .args(&flags)
+        let ext = "dll";
+        let stem = format!("simple-backend-plugin-v1-{}", std::process::id());
+        let temp_dir = std::env::temp_dir();
+        let output = temp_dir.join(format!("{stem}.{ext}"));
+        let mut cmd_output_files = vec![output.clone()];
+
+        #[cfg(unix)]
+        let compile = std::process::Command::new("cc")
+            .args(["-std=c11", "-fPIC", "-shared", "-DSBP_REQUIRE_CONFIG", "-I"])
             .arg(&abi)
             .arg(&fixture)
             .arg("-o")
             .arg(&output)
-            .status()
+            .output()
             .expect("compile real backend plugin fixture");
-        assert!(status.success());
 
-        let mut request = Vec::new();
-        request.extend_from_slice(&1u32.to_le_bytes());
-        request.extend_from_slice(&2u32.to_le_bytes());
-        request.extend_from_slice(&2u64.to_le_bytes());
+        #[cfg(windows)]
+        let compile = {
+            let compiler = resolve_windows_c_compiler();
+            if is_msvc_c_driver(&compiler) {
+                let obj = temp_dir.join(format!("{stem}.obj"));
+                let implib = temp_dir.join(format!("{stem}.lib"));
+                let exp = temp_dir.join(format!("{stem}.exp"));
+                cmd_output_files.extend([obj.clone(), implib.clone(), exp]);
+                std::process::Command::new(&compiler)
+                    .args(["/nologo", "/std:c11", "/LD", "/DSBP_REQUIRE_CONFIG", "/I"])
+                    .arg(&abi)
+                    .arg(format!("/Fo{}", obj.display()))
+                    .arg(&fixture)
+                    .arg(format!("/Fe{}", output.display()))
+                    .arg("/link")
+                    .arg(format!("/IMPLIB:{}", implib.display()))
+                    .output()
+                    .expect("compile real backend plugin fixture")
+            } else {
+                std::process::Command::new(&compiler)
+                    .args(["-std=c11", "-shared", "-DSBP_REQUIRE_CONFIG", "-I"])
+                    .arg(&abi)
+                    .arg(&fixture)
+                    .arg("-o")
+                    .arg(&output)
+                    .output()
+                    .expect("compile real backend plugin fixture")
+            }
+        };
+        assert!(
+            compile.status.success(),
+            "compile real backend plugin fixture failed ({}): stdout={} stderr={}",
+            compile.status,
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr),
+        );
+
+        let request = configured_backend_request();
         let result = spl_backend_plugin_run_v1(&[
             Value::byte_array(output.as_os_str().as_encoded_bytes().to_vec()),
             Value::byte_array(request),
@@ -1373,7 +1533,9 @@ mod tests {
         assert_eq!(u64::from_le_bytes(wire[24..32].try_into().unwrap()), 18);
         assert_eq!(&wire[32..41], b"object-ok");
         assert_eq!(&wire[41..], b"fixture-diagnostic");
-        let _ = std::fs::remove_file(output);
+        for path in cmd_output_files {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     fn run_status(args: &[Value]) -> i32 {
@@ -1390,7 +1552,7 @@ mod tests {
 
     #[test]
     fn backend_plugin_run_validates_args_paths_and_missing_symbol() {
-        let valid_request = vec![0u8; 16];
+        let valid_request = configured_backend_request();
         let valid_mir = vec![1u8, 2, 3, 4];
         assert_eq!(run_status(&[]), 100);
         assert_eq!(

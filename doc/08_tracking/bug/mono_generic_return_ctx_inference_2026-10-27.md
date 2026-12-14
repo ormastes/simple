@@ -1,5 +1,7 @@
 # Mono cannot infer a generic return-only type parameter from the expected type (E-MONO-032)
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed-obsolete` on 2026-12-11; this record had no Status line.
+
 - id: mono_generic_return_ctx_inference_2026-10-27
 - severity: P1 (blocked phase-3 run 6 at monomorphize, 13 failures)
 - found: phase-3 run 6, stage2 `ef0681fc0e1`, windows-gnu/llvm-mingw

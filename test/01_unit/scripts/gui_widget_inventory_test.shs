@@ -1,0 +1,43 @@
+#!/bin/sh
+# Invalid widget inventories must fail even when no render fixtures are present.
+set -eu
+cd "$(dirname "$0")/../../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+guard=scripts/check/check-gui-widget-rendering-fixture-coverage.shs
+mkdir -p "$work/scripts/check" "$work/src/lib/common/ui" "$work/src/app/ui.render"
+cp "$guard" "$work/$guard"
+: >"$work/src/app/ui.render/html_widgets.spl"
+inventory="$work/src/lib/common/ui/widget_kind.spl"
+expect_rejection() {
+    status=$1
+    reason=$2
+    actual=0
+    REPORT_PATH=build/result.md BUILD_DIR=build sh "$work/$guard" >"$work/log" 2>&1 || actual=$?
+    if [ "$actual" -ne "$status" ] || ! grep -Fxq "gui_widget_rendering_fixture_coverage_reason=$reason" "$work/log"; then
+        cat "$work/log"
+        echo "FAIL — expected $reason (exit $status), got exit $actual"
+        exit 1
+    fi
+}
+
+: >"$inventory"
+expect_rejection 2 empty-widget-inventory
+cat >"$inventory" <<'KIND'
+enum WidgetKind:
+    Panel
+    Button
+
+impl WidgetKind:
+    fn to_wire(self) -> text:
+        match self:
+            WidgetKind.Panel => "panel"
+            # WidgetKind.Button => "button"
+KIND
+expect_rejection 1 inconsistent-widget-wire-mapping
+echo '            WidgetKind.Button => "panel"' >>"$inventory"
+expect_rejection 1 inconsistent-widget-wire-mapping
+sed 's/Button => "panel"/Button => "button"/' "$inventory" >"$work/complete"
+mv "$work/complete" "$inventory"
+expect_rejection 1 missing-render-html-widget-dispatch
+echo 'PASS — 4 widget inventory controls checked'

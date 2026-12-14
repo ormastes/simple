@@ -19,18 +19,18 @@ use std.editor.services.md_search.*
 use std.editor.backend.gui_sdl_bridge.{gui_sdl_present_frame, gui_sdl_poll}
 
 use std.nogc_sync_mut.ui.html_gui_sffi.*
-use std.editor.view.dock_zone.{DOCK_LEFT, DOCK_RIGHT, DOCK_BOTTOM}
+use std.editor.view.dock_zone.{DOCK_LEFT, DOCK_RIGHT, DOCK_BOTTOM, dock_pixel_drop_target, dock_pixel_tab_at}
 use std.editor.backend.gui_backend.{GuiBackendConfig, gui_render_tab_bar_html, gui_render_file_tree_html, gui_render_settings_html, gui_render_editor_area_with_diagnostics_and_hover_delay, gui_render_wiki_property_form_html_with_root_and_schema, _gui_escape_html}
 use std.editor.common.types.{editor_mode_name}
 use std.editor.services.md_doc_stats.{md_stats_to_status_bar}
 use std.editor.view.preview_pane.{preview_pane_render_for_editor}
 use std.editor.view.outline_panel.{outline_panel_render}
-use app.editor.gui_shell.{GuiShellState, DragState, MouseCoords}
+use app.editor.gui_shell.{GuiShellState, DragState, MouseCoords, gui_shell_dock_sections, gui_shell_dock_zone_style}
 use app.editor.ide_gui_frame.{IdeGuiFrame, ide_render_gui_frame}
 use app.editor.ide_a2ui_shell_render.{ide_a2ui_resolve_view_id, ide_a2ui_render_panel_html}
 
 
-fn gui_shell_render_frame(state: GuiShellState) -> GuiFrame:
+fn gui_shell_render_frame(state: GuiShellState, spatial_dock: bool = false) -> GuiFrame:
     val buffer = state.ctrl.active_buffer()
     var tab_bar = gui_render_tab_bar_html(state.ctrl.session)
     if tab_bar == "<div class=\"tab-bar\"></div>" and state.ctrl.session.documents.len() > 0:
@@ -79,10 +79,19 @@ fn gui_shell_render_frame(state: GuiShellState) -> GuiFrame:
     val hover_html = gui_render_lsp_hover_popup_html(state.ctrl.lsp_hover_popup)
     val signature_html = gui_render_lsp_signature_popup_html(state.ctrl.lsp_signature_popup)
     val status_html = "<div class=\"status\">" + mode_str + " | " + state.ctrl.status_msg + status_extra + "</div>"
+    val legacy_panel_html = if state.ctrl.session.dock_layout.panel_zone(state.ctrl.session.dock_layout.active_right) < 0 then gui_render_side_panel_html(state, state.ctrl.session.dock_layout.active_right) else: ""
+    if spatial_dock:
+        return GuiFrame(
+            tab_bar_html: tab_bar,
+            file_tree_html: "",
+            editor_html: editor_html + hover_html + signature_html + legacy_panel_html,
+            status_html: status_html,
+            dock_sections: gui_shell_dock_sections(state, file_tree_html),
+            spatial_dock: true
+        )
     val left_dock_html = gui_render_dock_zone_html(state, DOCK_LEFT, file_tree_html)
     val right_dock_html = gui_render_dock_zone_html(state, DOCK_RIGHT, file_tree_html)
     val bottom_dock_html = gui_render_dock_zone_html(state, DOCK_BOTTOM, file_tree_html)
-    val legacy_panel_html = if state.ctrl.session.dock_layout.panel_zone(state.ctrl.session.dock_layout.active_right) < 0 then gui_render_side_panel_html(state, state.ctrl.session.dock_layout.active_right) else: ""
     GuiFrame(
         tab_bar_html: tab_bar,
         file_tree_html: left_dock_html,
@@ -195,15 +204,9 @@ fn gui_render_dock_zone_html(state: GuiShellState, zone: i64, file_tree_html: te
             found = true
     if not found:
         active = panels[0].id
-    var zone_name = "left"
-    var style = "left:0;top:20px;width:" + dock.left.size.to_text() + "px;bottom:20px"
-    if zone == DOCK_RIGHT:
-        zone_name = "right"
-        style = "right:0;top:20px;width:" + dock.right.size.to_text() + "px;bottom:20px"
-    elif zone == DOCK_BOTTOM:
-        zone_name = "bottom"
-        style = "left:0;right:0;bottom:20px;height:" + dock.bottom.size.to_text() + "px"
-    var html = "<div class=\"dock-zone\" data-zone=\"" + zone_name + "\" style=\"position:absolute;" + style + "\"><div class=\"dock-tabs\">"
+    val zone_name = if zone == DOCK_LEFT then "left" else: (if zone == DOCK_RIGHT then "right" else: "bottom")
+    val style = gui_shell_dock_zone_style(state, zone, state.config.initial_width, state.config.initial_height)
+    var html = "<div class=\"dock-zone\" data-zone=\"" + zone_name + "\" style=\"position:absolute;" + style + "\"><div class=\"dock-tabs\" style=\"white-space:nowrap;overflow:hidden\">"
     for panel in panels:
         val active_class = if panel.id == active then " active" else: ""
         html = html + "<div class=\"dock-tab" + active_class + "\" data-panel=\"" + _gui_shell_escape_html(panel.id) + "\" style=\"display:inline-block;width:120px;height:28px\">" + _gui_shell_escape_html(panel.label) + "</div>"
@@ -230,7 +233,7 @@ fn _gui_render_signature_label_html(label: text, active_parameter: text) -> text
     val idx = label.index_of(active_parameter)
     if idx < 0:
         return _gui_shell_escape_html(label)
-    _gui_shell_escape_html(label.slice(0, idx)) + "<span class=\"signature-active-parameter\">" + _gui_shell_escape_html(active_parameter) + "</span>" + _gui_shell_escape_html(label.slice(idx + active_parameter.len(), label.byte_len()))
+    _gui_shell_escape_html(label.slice(0, idx)) + "<span class=\"signature-active-parameter\">" + _gui_shell_escape_html(active_parameter) + "</span>" + _gui_shell_escape_html(label.slice(idx + active_parameter.byte_len(), label.byte_len()))
 
 fn gui_render_wiki_graph_html(panel: WikiPanel) -> text:
     var html = "<div class=\"wiki-graph\" role=\"list\" data-layout=\"deterministic-grid\">"
@@ -390,63 +393,18 @@ fn gui_handle_mouse_up(state: GuiShellState, drag: DragState) -> DragState:
     _drag_state_new()
 
 fn gui_compute_drop_zone(state: GuiShellState, x: i64, y: i64) -> i64:
-    val w = state.config.initial_width
-    val h = state.config.initial_height
-    val dock = state.ctrl.session.dock_layout
-    if x < 0 or x >= w or y < 20 or y >= h - 20:
-        return -1
-    if y >= h - 20 - dock.bottom.size:
-        return DOCK_BOTTOM
-    if x < dock.left.size:
-        return DOCK_LEFT
-    if x >= w - dock.right.size:
-        return DOCK_RIGHT
-    -1
+    dock_pixel_drop_target(state.ctrl.session.dock_layout, state.config.initial_width, state.config.initial_height, x, y)
 
 fn gui_render_drop_overlay(state: GuiShellState, drag: DragState, width: i64, height: i64) -> text:
     if not drag.active:
         return ""
     if drag.drop_target_zone < 0:
         return ""
-    val dock = state.ctrl.session.dock_layout
-    var zone_style = ""
-    if drag.drop_target_zone == DOCK_LEFT:
-        zone_style = "left:0;top:20px;width:" + dock.left.size.to_text() + "px;bottom:20px"
-    elif drag.drop_target_zone == DOCK_RIGHT:
-        zone_style = "right:0;top:20px;width:" + dock.right.size.to_text() + "px;bottom:20px"
-    elif drag.drop_target_zone == DOCK_BOTTOM:
-        zone_style = "left:0;right:0;bottom:20px;height:" + dock.bottom.size.to_text() + "px"
-    else:
-        return ""
+    val zone_style = gui_shell_dock_zone_style(state, drag.drop_target_zone, width, height)
     "<div class=\"drop-overlay\" style=\"position:absolute;" + zone_style + ";background:rgba(0,120,215,0.3);pointer-events:none;\"></div>"
 
 fn _drag_hit_zone_tab(state: GuiShellState, zone: i64, x: i64, y: i64) -> text:
-    val w = state.config.initial_width
-    val h = state.config.initial_height
-    val tab_h = 28
-    val tab_w = 120
-    var zone_x = 0
-    var zone_y = 0
-    var zone_w = 0
-    if zone == DOCK_LEFT:
-        zone_x = 0
-        zone_y = 20
-        zone_w = state.ctrl.session.dock_layout.left_width_value()
-    elif zone == DOCK_RIGHT:
-        zone_w = state.ctrl.session.dock_layout.right_width_value()
-        zone_x = w - zone_w
-        zone_y = 20
-    elif zone == DOCK_BOTTOM:
-        zone_x = 0
-        zone_y = h - 20 - state.ctrl.session.dock_layout.bottom.size
-        zone_w = w
-    if x >= zone_x and x < zone_x + zone_w and y >= zone_y and y < zone_y + tab_h:
-        val panels: [DockPanel] = state.ctrl.session.dock_layout.visible_panels_in(zone)
-        val tab_index = (x - zone_x) / tab_w
-        if tab_index < panels.len():
-            val panel: DockPanel = panels[tab_index]
-            return panel.id
-    ""
+    dock_pixel_tab_at(state.ctrl.session.dock_layout, zone, state.config.initial_width, state.config.initial_height, x, y)
 
 # --- Event polling and coordinate parsing ---
 

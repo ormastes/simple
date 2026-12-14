@@ -1,4 +1,6 @@
 # native-build: missing --output directory → silent worker exit 1
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-11-25 — fixed in source (see Resolution below)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

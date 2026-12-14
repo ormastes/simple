@@ -16,7 +16,6 @@ use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled}
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.expressions.*
 use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
-use compiler.types.type_layout.{LayoutAttr, TypeLayoutKind, PlatformParseResult, PlatformDiagnosticLevel, PlatformLayoutDiagnostic}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.core.ast.{decl_get_body, decl_get_name, decl_get_param_names, decl_get_param_types, decl_get_ret_type}
 use compiler.core.ast_stmt.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, STMT_RETURN, stmt_get_tag, stmt_get_expr, stmt_get_name, stmt_get_type}
@@ -26,6 +25,65 @@ use compiler.frontend.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_TEXT, cus
 use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_primitive_integer_bit_width_by_name}
 use compiler.core.types.{int_to_str}
 use std.nogc_sync_mut.io.process_ops.{eprint}
+
+fn clone_trait_default_for_impl(default_fn: HirFunction, concrete_symbol: SymbolId, impl_type: HirType) -> HirFunction:
+    """Build an independent concrete HirFunction for an omitted trait default.
+
+    Array reads (`trait_hir.defaults`, `default_fn.params[i]`) are pointer-backed
+    on the compiled native lane, so in-place field mutation on a local copy
+    (`retyped_param.type_ = ...`) overwrote the shared `HirTrait.defaults`
+    entry's receiver type to the concrete struct and broke native trait object
+    layout admission. Construct fresh `HirParam` and `HirFunction` records."""
+    var concrete_params: [HirParam] = []
+    var param_i = 0
+    while param_i < default_fn.params.len():
+        val orig_param: HirParam = default_fn.params[param_i]
+        val param_type: HirType = if not default_fn.is_static and param_i == 0: impl_type else: orig_param.type_
+        concrete_params.push(HirParam(
+            symbol: orig_param.symbol,
+            name: orig_param.name,
+            type_: param_type,
+            has_default: orig_param.has_default,
+            default: orig_param.default,
+            span: orig_param.span,
+            is_mutable: orig_param.is_mutable
+        ))
+        param_i = param_i + 1
+    HirFunction(
+        symbol: concrete_symbol,
+        name: default_fn.name,
+        type_params: default_fn.type_params,
+        params: concrete_params,
+        return_type: default_fn.return_type,
+        body: default_fn.body,
+        effects: default_fn.effects,
+        visibility: default_fn.visibility,
+        is_async: default_fn.is_async,
+        is_static: default_fn.is_static,
+        is_public: default_fn.is_public,
+        is_method: default_fn.is_method,
+        is_mutable: default_fn.is_mutable,
+        is_const: default_fn.is_const,
+        is_extern: default_fn.is_extern,
+        func_attr: default_fn.func_attr,
+        has_suspension: default_fn.has_suspension,
+        has_doc_comment: default_fn.has_doc_comment,
+        doc_comment: default_fn.doc_comment,
+        span: default_fn.span,
+        is_gpu_kernel: default_fn.is_gpu_kernel,
+        gpu_target: default_fn.gpu_target,
+        gpu_backend_order: default_fn.gpu_backend_order,
+        is_generic_template: default_fn.is_generic_template,
+        cfg: default_fn.cfg,
+        cfg_group: default_fn.cfg_group,
+        cfg_arm: default_fn.cfg_arm,
+        extern_runtime_value_abi: default_fn.extern_runtime_value_abi,
+        unsafe_reason: default_fn.unsafe_reason,
+        unsafe_caps: default_fn.unsafe_caps,
+        effect_region: default_fn.effect_region,
+        cold: default_fn.cold,
+        extern_link_name: default_fn.extern_link_name
+    )
 
 impl HirLowering:
     me concrete_default_method_type(default_fn: HirFunction, impl_type: HirType) -> HirType?:
@@ -128,6 +186,14 @@ impl HirLowering:
         # Separate methods into abstract (no body) and defaults (with body)
         var abstract_methods: [HirFunction] = []
         var defaults: [HirFunction] = []
+        # Signature registration and body lowering must see the same Self.
+        val saved_assoc_names = self.current_trait_assoc_names
+        var declared_names: [text] = []
+        for declaration in assoc_types:
+            declared_names.push(declaration.name)
+        self.current_trait_assoc_names = declared_names
+        val previous_method_self_type = self.current_method_self_type
+        self.current_method_self_type = Some(HirType(kind: HirTypeKind.Named(symbol, []), span: trait_.span))
         for method in trait_.methods:
             val method_kind = if method.is_static: SymbolKind.Function else: SymbolKind.Method
             val method_type = self.declared_callable_type(method, Some(symbol))
@@ -137,8 +203,6 @@ impl HirLowering:
         # Trait signatures carry the same explicit receiver slot as concrete
         # methods. Retain its declared owner; dynamic lowering must not infer
         # a receiver or its ABI from the first user argument.
-        val previous_method_self_type = self.current_method_self_type
-        self.current_method_self_type = Some(HirType(kind: HirTypeKind.Named(symbol, []), span: trait_.span))
         for m in trait_.methods:
             var hir_fn = self.lower_function(m)
             # #158 Phase B: a method of a GENERIC trait is an erased
@@ -154,6 +218,7 @@ impl HirLowering:
             else:
                 defaults = defaults.push(hir_fn)
 
+        self.current_trait_assoc_names = saved_assoc_names
         self.current_method_self_type = previous_method_self_type
         self.symbols.pop_scope()
         self.prescan_type_parameters = saved_trait_prescan_parameters
@@ -442,7 +507,6 @@ impl HirLowering:
                                             if val primitive_inherent_symbol = self.symbols.lookup(primitive_inherent_name):
                                                 methods[default_fn.name] = primitive_inherent_symbol
                             if not methods.contains_key(default_fn.name) and not default_written_elsewhere:
-                                var concrete_default = default_fn
                                 val concrete_symbol_type = self.concrete_default_method_type(default_fn, type_)
                                 var concrete_symbol_name = match type_.kind:
                                     case Named(owner_symbol, _): self.symbols.method_symbol_name(owner_symbol, default_fn.name)
@@ -461,29 +525,19 @@ impl HirLowering:
                                     self.module_filename
                                 )
                                 self.copy_call_arity_row(default_fn.symbol.id, concrete_symbol.id)
-                                # #157 body half: the default body was lowered in
-                                # the trait scope where `self` is the trait's Self
-                                # type, so MIR's function_lowering would not
-                                # register the self local as the concrete struct
-                                # (`self.name()` inside the body then fails
-                                # "unresolved method call"). Retype the self param
-                                # to the concrete impl type so struct_value_syms
-                                # picks up the receiver's real name and inner
-                                # required/default calls resolve. HirFunction and
-                                # HirParam are value structs, so rebuilding params
-                                # here does not alias the shared trait default
-                                # (safe for two impls of one trait).
-                                if not default_fn.is_static and concrete_default.params.len() > 0:
-                                    var retyped_params: [HirParam] = []
-                                    var retyped_i = 0
-                                    while retyped_i < concrete_default.params.len():
-                                        var retyped_param = concrete_default.params[retyped_i]
-                                        if retyped_i == 0:
-                                            retyped_param.type_ = type_
-                                        retyped_params.push(retyped_param)
-                                        retyped_i = retyped_i + 1
-                                    concrete_default.params = retyped_params
-                                concrete_default.symbol = concrete_symbol
+                                if default_fn.is_mutable and default_fn.is_method and not default_fn.is_static:
+                                    self.mutable_method_symbols[concrete_symbol.id] = true
+                                    match type_.kind:
+                                        case Named(owner_symbol, _):
+                                            if val owner_sym = self.symbols.get_symbol_raw(owner_symbol.id):
+                                                if owner_sym.name != "":
+                                                    self.mutable_method_keys[owner_sym.name + "::" + default_fn.name] = true
+                                        case _: ()
+                                # #157 body half + outline_block_native_prerequisites_2026_10_16:
+                                # build fresh HirFunction/HirParam records instead of mutating
+                                # `default_fn` or `default_fn.params[0]` in place, so the
+                                # trait's own `defaults` retains the trait receiver type.
+                                val concrete_default = clone_trait_default_for_impl(default_fn, concrete_symbol, type_)
                                 methods[default_fn.name] = concrete_symbol
                                 self.lowered_impl_functions[concrete_symbol.id] = concrete_default
                                 var default_ret_struct_name = ""

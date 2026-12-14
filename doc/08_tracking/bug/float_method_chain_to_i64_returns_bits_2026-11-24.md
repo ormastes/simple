@@ -49,6 +49,12 @@ LLVM backend: `llvm/functions.rs` already gates its `rt_to_int_dynamic`
 path on `recv_val.is_int_value()`, so it is not affected (not built here; no
 `llvm` feature in the default seed).
 
+**Correction (2026-12-09):** that claim was wrong. On a seed built with
+`--features llvm`, every float `to_int`/`to_i64` and every `as i64`/`as i32`/
+`as u8` returned the IEEE bits, chained or not: a FloatValue receiver took the
+f64 -> i64 ABI bitcast, and `Cast` had no float -> int arm at all. Fixed in
+`llvm_f64_to_int_returns_ieee_bits_2026-12-09.md`.
+
 ## Companion: interpreter rejected `x.ceil().sqrt()`
 
 The interpreter's chained-receiver arm (`call_method_on_value` in

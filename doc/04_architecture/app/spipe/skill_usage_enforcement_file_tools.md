@@ -260,7 +260,7 @@ For each event retain timestamp, per-emitter sequence, run ID, parent and child 
 [attributes]: https://github.com/ormastes/simple/blob/53e5d981c6ef5eefdfec309f8e6e1ac6116e1936/.gitattributes
 [test-skill]: https://github.com/ormastes/simple/blob/53e5d981c6ef5eefdfec309f8e6e1ac6116e1936/doc/00_llm_process/feature_expert/testdb_readonly_query/skill.md
 [stream]: https://github.com/ormastes/simple/blob/53e5d981c6ef5eefdfec309f8e6e1ac6116e1936/test/fixtures/scenario_quality_evidence/baseline/legacy_case_events.sdnstream
-[notebook]: https://github.com/ormastes/simple/blob/53e5d981c6ef5eefdfec309f8e6e1ac6116e1936/src/lib/nogc_sync_mut/notebook/snb_sdn.spl
+[notebook]: https://github.com/ormastes/simple/blob/53e5d981c6ef5eefdfec309f8e6e1ac6116e1936/src/app/notebook/nogc_sync_mut/snb_sdn.spl
 [sui]: https://github.com/ormastes/simple/blob/53e5d981c6ef5eefdfec309f8e6e1ac6116e1936/src/compiler_rust/lib/std/examples/browser/todo_app.sui
 [theme]: https://github.com/ormastes/simple/blob/53e5d981c6ef5eefdfec309f8e6e1ac6116e1936/config/themes/aetheric.simple-theme
 [t32]: https://github.com/ormastes/simple/tree/53e5d981c6ef5eefdfec309f8e6e1ac6116e1936/examples/10_tooling/trace32_tools/config

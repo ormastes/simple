@@ -197,3 +197,11 @@ once against this baseline.
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with lane boot23: BLOCKED re-confirmed; disposition stands (no-GC parse/HIR retention exceeds the bootstrap memory budget; fix needs the sanctioned no-GC bootstrap run). No in-lane change.
+
+## Triage 2026-12-11 (subsystem plan 4 bootstrap-gated, a10fa9d4/sub4, base release/1.0.0 9646b50035e)
+
+Verdict: **blocked:memory-budget**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
+
+Still related and open: `full_cli_phase3_root_process_exceeds_50g_during_hir_readoption_2026-11-22` and `bootstrap_full_cli_does_not_fit_6gb_library_units_no_help_2026-12-07` (35.7 GB VmHWM for the Stage 2 full-CLI build at pin 35861602ee8f). An unreceipted 2026-12-08 Stage 3 replay completed only under MemoryMax=48G, which does not meet the budget.
+
+Artifact needed to settle this record: a receipted Stage 3 run with per-phase tree-RSS telemetry, judged against the owner's 6 GB rule.

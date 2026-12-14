@@ -1,5 +1,7 @@
 # daemon_sdk singleton lock is check-then-write, two daemons both acquire
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Severity: P0. Location: src/lib/nogc_sync_mut/daemon_sdk/lock.spl:20-36,41-50
 
 ## Interleaving

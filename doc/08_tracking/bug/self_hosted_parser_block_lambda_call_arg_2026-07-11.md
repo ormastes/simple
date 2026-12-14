@@ -1,4 +1,6 @@
 # Self-hosted parser: block lambda as call argument with dedented closing paren fails
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — RESOLVED 2026-07-17; parser fixed, block lambdas parse; residual MIR gaps loud/tracked separately
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

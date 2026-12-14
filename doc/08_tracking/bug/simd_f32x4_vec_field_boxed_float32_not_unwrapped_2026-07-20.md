@@ -1,4 +1,6 @@
 # `Vec4f` f32 SIMD externs receive a boxed `Float32` instead of a raw `f32`
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Status: FIXED (source fix `06c37c33347`, 2026-11-06; pinned by Rust tests 2026-11-06) — see "Resolution" below
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

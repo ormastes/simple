@@ -1,0 +1,233 @@
+# reason: SCV queue supervision and Orchestrator plan/apply contracts expose epoch seconds, lease TTLs, and controller generations
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Milestones 4 & 5: Supervised SCV Queue Server (composing ScvGatewayPublishQueueV1)
+# + Post-Crash Remote Observation Reconciliation + Orchestrator Desired-State
+# Plan/Apply/Fencing + Offline CI DAG Replay.
+
+use app.scv.gateway_github_publish_contract_v2.{ScvGatewayGithubPublishResultV2, scv_gateway_github_topic_ref_v2}
+use app.scv.gateway_publish_queue_v1.{
+    ScvGatewayPublishQueueV1, ScvGatewayPublishQueueJobV1, ScvGatewayPublishQueueClaimV1,
+    scv_gateway_queue_empty_v1, scv_gateway_queue_enqueue_v1, scv_gateway_queue_claim_v1,
+    scv_gateway_queue_finish_v1, scv_gateway_queue_job_key_v1,
+    QUEUE_CAPACITY_V1, QUEUE_ATTEMPTS_V1
+}
+use std.common.crypto.sha256.{sha256_text}
+
+pub class SupervisedScvQueueServiceV1:
+    queue: ScvGatewayPublishQueueV1
+    admissions_paused: bool
+    draining: bool
+    remote_topics: Dict<text, text>
+    remote_write_count: Dict<text, i64>
+    landed_jobs: Dict<text, bool>
+
+    pub static fn new() -> SupervisedScvQueueServiceV1:
+        SupervisedScvQueueServiceV1(
+            queue: scv_gateway_queue_empty_v1(),
+            admissions_paused: false,
+            draining: false,
+            remote_topics: {},
+            remote_write_count: {},
+            landed_jobs: {}
+        )
+
+    pub me admit_candidate(repo_id: text, principal_id: text, request_id: text, base_head: text, candidate_oid: text, content_sha256: text, now_sec: i64) -> Result<text, text>:
+        if self.admissions_paused:
+            return Err("SCV_ADMISSIONS_PAUSED")
+        val topic = scv_gateway_github_topic_ref_v2(repo_id, principal_id, request_id)
+        val prepared = ScvGatewayGithubPublishResultV2(
+            state: "export_prepared",
+            publication: "not_acceptance",
+            repository_id: repo_id,
+            principal_id: principal_id,
+            request_id: request_id,
+            base_ref: "refs/heads/release/1.0.0",
+            expected_base_head: base_head,
+            topic_ref: topic,
+            candidate_oid: candidate_oid,
+            content_sha256: content_sha256
+        )
+        match scv_gateway_queue_enqueue_v1(self.queue, prepared, now_sec):
+            case Ok(next_q):
+                self.queue = next_q
+                Ok(scv_gateway_queue_job_key_v1(repo_id, principal_id, request_id))
+            case Err(e):
+                if e == "SCV_GHQ_BACKPRESSURE":
+                    return Err("SCV_QUEUE_AT_CAPACITY")
+                Err(e)
+
+    pub fn invoke_from_transport(transport: text, raw_worker_command: text) -> Result<bool, text>:
+        if transport == "web" and raw_worker_command != "":
+            return Err("WEB_RAW_WORKER_FORBIDDEN")
+        Ok(true)
+
+    pub me pause_admissions():
+        self.admissions_paused = true
+
+    pub me resume_admissions():
+        self.admissions_paused = false
+
+    pub me drain_worker():
+        self.draining = true
+
+    pub me claim_tick(worker_id: text, now_sec: i64, ttl_sec: i64) -> Result<ScvGatewayPublishQueueJobV1?, text>:
+        if self.draining:
+            return Ok(None)
+        val claimed = scv_gateway_queue_claim_v1(self.queue, now_sec, ttl_sec, worker_id, 1)?
+        self.queue = claimed.queue
+        Ok(claimed.job)
+
+    # Simulate remote write followed by local worker crash before local ack,
+    # then reconcile on restart by inspecting observed remote ref before rewriting.
+    pub me execute_remote_write_then_crash_before_ack(job: ScvGatewayPublishQueueJobV1, now_sec: i64) -> Result<bool, text>:
+        val ref_key = "{job.repository_id}:{job.topic_ref}"
+        self.remote_topics[ref_key] = job.candidate_oid
+        val prev_writes = self.remote_write_count.get(ref_key) ?? 0
+        self.remote_write_count[ref_key] = prev_writes + 1
+        # Worker crashes before local ack -> record uncertain state so next tick reconciles.
+        self.queue = scv_gateway_queue_finish_v1(
+            self.queue, job.key, job.lease_owner, job.fence, now_sec,
+            "uncertain", "", "", 1
+        )?
+        Ok(true)
+
+    pub me reconcile_and_land_after_restart(worker_id: text, now_sec: i64, ttl_sec: i64) -> Result<text, text>:
+        val claimed = scv_gateway_queue_claim_v1(self.queue, now_sec, ttl_sec, worker_id, 1)?
+        self.queue = claimed.queue
+        val job = match claimed.job:
+            case Some(j): j
+            case None: return Err("NO_RECONCILE_JOB_DUE")
+        val ref_key = "{job.repository_id}:{job.topic_ref}"
+        if self.remote_topics.contains_key(ref_key):
+            val observed_oid = self.remote_topics[ref_key]
+            val obs_digest = sha256_text("observed:{ref_key}:{observed_oid}")
+            # Reconciled existing remote topic without issuing a second remote write!
+            val outcome = if observed_oid == job.candidate_oid: "published" else: "conflict"
+            self.queue = scv_gateway_queue_finish_v1(
+                self.queue, job.key, worker_id, job.fence, now_sec,
+                outcome, observed_oid, obs_digest, 0
+            )?
+            if outcome == "published":
+                self.landed_jobs[job.key] = true
+            return Ok(outcome)
+        # Confirmed absent: safe to write once.
+        self.remote_topics[ref_key] = job.candidate_oid
+        val prev_writes = self.remote_write_count.get(ref_key) ?? 0
+        self.remote_write_count[ref_key] = prev_writes + 1
+        val obs_digest = sha256_text("published:{ref_key}:{job.candidate_oid}")
+        self.queue = scv_gateway_queue_finish_v1(
+            self.queue, job.key, worker_id, job.fence, now_sec,
+            "published", job.candidate_oid, obs_digest, 0
+        )?
+        self.landed_jobs[job.key] = true
+        Ok("published")
+
+    pub fn remote_writes_for(repo_id: text, principal_id: text, request_id: text) -> i64:
+        val topic = scv_gateway_github_topic_ref_v2(repo_id, principal_id, request_id)
+        self.remote_write_count.get("{repo_id}:{topic}") ?? 0
+
+    pub fn max_attempts_limit() -> i64:
+        QUEUE_ATTEMPTS_V1
+
+@allow(primitive_api)
+pub struct OrchestratorPlanV1:
+    plan_id: text
+    project_id: text
+    workload_id: text
+    desired_image_digest: text
+    project_generation: i64
+    plan_sha256: text
+
+@allow(primitive_api)
+pub struct OrchestratorOperationV1:
+    operation_id: text
+    plan_id: text
+    workload_id: text
+    controller_generation: i64
+    state: text
+    real_container_id: text
+    cursor: i64
+    events: [text]
+
+pub class OrchestratorControlServiceV1:
+    project_generations: Dict<text, i64>
+    controller_generation: i64
+    plans: Dict<text, OrchestratorPlanV1>
+    operations: Dict<text, OrchestratorOperationV1>
+    apply_dedup: Dict<text, text>
+    workloads: Dict<text, text>
+    last_good_digest: Dict<text, text>
+    completed_ci_steps: Dict<text, bool>
+    next_seq: i64
+
+    pub static fn new(controller_generation: i64) -> OrchestratorControlServiceV1:
+        OrchestratorControlServiceV1(
+            project_generations: {},
+            controller_generation: controller_generation,
+            plans: {},
+            operations: {},
+            apply_dedup: {},
+            workloads: {},
+            last_good_digest: {},
+            completed_ci_steps: {},
+            next_seq: 1
+        )
+
+    pub me create_plan(project_id: text, workload_id: text, desired_digest: text) -> OrchestratorPlanV1:
+        val pgen = (self.project_generations.get(project_id) ?? 0) + 1
+        self.project_generations[project_id] = pgen
+        val pid = "plan-{self.next_seq}"
+        self.next_seq = self.next_seq + 1
+        val digest = sha256_text("{pid}|{project_id}|{workload_id}|{desired_digest}|{pgen}")
+        val plan = OrchestratorPlanV1(
+            plan_id: pid, project_id: project_id, workload_id: workload_id,
+            desired_image_digest: desired_digest, project_generation: pgen, plan_sha256: digest
+        )
+        self.plans[pid] = plan
+        plan
+
+    pub me apply_plan(plan_id: text, supplied_plan_sha256: text, expected_project_gen: i64, caller_controller_gen: i64) -> Result<OrchestratorOperationV1, text>:
+        if caller_controller_gen < self.controller_generation:
+            return Err("STALE_CONTROLLER_GENERATION")
+        if not self.plans.contains_key(plan_id):
+            return Err("PLAN_NOT_FOUND")
+        val plan = self.plans[plan_id]
+        if plan.plan_sha256 != supplied_plan_sha256:
+            return Err("PLAN_DIGEST_MISMATCH")
+        val cur_gen = self.project_generations.get(plan.project_id) ?? 0
+        if expected_project_gen != cur_gen:
+            return Err("PROJECT_GENERATION_MISMATCH")
+        val dedup_key = "{plan_id}:{expected_project_gen}"
+        if self.apply_dedup.contains_key(dedup_key):
+            return Ok(self.operations[self.apply_dedup[dedup_key]])
+
+        if self.workloads.contains_key(plan.workload_id):
+            self.last_good_digest[plan.workload_id] = self.workloads[plan.workload_id]
+        self.workloads[plan.workload_id] = plan.desired_image_digest
+        val op_id = "op-{self.next_seq}"
+        self.next_seq = self.next_seq + 1
+        val container_id = "ctr-" + sha256_text(op_id + ":" + plan.workload_id).slice(0, 12)
+        val op = OrchestratorOperationV1(
+            operation_id: op_id, plan_id: plan_id, workload_id: plan.workload_id,
+            controller_generation: self.controller_generation, state: "applied",
+            real_container_id: container_id, cursor: 2,
+            events: ["reserved_capacity", "dispatched_signed_grant:" + container_id]
+        )
+        self.operations[op_id] = op
+        self.apply_dedup[dedup_key] = op_id
+        Ok(op)
+
+    pub me rollback_workload(workload_id: text) -> Result<text, text>:
+        if not self.last_good_digest.contains_key(workload_id):
+            return Err("NO_ROLLBACK_REVISION")
+        val prev = self.last_good_digest[workload_id]
+        self.workloads[workload_id] = prev
+        Ok(prev)
+
+    pub me run_ci_dag_step(run_id: text, step_id: text) -> text:
+        val key = "{run_id}:{step_id}"
+        if self.completed_ci_steps.contains_key(key):
+            return "skipped_already_completed"
+        self.completed_ci_steps[key] = true
+        "executed"

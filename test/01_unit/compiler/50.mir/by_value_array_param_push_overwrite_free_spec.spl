@@ -1,0 +1,92 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_types.spl
+# @cover src/compiler/50.mir/_MirLowering/transient_owner.spl
+"""
+# By-value primitive array parameter push overwrite free
+
+Regression spec for native_by_value_array_param_push_copy_retained_2026-12-10:
+`fn push_one(xs: [i64], v: i64) -> [i64]: var out = xs; out = out.push(v); out`
+called as `acc = push_one(acc, i)` in a loop previously retained every
+superseded `acc` array buffer (8*N*N/2 bytes) because `push_one` was not
+admitted into `fresh_array_returns` and passing `acc` into `push_one(acc, i)`
+blocked overwrite release in the caller.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val ARRAY_PARAM_PUSH_SRC = "var STASH_ARR: [[i64]] = []\n\nfn push_one(xs: [i64], v: i64) -> [i64]:\n    var out = xs\n    out = out.push(v)\n    out\n\nfn push_stash(xs: [i64], v: i64) -> [i64]:\n    STASH_ARR.push(xs)\n    var out = xs\n    out = out.push(v)\n    out\n\nfn loop_threaded(limit: i64) -> i64:\n    var acc: [i64] = []\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len()\n\nfn param_init_copied_threaded(init_xs: [i64], limit: i64) -> i64:\n    var acc = init_xs\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len() + init_xs.len()\n\nfn param_init_threaded(init_xs: [i64], limit: i64) -> i64:\n    var acc = init_xs\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len()\n\nfn mut_param_init_threaded(mut init_xs: [i64], limit: i64) -> i64:\n    var acc = init_xs\n    var i: i64 = 0\n    while i < limit:\n        acc = push_one(acc, i)\n        i = i + 1\n    acc.len()\n\nfn loop_escaping(limit: i64) -> i64:\n    var acc: [i64] = []\n    var i: i64 = 0\n    while i < limit:\n        acc = push_stash(acc, i)\n        i = i + 1\n    acc.len()\n"
+
+fn lower_array_param_push_mir_with_nogc(nogc_strict: bool) -> MirModule:
+    val ast = parse_full_frontend(ARRAY_PARAM_PUSH_SRC, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: ARRAY_PARAM_PUSH_SRC, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_returned_structs = true
+    mir_lowering.nogc_strict = nogc_strict
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+fn lower_array_param_push_mir() -> MirModule:
+    lower_array_param_push_mir_with_nogc(false)
+
+fn rt_array_free_calls_in(mir: MirModule, fn_name: text) -> i64:
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == fn_name or function.name.ends_with(".{fn_name}") or function.name.ends_with("__{fn_name}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_array_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "by-value array param push overwrite release":
+    it "frees superseded acc buffer on acc = push_one(acc, i) loop overwrite":
+        val mir = lower_array_param_push_mir()
+        expect(rt_array_free_calls_in(mir, "loop_threaded")).to_equal(2)
+
+    it "frees superseded param-copied acc buffer when init_xs stays live":
+        val mir = lower_array_param_push_mir()
+        expect(rt_array_free_calls_in(mir, "param_init_copied_threaded")).to_equal(2)
+
+    it "frees superseded param-copied acc buffer when acc copies init_xs":
+        val mir = lower_array_param_push_mir()
+        expect(rt_array_free_calls_in(mir, "param_init_threaded")).to_equal(2)
+
+    it "skips overwrite free when source parameter is mutable":
+        val mir = lower_array_param_push_mir()
+        expect(rt_array_free_calls_in(mir, "mut_param_init_threaded")).to_equal(0)
+
+    it "keeps acc when callee retains the passed parameter":
+        val mir = lower_array_param_push_mir()
+        expect(rt_array_free_calls_in(mir, "loop_escaping")).to_equal(0)
+
+    it "does not free borrowed acc under nogc_strict when init_xs was not copied":
+        val mir = lower_array_param_push_mir_with_nogc(true)
+        expect(rt_array_free_calls_in(mir, "param_init_threaded")).to_equal(0)

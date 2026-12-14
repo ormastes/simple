@@ -1,5 +1,7 @@
 # MIR does not resolve `i64.to_string(radix)`
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Bug ID: `mir_int_to_string_radix_unresolved_2026-11-14`
 Severity: P3. Status: RESOLVED (MIR fix verified in tree; `src/lib` workaround retired in `41cbec8c26d`). Layer: `50.mir` (pure-Simple MIR lowering).
 

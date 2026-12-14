@@ -59,3 +59,61 @@ Phase 1 source-only notes: 32 exact additional removals (237 cumulative pinned r
   4. `test/03_system/os/server/simpleos_server_execution_matrix_spec.spl` -> `0/6` on seed (no `socat`/Stage-4 artifacts for ARM64 QEMU, no physical UNO Q or Linux comparison target).
 
 Phase 1 source-only batch 80: 80 exact further removals (317 cumulative pinned removals; 785 remaining). Phase 6 profiler clock-origin fix landed #15206 with 3 passing focused tests. See [batch 80 report](release_maintenance_source_only_batch80_2026-12-07.md).
+
+### Wave N+6 Audit Checkpoint (TODO #952 / #953, 2026-12-09 on `ad8a6ed4c56`)
+
+- **#952 (Phase 1 DB identity and registration)**:
+  - Pinned Phase 1 registration status remains `PARTIAL-MERGED` (`337/1,102` registration dispositions merged, `765` remaining at pin `66301b46`).
+  - `sh scripts/check/check-sdn-crc32-sealed.shs --rev HEAD`: `PASS — 1230 sealed .sdn file(s) checked at HEAD, 0 stale`.
+  - `doc/08_tracking/todo/todo_db.sdn`: `887` rows (`0` duplicate IDs).
+  - `sh scripts/check/check-tracking-db-unique-ids.shs`: `FAIL` (`exit 1`) on `doc/08_tracking/bug/db/browser_layout_readback_and_shared_script_turn_2026-12-09.sdn` (`row-id=browser_layout_readback_and_shared_script_2026-12-09` stem mismatch from PR `#15744`, requires bug-shard owner remediation).
+- **#953 (Phase 2 P0/P1 bug priority batches)**:
+  - `doc/08_tracking/bug/db/*.sdn` (`1,219` shards; `1,214` valid, `5` invalid):
+    - **P0**: `0` open (`6` `fix-implemented-verification-pending`, `5` `fixed`).
+    - **P1**: `2` open (`BUG-LLVM-F64-TO-INT-RETURNS-IEEE-BITS-20261209`, `phase_ladder_linux_phase2_stage1_sigsegv_hir_2026-11-26`), `57` `fix-implemented-verification-pending`, `25` `wait-verify`, `3` `fixing`, `1` `deferred`, `58` `fixed`, `6` `closed`, `5` `verified`. (Since `0b45131b806`, `BUG-SEED-NATIVE-TEXT-ARRAY-GET-INDEX1-NONE-20261209` and `macos_test_runner_monitor_spawn_crash_2026-09-26` moved to `fixed`, and `stage3_policy_handoff_native_corrupt_exact8b_2026-09-23` moved to `wait-verify`.)
+    - **P2**: `35` open, `140` `wait-verify`, `33` `fix-implemented-verification-pending`, `3` `blocked`, `1` `fixing`, `1` `verification-pending`, `103` `fixed`, `19` `closed`, `14` `verified`, `14` `closed-obsolete`, `3` `resolved-disappeared`, `1` `resolved-duplicate`, `1` `superseded`.
+    - **P3**: `53` open, `89` `wait-verify`, `8` `blocked`, `1` `fixing`, `196` `fixed`, `309` `closed`, `11` `verified`, `3` `closed-obsolete`, `6` `resolved-duplicate`, `1` `resolved-disappeared`.
+  - Aggregate `doc/08_tracking/bug/bug_db.sdn` (`1,425` `bugs_active` + `1,508` `bugs` valid): `0` open P0 (`10` `fix-implemented-verification-pending`, `27` `fixed`, `5` `verified`), `20` open P1 (`132` `fix-implemented-verification-pending`, `1` `fix-in-progress-verification-pending`, `3` `verification-pending`, `1` `deferred`, `274` `fixed`, `196` `closed`, `61` `verified`).
+  - Phase 2 remains `TRACKER-PARTIAL-RUNTIME-HELD` pending current-source native runtime qualification and closure of the 2 open P1 shards.
+
+### Wave N+8 Sync Checkpoint (TODO #952 / #953, 2026-12-10 on `4c8ed200958`)
+
+- **#952 (DB integrity & TODO sync)**:
+  - `sh scripts/check/check-tracking-db-unique-ids.shs`: `PASS — 4226 row(s) checked across 2 table(s), 0 duplicate ids` (the PR `#15744` stem mismatch was repaired by PR `#15763` `88220437ce3`).
+  - `sh scripts/check/bug-db-shard.shs check`: `PASS — 1262 shard(s) checked, 0 offenders`.
+  - `sh scripts/check/check-sdn-crc32-sealed.shs --rev HEAD`: `PASS` (`0` stale).
+  - `doc/08_tracking/todo/todo_db.sdn`: `889` valid rows — `490` `closed` (`1` P0, `60` P1, `214` P2, `215` P3), `143` `open` (`2` P0, `30` P1, `30` P2, `81` P3), `256` `blocked` (`3` P0, `103` P1, `104` P2, `45` P3, `1` N2). Newly closed after verification: `#338` (PR `#15775`, `52/52` + `3/3` + `7/7` PASS) and `#499` (PR `#15779`, `31/31` + `4/4` PASS).
+  - Synced Wave N+7/N+8 progress across `#339` (`#15767`), `#408` (`#15779`), `#501` (`#15774`), `#663` (`#15775`), `#760` (`#15849`), `#761` (`#15770`), `#782`/`#784`–`#786` (`#15765`), `#795` (`#15849`), `#895`/`#910`/`#911` (`#15761`), `#923` (`#15775`), `#1099` (`#15770`).
+  - Phase 1 pinned registration ledger remains `PARTIAL-MERGED` (`337/1,102` merged, `765` remaining).
+- **#953 (Bug DB totals via `sh scripts/check/bug-db-shard.shs count` on `4c8ed200958`)**:
+  - Aggregate `TOTAL` (`bugs` + `bugs_active`):
+    - **P0**: `0` open (`7` `fix-implemented-verification-pending`, `31` `fixed`, `5` `verified`).
+    - **P1**: `3` open, `148` `fix-implemented-verification-pending`, `26` `wait-verify`, `4` `fixing`, `1` `deferred`, `337` `fixed`, `201` `closed`, `66` `verified`, `1` `cannot_reproduce`, `1` `closed-obsolete`, `4` `resolved-disappeared`, `1` `resolved-duplicate`, `2` `verification-pending`, `1` `workaround`, `1` `invalid`.
+    - **P2**: `45` open, `192` `fix-implemented-verification-pending`, `136` `wait-verify`, `4` `blocked`, `15` `fixing`, `469` `fixed`, `342` `closed`, `36` `verified`, `17` `closed-obsolete`, `13` `resolved-disappeared`, `3` `resolved-duplicate`, `1` `superseded`, `1` `verification-pending`, `1` `invalid`.
+    - **P3**: `152` open, `14` `fix-implemented-verification-pending`, `87` `wait-verify`, `8` `blocked`, `7` `fixing`, `463` `fixed`, `458` `closed`, `12` `verified`, `4` `closed-obsolete`, `6` `resolved-disappeared`, `8` `resolved-duplicate`.
+    - **Important**: `1` `fix-implemented-verification-pending`, `1` `fixed`.
+  - Landed Wave N+8 PRs: `#15811` (W8-4 CoreLexer/nested JSON), `#15849` (W8-7 `#760`/`#795`), `#15858` (W8-3 undeclared imports & census), `#15860` (W8-6 15 UTF-8 byte scanners), `#15861` (W8-2 `VisibilityChecker`), `#15862` (W8-9 6 unit specs & shard), `#15903` (W8-8 8 wait-verify bug shards), `#15906` (W8-5 5 `pipeline::native_project::tests` fixes & triage shard).
+  - Phase 2 remains `TRACKER-PARTIAL-RUNTIME-HELD` awaiting current-source native runtime qualification and remaining open P1/P2 closures.
+
+Phase 1 owner-impact registration candidate: 16 new OPEN records (13 P2, 3 P3), historical exact pinned findings 785 to 769 (16 removals, zero additions). The full owner check passed only on the immutable archival checked tree; current selective transfer preserves newer upstream lifecycle records and makes no latest global queue or runtime-qualification claim. See [owner impact report](release_maintenance_owner_impact_2026-12-07.md).
+
+### Wave N+9 Continuation Checkpoint (2026-12-10 on `2a4d09794495`)
+
+- **Blocking Dependency #1 (`TODO #957` / `compiler-sync-io-audit`)**: **CLEARED** via PR `#15953` (`5f53be575b86` -> merge `c4edbbde89b15b60078c97d8ede59e866d7a3b17`) without relaxing `scripts/audit/compiler_sync_io_baseline.sdn`; `sh scripts/audit/compiler-sync-io-audit.shs --check` returns `PASS — 5 pure async/Carbon core(s) clean, 12 compiler/interpreter/CLI layer(s) within sync-IO ratchet (10 improved)`, and canonical bug `compiler_cli_sync_io_import_ratchet_overruns_2026_12_07` is closed with reproducer/prevention evidence.
+- **Prepared Local Candidates Landed / Disposed**:
+  - PR `#15954` (`7a790e7bccb0`): `release_maintenance_session_handover_2026-12-09.md`.
+  - PR `#15955` (`eaff4645ef8c`): owner checks & terminal platform status checkpoint.
+  - PR `#15957` (`70f4d18cddea`): `owner16` 16 canonical open shards + `.csm` seals.
+  - PR `#15956` (`0f90b2da4b13`): `owner12` 9 non-drifted shards + `.csm` seals and 3 source-drift holds.
+  - `9f1db318` superseded by `9dba095f521e` + `036169a00c6f`; `2812c0dd5762` (`next17`) superseded by PR `#15294`; `706539f7` & `6d4c161d` remain **`RUNTIME-HELD`** (awaiting qualified self-hosted runtime).
+- **Live DB Status (`2a4d09794495` + PR 6 closure)**:
+  - Aggregate `TOTAL` (`bugs` + `bugs_active` via `bug-db-shard.shs count`): P0 `0` open (`7` `fix-implemented-verification-pending`, `31` `fixed`, `5` `verified`); P1 `3` open (`338` `fixed`, `201` `closed`, `66` `verified`); P2 `67` open (`471` `fixed`, `342` `closed`); P3 `155` open (`463` `fixed`, `458` `closed`).
+  - Phase 7 (`TODO #958–962`) stays `PLATFORM-HELD`; Phase 8 stays `NOT-READY`.
+
+### Plan-2 Lane T1 Test-DB repair note (2026-12-11, Windows seed interpreter)
+
+- `test_db_validation.spl` (both `nogc_sync_mut` and `test_runner_new`): `process_exists` now uses portable `process_is_running` instead of `/proc`; stale `RunRecord`/`TestRecord` references moved to `TrdRunRecord`/`TrdTestRecord`.
+- `test_db_compat.spl`: `micros_to_rfc3339` uses exact `time_ops.timestamp_*` (the old approximation was wrong for leap years and negative sub-second values).
+- Specs repaired: serializer 9/9, validation 14/14, types 28/28, core_helpers 22/22, edge_cases 3/3, trace_record 5/5. `test_db_integrity_spec` 2/27 -> 22/27 (5 remaining failures are validator-behaviour assertions, still open). `test_db_performance_spec` now saves/loads a private path so running it no longer rewrites tracked `doc/08_tracking/test/test_db.sdn` (4/11 pass; baseline was 3/11).
+- `tracking_doc_registration_test.shs`: fixtures follow TODO closure of the macOS receipt.
+- Still requires an admitted Stage-4 runtime for native confirmation. TODO ids advanced: #952 (registration selftest), #956 (Test DB repairs).

@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "engine2d_simd_blend_reference.h"
 #include "runtime.h"
 
 typedef struct {
@@ -48,35 +49,6 @@ extern SplArray *rt_engine2d_simd_blend_const_span_u32(SplArray *, int64_t, int6
 extern SplArray *rt_engine2d_blend_const_span_pct_u32(SplArray *, int64_t, int64_t, int64_t, int64_t);
 extern int64_t rt_simd_engine2d_neon_hits(void);
 extern int64_t rt_simd_engine2d_neon_reset(void);
-
-/* Chrome 159 source-over reference (independent of the kernel helpers):
- * opaque dst -> round(s*a/255) + dst term, where the dst term is
- * (d*(256-a)) >> 8 for a solid colour and round(d*(255-a)/255) for an image;
- * translucent dst -> rounded straight-alpha src-over. */
-static uint32_t blend_ref_rule(uint32_t s, uint32_t d, int solid) {
-    uint32_t sa = s >> 24;
-    if (sa == 255) return s;
-    if (sa == 0) return d;
-    uint32_t da = d >> 24;
-    if (da != 255) {
-        uint32_t dw = (da * (255 - sa) + 127) / 255;
-        uint32_t oa = sa + dw;
-        uint32_t r = ((((s >> 16) & 255) * sa) + (((d >> 16) & 255) * dw) + oa / 2) / oa;
-        uint32_t g = ((((s >> 8) & 255) * sa) + (((d >> 8) & 255) * dw) + oa / 2) / oa;
-        uint32_t b = (((s & 255) * sa) + ((d & 255) * dw) + oa / 2) / oa;
-        return (oa << 24) | (r << 16) | (g << 8) | b;
-    }
-    uint32_t out = 0xFF000000u;
-    for (int sh = 16; sh >= 0; sh -= 8) {
-        uint32_t sc = (s >> sh) & 255, dc = (d >> sh) & 255;
-        uint32_t dt = solid ? (dc * (256 - sa)) >> 8 : (dc * (255 - sa) + 127) / 255;
-        out |= ((sc * sa + 127) / 255 + dt) << sh;
-    }
-    return out;
-}
-
-static uint32_t blend_ref(uint32_t s, uint32_t d) { return blend_ref_rule(s, d, 0); }
-static uint32_t blend_ref_solid(uint32_t s, uint32_t d) { return blend_ref_rule(s, d, 1); }
 
 int main(void) {
     int64_t pixels[16] = {0};

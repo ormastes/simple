@@ -9,7 +9,7 @@ use compiler.mir._MirLowering.asm_and_targets.*
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLowering.function_lowering.*
 use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw}
-use compiler.mir._MirLoweringExpr.result_err_record_owner.{result_err_layout_identity}
+use compiler.mir._MirLoweringExpr.result_err_record_owner.{result_err_layout_identity, result_err_field_type_key}
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.mir._MirLoweringExpr.method_calls_literals.*
@@ -128,13 +128,22 @@ impl MirLowering:
         # Here validate the current declaration and its qualified binding.
         match type_.kind:
             case HirTypeKind.Named(symbol, args):
-                if args.len() != 0 or not self.symbols.symbols.has(symbol.id): return ""
+                if not self.symbols.symbols.has(symbol.id): return ""
                 val declaration: HirSymbol = self.symbols.symbols[symbol.id]
                 if declaration.id.id != symbol.id: return ""
                 if record:
                     if declaration.kind != SymbolKind.Struct and declaration.kind != SymbolKind.Class: return ""
                 elif declaration.kind != SymbolKind.Enum:
                     return ""
+                # A generic enum or value struct needs an instance-specific
+                # representation proof. Admit only layout-invariant classes
+                # (one handle slot) with a concrete, fully bound argument list.
+                if args.len() > 0:
+                    if not record or declaration.kind != SymbolKind.Class: return ""
+                    for arg in args:
+                        match arg.kind:
+                            case HirTypeKind.Int(_, _) | HirTypeKind.Str | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Float(_): ()
+                            case _: return ""
                 val module = mir_layout_canonical_module_name(declaration.defining_module ?? "")
                 if module == "" or self.symbols.lookup_qualified_type_raw(module, declaration.name) != symbol.id: return ""
                 if record:
@@ -158,6 +167,18 @@ impl MirLowering:
                     (self.result_err_layout_types.get(identity) ?? "") == "" or
                     not self.struct_field_order.has(owner) or not self.struct_field_hir_type.has(owner)):
                     return ""
+                if args.len() > 0:
+                    # Arity belongs to this exact qualified declaration, not
+                    # a bare leaf match. Every stored field must be independent
+                    # of type parameters, including nested containers. The
+                    # declaration-level layout snapshot above is not by itself
+                    # proof that an instantiated generic field is safe.
+                    if not self.struct_type_param_names.has(shape): return ""
+                    if self.struct_type_param_names[shape].len() != args.len(): return ""
+                    val fields: [HirType] = self.struct_field_hir_type[owner]
+                    if fields.len() != self.struct_field_order[owner].len(): return ""
+                    for field_type in fields:
+                        if result_err_field_type_key(field_type, self.symbols) == "": return ""
                 owner
             case _: ""
 

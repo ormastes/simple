@@ -268,6 +268,27 @@ the quick reference for conversions and the staged warning. The lexer switch
 (old multi-scalar `'...'` raw strings become errors) lands after the stage3
 self-build passes; write `r"..."` now.
 
+## Checked text literals and attribute tags
+
+**Language specification amendment · active pilot contracts on `release/1.0.0`.** Rollout policy, migration telemetry, and architecture details are documented in the [implementation plan](../../03_plan/language/checked_text_literals_and_tags.md) and [Carbon review](../../03_plan/language/checked_text_literals_and_tags_carbon_review_replan_2026-12-10.md).
+
+### Text literal expressions
+
+1. A checked text literal consists of one admitted text-literal token immediately followed by an underscore and a suffix identifier, as in `"127.0.0.1"_ip`, `"127.0.0.1"_ipv4`, `"::1"_ipv6`, or `"assets/icon.png"_file`. The suffix uses the same identifier and adjacency conventions as postfix units. Whitespace or a comment ends the token sequence for this purpose. Numeric units retain their existing input kind (`"numeric"`) and rules.
+2. The frontend first applies the ordinary quoting, escape and interpolation rules. Each `SuffixRegistry` binding (`compiler.common.suffix_registry`) declares `input_kind`, `admits_raw`, and `admits_multiline`. Their decoded content must be static. A char, concatenation, variable, triple-quoted string (unless admitted), or text containing a Simple interpolation expression (`{expr}`) cannot supply a checked text literal. A validator can give braces in decoded raw text its own domain-specific meaning.
+3. Resolve the pair `(input_kind, suffix)` through `resolve_checked_visible`. Each binding identifies its `value_type`, `grammar_version`, `validator_id`, and `const_repr_kind`. An unbound suffix is an error. Two visible competing bindings trigger an ambiguity error naming both owners instead of picking a first match or capitalizing the suffix into a constructor. The existing `_path` contracts for `Path` and `LazyPathTemplate` retain their admitted forms and resolution behavior.
+4. For every admitted literal in active source subject to semantic checking, validate decoded bytes before dead-code elimination (`E_INVALID_LITERAL_FORMAT`). Success lowers to a typed constant (`IpAddr.V4(Ipv4Addr(octets: ...))`, `IpAddr.V6(Ipv6Addr(octets: ...))`, `Ipv4Addr`, `Ipv6Addr`, or `Path`). Failure is a compile error in Dev, Debug and Release — including inside untaken branches (`if false:`). Run `simple check --check-literals` to execute active-target literal and attribute-tag checks without code generation.
+5. Ordinary constructor overload resolution takes place first. Dynamic input goes through explicit fallible parsers sharing the same validation core in `std.common.net.addr`: `IpAddr.parse(s) -> Result<IpAddr, IpParseErr>`, `Ipv4Addr.parse(s) -> Result<Ipv4Addr, IpParseErr>`, and `Ipv6Addr.parse(s) -> Result<Ipv6Addr, IpParseErr>`.
+6. Compiling or executing an admitted checked literal never performs filesystem I/O, DNS lookups, or host environment reads. `"..."_file` validates lexical rules only (non-empty, no embedded NUL bytes; opening the resulting `Path` remains fallible).
+
+### Attribute arguments
+
+The declaration schema of an attribute parameter (`compiler.common.attributes`) determines whether its argument denotes a closed domain tag, an extensible pass-through tag, free text, or an ordinary expression.
+
+- **Closed domains (`AttrTagDomainKind.Closed`):** `@repr(C|packed|transparent|align)`, `@export(C)`, `@target(avx512|avx2|sse4_2|...)`, `@must`/`@prefer`/`@error_not`/`@warn_not`, and `@task(latency_hint: interactive|throughput|background)`. Bare identifiers denote case-sensitive domain members (lexical variables never shadow them). Unknown tags emit `E_UNKNOWN_TAG` with typo suggestions; syntactically valid target features unavailable for the active target triple emit `E_UNSUPPORTED_TARGET_FEATURE`.
+- **Extensible pass-through metadata (`AttrTagDomainKind.ExtensiblePassThrough`):** `@plugin_meta` and `@metadata` preserve unknown tags in `Dev`/`Debug` with compatibility warning `W_UNKNOWN_TAG`, and require either a known consumer or an explicit `AttrTagAllowance(domain, member)` under `Release` or the `reliable` strictness tier.
+- **Migration & EasyFix (`SPL-TAG-001`):** Dual readers (`layout_attrs`, `decl_attrs`, `sffi_lint`, `mdsoc_plus_ecs_advisory`) accept both canonical `@repr(C)`/`@export(C)` and legacy `@repr("C")`/`@export("C")`. Quoted known tags emit `SPL-TAG-001` (`quoted_attribute_tag`) with a safe EasyFix rewrite to bare spelling; quoting never admits an invalid closed-domain tag, and free-text/expression arguments (e.g., `@export(C, name: "my_sym")`, `@deprecated("...")`) remain unchanged.
+
 ## String Interpolation
 
 ```text
@@ -294,6 +315,10 @@ W-STR-BRACE-001. The parser records it as `Interpolation.has_format` /
 `format: "?"`. Native lowering reads it in `lower_string_interpolation`
 (`src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`), and the
 interpreter reads it in `eval_interpolated_string`.
+
+`{{` / `}}` in a plain `"..."` literal collapse to one brace. That escape is
+kept, but each such literal warns W-STR-BRACE-002 (line/column named): write
+literal brace text (JSON, CSS) as `r"..."` or `"""..."""` instead.
 
 System path variables are a separate deferred template domain, not ordinary
 string interpolation. The current shared API is:

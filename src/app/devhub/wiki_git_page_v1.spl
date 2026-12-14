@@ -1,0 +1,531 @@
+# Immutable bare-Git Wiki page reader and revision-checked CAS writer (A4).
+# Readers observe immutable commit trees with strict regular-blob and UTF-8
+# validation. Writers prepare isolated bare-scratch drafts and atomically
+# publish via compare-and-swap on the configured bare ref only after live
+# Edit admission and durable-intent acknowledgement.
+use app.build.trusted_git_process.run_isolated_build_git_v1
+use app.devhub.project_authority_v1.{DevHubProjectScopeV1, DevHubProjectOperationV1, devhub_project_authorize_v1}
+use app.devhub.project_binding_registry_v1.{DevHubProjectBindingResolverV1, DevHubResolvedProjectV1}
+use app.devhub.wiki_git_generation_registry_v1.DevHubWikiGitRegistrationV1
+use app.io.mod.{dir_remove_all, file_write_bytes, file_read_regular_no_follow_bounded_bytes, file_is_regular_no_follow}
+use std.common.binary_inspect.bytes_to_hex_canonical
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, PrincipalId, SessionId}
+use std.common.crypto.sha256.sha256_bytes
+use std.common.encoding.external_text.bytes_to_text_checked
+use std.common.text_bytes.text_to_utf8_bytes
+use std.io_runtime.platform_name
+use std.nogc_sync_mut.io.dir_ops.dir_is_real_no_follow
+use std.nogc_sync_mut.io.file_ops.secure_temp_dir_raw
+use std.nogc_sync_mut.io.path_identity.{HostFinalPath, path_final_existing, path_identity_contains, path_identity_same}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_bytes, process_windows_executable}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+
+val WIKI_GIT_MAX_BLOB_BYTES: i64 = 1048576
+
+@allow(primitive_api)  # Preserves canonical repository, ref, commit OID and SHA-256 identity strings.
+pub struct DevHubWikiGitPageV1:
+    scope: DevHubProjectScopeV1
+    repository_id: text
+    wiki_owner_id: text
+    target_ref: text
+    commit_oid: text
+    relative_path: text
+    blob_oid: text
+    content_sha256: text
+    markdown: text
+
+@allow(primitive_api)  # Opaque owner-managed scratch draft descriptor for CAS publication or cleanup.
+pub struct DevHubWikiGitDraftV1:
+    draft_id: text
+    operation_id: text
+    scope: DevHubProjectScopeV1
+    repository_id: text
+    wiki_owner_id: text
+    target_ref: text
+    expected_parent_oid: text
+    candidate_oid: text
+    tree_oid: text
+    blob_oid: text
+    relative_path: text
+    content_sha256: text
+    intent_digest: text
+    scratch: text
+    object_format: text
+
+@allow(primitive_api)  # Durable-intent acknowledgement payload bound to project, expected parent and digest.
+pub struct DevHubWikiWriteIntentV1:
+    operation_id: text
+    principal: PrincipalId
+    session_id: SessionId
+    scope: DevHubProjectScopeV1
+    repository_id: text
+    wiki_owner_id: text
+    target_ref: text
+    expected_parent_oid: text
+    candidate_oid: text
+    relative_path: text
+    content_sha256: text
+    intent_digest: text
+
+@allow(primitive_api)  # Durable success receipt returned only after CAS ref publication and readback.
+pub struct DevHubWikiWriteReceiptV1:
+    operation_id: text
+    scope: DevHubProjectScopeV1
+    repository_id: text
+    wiki_owner_id: text
+    target_ref: text
+    previous_oid: text
+    commit_oid: text
+    relative_path: text
+    content_sha256: text
+    principal: PrincipalId
+    session_id: SessionId
+
+@allow(primitive_api)  # Conflict outcome exposes the current head commit OID alongside the unconsumed draft.
+pub enum DevHubWikiWriteOutcomeV1:
+    Published(receipt: DevHubWikiWriteReceiptV1)
+    Conflict(current_oid: text, draft: DevHubWikiGitDraftV1)
+
+struct WikiResolvedRowV1:
+    project: DevHubResolvedProjectV1
+    row: DevHubWikiGitRegistrationV1
+
+struct WikiOwnedDraftRecordV1:
+    draft_id: text
+    owner_key: text
+    scratch: HostFinalPath
+    operation_id: text
+    expected_parent_oid: text
+    candidate_oid: text
+    tree_oid: text
+    blob_oid: text
+    relative_path: text
+    content_sha256: text
+    intent_digest: text
+    object_format: text
+
+var _wiki_draft_seq_v1: i64 = 1
+var _wiki_owned_drafts_v1: [WikiOwnedDraftRecordV1] = []
+
+fn _wiki_owner_key_v1(realm: text, project_id: text) -> text:
+    "{realm.byte_len()}:{realm}:{project_id.byte_len()}:{project_id}"
+
+fn _wiki_text_valid_v1(value: text, limit: i64) -> bool:
+    if value.byte_len() < 1 or value.byte_len() > limit or value.trim() != value: return false
+    for b in value.bytes():
+        if b < 32 or b == 127: return false
+    true
+
+fn _wiki_canonical_dir_v1(path: text) -> bool:
+    if not _wiki_text_valid_v1(path, 4096) or not path.starts_with("/") or not dir_is_real_no_follow(path): return false
+    val resolved = path_final_existing(path)
+    resolved.is_ok() and resolved.unwrap().path == path
+
+fn _wiki_page_path_valid_v1(path: text) -> bool:
+    if path.byte_len() < 4 or path.byte_len() > 1024 or not path.ends_with(".md") or path.starts_with("/"): return false
+    for segment in path.split("/"):
+        if segment == "" or segment == "." or segment == "..": return false
+        for i in 0..segment.byte_len():
+            val b = segment.byte_at(i)
+            # Restrict to safe printable ASCII without quotes, backslashes, tabs or colons
+            # so git ls-tree output never C-escapes filenames.
+            if b <= 32 or b == 34 or b == 58 or b == 92 or b >= 127: return false
+    true
+
+fn _wiki_oid_valid_v1(oid: text, format: text) -> bool:
+    val width = if format == "sha1": 40 else: if format == "sha256": 64 else: 0
+    if width == 0 or oid.byte_len() != width: return false
+    for b in oid.bytes():
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)): return false
+    true
+
+fn _wiki_sha256_hex_v1(bytes: [u8]) -> text:
+    val digest = sha256_bytes(bytes)
+    var words: [i64] = []
+    for b in digest: words.push(b.to_i64())
+    bytes_to_hex_canonical(words)
+
+fn _wiki_git_direct_v1(arguments: [text]) -> Result<text, text>:
+    val fixed = ["--no-pager", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+        "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0",
+        "-c", "maintenance.auto=false", "-c", "protocol.allow=never"]
+    val (out, _err, status) = run_isolated_build_git_v1(fixed + arguments, 10000, 65536)
+    if status != 0 or out.byte_len() >= 65536: return Err("wiki_git_unavailable")
+    Ok(out.trim())
+
+fn _wiki_git_text_v1(repo: text, arguments: [text]) -> Result<text, text>:
+    val fixed = ["--no-pager", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+        "--git-dir=" + repo, "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0",
+        "-c", "maintenance.auto=false", "-c", "protocol.allow=never"]
+    val (out, _err, status) = run_isolated_build_git_v1(fixed + arguments, 10000, 65536)
+    if status != 0 or out.byte_len() >= 65536: return Err("wiki_git_unavailable")
+    Ok(out.trim())
+
+fn _wiki_git_bytes_v1(repo: text, arguments: [text], max_bytes: i64) -> Result<[u8], text>:
+    if max_bytes <= 0 or max_bytes > 2097152: return Err("wiki_git_unavailable")
+    val windows_host = platform_name() == "windows"
+    val path_env = if windows_host: "PATH=/usr/bin:/mingw64/bin:/bin" else: "PATH=/usr/bin:/bin"
+    val git_exe = if windows_host:
+        process_windows_executable("git") ?? "/mingw64/bin/git"
+    else:
+        "/usr/bin/git"
+    var full: [text] = ["-i", path_env, "HOME=/dev/null",
+        "XDG_CONFIG_HOME=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_SYSTEM=/dev/null", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_CONFIG_COUNT=0", "GIT_TERMINAL_PROMPT=0",
+        "GIT_ASKPASS=/bin/false", git_exe,
+        "--no-pager", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+        "--git-dir=" + repo, "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never"]
+    for arg in arguments:
+        if arg.len() == 0 or arg.len() > 8192 or arg.contains("\x00"): return Err("wiki_git_unavailable")
+        full.push(arg)
+    val (out, _err, status) = process_run_bounded_bytes("/usr/bin/env", full, 10000, max_bytes)
+    if status != 0: return Err("wiki_git_unavailable")
+    Ok(out)
+
+fn _wiki_bare_format_v1(repo: text) -> Result<text, text>:
+    val info = _wiki_git_text_v1(repo, ["rev-parse", "--is-bare-repository", "--path-format=absolute",
+        "--git-common-dir", "--show-object-format=storage"])?
+    val parts = info.split("\n")
+    if parts.len() != 3: return Err("wiki_git_unavailable")
+    if not _wiki_text_valid_v1(parts[1], 4096) or not parts[1].starts_with("/"):
+        return Err("wiki_repository_redirected")
+    val common = path_final_existing(parts[1])
+    if common.is_err() or common.unwrap().path != repo: return Err("wiki_repository_redirected")
+    if parts[0] != "true" or (parts[2] != "sha1" and parts[2] != "sha256"):
+        return Err("wiki_git_unavailable")
+    Ok(parts[2])
+
+fn _wiki_head_commit_v1(repo: text, target_ref: text, format: text) -> Result<text, text>:
+    val line = _wiki_git_text_v1(repo, ["for-each-ref", "--count=1",
+        "--format=%(refname)%09%(objecttype)%09%(objectname)%09direct:%(symref)", "--", target_ref])?
+    val fields = line.split("\t")
+    if fields.len() != 4 or fields[3] != "direct:" or fields[0] != target_ref or
+            fields[1] != "commit" or not _wiki_oid_valid_v1(fields[2], format):
+        return Err("wiki_git_unavailable")
+    Ok(fields[2])
+
+fn _wiki_parse_decimal_v1(raw: text) -> i64:
+    if raw == "" or raw.byte_len() > 16: return -1
+    var acc: i64 = 0
+    for b in raw.bytes():
+        if b < 48 or b > 57: return -1
+        acc = acc * 10 + (b - 48).to_i64()
+    acc
+
+fn _wiki_read_blob_at_commit_v1(repo: text, format: text, commit_oid: text, relative_path: text,
+        scope: DevHubProjectScopeV1, row: DevHubWikiGitRegistrationV1) -> Result<DevHubWikiGitPageV1, text>:
+    if not _wiki_oid_valid_v1(commit_oid, format): return Err("wiki_invalid_request")
+    val obj_kind = _wiki_git_text_v1(repo, ["cat-file", "-t", commit_oid])?
+    if obj_kind != "commit": return Err("wiki_unavailable")
+    val entry = _wiki_git_text_v1(repo, ["ls-tree", "--full-tree", commit_oid, "--", relative_path])?
+    if entry == "" or entry.contains("\n"): return Err("wiki_page_unavailable")
+    val tab_parts = entry.split("\t")
+    if tab_parts.len() != 2 or tab_parts[1] != relative_path: return Err("wiki_page_unavailable")
+    val meta = tab_parts[0].split(" ")
+    if meta.len() != 3 or meta[0] != "100644" or meta[1] != "blob" or not _wiki_oid_valid_v1(meta[2], format):
+        return Err("wiki_page_unsafe_mode")
+    val blob_oid = meta[2]
+    val size_text = _wiki_git_text_v1(repo, ["cat-file", "-s", blob_oid])?
+    val size_bytes = _wiki_parse_decimal_v1(size_text)
+    if size_bytes < 0 or size_bytes > WIKI_GIT_MAX_BLOB_BYTES: return Err("wiki_page_quota")
+    val bytes = _wiki_git_bytes_v1(repo, ["cat-file", "blob", blob_oid], WIKI_GIT_MAX_BLOB_BYTES + 1)?
+    if bytes.len() != size_bytes or bytes.len() > WIKI_GIT_MAX_BLOB_BYTES: return Err("wiki_page_quota")
+    val decoded = bytes_to_text_checked(bytes)
+    if decoded.is_err(): return Err("wiki_page_invalid_utf8")
+    Ok(DevHubWikiGitPageV1(scope: scope, repository_id: row.repository_id, wiki_owner_id: row.wiki_owner_id,
+        target_ref: row.target_ref, commit_oid: commit_oid, relative_path: relative_path,
+        blob_oid: blob_oid, content_sha256: _wiki_sha256_hex_v1(bytes), markdown: decoded.unwrap()))
+
+fn _wiki_remove_owned_draft_v1(draft_id: text):
+    var retained: [WikiOwnedDraftRecordV1] = []
+    for rec in _wiki_owned_drafts_v1:
+        if rec.draft_id != draft_id: retained.push(rec)
+    _wiki_owned_drafts_v1 = retained
+
+fn _wiki_find_owned_draft_v1(draft: DevHubWikiGitDraftV1, owner_key: text) -> Result<WikiOwnedDraftRecordV1, text>:
+    var found: WikiOwnedDraftRecordV1? = None
+    for rec in _wiki_owned_drafts_v1:
+        if rec.draft_id == draft.draft_id:
+            found = Some(rec)
+    if found.is_none(): return Err("wiki_draft_not_owned")
+    val rec = found.unwrap()
+    if rec.owner_key != owner_key or rec.scratch.path != draft.scratch or
+            rec.operation_id != draft.operation_id or rec.expected_parent_oid != draft.expected_parent_oid or
+            rec.candidate_oid != draft.candidate_oid or rec.tree_oid != draft.tree_oid or
+            rec.blob_oid != draft.blob_oid or rec.relative_path != draft.relative_path or
+            rec.content_sha256 != draft.content_sha256 or rec.intent_digest != draft.intent_digest or
+            rec.object_format != draft.object_format:
+        return Err("wiki_draft_not_owned")
+    if not dir_is_real_no_follow(draft.scratch): return Err("wiki_draft_identity_changed")
+    val current = path_final_existing(draft.scratch)?
+    if current.path != draft.scratch or not path_identity_same(rec.scratch, current):
+        return Err("wiki_draft_identity_changed")
+    val marker = draft.scratch + "/.wiki-draft-owner"
+    if not file_is_regular_no_follow(marker): return Err("wiki_draft_identity_changed")
+    val expected_marker = text_to_utf8_bytes(draft.draft_id + "|" + draft.scratch)
+    val actual_marker = file_read_regular_no_follow_bounded_bytes(marker, 4608)?
+    if actual_marker != expected_marker: return Err("wiki_draft_identity_changed")
+    Ok(rec)
+
+fn _wiki_cleanup_owned_draft_v1(draft: DevHubWikiGitDraftV1, owner_key: text) -> Result<bool, text>:
+    val rec = _wiki_find_owned_draft_v1(draft, owner_key)?
+    if not dir_remove_all(rec.scratch.path): return Err("wiki_draft_cleanup_failed")
+    _wiki_remove_owned_draft_v1(rec.draft_id)
+    Ok(true)
+
+# Step 1: resolve canonical project scope and registered row without filesystem I/O
+# so caller authorization executes before touching bare_repository or Git.
+fn _wiki_resolve_registered_v1(index: Dict<text, DevHubWikiGitRegistrationV1>, projects: DevHubProjectBindingResolverV1,
+        store: AuthorityStoreV1, selector: text) -> Result<WikiResolvedRowV1, text>:
+    val resolved = projects.resolve(store, selector)
+    if resolved.is_err(): return Err("wiki_unavailable")
+    val project = resolved.unwrap()
+    val key = _wiki_owner_key_v1(project.scope.realm.value, project.scope.project_id)
+    if not index.contains_key(key): return Err("wiki_unavailable")
+    val row = index[key]
+    if row.repository_id != project.repository_id or row.wiki_owner_id != project.wiki_owner_id:
+        return Err("wiki_unavailable")
+    Ok(WikiResolvedRowV1(project: project, row: row))
+
+# Step 2 (post-admission): verify canonical repository directory and object format.
+fn _wiki_verify_repo_v1(row: DevHubWikiGitRegistrationV1) -> Result<text, text>:
+    if not _wiki_canonical_dir_v1(row.bare_repository) or not _wiki_canonical_dir_v1(row.wiki_root):
+        return Err("wiki_unavailable")
+    _wiki_bare_format_v1(row.bare_repository)
+
+pub struct DevHubWikiGitPageOwnerV1:
+    _projects: DevHubProjectBindingResolverV1
+    _index: Dict<text, DevHubWikiGitRegistrationV1>
+    _scratch_parent: HostFinalPath
+
+    @allow(primitive_api)  # Authority clock scalar and strict expected commit/path arguments.
+    pub fn read_current_page(self, store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+            selector: text, read_permit: ExecutionPermitV1, now_ms: i64,
+            expected_head_oid: text, relative_path: text) -> Result<DevHubWikiGitPageV1, text>:
+        if not _wiki_page_path_valid_v1(relative_path): return Err("wiki_invalid_request")
+        val resolved = _wiki_resolve_registered_v1(self._index, self._projects, store, selector)?
+        val project = resolved.project
+        val row = resolved.row
+        val admitted = devhub_project_authorize_v1(store, caller, project.scope, DevHubProjectOperationV1.Read, read_permit, now_ms)
+        if admitted.is_err(): return Err("wiki_denied")
+        val format = _wiki_verify_repo_v1(row)?
+        if not _wiki_oid_valid_v1(expected_head_oid, format): return Err("wiki_invalid_request")
+        val head = _wiki_head_commit_v1(row.bare_repository, row.target_ref, format)?
+        if head != expected_head_oid: return Err("wiki_revision_conflict")
+        _wiki_read_blob_at_commit_v1(row.bare_repository, format, head, relative_path, project.scope, row)
+
+    @allow(primitive_api)  # Read an immutable historical page commit reachable from the registered branch head.
+    pub fn read_at_commit(self, store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+            selector: text, read_permit: ExecutionPermitV1, now_ms: i64,
+            commit_oid: text, relative_path: text) -> Result<DevHubWikiGitPageV1, text>:
+        if not _wiki_page_path_valid_v1(relative_path): return Err("wiki_invalid_request")
+        val resolved = _wiki_resolve_registered_v1(self._index, self._projects, store, selector)?
+        val project = resolved.project
+        val row = resolved.row
+        val admitted = devhub_project_authorize_v1(store, caller, project.scope, DevHubProjectOperationV1.Read, read_permit, now_ms)
+        if admitted.is_err(): return Err("wiki_denied")
+        val format = _wiki_verify_repo_v1(row)?
+        if not _wiki_oid_valid_v1(commit_oid, format): return Err("wiki_invalid_request")
+        val head = _wiki_head_commit_v1(row.bare_repository, row.target_ref, format)?
+        val anc = _wiki_git_text_v1(row.bare_repository, ["merge-base", "--is-ancestor", commit_oid, head])
+        if anc.is_err(): return Err("wiki_unavailable")
+        _wiki_read_blob_at_commit_v1(row.bare_repository, format, commit_oid, relative_path, project.scope, row)
+
+    @allow(primitive_api)  # Stage an isolated commit candidate without mutating target_ref or reading caller-supplied paths.
+    pub fn prepare_draft(self, store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+            selector: text, edit_permit: ExecutionPermitV1, now_ms: i64,
+            operation_id: text, expected_parent_oid: text, relative_path: text,
+            markdown: text, message: text) -> Result<DevHubWikiGitDraftV1, text>:
+        if not _wiki_text_valid_v1(operation_id, 128) or not _wiki_page_path_valid_v1(relative_path) or
+                message == "" or message.byte_len() > 4096 or message.contains("\0") or markdown.contains("\0"):
+            return Err("wiki_invalid_request")
+        val md_bytes = text_to_utf8_bytes(markdown)
+        if md_bytes.len() > WIKI_GIT_MAX_BLOB_BYTES: return Err("wiki_page_quota")
+        val resolved = _wiki_resolve_registered_v1(self._index, self._projects, store, selector)?
+        val project = resolved.project
+        val row = resolved.row
+        val admitted = devhub_project_authorize_v1(store, caller, project.scope, DevHubProjectOperationV1.Edit, edit_permit, now_ms)
+        if admitted.is_err(): return Err("wiki_write_denied")
+        val format = _wiki_verify_repo_v1(row)?
+        if not _wiki_oid_valid_v1(expected_parent_oid, format): return Err("wiki_invalid_request")
+        val head = _wiki_head_commit_v1(row.bare_repository, row.target_ref, format)?
+        if _wiki_git_text_v1(row.bare_repository, ["merge-base", "--is-ancestor", expected_parent_oid, head]).is_err():
+            return Err("wiki_revision_conflict")
+        if not dir_is_real_no_follow(self._scratch_parent.path): return Err("wiki_scratch_unavailable")
+        val parent_now = path_final_existing(self._scratch_parent.path)?
+        if not path_identity_same(self._scratch_parent, parent_now): return Err("wiki_scratch_unavailable")
+        val scratch = secure_temp_dir_raw(self._scratch_parent.path, "wiki-draft-")
+        if scratch == "" or not scratch.starts_with(self._scratch_parent.path + "/wiki-draft-") or not dir_is_real_no_follow(scratch):
+            return Err("wiki_scratch_unavailable")
+        val scratch_final = path_final_existing(scratch)?
+        if scratch_final.path != scratch or not path_identity_contains(self._scratch_parent, scratch_final):
+            return Err("wiki_scratch_unavailable")
+        val did = "wdr-{_wiki_draft_seq_v1}"
+        _wiki_draft_seq_v1 = _wiki_draft_seq_v1 + 1
+        if not file_write_bytes(scratch + "/.wiki-draft-owner", text_to_utf8_bytes(did + "|" + scratch)):
+            val _rm = dir_remove_all(scratch)
+            return Err("wiki_scratch_unavailable")
+        val init_res = _wiki_git_direct_v1(["init", "--bare", "--template=", "--object-format=" + format, scratch])
+        if init_res.is_err():
+            val _rm = dir_remove_all(scratch)
+            return Err("wiki_git_unavailable")
+        if not file_write_bytes(scratch + "/objects/info/alternates", text_to_utf8_bytes(row.bare_repository + "/objects\n")):
+            val _rm = dir_remove_all(scratch)
+            return Err("wiki_git_unavailable")
+        if _wiki_git_text_v1(scratch, ["cat-file", "-t", expected_parent_oid]).unwrap_or("") != "commit" or
+                _wiki_git_text_v1(scratch, ["read-tree", expected_parent_oid]).is_err():
+            val _rm = dir_remove_all(scratch)
+            return Err("wiki_git_unavailable")
+        if not file_write_bytes(scratch + "/.wiki-payload", md_bytes):
+            val _rm = dir_remove_all(scratch)
+            return Err("wiki_git_unavailable")
+        val blob_res = _wiki_git_text_v1(scratch, ["hash-object", "-w", "--no-filters", "--", scratch + "/.wiki-payload"])
+        if blob_res.is_err() or not _wiki_oid_valid_v1(blob_res.unwrap(), format):
+            val _rm = dir_remove_all(scratch)
+            return Err("wiki_git_unavailable")
+        val blob_oid = blob_res.unwrap()
+        if _wiki_git_text_v1(scratch, ["update-index", "--add", "--cacheinfo", "100644," + blob_oid + "," + relative_path]).is_err():
+            val _rm = dir_remove_all(scratch)
+            return Err("wiki_git_unavailable")
+        val tree_res = _wiki_git_text_v1(scratch, ["write-tree"])
+        if tree_res.is_err() or not _wiki_oid_valid_v1(tree_res.unwrap(), format):
+            val _rm = dir_remove_all(scratch)
+            return Err("wiki_git_unavailable")
+        val tree_oid = tree_res.unwrap()
+        val commit_res = _wiki_git_text_v1(scratch, ["-c", "user.name=DevHub Wiki", "-c", "user.email=devhub-wiki@invalid",
+            "commit-tree", tree_oid, "-p", expected_parent_oid, "-m", message])
+        if commit_res.is_err() or not _wiki_oid_valid_v1(commit_res.unwrap(), format):
+            val _rm = dir_remove_all(scratch)
+            return Err("wiki_git_unavailable")
+        val candidate_oid = commit_res.unwrap()
+        # Advertise candidate on an ephemeral scratch ref so git-upload-pack serves it without allowAnySHA1InWant.
+        if _wiki_git_text_v1(scratch, ["update-ref", "refs/wiki-draft/candidate", candidate_oid]).is_err():
+            val _rm = dir_remove_all(scratch)
+            return Err("wiki_git_unavailable")
+        val content_sha256 = _wiki_sha256_hex_v1(md_bytes)
+        val owner_key = _wiki_owner_key_v1(project.scope.realm.value, project.scope.project_id)
+        val intent_digest = _wiki_sha256_hex_v1(text_to_utf8_bytes("{owner_key}|{row.target_ref}|{expected_parent_oid}|{relative_path}|{content_sha256}|{candidate_oid}"))
+        val rec = WikiOwnedDraftRecordV1(draft_id: did, owner_key: owner_key, scratch: scratch_final,
+            operation_id: operation_id, expected_parent_oid: expected_parent_oid,
+            candidate_oid: candidate_oid, tree_oid: tree_oid, blob_oid: blob_oid,
+            relative_path: relative_path, content_sha256: content_sha256,
+            intent_digest: intent_digest, object_format: format)
+        _wiki_owned_drafts_v1.push(rec)
+        Ok(DevHubWikiGitDraftV1(draft_id: did, operation_id: operation_id, scope: project.scope,
+            repository_id: row.repository_id, wiki_owner_id: row.wiki_owner_id,
+            target_ref: row.target_ref, expected_parent_oid: expected_parent_oid,
+            candidate_oid: candidate_oid, tree_oid: tree_oid, blob_oid: blob_oid,
+            relative_path: relative_path, content_sha256: content_sha256,
+            intent_digest: intent_digest, scratch: scratch, object_format: format))
+
+    @allow(primitive_api)  # Atomically advance target_ref via CAS only if expected_parent_oid is still current.
+    pub fn publish_draft(self, store: AuthorityStoreV1, caller: AuthenticatedSessionV1,
+            draft: DevHubWikiGitDraftV1, edit_permit: ExecutionPermitV1, now_ms: i64,
+            acknowledge_intent: fn(DevHubWikiWriteIntentV1) -> Result<bool, text>) -> Result<DevHubWikiWriteOutcomeV1, text>:
+        val owner_key = _wiki_owner_key_v1(draft.scope.realm.value, draft.scope.project_id)
+        val _owned = _wiki_find_owned_draft_v1(draft, owner_key)?
+        if not self._index.contains_key(owner_key): return Err("wiki_unavailable")
+        val row = self._index[owner_key]
+        if row.repository_id != draft.repository_id or row.wiki_owner_id != draft.wiki_owner_id or
+                row.target_ref != draft.target_ref:
+            return Err("wiki_unavailable")
+        if draft.scope.policy_revision != store.policy_revision: return Err("wiki_write_denied")
+        val live_scope = DevHubProjectScopeV1(realm: draft.scope.realm, project_id: draft.scope.project_id,
+            policy_revision: store.policy_revision)
+        val admission1 = devhub_project_authorize_v1(store, caller, live_scope, DevHubProjectOperationV1.Edit, edit_permit, now_ms)
+        if admission1.is_err(): return Err("wiki_write_denied")
+        if not _wiki_canonical_dir_v1(row.bare_repository): return Err("wiki_unavailable")
+        val ledger = store.lookup_idempotent_op(draft.operation_id, draft.intent_digest)?
+        if ledger.is_some(): return Err("wiki_duplicate_operation")
+        val adm = admission1.unwrap()
+        val intent = DevHubWikiWriteIntentV1(operation_id: draft.operation_id, principal: adm.principal,
+            session_id: adm.session_id, scope: live_scope, repository_id: row.repository_id,
+            wiki_owner_id: row.wiki_owner_id, target_ref: row.target_ref,
+            expected_parent_oid: draft.expected_parent_oid, candidate_oid: draft.candidate_oid,
+            relative_path: draft.relative_path, content_sha256: draft.content_sha256,
+            intent_digest: draft.intent_digest)
+        val ack = acknowledge_intent(intent)
+        if ack.is_err() or not ack.unwrap(): return Err("wiki_durable_intent_refused")
+        # Revalidate live Edit authority immediately after acknowledgement before transferring objects.
+        if draft.scope.policy_revision != store.policy_revision: return Err("wiki_write_denied")
+        val admission2 = devhub_project_authorize_v1(store, caller, live_scope, DevHubProjectOperationV1.Edit, edit_permit, now_ms)
+        if admission2.is_err(): return Err("wiki_write_denied")
+        val format = _wiki_bare_format_v1(row.bare_repository)?
+        if format != draft.object_format: return Err("wiki_unavailable")
+        val head_before = _wiki_head_commit_v1(row.bare_repository, row.target_ref, format)?
+        if head_before != draft.expected_parent_oid:
+            return Ok(DevHubWikiWriteOutcomeV1.Conflict(current_oid: head_before, draft: draft))
+        val fetch_res = _wiki_git_text_v1(row.bare_repository, ["-c", "protocol.file.allow=always",
+            "fetch", "--no-auto-maintenance", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+            draft.scratch, "refs/wiki-draft/candidate"])
+        if fetch_res.is_err(): return Err("wiki_git_unavailable")
+        val admission3 = devhub_project_authorize_v1(store, caller, live_scope, DevHubProjectOperationV1.Edit, edit_permit, now_ms)
+        if admission3.is_err(): return Err("wiki_write_denied")
+        # Atomic compare-and-swap on the bare ref against expected_parent_oid.
+        # Bound ref-lock retry so concurrent writers see the winner's new OID rather than transient EEXIST.
+        val cas = _wiki_git_text_v1(row.bare_repository, ["-c", "core.filesRefLockTimeout=5000",
+            "update-ref", "--no-deref", row.target_ref, draft.candidate_oid, draft.expected_parent_oid])
+        if cas.is_err():
+            val actual_after = _wiki_head_commit_v1(row.bare_repository, row.target_ref, format)
+            if actual_after.is_ok() and actual_after.unwrap() != draft.expected_parent_oid:
+                return Ok(DevHubWikiWriteOutcomeV1.Conflict(current_oid: actual_after.unwrap(), draft: draft))
+            return Err("wiki_git_unavailable")
+        # update-ref CAS succeeded; even if a subsequent writer advances target_ref immediately,
+        # candidate_oid must be reachable from the current head and intact.
+        val verified = _wiki_head_commit_v1(row.bare_repository, row.target_ref, format)?
+        if verified != draft.candidate_oid:
+            if _wiki_git_text_v1(row.bare_repository, ["merge-base", "--is-ancestor", draft.candidate_oid, verified]).is_err():
+                return Err("wiki_git_unavailable")
+        val page = _wiki_read_blob_at_commit_v1(row.bare_repository, format, draft.candidate_oid,
+            draft.relative_path, live_scope, row)?
+        if page.content_sha256 != draft.content_sha256: return Err("wiki_verification_mismatch")
+        store.record_idempotent_op(draft.operation_id, draft.intent_digest, draft.candidate_oid)
+        val _cleaned = _wiki_cleanup_owned_draft_v1(draft, owner_key)
+        Ok(DevHubWikiWriteOutcomeV1.Published(receipt: DevHubWikiWriteReceiptV1(
+            operation_id: draft.operation_id, scope: live_scope,
+            repository_id: row.repository_id, wiki_owner_id: row.wiki_owner_id,
+            target_ref: row.target_ref, previous_oid: draft.expected_parent_oid,
+            commit_oid: draft.candidate_oid, relative_path: draft.relative_path,
+            content_sha256: draft.content_sha256, principal: adm.principal,
+            session_id: adm.session_id)))
+
+    @allow(primitive_api)  # Returns explicit boolean status of draft cleanup.
+    pub fn discard_draft(self, draft: DevHubWikiGitDraftV1) -> Result<bool, text>:
+        val owner_key = _wiki_owner_key_v1(draft.scope.realm.value, draft.scope.project_id)
+        _wiki_cleanup_owned_draft_v1(draft, owner_key)
+
+@allow(primitive_api)  # Operator configuration validates bare repositories and disjoint scratch parent directory.
+pub fn devhub_wiki_git_page_owner_v1(projects: DevHubProjectBindingResolverV1,
+        rows: [DevHubWikiGitRegistrationV1], scratch_parent: text) -> Result<DevHubWikiGitPageOwnerV1, text>:
+    if rows.len() > 256 or not _wiki_canonical_dir_v1(scratch_parent):
+        return Err("wiki_owner_config_invalid")
+    val scratch_final = path_final_existing(scratch_parent)?
+    var index: Dict<text, DevHubWikiGitRegistrationV1> = {}
+    var owners: Dict<text, bool> = {}
+    for row in rows:
+        if not _wiki_text_valid_v1(row.realm, 128) or not _wiki_text_valid_v1(row.project_id, 128) or
+                not _wiki_text_valid_v1(row.repository_id, 128) or not _wiki_text_valid_v1(row.wiki_owner_id, 128):
+            return Err("wiki_owner_config_invalid")
+        if not _wiki_canonical_dir_v1(row.bare_repository) or not _wiki_canonical_dir_v1(row.wiki_root) or
+                row.bare_repository == row.wiki_root:
+            return Err("wiki_owner_config_invalid")
+        val bare_final = path_final_existing(row.bare_repository)?
+        val root_final = path_final_existing(row.wiki_root)?
+        if path_identity_contains(bare_final, scratch_final) or path_identity_contains(scratch_final, bare_final) or
+                path_identity_contains(root_final, scratch_final) or path_identity_contains(scratch_final, root_final):
+            return Err("wiki_owner_scratch_overlap")
+        if not _wiki_text_valid_v1(row.target_ref, 256) or not row.target_ref.starts_with("refs/heads/"):
+            return Err("wiki_owner_config_invalid")
+        if _wiki_bare_format_v1(row.bare_repository).is_err():
+            return Err("wiki_owner_config_invalid")
+        if _wiki_git_text_v1(row.bare_repository, ["check-ref-format", row.target_ref]).is_err():
+            return Err("wiki_owner_config_invalid")
+        val key = _wiki_owner_key_v1(row.realm, row.project_id)
+        if index.contains_key(key): return Err("wiki_owner_config_duplicate")
+        for tag in ["repo:" + row.repository_id, "wiki:" + row.wiki_owner_id,
+                "root:" + row.wiki_root, "ref:" + _wiki_owner_key_v1(row.bare_repository, row.target_ref)]:
+            if owners.contains_key(tag): return Err("wiki_owner_config_duplicate")
+            owners[tag] = true
+        index[key] = row
+    Ok(DevHubWikiGitPageOwnerV1(_projects: projects, _index: index, _scratch_parent: scratch_final))

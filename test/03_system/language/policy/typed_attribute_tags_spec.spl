@@ -1,0 +1,135 @@
+"""
+## Purpose and audience
+Purpose: System-level policy verification for typed bare attribute tags, domain validation,
+target capability separation, extensible metadata allowances, and SPL-TAG-001 EasyFix migration.
+Audience: compiler, linter, and systems-programming maintainers.
+"""
+# @req: REQ-CTL-007
+# @req: REQ-CTL-008
+# @req: REQ-CTL-009
+# @req: REQ-CTL-011
+
+use std.spec
+use std.spec.step
+use compiler.common.attributes.{
+    TypeLayoutKind, parse_layout_attrs, parse_export_attrs, parse_target_attrs,
+    validate_attribute_tags, AttrTagAllowance
+}
+use compiler.frontend.parser_types.{Attribute, Expr, ExprKind}
+use compiler.common.diagnostics.span.{Span}
+use compiler.core.parser.{parse_module, parser_has_errors, parser_set_had_error}
+use compiler.semantics.lint.param_tag.{
+    check_attribute_tags_source, apply_attribute_tag_easyfix_source
+}
+
+fn _tag_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1)
+
+fn _ident_arg(name: text) -> Expr:
+    Expr(kind: ExprKind.Ident(name), span: _tag_span())
+
+fn _str_arg(s: text) -> Expr:
+    Expr(kind: ExprKind.StringLit(s, None), span: _tag_span())
+
+describe "Typed attribute tags policy scenarios":
+    it "parses bare and quoted layout and export attributes identically":
+        step("Compare LayoutAttr and ExportAttr for @repr(C) vs @repr(\"C\") and @export(C) vs @export(\"C\")")
+        # @req: REQ-CTL-007
+        val bare_layout = parse_layout_attrs([Attribute(name: "repr", args: [_ident_arg("C")], span: _tag_span())])
+        val quoted_layout = parse_layout_attrs([Attribute(name: "repr", args: [_str_arg("C")], span: _tag_span())])
+        expect(bare_layout.layout_kind == TypeLayoutKind.C).to_equal(true)
+        expect(quoted_layout.layout_kind == TypeLayoutKind.C).to_equal(true)
+        expect(bare_layout.is_preserve_order).to_equal(quoted_layout.is_preserve_order)
+        expect(bare_layout.is_packed).to_equal(quoted_layout.is_packed)
+
+        val bare_export = parse_export_attrs([
+            Attribute(name: "export", args: [
+                _ident_arg("C"),
+                Expr(kind: ExprKind.Assign(_ident_arg("name"), nil, _str_arg("c_sym")), span: _tag_span())
+            ], span: _tag_span())
+        ])
+        val quoted_export = parse_export_attrs([
+            Attribute(name: "export", args: [
+                _str_arg("C"),
+                Expr(kind: ExprKind.Assign(_ident_arg("name"), nil, _str_arg("c_sym")), span: _tag_span())
+            ], span: _tag_span())
+        ])
+        expect(bare_export.?).to_equal(true)
+        expect(quoted_export.?).to_equal(true)
+        expect(bare_export.unwrap().export_name).to_equal("c_sym")
+        expect(quoted_export.unwrap().export_name).to_equal("c_sym")
+
+        parser_set_had_error(false)
+        parse_module("@repr(C)\nstruct CPoint:\n    x: i32\n\n@export(C)\nfn mk() -> i32:\n    0\n", "bare_tags.spl")
+        expect(parser_has_errors()).to_equal(false)
+
+    it "separates closed-domain spelling mistakes from unsupported target capabilities":
+        step("Diagnose @target(avx521) as E_UNKNOWN_TAG and @target(avx512) on aarch64 as E_UNSUPPORTED_TARGET_FEATURE")
+        # @req: REQ-CTL-007
+        val ok_x86 = validate_attribute_tags(
+            [Attribute(name: "target", args: [_ident_arg("avx512")], span: _tag_span())],
+            "x86_64-unknown-linux-gnu", "debug", "moderate", []
+        )
+        expect(ok_x86.len()).to_equal(0)
+
+        val typo = validate_attribute_tags(
+            [Attribute(name: "target", args: [_ident_arg("avx521")], span: _tag_span())],
+            "x86_64-unknown-linux-gnu", "debug", "moderate", []
+        )
+        expect(typo.len()).to_equal(1)
+        expect(typo[0].code).to_equal("E_UNKNOWN_TAG")
+        expect(typo[0].suggestion).to_contain("avx512")
+
+        val wrong_arch = validate_attribute_tags(
+            [Attribute(name: "target", args: [_ident_arg("avx512")], span: _tag_span())],
+            "aarch64-unknown-linux-gnu", "debug", "moderate", []
+        )
+        expect(wrong_arch.len()).to_equal(1)
+        expect(wrong_arch[0].code).to_equal("E_UNSUPPORTED_TARGET_FEATURE")
+
+    it "governs extensible pass-through metadata across dev, release, and reliable tiers":
+        step("Emit W_UNKNOWN_TAG in dev, deny in release/reliable unless explicitly allowed, and keep free text")
+        # @req: REQ-CTL-008
+        val meta_attr = [Attribute(name: "plugin_meta", args: [_ident_arg("custom_vendor_flag")], span: _tag_span())]
+        val dev_diags = validate_attribute_tags(meta_attr, "x86_64-unknown-linux-gnu", "dev", "moderate", [])
+        expect(dev_diags.len()).to_equal(1)
+        expect(dev_diags[0].code).to_equal("W_UNKNOWN_TAG")
+        expect(dev_diags[0].severity).to_equal("warning")
+
+        val rel_diags = validate_attribute_tags(meta_attr, "x86_64-unknown-linux-gnu", "release", "reliable", [])
+        expect(rel_diags.len()).to_equal(1)
+        expect(rel_diags[0].severity).to_equal("error")
+
+        val allowed = [AttrTagAllowance(domain: "plugin_meta", member: "custom_vendor_flag")]
+        val allowed_diags = validate_attribute_tags(meta_attr, "x86_64-unknown-linux-gnu", "release", "reliable", allowed)
+        expect(allowed_diags.len()).to_equal(1)
+        expect(allowed_diags[0].code).to_equal("PASS_THROUGH_ALLOWED")
+        expect(allowed_diags[0].severity).to_equal("info")
+        expect(allowed_diags[0].preserved_opaque).to_equal(true)
+
+        val free_text = validate_attribute_tags(
+            [Attribute(name: "deprecated", args: [_str_arg("Use new_fn instead")], span: _tag_span())],
+            "x86_64-unknown-linux-gnu", "release", "reliable", []
+        )
+        expect(free_text.len()).to_equal(0)
+
+    it "detects SPL-TAG-001 quoted tags, applies safe EasyFix rewrites, and aligns sffi_lint":
+        step("Rewrite @repr(\"C\") and @export(\"C\") safely while refusing invalid quoted tags")
+        # @req: REQ-CTL-009
+        # @req: REQ-CTL-011
+        val legacy_src = "@repr(\"C\")\nstruct Header:\n    x: i64\n\n@export(\"C\", name: \"c_hdr\")\nfn hdr() -> i64:\n    0\n"
+        val findings = check_attribute_tags_source(legacy_src.split("\n"), "legacy.spl")
+        expect(findings.len()).to_equal(2)
+        expect(findings[0].code).to_equal("SPL-TAG-001")
+        expect(findings[0].has_fix).to_equal(true)
+
+        val fixed = apply_attribute_tag_easyfix_source(legacy_src, "legacy.spl")
+        expect(fixed).to_contain("@repr(C)")
+        expect(fixed).to_contain("@export(C, name: \"c_hdr\")")
+        expect(check_attribute_tags_source(fixed.split("\n"), "legacy.spl").len()).to_equal(0)
+
+        val invalid_src = "@repr(\"Bogus\")\nstruct Bad:\n    x: i64\n"
+        val invalid_hits = check_attribute_tags_source(invalid_src.split("\n"), "bad.spl")
+        expect(invalid_hits.len()).to_equal(1)
+        expect(invalid_hits[0].code).to_equal("E_UNKNOWN_TAG")
+        expect(invalid_hits[0].has_fix).to_equal(false)

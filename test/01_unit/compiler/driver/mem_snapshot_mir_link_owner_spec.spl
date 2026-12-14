@@ -1,0 +1,41 @@
+"""The final MIR-shard link worker must write SIMPLE_MEM_SNAPSHOT_FILE.
+
+Defect (2026-12-11, Linux, Stage-2 cd557fffd2fe): a 255-module
+`native-build --entry-closure --backend=llvm` with SIMPLE_MEM_SNAPSHOT_FILE
+set wrote no snapshot file at all, while hello world wrote one. Sharded
+builds finish in a link-only worker (SIMPLE_MIR_SHARD_LINK).
+`mem_snapshot_owner_v1` names that worker the sink owner, but `aot_compile`
+returns into `aot_link_mir_shards_v1` before HIR lowering -- the only place
+that ever called `mem_snapshot_begin` -- so the owner never opened the sink.
+The snapshot is evidence: it must also be finished on the failure path (that
+run ended with a link error).
+"""
+
+# @req REQ-SSPEC-COMPILER
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.driver.driver_mem_snapshot.{mem_snapshot_link_outcome_v1}
+
+fn _link_wrapper_body() -> text:
+    val src = file_read("src/compiler/80.driver/driver_aot_pipeline.spl")
+    val start = src.index_of("me aot_link_mir_shards_v1() -> CompileResult:")
+    val stop = src.index_of("me aot_link_mir_shards_inner_v1() -> CompileResult:")
+    if start < 0 or stop <= start:
+        return ""
+    src.substring(start, stop)
+
+describe "MIR-shard link worker memory snapshot ownership":
+    it "opens the owner sink before linking":
+        step("read the link-only entry point")
+        val body = _link_wrapper_body()
+        expect(body).to_contain("mem_snapshot_begin()")
+        expect(body.index_of("mem_snapshot_begin()")).to_be_less_than(body.index_of("self.aot_link_mir_shards_inner_v1()"))
+
+    it "finishes the sink on every outcome, including link failure":
+        val body = _link_wrapper_body()
+        expect(body).to_contain("mem_snapshot_finish_with_outcome(mem_snapshot_link_outcome_v1(")
+
+    it "names success and failure terminal outcomes distinctly":
+        expect(mem_snapshot_link_outcome_v1(true)).to_equal("link-complete")
+        expect(mem_snapshot_link_outcome_v1(false)).to_equal("link-failed")

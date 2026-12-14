@@ -74,35 +74,199 @@ fn _char_count(s: text) -> i32:
     """Count characters (not bytes) in s."""
     return _to_chars(s).len()
 
-fn _scan_token_style(tok: text, current_style: text) -> (text, bool):
-    """Parse all ANSI escapes in a token and return (new_active_style, had_reset).
+struct _SgrState:
+    bold: bool
+    dim: bool
+    italic: bool
+    underline: bool
+    inverse: bool
+    strikethrough: bool
+    fg: text
+    bg: text
 
-    Processes escapes left-to-right so a RESET followed by a new style
-    correctly yields the new style (not empty).
-    """
-    var style = current_style
+fn _empty_sgr_state() -> _SgrState:
+    return _SgrState(
+        bold: false,
+        dim: false,
+        italic: false,
+        underline: false,
+        inverse: false,
+        strikethrough: false,
+        fg: "",
+        bg: ""
+    )
+
+fn _sgr_int(value: text) -> i32:
+    val trimmed = value.trim()
+    if trimmed == "":
+        return -1
+    for ch in trimmed:
+        if ch < "0" or ch > "9":
+            return -1
+    return trimmed.to_int() ?? -1
+
+fn _apply_sgr_params(param_str: text, current: _SgrState) -> (_SgrState, bool):
+    if param_str == "" or param_str == "0":
+        return (_empty_sgr_state(), true)
+    val parts = param_str.split(";")
+    var bold = current.bold
+    var dim = current.dim
+    var italic = current.italic
+    var underline = current.underline
+    var inverse = current.inverse
+    var strikethrough = current.strikethrough
+    var fg = current.fg
+    var bg = current.bg
     var had_reset = false
-    val parts = tok.split("\u{001b}")
+    var i = 0
+    while i < parts.len():
+        val code = _sgr_int(parts[i])
+        if code == 0:
+            bold = false
+            dim = false
+            italic = false
+            underline = false
+            inverse = false
+            strikethrough = false
+            fg = ""
+            bg = ""
+            had_reset = true
+        elif code == 1:
+            bold = true
+        elif code == 2:
+            dim = true
+        elif code == 3:
+            italic = true
+        elif code == 4:
+            underline = true
+        elif code == 7:
+            inverse = true
+        elif code == 9:
+            strikethrough = true
+        elif code == 22:
+            bold = false
+            dim = false
+        elif code == 23:
+            italic = false
+        elif code == 24:
+            underline = false
+        elif code == 27:
+            inverse = false
+        elif code == 29:
+            strikethrough = false
+        elif (code >= 30 and code <= 37) or (code >= 90 and code <= 97):
+            fg = "{code}"
+        elif code == 39:
+            fg = ""
+        elif (code >= 40 and code <= 47) or (code >= 100 and code <= 107):
+            bg = "{code}"
+        elif code == 49:
+            bg = ""
+        elif code == 38 or code == 48:
+            if i + 1 < parts.len():
+                val sub = _sgr_int(parts[i + 1])
+                if sub == 5 and i + 2 < parts.len():
+                    val n_val = _sgr_int(parts[i + 2])
+                    if n_val >= 0:
+                        if code == 38:
+                            fg = "38;5;{n_val}"
+                        else:
+                            bg = "48;5;{n_val}"
+                    i = i + 2
+                elif sub == 2 and i + 4 < parts.len():
+                    val r_val = _sgr_int(parts[i + 2])
+                    val g_val = _sgr_int(parts[i + 3])
+                    val b_val = _sgr_int(parts[i + 4])
+                    if r_val >= 0 and g_val >= 0 and b_val >= 0:
+                        if code == 38:
+                            fg = "38;2;{r_val};{g_val};{b_val}"
+                        else:
+                            bg = "48;2;{r_val};{g_val};{b_val}"
+                    i = i + 4
+        i = i + 1
+    val next_st = _SgrState(
+        bold: bold,
+        dim: dim,
+        italic: italic,
+        underline: underline,
+        inverse: inverse,
+        strikethrough: strikethrough,
+        fg: fg,
+        bg: bg
+    )
+    return (next_st, had_reset)
+
+fn _sgr_to_ansi(st: _SgrState) -> text:
+    var parts: [text] = []
+    if st.bold:
+        parts.push("1")
+    if st.dim:
+        parts.push("2")
+    if st.italic:
+        parts.push("3")
+    if st.underline:
+        parts.push("4")
+    if st.inverse:
+        parts.push("7")
+    if st.strikethrough:
+        parts.push("9")
+    if st.fg != "":
+        parts.push(st.fg)
+    if st.bg != "":
+        parts.push(st.bg)
+    if parts.len() == 0:
+        return ""
+    val joined = parts.join(";")
+    return "\u{001b}[{joined}m"
+
+fn _parse_sgr_string(s: text, initial: _SgrState) -> (_SgrState, bool):
+    var st = initial
+    var had_reset = false
+    if s == "":
+        return (st, false)
+    val parts = s.split("\u{001b}")
     var pi = 1
     while pi < parts.len():
         val body = parts[pi]
-        if body.starts_with("[0m") or body.starts_with("[m"):
-            had_reset = true
-            style = ""
-        elif body.starts_with("["):
-            var esc = "\u{001b}["
+        if body.starts_with("["):
+            var param_str = ""
+            var final_ch = ""
             var found = false
             val cs = _to_chars(body)
             var ci = 1
             while ci < cs.len() and not found:
-                esc = "{esc}{cs[ci]}"
-                if "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".contains(cs[ci]):
+                val c = cs[ci]
+                if "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".contains(c):
+                    final_ch = c
                     found = true
+                else:
+                    param_str = "{param_str}{c}"
                 ci = ci + 1
-            if found:
-                style = esc
+            if found and final_ch == "m":
+                val (next_st, did_reset) = _apply_sgr_params(param_str, st)
+                st = next_st
+                if did_reset:
+                    had_reset = true
         pi = pi + 1
-    return (style, had_reset)
+    return (st, had_reset)
+
+fn _combine_sgr(base_sgr: text, overlay_sgr: text) -> text:
+    if base_sgr == "" and overlay_sgr == "":
+        return ""
+    val (st_base, _) = _parse_sgr_string(base_sgr, _empty_sgr_state())
+    val (st_final, _) = _parse_sgr_string(overlay_sgr, st_base)
+    return _sgr_to_ansi(st_final)
+
+fn _scan_token_style(tok: text, current_style: text) -> (text, bool):
+    """Parse all ANSI SGR escapes in a token cumulatively and return (new_active_style, had_reset).
+
+    Accumulates attributes (bold, dim, fg, bg, etc.) across consecutive SGR
+    sequences rather than overwriting the previous sequence, preserving panel
+    24-bit TrueColor backgrounds across _splice_row boundaries.
+    """
+    val (base_st, _) = _parse_sgr_string(current_style, _empty_sgr_state())
+    val (next_st, had_reset) = _parse_sgr_string(tok, base_st)
+    return (_sgr_to_ansi(next_st), had_reset)
 
 fn _visible_width(s: text) -> i32:
     """Count visible (non-ANSI) characters in s."""
@@ -163,9 +327,11 @@ fn _take_visible(s: text, max_cols: i32) -> text:
             break
     return result
 
-# =========================================================================
-# Screen Buffer
-# =========================================================================
+fn _put_glass_text(screen: Screen, row: i32, col: i32, text_content: text, style: text) -> Screen:
+    """Write text with style, emitting no RESET when style is empty (NO_COLOR safe)."""
+    if style == "":
+        return screen.put_text(row, col, text_content)
+    return screen.put_styled(row, col, text_content, style)
 
 # Row-table copy instrumentation.
 #
@@ -276,7 +442,13 @@ fn _splice_row(line: text, width: i32, col: i32, content: text) -> text:
         if not first_suffix.contains("\u{001b}["):
             suffix_restore = if style_entering_suffix == "": RESET else: style_entering_suffix
 
-    return "{prefix}{gap}{clipped_text}{suffix_restore}{suffix}{RESET}"
+    val has_ansi = (
+        after_style != "" or prefix_active != "" or style_entering_suffix != "" or
+        gap != "" or suffix_restore != "" or
+        line.contains("\u{001b}") or clipped_text.contains("\u{001b}")
+    )
+    val trailing_reset = if has_ansi: RESET else: ""
+    return "{prefix}{gap}{clipped_text}{suffix_restore}{suffix}{trailing_reset}"
 
 fn _screen_replace_row(buffer: [text], row: i32, value: text) -> [text]:
     if buffer.len() == 0:
@@ -510,6 +682,83 @@ class Screen:
             i = i + 1
         bottom = "{bottom}\u{256f}"
         s = s.put_text(row + h - 1, col, bottom)
+
+        return s
+
+    fn draw_box_styled(row: i32, col: i32, w: i32, h: i32, title: text, border_style: text, fill_style: text) -> Screen:
+        """Draw a styled box with explicit border and interior fill SGR styles."""
+        var s = self
+        if w < 2 or h < 2:
+            return s
+        val edge_sgr = _combine_sgr(fill_style, border_style)
+        val top_bar = "\u{250c}" + "\u{2500}".repeat(w - 2) + "\u{2510}"
+        s = _put_glass_text(s, row, col, top_bar, edge_sgr)
+        if title != "" and w > 4:
+            val max_t = if w > 6: w - 6 else: w - 4
+            val clipped = if _char_count(title) > max_t: _take_visible(title, max_t) else: title
+            val title_sgr = _combine_sgr(edge_sgr, BOLD)
+            s = _put_glass_text(s, row, col + 2, " {clipped} ", title_sgr)
+        var i = 1
+        while i < h - 1:
+            if fill_style != "" and w > 2:
+                s = s.put_bg(row + i, col + 1, w - 2, fill_style)
+            s = _put_glass_text(s, row + i, col, "\u{2502}", edge_sgr)
+            s = _put_glass_text(s, row + i, col + w - 1, "\u{2502}", edge_sgr)
+            i = i + 1
+        val bot_bar = "\u{2514}" + "\u{2500}".repeat(w - 2) + "\u{2518}"
+        s = _put_glass_text(s, row + h - 1, col, bot_bar, edge_sgr)
+        return s
+
+    fn draw_glass_box(row: i32, col: i32, w: i32, h: i32, title: text, top_left_style: text, bottom_right_style: text, fill_style: text, title_style: text, shadow_style: text) -> Screen:
+        """Draw a rounded Liquid Glass box with specular top-left rim, shadowed bevel, filled surface, frosted pill title, and optional drop-shadow."""
+        var s = self
+        if w < 2 or h < 2:
+            return s
+        val eff_tl = _combine_sgr(fill_style, top_left_style)
+        val eff_br = _combine_sgr(fill_style, bottom_right_style)
+        val eff_title = _combine_sgr(fill_style, title_style)
+
+        # Specular top-left corner and top highlight rim + shadowed top-right corner
+        val top_left_bar = "\u{256d}" + "\u{2500}".repeat(w - 2)
+        s = _put_glass_text(s, row, col, top_left_bar, eff_tl)
+        s = _put_glass_text(s, row, col + w - 1, "\u{256e}", eff_br)
+
+        # Frosted pill title
+        if title != "" and w > 4:
+            val max_t = if w > 6: w - 6 else: w - 4
+            val clipped = if _char_count(title) > max_t: _take_visible(title, max_t) else: title
+            s = _put_glass_text(s, row, col + 2, " {clipped} ", eff_title)
+
+        # Filled interior + specular left edge + shadowed right edge
+        var i = 1
+        while i < h - 1:
+            if fill_style != "" and w > 2:
+                s = s.put_bg(row + i, col + 1, w - 2, fill_style)
+            s = _put_glass_text(s, row + i, col, "\u{2502}", eff_tl)
+            s = _put_glass_text(s, row + i, col + w - 1, "\u{2502}", eff_br)
+            i = i + 1
+
+        # Shadowed bottom bevel: ╰───╯
+        val bot_bar = "\u{2570}" + "\u{2500}".repeat(w - 2) + "\u{256f}"
+        s = _put_glass_text(s, row + h - 1, col, bot_bar, eff_br)
+
+        # Optional 1-cell drop-shadow rim on right and bottom edges
+        if shadow_style != "":
+            var sr_off = 1
+            while sr_off < h:
+                val sr = row + sr_off
+                val sc = col + w
+                if sr >= 0 and sr < s.height and sc >= 0 and sc < s.width:
+                    s = s.put_bg(sr, sc, 1, shadow_style)
+                sr_off = sr_off + 1
+            val bot_r = row + h
+            if bot_r >= 0 and bot_r < s.height:
+                val start_c = if col + 1 < 0: 0 else: col + 1
+                val end_c_raw = col + 1 + w
+                val end_c = if end_c_raw > s.width: s.width else: end_c_raw
+                val sw = end_c - start_c
+                if sw > 0:
+                    s = s.put_bg(bot_r, start_c, sw, shadow_style)
 
         return s
 

@@ -1,0 +1,202 @@
+# @cover src/lib/common/ui/liquid_glass_optical.spl 90%
+# @cover src/os/compositor/glass_dispatch.spl 75%
+# @cover src/os/compositor/animation_controller.spl 85%
+
+use std.spec.{describe, it, expect}
+use common.ui.liquid_glass_optical.{
+    LiquidGlassOpticalConfigV2, LiquidGlassOpticalAuditV2, AdaptiveScrimSolution,
+    liquid_glass_config_dark, liquid_glass_config_light,
+    liquid_blur_region_3pass, liquid_sample_bilinear_argb,
+    liquid_solve_adaptive_scrim, liquid_wcag_contrast_milli,
+    liquid_glass_render_v2
+}
+use os.compositor.animation_controller.{
+    AnimationController, animate_window_open, animate_window_close,
+    animate_window_focus, animate_window_minimize, animate_window_restore
+}
+use os.compositor.display_backend_core.{CompositorBackend, CompositorPixelBuffer, CompositorGlassCapable}
+use os.compositor.glass_dispatch.{cap_blur_region, cap_read_pixel}
+
+class _MirrorHolder:
+    pixels: [u32]
+    damage_count: i32
+    last_damage: (i32, i32, i32, i32)
+
+class _PixelBufferAdapter:
+    holder: _MirrorHolder
+
+impl CompositorPixelBuffer for _PixelBufferAdapter:
+    fn get_pixel_buffer() -> [u32]:
+        self.holder.pixels
+
+    fn set_pixel_buffer_override(pixels: [u32]):
+        self.holder.pixels = pixels
+
+class _TestBackend:
+    w: i32
+    h: i32
+    holder: _MirrorHolder
+
+impl CompositorBackend for _TestBackend:
+    fn width() -> i32: self.w
+    fn height() -> i32: self.h
+    me clear(color: u32): pass_dn
+    me fill_rect(x: i32, y: i32, w: i32, h: i32, color: u32): pass_dn
+    me draw_text(x: i32, y: i32, text_str: text, fg: u32, bg: u32): pass_dn
+    me draw_char_8x16(x: i32, y: i32, ch: u8, fg: u32, bg: u32): pass_dn
+    me put_pixel(x: i32, y: i32, color: u32): pass_dn
+    me blit_pixels(x: i32, y: i32, w: i32, h: i32, pixels: [u32]): pass_dn
+    me present(): pass_dn
+    me present_rect(x: i32, y: i32, w: i32, h: i32): pass_dn
+    fn as_glass_capable() -> CompositorGlassCapable?: None
+    fn as_pixel_buffer() -> CompositorPixelBuffer?:
+        Some(_PixelBufferAdapter(holder: self.holder))
+    me report_damage(x: i32, y: i32, w: i32, h: i32):
+        self.holder.damage_count = self.holder.damage_count + 1
+        self.holder.last_damage = (x, y, w, h)
+
+class _NoBufBackend:
+    damage_count: i32
+
+impl CompositorBackend for _NoBufBackend:
+    fn width() -> i32: 16
+    fn height() -> i32: 16
+    me clear(color: u32): pass_dn
+    me fill_rect(x: i32, y: i32, w: i32, h: i32, color: u32): pass_dn
+    me draw_text(x: i32, y: i32, text_str: text, fg: u32, bg: u32): pass_dn
+    me draw_char_8x16(x: i32, y: i32, ch: u8, fg: u32, bg: u32): pass_dn
+    me put_pixel(x: i32, y: i32, color: u32): pass_dn
+    me blit_pixels(x: i32, y: i32, w: i32, h: i32, pixels: [u32]): pass_dn
+    me present(): pass_dn
+    me present_rect(x: i32, y: i32, w: i32, h: i32): pass_dn
+    fn as_glass_capable() -> CompositorGlassCapable?: None
+    me report_damage(x: i32, y: i32, w: i32, h: i32):
+        self.damage_count = self.damage_count + 1
+
+fn _make_split(w: i32, h: i32) -> [u32]:
+    var px: [u32] = [0xFF000000u32; w * h]
+    val mid = w / 2
+    var y = 0
+    while y < h:
+        var x = mid
+        while x < w:
+            px[y * w + x] = 0xFFFFFFFFu32
+            x = x + 1
+        y = y + 1
+    px
+
+fn _make_checker(w: i32, h: i32, cell: i32) -> [u32]:
+    var px: [u32] = [0xFF000000u32; w * h]
+    var y = 0
+    while y < h:
+        var x = 0
+        while x < w:
+            val white = (((x / cell) + (y / cell)) % 2) == 0
+            px[y * w + x] = if white: 0xFFFFFFFFu32 else: 0xFF000000u32
+            x = x + 1
+        y = y + 1
+    px
+
+describe "Optical Liquid Glass 3-pass separable blur":
+    it "preserves backdrop when radius is 0 and blurs across variable radii":
+        val split = _make_split(24, 24)
+        val r0 = liquid_blur_region_3pass(split, 24, 24, 0, 0, 24, 24, 0)
+        expect(r0[12 * 24 + 11]).to_equal(0xFF000000u32)
+
+        val r1 = liquid_blur_region_3pass(split, 24, 24, 0, 0, 24, 24, 1)
+        val seam1 = (r1[12 * 24 + 11] >> 16) & 0xFFu32
+        val far1 = (r1[12 * 24 + 4] >> 16) & 0xFFu32
+        expect(seam1 > 0u32 and seam1 < 255u32).to_equal(true)
+        expect(far1).to_equal(0u32)
+
+        val r16 = liquid_blur_region_3pass(split, 24, 24, 0, 0, 24, 24, 16)
+        val far16 = (r16[12 * 24 + 4] >> 16) & 0xFFu32
+        expect(far16).to_be_greater_than(0u32)
+
+    it "leaves pixels outside the blurred ROI untouched":
+        val split = _make_split(24, 24)
+        val partial = liquid_blur_region_3pass(split, 24, 24, 8, 8, 8, 8, 4)
+        expect(partial[0]).to_equal(0xFF000000u32)
+        expect(partial[23 * 24 + 23]).to_equal(0xFFFFFFFFu32)
+
+describe "Bilinear sampling and confined meniscus refraction":
+    it "bilinearly interpolates ARGB pixels accurately":
+        val two_by_two = [0xFF000000u32, 0xFFFFFFFFu32, 0xFF000000u32, 0xFFFFFFFFu32]
+        val mid = liquid_sample_bilinear_argb(two_by_two, 2, 2, 0.5, 0.5)
+        val mr = ((mid >> 16) & 0xFFu32).to_i32()
+        expect(mr >= 127 and mr <= 128).to_equal(true)
+
+    it "keeps interior reading zone at 0px displacement while refracting outer bevel":
+        val white_bg: [u32] = [0xFFFFFFFFu32; 64 * 64]
+        val cfg = liquid_glass_config_dark(64, 64, 8, 8, 48, 48, 4500)
+        val audit = liquid_glass_render_v2(white_bg, cfg)
+        expect(audit.interior_max_displacement_px).to_equal(0)
+        expect(audit.rim_max_displacement_px).to_be_greater_than(0)
+        expect(audit.pixels[0]).to_equal(0xFFFFFFFFu32)
+
+describe "Provable WCAG 2.1 adaptive luminance and variance scrim":
+    it "guarantees AA and AAA contrast for dark glass over pure white backdrop":
+        val white_bg: [u32] = [0xFFFFFFFFu32; 64 * 64]
+        val cfg_aa = liquid_glass_config_dark(64, 64, 8, 8, 48, 48, 4500)
+        val aud_aa = liquid_glass_render_v2(white_bg, cfg_aa)
+        expect(aud_aa.realized_min_contrast_milli >= 4500).to_equal(true)
+        expect(aud_aa.interior_max_displacement_px).to_equal(0)
+
+        val cfg_aaa = liquid_glass_config_dark(64, 64, 8, 8, 48, 48, 7000)
+        val aud_aaa = liquid_glass_render_v2(white_bg, cfg_aaa)
+        expect(aud_aaa.realized_min_contrast_milli >= 7000).to_equal(true)
+        expect(aud_aaa.applied_scrim_alpha_milli).to_be_greater_than(aud_aa.applied_scrim_alpha_milli)
+
+    it "guarantees AAA contrast for light glass over pure black backdrop":
+        val black_bg: [u32] = [0xFF000000u32; 64 * 64]
+        val cfg_aaa = liquid_glass_config_light(64, 64, 8, 8, 48, 48, 7000)
+        val aud_aaa = liquid_glass_render_v2(black_bg, cfg_aaa)
+        expect(aud_aaa.realized_min_contrast_milli >= 7000).to_equal(true)
+        expect(aud_aaa.interior_max_displacement_px).to_equal(0)
+
+    it "detects variance on high-contrast split backdrops and preserves AAA contrast":
+        val split_bg = _make_checker(64, 64, 32)
+        val cfg = liquid_glass_config_dark(64, 64, 8, 8, 48, 48, 7000)
+        val scrim = liquid_solve_adaptive_scrim(split_bg, 64, 64, 8, 8, 48, 48, cfg)
+        expect(scrim.backdrop_variance_milli).to_be_greater_than(100)
+        expect(scrim.predicted_min_contrast_milli >= 7000).to_equal(true)
+
+        val aud = liquid_glass_render_v2(split_bg, cfg)
+        expect(aud.realized_min_contrast_milli >= 7000).to_equal(true)
+        expect(aud.interior_max_displacement_px).to_equal(0)
+
+describe "Compositor glass_dispatch and AnimationController integration":
+    it "dispatches variable-radius blur and records damage while honoring NoBufferBackend":
+        var holder1 = _MirrorHolder(pixels: _make_split(24, 24), damage_count: 0, last_damage: (0, 0, 0, 0))
+        val back1 = _TestBackend(w: 24, h: 24, holder: holder1)
+        cap_blur_region(back1, 0, 0, 24, 24, 1u32)
+        expect((cap_read_pixel(back1, 4, 12) >> 16) & 0xFFu32).to_equal(0u32)
+        expect(holder1.damage_count).to_equal(1)
+
+        var holder2 = _MirrorHolder(pixels: _make_split(24, 24), damage_count: 0, last_damage: (0, 0, 0, 0))
+        val back2 = _TestBackend(w: 24, h: 24, holder: holder2)
+        cap_blur_region(back2, 0, 0, 24, 24, 16u32)
+        expect((cap_read_pixel(back2, 4, 12) >> 16) & 0xFFu32).to_be_greater_than(0u32)
+        expect(holder2.damage_count).to_equal(1)
+
+        var nb = _NoBufBackend(damage_count: 0)
+        cap_blur_region(nb, 0, 0, 24, 24, 8u32)
+        expect(nb.damage_count).to_equal(0)
+
+    it "drives viewport-aware AnimationController retarget, minimize, restore, and reduced motion":
+        var ctrl = AnimationController.with_viewport(1920.0, 1080.0, false)
+        animate_window_open(ctrl, 1u64, 320.0, 240.0)
+        ctrl.tick(0.016)
+        val mid_x = ctrl.current_value(1u64, "x")
+        ctrl.retarget(1u64, "x", 640.0)
+        expect(ctrl.current_value(1u64, "x")).to_equal(mid_x)
+
+        animate_window_minimize(ctrl, 1u64, 640.0, 240.0)
+        expect(ctrl.is_animating(1u64)).to_equal(true)
+        ctrl.tick(0.016)
+        animate_window_restore(ctrl, 1u64, 320.0, 240.0)
+        expect(ctrl.is_animating(1u64)).to_equal(true)
+
+        ctrl.set_reduced_motion(true)
+        ctrl.tick(0.016)
+        expect(ctrl.has_active()).to_equal(false)

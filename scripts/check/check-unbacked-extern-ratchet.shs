@@ -39,6 +39,16 @@
 #   sh scripts/check/check-unbacked-extern-ratchet.shs --census FILE.tsv
 #   sh scripts/check/check-unbacked-extern-ratchet.shs --generate-baseline
 #   sh scripts/check/check-unbacked-extern-ratchet.shs --selftest  # fixtures only
+#   sh scripts/check/check-unbacked-extern-ratchet.shs --target <triple>
+#
+# --target ratchets a DIFFERENT, purely static class against a per-target-OS
+# baseline (scripts/check/unbacked_extern_baseline.target-<os>.txt):
+# `c_source_target_excluded` from `extern-backing-census.shs --target` -- rt_*
+# symbols referenced from Simple whose every C definition is unavailable for
+# that target (platform #if gate, or C source-list membership) and that have
+# no Rust or pure-Simple body. It needs no binary and no nm, so it runs on any
+# host for any target. Same verdicts; a target with no baseline file is ERROR.
+# doc/08_tracking/bug/posix_gated_runtime_symbols_invisible_on_windows_2026-08-31.md §6.
 #
 # --generate-baseline is for DELIBERATE, REVIEWED baseline updates only. Do not
 # use it to make a FAIL go away: a FAIL naming new symbols means real new debt.
@@ -46,6 +56,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$root"
 
+BASELINE_SET=${BASELINE:+1}
 BASELINE="${BASELINE:-scripts/check/unbacked_extern_baseline.txt}"
 CENSUS_SH="scripts/check/extern-backing-census.shs"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT INT TERM
@@ -53,6 +64,10 @@ W=$(mktemp -d); trap 'rm -rf "$W"' EXIT INT TERM
 # --- unbacked set extraction ------------------------------------------------
 # $1 = census tsv, $2 = output symbol list
 extract_unbacked() {
+  if [ -n "${TARGET:-}" ]; then
+    awk -F'\t' 'NR>1 && $2=="c_source_target_excluded" {print $1}' "$1" | sort -u > "$2"
+    return 0
+  fi
   awk -F'\t' 'NR>1 && ($2=="GENUINELY_MISSING" || $2=="DEAD_DECLARATION") {print $1}' "$1" \
     | sort -u > "$2"
 }
@@ -66,7 +81,7 @@ read_baseline() { # $1 = baseline file, $2 = out
 }
 
 # Pure comparison. Sets EV_CHECKED / EV_NEW / EV_STALE / EV_VERDICT / EV_RC.
-# $1 = current unbacked list, $2 = baseline list.
+# $1 = current unbacked list, $2 = baseline list, $3 = target scan with evidence.
 compare() {
   cur=$1; base=$2
   comm -23 "$cur" "$base" > "$W/new.txt"
@@ -76,8 +91,13 @@ compare() {
   EV_NEW=$(wc -l < "$W/new.txt" | tr -d ' ')
   EV_STALE=$(wc -l < "$W/stale.txt" | tr -d ' ')
   if [ "$EV_CHECKED" -eq 0 ]; then
-    EV_VERDICT="ERROR — nothing was checked: 0 extern symbols compared"
-    EV_RC=2
+    if [ "${3:-0}" -eq 1 ]; then
+      EV_VERDICT="PASS — verified target census, 0 actionable C source exclusions"
+      EV_RC=0
+    else
+      EV_VERDICT="ERROR — nothing was checked: 0 extern symbols compared"
+      EV_RC=2
+    fi
     return 0
   fi
   if [ "$EV_NEW" -gt 0 ] || [ "$EV_STALE" -gt 0 ]; then
@@ -110,6 +130,7 @@ mkfixture() { # $1 = path, then class:symbol pairs
 selftest() {
   fail=0
   F="$W/st"; mkdir -p "$F"
+  st_target=${TARGET:-}; TARGET=""   # fixtures 1-4 exercise the default classes
 
   # 1. clean run must PASS
   mkfixture "$F/c1.tsv" GENUINELY_MISSING:aa DEAD_DECLARATION:bb in_deployed_binary:zz
@@ -147,23 +168,50 @@ selftest() {
     echo "selftest FIXTURE 4 (empty scan must ERROR) failed: rc=$rc [$EV_VERDICT]" >&2; fail=1
   fi
 
+  # --target reads only the actionable static class, and still ratchets.
+  mkfixture "$F/c5.tsv" c_source_target_excluded:aa target_excluded_not_actionable:bb GENUINELY_MISSING:cc
+  printf 'aa\n' > "$F/b5.txt"; read_baseline "$F/b5.txt" "$F/rb5.txt"
+  TARGET=fixture-target
+  extract_unbacked "$F/c5.tsv" "$F/u5.txt"
+  compare "$F/u5.txt" "$F/rb5.txt"; rc=$EV_RC
+  if [ "$rc" -ne 0 ] || [ "$EV_CHECKED" -ne 1 ]; then
+    echo "selftest FIXTURE 5a (target class clean must PASS on 1 symbol) failed: rc=$rc [$EV_VERDICT]" >&2; fail=1
+  fi
+  mkfixture "$F/c5b.tsv" c_source_target_excluded:aa c_source_target_excluded:newtarget
+  extract_unbacked "$F/c5b.tsv" "$F/u5b.txt"; TARGET=$st_target
+  compare "$F/u5b.txt" "$F/rb5.txt"; rc=$EV_RC
+  case "$EV_VERDICT" in *newtarget*) hit=1 ;; *) hit=0 ;; esac
+  if [ "$rc" -ne 1 ] || [ "$hit" -ne 1 ]; then
+    echo "selftest FIXTURE 5b (new target-excluded symbol must FAIL naming it) failed: rc=$rc [$EV_VERDICT]" >&2; fail=1
+  fi
+
+  # The target scanner independently enforces source and source-list floors.
+  # An empty comparison still requires evidence from a target scan.
+  compare "$F/u4.txt" "$F/rb4.txt" 1; rc=$EV_RC
+  if [ "$rc" -ne 0 ] || [ "$EV_CHECKED" -ne 0 ]; then
+    echo "selftest FIXTURE 6 (verified clean target must PASS) failed: rc=$rc [$EV_VERDICT]" >&2; fail=1
+  fi
+
   if [ "$fail" -ne 0 ]; then
     echo "ERROR — nothing was checked: selftest failed, guard is untrustworthy" >&2
     echo "ERROR — nothing was checked: selftest failed, guard is untrustworthy"
     exit 2
   fi
-  echo "selftest: 4/4 fixtures OK" >&2
+  echo "selftest: 6/6 fixtures OK" >&2
 }
 
 # --- argument parsing -------------------------------------------------------
 MODE=scan
 CENSUS=""
+TARGET=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --selftest)          MODE=selftest ;;
     --generate-baseline) MODE=generate ;;
     --census)            shift; CENSUS="${1:-}" ;;
-    --baseline)          shift; BASELINE="${1:-}" ;;
+    --baseline)          shift; BASELINE="${1:-}"; BASELINE_SET=1 ;;
+    --target)            shift; TARGET="${1:-}"
+                         [ -n "$TARGET" ] || { echo "ERROR — nothing was checked: --target needs a triple"; exit 2; } ;;
     -h|--help)           sed -n '1,50p' "$0"; exit 0 ;;
     *) echo "ERROR — nothing was checked: unknown argument '$1'"; exit 2 ;;
   esac
@@ -172,20 +220,39 @@ done
 
 selftest
 if [ "$MODE" = selftest ]; then
-  echo "PASS — 4 selftest fixture(s) checked, 0 failures"
+  echo "PASS — 6 selftest fixture(s) checked, 0 failures"
   exit 0
 fi
 
 # --- census -----------------------------------------------------------------
+if [ -n "$TARGET" ]; then
+  . "$root/scripts/check/lib/extern-census-target-excluded.shs"
+  target_os=$(census_target_os "$TARGET") || {
+    echo "ERROR — nothing was checked: unsupported --target '$TARGET'"; exit 2; }
+  [ -n "$BASELINE_SET" ] || BASELINE="scripts/check/unbacked_extern_baseline.target-$target_os.txt"
+  if [ "$MODE" != generate ] && [ ! -r "$BASELINE" ]; then
+    echo "ERROR — nothing was checked: no target baseline $BASELINE for --target $TARGET"
+    exit 2
+  fi
+fi
+
+target_scan_verified=0
 if [ -z "$CENSUS" ]; then
   CENSUS="$W/census.tsv"
   set +e
-  sh "$CENSUS_SH" "$CENSUS" 2>"$W/census.err"
+  if [ -n "$TARGET" ]; then
+    sh "$CENSUS_SH" --target "$TARGET" "$CENSUS" 2>"$W/census.err"
+  else
+    sh "$CENSUS_SH" "$CENSUS" 2>"$W/census.err"
+  fi
   census_rc=$?
   set -e
   if [ "$census_rc" -ne 0 ]; then
     echo "ERROR — nothing was checked: census failed (rc=$census_rc): $(head -1 "$W/census.err")"
     exit 2
+  fi
+  if [ -n "$TARGET" ]; then
+    target_scan_verified=1
   fi
 fi
 if [ ! -s "$CENSUS" ]; then
@@ -193,18 +260,37 @@ if [ ! -s "$CENSUS" ]; then
   exit 2
 fi
 
+# A saved target report must contain classified source rows to demonstrate
+# coverage when the actionable set is empty. A live scan checks its own floors.
+if [ -n "$TARGET" ] && [ "$target_scan_verified" -eq 0 ] && awk -F'\t' '
+  NR==1 { if ($0 != "symbol\tclass\treason\tfirst_definition_site\tgate") exit 1; next }
+  NF!=5 || $1!~/^rt_[A-Za-z0-9_]+$/ || $4!~/:([0-9]+)$/ { bad=1; next }
+  $2=="target_excluded_not_actionable" && $3~/^(gate|file_list):(rust_definition|simple_fn|unreferenced)$/ { excluded++; next }
+  $2=="c_source_target_excluded" && $3~/^(gate|file_list)$/ { next }
+  { bad=1 }
+  END { if (bad || !excluded) exit 1 }
+' "$CENSUS"; then
+  target_scan_verified=1
+fi
+
 extract_unbacked "$CENSUS" "$W/cur.txt"
 
 if [ "$MODE" = generate ]; then
   n=$(wc -l < "$W/cur.txt" | tr -d ' ')
-  if [ "$n" -eq 0 ]; then
+  if [ "$n" -eq 0 ] && [ "$target_scan_verified" -ne 1 ]; then
     echo "ERROR — nothing was checked: census yielded 0 unbacked symbols; refusing to write an empty baseline"
     exit 2
   fi
   {
+    if [ -n "$TARGET" ]; then
+      echo "# Frozen baseline of actionable C source exclusions for target OS '$target_os'."
+      echo "# Census class c_source_target_excluded (static C gates and lists, Rust and Simple alternatives)."
+      echo "# Generated by: sh scripts/check/check-unbacked-extern-ratchet.shs --target $TARGET --generate-baseline"
+    else
     echo "# Frozen baseline of UNBACKED extern symbols (Stage 3 ratchet)."
     echo "# Union of census classes GENUINELY_MISSING and DEAD_DECLARATION."
     echo "# Generated by: sh scripts/check/check-unbacked-extern-ratchet.shs --generate-baseline"
+    fi
     echo "# DELIBERATE, REVIEWED updates only — see .claude/rules/vcs.md."
     cat "$W/cur.txt"
   } > "$BASELINE"
@@ -213,6 +299,6 @@ if [ "$MODE" = generate ]; then
 fi
 
 read_baseline "$BASELINE" "$W/base.txt"
-compare "$W/cur.txt" "$W/base.txt"
+compare "$W/cur.txt" "$W/base.txt" "$target_scan_verified"
 echo "$EV_VERDICT"
 exit "$EV_RC"

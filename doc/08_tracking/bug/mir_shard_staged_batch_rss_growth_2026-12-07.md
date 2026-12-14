@@ -1,10 +1,17 @@
 # MIR shard child grows ~1 GB per staged batch: what is resident (2026-12-07)
 
-Status: FIXED for the SMF half (#15288), the record-time `.tldr` emit
-(#15285, a different change: the native-build BuildCache binds no companion
-root) and one MIR lowering allocator ("Follow-up 2"). Open: the rest of the
-lowering growth and the full-CLI worker floor. Gate hardened 2026-12-08, see
-"Follow-up".
+Status: verification-pending. Landed on release/1.0.0, none re-measured on a
+full-CLI or 260-module run: the SMF half (#15288, merge `408c76c6d6c1`), the
+record-time `.tldr` emit (#15285, merge `3b9a6c98ec77`; a different change: the
+native-build BuildCache binds no companion root), one MIR lowering allocator
+("Follow-up 2"), provider-session instrumentation (#15879, merge
+`d792a9952e51`; no behaviour change), transient raw index shrink and memtrack
+tombstone churn (#15881, merge `39e415e84871`), raw-struct children reclaim
+(#15882, merge `ba01784c83ff`; opt-in `SIMPLE_RC_RAW_GRAPH=1`, see "Follow-up 3").
+#15884 (merge `ae3747748a86`) is an alloc-scope boundary lint, a guard and not a
+fix for this peak. Open: the rest of the lowering growth and the full-CLI worker
+floor. Gate hardened 2026-12-08, see "Follow-up". Remaining verification is listed
+in "Verification pending (2026-12-10)" at the end of this file.
 
 ## Symptom
 
@@ -417,3 +424,149 @@ value.
   (`ownership_assignment_is_short`, `ownership_assignment_requires_move`);
   `retract_symbol_rows_v1` (71 MiB); the claim-loop reload text (40 MiB);
   `_ssa_collect_raw_operand_local` (32 MiB).
+
+## Follow-up 3 (2026-12-10): rc graph walks raw-struct children
+
+Status: **verification-pending** (runtime fix + C repro landed; not re-measured
+on a MIR worker).
+
+Dead end "`SIMPLE_BATCH_MIR_RECLAIM=1` reclaims 14,672 bytes" had a runtime
+cause: `core_rc_collect` (`runtime_native.c`) only followed registered heap
+nodes, so a raw struct (`MirFunction` inside `MirModule.functions`) ended the
+walk and every container behind it leaked on `rt_rc_release`.
+
+Fix: with `SIMPLE_RC_RAW_GRAPH=1`, a **persistent** raw block reached as a
+child (never as a root) is walked through its pointer map like the transient
+promote walk, counted by `rt_heap_graph_bytes`, and freed with `rt_free` after
+the lifecycle lock is dropped. Scope-owned transient raw blocks are not
+claimed. The OWNER lane reads the registry through the new
+`spl_persistent_raw_stored_v1` (`runtime_memory.c`). Opt-in because
+`global_dataset.spl` also uses `rt_rc_release` and raw structs may be aliased
+across graphs; a reclaim run must set both `SIMPLE_BATCH_MIR_RECLAIM=1` and
+`SIMPLE_RC_RAW_GRAPH=1`.
+
+Repro: `src/runtime/test/rt_rc_selfcheck.c` section (g). Before: 2 FAIL
+(graph bytes 64 instead of 168; release freed 1 of 3 objects). After: PASS on
+the OWNER lane (llvm-mingw clang 23, Windows), also under
+`-fsanitize=address`. Non-owner lane: `clang -fsyntax-only` clean.
+
+Verification step still open: rebuild the runtime archive and re-run the
+test_runner_new 260-module lane with both knobs; compare growth to the
+167/165 MiB row above and byte-compare objects.
+
+### Known limits of the raw walk (review of #15882)
+
+These are why `SIMPLE_RC_RAW_GRAPH` stays opt-in:
+
+- **(a) An integer can look like a pointer.** A word with tag 0 or 1 that
+  equals a registered persistent-raw address is treated as an edge. Tag 0 is
+  also the integer tag, so an `i64` field whose value happens to equal such an
+  address is followed, and that block is **freed**. The promote walk only
+  promotes such a block, so it was never exposed this way. Blocks allocated
+  with `rt_alloc_ptrmap` mark their scalar words and are safe;
+  `RT_PTRMAP_ALL` blocks are not. Restricting the walk to declared pointer
+  fields needs pointer maps on every MIR struct allocation. Not done here.
+- **(b) Raw blocks have no refcount.** A raw block reachable from two rc
+  roots is freed by the first release. The second release is saved only
+  because the registry lookup misses. If the address is reused in between,
+  the second release frees a live block. Validating against this needs the
+  zero-cross-module-alias Stage-3 run already required by
+  `batch_memory_reclaim_v1.spl`.
+- **(c) A foreign thread cannot free owner blocks.** On the OWNER lane,
+  `rt_free` does nothing when `rt_transient_raw_owner_thread_allows()` fails.
+  Release now checks this before unregistering: such a block stays registered
+  and live, is not freed, and is counted in `core_rc_raw_release_skipped`.
+  It is not leaked silently.
+
+## Follow-up 4 (2026-12-13): raw walk made conservative (limit (a) narrowed)
+
+Status: **verification-pending**. Both knobs stay opt-in; no default changed.
+
+- `core_rc_child_node` (`runtime_native.c`) now walks a persistent raw child
+  only when its registry entry is MAPPED, and always uses the recorded map
+  (previously the map was dropped unless `SIMPLE_TRANSIENT_PTRMAP=enforce`).
+  A declared-scalar raw word is never an edge; an unmapped block is left live
+  (leak, never wrong-free). No skip counter: this helper also serves share,
+  graph-bytes and cycle walks, so a counter there would overcount.
+- Cost: unmapped blocks are no longer reclaimed: plain `rt_alloc`,
+  all-reference structs (`rt_ptrmap_pack` stores an all-reference map as
+  unmapped), blocks over 30 words or not a multiple of 8 bytes. Struct maps
+  are only emitted under `SIMPLE_LLVM_STRUCT_PTRMAP=1`; without it the raw
+  walk reclaims nothing behind raw structs.
+- Still open in (a): array/dict/enum/closure slots carry no map, so an
+  integer there equal to a mapped raw address is still followed.
+- `scripts/release/cross-compile-platform-rc.shs` forwards
+  `SIMPLE_BATCH_MIR_RECLAIM`, `SIMPLE_RC_RAW_GRAPH`,
+  `SIMPLE_MIR_RETRACT_PROVIDER_TYPES` across `env -i` when set (selftest
+  case added). `SIMPLE_LLVM_STRUCT_PTRMAP` is not forwarded (changes objects).
+
+Repro: `rt_rc_selfcheck.c` new section (h); section (g)'s raw struct is now
+`rt_alloc_ptrmap(16, 1)`. Before: (g) PASS, (h) 4 FAIL. After: 0 failures,
+also under `-fsanitize=address`, and with `SIMPLE_TRANSIENT_PTRMAP=enforce`.
+OWNER-lane build (Windows, llvm-mingw clang 23.1.2; the capsule script
+refuses Windows):
+
+```
+clang -std=gnu11 -O1 -g -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 \
+  -Isrc/runtime -Isrc/runtime/platform src/runtime/test/rt_rc_selfcheck.c \
+  src/runtime/{runtime_native,runtime_memory,runtime_legacy_core,runtime_simd_utf8,runtime_simd_dispatch,runtime_process,runtime_process_owned,runtime_memtrack,runtime_process_tree}.c \
+  -lm -lpthread -lws2_32 -lwinhttp
+```
+
+Non-owner lane: `clang -fsyntax-only` clean only. Limit (b) aliasing and the
+default flip remain open: they need the Linux Stage-3
+zero-cross-module-alias run and the 260-module replay below.
+
+## 2026-12-10: provider-session experiment (instrumentation, no behaviour change)
+
+Goal: decide between "rebuild on identical key" and "large but built once"
+before choosing a fix for the 15.4 GiB first-claimed-module peak.
+
+Static audit (inferred, not measured):
+- Every production site seals `mir_provider_session_content_key_v1` ONCE per
+  `MirLowering` (`driver_pipeline_lowering.spl` bootstrap/direct/fallback
+  lanes) and passes the same provider list to every `lower_module` call of
+  that lane, so `ensure_provider_session_v1` (`provider_metadata.spl`) should
+  build once and hit afterwards. Lifted children copy the parent's rows and
+  key verbatim (`switch_operators_calls.spl`), so they hit too. No
+  identical-key rebuild found statically.
+- `build_provider_layout_index_v1` stores provider-wide rows once per
+  session (not per consumer); per-consumer state is only the demand sets
+  (`provider_layout_consumer_names`, `_materialized`).
+- Promotion of the session index happens only when `needs_promotion` is set
+  by a rebuild (`transient_owner.spl`).
+- So the peak is more likely "one very large index on the first module"
+  (plus first-module materialization) than a repeated rebuild. Unconfirmed.
+
+Instrumentation added: per-lowering counters `provider_session_build_count /
+hit_count / last_reason / promotion_count`, reason codes from
+`mir_provider_session_reuse_reason_v1`; the direct MIR lane emits one
+`provider_session` row per module via `mem_snapshot_record_provider_session`
+(`driver_mem_snapshot.spl`, existing SIMPLE_MEM_SNAPSHOT_FILE owner; no-op when
+disabled). Column map is documented at that function.
+
+Spec: `test/01_unit/compiler/50.mir/mir_provider_session_rebuild_count_spec.spl`
+(identical key -> 1 build + hits; empty key -> rebuild each call). NOT RUN on
+the Windows host: the deployed `bin/simple` fails to parse the current tree
+(`required_field_init_v1.spl:135`, unrelated) before any spec executes.
+
+Still needed: a Linux full-CLI replay with SIMPLE_MEM_SNAPSHOT_FILE set; if
+the first `provider_session` row shows builds=1 and later rows only hits,
+the fix target is the size of the one index, not reuse.
+
+## Verification pending (2026-12-10)
+
+Nothing in this file is "fixed" until these runs pass on Linux:
+
+1. **Linux full-CLI replay with `SIMPLE_MEM_SNAPSHOT_FILE` set**, to attribute
+   the 15.4 GiB first-claimed-module MIR peak. Read the `provider_session` rows:
+   builds=1 on the first module and hits-only afterwards means the target is the
+   size of the one provider index; repeated builds mean a rebuild on an
+   identical key.
+2. **260-module replay (test_runner_new, dynload) with
+   `SIMPLE_BATCH_MIR_RECLAIM=1 SIMPLE_RC_RAW_GRAPH=1`**, after rebuilding the
+   runtime archive. Compare growth to the 167/165 MiB row above and byte-compare
+   the objects against a run without the knobs. Both knobs must be set together;
+   the raw walk is opt-in for the limits listed under "Known limits" (a, b, c).
+   Since Follow-up 4 the compiler under test must also be built with
+   `SIMPLE_LLVM_STRUCT_PTRMAP=1`, or unmapped raw structs are not reclaimed.

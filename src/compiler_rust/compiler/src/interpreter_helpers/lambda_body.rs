@@ -37,19 +37,108 @@ pub(crate) fn eval_lambda_body(
     let _expected_target_guard = crate::interpreter::push_expected_target_type(None);
     let nodes = match body {
         Expr::DoBlock(nodes) | Expr::UnsafeBlock(nodes, _) => nodes,
-        _ => return evaluate_expr(body, env, functions, classes, enums, impl_methods),
+        _ => {
+            return match evaluate_expr(body, env, functions, classes, enums, impl_methods) {
+                Err(CompileError::ArmReturn(v)) => Ok(*v),
+                other => other,
+            };
+        }
     };
     let block = Block {
         statements: nodes.clone(),
         ..Default::default()
     };
     let (flow, last_val) =
-        crate::interpreter::block_exec::exec_block_fn(&block, env, functions, classes, enums, impl_methods)?;
+        match crate::interpreter::block_exec::exec_block_fn(&block, env, functions, classes, enums, impl_methods) {
+            Ok(pair) => pair,
+            Err(CompileError::ArmReturn(v)) => return Ok(*v),
+            Err(err) => return Err(err),
+        };
     match flow {
-        // A `return` inside a lambda body must leave the enclosing function,
-        // not silently become the body's value. Same early-return channel the
-        // if/match expression arms use (interpreter/expr/control.rs).
-        Control::Return(v) => Err(CompileError::ArmReturn(Box::new(v))),
+        // A `return` (bare or valued) inside a lambda body leaves THIS lambda,
+        // yielding its value (Nil for bare `return`) to the collection/caller,
+        // matching `exec_lambda_impl` and the Cranelift JIT.
+        // (`TryError` still propagates via `?` above.)
+        Control::Return(v) => Ok(v),
         _ => Ok(last_val.unwrap_or(Value::Nil)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simple_parser::ast::{IfStmt, Node, ReturnStmt};
+    use simple_parser::token::Span;
+
+    fn dummy_span() -> Span {
+        Span::new(0, 0, 1, 1)
+    }
+
+    fn return_node(value: Option<Expr>) -> Node {
+        Node::Return(ReturnStmt {
+            span: dummy_span(),
+            value,
+        })
+    }
+
+    #[test]
+    fn bare_return_in_lambda_body_yields_nil_not_arm_return() {
+        let mut env = Env::new();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+
+        let body = Expr::DoBlock(vec![
+            return_node(None),
+            Node::Expression(Expr::Bool(true)),
+        ]);
+        let res = eval_lambda_body(&body, &mut env, &mut functions, &mut classes, &enums, &impl_methods);
+        assert_eq!(res.expect("bare return in lambda must not escape enclosing fn"), Value::Nil);
+    }
+
+    #[test]
+    fn valued_return_in_lambda_body_yields_value_not_arm_return() {
+        let mut env = Env::new();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+
+        let body = Expr::DoBlock(vec![
+            Node::If(IfStmt {
+                span: dummy_span(),
+                is_suspend: false,
+                let_pattern: None,
+                condition: Expr::Bool(true),
+                then_block: Block {
+                    statements: vec![return_node(Some(Expr::Bool(true)))],
+                    ..Default::default()
+                },
+                elif_branches: vec![],
+                else_block: None,
+            }),
+            Node::Expression(Expr::Bool(false)),
+        ]);
+        let res = eval_lambda_body(&body, &mut env, &mut functions, &mut classes, &enums, &impl_methods);
+        assert_eq!(res.expect("valued return in lambda must return from lambda"), Value::Bool(true));
+    }
+
+    #[test]
+    fn arm_return_in_lambda_expression_yields_value_not_arm_return() {
+        let mut env = Env::new();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+
+        let body = Expr::If {
+            let_pattern: None,
+            condition: Box::new(Expr::Bool(true)),
+            then_branch: Box::new(Expr::DoBlock(vec![return_node(Some(Expr::Integer(42)))])),
+            else_branch: Some(Box::new(Expr::Integer(0))),
+        };
+        let res = eval_lambda_body(&body, &mut env, &mut functions, &mut classes, &enums, &impl_methods);
+        assert_eq!(res.expect("arm return in lambda must return from lambda"), Value::Int(42));
     }
 }

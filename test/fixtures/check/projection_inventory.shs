@@ -1,0 +1,40 @@
+#!/bin/sh
+# Exercise the actual local projection check, intercepting one listing at a time.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export REAL_FIND=$(command -v find)
+export HIT="$tmp/hit"
+cat >"$tmp/find" <<'FIND'
+#!/bin/sh
+[ "$1" = "$TARGET" ] || exec "$REAL_FIND" "$@"
+touch "$HIT"
+case "$FAULT" in
+    empty) exit 0 ;;
+    failed) "$REAL_FIND" "$@" || exit 7; exit 9 ;;
+    forbidden) "$REAL_FIND" "$@"; echo scripts/release/legacy.sh ;;
+esac
+FIND
+chmod +x "$tmp/find"
+guard=scripts/check/check-github-policy-projection.shs
+cases=0
+check() {
+    rm -f "$HIT"
+    rc=0
+    TARGET=$1 FAULT=$2 PATH="$tmp:$PATH" sh "$guard" >"$tmp/out" 2>&1 || rc=$?
+    if [ ! -f "$HIT" ] || [ "$rc" -ne "$3" ] || ! grep -F "$4" "$tmp/out" >/dev/null; then
+        cat "$tmp/out" >&2
+        echo "FAIL $1 $2 expected $3 got $rc" >&2
+        exit 1
+    fi
+    cases=$((cases + 1))
+}
+for directory in scripts/release .github; do
+    check "$directory" failed 2 'nothing was checked'
+    check "$directory" empty 2 'nothing was checked'
+done
+check scripts/release forbidden 1 'canonical .shs extension'
+sh "$guard" >"$tmp/out" || { cat "$tmp/out" >&2; exit 1; }
+grep -Eq 'PASS .*files=[1-9][0-9]* checked' "$tmp/out"
+echo "PASS — $((cases + 1)) projection inventory cases checked"

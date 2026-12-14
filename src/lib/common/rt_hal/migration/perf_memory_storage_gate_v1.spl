@@ -1,0 +1,125 @@
+# reason: statistical UCB95 thresholds, byte caps, and external OS effect metrics use explicit numeric types
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+# Dual-baseline speed/memory/storage gates & separate-artifact effect comparison.
+# Design: doc/05_design/runtime/pure_simple_runtime_startup_bootstrap_carbon_design_2026-12-10.md §4, §6
+
+pub enum ResourceGateKindV1:
+    ExecutionSpeed
+    BuildToolingSpeed
+    MemoryTree
+    DistributionStorage
+    CorrectnessReliability
+
+pub enum MetricDirectionV1:
+    LowerIsBetter
+    HigherIsBetter
+    SignedDeltaZeroBase
+
+pub enum DualBaselineGateVerdictV1:
+    Pass
+    Fail
+    Inconclusive
+    Invalidated
+
+pub struct DeterministicCapCheckV1:
+    gate: ResourceGateKindV1
+    workload: text
+    frozen_bytes: i64
+    last_accepted_bytes: i64
+    candidate_bytes: i64
+
+pub struct PairedSampleGateInputV1:
+    gate: ResourceGateKindV1
+    workload: text
+    direction: MetricDirectionV1
+    spy_enabled: bool
+    n_pairs: i64
+    ratio_vs_frozen_ucb95: f64
+    ratio_vs_last_ucb95: f64
+    p95_vs_frozen_ucb95: f64
+    p95_vs_last_ucb95: f64
+    timed_out: bool
+    omitted_work: bool
+    noisy_inconclusive: bool
+
+pub struct ExternalFsEffectV1:
+    returned_ok: bool
+    error_code: text
+    exists: bool
+    byte_size: i64
+    content_sha256: text
+    mode: i64
+    symlink_followed: bool
+    descriptor_pinned: bool
+
+pub val DUAL_BASELINE_UCB95_LIMIT: f64 = 1.0
+pub val MIN_PAIRED_SAMPLE_COUNT: i64 = 10
+
+pub fn evaluate_deterministic_cap_v1(cap: DeterministicCapCheckV1) -> DualBaselineGateVerdictV1:
+    if cap.candidate_bytes < 0 or cap.frozen_bytes < 0 or cap.last_accepted_bytes < 0:
+        return DualBaselineGateVerdictV1.Invalidated
+    if cap.candidate_bytes <= cap.frozen_bytes and cap.candidate_bytes <= cap.last_accepted_bytes:
+        return DualBaselineGateVerdictV1.Pass
+    DualBaselineGateVerdictV1.Fail
+
+pub fn evaluate_paired_gate_v1(input: PairedSampleGateInputV1) -> DualBaselineGateVerdictV1:
+    if input.spy_enabled or input.timed_out or input.omitted_work:
+        return DualBaselineGateVerdictV1.Invalidated
+    if input.n_pairs < MIN_PAIRED_SAMPLE_COUNT:
+        return DualBaselineGateVerdictV1.Invalidated
+    if input.noisy_inconclusive:
+        return DualBaselineGateVerdictV1.Inconclusive
+    val frozen_ok = input.ratio_vs_frozen_ucb95 <= DUAL_BASELINE_UCB95_LIMIT and input.p95_vs_frozen_ucb95 <= DUAL_BASELINE_UCB95_LIMIT
+    val last_ok = input.ratio_vs_last_ucb95 <= DUAL_BASELINE_UCB95_LIMIT and input.p95_vs_last_ucb95 <= DUAL_BASELINE_UCB95_LIMIT
+    if frozen_ok and last_ok:
+        return DualBaselineGateVerdictV1.Pass
+    DualBaselineGateVerdictV1.Fail
+
+pub fn evaluate_non_compensating_suite_v1(verdicts: [DualBaselineGateVerdictV1]) -> DualBaselineGateVerdictV1:
+    if verdicts.len() == 0:
+        return DualBaselineGateVerdictV1.Invalidated
+    var has_inconclusive = false
+    for v in verdicts:
+        match v:
+            case DualBaselineGateVerdictV1.Invalidated:
+                return DualBaselineGateVerdictV1.Invalidated
+            case DualBaselineGateVerdictV1.Fail:
+                return DualBaselineGateVerdictV1.Fail
+            case DualBaselineGateVerdictV1.Inconclusive:
+                has_inconclusive = true
+            case DualBaselineGateVerdictV1.Pass:
+                val _ok = true
+    if has_inconclusive:
+        return DualBaselineGateVerdictV1.Inconclusive
+    DualBaselineGateVerdictV1.Pass
+
+pub fn compare_separate_artifact_effects_v1(
+    baseline_artifact_id: text,
+    candidate_artifact_id: text,
+    baseline_effect: ExternalFsEffectV1,
+    candidate_effect: ExternalFsEffectV1,
+    expect_written_file: bool
+) -> Result<text, text>:
+    if baseline_artifact_id == "" or candidate_artifact_id == "":
+        return Err("MISSING_ARTIFACT_ID: separate artifact identities are required")
+    if baseline_artifact_id == candidate_artifact_id:
+        return Err("SEPARATE_ARTIFACTS_REQUIRED: baseline and candidate must run in separate artifacts")
+    if candidate_effect.symlink_followed:
+        return Err("NO_FOLLOW_VIOLATION: candidate followed symlink instead of enforcing O_NOFOLLOW")
+    if not candidate_effect.descriptor_pinned:
+        return Err("DESCRIPTOR_PIN_VIOLATION: candidate did not pin file descriptor")
+    if expect_written_file and candidate_effect.returned_ok and not candidate_effect.exists:
+        return Err("SILENT_NO_WRITE_DETECTED: candidate reported success without creating file on disk")
+    if baseline_effect.returned_ok != candidate_effect.returned_ok:
+        return Err("EFFECT_RETURN_MISMATCH: baseline ok={baseline_effect.returned_ok} vs candidate ok={candidate_effect.returned_ok}")
+    if baseline_effect.error_code != candidate_effect.error_code:
+        return Err("EFFECT_ERROR_MISMATCH: baseline err='{baseline_effect.error_code}' vs candidate err='{candidate_effect.error_code}'")
+    if baseline_effect.exists != candidate_effect.exists:
+        return Err("EFFECT_EXISTS_MISMATCH: baseline exists={baseline_effect.exists} vs candidate exists={candidate_effect.exists}")
+    if baseline_effect.byte_size != candidate_effect.byte_size or baseline_effect.content_sha256 != candidate_effect.content_sha256:
+        return Err("EFFECT_PAYLOAD_MISMATCH: byte_size or sha256 diverges")
+    if baseline_effect.mode != candidate_effect.mode:
+        return Err("EFFECT_MODE_MISMATCH: baseline mode={baseline_effect.mode} vs candidate mode={candidate_effect.mode}")
+    Ok("SEPARATE_ARTIFACT_EFFECTS_MATCH")

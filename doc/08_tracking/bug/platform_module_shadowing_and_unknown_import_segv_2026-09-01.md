@@ -4,8 +4,7 @@
 - **Binary:** `bin/simple` (`bin/release/.../simple.exe`), which self-identifies as
   `WARNING: this Rust-built Simple binary is a bootstrap seed only`. Not the
   pure-Simple full CLI.
-- **Status:** OPEN. Worked around, not fixed — see *Workaround normalized* below,
-  which is itself the thing that should not have to happen.
+- **Status:** FIXED (2026-12-11, Plan 4 Wave 4). Defects 2 & 3 verified earlier; Defect 1 resolved by folding `src/lib/nogc_sync_mut/platform.spl` (`target_exe_ext`/`target_lib_ext`, `host_os`, `host_arch`, `resolve_command`, `temp_dir`, `home_dir`, path re-exports) into `src/lib/nogc_sync_mut/platform/__init__.spl`, deleting `src/lib/nogc_sync_mut/platform.spl`, removing its baseline entry from `scripts/check/module_file_dir_ambiguity_baseline.txt`, and verifying `check-module-file-dir-ambiguity.shs` (`0 new, 0 stale`) plus `platform_module_unification_spec.spl` (`2/2`) and `platform_module_unification_prevention_spec.spl` (`2/2`).
 
 ## Addendum 2026-11-11 (lane ne19) — LIVE: Defects 2 & 3 verified FIXED; Defect 1 persists. No Status change.
 

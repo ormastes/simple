@@ -40,3 +40,24 @@ fn resource_stays_a_soft_keyword() {
     let module = parse("fn f():\n    var resource = 1\n    resource = resource + 1\n").expect("identifier use parses");
     assert_eq!(module.items.len(), 1);
 }
+
+#[test]
+fn pilot_resource_sffi_decls_and_visibility_parse() {
+    let module = parse(
+        "@sffi(prefix: \"rt_io_file\", invalid: -1)\npub resource File\n\n@sffi(prefix: \"rt_image\", invalid: 0)\nresource Image\n\n@sffi(prefix: \"rt_cuda_primary_ctx\", retain: rt_cuda_primary_ctx_retain, release: rt_cuda_primary_ctx_release, sharing: foreign)\nresource CudaPrimaryContext\n\n@sffi(prefix: \"rt_atomic_int\", sharing: wrapper, thread_safe: true)\nresource AtomicCounter\n",
+    )
+    .expect("all four pilot resource declarations parse");
+    assert_eq!(module.items.len(), 4);
+    let Node::Struct(file) = &module.items[0] else { panic!("expected File struct") };
+    assert_eq!(file.name, "File");
+    assert!(file.visibility.is_public());
+    let Node::Struct(counter) = &module.items[3] else { panic!("expected AtomicCounter struct") };
+    let keys: Vec<&str> = counter.attributes[0]
+        .named_args
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(keys, ["prefix", "sharing", "thread_safe"]);
+}

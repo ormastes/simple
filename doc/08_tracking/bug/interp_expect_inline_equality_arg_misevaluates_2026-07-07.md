@@ -1,5 +1,7 @@
 # Bug: `expect(a == b).to_equal(false)` mis-evaluates the inline `==` argument
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Resolved — verified 2026-11-25 (P1 ledger sweep, Windows worktree)
 
 Re-verified on the pinned tracked binary (`bin/simple.exe`, 38,403,072 B, Rust

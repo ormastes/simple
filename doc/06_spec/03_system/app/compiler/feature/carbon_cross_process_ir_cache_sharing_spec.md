@@ -6,7 +6,7 @@
 **Executable SSpec:** [carbon_cross_process_ir_cache_sharing_spec.spl](../../../../../../test/03_system/app/compiler/feature/carbon_cross_process_ir_cache_sharing_spec.spl)  
 **Helpers:** [carbon_cross_process_ir_cache_sharing_helpers.spl](../../../../../../test/03_system/app/compiler/feature/carbon_cross_process_ir_cache_sharing_helpers.spl)  
 **Qualification Gate:** [carbon_memory_qualification_gate.shs](../../../../../../test/05_perf/compiler/memory/carbon_memory_qualification_gate.shs) · [check_carbon_memory_improvement.shs](../../../../../../test/05_perf/compiler/memory/check_carbon_memory_improvement.shs)  
-**Execution Status (2026-12-08):** **PASS** (`8 total, 8 passed, 0 failed` in `128.7 s` on `x86_64-unknown-linux-gnu` via isolated Phase-1 runner; live multi-worker `FPT2`/`TLDRP1`/`.spab` `MAP_SHARED` `smaps_rollup` + `smaps` measured `84%` 8-worker PSS reduction, `16,384 KiB` `mapped_cache_kib`, `0 KiB` mapped `Private_Dirty` / `416 KiB` process-wide `Private_Dirty`, `0 ms` warm attach, `7 µs` p95 lookup, `0` leaked FDs; Stage-3 live cgroup run on the pinned Dec-6 `STAGE2_BIN` records honest `stage3_live_status: "unavailable"` with `stage3_unavailable_reason: "stage2-binary-predates-ir-shm-15560"`).
+**Execution Status (2026-12-09):** **PASS** (`8 total, 8 passed, 0 failed` in `1m43s` via release runner; live multi-worker `FPT2`/`TLDRP1`/`.spab` `MAP_SHARED` `smaps_rollup` + `smaps` measured `84%` 8-worker PSS reduction, `16,384 KiB` `mapped_cache_kib`, `0 KiB` mapped `Private_Dirty` / `416 KiB` process-wide `Private_Dirty`, `0 ms` warm attach, `7 µs` p95 lookup, `0` leaked FDs; Stage-3 live cgroup run on the pinned Dec-6 `STAGE2_BIN` records honest `stage3_live_status: "unavailable"` with `stage3_unavailable_reason: "stage2-binary-predates-ir-shm-15560"`).
 
 ---
 
@@ -36,8 +36,8 @@ rm -rf "$_tmp"
    - Project 12 provider `HirModule`s through `driver_frozen_provider_project_hir_to_fpt2_v1`, encode a 64-byte-aligned `FPT2` pack slab (`frozen_provider_fpt2_encode_pack_v1`), and publish via `file_publish_noreplace_raw`.
    - Seal a companion `TLDRP1` pack index (`tldr_pack_seal_v1`) and `.spabpack` (`flat_packed_pack_encode_v1`).
 2. **`step("Attach PersistentMappedFileViewV1 across concurrent worker processes via frozen_provider_mmap_port_live_v1")`**:
-   - Attach `FPT2` via `frozen_provider_fpt2_attach_artifact_v1` and verify `encoded_bytes.len() == 0`, `rows.len() == 0`, `format_version == 2`, `module_count == 12`, `decl_row_count == 36`, magic `FPT2`, and 64-byte SHA-256 trailer parity.
-   - Open `TLDRP1` via `tldr_pack_open_mmap_v1` (`mapped == true`, `bytes.len() == 0`), look up `pkg.mod_5`, and detach cleanly (`shm_active_map_handle_count_v1() == 0`).
+   - Attach `FPT2` via `frozen_provider_mmap_port_live_v1()` + `frozen_provider_fpt2_attach_artifact_v1` (with buffered fallback only when `driver_frozen_provider_probe_capability_v1` reports `!map_ro_capable`) and verify `encoded_bytes.len() == 0`, `rows.len() == 0`, `format_version == 2`, `module_count == 12`, `decl_row_count == 36`, magic `FPT2`, and 64-byte SHA-256 trailer parity.
+   - Open `TLDRP1` via `tldr_pack_port_live_v1()` + `tldr_pack_open_mmap_v1` (`mapped == true`, `bytes.len() == 0`), look up `pkg.mod_5`, and detach cleanly (`shm_active_map_handle_count_v1() == 0`).
    - Verify native `runtime_file_view.c` (`MAP_SHARED`) attach (`attach_ms < 150`, observed `0 ms`) and p95 mapped lookup (`lookup_p95_us < 50`, observed `7 µs`).
 
 ---
@@ -47,7 +47,7 @@ rm -rf "$_tmp"
 3. **`step("Resolve imported declarations via ImporterBindingOverlayV1 with zero body loads")`** (`shm_check_zero_body_loads_v1`):
    - Attach a 400-row (20 providers × 20 declarations) `FPT2` interface-HIR pack via `driver_frozen_provider_attach_fpt2_slab_v1`.
    - Plan non-picked imports from `TLDRP1` via `unit_tldr_open_packs_with_port_v1` and `unit_tldr_plan_with_packs_v1` (`import_hir_lowered == 0`, `summaries > 0`).
-   - Bind importer `HirModule`s via `driver_frozen_provider_bind_fpt2_importer_v1`, query struct header/field layouts via `driver_pipeline_build_fpt2_mir_port_v1` + `mir_frozen_provider_port_lookup_layout_v1` (`header_size == 16`, `field_names.len() == 2`), and assert `inline_body_loads == 0` and `replicated_rows_avoided > 100000` (`103,600` rows avoided across 260 importers).
+   - Bind importer `HirModule`s via `driver_frozen_provider_bind_fpt2_importer_v1`, query struct header/field layouts via `driver_pipeline_build_fpt2_mir_port_v1` + `mir_frozen_provider_port_lookup_layout_v1` (`header_size == 16`, `field_names.len() == 2`), verify `MirLowering.prescan_frozen_provider_modules_v1`, verify `CompilerDriver.ensure_ir_shm_configured_v1` + `pack_manifest.sdn` + `win_shm_discover_pack_files_v1`, and assert `ordinary_lookups == 2` (`expected_lookups > 0`), `inline_body_loads == 0`, and `replicated_rows_avoided > 100000` (`103,600` rows avoided across 260 importers).
 
 ---
 
@@ -62,7 +62,7 @@ rm -rf "$_tmp"
 
 ### Scenario `SCN-SHM-04` — Interleaved `ParseSessionRegistryV1` + `SPAB_PACK_V1` Ownership (`REQ-SHM-PARSE`)
 
-- Attach `SPAB_PACK_V1` onto `ParseSessionRegistryV1` (`parse_session_attach_spab_pack_view_v1`), verify a `.spabpack` lookup hit (`parse_session_lookup_spab_pack_v1`), start `task-a`, yield cleanly when `task-b` enters (`parse_session_begin_task_v1`), resume `task-a` (`parse_session_resume_task_v1`), verify `parse_session_reset_guard_v1` permits the owner, retire both tasks, and close pack views (`blocked_foreign_resets == 0`).
+- Attach `SPAB_PACK_V1` onto `ParseSessionRegistryV1` backed by `parse_session_pool_port_live_v1()` (`parse_session_attach_spab_pack_view_v1`), verify a `.spabpack` lookup hit (`parse_session_lookup_spab_pack_v1`), start `task-a`, yield cleanly when `task-b` enters (`parse_session_begin_task_v1`), resume `task-a` (`parse_session_resume_task_v1`), verify `parse_session_reset_guard_v1` permits the owner, retire both tasks, and close pack views (`blocked_foreign_resets == 0`).
 
 ---
 
@@ -111,4 +111,4 @@ rm -rf "$_tmp"
 | 100-cycle `/proc/self/fd` leak check | `0` leaks | `0` | PASS |
 | `carbon_memory_qualification_gate.shs --selftest` | PASS | PASS (`6` base + `12` SHM fixtures) | PASS |
 | Stage-3 260-mod cgroup (`--stage2` Dec-6 binary) | `<= 6144 MiB` | `null` (`stage2-binary-predates-ir-shm-15560`) | UNAVAILABLE (honest provenance) |
-| SPipe `SCN-SHM-01..08` | `8/8` PASS | `8/8` PASS (`128.7 s`) | PASS |
+| SPipe `SCN-SHM-01..08` | `8/8` PASS | `8/8` PASS (`1m43s`) | PASS |

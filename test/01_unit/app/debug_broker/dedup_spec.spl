@@ -4,7 +4,7 @@
 use std.spec.{describe, it, expect}
 use std.common.debug.contracts_v1.{debug_wire_v1}
 use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1, broker_reply_v1, reply_from_spool_timeout}
-use app.debug_broker.dedup.{AdmitV1, ledger_new, ledger_admit, ledger_record, stale_stop_check}
+use app.debug_broker.dedup.{AdmitV1, LedgerEntryV1, ledger_new, ledger_admit, ledger_record, ledger_restore, ledger_seq_of, stale_stop_check}
 use app.debug_broker.ids.{QualifiedSessionId, DaemonName}
 use app.debug_broker.state.{record_new, record_on_stop}
 
@@ -50,3 +50,19 @@ describe "debug broker request-id dedup and stale stop":
         val reply = reply_from_spool_timeout(req("req-1", 1))
         expect(reply.status == BrokerStatusV1.OutcomeUnknown).to_equal(true)
         expect(reply.request_id).to_equal("req-1")
+
+    it "restores the newest entries by recorded sequence, not by input order":
+        fn entry(id: text, seq: i64) -> LedgerEntryV1:
+            LedgerEntryV1(request_id: id, digest: "d", reply: broker_reply_v1(id, BrokerStatusV1.Ok, "", None, 0, 1, ""), seq: seq)
+        # a directory listing is alphabetical: seq order is c(1) a(2) b(3)
+        val restored = ledger_restore(2, [entry("a", 2), entry("b", 3), entry("c", 1)])
+        expect(restored.entries.len()).to_equal(2)
+        expect(restored.entries[0].request_id).to_equal("a")
+        expect(restored.entries[1].request_id).to_equal("b")
+        val all = ledger_restore(8, [entry("a", 2), entry("b", 3), entry("c", 1)])
+        expect(all.entries[0].request_id).to_equal("c")
+
+    it "numbers recorded entries in order":
+        val l1 = ledger_record(ledger_new(64), req("r-1", 1), broker_reply_v1("r-1", BrokerStatusV1.Ok, "", None, 0, 1, ""))
+        val l2 = ledger_record(l1, req("r-2", 1), broker_reply_v1("r-2", BrokerStatusV1.Ok, "", None, 0, 1, ""))
+        expect(ledger_seq_of(l2, "r-1") < ledger_seq_of(l2, "r-2")).to_equal(true)

@@ -473,33 +473,41 @@ if ! command -v jq >/dev/null 2>&1; then
     exit 1
 fi
 
-if [ ! -s "$SPL_WINIT_LIB" ] || [ "$ROOT_DIR/src/runtime/spl_winit/src/lib.rs" -nt "$SPL_WINIT_LIB" ]; then
+provider_state() {
+    sh "$ROOT_DIR/scripts/check/check-wm-provider-freshness.shs" "$@" || {
+        emit_failure host-provider-source-inventory-failed "$snapshot_hook" "$capture_hook" "$input_hook" >&2
+        return 2
+    }
+}
+winit_state=$(provider_state "$SPL_WINIT_LIB" -- src/runtime/spl_winit/src) || exit 2
+if [ "$winit_state" != current ]; then
     if ! sh scripts/build/build_spl_winit.shs >"$BUILD_DIR/build-spl-winit.log" 2>&1; then
         emit_failure spl-winit-bridge-build-failed "$snapshot_hook" "$capture_hook" "$input_hook"
         exit 1
     fi
 fi
-if [ ! -s "$SIMPLE_RUNTIME_DYLIB" ] || [ ! -s "$SIMPLE_RUNTIME_C_DYLIB" ] || \
-    find src/runtime src/compiler_rust/runtime src/compiler_rust/common/src/runtime_symbols.rs \
-        -type f -newer "$SIMPLE_RUNTIME_DYLIB" -print -quit | grep -q .; then
+runtime_state=$(provider_state "$SIMPLE_RUNTIME_DYLIB" "$SIMPLE_RUNTIME_C_DYLIB" -- \
+    src/runtime src/compiler_rust/runtime src/compiler_rust/common/src/runtime_symbols.rs) || exit 2
+if [ "$runtime_state" != current ]; then
     if ! sh scripts/build/build_simple_runtime_sffi.shs >"$BUILD_DIR/build-simple-runtime-sffi.log" 2>&1; then
         emit_failure host-runtime-provider-build-failed "$snapshot_hook" "$capture_hook" "$input_hook"
         exit 1
     fi
 fi
-if [ ! -s "$SIMPLE_RUNTIME_SQLITE_DYLIB" ] || \
-    [ "$ROOT_DIR/src/runtime/runtime_sqlite.c" -nt "$SIMPLE_RUNTIME_SQLITE_DYLIB" ]; then
+sqlite_state=$(provider_state "$SIMPLE_RUNTIME_SQLITE_DYLIB" -- "$ROOT_DIR/src/runtime/runtime_sqlite.c") || exit 2
+if [ "$sqlite_state" != current ]; then
     if ! sh scripts/build/build_simple_runtime_sqlite_sffi.shs >"$BUILD_DIR/build-simple-runtime-sqlite-sffi.log" 2>&1; then
         emit_failure host-sqlite-provider-build-failed "$snapshot_hook" "$capture_hook" "$input_hook"
         exit 1
     fi
 fi
-if [ "$HTTPS_PROVIDER_REQUIRED" = true ] && \
-    { [ ! -s "$SIMPLE_RUNTIME_HTTPS_DYLIB" ] || \
-      find "$ROOT_DIR/src/runtime/runtime_https_openssl_core.c" \
-          "$ROOT_DIR/src/runtime/runtime.h" \
-          "$ROOT_DIR/scripts/build/build_simple_runtime_https_openssl_sffi.shs" \
-          -newer "$SIMPLE_RUNTIME_HTTPS_DYLIB" -print -quit | grep -q .; }; then
+https_state=current
+if [ "$HTTPS_PROVIDER_REQUIRED" = true ]; then
+    https_state=$(provider_state "$SIMPLE_RUNTIME_HTTPS_DYLIB" -- \
+        "$ROOT_DIR/src/runtime/runtime_https_openssl_core.c" "$ROOT_DIR/src/runtime/runtime.h" \
+        "$ROOT_DIR/scripts/build/build_simple_runtime_https_openssl_sffi.shs") || exit 2
+fi
+if [ "$https_state" != current ]; then
     if ! sh scripts/build/build_simple_runtime_https_openssl_sffi.shs >"$BUILD_DIR/build-simple-runtime-https-sffi.log" 2>&1; then
         emit_failure host-https-provider-build-failed "$snapshot_hook" "$capture_hook" "$input_hook"
         exit 1
@@ -534,13 +542,17 @@ if [ "$HTTPS_PROVIDER_REQUIRED" = true ]; then
     EXTERNAL_PROVIDERS="$SIMPLE_RUNTIME_HTTPS_DYLIB:$EXTERNAL_PROVIDERS"
 fi
 
+native_state=current
 if [ -n "${HOSTED_WM_ARTIFACT:-}" ]; then
     if [ ! -x "$NATIVE_BIN" ]; then
         emit_failure cached-production-artifact-missing "$snapshot_hook" "$capture_hook" "$input_hook"
         exit 1
     fi
-elif [ ! -x "$NATIVE_BIN" ] || find src/os/hosted src/os/compositor src/lib/common/ui src/lib/gc_async_mut \
-    -type f -name '*.spl' -newer "$NATIVE_BIN" -print -quit | grep -q .; then
+else
+    native_state=$(provider_state --simple "$NATIVE_BIN" -- src/os/hosted src/os/compositor src/lib/common/ui src/lib/gc_async_mut) || exit 2
+    [ -x "$NATIVE_BIN" ] || native_state=rebuild
+fi
+if [ "$native_state" != current ]; then
     if ! SIMPLE_NO_STUB_FALLBACK=1 \
         SIMPLE_LINK_OBJECTS="$EXTERNAL_PROVIDERS" \
         SIMPLE_LIB="$ROOT_DIR/src" "$SIMPLE_BIN" native-build \

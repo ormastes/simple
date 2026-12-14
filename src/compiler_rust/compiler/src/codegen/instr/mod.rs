@@ -59,6 +59,8 @@ pub mod enum_union;
 pub mod extern_classes;
 pub mod fields;
 pub mod helpers;
+pub(crate) mod pinned_text;
+pub(crate) mod pinned_float;
 pub mod interpreter;
 pub mod memory;
 pub mod methods;
@@ -167,6 +169,22 @@ pub struct InstrContext<'a, M: Module> {
     /// the lambdas this function creates whose signature crosses a float, which
     /// an indirect call of that exact signature may enter through their raw body.
     pub float_closure_creates: &'a [closures_structs::FloatClosureCreate],
+    /// `closures_structs::closure_release_plan(func)`, computed once per
+    /// function (todo 1124): which f64 boxes an indirect call may free.
+    pub closure_release_plan: &'a closures_structs::ClosureReleasePlan,
+    /// Todo 1124: an indirect call whose `any` result is only read by the
+    /// `UnboxFloat` after it records, under its dest, the `i8` flag "the
+    /// callee answered a fresh box"; that `UnboxFloat` frees the box.
+    pub closure_result_release: &'a mut HashMap<VReg, cranelift_codegen::ir::Value>,
+    /// Todo 1124: per closure of `closure_release_plan.dead_closures`, the
+    /// `rt_closure_unscoped` answer taken at its creation; the block-end
+    /// release is guarded by it.
+    pub pinned_text: &'a mut pinned_text::FreshSlices,
+    /// A private scalar snapshot succeeded. Keep its source and success flag
+    /// until block end, when all allowed source writes have executed.
+    pub reader_sources: &'a mut HashMap<VReg, (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)>,
+    pub pinned_float: &'a mut pinned_float::FreshArguments,
+    pub closure_create_unscoped: &'a mut HashMap<VReg, cranelift_codegen::ir::Value>,
     /// Reverse map: VReg → local_index, for VRegs produced by Load from a local.
     /// Used by push codegen to store the new array pointer back to the local Variable.
     pub vreg_from_local: &'a mut HashMap<VReg, usize>,
@@ -235,6 +253,10 @@ pub struct InstrContext<'a, M: Module> {
     /// at the top of the entry block the first time a back-edge safepoint is
     /// compiled; `None` until then. See `calls::compile_jit_safepoint`.
     pub pool_worker_flag: &'a mut Option<cranelift_codegen::ir::Value>,
+    /// Countdown variable for strided AOT `rt_pool_safepoint` polling,
+    /// initialized in the entry block so tight loops do not emit an external
+    /// call on every back-edge.
+    pub aot_safepoint_var: Option<cranelift_frontend::Variable>,
     /// Mangled function name → declared parameter count for cross-module free functions.
     pub fn_arities: &'a std::sync::Arc<std::collections::HashMap<String, usize>>,
     /// Unqualified/raw symbols colliding across multiple modules in a native project.
@@ -377,6 +399,12 @@ impl<'a, M: Module> InstrContext<'a, M> {
             extra_var_base: 1000,
             implicit_param_slots: crate::codegen::shared::implicit_local_param_slots(func),
             float_closure_creates: &[],
+            closure_release_plan: Box::leak(Box::new(closures_structs::ClosureReleasePlan::default())),
+            closure_result_release: Box::leak(Box::new(HashMap::new())),
+            pinned_text: Box::leak(Box::default()),
+            reader_sources: Box::leak(Box::new(HashMap::new())),
+            pinned_float: Box::leak(Box::default()),
+            closure_create_unscoped: Box::leak(Box::new(HashMap::new())),
             vreg_from_local,
             func,
             entry_block,
@@ -394,6 +422,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             nil_tainted,
             nil_tainted_locals,
             pool_worker_flag: Box::leak(Box::new(None)),
+            aot_safepoint_var: None,
             fn_arities,
             ambiguous_names,
             enum_defs,
@@ -600,7 +629,19 @@ pub fn compile_instruction<M: Module>(
                 let func_ref = ctx.module.declare_func_in_func(boxed_id, builder.func);
                 let addr = builder.ins().func_addr(types::I64, func_ref);
                 let count = builder.ins().iconst(types::I32, 0);
-                let closure = helpers::call_runtime_2(ctx, builder, "rt_closure_new", addr, count);
+                let facts = ctx.func.lambda_boundary_facts.get(global_name.as_str());
+                let facts_word = facts.map_or(0, crate::mir::LambdaBoundaryFacts::encode);
+                let text_word = facts.map_or(0, |f| f.borrowed_text_word);
+                let closure = if text_word != 0 {
+                    let word = builder.ins().iconst(types::I64, i64::from(text_word));
+                    crate::codegen::closure_abi::ClosureOp::CreateTextBorrow.emit(ctx, builder, &[addr, count, word])
+                } else {
+                    crate::codegen::closure_abi::ClosureOp::Create.emit(ctx, builder, &[addr, count])
+                };
+                if facts_word != 0 {
+                    let word = builder.ins().iconst(types::I64, facts_word);
+                    helpers::call_runtime_2(ctx, builder, "rt_closure_set_boundary_facts", closure, word);
+                }
                 ctx.vreg_values.insert(*dest, closure);
             } else if let Some(&func_id) = ctx.func_ids.get(global_name) {
                 // A declared function with no `$boxed` entry: an `extern fn`
@@ -736,7 +777,22 @@ pub fn compile_instruction<M: Module>(
             } else {
                 None
             };
+            if let (Some(value), [source, start, end, step]) = (dest, args.as_slice()) {
+                if target.name() == "rt_slice_text_bytes" && ctx.pinned_text.contains(*value) {
+                    let args = [ctx.get_vreg(source)?, ctx.get_vreg(start)?, ctx.get_vreg(end)?, ctx.get_vreg(step)?];
+                    let fresh = pinned_text::call(ctx, builder, "rt_string_slice_fresh", &args);
+                    let unscoped = pinned_text::call(ctx, builder, "rt_string_unscoped", &[fresh]);
+                    ctx.pinned_text.record(*value, unscoped);
+                    ctx.vreg_values.insert(*value, fresh);
+                    return Ok(());
+                }
+            }
             compile_call(ctx, builder, dest, target, args)?;
+            if let [arg] = args.as_slice() {
+                if let Some(token) = ctx.pinned_float.take_result(*arg) {
+                    helpers::call_runtime_1(ctx, builder, "rt_float_release_fresh", token);
+                }
+            }
             pointers::writeback_extern_out_slots(ctx, builder, args);
             if let (Some(is_nil), Some(dest_reg)) = (nil_flag, dest.as_ref()) {
                 if let Some(&numeric) = ctx.vreg_values.get(dest_reg) {
@@ -1645,6 +1701,10 @@ pub fn compile_instruction<M: Module>(
                 val = builder.ins().bitcast(types::F64, MemFlags::new(), val);
             }
             let boxed = helpers::call_runtime_1(ctx, builder, "rt_value_float", val);
+            if ctx.pinned_float.is_fresh(*dest) {
+                let token = helpers::call_runtime_1(ctx, builder, "rt_float_unscoped_token", boxed);
+                ctx.pinned_float.record(*dest, token);
+            }
             ctx.vreg_values.insert(*dest, boxed);
         }
 
@@ -1733,6 +1793,13 @@ pub fn compile_instruction<M: Module>(
             // Bug: doc/08_tracking/bug/native_dict_f64_get_nil_sentinel_collides_with_stored_3_2026-08-17.md
             let nil_f = builder.ins().f64const(f64::from_bits(3));
             let unboxed = builder.ins().select(is_nil, nil_f, unboxed);
+            // Todo 1124: this decode is the only reader of a closure call's
+            // result, and the callee answered a box nothing else holds.
+            if let Some(fresh) = ctx.closure_result_release.remove(value) {
+                if builder.func.dfg.value_type(val) == types::I64 {
+                    closures_structs::emit_release_if(ctx, builder, fresh, val);
+                }
+            }
             ctx.vreg_values.insert(*dest, unboxed);
         }
     }

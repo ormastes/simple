@@ -1,0 +1,90 @@
+# Unit specification for driver_hir_forbids_written_any (Bug #408)
+#
+# Verifies the CompileMode x AssuranceStrictness gate in 80.driver HIR lowering:
+# - Interpret mode keeps written `Any` allowed/non-fatal across assurance levels
+# - Non-interpret modes (`Aot`, `Jit`, `SmfExec`, `Check`) forbid written `Any`
+#   outside `unsafe(capabilities: [type_erasure])` at Robust/Critical strictness
+#   and emit `[W-ANY-COMPILE-001]` warnings at Moderate/Strict strictness so legacy
+#   pre-ratchet callers keep compiling.
+
+use std.spec
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.common.assurance.policy.{policy_for_profile_name}
+use compiler.common.driver_compile_options.{CompileOptions}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_hir_pipeline_lowering.{
+    driver_hir_forbids_written_any,
+    driver_hir_is_written_any_warning_v1
+}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+fn make_ctx(mode: CompileMode, profile: text) -> CompileContext:
+    var opts = CompileOptions.default()
+    opts.mode = mode
+    var ctx = CompileContext.create(opts)
+    ctx.assurance_policy = policy_for_profile_name(profile)
+    ctx
+
+fn count_lowering_written_any(source: text, forbid: bool) -> (i64, i64):
+    val ast = parse_full_frontend(source, "forbid_any_test.spl", "forbid_any_test.spl", Logger(level: 0))
+    var lowering = HirLowering.with_filename("forbid_any_test.spl")
+    lowering.forbid_written_any = forbid
+    val _hir = lowering.lower_module(ast)
+    var errors = 0
+    var warnings = 0
+    var idx = 0
+    while idx < lowering.lowering_error_count():
+        val msg = lowering.lowering_error_message_at(idx, "forbid_any_test.spl")
+        if msg.contains("[E-ANY-COMPILE-001]"):
+            errors = errors + 1
+        if driver_hir_is_written_any_warning_v1(msg):
+            warnings = warnings + 1
+        idx = idx + 1
+    (errors, warnings)
+
+describe "driver_hir_forbids_written_any":
+    it "gates non-interpret builds on Robust/Critical assurance strictness":
+        expect(driver_hir_forbids_written_any(make_ctx(CompileMode.Interpret, "moderate"))).to_equal(false)
+        expect(driver_hir_forbids_written_any(make_ctx(CompileMode.Interpret, "robust"))).to_equal(false)
+        expect(driver_hir_forbids_written_any(make_ctx(CompileMode.Interpret, "critical"))).to_equal(false)
+
+        expect(driver_hir_forbids_written_any(make_ctx(CompileMode.Aot, "moderate"))).to_equal(false)
+        expect(driver_hir_forbids_written_any(make_ctx(CompileMode.Aot, "strict"))).to_equal(false)
+        expect(driver_hir_forbids_written_any(make_ctx(CompileMode.Aot, "robust"))).to_equal(true)
+        expect(driver_hir_forbids_written_any(make_ctx(CompileMode.Aot, "critical"))).to_equal(true)
+
+        expect(driver_hir_forbids_written_any(make_ctx(CompileMode.Jit, "moderate"))).to_equal(false)
+        expect(driver_hir_forbids_written_any(make_ctx(CompileMode.Jit, "robust"))).to_equal(true)
+        expect(driver_hir_forbids_written_any(make_ctx(CompileMode.SmfExec, "robust"))).to_equal(true)
+        expect(driver_hir_forbids_written_any(make_ctx(CompileMode.Check, "critical"))).to_equal(true)
+
+    it "identifies [W-ANY-COMPILE-001] warning diagnostics cleanly":
+        expect(driver_hir_is_written_any_warning_v1("[W-ANY-COMPILE-001] written Any")).to_equal(true)
+        expect(driver_hir_is_written_any_warning_v1("[E-ANY-COMPILE-001] written Any")).to_equal(false)
+
+    it "emits warning vs hard error in HIR lowering according to driver gate and allows type_erasure unsafe":
+        val sample = "fn f(x: Any) -> i64:\n    val y: Any = x\n    0\n"
+        val authorized = "fn g() -> i64:\n    unsafe(capabilities: [type_erasure]):\n        val z: Any = 1\n        0\n"
+
+        val moderate_forbid = driver_hir_forbids_written_any(make_ctx(CompileMode.Aot, "moderate"))
+        val moderate_counts = count_lowering_written_any(sample, moderate_forbid)
+        expect(moderate_counts.0).to_equal(0)
+        expect(moderate_counts.1).to_equal(2)
+
+        val robust_forbid = driver_hir_forbids_written_any(make_ctx(CompileMode.Aot, "robust"))
+        val robust_counts = count_lowering_written_any(sample, robust_forbid)
+        expect(robust_counts.0).to_equal(2)
+        expect(robust_counts.1).to_equal(0)
+
+        val authorized_counts = count_lowering_written_any(authorized, robust_forbid)
+        expect(authorized_counts.0).to_equal(0)
+        expect(authorized_counts.1).to_equal(0)
+
+    it "stays wired at all 5 HIR lowering entrypoints in driver_hir_pipeline_lowering.spl":
+        val src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        val call_count = src.split("forbid_written_any = driver_hir_forbids_written_any(").len() - 1
+        expect(call_count).to_equal(5)

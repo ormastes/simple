@@ -1,0 +1,81 @@
+# Offline Linux input generator and result checker for the release CLI.
+# All identifiers and endpoint references are fixture values.
+use std.io_runtime.get_args
+use std.nogc_sync_mut.io.file_ops.file_read_regular_no_follow_bounded
+use std.common.contracts.container.execution_v2.*
+use std.common.crypto.sha256.sha256_text
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.common.sdn.strict_v1.sdn_parse_strict_v1
+use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
+use std.nogc_async_mut.container.providers.linux.engine_policy_v1.*
+use std.nogc_async_mut.container.providers.linux.request_v1.*
+use std.nogc_async_mut.container.providers.linux.request_codec_v1.*
+
+fn scope() -> ContainerHostScopeV2:
+    ContainerHostScopeV2(physical_host_id: "fixture-physical", service_scope_id: "fixture-service",
+        boot_id: "fixture-boot", provider_generation: 4, native_machine_id: "fixture-machine",
+        continuity_mode: "native-boot-incarnation-v1", continuity_id: "fixture-boot")
+
+fn policy_wire() -> Result<text, text>:
+    linux_oci_engine_policy_encode_v1(LinuxOciEnginePolicyV1(mode: "trusted-local-admin-v1",
+        executable_path: "/usr/bin/podman", expected_uid: 1000, expected_graph_root: "/candidate/graph",
+        expected_run_root: "/candidate/run", expected_storage_driver: "overlay"))
+
+fn candidate_wire() -> Result<text, text>:
+    val scoped = container_host_scope_bytes_v2(scope())?
+    val policy = policy_wire()?
+    val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(1), "kind": SdnValue.String("container-plan-candidate-context"),
+        "backend": SdnValue.String("linux-podman"), "scope": SdnValue.String(scoped), "providerPolicy": SdnValue.String(policy)}
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)))
+
+fn request_wire() -> Result<text, text>:
+    val request = LinuxOciRequestV1(pod_uid: "fixture-job", attempt: 1, operation_id: "launch",
+        image: "fixture-image", bundle_path: "", command: ["/opt/simple/bin/simple", "orchestrator"],
+        args: [], timeout_ms: 1000, cpu_limit_millis: 1000, memory_limit_bytes: 1048576,
+        pid_limit: 64, network_policy: "bridge", filesystem_policy: "read-only")
+    linux_oci_retained_request_encode_v1(request)
+
+fn required_text(fields: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    if not fields.contains_key(key): return Err("missing " + key)
+    match fields[key]:
+        case SdnValue.String(value): Ok(value)
+        case _: Err("expected text for " + key)
+
+fn check_reply(path: text, endpoint: text) -> Result<text, text>:
+    val output = file_read_regular_no_follow_bounded(path, 4194304)?
+    val parsed = sdn_parse_strict_v1(output, SdnStrictLimitsV1(max_source_bytes: 4194304,
+        max_depth: 8, max_nodes: 8192, max_rows: 0, max_cells: 0, max_columns: 2048))
+    if parsed.is_err(): return Err("invalid reply")
+    val fields = match parsed.unwrap().value:
+        case SdnValue.Dict(values): values
+        case _: return Err("expected reply object")
+    if fields.len() != 12 or fields["version"] != SdnValue.Int(1) or required_text(fields, "kind")? != "container-plan-candidate-preparation" or required_text(fields, "backend")? != "linux-podman": return Err("reply identity")
+    if fields["signingRequired"] != SdnValue.Bool(true) or fields["admissionRequired"] != SdnValue.Bool(true) or fields["ownerVerified"] != SdnValue.Bool(false) or fields["executionAuthorized"] != SdnValue.Bool(false): return Err("unexpected authority")
+    val wire = required_text(fields, "execution")?
+    val execution = container_execution_request_decode_v2(wire)?
+    if container_execution_request_encode_v2(execution)? != wire or execution.plan.backend != "linux-podman" or execution.plan.physical_host_id != scope().physical_host_id or execution.plan.provider_generation != 4: return Err("execution identity")
+    val expected_scope = scope()
+    if execution.plan.boot_id != expected_scope.boot_id or execution.plan.service_scope_id != expected_scope.service_scope_id or execution.plan.native_machine_id != expected_scope.native_machine_id or execution.plan.continuity_id != expected_scope.continuity_id or execution.plan.continuity_mode != expected_scope.continuity_mode: return Err("scope binding")
+    if execution.plan.workload_uid != "fixture-job" or execution.plan.attempt != 1 or execution.plan.operation_id != "launch": return Err("plan operation")
+    if required_text(fields, "candidateContextDigest")? != sha256_text(candidate_wire()? + "\n") or required_text(fields, "providerPolicyDigest")? != sha256_text(policy_wire()?): return Err("candidate binding")
+    if required_text(fields, "planDigest")? != container_execution_plan_digest_v2(execution.plan)? or required_text(fields, "requestDigest")? != execution.plan.request_digest: return Err("plan binding")
+    val request = linux_oci_retained_request_decode_v1(execution.request_bytes)?
+    if linux_oci_retained_request_encode_v1(request)? != execution.request_bytes or linux_oci_request_digest_v1(request)? != execution.plan.request_digest: return Err("request binding")
+    if request.pod_uid != "fixture-job" or request.image != "fixture-image" or request.attempt != 1 or not execution.request_bytes.contains(endpoint) or not execution.request_bytes.contains("SIMPLE_SERVERS_SDN"): return Err("workload projection")
+    Ok("PASS canonical candidate and projected request, digest binding and no execution authority")
+
+fn main() -> i64:
+    val args = get_args()
+    val mode = args[args.len() - 1]
+    var output: Result<text, text> = Err("expected candidate, request or <reply> <endpoint> check")
+    if mode == "candidate": output = candidate_wire()
+    elif mode == "request": output = request_wire()
+    elif mode == "check" and args.len() >= 4: output = check_reply(args[args.len() - 3], args[args.len() - 2])
+    match output:
+        case Ok(value):
+            print value
+            0
+        case Err(reason):
+            print reason
+            1

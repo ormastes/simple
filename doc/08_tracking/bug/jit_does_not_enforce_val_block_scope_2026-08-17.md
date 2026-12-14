@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is
 bookkeeping from in-file evidence, not a re-run of the repro. Re-open with a
 fresh dated repro if the symptom returns.
 
-**Status:** OPEN (P1)
+**Status:** FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P1)
 **Filed:** 2026-08-17
 **Component:** JIT scope handling
 **Class:** engine divergence — the same source is an error in one engine and silently succeeds in the other

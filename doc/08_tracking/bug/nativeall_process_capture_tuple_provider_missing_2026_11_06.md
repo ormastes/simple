@@ -1,5 +1,7 @@
 # Native-all lacks the unbounded process result-block provider
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 Canonical ID: `nativeall_process_capture_tuple_provider_missing_2026_11_06`.
 Severity: P1. Status: source repair implemented; awaiting-verification;
 caller diagnostic FAIL; six-cycle cap reached. The bug is not marked fixed.

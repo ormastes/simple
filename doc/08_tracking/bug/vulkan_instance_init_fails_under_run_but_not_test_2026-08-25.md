@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN. **Binary:** `bin/simple` = Rust seed (`bin/release/x86_64-unknown-linux-gnu/simple`).
+**Status:** FIXED (2026-12-09 on Linux aarch64 NVIDIA GB10 — `_vk_provider_candidates()` in `src/lib/nogc_sync_mut/gpu/engine2d/sffi_vulkan.spl` now probes parent-relative `../build/providers/` through `../../../../build/providers/`, and `rt_vulkan_wait_fence` in `src/runtime/providers/vulkan/vulkan_runtime_provider_v1.c` retires completed non-blocking submissions; verified `(cd examples/08_gpu/backends/vulkan && ../../../../bin/local/simple run ../svmg_hello.spl)` -> `ok records=1 exit=3`, `sffi_vulkan_provider_candidates_spec.spl` PASS, `vulkan_vm_executor_conformance_spec.spl` 2/2 PASS). **Binary:** `bin/simple` = Rust seed (`bin/release/x86_64-unknown-linux-gnu/simple`).
 **Host:** Linux, 2x NVIDIA (RTX A6000, TITAN RTX), `vulkaninfo` reports both at Vulkan 1.4.312.
 
 ## Symptom

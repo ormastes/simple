@@ -460,7 +460,7 @@ The QEMU adapter launches `qemu-system-riscv32` or `qemu-system-riscv64` and
 connects via GDB-MI for execution control:
 
 ```simple:skip
-use std.nogc_sync_mut.debug.remote.exec.adapter_qemu_rv32.{QemuRv32Adapter}
+use app.debug.nogc_sync_mut.remote.exec.adapter_qemu_rv32.{QemuRv32Adapter}
 use std.nogc_sync_mut.debug.remote.exec.adapter_qemu_rv64.{QemuRv64Adapter}
 
 # Check availability
@@ -480,7 +480,7 @@ Prerequisites:
 The GHDL adapter connects to a running GHDL simulation with a GDB remote stub:
 
 ```simple:skip
-use std.nogc_sync_mut.debug.remote.exec.adapter_ghdl_rv32.{GhdlRv32Adapter}
+use app.debug.nogc_sync_mut.remote.exec.adapter_ghdl_rv32.{GhdlRv32Adapter}
 
 # Connects to GHDL simulation via GDB remote protocol
 ```

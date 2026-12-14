@@ -814,3 +814,51 @@ the rerun set. Status: fix-implemented-verification-pending.
   - `src/os/compositor/compositor_engine2d.spl`: added early return in `Engine2dCompositorBackend.draw_text` when `text_str.len() == 0` so empty text draws cannot dispatch empty vector-font batches.
 - **Host specs:** Added `test/01_unit/os/compositor/host_compositor_empty_batch_guard_spec.spl` (`5 total, 5 passed, 0 failed`) and re-ran `wm_coverage_closure_spec.spl` (`12/12`), `host_compositor_core_coverage_closure_spec.spl` (`12/12`), `compositor_engine2d_surface_spec.spl` (`10/10`).
 - **Waiting-for:** macOS hardware verification on an admitted self-hosted compiler with real Vulkan/MoltenVK / Metal `MTLDevice` vector-font execution and live frame capture.
+
+## 2026-12-09 Apple M4 Metal Native & Interpreter Check
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`), `libspl_metal.dylib` (`07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), `tmp/w3_metal_native_verify` (`4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`).
+- **Native Metal font proof (`./tmp/w3_metal_native_verify`):** `[3a] ordered_font c1=true c3=true sub=true src=device_readback len=6144 nonbg=544 mismatches=0` (`FAILURES=0` across 3 runs).
+- **Spec pair (`SIMPLE_EXECUTION_MODE=interpret` on prebuilt `bc6068dd8e4f4866`):**
+  - `reproducer=test/01_unit/lib/gpu/engine2d/font_empty_batch_fail_closed_spec.spl`: first 2 empty-batch examples `ok`; example 3 hit `unbound extern function: rt_simd_engine2d_neon_hits`.
+  - `prevention=test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_metal_font_spec.spl`: `starts atlas state invalidated` & `invalidates the Metal atlas owner` `ok`; HIR interpreter failed on by-value `[u8]` mutation (`_font_pack_i32_le`) and `cache_identity_generation` (`font_renderer.spl:4444`).
+- **Disposition:** Metal ordered font path verified natively on Apple M4 (`[3a]`); Vulkan/MoltenVK vector-font native fault & prebuilt interpreter bindings remain open (`wait-verify`).
+
+## 2026-12-09 Apple M4 SFNT Bungee Native Probe & MoltenVK Host Check
+
+- **Host / Vulkan ICD:** MoltenVK `1.4.1` and `vulkan-loader` `1.4.350.1` present at `/opt/homebrew/Cellar/` and `/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json`.
+- **SFNT Bungee Native Probe (`test/02_integration/rendering/sfnt_glyf_bungee_native_probe.spl`):**
+  - Updated line `159` combining `gravecmb` (`U+0300` at `100 px`) expected height from `22` to `23` to match commit `3c959f7b2726`'s `_gray_frame` baseline-row anchoring (`floor(74.9)=74 .. ceil(96.5)=97 -> 23`, while `'B'` remains `62x72`, `4464` pixels).
+  - Native binary `tmp/sfnt_glyf_bungee_native_probe` (`c55062c968dfdae959bb00fa555cad19cfd29058e5af3491d2f68a9b6e195add`, `0.55s`, `12353536` B maxrss): **`sfnt_glyf_bungee_native_status=pass width=62 height=72 pixels=4464`** (`EXIT=0`).
+- **Native `font_empty_batch_fail_closed_spec.spl` check:** native-build failed in Dec 7 MIR lowering with pre-existing `unresolved method call: to_equal` / `to_be` runtime-fallback on `describe` lambda assertions (`2/2` empty-batch examples passed in interpreter before `rt_simd_engine2d_neon_hits` unbound).
+- **Recommended DB Status:** keep `open` / `wait-verify` until live MoltenVK Vulkan-2D vector-font batch execution is separately exercised.
+
+## 2026-12-12 MoltenVK native-device run (seed-interpreted) — still wait-verify
+
+Same approach as PR #16338. Host: macOS arm64, Apple M4. Device: **MoltenVK 1.4.1
+(Vulkan-on-Metal), not a native Vulkan driver**, via
+`VK_ICD_FILENAMES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json`. Runner:
+vulkan-featured Rust seed `build/cargo-browser-bugs/release/simple`
+(sha256 `ef063a4cbe14250d43488eb7121efdec6c5d00a96c473f27585e7ab8547d4835`, 154 `rt_vulkan*` exports) at tree `e6b52a66ac70dd3e9d2c1a3e05656470f287b18a`
+(origin/release/1.0.0). The Simple code is **interpreted by the seed**; only the
+Vulkan/MoltenVK calls are native.
+
+| spec | rc | result |
+|---|---|---|
+| `test/01_unit/lib/gpu/engine2d/vulkan_font_empty_batch_native_probe_spec.spl` (new) | 0 | 4/4 |
+| `test/01_unit/lib/gpu/engine2d/font_empty_batch_fail_closed_spec.spl` | 0 | 5/5 (cpu backend — prevention only) |
+| `test/01_unit/os/compositor/host_compositor_empty_batch_guard_spec.spl` | 0 | 5/5 (software backend — prevention only) |
+
+Probe evidence (backend=vulkan, no fault):
+- empty batch -> `false`, skip `empty-quads`, attempts `[nothing-to-draw:empty-quads]`, 0 backend dispatches; zero-area batch -> `zero-area-quads`; `draw_text("")` -> 0 dispatches; framebuffer unchanged (`device_readback`, 192 px, handle 1).
+- drawable 1-quad batch -> target `vulkan`, attempts `[vulkan:queued-packed-font-batch]`, `device_readback` 192 px, p0 changed 0xff000000 -> 0xffffffff.
+- real vector-font text "A" at 24 pt / 300 DPI after an empty draw -> drew=true, target `vulkan`, `device_readback` 19200 px, lit pixels 0 -> 450.
+- `Engine2dCompositorBackend` on vulkan: empty-title taskbar + `draw_text("")` no fault; subsequent "A" changes the frame.
+
+Not covered (remaining criterion, unchanged in kind): acceptance item 8 — a
+compiled native binary from an admitted self-hosted macOS compiler running the
+trusted harness + live capture. The original fault was in a compiled binary; this
+run proves the guards and the MoltenVK device path under the seed interpreter only.
+The deployed `bin/release/aarch64-apple-darwin-macho/simple` has 0 `rt_vulkan*`
+exports (falls back to cpu) and hits unbound externs `rt_array_free` /
+`rt_simd_engine2d_neon_hits` under `run`; `test` there truncates child capture.

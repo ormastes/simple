@@ -130,10 +130,14 @@ fn exec_lambda_impl(
             // lambda call, yielding the returned value as the call's result — it
             // must not escape further as an error. See `CompileError::BlockReturn`.
             Err(CompileError::BlockReturn(value)) => Ok(value),
+            Err(CompileError::ArmReturn(value)) => Ok(*value),
             other => other,
         }
     } else {
-        evaluate_expr(body, &mut local_env, functions, classes, enums, impl_methods)
+        match evaluate_expr(body, &mut local_env, functions, classes, enums, impl_methods) {
+            Err(CompileError::ArmReturn(value)) => Ok(*value),
+            other => other,
+        }
     };
     drop(_lambda_expected_guard);
     drop(_lambda_return_guard);

@@ -1,6 +1,6 @@
 # SimpleOS Toolchain Deployment/Desktop Boot Blockers
 
-Status: OPEN
+Status: OPEN (guest/OS/hardware tail R1-R6; compiler-owned B-HOST-CLI resolved 2026-12-13)
 
 Owner plan:
 `doc/03_plan/os/simpleos/hw_qemu/x86_64_native_hello_world_plan.md`.
@@ -9,7 +9,7 @@ Owner plan:
 
 | ID | Owner location | Exact gap | Unblock condition |
 |---|---|---|---|
-| B-HOST-CLI | `src/compiler/50.mir/mir_lowering_types.spl:414`; detail: `stage3_post_file_copy_exit139_2026-08-14.md` | GDB proves `maybe_copy_array_value` crashes in aggregate-argument `remember_local_hir_type`; scalar-ID metadata-copy repair is focused-green, but Stage 3/4 remain unadmitted | Resume the retained Stage 3 cache once with the material repair; on admission run Stage 4 plus essential-tools smoke |
+| ~~B-HOST-CLI~~ RESOLVED | `src/compiler/50.mir/mir_lowering_types.spl` (`copy_local_hir_type_metadata`); detail: `stage3_post_file_copy_exit139_2026-08-14.md` | Fixed by a906e4717fb (scalar-ID metadata copy); admitted pure-Simple P4 `rc-1.0.0-rc.72` (source cfee5deb, contains the fix) exists and runs | Done - see "Resolution 2026-12-13" below |
 | B-TARGET-SIMPLE | `scripts/os/simpleos-native-build.shs:1` | No fresh target payload built by an admitted pure-Simple Stage 4 CLI | Strict build produces target-native static ELF and provenance receipt with fallback disabled |
 | B-GUEST-LLD | `src/os/port/llvm/build.spl:1` | No genuine guest-static x86_64 SimpleOS `ld.lld` in this worktree | Pinned-fork build produces a validated static target ELF and dependency/hash receipts |
 | B-IMAGE | `src/os/installer/image_builder.spl:1` | No versioned embedded component manifest plus external image admission receipt | Image builder emits both non-self-referential records and validates every canonical alias byte-for-byte |
@@ -104,6 +104,51 @@ must not drive the current resume command.
   arrays. Stage 3/4 are still unadmitted. The next permitted action is one
   materially changed cache-preserving Stage 3 resume after the dedicated
   Stage-4 owner releases canonical bootstrap resources.
+
+## Resolution 2026-12-13 (compiler-owned part)
+
+- Root cause of B-HOST-CLI: the Stage-2 native ABI corrupted a `HirType`
+  aggregate passed as a method argument from `maybe_copy_array_value` into
+  `remember_local_hir_type` (SIGSEGV on `eval_binop` statement 1). Fix
+  a906e4717fb (2026-08-16) added scalar-ID
+  `MirLowering.copy_local_hir_type_metadata(source_id, destination_id)` that
+  copies the aggregate only inside the owner's aligned arrays; it now backs 15
+  MIR copy sites (let/array copy, match arms, unwrap, trait conversion, array
+  concat).
+- Admission evidence: GitHub prerelease `rc-1.0.0-rc.72` ships an admitted
+  pure-Simple Phase-4 CLI built from cfee5deb (fix present, verified with
+  `git show cfee5deb:src/compiler/50.mir/mir_lowering_types.spl`). Local copy
+  `bin/release/x86_64-pc-windows-gnu/simple.exe` sha256
+  `fa360e85c385cf73235801ac8fc5763ebc194a3a14e9e253e75b505b47c95da4`,
+  `--version` -> `Simple v1.0.0-rc.1`, compiles/runs a hello program. The self-
+  hosted chain therefore passed the former `remember_local_hir_type` frontier.
+- Regression (Verify TC): `test/01_unit/compiler/scalar_metadata_copy_spec.spl` was stale
+  (asserted `== nil` and an old `resource_states[...]` line that no longer
+  exist, so it could only fail); refreshed to the current helper contract and
+  extended with a caller-site scenario (2/2 PASS via bootstrap seed runner; not
+  self-host closure authority).
+- Acceptance SSpec + Manual: `test/03_system/os/simpleos_toolchain_host_cli_metadata_copy_acceptance_spec.spl`
+  (3/3 PASS via bootstrap seed runner) and mirrored scenario manual
+  `doc/06_spec/03_system/os/simpleos_toolchain_host_cli_metadata_copy_acceptance_spec.md`
+  prove the aligned-array scalar-ID copy behavior, verify the production MIR
+  boundary, and assert that guest/OS qualification blockers R1-R6 stay tracked
+  and fail-closed.
+- Native compiler repro (`TODO-BG3`): `test/fixtures/native_scalar_metadata_copy/main.spl`
+  and `scripts/check/check-native-scalar-metadata-copy.shs` are retained for
+  Stage-2/P4 native verification.
+
+## Remaining tracked items (NOT compiler-owned; not faked)
+
+| Item | Blocker | Resume condition |
+|---|---|---|
+| R1 | B-TARGET-SIMPLE | Strict `scripts/os/simpleos-native-build.shs` run with the admitted P4 CLI produces a target static ELF + provenance receipt (fallback disabled) |
+| R2 | B-GUEST-LLD | Pinned-fork guest-static x86_64 SimpleOS `ld.lld` with dependency/hash receipts |
+| R3 | B-IMAGE | Image builder emits embedded component manifest + external admission receipt |
+| R4 | B-DESKTOP-LIVE | One OVMF/GRUB QEMU run binding desktop, framebuffer, in-guest compile/run receipt (heavy lock required) |
+| R5 | B-SPEC | Run `test/03_system/os/simpleos_toolchain_deployment_desktop_boot_spec.spl` + docgen against R1-R4 receipts; no source-only PASS |
+| R6 | B-PHYSICAL | Named board, by-id media, live serial/SSH transcript |
+
+Close this umbrella only when R1-R6 have real receipts.
 
 ## Triage 2026-09-13
 

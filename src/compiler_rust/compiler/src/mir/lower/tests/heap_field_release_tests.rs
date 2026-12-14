@@ -166,7 +166,7 @@ fn counts_in(mir: &MirModule, function: &str) -> (usize, usize, usize) {
             .count()
     };
     let drops = insts()
-        .filter(|i| matches!(i, MirInst::Drop { ty, .. } if *ty == TypeId::STRING))
+        .filter(|i| crate::mir::string_release_owner::released_string(i).is_some())
         .count();
     (calls("rt_free"), calls("rt_array_free"), drops)
 }

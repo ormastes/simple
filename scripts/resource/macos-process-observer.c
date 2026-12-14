@@ -235,17 +235,40 @@ static int progress(int root, int identity_only) {
         const struct kinfo_proc *p = rows + i;
         if ((!selected[i] && p->kp_eproc.e_pgid != rows[root_index].kp_eproc.e_pgid) ||
             p->kp_proc.p_pid <= 0 || p->kp_proc.p_stat == SZOMB) continue;
+        unsigned long long start_sec = (unsigned long long)p->kp_proc.p_starttime.tv_sec;
+        unsigned long long start_usec = (unsigned long long)p->kp_proc.p_starttime.tv_usec;
         struct proc_taskinfo task;
         struct proc_bsdinfo after;
         errno = 0;
         int n = proc_pidinfo(p->kp_proc.p_pid, PROC_PIDTASKINFO, 0, &task, sizeof(task));
         if (!n && errno == ESRCH) continue;
-        if (n != sizeof(task)) { free(selected); free(rows); return 89; }
+        if (n != sizeof(task)) {
+            if ((errno == EPERM || errno == EACCES)) {
+                struct denial_context ctx = {
+                    .pid = p->kp_proc.p_pid, .sec = start_sec, .usec = start_usec
+                };
+                if (observer_denial_proves_gone(denial_probe, denial_wait, &ctx) || !selected[i])
+                    continue;
+            }
+            free(selected); free(rows); return 89;
+        }
         errno = 0;
         n = proc_pidinfo(p->kp_proc.p_pid, PROC_PIDTBSDINFO, 0, &after, sizeof(after));
         if (!n && errno == ESRCH) continue;
-        if (n != sizeof(after) || after.pbi_start_tvsec != (uint64_t)p->kp_proc.p_starttime.tv_sec ||
+        if (n != sizeof(after)) {
+            if ((errno == EPERM || errno == EACCES)) {
+                struct denial_context ctx = {
+                    .pid = p->kp_proc.p_pid, .sec = start_sec, .usec = start_usec
+                };
+                if (observer_denial_proves_gone(denial_probe, denial_wait, &ctx) || !selected[i])
+                    continue;
+            }
+            free(selected); free(rows); return 89;
+        }
+        if (after.pbi_status == SZOMB) continue;
+        if (after.pbi_start_tvsec != (uint64_t)p->kp_proc.p_starttime.tv_sec ||
             after.pbi_start_tvusec != (uint64_t)p->kp_proc.p_starttime.tv_usec) {
+            if (i != root_index) continue;
             free(selected); free(rows); return 89;
         }
         char name[sizeof(p->kp_proc.p_comm) + 1];

@@ -1,5 +1,7 @@
 # Engine2D Read Pixels Provenance Gap
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — Fixed: readback provenance is typed at the Engine2D backend boundary
 
 - **measured** (grep of current source): the "Minimal Fix" landed, under the name `Engine2DReadback` rather than `Engine2DReadbackResult`. `fn read_pixels_with_source() -> Engine2DReadback` is declared on the backend trait (`src/lib/gc_async_mut/gpu/engine2d/backend.spl:104`) and implemented across backends — baremetal, directx, intel, cpu, cuda, among others.

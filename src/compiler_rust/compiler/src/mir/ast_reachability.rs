@@ -174,7 +174,28 @@ pub fn retain_reachable_ast_functions_naming(
     entry: &Path,
     names: &HashSet<String>,
 ) -> Option<((usize, usize), bool)> {
-    let (keep, taken, named) = reachable_items(items, entry, names)?;
+    let (counts, matched) = retain_reachable_ast_functions_impl(items, entry, names, true)?;
+    Some((counts, !matched.is_empty()))
+}
+
+/// Like [`retain_reachable_ast_functions_naming`], returning the exact subset
+/// of `names` named by any kept item so selective `use lazy` reload (#916)
+/// can promote only the imports whose names are referenced.
+pub fn retain_reachable_ast_functions_matching(
+    items: &mut Vec<Node>,
+    entry: &Path,
+    names: &HashSet<String>,
+) -> Option<((usize, usize), HashSet<String>)> {
+    retain_reachable_ast_functions_impl(items, entry, names, false)
+}
+
+fn retain_reachable_ast_functions_impl(
+    items: &mut Vec<Node>,
+    entry: &Path,
+    names: &HashSet<String>,
+    stop_on_first_match: bool,
+) -> Option<((usize, usize), HashSet<String>)> {
+    let (keep, taken, matched) = reachable_items(items, entry, names, stop_on_first_match)?;
     let n_items = items.len();
     let before = n_items + taken.len();
     let mut kept_methods = 0;
@@ -200,17 +221,30 @@ pub fn retain_reachable_ast_functions_naming(
         idx += 1;
         keep[idx - 1]
     });
-    Some(((before, items.len() + kept_methods), named))
+    Some(((before, items.len() + kept_methods), matched))
+}
+
+fn is_import_metadata_node(node: &Node) -> bool {
+    match node {
+        Node::UseStmt(_) => true,
+        Node::Const(c) => {
+            c.name.starts_with(crate::interpreter::FLATTEN_IMPORT_BINDING_MARKER_PREFIX)
+                || c.name.starts_with(crate::interpreter::FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX)
+                || c.name.starts_with(crate::interpreter::FLATTEN_GLOBAL_OWNER_MARKER_PREFIX)
+        }
+        _ => false,
+    }
 }
 
 /// The worklist: which free items and candidate methods (taken out of their
-/// containers and returned) are reachable, and whether a reachable item other
-/// than a `use` statement names a word (or a `.`/`:` part of one) in `names`.
+/// containers and returned) are reachable, and which names in `names` are
+/// referenced by any reachable item other than a `use` statement.
 fn reachable_items(
     items: &mut Vec<Node>,
     entry: &Path,
     names: &HashSet<String>,
-) -> Option<(Vec<bool>, Vec<TakenMethod>, bool)> {
+    stop_on_first_match: bool,
+) -> Option<(Vec<bool>, Vec<TakenMethod>, HashSet<String>)> {
     if !items.iter().any(|n| matches!(n, Node::Function(f) if f.name == "main")) {
         return None;
     }
@@ -246,19 +280,29 @@ fn reachable_items(
     }
     let mut work: Vec<usize> = (0..keep.len()).filter(|&i| keep[i]).collect();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut named = false;
+    let mut matched: HashSet<String> = HashSet::new();
     while let Some(i) = work.pop() {
+        if i < n_items && is_import_metadata_node(&items[i]) {
+            continue;
+        }
         let text = if i < n_items {
             format!("{:?}", items[i])
         } else {
             format!("{:?}", taken[i - n_items].method)
         };
-        let check = !named && !names.is_empty() && !(i < n_items && matches!(items[i], Node::UseStmt(_)));
+        let check = !(stop_on_first_match && !matched.is_empty()) && !names.is_empty();
         let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ':');
         for quoted in quoted_strings(&text) {
             for word in quoted.split(|c: char| !is_word(c)).filter(|w| !w.is_empty()) {
-                if check && std::iter::once(word).chain(word.split(['.', ':'])).any(|part| names.contains(part)) {
-                    named = true;
+                if check {
+                    for part in std::iter::once(word).chain(word.split(['.', ':'])) {
+                        if let Some(hit) = names.get(part) {
+                            matched.insert(hit.clone());
+                            if stop_on_first_match {
+                                break;
+                            }
+                        }
+                    }
                 }
                 if seen.contains(word) {
                     continue;
@@ -279,7 +323,7 @@ fn reachable_items(
             }
         }
     }
-    Some((keep, taken, named))
+    Some((keep, taken, matched))
 }
 
 #[cfg(test)]

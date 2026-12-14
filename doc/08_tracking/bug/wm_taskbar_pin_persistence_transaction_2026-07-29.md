@@ -62,3 +62,12 @@ persistence evidence remains blocked as the status line records.
 - `test/01_unit/os/desktop/shell_taskbar_pin_spec.spl`: 3/3 PASS (11s, `--mode=interpreter`)
 - `test/01_unit/os/wm_bf10/bf10_wm_pin_and_evidence_gates_spec.spl`: 4/4 PASS (12s, `--mode=interpreter`)
 - Pending: live native SimpleOS VFS/FAT32 reboot persistence verification.
+
+
+## 2026-12-09 Verification Addendum (`W7-9`)
+
+- **Status:** remains `wait-verify`
+- **Host specs verified (`--mode=interpreter --no-session-daemon --sequential`):**
+  - `test/01_unit/os/desktop/shell_taskbar_pin_spec.spl`: `3 passed, 0 failed` (`outcome=OK`)
+  - `test/01_unit/os/wm_bf10/bf10_wm_pin_and_evidence_gates_spec.spl`: `4 passed, 0 failed` (`outcome=OK`)
+- Transactional rollback, empty `app_id` guard, and 64-pin cap verified in `src/os/desktop/_DesktopShell/shell_workspace_methods.spl`; live native SimpleOS VFS/FAT32 reboot persistence verification remains pending.

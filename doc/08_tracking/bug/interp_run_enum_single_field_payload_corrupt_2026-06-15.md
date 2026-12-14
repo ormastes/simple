@@ -1,5 +1,7 @@
 # Bug: `bin/simple run` corrupts single-field enum payload values
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — does not reproduce: single-field enum payload extracts correctly
 - **measured** — `enum E: A(n: i64) / B`; `E.A(65)` matched via `case A(n) => print(n)`
   under `bin/simple run` (Rust seed v1.0.0-rc.1, Windows) prints `65`, not the filed

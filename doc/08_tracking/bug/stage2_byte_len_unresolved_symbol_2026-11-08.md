@@ -43,3 +43,12 @@ with a seed rebuilt from the fix.
 - Dec-5 seed specs (`--mode=interpreter`): `text_byte_len_jit_boxing_spec.spl` (`3/3`), `mcp_entry_byte_len_shapes_spec.spl` (`1/1`)
 - Stage-3 LLVM `native-build` combined probe (`p_combined.spl` with typed `text` `.byte_len()`): `BUILD_RC=0`, `PASS combined_a1_v4` (`RUN_RC=0`)
 - Remaining (`wait-verify`): full Stage-2 relink (`bootstrap_main.spl`) with rebuilt seed.
+
+## Verification Update (2026-12-09 ARM64 Linux `bugs-6` @ `ad8a6ed4c56`)
+
+- Specs (`bin/local/simple --mode=interpreter`):
+  - `test/01_unit/compiler/50.mir/byte_at_untyped_call_to_i64_spec.spl` (240s timeout): **11 total, 11 passed, 0 failed**.
+  - `test/01_unit/compiler/50.mir/mcp_entry_byte_len_shapes_spec.spl`: **1 total, 1 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/lib/text/text_byte_len_jit_boxing_spec.spl` with `SIMPLE_BIN=/home/yoon/dev/simple/bin/local/simple`: **3 total, 3 passed, 0 failed** (fails 1/3 if `SIMPLE_BIN` is unset in a worktree lacking `bin/simple`, or against `simple-runtime` which has no `run` command).
+- Stage-3 ARM64 Linux LLVM `native-build` (`bin/simple` `f900ca27a82`) `"héllo→l".byte_len()` probe: `LLVM_BUILD_RC=0`, `bl=10`, `LLVM_RUN_RC=0`.
+- `cargo test --features llvm` skipped (`llvm-config` not installed on this host). Remains `fix-implemented-verification-pending` pending full Stage-2 relink (`bootstrap_main.spl`).

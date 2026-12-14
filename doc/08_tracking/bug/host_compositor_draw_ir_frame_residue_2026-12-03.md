@@ -158,3 +158,7 @@ Both Draw IR lanes of the spec within a quarter content frame per frame, at
   - `test/01_unit/lib/gc_async_mut/ui/gui_content_renderer_spec.spl`: **7 total, 7 passed, 0 failed** (`outcome=OK`).
   - `test/05_perf/memory/host_compositor_gui_frame_memory_spec.spl`: `--mode=interpreter` -> `outcome=ERROR declared>=3 executed=0 passed=0 failed=0`; `SIMPLE_JIT_SPEC_ENTRY=1 simple run` -> timed out at 50s (`exit 124`).
 - **Status:** Remains `open` because Part 2 (~612 KB/frame per-draw scratch across shadow/glass/text/root/content) and live 50-frame JIT/Vulkan verification in `host_compositor_gui_frame_memory_spec.spl` cannot pass on the Dec 5 seed here.
+
+## 2026-12-09 GB10 Linux Wave 1 Update
+- Fixed `mutex.spl` cross-module visibility/exports and `interpreter_native.spl` `_native_js_err_msg` HIR JIT de-opt so `host_compositor_gui_frame_memory_spec.spl` starts under `SIMPLE_JIT_SPEC_ENTRY=1` without failing at module load.
+- Still open: `host_compositor_gui_frame_memory_spec.spl` timed out at 90s on the shared host (web showcase transitive `Pair.key` HIR JIT fallback + Part 2 per-draw scratch remains open).

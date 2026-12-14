@@ -98,7 +98,7 @@ assertions keep passing exactly as before). Two additions:
 ### A3 — landed
 - Runner routing: `route_gpu_lane`/`run_test_file_gpu_lane` (in
   `std.test_runner.gpu_lane_common`) wired into
-  `src/lib/nogc_sync_mut/test_runner/test_executor_composite.spl`'s
+  `src/app/test_runner/nogc_sync_mut/test_executor_composite.spl`'s
   `run_test_file_remote`, dispatching for `remote_backend` in
   `{cuda, vulkan}` ahead of the pre-existing `.spl`/`.elf` branches. Verified
   landed on `origin/main` via commit `3f3adeca435` ("A3/B1 — Slot 2
@@ -107,11 +107,11 @@ assertions keep passing exactly as before). Two additions:
   repeated uncommitted-working-copy resets from a concurrent process, then
   recovered from conversation context and re-landed).
 - Confirm current wiring: `grep -n "run_test_file_gpu_lane"
-  src/lib/nogc_sync_mut/test_runner/test_executor_composite.spl` shows both
+  src/app/test_runner/nogc_sync_mut/test_executor_composite.spl` shows both
   the `use` import and the dispatch call site.
 
 ### B1 — landed
-- `src/lib/gc_async_mut/gpu_lane/cuda_lane_session.spl` (`CudaLaneSession`):
+- `src/app/gpu_lane/cuda_lane_session.spl` (`CudaLaneSession`):
   wraps `crypto_accel/cuda_session.spl` with the 128 KiB GMB-1 arena plus
   guard regions, per design §5.1's `GpuLaneExecutor` session contract that
   B2's `CudaJitLaneExecutor` and B3's `CudaVmExecutor` both build on.
@@ -152,7 +152,7 @@ assertions keep passing exactly as before). Two additions:
   same rebuild.
 
 ### C1 — landed (one test legitimately RED, blocked on a filed native gap)
-- New `src/lib/gc_async_mut/gpu_lane/vulkan_lane_session.spl`
+- New `src/app/gpu_lane/vulkan_lane_session.spl`
   (`VulkanLaneSession`): device selection via `VULKAN_DEVICE_INDEX` env var
   (default 0), single arena `VkBuffer` (STORAGE, bound SSBO set 0 binding 0)
   via the existing `std.gc_async_mut.gpu.engine2d.sffi_vulkan` externs,
@@ -200,7 +200,7 @@ assertions keep passing exactly as before). Two additions:
 
 ### A1 — landed
 - `extract_gpu_submode(spec: text) -> text` added to both
-  `src/lib/nogc_sync_mut/test_runner/test_executor_composite.spl` and
+  `src/app/test_runner/nogc_sync_mut/test_executor_composite.spl` and
   `test_executor_composite_parse.spl` (kept identical, per the duplicate-copy
   contract). Returns `"launch"`/`"resident"` for cuda (default `"launch"`),
   always `"dispatch"` for vulkan; returns the exact rejection diagnostic text
@@ -227,7 +227,7 @@ assertions keep passing exactly as before). Two additions:
   (`expected SABOTAGE_PROBE_MARKER to equal ...`), then GREEN after revert.
 
 ### A2 — landed
-- New `src/lib/nogc_sync_mut/test_runner/gpu_mailbox.spl`: GMB-1 constants
+- New `src/app/test_runner/nogc_sync_mut/gpu_mailbox.spl`: GMB-1 constants
   (`TRIGGER_MAGIC`, `SENTINEL_TIMEOUT`, `SENTINEL_EXIT_MASK`, `CMD_PUTC`,
   `CMD_EXIT`, `CMD_RESULT`), arena offset constants (design §3.1: DATA
   0x0000, ram_sentinel +0x08000, REG block +0x10000, LOG ring +0x10020,
@@ -260,7 +260,7 @@ assertions keep passing exactly as before). Two additions:
   `bin/simple test` for every spec in the repo, not just this task's files.
 
 ### B2 — landed (host-independent logic fully green; live dispatch blocked by a deployed-binary environment issue, filed)
-- New `src/lib/gc_async_mut/gpu_lane/cuda_jit_lane_executor.spl`
+- New `src/app/gpu_lane/cuda_jit_lane_executor.spl`
   (`CudaJitLaneExecutor`): `GpuLaneExecutor` for `jit(remote(cuda(...)))` per
   design §5.1. `lower_vector_add_ptx()` lowers a hand-written `@gpu("cuda")`
   vector-add kernel through the SAME frontend -> HIR -> MIR -> `CudaBackend`
@@ -305,7 +305,7 @@ assertions keep passing exactly as before). Two additions:
   unaffected; reverted → back to `13 passed, 1 failed` baseline. Confirms
   the ten-row table actually exercises the code path it claims to, not a
   vacuous pass.
-- Lint: `bin/simple lint src/lib/gc_async_mut/gpu_lane/cuda_jit_lane_executor.spl
+- Lint: `bin/simple lint src/app/gpu_lane/cuda_jit_lane_executor.spl
   test/03_system/gpu_lane/cuda_jit_hello_spec.spl` → 0 errors (2 + 1
   warnings, both pre-existing-style advisories: `.contains()` on a
   10-element array in a loop, a `spipe_missing_docstrings` hint that was
@@ -334,7 +334,7 @@ assertions keep passing exactly as before). Two additions:
   rebuilt/redeployed to confirm.
 
 ### B3 — landed (kernel + executor written and verified out-of-tree; in-tree conformance run blocked, see below)
-- New `src/lib/gc_async_mut/gpu_lane/svmg_cuda_kernel.ptx`: hand-written PTX
+- New `src/app/gpu_lane/svmg_cuda_kernel.ptx`: hand-written PTX
   device interpreter implementing **all 50** SVM-G opcodes
   (`src/lib/common/svmg/opcodes.spl`) as a fetch-decode-execute loop on
   thread 0 of block 0, matching `ref_vm.spl`'s `SvmgVm.step`/`run`
@@ -347,7 +347,7 @@ assertions keep passing exactly as before). Two additions:
   `scripts/build/regen_svmg_cuda_kernel.shs` (re-runs `ptxas -arch=sm_75`
   and `sm_86` for syntax/register-allocation validation, rewrites the
   sha256 sidecar).
-- New `src/lib/gc_async_mut/gpu_lane/cuda_vm_executor.spl`
+- New `src/app/gpu_lane/cuda_vm_executor.spl`
   (`CudaVmExecutor`): assembles SVM-G source via D1's `svmg_asm`, builds a
   GMB-1 arena with an SGP-blob header, uploads/launches 1x1/syncs/drains
   through B1's `CudaLaneSession`, decodes sentinel/log/records. Reads
@@ -414,7 +414,7 @@ assertions keep passing exactly as before). Two additions:
 
 ## Source Entry Points
 
-- Mode grammar/extractors: `src/lib/nogc_sync_mut/test_runner/test_executor_composite.spl`
+- Mode grammar/extractors: `src/app/test_runner/nogc_sync_mut/test_executor_composite.spl`
   **and duplicate** `test_executor_composite_parse.spl` — change both; a third parser
   lives in the Rust seed driver (`src/compiler_rust/driver/src/cli/test_runner/args.rs`).
 - CUDA session to wrap: `src/lib/gc_async_mut/crypto_accel/cuda_session.spl`;
@@ -459,7 +459,7 @@ assertions keep passing exactly as before). Two additions:
 
 ### C2 — landed (vulkan_jit lane executor)
 
-- New `src/lib/gc_async_mut/gpu_lane/vulkan_jit_lane_executor.spl`:
+- New `src/app/gpu_lane/vulkan_jit_lane_executor.spl`:
   `VulkanJitLaneExecutor` (structurally follows the A3 `GpuLaneExecutor`
   shape -- `prepare`/`run_program`/`teardown` -- no explicit
   `impl X for Y:` block, matching B2's landed `CudaJitLaneExecutor`
@@ -521,7 +521,7 @@ assertions keep passing exactly as before). Two additions:
   by a concurrent session's working-copy operation partway through this
   task (confirmed via `ls`/`git status` showing them absent with no
   corresponding delete in this session's own history); B2's already-landed
-  `src/lib/gc_async_mut/gpu_lane/cuda_jit_lane_executor.spl` was also
+  `src/app/gpu_lane/cuda_jit_lane_executor.spl` was also
   found missing from disk at the same time despite having been read
   successfully minutes earlier in this same session. Recovered by
   re-writing this task's own files from in-context content and
@@ -558,7 +558,7 @@ assertions keep passing exactly as before). Two additions:
   this task's commit history) for their own land status.
 - `mailbox_const.spl`'s `TRIGGER_MAGIC`/`SENTINEL_TIMEOUT`/
   `SENTINEL_EXIT_MASK`/`CMD_*` values were diffed against A2's
-  `src/lib/nogc_sync_mut/test_runner/gpu_mailbox.spl` and are bit-for-bit
+  `src/app/test_runner/nogc_sync_mut/gpu_mailbox.spl` and are bit-for-bit
   identical (`0x0000DEAD`/`0xDEAD0000`/`0xCAFE0000`/`0x01`/`0x02`/`0x03`).
   Its RECORD-ring layout intentionally has **no** head-counter word
   (records start at `record_ring_base_offset` + 0), matching D2's
@@ -747,7 +747,7 @@ assertions keep passing exactly as before). Two additions:
 
 ## Status: B4 (CUDA resident/interactive session) -- landed 2026-08-07 (host-independent protocol logic fully green; live single-kernel resident dispatch blocked by 3 missing SFFI bindings, filed)
 
-- New `src/lib/gc_async_mut/gpu_lane/cuda_resident_session.spl`: three
+- New `src/app/gpu_lane/cuda_resident_session.spl`: three
   pieces per design §5.3 --
   - `CommandRing` -- pure host-side 8-slot `(sgp_offset, doorbell)` ring
     (`RING_SLOTS=8`, 8 bytes/slot), `next_free_slot`/`write_command`/
@@ -813,7 +813,7 @@ assertions keep passing exactly as before). Two additions:
   `arena` handle (an earlier draft firing on the outer handle left
   `servicer.arena` permanently untriggered -- 4 failures, all fixed by
   routing the simulation through `servicer.arena`).
-- Lint: `bin/simple lint src/lib/gc_async_mut/gpu_lane/cuda_resident_session.spl
+- Lint: `bin/simple lint src/app/gpu_lane/cuda_resident_session.spl
   test/03_system/gpu_lane/cuda_resident_session_spec.spl` -> 0 errors (5
   warnings, all pre-existing-style advisories shared with sibling A2/B3
   files: `MODINIT001` non-literal module constants, one
@@ -821,7 +821,7 @@ assertions keep passing exactly as before). Two additions:
 
 ## Status: C3 (SVM-G Vulkan device executor) -- landed 2026-08-07 (verified on real hardware; one documented host/device divergence)
 
-- New `src/lib/gc_async_mut/gpu_lane/svmg_vulkan_kernel.spvasm`: hand-written
+- New `src/app/gpu_lane/svmg_vulkan_kernel.spvasm`: hand-written
   SPIR-V assembly (no `.glsl`/`.comp` source -- no `glslangValidator`/
   `glslc`/`dxc` on this host, verified, and the byte-addressable arena this
   interpreter needs has no natural GLSL expression anyway) implementing
@@ -854,7 +854,7 @@ assertions keep passing exactly as before). Two additions:
     %trap_block %ok_block` (merge target = the false-branch block itself)
     rather than a separate always-unreachable merge label, since the true
     branch always ends in `OpReturn` (a legal structured early exit).
-- New `src/lib/gc_async_mut/gpu_lane/vulkan_vm_executor.spl`
+- New `src/app/gpu_lane/vulkan_vm_executor.spl`
   (`VulkanVmExecutor`): mirrors B3's `cuda_vm_executor.spl` almost exactly
   (same `build_svmg_arena`/`read_records`/`_decode_sentinel` shapes,
   reimplemented locally rather than shared, same tier-ownership reasoning)
@@ -903,7 +903,7 @@ assertions keep passing exactly as before). Two additions:
   `.spvasm` -> RED (`add` vector: `assert_equal failed: expected 7, got
   -1`); reverted (byte-identical `.spv`/`.sha256` to the pre-sabotage
   build, confirmed via the regen script's SHA-256 output) -> GREEN again.
-- Lint: `bin/simple lint src/lib/gc_async_mut/gpu_lane/vulkan_vm_executor.spl
+- Lint: `bin/simple lint src/app/gpu_lane/vulkan_vm_executor.spl
   test/03_system/gpu_lane/vulkan_vm_executor_conformance_spec.spl` -> 0
   errors (2 pre-existing-style warnings, same class as B3's
   `cuda_vm_executor.spl`: `unnamed_duplicate_typed_args`,

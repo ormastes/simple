@@ -1,0 +1,76 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+
+"""
+## Purpose and audience
+A profiled full-CLI replay put a 15.4 GiB first-claimed-module MIR peak under
+provider-layout / provider-session registrations. Before choosing a code fix
+we must know whether `ensure_provider_session_v1` rebuilds its index for an
+identical session key (a reuse-guard defect) or reuses it. This spec pins the
+per-lowering counters the driver emits through SIMPLE_MEM_SNAPSHOT_FILE: an
+identical sealed key and provider list is ONE build plus hits; an empty key
+always rebuilds, with a named reason. Audience: compiler engineers chasing
+MIR provider-session memory retention.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirModule}
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.provider_metadata.{mir_provider_session_reuse_reason_v1,
+    MIR_PROVIDER_SESSION_HIT_V1, MIR_PROVIDER_SESSION_REBUILD_EMPTY_KEY_V1,
+    MIR_PROVIDER_SESSION_REBUILD_KEY_CHANGED_V1, MIR_PROVIDER_SESSION_REBUILD_COUNT_CHANGED_V1,
+    MIR_PROVIDER_SESSION_REBUILD_NAMES_CHANGED_V1}
+
+fn prc_providers() -> [HirModule]:
+    val log = Logger(level: 0)
+    val a_src = "pub fn one() -> i64:\n    1\n"
+    val b_src = "pub struct Box:\n    v: i64\n"
+    var modules: Dict<text, ParserModule> = {}
+    modules["prc.a"] = parse_full_frontend(a_src, "prc/a.spl", "prc.a", log)
+    modules["prc.b"] = parse_full_frontend(b_src, "prc/b.spl", "prc.b", log)
+    val sources = [SourceFile(path: "prc/a.spl", content: a_src, module_name: "prc.a"),
+        SourceFile(path: "prc/b.spl", content: b_src, module_name: "prc.b")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var a_lowering = hirlowering_for_module("prc/a.spl", surfaces)
+    var b_lowering = hirlowering_for_module("prc/b.spl", surfaces)
+    [a_lowering.lower_module(modules["prc.a"]), b_lowering.lower_module(modules["prc.b"])]
+
+describe "MIR provider session rebuild accounting":
+    it "classifies every reuse decision with a named reason":
+        step("Hit only when a non-empty requested key equals the installed key and the provider list matches")
+        expect(mir_provider_session_reuse_reason_v1("k", "k", 2, 2, 2, true)).to_equal(MIR_PROVIDER_SESSION_HIT_V1)
+        expect(mir_provider_session_reuse_reason_v1("", "", 2, 2, 2, true)).to_equal(MIR_PROVIDER_SESSION_REBUILD_EMPTY_KEY_V1)
+        expect(mir_provider_session_reuse_reason_v1("k2", "k", 2, 2, 2, true)).to_equal(MIR_PROVIDER_SESSION_REBUILD_KEY_CHANGED_V1)
+        expect(mir_provider_session_reuse_reason_v1("k", "k", 3, 2, 2, true)).to_equal(MIR_PROVIDER_SESSION_REBUILD_COUNT_CHANGED_V1)
+        expect(mir_provider_session_reuse_reason_v1("k", "k", 2, 2, 2, false)).to_equal(MIR_PROVIDER_SESSION_REBUILD_NAMES_CHANGED_V1)
+
+    it "builds once for an identical sealed key across consumers":
+        val providers = prc_providers()
+        var lowering = MirLowering.new(providers[0].symbols)
+        lowering.provider_session_requested_key = mir_provider_session_content_key_v1(providers)
+        step("Ensure the session three times, as three consumer modules would")
+        lowering.ensure_provider_session_v1(providers)
+        lowering.ensure_provider_session_v1(providers)
+        lowering.ensure_provider_session_v1(providers)
+        expect(lowering.provider_session_build_count).to_equal(1)
+        expect(lowering.provider_session_hit_count).to_equal(2)
+        expect(lowering.provider_session_last_reason).to_equal(MIR_PROVIDER_SESSION_HIT_V1)
+
+    it "rebuilds on every call when no key was sealed":
+        val providers = prc_providers()
+        var lowering = MirLowering.new(providers[0].symbols)
+        lowering.ensure_provider_session_v1(providers)
+        lowering.ensure_provider_session_v1(providers)
+        expect(lowering.provider_session_build_count).to_equal(2)
+        expect(lowering.provider_session_hit_count).to_equal(0)
+        expect(lowering.provider_session_last_reason).to_equal(MIR_PROVIDER_SESSION_REBUILD_EMPTY_KEY_V1)

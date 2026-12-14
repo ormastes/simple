@@ -42,31 +42,14 @@ struct NativeInterfaceDeclV1:
     # Included in every slice (glob use, enum, unrecognised form).
     always: bool
 
-# Character codes, not `line[i:i + 1]`: every one-character slice is a fresh
-# heap text, and phase 1 runs these helpers over every admitted source before
-# any transient scope exists, so each slice stayed live for the whole build
-# (bug stage3_current_source_hir_rss_termination).
-#
-# `char_code_at` positions agree with `len()` and `t[a:b]` only on ASCII text:
-# measured on the Stage-2 candidate, a line holding an em dash tokenized into
-# garbage. Every whole-line scan therefore checks for non-ASCII first and keeps
-# the original slice-based scan for such text (comments and string literals;
-# rare). A scan that stops before the first non-ASCII character (indent,
-# blank) needs no guard: positions up to that point agree.
-fn native_slice_has_non_ascii_v1(t: text) -> bool:
-    var i: i64 = 0
-    val limit = t.len()
-    while i < limit:
-        if t.char_code_at(i) > 127:
-            return true
-        i = i + 1
-    false
-
+# The delimiters and identifier alphabet below are ASCII. A UTF-8 continuation
+# byte cannot match them. Scan bytes once and slice complete identifier spans
+# by byte offset, avoiding a temporary text per character during phase 1.
 fn native_slice_indent_v1(line: text) -> i64:
     var n: i64 = 0
-    val limit = line.len()
+    val limit = line.byte_len()
     while n < limit:
-        val c: i64 = line.char_code_at(n)
+        val c: i64 = line.byte_at(n) as i64
         if c != 32 and c != 9:
             return n
         n = n + 1
@@ -76,14 +59,12 @@ fn native_slice_indent_v1(line: text) -> i64:
 # comment, so `fn f(sep: text = "(")` or `struct S:  # (legacy` cannot glue
 # later declarations onto this header.
 fn native_slice_bracket_delta_v1(line: text) -> i64:
-    if native_slice_has_non_ascii_v1(line):
-        return native_slice_bracket_delta_chars_v1(line)
     var delta: i64 = 0
     var quote: i64 = 0
     var i: i64 = 0
-    val limit = line.len()
+    val limit = line.byte_len()
     while i < limit:
-        val c: i64 = line.char_code_at(i)
+        val c: i64 = line.byte_at(i) as i64
         if quote != 0:
             if c == 92:
                 i = i + 1
@@ -98,37 +79,15 @@ fn native_slice_bracket_delta_v1(line: text) -> i64:
         i = i + 1
     delta
 
-fn native_slice_bracket_delta_chars_v1(line: text) -> i64:
-    var delta: i64 = 0
-    var quote = ""
-    var i: i64 = 0
-    while i < line.len():
-        val c = line[i:i + 1]
-        if quote != "":
-            if c == "\\":
-                i = i + 1
-            elif c == quote:
-                quote = ""
-        elif c == "\"" or c == "'":
-            quote = c
-        elif c == "#":
-            return delta
-        elif c == "(" or c == "[" or c == "{": delta = delta + 1
-        elif c == ")" or c == "]" or c == "}": delta = delta - 1
-        i = i + 1
-    delta
-
 # Non-overlapping `"""` occurrences, left to right: the count
 # `line.split("\"\"\"").len() - 1` gave, without copying the line into pieces.
 fn native_slice_triple_quote_count_v1(line: text) -> i64:
-    if native_slice_has_non_ascii_v1(line):
-        return line.split("\"\"\"").len() - 1
     var count: i64 = 0
     var run: i64 = 0
     var i: i64 = 0
-    val limit = line.len()
+    val limit = line.byte_len()
     while i < limit:
-        if line.char_code_at(i) == 34:
+        if line.byte_at(i) == 34:
             run = run + 1
             if run == 3:
                 count = count + 1
@@ -142,9 +101,9 @@ fn native_slice_triple_quote_count_v1(line: text) -> i64:
 # as rt_string_trim (space, tab, LF, CR).
 fn native_slice_blank_v1(line: text) -> bool:
     var i: i64 = 0
-    val limit = line.len()
+    val limit = line.byte_len()
     while i < limit:
-        val c: i64 = line.char_code_at(i)
+        val c: i64 = line.byte_at(i) as i64
         if c != 32 and c != 9 and c != 10 and c != 13:
             return false
         i = i + 1
@@ -171,18 +130,16 @@ fn native_slice_ident_code_v1(c: i64) -> bool:
 # plus a growing copy for every character. (A per-call Dict dedupe was measured
 # heavier than `out.contains` on these short headers.)
 fn native_slice_identifiers_v1(t: text) -> [text]:
-    if native_slice_has_non_ascii_v1(t):
-        return native_slice_identifiers_chars_v1(t)
-    val limit = t.len()
+    val limit = t.byte_len()
     var out: [text] = []
     var start: i64 = -1
     var i: i64 = 0
     while i <= limit:
-        val is_ident = i < limit and native_slice_ident_code_v1(t.char_code_at(i))
+        val is_ident = i < limit and native_slice_ident_code_v1(t.byte_at(i) as i64)
         if is_ident:
             if start < 0: start = i
         elif start >= 0:
-            val ident = t[start:i]
+            val ident = t.substring(start, i)
             if not out.contains(ident):
                 out.push(ident)
             start = -1
@@ -197,55 +154,33 @@ fn native_slice_strip_modifiers_v1(trimmed: text) -> text:
         if t.starts_with("pub("):
             val close = t.index_of(")")
             if close > 0:
-                t = t[close + 1:].trim()
+                t = t.substring(close + 1).trim()
                 changed = true
         for word in ["pub ", "export ", "async ", "static ", "unsafe ", "extern ", "public ", "priv ", "private "]:
             if not changed and t.starts_with(word):
-                t = t[word.len():].trim()
+                t = t.substring(word.byte_len()).trim()
                 changed = true
     t
 
 fn native_slice_is_fn_header_v1(stripped: text) -> bool:
     stripped.starts_with("fn ") or stripped.starts_with("me ")
 
-fn native_slice_ident_char_v1(c: text) -> bool:
-    (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or
-        (c >= "0" and c <= "9") or c == "_"
-
-fn native_slice_identifiers_chars_v1(t: text) -> [text]:
-    var out: [text] = []
-    var cur = ""
-    var i: i64 = 0
-    while i <= t.len():
-        val c = if i < t.len(): t[i:i + 1] else: " "
-        if native_slice_ident_char_v1(c):
-            cur = cur + c
-        else:
-            if cur != "" and not out.contains(cur):
-                out.push(cur)
-            cur = ""
-        i = i + 1
-    out
-
 # First identifier after `keyword`: slices only that identifier instead of
 # copying the header tail and tokenizing all of it.
 fn native_slice_first_ident_after_v1(t: text, keyword: text) -> text:
-    if native_slice_has_non_ascii_v1(t):
-        val ids = native_slice_identifiers_chars_v1(t[keyword.len():])
-        return if ids.len() == 0: "" else: ids[0]
-    val limit = t.len()
-    var i: i64 = keyword.len()
-    while i < limit and not native_slice_ident_code_v1(t.char_code_at(i)):
+    val limit = t.byte_len()
+    var i: i64 = keyword.byte_len()
+    while i < limit and not native_slice_ident_code_v1(t.byte_at(i) as i64):
         i = i + 1
     val start = i
-    while i < limit and native_slice_ident_code_v1(t.char_code_at(i)):
+    while i < limit and native_slice_ident_code_v1(t.byte_at(i) as i64):
         i = i + 1
-    if i == start: "" else: t[start:i]
+    if i == start: "" else: t.substring(start, i)
 
 # Bound names of a `use` header (modifier-stripped, continuation-joined).
 # Returns ["*"] for a glob or an unparseable form.
 fn native_slice_use_names_v1(t: text) -> [text]:
-    val body = t["use ".len():].trim()
+    val body = t.substring("use ".byte_len()).trim()
     if body.contains("*"):
         return ["*"]
     val open = body.index_of("{")
@@ -254,20 +189,20 @@ fn native_slice_use_names_v1(t: text) -> [text]:
         if close <= open:
             return ["*"]
         var names: [text] = []
-        for raw in body[open + 1:close].split(","):
+        for raw in body.substring(open + 1, close).split(","):
             val item = raw.trim()
             if item == "": continue
             val as_at = item.index_of(" as ")
-            val bound = if as_at >= 0: item[as_at + 4:].trim() else: item
+            val bound = if as_at >= 0: item.substring(as_at + 4).trim() else: item
             val ids = native_slice_identifiers_v1(bound)
             if ids.len() != 1:
                 return ["*"]
             names.push(ids[0])
         return names
     val as_at = body.index_of(" as ")
-    val path = if as_at >= 0: body[as_at + 4:].trim() else: body
+    val path = if as_at >= 0: body.substring(as_at + 4).trim() else: body
     val dot = path.last_index_of(".")
-    val last = if dot >= 0: path[dot + 1:] else: path
+    val last = if dot >= 0: path.substring(dot + 1) else: path
     val ids = native_slice_identifiers_v1(last)
     if ids.len() != 1: ["*"] else: ids
 

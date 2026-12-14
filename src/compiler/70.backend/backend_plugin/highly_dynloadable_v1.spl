@@ -1,0 +1,191 @@
+# Highly-Dynloadable Codegen Loader Bridge & In-Memory Object Magic Validator.
+# Connects c-common dynload_policy_v1 to 70.backend loader entrypoints and
+# validates emitted ELF/Mach-O/COFF bytes before artifact publication (CG01, CG02).
+
+#![allow(primitive_api)]
+# reason: Binary object magic/header inspection over [i64] byte buffers and backend admission bridge.
+
+use std.common.rt_base.codegen_contracts_v1.{
+    HostDefaultBinaryTargetV1, CodegenLoadResidencyV1
+}
+use compiler.common.backend_plugin.model.{
+    BackendRole, BackendPluginRequestV1, BackendPluginDescriptorV1
+}
+use compiler.common.backend_plugin.receipt.{
+    BackendPluginError, BackendProviderReceipt
+}
+use compiler.common.backend_plugin.dynload_policy_v1.{
+    DynloadAdmissionVerdictV1, admit_highly_dynloadable_request_v1
+}
+use compiler.backend.backend.native.elf_writer.{
+    ELF_MAGIC_0, ELF_MAGIC_1, ELF_MAGIC_2, ELF_MAGIC_3, ELF64_EHDR_SIZE
+}
+
+pub struct ArtifactPublicationOutcomeV1:
+    published: bool
+    active_receipt_opt: BackendProviderReceipt?
+    error_opt: BackendPluginError?
+    diagnostic: text
+
+fn _read_u16_le_v1(bytes: [i64], offset: i64) -> i64:
+    (bytes[offset] & 255) + ((bytes[offset + 1] & 255) * 256)
+
+fn _read_u64_le_v1(bytes: [i64], offset: i64) -> i64:
+    var acc: i64 = 0
+    var mul: i64 = 1
+    for i in 0..8:
+        acc = acc + ((bytes[offset + i] & 255) * mul)
+        mul = mul * 256
+    acc
+
+fn _is_elf64_stub_only_v1(bytes: [i64], e_shoff: i64, e_shnum: i64) -> bool:
+    if e_shoff <= 0 or e_shnum <= 0:
+        return false
+    if e_shoff + e_shnum * 64 > bytes.len():
+        return false
+    var has_single_ret_text = false
+    var symtab_entries: i64 = 0
+    for i in 0..e_shnum:
+        val sh = e_shoff + i * 64
+        val sh_type = (bytes[sh + 4] & 255) + ((bytes[sh + 5] & 255) * 256)
+        val sh_flags = _read_u64_le_v1(bytes, sh + 8)
+        val sh_offset = _read_u64_le_v1(bytes, sh + 24)
+        val sh_size = _read_u64_le_v1(bytes, sh + 32)
+        if sh_type == 1 and (sh_flags & 4) != 0:
+            if sh_size == 1 and sh_offset >= 0 and sh_offset < bytes.len():
+                if (bytes[sh_offset] & 255) == 0xc3:
+                    has_single_ret_text = true
+        if sh_type == 2:
+            symtab_entries = sh_size / 24
+    # compile_native_stub emits a 1-byte `ret` .text and zero user symbols (only null + .text section sym).
+    has_single_ret_text and symtab_entries <= 2
+
+pub fn validate_native_object_bytes_v1(
+    bytes: [i64],
+    expected_format: text
+) -> Result<bool, BackendPluginError>:
+    if bytes.len() == 0:
+        return Err(BackendPluginError.ProviderRejected("empty native object buffer"))
+
+    if expected_format == "elf" or expected_format == "elf64" or expected_format == "elf32":
+        val min_hdr = if expected_format == "elf32": 52 else: ELF64_EHDR_SIZE
+        if bytes.len() < min_hdr:
+            return Err(BackendPluginError.ProviderRejected(
+                "native ELF object shorter than minimum ELF header"))
+        if (bytes[0] != ELF_MAGIC_0 or bytes[1] != ELF_MAGIC_1 or
+                bytes[2] != ELF_MAGIC_2 or bytes[3] != ELF_MAGIC_3):
+            return Err(BackendPluginError.ProviderRejected(
+                "invalid ELF magic bytes (expected 0x7F E L F)"))
+        val ei_class = bytes[4] & 255
+        if expected_format == "elf64" and ei_class != 2:
+            return Err(BackendPluginError.ProviderRejected("expected ELF64 EI_CLASS=2"))
+        if expected_format == "elf32" and ei_class != 1:
+            return Err(BackendPluginError.ProviderRejected("expected ELF32 EI_CLASS=1"))
+        if ei_class != 1 and ei_class != 2:
+            return Err(BackendPluginError.ProviderRejected("invalid ELF EI_CLASS"))
+        if ei_class == 2:
+            val e_shoff = _read_u64_le_v1(bytes, 40)
+            val e_phnum = _read_u16_le_v1(bytes, 56)
+            val e_shnum = _read_u16_le_v1(bytes, 60)
+            if e_shnum == 0 and e_phnum == 0:
+                return Err(BackendPluginError.ProviderRejected(
+                    "empty ELF64 object has zero sections and zero program headers"))
+            if e_shoff > 0 and e_shnum > 0 and e_shoff + e_shnum * 64 > bytes.len():
+                return Err(BackendPluginError.ProviderRejected(
+                    "truncated ELF64 section header table"))
+            if _is_elf64_stub_only_v1(bytes, e_shoff, e_shnum):
+                return Err(BackendPluginError.ProviderRejected(
+                    "compile_native_stub single-ret stub ELF rejected"))
+        return Ok(true)
+
+    if expected_format == "macho" or expected_format == "mach-o" or expected_format == "macho64":
+        if bytes.len() < 32:
+            return Err(BackendPluginError.ProviderRejected(
+                "native Mach-O object shorter than 32-byte mach_header_64"))
+        val b0 = bytes[0] & 255
+        val b1 = bytes[1] & 255
+        val b2 = bytes[2] & 255
+        val b3 = bytes[3] & 255
+        val is_le64 = b0 == 0xcf and b1 == 0xfa and b2 == 0xed and b3 == 0xfe
+        val is_be64 = b0 == 0xfe and b1 == 0xed and b2 == 0xfa and b3 == 0xcf
+        val is_le32 = b0 == 0xce and b1 == 0xfa and b2 == 0xed and b3 == 0xfe
+        val is_fat = b0 == 0xca and b1 == 0xfe and b2 == 0xba and b3 == 0xbe
+        if not (is_le64 or is_be64 or is_le32 or is_fat):
+            return Err(BackendPluginError.ProviderRejected("invalid Mach-O magic bytes"))
+        return Ok(true)
+
+    if expected_format == "coff" or expected_format == "pe" or expected_format == "pecoff":
+        if bytes.len() < 20:
+            return Err(BackendPluginError.ProviderRejected(
+                "native COFF object shorter than 20-byte IMAGE_FILE_HEADER"))
+        val m0 = bytes[0] & 255
+        val m1 = bytes[1] & 255
+        val is_x64_coff = m0 == 0x64 and m1 == 0x86
+        val is_arm64_coff = m0 == 0x64 and m1 == 0xaa
+        val is_x86_coff = m0 == 0x4c and m1 == 0x01
+        val is_pe_mz = m0 == 0x4d and m1 == 0x5a and bytes.len() >= 64
+        if not (is_x64_coff or is_arm64_coff or is_x86_coff or is_pe_mz):
+            return Err(BackendPluginError.ProviderRejected("invalid COFF/PE machine or MZ magic"))
+        return Ok(true)
+
+    Err(BackendPluginError.TargetUnsupported("unknown native object format: " + expected_format))
+
+fn _request_with_default_backend_name_v1(request: BackendPluginRequestV1) -> BackendPluginRequestV1:
+    val default_name = match request.role:
+        case BackendRole.InterpreterJit: "cranelift"
+        case BackendRole.CompilerAot: "llvm"
+    val backend_name = if request.backend_name == "": default_name else: request.backend_name
+    BackendPluginRequestV1(
+        role: request.role, backend_name: backend_name, target: request.target,
+        cpu: request.cpu, features: request.features, optimization: request.optimization,
+        mir_abi_digest: request.mir_abi_digest, required_capabilities: request.required_capabilities,
+        plugin_path: request.plugin_path, has_plugin_path: request.has_plugin_path
+    )
+
+pub fn admit_or_reject_codegen_provider_v1(
+    host_default: HostDefaultBinaryTargetV1,
+    request: BackendPluginRequestV1,
+    descriptor_opt: BackendPluginDescriptorV1?,
+    strict_dynload_policy: bool
+) -> DynloadAdmissionVerdictV1:
+    val effective_request = _request_with_default_backend_name_v1(request)
+    admit_highly_dynloadable_request_v1(
+        host_default,
+        effective_request,
+        descriptor_opt,
+        strict_dynload_policy
+    )
+
+pub fn publish_native_artifact_checked_v1(
+    prior_receipt_opt: BackendProviderReceipt?,
+    verdict: DynloadAdmissionVerdictV1,
+    object_bytes: [i64],
+    expected_format: text
+) -> ArtifactPublicationOutcomeV1:
+    if not verdict.ok:
+        return ArtifactPublicationOutcomeV1(
+            published: false,
+            active_receipt_opt: prior_receipt_opt,
+            error_opt: verdict.error_opt,
+            diagnostic: verdict.reason
+        )
+    match validate_native_object_bytes_v1(object_bytes, expected_format):
+        case Err(err):
+            return ArtifactPublicationOutcomeV1(
+                published: false,
+                active_receipt_opt: prior_receipt_opt,
+                error_opt: Some(err),
+                diagnostic: err.diagnostic()
+            )
+        case Ok(_):
+            return ArtifactPublicationOutcomeV1(
+                published: true,
+                active_receipt_opt: verdict.receipt_opt,
+                error_opt: None,
+                diagnostic: "validated and published native object artifact"
+            )
+
+export ArtifactPublicationOutcomeV1
+export validate_native_object_bytes_v1
+export admit_or_reject_codegen_provider_v1
+export publish_native_artifact_checked_v1

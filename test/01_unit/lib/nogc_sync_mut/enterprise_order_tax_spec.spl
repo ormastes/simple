@@ -1,0 +1,165 @@
+"""
+## Purpose and audience
+Purpose: pin that a placed goods-sale order carries its tax through the tax
+owner (`enterprise_tax`) into the single journal owner (`enterprise_gl`):
+the receivable is tax-inclusive, revenue is net, the tax is a liability, and
+a refund gives the tax back so nothing is left on any account.
+Audience: whoever changes `enterprise_sale/goods_sale.spl` order, payment or
+refund postings, or the tax rounding rule.
+
+# Quote to invoice — order tax (WP-17)
+
+| Step | Oracle |
+|------|--------|
+| order 3 x 1999 at 8.25% (825 bp) in US-TX | AR 6492 = revenue 5997 + tax_payable 495 |
+| order in a jurisdiction with no configured rate (mistyped) | denied `invalid-record`; no order, no stock reservation, no posting |
+| replay the taxed order with the same idempotency key | `duplicate-key`; tax posted once |
+| pay, then refund | AR, sales_revenue, tax_payable and cash all back to 0; journal balanced |
+
+Rounding is the pinned rule: round-half-up on the minor unit, per line
+(`tax_round_half_up`, tax.spl). Still without an owner (recorded in
+`doc/08_tracking/bug/wp17_quote_invoice_owner_gaps_2026-12-09.md`): a quote
+entity, multi-line orders, and a gapless invoice-number allocator.
+
+## Operator workflow
+`SIMPLE_TIMEOUT_SECONDS=900 src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/nogc_sync_mut/enterprise_order_tax_spec.spl`
+and read the `SPEC FILE VERDICT` line.
+"""
+# Lifecycle: doc/08_tracking/bug/wp17_quote_invoice_owner_gaps_2026-12-09.md
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_delete, dir_create_all}
+use std.nogc_sync_mut.enterprise_store.store.{EnterpriseStore, store_open, store_close}
+use std.nogc_sync_mut.enterprise_sale.foundation.{
+    TenantContext, ActorContext, SessionContext, CommandEnvelope, Money
+}
+use std.nogc_sync_mut.enterprise_sale.goods_sale.{
+    sale_setup, sale_add_product, sale_receive_stock, sale_place_order_taxed,
+    sale_pay_order, sale_refund_order, sale_journal_balanced, sale_order_status,
+    sale_order_jurisdiction, sale_available_stock
+}
+use std.nogc_sync_mut.enterprise_tax.tax.{tax_setup, tax_rate_set}
+use std.nogc_sync_mut.enterprise_gl.gl.{gl_setup, gl_account_balance_of, gl_trial_balance_of}
+
+fn db_path(name: text) -> text:
+    "build/test-artifacts/wp17_order_tax_" + name + ".db"
+
+fn tenant_a() -> TenantContext:
+    TenantContext(tenant_id: "tenant-a", name: "Alpha Trading")
+
+fn actor(id: text, role: text) -> ActorContext:
+    ActorContext(actor_id: id, role: role)
+
+fn session_for(who: ActorContext, tenant: TenantContext) -> SessionContext:
+    SessionContext(token: "tok-" + who.actor_id, actor_id: who.actor_id, tenant_id: tenant.tenant_id, active: true)
+
+fn envelope(key: text, action: text) -> CommandEnvelope:
+    CommandEnvelope(request_id: "req-" + key, idempotency_key: key, action: action, payload: "")
+
+fn fresh_store(name: text) -> EnterpriseStore:
+    dir_create_all("build/test-artifacts")
+    if file_exists(db_path(name)):
+        file_delete(db_path(name))
+    val store = store_open(db_path(name))
+    sale_setup(store)
+    gl_setup(store)
+    tax_setup(store)
+    store
+
+# @manual_section: quote to invoice gaps
+describe "WP-17 quote to invoice — a goods order carries its tax":
+    it "a placed order posts its tax to tax_payable and the gross to AR":
+        # @req REQ-WP17-008
+        val store = fresh_store("tax")
+        val t = tenant_a()
+        val admin = actor("admin-1", "admin")
+        val cfo = actor("cfo-1", "finance")
+        val rep = actor("rep-1", "sales")
+        sale_add_product(store, session_for(admin, t), t, admin, "SKU-A", "Widget", Money(amount_cents: 1999, currency: "USD"))
+        sale_receive_stock(store, session_for(admin, t), t, admin, "SKU-A", 10)
+        tax_rate_set(store, session_for(cfo, t), t, cfo, envelope("tax-1", "tax.rate.set"), "US-TX", "goods", 825)
+
+        step("Place an order of 3 x 1999 in a taxed jurisdiction")
+        expect(sale_place_order_taxed(store, session_for(rep, t), t, rep, envelope("ord-1", "sale.order.place"), "ORD-1", "SKU-A", 3, "US-TX").ok).to_equal(true)
+
+        step("The receivable is tax-inclusive and the tax is a liability")
+        # @capture(statistics): AR and tax_payable balances after the order
+        expect(gl_account_balance_of(store, "tenant-a", "tax_payable")).to_equal(-495)  # oracle: round_half_up(5997 x 0.0825 = 494.7525) credited
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(6492)  # oracle: 5997 + 495
+        expect(gl_account_balance_of(store, "tenant-a", "sales_revenue")).to_equal(-5997)  # oracle: revenue is net, 3 x 1999
+        store_close(store)
+
+    it "a refund after payment gives the tax back and leaves every account at zero":
+        # @req REQ-WP17-009
+        val store = fresh_store("refund")
+        val t = tenant_a()
+        val admin = actor("admin-1", "admin")
+        val cfo = actor("cfo-1", "finance")
+        val rep = actor("rep-1", "sales")
+        sale_add_product(store, session_for(admin, t), t, admin, "SKU-A", "Widget", Money(amount_cents: 1999, currency: "USD"))
+        sale_receive_stock(store, session_for(admin, t), t, admin, "SKU-A", 10)
+        tax_rate_set(store, session_for(cfo, t), t, cfo, envelope("tax-1", "tax.rate.set"), "US-TX", "goods", 825)
+        sale_place_order_taxed(store, session_for(rep, t), t, rep, envelope("ord-1", "sale.order.place"), "ORD-1", "SKU-A", 3, "US-TX")
+
+        step("Pay the order: the whole tax-inclusive receivable is collected")
+        expect(sale_pay_order(store, session_for(rep, t), t, rep, envelope("pay-1", "sale.order.pay"), "ORD-1").ok).to_equal(true)
+        expect(gl_account_balance_of(store, "tenant-a", "cash")).to_equal(6492)  # oracle: 5997 net + 495 tax
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(0)  # oracle: 6492 - 6492
+
+        step("Refund the order: revenue, tax and cash all reverse")
+        expect(sale_refund_order(store, session_for(rep, t), t, rep, envelope("ref-1", "sale.order.refund"), "ORD-1").ok).to_equal(true)
+        # @capture(statistics): account balances after the refund
+        expect(gl_account_balance_of(store, "tenant-a", "tax_payable")).to_equal(0)  # oracle: -495 + 495 reversed
+        expect(gl_account_balance_of(store, "tenant-a", "sales_revenue")).to_equal(0)  # oracle: -5997 + 5997 reversed
+        expect(gl_account_balance_of(store, "tenant-a", "cash")).to_equal(0)  # oracle: 6492 paid - 6492 refunded
+        expect(sale_journal_balanced(store, "tenant-a")).to_equal(true)  # oracle: sum(debits) == sum(credits)
+        expect(gl_trial_balance_of(store, "tenant-a").debit_total).to_equal(6492 + 6492 + 6492)  # oracle: order 6492 + payment 6492 + refund 6492
+        store_close(store)
+
+    it "an order in an unknown jurisdiction is refused and leaves nothing behind":
+        # @req REQ-WP17-010
+        val store = fresh_store("unknown")
+        val t = tenant_a()
+        val admin = actor("admin-1", "admin")
+        val cfo = actor("cfo-1", "finance")
+        val rep = actor("rep-1", "sales")
+        sale_add_product(store, session_for(admin, t), t, admin, "SKU-A", "Widget", Money(amount_cents: 1999, currency: "USD"))
+        sale_receive_stock(store, session_for(admin, t), t, admin, "SKU-A", 10)
+        tax_rate_set(store, session_for(cfo, t), t, cfo, envelope("tax-1", "tax.rate.set"), "US-TX", "goods", 825)
+
+        step("Place an order in a mistyped jurisdiction")
+        val r = sale_place_order_taxed(store, session_for(rep, t), t, rep, envelope("ord-x", "sale.order.place"), "ORD-X", "SKU-A", 3, "US-XT")
+        expect(r.ok).to_equal(false)
+        expect(r.reason).to_equal("invalid-record")  # oracle: no rate configured for (US-XT, goods) -> not booked untaxed
+
+        step("Nothing was recorded: no order, no reservation, no posting")
+        # @capture(statistics): order status, stock and trial balance after the denial
+        expect(sale_order_status(store, "tenant-a", "ORD-X")).to_equal("")  # oracle: no created event
+        expect(sale_available_stock(store, "tenant-a", "SKU-A")).to_equal(10)  # oracle: 10 received - 0 reserved
+        expect(gl_trial_balance_of(store, "tenant-a").debit_total).to_equal(0)  # oracle: empty journal
+        store_close(store)
+
+    it "a replayed taxed order posts its tax exactly once and keeps its jurisdiction":
+        # @req REQ-WP17-011
+        val store = fresh_store("replay")
+        val t = tenant_a()
+        val admin = actor("admin-1", "admin")
+        val cfo = actor("cfo-1", "finance")
+        val rep = actor("rep-1", "sales")
+        sale_add_product(store, session_for(admin, t), t, admin, "SKU-A", "Widget", Money(amount_cents: 1999, currency: "USD"))
+        sale_receive_stock(store, session_for(admin, t), t, admin, "SKU-A", 10)
+        tax_rate_set(store, session_for(cfo, t), t, cfo, envelope("tax-1", "tax.rate.set"), "US-TX", "goods", 825)
+        sale_place_order_taxed(store, session_for(rep, t), t, rep, envelope("ord-1", "sale.order.place"), "ORD-1", "SKU-A", 3, "US-TX")
+
+        step("Replay the same command with the same idempotency key")
+        val again = sale_place_order_taxed(store, session_for(rep, t), t, rep, envelope("ord-1", "sale.order.place"), "ORD-1", "SKU-A", 3, "US-TX")
+        expect(again.ok).to_equal(true)
+        expect(again.reason).to_equal("duplicate-key")  # oracle: idempotency replay returns the recorded result
+
+        step("The tax and receivable were posted once, and the order records its jurisdiction")
+        # @capture(statistics): balances after the replay
+        expect(gl_account_balance_of(store, "tenant-a", "tax_payable")).to_equal(-495)  # oracle: one posting of round_half_up(494.7525)
+        expect(gl_account_balance_of(store, "tenant-a", "accounts_receivable")).to_equal(6492)  # oracle: one 5997 + 495
+        expect(sale_available_stock(store, "tenant-a", "SKU-A")).to_equal(7)  # oracle: 10 - 3, reserved once
+        expect(sale_order_jurisdiction(store, "tenant-a", "ORD-1")).to_equal("US-TX")  # oracle: stored on the created event
+        store_close(store)

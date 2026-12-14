@@ -2,7 +2,7 @@
 
 Bug ID: `mir_enum_payload_inline_dict_literal_key_annotation_mismatch_2026-11-14`
 Severity: P2
-Status: wait-verify (2026-12-08 ARM64 Linux: `contextual_enum_payload_spec.spl` 25/25 PASS; `llvm_interp_logical_and_or_spec.spl` and `enum_payload_local_evidence_spec.spl` timed out at 55s bound; MIR fix in tree, `src/lib` workarounds retired in `1ce67b65c87`, native Phase 2/3 compiler build verification pending). Layer: `50.mir` (pure-Simple MIR lowering).
+Status: closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
 
 ## Symptom
 
@@ -134,3 +134,13 @@ The pre-existing top-level `E.N(nil)` acceptance is
   `test/01_unit/lib/common/wa_batch_e12_retirement_spec.spl:37-63`).
 - Native Phase 2 compiler build verification of the inline dict lowering
   remains pending (`native-build` excluded in this Windows interpreter BF-2 lane).
+
+## Verification 2026-12-14 (w6-lane2, `simple-bootstrap-1.0.0-rc.74-linux-aarch64`)
+
+- Pinned RC binary digest: `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`, ancestor commit: `da3618d33f3e1bd44482cfab9abe8398bf0c1505`.
+- Fix/retirement commits `1ce67b65c8`, `9bb344bb1c`, `aad6de3fe1` verified ancestors of `da3618d33f`. Zero `@workaround` / `# WORKAROUND` markers remain for this bug in `src/`.
+- Native `rc-74` LLVM `--entry-closure` probe (`SdnValue.Dict({"kind": SdnValue.String("x"), "version": SdnValue.Int(1)})` + custom enum `Dict<text, i64>` payloads): PASS (build `exit=0`, `46.59s`, peak RSS `483212` kB; run `exit=0`, `0.00s`, peak RSS `1124` kB, stdout `ENUM_INLINE_DICT_PROBE_PASS sdn=ok sum1=30 sum2=42`).
+- Interpreter specs (`--mode=interpreter` with `SIMPLE_BIN=$RC74_SIMPLE`):
+  - `test/01_unit/compiler/mir/contextual_enum_payload_spec.spl`: 25/25 PASS (`exit=0`)
+  - `test/01_unit/lib/common/wa_batch_e12_retirement_spec.spl`: 3/3 PASS (`exit=0`)
+  - `test/01_unit/compiler/backend/llvm_interp_logical_and_or_spec.spl`: 4/4 PASS (`exit=0`)

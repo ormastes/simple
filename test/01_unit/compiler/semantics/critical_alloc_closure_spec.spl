@@ -29,8 +29,12 @@ contract broke.
 use std.spec.*
 use compiler.semantics.critical_alloc_closure.{
     CriticalAllocNodeV1, critical_alloc_closure_check_v1,
-    CRITICAL_ALLOC_MAX_FUNCTIONS, CRITICAL_ALLOC_MAX_EDGES
+    CRITICAL_ALLOC_MAX_FUNCTIONS, CRITICAL_ALLOC_MAX_EDGES,
+    critical_alloc_expr_detail
 }
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_types.*
 
 fn closure_node(name: text, callees: [text], root: bool, init: bool, detail: text) -> CriticalAllocNodeV1:
     CriticalAllocNodeV1(name: name, module_name: "fixture", callees: callees,
@@ -89,3 +93,31 @@ describe "semantic allocation entry closure":
         val findings = critical_alloc_closure_check_v1(nodes, 8, 8)
         expect(findings.len()).to_equal(1)  # oracle: the cycle revisits b once, so the allocation on b is reported exactly once
         expect(findings[0].offender).to_equal("b")
+
+fn alloc_unit_type() -> HirType:
+    HirType(kind: HirTypeKind.Unit, span: Span.empty())
+
+fn alloc_int(value: i64) -> HirExpr:
+    HirExpr(kind: HirExprKind.IntLit(value, None), has_type_: false, type_: alloc_unit_type(), span: Span.empty())
+
+fn alloc_array() -> HirExpr:
+    HirExpr(kind: HirExprKind.ArrayLit([alloc_int(1)], None), has_type_: false, type_: alloc_unit_type(), span: Span.empty())
+
+fn alloc_range(start: HirExpr?, end: HirExpr?) -> HirExpr:
+    HirExpr(kind: HirExprKind.Range(start, end, false, None), has_type_: false, type_: alloc_unit_type(), span: Span.empty())
+
+describe "allocation detail over open ranges":
+    # doc/08_tracking/bug/stage2_interp_copyout_spec_segv_over_8g_2026-12-13.md:
+    # Range start/end are HirExpr?; walking an absent endpoint as a HirExpr
+    # dereferenced nil on a self-hosted binary (SIGSEGV).
+    it "walks a range with no start without dereferencing it":
+        expect(critical_alloc_expr_detail(alloc_range(None, Some(alloc_int(3))))).to_equal("")
+
+    it "walks a range with no end without dereferencing it":
+        expect(critical_alloc_expr_detail(alloc_range(Some(alloc_int(1)), None))).to_equal("")
+
+    it "still reports an allocation in the present end of an open range":
+        expect(critical_alloc_expr_detail(alloc_range(None, Some(alloc_array())))).to_equal("array literal")
+
+    it "still reports an allocation in the present start of an open range":
+        expect(critical_alloc_expr_detail(alloc_range(Some(alloc_array()), None))).to_equal("array literal")

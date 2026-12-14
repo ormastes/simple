@@ -1,0 +1,83 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/metal_glyph_outline_raster.spl 80%
+"""
+## Purpose and audience
+Runs the Metal outline -> coverage glyph rasterizer
+(`kernel_glyph_outline_coverage`) on the real device and diffs its coverage
+against the CPU hi-res raster `_hires_glyph_coverage` for the same glyph and
+size. Evidence for the Metal half of bug
+gpu_glyph_rasterization_gpu_deferred_no_device_2026-09-06.
+Audience: Engine2D Metal backend / font-offload engineers.
+
+## Operator workflow
+`bin/simple test test/03_system/gpu/metal_glyph_outline_raster_spec.spl`
+on a macOS host with a Metal device. Each diff line is printed as
+`GLYPH_RASTER ch=<c> size=<w>x<h> source=<src> pixels=<n> max_diff=<d> mismatches=<m>`.
+
+## Compatibility and limitations
+The interpreter lane (`bin/simple test`) never dlopens libspl_metal, so it reports
+`no_metal_device` and the scenario asserts that exact verdict instead of passing; device
+evidence: native-build test/03_system/gpu/metal_glyph_outline_raster_native_probe.spl and run it with SIMPLE_SPL_METAL_PATH set. No CPU fallback.
+Tolerance: |gpu - cpu| <= 1 (of 256) per pixel — float rounding only.
+
+## Verification guidance and troubleshooting
+`source` must be `device_readback`; any other value names the failing stage
+(pipeline_failed, dispatch_failed, readback_failed, buffer_failed).
+@tag: rendering, engine2d, metal, glyph, gpu
+@cover src/lib/gc_async_mut/gpu/engine2d/metal_glyph_outline_raster.spl 80%
+"""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.metal_glyph_outline_raster.{metal_rasterize_glyph_outline, glyph_outline_from_rows}
+use std.gc_async_mut.gpu.engine2d.backend_metal.{_hires_glyph_coverage}
+
+
+fn _glyph_a() -> [u8]:
+    [0, 0, 0x10, 0x38, 0x6c, 0xc6, 0xc6, 0xfe, 0xc6, 0xc6, 0xc6, 0xc6, 0, 0, 0, 0]
+
+fn _diff_glyph(ch: i32, w: i32, h: i32) -> i32:
+    val rows = _glyph_a()
+    val edges = glyph_outline_from_rows(rows)
+    val r = metal_rasterize_glyph_outline(edges, 8, 16, w, h)
+    if not r.ok:
+        print("GLYPH_RASTER ch={ch} size={w}x{h} source={r.source}")
+        return -1
+    var max_diff = 0
+    var mismatches = 0
+    var lit = 0
+    var y: i32 = 0
+    while y < h:
+        var x: i32 = 0
+        while x < w:
+            val cpu = _hires_glyph_coverage(rows, x, y, w, h)
+            val gpu = r.coverage[(y * w + x) as i64]
+            if gpu > 0:
+                lit = lit + 1
+            var d = gpu - cpu
+            if d < 0:
+                d = 0 - d
+            if d > max_diff:
+                max_diff = d
+            if d > 1:
+                mismatches = mismatches + 1
+            x = x + 1
+        y = y + 1
+    print("GLYPH_RASTER ch={ch} size={w}x{h} source={r.source} pixels={w * h} edges={edges.len() / 4} lit={lit} max_diff={max_diff} mismatches={mismatches}")
+    if lit == 0:
+        return -2
+    max_diff
+
+describe "Metal GPU glyph outline rasterizer":
+    it "builds a closed outline (4 edges per lit cell) with no bitmap handed to the kernel":
+        val edges = glyph_outline_from_rows(_glyph_a())
+        expect(edges.len()).to_equal(156 * 4)
+
+    it "matches the CPU hi-res raster on the device within 1/256, or names why it could not run":
+        val d = _diff_glyph(65, 37, 61)
+        if d == -1:
+            # The interpreter lane deliberately refuses to dlopen libspl_metal
+            # (metal_sffi _metal_is_interpreter_mode); device evidence comes
+            # from the native probe metal_glyph_outline_raster_native_probe.spl.
+            val r = metal_rasterize_glyph_outline(glyph_outline_from_rows(_glyph_a()), 8, 16, 4, 4)
+            expect(r.source).to_equal("no_metal_device")
+        else:
+            expect(d).to_be_less_than(2)

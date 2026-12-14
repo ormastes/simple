@@ -1,5 +1,11 @@
 # Pure-Simple `simple-core` string and string-backed stdio ABI.
 
+@unsafe(reason: "hosted stdout C-string writer; caller supplies borrowed NUL-terminated bytes", capabilities: [ffi])
+extern fn puts(data: i64) -> i32
+@unsafe(reason: "hosted stdout byte writer; the newline value fits unsigned char", capabilities: [ffi])
+extern fn putchar(ch: i32) -> i32
+@unsafe(reason: "hosted stream flush owned by the pure stdio runtime", capabilities: [ffi])
+extern fn rt_stdout_flush() -> i64
 @unsafe(reason: "raw libc allocation ABI; contract: zero sentinel means failure", capabilities: [ffi, raw_ptr])
 extern fn malloc(size: i64) -> i64
 @unsafe(reason: "raw libc zeroed allocation ABI; contract: zero sentinel means failure", capabilities: [ffi, raw_ptr])
@@ -632,6 +638,20 @@ pub fn rt_string_free(value: i64) -> i64:
     _sffi_core_string_free(ptr)
     return 1
 
+# The compiler samples this immediately after a proven fresh allocation. This
+# provider has no session allocator or shared-string cache. Its own registry
+# and transient header bit determine whether the compiler owns cleanup.
+pub fn rt_string_unscoped(value: i64) -> i64:
+    val ptr = registered_string_ptr(value)
+    if ptr < 1:
+        return 0
+    return if string_transient_flag(ptr) == 0: 1 else: 0
+
+# `unscoped` is the creation-time answer for this value. In particular, a
+# later transient promotion does not give the compiler a fresh cleanup right.
+pub fn rt_string_release_fresh(value: i64, unscoped: i64) -> i64:
+    return if unscoped == 1: rt_string_free(value) else: 0
+
 # Scope-end reclamation: only a still-registered, still-flagged (unpromoted)
 # string dies; membership is rechecked before freeing (spec :1673, :1679).
 pub fn string_reclaim_transient(ptr: i64) -> i64:
@@ -741,14 +761,14 @@ pub fn rt_string_len(value: i64) -> i64:
     if ptr > 0:
         return string_len_ptr(ptr)
     if value > 65535:
-        return _sffi_core_string_strlen(value)
+        return rt_strlen(value)
     return -1
 
 # The raw-pointer fallback MUST mirror rt_string_len's above, with the same
 # `> 65535` guard. The compiler lowers a `text` extern argument to the PAIR
 # (rt_string_data(v), rt_string_len(v)); a `text` LITERAL is a bare pointer into
 # read-only data, not a heap string header, so string_ptr cannot decode it.
-# rt_string_len already fell back to strlen for that case and this did not,
+# rt_string_len already supported C string literals and this did not,
 # returning 0 -- and the pair (0, 13) is rejected by every rt_* path entry
 # point, so a text-ABI extern called with a literal failed. Same defect and same
 # fix as rt_string_data in src/runtime/runtime_native.c; the two lanes are
@@ -763,6 +783,56 @@ pub fn rt_string_data(value: i64) -> i64:
     if value > 65535:
         return value
     return 0
+
+# Interpolation borrows the same NUL-terminated storage as rt_string_data.
+# The owning string (and its allocation scope) must outlive the borrow. The
+# caller renders numeric operands before this conversion. As on the hosted C
+# path, a low immediate maps to NULL and a raw C-string pointer passes through.
+pub fn rt_interp_cstr(value: i64) -> i64:
+    return rt_string_data(value)
+
+# A data pointer borrowed from a registered string preserves its byte count,
+# including any embedded NUL. Other hosted text operands are C string literals.
+fn text_operand_len(value: i64, owner: i64) -> i64:
+    if owner > 0:
+        return string_len_ptr(owner)
+    if value < 65536:
+        return -1
+    return _sffi_core_string_strlen(value)
+
+fn text_operand_data(value: i64, owner: i64) -> i64:
+    return if owner > 0: string_data_ptr_value(owner) else: value
+
+# Raw pointer ABI used by generated text locals. An exact borrowed data
+# pointer still has its owner's byte count, even with embedded NULs.
+@allow(primitive_api)
+pub fn rt_strlen(data: i64) -> i64:
+    if data == 0:
+        return 0
+    if (data & 7) == 0:
+        val owner = string_ptr_or_data(data)
+        if owner > 0:
+            return string_len_ptr(owner)
+    return _sffi_core_string_strlen(data)
+
+pub fn rt_string_char_count(value: i64) -> i64:
+    val owner = string_ptr_or_data(value)
+    val len = text_operand_len(value, owner)
+    if len < 0:
+        return -1
+    return text_cp_len_bytes(text_operand_data(value, owner), len)
+
+pub fn rt_text_eq_any(left: i64, right: i64) -> i64:
+    if left == 3 or right == 3:
+        return if left == right: 1 else: 0
+    val a = string_ptr_or_data(left)
+    val b = string_ptr_or_data(right)
+    val len = text_operand_len(left, a)
+    if len < 0 or len != text_operand_len(right, b):
+        return 0
+    if len == 0:
+        return 1
+    return if _sffi_core_string_memcmp(text_operand_data(left, a), text_operand_data(right, b), len) == 0: 1 else: 0
 
 # Raw builder handle layout: len @0, cap @8, byte buffer @16.
 pub fn rt_string_builder_new() -> i64:
@@ -901,10 +971,9 @@ pub fn rt_string_chars(value: i64) -> i64:
 # only for an equal or forward character index; backward access restarts at the
 # beginning.  Raw C-string pointers retain the legacy uncached path.
 pub fn rt_string_char_code_at(value: i64, index: i64) -> i64:
-    # Match the hosted C owner's rt_core_as_string guard: an arbitrary raw
-    # C-string pointer may happen to have the heap tag bits, so validate it
-    # against the managed-string registry before reading a header.
-    val ptr = registered_string_ptr(value)
+    # Unwrapping optional text can yield its borrowed data pointer. Validate
+    # either representation before using the owner's full byte count.
+    val ptr = string_ptr_or_data(value)
     if index < 0:
         return 0
     var data = value
@@ -1046,7 +1115,8 @@ fn tagged_signed_valid(value: i64) -> bool:
     unsafe(capabilities: [ffi]): signed_integer_is_valid(value) != 0
 
 fn tagged_float_valid(value: i64) -> bool:
-    (value & 7) == 2 or tagged_numeric_kind(value) == 0x464C5431
+    val tag = value & 7
+    tag == 2 or (tag == 1 and tagged_numeric_kind(value) == 0x464C5431)
 
 fn tagged_numeric_float(value: i64) -> f64:
     if tagged_float_valid(value):
@@ -1457,11 +1527,23 @@ fn runtime_integer_matches(value: i64, expected: i64) -> i64:
 
 fn rt_native_eq_inner(left: i64, right: i64, depth: i64) -> i64:
     if left == right:
+        # Like the C owner, a boxed NaN is unequal even to the same handle.
+        if (left & 7) == 1 and tagged_float_valid(left):
+            unsafe(capabilities: [ffi]):
+                val value = rt_value_as_float(left)
+                return if value == value: 1 else: 0
         return 1
     # ponytail: the depth guard safely rejects cyclic aggregate graphs; add
     # visited-pair tracking only if cyclic structural equality is required.
     if depth >= 64:
         return 0
+    val left_float = tagged_float_valid(left)
+    val right_float = tagged_float_valid(right)
+    if left_float or right_float:
+        if not left_float or not right_float:
+            return 0
+        unsafe(capabilities: [ffi]):
+            return if rt_value_as_float(left) == rt_value_as_float(right): 1 else: 0
     val left_uint = if (left & 7) == 1 and (left & -8) >= 4096 and (_sffi_core_string_spl_load_i64(left & -8, 0) & 4294967295) == 0x55494E54: 1 else: 0
     val right_uint = if (right & 7) == 1 and (right & -8) >= 4096 and (_sffi_core_string_spl_load_i64(right & -8, 0) & 4294967295) == 0x55494E54: 1 else: 0
     if left_uint > 0 or right_uint > 0:
@@ -1775,7 +1857,7 @@ pub fn rt_slice(value: i64, start: i64, end: i64, step: i64) -> i64:
 # Twin of rt_slice_text_bytes in src/runtime/runtime_native.c and the Rust runtime;
 # required by CORE_REQUIRED_RUNTIME_SYMBOLS (src/compiler_rust/common/src/runtime_symbols.rs).
 pub fn rt_slice_text_bytes(value: i64, start: i64, end: i64, step: i64) -> i64:
-    val ptr = string_ptr(value)
+    val ptr = string_ptr_or_data(value)
     if ptr < 1 or step < 1:
         return rt_slice(value, start, end, step)
     val data = string_data_ptr_value(ptr)
@@ -1786,6 +1868,12 @@ pub fn rt_slice_text_bytes(value: i64, start: i64, end: i64, step: i64) -> i64:
         return rt_string_new(data, 0)
     _sffi_core_string_rt_text_slice_audit_note_range(data, len, begin, finish)
     return rt_string_new(data + begin, finish - begin)
+
+# The pure byte-slice path allocates its own text even for a whole range.
+# Fresh-text lowering uses this existing runtime ABI to own that result.
+@allow(primitive_api)
+pub fn rt_string_slice_fresh(value: i64, start: i64, end: i64, step: i64) -> i64:
+    return rt_slice_text_bytes(value, start, end, step)
 
 pub fn rt_string_starts_with(value: i64, prefix: i64) -> i64:
     if value < 65536 or prefix < 65536:
@@ -2220,6 +2308,21 @@ pub fn rt_print_str(ptr: i64, len: i64) -> i64:
         _sffi_core_string_write(1, ptr, len)
     return 0
 
+# Bootstrap MIR passes a borrowed C string here (void(const char*)).
+# The counted writer is separate: even a registered data pointer stops at its
+# first NUL for this ABI. NULL denotes an empty line.
+# The raw machine-word parameter is fixed by the generated C ABI.
+@allow(primitive_api)
+pub fn rt_println(value: i64):
+    val data = rt_interp_cstr(value)
+    # Use the hosted stdout stream so prior buffered bytes retain their order.
+    unsafe(capabilities: [ffi]):
+        if data != 0:
+            puts(data)
+        else:
+            putchar(10)
+        rt_stdout_flush()
+
 pub fn rt_println_value(value: i64) -> i64:
     write_string_to_fd(1, value)
     write_newline_to_fd(1)
@@ -2330,6 +2433,31 @@ pub fn rt_string_find(value: i64, needle: i64) -> i64:
             return i
         i = i + 1
     return -1
+
+# Count non-overlapping byte matches without allocating split parts.
+# The existing C ABI returns the code point count for an empty delimiter.
+@allow(primitive_api)
+pub fn rt_string_count(value: i64, delimiter: i64) -> i64:
+    val value_owner = string_ptr_or_data(value)
+    val delimiter_owner = string_ptr_or_data(delimiter)
+    val len = text_operand_len(value, value_owner)
+    val width = text_operand_len(delimiter, delimiter_owner)
+    if len < 0 or width < 0 or width > len:
+        return 0
+    val data = text_operand_data(value, value_owner)
+    if width == 0:
+        return text_cp_len_bytes(data, len)
+    val needle = text_operand_data(delimiter, delimiter_owner)
+    val last = len - width
+    var count = 0
+    var offset = 0
+    while offset <= last:
+        if _sffi_core_string_memcmp(data + offset, needle, width) == 0:
+            count = count + 1
+            offset = offset + width
+        else:
+            offset = offset + 1
+    count
 
 pub fn rt_string_contains(value: i64, needle: i64) -> i64:
     if rt_string_find(value, needle) >= 0:
@@ -2448,11 +2576,31 @@ pub fn rt_string_split_limit(value: i64, delimiter: i64, limit: i64) -> i64:
         _sffi_core_string_rt_array_push(result, value)
         return result
     if del_len < 1:
+        val data = string_data_ptr_value(ptr)
         var byte_start = 0
-        while byte_start < len and _sffi_core_string_rt_array_len(result) < limit - 1:
-            _sffi_core_string_rt_array_push(result, rt_string_new(string_data_ptr_value(ptr) + byte_start, 1))
-            byte_start = byte_start + 1
-        _sffi_core_string_rt_array_push(result, rt_string_new(string_data_ptr_value(ptr) + byte_start, len - byte_start))
+        var taken = 0
+        while byte_start < len and taken < limit - 1:
+            val lead = _sffi_core_string_spl_load_u8(data, byte_start) & 255
+            var width = 1
+            if lead >= 0xc2 and lead <= 0xdf and byte_start + 2 <= len:
+                val b1 = _sffi_core_string_spl_load_u8(data, byte_start + 1) & 255
+                if b1 >= 0x80 and b1 <= 0xbf:
+                    width = 2
+            elif lead >= 0xe0 and lead <= 0xef and byte_start + 3 <= len:
+                val b1 = _sffi_core_string_spl_load_u8(data, byte_start + 1) & 255
+                val b2 = _sffi_core_string_spl_load_u8(data, byte_start + 2) & 255
+                if b1 >= 0x80 and b1 <= 0xbf and b2 >= 0x80 and b2 <= 0xbf and not (lead == 0xe0 and b1 < 0xa0) and not (lead == 0xed and b1 > 0x9f):
+                    width = 3
+            elif lead >= 0xf0 and lead <= 0xf4 and byte_start + 4 <= len:
+                val b1 = _sffi_core_string_spl_load_u8(data, byte_start + 1) & 255
+                val b2 = _sffi_core_string_spl_load_u8(data, byte_start + 2) & 255
+                val b3 = _sffi_core_string_spl_load_u8(data, byte_start + 3) & 255
+                if b1 >= 0x80 and b1 <= 0xbf and b2 >= 0x80 and b2 <= 0xbf and b3 >= 0x80 and b3 <= 0xbf and not (lead == 0xf0 and b1 < 0x90) and not (lead == 0xf4 and b1 > 0x8f):
+                    width = 4
+            _sffi_core_string_rt_array_push(result, rt_string_new(data + byte_start, width))
+            byte_start = byte_start + width
+            taken = taken + 1
+        _sffi_core_string_rt_array_push(result, rt_string_new(data + byte_start, len - byte_start))
         return result
     var start = 0
     var count = 1

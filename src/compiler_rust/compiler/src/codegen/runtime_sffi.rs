@@ -359,6 +359,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_atomic_flag_clear", &[I64], &[]),
     RuntimeFuncSpec::new("rt_atomic_flag_free", &[I64], &[]),
     RuntimeFuncSpec::new("rt_spin_loop_hint", &[], &[]),
+    RuntimeFuncSpec::new("rt_phase_cell_wait_u32_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_phase_cell_wake_v1", &[I64, I64], &[I64]),
     // =========================================================================
     // Signature verification and generation
     // =========================================================================
@@ -440,6 +442,10 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_array_free", &[I64], &[]),
     // Unlike rt_array_free, this RETURNS i64 (1 = reclaimed, 0 = refused).
     RuntimeFuncSpec::new("rt_string_free", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_string_unscoped", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_object_unscoped", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_object_release_ok", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_string_release_fresh", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_byte_array_new", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_byte_array_new_len", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_bytes_to_text", &[I64], &[I64]),
@@ -555,6 +561,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_index_set", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_slice", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_slice_text_bytes", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_string_slice_fresh", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_contains", &[I64, I64], &[I8]),
     // =========================================================================
     // Vector reduction operations (SIMD)
@@ -662,6 +669,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // Byte-indexed (not char-indexed) raw byte read; see rt_string_char_code_at.
     RuntimeFuncSpec::new("rt_string_byte_at", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_split", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_string_count", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_bytes", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_chars", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_lines", &[I64], &[I64]),
@@ -685,6 +693,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_index_of", &[I64, I64], &[I64]),
     // Two-arg text index_of(needle, start): byte-offset search from start.
     RuntimeFuncSpec::new("rt_text_find", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_last_index_of", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_index_of", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_rfind", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_utf8_count_codepoints", &[I64], &[I64]),
@@ -737,6 +746,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_value_raw_i64", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_raw_u64_to_string", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_raw_i64_to_string", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_raw_f32_to_string", &[F64], &[I64]),
     // P1 fix (2026-07-22): flat-optional (i64?/bool?/f64?) print/println args
     // lower as HirType::Pointer{inner} raw payloads, not tagged RuntimeValues
     // -- generic print misreads them via tag-bit dispatch. These mirror
@@ -804,15 +814,22 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // Closure operations
     // =========================================================================
     RuntimeFuncSpec::new("rt_closure_new", &[I64, I32], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_new_text_borrow", &[I64, I32, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_borrows_text", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_closure_set_capture", &[I64, I32, I64], &[I8]),
     RuntimeFuncSpec::new("rt_closure_get_capture", &[I64, I32], &[I64]),
     RuntimeFuncSpec::new("rt_closure_func_ptr", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_set_boundary_facts", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_release_fresh", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_unscoped", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_boundary_facts", &[I64], &[I64]),
     // =========================================================================
     // Enum operations
     // =========================================================================
     RuntimeFuncSpec::new("rt_enum_new", &[I32, I32, I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_new_none", &[I32, I32, I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_register_name", &[I32, I32, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_enum_register_raw_f64_payload", &[I32, I32], &[]),
     RuntimeFuncSpec::new("rt_enum_register_renderer", &[I32, I64], &[]),
     RuntimeFuncSpec::new("rt_enum_check_discriminant", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_enum_check_variant", &[I64, I64, I64], &[I8]),
@@ -821,12 +838,21 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_enum_discriminant", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_payload", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_box_free", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_option_release_local", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_release_fresh", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_float_release_fresh", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_float_release_fresh_unless_returned", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_float_unscoped_token", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_unwrap_or_self", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_option_float_bits", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_option_float_tagged", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_option_float_tag", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_option_float_pack", &[I64, I64, F64], &[I64]),
+    RuntimeFuncSpec::new("rt_float_option_release_word", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_box_flat_i64_option_for_any", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_box_flat_bool_option_for_any", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_box_flat_f64_option_for_any", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_box_tagged_option_for_any", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_unwrap_or_trap", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_expect_or_trap", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_unwrap_or_value", &[I64, I64], &[I64]),
@@ -876,6 +902,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_struct_alloc", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_struct_alloc_typed", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_struct_check_type", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_struct_type_id", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_struct_receiver_valid", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_free", &[I64], &[]),
     RuntimeFuncSpec::new("rt_ptr_to_value", &[I64], &[I64]),
@@ -982,12 +1009,15 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_typed_words_byte_write_trap", &[], &[]),
     RuntimeFuncSpec::new("rt_trap_index_oob", &[I64, I64], &[]),
     RuntimeFuncSpec::new("rt_trap_div_zero", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_trap_negative_exponent", &[], &[]),
     RuntimeFuncSpec::new("rt_typed_words_i64_push", &[I64, I64], &[I8]),
     // Packed `[f64]` lane: raw doubles in and out, raw i64 index.
     RuntimeFuncSpec::new("rt_array_new_with_cap_f64", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_typed_f64_at", &[I64, I64], &[F64]),
     RuntimeFuncSpec::new("rt_typed_f64_set", &[I64, I64, F64], &[I8]),
     RuntimeFuncSpec::new("rt_typed_f64_push", &[I64, F64], &[I8]),
+    RuntimeFuncSpec::new("rt_float_array_extend", &[I64, I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_float_array_numeric_input", &[I64, I64], &[F64]),
     RuntimeFuncSpec::new("rt_typed_f64_store_type_trap", &[], &[]),
     RuntimeFuncSpec::new("rt_memory_barrier", &[], &[]),
     RuntimeFuncSpec::new("rt_load_barrier", &[], &[]),
@@ -2229,9 +2259,19 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_cuda_mem_alloc", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_mem_free", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_memset", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_memcpy_htod", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_memcpy_dtoh", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_memcpy_dtod", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_memcpy_htod_array", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_memcpy_htod_async", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_memcpy_dtoh_async", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_mem_host_alloc", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_mem_host_free", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_mem_host_get_device_pointer", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_device_get_attribute", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_stream_create", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_stream_destroy", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_stream_synchronize", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_module_load_data", &[I64, I64], &[I64]), // ptx_ptr, ptx_len -> module
     RuntimeFuncSpec::new("rt_cuda_module_load_data_bytes", &[I64, I64], &[I64]), // ptx_ptr, ptx_len -> module
     RuntimeFuncSpec::new("rt_cuda_module_load_data_array", &[I64], &[I64]),
@@ -2396,6 +2436,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_file_view_map_ro_size_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_file_view_map_ro_read_slice_v1", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_file_view_map_ro_read_u32_le_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_file_view_map_ro_read_u64_le_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_file_view_map_ro_read_utf8_v1", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_file_view_map_ro_close_v1", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_pinned_archive_open_beneath_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_pinned_archive_device_v1", &[I64], &[I64]),
@@ -2414,6 +2456,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
         &[I8],
     ),
     RuntimeFuncSpec::new("rt_mem_snapshot_close", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_mem_trace_append_bytes", &[I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_mem_trace_append_array", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_file_write_text_at", &[I64, I64, I64], &[I64]), // path RuntimeValue, offset, data RuntimeValue -> bytes written
     RuntimeFuncSpec::new("rt_file_write_text_at_cached", &[I64, I64], &[I64]), // offset, data RuntimeValue -> bytes written on prepared cache
     RuntimeFuncSpec::new("rt_file_write_text_at_cached_repeat", &[I64, I64], &[I64]), // iterations, data RuntimeValue -> bytes written on prepared cache
@@ -2585,6 +2629,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_bdd_executed_total", &[], &[I64]),
     RuntimeFuncSpec::new("rt_bdd_failed_total", &[], &[I64]),
     RuntimeFuncSpec::new("rt_bdd_note_skip", &[], &[]),
+    RuntimeFuncSpec::new("rt_bdd_skip_tag_rv", &[I64], &[]),
     RuntimeFuncSpec::new("rt_bdd_expect_fail", &[I64, I64], &[]), // msg_ptr, msg_len
     RuntimeFuncSpec::new("rt_bdd_fail_rv", &[I64], &[]),           // msg (RuntimeValue text)
     RuntimeFuncSpec::new("rt_bdd_expect_eq", &[I64, I64], &[]),   // actual, expected
@@ -2943,6 +2988,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_process_read_stderr", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_stderr_state_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_write_stdin_bytes_some_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_close_stdin_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_piped_pid_for_generation_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_read_stdout_ref_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_stdout_state_ref_v1", &[I64, I64], &[I64]),
@@ -3844,5 +3890,24 @@ mod tests {
         assert!(funcs.iter().any(|f| tier_of(f.name) == RuntimeFuncTier::Alloc));
         assert!(funcs.iter().any(|f| tier_of(f.name) == RuntimeFuncTier::Sys));
         assert!(funcs.iter().any(|f| tier_of(f.name) == RuntimeFuncTier::Async));
+    }
+
+    #[test]
+    fn crypto_v2_sffi_abis_are_registered_exactly() {
+        let enc = spec_for("rt_tls13_aes256_gcm_encrypt").expect("aes256-gcm encrypt spec");
+        assert_eq!(enc.params, [I64, I64, I64, I64]);
+        assert_eq!(enc.returns, [I64]);
+
+        let dec = spec_for("rt_tls13_aes256_gcm_decrypt").expect("aes256-gcm decrypt spec");
+        assert_eq!(dec.params, [I64, I64, I64, I64, I64]);
+        assert_eq!(dec.returns, [I64]);
+
+        let ssh_v2 = spec_for("rt_ssh_aes256_gcm_decrypt_packet_v2").expect("ssh aes256-gcm v2 spec");
+        assert_eq!(ssh_v2.params, [I64, I64, I64, I64]);
+        assert_eq!(ssh_v2.returns, [I64]);
+
+        let ed = spec_for("rt_ed25519_verify_checked").expect("ed25519 verify checked spec");
+        assert_eq!(ed.params, [I64, I64, I64]);
+        assert_eq!(ed.returns, [I64]);
     }
 }

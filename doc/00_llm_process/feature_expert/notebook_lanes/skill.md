@@ -69,13 +69,13 @@ re-pointed at the new executors. Landed:
   mock, left broken since X4 landed) while updating its plugin-count assertion.
 
 - **K1** — `KernelSessionManager` + `NotebookExecutor` trait
-  (`src/lib/nogc_sync_mut/notebook/{session_manager,executor,types}.spl`). GPU-A1's
+  (`src/app/notebook/nogc_sync_mut/{session_manager,executor,types}.spl`). GPU-A1's
   composite-grammar extractors were already landed, so `validate_mode_spec` calls the
   real `test_executor_composite_parse.spl` helpers directly (no stub needed). Verify:
   `bin/simple test test/01_unit/lib/notebook/` — 18/18. Found and filed a real fixer
   bug: `bin/simple fix` on `spipe_missing_docstrings` corrupts a bare `describe "..."`
   string literal.
-- **K2** — `src/lib/nogc_sync_mut/notebook/local_exec.spl` (`LocalExec`/
+- **K2** — `src/app/notebook/nogc_sync_mut/local_exec.spl` (`LocalExec`/
   `LocalExecFactory`): accumulation/rollback/delta-output logic ported verbatim from
   pre-K2 `jupyter_kernel/main.spl`, which is now a thin JSON-lines front-end over
   `KernelSessionManager`. Fixed two real bugs while porting: (1) K1's
@@ -86,7 +86,7 @@ re-pointed at the new executors. Landed:
   real failure with blank `err` read as success. Verify: `test/03_system/tools/
   jupyter/` 22/22 (bit-identical to pre-K2 baseline), `jupyter_kernel_log_modes_spec`
   5/5, `test/01_unit/lib/notebook/` 18/18 (K1 regression).
-- **K3** — `src/lib/nogc_sync_mut/notebook/magics.spl`: parses/strips `%mode`, `%%mode`,
+- **K3** — `src/app/notebook/nogc_sync_mut/magics.spl`: parses/strips `%mode`, `%%mode`,
   `%lanes`, `%reset`, `%budget`, `%timeout`, `%onfault` from leading cell lines only
   (a `%` later in code, e.g. `10 % 3`, is untouched); unknown magics error with the
   full supported list. Does not duplicate `%mode`/`%%mode` resolution — that stays in
@@ -111,7 +111,7 @@ re-pointed at the new executors. Landed:
   documented in the module's header comment. Driven by `KernelSessionManager`
   (K1) in-process — no HTTP/WS (that's L3). `SimpleLabApp.create()` wires
   `KernelSessionManager.create(LocalExecFactory())` directly, using K2's
-  shared `LocalExec`/`LocalExecFactory` (`src/lib/nogc_sync_mut/notebook/
+  shared `LocalExec`/`LocalExecFactory` (`src/app/notebook/nogc_sync_mut/
   local_exec.spl`) — there is no separate Lab-local stand-in executor; the
   `lab_executor.spl` file and the `LabLocalExec`/`LabLocalExecFactory` names
   do not exist in the tree.
@@ -127,7 +127,7 @@ re-pointed at the new executors. Landed:
   Worked around with a `!= nil` check instead of `match`; see
   `doc/08_tracking/bug/match_on_optional_enum_variant_falls_to_wildcard_2026-08-07.md`.
 
-- **P1** — `src/lib/nogc_sync_mut/notebook/lsp_bridge.spl`: session-long Simple LSP
+- **P1** — `src/app/notebook/nogc_sync_mut/lsp_bridge.spl`: session-long Simple LSP
   subprocess bridge (real `rt_process_spawn_piped`-backed `StdioProcessTransport`
   from `std.editor.services.lsp_transport`, not the still-stub `LspClient` in that
   module). Real discovery: this repo's LSP completion/hover handlers shell out to
@@ -147,7 +147,7 @@ re-pointed at the new executors. Landed:
   (`rt_process_spawn_piped` unwired in the interpreter's dispatch table,
   `doc/08_tracking/bug/interpreter_sffi_missing_piped_process_externs_2026-07-29.md`).
 
-- **H2** — `src/lib/nogc_sync_mut/notebook/lane_locks.spl`: `LaneLockRegistry`
+- **H2** — `src/app/notebook/nogc_sync_mut/lane_locks.spl`: `LaneLockRegistry`
   (acquire/release/release_all_for_session/holder/is_held), generic string key
   shared by K4's remote lanes and a future GPU-lane consumer (GPU plan A3
   follow-up). Contention returns `"blocked: lane held by session <id>"` (matches
@@ -178,7 +178,7 @@ re-pointed at the new executors. Landed:
   the WS stream before issuing `execute` to see it. Auth/hardening (token,
   origin allow-list) is explicitly out of scope, deferred to H1; server binds
   localhost-only. Constructs `KernelSessionManager.create(LocalExecFactory())`
-  directly from K2's shared `std.nogc_sync_mut.notebook.local_exec` — same
+  directly from K2's shared `app.notebook.nogc_sync_mut.local_exec` — same
   wiring as L2's `main.spl`, no separate Lab-local executor. Verify: `bin/simple test
   test/03_system/tools/simple_lab/lab_http_api_spec.spl` (real subprocess +
   real loopback socket, create session -> execute -> WS events -> save/load
@@ -232,7 +232,7 @@ not a crash, left RED rather than weakened.
   including the two known RED items (L1's `--sdoctest` gap, H3's
   oversized-header gap) rather than hiding them.
 
-- **K6** — `src/lib/nogc_sync_mut/notebook/vulkan_exec.spl` (`VulkanExec`/
+- **K6** — `src/app/notebook/nogc_sync_mut/vulkan_exec.spl` (`VulkanExec`/
   `VulkanExecFactory`), the `interpreter(remote(vulkan(spvNN)))` lane. Wraps
   GPU plan C3's `VulkanLaneSession` + the checked-in `svmg_vulkan_kernel.spv`
   shader directly rather than `VulkanVmExecutor.run_source` — that call
@@ -260,7 +260,7 @@ not a crash, left RED rather than weakened.
   interrupt→blocked→reset recovery, SKIP-clean without a live Vulkan
   ICD/device.
 
-- **K5** — `src/lib/nogc_sync_mut/notebook/cuda_exec.spl` (`CudaExec`/
+- **K5** — `src/app/notebook/nogc_sync_mut/cuda_exec.spl` (`CudaExec`/
   `CudaExecFactory`), the `interpreter(remote(cuda(smNN[(resident)])))` lane.
   Wraps GPU plan B3's `CudaVmExecutor`/`CudaLaneSession` and B4's
   `ResidentSession` watchdog refusal gate per design §4.4. Both submodes
@@ -323,7 +323,7 @@ K5/K6 are both now landed; no remaining gap in this plan's own execution.
   `Router` router.spl:25); UI contract `src/lib/common/ui/semantic_contract.spl`;
   contract spec `test/03_system/gui/ui/shared_ui_contract_spec.spl`.
 - LSP backend: `src/app/lsp/main.spl`; editor grammar donor: `src/app/vscode_extension/`.
-- Landed: `src/lib/nogc_sync_mut/notebook/{session_manager,executor,types,ipynb,
+- Landed: `src/app/notebook/nogc_sync_mut/{session_manager,executor,types,ipynb,
   snb_sdn,magics,lane_locks,remote_exec,local_exec,lsp_bridge,vulkan_exec,
   cuda_exec}.spl` (K1-K6/L1/H2/P1/K2); `src/app/simple_lab/{export_sdoctest,main,
   lab_executor,lab_server}.spl` (L1/L2/L3); `tools/jupyter/kernel_wrapper.py`

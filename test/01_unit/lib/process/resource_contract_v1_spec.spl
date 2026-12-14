@@ -1,0 +1,41 @@
+"""The process resource contract is an import-free io-sffi leaf (lib-split Q3).
+
+std.common.perf.execution_metrics re-exports it, so a value built through
+one path is accepted by the other.
+"""
+
+use std.spec.*
+use std.common.process.resource_contract_v1.{TerminationEvidence, TerminationCause,
+    ResourceBudget, DecisionStatus, classify_termination}
+use std.common.perf.execution_metrics.{ResourceUsage, MetricDurationMs, MetricByteCount,
+    MetricProcessCount, MetricSignalNumber, MetricExitCode, ResourceEvidenceQuality,
+    evaluate_resource_budget}
+
+fn evidence(memory_max: bool, signal: i64) -> TerminationEvidence:
+    TerminationEvidence(infrastructure_failed: false, wall_watchdog_fired: false,
+        no_progress_watchdog_fired: false, cpu_limit_event: false, memory_high_event: false,
+        memory_max_event: memory_max, process_limit_event: false, output_limit_event: false,
+        externally_terminated: false, signal: signal, exit_code: 0)
+
+fn usage(wall: i64) -> ResourceUsage:
+    val zero = MetricByteCount(value: 0)
+    ResourceUsage(wall_ms: MetricDurationMs(value: wall), user_cpu_ms: MetricDurationMs(value: 0),
+        system_cpu_ms: MetricDurationMs(value: 0), peak_tree_charge_bytes: zero,
+        peak_direct_child_rss_bytes: zero, heap_live_end_bytes: zero, heap_peak_bytes: zero,
+        io_read_bytes: zero, io_write_bytes: zero, pids_peak: MetricProcessCount(value: 1),
+        evidence_quality: ResourceEvidenceQuality.ExactTree, termination: TerminationCause.Exited,
+        signal: MetricSignalNumber(value: 0), exit_code: MetricExitCode(value: 0))
+
+describe "process resource contract leaf":
+    it "classifies only affirmative termination evidence":
+        expect(classify_termination(evidence(true, 9)) == TerminationCause.MemoryMax).to_equal(true)
+        expect(classify_termination(evidence(false, 9)) == TerminationCause.Signal).to_equal(true)
+        expect(classify_termination(evidence(false, 0)) == TerminationCause.Exited).to_equal(true)
+
+    it "evaluates a leaf budget through the execution_metrics re-export":
+        val budget = ResourceBudget(max_wall_ms: 100, max_cpu_ms: 0, max_tree_charge_bytes: 0,
+            max_direct_child_rss_bytes: 0, max_io_read_bytes: 0, max_io_write_bytes: 0, max_pids: 0)
+        expect(evaluate_resource_budget(usage(50), budget).status == DecisionStatus.Pass).to_equal(true)
+        val over = evaluate_resource_budget(usage(150), budget)
+        expect(over.status == DecisionStatus.Failure).to_equal(true)
+        expect(over.reason).to_equal("wall budget exceeded")

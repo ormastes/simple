@@ -1,5 +1,7 @@
 # MCPGDB result receipt substring admission
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 P1 source finding at exact ab8d0c19209e7ce62df627f15be84158daf1e48f. Both native probe and host acceptance accept marker substrings rather than actual MI result headers. A quoted stream can supply all markers; extra errors and duplicates are ignored. No executable reproduction or native PASS claimed.
 
 Proposed pure mcpgdb_gdb_mi_receipts_valid_v1(output:text)->bool validates exact ordered unique raw tokens/classes1done,2done,3exit, accepts normal stream/OOB records without counting their text, and rejects malformed/unrequested result records. Retain process lifecycle, version and bundle identity checks. Four source/spec paths only; do not touch resident MI or selector lane.

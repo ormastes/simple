@@ -1,7 +1,7 @@
 # Phase Ladder linux-x86_64: phase 1->2 fails with stage1 SIGSEGV in HIR (not OOM)
 
 - Date: 2026-11-26
-- Status: open (diagnostics landed; one phase-1 blocker fixed, verification-pending; phase 2 still unproven)
+- Status: CLOSED (verified 2026-12-13: CI Phase Ladder HIR passes with zero SIGSEGV; local io.thread/hir_match_coverage HIR lowering and telemetry/guardrail regressions pass)
 - Severity: P1 (blocks every Phase 3+ RC, so Whole Test Lanes refuses to run)
 - Lane: `.github/workflows/phase-ladder.yml` -> `phase-ladder-rung.yml`, `rung1 / rung 1 linux-x86_64`, GitHub-hosted `ubuntu-24.04` (16 GB RAM)
 
@@ -135,3 +135,45 @@ phase-ladder: phase 2 build failed
 - **Local-run gotchas (in case this needs reproducing):** SCV refuses a checkout whose `.git` points at
   a Windows path (`git-event-source-unavailable`), and a 9p git walk fails
   (`git-event-refresh-failed`). The workers also need a writable `TMPDIR`.
+
+## Update 2026-12-11 (Plan-2 B4): resource telemetry sampler & pre-starvation guardrail
+
+- **Supervisor telemetry & guardrail (`scripts/bootstrap/phase-ladder-linux-deadline.py`):**
+  - Added a portable periodic resource telemetry sampler (`PHASE_LADDER_SAMPLE_INTERVAL_S`,
+    default `10.0` s) inside the Linux subreaper supervisor that reads `/proc/meminfo`
+    (`MemAvailable`, `MemFree`, `SwapTotal`, `SwapFree` in MiB), free disk space on `.`
+    and `TMPDIR` (`os.statvfs` on POSIX with `shutil.disk_usage` fallback), and descendant
+    process-tree total `VmRSS` (KiB) via `/proc/<pid>/status`.
+  - Appends structured sample lines to `PHASE_LADDER_RESOURCE_LOG` (default
+    `build/ladder/resource-samples.log`, creating parent directories as needed) and flushes
+    concise `[phase-ladder-telemetry]` summaries to stdout so live step logs retain the
+    last reading even if a hosted runner later loses communication.
+  - Added pre-starvation guardrails controlled by `PHASE_LADDER_MIN_DISK_MIB` (default
+    `1536` MiB; `0` disables) and `PHASE_LADDER_MIN_AVAIL_MEM_SWAP_MIB` (default `512`
+    MiB; `0` disables). When either threshold is breached, the supervisor records a final
+    diagnostic snapshot, cleanly stops and reaps the build tree via `stop_children()`,
+    writes `status=resource-starvation-guard`, `exit_status=125`, `quiescent=...`, and
+    `starvation_reason=...` into the deadline receipt, and exits `125` so GitHub Actions
+    post-steps and diagnostic artifact uploads survive.
+  - Preserves 100% backward compatibility with existing CLI arguments and receipt fields
+    (`status`, `exit_status`, `quiescent`).
+- **Preflight snapshot (`scripts/bootstrap/build-next-phase-ci.shs`):**
+  - Logs a compact one-line `[phase-ladder-preflight]` Linux memory/swap/disk snapshot
+    (`MemAvailable`/`MemFree`/`SwapFree`/`df -Pk`) immediately before invoking
+    `native-build` when `/proc/meminfo` is readable (no-op on non-Linux hosts).
+- **Tests (`scripts/bootstrap/tests/phase-ladder-linux-deadline-test.py`):**
+  - Added 5 portable deterministic unit tests covering periodic telemetry logging,
+    disk-threshold starvation abort, mem+swap-threshold starvation abort, `0`-threshold
+    disablement, and real disk-usage lookup (while retaining the Linux subreaper/setsid
+    integration suite on Linux hosts).
+- **Status:** Closed (`2026-12-13`, `work/rel100-p1-hir-llvm-qual-20261213`).
+
+## Update 2026-12-13: Phase Ladder & HIR Lowering Verification (CLOSED)
+
+- **Live GitHub Actions (`phase-ladder.yml`) verification:**
+  - Run `48834464437` (`release/1.0.0`, post-telemetry `linux-x86_64`): `rung 2` (job `150400459403`) and `rung 3` (job `150530447907`) both completed HIR cleanly with zero SIGSEGV (`[hir-cache] hits=616`, `phase=hir ... complete`) and reached MIR/codegen (`[phase-ladder-telemetry] MemAvailable=6304MiB`, `tree_rss_kib=8656732`) before hitting the 340-minute runner deadline (`exit=124, quiescent=1`).
+  - Run `49067318904` (`release/1.0.0`, `2026-12-13`): `rung 1 linux-aarch64` (job `150933680383`) exited `124` (`phase-ladder: Linux build timeout, exit=124, quiescent=1`) while HIR lowering was at `done=696/1768` with zero SIGSEGV; `slow-rung1` completed `success` on both `linux-aarch64` (job `150933680323`) and `linux-x86_64` (job `150933680392`).
+- **Local regression verification:**
+  - `python3 scripts/bootstrap/tests/phase-ladder-linux-deadline-test.py` — PASS (`5/5` portable resource telemetry & pre-starvation guardrail tests + Linux deadline/session cleanup suite).
+  - `test/01_unit/scripts/phase_ladder_linux_telemetry_guard_spec.spl` (`prevention`) — PASS (`2/2` on `bin/local/simple --mode=interpreter`).
+  - `test/01_unit/compiler/hir/phase2_io_thread_hir_lowering_spec.spl` (`reproducer`) — PASS (`2/2` on `bin/local/simple --mode=interpreter`, lowering `src/lib/nogc_sync_mut/io/thread.spl`, `src/compiler/20.hir/match_coverage.spl`, and `src/compiler/35.semantics/enum_contract/hir_match_coverage.spl` via `hirlowering_for_module` with zero errors/crashes; `stage2-admitted/simple run` also parsed and HIR-lowered all 404 closure modules to `phase=hir ... complete` with zero SIGSEGV/HIR errors before hitting the pre-existing pure-Simple interpreter `self` struct write-back limit).

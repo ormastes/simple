@@ -1,8 +1,9 @@
 # Ordinary non-Git script execution has no SCV admission or reusable index
 # authority. Immutable build/bootstrap paths must never enter this route.
 use app.io.env_ops.{env_get, env_unset, env_vars, cwd}
-use std.common.debug.assert_record_v1.{on_assert_parse_v1}
-use compiler.core.interpreter.eval_state.{eval_on_assert_mode}
+use app.debug.common.assert_record_v1.{on_assert_parse_v1}
+use compiler.core.interpreter.eval_state.{eval_on_assert_mode, eval_debug_ctrl_base, eval_debug_ctrl_owner}
+use app.debug.nogc_sync_mut.assert_channel_v1.{assert_channel_take_env_v1}
 use app.io.file_ops.{path_absolute, file_exists, file_is_regular_no_follow}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.path.{dirname}
@@ -36,15 +37,27 @@ fn _standalone_strict_key(name: text) -> bool:
         key.starts_with("SIMPLE_SCV_STRICT") or
         (key.starts_with("SIMPLE_") and (key.contains("_WORKER") or key.contains("_SHARD")))
 
+fn _without_on_assert(args: [text]) -> [text]:
+    var out: [text] = []
+    var past_sep = false
+    for a in args:
+        if a == "--":
+            past_sep = true
+        if past_sep or not a.starts_with("--on-assert="):
+            out.push(a)
+    out
+
 # reason: predicate classifies an argv route; it does not confer artifact or source admission
 @allow(primitive_api)
-pub fn ordinary_standalone_run(args: [text]) -> bool:
+pub fn ordinary_standalone_run(raw_args: [text]) -> bool:
+    # --on-assert=<mode> is accepted anywhere before `--` (`run --on-assert=debug app.spl` and
+    # `run app.spl --on-assert=debug`); its value is validated by run_ordinary_standalone.
+    val args = _without_on_assert(raw_args)
     if args.len() < 2 or args[0] != "run" or not args[1].ends_with(".spl"):
         return false
     # Tail options belong to cli_handle_run. Only its explicit program argv
     # separator is accepted here, preserving capture/profile semantics there.
-    val tail_at = if args.len() > 2 and args[2].starts_with("--on-assert="): 3 else: 2
-    if args.len() > tail_at and args[tail_at] != "--": return false
+    if args.len() > 2 and args[2] != "--": return false
     if not file_is_regular_no_follow(path_absolute(args[1])) or
             driver_admitted_epoch_active_v1(): return false
     val environment = match env_vars():
@@ -95,6 +108,11 @@ pub fn run_ordinary_standalone(raw_args: [text], gc_off: bool, gc_log: bool = fa
     # Interpreter reads the mode at the assert site (eval_builtins.spl __assert).
     # TODO(on-assert): native terminate_abort lane and --on-assert=continue semantics (continue is parsed, behaves as abort); design §7 Q1.
     eval_on_assert_mode = on_assert.mode
+    # N4-P2-11: take the owner's control channel out of the environment before the program
+    # runs, so children it spawns never halt on (or publish to) this session's channel.
+    val ctrl = assert_channel_take_env_v1()
+    eval_debug_ctrl_base = ctrl.base
+    eval_debug_ctrl_owner = ctrl.owner_pid
     var program: [text] = []
     if args.len() > 3:
         for index in 3..args.len(): program.push(args[index])

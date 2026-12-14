@@ -372,6 +372,20 @@ fn generic_array_values(value: &Value) -> Option<Vec<Value>> {
     }
 }
 
+/// Search in index order without reversing or widening the receiver.
+/// The caller supplies the equality policy (strict values or typed numeric lookup).
+pub(super) fn array_lookup(method: &str, len: usize, matches: impl FnMut(usize) -> bool) -> Value {
+    let index = if method == "last_index_of" {
+        (0..len).rposition(matches)
+    } else {
+        (0..len).position(matches)
+    };
+    match method {
+        "has" | "contains" => Value::Bool(index.is_some()),
+        _ => Value::Int(index.map_or(-1, |i| i as i64)),
+    }
+}
+
 /// Methods of a PACKED array answered without materializing its boxed view.
 ///
 /// `handle_array_methods` takes `&[Value]`, so dispatching a packed array to it
@@ -399,6 +413,10 @@ pub fn handle_packed_array_methods(
         "is_empty" => Value::Bool(arr.is_empty()),
         "first" => arr.get_value(0).unwrap_or(Value::Nil),
         "last" => arr.len().checked_sub(1).and_then(|i| arr.get_value(i)).unwrap_or(Value::Nil),
+        "index_of" | "last_index_of" => {
+            let needle = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
+            array_lookup(method, arr.len(), |i| arr.get_value(i).is_some_and(|item| item == needle))
+        }
         // Same evaluation order and errors as the boxed `write_span` arm.
         "write_span" => {
             let src = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
@@ -516,6 +534,9 @@ pub fn handle_array_methods(
             let idx_val = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
             match idx_val {
                 Value::Int(idx) if idx >= 0 && (idx as usize) < arr.len() => arr[idx as usize].clone(),
+                Value::UInt { value, .. } if usize::try_from(value).is_ok_and(|u| u < arr.len()) => {
+                    arr[value as usize].clone()
+                }
                 _ => Value::Nil,
             }
         }
@@ -778,18 +799,9 @@ pub fn handle_array_methods(
             // doc/08_tracking/bug/interp_unsigned_array_sum_returns_zero_2026-11-23.md
             sum_array_values(arr)
         }
-        "index_of" => {
-            let needle = args
-                .first()
-                .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-                .transpose()?
-                .unwrap_or(Value::Nil);
-            for (i, item) in arr.iter().enumerate() {
-                if item == &needle {
-                    return Ok(Some(Value::Int(i as i64)));
-                }
-            }
-            Value::Int(-1)
+        "index_of" | "last_index_of" => {
+            let needle = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
+            array_lookup(method, arr.len(), |i| arr[i] == needle)
         }
         "sort" => {
             let mut new_arr = arr.to_vec();
@@ -1483,6 +1495,16 @@ pub fn handle_byte_array_methods(
             "ptr" | "data_ptr" => return Ok(Some(Value::Int(bytes.as_ptr() as i64))),
             _ => {}
         }
+    }
+    if matches!(method, "index_of" | "last_index_of") {
+        let needle = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
+        return Ok(Some(array_lookup(method, bytes.len(), |i| {
+            let item = Value::UInt {
+                value: u64::from(bytes[i]),
+                width: 8,
+            };
+            item == needle
+        })));
     }
     // `write_span` validates and yields the COUNT; the receiver write-back is
     // the caller's (`evaluate_method_call_with_self_update` tail / the place and
@@ -2279,5 +2301,43 @@ mod keys_materialization_tests {
                 "hoisted .keys() must stay at 1 materialization for a {size}-entry dict"
             );
         }
+    }
+
+    #[test]
+    fn array_get_accepts_unsigned_integer_indices() {
+        let arr = vec![Value::text("a"), Value::text("b"), Value::text("c")];
+        let mut env = Env::new();
+        for width in [8u8, 16, 32, 64] {
+            env.insert("idx".to_string(), Value::UInt { value: 2, width });
+            let arg = Argument::new(None, Expr::Identifier("idx".to_string()));
+            let res = handle_array_methods(
+                &arr,
+                "get",
+                &[arg],
+                &mut env,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+            .expect("get succeeds")
+            .expect("get returns value");
+            assert_eq!(res, Value::text("c"));
+        }
+        env.insert("oob".to_string(), Value::UInt { value: 99, width: 8 });
+        let oob_arg = Argument::new(None, Expr::Identifier("oob".to_string()));
+        let oob_res = handle_array_methods(
+            &arr,
+            "at",
+            &[oob_arg],
+            &mut env,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect("at succeeds")
+        .expect("at returns Nil on OOB");
+        assert_eq!(oob_res, Value::Nil);
     }
 }

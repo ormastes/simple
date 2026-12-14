@@ -31,6 +31,7 @@ Covers the behavior asserted here; platform-specific behavior is out of scope.
 # conditional compilation that replaced the old #if/#elif/#else/#endif syntax.
 
 use compiler.core.parser_preprocessor.{preprocess_conditionals}
+use compiler.frontend.core.parser.{parse_module_silent, par_had_error_mirror_clear, par_had_error_mirror_get}
 
 describe "Preprocessor @when/@cfg":
     # @manual scenario evidence
@@ -181,3 +182,24 @@ describe "Preprocessor @when/@cfg":
             val source = "# Unicode —\n@cfg(false)\nfn hidden() -> text:\n    return \"숨김😀\"\n@cfg(true)\nfn kept() -> text:\n    return \"cpu — 한😀\"\n"
             val expected = "# Unicode —\n\n\n\n\nfn kept() -> text:\n    return \"cpu — 한😀\"\n"
             expect(preprocess_conditionals(source)).to_equal(expected)
+
+    # cfg_not_and_match_on_constants_parser_limits_2026-09-26 (Symptom 1)
+    describe "@cfg(not(...)) conditions":
+        it "evaluates not(...) and nested not(...) against real declarations":
+            step("not(false) and not(not(true)) keep declarations; not(true) blanks body")
+            val source = "@cfg(not(true))\nfn hidden():\n    return 1\n@cfg(not(false))\nfn kept_a():\n    return 2\n@cfg(not(not(true)))\nfn kept_b():\n    return 3\n"
+            val expected = "\n\n\n\nfn kept_a():\n    return 2\n\nfn kept_b():\n    return 3\n"
+            expect(preprocess_conditionals(source)).to_equal(expected)
+
+        it "evaluates @cfg(not(x86_64)) and @cfg(x86_64) as complementary arms":
+            step("Exactly one arch arm survives preprocessing on any host")
+            val source = "@cfg(x86_64)\nval ARCH = \"x86_64\"\n@cfg(not(x86_64))\nval ARCH = \"other\"\n"
+            val out = preprocess_conditionals(source)
+            expect(out.contains("val ARCH")).to_be(true)
+            expect(out.split("val ARCH").len() - 1).to_equal(1)
+
+        it "parses @cfg(not(x86_64)) without a closing-paren error":
+            step("Full parser accepts @cfg(not(<arch>)) from the bug reproducer")
+            par_had_error_mirror_clear()
+            parse_module_silent("@cfg(not(x86_64))\nval MACHINE: text = \"unknown\"\n", "cfg_not_repro.spl")
+            expect(par_had_error_mirror_get()).to_be(false)

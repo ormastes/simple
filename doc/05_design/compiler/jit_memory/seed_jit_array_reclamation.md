@@ -192,7 +192,7 @@ Each row mutates one name and reads the other. "copy" means the other name is un
 | A4 | callee does `x.push(9)` on its parameter | caller sees it | caller sees it |
 | A5 | `var b = ident(a); b[0] = 9` | copy | **alias** |
 | A6 | `h = Holder(xs: a, ..); a[0] = 9` | copy | **alias** |
-| A7 | closure captures `a`; `a[0] = 9`; call | copy | **alias** |
+| A7 | closure captures `a`; `a[0] = 9`; call | copy | The seed JIT and hosted native lowering snapshot the captured value before a parent write. A closure that only reads the built-in `a.len()` captures the scalar length when it escapes or can observe a parent write. A closure that mutates its capture gets a per-call copy. Fallthrough and early exits release proven-private copies. Sandbox, WASM and freestanding runtimes retain their existing lowering. Todo 1139 tracks escaping ownership cases. |
 | A8 | `g_slot = a; a[0] = 9` | copy | **alias** |
 | A9 | `rows.push(a); a[0] = 9` | copy | **alias** |
 | A10 | `b = a` (plain assign); `b[0] = 9` | copy | **alias** |
@@ -703,6 +703,131 @@ rows as the base.
 - `jit_block_array_release_spec.spl` (S1): its `tail expr` and `return` rows
   asserted that 1,000 returned arrays stay live. The caller now releases
   them, so the rows assert the values only.
+
+## 5c. Fresh text returned by a call (todo 1125, 2026-12-09)
+
+A string a call returns had no owner: only `+`, `to_string` and scalar
+conversions counted as fresh (`is_fresh_string_expr`), so `bang(w).len()`,
+`val t = bang(w)` and `bang(w) == "x"` leaked one string per evaluation
+(1.27 GB at 2e7 calls). Same shape as S3's fresh arrays:
+
+- **Callee proof** (`array_move.rs` `compute_fresh_texts`, `BorrowSummary::
+  returns_fresh_text`): a `-> text` free function whose every `return_leaves`
+  result is a fresh string, an interned literal (shared-flagged, so
+  `rt_string_free` refuses it), a `string_overwrite_locals` accumulator, or a
+  call to another such function (greatest fixpoint). A parameter, global,
+  field, element, method result (some return their receiver, e.g.
+  `rt_string_trim` on empty text) or `rt_value_to_string` of text is never a
+  leaf.
+- **Lambdas** (`fresh_text_lambda_locals`): a local bound once to a lambda
+  whose leaves are fresh, and only ever called. An untyped body `w + "!"`
+  qualifies when an operand is statically text (`rt_any_add` concatenates),
+  but its `any` result is only freed as a `print` / concat piece: a bare
+  method on an `any` receiver may bind by name suffix to a linked `T.method`,
+  so only a text-typed lambda result is freed as a query receiver.
+- **Caller confirmation**: the call must lower through the plain `Call` arm
+  (or the lambda's call) and its own result register is recorded in
+  `fresh_text_call_regs`; a converted register is not admitted.
+- **Release sites**: a let-bound local (S1 block release), a `+` piece, an
+  `rt_string_concat` interpolation piece (never an `rt_value_to_string`
+  argument, which returns a string argument itself), a text `==`/`!=`
+  operand, a `print` argument, and the receiver of a builtin scalar text
+  query (`len`, `contains`, ...; text-typed receivers only, never a user
+  `text.m` or UFCS function of that name).
+
+Second slice (2026-12-10):
+
+- **Borrowed text parameters** (`compute_text_borrows`, `BorrowSummary::
+  text_param_borrows`): a free function's `text` parameter that every
+  definition only reads (`text_locals_only_read`: scalar text queries,
+  comparisons, `+`, print; never written, bound, returned, stored or
+  captured, no `defer`), or passes bare to another borrowed parameter
+  (greatest fixpoint). A query method a user function could bind to (a free
+  `len`, a `text.len`) is not a read. The plain `Call` arm then drops each
+  owned fresh text argument (`is_owned_fresh_text`, unconverted register)
+  right after the call: `count_len(bang(w))`, `bang(bang(w))`.
+- **Call writes to an accumulator**: `string_overwrite_locals` admits a
+  `Let` / assignment whose value is a fresh-text call (or a confirmed method
+  result below), and a text local passed bare to a borrowed parameter
+  (`s = next(s)`) is a read. Lowering (`own_fresh_text_write`) stores the
+  confirmed call register, or a private `rt_string_concat(v, "")` copy when
+  the call did not lower plain (never observed in the jit spec sweep).
+- **`trim` / `lower` / `upper`**: the runtime now returns the shared cached
+  `""` for an empty receiver instead of the receiver itself, so these never
+  hand back a heap string they were given; the MIR fast path that emits
+  `rt_string_trim` / `_to_lower` / `_to_upper` records the result.
+- **`T.m` methods**: `compute_fresh_texts` admits a method under the
+  fresh-object method gates (`fresh_factory_name_ok`, object owner, `self`
+  of exactly the owner, `method_static`, `QualifiedTails`), and lowering
+  confirms the `MethodCallStatic` of that key (`last_method_result`).
+
+Third slice (2026-12-11):
+
+- **`replace`**: `rt_string_replace` never hands back its text receiver
+  any more (it copies when the pattern or replacement is not text). In the
+  JIT release lane `s.replace(a, b)` with text `a`, `b` lowers to an
+  explicit `rt_string_replace` call (no longer left to codegen's by-name
+  dispatch) whose result is confirmed; refused when a co-compiled function
+  could be what `replace` or `rt_string_replace` binds to
+  (`fresh_text_runtime_result_ok`, `BorrowSummary::shadows`). An `extern
+  fn` declaration of a runtime name binds to the runtime symbol and no
+  longer refuses (`compiler.core` declares `rt_string_trim` /
+  `rt_string_replace`); a definition in another loaded module is
+  co-compiled and so still refuses.
+- **Fresh receivers**: the fresh receiver of `trim` / `lower` / `upper` /
+  `replace` (`bang(w).trim()`, `(a + b).lower()`) is dropped after the
+  call, only when that call's own result register was confirmed.
+- **Reads through these methods**: `scan_pure_string_consumer` treats a
+  text local used as their receiver (and text arguments) as a pure read
+  unless the method or its runtime name is shadowed, so `s = cut(s.trim())`
+  keeps `s` an owned accumulator. That stops the growth only when `cut`
+  itself frees what it makes: with `cut` built on `replace`, 2,061,372 KB ->
+  30,052 KB per 1e7; with `cut` built on `substring` (whose result is not
+  admitted, below) 2,054,136 KB -> 1,271,168 KB. Fail closed: lowering a method so admitted
+  that does not reach its runtime function (no confirmed result) is an
+  internal error, which demotes the module to the interpreter.
+- **Tail `if` statement** (`return_leaves_with_tail_if`, text summary
+  only): a body ending in `if`/`else` whose arms each end in a value
+  expression (or such an `if`) contributes each arm's leaves.
+- **Returned local bound to a fresh-text call** (`val t = bang(w)`, `t`):
+  `compute_fresh_texts` reruns with the proven set while a local leaf was
+  refused and the set grows (each round assumes only proven names).
+- **Typed lambda result bound by `val`**: `compute_array_move_sites`
+  admits `val t = f(x)` for a text-typed fresh-text lambda local
+  (`fresh_text_lambda_locals`); lowering confirms the call register.
+- **Ownership decided at creation** (`mir::string_release_owner`, the last
+  pass over the JIT lane's MIR): a string made while a transient scope or
+  session is live is that scope's, and its end may free it mid-block and a
+  kept string take the address, which no release-time check can tell
+  apart. Every `Drop { STRING }` becomes `rt_string_release_fresh(v,
+  unscoped)`, with `unscoped` the `rt_string_unscoped(v)` answer asked right
+  after the instruction that made `v` (Rust: no scope or session live; C:
+  no TRANSIENT/SESSION flag). A value read from a local carries the answer
+  taken when the local was written, in a companion `i64` local (0 until
+  written); a local whose address escapes, a parameter, a generator or
+  async function, and a module that co-compiles either name get no release
+  (a leak, never a wrong free). Same shape as `rt_closure_unscoped` (todo
+  1124). Scope begin / fresh text / scope end / 3000 kept strings: the kept
+  strings read back wrong on the previous seed for `replace`, `+`, a fresh
+  call and `trim`, and all read back after (`jit_fresh_text_scope_owner_spec`).
+
+Not admitted yet (leaks, never a wrong free): `substring` results
+(`rt_slice_text_bytes` returns the receiver itself for the whole string;
+copying it instead would allocate wherever the result is not released,
+`b.count(w.substring(0))` 29,972 KB -> 654,588 KB per 1e7), and so a text
+local read through `substring` is not a pure read either; an untyped
+lambda's `any` result read as a receiver (`f(w).len()`: name-suffix
+binding of a bare method on `any`) or bound by `val` (an `any` slot);
+fresh text passed as an argument of a lambda, indirect or method call
+(`b.count(bang(x))`), and as a `replace` pattern or replacement
+(`x.replace("b", bang(x))`). Specs:
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_call_release_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_tail_forms_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_arg_shadow_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_method_shadow_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_scope_owner_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_release_shadow_spec.spl`,
+`test/01_unit/compiler_core/interpreter/jit_fresh_text_user_builtin_spec.spl`.
 
 ## 6. Open owner decisions
 

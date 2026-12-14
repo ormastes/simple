@@ -105,7 +105,15 @@ bundle_sources() {
     _spl="$1/src/compiler/70.backend/backend/runtime_compiler.spl"
     [ -f "$_spl" ] || _spl="$ROOT/src/compiler/70.backend/backend/runtime_compiler.spl"
     [ -f "$_spl" ] || return 1
-    awk '/^pub fn runtime_core_c_sources_v1\(\)/ {f=1; next} f && /^    \[/ {gsub(/[\[\]",]/, " "); print; exit}' "$_spl"
+    awk '/^pub fn runtime_core_c_sources_v1\(\)/ {f=1; next}
+         f && /^pub fn / {exit}
+         f && /^    \[/ {
+             if ($0 !~ /\][[:space:]]*$/) exit 2
+             gsub(/[\[\]",]/, " ")
+             if (!NF) exit 2
+             print; found=1; exit
+         }
+         END {if (!found) exit 2}' "$_spl" || return 2
     case "$(host_os)" in
         windows) printf 'platform/async_driver platform/async_windows\n' ;;
     esac
@@ -137,23 +145,31 @@ scan() {
         _rc=$?
         if [ "$_rc" -ne 0 ]; then
             # External-SDK skip: every error is a missing header that exists nowhere in the repo.
-            _missing="$(grep -o "fatal error: '[^']*' file not found" "$TMP/diag" | sed "s/fatal error: '\(.*\)' file not found/\1/")"
+            _missing=$(sed -n "s/.*fatal error: '\\([^']*\\)' file not found.*/\\1/p" "$TMP/diag") || return 2
             _only_sdk=1
             [ -n "$_missing" ] || _only_sdk=0
             for _h in $_missing; do
                 _base="$(basename "$_h")"
-                if find "$_root/src/runtime" "$_root/include" -name "$_base" 2>/dev/null | grep -q .; then _only_sdk=0; fi
+                for _dir in "$_root/src/runtime" "$_root/include"; do
+                    if [ "$_dir" = "$_root/include" ] && [ ! -e "$_dir" ]; then continue; fi
+                    find "$_dir" -name "$_base" > "$TMP/headers" || return 2
+                    if [ -s "$TMP/headers" ]; then _only_sdk=0; fi
+                done
             done
             if [ "$_only_sdk" -eq 1 ]; then SCAN_SKIPPED=$((SCAN_SKIPPED + 1)); continue; fi
             { printf '%s: ' "$_name.c"; head -n 1 "$TMP/diag"; } >> "$TMP/compile_fail"
             continue
         fi
-        SCAN_OBJS=$((SCAN_OBJS + 1))
-        "$NM_BIN" --defined-only "$_obj" 2>/dev/null | awk -v o="$_name.c" '
+        "$NM_BIN" --defined-only "$_obj" > "$TMP/symbols" || {
+            printf '%s: nm failed\n' "$_name.c" >> "$TMP/compile_fail"
+            return 2
+        }
+        awk -v o="$_name.c" '
             NF >= 3 && ($2 == "T" || $2 == "D" || $2 == "B" || $2 == "R") {
                 s = $3; sub(/^_/, "", s)
                 if (s ~ /^(rt_|spl_)/) printf "%s\t%s\n", s, o
-            }' >> "$TMP/defs"
+            }' "$TMP/symbols" >> "$TMP/defs" || return 2
+        SCAN_OBJS=$((SCAN_OBJS + 1))
     done
     [ -s "$TMP/compile_fail" ] && return 1
     return 0
@@ -161,9 +177,11 @@ scan() {
 
 # duplicates: prints "name(obj1,obj2,...)" per symbol defined by >1 object.
 duplicates() {
-    sort -u "$TMP/defs" | awk -F'\t' '
+    sort -u "$TMP/defs" > "$TMP/pairs" || return 2
+    awk -F'\t' '
         { n[$1]++; o[$1] = (o[$1] == "" ? $2 : o[$1] "," $2) }
-        END { for (s in n) if (n[s] > 1) printf "%s(%s)\n", s, o[s] }' | sort
+        END { for (s in n) if (n[s] > 1) printf "%s(%s)\n", s, o[s] }' "$TMP/pairs" > "$TMP/duplicates" || return 2
+    sort "$TMP/duplicates"
 }
 
 selftest() {
@@ -193,7 +211,7 @@ EOF
     _fails=0
     # F1: the incident shape must FAIL naming all three duplicated symbols and both objects.
     scan "$_fx" runtime_process_tree runtime_process_owned runtime_memory || { echo "selftest F1: unexpected compile failure: $(cat "$TMP/compile_fail")"; _fails=$((_fails + 1)); }
-    _d="$(duplicates | tr '\n' ' ')"
+    _d=$(duplicates) || verdict_error "selftest F1 duplicate scan failed"
     case "$_d" in
         *"rt_proc_start_time(runtime_process_owned.c,runtime_process_tree.c)"*"rt_process_kill_tree(runtime_process_owned.c,runtime_process_tree.c)"*"rt_process_tree_support(runtime_process_owned.c,runtime_process_tree.c)"*) : ;;
         *) echo "selftest F1 FAILED: duplicates were [$_d]"; _fails=$((_fails + 1)) ;;
@@ -201,7 +219,8 @@ EOF
     case "$_d" in *rt_process_spawn\(*|*rt_heap_live_bytes*|*helper*) echo "selftest F1 FAILED: single-owner or static symbol reported as duplicate [$_d]"; _fails=$((_fails + 1)) ;; esac
     # F2: the same files without the including owner must PASS (0 duplicates, 2 objects).
     scan "$_fx" runtime_process_tree runtime_memory || { echo "selftest F2: unexpected compile failure"; _fails=$((_fails + 1)); }
-    [ -z "$(duplicates)" ] || { echo "selftest F2 FAILED: clean pair reported duplicates"; _fails=$((_fails + 1)); }
+    _d=$(duplicates) || verdict_error "selftest F2 duplicate scan failed"
+    [ -z "$_d" ] || { echo "selftest F2 FAILED: clean pair reported duplicates"; _fails=$((_fails + 1)); }
     [ "$SCAN_OBJS" -eq 2 ] || { echo "selftest F2 FAILED: expected 2 objects, got $SCAN_OBJS"; _fails=$((_fails + 1)); }
     # F3: an external-SDK header is SKIPPED, never counted and never a pass by itself.
     scan "$_fx" runtime_broken runtime_memory || { echo "selftest F3: SDK skip reported as failure"; _fails=$((_fails + 1)); }
@@ -211,7 +230,7 @@ EOF
     # F5: a missing source is a scan failure (-> ERROR), not silently 0 objects.
     if scan "$_fx" runtime_nonexistent runtime_memory; then echo "selftest F5 FAILED: missing source passed the scan"; _fails=$((_fails + 1)); fi
     # F6: the bundle list extraction from runtime_compiler.spl yields the real owners.
-    _b="$(bundle_sources "$ROOT" | tr '\n' ' ')"
+    _b=$(bundle_sources "$ROOT") || verdict_error "selftest F6 bundle extraction failed"
     case "$_b" in *runtime_process_tree*runtime_process_owned*) : ;; *) echo "selftest F6 FAILED: bundle list [$_b]"; _fails=$((_fails + 1)) ;; esac
     rm -f "$TMP"/*.o
     [ "$_fails" -eq 0 ] || verdict_error "selftest failed ($_fails fixture(s))"
@@ -223,18 +242,19 @@ if [ "$RUN_SELFTEST" -eq 1 ] || [ "$ONLY_SELFTEST" -eq 1 ]; then selftest; fi
 
 [ -f "$SCAN_ROOT/src/runtime/runtime.c" ] || verdict_error "$SCAN_ROOT holds no src/runtime/runtime.c"
 if [ -z "$SOURCES" ]; then
-    SOURCES="$(bundle_sources "$SCAN_ROOT" | tr '\n' ' ')"
+    SOURCES=$(bundle_sources "$SCAN_ROOT") || verdict_error "invalid runtime bundle source list"
     [ -n "$SOURCES" ] || verdict_error "could not read runtime_core_c_sources_v1 from $SCAN_ROOT/src/compiler/70.backend/backend/runtime_compiler.spl"
 fi
 # shellcheck disable=SC2086  # the list is deliberately word-split.
 if ! scan "$SCAN_ROOT" $SOURCES; then
-    verdict_error "runtime object(s) failed to compile in $SCAN_ROOT: $(tr '\n' ';' < "$TMP/compile_fail")"
+    verdict_error "runtime object compilation or inventory failed in $SCAN_ROOT: $(tr '\n' ';' < "$TMP/compile_fail")"
 fi
 [ "$SCAN_OBJS" -gt 1 ] || verdict_error "only $SCAN_OBJS object(s) compiled ($SCAN_SKIPPED skipped); a duplicate needs two"
-SYMS=$(sort -u "$TMP/defs" | cut -f1 | sort -u | wc -l | tr -d ' ')
+SYMS=$(awk -F '\t' '!seen[$1]++ {n++} END {print n+0}' "$TMP/defs") || verdict_error "symbol count failed"
 [ "$SYMS" -gt 0 ] || verdict_error "0 rt_*/spl_* symbols defined across $SCAN_OBJS objects"
-DUPS="$(duplicates)"
+DUPS=$(duplicates) || verdict_error "duplicate scan failed"
 if [ -n "$DUPS" ]; then
-    verdict_fail "$SYMS symbol(s) checked across $SCAN_OBJS object(s) in $SCAN_ROOT, $(printf '%s\n' "$DUPS" | wc -l | tr -d ' ') duplicated: $(printf '%s' "$DUPS" | tr '\n' ' ')"
+    N_DUP=$(awk 'END {print NR}' "$TMP/duplicates") || verdict_error "duplicate count failed"
+    verdict_fail "$SYMS symbol(s) checked across $SCAN_OBJS object(s) in $SCAN_ROOT, $N_DUP duplicated: $(printf '%s' "$DUPS" | tr '\n' ' ')"
 fi
-verdict_pass "$SYMS symbol(s) checked across $SCAN_OBJS object(s) in $SCAN_ROOT, 0 duplicated ($SCAN_SKIPPED skipped for unavailable external dependencies)"
+echo "PASS — $SYMS symbol(s) checked across $SCAN_OBJS object(s) in $SCAN_ROOT, 0 duplicated ($SCAN_SKIPPED skipped for unavailable external dependencies)"

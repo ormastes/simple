@@ -438,3 +438,14 @@ run is listed in the verification log line of the shard.
 
 - Source-verified `src/compiler_rust/compiler/src/interpreter_module/module_loader.rs:1295-1314` (`strict_use_enabled()` defaults OFF unless `SIMPLE_STRICT_USE=1`).
 - `UIEC_BIN=/home/yoon/dev/simple/bin/local/simple sh scripts/check/check-undefined-import-run-exit-code.shs`: `FAIL — 5 fixture(s) checked, defect(s): facade-reexport-undefined-exits-0`. Pure-Simple loader parity and 31-file census remain `open`.
+
+## 2026-12-11 — pure-Simple strict-lane parity (`work/rel100-ss6-switch-bugs-20261211`)
+
+The default was not flipped. The pure-Simple loader already had the warn lane,
+but it ignored `SIMPLE_STRICT_USE=1`. `module_loader_core.spl` now has
+`check_unprovided_use_names(.., strict)`. In strict mode, the first
+unprovided braced name becomes the eval error, and `load_module_selective`
+returns 0. This matches the seed's `unprovided_use_outcome`.
+`use_warning_unprovided_names_spec` has two new examples. They failed before
+the change (strict load returned 1) and pass after it (8/8). Registered-surface
+narrowing was not attempted, because it needs the full resolution census first.

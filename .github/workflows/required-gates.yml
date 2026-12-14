@@ -26,7 +26,8 @@ jobs:
   # < 1 min, pre-push < 20 s). It runs the SAME fast, diff-scoped set the
   # pre-push hook runs, against the PR's own base..head range, so enforcement
   # does not depend on local hooks (pushes bypassed the hook that day). The
-  # 47-step ratchet lane below keeps running on every PR and on main as the
+  # release lane also checks SDN and sidecar changes in the combined tree.
+  # The 47-step ratchet lane below keeps running on every PR and on main as the
   # NON-required "(extended)" job; heavy proofs (cargo check, C compile, test
   # sweeps, advisory gates) belong there or post-merge, never here.
   #
@@ -95,6 +96,7 @@ jobs:
           sparse-checkout: |
             bin
             scripts/check
+            scripts/audit
             scripts/vcs
             scripts/bootstrap
             scripts/setup
@@ -114,6 +116,10 @@ jobs:
             src/runtime
             src/compiler
             src/compiler_rust/compiler
+            src/compiler_rust/parser
+            src/compiler_rust/lib/std/src/spec
+            src/compiler_rust/lib/std/src/sys/sffi
+            src/compiler_rust/lib/std/src/tooling/testing
             src/compiler_rust/driver
             src/compiler_rust/runtime
             src/compiler_rust/native_all
@@ -123,9 +129,23 @@ jobs:
             src/lib
             src/app
             src/os/libc
+            src/os/kernel/scheduler
+            src/os/kernel/arch/riscv32
             src/os/port/llvm
+            test/01_unit/app/ui
+            test/03_system/app/nvme_firmware
+            test/03_system/gui
+            test/fixtures/html_css
+            test/fixtures/check
+            test/fixtures/native_object_cache_granularity
+            test/fixtures/browser/conformance
+            test/03_system/feature/web_platform/css
+            test/01_unit/runtime
+            test/09_baselines/engine2d_simd
             test/01_unit/scripts
+            test/helpers
             test/01_unit/os/port
+            test/fixtures/llm_acceptance
             test/fixtures/xray
             test/05_perf/ctype
             test/perf/ctype
@@ -211,7 +231,7 @@ jobs:
             fi
           fi
 
-      - name: Provision xxhsum and verify LLVM toolchain
+      - name: Provision guard tools and verify LLVM toolchain
         shell: sh
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -245,6 +265,7 @@ jobs:
           fi
           pkgs=""
           command -v xxhsum >/dev/null 2>&1 || pkgs="$pkgs xxhash"
+          command -v rg >/dev/null 2>&1 || pkgs="$pkgs ripgrep"
           command -v clang >/dev/null 2>&1 || pkgs="$pkgs clang"
           command -v ld.lld >/dev/null 2>&1 || pkgs="$pkgs lld"
           sh scripts/check/check-runtime-link-completeness.shs --resolve-only >/dev/null 2>&1 || pkgs="$pkgs llvm"
@@ -269,6 +290,170 @@ jobs:
             fi
             : > "$RUNNER_TEMP/pr-endpoints-fetched"
           fi
+
+      - name: Exercise sealed database sync against isolated repositories
+        shell: sh
+        run: |
+          timeout 30 sh test/01_unit/scripts/seal_committed_inventory_test.shs
+          timeout 30 sh test/01_unit/scripts/seal_hash_verdict_test.shs
+          timeout 30 sh test/01_unit/scripts/gh_pr_sdn_inventory_test.shs
+          timeout 30 sh test/01_unit/scripts/gh_pr_sdn_sync_seals_test.shs
+          timeout 30 sh test/01_unit/scripts/gh_pr_sdn_race_test.shs
+          timeout 60 sh test/01_unit/scripts/gh_pr_sdn_reseal_test.shs
+
+      - name: Verify seals in the release merge tree
+        if: (github.event_name == 'pull_request' && startsWith(github.base_ref, 'release/')) || (github.event_name == 'merge_group' && startsWith(github.event.merge_group.base_ref, 'refs/heads/release/'))
+        shell: sh
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -eu
+          # Event checkout is GitHub's synthetic PR or merge-group commit.
+          # Individually valid heads can merge cleanly and leave two .csm files.
+          _merge=$(git rev-parse HEAD)
+          [ "$_merge" = "$GITHUB_SHA" ]
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # A depth-1 checkout can read the recorded parents without having
+            # either commit available locally yet.
+            _parents=$(git cat-file -p "$_merge" | sed -n '/^$/q; s/^parent //p')
+            _base=$(printf '%s\n' "$_parents" | sed -n '1p')
+            _head=$(printf '%s\n' "$_parents" | sed -n '2p')
+            if [ -z "$PR_HEAD" ] || [ "$_head" != "$PR_HEAD" ]; then
+              echo "Release seal check expected a merge of PR head $PR_HEAD, checked out $_merge"
+              exit 1
+            fi
+          else
+            _base=$QUEUE_BASE
+          fi
+          [ -n "$_base" ]
+          if ! git cat-file -e "$_base^{commit}" 2>/dev/null; then
+            git fetch --no-tags --no-recurse-submodules --quiet --depth=1 --filter=blob:none origin "$_base"
+          fi
+          # Compare committed records in the actual merge, including changes
+          # to Markdown alone. An empty range is outside this guard's scope.
+          _bug_changes=$(git diff --no-renames --diff-filter=MDT --name-only "$_base" "$_merge" -- ':(top,glob)doc/08_tracking/bug/**/*.md')
+          if [ -n "$_bug_changes" ]; then
+            sh scripts/check/check-bug-records-not-truncated.shs "$_base" "$_merge"
+          fi
+          _changes=$(git diff --name-only --no-renames "$_base" "$_merge" -- '*.sdn' '*.csm')
+          if [ -z "$_changes" ]; then
+            echo "No SDN or seal changes in the release merge tree"
+            exit 0
+          fi
+
+          _seal=$(mktemp -d "$RUNNER_TEMP/merge-seals.XXXXXX")
+          trap 'rm -rf "$_seal"' EXIT
+          git show "$_base:scripts/check/check-sdn-crc32-sealed.shs" > "$_seal/check-sdn-crc32-sealed.shs"
+          git show "$_base:scripts/check/sdn-seal-lib.shs" > "$_seal/sdn-seal-lib.shs"
+          # A sparse clone can fetch all SDN blobs needed by the checker in
+          # one request instead of letting each git grep read fetch separately.
+          git ls-tree -r "$_merge" > "$_seal/tree"
+          awk '$2 == "blob" && $0 ~ /\.(sdn|csm)$/ { print $3 }' "$_seal/tree" | sort -u > "$_seal/want"
+          git cat-file --batch-all-objects --unordered --batch-check='%(objectname)' > "$_seal/objects"
+          sort -u "$_seal/objects" > "$_seal/have"
+          comm -23 "$_seal/want" "$_seal/have" > "$_seal/missing"
+          if [ -s "$_seal/missing" ]; then
+            git -c fetch.negotiationAlgorithm=noop fetch origin --no-tags --no-write-fetch-head \
+              --recurse-submodules=no --filter=blob:none --quiet --stdin < "$_seal/missing"
+          fi
+          sh "$_seal/check-sdn-crc32-sealed.shs" --root "$PWD" --range "$_base..$_merge"
+          git show "$_merge:doc/08_tracking/todo/todo_db.sdn" > "$_seal/todo_db.sdn"
+          sh scripts/check/check-todo-db-ids.shs "$_seal/todo_db.sdn"
+
+      # Only the gate's diagnostic and control-flow fixtures run here.
+      # The full native compiler probe needs a separately built compiler.
+      - name: Check native extern guard behavior with small fixtures
+        shell: sh
+        run: timeout 30 sh scripts/check/check-native-extern-fabrication.shs --selftest
+
+      - name: Verify browser manifest pins and ledger without running browser cases
+        shell: sh
+        run: timeout 30 sh scripts/check/check-simple-web-browser-conformance-contract.shs
+
+      - name: Check core library purity against the existing baseline
+        shell: sh
+        run: timeout 30 sh scripts/check/check-core-lib-purity.shs
+
+      - name: Verify NVMe boot wrapper coverage with simulated QEMU
+        shell: sh
+        run: |
+          set -eu
+          timeout 30 sh scripts/check/check-nvme-baremetal-wrapper-coverage.shs --self-test
+          timeout 30 sh scripts/check/check-nvme-baremetal-wrapper-coverage.shs --strict
+
+      - name: Verify Codex resume ownership with isolated fake processes
+        shell: sh
+        run: timeout 30 sh scripts/check/codex-run-guard-test.shs
+
+      - name: Verify GUI widget coverage and reject incomplete inventories
+        shell: sh
+        env:
+          REPORT_PATH: build/gui_widget_rendering_fixture_coverage/report.md
+        run: |
+          timeout 30 sh scripts/check/check-gui-widget-rendering-fixture-coverage.shs
+          timeout 30 sh test/01_unit/scripts/gui_widget_inventory_test.shs
+
+      - name: Verify guarded child cleanup after parent death
+        shell: sh
+        run: timeout 60 sh scripts/check/check-process-parent-death-c.shs
+
+      - name: Verify Engine2D SIMD C kernels
+        shell: sh
+        env:
+          ENGINE2D_ROW_SCHEDULING_SKIP_PERF: '1'
+        run: timeout 60 sh scripts/check/check-engine2d-simd-c-kernels.shs
+
+      - name: Verify host ROCm provider against the mock library
+        shell: sh
+        run: timeout 30 sh scripts/check/check-runtime-rocm-provider.shs
+
+      - name: Check bug record preservation and evidence digests
+        shell: sh
+        run: |
+          timeout 30 sh test/01_unit/scripts/bug_record_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/sosix_evidence_failures_test.shs
+          timeout 180 sh test/01_unit/scripts/simpleos_acceptance_failures_test.shs --with-matrix
+          timeout 30 sh test/01_unit/scripts/host_digest_exit_test.shs
+
+      - name: Verify scan coverage and incomplete inventory handling
+        shell: sh
+        run: |
+          timeout 60 sh scripts/check/check-scan-guard-vacuity.shs
+          timeout 60 sh test/01_unit/scripts/fpga_freshness_test.shs
+          timeout 60 sh test/01_unit/scripts/simpleos_matrix_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/spec_layout_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/tool_lookup_test.shs
+          timeout 60 sh test/01_unit/scripts/wm_provider_freshness_test.shs
+          timeout 60 sh test/01_unit/scripts/wm_manifest_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/evidence_failure_test.shs
+          timeout 60 sh test/01_unit/scripts/todo_db_ids_test.shs
+          timeout 60 sh test/01_unit/scripts/rtl_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/nand_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/rv32_nand_link_test.shs
+          timeout 60 sh test/01_unit/scripts/renderdoc_inventory_test.shs scripts/check/check-renderdoc-capture-inventory.shs
+          timeout 60 sh test/01_unit/scripts/freebsd_hash_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/fpga_manifest_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/render_inventory_test.shs scripts/check/check-render-evidence-inventory.shs
+          timeout 60 sh test/01_unit/scripts/mci_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/gui_artifact_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/gtk_inventory_test.shs
+          timeout 60 sh test/01_unit/scripts/bootstrap_portability_scan_test.shs
+          timeout 60 sh test/01_unit/scripts/div_geometry_scan_test.shs
+          timeout 60 sh test/01_unit/scripts/web_size_scan_test.shs
+          timeout 60 sh test/fixtures/check/api_seed_inventories.shs
+          timeout 60 sh test/fixtures/check/caret_plan_inventory.shs
+          timeout 60 sh test/fixtures/check/extern_inventory.shs
+          timeout 60 sh test/fixtures/check/jit_observer_bridges.shs
+          timeout 60 sh test/fixtures/check/llm_public_inventory.shs
+          timeout 60 sh test/fixtures/check/native_cache_inventory.shs
+          timeout 60 sh test/fixtures/check/portability_inventory.shs
+          timeout 60 sh test/fixtures/check/bodyless_block_parity.shs
+          timeout 60 sh test/fixtures/check/sffi_io_owners.shs
+          timeout 60 sh test/fixtures/check/sffi_cache_owners.shs
+          timeout 60 sh test/fixtures/check/sffi_clock_owners.shs
+          timeout 60 sh test/fixtures/check/sffi_child_verdicts.shs
+          timeout 60 sh test/fixtures/check/sffi_revision_inventory.shs
 
       - name: Fast push-tier and contract gates on the PR range
         shell: sh
@@ -329,7 +514,10 @@ jobs:
           fi
 
           (
-            sh scripts/check/check-llvm-nm-resolve-selftest.shs
+            sh scripts/check/check-llvm-nm-resolve-selftest.shs &&
+            sh test/fixtures/check/runtime_link_inputs.shs &&
+            sh test/fixtures/check/partial_guard_inventory.shs &&
+            sh test/fixtures/check/runtime_inventory.shs
           ) >"$RUNNER_TEMP/fg-llvm-nm.log" 2>&1 </dev/null &
           _pid_llvm_nm=$!
 

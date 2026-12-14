@@ -8,6 +8,8 @@
 #
 # Reference: RFC 8446 §4.1.2, §4.1.3, §4.3.1, §4.4.2, §4.4.3, §4.4.4.
 
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+
 # ============================================================================
 # Data classes
 # ============================================================================
@@ -70,6 +72,8 @@ class Tls13ServerContext:
     server_app_iv: [u8]
     client_seq: u64
     server_seq: u64
+    # An empty value means the handshake did not negotiate a protocol.
+    selected_alpn: [u8] = []
 
 class Tls13ServerHandshakeMaterial:
     """Offline-prepared server-side handshake crypto material.
@@ -115,3 +119,65 @@ enum Tls13AcceptResult:
 enum Tls13ServerHandshakeResult:
     Prepared(material: Tls13ServerHandshakeMaterial)
     Failed(reason: text)
+
+enum Tls13HybridMode:
+    Disabled
+    Preferred
+    Required
+
+struct Tls13ServerContextWipeReceiptV1:
+    attempted_bytes: u64
+    overwritten_bytes: u64
+    residual_nonzero_bytes: u64
+
+    fn verified() -> bool:
+        self.attempted_bytes > 0u64 and
+            self.overwritten_bytes == self.attempted_bytes and
+            self.residual_nonzero_bytes == 0u64
+
+fn _tls13_wipe_slot_v1(mut buf: [u8], attempted: u64, overwritten: u64, residual: u64) -> (u64, u64, u64):
+    val n = buf.len()
+    if n == 0u64:
+        return (attempted, overwritten, residual)
+    val report = secure_zero_u8_slots(buf)
+    (attempted + n, overwritten + report.overwritten_slots, residual + report.residual_nonzero_slots)
+
+fn tls13_server_context_wipe_v1(mut context: Tls13ServerContext) -> Tls13ServerContextWipeReceiptV1:
+    var attempted: u64 = 0u64
+    var overwritten: u64 = 0u64
+    var residual: u64 = 0u64
+    val r1 = _tls13_wipe_slot_v1(context.server_random, attempted, overwritten, residual)
+    attempted = r1.0
+    overwritten = r1.1
+    residual = r1.2
+    val r2 = _tls13_wipe_slot_v1(context.server_keyshare_pub, attempted, overwritten, residual)
+    attempted = r2.0
+    overwritten = r2.1
+    residual = r2.2
+    val r3 = _tls13_wipe_slot_v1(context.client_app_key, attempted, overwritten, residual)
+    attempted = r3.0
+    overwritten = r3.1
+    residual = r3.2
+    val r4 = _tls13_wipe_slot_v1(context.client_app_iv, attempted, overwritten, residual)
+    attempted = r4.0
+    overwritten = r4.1
+    residual = r4.2
+    val r5 = _tls13_wipe_slot_v1(context.server_app_key, attempted, overwritten, residual)
+    attempted = r5.0
+    overwritten = r5.1
+    residual = r5.2
+    val r6 = _tls13_wipe_slot_v1(context.server_app_iv, attempted, overwritten, residual)
+    attempted = r6.0
+    overwritten = r6.1
+    residual = r6.2
+    val r7 = _tls13_wipe_slot_v1(context.selected_alpn, attempted, overwritten, residual)
+    attempted = r7.0
+    overwritten = r7.1
+    residual = r7.2
+    context.client_seq = 0u64
+    context.server_seq = 0u64
+    Tls13ServerContextWipeReceiptV1(
+        attempted_bytes: attempted,
+        overwritten_bytes: overwritten,
+        residual_nonzero_bytes: residual
+    )

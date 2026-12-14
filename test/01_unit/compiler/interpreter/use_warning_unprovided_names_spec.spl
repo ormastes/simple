@@ -30,9 +30,12 @@ src/compiler_rust/compiler/src/interpreter_module/module_loader.rs):
   (`export use m.*`, `export *`, `export m.*`) and bare `export use {A, B}`
   (parsed as a use-decl with an empty module path) — are recorded opaque and
   skipped, never guessed at. Unrecorded surfaces fail open the same way.
-- Warning only, never fatal: the module still loads and its whole surface
+- Default lane is warning only: the module still loads and its whole surface
   stays registered (the record deliberately rejects making this an error — it
   would mass-break ~294 spec files with no migration path).
+- Strict lane parity: `SIMPLE_STRICT_USE=1` (seed `strict_use_enabled`) makes
+  the first unprovided name the eval error and fails the selective load
+  (returns 0), even when SIMPLE_NO_DEPRECATED_WARNINGS is set.
 - Escape hatch parity: any non-empty SIMPLE_NO_DEPRECATED_WARNINGS silences
   the oracle; an empty value reads as unset and re-enables it.
 - Wiring: `load_module_selective` runs the check on both the fresh-load and
@@ -67,9 +70,11 @@ use compiler.core.interpreter.module_loader_core.{
     module_mark_loaded,
     record_module_surface,
     use_list_warnings_enabled,
+    check_unprovided_use_names,
     warn_unprovided_use_names
 }
 use compiler.core.interpreter.eval.{eval_warnings}
+use compiler.core.interpreter.eval_state.{eval_error_msg}
 
 fn spec_current_file() -> text:
     "test/01_unit/compiler/interpreter/use_warning_unprovided_names_spec.spl"
@@ -250,3 +255,47 @@ describe "use-warning oracle: braced use names checked against the module surfac
     it "is wired into load_module_selective's module-cache-hit path without blocking the load":
         step("is wired into load_module_selective's module-cache-hit path without blocking the load")
         expect(check_selective_cache_hit_wires_oracle()).to_equal("")
+
+fn check_strict_lane_fails_the_import() -> text:
+    module_loader_init()
+    ast_reset()
+    record_module_surface(spec_surface_path(), build_surface_decls())
+    val mark = eval_warnings.len()
+    if check_unprovided_use_names("uw_spec_mod", spec_surface_path(), ["uw_spec_fn"], spec_current_file(), true):
+        return "strict lane failed an import whose names are all provided"
+    if not check_unprovided_use_names("uw_spec_mod", spec_surface_path(), ["uw_spec_fn", "uw_spec_absent_strict"], spec_current_file(), true):
+        return "strict lane let an unprovided name through"
+    if not eval_error_msg.contains("'uw_spec_absent_strict' is named in `use uw_spec_mod.{{...}}`"):
+        return "strict lane error does not name the missing source: " + eval_error_msg
+    if use_warnings_after(mark).len() != 0:
+        return "strict lane also pushed a [use-warning]"
+    if check_unprovided_use_names("uw_spec_mod", spec_surface_path(), ["uw_spec_absent_strict"], spec_current_file(), false):
+        return "warn lane reported failure"
+    ""
+
+fn check_strict_env_blocks_selective_load() -> text:
+    module_loader_init()
+    ast_reset()
+    val mod_name = "uw_spec_strict_cached_mod"
+    module_mark_loaded(mod_name, spec_surface_path(), [])
+    record_module_surface(spec_surface_path(), build_surface_decls())
+    env_set("SIMPLE_STRICT_USE", "1")
+    env_set("SIMPLE_NO_DEPRECATED_WARNINGS", "1")
+    val bad = load_module_selective(mod_name, ["uw_spec_fn", "uw_spec_absent_env"], spec_current_file())
+    val good = load_module_selective(mod_name, ["uw_spec_fn"], spec_current_file())
+    env_set("SIMPLE_STRICT_USE", "")
+    env_set("SIMPLE_NO_DEPRECATED_WARNINGS", "")
+    if bad != 0:
+        return "SIMPLE_STRICT_USE=1 selective load of an unprovided name returned " + bad.to_text() + " (want 0)"
+    if good != 1:
+        return "SIMPLE_STRICT_USE=1 selective load of provided names returned " + good.to_text() + " (want 1)"
+    ""
+
+describe "use-list strict lane (SIMPLE_STRICT_USE=1) matches the seed":
+    it "fails the import on the first unprovided braced name without a warning":
+        step("check_unprovided_use_names(strict: true) returns true and sets the eval error")
+        expect(check_strict_lane_fails_the_import()).to_equal("")
+
+    it "makes load_module_selective return 0 under SIMPLE_STRICT_USE=1":
+        step("strict env fails the cache-hit selective load even with warnings silenced")
+        expect(check_strict_env_blocks_selective_load()).to_equal("")

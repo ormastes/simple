@@ -81,7 +81,16 @@ pub class DeviceFlowStoreV1:
             rec.status = DeviceAuthStatusV1.Cancelled
             self.records[device_code] = rec
 
+    # Approved preflight preserves the credential. Pending, throttled and
+    # expired polls retain their ordinary state transitions.
+    @allow(primitive_api)  # RFC 8628 polling uses the existing Unix-second clock.
+    pub me prepare_device_exchange(device_code: text, client_id: text, now_sec: i64) -> Result<text, text>:
+        self._poll_device_code(device_code, client_id, now_sec, false)
+
     pub me poll_device_code(device_code: text, client_id: text, now_sec: i64) -> Result<text, text>:
+        self._poll_device_code(device_code, client_id, now_sec, true)
+
+    me _poll_device_code(device_code: text, client_id: text, now_sec: i64, consume: bool) -> Result<text, text>:
         if not self.records.contains_key(device_code):
             return Err("invalid_grant: unknown device_code")
         var rec = self.records[device_code]
@@ -98,6 +107,10 @@ pub class DeviceFlowStoreV1:
             rec.interval_sec = rec.interval_sec + 5
             self.records[device_code] = rec
             return Err("slow_down")
+        if not consume:
+            match rec.status:
+                DeviceAuthStatusV1.Approved(principal_id): return Ok(principal_id)
+                _: pass_do_nothing
         rec.last_poll_sec = now_sec
         match rec.status:
             DeviceAuthStatusV1.AuthorizationPending:

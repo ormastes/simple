@@ -8,10 +8,20 @@
 #include "freestanding_value_registry.h"
 
 typedef struct { uintptr_t ptr; size_t bytes; } SimpleOsFvAllocation;
-static SimpleOsFvAllocation simpleos_fv_structs[SIMPLEOS_FV_REGISTRY_CAP];
-static SimpleOsFvAllocation simpleos_fv_enums[SIMPLEOS_FV_REGISTRY_CAP];
-static size_t simpleos_fv_struct_count;
-static size_t simpleos_fv_enum_count;
+/* A registry is a chain of SIMPLEOS_FV_REGISTRY_CAP-entry chunks: the first is
+ * static, later ones come from SIMPLEOS_FV_ALLOC. It used to be ONE fixed
+ * 4096-entry array, so every struct allocated after it filled was handed out
+ * unregistered and rt_struct_receiver_valid reported that live struct INVALID.
+ * Chunks are never freed (neither are the structs they describe), so growth
+ * needs no free hook and never moves an entry. */
+typedef struct SimpleOsFvChunk {
+    struct SimpleOsFvChunk *next;
+    size_t count;
+    SimpleOsFvAllocation entries[SIMPLEOS_FV_REGISTRY_CAP];
+} SimpleOsFvChunk;
+typedef struct { SimpleOsFvChunk first; SimpleOsFvChunk *tail; } SimpleOsFvTable;
+static SimpleOsFvTable simpleos_fv_structs;
+static SimpleOsFvTable simpleos_fv_enums;
 static uint8_t simpleos_fv_registry_lock;
 
 static void simpleos_fv_lock(void)
@@ -26,35 +36,55 @@ static void simpleos_fv_unlock(void)
     __atomic_clear(&simpleos_fv_registry_lock, __ATOMIC_RELEASE);
 }
 
-static int simpleos_fv_register(SimpleOsFvAllocation *entries, size_t *count,
-                                void *ptr, size_t bytes)
+/* Caller holds the lock. Returns a chunk with a free slot, growing the chain
+ * when the tail is full; NULL only when the target allocator is exhausted. */
+static SimpleOsFvChunk *simpleos_fv_slot_locked(SimpleOsFvTable *table)
+{
+    SimpleOsFvChunk *tail = table->tail ? table->tail : &table->first;
+    if (tail->count < SIMPLEOS_FV_REGISTRY_CAP) return tail;
+    SimpleOsFvChunk *next = (SimpleOsFvChunk *)SIMPLEOS_FV_ALLOC(sizeof(*next));
+    if (!next) return (SimpleOsFvChunk *)0;
+    next->next = (SimpleOsFvChunk *)0;
+    next->count = 0;
+    tail->next = next;
+    table->tail = next;
+    return next;
+}
+
+static void simpleos_fv_append_locked(SimpleOsFvChunk *chunk, uintptr_t raw,
+                                      size_t bytes)
+{
+    chunk->entries[chunk->count].ptr = raw;
+    chunk->entries[chunk->count].bytes = bytes;
+    chunk->count += 1;
+}
+
+static int simpleos_fv_register(SimpleOsFvTable *table, void *ptr, size_t bytes)
 {
     if (!ptr || bytes == 0) return 0;
     uintptr_t raw = (uintptr_t)ptr;
     if (raw + bytes < raw) return 0;
     simpleos_fv_lock();
-    if (*count >= SIMPLEOS_FV_REGISTRY_CAP) {
-        simpleos_fv_unlock();
-        return 0;
-    }
-    entries[*count].ptr = raw;
-    entries[*count].bytes = bytes;
-    *count += 1;
+    SimpleOsFvChunk *chunk = simpleos_fv_slot_locked(table);
+    if (chunk) simpleos_fv_append_locked(chunk, raw, bytes);
     simpleos_fv_unlock();
-    return 1;
+    return chunk ? 1 : 0;
 }
 
-static int simpleos_fv_contains(const SimpleOsFvAllocation *entries,
-                                const size_t *count, uintptr_t ptr, size_t bytes)
+static int simpleos_fv_contains(const SimpleOsFvTable *table, uintptr_t ptr,
+                                size_t bytes)
 {
     if (!ptr || !bytes || ptr + bytes < ptr) return 0;
     simpleos_fv_lock();
-    for (size_t i = 0; i < *count; ++i) {
-        uintptr_t base = entries[i].ptr;
-        size_t extent = entries[i].bytes;
-        if (ptr >= base && ptr - base <= extent && bytes <= extent - (ptr - base)) {
-            simpleos_fv_unlock();
-            return 1;
+    for (const SimpleOsFvChunk *chunk = &table->first; chunk; chunk = chunk->next) {
+        for (size_t i = 0; i < chunk->count; ++i) {
+            uintptr_t base = chunk->entries[i].ptr;
+            size_t extent = chunk->entries[i].bytes;
+            if (ptr >= base && ptr - base <= extent &&
+                bytes <= extent - (ptr - base)) {
+                simpleos_fv_unlock();
+                return 1;
+            }
         }
     }
     simpleos_fv_unlock();
@@ -63,8 +93,7 @@ static int simpleos_fv_contains(const SimpleOsFvAllocation *entries,
 
 int simpleos_fv_register_enum(void *ptr, size_t bytes)
 {
-    return simpleos_fv_register(simpleos_fv_enums, &simpleos_fv_enum_count,
-                                ptr, bytes);
+    return simpleos_fv_register(&simpleos_fv_enums, ptr, bytes);
 }
 
 static SimpleOsFreestandingWideValueV1 *simpleos_fv_as_uint(RuntimeValue value)
@@ -122,15 +151,24 @@ RuntimeValue rt_value_unbox_int(RuntimeValue value)
 void *rt_struct_alloc(int64_t size)
 {
     if (size <= 0) return 0;
-    void *ptr = SIMPLEOS_FV_ALLOC((size_t)size);
-    if (!ptr) return 0;
-    /* Registration is best-effort BOOKKEEPING for rt_struct_receiver_valid, so
-     * a full table must not fail the ALLOCATION. It used to: once
-     * simpleos_fv_structs hit its fixed 4096 entries, rt_struct_alloc returned
-     * NULL for every subsequent object even though the heap was fine. Same
-     * fixed-monotonic-table defect class as the two above. */
-    (void)simpleos_fv_register(simpleos_fv_structs, &simpleos_fv_struct_count,
-                               ptr, (size_t)size);
+    /* Every struct handed out is registered, so rt_struct_receiver_valid never
+     * reports a live struct invalid. The slot is reserved BEFORE the struct is
+     * allocated (there is no free hook to undo the allocation), all under the
+     * registry lock: if the registry cannot grow, the heap is exhausted and the
+     * allocation fails visibly (NULL) instead of returning an unregistered
+     * struct. History: a full fixed 4096-entry table first made this return
+     * NULL with a healthy heap, then (after that was "fixed" by ignoring the
+     * registration result) silently returned unregistered structs. */
+    simpleos_fv_lock();
+    SimpleOsFvChunk *chunk = simpleos_fv_slot_locked(&simpleos_fv_structs);
+    void *ptr = chunk ? SIMPLEOS_FV_ALLOC((size_t)size) : (void *)0;
+    uintptr_t raw = (uintptr_t)ptr;
+    if (!ptr || raw + (size_t)size < raw) {
+        simpleos_fv_unlock();
+        return 0;
+    }
+    simpleos_fv_append_locked(chunk, raw, (size_t)size);
+    simpleos_fv_unlock();
     return ptr;
 }
 
@@ -142,8 +180,8 @@ int8_t rt_struct_receiver_valid(RuntimeValue receiver,
     uintptr_t base = ((uintptr_t)receiver) & ~(uintptr_t)TAG_MASK;
     uintptr_t offset = (uintptr_t)byte_offset;
     if (base + offset < base) return 0;
-    return simpleos_fv_contains(simpleos_fv_structs, &simpleos_fv_struct_count,
-                                base + offset, (size_t)access_width) ? 1 : 0;
+    return simpleos_fv_contains(&simpleos_fv_structs, base + offset,
+                                (size_t)access_width) ? 1 : 0;
 }
 
 RuntimeValue rt_unwrap_or_trap(RuntimeValue value)
@@ -156,7 +194,7 @@ RuntimeValue rt_unwrap_or_trap(RuntimeValue value)
      * NO-OP for the entire x86_64 freestanding kernel: nothing ever calls
      * simpleos_fv_register_enum (rt_enum_new in arch/x86_64/boot/
      * baremetal_stubs.c mallocs a RuntimeEnum and never registers it), so
-     * simpleos_fv_enum_count is permanently 0, simpleos_fv_contains always
+     * simpleos_fv_enums stays permanently empty, simpleos_fv_contains always
      * returned 0, and every `.unwrap()` fell through returning the WRAPPER
      * instead of the payload. Downstream that hands a Some-box where a class
      * receiver is expected, and the first field load off it faults -- which is

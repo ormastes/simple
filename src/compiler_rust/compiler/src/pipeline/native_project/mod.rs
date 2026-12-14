@@ -14,6 +14,7 @@ mod config;
 mod piped_observer;
 mod compiler;
 mod discovery;
+pub(super) use discovery::{walk_ast_nodes, AstVisitor};
 pub(crate) mod inline_asm_emit;
 mod linker;
 // Only the Linux Stage 4 link calls it; the tests run on every host.
@@ -600,6 +601,7 @@ pub(crate) struct ModuleImports {
     /// Set of function names that have multiple definitions (ambiguous).
     pub ambiguous_names: std::sync::Arc<std::collections::HashSet<String>>,
     /// Map from unmangled name to all mangled variants.
+    pub runtime_shadow_exports: std::sync::Arc<std::collections::HashSet<String>>,
     pub all_mangled: std::sync::Arc<std::collections::HashMap<String, Vec<String>>>,
     /// Per-module re-export maps.
     pub re_exports: std::sync::Arc<std::collections::HashMap<String, std::collections::HashMap<String, String>>>,
@@ -1264,6 +1266,7 @@ impl NativeProjectBuilder {
                 inherited_default_symbols: std::sync::Arc::new(result.inherited_default_symbols),
                 import_map: std::sync::Arc::new(result.map),
                 ambiguous_names: std::sync::Arc::new(result.ambiguous),
+                runtime_shadow_exports: std::sync::Arc::new(result.runtime_shadow_exports),
                 all_mangled: std::sync::Arc::new(result.all_mangled),
                 re_exports: std::sync::Arc::new(result.re_exports),
                 trait_impls: std::sync::Arc::new(result.trait_impls),
@@ -1291,6 +1294,7 @@ impl NativeProjectBuilder {
                 inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
                 import_map: std::sync::Arc::new(std::collections::HashMap::new()),
                 ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
+                runtime_shadow_exports: Default::default(),
                 all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
                 re_exports: std::sync::Arc::new(std::collections::HashMap::new()),
                 trait_impls: std::sync::Arc::new(std::collections::HashMap::new()),

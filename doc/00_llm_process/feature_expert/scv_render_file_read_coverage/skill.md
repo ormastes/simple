@@ -4,7 +4,7 @@
 
 Own feature-specific knowledge for the **byte contract of the canonical
 file-read APIs** in `src/lib/nogc_sync_mut/io/file_ops.spl`, and for how the two
-big consumer families — SCV (`src/lib/scv/**`) and the font/rendering path —
+big consumer families — SCV (`src/compiler/80.driver/scv/**`) and the font/rendering path —
 depend on it. Scope is byte fidelity of the read entry points, not SCV
 versioning semantics and not renderer behavior.
 
@@ -52,7 +52,7 @@ versioning semantics and not renderer behavior.
    `0x7F` are wrong. Any new coverage must exercise the full 0..255 range; the
    committed spec does exactly that, deliberately.
 
-5. **`scv_i64_bytes_to_u8` is not exported.** `src/lib/scv/store.spl` exports
+5. **`scv_i64_bytes_to_u8` is not exported.** `src/compiler/80.driver/scv/store.spl` exports
    only `scv_object_path`. Coverage outside SCV must assert the equivalent
    invariant through the public readers rather than calling it.
 

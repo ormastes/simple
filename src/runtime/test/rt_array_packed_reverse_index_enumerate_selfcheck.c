@@ -15,6 +15,7 @@
 #include <string.h>
 
 extern int64_t rt_array_index_of(SplArray* array, int64_t value);
+extern int64_t rt_array_last_index_of(SplArray* array, int64_t value);
 extern int64_t rt_array_enumerate(int64_t array);
 
 static unsigned checks;
@@ -93,6 +94,31 @@ int main(void) {
     CHECK(rt_math_round(0.4) == 0.0);
     CHECK(rt_math_abs(-2.5) == 2.5);
     CHECK(rt_math_abs(2.5) == 2.5);
+
+    /* Existing seed capsules lower last_index_of to this shared ABI. */
+    SplArray* repeated = rt_array_new(3);
+    SplArray* floats = rt_array_new_with_cap_f64(3);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(rt_array_push(repeated, rt_value_int(i == 1 ? 2 : 1)));
+        CHECK(rt_typed_f64_push(floats, i == 1 ? 2.0 : 1.25));
+    }
+    CHECK(rt_array_last_index_of(repeated, rt_value_int(1)) == 2);
+    CHECK(rt_array_last_index_of(floats, rt_value_float(1.25)) == 2);
+    CHECK(rt_array_last_index_of(floats, rt_value_int(2)) == -1);
+    CHECK(rt_array_last_index_of(no_ints, rt_value_int(1)) == -1);
+    CHECK(rt_string_rfind((intptr_t)repeated, rt_value_int(1)) == 2);
+    CHECK(rt_string_rfind((intptr_t)repeated, rt_value_int(9)) == -1);
+    CHECK(rt_string_rfind((intptr_t)floats, rt_value_float(1.25)) == 2);
+    CHECK(rt_string_rfind((intptr_t)floats, rt_value_float(1.0)) == -1);
+    CHECK(rt_string_rfind((intptr_t)floats, rt_value_int(2)) == -1);
+    CHECK(rt_string_rfind((intptr_t)bytes, rt_value_int(200)) == 1);
+    CHECK(rt_string_rfind((intptr_t)words, rt_value_int(-1)) == 1);
+    CHECK(rt_string_rfind((intptr_t)no_ints, rt_value_int(0)) == -1);
+    _Alignas(16) static const char raw_text[] = "abcabc";
+    CHECK(rt_string_rfind((intptr_t)raw_text, rt_string_new((const uint8_t*)"bc", 2)) == 4);
+    int64_t text = rt_string_new((const uint8_t*)"ababa", 5);
+    CHECK(rt_string_rfind(text, rt_string_new((const uint8_t*)"aba", 3)) == 2);
+    CHECK(rt_string_rfind(text, rt_string_new((const uint8_t*)"", 0)) == 5);
 
     printf("PASS rt_array_packed_reverse_index_enumerate checks=%u bytes=1 u64=1 generic=1 enumerate_tuples=1 math=1\n", checks);
     return 0;

@@ -1,4 +1,6 @@
 # Unregistered `extern` backlog — real enumeration after the extractor fix
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ...invisible to it. The extractor was fixed in `61ad6b7f53b`; this file records the real popu
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

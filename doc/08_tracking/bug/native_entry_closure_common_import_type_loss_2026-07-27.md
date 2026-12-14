@@ -6,7 +6,7 @@ evidence found in the body. This is bookkeeping, not verification.
 (Superseded by the 2026-11-04 fix and the 2026-11-25 verification at the
 end of this file.)
 
-**Status:** RESOLVED in source (2026-11-25; native entry-closure run pending admitted compiler)
+Status: closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
 
 ## Symptom
 
@@ -120,3 +120,16 @@ inspection against the spec's assertions, not a spec run.
 **Status: RESOLVED in source.** The unit spec's assertions hold at HEAD;
 remaining confirmation is the stage3 native-build fixture run, blocked on an
 admitted compiler, not on any known source defect.
+
+## Verification & Closure 2026-12-14 (Wave 6 Lane 1 — `rc-74` aarch64)
+
+- **Status:** `closed` (updated 2026-12-14)
+- **RC binary:** `simple-bootstrap-1.0.0-rc.74-linux-aarch64` (digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`, ancestor `da3618d33f3e1bd44482cfab9abe8398bf0c1505`)
+- **Fix commit:** `8b022eb760b` is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505`.
+- **Workarounds:** zero active `@workaround` / `# WORKAROUND` markers for this bug in `src/`.
+- **Native `rc-74` LLVM `--entry-closure` probe (`test/fixtures/entry_closure_bare_common_import/main.spl`, `exit=0`):**
+  - Build: 40.60s wall, 474688 kB peak RSS; Run: 0.00s wall, 1076 kB peak RSS.
+  - Output: `bare-common-import ok 3`.
+- **Interpreter specs (`--mode=interpreter`, `SIMPLE_BIN=$RC74_SIMPLE`):**
+  - `reproducer=test/01_unit/compiler/module_resolver/bare_tier_import_spec.spl`: `2/2` PASS (`exit=0`).
+  - `prevention=test/01_unit/compiler/module_resolver/entry_closure_common_import_type_retention_prevention_spec.spl`: `5/5` PASS (`exit=0`).

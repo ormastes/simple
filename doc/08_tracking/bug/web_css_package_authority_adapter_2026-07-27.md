@@ -80,3 +80,12 @@ self-hosted binary built after `cfd89933699`).
 - `sh scripts/check/check-aetheric-host-web-gui-evidence.shs`: `ERROR` (`missing-simple-bin`, requires admitted pure-Simple binary).
 - Pending: `simple_web_window_renderer_spec.spl` and `produce/check-aetheric-host-web-gui-evidence.shs` with an admitted pure-Simple binary.
 
+
+
+## 2026-12-09 Verification Addendum (`W7-9`)
+
+- **Status:** remains `wait-verify`
+- **Host specs verified (`--mode=interpreter --no-session-daemon --sequential`):**
+  - `test/01_unit/app/ui_web/html_css_theme_authority_spec.spl`: `6 passed, 0 failed` (`outcome=OK`)
+  - `test/01_unit/os/compositor/simple_web_window_renderer_spec.spl`: timed out at 55s (`rc=124`) in Rust seed interpreter.
+- `scripts/check/check-aetheric-host-web-gui-evidence.shs` requires an admitted pure-Simple binary + Electron capture (`tools/electron-live-bitmap/aetheric_electron_identity.js`).

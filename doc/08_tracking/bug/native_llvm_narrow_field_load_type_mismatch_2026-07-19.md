@@ -1,4 +1,6 @@
 # LLVM backend: narrow struct-field readback emits mistyped load → llc rejects
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — RESOLVED: commit `09bee48d1a5` loads the physical native-width slot, then truncates to the declared narrow width
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

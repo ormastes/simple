@@ -168,6 +168,13 @@ pub fn declare_functions<M: Module>(
     Ok(func_ids)
 }
 
+/// `main` returns the process exit code as a C `int` (I32 in its signature);
+/// every other user function returns I64. A caller that reads `main`'s
+/// result as an i64 must read the i32 and sign-extend it (todo 1135).
+pub fn returns_c_int_exit_code(name: &str) -> bool {
+    name == "main"
+}
+
 /// Build a Cranelift signature for a MIR function.
 ///
 /// Uses uniform I64 for all parameters and returns to match cross-module
@@ -217,7 +224,7 @@ pub fn build_mir_signature(func: &MirFunction, call_conv: CallConv) -> Signature
     // All other functions get I64 return — Simple semantics guarantee every
     // function returns a value (nil when no explicit return), and MIR
     // return_type is VOID for inferred-return functions.
-    if func.name == "main" {
+    if returns_c_int_exit_code(&func.name) {
         sig.returns.push(AbiParam::new(types::I32));
     } else {
         let runtime_return = crate::codegen::runtime_sffi::RUNTIME_FUNCS
@@ -792,6 +799,17 @@ fn lambda_capture_local_indices(
             MirInst::Load { dest, addr, .. } => {
                 if let Some(local_index) = addr_to_local.get(addr) {
                     load_to_local.insert(*dest, *local_index);
+                }
+            }
+            // Todo 1139: a capture snapshotted at creation is the private
+            // `rt_array_copy` of the local's load; it still seats that local.
+            MirInst::Call {
+                dest: Some(dest),
+                target,
+                args,
+            } if target.name() == "rt_array_copy" && args.len() == 1 => {
+                if let Some(local_index) = load_to_local.get(&args[0]).copied() {
+                    load_to_local.insert(*dest, local_index);
                 }
             }
             _ => {}

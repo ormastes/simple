@@ -20,9 +20,11 @@ static pid_t read_pid(const char* path) {
     return (pid_t)value;
 }
 
-static int wait_for_file(const char* path) {
+static pid_t wait_for_pid(const char* path) {
     for (int i = 0; i < 100; i++) {
-        if (access(path, R_OK) == 0) return 1;
+        // Redirection creates the file before the shell writes its PID.
+        pid_t pid = read_pid(path);
+        if (pid > 1) return pid;
         usleep(10000);
     }
     return 0;
@@ -74,13 +76,14 @@ int main(void) {
         if (guardian <= 0 || waitpid((pid_t)guardian, &status, 0) < 0) _exit(2);
         _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 3);
     }
-    if (launcher < 0 || !wait_for_file(wrapper_file) || !wait_for_file(child_file)) return 2;
-    pid_t wrapper = read_pid(wrapper_file);
-    pid_t child = read_pid(child_file);
-    if (wrapper <= 1 || child <= 1 || kill(wrapper, 0) != 0 || kill(child, 0) != 0) return 3;
+    if (launcher < 0) return 2;
+    pid_t wrapper = wait_for_pid(wrapper_file);
+    pid_t child = wait_for_pid(child_file);
+    int started = wrapper > 1 && child > 1 && kill(wrapper, 0) == 0 && kill(child, 0) == 0;
 
     kill(launcher, SIGKILL);
     waitpid(launcher, NULL, 0);
+    if (!started) return 3;
     for (int i = 0; i < 200 && (!stopped(wrapper) || !stopped(child)); i++) usleep(10000);
     int ok = stopped(wrapper) && stopped(child);
     if (!ok) {

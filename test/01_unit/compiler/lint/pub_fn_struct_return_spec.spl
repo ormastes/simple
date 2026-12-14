@@ -1,0 +1,57 @@
+"""
+## Purpose and audience
+Regression spec for bug lint_pub_fn_struct_return_iterate_nil_2026-10-03:
+`simple lint` used to die with "cannot iterate over this type: Nil" on any
+`pub fn` returning a user struct. Audience: lint engine maintainers.
+## Operator workflow
+Run: bin/simple test test/01_unit/compiler/lint/pub_fn_struct_return_spec.spl
+## Compatibility and limitations
+Pins the post-2026-11-12 behavior: the lint run COMPLETES and reports the
+ordinary primitive_api (MC-API-001) findings for the bare primitive param.
+The 2026-10-03 seed instead raised the Nil iterate error and exited.
+## Verification guidance and troubleshooting
+A failure is either a return of the crash diagnostic ("cannot iterate") or a
+missing MC-API-001 finding for param 'n' of 'a'.
+"""
+# @feature: lint-pub-fn-struct-return
+# @manual_section: pub-fn-struct-return
+
+use std.spec.*
+use compiler.tools.lint.main.{Linter, lint_cli_source}
+
+val REPRO_SRC = "struct P:\n    x: i64\n\npub fn a(n: i64) -> P:\n    P(x: n)\n"
+val PRIVATE_SRC = "struct P:\n    x: i64\n\nfn a(n: i64) -> P:\n    P(x: n)\n"
+
+fn _codes(src: text) -> [text]:
+    var out: [text] = []
+    for result in lint_cli_source(Linter.new(), "pub_fn_struct_return_fixture.spl", src):
+        out.push(result.lint.code)
+    out
+
+fn _messages(src: text) -> [text]:
+    var out: [text] = []
+    for result in lint_cli_source(Linter.new(), "pub_fn_struct_return_fixture.spl", src):
+        out.push(result.lint.message)
+    out
+
+describe "pub fn returning a user struct lints without the Nil iterate crash":
+    it "completes the lint run and reports the ordinary primitive_api finding":
+        step("Lint the exact 2026-10-03 repro: pub fn returning struct P")
+        val codes = _codes(REPRO_SRC)
+        expect(codes.contains("primitive_api")).to_equal(true)
+        val messages = _messages(REPRO_SRC)
+        var found = false
+        for m in messages:
+            if m.contains("public API param 'n' of 'a'"):
+                found = true
+        expect(found).to_equal(true)
+
+    it "emits no crash diagnostic of any kind":
+        step("Assert no result carries the interpreter crash text")
+        for m in _messages(REPRO_SRC):
+            expect(m.contains("cannot iterate over this type")).to_equal(false)
+            expect(m.contains("Nil")).to_equal(false)
+
+    it "private fn returning a struct stays silent on the public-API rule (control)":
+        step("Negative control: same shape without pub emits no primitive_api")
+        expect(_codes(PRIVATE_SRC).contains("primitive_api")).to_equal(false)

@@ -2,6 +2,9 @@
 # @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
 # The v1 request is unverified intent, not proof of source/selector closure.
 # This legacy source-entry invocation does not admit a deployed artifact.
+use app.test_runner.nogc_async_mut.test_runner_types.{TestOptions}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource, capture_trace_execution_configuration}
+use std.common.traceability.envelope_types_v1.{TraceShardIndexV1, TraceShardCountV1}
 use std.common.traceability.run_plan.{TraceRunPlan}
 use std.common.traceability.run_request.{TraceRunRequest, materialize_trace_run_plan}
 use std.common.traceability.run_request_codec.{encode_trace_run_request}
@@ -23,7 +26,7 @@ val TRACE_PREPARATION_TIMEOUT_MS: i64 = 60000
 pub fn verify_trace_preparation_output(request: TraceRunRequest, stdout: text, exit_code: i64) -> Result<TraceRunPlan, text>:
     if exit_code != 0:
         return Err("trace preparation child exited unsuccessfully")
-    if stdout == "" or stdout.len() > TRACE_PREPARATION_OUTPUT_MAX:
+    if stdout == "" or stdout.byte_len() > TRACE_PREPARATION_OUTPUT_MAX:
         return Err("trace preparation output is empty or exceeds 1 MiB")
     val receipt = decode_trace_run_preparation(stdout)?
     val canonical = encode_trace_run_preparation(receipt)?
@@ -107,11 +110,63 @@ pub fn prepare_trace_run_via_db_lane(request: TraceRunRequest, selected_paths: [
     val stdout = prepare_trace_payload(binary, request_path, source, "--prepare-request=")?
     verify_trace_preparation_output(request, stdout, 0)
 
-# The full metadata acknowledgement is required for this path. This persists
-# declared intent only; it does not resolve configuration or admit a binary.
-pub fn prepare_trace_sspec_run_via_db_lane(metadata: TraceSspecPlannedRequest, selected_paths: [text], binary: text, request_path: text) -> Result<TraceRunPlan, text>:
-    validate_trace_request_selection(metadata.request, selected_paths)?
-    val source = encode_trace_sspec_planned_request(metadata)?
+pub struct TraceSspecInputs:
+    options: TestOptions
+    selected_paths: [text]
+    sources: [TraceSpecSource]
+    lane_id: text
+    shard_id: text
+    shard_index: TraceShardIndexV1
+    shard_count: TraceShardCountV1
+
+fn _trace_source_boundary(content: text, offset: i64) -> bool:
+    if offset == content.byte_len():
+        return true
+    # The planned request codec already enforces nonnegative, ordered spans.
+    val octet = content.byte_at(offset)
+    octet < 128 or octet >= 192
+
+# Verify the exact SDN payload before reserving a request file or opening the DB.
+# The receipt binds configuration and inventory IDs. It still cannot prove that
+# a worker executed the snapshot or that its environment was admitted.
+pub fn encode_trace_sspec_inputs(metadata: TraceSspecPlannedRequest, inputs: TraceSspecInputs) -> Result<text, text>:
+    validate_trace_request_selection(metadata.request, inputs.selected_paths)?
+    if inputs.sources.len() == 0 or inputs.sources.len() > 256:
+        return Err("trace preparation requires 1 through 256 source snapshots")
+    var total = 0
+    for snapshot in inputs.sources:
+        val size = snapshot.content.byte_len()
+        if size == 0 or size > 1048576 or total + size > 4194304:
+            return Err("trace preparation source outside byte budget")
+        total += size
+    val captured = capture_trace_execution_configuration(inputs.options, inputs.selected_paths,
+        inputs.lane_id, inputs.shard_id, inputs.shard_index.value, inputs.shard_count.value, inputs.sources)?
+    if captured.configuration_id != metadata.request.configuration_id:
+        return Err("trace preparation configuration differs from planned request")
+    # The codec checks the ordered case projection, inventory digest and IDs.
+    val payload = encode_trace_sspec_planned_request(metadata)?
+    var index = -1
+    var previous = ""
+    for i in 0..metadata.definitions.len():
+        val record = metadata.definitions[i]
+        if metadata.request.cases[i].lane_id != inputs.lane_id:
+            return Err("trace preparation lane differs from planned case")
+        if record.definition.test_path != previous:
+            index += 1
+            previous = record.definition.test_path
+        if index < 0 or index >= inputs.sources.len() or inputs.sources[index].path != previous:
+            return Err("trace preparation inventory differs from snapshot order")
+        val snapshot = inputs.sources[index]
+        if snapshot.source_sha256 != record.source_sha256:
+            return Err("trace preparation source differs from inventory")
+        if record.definition.end_byte.value > snapshot.content.byte_len():
+            return Err("trace preparation definition exceeds source")
+        if not _trace_source_boundary(snapshot.content, record.definition.start_byte.value) or not _trace_source_boundary(snapshot.content, record.definition.end_byte.value):
+            return Err("trace preparation definition splits UTF-8 character")
+    Ok(payload)
+
+pub fn prepare_trace_sspec_run_via_db_lane(metadata: TraceSspecPlannedRequest, inputs: TraceSspecInputs, binary: text, request_path: text) -> Result<TraceRunPlan, text>:
+    val source = encode_trace_sspec_inputs(metadata, inputs)?
     val stdout = prepare_trace_payload(binary, request_path, source, "--prepare-sspec-request=")?
     verify_trace_sspec_preparation(metadata, stdout, TraceWorkerExitCodeV1(value: 0))
 

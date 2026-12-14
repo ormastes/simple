@@ -1,0 +1,240 @@
+//! Exercise native Cranelift without interpreter fallback.
+use simple_compiler::codegen::JitCompiler;
+use simple_compiler::{hir, mir};
+use simple_parser::Parser;
+
+fn execute(source: &str) -> i64 {
+    let ast = Parser::new(source).parse().expect("parse");
+    let hir = hir::lower(&ast).expect("HIR");
+    execute_hir(hir)
+}
+
+fn execute_hir(hir: hir::HirModule) -> i64 {
+    let mir = mir::lower_to_mir(&hir).expect("MIR");
+
+    let mut jit = JitCompiler::new_static().expect("Cranelift");
+    jit.compile_module(&mir).expect("compile");
+    unsafe { jit.call_i64_void("main").expect("execute main") }
+}
+
+#[test]
+fn stored_arrays_keep_their_values_after_source_writes() {
+    let source = r#"
+struct P:
+    arr: [i64]
+
+fn wrap(a: [i64]) -> [i64]?:
+    Some(a)
+
+fn main() -> i64:
+    var a = [1, 2, 3]
+    a[0] = 10
+    val p = P(arr: a)
+    val outer = [a]
+    val d = {"k": a}
+    val o = wrap(a)
+    var last = [0]
+    last = a
+    a[1] = 20
+    var w = [[0, 0]]
+    var r = w[0]
+    r[0] = 5
+    w[0] = r
+    r[1] = 99
+    var shown = [0]
+    if val q = o:
+        shown = q
+    if a[1] != 20:
+        return 1
+    if p.arr[1] != 2:
+        return 2
+    if outer[0][1] != 2:
+        return 3
+    if d["k"][1] != 2:
+        return 4
+    if shown[1] != 2:
+        return 5
+    if last[1] != 2:
+        return 6
+    if w[0][1] != 0:
+        return 7
+    return 42
+"#;
+    assert_eq!(execute(source), 42);
+}
+
+#[test]
+fn repeated_store_keeps_distinct_rows() {
+    let source = r#"
+fn main() -> i64:
+    var rows = [[0], [0], [0]]
+    var row = [0]
+    var i = 0
+    while i < 3:
+        row[0] = i
+        rows[i] = row
+        i = i + 1
+    row[0] = 9
+    return rows[0][0] * 100 + rows[1][0] * 10 + rows[2][0]
+"#;
+    assert_eq!(execute(source), 12);
+}
+
+#[test]
+fn pushed_rows_do_not_follow_later_index_writes() {
+    let source = r#"
+fn main() -> i64:
+    var rows: [[i64]] = []
+    var row = [1, 2]
+    rows.push(row)
+    row[1] = 9
+    return rows[0][1]
+"#;
+    assert_eq!(execute(source), 2);
+}
+
+#[test]
+fn rebinding_protects_the_source_from_destination_writes() {
+    let source = r#"
+fn main() -> i64:
+    val source = [3, 4]
+    var target = [1, 2]
+    target = source
+    target[1] = 0
+    return source[1]
+"#;
+    assert_eq!(execute(source), 4);
+}
+#[test]
+fn borrowed_parameter_keeps_snapshot() {
+    let source = r#"
+struct Wrap:
+    items: [i64]
+
+fn wrap_items(a: [i64]) -> Wrap:
+    Wrap(items: a)
+
+fn main() -> i64:
+    var a = [1, 2]
+    val w = wrap_items(a)
+    a[0] = 8
+    return w.items[0]
+"#;
+    assert_eq!(execute(source), 1);
+}
+#[test]
+fn written_field_keeps_snapshot() {
+    let source = r#"
+struct Wrap:
+    items: [i64]
+
+fn main() -> i64:
+    var w = Wrap(items: [1, 2])
+    val rows = [w.items]
+    w.items[0] = 8
+    return rows[0][0]
+"#;
+    assert_eq!(execute(source), 1);
+}
+#[test]
+fn nested_target_does_not_mutate_source() {
+    let source = r#"
+fn main() -> i64:
+    val source = [3, 4]
+    var rows = [source]
+    rows[0][1] = 0
+    return source[1]
+"#;
+    assert_eq!(execute(source), 4);
+}
+
+#[test]
+fn modifying_a_stored_parameter_preserves_the_callers_array() {
+    let source = r#"
+fn f(buf: [i64]) -> [[i64]]:
+    var rows = [buf]
+    rows[0][0] = 9
+    rows
+
+fn main() -> i64:
+    var a = [1, 2]
+    val rows = f(a)
+    return a[0] * 10 + rows[0][0]
+"#;
+    assert_eq!(execute(source), 19);
+}
+
+#[test]
+fn by_value_writer_changes_the_argument_but_not_a_stored_snapshot() {
+    let source = r#"
+fn set_at(data: [i64], i: i64, v: i64):
+    data[i] = v
+
+fn main() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    set_at(a, 0, 9)
+    return rows[0][0] * 10 + a[0]
+"#;
+    // Strict HIR rejects direct index writes on a non-mut parameter
+    // (W1006). The lenient seed lane still lowers this program.
+    let ast = Parser::new(source).parse().expect("parse");
+    let mut lowerer = hir::Lowerer::new();
+    lowerer.set_strict_mode(false);
+    let hir = lowerer.lower_module(&ast).expect("HIR");
+    assert_eq!(execute_hir(hir), 19);
+}
+
+/// Holder paths longer than 8 steps (bug
+/// seed_stored_array_planner_holder_names_blowup_2026-12-13): `m` aliases
+/// `rows`, whose first element is `a`, so writing `m[0][1]` must not reach `a`.
+#[test]
+fn long_holder_path_through_loop_keeps_source_value() {
+    let source = r#"
+fn main() -> i64:
+    var a = [1, 2, 3]
+    val rows = [a]
+    var q = [[0, 0]]
+    var l = [[[[[[[[[[0, 0]]]]]]]]]]
+    var i = 0
+    while i < 2:
+        l = [[[[[[[[q]]]]]]]]
+        var m = l[0][0][0][0][0][0][0][0]
+        m[0][1] = 5
+        l = [[[[[[[[rows]]]]]]]]
+        q = rows
+        i = i + 1
+    a[1]
+"#;
+    assert_eq!(execute(source), 2);
+}
+
+#[test]
+fn long_holder_path_without_second_source_keeps_source_value() {
+    let source = r#"
+fn main() -> i64:
+    var a = [1, 2, 3]
+    val rows = [a]
+    var l = [[[[[[[[[[0, 0]]]]]]]]]]
+    var i = 0
+    while i < 2:
+        var m = l[0][0][0][0][0][0][0][0]
+        m[0][1] = 5
+        l = [[[[[[[[rows]]]]]]]]
+        i = i + 1
+    a[1]
+"#;
+    assert_eq!(execute(source), 2);
+}
+
+#[test]
+fn store_slot_deeper_than_eight_keeps_source_value() {
+    let source = r#"
+fn main() -> i64:
+    var a = [1, 2, 3]
+    var x = [[[[[[[[[a]]]]]]]]]
+    x[0][0][0][0][0][0][0][0][0][1] = 5
+    a[1]
+"#;
+    assert_eq!(execute(source), 2);
+}

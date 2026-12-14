@@ -1,6 +1,9 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 /* Hosted dynamic loading for pure-Simple native binaries. */
 
 #ifdef _WIN32
@@ -11,6 +14,13 @@
 #include "platform/spl_win_utf16_private.h"
 #else
 #include <dlfcn.h>
+#ifndef RTLD_DEFAULT
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#define RTLD_DEFAULT ((void*)(intptr_t)-2)
+#else
+#define RTLD_DEFAULT ((void*)0)
+#endif
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -32,6 +42,9 @@
 #include "simple_gpu_provider_abi_v1.h"
 #include "simple_gpu_provider_identity_v1.h"
 #include "simple_gpu_provider_receipt_v1.h"
+#ifdef _WIN32
+static HMODULE runtime_dynload_open_utf8(const char *path);
+#endif
 #include "runtime_dynload_snapshot_private.h"
 
 #include <stdatomic.h>
@@ -2324,6 +2337,108 @@ int64_t rt_cuda_device_get_attribute(int64_t device, int64_t attribute) {
     return result;
 }
 
+/* CUDA-Vulkan external memory and semaphore interop forwarders
+ * (`src/lib/nogc_sync_mut/gpu/engine2d/sffi_cuda.spl`). Mirrors
+ * `cuda_runtime.rs` 1:1 with fail-closed unavailable sentinels (0 for
+ * bool/devptr queries, -3 for handles/status) when no CUDA provider
+ * library is loaded so Engine2D native builds link cleanly on non-CUDA
+ * hosts (e.g. macOS). */
+int64_t rt_cuda_vulkan_interop_supported(int64_t cuda_dev) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_vulkan_interop_supported", &pin))
+        return 0;
+    result = ((Fn)pin.symbol)(cuda_dev);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_import_external_memory_fd(int64_t fd, int64_t size) {
+    typedef int64_t (*Fn)(int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_import_external_memory_fd", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(fd, size);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_external_memory_devptr(int64_t handle) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_external_memory_devptr", &pin))
+        return 0;
+    result = ((Fn)pin.symbol)(handle);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_destroy_external_memory(int64_t handle) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_destroy_external_memory", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(handle);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_import_external_semaphore_fd(int64_t fd) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_import_external_semaphore_fd", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(fd);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_wait_external_semaphore(int64_t sem_handle, int64_t stream) {
+    typedef int64_t (*Fn)(int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_wait_external_semaphore", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(sem_handle, stream);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_signal_external_semaphore(int64_t sem_handle, int64_t stream) {
+    typedef int64_t (*Fn)(int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_signal_external_semaphore", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(sem_handle, stream);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+int64_t rt_cuda_destroy_external_semaphore(int64_t sem_handle) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(
+            SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_destroy_external_semaphore", &pin))
+        return -3;
+    result = ((Fn)pin.symbol)(sem_handle);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
 /* 11 C-ABI params (module, the Simple `text` func_name as ONE NUL-terminated
  * C string, then grid/block/shared_bytes/stream/args_ptr) matching
  * rt_cuda_launch_kernel_ex's Rust signature exactly. The name has no
@@ -3036,6 +3151,7 @@ GPU_CALL4(int64_t, rt_vulkan_push_constants_raw, SIMPLE_GPU_BACKEND_VULKAN, "rt_
 GPU_CALL3(int64_t, rt_vulkan_read_buffer_bytes, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_read_buffer_bytes", (int64_t)(intptr_t)rt_array_new(0), int64_t, int64_t, int64_t)
 GPU_CALL3(int64_t, rt_vulkan_readback_u32_array, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_readback_u32_array", (int64_t)(intptr_t)rt_array_new(0), int64_t, int64_t, int64_t)
 GPU_CALL3(int64_t, rt_vulkan_readback_u32_array_checksum, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_readback_u32_array_checksum", 0, int64_t, int64_t, int64_t)
+GPU_CALL4(int64_t, rt_vulkan_readback_u32_checksum, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_readback_u32_checksum", -1, int64_t, int64_t, int64_t, int64_t)
 GPU_CALL1(int8_t, rt_vulkan_select_device, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_select_device", 0, int64_t)
 GPU_CALL0(int64_t, rt_vulkan_selected_device_driver_identity, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_driver_identity", rt_string_new(NULL, 0))
 GPU_CALL0(int64_t, rt_vulkan_selected_device_driver_identity_hash, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_driver_identity_hash", 0)
@@ -3206,20 +3322,7 @@ int64_t spl_dlopen(int64_t path_value) {
 }
 
 int64_t spl_dlopen_checked(int64_t path_value, int64_t* out_handle) {
-    if (!out_handle) return 1;
-    *out_handle = 0;
-    const char* path = rt_interp_cstr(path_value);
-    if (!path || !path[0]) return 1;
-#ifdef _WIN32
-    HMODULE handle = runtime_dynload_open_utf8(path);
-    if (!handle) return 2;
-    *out_handle = (int64_t)(intptr_t)handle;
-#else
-    void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!handle) return 2;
-    *out_handle = (int64_t)(intptr_t)handle;
-#endif
-    return 0;
+    return simple_dynload_open_checked_v1(rt_interp_cstr(path_value), out_handle);
 }
 
 int64_t spl_dlsym(int64_t handle, int64_t name_value) {
@@ -3228,48 +3331,15 @@ int64_t spl_dlsym(int64_t handle, int64_t name_value) {
 }
 
 int64_t spl_dlsym_checked(int64_t handle, int64_t name_value, int64_t* out_symbol) {
-    if (!out_symbol) return 1;
-    *out_symbol = 0;
-    const char* name = rt_interp_cstr(name_value);
-    if (!handle || !name || !name[0]) return 1;
-#ifdef _WIN32
-    FARPROC symbol = GetProcAddress((HMODULE)(intptr_t)handle, name);
-    if (!symbol) return 3;
-    *out_symbol = (int64_t)(intptr_t)symbol;
-#else
-    void* symbol = dlsym((void*)(intptr_t)handle, name);
-    if (!symbol) return 3;
-    *out_symbol = (int64_t)(intptr_t)symbol;
-#endif
-    return 0;
+    return simple_dynload_sym_checked_v1(handle, rt_interp_cstr(name_value), out_symbol);
 }
 
 int64_t spl_dlsym_process_checked(int64_t name_value, int64_t* out_symbol) {
-    if (!out_symbol) return 1;
-    *out_symbol = 0;
-    const char* name = rt_interp_cstr(name_value);
-    if (!name || !name[0]) return 1;
-#ifdef _WIN32
-    HMODULE process = GetModuleHandleA(NULL);
-    if (!process) return 3;
-    FARPROC symbol = GetProcAddress(process, name);
-    if (!symbol) return 3;
-    *out_symbol = (int64_t)(intptr_t)symbol;
-#else
-    void* symbol = dlsym(NULL, name);
-    if (!symbol) return 3;
-    *out_symbol = (int64_t)(intptr_t)symbol;
-#endif
-    return 0;
+    return simple_dynload_process_sym_checked_v1(rt_interp_cstr(name_value), out_symbol);
 }
 
 int64_t spl_dlclose(int64_t handle) {
-    if (!handle) return -1;
-#ifdef _WIN32
-    return FreeLibrary((HMODULE)(intptr_t)handle) ? 0 : -1;
-#else
-    return (int64_t)dlclose((void*)(intptr_t)handle);
-#endif
+    return simple_dynload_close_v1(handle);
 }
 
 /* ============================================================================

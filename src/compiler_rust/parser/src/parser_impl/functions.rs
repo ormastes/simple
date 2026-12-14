@@ -60,6 +60,18 @@ impl<'a> Parser<'a> {
         decorators: Vec<Decorator>,
         attributes: Vec<Attribute>,
     ) -> Result<Node, ParseError> {
+        // Each fn starts with only its own bindings; the outer list is restored.
+        let saved_bound = std::mem::take(&mut self.bound_value_names);
+        let result = self.parse_function_with_attrs_inner(decorators, attributes);
+        self.bound_value_names = saved_bound;
+        result
+    }
+
+    fn parse_function_with_attrs_inner(
+        &mut self,
+        decorators: Vec<Decorator>,
+        attributes: Vec<Attribute>,
+    ) -> Result<Node, ParseError> {
         let start_span = self.current.span;
 
         // Accept both 'fn' and 'me' keywords
@@ -96,6 +108,7 @@ impl<'a> Parser<'a> {
         // Parse optional generic parameters: fn foo<T, U>(...)
         let (generic_params, inline_where_bounds) = self.parse_generic_params_with_where_bounds()?;
         let params = self.parse_parameters()?;
+        self.bound_value_names.extend(params.iter().map(|p| p.name.clone()));
 
         // Skip newlines/indents for multi-line function signatures:
         //   fn name(params)

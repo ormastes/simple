@@ -136,3 +136,11 @@ receipts, and a bootstrap was out of scope for this session. Nothing changed.
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with the recorded status: OPEN — receipts half FIXED in-tree (relocated to the recorded position); the remaining window is tracked with the stage-3 driver work. No in-lane change.
+
+## Triage 2026-12-11 (subsystem plan 4 bootstrap-gated, a10fa9d4/sub4, base release/1.0.0 9646b50035e)
+
+Verdict: **needs-artifact:stage3 (cost half)**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
+
+The receipts half remains in tree.
+
+Artifact needed to settle this record: a receipted Stage 3 log carrying the driver_source_parse_retained.spl receipts, to name the costly sub-step.

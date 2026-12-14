@@ -7,19 +7,20 @@ use compiler.common.module_path_naming.{module_logical_name_from_path, module_ca
     module_numbered_compiler_candidates_v1}
 use compiler.common.source_root_resolution.{SourceRootResolutionV1,
     source_root_numbered_candidate_v1, source_root_numbered_match_v1,
-    source_root_std_family_order_v1}
+    SOURCE_ROOT_STD_FAMILY_ORDER_V1, SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1}
 use compiler.common.cache.visibility_manifest_read_v1.{visibility_manifest_path_valid_v1}
 use compiler.core.interpreter.hashmap.{hm_hash_text}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.build_manager.contracts.{builder_digest_valid_v1}
-use std.scv.core.{scv_worktree_path_safe}
+use compiler.driver.scv.core.{scv_worktree_path_safe}
 use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals, pp_strip_memo_release_v1}
-use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.common.fs.host_path.{host_is_windows_host}
 use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1,
     driver_admitted_epoch_read_v1, driver_admitted_epoch_root_v1, driver_admitted_epoch_retain_failure_v1,
-    driver_admitted_epoch_normalize_v1, driver_admitted_epoch_declares_path_v1}
+    driver_admitted_epoch_normalize_v1, driver_admitted_epoch_declares_path_v1,
+    driver_admitted_epoch_children_v1}
 use compiler.driver.driver_tldr_import_route_v1.{tldr_closure_walk_check_v1, tldr_imports_enabled_v1}
 use compiler.driver.driver_entry_closure_attribution_v1.{
     ClosureAttributionActivationV1, ClosureAttributionReasonKindV1,
@@ -29,7 +30,7 @@ use compiler.driver.driver_entry_closure_attribution_v1.{
     driver_closure_attribution_ledger_take_sdn_v1
 }
 
-use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
 @unsafe(reason: "bound epoch owner-check scratch to this worker", capabilities: [ffi])
 extern fn rt_transient_array_scope_begin() -> bool
 @unsafe(reason: "pause epoch owner-check scratch before retaining failure", capabilities: [ffi])
@@ -213,7 +214,7 @@ fn _driver_spec_line_imports_spec_module(line: text) -> bool:
     """True for `use std.spec`, `use std.spec.*`, or `use std.spec.{...}`."""
     for prefix in ["use std.spec", "import std.spec"]:
         if line.starts_with(prefix):
-            val rest = line.substring(prefix.len())
+            val rest = line.substring(prefix.byte_len())
             if rest == "" or rest.starts_with(".*") or rest.starts_with(".{") or rest.starts_with(" ") or rest.starts_with(","):
                 return true
     false
@@ -671,7 +672,7 @@ pub fn driver_composition_overlay_module_name_v1(canonical: text) -> text:
     val prefix = "compositions."
     if not canonical.starts_with(prefix):
         return ""
-    val segs = canonical.substring(prefix.len()).split(".")
+    val segs = canonical.substring(prefix.byte_len()).split(".")
     if segs.len() < 3:
         return ""
     segs[1:segs.len()].join(".")
@@ -753,11 +754,11 @@ fn _driver_physical_module_identity(path: text, fallback: text) -> (text, bool):
     if root == "":
         return (fallback, false)
     var under_root = resolved.starts_with(root + "/")
-    if not under_root and host_is_windows_host() and resolved.len() > root.len():
+    if not under_root and host_is_windows_host() and resolved.byte_len() > root.byte_len():
         under_root = resolved.lower().starts_with(root.lower() + "/")
     if not under_root:
         return (fallback, false)
-    val rel = resolved.substring(root.len() + 1)
+    val rel = resolved.substring(root.byte_len() + 1)
     if not rel.starts_with("src/") and not rel.starts_with("examples/"):
         return (fallback, false)
     (_driver_module_name_from_repo_rel(rel), true)
@@ -981,6 +982,27 @@ fn _driver_scan_doc_and_comment_v1(raw_line: text, in_doc: bool) -> (text, i64, 
     (raw_line, 0, cur_in_doc)
 
 fn _driver_entry_import_module_paths_text_fallback(content: text) -> [text]:
+    _driver_scan_import_paths_v1(content, false)
+
+# Only a missing bare module needs this second pass. Use the same selected
+# source and lexer as dependency discovery, with a stricter declaration shape.
+pub fn driver_required_bare_imports_v1(content: text) -> [text]:
+    _driver_scan_import_paths_v1(_pp_preprocess_conditionals(content), true)
+
+# Called only after ordinary module and sibling lookup failed.
+pub fn driver_missing_bare_import_error_v1(required: [text], spelling: text, owner: text) -> text:
+    for name in required:
+        if name == spelling:
+            return "unresolved import '{spelling}' (used in {owner}): no source file found for this module path"
+    ""
+
+fn _driver_scan_import_paths_v1(source: text, required_bare_only: bool) -> [text]:
+    # Preserve indentation and byte offsets for the candidate cursor. Only
+    # copy a source when a keyword is followed by a tab.
+    var content = source
+    if source.contains("\t") and (source.contains("use\t") or source.contains("import\t") or
+            source.contains("from\t") or source.contains("export\t") or source.contains("pub\t") or source.contains("lazy\t")):
+        content = source.replace("\t", " ")
     # Whole-content early-out, mirroring the `mod `/`export ` gate in
     # _driver_entry_sibling_paths below: a file with no use/import keyword at all
     # cannot contribute, and one `contains` beats splitting it into lines.
@@ -1023,16 +1045,21 @@ fn _driver_entry_import_module_paths_text_fallback(content: text) -> [text]:
         if was_in_doc or quote_count > 0:
             continue
 
+        # A nested use can refer to a scoped namespace rather than a file.
+        if required_bare_only and (scan_line.starts_with(" ") or scan_line.starts_with("\t")):
+            continue
         val line = scan_line.trim()
+        var declaration = line
+        if line.starts_with("pub "):
+            declaration = line.substring(4).trim()
+        elif line.starts_with("export "):
+            declaration = line.substring(7).trim()
+        val is_use = declaration.starts_with("use ")
         var tail: text = ""
-        if line.starts_with("pub use "):
-            tail = line.substring(8)
-        elif line.starts_with("export use "):
-            tail = line.substring(11)
-        elif line.starts_with("use "):
-            tail = line.substring(4)
+        if is_use:
+            tail = declaration.substring(4).trim()
         elif line.starts_with("import "):
-            tail = line.substring(7)
+            tail = line.substring(7).trim()
         elif line.starts_with("from "):
             # The parser accepts `from M import {names}`. Keep M in the
             # closure just like `use M.{names}`, including relative paths.
@@ -1098,7 +1125,7 @@ fn _driver_entry_import_module_paths_text_fallback(content: text) -> [text]:
         # dependency: the names must resolve, so the module has to be loaded.
         # Only the name-less forms -- `use lazy M`, `use lazy M.*`,
         # `use lazy M as alias` -- are dynamic-by-design and stay skipped. That
-        # is exactly the form src/lib/nogc_async_mut/mcp/main_lazy.spl uses for
+        # is exactly the form src/app/mcp/nogc_async_mut/main_lazy.spl uses for
         # its 9 deferred tool modules (#LAZY-002 startup cost), so that
         # behaviour is preserved unchanged.
         #
@@ -1122,6 +1149,11 @@ fn _driver_entry_import_module_paths_text_fallback(content: text) -> [text]:
         var module_path = tail[0:cut]
         while module_path.ends_with("."):
             module_path = module_path[0:module_path.len() - 1]
+        if required_bare_only:
+            if module_path.contains(".") or not is_use:
+                continue
+            if not tail.starts_with(module_path + ".{") and not tail.starts_with(module_path + ".("):
+                continue
         if _driver_import_path_is_valid(module_path):
             result = result.push(module_path)
     result
@@ -1926,8 +1958,8 @@ fn _driver_dotted_application_candidates_v1(module_path: text) -> [text]:
         val prefix = mapping[0]
         if module_path == prefix or module_path.starts_with(prefix + "."):
             var relative = mapping[1]
-            if module_path.len() > prefix.len():
-                relative = relative + "/" + module_path.substring(prefix.len() + 1).replace(".", "/")
+            if module_path.byte_len() > prefix.byte_len():
+                relative = relative + "/" + module_path.substring(prefix.byte_len() + 1).replace(".", "/")
             candidates = candidates.push(relative)
     candidates
 
@@ -1981,7 +2013,7 @@ fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> tex
             lib_mod_exists = _driver_resolver_path_exists_v1(lib_mod_path)
         if lib_mod_exists:
             return lib_mod_path
-        for family in ["nogc_async_mut", "nogc_async_immut", "nogc_sync_immut", "nogc_sync_mut", "common", "gc_async_mut", "gc_async_immut", "gc_sync_mut", "gc_sync_immut", "nogc_async_mut_noalloc"]:
+        for family in SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1:
             val family_base = library_root + family + "/" + rel
             val family_spl_path = family_base + ".spl"
             var family_spl_exists = false
@@ -2022,7 +2054,7 @@ fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> tex
         if lib_mod_exists:
             return lib_mod_path
         val lib_subpath = rel.substring(4)
-        for family in ["nogc_async_mut", "nogc_async_immut", "nogc_sync_immut", "nogc_sync_mut", "common", "gc_async_mut", "gc_async_immut", "gc_sync_mut", "gc_sync_immut", "nogc_async_mut_noalloc"]:
+        for family in SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1:
             val family_base = library_root + family + "/" + lib_subpath
             val family_spl_path = family_base + ".spl"
             var family_spl_exists = false
@@ -2053,7 +2085,7 @@ fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> tex
         val numbered_library = _driver_try_numbered_entry_import_rel(physical_library_root, lib_subpath)
         if numbered_library != "":
             return numbered_library
-        for family in ["nogc_async_mut", "nogc_async_immut", "nogc_sync_immut", "nogc_sync_mut", "common", "gc_async_mut", "gc_async_immut", "gc_sync_mut", "gc_sync_immut", "nogc_async_mut_noalloc"]:
+        for family in SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1:
             val numbered_family = _driver_try_numbered_entry_import_rel(library_root + family, lib_subpath)
             if numbered_family != "":
                 return numbered_family
@@ -2074,7 +2106,7 @@ fn _driver_nested_compiler_owner_rel_v1(module_path: text) -> text:
     for family in ["blocks", "mir_opt", "backend", "loader"]:
         val prefix = "compiler." + family + "."
         if module_path.starts_with(prefix) and not module_path.starts_with(prefix + family + "."):
-            return family + "/" + family + "/" + module_path.substring(prefix.len()).replace(".", "/")
+            return family + "/" + family + "/" + module_path.substring(prefix.byte_len()).replace(".", "/")
     ""
 
 pub fn _driver_resolve_source_root_entry_import_v1(module_path: text, source_roots: [text]) -> SourceRootResolutionV1:
@@ -2236,7 +2268,7 @@ fn _driver_resolve_source_root_entry_import_scratch_v1(module_path: text, source
                     library_root = library_root.substring(0, library_root.byte_len() - 1)
                 if library_root == "lib" or library_root.ends_with("/lib"):
                     val relative = segments.slice(1, segments.len()).join("/")
-                    for family in source_root_std_family_order_v1():
+                    for family in SOURCE_ROOT_STD_FAMILY_ORDER_V1:
                         val selected = _driver_try_numbered_entry_import_rel_checked_v1(
                             library_root + "/" + family, relative)
                         match selected:
@@ -2448,8 +2480,9 @@ pub fn driver_closure_import_specs_v1(path: text) -> [text]:
     # Import spellings one closure node contributes: scanned imports, then
     # `.sibling` declarations whose file exists (generated facades keep
     # comments for moved owners; a missing hint is not an import).
-    val (_, imports, siblings, _) = _driver_cached_entry_source_scan(path)
-    driver_closure_import_specs_finish_v1(path, imports, siblings)
+    val (content, imports, siblings, _) = _driver_cached_entry_source_scan(path)
+    val selected = if content.contains("export "): _pp_preprocess_conditionals(content) else: ""
+    driver_closure_import_specs_finish_v1(path, selected, imports, siblings)
 
 # The phase-2 worker already owns the verified phase-1 source text. Reuse it
 # without re-reading and retaining another full copy in the phase-1 cache.
@@ -2457,10 +2490,219 @@ pub fn driver_closure_import_specs_from_source_v1(path: text, content: text) -> 
     val selected = _pp_preprocess_conditionals(content)
     val imports = _driver_entry_import_module_paths(selected)
     val siblings = _driver_entry_sibling_module_paths(selected)
-    driver_closure_import_specs_finish_v1(path, imports, siblings)
+    driver_closure_import_specs_finish_v1(path, selected, imports, siblings)
+
+fn _driver_bare_ident_prefix_v1(s: text) -> text:
+    var end = 0
+    val n = s.byte_len()
+    while end < n:
+        val c = s.byte_at(end) as i64
+        val is_ident = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+        if not is_ident: break
+        end = end + 1
+    s.substring(0, end)
+
+fn _driver_top_level_decl_name_v1(raw_line: text) -> text:
+    if raw_line == "" or raw_line.starts_with(" ") or raw_line.starts_with("\t") or
+            raw_line.starts_with("#") or raw_line.starts_with("@"):
+        return ""
+    var decl = raw_line
+    var changed = true
+    while changed:
+        changed = false
+        for prefix in ["pub(package) ", "pub(crate) ", "pub ", "pri ", "export ", "static ", "async ", "kernel ", "extern ", "const "]:
+            if decl.starts_with(prefix):
+                decl = decl.substring(prefix.byte_len())
+                changed = true
+    for kw in ["fn ", "class ", "struct ", "enum ", "trait ", "type ", "val ", "const ", "bitfield ", "mod "]:
+        if decl.starts_with(kw):
+            return _driver_bare_ident_prefix_v1(decl.substring(kw.byte_len()).trim())
+    ""
+
+fn _driver_imported_local_names_v1(use_body: text, imported: Dict<text, bool>):
+    if use_body.contains(".*"):
+        return
+    if use_body.contains("{"):
+        val open = use_body.index_of("{")
+        val close = use_body.last_index_of("}")
+        if open >= 0 and close > open:
+            for part in use_body.substring(open + 1, close).split(","):
+                val item = part.trim()
+                if item == "": continue
+                val as_at = item.index_of(" as ")
+                val local = if as_at >= 0: item.substring(as_at + 4).trim() else: item
+                val ident = _driver_bare_ident_prefix_v1(local)
+                if ident != "":
+                    imported[ident] = true
+        return
+    val head = use_body.split(" ")[0]
+    val dot = head.last_index_of(".")
+    val leaf = if dot >= 0: head.substring(dot + 1) else: head
+    val ident = _driver_bare_ident_prefix_v1(leaf)
+    if ident != "":
+        imported[ident] = true
+
+# Unqualified bare `export Name` (and `export {Name}`) items that the facade
+# neither declares nor imports itself and that no `# Re-exported from` hint
+# already routed. Qualified exports (`export m.Name`), aliases (`a:b`), and
+# `export ... from` carry their owner in the facade text and never land here.
+fn _driver_bare_export_wanted_names_v1(selected: text) -> [text]:
+    var empty: [text] = []
+    if not selected.contains("export "): return empty
+    var declared: Dict<text, bool> = {}
+    var imported: Dict<text, bool> = {}
+    var candidates: [text] = []
+    var hinted_next_export = false
+    var in_doc = false
+    var start = 0
+    val total = selected.byte_len()
+    while start < total:
+        val nl = selected.index_of("\n", start)
+        val line_end = if nl < 0: total else: nl
+        val raw_line = selected.substring(start, line_end)
+        start = line_end + 1
+        if raw_line.trim().starts_with("# Re-exported from ") and raw_line.contains(".spl"):
+            hinted_next_export = true
+        val (scan_line, quote_count, next_in_doc) = _driver_scan_doc_and_comment_v1(raw_line, in_doc)
+        val was_in_doc = in_doc
+        in_doc = next_in_doc
+        if was_in_doc or quote_count > 0:
+            continue
+        val line = scan_line.trim()
+        if line == "":
+            continue
+        if hinted_next_export and line.starts_with("export ") and not line.starts_with("export use "):
+            hinted_next_export = false
+            continue
+        if line.starts_with("use ") or line.starts_with("pub use ") or line.starts_with("export use "):
+            val use_body = if line.starts_with("export use "): line.substring(11).trim()
+                elif line.starts_with("pub use "): line.substring(8).trim()
+                else: line.substring(4).trim()
+            _driver_imported_local_names_v1(use_body, imported)
+            continue
+        val decl_name = _driver_top_level_decl_name_v1(scan_line)
+        if decl_name != "":
+            declared[decl_name] = true
+            continue
+        if not line.starts_with("export ") or line.contains(" from ") or line.contains("*"):
+            continue
+        var list_body = line.substring(7).trim()
+        if list_body.starts_with("{") and list_body.ends_with("}"):
+            list_body = list_body.substring(1, list_body.byte_len() - 1)
+        elif list_body.contains("{") or list_body.contains("}"):
+            continue
+        for part in list_body.split(","):
+            val item = part.trim()
+            if item == "" or item.contains(".") or item.contains(":") or item.contains(" "):
+                continue
+            val ident = _driver_bare_ident_prefix_v1(item)
+            if ident == item:
+                candidates = candidates.push(ident)
+    if candidates.len() == 0:
+        return empty
+    var wanted: [text] = []
+    var seen: Dict<text, bool> = {}
+    for name in candidates:
+        if declared.contains_key(name) or imported.contains_key(name) or seen.contains_key(name):
+            continue
+        seen[name] = true
+        wanted = wanted.push(name)
+    wanted
+
+fn _driver_sibling_provides_name_v1(scan_line: text, name: text) -> bool:
+    if _driver_top_level_decl_name_v1(scan_line) == name:
+        return true
+    if scan_line.starts_with(" ") or scan_line.starts_with("\t"):
+        return false
+    val line = scan_line.trim()
+    if not line.starts_with("export "):
+        return false
+    if line.contains("{"):
+        val open = line.index_of("{")
+        val close = line.last_index_of("}")
+        if open >= 0 and close > open:
+            for part in line.substring(open + 1, close).split(","):
+                val item = part.trim()
+                val as_at = item.index_of(" as ")
+                val local = if as_at >= 0: item.substring(as_at + 4).trim() else: item
+                if _driver_bare_ident_prefix_v1(local) == name:
+                    return true
+        return false
+    if line.contains(" from ") or line.ends_with(".*"):
+        return false
+    for part in line.substring(7).split(","):
+        if part.trim() == name:
+            return true
+    false
+
+fn _driver_file_provides_any_export_v1(path: text, wanted: [text]) -> bool:
+    val (content, _, _, _) = _driver_cached_entry_source_scan(path)
+    var any_substring = false
+    for name in wanted:
+        if content.contains(name):
+            any_substring = true
+            break
+    if not any_substring:
+        return false
+    var in_doc = false
+    var start = 0
+    val total = content.byte_len()
+    while start < total:
+        val nl = content.index_of("\n", start)
+        val line_end = if nl < 0: total else: nl
+        val raw_line = content.substring(start, line_end)
+        start = line_end + 1
+        if raw_line == "" or raw_line.starts_with(" ") or raw_line.starts_with("\t") or
+                raw_line.starts_with("#") or raw_line.starts_with("@"):
+            continue
+        var hit = false
+        for name in wanted:
+            if raw_line.contains(name):
+                hit = true
+                break
+        if not hit:
+            continue
+        val (scan_line, quote_count, next_in_doc) = _driver_scan_doc_and_comment_v1(raw_line, in_doc)
+        val was_in_doc = in_doc
+        in_doc = next_in_doc
+        if was_in_doc or quote_count > 0:
+            continue
+        for name in wanted:
+            if _driver_sibling_provides_name_v1(scan_line, name):
+                return true
+    false
+
+# Parity with the seed's load_imported_symbols_from_package_siblings: when a
+# facade bare-exports `Name` with no in-package importer, load EVERY sibling
+# providing `Name` so HIR selected-export lookup can bind a unique owner or
+# fail closed on a collision (never silently load only the first match).
+fn _driver_bare_export_sibling_specs_v1(selected: text, dir: text, specs: [text]) -> [text]:
+    var out = specs
+    if dir == "" or not selected.contains("export "):
+        return out
+    val wanted = _driver_bare_export_wanted_names_v1(selected)
+    if wanted.len() == 0:
+        return out
+    val children = if driver_admitted_epoch_active_v1():
+        driver_admitted_epoch_children_v1(dir)
+    else:
+        _driver_resolver_observed_children_v1(dir, DriverEntryResolverObservationV1.Live) ?? []
+    var files: [text] = []
+    for child in children:
+        if not child.ends_with(".spl"): continue
+        if child == "__init__.spl" or child == "mod_stub.spl": continue
+        files = files.push(child)
+    files.sort()
+    for child in files:
+        val spec = "." + child.substring(0, child.byte_len() - 4)
+        if out.contains(spec):
+            continue
+        if _driver_file_provides_any_export_v1(dir + "/" + child, wanted):
+            out = out.push(spec)
+    out
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in driver_closure_import_specs_finish_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn driver_closure_import_specs_finish_v1(path: text, imports: [text], siblings: [text]) -> [text]:
+fn driver_closure_import_specs_finish_v1(path: text, selected: text, imports: [text], siblings: [text]) -> [text]:
     var specs = imports
     val dir = _driver_entry_import_dirname(path)
     for sibling in siblings:
@@ -2476,6 +2718,7 @@ fn driver_closure_import_specs_finish_v1(path: text, imports: [text], siblings: 
                     _driver_resolver_path_exists_v1(sibling_base + "/mod.spl")
             if exists:
                 specs = specs.push(sibling)
+    specs = _driver_bare_export_sibling_specs_v1(selected, dir, specs)
     specs
 
 pub fn driver_closure_set_digest_v1(paths: [text]) -> text:
@@ -2578,9 +2821,53 @@ fn _driver_resolve_entry_import_scratch_v1(module_path: text, entry_dir: text) -
     while probe != "":
         val resolved = _driver_resolve_entry_import_exact(probe, entry_dir)
         if resolved != "":
+            if probe != module_path and _driver_root_facade_hit_v1(probe, resolved):
+                # Stripping reached a namespace root (`app`, `compiler`): a
+                # stale `app.ffi_gen.types` must stay unresolved, not bind the
+                # comment-only src/app/__init__.spl. Only `root.item` where the
+                # facade defines `item` is a real `use module.item`.
+                val item = module_path.split(".")[1]
+                if _driver_facade_defines_name_v1(resolved, item): return resolved
+                return ""
             return resolved
         probe = _driver_entry_import_parent(probe)
     ""
+
+fn _driver_root_facade_hit_v1(probe: text, resolved: text) -> bool:
+    not probe.starts_with(".") and not probe.contains(".") and
+        (resolved.ends_with("/__init__.spl") or resolved.ends_with("/mod.spl"))
+
+fn _driver_facade_defines_name_v1(path: text, name: text) -> bool:
+    # ponytail: word match on non-comment lines (a definition or re-export
+    # naming `name`), plus ONE level of glob re-export (`export m.*`,
+    # `export use std.m.*`: the target module is word-matched, its own globs
+    # are not followed). A docstring mentioning `name` also admits. Upgrade to
+    # the facade's parsed export set if that ever binds a wrong root.
+    if _driver_file_names_word_v1(path, name): return true
+    val (content, _, _, _) = _driver_cached_entry_source_scan(path)
+    val facade_dir = _driver_entry_import_dirname(path)
+    for line in content.split("\n"):
+        val t = line.trim()
+        if not t.starts_with("export ") or not t.ends_with(".*"): continue
+        var target = t.substring(7, t.byte_len() - 2).trim()
+        if target.starts_with("use "): target = target.substring(4, target.byte_len()).trim()
+        if target == "" or target.contains(" "): continue
+        val file = _driver_resolve_entry_import_exact(target, facade_dir)
+        if file != "" and _driver_file_names_word_v1(file, name): return true
+    false
+
+fn _driver_file_names_word_v1(path: text, name: text) -> bool:
+    if name == "": return false
+    val (content, _, _, _) = _driver_cached_entry_source_scan(path)
+    for line in content.split("\n"):
+        val t = line.trim()
+        if t == "" or t.starts_with("#") or not t.contains(name): continue
+        var words = t
+        for sep in ["\t", ",", "{", "}", "(", ")", "[", "]", ":", ".", "*", "=", "<", ">"]:
+            words = words.replace(sep, " ")
+        for word in words.split(" "):
+            if word == name: return true
+    false
 
 pub fn _driver_collect_entry_import_source(p: text) -> [SourceFile]:
     """Load one explicitly resolved closure import.
@@ -2589,6 +2876,13 @@ pub fn _driver_collect_entry_import_source(p: text) -> [SourceFile]:
     remain excluded from production closure builds."""
     _driver_collect_entry_import_source_with_policy(
         p, _driver_entry_closure_mode())
+
+# Same cached source and canonical aliases as the frozen loader, including
+# valid empty source files. No second physical read or scan.
+pub fn driver_closure_original_sources_v2(path: text) -> [SourceFile]:
+    if not path.ends_with(".spl"): return []
+    val (content, _, _, _) = _driver_cached_entry_source_scan(path)
+    _driver_module_aliases_with_closure(path, content, _driver_module_name_from_path(path), true)
 
 pub fn _driver_collect_explicit_compiler_source(p: text) -> [SourceFile]:
     """Load an explicitly requested compiler input without packaging filters."""
@@ -2766,8 +3060,8 @@ pub fn _driver_collect_sources(p: text) -> [SourceFile]:
             return result
         if p.ends_with("/20.hir/hir_lowering/__init__.spl") or p.ends_with("\\20.hir\\hir_lowering\\__init__.spl"):
             return result
-        if p.contains("/test/") or p.contains("/tests/") or p.contains("/testdata/") or p.contains("/doc/") or p.contains("/verification/"):
-            return result
+        # An explicitly supplied file may live inside a test or doc tree.
+        # Directory walks still apply the bulk source filters below.
         if p.contains("/core/interpreter/") or p.contains("/10.frontend/parser/") or p.contains("/10.frontend/treesitter") or p.contains("/hir_lowering/async"):
             return result
         if p.contains("/10.frontend/core/"):

@@ -1,0 +1,55 @@
+use std.spec.{describe, it, expect}
+use app.mcp.nogc_async_mut.diag_edit_tools.{parse_edit_pairs, multi_edit_arguments, handle_simple_multi_edit}
+
+describe "MCP multi-edit UTF-8 strings":
+    it "preserves complete scalars and finds the following edit after escaped quotes":
+        val edits = "[{{\"old_string\":\"한글한글한글\",\"new_string\": \"café \\\"雪\\\"\"}},{{\"old_string\":\"b\",\"new_string\":\"末🙂\"}}]"
+        val pairs = parse_edit_pairs(edits)
+        expect(pairs.len()).to_equal(2)
+        expect(pairs[0].old_str).to_equal("한글한글한글")
+        expect(pairs[0].new_str).to_equal("café \"雪\"")
+        expect(pairs[1].old_str).to_equal("b")
+        expect(pairs[1].new_str).to_equal("末🙂")
+
+    it "distinguishes an empty replacement from an unterminated value":
+        val good = parse_edit_pairs("[{{\"old_string\":\"α\",\"new_string\":\"\"}}]")
+        expect(good.len()).to_equal(1)
+        expect(good[0].new_str).to_equal("")
+        val bad = parse_edit_pairs("[{{\"old_string\":\"α\",\"new_string\":\"β")
+        expect(bad.len()).to_equal(0)
+
+
+    it "decodes the encoded MCP argument before reading unordered edit fields":
+        val body = "{{\"arguments\": {{\"path\": \"資料/café.spl\", \"edits\": \"[{{\\\"new_string\\\": \\\"雪 \\\\\\\"a\\\\\\\"\\\", \\\"old_string\\\": \\\"α\\\\\\\\β\\\"}}]\"}}}}"
+        val args = multi_edit_arguments(body)
+        expect(args.0).to_equal("資料/café.spl")
+        val pairs = parse_edit_pairs(args.1)
+        expect(pairs.len()).to_equal(1)
+        expect(pairs[0].old_str).to_equal("α\\β")
+        expect(pairs[0].new_str).to_equal("雪 \"a\"")
+
+    it "rejects an invalid batch before diagnostics or file access":
+        val body = "{{\"path\": \"unused.spl\", \"edits\": \"[{{\\\"old_string\\\":\\\"ok\\\",\\\"new_string\\\":\\\"a\\\"}},{{\\\"old_string\\\":\\\"bad\\\"}}]\"}}"
+        val response = handle_simple_multi_edit("1", body)
+        expect(response).to_contain("-32602")
+        expect(response).to_contain("valid edit pairs")
+        expect(parse_edit_pairs("[{{\"old_string\":1,\"new_string\":\"x\"}}]").len()).to_equal(0)
+
+
+    it "selects params.arguments even when metadata and string values resemble keys":
+        val body = "{{\"id\": \"path\", \"metadata\": {{\"path\": \"wrong\", \"edits\": \"wrong\"}}, \"params\": {{\"arguments\": {{\"path\": \"edits\", \"edits\": \"[]\"}}}}}}"
+        val args = multi_edit_arguments(body)
+        expect(args.0).to_equal("edits")
+        expect(args.1).to_equal("[]")
+        val bad = multi_edit_arguments("{{\"path\": \"wrong\", \"edits\": \"wrong\", \"params\": {{\"arguments\": null}}}}")
+        expect(bad.0).to_equal("")
+        expect(bad.1).to_equal("")
+
+    it "accepts 100 edits but rejects a 101st without returning a partial batch":
+        var edits: [text] = []
+        val edit = "{{\"old_string\":\"α\",\"new_string\":\"β\"}}"
+        for i in 0..100:
+            edits.push(edit)
+        expect(parse_edit_pairs("[" + edits.join(",") + "]").len()).to_equal(100)
+        edits.push(edit)
+        expect(parse_edit_pairs("[" + edits.join(",") + "]").len()).to_equal(0)

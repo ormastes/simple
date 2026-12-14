@@ -1,5 +1,7 @@
 # Native codegen erases a trait-typed field receiver (`self.store.read`) to a bare ambiguous method
 
+**Status:** FIXED — projected from `bug_db.sdn` status `verified` on 2026-12-11; this record had no Status line.
+
 - **ID:** native_codegen_trait_field_receiver_erased_ambiguous_2026_10_26
 - **Severity:** P1 (silent miscall class in seed) · **Status:** open (workaround active)
 - **Producer:** fresh Rust seed (`C:/dev/seedlane/seed/simple.exe`) `native-build --entry-closure src/app/cli/main.spl`

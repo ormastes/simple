@@ -126,3 +126,116 @@ host `xz -d`.
 
 - Re-verified `test/01_unit/lib/common/compress/typed/lzma2_typed_spec.spl` via `bin/local/simple --mode=interpreter`: `30 total, 30 passed, 0 failed`.
 - Confirmed `src/lib/common/compress/typed/lzma2_typed.spl:9-10` still carries the deferral comment and no `LiteralCoder`, `LenCoder`, `PosSlot`, or `lzma2_compress_compressed` implementation exists under `src/lib/common/compress/`. Status remains `open`.
+
+## Update 2026-12-11 (ss6-lzma-match) — untyped encoder gains a general match finder (kept OPEN)
+
+- `src/lib/common/compress/lzma2_encoder.spl` `_encode_lzma2_lz_payload`: greedy
+  LZ parse over hash chains of 3-byte prefixes (65536 heads, depth 24), rep0..rep3
+  and short-rep, plain matches with full distance coding (pos slot, pos-specific,
+  direct + align bits), and matched literals after a match. It mirrors
+  `_lzma_decode_chunk` for lc=3/lp=0/pb=2 and sits after the single-run and
+  small-period encoders, before the raw fallback.
+- Spec `test/01_unit/lib/common/xz_lzma2_lz_match_encode_spec.spl`: 6/6 pass on the
+  seed. On the old encoder the same spec has 4/6 failing, because it did not compress.
+  Host `xz -d` decodes the new streams byte for byte.
+- 100000-byte word text: the old encoder gave 100092 B and the new one gives 15364 B
+  (`xz -6`: 11956 B). Encode takes about 6 s on the seed interpreter.
+- Still deferred: the typed scaffold (`typed/lzma2_typed.spl:9-10`: no carry cache,
+  no `lzma2_compress_compressed`), optimal/lazy parsing, and multi-chunk LZMA2 within one xz block.
+
+## 2026-12-13 typed range carry
+
+Two 32-bit inputs corrupted decoded bits when normalization discarded a carry.
+The typed encoder now increments the buffered prefix through trailing 0xff
+bytes and shifts only the remaining low 24 bits. It preserves the existing
+four-byte initial code and trailing pad.
+
+The Linux interpreter library harness ran
+`test/01_unit/lib/common/compress/typed/lzma2_typed_carry_spec.spl` (2/4 before,
+4/4 after) and `test/01_unit/lib/common/compress/typed/lzma2_typed_spec.spl`
+(30/30 after). Typed compressed chunks and the remaining parsing and multi-chunk
+work above are still open.
+
+## 2026-12-13 typed raw compressed chunks
+
+`lzma2_compress_compressed` now uses the shared encoder with stored fallback.
+`lzma2_decompress` uses the XZ chunk reader and requires the raw stream to
+end exactly after the marker. The typed XZ writer still uses stored chunks.
+
+The Linux interpreter library harness passed all four examples in
+`test/01_unit/lib/common/compress/typed/lzma2_typed_compressed_spec.spl`,
+including an independent xz-produced stream. A separate interop probe
+confirmed the shared XZ round trip and stored chunk continuation rules.
+Host `xz --format=raw --lzma2 -dc` restored the first 256 bytes of
+`test/fixtures/compress/zstd/text.raw` exactly from 109 typed encoder bytes.
+
+The tested stream starts with 0xe0, which resets the dictionary and
+properties. Encoding continuation controls 0x80–0xbf within a multi-chunk
+block and the parsing improvements above remain open.
+
+Review found that both repetitive fast paths hardcoded the high size bits
+to zero. Inputs above 65,536 bytes now take the split stored-chunk path
+before dispatch. `lzma2_typed_chunk_size_spec.spl` passed 2/2 on Linux,
+including exact headers and a byte-for-byte decode of 65,537 identical
+and periodic bytes.
+
+## 2026-12-14 compressed continuations
+
+The raw encoder now chooses stored or compressed output separately for each
+64 KiB chunk. It reuses the preceding byte for literal contexts and resets
+the probability model at each compressed continuation. The shared XZ writer
+packs up to two chunks per block.
+
+Three raw boundary examples and two XZ examples passed through the compiler
+library. Host `xz` independently decoded all five streams byte for byte.
+The 65,716-byte input compressed to 102 raw bytes. The 131,073-byte input
+produced two XZ blocks in 252 bytes. The first compressed chunk after an
+incompressible full chunk (0xc0) still needs dedicated interoperability
+evidence. Lazy or optimal match selection and carrying the probability model
+across chunks remain open.
+
+## 2026-12-14 lazy matching and stored-first verification
+
+The encoder looks one byte ahead for matches shorter than 32 bytes. A
+279-byte fixture with competing prefixes shrank from 85 to 81 bytes. On
+full 64 KiB chunks the store decision uses the frequency of each byte
+in eight literal contexts and a bounded estimate of repeated triples.
+This heuristic can trade compression ratio for less encoding work.
+
+The stored-first test exceeded 450 seconds in the library interpreter
+before the heuristic. It finished in 54.28 seconds with the change,
+including decoding. The first compressed chunk used control 0xc0 and
+properties 0x5d after the 65,536-byte stored chunk. Host xz restored
+all 65,776 bytes from the 65,564-byte stream and independently verified
+the competing-prefix fixture. Repeated random halves and a compressible
+suffix both kept the match finder enabled.
+
+Dictionary resets now discard previous match history without losing
+output. Carrying the probability model and repeat distances across
+compressed chunks with control 0x80 remains open.
+
+## 2026-12-14 model continuity and interoperability
+
+The raw and XZ encoders now start a fresh range coder for each chunk while
+keeping literal and match probabilities, the LZMA state and all four repeat
+distances across consecutive compressed chunks. A stored chunk breaks model
+continuity. The next compressed chunk sends 0xa0 if properties are known,
+or 0xc0 if it must supply them. A new block starts independently.
+
+The periodic regression in `lzma2_state_carry_spec.spl` reported 160
+instead of 128 before the fix. After the change, six cases passed in the
+compiler library interpreter. Host xz restored the following outputs byte
+for byte.
+
+| Input | Original bytes | Encoded bytes |
+| --- | ---: | ---: |
+| Periodic repeat across the boundary | 65,728 | 98 |
+| Three compressed chunks | 131,312 | 125 |
+| Stored middle chunk | 131,292 | 65,644 |
+| Typed raw stream | 65,716 | 102 |
+| XZ block with two chunks | 65,664 | 156 |
+
+The reverse-direction fixture uses a synchronized flush in xz 5.8.3.
+The project decoder read its 0x80 continuation and recovered all 2,400
+bytes. TODO 1248 is covered. Verified bug closure still requires observed
+pre-fix and post-fix TestDB runs.

@@ -15,15 +15,8 @@
 #include <string.h>
 #include <stdint.h>
 
-extern int64_t rt_string_new(const uint8_t* bytes, uint64_t len);
-extern int64_t rt_string_new_literal(const uint8_t* bytes, uint64_t len);
-extern int64_t rt_string_free(int64_t value);
-extern int64_t rt_heap_registry_count(void);
-extern int64_t rt_heap_live_bytes(void);
-extern int64_t rt_heap_peak_bytes(void);
-extern int64_t rt_string_len(int64_t value);
-extern int64_t rt_string_concat(int64_t left, int64_t right);
-extern int64_t rt_push(int64_t receiver, int64_t value);
+#include "../runtime.h"
+
 extern void spl_memtrack_record(void* ptr, int64_t size, const char* tag);
 extern void spl_memtrack_unrecord(void* ptr);
 
@@ -40,6 +33,72 @@ static void check(int cond, const char* what) {
 
 static int64_t mkstr(const char* s) {
     return rt_string_new((const uint8_t*)s, (uint64_t)strlen(s));
+}
+
+/* Exercise the compiler's one-argument borrow protocol against a single
+ * linked core-C provider, including both sides of an indirect call. */
+static int64_t kept_argument;
+typedef int64_t (*TextCallback)(int64_t closure, int64_t argument);
+
+static int64_t read_text(int64_t closure, int64_t argument) {
+    int64_t captured = rt_seed_closure_abi_v1()->get_capture(closure, 0);
+    return rt_value_int(rt_string_len(argument) + rt_value_as_int(captured));
+}
+
+static int64_t keep_text(int64_t closure, int64_t argument) {
+    kept_argument = argument;
+    (void)closure;
+    return rt_value_int(rt_string_len(argument));
+}
+
+static void check_callback_text_ownership(void) {
+    const int64_t first_of_one = (2 << 11) | 1;
+    const RtSeedClosureAbiV1* abi = rt_seed_closure_abi_v1();
+    int64_t reader = abi->create_text_borrow((int64_t)(uintptr_t)read_text, 1, first_of_one);
+    int64_t keeper = abi->create((int64_t)(uintptr_t)keep_text, 0);
+    int64_t captured = rt_value_int(-3);
+    check(abi->set_capture(reader, 0, captured) == 1 && rt_closure_get_capture(reader, 0) == captured,
+          "seed capture stored verbatim in core C");
+    check(abi->set_capture(reader, UINT32_MAX, captured) == 0 &&
+          abi->get_capture(reader, UINT32_MAX) == rt_value_nil(),
+          "seed capture rejects an out-of-bounds u32 index");
+    static const uint8_t bytes[] = "authority";
+    int64_t literal = rt_string_new_literal(bytes, sizeof(bytes) - 1);
+    int64_t baseline = rt_heap_registry_count();
+
+    int64_t copy = rt_string_slice_fresh(literal, 0, rt_string_len(literal), 1);
+    int64_t token = rt_string_unscoped(copy);
+    TextCallback read = (TextCallback)(uintptr_t)rt_closure_func_ptr(reader);
+    check(copy != literal && read(reader, copy) == rt_value_int(6), "reader receives a private full slice");
+    check(rt_closure_borrows_text(reader, first_of_one) == 1 &&
+          rt_string_release_fresh(copy, token) == 1, "borrowed argument released");
+    check(rt_heap_registry_count() == baseline, "reader leaves no registered argument");
+    check(rt_string_release_fresh(literal, rt_string_unscoped(literal)) == 0,
+          "interned receiver remains shared");
+
+    int64_t retained = rt_string_concat(literal, literal);
+    token = rt_string_unscoped(retained);
+    TextCallback keep = (TextCallback)(uintptr_t)rt_closure_func_ptr(keeper);
+    check(keep(keeper, retained) == rt_value_int(18) && !rt_closure_borrows_text(keeper, first_of_one),
+          "retaining closure keeps its fresh argument");
+    check(rt_string_len(kept_argument) == 18 && rt_heap_registry_count() == baseline + 1,
+          "retained alias remains readable");
+    check(rt_rc_share(kept_argument) && rt_rc_retain(kept_argument), "alias retained twice");
+    check(rt_string_release_fresh(retained, token) == 0 && rt_rc_count(kept_argument) == 1,
+          "fresh release honors the remaining RC owner");
+    check(rt_rc_release(kept_argument) && rt_heap_registry_count() == baseline,
+          "last retained owner reclaims the argument");
+    kept_argument = 0;
+
+    check(rt_transient_array_scope_begin() == 1, "text scope begins");
+    int64_t scoped = mkstr("scope-owned text");
+    token = rt_string_unscoped(scoped);
+    check(token == 0 && rt_string_release_fresh(scoped, token) == 0,
+          "creation token preserves scope ownership");
+    check(rt_transient_array_scope_end() == 1 && rt_heap_registry_count() == baseline,
+          "scope reclaims its argument");
+    check(rt_closure_release_fresh(reader) && rt_closure_release_fresh(keeper),
+          "both callback objects released");
 }
 
 int main(void) {
@@ -126,6 +185,8 @@ int main(void) {
     int64_t r = mkstr("post-churn allocation must still register and free");
     check(r != 0, "allocation works after churn");
     check(rt_string_free(r) == 1, "post-churn string frees");
+
+    check_callback_text_ownership();
 
     printf("%s (%d failure%s)\n", failures ? "SELFCHECK FAILED" : "SELFCHECK PASSED",
            failures, failures == 1 ? "" : "s");

@@ -135,6 +135,12 @@ fn is_unstubbable_core_runtime_symbol(sym: &str) -> bool {
             | "rt_option_float_bits"
             | "rt_option_float_pack"
             | "rt_option_float_tag"
+            | "rt_option_float_tagged"
+            | "rt_float_option_release_word"
+            | "rt_box_flat_i64_option_for_any"
+            | "rt_box_flat_bool_option_for_any"
+            | "rt_box_flat_f64_option_for_any"
+            | "rt_box_tagged_option_for_any"
             | "rt_opt_f64_value_to_string"
     )
 }

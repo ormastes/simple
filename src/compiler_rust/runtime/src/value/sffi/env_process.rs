@@ -1916,7 +1916,7 @@ pub unsafe extern "C" fn rt_process_run_with_limits(
 // ============================================================================
 
 /// Get platform name
-/// Returns "windows", "macos", "linux", "freebsd", "illumos", "solaris", or
+/// Returns "windows", "macos", "linux", "freebsd", "illumos", "solaris", "openbsd", "netbsd", or
 /// "unknown".
 ///
 /// This table MUST stay identical to the C runtime's `rt_platform_name`
@@ -1925,7 +1925,7 @@ pub unsafe extern "C" fn rt_process_run_with_limits(
 /// the seed/JIT and with the native runtime must agree on its host. "unix"
 /// was removed as a catch-all because the C owner never emits it; an
 /// unsupported host now reports the explicit sentinel "unknown" on every
-/// owner, so std.io_runtime.host_os() can apply its uname fallback uniformly.
+/// owner (std.nogc_sync_mut.rt_path_prims.host_os() has no shell fallback).
 #[no_mangle]
 pub extern "C" fn rt_platform_name() -> RuntimeValue {
     let name = platform_name_for_target_os(std::env::consts::OS);
@@ -2009,6 +2009,8 @@ fn platform_name_for_target_os(target_os: &str) -> &'static str {
         "freebsd" => "freebsd",
         "illumos" => "illumos",
         "solaris" => "solaris",
+        "openbsd" => "openbsd",
+        "netbsd" => "netbsd",
         _ => "unknown",
     }
 }
@@ -3341,7 +3343,7 @@ mod tests {
             assert!(
                 matches!(
                     platform.as_str(),
-                    "windows" | "macos" | "linux" | "freebsd" | "illumos" | "solaris" | "unknown"
+                    "windows" | "macos" | "linux" | "freebsd" | "illumos" | "solaris" | "openbsd" | "netbsd" | "unknown"
                 ),
                 "unexpected platform name {platform:?}"
             );
@@ -3359,13 +3361,19 @@ mod tests {
             assert_eq!(platform, "illumos");
             #[cfg(target_os = "solaris")]
             assert_eq!(platform, "solaris");
+            #[cfg(target_os = "openbsd")]
+            assert_eq!(platform, "openbsd");
+            #[cfg(target_os = "netbsd")]
+            assert_eq!(platform, "netbsd");
             #[cfg(not(any(
                 target_os = "windows",
                 target_os = "macos",
                 target_os = "linux",
                 target_os = "freebsd",
                 target_os = "illumos",
-                target_os = "solaris"
+                target_os = "solaris",
+                target_os = "openbsd",
+                target_os = "netbsd"
             )))]
             assert_eq!(platform, "unknown");
         }
@@ -3382,12 +3390,11 @@ mod tests {
             ("freebsd", "freebsd"),
             ("illumos", "illumos"),
             ("solaris", "solaris"),
-            // C has no arm for these: it falls through to "unknown".
+            ("openbsd", "openbsd"),
+            ("netbsd", "netbsd"),
             // (Android/iOS are deliberately not pinned: C sees them through
             // __linux__/__APPLE__ and Rust through their own target_os; the
             // runtime has no supported lane for either.)
-            ("openbsd", "unknown"),
-            ("netbsd", "unknown"),
             ("", "unknown"),
         ] {
             assert_eq!(platform_name_for_target_os(target_os), expected, "target_os {target_os:?}");

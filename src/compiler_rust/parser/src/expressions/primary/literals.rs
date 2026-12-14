@@ -18,11 +18,16 @@ impl<'a> Parser<'a> {
     }
 
     fn push_brace_warning(&mut self, message: String) {
+        let suggestion = if message.starts_with(crate::lexer::strings::BRACE_ESCAPE_WARNING_CODE) {
+            "r\"...\" or \"\"\"...\"\"\""
+        } else {
+            "{{ and }}"
+        };
         self.error_hints.push(crate::error_recovery::ErrorHint {
             level: crate::error_recovery::ErrorHintLevel::Warning,
             message,
             span: self.previous.span,
-            suggestion: Some("{{ and }}".to_string()),
+            suggestion: Some(suggestion.to_string()),
             help: None,
         });
     }

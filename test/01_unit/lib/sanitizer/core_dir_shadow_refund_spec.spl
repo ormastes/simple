@@ -1,0 +1,70 @@
+"""
+## Purpose and Audience
+Pins that freeing a directory object returns its 128-byte shadow charge, so a long run
+that allocates and frees within its budget never reports shadow exhaustion.
+
+Scope: std.nogc_async_mut.sanitizer.core_engine_v1
+Requirements: REQ-SAN-004, REQ-SAN-030
+
+## Assumptions and preconditions
+Run from the repository root. No hardware, network or deployed service is needed.
+## Evidence
+Each scenario asserts shadow_bytes_used, shadow_exhausted and lost_shadow_intervals.
+## Limitations
+Interpreter-mode evidence. Freed entries stay in the directory as tombstones for
+use-after-free detection; the charge models reclaimable shadow, not directory size.
+## Generation history
+The manual under doc/06_spec is generated from this file by spipe-docgen.
+## Operator workflow
+Run `bin/simple test test/01_unit/lib/sanitizer/core_dir_shadow_refund_spec.spl`.
+## Verification guidance and troubleshooting
+A failure means `core_dir_free_v1` kept the freed object's shadow charge.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.common.rt_base.semantic_origin_v1.{SemanticBuildIdV1, SemanticOriginV1, MirCheckOpKindV1}
+use std.common.rt_base.checked_ops_v1.{CheckedOpErrorKindV1}
+use std.nogc_async_mut.sanitizer.core_engine_v1.{
+    core_object_directory_new_v1, core_finding_store_new_v1,
+    core_dir_alloc_slot_v1, core_dir_free_v1, core_dir_arena_reset_v1,
+    core_dir_pin_v1, core_dir_unpin_v1
+}
+
+fn _origin() -> SemanticOriginV1:
+    SemanticOriginV1(
+        build_id: SemanticBuildIdV1(digest: "sha256:shadow-v1"),
+        module_name: "tests.shadow", canonical_fn: "exercise", source_file: "shadow.spl",
+        line: 7, column: 1, inline_parent_sites: [],
+        op_kind: MirCheckOpKindV1.BufferLoad, discriminator: 1, synthetic: false
+    )
+
+describe("Object directory shadow refund on free"):
+    it "admits a third object after one of two objects in a two-object budget is freed":
+        # @req REQ-SAN-004
+        # @req REQ-SAN-030
+        step("Budget 256 bytes: allocate A and B, free A, allocate C")
+        val dir = core_object_directory_new_v1(256, false)
+        val store = core_finding_store_new_v1("run-shadow", Some(1), 16)
+        val a = core_dir_alloc_slot_v1(dir, store, 0, 1, 1, 1000, 32, "a", _origin(), 0).unwrap()
+        core_dir_alloc_slot_v1(dir, store, 0, 1, 2, 2000, 32, "b", _origin(), 0).unwrap()
+        val freed = core_dir_free_v1(dir, store, a, _origin())
+        core_dir_alloc_slot_v1(dir, store, 0, 1, 3, 3000, 32, "c", _origin(), 0).unwrap()
+        expect(freed == CheckedOpErrorKindV1.None_).to_equal(true)
+        expect(dir.shadow_exhausted).to_equal(false)
+        expect(store.lost_shadow_intervals).to_equal(0)
+        expect(dir.shadow_bytes_used).to_equal(256)
+
+    it "keeps a one-object budget usable across repeated alloc and free of the same slot":
+        # @req REQ-SAN-004
+        step("Budget 128 bytes: alloc/free slot 5 three times")
+        val dir = core_object_directory_new_v1(128, false)
+        val store = core_finding_store_new_v1("run-shadow", Some(1), 16)
+        var round: i64 = 0
+        while round < 3:
+            val h = core_dir_alloc_slot_v1(dir, store, 0, 1, 5, 1000, 32, "buf", _origin(), 0).unwrap()
+            core_dir_free_v1(dir, store, h, _origin())
+            round = round + 1
+        expect(dir.shadow_exhausted).to_equal(false)
+        expect(store.lost_shadow_intervals).to_equal(0)
+        expect(dir.shadow_bytes_used).to_equal(0)

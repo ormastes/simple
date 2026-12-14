@@ -35,7 +35,7 @@ facades, generated bindings, or startup caches.
   modules no longer bind `rt_process_run` or `rt_cli_get_args` directly.
 - A generic `std.nogc_sync_mut.host.runtime_facade` now exposes `host_*`
   process, file, directory, cwd, env, and CLI argument helpers for non-MCP apps.
-  `src/app/snpm` has been migrated to this facade and has no direct `rt_*`
+  `src/app/spm` has been migrated to this facade and has no direct `rt_*`
   references.
 - `src/app/simple_portal` has also been migrated to the generic host facade for
   CLI args, environment, file reads/writes, file existence, and directory

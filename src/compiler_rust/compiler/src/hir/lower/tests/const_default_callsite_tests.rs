@@ -327,9 +327,13 @@ fn imported_val_literal_default_resolves_in_callee_scope() {
 
 #[test]
 fn non_literal_or_ill_typed_val_defaults_stay_rejected() {
+    // Out of range for the annotation: since 786339ffa65 (PR #16373, todo 1147)
+    // the module `val` declaration itself is an E1003 range error, so the
+    // program is rejected before the call site is reached.
+    let out_of_range = "val B: u8 = 300\nfn mk(a: text, c: u8 = B) -> text:\n    a\n";
+    let err = lower_text(&format!("{out_of_range}fn caller() -> text:\n    mk(\"a\")\n")).expect_err(out_of_range);
+    assert!(err.contains("E1003") && err.contains("literal 300 is out of range for u8"), "{out_of_range}: {err}");
     let cases = [
-        // out of range for the annotation
-        "val B: u8 = 300\nfn mk(a: text, c: u8 = B) -> text:\n    a\n",
         // a negative literal under any annotation (unary minus is not inlined)
         "val B: u64 = -1\nfn mk(a: text, c: u64 = B) -> text:\n    a\n",
         "val B: i32 = -5\nfn mk(a: text, c: i32 = B) -> text:\n    a\n",

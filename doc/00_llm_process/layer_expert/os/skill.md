@@ -95,3 +95,17 @@ Operator facts, all measured on the board:
 - The vendor-flow note "hart 1 rejects halt" did not reproduce: hart 1 halted
   fine at the U-Boot prompt (`dcsr` prv=S, `satp` 0). Stage through hart 2
   regardless, as the scripts do.
+
+## IPC syscall ABI notes (2026-12-11)
+
+- Syscall 21 is `(port, timeout)` and returns a materialized kernel address
+  (or 0 for legacy metadata). It has no caller-buffer form; receive into a
+  user buffer is syscall 133, bounded owned-copy send is 132. The shim
+  comments in `src/os/kernel/abi/syscall_shim_ipc.spl` state this.
+- 132/133 rely on the per-arch copy helpers (`VMM_KERNEL_SPACE_START`, arm64
+  TTBR0 walker) for user/kernel separation. `ipc_user_range_check`
+  (`src/os/kernel/ipc/ipc_wire.spl`) hard-codes the x86_64 2^47 limit and must
+  not be wired in until it is per-arch. Syscall 20's tagged copied form does
+  not validate `arg2`; see
+  `doc/08_tracking/bug/ipc_wire_canonical_recv_abi_never_landed_2026-09-06.md`.
+- Host check: `test/01_unit/os/kernel/ipc/ipc_owned_syscall_v1_spec.spl`.

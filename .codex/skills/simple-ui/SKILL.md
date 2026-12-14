@@ -8,6 +8,11 @@ description: "Operate repo-local Simple UI surfaces through the canonical UI acc
 Use this skill when the task is about inspecting or driving Simple UI surfaces
 inside this repository.
 
+> **Mandatory Review Step 0**: Before inspecting, reviewing, or signing off on
+> GUI visual quality, themes (`liquid`/`aqua`), WM rendering, or animations,
+> read `doc/07_guide/ui/gui_guide.md` in full and grade Pure-Simple captures
+> against its 20-Point Mac-Comparison Rubric.
+
 ## Primary Tool Flow
 
 1. `ui_access_snapshot`

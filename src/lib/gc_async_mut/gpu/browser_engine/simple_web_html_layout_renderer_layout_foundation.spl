@@ -1325,24 +1325,35 @@ fn _select_label_words_width_scaled(family: text, label: text, scaled_px: i32) -
         i = i + 1
     total
 
-fn _select_label_words_width_milli(family: text, label: text, font_milli: i32) -> i64:
-    """Device-scale / milli-px twin of `_select_label_words_width_scaled`."""
+fn _select_label_words_width_exact(family: text, label: text, font_milli: i32) -> [i64]:
+    """Milli-px and q20 widths of a `<select>` label shaped word by word."""
     val sp = resolve_font_metrics_with_language_milli(family, " ", font_milli, "")
     if not sp.valid or sp.width_milli <= 0:
-        return -1
+        return [-1, -1]
     val parts = label.split(" ")
     var total: i64 = 0
+    var total_q20: i64 = if sp.width_q20 >= 0: 0 else: -1
     var i = 0
     while i < parts.len():
         if i > 0:
             total = total + sp.width_milli
+            if total_q20 >= 0:
+                if sp.width_q20 >= 0:
+                    total_q20 = total_q20 + sp.width_q20
+                else:
+                    total_q20 = -1
         if parts[i].len() > 0:
             val m = resolve_font_metrics_with_language_milli(family, parts[i], font_milli, "")
             if not m.valid or m.width_milli <= 0:
-                return -1
+                return [-1, -1]
             total = total + m.width_milli
+            if total_q20 >= 0:
+                if m.width_q20 >= 0:
+                    total_q20 = total_q20 + m.width_q20
+                else:
+                    total_q20 = -1
         i = i + 1
-    total
+    [total, total_q20]
 
 fn _select_label_width_px(st: Style, label: text) -> i32:
     """Whole-px ceiled width of one `<select>` option text run at 1x."""
@@ -1387,7 +1398,8 @@ fn _measure_control_label_width_milli(st: Style, label: text, fallback_px: i32, 
         val dev_font_milli = num * 1000 * k / den
         var dev_w_milli: i64 = -1
         if split_words:
-            dev_w_milli = _select_label_words_width_milli(family, label, dev_font_milli)
+            val device_exact = _select_label_words_width_exact(family, label, dev_font_milli)
+            dev_w_milli = device_exact[0]
         if dev_w_milli < 0:
             val device = resolve_font_metrics_with_language_milli(family, label, dev_font_milli, "")
             if device.valid and device.width_milli > 0:
@@ -1397,6 +1409,27 @@ fn _measure_control_label_width_milli(st: Style, label: text, fallback_px: i32, 
             val clamped_dev = if raw_dev > 0: raw_dev else: 0
             val device64 = (clamped_dev * 64 + 999) / 1000
             return ((device64 * 1000 + (32 * k) as i64) / ((64 * k) as i64)) as i32
+    if k <= 1:
+        # Use the fractional advances directly: scaling an oversampled run's
+        # rounded pen can cross Chrome's LayoutUnit ceiling (Arial `Docs`).
+        val font_milli = font_milli_of(st.font_size, st.font_size_milli)
+        var exact_milli: i64 = -1
+        var exact_q20: i64 = -1
+        if split_words:
+            val exact_parts = _select_label_words_width_exact(family, label, font_milli)
+            exact_milli = exact_parts[0]
+            exact_q20 = exact_parts[1]
+        if exact_milli < 0:
+            val exact = resolve_font_metrics_with_language_milli(family, label, font_milli, "")
+            if exact.valid and exact.width_milli > 0:
+                exact_milli = exact.width_milli
+                exact_q20 = exact.width_q20
+        if exact_milli > 0:
+            if exact_q20 >= 0:
+                # Add CSS spacing before the single LayoutUnit ceil; converting
+                # milli-px spacing to q20 stays within the helper's rounding slack.
+                return layout_unit_ceil_q20_milli(exact_q20 + spacing * 1048576 / 1000) as i32
+            return layout_unit_ceil_milli(exact_milli + spacing) as i32
     var over = FORM_CONTROL_MILLI_OVERSAMPLE
     if num * over > FORM_CONTROL_MEASURE_MAX_PX:
         over = FORM_CONTROL_MEASURE_MAX_PX / num

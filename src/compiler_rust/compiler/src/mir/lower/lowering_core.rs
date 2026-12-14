@@ -274,6 +274,15 @@ pub(super) struct PendingSpecialization {
 
 pub type MirLowerResult<T> = Result<T, MirLowerError>;
 
+/// Release at a proven closure lifetime boundary when no scope owned the
+/// allocation at creation. Both the snapshot and its closure can escape.
+#[derive(Clone, Copy)]
+pub(super) struct CaptureCleanup {
+    pub value: VReg,
+    pub owner: VReg,
+    pub release_fn: &'static str,
+}
+
 /// One lambda body being lowered (see `MirLowerer::lambda_frames`).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LambdaFrame {
@@ -353,6 +362,23 @@ pub struct MirLowerer<'a> {
     /// instead of copying it; recomputed per function by
     /// `array_move::compute_array_move_sites`.
     pub(super) array_move_sites: super::array_move::ArrayMoveSites,
+    /// Todo 1139: where a lambda must snapshot a captured array when it is
+    /// built (`capture_copy::CapturePlan`); recomputed per function.
+    pub(super) capture_plan: super::capture_copy::CapturePlan,
+    /// Todo 1139: creation snapshots of only-called closures may be released
+    /// at the end of their statement list in this function (no suspension,
+    /// transient-scope control or inlined sspec example).
+    pub(super) capture_snapshot_release: bool,
+    /// Todo 1139: per lambda body (keyed by its address), the creation
+    /// allocations released on each exit from the closure's declaring list.
+    pub(super) capture_snapshot_frees: HashMap<usize, Vec<CaptureCleanup>>,
+    /// Todo 1139: per lambda depth, the call-entry copies `(capture slot,
+    /// owner at allocation)` released on every exit of that body.
+    pub(super) capture_copy_frees: Vec<(usize, usize, VReg)>,
+    /// A hosted backend whose runtime supports private array captures and
+    /// their allocation-owner checks. Independent of ordinary local releases.
+    pub(super) snapshot_captured_arrays: bool,
+    pub(super) builtin_capture_length: bool,
     /// S1 block-end array release (`array_move.rs`): enabled only on the
     /// in-process JIT lane (`lower_to_mir_jit`); other lanes keep the leak.
     pub(super) block_array_release: bool,
@@ -363,6 +389,8 @@ pub struct MirLowerer<'a> {
     /// `struct_releases` for literal-bound locals in the current module: off
     /// too when the module has AOP advice (advice may wrap a lend's callee).
     pub(super) literal_releases: bool,
+    /// Fresh scalar Option locals may use the JIT runtime's enum-box cleanup.
+    pub(super) scalar_option_releases: bool,
     /// Locals of the current function whose `Let` stored a fresh array buffer
     /// raw into the slot (literal or emitted `rt_array_copy`), with the slot
     /// type. A release needs this AND `array_move_sites.block_release_locals`.
@@ -376,6 +404,21 @@ pub struct MirLowerer<'a> {
     /// (`borrow_summary`) must be lowered that way, and a `Let` treats a call
     /// result as a fresh array only when it is exactly this register.
     pub(super) last_plain_call: Option<(String, crate::mir::VReg)>,
+    /// Todo 1125: result registers of plain direct calls (see
+    /// `last_plain_call`) to a function that returns a string only the caller
+    /// holds (`BorrowSummary::returns_fresh_text`). Per function.
+    pub(super) fresh_text_call_regs: HashSet<crate::mir::VReg>,
+    /// Todo 1125: the fresh-text receiver (by HIR address) of the method call
+    /// being lowered, and once lowered, its register and the block it was
+    /// produced in (`lower_expr`).
+    /// Todo 1125: lambda locals whose every call returns a fresh string
+    /// (`array_move::fresh_text_lambda_locals`). Per function.
+    pub(super) fresh_text_lambdas: HashSet<usize>,
+    pub(super) slice_lambda_candidates: HashSet<usize>,
+    /// Todo 1125: per `fresh_text_lambdas` local, which parameters only read
+    /// their argument (`array_move::fresh_text_lambda_borrowed_params`).
+    pub(super) fresh_text_lambda_borrowed: HashMap<usize, Vec<bool>>,
+    pub(super) fresh_text_receiver: Option<(usize, Option<(crate::mir::VReg, BlockId)>)>,
     /// Todo 898 (a): the innermost `p.push(a)` node of the chain a
     /// `push_copy_lets` binding is about to lower
     /// (`array_move::pushed_chain_head`). `lower_push_receiver` takes it when
@@ -414,8 +457,9 @@ pub struct MirLowerer<'a> {
     /// `block_array_release`).
     pub(super) temp_object_releases: super::object_borrow::TempObjectReleases,
     /// Register each planned temporary lowered to (`None`: unconfirmed or
-    /// lowered twice, never freed), until its consumer takes it.
-    pub(super) temp_object_regs: HashMap<usize, Option<crate::mir::VReg>>,
+    /// lowered twice, never freed), until its consumer takes it, with the
+    /// `rt_object_unscoped` answer taken right after it was made (todo 1149).
+    pub(super) temp_object_regs: HashMap<usize, Option<(crate::mir::VReg, crate::mir::VReg)>>,
     /// Functions of the module being lowered whose every result is a fresh
     /// struct block (all lanes); see `returned_struct_free`.
     pub(super) fresh_struct_returns: HashMap<String, TypeId>,
@@ -428,6 +472,8 @@ pub struct MirLowerer<'a> {
     /// Functions whose every result is a fresh `Option<[S]>` / `Result<[S], E>`
     /// around a fresh array literal (`compute_fresh_wrapped_array_returns`).
     pub(super) fresh_wrapped_array_returns: HashMap<String, TypeId>,
+    /// Functions returning `f64?` / `f32?` whose every return leaf is fresh.
+    pub(super) fresh_float_opt_returns: std::collections::HashSet<String>,
     /// `fresh_struct_returns` members whose result's listed inner value-struct
     /// fields are inline literals only it holds (`compute_fresh_inner_fields`).
     pub(super) fresh_inner_fields: HashMap<String, Vec<super::returned_struct_free::InnerFree>>,
@@ -435,6 +481,12 @@ pub struct MirLowerer<'a> {
     /// keeps (`returned_struct_free::compute_entry_copy_params`): a fresh
     /// struct passed there is freed by the caller after the call.
     pub(super) entry_copy_params: HashMap<String, Vec<Option<TypeId>>>,
+    /// Whole-module greatest-fixed-point set of store-free, call-tree
+    /// read-only value-struct parameters (`compute_call_tree_read_only_params`).
+    /// Extends `struct_param_is_read_only_leaf` to direct calls of other
+    /// admitted plain free functions whose entire call tree performs no field,
+    /// index, or global stores and never hands the parameter out.
+    pub(super) call_tree_read_only_params: HashMap<String, Vec<Option<TypeId>>>,
     /// Positions a literal-bound struct local may be lent to without
     /// escaping: `entry_copy_params` plus read-only-leaf borrows
     /// (`returned_struct_free::compute_leaf_borrow_params`).
@@ -454,6 +506,14 @@ pub struct MirLowerer<'a> {
     /// address -> parameter) and those whose lowering emitted the copy.
     pub(super) param_copy_binds: HashMap<usize, usize>,
     pub(super) param_copy_binds_ok: HashSet<usize>,
+    /// Site-G `Let` statements (`HirStmt` address) whose value-struct place
+    /// read skips `AggregateCopy` because the binding is only read through
+    /// scalar field chains, never mutated or handed out, and its source
+    /// storage root is not mutated after the `Let`.
+    pub(super) struct_copy_elided_lets: HashSet<usize>,
+    /// Stored array-local values (`HirExpr` address) that get a private
+    /// `rt_array_copy` (`stored_array_copy.rs`).
+    pub(super) stored_array_copies: HashSet<usize>,
     /// Registers of the planned fresh call-argument temporaries
     /// (`struct_return_releases.arg_temp_sources`), by expression address;
     /// `None` once a node lowered twice or not through the plain call arm.
@@ -463,6 +523,9 @@ pub struct MirLowerer<'a> {
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
     /// own result register into the slot.
     pub(super) struct_release_ready: std::collections::HashSet<usize>,
+    /// Addresses of each object's release-token slot. Assign real slots in
+    /// end_function after lowering has discovered all lambda and block locals.
+    pub(super) object_token_addresses: std::collections::BTreeMap<usize, Vec<VReg>>,
     /// Results of `closure_result_calls` whose argument snapshot was made:
     /// the register IS that private copy, owned by the caller.
     pub(super) closure_owned_results: HashMap<VReg, TypeId>,
@@ -618,6 +681,11 @@ pub struct MirLowerer<'a> {
     pub(super) active_local_type_overrides: HashMap<usize, TypeId>,
 }
 
+/// Read-only view of the in-progress call-tree fixed point.
+struct CallTreeReadOnlyCtx<'a> {
+    admitted: &'a HashMap<String, Vec<Option<TypeId>>>,
+}
+
 /// One site-J entry copy released on function exit (`emit_param_copy_frees`).
 #[derive(Debug, Clone)]
 pub(super) struct ParamCopyFree {
@@ -626,6 +694,9 @@ pub(super) struct ParamCopyFree {
     /// The incoming handle and the entry copy made from it.
     pub(super) incoming: VReg,
     pub(super) copy: VReg,
+    /// Todo 1149: `rt_object_unscoped(copy)` taken right after the copy was
+    /// made. The exit free validates this token against the current scope.
+    pub(super) unscoped: VReg,
     pub(super) ty: TypeId,
     /// Deep-copied inner value-struct fields freed with the outer block.
     pub(super) inner: Vec<super::returned_struct_free::InnerFree>,
@@ -644,12 +715,24 @@ impl<'a> MirLowerer<'a> {
             local_trait_dispatch: HashMap::new(),
             type_value_kinds: HashMap::new(),
             array_move_sites: Default::default(),
+            capture_plan: Default::default(),
+            capture_snapshot_release: false,
+            capture_snapshot_frees: HashMap::new(),
+            capture_copy_frees: Vec::new(),
+            snapshot_captured_arrays: false,
+            builtin_capture_length: false,
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
+            scalar_option_releases: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
+            fresh_text_call_regs: HashSet::new(),
+            fresh_text_receiver: None,
+            fresh_text_lambdas: HashSet::new(),
+            slice_lambda_candidates: HashSet::new(),
+            fresh_text_lambda_borrowed: HashMap::new(),
             push_chain_copy_head: None,
             last_plain_method: None,
             last_method_result: None,
@@ -665,8 +748,10 @@ impl<'a> MirLowerer<'a> {
             fresh_array_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
             fresh_wrapped_array_returns: HashMap::new(),
+            fresh_float_opt_returns: std::collections::HashSet::new(),
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
+            call_tree_read_only_params: HashMap::new(),
             literal_lend_params: HashMap::new(),
             arg_temp_regs: HashMap::new(),
             param_copy_lends: HashMap::new(),
@@ -674,8 +759,11 @@ impl<'a> MirLowerer<'a> {
             param_copy_lend_bad: HashSet::new(),
             param_copy_binds: HashMap::new(),
             param_copy_binds_ok: HashSet::new(),
+            struct_copy_elided_lets: HashSet::new(),
+            stored_array_copies: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            object_token_addresses: Default::default(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
@@ -743,12 +831,24 @@ impl<'a> MirLowerer<'a> {
             local_trait_dispatch: HashMap::new(),
             type_value_kinds: HashMap::new(),
             array_move_sites: Default::default(),
+            capture_plan: Default::default(),
+            capture_snapshot_release: false,
+            capture_snapshot_frees: HashMap::new(),
+            capture_copy_frees: Vec::new(),
+            snapshot_captured_arrays: false,
+            builtin_capture_length: false,
             block_array_release: false,
             struct_releases: true,
             literal_releases: false,
+            scalar_option_releases: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
+            fresh_text_call_regs: HashSet::new(),
+            fresh_text_receiver: None,
+            fresh_text_lambdas: HashSet::new(),
+            slice_lambda_candidates: HashSet::new(),
+            fresh_text_lambda_borrowed: HashMap::new(),
             push_chain_copy_head: None,
             last_plain_method: None,
             last_method_result: None,
@@ -764,8 +864,10 @@ impl<'a> MirLowerer<'a> {
             fresh_array_returns: HashMap::new(),
             fresh_wrapped_returns: HashMap::new(),
             fresh_wrapped_array_returns: HashMap::new(),
+            fresh_float_opt_returns: std::collections::HashSet::new(),
             fresh_inner_fields: HashMap::new(),
             entry_copy_params: HashMap::new(),
+            call_tree_read_only_params: HashMap::new(),
             literal_lend_params: HashMap::new(),
             arg_temp_regs: HashMap::new(),
             param_copy_lends: HashMap::new(),
@@ -773,8 +875,11 @@ impl<'a> MirLowerer<'a> {
             param_copy_lend_bad: HashSet::new(),
             param_copy_binds: HashMap::new(),
             param_copy_binds_ok: HashSet::new(),
+            struct_copy_elided_lets: HashSet::new(),
+            stored_array_copies: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            object_token_addresses: Default::default(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
             global_trait_impls: None,
@@ -1445,6 +1550,25 @@ impl<'a> MirLowerer<'a> {
             && matches!(registry.get(ty), Some(crate::hir::HirType::Struct { fields, .. }) if !fields.is_empty())
     }
 
+    /// `true` unless `ty` is known NOT to copy as a value struct: a value
+    /// struct ([`Self::copies_as_value_struct`]), `ANY` (which is also what an
+    /// erased generic parameter lowers to), an unknown or unregistered id, or a
+    /// struct whose declaration kind was never recorded. Conservative gate for
+    /// keeping a copy that protects a possible value-struct receiver.
+    pub(super) fn may_copy_as_value_struct(&self, ty: TypeId) -> bool {
+        if self.copies_as_value_struct(ty) || ty == TypeId::ANY || !ty.is_known() {
+            return true;
+        }
+        let Some(registry) = self.type_registry else {
+            return true;
+        };
+        match registry.get(ty) {
+            None | Some(crate::hir::HirType::Any) | Some(crate::hir::HirType::Unknown) => true,
+            Some(crate::hir::HirType::Struct { name, .. }) => !self.type_value_kinds.contains_key(name),
+            Some(_) => false,
+        }
+    }
+
     /// `ty` is an array of structs: its element type, and whether that struct is
     /// a value struct ([`Self::copies_as_value_struct`]), so a literal snapshots
     /// the places it reads and owns every element. `None` for any other array
@@ -1742,10 +1866,32 @@ impl<'a> MirLowerer<'a> {
             } else {
                 None
             };
-            let distinct = func.new_vreg();
+            let (distinct, one, unscoped) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
+            let ok = func.new_vreg();
+            let owned_block = func.new_block();
             let free_block = func.new_block();
             let next = func.new_block();
+            // Todo 1149: only a copy no transient scope owned at entry; a
+            // scope ended in this body already freed a scoped copy.
             let block = func.block_mut(tail).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(ok),
+                target: crate::mir::CallTarget::from_name("rt_object_release_ok"),
+                args: vec![c.unscoped],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: unscoped,
+                op: BinOp::Eq,
+                left: ok,
+                right: one,
+            });
+            block.terminator = Terminator::Branch {
+                cond: unscoped,
+                then_block: owned_block,
+                else_block: next,
+            };
+            let block = func.block_mut(owned_block).unwrap();
             block.instructions.push(MirInst::BinOp {
                 dest: distinct,
                 op: BinOp::NotEq,
@@ -1804,6 +1950,16 @@ impl<'a> MirLowerer<'a> {
             let tail = self.with_func(|_, current_block| current_block)?;
             let next = self.emit_param_copy_free_branch(tail, c, false)?;
             self.set_current_block(next)?;
+        }
+        // Todo 1139: the call-entry copies of captured arrays.
+        let captures: Vec<(usize, VReg)> = self
+            .capture_copy_frees
+            .iter()
+            .filter(|(d, ..)| *d == lambda_depth)
+            .map(|&(_, local, owner)| (local, owner))
+            .collect();
+        for (local, owner) in captures {
+            self.emit_capture_free(CaptureCleanup { value: owner, owner, release_fn: "rt_array_free" }, Some(local))?;
         }
         Ok(())
     }
@@ -1918,8 +2074,8 @@ impl<'a> MirLowerer<'a> {
     /// Site J: whether `lower_function` keeps the entry copy of parameter
     /// `i` of `func` (the copy itself is then made by
     /// `copy_param_if_value_type` when the type is a value struct). A `mut`
-    /// parameter aliases by contract; a read-only leaf use elides the copy
-    /// unless a `mut` sibling could alias it.
+    /// parameter aliases by contract; a read-only leaf or call-tree read-only
+    /// use elides the copy unless a `mut` sibling could alias it.
     ///
     /// The returned-struct release (`returned_struct_free`) reads this same
     /// predicate to decide that a returned parameter is the callee's private
@@ -1929,55 +2085,215 @@ impl<'a> MirLowerer<'a> {
             return false;
         };
         let any_mut_param = func.params.iter().any(|p| p.is_mutable());
-        !param.is_mutable() && !(!any_mut_param && self.struct_param_is_read_only_leaf(&func.body, i))
+        !param.is_mutable()
+            && !(!any_mut_param
+                && (self.struct_param_is_read_only_leaf(&func.body, i)
+                    || self
+                        .call_tree_read_only_params
+                        .get(func.name.as_str())
+                        .and_then(|flags| flags.get(i))
+                        .is_some_and(Option::is_some)))
     }
 
     pub(super) fn struct_param_is_read_only_leaf(&self, body: &[HirStmt], param: usize) -> bool {
-        body.iter().all(|s| self.leaf_stmt_ok(s, param))
+        body.iter().all(|s| self.leaf_stmt_ok(s, param, None))
     }
 
-    fn leaf_stmt_ok(&self, stmt: &HirStmt, param: usize) -> bool {
+    /// Whole-module greatest-fixed-point extension of the site-J leaf gate:
+    /// a non-`mut` value-struct parameter may also be passed BARE to a direct
+    /// call of another admitted plain free function (`at64(b, i)` inside
+    /// `wrap_at64`, `_seek(s, i)` inside `_unit_at_marked`).
+    ///
+    /// Every function participating in the call tree must be store-free with
+    /// respect to caller-visible memory: no `mut` parameters, no field or
+    /// index-element stores (a local array may alias a global), no defer,
+    /// transient-scope control, closures, or suspension, and only scalar/text/
+    /// array field chains, pure builtin reads, plain local slot rebinds, and
+    /// calls to other admitted functions. Such a call tree can only allocate
+    /// fresh blocks and touch its own stack frames, so it can neither mutate
+    /// an aliased original across a call nor let the parameter escape.
+    pub(super) fn compute_call_tree_read_only_params(
+        &self,
+        functions: &[HirFunction],
+        excluded: &dyn Fn(&str) -> bool,
+    ) -> HashMap<String, Vec<Option<TypeId>>> {
+        let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+        for func in functions {
+            by_name.entry(func.name.as_str()).or_default().push(func);
+        }
+        let mut eligible: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+        let mut admitted: HashMap<String, Vec<Option<TypeId>>> = HashMap::new();
+        for (name, defs) in &by_name {
+            if !super::array_move::borrow_summary_name_ok(name) || excluded(name) {
+                continue;
+            }
+            let nparams = defs[0].params.len();
+            if defs.iter().any(|d| {
+                d.params.len() != nparams
+                    || !super::array_move::borrow_summary_def_ok(d)
+                    || d.params.iter().any(|p| p.name == "self" || p.is_mutable())
+                    || super::returned_struct_free::has_defer(&d.body)
+                    || super::returned_struct_free::has_transient_scope_control(&d.body)
+            }) {
+                continue;
+            }
+            let flags: Vec<Option<TypeId>> = (0..nparams)
+                .map(|i| {
+                    let ty = defs[0].params[i].ty;
+                    (self.copies_as_value_struct(ty) && defs.iter().all(|d| d.params[i].ty == ty)).then_some(ty)
+                })
+                .collect();
+            eligible.insert(name, defs.clone());
+            admitted.insert((*name).to_string(), flags);
+        }
+        loop {
+            let updates: Vec<(String, Option<Vec<Option<TypeId>>>)> = {
+                let ctx = CallTreeReadOnlyCtx {
+                    admitted: &admitted,
+                };
+                let mut updates = Vec::new();
+                for (name, defs) in &eligible {
+                    let Some(current) = admitted.get(*name) else {
+                        continue;
+                    };
+                    // `usize::MAX` matches no local slot: this checks that the
+                    // function as a whole performs no field, index-element, or
+                    // global stores and calls only admitted store-free callees
+                    // (including callees that take only scalars/text/arrays).
+                    let store_free = defs
+                        .iter()
+                        .all(|d| d.body.iter().all(|s| self.leaf_stmt_ok(s, usize::MAX, Some(&ctx))));
+                    if !store_free {
+                        updates.push(((*name).to_string(), None));
+                        continue;
+                    }
+                    let next: Vec<Option<TypeId>> = (0..current.len())
+                        .map(|i| {
+                            current[i].filter(|_| {
+                                defs.iter()
+                                    .all(|d| d.body.iter().all(|s| self.leaf_stmt_ok(s, i, Some(&ctx))))
+                            })
+                        })
+                        .collect();
+                    if next != *current {
+                        updates.push(((*name).to_string(), Some(next)));
+                    }
+                }
+                updates
+            };
+            if updates.is_empty() {
+                break;
+            }
+            for (name, flags) in updates {
+                match flags {
+                    Some(flags) => {
+                        admitted.insert(name, flags);
+                    }
+                    None => {
+                        admitted.remove(&name);
+                    }
+                }
+            }
+        }
+        admitted
+    }
+
+    /// Site-G copy elision for `val v = <computed struct place>` (`val v = arr[i]`,
+    /// `val v = s.f`, tuple/dict destructuring in a loop): when `v` is only
+    /// read through scalar field chains, is never mutated or handed out
+    /// anywhere in the function, and the source place's storage root is not
+    /// mutated after the `Let`, reading `v.x` observes the same word with or
+    /// without the private `AggregateCopy` (`rt_alloc`). A bare local binding
+    /// (`val b = a`) keeps its copy so two struct locals never alias
+    /// (`class_identity_kind_propagation.rs`).
+    /// Bug: doc/08_tracking/bug/for_loop_struct_copy_per_iteration_alloc_2026-11-05.md
+    fn plan_struct_copy_elided_lets(&self, body: &[HirStmt]) -> HashSet<usize> {
+        let mut out = HashSet::new();
+        let summary = &self.borrow_summary;
+        let ro = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
+        super::returned_struct_free::visit_lists(body, &mut |list| {
+            if list.iter().any(super::array_move::is_bdd_example_start) {
+                return;
+            }
+            for (i, stmt) in list.iter().enumerate() {
+                let HirStmt::Let {
+                    local_index,
+                    ty,
+                    value: Some(val),
+                } = stmt
+                else {
+                    continue;
+                };
+                if !self.copies_as_value_struct(*ty)
+                    || !matches!(val.kind, HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. })
+                    || !super::returned_struct_free::mentions_are_scalar_field_reads(body, *local_index)
+                {
+                    continue;
+                }
+                let ex = super::array_move::EscapeExempt {
+                    exprs: HashSet::new(),
+                    let_stmt: Some(stmt as *const HirStmt),
+                };
+                if !super::array_move::local_never_mutated_or_escaping(body, *local_index, &ex) {
+                    continue;
+                }
+                let Some(root) = super::array_move::place_storage_root(val) else {
+                    continue;
+                };
+                let root_captured = super::array_move::place_root_local_pub(root)
+                    .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
+                if super::array_move::stmts_may_change_place_with_captures(&list[i + 1..], root, &ro, root_captured) {
+                    continue;
+                }
+                out.insert(stmt as *const HirStmt as usize);
+            }
+        });
+        out
+    }
+
+    fn leaf_stmt_ok(&self, stmt: &HirStmt, param: usize, call_tree: Option<&CallTreeReadOnlyCtx<'_>>) -> bool {
         match stmt {
             HirStmt::Let { local_index, value, .. } => {
-                *local_index != param && value.as_ref().is_none_or(|v| self.leaf_expr_ok(v, param))
+                *local_index != param && value.as_ref().is_none_or(|v| self.leaf_expr_ok(v, param, call_tree))
             }
             HirStmt::Assign { target, value } => {
                 let target_ok = match &target.kind {
                     HirExprKind::Local(idx) => *idx != param,
-                    HirExprKind::Index { receiver, index } => {
+                    HirExprKind::Index { receiver, index } if call_tree.is_none() => {
                         matches!(receiver.kind, HirExprKind::Local(idx) if idx != param)
                             && self.is_builtin_operand(receiver.ty)
                             && self.is_builtin_operand(index.ty)
-                            && self.leaf_expr_ok(index, param)
+                            && self.leaf_expr_ok(index, param, call_tree)
                     }
                     _ => false,
                 };
-                target_ok && self.leaf_expr_ok(value, param)
+                target_ok && self.leaf_expr_ok(value, param, call_tree)
             }
-            HirStmt::Return(value) => value.as_ref().is_none_or(|v| self.leaf_expr_ok(v, param)),
-            HirStmt::Expr(e) => self.leaf_expr_ok(e, param),
+            HirStmt::Return(value) => value.as_ref().is_none_or(|v| self.leaf_expr_ok(v, param, call_tree)),
+            HirStmt::Expr(e) => self.leaf_expr_ok(e, param, call_tree),
             HirStmt::If {
                 condition,
                 then_block,
                 else_block,
                 ..
             } => {
-                self.leaf_expr_ok(condition, param)
-                    && then_block.iter().all(|s| self.leaf_stmt_ok(s, param))
+                self.leaf_expr_ok(condition, param, call_tree)
+                    && then_block.iter().all(|s| self.leaf_stmt_ok(s, param, call_tree))
                     && else_block
                         .as_ref()
-                        .is_none_or(|b| b.iter().all(|s| self.leaf_stmt_ok(s, param)))
+                        .is_none_or(|b| b.iter().all(|s| self.leaf_stmt_ok(s, param, call_tree)))
             }
             HirStmt::While { condition, body, .. } => {
-                self.leaf_expr_ok(condition, param) && body.iter().all(|s| self.leaf_stmt_ok(s, param))
+                self.leaf_expr_ok(condition, param, call_tree)
+                    && body.iter().all(|s| self.leaf_stmt_ok(s, param, call_tree))
             }
-            HirStmt::Loop { body, .. } => body.iter().all(|s| self.leaf_stmt_ok(s, param)),
+            HirStmt::Loop { body, .. } => body.iter().all(|s| self.leaf_stmt_ok(s, param, call_tree)),
             HirStmt::Break | HirStmt::Continue => true,
             _ => false,
         }
     }
 
-    fn leaf_expr_ok(&self, expr: &HirExpr, param: usize) -> bool {
+    fn leaf_expr_ok(&self, expr: &HirExpr, param: usize, call_tree: Option<&CallTreeReadOnlyCtx<'_>>) -> bool {
         match &expr.kind {
             HirExprKind::Integer(_)
             | HirExprKind::Float(_)
@@ -1987,10 +2303,10 @@ impl<'a> MirLowerer<'a> {
             | HirExprKind::Global(_) => true,
             HirExprKind::Local(idx) => *idx != param,
             HirExprKind::FieldAccess { receiver, .. } => {
-                if Self::field_chain_root(receiver) == Some(param) {
+                if super::array_move::place_root_local_pub(receiver) == Some(param) {
                     !self.is_declared_value_type(expr.ty)
                 } else {
-                    self.leaf_expr_ok(receiver, param)
+                    self.leaf_expr_ok(receiver, param, call_tree)
                 }
             }
             // Operators on a user type may dispatch to user code (operator
@@ -1998,39 +2314,43 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::Binary { left, right, .. } => {
                 self.is_builtin_operand(left.ty)
                     && self.is_builtin_operand(right.ty)
-                    && self.leaf_expr_ok(left, param)
-                    && self.leaf_expr_ok(right, param)
+                    && self.leaf_expr_ok(left, param, call_tree)
+                    && self.leaf_expr_ok(right, param, call_tree)
             }
             HirExprKind::Unary { operand, .. } => {
-                self.is_builtin_operand(operand.ty) && self.leaf_expr_ok(operand, param)
+                self.is_builtin_operand(operand.ty) && self.leaf_expr_ok(operand, param, call_tree)
             }
             HirExprKind::Cast { expr: inner, target } => {
-                self.is_builtin_operand(inner.ty) && self.is_builtin_operand(*target) && self.leaf_expr_ok(inner, param)
+                self.is_builtin_operand(inner.ty)
+                    && self.is_builtin_operand(*target)
+                    && self.leaf_expr_ok(inner, param, call_tree)
             }
             HirExprKind::Index { receiver, index } => {
                 self.is_builtin_operand(receiver.ty)
                     && self.is_builtin_operand(index.ty)
-                    && self.leaf_expr_ok(receiver, param)
-                    && self.leaf_expr_ok(index, param)
+                    && self.leaf_expr_ok(receiver, param, call_tree)
+                    && self.leaf_expr_ok(index, param, call_tree)
             }
             HirExprKind::If {
                 condition,
                 then_branch,
                 else_branch,
             } => {
-                self.leaf_expr_ok(condition, param)
-                    && self.leaf_expr_ok(then_branch, param)
-                    && else_branch.as_ref().is_none_or(|e| self.leaf_expr_ok(e, param))
+                self.leaf_expr_ok(condition, param, call_tree)
+                    && self.leaf_expr_ok(then_branch, param, call_tree)
+                    && else_branch.as_ref().is_none_or(|e| self.leaf_expr_ok(e, param, call_tree))
             }
             HirExprKind::LetIn { local_idx, value, body } => {
-                *local_idx != param && self.leaf_expr_ok(value, param) && self.leaf_expr_ok(body, param)
+                *local_idx != param
+                    && self.leaf_expr_ok(value, param, call_tree)
+                    && self.leaf_expr_ok(body, param, call_tree)
             }
-            HirExprKind::Block(stmts) => stmts.iter().all(|s| self.leaf_stmt_ok(s, param)),
+            HirExprKind::Block(stmts) => stmts.iter().all(|s| self.leaf_stmt_ok(s, param, call_tree)),
             HirExprKind::BuiltinCall { name, args } => {
                 matches!(
                     name.as_str(),
                     "rt_enum_check_variant" | "rt_enum_discriminant" | "rt_is_some" | "rt_is_none" | "rt_panic"
-                ) && args.iter().all(|a| self.leaf_expr_ok(a, param))
+                ) && args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree))
             }
             HirExprKind::MethodCall { receiver, method, args, .. } => {
                 let builtin_receiver = receiver.ty == TypeId::STRING
@@ -2040,21 +2360,34 @@ impl<'a> MirLowerer<'a> {
                     );
                 builtin_receiver
                     && Self::is_pure_builtin_read_method(method)
-                    && self.leaf_expr_ok(receiver, param)
-                    && args.iter().all(|a| self.leaf_expr_ok(a, param))
+                    && self.leaf_expr_ok(receiver, param, call_tree)
+                    && args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree))
+            }
+            HirExprKind::Call { func, args } => {
+                let Some(ctx) = call_tree else {
+                    return false;
+                };
+                if self.is_declared_value_type(expr.ty) {
+                    return false;
+                }
+                let HirExprKind::Global(callee) = &func.kind else {
+                    return false;
+                };
+                let Some(flags) = ctx.admitted.get(callee.as_str()).filter(|f| f.len() == args.len()) else {
+                    return false;
+                };
+                args.iter().enumerate().all(|(pos, a)| {
+                    if matches!(a.kind, HirExprKind::Local(idx) if idx == param) {
+                        flags[pos] == Some(a.ty)
+                    } else {
+                        self.leaf_expr_ok(a, param, call_tree)
+                    }
+                })
             }
             _ => false,
         }
     }
 
-    /// The local at the root of a pure `FieldAccess` chain, if any.
-    fn field_chain_root(expr: &HirExpr) -> Option<usize> {
-        match &expr.kind {
-            HirExprKind::Local(idx) => Some(*idx),
-            HirExprKind::FieldAccess { receiver, .. } => Self::field_chain_root(receiver),
-            _ => None,
-        }
-    }
 
     fn is_declared_value_type(&self, ty: TypeId) -> bool {
         self.type_registry
@@ -2126,6 +2459,20 @@ impl<'a> MirLowerer<'a> {
     /// import allow-list, so any release would make the module uncompilable.
     pub fn with_struct_releases(mut self, enabled: bool) -> Self {
         self.struct_releases = enabled;
+        self
+    }
+
+    /// Select the native array ABI supplied by `target_lowering_abi`.
+    /// Hosted targets have the word lane, stable headers, and the runtime
+    /// entry points used for capture copies and ownership-checked cleanup.
+    pub fn with_native_array_abi(self, signed_word_lane: bool, array_push_returns_header: bool) -> Self {
+        self.with_array_capture_snapshots(signed_word_lane && !array_push_returns_header)
+            .with_signed_word_lane(signed_word_lane)
+            .with_array_push_returns_header(array_push_returns_header)
+    }
+
+    pub(super) fn with_array_capture_snapshots(mut self, enabled: bool) -> Self {
+        self.snapshot_captured_arrays = enabled;
         self
     }
 
@@ -2525,7 +2872,32 @@ impl<'a> MirLowerer<'a> {
     /// Transition from Lowering to Idle - explicit state transition
     pub(super) fn end_function(&mut self) -> MirLowerResult<MirFunction> {
         match std::mem::replace(&mut self.state, LowererState::Idle) {
-            LowererState::Lowering { func, .. } => Ok(func),
+            LowererState::Lowering { mut func, .. } => {
+                if !self.object_token_addresses.is_empty() {
+                    // LocalAddr uses the combined [implicit slots, params, locals]
+                    // space. Keep the implicit prefix unchanged as slots are added.
+                    let implicit = crate::codegen::shared::implicit_local_param_slots(&func);
+                    let mut slots = HashMap::new();
+                    for (owner, addresses) in std::mem::take(&mut self.object_token_addresses) {
+                        let slot = implicit + func.params.len() + func.locals.len();
+                        func.locals.push(MirLocal {
+                            name: format!("$obj_unscoped_{owner}"),
+                            ty: TypeId::I64,
+                            kind: LocalKind::Local,
+                            is_ghost: false,
+                        });
+                        slots.extend(addresses.into_iter().map(|addr| (addr, slot)));
+                    }
+                    for inst in func.blocks.iter_mut().flat_map(|block| &mut block.instructions) {
+                        if let MirInst::LocalAddr { dest, local_index } = inst {
+                            if let Some(&slot) = slots.get(dest) {
+                                *local_index = slot;
+                            }
+                        }
+                    }
+                }
+                Ok(func)
+            }
             LowererState::Idle => Err(MirLowerError::InvalidState {
                 expected: "Lowering".to_string(),
                 found: "Idle".to_string(),
@@ -2787,6 +3159,52 @@ impl<'a> MirLowerer<'a> {
                 }),
             _ => Ok(value),
         }
+    }
+
+    /// A statically integer HIR type: its MIR value is a RAW integer.
+    pub(super) fn is_int_hir_type(&self, ty: TypeId) -> bool {
+        matches!(
+            ty,
+            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
+        ) || self
+            .type_registry
+            .is_some_and(|tr| matches!(tr.get(ty), Some(crate::hir::HirType::Int { .. })))
+    }
+
+    /// Box a key/index by its HIR type for a runtime call that reads a TAGGED
+    /// `RuntimeValue` (`rt_get`, `rt_dict_get`): u64 losslessly, other ints
+    /// with `BoxInt`, bool with `rt_value_bool`. Anything else is passed
+    /// as-is: a float key is stored raw, and an untyped value is already a
+    /// `RuntimeValue`.
+    pub(super) fn box_runtime_key_by_hir_type(&mut self, key: VReg, ty: TypeId) -> MirLowerResult<VReg> {
+        if ty == TypeId::U64 {
+            return self.box_u64_runtime_value(key);
+        }
+        if ty == TypeId::BOOL {
+            return self.with_func(|func, current_block| {
+                let boxed = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(boxed),
+                    target: CallTarget::from_name("rt_value_bool"),
+                    args: vec![key],
+                });
+                boxed
+            });
+        }
+        if !matches!(
+            ty,
+            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32
+        ) {
+            return Ok(key);
+        }
+        self.with_func(|func, current_block| {
+            let boxed = func.new_vreg();
+            func.block_mut(current_block)
+                .unwrap()
+                .instructions
+                .push(MirInst::BoxInt { dest: boxed, value: key });
+            boxed
+        })
     }
 
     /// Box a full-width unsigned integer before it crosses an erased
@@ -3241,6 +3659,7 @@ impl<'a> MirLowerer<'a> {
         // Copy extern function names from HIR to MIR
         module.extern_fn_names = hir.extern_fn_names.clone();
         module.extern_system_abi = hir.extern_system_abi.clone();
+        module.extern_link_names = hir.extern_link_names.clone();
 
         // Copy compile-time constant init values from HIR to MIR
         module.global_init_values = hir.global_init_values.clone();
@@ -3321,15 +3740,20 @@ impl<'a> MirLowerer<'a> {
         } else {
             Default::default()
         };
+        // Todo 1125: every lane, so a scan without the JIT summary still
+        // sees a user function that takes over a builtin name.
+        self.borrow_summary.set_co_compiled(&hir.functions);
+        self.builtin_capture_length = hir.aop_advices.is_empty()
+            && !self.borrow_summary.shadows("rt_array_len") && !self.borrow_summary.shadows("len");
         // Which of those borrowed array parameters are only read: a `for`
         // loop that hands its array to such a callee walks it in place.
         if self.block_array_release {
             let read_only = super::array_move::compute_read_only_params(&hir.functions, &self.borrow_summary);
             self.borrow_summary.set_read_only_params(read_only);
         }
-        if self.struct_releases && hir.aop_advices.is_empty() {
+        if self.struct_releases && hir.aop_advices.is_empty() && self.borrow_summary.erased_operators_unshadowed() {
             let this = &self;
-            let non_escaping = super::array_move::compute_non_escaping_any_params(&hir.functions, &|name: &str| {
+            let excluded_fn = |name: &str| {
                 this.extern_fn_name_set.contains(name)
                     || this.function_value_globals.contains(name)
                     || this.private_dup_overloads.contains_key(name)
@@ -3338,8 +3762,15 @@ impl<'a> MirLowerer<'a> {
                     || name.starts_with("__")
                     || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
                     || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
-            });
+            };
+            let non_escaping = super::array_move::compute_non_escaping_any_params(&hir.functions, &excluded_fn);
+            let non_escaping_float = self
+                .type_registry
+                .map(|registry| super::array_move::compute_non_escaping_float_opt_params(&hir.functions, registry, &excluded_fn));
             self.borrow_summary.set_non_escaping_any_params(non_escaping);
+            if let Some(non_escaping_float) = non_escaping_float {
+                self.borrow_summary.set_non_escaping_float_opt_params(non_escaping_float);
+            }
         }
         // Todo 611: class factories that return a fresh, unaliased instance
         // (same lane and advice gate as the summary above). Classes only:
@@ -3394,20 +3825,43 @@ impl<'a> MirLowerer<'a> {
         // `rt_enum_check_variant` hijacks the variant tests the wrapped lanes
         // trust (todo 898 c): it frees no wrapped value.
         let variant_tests_shadowed = super::returned_struct_free::defines_variant_test_body(&hir.functions);
+        self.scalar_option_releases = self.block_array_release
+            && self.struct_releases
+            && hir.aop_advices.is_empty()
+            && !variant_tests_shadowed
+            && !hir.functions.iter().any(|f| {
+                matches!(
+                    f.name.rsplit("__").next().unwrap_or(&f.name),
+                    "rt_enum_new"
+                        | "rt_unwrap_or_trap"
+                        | "rt_option_release_local"
+                        | "rt_float_option_release_word"
+                        | "rt_object_unscoped"
+                        | "rt_object_release_ok"
+                )
+            });
+        // Same exclusions as the S2 summary, plus co-compiled same-name
+        // private definitions (`$dupN` dispatch).
+        let excluded = |name: &str| {
+            self.extern_fn_name_set.contains(name)
+                || self.function_value_globals.contains(name)
+                || self.private_dup_overloads.contains_key(name)
+                || crate::method_registry::GLOBAL_REGISTRY.compatibility_alias(name).is_some()
+                || name.starts_with("rt_")
+                || name.starts_with("__")
+                || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
+                || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
+        };
+        // Must be populated before `compute_fresh_struct_returns` and
+        // `compute_entry_copy_params` query `site_j_keeps_entry_copy`, and
+        // stay immutable for the rest of the module so every consumer agrees.
+        self.call_tree_read_only_params = if hir.aop_advices.is_empty() && self.struct_releases {
+            self.compute_call_tree_read_only_params(&hir.functions, &excluded)
+        } else {
+            HashMap::new()
+        };
         (self.fresh_struct_returns, self.fresh_array_returns, self.fresh_wrapped_returns, self.fresh_wrapped_array_returns, self.entry_copy_params, self.literal_lend_params) = if hir.aop_advices.is_empty() && self.struct_releases {
             let this = &self;
-            // Same exclusions as the S2 summary, plus co-compiled same-name
-            // private definitions (`$dupN` dispatch).
-            let excluded = |name: &str| {
-                this.extern_fn_name_set.contains(name)
-                    || this.function_value_globals.contains(name)
-                    || this.private_dup_overloads.contains_key(name)
-                    || crate::method_registry::GLOBAL_REGISTRY.compatibility_alias(name).is_some()
-                    || name.starts_with("rt_")
-                    || name.starts_with("__")
-                    || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
-                    || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
-            };
             let fresh_structs = super::returned_struct_free::compute_fresh_struct_returns(
                 &hir.functions,
                 &excluded,
@@ -3462,6 +3916,15 @@ impl<'a> MirLowerer<'a> {
         } else {
             (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new())
         };
+        self.fresh_float_opt_returns = if hir.aop_advices.is_empty() && self.struct_releases && self.block_array_release {
+            if let Some(registry) = self.type_registry {
+                super::returned_struct_free::compute_fresh_float_option_returns(&hir.functions, registry, &excluded)
+            } else {
+                std::collections::HashSet::new()
+            }
+        } else {
+            std::collections::HashSet::new()
+        };
         self.literal_releases = hir.aop_advices.is_empty() && self.struct_releases;
         // A literal local may be lent to an entry-copy position or a leaf
         // borrow; both leave its block (and inner blocks) the caller's alone.
@@ -3498,6 +3961,13 @@ impl<'a> MirLowerer<'a> {
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();
         for func in &hir.functions {
             let mut mir_func = self.lower_function(func)?;
+            if self.snapshot_captured_arrays && self.struct_releases && hir.aop_advices.is_empty()
+                && self.capture_snapshot_release && !func.inject && func.contract.is_none()
+                && func.attributes.is_empty() && func.effects.is_empty() && func.generic_params.is_empty()
+                && !self.private_dup_overloads.contains_key(&func.name)
+            {
+                mir_func.fresh_closure_call_ids = Some(HashMap::new());
+            }
             // Emit colliding private-helper definitions under their mangled
             // names so every variant survives into codegen (instead of
             // last-write-wins overwriting f32/f64 siblings).
@@ -3703,11 +4173,27 @@ impl<'a> MirLowerer<'a> {
             );
         }
 
-        // Typed `f64?` locals become an inline (tag, bits) pair; see
+        // Todo 1125: every string release the JIT lane inserted frees only
+        // a string no transient scope or session owned at its creation.
+        if self.block_array_release {
+            let co_compiled: std::collections::HashSet<String> =
+                module.functions.iter().map(|f| f.name.clone()).collect();
+            let hir_names = &self.hir_functions_by_name;
+            crate::mir::string_release_owner::guard_string_releases(&mut module.functions, &|name| {
+                co_compiled.contains(name) || hir_names.contains_key(name)
+            });
+        }
+
+        // Typed `f64?` / `f32?` locals become an inline (tag, bits) pair; see
         // `mir::float_option_inline`. Same choke point, same reason.
         if let Some(registry) = self.type_registry {
-            let inline_stats =
-                crate::mir::float_option_inline::apply_float_option_inline_to_module(&mut module.functions, registry);
+            let allow_lifetime = self.struct_releases && self.block_array_release;
+            let inline_stats = crate::mir::float_option_inline::apply_float_option_inline_with_lifetime(
+                &mut module.functions,
+                registry,
+                allow_lifetime.then_some(&self.borrow_summary),
+                allow_lifetime.then_some(&self.fresh_float_opt_returns),
+            );
             if inline_stats.locals_inlined > 0 {
                 tracing::debug!(
                     "f64? inline layout: {} local(s), {} boxed read(s), {} producer(s) removed",
@@ -3723,6 +4209,7 @@ impl<'a> MirLowerer<'a> {
         // call site alone).
         crate::mir::closure_call_types::propagate_closure_call_types(&mut module);
 
+        crate::mir::extern_alias::bind_bodied_runtime_declarations(&mut module);
         Ok(module)
     }
 
@@ -3783,6 +4270,8 @@ impl<'a> MirLowerer<'a> {
         }
         self.block_release_ready.clear();
         self.last_plain_call = None;
+        self.fresh_text_call_regs.clear();
+        self.fresh_text_receiver = None;
         self.last_plain_method = None;
         self.last_method_result = None;
         self.struct_init_raw_fields.clear();
@@ -3803,15 +4292,35 @@ impl<'a> MirLowerer<'a> {
         // loop pre-header read another function's slot.
         self.len_local_sources.clear();
         self.array_capacity_local_sources.clear();
+        self.stored_array_copies = self.plan_stored_array_copies(&func.body, func.params.len());
         self.array_move_sites =
             super::array_move::compute_array_move_sites(
                 func,
                 self.type_registry,
                 &self.type_value_kinds,
                 &self.inject_functions,
+                self.block_array_release.then_some(&self.stored_array_copies),
                 self.block_array_release.then_some(&self.borrow_summary),
             );
+        // Capture lifetimes are local to a closure and do not require the
+        // JIT-only block release pass for ordinary parent array locals.
+        self.capture_plan = if !self.snapshot_captured_arrays || self.array_move_sites.captured_locals.is_empty() {
+            Default::default()
+        } else {
+            super::capture_copy::CapturePlan::new(func)
+        };
+        self.capture_snapshot_release = !func.has_suspension
+            && !super::returned_struct_free::has_transient_scope_control(&func.body)
+            && !super::array_move::stmts_have_bdd_example(&func.body);
+        self.capture_snapshot_frees.clear();
+        let lambda_facts = self.block_array_release
+            .then(|| super::array_move::fresh_text_lambda_locals(func, Some(&self.borrow_summary)))
+            .unwrap_or_default();
+        self.fresh_text_lambdas = lambda_facts.results;
+        self.slice_lambda_candidates = lambda_facts.slice_candidates;
+        self.fresh_text_lambda_borrowed = lambda_facts.borrowed;
         self.struct_release_ready.clear();
+        self.object_token_addresses.clear();
         self.closure_owned_results.clear();
         self.struct_return_releases =
             super::returned_struct_free::compute_struct_return_releases(
@@ -3820,12 +4329,14 @@ impl<'a> MirLowerer<'a> {
                 &self.fresh_wrapped_returns,
                 &self.fresh_inner_fields,
                 &self.entry_copy_params,
+                &self.call_tree_read_only_params,
                 &|ty| self.literal_releases && self.copies_as_value_struct(ty),
                 &self.literal_lend_params,
                 &self.fresh_array_returns,
                 &|ty| if self.literal_releases { self.release_array_elem(ty) } else { None },
                 &self.fresh_wrapped_array_returns,
                 !self.array_push_returns_header,
+                self.scalar_option_releases && !super::array_move::stmts_have_bdd_example(&func.body),
             );
         self.arg_temp_regs.clear();
         self.temp_object_regs.clear();
@@ -3853,6 +4364,22 @@ impl<'a> MirLowerer<'a> {
             .collect();
 
         let mut mir_func = MirFunction::new(func.name.clone(), func.return_type, func.visibility);
+        mir_func.closure_box_releases = self.struct_releases;
+        let arity = func.params.len();
+        if arity <= crate::mir::LambdaBoundaryFacts::MAX_PARAMS
+            && self.borrow_summary.has_text_borrows(&func.name)
+            && self.closure_text_borrow_runtime_available()
+        {
+            let mut mask = 0u16;
+            for pos in 0..arity {
+                if self.borrow_summary.text_param_borrows(&func.name, pos, arity) {
+                    mask |= 1 << pos;
+                }
+            }
+            if mask != 0 {
+                mir_func.named_text_borrow_word = crate::mir::LambdaBoundaryFacts::arity_field(arity) as u16 | mask;
+            }
+        }
 
         // Populate metadata for AOP join point matching
         mir_func.module_path = self.current_module_path();
@@ -3918,6 +4445,7 @@ impl<'a> MirLowerer<'a> {
         self.param_copy_lend_bad.clear();
         self.param_copy_binds.clear();
         self.param_copy_binds_ok.clear();
+        self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(&func.body);
         for (i, param) in func.params.iter().enumerate() {
             if self.site_j_keeps_entry_copy(func, i) {
                 if let Some((incoming, copy)) = self.copy_param_if_value_type(i, param.ty)? {
@@ -3930,6 +4458,7 @@ impl<'a> MirLowerer<'a> {
                         func,
                         i,
                         &self.entry_copy_params,
+                        &self.call_tree_read_only_params,
                         &self.struct_return_releases.closure_arg_exempt,
                     )
                     else {
@@ -3949,10 +4478,12 @@ impl<'a> MirLowerer<'a> {
                             .or_default()
                             .push((i, callee, pos, false));
                     }
+                    let unscoped = self.emit_object_unscoped_answer(copy)?;
                     freed_param_copies.push(ParamCopyFree {
                         param: i,
                         incoming,
                         copy,
+                        unscoped,
                         ty: param.ty,
                         inner,
                     });
@@ -3996,12 +4527,12 @@ impl<'a> MirLowerer<'a> {
             self.lower_stmt(stmt, func.contract.as_ref())?;
         }
 
+        // Deferred calls may still read a closure snapshot.
+        self.emit_deferred_blocks(func.contract.as_ref())?;
+
         // S1: release proven-unique array locals of the body list. The tail
         // value (never the array itself) is already computed.
         self.emit_block_array_releases(&func.body)?;
-
-        // Emit deferred blocks at end of function body (implicit return path)
-        self.emit_deferred_blocks(func.contract.as_ref())?;
 
         // Handle implicit returns and void function terminators
         let is_void = func.return_type == TypeId::VOID;

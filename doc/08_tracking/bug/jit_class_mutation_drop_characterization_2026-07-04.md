@@ -354,3 +354,29 @@ verdict and stays open as recorded above.
 
 **Status: RESOLVED (2026-11-25)** for the class-in-array interpret-mode
 mutation drop on the current release seed.
+
+## 2026-12-12 nested receiver diagnostic
+
+The release source at `0c073209d544ebbcc6e7de53b20efd85ab59ffd7` retains the
+`ClassInstance` projection walk in `interpreter/place.rs`. The Windows x86-64
+Rust seed built at `1343b77bbaa783bb426683cbf50eb8654bed251d` contains that
+walk and enables shared class references by default. The executable SHA-256
+was `a2e9dd36d0e0f6c2e452fe645c52da140c3f0ee0725ab19227cf80a027bca39a`.
+
+A fresh `SIMPLE_EXECUTION_MODE=interpreter` process used the default
+class-reference setting. It saved an alias of `state.db.interner`, appended
+a second string through `state.db.interner.strings.push`, and read length
+`2` through both references. The existing alias returned `appended` at
+index 1. The process exited 0. The local probe and stdout are under
+`build/rel100-class-projection/`. Their SHA-256 values are
+`45e1b3d0df0436e680bf08c76d2800a78bb2d7ec3c97fcffd98e56deeeb8bb21`
+and `774c7848bd38589021c12acc39f3c384c69b7dd547fd29bdbf9299d86a06edd0`.
+
+Astra reviewed the transition to verification pending. The older seed
+array-element result and the new nested receiver result cover separate
+cases. Closure still requires an admitted source-matched self-hosted
+runtime, identification of its actual interpreter route, and the original
+Task 112 result plus the class sharing, class-in-array and struct isolation
+controls. The B35, class element reference and compiled test database specs
+remain due, along with the report's lint and object-shape checks. Record the
+runtime digest and actual verdicts for each applicable lane.

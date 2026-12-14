@@ -1,0 +1,91 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Simple Studio Font Kit — Canonical Static-First SFNT Resolution & Exact Text Centering
+#
+# Resolves clean, static TrueType UI sans & monospace fonts first (eliminating
+# variable-font default-master advance gaps), falling back cleanly to repo OFL fonts.
+
+use std.io_runtime.{env_get, file_exists}
+use std.gc_async_mut.gpu.engine2d.engine.{
+    Engine2D,
+    engine2d_sfnt_resolve_path,
+    engine2d_sfnt_text_advance_px,
+    engine2d_sfnt_ascender_px,
+    engine2d_sfnt_descender_px
+}
+
+struct StudioFontPaths:
+    ui_sans: text
+    code_mono: text
+
+fn _studio_resolve_asset(rel_path: text) -> text:
+    if file_exists(rel_path):
+        return rel_path
+    val root = env_get("SIMPLE_ASSET_ROOT") ?? ""
+    if root != "":
+        val joined = if root.ends_with("/"): root + rel_path else: root + "/" + rel_path
+        if file_exists(joined):
+            return joined
+    ""
+
+fn _studio_first_existing(paths: [text]) -> text:
+    var i: i64 = 0
+    while i < paths.len():
+        if file_exists(paths[i]):
+            return paths[i]
+        i = i + 1
+    ""
+
+fn studio_resolve_fonts() -> StudioFontPaths:
+    # 1. Bundled SIL OFL static TrueType fonts FIRST (portable across Windows/Linux/macOS/SimpleOS)
+    val bundled_ui = _studio_resolve_asset("assets/fonts/google-fonts/ofl/nunito/Nunito-Medium.ttf")
+    val bundled_mono = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono-Regular.ttf")
+    val nunito_var = _studio_resolve_asset("assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf")
+    val noto_mono_var = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf")
+    val sys_ui = _studio_first_existing([
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "C:/Windows/Fonts/segoeui.ttf"
+    ])
+    val sys_mono = _studio_first_existing([
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "C:/Windows/Fonts/consola.ttf"
+    ])
+    val fallback = engine2d_sfnt_resolve_path("")
+    val ui = if bundled_ui != "": bundled_ui elif sys_ui != "": sys_ui elif nunito_var != "": nunito_var elif bundled_mono != "": bundled_mono else: fallback
+    val mono = if bundled_mono != "": bundled_mono elif noto_mono_var != "": noto_mono_var elif sys_mono != "": sys_mono else: ui
+    StudioFontPaths(ui_sans: ui, code_mono: mono)
+
+fn studio_text_width_px(txt: text, font_path: text, size_px: i64) -> i64:
+    if txt == "" or size_px <= 0:
+        return 0
+    if font_path != "":
+        val adv_f = engine2d_sfnt_text_advance_px(txt, size_px.to_f64(), font_path)
+        val adv_i: i64 = (adv_f + 0.5) as i64
+        if adv_i > 0:
+            return adv_i
+    (txt.len() * size_px * 55) / 100
+
+fn studio_draw_text_centered(
+    eng: Engine2D,
+    font_path: text,
+    box_x: i64,
+    box_y: i64,
+    box_w: i64,
+    box_h: i64,
+    txt: text,
+    color: u32,
+    size_px: i64
+):
+    if txt == "":
+        return
+    val tw = studio_text_width_px(txt, font_path, size_px)
+    val tx = box_x + (box_w - tw) / 2
+    if font_path != "":
+        val asc_i: i64 = (engine2d_sfnt_ascender_px(size_px.to_f64(), font_path) + 0.5) as i64
+        val desc_i: i64 = (engine2d_sfnt_descender_px(size_px.to_f64(), font_path) + 0.5) as i64
+        val baseline = box_y + (box_h + asc_i - desc_i) / 2 - 1
+        eng.draw_text_sfnt_baseline_aa(tx.to_i32(), baseline.to_i32(), txt, color, size_px.to_f64(), font_path)
+    else:
+        val ty = box_y + (box_h - size_px) / 2
+        eng.draw_text(tx.to_i32(), ty.to_i32(), txt, color, size_px.to_i32())

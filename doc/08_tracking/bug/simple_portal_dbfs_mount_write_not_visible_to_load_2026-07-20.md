@@ -1,4 +1,6 @@
 # `simple_portal` DBFS mount: file written via `_write_mount_file` not visible to `portal_content_db_load_from_mount`
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 ## Triage 2026-11-25 (work/p2w5-ac-20261125) — still open, verification environment-blocked

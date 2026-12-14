@@ -39,6 +39,8 @@ extern fn rt_cache_host_quarantine_v1(root: i64, object: i64,
                                       relative: text) -> i64
 extern fn rt_cache_host_fsync_v1(handle: i64) -> i64
 extern fn rt_cache_host_close_v1(handle: i64) -> i64
+@unsafe(reason: "raw runtime ABI for rt_is_interpreter_runtime", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
 
 struct CacheRootAuthorityV1:
     opaque_handle: i64
@@ -170,11 +172,37 @@ fn cache_host_reader_gc_end_v1(root: CacheRootAuthorityV1, expected_odd: i64,
                                generation: i64) -> i64:
     rt_cache_host_reader_gc_end_v1(root.opaque_handle, expected_odd, generation)
 
+# Bootstrap compat: published compilers before dab7e4ddffb (rc-1.0.0-rc.76 and
+# older) reject `out.len()` on an `out: &mut [u8]` parameter (unresolved method
+# call: len route=runtime-fallback). A plain `[u8]` parameter lowers to
+# rt_array_len on every compiler; the borrowed local holds the same handle.
+# Remove once an RC containing dab7e4ddffb is published; see
+# doc/08_tracking/bug/rc76_borrowed_slice_len_bootstrap_compat_2026-12-13.md.
+fn _cache_host_bytes_capacity_v1(bytes: [u8]) -> i64:
+    bytes.len()
+
+# Bootstrap compat: published compilers before rc.77 reject passing `&mut [u8]`
+# to `extern fn` (MirCallOrigin.Foreign short-borrow escape). Native Stage-3b+
+# builds pass the underlying buffer data pointer in place via
+# byte_array_data_ptr_arg_indices. Under the Rust-seed interpreter,
+# rt_cache_host_pread_receipt_v1 strictly demands Value::BorrowMut on args[2]
+# and would raise CompileError::semantic for bare [u8], so fail closed with -1
+# until the bootstrap-compat wrapper is removed.
+fn _cache_host_pread_raw_v1(handle: i64, offset: i64, buf: [u8], capacity: i64) -> i64:
+    if handle <= 0 or offset < 0 or capacity < 0:
+        return -1
+    val is_interp = unsafe(capabilities: [ffi]):
+        rt_is_interpreter_runtime()
+    if is_interp:
+        return -1
+    rt_cache_host_pread_receipt_v1(handle, offset, buf, capacity)
+
 # Result meanings: >=0 is a stable same-handle byte count; -1 is an I/O or
 # authority failure; -2 is a changed pre/read/post receipt and must be rejected.
 fn cache_host_pread_receipt_v1(object: CacheObjectAuthorityV1, offset: i64,
-                               mut out: [u8]) -> i64:
-    rt_cache_host_pread_receipt_v1(object.opaque_handle, offset, out, out.len())
+                               out: &mut [u8]) -> i64:
+    val cap = _cache_host_bytes_capacity_v1(out)
+    _cache_host_pread_raw_v1(object.opaque_handle, offset, out, cap)
 
 fn cache_host_size_v1(object: CacheObjectAuthorityV1, maximum: i64) -> i64:
     rt_cache_host_size_v1(object.opaque_handle, maximum)
@@ -299,8 +327,9 @@ fn cache_host_size_sealed_v2(sealed: CacheHostSealedObjectV2, maximum: i64) -> i
     rt_cache_host_size_v1(sealed.opaque_handle, maximum)
 
 fn cache_host_pread_sealed_v2(sealed: CacheHostSealedObjectV2, offset: i64,
-                              mut out: [u8]) -> i64:
-    rt_cache_host_pread_receipt_v1(sealed.opaque_handle, offset, out, out.len())
+                              out: &mut [u8]) -> i64:
+    val cap = _cache_host_bytes_capacity_v1(out)
+    _cache_host_pread_raw_v1(sealed.opaque_handle, offset, out, cap)
 
 fn cache_host_fsync_sealed_v2(sealed: CacheHostSealedObjectV2) -> i64:
     rt_cache_host_fsync_v1(sealed.opaque_handle)

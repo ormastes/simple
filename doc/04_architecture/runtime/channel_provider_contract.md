@@ -51,10 +51,10 @@ backward-compatible:
 - `Channel.try_send_status<T>(value) -> ChannelSendStatus` (`Accepted`, `Full`,
   `Closed`, `UnsupportedTransfer`) and `rt_channel_send_checked` (`1=Accepted`,
   `2=Full`, `3=UnsupportedTransfer` where supported, `0=Closed/Invalid`)
-  define the checked provider contract. However, the current Simple adapter
-  calls the boolean-compatible `rt_channel_send` rather than
-  `rt_channel_send_checked`; its status mapping is not atomic and can
-  misclassify a provider-full rejection. See the [open source finding](../../08_tracking/bug/checked_channel_provider_status_collapse_2026-12-08.md).
+  define the checked provider contract. The adapter must invoke the checked
+  entrypoint once and map its returned status without a second state query.
+  The repair implements that mapping; native and interpreter dispatch
+  qualification remains pending. See the [open verification finding](../../08_tracking/bug/checked_channel_provider_status_collapse_2026-12-08.md).
 - `bounded_typed_channel<T>(capacity)` creates a finite-capacity typed channel
   whose `Sender<T>.try_send_checked(value) -> Result<(), CheckedSendError<T>>`
   distinguishes `CheckedSendError.Full(value)`, `CheckedSendError.Closed(value)`,

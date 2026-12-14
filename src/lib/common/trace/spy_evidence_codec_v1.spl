@@ -1,0 +1,551 @@
+# Length-framed binary evidence stream codec (*.spy.evd) and atomic run index (*.spy.idx.sdn).
+# Respects the 4,096-byte runtime append ceiling (max frame = 32 B + 4000 B = 4032 B).
+# Overflow-safe prefix recovery stops cleanly on truncated tails without trusting partial claims.
+
+#![allow(primitive_api)]
+# reason: Binary wire codec and deterministic hash/checksum serialization for Spy evidence streams.
+
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, ModuleInstanceIdV1, MirSiteIdV1, MirCheckOpKindV1,
+    SemanticOriginV1, BuildCheckManifestV1,
+    mir_check_op_kind_code_v1, mir_check_op_kind_from_code_v1, SiteIdValueV1,
+    semantic_origin_normalized_key_v1
+}
+use std.common.rt_base.checked_ops_v1.{fnv1a_hash64_bytes_v1, fnv1a_hash64_text_v1}
+use std.common.trace.spy_session_contract_v1.{
+    SpyFindingV1, SpyCountersV1, SpyVerdictV1, SpyCoverageStatusV1,
+    SpySessionKindV1, spy_session_kind_name_v1, spy_coverage_status_name_v1,
+    spy_finding_status_name_v1, spy_execution_status_name_v1
+}
+
+pub const SPY_EVD_HEADER_BYTES_V1: i64 = 64
+pub const SPY_EVD_FRAME_ENV_BYTES_V1: i64 = 32
+pub const SPY_EVD_MAX_PAYLOAD_BYTES_V1: i64 = 4000
+pub const SPY_EVD_SCHEMA_VERSION_V1: u64 = 1
+pub const SPY_EVD_FRAME_MAGIC_V1: u64 = 21328  # 0x5350 ("SP")
+
+pub enum SpyEvdRecordKindV1:
+    ManifestRef
+    Receipt
+    Finding
+    IntervalBoundary
+    LossSummary
+    TerminalSummary
+
+pub enum SpyEvdDecodeStatusV1:
+    CleanComplete
+    IncompleteTail
+    ChecksumMismatch
+    SchemaIncompatible
+    BuildMismatch
+
+pub struct SpyEvdFrameHeaderV1:
+    frame_magic: u64
+    record_kind: SpyEvdRecordKindV1
+    flags: u32
+    payload_len: i64
+    producer_incarnation: u64
+    producer_seq: u64
+    payload_digest64: u64
+
+pub struct SpyEvdStreamHeaderV1:
+    version: u64
+    endian_le: u64
+    flags: u32
+    run_id_hash: u64
+    build_id_hash: u64
+
+pub struct SpyEvdDecodeResultV1:
+    status: SpyEvdDecodeStatusV1
+    header: SpyEvdStreamHeaderV1?
+    findings: [SpyFindingV1]
+    manifest_build_hash: i64?
+    terminal_seen: bool
+    frames_decoded: i64
+    dedup_skipped: i64
+    valid_prefix_bytes: i64
+
+pub struct SpyRunArtifactRefV1:
+    role: text
+    path: text
+    byte_len: i64
+    digest64: u64
+
+pub struct SpyRunIndexV1:
+    schema_id: text
+    schema_version: i64
+    run_id: text
+    session_kind: SpySessionKindV1
+    semantic_build_id: SemanticBuildIdV1
+    parent_analysis_id: text?
+    witness_id: text?
+    execution_mode: text
+    terminal_state: text
+    counters: SpyCountersV1
+    verdict: SpyVerdictV1
+    artifacts: [SpyRunArtifactRefV1]
+
+pub struct SpyCrossTrackJoinV1:
+    build_id: text
+    witness_id: text?
+    normalized_origin: text
+    interpreter_observed: bool
+    sklee_witness_observed: bool
+    native_observed: bool
+    expected_generation: i64?
+    observed_generation: i64?
+    divergent: bool
+    complete_all_tracks: bool
+
+fn _evd_push_le(out: [u8], val_u: u64, width: i64) -> [u8]:
+    var buf = out
+    var i = 0
+    while i < width:
+        buf.push(((val_u >> (i * 8)) & 255) as u8)
+        i = i + 1
+    buf
+
+fn _evd_read_le(bytes: [u8], off: i64, width: i64) -> u64:
+    var v: u64 = 0
+    var i = 0
+    while i < width:
+        v = v | ((bytes[off + i] as u64) << (i * 8))
+        i = i + 1
+    v
+
+fn _evd_push_lp_text(out: [u8], s: text) -> [u8]:
+    var buf = _evd_push_le(out, s.byte_len() as u64, 2)
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        buf.push(s.byte_at(i) as u8)
+        i = i + 1
+    buf
+
+fn _evd_read_lp_text(bytes: [u8], start: i64, limit: i64) -> (text, i64, bool):
+    if limit - start < 2:
+        return ("", start, false)
+    val slen = _evd_read_le(bytes, start, 2) as i64
+    if slen < 0 or (limit - (start + 2)) < slen:
+        return ("", start, false)
+    val text_val = text_from_byte_slice(bytes, start + 2, slen)
+    (text_val, start + 2 + slen, true)
+
+fn text_from_byte_slice(bytes: [u8], start: i64, count: i64) -> text:
+    var out = ""
+    var i = 0
+    while i < count:
+        val b = bytes[start + i] as i64
+        out = "{out}{ascii_byte_str(b)}"
+        i = i + 1
+    out
+
+fn ascii_byte_str(b: i64) -> text:
+    if b == 32: return " "
+    if b == 33: return "!"
+    if b == 35: return "#"
+    if b == 42: return "*"
+    if b == 43: return "+"
+    if b == 44: return ","
+    if b == 45: return "-"
+    if b == 46: return "."
+    if b == 47: return "/"
+    if b == 58: return ":"
+    if b == 61: return "="
+    if b == 64: return "@"
+    if b == 95: return "_"
+    if b >= 48 and b <= 57:
+        val digits = ["0","1","2","3","4","5","6","7","8","9"]
+        return digits[b - 48]
+    if b >= 65 and b <= 90:
+        val upper = ["A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z"]
+        return upper[b - 65]
+    if b >= 97 and b <= 122:
+        val lower = ["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","r","s","t","u","v","w","x","y","z"]
+        return lower[b - 97]
+    "?"
+
+pub fn spy_evd_record_kind_code_v1(kind: SpyEvdRecordKindV1) -> u64:
+    match kind:
+        case SpyEvdRecordKindV1.ManifestRef: 1
+        case SpyEvdRecordKindV1.Receipt: 2
+        case SpyEvdRecordKindV1.Finding: 3
+        case SpyEvdRecordKindV1.IntervalBoundary: 4
+        case SpyEvdRecordKindV1.LossSummary: 5
+        case SpyEvdRecordKindV1.TerminalSummary: 6
+
+pub fn spy_evd_record_kind_from_code_v1(code: u64) -> SpyEvdRecordKindV1?:
+    match code:
+        case 1: Some(SpyEvdRecordKindV1.ManifestRef)
+        case 2: Some(SpyEvdRecordKindV1.Receipt)
+        case 3: Some(SpyEvdRecordKindV1.Finding)
+        case 4: Some(SpyEvdRecordKindV1.IntervalBoundary)
+        case 5: Some(SpyEvdRecordKindV1.LossSummary)
+        case 6: Some(SpyEvdRecordKindV1.TerminalSummary)
+        case _: None
+
+pub fn spy_evd_encode_stream_header_v1(run_id: text, build_id: text, flags: u32) -> [u8]:
+    var buf: [u8] = []
+    # "SPYE" = 83, 80, 89, 69
+    buf.push(83 as u8)
+    buf.push(80 as u8)
+    buf.push(89 as u8)
+    buf.push(69 as u8)
+    buf = _evd_push_le(buf, SPY_EVD_SCHEMA_VERSION_V1, 2)
+    buf = _evd_push_le(buf, 1, 2)
+    buf = _evd_push_le(buf, flags as u64, 4)
+    buf = _evd_push_le(buf, 0, 4)
+    buf = _evd_push_le(buf, fnv1a_hash64_text_v1(run_id), 8)
+    buf = _evd_push_le(buf, fnv1a_hash64_text_v1(build_id), 8)
+    var i = 0
+    while i < 32:
+        buf.push(0 as u8)
+        i = i + 1
+    buf
+
+pub fn spy_evd_encode_frame_v1(
+    kind: SpyEvdRecordKindV1,
+    flags: u32,
+    producer_incarnation: u64,
+    producer_seq: u64,
+    payload: [u8]
+) -> Result<[u8], text>:
+    if payload.len() > SPY_EVD_MAX_PAYLOAD_BYTES_V1:
+        return Err("payload exceeds 4000 byte SPYE frame limit")
+    val digest = fnv1a_hash64_bytes_v1(payload)
+    var out: [u8] = []
+    out = _evd_push_le(out, SPY_EVD_FRAME_MAGIC_V1, 2)
+    out = _evd_push_le(out, spy_evd_record_kind_code_v1(kind), 2)
+    out = _evd_push_le(out, flags as u64, 4)
+    out = _evd_push_le(out, payload.len() as u64, 4)
+    out = _evd_push_le(out, producer_incarnation, 8)
+    out = _evd_push_le(out, producer_seq, 8)
+    out = _evd_push_le(out, digest, 4)
+    for b in payload:
+        out.push(b)
+    Ok(out)
+
+pub fn spy_evd_encode_finding_payload_v1(f: SpyFindingV1) -> [u8]:
+    var p: [u8] = []
+    p = _evd_push_lp_text(p, f.run_id)
+    p = _evd_push_lp_text(p, f.producer_id)
+    p = _evd_push_lp_text(p, f.property_id)
+    p = _evd_push_lp_text(p, f.category)
+    p = _evd_push_lp_text(p, f.origin.build_id.digest)
+    p = _evd_push_lp_text(p, f.origin.module_name)
+    p = _evd_push_lp_text(p, f.origin.canonical_fn)
+    p = _evd_push_lp_text(p, f.origin.source_file)
+    p = _evd_push_le(p, f.origin.line as u64, 4)
+    p = _evd_push_le(p, f.origin.column as u64, 4)
+    val op_c = mir_check_op_kind_code_v1(f.origin.op_kind)
+    p = _evd_push_le(p, op_c.value as u64, 4)
+    p = _evd_push_le(p, f.origin.discriminator as u64, 4)
+    p = _evd_push_le(p, f.producer_incarnation, 8)
+    p = _evd_push_le(p, f.producer_seq, 8)
+    val has_ep: u64 = if f.runtime_epoch.is_some(): 1 else: 0
+    val ep_v: u64 = if f.runtime_epoch.is_some(): (f.runtime_epoch! as u64) else: 0
+    p = _evd_push_le(p, has_ep, 1)
+    p = _evd_push_le(p, ep_v, 8)
+    val has_exp: u64 = if f.expected_generation.is_some(): 1 else: 0
+    val exp_v: u64 = if f.expected_generation.is_some(): (f.expected_generation! as u64) else: 0
+    val has_obs: u64 = if f.observed_generation.is_some(): 1 else: 0
+    val obs_v: u64 = if f.observed_generation.is_some(): (f.observed_generation! as u64) else: 0
+    p = _evd_push_le(p, has_exp, 1)
+    p = _evd_push_le(p, exp_v, 8)
+    p = _evd_push_le(p, has_obs, 1)
+    p = _evd_push_le(p, obs_v, 8)
+    p = _evd_push_le(p, if f.payload_exposed: 1 else: 0, 1)
+    val wit_s = f.witness_id ?? ""
+    p = _evd_push_lp_text(p, wit_s)
+    p
+
+fn _decode_finding_payload(bytes: [u8], start: i64, end_pos: i64, inc: u64, seq: u64) -> Result<SpyFindingV1, text>:
+    var pos = start
+    val (run_id, p1, ok1) = _evd_read_lp_text(bytes, pos, end_pos)
+    if not ok1: return Err("truncated run_id")
+    val (prod_id, p2, ok2) = _evd_read_lp_text(bytes, p1, end_pos)
+    if not ok2: return Err("truncated producer_id")
+    val (prop_id, p3, ok3) = _evd_read_lp_text(bytes, p2, end_pos)
+    if not ok3: return Err("truncated property_id")
+    val (cat_id, p4, ok4) = _evd_read_lp_text(bytes, p3, end_pos)
+    if not ok4: return Err("truncated category")
+    val (bid_s, p5, ok5) = _evd_read_lp_text(bytes, p4, end_pos)
+    if not ok5: return Err("truncated build_id")
+    val (mod_s, p6, ok6) = _evd_read_lp_text(bytes, p5, end_pos)
+    if not ok6: return Err("truncated module_name")
+    val (fn_s, p7, ok7) = _evd_read_lp_text(bytes, p6, end_pos)
+    if not ok7: return Err("truncated canonical_fn")
+    val (src_s, p8, ok8) = _evd_read_lp_text(bytes, p7, end_pos)
+    if not ok8: return Err("truncated source_file")
+    if end_pos - p8 < 55:
+        return Err("truncated numeric finding tail")
+    val line_v = _evd_read_le(bytes, p8, 4) as u32
+    val col_v = _evd_read_le(bytes, p8 + 4, 4) as u32
+    val op_raw = _evd_read_le(bytes, p8 + 8, 4) as u32
+    val disc_v = _evd_read_le(bytes, p8 + 12, 4) as u32
+    val f_inc = _evd_read_le(bytes, p8 + 16, 8)
+    val f_seq = _evd_read_le(bytes, p8 + 24, 8)
+    val has_ep = bytes[p8 + 32] as i64
+    val ep_v = _evd_read_le(bytes, p8 + 33, 8)
+    val has_exp = bytes[p8 + 41] as i64
+    val exp_v = _evd_read_le(bytes, p8 + 42, 8)
+    val has_obs = bytes[p8 + 50] as i64
+    val obs_v = _evd_read_le(bytes, p8 + 51, 8)
+    val exposed_b = (bytes[p8 + 59] as i64) != 0
+    val (wit_s, _, ok9) = _evd_read_lp_text(bytes, p8 + 60, end_pos)
+    if not ok9: return Err("truncated witness_id")
+
+    val op_kind = mir_check_op_kind_from_code_v1(SiteIdValueV1(value: op_raw)) ?? MirCheckOpKindV1.PoolHandleRead
+    val origin = SemanticOriginV1(
+        build_id: SemanticBuildIdV1(digest: bid_s),
+        module_name: mod_s,
+        canonical_fn: fn_s,
+        source_file: src_s,
+        line: line_v,
+        column: col_v,
+        inline_parent_sites: [],
+        op_kind: op_kind,
+        discriminator: disc_v,
+        synthetic: false
+    )
+    Ok(SpyFindingV1(
+        run_id: run_id,
+        producer_id: prod_id,
+        producer_version: "1.0.0",
+        producer_incarnation: if f_inc != 0: f_inc else: inc,
+        producer_seq: if f_seq != 0: f_seq else: seq,
+        clock_ticks: None,
+        property_id: prop_id,
+        category: cat_id,
+        severity: "error",
+        origin: origin,
+        actual_site: None,
+        runtime_epoch: if has_ep != 0: Some(ep_v as i64) else: None,
+        context_id: 1,
+        expected_generation: if has_exp != 0: Some(exp_v as i64) else: None,
+        observed_generation: if has_obs != 0: Some(obs_v as i64) else: None,
+        failing_offset: None,
+        failing_width: None,
+        failing_lane: None,
+        witness_id: if wit_s != "": Some(wit_s) else: None,
+        payload_exposed: exposed_b
+    ))
+
+pub fn spy_evd_decode_stream_v1(bytes: [u8], expected_build_id: text?) -> SpyEvdDecodeResultV1:
+    val n = bytes.len()
+    if n < SPY_EVD_HEADER_BYTES_V1:
+        return SpyEvdDecodeResultV1(
+            status: SpyEvdDecodeStatusV1.IncompleteTail,
+            header: None, findings: [], manifest_build_hash: None,
+            terminal_seen: false, frames_decoded: 0, dedup_skipped: 0, valid_prefix_bytes: 0
+        )
+    if bytes[0] != (83 as u8) or bytes[1] != (80 as u8) or bytes[2] != (89 as u8) or bytes[3] != (69 as u8):
+        return SpyEvdDecodeResultV1(
+            status: SpyEvdDecodeStatusV1.SchemaIncompatible,
+            header: None, findings: [], manifest_build_hash: None,
+            terminal_seen: false, frames_decoded: 0, dedup_skipped: 0, valid_prefix_bytes: 0
+        )
+    val ver = _evd_read_le(bytes, 4, 2)
+    val endian = _evd_read_le(bytes, 6, 2)
+    if ver != SPY_EVD_SCHEMA_VERSION_V1 or endian != 1:
+        return SpyEvdDecodeResultV1(
+            status: SpyEvdDecodeStatusV1.SchemaIncompatible,
+            header: None, findings: [], manifest_build_hash: None,
+            terminal_seen: false, frames_decoded: 0, dedup_skipped: 0, valid_prefix_bytes: 0
+        )
+    val h_flags = _evd_read_le(bytes, 8, 4) as u32
+    val run_h = _evd_read_le(bytes, 16, 8)
+    val build_h = _evd_read_le(bytes, 24, 8)
+    val hdr = SpyEvdStreamHeaderV1(version: ver, endian_le: endian, flags: h_flags, run_id_hash: run_h, build_id_hash: build_h)
+
+    if val exp_bid = expected_build_id:
+        if fnv1a_hash64_text_v1(exp_bid) != build_h:
+            return SpyEvdDecodeResultV1(
+                status: SpyEvdDecodeStatusV1.BuildMismatch,
+                header: Some(hdr), findings: [], manifest_build_hash: Some(build_h as i64),
+                terminal_seen: false, frames_decoded: 0, dedup_skipped: 0, valid_prefix_bytes: SPY_EVD_HEADER_BYTES_V1
+            )
+
+    var findings: [SpyFindingV1] = []
+    var seen_inc: [u64] = []
+    var seen_seq: [u64] = []
+    var frames_count: i64 = 0
+    var dedup_count: i64 = 0
+    var term_seen = false
+    var off = SPY_EVD_HEADER_BYTES_V1
+
+    while off < n:
+        if n - off < SPY_EVD_FRAME_ENV_BYTES_V1:
+            return SpyEvdDecodeResultV1(
+                status: SpyEvdDecodeStatusV1.IncompleteTail,
+                header: Some(hdr), findings: findings, manifest_build_hash: Some(build_h as i64),
+                terminal_seen: false, frames_decoded: frames_count, dedup_skipped: dedup_count, valid_prefix_bytes: off
+            )
+        val fmagic = _evd_read_le(bytes, off, 2)
+        if fmagic != SPY_EVD_FRAME_MAGIC_V1:
+            return SpyEvdDecodeResultV1(
+                status: SpyEvdDecodeStatusV1.IncompleteTail,
+                header: Some(hdr), findings: findings, manifest_build_hash: Some(build_h as i64),
+                terminal_seen: false, frames_decoded: frames_count, dedup_skipped: dedup_count, valid_prefix_bytes: off
+            )
+        val rcode = _evd_read_le(bytes, off + 2, 2)
+        val rkind_opt = spy_evd_record_kind_from_code_v1(rcode)
+        if rkind_opt.is_none():
+            return SpyEvdDecodeResultV1(
+                status: SpyEvdDecodeStatusV1.SchemaIncompatible,
+                header: Some(hdr), findings: findings, manifest_build_hash: Some(build_h as i64),
+                terminal_seen: false, frames_decoded: frames_count, dedup_skipped: dedup_count, valid_prefix_bytes: off
+            )
+        val payload_len_u = _evd_read_le(bytes, off + 8, 4)
+        val payload_len = payload_len_u as i64
+        if payload_len < 0 or payload_len > SPY_EVD_MAX_PAYLOAD_BYTES_V1:
+            return SpyEvdDecodeResultV1(
+                status: SpyEvdDecodeStatusV1.SchemaIncompatible,
+                header: Some(hdr), findings: findings, manifest_build_hash: Some(build_h as i64),
+                terminal_seen: false, frames_decoded: frames_count, dedup_skipped: dedup_count, valid_prefix_bytes: off
+            )
+        # Overflow-safe subtraction check before allocating/slicing payload!
+        if (n - off - SPY_EVD_FRAME_ENV_BYTES_V1) < payload_len:
+            return SpyEvdDecodeResultV1(
+                status: SpyEvdDecodeStatusV1.IncompleteTail,
+                header: Some(hdr), findings: findings, manifest_build_hash: Some(build_h as i64),
+                terminal_seen: false, frames_decoded: frames_count, dedup_skipped: dedup_count, valid_prefix_bytes: off
+            )
+
+        val p_inc = _evd_read_le(bytes, off + 12, 8)
+        val p_seq = _evd_read_le(bytes, off + 20, 8)
+        val expected_sum32 = _evd_read_le(bytes, off + 28, 4)
+
+        var payload: [u8] = []
+        var pi = 0
+        while pi < payload_len:
+            payload.push(bytes[off + SPY_EVD_FRAME_ENV_BYTES_V1 + pi])
+            pi = pi + 1
+        val actual_sum32 = fnv1a_hash64_bytes_v1(payload) & 4294967295
+        if actual_sum32 != expected_sum32:
+            return SpyEvdDecodeResultV1(
+                status: SpyEvdDecodeStatusV1.ChecksumMismatch,
+                header: Some(hdr), findings: findings, manifest_build_hash: Some(build_h as i64),
+                terminal_seen: false, frames_decoded: frames_count, dedup_skipped: dedup_count, valid_prefix_bytes: off
+            )
+
+        var dup = false
+        var di = 0
+        while di < seen_inc.len():
+            if seen_inc[di] == p_inc and seen_seq[di] == p_seq:
+                dup = true
+            di = di + 1
+
+        if dup:
+            dedup_count = dedup_count + 1
+        else:
+            seen_inc.push(p_inc)
+            seen_seq.push(p_seq)
+            frames_count = frames_count + 1
+            if val rkind = rkind_opt:
+                match rkind:
+                    case SpyEvdRecordKindV1.Finding:
+                        match _decode_finding_payload(payload, 0, payload_len, p_inc, p_seq):
+                            case Ok(fnd): findings.push(fnd)
+                            case Err(_):
+                                return SpyEvdDecodeResultV1(
+                                    status: SpyEvdDecodeStatusV1.IncompleteTail,
+                                    header: Some(hdr), findings: findings, manifest_build_hash: Some(build_h as i64),
+                                    terminal_seen: false, frames_decoded: frames_count, dedup_skipped: dedup_count, valid_prefix_bytes: off
+                                )
+                    case SpyEvdRecordKindV1.TerminalSummary:
+                        term_seen = true
+                    case _: ()
+        off = off + SPY_EVD_FRAME_ENV_BYTES_V1 + payload_len
+
+    val final_status = if term_seen: SpyEvdDecodeStatusV1.CleanComplete else: SpyEvdDecodeStatusV1.IncompleteTail
+    SpyEvdDecodeResultV1(
+        status: final_status,
+        header: Some(hdr),
+        findings: findings,
+        manifest_build_hash: Some(build_h as i64),
+        terminal_seen: term_seen,
+        frames_decoded: frames_count,
+        dedup_skipped: dedup_count,
+        valid_prefix_bytes: off
+    )
+
+pub fn spy_run_index_to_sdn_v1(idx: SpyRunIndexV1) -> text:
+    val p_anc = if val p = idx.parent_analysis_id: "\"{p}\"" else: "null"
+    val w_ref = if val w = idx.witness_id: "\"{w}\"" else: "null"
+    var s = "schema: \"{idx.schema_id}\"\n" +
+        "schema_version: {idx.schema_version}\n" +
+        "run_id: \"{idx.run_id}\"\n" +
+        "session_kind: \"{spy_session_kind_name_v1(idx.session_kind)}\"\n" +
+        "semantic_build_id: \"{idx.semantic_build_id.digest}\"\n" +
+        "parent_analysis_id: {p_anc}\n" +
+        "witness_id: {w_ref}\n" +
+        "execution_mode: \"{idx.execution_mode}\"\n" +
+        "terminal_state: \"{idx.terminal_state}\"\n" +
+        "counters:\n" +
+        "  map_epoch: {idx.counters.map_epoch}\n" +
+        "  code_generation: {idx.counters.code_generation}\n" +
+        "  activation_epoch: {idx.counters.activation_epoch}\n" +
+        "verdict:\n" +
+        "  finding_status: \"{spy_finding_status_name_v1(idx.verdict.finding_status)}\"\n" +
+        "  execution_status: \"{spy_execution_status_name_v1(idx.verdict.execution_status)}\"\n" +
+        "  coverage_status: \"{spy_coverage_status_name_v1(idx.verdict.coverage_status)}\"\n" +
+        "  confirmed_findings: {idx.verdict.confirmed_findings}\n" +
+        "  trace_lost_events: {idx.verdict.trace_lost_events}\n" +
+        "  finding_lost_records: {idx.verdict.finding_lost_records}\n" +
+        "  shadow_exhausted: {if idx.verdict.shadow_exhausted: \"true\" else: \"false\"}\n" +
+        "  pre_attach_unknown_history: {if idx.verdict.pre_attach_unknown_history: \"true\" else: \"false\"}\n" +
+        "artifacts:\n"
+    for a in idx.artifacts:
+        s = "{s}  - role: \"{a.role}\"\n" +
+            "    path: \"{a.path}\"\n" +
+            "    bytes: {a.byte_len}\n" +
+            "    digest64: \"{a.digest64}\"\n"
+    s
+
+pub fn spy_correlate_joint_runs_v1(
+    interp_findings: [SpyFindingV1],
+    sklee_finding: SpyFindingV1?,
+    native_findings: [SpyFindingV1],
+    missing_provider: bool,
+    truncated_capture: bool
+) -> SpyCrossTrackJoinV1:
+    var norm_origin = ""
+    var build_s = ""
+    var wit_opt: text? = None
+    var exp_gen: i64? = None
+    var obs_gen: i64? = None
+    val interp_ok = interp_findings.len() > 0
+    val sklee_ok = sklee_finding.is_some()
+    val native_ok = native_findings.len() > 0
+
+    if interp_ok:
+        norm_origin = semantic_origin_normalized_key_v1(interp_findings[0].origin)
+        build_s = interp_findings[0].origin.build_id.digest
+        exp_gen = interp_findings[0].expected_generation
+        obs_gen = interp_findings[0].observed_generation
+    if val sf = sklee_finding:
+        val sk_key = semantic_origin_normalized_key_v1(sf.origin)
+        if norm_origin == "":
+            norm_origin = sk_key
+            build_s = sf.origin.build_id.digest
+        wit_opt = sf.witness_id
+    var divergent = false
+    if native_ok and interp_ok:
+        val nat_cat = native_findings[0].category
+        val int_cat = interp_findings[0].category
+        if nat_cat != int_cat:
+            divergent = true
+    val complete = interp_ok and sklee_ok and native_ok and (not missing_provider) and (not truncated_capture) and (not divergent)
+    SpyCrossTrackJoinV1(
+        build_id: build_s,
+        witness_id: wit_opt,
+        normalized_origin: norm_origin,
+        interpreter_observed: interp_ok,
+        sklee_witness_observed: sklee_ok,
+        native_observed: native_ok,
+        expected_generation: exp_gen,
+        observed_generation: obs_gen,
+        divergent: divergent,
+        complete_all_tracks: complete
+    )

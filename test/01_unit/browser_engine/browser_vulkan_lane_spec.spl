@@ -26,9 +26,13 @@ use app.browser.render_lane.{
     BROWSER_RENDER_LANE_LIVE, BROWSER_RENDER_LANE_DEFAULT,
     browser_render_lane_is_known, browser_render_lane_selected,
     browser_render_html_vulkan, browser_render_html_vulkan_gpu_paint,
-    render_html_to_pixel_array_via
+    browser_render_html_frame_via, render_html_to_pixel_array_via
 }
 use std.gc_async_mut.gpu.browser_engine.browser_renderer.{BrowserRenderer}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    web_draw_ir_gpu_route_policy_reset,
+    web_draw_ir_engine_cache_create_count, web_draw_ir_engine_cache_reuse_count
+}
 
 
 val HTML = "<html><body><style>body { background-color: white; } div { width: 8px; height: 4px; background-color: red; }</style><div></div></body></html>"
@@ -57,8 +61,8 @@ describe "Browser Vulkan render lane":
 
     it "never labels the vulkan lane frame as vulkan unless device readback ran":
         # @req: REQ-SSPEC-LOCAL-001
-        """browser_render_html_vulkan paints on the CPU engine and presents
-        through the engine2d VulkanBackend. backend=="vulkan" is only
+        """browser_render_html_vulkan tries engine2d GPU paint first and can
+        fall back to CPU paint + Vulkan present. backend=="vulkan" is only
         permitted with an empty reason (device readback happened); any
         fallback must say backend=="software" with a non-empty reason."""
         step("render a small two-tone page through the vulkan lane")
@@ -84,6 +88,21 @@ describe "Browser Vulkan render lane":
             expect(frame.backend).to_equal("software")
             expect(frame.reason.len()).to_be_greater_than(0)
         expect(frame.pixels.len()).to_equal(W * H)
+
+    it "routes the production frame API through engine2d GPU paint":
+        # @req: REQ-SSPEC-LOCAL-001
+        """The zero-scroll frame entry used by the browser adapter must reach
+        the Draw IR engine2d route, not only the older CPU-paint Vulkan present.
+        The fast-engine counters pin that dispatch on GPU and fallback hosts."""
+        step("reset route evidence and render through the production frame API")
+        web_draw_ir_gpu_route_policy_reset()
+        val frame = browser_render_html_frame_via(BROWSER_RENDER_LANE_VULKAN, HTML, W, H)
+        expect(frame.pixels.len()).to_equal(W * H)
+        step("the frame reached the Draw IR engine2d route")
+        expect(
+            web_draw_ir_engine_cache_create_count() + web_draw_ir_engine_cache_reuse_count()
+        ).to_be_greater_than(0)
+        web_draw_ir_gpu_route_policy_reset()
 
     it "selects the vulkan lane via SIMPLE_BROWSER_RENDER_LANE":
         # @req: REQ-SSPEC-LOCAL-001

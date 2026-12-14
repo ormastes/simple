@@ -4,6 +4,14 @@ use simple_parser::ast::{Mutability, ReferenceCapability};
 
 use super::super::types::{LocalVar, TypeId};
 
+/// What proves the type of one element of a lambda's array-literal result:
+/// the lambda's own parameter at that position, or a concrete element type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayElemProof {
+    Param(usize),
+    Typed(TypeId),
+}
+
 /// Context for contract expression lowering
 #[derive(Debug, Clone, Default)]
 pub(super) struct ContractLoweringContext {
@@ -16,6 +24,8 @@ pub(super) struct ContractLoweringContext {
 pub(super) struct FunctionContext {
     pub locals: Vec<LocalVar>,
     pub local_map: HashMap<String, usize>,
+    /// Local slots introduced by named generic function declarations.
+    pub generic_function_slots: std::collections::HashSet<usize>,
     pub return_type: TypeId,
     /// Contract context for binding names (None when not in contract lowering)
     pub contract_ctx: Option<ContractLoweringContext>,
@@ -56,6 +66,25 @@ pub(super) struct FunctionContext {
     /// only an if-let / match payload binding inherits it as its
     /// `trait_dispatch_owner`, so the payload call lowers to vtable dispatch.
     pub optional_trait_payloads: HashMap<usize, crate::hir::HirTraitDispatch>,
+    /// Presence-guard narrowing (`if x.?:`): the payload shadow local of `x`,
+    /// keyed to its two Option-typed views `(view, subject)`. `subject` is the
+    /// original Option local; `view` is a `T?` local holding the unwrapped
+    /// payload, used where the name escapes as a value to an untyped slot.
+    /// See `Lowerer::narrowed_value_use`.
+    pub narrowed_option_views: HashMap<usize, (usize, usize)>,
+    /// Reverse of `narrowed_option_views`: view slot -> payload shadow slot.
+    pub narrowed_view_payloads: HashMap<usize, usize>,
+    /// Live value uses per view slot; the view's `let` is emitted only when
+    /// this is non-zero.
+    pub narrowed_view_uses: HashMap<usize, usize>,
+    /// Option locals proven present at the point under lowering: subjects of
+    /// an enclosing `if x.?:` / `is_some()` / `!= nil` then-block (or an
+    /// absence test's else-block), of an `elif`/`while` presence test, of an
+    /// earlier absence test in an `elif`/`else` body, and of a diverging
+    /// absence guard for the rest of its block. Recorded whether or not the
+    /// subject narrows (an erased generic `T?` payload does not). An
+    /// assignment to the local overwrites its entries with `usize::MAX`.
+    pub presence_guarded: Vec<usize>,
     /// Nesting depth of `unsafe:` blocks currently being lowered. Non-zero
     /// means the expression under lowering sits inside an unsafe region, which
     /// is the only place `T? as <numeric>` is admitted
@@ -72,6 +101,47 @@ pub(super) struct FunctionContext {
     /// ONCE). Only the write and arm checks read it; the local keeps its own
     /// type, so call boundaries are unchanged.
     pub fn_local_resolved_sigs: HashMap<usize, TypeId>,
+    /// Canonical origin local slot for immutable aliases of closure locals
+    /// (`val g = e`): every alias shares one slot in `fn_local_resolved_sigs`
+    /// and `fn_locals_literal_tail_only`.
+    pub fn_local_origins: HashMap<usize, usize>,
+    /// Immutable lambda-closure locals whose result holds an array literal
+    /// and whose body has no explicit `return`: the only closures whose
+    /// result may match a declared unsized array by its tail type alone
+    /// (`closure_literal_result_fits`).
+    pub fn_locals_literal_tail_only: std::collections::HashSet<usize>,
+    /// Explicit early-`return` expression types collected from a lambda closure's
+    /// body, keyed by local slot (propagated across local aliases and
+    /// reassignments). Every fn-typed slot (call argument, annotated binding,
+    /// assignment, struct field, function return, `if`/`match` join) judges all
+    /// recorded early returns against the slot's declared result type.
+    pub fn_local_early_returns: HashMap<usize, Vec<TypeId>>,
+    /// Immutable locals whose initializer is the named function itself or
+    /// another immutable alias. A mutable local can change its callable.
+    pub unproven_value_locals: std::collections::HashSet<usize>,
+    pub stable_named_fn_locals: std::collections::HashSet<usize>,
+    /// Parameter names of each known lambda local for named argument binding.
+    pub fn_local_param_names: HashMap<usize, Vec<String>>,
+    /// Immutable locals bound directly to a lambda whose body is an array
+    /// literal: what proves each element's type (todo 1146,
+    /// `closure_open_array_result_fits`), keyed by local slot (aliases look
+    /// it up through `canonical_fn_local`).
+    pub fn_local_array_proofs: HashMap<usize, Vec<ArrayElemProof>>,
+    /// Active lambda-body return expectation when lowering inside a lambda:
+    /// - `None`: directly inside the enclosing function (`return` uses `return_type`).
+    /// - `Some(None)`: inside a lambda with no contextual `fn(...) -> R` slot.
+    /// - `Some(Some(ret))`: inside a lambda whose contextual slot expects `ret`.
+    pub lambda_return_expected: Option<Option<TypeId>>,
+    /// Immutable locals bound directly to an `x.?` exists-check (`val e = f().?`).
+    /// They keep the 2026-11-09 nil-safe `.? == true/false` comparison, which
+    /// the Optional-vs-bare E1003 rule exempts.
+    pub exists_check_locals: std::collections::HashSet<usize>,
+    /// Function-wide concrete signature inferred for an unannotated lambda
+    /// local (`var f = \x: x; f = h.cb`), keyed by `&ast::LetStmt` address
+    /// (todo 1121). Address-keyed so repeated names (including inlined BDD
+    /// `it` bodies) never collide. Only fully resolved, non-conflicting,
+    /// non-escaping candidates appear.
+    pub inferred_lambda_sigs: HashMap<usize, TypeId>,
 }
 
 impl FunctionContext {
@@ -79,6 +149,7 @@ impl FunctionContext {
         Self {
             locals: Vec::new(),
             local_map: HashMap::new(),
+            generic_function_slots: Default::default(),
             return_type,
             contract_ctx: None,
             local_capabilities: HashMap::new(),
@@ -90,9 +161,23 @@ impl FunctionContext {
             local_lambda_unit_sigs: HashMap::new(),
             result_projection_types: HashMap::new(),
             optional_trait_payloads: HashMap::new(),
+            narrowed_option_views: HashMap::new(),
+            narrowed_view_payloads: HashMap::new(),
+            narrowed_view_uses: HashMap::new(),
+            presence_guarded: Vec::new(),
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),
+            fn_local_origins: HashMap::new(),
+            fn_locals_literal_tail_only: std::collections::HashSet::new(),
+            fn_local_early_returns: HashMap::new(),
+            unproven_value_locals: std::collections::HashSet::new(),
+            stable_named_fn_locals: std::collections::HashSet::new(),
+            fn_local_param_names: HashMap::new(),
+            fn_local_array_proofs: HashMap::new(),
+            lambda_return_expected: None,
+            exists_check_locals: std::collections::HashSet::new(),
+            inferred_lambda_sigs: HashMap::new(),
         }
     }
 
@@ -101,6 +186,7 @@ impl FunctionContext {
         Self {
             locals: Vec::new(),
             local_map: HashMap::new(),
+            generic_function_slots: Default::default(),
             return_type,
             contract_ctx: None,
             local_capabilities: HashMap::new(),
@@ -112,10 +198,36 @@ impl FunctionContext {
             local_lambda_unit_sigs: HashMap::new(),
             result_projection_types: HashMap::new(),
             optional_trait_payloads: HashMap::new(),
+            narrowed_option_views: HashMap::new(),
+            narrowed_view_payloads: HashMap::new(),
+            narrowed_view_uses: HashMap::new(),
+            presence_guarded: Vec::new(),
             unsafe_depth: 0,
             uninferred_locals: HashMap::new(),
             fn_local_resolved_sigs: HashMap::new(),
+            fn_local_origins: HashMap::new(),
+            fn_locals_literal_tail_only: std::collections::HashSet::new(),
+            fn_local_early_returns: HashMap::new(),
+            unproven_value_locals: std::collections::HashSet::new(),
+            stable_named_fn_locals: std::collections::HashSet::new(),
+            fn_local_param_names: HashMap::new(),
+            fn_local_array_proofs: HashMap::new(),
+            lambda_return_expected: None,
+            exists_check_locals: std::collections::HashSet::new(),
+            inferred_lambda_sigs: HashMap::new(),
         }
+    }
+
+    pub fn canonical_fn_local(&self, mut idx: usize) -> usize {
+        let mut steps = 0usize;
+        while let Some(&parent) = self.fn_local_origins.get(&idx) {
+            if parent == idx || steps >= self.locals.len() {
+                break;
+            }
+            idx = parent;
+            steps += 1;
+        }
+        idx
     }
 
     /// (Re)bind the SPL-UNIT-002 facts of a local; `None` clears a fact so a
@@ -172,6 +284,8 @@ impl FunctionContext {
         is_ghost: bool,
     ) -> usize {
         let index = self.locals.len();
+        self.unproven_value_locals.remove(&self.locals.len());
+        self.stable_named_fn_locals.remove(&self.locals.len());
         self.locals.push(LocalVar {
             name: name.clone(),
             ty,

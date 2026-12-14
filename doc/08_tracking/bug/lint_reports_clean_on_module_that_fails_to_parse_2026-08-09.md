@@ -1,5 +1,21 @@
 # `bin/simple lint` reports "all files clean" on a module that does not parse
 
+**Status:** FIXED (P2). Projected from the recorded tracker disposition.
+
+## 2026-12-13 release verification
+
+Release commit `2a9d0213eb0` routes attributed public declarations through the
+ordinary public item parser when the attributed dispatcher has no dedicated
+branch. A focused seed parser test passed for the original attributed
+`pub val` and for rejection of a malformed initializer.
+
+The admitted pure-Simple Stage 2 compiler ran the same attributed declaration
+with a `main` that printed its value. It rejected the malformed initializer in
+phase 2 with a parse diagnostic and exit status 1. The new frontend specs pin both
+parser outcomes. The original discrepancy was between the seed compile parser
+and the self-hosted parser used by lint. Building the lint CLI from source
+under Stage 2 timed out during surface freeze before it could lint the fixture.
+
 ## Triage 2026-09-13
 OPEN, out of scope for this lane: shard file column is
 src/compiler_rust/parser/src/parser_impl/items.rs -- Rust seed parser/lint
@@ -9,7 +25,7 @@ like; did not re-derive further. Left OPEN.
 
 
 Date: 2026-08-09
-Status: OPEN (P2)
+Historical status: OPEN (P2)
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 see "Fresh investigation" below; not the fail-open bug it looks like)
 Severity: high — lint is fail-open, so a green lint is not evidence the file compiles.

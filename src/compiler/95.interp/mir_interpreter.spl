@@ -17,9 +17,13 @@
 use std.log.{debug, log_get_level, LOG_DEBUG}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
-use compiler.interp.mir_interp_runtime.{mir_interp_runtime_arity_v1}
+use compiler.interp.mir_interp_runtime.{mir_interp_runtime_arity_v1, mir_interp_integer_collection_arity_v1}
 use compiler.interp.execir.{ExecIrModule, ExecIrArenaCtx, execir_encode_call, execir_binop_code}
 use compiler.interp.mir_simd_interpreter.{MirSimdState, MirSimdShape}
+use compiler.interp.spy_checked_dispatch_v1.{
+    SpyInterpPlanSnapshotV1, InterpEngineRouteV1,
+    spy_interp_fn_selected_v1, spy_interp_select_route_v1
+}
 use compiler.common.diagnostics.span.{Span}
 use std.io_runtime.{env_get_opt}
 use std.nogc_sync_mut.fault_detection.{
@@ -123,6 +127,9 @@ class MirInterpreter:
     aggregate_sizes: {i64: i64}  # Aggregate base address -> element count
     heap_cells: {i64: i64}  # Virtual aggregate storage survives call-frame reuse.
     runtime_arrays: {i64: [i64]}  # Interpreter handles, never native ABI pointers.
+    runtime_dicts: {i64: {i64: i64}}  # Interpreter dict handles for builtin dict calls.
+    membership_runtime_calls: i64  # rt_contains/rt_dict_contains dispatches.
+    integer_collection_model: bool  # Off by default: integer-only membership owners.
     array_slots: {i64: (i64, i64)}  # Virtual element address -> (array, index).
     string_table: {i64: text}
     last_error: InterpError?  # Lane C8: deferred diagnostic from i64-returning helpers (const/intrinsic)
@@ -166,6 +173,8 @@ class MirInterpreter:
     execir_probe_count: i64
     pending_exception_type_tag: i64
     simd_state: MirSimdState
+    spy_plan: SpyInterpPlanSnapshotV1?
+    spy_module: text  # Module the Spy plan was attached for; "" until a plan is set
 
 impl MirInterpreter:
     static fn create() -> MirInterpreter:
@@ -198,6 +207,9 @@ impl MirInterpreter:
             aggregate_sizes: {},
             heap_cells: {},
             runtime_arrays: {},
+            runtime_dicts: {},
+            membership_runtime_calls: 0,
+            integer_collection_model: false,
             array_slots: {},
             string_table: {},
             last_error: None,
@@ -226,7 +238,9 @@ impl MirInterpreter:
             execir_fast_memo: None,
             execir_probe_count: 0,
             pending_exception_type_tag: 0,
-            simd_state: MirSimdState.create()
+            simd_state: MirSimdState.create(),
+            spy_plan: None,
+            spy_module: ""
         )
 
     fn execir_memo_size() -> i64:
@@ -465,11 +479,8 @@ impl MirInterpreter:
                     case Bool(v): if v: 1 else: 0
                     case _: self._eval_const(value)  # Lane C8: aggregates/strings materialise like execute_const (was a silent 0)
 
-    me set_function_table(table: {text: MirFunction}):
-        """Set the function table for cross-function calls."""
-        if self.debug_enabled:
-            debug("interp", "Setting function table ({table.keys().len()} functions)")
-        self.function_table = table
+    me _invalidate_call_caches():
+        """Invalidate cached callee lookup and ExecIR encodings after table change."""
         # Invalidate the direct-call cache: entries may have changed.
         self.cached_call_name = ""
         self.cached_call_fn = None
@@ -481,6 +492,70 @@ impl MirInterpreter:
         self.execir_fast_h1 = 0
         self.execir_fast_h2 = 0
         self.execir_fast_memo = None
+
+    me set_function_table(table: {text: MirFunction}):
+        """Set the function table for cross-function calls."""
+        if self.debug_enabled:
+            debug("interp", "Setting function table ({table.keys().len()} functions)")
+        self.function_table = table
+        self._invalidate_call_caches()
+
+    me register_function(func: MirFunction):
+        """Register or hot-replace a single function in the canonical index."""
+        self.function_table[func.name] = func
+        self._invalidate_call_caches()
+
+    me replace_function_table_checked(table: {text: MirFunction}, compile_ok: bool) -> bool:
+        """Atomically replace the canonical function table only when compilation succeeded."""
+        if not compile_ok or table.keys().len() == 0:
+            return false
+        self.set_function_table(table)
+        true
+
+    fn has_function(name: text) -> bool:
+        """Check whether a function name is registered in this interpreter's index."""
+        self.function_table.contains(name)
+
+    fn list_functions() -> [text]:
+        """List registered function names in this interpreter's canonical index."""
+        var names: [text] = []
+        for name in self.function_table.keys():
+            names.push(name)
+        names
+
+    fn function_count() -> i64:
+        """Return count of registered functions in this interpreter's canonical index."""
+        self.function_table.keys().len()
+
+    me execute_named(name: text) -> (i64?, InterpError?):
+        """Execute a registered function by name, keeping lookup failures distinct from negative returns."""
+        if not self.function_table.contains(name):
+            return (None, Some(InterpError.RuntimeError(message: "E-INTERP-CALL-Missing: function '{name}' not found")))
+        self.execute_function(self.function_table[name])
+
+    me clear_function_table():
+        """Clear the function index, cached calls, ExecIR memo, and frame state."""
+        self.function_table = {}
+        self._invalidate_call_caches()
+        self.locals = {}
+        self.globals = {}
+        self.blocks = {}
+        self.dense_locals = []
+        self.dense_locals_set = []
+        self.dense_block_slots = []
+        self.dense_blocks_list = []
+        self.call_stack = []
+        self.dense_locals_stack = []
+        self.dense_locals_set_stack = []
+        self.dense_block_slots_stack = []
+        self.dense_blocks_list_stack = []
+        self.current_block = None
+        self.previous_block = None
+        self.return_value = None
+        self.has_returned = false
+        self.last_error = None
+        self.current_function = "<toplevel>"
+        self.error_frames = []
 
     me _resolve_function(name: text) -> MirFunction?:
         """Resolve a callee by name with a one-entry cache for repeated
@@ -752,7 +827,7 @@ impl MirInterpreter:
                 self.set_local(dest, result)
                 None
 
-            case Send(target, message):
+            case Send(_, target, message):
                 # Mirrors LLVM: call void @__simple_runtime_send(ptr target, i64 message)
                 val target_val = self.get_operand(target)
                 val msg_val = self.get_operand(message)
@@ -807,9 +882,9 @@ impl MirInterpreter:
                 self._unsupported_inst("CommitUpdates", inst.span)
 
             case CheckedBinOp(dest, op, left, right):
-                # Miri-mode: real overflow checking under SIMPLE_STRICT_INTERP;
-                # default (unset) behavior unchanged (same as plain BinOp).
-                if self.strict_mode:
+                # Miri-mode or Spy-selected function: real overflow checking;
+                # unselected ExecIR fast path stays untouched.
+                if self.strict_mode or spy_interp_fn_selected_v1(self.spy_plan, self.spy_module, self.current_function):
                     self._execute_checked_binop(inst.span, dest, op, left, right)
                 else:
                     self.execute_binop(dest, op, left, right)
@@ -1218,7 +1293,9 @@ impl MirInterpreter:
             case MirCallOrigin.Unknown:
                 return (None, Some(InterpError.UnsupportedOperation(op: "E-INTERP-CALL-Origin: unproved callable authority for '{name}'")))
             case MirCallOrigin.Runtime:
-                val arity = mir_interp_runtime_arity_v1(name)
+                var arity = mir_interp_runtime_arity_v1(name)
+                if arity < 0 and self.integer_collection_model:
+                    arity = mir_interp_integer_collection_arity_v1(name)
                 if arity >= 0:
                     if args.len() != arity:
                         return (None, Some(InterpError.RuntimeError(message: "E-INTERP-RUNTIME-Arity: '{name}' expects {arity}, got {args.len()}")))
@@ -1267,6 +1344,29 @@ impl MirInterpreter:
                 return (Some(if name == "rt_array_get": 3 else: 0), None)
             if name == "rt_array_get": return (Some(self.runtime_arrays[handle][index]), None)
             self.runtime_arrays[handle][index] = args[2]
+            return (Some(1), None)
+        # Collection membership owners. Values are already interpreter words,
+        # so boxing is identity; keys compare by that word (integers only).
+        if name == "rt_value_int_wide": return (Some(args[0]), None)
+        if name == "rt_contains" or name == "rt_dict_contains":
+            self.membership_runtime_calls = self.membership_runtime_calls + 1
+        if name == "rt_contains":
+            if not self.runtime_arrays.contains(args[0]): return (Some(0), None)
+            for element in self.runtime_arrays[args[0]]:
+                if element == args[1]: return (Some(1), None)
+            return (Some(0), None)
+        if name == "rt_dict_new":
+            val handle = self.next_aggregate_id
+            self.next_aggregate_id = handle + 8
+            self.runtime_dicts[handle] = {}
+            return (Some(handle), None)
+        if name == "rt_dict_set" or name == "rt_dict_contains":
+            if not self.runtime_dicts.contains(args[0]): return (Some(0), None)
+            var entries = self.runtime_dicts[args[0]]
+            if name == "rt_dict_contains":
+                return (Some(if entries.contains(args[1]): 1 else: 0), None)
+            entries[args[1]] = args[2]
+            self.runtime_dicts[args[0]] = entries
             return (Some(1), None)
         # Only the exact supported async names reach this helper: dispatch
         # validates authority and arity before invoking the runtime bridge.
@@ -1648,6 +1748,18 @@ impl MirInterpreter:
     # Function Execution
     # ========================================================================
 
+    me set_spy_plan_v1(plan: SpyInterpPlanSnapshotV1?, module_name: text):
+        self.spy_plan = plan
+        self.spy_module = module_name
+
+    fn spy_route_for_fn_v1(fn_name: text) -> InterpEngineRouteV1:
+        spy_interp_select_route_v1(self.execir_enabled, self.strict_mode, self.spy_plan, self.spy_module, fn_name)
+
+    fn _should_use_execir_v1(fn_name: text) -> bool:
+        match spy_interp_select_route_v1(self.execir_enabled, self.strict_mode, self.spy_plan, self.spy_module, fn_name):
+            case InterpEngineRouteV1.ExecIrFastPath: true
+            case InterpEngineRouteV1.CheckedTreeWalk: false
+
     fn _execir_fingerprint(func: MirFunction) -> (i64, i64):
         """Zero-string-allocation structural fingerprint for ExecIR caching."""
         val entry_id = func.entry_block.id
@@ -1836,7 +1948,7 @@ impl MirInterpreter:
         the create-once arena and return the identical (result, error) tuple.
         Otherwise fall through to the tree-walk unchanged. SIMPLE_EXECIR=0
         disables the tier entirely (env read once at create)."""
-        if self.execir_enabled and not self.strict_mode:
+        if self._should_use_execir_v1(func.name):
             val fp = self._execir_fingerprint(func)
             val h1 = fp.0
             val h2 = fp.1

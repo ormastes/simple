@@ -77,7 +77,7 @@ fn unresolved_import_fatal(segments: &[String], err: &impl std::fmt::Display) ->
     if !rendered.contains("cannot resolve import") {
         return Ok(());
     }
-    if std::env::var_os("SIMPLE_ALLOW_UNRESOLVED_IMPORTS").is_some() {
+    if std::env::var("SIMPLE_ALLOW_UNRESOLVED_IMPORTS").as_deref() == Ok("1") {
         eprintln!(
             "[WARN] unresolved import {:?} tolerated via SIMPLE_ALLOW_UNRESOLVED_IMPORTS: {}",
             segments, rendered
@@ -491,6 +491,120 @@ struct CollectedTypeError {
 }
 
 impl Lowerer {
+    /// Todo 1128 part 2: a body-less `@extern("runtime", "sym") fn alias(...)`
+    /// links `sym`, not `alias`. Record (declaring owner, link symbol) for
+    /// every extern declaration so a call binds the alias of the CALLER's
+    /// module (`owner_scoped_extern_alias`, todo 1138), and track `sym` as an
+    /// extern function symbol carrying the alias's signature. The module-wide
+    /// `extern_link_names` map (MIR's rename of whatever the HIR did not bind)
+    /// keeps a name only while every declaration of it agrees on the target:
+    /// two modules' same-named aliases of different symbols must never be
+    /// renamed last-write-wins.
+    pub(crate) fn register_extern_link_alias(&mut self, e: &ast::ExternDef, imported_from: Option<&std::path::Path>) {
+        let target = super::extern_attribute_link_target(&e.attributes).unwrap_or_else(|| e.name.clone());
+        let owner = Self::flatten_owner_of(e.attributes.iter().map(|a| a.name.as_str())).or_else(|| {
+            // The import type pass precedes the flattened declaration pass.
+            // Its untagged copy belongs to the imported file, even when the
+            // UseStmt importing it survived in the entry module.
+            let flattened = !self.flatten_owner_import_bindings.is_empty()
+                || !self.flatten_owner_glob_sources.is_empty()
+                || !self.flatten_owner_module_namespaces.is_empty();
+            imported_from.filter(|_| flattened).map(|path| {
+                crate::interpreter::normalize_path_key(path).to_string_lossy().into_owned()
+            })
+        });
+        let decl = super::super::lowerer::ScopedExternDecl {
+            owner,
+            target: target.clone(),
+            aliased: target != e.name,
+            public: e.visibility.is_public(),
+            params: self.module.extern_param_types[&e.name].clone(),
+            ret: self.method_return_types[&e.name],
+        };
+        let decls = self.flatten_extern_owner_links.entry(e.name.clone()).or_default();
+        match decls.iter_mut().find(|previous| {
+            previous.owner == decl.owner && previous.target == decl.target && previous.public == decl.public
+        }) {
+            Some(previous) if imported_from.is_none() => *previous = decl,
+            Some(_) => {}
+            None => decls.push(decl),
+        }
+        let agreed = decls.iter().all(|decl| decl.target == target);
+        if target == e.name {
+            if !agreed {
+                self.module.extern_link_names.remove(&e.name);
+            }
+            return;
+        }
+        self.has_extern_aliases = true;
+        self.extern_fn_names.insert(target.clone());
+        if let Some(ty) = self.method_return_types.get(&e.name).copied() {
+            self.method_return_types.entry(target.clone()).or_insert(ty);
+        }
+        if let Some(ty) = self.globals.get(&e.name).copied() {
+            self.globals.entry(target.clone()).or_insert(ty);
+        }
+        if let Some(params) = self.module.extern_param_types.get(&e.name).cloned() {
+            self.module.extern_param_types.entry(target.clone()).or_insert(params);
+        }
+        if agreed {
+            self.module.extern_link_names.insert(e.name.clone(), target);
+        } else {
+            self.module.extern_link_names.remove(&e.name);
+        }
+    }
+
+    /// Wrap a C symbol in a typed Simple function so the existing function-value
+    /// lowering can provide the boxed closure entry and coerce the arguments.
+    pub(in crate::hir::lower) fn extern_alias_value(
+        &mut self,
+        declaration: super::super::lowerer::ScopedExternDecl,
+    ) -> HirExpr {
+        let super::super::lowerer::ScopedExternDecl { target, params, ret, .. } = declaration;
+        use std::fmt::Write as _;
+
+        let mut name = format!("__simple_extern_value${target}${}", ret.0);
+        for param in &params {
+            let _ = write!(name, "${}", param.0);
+        }
+        if let Some(&ty) = self.declared_function_value_types.get(&name) {
+            return HirExpr { kind: HirExprKind::Global(name), ty };
+        }
+        let ty = self.module.types.register(HirType::Function { params: params.clone(), ret });
+        let locals: Vec<_> = params
+            .into_iter()
+            .enumerate()
+            .map(|(index, ty)| crate::hir::LocalVar {
+                name: format!("arg{index}"),
+                ty,
+                type_name_hint: None,
+                trait_dispatch_owner: None,
+                mutability: ast::Mutability::Immutable,
+                inject: false,
+                is_ghost: false,
+            })
+            .collect();
+        let args = locals
+            .iter()
+            .enumerate()
+            .map(|(index, param)| HirExpr { kind: HirExprKind::Local(index), ty: param.ty })
+            .collect();
+        let call = HirExpr {
+            kind: HirExprKind::Call {
+                func: Box::new(HirExpr { kind: HirExprKind::Global(target), ty: ret }),
+                args,
+            },
+            ty: ret,
+        };
+        let body = if ret == TypeId::VOID { HirStmt::Expr(call) } else { HirStmt::Return(Some(call)) };
+        let mut function = self.dynamic_init_function(name.clone(), Vec::new(), vec![body]);
+        function.params = locals;
+        function.return_type = ret;
+        self.declared_function_value_types.insert(name.clone(), ty);
+        self.module.functions.push(function);
+        HirExpr { kind: HirExprKind::Global(name), ty }
+    }
+
     /// Function type of a module-level initializer that names a free function
     /// (`val G = f`), declared in this unit or imported; `None` otherwise.
     fn function_value_init_type(&self, value: &Expr) -> Option<TypeId> {
@@ -542,7 +656,12 @@ impl Lowerer {
                         })
                         .collect();
                     let fn_ty = self.module.types.register(HirType::Function { params, ret: ret_ty });
-                    self.declared_function_value_types.insert(f.name.clone(), fn_ty);
+                    if self.declared_function_value_types.insert(f.name.clone(), fn_ty).is_some() {
+                        self.overloaded_function_names.insert(f.name.clone());
+                    }
+                    if f.return_type.is_none() {
+                        self.unannotated_fn_value_owner.insert(fn_ty, f.name.clone());
+                    }
                 }
                 self.register_generic_identity_param(&symbol, f);
                 if owner.is_none() {
@@ -757,6 +876,7 @@ impl Lowerer {
                 self.module
                     .record_extern_system_abi(&e.name, &e.attributes, &param_types, ret_ty);
                 self.module.extern_param_types.insert(e.name.clone(), param_types);
+                self.register_extern_link_alias(e, None);
             }
             Node::ExternClass(ec) => {
                 // Register extern class type
@@ -769,6 +889,8 @@ impl Lowerer {
                 self.globals.insert(ec.name.clone(), type_id);
             }
             Node::Static(s) => {
+                crate::impl_duplicate_check::check_declared_integer_literal(s.ty.as_ref(), &s.value)
+                    .map_err(LowerError::Unsupported)?;
                 // Design A.5: a placed data item is a raw byte image, not a
                 // Simple global — it never enters the tagged-global tables.
                 if let Some(item) = self.raw_data_item_from(
@@ -858,6 +980,8 @@ impl Lowerer {
                 record_struct_literal_init(&mut self.global_init_structs, &s.name, ty, &self.module.types, &s.value);
             }
             Node::Const(c) => {
+                crate::impl_duplicate_check::check_declared_integer_literal(c.ty.as_ref(), &c.value)
+                    .map_err(LowerError::Unsupported)?;
                 // Design A.5 placed data item (see the Node::Static arm).
                 if let Some(item) = self.raw_data_item_from(&c.name, &c.attributes, c.ty.as_ref(), &c.value, true)? {
                     self.module.raw_data_items.push(item);
@@ -925,6 +1049,9 @@ impl Lowerer {
                 record_struct_literal_init(&mut self.global_init_structs, &c.name, ty, &self.module.types, &c.value);
             }
             Node::Let(l) => {
+                if let Some(message) = crate::impl_duplicate_check::let_integer_literal_range_mismatch(l) {
+                    return Err(LowerError::Unsupported(message));
+                }
                 // Register module-level variable (var at module scope = global)
                 // Extract name from pattern, handling Pattern::Typed wrapper
                 let name = extract_pattern_name(&l.pattern);
@@ -1915,8 +2042,9 @@ impl Lowerer {
     /// Rename colliding flattened globals to owner-exact symbols and record
     /// the census the reference resolver consults; `None` = no collision.
     fn qualify_flattened_globals(&mut self, ast_module: &Module) -> Option<Module> {
-        let (module, owners, symbol_owners) =
+        let (module, owners, symbol_owners, extern_collisions) =
             super::flatten_global_owner::module_with_owner_qualified_globals(ast_module)?;
+        self.extern_alias_global_collisions = extern_collisions;
         self.flatten_global_owners = owners;
         self.flatten_global_symbol_owners = symbol_owners;
         Some(module)
@@ -2286,14 +2414,15 @@ impl Lowerer {
             .map(|(module, _)| module)
     }
 
-    /// E1003-class verdicts (`Unsupported` carrying the `error[E1003]` tag)
+    /// E1003-class verdicts (structured callable results and tagged diagnostics)
     /// are collected across the whole second module pass instead of aborting
     /// the pass at the first hit, so independent type errors in later
     /// functions are reported before the compile fails. Every other lowering
     /// error keeps aborting the pass immediately.
     /// doc/08_tracking/bug/db/seed_lowering_reports_only_first_type_error_2026-11-26.sdn
     fn is_collected_type_error(error: &LowerError) -> bool {
-        matches!(error, LowerError::Unsupported(message) if message.starts_with(LOWERING_TYPE_ERROR_TAG))
+        matches!(error, LowerError::CallableResultMismatch(_))
+            || matches!(error, LowerError::Unsupported(message) if message.starts_with(LOWERING_TYPE_ERROR_TAG))
     }
 
     /// Lower one function body for the second module pass. An E1003-class
@@ -2966,6 +3095,7 @@ impl Lowerer {
         // placeholders are not authoritative result-type declarations.
         self.method_return_types.retain(|_, ty| *ty != TypeId::ANY);
         self.judge_pending_uninferred_uses()?;
+        self.judge_pending_fn_result_checks()?;
         super::super::lenient_global_diag::record_batch_for_link_diagnostics(&self.lenient_globals);
         ensure_struct_array_types(&mut self.module);
         Ok((self.module, self.method_return_types))
@@ -3238,6 +3368,7 @@ impl Lowerer {
         self.module.imported_function_names = self.imported_function_names.clone();
 
         self.judge_pending_uninferred_uses()?;
+        self.judge_pending_fn_result_checks()?;
 
         // Take warnings before consuming self
         let warnings = std::mem::take(&mut self.memory_warnings);

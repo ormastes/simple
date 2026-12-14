@@ -16,6 +16,30 @@ use compiler.backend.interpreter.{
     interp_enum_discriminant_raw
 }
 
+fn _interp_index_elems(elems: [Value], i: i64, oob_message: text, span: Span) -> Result<Value, BackendError>:
+    """Bounds-checked element read. `elems` is a parameter so the caller's
+    array is not copied (a typed `val` rebind of a place copies it)."""
+    val n = elems.len()
+    val idx = if i < 0: n + i else: i
+    if idx < 0 or idx >= n:
+        return Err(BackendError.runtime_error(oob_message, Some(span)))
+    Ok(elems[idx])
+
+fn _interp_array_with(mut elems: [Value], idx: i64, value: Value) -> [Value]:
+    """`elems` with slot `idx` set. Natively a parameter is the caller's array
+    itself, so this writes in place and returns the same array (no copy);
+    under value semantics it returns an updated copy. Only for an array the
+    store path proved no other holder can reach (Environment.owns_array)."""
+    elems[idx] = value
+    elems
+
+fn _interp_plain_var_name(expr: HirExpr, ctx: EvalContext) -> text:
+    """Name of a plain local/global variable expression, else ""."""
+    match expr.kind:
+        case HirExprKind.NamedVar(_, name): name
+        case HirExprKind.Var(sym): resolve_sym_name(sym, ctx)
+        case _: ""
+
 var _interp_str_seg_last_key: text = ""
 var _interp_str_seg_last_val: [text] = []
 var _interp_str_seg_has_last: i64 = 0
@@ -89,7 +113,46 @@ fn interp_string_segments(value: text) -> [text]:
         _interp_str_seg_cache_len = _interp_str_seg_cache_len + 1
     segments
 
+struct EvaluatedIndexArgument:
+    value: Value
+    place: HirExpr
+
 impl InterpreterBackendImpl:
+    fn copyout_computed_index(e: HirExpr) -> bool:
+        match e.kind:
+            case HirExprKind.Index(_, key):
+                match key.kind:
+                    case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) | HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None): false
+                    case _: true
+            case _: false
+
+    fn eval_computed_index_arg(e: HirExpr, ctx: EvalContext) -> Result<EvaluatedIndexArgument, BackendError>:
+        # Evaluate the base before the key, as eval_index_expr does. Pin the
+        # base now because evaluating the key can itself change a module index.
+        match e.kind:
+            case HirExprKind.Index(base, index):
+                val base_e: HirExpr = base
+                val key_e: HirExpr = index
+                val raw_base = self.eval_expr(base_e, ctx)?
+                val owner = match raw_base:
+                    case Value.Ref(_, _): self.deref_value(raw_base, ctx)
+                    case _: raw_base
+                val pinned_base = self.copyout_pin_place(base_e, ctx) ?? base_e
+                val raw_key = self.eval_expr(key_e, ctx)?
+                val key = match raw_key:
+                    case Value.Ref(_, _): self.deref_value(raw_key, ctx)
+                    case _: raw_key
+                val selected = self.read_index_value(owner, key, e.span)?
+                var literal = key_e
+                match key:
+                    case Value.Int(i): literal.kind = HirExprKind.IntLit(i, None)
+                    case Value.String(s): literal.kind = HirExprKind.StringLit(s, None)
+                    case _: return Err(BackendError.type_error("index must be text or int", Some(e.span)))
+                var place = e
+                place.kind = HirExprKind.Index(pinned_base, literal)
+                Ok(EvaluatedIndexArgument(value: selected, place: place))
+            case _: Err(BackendError.type_error("expected indexed argument", Some(e.span)))
+
     fn eval_interpolated_string(value: text, interps: [HirInterpolation], ctx: EvalContext) -> Result<Value, BackendError>:
         val segments = interp_string_segments(value)
         val n_interps = interps.len()
@@ -155,17 +218,17 @@ impl InterpreterBackendImpl:
         val idx_key_v = match raw_key_v:
             case Value.Ref(_, _): self.deref_value(raw_key_v, ctx)
             case _: raw_key_v
+        self.read_index_value(idx_base_v, idx_key_v, span)
+
+    fn read_index_value(idx_base_v: Value, idx_key_v: Value, span: Span) -> Result<Value, BackendError>:
         match idx_base_v:
             case Value.Array(arr_elems):
-                val ae: [Value] = arr_elems
+                # Pass the payload to a typed parameter instead of rebinding it
+                # (`val ae: [Value] = arr_elems` is a full array copy natively,
+                # one leaked copy per element read; parameter binding is not).
                 match idx_key_v:
                     case Value.Int(iv):
-                        val n = ae.len()
-                        val idx = if iv < 0: n + iv else: iv
-                        if idx < 0 or idx >= n:
-                            Err(BackendError.runtime_error("array index out of bounds", Some(span)))
-                        else:
-                            Ok(ae[idx])
+                        _interp_index_elems(arr_elems, iv, "array index out of bounds", span)
                     case _:
                         Err(BackendError.type_error("array index must be an integer", Some(span)))
             case Value.Dict(dict_entries):
@@ -182,15 +245,9 @@ impl InterpreterBackendImpl:
                     else:
                         Err(BackendError.runtime_error("dict key not found", Some(span)))
             case Value.Tuple(tup_elems):
-                val te: [Value] = tup_elems
                 match idx_key_v:
                     case Value.Int(ti):
-                        val n = te.len()
-                        val idx = if ti < 0: n + ti else: ti
-                        if idx < 0 or idx >= n:
-                            Err(BackendError.runtime_error("tuple index out of bounds", Some(span)))
-                        else:
-                            Ok(te[idx])
+                        _interp_index_elems(tup_elems, ti, "tuple index out of bounds", span)
                     case _:
                         Err(BackendError.type_error("tuple index must be an integer", Some(span)))
             case Value.String(str_val):
@@ -426,7 +483,7 @@ impl InterpreterBackendImpl:
                             val cur = ctx.env.store.get_field(ov.handle, fname)
                             if cur.is_none():
                                 return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
-                            fval = self.apply_assign_op(op.unwrap(), cur.unwrap(), value, span)?
+                            fval = self.apply_assign_op(op.unwrap(), cur.unwrap(), value, span, ctx)?
                         ctx.env.store.set_field(ov.handle, fname, fval)
                         Ok(())
                     case Value.Ref(_, _):
@@ -439,7 +496,7 @@ impl InterpreterBackendImpl:
                                     val cur = ctx.env.store.get_field(ov.handle, fname)
                                     if cur.is_none():
                                         return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
-                                    fval = self.apply_assign_op(op.unwrap(), cur.unwrap(), value, span)?
+                                    fval = self.apply_assign_op(op.unwrap(), cur.unwrap(), value, span, ctx)?
                                 ctx.env.store.set_field(ov.handle, fname, fval)
                                 Ok(())
                             case Value.Struct(stype, sfields):
@@ -447,7 +504,7 @@ impl InterpreterBackendImpl:
                                 val cur_f: Value? = sf.get(fname)
                                 if cur_f.is_none():
                                     return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
-                                val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), value, span)? else: value
+                                val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), value, span, ctx)? else: value
                                 self.write_ref_value(owner, self.struct_with_field(stype, sf, fname, fval), ctx, span)
                             case _:
                                 Err(BackendError.not_implemented("field assignment target must be a class instance or struct"))
@@ -456,12 +513,54 @@ impl InterpreterBackendImpl:
                         val cur_f: Value? = sf.get(fname)
                         if cur_f.is_none():
                             return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
-                        val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), value, span)? else: value
+                        val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), value, span, ctx)? else: value
                         self.store_place(fb, self.struct_with_field(stype, sf, fname, fval), ctx, span)
                     case _:
                         Err(BackendError.not_implemented("field assignment target must be a class instance or struct"))
             case HirExprKind.Index(ibase, iexpr):
                 val ib: HirExpr = ibase
+                # `name[i] = v` on a plain variable: reading a variable has no
+                # side effects, so the key is evaluated first and ownership is
+                # checked after it (a key that reads the array forgets it).
+                # A binding whose array is a private copy made by an earlier
+                # store here is written in place; otherwise copy, store, and
+                # record the copy as owned (env.spl owned_arrays).
+                val store_name: text = _interp_plain_var_name(ib, ctx)
+                var early_key: Value? = None
+                if store_name != "" and store_name != "self":
+                    val ek = self.eval_expr(iexpr, ctx)?
+                    early_key = match ek:
+                        case Value.Ref(_, _): Some(self.deref_value(ek, ctx))
+                        case _: Some(ek)
+                    val owned_binding: ResolvedBinding = ctx.env.resolve_binding_peek(store_name)
+                    if ctx.env.owns_array(store_name, owned_binding.scope_index):
+                        if val owned_v = owned_binding.value:
+                            match owned_v:
+                                case Value.Array(owned_elems):
+                                    match early_key ?? Value.Nil:
+                                        case Value.Int(oi):
+                                            val on = owned_elems.len()
+                                            val oidx = if oi < 0: on + oi else: oi
+                                            if oidx < 0 or oidx >= on:
+                                                return Err(BackendError.runtime_error("index out of bounds: {oi}", Some(span)))
+                                            # A compound op runs user code only for non-scalar
+                                            # operands; keep those on the copying path.
+                                            val scalar_op = match owned_elems[oidx]:
+                                                case Value.Int(_):
+                                                    match value:
+                                                        case Value.Int(_): true
+                                                        case _: false
+                                                case _: false
+                                            if not op.? or scalar_op:
+                                                var owned_assigned: Value = value
+                                                if op.?:
+                                                    owned_assigned = self.apply_assign_op(op.unwrap(), owned_elems[oidx], value, span, ctx)?
+                                                val owned_updated = _interp_array_with(owned_elems, oidx, owned_assigned)
+                                                ctx.env.store_binding(owned_binding.scope_index, store_name, backend_value_array_v1(owned_updated))
+                                                ctx.env.mark_owned_array(store_name, owned_binding.scope_index)
+                                                return Ok(())
+                                        case _: ()
+                                case _: ()
                 val raw_container = self.eval_expr(ib, ctx)?
                 var container_is_ref = false
                 val container = match raw_container:
@@ -469,10 +568,14 @@ impl InterpreterBackendImpl:
                         container_is_ref = true
                         self.deref_value(raw_container, ctx)
                     case _: raw_container
-                val raw_key = self.eval_expr(iexpr, ctx)?
-                val key = match raw_key:
-                    case Value.Ref(_, _): self.deref_value(raw_key, ctx)
-                    case _: raw_key
+                var key: Value = Value.Nil
+                if val known_key = early_key:
+                    key = known_key
+                else:
+                    val raw_key = self.eval_expr(iexpr, ctx)?
+                    key = match raw_key:
+                        case Value.Ref(_, _): self.deref_value(raw_key, ctx)
+                        case _: raw_key
                 match container:
                     case Value.Array(elements):
                         match key:
@@ -483,14 +586,23 @@ impl InterpreterBackendImpl:
                                     return Err(BackendError.runtime_error("index out of bounds: {i}", Some(span)))
                                 var assigned: Value = value
                                 if op.?:
-                                    assigned = self.apply_assign_op(op.unwrap(), elements[idx], value, span)?
+                                    assigned = self.apply_assign_op(op.unwrap(), elements[idx], value, span, ctx)?
                                 var updated: [Value] = elements
                                 updated[idx] = assigned
                                 val new_arr = backend_value_array_v1(updated)
                                 if container_is_ref and self.resolve_ref_id(raw_container) >= 0:
                                     self.write_ref_value(raw_container, new_arr, ctx, span)
                                 else:
-                                    self.store_place(ib, new_arr, ctx, span)
+                                    self.store_place(ib, new_arr, ctx, span)?
+                                    if store_name != "" and store_name != "self":
+                                        # `updated` is a fresh copy only this binding holds.
+                                        val stored: ResolvedBinding = ctx.env.resolve_binding_peek(store_name)
+                                        if val stored_v = stored.value:
+                                            match stored_v:
+                                                case Value.Array(_):
+                                                    ctx.env.mark_owned_array(store_name, stored.scope_index)
+                                                case _: ()
+                                    Ok(())
                             case _:
                                 Err(BackendError.runtime_error("array index must be an integer", Some(span)))
                     case Value.Dict(entries):
@@ -503,7 +615,7 @@ impl InterpreterBackendImpl:
                                     val cur_d: Value? = de.get(k)
                                     if cur_d.is_none():
                                         return Err(BackendError.runtime_error("no such key: {k}", Some(span)))
-                                    dval = self.apply_assign_op(op.unwrap(), cur_d.unwrap(), value, span)?
+                                    dval = self.apply_assign_op(op.unwrap(), cur_d.unwrap(), value, span, ctx)?
                                 var out: Dict<text, Value> = de
                                 out[k] = dval
                                 val new_dict = Value.Dict(out)
@@ -523,7 +635,7 @@ impl InterpreterBackendImpl:
                         var new_v = value
                         if op.?:
                             val cur_v = self.deref_value(ref_v, ctx)
-                            new_v = self.apply_assign_op(op.unwrap(), cur_v, value, span)?
+                            new_v = self.apply_assign_op(op.unwrap(), cur_v, value, span, ctx)?
                         self.write_ref_value(ref_v, new_v, ctx, span)
                     case _:
                         Err(BackendError.not_implemented("assignment target not implemented at {span.file}:{span.line}:{span.col}"))
@@ -576,9 +688,8 @@ impl InterpreterBackendImpl:
                 name = ""
         if name == "":
             return self.assign_compound_place(place, None, value, ctx, span)
-        # A `me` method's struct receiver is not copied back to the caller, so
-        # a write through `self` would be silently lost: refuse it instead.
-        if name == "self":
+        # Only a me frame publishes the new receiver to its caller.
+        if (name == "self" or name == "me") and ctx.env.resolve_binding("<me:struct>").scope_index < 0:
             return Err(BackendError.not_implemented("struct field assignment through self is not written back to the caller"))
         val binding: ResolvedBinding = ctx.env.resolve_binding(name)
         if val cur_v = binding.value:
@@ -613,7 +724,7 @@ impl InterpreterBackendImpl:
                                 val cur = ctx.env.store.get_field(ov.handle, afld)
                                 if cur.is_none():
                                     return Err(BackendError.runtime_error("no such field: {afld}", Some(span)))
-                                val combined = self.apply_assign_op(op.unwrap(), cur.unwrap(), new_value, span)?
+                                val combined = self.apply_assign_op(op.unwrap(), cur.unwrap(), new_value, span, ctx)?
                                 ctx.env.store.set_field(ov.handle, afld, combined)
                             else:
                                 ctx.env.store.set_field(ov.handle, afld, new_value)
@@ -627,7 +738,7 @@ impl InterpreterBackendImpl:
                                         val cur = ctx.env.store.get_field(ov.handle, afld)
                                         if cur.is_none():
                                             return Err(BackendError.runtime_error("no such field: {afld}", Some(span)))
-                                        val combined = self.apply_assign_op(op.unwrap(), cur.unwrap(), new_value, span)?
+                                        val combined = self.apply_assign_op(op.unwrap(), cur.unwrap(), new_value, span, ctx)?
                                         ctx.env.store.set_field(ov.handle, afld, combined)
                                     else:
                                         ctx.env.store.set_field(ov.handle, afld, new_value)
@@ -637,7 +748,7 @@ impl InterpreterBackendImpl:
                                     val cur_f: Value? = sf.get(afld)
                                     if cur_f.is_none():
                                         return Err(BackendError.runtime_error("no such field: {afld}", Some(span)))
-                                    val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), new_value, span)? else: new_value
+                                    val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), new_value, span, ctx)? else: new_value
                                     return self.write_ref_value(base_v, self.struct_with_field(stype, sf, afld, fval), ctx, span)
                                 case _:
                                     return Err(BackendError.not_implemented("field assignment target must be a class instance"))
@@ -649,7 +760,7 @@ impl InterpreterBackendImpl:
                             val cur_f: Value? = sf.get(afld)
                             if cur_f.is_none():
                                 return Err(BackendError.runtime_error("no such field: {afld}", Some(span)))
-                            val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), new_value, span)? else: new_value
+                            val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), new_value, span, ctx)? else: new_value
                             return self.store_place(ab, self.struct_with_field(stype, sf, afld, fval), ctx, span)
                         case _:
                             return Err(BackendError.not_implemented("field assignment target must be a class instance"))
@@ -681,7 +792,7 @@ impl InterpreterBackendImpl:
                 # the same way the Var/NamedVar eval_expr arms do.
                 if ctx.strict_mem and ctx.env.is_uninit(tgt_name):
                     return Err(BackendError.runtime_error("strict-mem: read of uninitialized variable '{tgt_name}'", Some(span)))
-                val combined = self.apply_assign_op(op.unwrap(), old_value.unwrap(), new_value, span)?
+                val combined = self.apply_assign_op(op.unwrap(), old_value.unwrap(), new_value, span, ctx)?
                 # Compound operators compute values without changing lexical scopes.
                 ctx.env.store_binding(binding.scope_index, tgt_name, combined)
             else:

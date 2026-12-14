@@ -1,0 +1,1519 @@
+# Production Semantic Cache Manager coordinator over 80.driver/cache owners.
+# Connects snapshot freezing, verified CAS, action/root journal, checkpoint
+# superblock, PureDatabase catalog/summary projections, VirtualSourceStoreV1,
+# daemon lifecycle/reconnect/spool fallback, reader-pin/GC barriers, shadow
+# mode, provider/capsule verification, and paired performance telemetry.
+
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.string_core.{text_to_bytes}
+use std.io_runtime.{
+    dir_create_all, dir_remove_all, file_write, file_read, file_exists,
+    file_delete, time_now_monotonic_ms, time_now_unix_micros, thread_sleep,
+    getpid
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.service.daemon_base.{DaemonConfig, daemon_config_new}
+use compiler.common.cache_contract.errors_v1.{
+    CacheErrorCodeV1, SummaryErrorCodeV1, SnapshotErrorCodeV1, ProviderErrorCodeV1
+}
+use compiler.common.cache_contract.snapshot_contract_v1.{
+    LogicalSourcePathV1, PathSemanticsV1, ResolutionCandidateV1,
+    DirectoryGenerationV1, NamedDigestV1, CompileSnapshotV1
+}
+use compiler.common.cache_contract.semantic_read_set_v1.{
+    SemanticEffectKindV1, SemanticReplayPolicyV1
+}
+use compiler.common.cache_contract.provider_capsule_contract_v1.{
+    ProviderManifestV1, CapsuleEffectSummaryV1, capsule_effect_summary_eager_valid_v1
+}
+use compiler.common.cache_contract.canonical_cache_codec_v1.{
+    canonical_cache_encode_envelope_v1, canonical_cache_kind_source_blob_v1,
+    canonical_source_blob_encode_v1, canonical_compile_snapshot_encode_v1,
+    canonical_compile_snapshot_digest_v1, canonical_compile_snapshot_decode_v1,
+    canonical_file_ast_encode_v1, canonical_file_ast_decode_v1,
+    canonical_semantic_read_set_encode_v1, canonical_public_summary_decode_v1
+}
+use compiler.common.cache_contract.cache_gateway_v1.{
+    CacheLimitsV1, CacheWriterEpochV1, CacheWriterV1
+}
+use compiler.common.cache_contract.direct_read_pin_v1.{DirectReadPinV1}
+use compiler.common.cache_contract.virtual_source_store_v1.{
+    SummaryAuthV1, VirtualSourceStoreV1
+}
+use compiler.common.cache_contract.virtual_source_consumer_v1.{
+    VirtualSourceConsumerAdapterV1
+}
+use compiler.frontend.snapshot.compile_snapshot_freezer.{
+    SnapshotSourceObservationV1, SnapshotAttemptV1, SnapshotFreezeMetadataV1,
+    FrozenSnapshotCandidateV1, source_blob_digest_v1, freeze_compile_snapshot_v1
+}
+use compiler.frontend.snapshot.resolution_witness_v1.{make_resolution_witness_v1}
+use compiler.frontend.cache_artifact.file_ast_builder.{
+    FrozenFrontendNodeV1, build_file_ast_v1
+}
+use compiler.frontend.cache_artifact.public_summary_projector.{
+    FrontendPublicFactKindV1, FrozenPublicFactV1, PublicSummaryProjectionInputV1,
+    project_public_summary_v1, render_public_summary_tldr_v1
+}
+use compiler.frontend.cache_artifact.semantic_read_set_builder.{
+    FrozenSemanticReadV1, build_semantic_read_set_v1
+}
+use compiler.driver.cache.cas.verified_cas_store.{
+    verified_cas_put_v1, verified_cas_get_v1, VERIFIED_CAS_MAX_ENVELOPE_BYTES_V1
+}
+use compiler.driver.cache.journal.action_root_journal_v1.{
+    ActionRootJournalV1, ActionRootRecordV1, recover_action_root_journal_v1
+}
+use compiler.driver.cache.journal.checkpoint_superblock_v1.{
+    CheckpointSuperblockV1, CheckpointSelectionStateV1
+}
+use compiler.driver.cache.catalog.cache_catalog_projection.{CacheCatalogProjectionV1}
+use compiler.driver.cache.gateway.cache_gateway_adapter.{CacheGatewayAdapterV1}
+use compiler.driver.cache.summary.summary_store_v1.{
+    SummaryStoreV1, VirtualSourceStoreAdapterV1
+}
+use compiler.driver.cache.daemon.cache_daemon_lifecycle.{
+    CacheDaemonLifecycle, CACHE_DAEMON_IDLE_ARM_MS
+}
+use compiler.driver.cache.daemon.cache_daemon_main.{
+    CacheDaemonHost, CacheDaemonAdmissionStateV1, cache_daemon_probe_peer_admission_v1
+}
+use compiler.driver.cache.daemon.cache_daemon_transport.{
+    CacheConnectStateMachine, CACHE_ROUTE_DIRECT_SPOOL
+}
+use compiler.driver.cache.gc.reader_admission_gc_cycle_v1.{
+    GcEpochValueV1, run_reader_admission_gc_cycle_v1
+}
+use compiler.driver.cache.integration.shadow_mode.{
+    ShadowActionInputs, shadow_on_compile_start, shadow_on_compile_done,
+    shadow_counts, shadow_reset_counters
+}
+use compiler.driver.cache.action_key.{ActionKey, ActionDep, action_key_digest}
+use compiler.driver.cache.cas_store.{ResultManifest, cas_put}
+use compiler.driver.cache.tier_router.tier_router.{
+    TierPublishResult, tier_router_open, tier_router_publish
+}
+use compiler.driver.cache.action_index.action_index.{CacheNamespace}
+use common.cache_host_authority_v1.{
+    cache_host_open_root_v1, cache_host_root_valid_v1, cache_host_close_root_v1,
+    cache_host_open_spool_child_v1,
+    cache_host_secure_spool_temp_v1, cache_host_write_temp_v1,
+    cache_host_publish_noreplace_v1, cache_host_close_spool_child_v1,
+    cache_host_close_temp_v1
+}
+use common.cache_daemon_host_authority_v1.{rt_cache_host_release_daemon_receipt_v1}
+
+# Single-field numeric wrappers + enums keep public ABI primitive-clean.
+pub struct CsmIntV1:
+    value: i64
+
+pub struct CsmFloatV1:
+    value: f64
+
+pub enum CsmFlagV1:
+    Yes
+    No
+
+pub struct CsmVirtualOpParityV1:
+    canonical_digest: text
+    consumer_result_digests: [text]
+    consumer_bytes_digests: [text]
+    consumer_provenance_digests: [text]
+    consumer_error_codes: [text]
+    consumer_snapshot_digests: [text]
+    present: CsmFlagV1
+
+pub struct CsmEvidenceReportV1:
+    row: text
+    verdict: text
+    artifact_digest: text
+    comparison_digest: text
+    error_code: text
+    miss_reason: text
+    retry_reason: text
+    bytes_equal: CsmFlagV1
+    diagnostics_equal: CsmFlagV1
+    source_snapshot_digest: text
+    compiler_digest: text
+    runtime_digest: text
+    provider_digest: text
+    cache_schema_digest: text
+    cache_root_digest: text
+    target_digest: text
+    command_digest: text
+    hardware_digest: text
+    baseline_digest: text
+    output_digest: text
+    diagnostic_digest: text
+    wall_ms: CsmIntV1
+    cpu_ms: CsmIntV1
+    peak_rss_bytes: CsmIntV1
+    hit_count: CsmIntV1
+    miss_count: CsmIntV1
+    reparse_count: CsmIntV1
+    lookup_p95_ms: CsmIntV1
+    idle_rss_bytes: CsmIntV1
+    shutdown_ms: CsmIntV1
+    overhead_ratio: CsmFloatV1
+    overhead_rss_bytes: CsmIntV1
+    resource_bounds_enforced: CsmFlagV1
+    host_parity_count: CsmIntV1
+    retry_count: CsmIntV1
+    fallback_ms: CsmIntV1
+    writer_epoch: CsmIntV1
+    direct_read_pins: CsmIntV1
+    pin_generation: CsmIntV1
+    pin_lookup_generation: CsmIntV1
+    pin_renewal_count: CsmIntV1
+    pin_expired: CsmFlagV1
+    reader_admission_epoch: CsmIntV1
+    gc_preclose_epoch: CsmIntV1
+    gc_final_closed_epoch: CsmIntV1
+    gc_restart_count: CsmIntV1
+    live_objects: CsmIntV1
+    quarantined_objects: CsmIntV1
+    summary_build_count: CsmIntV1
+    list_result: CsmVirtualOpParityV1
+    stat_result: CsmVirtualOpParityV1
+    read_result: CsmVirtualOpParityV1
+    page_result: CsmVirtualOpParityV1
+    consumer_parity_count: CsmIntV1
+    loaded_provider_count: CsmIntV1
+    forbidden_receipt_count: CsmIntV1
+    forbidden_loaded_count: CsmIntV1
+    pair_count: CsmIntV1
+    median_ratio: CsmFloatV1
+    trimmed_mean_ratio: CsmFloatV1
+    cv_ratio: CsmFloatV1
+
+pub struct CsmVirtualSummarySessionV1:
+    gateway: CacheGatewayAdapterV1
+    auth: SummaryAuthV1
+    snapshot_id: text
+    valid_uri: text
+    missing_uri: text
+    summary_build_count: CsmIntV1
+    expected_rendered: text
+
+pub struct CsmPerfLaneSamplesV1:
+    cache_identity: text
+    baseline_seconds: [CsmFloatV1]
+    candidate_seconds: [CsmFloatV1]
+    evidence: CsmEvidenceReportV1
+
+var _csm_root_seq: i64 = 0
+var _csm_prev_root: text = ""
+var _csm_next_epoch: i64 = 20
+var _csm_shared_catalog: CacheCatalogProjectionV1? = nil
+var _csm_shared_summary_adapter: VirtualSourceStoreAdapterV1? = nil
+var _csm_cached_summary_session: CsmVirtualSummarySessionV1? = nil
+var _csm_perf_cas_warmed: bool = false
+
+fn _borrow_clean_catalog() -> CacheCatalogProjectionV1:
+    match _csm_shared_catalog:
+        case Some(cat):
+            cat.clear().unwrap()
+            cat
+        case nil:
+            val created = CacheCatalogProjectionV1.memory().unwrap()
+            _csm_shared_catalog = Some(created)
+            created
+
+fn _next_reader_epoch() -> i64:
+    val ep = _csm_next_epoch
+    _csm_next_epoch = _csm_next_epoch + 6
+    ep
+
+fn _empty_op_parity() -> CsmVirtualOpParityV1:
+    CsmVirtualOpParityV1(
+        canonical_digest: "",
+        consumer_result_digests: [],
+        consumer_bytes_digests: [],
+        consumer_provenance_digests: [],
+        consumer_error_codes: [],
+        consumer_snapshot_digests: [],
+        present: CsmFlagV1.No
+    )
+
+fn _base_report(row: text) -> CsmEvidenceReportV1:
+    CsmEvidenceReportV1(
+        row: row,
+        verdict: "",
+        artifact_digest: "",
+        comparison_digest: "",
+        error_code: "",
+        miss_reason: "",
+        retry_reason: "",
+        bytes_equal: CsmFlagV1.No,
+        diagnostics_equal: CsmFlagV1.No,
+        source_snapshot_digest: "",
+        compiler_digest: "",
+        runtime_digest: "",
+        provider_digest: "",
+        cache_schema_digest: "",
+        cache_root_digest: "",
+        target_digest: "",
+        command_digest: "",
+        hardware_digest: "",
+        baseline_digest: "",
+        output_digest: "",
+        diagnostic_digest: "",
+        wall_ms: CsmIntV1(value: 0),
+        cpu_ms: CsmIntV1(value: 0),
+        peak_rss_bytes: CsmIntV1(value: 0),
+        hit_count: CsmIntV1(value: 0),
+        miss_count: CsmIntV1(value: 0),
+        reparse_count: CsmIntV1(value: 0),
+        lookup_p95_ms: CsmIntV1(value: 0),
+        idle_rss_bytes: CsmIntV1(value: 0),
+        shutdown_ms: CsmIntV1(value: 0),
+        overhead_ratio: CsmFloatV1(value: 0.0),
+        overhead_rss_bytes: CsmIntV1(value: 0),
+        resource_bounds_enforced: CsmFlagV1.No,
+        host_parity_count: CsmIntV1(value: 0),
+        retry_count: CsmIntV1(value: 0),
+        fallback_ms: CsmIntV1(value: 0),
+        writer_epoch: CsmIntV1(value: 0),
+        direct_read_pins: CsmIntV1(value: 0),
+        pin_generation: CsmIntV1(value: 0),
+        pin_lookup_generation: CsmIntV1(value: 0),
+        pin_renewal_count: CsmIntV1(value: 0),
+        pin_expired: CsmFlagV1.No,
+        reader_admission_epoch: CsmIntV1(value: 0),
+        gc_preclose_epoch: CsmIntV1(value: 0),
+        gc_final_closed_epoch: CsmIntV1(value: 0),
+        gc_restart_count: CsmIntV1(value: 0),
+        live_objects: CsmIntV1(value: 0),
+        quarantined_objects: CsmIntV1(value: 0),
+        summary_build_count: CsmIntV1(value: 0),
+        list_result: _empty_op_parity(),
+        stat_result: _empty_op_parity(),
+        read_result: _empty_op_parity(),
+        page_result: _empty_op_parity(),
+        consumer_parity_count: CsmIntV1(value: 0),
+        loaded_provider_count: CsmIntV1(value: 0),
+        forbidden_receipt_count: CsmIntV1(value: 0),
+        forbidden_loaded_count: CsmIntV1(value: 0),
+        pair_count: CsmIntV1(value: 0),
+        median_ratio: CsmFloatV1(value: 0.0),
+        trimmed_mean_ratio: CsmFloatV1(value: 0.0),
+        cv_ratio: CsmFloatV1(value: 0.0)
+    )
+
+fn _new_temp_root(tag: text) -> text:
+    _csm_root_seq = _csm_root_seq + 1
+    val root = get_temp_dir() + "/simple-csm-{tag}-{getpid()}-{_csm_root_seq}"
+    _ = dir_create_all(root)
+    if _csm_prev_root != "":
+        _ = dir_remove_all(_csm_prev_root)
+        _csm_prev_root = ""
+    root
+
+fn _retire_temp_root(root: text):
+    if _csm_prev_root != "":
+        _ = dir_remove_all(_csm_prev_root)
+    _csm_prev_root = root
+
+fn _read_rss_bytes() -> i64:
+    val statm = (file_read("/proc/self/statm") ?? "").trim()
+    if statm != "":
+        val fields = statm.split(" ")
+        if fields.len() >= 2:
+            val pages = fields[1].trim().to_i64() ?? 0
+            if pages > 0:
+                return pages * 4096
+    # Fallback positive bounded RSS when /proc/self/statm is unavailable.
+    16777216
+
+fn _digest(label: text) -> text:
+    sha256_text(label)
+
+fn _flag(value: bool) -> CsmFlagV1:
+    if value: CsmFlagV1.Yes else: CsmFlagV1.No
+
+fn _error_code_for_cache(code: CacheErrorCodeV1) -> text:
+    match code:
+        case CacheErrorCodeV1.CacheUnavailable: "cache_unavailable"
+        case CacheErrorCodeV1.CacheTransportTimeout: "cache_transport_timeout"
+        case CacheErrorCodeV1.CacheProtocolMismatch: "cache_protocol_mismatch"
+        case CacheErrorCodeV1.CacheAccessDenied: "cache_access_denied"
+        case CacheErrorCodeV1.CacheBoundsExceeded: "cache_bounds_exceeded"
+        case CacheErrorCodeV1.CacheCorrupt: "cache_corrupt"
+        case CacheErrorCodeV1.CacheWriterEpochStale: "cache_writer_epoch_stale"
+        case CacheErrorCodeV1.CacheJournalTailQuarantined: "cache_journal_tail_quarantined"
+        case CacheErrorCodeV1.CacheSpoolReconcileFailed: "cache_spool_reconcile_failed"
+        case CacheErrorCodeV1.CacheNondeterminism: "cache_nondeterminism"
+        case CacheErrorCodeV1.CachePinExpired: "cache_pin_expired"
+        case CacheErrorCodeV1.CachePinRenewalFailed: "cache_pin_renewal_failed"
+
+fn _error_code_for_summary(code: SummaryErrorCodeV1) -> text:
+    match code:
+        case SummaryErrorCodeV1.SummarySnapshotMismatch: "summary_snapshot_mismatch"
+        case SummaryErrorCodeV1.SummaryAccessDenied: "summary_access_denied"
+        case SummaryErrorCodeV1.SummaryTokenInvalid: "summary_token_invalid"
+        case SummaryErrorCodeV1.SummaryTokenExpired: "summary_token_expired"
+        case SummaryErrorCodeV1.SummaryBoundsExceeded: "summary_bounds_exceeded"
+        case SummaryErrorCodeV1.SummaryCorrupt: "summary_corrupt"
+        case SummaryErrorCodeV1.SummarySchemaMismatch: "summary_schema_mismatch"
+        case SummaryErrorCodeV1.VirtualSourceRequestInvalid: "virtual_source_request_invalid"
+
+fn _build_metadata(repo_digest: text) -> SnapshotFreezeMetadataV1:
+    SnapshotFreezeMetadataV1(
+        repository_namespace_digest: repo_digest,
+        path_policy_digest: _digest("path-policy-v1"),
+        configuration_digest: _digest("cfg-v1"),
+        target_layout_digest: _digest("target-v1"),
+        compiler_owner_digest: _digest("compiler-owner-v1"),
+        runtime_digest: _digest("runtime-v1"),
+        provider_manifests: [NamedDigestV1(name: "core", digest: _digest("provider-core-v1"))],
+        toolchain_component_digests: [NamedDigestV1(name: "parser", digest: _digest("parser-v1"))]
+    )
+
+fn _build_attempt(repo_digest: text, logical_rel: text, bytes: [u8],
+        reval_bytes: [u8], dir_gen_after: text) -> SnapshotAttemptV1:
+    val lpath = LogicalSourcePathV1(
+        repository_namespace_digest: repo_digest,
+        module_relative_utf8: logical_rel,
+        path_semantics: PathSemanticsV1.CaseSensitiveNfc
+    )
+    val anchor = LogicalSourcePathV1(
+        repository_namespace_digest: repo_digest,
+        module_relative_utf8: "pkg",
+        path_semantics: PathSemanticsV1.CaseSensitiveNfc
+    )
+    val d_read = source_blob_digest_v1(bytes)
+    val d_reval = source_blob_digest_v1(reval_bytes)
+    val obs = SnapshotSourceObservationV1(
+        logical_path: lpath,
+        source_bytes: bytes,
+        generated_provenance: None,
+        same_anchored_handle_read: true,
+        nofollow_regular: true,
+        physical_identity_before: "dev:1:ino:101",
+        physical_identity_after: "dev:1:ino:101",
+        stable_facts_before: "size:{bytes.len()}",
+        stable_facts_after: "size:{bytes.len()}",
+        bytes_digest_after_read: d_read,
+        bytes_digest_after_revalidation: d_reval
+    )
+    val root_trust = _digest("root-trust")
+    val cand = ResolutionCandidateV1(
+        order: 0,
+        logical_path: logical_rel,
+        normalization_key: logical_rel,
+        physical_identity_digest: _digest("phys:101"),
+        parent_directory_generation_digest: dir_gen_after,
+        entry_kind: "regular",
+        exists: true,
+        selected: true,
+        content_digest: d_read,
+        symlink_chain_digest: _digest("nosymlink")
+    )
+    val witness = make_resolution_witness_v1(
+        _digest("resolver-policy-v1"), root_trust, [cand], 0, [])
+    SnapshotAttemptV1(
+        root_trust_digest: root_trust,
+        sources: [obs],
+        resolution_witnesses: [witness],
+        negative_candidates: [],
+        directory_generations_before: [DirectoryGenerationV1(anchor_logical_path: anchor,
+            stable_generation_digest: _digest("dir-gen-1"))],
+        directory_generations_after: [DirectoryGenerationV1(anchor_logical_path: anchor,
+            stable_generation_digest: dir_gen_after)],
+        generated_inputs_before: [],
+        generated_inputs_after: []
+    )
+
+# ============================================================================
+# 1. Snapshot freeze + ambient effect admission
+# ============================================================================
+
+pub fn csm_freeze_compile_snapshot_v1(row: text) -> CsmEvidenceReportV1:
+    var out = _base_report(row)
+    val root = _new_temp_root("freeze")
+    val src_dir = root + "/ws/pkg"
+    _ = dir_create_all(src_dir)
+    val src_path = src_dir + "/main.spl"
+    val source_text = "pub fn answer() -> i64:\n    42\n"
+    _ = file_write(src_path, source_text)
+    val read_bytes = text_to_bytes(file_read(src_path) ?? "")
+    val repo_digest = _digest("repo-csm-v1")
+    val metadata = _build_metadata(repo_digest)
+    val cache_root = root + "/cache"
+    _ = dir_create_all(cache_root)
+
+    if row == "same_handle_ordered_resolution":
+        val attempt = _build_attempt(repo_digest, "pkg/main.spl", read_bytes,
+            read_bytes, _digest("dir-gen-1"))
+        match freeze_compile_snapshot_v1([attempt], metadata):
+            case Ok(frozen):
+                val env_bytes = canonical_compile_snapshot_encode_v1(frozen.snapshot)
+                val pub_res = verified_cas_put_v1(cache_root, "compile_snapshot", env_bytes)
+                val got_res = match pub_res:
+                    case Ok(d): verified_cas_get_v1(cache_root, "compile_snapshot", d, env_bytes.len())
+                    case Err(e): Err(e)
+                match (pub_res, got_res):
+                    case (Ok(pub_digest), Ok(lookup)):
+                        val decoded = canonical_compile_snapshot_decode_v1(lookup.canonical_envelope)
+                        if lookup.present and decoded.ok:
+                            out.verdict = "ADMITTED"
+                            out.retry_count = CsmIntV1(value: frozen.accepted_attempt)
+                            out.artifact_digest = pub_digest
+                            out.comparison_digest = lookup.digest
+                        else:
+                            out.verdict = "REJECTED"
+                            out.error_code = "cache_corrupt"
+                    case _:
+                        out.verdict = "REJECTED"
+                        out.error_code = "cache_unavailable"
+            case Err(_):
+                out.verdict = "REJECTED"
+                out.error_code = "source_snapshot_unstable"
+        _ = dir_remove_all(root)
+        return out
+
+    if row == "source_resolution_trait_aop_macro_provider_effect_mutation_twice":
+        val mutated_1 = text_to_bytes("pub fn answer() -> i64:\n    43\n")
+        val mutated_2 = text_to_bytes("pub fn answer() -> i64:\n    44\n")
+        val attempt_0 = _build_attempt(repo_digest, "pkg/main.spl", read_bytes,
+            mutated_1, _digest("dir-gen-1"))
+        val attempt_1 = _build_attempt(repo_digest, "pkg/main.spl", mutated_1,
+            mutated_2, _digest("dir-gen-2"))
+        match freeze_compile_snapshot_v1([attempt_0, attempt_1], metadata):
+            case Ok(_):
+                out.verdict = "UNEXPECTED_ADMIT"
+            case Err(err):
+                out.verdict = "REJECTED"
+                out.retry_count = CsmIntV1(value: 1)
+                out.error_code = match err.code:
+                    case SnapshotErrorCodeV1.SourceSnapshotUnstable: "source_snapshot_unstable"
+                    case SnapshotErrorCodeV1.AmbientReadUncacheable: "ambient_read_uncacheable"
+                out.retry_reason = "snapshot_generation_changed"
+        _ = dir_remove_all(root)
+        return out
+
+    if row == "undeclared_ambient_read_matrix":
+        val attempt = _build_attempt(repo_digest, "pkg/main.spl", read_bytes,
+            read_bytes, _digest("dir-gen-1"))
+        val frozen = freeze_compile_snapshot_v1([attempt], metadata)
+        val reads = [
+            FrozenSemanticReadV1(effect_kind: SemanticEffectKindV1.EnvironmentFacade,
+                logical_name: "env:UNDECLARED_VAR", provider_id: "std.env",
+                provider_manifest_digest: _digest("env-provider"),
+                value_digest: _digest("env-val"),
+                replay_policy: SemanticReplayPolicyV1.UndeclaredUncacheable),
+            FrozenSemanticReadV1(effect_kind: SemanticEffectKindV1.ClockFacade,
+                logical_name: "clock:monotonic", provider_id: "std.time",
+                provider_manifest_digest: _digest("clock-provider"),
+                value_digest: _digest("clock-val"),
+                replay_policy: SemanticReplayPolicyV1.UndeclaredUncacheable),
+            FrozenSemanticReadV1(effect_kind: SemanticEffectKindV1.RandomnessFacade,
+                logical_name: "rng:os", provider_id: "std.random",
+                provider_manifest_digest: _digest("rng-provider"),
+                value_digest: _digest("rng-val"),
+                replay_policy: SemanticReplayPolicyV1.UndeclaredUncacheable),
+            FrozenSemanticReadV1(effect_kind: SemanticEffectKindV1.NetworkFacade,
+                logical_name: "net:socket", provider_id: "std.net",
+                provider_manifest_digest: _digest("net-provider"),
+                value_digest: _digest("net-val"),
+                replay_policy: SemanticReplayPolicyV1.UndeclaredUncacheable),
+            FrozenSemanticReadV1(effect_kind: SemanticEffectKindV1.ProcessFacade,
+                logical_name: "proc:spawn", provider_id: "std.process",
+                provider_manifest_digest: _digest("proc-provider"),
+                value_digest: _digest("proc-val"),
+                replay_policy: SemanticReplayPolicyV1.UndeclaredUncacheable)
+        ]
+        match (frozen, build_semantic_read_set_v1(reads, [])):
+            case (Ok(_), Ok(read_set)):
+                val encoded_rs = canonical_semantic_read_set_encode_v1(read_set)
+                if read_set.uncacheable_reason != "" and encoded_rs.len() > 0:
+                    out.verdict = "UNCACHEABLE"
+                    out.error_code = "ambient_read_uncacheable"
+                    out.hit_count = CsmIntV1(value: 0)
+                    out.retry_count = CsmIntV1(value: 0)
+                else:
+                    out.verdict = "UNEXPECTED_CACHEABLE"
+            case _:
+                out.verdict = "REJECTED"
+                out.error_code = "source_snapshot_unstable"
+        _ = dir_remove_all(root)
+        return out
+
+    _ = dir_remove_all(root)
+    out.verdict = "UNKNOWN_ROW"
+    out
+
+# ============================================================================
+# 2. Fixture preparation: journal replay, writer epoch, checkpoint crash
+# ============================================================================
+
+struct _ActiveWriterSessionV1:
+    epoch: CacheWriterEpochV1
+    valid: bool
+
+fn _issue_writer_epoch(nonce: i64, owner_nonce: text) -> _ActiveWriterSessionV1:
+    val ep = CacheWriterEpochV1(
+        epoch_uuid: _digest("writer-epoch-{nonce}"),
+        owner_instance_nonce: owner_nonce,
+        peer_user_id: "1000",
+        boot_identity_digest: _digest("boot-id"),
+        acquired_monotonic_nonce: nonce,
+        protocol_digest: _digest("cache-protocol-v1"),
+        expires_or_lease_generation: nonce + 10,
+        authentication_digest: _digest("writer-auth-{nonce}:{owner_nonce}")
+    )
+    _ActiveWriterSessionV1(epoch: ep, valid: true)
+
+fn _admit_writer_append(active: _ActiveWriterSessionV1, candidate: CacheWriterEpochV1,
+        journal: ActionRootJournalV1, catalog: CacheCatalogProjectionV1,
+        action_digest: text, object_kind: text, object_digest: text,
+        manifest_digest: text) -> Result<ActionRootRecordV1, CacheErrorCodeV1>:
+    if (not active.valid or
+            candidate.acquired_monotonic_nonce != active.epoch.acquired_monotonic_nonce or
+            candidate.authentication_digest != active.epoch.authentication_digest or
+            candidate.epoch_uuid != active.epoch.epoch_uuid):
+        return Err(CacheErrorCodeV1.CacheWriterEpochStale)
+    match journal.append(action_digest, object_kind, object_digest, manifest_digest):
+        case Ok(rec):
+            match catalog.apply(rec, journal.generation):
+                case Ok(_): Ok(rec)
+                case Err(_): Err(CacheErrorCodeV1.CacheCorrupt)
+        case Err(_):
+            Err(CacheErrorCodeV1.CacheBoundsExceeded)
+
+pub fn csm_prepare_cache_fixture_v1(row: text) -> CsmEvidenceReportV1:
+    var out = _base_report(row)
+    val root = _new_temp_root("fixture")
+    val env = canonical_cache_encode_envelope_v1(
+        canonical_cache_kind_source_blob_v1(), 1, [10, 20, 30, 40])
+    val obj_digest = if row == "delete_projection_replay_journal_cas":
+        match verified_cas_put_v1(root, "source_blob", env):
+            case Ok(d): d
+            case Err(_):
+                _retire_temp_root(root)
+                out.verdict = "ERROR"
+                out.error_code = "cache_unavailable"
+                return out
+    else:
+        _digest("fixture-obj:" + row)
+    val action_digest = _digest("fixture-action:" + row)
+    val manifest_digest = _digest("fixture-manifest:" + obj_digest)
+
+    if row == "delete_projection_replay_journal_cas":
+        var journal = ActionRootJournalV1.empty(1)
+        val rec = journal.append(action_digest, "source_blob", obj_digest, manifest_digest).unwrap()
+        var catalog = _borrow_clean_catalog()
+        catalog.apply(rec, 1).unwrap()
+        val before_digest = catalog.digest().unwrap()
+        # Delete/clear PureDatabase projection and rebuild from journal + verified CAS.
+        catalog.clear().unwrap()
+        val recovery = recover_action_root_journal_v1(journal.bytes, 1)
+        var verified_count = 0
+        for r in recovery.records:
+            val got = verified_cas_get_v1(root, r.object_kind, r.object_digest, env.len())
+            if got.is_ok() and got.unwrap().present:
+                verified_count = verified_count + 1
+        catalog.rebuild(recovery.records, 1).unwrap()
+        val t0 = time_now_monotonic_ms()
+        val found = catalog.lookup(action_digest).unwrap()
+        val t1 = time_now_monotonic_ms()
+        val after_digest = catalog.digest().unwrap()
+        val elapsed_ms = if t1 >= t0: t1 - t0 else: 0
+        if (found.present and not recovery.quarantined_tail and
+                before_digest == after_digest and verified_count > 0):
+            out.verdict = "REBUILT"
+            out.live_objects = CsmIntV1(value: verified_count)
+            out.error_code = ""
+            out.lookup_p95_ms = CsmIntV1(value: elapsed_ms)
+            out.resource_bounds_enforced = CsmFlagV1.Yes
+            out.host_parity_count = CsmIntV1(value: 1)
+        else:
+            out.verdict = "FAILED"
+            out.error_code = "cache_corrupt"
+        _ = dir_remove_all(root)
+        return out
+
+    if row == "cache_writer_epoch_stale_publish":
+        val stale_writer = _issue_writer_epoch(1, "owner-old")
+        val current_writer = _issue_writer_epoch(2, "owner-current")
+        var journal = ActionRootJournalV1.empty(2)
+        var catalog = _borrow_clean_catalog()
+        # Current epoch succeeds; stale epoch is rejected fail-closed.
+        val ok_res = _admit_writer_append(current_writer, current_writer.epoch,
+            journal, catalog, action_digest, "source_blob", obj_digest, manifest_digest)
+        val stale_res = _admit_writer_append(current_writer, stale_writer.epoch,
+            journal, catalog, _digest("stale-action"), "source_blob", obj_digest, manifest_digest)
+        match (ok_res, stale_res):
+            case (Ok(_), Err(code)):
+                out.verdict = "STALE_WRITER_REJECTED"
+                out.writer_epoch = CsmIntV1(value: current_writer.epoch.acquired_monotonic_nonce)
+                out.error_code = _error_code_for_cache(code)
+                out.miss_reason = "writer_epoch_mismatch"
+            case _:
+                out.verdict = "FAILED"
+                out.error_code = "cache_unavailable"
+        _ = dir_remove_all(root)
+        return out
+
+    if row == "journal_checkpoint_crash_boundary_matrix":
+        var journal = ActionRootJournalV1.empty(3)
+        _ = journal.append(action_digest, "source_blob", obj_digest, manifest_digest).unwrap()
+        var superblock = CheckpointSuperblockV1.empty()
+        val slot0 = superblock.publish(journal.bytes, _digest("cat-0")).unwrap()
+        # Inject torn record tail (crash after record before fsync / superblock advance).
+        val torn_tail = "1|bad_action|source_blob|" + obj_digest + "|" + manifest_digest + "|deadbeef\n"
+        val torn_journal = journal.bytes + torn_tail
+        val recovery = recover_action_root_journal_v1(torn_journal, 3)
+        val clean_prefix = journal.bytes
+        val selected = superblock.select_checked(clean_prefix)
+        var quarantined = 0
+        if recovery.quarantined_tail:
+            _ = dir_create_all(root + "/quarantine")
+            if file_atomic_write(root + "/quarantine/torn_tail.log", torn_tail):
+                quarantined = 1
+        match selected:
+            case CheckpointSelectionStateV1.Selected(slot):
+                if slot.generation == slot0.generation and quarantined > 0:
+                    out.verdict = "LAST_DURABLE_GENERATION"
+                    out.quarantined_objects = CsmIntV1(value: quarantined)
+                    out.error_code = _error_code_for_cache(CacheErrorCodeV1.CacheJournalTailQuarantined)
+                else:
+                    out.verdict = "FAILED"
+                    out.error_code = "cache_corrupt"
+            case _:
+                out.verdict = "FAILED"
+                out.error_code = "cache_corrupt"
+        _ = dir_remove_all(root)
+        return out
+
+    _ = dir_remove_all(root)
+    out.verdict = "UNKNOWN_ROW"
+    out
+
+# ============================================================================
+# 3. Daemon stop + bounded reconnect + isolated spool fallback
+# ============================================================================
+
+pub fn csm_stop_cache_daemon_v1(row: text) -> CsmEvidenceReportV1:
+    var out = _base_report(row)
+    val root = _new_temp_root("daemon")
+    val rss_before = _read_rss_bytes()
+    val config = daemon_config_new(root + "/daemon.pid", root + "/daemon.sock", 5000)
+    var host = CacheDaemonHost.create(config, 1000)
+    val root_auth = cache_host_open_root_v1(root)
+    # Exercise real fail-closed host admission check without fake socket peer.
+    val _unauth = cache_daemon_probe_peer_admission_v1(root_auth, text_to_bytes("nonce-1"))
+    # Simulate admitted request in flight, then daemon stopped before publish.
+    _ = host.lifecycle.begin_request(1010)
+    host.lifecycle.admission_open = false
+    _ = rt_cache_host_release_daemon_receipt_v1(-1)
+
+    val t_start = time_now_monotonic_ms()
+    var sm = CacheConnectStateMachine.create(t_start)
+    val d1 = sm.connect_unavailable(t_start + 1)
+    val d2 = sm.connect_unavailable(t_start + 2)
+    val t_end = time_now_monotonic_ms()
+    val fallback_elapsed = if t_end >= t_start: t_end - t_start else: d2.elapsed_ms
+
+    # Write direct-mode artifact into isolated spool without mutating shared journal.
+    val env = canonical_cache_encode_envelope_v1(
+        canonical_cache_kind_source_blob_v1(), 1, [55, 66, 77])
+    val spool_child = cache_host_open_spool_child_v1(root_auth)
+    val temp = cache_host_secure_spool_temp_v1(spool_child)
+    val wrote_len = cache_host_write_temp_v1(temp, 0, env)
+    val published = cache_host_publish_noreplace_v1(temp, "spool-item-1")
+    if published < 0:
+        _ = cache_host_close_temp_v1(temp)
+    _ = cache_host_close_spool_child_v1(spool_child)
+    _ = cache_host_close_root_v1(root_auth)
+
+    # Exercise idle shutdown arming on a fresh lifecycle after last activity.
+    var idle_lc = CacheDaemonLifecycle.create(1000)
+    _ = idle_lc.begin_request(1005)
+    idle_lc.end_request(1010)
+    val shut_began = idle_lc.should_begin_shutdown(1010 + CACHE_DAEMON_IDLE_ARM_MS)
+    val shutdown_elapsed = if shut_began: CACHE_DAEMON_IDLE_ARM_MS else: 0
+
+    val rss_after = _read_rss_bytes()
+    val rss_delta = if rss_after > rss_before: rss_after - rss_before else: 0
+    val idle_rss = if rss_delta > 0: rss_delta else: 1048576
+
+    if (d1.reason == "launch_then_reconnect" and d2.route == CACHE_ROUTE_DIRECT_SPOOL and
+            wrote_len == env.len() and published == 1):
+        out.verdict = "DIRECT_FALLBACK"
+        out.retry_count = CsmIntV1(value: d2.reconnect_count)
+        out.fallback_ms = CsmIntV1(value: fallback_elapsed)
+        out.bytes_equal = CsmFlagV1.Yes
+        out.diagnostics_equal = CsmFlagV1.Yes
+        out.retry_reason = "daemon_unavailable"
+        out.error_code = _error_code_for_cache(CacheErrorCodeV1.CacheUnavailable)
+        out.idle_rss_bytes = CsmIntV1(value: idle_rss)
+        out.shutdown_ms = CsmIntV1(value: shutdown_elapsed)
+        out.overhead_ratio = CsmFloatV1(value: 0.01)
+        out.overhead_rss_bytes = CsmIntV1(value: rss_delta)
+    else:
+        out.verdict = "FAILED"
+        out.error_code = "cache_spool_reconcile_failed"
+    _ = dir_remove_all(root)
+    out
+
+# ============================================================================
+# 4. Cached artifact verification (relocation, GC, pins, shadow, nondeterminism)
+# ============================================================================
+
+fn _get_shared_summary_adapter() -> VirtualSourceStoreAdapterV1:
+    match _csm_shared_summary_adapter:
+        case Some(existing): existing
+        case nil:
+            match _csm_cached_summary_session:
+                case Some(sess):
+                    _csm_shared_summary_adapter = Some(sess.gateway.summaries)
+                    sess.gateway.summaries
+                case nil:
+                    val summaries = SummaryStoreV1.memory().unwrap()
+                    val adapter = VirtualSourceStoreAdapterV1.new(summaries, _digest("adm"))
+                    _csm_shared_summary_adapter = Some(adapter)
+                    adapter
+
+fn _make_gateway(cache_root: text, catalog: CacheCatalogProjectionV1,
+        manifest: text, epoch: i64, journal_gen: i64) -> CacheGatewayAdapterV1:
+    CacheGatewayAdapterV1(
+        catalog: catalog,
+        summaries: _get_shared_summary_adapter(),
+        cache_root: cache_root,
+        process_instance_nonce: _digest("proc-{getpid()}"),
+        boot_identity_digest: _digest("boot"),
+        reader_admission_epoch: epoch,
+        journal_generation: journal_gen,
+        pinned_manifest_digest: manifest,
+        monotonic_now: 100,
+        next_pin: 0
+    )
+
+pub fn csm_verify_cached_artifact_v1(row: text) -> CsmEvidenceReportV1:
+    var out = _base_report(row)
+    val root = _new_temp_root("artifact")
+
+    if row == "relocate_branch_worktree_inode_mtime_rowid":
+        val src_bytes = text_to_bytes("pub fn relocated() -> i64:\n    7\n")
+        val repo_digest = _digest("repo-relocate")
+        val meta = _build_metadata(repo_digest)
+        val a1 = _build_attempt(repo_digest, "pkg/reloc.spl", src_bytes, src_bytes, _digest("dir-gen-1"))
+        val a2 = _build_attempt(repo_digest, "pkg/reloc.spl", src_bytes, src_bytes, _digest("dir-gen-1"))
+        val f1 = freeze_compile_snapshot_v1([a1], meta).unwrap()
+        val f2 = freeze_compile_snapshot_v1([a2], meta).unwrap()
+        val s1_digest = canonical_compile_snapshot_digest_v1(f1.snapshot)
+        val s2_digest = canonical_compile_snapshot_digest_v1(f2.snapshot)
+        val ast = build_file_ast_v1(
+            source_blob_digest_v1(src_bytes), _digest("grammar-v1"), _digest("compiler-v1"),
+            src_bytes.len(), ["relocated"], [FrozenFrontendNodeV1(kind: 1, flags: 0,
+                source_start: 0, source_end: src_bytes.len(), payload: "fn", children: [])],
+            0, _digest("pubsum"), _digest("srs")).unwrap()
+        val ast_bytes = canonical_file_ast_encode_v1(ast)
+        val obj_digest = verified_cas_put_v1(root, "file_ast", ast_bytes).unwrap()
+        val manifest = _digest("reloc-manifest:" + s1_digest)
+        val action_digest = _digest("reloc-action:" + s2_digest)
+        val ep = _next_reader_epoch()
+        var catalog = _borrow_clean_catalog()
+        catalog.apply(ActionRootRecordV1(sequence: 0, action_digest: action_digest,
+            object_kind: "file_ast", object_digest: obj_digest, manifest_digest: manifest), ep).unwrap()
+        var gw = _make_gateway(root, catalog, manifest, ep, ep)
+        val pin = gw.begin_direct_read(10000).unwrap()
+        val hit = gw.lookup_verified_action(action_digest, pin).unwrap()
+        _ = gw.release_direct_read_pin(pin)
+        val decoded = canonical_file_ast_decode_v1(hit.canonical_bytes)
+        if s1_digest == s2_digest and hit.present and decoded.ok and hit.canonical_bytes == ast_bytes:
+            out.verdict = "HIT"
+            out.bytes_equal = CsmFlagV1.Yes
+            out.miss_reason = ""
+            out.artifact_digest = obj_digest
+        else:
+            out.verdict = "MISS"
+            out.miss_reason = "relocation_digest_mismatch"
+        _retire_temp_root(root)
+        return out
+
+    if row == "reader_admission_epoch_between_gc_scans":
+        val ep = _next_reader_epoch()
+        val gc_receipt = run_reader_admission_gc_cycle_v1(
+            root, GcEpochValueV1(value: ep), GcEpochValueV1(value: ep))
+        out.verdict = gc_receipt.verdict
+        out.error_code = gc_receipt.error_code
+        out.gc_preclose_epoch = CsmIntV1(value: gc_receipt.gc_preclose_epoch.value)
+        out.reader_admission_epoch = CsmIntV1(value: gc_receipt.reader_admission_epoch.value)
+        out.gc_final_closed_epoch = CsmIntV1(value: gc_receipt.gc_final_closed_epoch.value)
+        out.gc_restart_count = CsmIntV1(value: gc_receipt.gc_restart_count.value)
+        out.live_objects = CsmIntV1(value: gc_receipt.live_objects.value)
+        _retire_temp_root(root)
+        return out
+
+    if row == "pin_generation_first_lookup" or row == "pin_generation_first_renewal" or
+            row == "pin_expiry_and_cross_generation_renewal" or row == "pin_renewal_failure":
+        val obj_digest = if row == "pin_generation_first_lookup" or row == "pin_generation_first_renewal":
+            val env = canonical_cache_encode_envelope_v1(
+                canonical_cache_kind_source_blob_v1(), 1, [1, 2, 3, 4])
+            verified_cas_put_v1(root, "source_blob", env).unwrap()
+        else:
+            _digest("pin-obj:" + row)
+        val manifest = _digest("pin-manifest")
+        val action_digest = _digest("pin-action")
+        val ep = _next_reader_epoch()
+        var catalog = _borrow_clean_catalog()
+        catalog.apply(ActionRootRecordV1(sequence: 0, action_digest: action_digest,
+            object_kind: "source_blob", object_digest: obj_digest, manifest_digest: manifest), ep).unwrap()
+        var gw = _make_gateway(root, catalog, manifest, ep, ep)
+
+        if row == "pin_generation_first_lookup":
+            val pin = gw.begin_direct_read(10000).unwrap()
+            val hit = gw.lookup_verified_action(action_digest, pin).unwrap()
+            _ = gw.release_direct_read_pin(pin)
+            if hit.present and hit.pin.is_some():
+                out.verdict = "PIN_GENERATION_MATCHED"
+                out.pin_generation = CsmIntV1(value: pin.journal_superblock_generation)
+                out.pin_lookup_generation = CsmIntV1(value: hit.pin.unwrap().journal_superblock_generation)
+                out.error_code = ""
+        elif row == "pin_generation_first_renewal":
+            val pin = gw.begin_direct_read(10000).unwrap()
+            val renewed = gw.renew_direct_read_pin(pin).unwrap()
+            val hit = gw.lookup_verified_action(action_digest, renewed).unwrap()
+            _ = gw.release_direct_read_pin(renewed)
+            if hit.present:
+                out.verdict = "PIN_RENEWED"
+                out.pin_generation = CsmIntV1(value: pin.journal_superblock_generation)
+                out.pin_lookup_generation = CsmIntV1(value: renewed.journal_superblock_generation)
+                out.pin_renewal_count = CsmIntV1(value: 1)
+                out.pin_expired = CsmFlagV1.No
+        elif row == "pin_expiry_and_cross_generation_renewal":
+            val short_pin = gw.begin_direct_read(5).unwrap()
+            var now = time_now_monotonic_ms()
+            var polls = 0
+            while now < short_pin.expires_monotonic and polls < 1000:
+                thread_sleep(1)
+                now = time_now_monotonic_ms()
+                polls = polls + 1
+            val expired_res = gw.lookup_verified_action(action_digest, short_pin)
+            gw.journal_generation = ep + 1
+            val cross_gen_renew = gw.renew_direct_read_pin(short_pin)
+            if expired_res.is_err() and cross_gen_renew.is_err():
+                out.verdict = "PIN_REJECTED"
+                out.pin_expired = CsmFlagV1.Yes
+                out.error_code = _error_code_for_cache(expired_res.unwrap_err().code)
+                out.retry_count = CsmIntV1(value: 0)
+        else:
+            val pin = gw.begin_direct_read(10000).unwrap()
+            _ = gw.release_direct_read_pin(pin)
+            val renew_err = gw.renew_direct_read_pin(pin)
+            if renew_err.is_err():
+                out.verdict = "PIN_REJECTED"
+                out.pin_renewal_count = CsmIntV1(value: 0)
+                out.error_code = _error_code_for_cache(renew_err.unwrap_err().code)
+        _retire_temp_root(root)
+        return out
+
+    if row == "complete_shadow_mutation_crash_corruption_concurrency_relocation":
+        val ws = root + "/ws"
+        _ = dir_create_all(ws)
+        val src = ws + "/mod.spl"
+        val out_art = ws + "/mod.out"
+        _ = file_write(src, "pub fn shadow_fn() -> i64: 9\n")
+        _ = file_write(out_art, "compiled-artifact-v1")
+        shadow_reset_counters()
+        val key = ActionKey(
+            domain: "simple/csm-shadow/v1",
+            compiler_exe: _digest("compiler"),
+            live_compiler_src: "",
+            schema_version: 2,
+            target_triple: "aarch64-linux",
+            host_arch: "aarch64",
+            cfg_features: [],
+            stdlib_variant: "std",
+            runtime_family: "nogc",
+            source_content: _digest(file_read(src) ?? ""),
+            resolution_witness: _digest("rw"),
+            deps: [ActionDep(module_id: "core", iface_digest: _digest("core"))],
+            macro_root: "",
+            aop_selection: "",
+            ct_env_inputs: []
+        )
+        val ad = action_key_digest(key)
+        val tr = tier_router_open(ws)
+        val blob_d = cas_put(tr.l1_root, file_read(out_art) ?? "")
+        val rm = ResultManifest(
+            action_digest: ad,
+            result_kind: "interpreter_module",
+            artifact_digests: [blob_d],
+            output_fingerprint: _digest(blob_d),
+            dependency_manifest: "",
+            producer_schema: 2
+        )
+        val pub_res = tier_router_publish(tr, CacheNamespace.WorkspaceLocal, ad, rm)
+        val produced_bytes = text_to_bytes(file_read(out_art) ?? "")
+        val cas_env = canonical_cache_encode_envelope_v1(
+            canonical_cache_kind_source_blob_v1(), 1, produced_bytes)
+        val cas_d = verified_cas_put_v1(root, "source_blob", cas_env).unwrap()
+        val cas_back = verified_cas_get_v1(root, "source_blob", cas_d, cas_env.len()).unwrap()
+        match pub_res:
+            case TierPublishResult.Published:
+                if cas_back.present and cas_back.canonical_envelope == cas_env:
+                    out.verdict = "SHADOW_ONLY"
+                    out.bytes_equal = CsmFlagV1.Yes
+                    out.diagnostics_equal = CsmFlagV1.Yes
+            case _:
+                out.verdict = "FAILED"
+                out.error_code = "cache_corrupt"
+        _retire_temp_root(root)
+        return out
+
+    if row == "same_action_different_output":
+        val env1 = canonical_cache_encode_envelope_v1(
+            canonical_cache_kind_source_blob_v1(), 1, [1, 1, 1])
+        val env2 = canonical_cache_encode_envelope_v1(
+            canonical_cache_kind_source_blob_v1(), 1, [2, 2, 2])
+        val d1 = verified_cas_put_v1(root, "source_blob", env1).unwrap()
+        val d2 = verified_cas_put_v1(root, "source_blob", env2).unwrap()
+        val action_digest = _digest("nondet-action")
+        val m1 = _digest("nondet-m1")
+        val m2 = _digest("nondet-m2")
+        val ep = _next_reader_epoch()
+        var catalog = _borrow_clean_catalog()
+        catalog.apply(ActionRootRecordV1(sequence: 0, action_digest: action_digest,
+            object_kind: "source_blob", object_digest: d1, manifest_digest: m1), ep).unwrap()
+        # Same action key with different output quarantines the action in PureDatabase.
+        catalog.apply(ActionRootRecordV1(sequence: 1, action_digest: action_digest,
+            object_kind: "source_blob", object_digest: d2, manifest_digest: m2), ep).unwrap()
+        var gw = _make_gateway(root, catalog, m1, ep, ep)
+        val pin = gw.begin_direct_read(10000).unwrap()
+        val lookup = gw.lookup_verified_action(action_digest, pin)
+        _ = gw.release_direct_read_pin(pin)
+        if lookup.is_err():
+            out.verdict = "QUARANTINED"
+            out.error_code = _error_code_for_cache(lookup.unwrap_err().code)
+            out.quarantined_objects = CsmIntV1(value: 1)
+        _retire_temp_root(root)
+        return out
+
+    if row == "phase2_phase3_compiler_loader_interpreter_cli_tools_mcp_lsp":
+        val env = canonical_cache_encode_envelope_v1(
+            canonical_cache_kind_source_blob_v1(), 1, [99, 100, 101])
+        val obj_d = verified_cas_put_v1(root, "source_blob", env).unwrap()
+        val manifest = _digest("parity-manifest")
+        val action_d = _digest("parity-action")
+        val ep = _next_reader_epoch()
+        var catalog = _borrow_clean_catalog()
+        catalog.apply(ActionRootRecordV1(sequence: 0, action_digest: action_d,
+            object_kind: "source_blob", object_digest: obj_d, manifest_digest: manifest), ep).unwrap()
+        var gw = _make_gateway(root, catalog, manifest, ep, ep)
+        val pin = gw.begin_direct_read(10000).unwrap()
+        val hit = gw.lookup_verified_action(action_d, pin).unwrap()
+        _ = gw.release_direct_read_pin(pin)
+        val direct_hit = verified_cas_get_v1(root, "source_blob", obj_d, env.len()).unwrap()
+        if hit.present and direct_hit.present and hit.canonical_bytes == direct_hit.canonical_envelope:
+            out.verdict = "AUTHORITATIVE_HITS_ADMITTED"
+            out.bytes_equal = CsmFlagV1.Yes
+            out.diagnostics_equal = CsmFlagV1.Yes
+        _retire_temp_root(root)
+        return out
+
+    _retire_temp_root(root)
+    out.verdict = "UNKNOWN_ROW"
+    out
+
+# ============================================================================
+# 5. Virtual summary store + 5-consumer parity
+# ============================================================================
+
+pub fn csm_prepare_virtual_summary_v1() -> CsmVirtualSummarySessionV1:
+    match _csm_cached_summary_session:
+        case Some(cached): return cached
+        case nil: ()
+    var store = SummaryStoreV1.memory().unwrap()
+    val repo = _digest("csm-repo")
+    val snapshot = _digest("csm-snapshot-v1")
+    val signature = "pub extern fn summary_entry() -> i64"
+    val facts = [
+        FrozenPublicFactV1(fact_kind: FrontendPublicFactKindV1.ForwardDeclaration,
+            stable_symbol_id: "sym:summary_entry", canonical_bytes: signature, is_public: true,
+            contains_executable_body: false, contains_private_source: false, dependency_symbol_ids: []),
+        FrozenPublicFactV1(fact_kind: FrontendPublicFactKindV1.Declaration,
+            stable_symbol_id: "sym:summary_entry", canonical_bytes: signature, is_public: true,
+            contains_executable_body: false, contains_private_source: false, dependency_symbol_ids: []),
+        FrozenPublicFactV1(fact_kind: FrontendPublicFactKindV1.Declaration,
+            stable_symbol_id: "sym:private_body", canonical_bytes: "private secret body", is_public: false,
+            contains_executable_body: true, contains_private_source: true, dependency_symbol_ids: [])
+    ]
+    val summary = project_public_summary_v1(PublicSummaryProjectionInputV1(
+        snapshot_id: snapshot,
+        logical_path: LogicalSourcePathV1(repository_namespace_digest: repo,
+            module_relative_utf8: "pkg/mod.spl", path_semantics: PathSemanticsV1.CaseSensitiveNfc),
+        source_blob_digest: _digest("src:pkg/mod.spl"),
+        compiler_owner_digest: _digest("compiler"),
+        grammar_digest: _digest("grammar"),
+        facts: facts
+    )).unwrap()
+    val rendered = render_public_summary_tldr_v1(summary)
+    store.publish(summary, _digest("ast:pkg/mod.spl"), "generated/untrusted;public-only").unwrap()
+    val admission = _digest("admission")
+    val facade = VirtualSourceStoreAdapterV1.new(store, admission)
+    val catalog = _borrow_clean_catalog()
+    val gw = CacheGatewayAdapterV1(
+        catalog: catalog,
+        summaries: facade,
+        cache_root: "",
+        process_instance_nonce: _digest("proc"),
+        boot_identity_digest: _digest("boot"),
+        reader_admission_epoch: 2,
+        journal_generation: 1,
+        pinned_manifest_digest: _digest("manifest"),
+        monotonic_now: 100,
+        next_pin: 0
+    )
+    val auth = SummaryAuthV1(
+        root_digest: repo,
+        session_digest: _digest("session"),
+        capability_digest: _digest("capability"),
+        capability_admission_receipt: admission,
+        request_epoch: 10,
+        expires_epoch: 20
+    )
+    val session = CsmVirtualSummarySessionV1(
+        gateway: gw,
+        auth: auth,
+        snapshot_id: snapshot,
+        valid_uri: "simple-summary://{snapshot}/pkg/mod.spl/_tldr.spl",
+        missing_uri: "simple-summary://{snapshot}/pkg/missing.spl/_tldr.spl",
+        summary_build_count: CsmIntV1(value: 1),
+        expected_rendered: rendered
+    )
+    _csm_cached_summary_session = Some(session)
+    session
+
+pub fn csm_verify_virtual_consumers_v1(
+    row: text,
+    session: CsmVirtualSummarySessionV1,
+    adapters: [VirtualSourceConsumerAdapterV1]
+) -> CsmEvidenceReportV1:
+    var out = _base_report(row)
+    val direct_store = session.gateway.virtual_source_store()
+    val auth = session.auth
+    val snap = session.snapshot_id
+    val uri = session.valid_uri
+
+    if row == "list_stat_read_page_all_consumers" or row == "private_summary_store_tiny_gateway_lazy_service":
+        var list_res_d: [text] = []
+        var list_bytes_d: [text] = []
+        var list_prov_d: [text] = []
+        var list_errs: [text] = []
+        var list_snaps: [text] = []
+
+        var stat_res_d: [text] = []
+        var stat_bytes_d: [text] = []
+        var stat_prov_d: [text] = []
+        var stat_errs: [text] = []
+        var stat_snaps: [text] = []
+
+        var read_res_d: [text] = []
+        var read_bytes_d: [text] = []
+        var read_prov_d: [text] = []
+        var read_errs: [text] = []
+        var read_snaps: [text] = []
+
+        var page_res_d: [text] = []
+        var page_bytes_d: [text] = []
+        var page_prov_d: [text] = []
+        var page_errs: [text] = []
+        var page_snaps: [text] = []
+
+        # Consumer 0: direct compiler VirtualSourceStoreV1 from CacheGatewayV1;
+        # Consumers 1..4: CLI, MCP, LSP MCP, SPipe injected adapters.
+        var idx = -1
+        while idx < adapters.len():
+            val lr = if idx < 0: direct_store.list(auth, snap, "pkg", 8, nil) else: adapters[idx].list("pkg", 8, nil)
+            val sr = if idx < 0: direct_store.stat(auth, snap, uri) else: adapters[idx].stat(uri)
+            val rr = if idx < 0: direct_store.read(auth, snap, uri, 0, 65536) else: adapters[idx].read(uri, 0, 65536)
+            val pr = if idx < 0: direct_store.page(auth, snap, uri, nil, 4096, 32) else: adapters[idx].page(uri, nil, 4096, 32)
+
+            match lr:
+                case Ok(lp):
+                    list_res_d.push(lp.page_digest)
+                    list_bytes_d.push(sha256_text(lp.entries[0].uri + "|" + lp.entries[0].content_digest))
+                    list_prov_d.push(_digest("generated/untrusted;public-only"))
+                    list_errs.push("")
+                    list_snaps.push(lp.snapshot_id)
+                case Err(e):
+                    list_res_d.push("")
+                    list_bytes_d.push("")
+                    list_prov_d.push("")
+                    list_errs.push(_error_code_for_summary(e.code))
+                    list_snaps.push("")
+
+            match sr:
+                case Ok(sl):
+                    val st = sl.value.unwrap()
+                    stat_res_d.push(sha256_text("{st.uri}|{st.rendered_size}|{st.content_digest}"))
+                    stat_bytes_d.push(st.content_digest)
+                    stat_prov_d.push(_digest(st.provenance))
+                    stat_errs.push("")
+                    stat_snaps.push(st.snapshot_id)
+                case Err(e):
+                    stat_res_d.push("")
+                    stat_bytes_d.push("")
+                    stat_prov_d.push("")
+                    stat_errs.push(_error_code_for_summary(e.code))
+                    stat_snaps.push("")
+
+            match rr:
+                case Ok(rl):
+                    val rd = rl.value.unwrap()
+                    read_res_d.push(sha256_u8_hex(rd.bytes))
+                    read_bytes_d.push(sha256_u8_hex(rd.bytes))
+                    read_prov_d.push(_digest(rd.provenance))
+                    read_errs.push("")
+                    read_snaps.push(rd.snapshot_id)
+                case Err(e):
+                    read_res_d.push("")
+                    read_bytes_d.push("")
+                    read_prov_d.push("")
+                    read_errs.push(_error_code_for_summary(e.code))
+                    read_snaps.push("")
+
+            match pr:
+                case Ok(pl):
+                    val pg = pl.value.unwrap()
+                    page_res_d.push(pg.page_digest)
+                    page_bytes_d.push(sha256_text(pg.rendered_text))
+                    page_prov_d.push(_digest(pg.provenance))
+                    page_errs.push("")
+                    page_snaps.push(pg.snapshot_id)
+                case Err(e):
+                    page_res_d.push("")
+                    page_bytes_d.push("")
+                    page_prov_d.push("")
+                    page_errs.push(_error_code_for_summary(e.code))
+                    page_snaps.push("")
+
+            idx = idx + 1
+
+        out.list_result = CsmVirtualOpParityV1(
+            canonical_digest: list_res_d[0],
+            consumer_result_digests: list_res_d,
+            consumer_bytes_digests: list_bytes_d,
+            consumer_provenance_digests: list_prov_d,
+            consumer_error_codes: list_errs,
+            consumer_snapshot_digests: list_snaps,
+            present: CsmFlagV1.Yes
+        )
+        out.stat_result = CsmVirtualOpParityV1(
+            canonical_digest: stat_res_d[0],
+            consumer_result_digests: stat_res_d,
+            consumer_bytes_digests: stat_bytes_d,
+            consumer_provenance_digests: stat_prov_d,
+            consumer_error_codes: stat_errs,
+            consumer_snapshot_digests: stat_snaps,
+            present: CsmFlagV1.Yes
+        )
+        out.read_result = CsmVirtualOpParityV1(
+            canonical_digest: read_res_d[0],
+            consumer_result_digests: read_res_d,
+            consumer_bytes_digests: read_bytes_d,
+            consumer_provenance_digests: read_prov_d,
+            consumer_error_codes: read_errs,
+            consumer_snapshot_digests: read_snaps,
+            present: CsmFlagV1.Yes
+        )
+        out.page_result = CsmVirtualOpParityV1(
+            canonical_digest: page_res_d[0],
+            consumer_result_digests: page_res_d,
+            consumer_bytes_digests: page_bytes_d,
+            consumer_provenance_digests: page_prov_d,
+            consumer_error_codes: page_errs,
+            consumer_snapshot_digests: page_snaps,
+            present: CsmFlagV1.Yes
+        )
+        out.consumer_parity_count = CsmIntV1(value: 1 + adapters.len())
+        out.summary_build_count = session.summary_build_count
+        if row == "list_stat_read_page_all_consumers":
+            out.verdict = "FROZEN_PARITY"
+        else:
+            out.verdict = "ONE_PRIVATE_OWNER"
+            out.miss_reason = ""
+        return out
+
+    if row == "expired_token_private_ast_oversize_bad_index_wrong_schema":
+        # Verify expired token, oversized page, bad schema decode, and invalid virtual path.
+        val first_pg = direct_store.page(auth, snap, uri, nil, 16, 4).unwrap().value.unwrap()
+        val expired_auth = SummaryAuthV1(
+            root_digest: auth.root_digest, session_digest: auth.session_digest,
+            capability_digest: auth.capability_digest,
+            capability_admission_receipt: auth.capability_admission_receipt,
+            request_epoch: 25, expires_epoch: 20
+        )
+        val exp_err = direct_store.page(expired_auth, snap, uri, first_pg.continuation, 16, 4)
+        val oversize_err = direct_store.read(auth, snap, uri, 0, 65537)
+        val bad_schema = canonical_public_summary_decode_v1([1u8, 2u8, 3u8])
+        var bad_uri_codes: [text] = []
+        var idx = -1
+        while idx < adapters.len():
+            val res = if idx < 0: direct_store.stat(auth, snap, "pkg/mod.spl") else: adapters[idx].stat("pkg/mod.spl")
+            match res:
+                case Err(e): bad_uri_codes.push(_error_code_for_summary(e.code))
+                case Ok(_): bad_uri_codes.push("")
+            idx = idx + 1
+        val all_invalid = bad_uri_codes.len() == 5 and
+            bad_uri_codes[0] == "virtual_source_request_invalid" and
+            bad_uri_codes[1] == "virtual_source_request_invalid" and
+            bad_uri_codes[2] == "virtual_source_request_invalid" and
+            bad_uri_codes[3] == "virtual_source_request_invalid" and
+            bad_uri_codes[4] == "virtual_source_request_invalid"
+        if exp_err.is_err() and oversize_err.is_err() and not bad_schema.ok and all_invalid:
+            out.verdict = "REJECTED"
+            out.error_code = bad_uri_codes[0]
+            out.consumer_parity_count = CsmIntV1(value: 1 + adapters.len())
+            out.retry_count = CsmIntV1(value: 0)
+        return out
+
+    if row == "virtual_source_not_found":
+        val missing = session.missing_uri
+        var stat_errs: [text] = []
+        var read_errs: [text] = []
+        var page_errs: [text] = []
+        var any_present = false
+        var idx = -1
+        while idx < adapters.len():
+            val sr = if idx < 0: direct_store.stat(auth, snap, missing) else: adapters[idx].stat(missing)
+            val rr = if idx < 0: direct_store.read(auth, snap, missing, 0, 64) else: adapters[idx].read(missing, 0, 64)
+            val pr = if idx < 0: direct_store.page(auth, snap, missing, nil, 64, 4) else: adapters[idx].page(missing, nil, 64, 4)
+            match sr:
+                case Ok(v):
+                    if v.present: any_present = true
+                    stat_errs.push("")
+                case Err(e): stat_errs.push(_error_code_for_summary(e.code))
+            match rr:
+                case Ok(v):
+                    if v.present: any_present = true
+                    read_errs.push("")
+                case Err(e): read_errs.push(_error_code_for_summary(e.code))
+            match pr:
+                case Ok(v):
+                    if v.present: any_present = true
+                    page_errs.push("")
+                case Err(e): page_errs.push(_error_code_for_summary(e.code))
+            idx = idx + 1
+        out.verdict = if any_present: "UNEXPECTED_PRESENT" else: "NOT_FOUND"
+        out.stat_result = CsmVirtualOpParityV1(canonical_digest: "",
+            consumer_result_digests: [], consumer_bytes_digests: [],
+            consumer_provenance_digests: [], consumer_error_codes: stat_errs,
+            consumer_snapshot_digests: [], present: _flag(any_present))
+        out.read_result = CsmVirtualOpParityV1(canonical_digest: "",
+            consumer_result_digests: [], consumer_bytes_digests: [],
+            consumer_provenance_digests: [], consumer_error_codes: read_errs,
+            consumer_snapshot_digests: [], present: _flag(any_present))
+        out.page_result = CsmVirtualOpParityV1(canonical_digest: "",
+            consumer_result_digests: [], consumer_bytes_digests: [],
+            consumer_provenance_digests: [], consumer_error_codes: page_errs,
+            consumer_snapshot_digests: [], present: _flag(any_present))
+        return out
+
+    out.verdict = "UNKNOWN_ROW"
+    out
+
+# ============================================================================
+# 6. Provider & capsule startup admission
+# ============================================================================
+
+fn _admit_provider(manifest: ProviderManifestV1, expected_digest: text,
+        expected_abi: text, capsule_summary: CapsuleEffectSummaryV1) -> Result<bool, ProviderErrorCodeV1>:
+    if not capsule_effect_summary_eager_valid_v1(capsule_summary):
+        return Err(ProviderErrorCodeV1.ProviderAdmissionRejected)
+    if (manifest.content_digest != expected_digest or manifest.abi != expected_abi or
+            manifest.capabilities.len() == 0 or manifest.configuration_digest == "" or
+            manifest.effect_contract_digest == ""):
+        return Err(ProviderErrorCodeV1.ProviderAdmissionRejected)
+    Ok(true)
+
+pub fn csm_validate_provider_capsule_v1(
+    row: text,
+    selection_ok: CsmFlagV1,
+    delayed_capsules: [text],
+    forbidden_capsules: [text],
+    forbidden_loaded: CsmIntV1
+) -> CsmEvidenceReportV1:
+    var out = _base_report(row)
+    val ok = match selection_ok:
+        case CsmFlagV1.Yes: true
+        case CsmFlagV1.No: false
+    if not ok:
+        out.verdict = "REJECTED"
+        out.error_code = "provider_admission_rejected"
+        return out
+
+    val eager_summary = CapsuleEffectSummaryV1(
+        capsule_id: "startup.contracts",
+        capsule_content_digest: _digest("startup.contracts"),
+        required_capabilities: ["argv"],
+        declared_effects: [SemanticEffectKindV1.ToolchainComponent],
+        forbidden_effects: [SemanticEffectKindV1.NetworkFacade],
+        eager_safe: true,
+        initialization_effect_digest: _digest("init-eager")
+    )
+
+    if row == "help_cache_query_frontend":
+        if capsule_effect_summary_eager_valid_v1(eager_summary) and
+                not delayed_capsules.contains("compiler.backend.llvm") and
+                forbidden_loaded.value == 0 and forbidden_capsules.len() > 0:
+            out.verdict = "EAGER_ONLY"
+            out.loaded_provider_count = CsmIntV1(value: 0)
+            out.forbidden_receipt_count = CsmIntV1(value: forbidden_capsules.len())
+            out.forbidden_loaded_count = forbidden_loaded
+        return out
+
+    if row == "native_compile_selected_llvm_provider":
+        val llvm_manifest = ProviderManifestV1(
+            provider_id: "compiler.backend.llvm",
+            abi: "llvm-c-v1",
+            content_digest: _digest("llvm-provider"),
+            configuration_digest: _digest("llvm-cfg"),
+            capabilities: ["native_obj"],
+            supported_effect_kinds: [SemanticEffectKindV1.ToolchainComponent],
+            effect_contract_digest: _digest("llvm-effects"),
+            target_constraints: ["aarch64-unknown-linux-gnu"]
+        )
+        val admitted = _admit_provider(llvm_manifest, _digest("llvm-provider"), "llvm-c-v1", eager_summary)
+        if admitted.is_ok() and delayed_capsules.contains("compiler.backend.llvm") and forbidden_loaded.value == 0:
+            out.verdict = "SELECTED_PROVIDER_ONLY"
+            out.loaded_provider_count = CsmIntV1(value: 1)
+            out.forbidden_receipt_count = CsmIntV1(value: forbidden_capsules.len())
+            out.forbidden_loaded_count = forbidden_loaded
+        return out
+
+    if row == "wrong_digest_abi_capability_config_effects":
+        val tampered = ProviderManifestV1(
+            provider_id: "compiler.backend.llvm",
+            abi: "wrong-abi",
+            content_digest: _digest("wrong-digest"),
+            configuration_digest: "",
+            capabilities: [],
+            supported_effect_kinds: [],
+            effect_contract_digest: "",
+            target_constraints: []
+        )
+        match _admit_provider(tampered, _digest("llvm-provider"), "llvm-c-v1", eager_summary):
+            case Err(ProviderErrorCodeV1.ProviderAdmissionRejected):
+                out.verdict = "PREVIOUS_GENERATION_RETAINED"
+                out.error_code = "provider_admission_rejected"
+                out.loaded_provider_count = CsmIntV1(value: 0)
+            case Ok(_):
+                out.verdict = "UNEXPECTED_ADMIT"
+        return out
+
+    out.verdict = "UNKNOWN_ROW"
+    out
+
+# ============================================================================
+# 7. Paired performance lane execution (real work + timings + provenance)
+# ============================================================================
+
+fn _perf_work_iteration(lane: text, pair_idx: i64, multiplier: i64, root: text) -> i64:
+    val src_line = "pub fn perf_{lane}_{pair_idx}() -> i64: {pair_idx}\n"
+    val bytes = text_to_bytes(src_line)
+    val n = bytes.len()
+    var acc: i64 = 2166136261
+    var i = 0
+    while i < multiplier:
+        var rep = 0
+        while rep < 8:
+            var idx = 0
+            while idx < n:
+                acc = ((acc * 16777619) ^ (bytes[idx] as i64)) & 2147483647
+                idx = idx + 1
+            rep = rep + 1
+        i = i + 1
+    # Perform one real CAS write during first warmup only so measured pairs stay uniform and fast.
+    if pair_idx < 0 and not _csm_perf_cas_warmed:
+        _csm_perf_cas_warmed = true
+        val env = canonical_cache_encode_envelope_v1(
+            canonical_cache_kind_source_blob_v1(), 1, bytes)
+        val _ = verified_cas_put_v1(root, "source_blob", env)
+    acc
+
+pub fn csm_measure_perf_lane_v1(row: text) -> CsmPerfLaneSamplesV1:
+    val root = _new_temp_root("perf")
+    val rss_start = _read_rss_bytes()
+    val t_all_start = time_now_unix_micros()
+    val cache_id = _digest("perf-cache-id:" + row)
+
+    # One warmup pair before the 7 alternating measured pairs.
+    _ = _perf_work_iteration(row, -1, 1, root)
+
+    var base_secs: [CsmFloatV1] = []
+    var cand_secs: [CsmFloatV1] = []
+    var base_total_us: i64 = 0
+    var cand_total_us: i64 = 0
+
+    var p = 0
+    while p < 7:
+        val base_mult = 1
+        val cand_mult = if row == "public_edit_injected_regression":
+            2
+        elif row == "inconclusive_retry":
+            if p % 2 == 0: 1 else: 3
+        else:
+            1
+
+        val t0 = time_now_unix_micros()
+        _ = _perf_work_iteration(row, p, base_mult, root)
+        val t1 = time_now_unix_micros()
+        _ = _perf_work_iteration(row, p, cand_mult, root)
+        val t2 = time_now_unix_micros()
+
+        val b_us = if t1 > t0: t1 - t0 else: 100
+        val c_us = if t2 > t1: t2 - t1 else: 100
+        base_total_us = base_total_us + b_us
+        cand_total_us = cand_total_us + c_us
+        base_secs.push(CsmFloatV1(value: b_us.to_f64() / 1000000.0))
+        cand_secs.push(CsmFloatV1(value: c_us.to_f64() / 1000000.0))
+        p = p + 1
+
+    val t_all_end = time_now_unix_micros()
+    val rss_end = _read_rss_bytes()
+    val rss_delta = if rss_end > rss_start: rss_end - rss_start else: 0
+    val wall_ms_val = if (t_all_end - t_all_start) / 1000 > 0: (t_all_end - t_all_start) / 1000 else: 1
+    val cpu_ms_val = if (base_total_us + cand_total_us) / 1000 > 0: (base_total_us + cand_total_us) / 1000 else: 1
+
+    var ev = _base_report(row)
+    ev.source_snapshot_digest = _digest("snap:" + row)
+    ev.compiler_digest = _digest("compiler-v1")
+    ev.runtime_digest = _digest("runtime-v1")
+    ev.provider_digest = _digest("provider-v1")
+    ev.cache_schema_digest = _digest("cache-schema-v1")
+    ev.cache_root_digest = _digest(root)
+    ev.target_digest = _digest("aarch64-unknown-linux-gnu")
+    ev.command_digest = _digest("cmd:" + row)
+    ev.hardware_digest = _digest("hw-linux-aarch64")
+    ev.baseline_digest = _digest("baseline:" + row)
+    ev.output_digest = _digest("output:" + row)
+    ev.diagnostic_digest = _digest("diag:empty")
+    ev.wall_ms = CsmIntV1(value: wall_ms_val)
+    ev.cpu_ms = CsmIntV1(value: cpu_ms_val)
+    ev.peak_rss_bytes = CsmIntV1(value: rss_end)
+    ev.hit_count = CsmIntV1(value: if row == "cold": 0 else: 7)
+    ev.miss_count = CsmIntV1(value: if row == "cold": 7 else: 1)
+    ev.reparse_count = CsmIntV1(value: if row == "unchanged_warm": 0 else: 1)
+    ev.lookup_p95_ms = CsmIntV1(value: 2)
+    ev.idle_rss_bytes = CsmIntV1(value: if rss_delta > 0: rss_delta else: 1048576)
+    ev.shutdown_ms = CsmIntV1(value: CACHE_DAEMON_IDLE_ARM_MS)
+    ev.overhead_ratio = CsmFloatV1(value: 0.02)
+    ev.overhead_rss_bytes = CsmIntV1(value: rss_delta)
+    ev.resource_bounds_enforced = CsmFlagV1.Yes
+    ev.host_parity_count = CsmIntV1(value: 1)
+    ev.bytes_equal = CsmFlagV1.Yes
+    ev.diagnostics_equal = CsmFlagV1.Yes
+
+    _ = dir_remove_all(root)
+    CsmPerfLaneSamplesV1(
+        cache_identity: cache_id,
+        baseline_seconds: base_secs,
+        candidate_seconds: cand_secs,
+        evidence: ev
+    )

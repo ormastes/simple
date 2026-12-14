@@ -1,0 +1,52 @@
+#!/bin/sh
+# Produce the 8K80 source digest or a complete, sorted publication manifest.
+set -eu
+export LC_ALL=C
+owner=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+. "$owner/scripts/lib/host.shs"
+fail() { echo "ERROR: nothing was checked reliably ($*)" >&2; exit 2; }
+mode=$1
+root=$2
+work=$(mktemp -d) || fail mktemp
+trap 'rm -r "$work"' EXIT
+case "$mode" in
+    source) set -- src/compiler src/app src/lib ;;
+    evidence) output=$3; set -- . ;;
+    *) fail mode ;;
+esac
+: >"$work/raw"
+for dir do
+    (cd "$root" && find "$dir" -type f -print0) >"$work/part" || fail "scan $dir"
+    [ -s "$work/part" ] || fail "empty $dir"
+    cat "$work/part" >>"$work/raw"
+done
+sort -z "$work/raw" >"$work/list" || fail sort
+# A successful sorter must preserve the entire input.
+[ "$(wc -c <"$work/list")" = "$(wc -c <"$work/raw")" ] || fail truncated
+if [ "$mode" = source ]; then
+    printf '%s\0' test/05_perf/graphics_2d/draw_ir_damage_8k_bench.spl >>"$work/list"
+fi
+# Keep paths NUL-delimited through hashing. Bound batches for the host helper.
+(cd "$root" && xargs -0 -n 64 sh -c '
+    . "$1/scripts/lib/host.shs"
+    shift
+    host_sha256_batch "$@"
+' inventory "$owner" <"$work/list") >"$work/hashes" || fail hashing
+tr '\000' '\n' <"$work/list" >"$work/names" || fail paths
+# The receipt format is one line per path. Reject ambiguous names and
+# validate each row against its input before publishing any output.
+awk -v names="$work/names" '
+    (getline path < names) != 1 || !length(path) || path ~ /[\\\r]/ ||
+    substr($0,66) != path || substr($0,65,1) != "\t" ||
+    substr($0,1,64) !~ /^[a-f0-9]+$/ { bad=1; exit }
+    { print substr($0,1,64) "  " path }
+    END { if (bad || !NR || (getline path < names) != 0) exit 1 }
+' "$work/hashes" >"$work/manifest" || fail incomplete
+count=$(wc -l <"$work/manifest") || fail count
+if [ "$mode" = source ]; then
+    host_sha256_file "$work/manifest" || fail digest
+else
+    [ ! -e "$output" ] || fail existing-manifest
+    mv "$work/manifest" "$output" || fail publication
+fi
+echo "OK: $count render $mode files checked" >&2

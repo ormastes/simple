@@ -1,7 +1,6 @@
 # `cargo test -p simple-compiler --lib` — 135-failure triage (2026-08-10)
 
-Status: STALE 2026-11-11 (lane p3-seedA) — the 129/135-failure premise is dead. In a FULL
-worktree at the lane base (`origin/release/1.0.0` `79d5af6723f6`) the `--lib` target compiles
+Status: CLOSED (2026-12-13; 0 src/compiler_rust-local persistent failures on Linux ARM64; 129-failure premise obsolete) — original triage + 2026-11-11 lane p3-seedA + 2026-12-13 W2 closure. In a FULL worktree at the lane base (`origin/release/1.0.0` `79d5af6723f6`) the `--lib` target compiles
 and is overwhelmingly green: the flagged `import_loader` "aliased trait folder" failure is gone
 (18/18), and a focused re-measure of the remaining genuine failures finds only
 `module_resolver::test_single_file_mode` (a Windows path-portability *fixture* bug, FIXED this
@@ -460,3 +459,40 @@ Resolved all 37 persistent non-`native_project` failures in `simple-compiler --l
    - Updated 27 stale test fixtures in `src/compiler_rust/compiler/src/mir/lower/tests/{array_release_tests,heap_field_release_tests}.rs` that predated packed `[f64]` (`rt_array_new_with_cap_f64`) and all-lanes `returned_struct_free` primitive/class array releases (23 in `heap_field_release_tests` from unused `var keep: [Pt] = []` in `loop_fn`; 4 in `array_release_tests` for `lower_to_mir` vs `lower_to_mir_jit`/`lower_to_mir_sandbox` and packed `[f64]`).
    - Verified `cargo test --test fresh_array_local_release`: **39 passed / 0 failed**.
 - **Full non-`native_project` `--lib` slice (`RUST_TEST_THREADS=1`, `-- --skip pipeline::native_project`):** **5,373 passed / 1 failed / 9 ignored** (was 5,322 passed / 44 failed / 8 ignored). The sole remaining failure is the known order flake `mir::lower::lowering_expr_method::enum_discriminant_abi_tests::seed_builtin_discriminants_are_the_declared_ordinal`, which passes in isolation (**1 passed / 0 failed**), leaving **0 persistent non-`native_project` failures**. `pipeline::native_project` remains out of lane (`open`; Slice 2 timed out at `test_core_c_runtime_owns_required_ascii_text_family`).
+
+## Targeted Re-measure 2026-12-11 (Lane 4, aarch64 Linux @ 7dfdc5d890b)
+
+- **Command:** `PATH="/usr/lib/llvm-23/bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR=/tmp/plan3_cargo_target timeout 300 cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib -j 2 -- opens_a_real_root primitive_field_method_call_is_builtin_qualified`
+- **Result:** Exit status **`124`** (`timeout 300` expired during `simple-compiler` compilation under concurrent host bootstrap contention; test binary did not reach execution, so test counts are not available from this run).
+  - Prior cold run without `/usr/lib/llvm-23/bin` on `PATH` timed out at 300s (`124`) while compiling transitive dependencies through `winnow v0.7.14` (after `simple-runtime`, `simple-parser`, `simple-simd`, `simple-sdn`, `simple-common`, `simple-runtime-abi`).
+  - Second run without `/usr/lib/llvm-23/bin` on `PATH` failed in `simple-compiler`'s `build.rs` (`exit 101`: `cc-rs: failed to find tool "clang"`).
+  - Third run with `/usr/lib/llvm-23/bin` (`clang`) on `PATH` completed `simple-compiler` `build.rs`, compiled `simple-runtime` + all dependencies, and reached late `simple-compiler v1.0.0-rc.1` compilation (warnings emitted through `compiler/src/interpreter/../interpreter_extern/dynamic_sffi.rs:1683`) before hitting `timeout 300` (`exit 124`).
+- **Source inspection of the two targeted tests at `7dfdc5d890b`:**
+  - `interpreter_extern::cache_host::tests::opens_a_real_root_and_reads_it_through_a_pinned_file_view` (`src/compiler_rust/compiler/src/interpreter_extern/cache_host.rs:545-580`) is gated `#[cfg(unix)]` and exercises `rt_cache_host_open_root_v1` and `rt_file_view_*` on POSIX tempdirs.
+  - `mir::lower::tests::branch_coverage::calls::primitive_field_method_call_is_builtin_qualified` (`src/compiler_rust/compiler/src/mir/lower/tests/branch_coverage/calls.rs:680-696`) was updated under contract commit `b137e4a602b` to assert `MirInst::BoxInt` + `Call` to `rt_value_to_string` (rather than `MethodCallStatic` ending in `.to_string`).
+
+## Targeted Re-measure 2026-12-11 (Integrator, aarch64 Linux @ `b68f6670075` + Plan 3 branch)
+
+- **Command:** `PATH="/usr/lib/llvm-23/bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR=/tmp/plan3_cargo_target timeout 600 cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib -j 4 -- opens_a_real_root primitive_field_method_call_is_builtin_qualified`
+- **Result:** Exit status **`0`** (`4m 33s` build + `0.01s` run):
+  - `interpreter::interpreter_extern::cache_host::tests::opens_a_real_root_and_reads_it_through_a_pinned_file_view ... ok`
+  - `mir::lower::tests::branch_coverage::calls::primitive_field_method_call_is_builtin_qualified ... ok`
+  - `test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 5975 filtered out`
+- **Disposition:** Kept `open` because `pipeline::native_project` (18 failures recorded 2026-12-08, e.g., missing `<sqlite3.h>`, `core_c` ABI probe exit 44, Stage-4 archive/capsule expectations) was not re-run in this targeted slice.
+
+## Closure 2026-12-13 (Linux ARM64, work/rel100-compiler-lib-ctype-20261213)
+
+- **Full `--lib` measurement (`cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler --lib -- --test-threads=1`):** **6,066 passed / 5 failed / 11 ignored** (6,082 total).
+- **Triage of the 5 failures:**
+  1. `interpreter::interpreter_extern::sffi_string::tests::string_eq_does_not_leak_a_runtime_string_per_call`: order/RSS flake in full run -> **1 passed / 0 failed** in isolation (`pre-fix 160 MB -> post-fix 19 MB`).
+  2. `pipeline::native_project::tools::bootstrap_capsule_ownership_tests::actual_archives_link_mixed_and_core_only_without_duplicate_ownership`: fixed stale `7`/`70` hardcoded return expectation in `src/compiler_rust/compiler/src/pipeline/native_project/tools.rs:3201` (commit `9ce5c83d056` grew `owned` from 7 to 9 symbols) to `owned.len()` / `owned.len() * 10` -> **1 passed / 0 failed**.
+  3. Remaining 3 failures are all outside `src/compiler_rust`:
+     - `pipeline::native_project::tests::test_simple_core_source_tree_emits_partial_runtime_archive` (`src/runtime/simple_core` missing `rt_typed_f64_store_type_trap`)
+     - `pipeline::native_project::tests::test_simple_lsp_mcp_reduced_closure_avoids_broad_runtime_facades` (`src/app/simple_lsp_mcp/tools.spl`)
+     - `pipeline::native_project::tests::test_core_c_lane_simple_lsp_mcp_startup_initialize_reduced_source` (`simple_lsp_mcp_startup` 1,168,368 >= 512,000)
+- **Additional Linux ARM64 verifications:**
+  - `cargo test -p simple-compiler --lib option_bare_equality`: **3 passed / 0 failed**
+  - `cargo test -p simple-compiler --test exists_check_bool_compare_jit`: **2 passed / 0 failed**
+  - `test/01_unit/compiler/lint/checker_core_triage_repro_spec.spl` (`--mode=interpreter`): **7 passed / 0 failed**
+  - `test/01_unit/compiler/lint/checker_core_triage_prevention_spec.spl` (`--mode=interpreter`): **8 passed / 0 failed**
+- **Disposition:** **CLOSED** (`src/compiler_rust`-local `--lib` persistent failures reduced to 0 on Linux ARM64; Windows failures re-scoped into dedicated 2026-12-13 records).

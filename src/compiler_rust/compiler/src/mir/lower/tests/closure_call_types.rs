@@ -38,23 +38,24 @@ fn indirect_call_types(source: &str) -> Vec<(Vec<TypeId>, TypeId)> {
 /// was the pre-fix defect; `\x: "a"` must say STRING).
 #[test]
 fn indirect_call_carries_the_lambda_result_type() {
-    // An unannotated parameter is an erased `ANY` (a tagged word), so
-    // arithmetic on it answers a tagged `ANY`. Since todo 1110 the local is
-    // typed `fn(any) -> any` in HIR, so the call site carries that declared
-    // signature: the argument is boxed into the `ANY` slot by MIR lowering.
+    // Since 827323d5493 (PR #16221, todo 1121) an unannotated lambda local
+    // whose same-function uses agree is lowered with ONE concrete signature
+    // solved from its calls and body (hir/lower/lambda_local_inference.rs),
+    // so `f(32)` makes `x: i64` and the call site carries that signature
+    // instead of the todo-1110 `fn(any) -> any` erased boundary.
     assert_eq!(
         indirect_call_types("fn test() -> i64:\n    val f = \\x: x * 10\n    return f(32)\n"),
-        vec![(vec![TypeId::ANY], TypeId::ANY)]
+        vec![(vec![TypeId::I64], TypeId::I64)]
     );
     // `x + 0.5` computes an f64 (codegen coerces a mixed int/float pair to
     // float) and must SAY f64 — the old `left_hir.ty` rule called it i64.
     assert_eq!(
         indirect_call_types("fn test() -> f64:\n    val f = \\x: x + 0.5\n    return f(32)\n"),
-        vec![(vec![TypeId::ANY], TypeId::ANY)]
+        vec![(vec![TypeId::I64], TypeId::F64)]
     );
     assert_eq!(
         indirect_call_types("fn test() -> str:\n    val f = \\x: \"a\"\n    return f(32)\n"),
-        vec![(vec![TypeId::ANY], TypeId::STRING)]
+        vec![(vec![TypeId::I64], TypeId::STRING)]
     );
 }
 
@@ -78,13 +79,16 @@ fn typed_predicate_parameter_carries_its_declared_signature() {
 /// with `"a"` printed the raw string handle otherwise.)
 #[test]
 fn an_unannotated_lambda_accepts_any_caller_argument_type() {
+    // Since 827323d5493 (PR #16221, todo 1121) the caller's argument type is
+    // solved into the parameter, so the slot is the caller's own type (f64,
+    // text) rather than a boxed `ANY` -- still never the old I64 default.
     assert_eq!(
         indirect_call_types("fn test() -> f64:\n    val f = \\x: x * 1.5\n    return f(32.0)\n"),
-        vec![(vec![TypeId::ANY], TypeId::ANY)]
+        vec![(vec![TypeId::F64], TypeId::F64)]
     );
     assert_eq!(
         indirect_call_types("fn test() -> str:\n    val f = \\x: \"v\" + x\n    return f(\"a\")\n"),
-        vec![(vec![TypeId::ANY], TypeId::STRING)]
+        vec![(vec![TypeId::STRING], TypeId::STRING)]
     );
 }
 
@@ -263,10 +267,12 @@ fn indirect_call_records_whether_its_signature_is_declared() {
     assert_eq!(guessed, vec![(vec![TypeId::I64], TypeId::ANY, false)]);
 
     // A lambda local is typed with the lambda's function type in HIR (todo
-    // 1110), so its signature is declared at the call site itself.
+    // 1110), so its signature is declared at the call site itself. Since
+    // 827323d5493 (PR #16221, todo 1121) that type is the solved concrete
+    // `fn(i64) -> i64`, still declared.
     let stamped =
         indirect_call_declared_flags("fn test() -> any:\n    val f = \\x: x * 10\n    return f(32)\n");
-    assert_eq!(stamped, vec![(vec![TypeId::ANY], TypeId::ANY, true)]);
+    assert_eq!(stamped, vec![(vec![TypeId::I64], TypeId::I64, true)]);
 }
 
 /// JIT admission: a declared `ANY` boundary is compiled, an undeclared one is

@@ -10,9 +10,9 @@ use crate::error::{codes, CompileError, ErrorContext};
 use crate::interpreter::{
     evaluate_expr, exec_assignment, exec_augmented_assignment, lazy_assign_target, exec_with, get_type_name, pattern_matches,
     eval_decision_cond, record_decision_site, sub_elif, SUB_GUARD, SUB_STMT, BLOCK_SCOPED_ENUMS, CONST_NAMES,
-    CONTEXT_OBJECT, CONTEXT_VAR_NAME, EXTERN_FUNCTIONS, GLOBAL_ENUMS, IMMUTABLE_VARS, MACRO_DEFINITION_ORDER, MIXINS,
+    CONTEXT_OBJECT, CONTEXT_VAR_NAME, GLOBAL_ENUMS, IMMUTABLE_VARS, MACRO_DEFINITION_ORDER, MIXINS,
     MODULE_GLOBALS, MODULE_GLOBAL_BINDINGS_BY_OWNER, MODULE_GLOBALS_BY_OWNER, CURRENT_EXEC_MODULE, TRAIT_IMPLS, TRAITS,
-    USER_MACROS, visit_pattern_binding_names,
+    USER_MACROS, visit_pattern_binding_names, BLANKET_IMPL_METHODS,
 };
 use crate::interpreter_unit::{register_standalone_unit_locals, register_unit_family_locals};
 use crate::value::*;
@@ -23,6 +23,107 @@ use std::sync::Arc;
 
 type Enums = HashMap<String, Arc<EnumDef>>;
 type ImplMethods = HashMap<String, Vec<Arc<FunctionDef>>>;
+
+type LocalMethods = Vec<Arc<FunctionDef>>;
+
+// Both executors share the thread-local dispatch tables with their callers.
+// Save only replaced entries. Nested scopes and error exits must restore them.
+enum SavedImpl {
+    Blanket(String, Option<LocalMethods>),
+    Concrete((String, String), Option<LocalMethods>),
+}
+
+#[derive(Default)]
+struct BlockImplScope(Vec<SavedImpl>);
+
+impl BlockImplScope {
+    fn register(
+        &mut self,
+        block: &simple_parser::ast::ImplBlock,
+        local_env: &mut Env,
+        functions: &mut HashMap<String, Arc<FunctionDef>>,
+        classes: &mut HashMap<String, Arc<ClassDef>>,
+    ) {
+        if !block.generic_params.is_empty() && block.attributes.iter().any(|attr| attr.name == "default") {
+            if let Some(name) = &block.trait_name {
+                BLANKET_IMPL_METHODS.with(|cell| {
+                    let mut table = cell.borrow_mut();
+                    // Lookup takes the first matching name. Keep unrelated outer methods.
+                    let mut methods: LocalMethods = block.methods.iter().cloned().map(Arc::new).collect();
+                    if let Some(outer) = table.get(name) {
+                        methods.extend(outer.iter().cloned());
+                    }
+                    let previous = table.insert(name.clone(), methods);
+                    self.0.push(SavedImpl::Blanket(name.clone(), previous));
+                });
+            }
+            return;
+        }
+
+        let type_name = get_type_name(&block.target_type);
+        let mut methods = block.methods.clone();
+        if let Some(name) = &block.trait_name {
+            TRAITS.with(|cell| {
+                if let Some(def) = cell.borrow().get(name) {
+                    for method in &def.methods {
+                        if !method.is_abstract && !block.methods.iter().any(|m| m.name == method.name) {
+                            methods.push(method.clone());
+                        }
+                    }
+                }
+            });
+            let key = (name.clone(), type_name.clone());
+            TRAIT_IMPLS.with(|cell| {
+                let previous = cell.borrow_mut().insert(key.clone(), methods.iter().cloned().map(Arc::new).collect());
+                self.0.push(SavedImpl::Concrete(key, previous));
+            });
+        }
+        if let Some(class) = classes.get_mut(&type_name) {
+            Arc::make_mut(class).methods.extend(methods);
+        }
+
+        // Register static methods from impl as mangled free functions (TypeName__method)
+        for method in &block.methods {
+            let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
+            if is_static {
+                let mangled = format!("{}__{}", type_name, method.name);
+                let arc_method = Arc::new(method.clone());
+                functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                local_env.insert(
+                    mangled.clone(),
+                    Value::Function {
+                        name: mangled,
+                        def: arc_method,
+                        captured_env: Arc::new(Env::new()),
+                    },
+                );
+            }
+        }
+    }
+}
+
+impl Drop for BlockImplScope {
+    fn drop(&mut self) {
+        fn restore<K: std::hash::Hash + Eq>(map: &mut HashMap<K, LocalMethods>, key: K, old: Option<LocalMethods>) {
+            if let Some(methods) = old {
+                map.insert(key, methods);
+            } else {
+                map.remove(&key);
+            }
+        }
+
+        while let Some(saved) = self.0.pop() {
+            match saved {
+                SavedImpl::Blanket(name, old) => {
+                    BLANKET_IMPL_METHODS.with(|cell| restore(&mut cell.borrow_mut(), name, old));
+                }
+                SavedImpl::Concrete(key, old) => {
+                    TRAIT_IMPLS.with(|cell| restore(&mut cell.borrow_mut(), key, old));
+                }
+            }
+        }
+    }
+}
 
 enum ModuleGlobalTarget {
     Owned { owner: Arc<str>, name: String },
@@ -414,19 +515,17 @@ pub(super) fn exec_block_closure_into(
     }
 
     let _enum_scope = crate::interpreter::enter_block_enum_scope();
+    let mut impl_scope = BlockImplScope::default();
     let mut local_env = out_env;
-    // A block's enums are bound before its first statement runs, as in
-    // `exec_block`, so a nested `fn` declared earlier sees them.
-    for node in nodes {
-        if let Node::Enum(e) = node {
-            crate::interpreter::bind_block_enum_statics(e, local_env);
-        }
-    }
+    let saved_enum_state = crate::interpreter::save_block_enum_state(local_env);
+    crate::interpreter::capture_block_enum_cell(nodes, local_env);
     // Advice declared by an `on pc{...}` statement in this block is scoped to
     // the block, like the const/immutable name sets this executor restores.
     let _aop_scope = super::core::aop_runtime::AdviceScope::enter();
     let _closure_fn_return_guard = crate::interpreter::push_current_fn_return_type(None);
     let _closure_expected_guard = crate::interpreter::push_expected_target_type(None);
+    let mut deferred = Vec::new();
+    let result = (|| -> Result<Value, CompileError> {
     let mut last_value = Value::Nil;
 
     for (idx, node) in nodes.iter().enumerate() {
@@ -468,6 +567,9 @@ pub(super) fn exec_block_closure_into(
                 last_value = result;
             }
             Node::Let(let_stmt) => {
+                if let Some(message) = crate::impl_duplicate_check::interpreted_let_literal_mismatch(let_stmt) {
+                    return Err(CompileError::semantic(message));
+                }
                 if let Some(ref value_expr) = let_stmt.value {
                     // Handle method calls with self-update (e.g., m.call("method", []))
                     let _expected_target_guard =
@@ -490,17 +592,13 @@ pub(super) fn exec_block_closure_into(
                     // MODULE_GLOBALS over any non-local binding, so a body local named
                     // like an imported module (`types`, `spec`) read back as the module
                     // namespace. Same class as the `if val` fix below.
-                    visit_pattern_binding_names(&let_stmt.pattern, &mut |name| local_env.mark_local(name.to_owned()));
                     // Use bind_pattern_value to handle all pattern types including tuples
                     let is_mutable = let_stmt.mutability.is_mutable();
-                    if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
-                        return Err(CompileError::semantic(message));
-                    }
                     let val = crate::interpreter::coerce_let_value(val, declared_let_type(let_stmt), let_stmt.value.as_ref());
-                    crate::interpreter::record_let_declared_width(let_stmt, &mut local_env);
+                    crate::interpreter::mark_local_let(let_stmt, &mut local_env, functions, classes);
                     bind_pattern_value(&let_stmt.pattern, val, is_mutable, &mut local_env);
                 } else {
-                    crate::interpreter::record_let_declared_width(let_stmt, &mut local_env);
+                    crate::interpreter::record_let_declared_width(let_stmt, &mut local_env, functions, classes);
                 }
                 last_value = Value::Nil;
             }
@@ -650,6 +748,10 @@ pub(super) fn exec_block_closure_into(
                         CONTEXT_VAR_NAME.with(|cell| *cell.borrow_mut() = prev_var_name);
                     }
                 }
+            }
+            Node::Defer(stmt) => {
+                deferred.push(&stmt.body);
+                last_value = Value::Nil;
             }
             Node::If(if_stmt) => {
                 // `handled` tracks whether the main `if` (or its let-pattern) fired.
@@ -929,6 +1031,7 @@ pub(super) fn exec_block_closure_into(
                     )?;
                 let mut matched = false;
                 for arm in &match_stmt.arms {
+                    crate::interpreter::check_pattern_uninitialized_block_enum(&arm.pattern, local_env)?;
                     let mut bindings = std::collections::HashMap::new();
                     if crate::interpreter::interpreter_patterns::match_arm_matches(&arm.pattern, &subject, &mut bindings, enums, classes)? {
                         if let Some(guard) = &arm.guard {
@@ -1079,7 +1182,8 @@ pub(super) fn exec_block_closure_into(
             Node::Extern(ext) => {
                 // Handle extern function declarations inside block closures (like in `it` blocks)
                 // Register the extern function so it can be called within this block
-                EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().insert(ext.name.clone()));
+                let owner = crate::interpreter::CURRENT_EXEC_MODULE.with(|c| c.borrow().clone());
+                crate::interpreter::register_extern_decl(ext, owner.as_deref());
                 last_value = Value::Nil;
             }
             Node::With(with_stmt) => {
@@ -1088,9 +1192,6 @@ pub(super) fn exec_block_closure_into(
                 use crate::interpreter::Control;
                 match exec_with(with_stmt, &mut local_env, functions, classes, enums, impl_methods)? {
                     Control::Return(val) => {
-                        // Restore CONST_NAMES and IMMUTABLE_VARS before returning
-                        CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
-                        IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
                         return Ok(val);
                     }
                     _ => last_value = Value::Nil,
@@ -1106,18 +1207,7 @@ pub(super) fn exec_block_closure_into(
             }
             Node::Enum(e) => {
                 // Handle enum definitions inside block closures (e.g., in `it` blocks)
-                // Register the enum type in the local environment so EnumName.VariantName works
-                local_env.insert(
-                    e.name.clone(),
-                    Value::EnumType {
-                        enum_name: e.name.clone(),
-                    },
-                );
-                // Also register in BLOCK_SCOPED_ENUMS / GLOBAL_ENUMS (restored on block exit)
-                crate::interpreter::insert_block_scoped_enum(e.name.clone(), Arc::new(e.clone()));
-                crate::interpreter::insert_block_global_enum(e.name.clone(), Arc::new(e.clone()));
-                // Statics as lexical locals of this block (never the module-wide table).
-                crate::interpreter::bind_block_enum_statics(e, local_env);
+                crate::interpreter::exec_block_enum_decl(e, local_env, true);
                 last_value = Value::Nil;
             }
             Node::Struct(s) => {
@@ -1194,80 +1284,7 @@ pub(super) fn exec_block_closure_into(
                 last_value = Value::Nil;
             }
             Node::Impl(impl_block) => {
-                // Handle impl blocks inside block closures (e.g., in `it` blocks)
-                // Register the impl methods so they can be found during method dispatch
-                let type_name = get_type_name(&impl_block.target_type);
-
-                // If this is a trait implementation, merge with default trait methods
-                if let Some(ref trait_name) = impl_block.trait_name {
-                    // Look up the trait definition
-                    let trait_def_opt = TRAITS.with(|cell| cell.borrow().get(trait_name).cloned());
-
-                    if let Some(trait_def) = trait_def_opt {
-                        // Build combined methods: impl methods + default trait methods
-                        let mut combined_methods_bare = impl_block.methods.clone();
-                        let impl_method_names: std::collections::HashSet<_> =
-                            impl_block.methods.iter().map(|m| m.name.clone()).collect();
-
-                        for trait_method in &trait_def.methods {
-                            // Add default implementations that weren't overridden
-                            if !trait_method.is_abstract && !impl_method_names.contains(&trait_method.name) {
-                                combined_methods_bare.push(trait_method.clone());
-                            }
-                        }
-
-                        let combined_methods_arc: Vec<Arc<FunctionDef>> =
-                            combined_methods_bare.iter().map(|m| Arc::new(m.clone())).collect();
-
-                        // Register in TRAIT_IMPLS with combined methods
-                        TRAIT_IMPLS.with(|cell| {
-                            cell.borrow_mut()
-                                .insert((trait_name.clone(), type_name.clone()), combined_methods_arc);
-                        });
-
-                        // Merge impl methods into ClassDef (mirrors interpreter_eval.rs:358-359)
-                        if let Some(class_def) = classes.get_mut(&type_name) {
-                            Arc::make_mut(class_def).methods.extend(combined_methods_bare);
-                        }
-                    } else {
-                        // Trait not found - just register the impl methods
-                        TRAIT_IMPLS.with(|cell| {
-                            cell.borrow_mut().insert(
-                                (trait_name.clone(), type_name.clone()),
-                                impl_block.methods.iter().map(|m| Arc::new(m.clone())).collect(),
-                            );
-                        });
-
-                        // Merge impl methods into ClassDef
-                        if let Some(class_def) = classes.get_mut(&type_name) {
-                            Arc::make_mut(class_def).methods.extend(impl_block.methods.clone());
-                        }
-                    }
-                } else {
-                    // Non-trait impl block - merge methods into ClassDef
-                    if let Some(class_def) = classes.get_mut(&type_name) {
-                        Arc::make_mut(class_def).methods.extend(impl_block.methods.clone());
-                    }
-                }
-
-                // Register static methods from impl as mangled free functions (TypeName__method)
-                for method in &impl_block.methods {
-                    let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
-                    if is_static {
-                        let mangled = format!("{}__{}", type_name, method.name);
-                        let arc_method = Arc::new(method.clone());
-                        functions.insert(mangled.clone(), Arc::clone(&arc_method));
-                        local_env.insert(
-                            mangled.clone(),
-                            Value::Function {
-                                name: mangled,
-                                def: arc_method,
-                                captured_env: Arc::new(Env::new()),
-                            },
-                        );
-                    }
-                }
-
+                impl_scope.register(impl_block, local_env, functions, classes);
                 last_value = Value::Nil;
             }
             // A `use` written inside a function body or block. Without this arm
@@ -1365,6 +1382,8 @@ pub(super) fn exec_block_closure_into(
                 last_value = Value::Nil;
             }
             Node::Const(const_stmt) => {
+                crate::impl_duplicate_check::check_declared_integer_literal(const_stmt.ty.as_ref(), &const_stmt.value)
+                    .map_err(CompileError::semantic)?;
                 // Evaluate const value
                 let value = evaluate_expr(
                     &const_stmt.value,
@@ -1382,6 +1401,8 @@ pub(super) fn exec_block_closure_into(
                 last_value = Value::Nil;
             }
             Node::Static(static_stmt) => {
+                crate::impl_duplicate_check::check_declared_integer_literal(static_stmt.ty.as_ref(), &static_stmt.value)
+                    .map_err(CompileError::semantic)?;
                 // Evaluate static value
                 let value = evaluate_expr(
                     &static_stmt.value,
@@ -1405,16 +1426,12 @@ pub(super) fn exec_block_closure_into(
                     Ok(Some(value)) => last_value = value,
                     Ok(None) => {}
                     Err(error) => {
-                        CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names.clone());
-                        IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars.clone());
                         return Err(error);
                     }
                 }
             }
             Node::Loop(loop_stmt) => loop {
                 if crate::interpreter::is_timeout_exceeded() {
-                    CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names.clone());
-                    IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars.clone());
                     return Err(CompileError::TimeoutExceeded {
                         timeout_secs: crate::interpreter::timeout_limit_secs(),
                     });
@@ -1451,13 +1468,9 @@ pub(super) fn exec_block_closure_into(
                 } else {
                     None
                 };
-                CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
-                IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
                 return Err(CompileError::LoopBreak(value));
             }
             Node::Continue(_) => {
-                CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
-                IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
                 return Err(CompileError::LoopContinue);
             }
             Node::Return(ret) => {
@@ -1475,8 +1488,6 @@ pub(super) fn exec_block_closure_into(
                 } else {
                     Value::Nil
                 };
-                CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
-                IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
                 return Err(CompileError::BlockReturn(value));
             }
             Node::Assert(assert_stmt) => {
@@ -1503,8 +1514,6 @@ pub(super) fn exec_block_closure_into(
                     impl_methods,
                 )?;
                 if !is_condition_present(&assert_stmt.condition, &condition_value) {
-                    CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
-                    IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
                     return Err(assert_stmt_failure(assert_stmt, &condition_value));
                 }
                 last_value = Value::Nil;
@@ -1541,10 +1550,16 @@ pub(super) fn exec_block_closure_into(
         }
     }
 
-    // Restore CONST_NAMES and IMMUTABLE_VARS before returning
+    Ok(last_value)
+    })();
+
+    let result = finish_closure_defers(result, deferred, local_env, functions, classes, enums, impl_methods);
+
+    // Restore block enum state, CONST_NAMES, and IMMUTABLE_VARS before returning
+    crate::interpreter::restore_block_enum_state(saved_enum_state, local_env);
     CONST_NAMES.with(|cell| *cell.borrow_mut() = saved_const_names);
     IMMUTABLE_VARS.with(|cell| *cell.borrow_mut() = saved_immutable_vars);
-    Ok(last_value)
+    result
 }
 
 /// Execute statements in an already-existing mutable environment.
@@ -1558,26 +1573,63 @@ fn exec_block_closure_mut(
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
     let _enum_scope = crate::interpreter::enter_block_enum_scope();
-    let had_block_enums = local_env.is_local(crate::interpreter::BLOCK_ENUMS);
-    let saved_block_enums = if had_block_enums {
-        local_env.get(crate::interpreter::BLOCK_ENUMS).cloned()
-    } else {
-        None
-    };
+    let mut impl_scope = BlockImplScope::default();
+    let saved_enum_state = crate::interpreter::save_block_enum_state(local_env);
     let shadows = crate::interpreter::capture_node_scope_shadows(nodes, local_env);
-    let result = exec_block_closure_mut_inner(nodes, local_env, functions, classes, enums, impl_methods);
+    let mut deferred = Vec::new();
+    let result = exec_block_closure_mut_inner(
+        nodes, local_env, functions, classes, enums, impl_methods, &mut deferred, &mut impl_scope,
+    );
+    let result = finish_closure_defers(result, deferred, local_env, functions, classes, enums, impl_methods);
     crate::interpreter::restore_block_scope_shadows(shadows, local_env);
-    crate::interpreter::restore_block_enums_entry(had_block_enums, saved_block_enums, local_env);
+    crate::interpreter::restore_block_enum_state(saved_enum_state, local_env);
     result
 }
 
-fn exec_block_closure_mut_inner(
-    nodes: &[Node],
+// Run reached defers before restoring shadowed locals, including on early return.
+fn finish_closure_defers(
+    result: Result<Value, CompileError>,
+    deferred: Vec<&simple_parser::ast::DeferBody>,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    use simple_parser::ast::DeferBody;
+    if matches!(
+        result,
+        Ok(_) | Err(
+            CompileError::BlockReturn(_)
+                | CompileError::LoopBreak(_)
+                | CompileError::LoopContinue
+                | CompileError::TryError(_)
+                | CompileError::ArmReturn(_)
+        )
+    ) {
+        for body in deferred.into_iter().rev() {
+            match body {
+                DeferBody::Expr(expr) => {
+                    evaluate_expr(expr, env, functions, classes, enums, impl_methods)?;
+                }
+                DeferBody::Block(block) => {
+                    exec_block_closure_mut(&block.statements, env, functions, classes, enums, impl_methods)?;
+                }
+            }
+        }
+    }
+    result
+}
+
+fn exec_block_closure_mut_inner<'a>(
+    nodes: &'a [Node],
     local_env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
+    deferred: &mut Vec<&'a simple_parser::ast::DeferBody>,
+    impl_scope: &mut BlockImplScope,
 ) -> Result<Value, CompileError> {
     // Advice declared by an `on pc{...}` statement in this block is scoped to
     // the block, like the const/immutable name sets this executor restores.
@@ -1608,6 +1660,9 @@ fn exec_block_closure_mut_inner(
                 last_value = result;
             }
             Node::Let(let_stmt) => {
+                if let Some(message) = crate::impl_duplicate_check::interpreted_let_literal_mismatch(let_stmt) {
+                    return Err(CompileError::semantic(message));
+                }
                 if let Some(ref value_expr) = let_stmt.value {
                     // Handle method calls with self-update (e.g., m.call("method", []))
                     let _expected_target_guard =
@@ -1628,16 +1683,12 @@ fn exec_block_closure_mut_inner(
                     // array patterns bind here too — hand-rolling only the identifier
                     // forms silently dropped annotated bindings in nested closure blocks.
                     // Mark the names local first; see the `exec_block_closure_into` twin.
-                    visit_pattern_binding_names(&let_stmt.pattern, &mut |name| local_env.mark_local(name.to_owned()));
                     let is_mutable = let_stmt.mutability.is_mutable();
-                    if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
-                        return Err(CompileError::semantic(message));
-                    }
                     let val = crate::interpreter::coerce_let_value(val, declared_let_type(let_stmt), let_stmt.value.as_ref());
-                    crate::interpreter::record_let_declared_width(let_stmt, local_env);
+                    crate::interpreter::mark_local_let(let_stmt, local_env, functions, classes);
                     bind_pattern_value(&let_stmt.pattern, val, is_mutable, local_env);
                 } else {
-                    crate::interpreter::record_let_declared_width(let_stmt, local_env);
+                    crate::interpreter::record_let_declared_width(let_stmt, local_env, functions, classes);
                 }
                 last_value = Value::Nil;
             }
@@ -1673,6 +1724,10 @@ fn exec_block_closure_mut_inner(
                     }
                 }
                 continue;
+            }
+            Node::Defer(stmt) => {
+                deferred.push(&stmt.body);
+                last_value = Value::Nil;
             }
             Node::If(if_stmt) => {
                 // `handled` gates the `elif_branches` walk: when neither the main
@@ -1918,6 +1973,7 @@ fn exec_block_closure_mut_inner(
                     )?;
                 let mut matched = false;
                 for arm in &match_stmt.arms {
+                    crate::interpreter::check_pattern_uninitialized_block_enum(&arm.pattern, local_env)?;
                     let mut bindings = std::collections::HashMap::new();
                     if crate::interpreter::interpreter_patterns::match_arm_matches(&arm.pattern, &subject, &mut bindings, enums, classes)? {
                         if let Some(guard) = &arm.guard {
@@ -2015,18 +2071,7 @@ fn exec_block_closure_mut_inner(
             }
             Node::Enum(e) => {
                 // Handle enum definitions inside block closures (e.g., in `it` blocks)
-                // Register the enum type in the local environment so EnumName.VariantName works
-                local_env.insert(
-                    e.name.clone(),
-                    Value::EnumType {
-                        enum_name: e.name.clone(),
-                    },
-                );
-                // Also register in BLOCK_SCOPED_ENUMS / GLOBAL_ENUMS (restored on block exit)
-                crate::interpreter::insert_block_scoped_enum(e.name.clone(), Arc::new(e.clone()));
-                crate::interpreter::insert_block_global_enum(e.name.clone(), Arc::new(e.clone()));
-                // Statics as lexical locals of this block (never the module-wide table).
-                crate::interpreter::bind_block_enum_statics(e, local_env);
+                crate::interpreter::exec_block_enum_decl(e, local_env, true);
                 last_value = Value::Nil;
             }
             Node::Struct(s) => {
@@ -2102,83 +2147,12 @@ fn exec_block_closure_mut_inner(
                 last_value = Value::Nil;
             }
             Node::Impl(impl_block) => {
-                // Handle impl blocks inside block closures (e.g., in `it` blocks)
-                // Register the impl methods so they can be found during method dispatch
-                let type_name = get_type_name(&impl_block.target_type);
-
-                // If this is a trait implementation, merge with default trait methods
-                if let Some(ref trait_name) = impl_block.trait_name {
-                    // Look up the trait definition
-                    let trait_def_opt = TRAITS.with(|cell| cell.borrow().get(trait_name).cloned());
-
-                    if let Some(trait_def) = trait_def_opt {
-                        // Build combined methods: impl methods + default trait methods
-                        let mut combined_methods_bare = impl_block.methods.clone();
-                        let impl_method_names: std::collections::HashSet<_> =
-                            impl_block.methods.iter().map(|m| m.name.clone()).collect();
-
-                        for trait_method in &trait_def.methods {
-                            // Add default implementations that weren't overridden
-                            if !trait_method.is_abstract && !impl_method_names.contains(&trait_method.name) {
-                                combined_methods_bare.push(trait_method.clone());
-                            }
-                        }
-
-                        let combined_methods_arc: Vec<Arc<FunctionDef>> =
-                            combined_methods_bare.iter().map(|m| Arc::new(m.clone())).collect();
-
-                        // Register in TRAIT_IMPLS with combined methods
-                        TRAIT_IMPLS.with(|cell| {
-                            cell.borrow_mut()
-                                .insert((trait_name.clone(), type_name.clone()), combined_methods_arc);
-                        });
-
-                        // Merge impl methods into ClassDef (mirrors interpreter_eval.rs:358-359)
-                        if let Some(class_def) = classes.get_mut(&type_name) {
-                            Arc::make_mut(class_def).methods.extend(combined_methods_bare);
-                        }
-                    } else {
-                        // Trait not found - just register the impl methods
-                        TRAIT_IMPLS.with(|cell| {
-                            cell.borrow_mut().insert(
-                                (trait_name.clone(), type_name.clone()),
-                                impl_block.methods.iter().map(|m| Arc::new(m.clone())).collect(),
-                            );
-                        });
-
-                        // Merge impl methods into ClassDef
-                        if let Some(class_def) = classes.get_mut(&type_name) {
-                            Arc::make_mut(class_def).methods.extend(impl_block.methods.clone());
-                        }
-                    }
-                } else {
-                    // Non-trait impl block - merge methods into ClassDef
-                    if let Some(class_def) = classes.get_mut(&type_name) {
-                        Arc::make_mut(class_def).methods.extend(impl_block.methods.clone());
-                    }
-                }
-
-                // Register static methods from impl as mangled free functions (TypeName__method)
-                for method in &impl_block.methods {
-                    let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
-                    if is_static {
-                        let mangled = format!("{}__{}", type_name, method.name);
-                        let arc_method = Arc::new(method.clone());
-                        functions.insert(mangled.clone(), Arc::clone(&arc_method));
-                        local_env.insert(
-                            mangled.clone(),
-                            Value::Function {
-                                name: mangled,
-                                def: arc_method,
-                                captured_env: Arc::new(Env::new()),
-                            },
-                        );
-                    }
-                }
-
+                impl_scope.register(impl_block, local_env, functions, classes);
                 last_value = Value::Nil;
             }
             Node::Const(const_stmt) => {
+                crate::impl_duplicate_check::check_declared_integer_literal(const_stmt.ty.as_ref(), &const_stmt.value)
+                    .map_err(CompileError::semantic)?;
                 // Evaluate const value
                 let value = evaluate_expr(&const_stmt.value, local_env, functions, classes, enums, impl_methods)?;
                 // Insert into environment
@@ -2189,6 +2163,8 @@ fn exec_block_closure_mut_inner(
                 last_value = Value::Nil;
             }
             Node::Static(static_stmt) => {
+                crate::impl_duplicate_check::check_declared_integer_literal(static_stmt.ty.as_ref(), &static_stmt.value)
+                    .map_err(CompileError::semantic)?;
                 // Evaluate static value
                 let value = evaluate_expr(&static_stmt.value, local_env, functions, classes, enums, impl_methods)?;
                 // Insert into environment

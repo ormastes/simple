@@ -146,11 +146,36 @@ mod multiline_shapes {
         );
     }
 
-    /// Deref assignment `(*p) = v` after a multi-line call, and standalone `*p = v`.
-    /// Under owner decision 2026-11-29 (`parser_same_indent_leading_operator_continuation_2026-08-17`),
-    /// a bare `*p = v` at the same indent immediately after an expression line is
-    /// parsed as leading `*` continuation (`g(1) * p = v`), so parenthesizing
-    /// `(*p) = v` disambiguates the deref lvalue after an expression line.
+    fn assert_ambiguous(src: &str) {
+        let error = crate::Parser::new(src).parse().expect_err("ambiguous continuation parsed");
+        assert!(
+            error.to_string().contains("ambiguous leading operator"),
+            "unexpected diagnostic for {src:?}: {error}"
+        );
+    }
+
+    #[test]
+    fn attached_unary_continuations_are_ambiguous() {
+        for operand in ["-1", "-x", "-(1 << 3)", "+x", "*p", "&x"] {
+            assert_ambiguous(&format!("fn f():\n    val n = 15\n    {operand}\n"));
+        }
+        assert_ambiguous("fn f():\n    if true: return 15\n    -1\n");
+        assert_ambiguous("fn f():\n    \"\"\"doc\"\"\"\n    -(1 << 3)\n");
+    }
+
+    #[test]
+    fn unambiguous_unary_and_binary_lines_parse() {
+        for op in ["-", "+", "*", "&"] {
+            assert!(parses(&format!("fn f():\n    val n = 15\n    {op} x\n")));
+            assert!(parses(&format!("fn f():\n    val n = 15\n        {op}x\n")));
+        }
+        assert!(parses("fn f():\n    val n = 15\n    return -1\n"));
+        assert!(parses("fn f():\n    if true:\n        return 1\n    -1\n"));
+        assert!(parses("cli Args:\n    gc_off = false\n    -g gc_log = false\n"));
+        assert!(parses("fn f():\n    val d = {\n        1: 2,\n        -1: 3\n    }\n"));
+    }
+
+    /// Parentheses distinguish a deref lvalue after an expression line.
     #[test]
     fn deref_assign_after_multiline_call_parses() {
         assert!(
@@ -163,10 +188,7 @@ mod multiline_shapes {
             ),
             "two consecutive parenthesized deref assignments after a multi-line call must parse"
         );
-        assert!(
-            !parses("fn f(p: rawptr<i64>, v: i64):\n    val s = g(\n        1)\n    *p = v\n"),
-            "unparenthesized same-indent `*p = v` continues `g(1) * p` per owner decision 2026-11-29"
-        );
+        assert_ambiguous("fn f(p: rawptr<i64>, v: i64):\n    val s = g(\n        1)\n    *p = v\n");
         assert!(
             parses("fn f(p: rawptr<i64>, v: i64):\n    *p = v\n"),
             "bare deref assignment regressed"

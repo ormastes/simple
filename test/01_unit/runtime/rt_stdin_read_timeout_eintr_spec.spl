@@ -1,0 +1,47 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/db/stdin_read_timeout_eintr_restarts_deadline_2026_11_15.sdn
+#
+# rt_stdin_read_timeout_v1 (src/runtime/runtime_core_io_exports.c) used to
+# pass its original timeout to poll after every EINTR, so repeated signals
+# extended a 300 ms read to ~500 ms. This spec drives the deterministic C
+# regression (scripts/check/check-rt-stdin-read-timeout-eintr.shs: eight
+# targeted SIGUSR1 signals against a 300 ms timeout) and pins the deadline.
+#
+# Compiler: `RT_STDIN_TIMEOUT_CC` if set, else `clang` from PATH (never gcc).
+use std.spec
+use std.io_runtime.{process_run, env_get}
+
+fn stdin_eintr_run() -> (text, i64):
+    val tmp = env_get("TMPDIR")
+    val root = if tmp != "": tmp else: "/tmp"
+    val out_dir = root + "/simple-spec-rt-stdin-eintr"
+    val cc_env = env_get("RT_STDIN_TIMEOUT_CC")
+    val cc = if cc_env != "": cc_env else: "clang"
+    val ran = process_run("sh", ["-c", "CC='{cc}' RT_STDIN_TIMEOUT_OUT='{out_dir}' sh scripts/check/check-rt-stdin-read-timeout-eintr.shs 2>&1"])
+    (ran[0], ran[2])
+
+fn elapsed_ms_of(out: text) -> i64:
+    val key = "elapsed_ms="
+    val at = out.index_of(key) ?? -1
+    if at < 0:
+        return -1
+    var i = at + key.len()
+    var digits = ""
+    while i < out.len() and "0123456789".contains(out[i]):
+        digits = digits + out[i]
+        i = i + 1
+    if digits == "":
+        return -1
+    int(digits)
+
+describe "rt_stdin_read_timeout_v1 under repeated EINTR":
+    it "passes the deterministic eight-signal EINTR regression":
+        val (out, rc) = stdin_eintr_run()
+        assert_equal(rc, 0)
+        assert_true(out.contains("PASS — bounded stdin EINTR deadline regression"))
+
+    it "returns within the 300 ms deadline instead of restarting it":
+        val (out, rc) = stdin_eintr_run()
+        val ms = elapsed_ms_of(out)
+        assert_true(ms > 0)
+        assert_true(ms < 400)

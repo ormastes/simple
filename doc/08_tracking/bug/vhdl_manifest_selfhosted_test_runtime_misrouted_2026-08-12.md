@@ -1,6 +1,6 @@
 # VHDL manifest verification is blocked by a bootstrap-seed runtime
 
-- **Status:** BLOCKED (kept OPEN), re-confirmed 2026-11-11 (lane boot23); grant verbatim below
+- **Status:** BLOCKED (kept OPEN), re-confirmed 2026-12-13 (wt-w5, linux aarch64); seed-updated specs pass 21/21 and 3/3, Stage 3/4 `tools-full` `bin/simple test` still required
 - **Severity:** high — compiler backend provenance changes cannot obtain
   self-hosted test evidence from the repository runtime.
 - **Component:** `bin/simple`, release-runtime deployment/provenance
@@ -166,3 +166,27 @@ seed runs at this tip, but still unattributable per this record's provenance
 rule. Concrete expected/actual per assertion therefore cannot be recorded
 honestly from this runner; that remains gated on the deployed pure-Simple
 runtime per the "Required correction" section.
+
+## Addendum 2026-12-13 (wt-w5, linux aarch64)
+
+- Updated `test/01_unit/compiler/backend/vhdl_artifact_manifest_spec.spl` for
+  the `driver_vhdl_catalog_artifact_input_v1.spl` extraction,
+  `hwir_aspect_lock_sha256`, and Gen2 `assurance_policy` / profile / decoder
+  closure expectations (`bin/local/simple test ... --mode=interpreter`: 21/21 PASS).
+- Added prevention spec
+  `test/01_unit/compiler/backend/vhdl_artifact_provenance_selfhosted_spec.spl`
+  (`bin/local/simple test ... --mode=interpreter`: 3/3 PASS).
+- Tested against `stage2-admitted/simple` (Dec 11 slim-core Stage 2 binary):
+  - `stage2-admitted/simple test test/01_unit/compiler/backend/vhdl_artifact_manifest_spec.spl`
+    exited 2 with `CORE-E-OPTIONAL-TOOL: optional command 'test' is not installed in this slim-core binary`.
+  - `stage2-admitted/simple run` on `vhdl_artifact_manifest_spec.spl` and
+    `vhdl_artifact_provenance_selfhosted_spec.spl` completed HIR lowering
+    (420/420 modules), printed the top-level `describe` banner, and was then
+    killed by `kill_simple_monitor` at `26415 MB` and `26360 MB` RSS
+    (`>= 24000 MB` guard).
+  - `rc74-linux-aarch64/bin/simple` (`Simple Bootstrap Compiler v1.0.0-rc.1`)
+    lacks `test` and `run`, and `native-build` timed out after 17+ min in the
+    420-module closure.
+- Kept **OPEN** (`BLOCKED`) pending a deployed `tools-full` Stage 3/4
+  `bin/simple test` binary (and RSS reduction / warm HIR execution under the
+  24 GB guard).

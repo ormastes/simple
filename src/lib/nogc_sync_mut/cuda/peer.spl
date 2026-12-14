@@ -1,0 +1,144 @@
+#![allow(primitive_api)]
+@no_gc
+"""Dynamic CUDA peer-to-peer (P2P) Driver API bindings via DynLib (`cuMemcpyPeer*`).
+
+Opens the host CUDA driver library (`libcuda.so.1` / `nvcuda.dll`) on demand and
+resolves the peer-access and peer-copy entrypoints without adding new static
+`rt_*` runtime symbols or staging transfers through host memory.
+"""
+
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free, rt_ptr_read_i32, rt_ptr_write_i32}
+use std.nogc_sync_mut.sffi.dynamic.{spl_dlopen, spl_dlsym, spl_wffi_call_i64}
+
+var _peer_probe_done: bool = false
+var _peer_lib_handle: i64 = 0
+
+var _fp_can_access_peer: i64 = 0
+var _fp_ctx_enable_peer_access: i64 = 0
+var _fp_ctx_disable_peer_access: i64 = 0
+var _fp_memcpy_peer: i64 = 0
+var _fp_memcpy_peer_async: i64 = 0
+
+fn _peer_lib_candidates() -> [text]:
+    var candidates: [text] = []
+    val override_path = env_get("SIMPLE_CUDA_LIB")
+    if override_path != "":
+        candidates.push(override_path)
+    candidates.push("libcuda.so.1")
+    candidates.push("/lib/aarch64-linux-gnu/libcuda.so.1")
+    candidates.push("/usr/lib/aarch64-linux-gnu/libcuda.so.1")
+    candidates.push("/usr/lib/x86_64-linux-gnu/libcuda.so.1")
+    candidates.push("/usr/lib64/libcuda.so.1")
+    candidates.push("libcuda.so")
+    candidates.push("nvcuda.dll")
+    candidates.push("libcuda.dylib")
+    candidates
+
+fn _peer_ensure_loaded() -> bool:
+    if _peer_lib_handle > 0:
+        return true
+    if _peer_probe_done:
+        return false
+    _peer_probe_done = true
+    for path in _peer_lib_candidates():
+        val h = unsafe(capabilities: [ffi]):
+            spl_dlopen(path)
+        if h <= 0:
+            continue
+        val fp_can = unsafe(capabilities: [ffi, raw_ptr]):
+            spl_dlsym(h, "cuDeviceCanAccessPeer")
+        val fp_en = unsafe(capabilities: [ffi, raw_ptr]):
+            spl_dlsym(h, "cuCtxEnablePeerAccess")
+        val fp_dis = unsafe(capabilities: [ffi, raw_ptr]):
+            spl_dlsym(h, "cuCtxDisablePeerAccess")
+        val fp_cp = unsafe(capabilities: [ffi, raw_ptr]):
+            spl_dlsym(h, "cuMemcpyPeer")
+        val fp_cpa = unsafe(capabilities: [ffi, raw_ptr]):
+            spl_dlsym(h, "cuMemcpyPeerAsync")
+        if fp_can == 0 or fp_en == 0 or fp_dis == 0 or fp_cp == 0 or fp_cpa == 0:
+            continue
+        _peer_lib_handle = h
+        _fp_can_access_peer = fp_can
+        _fp_ctx_enable_peer_access = fp_en
+        _fp_ctx_disable_peer_access = fp_dis
+        _fp_memcpy_peer = fp_cp
+        _fp_memcpy_peer_async = fp_cpa
+        return true
+    false
+
+fn _peer_call_status(fptr: i64, args: [i64]) -> i64:
+    if fptr == 0:
+        return -3
+    val raw = unsafe(capabilities: [ffi, raw_ptr]):
+        spl_wffi_call_i64(fptr, args, args.len().to_i64())
+    val code = raw & 0xFFFFFFFF
+    if code == 0:
+        return 0
+    if code > 0:
+        return -code
+    code
+
+pub fn cuda_driver_peer_symbols_available() -> bool:
+    """Return true when `libcuda` and all 5 peer Driver API symbols resolve."""
+    _peer_ensure_loaded() and _fp_can_access_peer != 0 and _fp_ctx_enable_peer_access != 0 and _fp_ctx_disable_peer_access != 0 and _fp_memcpy_peer != 0 and _fp_memcpy_peer_async != 0
+
+pub fn cuda_driver_can_access_peer(dev: i64, peer_dev: i64) -> i64:
+    """Query `cuDeviceCanAccessPeer`: 1 if supported, 0 if not, negative on error."""
+    if dev < 0 or peer_dev < 0:
+        return -1
+    if not _peer_ensure_loaded():
+        return -3
+    val out_ptr = rt_alloc(4)
+    if out_ptr == 0:
+        return -2
+    rt_ptr_write_i32(out_ptr, 0, 0)
+    val rc = _peer_call_status(_fp_can_access_peer, [out_ptr, dev, peer_dev])
+    val can_flag = rt_ptr_read_i32(out_ptr, 0) as i64
+    rt_free(out_ptr)
+    if rc != 0:
+        return rc
+    if can_flag != 0: 1 else: 0
+
+pub fn cuda_driver_ctx_enable_peer_access(peer_ctx: i64, flags: i64) -> i64:
+    """Enable peer memory access from current CUDA context to `peer_ctx`."""
+    if peer_ctx <= 0 or flags < 0:
+        return -1
+    if not _peer_ensure_loaded():
+        return -3
+    _peer_call_status(_fp_ctx_enable_peer_access, [peer_ctx, flags])
+
+pub fn cuda_driver_ctx_disable_peer_access(peer_ctx: i64) -> i64:
+    """Disable peer memory access from current CUDA context to `peer_ctx`."""
+    if peer_ctx <= 0:
+        return -1
+    if not _peer_ensure_loaded():
+        return -3
+    _peer_call_status(_fp_ctx_disable_peer_access, [peer_ctx])
+
+pub fn cuda_driver_memcpy_peer(dst_ptr: i64, dst_ctx: i64, src_ptr: i64, src_ctx: i64, byte_count: i64) -> i64:
+    """Direct peer device-to-device transfer via `cuMemcpyPeer` (0 = success)."""
+    if dst_ptr <= 0 or dst_ctx <= 0 or src_ptr <= 0 or src_ctx <= 0 or byte_count < 0:
+        return -1
+    if byte_count == 0:
+        return 0
+    if not _peer_ensure_loaded():
+        return -3
+    _peer_call_status(_fp_memcpy_peer, [dst_ptr, dst_ctx, src_ptr, src_ctx, byte_count])
+
+pub fn cuda_driver_memcpy_peer_async(dst_ptr: i64, dst_ctx: i64, src_ptr: i64, src_ctx: i64, byte_count: i64, stream: i64) -> i64:
+    """Asynchronous direct peer transfer via `cuMemcpyPeerAsync` (0 = success)."""
+    if dst_ptr <= 0 or dst_ctx <= 0 or src_ptr <= 0 or src_ctx <= 0 or byte_count < 0 or stream < 0:
+        return -1
+    if byte_count == 0:
+        return 0
+    if not _peer_ensure_loaded():
+        return -3
+    _peer_call_status(_fp_memcpy_peer_async, [dst_ptr, dst_ctx, src_ptr, src_ctx, byte_count, stream])
+
+export cuda_driver_peer_symbols_available
+export cuda_driver_can_access_peer
+export cuda_driver_ctx_enable_peer_access
+export cuda_driver_ctx_disable_peer_access
+export cuda_driver_memcpy_peer
+export cuda_driver_memcpy_peer_async

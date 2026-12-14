@@ -1,0 +1,63 @@
+# @req: REQ-CTL-003
+# @tag: unit, compiler, common, suffix_registry
+
+use std.spec
+use compiler.common.suffix_registry.{
+    SuffixEntry, SuffixRegistry, CheckedSuffixLookupResult,
+    validate_file_path_literal, validate_checked_text_literal, checked_literal_cache_key_v1
+}
+
+describe "CheckedSuffixRegistry":
+    it "resolves visible pilot bindings without capitalization guessing":
+        val reg = SuffixRegistry.with_checked_text_pilots()
+        match reg.resolve_checked_visible("ip", "text", "app.main"):
+            case Resolved(entry):
+                expect(entry.type_name).to_equal("IpAddr")
+                expect(entry.validator_id).to_equal("ip_v4_v6")
+                expect(entry.admits_raw).to_equal(false)
+            case _:
+                fail("expected _ip binding to resolve")
+
+        match reg.resolve_checked_visible("file", "text", "app.main"):
+            case Resolved(entry):
+                expect(entry.type_name).to_equal("Path")
+                expect(entry.admits_raw).to_equal(true)
+            case _:
+                fail("expected _file binding to resolve")
+
+        match reg.resolve_checked_visible("url", "text", "app.main"):
+            case Unbound(sfx, kind):
+                expect(sfx).to_equal("url")
+                expect(kind).to_equal("text")
+            case _:
+                fail("expected unbound _url suffix to fail rather than capitalize")
+
+    it "surfaces ambiguity when two distinct owners expose the same text suffix":
+        var reg = SuffixRegistry.with_checked_text_pilots()
+        reg.register_checked_text("ip", "CustomIp", "other.net", true, false, false, "1", "ip_v4_v6", "CustomIp")
+        match reg.resolve_checked_visible("ip", "text", "app.main"):
+            case Ambiguous(sfx, owners):
+                expect(sfx).to_equal("ip")
+                expect(owners.len()).to_equal(2)
+            case _:
+                fail("expected competing _ip owners to report ambiguity")
+
+    it "validates lexical POSIX and Windows file paths purely":
+        expect(validate_file_path_literal("assets/icon.png", "posix").is_ok()).to_equal(true)
+        expect(validate_file_path_literal("./rel/../file.txt", "posix").is_ok()).to_equal(true)
+        expect(validate_file_path_literal("", "posix").is_err()).to_equal(true)
+        expect(validate_file_path_literal("bad\0name", "posix").is_err()).to_equal(true)
+        expect(validate_file_path_literal("bad*name", "windows").is_err()).to_equal(true)
+        expect(validate_file_path_literal("\\\\server\\share\\file.txt", "windows").is_ok()).to_equal(true)
+        expect(validate_file_path_literal("\\\\server", "windows").is_err()).to_equal(true)
+
+    it "computes deterministic portable cache keys sensitive to inputs and target ABI":
+        val k1 = checked_literal_cache_key_v1("ip", "IpAddr", "fp1", "1", "1", "127.0.0.1", "x86_64-unknown-linux-gnu", "sysv")
+        val k2 = checked_literal_cache_key_v1("ip", "IpAddr", "fp1", "1", "1", "127.0.0.1", "x86_64-unknown-linux-gnu", "sysv")
+        val k3 = checked_literal_cache_key_v1("ip", "IpAddr", "fp2", "1", "1", "127.0.0.1", "x86_64-unknown-linux-gnu", "sysv")
+        val k4 = checked_literal_cache_key_v1("ip", "IpAddr", "fp1", "1", "1", "127.0.0.2", "x86_64-unknown-linux-gnu", "sysv")
+        val k5 = checked_literal_cache_key_v1("ip", "IpAddr", "fp1", "1", "1", "127.0.0.1", "aarch64-unknown-linux-gnu", "aapcs64")
+        expect(k1).to_equal(k2)
+        expect(k1 == k3).to_equal(false)
+        expect(k1 == k4).to_equal(false)
+        expect(k1 == k5).to_equal(false)

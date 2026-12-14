@@ -166,6 +166,15 @@ pub fn build_hir_fn_perf_context_v1(hir_mod: HirModule, fn_hir: HirFunction, nog
                             case None: pass_do_nothing
                         work.push(_HirCollectItemV1.BlockItem(then_b))
                         work.push(_HirCollectItemV1.ExprItem(cond_e))
+                    case HirExprKind.IfChain(arms, chain_else):
+                        match chain_else:
+                            case Some(eb): work.push(_HirCollectItemV1.BlockItem(eb))
+                            case None: pass_do_nothing
+                        var ai = arms.len() - 1
+                        while ai >= 0:
+                            work.push(_HirCollectItemV1.BlockItem(arms[ai].then_))
+                            work.push(_HirCollectItemV1.ExprItem(arms[ai].cond))
+                            ai = ai - 1
                     case HirExprKind.Block(inner_b):
                         work.push(_HirCollectItemV1.BlockItem(inner_b))
                     case _:
@@ -304,6 +313,14 @@ fn _analyze_hir_transform_purity(
             res.has_unknown_call_effect = true
             return res
 
+# The variable a store writes into: `v`, `v[i]`, `v.f`, `v.0`, nested.
+fn _hir_place_root_sym_id(expr: HirExpr) -> i64:
+    match expr.kind:
+        case HirExprKind.Index(base, _): return _hir_place_root_sym_id(base)
+        case HirExprKind.Field(base, _, _): return _hir_place_root_sym_id(base)
+        case HirExprKind.TupleIndex(base, _): return _hir_place_root_sym_id(base)
+        case _: return _hir_expr_var_sym_id(expr)
+
 fn _expr_mutates_or_escapes_sym(expr: HirExpr, target_sym_id: i64) -> bool:
     match expr.kind:
         case HirExprKind.MethodCall(recv, mname, args, _):
@@ -323,11 +340,21 @@ fn _expr_mutates_or_escapes_sym(expr: HirExpr, target_sym_id: i64) -> bool:
                 if _hir_expr_var_sym_id(a.value) == target_sym_id or _expr_mutates_or_escapes_sym(a.value, target_sym_id):
                     return true
             return false
-        case HirExprKind.Lambda(_, _, captures):
+        case HirExprKind.Lambda(_, body, captures):
+            # The lint-time lowering leaves `captures` empty: scan the body too.
             for cap in captures:
                 if cap.id == target_sym_id:
                     return true
-            return false
+            return _hir_expr_var_sym_id(body) == target_sym_id or _expr_mutates_or_escapes_sym(body, target_sym_id)
+        case HirExprKind.IfChain(arms, chain_else):
+            for arm in arms:
+                if _expr_mutates_or_escapes_sym(arm.cond, target_sym_id) or _block_mutates_or_escapes_sym(arm.then_, target_sym_id, -1, -1, false):
+                    return true
+            match chain_else:
+                case Some(eb):
+                    return _block_mutates_or_escapes_sym(eb, target_sym_id, -1, -1, false)
+                case None:
+                    return false
         case HirExprKind.Binary(_, l, r):
             return _expr_mutates_or_escapes_sym(l, target_sym_id) or _expr_mutates_or_escapes_sym(r, target_sym_id)
         case HirExprKind.Unary(_, inner):
@@ -364,7 +391,7 @@ fn _block_mutates_or_escapes_sym(
             val st = block.stmts[i]
             match st.kind:
                 case HirStmtKind.Assign(lhs, _, rhs):
-                    if _hir_expr_var_sym_id(lhs) == target_sym_id or _expr_mutates_or_escapes_sym(lhs, target_sym_id) or _expr_mutates_or_escapes_sym(rhs, target_sym_id):
+                    if _hir_place_root_sym_id(lhs) == target_sym_id or _hir_expr_var_sym_id(rhs) == target_sym_id or _expr_mutates_or_escapes_sym(lhs, target_sym_id) or _expr_mutates_or_escapes_sym(rhs, target_sym_id):
                         return true
                 case HirStmtKind.Let(_, _, init):
                     if _hir_expr_var_sym_id(init) == target_sym_id or _expr_mutates_or_escapes_sym(init, target_sym_id):

@@ -376,3 +376,141 @@ is cache-lane scheduling, not done here.
   - Re-derived `config/check/must_check_gates.sdn` wired universe: 278 unique scripts referenced, 58 lacking em-dash verdict tokens (`PASS —`/`FAIL —`/`ERROR —`).
   - Fixed `scripts/check/check-rt-free-abi.shs`: removed `rg ... || true` fail-open laundering, fixed regex false-positive matching `_insert_free` / trailing commas after `)`, added explicit `ERROR — nothing was checked` (`exit 2`) and `PASS —`/`FAIL —` em-dash verdicts. Verified clean-PASS (`PASS — 6 rt_free ABI checks passed`, `exit 0`), sabotage-FAIL (`exit 1`), missing-root-ERROR (`exit 2`), and `test/01_unit/runtime/rt_free_abi_contract_spec.spl` (1/1 PASS).
   - Remaining non-conforming wired backlog in `config/check/must_check_gates.sdn`: 57 of 278. Status remains `open` as the backlog tracker.
+
+## 2026-12-13 SimpleOS atomic ownership and build plans
+
+The atomic slot guard accepted comment-only assembly. It now delegates
+shared host and AArch64/RV64 checks to the provider guard and verifies
+x86 lock instructions at the start of assembly lines. The harden probe
+guard previously accepted duplicate, conflicting mode fields and rejected
+valid defaults under inherited path overrides. It now isolates defaults,
+requires an unambiguous value per checked field and checks refusal status.
+The seven cases in test/01_unit/scripts/simpleos_build_and_atomic_guards_test.shs
+passed, including real host and cross compiler probes. Wider census open.
+
+## 2026-12-14 Inventory errors and focused fixture selection
+
+TODO 1277 has 29 remaining findings outside the 37-entry baseline, down
+from 34. The baseline is unchanged. Comment-policy checks now distinguish
+an empty change set (SKIP) from failed Git discovery. Differential checks
+validate selected paths and manifest row counts. Nine comment-policy cases
+and five differential inventory cases passed. The differential fixture
+checks discovery with a stub driver and makes no compiler parity claim.
+
+Phase 4 scheduling fixtures rejected partial discovery and counted six
+regular receipt files. The sharded claim test checked both tables and
+rejected a missing temporary directory. The focused shard harness passed
+with an explicit tracked entry after its obsolete fallback was removed.
+
+## 2026-12-14 Stage, release, Caret and backend guard inventories
+
+TODO 1277 now tracks 25 findings outside the unchanged baseline. Fourteen
+stage fixtures covered revision selection, partial discovery and spaced
+paths. Six GitHub policy cases and six Caret cases checked inventory errors.
+The Phase 5 self-test rejected empty and partial compiler scans and the
+disconnected adapter mutation alongside the existing dispatch controls.
+
+The live Phase 5 scan now reaches the direct Lean backend import in
+src/compiler/90.tools/verify/source_model_v1.spl (TODO 1279). Both versions
+of the live Caret check reported 746 present and 1156 missing file targets
+(TODO 1280). Both checks still fail on this tree. No production stage
+binaries were run for the stage inventory fixtures.
+
+## 2026-12-14 Lean backend composition (TODO 1279)
+
+The source-model worker now belongs to app/gen_lean. The Phase 5 live check
+passed with 2983 nonempty compiler sources and 71 relocations. The new
+backend spec exported a typed MIR module through the actual Lean plugin and
+checked both namespace boundaries. All eight changed Simple files parsed
+after repairing the missing colon in the fixed-array spec.
+
+The Linux compiler-library interpreter passed nine source-model worker
+examples. Six failed at MirLowering.new_for_target in
+enum_semantic_lowering_v1.spl before export. The direct plugin test does
+not qualify full source export. A matching self-hosted CLI was unavailable.
+The unit graph showed no new upward imports. The two new forward edges
+to c-tools and c-semantics are declared. Unrelated graph and inventory
+drift remains outside this change.
+
+## 2026-12-14 Startup, trait and evidence guard coverage
+
+TODO 1277 now has 19 findings outside the unchanged baseline. The live
+trait guard counted 3214 nonempty compiler files. Caret checked 19 push
+scripts. The dedicated-host structural check read 231 backend files and
+both CRT variants while keeping the Stage 4 stdout marker intact.
+
+Sixteen isolated controls covered partial traversal, spaced paths, empty
+inventories and negative wiring cases. The Linux diagnostic adapter checked
+six bundles, the matrix collector rejected the specific missing FreeBSD
+owner, and all nine retention scenarios passed. These are host tests.
+They do not establish guest execution or rendered output.
+
+## 2026-12-14 Structural mutations, source scanning and link evidence
+
+TODO 1277 now tracks 13 findings outside the existing baseline. The M3
+suite rejected 25 mutations and the reverse-reference suite rejected 14.
+The checks follow the current parse support owner, conditional path
+comparison and indexed SCC publisher. Both suites require a rejection
+status of 1 and count only mutations that actually changed the source.
+
+Three controls covered unexpected checker exits and duplicate line cursors
+in one scanner. The host allocation model passed for two distinct scanners.
+Four SCV driver controls covered empty expectations and partial command
+results. Seven font inventory controls stopped at compiler invocation.
+Six link-plan controls used compiled fixture objects. Full SCV execution,
+font raster parity and live GPU execution were outside these controls.
+
+## 2026-12-14 Provider, policy, kernel matrix and bootstrap inventories
+
+Five findings remain outside the unchanged baseline in TODO 1277. The
+self-review policy check passed with Node 22 and 861 local files. Ten
+kernel matrix controls, eight provider controls and thirteen bootstrap
+inventory and SDK cases passed. A real object with a receiver reference
+and an unreadable symbol table exercised the object checks. These controls
+do not run a Windows build, kernel matrix or full six-root compiler job.
+
+The separate receiver admission contract still fails on the missing
+LLVM probe call in bootstrap-from-scratch.sh. The base revision lacks
+that call too. TODO 1281 tracks bootstrap integration and provenance.
+
+## 2026-12-14 Five remaining scan findings outside the baseline
+
+The full scan passed across 238 guards, with 37 existing baseline entries
+and zero new findings. TODO 1277 remains open for those entries and the
+separate PID and unsafe-call drift.
+
+The uncached C syntax check on 1be5ebad8aa compiled 470 files and skipped
+32 for unavailable dependencies. The first run had failed on four vector
+sources and one freestanding probe under the host target. The check now
+selects NEON and RVV targets explicitly and exercises the UART probe for
+ARM32, AArch64 and RISC-V. Three independent branch mutations failed as
+expected. Eight C inventory controls and 28 PR-fast controls passed.
+
+Eight macOS evidence controls, fourteen guest-script controls and thirty
+RISC-V render self-test fixtures passed. These cover the checkers only.
+No VM, real display, notarization or signing service was used.
+
+### 2026-12-14 — Six guard inventories
+
+The census checked 238 scanning guards with 31 baseline entries remaining and zero new findings. The bootstrap scan covered 17,747 files. The JIT scan covered 154 codegen and 384 runtime files after registering three string exports and checking 11 compiler-owned process bridges separately.
+
+Strict extern registration still reports 1,455 unregistered sites among 15,413 declarations. API review has 110 additions (TODO 1282). Caret traced 1,220 of 1,497 symbols with stale rows (TODO 1283). Full parity needs the missing upstream Claude source checkout. These are outstanding checks.
+
+### 2026-12-14 — Public evidence and native discovery
+
+The public evidence check scanned 125 files. Seven public evidence controls, ten hygiene controls and nine native discovery controls passed. Native builds were outside these fixture checks. The census now lists 27 exceptions across 238 guards. The bootstrap portability entry matches quoted workflow assertions and remains recorded for classifier review.
+
+### 2026-12-14 — Final scan exceptions
+
+The scan census covered 225 guards with no exceptions. The last ten entries
+covered provider freshness, source manifests, matrix discovery, FPGA inputs,
+manual layout and targeted Chrome and library lookups. Seven regression suites
+passed 78 cases. The hosted WM self-test checked 11,805 sources. The strict
+manual inventory counted 18,545 manuals with zero misplaced executable specs.
+A failed CUDA device probe now fails a required CUDA check even with cached
+libraries present.
+
+The separate silent failure audit at `5ecfeba4186` reported 1,403 findings
+outside its baseline across 12,055 sites. None named a changed script. TODO
+1277 retains that work and the earlier budget, PID and unsafe-call findings.
+These checks do not verify live GUI, board or accelerator execution.

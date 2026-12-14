@@ -6,7 +6,7 @@ use std.nogc_sync_mut.spec.evidence_result.{parse_test_result_evidence_v1}
 # import discovery, cache, fork, composite, QEMU, or daemon modules.
 #
 # NOTE on zero-executed detection: this file deliberately does NOT use
-# std.test_runner.test_result_wrapper.build_interpreter_result_wrapper (the
+# app.test_runner.nogc_async_mut.test_result_wrapper.build_interpreter_result_wrapper (the
 # usual cross-module "wrap the source + panic on get_executed_test_count()==0"
 # contract). That harness generates `use std.spec.{print_summary, ...}`, and in
 # this interpreter-mode default-family context `std.spec` resolves to the
@@ -32,17 +32,18 @@ use compiler.driver.cache.postbuild_coordinator_v1.{postbuild_record_v1}
 use app.io.cli_ops.{cli_current_exe_path}
 use std.spec.in_development.{source_is_in_development, in_development_explicit_line}
 use std.spec.platform_os.{platform_os_skip_reason, platform_skip_line, platform_skip_summary_line}
-use std.test_runner.test_runner_files.{file_get_platform_tags}
+use app.test_runner.nogc_async_mut.test_runner_files.{file_get_platform_tags}
 use std.io_runtime.{host_os}
 
 # Files skipped by a host-OS @platform tag in this process (directory summary).
 var _single_platform_skips: i64 = 0
-use std.test_runner.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES, TestRunOutcome, test_run_outcome_exit_code}
+use app.test_runner.nogc_async_mut.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES, TestRunOutcome, test_run_outcome_exit_code}
 use app.test_runner_new.client_arg_shape.{client_tag_value, client_select_tagged, client_dropped_execution_flags}
+use app.test_runner_new.spec_timeout.{spec_declared_timeout, spec_declared_exec_limit, spec_has_jit_entry}
 use app.test_runner_new.timeout_budget.{client_default_timeout_secs}
-use std.test_runner.child_cwd.{spec_child_launch_plan, child_cwd_absolute, child_cwd_anchor_path}
+use app.test_runner.nogc_sync_mut.child_cwd.{spec_child_launch_plan, child_cwd_absolute, child_cwd_anchor_path}
 use std.sffi.env.{env_cwd_raw, env_set_cwd_raw}
-use std.nogc_sync_mut.test_runner.resource_policy.{test_max_procs_value_valid}
+use app.test_runner.nogc_sync_mut.resource_policy.{test_max_procs_value_valid}
 # Single source of truth for the six-class outcome contract
 # (OK/ERROR/CRASHED/TERMINATED/TIMEOUT/NOT_RUN) frozen in
 # .spipe/unstable_test_mode/state.md. The single-spec path used to have NO
@@ -51,20 +52,20 @@ use std.nogc_sync_mut.test_runner.resource_policy.{test_max_procs_value_valid}
 # so a crash reported "no examples executed" instead of CRASHED. Reused rather
 # than reimplemented on purpose -- a second copy of this classification would
 # drift out of sync exactly as the duplicated composite-grammar parsers did.
-use std.test_runner.compiler_select.{select_test_child_binary}
-use std.test_runner.test_runner_args.{parse_test_args}
-use std.test_runner.test_config.{load_test_config}
-use std.test_runner.test_runner_modes.{run_spl_doctest_mode}
-use std.test_runner.sdoctest.config.{load_sdoctest_config}
-use std.test_runner.sdoctest.runner.{run_sdoctest_mode, print_sdoctest_summary}
-use std.nogc_sync_mut.test_runner.test_executor_parsing.{make_result_from_output, parse_blocked_examples, spec_source_has_raw_assert, shell_safe_child_binary_path, count_lines_containing, count_real_examples}
+use std.nogc_sync_mut.test_runner.compiler_select.{select_test_child_binary}
+use app.test_runner.nogc_async_mut.test_runner_args.{parse_test_args}
+use app.test_runner.nogc_async_mut.test_config.{load_test_config}
+use app.test_runner.nogc_async_mut.test_runner_modes.{run_spl_doctest_mode}
+use app.test_runner.nogc_async_mut.sdoctest.config.{load_sdoctest_config}
+use app.test_runner.nogc_async_mut.sdoctest.runner.{run_sdoctest_mode, print_sdoctest_summary}
+use app.test_runner.nogc_sync_mut.test_executor_parsing.{make_result_from_output, parse_blocked_examples, spec_source_has_raw_assert, shell_safe_child_binary_path, count_lines_containing, count_real_examples}
 use std.string_core.{char_code}
 use std.common.coverage_sdn.{parse_coverage_sdn, merge_coverage, render_coverage_sdn}
 use common.plugin.aspect_params.{aspect_coverage_cutover_policy_v1}
-use app.test_daemon.light_protocol.{timeout_verdict_line, has_verdict_line, exit_code_reason, unrun_verdict_line, unrun_reason, ran_verdict_line, blocked_reason_line}
-use std.test_runner.test_runner_config.{resolve_effective_profile, apply_mcdc_mode_env, mcdc_mode_error_message}
-use std.test_runner.test_runner_execute.{run_test_file_interpreter, mcdc_compiler_lacks_probes, MCDC_UNAVAILABLE_REASON}
-use std.test_runner.test_runner_mcdc_report.{test_runner_mcdc_run_gate}
+use app.test_daemon.light_protocol.{timeout_verdict_line, silent_worker_exit_verdict, has_verdict_line, exit_code_reason, unrun_verdict_line, unrun_reason, ran_verdict_line, blocked_reason_line}
+use app.test_runner.nogc_async_mut.test_runner_config.{resolve_effective_profile, apply_mcdc_mode_env, mcdc_mode_error_message}
+use app.test_runner.nogc_async_mut.test_runner_execute.{run_test_file_interpreter, mcdc_compiler_lacks_probes, MCDC_UNAVAILABLE_REASON}
+use app.test_runner.nogc_sync_mut.test_runner_mcdc_report.{test_runner_mcdc_run_gate}
 
 use std.io_runtime.{file_exists, file_read_nullable}
 use std.nogc_sync_mut.io_runtime.{file_read}
@@ -90,23 +91,24 @@ fn _single_infix_matchers() -> [text]:
     ["to_equal", "to_be", "to_contain", "to_start_with", "to_end_with", "to_be_greater_than", "to_be_less_than", "to_be_at_least", "to_be_at_most", "to_be_nil", "to_be_truthy", "to_be_falsy", "to_be_true", "to_be_false", "to_have_length", "to_be_empty"]
 
 fn _single_expect_paren_end(trimmed: text) -> i64:
-    # Index of the `)` closing the `(` of a leading `expect(`, skipping nested
+    # Byte offset of the `)` closing the `(` of a leading `expect(`, skipping nested
     # parens and string literals; -1 when unbalanced.
     var depth = 0
     var in_string = false
     var i = 6
-    while i < trimmed.len():
-        val ch = trimmed.substring(i, i + 1)
+    val end_byte = trimmed.byte_len()
+    while i < end_byte:
+        val ch = trimmed.byte_at(i)
         if in_string:
-            if ch == "\\":
+            if ch == 92:
                 i = i + 1
-            elif ch == "\"":
+            elif ch == 34:
                 in_string = false
-        elif ch == "\"":
+        elif ch == 34:
             in_string = true
-        elif ch == "(":
+        elif ch == 40:
             depth = depth + 1
-        elif ch == ")":
+        elif ch == 41:
             depth = depth - 1
             if depth == 0:
                 return i
@@ -126,7 +128,7 @@ fn _single_rewrite_paren_subject_matcher(line: text, trimmed: text) -> text:
         return line
     val word = rest.trim()
     val subject = trimmed.substring(0, close + 1)
-    val indent_len = line.len() - line.trim_start().len()
+    val indent_len = line.byte_len() - line.trim_start().byte_len()
     val indent = line.substring(0, indent_len)
     for matcher in _single_infix_matchers():
         if word == matcher:
@@ -134,27 +136,28 @@ fn _single_rewrite_paren_subject_matcher(line: text, trimmed: text) -> text:
         if word.starts_with(matcher + "("):
             return indent + subject + "." + word
         if word.starts_with(matcher + " "):
-            val expected = word.substring(matcher.len() + 1).trim()
+            val expected = word.substring(matcher.byte_len() + 1).trim()
             if expected.len() == 0:
                 return line
             return indent + subject + "." + matcher + "(" + expected + ")"
     line
 
 fn _single_trailing_comment_start(line: text) -> i64:
-    # Index of a `#` that starts a trailing comment (outside string literals),
+    # Byte offset of a `#` that starts a trailing comment (outside string literals),
     # or -1. Kept out of the rewrite so it never lands inside a matcher arg.
     var in_string = false
     var i = 0
-    while i < line.len():
-        val ch = line.substring(i, i + 1)
+    val end_byte = line.byte_len()
+    while i < end_byte:
+        val ch = line.byte_at(i)
         if in_string:
-            if ch == "\\":
+            if ch == 92:
                 i = i + 1
-            elif ch == "\"":
+            elif ch == 34:
                 in_string = false
-        elif ch == "\"":
+        elif ch == 34:
             in_string = true
-        elif ch == "#":
+        elif ch == 35:
             return i
         i = i + 1
     -1
@@ -163,7 +166,7 @@ fn _single_rewrite_infix_expect_line(line: text) -> text:
     val comment_at = _single_trailing_comment_start(line)
     if comment_at > 0:
         val code = line.substring(0, comment_at)
-        val code_end = code.trim_end().len()
+        val code_end = code.trim_end().byte_len()
         val rewritten = _single_rewrite_infix_expect_code(code.substring(0, code_end))
         return rewritten + line.substring(code_end)
     _single_rewrite_infix_expect_code(line)
@@ -182,10 +185,10 @@ fn _single_rewrite_infix_expect_code(line: text) -> text:
         val split_at = trimmed.index_of(needle)
         if split_at >= 0:
             val actual = trimmed.substring(7, split_at).trim()
-            val expected = trimmed.substring(split_at + needle.len()).trim()
+            val expected = trimmed.substring(split_at + needle.byte_len()).trim()
             if actual.len() == 0 or expected.len() == 0:
                 return line
-            val indent_len = line.len() - line.trim_start().len()
+            val indent_len = line.byte_len() - line.trim_start().byte_len()
             val indent = line.substring(0, indent_len)
             return indent + "expect(" + actual + ")." + matcher + "(" + expected + ")"
         i = i + 1
@@ -194,8 +197,9 @@ fn _single_rewrite_infix_expect_code(line: text) -> text:
 fn _single_last_slash(s: text) -> i64:
     var idx = -1
     var i = 0
-    while i < s.len():
-        if s.substring(i, i + 1) == "/":
+    val end_byte = s.byte_len()
+    while i < end_byte:
+        if s.byte_at(i) == 47:
             idx = i
         i = i + 1
     idx
@@ -468,27 +472,6 @@ fn spec_has_slow_it_from_source(content: text) -> bool:
     """True when `content` declares a `slow_it ` block."""
     content.contains("slow_it ")
 
-fn _single_parse_directive_i64(content: text, prefix: text) -> i64:
-    """Parse non-negative integer immediately following `prefix` (0 when absent/invalid)."""
-    val idx = find_raw(content, prefix)
-    if idx < 0:
-        return 0
-    var pos = idx + prefix.byte_len()
-    val n = content.byte_len()
-    var value: i64 = 0
-    var digits = 0
-    while pos < n:
-        val c = content.char_code_at(pos)
-        if c >= 48 and c <= 57:
-            value = value * 10 + (c - 48)
-            digits = digits + 1
-            pos = pos + 1
-        else:
-            break
-    if digits == 0:
-        return 0
-    value
-
 fn file_has_di_test_tag_from_source(content: text) -> bool:
     """Pure variant of `file_has_di_test_tag` operating on preloaded source."""
     content.contains("# @di_test")
@@ -496,7 +479,7 @@ fn file_has_di_test_tag_from_source(content: text) -> bool:
 fn file_has_di_test_tag(file_path: text) -> bool:
     """Check if file has # @di_test tag, allowing DI modifications in system tests.
 
-    Mirrors std.test_runner.test_runner_files.file_has_di_test_tag. Duplicated
+    Mirrors app.test_runner.nogc_async_mut.test_runner_files.file_has_di_test_tag. Duplicated
     here (rather than imported) so this child runner stays independent of
     std.test_runner.* per the file-level design note above."""
     val content = file_read(file_path)
@@ -504,7 +487,7 @@ fn file_has_di_test_tag(file_path: text) -> bool:
 
 fn spec_exec_limit_from_source(content: text) -> i64:
     """Pure variant of `spec_exec_limit_directive` operating on preloaded source."""
-    _single_parse_directive_i64(content, "# @exec_limit ")
+    spec_declared_exec_limit(content).value
 
 fn spec_exec_limit_directive(file_path: text) -> i64:
     """Parse `# @exec_limit <N>` from a spec header (0 when absent/invalid).
@@ -516,9 +499,39 @@ fn spec_exec_limit_directive(file_path: text) -> i64:
     val content = file_read(file_path)
     spec_exec_limit_from_source(content)
 
+fn spec_collector_only_from_source(content: text, report_requested: bool) -> bool:
+    """Opt in only on the first line. A requested report always owns the collector."""
+    if report_requested:
+        return false
+    content.starts_with("# @coverage_collector\n") or content.starts_with("# @coverage_collector\r\n")
+
+fn _restore_collector_env(key: text, previous: text) -> bool:
+    if previous == "":
+        return env_remove_process(key)
+    env_set(key, previous)
+
+fn _run_collector_spec(binary: text, args: [text], timeout_ms: i64, output: text) -> (text, text, i64):
+    # The child reads this flag once during startup. Keep its automatic flush
+    # away from report artifacts, and restore the parent even after a timeout.
+    val previous_flag = env_get("SIMPLE_COVERAGE")
+    val previous_output = env_get("SIMPLE_COVERAGE_OUTPUT")
+    if not env_set("SIMPLE_COVERAGE_OUTPUT", output):
+        return ("", "cannot set spec collector output", 1)
+    if not env_set("SIMPLE_COVERAGE", "1"):
+        val _ = _restore_collector_env("SIMPLE_COVERAGE_OUTPUT", previous_output)
+        return ("", "cannot enable spec collector", 1)
+    val child = process_run_bounded_spec_child(binary, args, timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
+    val restored_flag = _restore_collector_env("SIMPLE_COVERAGE", previous_flag)
+    val restored_output = _restore_collector_env("SIMPLE_COVERAGE_OUTPUT", previous_output)
+    if file_exists(output):
+        val _ = file_delete(output)
+    if not restored_flag or not restored_output:
+        return ("", "cannot restore spec collector environment", 1)
+    child
+
 fn spec_jit_spec_entry_from_source(content: text) -> bool:
     """Pure variant of `spec_jit_spec_entry_directive` operating on preloaded source."""
-    content.starts_with("# @jit_spec_entry\n") or find_raw(content, "\n# @jit_spec_entry\n") >= 0
+    spec_has_jit_entry(content)
 
 fn spec_jit_spec_entry_directive(file_path: text) -> bool:
     """True when the spec header carries `# @jit_spec_entry`.
@@ -543,7 +556,7 @@ fn spec_jit_spec_entry_directive(file_path: text) -> bool:
 
 fn spec_timeout_secs_from_source(content: text) -> i64:
     """Pure variant of `spec_timeout_secs_directive` operating on preloaded source."""
-    _single_parse_directive_i64(content, "# @timeout_secs ")
+    spec_declared_timeout(content).value
 
 fn spec_timeout_secs_directive(file_path: text) -> i64:
     """Parse `# @timeout_secs <N>` from a spec header (0 when absent/invalid).
@@ -964,7 +977,7 @@ fn _phase7_receipt_value(receipt: text, key: text) -> text:
     for line in receipt.split("\n"):
         if line.starts_with(prefix):
             matches = matches + 1
-            value = line.substring(prefix.len())
+            value = line.substring(prefix.byte_len())
     if matches == 1: value else: ""
 
 fn _phase7_child_receipt_valid(receipt: text, parent_pid: i64) -> bool:
@@ -980,16 +993,7 @@ fn _phase7_child_receipt_valid(receipt: text, parent_pid: i64) -> bool:
         _phase7_receipt_value(receipt, "status") == "pass"
 
 fn _cov_dots_to_slashes(s: text) -> text:
-    var out = ""
-    var i = 0
-    while i < s.len():
-        val ch = s.substring(i, i + 1)
-        if ch == ".":
-            out = out + "/"
-        else:
-            out = out + ch
-        i = i + 1
-    out
+    s.replace(".", "/")
 
 fn _cov_targets(spec_src: text) -> [text]:
     """Target source files: `@cover <path>` annotations plus std./lib./app.
@@ -1624,7 +1628,7 @@ fn _run_single_target_impl(args: [text]) -> i64:
         print platform_skip_summary_line(1)
         return 0
     # MC/DC: resolve the mode exactly like the full runner (same profile
-    # resolution, same waiver rules -- std.test_runner.test_runner_config).
+    # resolution, same waiver rules -- app.test_runner.nogc_async_mut.test_runner_config).
     # The attempt itself runs INSIDE the lane body below (_single_mcdc_attempt),
     # after the child, so MC/DC never replaces a lane feature.
     # `--no-session-daemon` only means "do not use the daemon"; it must never
@@ -1814,7 +1818,12 @@ fn _run_single_target_impl(args: [text]) -> i64:
     # scrub does not remove the pins from the spec child itself. See
     # std/nogc_sync_mut/io/process_ops.spl (SIMPLE_TEST_CHILD_ENV_SCRUB_ENV).
     val _ = env_set(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, "1")
-    val (stdout, stderr, code) = process_run_bounded_spec_child(child_binary, child_args, timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
+    val child_start = time_now_unix_micros()
+    val (stdout, stderr, code) = if spec_collector_only_from_source(spec_source, cov_on):
+        _run_collector_spec(child_binary, child_args, timeout_ms, evidence_path + ".coverage.sdn")
+    else:
+        process_run_bounded_spec_child(child_binary, child_args, timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
+    val child_elapsed_ms = (time_now_unix_micros() - child_start) / 1000
     val _ = env_remove_process(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV)
     val _ = env_set(DIR_PREVENTION_ENV, previous_dir_prevention)
     if child_moved and not env_set_cwd_raw(runner_cwd):
@@ -1931,7 +1940,12 @@ fn _run_single_target_impl(args: [text]) -> i64:
     val nonblocked_failed = raw_failed - blocked_failed
     val blocked_passed = if has_verdict == 1: verdict_passed else: real_passed
     var blocked_count = 0
-    if code == -1 or code == 143 or code == 144:
+    val silent_exit_verdict = silent_worker_exit_verdict(run.path, combined, code, child_elapsed_ms, timeout_ms)
+    if silent_exit_verdict != "":
+        unverified_error = "worker exited {code} without a verdict after {child_elapsed_ms}ms"
+        print "error: test-runner: {unverified_error}"
+        print silent_exit_verdict
+    elif code == -1 or code == 143 or code == 144:
         # The runtime collapses timeout AND death-by-signal onto the one -1
         # sentinel; 143/144 arrive when an intermediate shell propagates a
         # SIGTERM. Both shapes need the frozen six-class classification, so

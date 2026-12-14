@@ -621,3 +621,128 @@ fn any_arm_against_a_typed_arm_is_not_a_value_join_error() {
         }
     }
 }
+
+fn assert_tuple_array_leaf(
+    module: &crate::hir::HirModule,
+    expr: &crate::hir::HirExpr,
+    slot: usize,
+    expected_elem: TypeId,
+    expected_size: Option<usize>,
+    label: &str,
+) {
+    let HirExprKind::Tuple(items) = &expr.kind else {
+        panic!("{label}: expected tuple arm, got {:?}", expr.kind)
+    };
+    let leaf = &items[slot];
+    let Some(HirType::Array { element, size }) = module.types.get(leaf.ty) else {
+        panic!("{label}: expected array leaf, got {:?}", module.types.get(leaf.ty))
+    };
+    assert_eq!(*element, expected_elem, "{label}: leaf element must not default to i32");
+    assert_eq!(*size, expected_size, "{label}: leaf size");
+}
+
+#[test]
+fn if_arm_tuple_empty_array_takes_sibling_element_type() {
+    for (body, param, expected_elem) in [
+        ("if c: (1, [], \"failed\") else: (0, paths, \"\")", "paths: [text]", TypeId::STRING),
+        ("if c: (1, paths, \"failed\") else: (0, [], \"\")", "paths: [text]", TypeId::STRING),
+        ("if c: (1, []) else: (0, paths)", "paths: [u8]", TypeId::U8),
+        ("if c: (1, paths) else: (0, [])", "paths: [u8]", TypeId::U8),
+    ] {
+        let source = format!("fn probe(c: bool, {param}) -> i64:\n    val r = {body}\n    0\n");
+        let module = parse_and_lower(&source).unwrap_or_else(|e| panic!("{body}: {e}"));
+        let Some(HirType::Tuple(elems)) = local_ty(&module, "probe", "r") else {
+            panic!("{body}: r must be a tuple")
+        };
+        assert!(
+            matches!(module.types.get(elems[1]), Some(HirType::Array { element, size: None }) if *element == expected_elem),
+            "{body}: joined tuple slot 1 must be the sibling slice, got {:?}",
+            module.types.get(elems[1])
+        );
+        let HirStmt::Let { value: Some(if_expr), .. } = &module.functions[0].body[0] else {
+            panic!("{body}: expected r initializer")
+        };
+        let HirExprKind::If {
+            then_branch,
+            else_branch: Some(else_branch),
+            ..
+        } = &if_expr.kind
+        else {
+            panic!("{body}: expected if expression")
+        };
+        let then_is_empty = body.starts_with("if c: (1, []");
+        assert_tuple_array_leaf(
+            &module,
+            then_branch,
+            1,
+            expected_elem,
+            if then_is_empty { Some(0) } else { None },
+            body,
+        );
+        assert_tuple_array_leaf(
+            &module,
+            else_branch,
+            1,
+            expected_elem,
+            if then_is_empty { None } else { Some(0) },
+            body,
+        );
+    }
+}
+
+#[test]
+fn if_arm_tuple_empty_array_takes_expected_fn_result_element_type() {
+    let source = concat!(
+        "fn probe() -> i64:\n",
+        "    val f: fn(bool) -> (i64, [u8]) = \\c: if c: (1, []) else: (0, [])\n",
+        "    0\n",
+    );
+    let module = parse_and_lower(source).expect("both empty tuple arms must take the declared [u8] element");
+    let HirStmt::Let { value: Some(lambda), .. } = &module.functions[0].body[0] else {
+        panic!("expected f initializer")
+    };
+    let HirExprKind::Lambda { body, .. } = &lambda.kind else {
+        panic!("expected lambda")
+    };
+    let HirExprKind::If {
+        then_branch,
+        else_branch: Some(else_branch),
+        ..
+    } = &body.kind
+    else {
+        panic!("expected lambda body if")
+    };
+    assert_tuple_array_leaf(&module, then_branch, 1, TypeId::U8, Some(0), "expected-type then");
+    assert_tuple_array_leaf(&module, else_branch, 1, TypeId::U8, Some(0), "expected-type else");
+}
+
+#[test]
+fn if_arm_tuple_array_repeat_keeps_its_element_and_mismatch_still_fails() {
+    let repeat = concat!(
+        "fn probe(c: bool, paths: [text]) -> i64:\n",
+        "    val r = if c: (1, [\"x\"; 0], \"failed\") else: (0, paths, \"\")\n",
+        "    0\n",
+    );
+    let module = parse_and_lower(repeat).expect("array repeat in tuple arm must lower");
+    let HirStmt::Let { value: Some(if_expr), .. } = &module.functions[0].body[0] else {
+        panic!("expected r initializer")
+    };
+    let HirExprKind::If { then_branch, .. } = &if_expr.kind else {
+        panic!("expected if")
+    };
+    assert_tuple_array_leaf(&module, then_branch, 1, TypeId::STRING, Some(0), "repeat [\"x\"; 0]");
+
+    let mismatch = concat!(
+        "struct Task:\n    paths: [text]\n",
+        "fn run_loop(f: fn(Task) -> (i64, [text], text)) -> i64:\n    0\n",
+        "fn main() -> i64:\n",
+        "    val runner: fn(Task) -> (i64, [text], text) = \\t:\n",
+        "        if t.paths.len() > 0:\n            (1, [1i32], \"failed\")\n",
+        "        else:\n            (0, [2i32], \"\")\n",
+        "    run_loop(runner)\n",
+    );
+    let err = parse_and_lower(mismatch)
+        .expect_err("populated [i32] in a tuple arm must still fail against declared [text]")
+        .to_string();
+    assert!(err.contains("E1003"), "{err}");
+}

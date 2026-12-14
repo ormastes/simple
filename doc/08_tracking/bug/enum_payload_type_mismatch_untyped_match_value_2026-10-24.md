@@ -1,6 +1,6 @@
 # enum_payload_type_mismatch_untyped_match_value
 
-Status: compiler fix committed (unverified: producer not rebuilt).
+Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: compiler fix committed (unverified: producer not rebuilt).
 
 Symptom: InferMode.Check payload mismatch (type_infer/inference_expr_calls.spl) for `val effs = match k: case Function(_, _, e): e case _: []`.
 

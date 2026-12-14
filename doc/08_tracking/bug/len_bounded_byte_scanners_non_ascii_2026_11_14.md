@@ -248,3 +248,229 @@ Spec: test/01_unit/lib/text/text_unit_parity_scanner_spec.spl
   - `test/01_unit/app/llm_caret/session_spec.spl`: **10/10 PASS**
   - `test/01_unit/app/llm_caret/claude_api_spec.spl`: **23/23 PASS**
   - `test/01_unit/app/llm_caret/openai_api_spec.spl`: **21/21 PASS**
+
+## 2026-12-09 Wave N+6 Wire/JSON/Protocol/Twin Caller Migration (`work/goal-w6-p2-scanner-json-ssp-20261209`)
+
+- **Migrated 20 disjoint wire/JSON/LSP/MCP/protocol/CLI/twin files to byte-consistent (`byte_len()`, `byte_at()`, `substring()`/`slice()`) scanning:**
+  - `src/lib/common/str_pure_twins.spl` (`twin_remove_prefix`, `twin_remove_suffix`, `twin_trim_start_matches`, `twin_trim_end_matches`, `twin_pad_char`, `twin_zfill`, `twin_repeat`, `twin_squeeze`, `twin_replace_first`, `twin_find_all`, `twin_partition`, `twin_rpartition`)
+  - `src/lib/common/ui/patch_wire.spl` (`_extract_text_field`, `_extract_nested_text_field`, `_find_from`) and `src/lib/common/ui/snapshot_wire.spl` (`_sw_extract_num`, `_sw_extract_str`)
+  - `src/lib/nogc_sync_mut/lsp/lsp_json.spl`, `src/lib/nogc_async_mut/lsp/lsp_json.spl`, `src/lib/gc_async_mut/lsp/lsp_json.spl` (`extract_field`, `extract_field_raw`, `extract_nested`, `extract_nested_raw`)
+  - `src/lib/nogc_async_mut/mcp/fileio_json.spl` (`extract_json_string_v2`, `extract_json_value`, `parse_params_json`)
+  - `src/lib/nogc_sync_mut/mcp_sdk/core/jsonrpc.spl` (`jsonrpc_parse_params`, `jsonrpc_error_code`, `jsonrpc_error_message`)
+  - `src/app/toolingd/protocol_adapters/framing.spl` (`_decimal`, `tooling_edge_decode_frame_v1`, `tooling_edge_encode_frame_v1`) and `src/app/protocol/framing.spl` (`frame_parse_decimal`)
+  - `src/app/cli/query_diagnostics.spl` (`_count_check_output_diagnostics_clean`, `_collect_check_output_diagnostics_json_clean`, `_extract_query_check_diagnostics`, `query_check_line_to_diagnostic_v1`, `_strip_diag_severity_prefix`) + `test/01_unit/app/cli/query_check_output_line_cursor_spec.spl`
+  - `src/app/cli_debug/_DebugCommands/session_and_backend.spl` (`extract_json_field`)
+  - `src/app/llm_caret/tools.spl` (`_json_get_int`, `_extract_object_at`, `_rfind_brace`, `_extract_input_object`, `parse_tool_use_blocks`, `parse_tool_use_tags`)
+  - `src/app/llm_caret/messaging/adapter/server/primitive_dispatch.spl` (`primitive_http_find`, `primitive_http_text`, `primitive_http_i64`, `primitive_http_query_i64`) and `src/app/llm_caret/messaging/mcp/protocol.spl` (`write_message`, `find_text`, `arg_text`, `arg_i64`)
+  - `src/app/llm_dashboard/data/jsonl_parser.spl` (`json_str`, `json_obj`) and `src/app/llm_dashboard/collectors/schedule_collector.spl` (`_extract_field`)
+  - `src/app/scv/db/github_provider.spl` (`db_github_safe_component`, `db_github_decimal`, `db_github_source_validate`, `db_github_json_depth`, `db_github_response`, `db_github_oid_valid`)
+  - `src/app/test_dep_graph_shared.spl` (`dep_graph_unescape_text`), `src/app/lint/render_adapter.spl` (`extract_message`), and `src/compiler/90.tools/duplicate_check/ollama_client.spl` (`parse_first_float_array`, `parse_float_array_from`)
+- **Baselines pruned:** removed 24 cleared rows from `scripts/check/text_len_bounded_byte_scan_baseline.txt` (**750 -> 726**) and 29 cleared rows from `scripts/check/text_len_unit_mix_baseline.txt` (**708 -> 679**); `check-text-len-unit-mix.shs` reports 0 new and 0 remaining hits across all 20 modified files (431 functions checked).
+- **Verified (`--mode=interpreter`):**
+  - `test/01_unit/lib/text/non_ascii_wire_and_protocol_scanners_spec.spl`: **4/4 PASS** (new regression spec)
+  - `test/01_unit/lib/text/non_ascii_mcp_sdk_scanners_spec.spl`: **3/3 PASS**
+  - `test/01_unit/lib/text/text_unit_parity_scanner_spec.spl`: **3/3 PASS**
+  - `test/01_unit/app/cli/query_diagnostics_spec.spl`: **15/15 PASS**
+  - `test/01_unit/app/cli/query_check_output_line_cursor_spec.spl`: **2/2 PASS**
+  - `test/01_unit/app/mcp_unit/mcp_jsonrpc_spec.spl`: **23/23 PASS**
+  - `test/01_unit/app/mcp/fileio_main_spec.spl`: **34/34 PASS**
+  - `test/01_unit/app/llm_caret/tools_spec.spl`: **52/52 PASS**
+  - `test/01_unit/app/svim/toolingd_adapter_spec.spl`: **6/6 PASS**
+  - `test/01_unit/app/protocol/jsonrpc_framing_spec.spl`: **26/26 PASS**
+  - `test/01_unit/app/scv/github_provider_spec.spl`: **9/9 PASS**
+  - `test/01_unit/app/duplicate_check/semantic_spec.spl`: **41/41 PASS**
+  - `test/01_unit/app/lsp_handlers_spec.spl`: **8/8 PASS**
+
+## 2026-12-11 Batch 7 Parser/Codec/Protocol/Path Migration (`work/rel100-ss6-lenscan2-20261211`, release/1.0.0)
+
+- **Migrated 42 len()-bounded scanners in 28 files** to `byte_len()` / `byte_at()` / `substring()`:
+  - protocol: `debug/{nogc_sync_mut,nogc_async_mut}/remote/protocol/gdb_rsp` (`compute_checksum`, `_hex_to_i32`),
+    `mcpgdb/resident_mi_v1` (`resident_mi_quote_v1`, `resident_mi_record_v1`, `resident_newline_v1`, `resident_take_line_v1`),
+    `stomp/message` (`encode_stomp_header_value`), `stomp/utilities` (`count_frames`), `http_server/tls_server`
+    (`alpn_from_extension_hex`), `contracts/mux/wire_primitives_v1` (`mux_wire_decode_u64_v1`), `structural/wire` (`wire_magic`),
+    `ui.ipc/protocol` (`_hex4_to_int`), `web/browser_session_url` (hostname / port / scheme scanners)
+  - codec / parser: `{nogc_sync_mut,nogc_async_mut}/df/df_io` (`csv_has_decimal`, `parse_csv_f64`, `parse_iso_date_days`),
+    `database/vector/codec` (`_parse_vector_f64`), `config_core/schema` (`config_parse_int`, `config_is_int_text`, `config_is_f64_text`),
+    `convert` (`parse_positive_i64_exact_or_zero`), `package/semver_old` (`parse_int_component`),
+    `{nogc_sync_mut,nogc_async_mut}/env/variables` (`expand_var`), `contracts/container/host_capability_sdn_v1` (`_decode_v1`),
+    hex decoders in `spipe/model/uid`, `js/node/buffer_module`, `composition/abi_digest`,
+    `llm_caret/claude_full/bridge` (`parseLeadingInt`, `parseSafeInteger`, `trimTrailingSlashes` x2)
+  - path: `oci/descriptor_v1` (`oci_layer_whiteout_target_v1`), `orchestration/resource_v1` (`resource_envelope_path`),
+    `ui/renderdoc_diff/jsonflat` (`json_pair_has_prefix`)
+- **Seed finding:** on the tracked `bin/simple.exe`, `char_code_at(i)` is character-indexed (`"h\u{e9}llo".char_code_at(2)` = 108),
+  so `len()` + `char_code_at` loops were moved to `byte_len()` + `byte_at()`, never to `byte_len()` + `char_code_at()`.
+- **Baselines pruned:** exactly the rows `check-text-len-unit-mix.shs --changed origin/release/1.0.0..HEAD src/lib src/app` reported
+  stale — 42 from `text_len_bounded_byte_scan_baseline.txt` (**646 -> 604**) and 3 from `text_len_unit_mix_baseline.txt`
+  (**642 -> 639**). Re-run: `PASS — 28 touched file(s) checked, ... 0 new, 0 stale`.
+- **Regression spec:** `test/01_unit/lib/text/non_ascii_parser_codec_scanners_spec.spl` uses the built-in describe/it (no
+  `use std.spec.*`, which does not load on the seed). `bin/simple.exe run` before the fix: 0/3 (checksum `e9` vs `6c`, whiteout
+  target cut to `etc/caf\xC3`, envelope cut to `caf\xC3`); after: **3/3 PASS**.
+- Remains open with 604 baselined rows.
+
+## 2026-12-11 Batch 8 Network/Auth/Protocol/Validator Migration (`work/rel100-ss6-lenscan3-20261211`, release/1.0.0)
+
+- **Migrated 58 len()-bounded scanners in 42 files** to `byte_len()` / `byte_at()` / `substring()`:
+  - auth / signature / constant-time: `tls/validation` (`constant_time_compare`), `structural/transfer/process_frame_auth`
+    (`process_transfer_auth_tag_matches`), `llm_caret/messaging/application/enrollment` (`enrollment_constant_match` — byte
+    compare; before, `"caf\u{e9}"` matched `"caf\u{e8}"`), `{app/llm_caret/workbench,lib/daemon_sdk}/distributed_grant_verification_v2`
+    (`distributed_signature_bytes_v2` — signed bytes were a char-count prefix of the message), `trust/script_signature`
+    (`script_signature_verify` sig/auth hex), `structural/digest/hash256` (`hash256_hex_valid`, `hash256_byte`),
+    `llm_dashboard/web_login` (`_auth_username_valid`)
+  - network / protocol: `udp_utils` (`calculate_datagram_checksum`, `create_fragment`), `ldap/build` (`ldap_text_bytes` — now the
+    UTF-8 bytes, not `char_code_at().to_u8()`), `io/windows_tcp` (`_tcp_decimal`), `web/browser_session_context`
+    (`_browser_csp_port_valid`), `simple_web_server/cli` (`hosted_web_listen_port`), `mcpgdb/backend_common`
+    (`find_lsp_message_for_id` — Content-Length is bytes), `mcpgdb/windows_gdb_v1` (`wg_number_v1`, `wg_register_v1`),
+    `mcpgdb/console_admission_v1` (`console_admission_v1_validate`), `mcp/nogc_async_mut/lazy_protocol_{io,schemas}`
+    (`make_init_response`, `make_tool_schema`), `endpoint_policy_v1` (`cidr_digits_v1`)
+  - remote / shell / git input: `scv/db/git_candidate` (`_db_candidate_remote_allowed`), `scv/db/git_settlement_transport`
+    (`_db_git_remote_allowed`; `remote[19:]` -> `remote.substring(19)`), `debug/remote/protocol/trace32` (`shell_quote`),
+    `verify/tooling_gate` (`parse_git_status_output`), `traceability/snapshot/{git_tree,push_refs}` (oid validators),
+    `scv/gateway_{config,draft_store}_v1`
+  - parsers / file formats: `sdn/structural_inline_lexer_v2` (`_inline_tokens_v2`), `js/engine/runtime` (`_node_package_json_main`),
+    `js/engine/interpreter_native` (`_native_webassembly_normalize_hex`), `browser_engine/html_tokenizer`
+    (`_named_reference_text_less`), `ndarray/ndarray_generators` (`array_from_csv_text`), `fs_driver/fat32_format`
+    (`_fat32_put_text`), `plugin/registry` (`_plugin_manifest_named_blocks`), `io/windows_image_owner` (`windows_image_decode`)
+  - container / process validators: `oci/{workload_v1,descriptor_v1}`, `linux/oci_runtime_v1` (`_safe_token`),
+    `container_session/podman_session_v1` (4 validators), `contracts/container/exec_v3` (`exec_name_v3`, `exec_path_v3`),
+    `io/process_ops` (`process_environment_key_valid_v1`), `io/windows_process_owner` (`windows_process_request_valid_v1`;
+    `assignment[0:separator]` -> `substring`)
+- **Deliberately not migrated this batch:** `mcp/main_dispatch` `_extract_result_text` (its finder `_mcp_disp_find` is char-sliced
+  and shared), `shell/shebang_script` `shebang_msys_quoted_word` and `llm_caret/redact` (mix `s[i]` char indexing throughout),
+  `mcpgdb/resident_mi_value_v1` (depends on char-indexed `GdbMiParser.find_char`), `semihost/reader` `load_smt_json_file`,
+  hash functions whose output would change stored digests (`_fnv1a_hex`, `fnv1a32_hex`), and the earlier skips
+  (`wrap_text_hard`, `cbor_text_to_bytes`, `platform/wire` `write_text`).
+- **Baselines pruned:** exactly the 58 rows `check-text-len-unit-mix.shs --changed origin/release/1.0.0..HEAD src/lib src/app`
+  reported stale from `text_len_bounded_byte_scan_baseline.txt` (**601 -> 543**); it reported 0 new / 0 stale unit-mix rows, so
+  `text_len_unit_mix_baseline.txt` is unchanged.
+- **Regression spec:** `test/01_unit/lib/text/non_ascii_protocol_auth_scanners_spec.spl` (built-in describe/it). On seed
+  `D:/dev/cargo-target-ss6b/release/simple.exe run`: before the fix **0/7** (LDAP bytes len 2, signature bytes len 5,
+  `caf\u{e9}` == `caf\u{e8}`, fragment `""`, shell quote `'caf\xC3'`, listen port `-1`, LSP frame `""`); after **7/7 PASS**.
+- **Existing specs of touched modules, seed `run` after the fix:** PASS — `tls_facade` 5/5, `browser_session_context` 2/2,
+  `parent_commit_authenticated_session` 3/3, `email_enrollment` 2/2, `distributed_grant_verification_v2` 6/6, `simple_web_server/config`
+  7/7, `trace32_runtime_config` 6/6, `script_signature` 6/6, `endpoint_policy_v1` 3/3, `tooling_gate` 8/8, `hash256_contract` 29/29,
+  `windows_image_decode` 4/4, `html_tokenizer` 55/55, `html_tokenizer_abrupt_comment` 4/4, `fat32_format` 5/5, `js_runtime_eval_coload`
+  3/3, `endpoint_network_decode_v1` 4/4, `podman_session_v1` 19/19, `traceability/{git_tree 9/9, push_refs 10/10}`,
+  `scv/gateway_{draft_service 5/5, service 10/10}`, `plugin/manifest` 5/5, `windows_command_owner_v2` 11/11, batch-7
+  `non_ascii_parser_codec_scanners` 3/3. Identical failures with the pre-fix sources restored (pre-existing): `gateway_publish_client_v2`
+  7/8, `console_admission_v1` 2/3 (`variable int not found` at spec:16), `browser_session_wasm_host` 106/110. Do not load on the
+  seed (pre-existing, outside the edited lines): `udp_utils_{numeric_guard,facade}` (E1003 `parse_address_port`, udp_utils.spl:568),
+  `linux/{engine_exec_codec_v3,containment_profile_v1}` (E1003 `distributed_operation_checkpoint_decode_v2`).
+  `browser_session_security_boundary_spec` timed out at 900 s.
+- Remains open with 543 baselined len()-bounded rows (unit-mix baseline unchanged).
+
+## Cleanup path containment under UTF-8 workspace names
+
+The cleanup predicate used the normalized root's character count as a byte
+offset. With a Korean workspace name and the workspace itself in the list
+of allowed roots, both source and documentation files passed the predicate.
+Switching the root offset to byte length fixed both failures. Seven direct
+Cranelift checks of the pure path helpers passed, including the Cargo cache
+exception, a build path, an ASCII control and two drive-prefix cases. No files were deleted during
+the probe. Other scanner rows remain open.
+
+## UTF-8 source and snapshot paths
+
+Byte-based cuts now use the full source or snapshot prefix in bootstrap
+inventory capture, compiler admission, source discovery, native closure
+requests and selectors, skip reports and native object cache keys. Direct
+Cranelift probes of production helpers and extracted path expressions
+reproduced ten incorrect results before the fix. All twelve cases passed
+afterward, including short filenames and v1/v2 source key equivalence.
+The scanner guard passed for the seven edited source files after removing
+eleven baseline entries. Unrelated scanners remain open.
+
+## Platform wire text fields
+
+The three platform writers now prefix the UTF-8 byte length after newline
+conversion. Readers decode the entire field before converting newlines back.
+Malformed input retains the existing per-byte replacement fallback.
+
+Direct Cranelift probes reproduced the short frame and exercised all three
+implementations with reduced platform types and a runtime UTF-8 adapter.
+Checks included Korean, accented and supplementary characters, empty and
+adjacent fields, cross-endian CRLF conversion and an out-of-range octet.
+Other scanner scopes remain open.
+
+## Bridge session keys and task IDs
+
+The bridge sanitizer collapsed both `/日本//café-a` and `/日本//café-b`
+to `-日本`. The task collector also cut through a multibyte character when
+removing the suffix from `café.task`. The bridge now collapses separators
+by character, and the collector uses byte lengths for substring offsets.
+
+Seven direct JIT cases covered both failures, supplementary characters,
+and ASCII controls. Two focused interpreter examples verified distinct
+session retrieval and explicit task ID precedence. Other scanner rows remain open.
+
+## 2026-12-13 bootstrap CLI values
+
+The bootstrap CLI used a character count as the end offset of 17 byte
+slices. It cut the extension off a fixture path and an authority script,
+and both `/tmp/café/exec-a` and `/tmp/café/exec-b` became `/tmp/café/exec-`.
+The parser now uses byte lengths and checks numeric flags as ASCII bytes.
+
+The Linux interpreter library harness reproduced all three failures in
+`test/02_integration/runtime/bootstrap_cli_utf8_spec.spl`. All four examples
+passed after the fix, including a full-width digit rejection with an exact
+diagnostic. The examples exercise planning only, without spawning a child.
+
+## 2026-12-14 — Compiler claims, editor paths and MCP edit requests
+
+The effect registry dropped the terminal function name after a multibyte
+module path, including an ASCII name. The layer equality decoder returned
+an empty view or a truncated final character. Both now use the byte end
+of the key when there is no second separator. Budget scanning uses bytes
+for the ASCII decimal grammar.
+
+Editor paths now use split and byte-offset search for lists, directories,
+filenames, extension dots and payload matches. Four new Unicode cases failed
+before the fix. The existing Markdown caller test now follows the delegation
+to the line renderer.
+
+The nogc_async_mut diag_edit_tools decoder previously stopped at the first escaped quote in the
+outer string or truncated the inner values. It now decodes the string once
+and parses the complete array with the bounded strict JSON parser. Invalid
+batches and batches over 100 edits are rejected before diagnostics or writes.
+The tests cover order-independent fields, consecutive edits, escaped quotes,
+empty replacements, wrong types and malformed tails. The outer request uses
+typed fields from params.arguments or the adapter argument object so an ID
+or metadata field cannot select the file. Lazy handlers are separate.
+
+Five baseline rows were removed. Compiler-library interpreter runs covered
+the repaired paths. TODO 1267 retains remaining scanner review and native
+and stdio qualification.
+
+## 2026-12-14 — Both lazy MCP multi-edit handlers
+
+Both lazy handlers now use the bounded decoder in
+`src/app/mcp/nogc_async_mut/multi_edit_core.spl`. The decoder imports
+the JSON parser without importing diagnostics or the dispatcher. The lazy
+handlers retain request order, including edits that depend on an earlier
+replacement. The diagnostic handler retains its reverse order.
+
+Each lazy handler failed two temporary-file examples before the fix. One
+handler applied the first edit of a malformed batch. Both now reject the
+batch before reading or writing the target. All four examples passed, along
+with the 100/101-pair boundary, three lazy import checks and four existing
+UTF-8 diagnostic and query cases. These compiler-library interpreter runs
+used an unavailable SIMPLE_BINARY to isolate editing from post-edit checks.
+Native diagnostics and stdio verification remain under TODO 1267.
+
+## 2026-12-14 — Native interface dependency slices
+
+The last dot of `東京.資料.Icon` is at byte 13 but character 5. The
+extractor used the byte position in a character slice, lost the binding
+and treated the import as affecting every consumer. On the parent branch,
+changing only the package changed the interface digest of a function
+returning `i64` even though it never referenced `Icon`.
+
+The scanner now visits bytes for ASCII delimiters and identifier runs and
+uses byte offsets for substring extraction. The separate non-ASCII fallback
+and seven mixed-unit baseline rows were removed. The identifier alphabet
+is unchanged.
+
+The compiler-library interpreter confirmed that re-pointing the import now
+changes a dependent digest and preserves the unrelated digest. It also
+passed the grouped import, alias, visibility, multiline string, trailing
+attribute and five existing interface-index cases. Native build qualification
+remains under TODO 1267.

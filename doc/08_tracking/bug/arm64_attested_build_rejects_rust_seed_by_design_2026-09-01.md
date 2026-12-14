@@ -1,6 +1,6 @@
 # arm64 attested build: `compiler-version-invalid` is a BY-DESIGN Rust-seed refusal, not a stale binary (2026-09-01)
 
-Status: **STALE** 2026-11-11 (lane p3-comp9; disposition first recorded by P3 compiler-seed
+Status: **closed-obsolete** (2026-12-11; prior STALE decision 2026-11-11) (lane p3-comp9; disposition first recorded by P3 compiler-seed
 lane 2026-11-10). The filed hypothesis (a rebuilt Rust seed would clear
 `compiler-version-invalid`) is stale: the attested builder's version/path filters
 are the guard working as designed and must not be weakened. The real remaining
@@ -146,3 +146,19 @@ addendum alone):
   tracked in `arm64_wm_vulkan_real_firmware_lane_blocked_2026-09-01.md`.
 
 Disposition: STALE. Header flipped OPEN → STALE 2026-11-11 (lane p3-comp9).
+
+
+## 2026-12-11 release retirement decision
+
+Administrative retirement of the stale seed-admission hypothesis only, at
+`d1aea57701b9ea434560b9d4416da9b451643a48`. The documented 2026-11-11 decision
+at `77be2266752d` is an ancestor of this release pin; its named guard and
+admission-script inputs have not changed. The last claim was released
+2026-12-11T08:18:46Z; exact-ID open release PR search returned no matches.
+Astra independently confirmed the old record is obsolete and the remaining
+acceptance work is preserved in the open
+[ARM64 WM/Vulkan real-firmware record](arm64_wm_vulkan_real_firmware_lane_blocked_2026-09-01.md).
+The [Stage 4 full CLI linker record](stage4_full_cli_unlinkable_579_unresolved_runtime_symbols_2026-09-01.md)
+remains separate. No requirement for admitted Stage 4 or real firmware has
+been retired. No product execution, fix verification, or release admission
+is claimed by this decision. Preserve this report and all historical evidence.

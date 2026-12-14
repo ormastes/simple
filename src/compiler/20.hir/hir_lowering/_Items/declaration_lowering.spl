@@ -28,14 +28,14 @@ pub fn declaration_lowering_publish_annotation_consumer_v1(subject: text,
         consumer: text, evidence: text):
     reverse_reference_owner_mark_known_v1("annotation-consumer")
     reverse_reference_register_annotation_v1(subject, consumer, evidence)
-use compiler.types.type_layout.{LayoutAttr, TypeLayoutKind, PlatformParseResult, PlatformDiagnosticLevel, PlatformLayoutDiagnostic}
+use compiler.common.layout_attributes.{LayoutAttr, TypeLayoutKind, PlatformParseResult}
 use compiler.common.dependency.visibility.{Visibility}
-use compiler.core.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, STMT_RETURN, stmt_get_tag, stmt_get_expr, stmt_get_name, stmt_get_type}
-use compiler.core.{EXPR_INT_LIT, EXPR_STRING_LIT, EXPR_BOOL_LIT, EXPR_NIL_LIT, EXPR_IDENT, EXPR_BINARY, EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_METHOD_CALL, EXPR_BLOCK, EXPR_RETURN, expr_get_tag, expr_get_int, expr_get_str, expr_get_left, expr_get_right, expr_get_args, expr_get_stmts}
-use compiler.core.{TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_EQ, TOK_NOT_EQ, TOK_LT, TOK_LT_EQ, TOK_GT, TOK_GT_EQ}
+use compiler.core.ast_stmt.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, STMT_RETURN, stmt_get_tag, stmt_get_expr, stmt_get_name, stmt_get_type}
+use compiler.core.ast_expr.{EXPR_INT_LIT, EXPR_STRING_LIT, EXPR_BOOL_LIT, EXPR_NIL_LIT, EXPR_IDENT, EXPR_BINARY, EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_METHOD_CALL, EXPR_BLOCK, EXPR_RETURN, expr_get_tag, expr_get_int, expr_get_str, expr_get_left, expr_get_right, expr_get_args, expr_get_stmts}
+use compiler.core.tokens.{TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_EQ, TOK_NOT_EQ, TOK_LT, TOK_LT_EQ, TOK_GT, TOK_GT_EQ}
 use compiler.frontend.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_TEXT, custom_primitive_bind_symbol, custom_primitive_is_name}
 use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_primitive_integer_bit_width_by_name}
-use compiler.core.{int_to_str}
+use compiler.core.types.{int_to_str}
 use compiler.core.parser_decls.{parser_unsafe_annotation_caps, parser_unsafe_annotation_reason}
 use compiler.common.assurance.unsafe_capabilities.{unknown_unsafe_capability_names, valid_unsafe_capability_names_help}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -200,9 +200,33 @@ impl HirLowering:
         val saved_fn_prescan_parameters = self.prescan_type_parameters
         var type_params: [HirTypeParam] = []
         var tpi = 0
+        val direct = not fn_.is_method and not fn_.is_static and not fn_.is_extern
         while tpi < fn_.type_params.len():
-            type_params = type_params.push(self.lower_type_param(fn_.type_params[tpi]))
+            type_params = type_params.push(self.lower_type_param(fn_.type_params[tpi], direct))
             tpi = tpi + 1
+        # Resolve the RHS only after all binders are in scope (I: Iter<Item=T>, T).
+        # Use the actual trait symbol, since erased builtin bounds shift indices.
+        if direct:
+            for index in 0..fn_.type_params.len():
+                val formal: ParserTypeParam = fn_.type_params[index]
+                if formal.associated_bindings.len() == 0: continue
+                var lowered: HirTypeParam = type_params[index]
+                var equalities: [HirAssociatedBinding] = []
+                for binding in formal.associated_bindings:
+                    if binding.bound_index < 0 or binding.bound_index >= formal.bounds.len():
+                        self.error("invalid associated type bound index", formal.span)
+                        continue
+                    val owner = self.lower_type(formal.bounds[binding.bound_index])
+                    match owner.kind:
+                        case HirTypeKind.Named(trait_id, args):
+                            if args.len() != 0:
+                                self.error("parameterized trait equality requires argument-aware solver admission", formal.span)
+                                continue
+                            equalities.push(HirAssociatedBinding(trait_symbol: trait_id, member: binding.member,
+                                target: self.lower_type(binding.target)))
+                        case _: self.error("associated type equality requires a named trait", formal.span)
+                lowered.associated_bindings = equalities
+                type_params[index] = lowered
         if bootstrap_diag:
             eprint("[hir-lower] lower_function:type_params {fn_.name}")
 
@@ -572,6 +596,14 @@ impl HirLowering:
         # sits between, and the seed fills partial named constructions
         # positionally.
         hir_func.cold = cold_attrs
+        if fn_.is_extern:
+            for link_attr in fn_.attributes:
+                if link_attr.name == "extern_link" and link_attr.args.len() == 1:
+                    match link_attr.args[0].kind:
+                        case ExprKind.StringLit(link_target, _):
+                            hir_func.extern_link_name = link_target
+                        case _:
+                            pass
         for region_attr in fn_.attributes:
             if region_attr.name == "pure" or region_attr.name == "nogc" or region_attr.name == "nonblocking":
                 hir_func.effect_region = region_attr.name

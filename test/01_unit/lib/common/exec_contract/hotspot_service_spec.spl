@@ -20,7 +20,10 @@ use std.common.exec_contract.profile_key.{
 use std.common.exec_contract.hotspot_service.{
     SharedExecTier, CodeVersionState, CodeVersion, FailureRecord, BenefitInput,
     HotspotServiceConfig, SharedHotspotDecision, HotspotService,
-    shared_exec_tier_code, code_version_state_code, hotspot_benefit_allows_compile,
+    CompileCostEstimate, MeasuredBenefitRow, BenefitTable,
+    shared_exec_tier_code, code_version_state_code, code_version_state_name,
+    code_version_transition_allowed, code_version_transition_reason, code_version_transition,
+    compile_budget_check, benefit_table_allows_promotion, hotspot_benefit_allows_compile,
     hotspot_service_config
 }
 
@@ -152,3 +155,110 @@ describe "Shared Hotspot Execution Service":
             compile_ns: 1_000_000,
             margin_ns: 100_000
         ))).to_equal(false)
+
+    it "enforces the complete CodeVersion transition table including all 20 forbidden edges":
+        val states = [
+            CodeVersionState.Unpublished,
+            CodeVersionState.Current,
+            CodeVersionState.Superseded,
+            CodeVersionState.Retired,
+            CodeVersionState.Invalid
+        ]
+        var allowed_count = 0
+        var forbidden_count = 0
+        for f in states:
+            for t in states:
+                if code_version_transition_allowed(f, t):
+                    allowed_count = allowed_count + 1
+                else:
+                    forbidden_count = forbidden_count + 1
+        # oracle: 5 allowed edges (Unpublished->Current, Current->Superseded, Current->Invalid,
+        # Superseded->Retired, Superseded->Invalid) out of 25 state pairs -> 20 forbidden edges
+        expect(allowed_count).to_equal(5)
+        expect(forbidden_count).to_equal(20)
+
+        expect(code_version_transition_allowed(CodeVersionState.Unpublished, CodeVersionState.Current)).to_equal(true)
+        expect(code_version_transition_allowed(CodeVersionState.Current, CodeVersionState.Superseded)).to_equal(true)
+        expect(code_version_transition_allowed(CodeVersionState.Current, CodeVersionState.Invalid)).to_equal(true)
+        expect(code_version_transition_allowed(CodeVersionState.Superseded, CodeVersionState.Retired)).to_equal(true)
+        expect(code_version_transition_allowed(CodeVersionState.Superseded, CodeVersionState.Invalid)).to_equal(true)
+
+        expect(code_version_transition_allowed(CodeVersionState.Retired, CodeVersionState.Current)).to_equal(false)
+        expect(code_version_transition_allowed(CodeVersionState.Invalid, CodeVersionState.Current)).to_equal(false)
+        expect(code_version_transition_allowed(CodeVersionState.Current, CodeVersionState.Retired)).to_equal(false)
+        expect(code_version_transition_reason(CodeVersionState.Invalid, CodeVersionState.Current)).to_equal("code-version-forbidden-transition: invalid -> current")
+
+        val unit = make_unit(ExecLanguage.Wasm, 5u64, 0u32, GcContract.NoManagedRefs, [])
+        val key = make_key(unit, 1u64)
+        val cv = CodeVersion(
+            version_id: 1u64, key: key, tier: SharedExecTier.SandboxedJit,
+            state: CodeVersionState.Current, compiled_module_id: 1, compiled_fn_index: 0,
+            reason: "published", native_entries: 0, traps: 0
+        )
+        expect(code_version_transition(cv, CodeVersionState.Superseded, "replaced").is_ok()).to_equal(true)
+        expect(code_version_transition(cv, CodeVersionState.Retired, "illegal-skip").is_err()).to_equal(true)
+
+    it "enforces independent CompileBudget limits and empty-vs-measured BenefitTable in plan_promotion":
+        var svc = HotspotService.create(hotspot_service_config(2, 5))
+        val unit = make_unit(ExecLanguage.Wasm, 7u64, 0u32, GcContract.NoManagedRefs, [])
+        val key = make_key(unit, 1u64)
+        expect(svc.register_unit(unit, key, RecoveryCapability.NoRecovery, [])).to_equal("")
+        for _ in 0..5:
+            svc.record_call(key)
+
+        val ok_est = CompileCostEstimate(
+            compile_ns_est: 100_000, guard_ns_est: 0, profile_ns_est: 0,
+            code_bytes_est: 4096, transient_bytes_est: 8192, has_background_slot: false
+        )
+        val empty_table = BenefitTable.empty()
+
+        # Empty table falls back to call-count threshold (5 >= 5) and admits within budget.
+        val d_empty = svc.plan_promotion(key, ok_est, empty_table, 0)
+        expect(d_empty.should_compile).to_equal(true)
+        expect(d_empty.reason).to_equal("jit-threshold-reached")
+
+        # Each budget axis refuses independently (bytes never added to time).
+        val over_code = CompileCostEstimate(
+            compile_ns_est: 100, guard_ns_est: 0, profile_ns_est: 0,
+            code_bytes_est: 65_537, transient_bytes_est: 1024, has_background_slot: false
+        )
+        expect(svc.plan_promotion(key, over_code, empty_table, 0).reason).to_equal("budget-code-bytes-exceeded")
+
+        val over_transient = CompileCostEstimate(
+            compile_ns_est: 100, guard_ns_est: 0, profile_ns_est: 0,
+            code_bytes_est: 1024, transient_bytes_est: 1_048_577, has_background_slot: false
+        )
+        expect(svc.plan_promotion(key, over_transient, empty_table, 0).reason).to_equal("budget-transient-bytes-exceeded")
+
+        val over_time_fg = CompileCostEstimate(
+            compile_ns_est: 20_000_001, guard_ns_est: 0, profile_ns_est: 0,
+            code_bytes_est: 1024, transient_bytes_est: 1024, has_background_slot: false
+        )
+        expect(svc.plan_promotion(key, over_time_fg, empty_table, 0).reason).to_equal("budget-compile-ns-exceeded")
+
+        # Background slot allows exceeding foreground compile_ns slice while byte caps still apply.
+        val over_time_bg = CompileCostEstimate(
+            compile_ns_est: 20_000_001, guard_ns_est: 0, profile_ns_est: 0,
+            code_bytes_est: 1024, transient_bytes_est: 1024, has_background_slot: true
+        )
+        expect(svc.plan_promotion(key, over_time_bg, empty_table, 0).should_compile).to_equal(true)
+
+        # Populated BenefitTable uses saturating i64 inequality and respects lifetime cap.
+        var table = BenefitTable.empty()
+        table.record_measurement(ExecLanguage.Wasm, SharedExecTier.SandboxedJit, 50_000, 100_000)
+        val d_admitted = svc.plan_promotion(key, ok_est, table, 100)
+        expect(d_admitted.should_compile).to_equal(true)
+        expect(d_admitted.reason).to_equal("benefit-admitted")
+
+        # Capping remaining calls to 1 makes 1 * 50_000 <= 100_000 -> rejected.
+        val d_capped = svc.plan_promotion(key, ok_est, table, 1)
+        expect(d_capped.should_compile).to_equal(false)
+        expect(d_capped.reason).to_equal("benefit-not-amortized")
+
+        # Huge saved_ns_per_call saturates without wrapping negative.
+        table.record_measurement(ExecLanguage.Wasm, SharedExecTier.SandboxedJit, 0x3FFFFFFFFFFFFFFFi64, 100_000)
+        val (sat_ok, sat_reason) = benefit_table_allows_promotion(
+            table, ExecLanguage.Wasm, SharedExecTier.SandboxedJit, 10, 0, 5, ok_est
+        )
+        expect(sat_ok).to_equal(true)
+        expect(sat_reason).to_equal("benefit-admitted")

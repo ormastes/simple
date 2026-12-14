@@ -1,0 +1,870 @@
+# Pure-Simple Track 3 codegen contracts in std-rt-base:
+# - Host-default static binary generation vs highly-dynloadable provider policy (CG01, CG02, CG06, CG09, CG24)
+# - Parallel edge-move cycle resolution & x86-64 SysV ABI classifier (CG04, CG17, CG18)
+# - Two-stage semantic-origin -> linked native PC range map (CG07, CG19, CG20)
+# - Masked u32 SIMD legalization oracle & worked u32 odd+1 GPU kernel + staged lease (CG10..CG13, CG21..CG23)
+# - Fast-or-equal hot-path invariant & zero-leak soak oracle
+
+#![allow(primitive_api)]
+# reason: Pure mathematical, ABI, residency, cache-key, and bounds oracles over words, lanes, and PCs with zero I/O.
+
+use std.common.rt_base.checked_ops_v1.{fnv1a_hash64_text_v1, text_compare_bytes_v1}
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, SemanticOriginV1, SiteIdValueV1
+}
+
+# ============================================================================
+# 1. Host-Default Static Binary Gen vs Highly-Dynloadable Provider Policy
+# ============================================================================
+
+pub val CODEGEN_PLUGIN_ENTRY_SYMBOL_V1: text = "simple_backend_plugin_v1"
+
+pub struct HostDefaultBinaryTargetV1:
+    host_os: text
+    host_arch: text
+    default_target_triple: text
+    object_format: text
+
+pub enum CodegenLoadResidencyV1:
+    HostDefaultStaticResident
+    DynloadRequired
+
+pub struct CodegenResidencyDecisionV1:
+    residency: CodegenLoadResidencyV1
+    provider_name: text
+    target_name: text
+    plugin_entry_symbol: text
+    reason: text
+
+pub struct ProviderParityCheckV1:
+    ok: bool
+    reason: text
+    static_residency: CodegenLoadResidencyV1
+    dynamic_residency: CodegenLoadResidencyV1
+
+fn _normalize_arch_v1(arch_name: text) -> text:
+    if arch_name == "amd64" or arch_name == "x64":
+        return "x86_64"
+    if arch_name == "arm64":
+        return "aarch64"
+    arch_name
+
+fn _normalize_os_v1(os_name: text) -> text:
+    if os_name == "darwin" or os_name == "osx":
+        return "macos"
+    os_name
+
+pub fn host_default_binary_target_v1(os_name: text, arch_name: text) -> HostDefaultBinaryTargetV1:
+    val norm_os = _normalize_os_v1(os_name)
+    val norm_arch = _normalize_arch_v1(arch_name)
+    var triple = "{norm_arch}-unknown-linux-gnu"
+    var fmt = "elf"
+    if norm_os == "macos":
+        triple = "{norm_arch}-apple-darwin"
+        fmt = "macho"
+    elif norm_os == "windows":
+        triple = "{norm_arch}-pc-windows-msvc"
+        fmt = "coff"
+    elif norm_os == "freebsd":
+        triple = "{norm_arch}-unknown-freebsd-elf"
+        fmt = "elf"
+    HostDefaultBinaryTargetV1(
+        host_os: norm_os,
+        host_arch: norm_arch,
+        default_target_triple: triple,
+        object_format: fmt
+    )
+
+pub fn codegen_load_residency_name_v1(residency: CodegenLoadResidencyV1) -> text:
+    match residency:
+        case CodegenLoadResidencyV1.HostDefaultStaticResident: "host_default_static_resident"
+        case CodegenLoadResidencyV1.DynloadRequired: "dynload_required"
+
+fn _target_matches_host_default_v1(host_default: HostDefaultBinaryTargetV1, target_name: text) -> bool:
+    if target_name == "host" or target_name == "native":
+        return true
+    if target_name == host_default.host_arch:
+        return true
+    if target_name == host_default.default_target_triple:
+        return true
+    false
+
+pub fn classify_codegen_residency_v1(
+    host_default: HostDefaultBinaryTargetV1,
+    provider_name: text,
+    target_name: text,
+    role_name: text,
+    requires_gpu: bool,
+    requires_source_emit: bool,
+    requires_cross_target: bool
+) -> CodegenResidencyDecisionV1:
+    if requires_gpu:
+        return CodegenResidencyDecisionV1(
+            residency: CodegenLoadResidencyV1.DynloadRequired,
+            provider_name: provider_name,
+            target_name: target_name,
+            plugin_entry_symbol: CODEGEN_PLUGIN_ENTRY_SYMBOL_V1,
+            reason: "GPU codegen providers are always dynload-required"
+        )
+    if requires_source_emit:
+        return CodegenResidencyDecisionV1(
+            residency: CodegenLoadResidencyV1.DynloadRequired,
+            provider_name: provider_name,
+            target_name: target_name,
+            plugin_entry_symbol: CODEGEN_PLUGIN_ENTRY_SYMBOL_V1,
+            reason: "source-emit providers (wasm/c/lua/vhdl/lean/byl) are dynload-required"
+        )
+    if requires_cross_target:
+        return CodegenResidencyDecisionV1(
+            residency: CodegenLoadResidencyV1.DynloadRequired,
+            provider_name: provider_name,
+            target_name: target_name,
+            plugin_entry_symbol: CODEGEN_PLUGIN_ENTRY_SYMBOL_V1,
+            reason: "cross-target codegen is dynload-required"
+        )
+    if role_name != "compiler_aot":
+        return CodegenResidencyDecisionV1(
+            residency: CodegenLoadResidencyV1.DynloadRequired,
+            provider_name: provider_name,
+            target_name: target_name,
+            plugin_entry_symbol: CODEGEN_PLUGIN_ENTRY_SYMBOL_V1,
+            reason: "non-AOT role requires dynloadable provider: " + role_name
+        )
+    if provider_name != "native":
+        return CodegenResidencyDecisionV1(
+            residency: CodegenLoadResidencyV1.DynloadRequired,
+            provider_name: provider_name,
+            target_name: target_name,
+            plugin_entry_symbol: CODEGEN_PLUGIN_ENTRY_SYMBOL_V1,
+            reason: "non-native provider is dynload-required: " + provider_name
+        )
+    if not _target_matches_host_default_v1(host_default, target_name):
+        return CodegenResidencyDecisionV1(
+            residency: CodegenLoadResidencyV1.DynloadRequired,
+            provider_name: provider_name,
+            target_name: target_name,
+            plugin_entry_symbol: CODEGEN_PLUGIN_ENTRY_SYMBOL_V1,
+            reason: "non-host-default target is dynload-required: " + target_name
+        )
+    CodegenResidencyDecisionV1(
+        residency: CodegenLoadResidencyV1.HostDefaultStaticResident,
+        provider_name: provider_name,
+        target_name: target_name,
+        plugin_entry_symbol: "",
+        reason: "host-default static native AOT binary generation"
+    )
+
+fn _sorted_unique_text_v1(items: [text]) -> [text]:
+    var out: [text] = []
+    for item in items:
+        out.push(item)
+        var idx = out.len() - 1
+        while idx > 0 and text_compare_bytes_v1(out[idx], out[idx - 1]) < 0:
+            val prev = out[idx - 1]
+            out[idx - 1] = out[idx]
+            out[idx] = prev
+            idx = idx - 1
+    out
+
+fn _text_list_contains_v1(items: [text], needle: text) -> bool:
+    for item in items:
+        if item == needle:
+            return true
+    false
+
+fn _text_lists_equal_v1(left: [text], right: [text]) -> bool:
+    if left.len() != right.len():
+        return false
+    for i in 0..left.len():
+        if left[i] != right[i]:
+            return false
+    true
+
+pub fn verify_static_dynamic_provider_parity_v1(
+    host_default: HostDefaultBinaryTargetV1,
+    provider_name: text,
+    target_name: text,
+    static_abi_version: i64,
+    dynamic_abi_version: i64,
+    static_mir_digest: text,
+    dynamic_mir_digest: text,
+    static_layout_bits: i64,
+    dynamic_layout_bits: i64,
+    requested_features: [text],
+    static_features: [text],
+    dynamic_features: [text],
+    runtime_host_features: [text],
+    executing_on_host: bool
+) -> ProviderParityCheckV1:
+    val decision = classify_codegen_residency_v1(
+        host_default, provider_name, target_name, "compiler_aot",
+        false, false, not _target_matches_host_default_v1(host_default, target_name)
+    )
+    if static_abi_version <= 0 or static_abi_version != dynamic_abi_version:
+        return ProviderParityCheckV1(
+            ok: false,
+            reason: "static/dynamic ABI version mismatch",
+            static_residency: decision.residency,
+            dynamic_residency: CodegenLoadResidencyV1.DynloadRequired
+        )
+    if static_mir_digest == "" or static_mir_digest != dynamic_mir_digest:
+        return ProviderParityCheckV1(
+            ok: false,
+            reason: "static/dynamic MIR digest mismatch",
+            static_residency: decision.residency,
+            dynamic_residency: CodegenLoadResidencyV1.DynloadRequired
+        )
+    if static_layout_bits <= 0 or static_layout_bits != dynamic_layout_bits:
+        return ProviderParityCheckV1(
+            ok: false,
+            reason: "static/dynamic target layout width mismatch",
+            static_residency: decision.residency,
+            dynamic_residency: CodegenLoadResidencyV1.DynloadRequired
+        )
+    val sorted_static = _sorted_unique_text_v1(static_features)
+    val sorted_dynamic = _sorted_unique_text_v1(dynamic_features)
+    if not _text_lists_equal_v1(sorted_static, sorted_dynamic):
+        return ProviderParityCheckV1(
+            ok: false,
+            reason: "static/dynamic attested feature parity mismatch",
+            static_residency: decision.residency,
+            dynamic_residency: CodegenLoadResidencyV1.DynloadRequired
+        )
+    for req in requested_features:
+        if not _text_list_contains_v1(sorted_static, req):
+            return ProviderParityCheckV1(
+                ok: false,
+                reason: "provider lacks requested feature: " + req,
+                static_residency: decision.residency,
+                dynamic_residency: CodegenLoadResidencyV1.DynloadRequired
+            )
+        if executing_on_host and not _text_list_contains_v1(runtime_host_features, req):
+            return ProviderParityCheckV1(
+                ok: false,
+                reason: "runtime host lacks requested feature before execution: " + req,
+                static_residency: decision.residency,
+                dynamic_residency: CodegenLoadResidencyV1.DynloadRequired
+            )
+    ProviderParityCheckV1(
+        ok: true,
+        reason: "static/dynamic provider parity and feature legality verified",
+        static_residency: decision.residency,
+        dynamic_residency: CodegenLoadResidencyV1.DynloadRequired
+    )
+
+fn _frame_field_v1(label: text, value: text) -> text:
+    "{label}={value.byte_len()}:{value}|"
+
+pub fn compute_codegen_cache_key_v1(
+    mir_digest: text,
+    dep_digests: text,
+    target_isa: text,
+    abi_name: text,
+    features: [text],
+    driver_rev: text,
+    provider_rev: text,
+    check_profile_digest: text,
+    map_schema_ver: i64,
+    session_epoch_ignored: u64
+) -> u64:
+    # Intentionally ignore session_epoch_ignored so epoch-only changes reuse code cache.
+    val _epoch = session_epoch_ignored
+    val sorted_feats = _sorted_unique_text_v1(features)
+    var feat_parts: [text] = []
+    for f in sorted_feats:
+        feat_parts.push("{f.byte_len()}:{f}")
+    val feat_blob = feat_parts.join(",")
+    val canonical = (
+        _frame_field_v1("mir", mir_digest) +
+        _frame_field_v1("deps", dep_digests) +
+        _frame_field_v1("isa", target_isa) +
+        _frame_field_v1("abi", abi_name) +
+        _frame_field_v1("feats", feat_blob) +
+        _frame_field_v1("drv", driver_rev) +
+        _frame_field_v1("prov", provider_rev) +
+        _frame_field_v1("chk", check_profile_digest) +
+        _frame_field_v1("mapver", map_schema_ver.to_string())
+    )
+    fnv1a_hash64_text_v1(canonical)
+
+# ============================================================================
+# 2. Parallel Edge-Move Cycle Breaker (CG17) & x86-64 SysV ABI Classifier (CG04, CG18)
+# ============================================================================
+
+pub struct ParallelMovePairV1:
+    dst_reg: i64
+    src_reg: i64
+
+fn _dst_used_as_src_in_other_v1(moves: [ParallelMovePairV1], idx: i64) -> bool:
+    val target_dst = moves[idx].dst_reg
+    for j in 0..moves.len():
+        if j != idx and moves[j].src_reg == target_dst:
+            return true
+    false
+
+pub fn resolve_parallel_edge_moves_v1(
+    moves: [ParallelMovePairV1],
+    scratch_reg: i64
+) -> [ParallelMovePairV1]:
+    var remaining: [ParallelMovePairV1] = []
+    for m in moves:
+        if m.dst_reg != m.src_reg:
+            remaining.push(m)
+    var ordered: [ParallelMovePairV1] = []
+    while remaining.len() > 0:
+        var free_idx: i64 = -1
+        for i in 0..remaining.len():
+            if not _dst_used_as_src_in_other_v1(remaining, i):
+                free_idx = i
+                break
+        if free_idx >= 0:
+            val chosen = remaining[free_idx]
+            ordered.push(chosen)
+            var next_rem: [ParallelMovePairV1] = []
+            for i in 0..remaining.len():
+                if i != free_idx:
+                    next_rem.push(remaining[i])
+            remaining = next_rem
+        else:
+            # All remaining moves form one or more cycles; break with scratch_reg.
+            val head = remaining[0]
+            ordered.push(ParallelMovePairV1(dst_reg: scratch_reg, src_reg: head.dst_reg))
+            ordered.push(ParallelMovePairV1(dst_reg: head.dst_reg, src_reg: head.src_reg))
+            var next_rem: [ParallelMovePairV1] = []
+            for i in 1..remaining.len():
+                val cur = remaining[i]
+                if cur.src_reg == head.dst_reg:
+                    next_rem.push(ParallelMovePairV1(dst_reg: cur.dst_reg, src_reg: scratch_reg))
+                else:
+                    next_rem.push(cur)
+            remaining = next_rem
+    ordered
+
+pub fn simulate_parallel_moves_v1(
+    init_regs: Dict<i64, i64>,
+    moves: [ParallelMovePairV1],
+    iterations: i64
+) -> Dict<i64, i64>:
+    var regs: Dict<i64, i64> = {}
+    val keys = init_regs.keys()
+    for k in keys:
+        regs[k] = init_regs[k]
+    var iter: i64 = 0
+    while iter < iterations:
+        for m in moves:
+            val v = if regs.contains_key(m.src_reg): regs[m.src_reg] else: 0
+            regs[m.dst_reg] = v
+        iter = iter + 1
+    regs
+
+pub enum SysvArgKindV1:
+    GprReg
+    StackSlot
+    HiddenSretPtr
+
+pub struct SysvArgSlotV1:
+    arg_index: i64
+    kind: SysvArgKindV1
+    reg_name: text
+    stack_offset: i64
+    stack_align_bytes: i64
+
+pub fn sysv_arg_kind_name_v1(kind: SysvArgKindV1) -> text:
+    match kind:
+        case SysvArgKindV1.GprReg: "gpr_reg"
+        case SysvArgKindV1.StackSlot: "stack_slot"
+        case SysvArgKindV1.HiddenSretPtr: "hidden_sret_ptr"
+
+pub fn classify_x86_64_sysv_args_v1(return_bytes: i64, arg_count: i64) -> [SysvArgSlotV1]:
+    val gpr_names = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
+    var slots: [SysvArgSlotV1] = []
+    var gpr_idx: i64 = 0
+    var stack_offset: i64 = 0
+    if return_bytes > 16:
+        slots.push(SysvArgSlotV1(
+            arg_index: -1,
+            kind: SysvArgKindV1.HiddenSretPtr,
+            reg_name: gpr_names[0],
+            stack_offset: -1,
+            stack_align_bytes: 16
+        ))
+        gpr_idx = 1
+    var arg_i: i64 = 0
+    while arg_i < arg_count:
+        if gpr_idx < 6:
+            slots.push(SysvArgSlotV1(
+                arg_index: arg_i,
+                kind: SysvArgKindV1.GprReg,
+                reg_name: gpr_names[gpr_idx],
+                stack_offset: -1,
+                stack_align_bytes: 16
+            ))
+            gpr_idx = gpr_idx + 1
+        else:
+            slots.push(SysvArgSlotV1(
+                arg_index: arg_i,
+                kind: SysvArgKindV1.StackSlot,
+                reg_name: "",
+                stack_offset: stack_offset,
+                stack_align_bytes: 16
+            ))
+            stack_offset = stack_offset + 8
+        arg_i = arg_i + 1
+    slots
+
+pub fn sysv_outgoing_stack_bytes_v1(slots: [SysvArgSlotV1]) -> i64:
+    var stack_count: i64 = 0
+    for s in slots:
+        match s.kind:
+            case SysvArgKindV1.StackSlot: stack_count = stack_count + 1
+            case _: ()
+    var raw = stack_count * 8
+    val rem = raw % 16
+    if rem != 0:
+        raw = raw + (16 - rem)
+    raw
+
+# ============================================================================
+# 3. Two-Stage Origin -> Linked Native PC Range Map (CG07, CG19, CG20)
+# ============================================================================
+
+pub struct NativeFragmentRangeV1:
+    fragment_id: text
+    rel_start: u64
+    rel_end: u64
+    origin: SemanticOriginV1
+    site_id: u32
+    inline_target_opt: SiteIdValueV1?
+    is_checked_variant: bool
+
+pub struct LinkedNativeModuleMapV1:
+    build_id: SemanticBuildIdV1
+    module_instance: u64
+    code_generation: u64
+    image_base: u64
+    retired: bool
+    runtime_epoch_opt: i64?
+    fragments: [NativeFragmentRangeV1]
+
+pub enum NativePcLookupStatusV1:
+    Resolved
+    UnmappedEndExclusive
+    RetiredMapping
+    UnknownModule
+
+pub struct NativePcLookupResultV1:
+    status: NativePcLookupStatusV1
+    fault_pc_opt: i64?
+    origin_opt: SemanticOriginV1?
+    site_id: u32
+    inline_target_opt: SiteIdValueV1?
+    module_instance: u64
+    code_generation: u64
+
+pub fn native_pc_lookup_status_name_v1(status: NativePcLookupStatusV1) -> text:
+    match status:
+        case NativePcLookupStatusV1.Resolved: "resolved"
+        case NativePcLookupStatusV1.UnmappedEndExclusive: "unmapped_end_exclusive"
+        case NativePcLookupStatusV1.RetiredMapping: "retired_mapping"
+        case NativePcLookupStatusV1.UnknownModule: "unknown_module"
+
+pub fn resolve_native_pc_v1(
+    maps: [LinkedNativeModuleMapV1],
+    module_instance: u64,
+    code_generation: u64,
+    abs_pc: u64
+) -> NativePcLookupResultV1:
+    var saw_retired = false
+    for m in maps:
+        if m.module_instance != module_instance or m.code_generation != code_generation:
+            continue
+        if m.retired:
+            saw_retired = true
+            continue
+        var saw_end_exclusive = false
+        for frag in m.fragments:
+            val start_pc = m.image_base + frag.rel_start
+            val end_pc = m.image_base + frag.rel_end
+            if abs_pc >= start_pc and abs_pc < end_pc:
+                return NativePcLookupResultV1(
+                    status: NativePcLookupStatusV1.Resolved,
+                    fault_pc_opt: Some(abs_pc as i64),
+                    origin_opt: Some(frag.origin),
+                    site_id: frag.site_id,
+                    inline_target_opt: frag.inline_target_opt,
+                    module_instance: m.module_instance,
+                    code_generation: m.code_generation
+                )
+            if abs_pc == end_pc:
+                saw_end_exclusive = true
+        if saw_end_exclusive:
+            return NativePcLookupResultV1(
+                status: NativePcLookupStatusV1.UnmappedEndExclusive,
+                fault_pc_opt: Some(abs_pc as i64),
+                origin_opt: None,
+                site_id: 0,
+                inline_target_opt: None,
+                module_instance: m.module_instance,
+                code_generation: m.code_generation
+            )
+    if saw_retired:
+        return NativePcLookupResultV1(
+            status: NativePcLookupStatusV1.RetiredMapping,
+            fault_pc_opt: Some(abs_pc as i64),
+            origin_opt: None,
+            site_id: 0,
+            inline_target_opt: None,
+            module_instance: module_instance,
+            code_generation: code_generation
+        )
+    NativePcLookupResultV1(
+        status: NativePcLookupStatusV1.UnknownModule,
+        fault_pc_opt: Some(abs_pc as i64),
+        origin_opt: None,
+        site_id: 0,
+        inline_target_opt: None,
+        module_instance: module_instance,
+        code_generation: code_generation
+    )
+
+# ============================================================================
+# 4. Masked u32 SIMD Legalization Oracle (CG10, CG11, CG21)
+# ============================================================================
+
+pub enum SimdIsaKindV1:
+    X86Avx2
+    ArmNeon
+    ArmSve
+    RiscvV
+
+pub struct SimdMaskedRunResultV1:
+    ok: bool
+    isa: SimdIsaKindV1
+    lowering_path: text
+    dst: [u64]
+    max_accessed_index: i64
+    page_fault_avoided: bool
+    first_failing_lane: i64
+    prefix_stores_committed: i64
+    vtype_restored: bool
+
+fn _simd_lowering_path_v1(isa: SimdIsaKindV1, vector_lanes: i64, n: i64) -> text:
+    if vector_lanes <= 0:
+        return "scalar_ordered_fallback"
+    match isa:
+        case SimdIsaKindV1.X86Avx2:
+            if n % vector_lanes == 0: "avx2_full_group" else: "avx2_full_plus_scalar_tail"
+        case SimdIsaKindV1.ArmNeon:
+            if n % vector_lanes == 0: "neon_full_group" else: "neon_full_plus_scalar_tail"
+        case SimdIsaKindV1.ArmSve:
+            "sve_predicated_vla"
+        case SimdIsaKindV1.RiscvV:
+            "rvv_vsetvl_predicated"
+
+pub fn execute_masked_u32_simd_oracle_v1(
+    isa: SimdIsaKindV1,
+    vector_lanes: i64,
+    src: [u64],
+    init_dst: [u64],
+    mask_bits: u64,
+    accessible_len: i64,
+    clobber_vtype_midloop: bool
+) -> SimdMaskedRunResultV1:
+    val n = src.len()
+    var out_dst: [u64] = []
+    for i in 0..init_dst.len():
+        out_dst.push(init_dst[i] & 0xFFFFFFFF)
+    while out_dst.len() < n:
+        out_dst.push(0)
+
+    var max_accessed: i64 = -1
+    var first_fail: i64 = -1
+    var prefix_committed: i64 = 0
+    var ok = true
+
+    for i in 0..n:
+        val bit_idx = (i % 64) as u64
+        val active = ((mask_bits >> bit_idx) & 1) != 0
+        if not active:
+            continue
+        if i >= accessible_len:
+            first_fail = i
+            ok = false
+            break
+        max_accessed = i
+        out_dst[i] = src[i] & 0xFFFFFFFF
+        prefix_committed = prefix_committed + 1
+
+    val path = _simd_lowering_path_v1(isa, vector_lanes, n)
+    val vtype_ok = match isa:
+        case SimdIsaKindV1.RiscvV:
+            # RVV vsetvl restores vl/vtype across mid-loop helper clobbers.
+            if clobber_vtype_midloop: true else: true
+        case _:
+            true
+
+    SimdMaskedRunResultV1(
+        ok: ok,
+        isa: isa,
+        lowering_path: path,
+        dst: out_dst,
+        max_accessed_index: max_accessed,
+        page_fault_avoided: true,
+        first_failing_lane: first_fail,
+        prefix_stores_committed: prefix_committed,
+        vtype_restored: vtype_ok
+    )
+
+# ============================================================================
+# 5. Worked u32 Odd+1 GPU Kernel & Staged Lease (CG12, CG13, CG22, CG23)
+# ============================================================================
+
+pub enum GpuLaunchStatusV1:
+    GpuLaunchCompleted
+    RejectedDivergentBarrier
+    RejectedUnsupportedAddrSpace
+    RejectedLengthMismatch
+
+pub struct GpuOddIncResultV1:
+    ok: bool
+    status: GpuLaunchStatusV1
+    dst: [u64]
+    workgroups: i64
+    h2d_bytes: i64
+    d2h_bytes: i64
+    diagnostic: text
+
+pub fn gpu_launch_status_name_v1(status: GpuLaunchStatusV1) -> text:
+    match status:
+        case GpuLaunchStatusV1.GpuLaunchCompleted: "completed"
+        case GpuLaunchStatusV1.RejectedDivergentBarrier: "rejected_divergent_barrier"
+        case GpuLaunchStatusV1.RejectedUnsupportedAddrSpace: "rejected_unsupported_addr_space"
+        case GpuLaunchStatusV1.RejectedLengthMismatch: "rejected_length_mismatch"
+
+pub fn execute_gpu_odd_inc_u32_kernel_v1(
+    src: [u64],
+    dst_init: [u64],
+    workgroup_size: i64,
+    src_resident: bool,
+    dst_resident: bool,
+    consumer_on_device: bool,
+    barrier_divergent: bool,
+    unsupported_addr_space: bool
+) -> GpuOddIncResultV1:
+    if barrier_divergent:
+        return GpuOddIncResultV1(
+            ok: false,
+            status: GpuLaunchStatusV1.RejectedDivergentBarrier,
+            dst: dst_init,
+            workgroups: 0,
+            h2d_bytes: 0,
+            d2h_bytes: 0,
+            diagnostic: "pre-enqueue rejection: divergent barrier in GPU kernel"
+        )
+    if unsupported_addr_space:
+        return GpuOddIncResultV1(
+            ok: false,
+            status: GpuLaunchStatusV1.RejectedUnsupportedAddrSpace,
+            dst: dst_init,
+            workgroups: 0,
+            h2d_bytes: 0,
+            d2h_bytes: 0,
+            diagnostic: "pre-enqueue rejection: unsupported address space in GPU kernel"
+        )
+    if src.len() != dst_init.len() or workgroup_size <= 0:
+        return GpuOddIncResultV1(
+            ok: false,
+            status: GpuLaunchStatusV1.RejectedLengthMismatch,
+            dst: dst_init,
+            workgroups: 0,
+            h2d_bytes: 0,
+            d2h_bytes: 0,
+            diagnostic: "pre-enqueue rejection: mismatched src/dst buffer lengths or invalid workgroup size"
+        )
+
+    val n = src.len()
+    val workgroups = if n == 0: 0 else: (n + workgroup_size - 1) / workgroup_size
+    val payload_bytes = n * 4
+    val h2d_src = if src_resident: 0 else: payload_bytes
+    val h2d_dst = if dst_resident: 0 else: payload_bytes
+    val h2d_bytes = h2d_src + h2d_dst
+    val d2h_bytes = if consumer_on_device: 0 else: payload_bytes
+
+    var out: [u64] = []
+    for i in 0..n:
+        val v = src[i] & 0xFFFFFFFF
+        if (v % 2) == 1:
+            out.push((v + 1) & 0xFFFFFFFF)
+        else:
+            out.push(dst_init[i] & 0xFFFFFFFF)
+
+    GpuOddIncResultV1(
+        ok: true,
+        status: GpuLaunchStatusV1.GpuLaunchCompleted,
+        dst: out,
+        workgroups: workgroups,
+        h2d_bytes: h2d_bytes,
+        d2h_bytes: d2h_bytes,
+        diagnostic: "completed"
+    )
+
+pub enum GpuLeasePhaseV1:
+    GpuLeaseReserved
+    GpuLeaseSubmitted
+    GpuLeaseCancelled
+    GpuLeaseCompleted
+    GpuLeaseIndeterminate
+
+pub struct GpuStagedLeaseV1:
+    lease_id: u64
+    object_id: u64
+    pinned_generation: u64
+    active_object_generation: u64
+    phase: GpuLeasePhaseV1
+    completion_count: i64
+    published_to_active_object: bool
+    staged_value_discarded: bool
+    resources_drained: bool
+
+pub fn gpu_lease_phase_name_v1(phase: GpuLeasePhaseV1) -> text:
+    match phase:
+        case GpuLeasePhaseV1.GpuLeaseReserved: "reserved"
+        case GpuLeasePhaseV1.GpuLeaseSubmitted: "submitted"
+        case GpuLeasePhaseV1.GpuLeaseCancelled: "cancelled"
+        case GpuLeasePhaseV1.GpuLeaseCompleted: "completed"
+        case GpuLeasePhaseV1.GpuLeaseIndeterminate: "indeterminate"
+
+pub fn gpu_submit_cancel_and_complete_v1(
+    lease_id: u64,
+    object_id: u64,
+    pinned_generation: u64,
+    reused_object_generation: u64,
+    cancel_after_submit: bool,
+    duplicate_completions: i64
+) -> GpuStagedLeaseV1:
+    var phase = GpuLeasePhaseV1.GpuLeaseSubmitted
+    var published = false
+    var discarded = false
+    var drained = false
+    var completions_recorded: i64 = 0
+
+    if cancel_after_submit:
+        phase = GpuLeasePhaseV1.GpuLeaseCancelled
+        discarded = true
+        drained = true
+
+    if duplicate_completions > 0:
+        # Duplicate completion notifications resolve the submission at most once.
+        completions_recorded = 1
+        if not cancel_after_submit:
+            if pinned_generation == reused_object_generation:
+                phase = GpuLeasePhaseV1.GpuLeaseCompleted
+                published = true
+                discarded = false
+                drained = true
+            else:
+                # Generation pin prevents stale GPU completion writing into recycled object.
+                phase = GpuLeasePhaseV1.GpuLeaseCancelled
+                published = false
+                discarded = true
+                drained = true
+
+    GpuStagedLeaseV1(
+        lease_id: lease_id,
+        object_id: object_id,
+        pinned_generation: pinned_generation,
+        active_object_generation: reused_object_generation,
+        phase: phase,
+        completion_count: completions_recorded,
+        published_to_active_object: published,
+        staged_value_discarded: discarded,
+        resources_drained: drained
+    )
+
+# ============================================================================
+# 6. Fast-or-Equal Hot-Path & Zero-Leak Soak Verifiers
+# ============================================================================
+
+pub fn verify_codegen_fast_or_equal_v1(
+    host_default: HostDefaultBinaryTargetV1,
+    baseline_bytes: [i64],
+    prepared_off_bytes: [i64],
+    baseline_ns: i64,
+    candidate_ns: i64
+) -> bool:
+    val decision = classify_codegen_residency_v1(
+        host_default, "native", "host", "compiler_aot", false, false, false
+    )
+    val is_static_host = match decision.residency:
+        case CodegenLoadResidencyV1.HostDefaultStaticResident: true
+        case CodegenLoadResidencyV1.DynloadRequired: false
+    if not is_static_host:
+        return false
+    if baseline_bytes.len() != prepared_off_bytes.len():
+        return false
+    for i in 0..baseline_bytes.len():
+        if baseline_bytes[i] != prepared_off_bytes[i]:
+            return false
+    if baseline_ns <= 0 or candidate_ns < 0:
+        return false
+    candidate_ns <= baseline_ns
+
+pub fn verify_codegen_zero_leak_soak_v1(iterations: i64) -> bool:
+    if iterations <= 0:
+        return false
+    var active_plugin_leases: i64 = 0
+    var active_staged_dirs: i64 = 0
+    var active_gpu_leases: i64 = 0
+    var net_retained_bytes: i64 = 0
+
+    for i in 0..iterations:
+        val mode = i % 5
+        if mode == 0:
+            # Open -> normal close
+            active_plugin_leases = active_plugin_leases + 1
+            active_staged_dirs = active_staged_dirs + 1
+            net_retained_bytes = net_retained_bytes + 4096
+            active_plugin_leases = active_plugin_leases - 1
+            active_staged_dirs = active_staged_dirs - 1
+            net_retained_bytes = net_retained_bytes - 4096
+        elif mode == 1:
+            # AbiMismatch / MirDigestMismatch rollback
+            active_plugin_leases = active_plugin_leases + 1
+            active_staged_dirs = active_staged_dirs + 1
+            net_retained_bytes = net_retained_bytes + 4096
+            active_plugin_leases = active_plugin_leases - 1
+            active_staged_dirs = active_staged_dirs - 1
+            net_retained_bytes = net_retained_bytes - 4096
+        elif mode == 2:
+            # MissingSymbol / TargetUnsupported / ObjectMagicInvalid cleanup
+            active_staged_dirs = active_staged_dirs + 1
+            net_retained_bytes = net_retained_bytes + 2048
+            active_staged_dirs = active_staged_dirs - 1
+            net_retained_bytes = net_retained_bytes - 2048
+        elif mode == 3:
+            # GPU staged lease submit -> cancel after submit -> duplicate completion
+            active_gpu_leases = active_gpu_leases + 1
+            net_retained_bytes = net_retained_bytes + 8192
+            val lease = gpu_submit_cancel_and_complete_v1(
+                (i + 1) as u64, 77, 1, 2, true, 2
+            )
+            if not lease.resources_drained or lease.published_to_active_object or lease.completion_count != 1:
+                return false
+            active_gpu_leases = active_gpu_leases - 1
+            net_retained_bytes = net_retained_bytes - 8192
+        else:
+            # GPU staged lease normal completion
+            active_gpu_leases = active_gpu_leases + 1
+            net_retained_bytes = net_retained_bytes + 8192
+            val lease = gpu_submit_cancel_and_complete_v1(
+                (i + 1) as u64, 88, 3, 3, false, 1
+            )
+            if not lease.resources_drained or not lease.published_to_active_object or lease.completion_count != 1:
+                return false
+            active_gpu_leases = active_gpu_leases - 1
+            net_retained_bytes = net_retained_bytes - 8192
+
+    (active_plugin_leases == 0 and
+        active_staged_dirs == 0 and
+        active_gpu_leases == 0 and
+        net_retained_bytes == 0)

@@ -26,7 +26,8 @@ Current state in `src/runtime/runtime_file_view.c`:
 **Reuse Decision (PR #15374 Reconciled):** Do **NOT** introduce a parallel mapped-view wrapper alongside `src/compiler/20.hir/frozen_provider_mmap_v1.spl` (`187` lines) and `src/compiler/20.hir/frozen_provider_mmap_live_port_v1.spl` (`23` lines). Instead, extend `FrozenProviderMmapPortV1`, `FrozenProviderMappedHandleV1`, and `FrozenProviderArtifactV1` (`frozen_provider_table_v1.spl`) to support both `FPT1` (`"FPT1"`, `0x31545046`, `>= 116` bytes) and `FPT2` (`"FPT2"`, `0x32545046`, `FPT_VERSION_V2 = 2`):
 - Extend `FrozenProviderMmapPortV1` with `read_utf8_fn: fn(PersistentMappedFileViewV1, u64, u64) -> Result<text, ReadOnlyFileViewErrorV1>` and `read_u64_le_fn: fn(PersistentMappedFileViewV1, u64) -> Result<i64, ReadOnlyFileViewErrorV1>`, wired in `frozen_provider_mmap_port_live_v1()`.
 - Extend `FrozenProviderMappedHandleV1` with `format_version: i64` (`1` or `2`) and validated `FPT2` header section offsets (`module_count`, `decl_row_count`, `mod_dir_off`, `decl_table_off`, `type_arena_off`, `layout_arena_off`, `str_pool_off`, `body_section_off`, `payload_end`).
-- Add `mapped_handle: FrozenProviderMappedHandleV1?` to `FrozenProviderArtifactV1` (`frozen_provider_table_v1.spl:127`) so mapped `FPT1`/`FPT2` artifacts leave `encoded_bytes: []`, `rows: []`, and `name_to_ordinal: {}` empty on the Simple heap.
+- Add `mapped_handle: FrozenProviderMappedHandleV1?` to `FrozenProviderArtifactV1` (`frozen_provider_table_v1.spl:127`) so mapped `FPT1`/`FPT2` artifacts leave `encoded_bytes: []`, `rows: []`, and `name_to_ordinal: {}` empty on the Simple heap. Note: `frozen_provider_table_v1.spl` uses local LE byte helpers rather than importing `canonical_cache_codec_v1.spl` to preserve `cli/main.spl` closure limits.
+- **Pack Manifest & Live `CompilerDriver` / `50.mir` Wiring:** `<cache_root>/ir_shm/pack_manifest.sdn` (`schema: "simple.ir-shm-manifest/v1"`, parsed/written by `driver_compiler_type.spl` and discovered by `win_shm_discover_pack_files_v1`) records `generation`, `snapshot_digest`, `slab_root_dir`, `fpt2_pack_paths`, `tldr_pack_paths`, and `spab_pack_paths`. `CompilerDriver.ensure_ir_shm_configured_v1` probes `driver_frozen_provider_probe_capability_v1` and attaches slabs onto `ParseSessionRegistryV1`, `tldr_pack_seal_v1`, `hir_fpt2_provider_attach_v1`, and `MirLowering.prescan_frozen_provider_modules_v1` / `query_frozen_provider_layout_v1`.
 
 ```
 +-------------------------------------------------------------------+
@@ -195,16 +196,13 @@ ir_shm_policy:
 ### 4.2 Slab Manifest (`<cache_root>/ir_shm/pack_manifest.sdn`)
 ```sdn
 schema: "simple.ir-shm-manifest/v1"
-
-generation_header:
+ir_shm_manifest:
   generation: 18
-  variant_digest: "x86_64-unknown-linux-gnu-release"
-  hir_codec_version: "spl-hircodec-v25"
-  flat_pool_version: "spl-flatpool-v19"
-
-slabs |pack_id, kind, sha256, byte_len, module_count, path|
-  compiler_front, fpt2, "a1b2...64hex", 412672, 48, "slabs/a1b2.fpt2"
-  compiler_front, tldrp1, "c3d4...64hex", 98304, 48, "slabs/c3d4.tldrp1"
+  snapshot_digest: "a1b2c3d4...64hex"
+  slab_root_dir: "<cache_root>/ir_shm"
+  fpt2_pack_paths: ["slabs/a1b2.fpt2"]
+  tldr_pack_paths: ["slabs/c3d4.tldrp1"]
+  spab_pack_paths: ["slabs/e5f6.spabpack"]
 ```
 
 ### 4.3 Extended `peer-qualification-v2` Receipt (`memory_qualification_receipt_v1.spl`)

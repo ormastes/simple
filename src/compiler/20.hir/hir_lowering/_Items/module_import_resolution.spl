@@ -1,5 +1,7 @@
 # HIR item lowering - module, import, and bootstrap-flat lowering.
 use compiler.hir.hir_lowering._Items.module_lowering.*
+use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_dependency_type_name,
+    hir_dependency_is_builtin_type, hir_dependency_is_qualified_path}
 use compiler.common.library_mode_policy_v1.{library_mode_generic_import_v1,
     library_mode_effective_family_v1, library_mode_import_key_v1}
 use compiler.hir.hir_lowering._Items.lowering_helpers.{imported_symbol_local_name}
@@ -31,22 +33,21 @@ use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_can
 use compiler.hir.hir_lowering.module_surface_types.{module_surface_declaration_authority_lookup_typed_v1}
 use compiler.hir.hir_lowering.expressions.*
 use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
-use compiler.types.type_layout.{LayoutAttr, TypeLayoutKind, PlatformParseResult, PlatformDiagnosticLevel, PlatformLayoutDiagnostic}
 use compiler.common.dependency.{member_access_scope_for_modules}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.common.module_path_naming.{module_logical_name_from_path}
-use compiler.core.{decl_get_body, decl_get_name, decl_get_param_names, decl_get_param_types, decl_get_ret_type}
-use compiler.core.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, STMT_RETURN, stmt_get_tag, stmt_get_expr, stmt_get_name, stmt_get_type}
+use compiler.core.ast.{decl_get_body, decl_get_name, decl_get_param_names, decl_get_param_types, decl_get_ret_type}
+use compiler.core.ast_stmt.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, STMT_RETURN, stmt_get_tag, stmt_get_expr, stmt_get_name, stmt_get_type}
 
 extern fn rt_enum_discriminant<T>(value: T) -> i64
 extern fn rt_enum_payload(value: StmtKind) -> Expr?
-use compiler.core.{EXPR_INT_LIT, EXPR_STRING_LIT, EXPR_INTERPOLATED_STRING, EXPR_BOOL_LIT, EXPR_NIL_LIT, EXPR_IDENT, EXPR_BINARY, EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_METHOD_CALL, EXPR_BLOCK, EXPR_RETURN, expr_get_tag, expr_get_int, expr_get_str, expr_get_left, expr_get_right, expr_get_args, expr_get_arg_names, expr_get_stmts}
+use compiler.core.ast_expr.{EXPR_INT_LIT, EXPR_STRING_LIT, EXPR_INTERPOLATED_STRING, EXPR_BOOL_LIT, EXPR_NIL_LIT, EXPR_IDENT, EXPR_BINARY, EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_METHOD_CALL, EXPR_BLOCK, EXPR_RETURN, expr_get_tag, expr_get_int, expr_get_str, expr_get_left, expr_get_right, expr_get_args, expr_get_arg_names, expr_get_stmts}
 use compiler.frontend.core._AstExpr.accessors.{expr_get_arg_names}
-use compiler.core.{TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_EQ, TOK_NOT_EQ, TOK_LT, TOK_LT_EQ, TOK_GT, TOK_GT_EQ}
+use compiler.core.tokens.{TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_EQ, TOK_NOT_EQ, TOK_LT, TOK_LT_EQ, TOK_GT, TOK_GT_EQ}
 use compiler.frontend.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_TEXT, TYPE_DICT, custom_primitive_bind_symbol, custom_primitive_is_name}
 use compiler.frontend.core.types.{is_dict_tag, dict_tag_to_id, dict_type_get_key, dict_type_get_value}
 use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_primitive_integer_bit_width_by_name}
-use compiler.core.{int_to_str}
+use compiler.core.types.{int_to_str}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io_runtime.{file_exists, dir_exists, file_read_nullable}
 
@@ -391,7 +392,7 @@ fn private_import_is_baselined(module_path: text, name: text) -> bool:
         while rel.starts_with("/"):
             rel = rel.substring(1)
     elif norm_path.starts_with(root + "/"):
-        rel = norm_path.substring(root.len() + 1)
+        rel = norm_path.substring(root.byte_len() + 1)
     else:
         return false
     val key = rel + "|" + name
@@ -547,6 +548,112 @@ impl HirLowering:
             return self._hir_sibling_surface_item_targets_placeholder_v1(facade_mod, export_local, 0)
         false
 
+    fn _hir_sibling_direct_named_placeholder_v1(imported_mod: ModuleSurface, import_index: i64) -> bool:
+        # Use the frozen physical import target, never a leaf-name search.
+        if import_index < 0 or import_index >= imported_mod.import_target_indices.len() or
+                import_index + 1 >= imported_mod.import_item_offsets.len():
+            return false
+        if imported_mod.import_item_offsets[import_index] == imported_mod.import_item_offsets[import_index + 1]:
+            return false
+        val target_index = imported_mod.import_target_indices[import_index]
+        if target_index < 0 or target_index >= self.module_surfaces.surfaces.len() or
+                target_index == imported_mod.physical_index:
+            return false
+        val target: ModuleSurface = self.module_surfaces.surfaces[target_index]
+        if target.physical_index != target_index or target.generation != self.module_surfaces.generation:
+            return false
+        target.worker_placeholder_v1 and self._hir_surface_is_empty_placeholder_v1(target)
+
+    fn _hir_sibling_has_direct_named_placeholder_v1(imported_mod: ModuleSurface) -> bool:
+        # A glob can provide a competing terminal type. Leave the existing
+        # exact resolver in charge whenever such a route could exist.
+        var found = false
+        var import_index = 0
+        while import_index < imported_mod.imports.len():
+            if import_index + 1 >= imported_mod.import_item_offsets.len():
+                return false
+            if imported_mod.import_item_offsets[import_index] == imported_mod.import_item_offsets[import_index + 1]:
+                return false
+            if self._hir_sibling_direct_named_placeholder_v1(imported_mod, import_index):
+                found = true
+            import_index = import_index + 1
+        found
+
+    fn _hir_sibling_callable_dependency_state_v1(imported_mod: ModuleSurface, dependency: text) -> i64:
+        # 0: proven primitive/builtin; 1: exact named worker placeholder;
+        # 2: any other dependency (leave the existing strict path in charge).
+        val name = hir_dependency_type_name(dependency)
+        if name == "" or hir_dependency_is_builtin_type(name):
+            return 0
+        if hir_dependency_is_qualified_path(name) or hir_module_declares_item(imported_mod, name):
+            return 2
+        var matched = false
+        var matched_target_index: i64 = -1
+        var matched_item_name: text = ""
+        var import_index = 0
+        while import_index < imported_mod.imports.len() and import_index + 1 < imported_mod.import_item_offsets.len():
+            var item_index = imported_mod.import_item_offsets[import_index]
+            val item_end = imported_mod.import_item_offsets[import_index + 1]
+            while item_index < item_end:
+                val item_name = imported_mod.import_item_names[item_index]
+                val local = if imported_mod.import_item_has_alias[item_index]:
+                    imported_mod.import_item_aliases[item_index]
+                else:
+                    item_name
+                if local == name:
+                    if not self._hir_sibling_direct_named_placeholder_v1(imported_mod, import_index):
+                        return 2
+                    val target_index = imported_mod.import_target_indices[import_index]
+                    if matched:
+                        if target_index != matched_target_index or item_name != matched_item_name:
+                            return 2
+                    else:
+                        matched = true
+                        matched_target_index = target_index
+                        matched_item_name = item_name
+                item_index = item_index + 1
+            import_index = import_index + 1
+        if matched:
+            return 1
+        # These three container spellings have direct lower_named_kind arms.
+        # No explicit owner route or local declaration was found above.
+        if name == "Result" or name == "Option" or name == "Dict":
+            return 0
+        # In particular do not hide an independent missing/built nominal.
+        2
+
+    fn _hir_sibling_callable_type_state_v1(imported_mod: ModuleSurface,
+            type_: Type, projected_name: text, projected_array_name: text) -> i64:
+        # Retained scalar projections carry the nominal name even when the
+        # parser aggregate loses it; the parser-owned walk covers nested types.
+        var state = self._hir_sibling_callable_dependency_state_v1(imported_mod, projected_name)
+        val array_state = self._hir_sibling_callable_dependency_state_v1(imported_mod, projected_array_name)
+        if state == 2 or array_state == 2: return 2
+        if array_state == 1: state = 1
+        for dependency in parser_type_named_dependencies(type_):
+            val dep_state = self._hir_sibling_callable_dependency_state_v1(imported_mod, dependency)
+            if dep_state == 2: return 2
+            if dep_state == 1: state = 1
+        state
+
+    fn _hir_sibling_callable_named_placeholder_v1(imported_mod: ModuleSurface, callable: ModuleSurfaceCallable) -> bool:
+        # Generic bounds/defaults need their own proof; this first repair
+        # covers non-generic facade callables only. Never return at the first
+        # placeholder: every other dependency must remain independently valid.
+        if callable.type_params.len() > 0: return false
+        var found = false
+        for raw_param in callable.params:
+            val param: ModuleSurfaceParam = raw_param
+            val state = self._hir_sibling_callable_type_state_v1(imported_mod,
+                    param.type_, param.type_name, param.array_element_name)
+            if state == 2: return false
+            if state == 1: found = true
+        if callable.has_return_type:
+            val state = self._hir_sibling_callable_type_state_v1(imported_mod,
+                    callable.return_type, callable.return_type_name, callable.return_array_element_name)
+            if state == 2: return false
+            if state == 1: found = true
+        found
     fn _hir_sibling_dependency_targets_placeholder_v1(owner: ModuleSurface, dependency: text, type_params: [ParserTypeParam]) -> bool:
         """True when a signature dependency of a sibling callable is named by
         an EXPLICIT import item of the owner whose route ends only in an empty
@@ -749,6 +856,12 @@ impl HirLowering:
             idx = idx + 1
 
         keys = imported_mod.callable_names
+        # Implicit package visibility is not a demand for an unused callable
+        # whose owner signature needs a worker-placeholder type. Avoid eager
+        # lowering only for the exact named-import case; explicit use and
+        # built provider errors retain their existing strict diagnostics.
+        val sibling_named_placeholder = not include_private_named_imports and
+            self._hir_sibling_has_direct_named_placeholder_v1(imported_mod)
         idx = 0
         while idx < keys.len():
             # private_symbol_collision_sshd_four_names_2026-07-28: a private
@@ -760,10 +873,10 @@ impl HirLowering:
             # module was globbed last.
             val callable_is_private = idx < imported_mod.callable_values.len() and
                 not imported_mod.callable_values[idx].is_public
-            val callable_skip_placeholder = not include_private_named_imports and
-                self._hir_sibling_callable_targets_placeholder_v1(imported_mod, idx)
-            if not callable_skip_placeholder and
-                    not (callable_is_private and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
+            val skip_sibling_callable = (sibling_named_placeholder and idx < imported_mod.callable_values.len() and
+                self._hir_sibling_callable_named_placeholder_v1(imported_mod, imported_mod.callable_values[idx])) or
+                (not include_private_named_imports and self._hir_sibling_callable_targets_placeholder_v1(imported_mod, idx))
+            if not skip_sibling_callable and not ((callable_is_private or self.registering_sibling_symbols) and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
                 self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
             idx = idx + 1
 
@@ -779,7 +892,7 @@ impl HirLowering:
             # Same module-local rule as private callables above.
             val constant_is_private = idx < imported_mod.constant_values.len() and
                 not imported_mod.constant_values[idx].is_public
-            if not (constant_is_private and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
+            if not ((constant_is_private or self.registering_sibling_symbols) and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
                 self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
             idx = idx + 1
 
@@ -804,7 +917,9 @@ impl HirLowering:
                 val skip_sibling_placeholder = not include_private_named_imports and
                     self._hir_sibling_reexport_targets_placeholder_v1(
                         imported_mod, route_index, export_source, export_local)
-                if not skip_sibling_placeholder:
+                val skip_sibling_displace = self.registering_sibling_symbols and
+                    self.glob_private_would_displace(export_local, imported_mod.module_name)
+                if not skip_sibling_placeholder and not skip_sibling_displace:
                     self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, export_source, export_local, import_span, materialize_enums)
             route_index = route_index + 1
 
@@ -1265,7 +1380,7 @@ impl HirLowering:
                                 # names facade+item so a genuine use-site miss
                                 # stays attributable, without poisoning the
                                 # whole importing module.
-                                if hir_module_env_get("SIMPLE_HIR_UNRESOLVED_TYPE_TRACE") == "1":
+                                if (hir_module_env_get("SIMPLE_HIR_UNRESOLVED_TYPE_TRACE") ?? "") == "1":
                                     # PER-SITE probe (cycle-37 endgame): dump
                                     # the target surface's actual declaration
                                     # arrays in THIS process.
@@ -1429,7 +1544,7 @@ impl HirLowering:
             if sibling_canon == self_canon:
                 continue
             if trace and sibling_name.starts_with(pkg_prefix) and
-               not sibling_name.substring(pkg_prefix.len()).contains("."):
+               not sibling_name.substring(pkg_prefix.byte_len()).contains("."):
                 literal_matched = literal_matched + 1
             canon_matched = canon_matched + 1
             val sibling_index = self.surface_index_for_name(sibling_name)

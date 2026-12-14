@@ -48,3 +48,8 @@ entry. [Bug 355](../bug/simpleos_managed_container_launch_authority_mismatch_202
 tracks the authenticated loader repair and source-matched kernel task-exit
 evidence. A guest dispatcher alone cannot qualify this route until that
 launch path works.
+
+## 2026-12-09 Apple Silicon (M4) Host Note
+
+- Confirmed superseded by native macOS App Sandbox (`TODO 362`, verified on `Darwin 25.5.0` / `macOS 26.5` `25F71`, Apple M4 `aarch64-apple-darwin`; `w2_darwin_live_verify_bin` `49154ca306c61eda1b3c8f6837bd3f07664cd6677c366cb3d0cfc3702c895878`, `FAILURES=0`) and Pure-Simple N3 Seatbelt (`TODOs 472, 867`).
+- `test/00_unit/scripts/macos_simpleos_container_host_spec.shs` verified PASS on this checkout; the VM-backed SimpleOS guest live route stays superseded / blocked on Bug 355 (`TODO 971` superseded by `362`).

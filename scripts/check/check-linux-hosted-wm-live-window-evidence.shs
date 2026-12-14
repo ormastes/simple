@@ -338,32 +338,65 @@ write_glyph_calibration_candidate() {
     } >"$CALIBRATION_RECORD"
 }
 
+manifest_error() {
+    echo "ERROR — nothing was checked ($1)" >&2
+    return 2
+}
+
 write_native_source_manifest() {
     output=$1
     paths="$output.paths"
     sorted_paths="$output.paths.sorted"
-    find src/os src/lib \( -type f -o -type l \) -name '*.spl' -print0 >"$paths" || return 1
-    [ -s "$paths" ] || return 1
-    LC_ALL=C sort -z "$paths" >"$sorted_paths" || return 1
-    xargs -0 sha256sum <"$sorted_paths" >"$output" || return 1
+    find src/os src/lib \( -type f -o -type l \) -name '*.spl' -print0 >"$paths" ||
+        { manifest_error "source enumeration failed"; return 2; }
+    [ -s "$paths" ] || { manifest_error "empty source inventory"; return 2; }
+    LC_ALL=C sort -z "$paths" >"$sorted_paths" ||
+        { manifest_error "source sort failed"; return 2; }
+    # Keep the v1 sha256sum format. Before publishing, bind every digest to
+    # its sorted input and require both the actual entry and library sources.
+    xargs -0 -r sha256sum <"$sorted_paths" >"$output.partial" ||
+        { manifest_error "source hashing failed"; return 2; }
+    source_manifest_count=$(LC_ALL=C awk -v entry="$ENTRY" -v manifest="$output.partial" '
+        BEGIN { RS = "\0" }
+        {
+            if ($0 !~ /^src\/(os|lib)\/.*\.spl$/ || seen[$0]++) exit 1
+            if ($0 ~ /^src\/lib\//) lib++
+            path[++n] = $0
+        }
+        END {
+            if (!n || !lib || !(entry in seen)) exit 1
+            RS = "\n"
+            for (i = 1; i <= n; i++) {
+                if ((getline row < manifest) != 1 || substr(row, 1, 64) !~ /^[0-9a-f]+$/ ||
+                    substr(row, 65) != "  " path[i]) exit 1
+            }
+            if ((getline row < manifest) != 0) exit 1
+            print n
+        }
+    ' "$sorted_paths") ||
+        { manifest_error "incomplete source hashes"; return 2; }
+    [ "$source_manifest_count" -gt 0 ] || { manifest_error "no sources hashed"; return 2; }
+    source_manifest_sha=$(host_sha256_file "$output.partial") ||
+        { manifest_error "cannot hash source manifest"; return 2; }
+    mv "$output.partial" "$output" || { manifest_error "cannot publish source manifest"; return 2; }
     rm -f "$paths" "$sorted_paths"
-    [ -s "$output" ]
 }
 
 git_dependency_tree_clean() {
     repo=${1:-.}
     git -C "$repo" diff --quiet HEAD -- src/os src/lib || return 1
-    [ -z "$(git -C "$repo" ls-files --others -- src/os src/lib | sed -n '/\.spl$/p')" ]
+    untracked=$(git -C "$repo" ls-files --others -- 'src/os/*.spl' 'src/lib/*.spl') || return 1
+    [ -z "$untracked" ]
 }
 
 resolve_source_provenance() {
     if command -v jj >/dev/null 2>&1 && jj root >/dev/null 2>&1; then
         source_vcs=jj
-        source_revision="$(jj log -r @ --no-graph --no-pager -T 'commit_id ++ "\n"' 2>/dev/null | tail -n 1)"
+        source_revision="$(jj log -r @ --no-graph --no-pager -T 'commit_id ++ "\n"' 2>/dev/null)" || return 1
         jj diff --git -r @ -- src/os src/lib >"$SOURCE_DIFF" 2>/dev/null || return 1
     elif command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         source_vcs=git
-        source_revision="$(git rev-parse HEAD 2>/dev/null)"
+        source_revision="$(git rev-parse HEAD 2>/dev/null)" || return 1
         git_dependency_tree_clean || return 1
         git diff --binary HEAD -- src/os src/lib >"$SOURCE_DIFF" 2>/dev/null || return 1
     else
@@ -372,9 +405,9 @@ resolve_source_provenance() {
     case "$source_revision" in
         ""|*[!0-9a-f]*) return 1 ;;
     esac
-    revision_length="$(printf %s "$source_revision" | wc -c | tr -d ' ')"
+    revision_length=${#source_revision}
     [ "$revision_length" -eq 40 ] || [ "$revision_length" -eq 64 ] || return 1
-    source_diff_sha="$(sha256_file "$SOURCE_DIFF")"
+    source_diff_sha="$(host_sha256_file "$SOURCE_DIFF")" || return 1
     source_provenance_status=pass
 }
 
@@ -614,7 +647,7 @@ engine_sha="$(sha256_file src/os/compositor/compositor_engine2d.spl)"
 simple_bin_sha=""
 wrapper_sha="$(sha256_file "$0")"
 hosted_bin_sha=""
-forbidden_registry_sha256="$(sha256_file "$FORBIDDEN_RUNTIME_IDENTITIES" 2>/dev/null || true)"
+forbidden_registry_sha256=""
 runtime_provider_path=""
 runtime_provider_source_path=""
 runtime_provider_sha256=""
@@ -626,6 +659,12 @@ runtime_provider_stage_dir=""
 runtime_provider_fd_path=""
 wint_provider_path=""
 
+if [ "$SELF_TEST" -eq 0 ]; then
+    forbidden_registry_sha256=$(host_sha256_file "$FORBIDDEN_RUNTIME_IDENTITIES") || {
+        emit fail runtime-provider-forbidden-registry-unreadable
+        exit 2
+    }
+fi
 resolve_source_provenance || {
     emit fail source-provenance-unavailable
     exit 1
@@ -742,7 +781,7 @@ if [ "$SELF_TEST" -eq 1 ]; then
     rm -f "$checksum_fixture"
     write_native_source_manifest "$SOURCE_MANIFEST"
     write_native_source_manifest "$SOURCE_MANIFEST_AFTER"
-    [ "$(sha256_file "$SOURCE_MANIFEST")" = "$(sha256_file "$SOURCE_MANIFEST_AFTER")" ]
+    cmp -s "$SOURCE_MANIFEST" "$SOURCE_MANIFEST_AFTER"
     git_fixture="$(mktemp -d)"
     mkdir -p "$git_fixture/src/os/hosted" "$git_fixture/src/lib/common"
     printf 'entry\n' >"$git_fixture/src/os/hosted/hosted_entry.spl"
@@ -870,6 +909,7 @@ REGISTRY_EOF
     echo "linux_hosted_wm_live_window_self_test_runtime_changed=rejected"
     echo "linux_hosted_wm_live_window_self_test_runtime_staged=pass"
     echo "linux_hosted_wm_live_window_self_test_runtime_fd=pass"
+    echo "PASS — manifest self-test files=$source_manifest_count checked"
     exit 0
 fi
 
@@ -908,7 +948,11 @@ if [ "$font_sha" != "$FONT_ASSET_SHA256" ]; then
     exit 1
 fi
 
-if [ ! -s "$WINT_LIB" ] || find src/runtime/spl_winit/src -type f -newer "$WINT_LIB" -print -quit | grep -q .; then
+winit_state=$(sh "$ROOT_DIR/scripts/check/check-wm-provider-freshness.shs" "$WINT_LIB" -- src/runtime/spl_winit/src) || {
+    emit fail spl-winit-source-inventory-failed
+    exit 2
+}
+if [ "$winit_state" != current ]; then
     cargo build --manifest-path src/runtime/spl_winit/Cargo.toml --release >"$BUILD_DIR/spl-winit-build.log" 2>&1 || {
         emit fail spl-winit-build-failed
         exit 1
@@ -921,13 +965,13 @@ wint_provider_path="$(canonical_regular_file "$WINT_LIB")" || {
 
 write_native_source_manifest "$SOURCE_MANIFEST" || {
     emit fail native-source-manifest-unavailable
-    exit 1
+    exit 2
 }
-source_manifest_candidate_sha="$(sha256_file "$SOURCE_MANIFEST")"
+source_manifest_candidate_sha=$source_manifest_sha
 
 SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_LIB=src timeout -k 10 "$BUILD_TIMEOUT_SECS" "$SIMPLE_BIN" native-build \
     --source "$ENTRY" --entry "$ENTRY" --entry-closure --strip \
-    --backend cranelift --cache-dir "$BUILD_DIR/native-cache" --mode dynload \
+    --backend llvm --cache-dir "$BUILD_DIR/native-cache" --mode dynload \
     --output "$HOSTED_BIN" >"$BUILD_LOG" 2>&1 || {
         emit fail production-native-build-failed
         exit 1
@@ -935,9 +979,9 @@ SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_LIB=src timeout -k 10 "$BUILD_TIMEOUT_SECS" "$S
 write_native_source_manifest "$SOURCE_MANIFEST_AFTER" || {
     rm -f "$HOSTED_BIN"
     emit fail native-source-manifest-unavailable-after-build
-    exit 1
+    exit 2
 }
-source_manifest_after_sha="$(sha256_file "$SOURCE_MANIFEST_AFTER")"
+source_manifest_after_sha=$source_manifest_sha
 if [ "$source_manifest_candidate_sha" != "$source_manifest_after_sha" ]; then
     rm -f "$HOSTED_BIN"
     emit fail native-source-manifest-changed-during-build
@@ -1431,6 +1475,7 @@ fi
 
 if [ "$glyph_status" = pass ] && evidence_except_glyph_complete; then
     emit pass linux-live-engine2d-pinned-font-and-events
+    echo "PASS — live window source manifest files=$source_manifest_count checked"
     exit 0
 fi
 

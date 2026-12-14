@@ -1,5 +1,7 @@
 # BUG: native --entry-closure leaves bare built-in method symbols unresolved at link
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed-obsolete` on 2026-12-11; this record had no Status line.
+
 - **ID:** `llm_caret_native_entry_closure_bare_builtin_method_symbols_2026-11-04`
 - **Severity:** P2
 - **Split from:** `llm_caret_compiled_carrier_build_latency_2026-08-02` (2026-11-04)

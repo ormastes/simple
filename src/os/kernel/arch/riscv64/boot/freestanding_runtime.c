@@ -107,12 +107,14 @@ typedef struct RtEnum {
     spl_i64 payload;
 } RtEnum;
 
+#ifndef SIMPLE_FREESTANDING_RUNTIME_NO_ENTRY
 __asm__(
     ".section .text.entry,\"ax\",@progbits\n"
     ".globl _start\n"
     "_start:\n"
     "j __simple_entry_start\n"
 );
+#endif
 
 static spl_u64 g_freestanding_heap_next = 0x87000000ULL;
 /* Top of physical RAM, not 0x90000000: RISCV_QEMU_RAM_BASE (0x80000000)

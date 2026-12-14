@@ -12,7 +12,7 @@ use compiler.frontend.retained_parse_owners_v1.{frontend_promote_retained_parse_
 use std.nogc_sync_mut.sffi.transient.{transient_scope_pause}
 use app.check.sspec_source.{check_sspec_guidance}
 use app.check.targets.{expand_check_targets}
-use app.check.check_options.{check_option_error}
+use app.check.check_options.{check_option_error, check_source_roots}
 use app.check.concurrency_lint.{run_concurrency_api_lint}
 use compiler.tools.lint.semantic_check.{simple_semantic_check_source, simple_check_is_clean}
 use compiler.tools.lint.check_diagnostic.{CheckDiagnostic, check_diagnostic_text, check_diagnostic_json, check_parser_diagnostic}
@@ -20,7 +20,7 @@ use common.text.{escape_json}
 
 use std.io_runtime.{get_args}
 use std.io_runtime.{file_exists}
-use std.io_runtime.{dir_exists}
+use app.check.import_warnings.{unresolved_import_diagnostics}
 use std.io_runtime.{read_file_text}
 @unsafe(reason: "raw transient heap scope ABI", capabilities: [ffi])
 extern fn rt_transient_array_scope_begin() -> bool
@@ -64,6 +64,7 @@ fn print_help():
     print "  --dots | --count | --no-progress"
     print "  --quiet | --verbose"
     print "  --phase-profile              Emit coarse phase timings (suppressed by --json)"
+    print "  --source-root <dir>          Add a directory for import warnings (repeatable)"
     print "  --syntax-only                Parse only; semantic coverage is not claimed"
     print "  -h, --help                   Show this help"
 
@@ -130,7 +131,7 @@ fn collect_files(args: [text]) -> [text]:
             files.push(arg)
         elif arg == "check":
             val _skip = 0
-        elif arg == "--log-mode" or arg == "--surface" or arg == "--progress":
+        elif arg == "--log-mode" or arg == "--surface" or arg == "--progress" or arg == "--source-root":
             i = i + 1
         elif is_log_option(arg):
             val _skip = 0
@@ -149,71 +150,6 @@ fn import_line_has_symbol(trimmed: text, owner: text, symbol: text) -> bool:
     normalized = normalized.replace("{", ",")
     normalized = normalized.replace("}", ",")
     normalized.contains(",{symbol},")
-
-fn import_module_path(trimmed: text) -> text:
-    var rest = trimmed.slice(4, trimmed.byte_len()).trim()
-    if rest.starts_with("lazy "):
-        rest = rest.slice(5, rest.byte_len()).trim()
-    if rest.contains("{"):
-        rest = rest.split("{")[0]
-    if rest.contains(" as "):
-        rest = rest.split(" as ")[0]
-    if rest.ends_with(".*"):
-        rest = rest.slice(0, rest.byte_len() - 2)
-    rest = rest.trim()
-    while rest.ends_with("."):
-        rest = rest.slice(0, rest.byte_len() - 1)
-    rest
-
-fn import_root_exists(path: text, segment: text) -> bool:
-    if segment == "std" or segment == "lib" or segment == "super" or segment == "self" or segment == "crate" or segment == "":
-        return true
-    val path_parts = path.split("/")
-    var dir_part = ""
-    var pi = 0
-    while pi < path_parts.len() - 1:
-        dir_part = dir_part + path_parts[pi] + "/"
-        pi = pi + 1
-    var roots: [text] = ["", "src/", "src/lib/", "src/compiler/", dir_part]
-    val src_parts = path.split("/src/")
-    if src_parts.len() >= 2:
-        roots.push(src_parts[0] + "/src/")
-        roots.push(src_parts[0] + "/src/lib/")
-    for root in roots:
-        if dir_exists(root + segment) or file_exists(root + segment + ".spl"):
-            return true
-    false
-
-# W0410: cheap first-segment probe. A module whose top-level segment names no
-# directory or file under any known source root cannot resolve; deeper-segment
-# resolution stays with the module loader.
-fn unresolved_import_diagnostics(source: text, path: text) -> [CheckDiagnostic]:
-    var out: [CheckDiagnostic] = []
-    var line_no = 0
-    var in_triple = false
-    for line in source.split("\n"):
-        line_no = line_no + 1
-        val trimmed = line.trim()
-        val triple_count = line.split("\"\"\"").len() - 1
-        if in_triple:
-            if triple_count % 2 == 1:
-                in_triple = false
-            continue
-        if triple_count % 2 == 1:
-            in_triple = true
-            continue
-        if not trimmed.starts_with("use "):
-            continue
-        val module_path = import_module_path(trimmed)
-        if module_path == "":
-            continue
-        val first = module_path.split(".")[0]
-        if not import_root_exists(path, first):
-            out.push(CheckDiagnostic(path: path, code: "W0410", severity: "warning",
-                message: "unresolved import '{module_path}'",
-                line: line_no, column: 1,
-                help: "check the module path or add the source root with --source-root"))
-    out
 
 fn concurrency_import_error(owner: text, symbol: text, expected: text) -> text:
     "error[E-PAR-003]: {symbol} belongs to {expected}, not {owner}. import {symbol} from {expected}"
@@ -332,6 +268,9 @@ fn check_one_profiled(path: text, as_json: bool, phase_profile: bool, syntax_onl
     failures
 
 fn check_one_full(path: text, as_json: bool, phase_profile: bool, syntax_only: bool, done: i64, total: i64) -> (i64, i64):
+    check_one_with_roots(path, as_json, phase_profile, syntax_only, done, total, [])
+
+fn check_one_with_roots(path: text, as_json: bool, phase_profile: bool, syntax_only: bool, done: i64, total: i64, source_roots: [text]) -> (i64, i64):
     # Allocate the legacy failure payload before this file can own allocations.
     val ownership_failure: (i64, i64) = (1, 0)
     if checker_retained_owner_poisoned_v1: return ownership_failure
@@ -381,7 +320,7 @@ fn check_one_full(path: text, as_json: bool, phase_profile: bool, syntax_only: b
             val total = errors.len() + concurrency_errors.len()
             failure_count = if total > 0: total else: 1
         else:
-            for import_warning in unresolved_import_diagnostics(source, path):
+            for import_warning in unresolved_import_diagnostics(source, path, source_roots):
                 emit_check_diagnostic(import_warning, as_json)
                 warning_count = warning_count + 1
         if errors.len() == 0 and concurrency_errors.len() == 0 and not parser_has_errors() and not syntax_only:
@@ -436,6 +375,7 @@ fn main() -> i64:
         print_help()
         return 0
 
+    val source_roots = check_source_roots(args)
     val raw_files = collect_files(args)
     if raw_files.len() == 0:
         if as_json:
@@ -455,7 +395,7 @@ fn main() -> i64:
             print "ERROR: {directory}: no Simple source files found"
     for file in files:
         checked = checked + 1
-        val (failed, file_warnings) = check_one_full(file, as_json, phase_profile, syntax_only, checked, files.len())
+        val (failed, file_warnings) = check_one_with_roots(file, as_json, phase_profile, syntax_only, checked, files.len(), source_roots)
         if checker_retained_owner_poisoned_v1: return 2
         if file_warnings > 0:
             warnings_total = warnings_total + file_warnings

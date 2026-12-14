@@ -1,0 +1,125 @@
+#!/bin/sh
+set -eu
+repo=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd -P)
+. "$repo/scripts/check/lib/bootstrap-stage3/authority.shs"
+. "$repo/scripts/check/lib/bootstrap-stage3/command-snapshot.shs"
+. "$repo/scripts/check/lib/bootstrap-stage3/manifest-verify.shs"
+# Exercise the actual planner and worker shell expressions without executing a compiler.
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+engine=$repo/scripts/bootstrap/bootstrap-from-scratch.sh
+. "$repo/scripts/check/lib/bootstrap-stage3/manifest-write.shs"
+. "$repo/scripts/bootstrap/bootstrap-jobs.shs"
+mkdir -p "$scratch/repo/scripts/bootstrap/lib" "$scratch/repo/scripts/resource" "$scratch/repo/config"
+cp "$repo/scripts/bootstrap/lib/"tree-rss-policy.shs "$repo/scripts/bootstrap/lib/"stage3-hir-parallelism.shs "$scratch/repo/scripts/bootstrap/lib/"
+cp "$repo/scripts/bootstrap/stage-exe-launch.shs" "$scratch/repo/scripts/bootstrap/"
+cat >"$scratch/repo/scripts/resource/process-tree-rss-watchdog.pl" <<'PERL'
+shift @ARGV while @ARGV && $ARGV[0] ne '--';
+shift @ARGV;
+exec @ARGV or die "fixture watchdog execution failed";
+PERL
+printf 'bootstrap:\n' > "$scratch/repo/config/bootstrap.sdn"
+awk '/^  stage3_per_file_env= stage3_per_file_lane=/{on=1} on {print} /^  case "\$\{SIMPLE_LIB_UNITS_ACTIVATE/{active=1} on && active && /^  esac/{exit}' "$engine" > "$scratch/select"
+awk '/^bootstrap_checkout_source_root\(\)/ {on=1} on{print} on && /^}/ {exit}' "$engine" > "$scratch/source-root"
+awk '/^  stage3_status=\$\?/ {on=1} on && /^  BSTAGE3_FOCUSED_SHARD_BUDGET=/ {print;exit}' "$engine" >"$scratch/record-budget"
+grep -q 'BSTAGE3_FOCUSED_SHARD_BUDGET' "$scratch/record-budget"
+. "$scratch/source-root"
+awk '/^  BSTAGE3_FOCUSED_WHOLE_PROGRAM=/{on=1} on {print} on && /^  \)$/ {exit}' "$engine" >"$scratch/plan"
+awk '/^  bootstrap_stage3_run_transcribed /{on=0; buf=""} /^  bootstrap_stage3_run_transcribed /{on=1} on {buf=buf $0 "\n"} on && /-o "\$\{stage3_bin\}"/{printf "%s",buf; exit}' "$engine" >"$scratch/launch"
+grep -q '^  stage3_build_args_sha256=' "$scratch/plan"
+grep -q 'stage-exe-launch.shs' "$scratch/launch"
+bootstrap_stage3_root=$scratch/repo repo_root=$scratch/repo script_dir=$scratch/repo/scripts/bootstrap bootstrap_early_repo_root=$scratch/repo
+bootstrap_stage3_manifest_output_root="$scratch/output with spaces"
+PLATFORM=fixture-apple-darwin bootstrap_stage3_platform=$PLATFORM
+stage3="$bootstrap_stage3_manifest_output_root/stage3/$PLATFORM"
+bootstrap_stage3_stage2_output_display=$bootstrap_stage3_manifest_output_root bootstrap_stage3_manifest_dir=$stage3
+mkdir -p "$stage3/stage3-home" "$stage3/stage3-tmp"
+backend=llvm-lib bootstrap_stage3_backend=$backend bootstrap_mode=dynload bootstrap_stage3_mode=$bootstrap_mode
+bootstrap_stage3_rust_log=error stage_build_rust_log=error bootstrap_link_library_path= bootstrap_link_compat_sha256=absent
+stage3_command_transcript="$scratch/child" stage3_home_absolute="$stage3/stage3-home" stage3_tmp_absolute="$stage3/stage3-tmp"
+stage_build_path=$PATH log_dir=$scratch stage3_cache_absolute="$stage3/cache" stage_runtime_absolute="$stage3/runtime"
+stage3_bin="$stage3/simple" stage2_admitted_absolute="$stage3/stage2-admitted/simple"
+stage2_admission_receipt_absolute="$stage3/stage2-admitted/admission.env" simple_abi_policy=v1
+SIMPLE_PLUGIN_MANIFEST_POLICY=simple-sdn SIMPLE_KERNEL_K1_POLICY=llvm-cranelift SIMPLE_COVERAGE_CUTOVER_STATE=atomic-apk-only
+bsfc_policy=$SIMPLE_KERNEL_K1_POLICY k1_composition_sha256_before=fixture
+bsfc_k1="$repo_root/src/compositions/kernel_llvm_cranelift" bsfc_cuda_mode=static
+mkdir -p "$repo_root/src/compositions/core_host_slim" "$repo_root/src/compositions/cuda_static" "$stage3/stage2-admitted"
+cp /bin/true "$stage2_admitted_absolute"
+k1_composition_source_root=src/compositions/kernel_llvm_cranelift
+slim_composition_source_root=$(bootstrap_checkout_source_root src/compositions/core_host_slim)
+k1_composition_source_args='--source src/compositions/kernel_llvm_cranelift' cuda_source_root=$(bootstrap_checkout_source_root src/compositions/cuda_static)
+bootstrap_slim_source_args='--source src/compositions/core_host_slim' bootstrap_stream_batch=4 bootstrap_go_to_end=1
+stage3_mir_sharding_env= stage3_frontend_cache=1
+stage2_compatibility_manifest_absolute="$stage3/phase2-compatibility.manifest"
+build_progress_events="$bootstrap_stage3_manifest_output_root/bootstrap-build-progress.events"
+stage3_phase_profile="$stage3/phase-profile-v1.events" stage3_memory_snapshot="$stage3/memory-snapshot-v1.events"
+stage3_evidence_run_id="stage3-$PLATFORM-$$" stage3_mc_env= selfhost_jobs=1 NATIVE_LOW_MEMORY=1
+bootstrap_windows_abi_env= bootstrap_windows_cc_env= bootstrap_windows_include_env= bootstrap_windows_lib_env= bootstrap_windows_libpath_env= bootstrap_windows_os_env=
+stage3_diagnostic_env= compiler_ceiling_env= bootstrap_stage3_manifest_schema=simple-bootstrap-stage3-provenance-v7
+bootstrap_stage3_manifest="$scratch/manifest"
+absolute_path() { printf '%s\n' "$1"; }
+bootstrap_stage3_map_value() {
+    case "$1" in
+      stage3_command_transcript_authority) printf '%s\n' "$stage3_command_transcript";;
+      stage3_native_cache_dir_display) printf '%s\n' "$stage3_cache_absolute";;
+      stage2_admission_receipt_display) printf '%s\n' "$stage2_admission_receipt_absolute";;
+      stage2_admitted_display) printf '%s\n' "$stage2_admitted_absolute";;
+      runtime_path_display) printf '%s\n' "$stage_runtime_absolute";;
+      stage3_sanity_companion_parent_authority) printf '%s\n' "$stage3" ;;
+      output_unit_libraries_authority|output_unit_libraries_display) printf '%s\n' "$stage3_bin.unit-libraries.sdn" ;;
+      output_display) printf '%s\n' "$stage3_bin";;
+      *) return 1;;
+    esac
+}
+case_probe() {
+    whole=$1 active=$2 workers=$3
+    unset SIMPLE_BOOTSTRAP_WHOLE_PROGRAM SIMPLE_LIB_UNITS_ACTIVATE SIMPLE_FILE_WORKERS
+    [ "$whole" = 0 ] || SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1
+    [ "$active" = 0 ] || SIMPLE_LIB_UNITS_ACTIVATE=1
+    [ -z "$workers" ] || SIMPLE_FILE_WORKERS=$workers
+    . "$scratch/select"
+    . "$scratch/plan"
+    . "$scratch/launch" >/dev/null
+    . "$scratch/record-budget"
+    BSTAGE3_INVOCATION_CONTRACT=full-bootstrap-focused-v2
+    if bootstrap_stage3_writes_unit_bundle; then actual_active=1; else actual_active=0; fi
+    [ "$active" = "$actual_active" ]
+    bootstrap_stage3_write_cold_policy > "$bootstrap_stage3_manifest"
+    printf 'focused_k1_sha256=%s\nfocused_low_memory=%s\nfocused_mission_critical=0\nstage3_threads=1\nbootstrap_lock_owner_pid=%s\n' "$k1_composition_sha256_before" "$NATIVE_LOW_MEMORY" "$$" >>"$bootstrap_stage3_manifest"
+    recorded_sources=$(awk '/:--source$/ { getline; sub(/^argv:[0-9]+:/,""); printf "%s%s",sep,$0; sep=":" }' "$stage3_command_transcript")
+    [ "$recorded_sources" = "$(bootstrap_stage3_manifest_value source_roots "$bootstrap_stage3_manifest")" ]
+    expected=$(bootstrap_stage3_focused_command hash stage3)
+    [ "$expected" = "$stage3_build_args_sha256" ] || { echo "cold receipt hash mismatch $whole/$active/$workers" >&2; return 1; }
+    bootstrap_stage3_focused_command transcript stage3
+}
+case_probe 0 0 ''
+case_probe 0 0 1
+case_probe 1 0 0
+# Cold bootstrap also permits logging to be disabled and the slim source absent.
+build_progress_events= bootstrap_slim_source_args=
+case_probe 0 1 1
+sed 's/focused_lib_units_activate=1/focused_lib_units_activate=0/' "$bootstrap_stage3_manifest" >"$scratch/changed"
+if (bootstrap_stage3_manifest="$scratch/changed"; bootstrap_stage3_focused_command transcript stage3); then exit 1; fi
+echo 'PASS cold Stage 3 planned and transcribed commands'
+# Verify the published bundle predicate with the cold
+# contract and materialized sibling inventory, including a change after seal.
+touch "$stage3_bin"
+mkdir "$stage3/lib"
+printf '%s\n' 'unit payload' > "$stage3/lib/libsimple-fixture.so"
+shasum=$(bootstrap_stage3_hash_file "$stage3_bin")
+library_sha=$(bootstrap_stage3_hash_file "$stage3/lib/libsimple-fixture.so")
+receipt="$stage3_bin.unit-libraries.sdn"
+printf 'schema: simple-unit-libraries-v1\noutput_sha256: %s\nlibraries |path, sha256|\n    lib/libsimple-fixture.so, %s\n' "$shasum" "$library_sha" > "$receipt"
+BSTAGE3_STAGE3=$stage3_bin BSTAGE3_STAGE3_DISPLAY=$stage3_bin BSTAGE3_STAGE3_SANITY_COMPANION_PARENT=$stage3
+{
+    printf 'invocation_contract=%s\n' "$BSTAGE3_INVOCATION_CONTRACT"
+    bootstrap_stage3_write_cold_policy
+    bootstrap_stage3_write_unit_fields
+} > "$scratch/published"
+bootstrap_stage3_verify_published_resume_bundle "$scratch/published" "$stage3_bin"
+bootstrap_stage3_expected_output_display=$stage3_bin bootstrap_stage3_output=$stage3_bin bootstrap_stage3_manifest=$scratch/published
+bootstrap_stage3_verify_bound_unit_bundle
+printf '%s\n' changed >> "$stage3/lib/libsimple-fixture.so"
+if bootstrap_stage3_verify_published_resume_bundle "$scratch/published" "$stage3_bin" 2>/dev/null; then exit 1; fi
+if bootstrap_stage3_verify_bound_unit_bundle 2>/dev/null; then exit 1; fi
+echo 'PASS cold Stage 3 library set revalidation'

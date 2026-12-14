@@ -1,0 +1,40 @@
+# R27 socket-lane capability probe (todo 1132):
+#   `<simple> run src/app/cli_debug/debug_lane_probe_main_v1.spl`
+# Run as a CHILD of the broker launcher, with the same binary the owner will run. It dispatches
+# every extern the lane needs (Windows: ConvertStringSecurityDescriptorToSecurityDescriptorW,
+# CreateNamedPipeW, ConnectNamedPipe, PeekNamedPipe, DisconnectNamedPipe; POSIX: the unix socket
+# listen). An interpreter without them aborts here, in a throwaway process, instead of in the
+# owner or a client. The verdict is the LAST stdout line `lane-probe ok` plus exit 0, nothing less.
+use std.io_runtime.{host_os, getpid, time_now_unix_micros, time_now_monotonic_ms, cwd, mkdir_p}
+use std.nogc_sync_mut.io.windows_named_pipe_v1.{windows_named_pipe_path_v1, windows_named_pipe_listen_v1, windows_named_pipe_accept_now_v1, windows_named_pipe_server_read_frame_v1, windows_named_pipe_server_disconnect_v1, windows_named_pipe_close_v1}
+use app.debug_broker.sock_lane.{broker_sock_listen, broker_sock_close}
+
+fn probe_windows() -> bool:
+    match windows_named_pipe_listen_v1(windows_named_pipe_path_v1("dbg-probe-{getpid()}-{time_now_unix_micros()}")):
+        case Err(e):
+            print "lane-probe listen failed: {e}"
+            false
+        case Ok(s):
+            windows_named_pipe_accept_now_v1(s)
+            # Immediate deadline on an unconnected instance: dispatches PeekNamedPipe and errors.
+            windows_named_pipe_server_read_frame_v1(s, time_now_monotonic_ms())
+            windows_named_pipe_server_disconnect_v1(s)
+            windows_named_pipe_close_v1(s)
+            true
+
+fn probe_posix() -> bool:
+    mkdir_p("{cwd()}/build/tmp")
+    match broker_sock_listen("{cwd()}/build/tmp/dbg-probe-{getpid()}-{time_now_unix_micros()}.sock"):
+        case Err(e):
+            print "lane-probe listen failed: {e}"
+            false
+        case Ok(l):
+            broker_sock_close(l)
+            true
+
+fn main():
+    val ok = if host_os() == "windows": probe_windows() else: probe_posix()
+    if ok:
+        print "lane-probe ok"
+
+main()

@@ -20,7 +20,7 @@ pub(crate) use bdd::{
 };
 pub(crate) use core::{
     bind_args, bind_args_with_injected, bind_args_with_values, bind_args_with_values_named, name_callee,
-    reject_bool_literal_args_for_slice, reject_bool_literal_args_with_self, captured_env_with_live_globals,
+    reject_typed_literal_args_for_slice, reject_typed_literal_args_with_self, captured_env_with_live_globals,
     exec_function,
     exec_function_with_bound_args, exec_function_with_captured_env, exec_function_with_values,
     exec_function_with_values_and_self, exec_lambda, write_back_borrow_arguments, execute_function_body,
@@ -1137,7 +1137,7 @@ fn own_vs_import_bound(
 /// The extern an aliased import binds `name` to, if any: walk the calling
 /// module's `use m.{x as name}` binding (and re-export facades, bounded) to a
 /// source name that is a registered extern under a DIFFERENT name.
-fn aliased_extern_target(name: &str) -> Option<String> {
+pub(crate) fn aliased_extern_target(name: &str) -> Option<String> {
     let current = CURRENT_EXEC_MODULE
         .with(|cell| cell.borrow().clone())
         .unwrap_or_else(|| Arc::from("<entry>"));
@@ -1145,7 +1145,9 @@ fn aliased_extern_target(name: &str) -> Option<String> {
         crate::interpreter::owner_bindings(&current).and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))?;
     for _ in 0..8 {
         if source != name && EXTERN_FUNCTIONS.with(|cell| cell.borrow().contains(source.as_str())) {
-            return Some(source);
+            // A body-less alias binds the target its DECLARING module names
+            // (todo 1138), not whatever the caller would resolve `source` to.
+            return Some(crate::interpreter::extern_link_target_of(&owner, &source).unwrap_or(source));
         }
         let (next_owner, next_source) =
             crate::interpreter::owner_bindings(&owner).and_then(|b| b.get(&source).map(std::borrow::Cow::into_owned))?;
@@ -1499,7 +1501,7 @@ where
         return Ok(None);
     };
     if static_matching.next().is_none() {
-        core::reject_bool_literal_args_for_slice(&first.params, args).map_err(|e| core::name_callee(e, first))?;
+        core::reject_typed_literal_args_for_slice(&first.params, args).map_err(|e| core::name_callee(e, first))?;
     }
     let evaluated_args: Vec<Value> = args
         .iter()
@@ -1508,7 +1510,7 @@ where
     let Some(func) = select_named_static_overload(candidates, method_name, &evaluated_args) else {
         return Ok(None);
     };
-    core::reject_bool_literal_args_for_slice(&func.params, args).map_err(|e| core::name_callee(e, &func))?;
+    core::reject_typed_literal_args_for_slice(&func.params, args).map_err(|e| core::name_callee(e, &func))?;
     let is_new_method = track_new_guard && method_name == "new";
     if is_new_method {
         if warn_deprecated_new {
@@ -1836,8 +1838,10 @@ pub(crate) fn evaluate_identifier_user_call(
     // `Opt__m(..)` where a block-local enum `Opt` is visible names its static
     // (`bind_block_enum_statics`), never a module `Opt`.
     if name.contains("__") {
-        if let Some((def, table)) = crate::interpreter::block_enum_static_named(env, name) {
-            let mut frame = crate::interpreter::block_enum_frame(&table);
+        if let Some(enum_name) = crate::interpreter::block_enum_uninitialized_named(env, name) {
+            return Err(crate::interpreter::block_enum_uninitialized_error(enum_name));
+        }
+        if let Some((def, mut frame)) = crate::interpreter::block_enum_static_frame_named(env, name) {
             return core::exec_function_with_captured_env(
                 &def,
                 args,
@@ -2189,9 +2193,9 @@ pub(crate) fn evaluate_identifier_user_call(
     // never module exports, so the alias bound nothing. Follow the calling
     // module's recorded import binding to the extern it names.
     // Bug: seed_interpreter_aliased_extern_import_not_found_2026_10_19.
-    if let Some(target) = aliased_extern_target(name) {
+    if let Some(target) = crate::interpreter::extern_link_target(name).or_else(|| aliased_extern_target(name)) {
         refuse_reevaluation(name, "aliased extern", &pre_evaluated)?;
-        return call_extern_function(&target, args, env, functions, classes, enums, impl_methods);
+        return crate::interpreter::interpreter_extern::call_runtime_symbol(&target, args, env, functions, classes, enums, impl_methods);
     }
 
     // First use of a name bound by a pending `use lazy`: load that module now
@@ -2268,6 +2272,25 @@ pub(crate) fn evaluate_call(
         Expr::GenericInst { expr, type_args } => (expr.as_ref(), Some(type_args.clone())),
         other => (other, None),
     };
+    // Explicit type arguments on a value (the comparison chain
+    // `a < xs[i] > (c)` parsed as a generic call on `a`) or on a declared
+    // non-generic function: same E1003 verdict as HIR lowering (Fable ruling
+    // 2026-12-11 item 1).
+    if let (Some(_), Expr::Identifier(name)) = (&call_type_args, callee_expr) {
+        if explicit_type_args_rejected(name, env, functions, classes, enums) {
+            return Err(CompileError::Semantic(
+                crate::hir::lower::explicit_type_args_on_value_message(name),
+            ));
+        }
+    }
+    if let Some(type_args) = &call_type_args {
+        let is_value = |n: &str| {
+            env.get(n).is_some() && !functions.contains_key(n) && !classes.contains_key(n) && !enums.contains_key(n)
+        };
+        if let Some(n) = crate::hir::lower::value_named_type_arg(type_args, &is_value) {
+            return Err(CompileError::Semantic(crate::hir::lower::type_arg_names_value_message(n)));
+        }
+    }
     let _pending_generics = crate::interpreter::PendingCallGenericsGuard::push(
         call_type_args.map(|fn_args| crate::interpreter::PendingCallGenerics {
             fn_args: Some(fn_args),
@@ -2337,9 +2360,21 @@ pub(crate) fn evaluate_call(
         // user-function call (Priority 5) never needs the answer.
         let local_callable_shadows = |env: &Env| {
             !super::interpreter_eval::PRELUDE_UNSHADOWABLE.contains(&name.as_str())
-                && matches!(env.get(name.as_str()), Some(Value::Function { .. }) | Some(Value::Lambda { .. }))
+                && matches!(
+                    env.get(name.as_str()),
+                    Some(Value::Function { .. }) | Some(Value::Lambda { .. }) | Some(Value::NativeFunction(_))
+                )
         };
         phase_end(&pc::EVALCALL_NS_P1_EXTERN_CHECK, t);
+        // A body-less extern alias the calling module binds (its own, or the
+        // one its import names) beats an UNRELATED module's bodied function
+        // of the same name; the caller's own bodied function still wins
+        // inside `extern_link_target` (todo 1138).
+        if is_extern && has_local_def && !local_callable_shadows(env) {
+            if let Some(target) = crate::interpreter::extern_link_target(name) {
+                return crate::interpreter::interpreter_extern::call_runtime_symbol(&target, args, env, functions, classes, enums, impl_methods);
+            }
+        }
         if is_extern && !has_local_def && !local_callable_shadows(env) {
             if runtime_profile::is_profiling_active() {
                 runtime_profile::record_full_call(name, None, vec![], runtime_profile::CallType::Ffi);
@@ -3680,5 +3715,29 @@ mod qualified_namespace_constructor_tests {
             }
         }
         clear_module_cache();
+    }
+}
+
+/// Whether explicit type arguments on the callee `name` are an E1003 error:
+/// `name` is a local value (any env binding that is not a function, class or
+/// enum), or a declared function with no type parameters. Shared by the call
+/// and value-position (`a<b>`) checks (Fable ruling 2026-12-11 item 1).
+pub(crate) fn explicit_type_args_rejected(
+    name: &str,
+    env: &Env,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    enums: &HashMap<String, Arc<simple_parser::ast::EnumDef>>,
+) -> bool {
+    if classes.contains_key(name) || enums.contains_key(name) {
+        return false;
+    }
+    match functions.get(name) {
+        Some(f) => f.generic_params.is_empty(),
+        None => match env.get(name) {
+            Some(Value::Function { def, .. }) => def.generic_params.is_empty(),
+            Some(_) => true,
+            None => false,
+        },
     }
 }

@@ -1,0 +1,39 @@
+# bug: doc/08_tracking/bug/interpreter_eval_access_calls_drifted_duplicate_definitions_2026-08-11.md
+#
+# The core interpreter carried two drifted definitions of eval_call /
+# eval_function_call (eval_calls.spl and _EvalOps/call_method_eval.spl) and of
+# nine access/literal evaluators (eval_access.spl and
+# _EvalOps/access_literal_assign_eval.spl). Which copy ran depended on the
+# loading context: measured 2026-12-12 with a print sabotage probe, `run`
+# dispatched eval_call to the _EvalOps copy while `test` dispatched it to the
+# eval_calls.spl copy, so the zero-argument static `new` constructor (present
+# only in the _EvalOps copy) silently did not run under the test runner.
+#
+# eval_calls.spl now owns the call path (it carries the call inline cache,
+# constrained-unit construction and own/import overload selection that other
+# specs pin), with the zero-argument `new` and host/gpu lane dispatch ported
+# in; _EvalOps owns the access/literal evaluators. Each name is defined once.
+
+use compiler.core.interpreter.mod.{core_interpret}
+use compiler.core.interpreter.eval.{eval_has_error, eval_get_error}
+use compiler.core.interpreter.value.{val_get_int}
+
+fn interp_int(src: text, name: text) -> i64:
+    val result = core_interpret(src, name)
+    if eval_has_error():
+        print "interpreter error: {eval_get_error()}"
+        return -999
+    val_get_int(result)
+
+describe "core interpreter call path has one owner":
+    it "a zero-argument call runs the declared static new":
+        val src = "struct Counter:\n    v: i64\n    static fn new() -> Counter:\n        Counter(v: 7)\nval c = Counter()\nc.v\n"
+        expect(interp_int(src, "dup_call_new.spl")).to_equal(7)
+
+    it "field arguments still assemble the struct directly":
+        val src = "struct Counter:\n    v: i64\n    static fn new() -> Counter:\n        Counter(v: 7)\nval c = Counter(v: 3)\nc.v\n"
+        expect(interp_int(src, "dup_call_fields.spl")).to_equal(3)
+
+    it "plain function calls and main still evaluate":
+        val src = "fn add1(a: i64) -> i64:\n    a + 1\nfn main() -> i64:\n    add1(41)\n"
+        expect(interp_int(src, "dup_call_main.spl")).to_equal(42)

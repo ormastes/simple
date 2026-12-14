@@ -1,6 +1,6 @@
 # Parallel thread Usage must unwrap optional join results
 
-- **Status:** OPEN (P3) — fixing
+- **Status:** FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P3) — fixing
 
 Frozen Windows source-doctest evidence reports three passing examples and one failure: Example 2 adds `Option::Some` values as integers. `ThreadHandle.join()` intentionally returns an optional result and consumes the handle. The two no-capture workers each return 100; the documentation should unwrap these known results before adding them.
 

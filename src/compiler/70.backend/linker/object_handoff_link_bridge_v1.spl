@@ -10,7 +10,7 @@
 # keeps `PinnedFileRange` zero-copy hits (`payload_writes_on_hit == 0`), and indexes
 # file headers through `ObjectWindowSessionV1` with `window_live_bytes_after_index == 0`.
 
-use compiler.driver.driver_build.object_handoff_descriptor_v1.*
+use compiler.common.driver_build_types.object_handoff_types_v1.*
 use std.common.linker.link_request_v1.{LinkRequestV1}
 use std.common.linker.link_policy_v1.{LinkExecutionPolicyV1}
 use std.common.linker.link_receipt_v1.{LinkAccountingClassV1, LinkOutcomeV1, LinkReceiptV1}
@@ -539,8 +539,32 @@ fn _bridge_parse_i64_v1(raw: text) -> Result<i64, text>:
     val s = raw.trim()
     if s == "":
         return Err("empty integer in linker_transport_plan SDN")
-    match s.to_i64():
-        case Some(v): Ok(v)
+    var neg = false
+    var body = s
+    if s.starts_with("-"):
+        neg = true
+        body = s.substring(1)
+    elif s.starts_with("+"):
+        body = s.substring(1)
+    if body.byte_len() == 0:
+        return Err("invalid integer in linker_transport_plan SDN: " + s)
+    var idx = 0
+    while idx < body.byte_len():
+        val ch = body.byte_at(idx) as i64
+        if ch < 48 or ch > 57:
+            return Err("invalid integer in linker_transport_plan SDN: " + s)
+        idx = idx + 1
+    var first_nonzero = 0
+    while first_nonzero < body.byte_len() and (body.byte_at(first_nonzero) as i64) == 48:
+        first_nonzero = first_nonzero + 1
+    val digits = if first_nonzero >= body.byte_len(): "0" else: body.substring(first_nonzero)
+    val max_mag = if neg: "9223372036854775808" else: "9223372036854775807"
+    if digits.byte_len() > 19 or (digits.byte_len() == 19 and digits > max_mag):
+        return Err("integer overflow in linker_transport_plan SDN: " + s)
+    if neg and digits == "9223372036854775808":
+        return Ok(-9223372036854775807 - 1)
+    match digits.to_int():
+        case Some(v): Ok(if neg: -v else: v)
         case None: Err("invalid integer in linker_transport_plan SDN: " + s)
 
 fn _bridge_apply_input_field_v1(mut inp: LinkerResolvedInputV1, ik: text, iv: text) -> Result<LinkerResolvedInputV1, text>:

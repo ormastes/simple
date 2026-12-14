@@ -4,6 +4,7 @@ pub mod bytecode;
 pub mod closure_boxed_entry;
 pub mod cold_outline;
 pub mod common_backend;
+mod fresh_closure_factory;
 mod cranelift;
 pub mod cranelift_emitter;
 #[allow(clippy::missing_safety_doc)] // reason: safety contract documented in the calling module-level doc comment
@@ -12,6 +13,8 @@ pub mod dispatch;
 pub mod emitter_trait;
 pub mod execution_manager;
 pub mod func_id_table;
+mod closure_abi;
+mod pinned_fold;
 pub mod instr;
 pub mod inline_asm;
 pub mod instr_gpu;

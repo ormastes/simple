@@ -1,0 +1,144 @@
+# Integration layer, immutable bare-Git Wiki page reader and CAS writer (A4).
+# @manual_section: devhub-wiki-git-page
+
+"""
+## Purpose and audience
+Purpose: verify immutable bare-Git Markdown page reads (including regular-blob
+mode checks, 1 MiB bounds, and historical commit reads), isolated scratch
+draft preparation, durable-intent admission, mid-flight revocation rejection,
+idempotent duplicate operation checks, and compare-and-swap ref updates.
+Audience: maintainers of DevHub Wiki Git storage and A4 gates.
+"""
+
+use std.spec.*
+use app.build.trusted_git_process.run_isolated_build_git_v1
+use app.io.mod.{dir_create, dir_remove_all, file_write_bytes}
+use app.devhub.project_authority_v1.*
+use app.devhub.project_binding_registry_v1.{DevHubProjectBindingResolverV1, devhub_project_binding_resolver_v1}
+use app.devhub.wiki_git_generation_registry_v1.DevHubWikiGitRegistrationV1
+use app.devhub.wiki_git_page_v1.*
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, AuditDurabilityObligation}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.nogc_sync_mut.io.file_ops.secure_temp_dir
+use std.common.base_encoding.utilities.text_to_bytes_linear
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.common.text_bytes.text_to_utf8_bytes
+
+fn _wg_permit(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1,
+        op: DevHubProjectOperationV1) -> ExecutionPermitV1:
+    val dur = if op == DevHubProjectOperationV1.Read:
+        AuditDurabilityObligation.Buffered
+    else:
+        AuditDurabilityObligation.DurableIntentBeforeEffect
+    ExecutionPermitV1(permit_id: "wg-spipe-permit", operation: devhub_project_operation_v1(op),
+        resource: devhub_project_resource_v1(scope), principal: session.principal,
+        session_id: session.session_id, session_generation: session.session_generation,
+        policy_revision: scope.policy_revision, expires_at_ms: 500, durability: dur)
+
+fn _wg_ack_ok(intent: DevHubWikiWriteIntentV1) -> Result<bool, text>:
+    Ok(intent.operation_id != "" and intent.intent_digest != "")
+
+fn _wg_ack_refuse(intent: DevHubWikiWriteIntentV1) -> Result<bool, text>:
+    Ok(false)
+
+describe "DevHub immutable bare-Git Wiki page reader and CAS writer":
+    it "reads immutable blobs, rejects unsafe tree modes, enforces CAS conflict and revalidates authority":
+        # @req REQ-A4-WIKI-GIT-PAGE-CAS-001
+        step("Create an isolated bare repository with regular blob and symlink entries at C0")
+        val base = secure_temp_dir("/tmp", "spipe-wiki-git-").unwrap()
+        val wiki_root = base + "/wiki-root"
+        val scratch_parent = base + "/scratch-parent"
+        val bare = base + "/wiki.git"
+        val ok_dirs = dir_create(wiki_root, false) and dir_create(scratch_parent, false) and dir_create(bare, false)
+        if not ok_dirs:
+            dir_remove_all(base)
+            expect(ok_dirs).to_equal(true)
+        val (_, _, init_rc) = run_isolated_build_git_v1(["init", "--bare", "--template=", bare], 5000, 4096)
+        if init_rc != 0:
+            dir_remove_all(base)
+            expect(init_rc).to_equal(0)
+
+        var ok_setup = file_write_bytes(base + "/v0.md", text_to_utf8_bytes("# V0\n"))
+        ok_setup = ok_setup and file_write_bytes(base + "/sym.txt", text_to_utf8_bytes("secret.md"))
+        val (blob_v0_raw, _, bv0_rc) = run_isolated_build_git_v1(["--git-dir=" + bare, "hash-object", "-w", base + "/v0.md"], 5000, 4096)
+        val (blob_sym_raw, _, bsym_rc) = run_isolated_build_git_v1(["--git-dir=" + bare, "hash-object", "-w", base + "/sym.txt"], 5000, 4096)
+        val blob_v0 = blob_v0_raw.trim()
+        val blob_sym = blob_sym_raw.trim()
+        ok_setup = ok_setup and bv0_rc == 0 and bsym_rc == 0
+        ok_setup = ok_setup and run_isolated_build_git_v1(["--git-dir=" + bare, "update-index", "--add", "--cacheinfo", "100644," + blob_v0 + ",guide.md"], 5000, 4096).2 == 0
+        ok_setup = ok_setup and run_isolated_build_git_v1(["--git-dir=" + bare, "update-index", "--add", "--cacheinfo", "120000," + blob_sym + ",link.md"], 5000, 4096).2 == 0
+        val (tree_raw, _, tr_rc) = run_isolated_build_git_v1(["--git-dir=" + bare, "write-tree"], 5000, 4096)
+        val (c0_raw, _, c0_rc) = run_isolated_build_git_v1(["--git-dir=" + bare, "-c", "user.name=Spec", "-c", "user.email=spec@invalid", "commit-tree", tree_raw.trim(), "-m", "v0"], 5000, 4096)
+        val c0 = c0_raw.trim()
+        val ref_rc = run_isolated_build_git_v1(["--git-dir=" + bare, "update-ref", "refs/heads/wiki", c0], 5000, 4096).2
+        val rm_idx = run_isolated_build_git_v1(["--git-dir=" + bare, "read-tree", "--empty"], 5000, 4096).2
+        if not ok_setup or tr_rc != 0 or c0_rc != 0 or ref_rc != 0:
+            dir_remove_all(base)
+            expect(ok_setup and tr_rc == 0 and c0_rc == 0 and ref_rc == 0).to_equal(true)
+
+        var store = AuthorityStoreV1.new("team")
+        store.register_principal("alice")
+        val alice = store.create_session("alice", "wg-dev", "fixture", 100, 1000).unwrap()
+        val scope = DevHubProjectScopeV1(realm: alice.realm, project_id: "docs", policy_revision: store.policy_revision)
+        val read_p = _wg_permit(alice, scope, DevHubProjectOperationV1.Read)
+        val edit_p = _wg_permit(alice, scope, DevHubProjectOperationV1.Edit)
+        val row_sdn = SdnValue.Dict({"schema": SdnValue.String("devhub-project-bindings/1"), "bindings": SdnValue.Array([
+            SdnValue.Dict({"realm": SdnValue.String("team"), "selector": SdnValue.String("docs"),
+                "projectId": SdnValue.String("docs"), "repositoryId": SdnValue.String("repo-docs"),
+                "wikiOwnerId": SdnValue.String("wiki-docs"), "roomWorkspaceId": SdnValue.String("room-docs")})])})
+        val projects = devhub_project_binding_resolver_v1(text_to_bytes_linear(sdn_encode_canonical(row_sdn))).unwrap()
+        val owner = devhub_wiki_git_page_owner_v1(projects, [DevHubWikiGitRegistrationV1(realm: "team",
+            project_id: "docs", repository_id: "repo-docs", wiki_owner_id: "wiki-docs",
+            wiki_root: wiki_root, bare_repository: bare, target_ref: "refs/heads/wiki")], scratch_parent).unwrap()
+
+        step("Verify Edit authorization, CAS advancement C0 -> C1, historical read_at_commit and symlink refusal")
+        # @capture(wiki_cas): C1 publication, C0 historical read, symlink rejection, and 1 MiB quota check
+        val sym_err = owner.read_current_page(store, alice, "docs", read_p, 200, c0, "link.md")
+        val read_denied = owner.prepare_draft(store, alice, "docs", read_p, 200, "op-rd", c0, "guide.md", "# Fail\n", "fail")
+        var big_bytes = "0123456789abcdef"
+        for _ in 0..16:
+            big_bytes = big_bytes + big_bytes
+        big_bytes = big_bytes + "x"
+        val quota_err = owner.prepare_draft(store, alice, "docs", edit_p, 200, "op-big", c0, "guide.md", big_bytes, "big")
+        val d1 = owner.prepare_draft(store, alice, "docs", edit_p, 200, "op-1", c0, "guide.md", "# V1\n", "v1").unwrap()
+        val d2 = owner.prepare_draft(store, alice, "docs", edit_p, 200, "op-2", c0, "guide.md", "# V2\n", "v2").unwrap()
+        val pub1 = owner.publish_draft(store, alice, d1, edit_p, 210, _wg_ack_ok).unwrap()
+        var c1 = ""
+        match pub1:
+            case Published(r1): c1 = r1.commit_oid
+            case Conflict(_, _): c1 = ""
+        val page_c1 = owner.read_current_page(store, alice, "docs", read_p, 220, c1, "guide.md").unwrap()
+        val hist_c0 = owner.read_at_commit(store, alice, "docs", read_p, 220, c0, "guide.md").unwrap()
+
+        step("Reject stale draft with Conflict, duplicate operation_id, failed ack, and mid-flight revocation")
+        # @capture(wiki_denials): Conflict OID equals C1, duplicate op fails, revoked publish fails closed
+        val pub2 = owner.publish_draft(store, alice, d2, edit_p, 230, _wg_ack_ok).unwrap()
+        var conflict_oid = ""
+        match pub2:
+            case Conflict(actual_oid, retained):
+                conflict_oid = actual_oid
+                val _d = owner.discard_draft(retained)
+            case Published(_): conflict_oid = "wrong"
+        val replay_d = owner.prepare_draft(store, alice, "docs", edit_p, 235, "op-1", c0, "guide.md", "# V1\n", "v1").unwrap()
+        val replay_err = owner.publish_draft(store, alice, replay_d, edit_p, 236, _wg_ack_ok)
+        val _dr = owner.discard_draft(replay_d)
+        val d3 = owner.prepare_draft(store, alice, "docs", edit_p, 240, "op-3", c1, "guide.md", "# V3\n", "v3").unwrap()
+        val bad_ack = owner.publish_draft(store, alice, d3, edit_p, 245, _wg_ack_refuse)
+        val rev_ok = store.revoke_session(alice.session_id.value)
+        val revoked_pub = owner.publish_draft(store, alice, d3, edit_p, 250, _wg_ack_ok)
+        val disc3 = owner.discard_draft(d3).unwrap()
+        dir_remove_all(base)
+
+        expect(sym_err.unwrap_err()).to_equal("wiki_page_unsafe_mode")
+        expect(read_denied.unwrap_err()).to_equal("wiki_write_denied")
+        expect(quota_err.unwrap_err()).to_equal("wiki_page_quota")
+        expect(c1 != "").to_equal(true)
+        expect(page_c1.markdown).to_equal("# V1\n")
+        expect(hist_c0.markdown).to_equal("# V0\n")
+        expect(conflict_oid).to_equal(c1)
+        expect(replay_err.unwrap_err()).to_equal("wiki_duplicate_operation")
+        expect(bad_ack.unwrap_err()).to_equal("wiki_durable_intent_refused")
+        expect(rev_ok).to_equal(true)
+        expect(revoked_pub.unwrap_err()).to_equal("wiki_write_denied")
+        expect(disc3).to_equal(true)

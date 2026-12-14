@@ -81,8 +81,7 @@ fn lower_for_target(
 ) -> crate::mir::MirLowerResult<crate::mir::MirModule> {
     let (signed_word_lane, array_push_returns_header) = crate::mir::target_lowering_abi(target);
     crate::mir::MirLowerer::new()
-        .with_signed_word_lane(signed_word_lane)
-        .with_array_push_returns_header(array_push_returns_header)
+        .with_native_array_abi(signed_word_lane, array_push_returns_header)
         .with_refined_types(&hir_module.refined_types)
         .with_type_registry(&hir_module.types)
         .with_trait_infos(&hir_module.trait_infos)
@@ -136,7 +135,11 @@ mod tests {
         assert!(!options.shared);
         #[cfg(target_os = "macos")]
         assert!(options.libraries.contains(&"System".to_string()));
-        #[cfg(not(target_os = "macos"))]
+        // Windows links the system C runtime through kernel32 (+ msvcrt/ucrt),
+        // never a `-lc` (link_config.rs default_libraries_for_target).
+        #[cfg(windows)]
+        assert!(options.libraries.contains(&"kernel32".to_string()));
+        #[cfg(not(any(target_os = "macos", windows)))]
         assert!(options.libraries.contains(&"c".to_string()));
     }
 

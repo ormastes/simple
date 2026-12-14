@@ -1,0 +1,44 @@
+# @req REQ-GENERIC-BOUND-TRANSPORT
+use std.spec.*
+use compiler.hir.hir_types.{HirTypeKind}
+use std.io_runtime.{file_read}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_scoped}
+use compiler.core.parser.{parser_has_errors}
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering._Items.module_callable_types.*
+
+describe "Iterator equality admission":
+    it "lowers the owner and a later target parameter together":
+        val path = "test/01_unit/compiler/traits/fixtures/iterator_assoc_item_bound.spl"
+        val parsed = parse_and_build_module_scoped(file_read(path), path, false)
+        expect(parser_has_errors()).to_equal(false)
+        val param = parsed.functions["keep_item"].type_params[0]
+        expect(param.associated_bindings[0].member).to_equal("Item")
+        var lowering = HirLowering.with_filename(path)
+        val module = lowering.lower_module(parsed)
+        expect(lowering.errors.len()).to_equal(0)
+        var found = false
+        for function in module.functions.values():
+            if function.name != "keep_item": continue
+            found = true
+            val lowered = function.type_params[0]
+            expect(lowered.associated_bindings.len()).to_equal(1)
+            val binding = lowered.associated_bindings[0]
+            expect(binding.member).to_equal("Item")
+            match lowered.bounds[0].kind:
+                case HirTypeKind.Named(owner, _): expect(binding.trait_symbol.id).to_equal(owner.id)
+                case _: fail("expected the Iterator owner")
+            match binding.target.kind:
+                case HirTypeKind.TypeParam(name, _): expect(name).to_equal("T")
+                case _: fail("expected the later parameter T")
+        expect(found).to_equal(true)
+
+    it "rejects discarded equalities when projecting imported signatures":
+        val source = "fn use_it<I: Iterator<Item=i64>>(a: I) -> I:\n    a\n"
+        val parsed = parse_and_build_module_scoped(source, "provider.spl", false)
+        expect(parser_has_errors()).to_equal(false)
+        var lowering = HirLowering.with_filename("consumer.spl")
+        val parameters = lowering.project_imported_owner_type_parameters(parsed.functions["use_it"].type_params, "provider")
+        expect(lowering.errors.len()).to_be_greater_than(0)
+        expect(lowering.errors[0].message).to_contain("I.Item")

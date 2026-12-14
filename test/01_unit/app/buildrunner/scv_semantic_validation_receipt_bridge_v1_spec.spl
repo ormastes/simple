@@ -7,13 +7,13 @@ use app.io.time_ops.{time_now_unix_micros}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use std.common.string_core.{text_to_bytes}
 use std.common.build_manager.contracts.{BuildTaskV1, BuildInputV1, builder_task_identity_v1}
-use std.scv.compile_snapshot.{ScvCompileSnapshotV1, scv_compile_snapshot_revision_id_v1}
-use std.scv.compile_source_inventory_core.{CompileSourceInventoryV1,
+use compiler.driver.scv.compile_snapshot.{ScvCompileSnapshotV1, scv_compile_snapshot_revision_id_v1}
+use compiler.driver.scv.compile_source_inventory_core.{CompileSourceInventoryV1,
     CompileSourceInventoryEntryV1, compile_source_inventory_encode_v1}
-use std.scv.snapshot_v1_adapter.{CompileSnapshotV1Adapter}
-use std.scv.snapshot_v2.{ScvSnapshotV2, ScvFrozenFileV2, scv_snapshot_file_v2,
+use compiler.driver.scv.snapshot_v1_adapter.{CompileSnapshotV1Adapter}
+use compiler.driver.scv.snapshot_v2.{ScvSnapshotV2, ScvFrozenFileV2, scv_snapshot_file_v2,
     scv_snapshot_freeze_v2}
-use std.scv.source_witness_v1.{scv_snapshot_lookup_v2, scv_snapshot_lookup_domain_v2,
+use compiler.driver.scv.source_witness_v1.{scv_snapshot_lookup_v2, scv_snapshot_lookup_domain_v2,
     scv_snapshot_directory_v2, scv_snapshot_directory_source_witness_v1,
     scv_verify_source_witnesses_v1}
 use compiler.common.config.{Logger}
@@ -32,7 +32,7 @@ use compiler.common.cache_contract.semantic_query_read_manifest_v1.{
     SemanticCoverageV1, SemanticQueryKeyV1, SemanticQueryReadManifestV1,
     semantic_query_read_manifest_encode_v1
 }
-use compiler.common.cache_contract.scv_semantic_validation_v1.{
+use compiler.driver.cache.scv_semantic_validation_v1.{
     ScvSemanticValidationRequestV1, ScvSemanticValidationStatusV1,
     scv_semantic_validation_v1
 }
@@ -53,6 +53,7 @@ use compiler.common.cache_contract.three_payload_execution_v3.{ThreePayloadExecu
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.cache_artifact.physical_tld_codec_v1.{encode_physical_tld_v1}
 use compiler.frontend.parser.macro_registry.{MacroRegistry}
+use compiler.common.module_path_naming.{module_logical_name_from_path}
 use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
 use compiler.hir.portable_body_budget.{PortableBodyLedgerV1}
 use compiler.hir.portable_body_profile_types.{PortableBodyLimitsV1}
@@ -129,10 +130,11 @@ fn summary_profile(mod_path: text) -> PublicSummaryTypedReferenceProfileV2:
             semantic_profile_digest: d("rules"))]).unwrap()
 
 fn surfaces_for(mod_path: text, source: text) -> ModuleSurfacesByName:
+    val logical_name = module_logical_name_from_path(mod_path)
     var modules = {}
-    modules[mod_path] = parse_full_frontend(source, mod_path, mod_path, Logger(level: 0))
+    modules[logical_name] = parse_full_frontend(source, mod_path, logical_name, Logger(level: 0))
     module_surfaces_from_modules(modules, [SourceFile(path: mod_path,
-        content: source, module_name: mod_path)]).unwrap()
+        content: source, module_name: logical_name)]).unwrap()
 
 describe "ScvSemanticValidationAdapterV1 and BuildRunner receipt archival":
     it "refuses semantic receipt sealing on unauthenticated adapter and seals+archives valid receipts":
@@ -330,6 +332,8 @@ describe "ScvSemanticValidationAdapterV1 and BuildRunner receipt archival":
             object_digest: d("pub-sum"), profile: summary_profile(mod_path))
 
         val surfaces = surfaces_for(mod_path, src_text)
+        expect(surfaces.surfaces[0].module_name).to_equal("a")
+        expect(surfaces.surfaces[0].canonical_path.ends_with("/src/a.spl") or surfaces.surfaces[0].canonical_path == mod_path).to_equal(true)
         val surface_universe = [surfaces.surfaces[0].canonical_path]
         var owner = SemanticScopeLiveOwnerV2.create()
         val scope = owner.begin_scope_v2(binding, base_manifest, pins, closure, durable,

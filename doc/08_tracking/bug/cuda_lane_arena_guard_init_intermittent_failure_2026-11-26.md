@@ -1,7 +1,7 @@
 # CudaVmExecutor.init intermittently fails with `cuda-lane-arena-guard-init-failed`
 
 - **Date:** 2026-11-26
-- **Status:** wait-verify (2026-12-08: host specs 5/5 + 4/4 + 2/2 PASS on thor; `bin/local/simple` built without cuda feature, live 50-run CUDA loop pending)
+- **Status:** FIXED (2026-12-09 GB10) — Verified 50/50 consecutive live GB10 runs (`test/02_integration/gpu_lane/cuda_lane_session_spec.spl`, 0 `cuda-lane-arena-guard-init-failed`), plus `cuda_lane_arena_guard_error_spec.spl` 5/5 PASS and `cuda_vm_executor_conformance_spec.spl` 2/2 PASS.
 - **Waiting For:** aarch64 GB10 CUDA verification
 - **Area:** `src/lib/gc_async_mut/gpu_lane/cuda_vm_executor.spl` / `cuda_lane_session.spl`
 - **Host:** Linux aarch64, NVIDIA GB10, libcuda `/usr/lib/aarch64-linux-gnu/libcuda.so.1`.

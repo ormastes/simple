@@ -1,5 +1,7 @@
 # database FileLock stale-lock break and release can steal or destroy a live lock
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Severity: P0. Location: src/lib/nogc_sync_mut/database/atomic.spl:114-126,129-160,163-170
 
 ## Interleaving

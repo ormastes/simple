@@ -9,6 +9,21 @@ collector=$repo_root/scripts/check/collect-sosix-qemu-evidence.shs
 work=$(mktemp -d "${TMPDIR:-/tmp}/sosix-qemu-collector-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
+evidence_digest() {
+    digest=$(host_sha256_file "$1") || {
+        echo "ERROR: cannot hash evidence $1" >&2
+        return 2
+    }
+    case "$digest" in *[!0-9a-f]*) echo "ERROR: malformed digest for $1" >&2; return 2 ;; esac
+    [ "${#digest}" -eq 64 ] || { echo "ERROR: incomplete digest for $1" >&2; return 2; }
+    printf '%s\n' "$digest"
+}
+
+fixture_digest() {
+    printf '%s' "$1" > "$work/fixture-identity" || return 2
+    evidence_digest "$work/fixture-identity"
+}
+
 make_matrix() {
     root=$1
     for host in linux windows macos freebsd; do
@@ -19,17 +34,17 @@ make_matrix() {
             execution_nonce="nonce-$host-$guest-correlation"
             printf 'firmware-entry\nfirmware-handoff\n%s\nguest-entry\n%s\ntranscript for %s %s\n' "$boot_marker" "$execution_nonce" "$host" "$guest" > "$dir/transcript.log"
             printf 'filesystem program for %s %s\n' "$host" "$guest" > "$dir/program.elf"
-            program_sum=$(host_sha256_file "$dir/program.elf" || :)
+            program_sum=$(evidence_digest "$dir/program.elf") || return 2
             printf 'target-native kernel payload for %s %s\n' "$host" "$guest" > "$dir/kernel.elf"
             printf 'selected guest image for %s %s\n' "$host" "$guest" > "$dir/guest.img"
-            image_sum=$(host_sha256_file "$dir/guest.img" || :)
-            kernel_sum=$(host_sha256_file "$dir/kernel.elf" || :)
+            image_sum=$(evidence_digest "$dir/guest.img") || return 2
+            kernel_sum=$(evidence_digest "$dir/kernel.elf") || return 2
             printf 'fixture firmware for %s %s\n' "$host" "$guest" > "$dir/firmware.bin"
-            firmware_sum=$(host_sha256_file "$dir/firmware.bin" || :)
+            firmware_sum=$(evidence_digest "$dir/firmware.bin") || return 2
             printf '%s\n' 'firmware-entry' 'firmware-handoff' "$boot_marker" 'guest-entry' > "$dir/required-markers.txt"
             printf '%s\n' '-machine fixture -cpu fixture' > "$dir/qemu.argv"
             printf '%s\n' 'qemu-9' > "$dir/qemu.version"
-            qemu_sum=$(printf '%s' "qemu-$host-$guest" | sha256sum | awk '{print $1}')
+            qemu_sum=$(fixture_digest "qemu-$host-$guest") || return 2
             cat > "$dir/host-admission.env" <<EOF
 detected_host=$host
 requested_host=$host
@@ -48,9 +63,9 @@ native_timing_applicable=false
 simple_qemu_storage_root=/fixture
 EOF
             compiler_in_filesystem=false
-            compiler_identity="source-simple:sha256:$(printf '%s' "source-compiler-$host-$guest" | sha256sum | awk '{print $1}')"
+            compiler_identity="source-simple:sha256:$(fixture_digest "source-compiler-$host-$guest")" || return 2
             compiler_identity_scope=source-toolchain
-            compiler_policy_sha256=$(host_sha256_file "$repo_root/scripts/check/lib/sosix-qemu-compiler-designation-v1.tsv" || :)
+            compiler_policy_sha256=$(evidence_digest "$repo_root/scripts/check/lib/sosix-qemu-compiler-designation-v1.tsv") || return 2
             compiler_policy_value=false
             compiler_version_path=
             compiler_hello_path=
@@ -77,10 +92,10 @@ EOF
                     "SOSIX_QEMU_PROGRAM_STDOUT $identity text=hello-nonce-$host-$guest-correlation" \
                     "SOSIX_QEMU_PROGRAM END $identity exit=0 target_native=true" \
                     > "$dir/compiler-hello.txt"
-                payload_sum=$(printf '%s' "target-native-simple-$host-$guest" | sha256sum | awk '{print $1}')
-                interpreter_sum=$(printf '%s' "target-native-interpreter-$host-$guest" | sha256sum | awk '{print $1}')
-                loader_sum=$(printf '%s' "target-native-loader-$host-$guest" | sha256sum | awk '{print $1}')
-                tool_sum=$(printf '%s' "target-native-tool-manifest-$host-$guest" | sha256sum | awk '{print $1}')
+                payload_sum=$(fixture_digest "target-native-simple-$host-$guest") || return 2
+                interpreter_sum=$(fixture_digest "target-native-interpreter-$host-$guest") || return 2
+                loader_sum=$(fixture_digest "target-native-loader-$host-$guest") || return 2
+                tool_sum=$(fixture_digest "target-native-tool-manifest-$host-$guest") || return 2
                 {
                     printf '%s\n' "SIMPLEOS_COMPILER_PLACEMENT schema=1 host=$host guest=$guest nonce=$execution_nonce image_identity=sha256:$image_sum"
                     printf '%s\n' "SIMPLEOS_COMPILER_READBACK host=$host guest=$guest nonce=$execution_nonce path=/usr/bin/simple role=compiler sha256=$payload_sum target_native=true"
@@ -91,9 +106,9 @@ EOF
                     printf '%s\n' "SIMPLEOS_COMPILER_READBACK host=$host guest=$guest nonce=$execution_nonce path=/sys/apps/simple_loader role=loader sha256=$loader_sum target_native=true"
                     printf '%s\n' "SIMPLEOS_COMPILER_READBACK host=$host guest=$guest nonce=$execution_nonce path=/SYS/SIMPLETOOL.SDN role=toolchain-manifest sha256=$tool_sum target_native=true"
                 } > "$dir/compiler-aliases.txt"
-                alias_sum=$(host_sha256_file "$dir/compiler-aliases.txt" || :)
+                alias_sum=$(evidence_digest "$dir/compiler-aliases.txt") || return 2
                 printf '%s\n' "SIMPLEOS_COMPILER_MANIFEST schema=1 host=$host guest=$guest nonce=$execution_nonce source_identity=$source_identity_value payload_path=/usr/bin/simple payload_identity=sha256:$payload_sum image_path=guest.img image_identity=sha256:$image_sum placement_identity=sha256:$alias_sum" > "$dir/compiler-manifest.env"
-                manifest_sum=$(host_sha256_file "$dir/compiler-manifest.env" || :)
+                manifest_sum=$(evidence_digest "$dir/compiler-manifest.env") || return 2
                 compiler_identity="target-native-simple:payload=sha256:$payload_sum:image=sha256:$image_sum:alias=sha256:$alias_sum:manifest=sha256:$manifest_sum"
                 compiler_identity_scope=target-filesystem
                 compiler_payload_identity=sha256:$payload_sum
@@ -104,8 +119,8 @@ EOF
                 compiler_manifest_path=compiler-manifest.env
                 cat "$dir/compiler-version.txt" "$dir/compiler-hello.txt" \
                     "$dir/compiler-aliases.txt" "$dir/compiler-manifest.env" >> "$dir/transcript.log"
-                compiler_version_sum=$(host_sha256_file "$dir/compiler-version.txt" || :)
-                compiler_hello_sum=$(host_sha256_file "$dir/compiler-hello.txt" || :)
+                compiler_version_sum=$(evidence_digest "$dir/compiler-version.txt") || return 2
+                compiler_hello_sum=$(evidence_digest "$dir/compiler-hello.txt") || return 2
                 artifact_count=13
                 compiler_artifacts="artifact_10_path=compiler-version.txt
 artifact_10_sha256=$compiler_version_sum
@@ -120,7 +135,11 @@ artifact_13_sha256=$manifest_sum"
                 compiler_hello_path=compiler-hello.txt
                 compiler_designation_scope=contract-fixture
             fi
-            sum=$(host_sha256_file "$dir/transcript.log" || :)
+            sum=$(evidence_digest "$dir/transcript.log") || return 2
+            artifact_1_sum=$(evidence_digest "$dir/host-admission.env") || return 2
+            artifact_2_sum=$(evidence_digest "$dir/qemu.argv") || return 2
+            artifact_3_sum=$(evidence_digest "$dir/qemu.version") || return 2
+            artifact_9_sum=$(evidence_digest "$dir/required-markers.txt") || return 2
             cat > "$dir/evidence.env" <<EOF
 schema_version=1
 host=$host
@@ -162,11 +181,11 @@ compiler_alias_evidence_path=$compiler_alias_path
 compiler_manifest_evidence_path=$compiler_manifest_path
 artifact_count=$artifact_count
 artifact_1_path=host-admission.env
-artifact_1_sha256=$(host_sha256_file "$dir/host-admission.env" || :)
+artifact_1_sha256=$artifact_1_sum
 artifact_2_path=qemu.argv
-artifact_2_sha256=$(host_sha256_file "$dir/qemu.argv" || :)
+artifact_2_sha256=$artifact_2_sum
 artifact_3_path=qemu.version
-artifact_3_sha256=$(host_sha256_file "$dir/qemu.version" || :)
+artifact_3_sha256=$artifact_3_sum
 artifact_4_path=transcript.log
 artifact_4_sha256=$sum
 artifact_5_path=kernel.elf
@@ -178,7 +197,7 @@ artifact_7_sha256=$program_sum
 artifact_8_path=firmware.bin
 artifact_8_sha256=$firmware_sum
 artifact_9_path=required-markers.txt
-artifact_9_sha256=$(host_sha256_file "$dir/required-markers.txt" || :)
+artifact_9_sha256=$artifact_9_sum
 EOF
             if [ -n "$compiler_artifacts" ]; then
                 printf '%s\n' "$compiler_artifacts" >> "$dir/evidence.env"
@@ -197,14 +216,14 @@ expect_reject() {
 
 refresh_transcript_hash() {
     env_file=$1 transcript_file=${env_file%/*}/transcript.log
-    fresh_sum=$(host_sha256_file "$transcript_file" || :)
+    fresh_sum=$(evidence_digest "$transcript_file") || return 2
     sed "s/^transcript_identity=.*/transcript_identity=sha256:$fresh_sum/; s/^artifact_4_sha256=.*/artifact_4_sha256=$fresh_sum/" "$env_file" > "$work/t"
     mv "$work/t" "$env_file"
 }
 
 refresh_artifact_hash() {
     env_file=$1 artifact_index=$2 artifact_file=$3
-    fresh_sum=$(host_sha256_file "$artifact_file" || :)
+    fresh_sum=$(evidence_digest "$artifact_file") || return 2
     sed "s/^artifact_${artifact_index}_sha256=.*/artifact_${artifact_index}_sha256=$fresh_sum/" "$env_file" > "$work/t"
     mv "$work/t" "$env_file"
 }
@@ -304,6 +323,15 @@ admission_value() {
     awk -F= -v key="$admission_key" '$1 == key { print substr($0, index($0, "=") + 1) }' "$admission_file"
 }
 
+assert_admission_digest() {
+    expected_digest=$(manifest_value "$1" "${2}_admission_record_sha256") || return 2
+    actual_digest=$(evidence_digest "$3") || return 2
+    [ "$expected_digest" = "$actual_digest" ] || {
+        echo 'FAIL: manifest/admission record SHA-256 mismatch' >&2
+        return 1
+    }
+}
+
 assert_manifest_admission_binding() {
     manifest_file=$1 row_prefix=$2 admission_file=$3
     for key in host guest status compiler_in_filesystem compiler_identity_scope compiler_policy_sha256 compiler_policy_value compiler_designation_scope evidence_sha256 artifact_count; do
@@ -326,10 +354,7 @@ assert_manifest_admission_binding() {
             return 1
         }
     done
-    [ "$(manifest_value "$manifest_file" "${row_prefix}_admission_record_sha256")" = "$(host_sha256_file "$admission_file" || :)" ] || {
-        echo 'FAIL: manifest/admission record SHA-256 mismatch' >&2
-        return 1
-    }
+    assert_admission_digest "$manifest_file" "$row_prefix" "$admission_file"
 }
 
 make_matrix "$work/good"
@@ -423,7 +448,6 @@ live_prefix=$(awk -F= '
 ' "$manifest")
 [ -n "$live_prefix" ]
 [ "$(awk -F= -v key="${live_prefix}_evidence_sha256" '$1 == key { print $2 }' "$manifest")" = "$live_evidence_sha256" ]
-[ "$(awk -F= -v key="${live_prefix}_admission_record_sha256" '$1 == key { print $2 }' "$manifest")" = "$(host_sha256_file "$live_admission_record" || :)" ]
 assert_manifest_admission_binding "$manifest" "$live_prefix" "$live_admission_record"
 assert_typed_source_contract
 
@@ -521,9 +545,17 @@ cp "$work/duplicate/linux/x86_32/run-linux-x86_32/evidence.env" "$work/duplicate
 expect_reject duplicate "$work/duplicate"
 
 cp -R "$work/good" "$work/nonpass"
-env=$(find "$work/nonpass/freebsd/riscv64" -mindepth 2 -maxdepth 2 -name evidence.env -print)
-sed 's/^status=pass$/status=blocked/; s/^owner=.*$/owner=/; s/^reviewer=.*$/reviewer=/; s/^resume_command=.*$/resume_command=/' "$env" > "$work/t" && mv "$work/t" "$env"
+# Mutate exactly the producer's FreeBSD blocker. A missing or ambiguous
+# fixture must not turn an unrelated collector error into a successful test.
+set -- "$work/nonpass/freebsd/riscv64"/blocked-*/evidence.env
+[ "$#" -eq 1 ] && [ -f "$1" ] || { echo 'FAIL: expected one FreeBSD blocker' >&2; exit 1; }
+env=$1
+grep -qx 'status=blocked' "$env"
+grep -qx 'owner=freebsd-owner' "$env"
+sed 's/^owner=.*$/owner=/' "$env" > "$work/t"
+mv "$work/t" "$env"
 expect_reject nonpass "$work/nonpass"
+grep -Fq "$env: missing owner/reviewer" "$work/nonpass.out"
 
 cp -R "$work/good" "$work/dirty-source"
 env=$work/dirty-source/linux/arm32/run-linux-arm32/evidence.env

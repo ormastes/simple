@@ -604,11 +604,15 @@ fn retained_file_open(path: text, maximum: u64, create: bool = false) -> Result<
     @else:
     @when(os="linux"):
     val supported = true
+    @elif(os="macos"):
+    # Native AOT only: descriptor_stat_snapshot_into_v1 requires native metadata ABI.
+    val supported = not rt_is_interpreter_runtime() and not rt_is_jit_runtime()
     @else:
     val supported = false
     @end
     @end
     if not supported: return Err("SCVDB_FILE_HOST_UNSUPPORTED")
+    if path.ends_with("/"): return Err("SCVDB_FILE_OPEN")
     val ptr = _retained_path(path)
     if ptr == 0: return Err("SCVDB_FILE_PATH")
     var handle = -1i64
@@ -629,6 +633,12 @@ fn retained_file_open(path: text, maximum: u64, create: bool = false) -> Result<
     # already carries NONBLOCK|NOFOLLOW|CLOEXEC on every supported ABI.
     val flags = if create: file_flags + 193 else: file_flags
     handle = openat(-100, ptr, flags, 384u32) as i64
+    @elif(os="macos"):
+    # Darwin <sys/fcntl.h>:
+    # O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC = 0x01000104 (16777476)
+    # O_WRONLY|O_CREAT|O_EXCL|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC = 0x01000B05 (16780037)
+    val flags = if create: 16780037 else: 16777476
+    handle = open(ptr, flags, 384u32) as i64
     @end
     @end
     _retained_free(ptr)
@@ -689,6 +699,14 @@ fn retained_directory_is_real_no_follow(path: text) -> bool:
         _retained_free(ptr)
         return false
     val handle = openat(-100, ptr, directory_flags, 0u32)
+    _retained_free(ptr)
+    if handle < 0: return false
+    close(handle) == 0
+    @elif(os="macos"):
+    val ptr = _retained_path(directory)
+    if ptr == 0: return false
+    # O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC|O_DIRECTORY = 0x01100104 (17826052)
+    val handle = open(ptr, 17826052, 0u32)
     _retained_free(ptr)
     if handle < 0: return false
     close(handle) == 0

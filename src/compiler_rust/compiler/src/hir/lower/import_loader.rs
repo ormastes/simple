@@ -4,6 +4,7 @@
 //! enabling compile-time type checking for imports like `import a.{ShapeError}`.
 
 use simple_parser::ast::{Expr, ImportTarget, ModulePath, Node};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::super::types::{HirType, TypeId};
@@ -761,7 +762,16 @@ impl Lowerer {
                         continue;
                     }
                     if Self::import_target_intersects(target, &export_use.target) {
-                        if self.load_imported_types(&export_use.path, &export_use.target).is_ok() {
+                        let mut selection = Vec::new();
+                        Self::forward_private_extern_selection(
+                            &self.private_extern_selection,
+                            &export_use.target,
+                            &mut selection,
+                        );
+                        if self
+                            .load_imported_types_with_private_externs(&export_use.path, &export_use.target, selection)
+                            .is_ok()
+                        {
                             imported_count += 1;
                         }
                     }
@@ -771,6 +781,19 @@ impl Lowerer {
         }
 
         Ok(imported_count)
+    }
+
+    fn forward_private_extern_selection(outer: &[String], target: &ImportTarget, out: &mut Vec<String>) {
+        match target {
+            ImportTarget::Single(name) if outer.contains(name) => out.push(name.clone()),
+            ImportTarget::Aliased { name, alias } if outer.contains(alias) => out.push(name.clone()),
+            ImportTarget::Group(targets) => {
+                for target in targets {
+                    Self::forward_private_extern_selection(outer, target, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn preregister_imported_type_placeholder(&mut self, item: &Node) {
@@ -907,7 +930,65 @@ impl Lowerer {
         }
     }
 
-    fn materialize_import_aliases(&mut self, items: &[Node], target: &ImportTarget) {
+    fn is_private_runtime_extern(ext: &simple_parser::ast::ExternDef) -> bool {
+        !ext.visibility.is_public()
+            && super::module_lowering::extern_attribute_link_target(&ext.attributes)
+                .is_some_and(|link| link != ext.name)
+    }
+
+    fn export_source_name<'a>(target: &'a ImportTarget, exposed: &'a str) -> Option<&'a str> {
+        match target {
+            ImportTarget::Glob if !exposed.starts_with('_') => Some(exposed),
+            ImportTarget::Single(name) if name == exposed => Some(name),
+            ImportTarget::Aliased { name, alias } if alias == exposed => Some(name),
+            ImportTarget::Group(targets) => targets.iter().find_map(|target| Self::export_source_name(target, exposed)),
+            _ => None,
+        }
+    }
+
+    /// Track the actual declaration through an export facade. Looking only
+    /// at the shared HIR globals can bind a hidden alias to another module's
+    /// public namesake while copying its metadata to the renamed spelling.
+    fn find_private_extern_origin(
+        &self,
+        items: &[Node],
+        file: &Path,
+        name: &str,
+        seen: &mut HashSet<(PathBuf, String)>,
+    ) -> Option<bool> {
+        if seen.len() >= 64 || !seen.insert((file.to_path_buf(), name.to_string())) {
+            return None;
+        }
+        for item in items {
+            if !matches!(item, Node::ExportUseStmt(_) | Node::InternalExportDecl(_))
+                && Self::item_defines_symbol(item, name)
+            {
+                return Some(matches!(item, Node::Extern(ext) if Self::is_private_runtime_extern(ext)));
+            }
+        }
+
+        let resolver = self.module_resolver.as_ref()?;
+        let mut found_private = false;
+        for item in items {
+            let Node::ExportUseStmt(export) = item else { continue };
+            let Some(source) = Self::export_source_name(&export.target, name) else { continue };
+            if export.path.segments.is_empty() {
+                continue;
+            }
+            let Ok(resolved) = self.resolve_imported_module_path(resolver, file, &export.path, &export.target) else {
+                continue;
+            };
+            let Some(module) = parsed_imported_module(&resolved.path) else { continue };
+            match self.find_private_extern_origin(&module.items, &resolved.path, source, seen) {
+                Some(false) => return Some(false),
+                Some(true) => found_private = true,
+                None => {}
+            }
+        }
+        found_private.then_some(true)
+    }
+
+    fn materialize_import_aliases(&mut self, items: &[Node], target: &ImportTarget, file: &Path) {
         let mut aliases = Vec::new();
         Self::aliased_import_pairs(target, &mut aliases);
 
@@ -916,6 +997,13 @@ impl Lowerer {
                 continue;
             }
             if !items.iter().any(|item| Self::item_defines_symbol(item, &original_name)) {
+                continue;
+            }
+
+            if !self.private_extern_selection.contains(&original_name)
+                && self.find_private_extern_origin(items, file, &original_name, &mut HashSet::new()) == Some(true)
+            {
+                self.hidden_private_extern_aliases.insert(alias_name);
                 continue;
             }
 
@@ -1461,6 +1549,13 @@ impl Lowerer {
                 }
                 Node::Extern(extern_fn) => {
                     if self.should_import_symbol(&extern_fn.name, target) {
+                        if Self::is_private_runtime_extern(extern_fn)
+                            && !self.private_extern_selection.contains(&extern_fn.name)
+                        {
+                            self.hidden_private_extern_aliases.insert(extern_fn.name.clone());
+                            self.skipped_private_extern_declarations += 1;
+                            continue;
+                        }
                         let ret_ty = self.resolve_type_opt(&extern_fn.return_type)?;
                         self.globals.insert(extern_fn.name.clone(), ret_ty);
                         self.method_return_types.insert(extern_fn.name.clone(), ret_ty);
@@ -1485,6 +1580,7 @@ impl Lowerer {
                             ret_ty,
                         );
                         self.module.extern_param_types.insert(extern_fn.name.clone(), param_types);
+                        self.register_extern_link_alias(extern_fn, Some(declaration_file));
                         imported_count += 1;
                     }
                 }
@@ -1699,7 +1795,7 @@ impl Lowerer {
                 }
             }
         }
-        self.materialize_import_aliases(items, target);
+        self.materialize_import_aliases(items, target, declaration_file);
 
         Ok(imported_count)
     }
@@ -1908,6 +2004,20 @@ impl Lowerer {
     /// # Returns
     /// Ok(()) if successful, Err if module can't be loaded or parsed
     pub(super) fn load_imported_types(&mut self, module_path: &ModulePath, target: &ImportTarget) -> LowerResult<()> {
+        self.load_imported_types_with_private_externs(module_path, target, Vec::new())
+    }
+
+    fn load_imported_types_with_private_externs(
+        &mut self,
+        module_path: &ModulePath,
+        target: &ImportTarget,
+        mut private_selection: Vec<String>,
+    ) -> LowerResult<()> {
+        if self.dependency_import_depth == 0 && self.import_stack.is_empty() {
+            Self::requested_import_names(target, &mut private_selection);
+        }
+        private_selection.sort_unstable();
+        private_selection.dedup();
         if Self::is_non_addressable_root_import(module_path, target) {
             return Ok(());
         }
@@ -1940,7 +2050,20 @@ impl Lowerer {
         let unit_key = crate::interpreter::normalize_path_key(&resolved.path);
         let caller_key = crate::interpreter::normalize_path_key(current_file);
         let import_key = (unit_key.clone(), Self::import_target_cache_key(target));
-        if self.loaded_import_targets.contains(&import_key) {
+        // Dependency and wildcard metadata loads can populate this cache
+        // before a real selective import. Replay only affected import keys,
+        // and at most once per distinct visibility selection.
+        let private_key = (!private_selection.is_empty()).then(|| {
+            (unit_key.clone(), format!("{}\u{1}private:{private_selection:?}", import_key.1))
+        });
+        let cached_private_exclusion = self.private_extern_replay_imports.contains(&import_key);
+        let needs_private_replay = cached_private_exclusion
+            && private_key.as_ref().is_some_and(|key| !self.loaded_import_targets.contains(key));
+        if self.loaded_import_targets.contains(&import_key) && !needs_private_replay {
+            if cached_private_exclusion {
+                // A containing facade must retain an exclusion from a cached dependency.
+                self.skipped_private_extern_declarations += 1;
+            }
             if self.dependency_import_depth == 0 {
                 self.reassert_cached_enums(&import_key, target);
             }
@@ -1955,7 +2078,9 @@ impl Lowerer {
                 Self::aliased_import_pairs(target, &mut aliases);
                 if !aliases.is_empty() {
                     if let Some(imported_module) = parsed_imported_module(&resolved.path) {
-                        self.materialize_import_aliases(&imported_module.items, target);
+                        let previous_selection = std::mem::replace(&mut self.private_extern_selection, private_selection);
+                        self.materialize_import_aliases(&imported_module.items, target, &resolved.path);
+                        self.private_extern_selection = previous_selection;
                     }
                 }
             }
@@ -2005,6 +2130,9 @@ impl Lowerer {
 
         let previous_file = self.current_file.clone();
         self.current_file = Some(resolved.path.clone());
+
+        let previous_selection = std::mem::replace(&mut self.private_extern_selection, private_selection);
+        let skipped_before = self.skipped_private_extern_declarations;
 
         let result = (|| {
             // Transitive type NAMES first, mirroring the entry module's Pass
@@ -2064,6 +2192,7 @@ impl Lowerer {
             Ok(())
         })();
 
+        self.private_extern_selection = previous_selection;
         self.current_file = previous_file;
         self.import_stack.pop();
         self.import_key_stack.pop();
@@ -2071,6 +2200,14 @@ impl Lowerer {
         if result.is_ok() {
             self.bind_imported_defaults(&unit_key, &caller_key, target);
             self.bind_imported_trait_declarations(&unit_key, &caller_key, target);
+            if self.skipped_private_extern_declarations != skipped_before {
+                self.private_extern_replay_imports.insert(import_key.clone());
+            }
+            if let Some(key) = private_key {
+                if self.private_extern_replay_imports.contains(&import_key) {
+                    self.loaded_import_targets.insert(key);
+                }
+            }
             self.loaded_import_targets.insert(import_key);
         }
         result

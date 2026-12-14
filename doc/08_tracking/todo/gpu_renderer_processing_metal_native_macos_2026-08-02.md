@@ -34,3 +34,13 @@
   is forbidden while physical Metal evidence is unavailable.
 - Owner: prepared-macOS evidence operator.
 - Merge owner and final reviewer: root Codex agent (normal/highest-capability).
+
+## 2026-12-09 Apple M4 Native Verification (TODO 325)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`, load `6.68 7.85 9.03`).
+- **Artifacts:** `build/sffi/libspl_metal.dylib` (SHA-256 `07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), `tmp/w3_metal_native_verify` (SHA-256 `4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`).
+- **Measured results (`./tmp/w3_metal_native_verify`):**
+  - `[2a] processing_ir fill_parity=true fill_dev=true fill_reason=ok rect_parity=true rect_dev=true rect_reason=ok` (`ProcessingIR` -> `ProcessingBackendTarget.MetalMsl` device probe + CPU oracle parity)
+  - `[2b] metallib_exec ok=true v0=10 v15=55` (`xcrun` `.metallib` loaded via `metal_sffi_load_library_file` and executed on Apple M4 GPU compute pipeline)
+  - `[3b] clip_and_readback sub=true src=device_readback len=1024 mismatches=0 out=4278190080 in=4280470596 circle=4291568196` (Engine2D `MetalBackend` `use_gpu_only()` drawing + `device_readback`)
+- **Disposition:** Resolved on Apple M4 native (`FAILURES=0` across 3 runs). Note `scripts/check/build-macos-gpu-2d-live-native.shs` Stage-3 trusted compiler manifest (`build/macos_gpu_2d_live_native/metal/trusted-build.env`) is not present in this worktree, so `check-metal-generated-2d-readback.shs` remains pending Stage-3 manifest admission.

@@ -1,0 +1,993 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Simple Studio Theme Showcase — Live Interactive Pure-Simple Window
+#
+# Demonstrates both executive theme families with responsive layout, cached blur
+# compositing, analytical springs with reduced-motion policy, and WCAG AAA contrast:
+#   1. Liquid Dark  (Obsidian Studio, 22px squircle, 28px blur, 165ms spring)
+#   2. Liquid Light (Daylight Opal,   22px squircle, 28px blur, 165ms spring)
+#   3. Aqua Light   (Clearwater Studio Light, 12px satin, 20px blur, 180ms spring)
+#   4. Aqua Dark    (Clearwater Studio Dark,  12px satin, 22px blur, 180ms spring)
+#
+# Controls:
+#   - Click top theme pills or press 1/2/3/4/T to switch theme with spring morph
+#   - Click content segmented tabs (Overview / Typography / Springs / Tokens / App Icons)
+#   - Press R to toggle prefers-reduced-motion (<= 55ms critically damped clamp)
+#   - Hover dock icons for damped-spring vertical lift (-6px, zero fish-eye)
+#   - Resize window dynamically for responsive layout reflow
+#   - Press Esc or close window to exit
+
+use std.cli.cli_util.{get_cli_args}
+use std.io_runtime.{env_get}
+use nogc_sync_mut.io.time_ops.{sleep_ms, time_now_unix_micros}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer,
+    GUI_EVT_NONE,
+    GUI_EVT_RESIZED,
+    GUI_EVT_CLOSE,
+    GUI_EVT_KEYBOARD,
+    GUI_EVT_MOUSE_BUTTON,
+    GUI_EVT_MOUSE_MOVED
+}
+use common.ui.key_code.{
+    winit_keycode_to_canon,
+    CANON_ESCAPE,
+    CANON_1,
+    CANON_2,
+    CANON_3,
+    CANON_4,
+    CANON_T,
+    CANON_R,
+    CANON_TAB,
+    CANON_SPACE
+}
+use common.animation.spring.{SpringConfig, SpringAnimation, spring_step_with_motion_policy, spring_retarget}
+use common.ui.liquid_glass_optical.{liquid_refract_perimeter_bevel}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
+use nogc_sync_mut.ui.studio_font_kit.{StudioFontPaths, studio_resolve_fonts, studio_draw_text_centered}
+use app.ui.native_gui_control.{save_argb_png}
+
+struct ShowcasePalette:
+    id: text
+    label: text
+    family: text
+    is_light: bool
+    wallpaper_top: u32
+    wallpaper_bot: u32
+    orb_a: u32
+    orb_b: u32
+    orb_c: u32
+    chrome_bg: u32
+    chrome_elevated: u32
+    sidebar_bg: u32
+    content_well: u32
+    content_card: u32
+    input_bg: u32
+    border_outer: u32
+    specular_top: u32
+    separator: u32
+    text_primary: u32
+    text_secondary: u32
+    accent: u32
+    accent_fg: u32
+    accent_text: u32
+    btn_neutral: u32
+    btn_hover: u32
+    btn_border: u32
+    badge_ok_bg: u32
+    badge_ok_fg: u32
+    badge_info_bg: u32
+    badge_info_fg: u32
+    ctrl_bg: u32
+    ctrl_fg: u32
+    ctrl_close_hover: u32
+    radius_win: i64
+    radius_card: i64
+    radius_pill: i64
+    blur_radius: i64
+    spring_ms: i64
+    spring_zeta_txt: text
+    well_hex: text
+
+fn _palette_for_index(idx: i64) -> ShowcasePalette:
+    if idx == 1:
+        return ShowcasePalette(
+            id: "liquid_light",
+            label: "Liquid Light - Daylight Opal",
+            family: "liquid",
+            is_light: true,
+            wallpaper_top: rgb(212, 228, 250),
+            wallpaper_bot: rgb(238, 244, 253),
+            orb_a: rgba(74, 152, 252, 86),
+            orb_b: rgba(154, 122, 250, 68),
+            orb_c: rgba(56, 189, 248, 56),
+            chrome_bg: rgba(255, 255, 255, 186),
+            chrome_elevated: rgba(255, 255, 255, 214),
+            sidebar_bg: rgba(242, 247, 255, 198),
+            content_well: rgb(252, 253, 254),
+            content_card: rgb(244, 248, 253),
+            input_bg: rgb(255, 255, 255),
+            border_outer: rgba(15, 23, 42, 38),
+            specular_top: rgba(255, 255, 255, 245),
+            separator: rgba(15, 23, 42, 26),
+            text_primary: rgb(11, 18, 34),
+            text_secondary: rgb(56, 69, 94),
+            accent: rgb(0, 98, 214),
+            accent_fg: rgb(0, 82, 180),
+            accent_text: rgb(255, 255, 255),
+            btn_neutral: rgba(255, 255, 255, 240),
+            btn_hover: rgb(234, 242, 254),
+            btn_border: rgba(15, 23, 42, 42),
+            badge_ok_bg: rgb(219, 245, 234),
+            badge_ok_fg: rgb(6, 95, 70),
+            badge_info_bg: rgb(224, 239, 255),
+            badge_info_fg: rgb(0, 74, 173),
+            ctrl_bg: rgba(15, 23, 42, 18),
+            ctrl_fg: rgb(22, 32, 52),
+            ctrl_close_hover: rgb(217, 45, 58),
+            radius_win: 22,
+            radius_card: 14,
+            radius_pill: 11,
+            blur_radius: 14,
+            spring_ms: 165,
+            spring_zeta_txt: "0.90",
+            well_hex: "#FCFDFE"
+        )
+    if idx == 2:
+        return ShowcasePalette(
+            id: "aqua_light",
+            label: "Aqua Light - Clearwater Studio",
+            family: "aqua",
+            is_light: true,
+            wallpaper_top: rgb(196, 217, 238),
+            wallpaper_bot: rgb(230, 239, 248),
+            orb_a: rgba(52, 126, 208, 64),
+            orb_b: rgba(118, 184, 232, 54),
+            orb_c: rgba(148, 194, 230, 42),
+            chrome_bg: rgba(242, 246, 251, 226),
+            chrome_elevated: rgba(250, 252, 255, 242),
+            sidebar_bg: rgba(232, 239, 247, 234),
+            content_well: rgb(255, 255, 255),
+            content_card: rgb(245, 248, 252),
+            input_bg: rgb(255, 255, 255),
+            border_outer: rgba(24, 46, 74, 48),
+            specular_top: rgba(255, 255, 255, 248),
+            separator: rgba(24, 46, 74, 30),
+            text_primary: rgb(13, 25, 42),
+            text_secondary: rgb(58, 74, 94),
+            accent: rgb(0, 108, 198),
+            accent_fg: rgb(0, 89, 168),
+            accent_text: rgb(255, 255, 255),
+            btn_neutral: rgb(246, 249, 253),
+            btn_hover: rgb(232, 241, 252),
+            btn_border: rgba(24, 46, 74, 54),
+            badge_ok_bg: rgb(220, 246, 232),
+            badge_ok_fg: rgb(12, 102, 68),
+            badge_info_bg: rgb(223, 238, 255),
+            badge_info_fg: rgb(12, 78, 168),
+            ctrl_bg: rgba(20, 38, 62, 20),
+            ctrl_fg: rgb(22, 36, 54),
+            ctrl_close_hover: rgb(210, 48, 56),
+            radius_win: 12,
+            radius_card: 10,
+            radius_pill: 8,
+            blur_radius: 10,
+            spring_ms: 180,
+            spring_zeta_txt: "0.94",
+            well_hex: "#FFFFFF"
+        )
+    if idx == 3:
+        return ShowcasePalette(
+            id: "aqua_dark",
+            label: "Aqua Dark - Clearwater Graphite",
+            family: "aqua",
+            is_light: false,
+            wallpaper_top: rgb(14, 26, 44),
+            wallpaper_bot: rgb(24, 42, 66),
+            orb_a: rgba(56, 142, 224, 92),
+            orb_b: rgba(42, 184, 198, 72),
+            orb_c: rgba(88, 126, 220, 56),
+            chrome_bg: rgba(24, 37, 54, 198),
+            chrome_elevated: rgba(34, 48, 68, 224),
+            sidebar_bg: rgba(20, 31, 46, 208),
+            content_well: rgb(17, 24, 36),
+            content_card: rgb(24, 34, 49),
+            input_bg: rgb(13, 19, 30),
+            border_outer: rgba(164, 208, 246, 54),
+            specular_top: rgba(214, 236, 255, 92),
+            separator: rgba(164, 208, 246, 34),
+            text_primary: rgb(242, 247, 252),
+            text_secondary: rgb(166, 186, 210),
+            accent: rgb(18, 120, 218),
+            accent_fg: rgb(104, 181, 255),
+            accent_text: rgb(255, 255, 255),
+            btn_neutral: rgba(40, 54, 76, 232),
+            btn_hover: rgb(52, 70, 98),
+            btn_border: rgba(186, 216, 248, 56),
+            badge_ok_bg: rgb(18, 66, 52),
+            badge_ok_fg: rgb(110, 238, 188),
+            badge_info_bg: rgb(24, 56, 98),
+            badge_info_fg: rgb(146, 210, 255),
+            ctrl_bg: rgba(255, 255, 255, 26),
+            ctrl_fg: rgb(232, 242, 254),
+            ctrl_close_hover: rgb(232, 74, 82),
+            radius_win: 12,
+            radius_card: 10,
+            radius_pill: 8,
+            blur_radius: 11,
+            spring_ms: 180,
+            spring_zeta_txt: "0.94",
+            well_hex: "#111824"
+        )
+    ShowcasePalette(
+        id: "liquid_dark",
+        label: "Liquid Dark - Obsidian Studio",
+        family: "liquid",
+        is_light: false,
+        wallpaper_top: rgb(9, 15, 32),
+        wallpaper_bot: rgb(20, 31, 62),
+        orb_a: rgba(56, 162, 255, 114),
+        orb_b: rgba(138, 96, 250, 96),
+        orb_c: rgba(38, 212, 218, 68),
+        chrome_bg: rgba(19, 28, 50, 168),
+        chrome_elevated: rgba(28, 42, 72, 198),
+        sidebar_bg: rgba(15, 23, 42, 180),
+        content_well: rgb(13, 19, 34),
+        content_card: rgb(20, 29, 50),
+        input_bg: rgb(10, 15, 28),
+        border_outer: rgba(196, 224, 255, 62),
+        specular_top: rgba(232, 244, 255, 128),
+        separator: rgba(170, 206, 252, 38),
+        text_primary: rgb(245, 248, 255),
+        text_secondary: rgb(166, 186, 216),
+        accent: rgb(20, 114, 230),
+        accent_fg: rgb(86, 194, 255),
+        accent_text: rgb(255, 255, 255),
+        btn_neutral: rgba(34, 48, 78, 218),
+        btn_hover: rgb(46, 66, 106),
+        btn_border: rgba(196, 224, 255, 58),
+        badge_ok_bg: rgb(14, 68, 54),
+        badge_ok_fg: rgb(104, 244, 192),
+        badge_info_bg: rgb(20, 56, 102),
+        badge_info_fg: rgb(144, 212, 255),
+        ctrl_bg: rgba(255, 255, 255, 26),
+        ctrl_fg: rgb(236, 244, 255),
+        ctrl_close_hover: rgb(238, 78, 86),
+        radius_win: 22,
+        radius_card: 14,
+        radius_pill: 11,
+        blur_radius: 14,
+        spring_ms: 165,
+        spring_zeta_txt: "0.90",
+        well_hex: "#0D1322"
+    )
+
+fn _grad_rect(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, top_c: u32, bot_c: u32):
+    eng.draw_gradient_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), top_c, bot_c)
+
+fn _radial_grad(eng: Engine2D, cx: i64, cy: i64, r: i64, inner_c: u32, outer_c: u32):
+    eng.draw_radial_gradient(cx.to_i32(), cy.to_i32(), r.to_i32(), inner_c, outer_c)
+
+fn _blur_rect(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, radius: i64):
+    eng.draw_blur_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), radius.to_i32())
+
+fn _blend_rect(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, color: u32):
+    eng.draw_rect_blend(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), color)
+
+fn _fill_rect(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, color: u32):
+    eng.draw_rect_filled(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), color)
+
+fn _rect_outline(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, color: u32):
+    eng.draw_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), color)
+
+fn _round_rect(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, color: u32):
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), color)
+
+fn _round_outline(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, color: u32, thickness: i64):
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), color, thickness.to_i32())
+
+fn _line(eng: Engine2D, x0: i64, y0: i64, x1: i64, y1: i64, color: u32, thickness: i64):
+    eng.draw_line(x0.to_i32(), y0.to_i32(), x1.to_i32(), y1.to_i32(), color, thickness.to_i32())
+
+fn _circle(eng: Engine2D, cx: i64, cy: i64, r: i64, color: u32):
+    eng.draw_circle_filled(cx.to_i32(), cy.to_i32(), r.to_i32(), color)
+
+fn _draw_text_aa(eng: Engine2D, font_path: text, x: i64, y: i64, txt: text, color: u32, size_px: i64):
+    if txt == "":
+        return
+    if font_path != "":
+        val baseline = y + (size_px * 4) / 5 + 2
+        eng.draw_text_sfnt_baseline_aa(x.to_i32(), baseline.to_i32(), txt, color, size_px.to_f64(), font_path)
+    else:
+        eng.draw_text(x.to_i32(), y.to_i32(), txt, color, size_px.to_i32())
+
+fn _hit(mx: i64, my: i64, x: i64, y: i64, w: i64, h: i64) -> bool:
+    mx >= x and mx < x + w and my >= y and my < y + h
+
+fn _draw_smooth_window_shadow(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, dy: i64, spread: i64, is_light: bool):
+    # 7-ring concentric quadratic-falloff rounded drop shadow (zero 90-deg corner wedges!)
+    val peak_a: i64 = if is_light: 18 else: 38
+    val steps: i64 = 7
+    var step: i64 = steps
+    while step >= 1:
+        val sp = (spread * step) / steps
+        val y_off = (dy * step) / steps
+        val w_rem = steps + 1 - step
+        val ra = (peak_a * w_rem * w_rem) / (steps * steps * 2 + 4)
+        if ra > 0:
+            _round_rect(eng, x - sp, y + y_off - (sp / 3), w + sp * 2, h + sp + (y_off / 3), r + sp, rgba(4, 10, 24, ra.to_i32()))
+        step = step - 1
+    # Tight 1px contact penumbra
+    val pen_a: i32 = if is_light: 16 else: 42
+    _round_rect(eng, x, y + 2, w, h + 1, r, rgba(4, 10, 24, pen_a))
+
+fn _fill_bottom_rounded_well(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, round_left: bool, color: u32):
+    # 100% opaque content well cleanly rounded at bottom window corners (zero corner bleed)
+    if w <= 0 or h <= 0:
+        return
+    var rad = r
+    if rad > w / 2:
+        rad = w / 2
+    if rad > h / 2:
+        rad = h / 2
+    if rad <= 1:
+        _fill_rect(eng, x, y, w, h, color)
+        return
+    if h > rad:
+        _fill_rect(eng, x, y, w, h - rad, color)
+    _round_rect(eng, x, y + h - rad * 2, w, rad * 2, rad, color)
+    if not round_left:
+        _fill_rect(eng, x, y + h - rad * 2, rad, rad * 2, color)
+
+fn _draw_liquid_optical_meniscus(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, is_light: bool):
+    # Real 6.5px ior=1.48 Snell perimeter refraction + subtle R/B lateral chromatic shift
+    # strictly on liquid_* outer chrome bevel (0px interior displacement).
+    val cur_px = eng.read_pixels()
+    val ref_px = liquid_refract_perimeter_bevel(cur_px, eng.width(), eng.height(), x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), is_light)
+    eng.draw_image(0, 0, eng.width(), eng.height(), ref_px)
+    val rim_cyan = if is_light: rgba(255, 255, 255, 118) else: rgba(110, 215, 255, 80)
+    val r1 = if r > 1: r - 1 else: 1
+    _round_outline(eng, x + 1, y + 1, w - 2, h - 2, r1, rim_cyan, 1)
+    # Corner-wrapping upper specular catchlight shoulder
+    val shoulder_a: i32 = if is_light: 245 else: 140
+    if w > r * 2:
+        _blend_rect(eng, x + r - 4, y + 1, w - r * 2 + 8, 1, rgba(255, 255, 255, shoulder_a))
+        _blend_rect(eng, x + r, y + 2, w - r * 2, 1, rgba(220, 240, 255, shoulder_a / 3))
+
+fn _restore_dirty_band(eng: Engine2D, full_base: [u32], fb_w: i64, fb_h: i64, y0: i64, bh: i64):
+    if bh <= 0 or fb_w <= 0 or y0 < 0 or y0 + bh > fb_h:
+        return
+    val count = fb_w * bh
+    val start_off = y0 * fb_w
+    if start_off + count > full_base.len():
+        return
+    val band = full_base.slice(start_off, start_off + count)
+    eng.draw_image(0, y0.to_i32(), fb_w.to_i32(), bh.to_i32(), band)
+
+fn _draw_window_capsules(eng: Engine2D, pal: ShowcasePalette, right_x: i64, title_y: i64, mx: i64, my: i64):
+    val cap_w: i64 = 28
+    val cap_h: i64 = 20
+    val gap: i64 = 8
+    val y = title_y + 11
+    val close_x = right_x - cap_w - 14
+    val max_x = close_x - cap_w - gap
+    val min_x = max_x - cap_w - gap
+
+    val min_hot = _hit(mx, my, min_x, y, cap_w, cap_h)
+    val min_fill = if min_hot: pal.accent else: pal.ctrl_bg
+    val min_fg = if min_hot: pal.accent_text else: pal.ctrl_fg
+    _round_rect(eng, min_x, y, cap_w, cap_h, 7, min_fill)
+    _fill_rect(eng, min_x + 9, y + 10, 10, 2, min_fg)
+
+    val max_hot = _hit(mx, my, max_x, y, cap_w, cap_h)
+    val max_fill = if max_hot: pal.accent else: pal.ctrl_bg
+    val max_fg = if max_hot: pal.accent_text else: pal.ctrl_fg
+    _round_rect(eng, max_x, y, cap_w, cap_h, 7, max_fill)
+    _rect_outline(eng, max_x + 9, y + 6, 10, 8, max_fg)
+
+    val close_hot = _hit(mx, my, close_x, y, cap_w, cap_h)
+    val close_fill = if close_hot: pal.ctrl_close_hover else: pal.ctrl_bg
+    val close_fg = if close_hot: rgb(255, 255, 255) else: pal.ctrl_fg
+    _round_rect(eng, close_x, y, cap_w, cap_h, 7, close_fill)
+    _line(eng, close_x + 10, y + 6, close_x + 18, y + 14, close_fg, 2)
+    _line(eng, close_x + 18, y + 6, close_x + 10, y + 14, close_fg, 2)
+
+fn _switcher_layout(win_w: i64) -> (i64, i64, i64):
+    val sw_w: i64 = if win_w - 220 > 840: 840 elif win_w - 120 < 620: 620 else: win_w - 220
+    val sw_x: i64 = (win_w - sw_w) / 2
+    val pill_w: i64 = (sw_w - 44) / 4
+    (sw_x, sw_w, pill_w)
+
+fn _window_layout(win_w: i64, win_h: i64) -> (i64, i64, i64, i64, i64):
+    val side_w: i64 = if win_w < 1020: 186 else: 228
+    val margin_x: i64 = if win_w < 1020: 28 else: 76
+    val wx: i64 = margin_x
+    val wy: i64 = 104
+    val ww: i64 = win_w - margin_x * 2
+    val wh: i64 = win_h - wy - 90
+    (wx, wy, ww, wh, side_w)
+
+fn _render_cached_base(
+    eng: Engine2D,
+    fonts: StudioFontPaths,
+    pal: ShowcasePalette,
+    win_w: i64,
+    win_h: i64,
+    reduced_motion: bool
+):
+    val ui_font = fonts.ui_sans
+    val mono_font = fonts.code_mono
+
+    # 1. Atmospheric Studio Backdrop + Vibrant Radial Aurora Orbs
+    _grad_rect(eng, 0, 0, win_w, win_h, pal.wallpaper_top, pal.wallpaper_bot)
+    _radial_grad(eng, (win_w * 20) / 100, (win_h * 22) / 100, 360, pal.orb_a, rgba(0, 0, 0, 0))
+    _radial_grad(eng, (win_w * 80) / 100, (win_h * 72) / 100, 400, pal.orb_b, rgba(0, 0, 0, 0))
+    _radial_grad(eng, (win_w * 54) / 100, (win_h * 18) / 100, 280, pal.orb_c, rgba(0, 0, 0, 0))
+
+    # 2. Top System Menubar (30px frosted glass + crisp 16px geometric prism emblem)
+    _blur_rect(eng, 0, 0, win_w, 30, 8)
+    _blend_rect(eng, 0, 0, win_w, 30, pal.chrome_bg)
+    _blend_rect(eng, 0, 29, win_w, 1, pal.separator)
+    draw_studio_action_icon(eng, "simpleos_prism", 12, 7, 16, pal.accent_fg)
+    _draw_text_aa(eng, ui_font, 34, 7, "SimpleOS", pal.text_primary, 13)
+    _draw_text_aa(eng, ui_font, 114, 7, "Showcase", pal.accent_fg, 13)
+    _draw_text_aa(eng, ui_font, 198, 7, "Files", pal.text_secondary, 13)
+    _draw_text_aa(eng, ui_font, 244, 7, "Edit", pal.text_secondary, 13)
+    _draw_text_aa(eng, ui_font, 288, 7, "View", pal.text_secondary, 13)
+    _draw_text_aa(eng, ui_font, 336, 7, "Window", pal.text_secondary, 13)
+    val motion_tag = if reduced_motion: "Reduced<=55ms" else: "Spring 60FPS"
+    _draw_text_aa(eng, mono_font, win_w - 280, 8, "Pure-Simple  " + motion_tag + "  12:30", pal.text_secondary, 12)
+
+    # 3. Live Theme Switcher Bar Chrome (floating glass capsule at y=42)
+    val (sw_x, sw_w, _pw) = _switcher_layout(win_w)
+    val sw_y: i64 = 42
+    val sw_h: i64 = 44
+    _draw_smooth_window_shadow(eng, sw_x, sw_y, sw_w, sw_h, 16, 6, 8, pal.is_light)
+    _blur_rect(eng, sw_x, sw_y, sw_w, sw_h, pal.blur_radius)
+    _round_rect(eng, sw_x, sw_y, sw_w, sw_h, 16, pal.chrome_elevated)
+    if pal.family == "liquid":
+        _draw_liquid_optical_meniscus(eng, sw_x, sw_y, sw_w, sw_h, 16, pal.is_light)
+    else:
+        _blend_rect(eng, sw_x + 16, sw_y + 1, sw_w - 32, 1, pal.specular_top)
+    _round_outline(eng, sw_x, sw_y, sw_w, sw_h, 16, pal.border_outer, 1)
+
+    # 4. Main Studio Application Window Shell (Chrome-Only Blur + Bottom-Rounded Opaque Well)
+    val (wx, wy, ww, wh, side_w) = _window_layout(win_w, win_h)
+    val title_h: i64 = 44
+    _draw_smooth_window_shadow(eng, wx, wy, ww, wh, pal.radius_win, 12, 14, pal.is_light)
+    _blur_rect(eng, wx, wy, ww, title_h, pal.blur_radius)
+    _blur_rect(eng, wx, wy + title_h, side_w, wh - title_h, pal.blur_radius)
+    _round_rect(eng, wx, wy, ww, wh, pal.radius_win, pal.chrome_bg)
+    _fill_bottom_rounded_well(eng, wx + 1, wy + title_h, side_w - 1, wh - title_h - 1, pal.radius_win - 1, true, pal.sidebar_bg)
+
+    val well_x = wx + side_w
+    val well_y = wy + title_h
+    val well_w = ww - side_w - 1
+    val well_h = wh - title_h - 1
+    _fill_bottom_rounded_well(eng, well_x, well_y, well_w, well_h, pal.radius_win - 1, false, pal.content_well)
+
+    _blend_rect(eng, wx + 1, wy + title_h, ww - 2, 1, pal.separator)
+    _blend_rect(eng, well_x, wy + title_h, 1, wh - title_h - 1, pal.separator)
+    if pal.family == "liquid":
+        _draw_liquid_optical_meniscus(eng, wx, wy, ww, wh, pal.radius_win, pal.is_light)
+    else:
+        _blend_rect(eng, wx + pal.radius_win, wy + 1, ww - pal.radius_win * 2, 1, pal.specular_top)
+    _round_outline(eng, wx, wy, ww, wh, pal.radius_win, pal.border_outer, 1)
+
+    # 5. Floating Frosted Glass Dock Plate (blurred once in cache!)
+    val dock_w: i64 = 524
+    val dock_h: i64 = 64
+    val dock_x: i64 = (win_w - dock_w) / 2
+    val dock_y: i64 = win_h - dock_h - 12
+    _draw_smooth_window_shadow(eng, dock_x, dock_y, dock_w, dock_h, 20, 7, 10, pal.is_light)
+    _blur_rect(eng, dock_x, dock_y, dock_w, dock_h, pal.blur_radius)
+    _round_rect(eng, dock_x, dock_y, dock_w, dock_h, 20, pal.chrome_elevated)
+    if pal.family == "liquid":
+        _draw_liquid_optical_meniscus(eng, dock_x, dock_y, dock_w, dock_h, 20, pal.is_light)
+    else:
+        _blend_rect(eng, dock_x + 20, dock_y + 1, dock_w - 40, 1, pal.specular_top)
+    _round_outline(eng, dock_x, dock_y, dock_w, dock_h, 20, pal.border_outer, 1)
+
+fn _render_showcase_foreground(
+    eng: Engine2D,
+    fonts: StudioFontPaths,
+    pal: ShowcasePalette,
+    win_w: i64,
+    win_h: i64,
+    theme_idx: i64,
+    tab_idx: i64,
+    theme_pill_x: i64,
+    tab_pill_x: i64,
+    dock_hover_idx: i64,
+    dock_lift_px: i64,
+    pressed_btn: i64,
+    reduced_motion: bool,
+    mx: i64,
+    my: i64
+):
+    val ui_font = fonts.ui_sans
+    val mono_font = fonts.code_mono
+
+    # Theme Switcher Active Pill & Centered Labels
+    val (sw_x, sw_w, pill_w) = _switcher_layout(win_w)
+    val sw_y: i64 = 42
+    val pill_step = pill_w + 8
+    _round_rect(eng, theme_pill_x, sw_y + 6, pill_w, 32, 11, pal.accent)
+    val theme_names = ["1 Liquid Dark", "2 Liquid Light", "3 Aqua Light", "4 Aqua Dark"]
+    var ti: i64 = 0
+    while ti < 4:
+        val px = sw_x + 10 + ti * pill_step
+        val fg = if ti == theme_idx: pal.accent_text else: pal.text_primary
+        studio_draw_text_centered(eng, ui_font, px, sw_y + 6, pill_w, 32, theme_names[ti], fg, 13)
+        ti = ti + 1
+
+    # Main Window Titlebar Content + Centered Family Badge + Capsules
+    val (wx, wy, ww, wh, side_w) = _window_layout(win_w, win_h)
+    val title_h: i64 = 44
+    val well_x = wx + side_w
+    val well_y = wy + title_h
+    val well_w = ww - side_w - 1
+
+    draw_studio_app_icon(eng, "liquid_showcase", pal.id, wx + 16, wy + 10, 24)
+    _draw_text_aa(eng, ui_font, wx + 48, wy + 13, pal.label, pal.text_primary, 15)
+    _round_rect(eng, wx + 332, wy + 10, 112, 24, 9, pal.badge_info_bg)
+    studio_draw_text_centered(eng, mono_font, wx + 332, wy + 10, 112, 24, "family:" + pal.family, pal.badge_info_fg, 11)
+    _draw_window_capsules(eng, pal, wx + ww, wy, mx, my)
+
+    # Sidebar Navigation
+    _draw_text_aa(eng, mono_font, wx + 22, well_y + 18, "WORKSPACE", pal.text_secondary, 11)
+    val nav_items = ["Theme Overview", "App Icons (46)", "Optical Glass v2", "Spring Physics", "Window Manager", "Browser & IDE", "TrueColor TUI"]
+    val nav_actions = ["home", "folder", "shield", "play", "maximize", "code", "gear"]
+    var ni: i64 = 0
+    while ni < nav_items.len():
+        val ny = well_y + 44 + ni * 38
+        if ny + 36 < wy + wh - 72:
+            val active_nav = (ni == 0 and tab_idx != 4) or (ni == 1 and tab_idx == 4)
+            if active_nav:
+                _round_rect(eng, wx + 14, ny, side_w - 28, 32, pal.radius_pill, pal.accent)
+                draw_studio_action_icon(eng, nav_actions[ni], wx + 22, ny + 8, 16, pal.accent_text)
+                _draw_text_aa(eng, ui_font, wx + 44, ny + 8, nav_items[ni], pal.accent_text, 13)
+            else:
+                draw_studio_action_icon(eng, nav_actions[ni], wx + 22, ny + 8, 16, pal.text_secondary)
+                _draw_text_aa(eng, ui_font, wx + 44, ny + 8, nav_items[ni], pal.text_primary, 13)
+        ni = ni + 1
+
+    # Sidebar bottom readiness pill
+    _round_rect(eng, wx + 16, wy + wh - 66, side_w - 32, 48, pal.radius_card, pal.content_card)
+    _round_outline(eng, wx + 16, wy + wh - 66, side_w - 32, 48, pal.radius_card, pal.border_outer, 1)
+    _draw_text_aa(eng, mono_font, wx + 26, wy + wh - 56, "WCAG AAA >= 8.5:1", pal.badge_ok_fg, 11)
+    _draw_text_aa(eng, mono_font, wx + 26, wy + wh - 38, "0% Color Overshoot", pal.text_secondary, 11)
+
+    # Content Well Interior (Responsive)
+    val cx = well_x + 26
+    val cy = well_y + 20
+    val cw = well_w - 52
+
+    _draw_text_aa(eng, ui_font, cx, cy, "Executive Studio Material & Motion", pal.text_primary, 21)
+    _draw_text_aa(eng, ui_font, cx, cy + 30, "Translucent glass chrome paired with 100% opaque high-contrast content wells.", pal.text_secondary, 13)
+
+    if cw >= 620:
+        val srch_w: i64 = 224
+        val srch_x = cx + cw - srch_w
+        _round_rect(eng, srch_x, cy + 2, srch_w, 34, pal.radius_pill, pal.input_bg)
+        _round_outline(eng, srch_x, cy + 2, srch_w, 34, pal.radius_pill, pal.accent_fg, 1)
+        draw_studio_action_icon(eng, "search", srch_x + 10, cy + 11, 16, pal.text_secondary)
+        _draw_text_aa(eng, ui_font, srch_x + 32, cy + 10, "Search tokens...", pal.text_secondary, 13)
+
+    # Spring-Animated Segmented Tab Bar (5 tabs, centered text!)
+    val tab_y = cy + 62
+    val tab_w: i64 = if cw < 590: cw else: 590
+    val seg_w: i64 = (tab_w - 12) / 5
+    _round_rect(eng, cx, tab_y, tab_w, 38, pal.radius_pill, pal.content_card)
+    _round_outline(eng, cx, tab_y, tab_w, 38, pal.radius_pill, pal.border_outer, 1)
+    _round_rect(eng, tab_pill_x, tab_y + 4, seg_w - 4, 30, pal.radius_pill - 2, pal.accent)
+    val tabs = ["Overview", "Typography", "Springs", "Tokens", "App Icons"]
+    var tbi: i64 = 0
+    while tbi < 5:
+        val tx = cx + 6 + tbi * seg_w
+        val tfg = if tbi == tab_idx: pal.accent_text else: pal.text_primary
+        studio_draw_text_centered(eng, ui_font, tx, tab_y + 4, seg_w - 4, 30, tabs[tbi], tfg, 13)
+        tbi = tbi + 1
+
+    # Interactive Buttons Row (Hover + Pressed 0.965x feedback + Centered Labels!)
+    val btn_y = tab_y + 52
+    val b0_hot = _hit(mx, my, cx, btn_y, 136, 36)
+    val b0_in: i64 = if pressed_btn == 0: 2 else: 0
+    _round_rect(eng, cx + b0_in, btn_y + b0_in, 136 - b0_in * 2, 36 - b0_in * 2, pal.radius_pill, pal.accent)
+    if b0_hot:
+        _round_outline(eng, cx - 1, btn_y - 1, 138, 38, pal.radius_pill + 1, pal.accent_fg, 1)
+    studio_draw_text_centered(eng, ui_font, cx, btn_y, 136, 36, "Primary Action", pal.accent_text, 13)
+
+    val b1_hot = _hit(mx, my, cx + 148, btn_y, 130, 36)
+    val b1_in: i64 = if pressed_btn == 1: 2 else: 0
+    _round_rect(eng, cx + 148 + b1_in, btn_y + b1_in, 130 - b1_in * 2, 36 - b1_in * 2, pal.radius_pill, if b1_hot: pal.btn_hover else: pal.btn_neutral)
+    _round_outline(eng, cx + 148 + b1_in, btn_y + b1_in, 130 - b1_in * 2, 36 - b1_in * 2, pal.radius_pill, pal.btn_border, 1)
+    studio_draw_text_centered(eng, ui_font, cx + 148, btn_y, 130, 36, "Neutral Satin", pal.text_primary, 13)
+
+    val b2_hot = _hit(mx, my, cx + 290, btn_y, 122, 36)
+    val b2_in: i64 = if pressed_btn == 2: 2 else: 0
+    _round_rect(eng, cx + 290 + b2_in, btn_y + b2_in, 122 - b2_in * 2, 36 - b2_in * 2, pal.radius_pill, if b2_hot: pal.btn_hover else: pal.btn_neutral)
+    _round_outline(eng, cx + 290 + b2_in, btn_y + b2_in, 122 - b2_in * 2, 36 - b2_in * 2, pal.radius_pill, pal.btn_border, 1)
+    studio_draw_text_centered(eng, ui_font, cx + 290, btn_y, 122, 36, "Export SDN", pal.text_primary, 13)
+
+    # Centered Semantic Badges
+    if cw >= 660:
+        _round_rect(eng, cx + 432, btn_y + 5, 96, 26, 9, pal.badge_ok_bg)
+        studio_draw_text_centered(eng, mono_font, cx + 432, btn_y + 5, 96, 26, "WCAG AAA", pal.badge_ok_fg, 11)
+        _round_rect(eng, cx + 538, btn_y + 5, 126, 26, 9, pal.badge_info_bg)
+        studio_draw_text_centered(eng, mono_font, cx + 538, btn_y + 5, 126, 26, "Patent-Clean", pal.badge_info_fg, 11)
+
+    # Two-Column Telemetry & Code Inspector Cards (or Bespoke App Icons Grid on tab 4)
+    val card_y = btn_y + 52
+    val card_h_raw = (wy + wh - 18) - card_y
+    val card_h: i64 = if card_h_raw < 180: 180 else: card_h_raw
+    if tab_idx == 4:
+        _round_rect(eng, cx, card_y, cw, card_h, pal.radius_card, pal.content_card)
+        _round_outline(eng, cx, card_y, cw, card_h, pal.radius_card, pal.border_outer, 1)
+        _draw_text_aa(eng, ui_font, cx + 18, card_y + 14, "Studio App Icons (5 Cohesive Color Families, 82% Safe Area, WCAG AAA)", pal.text_primary, 14)
+        val featured_ids = ["browser", "ide", "editor", "terminal", "files", "office", "word", "sheets", "slides", "mail", "llm_caret", "devhub", "liquid_showcase", "wm", "system_monitor", "spm", "settings", "vcs"]
+        val cols_ic: i64 = if cw < 640: 6 else: 9
+        val col_step: i64 = (cw - 36) / cols_ic
+        var fi: i64 = 0
+        while fi < featured_ids.len():
+            val col = fi % cols_ic
+            val row = fi / cols_ic
+            val fx = cx + 18 + col * col_step
+            val fy = card_y + 48 + row * 94
+            if fy + 66 < card_y + card_h:
+                draw_studio_app_icon(eng, featured_ids[fi], pal.id, fx, fy, 48)
+                _draw_text_aa(eng, mono_font, fx + 2, fy + 54, featured_ids[fi], pal.text_secondary, 10)
+            fi = fi + 1
+    else:
+        val left_w: i64 = (cw - 18) / 2
+        val right_w: i64 = cw - left_w - 18
+
+        _round_rect(eng, cx, card_y, left_w, card_h, pal.radius_card, pal.content_card)
+        _round_outline(eng, cx, card_y, left_w, card_h, pal.radius_card, pal.border_outer, 1)
+        _draw_text_aa(eng, ui_font, cx + 18, card_y + 16, "Active View: " + tabs[tab_idx], pal.text_primary, 16)
+        _draw_text_aa(eng, ui_font, cx + 18, card_y + 46, "Theme ID: " + pal.id, pal.text_secondary, 13)
+        _draw_text_aa(eng, ui_font, cx + 18, card_y + 70, "Content Well: " + pal.well_hex + " (100% opaque)", pal.text_secondary, 13)
+        _draw_text_aa(eng, ui_font, cx + 18, card_y + 94, "Corner Radius: " + pal.radius_win.to_text() + "px  |  Blur: " + (pal.blur_radius * 2).to_text() + "px", pal.text_secondary, 13)
+        val policy_txt = if reduced_motion: "Reduced Motion <= 55ms (R toggle)" else: pal.spring_ms.to_text() + "ms  zeta=" + pal.spring_zeta_txt + " (R reduced)"
+        _draw_text_aa(eng, ui_font, cx + 18, card_y + 118, "Spring Physics: " + policy_txt, pal.text_secondary, 13)
+        _draw_text_aa(eng, ui_font, cx + 18, card_y + 146, "Controls: Geometric Capsules (- [] x)", pal.text_primary, 13)
+        _draw_text_aa(eng, ui_font, cx + 18, card_y + 172, "Keys 1-4 or T: switch all 4 themes live", pal.accent_fg, 13)
+        _draw_text_aa(eng, ui_font, cx + 18, card_y + 196, "Zero Electron/Tauri - 100% Pure Simple", pal.badge_ok_fg, 13)
+
+        val rx = cx + left_w + 18
+        _round_rect(eng, rx, card_y, right_w, card_h, pal.radius_card, pal.input_bg)
+        _round_outline(eng, rx, card_y, right_w, card_h, pal.radius_card, pal.border_outer, 1)
+        _draw_text_aa(eng, mono_font, rx + 18, card_y + 16, "material_receipt.sdn  [SFNT AA]", pal.accent_fg, 12)
+        _blend_rect(eng, rx + 14, card_y + 40, right_w - 28, 1, pal.separator)
+        _draw_text_aa(eng, mono_font, rx + 18, card_y + 54, "theme_id: " + pal.id, pal.text_primary, 12)
+        _draw_text_aa(eng, mono_font, rx + 18, card_y + 78, "family: " + pal.family + "  meniscus: " + (if pal.family == "liquid": "6px_ior_1.48" else: "0px_satin"), pal.text_primary, 12)
+        _draw_text_aa(eng, mono_font, rx + 18, card_y + 102, "viewport: " + win_w.to_text() + "x" + win_h.to_text() + " (responsive)", pal.text_primary, 12)
+        _draw_text_aa(eng, mono_font, rx + 18, card_y + 126, "backdrop_blur_px: " + (pal.blur_radius * 2).to_text() + " (cached)", pal.text_secondary, 12)
+        _draw_text_aa(eng, mono_font, rx + 18, card_y + 150, "spring_response_ms: " + pal.spring_ms.to_text() + "  zeta: " + pal.spring_zeta_txt, pal.text_secondary, 12)
+        _draw_text_aa(eng, mono_font, rx + 18, card_y + 174, "reduced_motion: " + (if reduced_motion: "true (<=55ms)" else: "false"), pal.text_secondary, 12)
+        _draw_text_aa(eng, mono_font, rx + 18, card_y + 198, "app_icon_catalog: 46 apps + 17 actions", pal.badge_ok_fg, 12)
+
+    # 6. Dock Icons & Dynamic Running Indicator Dots
+    val dock_w: i64 = 524
+    val dock_h: i64 = 64
+    val dock_x: i64 = (win_w - dock_w) / 2
+    val dock_y: i64 = win_h - dock_h - 12
+    val dock_apps = ["files", "browser", "ide", "terminal", "office", "llm_caret", "wm", "liquid_showcase"]
+    var di: i64 = 0
+    while di < dock_apps.len():
+        val ix = dock_x + 18 + di * 62
+        val lift = if di == dock_hover_idx: dock_lift_px else: 0
+        val iy = dock_y + 8 - lift
+        draw_studio_app_icon(eng, dock_apps[di], pal.id, ix, iy, 44)
+        val is_running = di == 1 or di == 6 or di == 7 or di == dock_hover_idx
+        if is_running:
+            _circle(eng, ix + 22, dock_y + dock_h - 4, 2, pal.accent_fg)
+        di = di + 1
+
+fn _theme_pill_target_x(win_w: i64, idx: i64) -> f64:
+    val (sw_x, _sw_w, pill_w) = _switcher_layout(win_w)
+    (sw_x + 10 + idx * (pill_w + 8)).to_f64()
+
+fn _tab_pill_target_x(win_w: i64, win_h: i64, idx: i64) -> f64:
+    val (wx, _wy, ww, _wh, side_w) = _window_layout(win_w, win_h)
+    val cw = ww - side_w - 53
+    val tab_w: i64 = if cw < 590: cw else: 590
+    val seg_w: i64 = (tab_w - 12) / 5
+    (wx + side_w + 32 + idx * seg_w).to_f64()
+
+fn _spring_for_theme(idx: i64) -> SpringConfig:
+    if idx >= 2:
+        return SpringConfig.aqua_studio()
+    SpringConfig.liquid_morph()
+
+fn _parse_i64_dec(s: text, fallback: i64) -> i64:
+    if s == "":
+        return fallback
+    var acc: i64 = 0
+    var i: i64 = 0
+    var ok = false
+    while i < s.len():
+        val ch = s[i:i + 1]
+        var d: i64 = -1
+        if ch == "0": d = 0
+        elif ch == "1": d = 1
+        elif ch == "2": d = 2
+        elif ch == "3": d = 3
+        elif ch == "4": d = 4
+        elif ch == "5": d = 5
+        elif ch == "6": d = 6
+        elif ch == "7": d = 7
+        elif ch == "8": d = 8
+        elif ch == "9": d = 9
+        if d >= 0:
+            acc = acc * 10 + d
+            ok = true
+        i = i + 1
+    if ok and acc > 0: acc else: fallback
+
+fn main() -> i64:
+    val args = get_cli_args()
+    var capture_path = ""
+    var headless = false
+    var reduced_motion = false
+    var theme_idx: i64 = 0
+    var win_w: i64 = 1180
+    var win_h: i64 = 760
+    var ai: i64 = 0
+    while ai < args.len():
+        val a = args[ai]
+        if a.starts_with("--capture="):
+            capture_path = a.slice(10, a.byte_len())
+        elif a == "--headless":
+            headless = true
+        elif a == "--reduced-motion":
+            reduced_motion = true
+        elif a == "--theme=liquid_light":
+            theme_idx = 1
+        elif a == "--theme=aqua_light":
+            theme_idx = 2
+        elif a == "--theme=aqua_dark":
+            theme_idx = 3
+        elif a.starts_with("--width="):
+            win_w = _parse_i64_dec(a.slice(8, a.byte_len()), 1180)
+        elif a.starts_with("--height="):
+            win_h = _parse_i64_dec(a.slice(9, a.byte_len()), 760)
+        ai = ai + 1
+
+    if win_w < 860:
+        win_w = 860
+    if win_h < 560:
+        win_h = 560
+
+    val fonts = studio_resolve_fonts()
+    var eng = Engine2D.create_with_backend(win_w.to_i32(), win_h.to_i32(), "software")
+
+    var tab_idx: i64 = 0
+    var theme_spring = SpringAnimation.create(_spring_for_theme(theme_idx), _theme_pill_target_x(win_w, theme_idx), _theme_pill_target_x(win_w, theme_idx))
+    theme_spring.is_complete = true
+    var tab_spring = SpringAnimation.create(SpringConfig.liquid_crisp(), _tab_pill_target_x(win_w, win_h, 0), _tab_pill_target_x(win_w, win_h, 0))
+    tab_spring.is_complete = true
+    var dock_spring = SpringAnimation.create(SpringConfig.liquid_crisp(), 0.0, 0.0)
+    dock_spring.is_complete = true
+    var dock_hover_idx: i64 = -1
+    var pressed_btn: i64 = -1
+    var mx: i64 = 0
+    var my: i64 = 0
+
+    # Blurred Chrome Base Cache (recomputed ONLY when theme/size/motion policy changes!)
+    var cached_base: [u32] = []
+    var cached_theme: i64 = -1
+    var cached_w: i64 = 0
+    var cached_h: i64 = 0
+    var cached_rm: bool = false
+
+    val pal0 = _palette_for_index(theme_idx)
+    val t0_us = time_now_unix_micros()
+    _render_cached_base(eng, fonts, pal0, win_w, win_h, reduced_motion)
+    cached_base = eng.read_pixels()
+    cached_theme = theme_idx
+    cached_w = win_w
+    cached_h = win_h
+    cached_rm = reduced_motion
+    _render_showcase_foreground(
+        eng, fonts, pal0, win_w, win_h, theme_idx, tab_idx,
+        (theme_spring.current + 0.5) as i64, (tab_spring.current + 0.5) as i64,
+        dock_hover_idx, (dock_spring.current + 0.5) as i64, pressed_btn, reduced_motion, mx, my
+    )
+    var pixels = eng.read_pixels()
+    val full_us = time_now_unix_micros() - t0_us
+    if capture_path != "":
+        val saved = save_argb_png(capture_path, pixels, win_w.to_i32(), win_h.to_i32())
+        print "[liquid-showcase] captured={capture_path} ok={saved} full_us={full_us}"
+    if headless:
+        eng.shutdown()
+        return 0
+
+    val win_opt = GuiRenderer.create(
+        "auto", win_w.to_i32(), win_h.to_i32(),
+        "Simple Studio Theme Showcase - Liquid & Aqua (Keys 1-4 / T / R)"
+    )
+    var g = match win_opt:
+        case Some(renderer): renderer
+        case None:
+            print "[liquid-showcase] ERROR: failed to open OS window via GuiRenderer"
+            eng.shutdown()
+            return 1
+
+    print "[liquid-showcase] window-opened size={win_w}x{win_h} theme={pal0.id}"
+    val _ok0 = g.present_argb_u32(win_w, win_h, pixels)
+
+    var running = true
+    var dirty = false
+    while running:
+        var polled: i64 = 0
+        while polled < 16:
+            val ev = g.poll_event()
+            if ev.kind == GUI_EVT_NONE:
+                break
+            polled = polled + 1
+            if ev.kind == GUI_EVT_CLOSE:
+                running = false
+                break
+            elif ev.kind == GUI_EVT_RESIZED:
+                val nw: i64 = (ev.x + 0.5) as i64
+                val nh: i64 = (ev.y + 0.5) as i64
+                if nw >= 860 and nh >= 560 and (nw != win_w or nh != win_h):
+                    win_w = nw
+                    win_h = nh
+                    eng.shutdown()
+                    eng = Engine2D.create_with_backend(win_w.to_i32(), win_h.to_i32(), "software")
+                    theme_spring = spring_retarget(theme_spring, _theme_pill_target_x(win_w, theme_idx))
+                    tab_spring = spring_retarget(tab_spring, _tab_pill_target_x(win_w, win_h, tab_idx))
+                    cached_theme = -1
+                    dirty = true
+            elif ev.kind == GUI_EVT_MOUSE_MOVED:
+                val prev_mx = mx
+                val prev_my = my
+                mx = (ev.x + 0.5) as i64
+                my = (ev.y + 0.5) as i64
+                val dock_x: i64 = (win_w - 524) / 2
+                val dock_y: i64 = win_h - 76
+                var next_hover: i64 = -1
+                if my >= dock_y - 6 and my <= dock_y + 64:
+                    var di: i64 = 0
+                    while di < 8:
+                        val ix = dock_x + 18 + di * 62
+                        if mx >= ix and mx <= ix + 44:
+                            next_hover = di
+                            break
+                        di = di + 1
+                if next_hover != dock_hover_idx:
+                    dock_hover_idx = next_hover
+                    val target_lift = if dock_hover_idx >= 0: 6.0 else: 0.0
+                    dock_spring = spring_retarget(dock_spring, target_lift)
+                    dirty = true
+                elif prev_mx != mx or prev_my != my:
+                    dirty = true
+            elif ev.kind == GUI_EVT_MOUSE_BUTTON and ev.btn == 0:
+                mx = (ev.x + 0.5) as i64
+                my = (ev.y + 0.5) as i64
+                if not ev.pressed:
+                    if pressed_btn >= 0:
+                        pressed_btn = -1
+                        dirty = true
+                else:
+                    val (sw_x, _sw_w, pill_w) = _switcher_layout(win_w)
+                    var ti: i64 = 0
+                    while ti < 4:
+                        val px = sw_x + 10 + ti * (pill_w + 8)
+                        if _hit(mx, my, px, 48, pill_w, 32):
+                            theme_idx = ti
+                            theme_spring.config = _spring_for_theme(theme_idx)
+                            theme_spring = spring_retarget(theme_spring, _theme_pill_target_x(win_w, theme_idx))
+                            dirty = true
+                        ti = ti + 1
+                    val (wx, wy, ww, _wh, side_w) = _window_layout(win_w, win_h)
+                    val cx = wx + side_w + 26
+                    val cw = ww - side_w - 53
+                    val tab_w: i64 = if cw < 590: cw else: 590
+                    val seg_w: i64 = (tab_w - 12) / 5
+                    val tab_y = wy + 44 + 82
+                    var tbi: i64 = 0
+                    while tbi < 5:
+                        val tx = cx + 6 + tbi * seg_w
+                        if _hit(mx, my, tx, tab_y + 4, seg_w - 4, 30):
+                            tab_idx = tbi
+                            tab_spring = spring_retarget(tab_spring, _tab_pill_target_x(win_w, win_h, tab_idx))
+                            dirty = true
+                        tbi = tbi + 1
+                    val btn_y = tab_y + 52
+                    if _hit(mx, my, cx, btn_y, 136, 36):
+                        pressed_btn = 0
+                        dirty = true
+                    elif _hit(mx, my, cx + 148, btn_y, 130, 36):
+                        pressed_btn = 1
+                        dirty = true
+                    elif _hit(mx, my, cx + 290, btn_y, 122, 36):
+                        pressed_btn = 2
+                        dirty = true
+                    if _hit(mx, my, wx + ww - 28 - 14, wy + 11, 28, 20):
+                        running = false
+                        break
+            elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
+                val canon = winit_keycode_to_canon(ev.keycode)
+                if canon == CANON_ESCAPE:
+                    running = false
+                    break
+                elif canon == CANON_1:
+                    theme_idx = 0
+                    theme_spring.config = _spring_for_theme(0)
+                    theme_spring = spring_retarget(theme_spring, _theme_pill_target_x(win_w, 0))
+                    dirty = true
+                elif canon == CANON_2:
+                    theme_idx = 1
+                    theme_spring.config = _spring_for_theme(1)
+                    theme_spring = spring_retarget(theme_spring, _theme_pill_target_x(win_w, 1))
+                    dirty = true
+                elif canon == CANON_3:
+                    theme_idx = 2
+                    theme_spring.config = _spring_for_theme(2)
+                    theme_spring = spring_retarget(theme_spring, _theme_pill_target_x(win_w, 2))
+                    dirty = true
+                elif canon == CANON_4:
+                    theme_idx = 3
+                    theme_spring.config = _spring_for_theme(3)
+                    theme_spring = spring_retarget(theme_spring, _theme_pill_target_x(win_w, 3))
+                    dirty = true
+                elif canon == CANON_T or canon == CANON_SPACE:
+                    theme_idx = (theme_idx + 1) % 4
+                    theme_spring.config = _spring_for_theme(theme_idx)
+                    theme_spring = spring_retarget(theme_spring, _theme_pill_target_x(win_w, theme_idx))
+                    dirty = true
+                elif canon == CANON_R:
+                    reduced_motion = not reduced_motion
+                    cached_theme = -1
+                    dirty = true
+                elif canon == CANON_TAB:
+                    tab_idx = (tab_idx + 1) % 5
+                    tab_spring = spring_retarget(tab_spring, _tab_pill_target_x(win_w, win_h, tab_idx))
+                    dirty = true
+
+        if not running:
+            break
+
+        val dt: f64 = 0.016
+        if not theme_spring.is_complete:
+            theme_spring = spring_step_with_motion_policy(theme_spring, dt, reduced_motion)
+            dirty = true
+        if not tab_spring.is_complete:
+            tab_spring = spring_step_with_motion_policy(tab_spring, dt, reduced_motion)
+            dirty = true
+        if not dock_spring.is_complete:
+            dock_spring = spring_step_with_motion_policy(dock_spring, dt, reduced_motion)
+            dirty = true
+
+        if dirty:
+            val pal = _palette_for_index(theme_idx)
+            if cached_theme != theme_idx or cached_w != win_w or cached_h != win_h or cached_rm != reduced_motion:
+                _render_cached_base(eng, fonts, pal, win_w, win_h, reduced_motion)
+                cached_base = eng.read_pixels()
+                cached_theme = theme_idx
+                cached_w = win_w
+                cached_h = win_h
+                cached_rm = reduced_motion
+            else:
+                val (_wx, wy_d, _ww, _wh, _sw) = _window_layout(win_w, win_h)
+                _restore_dirty_band(eng, cached_base, win_w, win_h, 40, 52)
+                _restore_dirty_band(eng, cached_base, win_w, win_h, wy_d + 116, 152)
+                _restore_dirty_band(eng, cached_base, win_w, win_h, win_h - 86, 84)
+            _render_showcase_foreground(
+                eng, fonts, pal, win_w, win_h, theme_idx, tab_idx,
+                (theme_spring.current + 0.5) as i64, (tab_spring.current + 0.5) as i64,
+                dock_hover_idx, (dock_spring.current + 0.5) as i64, pressed_btn, reduced_motion, mx, my
+            )
+            pixels = eng.read_pixels()
+            val _ok = g.present_argb_u32(win_w, win_h, pixels)
+            dirty = false
+        else:
+            sleep_ms(16)
+
+    val _closed = g.close()
+    eng.shutdown()
+    0

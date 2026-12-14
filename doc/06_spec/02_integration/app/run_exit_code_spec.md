@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 6 | 6 | 0 | 0 |
+| 9 | 9 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -176,12 +176,27 @@ expect(out).to_contain("unit-main")
 
 </details>
 
+#### Integer main on the bare-file and run routes
+
+Set `SIMPLE_BINARY` to the absolute path to the rebuilt Stage 2 executable.
+If the variable is unset or empty, the suite runs `./bin/simple`.
+Check stdout as well as the exit status to confirm that main ran.
+
+| Invocation | Marker | Exit status |
+|---|---|---|
+| Bare file with a trailing expression | `bare-main` | 37 |
+| Run with an additional script argument and an explicit return | `run-main` | 19 |
+| Run and bare file without arguments | `exit-one-main` on both routes | 1 on both routes |
+
+A missing marker indicates a failure before main. A marker followed by
+status zero indicates that the command discarded the integer result.
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 6 |
-| Active scenarios | 6 |
+| Total scenarios | 9 |
+| Active scenarios | 9 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

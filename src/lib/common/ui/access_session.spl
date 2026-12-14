@@ -20,6 +20,7 @@ enum UiAccessSessionErrorKind:
     UnknownNode
     StaleNodeGeneration
     UnsupportedCommand
+    ReservedNode
 
 struct UiAccessSessionError:
     kind: UiAccessSessionErrorKind
@@ -57,6 +58,16 @@ struct UiAccessCommand:
     kind: text
     target: UiAccessNodeRef
     value: text
+
+# Widget id of the synthetic per-view root that `ui_access_session_describe`
+# emits (same `<surface>#root` id and root-first order as the win-text, browser
+# and Calc producers; unlike the TRACE32 root it is a non-actionable `document`).
+# It is not a session node: it cannot be created, and every command that
+# targets it is refused.
+val UI_ACCESS_SESSION_ROOT_ID: text = "root"
+
+fn _session_root_canonical_id(session: UiAccessSession) -> text:
+    ui_access_canonical_id(session.session_id, UI_ACCESS_SESSION_ROOT_ID)
 
 fn _session_error(kind: UiAccessSessionErrorKind, expected: i64, actual: i64, detail: text) -> UiAccessSessionError:
     UiAccessSessionError(kind: kind, expected: expected, actual: actual, detail: detail)
@@ -129,6 +140,8 @@ pub fn ui_access_session_execute(session: UiAccessSession, command: UiAccessComm
     val target_id = command.target.node_id
     val idx = _find_node(session, target_id)
     var nodes: [UiAccessSessionNode] = []
+    if ui_access_canonical_id(session.session_id, target_id) == _session_root_canonical_id(session):
+        return Err(_session_error(UiAccessSessionErrorKind.ReservedNode, 0, 0, "node '" + target_id + "' is the view root and accepts no command"))
     if command.kind == "create":
         var generation: i64 = 1
         if idx >= 0:
@@ -157,13 +170,34 @@ pub fn ui_access_session_execute(session: UiAccessSession, command: UiAccessComm
 
 pub fn ui_access_session_describe(session: UiAccessSession, view_id: text) -> Result<UiAccessSnapshot, UiAccessSessionError>:
     """Project the session as seen by one attached view: the canonical
-    revision is shared, `focused` reflects that view's own focus."""
+    revision is shared, `focused` reflects that view's own focus.
+
+    `nodes[0]` is a synthetic root (kind `document`, no actions) whose
+    `child_ids` list every session node in order; the surface's
+    `root_canonical_id` names it, so tree consumers can walk the snapshot."""
     val vidx = _find_view(session, view_id)
     if vidx < 0:
         return Err(_session_error(UiAccessSessionErrorKind.UnknownView, 0, 0, "view '" + view_id + "' is not attached"))
     val view = session.views[vidx]
     val surface_id = session.session_id
-    var nodes: [UiAccessNode] = []
+    val root_id = _session_root_canonical_id(session)
+    var child_ids: [text] = []
+    for n in session.nodes:
+        child_ids.push(ui_access_canonical_id(surface_id, n.node_id))
+    var nodes: [UiAccessNode] = [UiAccessNode(
+        canonical_id: root_id,
+        surface_id: surface_id,
+        widget_id: UI_ACCESS_SESSION_ROOT_ID,
+        kind: "document",
+        visible: true,
+        focused: false,
+        enabled: true,
+        selected: false,
+        text_value: session.document_id,
+        props: [UiAccessProp(key: "view_id", value: view.view_id)],
+        child_ids: child_ids,
+        action_names: []
+    )]
     for n in session.nodes:
         nodes.push(UiAccessNode(
             canonical_id: ui_access_canonical_id(surface_id, n.node_id),
@@ -182,7 +216,7 @@ pub fn ui_access_session_describe(session: UiAccessSession, view_id: text) -> Re
             child_ids: [],
             action_names: ["set_value"]
         ))
-    val surface = UiAccessSurface(surface_id: surface_id, title: session.document_id, active: true, window_id: view.view_id, app_id: session.product, root_canonical_id: "")
+    val surface = UiAccessSurface(surface_id: surface_id, title: session.document_id, active: true, window_id: view.view_id, app_id: session.product, root_canonical_id: root_id)
     Ok(UiAccessSnapshot(
         protocol_version: UI_ACCESS_PROTOCOL_VERSION,
         snapshot_revision: session.revision,

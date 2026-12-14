@@ -1,0 +1,127 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/vulkan_session.spl 50%
+# @tag: system, gpu, engine2d, vulkan, lifecycle
+"""
+## Purpose and audience
+System-level leak regression for `VulkanSession` and the pure-C Vulkan provider:
+runs repeated real `init()` -> SPIR-V compute dispatch -> teardown -> `release()`
+cycles and repeated `vulkan_sffi_shutdown()` -> re-`init()` cycles on live Vulkan
+hardware and asserts that `/proc/self/fd` stays flat (no leaked driver FDs).
+"""
+
+use std.spec.*
+use std.common.binary_io.{u32_to_bytes_le, u64_to_bytes_le}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{vulkan_available}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_spirv.{spirv_resident_scene_consume}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_alloc_buffer,
+    vulkan_sffi_begin_compute,
+    vulkan_sffi_bind_buffer,
+    vulkan_sffi_bind_descriptors,
+    vulkan_sffi_bind_pipeline,
+    vulkan_sffi_compile_spirv,
+    vulkan_sffi_copy_to_buffer,
+    vulkan_sffi_create_compute_pipeline,
+    vulkan_sffi_create_descriptor_set,
+    vulkan_sffi_destroy_descriptor_set,
+    vulkan_sffi_destroy_pipeline,
+    vulkan_sffi_destroy_shader,
+    vulkan_sffi_dispatch,
+    vulkan_sffi_end_compute,
+    vulkan_sffi_free_buffer,
+    vulkan_sffi_init,
+    vulkan_sffi_push_constants,
+    vulkan_sffi_read_buffer_bytes,
+    vulkan_sffi_shutdown,
+    vulkan_sffi_submit_and_wait
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, is_dir}
+
+fn _vk_leak_device_absent() -> bool:
+    if not vulkan_available():
+        return true
+    val s = VulkanSession.create()
+    val rc = s.init()
+    val ready = rc == 0 and s.is_valid()
+    if ready or rc == 0:
+        s.release()
+    not ready
+
+fn _self_fd_count() -> i64:
+    if is_dir("/proc/self/fd"):
+        return dir_list("/proc/self/fd").len() as i64
+    0
+
+fn _abs_i64(v: i64) -> i64:
+    if v < 0: 0 - v else: v
+
+describe "VulkanSession repeated init/dispatch/release and shutdown leak regression":
+    skip_if(fn(): _vk_leak_device_absent(), "requires an initialisable live Vulkan compute device")(
+        "keeps /proc/self/fd flat across N=16 session compute cycles and M=6 shutdown cycles",
+        fn():
+            # @req REQ-LIB-GPU-VKSESSION-001
+            var payload: [u8] = []
+            for row in [11u64, 22u64, 33u64, 44u64]:
+                for b in u64_to_bytes_le(row):
+                    payload.push(b)
+            val spirv = spirv_resident_scene_consume()
+
+            var baseline_fds: i64 = -1
+            var i = 0
+            while i < 16:
+                val session = VulkanSession.create()
+                expect(session.init()).to_equal(0)
+                expect(session.is_valid()).to_be(true)
+                val in_buf = vulkan_sffi_alloc_buffer(32, 0x80)
+                val out_buf = vulkan_sffi_alloc_buffer(4, 0x80)
+                val shader = vulkan_sffi_compile_spirv(spirv)
+                val pipe = vulkan_sffi_create_compute_pipeline(shader, "main", 4)
+                val desc = vulkan_sffi_create_descriptor_set(pipe)
+                expect(in_buf > 0 and out_buf > 0 and shader > 0 and pipe > 0 and desc > 0).to_be(true)
+                expect(vulkan_sffi_copy_to_buffer(in_buf, payload, 0)).to_be(true)
+                expect(vulkan_sffi_copy_to_buffer(out_buf, [0u8, 0u8, 0u8, 0u8], 0)).to_be(true)
+                expect(vulkan_sffi_bind_buffer(desc, 0, in_buf)).to_be(true)
+                expect(vulkan_sffi_bind_buffer(desc, 1, out_buf)).to_be(true)
+
+                val cmd = vulkan_sffi_begin_compute()
+                expect(cmd > 0).to_be(true)
+                expect(vulkan_sffi_bind_pipeline(cmd, pipe)).to_be(true)
+                expect(vulkan_sffi_bind_descriptors(cmd, desc)).to_be(true)
+                expect(vulkan_sffi_push_constants(cmd, pipe, u32_to_bytes_le(8u32))).to_be(true)
+                expect(vulkan_sffi_dispatch(cmd, 1, 1, 1)).to_be(true)
+                expect(vulkan_sffi_end_compute(cmd)).to_be(true)
+                expect(vulkan_sffi_submit_and_wait(cmd)).to_be(true)
+                expect(vulkan_sffi_read_buffer_bytes(out_buf, 4, 0)).to_equal([0xE5u8, 0x46u8, 0x5Du8, 0x87u8])
+
+                expect(vulkan_sffi_destroy_descriptor_set(desc)).to_be(true)
+                expect(vulkan_sffi_destroy_pipeline(pipe)).to_be(true)
+                expect(vulkan_sffi_destroy_shader(shader)).to_be(true)
+                expect(vulkan_sffi_free_buffer(out_buf)).to_be(true)
+                expect(vulkan_sffi_free_buffer(in_buf)).to_be(true)
+                session.release()
+                expect(session.is_valid()).to_be(false)
+
+                if i == 2:
+                    baseline_fds = _self_fd_count()
+                i = i + 1
+
+            val after_sessions_fds = _self_fd_count()
+            print("vk_leak_fds baseline={baseline_fds} after_sessions={after_sessions_fds}")
+            expect(baseline_fds).to_be_greater_than(-1)
+            expect(_abs_i64(after_sessions_fds - baseline_fds)).to_be_less_than(3)
+
+            var shutdown_baseline_fds: i64 = -1
+            var j = 0
+            while j < 6:
+                val ok_init = vulkan_sffi_init()
+                val ok_shutdown = vulkan_sffi_shutdown()
+                expect(ok_init).to_be(true)
+                expect(ok_shutdown).to_be(true)
+                if j == 0:
+                    shutdown_baseline_fds = _self_fd_count()
+                j = j + 1
+            val after_shutdowns_fds = _self_fd_count()
+            print("vk_leak_fds shutdown_baseline={shutdown_baseline_fds} after_shutdowns={after_shutdowns_fds}")
+            expect(shutdown_baseline_fds <= baseline_fds).to_be(true)
+            expect(_abs_i64(after_shutdowns_fds - shutdown_baseline_fds)).to_be_less_than(3)
+    )

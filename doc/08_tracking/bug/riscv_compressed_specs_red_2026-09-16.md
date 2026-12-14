@@ -1,5 +1,7 @@
 # riscv_compressed specs red: decode regressions suspected (2026-09-16)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Observed
 - `test/01_unit/lib/hardware/riscv_common/riscv_compressed_zca_seed_spec.spl`:
   1 failure — `expected 4269331 to equal 4269315` (re-encoded parcel differs

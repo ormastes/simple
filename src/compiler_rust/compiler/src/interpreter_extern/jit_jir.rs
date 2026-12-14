@@ -13,14 +13,14 @@
 //! This is the phase-A numeric/control/call slice. What it lowers:
 //! `I32`, `I64`, `F64`, and `Bool` registers; constants (`i32`, `i64`, `f64`,
 //! `bool`); wrapping add/sub/mul; signed and unsigned div/rem; and/or/xor;
-//! shifts with width-masked counts; signed and unsigned int comparisons;
+//! shifts and rotates (`rotl`/`rotr`) with width-masked counts; bit counts
+//! (`clz`/`ctz`/`popcnt`); signed and unsigned int comparisons;
 //! int width conversions (`0x40..=0x42`); `f64` arithmetic (`0x50..=0x53`),
 //! comparisons (`0x58..=0x5D`), and conversions (`0x60..=0x65`); `select` (`0x70`);
 //! direct `call` (`0x78`); allow-listed `host_call` (`0x79`); and `ret`, `jump`,
-//! `branch`, `switch`, `trap`. Every other phase-A opcode and type (`f32`,
-//! `rotl`/`rotr`, `clz`/`ctz`/`popcnt`, linear memory) has a frozen number and
-//! is answered with `E-JIR-900` (valid, not lowered here), never an "invalid"
-//! code.
+//! `branch`, `switch`, `trap`. Remaining `f32` (`OP_CONST_F32`) and phase-B
+//! linear memory keep frozen numbers and are answered with `E-JIR-900` (valid,
+//! not lowered here), never an "invalid" code.
 //!
 //! Named seed gaps and how this file closes them (design §8.3):
 //! - MIR has no trap terminator. A trap is lowered to an explicit sequence:
@@ -399,10 +399,11 @@ fn is_lowered_value_type(code: u8) -> bool {
 
 /// Phase-A opcodes with a frozen number that this slice does not lower.
 fn is_reserved_opcode(op: u8) -> bool {
-    matches!(
-        op,
-        OP_CONST_F32 | OP_ROTL | OP_ROTR | OP_CLZ | OP_CTZ | OP_POPCNT
-    )
+    matches!(op, OP_CONST_F32)
+}
+
+fn is_int_unary_opcode(op: u8) -> bool {
+    matches!(op, OP_CLZ | OP_CTZ | OP_POPCNT)
 }
 
 fn is_int_binary_opcode(op: u8) -> bool {
@@ -421,6 +422,8 @@ fn is_int_binary_opcode(op: u8) -> bool {
             | OP_SHL
             | OP_SHR_S
             | OP_SHR_U
+            | OP_ROTL
+            | OP_ROTR
     )
 }
 
@@ -558,7 +561,7 @@ fn decode_instruction(r: &mut Reader<'_>, max_registers: u32) -> JirResult<JirIn
         let src = r.u32()?;
         return Ok(JirInst::Copy { dst, src });
     }
-    if is_unary_conversion_opcode(op) {
+    if is_unary_conversion_opcode(op) || is_int_unary_opcode(op) {
         let dst = r.u32()?;
         let src = r.u32()?;
         return Ok(JirInst::Unary { op, dst, src });
@@ -901,17 +904,28 @@ fn validate_shape(
                     expect_type(function, *dst, src_type)?;
                 }
                 JirInst::Unary { op, dst, src } => {
-                    let (want_src, want_dst) = match *op {
-                        OP_I32_WRAP_I64 => (TYPE_I64, TYPE_I32),
-                        OP_I64_EXTEND_I32_S | OP_I64_EXTEND_I32_U => (TYPE_I32, TYPE_I64),
-                        OP_F64_CONVERT_I32_S | OP_F64_CONVERT_I32_U => (TYPE_I32, TYPE_F64),
-                        OP_F64_CONVERT_I64_S | OP_F64_CONVERT_I64_U => (TYPE_I64, TYPE_F64),
-                        OP_I32_TRUNC_F64_S => (TYPE_F64, TYPE_I32),
-                        OP_I64_TRUNC_F64_S => (TYPE_F64, TYPE_I64),
-                        _ => return Err(JirError::new(E_OPCODE, format!("unknown unary opcode 0x{op:02X}"))),
-                    };
-                    expect_type(function, *src, want_src)?;
-                    expect_type(function, *dst, want_dst)?;
+                    if is_int_unary_opcode(*op) {
+                        let ty = check_register(function, *src)?;
+                        if ty != TYPE_I32 && ty != TYPE_I64 {
+                            return Err(JirError::new(
+                                E_OPERAND_TYPE,
+                                format!("register {src} has type {ty}, expected i32 or i64"),
+                            ));
+                        }
+                        expect_type(function, *dst, ty)?;
+                    } else {
+                        let (want_src, want_dst) = match *op {
+                            OP_I32_WRAP_I64 => (TYPE_I64, TYPE_I32),
+                            OP_I64_EXTEND_I32_S | OP_I64_EXTEND_I32_U => (TYPE_I32, TYPE_I64),
+                            OP_F64_CONVERT_I32_S | OP_F64_CONVERT_I32_U => (TYPE_I32, TYPE_F64),
+                            OP_F64_CONVERT_I64_S | OP_F64_CONVERT_I64_U => (TYPE_I64, TYPE_F64),
+                            OP_I32_TRUNC_F64_S => (TYPE_F64, TYPE_I32),
+                            OP_I64_TRUNC_F64_S => (TYPE_F64, TYPE_I64),
+                            _ => return Err(JirError::new(E_OPCODE, format!("unknown unary opcode 0x{op:02X}"))),
+                        };
+                        expect_type(function, *src, want_src)?;
+                        expect_type(function, *dst, want_dst)?;
+                    }
                 }
                 JirInst::Binary { op, dst, a, b } => {
                     if is_float_binary_opcode(*op) {
@@ -1527,7 +1541,88 @@ impl FunctionLowering<'_> {
         self.current = next;
     }
 
+    fn load_unsigned_u64(&mut self, reg: u32) -> VReg {
+        if self.reg_types[reg as usize] == TYPE_I32 {
+            let val = self.load_as(reg, TypeId::U32);
+            self.cast(val, TypeId::U32, TypeId::U64)
+        } else {
+            self.load_as(reg, TypeId::U64)
+        }
+    }
+
+    /// Branchless 64-bit SWAR popcount; `x` must have `TypeId::U64` in MIR `vreg_types`
+    /// so every `BinOp::ShiftRight` emits `ushr`.
+    fn emit_popcnt_u64(&mut self, x: VReg) -> VReg {
+        let m1 = self.const_int(0x5555_5555_5555_5555u64 as i64);
+        let m2 = self.const_int(0x3333_3333_3333_3333u64 as i64);
+        let m4 = self.const_int(0x0F0F_0F0F_0F0F_0F0Fu64 as i64);
+        let h01 = self.const_int(0x0101_0101_0101_0101u64 as i64);
+        let one = self.const_int(1);
+        let two = self.const_int(2);
+        let four = self.const_int(4);
+        let shift56 = self.const_int(56);
+
+        let s1 = self.binop(BinOp::ShiftRight, x, one);
+        let s1_m = self.binop(BinOp::BitAnd, s1, m1);
+        let x1 = self.binop(BinOp::Sub, x, s1_m);
+
+        let x1_lo = self.binop(BinOp::BitAnd, x1, m2);
+        let x1_hi = self.binop(BinOp::ShiftRight, x1, two);
+        let x1_hi_m = self.binop(BinOp::BitAnd, x1_hi, m2);
+        let x2 = self.binop(BinOp::Add, x1_lo, x1_hi_m);
+
+        let x2_hi = self.binop(BinOp::ShiftRight, x2, four);
+        let x2_sum = self.binop(BinOp::Add, x2, x2_hi);
+        let x3 = self.binop(BinOp::BitAnd, x2_sum, m4);
+
+        let prod = self.binop(BinOp::Mul, x3, h01);
+        self.binop(BinOp::ShiftRight, prod, shift56)
+    }
+
     fn lower_unary(&mut self, op: u8, dst: u32, src: u32) {
+        if is_int_unary_opcode(op) {
+            let is_i32 = self.reg_types[src as usize] == TYPE_I32;
+            let x = self.load_unsigned_u64(src);
+            let out_u64 = match op {
+                OP_POPCNT => self.emit_popcnt_u64(x),
+                OP_CLZ => {
+                    let mut smeared = x;
+                    for shift in [1i64, 2, 4, 8, 16] {
+                        let s = self.const_int(shift);
+                        let shifted = self.binop(BinOp::ShiftRight, smeared, s);
+                        smeared = self.binop(BinOp::BitOr, smeared, shifted);
+                    }
+                    if !is_i32 {
+                        let s = self.const_int(32);
+                        let shifted = self.binop(BinOp::ShiftRight, smeared, s);
+                        smeared = self.binop(BinOp::BitOr, smeared, shifted);
+                    }
+                    let ones = self.emit_popcnt_u64(smeared);
+                    let width = self.const_int(if is_i32 { 32 } else { 64 });
+                    self.binop(BinOp::Sub, width, ones)
+                }
+                OP_CTZ => {
+                    let zero = self.const_int(0);
+                    let neg_x = self.binop(BinOp::Sub, zero, x);
+                    let lowest = self.binop(BinOp::BitAnd, x, neg_x);
+                    let one = self.const_int(1);
+                    let mut mask = self.binop(BinOp::Sub, lowest, one);
+                    if is_i32 {
+                        let low32 = self.const_int(0xFFFF_FFFFi64);
+                        mask = self.binop(BinOp::BitAnd, mask, low32);
+                    }
+                    self.emit_popcnt_u64(mask)
+                }
+                _ => unreachable!("validated int unary opcode 0x{op:02X}"),
+            };
+            let out = if is_i32 {
+                self.cast(out_u64, TypeId::U64, TypeId::I32)
+            } else {
+                out_u64
+            };
+            self.store(dst, out);
+            return;
+        }
         let out = match op {
             OP_I32_WRAP_I64 => {
                 let val = self.load_as(src, TypeId::I64);
@@ -1575,6 +1670,32 @@ impl FunctionLowering<'_> {
                 _ => BinOp::Div,
             };
             let result = self.binop(mir_op, left, right);
+            self.store(dst, result);
+            return;
+        }
+        if matches!(op, OP_ROTL | OP_ROTR) {
+            let is_i32 = self.reg_types[a as usize] == TYPE_I32;
+            let x = self.load_unsigned_u64(a);
+            let b_u64 = self.load_unsigned_u64(b);
+            let mask = self.const_int(if is_i32 { 31 } else { 63 });
+            let k = self.binop(BinOp::BitAnd, b_u64, mask);
+            let width = self.const_int(if is_i32 { 32 } else { 64 });
+            let w_minus_k = self.binop(BinOp::Sub, width, k);
+            let rk = self.binop(BinOp::BitAnd, w_minus_k, mask);
+            let combined = if op == OP_ROTL {
+                let lo = self.binop(BinOp::ShiftLeft, x, k);
+                let hi = self.binop(BinOp::ShiftRight, x, rk);
+                self.binop(BinOp::BitOr, lo, hi)
+            } else {
+                let lo = self.binop(BinOp::ShiftRight, x, k);
+                let hi = self.binop(BinOp::ShiftLeft, x, rk);
+                self.binop(BinOp::BitOr, lo, hi)
+            };
+            let result = if is_i32 {
+                self.cast(combined, TypeId::U64, TypeId::I32)
+            } else {
+                combined
+            };
             self.store(dst, result);
             return;
         }
@@ -1684,6 +1805,32 @@ impl FunctionLowering<'_> {
                 _ => BinOp::GtEq,
             };
             let result = self.binop(mir_op, left, right);
+            self.store(dst, result);
+            return;
+        }
+        if matches!(op, OP_ROTL | OP_ROTR) {
+            let is_i32 = self.reg_types[a as usize] == TYPE_I32;
+            let x = self.load_unsigned_u64(a);
+            let b_u64 = self.load_unsigned_u64(b);
+            let mask = self.const_int(if is_i32 { 31 } else { 63 });
+            let k = self.binop(BinOp::BitAnd, b_u64, mask);
+            let width = self.const_int(if is_i32 { 32 } else { 64 });
+            let w_minus_k = self.binop(BinOp::Sub, width, k);
+            let rk = self.binop(BinOp::BitAnd, w_minus_k, mask);
+            let combined = if op == OP_ROTL {
+                let lo = self.binop(BinOp::ShiftLeft, x, k);
+                let hi = self.binop(BinOp::ShiftRight, x, rk);
+                self.binop(BinOp::BitOr, lo, hi)
+            } else {
+                let lo = self.binop(BinOp::ShiftRight, x, k);
+                let hi = self.binop(BinOp::ShiftLeft, x, rk);
+                self.binop(BinOp::BitOr, lo, hi)
+            };
+            let result = if is_i32 {
+                self.cast(combined, TypeId::U64, TypeId::I32)
+            } else {
+                combined
+            };
             self.store(dst, result);
             return;
         }

@@ -1,0 +1,84 @@
+# @req REQ-SSPEC-APP
+# R25 (default config): with the owner's DEFAULT arguments every Simple debug session's backend
+# (DebugServiceV1 + the inferior's child handle) runs in its own worker PROCESS, reached over
+# file IPC. Killing one worker by PID marks only that session Lost; the owner (this process)
+# keeps answering and the other session's worker keeps serving.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, cwd, file_exists, env_get, process_kill, process_is_running, dir_remove_all, thread_sleep}
+use std.nogc_sync_mut.io_runtime.{getpid}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.common.debug.contracts_v1.{debug_wire_v1}
+use app.debug_broker.protocol_v1.{BrokerRequestV1, BrokerStatusV1, broker_request_v1}
+use app.debug_broker.owner.{owner_start, owner_handle_b}
+use app.debug_broker.owner_loop.{owner_main_args_v1}
+use app.debug_broker.launch_payload.{launch_payload_encode}
+use app.debug_broker.spawn.{broker_owner_argv_v1}
+use app.debug_broker.worker_ipc.{ipc_worker_pid}
+use app.cli_debug.debug_owner_backend_v1.{debug_owner_worker_backend_v1, DEBUG_WORKER_SCRIPT_REL}
+
+val ROOT: text = "build/tmp/debug_worker_default_{getpid()}"
+
+fn simple_bin() -> text:
+    val e = env_get("SIMPLE_BIN") ?? ""
+    if e != "":
+        return e
+    if host_os() == "windows":
+        val local = "{cwd()}/bin/simple.exe"
+        if file_exists(local):
+            return local
+    self_exe_path() ?? "bin/simple"
+
+fn long_prog() -> [text]:
+    if host_os() == "windows":
+        return ["C:/Windows/System32/ping.exe", "-n", "60", "127.0.0.1"]
+    ["/bin/sleep", "60"]
+
+fn req(id: text, op: text, sid: text, payload: text) -> BrokerRequestV1:
+    broker_request_v1(id, op, "wd", sid, 1, "", 0, 0, 5000, debug_wire_v1(id, "wd/" + sid, "control", "debug", "x", "text", payload))
+
+describe "R25 default worker isolation":
+    it "the owner's default config runs backends in worker processes":
+        val a = owner_main_args_v1([ROOT, "wd"]).unwrap()
+        expect(a.worker).to_equal("proc")
+        val b = owner_main_args_v1([ROOT, "wd", "--worker=inproc"]).unwrap()
+        expect(b.worker).to_equal("inproc")
+        expect(owner_main_args_v1([ROOT, "wd", "--worker=bogus"]).is_err()).to_equal(true)
+        expect(broker_owner_argv_v1("s", "o", "r", "d", "debug", [], "").contains("--worker=inproc")).to_equal(false)
+        expect(broker_owner_argv_v1("s", "o", "r", "d", "debug", [], "inproc").contains("--worker=inproc")).to_equal(true)
+
+    it "killing one session's worker loses only that session; the owner and the other session survive":
+        dir_remove_all(ROOT)
+        val be0 = debug_owner_worker_backend_v1(ROOT, simple_bin(), DEBUG_WORKER_SCRIPT_REL)
+        val payload = launch_payload_encode(long_prog())
+        val s1 = owner_handle_b(owner_start("wd", 0, 0, [], 1, 64, 3), be0, req("l1", "launch", "", payload), 10)
+        expect(s1.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        val s2 = owner_handle_b(s1.owner, s1.backend, req("l2", "launch", "", payload), 11)
+        expect(s2.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        val id1 = s1.reply.record.unwrap().id
+        val id2 = s2.reply.record.unwrap().id
+        val pid1 = ipc_worker_pid(s2.backend.inner, id1)
+        val pid2 = ipc_worker_pid(s2.backend.inner, id2)
+        expect(pid1 > 0).to_equal(true)
+        expect(pid2 > 0).to_equal(true)
+        expect(pid1 != pid2).to_equal(true)
+        expect(pid1 != getpid()).to_equal(true)
+        expect(process_kill(pid1)).to_equal(true)
+        var tries = 0
+        while process_is_running(pid1) and tries < 200:
+            thread_sleep(10)
+            tries = tries + 1
+        val o1 = owner_handle_b(s2.owner, s2.backend, req("o1", "observe", id1.sid, ""), 20)
+        expect(o1.reply.status == BrokerStatusV1.OwnerLost).to_equal(true)
+        val ping = owner_handle_b(o1.owner, o1.backend, req("p1", "ping", "", ""), 21)
+        expect(ping.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        val o2 = owner_handle_b(ping.owner, ping.backend, req("o2", "observe", id2.sid, ""), 22)
+        expect(o2.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        expect(process_is_running(pid2)).to_equal(true)
+        val c2 = owner_handle_b(o2.owner, o2.backend, broker_request_v1("c2", "close", "wd", id2.sid, 1, "", o2.reply.record.unwrap().stop_generation, 0, 5000, debug_wire_v1("c2", "wd/" + id2.sid, "control", "debug", "x", "text", "")), 23)
+        expect(c2.reply.status == BrokerStatusV1.Ok).to_equal(true)
+        var waits = 0
+        while process_is_running(pid2) and waits < 500:
+            thread_sleep(10)
+            waits = waits + 1
+        expect(process_is_running(pid2)).to_equal(false)
+        dir_remove_all(ROOT)

@@ -29,3 +29,12 @@ integrated by the parent session; this audit does not duplicate their edits.
 The Metal span fixture's native build hit the cold-inventory memory guard
 before compilation (951,296 KiB, 10.66 seconds). Existing GPU SSpecs and real
 device gates were not reported as passing from source inspection.
+
+## 2026-12-09 Apple M4 Native Verification Update
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`), `build/sffi/libspl_metal.dylib` (`07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), `tmp/w3_metal_native_verify` (`4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`).
+- **TODO 293 / 173 / 316 (available Metal probe):** Verified live on Apple M4 (`available=true device=Apple M4 type=metal3 id=4294968225 grade=full`).
+- **TODO 294 (lifecycle phases):** Verified `addCompletedHandler` distinct phases (`distinct_phases=true`, `sub=1 done=7 ret=15`).
+- **TODO 295 (fence token):** Verified `MTLSharedEvent` signaling/waiting (`fence_token_available=true`, `sig=true wait_ev=true val=42`).
+- **TODO 296 (device timestamps):** Verified `MTLCounterSampleBuffer` / GPU timestamps (`device_timestamps_available=true`, `delta=6625`).
+- **TODO 292 (real GPU trace / hardware run):** Live Apple M4 GPU compute/readback/3D/2D execution verified (`FAILURES=0` across 3 runs); standalone Xcode `.gputrace` GUI archive capture remains separate.

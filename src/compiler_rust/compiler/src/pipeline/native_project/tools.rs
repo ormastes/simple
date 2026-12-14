@@ -561,6 +561,8 @@ fn build_c_runtime_library(
         // the .c file itself survived, which silently reintroduced 18
         // LNK2019 unresolved externals at the Stage 2 link.
         "runtime_core_host_services.c",
+        // rt_package_chmod sole C owner (shared with the ordinary list).
+        "runtime_package_chmod.c",
         "runtime_fork.c",
         "runtime_memtrack.c",
         "runtime_process.c",
@@ -1177,7 +1179,7 @@ fn build_sqlite_runtime_object_with_include(build_dir: &Path, sqlite_include: Op
 /// not on clang-cl's default include path, so stage ONLY `sqlite3.h` from an
 /// installed MSYS2 SDK into a private directory (a whole MinGW include tree
 /// would select foreign stdint/stdlib headers). Pure-Simple lanes never use this.
-#[cfg(all(target_os = "windows", target_env = "msvc"))]
+#[cfg(target_os = "windows")]
 fn stage_windows_sqlite_header_include(build_dir: &Path) -> Option<PathBuf> {
     for prefix in ["C:/msys64/clang64", "C:/msys64/ucrt64", "C:/msys64/mingw64"] {
         let header = Path::new(prefix).join("include/sqlite3.h");
@@ -1192,7 +1194,7 @@ fn stage_windows_sqlite_header_include(build_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-#[cfg(not(all(target_os = "windows", target_env = "msvc")))]
+#[cfg(not(target_os = "windows"))]
 fn stage_windows_sqlite_header_include(_build_dir: &Path) -> Option<PathBuf> {
     None
 }
@@ -2953,6 +2955,8 @@ pub(super) fn bootstrap_mutex_runtime_requested_symbols() -> Vec<String> {
         "rt_mem_snapshot_open",
         "rt_mem_snapshot_record",
         "rt_mem_snapshot_close",
+        "rt_mem_trace_append_bytes",
+        "rt_mem_trace_append_array",
         // The MIR progress line (driver_log_helpers.spl, db00168b079) reads
         // VmRSS through this core-C export; without it the Stage 2 link failed
         // with `undefined symbol: rt_process_rss_kib` (aarch64, 2026-10-20).
@@ -3091,7 +3095,8 @@ mod bootstrap_capsule_ownership_tests {
     #[test]
     fn mixed_native_all_keeps_its_abi_file_and_snapshot_exports() {
         let owned = ["rt_simple_abi_version", "rt_simple_abi_version_deferred", "rt_file_sync",
-            "rt_file_create_excl", "rt_mem_snapshot_open", "rt_mem_snapshot_record", "rt_mem_snapshot_close"];
+            "rt_file_create_excl", "rt_mem_snapshot_open", "rt_mem_snapshot_record", "rt_mem_snapshot_close",
+            "rt_mem_trace_append_bytes", "rt_mem_trace_append_array"];
         let mut requested: Vec<String> = owned.iter().map(|name| name.to_string()).collect();
         requested.extend(["spl_mutex_create".to_string(), "rt_sosix_directory_pair_check_v1".to_string()]);
         let defined = owned.into_iter().map(|name| (name.to_string(), 1)).collect::<BTreeMap<_, _>>();
@@ -3138,7 +3143,8 @@ mod bootstrap_capsule_ownership_tests {
         let directory = std::env::temp_dir().join(format!("bootstrap-capsule-ownership-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let owned = ["rt_simple_abi_version", "rt_simple_abi_version_deferred", "rt_file_sync",
-            "rt_file_create_excl", "rt_mem_snapshot_open", "rt_mem_snapshot_record", "rt_mem_snapshot_close"];
+            "rt_file_create_excl", "rt_mem_snapshot_open", "rt_mem_snapshot_record", "rt_mem_snapshot_close",
+            "rt_mem_trace_append_bytes", "rt_mem_trace_append_array"];
         let compile_archive = |stem: &str, source: &str| {
             let c = directory.join(format!("{stem}.c"));
             let object = directory.join(format!("{stem}.o"));
@@ -3192,7 +3198,7 @@ mod bootstrap_capsule_ownership_tests {
             // authoritative provider member; no unrelated native anchor.
             let native_check = "";
             let native_condition = "";
-            std::fs::write(&source, format!("{native_check} extern long spl_mutex_create(void); extern long rt_sosix_directory_pair_check_v1(void); int main(void) {{ return {native_condition}spl_mutex_create() == {} && rt_sosix_directory_pair_check_v1() == {} ? 0 : 1; }}\n", if mixed { 70 } else { 7 }, if mixed { 15 } else { 6 })).unwrap();
+            std::fs::write(&source, format!("{native_check} extern long spl_mutex_create(void); extern long rt_sosix_directory_pair_check_v1(void); int main(void) {{ return {native_condition}spl_mutex_create() == {} && rt_sosix_directory_pair_check_v1() == {} ? 0 : 1; }}\n", if mixed { owned.len() * 10 } else { owned.len() }, if mixed { 15 } else { 6 })).unwrap();
             let mut command = std::process::Command::new(super::find_c_compiler());
             command.arg(&source);
             if mixed {
@@ -5524,7 +5530,7 @@ mod llvm_tool_policy_tests {
         assert!(super::run_core_c_command(std::process::Command::new("/bin/sh").args(["-c", "exit 0"])).is_ok());
     }
 
-    #[cfg(all(target_os = "windows", target_env = "msvc"))]
+    #[cfg(target_os = "windows")]
     #[test]
     fn stage4_runtime_sqlite_header_staging_exposes_only_sqlite3_h() {
         let directory = tempfile::tempdir().unwrap();

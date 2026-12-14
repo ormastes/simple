@@ -1,0 +1,28 @@
+# @req REQ-SSPEC-UNIT
+use std.spec.{describe, it, expect}
+use lib.common.bytes.span.{ByteSpan}
+use lib.common.compress.typed.lzma2_typed.{lzma2_compress_compressed, lzma2_decompress}
+
+fn check_large_repetition(data: [u8]):
+    val encoded = lzma2_compress_compressed(ByteSpan.new(data))
+    # A full compressed chunk followed by a one-byte stored continuation.
+    expect(encoded.len()).to_be_less_than(65536)
+    expect(encoded.slice(0, 3).to_bytes()).to_equal([224, 255, 255])
+    expect(encoded.slice(encoded.len() - 5, 5).to_bytes()).to_equal([2, 0, 0, 65, 0])
+    expect(lzma2_decompress(encoded).to_bytes()).to_equal(data)
+
+describe "Typed LZMA2 chunk size boundary":
+    it "keeps the last byte of a 65537-byte single-byte run":
+        check_large_repetition("A".repeat(65537).bytes())
+
+    it "keeps the last byte of a 65537-byte periodic input":
+        check_large_repetition(("AB".repeat(32768) + "A").bytes())
+
+    it "retains dictionary context and omits redundant properties after a full compressed chunk":
+        val data = ("Z".repeat(65536) + "abcabcabd".repeat(20)).bytes()
+        val encoded = lzma2_compress_compressed(ByteSpan.new(data))
+        val bytes = encoded.to_bytes()
+        expect(bytes[0]).to_equal(224)
+        val next = 7 + bytes[3].to_i64() * 256 + bytes[4].to_i64()
+        expect(encoded.slice(next, 3).to_bytes()).to_equal([128, 0, 179])
+        expect(lzma2_decompress(encoded).to_bytes()).to_equal(data)

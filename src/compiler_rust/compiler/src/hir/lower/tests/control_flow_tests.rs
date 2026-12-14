@@ -1487,7 +1487,10 @@ fn test_placeholder_lambda_param_defaults_to_any_without_expected_type() {
 /// doc/08_tracking/bug/seed_jit_any_operand_lowering_gaps_block_lambda_any_default_2026-11-12.md).
 #[test]
 fn test_named_unannotated_lambda_param_defaults_to_any() {
-    let module = parse_and_lower("fn apply() -> i64:\n    val f = \\x: x * 2\n    f(3)\n").unwrap();
+    // With no expected type and no concrete same-function call/write (todo
+    // 1121 infers `val f = \x: x * 2; f(3)` as `fn(i64) -> i64`), the param
+    // still defaults to ANY.
+    let module = parse_and_lower("fn apply() -> i64:\n    val f = \\x: x * 2\n    print(f)\n    0\n").unwrap();
     let function = module.functions.iter().find(|f| f.name == "apply").unwrap();
     let params = find_lambda_params(&function.body);
     assert_eq!(
@@ -1795,24 +1798,42 @@ fn named_method_arg_unknown_name_is_a_lowering_error() {
     assert!(format!("{err:?}").contains("names unknown parameter `c`"), "{err:?}");
 }
 
-/// `opt.? == false` / `fn() -> i64? == 5` compare a tagged optional slot with a
-/// raw scalar. The JIT used to compare the tagged word against the raw one
-/// (always false); the lowering must box the raw side and use tagged equality
-/// so it agrees with the interpreter's `Some(x)` vs `x` bridge.
+/// `opt.? == false` compares a tagged optional slot with a raw scalar. The JIT
+/// used to compare the tagged word against the raw one (always false); the
+/// lowering boxes the raw side and uses tagged equality, so `.?` (and a local
+/// bound to it) keeps the 2026-11-09 nil-safe semantics.
 /// Bug: doc/08_tracking/bug/seed_optional_query_comparison_divergence_2026-08-16.md
 #[test]
-fn optional_scalar_eq_raw_scalar_uses_tagged_equality() {
-    for body in ["bool_f().? == false", "bool_f() == false", "int_f() == 5", "int_f().? != 5"] {
+fn exists_check_eq_raw_scalar_uses_tagged_equality() {
+    // `"{x.?}"` is text, not an exists-check: it may be compared with text.
+    parse_and_lower("fn int_f() -> i64?:\n    return 5\n\nfn t() -> bool:\n    return \"{int_f().?}\" == \"5\"\n")
+        .expect("f-string of `.?` compared with text");
+    for body in ["bool_f().? == false", "int_f().? != true", "false == bool_f().?", "val e = bool_f().?\n    return e == false"] {
+        let ret = if body.starts_with("val ") { String::new() } else { "return ".to_string() };
         let src = format!(
-            "fn bool_f() -> bool?:\n    return false\n\nfn int_f() -> i64?:\n    return 5\n\nfn t() -> bool:\n    return {body}\n"
+            "fn bool_f() -> bool?:\n    return false\n\nfn int_f() -> i64?:\n    return 5\n\nfn t() -> bool:\n    {ret}{body}\n"
         );
-        let module = parse_and_lower(&src).unwrap();
+        let module = parse_and_lower(&src).unwrap_or_else(|e| panic!("`{body}`: {e:?}"));
         let func = module.functions.iter().find(|f| f.name == "t").expect("t fn");
         let repr = format!("{:?}", func.body);
         assert!(
             repr.contains("rt_unwrap_or_self") && repr.contains("rt_value_"),
             "`{body}` must box the raw side and compare tagged: {repr}"
         );
+    }
+}
+
+/// A plain `T?` value against its bare payload is the E1003 type error (owner
+/// decision 2026-12-09); only the `.?` form above keeps the nil-safe compare.
+/// Bug: doc/08_tracking/bug/seed_option_equality_unwraps_inconsistently_2026-12-09.md
+#[test]
+fn optional_scalar_eq_raw_scalar_is_a_type_error() {
+    for body in ["bool_f() == false", "int_f() == 5", "false == bool_f()", "int_f().? != 5"] {
+        let src = format!(
+            "fn bool_f() -> bool?:\n    return false\n\nfn int_f() -> i64?:\n    return 5\n\nfn t() -> bool:\n    return {body}\n"
+        );
+        let err = parse_and_lower(&src).expect_err(body);
+        assert!(format!("{err:?}").contains("cannot compare an optional"), "`{body}`: {err:?}");
     }
 }
 

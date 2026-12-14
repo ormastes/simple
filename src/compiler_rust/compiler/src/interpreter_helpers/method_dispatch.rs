@@ -67,7 +67,7 @@ fn exec_method_with_values_and_self_checked(
     self_ctx: Option<(&str, &Arc<HashMap<String, Value>>)>,
 ) -> Result<Value, CompileError> {
     if let Some(exprs) = arg_exprs {
-        crate::interpreter::interpreter_call::reject_bool_literal_args_with_self(
+        crate::interpreter::interpreter_call::reject_typed_literal_args_with_self(
             &func.params,
             exprs,
             self_ctx.is_some(),
@@ -890,15 +890,11 @@ pub(crate) fn call_method_on_value_with_args(
                     CastNumericResult::Float(v) => Value::Float(v),
                 });
             }
-            // Same delegation as the f64 arm, re-narrowed like the direct path.
             _ => {
-                if let Some(v) = crate::interpreter::interpreter_method::primitives::handle_float_method_values(
-                    *f as f64, method, _args,
+                if let Some(v) = crate::interpreter::interpreter_method::primitives::handle_float32_method_values(
+                    *f, method, _args,
                 )? {
-                    return Ok(match v {
-                        Value::Float(x) => Value::Float32(x as f32),
-                        other => other,
-                    });
+                    return Ok(v);
                 }
             }
         },
@@ -1187,7 +1183,7 @@ pub(crate) fn call_method_on_value_with_args(
         .cloned()
     {
         if let (Some(rest), Some(exprs)) = (func.params.get(1..), arg_exprs) {
-            crate::interpreter::interpreter_call::reject_bool_literal_args_for_slice(rest, exprs)
+            crate::interpreter::interpreter_call::reject_typed_literal_args_for_slice(rest, exprs)
                 .map_err(|e| crate::interpreter::interpreter_call::name_callee(e, &func))?;
         }
         // Prepend receiver to the arguments
@@ -1817,6 +1813,57 @@ mod tests {
     }
 }
 
+/// Whether the receiver's `method_missing` hook accepts the trailing `block`
+/// argument (`method_missing(name, args, block)`). Two-parameter hooks
+/// (`method_missing(name, args)`, with or without an explicit `self`) receive
+/// only `(name, args)`. Defaults to `true` when no hook is declared so
+/// `find_method_and_exec` keeps its existing lookup behaviour.
+fn method_missing_accepts_block(
+    class: &str,
+    fields: &Arc<HashMap<String, Value>>,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    impl_methods: &ImplMethods,
+) -> bool {
+    let accepts = |func: &FunctionDef| {
+        let bindable: Vec<_> = func.params.iter().filter(|p| p.name != "self").collect();
+        bindable.len() >= 3 || bindable.iter().any(|p| p.variadic)
+    };
+    if let Some(class_def) = crate::interpreter::resolve_class_for_receiver(classes, class, fields) {
+        if let Some(func) = class_def.methods.iter().find(|m| m.name == METHOD_MISSING) {
+            return accepts(func);
+        }
+    }
+    if let Some(func) = impl_methods.get(class).and_then(|ms| ms.iter().find(|m| m.name == METHOD_MISSING)) {
+        return accepts(func);
+    }
+    if let Some(func) = crate::interpreter::GLOBAL_IMPL_METHODS.with(|cell| {
+        cell.borrow()
+            .get(class)
+            .and_then(|ms| ms.iter().find(|m| m.name == METHOD_MISSING).cloned())
+    }) {
+        return accepts(&func);
+    }
+    if let Some(func) = TRAIT_IMPLS.with(|cell| {
+        cell.borrow().iter().find_map(|((_, type_name), ms)| {
+            if type_name == class {
+                ms.iter().find(|m| m.name == METHOD_MISSING).cloned()
+            } else {
+                None
+            }
+        })
+    }) {
+        return accepts(&func);
+    }
+    if let Some(func) = BLANKET_IMPL_METHODS.with(|cell| {
+        cell.borrow()
+            .values()
+            .find_map(|ms| ms.iter().find(|m| m.name == METHOD_MISSING).cloned())
+    }) {
+        return accepts(&func);
+    }
+    true
+}
+
 /// Try to call method_missing hook on a class/struct object.
 /// Returns Ok(Some(value)) if method_missing found, Ok(None) if not found.
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
@@ -1831,7 +1878,10 @@ pub(crate) fn try_method_missing(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Option<Value>, CompileError> {
-    let mm_args = build_method_missing_args(method, args);
+    let mut mm_args = build_method_missing_args(method, args);
+    if !method_missing_accepts_block(class, fields, classes, impl_methods) {
+        mm_args.truncate(2);
+    }
     find_method_and_exec(
         METHOD_MISSING,
         &mm_args,

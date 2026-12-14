@@ -1,7 +1,7 @@
 //! Built-in call expression lowering (rt_* and print/println family).
 
 use super::lowering_core::{MirLowerResult, MirLowerer};
-use crate::hir::{BinOp, HirExpr, HirType, TypeId};
+use crate::hir::{BinOp, HirExpr, HirExprKind, HirType, TypeId};
 use crate::mir::effects::CallTarget;
 use crate::mir::instructions::{MirInst, UnitOverflowBehavior, VReg};
 
@@ -284,12 +284,40 @@ impl<'a> MirLowerer<'a> {
         })())
     }
 
+    /// The enum cast forwards the constructor's word straight to the checked
+    /// reader. Confirm the actual producer and cast before reclaiming its box.
+    fn confirm_explicit_option_temporary(&mut self, operand: &HirExpr, reg: VReg) -> MirLowerResult<Option<VReg>> {
+        if !self.scalar_option_releases {
+            return Ok(None);
+        }
+        let HirExprKind::Cast { expr, target } = &operand.kind else {
+            return Ok(None);
+        };
+        if !matches!(self.type_registry.and_then(|registry| registry.get(*target)),
+            Some(HirType::Enum { name, .. }) if name == "Option")
+            || !(super::returned_struct_free::is_direct_scalar_some(expr)
+                || super::returned_struct_free::is_direct_float_some(expr))
+        {
+            return Ok(None);
+        }
+        self.with_func(|func, block| match func.block_mut(block).unwrap().instructions.as_slice() {
+            [.., MirInst::OptionSome { dest: owner, .. }, MirInst::Cast { dest, source, to_ty, .. }]
+                if *dest == reg && *source == *owner && *to_ty == *target => Some(*owner),
+            _ => None,
+        })
+    }
+
     pub(super) fn lower_builtin_call_expr(
         &mut self,
         name: &str,
         args: &[HirExpr],
         expr_ty: TypeId,
     ) -> MirLowerResult<VReg> {
+        if name == "rt_float_array_numeric_input" && !self.signed_word_lane {
+            return Err(super::lowering_core::MirLowerError::Unsupported(
+                "this target cannot check an erased floating-array input; supply a statically numeric value".into(),
+            ));
+        }
         if let Some(result) = self.lower_min_max_abs(name, args, expr_ty) {
             return result;
         }
@@ -309,7 +337,18 @@ impl<'a> MirLowerer<'a> {
                 let reg = self.lower_expr(arg)?;
                 regs.push(self.box_arg_for_any_param(reg, arg)?);
             }
-            let name = name.to_string();
+            // The runtime matcher sees erased handles. Compare known value
+            // structs like == while MIR still has the field layout. Reuse
+            // the evaluated operands so calls with side effects run once.
+            let mut name = name.to_string();
+            if let ("rt_bdd_expect_eq_rv", [left, right]) = (name.as_str(), args) {
+                if left.ty == right.ty && self.copies_as_value_struct(left.ty) {
+                    if let Some(equal) = self.lower_struct_field_equality(BinOp::Eq, left, regs[0], regs[1])? {
+                        name = "rt_bdd_expect_truthy_rv".to_string();
+                        regs = vec![equal];
+                    }
+                }
+            }
             return self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
@@ -475,6 +514,15 @@ impl<'a> MirLowerer<'a> {
             let arg_reg = self.lower_expr(&args[0]);
             self.defer_accessor_unbox = previous;
             let arg_reg = arg_reg?;
+            let owned_option = if name == "rt_unwrap_or_trap"
+                && (super::returned_struct_free::is_direct_scalar_option_payload(expr_ty)
+                    || matches!(expr_ty, TypeId::F64 | TypeId::F32))
+            {
+                self.confirm_explicit_option_temporary(&args[0], arg_reg)?
+            } else {
+                None
+            };
+            let owner = owned_option.map(|value| self.emit_object_unscoped_answer(value)).transpose()?;
             let raw_result = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
@@ -485,6 +533,12 @@ impl<'a> MirLowerer<'a> {
                 });
                 dest
             })?;
+            if let (Some(value), Some(owner)) = (owned_option, owner) {
+                // Keep empty here — release runs after `raw_result` is unboxed below
+                // because `rt_option_release_local` also frees wide HeapInt/HeapUInt
+                // payloads that `raw_result` still references.
+                let _ = (value, owner);
+            }
 
             // If the expected type is known to be a native int/float, unbox now.
             let needs_int_unbox = matches!(
@@ -501,8 +555,8 @@ impl<'a> MirLowerer<'a> {
             );
             let needs_float_unbox = matches!(expr_ty, TypeId::F32 | TypeId::F64);
 
-            if expr_ty == TypeId::U64 {
-                return self.unbox_u64_runtime_value(raw_result);
+            let unboxed = if expr_ty == TypeId::U64 {
+                self.unbox_u64_runtime_value(raw_result)?
             } else if needs_int_unbox {
                 // FR-DRIVER-0002b: narrow after UnboxInt so the dest VReg gets
                 // stamped with the correct narrow TypeId (U8/U16/U32/I8/I16/I32).
@@ -516,7 +570,7 @@ impl<'a> MirLowerer<'a> {
                     // U64/I64/BOOL: keep i64-typed unboxed VReg unchanged.
                     _ => (0, None),
                 };
-                return self.with_func(|func, current_block| {
+                self.with_func(|func, current_block| {
                     let unboxed = func.new_vreg();
                     let narrowed_opt = signed_opt.map(|_| func.new_vreg());
                     let block = func.block_mut(current_block).unwrap();
@@ -537,7 +591,7 @@ impl<'a> MirLowerer<'a> {
                     } else {
                         unboxed
                     }
-                });
+                })?
             } else if expr_ty == TypeId::F64 {
                 // Enum f64 payloads are stored RAW in the enum's 64-bit payload
                 // slot: every construct site (Some/Ok/Err and user-enum
@@ -561,7 +615,7 @@ impl<'a> MirLowerer<'a> {
                 //     use (`coerce_value_to_type`); without this stamp the value
                 //     stays i64 and the `==` compare / return mis-handles it;
                 //   - MIR interpreter: identity.
-                return self.with_func(|func, current_block| {
+                self.with_func(|func, current_block| {
                     let casted = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
                     block.instructions.push(MirInst::Cast {
@@ -571,13 +625,13 @@ impl<'a> MirLowerer<'a> {
                         to_ty: TypeId::F64,
                     });
                     casted
-                });
+                })?
             } else if needs_float_unbox {
                 // F32 enum payloads keep the existing tagged path. Their
                 // construct-side representation (f32 stored via a separate
                 // coercion) is a distinct concern from the f64 precision leak
                 // and is out of scope here.
-                return self.with_func(|func, current_block| {
+                self.with_func(|func, current_block| {
                     let unboxed = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
                     block.instructions.push(MirInst::UnboxFloat {
@@ -585,11 +639,15 @@ impl<'a> MirLowerer<'a> {
                         value: raw_result,
                     });
                     unboxed
-                });
+                })?
             } else {
                 // Strings, arrays, objects are already valid as RuntimeValue pointers
-                return Ok(raw_result);
+                raw_result
+            };
+            if let (Some(value), Some(owner)) = (owned_option, owner) {
+                self.emit_release_if_owner_live(owner, |lowerer| lowerer.emit_option_box_release(value))?;
             }
+            return Ok(unboxed);
         }
 
         // Special handling for join
@@ -632,11 +690,11 @@ impl<'a> MirLowerer<'a> {
             // survives (i64::MAX -> -1, 2^62 -> 0). Same reasoning as the
             // print-arg bypass below; see
             // doc/08_tracking/bug/stress_f02_i64_boxing_truncation_2026-07-17.md.
-            if arg.ty == TypeId::U64 || arg.ty == TypeId::I64 {
-                let raw_fn = if arg.ty == TypeId::U64 {
-                    "rt_raw_u64_to_string"
-                } else {
-                    "rt_raw_i64_to_string"
+            if matches!(arg.ty, TypeId::U64 | TypeId::I64 | TypeId::F32) {
+                let raw_fn = match arg.ty {
+                    TypeId::U64 => "rt_raw_u64_to_string",
+                    TypeId::F32 => "rt_raw_f32_to_string",
+                    _ => "rt_raw_i64_to_string",
                 };
                 return self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
@@ -650,24 +708,27 @@ impl<'a> MirLowerer<'a> {
                 });
             }
 
-            // Flat primitive optional (`i64?`/`f64?`/`bool?`, HirType::Pointer):
-            // render as `Option::Some(v)` / `Option::None` (seed optional
-            // semantics = pure Simple). At this sink the value is already a
-            // TAGGED RuntimeValue (measured: stored 3 arrives as word 24), so
-            // the raw-payload rt_opt_* helpers do not apply. Bug:
-            // doc/08_tracking/bug/parse_family_strips_option_jit_native_2026-08-02.md
-            if let Some(raw_fn) = self.flat_opt_to_string_fn(arg.ty) {
-                let target_name = if raw_fn == "rt_opt_f64_to_string" {
-                    "rt_opt_f64_value_to_string"
-                } else {
-                    "rt_opt_value_to_string"
-                };
+            // Flat primitive optional (`i64?`/`f64?`/`bool?`, HirType::Pointer) or
+            // `Option<f64>`/`Option<f32>`: render as `Option::Some(v)` / `Option::None`.
+            if self.is_f64_optional(arg) {
                 return self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
                     block.instructions.push(MirInst::Call {
                         dest: Some(dest),
-                        target: CallTarget::from_name(target_name),
+                        target: CallTarget::from_name("rt_opt_f64_value_to_string"),
+                        args: vec![arg_reg],
+                    });
+                    dest
+                });
+            }
+            if self.flat_opt_to_string_fn(arg.ty).is_some() {
+                return self.with_func(|func, current_block| {
+                    let dest = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: CallTarget::from_name("rt_opt_value_to_string"),
                         args: vec![arg_reg],
                     });
                     dest
@@ -686,7 +747,7 @@ impl<'a> MirLowerer<'a> {
                     | TypeId::U32
                     | TypeId::U64
             );
-            let needs_float_boxing = matches!(arg.ty, TypeId::F32 | TypeId::F64);
+            let needs_float_boxing = arg.ty == TypeId::F64;
             let needs_bool_boxing = arg.ty == TypeId::BOOL;
 
             return self.with_func(|func, current_block| {
@@ -811,11 +872,12 @@ impl<'a> MirLowerer<'a> {
                 // doc/08_tracking/bug/stress_f02_i64_boxing_truncation_2026-07-17.md).
                 // u64 already routes around this via rt_raw_u64_to_string;
                 // I64 needs the signed counterpart for the same reason.
-                if arg.ty == TypeId::U64 || arg.ty == TypeId::I64 {
-                    let raw_to_string_fn = if arg.ty == TypeId::U64 {
-                        "rt_raw_u64_to_string"
-                    } else {
-                        "rt_raw_i64_to_string"
+                // F32 routes via rt_raw_f32_to_string for shortest f32 digits.
+                if matches!(arg.ty, TypeId::U64 | TypeId::I64 | TypeId::F32) {
+                    let raw_to_string_fn = match arg.ty {
+                        TypeId::U64 => "rt_raw_u64_to_string",
+                        TypeId::F32 => "rt_raw_f32_to_string",
+                        _ => "rt_raw_i64_to_string",
                     };
                     let stringified = self.with_func(|func, current_block| {
                         let stringified = func.new_vreg();
@@ -898,6 +960,21 @@ impl<'a> MirLowerer<'a> {
                         // (confirmed: text? print was clean in every probe).
                     }
                 }
+                if self.is_f64_optional(arg) {
+                    let stringified = self.with_func(|func, current_block| {
+                        let stringified = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::Call {
+                            dest: Some(stringified),
+                            target: CallTarget::from_name("rt_opt_f64_value_to_string"),
+                            args: vec![arg_reg],
+                        });
+                        stringified
+                    })?;
+                    fresh_print_strings.push(stringified);
+                    boxed_arg_regs.push(stringified);
+                    continue;
+                }
                 // I64/U64 are handled above via the raw-to-string bypass (both can
                 // exceed the 61-bit boxed-int range); this list only covers widths
                 // that always fit.
@@ -914,7 +991,7 @@ impl<'a> MirLowerer<'a> {
                     arg.ty,
                     TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32
                 );
-                let needs_float_boxing = matches!(arg.ty, TypeId::F32 | TypeId::F64);
+                let needs_float_boxing = arg.ty == TypeId::F64;
                 let needs_bool_boxing = arg.ty == TypeId::BOOL;
                 if needs_int_boxing || needs_float_boxing || needs_bool_boxing {
                     let boxed = if needs_bool_boxing {
@@ -949,7 +1026,7 @@ impl<'a> MirLowerer<'a> {
                     };
                     boxed_arg_regs.push(boxed);
                 } else {
-                    if super::array_move::is_fresh_string_expr(arg) {
+                    if self.is_owned_fresh_text(arg, arg_reg) {
                         fresh_print_strings.push(arg_reg);
                     }
                     boxed_arg_regs.push(arg_reg);
@@ -1007,7 +1084,15 @@ impl<'a> MirLowerer<'a> {
         {
             args.iter()
                 .zip(arg_regs.iter())
-                .filter_map(|(arg, reg)| super::array_move::is_fresh_string_expr(arg).then_some(*reg))
+                .filter_map(|(arg, reg)| {
+                    // Todo 1125: a fresh-text call result only as a concat
+                    // piece. `rt_value_to_string` returns a string argument
+                    // itself (Rust and C runtimes), so dropping one there
+                    // would free the conversion's result.
+                    (super::array_move::is_fresh_string_expr(arg)
+                        || (name == "rt_string_concat" && self.is_owned_fresh_text(arg, *reg)))
+                    .then_some(*reg)
+                })
                 .collect()
         } else {
             Vec::new()

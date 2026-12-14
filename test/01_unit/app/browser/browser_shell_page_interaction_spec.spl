@@ -1,0 +1,250 @@
+# @cover src/app/browser/interactive_shell.spl 80%
+# @cover src/app/browser/navigation_controller.spl 85%
+# @req REQ-APP-BROWSER-SHELL-001
+"""
+# Simple Browser Shell Page Interaction Spec
+
+**Category:** Browser / Shell
+**Status:** Active
+
+## Purpose and Audience
+
+Executable contract for what a person does inside the page area of the
+interactive shell (`simple browser --open`), driven through the same
+`apply_window_event` entry the real window loop uses:
+
+1. Clicking a text field focuses it, typed text and Backspace edit it, and
+   Enter submits its form, while the page-level shortcuts (Backspace = Back,
+   R = Reload, Escape = close) stay out of the way.
+2. Clicking a submit button submits the form with the edited values.
+3. Back and Forward leave a finished load (Forward available, nothing left
+   to stop).
+4. The shell paints the live session document, not the raw fetched source,
+   and a page that carries a script still scrolls.
+
+Example 3 lets the session request `https://shell.test/site.css` (a reserved
+TLD, so one failed DNS lookup): the queued subresource is what a traversal
+must finish.
+"""
+
+use std.spec.{describe, it, expect, step}
+use common.ui.key_code.{CANON_L, CANON_ENTER, CANON_BACKSPACE, CANON_ESCAPE}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserModifierFlag, BrowserModifiers,
+    BrowserWindowEvent, BrowserWindowEventKind,
+    BrowserBackendPreference, BrowserPoint, BrowserViewportExtent,
+    BrowserCoord, BrowserPixelSize, BrowserKeyCode, BrowserScanCode,
+    BrowserScrollOffset, BrowserMouseButton, BrowserWheelDelta, BrowserPortNumber, BrowserShellConfig
+}
+use app.browser.interactive_shell.{BrowserShellSession}
+use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time,
+    simple_web_layout_hit_test_index
+}
+
+val FORM_URL: text = "https://shell.test/form"
+val FORM_HTML: text = "<html><head><title>Form</title>" +
+    "<link rel=\"stylesheet\" href=\"/site.css\"></head><body>" +
+    "<p><button type=\"button\" id=\"noop\">Noop</button></p>" +
+    "<form action=\"/result\" method=\"get\">" +
+    "<input type=\"hidden\" name=\"h\" value=\"hid\">" +
+    "<p>First: <input type=\"text\" name=\"a\" id=\"a\"></p>" +
+    "<p>Second: <input type=\"text\" name=\"b\" id=\"b\"></p>" +
+    "<p><button type=\"submit\" id=\"send\">Send</button></p>" +
+    "</form></body></html>"
+val RESULT_HTML: text = "<html><head><title>Result</title></head><body><h1>Done</h1></body></html>"
+
+fn _event(kind: BrowserWindowEventKind, pt: BrowserPoint, canon_code: i64, ch: text) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: kind,
+        x: pt.x,
+        y: pt.y,
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: canon_code),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: ch,
+        modifiers: BrowserModifiers.none()
+    )
+
+fn _origin() -> BrowserPoint:
+    BrowserPoint(x: BrowserCoord(value: 0), y: BrowserCoord(value: 0))
+
+fn _click(pt: BrowserPoint) -> BrowserWindowEvent:
+    _event(BrowserWindowEventKind.MouseDown, pt, 0, "")
+
+fn _key(canon_code: i64) -> BrowserWindowEvent:
+    _event(BrowserWindowEventKind.KeyDown, _origin(), canon_code, "")
+
+fn _text(ch: text) -> BrowserWindowEvent:
+    _event(BrowserWindowEventKind.TextInput, _origin(), 0, ch)
+
+fn _focus_address() -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.KeyDown,
+        x: BrowserCoord(value: 0),
+        y: BrowserCoord(value: 0),
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: CANON_L),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: "",
+        modifiers: BrowserModifiers(
+            shift: BrowserModifierFlag.Unset,
+            ctrl: BrowserModifierFlag.Active,
+            alt: BrowserModifierFlag.Unset,
+            meta: BrowserModifierFlag.Unset
+        )
+    )
+
+fn _config() -> BrowserShellConfig:
+    BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: BrowserBackendPreference.Cpu,
+        bookmarks_file: "",
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        open_window: BrowserFlag.Off,
+        ui_access_port: BrowserPortNumber(value: 0),
+        theme_id: "aetheric_dark",
+        reduced_motion: BrowserFlag.Off
+    )
+
+fn _open_form() -> BrowserShellSession:
+    val extent = BrowserViewportExtent(
+        width: BrowserPixelSize(value: 640),
+        height: BrowserPixelSize(value: 480)
+    )
+    var shell = BrowserShellSession.create_headless(_config(), extent).unwrap()
+    shell.controller.session.register_resource(FORM_URL, FORM_HTML)
+    shell.controller.session.register_resource("https://shell.test/result?h=hid&a=&b=hel", RESULT_HTML)
+    shell.controller.session.register_resource("https://shell.test/result?h=hid&a=x&b=", RESULT_HTML)
+    val _ = shell.apply_window_event(_focus_address())
+    val _ = shell.apply_window_event(_text(FORM_URL))
+    val _ = shell.apply_window_event(_key(CANON_ENTER))
+    shell
+
+fn _hit_author_id(shell: BrowserShellSession, target_key: text) -> text:
+    val generation = shell.controller.session.document_generation()
+    match shell.controller.session.route_for_layout_target_key(target_key, generation):
+        Ok(route): shell.controller.session.author_id_for_route(route, generation) ?? ""
+        Err(_): ""
+
+fn _window_point_of(shell: BrowserShellSession, author_id: text) -> BrowserPoint:
+    """Window coordinates of the first page pixel that hits the element with
+    `id="author_id"` (scanned, so the spec does not hard-code layout metrics)."""
+    val cr = shell.current_chrome_layout().content_rect
+    val laid_out = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time(
+        shell.page_html, cr.width.value, cr.height.value, 0, 0,
+        browser_text_input_overlay_empty()
+    )
+    var y: i32 = 2
+    while y < cr.height.value:
+        var x: i32 = 4
+        while x < cr.width.value:
+            if _hit_author_id(shell, simple_web_layout_hit_test_index(laid_out.hit_index, x, y)) == author_id:
+                return BrowserPoint(
+                    x: BrowserCoord(value: cr.x.value + x + 2),
+                    y: BrowserCoord(value: cr.y.value + y + 2)
+                )
+            x = x + 12
+        y = y + 6
+    BrowserPoint(x: BrowserCoord(value: -1), y: BrowserCoord(value: -1))
+
+describe "Interactive shell page interaction":
+    it "edits the clicked text field and submits its form with Enter":
+        var shell = _open_form()
+        val field = _window_point_of(shell, "b")
+        expect(field.x.value >= 0).to_equal(true)
+
+        step("click focuses the second field, not the first")
+        expect(shell.apply_window_event(_click(field)) == BrowserFlag.On).to_equal(true)
+        expect(shell.controller.session.focused_dom_route().is_some()).to_equal(true)
+
+        step("typed text and Backspace edit the field instead of going Back")
+        val _ = shell.apply_window_event(_text("h"))
+        val _ = shell.apply_window_event(_text("e"))
+        val _ = shell.apply_window_event(_text("l"))
+        val _ = shell.apply_window_event(_text("p"))
+        val _ = shell.apply_window_event(_key(CANON_BACKSPACE))
+        expect(shell.controller.session.current_url).to_equal(FORM_URL)
+        expect(shell.page_html.contains("hel")).to_equal(true)
+        expect(shell.page_html.contains("help")).to_equal(false)
+
+        step("Enter submits the form with the hidden and edited values")
+        val _ = shell.apply_window_event(_key(CANON_ENTER))
+        expect(shell.controller.session.current_url).to_equal("https://shell.test/result?h=hid&a=&b=hel")
+        expect(shell.page_html.contains("Done")).to_equal(true)
+
+    it "submits the form from the clicked submit button and keeps Escape inside the field":
+        var shell = _open_form()
+        val _ = shell.apply_window_event(_click(_window_point_of(shell, "a")))
+        val _ = shell.apply_window_event(_text("x"))
+
+        step("Escape leaves the field without closing the window")
+        val _ = shell.apply_window_event(_key(CANON_ESCAPE))
+        expect(shell.should_close == BrowserFlag.Off).to_equal(true)
+        expect(shell.controller.session.focused_dom_route().is_some()).to_equal(false)
+
+        step("a plain button click does not navigate; the submit button does")
+        val _ = shell.apply_window_event(_click(_window_point_of(shell, "noop")))
+        expect(shell.controller.session.current_url).to_equal(FORM_URL)
+        val _ = shell.apply_window_event(_click(_window_point_of(shell, "send")))
+        expect(shell.controller.session.current_url).to_equal("https://shell.test/result?h=hid&a=x&b=")
+
+    it "finishes the load on Back and Forward":
+        var shell = _open_form()
+        val _ = shell.controller.navigate_to("https://shell.test/result?h=hid&a=x&b=")
+        val back = shell.controller.go_back()
+        expect(back.rendered == BrowserFlag.On).to_equal(true)
+        expect(shell.controller.session.current_url).to_equal(FORM_URL)
+        expect(shell.controller.session.can_stop_loading()).to_equal(false)
+        expect(shell.controller.session.can_go_forward()).to_equal(true)
+        val forward = shell.controller.go_forward()
+        expect(forward.rendered == BrowserFlag.On).to_equal(true)
+        expect(shell.controller.session.can_stop_loading()).to_equal(false)
+        expect(shell.controller.session.can_go_back()).to_equal(true)
+
+    it "paints the session document of a scripted page and keeps the scroll offset":
+        val extent = BrowserViewportExtent(
+            width: BrowserPixelSize(value: 320),
+            height: BrowserPixelSize(value: 200)
+        )
+        var shell = BrowserShellSession.create_headless(_config(), extent).unwrap()
+        var rows = ""
+        var i = 0
+        while i < 40:
+            rows = rows + "<p>row {i}</p>"
+            i = i + 1
+        shell.controller.session.register_resource(
+            "https://shell.test/scripted",
+            "<html><head><title>Scripted</title></head><body>" + rows +
+                "<script>var loaded = 1;</script></body></html>"
+        )
+        val _ = shell.apply_window_event(_focus_address())
+        val _ = shell.apply_window_event(_text("https://shell.test/scripted"))
+        val _ = shell.apply_window_event(_key(CANON_ENTER))
+        expect(shell.controller.session.current_url).to_equal("https://shell.test/scripted")
+        expect(shell.page_html.contains("row 39")).to_equal(true)
+
+        step("a scripted page repaints differently once scrolled")
+        val top = shell.render_current_frame()
+        expect(top.pixels.len()).to_equal(320 * 200)
+        expect(top.backend).to_equal("cpu")
+        shell.scroll_y = BrowserScrollOffset(value: 300)
+        shell.compositor.mark_page_dirty()
+        val scrolled = shell.render_current_frame()
+        var differing = 0
+        var px = 0
+        while px < top.pixels.len():
+            if top.pixels[px] != scrolled.pixels[px]:
+                differing = differing + 1
+            px = px + 7
+        expect(differing > 0).to_equal(true)

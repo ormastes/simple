@@ -1,4 +1,6 @@
 # native-build: struct/class with a `static fn new()` crashes (nil-symbol)
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Resolved 2026-07-15 — re-verified 2026-11-25 (see dated note at bottom)
 
 **Severity:** high (loud crash — blocks ALL stdlib collections)

@@ -324,3 +324,88 @@ stays `open`.
   - `test/01_unit/lib/math/field/fe25519_spec.spl`: `23 total, 23 passed, 0 failed`
   - `test/01_unit/lib/engine/signal_spec.spl`: `6 total, 6 passed, 0 failed`
 - Status remains `open`.
+
+## Update 2026-12-11 (Linux x86-64, release/1.0.0 @ ba39f22f819, seed built from this commit)
+
+Re-verified the two non-`std.` stragglers from the 2026-12-08 census through the real runner:
+- `test/01_unit/lib/common/wine_rtl_string_spec.spl` -> `error: runtime: Module "common" does not export 'wine_rtl_string'` (module exists nowhere under `src/`).
+- `test/01_unit/lib/spec/evidence/ui_step_render_spec.spl` -> `error: semantic: Cannot resolve module: common.spec.evidence.ui_step_render` (module exists nowhere under `src/`).
+
+Both specs are for never-written modules, matching this record's premise. They were UNTAGGED, so their file-load failu
+## Update 2026-12-11 (Linux x86-64, subsystem-3 session, seed built from ba39f22f819+merge f368759)
+
+Closed out the last two UNTAGGED specs with missing imports (the 2026-12-08 census
+left exactly these two non-`std.*` cases open):
+
+- `test/01_unit/lib/common/wine_rtl_string_spec.spl` — `use common.wine_rtl_string.{...}`;
+  module absent from all of `src/` (verified `git ls-files src | grep wine_rtl` empty).
+  Runner: `error: runtime: Module "common" does not export 'wine_rtl_string'`.
+- `test/01_unit/lib/spec/evidence/ui_step_render_spec.spl` — `use common.spec.evidence.ui_step_render.{...}`;
+  module absent from all of `src/`. Runner: `Cannot resolve module`.
+
+Both tagged `# @tag:in-development` at line 1 (the convention applied to the other
+28 specs in the 2026-12-08 pass), with a comment naming this record. Verified the
+runner honours the tag: explicit-path run prints "IN-DEVELOPMENT EXPLICIT ... the
+suite would neutralise it". No untagged spec with a missing import remains in the
+census scope; the record stays `open` for the 39 missing `std.*` module paths
+across the 28 already-tagged `@tag:in-development` specs (blocked on re-merge of
+modules set aside in fcbec1c3b62/e9da588ee61 or first implementation).
+
+## 2026-12-13 Wine RTL string bridge
+
+Restored the bounded Wine startup model from 7676f37e14c after its removal
+with the other Wine modules in 2cca0bc59c4. Prefixed private helpers to
+avoid collisions with sibling modules. The catalog still exports the RTL
+string dispatch gate. Reactivated wine_rtl_string_spec.spl and added empty
+and truncated sequence coverage. A direct compiler library probe loaded the
+real imports and evaluated all 29 comparisons from five examples. The
+standalone self-hosted test runner was unavailable. Other imports remain open.
+
+## 2026-12-13 PostgreSQL wire protocol session limits
+
+Restored linux_limits and scalar_limits from the parent of fcbec1c3b62.
+The resource configuration retains the original 8 MiB response limit
+locally because the historical wire encoder is absent. Reactivated
+postgres_mimic_scalar_limits_spec.spl. Direct compiler library evaluation
+loaded the two std imports and passed nine comparisons across five examples,
+including source mutation, invalid buffer size and negative capacity. The
+self-hosted suite was unavailable. Other missing library imports remain open.
+
+## 2026-12-13 UI step projection
+
+Recovered common.spec.evidence.ui_step_render from 56c0324a706 and restored
+the spec to the active suite. The current Markdown renderer splits table
+cells before escaping them, so the projection encodes captured separators
+and line breaks before assembling state rows. Direct compiler library
+evaluation passed 25 comparisons in five examples, including audience
+filtering, then reproduced and fixed the two-comparison delimiter example.
+The self-hosted runner was unavailable. Other library imports remain open.
+
+## PostgreSQL scalar control registry
+
+Recovered the parent-owned registry from 4c1b300a837 at its original
+nogc_async_mut path and returned its spec to the active suite. Invalid
+namespaces previously fell back to namespace 1. They now construct an
+empty registry that cannot issue handles. The public operations remain
+local to the parent. No worker or network integration was added.
+
+Direct compiler-library evaluation resolved the original std import and
+passed the existing 40 comparisons in five examples. The new invalid
+namespace case failed before the correction. All 11 added comparisons
+then passed, including generation reuse in the last valid namespace.
+The full self-hosted suite remains unrun. Other library imports remain open.
+
+## Stage 4 tooling contracts
+
+Recovered nogc_sync_mut.tooling.bootstrap_stage_split from 4c1b300a837
+and reactivated its tooling spec. The restored duplicate check accepted
+both src/app and ./src/app spellings for one source with different
+object paths. The check now compares a shared relative key. Source
+paths also reject empty, dot and parent segments after the optional
+leading ./ prefix.
+
+Direct compiler-library evaluation resolved the tooling and SHA-256
+imports and passed nine historical comparisons in four examples.
+The new alias check failed before the change. All seven additional
+comparisons passed afterward. Full self-hosted suite execution remains
+outstanding. Other missing library imports remain open.

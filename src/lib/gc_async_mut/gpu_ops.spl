@@ -343,6 +343,54 @@ var _exec_local_id_z = 0
 var _exec_block_dim_z = 1
 var _exec_grid_dim_z = 1
 
+var _exec_barrier_phase: i64 = 0
+var _exec_barrier_sync_count: i64 = 0
+var _exec_highest_barrier_step: i64 = 0
+var _exec_phase_queried: bool = false
+
+var _block_shared_i64: [[i64]] = []
+var _block_shared_f64: [[f64]] = []
+var _block_shared_i32: [[i64]] = []
+var _block_shared_f32: [[f32]] = []
+var _thread_shared_i64_cursor: i64 = 0
+var _thread_shared_f64_cursor: i64 = 0
+var _thread_shared_i32_cursor: i64 = 0
+var _thread_shared_f32_cursor: i64 = 0
+
+fn _reset_thread_shared_cursors():
+    _thread_shared_i64_cursor = 0
+    _thread_shared_f64_cursor = 0
+    _thread_shared_i32_cursor = 0
+    _thread_shared_f32_cursor = 0
+
+fn _reset_block_shared():
+    _block_shared_i64 = []
+    _block_shared_f64 = []
+    _block_shared_i32 = []
+    _block_shared_f32 = []
+    _exec_barrier_phase = 0
+    _exec_highest_barrier_step = 0
+    _exec_phase_queried = false
+    _reset_thread_shared_cursors()
+
+fn _reset_exec_dims():
+    _exec_block_id_x = 0
+    _exec_block_id_y = 0
+    _exec_block_id_z = 0
+    _exec_local_id_x = 0
+    _exec_local_id_y = 0
+    _exec_local_id_z = 0
+    _exec_block_dim_x = 1
+    _exec_block_dim_y = 1
+    _exec_block_dim_z = 1
+    _exec_grid_dim_x = 1
+    _exec_grid_dim_y = 1
+    _exec_grid_dim_z = 1
+    _exec_barrier_phase = 0
+    _exec_highest_barrier_step = 0
+    _exec_phase_queried = false
+    _reset_thread_shared_cursors()
+
 fn gpu_block_id_x() -> i64:
     """Block ID in X dimension. PTX: %ctaid.x"""
     _exec_block_id_x
@@ -417,11 +465,27 @@ fn gpu_global_id_z() -> i64:
 
 fn gpu_syncthreads():
     """Synchronize threads within a block. PTX: bar.sync 0"""
-    pass_dn
+    _exec_barrier_sync_count = _exec_barrier_sync_count + 1
 
 fn gpu_barrier():
     """Block-level barrier synchronization."""
-    pass_dn
+    _exec_barrier_sync_count = _exec_barrier_sync_count + 1
+
+fn gpu_barrier_phase() -> i64:
+    """Return current cooperative barrier phase within the active block."""
+    _exec_phase_queried = true
+    _exec_barrier_phase
+
+fn gpu_barrier_step(step: i64) -> bool:
+    """Return true when the active cooperative barrier phase equals `step`."""
+    _exec_phase_queried = true
+    if step > _exec_highest_barrier_step:
+        _exec_highest_barrier_step = step
+    _exec_barrier_phase == step
+
+fn gpu_barrier_sync_count() -> i64:
+    """Return total block barrier synchronization points executed in the last launch."""
+    _exec_barrier_sync_count
 
 fn cpu_kernel_run_1d(total: i64, block_size: i64, kernel: fn()) -> i64:
     """Generic CPU executor (W4.1): run a kernel-shaped function over a 1D
@@ -459,18 +523,27 @@ fn cpu_kernel_run_1d(total: i64, block_size: i64, kernel: fn()) -> i64:
     _exec_grid_dim_x = 1
     executed
 
-# TODO: (gpu) model shared-memory exchange and a real gpu_syncthreads barrier in this
-# executor -- run a block cooperatively instead of one work-item at a time -- so tiled
-# reduction and transpose kernels can be verified without a device.
+fn _run_block_pass(bx: i64, by: i64, bz: i64, pass_fn: fn()):
+    var tz = 0
+    while tz < bz:
+        _exec_local_id_z = tz
+        var ty = 0
+        while ty < by:
+            _exec_local_id_y = ty
+            var tx = 0
+            while tx < bx:
+                _exec_local_id_x = tx
+                _reset_thread_shared_cursors()
+                pass_fn()
+                tx = tx + 1
+            ty = ty + 1
+        tz = tz + 1
+
 fn gpu_launch_emulated(grid: (i64, i64, i64), block: (i64, i64, i64), kernel: fn()) -> i64:
-    """3-D CPU executor: the host meaning of `kernel<<<grid: g, block: b>>>(args)`.
-    Runs `kernel` once per work-item of a grid x block ndrange, serially, with
-    gpu_block_id_{x,y,z} / gpu_local_id_{x,y,z} / gpu_block_dim_* / gpu_grid_dim_*
-    / gpu_global_id_* reflecting the current item -- the same body that lowers
-    to PTX runs unchanged on the host. Serial semantics: shared-memory exchange
-    across threads plus gpu_syncthreads is NOT modelled (syncthreads is a
-    no-op). Returns the number of work-items executed (0 for invalid shapes).
-    Interpreter-mode `<<<>>>` desugars to this function (plan E3)."""
+    """3-D CPU executor with cooperative per-block shared memory and barrier phases.
+    Runs each block cooperatively across phases when `gpu_barrier_step` /
+    `gpu_barrier_phase` is queried, isolating per-block shared memory handles
+    between blocks. Returns the number of work-items executed (0 for invalid shapes)."""
     val (gx, gy, gz) = grid
     val (bx, by, bz) = block
     if gx <= 0 or gy <= 0 or gz <= 0 or bx <= 0 or by <= 0 or bz <= 0:
@@ -481,7 +554,9 @@ fn gpu_launch_emulated(grid: (i64, i64, i64), block: (i64, i64, i64), kernel: fn
     _exec_block_dim_x = bx
     _exec_block_dim_y = by
     _exec_block_dim_z = bz
+    _exec_barrier_sync_count = 0
     var executed = 0
+    val items_per_block = bx * by * bz
     var cz = 0
     while cz < gz:
         _exec_block_id_z = cz
@@ -491,35 +566,61 @@ fn gpu_launch_emulated(grid: (i64, i64, i64), block: (i64, i64, i64), kernel: fn
             var cx = 0
             while cx < gx:
                 _exec_block_id_x = cx
-                var tz = 0
-                while tz < bz:
-                    _exec_local_id_z = tz
-                    var ty = 0
-                    while ty < by:
-                        _exec_local_id_y = ty
-                        var tx = 0
-                        while tx < bx:
-                            _exec_local_id_x = tx
-                            kernel()
-                            executed = executed + 1
-                            tx = tx + 1
-                        ty = ty + 1
-                    tz = tz + 1
+                _reset_block_shared()
+                _run_block_pass(bx, by, bz, kernel)
+                if _exec_phase_queried and _exec_highest_barrier_step > 0:
+                    var phase: i64 = 1
+                    while phase <= _exec_highest_barrier_step and phase <= 64:
+                        _exec_barrier_phase = phase
+                        _run_block_pass(bx, by, bz, kernel)
+                        phase = phase + 1
+                executed = executed + items_per_block
                 cx = cx + 1
             cy = cy + 1
         cz = cz + 1
-    _exec_block_id_x = 0
-    _exec_block_id_y = 0
-    _exec_block_id_z = 0
-    _exec_local_id_x = 0
-    _exec_local_id_y = 0
-    _exec_local_id_z = 0
-    _exec_block_dim_x = 1
-    _exec_block_dim_y = 1
-    _exec_block_dim_z = 1
-    _exec_grid_dim_x = 1
-    _exec_grid_dim_y = 1
-    _exec_grid_dim_z = 1
+    _reset_exec_dims()
+    executed
+
+fn gpu_launch_emulated_phased(grid: (i64, i64, i64), block: (i64, i64, i64), phases: [fn()]) -> i64:
+    """3-D cooperative CPU executor running an explicit sequence of barrier phases per block.
+    Every work-item in a block completes `phases[k]` and crosses the block barrier before
+    `phases[k + 1]` begins, sharing per-block shared memory handles within that block."""
+    val (gx, gy, gz) = grid
+    val (bx, by, bz) = block
+    val num_phases = phases.len().to_i64()
+    if gx <= 0 or gy <= 0 or gz <= 0 or bx <= 0 or by <= 0 or bz <= 0 or num_phases <= 0:
+        return 0
+    _exec_grid_dim_x = gx
+    _exec_grid_dim_y = gy
+    _exec_grid_dim_z = gz
+    _exec_block_dim_x = bx
+    _exec_block_dim_y = by
+    _exec_block_dim_z = bz
+    _exec_barrier_sync_count = 0
+    var executed = 0
+    val items_per_block = bx * by * bz
+    var cz = 0
+    while cz < gz:
+        _exec_block_id_z = cz
+        var cy = 0
+        while cy < gy:
+            _exec_block_id_y = cy
+            var cx = 0
+            while cx < gx:
+                _exec_block_id_x = cx
+                _reset_block_shared()
+                var p_idx: i64 = 0
+                while p_idx < num_phases:
+                    _exec_barrier_phase = p_idx
+                    _run_block_pass(bx, by, bz, phases[p_idx])
+                    if p_idx + 1 < num_phases:
+                        gpu_syncthreads()
+                    p_idx = p_idx + 1
+                executed = executed + items_per_block
+                cx = cx + 1
+            cy = cy + 1
+        cz = cz + 1
+    _reset_exec_dims()
     executed
 
 fn gpu_load_f32(ptr: GpuPtr, index: i64) -> f32:
@@ -579,31 +680,127 @@ fn gpu_store_i32(ptr: GpuPtr, index: i64, value: i64):
     pass_dn
 
 # ============================================================================
-# Shared Memory Stubs (interpreter mode)
+# Shared Memory (per-block host executor model + PTX lowering stubs)
 # ============================================================================
 
-fn gpu_shared_array_f32(size: i64) -> i64:
-    """Allocate shared memory for f32 array. Returns handle."""
+fn gpu_shared_alloc_i64(size: i64) -> i64:
+    """Allocate per-block shared i64 array; sibling threads in a block share handle."""
+    if size <= 0:
+        return -1
+    val handle = _thread_shared_i64_cursor
+    _thread_shared_i64_cursor = _thread_shared_i64_cursor + 1
+    while _block_shared_i64.len() <= handle:
+        _block_shared_i64.push([for _i in 0..size: 0])
+    var slot = _block_shared_i64[handle]
+    while slot.len() < size:
+        slot.push(0)
+    _block_shared_i64[handle] = slot
+    handle
+
+fn gpu_shared_write_i64(shared: i64, index: i64, value: i64):
+    """Store i64 into per-block shared memory."""
+    if shared >= 0 and shared < _block_shared_i64.len():
+        var slot = _block_shared_i64[shared]
+        if index >= 0 and index < slot.len():
+            slot[index] = value
+            _block_shared_i64[shared] = slot
+
+fn gpu_shared_read_i64(shared: i64, index: i64) -> i64:
+    """Load i64 from per-block shared memory."""
+    if shared >= 0 and shared < _block_shared_i64.len():
+        val slot = _block_shared_i64[shared]
+        if index >= 0 and index < slot.len():
+            return slot[index]
     0
 
-fn gpu_shared_store_f32(shared: i64, index: i64, value: f32):
-    """Store f32 into shared memory."""
-    pass_dn
+fn gpu_shared_alloc_f64(size: i64) -> i64:
+    """Allocate per-block shared f64 array; sibling threads in a block share handle."""
+    if size <= 0:
+        return -1
+    val handle = _thread_shared_f64_cursor
+    _thread_shared_f64_cursor = _thread_shared_f64_cursor + 1
+    while _block_shared_f64.len() <= handle:
+        _block_shared_f64.push([for _i in 0..size: 0.0])
+    var slot = _block_shared_f64[handle]
+    while slot.len() < size:
+        slot.push(0.0)
+    _block_shared_f64[handle] = slot
+    handle
 
-fn gpu_shared_load_f32(shared: i64, index: i64) -> f32:
-    """Load f32 from shared memory."""
+fn gpu_shared_write_f64(shared: i64, index: i64, value: f64):
+    """Store f64 into per-block shared memory."""
+    if shared >= 0 and shared < _block_shared_f64.len():
+        var slot = _block_shared_f64[shared]
+        if index >= 0 and index < slot.len():
+            slot[index] = value
+            _block_shared_f64[shared] = slot
+
+fn gpu_shared_read_f64(shared: i64, index: i64) -> f64:
+    """Load f64 from per-block shared memory."""
+    if shared >= 0 and shared < _block_shared_f64.len():
+        val slot = _block_shared_f64[shared]
+        if index >= 0 and index < slot.len():
+            return slot[index]
     0.0
 
+fn gpu_shared_array_f32(size: i64) -> i64:
+    """Allocate shared memory for f32 array. Returns per-block handle."""
+    if size <= 0:
+        return -1
+    val handle = _thread_shared_f32_cursor
+    _thread_shared_f32_cursor = _thread_shared_f32_cursor + 1
+    while _block_shared_f32.len() <= handle:
+        _block_shared_f32.push([for _i in 0..size: 0.0f32])
+    var slot = _block_shared_f32[handle]
+    while slot.len() < size:
+        slot.push(0.0f32)
+    _block_shared_f32[handle] = slot
+    handle
+
+fn gpu_shared_store_f32(shared: i64, index: i64, value: f32):
+    """Store f32 into per-block shared memory."""
+    if shared >= 0 and shared < _block_shared_f32.len():
+        var slot = _block_shared_f32[shared]
+        if index >= 0 and index < slot.len():
+            slot[index] = value
+            _block_shared_f32[shared] = slot
+
+fn gpu_shared_load_f32(shared: i64, index: i64) -> f32:
+    """Load f32 from per-block shared memory."""
+    if shared >= 0 and shared < _block_shared_f32.len():
+        val slot = _block_shared_f32[shared]
+        if index >= 0 and index < slot.len():
+            return slot[index]
+    0.0f32
+
 fn gpu_shared_array_i32(size: i64) -> i64:
-    """Allocate shared memory for i32 array. Returns handle."""
-    0
+    """Allocate shared memory for i32 array. Returns per-block handle."""
+    if size <= 0:
+        return -1
+    val handle = _thread_shared_i32_cursor
+    _thread_shared_i32_cursor = _thread_shared_i32_cursor + 1
+    while _block_shared_i32.len() <= handle:
+        _block_shared_i32.push([for _i in 0..size: 0])
+    var slot = _block_shared_i32[handle]
+    while slot.len() < size:
+        slot.push(0)
+    _block_shared_i32[handle] = slot
+    handle
 
 fn gpu_shared_store_i32(shared: i64, index: i64, value: i64):
-    """Store i32 into shared memory."""
-    pass_dn
+    """Store i32 into per-block shared memory."""
+    if shared >= 0 and shared < _block_shared_i32.len():
+        var slot = _block_shared_i32[shared]
+        if index >= 0 and index < slot.len():
+            slot[index] = value
+            _block_shared_i32[shared] = slot
 
 fn gpu_shared_load_i32(shared: i64, index: i64) -> i64:
-    """Load i32 from shared memory."""
+    """Load i32 from per-block shared memory."""
+    if shared >= 0 and shared < _block_shared_i32.len():
+        val slot = _block_shared_i32[shared]
+        if index >= 0 and index < slot.len():
+            return slot[index]
     0
 
 # ============================================================================
@@ -725,18 +922,20 @@ export gpu_download_i32, gpu_download_i64, gpu_download_f64
 export gpu_alloc_f32, gpu_alloc_i32, gpu_alloc_i64, gpu_alloc_f64
 export gpu_memset_f32, gpu_memset_i32, gpu_copy_f32, gpu_copy_i32, gpu_copy
 export gpu_thread_id_x, gpu_thread_id_y, gpu_thread_id_z
-export cpu_kernel_run_1d
+export cpu_kernel_run_1d, gpu_launch_emulated, gpu_launch_emulated_phased
 export gpu_block_id_x, gpu_block_id_y, gpu_block_id_z
 export gpu_block_dim_x, gpu_block_dim_y, gpu_block_dim_z
 export gpu_grid_dim_x, gpu_grid_dim_y, gpu_grid_dim_z
 export gpu_global_id_x, gpu_global_id_y, gpu_global_id_z
 export gpu_global_size_x, gpu_global_size_y, gpu_global_size_z
 export gpu_local_id_x, gpu_local_id_y, gpu_local_id_z
-export gpu_syncthreads, gpu_barrier, gpu_sync_threads, gpu_shared_memory
+export gpu_syncthreads, gpu_barrier, gpu_barrier_phase, gpu_barrier_step, gpu_barrier_sync_count, gpu_sync_threads, gpu_shared_memory
 export gpu_load_f32, gpu_store_f32, gpu_load_f64, gpu_store_f64
 export gpu_load_i64, gpu_store_i64, gpu_load_i32, gpu_store_i32
 export gpu_atomic_add_i64, gpu_atomic_add_i32, gpu_atomic_add_f32
 export gpu_atomic_min_i64, gpu_atomic_max_i64, gpu_atomic_cas_i64
+export gpu_shared_alloc_i64, gpu_shared_write_i64, gpu_shared_read_i64
+export gpu_shared_alloc_f64, gpu_shared_write_f64, gpu_shared_read_f64
 export gpu_shared_array_f32, gpu_shared_store_f32, gpu_shared_load_f32
 export gpu_shared_array_i32, gpu_shared_store_i32, gpu_shared_load_i32
 export gpu_gemm, gpu_dot, gpu_axpy, gpu_map, gpu_reduce, gpu_scan, gpu_filter, gpu_sort

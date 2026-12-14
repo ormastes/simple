@@ -413,3 +413,9 @@ joins the GUI perf ratchet.
   than vulkan (about 200) and cuda_vulkan (266, uses the Vulkan device glass).
   Follow-up: a CUDA glass kernel (blur + saturate + rounded composite), with
   the CPU twin `engine2d_draw_ir_glass_material_pixels` as the oracle.
+
+## 2026-12-09 Apple M4 Wave 3 Verification (TODOs 409, 610)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`), `libspl_metal.dylib` (`07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), `tmp/w3_metal_native_verify` (`4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`).
+- **TODO 409 (ordered font spans):** Verified natively in `[3a] ordered_font c1=true c3=true sub=true src=device_readback len=6144 nonbg=544 mismatches=0` (`backend_metal.spl` comment updated).
+- **TODO 610 (`MetalBackend3D` `MTLArgumentEncoder` + `MTLBuffer` bind groups):** Fixed `create_storage_buffer`/`create_texture`/`create_texture_ex`/`create_sampler` in `src/lib/gc_async_mut/gpu/engine3d/backend_metal.spl` to allocate positive resource IDs when `metal_dev_handle > 0` instead of short-circuiting on `emu_* == -1`. Verified natively in `[4] engine3d b3_ok=true lid=4 bg_id=5 ab_h=65599 ab_len=24 gpu_val=3405643781 after_destroy=0` (`0xCAFE0005` compute shader readback through encoded argument buffer) and `backend_metal3d_bind_group_spec.spl` (`2/2 PASS` under `simple_test_runner --mode=interpreter`).

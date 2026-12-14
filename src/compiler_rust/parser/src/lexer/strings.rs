@@ -7,12 +7,25 @@ use crate::token::TokenKind;
 /// `string_interp_malformed_brace_warning_to_error_2026-11-09`).
 pub(crate) const BRACE_WARNING_CODE: &str = "W-STR-BRACE-001";
 pub(crate) const BRACE_ESCAPE_HINT: &str = "use `{{` for a literal `{` and `}}` for a literal `}` inside a string";
+/// Advisory for a `{{` / `}}` escape in a plain `"..."` literal. The escape is
+/// the documented way to write one brace, but for literal brace payloads
+/// (JSON/CSS) it silently drops a brace, so steer authors to `r"..."` or
+/// `"""..."""`. Warning only, reported once per literal. Pure-Simple parity:
+/// `core_lexer_note_brace_escape_warning` in
+/// src/compiler/10.frontend/core/lexer_struct.spl.
+pub(crate) const BRACE_ESCAPE_WARNING_CODE: &str = "W-STR-BRACE-002";
 
 impl<'a> super::Lexer<'a> {
     fn warn_brace(&mut self, what: &str) {
         self.brace_warnings.push(format!(
             "{BRACE_WARNING_CODE}: {what} in string literal at line {} column {} is kept as literal text; {BRACE_ESCAPE_HINT}",
             self.line, self.column
+        ));
+    }
+
+    fn warn_brace_escape(&mut self, brace: char, line: usize, column: usize) {
+        self.brace_warnings.push(format!(
+            "{BRACE_ESCAPE_WARNING_CODE}: `{brace}{brace}` brace escape in string literal at line {line} column {column} collapses to a single `{brace}`; for literal brace text (JSON/CSS) use a raw string r\"...\" or a triple-quoted \"\"\"...\"\"\" string"
         ));
     }
 
@@ -40,7 +53,18 @@ impl<'a> super::Lexer<'a> {
             }
             Some('\\') => {
                 self.advance();
+                // ADR-005 char literals spell a unicode escape only as `\u{...}`.
+                // Bare `\uXXXX` / `\u41` is rejected, as the pure-Simple
+                // CoreLexer.scan_char_literal does; process_escape alone (shared
+                // with double-quoted strings) would accept both.
+                let bare_u = self.peek() == Some('u') && self.peek_ahead(1) != Some('{');
                 match self.process_escape(false) {
+                    EscapeResult::Char(_) if bare_u => {
+                        return TokenKind::Error(format!(
+                            "Invalid unicode escape in char literal: write \\u{{...}}; {}",
+                            HINT
+                        ))
+                    }
                     EscapeResult::Char(c) => c,
                     // `\X` is not an escape: it is two scalars, which a char
                     // literal cannot hold (pure-Simple lexer agrees: the
@@ -266,6 +290,8 @@ impl<'a> super::Lexer<'a> {
         // single-brace text and was reverted here.
         let mut current_literal_raw = String::new();
         let mut has_interpolation = false;
+        // W-STR-BRACE-002 is reported once per plain (non-triple) literal.
+        let mut brace_escape_warned = is_triple;
 
         while let Some(ch) = self.peek() {
             if ch == '"' {
@@ -316,9 +342,14 @@ impl<'a> super::Lexer<'a> {
                     return TokenKind::FString(parts);
                 }
             } else if ch == '{' {
+                let (brace_line, brace_column) = (self.line, self.column);
                 self.advance();
                 // Check for escaped {{ -> literal {
                 if self.check('{') {
+                    if !brace_escape_warned {
+                        self.warn_brace_escape('{', brace_line, brace_column);
+                        brace_escape_warned = true;
+                    }
                     self.advance();
                     current_literal.push('{');
                     current_literal_raw.push_str("{{");
@@ -363,6 +394,7 @@ impl<'a> super::Lexer<'a> {
                 let mut expr_failed = false;
                 // True once an unescaped `"` opened a nested string inside the hole.
                 let mut opened_nested_quote = false;
+                let mut direct_double_quote = false;
                 // Track the byte offset of the last top-level ':' for format spec splitting.
                 // A top-level ':' means: brace_depth==1, paren_depth==0, not in a string.
                 let mut last_top_colon: Option<usize> = None;
@@ -378,6 +410,21 @@ impl<'a> super::Lexer<'a> {
                     if c == '\n' && !is_triple {
                         expr_failed = true;
                         break;
+                    }
+                    // In a directly quoted argument the inner lexer owns
+                    // escapes. Copy each pair intact so an escaped quote
+                    // cannot close the argument. Backslash-quoted delimiters
+                    // still need the outer decoding pass below.
+                    if direct_double_quote && c == '\\' {
+                        expr.push(c);
+                        self.advance();
+                        if let Some(next) = self.peek() {
+                            if next != '\n' {
+                                expr.push(next);
+                                self.advance();
+                            }
+                        }
+                        continue;
                     }
                     // Handle escape sequences - translate them for the expression
                     if c == '\\' {
@@ -461,12 +508,14 @@ impl<'a> super::Lexer<'a> {
                         if let Some(quote) = in_string {
                             if quote == c {
                                 in_string = None; // End of string
+                                direct_double_quote = false;
                             }
                         } else if paren_depth == 0 && !is_triple && !Self::nested_string_may_open(&expr) {
                             expr_failed = true;
                             break;
                         } else {
                             in_string = Some(c); // Start of string
+                            direct_double_quote = true;
                             opened_nested_quote = true;
                         }
                         expr.push(c);
@@ -582,9 +631,14 @@ impl<'a> super::Lexer<'a> {
                     }
                 }
             } else if ch == '}' {
+                let (brace_line, brace_column) = (self.line, self.column);
                 self.advance();
                 // Check for escaped }} -> literal }
                 if self.check('}') {
+                    if !brace_escape_warned {
+                        self.warn_brace_escape('}', brace_line, brace_column);
+                        brace_escape_warned = true;
+                    }
                     self.advance();
                     current_literal.push('}');
                     current_literal_raw.push_str("}}");

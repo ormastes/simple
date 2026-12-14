@@ -172,3 +172,26 @@ status lines showing the probe reached `main` with the App Sandbox active and
 the sentinel read **denied** (exit 0 from the script); the three provider
 specs and the generator spec green on the self-hosted `bin/simple`; then the
 first real REQ-NMC-002/003 receipts once the XPC client/service exist.
+
+## 2026-12-09 Apple Silicon (M4) macOS 26.5 Native Live Verification (TODO 362 PASS)
+
+- **Host:** `Darwin Yoons-MacBook-Air.local 25.5.0 Darwin Kernel Version 25.5.0: Mon Apr 27 20:41:26 PDT 2026; root:xnu-12377.121.6~2/RELEASE_ARM64_T8132 arm64`, `macOS 26.5` (`25F71`), Apple M4 (`aarch64-apple-darwin`).
+- **Staged native Mach-O artifacts (`build/bootstrap/macos-sandbox-package/`, core-c-bootstrap):**
+  - `macos_sandbox_worker`: `8185840faf0a5ac2e66e7de24abb6ad8178ca27bb526867d276e3042412bcbef`
+  - `macos_sandbox_host`: `a9f71c25acec9d5ca47ccd359c707f0a62795fbb038b6e631e148ff0ddf13039`
+  - `simple_orchestrator`: `cc470d39b519094902b0cdcae74f27d879e0fcefdc5370f753d7cebb4d3e0d42`
+  - `tmp/sosix_darwin_sandbox_v1_selfcheck`: `d71415befc8d0d88dff168d431bb2171aa0495310c2a5c79eafa67628b106c95` (`23/23` SOSIX Seatbelt canaries -> `SEATBELT_QUALIFIED_V1`)
+- **Pre-verified specs on host:** `executable_preflight_v1_spec.spl` (15/15), `native_sandbox_provider_v1_spec.spl` (12/12), `macos_xpc_bundle/generator_spec.spl` (9/9), `seatbelt_capabilities_v1_spec.spl` (11/11), `darwin_sandbox_v1_spec.spl` (5/5), `macos_seatbelt_session_v1_spec.spl` (3/3), `check-native-macos-simple-container-sandbox.shs` (exit 0).
+- **Live native verification (`tmp/w2_darwin_live_verify_bin`, sha256 `49154ca306c61eda1b3c8f6837bd3f07664cd6677c366cb3d0cfc3702c895878`, `1m9s`, `FAILURES=0`):**
+  - `SECTION_1_C_23_CANARY_LEAF: PASS`
+  - `SECTION_2_PROTOCOL_PROFILE_PROVIDER: PASS`
+  - `SECTION_3_N3_SEATBELT_LIVE: PASS`
+  - `SECTION_4_APPSANDBOX_CROSS_HOST: PASS`: `generate_macos_appsandbox_bundle` + `verify_macos_appsandbox_bundle` + Mach-O `__TEXT` byte-`4096` tamper rejection; `macos_sandbox_host --ipc-client` `DarwinKernelObservedPeer` + HMAC round-trip (`IPC_CLIENT_STATUS=OK`) and `--ipc-serve` cross-UID policy enforcement (`HOST_ERR:accept:local_unix_invalid_argument_or_path_policy`, consistent with single-UID host `local_unix_v1_selfcheck` `separate-UID accept NOT_RUN`); `MacOsNativeSandboxProviderV1.execute_signed_app_sandbox_v1` (`SANDBOX_ACTIVE=1`, `SENTINEL_STATUS=DENIED`, `WORKSPACE_STATUS=OK`, exit `37`, timeout `macos-native-workload-timeout`); `sosix_app_sandbox_run_v1` (exit `37`, timeout `app-sandbox-timeout`, zero `~/Library/Containers/org.simple.appsandbox.*/Data` residue).
+  - `SECTION_5_CARET_SEATBELT_LIVE: PASS` (TODO 1097)
+  - `SECTION_6_ORCH_AGY: PASS` (TODOs 1095, 888 with `simple_orchestrator` + `agy`)
+- **Defects resolved during live macOS qualification:**
+  - `executable_preflight_v1._mac_u32`: replaced `BinaryReader.read_u32` + `.to_i64()` (which miscompiled to `_rt_interp_cstr`) with bounds-checked little-endian `i64` shifts.
+  - `darwin_appsandbox_owner_v1.darwin_appsandbox_cleanup_container_v1`: remove `Data/` before `container_root` and treat SIP-locked `.com.apple.containermanagerd.metadata.plist`-only stubs on macOS 26.5 (`EPERM`) as clean once `Data/` and all other entries are removed.
+  - `worker_main.spl` / `darwin_appsandbox_owner_v1.spl`: use `process_run_bounded` instead of `process_run_bounded_bytes` for workload child launches so timeout markers reach `process_bounded_timed_out`.
+  - Note on `TODO 971`: superseded by `TODO 362` native App Sandbox qualification.
+  - Standalone ABI & Darwin archive verification (`tmp/w2_abi_verify_bin`, sha256 `38a097026e4cf76f96e215be014bcdbbdf9b96a51dece69b1dbd96317bc8b1e7`): `ASYNC_ABI_CHECKS PASS`, `rt_package_host_evidence=aarch64-apple-darwin|aarch64|-|-`, `PLATFORM_ARCHIVE_SELECTION PASS`, `W2_ABI_VERIFY: PASS`.

@@ -1,22 +1,19 @@
 # @tag:in-development
 # @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
 use std.spec.*
-use std.test_runner.test_runner_types.{TestExecutionMode, TestOptions}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner.nogc_async_mut.test_runner_types.{TestExecutionMode, TestOptions}
 use app.test_runner_new.trace_execution_config.{capture_trace_execution_configuration}
 use std.common.traceability.execution_config.{validate_trace_execution_configuration}
 use std.common.traceability.envelope_types_v1.{TraceSeedStateV1, TraceFailFastV1, TraceParallelismV1}
 
 fn _capture_options() -> TestOptions:
-    var options = TestOptions()
-    options.mode = TestExecutionMode.Interpreter
-    options.timeout = 90
-    options.fail_fast = true
-    options.seed = 123
-    options.seed_set = true
+    var options = parse_test_args([
+        "--mode=interpreter", "--timeout=90", "--fail-fast", "--seed=123",
+        "--parallel", "--threads=4", "--no-cache"
+    ])
+    # Keep interpreter mode to exercise capture independently of CLI backend normalization.
     options.native_backend = "llvm"
-    options.parallel = true
-    options.max_workers = 4
-    options.no_cache = true
     options
 
 describe "runner execution configuration capture":
@@ -49,12 +46,25 @@ describe "runner execution configuration capture":
             case Err(reason): fail("capture failed: {reason}")
             case Ok(result):
                 expect(result.configuration.timeout_binding).to_equal("per_file_unresolved")
-                expect(result.configuration.cache_policy).to_equal("unresolved")
+                expect(result.configuration.cache_policy).to_equal("disabled")
+                expect(result.configuration.unresolved_fields.contains("effective_cache_policy")).to_equal(false)
                 expect(result.configuration.unresolved_fields).to_contain("effective_timeout_per_file")
                 expect(result.configuration.unresolved_fields).to_contain("feature_gate_disposition")
                 match validate_trace_execution_configuration(result.configuration):
                     case Ok(_): fail("unresolved options were admitted")
                     case Err(reason): expect(reason).to_contain("timeout")
+
+    it "binds the explicit cache bypass into the configuration identity":
+        var options = _capture_options()
+        expect(options.no_cache).to_equal(true)
+        val paths = ["test/a_spec.spl"]
+        val fresh = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        options.no_cache = false
+        val replayable = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        expect(replayable.configuration.cache_policy).to_equal("unresolved")
+        expect(replayable.configuration.unresolved_fields).to_contain("effective_cache_policy")
+        expect(fresh.configuration_id == replayable.configuration_id).to_equal(false)
+        expect(validate_trace_execution_configuration(fresh.configuration).is_err()).to_equal(true)
 
     it "marks unmodeled active filters as unsupported":
         var options = _capture_options()
@@ -85,3 +95,24 @@ describe "runner execution configuration capture":
             case Ok(result):
                 expect(result.configuration.execution_mode).to_equal("composite:jit(remote(linux))")
                 expect(result.configuration.unsupported_fields).to_contain("composite_execution_mode")
+
+    it "keeps host-capped worker requests unresolved until admission":
+        var options = _capture_options()
+        val paths = ["test/a_spec.spl", "test/b_spec.spl"]
+        val parallel = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        expect(parallel.configuration.worker_count.value).to_equal(4)
+        expect(parallel.configuration.unresolved_fields).to_contain("effective_worker_count")
+        options.sequential = true
+        val serial = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        expect(serial.configuration.worker_count.value).to_equal(1)
+        expect(serial.configuration.unresolved_fields.contains("effective_worker_count")).to_equal(false)
+
+    it "distinguishes checkpoint resume from running the whole inventory":
+        var options = _capture_options()
+        options.sequential = true
+        val paths = ["test/a_spec.spl"]
+        val fresh = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        options.resume = true
+        val resumed = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        expect(resumed.configuration.unsupported_fields).to_contain("checkpoint_resume")
+        expect(fresh.configuration_id == resumed.configuration_id).to_equal(false)

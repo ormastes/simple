@@ -95,7 +95,7 @@ existing process topology; Simple Lab links the manager in-process (no ZMQ, no P
 
 ## 4. Execution semantics per lane
 
-### 4.1 `NotebookExecutor` trait (NEW, `src/lib/nogc_sync_mut/notebook/executor.spl`)
+### 4.1 `NotebookExecutor` trait (NEW, `src/app/notebook/nogc_sync_mut/executor.spl`)
 
 ```
 trait NotebookExecutor:
@@ -262,7 +262,7 @@ even where the lib already has one (defense in depth at the route layer).
   per server (default 8).
 
 ### 8.4 Lane arbitration (boards and GPUs are exclusive resources)
-New `src/lib/nogc_sync_mut/notebook/lane_locks.spl`: file-lock per physical resource key
+New `src/app/notebook/nogc_sync_mut/lane_locks.spl`: file-lock per physical resource key
 (board serial/probe id, CUDA device UUID, Vulkan device index). Second session requesting
 a held lane gets `blocked: lane held by session <id>` — the same wording style the lane
 status specs already use. Locks are also honored by the test runner GPU lanes (shared

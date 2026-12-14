@@ -101,10 +101,14 @@
 #   - Channel handles not automatically closed - must call close() explicitly
 
 # --- SFFI declarations ---
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+
 @unsafe(reason: "raw runtime channel allocation ABI; contract: returned handle is runtime-owned", capabilities: [ffi])
 extern fn rt_channel_new() -> i64
 @unsafe(reason: "raw runtime channel send ABI; contract: one means admitted and zero means rejected", capabilities: [ffi])
 extern fn rt_channel_send<T>(channel_id: i64, value: T) -> i64
+@unsafe(reason: "raw atomic checked channel send ABI; contract: 0 closed/invalid, 1 accepted, 2 full, 3 unsupported transfer", capabilities: [ffi])
+extern fn rt_channel_send_checked<T>(channel_id: i64, value: T) -> i64
 @unsafe(reason: "raw runtime channel nonblocking receive ABI; contract: nil means no admitted message", capabilities: [ffi])
 extern fn rt_channel_try_recv<T>(channel_id: i64) -> T?
 @unsafe(reason: "raw runtime channel blocking receive ABI; contract: nil means closed, timed out, or no admitted message", capabilities: [ffi])
@@ -152,17 +156,26 @@ class Channel:
     # Checked send returning an explicit ChannelSendStatus outcome.
     # @tag:api
     fn try_send_status<T>(value: T) -> ChannelSendStatus:
-        if self.is_closed():
-            return ChannelSendStatus.Closed
+        if is_interpreter_runtime():
+            if self.is_closed():
+                return ChannelSendStatus.Closed
+            val status = unsafe(capabilities: [ffi]):
+                rt_channel_send(self._id, value)
+            if status == 1:
+                return ChannelSendStatus.Accepted
+            if status == 2:
+                return ChannelSendStatus.Full
+            if self.is_closed():
+                return ChannelSendStatus.Closed
+            return ChannelSendStatus.UnsupportedTransfer
         val status = unsafe(capabilities: [ffi]):
-            rt_channel_send(self._id, value)
-        if status == 1:
-            return ChannelSendStatus.Accepted
-        if status == 2:
-            return ChannelSendStatus.Full
-        if self.is_closed():
-            return ChannelSendStatus.Closed
-        ChannelSendStatus.UnsupportedTransfer
+            rt_channel_send_checked(self._id, value)
+        match status:
+            case 0: ChannelSendStatus.Closed
+            case 1: ChannelSendStatus.Accepted
+            case 2: ChannelSendStatus.Full
+            case 3: ChannelSendStatus.UnsupportedTransfer
+            case _: panic("invalid checked channel provider status")
 
     # Non-blocking receive - returns nil if no messages available.
     # Returns the oldest message in queue if present.

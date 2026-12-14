@@ -1,559 +1,529 @@
 #![allow(unnamed_duplicate_typed_args)]
-# Desktop Chrome — Shared system bar + dock rendering
+# Desktop Chrome — Executive Studio System Bar + Floating Glass Dock
 #
-# Pure Simple implementation using CompositorBackend trait.
-# Shared between hosted (winit) and baremetal (QEMU) window managers.
-# Ported from QEMU ARM64 wm_entry.spl glass system bar + dock.
+# Pure Simple freestanding implementation using CompositorBackend trait.
+# Shared between hosted (winit) and baremetal (QEMU x86_64) SimpleOS WM.
+# Follows `doc/07_guide/ui/gui_guide.md` and `doc/07_guide/ui/icon_guide.md`:
+#   - Light & dark theme-aware frosted system bar and dock
+#   - Clean-room 5-layer Studio app icons from `common.ui.app_icon_registry`
+#   - Damped vertical hover lift (-6px, zero parabolic fish-eye wave)
+#   - Zero Dynamic Island notch, zero Apple Finder smiling face
 
-use os.compositor.display_backend.{CompositorBackend}
+use os.compositor.display_backend_core.{CompositorBackend}
 use os.compositor.glass_port.{GlassPortConfig}
-use os.compositor.rendering_primitives.{rounded_rect_aa, gradient_h, filled_circle, superellipse_rect}
+use os.compositor.rendering_primitives.{rounded_rect_aa, rounded_rect_outline_aa, gradient_h, filled_circle, superellipse_rect}
+use os.compositor.text_render.{draw_text_sfnt_sized, draw_text_sfnt_centered, compositor_text_width_px}
 use os.compositor.flex_layout.{FlexItem, flex_fixed, flex_fill, flex_compute, flex_x, flex_w}
 use os.compositor.easing.{bounce_offset}
 use os.compositor.glass_dispatch.{cap_blend_rect, cap_blur_region, cap_gradient_v, cap_read_pixel}
-use common.ui.glass_numeric_tokens.{GLASS_ICON_TERM, GLASS_ICON_FILES, GLASS_ICON_CALC, GLASS_ICON_CLOCK, GLASS_ICON_SETTINGS, GLASS_ICON_BROWSER, GLASS_ICON_EDITOR, GLASS_DARK_ELEVATED, GLASS_DARK_SURFACE}
+use common.ui.app_icon_registry.{AppIconSpec, app_icon_spec_by_id, app_icon_apply_theme_tone}
 
 # ============================================================================
 # Chrome Configuration
 # ============================================================================
 
-val SYSTEM_BAR_HEIGHT: i32 = 28
-val DOCK_HEIGHT: i32 = 58
+val SYSTEM_BAR_HEIGHT: i32 = 30
+val DOCK_HEIGHT: i32 = 60
 val DOCK_ICON_SIZE: i32 = 40
-val DOCK_PILL_SIZE: i32 = 48
-val DOCK_ICON_GAP: i32 = 16
+val DOCK_PILL_SIZE: i32 = 46
+val DOCK_ICON_GAP: i32 = 14
 val DOCK_ICON_PAD: i32 = 4
-val DOCK_CORNER_RADIUS: i32 = 26
-val DOCK_MARGIN_BOTTOM: i32 = 6
+val DOCK_CORNER_RADIUS: i32 = 20
+val DOCK_MARGIN_BOTTOM: i32 = 8
 
-# Icon colors — sourced from common.ui.glass_numeric_tokens (Stitch-aligned).
-# See doc/07_guide/theme/stitch_simple_os_theme.md for the token registry.
-val ICON_TERM: u32     = GLASS_ICON_TERM
-val ICON_FILES: u32    = GLASS_ICON_FILES
-val ICON_CALC: u32     = GLASS_ICON_CALC
-val ICON_CLOCK: u32    = GLASS_ICON_CLOCK
-val ICON_SETTINGS: u32 = GLASS_ICON_SETTINGS
-val ICON_BROWSER: u32  = GLASS_ICON_BROWSER
-val ICON_EDITOR: u32   = GLASS_ICON_EDITOR
+fn _is_light_config(config: GlassPortConfig) -> bool:
+    val r: i32 = ((config.surface_color >> 16) & 0xFFu32).to_i32()
+    val g: i32 = ((config.surface_color >> 8) & 0xFFu32).to_i32()
+    val b: i32 = (config.surface_color & 0xFFu32).to_i32()
+    (r * 299 + g * 587 + b * 114) / 1000 >= 140
+
+fn _rgb24(color: u32) -> u32:
+    color & 0x00FFFFFFu32
 
 # ============================================================================
-# System Bar (top 28px)
+# System Bar (top 30px, light & dark theme-aware frosted chrome)
 # ============================================================================
 
 fn draw_system_bar(backend: CompositorBackend, config: GlassPortConfig, active_win: i32, frame: i32):
-    """Draw the macOS-style system bar at the top of the screen.
-
-    Includes: logo, active app name, menu items (File, Edit, View, Go, Window),
-    search icon, control center, Wi-Fi, battery, volume, clock.
-    All rendered via CompositorBackend for cross-platform use.
-    """
+    """Draw the clean-room SimpleOS Studio system bar at the top of the screen."""
     val sw = backend.width()
     val h = SYSTEM_BAR_HEIGHT
+    val is_light = _is_light_config(config)
 
-    # Glass blur + tint
-    cap_blur_region(backend, 0, 0, sw, h, 24)
-    cap_blur_region(backend, 0, 0, sw, h, 10)
-    cap_blend_rect(backend, 0, 0, sw, h, config.accent_color, 5)
-    cap_blend_rect(backend, 0, 0, sw, h, 0x004080FF, 12)
-    # Rose undertone tint
-    cap_blend_rect(backend, 0, 0, sw, h, 0x00FF6B8A, 3)
+    # Frosted backdrop blur strictly within top bar
+    val blur_r: i32 = if config.blur_radius > 10: 10 else: config.blur_radius.to_i32()
+    if blur_r > 0:
+        cap_blur_region(backend, 0, 0, sw, h, blur_r)
 
-    # Gradient overlay: elevated → surface (sourced from glass_numeric_tokens)
-    val elevated: u32 = GLASS_DARK_ELEVATED
-    val surface: u32 = GLASS_DARK_SURFACE
-    cap_gradient_v(backend, 0, 0, sw, h, elevated, surface)
-    cap_blend_rect(backend, 0, 0, sw, h / 2, 0x00FFFFFF, 8)
-    cap_blend_rect(backend, 0, h / 2, sw, h / 2, 0x00000000, 8)
-    cap_blend_rect(backend, 0, 1, sw, 1, 0x00FFFFFF, 35)
-    cap_blend_rect(backend, 0, 0, sw, 1, 0x00FFFFFF, 30)
+    val bar_bg: u32 = if is_light: 0x00F6FAFFu32 else: 0x00111828u32
+    val bar_alpha: u8 = if is_light: 214u8 else: 212u8
+    cap_blend_rect(backend, 0, 0, sw, h, bar_bg, bar_alpha)
 
-    # Bottom separator
-    cap_blend_rect(backend, 0, h - 1, sw, 1, config.border_color, 38)
-    cap_blend_rect(backend, 0, h - 2, sw, 1, config.accent_color, 15)
+    # 1px top specular catchlight + bottom hairline separator
+    val spec_alpha: u8 = if is_light: 180u8 else: 42u8
+    cap_blend_rect(backend, 0, 0, sw, 1, 0x00FFFFFFu32, spec_alpha)
+    val sep_rgb: u32 = if is_light: 0x000F172Au32 else: 0x0094B8ECu32
+    val sep_alpha: u8 = if is_light: 28u8 else: 38u8
+    cap_blend_rect(backend, 0, h - 1, sw, 1, sep_rgb, sep_alpha)
 
-    # Edge accents
-    cap_blend_rect(backend, 4, 4, 2, h - 8, config.accent_color, 30)
-    cap_blend_rect(backend, sw - 6, 4, 2, h - 8, config.accent2_color, 30)
-
-    # Top-left light catch
-    cap_blend_rect(backend, 4, 2, 20, 15, 0x00FFFFFF, 5)
+    val fg_primary: u32 = if is_light: 0xFF0B1222u32 else: 0xFFF5F8FFu32
+    val fg_secondary: u32 = if is_light: 0xFF3A4760u32 else: 0xFF9AAECEu32
+    val fg_rgb: u32 = _rgb24(fg_primary)
 
     # Flex layout for system bar items
     var items: [FlexItem] = []
-    items = items.push(flex_fixed(28))    # 0: logo
-    items = items.push(flex_fixed(68))    # 1: app name
-    items = items.push(flex_fixed(210))   # 2: menu items
-    items = items.push(flex_fill(1))      # 3: spacer
-    items = items.push(flex_fixed(24))    # 4: search
-    items = items.push(flex_fixed(20))    # 5: control center
-    items = items.push(flex_fixed(32))    # 6: wifi
-    items = items.push(flex_fixed(20))    # 7: volume
-    items = items.push(flex_fixed(60))    # 8: battery
-    items = items.push(flex_fixed(20))    # 9: avatar
-    items = items.push(flex_fixed(80))    # 10: clock
-    items = flex_compute(items, sw - 20, 8)
-    val base_x: i32 = 10
+    items.push(flex_fixed(26))    # 0: SimpleOS Prism emblem
+    items.push(flex_fixed(74))    # 1: SimpleOS brand
+    items.push(flex_fixed(84))    # 2: active app name
+    items.push(flex_fixed(216))   # 3: menu items
+    items.push(flex_fill(1))      # 4: spacer
+    items.push(flex_fixed(22))    # 5: search
+    items.push(flex_fixed(22))    # 6: control center
+    items.push(flex_fixed(26))    # 7: wifi
+    items.push(flex_fixed(20))    # 8: volume
+    items.push(flex_fixed(66))    # 9: battery
+    items.push(flex_fixed(78))    # 10: clock
+    items = flex_compute(items, sw - 24, 8)
+    val base_x: i32 = 12
 
-    # Logo at flex_x(items, 0)
+    # 0. SimpleOS Studio Emblem (clean faceted simpleos_prism diamond mark)
     val logo_x = base_x + flex_x(items, 0)
-    cap_blend_rect(backend, logo_x, 4, 28, 20, config.accent_color, 200)
-    cap_blend_rect(backend, logo_x + 2, 5, 24, 9, 0x00FFFFFF, 40)
-    backend.fill_rect(logo_x + 22, 6, 3, 3, 0x00FFFFFF)
+    val accent_rgb = _rgb24(config.accent_color)
+    rounded_rect_aa(backend, logo_x, 5, 22, 20, accent_rgb, 6, 238u8)
+    cap_blend_rect(backend, logo_x + 4, 6, 14, 1, 0x00FFFFFFu32, 135u8)
+    val cx_em = logo_x + 11
+    val cy_em = 15
+    var dr: i32 = -5
+    while dr <= 5:
+        val ad = if dr < 0: 0 - dr else: dr
+        val hw = 5 - ad
+        val left_a: u8 = if dr <= 0: 250u8 else: 215u8
+        val right_a: u8 = if dr <= 0: 205u8 else: 170u8
+        if hw > 0:
+            cap_blend_rect(backend, cx_em - hw, cy_em + dr, hw, 1, 0x00FFFFFFu32, left_a)
+            cap_blend_rect(backend, cx_em, cy_em + dr, hw, 1, 0x00DCEEFFu32, right_a)
+        else:
+            cap_blend_rect(backend, cx_em, cy_em + dr, 1, 1, 0x00FFFFFFu32, 245u8)
+        dr = dr + 1
+    rounded_rect_outline_aa(backend, logo_x, 5, 22, 20, 6, 0x00FFFFFFu32, if is_light: 90u8 else: 65u8)
 
-    # Active app name at flex_x(items, 1)
-    val name_x = base_x + flex_x(items, 1)
+    # 1. SimpleOS brand + 2. Active app name (clean-room "Files", never "Finder")
+    val brand_x = base_x + flex_x(items, 1)
+    draw_text_sfnt_sized(backend, brand_x, 7, "SimpleOS", fg_primary, 13, false)
+
+    val name_x = base_x + flex_x(items, 2)
     val app_name = if active_win == 0: "Terminal"
-                   else if active_win == 1: "Editor"
-                   else: "Finder"
-    backend.draw_text(name_x, 6, app_name, 0xFFE0E0F0, 0x00000000)
+                   else if active_win == 1: "Showcase"
+                   else if active_win == 2: "Browser"
+                   else if active_win == 3: "Editor"
+                   else: "Files"
+    draw_text_sfnt_sized(backend, name_x, 7, app_name, fg_primary, 13, false)
 
-    # Green running dot
-    _draw_filled_circle(backend, name_x + 68, 10, 4, 0xFF30D158)
+    # 3. Menu items
+    val menu_x = base_x + flex_x(items, 3)
+    draw_text_sfnt_sized(backend, menu_x, 7, "Files", fg_secondary, 13, false)
+    draw_text_sfnt_sized(backend, menu_x + 44, 7, "Edit", fg_secondary, 13, false)
+    draw_text_sfnt_sized(backend, menu_x + 84, 7, "View", fg_secondary, 13, false)
+    draw_text_sfnt_sized(backend, menu_x + 128, 7, "Window", fg_secondary, 13, false)
 
-    # Menu items at flex_x(items, 2)
-    val menu_x = base_x + flex_x(items, 2)
-    cap_blend_rect(backend, menu_x - 2, 5, 38, 18, 0x00FFFFFF, 25)
-    cap_blend_rect(backend, menu_x - 2, 5, 38, 18, config.accent_color, 8)
-    backend.draw_text(menu_x, 6, "File", 0xFFE0E0F0, 0x00000000)
-    cap_blend_rect(backend, menu_x, 19, 34, 1, config.accent_color, 120)
-    cap_blend_rect(backend, menu_x, 20, 34, 1, config.accent_color, 40)
-    backend.draw_text(menu_x + 46, 6, "Edit", 0xFFC8C8D0, 0x00000000)
-    backend.draw_text(menu_x + 90, 6, "View", 0xFFC8C8D0, 0x00000000)
-    backend.draw_text(menu_x + 134, 6, "Go", 0xFFC8C8D0, 0x00000000)
-    backend.draw_text(menu_x + 162, 6, "Window", 0xFFC8C8D0, 0x00000000)
+    # 5. Search icon (integer-snapped ring + handle)
+    val search_x = base_x + flex_x(items, 5)
+    _draw_ring(backend, search_x + 2, 7, 11, 2, fg_primary, 195u8)
+    cap_blend_rect(backend, search_x + 11, 16, 4, 2, fg_rgb, 195u8)
 
-    # Search icon at flex_x(items, 4)
-    val search_x = base_x + flex_x(items, 4)
-    _draw_ring(backend, search_x, 5, 12, 2, 0xFFE0E0F0, 150)
-    cap_blend_rect(backend, search_x + 10, 15, 4, 2, 0x00E0E0F0, 150)
+    # 6. Control Center (2x2 clean grid)
+    val cc_x = base_x + flex_x(items, 6)
+    backend.fill_rect(cc_x + 4, 9, 4, 4, fg_primary)
+    backend.fill_rect(cc_x + 11, 9, 4, 4, fg_primary)
+    backend.fill_rect(cc_x + 4, 16, 4, 4, fg_primary)
+    backend.fill_rect(cc_x + 11, 16, 4, 4, fg_primary)
 
-    # Control center (2×2 grid of small circles)
-    val cc_x = base_x + flex_x(items, 5)
-    _draw_filled_circle(backend, cc_x + 4, 8, 3, 0xFFE0E0F0)
-    _draw_filled_circle(backend, cc_x + 12, 8, 3, 0xFFE0E0F0)
-    _draw_filled_circle(backend, cc_x + 4, 16, 3, 0xFFE0E0F0)
-    _draw_filled_circle(backend, cc_x + 12, 16, 3, 0xFFE0E0F0)
+    # 7. Wi-Fi bars
+    val wifi_x = base_x + flex_x(items, 7)
+    backend.fill_rect(wifi_x + 3, 17, 3, 4, fg_primary)
+    backend.fill_rect(wifi_x + 8, 14, 3, 7, fg_primary)
+    backend.fill_rect(wifi_x + 13, 11, 3, 10, fg_primary)
+    backend.fill_rect(wifi_x + 18, 8, 3, 13, fg_primary)
 
-    # Wi-Fi icon at flex_x(items, 6)
-    val wifi_x = base_x + flex_x(items, 6)
-    _draw_ring(backend, wifi_x, 4, 16, 2, 0xFFE0E0F0, 140)
-    _draw_ring(backend, wifi_x + 3, 7, 10, 2, 0xFFE0E0F0, 160)
-    _draw_filled_circle(backend, wifi_x + 7, 13, 4, 0xFFE0E0F0)
+    # 8. Volume glyph
+    val vol_x = base_x + flex_x(items, 8)
+    backend.fill_rect(vol_x + 2, 12, 4, 6, fg_primary)
+    backend.fill_rect(vol_x + 6, 10, 2, 10, fg_primary)
+    cap_blend_rect(backend, vol_x + 10, 11, 1, 8, fg_rgb, 160u8)
+    cap_blend_rect(backend, vol_x + 13, 9, 1, 12, fg_rgb, 130u8)
 
-    # Volume icon (speaker rect + 2 lines)
-    val vol_x = base_x + flex_x(items, 7)
-    backend.fill_rect(vol_x + 2, 10, 4, 8, 0xFFE0E0F0)
-    backend.fill_rect(vol_x + 6, 8, 2, 12, 0xFFE0E0F0)
-    cap_blend_rect(backend, vol_x + 10, 10, 1, 8, 0x00E0E0F0, 120)
-    cap_blend_rect(backend, vol_x + 13, 8, 1, 12, 0x00E0E0F0, 100)
+    # 9. Battery status
+    val bx = base_x + flex_x(items, 9)
+    cap_blend_rect(backend, bx, 10, 22, 10, fg_rgb, 145u8)
+    cap_blend_rect(backend, bx + 1, 11, 20, 8, bar_bg, 220u8)
+    cap_blend_rect(backend, bx + 2, 12, 16, 6, 0x0016A34Au32, 235u8)
+    cap_blend_rect(backend, bx + 22, 13, 2, 4, fg_rgb, 155u8)
+    draw_text_sfnt_sized(backend, bx + 28, 7, "92%", fg_secondary, 13, false)
 
-    # Battery at flex_x(items, 8)
-    val bx = base_x + flex_x(items, 8)
-    cap_blend_rect(backend, bx, 8, 24, 12, 0x00E0E0F0, 160)
-    cap_blend_rect(backend, bx + 1, 9, 22, 10, 0x00000000, 200)
-    cap_blend_rect(backend, bx + 2, 10, 16, 8, 0x0030D158, 200)
-    cap_blend_rect(backend, bx + 24, 11, 3, 6, 0x00E0E0F0, 100)
-    backend.draw_text(bx + 30, 6, "85%", 0xFFA0A0B0, 0x00000000)
-
-    # User avatar circle
-    val av_x = base_x + flex_x(items, 9)
-    _draw_filled_circle(backend, av_x + 4, 6, 8, config.accent2_color)
-    cap_blend_rect(backend, av_x + 5, 7, 6, 6, 0x00FFFFFF, 200)
-
-    # Clock at flex_x(items, 10) — computed from frame count (~10 fps)
+    # 10. Clock pill
     val clx = base_x + flex_x(items, 10)
-    val clock_bg: u32 = GLASS_DARK_ELEVATED
-    cap_blend_rect(backend, clx, 4, 72, 20, clock_bg, 100)
-    cap_blend_rect(backend, clx - 2, 3, 76, 22, config.accent_color, 8)
     val total_sec = frame / 10
     val hours = (12 + total_sec / 3600) % 12
     val mins = (total_sec / 60) % 60
     val h_str = if hours == 0: "12" else if hours < 10: " {hours}" else: "{hours}"
     val m_str = if mins < 10: "0{mins}" else: "{mins}"
     val time_str = "{h_str}:{m_str} PM"
-    backend.draw_text(clx + 4, 6, time_str, 0xFFE0E0F0, 0x00000000)
-
-    # Notification dot
-    _draw_filled_circle(backend, clx + 66, 2, 5, 0xFFFF3B30)
+    draw_text_sfnt_sized(backend, clx + 2, 7, time_str, fg_primary, 13, false)
 
 # ============================================================================
-# Dock (bottom)
+# Floating Studio Dock (bottom center, damped vertical hover lift, zero fish-eye)
 # ============================================================================
 
-fn _dock_icon_scale(pill: i32, cursor_x: i32, cursor_y: i32, icon_cx: i32, dock_y: i32, dock_h: i32) -> i32:
-    """Compute magnified pill size based on cursor distance to icon center."""
-    val in_zone = cursor_y > dock_y - 30 and cursor_y < dock_y + dock_h + 30
+fn _dock_icon_hover_lift(cursor_x: i32, cursor_y: i32, icon_cx: i32, dock_y: i32, dock_h: i32, pill: i32) -> i32:
+    """Clean-room vertical damped hover lift (-6px for hovered icon only; zero parabolic fish-eye)."""
+    val in_zone = cursor_y >= dock_y - 10 and cursor_y <= dock_y + dock_h + 6
     if not in_zone:
-        return pill
+        return 0
     val dx = cursor_x - icon_cx
     val dist = if dx < 0: 0 - dx else: dx
-    if dist < 40:
-        return pill + 12
-    if dist < 80:
-        return pill + 6
-    pill
+    if dist <= pill / 2:
+        return 6
+    0
 
 fn draw_dock(backend: CompositorBackend, config: GlassPortConfig, active_win: i32, cursor_x: i32, cursor_y: i32, bounce_icon: i32, bounce_progress: i32):
-    """Draw the macOS-style dock at the bottom of the screen.
-
-    Includes: 7 app icons + separator + 2 utility icons + running indicators.
-    Uses pill-shaped icon containers with gradient reflections.
-    bounce_icon: dock icon index to bounce (-1 = none).
-    bounce_progress: 0-100 animation progress.
-    """
+    """Draw the floating frosted glass Studio Dock with clean-room bespoke icons."""
     val sw = backend.width()
     val sh = backend.height()
+    val is_light = _is_light_config(config)
 
-    val num_icons: i32 = 9
     val pill = DOCK_PILL_SIZE
     val gap = DOCK_ICON_GAP
-    val sep_w: i32 = 2
+    val sep_w: i32 = 1
     val sep_gap: i32 = 10
     val pad: i32 = 16
 
     val dock_w = 7 * (pill + gap) + sep_w + sep_gap * 2 + 2 * (pill + gap) - gap + pad * 2
-    val dock_h: i32 = 52
+    val dock_h: i32 = DOCK_HEIGHT
     val dock_x = (sw - dock_w) / 2
     val dock_y = sh - dock_h - DOCK_MARGIN_BOTTOM
 
-    # Glass background
-    cap_blur_region(backend, dock_x, dock_y, dock_w, dock_h, 24)
-    cap_blur_region(backend, dock_x, dock_y, dock_w, dock_h, 12)
-    cap_blend_rect(backend, dock_x, dock_y, dock_w, dock_h, config.accent_color, 6)
-    cap_blend_rect(backend, dock_x, dock_y, dock_w, dock_h, 0x00FFFFFF, 12)
-    cap_blend_rect(backend, dock_x, dock_y, dock_w, dock_h, 0x004080FF, 12)
+    # 2-layer grounded achromatic shadow below dock
+    val sh_alpha1: u8 = if is_light: 26u8 else: 82u8
+    val sh_alpha2: u8 = if is_light: 40u8 else: 110u8
+    rounded_rect_aa(backend, dock_x - 2, dock_y + 4, dock_w + 4, dock_h + 2, 0x00000000u32, DOCK_CORNER_RADIUS, sh_alpha1)
+    cap_blend_rect(backend, dock_x + 12, dock_y + dock_h, dock_w - 24, 3, 0x00000000u32, sh_alpha2)
 
-    # Rounded surface fill
-    rounded_rect_aa(backend, dock_x, dock_y, dock_w, dock_h, config.surface_color, DOCK_CORNER_RADIUS, config.surface_alpha)
+    # Frosted backdrop blur strictly within dock plate
+    val blur_r: i32 = if config.blur_radius > 14: 14 else: config.blur_radius.to_i32()
+    if blur_r > 0:
+        cap_blur_region(backend, dock_x, dock_y, dock_w, dock_h, blur_r)
 
-    # Inner white ring (1px inset from surface)
-    rounded_rect_aa(backend, dock_x + 1, dock_y + 1, dock_w - 2, dock_h - 2, 0x00FFFFFF, DOCK_CORNER_RADIUS - 1, 10)
-    # Light wash (2px inset)
-    cap_blend_rect(backend, dock_x + 2, dock_y + 2, dock_w - 4, dock_h - 4, 0x00FFFFFF, 15)
-    # Pink accent (4px inset)
-    cap_blend_rect(backend, dock_x + 4, dock_y + 4, dock_w - 8, dock_h - 8, 0x00FF6B8A, 3)
-    # Side highlights (3px white strips on left and right)
-    cap_blend_rect(backend, dock_x + 1, dock_y + 8, 3, dock_h - 16, 0x00FFFFFF, 8)
-    cap_blend_rect(backend, dock_x + dock_w - 4, dock_y + 8, 3, dock_h - 16, 0x00FFFFFF, 8)
-    # Fresnel edge glow (brighter at top/bottom edges)
-    cap_blend_rect(backend, dock_x + 8, dock_y + 1, dock_w - 16, 2, 0x00FFFFFF, 12)
-    cap_blend_rect(backend, dock_x + 8, dock_y + dock_h - 3, dock_w - 16, 2, 0x00FFFFFF, 6)
+    val dock_bg: u32 = if is_light: 0x00FFFFFFu32 else: 0x00172138u32
+    val dock_alpha: u8 = if is_light: 218u8 else: 218u8
+    rounded_rect_aa(backend, dock_x, dock_y, dock_w, dock_h, dock_bg, DOCK_CORNER_RADIUS, dock_alpha)
 
-    # Top/bottom highlights
-    cap_blend_rect(backend, dock_x + 8, dock_y + 1, dock_w - 16, 1, 0x00FFFFFF, 35)
-    cap_blend_rect(backend, dock_x + 2, dock_y + 2, dock_w - 4, 1, 0x00FFFFFF, 15)
+    # Crisp continuous 4-corner 1px perimeter border + top specular rim (no Dynamic Island notch!)
+    val border_rgb: u32 = if is_light: 0x000F172Au32 else: 0x00BAD6FFu32
+    val border_alpha: u8 = if is_light: 38u8 else: 56u8
+    rounded_rect_outline_aa(backend, dock_x, dock_y, dock_w, dock_h, DOCK_CORNER_RADIUS, border_rgb, border_alpha)
+    val rim_alpha: u8 = if is_light: 215u8 else: 96u8
+    cap_blend_rect(backend, dock_x + DOCK_CORNER_RADIUS, dock_y + 1, dock_w - DOCK_CORNER_RADIUS * 2, 1, 0x00FFFFFFu32, rim_alpha)
 
-    # Border
-    cap_blend_rect(backend, dock_x, dock_y, dock_w, 1, config.border_color, config.border_alpha)
-    cap_blend_rect(backend, dock_x, dock_y + dock_h - 1, dock_w, 1, config.border_color, config.border_alpha)
-    cap_blend_rect(backend, dock_x, dock_y, 1, dock_h, config.border_color, config.border_alpha)
-    cap_blend_rect(backend, dock_x + dock_w - 1, dock_y, 1, dock_h, config.border_color, config.border_alpha)
-
-    # Dock bottom shadow
-    cap_blend_rect(backend, dock_x + 8, dock_y + dock_h, dock_w - 16, 3, 0x00000000, 25)
-
-    # Top accent gradient stripe (accent -> accent2)
-    gradient_h(backend, dock_x + 20, dock_y + 1, dock_w - 40, 2, config.accent_color, config.accent2_color)
-    # Bottom accent gradient stripe (accent2 -> accent)
-    gradient_h(backend, dock_x + 20, dock_y + dock_h - 3, dock_w - 40, 2, config.accent2_color, config.accent_color)
-
-    # Dynamic Island notch
-    val notch_w: i32 = 80
-    val notch_h: i32 = 6
-    val notch_x = dock_x + (dock_w - notch_w) / 2
-    val notch_y = dock_y - notch_h + 2
-    cap_blend_rect(backend, notch_x + 4, notch_y + 2, notch_w - 8, notch_h, config.surface_color, config.surface_alpha + 30)
-    cap_blend_rect(backend, notch_x + 2, notch_y + 4, notch_w - 4, notch_h - 4, config.surface_color, config.surface_alpha + 30)
-    _draw_filled_circle(backend, notch_x + notch_w / 2 - 14, notch_y + 5, 3, 0xFF0A84FF)
-    _draw_filled_circle(backend, notch_x + notch_w / 2 - 2, notch_y + 5, 3, 0xFF30D158)
-    _draw_filled_circle(backend, notch_x + notch_w / 2 + 10, notch_y + 5, 3, 0xFFBB86FC)
-
-    # Bounce offset for dock icon animation
     val b_off = if bounce_icon >= 0: bounce_offset(bounce_progress) else: 0
-
-    # Draw icons (with hover magnification + bounce)
-    val icon_y = dock_y + 4
+    val icon_y = dock_y + 6
     var ix: i32 = dock_x + pad
 
-    # 1. Terminal (icon index 0)
-    var by = if bounce_icon == 0: 0 - b_off else: 0
-    var mag = _dock_icon_scale(pill, cursor_x, cursor_y, ix + pill / 2, dock_y, dock_h)
-    var mo = (pill - mag) / 2
-    _draw_dock_icon(backend, ix + mo, icon_y + mo + by, mag, ICON_TERM, config)
-    _draw_icon_terminal(backend, ix + mo + DOCK_ICON_PAD, icon_y + mo + by + DOCK_ICON_PAD, mag - DOCK_ICON_PAD * 2)
-    ix = ix + pill + gap
+    val dock_ids = ["terminal", "files", "browser", "ide", "settings", "liquid_showcase", "office", "llm_caret", "trash"]
+    val dock_names = ["Terminal", "Files", "Browser", "IDE", "Settings", "Showcase", "Office", "LLM Caret", "Trash"]
+    val is_aqua = config.blur_radius <= 11
+    val rgb_delta: i64 = if is_aqua: (if is_light: 4 else: -3) else: (if is_light: 6 else: 0)
+    val sat_delta: i64 = if is_aqua: (if is_light: -6 else: -8) else: 0
+    val corner_r: i32 = if is_aqua: 9 else: 11
 
-    # 2. Files (icon index 1)
-    by = if bounce_icon == 1: 0 - b_off else: 0
-    mag = _dock_icon_scale(pill, cursor_x, cursor_y, ix + pill / 2, dock_y, dock_h)
-    mo = (pill - mag) / 2
-    _draw_dock_icon(backend, ix + mo, icon_y + mo + by, mag, ICON_FILES, config)
-    _draw_icon_files(backend, ix + mo + DOCK_ICON_PAD, icon_y + mo + by + DOCK_ICON_PAD, mag - DOCK_ICON_PAD * 2)
-    ix = ix + pill + gap
+    var idx: i32 = 0
+    while idx < 9:
+        if idx == 7:
+            val sep_x = ix - gap + sep_gap
+            cap_blend_rect(backend, sep_x, dock_y + 10, sep_w, dock_h - 20, border_rgb, border_alpha)
+            ix = sep_x + sep_w + sep_gap
 
-    # 3. Calculator (icon index 2)
-    by = if bounce_icon == 2: 0 - b_off else: 0
-    mag = _dock_icon_scale(pill, cursor_x, cursor_y, ix + pill / 2, dock_y, dock_h)
-    mo = (pill - mag) / 2
-    _draw_dock_icon(backend, ix + mo, icon_y + mo + by, mag, ICON_CALC, config)
-    _draw_icon_calc(backend, ix + mo + DOCK_ICON_PAD, icon_y + mo + by + DOCK_ICON_PAD, mag - DOCK_ICON_PAD * 2)
-    ix = ix + pill + gap
+        val by = if bounce_icon == idx: 0 - b_off else: 0
+        val lift = _dock_icon_hover_lift(cursor_x, cursor_y, ix + pill / 2, dock_y, dock_h, pill)
+        val draw_y = icon_y + by - lift
+        val app_id = dock_ids[idx]
+        val spec = app_icon_spec_by_id(app_id)
+        _draw_studio_dock_tile(backend, ix, draw_y, pill, corner_r, spec, rgb_delta, sat_delta, is_light, is_aqua)
+        _draw_studio_compositor_motif(backend, app_id, ix + DOCK_ICON_PAD, draw_y + DOCK_ICON_PAD, pill - DOCK_ICON_PAD * 2, spec)
 
-    # 4. Clock (icon index 3)
-    by = if bounce_icon == 3: 0 - b_off else: 0
-    mag = _dock_icon_scale(pill, cursor_x, cursor_y, ix + pill / 2, dock_y, dock_h)
-    mo = (pill - mag) / 2
-    _draw_dock_icon(backend, ix + mo, icon_y + mo + by, mag, ICON_CLOCK, config)
-    _draw_icon_clock(backend, ix + mo + DOCK_ICON_PAD, icon_y + mo + by + DOCK_ICON_PAD, mag - DOCK_ICON_PAD * 2)
-    ix = ix + pill + gap
+        # Running indicator dot (Terminal=0, Files=1, Browser=2, Showcase=5, or active/hovered)
+        if idx == 0 or idx == 1 or idx == 2 or idx == 5 or idx == active_win or lift > 0:
+            val dot_c: u32 = if idx == active_win: _rgb24(config.accent_color) else: if is_light: 0x00475569u32 else: 0x0094A3B8u32
+            filled_circle(backend, ix + pill / 2, dock_y + dock_h - 4, 2, dot_c, 240u8)
 
-    # 5. Settings (icon index 4)
-    by = if bounce_icon == 4: 0 - b_off else: 0
-    mag = _dock_icon_scale(pill, cursor_x, cursor_y, ix + pill / 2, dock_y, dock_h)
-    mo = (pill - mag) / 2
-    _draw_dock_icon(backend, ix + mo, icon_y + mo + by, mag, ICON_SETTINGS, config)
-    _draw_icon_settings(backend, ix + mo + DOCK_ICON_PAD, icon_y + mo + by + DOCK_ICON_PAD, mag - DOCK_ICON_PAD * 2)
-    ix = ix + pill + gap
+        # Crisp frosted hover tooltip with centered AA SFNT text + 4-corner border
+        if lift > 0:
+            val tip_name = dock_names[idx]
+            val measured_w = compositor_text_width_px(tip_name, 12, false)
+            val tip_w: i32 = if measured_w > 0: measured_w + 20 else: tip_name.len().to_i32() * 7 + 18
+            val tip_x = ix + pill / 2 - tip_w / 2
+            val tip_y = dock_y - 28
+            rounded_rect_aa(backend, tip_x, tip_y, tip_w, 22, dock_bg, 7, 236u8)
+            rounded_rect_outline_aa(backend, tip_x, tip_y, tip_w, 22, 7, border_rgb, border_alpha)
+            val tip_fg: u32 = if is_light: 0xFF0B1222u32 else: 0xFFF5F8FFu32
+            draw_text_sfnt_centered(backend, tip_x, tip_y, tip_w, 22, tip_name, tip_fg, 12, false)
 
-    # 6. Browser (icon index 5)
-    by = if bounce_icon == 5: 0 - b_off else: 0
-    mag = _dock_icon_scale(pill, cursor_x, cursor_y, ix + pill / 2, dock_y, dock_h)
-    mo = (pill - mag) / 2
-    _draw_dock_icon(backend, ix + mo, icon_y + mo + by, mag, ICON_BROWSER, config)
-    _draw_icon_browser(backend, ix + mo + DOCK_ICON_PAD, icon_y + mo + by + DOCK_ICON_PAD, mag - DOCK_ICON_PAD * 2)
-    ix = ix + pill + gap
-
-    # 7. Editor (icon index 6)
-    by = if bounce_icon == 6: 0 - b_off else: 0
-    mag = _dock_icon_scale(pill, cursor_x, cursor_y, ix + pill / 2, dock_y, dock_h)
-    mo = (pill - mag) / 2
-    _draw_dock_icon(backend, ix + mo, icon_y + mo + by, mag, ICON_EDITOR, config)
-    _draw_icon_editor(backend, ix + mo + DOCK_ICON_PAD, icon_y + mo + by + DOCK_ICON_PAD, mag - DOCK_ICON_PAD * 2)
-
-    # Notification badge on Editor icon
-    val badge_x = ix + mo + mag - 8
-    val badge_y = icon_y + mo + by + 2
-    _draw_filled_circle(backend, badge_x, badge_y, 6, 0xFFFF3B30)
-    _draw_filled_circle(backend, badge_x + 2, badge_y + 2, 2, 0xFFFFFFFF)
-
-    # Separator
-    val sep_x = ix + pill + sep_gap
-    cap_blend_rect(backend, sep_x, dock_y + 8, sep_w, dock_h - 16, config.border_color, config.border_alpha)
-    ix = sep_x + sep_w + sep_gap
-
-    # 8. Finder (icon index 7)
-    by = if bounce_icon == 7: 0 - b_off else: 0
-    mag = _dock_icon_scale(pill, cursor_x, cursor_y, ix + pill / 2, dock_y, dock_h)
-    mo = (pill - mag) / 2
-    _draw_dock_icon(backend, ix + mo, icon_y + mo + by, mag, 0x004A90D9, config)
-    _draw_icon_finder(backend, ix + mo + DOCK_ICON_PAD, icon_y + mo + by + DOCK_ICON_PAD, mag - DOCK_ICON_PAD * 2)
-    ix = ix + pill + gap
-
-    # 9. Trash (icon index 8)
-    by = if bounce_icon == 8: 0 - b_off else: 0
-    mag = _dock_icon_scale(pill, cursor_x, cursor_y, ix + pill / 2, dock_y, dock_h)
-    mo = (pill - mag) / 2
-    _draw_dock_icon(backend, ix + mo, icon_y + mo + by, mag, 0x00808080, config)
-    _draw_icon_trash(backend, ix + mo + DOCK_ICON_PAD, icon_y + mo + by + DOCK_ICON_PAD, mag - DOCK_ICON_PAD * 2)
-
-    # Running indicators (dots)
-    val dot_y = dock_y + dock_h - 6
-    val first_dot = dock_x + pad + pill / 2 - 2
-
-    # Running indicators for open apps (Terminal=0, Files=1, Browser=5, Editor=6)
-    _draw_running_dot(backend, first_dot, dot_y, config.accent_color)
-    _draw_running_dot(backend, first_dot + (pill + gap), dot_y, config.accent_color)
-    _draw_running_dot(backend, first_dot + 5 * (pill + gap), dot_y, config.accent_color)
-    _draw_running_dot(backend, first_dot + 6 * (pill + gap), dot_y, config.accent_color)
-
-    # Active window highlight dot (white)
-    val active_dot_x = first_dot + active_win * (pill + gap)
-    _draw_filled_circle(backend, active_dot_x, dot_y, 3, 0xFFFFFFFF)
-
-    # Active app icon glow halo
-    val glow_ix = dock_x + pad + active_win * (pill + gap)
-    cap_blend_rect(backend, glow_ix, icon_y, pill, pill, config.accent_color, 15)
-
-    # Reflection below dock
-    cap_blend_rect(backend, dock_x + 10, dock_y + dock_h + 2, dock_w - 20, 1, config.surface_color, 20)
-    cap_blend_rect(backend, dock_x + 16, dock_y + dock_h + 3, dock_w - 32, 1, config.surface_color, 12)
-    cap_blend_rect(backend, dock_x + 24, dock_y + dock_h + 4, dock_w - 48, 1, config.surface_color, 6)
-
-    # Dock icon tooltips (show app name above hovered icon)
-    val tip_y = dock_y - 24
-    var tip_ix: i32 = dock_x + pad
-    var ti: i32 = 0
-    while ti < 7:
-        val tip_cx = tip_ix + pill / 2
-        val in_zone = cursor_y > dock_y - 30 and cursor_y < dock_y + dock_h + 30
-        val tip_dx = cursor_x - tip_cx
-        val tip_dist = if tip_dx < 0: 0 - tip_dx else: tip_dx
-        if in_zone and tip_dist < 30:
-            var tip_name: text = ""
-            var tip_w: i32 = 80
-            if ti == 0:
-                tip_name = "Terminal"
-                tip_w = 76
-            else if ti == 1:
-                tip_name = "Files"
-                tip_w = 52
-            else if ti == 2:
-                tip_name = "Calculator"
-                tip_w = 92
-            else if ti == 3:
-                tip_name = "Clock"
-                tip_w = 52
-            else if ti == 4:
-                tip_name = "Settings"
-                tip_w = 76
-            else if ti == 5:
-                tip_name = "Browser"
-                tip_w = 68
-            else if ti == 6:
-                tip_name = "Editor"
-                tip_w = 60
-            if tip_w > 0:
-                val tip_x = tip_cx - tip_w / 2
-                # Glass tooltip background
-                cap_blur_region(backend, tip_x, tip_y, tip_w, 20, 8)
-                cap_blend_rect(backend, tip_x, tip_y, tip_w, 20, config.surface_color, config.surface_alpha)
-                # Border
-                cap_blend_rect(backend, tip_x, tip_y, tip_w, 1, config.border_color, config.border_alpha)
-                cap_blend_rect(backend, tip_x, tip_y + 19, tip_w, 1, config.border_color, config.border_alpha)
-                cap_blend_rect(backend, tip_x, tip_y, 1, 20, config.border_color, config.border_alpha)
-                cap_blend_rect(backend, tip_x + tip_w - 1, tip_y, 1, 20, config.border_color, config.border_alpha)
-                # Tooltip text
-                backend.draw_text(tip_x + 6, tip_y + 2, tip_name, 0xFFE0E0F0, 0x00000000)
-        tip_ix = tip_ix + pill + gap
-        ti = ti + 1
+        ix = ix + pill + gap
+        idx = idx + 1
 
 # ============================================================================
-# Dock Icon Helpers
+# 5-Layer Clean-Room Studio Dock Icon Renderer (CompositorBackend)
 # ============================================================================
 
-fn _draw_dock_icon(backend: CompositorBackend, x: i32, y: i32, size: i32, color: u32, config: GlassPortConfig):
-    """Draw a pill-shaped dock icon container with rounded corners."""
-    # Pill background (superellipse, radius=14)
-    superellipse_rect(backend, x, y, size, size, config.surface_color, 14, 60)
-    # Pill border
-    superellipse_rect(backend, x, y, size, size, 0x00FFFFFF, 14, 20)
-    # Top highlight
-    cap_blend_rect(backend, x + 4, y + 1, size - 8, 1, 0x00FFFFFF, 25)
-    # Icon color fill (content area)
-    superellipse_rect(backend, x + 2, y + 2, size - 4, size - 4, color, 12, 200)
-    # Lighter top (3D gradient)
-    cap_blend_rect(backend, x + 4, y + 4, size - 8, size / 3, 0x00FFFFFF, 25)
-    # Darker bottom
-    cap_blend_rect(backend, x + 4, y + size * 2 / 3, size - 8, size / 3 - 4, 0x00000000, 20)
-    # Wallpaper color reflection on icon tops
-    cap_blend_rect(backend, x + 4, y + 4, size - 8, 14, 0x00304060, 8)
-    # Reflection top (white shimmer)
-    cap_blend_rect(backend, x + 4, y + 4, size - 8, 4, 0x00FFFFFF, 10)
-    # Dark shadow below icon
-    cap_blend_rect(backend, x + 4, y + size + 1, size - 8, 3, 0x00000000, 20)
-    # Color reflection below
-    cap_blend_rect(backend, x + 4, y + size + 2, size - 8, 4, color, 22)
+fn _tile_row_inset(rad: i32, dy: i32, is_aqua: bool) -> i32:
+    if rad <= 0 or dy <= 0:
+        return 0
+    if dy >= rad:
+        return rad
+    if not is_aqua:
+        val r2 = rad * rad
+        val r4 = r2 * r2
+        val dy2 = dy * dy
+        val dy4 = dy2 * dy2
+        val rem = r4 - dy4
+        if rem > 0:
+            return rad - _dc_isqrt(_dc_isqrt(rem))
+        return rad
+    val rem2 = rad * rad - dy * dy
+    if rem2 > 0:
+        return rad - _dc_isqrt(rem2)
+    rad
 
-fn _draw_icon_terminal(backend: CompositorBackend, x: i32, y: i32, s: i32):
-    """Draw terminal icon content."""
-    cap_blend_rect(backend, x + 2, y + 2, s - 4, s - 4, 0x001A1A2E, 200)
-    cap_blend_rect(backend, x + 6, y + s / 2, 8, 2, 0x0044FF44, 255)
-    backend.fill_rect(x + 14, y + s / 2 - 2, 2, 6, 0xFF44FF44)
+fn _draw_studio_dock_tile(backend: CompositorBackend, x: i32, y: i32, size: i32, rad: i32, spec: AppIconSpec, rgb_delta: i64, sat_delta: i64, is_light: bool, is_aqua: bool):
+    val top_c = _rgb24(app_icon_apply_theme_tone(spec.grad_top, rgb_delta, sat_delta))
+    val bot_c = _rgb24(app_icon_apply_theme_tone(spec.grad_bot, rgb_delta, sat_delta))
 
-fn _draw_icon_files(backend: CompositorBackend, x: i32, y: i32, s: i32):
-    """Draw files/folder icon content."""
-    cap_blend_rect(backend, x + 2, y + 6, s - 4, s - 8, 0x001E8449, 220)
-    backend.fill_rect(x + 6, y + 12, s - 12, 2, 0xFFFFFFFF)
-    backend.fill_rect(x + 6, y + 16, s - 16, 2, 0xFFFFFFFF)
+    # Layer 1: 3-ring grounded achromatic ambient + contact shadow
+    val sh_outer: u8 = if is_light: 16u8 else: 42u8
+    val sh_mid: u8 = if is_light: 26u8 else: 68u8
+    val sh_core: u8 = if is_light: 40u8 else: 108u8
+    rounded_rect_aa(backend, x - 2, y + 4, size + 4, size + 2, 0x00000000u32, rad + 1, sh_outer)
+    rounded_rect_aa(backend, x - 1, y + 3, size + 2, size + 1, 0x00000000u32, rad, sh_mid)
+    rounded_rect_aa(backend, x, y + 2, size, size, 0x00000000u32, rad, sh_core)
 
-fn _draw_icon_calc(backend: CompositorBackend, x: i32, y: i32, s: i32):
-    """Draw calculator icon content."""
-    cap_blend_rect(backend, x + 2, y + 2, s - 4, 8, 0x00FFFFFF, 120)
-    val bsz: i32 = 7
-    cap_blend_rect(backend, x + 3, y + 13, bsz, bsz, 0x00FFFFFF, 200)
-    cap_blend_rect(backend, x + 11, y + 13, bsz, bsz, 0x00FFFFFF, 200)
-    cap_blend_rect(backend, x + 19, y + 13, bsz, bsz, 0x00FFFFFF, 200)
+    # Layer 2: Continuous per-row vertical Studio plate clipped to squircle (liquid) or satin circle (aqua)
+    val tr: i32 = ((top_c >> 16) & 0xFFu32).to_i32()
+    val tg: i32 = ((top_c >> 8) & 0xFFu32).to_i32()
+    val tb: i32 = (top_c & 0xFFu32).to_i32()
+    val br: i32 = ((bot_c >> 16) & 0xFFu32).to_i32()
+    val bg: i32 = ((bot_c >> 8) & 0xFFu32).to_i32()
+    val bb: i32 = (bot_c & 0xFFu32).to_i32()
+    val denom: i32 = if size > 1: size - 1 else: 1
+    var row: i32 = 0
+    while row < size:
+        var inset: i32 = 0
+        if row < rad:
+            inset = _tile_row_inset(rad, rad - row, is_aqua)
+        elif row >= size - rad:
+            inset = _tile_row_inset(rad, row - (size - rad - 1), is_aqua)
+        val rx = x + inset
+        val rw = size - inset * 2
+        if rw > 0:
+            val cr = tr + ((br - tr) * row) / denom
+            val cg = tg + ((bg - tg) * row) / denom
+            val cb = tb + ((bb - tb) * row) / denom
+            val row_rgb: u32 = ((cr.to_u32() & 0xFFu32) << 16) | ((cg.to_u32() & 0xFFu32) << 8) | (cb.to_u32() & 0xFFu32)
+            cap_blend_rect(backend, rx, y + row, rw, 1, row_rgb, 255u8)
+            if inset > 0:
+                cap_blend_rect(backend, rx - 1, y + row, 1, 1, row_rgb, 96u8)
+                cap_blend_rect(backend, rx + rw, y + row, 1, 1, row_rgb, 96u8)
+        row = row + 1
 
-fn _draw_icon_clock(backend: CompositorBackend, x: i32, y: i32, s: i32):
-    """Draw clock icon content."""
-    _draw_ring(backend, x + 2, y + 2, s - 4, 2, 0xFFFFFFFF, 180)
-    cap_blend_rect(backend, x + s / 2, y + s / 2, 2, 0 - s / 4, 0x00FFFFFF, 200)
-    cap_blend_rect(backend, x + s / 2, y + s / 2, s / 4, 2, 0x00FFFFFF, 200)
+    # Layer 3: Feathered 110-deg top-left studio sheen + crisp 1px top specular catchlight
+    val sheen_rows: i32 = size / 3
+    val sheen_peak: i32 = if is_light: (if is_aqua: 28 else: 46) else: (if is_aqua: 18 else: 30)
+    var sr: i32 = 1
+    while sr < sheen_rows:
+        val inset = if sr < rad: _tile_row_inset(rad, rad - sr, is_aqua) else: 0
+        val fade_a = (sheen_peak * (sheen_rows - sr)) / sheen_rows
+        val sw_row = size - inset * 2 - (sr / 2)
+        if fade_a > 0 and sw_row > 4:
+            cap_blend_rect(backend, x + inset + 1, y + sr, sw_row - 1, 1, 0x00FFFFFFu32, fade_a.to_u8())
+        sr = sr + 1
+    val rim_a: u8 = if is_light: 205u8 else: 78u8
+    cap_blend_rect(backend, x + rad, y + 1, size - rad * 2, 1, 0x00FFFFFFu32, rim_a)
 
-fn _draw_icon_settings(backend: CompositorBackend, x: i32, y: i32, s: i32):
-    """Draw settings gear icon content."""
-    _draw_ring(backend, x + 4, y + 4, s - 8, 3, 0xFFFFFFFF, 160)
-    _draw_filled_circle(backend, x + s / 2 - 3, y + s / 2 - 3, 4, 0xFFFFFFFF)
-    backend.fill_rect(x + s / 2 - 1, y, 2, 4, 0xFFFFFFFF)
-    backend.fill_rect(x + s / 2 - 1, y + s - 4, 2, 4, 0xFFFFFFFF)
-    backend.fill_rect(x, y + s / 2 - 1, 4, 2, 0xFFFFFFFF)
-    backend.fill_rect(x + s - 4, y + s / 2 - 1, 4, 2, 0xFFFFFFFF)
+    # Layer 4: Continuous 4-corner hairline outer border
+    val brd_c: u32 = if is_light: 0x000F172Au32 else: 0x00020617u32
+    val brd_a: u8 = if is_light: 38u8 else: 148u8
+    rounded_rect_outline_aa(backend, x, y, size, size, rad, brd_c, brd_a)
 
-fn _draw_icon_browser(backend: CompositorBackend, x: i32, y: i32, s: i32):
-    """Draw browser globe icon content."""
-    _draw_ring(backend, x + 2, y + 2, s - 4, 2, 0xFFFFFFFF, 180)
-    cap_blend_rect(backend, x + s / 3, y + 2, 1, s - 4, 0x00FFFFFF, 120)
-    cap_blend_rect(backend, x + s * 2 / 3, y + 2, 1, s - 4, 0x00FFFFFF, 120)
+fn _draw_studio_compositor_motif(backend: CompositorBackend, app_id: text, x: i32, y: i32, s: i32, spec: AppIconSpec):
+    val glyph: u32 = spec.glyph
+    val accent: u32 = spec.accent
+    val plate_bot: u32 = spec.grad_bot
+    val acc_rgb: u32 = _rgb24(accent)
+    val gly_rgb: u32 = _rgb24(glyph)
 
-fn _draw_icon_editor(backend: CompositorBackend, x: i32, y: i32, s: i32):
-    """Draw editor icon content."""
-    cap_blend_rect(backend, x + 4, y + 2, s - 8, s - 4, 0x00FFFFFF, 140)
-    backend.fill_rect(x + 8, y + 7, s - 16, 2, 0xFF148F77)
-    backend.fill_rect(x + 8, y + 12, s - 18, 2, 0xFF148F77)
-    backend.fill_rect(x + 8, y + 17, s - 14, 2, 0xFF148F77)
-
-fn _draw_icon_finder(backend: CompositorBackend, x: i32, y: i32, s: i32):
-    """Draw Finder icon (face with eyes)."""
-    cap_blend_rect(backend, x + s / 2, y, s / 2, s, 0x00357ABD, 120)
-    _draw_filled_circle(backend, x + 6, y + 8, 3, 0xFFFFFFFF)
-    _draw_filled_circle(backend, x + 18, y + 8, 3, 0xFFFFFFFF)
-    _draw_filled_circle(backend, x + 7, y + 8, 2, 0xFF000000)
-    _draw_filled_circle(backend, x + 19, y + 8, 2, 0xFF000000)
-    cap_blend_rect(backend, x + 6, y + 18, 18, 6, 0x00FFFFFF, 200)
-
-fn _draw_icon_trash(backend: CompositorBackend, x: i32, y: i32, s: i32):
-    """Draw trash can icon."""
-    cap_blend_rect(backend, x + 4, y + 2, s - 8, 4, 0x00C0C0C0, 255)
-    cap_blend_rect(backend, x + 6, y + 8, s - 12, s - 12, 0x00A0A0A0, 220)
-    cap_blend_rect(backend, x + 10, y + 11, 2, s - 18, 0x00808080, 180)
-    cap_blend_rect(backend, x + 14, y + 11, 2, s - 18, 0x00808080, 180)
-    cap_blend_rect(backend, x + 18, y + 11, 2, s - 18, 0x00808080, 180)
-
-fn _draw_running_dot(backend: CompositorBackend, x: i32, y: i32, color: u32):
-    """Draw a running app indicator dot with outer glow."""
-    # Outer glow
-    filled_circle(backend, x, y, 4, color, 40)
-    # Main dot
-    filled_circle(backend, x, y, 3, color, 220)
+    if app_id == "terminal":
+        # Prompt chevron > + phosphor cursor block
+        backend.fill_rect(x + 5, y + s / 2 - 5, 3, 2, glyph)
+        backend.fill_rect(x + 8, y + s / 2 - 3, 3, 2, glyph)
+        backend.fill_rect(x + 11, y + s / 2 - 1, 3, 2, glyph)
+        backend.fill_rect(x + 8, y + s / 2 + 1, 3, 2, glyph)
+        backend.fill_rect(x + 5, y + s / 2 + 3, 3, 2, glyph)
+        rounded_rect_aa(backend, x + 17, y + s / 2 + 2, 11, 4, acc_rgb, 1, 255u8)
+    elif app_id == "files":
+        # Clean-room Studio File Vault layered folder tab (NO Apple Finder face!)
+        rounded_rect_aa(backend, x + 3, y + 6, s / 2 - 2, 6, acc_rgb, 2, 255u8)
+        rounded_rect_aa(backend, x + 3, y + 9, s - 6, s - 14, acc_rgb, 3, 255u8)
+        rounded_rect_aa(backend, x + 3, y + 13, s - 6, s - 18, gly_rgb, 3, 255u8)
+        rounded_rect_aa(backend, x + s / 3, y + 19, s / 3, 3, _rgb24(plate_bot), 1, 255u8)
+    elif app_id == "browser":
+        # Clean-room Orbital Meridian Globe + 28-deg Tilted Orbital Ring + Cyan Apex Node (NO Safari compass!)
+        val cx = x + s / 2
+        val cy = y + s / 2
+        _draw_ring(backend, x + 4, y + 4, s - 8, 2, glyph, 248u8)
+        cap_blend_rect(backend, x + 6, cy - 1, s - 12, 2, acc_rgb, 200u8)
+        _draw_ring(backend, x + 10, y + 5, s - 20, 2, accent, 175u8)
+        # Tilted 28-deg orbital sweep across globe
+        var st: i32 = -12
+        while st <= 12:
+            val ox = cx + st
+            val oy = cy - (st * 53) / 100
+            cap_blend_rect(backend, ox, oy, 2, 2, gly_rgb, 235u8)
+            st = st + 1
+        filled_circle(backend, cx + 9, cy - 7, 3, acc_rgb, 255u8)
+        filled_circle(backend, cx + 9, cy - 7, 1, 0x00FFFFFFu32, 255u8)
+    elif app_id == "ide":
+        # Clean-room Studio IDE < / > brackets
+        val cy = y + s / 2
+        # Left <
+        backend.fill_rect(x + 11, cy - 6, 3, 2, glyph)
+        backend.fill_rect(x + 8, cy - 4, 3, 2, glyph)
+        backend.fill_rect(x + 5, cy - 1, 3, 2, glyph)
+        backend.fill_rect(x + 8, cy + 2, 3, 2, glyph)
+        backend.fill_rect(x + 11, cy + 4, 3, 2, glyph)
+        # Accent diagonal /
+        var k: i32 = -7
+        while k <= 7:
+            cap_blend_rect(backend, x + s / 2 - (k / 2), cy + k, 2, 2, acc_rgb, 248u8)
+            k = k + 1
+        # Right >
+        backend.fill_rect(x + s - 14, cy - 6, 3, 2, glyph)
+        backend.fill_rect(x + s - 11, cy - 4, 3, 2, glyph)
+        backend.fill_rect(x + s - 8, cy - 1, 3, 2, glyph)
+        backend.fill_rect(x + s - 11, cy + 2, 3, 2, glyph)
+        backend.fill_rect(x + s - 14, cy + 4, 3, 2, glyph)
+    elif app_id == "settings":
+        # Precision 8-tooth studio gear (4 cardinal + 4 diagonal 45-deg teeth)
+        val cx = x + s / 2
+        val cy = y + s / 2
+        _draw_ring(backend, x + 6, y + 6, s - 12, 3, glyph, 248u8)
+        _draw_ring(backend, x + 12, y + 12, s - 24, 2, accent, 245u8)
+        # 4 cardinal teeth
+        backend.fill_rect(cx - 2, y + 2, 4, 5, glyph)
+        backend.fill_rect(cx - 2, y + s - 7, 4, 5, glyph)
+        backend.fill_rect(x + 2, cy - 2, 5, 4, glyph)
+        backend.fill_rect(x + s - 7, cy - 2, 5, 4, glyph)
+        # 4 diagonal 45-deg teeth
+        backend.fill_rect(x + 5, y + 5, 4, 4, glyph)
+        backend.fill_rect(x + s - 9, y + 5, 4, 4, glyph)
+        backend.fill_rect(x + 5, y + s - 9, 4, 4, glyph)
+        backend.fill_rect(x + s - 9, y + s - 9, 4, 4, glyph)
+    elif app_id == "liquid_showcase":
+        # Clean-room overlapping frosted glass prism cards
+        rounded_rect_aa(backend, x + 4, y + 5, s - 14, s - 14, acc_rgb, 5, 225u8)
+        rounded_rect_aa(backend, x + 10, y + 10, s - 14, s - 14, gly_rgb, 5, 245u8)
+        cap_blend_rect(backend, x + 13, y + 12, s - 20, 2, acc_rgb, 210u8)
+        cap_blend_rect(backend, x + 13, y + 17, s - 24, 2, _rgb24(plate_bot), 185u8)
+        cap_blend_rect(backend, x + 13, y + 22, s - 22, 2, _rgb24(plate_bot), 150u8)
+    elif app_id == "office":
+        # Clean-room Studio Office document stack
+        rounded_rect_aa(backend, x + 9, y + 4, s - 14, s - 10, acc_rgb, 3, 210u8)
+        rounded_rect_aa(backend, x + 5, y + 7, s - 14, s - 10, gly_rgb, 3, 250u8)
+        cap_blend_rect(backend, x + 8, y + 13, s - 20, 2, _rgb24(plate_bot), 220u8)
+        cap_blend_rect(backend, x + 8, y + 18, s - 22, 2, _rgb24(plate_bot), 195u8)
+        cap_blend_rect(backend, x + 8, y + 23, s - 24, 2, _rgb24(plate_bot), 170u8)
+    elif app_id == "calculator":
+        backend.fill_rect(x + 5, y + 4, s - 10, 6, glyph)
+        backend.fill_rect(x + 5, y + 13, 6, 6, glyph)
+        backend.fill_rect(x + 13, y + 13, 6, 6, glyph)
+        backend.fill_rect(x + 5, y + 22, 6, 6, glyph)
+        backend.fill_rect(x + 13, y + 22, 6, 6, glyph)
+        backend.fill_rect(x + 22, y + 13, 7, 15, accent)
+    elif app_id == "clock":
+        _draw_ring(backend, x + 4, y + 4, s - 8, 2, glyph, 240u8)
+        backend.fill_rect(x + s / 2 - 1, y + 9, 2, s / 2 - 9, glyph)
+        backend.fill_rect(x + s / 2, y + s / 2 - 1, s / 4, 2, accent)
+        _draw_filled_circle(backend, x + s / 2 - 2, y + s / 2 - 2, 2, accent)
+    elif app_id == "editor":
+        backend.fill_rect(x + 6, y + 3, s - 12, s - 6, glyph)
+        backend.fill_rect(x + 9, y + 8, s - 18, 2, plate_bot)
+        backend.fill_rect(x + 9, y + 13, s - 21, 2, plate_bot)
+        backend.fill_rect(x + 9, y + 18, s - 16, 2, plate_bot)
+        backend.fill_rect(x + s - 12, y + 14, 3, 11, accent)
+    elif app_id == "llm_caret":
+        # Smooth anti-aliased Prism Neural Caret (^) + Cyan Apex + Twin Orbit Nodes (NO Siri orb!)
+        val cx = x + s / 2
+        val apex_y = y + 7
+        var step: i32 = 0
+        while step <= 18:
+            val dx = (step * 11) / 18
+            val py = apex_y + step
+            cap_blend_rect(backend, cx - dx - 2, py, 3, 1, gly_rgb, 250u8)
+            cap_blend_rect(backend, cx - dx - 3, py, 1, 1, gly_rgb, 110u8)
+            cap_blend_rect(backend, cx + dx, py, 3, 1, gly_rgb, 250u8)
+            cap_blend_rect(backend, cx + dx + 3, py, 1, 1, gly_rgb, 110u8)
+            step = step + 1
+        filled_circle(backend, cx, apex_y + 1, 3, acc_rgb, 255u8)
+        filled_circle(backend, x + 7, y + 9, 2, acc_rgb, 235u8)
+        filled_circle(backend, x + s - 7, y + 9, 2, acc_rgb, 235u8)
+    else:
+        # Trash Vault fluted titanium bin
+        rounded_rect_aa(backend, x + 11, y + 4, s - 22, 3, acc_rgb, 1, 255u8)
+        rounded_rect_aa(backend, x + 5, y + 7, s - 10, 3, gly_rgb, 1, 255u8)
+        rounded_rect_aa(backend, x + 7, y + 11, s - 14, s - 15, gly_rgb, 2, 255u8)
+        cap_blend_rect(backend, x + 11, y + 14, 2, s - 21, _rgb24(plate_bot), 210u8)
+        cap_blend_rect(backend, x + s / 2 - 1, y + 14, 2, s - 21, _rgb24(plate_bot), 210u8)
+        cap_blend_rect(backend, x + s - 13, y + 14, 2, s - 21, _rgb24(plate_bot), 210u8)
 
 # ============================================================================
 # Geometry Primitives (shared)
 # ============================================================================
 
+fn _dc_isqrt(n: i32) -> i32:
+    if n <= 0:
+        return 0
+    var x = n
+    var y = (x + 1) / 2
+    while y < x:
+        x = y
+        y = (x + n / x) / 2
+    x
+
 fn _draw_filled_circle(backend: CompositorBackend, cx: i32, cy: i32, r: i32, color: u32):
-    """Draw a filled circle at center (cx+r, cy+r) with radius r."""
+    """Draw a true Euclidean filled circle at top-left (cx, cy) with radius r."""
+    val r2 = r * r
     var dy: i32 = 0
     while dy < r * 2:
         val dist_y = dy - r
-        val abs_dy = if dist_y < 0: 0 - dist_y else: dist_y
-        val hw = r - abs_dy
+        val rem = r2 - dist_y * dist_y
+        val hw = _dc_isqrt(rem)
         if hw > 0:
             backend.fill_rect(cx + r - hw, cy + dy, hw * 2, 1, color)
         dy = dy + 1
 
 fn _draw_ring(backend: CompositorBackend, x: i32, y: i32, size: i32, thickness: i32, color: u32, alpha: u8):
-    """Draw a circle outline (ring)."""
+    """Draw a true Euclidean circle outline (ring)."""
     val r = size / 2
+    val r2 = r * r
+    val inner_r = if r > thickness: r - thickness else: 0
+    val inner_r2 = inner_r * inner_r
+    val rgb = _rgb24(color)
     var dy: i32 = 0
     while dy < size:
         val dist_y = dy - r
-        val abs_dy = if dist_y < 0: 0 - dist_y else: dist_y
-        val hw_outer = r - abs_dy
-        val inner_r = r - thickness
-        val hw_inner = if abs_dy < inner_r: inner_r - abs_dy else: 0
+        val dy2 = dist_y * dist_y
+        val hw_outer = _dc_isqrt(r2 - dy2)
+        val hw_inner = if dy2 < inner_r2: _dc_isqrt(inner_r2 - dy2) else: 0
         if hw_outer > 0:
             val left_w = hw_outer - hw_inner
             if left_w > 0:
-                cap_blend_rect(backend, x + r - hw_outer, y + dy, left_w, 1, color, alpha)
-                cap_blend_rect(backend, x + r + hw_inner, y + dy, left_w, 1, color, alpha)
+                cap_blend_rect(backend, x + r - hw_outer, y + dy, left_w, 1, rgb, alpha)
+                cap_blend_rect(backend, x + r + hw_inner, y + dy, left_w, 1, rgb, alpha)
         dy = dy + 1

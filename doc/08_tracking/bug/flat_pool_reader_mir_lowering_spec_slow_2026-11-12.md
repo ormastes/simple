@@ -33,3 +33,20 @@ printed no totals on this path. `perf` and `gdb` attach are blocked on this host
    other parse-heavy specs to see whether `parse_module_body` has a superlinear term.
 3. Re-measure on the pure-Simple native CLI once one is deployed. Interpreter cost does not
    predict native cost.
+
+## Re-measure + mitigation attempt 2026-12-11 (release/1.0.0 @ ba39f22f819, Linux x86-64, seed built from this commit)
+
+Mitigation #1 (module-level cached `codec_ast`, parse once per spec file instead of
+once per `it`) was attempted and REVERTED: with the cached ParserModule shared
+across probes the spec went 1 passed / 2 failed (was 3/3 with per-probe parse;
+762 s contended run). ParserModule is a self-contained value, so the clobber is in
+mutable lowering/parser state the modules feed (the repo's stale-clobber family),
+not the value itself. Do not retry without isolating that state.
+
+Timing on the current seed (contended with one co-run): >900 s at the 900 s cap on
+the unmodified spec; 2026-11-12 solo measurement was 367 s (3/3 PASS), and the
+2026-12-11 contended re-run of the unmodified shape is consistent with that order.
+The spec still passes standalone; the chunk-timeout risk remains when it shares an
+1800 s chunk. Per the doc, the durable fix is the pure-Simple native CLI
+re-measure (interpreter cost does not predict native cost), owed to the runtime
+lane; this record stays open with the failed-attempt evidence above.

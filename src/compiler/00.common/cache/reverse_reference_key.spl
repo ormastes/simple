@@ -1,6 +1,7 @@
 # Versioned, producer-neutral identity for compiler reverse-reference entries.
 # Registry payloads and mutable indexes remain owned by their existing layers.
 
+use compiler.common.cache.canonical_identity.{canonical_frame_end_v1}
 use std.common.crypto.sha256.{sha256_text}
 
 struct ReverseReferenceKeyV1:
@@ -78,7 +79,7 @@ fn reverse_reference_key_validate_v1(key: ReverseReferenceKeyV1) -> ReverseRefer
 # This is the compiler cache Canon grammar owned by action_key.spl. This common
 # layer cannot depend upward on compiler.driver, so these primitives mirror its
 # F/S/N/Q wire contract. Lengths are Simple text lengths, exactly as canon_str
-# and canon_field define them; substring uses the same units, including UTF-8.
+# and canon_field define them. Decoder cursors and substring offsets are bytes.
 fn reverse_reference_frame_text_v1(value: text) -> text:
     "S" + "{value.len()}" + ":" + value
 
@@ -121,17 +122,19 @@ fn reverse_reference_invalid_nat_token_v1(reason: text) -> ReverseReferenceNatTo
 
 fn reverse_reference_decimal_end_v1(frame: text, start: i64, delimiter: text) -> i64:
     var cursor = start
-    while cursor < frame.len():
-        val ch = frame.substring(cursor, cursor + 1)
-        if ch == delimiter:
+    val stop = delimiter.byte_at(0)
+    val size = frame.byte_len()
+    while cursor < size:
+        val ch = frame.byte_at(cursor)
+        if ch == stop:
             return cursor
-        if ch < "0" or ch > "9":
+        if ch < 48 or ch > 57:
             return -1
         cursor = cursor + 1
     -1
 
 fn reverse_reference_parse_text_token_v1(frame: text, start: i64) -> ReverseReferenceTextTokenV1:
-    if start < 0 or start >= frame.len() or frame.substring(start, start + 1) != "S":
+    if start < 0 or start >= frame.byte_len() or frame.substring(start, start + 1) != "S":
         return reverse_reference_invalid_text_token_v1("invalid-text-token")
     val colon = reverse_reference_decimal_end_v1(frame, start + 1, ":")
     if colon <= start + 1:
@@ -141,13 +144,13 @@ fn reverse_reference_parse_text_token_v1(frame: text, start: i64) -> ReverseRefe
     if length == nil or length! < 0 or "{length!}" != length_text:
         return reverse_reference_invalid_text_token_v1("invalid-text-length")
     val value_start = colon + 1
-    val value_end = value_start + length!
-    if value_end > frame.len():
+    val value_end = canonical_frame_end_v1(frame, value_start, length!)
+    if value_end < 0:
         return reverse_reference_invalid_text_token_v1("truncated-text")
     ReverseReferenceTextTokenV1(true, "ok", frame.substring(value_start, value_end), value_end)
 
 fn reverse_reference_parse_nat_token_v1(frame: text, start: i64) -> ReverseReferenceNatTokenV1:
-    if start < 0 or start >= frame.len() or frame.substring(start, start + 1) != "N":
+    if start < 0 or start >= frame.byte_len() or frame.substring(start, start + 1) != "N":
         return reverse_reference_invalid_nat_token_v1("invalid-schema-token")
     val semi = reverse_reference_decimal_end_v1(frame, start + 1, ";")
     if semi <= start + 1:
@@ -160,23 +163,23 @@ fn reverse_reference_parse_nat_token_v1(frame: text, start: i64) -> ReverseRefer
 
 fn reverse_reference_parse_field_text_v1(frame: text, start: i64, name: text) -> ReverseReferenceTextTokenV1:
     val prefix = "F{name.len()}:" + name
-    val prefix_end = start + prefix.len()
-    if start < 0 or prefix_end > frame.len() or frame.substring(start, prefix_end) != prefix:
+    val prefix_end = start + prefix.byte_len()
+    if start < 0 or prefix_end > frame.byte_len() or frame.substring(start, prefix_end) != prefix:
         return reverse_reference_invalid_text_token_v1("invalid-field-order-or-name")
     reverse_reference_parse_text_token_v1(frame, prefix_end)
 
 fn reverse_reference_parse_field_nat_v1(frame: text, start: i64, name: text) -> ReverseReferenceNatTokenV1:
     val prefix = "F{name.len()}:" + name
-    val prefix_end = start + prefix.len()
-    if start < 0 or prefix_end > frame.len() or frame.substring(start, prefix_end) != prefix:
+    val prefix_end = start + prefix.byte_len()
+    if start < 0 or prefix_end > frame.byte_len() or frame.substring(start, prefix_end) != prefix:
         return reverse_reference_invalid_nat_token_v1("invalid-field-order-or-name")
     reverse_reference_parse_nat_token_v1(frame, prefix_end)
 
 fn reverse_reference_key_decode_v1(frame: text) -> ReverseReferenceKeyDecodeV1:
     val outer = "F31:simple/reverse-reference-key/v1Q7:"
-    if frame.len() < outer.len() or frame.substring(0, outer.len()) != outer:
+    if frame.byte_len() < outer.byte_len() or frame.substring(0, outer.byte_len()) != outer:
         return ReverseReferenceKeyDecodeV1(false, "invalid-domain-or-field-count", nil, "")
-    val registry = reverse_reference_parse_field_text_v1(frame, outer.len(), "registryKind")
+    val registry = reverse_reference_parse_field_text_v1(frame, outer.byte_len(), "registryKind")
     if not registry.valid:
         return ReverseReferenceKeyDecodeV1(false, registry.reason, nil, "")
     val owner = reverse_reference_parse_field_text_v1(frame, registry.next, "ownerGeneration")
@@ -197,7 +200,7 @@ fn reverse_reference_key_decode_v1(frame: text) -> ReverseReferenceKeyDecodeV1:
     val schema = reverse_reference_parse_field_nat_v1(frame, projection_digest.next, "schemaVersion")
     if not schema.valid:
         return ReverseReferenceKeyDecodeV1(false, schema.reason, nil, "")
-    if schema.next != frame.len():
+    if schema.next != frame.byte_len():
         return ReverseReferenceKeyDecodeV1(false, "trailing-data", nil, "")
     val key = ReverseReferenceKeyV1(registry.value, owner.value, root.value, subject.value,
         projection.value, projection_digest.value, schema.value)

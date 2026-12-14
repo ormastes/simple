@@ -2,6 +2,7 @@ use compiler.core.ast.{decl_set_manifest_role_v1, decl_set_manifest_facts_v1, de
 use compiler.frontend.core.region_kinds.{is_metadata_block_kind}
 use compiler.frontend.core.manifest_metadata_v1.{parser_manifest_arch_tokens_with_lines_v1}
 use compiler.core.parser.{parser_lexical_scope_enter, parser_lexical_scope_leave, parser_lexical_bind_value}
+use compiler.core.parser.{parser_warn_bracket_generic}
 # Declaration parsing: fn, extern fn, struct/class, type params, domain blocks.
 use compiler.frontend.core.parser_decls.*
 use compiler.frontend.core._ParserDecls.enum_module_body.{parse_top_level_visibility, parser_record_class_attributes, parser_record_struct_attributes, parser_pending_member_asm_placement, parser_clear_pending_member_attrs_v1}
@@ -15,7 +16,7 @@ use compiler.frontend.core.representation_declarations_v1.{representation_declar
 
 use compiler.core.tokens.{tok_kind_name, keyword_lookup}
 use compiler.core.tokens.{TOK_INT_LIT, TOK_STRING_LIT}
-use compiler.core.tokens.{TOK_IDENT}
+use compiler.core.tokens.{TOK_IDENT, TOK_KW_CONST}
 use compiler.core.tokens.{TOK_KW_FN, TOK_KW_VAL, TOK_KW_VAR}
 use compiler.core.tokens.{TOK_KW_IF, TOK_KW_FOR, TOK_KW_WHILE}
 use compiler.core.tokens.{TOK_KW_STRUCT, TOK_KW_ENUM}
@@ -50,7 +51,7 @@ use compiler.core.ast.{DECL_FN, DECL_EXTERN_FN, DECL_STRUCT, DECL_USE, DECL_EXPO
 use compiler.core.ast.{DECL_VAL, DECL_VAR, DECL_ENUM, DECL_LAZY_VAL}
 use compiler.core.ast.{DECL_CE, decl_ce_block}
 use compiler.core.ast.{decl_fn, decl_extern_fn, decl_struct_def}
-use compiler.core.ast.{decl_set_is_value_type, decl_set_type_params, decl_set_type_param_constraints}
+use compiler.core.ast.{decl_set_is_value_type, decl_set_type_params, decl_set_type_param_constraints, TYPE_PARAM_CONST_MARKER}
 use compiler.core.ast.{decl_set_param_defaults, decl_encode_assoc_type_entry, decl_set_assoc_types}
 use compiler.core.ast.{decl_val_binding, decl_lazy_val_binding, decl_var_binding}
 use compiler.core.ast.{decl_use_import, decl_export_names, decl_enum_def, decl_set_lazy}
@@ -78,7 +79,7 @@ use compiler.core.parser.{parser_parse_type, parser_parse_type_with_union}
 use compiler.core.parser.{parser_fixed_array_elem, parser_fixed_array_size, parser_fixed_array_reset, parser_array_tag_for_elem}
 
 # Import from sibling split modules
-use compiler.frontend.core.parser_expr.{parse_expr, parse_int_text}
+use compiler.frontend.core.parser_expr.{parse_expr, parse_int_text, arrow_scope_enter, arrow_scope_leave, arrow_note_var}
 use compiler.frontend.core.parser_stmts.{parse_block, parse_if_expr, parse_for_expr, parse_while_expr}
 use compiler.frontend.core.parser_identifiers.{declaration_identifier_text}
 
@@ -365,33 +366,48 @@ pub fn parser_record_file_generic_constraint(param_name: text, constraint_types:
     file_generic_constraints[param_name] = constraint_types
     file_generic_constraint_modes[param_name] = mode
 
+# Inline and where bounds share the flat source-text representation. Keep
+# nested commas and associated equalities inside the bound. The AST bridge
+# reparses the captured spelling and diagnoses unsupported type forms.
+fn parser_inline_trait_bound_text(allow_arguments: bool) -> text:
+    val start = lex_token_start_get()
+    val name = par_text_get()
+    parser_advance()
+    if par_kind_get() != TOK_LT and par_kind_get() != TOK_LT_GENERIC:
+        return name
+    if not allow_arguments:
+        parser_error("parameterized inline bounds require a function declaration")
+        return name
+    var depth = 0
+    while true:
+        val kind = par_kind_get()
+        if kind == TOK_LT or kind == TOK_LT_GENERIC:
+            depth = depth + 1
+        elif kind == TOK_GT:
+            depth = depth - 1
+        elif kind == TOK_EOF or kind == TOK_NEWLINE or kind == TOK_COLON:
+            parser_error("unclosed inline trait arguments")
+            return name
+        parser_advance()
+        if depth == 0:
+            break
+    lex_source_slice(start, lex_token_start_get()).trim()
+
 pub fn parse_type_param_constraint_list() -> [text]:
-    # Parses [f32, i32, f64, i64] or [f32, i32, *] constraint list (the
-    # hardware/primitive-set candidate form), OR a bare trait-bound name
-    # (or `+`-joined names) as in `fn f<T: Speaker>` / `fn f<T: A + B>` --
-    # the standard trait-bound syntax used throughout the language
-    # (test/03_system/feature/language/traits_spec.spl,
-    # static_polymorphism_spec.spl). Without this branch, `T: Speaker`
-    # (no brackets) hit the `!= 144` guard below, returned an EMPTY list
-    # having consumed nothing, and left the unconsumed "Speaker>" tokens
-    # to desync the rest of parse_type_params' loop -- confirmed
-    # empirically: `fn announce<T: Speaker>(s: T) -> i64:` derailed into a
-    # cascade of "unexpected token in expression" parser errors starting
-    # at the arg list's closing `)`.
+    parser_constraint_list_v1(false)
+
+fn parser_constraint_list_v1(allow_arguments: bool) -> [text]:
+    # Hardware constraints use a bracketed list. Inline trait bounds use +.
     var types: [text] = []
     if par_kind_get() != 144:
         if par_kind_get() == 6:
-            types.push(par_text_get())
-            parser_advance()
-            while true:
-                if par_kind_get() != 60:
-                    break
+            types.push(parser_inline_trait_bound_text(allow_arguments))
+            while par_kind_get() == TOK_PLUS:
                 parser_advance()
                 if par_kind_get() != 6:
                     parser_error("expected trait bound after +")
                     break
-                types.push(par_text_get())
-                parser_advance()
+                types.push(parser_inline_trait_bound_text(allow_arguments))
         return types
     parser_advance()
     var ci: i64 = 0 - 1
@@ -415,6 +431,9 @@ pub fn parse_type_param_constraint_list() -> [text]:
     types
 
 fn parse_type_params_with_trait_bounds() -> ([text], [[text]]):
+    parse_header_type_params(false)
+
+fn parse_header_type_params(function_header: bool) -> ([text], [[text]]):
     # Parses canonical <T> and deprecated [T] declaration parameters.
     # Returns list of type parameter names (e.g., ["T", "U"])
     # Side effect: populates last_type_param_constraints and last_type_param_modes
@@ -430,6 +449,8 @@ fn parse_type_params_with_trait_bounds() -> ([text], [[text]]):
     if not has_generic:
         return (type_params, trait_rows)
 
+    if has_square:
+        parser_warn_bracket_generic("generic parameters", "")
     parser_advance()
 
     # Parse type parameters with optional inline constraints
@@ -440,6 +461,33 @@ fn parse_type_params_with_trait_bounds() -> ([text], [[text]]):
             if par_kind_get() != 160:
                 break
             parser_advance()
+
+        # Const generic parameter: `const N: usize` (the Rust seed's
+        # GenericParam::Const, parser_helpers.rs). The name joins type_params;
+        # its row carries ONE "#const:<type text>" marker entry (as defaults
+        # carry "=<type text>") -- never a trait bound. No bound or default.
+        if par_kind_get() == TOK_KW_CONST:
+            parser_advance()
+            if par_kind_get() != 6:
+                parser_error("expected const parameter name after 'const'")
+                break
+            val const_name = par_text_get()
+            parser_advance()
+            if par_kind_get() != 161:
+                parser_error("expected ':' and a type after const parameter name")
+                break
+            parser_advance()
+            val const_type_start = lex_token_start_get()
+            parser_parse_type()
+            val const_type_text = lex_source_slice(const_type_start, lex_token_start_get()).trim()
+            if const_type_text == "":
+                parser_error("expected type after ':' in const parameter")
+                break
+            # Name and row are pushed together: every reader indexes the
+            # rows by type-param position.
+            type_params.push(const_name)
+            trait_rows.push([TYPE_PARAM_CONST_MARKER + const_type_text])
+            continue
 
         if par_kind_get() != 6:
             if pi == 0:
@@ -462,7 +510,7 @@ fn parse_type_params_with_trait_bounds() -> ([text], [[text]]):
             parser_advance()
             # Bracket lists are hardware candidate/limit sets, not trait conjunctions.
             val is_trait_bound = is_colon_constraint and par_kind_get() != 144
-            val constraint_types = parse_type_param_constraint_list()
+            val constraint_types = parser_constraint_list_v1(function_header and is_trait_bound)
             if is_trait_bound:
                 trait_bounds = constraint_types
                 if trait_bounds.len() == 0:
@@ -508,6 +556,13 @@ fn parse_type_params_with_trait_bounds() -> ([text], [[text]]):
 
 pub fn parse_type_params() -> [text]:
     val parsed = parse_type_params_with_trait_bounds()
+    # Names-only callers (impl/trait/extern headers) drop the bound rows, so a
+    # `const N: T` marker would vanish and N would become a type parameter.
+    for row in parsed.1:
+        for entry in row:
+            if entry.starts_with(TYPE_PARAM_CONST_MARKER):
+                parser_error("const generic parameters are not supported here")
+                return parsed.0
     parsed.0
 
 fn bitfield_backing_bits_from_name(type_name: text) -> i64:
@@ -711,7 +766,7 @@ fn parse_fn_decl(is_async: i64) -> i64:
     val previous_collection_owner = parser_collection_site_owner_push(fn_name)
 
     # Parse optional type parameters: fn name<T, U>(...)
-    val parsed_type_params = parse_type_params_with_trait_bounds()
+    val parsed_type_params = parse_header_type_params(true)
     val type_params = parsed_type_params.0
     val inline_trait_bounds = parsed_type_params.1
 
@@ -792,6 +847,12 @@ fn parse_fn_decl(is_async: i64) -> i64:
     parser_lexical_scope_enter()
     for parameter_name in param_names:
         parser_lexical_bind_value(parameter_name)
+    # Parameters are bound values for arrow_is_bound (noted as `var`: the
+    # arrow-update val check never covered parameters). Own scope, so they
+    # never outlive this declaration.
+    arrow_scope_enter()
+    for parameter_name in param_names:
+        arrow_note_var(parameter_name)
     var body: [i64] = []
     if par_kind_get() == TOK_COLON:
         parser_advance()
@@ -801,6 +862,7 @@ fn parse_fn_decl(is_async: i64) -> i64:
     elif par_kind_get() == TOK_SEMICOLON:
         parser_advance()
 
+    arrow_scope_leave()
     parser_lexical_scope_leave()
     parser_collection_site_owner_restore(previous_collection_owner)
     # Byte offsets: LexSpan and source slicing are byte-based; the raw lexer

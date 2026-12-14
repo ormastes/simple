@@ -62,7 +62,10 @@ run_build() {
 }
 
 receipt() {
-    grep '^\[NATIVE\] cache:' "$1" | tail -1
+    awk '/^\[NATIVE\] cache:/ { last=$0 } END { print last }' "$1" || {
+        echo "ERROR — nothing was checked (unreadable cache log $1)" >&2
+        exit 2
+    }
 }
 
 # Top-level scope dirs encode `backend=...;...;compiler=<hash>+src<fp>`
@@ -78,7 +81,17 @@ receipt() {
 # Layer 1 (compiler-identity) drifted, most likely a concurrent sibling
 # session editing src/compiler in this shared checkout — WARN, not FAIL.
 top_scope_dir_count() {
-    find "$CACHE_DIR" -mindepth 1 -maxdepth 1 -type d | wc -l
+    # One marker per scope, independent of embedded whitespace or newlines.
+    scopes=$(find "$CACHE_DIR" -mindepth 1 -maxdepth 1 -type d \
+        -exec sh -c 'for scope do printf x; done' sh {} +) || {
+        echo "ERROR — nothing was checked (incomplete cache scope traversal)" >&2
+        exit 2
+    }
+    if [ "${#scopes}" -eq 0 ]; then
+        echo "ERROR — nothing was checked (no cache scopes after build)" >&2
+        exit 2
+    fi
+    echo "${#scopes}"
 }
 
 # --- Build 1: cold. Populates the cache.
@@ -137,7 +150,7 @@ if [ "$warm_hits" -lt 3 ]; then
         fail=1
     fi
 else
-    echo "PASS — unchanged rebuild fully reused the cache: $warm_receipt"
+    echo "PASS — unchanged rebuild fully reused the cache: $warm_receipt ($scope_dir_count scopes checked)"
 fi
 
 # --- Build 3: edit exactly ONE module (mod_b.spl), rebuild.
@@ -182,7 +195,7 @@ esac
 #     investigating on its own.
 # A gate that can never fail is no gate: fail hard on every value but 2.
 if [ "$onefile_hits" -eq 2 ]; then
-    echo "PASS — a one-file BODY-only edit reused exactly 2/3 objects ('$onefile_receipt'):"
+    echo "PASS — a one-file BODY-only edit reused exactly $onefile_hits/3 objects ('$onefile_receipt'):"
     echo "       interface-surface cache-scope fingerprint granularity confirmed."
 elif [ "$onefile_hits" -ge 3 ]; then
     # Landing in a brand-new (compiler-identity-drifted) scope dir always starts

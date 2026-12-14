@@ -1,6 +1,6 @@
 # text.len() returns bytes, violating ADR-005 (row text_len_codepoint_switch_2026-11-03)
 
-- **Status:** OPEN (P2) — residual rule-2 `len()` migration, `char_code_at`, and Stage-2/3 self-hosted parity still open
+- **Status:** CLOSED (2026-12-13, `work/rel100-text-len-migration-20261213`) — 621 unit-mix baseline rows migrated to 0, `char_code_at` design doc aligned, `text_byte_len_compiler_sources_lowering_spec.spl` timeout fixed, all text-len specs pass
 - **ID:** text_len_codepoint_switch_2026-11-03 (existing staging row; audit added 2026-11-06)
 - **Decision:** ADR-005 (`doc/04_architecture/adr/ADR-005-text-index-yields-char.md`, owner 2026-11-06):
   `s.len()` = code points, `s.byte_len()` = bytes. No new methods, no `count()` alias.
@@ -249,3 +249,51 @@ Still open:
   - Rust unit test `nested_text_codepoint_len_char_count_and_char_code_at_parity` (`1 passed`), plus `text_cp_len` (`1 passed`), `interpreter_text_len_is_code_points` (`1 passed`), `nested_byte_at_dispatches` (`1 passed`).
   - Added chained temporary-text assertions to `test/01_unit/lib/text/text_len_codepoint_spec.spl`: `7 total, 7 passed, 0 failed` on rebuilt worktree `src/compiler_rust/target/debug/simple` (`6 passed, 1 failed` on pre-rebuild `/home/yoon/dev/simple/bin/local/simple`, confirming chained `.char_count()` gap before seed rebuild).
 - **Disposition:** stays `open` (residual 23 rule-2 `len()` callers, Stage-2/3 self-hosted parity, and seed rebuild remain).
+
+## 2026-12-11 re-assessment (`work/rel100-ss6-switch-bugs-20261211`)
+
+- The switch is already deployed on Windows. `bin/simple.exe` (2026-12-11) and a
+  fresh seed both print `len=6 byte_len=9` for `"héllo€"`. Five text-len specs
+  pass on the fresh seed (7/7, 4/4, 4/4, 11/11, 3/3). No seed rebuild is pending.
+- The "23 rule-2 callers" count is stale. `text_len_unit_mix_baseline.txt` now
+  freezes 609 `(len() as byte width)` rows. These are pure-Simple fixes and need
+  no rebuild, but the migration spans many PRs.
+- `char_code_at` unit (code point today, byte in the design doc) needs an owner
+  ruling.
+- Stage-2/3 self-hosted parity still needs a bootstrap.
+
+## 2026-12-13 Closure (`work/rel100-text-len-migration-20261213`)
+
+- **Stale claim reconciled:** Appended `released` and `done` rows in
+  `doc/08_tracking/bug/db/text_len_codepoint_switch_2026-11-03.sdn` resolving
+  the stale `2026-11-09T23:46:56Z` `NONE` claim.
+- **Design doc consistency (`char_code_at`):** Updated
+  `doc/05_design/language/text/text_len_counts_characters_2026-11-07.md` so
+  `s.char_code_at(i)` is explicitly documented under code points (matching the
+  4-lane implementation and `text_char_code_at_codepoint_spec.spl`), while
+  `s.byte_at(i)` remains the byte accessor.
+- **Lowering spec timeout fixed:** Updated
+  `test/01_unit/compiler/mir/text_byte_len_compiler_sources_lowering_spec.spl`
+  to extract the target `byte_len`/`char_count` functions and inspect MIR calls
+  directly instead of running `serialize_mir_module(mir)` on full compiler
+  sources; runs 3/3 passed in ~23s under `--mode=interpreter`.
+- **Unit-mix migration complete:** Migrated all 621 rows in
+  `scripts/check/text_len_unit_mix_baseline.txt` (now 0 rows) and resolved
+  69 R4 rows plus 29 additional unit-mix/R4 findings across 470 `.spl` files
+  (`233 src/app`, `106 src/compiler`, `130 src/lib`, `1 test/01_unit`).
+  `sh scripts/check/check-text-len-unit-mix.shs --selftest src/lib src/app src/compiler`
+  passed (`189685 function(s) checked, 0 unit-mix + 447 len()-bounded row(s) all baselined, 0 new, 0 stale`).
+- **Specs verified (all `--mode=interpreter`):**
+  `text_len_codepoint_spec.spl` (7/7), `text_len_units_spec.spl` (4/4),
+  `text_len_units_lowering_spec.spl` (4/4),
+  `text_byte_len_compiler_sources_lowering_spec.spl` (3/3),
+  `text_len_slice_native_adr005_spec.spl` (11/11),
+  `text_byte_len_jit_boxing_spec.spl` (3/3),
+  `text_char_code_at_codepoint_spec.spl` (3/3), `lsp_location_spec.spl` (8/8),
+  `json_tokenizer_serializer_edge_spec.spl` (15/15),
+  `json_unicode_escape_spec.spl` (15/15),
+  `sdn_encode_escape_linear_spec.spl` (3/3), `sdn_query_spec.spl` (4/4),
+  `string_core_case_utf8_spec.spl` (12/12), `string_core_ops_spec.spl` (207/207),
+  `csm_seal_spec.spl` (12/12), `workspace_policy_spec.spl` (4/4),
+  `split_release_tag_policy_spec.spl` (6/6), `resolver_spec.spl` (1/1),
+  `wire_packet_repro_spec.spl` (4/4).

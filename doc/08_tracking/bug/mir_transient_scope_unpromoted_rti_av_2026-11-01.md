@@ -1,5 +1,7 @@
 # MIR transient scope frees unpromoted `rti` rows: E-MIR-TYPE-Transport / E-RTI-003 / access violation (2026-11-01)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Symptom
 A stage2 built from `release/1.0.0` at or after `33bba69184f` (#5709, "compiler:
 bound MIR setup transient scopes") fails `native-build --entry-closure` on an

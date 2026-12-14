@@ -23,6 +23,7 @@ const volatile int rt_alloc_observer_memory_owner_v1 = 1;
 #endif
 
 #include "runtime_memory_guard.h"
+#include "runtime_object_scope_private.h"
 #include "rt_ptrmap.h"
 
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
@@ -366,6 +367,10 @@ int32_t rt_transient_raw_promote(uintptr_t ptr) {
 #define RT_TRANSIENT_RAW_RECLAIM_BATCH ((size_t)512)
 #define RT_TRANSIENT_RAW_RETAIN_CAP ((size_t)1 << 12)
 
+#if defined(SIMPLE_RUNTIME_MEMORY_TESTING)
+size_t rt_transient_raw_capacity_for_testing(void) { return rt_transient_raw_cap; }
+#endif
+
 int32_t rt_transient_raw_scope_end(void) {
     if (!rt_transient_raw_active) return 0;
 #if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
@@ -398,15 +403,17 @@ int32_t rt_transient_raw_scope_end(void) {
             }
         }
         if (batched != 0) spl_free_batch_v1(batch, batched);
-        if (rt_transient_raw_cap > RT_TRANSIENT_RAW_RETAIN_CAP &&
-                used * 8 < rt_transient_raw_cap) {
-            free(rt_transient_raw_allocs);
-            rt_transient_raw_allocs = NULL;
-            rt_transient_raw_cap = 0;
-        } else {
-            memset(rt_transient_raw_allocs, 0,
-                rt_transient_raw_cap * sizeof(RtTransientRawAlloc));
-        }
+    }
+    /* Shrink check runs for empty scopes too: an empty successor of one huge
+     * scope must release the oversized index without visiting its slots. */
+    if (rt_transient_raw_cap > RT_TRANSIENT_RAW_RETAIN_CAP &&
+            used * 8 < rt_transient_raw_cap) {
+        free(rt_transient_raw_allocs);
+        rt_transient_raw_allocs = NULL;
+        rt_transient_raw_cap = 0;
+    } else if (used != 0) {
+        memset(rt_transient_raw_allocs, 0,
+            rt_transient_raw_cap * sizeof(RtTransientRawAlloc));
     }
     rt_transient_raw_len = 0;
     rt_transient_raw_tombs = 0;
@@ -431,6 +438,14 @@ int32_t rt_transient_raw_scope_end(void) {
  * is a double free: it prints a diagnostic and exits the process with
  * RT_MEM_HARDEN_DOUBLE_FREE_EXIT (todo 704 -- a silent refusal here hid
  * real double frees that glibc caught without HARDEN).
+ *
+ * A block evicted from the ring is really free()d, so the ring forgets it.
+ * Eviction records the address in a larger freed-address history (addresses
+ * only, no memory retained); a later free of an untracked pointer found there
+ * is reported as a double free of a block that already left the ring
+ * (todo 698). If malloc has since handed that address back out through
+ * rt_alloc, the pointer is live again and its free is indistinguishable from
+ * a legitimate one -- that reuse window is inherent to raw pointers.
  */
 
 #define RT_MEM_HARDEN_POISON_BYTE 0xDE
@@ -448,6 +463,13 @@ typedef struct RtMemQuarantineSlot {
 
 static RtMemQuarantineSlot rt_mem_quarantine[RT_MEM_QUARANTINE_SLOTS];
 static size_t rt_mem_quarantine_write = 0;
+
+/* Freed-address history for blocks evicted from the quarantine ring. Only
+ * written on eviction and only read on an untracked-pointer miss, so HARDEN's
+ * hot path is unchanged and the disabled path never touches it. */
+#define RT_MEM_FREED_HISTORY_SLOTS 4096
+static RtMemQuarantineSlot rt_mem_freed_history[RT_MEM_FREED_HISTORY_SLOTS];
+static size_t rt_mem_freed_history_write = 0;
 
 static int rt_mem_harden_enabled(void) {
     static int cached = -1;
@@ -501,6 +523,20 @@ static void rt_mem_harden_require_tracked(uint8_t* ptr, const char* op) {
     RtMemQuarantineSlot* quarantined = rt_mem_quarantine_find(ptr);
     if (quarantined != NULL) rt_mem_harden_double_free(quarantined);
     if (rt_mem_raw_tracked(ptr)) return;
+    /* Newest-first: the most recent eviction of this address is the one the
+     * second free refers to. */
+    for (size_t n = 0; n < RT_MEM_FREED_HISTORY_SLOTS && n < rt_mem_freed_history_write; n++) {
+        const RtMemQuarantineSlot* h = &rt_mem_freed_history[
+            (rt_mem_freed_history_write - 1 - n) % RT_MEM_FREED_HISTORY_SLOTS];
+        if (h->user_ptr != ptr) continue;
+        fprintf(stderr,
+                "SIMPLE_MEM_HARDEN: double free of block %p (size %zu bytes) in %s; "
+                "first freed %zu free(s) ago and already left the quarantine ring "
+                "(alloc/free sites not tracked)\n",
+                (void*)ptr, h->size, op, rt_mem_quarantine_write - h->seq);
+        fflush(stderr);
+        _Exit(RT_MEM_HARDEN_DOUBLE_FREE_EXIT);
+    }
     fprintf(stderr,
             "SIMPLE_MEM_HARDEN: %s of untracked pointer %p (not a live rt_alloc "
             "block, not in the quarantine ring; alloc/free sites not tracked)\n",
@@ -517,6 +553,8 @@ static void rt_mem_quarantine_push(uint8_t* user_ptr, uint8_t* base_ptr, size_t 
     size_t idx = rt_mem_quarantine_write % RT_MEM_QUARANTINE_SLOTS;
     RtMemQuarantineSlot* slot = &rt_mem_quarantine[idx];
     if (slot->base_ptr != NULL) {
+        rt_mem_freed_history[rt_mem_freed_history_write % RT_MEM_FREED_HISTORY_SLOTS] = *slot;
+        rt_mem_freed_history_write++;
         free(slot->base_ptr);
     }
     slot->user_ptr = user_ptr;
@@ -633,6 +671,53 @@ uint8_t* rt_alloc_ptrmap(int64_t size, int64_t ptrmap) {
 #define PERSISTENT_RAW_REGISTRY_HASH(ptr) rt_transient_raw_hash(ptr)
 #include "persistent_raw_registry_impl.h"
 
+/* Seed bridge to the same release decision used by the native runtime. */
+int64_t spl_object_release_ok_v1(int64_t token, int64_t live_scope_id) {
+    return spl_object_release_allowed(token, live_scope_id);
+}
+
+/* Todo 1149: who reclaims the raw block at `ptr` (untagged): 1 = the live
+ * transient scope (its end frees it), 0 = a registered block no scope owns,
+ * -1 = not a raw block this allocator registered. The Rust runtime's
+ * rt_object_unscoped (value/collections.rs) asks this right after an object
+ * local is made, so the compiler's block-end release never frees a block a
+ * scope end already freed (the C twin in runtime_native.c reads its own
+ * owner table). */
+int32_t spl_raw_block_scope_owner_v1(uintptr_t ptr) {
+    if (ptr == 0) return -1;
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    int8_t owned = 0;
+    if (rt_transient_raw_owner_query((void*)ptr, NULL, &owned)) return owned ? 1 : 0;
+#else
+    RtTransientRawAlloc* entry = rt_transient_raw_lookup(ptr);
+    if (entry) return (entry->bytes & RT_TRANSIENT_RAW_OWNED_BIT) ? 1 : 0;
+#endif
+    size_t bytes = 0;
+    return rt_persistent_raw_lookup_size((void*)ptr, &bytes) ? 0 : -1;
+}
+
+/* Size word (rt_ptrmap.h encoding) of a PERSISTENT raw block, for the rc
+ * graph walk in runtime_native.c.  1 = registered, 0 = not a persistent raw
+ * block (scope-owned transient raw blocks belong to their scope). */
+int32_t spl_persistent_raw_stored_v1(uintptr_t ptr, uint64_t* stored_out) {
+    size_t stored = 0;
+    if (!rt_persistent_raw_lookup_stored((void*)ptr, &stored)) return 0;
+    if (stored_out) *stored_out = (uint64_t)stored;
+    return 1;
+}
+
+/* Drops a raw block from the persistent registry (rc release claims it under
+ * the heap lifecycle lock, before the block is rt_free'd outside it).
+ * 0 = this thread may not free owner blocks (rt_free would no-op): the block
+ * stays registered and the caller must not free it. */
+int32_t spl_persistent_raw_unregister_v1(uintptr_t ptr) {
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    if (!rt_transient_raw_owner_thread_allows()) return 0;
+#endif
+    rt_persistent_raw_unregister((void*)ptr);
+    return 1;
+}
+
 uint8_t* rt_struct_alloc(int64_t size) {
     if (size <= 0) return NULL;
     uint8_t* ptr = rt_alloc(size);
@@ -663,6 +748,18 @@ int8_t rt_struct_check_type(int64_t value, int64_t expected_type_id) {
     uint64_t actual_type_id = 0;
     if (!rt_struct_type_lookup_ptr((void*)ptr, &actual_type_id)) return 0;
     return actual_type_id == (uint64_t)expected_type_id ? 1 : 0;
+}
+
+/* The runtime type id a typed allocation registered for `value`, or 0 when
+ * it is not a typed struct. An erased-receiver method call reads it once and
+ * compares it with each candidate owner inline. */
+int64_t rt_struct_type_id(int64_t value) {
+    if ((((uintptr_t)value) & (uintptr_t)7) != 1) return 0;
+    uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
+    if (ptr < 4096) return 0;
+    uint64_t type_id = 0;
+    if (!rt_struct_type_lookup_ptr((void*)ptr, &type_id)) return 0;
+    return (int64_t)type_id;
 }
 
 int8_t rt_struct_receiver_valid(

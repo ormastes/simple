@@ -21,12 +21,40 @@ fi
 runtime_admission_out=$($runtime_admission --self-test)
 printf '%s\n' "$runtime_admission_out" | grep -Fxq 'sosix_qemu_runtime_admission_self_test=pass' \
     || fail "runtime admission behavioral self-test failed"
-toolchain_contract_out=$(SIMPLE_TEST_RUNTIME=${SIMPLE_TEST_RUNTIME:-$root/bin/simple} "$toolchain_contract")
-printf '%s\n' "$toolchain_contract_out" | grep -Fxq 'sosix_qemu_fs_toolchain_serial_contract=pass cases=5' \
-    || fail "filesystem toolchain serial contract self-test failed"
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/sosix-qemu-shared-owners.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+# The serial validator needs a runtime with a working `run`. `bin/simple` is
+# untracked (absent in a fresh worktree) and may be the bootstrap CLI, which has
+# no `run`, so an unset SIMPLE_TEST_RUNTIME is resolved by a positive probe over
+# this checkout and the main worktree. An explicit SIMPLE_TEST_RUNTIME is used
+# as given. No admitted runtime is a failure, never a skip.
+contract_runtime=${SIMPLE_TEST_RUNTIME:-}
+if [ -z "$contract_runtime" ]; then
+    printf '%s\n' 'print "sosix_owner_runtime_probe_ok"' > "$tmp/runtime_probe.spl"
+    main_root=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+    main_root=${main_root%/.git}
+    for candidate_root in "$root" "$main_root"; do
+        [ -n "$candidate_root" ] || continue
+        for candidate in bin/simple bin/local/simple src/compiler_rust/target/bootstrap/simple; do
+            [ -x "$candidate_root/$candidate" ] || continue
+            if "$candidate_root/$candidate" run "$tmp/runtime_probe.spl" 2>/dev/null \
+                | grep -Fxq 'sosix_owner_runtime_probe_ok'; then
+                contract_runtime=$candidate_root/$candidate
+                break 2
+            fi
+        done
+    done
+    [ -n "$contract_runtime" ] || fail "no Simple runtime with a working run command; set SIMPLE_TEST_RUNTIME"
+fi
+# Runtime diagnostics are replayed only when the contract fails.
+if ! toolchain_contract_out=$(SIMPLE_TEST_RUNTIME=$contract_runtime "$toolchain_contract" 2>"$tmp/contract.err"); then
+    cat "$tmp/contract.err" >&2
+    fail "filesystem toolchain serial contract self-test failed (runtime $contract_runtime)"
+fi
+printf '%s\n' "$toolchain_contract_out" | grep -Fxq 'sosix_qemu_fs_toolchain_serial_contract=pass cases=7' \
+    || fail "filesystem toolchain serial contract self-test failed"
 printf '%s\n' fixture > "$tmp/source.img"
 mkdir -p "$tmp/alias"
 ln -s "$tmp/source.img" "$tmp/alias/source-link.img"
@@ -89,6 +117,7 @@ grep -Fq 'cannot patch/read back nonce slots or extract fs-exec ELF' "$tmp/corru
 source_root=$tmp/evidence
 output_root=$tmp/imported
 artifact_sha=$(printf 'blocked evidence\n' | sha256sum | awk '{print $1}')
+compiler_policy_sha=$(host_sha256_file "$root/scripts/check/lib/sosix-qemu-compiler-designation-v1.tsv" || :)
 for host in linux windows macos freebsd; do
     for guest in x86_32 x86_64 arm32 arm64 riscv32 riscv64; do
         bundle=$source_root/$host/$guest/fixture
@@ -105,6 +134,13 @@ reviewer=fixture-reviewer
 resume_command=fixture-resume-$host-$guest
 source_identity=git:0123456789012345678901234567890123456789:tree:abcdefabcdefabcdefabcdefabcdefabcdefabcd:clean
 compiler_identity=compiler:none
+compiler_identity_scope=source-toolchain
+compiler_policy_sha256=$compiler_policy_sha
+compiler_policy_value=false
+compiler_payload_identity=
+compiler_image_identity=
+compiler_alias_identity=
+compiler_manifest_identity=
 kernel_identity=kernel:none
 image_identity=image:none
 qemu_identity=qemu:none
@@ -117,11 +153,15 @@ firmware_path=none
 firmware_version=version:none
 firmware_sha256=none
 firmware_stage_markers=guest-entry
+boot_correlation_marker=not-executed
 transcript_identity=transcript:none
 program_identity=program:none
 compiler_in_filesystem=false
+compiler_designation_scope=live-policy
 compiler_version_evidence_path=
 compiler_hello_evidence_path=
+compiler_alias_evidence_path=
+compiler_manifest_evidence_path=
 artifact_count=1
 artifact_1_path=artifact.txt
 artifact_1_sha256=$artifact_sha
@@ -136,9 +176,14 @@ if grep -Fxq 'sosix_qemu_evidence_status=pass' "$tmp/collector.out"; then
 fi
 manifest=$(awk -F= '$1 == "sosix_qemu_evidence_manifest" { print substr($0, index($0, "=") + 1) }' "$tmp/collector.out")
 [ -f "$manifest" ] || fail "collector manifest missing"
-grep -Fxq 'sosix_qemu_matrix_promotion_status=pending' "$manifest" || fail "manifest promotion is not pending"
-grep -Fxq 'sosix_qemu_matrix_nonpass_row_count=24' "$manifest" || fail "manifest nonpass count is not 24"
-if grep -Fxq 'sosix_qemu_matrix_promotion_status=pass' "$manifest"; then
+# The v2 manifest is version, row count, rows, bundle id (the key order the
+# trusted importer enforces); it carries no promotion summary line, so the
+# non-promotion is read from the rows themselves.
+grep -Fxq 'sosix_qemu_matrix_row_count=24' "$manifest" || fail "manifest row count is not 24"
+blocked_rows=$(grep -Ec '^sosix_qemu_matrix_row_[0-9]+_status=blocked$' "$manifest" || :)
+[ "$blocked_rows" -eq 24 ] || fail "manifest nonpass count is not 24 (blocked rows=$blocked_rows)"
+if grep -Eq '^sosix_qemu_matrix_row_[0-9]+_status=pass$' "$manifest" ||
+    grep -Fxq 'sosix_qemu_matrix_promotion_status=pass' "$manifest"; then
     fail "manifest promoted non-PASS matrix"
 fi
 

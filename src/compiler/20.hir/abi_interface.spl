@@ -5,7 +5,7 @@ use compiler.hir.hir.*
 # HirConst is not provided by the hir.* glob under the seed registry; import
 # it explicitly (same visibility note as declaration_providers_v1).
 use compiler.hir.hir_definitions.{HirConst}
-use compiler.types.type_layout.{LayoutAttr, TypeLayoutKind}
+use compiler.common.layout_attributes.{LayoutAttr, TypeLayoutKind}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.common.cache.canonical_identity.{
     canon_str, canon_nat, canon_field, canon_seq, canonical_identity_sort_texts}
@@ -177,6 +177,12 @@ impl HirAbiInterfaceEncoderV1:
                 canon_field("name", canon_str(param.name)),
                 canon_field("bounds", self.type_list_identity(param.bounds, true)),
                 canon_field("has-default", canon_nat(if param.has_default: 1 else: 0))]
+            if param.associated_bindings.len() > 0:
+                var equalities: [text] = []
+                for binding in param.associated_bindings:
+                    equalities.push(canon_seq([self.symbol_identity(binding.trait_symbol),
+                        canon_str(binding.member), self.type_identity(binding.target)]))
+                fields.push(canon_field("associated-bindings", canon_seq(canonical_identity_sort_texts(equalities))))
             if param.has_default:
                 fields.push(canon_field("default", self.type_identity(param.default)))
             rows.push(canon_seq(fields))
@@ -197,7 +203,7 @@ impl HirAbiInterfaceEncoderV1:
         if cold_has_export_attr_v1(function.cold):
             export_name = cold_export_attr_v1(function.cold).export_name
             export_c = if cold_export_attr_v1(function.cold).is_export_c: 1 else: 0
-        canon_field("function", canon_seq([
+        var fields = [
             canon_field("name", canon_str(function.name)),
             canon_field("type-params", self.type_params_identity(function.type_params)),
             canon_field("params", canon_seq(params)),
@@ -216,7 +222,15 @@ impl HirAbiInterfaceEncoderV1:
             canon_field("section", canon_str(function.func_attr.section ?? "")),
             canon_field("export-c", canon_nat(export_c)),
             canon_field("export-name", canon_str(export_name))
-        ]))
+        ]
+        # A body-less `@extern("runtime", "rt_x")` alias binds `rt_x` in its
+        # importers (exact_extern_provenance), so retargeting it must change the
+        # interface (todo 1138). Private aliases are included too (see
+        # hir_abi_interface_parts_v1). Emitted only when set: every other function's
+        # identity, and so every existing digest, is unchanged.
+        if function.extern_link_name != "":
+            fields.push(canon_field("extern-link-name", canon_str(function.extern_link_name)))
+        canon_field("function", canon_seq(fields))
 
     me fields_identity(fields: [HirField]) -> text:
         var rows: [text] = []
@@ -350,7 +364,10 @@ pub fn hir_abi_interface_parts_v1(module: HirModule) -> Result<[text], text>:
         if module.functions[dk_6] == nil:
             continue
         val function: HirFunction = module.functions[dk_6]
-        if function.is_public:
+        # A body-less extern alias is importable whatever its visibility (the
+        # exact-extern provenance lane links its target), so its identity is
+        # part of the interface even when private (todo 1138).
+        if function.is_public or function.extern_link_name != "":
             parts.push(encoder.function_identity(function))
             if encoder.error != "":
                 return Err(encoder.error + ":declaration=function:" + function.name)

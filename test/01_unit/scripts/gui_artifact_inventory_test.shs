@@ -1,0 +1,77 @@
+#!/bin/sh
+# Test the wrapper's actual artifact lifecycle with a simulated GUI process.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+guard=scripts/check/check-gui-hardening-open-gates.shs
+mkdir -p "$tmp/scripts/check" "$tmp/scripts/lib" "$tmp/bin" "$tmp/assets"
+cp "$guard" "$tmp/$guard"
+cp scripts/lib/host.shs "$tmp/scripts/lib/"
+cd "$tmp"
+export REAL_FIND=$(command -v find) REAL_COMM=$(command -v comm)
+cat >bin/find <<'SH'
+#!/bin/sh
+if [ "$FAULT" = silent ]; then exit 0; fi
+"$REAL_FIND" "$@" || exit 8
+case "$FAULT" in
+    before) exit 9 ;;
+    after) [ ! -e ran ] || exit 9 ;;
+esac
+SH
+cat >bin/comm <<'SH'
+#!/bin/sh
+"$REAL_COMM" "$@" || exit 8
+[ "$FAULT" != compare ]
+SH
+cat >simple <<'SH'
+#!/bin/sh
+case "$1:$2" in
+    --version:*) echo fixture ;;
+    run:*event_loop_set_timeout_standalone.spl) echo 'tid=1 pending=1' ;;
+    run:*) echo 'Hello World' ;;
+    test:*)
+        touch ran
+        echo changed >'assets/old file'
+        rm -f assets/lost
+        mkdir -p outputs/subdir
+        echo generated >'outputs/subdir/new file'
+        [ "$FAULT" != spec ] ;;
+    *) exit 7 ;;
+esac
+SH
+chmod +x simple bin/*
+export PATH="$tmp/bin:$PATH" SIMPLE_BIN="$tmp/simple" REPORT_PATH="$tmp/report.md"
+export ARTIFACT_ROOTS='assets outputs' BROWSER_CORPUS_SPECS=demo.spl REQUIRE_BROWSER_CORPUS=1
+cases=0
+check() {
+    rc=0
+    rm -rf outputs ran
+    FAULT=$1 BUILD_DIR="$tmp/build-$1" sh "$guard" >log 2>&1 || rc=$?
+    if [ "$rc" -ne "$2" ]; then cat log >&2; echo "FAIL $1 expected $2 got $rc" >&2; exit 1; fi
+    case "$rc" in
+        2) grep -q 'nothing was checked' log; ! grep -q 'gui_hardening_open_gates_status=pass' log ;;
+        1) grep -q 'gui_hardening_open_gates_status=fail' log ;;
+        0) grep -q 'PASS — 2 artifact files' log ;;
+    esac
+    case "$1" in
+        empty|before|silent) [ ! -e ran ] ;;
+        *)
+            [ -e ran ] && grep -qx original 'assets/old file' && grep -qx restored assets/lost || exit 1
+            case "$1" in
+                after|compare) [ -f 'outputs/subdir/new file' ] ;;
+                *) [ ! -e outputs ] ;;
+            esac ;;
+    esac
+    cases=$((cases + 1))
+}
+check empty 2
+echo original >'assets/old file'
+echo restored >assets/lost
+check before 2
+check silent 2
+check after 2
+check compare 2
+check spec 1
+check clean 0
+echo "PASS — $cases GUI artifact inventory cases checked"

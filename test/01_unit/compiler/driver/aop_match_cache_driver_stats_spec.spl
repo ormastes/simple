@@ -1,0 +1,208 @@
+"""
+# AOP match-cache driver: zero-claim short-circuit, fallback accounting, and stats
+
+Requirement ids: REQ-AOP-MATCHDRV-002, REQ-AOP-MATCHDRV-003, REQ-AOP-MATCHDRV-005.
+"""
+
+use std.spec.*
+use compiler.common.cache_contract.directory_tldr_snapshot_v2.{DirectoryTldrSourceSnapshotV2}
+use compiler.common.cache_contract.aspect_match_shard_v1.{DirectoryJoinPointFactsV1}
+use compiler.common.cache_contract.aspect_plugin_model_v1.{PluginInstancePoolV1}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.common.config.{Logger}
+use compiler.driver.cache.aop_match_cache_driver_v1.{
+    AopMatchDriverStateV1,
+    AopMatchDriverStatsV1,
+    aop_directory_facts_from_hir_v1,
+    aop_selector_plan_acquire_v1,
+    aop_builtin_forward_match_acquire_v1,
+    aop_weave_with_match_cache_v1,
+    aop_weave_forward_advice_cached_v1,
+    aop_match_state_stats_v1,
+    aop_match_driver_stats_v1
+}
+
+val FORWARDER = "fn submit_impl(n: i64) -> i64:\n    n + 1\n\nfn submit_view(n: i64) -> i64:\n    submit_impl(n)\n\n"
+val ADVICE_V1 = "\n@advice(forward, submit_view)\n@readonly\n@noalloc\n@bounded_time\nfn trace_submit():\n    val z: i64 = 0\n"
+val NON_FORWARD_ADVICE = "\n@advice(layer_view, submit_view)\n@readonly\n@noalloc\n@bounded_time\nfn trace_layer():\n    val z: i64 = 0\n"
+val OTHER = "fn other_impl(n: i64) -> i64:\n    n\n\nfn other_view(n: i64) -> i64:\n    other_impl(n)\n"
+val HEX_A = "a".repeat(64)
+val HEX_B = "b".repeat(64)
+val HEX_C = "c".repeat(64)
+val HEX_E = "e".repeat(64)
+val HEX_F = "f".repeat(64)
+
+fn lower(src: text, path: text, name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn snapshot_of(directory: DirectoryJoinPointFactsV1, image: text) -> DirectoryTldrSourceSnapshotV2:
+    DirectoryTldrSourceSnapshotV2(
+        scope_id: directory.scope_id,
+        inventory_digest: HEX_A,
+        declared_producer_digest: HEX_B,
+        executing_image_digest: image,
+        file_tldr_root_digest: HEX_C,
+        facts: directory)
+
+fn snapshots_of(facts: [DirectoryJoinPointFactsV1], image: text) -> [DirectoryTldrSourceSnapshotV2]:
+    var out: [DirectoryTldrSourceSnapshotV2] = []
+    for directory in facts:
+        out.push(snapshot_of(directory, image))
+    out
+
+describe "AOP match-cache driver: zero-claim short-circuit":
+    it "returns 0 woven with 0 shard misses and 0 fallbacks when zero forward contracts exist":
+        step("Weave modules with no registered advice")
+        val state = AopMatchDriverStateV1.create()
+        state.sources = {"s_a/a.spl": "", "s_b/b.spl": ""}
+        val plain_modules: Dict<text, HirModule> = {
+            "s_a": lower(FORWARDER, "s_a/a.spl", "s_a"),
+            "s_b": lower(OTHER, "s_b/b.spl", "s_b")
+        }
+        val before_driver = aop_match_driver_stats_v1()
+        val woven_plain = aop_weave_with_match_cache_v1(state, plain_modules)
+        val woven_driver_zero = aop_weave_forward_advice_cached_v1(plain_modules)
+        val after_driver_zero = aop_match_driver_stats_v1()
+        expect(woven_plain).to_equal(0)
+        expect(state.shard_hits).to_equal(0)
+        expect(state.shard_misses).to_equal(0)
+        expect(state.fallbacks).to_equal(0)
+        expect(state.selector_parse_count).to_equal(0)
+        expect(woven_driver_zero).to_equal(0)
+        expect(after_driver_zero.shard_hits).to_equal(before_driver.shard_hits)
+        expect(after_driver_zero.shard_misses).to_equal(before_driver.shard_misses)
+        expect(after_driver_zero.fallbacks).to_equal(before_driver.fallbacks)
+
+        step("Register a non-forward advice and verify forward weave still short-circuits")
+        val non_forward_modules: Dict<text, HirModule> = {
+            "s_c": lower(FORWARDER + NON_FORWARD_ADVICE, "s_c/c.spl", "s_c")
+        }
+        val woven_non_forward = aop_weave_with_match_cache_v1(state, non_forward_modules)
+        val _reset_sc = lower(OTHER, "s_c/c.spl", "s_c")
+        expect(woven_non_forward).to_equal(0)
+        expect(state.shard_hits).to_equal(0)
+        expect(state.shard_misses).to_equal(0)
+        expect(state.fallbacks).to_equal(0)
+        expect(state.selector_parse_count).to_equal(0)
+
+describe "AOP match-cache driver: fallback accounting":
+    it "increments fallbacks by exactly 1 per claim across incomplete shards in multiple directories":
+        step("Weave with unevaluable @when guards in both directories")
+        val state = AopMatchDriverStateV1.create()
+        state.sources = {
+            "f_a/a.spl": "@when(no_such_atom_a):\nfn g():\n    pass\n@end\n",
+            "f_b/b.spl": "@when(no_such_atom_b):\nfn h():\n    pass\n@end\n"
+        }
+        val modules: Dict<text, HirModule> = {
+            "f_a": lower(FORWARDER + ADVICE_V1, "f_a/a.spl", "f_a"),
+            "f_b": lower(OTHER, "f_b/b.spl", "f_b")
+        }
+        val woven = aop_weave_with_match_cache_v1(state, modules)
+        expect(woven).to_equal(1)
+        expect(state.fallbacks).to_equal(1)
+        expect(state.shard_misses).to_equal(2)
+
+    it "increments fallbacks by exactly 1 per claim for incomplete snapshot coverage":
+        step("Weave two directories with empty and partial snapshots")
+        val modules_empty: Dict<text, HirModule> = {
+            "f_a": lower(FORWARDER + ADVICE_V1, "f_a/a.spl", "f_a"),
+            "f_b": lower(OTHER, "f_b/b.spl", "f_b")
+        }
+        val state_empty = AopMatchDriverStateV1.create()
+        val woven_empty = aop_weave_with_match_cache_v1(state_empty, modules_empty, Some([]))
+        expect(woven_empty).to_equal(1)
+        expect(state_empty.fallbacks).to_equal(1)
+
+        val modules_partial: Dict<text, HirModule> = {
+            "f_a": lower(FORWARDER + ADVICE_V1, "f_a/a.spl", "f_a"),
+            "f_b": lower(OTHER, "f_b/b.spl", "f_b")
+        }
+        val facts = aop_directory_facts_from_hir_v1(modules_partial, {"f_a/a.spl": "", "f_b/b.spl": ""})
+        val state_partial = AopMatchDriverStateV1.create()
+        val woven_partial = aop_weave_with_match_cache_v1(state_partial, modules_partial, Some([snapshot_of(facts[0], HEX_E)]))
+        expect(woven_partial).to_equal(1)
+        expect(state_partial.fallbacks).to_equal(1)
+
+    it "increments fallbacks by exactly 1 per claim when builtin acquire returns Err across multiple directories":
+        step("Fill a 1-slot plugin instance pool so builtin acquire errors on both directory snapshots")
+        val modules: Dict<text, HirModule> = {
+            "f_a": lower(FORWARDER + ADVICE_V1, "f_a/a.spl", "f_a"),
+            "f_b": lower(OTHER, "f_b/b.spl", "f_b")
+        }
+        val facts = aop_directory_facts_from_hir_v1(modules, {"f_a/a.spl": "", "f_b/b.spl": ""})
+        val snapshots = snapshots_of(facts, HEX_E)
+        val state = AopMatchDriverStateV1.create()
+        state.plugin_instances = PluginInstancePoolV1.create(1).unwrap()
+        val seed = aop_builtin_forward_match_acquire_v1(state, HEX_F, "submit_view", facts[0], "seed")
+        expect(seed.is_ok()).to_equal(true)
+        val misses_before = state.shard_misses
+        val woven = aop_weave_with_match_cache_v1(state, modules, Some(snapshots))
+        expect(woven).to_equal(1)
+        expect(state.fallbacks).to_equal(1)
+        expect(state.shard_misses).to_equal(misses_before)
+
+        step("Combine incomplete snapshot coverage with Err builtin acquire across two directories")
+        var modules_plus = {
+            "f_a": lower(FORWARDER + ADVICE_V1, "f_a/a.spl", "f_a"),
+            "f_b": lower(OTHER, "f_b/b.spl", "f_b"),
+            "f_c": lower(OTHER, "f_c/c.spl", "f_c")
+        }
+        val woven_combined = aop_weave_with_match_cache_v1(state, modules_plus, Some(snapshots))
+        expect(woven_combined).to_equal(1)
+        expect(state.fallbacks).to_equal(2)
+
+describe "AOP match-cache driver: stats accessors":
+    it "reports shard_hits, shard_misses, fallbacks, and selector plan counters via aop_match_state_stats_v1 and aop_match_driver_stats_v1":
+        step("Exercise hits, misses, fallbacks, selector parses, selector hits, and selector evictions")
+        val state = AopMatchDriverStateV1.create_with_selector_capacity(1).unwrap()
+        state.sources = {"st_a/a.spl": "", "st_b/b.spl": ""}
+        val m1: Dict<text, HirModule> = {
+            "st_a": lower(FORWARDER + ADVICE_V1, "st_a/a.spl", "st_a"),
+            "st_b": lower(OTHER, "st_b/b.spl", "st_b")
+        }
+        val _w1 = aop_weave_with_match_cache_v1(state, m1)
+        val m2: Dict<text, HirModule> = {
+            "st_a": lower(FORWARDER + ADVICE_V1, "st_a/a.spl", "st_a"),
+            "st_b": lower(OTHER, "st_b/b.spl", "st_b")
+        }
+        val _w2 = aop_weave_with_match_cache_v1(state, m2)
+        val _sel = aop_selector_plan_acquire_v1(state, "other_view")
+        state.sources = {"st_a/a.spl": "@when(unknown_stat_atom):\nfn g():\n    pass\n@end\n", "st_b/b.spl": ""}
+        val m3: Dict<text, HirModule> = {
+            "st_a": lower(FORWARDER + ADVICE_V1, "st_a/a.spl", "st_a"),
+            "st_b": lower(OTHER, "st_b/b.spl", "st_b")
+        }
+        val _w3 = aop_weave_with_match_cache_v1(state, m3)
+
+        val snap = aop_match_state_stats_v1(state)
+        expect(snap.shard_misses).to_equal(state.shard_misses)
+        expect(snap.shard_hits).to_equal(state.shard_hits)
+        expect(snap.fallbacks).to_equal(state.fallbacks)
+        expect(snap.selector_parse_count).to_equal(state.selector_parse_count)
+        expect(snap.selector_plan_hits).to_equal(state.selector_plan_hits)
+        expect(snap.selector_plan_evictions).to_equal(state.selector_plan_evictions)
+        expect(snap.shard_misses).to_equal(3)
+        expect(snap.shard_hits).to_equal(3)
+        expect(snap.fallbacks).to_equal(1)
+        expect(snap.selector_parse_count).to_equal(3)
+        expect(snap.selector_plan_hits).to_equal(4)
+        expect(snap.selector_plan_evictions).to_equal(2)
+
+        step("Verify aop_match_driver_stats_v1 reflects singleton driver state updates")
+        val before_drv = aop_match_driver_stats_v1()
+        val m_drv: Dict<text, HirModule> = {
+            "st_a": lower(FORWARDER + ADVICE_V1, "st_a/a.spl", "st_a"),
+            "st_b": lower(OTHER, "st_b/b.spl", "st_b")
+        }
+        val woven_drv = aop_weave_forward_advice_cached_v1(m_drv)
+        val after_drv = aop_match_driver_stats_v1()
+        expect(woven_drv).to_equal(1)
+        expect(after_drv.shard_misses > before_drv.shard_misses).to_equal(true)
+        expect(after_drv.fallbacks).to_equal(before_drv.fallbacks + 1)
+        expect(after_drv.selector_parse_count >= before_drv.selector_parse_count).to_equal(true)

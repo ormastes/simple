@@ -1,6 +1,6 @@
 # Triage of check-guard-wiring.shs unwired guards (2026-08-08)
 
-Status: OPEN (P3)
+Status: CLOSED — reconciled with `bug_db.sdn` (`resolved-duplicate`) on 2026-12-11; header previously read: OPEN (P3)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 REPORT-ONLY. No guard was wired, deleted, or edited. `scripts/check/check-guard-wiring.shs`

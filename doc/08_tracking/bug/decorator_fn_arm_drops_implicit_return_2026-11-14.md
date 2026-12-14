@@ -1,5 +1,7 @@
 # decorator_fn_arm_drops_implicit_return_2026-11-14
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 - **Severity:** P3. **Status:** resolved (verified 2026-11-26, BF-3).
 - **Found by:** `test_private_access_closure_guard_paths_2026-11-14` (decorator fixture).
 

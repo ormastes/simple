@@ -1,0 +1,75 @@
+# Bug: BUG-INTERP-U64-MAX-TO-FLOAT-MINUS-ONE-20261210
+# doc/08_tracking/bug/interp_u64_max_to_float_minus_one_2026-12-10.md
+#
+# `u64 as f32` / `u64 as f64` must convert the unsigned magnitude on every
+# lane (`fcvt_from_uint` / `uitofp`). The interpreter routed `Value::UInt`
+# through the signed `i64` cast, yielding -1.0 for `u64::MAX` and
+# -9223372036854775808.0 for `2^63`.
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{write_file, file_exists, env_get, env_set_process}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.process_ops.{process_run_timeout}
+
+fn binary() -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? ""
+    if env_bin != "": return env_bin
+    if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
+
+fn run_src(tag: text, src: text, mode: text) -> (text, i64):
+    val file = get_temp_dir().replace("\\", "/") + "/u64_float_cast_" + tag + ".spl"
+    val _w = write_file(file, src)
+    val _e = env_set_process("SIMPLE_EXECUTION_MODE", mode)
+    val (out, err, rc) = process_run_timeout(binary(), [file], 300000)
+    val _r = env_set_process("SIMPLE_EXECUTION_MODE", "")
+    (out + err, rc)
+
+fn u2f32(u: u64) -> f32:
+    u as f32
+
+fn u2f64(u: u64) -> f64:
+    u as f64
+
+val PROBE = "fn u2f32(u: u64) -> f32:\n" +
+    "    u as f32\n" +
+    "fn u2f64(u: u64) -> f64:\n" +
+    "    u as f64\n" +
+    "fn main():\n" +
+    "    val umax: u64 = 0xFFFFFFFFFFFFFFFFu64\n" +
+    "    val high: u64 = 0x8000000000000000u64\n" +
+    "    print((umax as f64) == 18446744073709551616.0)\n" +
+    "    print((high as f64) == 9223372036854775808.0)\n" +
+    "    print(u2f64(umax) == 18446744073709551616.0)\n" +
+    "    print((umax as f32) == 18446744073709551616.0 as f32)\n" +
+    "    print((u2f32(high) as f64) == 9223372036854775808.0)\n" +
+    "    print((umax as i64) == -1)\n" +
+    "main()\n"
+
+describe "u64 to float casts use the unsigned magnitude":
+    it "converts u64::MAX and 2^63 to positive f64 and f32 values":
+        # @req REQ-SSPEC-UNIT
+        step("converts u64::MAX and 2^63 to positive f64 and f32 values")
+        val umax: u64 = 0xFFFFFFFFFFFFFFFFu64
+        val high: u64 = 0x8000000000000000u64
+        expect((umax as f64) == 18446744073709551616.0).to_equal(true)
+        expect((high as f64) == 9223372036854775808.0).to_equal(true)
+        expect(u2f64(umax) == 18446744073709551616.0).to_equal(true)
+        expect((umax as f32) == 18446744073709551616.0 as f32).to_equal(true)
+        expect((u2f32(high) as f64) == 9223372036854775808.0).to_equal(true)
+
+    it "preserves small unsigned casts and explicit signed wrap":
+        # @req REQ-SSPEC-UNIT
+        step("preserves small unsigned casts and explicit signed wrap")
+        val umax: u64 = 0xFFFFFFFFFFFFFFFFu64
+        expect(((42u64) as f64) == 42.0).to_equal(true)
+        expect((umax as i64) == -1).to_equal(true)
+
+describe "interpreter and JIT agree on u64 to float casts":
+    it "prints identical boolean results under both execution modes":
+        # @req REQ-SSPEC-UNIT
+        step("prints identical boolean results under both execution modes")
+        val (oi, rci) = run_src("p", PROBE, "interpreter")
+        val (oj, rcj) = run_src("p", PROBE, "jit")
+        expect(rci).to_equal(0)
+        expect(rcj).to_equal(0)
+        expect(oi).to_equal(oj)

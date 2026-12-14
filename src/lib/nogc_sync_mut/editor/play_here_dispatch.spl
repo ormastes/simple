@@ -1,0 +1,169 @@
+# std.nogc_sync_mut.editor.play_here_dispatch — Play-Here for 2D and 3D scenes
+#
+# One entry over an `EditorSceneDocument` that branches on the manifest's
+# scene dimension:
+#   - 2D: delegates unchanged to `EditorSceneDocument.play_here_start()`
+#     (Coin Garden rules over `std.game2d.GameTest`).
+#   - 3D: opens the existing headless 3D owner `GameTest3D`
+#     (`std.nogc_async_mut.game3d.game3d_host`, Sky Steps rules) and places the
+#     player and camera rig at a chosen entity or point. No renderer is created:
+#     the 3D host is headless, and every tick is one fixed step of
+#     `1 / manifest.fixed_step_hz` seconds driven by `step(frame)`.
+#   - Any other dimension is refused with GAME-PLAYHERE-001.
+# Error codes: GAME-PLAYHERE-001 unsupported dimension, -002 unknown entity,
+# -003 non-finite start point, -004 2D start placement not supported.
+
+use std.common.game.ids.{ObjectId}
+use std.common.game.errors.{GameError}
+use std.common.game.units.{is_finite_number}
+use std.common.game.actions.{ActionFrame}
+use std.nogc_sync_mut.editor.scene_authoring.{PlayHereSession, EditorSceneDocument}
+use std.nogc_async_mut.game3d.game3d_host.{GameTest3D}
+use std.nogc_async_mut.game3d.character_camera3d.{CameraRig3D}
+
+class PlayHereAt:
+    dimension: i64
+    baseline_hash: text
+    session2d: PlayHereSession?
+    game3d: GameTest3D?
+    active: bool
+
+    me step(frame: ActionFrame):
+        if not self.active:
+            return
+        if val s = self.session2d:
+            s.step(frame)
+        if val g = self.game3d:
+            g.step(frame)
+
+    fn tick() -> i64:
+        if val s = self.session2d:
+            return s.tick()
+        if val g = self.game3d:
+            return g.host.tick
+        0
+
+    fn player_x() -> f64:
+        if val s = self.session2d:
+            return s.player_x()
+        if val g = self.game3d:
+            return g.player_x()
+        0.0
+
+    fn player_y() -> f64:
+        if val s = self.session2d:
+            return s.player_y()
+        if val g = self.game3d:
+            return g.player_y()
+        0.0
+
+    fn player_z() -> f64:
+        if val g = self.game3d:
+            return g.player_z()
+        0.0
+
+    fn camera_x() -> f64:
+        if val g = self.game3d:
+            return g.host.camera.pos_x
+        0.0
+
+    fn camera_y() -> f64:
+        if val g = self.game3d:
+            return g.host.camera.pos_y
+        0.0
+
+    fn camera_z() -> f64:
+        if val g = self.game3d:
+            return g.host.camera.pos_z
+        0.0
+
+    fn frame_hash_str() -> text:
+        if val s = self.session2d:
+            return s.frame_hash_str()
+        ""
+
+fn _playhere_err(doc: EditorSceneDocument, code: text, object_id: text, field: text, msg: text) -> GameError:
+    GameError.create(code, doc.scene_path, object_id, field, msg)
+
+fn _start_3d_at(doc: EditorSceneDocument, x: f64, y: f64, z: f64) -> Result<PlayHereAt, GameError>:
+    if not is_finite_number(x) or not is_finite_number(y) or not is_finite_number(z):
+        return Err(_playhere_err(doc, "GAME-PLAYHERE-003", "", "start", "Play-Here start point must be finite"))
+    match GameTest3D.open(doc.manifest_path):
+        case Err(e):
+            Err(e)
+        case Ok(opened):
+            var gt = opened.with_sky_steps_rules()
+            gt.host.motor.reset_at(x, y, z)
+            # A fresh rig so the camera does not keep the spawn-point collision distance.
+            var rig = CameraRig3D.third_person_orbit()
+            rig.update(gt.host.scene, x, y, z)
+            gt.host.camera = rig
+            gt.host.prev_overlaps = []
+            Ok(PlayHereAt(
+                dimension: 3,
+                baseline_hash: doc.saved_hash,
+                session2d: None,
+                game3d: Some(gt),
+                active: true
+            ))
+
+# Start Play-Here. `entity_id` == "" starts at the scene's own spawn; otherwise
+# the 3D player and camera start at that entity's authored position.
+fn play_here_start_at(doc: EditorSceneDocument, entity_id: text) -> Result<PlayHereAt, GameError>:
+    val dim = doc.manifest.dimension
+    if dim == 2:
+        if entity_id != "":
+            return Err(_playhere_err(doc, "GAME-PLAYHERE-004", entity_id, "start", "2D Play-Here starts at the scene spawn only; entity placement is 3D-only"))
+        match doc.play_here_start():
+            case Err(e):
+                return Err(e)
+            case Ok(s):
+                return Ok(PlayHereAt(
+                    dimension: 2,
+                    baseline_hash: s.baseline_hash,
+                    session2d: Some(s),
+                    game3d: None,
+                    active: true
+                ))
+    if dim != 3:
+        return Err(_playhere_err(doc, "GAME-PLAYHERE-001", entity_id, "game.dimension", "Play-Here supports dimension 2 or 3, got {dim}"))
+    if entity_id == "":
+        match GameTest3D.open(doc.manifest_path):
+            case Err(e):
+                return Err(e)
+            case Ok(opened):
+                return Ok(PlayHereAt(
+                    dimension: 3,
+                    baseline_hash: doc.saved_hash,
+                    session2d: None,
+                    game3d: Some(opened.with_sky_steps_rules()),
+                    active: true
+                ))
+    var i: i64 = 0
+    while i < doc.objects.len():
+        val o = doc.objects[i]
+        if o.object_id.as_text() == entity_id:
+            return _start_3d_at(doc, o.pos_x, o.pos_y, o.pos_z)
+        i = i + 1
+    Err(_playhere_err(doc, "GAME-PLAYHERE-002", entity_id, "start", "unknown Play-Here entity '{entity_id}'"))
+
+# Start a 3D Play-Here session with the player at an explicit point (for
+# example the editor camera's focus point).
+fn play_here_start_at_point(doc: EditorSceneDocument, x: f64, y: f64, z: f64) -> Result<PlayHereAt, GameError>:
+    val dim = doc.manifest.dimension
+    if dim == 3:
+        return _start_3d_at(doc, x, y, z)
+    if dim == 2:
+        return Err(_playhere_err(doc, "GAME-PLAYHERE-004", "", "start", "2D Play-Here starts at the scene spawn only; point placement is 3D-only"))
+    Err(_playhere_err(doc, "GAME-PLAYHERE-001", "", "game.dimension", "Play-Here supports dimension 2 or 3, got {dim}"))
+
+fn play_here_stop_at(doc: EditorSceneDocument, sess: PlayHereAt):
+    if not sess.active:
+        return
+    if val s = sess.session2d:
+        doc.play_here_stop(s)
+    if val g = sess.game3d:
+        g.host.close()
+    sess.active = false
+
+export PlayHereAt, play_here_start_at, play_here_start_at_point, play_here_stop_at

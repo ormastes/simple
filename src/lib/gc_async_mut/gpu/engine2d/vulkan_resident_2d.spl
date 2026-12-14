@@ -80,7 +80,11 @@ use std.gc_async_mut.gpu.engine2d.sffi_vulkan.{
     vulkan_sffi_discard_command,
     vulkan_sffi_wait_fence,
     vulkan_sffi_destroy_fence, vulkan_sffi_fence_submission_supported,
-    vulkan_sffi_read_buffer_bytes
+    vulkan_sffi_read_buffer_bytes,
+    vulkan_sffi_timestamp_queries_supported,
+    vulkan_sffi_create_timestamp_pool, vulkan_sffi_destroy_timestamp_pool,
+    vulkan_sffi_cmd_reset_timestamp_pool, vulkan_sffi_cmd_write_timestamp,
+    vulkan_sffi_read_timestamp_tick
 }
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{vulkan_counted_submit_and_wait_fence}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_spirv.{spirv_resident_scene_consume}
@@ -121,6 +125,7 @@ struct Engine2dVulkanResidentSliceReport:
     frames_requested: i64
     frames_submitted: i64
     semantic_rebuilds: i64
+    readbacks: i64
     session_initialised: bool
     init_error: text
     device_name: text
@@ -156,6 +161,9 @@ struct Engine2dVulkanResidentSliceReport:
     device_scene_proof_buffer: i64
     device_scene_proof_checksum: [u8]
     device_scene_fences: [i64]
+    device_timestamp_available: bool
+    device_begin_ticks: i64
+    device_end_ticks: i64
     host_submit_ns: i64
     host_complete_ns: i64
     summary: text
@@ -215,6 +223,11 @@ class Engine2dVulkanResidentArena:
     device_scene_proof_buffer: i64
     device_scene_proof_checksum: [u8]
     device_scene_fences: [i64]
+    device_timestamp_pool: i64
+    device_timestamp_available: bool
+    device_begin_ticks: i64
+    device_end_ticks: i64
+    device_timestamp_has_first_begin: bool
 
 fn engine2d_vulkan_resident_scene_identity(rows: [u64]) -> u64:
     """Bounded rows-only prefilter: no growing text and no arithmetic overflow.
@@ -271,7 +284,12 @@ fn engine2d_vulkan_resident_arena(arena_id: u64, slot_count: u32, rows_per_slot:
         device_scene_bound_identity: 0u64,
         device_scene_proof_buffer: 0,
         device_scene_proof_checksum: [],
-        device_scene_fences: []
+        device_scene_fences: [],
+        device_timestamp_pool: 0,
+        device_timestamp_available: false,
+        device_begin_ticks: 0,
+        device_end_ticks: 0,
+        device_timestamp_has_first_begin: false
     )
 
 fn engine2d_vulkan_resident_scene_payload(rows: [u64]) -> [u8]:
@@ -387,6 +405,8 @@ impl Engine2dVulkanResidentArena:
             self.device_scene_pipeline = vulkan_sffi_create_compute_pipeline(self.device_scene_shader, "main", 4)
             if self.device_scene_pipeline <= 0:
                 return false
+        if self.device_timestamp_pool <= 0 and vulkan_sffi_timestamp_queries_supported():
+            self.device_timestamp_pool = vulkan_sffi_create_timestamp_pool(2)
         if self.device_scene_descriptor <= 0:
             val desc = vulkan_sffi_create_descriptor_set(self.device_scene_pipeline)
             if desc <= 0:
@@ -442,8 +462,15 @@ impl Engine2dVulkanResidentArena:
             ready = vulkan_sffi_bind_descriptors(cmd, self.device_scene_descriptor)
         if ready:
             ready = vulkan_sffi_push_constants(cmd, self.device_scene_pipeline, u32_to_bytes_le((rows.len() * 2) as u32))
+        val has_ts = self.device_timestamp_pool > 0
+        if ready and has_ts:
+            ready = vulkan_sffi_cmd_reset_timestamp_pool(cmd, self.device_timestamp_pool, 0, 2)
+        if ready and has_ts:
+            ready = vulkan_sffi_cmd_write_timestamp(cmd, false, self.device_timestamp_pool, 0)
         if ready:
             ready = vulkan_sffi_dispatch(cmd, 1, 1, 1)
+        if ready and has_ts:
+            ready = vulkan_sffi_cmd_write_timestamp(cmd, true, self.device_timestamp_pool, 1)
         if ready:
             ready = vulkan_sffi_end_compute(cmd)
         if not ready:
@@ -455,6 +482,15 @@ impl Engine2dVulkanResidentArena:
         val fence = vulkan_counted_submit_and_wait_fence(cmd)
         if fence <= 0:
             return false
+        if has_ts:
+            val t0 = vulkan_sffi_read_timestamp_tick(self.device_timestamp_pool, 0)
+            val t1 = vulkan_sffi_read_timestamp_tick(self.device_timestamp_pool, 1)
+            if t0 >= 0 and t1 >= t0:
+                if not self.device_timestamp_has_first_begin:
+                    self.device_begin_ticks = t0
+                    self.device_timestamp_has_first_begin = true
+                self.device_end_ticks = t1
+                self.device_timestamp_available = self.device_end_ticks >= self.device_begin_ticks
         self.device_scene_fences.push(fence)
         self.device_scene_dispatches = self.device_scene_dispatches + 1
         true
@@ -484,6 +520,11 @@ impl Engine2dVulkanResidentArena:
             if shader_released:
                 self.device_scene_shader = 0
             released = shader_released and released
+        if self.device_timestamp_pool > 0:
+            val pool_released = vulkan_sffi_destroy_timestamp_pool(self.device_timestamp_pool)
+            if pool_released:
+                self.device_timestamp_pool = 0
+            released = pool_released and released
         released
 
     me device_scene_matches(rows: [u64]) -> bool:
@@ -727,17 +768,9 @@ fn engine2d_vulkan_binary_identity() -> text:
     """
     env_get(ENGINE2D_VULKAN_BINARY_IDENTITY_ENV)
 
-fn engine2d_vulkan_device_evidence(device_name: text, device_type: text, driver_identity: text, host_submit_ns: i64, host_complete_ns: i64, transfer_bytes: i64, negative_control_passed: bool) -> Engine2dGpuDeviceEvidence:
-    """Device evidence for the Vulkan slice: real identities and real host timestamps only.
-
-    `device_timestamp_available` is reported false because this tree exposes no
-    Vulkan query-pool extern at all, so there is no honest device tick to read.
-    """
-    # TODO: [gpu][P2] When a VkQueryPool timestamp extern exists it must supply
-    # the timestamp-valid bits, the queue's timestampPeriod, and a begin/end tick
-    # pair written by vkCmdWriteTimestamp around the resident dispatch; only then
-    # may device_timestamp_available become true and device_begin/end_ticks be
-    # filled from the device instead of staying zero.
+fn engine2d_vulkan_device_evidence_with_timestamps(device_name: text, device_type: text, driver_identity: text, host_submit_ns: i64, host_complete_ns: i64, device_timestamp_available: bool, device_begin_ticks: i64, device_end_ticks: i64, transfer_bytes: i64, negative_control_passed: bool) -> Engine2dGpuDeviceEvidence:
+    """Device evidence for the Vulkan slice carrying real identities, host timing,
+    and VkQueryPool hardware begin/end ticks when supported by the live queue."""
     Engine2dGpuDeviceEvidence(
         binary_identity: engine2d_vulkan_binary_identity(),
         device_name: device_name,
@@ -745,11 +778,20 @@ fn engine2d_vulkan_device_evidence(device_name: text, device_type: text, driver_
         driver_identity: driver_identity,
         host_submit_ns: host_submit_ns,
         host_complete_ns: host_complete_ns,
-        device_timestamp_available: false,
-        device_begin_ticks: 0,
-        device_end_ticks: 0,
+        device_timestamp_available: device_timestamp_available,
+        device_begin_ticks: device_begin_ticks,
+        device_end_ticks: device_end_ticks,
         transfer_bytes: transfer_bytes,
         negative_control_passed: negative_control_passed
+    )
+
+fn engine2d_vulkan_device_evidence(device_name: text, device_type: text, driver_identity: text, host_submit_ns: i64, host_complete_ns: i64, transfer_bytes: i64, negative_control_passed: bool) -> Engine2dGpuDeviceEvidence:
+    """Device evidence helper defaulting device_timestamp_available to false when
+    no hardware query pool ticks are supplied by the caller."""
+    engine2d_vulkan_device_evidence_with_timestamps(
+        device_name, device_type, driver_identity,
+        host_submit_ns, host_complete_ns,
+        false, 0, 0, transfer_bytes, negative_control_passed
     )
 
 fn engine2d_vulkan_resident_device_ready() -> bool:
@@ -777,6 +819,7 @@ fn _resident_report(frames: i64, arena: Engine2dVulkanResidentArena, session_ini
         frames_requested: frames,
         frames_submitted: arena.frames_submitted,
         semantic_rebuilds: arena.semantic_rebuilds,
+        readbacks: 0,
         session_initialised: session_initialised,
         init_error: init_error,
         device_name: device_name,
@@ -812,9 +855,12 @@ fn _resident_report(frames: i64, arena: Engine2dVulkanResidentArena, session_ini
         device_scene_proof_buffer: arena.device_scene_proof_buffer,
         device_scene_proof_checksum: arena.device_scene_proof_checksum,
         device_scene_fences: arena.device_scene_fences,
+        device_timestamp_available: evidence.device_timestamp_available,
+        device_begin_ticks: evidence.device_begin_ticks,
+        device_end_ticks: evidence.device_end_ticks,
         host_submit_ns: evidence.host_submit_ns,
         host_complete_ns: evidence.host_complete_ns,
-        summary: "frames={arena.frames_submitted}/{frames};rebuilds={arena.semantic_rebuilds};scene_allocations={arena.device_scene_allocations};scene_uploads={arena.device_scene_uploads};scene_upload_bytes={arena.device_scene_upload_bytes};scene_reuses={arena.device_scene_reuses};scene_releases={arena.device_scene_releases};scene_upload_failures={arena.device_scene_upload_failures};scene_release_failures={arena.device_scene_release_failures};blocking_upload_calls={arena.device_scene_blocking_upload_calls};blocking_submit_calls={arena.blocking_queue_submit_calls};descriptor_binds={arena.device_scene_descriptor_binds};dispatches={arena.device_scene_dispatches};nonblocking_submits={arena.device_scene_nonblocking_submits};fence_waits={arena.device_scene_fence_waits};proof_initializations={arena.device_scene_proof_initializations};proof_init_bytes={arena.device_scene_proof_init_bytes};proof_readbacks={arena.device_scene_proof_readbacks};shader_consumed_at_least_once={arena.device_scene_shader_consumed};submit_failures={submit_failures};device={device_name};qualifies={qualifies};{engine2d_gpu_epoch_receipt_summary(receipt)}"
+        summary: "frames={arena.frames_submitted}/{frames};rebuilds={arena.semantic_rebuilds};readbacks=0;scene_allocations={arena.device_scene_allocations};scene_uploads={arena.device_scene_uploads};scene_upload_bytes={arena.device_scene_upload_bytes};scene_reuses={arena.device_scene_reuses};scene_releases={arena.device_scene_releases};scene_upload_failures={arena.device_scene_upload_failures};scene_release_failures={arena.device_scene_release_failures};blocking_upload_calls={arena.device_scene_blocking_upload_calls};blocking_submit_calls={arena.blocking_queue_submit_calls};descriptor_binds={arena.device_scene_descriptor_binds};dispatches={arena.device_scene_dispatches};nonblocking_submits={arena.device_scene_nonblocking_submits};fence_waits={arena.device_scene_fence_waits};proof_initializations={arena.device_scene_proof_initializations};proof_init_bytes={arena.device_scene_proof_init_bytes};proof_readbacks={arena.device_scene_proof_readbacks};shader_consumed_at_least_once={arena.device_scene_shader_consumed};submit_failures={submit_failures};ts_avail={evidence.device_timestamp_available};ts_begin={evidence.device_begin_ticks};ts_end={evidence.device_end_ticks};device={device_name};qualifies={qualifies};{engine2d_gpu_epoch_receipt_summary(receipt)}"
     )
 
 fn engine2d_vulkan_resident_slice_run(frames: i64, scene_rows: [u64], caps: u32) -> Engine2dVulkanResidentSliceReport:
@@ -883,7 +929,7 @@ fn engine2d_vulkan_resident_slice_run(frames: i64, scene_rows: [u64], caps: u32)
     val evidence = if submit_failures > 0 or not fences_retired or not arena.device_scene_shader_consumed or not released or arena.device_scene_release_failures > 0:
         engine2d_gpu_device_evidence_none()
     else:
-        engine2d_vulkan_device_evidence(session.device_name, session.device_type, session.driver_identity, submit_ns, complete_ns, transferred, negative_control_passed)
+        engine2d_vulkan_device_evidence_with_timestamps(session.device_name, session.device_type, session.driver_identity, submit_ns, complete_ns, arena.device_timestamp_available, arena.device_begin_ticks, arena.device_end_ticks, transferred, negative_control_passed)
     val proven = engine2d_gpu_epoch_advance(last, ENGINE2D_GPU_PHASE_GPU_FINISHED, evidence, engine2d_gpu_truth_none())
     # release() clears the identity fields, so copy them first.
     val device_name = session.device_name
@@ -907,5 +953,6 @@ export engine2d_vulkan_resident_frame
 export engine2d_vulkan_resident_request
 export engine2d_vulkan_binary_identity
 export engine2d_vulkan_device_evidence
+export engine2d_vulkan_device_evidence_with_timestamps
 export engine2d_vulkan_resident_device_ready
 export engine2d_vulkan_resident_slice_run

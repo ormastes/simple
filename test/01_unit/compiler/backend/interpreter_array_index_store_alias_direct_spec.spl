@@ -1,0 +1,160 @@
+# Value semantics of `xs[i] = v` around aliases, run directly (no embedded
+# frontend) so the Stage 2 binary executes it through `run`.
+#
+# The backend interpreter writes an index store in place when the binding's
+# array is a private copy made by an earlier store (Environment.owns_array);
+# every alias below must still see the array as it was when the alias was
+# taken.
+#
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/env.spl
+#
+# doc/08_tracking/bug/stage2_interp_copyout_spec_segv_over_8g_2026-12-13.md
+
+use std.spec.{describe, it, expect}
+
+struct AliasBox:
+    items: [i64]
+
+var alias_global: [i64] = [0, 0, 0]
+var alias_order_g: [i64] = [1, 2, 3]
+var alias_order_hits: i64 = 0
+
+fn alias_order_bump() -> i64:
+    alias_order_hits = alias_order_hits + 1
+    alias_order_g = [7, 7, 7]
+    0
+
+fn alias_bump_copy(xs: [i64]) -> i64:
+    var local = xs
+    local[0] = local[0] + 100
+    local[1] = 7
+    local[0]
+
+fn alias_join(xs: [i64]) -> text:
+    var parts: [text] = []
+    for x in xs:
+        parts.push(x.to_text())
+    parts.join(",")
+
+fn alias_rebind_line() -> text:
+    var a = [1, 2, 3]
+    a[0] = 10
+    a[1] = 20
+    val b = a
+    a[2] = 30
+    a[0] = 11
+    var c = b
+    c[1] = 99
+    "a={alias_join(a)} b={alias_join(b)} c={alias_join(c)}"
+
+fn alias_call_line() -> text:
+    var a = [1, 2, 3]
+    a[0] = 5
+    a[1] = 6
+    val got = alias_bump_copy(a)
+    a[2] = 9
+    "got={got} a={alias_join(a)}"
+
+fn alias_struct_line() -> text:
+    var a = [1, 2]
+    a[0] = 3
+    a[1] = 4
+    val box = AliasBox(items: a)
+    a[0] = 8
+    a[1] = 9
+    "box={alias_join(box.items)} a={alias_join(a)}"
+
+fn alias_closure_line() -> text:
+    var a = [1, 2]
+    a[0] = 3
+    a[1] = 4
+    val read0 = \: a[0]
+    a[0] = 50
+    a[1] = 60
+    "closure={read0()} a={alias_join(a)}"
+
+fn alias_nested_line() -> text:
+    var rows = [[0, 0], [0, 0]]
+    rows[0][1] = 1
+    rows[1][0] = 2
+    val row0 = rows[0]
+    rows[0][0] = 3
+    rows[0][1] = 4
+    "rows={alias_join(rows[0])}/{alias_join(rows[1])} row0={alias_join(row0)}"
+
+fn alias_loop_line() -> text:
+    var xs = [1, 2, 3, 4]
+    var seen: [i64] = []
+    for x in xs:
+        seen.push(x)
+        xs[0] = xs[0] + 10
+        xs[3] = 0
+    var n = 0
+    while n < 4:
+        xs[n] += 1
+        n = n + 1
+    xs[xs.len() - 1] = 77
+    "seen={alias_join(seen)} xs={alias_join(xs)}"
+
+fn alias_global_line() -> text:
+    alias_global[0] = 1
+    alias_global[1] = 2
+    val snap = alias_global
+    alias_global[2] = 3
+    alias_global[0] = 4
+    "g={alias_join(alias_global)} snap={alias_join(snap)}"
+
+# Evaluation order of `g[key()] = v` on a plain variable: the key is evaluated
+# before the container is read, so a key that rebinds g is not undone by the
+# store. Old Stage 2 (23f794da) read g first and wrote the stale copy back:
+# [1,6,9]. New Stage 2 gives [1,7,7]; the seed gives [7,7,7] because it writes
+# into the array g held before the rebind (seed array sharing, tracked in
+# seed_shares_stored_arrays_value_semantics_2026-12-13). The assertion pins the
+# part every engine must agree on: the rebind survives.
+fn alias_key_order_line() -> text:
+    alias_order_g[0] = 5
+    alias_order_g[1] = 6
+    alias_order_g[2] = 9
+    alias_order_g[alias_order_bump()] = 1
+    "tail={alias_order_g[1]},{alias_order_g[2]} hits={alias_order_hits}"
+
+fn alias_big_fill_line() -> text:
+    var out = [0; 4096]
+    var src: [i64] = []
+    for i in 0..4096:
+        src.push(i % 251)
+    for i in 0..src.len():
+        out[i] = src[i]
+    var sum = 0
+    for v in out:
+        sum = sum + v
+    "sum={sum} last={out[4095]}"
+
+describe "index store value semantics with in-place writes (direct)":
+    it "keeps a rebound alias unchanged by later stores":
+        expect(alias_rebind_line()).to_equal("a=11,20,30 b=10,20,3 c=10,99,3")
+
+    it "copies on write inside a callee and leaves the caller's array alone":
+        expect(alias_call_line()).to_equal("got=105 a=5,6,9")
+
+    it "keeps an array stored in a struct field unchanged":
+        expect(alias_struct_line()).to_equal("box=3,4 a=8,9")
+
+    it "keeps a closure capture unchanged":
+        expect(alias_closure_line()).to_equal("closure=3 a=50,60")
+
+    it "keeps a row taken from a nested array unchanged":
+        expect(alias_nested_line()).to_equal("rows=3,4/2,0 row0=0,1")
+
+    it "iterates the snapshot while the loop body stores":
+        expect(alias_loop_line()).to_equal("seen=1,2,3,4 xs=42,3,4,77")
+
+    it "keeps a snapshot of a module global unchanged":
+        expect(alias_global_line()).to_equal("g=4,2,3 snap=1,2,0")
+
+    it "keeps a rebind done by the index key expression":
+        expect(alias_key_order_line()).to_equal("tail=7,7 hits=1")
+
+    it "fills a large array element by element":
+        expect(alias_big_fill_line()).to_equal("sum=505160 last=79")

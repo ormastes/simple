@@ -1,0 +1,190 @@
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write, file_delete, env_get, env_set}
+use compiler.backend.llvm_native_link_runtime_owner.{
+    runtime_owner_split_sdn_row_v2,
+    llvm_runtime_owner_policy_resolved_archives_v2,
+    llvm_runtime_owner_policy_resolved_archives_strict_v2
+}
+use std.common.rt_hal.migration.pure_simple_verifier_v2.{
+    LegacyRtSourceScanV2, NmSymbolScanV2, PairedBenchVerdictV2,
+    BudgetGateInputV2, BudgetGateResultV2,
+    scan_source_zero_legacy_rt_v2, verify_nm_symbol_table_zero_rt_v2,
+    compute_paired_ucb95_ratio_v2, verify_separate_budget_gates_v2
+}
+
+describe "Wave-2 Pure-Simple runtime owner and verifier v2":
+    it "splits SDN rows with quoted comma-containing descriptions, escaped quotes, and unquoted columns":
+        val row = "pure_array, simple, v1-legacy-rt, \"libsimple, common.a\", \"note with \\\"quoted, text\\\"\", rt_array_len, none"
+        val cols = runtime_owner_split_sdn_row_v2(row)
+        expect(cols.len()).to_equal(7)
+        expect(cols[0]).to_equal("pure_array")
+        expect(cols[1]).to_equal("simple")
+        expect(cols[2]).to_equal("v1-legacy-rt")
+        expect(cols[3]).to_equal("libsimple, common.a")
+        expect(cols[4]).to_equal("note with \"quoted, text\"")
+        expect(cols[5]).to_equal("rt_array_len")
+        expect(cols[6]).to_equal("none")
+
+    it "enforces fail-closed archives and optional receipt directory in strict runtime owner policy resolution":
+        val prev_policy = env_get("SIMPLE_RUNTIME_OWNER_POLICY") ?? ""
+        val prev_dir = env_get("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR") ?? ""
+        val prev_req = env_get("SIMPLE_RUNTIME_OWNER_REQUIRE_ARCHIVES") ?? ""
+        val prev_allow = env_get("SIMPLE_RUNTIME_OWNER_ALLOW_MISSING_ARCHIVES") ?? ""
+        val prev_rcpt = env_get("SIMPLE_RUNTIME_OWNER_RECEIPT_DIR") ?? ""
+
+        val tmp_dir = "build/test_tmp/pure_simple_verifier_v2"
+        val rcpt_dir = tmp_dir + "/receipts"
+        expect(dir_create_all(tmp_dir)).to_equal(true)
+        expect(dir_create_all(rcpt_dir)).to_equal(true)
+
+        val policy_path = tmp_dir + "/strict_policy.sdn"
+        val archive_path = tmp_dir + "/libsimple_common.a"
+        val rcpt_path = rcpt_dir + "/pure_array.sdn"
+        val _del_arch0 = file_delete(archive_path)
+        val _del_rcpt0 = file_delete(rcpt_path)
+
+        val policy_sdn = "schema: \"simple-runtime-owner-policy/v1\"\nabi_gen: \"v1-legacy-rt\"\ndefault_owner: \"simple\"\n\nfamilies |family_id, owner, abi_gen, provider_archive, receipt_sha256, ceded_symbols, ownership_group|\n    pure_array, simple, v1-legacy-rt, libsimple_common.a, 0968ca0f8ba3758a12111e1f10c2121c6ae282c2f1a5921e4c78fc5805995025, \"rt_array_len, rt_array_len_safe\", none\n"
+        expect(file_write(policy_path, policy_sdn)).to_equal(true)
+
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", policy_path)
+        env_set("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR", tmp_dir)
+        env_set("SIMPLE_RUNTIME_OWNER_REQUIRE_ARCHIVES", "")
+        env_set("SIMPLE_RUNTIME_OWNER_ALLOW_MISSING_ARCHIVES", "")
+        env_set("SIMPLE_RUNTIME_OWNER_RECEIPT_DIR", "")
+
+        # Fails closed when archive is absent on disk
+        val missing_res = llvm_runtime_owner_policy_resolved_archives_strict_v2("simple")
+        expect(missing_res.is_err()).to_equal(true)
+        expect(missing_res.unwrap_err()).to_contain("ERR_MISSING_FAMILY_ARCHIVE")
+
+        # Explicit override allows missing archive check to pass when receipt dir is unset
+        env_set("SIMPLE_RUNTIME_OWNER_ALLOW_MISSING_ARCHIVES", "1")
+        val allowed_res = llvm_runtime_owner_policy_resolved_archives_strict_v2("simple").unwrap()
+        expect(allowed_res.len()).to_equal(1)
+        expect(allowed_res[0]).to_equal(archive_path)
+
+        # With receipt dir configured, missing family receipt fails closed
+        env_set("SIMPLE_RUNTIME_OWNER_ALLOW_MISSING_ARCHIVES", "")
+        expect(file_write(archive_path, "!<arch>\n")).to_equal(true)
+        env_set("SIMPLE_RUNTIME_OWNER_RECEIPT_DIR", rcpt_dir)
+        val missing_rcpt = llvm_runtime_owner_policy_resolved_archives_strict_v2("simple")
+        expect(missing_rcpt.is_err()).to_equal(true)
+        expect(missing_rcpt.unwrap_err()).to_contain("ERR_MISSING_FAMILY_RECEIPT")
+
+        # Present receipt + present archive succeeds
+        expect(file_write(rcpt_path, "schema: \"simple-runtime-migration-receipt/v1\"\n")).to_equal(true)
+        val ok_strict = llvm_runtime_owner_policy_resolved_archives_strict_v2("simple").unwrap()
+        expect(ok_strict.len()).to_equal(1)
+        expect(ok_strict[0]).to_equal(archive_path)
+
+        # Quote-aware parser in v2 policy resolver still works when ceded_symbols has a quoted comma
+        val ok_v2 = llvm_runtime_owner_policy_resolved_archives_v2("simple").unwrap()
+        expect(ok_v2.len()).to_equal(1)
+
+        env_set("SIMPLE_RUNTIME_OWNER_POLICY", prev_policy)
+        env_set("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR", prev_dir)
+        env_set("SIMPLE_RUNTIME_OWNER_REQUIRE_ARCHIVES", prev_req)
+        env_set("SIMPLE_RUNTIME_OWNER_ALLOW_MISSING_ARCHIVES", prev_allow)
+        env_set("SIMPLE_RUNTIME_OWNER_RECEIPT_DIR", prev_rcpt)
+        val _del_arch1 = file_delete(archive_path)
+        val _del_rcpt1 = file_delete(rcpt_path)
+        val _del_pol1 = file_delete(policy_path)
+
+    it "scans Pure-Simple source for legacy rt_ declarations and dynamic lookups while ignoring comments":
+        val clean_src = "# comment rt_foo and extern fn rt_bar\npub fn pure_array_len_v2(x: i64) -> i64:\n    val label = \"port_rt_metric\"  # inline rt_baz\n    x + 1\n"
+        val clean_scan = scan_source_zero_legacy_rt_v2(clean_src)
+        expect(clean_scan.clean).to_equal(true)
+        expect(clean_scan.match_count).to_equal(0)
+
+        val extern_src = "# header rt_ok\nextern fn rt_foo(x: i64) -> i64\n"
+        val extern_scan = scan_source_zero_legacy_rt_v2(extern_src)
+        expect(extern_scan.clean).to_equal(false)
+        expect(extern_scan.match_count).to_equal(1)
+
+        val dyn_src = "fn helper(name: text) -> text:\n    val sym = \"rt_bar\"\n    sym\n"
+        val dyn_scan = scan_source_zero_legacy_rt_v2(dyn_src)
+        expect(dyn_scan.clean).to_equal(false)
+        expect(dyn_scan.match_count).to_equal(1)
+
+    it "catches ELF, Mach-O, and COFF legacy rt_* symbols while allowing _simple_v2_*, crt_start, and port_*":
+        val clean_nm = "0000000000000100 T _simple_v2_array_len\n0000000000000200 T crt_start\n0000000000000300 T start_crt_init\n0000000000000400 T port_open\n"
+        val clean_res = verify_nm_symbol_table_zero_rt_v2(clean_nm).unwrap()
+        expect(clean_res.clean).to_equal(true)
+        expect(clean_res.legacy_rt_count).to_equal(0)
+
+        val elf_bad = verify_nm_symbol_table_zero_rt_v2("                 U rt_array_len\n0000000000000100 T crt_start\n")
+        expect(elf_bad.is_err()).to_equal(true)
+        expect(elf_bad.unwrap_err()).to_contain("ERR_LEGACY_RT_SYMBOL_PRESENT")
+        expect(elf_bad.unwrap_err()).to_contain("rt_array_len")
+
+        val macho_bad = verify_nm_symbol_table_zero_rt_v2("0000000000000040 T _rt_alloc\n")
+        expect(macho_bad.is_err()).to_equal(true)
+        expect(macho_bad.unwrap_err()).to_contain("_rt_alloc")
+
+        val coff_imp_bad = verify_nm_symbol_table_zero_rt_v2("                 U __imp_rt_env_get\n")
+        expect(coff_imp_bad.is_err()).to_equal(true)
+        expect(coff_imp_bad.unwrap_err()).to_contain("__imp_rt_env_get")
+
+        val coff_x86_bad = verify_nm_symbol_table_zero_rt_v2("009 00000000 UNDEF  notype       External     | __imp__rt_env_get\n")
+        expect(coff_x86_bad.is_err()).to_equal(true)
+        expect(coff_x86_bad.unwrap_err()).to_contain("__imp__rt_env_get")
+
+    it "computes paired UCB95 ratio verdicts for PASS, REGRESSED, INCONCLUSIVE, and rejects short samples":
+        val base10: [i64] = [1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000]
+        val fast10: [i64] = [800, 820, 810, 790, 805, 815, 795, 800, 810, 805]
+        val pass_v = compute_paired_ucb95_ratio_v2(base10, fast10).unwrap()
+        expect(pass_v.verdict).to_equal("PASS")
+        expect(pass_v.ucb95_ppm).to_be_less_than(1000001)
+
+        val slow10: [i64] = [1200, 1210, 1190, 1205, 1195, 1200, 1210, 1190, 1200, 1200]
+        val reg_v = compute_paired_ucb95_ratio_v2(base10, slow10).unwrap()
+        expect(reg_v.verdict).to_equal("REGRESSED")
+        expect(reg_v.ucb95_ppm).to_be_greater_than(1000000)
+
+        val noisy10: [i64] = [600, 1400, 600, 1400, 600, 1400, 600, 1400, 600, 1400]
+        val inc_v = compute_paired_ucb95_ratio_v2(base10, noisy10).unwrap()
+        expect(inc_v.mean_ppm).to_equal(1000000)
+        expect(inc_v.ucb95_ppm).to_be_greater_than(1000000)
+        expect(inc_v.verdict).to_equal("INCONCLUSIVE")
+
+        val short9: [i64] = [1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000]
+        val short_res = compute_paired_ucb95_ratio_v2(short9, short9)
+        expect(short_res.is_err()).to_equal(true)
+        expect(short_res.unwrap_err()).to_contain("ERR_INSUFFICIENT_SAMPLES")
+
+    it "rejects cross-metric compensation in separate budget gates":
+        val base = BudgetGateInputV2(
+            executable_bytes: 500000,
+            required_library_bytes: 200000,
+            cpu_p95_ns: 20000000,
+            peak_tree_kib: 64000,
+            cold_build_ns: 500000000,
+            warm_build_ns: 100000000
+        )
+        val ok_cand = BudgetGateInputV2(
+            executable_bytes: 450000,
+            required_library_bytes: 190000,
+            cpu_p95_ns: 18000000,
+            peak_tree_kib: 64000,
+            cold_build_ns: 480000000,
+            warm_build_ns: 95000000
+        )
+        val ok_res = verify_separate_budget_gates_v2(base, ok_cand)
+        expect(ok_res.passed).to_equal(true)
+        expect(ok_res.verdict).to_equal("PASS")
+        expect(ok_res.failed_gates.len()).to_equal(0)
+
+        # Smaller executable (-100KB) CANNOT offset larger required library (+10KB)
+        val offset_lib_cand = BudgetGateInputV2(
+            executable_bytes: 400000,
+            required_library_bytes: 210000,
+            cpu_p95_ns: 18000000,
+            peak_tree_kib: 64000,
+            cold_build_ns: 480000000,
+            warm_build_ns: 95000000
+        )
+        val fail_res = verify_separate_budget_gates_v2(base, offset_lib_cand)
+        expect(fail_res.passed).to_equal(false)
+        expect(fail_res.verdict).to_equal("FAIL")
+        expect(fail_res.failed_gates.len()).to_equal(1)
+        expect(fail_res.failed_gates[0]).to_equal("required_library_bytes")

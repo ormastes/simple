@@ -1,6 +1,6 @@
 # Windows Markdown discovery bypasses configured exclusions
 
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 
 The real whole-Markdown baseline selected 19,409 files and started executing `doc/01_research/...`, although `config/sdoctest.sdn` already excludes that family. The owner stopped this invalid configured selection and retained its interruption receipt under `build/verify/windows-whole-tests-20261130/markdown-baseline/`. Failures in those excluded research files are not release assertion regressions and were not tagged as development cases.
 
@@ -22,3 +22,7 @@ Producer: lazy5 build `156d68b87ed07d900f0ee4b354a390bd0269d7aa838c8`, default S
 Canonical documentization completed with one complete manual and zero stubs. The independent blocker-denying scan exited zero with a current mirror, 90/100 and zero blockers. Nonblocking findings include helper-delegated scenarios without explicit step calls, absent lifecycle artifacts for this focused repair, and intentional glob/test-path literals misclassified as missing lifecycle links. Those literals are matching inputs, not claimed research documents; no placeholder files or suppressions were added to satisfy the heuristic. The documented in-memory scorecard is 93/100; the final filesystem-aware scan records the additional fixture-path findings.
 
 Per-bug provider input/output and cache-read/cache-create token counts are unavailable. Comparable cohort average and ratio are unavailable; no usage values were estimated.
+
+close_evidence reproducer=test/01_unit/app/test_runner_new/sdoctest_windows_ignore_paths_spec.spl prevention=test/01_unit/app/test_runner_new/sdoctest_windows_glob_prevention_spec.spl
+
+Verified 2026-12-12 on release/1.0.0: reproducer 5/5 PASS, prevention 3/3 PASS (Windows x86-64, interpreter).

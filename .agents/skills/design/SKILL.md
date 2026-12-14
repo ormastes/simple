@@ -19,6 +19,7 @@ Missing/ambiguous routes and MDSOC+ on kernel/drivers fail closed.
 
 ## Phase 1: UI Design (if applicable)
 
+- **Mandatory First Step**: Read `doc/07_guide/ui/gui_guide.md` in full before designing any GUI, WM, theme, or TUI artifact (enforces `liquid`/`aqua` families, Golden Material Layering Law, patent-clean geometric window controls, low-latency analytical springs, and the 20-Point Mac-Comparison Rubric).
 - TUI: `doc/05_design/<feature>_tui.md`
 - GUI: `doc/05_design/<feature>_gui.md`
 - Capture plan for UI-facing specs:

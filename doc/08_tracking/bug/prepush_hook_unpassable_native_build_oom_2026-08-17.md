@@ -1,6 +1,8 @@
 # Pre-push hook is unpassable: check-native-extern-fabrication depends on native-build, which is SIGKILLed at >24 GB
 
-Status: OPEN (P1) — blocks every push to `main`, including releases.
+**Status:** FIXED (P1). Projected from the recorded tracker disposition.
+
+**Fixed for the release pre-push path on 2026-12-13.** Historical interpreted-worker memory use remains independently tracked.
 
 ## Symptom
 
@@ -220,3 +222,65 @@ either way, since native-build never ran.
 3. Pushing `main` no longer needs `--no-verify`.
 
 **Revalidated 2026-11-02: still plausible because OPEN (P1) — blocks every push to main, including releases; no merged fix commit with a passing regression is cited in this doc.**
+
+## 2026-12-12 release triage — historical blocking symptom narrowed
+
+At release pin `f1f140c9d10f7869ea0319ec546342290248229c`, the historical
+claim that every push is blocked by this guard no longer describes observed
+release maintenance. PRs #16197, #16205, #16206, #16209, #16212 and #16215
+were pushed through the configured mandatory local gates (16/16 PASS on
+their exact heads), reviewed, and merged through work-branch PRs. No
+`--no-verify` was used for those pushes. Direct main/release pushes remain
+forbidden by the independent PR-only repository policy.
+
+`check-native-extern-fabrication.shs` still exists. The current mandatory gate
+registry and checked workflow/hook wiring do not list that script by name.
+This is not evidence that its native-build control now completes or that the
+underlying native correctness obligation was retired; an absent guard may be
+an unwired guard. Criteria 1 and 2 remain unverified and no source-matched
+admitted product runner is deployed on this host. Keep the P1 row open and
+route the remaining acceptance to the native-build and guard-wiring owners.
+Do not treat successful unrelated pushes as a native-build fix or as
+sufficient evidence for obsolete retirement. No native reproducer was run.
+
+## 2026-12-13 Guard control flow and current push path
+
+The installed worktree launcher delegates to scripts/hooks/pre-push. Its
+tracked dispatcher and mandatory push registry do not invoke the full
+native probe. The release branch accepts work-branch PRs through the
+normal pre-push path. Commit fdac39ed89f records a separate admitted
+Stage 2 run with HIR and MIR sharding disabled. The full guard passed
+in 62.98 seconds with peak RSS of 694796 KiB. The historical interpreted
+worker's memory use remains unverified.
+
+A simulated exit 137 in the control build previously led to three compiler
+invocations. A second fixture passed by printing ctrl-ok with exit 0 on
+one run and returning 7 without that output on another. The guard now
+captures both observations from one execution and stops on a failed
+control. A killed or timed-out absent-symbol build stops the sequence even
+if it first printed the expected diagnostic. Required CI runs only the
+small guard self-tests. All 30 fixture assertions passed, including
+compiler call counts and wrapped timeouts. No full native build was run
+for this change.
+
+## 2026-12-13 release acceptance
+
+The guard now runs each single-source build with one thread and disables
+parse, HIR and MIR sharding for that subprocess. The caller retains its
+settings. The default absent case clears inherited strict policy and the
+strict case explicitly sets it. The fake compiler in the guard self-test
+checks each of these arguments and environment settings.
+
+The Linux system regression ran the full guard with all three sharding
+flags enabled in its parent. The self-hosted Stage 2 compiler
+`bccfa45a5d8914cb2d7213ac44c2316c340f5411b0fbfd78dbb989fa3791e9d8`
+built the 20-line control, which printed `ctrl-ok` and exited 7. Both
+default and strict builds diagnosed `lane_definitely_absent_probe`.
+GNU time measured 793552 KiB peak process RSS, below the 4 GiB regression
+limit. The current release workflow uses normal work-branch pushes and
+reviewed PRs. PR #16750 passed all 16 blocking gates without bypassing
+local verification. Protected branches continue to require PRs.
+
+The [historical interpreted-worker report](native_build_interpreted_worker_rss_blowup_2026-08-18.md)
+remains open. The measurements here cover the supported self-hosted worker
+and do not establish a memory bound for the older interpreter.

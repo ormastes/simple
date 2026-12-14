@@ -175,24 +175,43 @@ linked_closure_bytes_of() {
     echo "$total"
 }
 
-spl_file_count_of_path_list() {
-    path_list="$1"
-    old_ifs="$IFS"
+spl_file_count_of_path_list() (
+    # Split only on colons. Preserve spaces and literal glob characters.
+    set -f
     IFS=:
     total=0
-    for path in $path_list; do
+    case "$1" in
+        ""|:*|*:|*::*)
+            echo "ERROR: nothing was checked (empty source path)" >&2
+            exit 2 ;;
+    esac
+    for path in $1; do
         if [ -d "$path" ]; then
-            count="$(find "$path" -name '*.spl' | wc -l | tr -d ' ')"
-            total=$((total + count))
-        elif [ -f "$path" ]; then
-            case "$path" in
-                *.spl) total=$((total + 1)) ;;
-            esac
+            # Emit one byte per input, independent of newlines in filenames.
+            marks=$(find -H "$path" -type f -name '*.spl' -exec sh -c '
+                for file do
+                    [ -r "$file" ] || exit 1
+                    printf x || exit 1
+                done
+            ' count {} +) || {
+                echo "ERROR: incomplete source inventory in $path" >&2
+                exit 2
+            }
+            count=${#marks}
+        elif [ -f "$path" ] && [ -r "$path" ]; then
+            case "$path" in *.spl) count=1 ;; *) count=0 ;; esac
+        else
+            count=0
         fi
+        if [ "$count" -eq 0 ]; then
+            echo "ERROR: nothing was checked in $path" >&2
+            exit 2
+        fi
+        total=$((total + count))
     done
-    IFS="$old_ifs"
+    echo "OK: $total Simple source files checked" >&2
     echo "$total"
-}
+)
 
 field_of() {
     key="$1"
@@ -840,7 +859,7 @@ int main(void) {
     return 0;
 }
 EOF
-    if cc -Os -s "$GTK_SRC" -o "$GTK_BIN" $(pkg-config --cflags --libs "$gtk_pkg") >"$BUILD_DIR/gtk_build.log" 2>&1; then
+    if "${CC:-clang}" -Os -s "$GTK_SRC" -o "$GTK_BIN" $(pkg-config --cflags --libs "$gtk_pkg") >"$BUILD_DIR/gtk_build.log" 2>&1; then
         gtk_bytes="$(bytes_of "$GTK_BIN")"
         gtk_closure_bytes="$(linked_closure_bytes_of "$GTK_BIN" "$GTK_DEPS")"
         if have xvfb-run; then

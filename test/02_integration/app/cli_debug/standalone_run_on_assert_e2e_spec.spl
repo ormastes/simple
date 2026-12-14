@@ -1,0 +1,43 @@
+# @tag:in-development
+# Reason: N3-P1-2 — the deployed binary is the Rust seed, which ignores --on-assert=debug
+#   (no ASSERT-RECORD, Rust PANIC, rc=127). Needs a pure-Simple CLI binary; see
+#   doc/08_tracking/bug/on_assert_debug_ignored_by_seed_2026-12-09.md.
+# @req REQ-SSPEC-APP
+# End to end, no fixture eprint: `<simple> run <tmp.spl> --on-assert=debug` on a program with
+# a failing assert must print the interpreter's own ASSERT-RECORD line on stderr (location +
+# operands) and exit non-zero. On a binary that does not implement the flag this FAILS loudly;
+# it never skips. Set SIMPLE_BIN to the pure-Simple binary under test.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.io_runtime.{cwd, file_write, mkdir_p, process_run, env_get}
+
+val ROOT: text = "build/tmp/on_assert_e2e_spec"
+
+fn simple_bin() -> text:
+    val e = env_get("SIMPLE_BIN") ?? ""
+    if e != "":
+        return e
+    self_exe_path() ?? "bin/simple"
+
+fn record_line(err: text) -> text:
+    for l in err.split("\n"):
+        if l.trim().starts_with("ASSERT-RECORD "):
+            return l.trim()
+    ""
+
+describe "simple run --on-assert=debug end to end":
+    it "a failing assert emits the interpreter's ASSERT-RECORD with location and operands, and exits non-zero":
+        mkdir_p(ROOT)
+        val app = "{cwd()}/{ROOT}/assert_e2e_app.spl"
+        file_write(app, "print \"before\"\nassert 3 == 4, \"a=3 b=4\"\nprint \"after\"\n")
+        val r = process_run(simple_bin(), ["run", app, "--on-assert=debug"])
+        val rec = record_line(r.1)
+        expect(rec != "").to_equal(true)
+        expect(rec.contains(" at ")).to_equal(true)
+        expect(rec.contains("assert_e2e_app.spl:2")).to_equal(true)
+        expect(rec.contains("message=a=3 b=4")).to_equal(true)
+        expect(r.0.contains("before")).to_equal(true)
+        expect(r.0.contains("after")).to_equal(false)
+        expect(r.2 != 0).to_equal(true)
+        # Not the seed's Rust panic exit.
+        expect(r.2 != 127).to_equal(true)

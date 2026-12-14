@@ -103,7 +103,9 @@ pub use aes::{
 };
 
 // Re-export object types
+pub use objects::jit_literal_index_reader;
 pub use objects::{RuntimeClosure, RuntimeEnum, RuntimeObject, RuntimeShared, RuntimeUnique, RuntimeWeak};
+pub use objects::{CLOSURE_FACTS_ARITY_MASK, CLOSURE_FACTS_ARITY_SHIFT, CLOSURE_FACTS_FRESH_RESULT_BIT};
 
 // Re-export SFFI object types
 pub use sffi_object::{
@@ -145,16 +147,16 @@ pub use collections::{
     rt_transient_heap_adopt, session_adopt_visits_debug, session_heap_owns,
     transient_heap_scope_paused, rt_byte_array_new, rt_byte_array_new_len, rt_bytes_u32_le_at, rt_bytes_u64_le_at,
     rt_bytes_u8_at, rt_bytes_u8_set, rt_collection_set, rt_contains, rt_cstring_to_text, rt_hash_text, rt_for_iterable, rt_index_get, rt_get,
-    rt_index_set, rt_len, rt_range, rt_range_inclusive, rt_slice, rt_slice_text_bytes, rt_string_char_at, rt_interp_cstr, rt_string_bytes,
+    rt_index_set, rt_len, rt_range, rt_range_inclusive, rt_slice, rt_slice_text_bytes, rt_string_slice_fresh, rt_string_char_at, rt_interp_cstr, rt_string_bytes,
     rt_string_chars, rt_string_lines, rt_string_byte_at, rt_string_char_code_at, rt_string_concat, rt_string_contains,
-    rt_string_data, rt_string_ends_with, rt_string_eq, rt_string_find, rt_string_free, rt_string_capitalize,
+    rt_string_data, rt_string_ends_with, rt_string_eq, rt_string_find, rt_string_free, rt_string_release_fresh, rt_string_unscoped, rt_object_unscoped, rt_object_release_ok, rt_string_capitalize,
     rt_string_char_count, rt_string_to_digit, rt_string_chomp, rt_string_index_of, rt_string_is_alnum, rt_string_is_alpha,
     rt_string_is_digit, rt_string_is_whitespace, rt_string_join, rt_string_len, rt_string_new, rt_string_new_literal,
     rt_string_remove_prefix, rt_string_remove_suffix, rt_string_repeat, rt_string_replace, rt_string_replace_first,
     rt_string_rfind, rt_string_squeeze, rt_string_swapcase, rt_string_title, rt_string_trim_end_matches,
     rt_string_trim_start_matches, rt_string_center, rt_string_find_all, rt_string_pad_left, rt_string_pad_right,
     rt_string_substr, rt_string_substr_from, rt_string_zfill, rt_drop, rt_reverse, rt_reverse_mut, rt_sort,
-    rt_string_partition, rt_string_rpartition, rt_string_sorted, rt_take, rt_string_parse_int, rt_any_to_int_opt, rt_string_split,
+    rt_string_partition, rt_string_rpartition, rt_string_sorted, rt_take, rt_string_parse_int, rt_any_to_int_opt, rt_string_split, rt_string_count,
     rt_string_split_limit, rt_string_starts_with, rt_string_to_float, rt_string_to_int, rt_string_to_int_lenient,
     rt_string_to_lower, rt_string_to_upper, rt_string_trim, rt_string_trim_end, rt_string_trim_start, rt_to_string,
     rt_tuple_get, rt_tuple_len, rt_tuple_new, rt_tuple_set, rt_typed_bytes_u8_data_at, rt_array_is_byte_packed, rt_typed_bytes_u8_push,
@@ -165,6 +167,8 @@ pub use collections::{
     rt_typed_words_u64_push_known_data_at, rt_typed_words_u64_raw_data_at, rt_typed_words_u64_set,
     rt_typed_words_u64_store_known_data_at, rt_typed_words_u64_unchecked, rt_typed_words_i64_at,
     rt_typed_words_i64_push, rt_typed_words_i64_set, rt_typed_words_byte_write_trap, rt_trap_index_oob, rt_trap_div_zero,
+    rt_trap_negative_exponent,
+    rt_float_array_extend, rt_float_array_numeric_input,
     rt_array_new_with_cap_f64, rt_typed_f64_at, rt_typed_f64_push, rt_typed_f64_set, rt_typed_f64_store_type_trap,
 };
 pub use collections::note_user_threads_started;
@@ -255,15 +259,22 @@ pub use hpcollections::{
 
 // Re-export object SFFI functions
 pub use objects::{
-    declared_variant_discriminant, enum_display_name, hash_variant_discriminant, register_enum_display_name, register_enum_variants, rt_closure_func_ptr, rt_closure_get_capture, rt_closure_new, rt_closure_release,
+    declared_variant_discriminant, enum_display_name, hash_variant_discriminant, register_enum_display_name, register_enum_variants, rt_closure_borrows_text, rt_closure_new_text_borrow, rt_closure_boundary_facts, rt_closure_func_ptr, rt_closure_set_boundary_facts, rt_closure_get_capture, rt_closure_new, rt_closure_release, rt_closure_release_fresh, rt_closure_unscoped,
     rt_closure_retain, rt_closure_set_capture, closure_pin_stats,
-    rt_enum_check_discriminant, rt_enum_check_variant, rt_enum_discriminant, rt_enum_id, rt_enum_new, rt_enum_new_none, rt_enum_payload, rt_enum_box_free, rt_enum_release_fresh, rt_float_release_fresh, rt_is_none_variant, rt_enum_register_name, rt_enum_register_renderer, enum_renderer,
+    rt_enum_check_discriminant, rt_enum_check_variant, rt_enum_discriminant, rt_enum_id, rt_enum_new, rt_enum_new_none, rt_enum_payload, rt_enum_box_free, rt_enum_release_fresh, rt_float_release_fresh, rt_float_release_fresh_unless_returned, rt_float_unscoped_token, rt_is_none_variant, rt_enum_register_name, rt_enum_register_renderer, enum_renderer,
+    rt_option_release_local,
     rt_try_is_absent,
     rt_option_map,
     rt_object_class_id, rt_object_field_count, rt_object_field_get, rt_object_field_set, rt_object_new, rt_is_some,
     rt_option_float_bits,
     rt_option_float_pack,
     rt_option_float_tag,
+    rt_option_float_tagged,
+    rt_float_option_release_word,
+    rt_box_flat_i64_option_for_any,
+    rt_box_flat_bool_option_for_any,
+    rt_box_flat_f64_option_for_any,
+    rt_box_tagged_option_for_any,
     rt_unwrap_or_self, rt_unwrap_or_trap, rt_unwrap_or_value, rt_expect_or_trap, rt_heap_ref_wellformed,
 };
 
@@ -356,6 +367,7 @@ pub use sffi::{
     rt_value_is_array, rt_value_is_bool, rt_value_is_float, rt_value_is_heap, rt_value_is_int, rt_value_is_nil,
     rt_value_nil, rt_value_not_callable, rt_value_to_ptr, rt_value_truthy, rt_value_unbox_int,
 };
+pub use objects::rt_enum_register_raw_f64_payload;
 
 // Re-export interpreter bridge handler setters (for compiler crate)
 pub use sffi::{set_interp_call_handler, set_interp_eval_handler, InterpCallFn, InterpEvalFn};

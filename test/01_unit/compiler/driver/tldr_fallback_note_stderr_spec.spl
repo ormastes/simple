@@ -1,0 +1,66 @@
+"""
+## Purpose and audience
+
+Purpose: pin that the TLDR summary fallback note is a stderr diagnostic.
+Audience: engineers changing `src/compiler/80.driver/cache/tldr_summary_v1.spl`.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/driver/tldr_fallback_note_stderr_spec.spl`.
+2. Every scenario must pass; a failure means compiler noise reaches a program's stdout again.
+
+## Compatibility and limitations
+
+Shells out to `simple run` so stdout and stderr are captured separately.
+Set SIMPLE_BIN to target a specific binary; default `bin/simple`.
+"""
+
+"""
+# TLDR fallback note goes to stderr
+
+Bug `tldr_fallback_note_prints_to_stdout_2026-12-09`: `_tldr_note_fallback_v1`
+used `print`, so a release Stage 2 wrote 37 `[tldr-fallback] module=...
+reason=unsupported:print` lines on stdout ahead of the user's own output.
+The fixture triggers one `unsupported:print` fallback and then prints
+`USER-FIRST`; stdout must start with that line and carry no tag, stderr must
+carry the tag, and the fallback must still be counted and recorded as a row.
+"""
+use std.spec.step
+
+use std.spipe.*
+use std.io.{process_run, env_get}
+
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+fn run_probe() -> (text, text, i64):
+    process_run(simple_binary(), ["run", "test/fixtures/tldr_fallback_stderr/probe.spl"])
+
+describe "TLDR summary fallback note":
+    # @manual scenario evidence
+
+    it "keeps the tag off stdout so the program's own line comes first":
+        # @req REQ-SSPEC-UNIT
+        step("keeps the tag off stdout so the program's own line comes first")
+        val (stdout, _stderr, code) = run_probe()
+        expect(code).to_equal(0)
+        expect_not(stdout.contains("[tldr-fallback]"))
+        expect(stdout.trim().starts_with("USER-FIRST"))
+
+    it "writes the tag to stderr":
+        # @req REQ-SSPEC-UNIT
+        step("writes the tag to stderr")
+        val (_stdout, stderr, _code) = run_probe()
+        expect(stderr).to_contain("[tldr-fallback] module=probe.fallback_mod reason=unsupported:print")
+
+    it "still counts the fallback and records its row":
+        # @req REQ-SSPEC-UNIT
+        step("still counts the fallback and records its row")
+        val (stdout, _stderr, _code) = run_probe()
+        expect(stdout).to_contain("USER-FIRST row=true counted=1")

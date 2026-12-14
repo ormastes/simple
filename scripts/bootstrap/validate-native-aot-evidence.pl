@@ -38,7 +38,7 @@ while (my $line = <$fh>) {
     # The runner retired terminal JSON. Match its supported text file verdicts
     # exactly; pending/skipped/cached suffixes cannot become executed evidence.
     $line !~ /^\{"success":/ or fail('retired terminal JSON result');
-    if ($line =~ /^  PASS  (.+) \(([0-9]+) passed, [0-9]+ms\)(?: \[setup: [0-9]+ms\])?\z/) {
+    if ($line =~ /^  PASS  (.+) \(([0-9]+) passed, [0-9]+ms(?:, peak_rss=[0-9]+KiB)?\)(?: \[setup: [0-9]+ms\])?\z/) {
         push @files, { path => $1, passed => $2, failed => 0, skipped => 0, pending => 0 };
     } elsif ($line =~ /^  (?:PASS|FAIL|CRASH|TERM|TOUT|NRUN|VACU|SKIP|PEND)  / ||
              $line =~ /^        Error:/) {

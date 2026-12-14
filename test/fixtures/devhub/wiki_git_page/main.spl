@@ -1,0 +1,210 @@
+use app.io.cli_ops.get_args
+use app.build.trusted_git_process.run_isolated_build_git_v1
+use app.io.mod.{file_is_regular_no_follow, file_write_bytes, file_read_regular_no_follow_bounded}
+use app.devhub.project_authority_v1.*
+use app.devhub.project_binding_registry_v1.{DevHubProjectBindingResolverV1, devhub_project_binding_resolver_v1}
+use app.devhub.wiki_git_generation_registry_v1.DevHubWikiGitRegistrationV1
+use app.devhub.wiki_git_page_v1.*
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, ExecutionPermitV1, AuditDurabilityObligation}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.AuthorityStoreV1
+use std.common.base_encoding.utilities.text_to_bytes_linear
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.common.text_bytes.text_to_utf8_bytes
+
+fn _permit(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1,
+        op: DevHubProjectOperationV1) -> ExecutionPermitV1:
+    val dur = if op == DevHubProjectOperationV1.Read:
+        AuditDurabilityObligation.Buffered
+    else:
+        AuditDurabilityObligation.DurableIntentBeforeEffect
+    ExecutionPermitV1(permit_id: "wiki-fixture-permit", operation: devhub_project_operation_v1(op),
+        resource: devhub_project_resource_v1(scope), principal: session.principal,
+        session_id: session.session_id, session_generation: session.session_generation,
+        policy_revision: scope.policy_revision, expires_at_ms: 500, durability: dur)
+
+fn _ack_ok(intent: DevHubWikiWriteIntentV1) -> Result<bool, text>:
+    Ok(intent.operation_id != "" and intent.intent_digest != "")
+
+fn _ack_fail(intent: DevHubWikiWriteIntentV1) -> Result<bool, text>:
+    Ok(false)
+
+fn _setup_bindings(scratch: text) -> DevHubProjectBindingResolverV1:
+    val rows = [
+        SdnValue.Dict({"realm": SdnValue.String("team"), "selector": SdnValue.String("main-wiki"),
+            "projectId": SdnValue.String("docs"), "repositoryId": SdnValue.String("repo-docs"),
+            "wikiOwnerId": SdnValue.String("wiki-docs"), "roomWorkspaceId": SdnValue.String("room-docs")}),
+        SdnValue.Dict({"realm": SdnValue.String("team"), "selector": SdnValue.String("sha1-wiki"),
+            "projectId": SdnValue.String("legacy"), "repositoryId": SdnValue.String("repo-legacy"),
+            "wikiOwnerId": SdnValue.String("wiki-legacy"), "roomWorkspaceId": SdnValue.String("room-legacy")})
+    ]
+    val cfg = SdnValue.Dict({"schema": SdnValue.String("devhub-project-bindings/1"), "bindings": SdnValue.Array(rows)})
+    devhub_project_binding_resolver_v1(text_to_bytes_linear(sdn_encode_canonical(cfg))).unwrap()
+
+fn _owner(scratch: text, projects: DevHubProjectBindingResolverV1) -> Result<DevHubWikiGitPageOwnerV1, text>:
+    val regs = [
+        DevHubWikiGitRegistrationV1(realm: "team", project_id: "docs", repository_id: "repo-docs",
+            wiki_owner_id: "wiki-docs", wiki_root: scratch + "/wiki-root",
+            bare_repository: scratch + "/wiki.git", target_ref: "refs/heads/wiki"),
+        DevHubWikiGitRegistrationV1(realm: "team", project_id: "legacy", repository_id: "repo-legacy",
+            wiki_owner_id: "wiki-legacy", wiki_root: scratch + "/wiki-sha1-root",
+            bare_repository: scratch + "/wiki-sha1.git", target_ref: "refs/heads/wiki")
+    ]
+    devhub_wiki_git_page_owner_v1(projects, regs, scratch + "/scratch-parent")
+
+fn _run_single(scratch: text, c0: text, c0_sha1: text) -> i64:
+    var store = AuthorityStoreV1.new("team")
+    store.register_principal("alice")
+    store.register_principal("mallory")
+    val alice = store.create_session("alice", "dev-1", "fixture", 100, 1000).unwrap()
+    val scope = DevHubProjectScopeV1(realm: alice.realm, project_id: "docs", policy_revision: store.policy_revision)
+    val scope_sha1 = DevHubProjectScopeV1(realm: alice.realm, project_id: "legacy", policy_revision: store.policy_revision)
+    val read_p = _permit(alice, scope, DevHubProjectOperationV1.Read)
+    val edit_p = _permit(alice, scope, DevHubProjectOperationV1.Edit)
+    val read_p1 = _permit(alice, scope_sha1, DevHubProjectOperationV1.Read)
+    val edit_p1 = _permit(alice, scope_sha1, DevHubProjectOperationV1.Edit)
+    val projects = _setup_bindings(scratch)
+    val owner_res = _owner(scratch, projects)
+    if owner_res.is_err(): return 10
+    val owner = owner_res.unwrap()
+
+    # Scratch-inside-bare overlap guard
+    if devhub_wiki_git_page_owner_v1(projects, [DevHubWikiGitRegistrationV1(realm: "team", project_id: "docs",
+            repository_id: "repo-docs", wiki_owner_id: "wiki-docs", wiki_root: scratch + "/wiki-root",
+            bare_repository: scratch + "/wiki.git", target_ref: "refs/heads/wiki")],
+            scratch + "/wiki.git").is_ok():
+        return 11
+
+    # Immutable read checks
+    val page0 = owner.read_current_page(store, alice, "main-wiki", read_p, 200, c0, "guide.md")
+    if page0.is_err() or page0.unwrap().markdown != "# V0\n": return 12
+    val symlink_err = owner.read_current_page(store, alice, "main-wiki", read_p, 200, c0, "link.md")
+    if symlink_err.is_ok() or symlink_err.unwrap_err() != "wiki_page_unsafe_mode": return 13
+    val stale_head = owner.read_current_page(store, alice, "main-wiki", read_p, 200, "0000000000000000000000000000000000000000000000000000000000000000", "guide.md")
+    if stale_head.is_ok() or stale_head.unwrap_err() != "wiki_revision_conflict": return 14
+    val traversal = owner.read_current_page(store, alice, "main-wiki", read_p, 200, c0, "../secret.md")
+    if traversal.is_ok() or traversal.unwrap_err() != "wiki_invalid_request": return 15
+
+    # Read permit cannot prepare write draft
+    val write_denied = owner.prepare_draft(store, alice, "main-wiki", read_p, 200, "op-bad", c0, "guide.md", "# No\n", "no")
+    if write_denied.is_ok() or write_denied.unwrap_err() != "wiki_write_denied": return 16
+
+    # Two independent drafts from c0 -> first publishes (c1), second hits Conflict(c1)
+    val d1_res = owner.prepare_draft(store, alice, "main-wiki", edit_p, 200, "op-1", c0, "guide.md", "# V1\n", "v1")
+    val d2_res = owner.prepare_draft(store, alice, "main-wiki", edit_p, 200, "op-2", c0, "guide.md", "# V2\n", "v2")
+    if d1_res.is_err() or d2_res.is_err(): return 17
+    val d1 = d1_res.unwrap()
+    val d2 = d2_res.unwrap()
+
+    val pub1 = owner.publish_draft(store, alice, d1, edit_p, 210, _ack_ok)
+    if pub1.is_err(): return 18
+    var c1 = ""
+    match pub1.unwrap():
+        case Published(r1):
+            c1 = r1.commit_oid
+            if r1.previous_oid != c0 or r1.relative_path != "guide.md": return 19
+        case Conflict(_, _): return 19
+
+    # Immutable read_at_commit(c0) preserves # V0 while current c1 returns # V1
+    val old_page = owner.read_at_commit(store, alice, "main-wiki", read_p, 220, c0, "guide.md")
+    val cur_page = owner.read_current_page(store, alice, "main-wiki", read_p, 220, c1, "guide.md")
+    if old_page.is_err() or old_page.unwrap().markdown != "# V0\n": return 20
+    if cur_page.is_err() or cur_page.unwrap().markdown != "# V1\n": return 21
+
+    # Publishing d2 pinned at stale c0 returns Conflict(c1) cleanly without corrupting c1
+    val pub2_conflict = owner.publish_draft(store, alice, d2, edit_p, 230, _ack_ok)
+    if pub2_conflict.is_err(): return 22
+    match pub2_conflict.unwrap():
+        case Conflict(actual_oid, retained):
+            if actual_oid != c1 or retained.draft_id != d2.draft_id: return 23
+        case Published(_): return 23
+    val _disc = owner.discard_draft(d2)
+
+    # Rebase d2 onto c1 with a new draft, test failed ack, then publish with valid ack -> c2
+    val d2_rebased = owner.prepare_draft(store, alice, "main-wiki", edit_p, 240, "op-2-rebased", c1, "guide.md", "# V2\n", "v2").unwrap()
+    val refused_ack = owner.publish_draft(store, alice, d2_rebased, edit_p, 245, _ack_fail)
+    if refused_ack.is_ok() or refused_ack.unwrap_err() != "wiki_durable_intent_refused": return 24
+    val pub2 = owner.publish_draft(store, alice, d2_rebased, edit_p, 250, _ack_ok)
+    if pub2.is_err(): return 25
+    var c2 = ""
+    match pub2.unwrap():
+        case Published(r2): c2 = r2.commit_oid
+        case Conflict(_, _): return 25
+
+    # Idempotent operation_id reuse rejected (both mismatched reuse and same-digest replay)
+    val dup_draft = owner.prepare_draft(store, alice, "main-wiki", edit_p, 255, "op-2-rebased", c2, "guide.md", "# V3\n", "v3").unwrap()
+    val dup_err = owner.publish_draft(store, alice, dup_draft, edit_p, 260, _ack_ok)
+    if dup_err.is_ok() or dup_err.unwrap_err() != "idempotent operation_id reused with different intent digest": return 26
+    val _disc_dup = owner.discard_draft(dup_draft)
+    val replay_draft = owner.prepare_draft(store, alice, "main-wiki", edit_p, 261, "op-2-rebased", c1, "guide.md", "# V2\n", "v2").unwrap()
+    val replay_err = owner.publish_draft(store, alice, replay_draft, edit_p, 262, _ack_ok)
+    if replay_err.is_ok() or replay_err.unwrap_err() != "wiki_duplicate_operation": return 32
+    val _disc_replay = owner.discard_draft(replay_draft)
+
+    # Prepare draft on SHA-1 repo too
+    val d_sha1 = owner.prepare_draft(store, alice, "sha1-wiki", edit_p1, 265, "op-sha1", c0_sha1, "sha1.md", "# SHA1\n", "sha1").unwrap()
+    val pub_sha1 = owner.publish_draft(store, alice, d_sha1, edit_p1, 270, _ack_ok)
+    if pub_sha1.is_err(): return 27
+    match pub_sha1.unwrap():
+        case Published(r_s1):
+            val got_s1 = owner.read_current_page(store, alice, "sha1-wiki", read_p1, 275, r_s1.commit_oid, "sha1.md")
+            if got_s1.is_err() or got_s1.unwrap().markdown != "# SHA1\n": return 28
+        case Conflict(_, _): return 27
+
+    # Mid-flight session revocation after prepare_draft blocks publish_draft before ref advance
+    val d_revoked = owner.prepare_draft(store, alice, "main-wiki", edit_p, 280, "op-revoked", c2, "guide.md", "# Revoked\n", "rev").unwrap()
+    if not store.revoke_session(alice.session_id.value): return 29
+    val rev_res = owner.publish_draft(store, alice, d_revoked, edit_p, 290, _ack_ok)
+    if rev_res.is_ok() or rev_res.unwrap_err() != "wiki_write_denied": return 30
+    val _disc_rev = owner.discard_draft(d_revoked)
+
+    if not file_write_bytes(scratch + "/c2.oid", text_to_utf8_bytes(c2)): return 31
+    print "PASS immutable bare-git page reader, isolated drafts, conflict preservation, revocation and SHA-1/SHA-256 checks"
+    0
+
+fn _run_race_worker(scratch: text, expected_oid: text, tag: text) -> i64:
+    var store = AuthorityStoreV1.new("team")
+    store.register_principal("alice")
+    val alice = store.create_session("alice", "worker-" + tag, "fixture", 100, 5000).unwrap()
+    val scope = DevHubProjectScopeV1(realm: alice.realm, project_id: "docs", policy_revision: store.policy_revision)
+    val edit_p = _permit(alice, scope, DevHubProjectOperationV1.Edit)
+    val projects = _setup_bindings(scratch)
+    val owner = _owner(scratch, projects).unwrap()
+    val draft = owner.prepare_draft(store, alice, "main-wiki", edit_p, 200, "race-" + tag, expected_oid, "guide.md", "# Winner " + tag + "\n", "race " + tag).unwrap()
+    val res = owner.publish_draft(store, alice, draft, edit_p, 250, _ack_ok)
+    if res.is_err(): return 50
+    var status_line = ""
+    match res.unwrap():
+        case Published(receipt):
+            status_line = "published:" + receipt.commit_oid
+        case Conflict(actual_oid, retained):
+            val _d = owner.discard_draft(retained)
+            status_line = "conflict:" + actual_oid
+    if not file_write_bytes(scratch + "/race-" + tag + ".out", text_to_utf8_bytes(status_line)): return 51
+    0
+
+fn _run_verify_race(scratch: text, winner_oid: text, expected_tag: text) -> i64:
+    var store = AuthorityStoreV1.new("team")
+    store.register_principal("alice")
+    val alice = store.create_session("alice", "verifier", "fixture", 100, 5000).unwrap()
+    val scope = DevHubProjectScopeV1(realm: alice.realm, project_id: "docs", policy_revision: store.policy_revision)
+    val read_p = _permit(alice, scope, DevHubProjectOperationV1.Read)
+    val projects = _setup_bindings(scratch)
+    val owner = _owner(scratch, projects).unwrap()
+    val page = owner.read_current_page(store, alice, "main-wiki", read_p, 200, winner_oid, "guide.md")
+    if page.is_err(): return 60
+    if page.unwrap().markdown != "# Winner " + expected_tag + "\n": return 61
+    print "PASS two-process concurrent bare-git CAS winner verified"
+    0
+
+fn main() -> i64:
+    val args = get_args()
+    if args.len() < 5: return 90
+    val scratch = args[args.len() - 4]
+    val arg1 = args[args.len() - 3]
+    val arg2 = args[args.len() - 2]
+    val mode = args[args.len() - 1]
+    if mode == "single": return _run_single(scratch, arg1, arg2)
+    if mode == "race": return _run_race_worker(scratch, arg1, arg2)
+    if mode == "verify-race": return _run_verify_race(scratch, arg1, arg2)
+    91

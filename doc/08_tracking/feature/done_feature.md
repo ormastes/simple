@@ -2,5 +2,5 @@
 
 **Database:** `doc/08_tracking/feature/feature_db.sdn`
 
-| ID | Group | Priority | Title | Requirement | External |
-|----|-------|----------|-------|-------------|----------|
+| ID | Group | Lifecycle | Intake | Priority | Title | Requirement | External |
+|----|-------|-----------|--------|----------|-------|-------------|----------|

@@ -1,5 +1,7 @@
 # Bug: RISC-V 64 full-kernel boot path fails rv64 codegen (interrupt.spl + privilege_bridge.spl)
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 **ID:** riscv64-kernel-codegen-blocker-2026-07-20
 **Domain:** compiler/backend (rv64 MIR + codegen), os/simpleos
 **Severity:** blocker (for the rv64 boot→login→ls→launch goal)

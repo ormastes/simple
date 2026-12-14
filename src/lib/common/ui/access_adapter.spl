@@ -3,7 +3,8 @@
 # Runtime selection of additive snapshot adapters. The initial implementation
 # provides a working null adapter and a registry of target->adapter bindings.
 
-use common.ui.access_source.{UiAccessAdapterTarget, UiAccessSnapshotEnvelope, UiAccessIssue, ui_access_issue_warning, ui_access_snapshot_envelope_empty}
+use common.ui.access_source.{UiAccessAdapterTarget, UiAccessSnapshotEnvelope, UiAccessIssue, ui_access_issue_error, ui_access_issue_warning, ui_access_snapshot_envelope, ui_access_snapshot_envelope_empty, ui_access_source_meta}
+use common.ui.access_types.{UiAccessSurface, UiAccessNode, UiAccessSnapshot, UI_ACCESS_PROTOCOL_VERSION}
 
 struct UiAccessAdapterRegistryEntry:
     target: UiAccessAdapterTarget
@@ -68,7 +69,10 @@ impl UiAccessAdapterRegistry:
         return self.entries.len()
 
     fn has_target(target: UiAccessAdapterTarget) -> bool:
-        return self.resolve_target(target).is_some()
+        for entry in self.entries:
+            if _same_target(entry.target, target):
+                return true
+        return false
 
     fn resolve_target(target: UiAccessAdapterTarget) -> UiAccessAdapterRegistryEntry?:
         for entry in self.entries:
@@ -89,14 +93,80 @@ impl UiAccessAdapterRegistry:
         return entry.adapter_kind
 
     fn adapt(target: UiAccessAdapterTarget) -> UiAccessSnapshotEnvelope:
-        val entry = self.resolve_target(target)
-        if entry == nil:
+        var found_idx = -1
+        var i = 0
+        while i < self.entries.len():
+            if _same_target(self.entries[i].target, target):
+                found_idx = i
+                break
+            i = i + 1
+        if found_idx < 0:
+            return _with_issue(
+                ui_access_snapshot_envelope_empty(target),
+                ui_access_issue_error(
+                    "adapter.not_registered",
+                    "no registered adapter for target",
+                    target.source.source_id,
+                    target.operation,
+                    "Register an adapter target before calling UiAccessAdapterRegistry.adapt"
+                )
+            )
+        val entry = self.entries[found_idx]
+        if not entry.enabled:
+            return _with_issue(
+                ui_access_snapshot_envelope_empty(target),
+                ui_access_issue_warning(
+                    "adapter.disabled",
+                    "adapter disabled",
+                    target.source.source_id,
+                    target.operation,
+                    "Registry entry disabled"
+                )
+            )
+        if entry.adapter_kind == "null":
             val adapter = ui_access_null_adapter_new()
             return adapter.adapt(target)
-        if not entry.enabled:
-            return _with_issue(ui_access_snapshot_envelope_empty(target), ui_access_issue_warning("adapter.disabled", "adapter disabled", target.source.source_id, target.operation, "Registry entry disabled"))
-        val adapter = ui_access_null_adapter_new()
-        return adapter.adapt(target)
+        val adapted_source = ui_access_source_meta(
+            entry.adapter_kind,
+            entry.target.source.source_id,
+            entry.adapter_name,
+            entry.target.source.source_uri,
+            entry.target.source.source_version
+        )
+        val surface_id = if target.surface_id != "": target.surface_id else: target.active_surface
+        val root_id = if surface_id != "": surface_id + "#root" else: "main#root"
+        val surface = UiAccessSurface(
+            surface_id: if surface_id != "": surface_id else: "main",
+            title: if target.title != "": target.title else: entry.adapter_name,
+            active: true,
+            window_id: target.window_id,
+            app_id: target.app_id,
+            root_canonical_id: root_id
+        )
+        val root_node = UiAccessNode(
+            canonical_id: root_id,
+            surface_id: surface.surface_id,
+            widget_id: "root",
+            kind: entry.adapter_kind,
+            visible: true,
+            focused: true,
+            enabled: true,
+            selected: false,
+            text_value: entry.adapter_name,
+            props: [],
+            child_ids: [],
+            action_names: ["focus", "help"]
+        )
+        val snap = UiAccessSnapshot(
+            protocol_version: UI_ACCESS_PROTOCOL_VERSION,
+            snapshot_revision: 1,
+            mode: target.snapshot_mode,
+            active_surface: surface.surface_id,
+            surfaces: [surface],
+            nodes: [root_node],
+            recent_events: []
+        )
+        return ui_access_snapshot_envelope(adapted_source, target, snap, [])
 
 fn ui_access_null_adapter_new() -> UiAccessNullAdapter:
     return UiAccessNullAdapter.new()

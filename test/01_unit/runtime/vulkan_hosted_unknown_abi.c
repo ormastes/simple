@@ -55,6 +55,7 @@ int main(int argc, char **argv) {
     void (*install)(void) = symbol(image, "simple_test_vulkan_install_unknown_device");
     assert(abi_version() == 1 && backend_bits() == 2);
     BIND(rt_vulkan_async_session_supported);
+    BIND(rt_vulkan_async_session_static_origin_v1);
     BIND(rt_vulkan_async_session_create_with_wait);
     BIND(rt_vulkan_async_session_acquire);
     BIND(rt_vulkan_async_session_command);
@@ -116,6 +117,8 @@ int main(int argc, char **argv) {
     assert(fn_rt_vulkan_bind_buffer(descriptor, 0, buffer) == 1);
     assert(fn_rt_vulkan_async_session_supported() == 1);
     const int64_t session = fn_rt_vulkan_async_session_create_with_wait(3, 0);
+    /* An injected shared library cannot attest to a static main-image owner. */
+    assert(fn_rt_vulkan_async_session_static_origin_v1(session, 1) == 0);
     assert(session > 0);
     const int64_t token = fn_rt_vulkan_async_session_acquire(session);
     const int64_t command = fn_rt_vulkan_async_session_command(session, token);

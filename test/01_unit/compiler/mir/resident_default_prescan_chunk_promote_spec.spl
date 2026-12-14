@@ -1,0 +1,78 @@
+"""
+# Resident default literal classification and inventory-cut promotion
+
+Pins the two-part fix for cross-chunk MIR prescan retention and closed-literal
+parameter default classification:
+1. `mir_resident_default_has_provider_ref_v1` treats unary literals (`-1`),
+   empty dict literals (`{}`), and empty typed array literals (`[]`) as closed
+   expressions needing no resident provider symbols.
+2. `bootstrap_fn_registries_promote_inventory_cut_v1` re-adopts `_bootstrap_fn_*`
+   dictionaries across MIR setup inventory chunk cuts (chunks 2..K), retaining
+   newly inserted boxed keys and owners in `_bootstrap_fn_param_defaults`,
+   `_bootstrap_fn_param_default_owners`, `_bootstrap_default_provider_symbols`,
+   and `_bootstrap_default_provider_globals`.
+"""
+# @req REQ-SSPEC-UNIT
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_definitions.{HirParam, HirExpr, HirExprKind, HirUnaryOp}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolTable}
+use compiler.mir.mir_data.{
+    bootstrap_default_provider_register, bootstrap_default_provider_symbols,
+    bootstrap_default_provider_globals, bootstrap_fn_param_defaults_register,
+    bootstrap_fn_param_defaults_lookup, bootstrap_fn_param_default_owner,
+    bootstrap_fn_registries_promote_inventory_cut_v1,
+    mir_resident_default_has_provider_ref_v1
+}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end}
+
+fn rd_span() -> Span:
+    Span(start: 0, end: 0, line: 0, col: 1, file: "synthetic", length: 0)
+
+fn rd_i64_type() -> HirType:
+    HirType(kind: HirTypeKind.Int(64, true), span: rd_span())
+
+describe "resident parameter defaults across MIR prescan chunks":
+    it "treats unary numeric, empty dict, and empty typed array defaults as closed literals":
+        val sp = rd_span()
+        val i64_ty = rd_i64_type()
+        val one = HirExpr(kind: HirExprKind.IntLit(1, None), has_type_: true, type_: i64_ty, span: sp)
+        val neg_one = HirExpr(kind: HirExprKind.Unary(HirUnaryOp.Neg, one), has_type_: true, type_: i64_ty, span: sp)
+        val empty_dict = HirExpr(kind: HirExprKind.DictLit([], i64_ty, None), has_type_: true, type_: i64_ty, span: sp)
+        val impl_ty = HirType(kind: HirTypeKind.Named(SymbolId(id: 9), []), span: sp)
+        val empty_typed_array = HirExpr(kind: HirExprKind.ArrayLit([], Some(impl_ty)), has_type_: true, type_: i64_ty, span: sp)
+
+        expect(mir_resident_default_has_provider_ref_v1(neg_one)).to_equal(false)
+        expect(mir_resident_default_has_provider_ref_v1(empty_dict)).to_equal(false)
+        expect(mir_resident_default_has_provider_ref_v1(empty_typed_array)).to_equal(false)
+
+    it "retains param defaults, owners, and provider tables registered across chunked inventory cuts":
+        val sp = rd_span()
+        val i64_ty = rd_i64_type()
+        val default_nil = HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: i64_ty, span: sp)
+        val req_param = HirParam(symbol: SymbolId(id: 1), name: "ctx", type_: i64_ty, has_default: false, default: default_nil, span: sp, is_mutable: false)
+        val def_param = HirParam(symbol: SymbolId(id: 2), name: "limit", type_: i64_ty, has_default: true, default: default_nil, span: sp, is_mutable: false)
+
+        expect(transient_scope_begin()).to_equal(true)
+        bootstrap_default_provider_register("rd.chunk.one", SymbolTable.new(), [])
+        bootstrap_fn_param_defaults_register("rd.chunk.one.fn_a", [req_param, def_param], "rd.chunk.one")
+        val p1 = transient_scope_pause()
+        val ok1 = if p1: bootstrap_fn_registries_promote_inventory_cut_v1() else: false
+        val e1 = transient_scope_end()
+        expect(p1 and ok1 and e1).to_equal(true)
+
+        expect(transient_scope_begin()).to_equal(true)
+        bootstrap_default_provider_register("rd.chunk.two", SymbolTable.new(), [])
+        bootstrap_fn_param_defaults_register("rd.chunk.two.fn_b", [req_param, def_param], "rd.chunk.two")
+        val p2 = transient_scope_pause()
+        val ok2 = if p2: bootstrap_fn_registries_promote_inventory_cut_v1() else: false
+        val e2 = transient_scope_end()
+        expect(p2 and ok2 and e2).to_equal(true)
+
+        expect(bootstrap_fn_param_default_owner("rd.chunk.one.fn_a")).to_equal("rd.chunk.one")
+        expect(bootstrap_fn_param_default_owner("rd.chunk.two.fn_b")).to_equal("rd.chunk.two")
+        expect(bootstrap_fn_param_defaults_lookup("rd.chunk.one.fn_a").is_some()).to_equal(true)
+        expect(bootstrap_fn_param_defaults_lookup("rd.chunk.two.fn_b").is_some()).to_equal(true)
+        expect(bootstrap_default_provider_symbols("rd.chunk.two").is_some()).to_equal(true)
+        expect(bootstrap_default_provider_globals("rd.chunk.two").is_some()).to_equal(true)

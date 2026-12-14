@@ -1,12 +1,30 @@
 # spm version — Bump package version
 
 use app.spm.config.{SpmConfig}
-use app.spm.manifest.{parse_manifest, write_manifest}
+use app.spm.manifest.{parse_manifest}
+use std.nogc_sync_mut.io_runtime.{file_read, file_write}
 
 extern fn rt_file_exists(path: text) -> bool
 
+fn replace_manifest_version(source: text, version: text) -> text:
+    """Rewrite only the first `version:` line; every other manifest byte is kept."""
+    var lines = source.split("\n")
+    var i = 0
+    while i < lines.len():
+        val line = lines[i]
+        if line.trim().starts_with("version:"):
+            val indent = line.substring(0, line.byte_len() - line.trim_start().byte_len())
+            val tail = if line.ends_with("\r"): "\r" else: ""
+            lines[i] = "{indent}version: \"{version}\"{tail}"
+            return lines.join("\n")
+        i = i + 1
+    source
+
 fn cmd_version(config: SpmConfig, args: [text]):
     """Bump package version or show current."""
+    if args.len() > 0 and args[0].starts_with("-"):
+        print "Usage: spm version [major|minor|patch|<exact version>]"
+        return
     if not rt_file_exists(config.manifest_name):
         print "spm: no {config.manifest_name} found"
         return
@@ -23,27 +41,22 @@ fn cmd_version(config: SpmConfig, args: [text]):
 
             val bump = args[0]
             val parts = manifest.version.split(".")
-            var major = if parts.len() > 0: parts[0].parse_i64() ?? 0 else: 0
-            var minor = if parts.len() > 1: parts[1].parse_i64() ?? 0 else: 0
-            var patch = if parts.len() > 2: parts[2].parse_i64() ?? 0 else: 0
+            val major = if parts.len() > 0: parts[0].parse_i64() ?? 0 else: 0
+            val minor = if parts.len() > 1: parts[1].parse_i64() ?? 0 else: 0
+            val patch = if parts.len() > 2: parts[2].parse_i64() ?? 0 else: 0
 
+            var next = bump
             match bump:
-                "major":
-                    major = major + 1
-                    minor = 0
-                    patch = 0
-                "minor":
-                    minor = minor + 1
-                    patch = 0
-                "patch":
-                    patch = patch + 1
-                _:
-                    # Treat as exact version
-                    manifest.version = bump
-                    write_manifest(manifest, config.manifest_name)
-                    print "v{manifest.version}"
-                    return
+                "major": next = "{major + 1}.0.0"
+                "minor": next = "{major}.{minor + 1}.0"
+                "patch": next = "{major}.{minor}.{patch + 1}"
+                _: pass_dn
 
-            manifest.version = "{major}.{minor}.{patch}"
-            write_manifest(manifest, config.manifest_name)
-            print "v{manifest.version}"
+            val source = file_read(config.manifest_name)
+            val updated = replace_manifest_version(source, next)
+            if updated == source and next != manifest.version:
+                print "spm: no version line in {config.manifest_name}"
+            elif file_write(config.manifest_name, updated):
+                print "v{next}"
+            else:
+                print "spm: failed to write {config.manifest_name}"

@@ -1,4 +1,6 @@
 # macOS bootstrap Rust-hosted archive lacks `copy_mem`
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — Status Resolved in source 2026-07-17; focused runtime suite 7/7, archive exports copy_mem
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

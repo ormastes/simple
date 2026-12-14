@@ -13,7 +13,8 @@
 
 use nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow}
 use nogc_sync_mut.database.checker.{DbIssue, check_duplicate_ids, check_valid_column,
-    check_required_fields, check_empty_required, check_file_refs, check_enum_values}
+    check_required_fields, check_empty_required, check_file_refs, check_enum_values,
+    check_orphan_refs}
 use std.common.database.tracking_taxonomy.{TrackingKind, TrackingClassification}
 use nogc_sync_mut.database.tracking_classification.{
     TODO_CLASSIFICATION_TABLE, effective_classification_in_db,
@@ -101,7 +102,7 @@ class TodoDatabase:
 
         result
 
-    # Current effective work claim for a TODO id:
+    # Current effective work claim for a TODO id (same holder rule as todo-claim.shs):
     # earliest `working` row strictly after the newest non-`working` row; else
     # the newest row when its state is `working` or `waiting_verify`.
     fn active_claim(id: text) -> TodoWorkClaim?:
@@ -243,10 +244,32 @@ class TodoDatabase:
             issues.push(issue)
 
         # Check status values
-        val valid_statuses = ["open", "closed", "blocked", "in_progress", "working", "verification_pending", "deferred"]
+        val valid_statuses = ["open", "in_progress", "working", "closed", "blocked"]
         val status_issues = check_enum_values(table, "status", valid_statuses, db_name)
         for issue in status_issues:
             issues.push(issue)
+
+        # Check work claims side table when present
+        match self.db.get_table("todo_work_claims"):
+            case Some(claims_table):
+                val claim_col_issues = check_required_fields(claims_table, todo_work_claim_columns(), db_name)
+                for issue in claim_col_issues:
+                    issues.push(issue)
+                val empty_tid = check_empty_required(claims_table, "todo_id", db_name)
+                for issue in empty_tid:
+                    issues.push(issue)
+                val empty_sid = check_empty_required(claims_table, "session_id", db_name)
+                for issue in empty_sid:
+                    issues.push(issue)
+                val claim_states = ["working", "waiting_verify", "released", "done"]
+                val claim_state_issues = check_enum_values(claims_table, "state", claim_states, db_name)
+                for issue in claim_state_issues:
+                    issues.push(issue)
+                val orphan_claims = check_orphan_refs(claims_table, "todo_id", table, "id", db_name)
+                for issue in orphan_claims:
+                    issues.push(issue)
+            case None:
+                pass
 
         # Check referenced files exist
         val file_issues = check_file_refs(table, "file", db_name)

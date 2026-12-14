@@ -79,6 +79,32 @@ check-native-sspec-expect-helper
 check-jit-array-oob-nil-sentinel
 check-jit-closure-blockers
 check-jit-nested-extern-arg-marshal
+check-native-array-element-type
+check-native-build-entry-memory-budget
+check-native-build-focused-entry-scope
+check-native-build-full-closure-hello-world
+check-native-build-hello-world-runs
+check-native-build-not-crashing
+check-native-build-shard-admission
+check-native-captured-record-callback
+check-native-crossmodule-static-error-factory
+check-native-dict-values-struct-fields
+check-native-erased-dispatch
+check-native-f64-stdout-oracle
+check-native-if-val-option-payload
+check-native-imported-atomic-method-receiver
+check-native-imported-bool-return
+check-native-method-resolution-payload-enum
+check-native-module-name-collision
+check-native-object-cache-invalidation
+check-native-option-ifval-eqnil
+check-native-pool-i64-return-abi
+check-native-regress-a
+check-native-result-method-enum-subject
+check-native-text-abi-and-binary-read
+check-native-text-to-i64-parses
+check-native-trait-receiver-resolution-selftest
+check-native-trait-receiver-resolution
 "
 
 OPTOUT="scripts/check/aot_fence_roster_optout.txt"
@@ -183,28 +209,20 @@ ROSTER_MISSING=""
 
 roster_selftest || exit 2
 
-if [ "${1:-}" = "--roster" ]; then
-    echo "=== roster completeness (selftest: 2 fixtures, passed) ==="
-    if roster_check scripts/check; then
-        echo "PASS — $ROSTER_SEEN fence script(s) checked, roster matches the tree"
-        exit 0
-    fi
-    rc=$?
-    [ "$rc" -eq 2 ] && { echo "ERROR — nothing was checked (roster scan could not run)"; exit 2; }
-    echo "FAIL — roster drift: fence(s) on disk that this aggregator never runs:$ROSTER_MISSING"
-    exit 1
-fi
-
 echo "=== roster completeness (selftest: 2 fixtures, passed) ==="
-if ! roster_check scripts/check; then
-    rc=$?
-    if [ "$rc" -eq 2 ]; then
-        echo "ERROR — nothing was checked (roster scan could not run)"
-        exit 2
-    fi
+rc=0
+roster_check scripts/check || rc=$?
+if [ "$rc" -eq 2 ]; then
+    echo "ERROR — nothing was checked (roster scan could not run)"
+    exit 2
+elif [ "$rc" -ne 0 ]; then
     echo "FAIL — roster drift: fence(s) on disk that this aggregator never runs:$ROSTER_MISSING"
     echo "       Add each to FENCES, or give it a written reason in $OPTOUT."
     exit 1
+fi
+if [ "${1:-}" = "--roster" ]; then
+    echo "PASS — $ROSTER_SEEN fence script(s) checked, roster matches the tree"
+    exit 0
 fi
 echo "ok — roster matches the tree ($ROSTER_SEEN fence script(s) on disk accounted for)"
 
@@ -214,6 +232,26 @@ failed=0
 errored=0
 fail_names=""
 error_names=""
+
+# Older checks read SIMPLE_BIN, newer ones read SIMPLE_BINARY. Never
+# silently test a different compiler from the workflow-selected Stage 3.
+run_fence() {
+    compiler=${SIMPLE_BINARY:-${SIMPLE_BIN:-bin/simple}}
+    export SIMPLE_BIN="$compiler" SIMPLE_BINARY="$compiler"
+    case "$1" in
+        check-native-build-entry-memory-budget|check-native-build-full-closure-hello-world)
+            sh "$2" --candidate "$compiler" ;;
+        check-native-text-to-i64-parses)
+            sh "$2" --binary "$compiler" ;;
+        check-native-captured-record-callback|check-native-pool-i64-return-abi)
+            root=${AOT_FENCE_LOG_DIR:-build/check/aot-lane-fences}
+            mkdir -p "$root" || return 2
+            evidence=$(mktemp -d "$root/$1.XXXXXXXX") || return 2
+            echo "Evidence: $evidence"
+            sh "$2" "$compiler" "$evidence" ;;
+        *) sh "$2" ;;
+    esac
+}
 
 for f in $FENCES; do
     if [ -n "$only" ]; then
@@ -230,7 +268,7 @@ for f in $FENCES; do
         continue
     fi
     echo "=== running $f ==="
-    if sh "$script"; then
+    if run_fence "$f" "$script"; then
         ran=$((ran + 1))
     else
         rc=$?

@@ -4,9 +4,10 @@
 The directory stream/create/remove wrappers and `directory_create_private`
 moved to std.nogc_async_mut.io.dir_entry_ops on 2026-12-06 (nogc async backend
 migration Phase 1); the bodies are identical and this facade keeps existing
-`std.nogc_sync_mut.io.dir_entry_ops` importers working. Only
-`dir_create_private_exclusive_v1` remains local: its adopt-or-refuse policy
-depends on the sync linux_helper_root_v1 owner.
+`std.nogc_sync_mut.io.dir_entry_ops` importers working.
+`dir_create_private_exclusive_v1` (create-or-adopt-empty helper action
+directory) moved to std.nogc_sync_mut.io.linux_helper_root_v1 on 2026-12-11,
+beside the adopt-or-refuse owner it depends on.
 """
 
 export use std.nogc_async_mut.io.dir_entry_ops.{
@@ -14,22 +15,3 @@ export use std.nogc_async_mut.io.dir_entry_ops.{
     directory_stream_close, directory_create_mode, directory_remove,
     directory_create_private
 }
-
-extern fn rt_mkdir(path: text, mode: i64) -> i64
-
-use std.nogc_sync_mut.io.linux_helper_root_v1.{linux_helper_root_adopt_v1, linux_helper_root_refusal_v1}
-
-# Helper action directory of one fresh-workload begin (milestone_0021 3.4 step 4, r7 X-01): CREATE-OR-ADOPT-EMPTY.
-# An exclusive-only create would poison a fixed action name after an idle, retryable begin refusal, so EEXIST adopts
-# the directory only when it is provably unused: empty, euid-owned and exactly 040700 on one no-follow descriptor.
-# A used root always holds broker.claim, so it stays refused and cleanup authority is never shadowed. The final
-# component only; the parent must already exist (the pinned run root).
-pub fn dir_create_private_exclusive_v1(path: text) -> Result<(), text>:
-    if path == "" or not path.starts_with("/") or path.contains("\u{0}"): return Err("machine-fresh-helper-root-path")
-    val made = rt_mkdir(path, 0o700)
-    if made == 0: return Ok(())
-    # -17 = EEXIST (the dir_entry_ops convention above).
-    if made == -17: return linux_helper_root_adopt_v1(path)
-    Err(linux_helper_root_refusal_v1())
-
-export dir_create_private_exclusive_v1

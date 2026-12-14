@@ -1,0 +1,109 @@
+"""Verify the actual feature-gen command against isolated canonical tracking fixtures.
+
+An alternate database must have an explicit output directory. The report
+counts each valid ID once, preserves intake and raw historical status, and
+never turns an unknown status into open or a test observation into closure.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists, file_write}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.env.variables.{env_get}
+
+val HEADER = "features |id, group, device, component, title, description, status, priority, source_file, requirement, research, plan, architecture, design, system_spec, spec_doc, implementation, unit_tests, integration_tests, guide, external_system, external_id, external_url, last_synced_at, created_at, updated_at, valid|"
+val INTAKE = "feature_intake |feature_id, intake_state, raw_status, recorded_at|"
+
+fn fixture_row(id: text, status: text, valid: text, group: text) -> text:
+    var fields = [id, group, "device", "component", id, "description", status, "P2"]
+    var i = 0
+    while i < 16:
+        fields.push("")
+        i = i + 1
+    fields.push("2026-12-11")
+    fields.push("2026-12-11")
+    fields.push(valid)
+    "    " + fields.join(", ")
+
+fn fixture_body() -> text:
+    [HEADER, fixture_row("PROPOSED", "open", "true", "simple-db"), fixture_row("ACCEPTED", "open", "true", "simple_db"), fixture_row("UNKNOWN", "mystery", "true", "tracking"), fixture_row("INVALID", "closed", "false", "tracking"), "", INTAKE, "    PROPOSED, proposed, request, 2026-12-11", "    ACCEPTED, accepted, current, 2026-12-11", ""].join("\n")
+
+fn selected_binary() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "": return configured
+    if is_windows(): "bin/simple.exe" else: "bin/simple"
+
+fn fixture_root(label: text) -> text:
+    get_temp_dir().replace("\\", "/") + "/simple-feature-gen-canonical-{getpid()}-{label}"
+
+fn generate(args: [text]) -> (text, text, i64):
+    process_run_bounded(selected_binary(), ["feature-gen"] + args, 120000, 16777216)
+
+describe "canonical feature-gen CLI":
+    it "reports proposed and accepted open items and explicit unknown review":
+        step("Create an isolated workflow database and generate reports into its explicit directory")
+        val root = fixture_root("valid")
+        dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        val db = root + "/feature_db.sdn"
+        val out_dir = root + "/reports"
+        val body = fixture_body()
+        expect(file_write(db, body)).to_equal(true)
+        val (out, err, code) = generate(["--db=" + db, "--output=" + out_dir])
+        expect(code).to_equal(0)
+        step("Verify the real lifecycle report and the compatibility lists preserve intake without double counting")
+        val report = file_read(out_dir + "/lifecycle_feature.md")
+        expect(report).to_contain("Valid records: 3")
+        expect(report).to_contain("| open | 2 |")
+        expect(report).to_contain("| review | 1 |")
+        expect(report).to_contain("| closed | 0 |")
+        expect(report).to_contain("| PROPOSED | open | proposed | open | request |")
+        expect(report).to_contain("| ACCEPTED | open | accepted | open | current |")
+        expect(report.contains("| INVALID |")).to_equal(false)
+        expect(file_read(out_dir + "/request_feature.md")).to_contain("| PROPOSED |")
+        expect(file_read(out_dir + "/current_feature.md")).to_contain("| ACCEPTED |")
+        step("Verify colliding group names have separate reports and matching links")
+        expect(file_read(out_dir + "/feature.md")).to_contain("[simple-db](group/simple_db__2.md)")
+        expect(file_read(out_dir + "/feature.md")).to_contain("[simple_db](group/simple_db.md)")
+        expect(file_read(out_dir + "/group/simple_db__2.md")).to_contain("| PROPOSED |")
+        expect(file_read(out_dir + "/group/simple_db.md")).to_contain("| ACCEPTED |")
+        expect(file_read(db)).to_equal(body)
+        dir_remove_all(root)
+
+    it "refuses an alternate database without an explicit output directory":
+        step("Prevent an alternate fixture from overwriting canonical workflow pages")
+        val root = fixture_root("missing-output")
+        dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        val db = root + "/feature_db.sdn"
+        expect(file_write(db, fixture_body())).to_equal(true)
+        val (out, err, code) = generate(["--db=" + db])
+        expect(code).to_equal(2)
+        dir_remove_all(root)
+
+    it "rejects duplicate intake rather than generating misleading reports":
+        step("Add a duplicate intake ID and require an explicit failed generation")
+        val root = fixture_root("duplicate")
+        dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        val db = root + "/feature_db.sdn"
+        val out_dir = root + "/reports"
+        expect(file_write(db, fixture_body() + "    ACCEPTED, proposed, request, 2026-12-11\n")).to_equal(true)
+        val (out, err, code) = generate(["--db=" + db, "--output=" + out_dir])
+        expect(code).to_equal(1)
+        expect(file_exists(out_dir + "/lifecycle_feature.md")).to_equal(false)
+        dir_remove_all(root)
+
+    it "rejects a non-workflow feature schema instead of interpreting column positions":
+        step("Supply an incompatible features header and verify no report is generated")
+        val root = fixture_root("schema")
+        dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        val db = root + "/feature_db.sdn"
+        val out_dir = root + "/reports"
+        expect(file_write(db, fixture_body().replace(HEADER, "features |id, status, valid|"))).to_equal(true)
+        val (out, err, code) = generate(["--db=" + db, "--output=" + out_dir])
+        expect(code).to_equal(1)
+        expect(file_exists(out_dir + "/lifecycle_feature.md")).to_equal(false)
+        dir_remove_all(root)

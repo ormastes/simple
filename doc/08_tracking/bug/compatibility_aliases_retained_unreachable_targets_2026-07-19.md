@@ -36,3 +36,11 @@ Re-inspected on release/1.0.0 @ 1980cba75de (Windows host):
   - `test/01_unit/compiler/linker/coff_macho_alias_subsection_gc_spec.spl` via `_work_overlay_root`: passed **3/3 examples, 0 failures** (`SPEC FILE VERDICT: outcome=OK declared>=3 executed=3 passed=3 failed=0`), covering COFF `.text$` GC, Mach-O `-dead_strip` + `retained_symbols` wiring, and `objtaker_section_dead_strip_eligible`.
   - Added and executed `sh test/01_unit/compiler/linker/macho_subsections_dead_strip_darwin_test.shs` with Apple `clang -Wl,-dead_strip` on an arm64 `.subsections_via_symbols` Mach-O alias fixture: `nm` confirmed `_compat_alias_dead` and `_nonexistent_missing_target` were stripped while binary ran `rc=0`.
 - Status updated to `fix-implemented-verification-pending` in BugDB shard (native-Windows C stub-body link/run still Windows-host-only).
+
+
+## Apple M4 Host Verification (2026-12-09, Wave 4)
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `BuildVersion 25F71`, 24 GiB RAM)
+- `macho_subsections_dead_strip_darwin_test.shs`: **PASS** (`PASS: Mach-O .subsections_via_symbols + -Wl,-dead_strip stripped dead compatibility alias (_compat_alias_dead) and executed cleanly (rc=0)`).
+- `test/01_unit/compiler/linker/coff_macho_alias_subsection_prevention_spec.spl`: **2/2 PASS** (`26,953ms`).
+- `test/01_unit/compiler/linker/coff_macho_alias_subsection_gc_spec.spl`: failed in interpreter (`Process exited with code 1`, `270,689ms`).

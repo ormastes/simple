@@ -68,7 +68,7 @@ pub(crate) use interpreter_state::{
     BlockEnumScopeGuard, enter_block_enum_scope, in_local_block_scope, insert_block_global_enum,
     insert_block_scoped_enum,
     COMPOUND_UNIT_DIMENSIONS, CONST_NAMES, CONTEXT_OBJECT, CONTEXT_VAR_NAME, CURRENT_FILE, DI_CONFIG, DI_SINGLETONS,
-    EXECUTION_MODE, EXTERN_FUNCTIONS, GENERATOR_YIELDS, GLOBAL_ENUMS, GLOBAL_IMPL_METHODS, IMMUTABLE_VARS,
+    EXECUTION_MODE, EXTERN_FUNCTIONS, extern_link_target, extern_link_target_of, is_extern_alias, record_extern_reexport, register_extern_decl, GENERATOR_YIELDS, GLOBAL_ENUMS, GLOBAL_IMPL_METHODS, IMMUTABLE_VARS,
     IN_IMMUTABLE_FN_METHOD, INTERFACE_BINDINGS, INTERPRETER_ARGS, INTERRUPT_REQUESTED, MACRO_DEFINITION_ORDER,
     MODULE_ENV_BY_OWNER, MODULE_GLOBALS, MODULE_GLOBAL_BINDINGS_BY_OWNER, MODULE_GLOBALS_BY_OWNER,
     MODULE_GLOBALS_INITIAL_BY_OWNER, MOVED_VARS, SI_BASE_UNITS, USER_SI_BASE_UNITS, USER_UNIT_SUFFIX_TO_FAMILY,
@@ -114,18 +114,24 @@ pub(crate) use coverage_sites::register_module_sites;
 pub(crate) mod place;
 
 // Node execution
+pub(crate) mod numeric_array;
 mod node_exec;
 pub(crate) use node_exec::{
-    coerce_to_declared_field_of, coerce_to_declared_type, coerce_let_value, coerce_to_declared_unsigned, exec_assignment, lazy_assign_target,
-    bind_block_enum_statics, block_enum_frame, block_enum_visible, is_enum_static, BLOCK_ENUMS, block_enum_static, block_enum_static_named, block_enum_masked_named, exec_augmented_assignment, exec_node, fixed_array_zero_element, record_let_declared_width,
+    coerce_to_declared_field_of, coerce_to_declared_float, coerce_to_declared_type, coerce_let_value, coerce_to_declared_unsigned, exec_assignment, lazy_assign_target,
+    bind_block_enum_statics, block_enum_def_in_scope, block_enum_frame, block_enum_static_frame, block_enum_static_frame_named,
+    block_enum_uninitialized, block_enum_uninitialized_error, block_enum_uninitialized_named, block_enum_visible,
+    check_pattern_uninitialized_block_enum, exec_block_enum_decl, is_enum_static, BLOCK_ENUMS, block_enum_static,
+    block_enum_static_named, block_enum_masked_named,
+    exec_augmented_assignment, exec_node, fixed_array_zero_element, mark_local_let, record_let_declared_width,
     noinit_named_type_default_decl as node_exec_noinit_named_type_default_decl,
 };
 
 // Block execution
 mod block_exec;
 pub(crate) use block_exec::{
-    assert_dirty_names_invariant, capture_node_scope_shadows, exec_block, exec_block_fn, exec_block_fn_with_target,
-    exec_unsafe_block, bind_block_scope_shadows, restore_block_enums_entry, restore_block_scope_shadows,
+    assert_dirty_names_invariant, capture_block_enum_cell, capture_node_scope_shadows, exec_block, exec_block_fn,
+    exec_block_fn_with_target, exec_macro_emit_block, exec_unsafe_block, bind_block_scope_shadows, restore_block_enum_state,
+    restore_block_enums_entry, restore_block_scope_shadows, save_block_enum_state,
 };
 
 // Public API
@@ -137,7 +143,7 @@ pub(crate) use public_api::exec_method_function;
 #[path = "../interpreter_patterns.rs"]
 mod interpreter_patterns;
 pub(crate) use interpreter_patterns::{
-    check_enum_exhaustiveness, collect_covered_variants, is_catch_all_pattern, pattern_matches,
+    check_enum_exhaustiveness, collect_covered_variants, declared_variant_arity, is_catch_all_pattern, pattern_matches,
 };
 
 // Control flow functions (if, while, loop, for, match)
@@ -152,7 +158,7 @@ pub(crate) use interpreter_control::exec_with;
 pub(crate) mod dispatch_profile;
 pub mod sampler;
 mod expr;
-pub(crate) use expr::evaluate_expr;
+pub(crate) use expr::{evaluate_expr, numeric_float_equality, uint64_word_eq};
 
 mod bitfield_runtime;
 pub(crate) use bitfield_runtime::{instantiate_bitfield, register_bitfield, update_bitfield_field};
@@ -243,8 +249,9 @@ pub(crate) use interpreter_eval::record_resolved_import_binding;
 mod interpreter_method;
 use interpreter_method::{evaluate_method_call, evaluate_method_call_with_self_update};
 pub(crate) use interpreter_method::{
-    eval_bdd_matcher_on_values, evaluate_call_args, find_and_exec_method_with_self, find_and_exec_method_with_self_owned,
-    exec_resolved_method_with_self_owned_values, resolve_object_method, ResolvedMethod, shared_text_is_ascii, text_cp_len,
+    call_callable_field, eval_bdd_matcher_on_values, evaluate_call_args, find_and_exec_method_with_self,
+    find_and_exec_method_with_self_owned, exec_resolved_method_with_self_owned_values, resolve_object_method,
+    ResolvedMethod, shared_text_is_ascii, text_cp_len,
 };
 pub(crate) use interpreter_method::{dict_read_method_on_values, lookup_class_method_index, lookup_impl_method_index};
 use interpreter_method::{evaluate_negated_bdd_matcher, is_argless_bdd_matcher, peel_bdd_matcher_receiver};

@@ -1,4 +1,6 @@
 # `lib.common.win_fs.window_record`: missing `window_record_encode` + internal `WindowRecord.entries` field mismatch
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Resolved 2026-11-25 — both findings fixed in tree (see verification note at end)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

@@ -1,5 +1,7 @@
 # Member visibility policy exists but HIR lowering never enforces it
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 - Date: 2026-10-26 | Owner area: src/compiler/20.hir/hir_lowering + 00.common/dependency | Size: M
 - Symptom: test/01_unit/compiler/hir/member_visibility_enforcement_spec.spl 11/17 fail, all "compile-rejects ..."
   (`expected false to equal true` from `messages_contain(errors, "field \`secret\` is not visible")`,

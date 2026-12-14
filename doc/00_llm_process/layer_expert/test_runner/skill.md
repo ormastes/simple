@@ -286,7 +286,7 @@ redeploy this lane's contract holds only for the `Results:` line. Note
   `doc/05_design/runtime/gpu_remote_interpreter_architecture.md`.
 - [notebook_lanes](../../feature_expert/notebook_lanes/skill.md) — notebook
   executors validate mode specs through this layer's extractor helpers and
-  share lane locks (`src/lib/nogc_sync_mut/notebook/lane_locks.spl`, landed) with the GPU lanes for board/GPU exclusivity.
+  share lane locks (`src/app/notebook/nogc_sync_mut/lane_locks.spl`, landed) with the GPU lanes for board/GPU exclusivity.
 - [office_suite](../../feature_expert/office_suite/skill.md) — Calc/Sheets;
   its cursor-invariant spec is RED for the interpreter trap below, not for a
   defect in the code under test.
@@ -347,7 +347,7 @@ for retained ports: [tiny_ui layer expert](../tiny_ui/skill.md) § Review traps.
 
 ## Profile pinning from `simple.sdn` (WP-4, 2026-08-07)
 
-`resolve_effective_profile` (`src/lib/nogc_sync_mut/test_runner/test_runner_config.spl`)
+`resolve_effective_profile` (`src/app/test_runner/nogc_sync_mut/test_runner_config.spl`)
 reads the **canonical SDN indent/colon** form only:
 
 ```
@@ -605,3 +605,15 @@ They keep the old bytes: blank lines before the first kept line are dropped.
 Do not reintroduce `result = result + line` in these paths. Pinned in
 `test/01_unit/app/test_runner_mcdc_transport_spec.spl`. Root cause and the
 proposed MIR fix: `doc/08_tracking/bug/native_text_concat_reassign_leak_2026-12-01.md`.
+
+## Harnessed `run` children: marker in the child env only (2026-12-13)
+
+`spawn_async_test` marks `run` children with `SIMPLE_TEST_CHILD_ENV_SCRUB=1`
+through `spawn_tracked_test_process(..., mark_spec_child)` ->
+`sosix_test_spawn_plan`, whose capture shell does
+`export SIMPLE_TEST_CHILD_ENV_SCRUB=1`. Never set the marker in the runner's
+own env around a spawn: the unowned fallback (`process_spawn_async`, used
+under the bootstrap session guard) scrubs `SIMPLE_EXECUTION_MODE` /
+`SIMPLE_RUNTIME_MODE` from the child when the PARENT is marked. The Windows
+owned capture has no shell and does not mark. Pinned by
+`test/01_unit/lib/test_runner/async_child_marker_spec.spl`.

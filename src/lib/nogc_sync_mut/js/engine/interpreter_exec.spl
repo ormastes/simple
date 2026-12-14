@@ -13,6 +13,7 @@ use std.js.engine.vm_object_store.{ObjectStore}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.bytecode_tier.{js_compile_script}
 use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_for_init_lexical_names}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, _js_is_polyfilled_builtin}
 
 fn _stmt_is_lexical_decl(stmt: JsStatement) -> bool:
@@ -498,20 +499,55 @@ impl JsInterpreter:
                 break
         Ok(result)
 
+    # Copy per-iteration lexical `for (let ...)` bindings into a fresh block env,
+    # releasing `prev_env` if no closure captured it.
+    me _clone_for_iter_env(prev_env: i64, parent_env: i64, lex_names: [text]) -> i64:
+        var vals: [JsValue] = []
+        for name in lex_names:
+            vals.push(self.env_stack.get_var(prev_env, name) ?? JsValue.Undefined)
+        if prev_env != parent_env:
+            self._release_call_frames(prev_env)
+        val next_env = self.env_stack.create_block_env(parent_env)
+        var k = 0
+        while k < lex_names.len():
+            self.env_stack.define_var(next_env, lex_names[k], vals[k])
+            k = k + 1
+        next_env
+
     # For loop
-    # Note: var declarations in init execute in parent env (JS var is function-scoped)
+    # Note: var declarations in init execute in parent env (JS var is function-scoped);
+    # lexical declarations (`let`/`const`) get a fresh per-iteration env (ECMA-262).
     me exec_for(init: JsStatement, cond: JsExpression, update: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
         val my_label = self.pending_loop_label
         self.pending_loop_label = ""
-        match init:
+        val lex_names = js_for_init_lexical_names(init)
+        val has_lex = lex_names.len() > 0
+        var for_env = if has_lex: self.env_stack.create_block_env(env) else: env
+        val init_step = match init:
             JsStatement.Block(stmts):
                 # Several declarators (`let i = 0, j = 1`) share the loop's
                 # scope; a Block would give lexical ones a throwaway env.
+                var r: JsBrowserResult<JsValue> = Ok(JsValue.Undefined)
                 for s in stmts:
-                    self.exec_statement(s, env)?
+                    val step = self.exec_statement(s, for_env)
+                    if step.is_err():
+                        r = step
+                        break
+                    if self.control_thrown:
+                        break
+                r
             _:
-                self.exec_statement(init, env)?
-        val for_env = if _stmt_is_lexical_decl(init): self.env_stack.create_block_env(env) else: env
+                self.exec_statement(init, for_env)
+        if init_step.is_err():
+            if for_env != env:
+                self._release_call_frames(for_env)
+            return init_step
+        if self.control_thrown:
+            if for_env != env:
+                self._release_call_frames(for_env)
+            return Ok(JsValue.Undefined)
+        if has_lex:
+            for_env = self._clone_for_iter_env(for_env, env, lex_names)
         val needs_iter_env = _stmts_have_lexical_decl(body)
 
         var result = JsValue.Undefined
@@ -557,6 +593,8 @@ impl JsInterpreter:
                 self._release_call_frames(iter_env)
             if should_exit:
                 break
+            if has_lex:
+                for_env = self._clone_for_iter_env(for_env, env, lex_names)
             val upd_step = self.eval_expression(update, for_env)
             if upd_step.is_err():
                 if for_env != env:
@@ -607,7 +645,9 @@ impl JsInterpreter:
             i = i + 1
         self._release_call_frames(try_env)
 
-        # If exception was thrown, execute catch body
+        # If exception was thrown, execute catch body (never swallow step limit)
+        if self.execution_limit_hit:
+            return Err(js_script_error("RangeError: Script execution step limit reached"))
         if self.control_thrown and catch_body.len() > 0:
             self.control_thrown = false
             val caught_value = self._caught_error_value(self.thrown_value)

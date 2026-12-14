@@ -1,0 +1,70 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/db/seed_jit_f64_enum_payload_and_nested_cross_module_pattern_2026_12_11.sdn
+#
+# Two seed JIT defects on enums:
+# (a) a single-field `f64` enum payload stores raw IEEE-754 bits in the payload
+#     word, so rendering `LocalVal.Num(1.5)` printed the integer bit pattern
+#     (`LocalVal::Num(576179277326712832)`) instead of `LocalVal::Num(1.5)`.
+# (b) an enum imported under an alias (`use m.{Literal as ILiteral}`) constructed
+#     values under the alias spelling while pattern checks hashed either the
+#     canonical or the aliased name, so `Ok(IPattern.Literal(ILiteral.Float(x)))`
+#     missed and fell to the catch-all arm.
+#
+# The fixture co-compiles a second `Literal`/`Pattern` pair (other_mod.spl) so
+# types_mod's enums carry flattened owner names, matching ast_types vs
+# std.common.parser.ast. SIMPLE_JIT_STRICT=1 turns any silent JIT demotion into
+# a hard error so the JIT case cannot pass by falling back to the interpreter.
+#
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/control.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs
+# @cover src/compiler_rust/compiler/src/hir/type_registry.rs
+# @cover src/compiler_rust/runtime/src/value/objects.rs
+# @cover src/compiler_rust/runtime/src/value/sffi/io_print.rs
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{process_run, env_get}
+
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _f64_enum_seed_bin() -> text:
+    val override_bin = env_get("SIMPLE_BIN") ?? ""
+    if override_bin != "":
+        return override_bin
+    rt_path_absolute("bin/simple") ?? ""
+
+# Returns (combined output, exit code). Uses `sh` from PATH rather than
+# std.io_runtime.shell (which hardcodes /bin/sh and cannot spawn on Windows).
+fn _f64_enum_run(mode_env: text) -> (text, i64):
+    val seed = _f64_enum_seed_bin()
+    val dir = rt_path_absolute("test/fixtures/seed_jit_f64_enum_and_aliased_pattern") ?? ""
+    val (out, _err, code) = process_run("sh", ["-c", "cd '{dir}' && SIMPLE_RUST_SEED_WARNING=0 SIMPLE_JIT_STRICT=1 {mode_env} '{seed}' run main.spl 2>&1"])
+    (out, code)
+
+fn _expect_f64_enum_output(out: text):
+    expect(out).to_contain("LocalVal::Num(1.5)")
+    expect(out).to_contain("LocalVal::Precise(0.1)")
+    expect(out).to_contain("local_bind=1.5")
+    expect(out).to_contain("declaring_render=Pattern::Literal(Literal::Float(2.5))")
+    expect(out).to_contain("Result::Ok(Pattern::Literal(Literal::Float(2.5)))")
+    expect(out).to_contain("nested=2.5")
+    expect(out).to_contain("Literal::Float(0.25)")
+    expect(out).to_contain("direct=0.25")
+    expect(out).to_contain("is_check=true")
+    expect(out).to_contain("other")
+    expect(out.contains("MISS")).to_equal(false)
+    expect(out.contains("576179277326712832")).to_equal(false)
+    expect(out.contains("576601489791778816")).to_equal(false)
+
+describe "seed JIT f64 enum payload and aliased cross-module nested pattern":
+    it "renders f64 payloads losslessly and matches aliased nested patterns under the JIT":
+        step("Run the fixture on the strict JIT lane")
+        val (out, code) = _f64_enum_run("SIMPLE_EXECUTION_MODE=jit")
+        expect(code).to_equal(0)
+        _expect_f64_enum_output(out)
+
+    it "agrees with the interpreter":
+        step("Run the same fixture interpreted")
+        val (out, code) = _f64_enum_run("SIMPLE_EXECUTION_MODE=interpret")
+        expect(code).to_equal(0)
+        _expect_f64_enum_output(out)

@@ -46,6 +46,13 @@ use std.gpu.engine3d.backend_emu.{
 use std.gpu.engine3d.texture3d.{TextureDescriptor3D, SamplerDescriptor3D}
 
 use std.nogc_sync_mut.gpu.engine3d.math_hooks.{gpu3d_sqrt_f32}
+use std.nogc_sync_mut.io.metal_sffi.{
+    metal_available, metal_init,
+    metal_sffi_create_device, metal_sffi_create_command_queue,
+    metal_sffi_alloc_buffer, metal_sffi_free_buffer, metal_sffi_buffer_upload,
+    metal_sffi_create_texture, metal_sffi_free_texture,
+    metal_sffi_create_sampler, metal_sffi_destroy_sampler
+}
 
 fn _sqrt_metal(x: f32) -> f32:
     gpu3d_sqrt_f32(x)
@@ -124,6 +131,27 @@ class MetalBackend3D:
     stats: RenderStats3D
     initialized: bool
     last_error: text
+    metal_dev_handle: i64
+    metal_queue_handle: i64
+    metal_buf_ids: [i32]
+    metal_buf_handles: [i64]
+    metal_tex_ids: [i32]
+    metal_tex_handles: [i64]
+    metal_samp_ids: [i32]
+    metal_samp_handles: [i64]
+    arg_layout_ids: [i32]
+    arg_layout_handles: [i64]
+    arg_layout_types: [[i32]]
+    arg_layout_bindings: [[i32]]
+    arg_buf_ids: [i32]
+    arg_buf_handles: [i64]
+    arg_buf_layout_ids: [i32]
+    arg_buf_types: [[i32]]
+    bound_bind_groups: [i32]
+    bound_arg_stages: [i32]
+    bound_arg_indices: [i32]
+    bound_arg_ids: [i32]
+    next_arg_id: i32
 
     static fn create() -> MetalBackend3D:
         """Create an uninitialized Metal 3D backend. Call init() before drawing."""
@@ -134,7 +162,28 @@ class MetalBackend3D:
             depth_test_on: true, cull_mode: 1, blend_mode: 0,
             mask: [], mask_w: 0, mask_h: 0,
             stats: render_stats3d_new(), initialized: false,
-            last_error: ""
+            last_error: "",
+            metal_dev_handle: 0,
+            metal_queue_handle: 0,
+            metal_buf_ids: [],
+            metal_buf_handles: [],
+            metal_tex_ids: [],
+            metal_tex_handles: [],
+            metal_samp_ids: [],
+            metal_samp_handles: [],
+            arg_layout_ids: [],
+            arg_layout_handles: [],
+            arg_layout_types: [],
+            arg_layout_bindings: [],
+            arg_buf_ids: [],
+            arg_buf_handles: [],
+            arg_buf_layout_ids: [],
+            arg_buf_types: [],
+            bound_bind_groups: [-1, -1, -1, -1, -1, -1, -1, -1],
+            bound_arg_stages: [],
+            bound_arg_indices: [],
+            bound_arg_ids: [],
+            next_arg_id: 1
         )
 
 # ============================================================================
@@ -457,6 +506,32 @@ impl RenderBackend3D for MetalBackend3D:
         self.stats = render_stats3d_new()
         self.initialized = true
         self.last_error = ""
+        self.metal_dev_handle = 0
+        self.metal_queue_handle = 0
+        self.metal_buf_ids = []
+        self.metal_buf_handles = []
+        self.metal_tex_ids = []
+        self.metal_tex_handles = []
+        self.metal_samp_ids = []
+        self.metal_samp_handles = []
+        self.arg_layout_ids = []
+        self.arg_layout_handles = []
+        self.arg_layout_types = []
+        self.arg_layout_bindings = []
+        self.arg_buf_ids = []
+        self.arg_buf_handles = []
+        self.arg_buf_layout_ids = []
+        self.arg_buf_types = []
+        self.bound_bind_groups = [-1, -1, -1, -1, -1, -1, -1, -1]
+        self.bound_arg_stages = []
+        self.bound_arg_indices = []
+        self.bound_arg_ids = []
+        self.next_arg_id = 1
+        if metal_available() and metal_init():
+            val dev = metal_sffi_create_device(0)
+            if dev > 0:
+                self.metal_dev_handle = dev
+                self.metal_queue_handle = metal_sffi_create_command_queue(dev)
         true
 
     me shutdown():
@@ -732,9 +807,26 @@ impl RenderBackend3D for MetalBackend3D:
     # -- Textures --
 
     me create_texture(w: i32, h: i32, pixels: [u32]) -> i32:
-        emu_create_texture(self, w, h, pixels)
+        var tid = emu_create_texture(self, w, h, pixels)
+        if self.metal_dev_handle > 0 and w > 0 and h > 0:
+            val mtex = metal_sffi_create_texture(self.metal_dev_handle, w as i64, h as i64, 1)
+            if mtex > 0:
+                if tid < 0:
+                    tid = self.next_arg_id
+                    self.next_arg_id = self.next_arg_id + 1
+                self.metal_tex_ids.push(tid)
+                self.metal_tex_handles.push(mtex)
+        tid
 
     me delete_texture(id: i32):
+        var i = 0
+        while i < self.metal_tex_ids.len():
+            if self.metal_tex_ids[i] == id:
+                if self.metal_tex_handles[i] > 0:
+                    _ = metal_sffi_free_texture(self.metal_tex_handles[i])
+                self.metal_tex_handles[i] = 0
+                self.metal_tex_ids[i] = -1
+            i = i + 1
         emu_delete_texture(self, id)
 
     # -- Shadows --
@@ -811,11 +903,26 @@ impl RenderBackend3D for MetalBackend3D:
         if not self.initialized:
             self.last_error = "MetalBackend3D not initialized"
             return -1
-        emu_create_storage_buffer(self, size)
+        var bid = emu_create_storage_buffer(self, size)
+        if self.metal_dev_handle > 0 and size > 0:
+            val mbuf = metal_sffi_alloc_buffer(self.metal_dev_handle, size as i64)
+            if mbuf > 0:
+                if bid < 0:
+                    bid = self.next_arg_id
+                    self.next_arg_id = self.next_arg_id + 1
+                self.metal_buf_ids.push(bid)
+                self.metal_buf_handles.push(mbuf)
+        bid
 
     me update_buffer(buffer_id: i32, data: [u8]):
         if not self.initialized:
             return
+        if self.metal_dev_handle > 0 and data.len() > 0:
+            var i = 0
+            while i < self.metal_buf_ids.len():
+                if self.metal_buf_ids[i] == buffer_id and self.metal_buf_handles[i] > 0:
+                    _ = metal_sffi_buffer_upload(self.metal_buf_handles[i], data, data.len())
+                i = i + 1
         emu_update_buffer(self, buffer_id, data)
 
     me read_buffer(buffer_id: i32) -> [u8]:
@@ -887,13 +994,31 @@ impl RenderBackend3D for MetalBackend3D:
         if not self.initialized:
             self.last_error = "MetalBackend3D not initialized"
             return -1
-        emu_create_texture_ex(self, desc, data)
+        var tid = emu_create_texture_ex(self, desc, data)
+        if self.metal_dev_handle > 0 and desc.width > 0 and desc.height > 0:
+            val mtex = metal_sffi_create_texture(self.metal_dev_handle, desc.width as i64, desc.height as i64, 1)
+            if mtex > 0:
+                if tid < 0:
+                    tid = self.next_arg_id
+                    self.next_arg_id = self.next_arg_id + 1
+                self.metal_tex_ids.push(tid)
+                self.metal_tex_handles.push(mtex)
+        tid
 
     me create_sampler(desc: SamplerDescriptor3D) -> i32:
         if not self.initialized:
             self.last_error = "MetalBackend3D not initialized"
             return -1
-        emu_create_sampler(self, desc)
+        var sid = emu_create_sampler(self, desc)
+        if self.metal_dev_handle > 0:
+            val msmp = metal_sffi_create_sampler(self.metal_dev_handle)
+            if msmp > 0:
+                if sid < 0:
+                    sid = self.next_arg_id
+                    self.next_arg_id = self.next_arg_id + 1
+                self.metal_samp_ids.push(sid)
+                self.metal_samp_handles.push(msmp)
+        sid
 
     me create_texture_view(texture_id: i32, dimension: i32, format: i32, base_mip: i32, mip_count: i32, base_layer: i32, layer_count: i32) -> i32:
         if not self.initialized:
@@ -904,11 +1029,27 @@ impl RenderBackend3D for MetalBackend3D:
     me destroy_texture_ex(texture_id: i32):
         if not self.initialized:
             return
+        var i = 0
+        while i < self.metal_tex_ids.len():
+            if self.metal_tex_ids[i] == texture_id:
+                if self.metal_tex_handles[i] > 0:
+                    _ = metal_sffi_free_texture(self.metal_tex_handles[i])
+                self.metal_tex_handles[i] = 0
+                self.metal_tex_ids[i] = -1
+            i = i + 1
         emu_destroy_texture_ex(self, texture_id)
 
     me destroy_sampler(sampler_id: i32):
         if not self.initialized:
             return
+        var i = 0
+        while i < self.metal_samp_ids.len():
+            if self.metal_samp_ids[i] == sampler_id:
+                if self.metal_samp_handles[i] > 0:
+                    _ = metal_sffi_destroy_sampler(self.metal_samp_handles[i])
+                self.metal_samp_handles[i] = 0
+                self.metal_samp_ids[i] = -1
+            i = i + 1
         emu_destroy_sampler(self, sampler_id)
 
     me write_texture(texture_id: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32, data: [u8]):

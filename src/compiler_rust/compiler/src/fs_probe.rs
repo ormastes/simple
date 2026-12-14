@@ -45,7 +45,7 @@
 //! name as present where `metadata` would say absent.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -77,10 +77,43 @@ thread_local! {
     /// open maps to `None` too, so it is never retried.
     static DIR_LISTING_CACHE: RefCell<HashMap<PathBuf, Option<HashMap<String, Option<std::fs::FileType>>>>> =
         RefCell::new(HashMap::new());
+    /// Active dependency-recording frames for import resolution caching (#915).
+    /// Each frame collects the parent directories of every path probed while
+    /// it is at the top of the stack (even on `PATH_KIND_CACHE` hits).
+    static PROBED_PARENTS_STACK: RefCell<Vec<HashSet<PathBuf>>> = const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static MASKED_OUTER_MARKERS: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+}
+
+pub(crate) fn push_probe_parent_scope() {
+    PROBED_PARENTS_STACK.with(|stack| stack.borrow_mut().push(HashSet::new()));
+}
+
+pub(crate) fn pop_probe_parent_scope() -> HashSet<PathBuf> {
+    PROBED_PARENTS_STACK.with(|stack| stack.borrow_mut().pop().unwrap_or_default())
+}
+
+fn record_probe_parent(path: &Path) {
+    PROBED_PARENTS_STACK.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        let Some(top) = stack.last_mut() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                top.insert(parent.to_path_buf());
+            }
+        }
+    });
 }
 
 pub(crate) fn path_kind(path: &Path) -> PathKind {
+    record_probe_parent(path);
     STAT_CALLS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    if MASKED_OUTER_MARKERS.with(|masked| masked.borrow().contains(path)) {
+        return ABSENT;
+    }
     if let Some(kind) = PATH_KIND_CACHE.with(|cache| cache.borrow().get(path).copied()) {
         return kind;
     }
@@ -123,7 +156,11 @@ fn listing_kind(path: &Path) -> Option<PathKind> {
     if parent.as_os_str().is_empty() {
         return None;
     }
-    if !path_kind(parent).is_dir {
+    #[cfg(test)]
+    let parent_masked = MASKED_OUTER_MARKERS.with(|masked| masked.borrow().contains(parent));
+    #[cfg(not(test))]
+    let parent_masked = false;
+    if !parent_masked && !path_kind(parent).is_dir {
         return Some(ABSENT);
     }
     let found = DIR_LISTING_CACHE.with(|cache| {
@@ -179,9 +216,61 @@ pub(crate) fn clear_fs_probe_cache() {
     DIR_LISTING_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
+/// Give an outside-project fixture a project-free ancestry even if TEMP
+/// lives inside a checkout or the drive root has a src directory. Only
+/// markers above the fixture are hidden, in this thread's probe cache.
+#[cfg(test)]
+pub(crate) fn isolate_project_fixture(root: &Path) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MASKED_OUTER_MARKERS.with(|masked| masked.borrow_mut().clear());
+            clear_fs_probe_cache();
+        }
+    }
+    clear_fs_probe_cache();
+    MASKED_OUTER_MARKERS.with(|masked| {
+        let mut masked = masked.borrow_mut();
+        masked.clear();
+        for ancestor in root.ancestors().skip(1) {
+            for marker in ["src", "Cargo.toml"] {
+                let path = ancestor.join(marker);
+                // TEMP may itself be under a checkout's src directory.
+                // Keep the fixture root and its descendants visible, while
+                // hiding the outer marker itself.
+                if path != root {
+                    masked.insert(path);
+                }
+            }
+        }
+    });
+    Reset
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_fixture_masks_only_outer_markers_until_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path();
+        let fixture = outer.join("src").join("日本 temp");
+        std::fs::create_dir(outer.join("src")).unwrap();
+        std::fs::write(outer.join("Cargo.toml"), "").unwrap();
+        std::fs::create_dir_all(fixture.join("src")).unwrap();
+        std::fs::write(fixture.join("Cargo.toml"), "").unwrap();
+        {
+            let _scope = isolate_project_fixture(&fixture);
+            assert!(!p_is_dir(&outer.join("src")));
+            assert!(!p_is_file(&outer.join("Cargo.toml")));
+            assert!(p_is_dir(&fixture));
+            assert!(p_is_dir(&fixture.join("src")));
+            assert!(p_is_file(&fixture.join("Cargo.toml")));
+        }
+        assert!(p_is_dir(&outer.join("src")));
+        assert!(p_is_file(&outer.join("Cargo.toml")));
+    }
 
     fn kind(p: &Path) -> (bool, bool, bool) {
         let k = path_kind(p);
@@ -241,6 +330,41 @@ mod tests {
         // 8.3-style and non-ASCII misses are left to `metadata`.
         assert!(listing_kind(&tmp.path().join("REAL~1.SPL")).is_none());
         assert!(listing_kind(&tmp.path().join("\u{e9}t\u{e9}.spl")).is_none());
+        clear_fs_probe_cache();
+    }
+
+    /// Reproduces the Windows cargo `--lib` failure cluster (bug
+    /// cargo_test_lib_129_failures_triage_2026-08-10, 2026-12-11): resolving one
+    /// temp project lists the system temp directory, so a SECOND temp project
+    /// created later on the same thread reads as absent until the probe caches
+    /// are dropped. `forget_probed_listings` is the test-side drop.
+    #[cfg(windows)]
+    #[test]
+    fn windows_later_temp_project_is_hidden_until_listings_are_forgotten() {
+        clear_fs_probe_cache();
+        let first = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("a.spl"), "").unwrap();
+        assert!(p_is_file(&first.path().join("a.spl")));
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(second.path().join("a.spl"), "").unwrap();
+        assert!(!p_exists(&second.path().join("a.spl")), "documented staleness: parent listing is frozen");
+        crate::test_helpers::forget_probed_listings();
+        assert!(p_is_file(&second.path().join("a.spl")));
+        clear_fs_probe_cache();
+    }
+
+    /// Generalization: every project made by `create_test_project` in one
+    /// thread is visible to the resolver probes, on every platform.
+    #[test]
+    fn sequential_test_projects_are_each_visible() {
+        clear_fs_probe_cache();
+        for i in 0..3 {
+            let dir = crate::test_helpers::create_test_project();
+            let file = dir.path().join("src").join(format!("m{i}.spl"));
+            std::fs::write(&file, "").unwrap();
+            assert!(p_is_dir(&dir.path().join("src")), "project {i} src dir");
+            assert!(p_is_file(&file), "project {i} module file");
+        }
         clear_fs_probe_cache();
     }
 }

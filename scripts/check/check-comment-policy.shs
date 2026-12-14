@@ -48,23 +48,43 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-TMP_DIFF=$(mktemp)
-trap 'rm -f "$TMP_DIFF"' EXIT
+error() { echo "comment-policy: ERROR — nothing was checked ($1)" >&2; exit 2; }
+tmp=$(mktemp -d) || error 'cannot create temporary directory'
+trap 'rm -rf "$tmp"' EXIT
+TMP_DIFF=$tmp/diff
 
-if [ -n "$CHANGED_RANGE" ]; then
-    git diff -U0 --no-color "$CHANGED_RANGE" -- 'src/*.spl' 'test/*.spl' > "$TMP_DIFF"
-else
-    if git rev-parse -q --verify HEAD >/dev/null 2>&1; then
-        git diff -U0 --no-color HEAD -- 'src/*.spl' 'test/*.spl' > "$TMP_DIFF"
+base=$CHANGED_RANGE
+if [ -z "$base" ]; then
+    if git rev-parse -q --verify HEAD >/dev/null; then
+        base=HEAD
     else
-        : > "$TMP_DIFF"
+        # On an unborn branch staged files must also be checked.
+        branch=$(git symbolic-ref -q HEAD) || error 'cannot resolve HEAD'
+        if git show-ref --verify --quiet "$branch"; then
+            error 'cannot read HEAD'
+        else
+            [ "$?" -eq 1 ] || error 'cannot inspect branch'
+        fi
+        base=$(git hash-object -t tree --stdin </dev/null) || error 'cannot resolve empty tree'
     fi
-    git ls-files --others --exclude-standard -- 'src/*.spl' 'test/*.spl' | while IFS= read -r untracked; do
-        [ -n "$untracked" ] || continue
-        [ -f "$untracked" ] || continue
+fi
+git -c core.quotePath=false diff -U0 --no-color --no-ext-diff --no-textconv --no-renames \
+    --src-prefix=a/ --dst-prefix=b/ --text --end-of-options "$base" -- 'src/*.spl' 'test/*.spl' \
+    >"$TMP_DIFF" || error 'git diff failed'
+
+if [ -z "$CHANGED_RANGE" ]; then
+    git -c core.quotePath=false ls-files --others --exclude-standard -- 'src/*.spl' 'test/*.spl' \
+        >"$tmp/untracked" || error 'untracked inventory failed'
+    while IFS= read -r untracked; do
+        case "$untracked" in
+            src/*.spl|test/*.spl) ;;
+            *) error "unsupported Git path: $untracked" ;;
+        esac
+        [ -f "$untracked" ] && [ ! -L "$untracked" ] && [ -r "$untracked" ] ||
+            error "unreadable source: $untracked"
         printf 'diff --git a/%s b/%s\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,1 @@\n' "$untracked" "$untracked" "$untracked" >> "$TMP_DIFF"
-        awk '{ print "+" $0 }' "$untracked" >> "$TMP_DIFF"
-    done
+        awk '{ print "+" $0 }' "$untracked" >> "$TMP_DIFF" || error "cannot read $untracked"
+    done <"$tmp/untracked"
 fi
 
 awk -v strict="$STRICT" '
@@ -339,16 +359,27 @@ BEGIN {
     warnings = 0
 }
 
-/^\+\+\+ \/dev\/null$/ {
+/^diff --git / {
     cur_file = ""
     in_triple = ""
+    header = 1
     next
 }
 
-/^\+\+\+ b\// {
+header && /^\+\+\+ / {
+    header = 0
+    if ($0 == "+++ /dev/null") next
+    if ($0 !~ /^\+\+\+ b\/(src|test)\//) {
+        invalid = 1
+        exit 2
+    }
     cur_file = substr($0, 7)
-    in_triple = ""
-    if (cur_file ~ /\.spl$/ && !(cur_file in seen_files)) {
+    sub(/\t$/, "", cur_file)
+    if (cur_file !~ /\.spl$/) {
+        invalid = 1
+        exit 2
+    }
+    if (!(cur_file in seen_files)) {
         seen_files[cur_file] = 1
         files++
     }
@@ -369,13 +400,21 @@ BEGIN {
 }
 
 /^\+/ {
-    if (cur_file == "" || substr($0, 1, 4) == "+++ ") next
+    if (cur_file == "") next
     scan_line(substr($0, 2))
     cur_line++
     next
 }
 
 END {
+    if (invalid) {
+        print "comment-policy: ERROR — nothing was checked (unsupported Git path)"
+        exit 2
+    }
+    if (files == 0) {
+        print "comment-policy: SKIP (no changed Simple file contents)"
+        exit 0
+    }
     total = added_code + added_comments
     density_pct = (total > 0) ? int((added_comments * 100) / total) : 0
     if (errors > 0 && strict == 1) {
@@ -390,6 +429,6 @@ END {
     if (strict == 1 && errors > 0) {
         exit 1
     }
-    exit 0
+    if (status == "pass") print "PASS files=" files " checked"
 }
 ' "$TMP_DIFF"

@@ -1963,3 +1963,74 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   the walks, and `returned_struct_free_body_index_spec.spl` compares every indexed question
   with its walk for every symbol of a fixture. Add a new question there when you port one.
   `returned_struct_free_let_verdicts_spec.spl` pins the per-let verdicts on both lanes.
+
+## Seed: `op=` with an `any` operand, and erased-receiver user methods (2026-12-09)
+
+- **`x op= v` takes the type of `x op v`, not of the slot.** The HIR desugar
+  (`hir/lower/stmt_lowering.rs`) builds `x = x op v`. With a numeric `x` and
+  an `any` `v`, MIR computes the op through `rt_any_*` (boxing `x`), so the
+  value is TAGGED and must be typed `any`
+  (`Lowerer::numeric_op_any_right_is_any`, the same predicate
+  `lower_binary` uses). The local / field / element store decodes it from
+  that HIR type; typed as the slot, the tagged sum was stored
+  (`i += 7` held 57).
+- **A class argument is not specialized into an untyped callee; a value
+  struct is.** So `fn ug(b, i): b.get(i)` sees a class object as an erased
+  `ANY` receiver. `get` then
+  falls to the collection `rt_get`, and a trait declaring the name pulls the
+  call onto that trait's vtable even for an object that has none.
+- **Rule:** on an erased receiver, MIR tests each unit owner that declares an
+  instance method of that name and arity (`erased_receiver_method_owners`)
+  with `rt_struct_check_type` and calls a hit directly
+  (`lower_erased_receiver_owner_chain` / `finish_erased_receiver_owner_chain`,
+  `mir/lower/lowering_expr_method.rs`); a miss takes the original fallback
+  (`rt_get`, or the vtable call with trait implementers skipped from the
+  chain). The owner result is converted to the fallback's representation.
+- **Erased-receiver chain cost:** one `rt_struct_type_id(recv)` read (C-only
+  registry, designed-C-only row, owner 2026-12-09), then inline compares.
+  **Trap:** a runtime call result has no vreg type unless the backend
+  lists it (`build_vreg_types`, LLVM `functions.rs`); an untyped `==` is an
+  `rt_native_eq` CALL, which made a 32-owner hit 9x slower.
+- **Trap (trait return):** HIR types the erased call with the TRAIT's return
+  type, so an owner returning another type must stay OUT of the trait chain
+  (it was reinterpreted: `-> text` printed as an integer). It still reaches
+  the vtable call (pre-fix crash) until HIR can type such a call `any`.
+  Only `get` has the chain on the builtin path; other
+  `is_bare_builtin_collection_method` names (`contains`, `find`, ...) on an
+  erased class receiver still reach their runtime builtin.
+- **Trap (native):** `qualify_native_struct_layouts`
+  (`pipeline/native_project/compiler.rs`) renames each `StructInit` owner to
+  `{module}__Name`, and the allocation's runtime type id hashes that name.
+  A tested id must be qualified the same way (done there now); before, every
+  native type test missed, including `match v: case Bag(..)` on an erased
+  value.
+- **Trap (LLVM):** gate typed allocation on the pre-declared
+  `rt_struct_alloc_typed`, not on `rt_struct_check_type` (i8 return, declared
+  only at its first call: earlier functions allocated untyped).
+- **Limit:** allocation is typed only in a module that contains a type test,
+  so an object built in another module still misses the test.
+- Tests: `mir/lower/tests/erased_receiver_owner_dispatch.rs`,
+  `tests/seed_jit_untyped_assign_class_get.rs`,
+  `test/01_unit/bugs/untyped_assign_class_get_spec.spl`.
+
+## Seed JIT: fresh text in call args, accumulator writes, trim/case, `T.m` (todo 1125, 2026-12-10)
+
+- **Borrowed text params:** `compute_text_borrows` (`array_move.rs`) marks a
+  free fn's `text` param that every def only reads (`text_local_only_read`)
+  or lends bare to another borrowed param (greatest fixpoint). The plain
+  `Call` arm (`lowering_expr_call.rs`, `text_arg_drops`) drops each owned
+  fresh text argument (unconverted `raw_arg_regs`) right after the call.
+- **Trap (shadowing):** `s.len()` is a read only while no user `len` /
+  `text.len` exists; a user free `len` can keep `s`
+  (`jit_fresh_text_arg_shadow_spec.spl`).
+- **Accumulator writes:** `string_overwrite_locals` admits fresh-text calls;
+  every write goes through `own_fresh_text_write` (`lowering_stmt.rs`), which
+  stores the confirmed register or a private `rt_string_concat(v, "")` copy,
+  because the slot is freed on the next write and at the list's end.
+- **trim/lower/upper:** runtime returns the shared `""` for an empty
+  receiver (never the receiver). The confirmation is skipped when a
+  co-compiled `rt_string_*` definition exists (`core_string.spl`'s
+  `to_upper` returns an empty receiver itself).
+- **Limits:** `substring` (identity fast path returns the receiver),
+  `replace` (no MIR emission site), untyped lambda receivers, method/lambda
+  call arguments. Design: `seed_jit_array_reclamation.md` section 5c.

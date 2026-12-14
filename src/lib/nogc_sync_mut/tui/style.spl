@@ -162,7 +162,7 @@ fn fg_ansi_code(color: i64) -> text:
     if color == COLOR_NONE:
         return ""
     val code = 30 + color
-    "\033[{code}m"
+    "\x1b[{code}m"
 
 fn bg_ansi_code(color: i64) -> text:
     """Convert a basic color constant to an ANSI background code.
@@ -176,7 +176,7 @@ fn bg_ansi_code(color: i64) -> text:
     if color == COLOR_NONE:
         return ""
     val code = 40 + color
-    "\033[{code}m"
+    "\x1b[{code}m"
 
 fn fg_rgb_ansi_code(rgb: RgbColor) -> text:
     """Generate ANSI 24-bit foreground color code.
@@ -187,7 +187,7 @@ fn fg_rgb_ansi_code(rgb: RgbColor) -> text:
     Returns:
         ANSI escape sequence for 24-bit foreground color
     """
-    "\033[38;2;{rgb.r};{rgb.g};{rgb.b}m"
+    "\x1b[38;2;{rgb.r};{rgb.g};{rgb.b}m"
 
 fn bg_rgb_ansi_code(rgb: RgbColor) -> text:
     """Generate ANSI 24-bit background color code.
@@ -198,7 +198,120 @@ fn bg_rgb_ansi_code(rgb: RgbColor) -> text:
     Returns:
         ANSI escape sequence for 24-bit background color
     """
-    "\033[48;2;{rgb.r};{rgb.g};{rgb.b}m"
+    "\x1b[48;2;{rgb.r};{rgb.g};{rgb.b}m"
+
+# ============================================================================
+# 24-bit Color Blending & WCAG Contrast Helpers
+# ============================================================================
+
+fn _clamp_channel(v: i64) -> i64:
+    if v < 0:
+        return 0
+    if v > 255:
+        return 255
+    v
+
+fn _clamp_milli(v: i64) -> i64:
+    if v < 0:
+        return 0
+    if v > 1000:
+        return 1000
+    v
+
+fn _srgb_lin_micro(c: i64) -> i64:
+    """Convert an 8-bit sRGB channel (0..255) to WCAG 2.1 linear micro-units (0..1000000)."""
+    val ch = _clamp_channel(c)
+    if ch <= 10:
+        return (ch * 1000000 + 1647) / 3294
+    val knots = [
+        0, 2428, 5182, 9134, 14444, 21219, 29557, 39546,
+        51269, 64803, 80220, 97587, 116971, 138432, 162029, 187821,
+        215861, 246201, 278894, 313989, 351533, 391572, 434154, 479320,
+        527115, 577580, 630757, 686685, 745404, 806952, 871367, 938686,
+        1000000
+    ]
+    val idx = ch / 8
+    if idx >= 31:
+        val a = knots[31]
+        val b = knots[32]
+        return a + ((b - a) * (ch - 248) + 3) / 7
+    val rem = ch % 8
+    val a = knots[idx]
+    val b = knots[idx + 1]
+    a + ((b - a) * rem + 4) / 8
+
+fn _rgb_luminance_micro(c: RgbColor) -> i64:
+    """Compute WCAG 2.1 relative luminance scaled by 1,000,000."""
+    val r_lin = _srgb_lin_micro(c.r)
+    val g_lin = _srgb_lin_micro(c.g)
+    val b_lin = _srgb_lin_micro(c.b)
+    (2126 * r_lin + 7152 * g_lin + 722 * b_lin + 5000) / 10000
+
+fn rgb_blend_over(fg: RgbColor, bg: RgbColor, alpha_milli: i64) -> RgbColor:
+    """Composite fg over bg using Porter-Duff source-over with alpha in 0..1000."""
+    val a = _clamp_milli(alpha_milli)
+    val inv = 1000 - a
+    val fr = _clamp_channel(fg.r)
+    val fg_c = _clamp_channel(fg.g)
+    val fb = _clamp_channel(fg.b)
+    val br = _clamp_channel(bg.r)
+    val bg_c = _clamp_channel(bg.g)
+    val bb = _clamp_channel(bg.b)
+    RgbColor(
+        r: _clamp_channel((fr * a + br * inv + 500) / 1000),
+        g: _clamp_channel((fg_c * a + bg_c * inv + 500) / 1000),
+        b: _clamp_channel((fb * a + bb * inv + 500) / 1000)
+    )
+
+fn rgb_lerp(a: RgbColor, b: RgbColor, t_milli: i64) -> RgbColor:
+    """Linearly interpolate between RGB colors a and b (t_milli in 0..1000)."""
+    val t = _clamp_milli(t_milli)
+    val inv = 1000 - t
+    val ar = _clamp_channel(a.r)
+    val ag = _clamp_channel(a.g)
+    val ab = _clamp_channel(a.b)
+    val br = _clamp_channel(b.r)
+    val bg_c = _clamp_channel(b.g)
+    val bb = _clamp_channel(b.b)
+    RgbColor(
+        r: _clamp_channel((ar * inv + br * t + 500) / 1000),
+        g: _clamp_channel((ag * inv + bg_c * t + 500) / 1000),
+        b: _clamp_channel((ab * inv + bb * t + 500) / 1000)
+    )
+
+fn rgb_contrast_milli(fg: RgbColor, bg: RgbColor) -> i64:
+    """Compute WCAG 2.1 contrast ratio scaled by 1000 (e.g. 4500 = 4.5:1)."""
+    val fg_l = _rgb_luminance_micro(fg)
+    val bg_l = _rgb_luminance_micro(bg)
+    val lighter = if fg_l > bg_l: fg_l else: bg_l
+    val darker = if fg_l > bg_l: bg_l else: fg_l
+    ((lighter + 50000) * 1000) / (darker + 50000)
+
+fn rgb_ensure_contrast(fg: RgbColor, bg: RgbColor, min_contrast_milli: i64) -> RgbColor:
+    """Adjust fg toward high-contrast white or black until contrast >= min_contrast_milli."""
+    if rgb_contrast_milli(fg, bg) >= min_contrast_milli:
+        return fg
+    val white = RgbColor(r: 255, g: 255, b: 255)
+    val black = RgbColor(r: 0, g: 0, b: 0)
+    val cr_white = rgb_contrast_milli(white, bg)
+    val cr_black = rgb_contrast_milli(black, bg)
+    val target = if cr_white >= cr_black: white else: black
+    var lo: i64 = 0
+    var hi: i64 = 1000
+    var best = target
+    var iter = 0
+    while iter < 12:
+        val mid = (lo + hi) / 2
+        val cand = rgb_lerp(fg, target, mid)
+        if rgb_contrast_milli(cand, bg) >= min_contrast_milli:
+            best = cand
+            hi = mid - 1
+        else:
+            lo = mid + 1
+        iter = iter + 1
+    if rgb_contrast_milli(best, bg) < min_contrast_milli:
+        return target
+    best
 
 # ============================================================================
 # Style Application
@@ -219,19 +332,19 @@ fn style_to_ansi(s: Style) -> text:
 
     # Bold
     if s.bold:
-        result = "{result}\033[1m"
+        result = "{result}\x1b[1m"
 
     # Dim
     if s.dim:
-        result = "{result}\033[2m"
+        result = "{result}\x1b[2m"
 
     # Italic
     if s.italic:
-        result = "{result}\033[3m"
+        result = "{result}\x1b[3m"
 
     # Underline
     if s.underline:
-        result = "{result}\033[4m"
+        result = "{result}\x1b[4m"
 
     # Foreground
     if s.fg == COLOR_RGB:
@@ -248,6 +361,32 @@ fn style_to_ansi(s: Style) -> text:
             result = "{result}{bg_ansi_code(s.bg)}"
 
     result
+
+fn style_to_combined_ansi(s: Style) -> text:
+    """Convert a Style to a single compact SGR ANSI escape sequence."""
+    var parts: [text] = []
+    if s.bold:
+        parts.push("1")
+    if s.dim:
+        parts.push("2")
+    if s.italic:
+        parts.push("3")
+    if s.underline:
+        parts.push("4")
+    if s.fg == COLOR_RGB:
+        parts.push("38;2;{_clamp_channel(s.fg_rgb.r)};{_clamp_channel(s.fg_rgb.g)};{_clamp_channel(s.fg_rgb.b)}")
+    elif s.fg != COLOR_NONE:
+        val fg_code = 30 + s.fg
+        parts.push("{fg_code}")
+    if s.bg == COLOR_RGB:
+        parts.push("48;2;{_clamp_channel(s.bg_rgb.r)};{_clamp_channel(s.bg_rgb.g)};{_clamp_channel(s.bg_rgb.b)}")
+    elif s.bg != COLOR_NONE:
+        val bg_code = 40 + s.bg
+        parts.push("{bg_code}")
+    if parts.len() == 0:
+        return ""
+    val joined = parts.join(";")
+    "\x1b[{joined}m"
 
 fn styled(content: text, s: Style) -> text:
     """Wrap text with ANSI escape codes for the given style.
@@ -266,7 +405,7 @@ fn styled(content: text, s: Style) -> text:
     val prefix = style_to_ansi(s)
     if prefix == "":
         return content
-    "{prefix}{content}\033[0m"
+    "{prefix}{content}\x1b[0m"
 
 # ============================================================================
 # Styled Text Segment
@@ -346,3 +485,13 @@ fn render_lines(lines: [StyledLine]) -> text:
         result = "{result}{render_line(lines[i])}"
         i = i + 1
     result
+
+export COLOR_NONE, COLOR_BLACK, COLOR_RED, COLOR_GREEN, COLOR_YELLOW
+export COLOR_BLUE, COLOR_MAGENTA, COLOR_CYAN, COLOR_WHITE, COLOR_RGB
+export RgbColor, Style, StyledSegment, StyledLine
+export make_style, make_style_rgb, tui_default_style, fg_style, bold_style
+export fg_ansi_code, bg_ansi_code, fg_rgb_ansi_code, bg_rgb_ansi_code
+export rgb_blend_over, rgb_lerp, rgb_contrast_milli, rgb_ensure_contrast
+export style_to_ansi, style_to_combined_ansi, styled
+export make_segment, make_plain_segment, make_line, make_plain_line, make_styled_line
+export render_line, render_lines

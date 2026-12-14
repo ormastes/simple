@@ -1,5 +1,7 @@
 # SimpleOS: the two `default_axes == "static"` faces are rejected by selected-asset validation -- 2026-08-09
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Status 2026-09-22: ARM64 default-face readiness follow-up fixed
 
 The ARM64 desktop entry now mirrors the established x86_64 readiness contract:

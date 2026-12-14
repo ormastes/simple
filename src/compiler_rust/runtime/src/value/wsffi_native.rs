@@ -391,7 +391,7 @@ pub extern "C" fn spl_dlsym_process_checked(name_rv: RuntimeValue, out_symbol: *
 
     #[cfg(unix)]
     {
-        let result = unsafe { libc::dlsym(std::ptr::null_mut(), buf.as_ptr() as *const libc::c_char) };
+        let result = unsafe { libc::dlsym(libc::RTLD_DEFAULT, buf.as_ptr() as *const libc::c_char) };
         if result.is_null() {
             return 3;
         }

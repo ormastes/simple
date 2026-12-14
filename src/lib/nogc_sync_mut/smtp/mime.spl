@@ -1,8 +1,10 @@
 # MIME Content Types
 # RFC 2045-2049 (MIME)
 
-use std.nogc_sync_mut.smtp.send.{header_content_type, header_content_transfer_encoding, header_content_disposition}
-use std.nogc_sync_mut.smtp.utilities.{base64_encode_bytes, base64_encode_with_line_breaks, qp_needs_encoding}
+use std.nogc_sync_mut.smtp.send.{header_content_type, header_content_transfer_encoding, header_content_disposition, header_param_quoted}
+use std.nogc_sync_mut.smtp.utilities.{base64_encode_with_line_breaks, qp_needs_encoding}
+use std.common.base_encoding.base64.{base64_encode}
+use std.common.base_encoding.utilities.{base_encoding_text_to_bytes}
 
 fn mime_type_text_plain() -> text:
     return "text/plain; charset=utf-8"
@@ -55,10 +57,10 @@ fn mime_part_build(content_type: text, encoding: text, body: text) -> text:
     part = part + "\r\n"
     return part
 
-fn mime_attachment_build(filename: text, content_type: text, data: text) -> text:
+pub fn mime_attachment_build(filename: text, content_type: text, data: text) -> text:
     var part = ""
     part = part + header_content_type(content_type)
-    var disposition = "attachment; filename=\"{filename}\""
+    var disposition = "attachment; filename=" + header_param_quoted(filename)
     part = part + header_content_disposition(disposition)
     part = part + header_content_transfer_encoding("base64")
     part = part + "\r\n"
@@ -67,22 +69,36 @@ fn mime_attachment_build(filename: text, content_type: text, data: text) -> text
     part = part + "\r\n"
     return part
 
+fn _mime_b_word(chunk: text) -> text:
+    "=?utf-8?B?" + base64_encode(chunk) + "?="
+
+# RFC 2047 "B" encoding of a header value that carries non-ASCII text. The
+# UTF-8 BYTES are encoded (char_code_at yields code points, which is what made
+# the previous version emit Latin-1 or garbage under a utf-8 label), and the
+# value is split on character boundaries so no encoded-word exceeds 75 chars
+# and no folded header line exceeds 76 (§2: at most 39 bytes -> 64 chars per
+# word); the words are joined by header folding. `substring` is byte-indexed.
 fn mime_encode_header_value(value: text) -> text:
+    val bytes = base_encoding_text_to_bytes(value)
+    val n = value.byte_len()
     var needs_encoding = false
-    var i = 0
-    var len = value.length()
-
-    while i < len:
-        var code = value.char_code_at(i)
-        if code > 127:
+    for raw in bytes:
+        if (raw as i64) > 127:
             needs_encoding = true
+    if not needs_encoding:
+        return value
+    var words: [text] = []
+    var start = 0
+    var i = 0
+    while i < n:
+        val b = bytes[i] as i64
+        if (b < 128 or b >= 192) and i - start >= 36:
+            words.push(_mime_b_word(value.substring(start, i)))
+            start = i
         i = i + 1
-
-    if needs_encoding:
-        var encoded = base64_encode_bytes(value)
-        return "=?utf-8?B?{encoded}?="
-
-    return value
+    if start < n:
+        words.push(_mime_b_word(value.substring(start, n)))
+    words.join("\r\n ")
 
 # Content Encoding Detection
 

@@ -70,23 +70,43 @@ PARITY_SCRIPT="scripts/check/check-native-seed-parity.shs"
     check_untestable "$PARITY_SCRIPT is missing; the parity gate cannot run"
 
 # --- assemble candidates ---------------------------------------------------
+inventory=$(mktemp -d) || check_untestable "cannot create candidate inventory"
+trap 'rm -rf "$inventory"' EXIT
 if [ -n "${SIMPLE_BINARY:-}" ]; then
-    CANDIDATES="$SIMPLE_BINARY"
+    set -- "$SIMPLE_BINARY"
 elif [ -n "${SELF_HOSTED_CANDIDATES:-}" ]; then
-    CANDIDATES="$SELF_HOSTED_CANDIDATES"
+    # The explicit list is whitespace-separated. SIMPLE_BINARY above is a
+    # single literal path, including any spaces.
+    set -f
+    # shellcheck disable=SC2086
+    set -- $SELF_HOSTED_CANDIDATES
+    set +f
 else
-    CANDIDATES="bin/simple bin/release/simple"
-    # Bootstrap deposits the hosted full CLI under a target-triple directory.
-    for extra in $(find build/bootstrap/full build/release bin/release \
-                        -type f -name simple -print 2>/dev/null); do
-        CANDIDATES="$CANDIDATES $extra"
+    set -- bin/simple bin/release/simple
+    # Target directories are optional before bootstrap. A failed traversal
+    # of an existing directory is never evidence of an absent deployment.
+    for dir in build/bootstrap/full build/release bin/release; do
+        [ -e "$dir" ] || [ -L "$dir" ] || continue
+        [ -d "$dir" ] || check_untestable "invalid candidate directory $dir"
+        find -H "$dir" -type f -name simple -exec sh -c '
+            for path do
+                case "$path" in *"
+"*) exit 2 ;; esac
+                printf "%s\n" "$path" || exit 2
+            done
+        ' sh {} + > "$inventory/paths" ||
+            check_untestable "incomplete candidate inventory in $dir; nothing was checked"
+        while IFS= read -r extra; do
+            set -- "$@" "$extra"
+        done < "$inventory/paths"
     done
 fi
 
 SELF_HOSTED_FOUND=""
 SEED_SEEN=""
 UNVERIFIABLE=""
-EXAMINED=""
+examined_count=0
+: > "$inventory/examined"
 
 # classify_candidate PATH -> echoes one of:
 #   selfhosted     no seed banner, identified itself             -> eligible
@@ -113,11 +133,16 @@ classify_candidate() {
     echo selfhosted
 }
 
-for cand in $CANDIDATES; do
+for cand do
     cand_path="$(resolve_binary "$cand" 2>/dev/null)" || continue
     cand_real="$(real_path "$cand_path")"
-    case " $EXAMINED " in *" $cand_real "*) continue ;; esac
-    EXAMINED="$EXAMINED $cand_real"
+    if grep -Fxq -- "$cand_real" "$inventory/examined"; then
+        continue
+    elif [ "$?" -ne 1 ]; then
+        check_untestable "cannot read examined candidate inventory"
+    fi
+    printf '%s\n' "$cand_real" >> "$inventory/examined"
+    examined_count=$((examined_count + 1))
 
     case "$(classify_candidate "$cand_path")" in
         selfhosted)
@@ -161,7 +186,7 @@ if [ -z "$SELF_HOSTED_FOUND" ]; then
     echo "################################################################"
     echo ""
     echo "  candidates examined:"
-    for c in $EXAMINED; do echo "    $c"; done
+    while IFS= read -r c; do echo "    $c"; done < "$inventory/examined"
     [ -n "$SEED_SEEN" ] && echo "  none of them is a self-hosted compiler (seed / non-production guard)."
     echo ""
     echo "  This is the EXPECTED state while the bootstrap campaign is in"
@@ -190,7 +215,7 @@ if [ -z "$SELF_HOSTED_FOUND" ]; then
             echo ""
             echo "Candidates examined:"
             echo ""
-            for c in $EXAMINED; do echo "- \`$c\`"; done
+            while IFS= read -r c; do echo "- \`$c\`"; done < "$inventory/examined"
             echo ""
             echo "This is expected while the bootstrap campaign is in flight and does"
             echo "not fail the job. Detection is by binary identity, so this gate"
@@ -226,7 +251,7 @@ rc=$?
 set -e
 
 if [ "$rc" -eq 0 ]; then
-    echo "parity gate: PASS (measured on two verified compilers)"
+    echo "parity gate: PASS (measured on two verified compilers, $examined_count candidates examined)"
 elif [ "$rc" -eq 1 ]; then
     echo "parity gate: FAIL — the seed and the self-hosted native backend disagree." >&2
 else

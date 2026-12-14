@@ -1,0 +1,163 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-LIB
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# @cover src/lib/common/parser/lexer.spl 80%
+# @cover src/lib/common/parser/parser_expr.spl 80%
+"""
+# std.common.parser Number and `not` Gaps
+
+**Bug:** std_common_parser_number_and_not_gaps_2026-12-11
+**Category:** Library
+**Status:** Implemented
+
+## Overview
+
+Covers `not` as a unary operand after binary operators (`a == not b`),
+malformed exponents (`1e`, `1e+`), uppercase radix prefixes (`0XFF`, `0B`,
+`0O`), and the i64 minimum literal (`-9223372036854775808`) whose magnitude
+is folded only after unary minus is applied.
+"""
+use std.spec.step
+use std.spipe.*
+use std.common.parser.ast.{Expr, Stmt, BinOp, UnaryOp, Literal}
+use std.common.parser.parser.{parse, parse_expr}
+
+fn show_lit(l: Literal) -> text:
+    match l:
+        case Literal.Int(v): "Int({v})"
+        case Literal.Float(s): "Float({s})"
+        case Literal.String(s): "Str({s})"
+        case Literal.Bool(b): "Bool({b})"
+        case Literal.Unit: "Unit"
+        case _: "OtherLit"
+
+fn show_expr(e: Expr) -> text:
+    match e:
+        case Expr.Literal(l): show_lit(l)
+        case Expr.Identifier(n): "Id({n})"
+        case Expr.Binary(op, a, b):
+            val name = match op:
+                case BinOp.Add: "Add"
+                case BinOp.Sub: "Sub"
+                case BinOp.Eq: "Eq"
+                case BinOp.NotEq: "NotEq"
+                case _: "Op"
+            "Bin({name}, {show_expr(a)}, {show_expr(b)})"
+        case Expr.Unary(op, x):
+            val name = match op:
+                case UnaryOp.Not: "Not"
+                case UnaryOp.Neg: "Neg"
+                case UnaryOp.BitNot: "BitNot"
+            "Un({name}, {show_expr(x)})"
+        case Expr.Call(callee, args):
+            var parts: [text] = []
+            for a in args:
+                parts.push(show_expr(a))
+            "Call({show_expr(callee)}, [{parts.join(\", \")}])"
+        case _: "OtherExpr"
+
+fn show_module(src: text) -> text:
+    match parse(src):
+        case Ok(m):
+            var parts: [text] = []
+            for s in m.statements:
+                match s:
+                    case Stmt.Expr(e): parts.push(show_expr(e))
+                    case _: parts.push("OtherStmt")
+            parts.join("; ")
+        case Err(e):
+            "Err({e.message})"
+
+describe "std.common.parser not as a unary operand":
+    it "parses a == not b and a != not b":
+        # @req REQ-SSPEC-LIB
+        step("comparison RHS accepts prefix not")
+        expect(show_module("a == not b")).to_equal("Bin(Eq, Id(a), Un(Not, Id(b)))")
+        expect(show_module("a != not b")).to_equal("Bin(NotEq, Id(a), Un(Not, Id(b)))")
+
+    it "parses not after arithmetic operators and in call arguments":
+        # @req REQ-SSPEC-LIB
+        step("any operand position accepts prefix not")
+        expect(show_module("1 + not x")).to_equal("Bin(Add, Int(1), Un(Not, Id(x)))")
+        expect(show_module("f(not x)")).to_equal("Call(Id(f), [Un(Not, Id(x))])")
+        expect(show_module("-not x")).to_equal("Un(Neg, Un(Not, Id(x)))")
+
+    it "keeps leading not looser than comparison and tighter than and":
+        # @req REQ-SSPEC-LIB
+        step("leading not still wraps the whole comparison")
+        expect(show_module("not a == b")).to_equal("Un(Not, Bin(Eq, Id(a), Id(b)))")
+        expect(show_module("not a == not b")).to_equal("Un(Not, Bin(Eq, Id(a), Un(Not, Id(b))))")
+        expect(show_module("a == not b == c")).to_equal("Bin(Eq, Bin(Eq, Id(a), Un(Not, Id(b))), Id(c))")
+
+describe "std.common.parser malformed exponents":
+    it "rejects 1e, 1e+, 1e-, 1E and 2.5e+ as lex errors":
+        # @req REQ-SSPEC-LIB
+        step("an exponent marker without digits is a lex error, never a Float")
+        for src in ["1e", "1e+", "1e-", "1E", "2.5e+", "10E-"]:
+            expect(show_module(src)).to_equal("Err(missing exponent digits in float literal {src})")
+
+    it "rejects malformed exponents inside larger expressions":
+        # @req REQ-SSPEC-LIB
+        step("a malformed exponent fails the enclosing parse")
+        expect(show_module("1 + 2e")).to_equal("Err(missing exponent digits in float literal 2e)")
+        expect(show_module("[1, 3e+]")).to_equal("Err(missing exponent digits in float literal 3e+)")
+
+    it "still accepts valid exponents with and without signs":
+        # @req REQ-SSPEC-LIB
+        step("valid exponent forms keep their cleaned float text")
+        expect(show_module("1e3")).to_equal("Float(1e3)")
+        expect(show_module("1e+3")).to_equal("Float(1e+3)")
+        expect(show_module("1e-3")).to_equal("Float(1e-3)")
+        expect(show_module("2.5E-2")).to_equal("Float(2.5E-2)")
+        expect(show_module("1_000e2")).to_equal("Float(1000e2)")
+
+describe "std.common.parser uppercase radix prefixes":
+    it "parses 0X, 0B and 0O literals with either hex digit case":
+        # @req REQ-SSPEC-LIB
+        step("uppercase prefixes use their radix instead of a type suffix error")
+        expect(show_module("0XFF")).to_equal("Int(255)")
+        expect(show_module("0Xff")).to_equal("Int(255)")
+        expect(show_module("0XFF_ff")).to_equal("Int(65535)")
+        expect(show_module("0B1010")).to_equal("Int(10)")
+        expect(show_module("0O17")).to_equal("Int(15)")
+
+    it "reports radix errors on uppercase prefixes with the raw spelling":
+        # @req REQ-SSPEC-LIB
+        step("missing digits, bad digits and suffixes keep the uppercase raw text")
+        expect(show_module("0X")).to_equal("Err(missing digits after 0X)")
+        expect(show_module("0B102")).to_equal("Err(invalid digit 2 in binary literal 0B102)")
+        expect(show_module("0O8")).to_equal("Err(invalid digit 8 in octal literal 0O8)")
+        expect(show_module("0XFFu64")).to_equal("Err(numeric type suffix is not supported: 0XFFu64)")
+
+describe "std.common.parser i64 minimum literal":
+    it "accepts -9223372036854775808 as Int(i64 min)":
+        # @req REQ-SSPEC-LIB
+        step("unary minus folds the 2^63 magnitude into i64 min")
+        match parse_expr("-9223372036854775808"):
+            case Ok(Expr.Literal(Literal.Int(n))):
+                expect(n).to_equal(-9223372036854775807 - 1)
+            case Ok(e): fail("expected Int(i64 min), got {e}")
+            case Err(e): fail("unexpected parse error: {e.message}")
+
+    it "accepts -9223372036854775808 with separators, hex and in expressions":
+        # @req REQ-SSPEC-LIB
+        step("separators, radix form and enclosing expressions all fold i64 min")
+        match parse_expr("-9_223_372_036_854_775_808"):
+            case Ok(Expr.Literal(Literal.Int(n))): expect(n).to_equal(-9223372036854775807 - 1)
+            case _: fail("expected Int(i64 min) with separators")
+        match parse_expr("-0x8000000000000000"):
+            case Ok(Expr.Literal(Literal.Int(n))): expect(n).to_equal(-9223372036854775807 - 1)
+            case _: fail("expected Int(i64 min) from hex")
+        match parse_expr("-0X8000000000000000"):
+            case Ok(Expr.Literal(Literal.Int(n))): expect(n).to_equal(-9223372036854775807 - 1)
+            case _: fail("expected Int(i64 min) from uppercase hex")
+        expect(show_module("0 - -9223372036854775808")).to_equal("Bin(Sub, Int(0), Int(-9223372036854775808))")
+        expect(show_module("0 - 9223372036854775808")).to_equal("Err(integer literal out of range: 9223372036854775808)")
+
+    it "keeps -1 as Unary(Neg, Int(1)) and rejects magnitudes past 2^63":
+        # @req REQ-SSPEC-LIB
+        step("ordinary negation shape is unchanged and 2^63+1 is still out of range")
+        expect(show_module("-1")).to_equal("Un(Neg, Int(1))")
+        expect(show_module("-9223372036854775809")).to_equal("Err(integer literal out of range: 9223372036854775809)")
+        expect(show_module("9223372036854775808")).to_equal("Err(integer literal out of range: 9223372036854775808)")

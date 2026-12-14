@@ -1,0 +1,106 @@
+# Purpose and audience: unit tests for spipe_docgen per-cell %%mode lane badge rendering (todo 177).
+# @cover src/app/spipe_docgen/spipe_docgen/parser.spl
+# @cover src/app/spipe_docgen/spipe_docgen/generator.spl
+# @req REQ-APP-SPIPEDOCGEN-LANE-BADGE-001
+
+use std.spec.*
+use std.spec.step
+use app.spipe_docgen.common.{SspecDoc, FeatureMetadata}
+use app.spipe_docgen.parser.{
+    cell_mode_from_line,
+    lane_badge_label,
+    format_lane_mode_badge,
+    extract_cell_mode_directives,
+    render_cell_lane_badges_section,
+    extract_test_structure
+}
+use app.spipe_docgen.spipe_docgen.generator.{render_feature_doc_markdown}
+
+describe "spipe_docgen per-cell %%mode lane badges":
+
+    it "extracts mode specs from %%mode, # %%mode, and sdoctest prompt lines without matching code calls":
+        step("Verify cell_mode_from_line parses valid per-cell directives and ignores ordinary code")
+        expect(cell_mode_from_line("%%mode interpreter(remote(vulkan(spv15)))")).to_equal("interpreter(remote(vulkan(spv15)))")
+        expect(cell_mode_from_line("# %%mode interpreter(remote(cuda(sm80(resident))))")).to_equal("interpreter(remote(cuda(sm80(resident))))")
+        expect(cell_mode_from_line(">>> %%mode interpreter")).to_equal("interpreter")
+        expect(cell_mode_from_line("val parsed = parse_magics(\"%%mode interpreter\")")).to_equal("")
+        expect(cell_mode_from_line("val x = 10 % 3")).to_equal("")
+
+    it "maps composite mode specs to concise lane labels and badges":
+        step("Verify lane_badge_label and format_lane_mode_badge across notebook lanes")
+        expect(lane_badge_label("interpreter")).to_equal("Local")
+        expect(lane_badge_label("interpreter(remote(vulkan(spv15)))")).to_equal("Vulkan")
+        expect(lane_badge_label("interpreter(remote(cuda(sm80)))")).to_equal("CUDA")
+        expect(lane_badge_label("interpreter(remote(cuda(sm80(resident))))")).to_equal("CUDA resident")
+        expect(lane_badge_label("interpreter(remote(baremetal(riscv32)))")).to_equal("Baremetal")
+        expect(lane_badge_label("jit(remote(cuda(sm80)))")).to_equal("CUDA")
+        expect(lane_badge_label("jit")).to_equal("JIT")
+
+        expect(format_lane_mode_badge("interpreter(remote(vulkan(spv15)))")).to_equal(
+            "[Lane: Vulkan] (`%%mode interpreter(remote(vulkan(spv15)))`)"
+        )
+
+    it "renders per-step lane badges when # %%mode precedes step() in a scenario":
+        step("Render a scenario whose steps carry per-cell # %%mode directives")
+        val spec_src = (
+            "describe \"Notebook session\":\n" +
+            "    it \"runs local and vulkan cells\":\n" +
+            "        # %%mode interpreter\n" +
+            "        step(\"Execute local setup cell\")\n" +
+            "        val a = 1\n" +
+            "        # %%mode interpreter(remote(vulkan(spv15)))\n" +
+            "        step(\"Execute vulkan compute cell\")\n" +
+            "        expect(a).to_equal(1)\n"
+        )
+        val rendered = extract_test_structure(spec_src)
+        expect(rendered).to_contain("- Execute local setup cell")
+        expect(rendered).to_contain("   - Lane: [Lane: Local] (`%%mode interpreter`)")
+        expect(rendered).to_contain("- Execute vulkan compute cell")
+        expect(rendered).to_contain("   - Lane: [Lane: Vulkan] (`%%mode interpreter(remote(vulkan(spv15)))`)")
+        expect(rendered.contains("**Cell Lanes:**")).to_equal(false)
+
+    it "renders Cell Lanes badges for raw %%mode notebook cells in scenarios and ## Test blocks":
+        step("Render a notebook manual with raw %%mode cell blocks and no step() calls")
+        val raw = (
+            "\"\"\"\n" +
+            "# Notebook Lanes Manual\n\n" +
+            "## Overview\n\n" +
+            "Exercises per-cell mode switching.\n\n" +
+            "## Test: Multi-lane cell\n\n" +
+            "%%mode interpreter(remote(cuda(sm80(resident))))\n" +
+            "val x = 42\n" +
+            "\"\"\"\n\n" +
+            "describe \"Multi-lane notebook\":\n" +
+            "    it \"isolates per-cell modes\":\n" +
+            "        val cell1 = \"\"\"\n" +
+            "%%mode interpreter\n" +
+            "val x = 1\n" +
+            "\"\"\"\n" +
+            "        val cell2 = \"\"\"\n" +
+            "%%mode interpreter(remote(baremetal(riscv32)))\n" +
+            "val y = 2\n" +
+            "\"\"\"\n" +
+            "        expect(cell1.len() > 0).to_equal(true)\n" +
+            "        expect(cell2.len() > 0).to_equal(true)\n"
+        )
+        val doc = SspecDoc(
+            file_path: "test/01_unit/app/spipe_docgen/notebook_fixture_spec.spl",
+            raw_content: raw,
+            doc_blocks: [],
+            feature_title: "Notebook Lanes Manual",
+            feature_ids: [],
+            metadata: FeatureMetadata.empty()
+        )
+        val md_res = render_feature_doc_markdown(doc)
+        expect(md_res.is_ok()).to_equal(true)
+        val md = md_res.unwrap()
+        expect(md).to_contain("**Cell Lanes:**")
+        expect(md).to_contain("- Cell 1: [Lane: Local] (`%%mode interpreter`)")
+        expect(md).to_contain("- Cell 2: [Lane: Baremetal] (`%%mode interpreter(remote(baremetal(riscv32)))`)")
+        expect(md).to_contain("- Cell 1: [Lane: CUDA resident] (`%%mode interpreter(remote(cuda(sm80(resident))))`)")
+
+    it "emits no lane badge section when no %%mode directives are present":
+        step("Verify ordinary specs without %%mode emit no Cell Lanes section")
+        val modes = extract_cell_mode_directives(["val x = 1", "expect(x).to_equal(1)"])
+        expect(modes.len()).to_equal(0)
+        expect(render_cell_lane_badges_section(["val x = 1"])).to_equal("")

@@ -51,6 +51,64 @@ fn emits_float_release_only_for_non_escaping_erased_param() {
 }
 
 #[test]
+fn release_uses_the_plain_box_token_or_the_some_branch_token() {
+    let module = lower(
+        "fn g(x) -> i64:\n    match x:\n        case Some(_): 1\n        case None: 0\n\nfn use_g(a: f64, b: f64?) -> i64:\n    g(a) + g(b)\n\nfn id(x):\n    x\n\nfn keep(b: f64?):\n    id(b)\n",
+    ).expect("lowers");
+    let caller = module.functions.iter().find(|f| f.name == "use_g").unwrap();
+    let instructions: Vec<_> = caller.blocks.iter().flat_map(|b| &b.instructions).collect();
+    let mut tokens = Vec::new();
+    for block in &caller.blocks {
+        for (index, inst) in block.instructions.iter().enumerate() {
+            if let MirInst::Call {
+                dest: Some(token),
+                target,
+                args,
+            } = inst
+            {
+                if target.name() == "rt_float_unscoped_token" {
+                    assert!(matches!(index.checked_sub(1).map(|i| &block.instructions[i]),
+                        Some(MirInst::BoxFloat { dest, .. }) if args.as_slice() == [*dest]));
+                    tokens.push(*token);
+                }
+            }
+        }
+    }
+    assert_eq!(tokens.len(), 2);
+    let released: Vec<_> = instructions
+        .iter()
+        .filter_map(|inst| match inst {
+            MirInst::Call { target, args, .. } if target.name() == "rt_float_release_fresh" => Some(args[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(released.len(), 2);
+    assert!(tokens.contains(&released[0]), "plain float uses its creation token");
+    let slot = instructions
+        .iter()
+        .find_map(|inst| match inst {
+            MirInst::Load { dest, addr, .. } if *dest == released[1] => Some(*addr),
+            _ => None,
+        })
+        .expect("optional release reads its branch's ownership token");
+    let writes: Vec<_> = instructions
+        .iter()
+        .filter_map(|inst| match inst {
+            MirInst::Store { addr, value, .. } if *addr == slot => Some(*value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes.len(), 2);
+    assert!(instructions.iter().any(|inst| matches!(inst,
+        MirInst::ConstInt { dest, value: 0 } if writes.contains(dest))));
+    assert!(tokens.iter().any(|t| *t != released[0] && writes.contains(t)));
+    let keep = module.functions.iter().find(|f| f.name == "keep").unwrap();
+    assert!(!keep.blocks.iter().flat_map(|b| &b.instructions).any(|inst| matches!(
+        inst, MirInst::Call { target, .. } if matches!(target.name(), "rt_float_unscoped_token" | "rt_float_release_fresh")
+    )));
+}
+
+#[test]
 fn jit_loop_over_erased_float_and_optional_float_does_not_leak_heap_floats() {
     let mir_module = lower(
         "fn g(x) -> i64:\n    match x:\n        case Some(_): 1\n        case None: 0\n\nfn main() -> i64:\n    val a: f64 = 1.5\n    val b: f64 = 0.1\n    val opt_some: f64? = Some(0.1)\n    val opt_none: f64? = None\n    var acc: i64 = 0\n    var i: i64 = 0\n    while i < 20000:\n        acc = acc + g(a) + g(b) + g(opt_some) + g(opt_none)\n        i = i + 1\n    acc\n",
@@ -69,4 +127,63 @@ fn jit_loop_over_erased_float_and_optional_float_does_not_leak_heap_floats() {
         "expected O(1) live HeapFloats across 80000 erased calls, delta={}",
         live_after - live_before
     );
+}
+
+const REPLACED_ADD: &str = r#"fn rt_any_add(x: any, y: any) -> any:
+    x
+
+fn read_add(x: any) -> any:
+    x + x
+
+fn direct() -> any:
+    read_add(7.5)
+
+fn main() -> i64:
+    val add = \x: x + x
+    val values: [f64] = [1.5, 3.5]
+    val mapped = values.map(add)
+    if mapped[0] == 1.5 and direct() == 7.5: 1 else: 0
+"#;
+
+#[test]
+fn replaced_add_keeps_erased_arguments_and_callback_results_borrowed() {
+    let module = lower(REPLACED_ADD).expect("lower source-defined erased add");
+    let direct = module.functions.iter().find(|f| f.name == "direct").unwrap();
+    assert!(direct.blocks.iter().flat_map(|b| &b.instructions).all(|inst|
+        !matches!(inst, MirInst::Call { target, .. } if target.name() == "rt_float_unscoped_token")));
+    let main = module.functions.iter().find(|f| f.name == "main").unwrap();
+    assert!(!main.lambda_boundary_facts.is_empty());
+    assert!(main.lambda_boundary_facts.values().all(|facts|
+        !facts.fresh_result && !facts.consumed_params.iter().any(|&consumed| consumed)), "{:?}", main.lambda_boundary_facts);
+
+    let mut jit = JitCompiler::new_static().unwrap();
+    jit.compile_module(&module).unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main").unwrap() }, 1);
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn replaced_add_links_to_c_and_preserves_its_result() {
+    use std::path::Path;
+    use std::process::Command;
+    use simple_compiler::codegen::Codegen;
+
+    let module = lower(REPLACED_ADD).unwrap();
+    let mut codegen = Codegen::new().unwrap();
+    codegen.set_entry_module(true);
+    let dir = tempfile::tempdir().unwrap();
+    let object = dir.path().join("main.o");
+    fs::write(&object, codegen.compile_module(&module).unwrap()).unwrap();
+    let entry = dir.path().join("entry.c");
+    fs::write(&entry, "#include <stdint.h>\nextern int64_t spl_main(void);\nint main(void) { return spl_main() != 1; }\n").unwrap();
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let binary = dir.path().join("replaced-add");
+    let link = Command::new("clang")
+        .args(["-std=gnu11", "-O1", "-ffunction-sections", "-fdata-sections", "-no-pie"])
+        .arg(object).arg(entry).arg(runtime.join("runtime_native.c")).arg(runtime.join("runtime_legacy_core.c"))
+        .args(["-Wl,--gc-sections", "-Wl,--allow-multiple-definition", "-lm", "-lpthread", "-o"])
+        .arg(&binary).output().unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let result = Command::new(binary).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
 }

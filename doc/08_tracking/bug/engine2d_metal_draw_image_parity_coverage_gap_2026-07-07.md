@@ -1,4 +1,6 @@
 # draw_image (kernel_blit_image) had a real Metal dispatch path but ZERO CPU-vs-Metal parity coverage
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — Status Closed; draw_image parity coverage added, all gates pass bit-exact
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

@@ -1,4 +1,6 @@
 # DAP spec examples reported GREEN while asserting nothing (2026-08-08)
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — 58 vacuous stubs replaced with real assertions; sabotage-probed; zero assert_true(true) remain
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

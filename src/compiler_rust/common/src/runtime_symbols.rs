@@ -124,6 +124,7 @@ pub const CORE_REQUIRED_RUNTIME_SYMBOLS: &[&str] = &[
     "rt_struct_alloc",
     "rt_struct_alloc_typed",
     "rt_struct_check_type",
+    "rt_struct_type_id",
     "rt_struct_receiver_valid",
     "rt_free",
     "rt_realloc",
@@ -346,6 +347,7 @@ pub fn symbol_tier_of(name: &str) -> RuntimeSymbolTier {
         || name.starts_with("rt_to_string")
         || name == "rt_raw_u64_to_string"
         || name == "rt_raw_i64_to_string"
+        || name == "rt_raw_f32_to_string"
         || name.starts_with("rt_cstring_to_text")
         || name.starts_with("rt_object_")
         || name.starts_with("rt_closure_")
@@ -399,6 +401,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_struct_alloc",
     "rt_struct_alloc_typed",
     "rt_struct_check_type",
+    "rt_struct_type_id",
     "rt_realloc",
     "print_raw",
     "rt_time_now_unix",
@@ -659,6 +662,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_string_index_of",
     "rt_string_eq",
     "rt_string_contains",
+    "rt_string_count",
+    "rt_string_slice_fresh",
     "rt_string_starts_with",
     "rt_string_ends_with",
     "rt_utf8_count_codepoints",
@@ -744,6 +749,12 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_closure_set_capture",
     "rt_closure_get_capture",
     "rt_closure_func_ptr",
+    "rt_closure_set_boundary_facts",
+    "rt_closure_release_fresh",
+    "rt_closure_unscoped",
+    "rt_closure_boundary_facts",
+    "rt_closure_new_text_borrow",
+    "rt_closure_borrows_text",
     "rt_closure_retain",
     "rt_closure_release",
     // Enum operations
@@ -753,6 +764,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_enum_new",
     "rt_enum_new_none",
     "rt_enum_register_name",
+    "rt_enum_register_raw_f64_payload",
     "rt_enum_register_renderer",
     "rt_enum_id",
     "rt_enum_discriminant",
@@ -1266,6 +1278,15 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_file_view_device_v1",
     "rt_file_view_inode_v1",
     "rt_file_view_size_v1",
+    "rt_file_view_map_ro_open_v1",
+    "rt_file_view_map_ro_size_v1",
+    "rt_file_view_map_ro_read_slice_v1",
+    "rt_file_view_map_ro_read_u32_le_v1",
+    "rt_file_view_map_ro_read_u64_le_v1",
+    "rt_file_view_map_ro_read_utf8_v1",
+    "rt_file_view_map_ro_close_v1",
+    "rt_phase_cell_wait_u32_v1",
+    "rt_phase_cell_wake_v1",
     "rt_pinned_archive_open_beneath_v1",
     "rt_pinned_archive_device_v1",
     "rt_pinned_archive_inode_v1",
@@ -1522,6 +1543,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_to_string",
     "rt_raw_u64_to_string",
     "rt_raw_i64_to_string",
+    "rt_raw_f32_to_string",
     "rt_value_to_string",
     "rt_value_eq",
     "rt_native_eq",
@@ -1691,6 +1713,10 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_array_free",
     "rt_array_header_ptr",
     "rt_string_free",
+    "rt_string_unscoped",
+    "rt_object_unscoped",
+    "rt_object_release_ok",
+    "rt_string_release_fresh",
     "rt_array_index_of",
     // Receiver-polymorphic index_of (array or text). Codegen emits this name
     // for the `index_of` method; without a manifest entry it resolves to
@@ -1791,6 +1817,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_bdd_it_start_rv",
     "rt_bdd_note_skip",
     "rt_bdd_record_result",
+    "rt_bdd_skip_tag_rv",
     "rt_bytes_u8_set",
     "rt_cargo_build",
     "rt_cargo_check",
@@ -2148,9 +2175,15 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_once_is_completed",
     "rt_once_new",
     "rt_option_map",
+    "rt_box_flat_bool_option_for_any",
+    "rt_box_flat_f64_option_for_any",
+    "rt_box_flat_i64_option_for_any",
+    "rt_box_tagged_option_for_any",
+    "rt_float_option_release_word",
     "rt_option_float_bits",
     "rt_option_float_pack",
     "rt_option_float_tag",
+    "rt_option_float_tagged",
     "rt_package_chmod",
     "rt_package_copy_file",
     "rt_package_create_symlink",
@@ -2353,6 +2386,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_typed_f64_at",
     "rt_typed_f64_push",
     "rt_typed_f64_set",
+    "rt_float_array_extend",
+    "rt_float_array_numeric_input",
     "rt_typed_f64_store_type_trap",
     "rt_typed_words_i64_at",
     "rt_typed_words_i64_push",
@@ -2574,6 +2609,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_mem_snapshot_close",
     "rt_mem_snapshot_open",
     "rt_mem_snapshot_record",
+    "rt_mem_trace_append_array",
+    "rt_mem_trace_append_bytes",
     "rt_string_parse_int",
     "rt_value_as_bool",
     "rt_value_is_bool",
@@ -2982,8 +3019,11 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_close_fd",
     "rt_entropy_fill",
     "rt_enum_box_free",
+    "rt_option_release_local",
     "rt_enum_release_fresh",
     "rt_float_release_fresh",
+    "rt_float_release_fresh_unless_returned",
+    "rt_float_unscoped_token",
     "rt_file_apply_under_root_mode_tagged_v1",
     "rt_file_open_under_root_read_v1",
     "rt_privcred_add_group_v1",
@@ -3007,6 +3047,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_stdin_read_timeout_v1",
     "rt_trap_div_zero",
     "rt_trap_index_oob",
+    "rt_trap_negative_exponent",
     "rt_typed_words_byte_write_trap",
     "rt_win_https_stream_close_v1",
     "rt_win_https_stream_open_v1",
@@ -3021,6 +3062,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn jit_string_exports_are_registered_once() {
+        for name in ["rt_raw_f32_to_string", "rt_string_count", "rt_string_slice_fresh"] {
+            assert_eq!(RUNTIME_SYMBOL_NAMES.iter().filter(|&&n| n == name).count(), 1, "{name}");
+            assert_eq!(symbol_tier_of(name), RuntimeSymbolTier::Alloc, "{name}");
+        }
+    }
+
+    #[test]
     fn native_perf_dump_is_in_the_runtime_manifest() {
         assert!(RUNTIME_SYMBOL_NAMES.contains(&"rt_perf_dump_sdn"));
     }
@@ -3032,6 +3081,7 @@ mod tests {
             "rt_struct_receiver_valid",
             "rt_struct_alloc_typed",
             "rt_struct_check_type",
+            "rt_struct_type_id",
         ] {
             assert!(CORE_REQUIRED_RUNTIME_SYMBOLS.contains(&symbol));
             assert!(RUNTIME_SYMBOL_NAMES.contains(&symbol));

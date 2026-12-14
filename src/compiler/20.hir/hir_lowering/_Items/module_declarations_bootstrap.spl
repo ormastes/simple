@@ -24,23 +24,22 @@ use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.module_surface.*
 use compiler.hir.hir_lowering.expressions.*
 use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
-use compiler.types.type_layout.{LayoutAttr, TypeLayoutKind, PlatformParseResult, PlatformDiagnosticLevel, PlatformLayoutDiagnostic}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.common.module_path_naming.{module_logical_name_from_path}
-use compiler.core.{decl_get_body, decl_get_name, decl_get_param_names, decl_get_param_types, decl_get_ret_type, elif_count, elif_get_else}
+use compiler.core.ast.{decl_get_body, decl_get_name, decl_get_param_names, decl_get_param_types, decl_get_ret_type, elif_count, elif_get_else}
 use compiler.core.ast_stmt.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, STMT_RETURN, STMT_IF, stmt_count, stmt_get_tag, stmt_get_expr, stmt_get_name, stmt_get_type, stmt_get_body, stmt_get_if_single_else}
 
 extern fn rt_enum_discriminant<T>(value: T) -> i64
 extern fn rt_enum_payload(value: StmtKind) -> Expr?
-use compiler.core.{EXPR_INT_LIT, EXPR_STRING_LIT, EXPR_INTERPOLATED_STRING, EXPR_BOOL_LIT, EXPR_NIL_LIT, EXPR_UNIT, EXPR_IDENT, EXPR_BINARY, EXPR_CALL, EXPR_INDEX, EXPR_FIELD_ACCESS, EXPR_METHOD_CALL, EXPR_IF, EXPR_BLOCK, EXPR_RETURN}
+use compiler.core.ast_expr.{EXPR_INT_LIT, EXPR_STRING_LIT, EXPR_INTERPOLATED_STRING, EXPR_BOOL_LIT, EXPR_NIL_LIT, EXPR_UNIT, EXPR_IDENT, EXPR_BINARY, EXPR_CALL, EXPR_INDEX, EXPR_FIELD_ACCESS, EXPR_METHOD_CALL, EXPR_IF, EXPR_BLOCK, EXPR_RETURN}
 use compiler.frontend.core._AstExpr.accessors.{expr_get_tag, expr_get_int, expr_get_str, expr_get_left, expr_get_right, expr_get_extra, expr_get_args, expr_get_arg_names, expr_get_stmts}
 use compiler.frontend.core._AstExpr.nodes.{expr_count}
 use compiler.frontend.core._AstExpr.accessors.{expr_get_arg_names}
-use compiler.core.{TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_EQ, TOK_NOT_EQ, TOK_LT, TOK_LT_EQ, TOK_GT, TOK_GT_EQ, TOK_KW_AND, TOK_KW_OR}
+use compiler.core.tokens.{TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT, TOK_EQ, TOK_NOT_EQ, TOK_LT, TOK_LT_EQ, TOK_GT, TOK_GT_EQ, TOK_KW_AND, TOK_KW_OR}
 use compiler.frontend.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_TEXT, TYPE_DICT, TYPE_ARRAY_I64, TYPE_ARRAY_TEXT, TYPE_ARRAY_BOOL, TYPE_ARRAY_ANY, custom_primitive_bind_symbol, custom_primitive_is_name}
 use compiler.frontend.core.types.{is_dict_tag, dict_tag_to_id, dict_type_get_key, dict_type_get_value}
 use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_primitive_integer_bit_width_by_name}
-use compiler.core.{int_to_str}
+use compiler.core.types.{int_to_str}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 
 fn unannotated_dict_global_type(value: Expr, span: Span) -> HirType?:
@@ -376,6 +375,12 @@ impl HirLowering:
             if is_own_alias:
                 self.bind_source_declaration_origin_v1(source_intents, alias_id, "type_alias", name)
                 self.register_type_alias_template(alias_id, alias_decl.type_, alias_decl.type_params, self.module_filename)
+                # Alias formals never reach lower_type_param, so reject a const
+                # formal here: it would otherwise expand as a type parameter.
+                for parameter in alias_decl.type_params:
+                    self.check_associated_bindings_v1(parameter)
+                    if parameter.const_type.is_some():
+                        self.error("const generic parameters are not supported: `const {parameter.name}`", parameter.span)
             idx = idx + 1
 
         # ParserFunction, module-constant, and impl signatures are pre-declared

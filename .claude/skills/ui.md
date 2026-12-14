@@ -3,8 +3,11 @@
 ## Prerequisites
 | Artifact | Path | If missing |
 |----------|------|-----------|
+| **GUI & Theme Authority Guide (READ FIRST)** | `doc/07_guide/ui/gui_guide.md` | Required before any GUI/WM/theme design or Carbon review |
 | Requirements | `doc/02_requirements/<domain>/<topic>/<feature>.md` | Run `/research` first |
 | Design system reference | `doc/05_design/ui/stitch/stitch_design_system.md` | Extract from Stitch MCP |
+
+> **Pure-Simple & Carbon Checker Mandate**: Start every GUI/WM/theme design or review by reading `doc/07_guide/ui/gui_guide.md`. Verify all GUI/WM rendering and animations with **Pure Simple** (`Engine2D` + `GuiRenderer` / SimpleOS QEMU + 24-bit TrueColor TUI) against the 20-Point Mac-Comparison Rubric before checking downstream Web/Electron/Tauri compatibility.
 
 ## Stitch MCP — Google's AI UI Design Tool
 

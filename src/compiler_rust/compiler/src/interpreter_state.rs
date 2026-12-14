@@ -126,6 +126,15 @@ pub(crate) fn record_owner_binding(importer: Arc<str>, local_name: String, bindi
 /// (`ModuleBindings::insert_from_glob`).
 pub(crate) fn record_owner_glob_binding(importer: Arc<str>, local_name: String, binding: (Arc<str>, String)) {
     crate::interpreter::bump_registry_generation();
+    if local_name == "*" {
+        EXTERN_LINK_NAMES.with(|cell| {
+            let mut links = cell.borrow_mut();
+            let sources = links.glob_sources.entry(Arc::clone(&importer)).or_default();
+            if !sources.contains(&binding.0) {
+                sources.push(Arc::clone(&binding.0));
+            }
+        });
+    }
     if bind_trace_enabled() {
         eprintln!("[bind-glob] importer={importer} local={local_name} -> ({}, {})", binding.0, binding.1);
     }
@@ -554,24 +563,29 @@ pub(crate) fn push_method_call_generics_with_method(
 }
 
 pub(crate) struct ExpectedTargetTypeGuard {
-    prev_len: usize,
+    prev_len: Option<usize>,
 }
 
 pub(crate) fn push_expected_target_type(ty: Option<Type>) -> ExpectedTargetTypeGuard {
     let prev_len = EXPECTED_TARGET_TYPE.with(|cell| {
         let mut stack = cell.borrow_mut();
+        // An untyped initializer or array element often sits inside another
+        // untyped expression. Its observable context is already empty.
+        if ty.is_none() && stack.last().and_then(Option::as_ref).is_none() {
+            return None;
+        }
         let len = stack.len();
         stack.push(ty);
-        len
+        Some(len)
     });
     ExpectedTargetTypeGuard { prev_len }
 }
 
 impl Drop for ExpectedTargetTypeGuard {
     fn drop(&mut self) {
-        EXPECTED_TARGET_TYPE.with(|cell| {
-            cell.borrow_mut().truncate(self.prev_len);
-        });
+        if let Some(len) = self.prev_len {
+            EXPECTED_TARGET_TYPE.with(|cell| cell.borrow_mut().truncate(len));
+        }
     }
 }
 
@@ -866,6 +880,9 @@ thread_local! {
     /// These cannot be reassigned but support functional update with ->
     pub(crate) static IMMUTABLE_VARS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
     pub(crate) static EXTERN_FUNCTIONS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    /// Every extern declaration's (declaring module, link symbol), for
+    /// body-less `@extern("runtime", "rt_x") fn alias(...)` binding (todo 1138).
+    pub(crate) static EXTERN_LINK_NAMES: RefCell<ExternLinks> = RefCell::new(ExternLinks::default());
     /// Current context object for context blocks (DSL support)
     pub(crate) static CONTEXT_OBJECT: RefCell<Option<Value>> = const { RefCell::new(None) };
     /// Name of the variable holding the context object (for mutation persistence)
@@ -1524,6 +1541,7 @@ pub fn clear_interpreter_state() {
     CONST_NAMES.with(|cell| cell.borrow_mut().clear());
     IMMUTABLE_VARS.with(|cell| cell.borrow_mut().clear());
     EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().clear());
+    EXTERN_LINK_NAMES.with(|cell| *cell.borrow_mut() = ExternLinks::default());
 
     // Clear user macros
     USER_MACROS.with(|cell| cell.borrow_mut().clear());
@@ -1960,6 +1978,166 @@ pub(crate) fn insert_block_scoped_enum(name: String, def: Arc<EnumDef>) {
     }
 }
 
+/// Every interpreted extern declaration of a name: (declaring module, link
+/// symbol, is pub), the symbol being the name itself unless a body-less
+/// `@extern("runtime", "rt_x")` aliases it. `any_alias` keeps the common
+/// no-alias program on a one-flag fast path.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExternLinks {
+    any_alias: bool,
+    decls: HashMap<String, Vec<(Arc<str>, String, bool)>>,
+    /// Importer -> every module it glob-imports (`use m.*`), in order. The
+    /// binding table keeps only the latest `*` entry.
+    glob_sources: HashMap<Arc<str>, Vec<Arc<str>>>,
+    reexports: crate::value::ExternReexports,
+}
+
+pub(crate) fn record_extern_reexport(importer: &str, local: &str, owner: &str, source: &str) {
+    EXTERN_LINK_NAMES.with(|cell| cell.borrow_mut().reexports.record(importer, local, owner, source));
+}
+
+/// Register an `extern fn` declaration for interpreter dispatch, recording
+/// its declaring module and link symbol (same `extern_attribute_link_target`
+/// rule as the seed native-build, todo 1138) so a call to an alias dispatches
+/// the target the CALLER's module binds (`extern_link_target`). The owner is
+/// the flatten owner attribute, else `module_owner` (a separately evaluated
+/// module, or the running module for a block-local extern), else `<entry>`.
+pub(crate) fn register_extern_decl(ext: &simple_parser::ast::ExternDef, module_owner: Option<&str>) {
+    EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().insert(ext.name.clone()));
+    let target = crate::hir::lower::module_lowering::extern_attribute_link_target(&ext.attributes)
+        .unwrap_or_else(|| ext.name.clone());
+    let owner: Arc<str> = ext
+        .attributes
+        .iter()
+        .find_map(|a| a.name.strip_prefix(FLATTEN_MODULE_OWNER_ATTR_PREFIX))
+        .map(|raw| Arc::from(crate::interpreter::normalize_path_key(std::path::Path::new(raw)).to_string_lossy().as_ref()))
+        .or_else(|| module_owner.map(Arc::from))
+        .unwrap_or_else(|| Arc::from("<entry>"));
+    EXTERN_LINK_NAMES.with(|cell| {
+        let mut links = cell.borrow_mut();
+        links.any_alias |= target != ext.name;
+        let decls = links.decls.entry(ext.name.clone()).or_default();
+        let is_pub = ext.visibility.is_public();
+        if !decls.iter().any(|(o, t, p)| *o == owner && *t == target && *p == is_pub) {
+            decls.push((owner, target, is_pub));
+        }
+    });
+}
+
+/// The runtime symbol for an alias visible where the reference was written.
+pub(crate) fn extern_link_target(name: &str) -> Option<String> {
+    EXTERN_LINK_NAMES.with(|cell| {
+        let links = cell.borrow();
+        if !links.any_alias {
+            return None;
+        }
+        // The origin of a closure, or the entry key for declarations registered
+        // before the program starts.
+        let caller = crate::interpreter::interpreter_module::private_call_caller();
+        let entry_key = CURRENT_FILE.with(|cell| {
+            cell.borrow().as_deref().map(crate::interpreter::module_cache::module_owner_key)
+        });
+        let current: Arc<str> = if entry_key.as_ref() == Some(&caller) { Arc::from("<entry>") } else { caller };
+        let own_bodied = FUNCTION_OVERLOADS.with(|overloads| {
+            overloads.borrow().get(name).is_some_and(|defs| {
+                defs.iter()
+                    .any(|f| crate::interpreter::interpreter_call::function_module_owner(f).is_some_and(|o| *o == *current))
+            })
+        });
+        if own_bodied {
+            return None;
+        }
+        if let Some(target) = links.link(&current, name) {
+            return (target != name).then_some(target);
+        }
+
+        let visible_globs = |owner: &str, source: &str| {
+            let mut pending = Vec::new();
+            if let Some(globs) = links.glob_sources.get(owner) {
+                pending.extend(globs.iter().map(|glob| (Arc::clone(glob), source.to_string(), true)));
+            }
+            if let Some(bindings) = owner_bindings(owner) {
+                for glob in bindings.layer_owners() {
+                    pending.push((Arc::clone(glob), source.to_string(), true));
+                }
+            }
+            pending
+        };
+        let binding = owner_bindings(&current).and_then(|bindings| bindings.explicit(name).cloned());
+        let mut pending = if let Some((owner, source)) = binding {
+            vec![(owner, source, false)]
+        } else {
+            visible_globs(&current, name)
+        };
+        let mut resolved = None;
+        let mut seen = std::collections::HashSet::new();
+        while let Some((owner, source, public_only)) = pending.pop() {
+            if owner == current || !seen.insert((Arc::clone(&owner), source.clone(), public_only)) {
+                continue;
+            }
+            if seen.len() > 64 {
+                return None;
+            }
+            if let Some(declared) = links.decls.get(&source) {
+                let mut candidates = declared.iter().filter(|(owner_of_decl, _, _)| owner_of_decl == &owner).peekable();
+                if candidates.peek().is_some() {
+                    for (_, target, _) in candidates.filter(|(_, _, public)| !public_only || *public) {
+                        if resolved.is_some_and(|previous| previous != target) {
+                            return None;
+                        }
+                        resolved = Some(target);
+                    }
+                    continue;
+                }
+            }
+            for reexport in links.reexports.forwards(&owner, &source) {
+                if reexport.local == "*" {
+                    pending.push((Arc::from(reexport.owner.as_str()), source.clone(), true));
+                } else {
+                    pending.push((Arc::from(reexport.owner.as_str()), reexport.source.clone(), public_only));
+                }
+            }
+        }
+        resolved.filter(|target| target.as_str() != name).cloned()
+    })
+}
+
+/// A registered alias requires an in-scope declaration even as a bare value.
+pub(crate) fn is_extern_alias(name: &str) -> bool {
+    EXTERN_LINK_NAMES.with(|cell| {
+        let links = cell.borrow();
+        links.any_alias && links.decls.get(name).is_some_and(|decls| decls.iter().any(|(_, symbol, _)| symbol != name))
+    })
+}
+
+/// The link symbol of extern `name` as DECLARED by module `owner`, when it is
+/// an alias (an import binding resolved to its declaring module).
+pub(crate) fn extern_link_target_of(owner: &str, name: &str) -> Option<String> {
+    EXTERN_LINK_NAMES.with(|cell| {
+        let links = cell.borrow();
+        if !links.any_alias {
+            return None;
+        }
+        links.link(owner, name).filter(|target| target != name)
+    })
+}
+
+impl ExternLinks {
+    /// `owner`'s link symbol for `ext`; `ext` itself when `owner`'s own
+    /// declarations disagree (binds nothing, so the call fails loudly).
+    fn link(&self, owner: &str, ext: &str) -> Option<String> {
+        self.decls
+            .get(ext)?
+            .iter()
+            .filter(|(o, _, _)| &**o == owner)
+            .map(|(_, target, _)| target.as_str())
+            .reduce(|a, b| if a == b { a } else { ext })
+            .map(str::to_string)
+    }
+
+
+}
+
 /// Insert an enum into `GLOBAL_ENUMS` and record an undo entry if inside a
 /// local block/function/match-arm scope.
 pub(crate) fn insert_block_global_enum(name: String, def: Arc<EnumDef>) {
@@ -1979,6 +2157,7 @@ interpreter_thread_state! {
     const_names: std::collections::HashSet<String> = CONST_NAMES,
     immutable_vars: std::collections::HashSet<String> = IMMUTABLE_VARS,
     extern_functions: std::collections::HashSet<String> = EXTERN_FUNCTIONS,
+    extern_link_names: ExternLinks = EXTERN_LINK_NAMES,
     block_scoped_enums: HashMap<String, Arc<EnumDef>> = BLOCK_SCOPED_ENUMS,
     bitfields: HashMap<String, Arc<BitfieldDef>> = BITFIELDS,
     newtypes: HashMap<String, Arc<NewtypeDef>> = NEWTYPES,

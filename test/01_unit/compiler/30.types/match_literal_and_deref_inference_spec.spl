@@ -1,0 +1,112 @@
+# @cover src/compiler/30.types/type_infer/inference_expr.spl 80%
+# @cover src/compiler/30.types/type_infer/inference_expr_ops.spl 80%
+"""
+Live HM inference regressions:
+- cfg_not_and_match_on_constants_parser_limits_2026-09-26: integer literal
+  match arms unify with an i32/u8 subject instead of defaulting to i64, and
+  imported non-pub `val` constants resolve as literal patterns, not binders.
+- compiler_parser_accepts_malformed_expression_runs_2026_12_11: `1 + * 2`
+  parses as `1 + (*2)` (seed unary-deref grammar) and is rejected by HM
+  inference as a dereference of a non-pointer operand.
+
+Run: bin/simple test test/01_unit/compiler/30.types/match_literal_and_deref_inference_spec.spl
+"""
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.core.ast.{ast_reset}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.{HirPatternKind}
+use compiler.types.type_infer.*
+use compiler.types.type_infer_types.{HmInferContext}
+
+fn infer_errors(source: text, name: text) -> [text]:
+    ast_reset()
+    val filename = name + ".spl"
+    val parsed = parse_full_frontend(source, filename, name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(filename)
+    val hir = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    var ctx = HmInferContext.with_builtins()
+    ctx.infer_module(hir)
+    var msgs: [text] = []
+    for e in ctx.errors:
+        msgs.push("{e}")
+    msgs
+
+fn has_msg(msgs: [text], needle: text) -> bool:
+    for m in msgs:
+        if m.contains(needle):
+            return true
+    false
+
+describe "HM match literal width unification and unary deref checking":
+    it "unifies i32 match literal arms with the subject type":
+        step("case 22: and case -1: adopt i32 from the match subject")
+        val msgs = infer_errors("fn name(err: i32) -> text:\n    match err:\n        case 22: \"EINVAL\"\n        case -1: \"EPERM\"\n        case _: \"EUNKNOWN\"\n", "i32_match_text")
+        expect(msgs.len()).to_equal(0)
+
+    it "unifies literal arm bodies in an i32-returning match tail":
+        step("Both patterns and literal arm bodies adopt the declared i32 return type")
+        val msgs = infer_errors("fn code(err: i32) -> i32:\n    match err:\n        case 22: 1\n        case -1: -1\n        case _: 0\n", "i32_match_tail")
+        expect(msgs.len()).to_equal(0)
+
+    it "unifies u8 match literal arms with the unsigned subject":
+        step("case 255: and case 0: adopt u8 from the match subject")
+        val msgs = infer_errors("fn is_max(v: u8) -> bool:\n    match v:\n        case 255: true\n        case _: false\n", "u8_match")
+        expect(msgs.len()).to_equal(0)
+
+    it "rejects literal arms outside the subject width":
+        step("Out-of-range literals for i32 and u8 fail with an out-of-range diagnostic")
+        val wide = infer_errors("fn name(err: i32) -> bool:\n    match err:\n        case 5000000000: true\n        case _: false\n", "i32_match_oor")
+        expect(wide.len()).to_equal(1)
+        expect(has_msg(wide, "out of range")).to_be(true)
+        val neg_u8 = infer_errors("fn name(v: u8) -> bool:\n    match v:\n        case -1: true\n        case _: false\n", "u8_match_neg")
+        expect(neg_u8.len()).to_equal(1)
+        expect(has_msg(neg_u8, "out of range")).to_be(true)
+
+    it "does not silently coerce explicitly suffixed mismatched arms":
+        step("case 22i64: on an i32 subject remains a type mismatch")
+        val msgs = infer_errors("fn name(err: i32) -> bool:\n    match err:\n        case 22i64: true\n        case _: false\n", "i32_match_suffixed")
+        expect(msgs.len()).to_equal(1)
+
+    it "resolves non-pub val constants as match literal patterns":
+        step("i32 val constants lower to Literal patterns, not catch-all binders")
+        val source = "val EINVAL: i32 = 22\nval EPERM: i32 = 1\nfn name(err: i32) -> text:\n    match err:\n        case EINVAL: \"EINVAL\"\n        case EPERM: \"EPERM\"\n        case _: \"EUNKNOWN\"\n"
+        ast_reset()
+        val parsed = parse_full_frontend(source, "const_match.spl", "const_match", Logger(level: 0))
+        var lowering = HirLowering.with_filename("const_match.spl")
+        val hir = lowering.lower_module(parsed)
+        expect(lowering.errors.len()).to_equal(0)
+
+        var saw_literal_const = false
+        for key in hir.functions.keys():
+            val fn_ = hir.functions[key]
+            if fn_.body.has:
+                match fn_.body.value.kind:
+                    case HirExprKind.MatchCase(_, arms):
+                        expect(arms.len()).to_equal(3)
+                        match arms[0].pattern.kind:
+                            case HirPatternKind.Literal(_): saw_literal_const = true
+                            case _: ()
+                        match arms[1].pattern.kind:
+                            case HirPatternKind.Literal(_): saw_literal_const = true
+                            case _: ()
+                    case _: ()
+        expect(saw_literal_const).to_be(true)
+
+        var ctx = HmInferContext.with_builtins()
+        ctx.infer_module(hir)
+        expect(ctx.errors.len()).to_equal(0)
+
+    it "rejects 1 + * 2 as dereferencing a non-pointer operand":
+        step("Prefix * parses as unary deref; HM rejects dereferencing Int(64)")
+        val msgs = infer_errors("fn main() -> i64:\n    1 + * 2\n", "deref_int")
+        expect(msgs.len()).to_equal(1)
+        expect(has_msg(msgs, "cannot dereference non-pointer")).to_be(true)
+
+    it "still accepts dereferencing a reference operand":
+        step("1 + *p over &i64 remains valid")
+        val msgs = infer_errors("fn add_deref(p: &i64) -> i64:\n    1 + *p\n", "deref_ref")
+        expect(msgs.len()).to_equal(0)

@@ -1598,6 +1598,7 @@ fn dispatch_to_simple_app(app_relative_path: &str, args: &[String], gc_log: bool
     }
 
     let path = resolve_app_path(app_relative_path)?;
+    simple_driver::exec_core::exempt_tool_entry_from_option_eq_precheck(&path);
 
     // `lint`/`fix`/`fmt`: the loader's advisory diagnostics about the LINTER'S OWN
     // import closure are not about the linted file; keep them off stderr.
@@ -2116,10 +2117,11 @@ mod tests {
             "program-arg".to_string(),
         ];
 
-        let (target, program_args) = parse_file_execution_options(&args).expect("options");
+        let (target, program_args, link_libs) = parse_file_execution_options(&args).expect("options");
 
         assert!(target.as_ref().is_some_and(Target::is_baremetal));
         assert_eq!(program_args, vec!["program-arg"]);
+        assert!(link_libs.is_empty());
     }
 
     #[test]
@@ -2131,10 +2133,11 @@ mod tests {
             "x86_64-simpleos".to_string(),
         ];
 
-        let (target, program_args) = parse_file_execution_options(&args).expect("options");
+        let (target, program_args, link_libs) = parse_file_execution_options(&args).expect("options");
 
         assert!(target.is_none());
         assert_eq!(program_args, vec!["--target", "x86_64-simpleos"]);
+        assert!(link_libs.is_empty());
     }
 
     // -------------------------------------------------------------------

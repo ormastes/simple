@@ -60,6 +60,15 @@ fn extension_manifest_load_with_diagnostics(path: text) -> ExtensionManifestLoad
     val content = file_read(path) ?? ""
     extension_manifest_decode(content)
 
+# First non-blank, non-comment line of a document; drives the JSON-form
+# manifest route below (a `#` comment may precede the `{`).
+fn _manifest_first_content_line(content: text) -> text:
+    for line in content.split("\n"):
+        val t = line.trim()
+        if t != "" and not t.starts_with("#"):
+            return t
+    ""
+
 pub fn extension_manifest_decode(content: text) -> ExtensionManifestLoad:
     if content.trim() == "":
         return ExtensionManifestLoad(
@@ -67,6 +76,16 @@ pub fn extension_manifest_decode(content: text) -> ExtensionManifestLoad:
             issues: [SdnDecodeIssue(path: "", message: "manifest is empty", line: 0, col: 0)],
             ok: false
         )
+    # JSON-form manifests (single `{`, as opposed to SDN inline `{{`) keep
+    # their activation_events/contributes_* fields only through the legacy
+    # line scraper; the flat dict decoder reads name/version/main alone.
+    # Since the SDN parser now decodes quoted keys (sdn_json_form_keys fix),
+    # get_path("name") would otherwise hit and silently drop those fields.
+    # Judge by the first content line so a leading `#` comment does not
+    # bypass the route.
+    val first_content = _manifest_first_content_line(content)
+    if first_content.starts_with("{") and not first_content.starts_with("{{"):
+        return _extension_manifest_decode_legacy(content)
     match parse_with_spans_and_issues(content):
         case Ok(r):
             val root = r.0

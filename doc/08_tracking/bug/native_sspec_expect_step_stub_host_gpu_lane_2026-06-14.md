@@ -1,5 +1,7 @@
 # Native SSpec host-GPU lane process SFFI crash
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — Fixed per the entry; the ABI change is in tracked source
 
 - **measured** (grep of current source): the `rt_process_run` ABI rework described in the Status section is present and tracked in `src/runtime/runtime_native.c` — the comment at `:12895-12897` records that the `SplArray*` body was split into `rt_process_run_array()` with `rt_process_run` as "the thin entry point", and the file uses the tagged `rt_array_*` surface throughout.

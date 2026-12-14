@@ -43,7 +43,7 @@ use std.nogc_async_mut.async.future.{Future}
 use std.common.text_bytes.{text_to_bytes}
 use std.nogc_async_mut.fiber.io_reactor.{FiberIoReactorV1, fiber_io_new, fiber_io_close, fiber_io_submit_open_write, fiber_io_submit_write, fiber_io_submit_close, fiber_io_ready, fiber_io_result, fiber_io_pump}
 use std.common.task_runner.fiber_scheduler.{fiber_sched_new, FiberSchedV1}
-use std.nogc_sync_mut.io_runtime.{dir_create_all}
+use std.io_runtime.{dir_create_all}
 use compiler.common.config.{Logger}
 use compiler.frontend.cache_artifact.macro_source_from_parse_v1.{macro_module_source_from_parse_guarded_v1}
 use compiler.frontend.cache_artifact.macro_reference_projector.{project_macro_module_guarded_v1,
@@ -60,8 +60,7 @@ use compiler.core.ast.{ast_reset, ast_prepare_persistent_owner_v1}
 use compiler.core.ast_coverage_inventory.{compiler_coverage_inventory_release_parse_scratch}
 use compiler.core.parser.{parser_initialization_generation_v1}
 use compiler.driver.cache.worker_surface_table_owner_v1.{worker_surface_table_promote_transient_owner_v1}
-use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
-    transient_scope_end, transient_promote}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote, transient_array_scope_state_v1}
 use compiler.driver.sif.sif.{sif_of_source, sif_validate}
 use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_sections_of_source_v1,
     module_tldr_sections_render_v1, module_tldr_sections_parse_v1}
@@ -80,7 +79,7 @@ use compiler.frontend.core.flat_pool_codec.{FLAT_POOL_CODEC_VERSION}
 use compiler.frontend.cache_artifact.public_summary_projector.{FrozenPublicFactV1,
     PublicSummaryProjectionInputV1, project_public_summary_v1, render_public_summary_tldr_v1}
 use compiler.common.cache_contract.snapshot_contract_v1.{LogicalSourcePathV1, PathSemanticsV1}
-use std.nogc_sync_mut.sffi.runtime.{xxh3_128_text, transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.runtime.{xxh3_128_text}
 
 pub val MODULE_TLDR_COMPANION_HEADER_V1: text = "simple-tldr-companion: 7"
 val MODULE_TLDR_LANG_V1: text = "1"
@@ -136,7 +135,7 @@ fn _module_tldr_companion_split_v1(content: text, source: text) -> ([text], text
     val prefix = MODULE_TLDR_COMPANION_HEADER_V1 + "\nsource-digest: "
     if not content.starts_with(prefix):
         return ([], "")
-    val after = content.substring(prefix.len())
+    val after = content.substring(prefix.byte_len())
     val line_end = after.index_of("\n")
     if line_end < 0 or not _module_source_digest_matches_v1(after.substring(0, line_end), source):
         return ([], "")
@@ -171,7 +170,7 @@ pub fn module_tldr_companion_sections_raw_v1(content: text) -> (bool, [text]):
     val prefix = MODULE_TLDR_COMPANION_HEADER_V1 + "\nsource-digest: "
     if not content.starts_with(prefix):
         return (false, [])
-    val after = content.substring(prefix.len())
+    val after = content.substring(prefix.byte_len())
     val line_end = after.index_of("\n")
     if line_end < 0 or digest_v1_parse(after.substring(0, line_end)).is_none():
         return (false, [])
@@ -190,7 +189,7 @@ pub fn module_tldr_companion_source_digest_raw_v1(content: text) -> text:
     val prefix = MODULE_TLDR_COMPANION_HEADER_V1 + "\nsource-digest: "
     if not content.starts_with(prefix):
         return ""
-    val after = content.substring(prefix.len())
+    val after = content.substring(prefix.byte_len())
     val line_end = after.index_of("\n")
     if line_end < 0:
         return ""
@@ -543,10 +542,20 @@ fn _module_artifacts_emit_impl_v1(source_path: text, tldr_root: text, force: boo
         _EMIT_UNSCOPED_V1 = _EMIT_UNSCOPED_V1 + 1
         return _module_artifacts_emit_parse_v1(source_path, source, tldr_root, tldr_path, false)
     ast_prepare_persistent_owner_v1()
+    _module_artifacts_emit_owned_v1(source_path, source, tldr_root, tldr_path)
+
+# The cache-publication bounded operation (ALLOC-SCOPE-001): the parse and
+# everything read from it run in this function's transient scope. A failed
+# begin no longer falls back to an unscoped parse (the #15285 growth class);
+# the emit reports failure and the companion stays absent, which readers
+# already treat conservatively.
+@deny(alloc_scope_boundary)
+fn _module_artifacts_emit_owned_v1(source_path: text, source: text, tldr_root: text,
+        tldr_path: text) -> text:
     val generation = parser_initialization_generation_v1()
     if not transient_scope_begin():
         _EMIT_UNSCOPED_V1 = _EMIT_UNSCOPED_V1 + 1
-        return _module_artifacts_emit_parse_v1(source_path, source, tldr_root, tldr_path, false)
+        return "module artifact emit: no transient scope available"
     _EMIT_SCOPED_V1 = _EMIT_SCOPED_V1 + 1
     var result = _module_artifacts_emit_parse_v1(source_path, source, tldr_root, tldr_path, true)
     val paused = transient_scope_pause()

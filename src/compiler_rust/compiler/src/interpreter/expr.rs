@@ -137,7 +137,10 @@ mod collections;
 mod control;
 mod literals;
 mod ops;
-pub(crate) use ops::{division_by_zero_error, static_int_width, wrap_signed, StaticIntWidth};
+pub(super) use ops::wrap_uint;
+pub(crate) use ops::{
+    division_by_zero_error, numeric_float_equality, static_int_width, uint64_word_eq, wrap_signed, StaticIntWidth,
+};
 pub(crate) use calls::try_eval_array_repeat_default;
 
 mod casting;
@@ -197,6 +200,15 @@ fn route_expr(
             calls::eval_call_expr(expr, env, functions, classes, enums, impl_methods).transpose()
         }
         Expr::GenericInst { expr: inner, .. } => {
+            // `a<b>` on a value is the comparison chain `a < b > (c)`, never an
+            // instantiation (Fable ruling 2026-12-11 item 1).
+            if let Expr::Identifier(name) = inner.as_ref() {
+                if crate::interpreter::interpreter_call::explicit_type_args_rejected(name, env, functions, classes, enums) {
+                    return Some(Err(CompileError::Semantic(
+                        crate::hir::lower::explicit_type_args_on_value_message(name),
+                    )));
+                }
+            }
             Some(evaluate_expr(inner, env, functions, classes, enums, impl_methods))
         }
         // --- collections & indexing ---
@@ -234,15 +246,8 @@ fn route_expr(
     }
 }
 
-/// Evaluate a constant expression at compile time
-pub(crate) fn evaluate_expr(
-    expr: &Expr,
-    env: &mut Env,
-    functions: &mut HashMap<String, Arc<FunctionDef>>,
-    classes: &mut HashMap<String, Arc<ClassDef>>,
-    enums: &Enums,
-    impl_methods: &ImplMethods,
-) -> Result<Value, CompileError> {
+#[inline(always)]
+fn record_expr_evaluation(expr: &Expr) -> Result<(), CompileError> {
     // Check watchdog timeout at every expression evaluation (single atomic load, negligible overhead).
     if crate::interpreter::is_timeout_exceeded() {
         return Err(CompileError::TimeoutExceeded {
@@ -252,6 +257,20 @@ pub(crate) fn evaluate_expr(
 
     // Phase D dispatch profiler: default OFF (one relaxed atomic load when off).
     crate::interpreter::dispatch_profile::record(expr);
+
+    Ok(())
+}
+
+/// Evaluate an expression in the current interpreter frame.
+pub(crate) fn evaluate_expr(
+    expr: &Expr,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    record_expr_evaluation(expr)?;
 
     // Fast path: O(1) discriminant-based dispatch — avoids up to 4 sequential
     // full-enum matches when the previous cascade approach returned None.

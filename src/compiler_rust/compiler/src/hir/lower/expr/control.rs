@@ -18,18 +18,30 @@ const JOIN_FLOAT: u8 = 2;
 /// it shares a slot only with a function of the same signature (todo 1110).
 const JOIN_FN: u8 = 6;
 
+fn hir_stmts_definitely_returns(stmts: &[HirStmt]) -> bool {
+    match stmts.last() {
+        Some(HirStmt::Return(_)) => true,
+        Some(HirStmt::Expr(inner)) => hir_expr_definitely_returns(inner),
+        Some(HirStmt::If {
+            then_block,
+            else_block: Some(else_block),
+            ..
+        }) => hir_stmts_definitely_returns(then_block) && hir_stmts_definitely_returns(else_block),
+        _ => false,
+    }
+}
+
 fn hir_expr_definitely_returns(expr: &HirExpr) -> bool {
     match &expr.kind {
-        HirExprKind::Block(stmts) => match stmts.last() {
-            Some(HirStmt::Return(_)) => true,
-            Some(HirStmt::Expr(inner)) => hir_expr_definitely_returns(inner),
-            _ => false,
-        },
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            hir_stmts_definitely_returns(stmts)
+        }
         HirExprKind::If {
             then_branch,
             else_branch: Some(else_branch),
             ..
         } => hir_expr_definitely_returns(then_branch) && hir_expr_definitely_returns(else_branch),
+        HirExprKind::LetIn { body, .. } => hir_expr_definitely_returns(body),
         _ => false,
     }
 }
@@ -304,6 +316,140 @@ fn retype_empty_array_branch(branch: &mut HirExpr, empty_ty: TypeId, slice_ty: T
     }
 }
 
+/// Inside a tuple arm `(1, [], "...")`, an untyped `[]` defaulted to `[i32; 0]`
+/// even when the sibling arm's tuple holds `[text]` / `[u8]` / `[Struct]` at the
+/// same position. Walk matching tuple positions (through do-blocks and nested
+/// `if`s) and retype only genuinely empty `[]` leaves from the concrete sibling
+/// element type; `[x; 0]` repeats and populated arrays are left untouched.
+/// Returns the joined tuple type (with slice types at retyped positions).
+fn retype_tuple_arm_empty_arrays(
+    lowerer: &mut Lowerer,
+    weak: &mut HirExpr,
+    weak_ast: &Expr,
+    sibling: &HirExpr,
+) -> Option<TypeId> {
+    if ast_expr_tail_is_array_repeat(weak_ast) {
+        return None;
+    }
+    match (&mut weak.kind, weak_ast) {
+        (HirExprKind::Tuple(w_items), Expr::Tuple(w_asts)) => {
+            let HirExprKind::Tuple(s_items) = &sibling.kind else {
+                return None;
+            };
+            if w_items.len() != w_asts.len() || w_items.len() != s_items.len() {
+                return None;
+            }
+            let mut changed = false;
+            let mut weak_types = Vec::with_capacity(w_items.len());
+            let mut joined_types = Vec::with_capacity(w_items.len());
+            for ((w, wa), s) in w_items.iter_mut().zip(w_asts.iter()).zip(s_items.iter()) {
+                if let Some(slice_ty) = retype_empty_array_against_type(lowerer, w, wa, s.ty) {
+                    changed = true;
+                    joined_types.push(slice_ty);
+                } else {
+                    joined_types.push(w.ty);
+                }
+                weak_types.push(w.ty);
+            }
+            if changed {
+                weak.ty = lowerer.module.types.register(HirType::Tuple(weak_types));
+                Some(lowerer.module.types.register(HirType::Tuple(joined_types)))
+            } else {
+                None
+            }
+        }
+        (HirExprKind::Block(stmts), Expr::DoBlock(ast_stmts)) => {
+            if let (Some(HirStmt::Expr(tail)), Some(ast::Node::Expression(ast_tail))) =
+                (stmts.last_mut(), ast_stmts.last())
+            {
+                let joined = retype_tuple_arm_empty_arrays(lowerer, tail, ast_tail, sibling);
+                if joined.is_some() {
+                    weak.ty = tail.ty;
+                }
+                joined
+            } else {
+                None
+            }
+        }
+        (
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            },
+            Expr::If {
+                then_branch: w_then,
+                else_branch: Some(w_else),
+                ..
+            },
+        ) => {
+            let then_joined = retype_tuple_arm_empty_arrays(lowerer, then_branch, w_then, sibling);
+            let else_joined = retype_tuple_arm_empty_arrays(lowerer, else_branch, w_else, sibling);
+            let joined = then_joined.or(else_joined)?;
+            weak.ty = joined;
+            Some(joined)
+        }
+        _ => None,
+    }
+}
+
+fn retype_empty_array_against_type(
+    lowerer: &mut Lowerer,
+    hir: &mut HirExpr,
+    ast_expr: &Expr,
+    target_ty: TypeId,
+) -> Option<TypeId> {
+    if ast_expr_tail_is_array_repeat(ast_expr) {
+        return None;
+    }
+    let element = match lowerer.module.types.get(target_ty) {
+        Some(HirType::Array { element, .. }) if *element != TypeId::VOID => *element,
+        _ => return None,
+    };
+    let slice_ty = lowerer.module.types.register(HirType::Array { element, size: None });
+    match (&mut hir.kind, ast_expr) {
+        (HirExprKind::Array(items), Expr::Array(ast_items)) if items.is_empty() && ast_items.is_empty() => {
+            hir.ty = lowerer.module.types.register(HirType::Array { element, size: Some(0) });
+            Some(slice_ty)
+        }
+        (HirExprKind::Block(stmts), Expr::DoBlock(ast_stmts)) => {
+            if let (Some(HirStmt::Expr(tail)), Some(ast::Node::Expression(ast_tail))) =
+                (stmts.last_mut(), ast_stmts.last())
+            {
+                let joined = retype_empty_array_against_type(lowerer, tail, ast_tail, target_ty);
+                if joined.is_some() {
+                    hir.ty = tail.ty;
+                }
+                joined
+            } else {
+                None
+            }
+        }
+        (
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            },
+            Expr::If {
+                then_branch: w_then,
+                else_branch: Some(w_else),
+                ..
+            },
+        ) => {
+            let then_joined = retype_empty_array_against_type(lowerer, then_branch, w_then, target_ty);
+            let else_joined = retype_empty_array_against_type(lowerer, else_branch, w_else, target_ty);
+            if then_joined.is_some() || else_joined.is_some() {
+                hir.ty = slice_ty;
+                Some(slice_ty)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Text of the runtime "no arm matched" panic. JIT/native code carries no
 /// source path at this point, so the location is the
 /// line of the match (statement) or of its first arm (expression).
@@ -509,12 +655,91 @@ impl Lowerer {
         if self.hir_types_structurally_equal(x, y, &mut visited, 0) {
             return Some(x);
         }
+        if self.array_types_agree(x, y) {
+            return Some(self.unsized_array(x, y));
+        }
         self.unify_fn_types(x, y)
+    }
+
+    /// Two array types whose elements agree, whatever their `size` (todo
+    /// 1140). An array literal's inferred type carries `size: Some(n)`, so
+    /// `\x: [x, x]` answered `[f64; 2]` and was rejected against a declared
+    /// `fn(f64) -> [f64]`, printed as two identical signatures. The size is
+    /// not part of an array's identity: every array value is the same
+    /// `rt_array_new` handle (MIR and codegen never read `size`), and
+    /// `val a: [f64; 3] = [1.0, 2.0]` is accepted. Two sizes that are both
+    /// given must still be equal: a declared `[T; 3]` is read at index 2 and
+    /// binds a const-generic `N` (`mir/lower/lowering_core.rs`), so `[T; 2]`
+    /// does not fit it. This runs for a value against a declared slot and
+    /// for a join alike (`unify_fn_types` serves both), so two literals of
+    /// different lengths do not join either. Elements are compared strictly
+    /// (structurally, by the same rule), so `[text]` still differs from
+    /// `[f64]` and no `any` element is opened.
+    pub(crate) fn array_types_agree(&self, x: TypeId, y: TypeId) -> bool {
+        let (
+            Some(HirType::Array { element: ex, size: sx }),
+            Some(HirType::Array { element: ey, size: sy }),
+        ) = (self.module.types.get(x), self.module.types.get(y))
+        else {
+            return false;
+        };
+        if matches!((sx, sy), (Some(a), Some(b)) if a != b) {
+            return false;
+        }
+        let (ex, ey) = (*ex, *ey);
+        let mut visited = std::collections::HashSet::new();
+        ex == ey || self.hir_types_structurally_equal(ex, ey, &mut visited, 0) || self.array_types_agree(ex, ey)
+    }
+
+    /// The join of two agreeing array types: `ty` when both carry the same
+    /// size, else `ty` unsized.
+    fn unsized_array(&mut self, ty: TypeId, other: TypeId) -> TypeId {
+        let other_size = match self.module.types.get(other) {
+            Some(HirType::Array { size, .. }) => *size,
+            _ => None,
+        };
+        match self.module.types.get(ty) {
+            Some(HirType::Array { element, size: Some(n) }) if other_size != Some(*n) => {
+                let element = *element;
+                self.module.types.register(HirType::Array { element, size: None })
+            }
+            _ => ty,
+        }
+    }
+
+    /// Read-only counterpart to `unify_fn_types`: whether two function types
+    /// unify without registering a new type in the module registry.
+    pub(crate) fn fn_types_unify(&self, a: TypeId, b: TypeId) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Some(HirType::Function { params: pa, ret: ra }), Some(HirType::Function { params: pb, ret: rb })) =
+            (self.module.types.get(a), self.module.types.get(b))
+        else {
+            return false;
+        };
+        if pa.len() != pb.len() {
+            return false;
+        }
+        pa.iter().zip(pb.iter()).all(|(&x, &y)| self.fn_positions_unify(x, y))
+            && self.fn_positions_unify(*ra, *rb)
+    }
+
+    pub(super) fn fn_positions_unify(&self, x: TypeId, y: TypeId) -> bool {
+        if self.fn_position_is_open(x) || self.fn_position_is_open(y) {
+            return true;
+        }
+        let mut visited = std::collections::HashSet::new();
+        if self.hir_types_structurally_equal(x, y, &mut visited, 0) {
+            return true;
+        }
+        // The same array rule as `unify_fn_position` (todo 1140).
+        self.array_types_agree(x, y) || self.fn_types_unify(x, y)
     }
 
     /// A function type position an unannotated lambda left open (see
     /// `unify_fn_types`).
-    fn fn_position_is_open(&self, t: TypeId) -> bool {
+    pub(crate) fn fn_position_is_open(&self, t: TypeId) -> bool {
         matches!(self.module.types.get(t), Some(HirType::Any)) || self.suffix_guessed_return_types.contains(&t)
     }
 
@@ -547,7 +772,10 @@ impl Lowerer {
     pub(crate) fn lambda_closure_signature(&self, e: &HirExpr, ctx: &FunctionContext) -> Option<TypeId> {
         match &e.kind {
             HirExprKind::Lambda { .. } => Some(e.ty),
-            HirExprKind::Local(index) => ctx.fn_local_resolved_sigs.get(index).copied(),
+            HirExprKind::Local(index) => ctx
+                .fn_local_resolved_sigs
+                .get(&ctx.canonical_fn_local(*index))
+                .copied(),
             HirExprKind::Block(stmts) => match stmts.last() {
                 Some(HirStmt::Expr(tail)) => self.lambda_closure_signature(tail, ctx).map(|_| e.ty),
                 _ => None,
@@ -563,6 +791,233 @@ impl Lowerer {
                 Some(e.ty)
             }
             _ => None,
+        }
+    }
+
+    /// Collect the type of every explicit `return` statement inside a lambda
+    /// body, stopping at nested callable/actor/generator/future boundaries so
+    /// an inner lambda's own `return` never leaks into an outer lambda's
+    /// return-type set. `return` with no expression records `TypeId::NIL`.
+    pub(crate) fn collect_lambda_early_return_types(body: &HirExpr) -> Vec<TypeId> {
+        let mut out = Vec::new();
+        walk_return_expr(body, &mut |value| {
+            push_unique_return(&mut out, value.map_or(TypeId::NIL, |e| e.ty));
+        });
+        out
+    }
+
+    /// All explicit early-`return` expression types of closure value `e` (same
+    /// shapes as `lambda_closure_signature`, plus any local carrying recorded
+    /// closure early returns).
+    pub(crate) fn closure_early_return_types(&self, e: &HirExpr, ctx: &FunctionContext) -> Vec<TypeId> {
+        match &e.kind {
+            HirExprKind::Lambda { body, .. } => Self::collect_lambda_early_return_types(body),
+            HirExprKind::Local(index) => ctx
+                .fn_local_early_returns
+                .get(index)
+                .or_else(|| ctx.fn_local_early_returns.get(&ctx.canonical_fn_local(*index)))
+                .cloned()
+                .unwrap_or_default(),
+            HirExprKind::Block(stmts) => match stmts.last() {
+                Some(HirStmt::Expr(tail)) => self.closure_early_return_types(tail, ctx),
+                _ => Vec::new(),
+            },
+            HirExprKind::LetIn { body, .. } => self.closure_early_return_types(body, ctx),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                let mut out = self.closure_early_return_types(then_branch, ctx);
+                for ty in self.closure_early_return_types(else_branch, ctx) {
+                    if !out.contains(&ty) {
+                        out.push(ty);
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the closure value `e` (same shapes as
+    /// `lambda_closure_signature`) produces its result only at its tail: no
+    /// explicit or implied early `return` anywhere in the lambda body.
+    pub(crate) fn closure_result_is_tail_only(&self, e: &HirExpr, ctx: &FunctionContext) -> bool {
+        match &e.kind {
+            HirExprKind::Lambda { body, .. } => !format!("{body:?}").contains("Return("),
+            HirExprKind::Local(index) => ctx
+                .fn_locals_literal_tail_only
+                .contains(&ctx.canonical_fn_local(*index)),
+            HirExprKind::Block(stmts) => match stmts.last() {
+                Some(HirStmt::Expr(tail)) => self.closure_result_is_tail_only(tail, ctx),
+                _ => false,
+            },
+            HirExprKind::LetIn { body, .. } => self.closure_result_is_tail_only(body, ctx),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => self.closure_result_is_tail_only(then_branch, ctx)
+                && self.closure_result_is_tail_only(else_branch, ctx),
+            _ => false,
+        }
+    }
+
+    /// Whether an explicit early `return` of type `ret_ty` inside a lambda
+    /// closure fits the declared fn-slot result type `slot_ret`.
+    pub(crate) fn lambda_early_return_fits(&self, slot_ret: TypeId, ret_ty: TypeId) -> bool {
+        if slot_ret == TypeId::VOID || self.fn_position_is_open(slot_ret) || self.fn_position_is_open(ret_ty) {
+            return true;
+        }
+        if self.unproven_array_literals.contains(&ret_ty) {
+            return false;
+        }
+        if self.literal_result_fits(slot_ret, ret_ty) {
+            return true;
+        }
+        if self.fn_types_unify(slot_ret, ret_ty) {
+            return true;
+        }
+        if ret_ty == TypeId::NIL {
+            return matches!(
+                self.module.types.get(slot_ret),
+                Some(HirType::Nil | HirType::Pointer { kind: PointerKind::Shared, .. })
+            ) || matches!(self.module.types.get(slot_ret), Some(HirType::Enum { name, .. }) if name == "Option");
+        }
+        match (self.module.types.get(slot_ret), self.module.types.get(ret_ty)) {
+            (
+                Some(HirType::Pointer {
+                    kind: PointerKind::Shared,
+                    capability: ast::ReferenceCapability::Shared,
+                    inner,
+                }),
+                _,
+            ) => {
+                let inner = *inner;
+                if let Some(payload) = self.option_enum_payload(ret_ty) {
+                    if self.lambda_early_return_fits(inner, payload) {
+                        return true;
+                    }
+                }
+                if self.lambda_early_return_fits(inner, ret_ty) {
+                    return true;
+                }
+            }
+            (Some(HirType::Enum { name, .. }), _) if name == "Option" => {
+                if let Some(slot_payload) = self.option_enum_payload(slot_ret) {
+                    if let Some(ret_payload) = self.option_enum_payload(ret_ty) {
+                        if self.lambda_early_return_fits(slot_payload, ret_payload) {
+                            return true;
+                        }
+                    }
+                    if let Some(HirType::Pointer {
+                        kind: PointerKind::Shared,
+                        inner,
+                        ..
+                    }) = self.module.types.get(ret_ty)
+                    {
+                        if self.lambda_early_return_fits(slot_payload, *inner) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// First early-return type of a closure that disagrees with `slot_ret`, or
+    /// `None` when every early return fits (or `slot_ret` is `VOID`/open).
+    pub(crate) fn first_mismatched_lambda_early_return(
+        &self,
+        slot_ret: TypeId,
+        early_returns: &[TypeId],
+    ) -> Option<TypeId> {
+        if slot_ret == TypeId::VOID || self.fn_position_is_open(slot_ret) {
+            return None;
+        }
+        early_returns
+            .iter()
+            .copied()
+            .find(|&ret_ty| !self.lambda_early_return_fits(slot_ret, ret_ty))
+    }
+
+    /// Reject an incompatible explicit `return` inside a lambda whose
+    /// contextual `fn(...) -> expected_ret` slot type is already known.
+    pub(crate) fn reject_lambda_early_return_mismatch(
+        &self,
+        expected_ret: TypeId,
+        found_ty: TypeId,
+        line: Option<usize>,
+    ) -> LowerResult<()> {
+        if self.lambda_early_return_fits(expected_ret, found_ty) {
+            return Ok(());
+        }
+        let loc = match line {
+            Some(line) => {
+                let file = self.body_diagnostic_file();
+                if file.is_empty() {
+                    format!(" (return at line {line})")
+                } else {
+                    format!(" ({file}, return at line {line})")
+                }
+            }
+            None => String::new(),
+        };
+        Err(LowerError::Unsupported(format!(
+            "{LOWERING_TYPE_ERROR_TAG} type mismatch: result differs — lambda early `return` has type `{}` (expected `{}`); \
+             a function value keeps one signature{loc}",
+            self.signature_type_name(found_ty),
+            self.signature_type_name(expected_ret),
+        )))
+    }
+
+    /// Reject a closure carrying an incompatible early `return` when it flows
+    /// into a `fn(...) -> slot_ret` slot (annotated binding, assignment,
+    /// struct field, function return, or `if`/`match` arm join).
+    pub(crate) fn reject_closure_early_return_mismatch(
+        &self,
+        slot_ty: TypeId,
+        value: &HirExpr,
+        slot: &str,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        let Some(HirType::Function { ret: slot_ret, .. }) = self.module.types.get(slot_ty) else {
+            return Ok(());
+        };
+        let slot_ret = *slot_ret;
+        let early_returns = self.closure_early_return_types(value, ctx);
+        if let Some(bad_ret) = self.first_mismatched_lambda_early_return(slot_ret, &early_returns) {
+            return Err(LowerError::Unsupported(format!(
+                "{LOWERING_TYPE_ERROR_TAG} type mismatch: {slot} is declared `{}` but receives a closure whose early `return` has type `{}` (expected `{}`, result differs); \
+                 a function value keeps one signature",
+                self.signature_type_name(slot_ty),
+                self.signature_type_name(bad_ret),
+                self.signature_type_name(slot_ret),
+            )));
+        }
+        Ok(())
+    }
+
+    /// A function type whose result holds a sized array (an array literal)
+    /// under tuples and arrays.
+    pub(crate) fn fn_result_holds_array_literal(&self, fn_ty: TypeId) -> bool {
+        fn holds(lowerer: &Lowerer, ty: TypeId, depth: usize) -> bool {
+            if depth > 16 {
+                return false;
+            }
+            match lowerer.module.types.get(ty) {
+                Some(HirType::Tuple(items)) => items.iter().any(|&t| holds(lowerer, t, depth + 1)),
+                Some(HirType::Array { size: Some(_), .. }) => true,
+                Some(HirType::Array { element, size: None }) => holds(lowerer, *element, depth + 1),
+                _ => false,
+            }
+        }
+        match self.module.types.get(fn_ty) {
+            Some(HirType::Function { ret, .. }) => holds(self, *ret, 0),
+            _ => false,
         }
     }
 
@@ -603,6 +1058,70 @@ impl Lowerer {
             }
             _ => "_".to_string(),
         }
+    }
+
+    /// `join_type_name` that also names structs, enums, tuples and `any`, so a
+    /// function-signature mismatch never prints two identical `fn(_, _) -> _`.
+    pub(crate) fn signature_type_name(&self, ty: TypeId) -> String {
+        match self.module.types.get(ty) {
+            Some(HirType::Any) => "any".to_string(),
+            Some(HirType::Void) => "()".to_string(),
+            Some(HirType::Struct { name, fields, .. }) => format!("{name}{{{} fields}}", fields.len()),
+            Some(HirType::Enum { name, .. }) => name.clone(),
+            Some(HirType::Tuple(elems)) => {
+                let es: Vec<String> = elems.iter().map(|&e| self.signature_type_name(e)).collect();
+                format!("({})", es.join(", "))
+            }
+            Some(HirType::Array { element, .. }) => format!("[{}]", self.signature_type_name(*element)),
+            Some(HirType::Function { params, ret }) => {
+                let ps: Vec<String> = params.iter().map(|&p| self.signature_type_name(p)).collect();
+                format!("fn({}) -> {}", ps.join(", "), self.signature_type_name(*ret))
+            }
+            _ => self.join_type_name(ty),
+        }
+    }
+
+    /// The first parameter/result position where two function types differ,
+    /// with both sides' types and ids (diagnostic detail for E1003).
+    pub(crate) fn fn_signature_difference(&self, a: TypeId, b: TypeId) -> Option<String> {
+        let (Some(HirType::Function { params: pa, ret: ra }), Some(HirType::Function { params: pb, ret: rb })) =
+            (self.module.types.get(a), self.module.types.get(b))
+        else {
+            return None;
+        };
+        if pa.len() != pb.len() {
+            return Some(format!("arity {} vs {}", pa.len(), pb.len()));
+        }
+        let positions = pa
+            .iter()
+            .zip(pb.iter())
+            .enumerate()
+            .map(|(i, (&x, &y))| (format!("parameter {}", i + 1), x, y))
+            .chain(std::iter::once(("result".to_string(), *ra, *rb)));
+        for (label, x, y) in positions {
+            let mut visited = std::collections::HashSet::new();
+            if !self.hir_types_structurally_equal(x, y, &mut visited, 0) {
+                // The type printer omits an array's size: name it when it is
+                // the only visible difference (`[f64]` vs `[f64]`).
+                let sizes = match (self.module.types.get(x), self.module.types.get(y)) {
+                    (Some(HirType::Array { size: sx, .. }), Some(HirType::Array { size: sy, .. }))
+                        if sx != sy && self.signature_type_name(x) == self.signature_type_name(y) =>
+                    {
+                        let n = |s: &Option<usize>| s.map_or("unsized".to_string(), |n| n.to_string());
+                        format!(", array size {} vs {}", n(sx), n(sy))
+                    }
+                    _ => String::new(),
+                };
+                return Some(format!(
+                    "{label} differs: `{}` (type #{}) vs `{}` (type #{}){sizes}",
+                    self.signature_type_name(x),
+                    x.0,
+                    self.signature_type_name(y),
+                    y.0
+                ));
+            }
+        }
+        None
     }
 
     /// A float-typed `if`/`match` join stored into an integer slot (annotated
@@ -715,6 +1234,8 @@ impl Lowerer {
         };
         let fn_mismatch = (a == JOIN_FN || b == JOIN_FN) && fn_join.is_none();
         if let Some(joined) = fn_join {
+            self.reject_closure_early_return_mismatch(joined, then_arm, labels.0, ctx)?;
+            self.reject_closure_early_return_mismatch(joined, else_arm, labels.1, ctx)?;
             *ty = joined;
         }
         let disagree = fn_mismatch
@@ -789,9 +1310,14 @@ impl Lowerer {
             return self.lower_if_let_expr(pattern, condition, then_branch, else_branch, ctx);
         }
         let cond_hir = Box::new(self.lower_condition(condition, ctx)?);
-        let mut then_hir = Box::new(self.lower_expr(then_branch, ctx)?);
+        let saved_target = self.expected_target_type.take();
+        let then_result = self.lower_expr(then_branch, ctx);
+        self.expected_target_type = saved_target;
+        let mut then_hir = Box::new(then_result?);
         let mut else_hir = if let Some(eb) = else_branch {
-            Some(Box::new(self.lower_expr(eb, ctx)?))
+            let else_result = self.lower_expr(eb, ctx);
+            self.expected_target_type = saved_target;
+            Some(Box::new(else_result?))
         } else {
             None
         };
@@ -844,6 +1370,14 @@ impl Lowerer {
                         retype_empty_array_branch(other, empty_ty, slice_ty);
                     }
                     ty = slice_ty;
+                }
+            }
+            if let Some(joined) = retype_tuple_arm_empty_arrays(self, &mut then_hir, then_branch, other) {
+                ty = joined;
+            }
+            if let Some(eb) = else_branch {
+                if let Some(joined) = retype_tuple_arm_empty_arrays(self, other, eb, &then_hir) {
+                    ty = joined;
                 }
             }
         }
@@ -1017,7 +1551,7 @@ impl Lowerer {
                     self.resolve_type(t).unwrap_or(TypeId::I64)
                 } else if let Some(inferred) = inferred_param_types.get(index).copied() {
                     // An expected fn/callee param type IS available at this
-                    // call site (e.g. `array_sort_by`, `.map`/`.filter`) —
+                    // call site (e.g. `array_sort_by`, `.map`/`.filter`/`.any`/`.all`) —
                     // always prefer it, for placeholder params exactly as for
                     // a named unannotated one.
                     inferred
@@ -1063,12 +1597,34 @@ impl Lowerer {
             _ => None,
         });
         let prev_expected = std::mem::replace(&mut self.expected_target_type, lambda_body_expected);
+        let prev_lambda_return_expected = std::mem::replace(&mut ctx.lambda_return_expected, Some(lambda_body_expected));
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
+        ctx.lambda_return_expected = prev_lambda_return_expected;
         self.expected_target_type = prev_expected;
         let body_hir = Box::new(body_result?);
-        let body_ty = body_hir.ty;
+        let mut body_ty = body_hir.ty;
+        // When every control-flow path through the lambda body terminates in an
+        // explicit `return` (e.g., `if x > 0: return a else: return b`),
+        // `lower_do_block` leaves the fall-through type at `NIL` even though
+        // control never reaches the end. Derive the lambda's result type from
+        // its early returns: the shared type when they agree, or `ANY` so every
+        // fn-typed slot judges each early return individually.
+        if body_ty == TypeId::NIL && hir_expr_definitely_returns(&body_hir) {
+            let early_returns = Self::collect_lambda_early_return_types(&body_hir);
+            if !early_returns.is_empty() {
+                let first = early_returns[0];
+                if early_returns.iter().all(|&t| {
+                    let mut visited = std::collections::HashSet::new();
+                    self.hir_types_structurally_equal(first, t, &mut visited, 0)
+                }) {
+                    body_ty = first;
+                } else {
+                    body_ty = TypeId::ANY;
+                }
+            }
+        }
 
         // Restore the name mapping; lambda-local variables must not leak to
         // the outer function by name. Their SLOTS stay in the table, so every
@@ -1088,6 +1644,16 @@ impl Lowerer {
             params: param_info.iter().map(|(_, ty)| *ty).collect(),
             ret: body_ty,
         });
+        if !self.unproven_array_literals.is_empty() {
+            let is_unproven_projection = |e: &HirExpr| {
+                !self.unproven_array_literals.contains(&e.ty) && self.value_has_unproven_array(e, ctx)
+            };
+            let mut unproven = is_unproven_projection(&body_hir);
+            walk_return_expr(&body_hir, &mut |e| unproven |= e.is_some_and(is_unproven_projection));
+            if unproven {
+                self.unproven_lambda_results.insert(ty);
+            }
+        }
         Ok(HirExpr {
             kind: HirExprKind::Lambda {
                 params: param_info,
@@ -1283,6 +1849,7 @@ impl Lowerer {
         }
 
         // Generate the condition for this pattern
+        self.check_enum_pattern_arity(&arm.pattern, subject_ty)?;
         self.current_pattern_span = Some((arm.span.line, arm.span.column));
         let condition = self.lower_pattern_condition(subject_idx, subject_ty, &arm.pattern, ctx)?;
 
@@ -1359,6 +1926,42 @@ impl Lowerer {
             },
             ty: result_ty,
         })
+    }
+
+    // UnionWrap stores the member position as the runtime enum id and
+    // always uses variant zero. Use the declared order, independent of arm order.
+    pub(crate) fn union_member(&self, subject: TypeId, ty: &ast::Type) -> Option<(i64, TypeId)> {
+        let HirType::Union { variants } = self.module.types.get(subject)? else {
+            return None;
+        };
+        let ast::Type::Simple(name) = ty else {
+            return None;
+        };
+        let member = self.module.types.lookup(name)?;
+        let index = variants.iter().position(|&v| v == member)?;
+        Some((index as i64, member))
+    }
+
+    pub(crate) fn union_member_test(subject: &HirExpr, index: i64) -> HirExpr {
+        // rt_enum_check_variant treats id zero as a wildcard. Here zero
+        // denotes the first member, so compare the stored index exactly.
+        HirExpr {
+            kind: HirExprKind::Binary {
+                op: BinOp::Eq,
+                left: Box::new(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_enum_id".to_string(),
+                        args: vec![subject.clone()],
+                    },
+                    ty: TypeId::I64,
+                }),
+                right: Box::new(HirExpr {
+                    kind: HirExprKind::Integer(index),
+                    ty: TypeId::I64,
+                }),
+            },
+            ty: TypeId::BOOL,
+        }
     }
 
     /// Generate a condition expression for pattern matching
@@ -1699,7 +2302,12 @@ impl Lowerer {
                 kind: HirExprKind::Bool(true),
                 ty: TypeId::BOOL,
             }),
-            Pattern::Typed { pattern, .. } => self.lower_pattern_condition(subject_idx, subject_ty, pattern, ctx),
+            Pattern::Typed { pattern, ty } => {
+                if let Some((index, _)) = self.union_member(subject_ty, ty) {
+                    return Ok(Self::union_member_test(&subject_ref, index));
+                }
+                self.lower_pattern_condition(subject_idx, subject_ty, pattern, ctx)
+            }
             // Kept in sync with the statement-form twin
             // `lower_pattern_condition_stmt` (hir/lower/stmt_lowering.rs): match
             // ARMS route through that one, this is the expression form.
@@ -3364,6 +3972,118 @@ impl Lowerer {
         None
     }
 
+    /// Declared payload slot count of `enum_name.variant_name`, only when it is
+    /// known WITHOUT guessing: a named enum owner that is not a merged
+    /// cross-module union, or a `_` owner resolved through the subject's
+    /// static enum type. `None` for Option/Result spellings, positional class
+    /// patterns, and anything ambiguous.
+    fn declared_enum_variant_arity_strict(
+        &self,
+        enum_name: &str,
+        variant_name: &str,
+        expected_ty: TypeId,
+    ) -> Option<usize> {
+        if matches!(variant_name, "Some" | "None" | "Ok" | "Err") || matches!(enum_name, "Option" | "Result") {
+            return None;
+        }
+        let variants_of = |ty: TypeId| -> Option<Vec<(String, Option<Vec<TypeId>>)>> {
+            match self.module.types.get(ty) {
+                Some(HirType::Enum { variants, .. }) if !variants.is_empty() => Some(variants.clone()),
+                _ => None,
+            }
+        };
+        let variants = if enum_name == "_" || enum_name.is_empty() {
+            if expected_ty == TypeId::ANY {
+                return None;
+            }
+            let mut base_ty = expected_ty;
+            for _ in 0..4 {
+                match self.module.types.get(base_ty) {
+                    Some(HirType::Pointer { inner, .. }) => base_ty = *inner,
+                    _ => break,
+                }
+            }
+            variants_of(base_ty)?
+        } else {
+            let bare = enum_name.rsplit(['.', ':']).next().unwrap_or(enum_name);
+            if self
+                .merged_global_enum_names
+                .as_ref()
+                .is_some_and(|names| names.contains(bare) || names.contains(enum_name))
+            {
+                return None;
+            }
+            variants_of(self.module.types.lookup(enum_name)?)?
+        };
+        variants
+            .iter()
+            .find(|(name, _)| name == variant_name)
+            .map(|(_, fields)| fields.as_ref().map_or(0, |f| f.len()))
+    }
+
+    /// Reject an enum pattern whose payload slot count differs from the
+    /// declared variant (no `..` rest). Without this the JIT bound slots by
+    /// PREFIX (`St.Let(name, _, _)` against `Let(K, text, i64, i64)` bound
+    /// `name` to the `K` value, exit 0). Mirrors the pure HIR check in
+    /// `20.hir/hir_lowering/_Expressions/expression_components.spl`.
+    /// Bug: seed_stale_arity_enum_pattern_silently_unmatched_2026-12-11.
+    pub(crate) fn check_enum_pattern_arity(&self, pattern: &Pattern, expected_ty: TypeId) -> LowerResult<()> {
+        match pattern {
+            Pattern::Enum {
+                name: enum_name,
+                variant: variant_name,
+                payload: Some(patterns),
+            } => {
+                let has_rest = patterns.iter().any(|p| matches!(p, Pattern::Rest));
+                if !has_rest {
+                    if let Some(declared) =
+                        self.declared_enum_variant_arity_strict(enum_name, variant_name, expected_ty)
+                    {
+                        if declared != patterns.len() {
+                            return Err(LowerError::Unsupported(format!(
+                                "{} enum pattern payload arity differs from declared variant: {}.{} pattern has {} slot(s), declaration has {}",
+                                LOWERING_TYPE_ERROR_TAG,
+                                enum_name,
+                                variant_name,
+                                patterns.len(),
+                                declared
+                            )));
+                        }
+                    }
+                }
+                let field_types = self.get_enum_variant_field_types_with_hint(enum_name, variant_name, expected_ty);
+                for (i, p) in patterns.iter().enumerate() {
+                    let field_ty = field_types
+                        .as_ref()
+                        .and_then(|types| types.get(i).copied())
+                        .unwrap_or(TypeId::ANY);
+                    self.check_enum_pattern_arity(p, field_ty)?;
+                }
+                Ok(())
+            }
+            Pattern::Tuple(patterns) | Pattern::Array(patterns) => {
+                for p in patterns {
+                    self.check_enum_pattern_arity(p, TypeId::ANY)?;
+                }
+                Ok(())
+            }
+            Pattern::Or(patterns) => {
+                for p in patterns {
+                    self.check_enum_pattern_arity(p, expected_ty)?;
+                }
+                Ok(())
+            }
+            Pattern::Typed { pattern, .. } => self.check_enum_pattern_arity(pattern, expected_ty),
+            Pattern::Struct { fields, .. } => {
+                for (_, p) in fields {
+                    self.check_enum_pattern_arity(p, TypeId::ANY)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Extract variable bindings from a pattern.
     /// Returns a list of (name, type) pairs for variables that should be bound.
     pub fn extract_pattern_bindings(&self, pattern: &Pattern, subject_ty: TypeId) -> Vec<(String, TypeId)> {
@@ -3451,14 +4171,31 @@ impl Lowerer {
     /// (`__spl_flat_<module>__JsValue`) and values carry that id, while the
     /// pattern spells the bare name, whose hash matches no such value
     /// (bug seed_jit_nested_enum_pattern_miss_2026-12-01).
+    fn canonical_enum_pattern_owner(&self, enum_name: &str) -> Option<String> {
+        if enum_name.is_empty() || enum_name == "_" || matches!(enum_name, "Result" | "Option") {
+            return None;
+        }
+        let type_id = self
+            .module
+            .types
+            .lookup(enum_name)
+            .or_else(|| self.resolve_type_alias(enum_name).and_then(|target| self.module.types.lookup(target)))?;
+        match self.module.types.get(type_id) {
+            Some(HirType::Enum { name, .. }) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
     fn enum_runtime_id_for_slot_pattern(&self, slot_ty: TypeId, enum_name: &str, variant_name: &str) -> i64 {
+        let canonical = self.canonical_enum_pattern_owner(enum_name);
+        let owner = canonical.as_deref().unwrap_or(enum_name);
         match self.module.types.get(slot_ty) {
             Some(HirType::Enum { name, variants, .. })
                 if variants.iter().any(|(v, _)| v == variant_name)
-                    && (enum_name.is_empty()
-                        || enum_name == "_"
-                        || name == enum_name
-                        || (name.starts_with("__spl_flat_") && name.ends_with(&format!("__{enum_name}")))) =>
+                    && (owner.is_empty()
+                        || owner == "_"
+                        || name == owner
+                        || (name.starts_with("__spl_flat_") && name.ends_with(&format!("__{owner}")))) =>
             {
                 self.enum_runtime_id_for_type(slot_ty)
             }
@@ -3468,6 +4205,9 @@ impl Lowerer {
 
     fn enum_runtime_id_for_pattern(&self, enum_name: &str, variant_name: &str) -> i64 {
         if !enum_name.is_empty() && enum_name != "_" {
+            if let Some(canonical) = self.canonical_enum_pattern_owner(enum_name) {
+                return i64::from(crate::codegen::shared::enum_runtime_type_id(&canonical));
+            }
             return i64::from(crate::codegen::shared::enum_runtime_type_id(enum_name));
         }
 
@@ -3713,9 +4453,9 @@ impl Lowerer {
                     self.collect_pattern_bindings(first, expected_ty, in_slot, bindings);
                 }
             }
-            Pattern::Typed { pattern, ty: _ } => {
-                // Type annotation on pattern - recurse into inner pattern
-                self.collect_pattern_bindings(pattern, expected_ty, in_slot, bindings);
+            Pattern::Typed { pattern, ty } => {
+                let member_ty = self.union_member(expected_ty, ty).map_or(expected_ty, |(_, member)| member);
+                self.collect_pattern_bindings(pattern, member_ty, in_slot, bindings);
             }
             // Patterns that don't introduce bindings
             Pattern::Wildcard
@@ -3760,14 +4500,7 @@ impl Lowerer {
                 // `ty` still reports the returned expression's type (not NIL)
                 // so callers that read the arm's type (e.g. the overall match
                 // expression's inferred type) see the same type as before.
-                let (value, ty) = match &ret_stmt.value {
-                    Some(expr) => {
-                        let lowered = self.lower_expr(expr, ctx)?;
-                        let ty = lowered.ty;
-                        (Some(lowered), ty)
-                    }
-                    None => (None, TypeId::NIL),
-                };
+                let (value, ty) = self.lower_return_stmt_in_expr_context(ret_stmt, ctx)?;
                 return Ok(HirExpr {
                     kind: HirExprKind::Block(vec![crate::hir::HirStmt::Return(value)]),
                     ty,
@@ -3850,14 +4583,7 @@ impl Lowerer {
                     // into an actual block `Terminator::Return`), not a plain
                     // `HirStmt::Expr` that the enclosing if-chain just treats as
                     // this block's tail value and falls through past.
-                    let (value, ty) = match &ret_stmt.value {
-                        Some(expr) => {
-                            let lowered = self.lower_expr(expr, ctx)?;
-                            let ty = lowered.ty;
-                            (Some(lowered), ty)
-                        }
-                        None => (None, TypeId::NIL),
-                    };
+                    let (value, ty) = self.lower_return_stmt_in_expr_context(ret_stmt, ctx)?;
                     result_ty = ty;
                     block_stmts.push(crate::hir::HirStmt::Return(value));
                 }
@@ -3869,6 +4595,50 @@ impl Lowerer {
             kind: HirExprKind::Block(block_stmts),
             ty: result_ty,
         })
+    }
+
+    /// Lower a `return` statement appearing directly inside an expression
+    /// context (`lower_match_arm_body` or `lower_do_block`). When inside a
+    /// lambda with a known contextual `fn(...) -> R` slot, propagate `R` into
+    /// the returned expression and immediately reject incompatible early
+    /// returns with E1003.
+    fn lower_return_stmt_in_expr_context(
+        &mut self,
+        ret_stmt: &ast::ReturnStmt,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<(Option<HirExpr>, TypeId)> {
+        if let Some(lambda_expected) = ctx.lambda_return_expected {
+            let (value, ty) = match &ret_stmt.value {
+                Some(expr) => {
+                    let prev_expected = std::mem::replace(
+                        &mut self.expected_target_type,
+                        lambda_expected.filter(|ty| *ty != TypeId::ANY && *ty != TypeId::VOID),
+                    );
+                    let res = if lambda_expected == Some(TypeId::BOOL) && matches!(expr, Expr::ExistsCheck(_)) {
+                        self.lower_condition(expr, ctx)
+                    } else {
+                        self.lower_expr(expr, ctx)
+                    };
+                    self.expected_target_type = prev_expected;
+                    let lowered = res?;
+                    let ty = lowered.ty;
+                    (Some(lowered), ty)
+                }
+                None => (None, TypeId::NIL),
+            };
+            if let Some(expected_ret) = lambda_expected {
+                self.reject_lambda_early_return_mismatch(expected_ret, ty, Some(ret_stmt.span.line))?;
+            }
+            return Ok((value, ty));
+        }
+        match &ret_stmt.value {
+            Some(expr) => {
+                let lowered = self.lower_expr(expr, ctx)?;
+                let ty = lowered.ty;
+                Ok((Some(lowered), ty))
+            }
+            None => Ok((None, TypeId::NIL)),
+        }
     }
 
     /// Desugar a list comprehension `[expr for pat in iterable if cond]` into a
@@ -4288,6 +5058,16 @@ impl Lowerer {
                 inner,
                 ..
             }) if *inner == TypeId::STRING && default_hir.ty == TypeId::STRING => TypeId::STRING,
+            // The `Option<text>` spelling of the same slot: left as the Option
+            // enum, `(o ?? "") == "x"` compared an Optional with a bare text
+            // (E1003, seed_option_equality_unwraps_inconsistently_2026-12-09).
+            Some(HirType::Enum { name, .. })
+                if name == "Option"
+                    && default_hir.ty == TypeId::STRING
+                    && self.result_like_payload_type(result_ty) == Some(TypeId::STRING) =>
+            {
+                TypeId::STRING
+            }
             // `any?` coalesces to plain `any`: the payload word of an erased
             // optional IS the tagged RuntimeValue an `any` slot holds, and MIR
             // (lowering_expr_builtin.rs, `rt_unwrap_or_self`) only unboxes a
@@ -5880,6 +6660,14 @@ fn collect_identifiers_stmt(
 /// Recursively walk the expression tree and collect free identifiers.
 fn collect_identifiers_recursive(expr: &Expr, bound: &mut Vec<String>, identifiers: &mut HashSet<String>) {
     match expr {
+        Expr::MacroInvocation { name, args } => {
+            for simple_parser::ast::MacroArg::Expr(arg) in crate::r#macro::macro_value_args(name, args) {
+                collect_identifiers_recursive(arg, bound, identifiers);
+            }
+        }
+        Expr::BlockExpr { kind, payload } => {
+            crate::blocks::visit_block_free_names(kind, payload, |name| note_used_identifier(name, bound, identifiers));
+        }
         Expr::Identifier(name) => {
             note_used_identifier(name, bound, identifiers);
         }
@@ -6130,5 +6918,157 @@ pub(crate) fn pattern_kind_name(pattern: &Pattern) -> &'static str {
         Pattern::Typed { .. } => "Typed",
         Pattern::Range { .. } => "Range",
         Pattern::Rest => "Rest",
+    }
+}
+
+fn push_unique_return(out: &mut Vec<TypeId>, ty: TypeId) {
+    if !out.contains(&ty) {
+        out.push(ty);
+    }
+}
+fn walk_return_expr(expr: &HirExpr, out: &mut impl FnMut(Option<&HirExpr>)) {
+    match &expr.kind {
+        // Nested callable/concurrency boundaries own their own returns.
+        HirExprKind::Lambda { .. }
+        | HirExprKind::ActorSpawn { .. }
+        | HirExprKind::GeneratorCreate { .. }
+        | HirExprKind::FutureCreate { .. } => {}
+
+        HirExprKind::Integer(_)
+        | HirExprKind::Float(_)
+        | HirExprKind::String(_)
+        | HirExprKind::Bool(_)
+        | HirExprKind::Nil
+        | HirExprKind::Local(_)
+        | HirExprKind::Global(_)
+        | HirExprKind::ConstGeneric(_)
+        | HirExprKind::ContractResult => {}
+
+        HirExprKind::Unary { operand, .. } => walk_return_expr(operand, out),
+        HirExprKind::FieldAccess { receiver, .. } => walk_return_expr(receiver, out),
+        HirExprKind::Ref(e)
+        | HirExprKind::Deref(e)
+        | HirExprKind::PointerNew { value: e, .. }
+        | HirExprKind::Cast { expr: e, .. }
+        | HirExprKind::Yield(e)
+        | HirExprKind::Await(e)
+        | HirExprKind::ContractOld(e)
+        | HirExprKind::NeighborAccess { array: e, .. } => walk_return_expr(e, out),
+
+        HirExprKind::Binary { left, right, .. } => {
+            walk_return_expr(left, out);
+            walk_return_expr(right, out);
+        }
+        HirExprKind::Index { receiver, index } => {
+            walk_return_expr(receiver, out);
+            walk_return_expr(index, out);
+        }
+        HirExprKind::ArrayRepeat { value, count } => {
+            walk_return_expr(value, out);
+            walk_return_expr(count, out);
+        }
+        HirExprKind::LetIn { value, body, .. } => {
+            walk_return_expr(value, out);
+            walk_return_expr(body, out);
+        }
+
+        HirExprKind::Call { func, args } => {
+            walk_return_expr(func, out);
+            for arg in args {
+                walk_return_expr(arg, out);
+            }
+        }
+        HirExprKind::MethodCall { receiver, args, .. } => {
+            walk_return_expr(receiver, out);
+            for arg in args {
+                walk_return_expr(arg, out);
+            }
+        }
+        HirExprKind::TypeParamStaticCall { args, .. }
+        | HirExprKind::BuiltinCall { args, .. }
+        | HirExprKind::GpuIntrinsic { args, .. } => {
+            for arg in args {
+                walk_return_expr(arg, out);
+            }
+        }
+        HirExprKind::Tuple(items) | HirExprKind::Array(items) | HirExprKind::VecLiteral(items) => {
+            for item in items {
+                walk_return_expr(item, out);
+            }
+        }
+        HirExprKind::StructInit { fields, .. } => {
+            for field in fields {
+                walk_return_expr(field, out);
+            }
+        }
+        HirExprKind::Dict(pairs) => {
+            for (k, v) in pairs {
+                walk_return_expr(k, out);
+                walk_return_expr(v, out);
+            }
+        }
+
+        HirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            walk_return_expr(condition, out);
+            walk_return_expr(then_branch, out);
+            if let Some(eb) = else_branch {
+                walk_return_expr(eb, out);
+            }
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            walk_return_stmts(stmts, out);
+        }
+    }
+}
+pub(super) fn walk_return_stmts(stmts: &[HirStmt], out: &mut impl FnMut(Option<&HirExpr>)) {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Return(Some(e)) => {
+                out(Some(e));
+                walk_return_expr(e, out);
+            }
+            HirStmt::Return(None) => {
+                out(None);
+            }
+            HirStmt::Let { value: Some(e), .. } | HirStmt::Expr(e) => walk_return_expr(e, out),
+            HirStmt::Let { value: None, .. } => {}
+            HirStmt::Assign { target, value } => {
+                walk_return_expr(target, out);
+                walk_return_expr(value, out);
+            }
+            HirStmt::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                walk_return_expr(condition, out);
+                walk_return_stmts(then_block, out);
+                if let Some(eb) = else_block {
+                    walk_return_stmts(eb, out);
+                }
+            }
+            HirStmt::While { condition, body, .. } => {
+                walk_return_expr(condition, out);
+                walk_return_stmts(body, out);
+            }
+            HirStmt::For { iterable, body, .. } => {
+                walk_return_expr(iterable, out);
+                walk_return_stmts(body, out);
+            }
+            HirStmt::Loop { body, .. } | HirStmt::Defer { body } => walk_return_stmts(body, out),
+            HirStmt::Assert { condition, .. }
+            | HirStmt::Assume { condition, .. }
+            | HirStmt::Admit { condition, .. } => walk_return_expr(condition, out),
+            HirStmt::Break
+            | HirStmt::Continue
+            | HirStmt::ProofHint { .. }
+            | HirStmt::Calc { .. }
+            | HirStmt::InlineAsm { .. } => {}
+        }
     }
 }

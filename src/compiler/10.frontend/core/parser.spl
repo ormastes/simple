@@ -14,7 +14,7 @@
 #   parser_decls.spl        — declaration and module body parsing
 
 use compiler.core.tokens.{tok_kind_name, keyword_lookup}
-use compiler.core.tokens.{TOK_IDENT}
+use compiler.core.tokens.{TOK_IDENT, TOK_KW_SELF}
 use compiler.core.tokens.{TOK_INT_LIT}
 use compiler.core.tokens.{TOK_KW_FN, TOK_KW_DYN}
 use compiler.core.tokens.{TOK_LT, TOK_GT, TOK_LT_GENERIC}
@@ -32,7 +32,10 @@ use compiler.frontend.core.lexer.{lex_token_kind, lex_token_text, lex_token_line
 use compiler.frontend.core.lexer.{lex_cur_suffix_get}
 use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_rollback}
 use compiler.frontend.core.lexer.{lex_token_start_get, lex_token_end_get}
+use compiler.frontend.core.lexer.{lex_source_slice}
+use compiler.frontend.core.common_mistake.{common_mistake_error_hint, mistake_kind_for_lexeme}
 use compiler.core.ast.{module_set_path, module_get_path}
+use compiler.frontend.core.parser_warning_report.{parser_warning_report_file}
 use compiler.core.ast.{ast_reset}
 use compiler.core.ast.{decl_pools_promote_transient_owners}
 use compiler.frontend.core.collection_feedback.{parser_collection_site_reset}
@@ -75,7 +78,7 @@ use compiler.frontend.core.parser_preprocessor (_pp_preprocess_conditionals, pre
 use compiler.frontend.core.parser_expr.{parse_expr, parse_assignment, parse_or, parse_and, parse_not}
 use compiler.frontend.core.parser_expr.{parse_comparison, parse_null_coalesce, parse_range}
 use compiler.frontend.core.parser_expr.{parse_addition, parse_multiplication, parse_unary, parse_postfix}
-use compiler.frontend.core.parser_expr.{parse_call_arg, parse_postfix_on, parse_binary_from, parse_int_text}
+use compiler.frontend.core.parser_expr.{parse_call_arg, parse_postfix_on, parse_binary_from, parse_int_text, parser_pattern_depth_reset}
 use compiler.frontend.core.parser_stmts.{parse_block, parse_statement}
 use compiler.frontend.core.parser_stmts.{parse_val_decl_stmt, parse_lazy_val_decl_stmt, parse_var_decl_stmt}
 use compiler.frontend.core.parser_stmts.{parse_if_stmt, parse_for_stmt, parse_while_stmt}
@@ -146,6 +149,9 @@ pub struct ParserState:
     par_fixed_array_size: i64
     par_diagnostics_suppressed: bool
     par_diagnostic_emit_count: i64
+    # par_warnings index of the current file's first warning; parse_module_file appends
+    # @allow(primitive_api) files whose positions restart at 1:1 (parser_warn_bracket_generic).
+    par_warnings_file_start: i64
     par_kind_slot: [i64]
     par_text_slot: [text]
     par_line_slot: [i64]
@@ -165,6 +171,7 @@ fn parser_state_fresh() -> ParserState:
         par_fixed_array_size: -1,
         par_diagnostics_suppressed: false,
         par_diagnostic_emit_count: 0,
+        par_warnings_file_start: 0,
         par_kind_slot: [0],
         par_text_slot: [""],
         par_line_slot: [0],
@@ -430,6 +437,7 @@ fn parser_init_with_path(source: text, path: text):
     par_state.par_errors = []
     par_state.par_error_records = []
     par_state.par_warnings = []
+    par_state.par_warnings_file_start = 0
     par_state.par_struct_names = []
     if par_state.par_kind_slot == nil:
         par_state.par_kind_slot = [0]
@@ -458,6 +466,7 @@ fn parser_init_with_path(source: text, path: text):
         print "[parser_init_with_path] resetting for path={path}"
     reset_all_pools()
     ast_reset()
+    parser_pattern_depth_reset()
     parser_collection_site_reset()
     parser_generic_constraints_reset()
     # WP-C: reset the `resource` decl registry per parse, same reason
@@ -567,6 +576,49 @@ fn parser_match_tok(expected: i64) -> bool:
     parser_advance()
     true
 
+# Common-mistake hint for the error being recorded at the current token, as a
+# " -- hint: ..." suffix, or "". ERROR path only and only for the first error
+# of a parse (later ones are usually cascade noise), so valid input never
+# reaches it and the token hot path pays nothing. The preceding source window
+# gives the previous token and the fn/me parameter-list context; two tokens
+# of lookahead come from a lexer snapshot that is rolled back.
+fn par_common_mistake_hint() -> text:
+    if parser_error_count() > 0:
+        return ""
+    val start = lex_token_start_get()
+    var window_start = start - 4096
+    if window_start < 0:
+        window_start = 0
+    val before = lex_source_slice(window_start, start)
+    val cur_text = par_text_get()
+    val cur_kind = par_mistake_kind_name(par_kind_get(), cur_text)
+    val snap = lex_snapshot_save()
+    val (nums, txt) = parser_tok_save()
+    parser_advance()
+    val next_text = par_text_get()
+    val next_kind = par_mistake_kind_name(par_kind_get(), next_text)
+    parser_advance()
+    val after_next_text = par_text_get()
+    lex_snapshot_rollback(snap)
+    parser_tok_restore(nums, txt)
+    common_mistake_error_hint(before, cur_text, cur_kind, next_text, next_kind, after_next_text)
+
+# Token kind in the recovery table's spelling. Keywords other than `self`
+# never read as identifiers, so a valid keyword is not taken for a mistake.
+fn par_mistake_kind_name(kind: i64, lexeme: text) -> text:
+    if kind == TOK_IDENT or kind == TOK_KW_SELF:
+        return "Identifier"
+    if kind == TOK_NEWLINE:
+        return "Newline"
+    if kind == TOK_INDENT:
+        return "Indent"
+    if kind == TOK_DEDENT or kind == TOK_EOF:
+        return "EOF"
+    val mapped = mistake_kind_for_lexeme(lexeme)
+    if mapped == "Identifier":
+        return "Keyword"
+    mapped
+
 fn parser_expect(expected: i64) -> bool:
     if par_kind_get() == expected:
         parser_advance()
@@ -577,19 +629,21 @@ fn parser_expect(expected: i64) -> bool:
     # check_dbs.spl for errors actually raised while parsing an earlier
     # module — see bootstrap stage4 "check_dbs cross-module desync"). Include
     # module_get_path() to match parser_error()'s format below.
-    val msg = "path " + module_get_path() + " line " + int_to_str(par_line_get()) + ":" + int_to_str(par_col_get()) + ": expected " + tok_kind_name(expected) + ", got " + tok_kind_name(par_kind_get()) + " '" + par_text_get() + "'"
+    val hint = par_common_mistake_hint()
+    val msg = "path " + module_get_path() + " line " + int_to_str(par_line_get()) + ":" + int_to_str(par_col_get()) + ": expected " + tok_kind_name(expected) + ", got " + tok_kind_name(par_kind_get()) + " '" + par_text_get() + "'" + hint
     if not par_state.par_diagnostics_suppressed:
         print "[parser_error] {msg}"
         par_state.par_diagnostic_emit_count = par_state.par_diagnostic_emit_count + 1
     par_had_error_set(true)
     par_had_error_mirror_set()
     par_record_error(msg)
-    val short_msg = "expected " + tok_kind_name(expected) + ", got " + tok_kind_name(par_kind_get()) + " '" + par_text_get() + "'"
+    val short_msg = "expected " + tok_kind_name(expected) + ", got " + tok_kind_name(par_kind_get()) + " '" + par_text_get() + "'" + hint
     par_record_error_at(par_line_get(), par_col_get(), par_text_get().byte_len(), short_msg, tok_kind_name(expected), tok_kind_name(par_kind_get()))
     par_first_error_mirror_set(par_line_get(), par_col_get(), short_msg)
     false
 
-pub fn parser_error(msg: text):
+pub fn parser_error(reason: text):
+    val msg = reason + par_common_mistake_hint()
     val full = "line " + int_to_str(par_line_get()) + ":" + int_to_str(par_col_get()) + ": " + msg
     if not par_state.par_diagnostics_suppressed:
         print "[parser_error] {full}"
@@ -705,6 +759,27 @@ pub fn parser_warn(msg: text):
     if frontend_compiler_trace_enabled():
         print "[parser_warning] {full}"
 
+# Legacy `[T]` generics are still accepted and reported as deprecated, with the
+# Rust seed's text (parser_helpers.rs / parser_types.rs). `what` is "generic
+# parameters" for a declaration list, "type parameters" for type arguments;
+# `name` is the applied type ("" for a declaration list). A position is
+# reported once, keyed on line:col (not the text): the impl header re-reads its
+# trait as `a.Conv` where the first read named it `Conv`.
+pub fn parser_warn_bracket_generic(what: text, name: text):
+    val hint = if name == "": "Use angle brackets <...> instead of [...]" else: "Use angle brackets: " + name + "<...> instead of " + name + "[...]"
+    val msg = "Deprecated syntax for " + what + ". " + hint + ". Run `simple migrate --fix-generics` to automatically update your code"
+    val at = "line " + int_to_str(par_line_get()) + ":" + int_to_str(par_col_get()) + ": Deprecated syntax for "
+    # Scan only this file's warnings: parse_module_file appends a file whose
+    # positions restart at 1:1, so an earlier file's warning at the same
+    # line:col must not suppress this one.
+    val ws = parser_warnings_get()
+    var i = par_state.par_warnings_file_start
+    while i < ws.len():
+        if ws[i].starts_with(at):
+            return
+        i = i + 1
+    parser_warn(msg)
+
 fn parser_path_is_script(path: text) -> bool:
     val p = path ?? ""
     if p == "":
@@ -724,7 +799,7 @@ fn parser_warn_print_if_needed():
         return
     parser_warn("LOG001: use log() instead of print() in non-script code")
 
-fn parser_warnings_get() -> [text]:
+pub fn parser_warnings_get() -> [text]:
     if par_state.par_warnings == nil:
         return []
     par_state.par_warnings
@@ -737,6 +812,30 @@ fn parser_warnings_clear():
             par_state.par_warnings = []
         else:
             par_state.par_warnings.clear()
+        par_state.par_warnings_file_start = 0
+
+# Number of warnings recorded so far (a mark for parser_drop_type_param_warnings_since).
+# Parser-internal warning index, not a domain value.
+@allow(primitive_api)
+pub fn parser_warning_mark() -> i64:
+    parser_warnings_get().len()
+
+# Drop `[T]` type-parameter deprecations recorded since `mark`. Call-position
+# type args never carry that warning: the comparison chain `a < xs[i] > (c)`
+# lands there and HIR rejects explicit type args on a value with the chain
+# hint (Fable ruling 2026-12-11 item 1).
+@allow(primitive_api)
+pub fn parser_drop_type_param_warnings_since(mark: i64):
+    val ws = parser_warnings_get()
+    if ws.len() <= mark:
+        return
+    var kept: [text] = []
+    var i = 0
+    while i < ws.len():
+        if i < mark or not ws[i].contains(": Deprecated syntax for type parameters."):
+            kept.push(ws[i])
+        i = i + 1
+    par_state.par_warnings = kept
 
 # ===== Skip Newlines =====
 
@@ -1117,6 +1216,8 @@ fn parser_parse_type_impl(allow_spaced_generics: bool) -> i64:
         val has_square_generic: bool = kind == TOK_LBRACKET
         val has_generic: bool = has_lt or has_lt_gen or has_square_generic
         if has_generic:
+            if has_square_generic:
+                parser_warn_bracket_generic("type parameters", type_name)
             parser_advance()
             val inner_type = parser_parse_type()
             # Handle multi-param generics: Dict<K, V>, Result<T, E>
@@ -1508,6 +1609,10 @@ fn _parse_module_with_diagnostics(source: text, path: text, suppress_diagnostics
     # makes parse_module_silent_checked reliable for statement-local errors
     # such as the explicit `val match` rejection.
     val parse_failed = par_had_error_get() or par_had_error_mirror_get()
+    # Fable ruling 2026-12-11 item 2: a non-silent parse reports its own
+    # warnings (entry package only, capped; see parser_warning_report.spl).
+    if not suppress_diagnostics:
+        parser_warning_report_file(path, parser_warnings_get())
     parser_diagnostics_suppressed_set(saved_diagnostics_suppressed)
     frontend_trace_suppression_set(saved_trace_suppressed)
     frontend_compiler_trace_scope_exit(saved_compiler_trace_scope)
@@ -1543,6 +1648,7 @@ fn parse_module_file(source: text, path: text):
         par_state.par_error_records = []
     if par_state.par_warnings == nil:
         par_state.par_warnings = []
+    par_state.par_warnings_file_start = par_state.par_warnings.len()
     if par_state.par_struct_names == nil:
         par_state.par_struct_names = []
     par_state.par_had_error = false
@@ -1609,7 +1715,7 @@ export parser_error_at
 export parser_first_error_get
 export parser_initialization_generation_v1, parser_promote_transient_owners
 export parser_tok_save, parser_tok_restore
-export parser_path_is_script, parser_warn_print_if_needed
+export parser_path_is_script, parser_warn_print_if_needed, parser_warn_bracket_generic
 export par_prof_enabled
 export rt_is_debug_mode_enabled
 export parse_module_body
@@ -1687,6 +1793,7 @@ pub fn flat_parser_state_dump() -> text:
     parts = parts.push(flat_pool_enc_text(par_state.par_struct_names))
     parts = parts.push(flat_pool_enc_text(par_state.par_text_slot))
     parts = parts.push(flat_pool_enc_text(par_state.par_warnings))
+    parts = parts.push(flat_pool_enc_scalar_i64(par_state.par_warnings_file_start))
     parts.join("")
 
 # Returns false when the blob ran short or was malformed; the caller must
@@ -1710,6 +1817,7 @@ pub fn flat_parser_state_restore(r: FlatPoolReader) -> bool:
     par_state.par_struct_names = flat_pool_dec_text(r)
     par_state.par_text_slot = flat_pool_dec_text(r)
     par_state.par_warnings = flat_pool_dec_text(r)
+    par_state.par_warnings_file_start = flat_pool_dec_scalar_i64(r)
     r.ok
 
 export flat_parser_state_dump, flat_parser_state_restore

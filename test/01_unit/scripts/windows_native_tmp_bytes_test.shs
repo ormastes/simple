@@ -1,0 +1,61 @@
+#!/bin/sh
+# Read a shell-produced binary fixture with the real Windows-mapped native
+# byte reader. Bridge the array ABI and Windows CRT names on the POSIX host.
+set -eu
+cd "$(dirname "$0")/../../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/利用者 一時"
+printf 'a\000b' >"$work/利用者 一時/blob"
+{
+    cat <<'C'
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define _WIN32 1
+#define RT_TEXT_PATH_MAX 4096
+#define rt_observed_malloc_v1 malloc
+#define RT_FOPEN_READ_SHARED(path) fopen(path, "rb")
+#define _fseeki64 fseeko
+#define _ftelli64 ftello
+#define __int64 int64_t
+#define rt_core_nil() 3
+typedef struct { unsigned char data[3]; } SplArray;
+typedef SplArray RtCoreArray;
+#define rt_array_free free
+#define rt_core_array_ptr(p) (p)
+static SplArray* rt_byte_array_new_len(uint64_t len) {
+    assert(len == 3);
+    return malloc(sizeof(SplArray));
+}
+C
+    cat test/fixtures/runtime/windows_tmp_wide_environment.h
+    sed -n '/^static inline int rt_win_map_tmp(/,/^}/p' src/runtime/platform/runtime_win_long_path.h
+    sed -n '/^static char\* rt_core_text_arg_to_cstr(/,/^}/p; /^static char\* rt_core_path_arg_to_cstr(.* {$/,/^}/p; /^int64_t rt_file_read_bytes(/,/^}/p' src/runtime/runtime_native.c
+    cat <<'C'
+int main(void) {
+    assert(setlocale(LC_CTYPE, ""));
+    const uint8_t path[] = "/tmp/blob.ignored";
+    int64_t value = rt_file_read_bytes(path, 9);
+    assert(value != rt_core_nil() && value != 0);
+    SplArray* array = (SplArray*)(uintptr_t)value;
+    assert(!memcmp(array->data, "a\0b", 3));
+    free(array);
+    assert(rt_file_read_bytes(path, sizeof(path)-1) == rt_core_nil());
+    char long_temp[304] = "C:/";
+    memset(long_temp + 3, 'a', 300);
+    long_temp[303] = 0;
+    assert(setenv("TEST_WIDE_TEMP", long_temp, 1) == 0);
+    char mapped[309];
+    assert(rt_win_map_tmp("/tmp/blob", 9, mapped, sizeof(mapped) - 1) == -1);
+    assert(rt_win_map_tmp("/tmp/blob", 9, mapped, sizeof(mapped)) == 1);
+    assert(!memcmp(mapped, long_temp, 303) && !strcmp(mapped + 303, "/blob"));
+}
+C
+} >"$work/test.c"
+cc -std=c11 -Wall -Wextra -Werror "$work/test.c" -o "$work/test"
+TEMP="$work/??" TEST_WIDE_TEMP="$work/利用者 一時" LC_ALL=C.UTF-8 "$work/test"
+echo 'PASS native Windows /tmp reads shell binary with length-delimited path'

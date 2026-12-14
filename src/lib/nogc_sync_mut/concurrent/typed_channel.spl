@@ -60,11 +60,21 @@ pub class Sender<T>:
             case ChannelSendStatus.UnsupportedTransfer: Err(CheckedSendError.UnsupportedTransfer(value: value))
 
     pub fn send(value: T) -> Result<(), SendError<T>>:
-        match self.try_send_checked(value):
-            case Ok(_): Ok(())
-            case Err(CheckedSendError.Closed(v)): Err(SendError.Closed(value: v))
-            case Err(CheckedSendError.Full(v)): Err(SendError.Closed(value: v))
-            case Err(CheckedSendError.UnsupportedTransfer(v)): Err(SendError.Closed(value: v))
+        # The legacy provider ABI is intentionally independent of checked
+        # dispatch: old providers may support a boolean send but lack atomic
+        # failure-reason reporting. Keep the software capacity gate identical.
+        if self._capacity > 0 and self._inflight_gate != 0:
+            val cur = mutex_lock_gate_handle(self._inflight_gate) ?? 0
+            if cur >= self._capacity:
+                mutex_unlock_gate_handle(self._inflight_gate, cur)
+                return Err(SendError.Closed(value: value))
+            if self._channel.try_send(value):
+                mutex_unlock_gate_handle(self._inflight_gate, cur + 1)
+                return Ok(())
+            mutex_unlock_gate_handle(self._inflight_gate, cur)
+            return Err(SendError.Closed(value: value))
+        if self._channel.try_send(value): Ok(())
+        else: Err(SendError.Closed(value: value))
 
     pub fn try_send(value: T) -> Result<(), SendError<T>>:
         self.send(value)

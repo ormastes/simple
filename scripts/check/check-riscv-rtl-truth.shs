@@ -171,7 +171,22 @@ AWK_PROG="$SCRATCH_DIR/analyze.awk"
 # Step 1: resolve lanes -> file list, printing absent/empty as we go.
 # ---------------------------------------------------------------------------
 
-echo "$LANES" | while IFS= read -r lane; do
+inventory_error() {
+    echo "check-riscv-rtl-truth: nothing was checked reliably ($1)" >&2
+    echo "riscv_rtl_truth_ok=false"
+    exit 2
+}
+
+# The analyzer uses one path per line. Reject ambiguous filenames before
+# converting NUL records so no fragment is treated as a second input file.
+inventory_lines() {
+    tr -d '\n' < "$1" > "$SCRATCH_DIR/no_newlines" &&
+        cmp -s "$1" "$SCRATCH_DIR/no_newlines" &&
+        tr '\000' '\n' < "$1"
+}
+
+printf '%s\n' "$LANES" > "$SCRATCH_DIR/lanes"
+while IFS= read -r lane; do
     [ -n "$lane" ] || continue
     if [ ! -d "$lane" ]; then
         echo "lane=$lane class=absent"
@@ -180,17 +195,19 @@ echo "$LANES" | while IFS= read -r lane; do
         fi
         continue
     fi
-    lane_files=$(find "$lane" -name '*.vhd' | sort)
-    if [ -z "$lane_files" ]; then
+    find "$lane" -name '*.vhd' -print0 > "$SCRATCH_DIR/lane.raw" ||
+        inventory_error "cannot enumerate $lane"
+    inventory_lines "$SCRATCH_DIR/lane.raw" > "$SCRATCH_DIR/lane.paths" ||
+        inventory_error "invalid paths in $lane"
+    if [ ! -s "$SCRATCH_DIR/lane.paths" ]; then
         echo "lane=$lane class=empty"
         if [ -n "$LANE_OVERRIDE" ]; then
             printf '%s\n' "$lane" >> "$SCRATCH_DIR/invalid_lanes"
         fi
         continue
     fi
-    printf '%s\n' "$lane_files" >>"$ALL_FILES"
-done >"$SCRATCH_DIR/lane_report.txt"
-cat "$SCRATCH_DIR/lane_report.txt"
+    sort "$SCRATCH_DIR/lane.paths" >> "$ALL_FILES" || inventory_error "cannot sort $lane"
+done < "$SCRATCH_DIR/lanes"
 
 if [ -s "$SCRATCH_DIR/invalid_lanes" ]; then
     echo "riscv_rtl_truth_ok=false"
@@ -204,7 +221,8 @@ if [ ! -s "$ALL_FILES" ]; then
     echo "riscv_rtl_truth_ok=false"
     exit 2
 fi
-echo "riscv_rtl_truth_checked_files=$(wc -l < "$ALL_FILES" | tr -d ' ')"
+checked_files=$(awk 'END {print NR}' "$ALL_FILES") || inventory_error "cannot count lanes"
+echo "riscv_rtl_truth_checked_files=$checked_files"
 
 # ---------------------------------------------------------------------------
 # Step 2: per-file structural analyzer (single pass, gawk word-boundary
@@ -289,21 +307,30 @@ AWK_EOF
 # $ALL_FILES, i.e. the configured lanes) and does not touch rules 1-3.
 # ---------------------------------------------------------------------------
 
-{
-    cat "$ALL_FILES"
-    git ls-files -z -- '*.vhd' | tr '\0' '\n'
-} | sort -u >"$ENTITY_DEF_FILES"
+git ls-files -z -- '*.vhd' > "$SCRATCH_DIR/tracked.raw" ||
+    inventory_error "cannot enumerate tracked entities"
+inventory_lines "$SCRATCH_DIR/tracked.raw" > "$SCRATCH_DIR/tracked.paths" ||
+    inventory_error "invalid tracked paths"
+sort -u "$ALL_FILES" "$SCRATCH_DIR/tracked.paths" > "$ENTITY_DEF_FILES" ||
+    inventory_error "cannot sort entity inventory"
+
+# No matches is normal for a package or a leaf entity. A read error is not.
+extract_matches() {
+    sed -E 's/--.*//' "$1" > "$SCRATCH_DIR/stripped" || return 1
+    rg -oNI -i "$2" < "$SCRATCH_DIR/stripped" > "$SCRATCH_DIR/matches" || [ "$?" -eq 1 ]
+}
+
+extract_entities() {
+    extract_matches "$1" '^[[:space:]]*entity[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+is' || return 1
+    sed -E 's/^[[:space:]]*[Ee][Nn][Tt][Ii][Tt][Yy][[:space:]]+//; s/[[:space:]]+[Ii][Ss].*$//' "$SCRATCH_DIR/matches"
+}
 
 : >"$ENTITY_DEFS"
 while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    [ -f "$f" ] || continue
-    sed -E 's/--.*//' "$f" \
-        | rg -oNI -i '^[[:space:]]*entity[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+is' 2>/dev/null \
-        | sed -E 's/^[Ee][Nn][Tt][Ii][Tt][Yy][[:space:]]+//; s/[[:space:]]+[Ii][Ss].*$//' \
-        >>"$ENTITY_DEFS"
+    [ -f "$f" ] || inventory_error "missing entity source $f"
+    extract_entities "$f" >> "$ENTITY_DEFS" || inventory_error "cannot read entity definitions in $f"
 done <"$ENTITY_DEF_FILES"
-sort -u "$ENTITY_DEFS" -o "$ENTITY_DEFS"
+sort -u "$ENTITY_DEFS" -o "$ENTITY_DEFS" || inventory_error "cannot sort entity definitions"
 
 # ---------------------------------------------------------------------------
 # Step 4: entity-name -> decode-evidence map. A generated backend emits one
@@ -321,12 +348,11 @@ ENTITY_DECODE_MAP="$SCRATCH_DIR/entity_decode_map.txt"
 : >"$ENTITY_DECODE_MAP"
 while IFS= read -r f; do
     [ -n "$f" ] || continue
-    stripped_first_entity=$(sed -E 's/--.*//' "$f" \
-        | rg -oNI -i '^[[:space:]]*entity[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+is' 2>/dev/null \
-        | head -n 1 \
-        | sed -E 's/^[Ee][Nn][Tt][Ii][Tt][Yy][[:space:]]+//; s/[[:space:]]+[Ii][Ss].*$//')
+    extract_entities "$f" > "$SCRATCH_DIR/entities" || inventory_error "cannot read entity declarations in $f"
+    stripped_first_entity=$(head -n 1 "$SCRATCH_DIR/entities") || inventory_error "cannot select entity in $f"
     [ -n "$stripped_first_entity" ] || continue
-    file_decode=$(awk -f "$AWK_PROG" "$f" | sed -n 's/^decode_present=//p')
+    awk -f "$AWK_PROG" "$f" > "$SCRATCH_DIR/analysis" || inventory_error "cannot analyze $f"
+    file_decode=$(sed -n 's/^decode_present=//p' "$SCRATCH_DIR/analysis") || inventory_error "cannot extract decode for $f"
     printf '%s\t%s\n' "$stripped_first_entity" "$file_decode" >>"$ENTITY_DECODE_MAP"
 done <"$ALL_FILES"
 
@@ -346,7 +372,7 @@ count_unknown=0
 while IFS= read -r f; do
     [ -n "$f" ] || continue
 
-    analysis=$(awk -f "$AWK_PROG" "$f")
+    analysis=$(awk -f "$AWK_PROG" "$f") || inventory_error "cannot analyze $f"
     arch_seen=$(printf '%s\n' "$analysis" | sed -n 's/^arch_seen=//p')
     empty_body=$(printf '%s\n' "$analysis" | sed -n 's/^empty_body=//p')
     decode_present=$(printf '%s\n' "$analysis" | sed -n 's/^decode_present=//p')
@@ -388,9 +414,10 @@ while IFS= read -r f; do
 
     # entity references this file instantiates (`label : entity work.NAME`),
     # comment-stripped, shared by rule 3's dependency check and rule 4.
-    refs=$(sed -E 's/--.*//' "$f" \
-        | rg -oNI -i ':[[:space:]]*entity[[:space:]]+work\.[A-Za-z_][A-Za-z0-9_]*' 2>/dev/null \
-        | sed -E 's/^.*[Ww][Oo][Rr][Kk]\.//')
+    extract_matches "$f" ':[[:space:]]*entity[[:space:]]+work\.[A-Za-z_][A-Za-z0-9_]*' ||
+        inventory_error "cannot read entity references in $f"
+    refs=$(sed -E 's/^.*[Ww][Oo][Rr][Kk]\.//' "$SCRATCH_DIR/matches") ||
+        inventory_error "cannot normalize entity references in $f"
 
     # --- rule 1: empty architecture body (all files) ---
     if [ "$arch_seen" != "1" ]; then
@@ -456,4 +483,5 @@ if [ -s "$VIOLATIONS" ]; then
     exit 1
 fi
 
+echo "PASS: checked $checked_files VHDL sources"
 echo "riscv_rtl_truth_ok=true"

@@ -173,3 +173,18 @@ named args only in declared slot order; anything else keeps the
 constructor for ANY enum yet (pending bare-enum-literal RFC); HIR reports
 `unresolved name`. Spec:
 `test/01_unit/compiler/95.interp/generic_enum_construct_spec.spl`.
+
+## 2026-12-09 — the scalar fast path must keep an undeclared return's value
+
+`interpreter_call/core/fast_fn.rs` compiles i64/bool-only bodies (untyped
+params included) into a slot VM. Its return classifier used to map an
+undeclared return type to unit, so `fn f(k): k`, `fn g(a: i64, b): a + b`,
+`fn t(a: i64): a > 3` and `fn r(a: i64): return a * 2` all came back as nil
+on `SIMPLE_EXECUTION_MODE=interpret` while every compiled lane was right;
+f64/text/struct/Optional bodies never enter the fast VM and were unaffected.
+`FastRet::Undeclared` now mirrors `execute_function_body`: the `return` or
+tail value comes back as-is and a body with no value yields unit. Any new
+fast path must classify "no declared type" separately from "declared unit".
+Pinned by `fast_fn_undeclared_*` Rust tests and
+`test/01_unit/compiler/interp_untyped_return_value_spec.spl`. Bug:
+`doc/08_tracking/bug/interp_fast_fn_untyped_return_nil_2026-12-09.md`.

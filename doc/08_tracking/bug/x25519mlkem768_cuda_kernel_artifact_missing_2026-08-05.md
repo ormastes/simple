@@ -1,5 +1,7 @@
 # X25519MLKEM768 CUDA kernel artifact — RESOLVED (physical evidence); a separate interpreter-extern gap now blocks the Simple spec
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Date: 2026-08-05
 Worktree: `/home/ormastes/dev/pub/simple/.claude/worktrees/x25519-paired-timing`
 Campaign: `.spipe/x25519mlkem768_acceleration/state.md`, AC-5 (CUDA lane)

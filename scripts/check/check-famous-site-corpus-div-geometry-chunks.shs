@@ -100,20 +100,52 @@ fail_unavailable() {
         echo "- blur/tolerance used: false"
     } >"$REPORT_PATH"
     cat "$SUMMARY"
-    exit 1
+    echo "ERROR — nothing was checked ($reason)"
+    exit 2
 }
 
 if [ "$SIMPLE_BIN_STATUS" != "pass" ]; then
     fail_unavailable "simple-bin-$SIMPLE_BIN_STATUS"
 fi
-if [ "$CHUNK_SIZE" -le 0 ]; then
-    fail_unavailable "invalid-chunk-size"
-fi
+case "$CHUNK_SIZE" in
+    0*|*[!0-9]*) fail_unavailable "invalid-chunk-size" ;;
+esac
+[ "$CHUNK_SIZE" -le 2147483647 ] || fail_unavailable "invalid-chunk-size"
 
-TOTAL="$(find test/09_baselines/famous_site_corpus -name chrome_metrics.json | wc -l | tr -d ' ')"
-if [ "$TOTAL" = "0" ]; then
-    fail_unavailable "no-corpus-metrics"
-fi
+work=$(mktemp -d) || fail_unavailable "inventory-unavailable"
+trap 'rm -rf "$work"' EXIT
+corpus=test/09_baselines/famous_site_corpus
+find "$corpus" -type f -name chrome_metrics.json -print >"$work/metrics" ||
+    fail_unavailable "corpus-enumeration-failed"
+TOTAL=0
+while IFS= read -r path; do
+    [ -f "$path" ] && [ -s "$path" ] && [ -r "$path" ] || fail_unavailable "unreadable-corpus-metrics"
+    TOTAL=$((TOTAL + 1))
+done <"$work/metrics"
+[ "$TOTAL" -gt 0 ] || fail_unavailable "no-corpus-metrics"
+LC_ALL=C sort "$work/metrics" >"$work/expected" || fail_unavailable "inventory-sort-failed"
+: >"$work/observed"
+
+# Match the producer's exact SDN summary, then retain each matched sample
+# for a whole-corpus comparison. A zero exit or a stale report is insufficient.
+check_chunk() {
+    [ -s "$chunk_report" ] || return 1
+    awk '/^status=/ { n++; if ($0 != "status=pass") bad=1 } END { exit (bad || n != 1) }' "$chunk_log" || return 1
+    awk -v dir="$corpus" -v start="$offset" -v size="$limit" -v w="$WIDTH" -v h="$HEIGHT" '
+        BEGIN {
+            expected = "  summary: (offset: " start " selected: " size " matched: " size \
+                " mismatched: 0 missing_metrics: 0 viewport_width: " w " viewport_height: " h ")"
+        }
+        /^  summary:/ { summaries++; if ($0 != expected) bad=1 }
+        /^  \(sample id:/ {
+            if ($0 !~ /^  \(sample id: "[^"\/]+" status: "layout_match"\)$/) { bad=1; next }
+            split($0, fields, "\"")
+            print dir "/" fields[2] "/chrome_metrics.json"
+            samples++
+        }
+        END { exit (bad || summaries != 1 || samples != size) }
+    ' "$chunk_report" >>"$work/observed"
+}
 
 {
     echo "| Offset | Limit | Expected | Status | Chunk report | Log |"
@@ -135,6 +167,7 @@ while [ "$offset" -lt "$TOTAL" ]; do
     chunk_report="$BUILD_DIR/chunk_${offset}_${limit}.sdn"
     chunk_log="$BUILD_DIR/chunk_${offset}_${limit}.log"
 
+    rm -f "$chunk_report"
     set +e
     "$SIMPLE_BIN" run src/app/wm_compare/site_corpus_div_geometry_summary_cli.spl \
         "$offset" "$limit" "$WIDTH" "$HEIGHT" "$chunk_report" "$limit" \
@@ -142,15 +175,9 @@ while [ "$offset" -lt "$TOTAL" ]; do
     code=$?
     set -e
 
-    status="$(sed -n 's/^status=//p' "$chunk_log" | tail -n 1)"
-    if [ "$status" = "" ]; then
-        status=fail
-    fi
-    if [ "$code" -ne 0 ] && [ "$status" = "pass" ]; then
-        status=fail
-    fi
-
-    if [ "$status" = "pass" ]; then
+    status=fail
+    if [ "$code" -eq 0 ] && check_chunk; then
+        status=pass
         pass_count=$((pass_count + 1))
     else
         fail_count=$((fail_count + 1))
@@ -162,6 +189,9 @@ done
 
 overall=pass
 if [ "$fail_count" -ne 0 ]; then
+    overall=fail
+elif ! LC_ALL=C sort "$work/observed" >"$work/actual" || ! cmp -s "$work/expected" "$work/actual"; then
+    echo "geometry sample IDs differ from the metrics inventory" >&2
     overall=fail
 fi
 
@@ -212,4 +242,5 @@ fi
 } >"$REPORT_PATH"
 
 cat "$SUMMARY"
-[ "$overall" = "pass" ]
+[ "$overall" = "pass" ] || { echo "FAIL — geometry evidence incomplete or mismatched"; exit 1; }
+echo "PASS — $TOTAL geometry samples checked in $chunk_count chunks"

@@ -72,3 +72,15 @@ host string search. One-argument behavior is unchanged and missing matches
 normalize to `-1`. Focused behavior and source-owner contracts cover offsets
 before, between, and after matches. Executable self-host verification remains
 pending under the current no-build restriction.
+
+## Self-hosted HIR interpreter (2026-12-11)
+
+On AArch64 Linux, the self-hosted compiler built from `9d27c0e9a354` compiled
+the three-line newline search to a native executable that printed `3`. Running
+the same source with that compiler's `--interpret` option exited 1 with
+`unresolved method call: index_of (receiver kind text)`.
+
+The HIR interpreter's two-argument text dispatch now forwards the evaluated
+integer start to the same byte-offset search used by native code. The
+regression scenarios exercise interior UTF-8 byte offsets, clamping, missing
+matches and existing one-argument text and array behavior.

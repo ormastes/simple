@@ -196,6 +196,50 @@ describe "generic adaptive collections":
         expect(map.contains_key(7)).to_be(false)
         expect(map.len()).to_equal(0)  # oracle: the only key was removed
 
+    it "removes a nil-payload key from each representation after cross-representation switches":
+        # @req REQ-PSC-002
+        # Regression: doc/08_tracking/bug/adaptive_map_nil_payload_key_presence_2026-09-27.md
+        for target in [AdaptiveSetAttribute.Linear, AdaptiveSetAttribute.Hash, AdaptiveSetAttribute.Ordered]:
+            step("Insert a nil-payload key and migrate it through every representation before removing in the target")
+            var map: AdaptiveMap<i64, text?> = AdaptiveMap.new()
+            expect(map.put(7, nil)).to_be(true)
+            for algorithm in [AdaptiveSetAttribute.Linear, AdaptiveSetAttribute.Hash, AdaptiveSetAttribute.Ordered]:
+                map.set_attribute(algorithm)
+                expect(map.contains_key(7)).to_be(true)
+                expect(map.get(7)).to_equal(Some(nil))
+            map.set_attribute(target)
+            val hits_before = map.observation().hits
+            expect(map.contains_key(7)).to_be(true)
+            expect(map.observation().hits).to_equal(hits_before + 1)
+            expect(map.contains_key(8)).to_be(false)
+            step("Remove the nil-payload key in the target representation and verify membership is gone")
+            expect(map.remove(7)).to_equal(Some(nil))
+            expect(map.contains_key(7)).to_be(false)
+            expect(map.get(7)).to_be_nil()
+            expect(map.len()).to_equal(0)  # oracle: the single nil-payload key was removed
+            expect(map.remove(7)).to_be_nil()
+            expect(map.len()).to_equal(0)  # oracle: removing an absent key is a no-op
+
+    it "keeps an auto-promoted nil-payload key present on lookup and removal":
+        # @req REQ-PSC-002
+        # Regression: doc/08_tracking/bug/adaptive_map_nil_payload_key_presence_2026-09-27.md
+        step("Promote an unprofiled-site map to hash storage while holding a nil-payload key")
+        val policy = AdaptiveSetProfile(
+            linear_size_limit: 2, lookup_promotion_count: 2, allow_hash: true
+        )
+        var map: AdaptiveMap<i64, text?> = AdaptiveMap.with_profile(policy)
+        expect(map.put(7, nil)).to_be(true)
+        map.get(7)
+        map.get(7)
+        expect(map.selected_algorithm()).to_equal(AdaptiveSetAlgorithm.Hash)
+        step("Verify contains_key, get and remove treat the nil payload as a present key in hash storage")
+        expect(map.contains_key(7)).to_be(true)
+        expect(map.get(7)).to_equal(Some(nil))
+        expect(map.contains_key(7)).to_be(true)
+        expect(map.remove(7)).to_equal(Some(nil))
+        expect(map.contains_key(7)).to_be(false)
+        expect(map.len()).to_equal(0)  # oracle: the only key was removed from hash storage
+
     it "lets admitted per-site load choose hash for an integer-key set":
         # @req REQ-PSC-003
         step("Build a sited integer-key set and a hot admitted profile for the same site and target")

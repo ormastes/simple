@@ -1,6 +1,10 @@
 # codex-impl
 # Typed environment-access plans. Arbitrary shell commands are intentionally absent.
 
+use std.common.types.{ByteSize}
+
+pub const ENV_ACCESS_GUIDE = "doc/07_guide/language/environment_access_plans.md"
+
 pub enum EnvAccessKind:
     ReadEnv
     HostIdentity
@@ -15,6 +19,28 @@ pub struct EnvAccessInstruction:
     timeout_ms: i64
     max_stdout_bytes: i64
     max_stderr_bytes: i64
+
+pub struct EnvBoundedOutput:
+    stdout: text
+    stderr: text
+    discarded_bytes: ByteSize
+
+fn env_output_prefix(value: text, limit: i64) -> text:
+    if limit <= 0: return ""
+    if value.byte_len() <= limit: return value
+    # Back up from an excluded continuation byte to the scalar start.
+    var end_offset = limit
+    while end_offset > 0:
+        val next_byte = value.byte_at(end_offset)
+        if next_byte < 128 or next_byte >= 192: break
+        end_offset -= 1
+    return value.substring(0, end_offset)
+
+pub fn env_bound_output(stdout: text, stderr: text, instruction: EnvAccessInstruction) -> EnvBoundedOutput:
+    val out = env_output_prefix(stdout, instruction.max_stdout_bytes)
+    val err = env_output_prefix(stderr, instruction.max_stderr_bytes)
+    return EnvBoundedOutput(stdout: out, stderr: err,
+        discarded_bytes: ByteSize(value: stdout.byte_len() - out.byte_len() + stderr.byte_len() - err.byte_len()))
 
 pub enum EnvAccessStatus:
     Executed
@@ -79,12 +105,9 @@ pub struct EnvAccessPlan:
     allowed_tools: [EnvToolIdentity]
     allowed_hardware_probes: [EnvHardwareProbeIdentity]
 
-# Tools are admitted by stable logical ID and a pre-resolved executable path.
-# Executors never search PATH or interpret resource text as a command.
-pub struct EnvToolIdentity:
-    tool_id: text
-    canonical_path: text
-    identity_hash: text
+# EnvToolIdentity lives in the core leaf std.common.env_access.tool_identity
+# (so the rt-base process arena need not import this model); re-exported here.
+export use std.common.env_access.tool_identity.{EnvToolIdentity}
 
 pub struct EnvHardwareProbeIdentity:
     probe_id: text
@@ -105,10 +128,10 @@ fn env_has_control(value: text) -> bool:
     return false
 
 fn env_exact_sha256(value: text) -> bool:
-    if value.len() != 71 or not value.starts_with("sha256:"):
+    if value.byte_len() != 71 or not value.starts_with("sha256:"):
         return false
     var index = 7
-    while index < value.len():
+    while index < value.byte_len():
         val digit = value.substring(index, index + 1)
         if not "0123456789abcdef".contains(digit):
             return false
@@ -126,9 +149,10 @@ fn env_canonical_absolute_path(path: text) -> bool:
 
 pub fn env_canonical_evidence_artifact_path(path: text) -> bool:
     val value = path.trim()
-    if (value == "" or value.len() > 4096 or value.starts_with("/") or
+    if (value != path or value == "" or value.len() > 4096 or value.starts_with("/") or
         value.contains("\\") or value.contains(":") or value.contains("//") or
         value == "." or value == ".." or value.starts_with("./") or
+        value.contains("/./") or value.ends_with("/.") or
         value.starts_with("../") or value.contains("/../") or
         value.ends_with("/..") or value.ends_with("/")):
         return false
@@ -194,7 +218,7 @@ pub fn env_access_instruction_error(instruction: EnvAccessInstruction) -> text:
     for argument in instruction.arguments:
         if env_has_control(argument) or env_text_too_long(argument, 1024):
             return "ENV-E-ARGUMENT"
-        argument_bytes = argument_bytes + argument.len()
+        argument_bytes = argument_bytes + argument.byte_len()
         if argument_bytes > 4096:
             return "ENV-E-ARGUMENT"
     return ""
@@ -293,6 +317,8 @@ pub fn env_access_receipt_error(receipt: EnvAccessReceipt) -> text:
     for artifact_path in receipt.artifact_paths:
         if env_has_control(artifact_path) or env_text_too_long(artifact_path, 4096):
             return "ENV-E-BOUND"
+        if not env_canonical_evidence_artifact_path(artifact_path):
+            return "ENV-E-ARTIFACT-PATH"
     if receipt.status == EnvAccessStatus.Executed:
         if not env_exact_sha256(receipt.stdout_hash) or not env_exact_sha256(receipt.stderr_hash):
             return "ENV-E-RECEIPT-HASH"
@@ -300,7 +326,7 @@ pub fn env_access_receipt_error(receipt: EnvAccessReceipt) -> text:
         receipt.status == EnvAccessStatus.Unsupported or
         receipt.status == EnvAccessStatus.Rejected or
         receipt.status == EnvAccessStatus.TimedOut):
-        if (receipt.reason.trim() == "" or receipt.prerequisite.trim() == ""
+        if (receipt.artifact_paths.len() == 0 or receipt.reason.trim() == "" or receipt.prerequisite.trim() == ""
             or receipt.owner.trim() == "" or receipt.resume_command.trim() == ""):
             return "ENV-B-BLOCKED-INCOMPLETE"
     return ""

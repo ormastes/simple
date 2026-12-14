@@ -29,7 +29,7 @@ env -u SIMPLE_BOOTSTRAP SIMPLE_NO_STUB_FALLBACK=1 <self-hosted-simple> native-bu
 | `option_try_unwrap_ifval_float.spl` | `.?` + `if val` payload unwrap (f64/f32) | source update | **42** | SOURCE FIX / execution pending | raw payload bits reached a numeric cast instead of a bitcast |
 | `option_nullcoalesce_struct.spl` | `??` payload struct field-name provenance (Some side) | see below | **42** | **PASS** | fields misread (both default to index 0) |
 | `option_nullcoalesce_struct_none.spl` | `??` default-expr struct field-name provenance (None side) | see below | **42** | **PASS** | fields misread (both default to index 0) |
-| `enum_f64_payload_precision.spl` | LLVM enum f64 payload-word ABI | — | **30** | SOURCE FIX / execution pending | f64 bits numerically converted |
+| `enum_f64_payload_precision.spl` | LLVM enum f64 payload-word ABI | — | **30** | Stage 2 LLVM verified | f64 bits numerically converted |
 | `struct_array_push_i64_field_tagshift.spl` | struct pushed into an empty-literal `[]`-declared array (i64 fields) | (this fix) | **30** | PASS | SIGSEGV, or a specific 11x rc marking which field/element mismatched |
 | `scalar_spill_loop_intervening_calls.spl` | scalar vals live across call-bearing while loop (spill clobber) | source fix | **42** | pending stage3 (seed run rc=42) | loop-body scalar reads 0 -> rc = count of bad rows |
 | `runtime_lane_value_representation.spl` | enum payload/Option/text identical across runtime.c vs runtime_native.c lanes | n/a | **42** | pending stage3 (seed run rc=42) | wrong area/Option/len sum |
@@ -107,11 +107,11 @@ lowering the present branch. Existing `local_hir_types` provenance carries
 the f64/f32 inner type; no parallel Option representation was added. Rebuilt
 execution is pending.
 
-## SOURCE FIX: `enum_f64_payload_precision.spl`
+## VERIFIED: `enum_f64_payload_precision.spl`
 
 Expected return is **30** on LLVM native-build. The backend bitcasts f64 payloads
 into `rt_enum_new`'s i64 payload word; MIR bitcasts back only when the semantic
 payload type is f64. The interpreter / Cranelift control remains in
 `test/01_unit/compiler/codegen/enum_f64_payload_precision_spec.spl`.
-Current-source incremental execution is pending after the bounded mini build
-reached its time cap.
+Stage 2 LLVM returned **30** on x86_64 Linux (2026-12-13). Exit codes 40, 41,
+and 42 identify a mismatch for 0.1, 2.0, and -0.1 respectively.

@@ -1,4 +1,6 @@
 # Browser DOM Bridge CSS Runtime Blocker - 2026-06-14
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Resolved 2026-11-25 — parser false positive fixed earlier; remaining API drift fixed and gated
 
 - **measured** (2026-11-25, Windows x86_64, tracked `bin/simple.exe`, `SIMPLE_LIB=src ... run --mode=interpreter`):

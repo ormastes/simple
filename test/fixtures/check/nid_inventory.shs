@@ -1,0 +1,70 @@
+#!/bin/sh
+# Exercise selection and argument transport only. No compiler or test suite runs.
+set -eu
+cd "$(dirname "$0")/../../.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/nid-inventory.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+mkdir -p "$work/scripts/check" "$work/bin" "$work/test/01_unit/compiler" "$work/test/01_unit/lib/common"
+guard=scripts/check/check-native-interp-differential.shs
+cp "$guard" "$work/$guard"
+cd "$work"
+export HOST_SHS_LOADED=1
+real_find=$(command -v find)
+export real_find
+cat >bin/find <<'SH'
+#!/bin/sh
+"$real_find" "$@" || exit 2
+[ "$1" != "${FAIL_ROOT:-}" ] || exit 9
+SH
+cat >bin/driver <<'SH'
+#!/bin/sh
+case "$1:$2" in
+    run:src/app/test/native_interp_differential.spl)
+        case " $* " in *" --selftest "*) echo "FAIL build-failed truthiness"; exit 1 ;; esac
+        echo "driver reached" > reported
+        exit 0 ;;
+    run:*) if [ "${READ_STDIN:-}" = 1 ]; then cat > driver.input; fi; printf '%s\n' "$2" >> interp ;;
+    native-build:*)
+        while [ "$1" != --entry ]; do shift; done
+        printf '%s\n' "$2" >> native
+        exit 1 ;;
+esac
+SH
+chmod +x bin/*
+export PATH="$work/bin:$PATH"
+lib='test/01_unit/lib/common/sample with spaces_spec.spl'
+compiler=test/01_unit/compiler/plain_spec.spl
+awk 'BEGIN { for (i=0;i<25;i++) print "pass" }' > "$lib"
+cp "$lib" "$compiler"
+printf '%s\n%s\n' "$lib" "$compiler" > expected
+count=0
+check_inventory() {
+    want=$1; shift
+    rm -f interp native reported
+    rc=0
+    sh "$guard" --seed "$work/bin/driver" --out-dir out "$@" >result 2>&1 || rc=$?
+    if [ "$rc" != "$want" ]; then cat result >&2; exit 1; fi
+    if [ "$want" = 0 ]; then
+        test -f reported
+        cmp expected interp
+        cmp expected native
+        cut -f1 out/manifest.tsv > paths
+        cmp expected paths
+    else
+        grep -q 'nothing was checked' result
+        test ! -e reported
+    fi
+    count=$((count+1))
+}
+FAIL_ROOT=test/01_unit/compiler check_inventory 2
+NID_STRIDE_LIB=1 NID_STRIDE_COMPILER=1 check_inventory 0
+printf '# comment\n\n%s\n%s' "$lib" "$compiler" > explicit
+check_inventory 0 --specs-file explicit
+READ_STDIN=1 check_inventory 0 --specs-file explicit
+test -f driver.input && test ! -s driver.input || exit 1
+printf '%s\n%s\n' "$lib" absent_spec.spl > explicit
+check_inventory 2 --specs-file explicit
+rm "$compiler"
+check_inventory 2
+echo "PASS — $count differential inventory cases checked"

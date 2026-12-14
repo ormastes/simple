@@ -12,19 +12,19 @@
 #   - test_executor_composite.spl: composite/baremetal/remote/QEMU platform execution
 #   - test_runner_execute.spl (this file): core execution modes (interpreter, SMF, native, safe)
 
-use std.test_runner.test_runner_types.{TestFileResult, TestOptions}
-export use std.nogc_sync_mut.test_runner.resource_policy.{safe_mode_caps}
+use app.test_runner.nogc_async_mut.test_runner_types.{TestFileResult, TestOptions}
+export use app.test_runner.nogc_sync_mut.resource_policy.{safe_mode_caps}
 use compiler.frontend.core.source_facts.{simple_code_lines, simple_string_continuation_lines}
-use std.test_runner.test_runner_files.{strip_ansi, read_file_content}
-use std.test_runner.test_runner_execute.{compile_failure_message_v1}
-use std.test_runner.test_runner_fork.{run_test_file_fork}
+use app.test_runner.nogc_async_mut.test_runner_files.{strip_ansi, read_file_content}
+use app.test_runner.nogc_async_mut.test_runner_execute.{compile_failure_message_v1}
+use app.test_runner.nogc_async_mut.test_runner_fork.{run_test_file_fork}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, file_delete}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.process_ops.{process_run_timeout, process_run_with_limits, ProcessResult}
 
 # Import from split-out files (same directory, but need use for re-export)
-use std.test_runner.test_executor_parsing.{
+use app.test_runner.nogc_async_mut.test_executor_parsing.{
     find_simple_new_binary, find_runtime_lib_dir, find_simple_binary,
     extract_error_message, parse_test_output,
     extract_number_before, extract_number_after_colon,
@@ -34,7 +34,7 @@ use std.test_runner.test_executor_parsing.{
     COVERAGE_BEGIN, COVERAGE_END,
     list_tests_static, extract_static_test_name
 }
-use std.test_runner.test_executor_composite.{
+use app.test_runner.nogc_async_mut.test_executor_composite.{
     run_test_file_composite,
     extract_base_runtime, extract_platform_layer, extract_arch_from_spec,
     run_test_file_baremetal, run_test_file_remote,
@@ -185,19 +185,19 @@ fn spipe_inline_helpers() -> text:
     "    if description == \"\":\n" +
     "        return\n\n" +
     "fn pending(name: text):\n" +
-    "    print \"    {name} ... pending\"\n\n" +
+    "    print \"    \{name\} ... pending\"\n\n" +
     "fn skip(name: text, reason: text):\n" +
-    "    print \"    {name} ... skipped ({reason})\"\n\n" +
+    "    print \"    \{name\} ... skipped (\{reason\})\"\n\n" +
     "fn skip_it(name: text, block: fn()):\n" +
-    "    print \"    {name} ... skipped (compiled-only)\"\n\n" +
+    "    print \"    \{name\} ... skipped (compiled-only)\"\n\n" +
     "fn check(condition: bool):\n" +
     "    expect condition\n\n" +
     "fn check_msg(condition: bool, message: text):\n" +
     "    if not condition:\n" +
-    "        print \"    check failed: {message}\"\n" +
+    "        print \"    check failed: \{message\}\"\n" +
     "    expect condition\n\n" +
     "fn fail_assertion(message: text):\n" +
-    "    print \"    assertion failed: {message}\"\n" +
+    "    print \"    assertion failed: \{message\}\"\n" +
     "    expect false\n\n" +
     "fn fail_test(message: text):\n" +
     "    fail_assertion(message)\n\n" +
@@ -218,15 +218,15 @@ fn spipe_inline_helpers() -> text:
     "fn pending_on(name: text, deps: text, block: fn()):\n" +
     "    it(name, block)\n\n" +
     "fn pending_skip(name: text, deps: text):\n" +
-    "    print \"    {name} ... pending (waiting on: {deps})\"\n" +
+    "    print \"    \{name\} ... pending (waiting on: \{deps\})\"\n" +
     "# === end spipe inline helpers ===\n"
 
 fn spipe_last_index_of(haystack: text, needle: text) -> i64:
-    if needle.len() == 0 or haystack.len() < needle.len():
+    if needle.byte_len() == 0 or haystack.byte_len() < needle.byte_len():
         return -1
-    var idx = haystack.len() - needle.len()
+    var idx = haystack.byte_len() - needle.byte_len()
     while idx >= 0:
-        if haystack.slice(idx, idx + needle.len()) == needle:
+        if haystack.slice(idx, idx + needle.byte_len()) == needle:
             return idx
         idx = idx - 1
     -1
@@ -243,10 +243,10 @@ fn spipe_rewrite_infix_expect_line(line: text) -> text:
         val split_at = trimmed.index_of(needle) ?? -1
         if split_at >= 0:
             val actual = trimmed.substring(7, split_at).trim()
-            val expected = trimmed.substring(split_at + needle.len()).trim()
+            val expected = trimmed.substring(split_at + needle.byte_len()).trim()
             if actual.len() == 0 or expected.len() == 0:
                 return line
-            val indent_len = line.len() - line.trim_start().len()
+            val indent_len = line.byte_len() - line.trim_start().len()
             val indent = line.substring(0, indent_len)
             return indent + "expect(" + actual + ")." + matcher + "(" + expected + ")"
         i = i + 1
@@ -256,7 +256,7 @@ fn spipe_rewrite_method_expect_line(line: text) -> text:
     val trimmed_start = line.trim_start()
     if not trimmed_start.starts_with("expect(") and not trimmed_start.starts_with("expect ("):
         return line
-    val indent_len = line.len() - trimmed_start.len()
+    val indent_len = line.byte_len() - trimmed_start.byte_len()
     val indent = line.substring(0, indent_len)
     val rest_after_expect = trimmed_start.substring(6)
     val after_open_paren = rest_after_expect.trim_start()
@@ -438,7 +438,7 @@ fn preprocess_spipe_file(file_path: text) -> text:
 
         # Import/use statements go before fn main()
         if trimmed.starts_with("import ") or trimmed.starts_with("use "):
-            # Mirror of std.test_runner.test_runner_execute: drop the
+            # Mirror of app.test_runner.nogc_async_mut.test_runner_execute: drop the
             # interpreter-only `std.spec` harness imports, but keep the
             # `std.spec.scenario_governance` library import that the MC/DC
             # coverage wrapper injects and whose dump code depends on.
@@ -553,7 +553,7 @@ fn run_test_file_native(file_path: text, options: TestOptions) -> TestFileResult
         # below reports a REAL pass/fail from the unwrapped source, so it
         # cannot mask a genuine defect.
         # FAIL CLOSED (2026-08-31): see the twin in
-        # src/lib/nogc_sync_mut/test_runner/test_runner_execute.spl. A coverage
+        # src/app/test_runner/nogc_sync_mut/test_runner_execute.spl. A coverage
         # run whose instrumented wrapper will not compile never executed the
         # requested path, so it is an ERROR, not a pass. Opt in explicitly with
         # SIMPLE_COVERAGE_FALLBACK=interpreter to keep the (loud, non-evidence)
@@ -570,9 +570,9 @@ fn run_test_file_native(file_path: text, options: TestOptions) -> TestFileResult
                 mcdc_skip_reason: "coverage-abort: wrapper failed to compile"
             )
         # WIDENED 2026-09-12, mirroring the LIVE twin in
-        # src/lib/nogc_sync_mut/test_runner/test_runner_execute.spl (this app
+        # src/app/test_runner/nogc_sync_mut/test_runner_execute.spl (this app
         # copy is reached by no import; `app.test_runner_new.test_runner_main`
-        # uses `std.test_runner.test_runner_execute`). Requiring
+        # uses `app.test_runner.nogc_async_mut.test_runner_execute`). Requiring
         # `uncompilable_construct` degraded a SOFT "constructs that require the
         # interpreter" failure while a HARD one (`Undefined(...)`,
         # `HIR lowering: Unsupported feature`) fell through and lost every

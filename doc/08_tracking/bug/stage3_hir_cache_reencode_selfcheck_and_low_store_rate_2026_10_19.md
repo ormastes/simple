@@ -1,7 +1,7 @@
 # Stage 3 HIR cache: reencode SELFCHECK failures and almost no stores
 
-- Status: OPEN
-- Date: 2026-10-19
+- Status: VERIFICATION_PENDING
+- Date: 2026-10-19 (updated 2026-12-13)
 - Platform: aarch64-unknown-linux-gnu
 - Affects: Stage 3 resume from an admitted Stage 2 (r8, sha256
   `552150e7...15d8`); defeats "restart from the failed module via cache hits".
@@ -72,3 +72,26 @@ identity, and GNU-target qualification receipt. Investigation should first
 isolate the real schema-module encode/decode operation with this producer and
 retain its exact bytes before proposing a compiler repair. No new build,
 reproduction, test, cache-policy change, or seed fallback accompanied this note.
+
+## Stage I update (2026-12-13) — `verification_pending`
+
+- **Root-cause fix already in `release/1.0.0`**: Commit `4bfbdd605f0`
+  (`src/compiler/20.hir/hir_codec_key_order.spl:284-295`) fixed
+  `hc_order_symbol_id_keys_v1` to push `values[index]` directly instead of
+  binding `val key: SymbolId = values[index]`. Under native codegen the typed
+  local copied the `SymbolId` struct, breaking identity-keyed `Dict<SymbolId, _>`
+  lookups in `generated/hir_codec.spl` (causing silent `codec` refusals for
+  functions and `field=1 expected=<n> got=0` re-encode drift for
+  structs/enums/classes, leaving only 25 declaration-free facades of 771 Stage 3
+  modules).
+- **Seed verification specs (2026-12-13, `win-gnu/bootstrap/simple.exe`)**:
+  - Verify TC: `test/01_unit/compiler/hir/hir_codec_real_module_reencode_spec.spl` — **4/4 PASS** (exercises `hir_codec_roundtrip_selfcheck`, `hir_module_decode_reason`, `hir_module_decode_stable`, and exact re-encode byte equality on real modules `src/lib/common/traceability/schema.spl`, `src/compiler/00.common/driver_core_modes.spl`, `src/lib/common/plugin/iface_id.spl`, and `src/compiler/00.common/driver_core_types.spl`).
+  - Acceptance SSpec: `test/03_system/app/compiler/feature/hir_cache_store_selfcheck_real_modules_spec.spl` — **4/4 PASS** (exercises `hir_cache_selfcheck_blob` and `hir_cache_first_difference` on `schema.spl`, `iface_id.spl`, truncated blobs, and drifted re-encodes); mirrored manual at `doc/06_spec/03_system/app/compiler/feature/hir_cache_store_selfcheck_real_modules_spec.md`.
+- **Why `verification_pending` (not `fixed`)**: Seed interpreter evidence alone
+  cannot verify native C-runtime struct-key identity or native P3->P4 store
+  rates. Closure requires real native build evidence in `TODO-BG4`.
+- **`TODO-BG4` native counters to measure when `New P3` builds `New P4`** (from `src/compiler/80.driver/driver_hir_cache.spl:1222,1525,1539,1708`):
+  1. Final `[hir-cache]` summary line: `hits`, `misses`, `stores`, `refused`, `io_failed`, `reason`, `selfcheck`, `selfchecked`, `selfcheck_failed` — require `selfcheck_failed=0`, `refused=0`, `io_failed=0`, `stores` near full closure (not `25/771`), and `hits > 0` on resume.
+  2. `[hir-cache] SELFCHECK FAILED ... reason=reencode ...` count — require `0`.
+  3. `[hir-cache-store] refused reason=decode ...` and `[hir-cache-store] refused reason=codec ...` counts — require `0` (including `src/lib/common/traceability/schema.spl`).
+  4. `[hir-cache-store] rate attempts=<N> stored=<N> refused=0 io_failed=0` — require `stored == attempts`, `refused=0`, `io_failed=0`.

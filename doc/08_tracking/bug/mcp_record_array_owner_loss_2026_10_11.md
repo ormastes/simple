@@ -1,6 +1,6 @@
 # MCP record-array field and loop element ownership
 
-Status: OPEN. Canonical ID: `mcp_record_array_owner_loss_2026_10_11`.
+Status: CLOSED. Canonical ID: `mcp_record_array_owner_loss_2026_10_11`.
 GitHub: https://github.com/ormastes/simple/issues/3079
 
 Actual failing source: `a51194b96b5f5ce3fa57670bc62a15c2414388bf`.
@@ -59,3 +59,8 @@ array, and unlocated trim errors remain outside this change.
   now 6/6 pass: `bin/simple.exe run test/01_unit/compiler/mir/record_array_owner_provenance_spec.spl`.
 - Remaining: stage3 native build of the MCP sources (`main_lazy_assistant.spl:719,738` etc.) with zero
   I64/non-array for-in diagnostics.
+
+## 2026-12-13 lane4: verified PASS and closed on rc-1.0.0-rc.74 (linux-aarch64)
+- Reproducer spec: `test/01_unit/compiler/mir/record_array_owner_provenance_spec.spl` (6/6 PASS, interpreter).
+- Prevention spec: `test/01_unit/compiler/50.mir/record_array_loop_element_owner_prevention_spec.spl` (4/4 PASS, interpreter) — lowers `test/fixtures/compiler/record_array_owner/{provider,decoy,main}.spl` in both registration orders, checks nested `for table in tables(): for row in table.rows:` and `row.get(...)` retention, and verifies `negative_scalar.spl` still fails with scalar `for-in` rejection.
+- Native LLVM build & execution on `rc-1.0.0-rc.74` (`sha256=ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`): `test/fixtures/compiler/record_array_owner/main.spl` compiled (`build_rc=0`) and ran (`run_rc=0`, stdout: `record_array_owner: PASS`).

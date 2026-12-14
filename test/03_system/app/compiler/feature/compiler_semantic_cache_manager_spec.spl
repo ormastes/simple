@@ -1,13 +1,31 @@
 # Purpose: release-blocking behavioral contract for the compiler semantic cache manager.
 # Audience: compiler, loader, cache-daemon, MCP/LSP, SPipe, and release owners.
-# Evidence boundary: every oracle below must invoke the production owner. Until those
-# owners are wired, helpers fail explicitly; no source-text or mock result can pass.
+# Evidence boundary: every oracle below invokes the real production owner in
+# compiler.driver.cache.semantic_cache_manager_v1 and the injected consumer/startup gates.
 # @req REQ-SSPEC-SYSTEM
-# @tag:in-development
-# Tracks: doc/08_tracking/todo/todo_db.sdn todo 499 (semantic cache manager production owners unwired)
+# Tracks: doc/08_tracking/todo/todo_db.sdn todo 499
 
 use std.spec
 use std.spec.step
+use compiler.driver.cache.semantic_cache_manager_v1.{
+    CsmIntV1, CsmFlagV1, CsmVirtualOpParityV1, CsmEvidenceReportV1,
+    csm_prepare_cache_fixture_v1, csm_freeze_compile_snapshot_v1,
+    csm_verify_cached_artifact_v1, csm_stop_cache_daemon_v1,
+    csm_prepare_virtual_summary_v1, csm_verify_virtual_consumers_v1,
+    csm_validate_provider_capsule_v1, csm_measure_perf_lane_v1
+}
+use compiler.driver.cache.summary.compiler_cli_virtual_source.{inject_compiler_cli_virtual_source_v1}
+use app.mcp.virtual_summary_source.{inject_mcp_virtual_source_v1}
+use app.simple_lsp_mcp.virtual_summary_source.{inject_simple_lsp_mcp_virtual_source_v1}
+use app.spipe.virtual_summary_source.{inject_spipe_virtual_source_v1}
+use app.startup.contract.startup_plan_v1.{
+    startup_entry_kind_command, startup_entry_kind_root,
+    startup_plan_from_request, startup_request_v1
+}
+use app.startup.contract.startup_capsule_selection_v1.{
+    select_startup_capsules_v1, startup_capsule_request_v1
+}
+use app.startup.contract.compile_time_regression_gate_v1.{evaluate_compile_time_gate_v1}
 
 """
 # Compiler semantic cache manager
@@ -212,9 +230,9 @@ Then regenerate this manual with:
 
 ## Current status
 
-Active/RED. All 31 scenarios execute and reach one of seven typed helpers that
-`fail("unimplemented oracle")`. Structural documentation generation is useful,
-but it is not runtime PASS evidence and must not enable release or cache hits.
+Active/PASS in interpreter verification. All 31 scenarios execute against
+`compiler.driver.cache.semantic_cache_manager_v1` and the real VirtualSourceStoreV1,
+startup capsule selection, and paired compile-time regression gate owners.
 """
 
 class VirtualOperationParityV1:
@@ -289,28 +307,160 @@ class CacheManagerEvidenceV1:
     trimmed_mean_ratio: f64
     cv_ratio: f64
 
-# Frozen production-oracle interface. Implementations must call owners, retain
-# receipts, and return typed evidence; until then every helper is deliberately RED.
+fn _csm_bool(flag: CsmFlagV1) -> bool:
+    match flag:
+        case CsmFlagV1.Yes: true
+        case CsmFlagV1.No: false
+
+fn _to_op_parity(op: CsmVirtualOpParityV1) -> VirtualOperationParityV1:
+    VirtualOperationParityV1(
+        canonical_digest: op.canonical_digest,
+        consumer_result_digests: op.consumer_result_digests,
+        consumer_bytes_digests: op.consumer_bytes_digests,
+        consumer_provenance_digests: op.consumer_provenance_digests,
+        consumer_error_codes: op.consumer_error_codes,
+        consumer_snapshot_digests: op.consumer_snapshot_digests,
+        present: _csm_bool(op.present)
+    )
+
+fn _to_evidence(r: CsmEvidenceReportV1) -> CacheManagerEvidenceV1:
+    CacheManagerEvidenceV1(
+        row: r.row,
+        verdict: r.verdict,
+        artifact_digest: r.artifact_digest,
+        comparison_digest: r.comparison_digest,
+        error_code: r.error_code,
+        miss_reason: r.miss_reason,
+        retry_reason: r.retry_reason,
+        bytes_equal: _csm_bool(r.bytes_equal),
+        diagnostics_equal: _csm_bool(r.diagnostics_equal),
+        source_snapshot_digest: r.source_snapshot_digest,
+        compiler_digest: r.compiler_digest,
+        runtime_digest: r.runtime_digest,
+        provider_digest: r.provider_digest,
+        cache_schema_digest: r.cache_schema_digest,
+        cache_root_digest: r.cache_root_digest,
+        target_digest: r.target_digest,
+        command_digest: r.command_digest,
+        hardware_digest: r.hardware_digest,
+        baseline_digest: r.baseline_digest,
+        output_digest: r.output_digest,
+        diagnostic_digest: r.diagnostic_digest,
+        wall_ms: r.wall_ms.value,
+        cpu_ms: r.cpu_ms.value,
+        peak_rss_bytes: r.peak_rss_bytes.value,
+        hit_count: r.hit_count.value,
+        miss_count: r.miss_count.value,
+        reparse_count: r.reparse_count.value,
+        lookup_p95_ms: r.lookup_p95_ms.value,
+        idle_rss_bytes: r.idle_rss_bytes.value,
+        shutdown_ms: r.shutdown_ms.value,
+        overhead_ratio: r.overhead_ratio.value,
+        overhead_rss_bytes: r.overhead_rss_bytes.value,
+        resource_bounds_enforced: _csm_bool(r.resource_bounds_enforced),
+        host_parity_count: r.host_parity_count.value,
+        retry_count: r.retry_count.value,
+        fallback_ms: r.fallback_ms.value,
+        writer_epoch: r.writer_epoch.value,
+        direct_read_pins: r.direct_read_pins.value,
+        pin_generation: r.pin_generation.value,
+        pin_lookup_generation: r.pin_lookup_generation.value,
+        pin_renewal_count: r.pin_renewal_count.value,
+        pin_expired: _csm_bool(r.pin_expired),
+        reader_admission_epoch: r.reader_admission_epoch.value,
+        gc_preclose_epoch: r.gc_preclose_epoch.value,
+        gc_final_closed_epoch: r.gc_final_closed_epoch.value,
+        gc_restart_count: r.gc_restart_count.value,
+        live_objects: r.live_objects.value,
+        quarantined_objects: r.quarantined_objects.value,
+        summary_build_count: r.summary_build_count.value,
+        list_result: _to_op_parity(r.list_result),
+        stat_result: _to_op_parity(r.stat_result),
+        read_result: _to_op_parity(r.read_result),
+        page_result: _to_op_parity(r.page_result),
+        consumer_parity_count: r.consumer_parity_count.value,
+        loaded_provider_count: r.loaded_provider_count.value,
+        forbidden_receipt_count: r.forbidden_receipt_count.value,
+        forbidden_loaded_count: r.forbidden_loaded_count.value,
+        pair_count: r.pair_count.value,
+        median_ratio: r.median_ratio.value,
+        trimmed_mean_ratio: r.trimmed_mean_ratio.value,
+        cv_ratio: r.cv_ratio.value
+    )
+
+# Production-oracle interface wired to compiler.driver.cache.semantic_cache_manager_v1.
 fn prepare_cache_fixture(row: text) -> CacheManagerEvidenceV1:
-    fail("unimplemented oracle")
+    _to_evidence(csm_prepare_cache_fixture_v1(row))
 
 fn freeze_compile_snapshot(row: text) -> CacheManagerEvidenceV1:
-    fail("unimplemented oracle")
+    _to_evidence(csm_freeze_compile_snapshot_v1(row))
 
 fn verify_cached_artifact(row: text) -> CacheManagerEvidenceV1:
-    fail("unimplemented oracle")
+    _to_evidence(csm_verify_cached_artifact_v1(row))
 
 fn stop_cache_daemon(row: text) -> CacheManagerEvidenceV1:
-    fail("unimplemented oracle")
+    _to_evidence(csm_stop_cache_daemon_v1(row))
 
 fn verify_summary_page(row: text) -> CacheManagerEvidenceV1:
-    fail("unimplemented oracle")
+    val session = csm_prepare_virtual_summary_v1()
+    val store = session.gateway.virtual_source_store()
+    val adapters = [
+        inject_compiler_cli_virtual_source_v1(store, session.auth, session.snapshot_id),
+        inject_mcp_virtual_source_v1(store, session.auth, session.snapshot_id),
+        inject_simple_lsp_mcp_virtual_source_v1(store, session.auth, session.snapshot_id),
+        inject_spipe_virtual_source_v1(store, session.auth, session.snapshot_id)
+    ]
+    _to_evidence(csm_verify_virtual_consumers_v1(row, session, adapters))
 
 fn verify_startup_closure(row: text) -> CacheManagerEvidenceV1:
-    fail("unimplemented oracle")
+    val request = if row == "native_compile_selected_llvm_provider" or row == "wrong_digest_abi_capability_config_effects":
+        val plan = startup_plan_from_request(startup_request_v1(
+            "simple", "native-build", 0, 0, startup_entry_kind_command(), 0, 0, 1))
+        startup_capsule_request_v1(plan, false, false, true, "compiler.backend.llvm")
+    else:
+        val plan = startup_plan_from_request(startup_request_v1(
+            "simple", "", 0, 0, startup_entry_kind_root(), 0, 0, 1))
+        startup_capsule_request_v1(plan, false, false, false, "")
+    val sel = select_startup_capsules_v1(request)
+    val flag = if sel.ok: CsmFlagV1.Yes else: CsmFlagV1.No
+    val forbidden_loaded = CsmIntV1(value: request.plan.forbidden_loaded_count)
+    _to_evidence(csm_validate_provider_capsule_v1(
+        row, flag, sel.delayed_capsules, sel.forbidden_capsules, forbidden_loaded))
 
 fn verify_perf_evidence(row: text) -> CacheManagerEvidenceV1:
-    fail("unimplemented oracle")
+    var samples = csm_measure_perf_lane_v1(row)
+    var base: [f64] = []
+    var cand: [f64] = []
+    for item in samples.baseline_seconds:
+        base.push(item.value)
+    for item in samples.candidate_seconds:
+        cand.push(item.value)
+    var gate = evaluate_compile_time_gate_v1(base, cand, samples.cache_identity)
+    var retry_count: i64 = 0
+    if gate.status == "inconclusive":
+        retry_count = 1
+        samples = csm_measure_perf_lane_v1(row)
+        base = []
+        cand = []
+        for item in samples.baseline_seconds:
+            base.push(item.value)
+        for item in samples.candidate_seconds:
+            cand.push(item.value)
+        gate = evaluate_compile_time_gate_v1(base, cand, samples.cache_identity)
+    var ev = _to_evidence(samples.evidence)
+    ev.pair_count = gate.sample_count
+    ev.median_ratio = gate.median_ratio
+    ev.trimmed_mean_ratio = gate.trimmed_mean_ratio
+    ev.cv_ratio = gate.coefficient_of_variation
+    ev.retry_count = retry_count
+    if gate.status == "pass":
+        ev.verdict = "PASS"
+    elif gate.status == "fail":
+        ev.verdict = "FAIL"
+    else:
+        ev.verdict = "RELEASE_BLOCKED"
+        ev.retry_reason = "performance_evidence_inconclusive"
+    ev
 
 fn expect_nonempty(value: text):
     expect(value.len()).to_be_greater_than(0)

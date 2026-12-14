@@ -1,5 +1,3 @@
-use std.common.compress.types.{CompressionError}
-
 fn _lcl_write_u16_be(buf: [u8], value: u16) -> [u8]:
     var result = buf
     result.push(((value >> 8) & 0xFFu16).to_u8())
@@ -16,8 +14,7 @@ fn _lcl_append_bytes(buf: [u8], bytes: [u8]) -> [u8]:
 
 
 
-use std.common.compress.lzma2_range_coder.{_lzma_init_probs, _lzma_pos_specific_offset, _lzma_state_after_literal, _lzma_state_after_match, _lzma_state_after_rep, _lzma_state_after_short_rep, LZMA_TOP_MASK, LZMA_PROBS_TOTAL, LZMA_PROBS_LITERAL_BASE, LZMA_PROBS_IS_MATCH_BASE, LZMA_PROBS_IS_REP_BASE, LZMA_PROBS_IS_REP_G0_BASE, LZMA_PROBS_IS_REP_G1_BASE, LZMA_PROBS_IS_REP_G2_BASE, LZMA_PROBS_IS_REP0_LONG_BASE, LZMA_PROBS_POS_SLOT_BASE, LZMA_PROBS_POS_SPECIFIC_BASE, LZMA_PROBS_LEN_BASE, LZMA_PROBS_REP_LEN_BASE, LZMA_MATCH_MIN_LEN, LZMA_LEN_NUM_LOW_BITS, LZMA_LEN_NUM_LOW_SYMBOLS, LZMA_LEN_NUM_MID_BITS, LZMA_LEN_NUM_MID_SYMBOLS, LZMA_LEN_NUM_HIGH_BITS, LZMA_START_POS_MODEL_INDEX, LZMA_END_POS_MODEL_INDEX, LZMA_NUM_LEN_TO_POS_STATES}
-use std.common.compress.lzma2_chunk_decoder.{_encode_lzma2_uncompressed_payload}
+use std.common.compress.lzma2_range_coder.{_lzma_init_probs, _lzma_pos_specific_offset, _lzma_state_after_literal, _lzma_state_after_match, _lzma_state_after_rep, _lzma_state_after_short_rep, LZMA_TOP_MASK, LZMA_PROBS_TOTAL, LZMA_PROBS_LITERAL_BASE, LZMA_PROBS_IS_MATCH_BASE, LZMA_PROBS_IS_REP_BASE, LZMA_PROBS_IS_REP_G0_BASE, LZMA_PROBS_IS_REP_G1_BASE, LZMA_PROBS_IS_REP_G2_BASE, LZMA_PROBS_IS_REP0_LONG_BASE, LZMA_PROBS_POS_SLOT_BASE, LZMA_PROBS_POS_SPECIFIC_BASE, LZMA_PROBS_POS_ALIGN_BASE, LZMA_PROBS_LEN_BASE, LZMA_PROBS_REP_LEN_BASE, LZMA_MATCH_MIN_LEN, LZMA_LEN_NUM_LOW_BITS, LZMA_LEN_NUM_LOW_SYMBOLS, LZMA_LEN_NUM_MID_BITS, LZMA_LEN_NUM_MID_SYMBOLS, LZMA_LEN_NUM_HIGH_BITS, LZMA_START_POS_MODEL_INDEX, LZMA_END_POS_MODEL_INDEX, LZMA_NUM_LEN_TO_POS_STATES}
 
 class LzmaRangeEncoder:
     low_v: u64
@@ -194,10 +191,20 @@ fn _finish_lzma_range_encoder(enc: LzmaRangeEncoder) -> LzmaRangeEncoder:
         i = i + 1
     out
 
-fn _encode_lzma2_single_byte_run_payload(input: [u8]) -> [u8]?:
+# The range encoder starts fresh on each chunk. These fields carry the
+# LZMA model only when the preceding compressed candidate was emitted.
+struct LzmaEncodedChunk:
+    body: [u8]
+    probs: [u32]
+    state: i64
+    reps: [i64]
+
+fn _lzma_empty_chunk() -> LzmaEncodedChunk:
+    LzmaEncodedChunk(body: [], probs: [], state: 0, reps: [0, 0, 0, 0])
+
+fn _encode_lzma2_single_byte_run_payload(input: [u8], previous: u8) -> LzmaEncodedChunk?:
     if input.len() < 2 or not _all_bytes_same(input):
         return None
-    val fallback = _encode_lzma2_uncompressed_payload(input)
     var probs = _lzma_init_probs(LZMA_PROBS_TOTAL)
     var enc = _lzma_range_encoder_init()
     var state = 0
@@ -206,7 +213,7 @@ fn _encode_lzma2_single_byte_run_payload(input: [u8]) -> [u8]?:
     val first_match = _lzma_encode_bit(enc, probs, LZMA_PROBS_IS_MATCH_BASE, 0)
     enc = first_match.0
     probs = first_match.1
-    val literal_step = _lzma_encode_literal(enc, probs, 0u8, input[0])
+    val literal_step = _lzma_encode_literal(enc, probs, previous, input[0])
     enc = literal_step.0
     probs = literal_step.1
     state = _lzma_state_after_literal(state)
@@ -247,18 +254,7 @@ fn _encode_lzma2_single_byte_run_payload(input: [u8]) -> [u8]?:
         state = _lzma_state_after_rep(state)
 
     val finished = _finish_lzma_range_encoder(enc)
-    if finished.out.len() < 5:
-        return None
-
-    var payload: [u8] = [0xE0u8]
-    payload = _lcl_write_u16_be(payload, (input.len() - 1).to_u16())
-    payload = _lcl_write_u16_be(payload, (finished.out.len() - 1).to_u16())
-    payload.push(0x5Du8)
-    payload = _lcl_append_bytes(payload, finished.out)
-    payload.push(0x00u8)
-    if payload.len() >= fallback.len():
-        return None
-    payload
+    LzmaEncodedChunk(body: finished.out, probs: probs, state: state, reps: [0, 0, 0, 0])
 
 fn _lzma_encode_small_period_distance(enc: LzmaRangeEncoder, probs: [u32], length: i64, distance: i64) -> (LzmaRangeEncoder, [u32])?:
     val pos_slot = _small_periodic_distance_pos_slot(distance)
@@ -279,11 +275,10 @@ fn _lzma_encode_small_period_distance(enc: LzmaRangeEncoder, probs: [u32], lengt
         remainder
     )
 
-fn _encode_lzma2_small_period_payload(input: [u8]) -> [u8]?:
+fn _encode_lzma2_small_period_payload(input: [u8], previous: u8) -> LzmaEncodedChunk?:
     val period = _find_small_period(input)
     if period == nil:
         return None
-    val fallback = _encode_lzma2_uncompressed_payload(input)
     var probs = _lzma_init_probs(LZMA_PROBS_TOTAL)
     var enc = _lzma_range_encoder_init()
     var state = 0
@@ -296,7 +291,7 @@ fn _encode_lzma2_small_period_payload(input: [u8]) -> [u8]?:
         val matched = _lzma_encode_bit(enc, probs, match_idx, 0)
         enc = matched.0
         probs = matched.1
-        val prev_byte = if produced == 0: 0u8 else: input[produced - 1]
+        val prev_byte = if produced == 0: previous else: input[produced - 1]
         val literal_step = _lzma_encode_literal(enc, probs, prev_byte, input[produced])
         enc = literal_step.0
         probs = literal_step.1
@@ -359,20 +354,294 @@ fn _encode_lzma2_small_period_payload(input: [u8]) -> [u8]?:
         state = _lzma_state_after_rep(state)
 
     val finished = _finish_lzma_range_encoder(enc)
-    if finished.out.len() < 5:
-        return None
+    LzmaEncodedChunk(body: finished.out, probs: probs, state: state, reps: [distance, 0, 0, 0])
 
-    var payload: [u8] = [0xE0u8]
-    payload = _lcl_write_u16_be(payload, (input.len() - 1).to_u16())
-    payload = _lcl_write_u16_be(payload, (finished.out.len() - 1).to_u16())
-    payload.push(0x5Du8)
-    payload = _lcl_append_bytes(payload, finished.out)
-    payload.push(0x00u8)
-    if payload.len() >= fallback.len():
-        return None
-    payload
+# --- General LZ encoder -----------------------------------------------------
+# One-byte lazy parse over hash chains of 3-byte prefixes (bounded depth), with
+# rep0..rep3 checks, short reps, plain matches with full distance coding
+# (pos slot / pos-specific / direct + align bits) and matched literals after a
+# match. No optimal parsing; mirrors `_lzma_decode_chunk` for lc=3/lp=0/pb=2.
+val LZ_HASH_SIZE: i64 = 65536
+val LZ_CHAIN_DEPTH: i64 = 24
+val LZ_MATCH_MAX_LEN: i64 = 273
 
-fn _encode_lzma2_payload(input: [u8]) -> [u8]:
-    _encode_lzma2_single_byte_run_payload(input) ??
-        _encode_lzma2_small_period_payload(input) ??
-        _encode_lzma2_uncompressed_payload(input)
+fn _lz_hash3(input: [u8], pos: i64) -> i64:
+    val key = (input[pos].to_i64() << 16) | (input[pos + 1].to_i64() << 8) | input[pos + 2].to_i64()
+    ((key * 2654435761) >> 16) & (LZ_HASH_SIZE - 1)
+
+fn _lz_match_len(input: [u8], src: i64, pos: i64, limit: i64) -> i64:
+    var n = 0
+    while n < limit and input[src + n] == input[pos + n]:
+        n = n + 1
+    n
+
+# A literal followed by a longer match can beat a short match now.
+# Probe only enough bytes to prove a gain and leave the hash chain intact.
+fn _lz_defer_match(input: [u8], pos: i64, length: i64, head: [i64], prev: [i64]) -> bool:
+    val next_pos = pos + 1
+    val needed = length + 2
+    if next_pos + needed > input.len():
+        return false
+    var candidate = head[_lz_hash3(input, next_pos)]
+    var depth = 0
+    while candidate >= 0 and depth < LZ_CHAIN_DEPTH:
+        if input[candidate + needed - 1] == input[next_pos + needed - 1]:
+            if _lz_match_len(input, candidate, next_pos, needed) == needed:
+                return true
+        candidate = prev[candidate]
+        depth = depth + 1
+    false
+
+fn _lz_pos_slot(distance: i64) -> i64:
+    if distance < LZMA_START_POS_MODEL_INDEX:
+        return distance
+    var top = 0
+    var d = distance
+    while d > 1:
+        d = d >> 1
+        top = top + 1
+    (top << 1) + ((distance >> (top - 1)) & 1)
+
+fn _lz_bit(c: (LzmaRangeEncoder, [u32]), idx: i64, bit: i64) -> (LzmaRangeEncoder, [u32]):
+    _lzma_encode_bit(c.0, c.1, idx, bit)
+
+fn _lzma_encode_direct(enc: LzmaRangeEncoder, value: i64, num_bits: i64) -> LzmaRangeEncoder:
+    var out = enc
+    var i = num_bits - 1
+    while i >= 0:
+        out.range_v = out.range_v >> 1u32
+        if ((value >> i) & 1) == 1:
+            out.low_v = out.low_v + out.range_v.to_u64()
+        if (out.range_v & LZMA_TOP_MASK) == 0u32:
+            out.range_v = out.range_v << 8u32
+            out = _lzma_range_encoder_shift_low(out)
+        i = i - 1
+    out
+
+fn _lzma_encode_distance(enc: LzmaRangeEncoder, probs: [u32], length: i64, distance: i64) -> (LzmaRangeEncoder, [u32]):
+    val pos_slot = _lz_pos_slot(distance)
+    val len_to_pos = if length - LZMA_MATCH_MIN_LEN < LZMA_NUM_LEN_TO_POS_STATES: length - LZMA_MATCH_MIN_LEN else: LZMA_NUM_LEN_TO_POS_STATES - 1
+    val c = _lzma_encode_bittree(enc, probs, LZMA_PROBS_POS_SLOT_BASE + len_to_pos * 64, 6, pos_slot)
+    if pos_slot < LZMA_START_POS_MODEL_INDEX:
+        return c
+    val num_direct_bits = (pos_slot >> 1) - 1
+    val remainder = distance - ((2 + (pos_slot & 1)) << num_direct_bits)
+    if pos_slot < LZMA_END_POS_MODEL_INDEX:
+        return _lzma_encode_bittree_reverse(c.0, c.1, LZMA_PROBS_POS_SPECIFIC_BASE + _lzma_pos_specific_offset(pos_slot), num_direct_bits, remainder)
+    val e = _lzma_encode_direct(c.0, remainder >> 4, num_direct_bits - 4)
+    _lzma_encode_bittree_reverse(e, c.1, LZMA_PROBS_POS_ALIGN_BASE, 4, remainder & 15)
+
+fn _lzma_encode_matched_literal(enc: LzmaRangeEncoder, probs: [u32], prev_byte: u8, byte: u8, match_byte: u8) -> (LzmaRangeEncoder, [u32]):
+    val lit_base = LZMA_PROBS_LITERAL_BASE + (prev_byte.to_i64() >> 5) * 0x300
+    var c = (enc, probs)
+    var symbol: i64 = 1
+    var mb = match_byte.to_i64()
+    var diverged = false
+    var bit_idx = 7
+    while bit_idx >= 0:
+        val bit = (byte.to_i64() >> bit_idx) & 1
+        if diverged:
+            c = _lz_bit(c, lit_base + symbol, bit)
+        else:
+            mb = mb << 1
+            val match_bit = (mb >> 8) & 1
+            c = _lz_bit(c, lit_base + ((1 + match_bit) << 8) + symbol, bit)
+            if match_bit != bit:
+                diverged = true
+        symbol = (symbol << 1) + bit
+        bit_idx = bit_idx - 1
+    c
+
+# A full chunk with nearly uniform literal contexts and very few repeated
+# three-byte prefixes is unlikely to recover the range-coder overhead.
+# This only chooses the legal stored representation. Inspect the entire
+# chunk so a random prefix cannot hide a compressible suffix.
+fn _lz_prefer_stored(input: [u8], previous: u8) -> bool:
+    if input.len() != 65536:
+        return false
+    # lc=3 gives eight contexts with 256 symbols each, averaging 32 hits.
+    var counts: [i64] = [0; 2048]
+    var last = previous
+    for byte in input:
+        val index = ((last.to_i64() >> 5) << 8) + byte.to_i64()
+        counts[index] = counts[index] + 1
+        if counts[index] > 64:
+            return false
+        last = byte
+    for count in counts:
+        if count < 8:
+            return false
+    # A repeated region can have a flat histogram. Count matching triples
+    # separately, comparing their bytes to discount hash collisions.
+    var recent: [i64] = [0; LZ_HASH_SIZE]
+    var repeats = 0
+    var pos = 0
+    while pos + 2 < input.len():
+        val bucket = _lz_hash3(input, pos)
+        val prior = recent[bucket] - 1
+        if prior >= 0 and _lz_match_len(input, prior, pos, 3) == 3:
+            repeats = repeats + 1
+            if repeats >= 512:
+                return false
+        recent[bucket] = pos + 1
+        pos = pos + 1
+    true
+
+
+fn _encode_lzma2_lz_payload(input: [u8], previous: u8, source: [u8], start: i64, prior: LzmaEncodedChunk) -> LzmaEncodedChunk?:
+    val n = input.len()
+    if n < 4 or n > 65536:
+        return None
+    if _lz_prefer_stored(input, previous):
+        return None
+    var head: [i64] = []
+    while head.len() < LZ_HASH_SIZE:
+        head.push(-1)
+    var prev: [i64] = []
+    while prev.len() < n:
+        prev.push(-1)
+    val probabilities = if prior.probs.len() == 0: _lzma_init_probs(LZMA_PROBS_TOTAL) else: prior.probs
+    var c = (_lzma_range_encoder_init(), probabilities)
+    var state = prior.state
+    var reps = prior.reps
+    var pos = 0
+    while pos < n:
+        val pos_state = pos & 3
+        val avail = if n - pos > LZ_MATCH_MAX_LEN: LZ_MATCH_MAX_LEN else: n - pos
+        var rep_len = 0
+        var rep_idx = 0
+        var r = 0
+        while r < 4:
+            val src = start + pos - reps[r] - 1
+            if src >= 0:
+                val l = _lz_match_len(source, src, start + pos, avail)
+                if l > rep_len:
+                    rep_len = l
+                    rep_idx = r
+            r = r + 1
+        var main_len = 0
+        var main_dist = 0
+        if avail >= 3:
+            val h = _lz_hash3(input, pos)
+            var cand = head[h]
+            var depth = 0
+            while cand >= 0 and depth < LZ_CHAIN_DEPTH and main_len < avail:
+                if input[cand + main_len] == input[pos + main_len]:
+                    val l = _lz_match_len(input, cand, pos, avail)
+                    if l > main_len:
+                        main_len = l
+                        main_dist = pos - cand - 1
+                cand = prev[cand]
+                depth = depth + 1
+            prev[pos] = head[h]
+            head[h] = pos
+        # Limit lookahead work to short matches. Keeping the current
+        # position in the chain also permits overlapping runs at pos + 1.
+        val best = if rep_len > main_len: rep_len else: main_len
+        if best >= 2 and best < 32 and (rep_len >= 2 or main_len >= 3):
+            if _lz_defer_match(input, pos, best, head, prev):
+                main_len = 0
+                rep_len = 0
+        val match_idx = LZMA_PROBS_IS_MATCH_BASE + state * 16 + pos_state
+        var step = 1
+        if rep_len >= 2 and rep_len + 1 >= main_len:
+            c = _lz_bit(c, match_idx, 1)
+            c = _lz_bit(c, LZMA_PROBS_IS_REP_BASE + state, 1)
+            if rep_idx == 0:
+                c = _lz_bit(c, LZMA_PROBS_IS_REP_G0_BASE + state, 0)
+                c = _lz_bit(c, LZMA_PROBS_IS_REP0_LONG_BASE + state * 16 + pos_state, 1)
+            else:
+                c = _lz_bit(c, LZMA_PROBS_IS_REP_G0_BASE + state, 1)
+                if rep_idx == 1:
+                    c = _lz_bit(c, LZMA_PROBS_IS_REP_G1_BASE + state, 0)
+                else:
+                    c = _lz_bit(c, LZMA_PROBS_IS_REP_G1_BASE + state, 1)
+                    c = _lz_bit(c, LZMA_PROBS_IS_REP_G2_BASE + state, rep_idx - 2)
+                val dist = reps[rep_idx]
+                if rep_idx == 3:
+                    reps[3] = reps[2]
+                if rep_idx >= 2:
+                    reps[2] = reps[1]
+                reps[1] = reps[0]
+                reps[0] = dist
+            c = _lzma_encode_len(c.0, c.1, LZMA_PROBS_REP_LEN_BASE, pos_state, rep_len - LZMA_MATCH_MIN_LEN)
+            state = _lzma_state_after_rep(state)
+            step = rep_len
+        elif main_len >= 3:
+            c = _lz_bit(c, match_idx, 1)
+            c = _lz_bit(c, LZMA_PROBS_IS_REP_BASE + state, 0)
+            c = _lzma_encode_len(c.0, c.1, LZMA_PROBS_LEN_BASE, pos_state, main_len - LZMA_MATCH_MIN_LEN)
+            c = _lzma_encode_distance(c.0, c.1, main_len, main_dist)
+            reps[3] = reps[2]
+            reps[2] = reps[1]
+            reps[1] = reps[0]
+            reps[0] = main_dist
+            state = _lzma_state_after_match(state)
+            step = main_len
+        elif start + pos - reps[0] - 1 >= 0 and input[pos] == source[start + pos - reps[0] - 1]:
+            c = _lz_bit(c, match_idx, 1)
+            c = _lz_bit(c, LZMA_PROBS_IS_REP_BASE + state, 1)
+            c = _lz_bit(c, LZMA_PROBS_IS_REP_G0_BASE + state, 0)
+            c = _lz_bit(c, LZMA_PROBS_IS_REP0_LONG_BASE + state * 16 + pos_state, 0)
+            state = _lzma_state_after_short_rep(state)
+        else:
+            c = _lz_bit(c, match_idx, 0)
+            val prev_byte = if pos == 0: previous else: input[pos - 1]
+            if state < 7:
+                c = _lzma_encode_literal(c.0, c.1, prev_byte, input[pos])
+            else:
+                c = _lzma_encode_matched_literal(c.0, c.1, prev_byte, input[pos], source[start + pos - reps[0] - 1])
+            state = _lzma_state_after_literal(state)
+        # Index the positions covered by a multi-byte match.
+        var k = pos + 1
+        while k < pos + step and k + 2 < n:
+            val hk = _lz_hash3(input, k)
+            prev[k] = head[hk]
+            head[hk] = k
+            k = k + 1
+        pos = pos + step
+
+    val finished = _finish_lzma_range_encoder(c.0)
+    LzmaEncodedChunk(body: finished.out, probs: c.1, state: state, reps: reps)
+
+pub fn _encode_lzma2_payload(input: [u8]) -> [u8]:
+    # Full chunks preserve pb=2 position alignment. Stored bytes keep
+    # dictionary history but force a model reset before compressed data.
+    var prior = _lzma_empty_chunk()
+    var out: [u8] = []
+    var pos = 0
+    var have_props = false
+    while pos < input.len():
+        val size = if input.len() - pos > 65536: 65536 else: input.len() - pos
+        val chunk = if size == input.len(): input else: input.slice(pos, pos + size)
+        val previous = if pos == 0: 0u8 else: input[pos - 1]
+        val carry = prior.body.len() > 0
+        var candidate = _lzma_empty_chunk()
+        if not carry:
+            candidate = _encode_lzma2_single_byte_run_payload(chunk, previous) ??
+                _encode_lzma2_small_period_payload(chunk, previous) ?? _lzma_empty_chunk()
+        if candidate.body.len() == 0:
+            candidate = _encode_lzma2_lz_payload(chunk, previous, input, pos, prior) ?? _lzma_empty_chunk()
+        val body = candidate.body
+        val overhead = if have_props: 5 else: 6
+        if body.len() >= 5 and body.len() + overhead < size + 3:
+            # First compressed chunk after stored data needs properties but
+            # must not discard the existing dictionary (0xc0).
+            val control = if carry: 0x80u8 else: (if pos == 0: 0xE0u8 else: (if have_props: 0xA0u8 else: 0xC0u8))
+            out.push(control)
+            out = _lcl_write_u16_be(out, (size - 1).to_u16())
+            out = _lcl_write_u16_be(out, (body.len() - 1).to_u16())
+            if not have_props:
+                out.push(0x5Du8)
+                have_props = true
+            out = _lcl_append_bytes(out, body)
+            prior = candidate
+        else:
+            prior = _lzma_empty_chunk()
+            val stored = if pos == 0: 0x01u8 else: 0x02u8
+            out.push(stored)
+            out = _lcl_write_u16_be(out, (size - 1).to_u16())
+            out = _lcl_append_bytes(out, chunk)
+        pos = pos + size
+    out.push(0x00u8)
+    out

@@ -58,3 +58,24 @@ records is not split. MIR lowering skips the zero-divisor guard only when the
 divisor's latest definition in the current block is a non-zero `Const` i64
 (`val N = 8`). Spec: `test/01_unit/compiler/mir/int_div_guard_inline_spec.spl`.
 The Rust seed inliner (`codegen/mir_inline.rs`) is separate and unchanged.
+
+## Block-wide accumulators in the alloca transform (2026-12-10)
+
+Do not thread one block-wide array through a by-value helper that pushes to it
+(`acc = collect(acc, inst)` over a whole block). In compiled Simple the helper's
+push copies the whole array and the superseded copies are not released until
+the phase ends: 8*N*N/2 bytes for N pushes. `ssa_cross_block_live_locals` did
+this with every operand use of a block and took the compiler from 0.36 GB to
+2.78 GB on the unrolled SHA-512 loop body of `_pbkdf2_s5_iterate` (16,677 MIR
+instructions). It only shows for a function with at least two blocks and one
+very wide block; straight-line functions return early. Use a fresh list per
+instruction, or push inline. Find such a spike with gdb breakpoints on the pass
+helpers that print `VmRSS`/`VmHWM` (ptrace attach is blocked here, launching
+under gdb is not). Spec:
+`test/01_unit/compiler/mir_opt/ssa_cross_block_live_linear_memory_spec.spl` and
+`ssa_alloca_transform_wide_block_memory_spec.spl`
+(the memory bounds discriminate only when native-built; the seed test lane is
+green on the unfixed source). Bugs:
+`codegen_ssa_cross_block_live_quadratic_memory_2026-12-10` (fixed),
+`native_by_value_array_param_push_copy_retained_2026-12-10` (open, the
+underlying copy retention).

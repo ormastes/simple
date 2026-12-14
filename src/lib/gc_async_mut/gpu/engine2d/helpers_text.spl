@@ -19,6 +19,7 @@ Usage:
 use std.gpu.engine2d.glyph.{glyph_data, glyph_height, glyph_advance}
 use std.gc_async_mut.gpu.engine2d.color.{color_r, color_g, color_b, color_a, rgba, _f32_to_i32}
 use std.common.string_core.{char_from_code}
+use std.nogc_sync_mut.hash_prim.{hash_text}
 
 # ============================================================================
 # Text Blit Payload
@@ -300,13 +301,10 @@ fn text_blit_cache_key(text_val: text, fg: u32, font_size: i32) -> text:
     "{fg}:{font_size}:{text_val}"
 
 fn text_blit_cache_bucket(key: text) -> i64:
-    var h: i64 = 7
-    var i: i64 = 0
-    val n = key.byte_len()
-    while i < n:
-        h = (h * 31 + (key.byte_at(i) as i64)) % 1000003
-        i = i + 1
-    h % TEXT_BLIT_CACHE_BUCKETS
+    # The runtime hash is signed. Reduce before normalizing so even
+    # the minimum i64 maps to a valid slot without negation overflow.
+    val slot = hash_text(key) % TEXT_BLIT_CACHE_BUCKETS
+    if slot < 0: slot + TEXT_BLIT_CACHE_BUCKETS else: slot
 
 class TextBlitCache:
     """Bounded cache of rendered transparent text payloads.
@@ -351,15 +349,11 @@ class TextBlitCache:
             self.bucket_hits = self.bucket_hits + 1
             self.hot_slot = bucket_slot
             return self.buffers[bucket_slot]
-        var found: i64 = -1
-        var i: i64 = 0
         val count = self.keys.len()
-        while i < count:
-            self.lookup_scan_count = self.lookup_scan_count + 1
-            if self.keys[i] == key:
-                found = i
-                break
-            i = i + 1
+        val found = self.keys.index_of(key)
+        # Count inspected entries, including the matching slot on a hit.
+        val inspected = if found >= 0: found + 1 else: count
+        self.lookup_scan_count = self.lookup_scan_count + inspected
         if found >= 0:
             self.cache_hits = self.cache_hits + 1
             self.bucket_slots[bucket] = found

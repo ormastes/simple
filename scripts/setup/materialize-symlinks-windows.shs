@@ -299,6 +299,10 @@ case "$git_root" in
     /[a-z]/*) git_root_cmp=$git_root ;;
     *) git_root_cmp=$(msw_native_cmp_path "$git_root") || exit 1 ;;
 esac
+if [ "$git_root_cmp" != "$repo_root_cmp" ]; then
+    repo_root_cmp=$(msw_native_cmp_path "$repo_root") || exit 1
+    git_root_cmp=$(msw_native_cmp_path "$git_root") || exit 1
+fi
 [ "$git_root_cmp" = "$repo_root_cmp" ] || {
     echo "$SELF: repository root does not match Git toplevel" >&2
     exit 1
@@ -672,6 +676,14 @@ using Microsoft.Win32.SafeHandles;
 public static class MaterializerApi {
     static readonly Dictionary<string, byte[]> Blobs = new Dictionary<string, byte[]>(StringComparer.Ordinal);
     static readonly HashSet<string> Tracked = new HashSet<string>(StringComparer.Ordinal);
+    static readonly List<KeyValuePair<string, string>> TrackedLinks = new List<KeyValuePair<string, string>>();
+    static readonly HashSet<string> PolicySet = new HashSet<string>(StringComparer.Ordinal);
+    static readonly Dictionary<string, string> SavedJournal = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    static string SavedJournalPath;
+    static StreamWriter JournalWriter;
+    static readonly char[] InvalidFileNameChars = Path.GetInvalidFileNameChars();
+    static readonly System.Text.RegularExpressions.Regex OidRegex = new System.Text.RegularExpressions.Regex("\\A(?:[0-9a-f]{40}|[0-9a-f]{64})\\z", System.Text.RegularExpressions.RegexOptions.Compiled);
+    static readonly System.Text.RegularExpressions.Regex ReservedNameRegex = new System.Text.RegularExpressions.Regex("\\A(?i:CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])(?:\\.|\\z)", System.Text.RegularExpressions.RegexOptions.Compiled);
     static System.Diagnostics.Process Git;
     static readonly StringBuilder GitError = new StringBuilder();
     static readonly System.Threading.ManualResetEvent GitErrorDone = new System.Threading.ManualResetEvent(false);
@@ -684,6 +696,10 @@ public static class MaterializerApi {
         using (var hash = System.Security.Cryptography.SHA256.Create())
             PolicyHash = BitConverter.ToString(hash.ComputeHash(PolicyBytes)).Replace("-", "").ToLowerInvariant();
         if (PolicyHash != Environment.GetEnvironmentVariable("MATERIALIZER_POLICY_SHA256")) throw new IOException("receipt.policy-digest-mismatch");
+        PolicySet.Clear();
+        foreach (string row in new UTF8Encoding(false, true).GetString(PolicyBytes).Split('\n')) {
+            if (row.Length > 0) PolicySet.Add(row);
+        }
         // Process.StandardInput is built with Console.InputEncoding and sets
         // AutoFlush, whose immediate flush emits that encoding's preamble. The
         // default here is UTF-8 *with* BOM, so git's first read is EF BB BF and
@@ -703,7 +719,11 @@ public static class MaterializerApi {
     // pass visited every tracked entry again and cost ~60s on Windows.
     // Stream only mode-120000 records; no extra full-tree collection is kept.
     public static void IndexTrackedTree(string tree, string linksPath) {
-        using (var links = new StreamWriter(linksPath, false, new UTF8Encoding(false, true))) {
+        TrackedLinks.Clear();
+        StreamWriter links = null;
+        if (!String.IsNullOrEmpty(linksPath))
+            links = new StreamWriter(linksPath, false, new UTF8Encoding(false, true));
+        try {
             foreach (string row in tree.Split('\0')) {
                 if (row.Length == 0) continue;
                 int first = row.IndexOf(' '), second = row.IndexOf(' ', first + 1);
@@ -713,10 +733,14 @@ public static class MaterializerApi {
                 if (row.Substring(0, first) != "120000" ||
                     path.StartsWith("target/", StringComparison.Ordinal) ||
                     path.IndexOf("/target/", StringComparison.Ordinal) >= 0) continue;
-                links.Write(path); links.Write('\0');
-                links.Write(row.Substring(first + 1, second - first - 1)); links.Write('\0');
+                string oid = row.Substring(first + 1, second - first - 1);
+                TrackedLinks.Add(new KeyValuePair<string, string>(path, oid));
+                if (links != null) {
+                    links.Write(path); links.Write('\0');
+                    links.Write(oid); links.Write('\0');
+                }
             }
-        }
+        } finally { if (links != null) links.Dispose(); }
     }
     static void DrainGitError(Stream errorStream) {
         var chunk = new byte[512];
@@ -752,8 +776,8 @@ public static class MaterializerApi {
         if (n == 0) throw GitFailure("git.batch-eof");
         return n;
     }
-    public static void GitBlob(string oid) {
-        if (!System.Text.RegularExpressions.Regex.IsMatch(oid, "\\A(?:[0-9a-f]{40}|[0-9a-f]{64})\\z")) throw new IOException("git.object-id");
+    static byte[] GitBlobBytes(string oid) {
+        if (!OidRegex.IsMatch(oid)) throw new IOException("git.object-id");
         byte[] bytes;
         if (!Blobs.TryGetValue(oid, out bytes)) {
             // Request as raw ASCII: StandardInput's default writer emits a UTF-8
@@ -777,7 +801,10 @@ public static class MaterializerApi {
             GitRead(one, 0, 1); if (one[0] != 10) throw new IOException("git.batch-delimiter");
             Blobs.Add(oid, bytes);
         }
-        File.WriteAllBytes(Environment.GetEnvironmentVariable("MATERIALIZER_BLOB"), bytes);
+        return bytes;
+    }
+    public static void GitBlob(string oid) {
+        File.WriteAllBytes(Environment.GetEnvironmentVariable("MATERIALIZER_BLOB"), GitBlobBytes(oid));
     }
     [StructLayout(LayoutKind.Sequential)] struct Info {
         public uint Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh,
@@ -877,6 +904,9 @@ public static class MaterializerApi {
         } finally { Marshal.FreeHGlobal(name); Marshal.FreeHGlobal(buffer); }
     }
     public static void NormalizeSymlink(string path) {
+        NormalizeSymlinkWithBlob(path, File.ReadAllBytes(Environment.GetEnvironmentVariable("MATERIALIZER_BLOB")));
+    }
+    static void NormalizeSymlinkWithBlob(string path, byte[] blob) {
         var held = new List<SafeFileHandle>();
         try {
             uint pathAttributes = GetFileAttributesW(path);
@@ -904,11 +934,9 @@ public static class MaterializerApi {
                     throw new IOException("symlink.reparse-relative-target");
                 string actual = new UnicodeEncoding(false, false, true).GetString(
                     reparse, 20 + substituteOffset, substituteLength);
-                string expected = new UTF8Encoding(false, true).GetString(
-                    File.ReadAllBytes(Environment.GetEnvironmentVariable("MATERIALIZER_BLOB"))).Replace('/', '\\');
+                string expected = new UTF8Encoding(false, true).GetString(blob).Replace('/', '\\');
                 if (!String.Equals(actual, expected, StringComparison.Ordinal))
                     throw new IOException("symlink.target-differs-from-head");
-                byte[] blob = File.ReadAllBytes(Environment.GetEnvironmentVariable("MATERIALIZER_BLOB"));
                 long position;
                 if ((tag.Attributes & 0x10) != 0) {
                     // Windows keeps the directory object after deleting its
@@ -984,6 +1012,9 @@ public static class MaterializerApi {
     // Retain handles without write/delete sharing through the protected action.
     // Starting at the volume/share root prevents ancestor rename/reparse swaps.
     static SafeFileHandle Parents(string path, bool create, List<SafeFileHandle> held, bool allowChildCreate = false) {
+        return ParentsCore(path, create, held, allowChildCreate, null);
+    }
+    static SafeFileHandle ParentsCore(string path, bool create, List<SafeFileHandle> held, bool allowChildCreate, HashSet<string> seen) {
         string full = Path.GetFullPath(path), root = Path.GetPathRoot(full);
         string parent = Path.GetDirectoryName(full);
         if (String.IsNullOrEmpty(parent)) parent = root;
@@ -994,6 +1025,10 @@ public static class MaterializerApi {
         int n;
         for (n = -1; n < parts.Length; n++) {
             string candidate = n >= 0 ? Path.Combine(current, parts[n]) : current;
+            if (seen != null && !create && !allowChildCreate && seen.Contains(candidate)) {
+                current = candidate;
+                continue;
+            }
             uint attrs = GetFileAttributesW(candidate);
             if (attrs != 0xFFFFFFFFu && (attrs & 0x400u) != 0)
                 throw new IOException("ancestor.reparse:" + candidate);
@@ -1014,6 +1049,7 @@ public static class MaterializerApi {
             if ((t.Attributes & 0x400) != 0) throw new IOException("ancestor.reparse:" + candidate);
             if ((t.Attributes & 0x10) == 0) throw new IOException("ancestor.not-directory:" + candidate);
             Identity(h);
+            if (seen != null) seen.Add(candidate);
             current = candidate;
         }
         // Phase 2 starts at the first missing component under the held prefix.
@@ -1026,6 +1062,7 @@ public static class MaterializerApi {
             if ((t.Attributes & 0x400) != 0) throw new IOException("ancestor.reparse:" + current);
             if ((t.Attributes & 0x10) == 0) throw new IOException("ancestor.not-directory:" + current);
             Identity(h);
+            if (seen != null) seen.Add(current);
         }
         return directParent;
     }
@@ -1088,6 +1125,9 @@ public static class MaterializerApi {
         return "junction";
     }
     public static void Create(string link, string target, bool directory) {
+        CreateWithBlob(link, target, directory, File.ReadAllBytes(Environment.GetEnvironmentVariable("MATERIALIZER_BLOB")));
+    }
+    static void CreateWithBlob(string link, string target, bool directory, byte[] blob) {
         var held = new List<SafeFileHandle>();
         try {
             Parents(link, false, held);
@@ -1101,9 +1141,15 @@ public static class MaterializerApi {
             using (var placeholder = Open(link, true, 0x80010000)) {
                 if ((Tag(placeholder).Attributes & 0x410) != 0) throw new IOException("placeholder.kind");
                 using (var input = new FileStream(placeholder, FileAccess.Read)) {
-                    byte[] blob = File.ReadAllBytes(Environment.GetEnvironmentVariable("MATERIALIZER_BLOB"));
                     if (input.Length != blob.Length) throw new IOException("tampered placeholder bytes");
-                    foreach (byte b in blob) if (input.ReadByte() != b) throw new IOException("tampered placeholder bytes");
+                    byte[] actual = new byte[blob.Length];
+                    int readTotal = 0;
+                    while (readTotal < blob.Length) {
+                        int n = input.Read(actual, readTotal, blob.Length - readTotal);
+                        if (n <= 0) throw new IOException("tampered placeholder bytes");
+                        readTotal += n;
+                    }
+                    for (int i = 0; i < blob.Length; i++) if (actual[i] != blob[i]) throw new IOException("tampered placeholder bytes");
                     if (!SetFileInformationByHandle(placeholder, 4, new byte[] {1,0,0,0}, 4)) throw Error("placeholder.delete-owned");
                 }
             }
@@ -1157,24 +1203,33 @@ public static class MaterializerApi {
     // compare volume + high:low file ID, unsigned decimal byte size and SHA256.
     // Directory size is the handle's size, SHA is '-'; no POSIX stat semantics.
     public static string Metadata(string link, string target) {
+        return MetadataCore(link, target, true);
+    }
+    static string MetadataCore(string link, string target, bool saveToJournal) {
         var held = new List<SafeFileHandle>();
         try {
-            Parents(target, false, held); Parents(link, false, held);
-            held.Add(Open(link, true, 0));
+            Parents(link, false, held);
+            int linkParentCount = held.Count;
+            Parents(target, false, held);
+            var raw = Open(link, true, 0); held.Add(raw);
+            var rawTag = Tag(raw);
             // Read sharing only excludes existing/future writers and deletion,
             // including writes through hardlinks. The stream owns this handle.
             using (var h = Open(target, true, 0x80000000)) {
                 var tag = Tag(h);
                 if ((tag.Attributes & 0x400) != 0) throw new IOException("target.reparse");
                 bool directory = (tag.Attributes & 0x10) != 0;
+                if (directory ? rawTag.Tag != 0xA0000003u : (rawTag.Attributes & 0x400) != 0)
+                    throw new IOException("tag.expected=" + (directory ? "0xA0000003" : "non-reparse") +
+                        ":actual=0x" + rawTag.Tag.ToString("X8"));
+                if (directory) RejectAncestorTarget(h, held, linkParentCount);
                 var before = Identity(h);
                 string path = FinalPath(h);
-                Validate(link, target, directory);
                 // Bind validation to this exact held target, not a later reopen.
                 using (var actual = Open(link, false, 0)) {
                     var i = Identity(actual);
                     if (i.Volume != before.Volume || i.IndexHigh != before.IndexHigh || i.IndexLow != before.IndexLow)
-                        throw new IOException("target.replacement");
+                        throw new IOException("identity.volume-file-id.mismatch");
                 }
                 string sha = "-";
                 FileStream stream = null;
@@ -1189,8 +1244,10 @@ public static class MaterializerApi {
                         before.SizeHigh != after.SizeHigh || before.SizeLow != after.SizeLow ||
                         before.WriteHigh != after.WriteHigh || before.WriteLow != after.WriteLow || path != FinalPath(h))
                         throw new IOException("target.changed-during-capture");
-                    foreach (var ancestor in held) Save(ancestor);
-                    Save(h);
+                    if (saveToJournal) {
+                        foreach (var ancestor in held) Save(ancestor);
+                        Save(h);
+                    }
                     byte[] bytes = new UTF8Encoding(false, true).GetBytes(path);
                     return bytes.Length.ToString() + "|" + BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant() + "|" +
                         before.Volume.ToString() + "|" + before.IndexHigh.ToString() + ":" + before.IndexLow.ToString() + "|" +
@@ -1211,8 +1268,26 @@ public static class MaterializerApi {
         return i.Volume + ":" + i.IndexHigh + ":" + i.IndexLow + ":" + t.Attributes + ":" + t.Tag;
     }
     static void Save(SafeFileHandle h) {
-        File.AppendAllText(Environment.GetEnvironmentVariable("MATERIALIZER_JOURNAL"),
-            Convert.ToBase64String(Encoding.UTF8.GetBytes(FinalPath(h))) + "|" + Fingerprint(h) + "\n");
+        string journalPath = Environment.GetEnvironmentVariable("MATERIALIZER_JOURNAL");
+        if (String.IsNullOrEmpty(journalPath)) return;
+        if (!String.Equals(journalPath, SavedJournalPath, StringComparison.OrdinalIgnoreCase)) {
+            SavedJournal.Clear();
+            SavedJournalPath = journalPath;
+        }
+        string finalPath = FinalPath(h);
+        string fp = Fingerprint(h);
+        string existingFp;
+        if (SavedJournal.TryGetValue(finalPath, out existingFp)) {
+            if (existingFp != fp) throw new IOException("publication.identity-changed");
+            return;
+        }
+        SavedJournal[finalPath] = fp;
+        string line = Convert.ToBase64String(Encoding.UTF8.GetBytes(finalPath)) + "|" + fp + "\n";
+        if (JournalWriter != null) {
+            JournalWriter.Write(line);
+        } else {
+            File.AppendAllText(journalPath, line);
+        }
     }
     public static void ParseMetadata(string path, string kind) {
         string text = new UTF8Encoding(false, true).GetString(File.ReadAllBytes(path));
@@ -1273,7 +1348,9 @@ public static class MaterializerApi {
     }
     static void Reacquire(List<SafeFileHandle> held) {
         string journal = Environment.GetEnvironmentVariable("MATERIALIZER_JOURNAL");
-        if (!File.Exists(journal)) return;
+        if (String.IsNullOrEmpty(journal) || !File.Exists(journal)) return;
+        var seenPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var seenAncestors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string row in File.ReadAllLines(journal)) {
             string[] f = row.Split('|');
             if (f.Length != 2 || String.IsNullOrEmpty(f[0]) || String.IsNullOrEmpty(f[1])) throw new IOException("journal.fields");
@@ -1284,7 +1361,13 @@ public static class MaterializerApi {
             if (fp.Length != 5) throw new IOException("journal.fingerprint");
             foreach (string part in fp) { UInt64 ignored; if (!UInt64.TryParse(part, out ignored)) throw new IOException("journal.fingerprint"); }
             if (String.IsNullOrEmpty(path) || !Path.IsPathRooted(path)) throw new IOException("journal.path");
-            Parents(path, false, held);
+            string prevFp;
+            if (seenPaths.TryGetValue(path, out prevFp)) {
+                if (prevFp != f[1]) throw new IOException("publication.identity-changed");
+                continue;
+            }
+            seenPaths[path] = f[1];
+            ParentsCore(path, false, held, false, seenAncestors);
             var h = Open(path, true, 0); held.Add(h);
             if (Fingerprint(h) != f[1]) throw new IOException("publication.identity-changed");
         }
@@ -1396,7 +1479,7 @@ public static class MaterializerApi {
                     else if (fields["state"] == "already") existingRows++;
                     else throw new IOException("receipt.state");
                     var h = Open(target, true, 0x80000000); held.Add(h);
-                    string actual = Metadata(link, target);
+                    string actual = MetadataCore(link, target, false);
                     string expected = fields["target_resolved_len"] + "|" + fields["target_resolved_hex"] + "|" + fields["target_volume"] + "|" + fields["target_file_id"] + "|" + fields["target_size"] + "|" + fields["target_sha256"];
                     ParseMetadataText(expected, fields["kind"]);
                     if (actual != expected) throw new IOException("publication.metadata-changed");
@@ -1458,6 +1541,347 @@ public static class MaterializerApi {
             }
         } finally { if (policyStream != null) policyStream.Dispose(); foreach (var h in held) h.Dispose(); }
     }
+    static int CompareUtf8Bytes(string a, string b) {
+        byte[] ba = Encoding.UTF8.GetBytes(a), bb = Encoding.UTF8.GetBytes(b);
+        int len = Math.Min(ba.Length, bb.Length);
+        for (int i = 0; i < len; i++) {
+            if (ba[i] != bb[i]) return ba[i] < bb[i] ? -1 : 1;
+        }
+        return ba.Length == bb.Length ? 0 : (ba.Length < bb.Length ? -1 : 1);
+    }
+    static string HexLower(byte[] bytes) {
+        return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
+    }
+    static bool HasControlChar(string s) {
+        for (int i = 0; i < s.Length; i++) if (Char.IsControl(s[i])) return true;
+        return false;
+    }
+    static string ValidateReceiptLexicalWinPath(string posixPath) {
+        if (String.IsNullOrEmpty(posixPath) || posixPath.Length < 4 || posixPath[0] != '/' || posixPath[2] != '/')
+            throw new IOException("receipt.invalid-lexical-path");
+        char drive = posixPath[1];
+        if (!((drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')))
+            throw new IOException("receipt.invalid-lexical-path");
+        if (posixPath.IndexOf('\\') >= 0 || posixPath.IndexOf("//", StringComparison.Ordinal) >= 0 ||
+            posixPath.EndsWith("/", StringComparison.Ordinal) || HasControlChar(posixPath))
+            throw new IOException("receipt.invalid-lexical-path");
+        string rest = posixPath.Substring(3);
+        if (rest.Length == 0 || rest[0] == '/' || rest.IndexOfAny(new char[] { ':', '<', '>', '"', '|', '?', '*' }) >= 0)
+            throw new IOException("receipt.invalid-lexical-path");
+        string[] parts = rest.Split('/');
+        var sb = new StringBuilder(posixPath.Length + 4);
+        sb.Append(Char.ToUpperInvariant(drive)).Append(':');
+        foreach (string part in parts) {
+            if (part.Length == 0 || part == "." || part == ".." || part.EndsWith(".") || part.EndsWith(" ") ||
+                part.IndexOfAny(InvalidFileNameChars) >= 0 || ReservedNameRegex.IsMatch(part))
+                throw new IOException("receipt.invalid-lexical-path");
+            sb.Append('\\').Append(part);
+        }
+        return sb.ToString();
+    }
+    static string ValidateBlobTarget(string path, byte[] blobBytes) {
+        for (int i = 0; i < blobBytes.Length; i++) {
+            byte b = blobBytes[i];
+            if (b < 0x20 || b == 0x7F) throw new IOException("blob.control-byte: " + path);
+        }
+        string targetRel;
+        try { targetRel = new UTF8Encoding(false, true).GetString(blobBytes); }
+        catch { throw new IOException("blob.invalid-encoding-or-path: " + path); }
+        if (HasControlChar(targetRel)) throw new IOException("blob.control-byte: " + path);
+        foreach (string part in targetRel.Split('/')) {
+            if (part == "." || part == "..") continue;
+            if (part.Length == 0 || part.IndexOfAny(InvalidFileNameChars) >= 0 ||
+                part.EndsWith(".") || part.EndsWith(" ") || ReservedNameRegex.IsMatch(part))
+                throw new IOException("blob.invalid-encoding-or-path: " + path);
+        }
+        if (targetRel.Length == 0 || targetRel[0] == '/' ||
+            targetRel.IndexOfAny(new char[] { '\\', '"', ':', '<', '>', '|', '?', '*' }) >= 0)
+            throw new IOException("blob.invalid-path: " + path);
+        if (HasControlChar(path) || path.IndexOfAny(new char[] { '\\', '"', ':', '<', '>', '|', '?', '*' }) >= 0)
+            throw new IOException("link.invalid-path");
+        return targetRel;
+    }
+    static bool TryResolveLexicalTarget(string absLinkPosix, string targetRel, string repoRootPosix, out string targetPosix) {
+        targetPosix = null;
+        if (String.IsNullOrEmpty(targetRel) || HasControlChar(targetRel)) return false;
+        if (targetRel.StartsWith("\\\\", StringComparison.Ordinal) ||
+            (targetRel.Length >= 3 && ((targetRel[0] >= 'A' && targetRel[0] <= 'Z') || (targetRel[0] >= 'a' && targetRel[0] <= 'z')) && targetRel[1] == ':' && targetRel[2] == '\\'))
+            return false;
+        int slash = absLinkPosix.LastIndexOf('/');
+        string linkDir = slash > 0 ? absLinkPosix.Substring(0, slash) : "";
+        var stack = new List<string>();
+        foreach (string part in (linkDir + "/" + targetRel).Split('/')) {
+            if (part.Length == 0 || part == ".") continue;
+            if (part == "..") { if (stack.Count > 0) stack.RemoveAt(stack.Count - 1); }
+            else stack.Add(part);
+        }
+        targetPosix = "/" + String.Join("/", stack.ToArray());
+        if (!targetPosix.StartsWith(repoRootPosix + "/", StringComparison.Ordinal)) return false;
+        if (String.Equals(targetPosix, absLinkPosix, StringComparison.Ordinal)) return false;
+        return true;
+    }
+    static bool FileEqualsBytes(string winPath, byte[] expected) {
+        uint attrs = GetFileAttributesW(winPath);
+        if (attrs == 0xFFFFFFFFu || (attrs & 0x410u) != 0) return false;
+        try {
+            byte[] actual = File.ReadAllBytes(winPath);
+            if (actual.Length != expected.Length) return false;
+            for (int i = 0; i < expected.Length; i++) if (actual[i] != expected[i]) return false;
+            return true;
+        } catch { return false; }
+    }
+    static bool PlaceholderLooksLikeTarget(string winPath) {
+        uint attrs = GetFileAttributesW(winPath);
+        if (attrs == 0xFFFFFFFFu || (attrs & 0x410u) != 0) return false;
+        try {
+            var fi = new FileInfo(winPath);
+            return fi.Length > 0 && fi.Length < 4096;
+        } catch { return false; }
+    }
+    static bool SameFileIdentity(string pathA, string pathB) {
+        try {
+            using (var ha = Open(pathA, true, 0))
+            using (var hb = Open(pathB, true, 0)) {
+                var ia = Identity(ha); var ib = Identity(hb);
+                return ia.Volume == ib.Volume && ia.IndexHigh == ib.IndexHigh && ia.IndexLow == ib.IndexLow;
+            }
+        } catch { return false; }
+    }
+    static void CheckSymlinkMatchesHeadAndIndex(string winLink, string path, string targetRel, string repoRootWin, string headSha) {
+        using (var h = CreateFileW(winLink, 0x00000080u, 7, IntPtr.Zero, 3, 0x02200000u, IntPtr.Zero)) {
+            if (h.IsInvalid) throw Error("cannot read existing symlink: " + path);
+            var tag = Tag(h);
+            if ((tag.Attributes & 0x400) == 0 || tag.Tag != 0xA000000Cu)
+                throw new IOException("cannot read existing symlink: " + path);
+            byte[] reparse = new byte[16384]; int returned;
+            if (!DeviceIoControl(h, 0x000900A8, null, 0, reparse, reparse.Length, out returned, IntPtr.Zero))
+                throw Error("cannot read existing symlink: " + path);
+            if (returned < 20 || BitConverter.ToUInt32(reparse, 0) != 0xA000000Cu)
+                throw new IOException("existing symlink target differs from HEAD: " + path);
+            int dataLength = BitConverter.ToUInt16(reparse, 4);
+            int substituteOffset = BitConverter.ToUInt16(reparse, 8);
+            int substituteLength = BitConverter.ToUInt16(reparse, 10);
+            int flags = BitConverter.ToInt32(reparse, 16);
+            if ((flags & 1) == 0 || (substituteLength & 1) != 0 ||
+                20 + substituteOffset + substituteLength > 8 + dataLength || returned < 8 + dataLength)
+                throw new IOException("existing symlink target differs from HEAD: " + path);
+            string actual = new UnicodeEncoding(false, false, true).GetString(
+                reparse, 20 + substituteOffset, substituteLength);
+            string expected = targetRel.Replace('/', '\\');
+            if (!String.Equals(actual, expected, StringComparison.Ordinal))
+                throw new IOException("existing symlink target differs from HEAD: " + path);
+        }
+        var psi = new System.Diagnostics.ProcessStartInfo("git",
+            "diff --cached --quiet " + headSha + " -- \"" + path + "\"");
+        psi.WorkingDirectory = repoRootWin;
+        psi.UseShellExecute = false; psi.CreateNoWindow = true;
+        using (var p = System.Diagnostics.Process.Start(psi)) {
+            if (!p.WaitForExit(30000)) { try { p.Kill(); } catch { } throw new IOException("index symlink check timeout: " + path); }
+            if (p.ExitCode != 0) throw new IOException("index symlink differs from HEAD: " + path);
+        }
+    }
+    static void EmitRecord(StreamWriter recordsWriter, string path, string targetRel, string meta, string kind, string state) {
+        byte[] pathBytes = Encoding.UTF8.GetBytes(path);
+        byte[] targetBytes = Encoding.UTF8.GetBytes(targetRel);
+        string[] m = meta.Split('|');
+        recordsWriter.Write("path_len="); recordsWriter.Write(pathBytes.Length);
+        recordsWriter.Write("|path_hex="); recordsWriter.Write(HexLower(pathBytes));
+        recordsWriter.Write("|target_len="); recordsWriter.Write(targetBytes.Length);
+        recordsWriter.Write("|target_hex="); recordsWriter.Write(HexLower(targetBytes));
+        recordsWriter.Write("|target_resolved_len="); recordsWriter.Write(m[0]);
+        recordsWriter.Write("|target_resolved_hex="); recordsWriter.Write(m[1]);
+        recordsWriter.Write("|target_volume="); recordsWriter.Write(m[2]);
+        recordsWriter.Write("|target_file_id="); recordsWriter.Write(m[3]);
+        recordsWriter.Write("|target_size="); recordsWriter.Write(m[4]);
+        recordsWriter.Write("|target_sha256="); recordsWriter.Write(m[5]);
+        recordsWriter.Write("|kind="); recordsWriter.Write(kind);
+        recordsWriter.Write("|state="); recordsWriter.Write(state);
+        recordsWriter.Write('\n');
+    }
+    public static string MaterializeAll(bool strictMissing, bool hasReceipt, string recordsPath, string manifestPath) {
+        string repoRootWin = Environment.GetEnvironmentVariable("MATERIALIZER_ROOT");
+        string repoRootPosix = Encoding.UTF8.GetString(Convert.FromBase64String(Environment.GetEnvironmentVariable("MATERIALIZER_ROOT_POSIX_B64")));
+        string headSha = Environment.GetEnvironmentVariable("MATERIALIZER_HEAD");
+        string journalPath = Environment.GetEnvironmentVariable("MATERIALIZER_JOURNAL");
+        string repoRootFinal;
+        using (var rh = Open(repoRootWin, false, 0)) repoRootFinal = FinalPath(rh).TrimEnd('\\') + "\\";
+
+        int trackedCount = 0, created = 0, alreadyOk = 0, skippedPending = 0, pendingUntracked = 0, failed = 0, recordCount = 0;
+        string lastPath = "";
+        var utf8NoBom = new UTF8Encoding(false, true);
+        StreamWriter recordsWriter = null;
+        StreamWriter manifestWriter = null;
+        try {
+            if (hasReceipt) {
+                recordsWriter = new StreamWriter(recordsPath, false, utf8NoBom);
+                recordsWriter.NewLine = "\n";
+            }
+            manifestWriter = new StreamWriter(manifestPath, false, utf8NoBom);
+            manifestWriter.NewLine = "\n";
+            if (!String.IsNullOrEmpty(journalPath)) {
+                JournalWriter = new StreamWriter(journalPath, true, utf8NoBom);
+                JournalWriter.NewLine = "\n";
+            }
+            foreach (var entry in TrackedLinks) {
+                string path = entry.Key, oid = entry.Value;
+                if (String.IsNullOrEmpty(path)) continue;
+                trackedCount++;
+                if (lastPath.Length > 0 && CompareUtf8Bytes(path, lastPath) <= 0)
+                    throw new IOException("tracked symlink paths are not unique and sorted");
+                lastPath = path;
+
+                byte[] blobBytes = GitBlobBytes(oid);
+                string targetRel = ValidateBlobTarget(path, blobBytes);
+                string absLinkPosix = repoRootPosix + "/" + path;
+                string targetPosix;
+                bool targetValid = TryResolveLexicalTarget(absLinkPosix, targetRel, repoRootPosix, out targetPosix);
+                string winLink = Path.Combine(repoRootWin, path.Replace('/', '\\'));
+                string winTarget = null;
+                string targetRelFromRepo = null;
+                if (targetValid) {
+                    targetRelFromRepo = targetPosix.Substring(repoRootPosix.Length + 1);
+                    winTarget = Path.Combine(repoRootWin, targetRelFromRepo.Replace('/', '\\'));
+                    uint probeAttrs = GetFileAttributesW(winTarget);
+                    if (probeAttrs != 0xFFFFFFFFu) {
+                        try {
+                            using (var th = Open(winTarget, false, 0)) {
+                                string tFinal = FinalPath(th);
+                                if (!tFinal.StartsWith(repoRootFinal, StringComparison.OrdinalIgnoreCase)) targetValid = false;
+                            }
+                        } catch {
+                            if ((probeAttrs & 0x400u) == 0) targetValid = false;
+                        }
+                    }
+                }
+                if (!targetValid) {
+                    if (hasReceipt) throw new IOException("external, dangling, or invalid target: " + path + " -> " + targetRel);
+                    if (strictMissing) {
+                        Console.Error.WriteLine("materialize-symlinks-windows: DANGLING or invalid symlink: " + path + " -> " + targetRel);
+                        failed++;
+                    } else {
+                        skippedPending++;
+                    }
+                    continue;
+                }
+                string recLinkWin = hasReceipt ? ValidateReceiptLexicalWinPath(absLinkPosix) : winLink;
+                string recTargetWin = hasReceipt ? ValidateReceiptLexicalWinPath(targetPosix) : winTarget;
+                ProbeTarget(winTarget);
+
+                uint linkAttrs = GetFileAttributesW(winLink);
+                bool linkExists = linkAttrs != 0xFFFFFFFFu;
+                bool linkIsReparse = linkExists && ((linkAttrs & 0x400u) != 0);
+                bool linkIsDir = linkExists && ((linkAttrs & 0x10u) != 0);
+
+                // Already-materialized NTFS junction
+                if (linkIsReparse && linkIsDir) {
+                    uint linkTag;
+                    using (var raw = Open(winLink, true, 0)) linkTag = Tag(raw).Tag;
+                    if (linkTag == 0xA0000003u) {
+                        Validate(winLink, winTarget, true);
+                        alreadyOk++;
+                        manifestWriter.Write("directory\t"); manifestWriter.Write(path); manifestWriter.Write('\n');
+                        if (hasReceipt) {
+                            string meta = MetadataCore(recLinkWin, recTargetWin, true);
+                            ParseMetadataText(meta, "directory");
+                            EmitRecord(recordsWriter, path, targetRel, meta, "directory", "already");
+                            recordCount++;
+                        }
+                        continue;
+                    }
+                }
+
+                // Genuine Windows symlink: verify exact HEAD target + clean index, then normalize to placeholder
+                if (linkIsReparse) {
+                    CheckSymlinkMatchesHeadAndIndex(winLink, path, targetRel, repoRootWin, headSha);
+                    NormalizeSymlinkWithBlob(winLink, blobBytes);
+                    if (!FileEqualsBytes(winLink, blobBytes))
+                        throw new IOException("verified symlink placeholder restore mismatch: " + path);
+                    linkAttrs = GetFileAttributesW(winLink);
+                    linkExists = linkAttrs != 0xFFFFFFFFu;
+                    linkIsReparse = linkExists && ((linkAttrs & 0x400u) != 0);
+                    linkIsDir = linkExists && ((linkAttrs & 0x10u) != 0);
+                }
+
+                uint targetAttrs = GetFileAttributesW(winTarget);
+                bool targetExists = targetAttrs != 0xFFFFFFFFu;
+                if (!targetExists) {
+                    if (!FileEqualsBytes(winLink, blobBytes))
+                        throw new IOException("pending placeholder bytes: " + path);
+                    if (Tracked.Contains(targetRelFromRepo)) {
+                        Console.Error.WriteLine("materialize-symlinks-windows: DANGLING symlink (tracked target missing): " + path + " -> " + targetRel);
+                        if (hasReceipt) throw new IOException("tracked target missing: " + path + " -> " + targetRel);
+                        failed++;
+                    } else {
+                        Console.Error.WriteLine("materialize-symlinks-windows: pending-untracked symlink: " + path + " -> " + targetRel);
+                        if (hasReceipt) {
+                            if (!PolicySet.Contains(path + "\t" + targetRel))
+                                throw new IOException("unexpected pending target: " + path + " -> " + targetRel);
+                            pendingUntracked++;
+                            Pending(recLinkWin, recTargetWin);
+                            EmitRecord(recordsWriter, path, targetRel, "0|-|-|-|-|-", "unknown", "pending-untracked");
+                            recordCount++;
+                        } else {
+                            skippedPending++;
+                        }
+                    }
+                    continue;
+                }
+
+                if (linkExists && linkIsDir) {
+                    Validate(winLink, winTarget, true);
+                    alreadyOk++;
+                    manifestWriter.Write("directory\t"); manifestWriter.Write(path); manifestWriter.Write('\n');
+                    if (hasReceipt) {
+                        string meta = MetadataCore(recLinkWin, recTargetWin, true);
+                        ParseMetadataText(meta, "directory");
+                        EmitRecord(recordsWriter, path, targetRel, meta, "directory", "already");
+                        recordCount++;
+                    }
+                    continue;
+                }
+
+                if (linkExists && !linkIsDir && !linkIsReparse) {
+                    if (SameFileIdentity(winLink, winTarget)) {
+                        Validate(winLink, winTarget, false);
+                        alreadyOk++;
+                        manifestWriter.Write("file\t"); manifestWriter.Write(path); manifestWriter.Write('\n');
+                        if (hasReceipt) {
+                            string meta = MetadataCore(recLinkWin, recTargetWin, true);
+                            ParseMetadataText(meta, "file");
+                            EmitRecord(recordsWriter, path, targetRel, meta, "file", "already");
+                            recordCount++;
+                        }
+                        continue;
+                    }
+                }
+
+                if (!PlaceholderLooksLikeTarget(winLink)) {
+                    if (hasReceipt) throw new IOException("ordinary or tampered link path: " + path);
+                    if (linkExists && !linkIsDir) alreadyOk++;
+                    continue;
+                }
+                if (!FileEqualsBytes(winLink, blobBytes))
+                    throw new IOException("ordinary or tampered placeholder bytes: " + path);
+
+                bool targetIsDir = (targetAttrs & 0x10u) != 0;
+                CreateWithBlob(winLink, winTarget, targetIsDir, blobBytes);
+                created++;
+                string kind = targetIsDir ? "directory" : "file";
+                manifestWriter.Write(kind); manifestWriter.Write('\t'); manifestWriter.Write(path); manifestWriter.Write('\n');
+                if (hasReceipt) {
+                    string meta = MetadataCore(recLinkWin, recTargetWin, true);
+                    ParseMetadataText(meta, kind);
+                    EmitRecord(recordsWriter, path, targetRel, meta, kind, "created");
+                    recordCount++;
+                }
+            }
+        } finally {
+            if (JournalWriter != null) { try { JournalWriter.Flush(); } finally { JournalWriter.Dispose(); JournalWriter = null; } }
+            if (recordsWriter != null) { try { recordsWriter.Flush(); } finally { recordsWriter.Dispose(); } }
+            if (manifestWriter != null) { try { manifestWriter.Flush(); } finally { manifestWriter.Dispose(); } }
+        }
+        return trackedCount + "|" + created + "|" + alreadyOk + "|" + skippedPending + "|" + pendingUntracked + "|" + failed + "|" + recordCount;
+    }
 }
 "@
 [MaterializerApi]::Initialize()
@@ -1495,6 +1919,12 @@ switch ($env:MATERIALIZER_ACTION) {
     "hardlink" { [MaterializerApi]::Create($env:MATERIALIZER_LINK_WIN, $env:MATERIALIZER_TARGET_WIN, $false) }
     "prepare" { [MaterializerApi]::Publish($env:MATERIALIZER_LINK_WIN, $env:MATERIALIZER_TARGET_WIN, $true) }
     "publish" { [MaterializerApi]::Publish($env:MATERIALIZER_LINK_WIN, $env:MATERIALIZER_TARGET_WIN, $false) }
+    "materialize-all" {
+        $f = $env:MATERIALIZER_LINK_WIN.Split([char]124)
+        $p = $env:MATERIALIZER_TARGET_WIN.Split([char]124)
+        if ($f.Length -ne 2 -or $p.Length -ne 2) { throw "materialize-all.args" }
+        $answer = [MaterializerApi]::MaterializeAll(($f[0] -eq "1"), ($f[1] -eq "1"), $p[0], $p[1])
+    }
     default { throw "api.unknown-action" }
 }
     if ($answer.Length) { [Console]::WriteLine("OK|" + $answer) } else { [Console]::WriteLine("OK") }
@@ -1706,187 +2136,23 @@ if [ -n "$receipt_path" ]; then
         materializer_fail "receipt ancestor/destination precondition"
 fi
 
-# The native batch emits the filtered list before READY; startup failure aborts.
-while IFS= read -r -d '' path && IFS= read -r -d '' oid; do
-    [ -n "$path" ] || continue
-    tracked_count=$((tracked_count + 1))
-    if [ -n "$last_path" ]; then
-        LC_ALL=C [ "$path" \> "$last_path" ] ||
-            materializer_fail "tracked symlink paths are not unique and sorted"
-    fi
-    last_path="$path"
-    abs_link="$repo_root/$path"
-    link_dir=${abs_link%/*}
-    native_action gitblob "$oid" "" || materializer_fail "cannot read tracked target: $path"
-    # Fork-free byte inspection: `read -d ''` stops at a NUL, so a second read
-    # that still finds bytes proves a NUL; newlines/control bytes fail the case.
-    target_rel=; twp_more=
-    { IFS= read -r -d '' target_rel; IFS= read -r -N 1 twp_more && twp_more=1; } <"$blob_file"
-    [ -z "$twp_more" ] || materializer_fail "blob.control-byte: $path"
-    case "$target_rel" in *[[:cntrl:]]*) materializer_fail "blob.control-byte: $path" ;; esac
-    twp_v twp_a "$blob_file"
-    native_action blob "$twp_a" "" || materializer_fail "blob.invalid-encoding-or-path: $path"
-    case "$target_rel" in
-        ""|*[\\\":\<\>\|\?\*]*|/*) materializer_fail "blob.invalid-path: $path" ;;
-    esac
-    case "$path" in *[[:cntrl:]]*|*[\\\":\<\>\|\?\*]*) materializer_fail "link.invalid-path" ;; esac
-    validate_target_path "$target_rel" || {
-        [ -n "$receipt_path" ] && materializer_fail "external, dangling, or invalid target: $path -> $target_rel"
-        if [ "$strict_missing" -eq 1 ]; then
-            echo "$SELF: DANGLING or invalid symlink: $path -> $target_rel" >&2
-            failed=$((failed + 1))
-        else
-            skipped_pending=$((skipped_pending + 1))
-        fi
-        continue
-    }
-    twp_v twp_a "$target_abs"
-    native_action target "$twp_a" "" || materializer_fail "target path predicate: $path"
-
-    # MSYS reports NTFS junctions as -L too. Accept an already-materialized
-    # junction through the existing native receipt validator before treating
-    # any other -L path as a Git symlink.
-    if [ -L "$abs_link" ] && [ -d "$abs_link" ] && [ ! -f "$abs_link" ] && validate_materialized_directory; then
-        already_ok=$((already_ok + 1))
-        printf 'directory\t%s\n' "$path" >>"$manifest_tmp" || materializer_fail "cannot record undo manifest entry: $path"
-        record_link "$path" "$target_rel" directory already ||
-            materializer_fail "cannot record directory link: $path"
-        continue
-    fi
-
-    # A Windows checkout may have privilege to materialize Git's mode-120000
-    # entry as a real filesystem symlink. Normalize only an exact HEAD/index
-    # symlink back to Git's placeholder bytes before either the pending-target
-    # or hardlink/junction path. This avoids following a small target file and
-    # mistaking its contents for a placeholder. Exact NUL-terminated
-    # readlink/HEAD comparison and the unchanged index check keep this from
-    # rewriting an ordinary file or a user-retargeted symlink.
-    if [ -L "$abs_link" ]; then
-        readlink -z -- "$abs_link" >"$work_dir/link-target.actual" ||
-            materializer_fail "cannot read existing symlink: $path"
-        printf '%s\0' "$target_rel" >"$work_dir/link-target.expected" ||
-            materializer_fail "cannot record expected symlink target: $path"
-        cmp -s -- "$work_dir/link-target.actual" "$work_dir/link-target.expected" ||
-            materializer_fail "existing symlink target differs from HEAD: $path"
-        git -C "$repo_root" diff --cached --quiet "$head_sha" -- "$path" ||
-            materializer_fail "index symlink differs from HEAD: $path"
-        git -C "$repo_root" diff --cached --quiet "$head_sha" -- "$path" ||
-            materializer_fail "index symlink changed before normalization: $path"
-        twp_v twp_a "$abs_link"
-        native_action normalize-symlink "$twp_a" "" ||
-            materializer_fail "cannot restore verified symlink placeholder: $path"
-        [ ! -L "$abs_link" ] && file_equals_blob "$abs_link" ||
-            materializer_fail "verified symlink placeholder restore mismatch: $path"
-    fi
-
-    if [ ! -e "$target_abs" ]; then
-        file_equals_blob "$abs_link" || materializer_fail "pending placeholder bytes: $path"
-        if target_is_tracked "$target_abs"; then
-            echo "$SELF: DANGLING symlink (tracked target missing): $path -> $target_rel" >&2
-            [ -n "$receipt_path" ] && materializer_fail "tracked target missing: $path -> $target_rel"
-            failed=$((failed + 1))
-        else
-            echo "$SELF: pending-untracked symlink: $path -> $target_rel" >&2
-            if [ -n "$receipt_path" ]; then
-                pending_policy_allows "$path" "$target_rel" || materializer_fail "unexpected pending target: $path -> $target_rel"
-                pending_untracked=$((pending_untracked + 1))
-                record_link "$path" "$target_rel" unknown pending-untracked ||
-                    materializer_fail "cannot record pending symlink: $path"
-            else
-                skipped_pending=$((skipped_pending + 1))
-            fi
-        fi
-        continue
-    fi
-
-    if [ -d "$abs_link" ] && [ ! -f "$abs_link" ]; then
-        if validate_materialized_directory; then
-            already_ok=$((already_ok + 1))
-            printf 'directory\t%s\n' "$path" >>"$manifest_tmp" || materializer_fail "cannot record undo manifest entry: $path"
-            record_link "$path" "$target_rel" directory already ||
-                materializer_fail "cannot record directory link: $path"
-        else
-            materializer_fail "directory link is not the expected junction: $path"
-        fi
-        continue
-    fi
-
-    if [ -f "$abs_link" ]; then
-        # A hardlink shows link count > 1; an un-materialized placeholder is
-        # always link count 1. This must be checked BEFORE the
-        # looks-like-target content heuristic below — a hardlinked .spl
-        # source file can easily be small enough to also "look like" a
-        # placeholder, which caused a false "still pending" reclassification
-        # on re-run (observed 2026-08-08: skipped_pending went 9 -> 33 on an
-        # idempotent second pass with zero repo changes in between).
-        # -ef: same device+inode as the target means a hardlink (builtin, no stat fork).
-        if [ "$abs_link" -ef "$target_abs" ] && validate_materialized_file; then
-            already_ok=$((already_ok + 1))
-            printf 'file\t%s\n' "$path" >>"$manifest_tmp" || materializer_fail "cannot record undo manifest entry: $path"
-            record_link "$path" "$target_rel" file already ||
-                materializer_fail "cannot record file link: $path"
-            continue
-        fi
-    fi
-
-    placeholder_looks_like_target "$abs_link" || {
-        # Either missing entirely, or content too large to be a placeholder
-        # (already replaced with real content by something else). Leave it.
-        [ -n "$receipt_path" ] && materializer_fail "ordinary or tampered link path: $path"
-        [ -f "$abs_link" ] && already_ok=$((already_ok + 1))
-        continue
-    }
-    file_equals_blob "$abs_link" ||
-        materializer_fail "ordinary or tampered placeholder bytes: $path"
-
-    if [ -d "$target_abs" ]; then
-        twp_v win_link "$abs_link"
-        twp_v win_target "$target_abs"
-        if make_junction "$win_link" "$win_target"; then
-            created=$((created + 1))
-            printf 'directory\t%s\n' "$path" >>"$manifest_tmp" || materializer_fail "cannot record undo manifest entry: $path"
-        else
-            echo "$SELF: FAILED to create junction: $path -> $target_rel" >&2
-            failed=$((failed + 1))
-        fi
-    elif [ -f "$target_abs" ]; then
-        twp_v win_link "$abs_link"
-        twp_v win_target "$target_abs"
-        if make_hardlink "$win_link" "$win_target"; then
-            created=$((created + 1))
-            printf 'file\t%s\n' "$path" >>"$manifest_tmp" || materializer_fail "cannot record undo manifest entry: $path"
-        else
-            echo "$SELF: FAILED to create hardlink: $path -> $target_rel" >&2
-            failed=$((failed + 1))
-        fi
-    elif [ "$strict_missing" -eq 1 ] && target_is_tracked "$target_abs"; then
-        # Under --strict-missing a dangling target is a hard failure, named.
-        # This is the whole point of the flag: leaving the placeholder means
-        # leaving a file whose entire content is a relative path, which the
-        # Simple compiler then parses as source and rejects with
-        # "expected expression, found Slash" — a diagnostic that points at the
-        # wrong thing entirely. Fail loudly here instead.
-        echo "$SELF: DANGLING symlink (target does not exist): $path -> $target_rel" >&2
-        [ -n "$receipt_path" ] && materializer_fail "tracked target missing: $path -> $target_rel"
-        failed=$((failed + 1))
-    else
-        # Target does not exist yet (e.g. an unbuilt binary). Not an error —
-        # leave the placeholder; re-run this script after the target exists.
-        [ -n "$receipt_path" ] && materializer_fail "target pending: $path -> $target_rel"
-        skipped_pending=$((skipped_pending + 1))
-    fi
-    if [ -n "$receipt_path" ]; then
-        if [ -d "$target_abs" ]; then
-            validate_materialized_directory || materializer_fail "created directory link is invalid: $path"
-            record_link "$path" "$target_rel" directory created ||
-                materializer_fail "cannot record created directory link: $path"
-        else
-            validate_materialized_file || materializer_fail "created file link is invalid: $path"
-            record_link "$path" "$target_rel" file created ||
-                materializer_fail "cannot record created file link: $path"
-        fi
-    fi
-done <"$links_list"
+# Batch all per-link blob reads, path/target checks, junction/hardlink
+# creation, undo manifest emission, and v2 metadata/record generation inside
+# the single persistent native helper process (eliminates per-link MSYS forks
+# and pipe roundtrips while preserving every security predicate).
+has_receipt=0
+[ -n "$receipt_path" ] && has_receipt=1
+NA_OUT=
+native_action materialize-all "${strict_missing}|${has_receipt}" "${native_work_dir}\\records|${native_work_dir}\\undo-manifest" >/dev/null ||
+    materializer_fail "materialization failed"
+_msw_counts=$NA_OUT
+tracked_count=${_msw_counts%%|*}; _msw_counts=${_msw_counts#*|}
+created=${_msw_counts%%|*}; _msw_counts=${_msw_counts#*|}
+already_ok=${_msw_counts%%|*}; _msw_counts=${_msw_counts#*|}
+skipped_pending=${_msw_counts%%|*}; _msw_counts=${_msw_counts#*|}
+pending_untracked=${_msw_counts%%|*}; _msw_counts=${_msw_counts#*|}
+failed=${_msw_counts%%|*}; _msw_counts=${_msw_counts#*|}
+record_count=${_msw_counts%%|*}
 rm -f "$links_list"
 
 _strict_note=""
@@ -1903,7 +2169,7 @@ fi
 # the complete, current set of materialized paths (this run's newly-created
 # entries plus every already_ok path this run re-confirmed), which is
 # exactly what --undo needs -- not merely what changed this run.
-mkdir -p "$(dirname -- "$materializer_manifest_path")" 2>/dev/null || :
+mkdir -p "${materializer_manifest_path%/*}" 2>/dev/null || :
 mv -f -- "$manifest_tmp" "$materializer_manifest_path" 2>/dev/null || {
     echo "$SELF: warning: could not install undo manifest at $materializer_manifest_path (non-fatal; --undo will find nothing to reverse)" >&2
 }
@@ -1946,7 +2212,8 @@ if [ -n "$receipt_path" ]; then
     [ "$head_before_publish" = "$head_sha" ] || materializer_fail "Git HEAD changed before receipt publish"
     [ "$(sha256_hex "$producer_path")" = "$producer_sha256" ] || materializer_fail "producer digest changed before receipt publish"
     [ "$(sha256_hex "$policy_path")" = "$policy_sha256" ] || materializer_fail "policy digest changed before receipt publish"
-    native_action publish "$(to_win_path "$receipt_tmp")" "$receipt_path_win" ||
+    twp_v receipt_tmp_win "$receipt_tmp"
+    native_action publish "$receipt_tmp_win" "$receipt_path_win" ||
         materializer_fail "receipt publication predicate"
 fi
 [ "$failed" -eq 0 ]

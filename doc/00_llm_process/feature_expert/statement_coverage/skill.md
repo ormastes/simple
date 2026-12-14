@@ -65,7 +65,7 @@ SIMPLE_COVERAGE=1 bin/simple test <path> --no-cache --no-cover-check --timeout 1
   missing, an observed run emitted ~900 lines of lint, **exited 0, and executed
   zero tests** — cached results plus the coverage precondition check satisfy the
   invocation without running anything. `--no-cover-check` is parsed at
-  `src/lib/nogc_sync_mut/test_runner/test_runner_args.spl:458` and announces
+  `src/app/test_runner/nogc_sync_mut/test_runner_args.spl:458` and announces
   itself as `Bypass: --no-cover-check` (`test_runner_main.spl:166`); the absence
   of that line in a log means the bypass was not applied.
 - **`--timeout 1800`.** Without it the default budget expires and the timeout is

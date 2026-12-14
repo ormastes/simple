@@ -1,0 +1,66 @@
+#!/bin/sh
+# A partial listing must not authorize a removal manifest or a clean blocker.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+docs=$tmp/doc/06_spec
+mkdir -p "$docs" "$tmp/bin" "$tmp/fw/sub"
+export REAL_FIND=$(command -v find)
+export INJECT_ROOT=$tmp
+cat >"$tmp/bin/find" <<'FIND'
+#!/bin/sh
+case "$1" in
+    "$INJECT_ROOT/doc/06_spec") echo "$1/demo_spec.spl" ;;
+    "$INJECT_ROOT/fw") echo "$1/demo.spl" ;;
+    *) exec "$REAL_FIND" "$@" ;;
+esac
+touch "$INJECT_ROOT/hit"
+exit 9
+FIND
+chmod +x "$tmp/bin/find"
+doc=scripts/check/check-doc06-spec-layout-migration.shs
+nvme=scripts/check/check-nvme-spec-coverage.shs
+cat >"$tmp/ledger" <<'SDN'
+features:
+  - id: "demo"
+    obligations:
+      - kind: "negative"
+        state: "pending"
+        blocker: "no controller register file"
+SDN
+count=0
+check() {
+    want=$1
+    shift
+    rc=0
+    sh "$@" >"$tmp/out" 2>&1 || rc=$?
+    case "$want" in
+        0) pattern='PASS.*[1-9][0-9]*' ;;
+        1) pattern='FAIL.*ROTTED' ;;
+        2) pattern='ERROR.*nothing was checked' ;;
+    esac
+    if [ "$rc" -ne "$want" ] || ! grep -Eq "$pattern" "$tmp/out"; then
+        cat "$tmp/out" >&2
+        echo "FAIL expected $want, got $rc from $*" >&2
+        exit 1
+    fi
+    count=$((count + 1))
+}
+check 2 "$doc" --root "$tmp"
+echo '# Manual' >"$docs/demo_spec.md"
+check 0 "$doc" --root "$tmp"
+echo 'describe "demo":' >"$docs/demo_spec.spl"
+PATH="$tmp/bin:$PATH" check 2 "$doc" --root "$tmp" --removal-manifest "$tmp/manifest"
+[ -f "$tmp/hit" ] && [ ! -e "$tmp/manifest" ] || exit 1
+rm "$tmp/hit"
+set -- "$nvme" --ledger "$tmp/ledger" --fw-dir "$tmp/fw"
+echo doorbell_base >"$tmp/fw/readme"
+check 2 "$@"
+echo doorbell_base >"$tmp/fw/demo.spl"
+check 0 "$@"
+PATH="$tmp/bin:$PATH" check 2 "$@"
+[ -f "$tmp/hit" ] || exit 1
+echo CSTS >"$tmp/fw/sub/regs.spl"
+check 1 "$@"
+echo "PASS — $count inventory cases checked"

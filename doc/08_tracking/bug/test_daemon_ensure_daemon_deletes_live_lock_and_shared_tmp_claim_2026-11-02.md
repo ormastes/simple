@@ -1,5 +1,7 @@
 # test runner ensure_daemon deletes a live daemon lock; light_daemon claim uses a shared tmp name
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 Severity: P0. Location: src/app/test_runner_new/test_runner_client.spl:331-352; src/app/test_daemon/light_daemon.spl:27-35,243
 
 ## Interleaving

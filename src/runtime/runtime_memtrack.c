@@ -135,7 +135,13 @@ void spl_memtrack_record(void* ptr, int64_t size, const char* tag) {
 
     /* Grow if needed */
     if ((g_len + g_tombstone + 1) * 100 > g_cap * MEMTRACK_LOAD_PCT) {
-        memtrack_resize(g_cap * 2);
+        /* Tombstones are not live data: purge them at the current capacity
+         * unless the live set itself needs the room. */
+        if ((g_len + 1) * 100 * 2 > g_cap * MEMTRACK_LOAD_PCT) {
+            memtrack_resize(g_cap * 2);
+        } else {
+            memtrack_resize(g_cap);
+        }
     }
 
     uint64_t h = ptr_hash(ptr);

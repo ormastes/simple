@@ -40,6 +40,7 @@
 # `--apply --keep <this run's pin>` right after pinning.
 # Verdict is the last stdout line:
 #   PASS — <n> pin(s) scanned, <k> candidate(s), <r> removed      exit 0
+#   FAIL — ..., <r> removed, <f> could not be removed: <pins>     exit 1
 #   ERROR — nothing was checked (<reason>)                          exit 2
 set -u
 # Age of a pin: its .bootstrap-pinned-sha marker (refreshed on reuse), else the
@@ -94,9 +95,12 @@ pin_is_admitted() {
 # references it): the scan's verdict is minutes old by the time earlier
 # multi-GB candidates have been deleted, so each removal re-checks right
 # before its rename. SIMPLE_BOOTSTRAP_PIN_PRUNE_BEFORE_REMOVE is a selftest
-# seam that runs between the scan and this re-check.
+# seam that runs between the scan and this re-check. A removal that leaves the
+# renamed pin behind returns 1 with pr_left/pr_err set; the verdict is then
+# FAIL. SIMPLE_BOOTSTRAP_PIN_PRUNE_RM (default `rm -rf`) is a selftest seam that
+# stands in for an rm the fixture cannot make fail without root.
 pin_remove() {
-    pr_pin=$1; pr_seen_mtime=$2
+    pr_pin=$1; pr_seen_mtime=$2; pr_left=; pr_err=
     [ -z "${SIMPLE_BOOTSTRAP_PIN_PRUNE_BEFORE_REMOVE:-}" ] || sh -c "$SIMPLE_BOOTSTRAP_PIN_PRUNE_BEFORE_REMOVE" before-remove "$pr_pin"
     [ "$(pin_mtime "$pr_pin")" = "$pr_seen_mtime" ] || return 3
     pr_procs=$(mktemp) || return 1
@@ -108,8 +112,19 @@ pin_remove() {
     if [ -f "$pr_pin/.git" ]; then
         pr_gitdir=$(sed -n 's/^gitdir: //p' "$pr_pin/.git" 2>/dev/null)
     fi
-    mv "$pr_pin" "$pr_tmp" || return 1
-    rm -rf "$pr_tmp" || return 1
+    mv "$pr_pin" "$pr_tmp" || { pr_err="rename failed"; return 1; }
+    # A pin may hold write-protected directories (phase snapshots are made
+    # read-only); rm cannot unlink entries inside them. The pin is ours and
+    # already renamed away, so restore owner write first. chmod -R does not
+    # follow symlinks met during the walk.
+    chmod -R u+w "$pr_tmp" 2>/dev/null
+    pr_rm_err=$(${SIMPLE_BOOTSTRAP_PIN_PRUNE_RM:-rm -rf} "$pr_tmp" 2>&1)
+    if [ -e "$pr_tmp" ]; then
+        pr_left=$pr_tmp
+        pr_err=$(printf '%s\n' "$pr_rm_err" | sed -n '1p')
+        [ -n "$pr_err" ] || pr_err="still present after rm"
+        return 1
+    fi
     if [ -n "$pr_gitdir" ]; then
         # <repo>/.git/worktrees/<name> -> <repo>
         pr_repo=$(dirname "$(dirname "$(dirname "$pr_gitdir")")")
@@ -186,7 +201,7 @@ $(pin_mtime "$pp_pin") $pp_pin"
             case $? in
                 0) echo "PRUNED $pp_pin" ;;
                 3) echo "SKIPPED $pp_pin (changed or referenced since the scan)" ;;
-                *) echo "PRUNE-FAILED $pp_pin" ;;
+                *) echo "PRUNE-FAILED $pp_pin (${pr_left:+left as $pr_left: }${pr_err:-removal failed})" ;;
             esac
         else
             echo "PRUNE $pp_pin"
@@ -194,7 +209,13 @@ $(pin_mtime "$pp_pin") $pp_pin"
     done >"$pp_report"
     if pp_candidates=$(grep -Ec '^(PRUNE|PRUNED|PRUNE-FAILED|SKIPPED) ' "$pp_report"); then :; else pp_candidates=0; fi
     if pp_removed=$(grep -Ec '^PRUNED ' "$pp_report"); then :; else pp_removed=0; fi
+    if pp_failed=$(grep -Ec '^PRUNE-FAILED ' "$pp_report"); then :; else pp_failed=0; fi
+    pp_failed_list=$(sed -n 's/^PRUNE-FAILED \([^ ]*\) .*/\1/p' "$pp_report" | tr '\n' ' ' | sed 's/ $//')
     cat "$pp_report"; rm -f "$pp_report" "$pp_procs"
+    if [ "$pp_failed" -gt 0 ]; then
+        echo "FAIL — ${pp_scanned} pin(s) scanned, ${pp_candidates} candidate(s), ${pp_removed} removed, ${pp_failed} could not be removed: ${pp_failed_list}"
+        return 1
+    fi
     echo "PASS — ${pp_scanned} pin(s) scanned, ${pp_candidates} candidate(s), ${pp_removed} removed"
     return 0
 }
@@ -226,6 +247,13 @@ selftest() {
     # and one that a run reuses between the scan and its removal.
     mk_pin pinned-4444000exelive 9; mkdir -p "$st/pins/pinned-4444000exelive/build/lane"; : >"$st/pins/pinned-4444000exelive/build/lane/simple"
     mk_pin pinned-5555000mapslive 9; mk_pin pinned-6666000touched 9
+    # A candidate holding a write-protected phase snapshot: rm alone cannot
+    # unlink inside it (measured 2026-12-11: 6 candidates, 0 removed).
+    mk_pin pinned-7777000readonly 7
+    mkdir -p "$st/pins/pinned-7777000readonly/build/phase_snapshots/phase1_x/sub"
+    : >"$st/pins/pinned-7777000readonly/build/phase_snapshots/phase1_x/sub/f"
+    chmod a-w "$st/pins/pinned-7777000readonly/build/phase_snapshots/phase1_x/sub" \
+              "$st/pins/pinned-7777000readonly/build/phase_snapshots/phase1_x"
     # Fake /proc: one cmdline naming the live pin, one cwd inside it.
     mkdir -p "$st/proc/101" "$st/proc/102" "$st/proc/103" "$st/proc/104" "$st/proc/105" "$st/proc/106"
     printf 'sh\0%s/scripts/bootstrap/bootstrap-from-scratch.sh\0' "$st/pins/pinned-cccc0000live" >"$st/proc/101/cmdline"
@@ -253,7 +281,8 @@ selftest() {
     expect_line "KEEP live $st/pins/pinned-5555000mapslive"
     expect_line "PRUNE $st/pins/pinned-6666000touched"
     expect_line "PRUNE $st/pins/pinned-1111000leftover.tmp"
-    expect_line "PASS — 14 pin(s) scanned, 3 candidate(s), 0 removed"
+    expect_line "PRUNE $st/pins/pinned-7777000readonly"
+    expect_line "PASS — 15 pin(s) scanned, 4 candidate(s), 0 removed"
     [ -d "$st/pins/pinned-eeee0000prune" ] || { echo "selftest FAIL: dry run removed a pin"; fail=1; }
     # Admitted pins are bounded only when asked: the OLDER admitted pin falls.
     out=$(SIMPLE_BOOTSTRAP_PIN_PRUNE_PROC="$st/proc" pin_prune "$st/pins" --max-admitted 1)
@@ -263,7 +292,9 @@ selftest() {
     # run reuses between the scan and its removal (marker touched) is skipped.
     out=$(SIMPLE_BOOTSTRAP_PIN_PRUNE_BEFORE_REMOVE='[ "${1##*/}" = pinned-6666000touched ] && touch "$1/.bootstrap-pinned-sha"; :' SIMPLE_BOOTSTRAP_PIN_PRUNE_PROC="$st/proc" pin_prune "$st/pins" --keep "$st/pins/pinned-ffff0000keep" --apply)
     expect_line "PRUNED $st/pins/pinned-eeee0000prune"
-    expect_line "PASS — 14 pin(s) scanned, 3 candidate(s), 2 removed"
+    expect_line "PRUNED $st/pins/pinned-7777000readonly"
+    expect_line "PASS — 15 pin(s) scanned, 4 candidate(s), 3 removed"
+    [ -e "$st/pins/pinned-7777000readonly" ] && { echo "selftest FAIL: pin with a read-only subdirectory survived --apply"; fail=1; }
     [ -e "$st/pins/pinned-eeee0000prune" ] && { echo "selftest FAIL: candidate survived --apply"; fail=1; }
     [ -e "$st/pins/pinned-1111000leftover.tmp" ] && { echo "selftest FAIL: leftover survived --apply"; fail=1; }
     expect_line "SKIPPED $st/pins/pinned-6666000touched (changed or referenced since the scan)"
@@ -271,8 +302,19 @@ selftest() {
     [ "$(ls "$st/pins" | wc -l)" -eq 12 ] || { echo "selftest FAIL: --apply touched a kept pin ($(ls "$st/pins" | tr '\n' ' '))"; fail=1; }
     [ -z "$(ls "$st/pins" | grep pruning)" ] || { echo "selftest FAIL: pruning leftover remained"; fail=1; }
     pin_prune "$st/absent" >/dev/null 2>&1; [ $? -eq 2 ] || { echo "selftest FAIL: missing parent not exit 2"; fail=1; }
-    rm -rf "$st"
-    [ "$fail" -eq 0 ] && { echo "PASS — 23 selftest assertion(s) checked, pinned-src retention keeps live (cmdline, cwd, exe, maps), admitted, young, kept and newest pins, leftovers too, and re-checks before each removal"; return 0; }
+    # A pin that still cannot be removed is a FAIL naming it, never a silent
+    # "0 removed" PASS; the renamed-away copy is left for the next run.
+    mkdir -p "$st/fail/proc"
+    mk_pin pinned-8888000stuck 7; mv "$st/pins/pinned-8888000stuck" "$st/fail/pinned-8888000stuck"
+    out=$(SIMPLE_BOOTSTRAP_PIN_PRUNE_RM=: SIMPLE_BOOTSTRAP_PIN_PRUNE_PROC="$st/fail/proc" pin_prune "$st/fail" --max-keep 0 --min-age-s 0 --apply)
+    rc=$?
+    [ "$rc" -eq 1 ] || { echo "selftest FAIL: unremovable pin exit $rc, want 1"; fail=1; }
+    printf '%s\n' "$out" | grep -q "^PRUNE-FAILED $st/fail/pinned-8888000stuck (left as $st/fail/pinned-8888000stuck.pruning.[0-9]*: still present after rm)$" ||
+        { echo "selftest FAIL: unremovable pin not reported with its leftover"; fail=1; }
+    expect_line "FAIL — 1 pin(s) scanned, 1 candidate(s), 0 removed, 1 could not be removed: $st/fail/pinned-8888000stuck"
+    [ -n "$(ls "$st/fail" | grep 'pinned-8888000stuck.pruning.')" ] || { echo "selftest FAIL: leftover of the unremovable pin vanished"; fail=1; }
+    chmod -R u+w "$st" 2>/dev/null; rm -rf "$st"
+    [ "$fail" -eq 0 ] && { echo "PASS — 30 selftest assertion(s) checked, pinned-src retention keeps live (cmdline, cwd, exe, maps), admitted, young, kept and newest pins, leftovers too, re-checks before each removal, removes pins with read-only subdirectories, and FAILs naming a pin it could not remove"; return 0; }
     echo "FAIL — selftest"; return 1
 }
 

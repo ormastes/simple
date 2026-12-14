@@ -17,7 +17,6 @@ use common.ui.widget.{UIEvent}
 use common.ui.window_scene_draw_ir.{shared_wm_browser_content_extra_height}
 use nogc_sync_mut.ui.session.{UISession}
 use os.compositor.host_compositor_core.{HostCompositor}
-use os.compositor.wm_action_lifecycle.{HOST_CONTENT_OWNER_PIXEL}
 
 @allow(primitive_api)  # reason: one input event in the remote surface queue wire terms (window id, content-local point, key and action codes)
 pub struct HostRemoteInputTarget:
@@ -119,18 +118,23 @@ impl HostGuiEventRouter:
         action: i64,
         x_milli: i64,
         y_milli: i64,
-        compositor: HostCompositor
+        compositor: HostCompositor,
+        remote_window_ids: [i64]
     ) -> HostRemoteInputTarget:
         """Decide whether one event belongs to a window whose content is a
         remote application's pixel surface. Pointer move/button resolve with
         the same hit-test as route_scalar; a key goes to the focused window.
         A pointer captured by this router's local client stays local.
+        Remote ownership is the surface table (`remote_window_ids`, one id
+        per open remote surface), not content_owner: the owner only turns
+        PIXEL when the first frame is admitted, and a window must take
+        input between surface-open and that frame.
         window_id 0 means: not remote-owned, route locally as before."""
         val none = HostRemoteInputTarget(window_id: 0, kind: "", local_x: 0, local_y: 0, key: 0, action: 0)
         if kind == WINDOW_EVENT_KEY:
             for window in compositor.windows:
                 if (window.focused and not window.minimized and
-                    window.content_owner == HOST_CONTENT_OWNER_PIXEL):
+                    remote_window_ids.contains(window.id)):
                     return HostRemoteInputTarget(window_id: window.id, kind: "key", local_x: 0, local_y: 0, key: key_code, action: action)
             return none
         if kind != WINDOW_EVENT_POINTER_MOVE and kind != WINDOW_EVENT_POINTER_BUTTON:
@@ -143,7 +147,7 @@ impl HostGuiEventRouter:
         if target <= 0:
             return none
         for window in compositor.windows:
-            if window.id == target and window.content_owner == HOST_CONTENT_OWNER_PIXEL:
+            if window.id == target and remote_window_ids.contains(window.id):
                 return HostRemoteInputTarget(
                     window_id: target,
                     kind: if kind == WINDOW_EVENT_POINTER_MOVE: "move" else: "button",

@@ -182,3 +182,9 @@ can move AC-13/15/16/18; do not burn cycles on the cleared surface-freeze path.
 ## Addendum 2026-11-13 — lane p3-comp1 (worktree p3comp1-wt, branch work/p3-compiler-p1-20261113)
 
 Concurs with the recorded addenda (2026-11-10 rt-lane): the surface-freeze SEGV blocks MC/DC/RT-HAL verification as filed; resolution sits behind the stage-3 cluster grants. No in-lane change.
+
+## Triage 2026-12-11 (subsystem plan 4 bootstrap-gated, a10fa9d4/sub4, base release/1.0.0 9646b50035e)
+
+Verdict: **blocked:admitted-stage3**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
+
+Artifact needed to settle this record: an admitted Stage 3 compiler; then run AC-13/15/16/18 gates on it.

@@ -1,5 +1,7 @@
 # bug-add: rename_path infinite recursion, and its temp DB drops existing rows (2026-10-04)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 **Severity:** P1 — the tracker's own write path cannot record a bug, and the
 half-written output would destroy data if renamed into place.
 **Component:** `src/app/bug_add/main.spl` -> `nogc_sync_mut.database.bug` save path;

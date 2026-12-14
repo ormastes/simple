@@ -6,7 +6,7 @@
 #   C4.2 XZ container framing (stream header + footer magic + CRC32, round-trip)
 #   C4.3 RangeCoder scaffold (encoder/decoder, bit round-trip proven)
 #
-# Full LZMA literal/match range model deferred — see:
+# Raw compressed chunks use the shared literal and match codec. Remaining work:
 #   doc/08_tracking/bug/lzma_full_range_model_deferred_2026-06-15.md
 #
 # Known language limitations worked around here:
@@ -20,6 +20,8 @@
 
 use lib.common.bytes.span.{ByteSpan, ByteBuffer}
 use lib.common.bytes.checksum.{Crc32}
+use std.common.compress.lzma2_encoder.{_encode_lzma2_payload}
+use std.common.compress.lzma2_xz_format.{lzma2_decode_stream}
 
 # ============================================================================
 # C4.1 LZMA2 uncompressed chunk framing
@@ -90,63 +92,15 @@ pub fn lzma2_compress_uncompressed(input: ByteSpan) -> ByteSpan:
     out.push(LZMA2_CTRL_END.to_u8())
     ByteSpan.new(out)
 
+pub fn lzma2_compress_compressed(input: ByteSpan) -> ByteSpan:
+    """Encode raw LZMA2, falling back to stored chunks when compression would not help."""
+    ByteSpan.new(_encode_lzma2_payload(input.to_bytes()))
+
 pub fn lzma2_decompress(input: ByteSpan) -> ByteSpan:
-    """Parse LZMA2 uncompressed chunks and return the concatenated payload.
-
-    Handles:
-      0x00 — end-of-stream (stop)
-      0x01 — uncompressed chunk, reset dict (dict reset is a no-op here)
-      0x02 — uncompressed chunk, no dict reset
-
-    Returns the decompressed bytes as a ByteSpan.
-    On malformed chunk metadata, payload, control byte, missing end marker, or
-    trailing bytes after the end marker, returns empty.
-    """
-    var out: [u8] = []
-    var pos = 0
-    val n = input.len()
-    var seen_end = false
-    var seen_chunk = false
-
-    while pos < n:
-        var ctrl_b = input.get(pos)
-        val ctrl = ctrl_b.to_i64()
-        pos = pos + 1
-
-        if ctrl == LZMA2_CTRL_END:
-            seen_end = true
-            if pos != n:
-                return ByteSpan.empty()
-            break
-
-        if ctrl == LZMA2_CTRL_UNCMPR_RESET or ctrl == LZMA2_CTRL_UNCMPR_NRESET:
-            if ctrl == LZMA2_CTRL_UNCMPR_NRESET and not seen_chunk:
-                return ByteSpan.empty()
-            seen_chunk = true
-            # Need at least 2 more bytes for the size field
-            if pos + 1 >= n:
-                return ByteSpan.empty()
-            var hi_b = input.get(pos)
-            var lo_b = input.get(pos + 1)
-            val sz_hi = hi_b.to_i64()
-            val sz_lo = lo_b.to_i64()
-            pos = pos + 2
-            val chunk_sz = ((sz_hi << 8) | sz_lo) + 1
-
-            # Copy chunk_sz bytes of payload
-            var i = 0
-            while i < chunk_sz:
-                if pos >= n:
-                    return ByteSpan.empty()
-                out.push(input.get(pos))
-                pos = pos + 1
-                i = i + 1
-        else:
-            return ByteSpan.empty()
-
-    if not seen_end:
-        return ByteSpan.empty()
-    ByteSpan.new(out)
+    """Decode one complete raw LZMA2 stream. Return empty on error or trailing data."""
+    match lzma2_decode_stream(input.to_bytes()):
+        case Ok(payload): ByteSpan.new(payload)
+        case Err(_): ByteSpan.empty()
 
 # ============================================================================
 # C4.2 XZ container framing
@@ -634,15 +588,8 @@ fn rc_prob_is_valid(prob: i64) -> bool:
 struct RangeEncoder:
     """Typed LZMA range encoder scaffold.
 
-    Simplified design: no carry-propagation cache. Instead, we defer all output
-    to flush() and collect the final low_val bytes there. This avoids the 33-bit
-    carry complexity while keeping the normalization arithmetic identical to LZMA.
-
-    Fields:
-      range_val : current coding range (32-bit)
-      low_val   : low bound of the coding interval (33-bit: bit 32 = carry)
-      out       : accumulated output bytes (flushed at the end)
-      pending   : intermediate 32-bit snapshots during normalization
+    The low bound can overflow into bit 32. Output remains mutable until
+    finish(), so a carry can increment the emitted prefix in place.
     """
     range_val: i64
     low_val: i64
@@ -655,6 +602,21 @@ impl RangeEncoder:
             low_val: 0,
             out: []
         )
+
+    me shift_low():
+        """Propagate a carry through trailing 0xff bytes before emitting the next byte."""
+        if self.low_val >= 0x100000000:
+            var pos = self.out.len()
+            while pos > 0:
+                pos = pos - 1
+                val bumped = (self.out[pos].to_i64() + 1) & 0xFF
+                self.out[pos] = bumped.to_u8()
+                if bumped != 0:
+                    break
+        val emit_byte = (self.low_val >> 24) & 0xFF
+        self.out.push(emit_byte.to_u8())
+        # Only the remaining three bytes belong to the next interval.
+        self.low_val = (self.low_val & 0xFFFFFF) << 8
 
     me encode_bit(prob_in: i64, bit: i64):
         """Encode one bit against probability `prob_in` (0..2047).
@@ -671,18 +633,14 @@ impl RangeEncoder:
 
         # Normalize: shift out the top byte of low whenever range drops below TOP
         while self.range_val < RC_RANGE_TOP:
-            val emit_byte = (self.low_val >> 24) & 0xFF
-            self.out.push(emit_byte.to_u8())
-            self.low_val = (self.low_val << 8) & 0x1FFFFFFFF
+            self.shift_low()
             self.range_val = (self.range_val << 8) & 0xFFFFFFFF
 
     me flush():
         """Flush the final 5 bytes of the coding interval."""
         var fi = 0
         while fi < 5:
-            val emit_byte = (self.low_val >> 24) & 0xFF
-            self.out.push(emit_byte.to_u8())
-            self.low_val = (self.low_val << 8) & 0x1FFFFFFFF
+            self.shift_low()
             fi = fi + 1
 
     fn finish() -> ByteSpan:
@@ -708,9 +666,8 @@ impl RangeDecoder:
     static fn new(encoded: ByteSpan) -> RangeDecoder:
         """Initialise range decoder from an encoded ByteSpan.
 
-        The simplified encoder (no carry-propagation cache) emits bytes directly
-        during normalization via flush().  The first 4 bytes of the stream are the
-        initial code value (big-endian).  pos starts at 4.
+        The typed stream starts directly with the four-byte big-endian
+        code value. There is no leading LZMA2 chunk marker.
         """
         val data = encoded.to_bytes()
         var code: i64 = 0

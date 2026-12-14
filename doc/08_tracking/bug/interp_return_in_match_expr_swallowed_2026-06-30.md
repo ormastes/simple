@@ -1,5 +1,7 @@
 # Bug: `return` inside a match/if EXPRESSION is swallowed (becomes the expr value)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — `return` inside a match expression now returns from the function
 
 - **measured** Binary: Rust seed `bin/simple` v1.0.0-rc.1 (16,347,136 bytes, 2026-09-02), Windows host.

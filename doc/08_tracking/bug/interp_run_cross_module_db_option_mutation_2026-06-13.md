@@ -1,5 +1,7 @@
 # BUG: `bin/simple run` (interpreter) loses cross-module DB Option/struct returns + field mutations
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — Fixed: cross-module Option returns and field mutations survive `bin/simple run`
 
 - **measured** (Rust seed `bin/simple` v1.0.0-rc.1, Windows): the entry's own repro, `bin/simple run test/05_perf/db/db_bench_driver.spl`, now emits real rows instead of omitting all three — `ram: 25495 us (100 inserts + scan)` and `persistent: 55899 us (100 inserts + scan)`, and it wrote both output docs. The driver's own note reads "separate from the now-fixed nil/Option bug".

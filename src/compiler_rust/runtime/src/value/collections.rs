@@ -18,7 +18,7 @@ use super::heap::{
     unregister_heap_ptr_checked, HeapHeader, HeapObjectType,
 };
 use super::objects::{
-    rt_closure_func_ptr, rt_option_map, rt_option_none, rt_option_some, RuntimeClosure, RuntimeEnum, RuntimeObject,
+    rt_closure_func_ptr, rt_float_release_fresh, rt_float_unscoped_token, rt_option_map, ClosureCallFacts, rt_option_none, rt_option_some, RuntimeClosure, RuntimeEnum, RuntimeObject,
 };
 use super::primitive_sort;
 use simple_simd::{clear_host_cpu_config_cache, detect_profile, host_cpu_config, SimdTier};
@@ -2580,7 +2580,10 @@ pub extern "C" fn rt_typed_words_byte_write_trap() {
 /// Bug: doc/08_tracking/bug/jit_error_paths_diverge_from_interpreter_2026-12-03.md
 #[no_mangle]
 pub extern "C" fn rt_trap_index_oob(array: RuntimeValue, index: i64) {
-    let len = rt_array_len_safe(array);
+    report_index_oob(index, rt_array_len_safe(array));
+}
+
+pub(super) fn report_index_oob(index: i64, len: i64) -> ! {
     eprintln!("error: semantic: array index out of bounds: index is {index} but length is {len}");
     crate::sandbox_exit::before_fatal();
     std::process::exit(1);
@@ -2630,6 +2633,17 @@ pub extern "C" fn rt_trap_div_zero(is_modulo: i64) {
     } else {
         eprintln!("error[E2001]: division by zero\n  = help: check the divisor before dividing");
     }
+    std::process::exit(1);
+}
+
+/// Cold-branch entry for the JIT's and AOT backends' integer `**`: a negative
+/// exponent is a runtime error with the interpreter's report and exit 1.
+/// Compiled code used to run an empty loop and answer 1.
+/// Bug: doc/08_tracking/bug/int_pow_negative_exponent_lanes_differ_2026-12-09.md
+#[no_mangle]
+pub extern "C" fn rt_trap_negative_exponent() {
+    crate::sandbox_exit::before_fatal();
+    eprintln!("error: semantic: invalid operation: negative exponent not supported for integers");
     std::process::exit(1);
 }
 
@@ -2768,6 +2782,24 @@ fn typed_f64_store_type_trap() -> ! {
     eprintln!(
         "Runtime error: f64 array store: only a float can be stored into a packed [f64] array (an integer is not converted). Refusing to store another type."
     );
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(70);
+}
+
+/// Checked conversion at a statically floating array assignment boundary.
+#[no_mangle]
+pub extern "C" fn rt_float_array_numeric_input(value: RuntimeValue, bits: i64) -> f64 {
+    if value.is_float() {
+        let f = value.as_float();
+        return if bits == 32 { f64::from(f as f32) } else { f };
+    }
+    if let Some(u) = value.as_heap_u64() {
+        return if bits == 32 { f64::from(u as f32) } else { u as f64 };
+    }
+    if let Some(i) = value.as_heap_i64().or_else(|| value.is_int().then(|| value.as_int())) {
+        return if bits == 32 { f64::from(i as f32) } else { i as f64 };
+    }
+    eprintln!("Runtime error: expected a numeric value for a floating array element.");
     crate::sandbox_exit::before_fatal();
     std::process::exit(70);
 }
@@ -3366,6 +3398,72 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
     }
 }
 
+/// Extend a statically floating array, validating the complete source before
+/// changing the destination. A negative word hint means signed, positive means
+/// unsigned, and zero recovers the packed source's own storage convention.
+#[no_mangle]
+pub extern "C" fn rt_float_array_extend(
+    dst: RuntimeValue, src: RuntimeValue, bits: i64, word_hint: i64,
+) -> bool {
+    fn bad_array() -> ! {
+        eprintln!("Runtime error: floating array extend expects an array argument and a floating destination.");
+        crate::sandbox_exit::before_fatal();
+        std::process::exit(70);
+    }
+    let Some(dst_arr) = get_typed_ptr_mut_packed::<RuntimeArray>(dst, HeapObjectType::Array) else { bad_array() };
+    let Some(src_arr) = get_typed_ptr_packed::<RuntimeArray>(src, HeapObjectType::Array) else { bad_array() };
+    unsafe {
+        if !matches!(bits, 32 | 64) || (*dst_arr).is_byte_packed() || (*dst_arr).is_int_word_packed() {
+            bad_array();
+        }
+        let n = (*src_arr).len;
+        let first = (*dst_arr).len;
+        if first.saturating_add(n) > (isize::MAX as u64 / 8) { return false; }
+        if n == 0 { return true; }
+        let floats = (*src_arr).is_f64_packed();
+        let words = (*src_arr).is_int_word_packed();
+        let bytes = (*src_arr).is_byte_packed();
+        let signed = word_hint < 0 || (word_hint == 0 && (*src_arr).is_lazy_words());
+        if !floats && !words && !bytes {
+            for i in 0..n as usize {
+                rt_float_array_numeric_input(*(*src_arr).data.add(i), bits);
+            }
+        }
+        if !rt_array_reserve(dst, n as i64) { return false; }
+        // The reserve may have moved the data buffer of a self-extension.
+        let src_data = (*src_arr).data;
+        let dst_data = (*dst_arr).data.add(first as usize);
+        let packed_dst = (*dst_arr).is_f64_packed();
+        if floats && packed_dst && bits == 64 {
+            std::ptr::copy(src_data, dst_data, n as usize);
+        } else {
+            for i in 0..n as usize {
+                let value = if floats {
+                    let f = *src_data.cast::<f64>().add(i);
+                    if bits == 32 { (f as f32) as f64 } else { f }
+                } else if bytes {
+                    *src_data.cast::<u8>().add(i) as f64
+                } else if words && signed {
+                    let word = *src_data.cast::<i64>().add(i);
+                    if bits == 32 { (word as f32) as f64 } else { word as f64 }
+                } else if words {
+                    let word = *src_data.cast::<u64>().add(i);
+                    if bits == 32 { (word as f32) as f64 } else { word as f64 }
+                } else {
+                    rt_float_array_numeric_input(*src_data.add(i), bits)
+                };
+                if packed_dst {
+                    *dst_data.cast::<f64>().add(i) = value;
+                } else {
+                    *dst_data.add(i) = RuntimeValue::from_float(value);
+                }
+            }
+        }
+        (*dst_arr).len = first + n;
+        true
+    }
+}
+
 /// Push element without grow (legacy behavior)
 #[no_mangle]
 pub extern "C" fn rt_array_push_no_grow(array: RuntimeValue, value: RuntimeValue) -> bool {
@@ -3844,6 +3942,10 @@ pub extern "C" fn rt_array_reserve(array: RuntimeValue, additional: i64) -> bool
 /// frontend values. Each parser thread owns at most one scope.
 extern "C" {
     fn rt_transient_raw_scope_begin() -> i32;
+    /// Todo 1149: 1 = the live transient scope reclaims the raw block, 0 = a
+    /// registered block no scope owns, -1 = not a registered raw block.
+    fn spl_raw_block_scope_owner_v1(ptr: usize) -> i32;
+    fn spl_object_release_ok_v1(token: i64, live_scope_id: i64) -> i64;
     fn rt_transient_raw_scope_pause() -> i32;
     fn rt_transient_raw_scope_end() -> i32;
     fn rt_transient_raw_words(value: i64, words: *mut *const usize, canonical_ptr: *mut usize) -> i64;
@@ -5030,6 +5132,72 @@ pub extern "C" fn rt_string_free(value: RuntimeValue) -> i64 {
         std::alloc::dealloc(ptr as *mut u8, layout);
     }
     1
+}
+
+/// Todo 1125: 1 when `value` -- asked right after the instruction that made
+/// it -- is a heap string no transient scope or session owns, so only the
+/// compiler's inserted `rt_string_release_fresh` can free it. A scope end
+/// may free a scope-owned string mid-block and its address be reused by a
+/// kept string, which a release-time check cannot tell apart. Twin of
+/// `rt_closure_unscoped`.
+#[no_mangle]
+pub extern "C" fn rt_string_unscoped(value: RuntimeValue) -> i64 {
+    let is_string = get_typed_ptr::<RuntimeString>(value, HeapObjectType::String).is_some();
+    i64::from(is_string && !transient_or_session_heap_live())
+}
+
+/// Todo 1149: the release token of the object a local's `Let` just stored
+/// (a raw struct block, or a heap array/enum/dict holding struct blocks),
+/// taken right after it was made: 1 = no transient scope or session owns it;
+/// `-id` = the live transient scope `id` owns it; 0 = a session owns it (or
+/// not a heap value). The compiler releases the object only when
+/// [`rt_object_release_ok`] accepts the token: a scope end (even one reached
+/// through a wrapper fn) between creation and release already freed a scoped
+/// object and its address may be reused, which a release-time liveness check
+/// cannot tell apart -- but scope ids are never reused, so "the owning scope
+/// is still the live one" can. A raw block answers from its registry entry
+/// (a paused scope's block is unowned); a heap container from its own scope
+/// and session membership. Twin of C's rt_object_unscoped (runtime_native.c).
+#[no_mangle]
+pub extern "C" fn rt_object_unscoped(value: RuntimeValue) -> i64 {
+    use super::tags::{TAG_HEAP, TAG_MASK};
+    if value.0 & TAG_MASK != TAG_HEAP {
+        return 0;
+    }
+    // No scope or session live: nothing can own the object (a raw scope is
+    // only ever opened with the transient heap scope). The common case.
+    if !transient_or_session_heap_live() {
+        return 1;
+    }
+    let scope_token = || -rt_transient_array_scope_identity_v1();
+    match unsafe { spl_raw_block_scope_owner_v1((value.0 & !TAG_MASK) as usize) } {
+        1 => scope_token(),
+        0 => 1,
+        _ if rc_graph_scope_owns(value) => scope_token(),
+        _ => i64::from(!session_heap_owns(value)),
+    }
+}
+
+/// Todo 1149: 1 when an object whose creation answered `token`
+/// ([`rt_object_unscoped`]) may be released now: it was unowned, or the scope
+/// that owned it is still this thread's live scope (its end has not freed
+/// it; `rt_free` unregisters it). Twin of C's rt_object_release_ok.
+#[no_mangle]
+pub extern "C" fn rt_object_release_ok(token: i64) -> i64 {
+    let live_scope_id = if token < 0 { rt_transient_array_scope_identity_v1() } else { 0 };
+    unsafe { spl_object_release_ok_v1(token, live_scope_id) }
+}
+
+
+/// Todo 1125: the compiler's release of a string it proved dead; frees only
+/// when `unscoped` is the `rt_string_unscoped` answer 1 taken at the
+/// string's creation, then exactly as `rt_string_free`.
+#[no_mangle]
+pub extern "C" fn rt_string_release_fresh(value: RuntimeValue, unscoped: i64) -> i64 {
+    if unscoped != 1 {
+        return 0;
+    }
+    rt_string_free(value)
 }
 
 // ============================================================================
@@ -6935,6 +7103,32 @@ fn first_non_ascii(bytes: &[u8]) -> usize {
 /// The cached flag is sound because Simple strings are immutable and the flag is
 /// positive-only (set => proven ASCII, unset => unknown), so a missed cache costs
 /// a rescan, never a wrong answer.
+#[derive(Clone, Copy, Default)]
+struct StringCharCursor {
+    hdr: usize,
+    data: usize,
+    len: usize,
+    sig: u64,
+    char_index: usize,
+    byte_index: usize,
+}
+
+thread_local! {
+    static STRING_CHAR_CURSORS: std::cell::RefCell<([StringCharCursor; 4], usize)> =
+        std::cell::RefCell::new(([StringCharCursor::default(); 4], 0));
+}
+
+#[inline]
+fn string_cursor_sig(bytes: &[u8]) -> u64 {
+    let n = bytes.len();
+    ((bytes[0] as u64)
+        | ((bytes[n >> 1] as u64) << 8)
+        | ((bytes[n - 1] as u64) << 16)
+        | ((bytes[n >> 2] as u64) << 24)
+        | ((bytes[(n * 3) >> 2] as u64) << 32))
+        ^ ((n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
 #[no_mangle]
 pub extern "C" fn rt_string_char_code_at(string: RuntimeValue, index: i64) -> i64 {
     let len = rt_string_len(string);
@@ -6969,8 +7163,81 @@ pub extern "C" fn rt_string_char_code_at(string: RuntimeValue, index: i64) -> i6
             return bytes[idx] as i64;
         }
 
-        let s = String::from_utf8_lossy(bytes);
-        s.chars().nth(idx).map_or(0, |c| c as i64)
+        let hdr_addr = hdr as usize;
+        let data_addr = data as usize;
+        let mut byte_index = first_hi;
+        let mut char_index = first_hi;
+        let mut hit_slot: Option<usize> = None;
+        let sig = if hdr_addr != 0 { string_cursor_sig(bytes) } else { 0 };
+
+        if hdr_addr != 0 {
+            STRING_CHAR_CURSORS.with(|cell| {
+                let (slots, _) = &*cell.borrow();
+                for (slot_i, c) in slots.iter().enumerate() {
+                    if c.hdr == hdr_addr && c.data == data_addr && c.len == bytes.len() && c.sig == sig {
+                        hit_slot = Some(slot_i);
+                        if c.byte_index <= bytes.len() && idx >= c.char_index && c.char_index >= char_index {
+                            char_index = c.char_index;
+                            byte_index = c.byte_index;
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+
+        let save_cursor = |c_idx: usize, b_idx: usize| {
+            if hdr_addr != 0 {
+                STRING_CHAR_CURSORS.with(|cell| {
+                    let (slots, next) = &mut *cell.borrow_mut();
+                    let dst = hit_slot.unwrap_or_else(|| {
+                        let d = *next & 3;
+                        *next = next.wrapping_add(1);
+                        d
+                    });
+                    slots[dst] = StringCharCursor {
+                        hdr: hdr_addr,
+                        data: data_addr,
+                        len: bytes.len(),
+                        sig,
+                        char_index: c_idx,
+                        byte_index: b_idx,
+                    };
+                });
+            }
+        };
+
+        while byte_index < bytes.len() {
+            let (code, width) = if bytes[byte_index] < 0x80 {
+                (bytes[byte_index] as i64, 1usize)
+            } else {
+                let end = (byte_index + 4).min(bytes.len());
+                let window = &bytes[byte_index..end];
+                match std::str::from_utf8(window) {
+                    Ok(valid) => {
+                        let ch = valid.chars().next().unwrap();
+                        (ch as i64, ch.len_utf8())
+                    }
+                    Err(e) if e.valid_up_to() > 0 => {
+                        let valid = std::str::from_utf8_unchecked(&window[..e.valid_up_to()]);
+                        let ch = valid.chars().next().unwrap();
+                        (ch as i64, ch.len_utf8())
+                    }
+                    Err(e) => {
+                        let w = e.error_len().unwrap_or(window.len()).max(1);
+                        ('\u{FFFD}' as i64, w)
+                    }
+                }
+            };
+            if char_index == idx {
+                save_cursor(char_index, byte_index);
+                return code;
+            }
+            byte_index += width;
+            char_index += 1;
+        }
+        save_cursor(char_index, byte_index);
+        0
     }
 }
 
@@ -7147,6 +7414,39 @@ pub extern "C" fn rt_string_split(string: RuntimeValue, delimiter: RuntimeValue)
     }
 }
 
+/// Non-overlapping occurrence count of `delimiter` in `string` (the JIT's
+/// `s.count(needle)`), computed without allocating the `rt_string_split`
+/// parts array. Empty delimiter matches `rt_string_split(s, "").len() - 1`
+/// (`rt_string_char_count`). Twin of C `rt_string_count` (runtime_native.c).
+#[no_mangle]
+pub extern "C" fn rt_string_count(string: RuntimeValue, delimiter: RuntimeValue) -> i64 {
+    let str_len = rt_string_len(string);
+    let del_len = rt_string_len(delimiter);
+    if str_len < 0 || del_len < 0 {
+        return 0;
+    }
+    if del_len == 0 {
+        return rt_string_char_count(string);
+    }
+    let str_data = rt_string_data(string);
+    let del_data = rt_string_data(delimiter);
+    if str_data.is_null() || del_data.is_null() {
+        return 0;
+    }
+    unsafe {
+        let str_bytes = raw_bytes_slice(str_data, str_len);
+        let del_bytes = raw_bytes_slice(del_data, del_len);
+        let byte_find = collection_providers().byte_find;
+        let mut count = 0i64;
+        let mut start = 0usize;
+        while let Some(found) = byte_find(str_bytes, del_bytes, start) {
+            count += 1;
+            start = found + del_bytes.len();
+        }
+        count
+    }
+}
+
 /// Split a string at most `limit - 1` times, preserving the remainder.
 #[no_mangle]
 pub extern "C" fn rt_string_split_limit(string: RuntimeValue, delimiter: RuntimeValue, limit: i64) -> RuntimeValue {
@@ -7305,8 +7605,14 @@ pub extern "C" fn rt_string_replace(
     let str_len = rt_string_len(string);
     let pat_len = rt_string_len(pattern);
     let rep_len = rt_string_len(replacement);
-    if str_len < 0 || pat_len < 0 || rep_len < 0 {
+    if str_len < 0 {
         return string;
+    }
+    if pat_len < 0 || rep_len < 0 {
+        // Todo 1125: a text receiver always gets a string of its own back
+        // (the seed JIT frees a confirmed `replace` result, so it must
+        // never be the receiver).
+        return rt_string_new(rt_string_data(string), str_len as u64);
     }
 
     let str_data = rt_string_data(string);
@@ -7395,10 +7701,17 @@ pub extern "C" fn rt_string_repeat(string: RuntimeValue, count: i64) -> RuntimeV
     }
 }
 
+/// Never hands back a heap string it was given: an empty receiver yields the
+/// shared cached empty string (`rt_string_new`, len 0), so the seed JIT may
+/// free a text result as fresh (todo 1125). A non-string comes back as is
+/// (`rt_string_free` refuses anything but a heap string).
 fn trim_string_with(string: RuntimeValue, trim_fn: fn(&str) -> &str) -> RuntimeValue {
     let len = rt_string_len(string);
-    if len <= 0 {
+    if len < 0 {
         return string;
+    }
+    if len == 0 {
+        return rt_string_new(std::ptr::null(), 0);
     }
     let data = rt_string_data(string);
     if data.is_null() {
@@ -7480,8 +7793,12 @@ pub extern "C" fn rt_string_join(array: RuntimeValue, separator: RuntimeValue) -
 #[no_mangle]
 pub extern "C" fn rt_string_to_upper(string: RuntimeValue) -> RuntimeValue {
     let len = rt_string_len(string);
-    if len <= 0 {
+    if len < 0 {
         return string;
+    }
+    if len == 0 {
+        // Shared empty string, never the receiver (see `trim_string_with`).
+        return rt_string_new(std::ptr::null(), 0);
     }
     let data = rt_string_data(string);
     if data.is_null() {
@@ -7496,8 +7813,12 @@ pub extern "C" fn rt_string_to_upper(string: RuntimeValue) -> RuntimeValue {
 #[no_mangle]
 pub extern "C" fn rt_string_to_lower(string: RuntimeValue) -> RuntimeValue {
     let len = rt_string_len(string);
-    if len <= 0 {
+    if len < 0 {
         return string;
+    }
+    if len == 0 {
+        // Shared empty string, never the receiver (see `trim_string_with`).
+        return rt_string_new(std::ptr::null(), 0);
     }
     let data = rt_string_data(string);
     if data.is_null() {
@@ -7786,6 +8107,10 @@ pub extern "C" fn rt_string_contains(string: RuntimeValue, needle: RuntimeValue)
 /// Returns the byte index, or -1 if not found
 #[no_mangle]
 pub extern "C" fn rt_string_rfind(string: RuntimeValue, needle: RuntimeValue) -> i64 {
+    // Seed objects share this ABI for text rfind and array last_index_of.
+    if string.heap_type() == Some(HeapObjectType::Array) {
+        return rt_array_last_index_of(string, needle);
+    }
     let str_len = rt_string_len(string);
     let needle_len = rt_string_len(needle);
 
@@ -8224,6 +8549,37 @@ pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step:
                 result
             }
         }
+        Some(HeapObjectType::Tuple) => {
+            let Some(tup) = get_typed_ptr::<RuntimeTuple>(collection, HeapObjectType::Tuple) else {
+                return RuntimeValue::NIL;
+            };
+            unsafe {
+                let len = (*tup).len as i64;
+                let start = if start < 0 {
+                    (len + start).max(0)
+                } else {
+                    start.min(len)
+                };
+                let end = if end < 0 { (len + end).max(0) } else { end.min(len) };
+                if start >= end {
+                    return rt_tuple_new(0);
+                }
+                let result_len = ((end - start + step - 1) / step) as u64;
+                let result = rt_tuple_new(result_len);
+                if result.is_nil() {
+                    return result;
+                }
+                let src_slice = (*tup).as_slice();
+                let mut idx = start;
+                let mut out = 0u64;
+                while idx < end {
+                    rt_tuple_set(result, out, src_slice[idx as usize]);
+                    out += 1;
+                    idx += step;
+                }
+                result
+            }
+        }
         Some(HeapObjectType::String) => {
             let Some(str_ptr) = get_typed_ptr::<RuntimeString>(collection, HeapObjectType::String) else {
                 return RuntimeValue::NIL;
@@ -8322,6 +8678,40 @@ pub extern "C" fn rt_slice_text_bytes(collection: RuntimeValue, start: i64, end:
             );
         }
         rt_string_new(data.add(start as usize), (end - start) as u64)
+    }
+}
+
+/// Todo 1125: `rt_slice_text_bytes` twin for the JIT release lane that NEVER
+/// returns its string receiver (not even for a whole-string `substring(0)`),
+/// so the caller can own and release the result. Non-string receivers and
+/// `step < 1` keep `rt_slice_text_bytes`'s behavior.
+#[no_mangle]
+pub extern "C" fn rt_string_slice_fresh(collection: RuntimeValue, start: i64, end: i64, step: i64) -> RuntimeValue {
+    let Some(str_ptr) = get_typed_ptr::<RuntimeString>(collection, HeapObjectType::String) else {
+        return rt_slice_text_bytes(collection, start, end, step);
+    };
+    if step != 1 {
+        return rt_slice_text_bytes(collection, start, end, step);
+    }
+    unsafe {
+        let len = (*str_ptr).len as i64;
+        let finish = end.max(0).min(len);
+        let begin = start.max(0).min(finish);
+        if begin >= finish {
+            return rt_string_new(std::ptr::null(), 0);
+        }
+        let data = str_ptr.add(1) as *const u8;
+        if crate::text_slice_audit::enabled() {
+            let src = std::slice::from_raw_parts(data, len as usize);
+            crate::text_slice_audit::note(
+                crate::text_slice_audit::site::RT_SLICE_RUST,
+                begin,
+                finish,
+                src,
+                &src[begin as usize..finish as usize],
+            );
+        }
+        rt_string_new(data.add(begin as usize), (finish - begin) as u64)
     }
 }
 
@@ -8599,14 +8989,32 @@ pub extern "C" fn rt_array_filter(array: RuntimeValue, closure: RuntimeValue) ->
     }
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
+    let facts = ClosureCallFacts::of(closure, 1);
     unsafe {
         for item in (*arr).elements() {
-            if func(closure, item).truthy() {
+            // Todo 1124: an element of a packed `[f64]` is a fresh box.
+            let fresh_item = (*arr).is_f64_packed();
+            let verdict = func(closure, item);
+            let keep = verdict.truthy();
+            if facts.fresh_result() {
+                rt_float_release_fresh(verdict);
+            }
+            if keep {
                 rt_array_push(result, item);
+            }
+            if fresh_item && facts.consumes(0) && (!keep || is_packed_f64_array(result)) {
+                rt_float_release_fresh(item);
             }
         }
     }
     result
+}
+
+/// Todo 1124: `array` is a packed `[f64]`: reading an element answers a
+/// fresh box, and a float pushed into it is stored by value (the pushed box
+/// is no longer referenced).
+fn is_packed_f64_array(array: RuntimeValue) -> bool {
+    get_typed_ptr_packed::<RuntimeArray>(array, HeapObjectType::Array).is_some_and(|a| unsafe { (*a).is_f64_packed() })
 }
 
 /// Return the first element for which the closure predicate is truthy.
@@ -8619,10 +9027,21 @@ pub extern "C" fn rt_array_find(array: RuntimeValue, closure: RuntimeValue) -> R
     }
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
+    let facts = ClosureCallFacts::of(closure, 1);
     unsafe {
         for item in (*arr).elements() {
-            if func(closure, item).truthy() {
+            // Todo 1124: an element of a packed `[f64]` is a fresh box.
+            let fresh_item = (*arr).is_f64_packed();
+            let verdict = func(closure, item);
+            let hit = verdict.truthy();
+            if facts.fresh_result() {
+                rt_float_release_fresh(verdict);
+            }
+            if hit {
                 return item;
+            }
+            if fresh_item && facts.consumes(0) {
+                rt_float_release_fresh(item);
             }
         }
     }
@@ -8700,10 +9119,22 @@ pub extern "C" fn rt_array_map(array: RuntimeValue, closure: RuntimeValue) -> Ru
     }
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
+    let facts = ClosureCallFacts::of(closure, 1);
     let mut i: i64 = 0;
     while i < rt_array_len(array) {
+        // Todo 1124: an element of a packed `[f64]` is a fresh box, and a
+        // fresh result pushed into a packed result is stored by value.
+        let fresh_item = facts.consumes(0) && is_packed_f64_array(array);
         let item = rt_array_get(array, i);
-        rt_array_push(result, func(closure, item));
+        let item_token = fresh_item.then(|| rt_float_unscoped_token(item));
+        let mapped = func(closure, item);
+        rt_array_push(result, mapped);
+        if let Some(token) = item_token {
+            rt_float_release_fresh(token);
+        }
+        if facts.fresh_result() && is_packed_f64_array(result) {
+            rt_float_release_fresh(mapped);
+        }
         i += 1;
     }
     result
@@ -8763,10 +9194,19 @@ pub extern "C" fn rt_array_each(array: RuntimeValue, closure: RuntimeValue) -> R
     }
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
+    let facts = ClosureCallFacts::of(closure, 1);
     let mut i: i64 = 0;
     while i < rt_array_len(array) {
+        // Todo 1124: an element of a packed `[f64]` is a fresh box.
+        let fresh_item = facts.consumes(0) && is_packed_f64_array(array);
         let item = rt_array_get(array, i);
-        func(closure, item);
+        let answered = func(closure, item);
+        if facts.fresh_result() {
+            rt_float_release_fresh(answered);
+        }
+        if fresh_item {
+            rt_float_release_fresh(item);
+        }
         i += 1;
     }
     array
@@ -8796,11 +9236,27 @@ pub extern "C" fn rt_array_reduce(array: RuntimeValue, init: RuntimeValue, closu
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue, RuntimeValue) -> RuntimeValue =
         unsafe { std::mem::transmute(func_ptr) };
+    // Todo 1124: an element of a packed `[f64]` is a fresh box; an
+    // accumulator the closure answered fresh is this loop's own (never
+    // `init`, never the answer handed back) and dies when the next call
+    // consumes it.
+    let facts = ClosureCallFacts::of(closure, 2);
     let mut acc = init;
+    let mut acc_owned = false;
     let mut i: i64 = 0;
     while i < rt_array_len(array) {
+        let fresh_item = facts.consumes(1) && is_packed_f64_array(array);
         let item = rt_array_get(array, i);
-        acc = func(closure, acc, item);
+        let item_token = fresh_item.then(|| rt_float_unscoped_token(item));
+        let next = func(closure, acc, item);
+        if acc_owned && facts.consumes(0) {
+            rt_float_release_fresh(acc);
+        }
+        if let Some(token) = item_token {
+            rt_float_release_fresh(token);
+        }
+        acc = next;
+        acc_owned = facts.fresh_result();
         i += 1;
     }
     acc
@@ -9529,13 +9985,37 @@ pub extern "C" fn rt_array_all(array: RuntimeValue, closure: RuntimeValue) -> i6
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
     let mut i: i64 = 0;
+    let facts = ClosureCallFacts::of(closure, 1);
     while i < rt_array_len(array) {
-        if !func(closure, rt_array_get(array, i)).truthy() {
+        if !call_predicate_releasing(func, closure, array, i, facts) {
             return 0;
         }
         i += 1;
     }
     1
+}
+
+/// Todo 1124: `func(closure, array[i]).truthy()`, freeing the element box
+/// (fresh when `array` is a packed `[f64]`) and the verdict box when the
+/// closure's facts say they die with the call.
+fn call_predicate_releasing(
+    func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue,
+    closure: RuntimeValue,
+    array: RuntimeValue,
+    i: i64,
+    facts: ClosureCallFacts,
+) -> bool {
+    let fresh_item = facts.consumes(0) && is_packed_f64_array(array);
+    let item = rt_array_get(array, i);
+    let verdict = func(closure, item);
+    let truthy = verdict.truthy();
+    if facts.fresh_result() {
+        rt_float_release_fresh(verdict);
+    }
+    if fresh_item {
+        rt_float_release_fresh(item);
+    }
+    truthy
 }
 
 /// Check if any element is truthy
@@ -9593,8 +10073,9 @@ pub extern "C" fn rt_array_any(array: RuntimeValue, closure: RuntimeValue) -> i6
 
     let func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue = unsafe { std::mem::transmute(func_ptr) };
     let mut i: i64 = 0;
+    let facts = ClosureCallFacts::of(closure, 1);
     while i < rt_array_len(array) {
-        if func(closure, rt_array_get(array, i)).truthy() {
+        if call_predicate_releasing(func, closure, array, i, facts) {
             return 1;
         }
         i += 1;
@@ -11712,6 +12193,25 @@ mod text_len_slice_codepoint_tests {
     }
 
     #[test]
+    fn string_count_matches_split_len_minus_one() {
+        for (hay, needle, want) in [
+            ("abcabc", "bc", 2),
+            ("aaaa", "aa", 2),
+            ("abc", "z", 0),
+            ("", "a", 0),
+            ("", "", 0),
+            ("abc", "", 3),
+            ("h\u{e9}llo", "\u{e9}", 1),
+            ("h\u{e9}llo", "", 5),
+        ] {
+            let s = t(hay);
+            let d = t(needle);
+            assert_eq!(rt_string_count(s, d), want, "{hay:?}.count({needle:?})");
+            assert_eq!(rt_string_count(s, d), rt_array_len(rt_string_split(s, d)) - 1);
+        }
+    }
+
+    #[test]
     fn index_of_and_rfind_return_byte_offsets() {
         // Owner decision 2026-11-07 (ADR-005 "Staging"): the find family is
         // byte-offset, like `byte_at` / `substring`, bounded by `byte_len()`.
@@ -11885,6 +12385,29 @@ mod transient_scope_stale_entry_tests {
         assert!(rt_transient_array_scope_end());
         assert_eq!(survivor.heap_type(), Some(HeapObjectType::String), "persistent string freed by scope end");
         assert_eq!(rt_string_free(survivor), 1);
+    }
+
+    /// Todo 1125: a string a scope owned answers 0 at its creation, so the
+    /// compiler's release after the scope end frees nothing, not even a
+    /// kept string that took its address.
+    #[test]
+    fn string_made_in_a_scope_is_not_released_after_its_end() {
+        let text = "scope-owned-text-probe";
+        let free = rt_string_new(text.as_ptr(), text.len() as u64);
+        assert_eq!(rt_string_unscoped(free), 1);
+        assert!(rt_transient_array_scope_begin());
+        let scoped = rt_string_new(text.as_ptr(), text.len() as u64);
+        let owned = rt_string_unscoped(scoped);
+        assert_eq!(owned, 0, "the scope owns it and frees it at its end");
+        assert!(rt_transient_array_scope_end());
+        // Whatever now sits at the address (the allocator may reuse it), the
+        // creation-time answer refuses the release.
+        let kept = rt_string_new(text.as_ptr(), text.len() as u64);
+        assert_eq!(rt_string_release_fresh(kept, owned), 0);
+        assert_eq!(kept.heap_type(), Some(HeapObjectType::String), "kept string freed");
+        assert_eq!(rt_string_unscoped(RuntimeValue::from_int(3)), 0);
+        assert_eq!(rt_string_release_fresh(free, 1), 1);
+        assert_eq!(rt_string_free(kept), 1);
     }
 
     #[test]
@@ -12116,6 +12639,38 @@ mod rt_string_chars_tests {
 
         let idx_opt = rt_string_index_of(raw_str(b"a\xa9b"), mid_slice);
         assert_eq!(super::super::objects::rt_enum_payload(idx_opt).as_int(), 1);
+    }
+
+    #[test]
+    fn rt_string_char_code_at_cursor_handles_sequential_interleaved_and_backward_utf8() {
+        // ASCII prefix + 2-byte ('é' = 0xE9), 3-byte ('한' = 0xD55C), 4-byte ('😀' = 0x1F600)
+        let mut s_a = String::from("ab");
+        for _ in 0..400 {
+            s_a.push('é');
+            s_a.push('한');
+            s_a.push('😀');
+        }
+        let s_b = "pre-\u{00e9}-\u{d55c}-\u{1f600}-tail";
+        let rv_a = raw_str(s_a.as_bytes());
+        let rv_b = raw_str(s_b.as_bytes());
+
+        // Forward sequential scan interleaved with s_b tests 4-slot cursor hits and UTF-8 widths
+        let expected_a: Vec<i64> = s_a.chars().map(|c| c as i64).collect();
+        let expected_b: Vec<i64> = s_b.chars().map(|c| c as i64).collect();
+        for i in 0..expected_a.len() {
+            assert_eq!(rt_string_char_code_at(rv_a, i as i64), expected_a[i], "a[{i}]");
+            if i < expected_b.len() {
+                assert_eq!(rt_string_char_code_at(rv_b, i as i64), expected_b[i], "b[{i}]");
+            }
+        }
+        // Backward jump resets safely instead of returning forward-cached codepoint
+        assert_eq!(rt_string_char_code_at(rv_a, 2), 'é' as i64);
+        assert_eq!(rt_string_char_code_at(rv_a, 3), '한' as i64);
+        assert_eq!(rt_string_char_code_at(rv_a, 4), '😀' as i64);
+        assert_eq!(rt_string_char_code_at(rv_a, 0), 'a' as i64);
+        // Out-of-bounds indices return 0
+        assert_eq!(rt_string_char_code_at(rv_a, expected_a.len() as i64), 0);
+        assert_eq!(rt_string_char_code_at(rv_a, -1), 0);
     }
 }
 

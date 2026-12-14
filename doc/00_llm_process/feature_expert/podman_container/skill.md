@@ -13,7 +13,7 @@ records what it shares with that path.
 - Layer: `src/lib/nogc_sync_mut/container_session/podman_session_v1.spl`
 - cs consumer: `src/app/llm_caret/cs_container.spl`, wired in `cs_dashboard.spl`
   (`launch:` / `pane:kill`) and `cs_main.spl` (`/quit`)
-- Test-runner consumer: `src/lib/nogc_sync_mut/test_runner/test_runner_container.spl`
+- Test-runner consumer: `src/app/test_runner/nogc_sync_mut/test_runner_container.spl`
 - Specs: `test/01_unit/lib/nogc_sync_mut/container_session/podman_session_v1_spec.spl`,
   `test/01_unit/app/llm_caret/cs_container_spec.spl`,
   `test/01_unit/lib/nogc_sync_mut/test_runner/container_bounded_run_spec.spl`,

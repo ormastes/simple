@@ -1,6 +1,6 @@
 # Phase 3 Result local match loses its declared enum owner
 
-Status: OPEN; native behavioral mechanisms qualified for four method-call sites
+Status: CLOSED (verified 2026-12-13 on rc-1.0.0-rc.74) — prior note: OPEN; native behavioral mechanisms qualified for four method-call sites
 and four generic codec sites. Combined production-owner qualification pending.
 Canonical ID: `phase3_result_local_match_owner_2026_10_26`.
 Authoritative DB reconciliation is pending: no qualified full CLI is available.

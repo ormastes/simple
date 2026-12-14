@@ -1,4 +1,6 @@
 # Bug: `type X = Y` alias declarations are discarded at parse time — nothing downstream can see them
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ..._FlatAstBridge` or `35.semantics`. ## Fix direction (prerequisite chain) 1. New arena decl
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

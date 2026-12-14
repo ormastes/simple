@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 5 | 5 | 0 | 0 |
+| 6 | 6 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ DBFS Hosted Seam Specification
 | Category | Other |
 | Status | Active |
 | Source | `test/02_integration/storage/dbfs/dbfs_no_regression_spec.spl` |
-| Updated | 2026-08-26 |
+| Updated | 2026-12-13 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 DBFS Hosted Seam Specification
@@ -30,110 +30,95 @@ with shared filesystem regression coverage.
 
 ## Scenarios
 
+The canonical mount root is a directory. A trailing slash on a non-root path returns InvalidArg. Each file case checks the initial miss before creating and reopening the empty file.
+
 ### DBFS hosted seam — mount and stat
 
 #### DBFS volume mounts without error
 
-**Manual warnings:**
-- invalid manual visibility metadata: # @manual scenario evidence (expected show, folded, detail, or skip)
-
-
-- DBFS volume mounts without error
-
-
 <details>
-<summary>Executable SPipe</summary>
-
-Runnable source: 4 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
+<summary>Executable SSpec</summary>
 
 ```simple
-# @req REQ-SSPEC-INTEGRATION
-step("DBFS volume mounts without error")
 val mt = make_dbfs_mounted()
 assert_mount_root_is_dir(mt, "/data")
 ```
 
 </details>
 
-#### stat on DBFS root returns is_dir=true
-
-- stat on DBFS root returns is_dir=true
-
+#### stat accepts the canonical DBFS root and rejects a trailing slash
 
 <details>
-<summary>Executable SPipe</summary>
-
-Runnable source: 4 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
+<summary>Executable SSpec</summary>
 
 ```simple
-# @req REQ-SSPEC-INTEGRATION
-step("stat on DBFS root returns is_dir=true")
 val mt = make_dbfs_mounted()
-assert_mount_root_slash_is_dir(mt, "/data")
+assert_mount_root_spelling(mt, "/data")
 ```
 
 </details>
 
 ### DBFS hosted seam — readdir and open
 
-#### readdir on DBFS root returns a stable empty-or-better listing
-
-- readdir on DBFS root returns a stable empty-or-better listing
-
+#### a fresh DBFS root has no directory entries
 
 <details>
-<summary>Executable SPipe</summary>
-
-Runnable source: 4 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
+<summary>Executable SSpec</summary>
 
 ```simple
-# @req REQ-SSPEC-INTEGRATION
-step("readdir on DBFS root returns a stable empty-or-better listing")
 val mt = make_dbfs_mounted()
-assert_readdir_on_root_is_stable(mt, "/data")
+assert_empty_mount_root(mt, "/data")
 ```
 
 </details>
 
 #### open on a DBFS path returns a valid handle
 
-- open on a DBFS path returns a valid handle
-
-
 <details>
-<summary>Executable SPipe</summary>
-
-Runnable source: 4 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
+<summary>Executable SSpec</summary>
 
 ```simple
-# @req REQ-SSPEC-INTEGRATION
-step("open on a DBFS path returns a valid handle")
-val mt = make_dbfs_mounted()
-assert_open_returns_handle(mt, "/data/README.TXT")
+var mt = create_empty_readme(make_dbfs_mounted(), "/data/README.TXT")
+val handle = mt.open("/data/README.TXT", OpenFlags.read_only()).unwrap()
+expect(handle.id > 0).to_equal(true)
+mt.close(handle).unwrap()
 ```
 
 </details>
 
 #### read on DBFS returns empty content rather than erroring
 
-- read on DBFS returns empty content rather than erroring
-
-
 <details>
-<summary>Executable SPipe</summary>
-
-Runnable source: 4 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
+<summary>Executable SSpec</summary>
 
 ```simple
-# @req REQ-SSPEC-INTEGRATION
-step("read on DBFS returns empty content rather than erroring")
-val mt = make_dbfs_mounted()
-assert_read_returns_empty_or_better(mt, "/data/README.TXT")
+var mt = create_empty_readme(make_dbfs_mounted(), "/data/README.TXT")
+val handle = mt.open("/data/README.TXT", OpenFlags.read_only()).unwrap()
+expect(mt.read(handle, 13).unwrap()).to_equal("")
+mt.close(handle).unwrap()
+```
+
+</details>
+
+#### opens real DBFS bytes for execution without creating misses
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+var table = make_dbfs_mounted()
+val created = table.open("/data/program.smf", OpenFlags.create_write()).unwrap()
+table.write(created, "SMF1").unwrap()
+table.close(created).unwrap()
+expect(table.stat("/data/program.smf").unwrap().size).to_equal(4)
+val binding = table.open_for_execute("/data/program.smf", ExecuteTrust.Trusted).unwrap()
+expect(binding.backend_name).to_equal("DbFsDriver")
+expect(binding.size).to_equal(4)
+expect(table.execute_binding_is_current(binding)).to_equal(true)
+expect(table.pread(binding.file_handle, 0, binding.size).unwrap()).to_equal("SMF1")
+table.close(binding.file_handle).unwrap()
+expect(table.open_for_execute("/data/missing.smf", ExecuteTrust.Trusted).is_err()).to_equal(true)
+expect(table.stat("/data/missing.smf").is_err()).to_equal(true)
 ```
 
 </details>
@@ -142,8 +127,8 @@ assert_read_returns_empty_or_better(mt, "/data/README.TXT")
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 5 |
-| Active scenarios | 5 |
+| Total scenarios | 6 |
+| Active scenarios | 6 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -161,6 +146,8 @@ Requirements covered by the scenarios in this manual:
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
+
+The historical generation receipt below predates the hosted fixture update.
 
 - Canonical SPipe generation for source `69a35f38382f334e1b4d9f568807b6620a38572d8ff22d897ca38148a47aa81d`; maintenance tool `1`, rules `ssdoc-rules/1`.
 

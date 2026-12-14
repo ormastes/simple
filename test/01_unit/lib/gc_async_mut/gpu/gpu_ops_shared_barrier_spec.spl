@@ -1,0 +1,101 @@
+# Unit spec for cooperative shared-memory exchange and gpu_syncthreads barrier in emulated CPU GPU executor (TODO #22).
+
+use std.spec.*
+use std.gc_async_mut.gpu_ops.{
+    gpu_block_id_x, gpu_block_id_y, gpu_local_id_x, gpu_local_id_y,
+    gpu_block_dim_x, gpu_global_id_x,
+    gpu_shared_alloc_i64, gpu_shared_write_i64, gpu_shared_read_i64,
+    gpu_shared_alloc_f64, gpu_shared_write_f64, gpu_shared_read_f64,
+    gpu_shared_array_i32, gpu_shared_store_i32, gpu_shared_load_i32,
+    gpu_syncthreads, gpu_barrier_step, gpu_barrier_sync_count,
+    gpu_launch_emulated, gpu_launch_emulated_phased
+}
+
+var _red_input: [i64] = []
+var _red_block_sums: [i64] = []
+var _mat_in: [f64] = []
+var _mat_out: [f64] = []
+var _iso_seen: [i64] = []
+
+fn _iso_phase_write():
+    val s = gpu_shared_array_i32(2)
+    if gpu_local_id_x() == 0:
+        gpu_shared_store_i32(s, 0, (gpu_block_id_x() + 1) * 111)
+
+fn _iso_phase_read():
+    val s = gpu_shared_array_i32(2)
+    if gpu_local_id_x() == 1:
+        _iso_seen[gpu_block_id_x()] = gpu_shared_load_i32(s, 0)
+
+fn _tiled_reduction_kernel():
+    val s = gpu_shared_alloc_i64(4)
+    val lx = gpu_local_id_x()
+    val bx = gpu_block_id_x()
+    val gx = gpu_global_id_x()
+    if gpu_barrier_step(0):
+        gpu_shared_write_i64(s, lx, _red_input[gx])
+    gpu_syncthreads()
+    if gpu_barrier_step(1):
+        if lx < 2:
+            val summed = gpu_shared_read_i64(s, lx) + gpu_shared_read_i64(s, lx + 2)
+            gpu_shared_write_i64(s, lx, summed)
+    gpu_syncthreads()
+    if gpu_barrier_step(2):
+        if lx == 0:
+            _red_block_sums[bx] = gpu_shared_read_i64(s, 0) + gpu_shared_read_i64(s, 1)
+
+fn _transpose_phase_load():
+    val tile = gpu_shared_alloc_f64(4)
+    val lx = gpu_local_id_x()
+    val ly = gpu_local_id_y()
+    val bx = gpu_block_id_x()
+    val by = gpu_block_id_y()
+    # 4x4 matrix with 2x2 tiles
+    val gx = bx * 2 + lx
+    val gy = by * 2 + ly
+    gpu_shared_write_f64(tile, ly * 2 + lx, _mat_in[gy * 4 + gx])
+
+fn _transpose_phase_store():
+    val tile = gpu_shared_alloc_f64(4)
+    val lx = gpu_local_id_x()
+    val ly = gpu_local_id_y()
+    val bx = gpu_block_id_x()
+    val by = gpu_block_id_y()
+    # Transposed destination block (by, bx) reading swapped shared (lx, ly)
+    val out_x = by * 2 + lx
+    val out_y = bx * 2 + ly
+    _mat_out[out_y * 4 + out_x] = gpu_shared_read_f64(tile, lx * 2 + ly)
+
+describe "Emulated GPU shared memory & gpu_syncthreads barrier (TODO #22)":
+    it "performs multi-block shared-memory tree reduction via gpu_launch_emulated + gpu_barrier_step":
+        _red_input = [10, 20, 30, 40, 5, 15, 25, 35]
+        _red_block_sums = [0, 0]
+        val launched = gpu_launch_emulated((2, 1, 1), (4, 1, 1), _tiled_reduction_kernel)
+        expect(launched).to_equal(8)
+        expect(_red_block_sums[0]).to_equal(100)
+        expect(_red_block_sums[1]).to_equal(80)
+        expect(gpu_barrier_sync_count() > 0).to_equal(true)
+
+    it "performs 2D tiled transpose across blocks using gpu_launch_emulated_phased":
+        _mat_in = [
+            1.0,  2.0,  3.0,  4.0,
+            5.0,  6.0,  7.0,  8.0,
+            9.0, 10.0, 11.0, 12.0,
+            13.0, 14.0, 15.0, 16.0
+        ]
+        _mat_out = [for _i in 0..16: 0.0]
+        val launched = gpu_launch_emulated_phased((2, 2, 1), (2, 2, 1), [_transpose_phase_load, _transpose_phase_store])
+        expect(launched).to_equal(16)
+        expect(gpu_barrier_sync_count()).to_equal(4)
+        # Spot-check transposed values: M^T[r, c] == M[c, r]
+        expect(_mat_out[0 * 4 + 1]).to_equal(5.0)
+        expect(_mat_out[1 * 4 + 0]).to_equal(2.0)
+        expect(_mat_out[2 * 4 + 3]).to_equal(15.0)
+        expect(_mat_out[3 * 4 + 2]).to_equal(12.0)
+
+    it "isolates per-block shared arrays between distinct blocks":
+        _iso_seen = [0, 0]
+        val ok = gpu_launch_emulated_phased((2, 1, 1), (2, 1, 1), [_iso_phase_write, _iso_phase_read])
+        expect(ok).to_equal(4)
+        expect(_iso_seen[0]).to_equal(111)
+        expect(_iso_seen[1]).to_equal(222)

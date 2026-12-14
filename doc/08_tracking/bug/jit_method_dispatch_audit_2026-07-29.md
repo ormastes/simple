@@ -1,4 +1,6 @@
 # Bug: Cranelift JIT builtin-method dispatch audit — what's left after the index_of/first/last/pop/... fixes
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## OPEN — triaged 2026-11-25: Rust-seed-only audit; blocked on a cargo seed rebuild
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

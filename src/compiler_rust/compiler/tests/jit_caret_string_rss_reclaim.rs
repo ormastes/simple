@@ -27,7 +27,11 @@ fn run_jit(src: &str) -> (i64, i64, i64, usize) {
             f.blocks
                 .iter()
                 .flat_map(|b| &b.instructions)
-                .filter(|inst| matches!(inst, mir::MirInst::Drop { .. }))
+                .filter(|inst| {
+                    matches!(inst, mir::MirInst::Drop { .. })
+                        || matches!(inst, mir::MirInst::Call { target, .. }
+                            if matches!(target.name(), "rt_string_release_fresh" | "rt_string_free"))
+                })
                 .count()
         })
         .sum();

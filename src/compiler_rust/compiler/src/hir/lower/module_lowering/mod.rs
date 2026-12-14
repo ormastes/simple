@@ -32,4 +32,4 @@ pub(crate) use flatten_struct_owner::{
     interpreter_class_collisions, qualify_flattened_classes_for_interpreter, resolve_owned_struct, struct_scope_for, FlattenStructOwners,
     FlattenStructScope,
 };
-pub(crate) use function::{ast_extern_runtime_target, ast_function_abi_override, block_uses_self, node_any, AstFnAbiOverride, AstProbe};
+pub(crate) use function::{ast_extern_runtime_target, extern_attribute_link_target, ast_function_abi_override, block_uses_self, node_any, AstFnAbiOverride, AstProbe};

@@ -1086,3 +1086,29 @@ imports" and
   `SIMPLE_NATIVE_BUILD_RUST=1 <seed> native-build --source src --entry
   src/main.spl --backend llvm --runtime-path <dir with libsimple_runtime.a>`.
 - Bug: `doc/08_tracking/bug/seed_free_fn_byte_len_hijacks_text_byte_len_stage2_scv_cold_init_2026-11-28.md`.
+
+## Seed E1003 on a lambda whose result holds an array literal (2026-12-10)
+
+The seed types `[]` as `[i32; 0]` and `["a"]` as `[text; 1]`. The fn-value
+argument check (todo 1123, `check_fn_value_call_args` in
+`src/compiler_rust/compiler/src/hir/lower/expr/calls.rs`) compared a lambda's
+inferred signature with the declared one structurally, so
+`\task, cache: (rc, [], "")` passed to `fn(..) -> (i64, [text], text)` was
+E1003 and Stage 2 stopped at `src/app/cli/native_build_worker_entry.spl`. The
+message printed both sides as `fn(_, _) -> _`; release now names the differing
+position (`fn_signature_difference`) and typed the one call site in source
+(`019ccca39d5`). A lambda closure's array-literal result is accepted against
+the declared unsized array (`literal_result_fits`: result position, closures
+only, one direction, and only for a body with no explicit `return`, since a
+lambda's type is its tail type alone); the closure local is bound to the
+declared signature. Not fixed, filed as their own `seed_*_2026-12-10` rows: a
+named function with no annotated result returning such a literal, `f = \x: []`
+into a typed fn local, an early `return` in a lambda never judged against the
+slot, an alias escaping the binding, and an unchecked direct call. Tests:
+`src/compiler_rust/compiler/tests/fn_value_arg_tuple_result.rs`. Bug:
+`seed_fn_value_arg_array_literal_result_false_e1003_2026-12-10`.
+To check one file's HIR against a seed without a full Stage 2, run the seed's
+`native-build --entry <file> --entry-closure --backend cranelift` with an
+optimized (`--profile bootstrap`) seed: about 6 min for the worker entry
+closure; a dev-profile seed needs hours. The Rust seed's `native-build` has no
+`--help`: it starts a build in the current directory.

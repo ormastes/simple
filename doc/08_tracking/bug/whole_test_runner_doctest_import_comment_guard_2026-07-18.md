@@ -1,4 +1,6 @@
 # Whole test runner skipped comment-only mode
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ...un as having no enabled test lane. ## Fix and prevention The app entrypoint now imports th
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

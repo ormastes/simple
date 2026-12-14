@@ -3,8 +3,8 @@ use simple_parser::ast::Type;
 use crate::error::{codes, CompileError, ErrorContext};
 use crate::interpreter::interpreter_state::BLOCK_SCOPED_ENUMS;
 use crate::semantics::{
-    bool_cast, cast_bool_to_numeric, cast_float_to_numeric, cast_int_to_numeric, string_cast, CastNumericResult,
-    NumericType,
+    bool_cast, cast_bool_to_numeric, cast_float_to_numeric, cast_int_to_numeric, cast_uint_to_numeric, string_cast,
+    CastNumericResult, NumericType,
 };
 use crate::value::Value;
 
@@ -143,7 +143,7 @@ fn finalize_numeric_cast(result: CastNumericResult, target: NumericType) -> Valu
 fn cast_to_numeric(val: Value, target: NumericType) -> Result<Value, CompileError> {
     match val {
         Value::Int(i) => Ok(finalize_numeric_cast(cast_int_to_numeric(i, target), target)),
-        Value::UInt { value, .. } => Ok(finalize_numeric_cast(cast_int_to_numeric(value as i64, target), target)),
+        Value::UInt { value, .. } => Ok(finalize_numeric_cast(cast_uint_to_numeric(value, target), target)),
         Value::Float(f) => Ok(finalize_numeric_cast(cast_float_to_numeric(f, target), target)),
         Value::Float32(f) => Ok(finalize_numeric_cast(cast_float_to_numeric(f as f64, target), target)),
         Value::Bool(b) => Ok(finalize_numeric_cast(cast_bool_to_numeric(b, target), target)),
@@ -276,6 +276,30 @@ fn cast_to_char(val: Value) -> Result<Value, CompileError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uint_to_float_uses_unsigned_magnitude() {
+        let umax = Value::UInt {
+            value: u64::MAX,
+            width: 64,
+        };
+        assert_eq!(
+            cast_value(umax.clone(), &Type::Simple("f64".to_string())).unwrap(),
+            Value::Float(18446744073709551616.0)
+        );
+        assert_eq!(
+            cast_value(umax, &Type::Simple("f32".to_string())).unwrap(),
+            Value::Float32(18446744073709551616.0 as f32)
+        );
+        let high_bit = Value::UInt {
+            value: 1u64 << 63,
+            width: 64,
+        };
+        assert_eq!(
+            cast_value(high_bit, &Type::Simple("f64".to_string())).unwrap(),
+            Value::Float(9223372036854775808.0)
+        );
+    }
 
     #[test]
     fn packed_u8_array_type_assertion_is_zero_copy() {

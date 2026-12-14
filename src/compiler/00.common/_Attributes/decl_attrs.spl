@@ -17,24 +17,18 @@ use compiler.common.attributes.*
 #
 # Returns a LayoutAttr for use in type layout computation.
 
-# bypass: parsing functions need L1 (Attribute/Expr) and L3 (LayoutAttr/TypeLayoutKind) types.
+# Parsing consumes frontend Attribute and Expr nodes and returns common layout attributes.
 # Split deferred — spawn_analysis.spl (L1) consumes parse_function_attrs/parse_task_attr,
 # so moving parsing fns to L2 would create a new L1→L2 violation.
 use compiler.frontend.parser_types.{Attribute}
 use compiler.frontend.parser_types_expr.{Expr, ExprKind, expr_kind}
-use compiler.types.type_layout.{
-    LayoutAttr, TypeLayoutKind,
-    PlatformAbi, PlatformBit, PlatformPredicate, PlatformVariant, PlatformParseResult,
-    PlatformLayoutDiagnostic, platform_abi_from_text, platform_bit_from_text,
-    platform_cpu_from_text, platform_os_from_text,
-    platform_predicate_default, platform_validate_variants
-}
+use compiler.common.layout_attributes.{LayoutAttr, TypeLayoutKind}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.data.attribute_schema_v1.{AttrPlacementV1}
 use compiler.common.gpu_target_metadata.{
     gpu_target_metadata_canonical_at
 }
-use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
 
 @unsafe(reason: "observe live build session id before permanent default caching", capabilities: [ffi])
 extern fn rt_session_heap_id() -> u32
@@ -319,28 +313,32 @@ fn parse_optimization_req_attrs(attrs: [Attribute]) -> OptimizationReq:
         if attr.name == "must":
             level = OptimizationReqLevel.Must
             if attr.args.len() > 0:
-                val backend_name = extract_string_arg(attr.args[0])
-                backend = backend_from_text(backend_name)
+                val tag = extract_tag_arg(attr.args[0])
+                if tag.is_valid_form:
+                    backend = backend_from_text(tag.spelling)
             else:
                 # @must without args defaults to requiring any SIMD
                 backend = OptimizationBackend.Simd
         elif attr.name == "prefer":
             level = OptimizationReqLevel.Prefer
             if attr.args.len() > 0:
-                val backend_name = extract_string_arg(attr.args[0])
-                backend = backend_from_text(backend_name)
+                val tag = extract_tag_arg(attr.args[0])
+                if tag.is_valid_form:
+                    backend = backend_from_text(tag.spelling)
             else:
                 backend = OptimizationBackend.Simd
         elif attr.name == "error_not":
             level = OptimizationReqLevel.ErrorNot
             if attr.args.len() > 0:
-                val backend_name = extract_string_arg(attr.args[0])
-                backend = backend_from_text(backend_name)
+                val tag = extract_tag_arg(attr.args[0])
+                if tag.is_valid_form:
+                    backend = backend_from_text(tag.spelling)
         elif attr.name == "warn_not":
             level = OptimizationReqLevel.WarnNot
             if attr.args.len() > 0:
-                val backend_name = extract_string_arg(attr.args[0])
-                backend = backend_from_text(backend_name)
+                val tag = extract_tag_arg(attr.args[0])
+                if tag.is_valid_form:
+                    backend = backend_from_text(tag.spelling)
 
     OptimizationReq(level: level, backend: backend)
 
@@ -377,9 +375,9 @@ pub fn parse_export_attrs(attrs: [Attribute]) -> ExportAttr?:
     for attr in attrs:
         if attr.name == "export":
             if attr.args.len() > 0:
-                # First arg should be the ABI string, e.g. "C"
-                val abi = extract_string_arg(attr.args[0])
-                if abi == "C":
+                # First arg should be the ABI tag, e.g. @export(C) or legacy @export("C")
+                val abi_tag = extract_tag_arg(attr.args[0])
+                if abi_tag.is_valid_form and abi_tag.spelling == "C":
                     found = true
                     is_export_c = true
 
@@ -823,6 +821,9 @@ struct FunctionAttr:
     is_comdat_instance: bool = false
     # @must_use: a discarded result of this function is a finding (ROB-USE-02).
     is_must_use: bool = false
+    # @layout(phase="startup"|"first_frame"|"steady"|"cold") — code-locality
+    # phase for the link order (MirFunction.layout_phase); "" when absent.
+    layout_phase: text = ""
 
 impl FunctionAttr:
     static fn default() -> FunctionAttr:
@@ -896,7 +897,8 @@ pub fn function_attr_with_gpu_kernel_v1(base: FunctionAttr, target: text, backen
         is_global: base.is_global,
         placement_error: base.placement_error,
         is_comdat_instance: base.is_comdat_instance,
-        is_must_use: base.is_must_use
+        is_must_use: base.is_must_use,
+        layout_phase: base.layout_phase
     )
 
 pub fn parse_function_attrs(attrs: [Attribute]) -> FunctionAttr:
@@ -934,6 +936,7 @@ pub fn parse_function_attrs(attrs: [Attribute]) -> FunctionAttr:
     var is_global = false
     var placement_error = ""
     var is_must_use = false
+    var layout_phase = ""
 
     for attr in attrs:
         if attr.name == "entry":
@@ -955,6 +958,44 @@ pub fn parse_function_attrs(attrs: [Attribute]) -> FunctionAttr:
                     placement_error = "E-ALIGN-RANGE: @align needs an integer argument"
         elif attr.name == "must_use":
             is_must_use = true
+        elif attr.name == "layout":
+            # Function-level @layout takes exactly phase="<known phase>";
+            # anything else (bare `@layout(cold)`, a misspelled key, no
+            # argument) is an error, never a silent no-op. The Rust seed's
+            # `anchor="..."`, `pin` and multi-argument forms have no link
+            # effect on this lane and no source uses them, so they are named
+            # as unsupported rather than ignored (FunctionAttr has no warning
+            # channel; ignoring would also hide a misspelled key).
+            var phase_name = ""
+            var layout_error = ""
+            val seed_only = "is a Rust-seed @layout form, not supported here; use exactly one phase=\"...\""
+            if attr.args.len() > 1:
+                layout_error = "multiple @layout arguments " + seed_only
+            elif attr.args.len() != 1:
+                layout_error = "@layout on a function needs exactly one phase=\"...\" argument"
+            else:
+                match attr.args[0].kind:
+                    case Assign(left, _op, right):
+                        val layout_key = extract_text_arg(left)
+                        if layout_key == "phase":
+                            phase_name = extract_text_arg(right)
+                        elif layout_key == "anchor":
+                            layout_error = "anchor=\"...\" " + seed_only
+                        else:
+                            layout_error = "unknown @layout key '{layout_key}', expected phase"
+                    case _:
+                        val layout_flag = extract_text_arg(attr.args[0])
+                        if layout_flag == "pin":
+                            layout_error = "pin " + seed_only
+                        else:
+                            layout_error = "@layout argument must be phase=\"...\", got '{layout_flag}'"
+            if layout_error == "":
+                if phase_name == "startup" or phase_name == "first_frame" or phase_name == "steady" or phase_name == "cold":
+                    layout_phase = phase_name
+                else:
+                    layout_error = "@layout phase must be startup, first_frame, steady or cold, got '{phase_name}'"
+            if layout_error != "":
+                placement_error = "E-LAYOUT-PHASE: " + layout_error
         elif attr.name == "global":
             is_global = true
         elif attr.name == "noreturn":
@@ -976,7 +1017,7 @@ pub fn parse_function_attrs(attrs: [Attribute]) -> FunctionAttr:
             is_boot = true
         elif attr.name == "alloc":
             is_alloc = true
-        elif attr.name == "no_alloc":
+        elif attr.name == "no_alloc" or attr.name == "noalloc":
             is_no_alloc = true
         elif attr.name == "gpu_kernel" or attr.name == "gpu":
             is_gpu_kernel = true
@@ -1068,7 +1109,8 @@ pub fn parse_function_attrs(attrs: [Attribute]) -> FunctionAttr:
         is_global: is_global,
         placement_error: placement_error,
         is_comdat_instance: false,
-        is_must_use: is_must_use
+        is_must_use: is_must_use,
+        layout_phase: layout_phase
     )
 
 pub fn is_valid_asm_symbol_name(name: text) -> bool:

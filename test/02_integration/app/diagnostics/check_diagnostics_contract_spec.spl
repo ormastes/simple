@@ -13,7 +13,8 @@ use std.nogc_sync_mut.io.file_ops.{file_write, file_exists, secure_temp_dir}
 use std.io_runtime.{dir_remove}
 use std.common.json.parser.{json_parse}
 use std.common.json.object_ops.{json_object_get}
-use std.common.json.types.{json_to_string}
+use std.common.json.types.{json_to_string, json_to_number}
+use std.common.json.array_ops.{json_array_get}
 
 var TEMP_ROOT: text = ""
 
@@ -36,13 +37,20 @@ fn run_check(args: [text]) -> (text, text, i64):
     val binary = if is_windows(): "./bin/simple.exe" else: "./bin/simple"
     process_run(binary, full_args)
 
+fn run_public_check(args: [text]) -> (text, text, i64):
+    val binary = if is_windows(): "./bin/simple.exe" else: "./bin/simple"
+    var full_args: [text] = ["check"]
+    for arg in args:
+        full_args.push(arg)
+    process_run(binary, full_args)
+
 fn seed_invalid_source():
     val source = "fn main():\n    val x =\n"
     val path = get_temp_path("parse.spl")
     expect(file_write(path, source)).to_equal(true)
 
 fn seed_unresolved_import_source():
-    val source = "use definitely.missing.module\nfn main():\n    val x = 1\n"
+    val source = "# Example delimiter: \"\"\"\nuse definitely.missing.module # trailing note\nfn main():\n    val x = 1\n"
     val path = get_temp_path("warning.spl")
     expect(file_write(path, source)).to_equal(true)
 
@@ -160,6 +168,7 @@ describe "`simple check` diagnostics":
 
         expect(code).to_equal(0)
         expect(combined).to_contain("warning[W0410]")
+        expect(combined).to_contain("warning.spl:2:1: warning[W0410]")
         expect(combined).to_contain("unresolved import 'definitely.missing.module'")
         expect(combined).to_contain("= help: check the module path or add the source root with --source-root")
         expect(combined).to_contain("1 warning(s) found in 1 file(s)")
@@ -176,6 +185,7 @@ describe "`simple check` diagnostics":
         expect(combined).to_contain("\"status\":\"warning\"")
         expect(combined).to_contain("\"severity\": \"warning\"")
         expect(combined).to_contain("\"code\": \"W0410\"")
+        expect(combined).to_contain("\"line\": 2")
         expect(combined).to_contain("\"unresolved import 'definitely.missing.module'")
         expect(combined).to_contain("\"check the module path or add the source root with --source-root\"")
 
@@ -200,6 +210,66 @@ describe "`simple check` diagnostics":
         expect(combined).to_contain("\"code\": \"E0001\"")
         expect(combined).to_contain("\"cannot read file")
         expect(combined).to_contain("\"check that the path exists and is readable\"")
+
+    it "renders parser help on the public syntax-only path":
+        seed_invalid_source()
+        val path = get_temp_path("parse.spl")
+        val (stdout, stderr, code) = run_public_check(["--syntax-only", path])
+        val output = stdout + stderr
+        expect(code).to_equal(1)
+        expect(output).to_contain("error[E0002]: unexpected token")
+        expect(output).to_contain(path)
+        expect(output).to_contain("= help: try adding `expression` before this token")
+
+    it "retains both missing and malformed inputs in the public JSON summary":
+        seed_invalid_source()
+        val path = get_temp_path("parse.spl")
+        val missing = get_temp_path("absent.spl")
+        val (stdout, _, code) = run_public_check(["--json", "--syntax-only", missing, path])
+        expect(code).to_equal(1)
+        val summary = json_parse(stdout.trim())
+        expect(json_to_string(json_object_get(summary, "status")) ?? "").to_equal("error")
+        expect(json_to_number(json_object_get(summary, "files_with_errors")) ?? 0).to_equal(2)
+        val diagnostics = json_object_get(summary, "diagnostics")
+        val input = json_array_get(diagnostics, 0)
+        val parse_error = json_array_get(diagnostics, 1)
+        expect(json_to_string(json_object_get(input, "code")) ?? "").to_equal("E0001")
+        expect(json_to_string(json_object_get(input, "file")) ?? "").to_equal(missing)
+        expect(json_to_string(json_object_get(parse_error, "code")) ?? "").to_equal("E0002")
+        expect(json_to_string(json_object_get(parse_error, "file")) ?? "").to_equal(path)
+        expect(json_to_string(json_object_get(parse_error, "help")) ?? "").to_equal("try adding `expression` before this token")
+
+    it "reports missing input from the public check command":
+        val missing_path = get_temp_path("public missing.spl")
+        val (stdout, stderr, code) = run_public_check([missing_path])
+        val output = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(output).to_contain("error[E0001]: cannot read file:")
+        expect(output).to_contain(missing_path)
+        expect(output).to_contain("= help: check that the path exists and is readable")
+        expect(output.contains("panic:")).to_equal(false)
+
+    it "keeps the public check JSON summary and adds the missing input diagnostic":
+        val missing_path = get_temp_path("public missing json.spl")
+        val (stdout, _, code) = run_public_check(["--json", missing_path])
+
+        expect(code).to_equal(1)
+        var summary_line = ""
+        for raw_line in stdout.split("\n"):
+            val trimmed = raw_line.trim()
+            if trimmed.starts_with(r"{") and trimmed.contains("\"command\":\"check\""):
+                summary_line = trimmed
+        expect(summary_line == "").to_equal(false)
+        val summary = json_parse(summary_line)
+        expect(json_to_string(json_object_get(summary, "status")) ?? "").to_equal("error")
+        expect(json_to_number(json_object_get(summary, "files")) ?? 0).to_equal(1)
+        expect(json_to_number(json_object_get(summary, "errors")) ?? 0).to_be_greater_than(0)
+        val diagnostic = json_array_get(json_object_get(summary, "diagnostics"), 0)
+        expect(json_to_string(json_object_get(diagnostic, "code")) ?? "").to_equal("E0001")
+        expect(json_to_string(json_object_get(diagnostic, "file")) ?? "").to_equal(missing_path)
+        val help = json_array_get(json_object_get(diagnostic, "help"), 0)
+        expect(json_to_string(help) ?? "").to_equal("check that the path exists and is readable")
 
     it "emits valid parseable JSON lines for paths with spaces and backslashes":
         val path = get_temp_path("escaped path.spl")

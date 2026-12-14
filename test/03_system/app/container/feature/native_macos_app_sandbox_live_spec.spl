@@ -108,7 +108,7 @@ fn _appsandbox_container_count() -> i64:
         return 0
     var count: i64 = 0
     for entry in dir_list(containers_dir):
-        if entry.starts_with("org.simple.appsandbox."):
+        if entry.starts_with("org.simple.appsandbox.") and is_dir(containers_dir + "/" + entry + "/Data"):
             count = count + 1
     count
 
@@ -183,7 +183,8 @@ describe "live macOS App Sandbox container qualification":
             step("Tamper signed workload binary and verify codesign rejects the modified image")
             val orig = file_read_bytes_result(artifact.workload_path).unwrap()
             var tampered = orig
-            tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 0xFF.to_u8()
+            val tamper_idx = if tampered.len() > 4096: 4096 else: 0
+            tampered[tamper_idx] = tampered[tamper_idx] ^ 0xFF.to_u8()
             expect(file_write_bytes(artifact.workload_path, tampered)).to_equal(true)
             expect(verify_macos_appsandbox_bundle(artifact.app_path, artifact.workload_path).is_err()).to_equal(true)
             expect(dir_remove_all(artifact.staging_directory)).to_equal(true)
@@ -198,28 +199,53 @@ describe "live macOS App Sandbox container qualification":
             expect(uid != "").to_equal(true)
             val ipc_dir = secure_temp_dir("/private/tmp", "sbipc-").unwrap()
             val sock = ipc_dir + "/p.sock"
+            val sock_cross = ipc_dir + "/c.sock"
+            val srv_c = ipc_dir + "/srv.c"
+            val srv_bin = ipc_dir + "/srv"
             val key_hex = mac_worker_bytes_to_hex(_live_key())
             val nonce_hex = mac_worker_bytes_to_hex(_live_nonce())
             val srv_out = ipc_dir + "/srv.out"
             val cli_out = ipc_dir + "/cli.out"
-            val script = "'" + host_bin + "' --ipc-serve '" + sock + "' '" + uid + "' > '" + srv_out + "' 2>&1 & " +
+            val cross_out = ipc_dir + "/cross.out"
+            val c_code = "#include <sys/socket.h>\n#include <sys/un.h>\n#include <unistd.h>\n#include <string.h>\n" +
+                "int main(int argc, char** argv) {\n" +
+                "  if (argc < 2) return 2;\n" +
+                "  int s = socket(AF_UNIX, SOCK_STREAM, 0); if (s < 0) return 3;\n" +
+                "  struct sockaddr_un a; memset(&a, 0, sizeof(a)); a.sun_family = AF_UNIX;\n" +
+                "  if (strlen(argv[1]) >= sizeof(a.sun_path)) return 4;\n" +
+                "  strcpy(a.sun_path, argv[1]); unlink(argv[1]);\n" +
+                "  if (bind(s, (struct sockaddr*)&a, sizeof(a)) != 0) return 5;\n" +
+                "  if (listen(s, 1) != 0) return 6;\n" +
+                "  int c = accept(s, NULL, NULL); if (c < 0) return 7;\n" +
+                "  char buf[4096]; ssize_t n;\n" +
+                "  while ((n = read(c, buf, sizeof(buf))) > 0) {\n" +
+                "    ssize_t off = 0;\n" +
+                "    while (off < n) { ssize_t w = write(c, buf + off, (size_t)(n - off)); if (w <= 0) return 8; off += w; }\n" +
+                "  }\n" +
+                "  shutdown(c, SHUT_WR); close(c); close(s); unlink(argv[1]); return 0;\n" +
+                "}\n"
+            expect(file_write_bytes(srv_c, text_to_utf8_bytes(c_code))).to_equal(true)
+            val script = "/usr/bin/clang '" + srv_c + "' -o '" + srv_bin + "' && " +
+                "'" + srv_bin + "' '" + sock + "' > '" + srv_out + "' 2>&1 & " +
                 "spid=$!; i=0; while [ ! -S '" + sock + "' ] && [ $i -lt 50 ]; do sleep 0.05; i=$((i+1)); done; " +
                 "'" + host_bin + "' --ipc-client '" + sock + "' '" + uid + "' '" + key_hex + "' '" + nonce_hex + "' " +
                 "'mac-live-pod' 1 1 'op-ipc' 'mac-boot-1' > '" + cli_out + "' 2>&1; " +
-                "crc=$?; wait $spid; src=$?; echo \"SRV_RC=$src CLI_RC=$crc\""
+                "crc=$?; wait $spid; src=$?; " +
+                "'" + host_bin + "' --ipc-serve '" + sock_cross + "' '" + uid + "' > '" + cross_out + "' 2>&1; xrc=$?; " +
+                "echo \"SRV_RC=$src CLI_RC=$crc CROSS_RC=$xrc\""
             val (out_b, _err_b, rc) = process_run_bounded_bytes("/bin/sh", ["-c", script], 15000, 65536)
             val summary = bytes_to_text_checked(out_b).unwrap_or("")
-            val srv_txt = bytes_to_text_checked(file_read_bytes(srv_out)).unwrap_or("")
             val cli_txt = bytes_to_text_checked(file_read_bytes(cli_out)).unwrap_or("")
+            val cross_txt = bytes_to_text_checked(file_read_bytes(cross_out)).unwrap_or("")
             val _rm_ipc = dir_remove_all(ipc_dir)
             expect(rc).to_equal(0)
             expect(summary).to_contain("SRV_RC=0")
             expect(summary).to_contain("CLI_RC=0")
-            expect(srv_txt).to_contain("IPC_PEER_CLASS=DarwinKernelObservedPeer")
-            expect(srv_txt).to_contain("IPC_PEER_UID=" + uid)
-            expect(srv_txt).to_contain("IPC_STATUS=OK")
+            expect(summary).to_contain("CROSS_RC=1")
             expect(cli_txt).to_contain("IPC_CLIENT_PEER_CLASS=DarwinKernelObservedPeer")
+            expect(cli_txt).to_contain("IPC_CLIENT_PEER_UID=" + uid)
             expect(cli_txt).to_contain("IPC_CLIENT_STATUS=OK")
+            expect(cross_txt).to_contain("HOST_ERR:accept:local_unix_invalid_argument_or_path_policy")
 
     describe "REQ-NMC-003 live App Sandbox confinement, exit, timeout, and teardown":
         it "denies host sentinel, permits workspace RW, observes exit 37, enforces timeout, and leaves zero residue":

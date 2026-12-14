@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../../.."
+guard=$PWD/${1:-scripts/check/check-render-evidence-inventory.shs}
+. scripts/lib/host.shs
+tmp=$(mktemp -d)
+trap 'rm -r "$tmp"' EXIT
+cd "$tmp"
+mkdir -p payload bin src/compiler src/lib src/app test/05_perf/graphics_2d
+reject() {
+    rc=0
+    sh "$guard" "$@" >out 2>err || rc=$?
+    [ "$rc" = 2 ] && grep -q 'nothing was checked' err && [ ! -e payload/manifest ] || {
+        cat out err >&2
+        exit 1
+    }
+}
+reject evidence payload payload/manifest
+printf abc >'payload/b file'
+printf def >payload/a
+export REAL_FIND=$(command -v find)
+cat >bin/find <<'EOF'
+#!/bin/sh
+"$REAL_FIND" "$@"
+exit 1
+EOF
+chmod +x bin/find
+PATH="$tmp/bin:$PATH" reject evidence payload payload/manifest
+mv bin/find bin/find.real
+printf '#!/bin/sh\nexit 0\n' >bin/sort
+chmod +x bin/sort
+PATH="$tmp/bin:$PATH" reject evidence payload payload/manifest
+mv bin/sort bin/xargs
+PATH="$tmp/bin:$PATH" reject evidence payload payload/manifest
+printf '#!/bin/sh\nexit 1\n' >bin/xargs
+PATH="$tmp/bin:$PATH" reject evidence payload payload/manifest
+sh "$guard" evidence payload payload/manifest
+printf '%s  ./a\n%s  ./b file\n' "$(host_sha256_file payload/a)" "$(host_sha256_file 'payload/b file')" >expected
+cmp expected payload/manifest
+mv payload/manifest published
+printf a >src/app/a.spl
+printf b >src/lib/b.spl
+reject source .
+printf c >src/compiler/c.spl
+reject source .
+bench=test/05_perf/graphics_2d/draw_ir_damage_8k_bench.spl
+printf d >"$bench"
+for f in src/app/a.spl src/compiler/c.spl src/lib/b.spl "$bench"; do
+    printf '%s  %s\n' "$(host_sha256_file "$f")" "$f"
+done >expected
+actual=$(sh "$guard" source .)
+[ "$actual" = "$(host_sha256_file expected)" ]
+echo 'PASS - 9 render inventory cases'

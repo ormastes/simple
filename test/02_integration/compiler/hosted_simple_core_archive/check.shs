@@ -1,0 +1,129 @@
+#!/bin/sh
+# The producer emits actual Simple objects. The source runner loads this
+# checkout's public hosted LLVM linker, independently of its embedded version.
+set -eu
+producer=${1:?pass an LLVM-capable pure-Simple native-build producer}
+runner=${2:?pass a source-capable Simple interpreter}
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+mkdir -p "$root/build"
+work=$(mktemp -d "$root/build/hosted-archive-probe.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+export SIMPLE_ARCHIVE_PROBE_WORK="$work" SIMPLE_LIB="$root/src"
+unset SIMPLE_RUNTIME_OWNER SIMPLE_RUNTIME_OWNER_POLICY SIMPLE_LINK_OBJECTS SIMPLE_RUNTIME_PATH SIMPLE_SIMPLE_CORE_PATH SIMPLE_CORE_RUNTIME_PATH SIMPLE_HOSTED_CORE_ARCHIVE_SHA256
+mkdir -p "$work/caller" "$work/owner" "$work/pin/deps"
+cat > "$work/caller/caller.spl" <<'SPL'
+extern fn proof_pure_archive_marker() -> i64
+
+pub fn proof_pure_archive_caller() -> i64:
+    proof_pure_archive_marker()
+SPL
+emit() {
+    "$producer" native-build --backend llvm --source "$work/$1" --entry-closure --entry "$work/$1/$1.spl" \
+        --no-mangle --emit-archive --output "$work/$1.a" --threads 1 > "$work/$1.log" 2>&1 || { tail -15 "$work/$1.log"; return 1; }
+}
+emit caller
+ar p "$work/caller.a" > "$work/caller.o"
+cat > "$work/entry.c" <<'C'
+#include <stdint.h>
+#include <unistd.h>
+__attribute__((constructor)) static void observe_constructors(void) {
+    static const char message[] = "constructor reached\n";
+    (void)write(1, message, sizeof(message) - 1);
+}
+extern int64_t proof_pure_archive_caller(void);
+int64_t __simple_main(void) { return proof_pure_archive_caller(); }
+void __simple_runtime_init(void) {}
+void __simple_runtime_shutdown(void) {}
+void spl_init_args(int argc, char **argv) { (void)argc; (void)argv; }
+C
+clang -c "$work/entry.c" -o "$work/entry.o"
+probe() {
+    "$runner" run test/02_integration/compiler/hosted_simple_core_archive/link.spl --mode=interpreter > "$work/link.log" 2>&1
+}
+archive="$work/pin/deps/libsimple_runtime.a"
+for marker in 42 43; do
+    echo "pub fn proof_pure_archive_marker() -> i64:" > "$work/owner/owner.spl"
+    echo "    $marker" >> "$work/owner/owner.spl"
+    emit owner
+    mv "$work/owner.a" "$archive"
+    digest=$(sha256sum "$archive" | cut -d' ' -f1)
+    if [ "$marker" = 42 ]; then
+        export SIMPLE_SIMPLE_CORE_PATH="$archive"
+        first_digest=$digest
+    else
+        unset SIMPLE_SIMPLE_CORE_PATH
+        export SIMPLE_CORE_RUNTIME_PATH="$work/pin"
+        test "$digest" != "$first_digest"
+    fi
+    probe || { tail -12 "$work/link.log"; exit 1; }
+    rg -q -F "archive sha256: $digest" "$work/link.log"
+    rg -q -F "$digest.a" "$work/linked.link-command.txt"
+    rg -q -F "$digest.a(" "$work/linked.map"
+    rg -q 'proof_pure_archive_marker' "$work/linked.map"
+    if rg -q 'runtime_native\.c|runtime_native\.o|libsimple_native_all|/simple-rt-objcache/' "$work/linked.link-command.txt"; then exit 1; fi
+    status=0
+    "$work/linked" || status=$?
+    test "$status" = "$marker"
+    if [ "$marker" = 42 ]; then
+        python3 - "$work/linked" <<'PYPROBE'
+import subprocess
+import sys
+
+binary = sys.argv[1]
+ordinary = subprocess.run([binary, "simple-browser-renderer"], env={}, capture_output=True)
+assert (ordinary.returncode, ordinary.stdout) == (42, b"constructor reached\n")
+worker = subprocess.run(["simple-browser-renderer"], executable=binary, env={}, capture_output=True)
+assert (worker.returncode, worker.stdout, worker.stderr) == (126, b"", b"")
+PYPROBE
+        echo "PASS reserved renderer invocation refused before constructors"
+    fi
+    echo "PASS linked generated Simple marker $marker with archive sha256 $digest"
+    rm "$work/linked" "$work/linked.map"
+done
+# A cache admission made for the earlier bytes cannot authorize the replacement.
+export SIMPLE_HOSTED_CORE_ARCHIVE_SHA256="$first_digest"
+probe || true
+rg -q -F "simple-core runtime archive changed since cache admission: $archive" "$work/link.log"
+test ! -e "$work/linked"
+unset SIMPLE_HOSTED_CORE_ARCHIVE_SHA256
+echo "PASS cache admission rejects changed archive bytes"
+# The existing secondary pin must not mask a broken primary pin.
+export SIMPLE_SIMPLE_CORE_PATH="$work/missing.a"
+probe || true
+rg -q -F "Missing or invalid simple-core runtime archive: $work/missing.a" "$work/link.log"
+test ! -e "$work/linked"
+printf 'invalid archive payload' > "$archive"
+unset SIMPLE_SIMPLE_CORE_PATH
+probe || true
+rg -q -F "Invalid simple-core runtime archive: $archive" "$work/link.log"
+test ! -e "$work/linked"
+echo "PASS missing and corrupted pins fail closed"
+
+# Unsupported modes must reject the request before consulting an archive pin.
+export SIMPLE_ARCHIVE_PROBE_XRAY=1
+probe || true
+rg -q 'XRAY-E-CONTEXT-RUNTIME' "$work/link.log"
+unset SIMPLE_ARCHIVE_PROBE_XRAY
+export SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH="$work/fake-authority"
+probe || true
+rg -q 'managed native links do not admit a standalone simple-core archive' "$work/link.log"
+unset SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH
+echo "PASS XRay and strict managed requests preserve their runtime requirements"
+
+# Verify a real Mach-O archive manifest survives private-copy cleanup and that
+# a same-length corrupt durable cache entry is refreshed before reuse.
+echo 'long darwin_archive_owner(void) { return 42; }' > "$work/darwin.c"
+clang -target arm64-apple-macos11 -c "$work/darwin.c" -o "$work/darwin.o"
+llvm-ar --format=darwin rcs "$work/darwin.a" "$work/darwin.o"
+for attempt in 1 2; do
+    "$runner" run test/02_integration/compiler/hosted_simple_core_archive/darwin.spl --mode=interpreter > "$work/darwin.log" 2>&1 || { tail -8 "$work/darwin.log"; exit 1; }
+    durable=$(sed -n 's/^durable archive: //p' "$work/darwin.log")
+    test -f "$durable"
+    cmp "$work/darwin.a" "$durable"
+    if [ "$attempt" = 1 ]; then
+        size=$(wc -c < "$durable")
+        dd if=/dev/zero of="$durable" bs=1 count="$size" status=none
+    fi
+done
+echo "PASS Darwin durable archive manifest and same-size cache repair"

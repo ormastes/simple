@@ -42,6 +42,17 @@ artifact_sha256() {
     fi
 }
 
+inventory_error() {
+    echo "Incomplete public evidence: $*" >&2
+    exit 2
+}
+
+discover() {
+    find "$@" >"$tmp_filtered" || inventory_error "cannot enumerate $1"
+    [ -s "$tmp_filtered" ] || inventory_error "no matches under $1"
+    cat "$tmp_filtered"
+}
+
 {
     printf '%s\n' \
         doc/03_plan/agent_tasks/llm_runtime_vllm_torch_interface.md \
@@ -59,35 +70,39 @@ artifact_sha256() {
         doc/07_guide/app/llm/llm_runtime_vllm_torch_interface.md \
         doc/07_guide/app/llm/spipe_llm_finetune_process.md \
         doc/07_guide/app/mcp/mcp.md
-    find doc/08_tracking/bug \
-        -maxdepth 1 -type f -name 'llm_strict_host_completion_blockers_*.md' 2>/dev/null
-    find doc/09_report/2026/06 \
-        -maxdepth 1 -type f -name 'llm_*.md' 2>/dev/null
-    find doc/06_spec/01_unit/app/tooling doc/06_spec/unit/app/tooling \
-        -maxdepth 1 -type f \( -name 'context_generate_spec.md' -o -name 'ponytail_audit_spec.md' \) 2>/dev/null
-    find doc/06_spec/test/01_unit/app/tooling doc/06_spec/test/unit/app/tooling \
-        -maxdepth 1 -type f \( -name 'context_generate_spec.md' -o -name 'ponytail_audit_spec.md' \) 2>/dev/null
-    find doc/06_spec/03_system/app/llm_runtime -type f -name '*.md' 2>/dev/null
-    find doc/06_spec/test/01_unit/app/llm_runtime doc/06_spec/test/unit/app/llm_runtime \
-        -type f -name '*.md' 2>/dev/null
-    find doc/06_spec/01_unit/app/llm_dashboard/collectors doc/06_spec/unit/app/llm_dashboard/collectors \
-        -type f -name '*.md' 2>/dev/null
-    find doc/06_spec/test/01_unit/app/llm_dashboard/collectors doc/06_spec/test/unit/app/llm_dashboard/collectors \
-        -type f \( -name 'diagnostics_jsonl_collector_spec.md' -o -name 'tooling_artifact_collector_spec.md' \) 2>/dev/null
-    find doc/06_spec/test/01_unit/app/llm_dashboard doc/06_spec/test/unit/app/llm_dashboard \
-        -maxdepth 1 -type f \( -name 'assistant_digest_spec.md' -o -name 'assistant_live_view_spec.md' -o -name 'assistant_retention_spec.md' -o -name 'assistant_import_spec.md' \) 2>/dev/null
-    find doc/06_spec/03_system/feature/app/web_dashboard \
-        -type f -name '*diagnostics*spec.md' 2>/dev/null
-    find doc/06_spec/03_system/tools/spipe doc/06_spec/test/03_system/tools/spipe \
-        -type f \( -name 'llm_finetune_retry6_training_eval_gate_spec.md' -o -name 'llm_finetune_retry7_acceptance_gate_spec.md' \) 2>/dev/null
-    find .spipe/llm-finetune-process \
-        -type f \( -name '*.md' -o -name '*.sdn' -o -name '*.jsonl' \) ! -path '*/attempts/template.sdn' 2>/dev/null
-} | sort -u >"$tmp_files"
+    discover doc/08_tracking/bug \
+        -maxdepth 1 -type f -name 'llm_strict_host_completion_blockers_*.md'
+    discover doc/09_report/2026/06 \
+        -maxdepth 1 -type f -name 'llm_*.md'
+    discover doc/06_spec/01_unit/app/tooling doc/06_spec/unit/app/tooling \
+        -maxdepth 1 -type f \( -name 'context_generate_spec.md' -o -name 'ponytail_audit_spec.md' \)
+    discover doc/06_spec/test/01_unit/app/tooling doc/06_spec/test/unit/app/tooling \
+        -maxdepth 1 -type f \( -name 'context_generate_spec.md' -o -name 'ponytail_audit_spec.md' \)
+    discover doc/06_spec/03_system/app/llm_runtime -type f -name '*.md'
+    discover doc/06_spec/test/01_unit/app/llm_runtime doc/06_spec/test/unit/app/llm_runtime \
+        -type f -name '*.md'
+    discover doc/06_spec/01_unit/app/llm_dashboard/collectors doc/06_spec/unit/app/llm_dashboard/collectors \
+        -type f -name '*.md'
+    discover doc/06_spec/test/01_unit/app/llm_dashboard/collectors doc/06_spec/test/unit/app/llm_dashboard/collectors \
+        -type f \( -name 'diagnostics_jsonl_collector_spec.md' -o -name 'tooling_artifact_collector_spec.md' \)
+    discover doc/06_spec/test/01_unit/app/llm_dashboard doc/06_spec/test/unit/app/llm_dashboard \
+        -maxdepth 1 -type f \( -name 'assistant_digest_spec.md' -o -name 'assistant_live_view_spec.md' -o -name 'assistant_retention_spec.md' -o -name 'assistant_import_spec.md' \)
+    discover doc/06_spec/03_system/feature/app/web_dashboard \
+        -type f -name '*diagnostics*spec.md'
+    discover doc/06_spec/03_system/tools/spipe doc/06_spec/test/03_system/tools/spipe \
+        -type f \( -name 'llm_finetune_retry6_training_eval_gate_spec.md' -o -name 'llm_finetune_retry7_acceptance_gate_spec.md' \)
+    discover .spipe/llm-finetune-process \
+        -type f \( -name '*.md' -o -name '*.sdn' -o -name '*.jsonl' \) ! -path '*/attempts/template.sdn'
+} >"$tmp_body"
+sort -u "$tmp_body" >"$tmp_files"
 
 while IFS= read -r path; do
     [ -n "$path" ] || continue
-    [ -f "$path" ] || continue
-    printf '%s\t%s\t%s\n' "$path" "$(artifact_size "$path")" "$(artifact_sha256 "$path")"
+    [ -f "$path" ] && [ -s "$path" ] || inventory_error "$path"
+    digest=$(host_sha256_file "$path") || inventory_error "cannot hash $path"
+    [ -n "$digest" ] || inventory_error "empty hash for $path"
+    size=$(wc -c <"$path") || inventory_error "cannot measure $path"
+    printf '%s\t%s\t%s\n' "$path" "$size" "$digest"
 done <"$tmp_files" >"$SURFACE_MANIFEST"
 
 surface_manifest_count="$(wc -l <"$SURFACE_MANIFEST" | tr -d ' ')"
@@ -129,10 +144,22 @@ write_evidence() {
     } >"$REPORT_PATH"
 }
 
+check_marker() {
+    if grep -anE "$2" "$tmp_body" >"$tmp_filtered"; then
+        while IFS= read -r line; do
+            echo "public_absence_$1=$path:$line" >&2
+        done <"$tmp_filtered"
+        failures=$((failures + 1))
+    else
+        [ "$?" -eq 1 ] || inventory_error "cannot scan $path"
+    fi
+}
+
+checked=0
 failures=0
 while IFS= read -r path; do
     [ -n "$path" ] || continue
-    [ -f "$path" ] || continue
+    [ -f "$path" ] && [ -s "$path" ] || inventory_error "$path"
 
     # Architecture, design, and test-plan documents define the internal
     # representations this gate forbids at public boundaries. Keep them in
@@ -162,31 +189,13 @@ while IFS= read -r path; do
             ;;
     esac
 
-    if grep -nE '(^|[^[:alnum:]_])nil([^[:alnum:]_]|$)' "$tmp_body" >/tmp/llm-public-absence.$$ 2>/dev/null; then
-        while IFS= read -r line; do
-            echo "public_absence_internal_marker=$path:$line" >&2
-        done </tmp/llm-public-absence.$$
-        failures=$((failures + 1))
-    fi
-    rm -f /tmp/llm-public-absence.$$
-
-    if grep -nE 'Option-none|Option::None|None marker' "$tmp_body" >/tmp/llm-public-option.$$ 2>/dev/null; then
-        while IFS= read -r line; do
-            echo "public_absence_option_marker=$path:$line" >&2
-        done </tmp/llm-public-option.$$
-        failures=$((failures + 1))
-    fi
-    rm -f /tmp/llm-public-option.$$
-
-    if grep -nE 'empty string|equals `""`|returns `""`|status: ""|content: ""' "$tmp_body" >/tmp/llm-public-empty.$$ 2>/dev/null; then
-        while IFS= read -r line; do
-            echo "public_absence_empty_string=$path:$line" >&2
-        done </tmp/llm-public-empty.$$
-        failures=$((failures + 1))
-    fi
-    rm -f /tmp/llm-public-empty.$$
+    check_marker internal_marker '(^|[^[:alnum:]_])nil([^[:alnum:]_]|$)'
+    check_marker option_marker 'Option-none|Option::None|None marker'
+    check_marker empty_string 'empty string|equals `""`|returns `""`|status: ""|content: ""'
+    checked=$((checked + 1))
 done <"$tmp_files"
 
+if [ "$checked" -eq 0 ]; then inventory_error "no public files"; fi
 if [ "$failures" -gt 0 ]; then
     write_evidence "fail" "public_absence_marker_found" "public_absence_markers" "replace public internal-absence wording with explicit status text"
     echo "STATUS: FAIL llm-tooling-public-absence-rendering" >&2
@@ -194,4 +203,4 @@ if [ "$failures" -gt 0 ]; then
 fi
 
 write_evidence "pass" "absence_markers_absent" "none" "rerun after public manual or dashboard wording changes"
-echo "STATUS: PASS llm-tooling-public-absence-rendering"
+echo "STATUS: PASS llm-tooling-public-absence-rendering ($checked public files checked)"

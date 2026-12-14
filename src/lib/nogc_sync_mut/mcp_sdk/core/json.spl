@@ -3,8 +3,9 @@
 # Provides battle-tested JSON construction and extraction functions.
 # Extracted from app.mcp.helpers for SDK reuse.
 
-use std.common.string_core.{char_from_code, string_bytes}
+use std.common.string_core.{char_from_code}
 use std.common.text.{escape_json as sdk_escape_text}
+use std.common.json.field_scan.{json_scan_find, json_scan_skip_ws, json_scan_string_end, json_scan_nested_end, json_scan_unescape, json_scan_field_raw, json_scan_field}
 
 # Local definitions (runtime can't re-export imported symbols)
 pub fn LB() -> text:
@@ -178,94 +179,26 @@ fn SB_R() -> text:
 
 # --- Robust JSON parsing helpers ---
 
-# Manual substring search. `text.index_of(needle)` returns -1 even when the
-# needle is present (`contains` returns true) once this module is compiled
-# inside the full MCP server module graph — the method-on-var-receiver folds.
-# A literal scan with slice comparison stays correct (same pattern app_find
-# relies on in mcp_sdk/server/app.spl), so all callers go through this.
+# Byte-level scanning lives in std.common.json.field_scan (encoding unit) so
+# non-MCP callers do not import the MCP SDK. The fns below are local
+# delegates that keep the old names importable from this module.
+
+# Manual substring search (see json_scan_find: `text.index_of` folds to -1
+# inside the full MCP server module graph).
 fn find_sub(haystack: text, needle: text) -> i64:
-    if not haystack.contains(needle):
-        return -1
-    # O(n) byte scan returning a byte offset so callers can slice with
-    # substring() without mid-codepoint truncation on non-ASCII inputs.
-    val hb = string_bytes(haystack)
-    val nb = string_bytes(needle)
-    val nlen = nb.len()
-    val hlen = hb.len()
-    if nlen == 0:
-        return 0
-    val first = nb[0].to_i64()
-    var i = 0
-    while i <= hlen - nlen:
-        if hb[i].to_i64() == first:
-            var j = 1
-            var matched = true
-            while j < nlen:
-                if hb[i + j].to_i64() != nb[j].to_i64():
-                    matched = false
-                    break
-                j = j + 1
-            if matched:
-                return i
-        i = i + 1
-    -1
+    json_scan_find(haystack, needle)
 
 fn char_at(s: text, index: i64) -> text:
     s.substring(index, index + 1)
 
 fn skip_ws(s: text, start: i64) -> i64:
-    val n = s.byte_len()
-    var i = start
-    while i < n:
-        val b = s.byte_at(i)
-        if b != 32 and b != 9 and b != 13 and b != 10:
-            return i
-        i = i + 1
-    return i
+    json_scan_skip_ws(s, start)
 
 fn read_string_end(s: text, start_quote: i64) -> i64:
-    # O(n) byte scan returning the byte offset of the closing quote.
-    val b = string_bytes(s)
-    var i = start_quote + 1
-    var escaped = false
-    while i < b.len():
-        val v = b[i].to_i64()
-        if escaped:
-            escaped = false
-        elif v == 92:
-            escaped = true
-        elif v == 34:
-            return i
-        i = i + 1
-    return -1
+    json_scan_string_end(s, start_quote)
 
 fn read_nested_end(s: text, start_index: i64) -> i64:
-    # O(n) byte scan returning the byte offset of the matching closing brace/bracket.
-    val b = string_bytes(s)
-    var i = start_index
-    var depth = 0
-    var in_string = false
-    var escaped = false
-    while i < b.len():
-        val v = b[i].to_i64()
-        if in_string:
-            if escaped:
-                escaped = false
-            elif v == 92:
-                escaped = true
-            elif v == 34:
-                in_string = false
-        else:
-            if v == 34:
-                in_string = true
-            elif v == 123 or v == 91:
-                depth = depth + 1
-            elif v == 125 or v == 93:
-                depth = depth - 1
-                if depth == 0:
-                    return i
-        i = i + 1
-    return -1
+    json_scan_nested_end(s, start_index)
 
 fn find_text(haystack: text, needle: text) -> i64:
     # `index_of` folds to -1 in the full MCP module graph (see find_sub); use the
@@ -273,63 +206,15 @@ fn find_text(haystack: text, needle: text) -> i64:
     find_sub(haystack, needle)
 
 fn unescape_json_string(s: text) -> text:
-    var out = s
-    out = out.replace("\\\\", "__MCP_SDK_JSON_BS__")
-    out = out.replace("\\\"", "\"")
-    out = out.replace("\\n", "\n")
-    out = out.replace("\\r", "\r")
-    out = out.replace("\\t", "\t")
-    out = out.replace("__MCP_SDK_JSON_BS__", "\\")
-    out
+    json_scan_unescape(s)
 
 # Extract raw JSON value for a given key (handles whitespace around colon, nested objects, escape sequences)
 fn extract_field_raw(json: text, key: text) -> text:
-    val search = Q() + key + Q()
-    val idx = find_sub(json, search)
-    if idx < 0:
-        return "null"
-    val jlen = json.byte_len()
-    var start = idx + search.byte_len()
-    start = skip_ws(json, start)
-    if start >= jlen or json.byte_at(start) != 58:
-        return "null"
-    start = skip_ws(json, start + 1)
-    if start >= jlen:
-        return "null"
-    var rest = json.substring(start)
-    rest = rest.trim()
-    if rest == "":
-        return "null"
-    if rest.starts_with(Q()):
-        val end_idx = read_string_end(rest, 0)
-        if end_idx < 0:
-            return "null"
-        return rest.substring(0, end_idx + 1)
-    if rest.starts_with(LB()) or rest.starts_with(SB_L()):
-        val end_idx = read_nested_end(rest, 0)
-        if end_idx < 0:
-            return "null"
-        return rest.substring(0, end_idx + 1)
-    val rlen = rest.byte_len()
-    var end_pos = 0
-    while end_pos < rlen:
-        val b = rest.byte_at(end_pos)
-        if b == 44 or b == 125 or b == 93 or b == 32 or b == 10 or b == 13 or b == 9:
-            break
-        end_pos = end_pos + 1
-    val raw = rest.substring(0, end_pos)
-    if raw == "":
-        return "null"
-    raw
+    json_scan_field_raw(json=json, key=key)
 
 # Extract and unquote a string field value
 fn extract_field(json: text, key: text) -> text:
-    val raw = extract_field_raw(json=json, key=key)
-    if raw == "null":
-        return ""
-    if raw.byte_len() >= 2 and raw.starts_with(Q()) and raw.ends_with(Q()):
-        return unescape_json_string(raw.substring(1, raw.byte_len() - 1))
-    return raw
+    json_scan_field(json=json, key=key)
 
 # Extract JSON-RPC id (string or number, returned raw)
 fn extract_id(json: text) -> text:

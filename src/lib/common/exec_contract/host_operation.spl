@@ -7,7 +7,7 @@
 # An IR host-call instruction carries an `op_id` and a context slot. It never
 # carries a name to resolve at run time. Authority comes from the calling
 # context at bind time, never from the unit that imports the operation.
-use std.common.exec_contract.abi.{AbiValueKind, abi_value_kind_is_reference}
+use std.common.exec_contract.abi.{AbiValueKind, abi_value_kind_code, abi_value_kind_is_reference}
 
 pub val HOST_EFFECT_ALLOCATES: u32 = 0x01u32
 pub val HOST_EFFECT_MAY_TRAP: u32 = 0x02u32
@@ -98,3 +98,52 @@ pub fn host_operation_table_check(table: [HostOperation]) -> text:
         for earlier in 0..index:
             if table[earlier].op_id == table[index].op_id: return "host-op-id-duplicate"
     ""
+
+fn _host_thread_affinity_code(affinity: HostThreadAffinity) -> u64:
+    match affinity:
+        case AnyThread: 1u64
+        case Owner: 2u64
+        case Ui: 3u64
+
+fn _host_ref_ownership_code(ownership: HostRefOwnership) -> u64:
+    match ownership:
+        case BorrowedForCall: 1u64
+        case TransferredToHost: 2u64
+        case TransferredToGuest: 3u64
+
+fn _host_sync_kind_code(kind: HostSyncKind) -> u64:
+    match kind:
+        case SyncCall: 1u64
+        case AsyncCompletion: 2u64
+
+fn _fnv1a_mix_u64(hash: u64, value: u64) -> u64:
+    var h = hash
+    var v = value
+    var byte_idx = 0
+    while byte_idx < 8:
+        h = (h ^ (v & 0xFFu64)) * 1099511628211u64
+        v = v >> 8u64
+        byte_idx = byte_idx + 1
+    h
+
+# Deterministic 64-bit digest of a bound HostOperation table for ProfileKey.host_abi_id.
+pub fn host_operation_table_digest(table: [HostOperation]) -> u64:
+    var h: u64 = 14695981039346656037u64
+    h = _fnv1a_mix_u64(h, table.len() as u64)
+    for op in table:
+        h = _fnv1a_mix_u64(h, op.op_id as u64)
+        h = _fnv1a_mix_u64(h, op.params.len() as u64)
+        for p in op.params:
+            h = _fnv1a_mix_u64(h, abi_value_kind_code(p) as u64)
+        h = _fnv1a_mix_u64(h, abi_value_kind_code(op.result) as u64)
+        h = _fnv1a_mix_u64(h, op.effects as u64)
+        h = _fnv1a_mix_u64(h, op.authority as u64)
+        h = _fnv1a_mix_u64(h, _host_thread_affinity_code(op.thread_affinity))
+        h = _fnv1a_mix_u64(h, op.ref_ownership.len() as u64)
+        for ro in op.ref_ownership:
+            h = _fnv1a_mix_u64(h, _host_ref_ownership_code(ro))
+        h = _fnv1a_mix_u64(h, _host_sync_kind_code(op.sync_kind))
+        h = _fnv1a_mix_u64(h, op.cancel_token_kind as u64)
+        h = _fnv1a_mix_u64(h, op.max_arg_bytes)
+        h = _fnv1a_mix_u64(h, op.max_duration_class as u64)
+    h

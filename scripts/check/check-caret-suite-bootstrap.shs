@@ -101,6 +101,11 @@ self_test_run_spec_expectation_parity() {
     expectations_match_scenarios "$0" "$ROOT" || return 1
 }
 
+push_error() {
+    echo "STATUS: ERROR caret-suite nothing was checked ($1)" >&2
+    exit 2
+}
+
 case "${1:-}" in
     --gate) GATE=${2:-}; shift 2 ;;
     --self-test)
@@ -122,10 +127,10 @@ case "${1:-}" in
             [ -f "$ROOT/$path" ] || { echo "STATUS: FAIL caret-suite missing=$path"; exit 1; }
         done
         for spec_count in \
-            test/01_unit/app/llm_caret/main_spec.spl:67 \
+            test/01_unit/app/llm_caret/main_spec.spl:71 \
             test/01_unit/app/llm_caret/local_torch_spec.spl:9 \
             test/01_unit/app/llm_caret/provider_spec.spl:43 \
-            test/01_unit/app/llm_caret/server_spec.spl:32 \
+            test/01_unit/app/llm_caret/server_spec.spl:37 \
             test/01_unit/app/llm_caret/agent_runtime_provider_spec.spl:5 \
             test/03_system/llm_caret_agent_backends_spec.spl:6 \
             test/03_system/app/llm_caret/feature/llm_caret_messaging_http_application_spec.spl:2 \
@@ -141,11 +146,23 @@ case "${1:-}" in
         grep -Fq 'caret-provider-wrappers, bootstrap, false, automated, "sh scripts/check/check-caret-suite-bootstrap.shs --gate provider-wrappers"' "$ROOT/config/check/must_check_gates.sdn" || { echo "STATUS: FAIL caret-suite provider-tier-contract"; exit 1; }
         grep -Fq 'caret-messaging-primitives, bootstrap, false, automated, "sh scripts/check/check-caret-suite-bootstrap.shs --gate agent-primitives"' "$ROOT/config/check/must_check_gates.sdn" || { echo "STATUS: FAIL caret-suite messaging-tier-contract"; exit 1; }
         grep -Fq 'caret-batch-process-adapter, bootstrap, false, automated, "sh scripts/check/check-caret-suite-bootstrap.shs --gate multi-manager"' "$ROOT/config/check/must_check_gates.sdn" || { echo "STATUS: FAIL caret-suite batch-tier-contract"; exit 1; }
-        if find "$ROOT/scripts/check" -type f -name '*push*.shs' -exec grep -l 'check-caret-suite-bootstrap\.shs' {} + | grep -q .; then
-            echo "STATUS: FAIL caret-suite push-tier-wiring"
-            exit 1
-        fi
-        echo "STATUS: PASS caret-suite-bootstrap-self-test"
+        inventory=$(mktemp) || push_error "cannot create push inventory"
+        trap 'rm -f "$inventory"' EXIT
+        find "$ROOT/scripts/check" -type f -name '*push*.shs' -print >"$inventory" ||
+            push_error "push script enumeration failed"
+        checked=0
+        while IFS= read -r script; do
+            [ -f "$script" ] && [ -r "$script" ] || push_error "unreadable script: $script"
+            if grep -F 'check-caret-suite-bootstrap.shs' "$script" >/dev/null; then
+                echo "STATUS: FAIL caret-suite push-tier-wiring $script"
+                exit 1
+            else
+                [ "$?" -eq 1 ] || push_error "cannot scan $script"
+            fi
+            checked=$((checked + 1))
+        done <"$inventory"
+        [ "$checked" -gt 0 ] || push_error "empty push script inventory"
+        echo "STATUS: PASS caret-suite-bootstrap-self-test files=$checked checked"
         exit 0 ;;
     *) echo "usage: $0 --gate local-torch|provider-wrappers|agent-primitives|multi-manager | --self-test" >&2; exit 2 ;;
 esac
@@ -178,10 +195,10 @@ case "$GATE" in
         # Canonical repo-local inference path: Caret's local_torch provider,
         # launched through llm_caret main and exposed by its local HTTP server.
         verify_stage4_binding || exit 1
-        run_spec test/01_unit/app/llm_caret/main_spec.spl 67 || exit 1
+        run_spec test/01_unit/app/llm_caret/main_spec.spl 71 || exit 1
         run_spec test/01_unit/app/llm_caret/local_torch_spec.spl 9 || exit 1
         run_spec test/01_unit/app/llm_caret/provider_spec.spl 43 || exit 1
-        run_spec test/01_unit/app/llm_caret/server_spec.spl 32 || exit 1
+        run_spec test/01_unit/app/llm_caret/server_spec.spl 37 || exit 1
         echo "STATUS: PASS caret-local-torch-launch"
         ;;
     provider-wrappers)

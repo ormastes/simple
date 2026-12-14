@@ -5,7 +5,7 @@
 # path is debug_bg_cross_process_spec.spl.
 use std.spec.{describe, it, expect}
 use std.common.debug.contracts_v1.{debug_wire_v1}
-use std.nogc_sync_mut.io_runtime.{env_set, file_exists}
+use std.nogc_sync_mut.io_runtime.{env_set, file_exists, file_write, dir_create_all}
 use app.debug_broker.owner.{BrokerOwnerV1, owner_start, owner_handle_b}
 use app.debug_broker.protocol_v1.{BrokerReplyV1, broker_request_v1}
 use app.cli_debug.debug_broker_adapter_v1.{DebugServiceBackendV1, debug_service_backend_v1}
@@ -97,6 +97,28 @@ describe "CI mode":
         expect(live.code).to_equal(125)
         val repl = debug_ci_run_v1(parsed(["--ci"]), false)
         expect(repl.code).to_equal(125)
+
+    it "R42: a CI run always shows its cleanup outcome, and a failed board release is reported":
+        expect(dir_create_all("build/test-debug-ci-cleanup")).to_equal(true)
+        val script = "build/test-debug-ci-cleanup/ok.spl"
+        expect(file_write(script, "print \"ok\"\n")).to_equal(true)
+        val _d = env_set("SIMPLE_DEBUG_CI_DIR", "build/test-debug-ci-cleanup/runs")
+        val _r0 = env_set("SIMPLE_DEBUG_CI_RELEASE", "")
+        val plain = debug_ci_run_v1(parsed(["--ci", script]), false)
+        expect(plain.code).to_equal(0)
+        expect(plain.lines.contains("Cleanup: released")).to_equal(true)
+        val _r1 = env_set("SIMPLE_DEBUG_CI_RELEASE", "build/no-such-release-xyz")
+        val failed = debug_ci_run_v1(parsed(["--ci", script]), false)
+        val _r2 = env_set("SIMPLE_DEBUG_CI_RELEASE", "")
+        expect(failed.code).to_equal(0)
+        var shown = ""
+        for l in failed.lines:
+            if l.starts_with("Cleanup: release failed: release command 'build/no-such-release-xyz'"):
+                shown = l
+        expect(shown != "").to_equal(true)
+        val j = debug_ci_run_v1(parsed(["--ci", script]), true)
+        expect(j.lines[0].contains("\"cleanup\":\"Cleanup: released\"")).to_equal(true)
+        expect(j.lines[0].ends_with("\}")).to_equal(true)
 
 describe "help topics stay startup-light":
     it "help bg and help daemon print one Next line and never create the daemon registry":

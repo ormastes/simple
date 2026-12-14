@@ -491,6 +491,7 @@ jobs:
               [ "$rc" -eq 0 ] || rc_total=1
           }
           run_gate scripts/check/check-sdn-crc32-sealed.shs --rev "$head"
+          sh scripts/check/check-vacuous-specs.shs --range "$RANGE" || rc_total=1
           run_gate scripts/check/check-lib-common-no-os-import.shs --rev "$head"
           run_gate scripts/check/check-rust-duplicate-reexport.shs --rev "$head"
           run_gate scripts/check/check-rt-dual-implementation-ratchet.shs --rev "$head" --baseline-rev "$base"
@@ -956,6 +957,36 @@ jobs:
         run: |
           sh scripts/check/check-crypto-verify-symbol-collisions.shs
 
+      # Semantic library units, stage 0 (doc/05_design/lib/stdlib/
+      # semantic_library_units.md §6): no NEW back edge between the 54 src/lib
+      # units and no NEW app./compiler. import from src/lib; stale baseline
+      # rows fail too. Extended lane only: it compares the whole tree with a
+      # tip-exact baseline, so it is not required until it has a
+      # merge-base-relative mode.
+      - name: Library unit graph gate
+        if: ${{ !cancelled() && (!contains(steps.receipt.outputs.skip_ids, '|ci-lib-unit-graph|')) && steps.classify.outputs.docs_only != 'true' }}
+        run: |
+          sh scripts/check/check-lib-unit-graph.shs
+
+      # Compiler and app library units (doc/05_design/lib/stdlib/
+      # compiler_app_library_units.md): no NEW back edge
+      # between the 56 src/compiler + src/app units, no NEW compiler -> app
+      # import, no UNDECLARED unit dependency (std units included), no NEW
+      # unresolved import; stale rows
+      # fail too. Extended lane only, for the same reason as the step above.
+      - name: Compiler and app unit graph gate
+        if: ${{ !cancelled() && (!contains(steps.receipt.outputs.skip_ids, '|ci-compiler-app-unit-graph|')) && steps.classify.outputs.docs_only != 'true' }}
+        run: |
+          sh scripts/check/check-compiler-app-unit-graph.shs
+
+      # Semantic library units stage 1: the std unit manifests
+      # (src/lib/unit_manifests) must match their generator. Same lane and
+      # trigger as the graph gate above, whose graph they are derived from.
+      - name: Library unit manifest drift gate
+        if: ${{ !cancelled() && (!contains(steps.receipt.outputs.skip_ids, '|ci-lib-unit-manifests|')) && steps.classify.outputs.docs_only != 'true' }}
+        run: |
+          sh scripts/check/gen-lib-unit-manifests.shs --check
+
       # ---------------------------------------------------------------------
       # Guard-wiring debt paydown, batch 1 (2026-08-02).
       #
@@ -1408,6 +1439,19 @@ jobs:
       - name: Platform variant directory rule
         if: ${{ !cancelled() }}
         run: sh scripts/check/check-platform-variant-dirs.shs
+      # POSIX-gated rt_* externs with no C definition reachable on Windows
+      # (static census, no binary). Advisory push row
+      # push-unbacked-extern-target-windows.
+      - name: Unbacked extern ratchet (Windows target)
+        if: ${{ !cancelled() }}
+        run: sh scripts/check/check-unbacked-extern-ratchet.shs --target x86_64-pc-windows-gnu
+      # No NEW mutation of a plain (non-mut) parameter: step 1 of the
+      # read-only-parameter migration. Whole-tree (src + test, ~45s), frozen
+      # against scripts/check/plain_param_mutation_baseline.txt. Advisory push
+      # row push-plain-param-mutation.
+      - name: Plain-param mutation ratchet
+        if: ${{ !cancelled() }}
+        run: sh scripts/check/check-plain-param-mutation-ratchet.shs
 
       # Robust library-unit gates (plan section 4.2/7): manifest dependency
       # closure drift (library_unit_drift_v1) and SPL-BUILD-SRC-001 source

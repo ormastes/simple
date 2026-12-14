@@ -1,5 +1,7 @@
 # BUG: native-build ignored unknown options
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Verification note 2026-11-25 — fix confirmed present on release/1.0.0
 
 - **inspected**: `cli_native_build_option_error` is defined at

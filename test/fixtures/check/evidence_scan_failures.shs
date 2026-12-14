@@ -1,0 +1,45 @@
+#!/bin/sh
+# Feed the expected inventory to the caller, then fail discovery.
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/bin"
+real_find=$(command -v find)
+export real_find
+cat >"$work/bin/find" <<'SH'
+#!/bin/sh
+case "$1:$*" in
+    src/compiler:*|*/out/linux:*evidence.env*exec*|*/runs:*pending-*exec*)
+        "$real_find" "$@" || exit 3
+        exit 9 ;;
+esac
+exec "$real_find" "$@"
+SH
+chmod +x "$work/bin/find"
+cases=0
+check() {
+    status=$1 expected=$2 guard=$3
+    shift 3
+    rc=0
+    sh "$root/scripts/check/check-$guard.shs" "$@" >"$work/result" 2>&1 || rc=$?
+    if [ "$rc" -ne "$status" ] || ! grep -Fq "$expected" "$work/result"; then
+        cat "$work/result" >&2
+        exit 1
+    fi
+    cases=$((cases+1))
+}
+cd "$work"
+mkdir -p src/compiler/35.semantics
+cp "$root/src/compiler/35.semantics/resolve_strategies.spl" src/compiler/35.semantics/
+trait=trait-solver-method-resolution-variant
+printf '# MethodResolution(bad)\n' >"src/compiler/other file.spl"
+check 0 '2 file(s) checked' "$trait"
+printf 'return MethodResolution (name: value)\n' >>"src/compiler/other file.spl"
+check 1 'other file.spl:2:' "$trait"
+PATH="$work/bin:$PATH"
+export PATH
+check 2 'incomplete compiler inventory' "$trait"
+check 2 'archive inventory' wm-evidence-retention --metadata-only
+check 2 'bundle inventory' prepare-sosix-qemu-linux-diagnostic-blocked-bundles
+echo "PASS — $cases evidence scan controls checked"

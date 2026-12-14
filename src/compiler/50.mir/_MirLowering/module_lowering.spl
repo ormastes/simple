@@ -824,6 +824,7 @@ impl MirLowering:
             current_function_symbols: [],
             current_function_names: [],
             loop_stack: empty_loop_stack,
+            finally_stack: [],
             unsafe_depth: 0,
             errors: empty_errors,
             current_module_id: "",
@@ -946,6 +947,7 @@ impl MirLowering:
             current_gpu_lowering_caps: gpu_kernel_lowering_caps_none(),
             current_fn_returns_bool: false,
             current_fn_is_method: false,
+            expected_enum_construct_hir_type: None,
             canonical_type_symbols: {},
             global_symbol_ids: {},
             imported_global_initializers: {},
@@ -1945,7 +1947,7 @@ impl MirLowering:
                 type_params: [],
                 params: [],
                 return_type: HirType(kind: HirTypeKind.Int(64, true), span: Span.empty()),
-                body: HirBlock(stmts: [], has: false, value: None, span: Span.empty()),
+                body: HirBlock(stmts: [], has: false, value: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty()), span: Span.empty()),
                 effects: [],
                 visibility: Visibility.Private,
                 is_async: false,
@@ -1959,7 +1961,11 @@ impl MirLowering:
                 has_suspension: false,
                 has_doc_comment: false,
                 doc_comment: "",
-                span: Span.empty()
+                span: Span.empty(),
+                is_gpu_kernel: false,
+                gpu_target: "",
+                gpu_backend_order: "",
+                is_generic_template: false
             )
         # Cycle-91 playbook form: materialized keys + guard-first double access.
         val function_keys_39_values: [HirFunction] = module.functions.values()
@@ -1974,7 +1980,7 @@ impl MirLowering:
             type_params: [],
             params: [],
             return_type: HirType(kind: HirTypeKind.Int(64, true), span: Span.empty()),
-            body: HirBlock(stmts: [], has: false, value: None, span: Span.empty()),
+            body: HirBlock(stmts: [], has: false, value: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty()), span: Span.empty()),
             effects: [],
             visibility: Visibility.Private,
             is_async: false,
@@ -1988,7 +1994,11 @@ impl MirLowering:
             has_suspension: false,
             has_doc_comment: false,
             doc_comment: "",
-            span: Span.empty()
+            span: Span.empty(),
+            is_gpu_kernel: false,
+            gpu_target: "",
+            gpu_backend_order: "",
+            is_generic_template: false
         )
 
     fn hir_function_is_extern(fn_: HirFunction) -> bool:
@@ -2101,7 +2111,7 @@ impl MirLowering:
                     case TypeParam(tp_name, _):
                         field_type_param = tp_name
                     case Function(_, _, _):
-                        field_type_ownership_key = "function-signature-v1\n" + self.function_signature_ownership_proof(field_type, symbols)
+                        field_type_ownership_key = "function-signature-v1\n" + self.function_signature_ownership_proof(field_type, symbols, true)
                     case Named(field_type_sym, _):
                         # Presence does not unwrap HirSymbol?: a Some box used as concrete HirSymbol reads its enum header as a struct header (4710b22a991 class).
                         val optional_field_type_symbol: HirSymbol? = symbols.get_symbol_raw(field_type_sym.id)
@@ -2432,7 +2442,8 @@ impl MirLowering:
             self.prescan_one_function_v1(module_name, module_symbols,
                 prescan_scalars[0], prescan_scalars[1], prescan_scalars[2],
                 prescan_scalars[3], prescan_scalars[4], prescan_scalars[5],
-                prescan_scalars[6], prescan_scalars[7], prescan_scalars[8])
+                prescan_scalars[6], prescan_scalars[7], prescan_scalars[8],
+                prescan_scalars[9])
             psi = psi + 1
         # Trait method signatures (not functions): same registry and key as
         # prescan_declaration_callables_v1.
@@ -2444,7 +2455,7 @@ impl MirLowering:
                 val tp_fn: HirFunction = raw_tp_fn
                 if tp_fn.type_params.len() > 0:
                     val tp_call_name = mir_provider_function_name_fields_v1(module_name, module_symbols,
-                        tp_fn.symbol, tp_fn.name, tp_fn.is_extern, cold_has_export_attr_v1(tp_fn.cold), tp_fn.func_attr, false)
+                        tp_fn.symbol, tp_fn.name, tp_fn.is_extern, cold_has_export_attr_v1(tp_fn.cold), tp_fn.func_attr, false, tp_fn.extern_link_name)
                     mir_register_fn_type_param_names_v1(module_name, tp_fn.name, tp_call_name, tp_fn.type_params)
             # Register RTI rows for closure module functions
             match rti_rows_from_hir_v1(prescan_module_value):
@@ -2480,7 +2491,7 @@ impl MirLowering:
             fn_name: text, fn_is_extern: bool, fn_is_method: bool,
             fn_is_static: bool, fn_has_export_attr: bool,
             fn_attr: FunctionAttr, fn_return_type: HirType,
-            fn_params: [HirParam]):
+            fn_params: [HirParam], fn_extern_link_name: text = ""):
         # Cycle-113 inline shield: the MIR FunctionInliner absorbs this body
         # into prescan_one_extracted_v1 (same 635-line function at cycles
         # 111/112 despite the cross-unit move -- MIR-level inlining predates
@@ -2493,7 +2504,7 @@ impl MirLowering:
         if module_name == "\u0000inline-shield-self-call":
             self.prescan_one_function_v1(module_name, module_symbols, fn_symbol,
                 fn_name, fn_is_extern, fn_is_method, fn_is_static,
-                fn_has_export_attr, fn_attr, fn_return_type, fn_params)
+                fn_has_export_attr, fn_attr, fn_return_type, fn_params, fn_extern_link_name)
         # Cycle-101/106: register_provider_callable_link's HirFunction-param
         # read draw is defective, and the cycle-106 shim proved this big
         # host's own HirFunction prologue copy corrupts too (the fields_v1
@@ -2502,9 +2513,9 @@ impl MirLowering:
         self.register_provider_callable_link_fields_v1(module_name, module_symbols,
             fn_symbol, fn_name, fn_is_extern,
             fn_is_method, fn_is_static, fn_has_export_attr,
-            fn_attr, false)
+            fn_attr, false, fn_extern_link_name)
         val prescan_call_name = mir_provider_function_name_fields_v1(module_name, module_symbols,
-            fn_symbol, fn_name, fn_is_extern, fn_has_export_attr, fn_attr, false)
+            fn_symbol, fn_name, fn_is_extern, fn_has_export_attr, fn_attr, false, fn_extern_link_name)
         var prescan_return_shape = ""
         match fn_return_type.kind:
             case Named(prescan_return_symbol_id, _):
@@ -3481,7 +3492,7 @@ impl MirLowering:
             # Cycle-101: same defective callee draw as the prescan site above.
             self.register_provider_callable_link_fields_v1(module.name, module.symbols,
                 func.symbol, func.name, func.is_extern, func.is_method,
-                func.is_static, cold_has_export_attr_v1(func.cold), func.func_attr, is_entry_module)
+                func.is_static, cold_has_export_attr_v1(func.cold), func.func_attr, is_entry_module, func.extern_link_name)
             val provider_call_name = mir_provider_function_name(module.name, module.symbols, func, is_entry_module)
             function_names.push(provider_call_name)
             if func.is_method and not func.is_static:
@@ -4163,7 +4174,7 @@ impl MirLowering:
                     val impl_method_sid = self.symbol_id_value(impl_method_id)
                     if local_method_return_owner.has(impl_method_sid):
                         impl_ret_struct_name = Some(local_method_return_owner[impl_method_sid])
-                    if impl_ret_struct_name != None and impl_ret_struct_name != "":
+                    if (impl_ret_struct_name ?? "") != "":
                         self.struct_method_return_names["{impl_type_name}::{impl_method_name}"] = impl_ret_struct_name
                         if impl_type_key != impl_type_name:
                             self.struct_method_return_names["{impl_type_key}::{impl_method_name}"] = impl_ret_struct_name
@@ -4414,6 +4425,7 @@ impl MirLowering:
         self.publish_native_trait_thunks(false)
         self.attach_external_layout_traces()
         self.publish_short_call_contracts(module)
+        self.reset_function_local_tracking()
         self.builder.module
 
     # Cycle-97: lower_module's per-function emission loop, hosted in a fresh

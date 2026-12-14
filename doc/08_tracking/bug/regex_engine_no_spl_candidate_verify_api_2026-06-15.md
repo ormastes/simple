@@ -17,7 +17,7 @@ evidence found in the body. This is bookkeeping, not verification.
 - date: 2026-06-15
 - severity: P3 (lib friction / blocked integration)
 - area: lib/common/regex_engine, lib/common/regex, lib/common/search
-- status: open
+- status: fixed (2026-12-11)
 - triage (2026-08-09): FEATURE-REQUEST-NOT-BUG, not a defect. Re-read in
   full: the doc's own title and "Requested fix / feature" section describe a
   missing importable `.spl` surface (`compile`/`matches_at`/`is_match`) that
@@ -104,3 +104,28 @@ The gap is now narrower and is a placement/layering decision: `common/search/`
 expose the requested byte-offset `matches_at(re, hay: [u8], start)` shape.
 Moving/duplicating an NFA engine into `common/` is feature work for the regex
 lib owner, not a bounded P3 fix. No code change.
+
+---
+
+## Fixed 2026-12-11 (work/rel100-ss6-regex-verify-20261211)
+
+Added the requested compile-once / verify-at-offset surface to the existing
+pure-Simple Thompson-NFA engine (no new engine, no extern):
+
+- `src/lib/nogc_sync_mut/tooling/regex_match.spl`: `struct CompiledRegex`,
+  `regex_compile(pattern) -> CompiledRegex`,
+  `regex_matches_at(re, hay: text, start) -> bool` (anchored at `start`;
+  out-of-range `start` returns false), and
+  `regex_is_match_compiled(re, candidate) -> bool`.
+- Re-exported from `std.nogc_sync_mut.tooling.regex_utils`.
+
+Spec: `test/01_unit/app/tooling/regex_utils_spec.spl`
+`it "verifies a compiled pattern at a candidate offset"`. Before the change
+`bin/simple.exe run` reported `function regex_compile not found` (6/7 passed);
+after: `outcome=OK ... executed=7 passed=7 failed=0`.
+
+Scope notes (not closed by this change, stated rather than implied):
+- Offsets are text indices, not `[u8]` byte offsets; identical for ASCII.
+- `common/search/prefilter.spl` is not rewired: the pure `common/` layer still
+  cannot import a `nogc_sync_mut` module. A consumer in a `*_mut` layer can now
+  verify candidates through the engine directly.

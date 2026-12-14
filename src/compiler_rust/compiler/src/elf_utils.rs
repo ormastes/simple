@@ -454,6 +454,10 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_array_free" => value::rt_array_free as *const () as usize,
         "rt_array_free_deep" => value::rt_array_free_deep as *const () as usize,
         "rt_string_free" => value::rt_string_free as *const () as usize,
+        "rt_string_unscoped" => value::rt_string_unscoped as *const () as usize,
+        "rt_object_unscoped" => value::rt_object_unscoped as *const () as usize,
+        "rt_object_release_ok" => value::rt_object_release_ok as *const () as usize,
+        "rt_string_release_fresh" => value::rt_string_release_fresh as *const () as usize,
         "rt_array_push" => simple_runtime::rt_array_push as *const () as usize,
         "rt_array_get" => simple_runtime::rt_array_get as *const () as usize,
         "rt_array_get_text" => value::rt_array_get_text as *const () as usize,
@@ -498,12 +502,15 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_typed_f64_at" => value::rt_typed_f64_at as *const () as usize,
         "rt_typed_f64_set" => value::rt_typed_f64_set as *const () as usize,
         "rt_typed_f64_push" => value::rt_typed_f64_push as *const () as usize,
+        "rt_float_array_extend" => value::rt_float_array_extend as *const () as usize,
+        "rt_float_array_numeric_input" => value::rt_float_array_numeric_input as *const () as usize,
         "rt_typed_f64_store_type_trap" => value::rt_typed_f64_store_type_trap as *const () as usize,
         "rt_typed_words_i64_at" => value::rt_typed_words_i64_at as *const () as usize,
         "rt_typed_words_i64_set" => value::rt_typed_words_i64_set as *const () as usize,
         "rt_typed_words_byte_write_trap" => value::rt_typed_words_byte_write_trap as *const () as usize,
         "rt_trap_index_oob" => value::rt_trap_index_oob as *const () as usize,
         "rt_trap_div_zero" => value::rt_trap_div_zero as *const () as usize,
+        "rt_trap_negative_exponent" => value::rt_trap_negative_exponent as *const () as usize,
         "rt_typed_words_i64_push" => value::rt_typed_words_i64_push as *const () as usize,
         "rt_array_pop" => simple_runtime::rt_array_pop as *const () as usize,
         "rt_array_clear" => value::rt_array_clear as *const () as usize,
@@ -637,7 +644,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_pty_write_bytes_v1" => value::pty::rt_pty_write_bytes_v1 as *const () as usize,
         "rt_pty_exit_code_v1" => value::pty::rt_pty_exit_code_v1 as *const () as usize,
         "rt_pty_resize" => value::pty::rt_pty_resize as *const () as usize,
-        "rt_font_load_array" => simple_runtime::packed_byte_adapters::rt_font_load_array as *const () as usize,
+        "rt_font_load_array" => crate::interpreter::interpreter_extern::font::rt_font_load_array_jit as *const () as usize,
         "rt_metal_load_library_array" => {
             simple_runtime::metal_graphics_runtime::rt_metal_load_library_array as *const () as usize
         }
@@ -685,6 +692,8 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_collection_set" => simple_runtime::rt_collection_set as *const () as usize,
         "rt_slice" => simple_runtime::rt_slice as *const () as usize,
         "rt_slice_text_bytes" => simple_runtime::rt_slice_text_bytes as *const () as usize,
+        "rt_string_slice_fresh" => simple_runtime::rt_string_slice_fresh as *const () as usize,
+        "rt_string_count" => simple_runtime::rt_string_count as *const () as usize,
         "rt_contains" => value::rt_contains as *const () as usize,
 
         // String operations
@@ -729,6 +738,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_enum_new_none" => simple_runtime::rt_enum_new_none as *const () as usize,
         "rt_is_none_variant" => simple_runtime::rt_is_none_variant as *const () as usize,
         "rt_enum_register_name" => simple_runtime::rt_enum_register_name as *const () as usize,
+        "rt_enum_register_raw_f64_payload" => simple_runtime::rt_enum_register_raw_f64_payload as *const () as usize,
         "rt_enum_register_renderer" => simple_runtime::rt_enum_register_renderer as *const () as usize,
         "rt_enum_check_discriminant" => simple_runtime::rt_enum_check_discriminant as *const () as usize,
         "rt_enum_check_variant" => simple_runtime::rt_enum_check_variant as *const () as usize,
@@ -739,6 +749,14 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_enum_box_free" => simple_runtime::rt_enum_box_free as *const () as usize,
         "rt_enum_release_fresh" => simple_runtime::rt_enum_release_fresh as *const () as usize,
         "rt_float_release_fresh" => simple_runtime::rt_float_release_fresh as *const () as usize,
+        "rt_float_release_fresh_unless_returned" => simple_runtime::rt_float_release_fresh_unless_returned as *const () as usize,
+        "rt_float_unscoped_token" => simple_runtime::rt_float_unscoped_token as *const () as usize,
+        "rt_closure_set_boundary_facts" => simple_runtime::rt_closure_set_boundary_facts as *const () as usize,
+        "rt_closure_release_fresh" => simple_runtime::rt_closure_release_fresh as *const () as usize,
+        "rt_closure_unscoped" => simple_runtime::rt_closure_unscoped as *const () as usize,
+        "rt_closure_boundary_facts" => simple_runtime::rt_closure_boundary_facts as *const () as usize,
+        "rt_closure_new_text_borrow" => simple_runtime::rt_closure_new_text_borrow as *const () as usize,
+        "rt_closure_borrows_text" => simple_runtime::rt_closure_borrows_text as *const () as usize,
 
         // Raw memory allocation
         "rt_alloc" => simple_runtime::rt_alloc as *const () as usize,
@@ -816,6 +834,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_eprintln_value" => value::rt_eprintln_value as *const () as usize,
         "rt_raw_u64_to_string" => value::rt_raw_u64_to_string as *const () as usize,
         "rt_raw_i64_to_string" => value::rt_raw_i64_to_string as *const () as usize,
+        "rt_raw_f32_to_string" => value::rt_raw_f32_to_string as *const () as usize,
         // Flat-optional print helpers: emitted for `print opt` (e.g.
         // `print s.parse_int()`). Without an explicit address here a Windows
         // JIT cannot reach them (no dlsym fallback for exe symbols) and strict
@@ -825,8 +844,14 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_opt_value_to_string" => simple_runtime::rt_opt_value_to_string as *const () as usize,
         "rt_opt_f64_value_to_string" => simple_runtime::rt_opt_f64_value_to_string as *const () as usize,
         "rt_option_float_bits" => simple_runtime::rt_option_float_bits as *const () as usize,
+        "rt_option_float_tagged" => simple_runtime::rt_option_float_tagged as *const () as usize,
         "rt_option_float_pack" => simple_runtime::rt_option_float_pack as *const () as usize,
         "rt_option_float_tag" => simple_runtime::rt_option_float_tag as *const () as usize,
+        "rt_float_option_release_word" => simple_runtime::rt_float_option_release_word as *const () as usize,
+        "rt_box_flat_i64_option_for_any" => simple_runtime::rt_box_flat_i64_option_for_any as *const () as usize,
+        "rt_box_flat_bool_option_for_any" => simple_runtime::rt_box_flat_bool_option_for_any as *const () as usize,
+        "rt_box_flat_f64_option_for_any" => simple_runtime::rt_box_flat_f64_option_for_any as *const () as usize,
+        "rt_box_tagged_option_for_any" => simple_runtime::rt_box_tagged_option_for_any as *const () as usize,
         "rt_opt_bool_to_string" => simple_runtime::rt_opt_bool_to_string as *const () as usize,
         "rt_opt_f64_to_string" => simple_runtime::rt_opt_f64_to_string as *const () as usize,
         "rt_capture_stdout_start" => value::rt_capture_stdout_start as *const () as usize,

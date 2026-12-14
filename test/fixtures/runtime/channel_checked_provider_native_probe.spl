@@ -1,0 +1,36 @@
+# Standalone POSIX provider-only diagnostic, independent of generic Result tuple lowering.
+use std.nogc_sync_mut.concurrent.channel.{ChannelSendStatus, channel_from_id}
+
+@unsafe(reason: "native provider test fixture allocation; bounded capacity one, returned handle is runtime-owned", capabilities: [ffi])
+extern fn rt_channel_new_bounded(capacity: i64) -> i64
+
+fn main() -> i64:
+    val id = unsafe(capabilities: [ffi]):
+        rt_channel_new_bounded(1)
+    if id < 0:
+        print "FAIL: actual provider allocation"
+        return 1
+    val ch = channel_from_id(id)
+    if ch.try_send_status(101) != ChannelSendStatus.Accepted or
+            ch.try_send_status(202) != ChannelSendStatus.Full or ch.is_closed():
+        print "FAIL: provider did not preserve Accepted/Full on open channel"
+        return 2
+    if ch.try_send(303) or (ch.try_recv() ?? -1) != 101:
+        print "FAIL: legacy boolean or first receive"
+        return 3
+    if ch.try_send_status(202) != ChannelSendStatus.Accepted:
+        print "FAIL: provider retry status"
+        return 4
+    if (ch.try_recv() ?? -1) != 202:
+        print "FAIL: provider retried value"
+        return 6
+    if ch.try_recv() != nil:
+        print "FAIL: provider empty receive did not yield nil"
+        return 7
+    ch.close()
+    if ch.try_send_status(404) != ChannelSendStatus.Closed:
+        print "FAIL: provider did not preserve Closed"
+        return 5
+    print "PASS: native checked provider status boundary"
+
+    0

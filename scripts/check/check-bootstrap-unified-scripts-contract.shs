@@ -348,6 +348,34 @@ EOF_POISON
 EOF_POISON_CMD
   done
 
+  # Independent selftests use private temporary directories and read-only source
+  # inputs. Let them overlap the probe matrix, then collect their actual outputs
+  # and exit statuses below; no assertion is deferred into a background shell.
+  _perm_st_base="$_work/perm-selftest"
+  ( sh "$_vroot/scripts/check/check-protected-bootstrap-user-permission.shs" --selftest >"$_perm_st_base.out" 2>&1
+    printf '%s\n' "$?" >"$_perm_st_base.rc" ) &
+  _perm_st_pid=$!
+  _p34_st_base="$_work/p34-selftest"
+  ( sh "$_vroot/scripts/bootstrap/build-phase3-phase4.shs" --selftest >"$_p34_st_base.out" 2>&1
+    printf '%s\n' "$?" >"$_p34_st_base.rc" ) &
+  _p34_st_pid=$!
+  _unit_policy_pid=""
+  _unit_skip_pid=""
+  if [ "$_is_full_tree" -eq 1 ]; then
+    if [ -f "$_vroot/test/01_unit/scripts/stage3_native_host_link_policy_test.shs" ]; then
+      _unit_policy_base="$_work/unit-policy"
+      ( sh "$_vroot/test/01_unit/scripts/stage3_native_host_link_policy_test.shs" >"$_unit_policy_base.out" 2>&1
+        printf '%s\n' "$?" >"$_unit_policy_base.rc" ) &
+      _unit_policy_pid=$!
+    fi
+    if [ -f "$_vroot/test/01_unit/scripts/bootstrap_skip_p1_p2_and_path_check_test.shs" ]; then
+      _unit_skip_base="$_work/unit-skip"
+      ( sh "$_vroot/test/01_unit/scripts/bootstrap_skip_p1_p2_and_path_check_test.shs" >"$_unit_skip_base.out" 2>&1
+        printf '%s\n' "$?" >"$_unit_skip_base.rc" ) &
+      _unit_skip_pid=$!
+    fi
+  fi
+
   # -------------------------------------------------------------------------
   # 1. Integrity, .csm Seals & Dual-Shell Syntax
   # -------------------------------------------------------------------------
@@ -434,15 +462,6 @@ EOF_POISON_CMD
     # -------------------------------------------------------------------------
     _u_sh="$_vroot/scripts/bootstrap/build-phase3-phase4.shs"
     _u_wrap="$_vroot/scripts/bootstrap/build-phase3-phase4.sh"
-
-    _perm_st_out=$(sh "$_vroot/scripts/check/check-protected-bootstrap-user-permission.shs" --selftest 2>&1)
-    _perm_st_rc=$?
-    if [ "$_perm_st_rc" -eq 0 ]; then pass_check; else fail_check "perm-gate:selftest" "exited $_perm_st_rc: $_perm_st_out"; fi
-
-    _p34_st_out=$(sh "$_u_sh" --selftest 2>&1)
-    _p34_st_rc=$?
-    if [ "$_p34_st_rc" -eq 0 ]; then pass_check; else fail_check "p34:selftest" "exited $_p34_st_rc: $_p34_st_out"; fi
-    check_contains "$_p34_st_out" "PASS — build-phase3-phase4.shs selftest verified (" "p34:selftest" "build-phase3-phase4.shs --selftest passes"
 
   # 3a. Phase isolation (--phase=p3a | p3 | p4a | p4b | p4 | all) & P4a->P4b gate
   _out_p3a=$(PATH="$_poison:$PATH" sh "$_u_sh" --path-check --simulate-host=darwin-aarch64 --phase=p3a 2>&1)
@@ -724,6 +743,17 @@ EOF_POISON_CMD
   done
   fi
 
+  wait "$_perm_st_pid"
+  _perm_st_out=$(cat "$_perm_st_base.out")
+  _perm_st_rc=$(cat "$_perm_st_base.rc")
+  if [ "$_perm_st_rc" -eq 0 ]; then pass_check; else fail_check "perm-gate:selftest" "exited $_perm_st_rc: $_perm_st_out"; fi
+
+  wait "$_p34_st_pid"
+  _p34_st_out=$(cat "$_p34_st_base.out")
+  _p34_st_rc=$(cat "$_p34_st_base.rc")
+  if [ "$_p34_st_rc" -eq 0 ]; then pass_check; else fail_check "p34:selftest" "exited $_p34_st_rc: $_p34_st_out"; fi
+  check_contains "$_p34_st_out" "PASS — build-phase3-phase4.shs selftest verified (" "p34:selftest" "build-phase3-phase4.shs --selftest passes"
+
   # -------------------------------------------------------------------------
   # 4. All 10 Legacy Script Deprecation Guards
   # -------------------------------------------------------------------------
@@ -830,8 +860,15 @@ sys.exit(rc)
         fail_check "unit:$_unit_rel" "missing required unit suite $_ufile"
         continue
       fi
-      _uout=$(sh "$_ufile" 2>&1)
-      _urc=$?
+      case "$_unit_rel" in
+        test/01_unit/scripts/stage3_native_host_link_policy_test.shs)
+          _unit_pid=$_unit_policy_pid; _unit_base=$_unit_policy_base ;;
+        *)
+          _unit_pid=$_unit_skip_pid; _unit_base=$_unit_skip_base ;;
+      esac
+      wait "$_unit_pid"
+      _uout=$(cat "$_unit_base.out")
+      _urc=$(cat "$_unit_base.rc")
       if [ "$_urc" -eq 0 ]; then
         pass_check
       else
@@ -1140,15 +1177,27 @@ EOF_POL
     _st_fails=$((_st_fails + 1))
   fi
 
+  # (f) A backgrounded child failure must reach the parent verdict with its real rc.
+  cp "$_st/scripts/check/check-protected-bootstrap-user-permission.shs" "$_st/permission.bak"
+  printf '#!/bin/sh\necho permission-fixture-failure\nexit 42\n' > "$_st/scripts/check/check-protected-bootstrap-user-permission.shs"
+  _st_out=$(sh "$SELF_SCRIPT" --skip-matrix --root "$_st" 2>&1)
+  _st_rc=$?
+  if [ "$_st_rc" -ne 1 ] || ! printf '%s\n' "$_st_out" | grep -Fq 'perm-gate:selftest' ||
+     ! printf '%s\n' "$_st_out" | grep -Fq 'exited 42: permission-fixture-failure'; then
+    echo "selftest FAIL (f-background-child-rc): expected exit 1 naming perm-gate:selftest and rc 42, got rc=$_st_rc: $_st_out"
+    _st_fails=$((_st_fails + 1))
+  fi
+  mv "$_st/permission.bak" "$_st/scripts/check/check-protected-bootstrap-user-permission.shs"
+
   rm -rf "$_st"
   ACTIVE_TMP_ST=""
 
   if [ "$_st_fails" -gt 0 ]; then
-    echo "FAIL — check-bootstrap-unified-scripts-contract selftest failed ($_st_fails/9 fixtures failed)"
+    echo "FAIL — check-bootstrap-unified-scripts-contract selftest failed ($_st_fails/10 fixtures failed)"
     return 1
   fi
 
-  echo "PASS — check-bootstrap-unified-scripts-contract selftest verified (9/9 fixtures)"
+  echo "PASS — check-bootstrap-unified-scripts-contract selftest verified (10/10 fixtures)"
   return 0
 }
 

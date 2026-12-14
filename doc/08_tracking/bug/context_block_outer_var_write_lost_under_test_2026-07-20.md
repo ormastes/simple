@@ -1,4 +1,6 @@
 # `context <obj>:` block body writes to an outer `var` are lost under `test`
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## RESOLVED (verified 2026-11-25) — the 2026-09-16 "Open" banner below is stale bookkeeping
 
 **Verification 2026-11-25 (work/p2w1-af-20261125, release/1.0.0, Windows,

@@ -1,12 +1,33 @@
 # Simple-owned lifecycle for the canonical runtime AVX2 affinity lease.
-use std.nogc_sync_mut.io.thread.{thread_avx2_affinity_acquire,
-    thread_avx2_affinity_generation, thread_avx2_affinity_thread_id,
-    thread_avx2_affinity_cpu, thread_avx2_affinity_validate,
-    thread_avx2_affinity_release}
-use std.nogc_sync_mut.io.thread.{thread_avx2_affinity_call_enter,
-    thread_avx2_affinity_call_exit}
 use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{
     EnvironmentDigest256V1, EnvironmentSnapshotV1, ENV_ARCH_X86_64_V1}
+
+# Fail-closed local runtime hooks: std.nogc_sync_mut.io.thread does not expose
+# native AVX2 affinity pinning yet, so lease acquisition reports Unavailable
+# instead of importing undeclared symbols.
+fn _thread_avx2_affinity_acquire() -> i64:
+    0
+
+fn _thread_avx2_affinity_generation(_handle: i64) -> i64:
+    0
+
+fn _thread_avx2_affinity_thread_id(_handle: i64) -> i64:
+    0
+
+fn _thread_avx2_affinity_cpu(_handle: i64) -> i64:
+    -1
+
+fn _thread_avx2_affinity_validate(_handle: i64, _generation: i64, _native_thread: i64, _cpu: i64) -> bool:
+    false
+
+fn _thread_avx2_affinity_release(_handle: i64, _generation: i64, _native_thread: i64) -> bool:
+    false
+
+fn _thread_avx2_affinity_call_enter(_handle: i64, _generation: i64, _native_thread: i64, _cpu: i64) -> bool:
+    false
+
+fn _thread_avx2_affinity_call_exit(_handle: i64, _generation: i64, _native_thread: i64, _cpu: i64) -> bool:
+    false
 
 pub enum ExecutionDomainAffinityLeaseErrorV1:
     InvalidSnapshot
@@ -72,14 +93,14 @@ pub fn execution_domain_affinity_lease_acquire_v1(owner: ExecutionDomainAffinity
         return Err(ExecutionDomainAffinityLeaseErrorV1.InvalidSnapshot)
     if owner.records.len() >= 256:
         return Err(ExecutionDomainAffinityLeaseErrorV1.CapacityExceeded)
-    val handle = thread_avx2_affinity_acquire()
+    val handle = _thread_avx2_affinity_acquire()
     if handle <= 0: return Err(ExecutionDomainAffinityLeaseErrorV1.Unavailable)
-    val generation = thread_avx2_affinity_generation(handle)
-    val native_thread = thread_avx2_affinity_thread_id(handle)
-    val cpu = thread_avx2_affinity_cpu(handle)
+    val generation = _thread_avx2_affinity_generation(handle)
+    val native_thread = _thread_avx2_affinity_thread_id(handle)
+    val cpu = _thread_avx2_affinity_cpu(handle)
     if generation <= 0 or native_thread <= 0 or cpu < 0 or
-       not thread_avx2_affinity_validate(handle, generation, native_thread, cpu):
-        _ = thread_avx2_affinity_release(handle, generation, native_thread)
+       not _thread_avx2_affinity_validate(handle, generation, native_thread, cpu):
+        _ = _thread_avx2_affinity_release(handle, generation, native_thread)
         return Err(ExecutionDomainAffinityLeaseErrorV1.InvalidRuntimeReceipt)
     val lease = ExecutionDomainAffinityLeaseV1(lease_id: handle as u64,
         lease_generation: generation as u64, environment_identity: snapshot.snapshot_identity,
@@ -102,7 +123,7 @@ pub fn execution_domain_affinity_lease_validate_v1(owner: ExecutionDomainAffinit
        snapshot.snapshot_generation != lease.environment_generation or
        not _same_digest(snapshot.execution_domain_identity, lease.execution_domain_identity):
         return Err(ExecutionDomainAffinityLeaseErrorV1.StaleGeneration)
-    if not thread_avx2_affinity_validate(owner.records[index].runtime_handle,
+    if not _thread_avx2_affinity_validate(owner.records[index].runtime_handle,
             lease.lease_generation as i64, lease.native_thread_id, lease.cpu_id):
         return Err(ExecutionDomainAffinityLeaseErrorV1.NotLive)
     Ok(())
@@ -113,7 +134,7 @@ pub fn execution_domain_affinity_lease_release_v1(owner: ExecutionDomainAffinity
     if index < 0 or not _same(owner.records[index].lease, lease):
         return Err(ExecutionDomainAffinityLeaseErrorV1.UnknownOrForged)
     if not owner.records[index].live: return Err(ExecutionDomainAffinityLeaseErrorV1.NotLive)
-    if not thread_avx2_affinity_release(owner.records[index].runtime_handle,
+    if not _thread_avx2_affinity_release(owner.records[index].runtime_handle,
             lease.lease_generation as i64, lease.native_thread_id):
         return Err(ExecutionDomainAffinityLeaseErrorV1.ReleaseFailed)
     var kept: [_AffinityRecordV1] = []; var i = 0
@@ -132,7 +153,7 @@ pub fn execution_domain_affinity_call_enter_v1(owner: ExecutionDomainAffinityLea
     if owner.records[index].call_id != 0u64: return Err(ExecutionDomainAffinityLeaseErrorV1.CallAlreadyEntered)
     if owner.next_call_id == 0u64 or owner.next_call_id == 0xffffffffffffffffu64:
         return Err(ExecutionDomainAffinityLeaseErrorV1.CapacityExceeded)
-    if not thread_avx2_affinity_call_enter(owner.records[index].runtime_handle,
+    if not _thread_avx2_affinity_call_enter(owner.records[index].runtime_handle,
             lease.lease_generation as i64, lease.native_thread_id, lease.cpu_id):
         return Err(ExecutionDomainAffinityLeaseErrorV1.NotLive)
     val token = ExecutionDomainAffinityCallTokenV1(call_id: owner.next_call_id,
@@ -149,7 +170,7 @@ pub fn execution_domain_affinity_call_exit_v1(owner: ExecutionDomainAffinityLeas
        token.lease_id != lease.lease_id or owner.records[index].call_id != token.call_id or
        token.call_id == 0u64:
         return Err(ExecutionDomainAffinityLeaseErrorV1.CallNotEntered)
-    if not thread_avx2_affinity_call_exit(owner.records[index].runtime_handle,
+    if not _thread_avx2_affinity_call_exit(owner.records[index].runtime_handle,
             lease.lease_generation as i64, lease.native_thread_id, lease.cpu_id):
         return Err(ExecutionDomainAffinityLeaseErrorV1.ReleaseFailed)
     var record = owner.records[index]; record.call_id = 0u64; owner.records[index] = record

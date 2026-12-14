@@ -17,12 +17,12 @@
 LC_ALL=C; export LC_ALL
 here=$(cd "$(dirname "$0")" && pwd) || exit 2
 repo=$(cd "$here/../.." && pwd) || exit 2
-root=$repo; cc=cc; selftest=0; tus=
+root=$repo; cc=clang; selftest=0; tus=
 while [ $# -gt 0 ]; do
   case $1 in
     --selftest) selftest=1 ;;
-    --root) shift; root=$(cd "${1:-.}" && pwd) || { echo "ERROR — bad --root"; exit 2; } ;;
-    --cc) shift; cc=${1:-cc} ;;
+    --root) shift; root=$(cd "${1:-.}" && pwd) || { echo "ERROR — nothing was checked (bad --root)"; exit 2; } ;;
+    --cc) shift; cc=${1:-clang} ;;
     --tu) shift; [ $# -gt 0 ] && tus="$tus$1
 " ;;
     *) ;;
@@ -32,15 +32,37 @@ done
 
 run_contract() { # root cc tus -> stdout of the awk program, exit status passed through
   _root=$1; _cc=$2; _tus=$3
-  _tmp=$(mktemp -d) || { echo "ERROR — mktemp failed"; return 2; }
+  _tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
   _to=
   command -v timeout >/dev/null 2>&1 && _to="timeout 300"
-  find "$_root/src" -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.m' -o -name '*.mm' -o -name '*.h' -o -name '*.rs' -o -name '*.spl' \) 2>/dev/null |
-    RT_ROOT=$_root RT_CC=$_cc RT_TMP=$_tmp RT_TUS=$_tus RT_TIMEOUT=$_to RT_UNAME=$(uname -sm) \
-      awk -v MODE=contract -f "$here/lib/rt-scan.awk"
+  if ! find "$_root/src" -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.m' -o -name '*.mm' -o -name '*.h' -o -name '*.rs' -o -name '*.spl' \) > "$_tmp/inventory" ||
+      [ ! -s "$_tmp/inventory" ]; then
+    rm -rf "$_tmp"
+    echo "ERROR — nothing was checked (empty or failed source enumeration)"
+    return 2
+  fi
+  RT_ROOT=$_root RT_CC=$_cc RT_TMP=$_tmp RT_TUS=$_tus RT_TIMEOUT=$_to RT_UNAME=$(uname -sm) \
+    awk -v MODE=contract -f "$here/lib/rt-scan.awk" < "$_tmp/inventory" > "$_tmp/report"
   _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    cat "$_tmp/report"
+    echo "ERROR — nothing was checked (contract scan failed)"
+    rm -rf "$_tmp"
+    return 2
+  fi
+  # Report-only: count actual rows, including FAIL and UNTESTED, without
+  # changing the final machine-readable line consumed by run-rt-map-checks.
+  _rows=$(awk '/^RT_C_CONTRACT compile=/ { n++ }
+      /^RT_C_CONTRACT_COMPILE / { for (i=1; i<=NF; i++) if ($i ~ /^rows=/) rows=substr($i,6) }
+      END { if (!n || rows != n) exit 2; print n }' "$_tmp/report") || {
+    rm -rf "$_tmp"
+    echo "ERROR — nothing was checked (empty or incomplete contract report)"
+    return 2
+  }
+  echo "OK — $_rows contract row(s) checked (report only)" >&2
+  cat "$_tmp/report" || _rc=2
   rm -rf "$_tmp"
-  return $_rc
+  return "$_rc"
 }
 
 if [ "$selftest" = 0 ]; then
@@ -124,7 +146,7 @@ printf 'extern fn rt_dup(a: i64) -> f64\n' > "$r/src/lib/b.spl"
 printf 'class Widget:\n    id: i64\ntype Handle = i64\n' > "$r/src/lib/types.spl"
 printf '%s\n' "$table_spl" > "$r/src/compiler/50.mir/text_extern_abi.spl"
 out=$r/rows.out
-run_contract "$r" cc "src/runtime/good.c
+run_contract "$r" "${CC:-clang}" "src/runtime/good.c
 " > "$out" 2>&1
 want "$out" rt_good PASS compiles-with-prototype
 want "$out" rt_flag PASS compiles-with-prototype
@@ -181,7 +203,7 @@ printf '#include "%s/src/runtime/runtime.h"\nint32_t rt_sysctlbyname_i32(int64_t
 printf 'extern fn rt_sysctlbyname_i32(name: text) -> i32\nextern fn rt_print_str(s: text) -> void\n' > "$r/src/lib/abi.spl"
 cp "$repo/src/compiler/50.mir/text_extern_abi.spl" "$r/src/compiler/50.mir/text_extern_abi.spl"
 out=$r/rows.out
-run_contract "$r" cc "src/runtime/production.c
+run_contract "$r" "${CC:-clang}" "src/runtime/production.c
 " > "$out" 2>&1
 want "$out" rt_sysctlbyname_i32 PASS compiles-with-prototype
 want "$out" rt_print_str PASS compiles-with-prototype
@@ -190,7 +212,7 @@ newfx; r=$FX
 printf '#include "no_such_rt_header_for_selftest.h"\nint64_t rt_broken(int64_t a) { return a; }\n' > "$r/src/runtime/broken.c"
 printf 'extern fn rt_broken(a: i64) -> i64\n' > "$r/src/lib/b.spl"
 out=$r/rows.out
-run_contract "$r" cc "src/runtime/broken.c
+run_contract "$r" "${CC:-clang}" "src/runtime/broken.c
 " > "$out" 2>&1
 grep -q '^RT_C_CONTRACT compile=' "$out" || note 'broken TU produced no rows'
 grep -q '^RT_C_CONTRACT compile=PASS' "$out" && note 'PASS reported for a TU that does not compile'

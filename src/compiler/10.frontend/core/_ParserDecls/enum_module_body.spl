@@ -1222,7 +1222,7 @@ fn _unsafe_annotation_entry_for(decl_idx: i64) -> text:
     val prefix = "{decl_idx}|"
     for entry in UNSAFE_ANNOTATIONS:
         if entry.starts_with(prefix):
-            return entry.substring(prefix.len(), entry.byte_len())
+            return entry.substring(prefix.byte_len(), entry.byte_len())
     ""
 
 pub fn parser_unsafe_annotation_present(decl_idx: i64) -> bool:
@@ -1426,7 +1426,9 @@ fn parser_pending_asm_placement() -> text:
     for spelling in PENDING_DECL_ATTRS:
         val paren = spelling.index_of("(")
         val attr_name = if paren >= 0: spelling[0:paren] else: spelling
-        if attr_name == "naked" or attr_name == "section" or attr_name == "align" or attr_name == "global" or attr_name == "noreturn" or attr_name == "entry" or attr_name == "interrupt" or attr_name == "export" or attr_name == "inline" or attr_name == "simd" or attr_name == "requires_ready":
+        if attr_name == "naked" or attr_name == "section" or attr_name == "align" or attr_name == "global" or attr_name == "noreturn" or attr_name == "entry" or attr_name == "interrupt" or attr_name == "export" or attr_name == "inline" or attr_name == "simd" or attr_name == "requires_ready" or attr_name == "extern" or attr_name == "target" or attr_name == "must" or attr_name == "prefer" or attr_name == "error_not" or attr_name == "warn_not" or attr_name == "plugin_meta" or attr_name == "metadata" or attr_name == "layout":
+            # `extern(runtime,rt_x)` / `extern(name:rt_x)`: a body-less fn
+            # carrying a runtime link target is an extern alias (todo 1138).
             out.push(spelling)
         elif paren < 0:
             # Bare marker decorators (`@logged`) reach ParserFunction.attributes
@@ -1453,8 +1455,8 @@ fn parser_decorator_trailing_int(spelling: text) -> i64:
     var value: i64 = 0
     var seen = false
     var i: i64 = 0
-    while i < spelling.len():
-        val d = digits.index_of(spelling[i:i + 1])
+    while i < spelling.byte_len():
+        val d = digits.index_of(spelling.substring(i, i + 1))
         if d >= 0:
             value = value * 10 + d
             seen = true
@@ -1529,7 +1531,7 @@ pub fn parser_enum_attributes_for(enum_name: text) -> [text]:
     val prefix = enum_name + "|"
     for entry in ENUM_ATTRIBUTES:
         if entry.starts_with(prefix):
-            val rest = entry.substring(prefix.len(), entry.byte_len())
+            val rest = entry.substring(prefix.byte_len(), entry.byte_len())
             for part in rest.split("|"):
                 if part != "":
                     out = out.push(part)
@@ -1560,26 +1562,16 @@ pub fn parser_declaration_metadata_promote_transient_owner() -> bool:
 # parser_declaration_metadata_promote_transient_owner): the PENDING_* pools
 # are module-private here and read after the per-file transient parse scope
 # ends, so promote their backing allocations before scope teardown.
-extern fn rt_array_free<T>(array: [T])
-
-fn _pending_pool_promote_i64(root: [[i64]]) -> bool:
-    val promoted = rt_transient_heap_promote(root)
-    rt_array_free(root)
-    promoted
-
-fn _pending_pool_promote_text(root: [[text]]) -> bool:
-    val promoted = rt_transient_heap_promote(root)
-    rt_array_free(root)
-    promoted
 
 pub fn parser_pending_pools_promote_transient_owners() -> bool:
     var promoted = true
-    promoted = _pending_pool_promote_text([PENDING_SFFI_KEYS]) and promoted
-    promoted = _pending_pool_promote_text([PENDING_SFFI_VALUES]) and promoted
-    promoted = _pending_pool_promote_text([PENDING_CLOCKED_ARGS]) and promoted
-    promoted = _pending_pool_promote_i64([PENDING_VHDL_GENERIC_ARGS]) and promoted
-    promoted = _pending_pool_promote_text([PENDING_UNSAFE_CAPS]) and promoted
-    promoted = _pending_pool_promote_text([PENDING_DECL_ATTRS, PENDING_MEMBER_ATTRS]) and promoted
+    promoted = rt_transient_heap_promote(PENDING_SFFI_KEYS) and promoted
+    promoted = rt_transient_heap_promote(PENDING_SFFI_VALUES) and promoted
+    promoted = rt_transient_heap_promote(PENDING_CLOCKED_ARGS) and promoted
+    promoted = rt_transient_heap_promote(PENDING_VHDL_GENERIC_ARGS) and promoted
+    promoted = rt_transient_heap_promote(PENDING_UNSAFE_CAPS) and promoted
+    promoted = rt_transient_heap_promote(PENDING_DECL_ATTRS) and promoted
+    promoted = rt_transient_heap_promote(PENDING_MEMBER_ATTRS) and promoted
     promoted
 
 fn parser_record_enum_open_regions(enum_name: text, complete_open: bool, dyn_open: bool):
@@ -1657,17 +1649,25 @@ fn parser_reset_pending_vhdl_decorators():
     # per-declaration, matching the other PENDING_* slots.
     parser_reset_pending_sffi()
 
-pub fn parse_module_body():
+# Per-module parser pools reset at the start of every module body: the
+# pending, top-level visibility, unsafe-annotation, enum-attribute and extend
+# families of flat_pending_pools_dump / flat_extend_pools_dump. Whole-owner
+# replacement, so no stale (possibly reclaimed) owner is read afterwards.
+# Also the live parse-session port's reset (parse_session_live_port_v1.spl).
+pub fn parser_module_body_pools_reset_v1():
     parser_reset_pending_vhdl_decorators()
     TOP_LEVEL_VISIBILITY_OFFSETS_V1 = []
     TOP_LEVEL_VISIBILITY_MODIFIERS_V1 = []
     TOP_LEVEL_VISIBILITY_DECL_IDS_V1 = []
     TOP_LEVEL_VISIBILITY_BINDINGS_ADMITTED_V1 = false
     UNSAFE_ANNOTATIONS = []
-    var named_aspects: [text] = []
     ENUM_ATTRIBUTES = []
     ENUM_OPEN_REGIONS = []
     parser_reset_extend_enums()
+
+pub fn parse_module_body():
+    parser_module_body_pools_reset_v1()
+    var named_aspects: [text] = []
     var i: i64 = 0 - 1
     # Forward-progress invariant (defense in depth).
     #
@@ -1832,6 +1832,7 @@ pub fn parse_module_body():
         elif par_kind_get() == 25:
             parser_advance()
             val d = parse_extern_fn_decl()
+            decl_set_asm_placement(d, parser_pending_asm_placement())
             module_add_source_decl_v1(d, visibility_observation_row)
             parser_reset_pending_vhdl_decorators()
         elif par_kind_get() == 23:
@@ -1865,21 +1866,25 @@ pub fn parse_module_body():
             val d = parse_val_decl()
             module_add_source_decl_v1(d, visibility_observation_row)
             parser_reset_pending_vhdl_decorators()
+            module_require_statement_boundary(pm_line)
         elif par_kind_get() == 194:
             parser_advance()
             val d = parse_lazy_val_decl()
             module_add_source_decl_v1(d, visibility_observation_row)
             parser_reset_pending_vhdl_decorators()
+            module_require_statement_boundary(pm_line)
         elif par_kind_get() == 22:
             val d = parse_var_decl()
             module_add_source_decl_v1(d, visibility_observation_row)
             parser_reset_pending_vhdl_decorators()
+            module_require_statement_boundary(pm_line)
         elif par_kind_get() == TOK_IDENT and par_text_get() == "let" and parser_legacy_let_decl_ahead():
             # Legacy `let [mut]` module-level binding (seed parity: parse_let
             # lowers to the same mutable global as `var`).
             val d = parse_var_decl()
             module_add_source_decl_v1(d, visibility_observation_row)
             parser_reset_pending_vhdl_decorators()
+            module_require_statement_boundary(pm_line)
         elif par_kind_get() == 188:
             # const fn name(): or const binding: same as val/fn at module level
             val decl_start = lex_token_start_get()
@@ -1907,6 +1912,7 @@ pub fn parse_module_body():
                 val cd = decl_val_binding(const_name, const_type, const_init, decl_span)
                 module_add_source_decl_v1(cd, visibility_observation_row)
                 parser_reset_pending_vhdl_decorators()
+                module_require_statement_boundary(pm_line)
         elif par_kind_get() == 40:
             val source_start = lex_token_start_get()
             val source_line = par_line_get()
@@ -2890,6 +2896,7 @@ pub fn parse_module_body():
                     val d = decl_val_binding("_expr_" + int_to_str(i), -1, expression, top_expr_span)
                     module_add_decl(d)
                     parser_reset_pending_vhdl_decorators()
+                    module_require_statement_boundary(top_expr_line)
                     parser_skip_newlines_and_semicolons()
             else:
                 # Module-level expression/statement
@@ -2905,11 +2912,27 @@ pub fn parse_module_body():
                 val d = decl_val_binding("_expr_" + int_to_str(i), -1, expression, top_expr_span)
                 module_add_decl(d)
                 parser_reset_pending_vhdl_decorators()
+                module_require_statement_boundary(top_expr_line)
                 parser_skip_newlines_and_semicolons()
 
     if not parser_has_errors():
         if not parser_top_level_visibility_admit_restored_bindings_v1():
             parser_error("invalid top-level source declaration binding table")
+
+# Top-level expression statements follow the same separator rule as block
+# statements: a second expression on the same line requires `;`. A trailing
+# block absorbs the Newline before its Dedent, so a later-line token is fine.
+fn module_require_statement_boundary(stmt_start_line: i64):
+    if parser_has_errors():
+        return
+    val k = par_kind_get()
+    if k == TOK_NEWLINE or k == TOK_SEMICOLON or k == TOK_DEDENT or k == TOK_EOF:
+        return
+    if k == TOK_KW_ELSE or k == TOK_KW_ELIF:
+        return
+    if par_line_get() > stmt_start_line:
+        return
+    parser_error("expected newline or ';' after statement, got " + tok_kind_name(k) + " '" + par_text_get() + "'")
 
 # ===== Exports =====
 

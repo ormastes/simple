@@ -697,6 +697,7 @@ pub fn compile_file_native(
     pie: bool,
     shared: bool,
     generate_map: bool,
+    capsule: Option<&Path>,
 ) -> i32 {
     use simple_compiler::linker::{NativeBinaryOptions, NativeLinker};
     use simple_compiler::pipeline::CompilerPipeline;
@@ -749,6 +750,12 @@ pub fn compile_file_native(
     pipeline.set_build_mode(opt_level.build_mode());
 
     // Use compile_file_to_native_binary which properly resolves imports
+    if let Some(dir) = capsule {
+        if let Err(error) = options.select_core_c_capsule(dir) {
+            eprintln!("error: core-C capsule: {error}");
+            return 1;
+        }
+    }
     match pipeline.compile_file_to_native_binary(source, &out_path, Some(options)) {
         Ok(mut result) => {
             if strip_mode == NativeStripMode::Debug {

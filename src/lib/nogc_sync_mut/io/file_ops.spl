@@ -10,22 +10,22 @@ use std.common.encoding.external_text.{utf8_format}
 
 # Extern fn declarations (runtime resolves at file level)
 
-use std.io_runtime.{read_file_text, read_file_text_result, file_delete, file_copy}
+use std.nogc_sync_mut.io_runtime.{read_file_text, read_file_text_result, file_delete, file_copy}
 # Canonical text read: one blessed `pub fn file_read(path) -> text` owner in
 # std.io_runtime (absent/unreadable -> ""). No local redefinition — the flat
 # name-keyed registry silently misdispatches duplicate bodies across a closure
 # (doc/08_tracking/bug/file_read_has_23_definitions_with_two_return_types_2026-08-16.md).
-use std.io_runtime.{file_read}
-use std.io_runtime.{dir_exists}
+use std.nogc_sync_mut.io_runtime.{file_read}
+use std.nogc_sync_mut.io_runtime.{dir_exists}
 use std.nogc_sync_mut.fs.host_path.{host_path_native, host_path_canonical, host_is_windows_host}
 use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native, file_atomic_write_bytes_tagged_native, file_write_under_root_bytes_tagged_native}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
-# Cycle-170 split crossing (parent slot, prefix slot, make) is a SOSIX
-# operation; see std.nogc_sync_mut.sosix.secure_temp_dir.
-use std.nogc_sync_mut.sosix.secure_temp_dir.{
-    sosix_secure_temp_dir_set_parent, sosix_secure_temp_dir_set_prefix,
-    sosix_secure_temp_dir_make}
+# Cycle-170 split crossing (parent slot, prefix slot, make): the io-unit
+# owner std.nogc_sync_mut.io.secure_temp_dir (sosix keeps facades over it).
+use std.nogc_sync_mut.io.secure_temp_dir.{
+    secure_temp_dir_set_parent, secure_temp_dir_set_prefix,
+    secure_temp_dir_make}
 
 # Metadata primitives are owned by the no-GC async family (nogc async backend
 # migration Phase 1, 2026-12-06); bodies are identical to the removed local
@@ -565,13 +565,13 @@ fn secure_temp_dir_raw(parent: text, prefix: text) -> text:
         # check-text-literal-extern-abi.shs) -- measured here as
         # prefix_set=0 for driver_aot's literal "simple-aot-diagnostic" while
         # the heap-built parent crossed clean.
-        val parent_set: i64 = sosix_secure_temp_dir_set_parent(host_path_native(parent + ""))
+        val parent_set: i64 = secure_temp_dir_set_parent(host_path_native(parent + ""))
         if parent_set != 1:
             return ""
-        val prefix_set: i64 = sosix_secure_temp_dir_set_prefix(host_path_native(prefix + ""))
+        val prefix_set: i64 = secure_temp_dir_set_prefix(host_path_native(prefix + ""))
         if prefix_set != 1:
             return ""
-        val made = sosix_secure_temp_dir_make()
+        val made = secure_temp_dir_make()
         # Canonical forward-slash spelling on Windows, matching
         # path_final_existing/dir_walk output, so callers that textually
         # compare against canonical paths (scv scope validators, fixture
@@ -730,7 +730,7 @@ pub fn file_read_text(path: text) -> text:
     read_file_text(path)
 
 # file_read_bytes is defined once in std.io_runtime; re-exported here.
-use std.io_runtime.{file_read_bytes, file_read_bytes_i64}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes, file_read_bytes_i64}
 export file_read_bytes, file_read_bytes_i64
 
 fn file_mmap_read_text(path: text) -> text:
@@ -857,7 +857,7 @@ fn file_msync(addr: i64, size: i64) -> bool:
 
 # --- Additional File Functions ---
 
-use std.io_runtime.{rename_path}
+use std.nogc_sync_mut.io_runtime.{rename_path}
 
 fn file_rename(src: text, dst: text) -> bool:
     # rename-only contract via a uniquely-named forwarder: dodges the
@@ -867,11 +867,22 @@ fn file_rename(src: text, dst: text) -> bool:
 
 # --- Internal helpers (need extern fns) ---
 
-use std.io_runtime.{time_now_unix_micros}
-use std.io_runtime.{getpid}
+use std.nogc_sync_mut.io_runtime.{time_now_unix_micros}
+use std.nogc_sync_mut.io_runtime.{getpid}
 
 fn _time_now_unix_micros() -> i64:
     time_now_unix_micros()
 
 fn _getpid() -> i64:
     getpid()
+
+# Permission bits of `path` (st_mode); None when the path cannot be stat'ed.
+# @allow(primitive_api) reason: raw st_mode bits from the host stat, None on failure
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_mode_bits_opt", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn file_mode_bits_opt(path: text) -> Option<i64>:
+    var mode: i64 = -1
+    unsafe(capabilities: [ffi]):
+        mode = rt_file_mode(host_path_native(path))
+    if mode < 0:
+        return None
+    Some(mode)

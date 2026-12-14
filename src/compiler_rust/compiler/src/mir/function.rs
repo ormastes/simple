@@ -75,6 +75,60 @@ pub struct OutlinedBody {
     pub lambda_returns_bool: bool,
 }
 
+/// What a lambda's boxed entry does with the `f64` boxes crossing it
+/// (todo 1124). Stamped on the closure object at creation (`encode`), so a
+/// call site that created a box solely for the call may free it after
+/// calling any closure whose word says the entry consumed it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LambdaBoundaryFacts {
+    /// Per parameter: the box the caller passes never outlives the call
+    /// (an `f64` parameter is unboxed by the entry; an `any` parameter is
+    /// only an operand of non-retaining arithmetic/comparison).
+    pub consumed_params: Vec<bool>,
+    /// Arity and read-only text positions, independently of the float facts word.
+    pub borrowed_text_word: u16,
+    /// Every result the entry answers is a box nothing else holds (an `f64`
+    /// result boxed by the entry, or an `any` result of fresh arithmetic).
+    pub fresh_result: bool,
+}
+
+impl LambdaBoundaryFacts {
+    /// Most parameters the 16-bit closure word can describe.
+    pub const MAX_PARAMS: usize = 11;
+    /// Bits 11..=14 of the word hold `arity + 1` (0: no facts). The layout
+    /// is the runtime's (`objects::CLOSURE_FACTS_*`), which runtime callers
+    /// such as `rt_array_map` decode.
+    pub const ARITY_SHIFT: u32 = simple_runtime::value::CLOSURE_FACTS_ARITY_SHIFT;
+    pub const ARITY_MASK: i64 = simple_runtime::value::CLOSURE_FACTS_ARITY_MASK;
+    pub const FRESH_RESULT_BIT: i64 = simple_runtime::value::CLOSURE_FACTS_FRESH_RESULT_BIT;
+
+    /// The facts as the 16-bit word `rt_closure_set_boundary_facts` stores
+    /// on the closure object: bit `i` = parameter `i` consumed, bits 11..=14
+    /// = arity + 1, bit 15 = fresh result. 0 when there is nothing to free
+    /// or the arity does not fit, so the closure carries no facts.
+    pub fn encode(&self) -> i64 {
+        let arity = self.consumed_params.len();
+        if arity > Self::MAX_PARAMS || (!self.fresh_result && !self.consumed_params.contains(&true)) {
+            return 0;
+        }
+        let mut word = Self::arity_field(arity);
+        for (i, consumed) in self.consumed_params.iter().enumerate() {
+            if *consumed {
+                word |= 1 << i;
+            }
+        }
+        if self.fresh_result {
+            word |= Self::FRESH_RESULT_BIT;
+        }
+        word
+    }
+
+    /// The arity field a facts word carries for `arity` parameters.
+    pub fn arity_field(arity: usize) -> i64 {
+        ((arity as i64) + 1) << Self::ARITY_SHIFT
+    }
+}
+
 /// MIR function
 #[derive(Debug, Clone)]
 pub struct MirFunction {
@@ -118,6 +172,27 @@ pub struct MirFunction {
     pub specialization_of: Option<String>,
     /// Type parameter bindings for specializations (e.g., T -> Int)
     pub type_bindings: HashMap<String, TypeId>,
+    /// Per lambda this function creates (keyed by its `ClosureCreate`
+    /// `func_name`) and per named fn it loads as a value: which `f64` boxes
+    /// handed to / answered by its boxed entry provably die with the call
+    /// (todo 1124). Filled by lambda lowering and
+    /// `record_named_fn_value_facts`; the JIT stamps it on the closure it
+    /// builds. Absent: the closure carries no facts and nothing is freed.
+    pub lambda_boundary_facts: HashMap<String, LambdaBoundaryFacts>,
+    /// Borrowed text parameters of this local named function's body, for its boxed entry.
+    pub named_text_borrow_word: u16,
+    /// Registers produced by the typed substring method, before native ownership selection.
+    pub builtin_text_slices: HashSet<VReg>,
+    /// Todo 1124: this function's indirect calls may free the f64 boxes they
+    /// made, guided by the facts the callee closure carries. Off for the JIT
+    /// sandbox (its import allow-list has no release helpers).
+    pub closure_box_releases: bool,
+    /// Some only for uninstrumented hosted source functions. Resolved JIT call
+    /// destinations are filled after this module's definitions are declared.
+    pub(crate) fresh_closure_call_ids: Option<HashMap<VReg, (u32, Option<u32>)>>,
+
+    /// Indexed readers whose caller retains exclusive access to its source literal.
+    pub(crate) dead_reader_sources: HashSet<VReg>,
 
     next_vreg: u32,
     next_block: u32,
@@ -150,6 +225,12 @@ impl MirFunction {
             is_generic_template: false,
             specialization_of: None,
             type_bindings: HashMap::new(),
+            lambda_boundary_facts: HashMap::new(),
+            named_text_borrow_word: 0,
+            builtin_text_slices: HashSet::new(),
+            closure_box_releases: false,
+            fresh_closure_call_ids: None,
+            dead_reader_sources: HashSet::new(),
             next_vreg: 0,
             next_block: 1,
         }
@@ -402,6 +483,9 @@ pub struct MirModule {
     /// `@abi("system")` externs: name -> (param types, return type). Declared
     /// stdcall with real types by the LLVM backend on Windows x86 only.
     pub extern_system_abi: std::collections::HashMap<String, (Vec<crate::hir::TypeId>, crate::hir::TypeId)>,
+    /// Body-less extern alias -> link symbol, copied from
+    /// `HirModule::extern_link_names` (todo 1128 part 2).
+    pub extern_link_names: std::collections::HashMap<String, String>,
     /// Vtable impl records: one entry per `impl Trait for Struct` in this module.
     /// Each entry is (struct_type_id, struct_name, vtable_symbol,
     /// method_fns_by_slot, export_symbol).
@@ -448,6 +532,7 @@ impl MirModule {
             local_globals: std::collections::HashSet::new(),
             extern_fn_names: std::collections::HashSet::new(),
             extern_system_abi: std::collections::HashMap::new(),
+            extern_link_names: std::collections::HashMap::new(),
             vtable_impls: Vec::new(),
             type_value_kinds: std::collections::HashMap::new(),
         }

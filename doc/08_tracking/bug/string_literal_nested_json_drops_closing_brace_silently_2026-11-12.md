@@ -1,6 +1,6 @@
 # `}}` in a string literal silently drops a closing brace for nested JSON (W-STR-BRACE-001 footgun) (2026-11-12)
 
-- **Status:** OPEN (P2) — related: `string_interp_malformed_brace_warning_to_error_2026-11-09`,
+- **Status:** FIXED (P2) — related: `string_interp_malformed_brace_warning_to_error_2026-11-09`,
   `interp_brace_literal_collides_with_string_interpolation_2026-07-03`
 - **Severity:** P2 (silent data corruption of test fixtures / wire text; no error surfaced)
 - **Area:** string literal lexing, `src/compiler/10.frontend/core/string_interpolation_expand.spl`
@@ -72,3 +72,33 @@ Verified on ARM64 Linux (`bin/local/simple` seed `f900ca27a82`, `--mode=interpre
   - `test/01_unit/compiler/frontend/string_interp_brace_escape_spec.spl`: **7/7 PASS**
   - `test/01_unit/compiler/lexer_brace_json_concat_prevention_spec.spl`: **2/2 PASS**
   - `test/01_unit/compiler/lexer_brace_nested_json_literal_spec.spl` (`@tag:in-development`): **0/1 PASS** (reproduces on Rust seed `bin/local/simple`; remains `open` awaiting owner decision on `W-STR-BRACE-001` vs seed region rule).
+
+## 2026-12-09 Wave N+6 Scope Re-verification (`work/goal-w6-p2-scanner-json-ssp-20261209`)
+
+- Pure-Simple `CoreLexer` diagnostic parity remains green (`test/01_unit/compiler/frontend/lexer_brace_nested_json_diagnostic_spec.spl`: **2/2 PASS**, `test/01_unit/compiler/lexer_brace_json_concat_prevention_spec.spl`: **2/2 PASS**, `--mode=interpreter`).
+- Remaining closure work requires either ratcheting `W-STR-BRACE-001` to error (blocked on the 18,394-site corpus codemod tracked in `string_interp_malformed_brace_warning_to_error_2026-11-09`) or updating the Rust seed `src/compiler_rust/parser/src/lexer/strings.rs` + seed rebuild (cross-lane / out of Wave N+6 scope); kept `open`.
+
+## 2026-12-09 Wave N+5 CoreLexer Verification (`work/goal-w8-p2-lexer-braces-char-20261209`)
+
+- Added focused `CoreLexer` unit spec `test/01_unit/compiler/lexer/lexer_nested_json_brace_warning_spec.spl` (**4/4 PASS**) pinning:
+  - `W-STR-BRACE-001` (`followed by an escape` and `followed by a quote`) emission and `core_lexer_brace_warnings_drain()` behavior;
+  - zero-warning doubled-brace `"{{\"p\":{{\"x\":1}}}}"` strict JSON round-trip;
+  - zero-warning `r"..."` and `"""..."""` verbatim `}}` preservation.
+- Re-verified `test/01_unit/compiler/frontend/lexer_brace_nested_json_diagnostic_spec.spl` (**2/2 PASS**), `test/01_unit/compiler/frontend/string_interp_brace_escape_spec.spl` (**7/7 PASS**), `test/01_unit/compiler/lexer_brace_json_concat_prevention_spec.spl` (**2/2 PASS**), and `test/01_unit/compiler/lexer/` (**23/23 files PASS**).
+- Status remains `open` (blocked on `string_interp_malformed_brace_warning_to_error_2026-11-09` 18,394-site corpus codemod and out-of-lane Rust seed change in `src/compiler_rust/`).
+
+## 2026-12-12 Resolution (PR #16368)
+
+Owner decision 4 retained `{{` and `}}` as the documented escapes and added
+`W-STR-BRACE-002` in both the Rust seed and pure-Simple CoreLexer. Plain literals
+containing either escape now warn once and suggest raw or triple-quoted text for
+JSON/CSS; interpolating, raw, triple-quoted and `\{` forms stay silent. The
+advisory requires a seed rebuild before it appears in that binary.
+
+Evidence landed in merge `20f157458ec2`:
+`lexer_brace_escape_raw_string_warning_spec.spl` moved from 1/2/3 to 3/0/3,
+`lexer_brace_json_concat_prevention_spec.spl` passed 4/4, and the `simple-parser`
+library tests passed 507/507. The close evidence recorded in the bug shard uses
+the first spec as reproducer and the second as prevention. The separate request
+to promote malformed-brace `W-STR-BRACE-001` to an error remains open under
+`string_interp_malformed_brace_warning_to_error_2026-11-09`.

@@ -1,0 +1,122 @@
+#!/bin/sh
+# Exercise real exit codes and committed blobs in an isolated Git repository.
+set -eu
+gate=$PWD/scripts/check/check-vacuous-specs.shs
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+cd "$scratch"
+git init -q
+git config user.name fixture
+git config user.email fixture@example.invalid
+git config core.hooksPath /dev/null
+git config commit.gpgsign false
+mkdir test
+check_status() {
+    expected=$1
+    verdict=$2
+    shift 2
+    status=0
+    sh "$gate" "$@" > result 2>&1 || status=$?
+    if [ "$status" != "$expected" ] || ! tail -1 result | grep -q "^$verdict "; then
+        cat result
+        exit 1
+    fi
+}
+commit_specs() {
+    git add -A test
+    git commit -qm fixture
+}
+# Imports must be scoped to the individual spec. Keep constant calls
+# visible as V2 and reject lookalike methods and local no-op functions.
+mkdir checks
+cat > checks/direct_spec.spl <<'END'
+use std.spec
+describe "framework":
+    it "calls check":
+        check(actual() == 1)
+    it "uses a constant":
+        check(true)
+END
+cat > checks/named_spec.spl <<'END'
+use std.spec.{describe, it, check_msg}
+describe "framework":
+    it "uses an explicit import":
+        check_msg(actual() == 1, "result")
+END
+cat > checks/postfix_spec.spl <<'END'
+describe "postfix":
+    it "checks a chained result":
+        items().len().to_equal(3)
+END
+cat > checks/negative_spec.spl <<'END'
+describe "negative":
+    it "negates a call":
+        expect_not actual()
+    it "negates a constant":
+        expect_not false
+END
+check_status 0 PASS --root checks --tsv
+grep -q '^V2_CONST_ASSERT.*negative_spec.spl' result
+grep -q '^V2_CONST_ASSERT.*direct_spec.spl' result
+cat > checks/shadow_spec.spl <<'END'
+use std.spec.*
+fn check(value: bool):
+    pass
+describe "shadow":
+    it "does nothing":
+        check(actual())
+END
+cat > checks/method_spec.spl <<'END'
+use std.spec
+describe "unrelated":
+    it "calls a method":
+        object.check(actual())
+        object.get().to_text()
+        object.expect_not actual()
+        print("items().len().to_equal(3)")
+        val expect_not = false
+END
+cat > checks/missing_spec.spl <<'END'
+use std.spec.step
+describe "unrelated":
+    it "does not import check":
+        check(actual())
+END
+check_status 1 FAIL --root checks --tsv
+for name in shadow method missing; do
+    grep -q "^V0_NO_ASSERT_FILE.*${name}_spec.spl" result
+done
+check_status 2 ERROR --root test
+printf 'describe "subject":\n    it "does nothing":\n        pass\n' > "test/no checks_spec.spl"
+check_status 1 FAIL --root test --tsv
+grep -q '^V0_NO_ASSERT_FILE.*no checks_spec.spl' result
+check_status 0 REPORT --root test --report-only
+printf 'describe "subject":\n    it "compares":\n        expect(actual()).to_equal(42)\n' > test/live_spec.spl
+commit_specs
+echo '# changed legacy spec' >> "test/no checks_spec.spl"
+echo '# changed live spec' >> test/live_spec.spl
+commit_specs
+check_status 0 PASS --range HEAD^..HEAD
+cp "test/no checks_spec.spl" test/live_spec.spl
+cp test/live_spec.spl test/new_spec.spl
+commit_specs
+# A local repair must not hide either failure in the committed range.
+git show HEAD^:test/live_spec.spl > test/live_spec.spl
+rm test/new_spec.spl
+check_status 1 FAIL --range HEAD^..HEAD
+grep -q '^V0_NO_ASSERT_FILE.*test/live_spec.spl' result
+grep -q '^V0_NO_ASSERT_FILE.*test/new_spec.spl' result
+rm "test/no checks_spec.spl"
+commit_specs
+check_status 0 PASS --range HEAD^..HEAD
+check_status 0 PASS --root test --expect-files 1
+check_status 2 ERROR --root test --expect-files 2
+rm test/live_spec.spl
+commit_specs
+check_status 0 SKIP --range HEAD^..HEAD
+check_status 2 ERROR --range missing..HEAD
+: > test/empty_spec.spl
+commit_specs
+check_status 1 FAIL --range HEAD^..HEAD
+echo "PASS — V0 corpus and committed range verdicts"

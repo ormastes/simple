@@ -11,10 +11,11 @@
 # single-quoted literal (no `$`/backtick/`;` expansion) with all four quote forms
 # PowerShell accepts as `'` doubled.
 # POSIX: setsid session leader (process_spawn_session), outside the launcher's group.
-use std.io_runtime.{host_os, process_run, cwd, thread_sleep}
+use std.io_runtime.{host_os, process_run, cwd, thread_sleep, env_get}
 use std.daemon_sdk.types.{DaemonConfig}
 use app.debug_broker.transport.{OwnerHealthV1, broker_config, broker_prepare_dirs, broker_owner_health, broker_read_kind}
 use app.debug_broker.owner_loop.{owner_plan_v1}
+use app.debug_broker.lane.{ipc_lane_capability_for, ipc_lane_launch_flags, ipc_lane_probe_script_for}
 use std.nogc_sync_mut.io.process_ops.{process_spawn_session}
 use std.common.base_encoding.base64.{base64_encode_bytes}
 
@@ -110,15 +111,33 @@ pub fn broker_spawn_owner(simple_bin: text, owner_script: text, root: text, daem
     broker_spawn_detached([simple_bin, "run", owner_script, root, daemon])
 
 # Owner of a given backend kind: `<simple> run <owner_script> <root> <daemon> --kind=<kind>`.
+# The R27 socket lane is on by default (todo 1132): `--lane=socket` is added only after a cached
+# child probe of `simple_bin` proved its interpreter dispatches the lane externs, and never when
+# the LAUNCHER env has SIMPLE_DEBUG_BROKER_LANE=file (the detached owner does not inherit env).
 pub fn broker_spawn_owner_kind(simple_bin: text, owner_script: text, root: text, daemon: text, kind: text) -> Result<i64, text>:
-    broker_spawn_detached([simple_bin, "run", owner_script, root, daemon, "--kind={kind}"])
+    var lane_flags: [text] = []
+    val env_lane = env_get("SIMPLE_DEBUG_BROKER_LANE") ?? ""
+    if env_lane != "file":
+        lane_flags = ipc_lane_launch_flags(env_lane, ipc_lane_capability_for(root, simple_bin, ipc_lane_probe_script_for(owner_script)))
+    broker_spawn_detached(broker_owner_argv_v1(simple_bin, owner_script, root, daemon, kind, lane_flags, env_get("SIMPLE_DEBUG_WORKER") ?? ""))
+
+# R25: SIMPLE_DEBUG_WORKER=inproc in the LAUNCHER env adds `--worker=inproc` (backend kept in
+# the owner); the default is one worker process per session.
+pub fn broker_owner_argv_v1(simple_bin: text, owner_script: text, root: text, daemon: text, kind: text, lane_flags: [text], worker_env: text) -> [text]:
+    var argv: [text] = [simple_bin, "run", owner_script, root, daemon, "--kind={kind}"]
+    for f in lane_flags:
+        argv.push(f)
+    if worker_env == "inproc":
+        argv.push("--worker=inproc")
+    argv
 
 # Find a live owner of `kind`, else spawn one. Replacement happens only for a proven-Absent
 # owner; a live lock holder that fails to answer is reported, never killed or replaced, and a
 # live owner of another kind is refused (its backend cannot serve this kind's sessions).
 pub fn broker_ensure_owner_kind(root: text, daemon: text, kind: text, simple_bin: text, owner_script: text) -> Result<bool, text>:
     val cfg = broker_config(root, daemon)
-    broker_prepare_dirs(cfg)
+    if not broker_prepare_dirs(cfg):
+        return Err("cannot make debug state dirs private for daemon '{daemon}' under {root}")
     val plan = owner_plan_v1(broker_owner_health(cfg, daemon, 2))
     if plan == "use":
         return owner_kind_check(cfg, daemon, kind)
@@ -136,8 +155,11 @@ pub fn broker_ensure_owner_kind(root: text, daemon: text, kind: text, simple_bin
         waited = waited + 1
     Err("broker owner for '{daemon}' did not become live within 120 s")
 
-fn owner_kind_check(cfg: DaemonConfig, daemon: text, kind: text) -> Result<bool, text>:
+# An owner started before the kind file existed (previous release) reads "unknown". Only debug
+# owners predate it, so a debug client keeps reaching it rather than being stranded; every
+# other kind still refuses an unknown owner.
+pub fn owner_kind_check(cfg: DaemonConfig, daemon: text, kind: text) -> Result<bool, text>:
     val have = broker_read_kind(cfg)
-    if have != kind:
-        return Err("daemon '{daemon}' is held by a {have} owner, not {kind}; pick another --daemon")
-    Ok(true)
+    if have == kind or (have == "unknown" and kind == "debug"):
+        return Ok(true)
+    Err("daemon '{daemon}' is held by an owner of kind '{have}', not {kind}; pick another --daemon")

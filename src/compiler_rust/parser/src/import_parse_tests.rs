@@ -94,7 +94,7 @@ mod tests {
         let files = [
             (
                 "Group 1: LSP server (source indent bug)",
-                "src/lib/nogc_sync_mut/lsp/server.spl",
+                "src/app/lsp/nogc_sync_mut/server.spl",
             ),
             (
                 "Group 5: diagnostic (method chain state)",

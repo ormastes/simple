@@ -98,6 +98,36 @@ phase1_full_abi_matrix_probe() {
     trap - EXIT HUP INT TERM
 }
 
+# Emit one marker per file without interpreting path delimiters. A workspace
+# may contain no links, but it must contain actual input files.
+check_workspace_inventory() {
+    markers=$(find "$1" -type l -exec sh -c 'printf L' sh {} + -o -type f -exec sh -c '
+        for file do printf F; done
+    ' sh {} +) || blocked "incomplete workspace traversal; nothing was checked"
+    case "$markers" in
+        *L*) "$2" "$3 contains symlinks" ;;
+    esac
+    files_checked=${#markers}
+    if [ "$files_checked" -eq 0 ]; then
+        blocked "empty $3; nothing was checked"
+    fi
+    echo "OK: $files_checked files checked in $3" >&2
+}
+
+check_source_links() {
+    find "$1" -type l -exec sh -c '
+        root=$1
+        shift
+        for link_path do
+            resolved=$(realpath "$link_path") || exit 1
+            case "$resolved" in
+                "$root"/*) ;;
+                *) echo "source link escapes repository: $link_path" >&2; exit 1 ;;
+            esac
+        done
+    ' sh "$REPO_ROOT" {} + || blocked "$2 source link validation failed; nothing was checked"
+}
+
 phase1_workspace() {
     source_root=$1
     workspace_root=$2
@@ -107,9 +137,7 @@ phase1_workspace() {
     cp "$source_root/test/01_unit/compiler/interface_compat/kpm_phase1_field_type_abi_probe_spec.spl" \
         "$workspace_root/test/01_unit/compiler/interface_compat/kpm_phase1_field_type_abi_probe_spec.spl"
     [ ! -f "$source_root/targets.sdn" ] || cp "$source_root/targets.sdn" "$workspace_root/targets.sdn"
-    if find "$workspace_root/src" "$workspace_root/test" -type l -print -quit | grep -q .; then
-        fail 'phase 1 isolated workspace contains symlinks'
-    fi
+    check_workspace_inventory "$workspace_root" fail 'phase 1 isolated workspace'
 }
 
 phase2_param_evolution_probe() {
@@ -158,20 +186,12 @@ phase3_workspace() {
     workspace_root=$1
     mkdir -p "$workspace_root"
     for source_tree in src test; do
-        find "$REPO_ROOT/$source_tree" -type l -print | while IFS= read -r link_path; do
-            resolved=$(realpath "$link_path") || blocked 'phase 3 workspace contains an unresolved source link'
-            case "$resolved" in
-                "$REPO_ROOT"/*) ;;
-                *) blocked 'phase 3 workspace source link escapes the repository' ;;
-            esac
-        done
+        check_source_links "$REPO_ROOT/$source_tree" 'phase 3'
         cp -RL "$REPO_ROOT/$source_tree" "$workspace_root/$source_tree" ||
             blocked "phase 3 private full-copy $source_tree tree could not be created"
     done
     [ ! -f "$REPO_ROOT/targets.sdn" ] || cp "$REPO_ROOT/targets.sdn" "$workspace_root/targets.sdn"
-    if find "$workspace_root" -type l -print -quit | grep -q .; then
-        blocked 'phase 3 private full-copy workspace contains symlinks'
-    fi
+    check_workspace_inventory "$workspace_root" blocked 'phase 3 private full-copy workspace'
 }
 
 phase3_manifest_gate_probe() {
@@ -226,20 +246,12 @@ phase4_workspace() {
     workspace_root=$1
     mkdir -p "$workspace_root"
     for source_tree in src test; do
-        find "$REPO_ROOT/$source_tree" -type l -print | while IFS= read -r link_path; do
-            resolved=$(realpath "$link_path") || blocked 'phase 4 workspace contains an unresolved source link'
-            case "$resolved" in
-                "$REPO_ROOT"/*) ;;
-                *) blocked 'phase 4 workspace source link escapes the repository' ;;
-            esac
-        done
+        check_source_links "$REPO_ROOT/$source_tree" 'phase 4'
         cp -RL "$REPO_ROOT/$source_tree" "$workspace_root/$source_tree" ||
             blocked "phase 4 private full-copy $source_tree tree could not be created"
     done
     [ ! -f "$REPO_ROOT/targets.sdn" ] || cp "$REPO_ROOT/targets.sdn" "$workspace_root/targets.sdn"
-    if find "$workspace_root" -type l -print -quit | grep -q .; then
-        blocked 'phase 4 private full-copy workspace contains symlinks'
-    fi
+    check_workspace_inventory "$workspace_root" blocked 'phase 4 private full-copy workspace'
 }
 
 phase4_lint_table_probe() {
@@ -373,9 +385,7 @@ phase5_workspace() {
         cp "$REPO_ROOT/$new_path" "$workspace_root/$new_path" ||
             blocked "phase 5 private canonical backend copy failed: $new_path"
     done <"$REPO_ROOT/scripts/check/kernel-phase5-backend-relocations.tsv"
-    if find "$workspace_root" -type l -print -quit | grep -q .; then
-        blocked 'phase 5 private workspace contains symlinks'
-    fi
+    check_workspace_inventory "$workspace_root" blocked 'phase 5 private workspace'
 }
 
 phase5_dispatch_probe() {
@@ -440,9 +450,7 @@ phase6_workspace() {
     cp "$REPO_ROOT/test/fixtures/sffi/plugin_entry_v1_fixture.c" \
         "$workspace_root/test/fixtures/sffi/plugin_entry_v1_fixture.c"
     [ ! -f "$REPO_ROOT/targets.sdn" ] || cp "$REPO_ROOT/targets.sdn" "$workspace_root/targets.sdn"
-    if find "$workspace_root" -type l -print -quit | grep -q .; then
-        blocked 'phase 6 private workspace contains symlinks'
-    fi
+    check_workspace_inventory "$workspace_root" blocked 'phase 6 private workspace'
 }
 
 phase6_acceptance_probe() {
@@ -514,7 +522,11 @@ phase8_workspace() {
     mkdir -p "$workspace_root/src" "$workspace_root/test/01_unit/app/pkg" \
         "$workspace_root/test/03_system/app/pkg/feature"
     find "$REPO_ROOT/src" -maxdepth 1 -type f \( -name '*.spl' -o -name '*.sdn' \) \
-        -exec cp {} "$workspace_root/src/" \; ||
+        -exec sh -c '
+            dest=$1
+            shift
+            cp "$@" "$dest/"
+        ' sh "$workspace_root/src" {} + ||
         blocked 'phase 8 private root source closure could not be created'
     for source_tree in app compiler compositions generated hardware i18n lib os plugins runtime spec tooling type unit verification; do
         mkdir -p "$workspace_root/src/$source_tree"
@@ -529,9 +541,7 @@ phase8_workspace() {
         "$workspace_root/test/03_system/app/pkg/feature/requires_range_spec.spl" ||
         blocked 'phase 8 private system acceptance spec copy failed'
     [ ! -f "$REPO_ROOT/targets.sdn" ] || cp "$REPO_ROOT/targets.sdn" "$workspace_root/targets.sdn"
-    if find "$workspace_root" -type l -print -quit | grep -q .; then
-        blocked 'phase 8 private full-copy workspace contains symlinks'
-    fi
+    check_workspace_inventory "$workspace_root" blocked 'phase 8 private full-copy workspace'
 }
 
 phase8_range_lock_probe() {

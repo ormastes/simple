@@ -31,8 +31,9 @@
 #              by the PR's own (non-merge) commits is a FAIL, exit 5.
 #   5 land     push to the PR branch (pre-push gates run; never --no-verify),
 #              admin-merge when no check is FAILING, retry from step 3 at most
-#              twice when the merge fails (base advanced), verify MERGED,
-#              delete the remote branch and the worktree.
+#              twice when the merge fails (base advanced). Confirm the
+#              committed release tree matches the checked tree before deleting
+#              the remote branch and the worktree.
 #
 # Usage:
 #   sh scripts/vcs/pr-fix-land.shs <PR#> [--dry-run]
@@ -196,7 +197,7 @@ do_merge() {
     _tmp=$(mktemp -d) || { MSG="mktemp"; return 2; }
     git checkout -q --detach "$_H" || { MSG="checkout $_H failed"; return 2; }
     _O=$(git merge-base "$_H" "$_B") || { MSG="no merge-base"; return 2; }
-    if [ "$_O" = "$_B" ]; then MERGE_SHA=$_H; MSG="already up to date"
+    if [ "$_O" = "$_B" ]; then MERGE_SHA=$_H; MSG="already up to date, seals verified"
     else
         sealed_of "$_O" "$_B" "$_H" > "$_tmp/sealed"
         git merge -q --no-ff --no-commit "$_B" >"$_tmp/merge.log" 2>&1
@@ -250,8 +251,13 @@ do_merge() {
         git commit -q -m "Merge $REMOTE base into PR head (pr-fix-land: sealed SDN row merge + reseal)" >"$_tmp/commit.log" 2>&1 \
             || { MSG="merge commit failed (pre-commit hook?): $(tail -n 3 "$_tmp/commit.log" | tr '\n' ' ')"; git merge --abort 2>/dev/null; rm -rf "$_tmp"; return 2; }
         MERGE_SHA=$(git rev-parse HEAD)
-        _v=$(sh "$_cd/check-sdn-crc32-sealed.shs" --no-selftest --rev "$MERGE_SHA" --root "$_w" 2>/dev/null | tail -1)
-        case "$_v" in PASS*) ;; *) MSG="seal check at $MERGE_SHA: $_v"; rm -rf "$_tmp"; return 4 ;; esac
+    fi
+    _cd=$(checkdir "$_w")
+    _v=$(sh "$_cd/check-sdn-crc32-sealed.shs" --no-selftest --rev "$MERGE_SHA" --root "$_w" 2>&1)
+    _seal_rc=$?
+    if [ "$_seal_rc" -ne 0 ]; then
+        MSG="seal check at $MERGE_SHA: $(printf '%s\n' "$_v" | tail -1)"
+        rm -rf "$_tmp"; return 4
     fi
     # rewind guard: every file differing from base must be the PR's own work
     git log --no-merges --format= --name-only "$_O..$_H" | sed '/^$/d' | sort -u > "$_tmp/touched"
@@ -284,6 +290,38 @@ finish() { # rc verdict...
 
 pr_field() { gh pr view "$PR" --json "$1" --jq ".$1" 2>/dev/null; }
 
+verify_landed_tree() { # worktree checked-head merge-commit release-tip
+    _vl_repo=$1; _vl_head=$2; _vl_merge=$3; _vl_tip=$4
+    MSG=""
+    if ! git -C "$_vl_repo" merge-base --is-ancestor "$_vl_merge" "$_vl_tip" ||
+       ! git -C "$_vl_repo" merge-base --is-ancestor "$_vl_head" "$_vl_merge"; then
+        MSG="cannot confirm merge commit $_vl_merge and checked head $_vl_head on release"
+        return 1
+    fi
+    if ! _vl_expected=$(git -C "$_vl_repo" rev-parse "$_vl_head^{tree}") ||
+       ! _vl_actual=$(git -C "$_vl_repo" rev-parse "$_vl_merge^{tree}"); then
+        MSG="cannot read trees for merge commit $_vl_merge and checked head $_vl_head"
+        return 1
+    fi
+    # A second PR can land between the provider merge and our fetch.
+    if [ "$_vl_actual" = "$_vl_expected" ]; then
+        [ "$_vl_tip" != "$_vl_merge" ] || return 0
+        _vl_rev=$_vl_tip
+        _vl_reason="release tip $_vl_tip failed seal verification"
+    else
+        _vl_rev=$_vl_merge
+        _vl_reason="merge commit $_vl_merge differs from the checked tree"
+    fi
+    _vl_check=$(checkdir "$_vl_repo")
+    if _vl_seals=$(sh "$_vl_check/check-sdn-crc32-sealed.shs" --no-selftest \
+        --rev "$_vl_rev" --root "$_vl_repo" 2>&1); then
+        [ "$_vl_actual" != "$_vl_expected" ] || return 0
+    fi
+    _vl_verdict=$(printf '%s\n' "$_vl_seals" | tail -1)
+    MSG="$_vl_reason: $_vl_verdict"
+    return 1
+}
+
 land() {
     PR=$1
     cd "$ADMIN" 2>/dev/null || finish 2 "ERROR — admin clone $ADMIN missing"
@@ -311,12 +349,13 @@ land() {
     git -C "$W" checkout -q --detach "$HSHA" >/dev/null 2>&1 || finish 2 "ERROR — #$PR: checkout failed"
 
     _try=0
+    _expected_head=$HSHA
     while :; do
         _try=$((_try+1))
         git -C "$W" fetch -q "$REMOTE" "+refs/heads/$BASE:refs/remotes/$REMOTE/$BASE" || finish 2 "ERROR — #$PR: fetch $BASE failed"
         _B=$(git -C "$W" rev-parse "refs/remotes/$REMOTE/$BASE")
         _cur=$(pr_field headRefOid)
-        [ "$_try" -eq 1 ] && [ "$_cur" != "$HSHA" ] && finish 2 "ERROR — #$PR head moved during setup ($_cur); rerun"
+        [ "$_cur" = "$_expected_head" ] || finish 2 "ERROR — #$PR head moved to $_cur; review it before retrying"
         do_merge "$W" "$_cur" "$_B"; _rc=$?
         case $_rc in
             0) ;;
@@ -333,18 +372,42 @@ land() {
             ( cd "$W" && unset MSYS_NO_PATHCONV && MUST_CHECK_PUSH_BUDGET_S=${MUST_CHECK_PUSH_BUDGET_S:-900} git push -q "$REMOTE" "$MERGE_SHA:refs/heads/$HREF" ) >&2
             [ "$(git -C "$W" ls-remote "$REMOTE" "refs/heads/$HREF" | cut -f1)" = "$MERGE_SHA" ] \
                 || finish 1 "HELD — #$PR push of $MERGE_SHA to $HREF rejected (see pre-push output above)"
+            _expected_head=$MERGE_SHA
             sleep 5
         fi
         _f=$(gh pr checks "$PR" --json name,bucket --jq '.[]|select(.bucket=="fail")|.name' 2>/dev/null | tr '\n' ',')
         [ -z "$_f" ] || finish 1 "HELD — #$PR failing checks: $_f"
         [ "$(pr_field state)" = OPEN ] || finish 2 "ERROR — #$PR no longer OPEN before merge"
-        _mo=$(gh pr merge "$PR" --admin --merge 2>&1)
+        _live_base=$(git -C "$W" ls-remote --exit-code "$REMOTE" "refs/heads/$BASE") \
+            || finish 2 "ERROR — #$PR: cannot verify live $BASE before merge"
+        if [ "$(printf '%s\n' "$_live_base" | cut -f1)" != "$_B" ]; then
+            say "#$PR base moved after seal validation"
+            [ "$_try" -ge 2 ] && finish 1 "HELD — #$PR base changed during two merge attempts"
+            continue
+        fi
+        _mo=$(gh pr merge "$PR" --admin --merge --match-head-commit "$MERGE_SHA" 2>&1)
         [ "$(pr_field state)" = MERGED ] && break
         say "#$PR merge attempt $_try failed: $(echo "$_mo" | tail -1)"
-        [ "$_try" -gt 2 ] && finish 1 "HELD — #$PR merge failed after 2 retries: $(echo "$_mo" | tail -1)"
+        [ "$_try" -ge 2 ] && finish 1 "HELD — #$PR merge failed after 2 attempts: $(echo "$_mo" | tail -1)"
     done
-    ( unset MSYS_NO_PATHCONV; git -C "$W" push -q "$REMOTE" --delete "$HREF" ) >/dev/null 2>&1
-    finish 0 "LANDED — #$PR merged into $BASE (head $(echo "$MERGE_SHA" | cut -c1-11)), branch $HREF deleted"
+    _landed_sha=$(gh pr view "$PR" --json mergeCommit --jq '.mergeCommit.oid // empty') ||
+        finish 2 "ERROR — #$PR merged, but its merge commit could not be read; branch $HREF retained"
+    [ -n "$_landed_sha" ] &&
+        git -C "$W" fetch -q "$REMOTE" "+refs/heads/$BASE:refs/remotes/$REMOTE/$BASE" ||
+        finish 2 "ERROR — #$PR merged, but its commit could not be fetched on $BASE; branch $HREF retained"
+    _landed_base=$(git -C "$W" rev-parse "refs/remotes/$REMOTE/$BASE")
+    verify_landed_tree "$W" "$MERGE_SHA" "$_landed_sha" "$_landed_base" ||
+        finish 2 "ERROR — #$PR merged, but verification failed: $MSG; branch $HREF retained"
+    _landed_head=$(printf '%s\n' "$MERGE_SHA" | cut -c1-11)
+    _landed_message="LANDED — #$PR merged into $BASE (head $_landed_head)"
+    _landed_ref="refs/heads/$HREF"
+    if ( unset MSYS_NO_PATHCONV
+         git -C "$W" push -q --force-with-lease="$_landed_ref:$MERGE_SHA" \
+             "$REMOTE" ":$_landed_ref"
+    ) >/dev/null 2>&1; then
+        finish 0 "$_landed_message, branch $HREF deleted"
+    fi
+    finish 0 "$_landed_message, branch $HREF deletion unconfirmed"
 }
 
 # ---------------------------------------------------------------- selftest
@@ -420,6 +483,52 @@ selftest() {
     printf '2026-11-05T01:00:00Z%sVERDICT: LAND\n2026-11-05T02:00:00Z%sVERDICT: HOLD\n' "$_tb" "$_tb" | verdict_pick && fail "gate: later HOLD ignored"
     printf '2026-11-05T01:00:00Z%sRelease lander review: LAND\n' "$_tb" | verdict_pick && fail "gate: non-verdict line accepted"
 
+    # Up-to-date heads still need the seal check. A previous manual merge
+    # can have already produced the duplicate sidecars before this tool runs.
+    _n=$((_n+1))
+    _fixture_base=$(git rev-parse "$_M^")
+    do_merge "$_g" "$_M" "$_fixture_base"; _rc=$?
+    [ "$_rc" -eq 0 ] && [ "$MERGE_SHA" = "$_M" ] || fail "clean up-to-date head (rc=$_rc $MSG)"
+    _n=$((_n+1))
+    : > doc/bug_db.crc32_00000000.csm
+    git add doc/bug_db.crc32_00000000.csm && git commit -qm 'duplicate merge seal' || return 1
+    _unsealed=$(git rev-parse HEAD)
+    do_merge "$_g" "$_unsealed" "$_fixture_base"; _rc=$?
+    { [ "$_rc" -eq 4 ] && case "$MSG" in *"seal check"*bug_db.sdn*) true ;; *) false ;; esac; } \
+        || fail "duplicate seal in up-to-date head (rc=$_rc $MSG)"
+
+    # A successful provider merge must contain the checked head on the base,
+    # with its exact tree. Simulate a base update that adds a second seal.
+    _n=$((_n+1))
+    _clean_merge=$(git commit-tree "$_M^{tree}" -p "$_M" -m 'merge unchanged tree')
+    verify_landed_tree "$_g" "$_M" "$_clean_merge" "$_clean_merge" ||
+        fail "committed checked tree rejected: $MSG"
+    verify_landed_tree "$_g" "$_M" "$_clean_merge" "$_M" &&
+        fail "merge absent from release accepted"
+    _n=$((_n+1))
+    _later=$(git commit-tree "$_unsealed^{tree}" -p "$_clean_merge" -m 'later duplicate seal')
+    if verify_landed_tree "$_g" "$_M" "$_clean_merge" "$_later"; then
+        fail "duplicate seal on descendant release tip accepted"
+    else
+        case "$MSG" in
+            *"release tip $_later"*'FAIL'*'doc/bug_db.sdn'*) ;;
+            *) fail "missing descendant seal diagnosis: $MSG" ;;
+        esac
+    fi
+    _n=$((_n+1))
+    _later_clean=$(git commit-tree "$_M^{tree}" -p "$_later" -m 'repair seals')
+    verify_landed_tree "$_g" "$_M" "$_clean_merge" "$_later_clean" ||
+        fail "repaired release tip rejected: $MSG"
+    _n=$((_n+1))
+    _race=$(git commit-tree "$_unsealed^{tree}" -p "$_unsealed" -p "$_M" -m 'concurrent provider merge')
+    if verify_landed_tree "$_g" "$_M" "$_race" "$_race"; then
+        fail "committed tree with a concurrent duplicate seal accepted"
+    else
+        case "$MSG" in
+            *"differs from the checked tree"*'FAIL'*'doc/bug_db.sdn'*) ;;
+            *) fail "duplicate seal mismatch missing from verdict: $MSG" ;;
+        esac
+    fi
     cd / && rm -rf "$_t"
     if [ $_fails -ne 0 ]; then echo "FAIL — $_fails of $_n selftest fixture(s) failed"; return 1; fi
     echo "PASS — $_n selftest fixture(s) passed"

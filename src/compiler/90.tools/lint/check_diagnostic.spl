@@ -37,6 +37,18 @@ pub fn check_inference_diagnostic(path: text, error: TypeInferError) -> CheckDia
                 message: "type mismatch: expected {expected_name}, found {found_name}",
                 line: span.line, column: span.col, expected: expected_name, found: found_name,
                 help: "change the annotation or use a value with the declared type")
+        case TypeInferError.Other(message, _):
+            val e1003_prefix = "error[E1003] "
+            if message.starts_with(e1003_prefix):
+                val help = if message.contains("cannot compare an optional"):
+                    "compare with Some(v), unwrap with ?? <default>, or test presence with .is_some() / .is_none()"
+                else:
+                    ""
+                CheckDiagnostic(path: path, code: "E1003", message: message[e1003_prefix.len():],
+                    line: span.line, column: span.col, help: help)
+            else:
+                CheckDiagnostic(path: path, code: "semantic", message: error.message(),
+                    line: span.line, column: span.col)
         case _:
             CheckDiagnostic(path: path, code: "semantic", message: error.message(),
                 line: span.line, column: span.col)
@@ -62,6 +74,11 @@ pub fn check_diagnostic_json(diagnostic: CheckDiagnostic) -> text:
 # "line 3:1: unexpected token in expression: Dedent ''".
 pub fn check_parser_diagnostic(path: text, raw: text) -> CheckDiagnostic:
     var rest = raw
+    # parser_expect qualifies diagnostics with the module path. Only strip
+    # the exact path so a different module's error retains its attribution.
+    val prefix = "path {path} "
+    if raw.starts_with("{prefix}line "):
+        rest = raw.substring(prefix.byte_len(), raw.byte_len())
     var line = 0
     var column = 0
     if rest.starts_with("line "):
@@ -75,16 +92,28 @@ pub fn check_parser_diagnostic(path: text, raw: text) -> CheckDiagnostic:
             tail.push(parts[i])
             i = i + 1
         rest = tail.join(": ")
+    if rest.starts_with("expected ") and rest.contains(", got "):
+        val tokens = rest.split(", got ")
+        val expected = tokens[0].substring(9, tokens[0].byte_len())
+        val found = tokens[1].split(" ")[0]
+        val hints = rest.split("' -- hint: ")
+        val help = if hints.len() > 1: hints[1] else: "try adding `{expected}` before this token"
+        return CheckDiagnostic(path: path, code: "E0002", message: "unexpected token",
+            line: line, column: column, expected: expected, found: found, help: help)
     val marker = "unexpected token in "
     if rest.starts_with(marker):
-        val parts = rest.split(": ")
+        # parser_error appends a hint even for contexts without a token.
+        # Separate it before splitting on ": " so it cannot become the token.
+        val separator = if rest.contains("' -- hint: "): "' -- hint: " else: " -- hint: "
+        val hints = rest.split(separator)
+        val parts = hints[0].split(": ")
         val expected = parts[0].replace(marker, "")
         var found = ""
         if parts.len() > 1:
             found = parts[1].split(" ")[0]
+        val help = if hints.len() > 1: hints[1] else: "try adding `{expected}` before this token"
         return CheckDiagnostic(path: path, code: "E0002", message: "unexpected token",
-            line: line, column: column, expected: expected, found: found,
-            help: "try adding `{expected}` before this token")
+            line: line, column: column, expected: expected, found: found, help: help)
     CheckDiagnostic(path: path, code: "E0002", message: rest, line: line, column: column)
 
 # W0410: `use` lines whose root segment names no known module root.
@@ -118,3 +147,31 @@ pub fn check_unresolved_import_diagnostics(path: text, source: text, known_roots
                 message: "unresolved import '{entry.1}'", line: entry.0, column: 1,
                 help: "check the module path or add the source root with --source-root"))
     out
+
+# Semantic transport for an unsuccessful compiler result.
+# The slim CLI receives flattened errors from hir_typecheck_consumer_v1.
+# Recognize only its location-bearing mismatch format. Keep the original
+# message, including related locations, for all other driver failures.
+fn _cli_driver_diagnostic(path: text, raw: text) -> CheckDiagnostic:
+    if raw.starts_with("[typecheck] "):
+        val parts = raw.split("|||")[0].split(": ")
+        if parts.len() == 4 and parts[2] == "type mismatch" and parts[3].starts_with("expected "):
+            val loc = parts[1].split(":")
+            val types = parts[3][9:].split(", found ")
+            if loc.len() == 2 and types.len() == 2 and types[0] != "" and types[1] != "":
+                val line = loc[0].to_int() ?? 0
+                val column = loc[1].to_int() ?? 0
+                return CheckDiagnostic(path: path, code: "E1003", message: raw,
+                    line: line, column: column, expected: types[0], found: types[1],
+                    help: "change the annotation or use a value with the declared type")
+    CheckDiagnostic(path: path, code: "semantic", message: raw)
+
+pub fn check_semantic_failure_json(path: text, check_errors: [text], import_json: [text]) -> text:
+    var records: [text] = []
+    for warning in import_json:
+        records.push(warning)
+    if check_errors.len() == 0:
+        records.push(check_diagnostic_json(_cli_driver_diagnostic(path, "{path}: semantic check incomplete")))
+    for diagnostic in check_errors:
+        records.push(check_diagnostic_json(_cli_driver_diagnostic(path, diagnostic)))
+    records.join(",")

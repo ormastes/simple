@@ -37,12 +37,12 @@ fn then_decode_returns_nil(blob: text):
 fn then_unknown_enum_tag_is_nonfatal():
     # The reader must be marked invalid, without exiting the process.  A fresh
     # reader in the same test then proves a known enum tag still decodes.
-    val malformed = FlatPoolReader.new("999\n")
+    var malformed = FlatPoolReader.new("999\n")
     val rejected = hc_dec_visibility(malformed)
-    expect(rejected).to_equal(nil)
+    expect(rejected.is_none()).to_equal(true)
     expect(malformed.ok).to_equal(false)
-    val valid_reader = FlatPoolReader.new("0\n")
-    expect(hc_dec_visibility(valid_reader)).to_equal(Visibility.Public)
+    var valid_reader = FlatPoolReader.new("0\n")
+    expect(hc_dec_visibility(valid_reader).unwrap()).to_equal(Visibility.Public)
     expect(valid_reader.ok).to_equal(true)
     val valid = hir_module_decode(given_real_encoded_hir_body())
     expect(valid.is_some()).to_equal(true)
@@ -67,34 +67,51 @@ describe "Existing HIR codec nonfatal decode (A1)":
 
     it "should reject an unknown enum tag in a nested expression and continue":
         step("Decode the exact nested tag-999 fixture")
-        val nested = FlatPoolReader.new("1\n999\n")
+        var nested = FlatPoolReader.new("1\n999\n")
         val rejected = hc_dec_hir_expr(nested)
-        expect(rejected).to_equal(nil)
+        expect(rejected.is_none()).to_equal(true)
         expect(nested.ok).to_equal(false)
         then_unknown_enum_tag_is_nonfatal()
 
     it "should reject truncated integer payloads without a partial value":
         step("Truncate an IntLit payload after its suffix marker")
-        val truncated = FlatPoolReader.new("0\n7\n1")
+        var truncated = FlatPoolReader.new("0\n7\n1")
         val rejected = hc_dec_hir_expr_kind(truncated)
         expect(rejected.is_none()).to_equal(true)
         expect(truncated.ok).to_equal(false)
 
     it "should reject opaque expression and block-value tags nonfatally":
         step("Decode unsupported opaque tags")
-        val opaque_expr = FlatPoolReader.new("2\n")
+        var opaque_expr = FlatPoolReader.new("2\n")
         val rejected_expr = hc_dec_opaque_expr(opaque_expr)
         expect(rejected_expr.is_none()).to_equal(true)
         expect(opaque_expr.ok).to_equal(false)
-        val opaque_block = FlatPoolReader.new("2\n")
+        var opaque_block = FlatPoolReader.new("2\n")
         val rejected_block = hc_dec_opaque_block_value(opaque_block)
         expect(rejected_block.is_none()).to_equal(true)
         expect(opaque_block.ok).to_equal(false)
 
     it "should consume a valid reader frame completely":
         step("Decode one known enum tag and inspect the cursor")
-        val reader = FlatPoolReader.new("0\n")
-        val visibility = hc_dec_visibility(reader)
+        var reader = FlatPoolReader.new("0\n")
+        val visibility = hc_dec_visibility(reader).unwrap()
         expect(visibility).to_equal(Visibility.Public)
         expect(reader.ok).to_equal(true)
         expect(reader.pos).to_equal(1)
+
+    it "should reject a missing tag instead of decoding the zero variant":
+        step("Read visibility from an empty frame")
+        var empty_reader = FlatPoolReader.new("")
+        expect(hc_dec_visibility(empty_reader).is_none()).to_equal(true)
+        expect(empty_reader.ok).to_equal(false)
+
+    it "should limit canonical integer parsing to tags in legacy readers":
+        step("Read a valid tag followed by a legacy integer")
+        var legacy_reader = FlatPoolReader.new("0\n01\n")
+        expect(hc_dec_visibility(legacy_reader).unwrap()).to_equal(Visibility.Public)
+        expect(legacy_reader.next_i64()).to_equal(1)
+        expect(legacy_reader.ok).to_equal(true)
+        step("Reject a noncanonical block tag")
+        var block_reader = FlatPoolReader.new("00\n")
+        expect(hc_dec_opaque_block_value(block_reader).is_none()).to_equal(true)
+        expect(block_reader.ok).to_equal(false)

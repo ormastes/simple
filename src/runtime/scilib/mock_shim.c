@@ -70,27 +70,17 @@ int64_t rt_scilib_cuda_dgemm_bits(int64_t params_addr,
                                   int64_t c_bits_addr,
                                   int64_t out_bits_addr)
 {
-    const int64_t *params = (const int64_t *)(uintptr_t)params_addr;
-    const int64_t *a_bits = (const int64_t *)(uintptr_t)a_bits_addr;
-    const int64_t *b_bits = (const int64_t *)(uintptr_t)b_bits_addr;
-    const int64_t *c_bits = (const int64_t *)(uintptr_t)c_bits_addr;
-    int64_t *out_bits = (int64_t *)(uintptr_t)out_bits_addr;
-    int64_t m = params[0];
-    int64_t n = params[1];
-    int64_t k = params[2];
-    int64_t alpha_bits = params[3];
-    int64_t beta_bits = params[4];
-    if (m < 0 || n < 0 || k < 0) return 0;
-    double alpha = scilib_bits_to_double(alpha_bits);
-    double beta = scilib_bits_to_double(beta_bits);
-    for (int64_t i = 0; i < m; ++i) {
-        for (int64_t j = 0; j < n; ++j) {
-            double total = beta * scilib_bits_to_double(c_bits[i * n + j]);
-            for (int64_t p = 0; p < k; ++p)
-                total += alpha
-                    * scilib_bits_to_double(a_bits[i * k + p])
-                    * scilib_bits_to_double(b_bits[p * n + j]);
-            out_bits[i * n + j] = scilib_double_to_bits(total);
+    scilib_dgemm_bits_args g;
+    if (!scilib_dgemm_bits_args_load(&g, params_addr, a_bits_addr, b_bits_addr,
+                                     c_bits_addr, out_bits_addr)) return 0;
+    for (int64_t i = 0; i < g.m; ++i) {
+        for (int64_t j = 0; j < g.n; ++j) {
+            double total = g.beta * scilib_bits_to_double(g.c_bits[i * g.n + j]);
+            for (int64_t p = 0; p < g.k; ++p)
+                total += g.alpha
+                    * scilib_bits_to_double(g.a_bits[i * g.k + p])
+                    * scilib_bits_to_double(g.b_bits[p * g.n + j]);
+            g.out_bits[i * g.n + j] = scilib_double_to_bits(total);
         }
     }
     return 1;
@@ -102,24 +92,17 @@ int64_t rt_scilib_cuda_dgemv_bits(int64_t params_addr,
                                   int64_t y_bits_addr,
                                   int64_t out_bits_addr)
 {
-    const int64_t *params = (const int64_t *)(uintptr_t)params_addr;
-    const int64_t *a_bits = (const int64_t *)(uintptr_t)a_bits_addr;
-    const int64_t *x_bits = (const int64_t *)(uintptr_t)x_bits_addr;
-    const int64_t *y_bits = (const int64_t *)(uintptr_t)y_bits_addr;
-    int64_t *out_bits = (int64_t *)(uintptr_t)out_bits_addr;
-    int64_t m = params[0];
-    int64_t n = params[1];
-    double alpha = scilib_bits_to_double(params[2]);
-    double beta = scilib_bits_to_double(params[3]);
-    if (m < 0 || n < 0) return 0;
-    for (int64_t row = 0; row < m; ++row) {
-        double total = beta * scilib_bits_to_double(y_bits[row]);
-        for (int64_t col = 0; col < n; ++col) {
-            total += alpha
-                * scilib_bits_to_double(a_bits[row * n + col])
-                * scilib_bits_to_double(x_bits[col]);
+    scilib_dgemv_bits_args g;
+    if (!scilib_dgemv_bits_args_load(&g, params_addr, a_bits_addr, x_bits_addr,
+                                     y_bits_addr, out_bits_addr)) return 0;
+    for (int64_t row = 0; row < g.m; ++row) {
+        double total = g.beta * scilib_bits_to_double(g.y_bits[row]);
+        for (int64_t col = 0; col < g.n; ++col) {
+            total += g.alpha
+                * scilib_bits_to_double(g.a_bits[row * g.n + col])
+                * scilib_bits_to_double(g.x_bits[col]);
         }
-        out_bits[row] = scilib_double_to_bits(total);
+        g.out_bits[row] = scilib_double_to_bits(total);
     }
     return 1;
 }
@@ -129,17 +112,13 @@ int64_t rt_scilib_openblas_daxpy_bits(int64_t params_addr,
                                       int64_t y_bits_addr,
                                       int64_t out_bits_addr)
 {
-    const int64_t *params = (const int64_t *)(uintptr_t)params_addr;
-    const int64_t *x_bits = (const int64_t *)(uintptr_t)x_bits_addr;
-    const int64_t *y_bits = (const int64_t *)(uintptr_t)y_bits_addr;
-    int64_t *out_bits = (int64_t *)(uintptr_t)out_bits_addr;
-    int64_t n = params[0];
-    double alpha = scilib_bits_to_double(params[1]);
-    if (n < 0) return 0;
-    for (int64_t i = 0; i < n; ++i) {
-        double result = alpha * scilib_bits_to_double(x_bits[i])
-                      + scilib_bits_to_double(y_bits[i]);
-        out_bits[i] = scilib_double_to_bits(result);
+    scilib_vec_bits_args g;
+    if (!scilib_vec_bits_args_load(&g, params_addr, x_bits_addr, y_bits_addr,
+                                   out_bits_addr)) return 0;
+    for (int64_t i = 0; i < g.n; ++i) {
+        double result = g.alpha * scilib_bits_to_double(g.x_bits[i])
+                      + scilib_bits_to_double(g.y_bits[i]);
+        g.out_bits[i] = scilib_double_to_bits(result);
     }
     return 1;
 }
@@ -177,15 +156,12 @@ int64_t rt_scilib_openblas_dscal_bits(int64_t params_addr,
                                       int64_t x_bits_addr,
                                       int64_t out_bits_addr)
 {
-    const int64_t *params = (const int64_t *)(uintptr_t)params_addr;
-    const int64_t *x_bits = (const int64_t *)(uintptr_t)x_bits_addr;
-    int64_t *out_bits = (int64_t *)(uintptr_t)out_bits_addr;
-    int64_t n = params[0];
-    double alpha = scilib_bits_to_double(params[1]);
-    if (n < 0) return 0;
-    for (int64_t i = 0; i < n; ++i) {
-        double result = alpha * scilib_bits_to_double(x_bits[i]);
-        out_bits[i] = scilib_double_to_bits(result);
+    scilib_vec_bits_args g;
+    if (!scilib_vec_bits_args_load(&g, params_addr, x_bits_addr, 0,
+                                   out_bits_addr)) return 0;
+    for (int64_t i = 0; i < g.n; ++i) {
+        double result = g.alpha * scilib_bits_to_double(g.x_bits[i]);
+        g.out_bits[i] = scilib_double_to_bits(result);
     }
     return 1;
 }

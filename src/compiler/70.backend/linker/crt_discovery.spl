@@ -1,5 +1,4 @@
 # CRT Discovery - Real Filesystem Probing
-use compiler.hir.hir_types.{Effect}
 #
 # Discovers C runtime startup files (crt1.o, crti.o, crtn.o, crtbegin.o, crtend.o)
 # and the dynamic linker path by probing the filesystem. Supports x86_64, aarch64,
@@ -249,10 +248,20 @@ pub fn path_dirname(path: text) -> text:
     else:
         ""
 
-fn cc_print_file(name: text) -> text:
-    val result = shell_output("cc -print-file-name={name} 2>/dev/null")
+# Cache lookups by startup object and selected toolchain. A removed object
+# invalidates a hit, while the bare name is the driver’s missing-file result.
+var _CRT_CC_FILE_CACHE: Dict<text, text> = {}
+
+pub fn cc_print_file(name: text) -> text:
+    val found_cc = find_c_compiler()
+    val clang_cc = if found_cc == "": "clang" else: found_cc
+    val cache_key = "{name}|{clang_cc}|{env_get(\"PATH\") ?? \"\"}"
+    if _CRT_CC_FILE_CACHE.contains_key(cache_key):
+        val cached = _CRT_CC_FILE_CACHE[cache_key]
+        if cached == name or file_exists(cached):
+            return cached
+    val result = shell_output("{clang_cc} -print-file-name={name} 2>/dev/null")
     val trimmed = result.trim()
-    if trimmed != "" and trimmed != name:
-        trimmed
-    else:
-        name
+    val out = if trimmed.len() > 0: trimmed else: name
+    _CRT_CC_FILE_CACHE[cache_key] = out
+    out

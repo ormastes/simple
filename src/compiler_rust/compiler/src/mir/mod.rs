@@ -4,6 +4,7 @@ mod async_sm;
 pub mod closure_call_types;
 mod blocks;
 mod effects;
+pub mod extern_alias;
 mod function;
 mod generator;
 mod ghost_erasure;
@@ -16,6 +17,7 @@ pub mod reachability;
 mod state_machine_utils;
 pub mod float_option_inline;
 pub mod string_accum;
+pub(crate) mod string_release_owner;
 
 // Note: instructions module now contains submodules:
 // - inst_types: Supporting types (ParallelBackend, ContractKind, etc.)
@@ -35,8 +37,12 @@ pub use generator::*;
 pub use ghost_erasure::{
     erase_ghost_from_module, ghost_variable_count, has_ghost_variables, GhostErasureError, GhostErasureStats,
 };
+pub use extern_alias::{apply_extern_alias_call_renames, take_extern_alias_call_renames};
+pub(crate) use extern_alias::apply_native_abi_symbol_overrides;
 pub use hybrid::{apply_hybrid_transform, referenced_function_names, HybridStats};
-pub use ast_reachability::{retain_reachable_ast_functions, retain_reachable_ast_functions_naming};
+pub use ast_reachability::{
+    retain_reachable_ast_functions, retain_reachable_ast_functions_matching, retain_reachable_ast_functions_naming,
+};
 pub use reachability::{reachable_function_names, retain_reachable_functions};
 pub use instructions::*;
 pub use lower::*;
@@ -52,3 +58,10 @@ pub use simple_parser::Visibility;
 /// carries that vtable). Codegen emits a named diagnostic + trap instead of
 /// dispatching; see bug jit_game2d_backend_method_dispatch_sigsegv_2026-07-02.
 pub const DUCK_DISPATCH_UNSUPPORTED_SLOT: u32 = u32::MAX;
+
+/// Erased float proofs rely on these operators consuming their inputs and
+/// arithmetic results never aliasing them. User-defined providers need neither.
+pub(crate) const ERASED_FLOAT_OPERATORS: &[&str] = &[
+    "rt_any_add", "rt_any_sub", "rt_any_mul", "rt_any_div", "rt_any_mod",
+    "rt_any_lt", "rt_any_le", "rt_any_gt", "rt_any_ge", "rt_native_eq", "rt_native_neq",
+];

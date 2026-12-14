@@ -1,0 +1,47 @@
+# Regression spec for doc/08_tracking/bug/len_bounded_byte_scanners_non_ascii_2026_11_14.md
+# Batch 8 (release/1.0.0): network / auth / protocol / shell-quoting scanners
+# that were bounded by char len() but read with byte_at() or cut with byte
+# substring(). Inputs carry 2-byte é and 3-byte € so char len() < byte_len().
+#
+# Uses the built-in describe/it/expect (no `use std.spec.*`) so it runs on the
+# tracked seed: `<seed> run test/01_unit/lib/text/non_ascii_protocol_auth_scanners_spec.spl`.
+
+use std.nogc_sync_mut.ldap.build.{ldap_text_bytes}
+use std.nogc_sync_mut.udp_utils.{create_fragment}
+use std.nogc_sync_mut.daemon_sdk.distributed_grant_verification_v2.{distributed_signature_bytes_v2}
+use app.llm_caret.messaging.application.enrollment.{enrollment_constant_match}
+use app.debug.remote.protocol.trace32.{Trace32Client}
+use app.simple_web_server.cli.{hosted_web_listen_port}
+use app.mcpgdb.backend_common.{find_lsp_message_for_id}
+
+describe "non-ASCII UTF-8 safety in protocol, auth, and quoting scanners":
+    it "LDAP octet strings carry every UTF-8 byte":
+        val out = ldap_text_bytes("\u{e9}\u{20ac}")
+        expect(out.len()).to_equal(5)
+        expect(out[0] as i64).to_equal(195)
+        expect(out[1] as i64).to_equal(169)
+        expect(out[4] as i64).to_equal(172)
+
+    it "signature bytes cover the whole message, not a char-count prefix":
+        val out = distributed_signature_bytes_v2("caf\u{e9}!")
+        expect(out.len()).to_equal(6)
+        expect(out[5] as i64).to_equal(33)
+
+    it "enrollment constant match distinguishes multibyte tails":
+        expect(enrollment_constant_match("caf\u{e9}", "caf\u{e8}")).to_equal(false)
+        expect(enrollment_constant_match("caf\u{e9}", "caf\u{e9}")).to_equal(true)
+
+    it "UDP fragment offsets are byte offsets":
+        expect(create_fragment("\u{e9}\u{e9}", 2, 2)).to_equal("\u{e9}")
+
+    it "TRACE32 shell quoting keeps the whole multibyte argument":
+        expect(Trace32Client.shell_quote("caf\u{e9}")).to_equal("'caf\u{e9}'")
+        expect(Trace32Client.shell_quote("\u{20ac}'x")).to_equal("'\u{20ac}'\\''x'")
+
+    it "listen port follows a multibyte host":
+        expect(hosted_web_listen_port("h\u{e9}\u{e9}\u{e9}:8")).to_equal(8)
+
+    it "LSP framing honors Content-Length in bytes":
+        val body = "\{\"id\":7,\"r\":\"caf\u{e9}\"\}"
+        val frame = "Content-Length: " + str(body.byte_len()) + "\r\n\r\n" + body
+        expect(find_lsp_message_for_id(frame, "7")).to_equal(body)

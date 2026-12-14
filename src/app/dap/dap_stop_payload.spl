@@ -1,0 +1,54 @@
+# reason: DAP frame lines and the assert-record core are protocol text/integers.
+#![allow(primitive_api)]
+# R10: frame and variable data for `simple dap broker frames|variables`, read from the
+# broker stop record. The debug backend (DebugServiceBackendV1) stores the inferior's
+# ASSERT-RECORD in the record's `core`: `assert at <file>:<line> thread=<t> cond=<c> message=<m>`.
+# That stop is the frame; cond, message and every `name=value` operand in the message are
+# its variables. A core that is not an assert record yields no frames (reported, not faked).
+
+pub struct DapStopFrameV1:
+    file: text
+    line: i64
+    thread: text
+
+fn field_after(core: text, key: text, next_key: text) -> text:
+    val i = core.index_of(" " + key + "=") ?? -1
+    if i < 0:
+        return ""
+    val start = i + key.byte_len() + 2
+    if next_key == "":
+        return core.substring(start)
+    val rest = core.substring(start)
+    val j = rest.index_of(" " + next_key + "=") ?? -1
+    if j < 0: rest else: rest.substring(0, j)
+
+pub fn dap_stop_frames_v1(core: text) -> [DapStopFrameV1]:
+    var out: [DapStopFrameV1] = []
+    if not core.starts_with("assert at "):
+        return out
+    val loc_end = core.index_of(" thread=") ?? core.byte_len()
+    val loc = core.substring(10, loc_end)
+    val colon = loc.last_index_of(":") ?? -1
+    if colon <= 0:
+        return out
+    val ln = loc.substring(colon + 1).to_int() ?? 0
+    out.push(DapStopFrameV1(file: loc.substring(0, colon), line: ln, thread: field_after(core, "thread", "cond")))
+    out
+
+# (name, value) pairs: `cond`, `message`, then each `name=value` word of the message.
+pub fn dap_stop_variables_v1(core: text) -> [(text, text)]:
+    var out: [(text, text)] = []
+    if dap_stop_frames_v1(core).len() == 0:
+        return out
+    val cond = field_after(core, "cond", "message")
+    val msg = field_after(core, "message", "")
+    out.push(("cond", cond))
+    out.push(("message", msg))
+    for w in msg.split(" "):
+        val eq = w.index_of("=") ?? -1
+        if eq > 0:
+            out.push((w.substring(0, eq), w.substring(eq + 1)))
+    out
+
+pub fn dap_frame_line_v1(handle: i64, stop: i64, f: DapStopFrameV1) -> text:
+    "frame {handle} stop {stop} {f.file}:{f.line} thread={f.thread}"

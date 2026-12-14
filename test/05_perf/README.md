@@ -19,7 +19,7 @@ See [Cross-Language Compiler, Interpreter, Memory, Storage & Debug Spy Performan
 | `compiler_runtime.spl` | Core `BenchmarkRunner` framework and standard microbenchmarks | Import and use `BenchmarkRunner` API |
 | `compiler_loader_script_crosslang_perf_spec.spl` | Compiler/loader negative-cache and cross-language acceptance spec | `simple test test/05_perf/compiler_loader_script_crosslang_perf_spec.spl --mode=interpreter` |
 | `simple_cross_language_perf_acceptance_v1_spec.spl` | Cross-language acceptance v1 fail-closed contract spec | `simple test test/05_perf/simple_cross_language_perf_acceptance_v1_spec.spl --mode=interpreter` |
-| `native_layout_performance_spec.spl` | Native code layout performance tests | `simple test test/05_perf/native_layout_performance_spec.spl --mode=interpreter` |
+| `native_layout_performance_spec.spl` | Native binary cold start, page fault, size and compile-time benchmarks (real `compile --native`) | `simple test test/05_perf/native_layout_performance_spec.spl` |
 | `profile_scripts/profile_report_contract_test.shs` | Common contract test for profile scripts generating Markdown under `doc/09_report` | `sh test/05_perf/profile_scripts/profile_report_contract_test.shs` |
 | `profile_scripts/cross_language_compile_matrix_contract_test.shs` | Contract test for `scripts/check/profile-cross-language-compile.shs` | `sh test/05_perf/profile_scripts/cross_language_compile_matrix_contract_test.shs` |
 | `profile_scripts/profile_report_contract_negative_test.shs` | Negative mutation coverage for the cross-language report contract | `sh test/05_perf/profile_scripts/profile_report_contract_negative_test.shs` |

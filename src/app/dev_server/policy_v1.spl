@@ -1,0 +1,288 @@
+# reason: canonical SDN/HTTP/protocol schemas and service control boundaries expose bounded i64 counters, timestamps, and bool flags
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Fail-closed SDN parser and validator for `config/dev_server/developer_server_policy_v1.sdn`.
+
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+
+pub val DEV_SERVER_POLICY_SCHEMA_V1: text = "simple.developer-server-policy/v1"
+pub val DEV_SERVER_POLICY_PATH_V1: text = "config/dev_server/developer_server_policy_v1.sdn"
+
+val MAX_POLICY_INT: i64 = 9000000000000
+
+@allow(primitive_api)
+pub struct DevServerPolicyV1:
+    ok: bool
+    error: text
+    schema: text
+    canonical_swa_descriptor: text
+    legacy_swa_descriptor: text
+    reject_conflicting_swa_descriptors: bool
+    scv_queue_capacity: i64
+    scv_max_attempts: i64
+    messenger_target_users: i64
+    messenger_sends_per_sec: i64
+    messenger_deliveries_per_sec: i64
+    messenger_hot_room_users: i64
+    messenger_p99_ack_ms: i64
+    messenger_p99_delivery_ms: i64
+    messenger_p99_catchup_ms: i64
+    meeting_target_participants: i64
+    meeting_webinar_publishers: i64
+    meeting_webinar_attendees: i64
+    meeting_p95_join_ms: i64
+    meeting_p95_audio_ms: i64
+    meeting_freeze_threshold_ms: i64
+    meeting_max_frozen_bps: i64
+    profile_count: i64
+    package_shape_count: i64
+    component_kind_count: i64
+    interceptor_stage_count: i64
+    checkpoint_owner_count: i64
+    legacy_checkpoint_owner_count: i64
+
+fn _policy_err(reason: text, schema: text) -> DevServerPolicyV1:
+    DevServerPolicyV1(
+        ok: false, error: reason, schema: schema,
+        canonical_swa_descriptor: "", legacy_swa_descriptor: "",
+        reject_conflicting_swa_descriptors: false,
+        scv_queue_capacity: 0, scv_max_attempts: 0,
+        messenger_target_users: 0, messenger_sends_per_sec: 0,
+        messenger_deliveries_per_sec: 0, messenger_hot_room_users: 0,
+        messenger_p99_ack_ms: 0, messenger_p99_delivery_ms: 0, messenger_p99_catchup_ms: 0,
+        meeting_target_participants: 0, meeting_webinar_publishers: 0,
+        meeting_webinar_attendees: 0, meeting_p95_join_ms: 0, meeting_p95_audio_ms: 0,
+        meeting_freeze_threshold_ms: 0, meeting_max_frozen_bps: 0,
+        profile_count: 0, package_shape_count: 0, component_kind_count: 0,
+        interceptor_stage_count: 0, checkpoint_owner_count: 0, legacy_checkpoint_owner_count: 0
+    )
+
+fn _strip_q(raw: text) -> text:
+    val t = raw.trim()
+    val n = t.byte_len()
+    if n >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.slice(1, n - 1)
+    t
+
+fn _parse_pos_int(raw: text) -> i64:
+    val t = raw.trim()
+    val blen = t.byte_len()
+    if blen == 0 or blen > 15:
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < blen:
+        val b = t.byte_at(i)
+        if b < 48 or b > 57:
+            return -1
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    if acc <= 0 or acc > MAX_POLICY_INT:
+        return -1
+    acc
+
+fn _parse_bool(raw: text) -> (bool, bool):
+    val t = raw.trim()
+    if t == "true":
+        return (true, true)
+    if t == "false":
+        return (true, false)
+    (false, false)
+
+pub fn parse_dev_server_policy_sdn_v1(raw: text) -> DevServerPolicyV1:
+    var schema = ""
+    var canonical_swa = ""
+    var legacy_swa = ""
+    var reject_dup_seen = false
+    var reject_dup = false
+    var scv_cap: i64 = -1
+    var scv_att: i64 = -1
+    var m_users: i64 = -1
+    var m_sends: i64 = -1
+    var m_deliv: i64 = -1
+    var m_hot: i64 = -1
+    var m_ack: i64 = -1
+    var m_p99_deliv: i64 = -1
+    var m_catchup: i64 = -1
+    var mt_part: i64 = -1
+    var mt_pub: i64 = -1
+    var mt_att: i64 = -1
+    var mt_join: i64 = -1
+    var mt_audio: i64 = -1
+    var mt_freeze: i64 = -1
+    var mt_fbps: i64 = -1
+
+    var active_table = ""
+    var seen_keys: [text] = []
+    var profile_ids: [text] = []
+    var shape_ids: [text] = []
+    var kind_ids: [text] = []
+    var stage_ids: [text] = []
+    var owner_ids: [text] = []
+    var legacy_owner_count: i64 = 0
+    var expected_stage: i64 = 1
+
+    val expected_stages = ["auth_admission", "concurrency_budget", "transaction_boundary", "domain_handler", "commit_and_outbox", "audit_and_result"]
+
+    for raw_line in raw.replace("\r\n", "\n").split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed == "deployment_profiles |profile_id, allow_fixture_seeds, require_egress_isolation_restore, allow_external_connectors|":
+            active_table = "deployment_profiles"
+            continue
+        if trimmed == "package_shapes |shape_id, archive_ext, descriptor_path|":
+            active_table = "package_shapes"
+            continue
+        if trimmed == "component_kinds |kind_id, requires_lease_fencing, allows_direct_tx|":
+            active_table = "component_kinds"
+            continue
+        if trimmed == "interceptor_stages |order_idx, stage_id|":
+            active_table = "interceptor_stages"
+            continue
+        if trimmed == "checkpoint_owners |owner_id, legacy_devhub_owner|":
+            active_table = "checkpoint_owners"
+            continue
+        if (trimmed.starts_with("deployment_profiles |") or trimmed.starts_with("package_shapes |") or
+                trimmed.starts_with("component_kinds |") or trimmed.starts_with("interceptor_stages |") or
+                trimmed.starts_with("checkpoint_owners |")):
+            return _policy_err("unexpected table header signature", schema)
+
+        val is_indented = raw_line.starts_with(" ") or raw_line.starts_with("\t")
+        if active_table != "" and is_indented:
+            val cols = trimmed.split(",")
+            if active_table == "deployment_profiles":
+                if cols.len() != 4: return _policy_err("malformed deployment_profiles row", schema)
+                val pid = cols[0].trim()
+                val f_seed = _parse_bool(cols[1])
+                val f_egress = _parse_bool(cols[2])
+                val f_ext = _parse_bool(cols[3])
+                if pid == "" or profile_ids.contains(pid) or not f_seed.0 or not f_egress.0 or not f_ext.0:
+                    return _policy_err("invalid deployment_profiles row", schema)
+                if not ["local_dev", "single_team", "team_ha", "large_collab_1m2"].contains(pid):
+                    return _policy_err("unknown deployment profile: " + pid, schema)
+                if pid != "local_dev" and f_seed.1:
+                    return _policy_err("hosted profile cannot allow fixture seeds", schema)
+                if not f_egress.1:
+                    return _policy_err("egress isolation must be required on restore", schema)
+                profile_ids.push(pid)
+            elif active_table == "package_shapes":
+                if cols.len() != 3: return _policy_err("malformed package_shapes row", schema)
+                val sid = cols[0].trim()
+                val ext = cols[1].trim()
+                val desc = cols[2].trim()
+                if sid == "" or ext == "" or desc == "" or shape_ids.contains(sid):
+                    return _policy_err("invalid package_shapes row", schema)
+                if not ["web", "service", "cli", "composition"].contains(sid):
+                    return _policy_err("unknown package shape: " + sid, schema)
+                shape_ids.push(sid)
+            elif active_table == "component_kinds":
+                if cols.len() != 3: return _policy_err("malformed component_kinds row", schema)
+                val kid = cols[0].trim()
+                val b1 = _parse_bool(cols[1])
+                val b2 = _parse_bool(cols[2])
+                if kid == "" or kind_ids.contains(kid) or not b1.0 or not b2.0:
+                    return _policy_err("invalid component_kinds row", schema)
+                if not ["stateless", "partition_session", "singleton", "message_driven", "scheduled", "external_process"].contains(kid):
+                    return _policy_err("unknown component kind: " + kid, schema)
+                kind_ids.push(kid)
+            elif active_table == "interceptor_stages":
+                if cols.len() != 2: return _policy_err("malformed interceptor_stages row", schema)
+                val ord = _parse_pos_int(cols[0])
+                val stg = cols[1].trim()
+                if ord != expected_stage or ord > 6 or stg != expected_stages[ord - 1]:
+                    return _policy_err("invalid interceptor stage ordering", schema)
+                stage_ids.push(stg)
+                expected_stage = expected_stage + 1
+            elif active_table == "checkpoint_owners":
+                if cols.len() != 2: return _policy_err("malformed checkpoint_owners row", schema)
+                val oid = cols[0].trim()
+                val leg = _parse_bool(cols[1])
+                if oid == "" or owner_ids.contains(oid) or not leg.0:
+                    return _policy_err("invalid checkpoint_owners row", schema)
+                if not ["devhub", "wiki", "tracker", "messenger", "mail", "trace", "scv", "orchestrator", "identity", "files", "meetings", "packages", "service_runtime"].contains(oid):
+                    return _policy_err("unknown checkpoint owner: " + oid, schema)
+                if leg.1: legacy_owner_count = legacy_owner_count + 1
+                owner_ids.push(oid)
+            continue
+
+        active_table = ""
+        val colon = trimmed.index_of(":") ?? -1
+        if colon <= 0:
+            return _policy_err("expected key:value line", schema)
+        val key = trimmed.slice(0, colon).trim()
+        val raw_val = trimmed.slice(colon + 1, trimmed.byte_len()).trim()
+        if seen_keys.contains(key):
+            return _policy_err("duplicate scalar key: " + key, schema)
+        seen_keys.push(key)
+
+        if key == "schema": schema = _strip_q(raw_val)
+        elif key == "canonical_swa_descriptor": canonical_swa = _strip_q(raw_val)
+        elif key == "legacy_swa_descriptor": legacy_swa = _strip_q(raw_val)
+        elif key == "reject_conflicting_swa_descriptors":
+            val b = _parse_bool(raw_val)
+            if not b.0: return _policy_err("invalid bool for reject_conflicting_swa_descriptors", schema)
+            reject_dup_seen = true
+            reject_dup = b.1
+        elif key == "scv_queue_capacity": scv_cap = _parse_pos_int(raw_val)
+        elif key == "scv_max_attempts": scv_att = _parse_pos_int(raw_val)
+        elif key == "messenger_target_users": m_users = _parse_pos_int(raw_val)
+        elif key == "messenger_sends_per_sec": m_sends = _parse_pos_int(raw_val)
+        elif key == "messenger_deliveries_per_sec": m_deliv = _parse_pos_int(raw_val)
+        elif key == "messenger_hot_room_users": m_hot = _parse_pos_int(raw_val)
+        elif key == "messenger_p99_ack_ms": m_ack = _parse_pos_int(raw_val)
+        elif key == "messenger_p99_delivery_ms": m_p99_deliv = _parse_pos_int(raw_val)
+        elif key == "messenger_p99_catchup_ms": m_catchup = _parse_pos_int(raw_val)
+        elif key == "meeting_target_participants": mt_part = _parse_pos_int(raw_val)
+        elif key == "meeting_webinar_publishers": mt_pub = _parse_pos_int(raw_val)
+        elif key == "meeting_webinar_attendees": mt_att = _parse_pos_int(raw_val)
+        elif key == "meeting_p95_join_ms": mt_join = _parse_pos_int(raw_val)
+        elif key == "meeting_p95_audio_ms": mt_audio = _parse_pos_int(raw_val)
+        elif key == "meeting_freeze_threshold_ms": mt_freeze = _parse_pos_int(raw_val)
+        elif key == "meeting_max_frozen_bps": mt_fbps = _parse_pos_int(raw_val)
+        else:
+            return _policy_err("unknown scalar key: " + key, schema)
+
+    if schema != DEV_SERVER_POLICY_SCHEMA_V1:
+        return _policy_err("invalid schema", schema)
+    if canonical_swa != "META-SWA/descriptor.sdn" or legacy_swa != "META-SWA/webapp.sdn" or not reject_dup_seen or not reject_dup:
+        return _policy_err("invalid SWA descriptor policy", schema)
+    if scv_cap != 64 or scv_att != 16:
+        return _policy_err("invalid SCV queue bounds", schema)
+    if m_users < 1200000 or m_sends < 10000 or m_deliv < 200000 or m_hot < 100000 or m_ack <= 0 or m_p99_deliv <= 0 or m_catchup <= 0:
+        return _policy_err("invalid messenger targets", schema)
+    if mt_part < 1000 or (mt_pub + mt_att) != mt_part or mt_join <= 0 or mt_audio <= 0 or mt_freeze <= 0 or mt_fbps <= 0:
+        return _policy_err("invalid meeting targets", schema)
+    if profile_ids.len() != 4 or shape_ids.len() != 4 or kind_ids.len() != 6 or stage_ids.len() != 6 or owner_ids.len() != 13 or legacy_owner_count != 8:
+        return _policy_err("incomplete policy tables", schema)
+
+    DevServerPolicyV1(
+        ok: true, error: "", schema: schema,
+        canonical_swa_descriptor: canonical_swa,
+        legacy_swa_descriptor: legacy_swa,
+        reject_conflicting_swa_descriptors: reject_dup,
+        scv_queue_capacity: scv_cap, scv_max_attempts: scv_att,
+        messenger_target_users: m_users, messenger_sends_per_sec: m_sends,
+        messenger_deliveries_per_sec: m_deliv, messenger_hot_room_users: m_hot,
+        messenger_p99_ack_ms: m_ack, messenger_p99_delivery_ms: m_p99_deliv,
+        messenger_p99_catchup_ms: m_catchup,
+        meeting_target_participants: mt_part, meeting_webinar_publishers: mt_pub,
+        meeting_webinar_attendees: mt_att, meeting_p95_join_ms: mt_join,
+        meeting_p95_audio_ms: mt_audio, meeting_freeze_threshold_ms: mt_freeze,
+        meeting_max_frozen_bps: mt_fbps,
+        profile_count: profile_ids.len(),
+        package_shape_count: shape_ids.len(),
+        component_kind_count: kind_ids.len(),
+        interceptor_stage_count: stage_ids.len(),
+        checkpoint_owner_count: owner_ids.len(),
+        legacy_checkpoint_owner_count: legacy_owner_count
+    )
+
+pub fn load_dev_server_policy_v1(path: text) -> Result<DevServerPolicyV1, text>:
+    val content = match file_read_regular_no_follow_bounded(path, 65536):
+        case Ok(txt): txt
+        case Err(reason): return Err("POLICY_READ_FAILED:" + reason)
+    val parsed = parse_dev_server_policy_sdn_v1(content)
+    if not parsed.ok:
+        return Err("POLICY_INVALID:" + parsed.error)
+    Ok(parsed)

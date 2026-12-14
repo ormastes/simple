@@ -1,7 +1,7 @@
 # TODO — tiered JIT single-pass source scan API
 
 - **Date:** 2026-09-27
-- **Status:** OPEN
+- **Status:** CLOSED (2026-12-09)
 - **Area:** interpreter / tiered JIT (`src/compiler/95.interp/execution/tiered_jit.spl`)
 - **Owner ruling (2026-09-27):** specs reverted to the implemented contract; the
   new API is tracked here instead of as red specs.
@@ -37,3 +37,16 @@ remains at `41daf6795d5:test/05_perf/compiler/tiered_jit_source_fact_scan_contra
 
 The three specs from `41daf6795d5` pass under the seed and the pure-Simple
 runner, and a perf measurement shows the scan count dropping to 1 per build.
+
+## Resolution (2026-12-09)
+
+- `_jit_hotspot_source_scan` and `_jit_hotspot_backend_plugin_fact_build` are
+  implemented in `src/compiler/95.interp/execution/tiered_jit.spl`, and the
+  old rescanning helpers are removed.
+- Removed the unverified `"predicate_safe"` fact emission from the lexical
+  source scan in `_jit_hotspot_backend_plugin_fact_build` while
+  `predicate_promote` legality proof remains disabled/quarantined.
+- Verified after final edit:
+  - `test/01_unit/compiler/interpreter/tiered_jit_hotspot_spec.spl`: 52/52 PASS
+  - `test/01_unit/compiler/interpreter/tiered_jit_source_predicate_hoist_contract_spec.spl`: 3/3 PASS
+  - `test/05_perf/compiler/tiered_jit_source_fact_scan_contract_spec.spl`: 7/7 PASS

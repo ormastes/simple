@@ -1,0 +1,72 @@
+"""
+## Purpose and Audience
+Pins that a FastTrack release token captures the releasing task's vector clock as it was
+at release time, so accesses the releaser makes after the release stay unordered with an
+acquirer and are still reported as races.
+
+Scope: std.nogc_async_mut.sanitizer.tsan_fasttrack_v1
+Requirements: REQ-SAN-015, REQ-SAN-016
+
+## Assumptions and preconditions
+Run from the repository root. No hardware, network or deployed service is needed.
+## Operator workflow
+Run `bin/simple test test/01_unit/lib/sanitizer/tsan_release_snapshot_isolation_spec.spl`.
+## Evidence
+Each scenario asserts the race verdict and the snapshot clock value the engine produced.
+## Limitations
+Interpreter-mode evidence.
+## Verification guidance and troubleshooting
+A failure means the release token shares storage with the live task clock; see
+`tsan_ft_release_v1`.
+## Generation history
+The manual under doc/06_spec is generated from this file by spipe-docgen.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_async_mut.sanitizer.tsan_fasttrack_v1.{
+    tsan_ft_new_v1, tsan_ft_check_access_v1, tsan_ft_release_v1,
+    tsan_ft_acquire_v1, tsan_ft_task_tick_v1
+}
+
+describe("FastTrack release token snapshot isolation"):
+    it "reports a write-write race when the releaser writes again after the release":
+        # @req REQ-SAN-015
+        # @req REQ-SAN-016
+        step("Task 1 writes, releases token 900, then writes the same bytes again")
+        val eng = tsan_ft_new_v1(false, false)
+        tsan_ft_check_access_v1(eng, 1, 50, 0, 8, true)
+        tsan_ft_release_v1(eng, 1, 900)
+        tsan_ft_check_access_v1(eng, 1, 50, 0, 8, true)
+        step("Task 2 acquires token 900 and writes the same bytes")
+        val matched = tsan_ft_acquire_v1(eng, 2, 900)
+        val rep = tsan_ft_check_access_v1(eng, 2, 50, 0, 8, true)
+        expect(matched).to_equal(true)
+        expect(rep.race_detected).to_equal(true)
+        expect(rep.reason).to_equal("write_write_race")
+        expect(rep.conflicting_task_gen).to_equal(1)
+
+    it "orders a write made before the release with the acquirer (control)":
+        # @req REQ-SAN-016
+        step("Task 1 writes and releases; task 2 acquires and writes")
+        val eng = tsan_ft_new_v1(false, false)
+        tsan_ft_check_access_v1(eng, 1, 51, 0, 8, true)
+        tsan_ft_release_v1(eng, 1, 901)
+        tsan_ft_acquire_v1(eng, 2, 901)
+        val rep = tsan_ft_check_access_v1(eng, 2, 51, 0, 8, true)
+        expect(rep.race_detected).to_equal(false)
+        expect(rep.reason).to_equal("clean")
+
+    it "keeps the token snapshot at the release-time clock while the releaser ticks on":
+        # @req REQ-SAN-016
+        step("Tick task 1 to a known clock, release, then tick twice more")
+        val eng = tsan_ft_new_v1(false, false)
+        val at_release = tsan_ft_task_tick_v1(eng, 1)
+        tsan_ft_release_v1(eng, 1, 902)
+        val later = tsan_ft_task_tick_v1(eng, 1)
+        tsan_ft_task_tick_v1(eng, 1)
+        val snap = eng.sync_tokens[0].vector_snapshot
+        expect(snap.len()).to_equal(1)
+        expect(snap[0].owner_task).to_equal(1)
+        expect(later > at_release).to_equal(true)
+        expect(snap[0].clock).to_equal(at_release)

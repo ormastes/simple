@@ -1,4 +1,6 @@
 # Bug: SPipe Docgen Exits Successfully Without Producing Manual
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Fixed 2026-11-25 — output-existence postcondition added to the docgen CLI
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

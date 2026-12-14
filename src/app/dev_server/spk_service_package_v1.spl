@@ -1,0 +1,203 @@
+# reason: SPK archive descriptor and service package builder expose bounded generation/dependency integers
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Regular .spk package archive builder and inspector for the 3 non-web package
+# shapes (service, cli, composition) defined in developer_server_policy_v1.sdn.
+
+use std.nogc_sync_mut.archive.zip.{ZipFile, zip_write_stored, zip_entries, zip_extract_text, zip_text_file}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.binary_inspect.{bytes_to_hex_canonical}
+use app.dev_server.types_v1.{PackageShapeKindV1, package_shape_code_v1}
+use app.dev_server.managed_service_server_v1.{ServiceManifestV1}
+
+pub val SPK_SERVICE_DESCRIPTOR_PATH: text = "META-SPK/service_manifest.sdn"
+pub val SPK_CLI_DESCRIPTOR_PATH: text = "META-SPK/cli_manifest.sdn"
+pub val SPK_COMPOSITION_DESCRIPTOR_PATH: text = "META-SPK/composition.sdn"
+
+@allow(primitive_api)
+pub struct SpkPackageDescriptorV1:
+    service_id: text
+    shape: PackageShapeKindV1
+    generation: i64
+    min_host_abi: text
+    executable_entry: text
+    required_dep: text
+    required_dep_min_gen: i64
+    secret_ref: text
+    migration_compatible: bool
+
+@allow(primitive_api)
+pub struct SpkInspectedArchiveV1:
+    service_id: text
+    shape: PackageShapeKindV1
+    shape_code: text
+    descriptor_path: text
+    descriptor_text: text
+    generation: i64
+    min_host_abi: text
+    executable_entry: text
+    required_dep: text
+    required_dep_min_gen: i64
+    secret_ref: text
+    migration_compatible: bool
+    entries: [text]
+    archive_sha256: text
+
+fn _spk_archive_sha256_hex(data: [u8]) -> text:
+    val digest = sha256_bytes(data)
+    if digest.len() != 32:
+        return ""
+    var words: [i64] = []
+    for byte in digest:
+        words.push(byte.to_i64())
+    bytes_to_hex_canonical(words)
+
+fn _has_spk_path_traversal(name: text) -> bool:
+    val low = name.to_lower()
+    if name.contains("..") or name.contains("\\") or low.contains("%2e") or low.contains("%2f") or low.contains("%5c") or name.starts_with("/"):
+        return true
+    false
+
+fn _is_shape_descriptor_path(name: text) -> bool:
+    name == SPK_SERVICE_DESCRIPTOR_PATH or name == SPK_CLI_DESCRIPTOR_PATH or name == SPK_COMPOSITION_DESCRIPTOR_PATH
+
+fn _extract_sdn_field(sdn: text, key: text) -> text:
+    for raw_line in sdn.replace("\r\n", "\n").split("\n"):
+        val t = raw_line.trim()
+        if t.starts_with(key + ":"):
+            var v = t.slice(key.byte_len() + 1, t.byte_len()).trim()
+            if v.byte_len() >= 2 and v.starts_with("\"") and v.ends_with("\""):
+                v = v.slice(1, v.byte_len() - 1)
+            return v
+    ""
+
+pub fn spk_descriptor_path_for_shape_v1(shape: PackageShapeKindV1) -> Result<text, text>:
+    match shape:
+        case PackageShapeKindV1.ServiceSpk: Ok(SPK_SERVICE_DESCRIPTOR_PATH)
+        case PackageShapeKindV1.CliSpk: Ok(SPK_CLI_DESCRIPTOR_PATH)
+        case PackageShapeKindV1.CompositionSpk: Ok(SPK_COMPOSITION_DESCRIPTOR_PATH)
+        case PackageShapeKindV1.WebSwa: Err("SPK_SHAPE_MUST_NOT_BE_WEB_SWA")
+
+pub fn encode_spk_descriptor_sdn_v1(desc: SpkPackageDescriptorV1) -> Result<text, text>:
+    val _path = spk_descriptor_path_for_shape_v1(desc.shape)?
+    if desc.service_id.trim() == "" or desc.generation <= 0:
+        return Err("SPK_DESCRIPTOR_FIELDS_MISSING")
+    val shape_code = package_shape_code_v1(desc.shape)
+    val compat = if desc.migration_compatible: "true" else: "false"
+    val host_abi = if desc.min_host_abi != "": desc.min_host_abi else: "1.0"
+    Ok(
+        "schema: \"simple.spk-manifest/v1\"\n" +
+        "service_id: \"{desc.service_id}\"\n" +
+        "shape: \"{shape_code}\"\n" +
+        "generation: {desc.generation}\n" +
+        "min_host_abi: \"{host_abi}\"\n" +
+        "executable_entry: \"{desc.executable_entry}\"\n" +
+        "required_dep: \"{desc.required_dep}\"\n" +
+        "required_dep_min_gen: {desc.required_dep_min_gen}\n" +
+        "secret_ref: \"{desc.secret_ref}\"\n" +
+        "migration_compatible: {compat}\n"
+    )
+
+pub fn build_spk_package_bytes_v1(desc: SpkPackageDescriptorV1, payload_files: [ZipFile]) -> Result<[u8], text>:
+    val desc_path = spk_descriptor_path_for_shape_v1(desc.shape)?
+    val desc_sdn = encode_spk_descriptor_sdn_v1(desc)?
+    var files: [ZipFile] = []
+    files.push(zip_text_file(desc_path, desc_sdn))
+    for pf in payload_files:
+        if _has_spk_path_traversal(pf.name):
+            return Err("SPK_PATH_TRAVERSAL")
+        if _is_shape_descriptor_path(pf.name):
+            return Err("SPK_CONFLICTING_DESCRIPTORS")
+        files.push(pf)
+    Ok(zip_write_stored(files))
+
+pub fn inspect_spk_bytes_v1(raw: [u8]) -> Result<SpkInspectedArchiveV1, text>:
+    val entries = zip_entries(raw)
+    if entries.len() == 0:
+        return Err("SPK_INVALID_ZIP")
+    var shape_hits: i64 = 0
+    var extra_meta_hits: i64 = 0
+    var chosen_path = ""
+    var inferred_shape = PackageShapeKindV1.ServiceSpk
+    var entry_names: [text] = []
+
+    for entry in entries:
+        if _has_spk_path_traversal(entry.name):
+            return Err("SPK_PATH_TRAVERSAL")
+        if entry.name.ends_with("/"):
+            continue
+        entry_names.push(entry.name)
+        if entry.name == SPK_SERVICE_DESCRIPTOR_PATH:
+            shape_hits = shape_hits + 1
+            chosen_path = entry.name
+            inferred_shape = PackageShapeKindV1.ServiceSpk
+        elif entry.name == SPK_CLI_DESCRIPTOR_PATH:
+            shape_hits = shape_hits + 1
+            chosen_path = entry.name
+            inferred_shape = PackageShapeKindV1.CliSpk
+        elif entry.name == SPK_COMPOSITION_DESCRIPTOR_PATH:
+            shape_hits = shape_hits + 1
+            chosen_path = entry.name
+            inferred_shape = PackageShapeKindV1.CompositionSpk
+        elif entry.name.starts_with("META-SPK/") and entry.name.ends_with(".sdn"):
+            extra_meta_hits = extra_meta_hits + 1
+
+    if shape_hits == 0:
+        return Err("SPK_DESCRIPTOR_MISSING")
+    if shape_hits > 1 or extra_meta_hits > 0:
+        return Err("SPK_CONFLICTING_DESCRIPTORS")
+
+    val desc_text = zip_extract_text(raw, chosen_path)
+    if desc_text.trim() == "":
+        return Err("SPK_DESCRIPTOR_MISSING")
+    val service_id = _extract_sdn_field(desc_text, "service_id")
+    val declared_shape = _extract_sdn_field(desc_text, "shape")
+    val expected_shape = package_shape_code_v1(inferred_shape)
+    if declared_shape != "" and declared_shape != expected_shape:
+        return Err("SPK_CONFLICTING_DESCRIPTORS")
+    val pkg_gen = _extract_sdn_field(desc_text, "generation").to_int() ?? 0
+    if service_id == "" or pkg_gen <= 0:
+        return Err("SPK_DESCRIPTOR_FIELDS_MISSING")
+    val min_host_abi_raw = _extract_sdn_field(desc_text, "min_host_abi")
+    val min_host_abi = if min_host_abi_raw != "": min_host_abi_raw else: "1.0"
+    val executable_entry = _extract_sdn_field(desc_text, "executable_entry")
+    val required_dep = _extract_sdn_field(desc_text, "required_dep")
+    val required_dep_min_gen = _extract_sdn_field(desc_text, "required_dep_min_gen").to_int() ?? 0
+    val secret_ref = _extract_sdn_field(desc_text, "secret_ref")
+    val compat_raw = _extract_sdn_field(desc_text, "migration_compatible")
+    val migration_compatible = compat_raw != "false"
+
+    Ok(SpkInspectedArchiveV1(
+        service_id: service_id,
+        shape: inferred_shape,
+        shape_code: expected_shape,
+        descriptor_path: chosen_path,
+        descriptor_text: desc_text,
+        generation: pkg_gen,
+        min_host_abi: min_host_abi,
+        executable_entry: executable_entry,
+        required_dep: required_dep,
+        required_dep_min_gen: required_dep_min_gen,
+        secret_ref: secret_ref,
+        migration_compatible: migration_compatible,
+        entries: entry_names,
+        archive_sha256: _spk_archive_sha256_hex(raw)
+    ))
+
+pub fn to_service_manifest_v1(inspected: SpkInspectedArchiveV1) -> Result<ServiceManifestV1, text>:
+    if package_shape_code_v1(inspected.shape) == "web":
+        return Err("SPK_SHAPE_MUST_NOT_BE_WEB_SWA")
+    if inspected.service_id == "" or inspected.generation <= 0:
+        return Err("SPK_DESCRIPTOR_FIELDS_MISSING")
+    Ok(ServiceManifestV1(
+        service_id: inspected.service_id,
+        shape: inspected.shape,
+        archive_ext: "spk",
+        generation: inspected.generation,
+        min_host_abi: inspected.min_host_abi,
+        executable_entry: inspected.executable_entry,
+        required_dep: inspected.required_dep,
+        required_dep_min_gen: inspected.required_dep_min_gen,
+        secret_ref: inspected.secret_ref,
+        migration_compatible: inspected.migration_compatible
+    ))

@@ -2,7 +2,7 @@
 #![allow(primitive_api)]
 # Debug broker daemon registry (design §2, item D): `.simple/debug/daemons/<name>.sdn` + `current`.
 # Lockless: every write is temp file + rename publish.
-use std.io_runtime.{cwd, env_get_or, file_read, file_write, file_exists, file_rename, mkdir_p, getpid, time_now_unix_micros, dir_list_or_empty}
+use std.io_runtime.{cwd, env_get, env_get_or, file_read, file_write, file_exists, file_rename, file_delete, mkdir_p, getpid, time_now_unix_micros, dir_list_or_empty}
 use app.debug_broker.ids.{daemon_name_ok}
 
 pub struct DaemonRecordV1:
@@ -89,9 +89,45 @@ pub fn registry_list(root: text) -> [DaemonRecordV1]:
             case Err(_): pass
     out
 
+# Withdraw `name`'s record at owner exit. Only the publishing owner (same pid and
+# incarnation) withdraws it, so a successor that already re-published is never removed.
+pub fn registry_withdraw(root: text, name: text, pid: i64, incarnation: i64) -> bool:
+    if not daemon_name_ok(name):
+        return false
+    val path = "{daemons_dir(root)}/{name}.sdn"
+    if not file_exists(path):
+        return false
+    match record_parse(file_read(path)):
+        case Ok(r):
+            if r.pid != pid or r.incarnation != incarnation:
+                return false
+        case Err(_):
+            return false
+    file_delete(path)
+
+# Selection key (N4-P2-14): SIMPLE_DEBUG_TASK, else SIMPLE_AGENT_ID. Two agents in one
+# workspace keep separate selections; no key keeps the shared workspace file.
+pub fn registry_selection_key() -> text:
+    val task = env_get("SIMPLE_DEBUG_TASK")
+    if task != "": task else: env_get("SIMPLE_AGENT_ID")
+
+# `<base>` for no key, else `<base>.<key>` with every char outside [A-Za-z0-9_-] as "_".
+pub fn registry_keyed_path(base: text, key: text) -> text:
+    if key == "":
+        return base
+    var safe = ""
+    for c in key.chars():
+        val ok = (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_" or c == "-"
+        safe = safe + (if ok: c else: "_")
+    "{base}.{safe}"
+
+# The "current daemon" file, scoped by the selection key like the task selection.
+pub fn registry_current_path(root: text) -> text:
+    registry_keyed_path("{daemons_dir(root)}/current", registry_selection_key())
+
 # Empty text when no daemon has been selected.
 pub fn registry_current(root: text) -> text:
-    val path = "{daemons_dir(root)}/current"
+    val path = registry_current_path(root)
     if not file_exists(path):
         return ""
     file_read(path).trim()
@@ -105,4 +141,4 @@ pub fn registry_use(root: text, name: text) -> Result<bool, text>:
             known = true
     if not known:
         return Err("unknown daemon '{name}'; run `simple daemon list`")
-    publish_text("{daemons_dir(root)}/current", "{name}\n")
+    publish_text(registry_current_path(root), "{name}\n")

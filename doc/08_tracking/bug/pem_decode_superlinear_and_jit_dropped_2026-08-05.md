@@ -1,4 +1,6 @@
 # PEM/base64 decode is superlinear, and the whole module never JIT-compiles
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Status: FIXED 2026-11-11 (P3 lane ne19 triage, release/1.0.0 worktree) —
 the superlinear perf bug is measured gone; the JIT-drop misattribution was
 already closed in-body.

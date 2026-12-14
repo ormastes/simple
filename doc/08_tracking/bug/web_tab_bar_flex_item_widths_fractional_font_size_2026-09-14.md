@@ -1,6 +1,6 @@
 # tab-bar flex items are 1-2 px narrow — fractional UA font-size, not flex (2026-09-14)
 
-Status: **OPEN** — characterised, not fixed. Round 15 confirmed it is NOT the
+Status: **FIXED — fix landed (PR #16193), spec-verified 7/7 on the Rust seed 2026-12-13; canonical catalog differ vs Chrome 159.0.8154.58 verified 2026-12-13 (tab-bar 0 mismatched, see last section).** Round 15 confirmed it is NOT the
 flex distribution formula the round-14 metrics doc suspected.
 
 ## What the differ says
@@ -119,3 +119,91 @@ verified here. No in-lane change.
   width. Not yet traced to a line; candidates are the shrink-to-fit inline-block
   content width (integer `resolved_font_width` vs `resolved_font_width_milli`)
   and per-glyph advance rounding in `resolve_font_metrics_with_language_milli`.
+
+## 2026-12-11 implementation candidate (work/subsystem5-tab-fractional-font-20261211) — verification pending
+
+Static tracing isolated the remaining loss to the control-label measurement
+helpers, not the fractional style record or `resolve_font_metrics_with_language_milli`.
+At device scale 1, `form_control_label_width_px` and
+`_measure_control_label_width_milli` still measured an oversampled integer-size
+run and scaled its rounded advances back. The inline-button path already used
+exact fractional advances plus a LayoutUnit ceiling; the flex path did not.
+
+The candidate changes both helpers to consume the existing exact milli-px
+resolver at device scale 1, including letter/word spacing, while retaining the
+old measurement as a fallback and leaving device-scale sizing unchanged. No
+public interface or UA font-size constant changes. The existing
+`button_label_width_chrome159_spec.spl` gains seven 13.3333px Arial `Docs`
+buttons: Chrome gives each width 46.375px and left edges 0, 46.375, 92.75,
+139.125, 185.5, 231.875, 278.25; the assertion checks their snapped widths and
+positions. The previous source produced a 45px `Docs` button.
+
+Review follow-up: LayoutUnit ceiling now prefers `metrics.width_q20`, summing q20
+for word-by-word labels and converting CSS spacing to q20 before the single
+ceil; milli-px remains only the fallback when q20 is unavailable. The regression
+also covers 16px DejaVu Sans Mono `button` (3699/64px), whose 57.798 (corrected 2026-12-13: exact 57.797, see below) milli-px
+approximation must not ceil to 3700/64. Test expectations explicitly use the
+geometry API's `boxes.bw` snapped-edge/paint semantics, not the canonical
+differ's separate `Math.round(rect.width)` semantics.
+
+No Simple process or build was run in this lane because local Simple execution
+belongs to another agent. `git diff --check` passes; runtime verification is
+still required, so the bug remains **OPEN** and no fixed/verified result is
+claimed here.
+
+## 2026-12-13 runtime verification of the merged candidate (PR #16193, merge 426e555b023)
+
+`test/01_unit/browser_engine/button_label_width_chrome159_spec.spl` executed on
+`release/1.0.0` @ `68b0ff10d0e`, Windows x86_64, `--mode=interpreter`, under a
+16384 MiB Job Object cap (peak 1804 MiB). Binary (Rust seed):
+`src/compiler_rust/target/bootstrap/simple.exe` sha256 `f9e2a738355c…6273`.
+
+- First run: 6/6 PASS, 1 skipped (no DejaVu Sans Mono on Windows). The
+  fractional Arial `Docs` row matches Chrome's paint edges
+  `0,46 46,47 93,46 139,47 186,46 232,46 278,47`.
+- With `DejaVuSansMono.ttf` from `fonts-dejavu-core` 2.37-8 (sha256
+  `c805f943…4d88`) at the spec's path: the mono test failed only on its first
+  assertion, `width_milli` 57797 vs the expected 57798. The run is exactly
+  3699/64 = 57.796875 px, so 57797 is the correctly rounded total (six
+  per-glyph roundings would give 6 x 9633 = 57798); the resolver rounds the
+  total. Expectation corrected.
+- After the correction: **7/7 PASS** — including `width_q20` 60604416 and the
+  q20 paint-edge oracle `12,73 85,74` (the milli ceiling would give 86).
+
+## 2026-12-13 canonical catalog differ vs Chrome 159 — tab-bar 0 mismatched
+
+Tree: `release/1.0.0` @ `ad32f37bb7e` (contains fix merge `426e555b023`),
+Windows x86_64. Chrome: `C:/Program Files/Google/Chrome/Application/chrome.exe`
+(the binary `check-chrome-layout-geometry-diff.shs --print-chrome` selects),
+file ProductVersion `159.0.8154.58`. Simple side: Rust seed
+`src/compiler_rust/target/bootstrap/simple.exe` (sha256 `f9e2a738355ca9ee…`),
+the script's pinned env (`SIMPLE_EXECUTION_MODE=interpreter`,
+`SIMPLE_TIMEOUT_SECONDS=0`, `SIMPLE_WEB_RENDER_BUDGET_MS=1800000`), under a
+10240 MiB Job Object cap (peak ~1009 MiB).
+
+Lane: Chrome rows harvested through the script
+(`SIMPLE_BIN=/bin/true sh scripts/check/check-chrome-layout-geometry-diff.shs --harvest examples/06_io/ui/web_catalog/tab-bar.html build/chrome_layout_geometry_diff/tab-bar.geom.txt`);
+the Simple side then run directly with the script's own arguments
+(`simple run src/app/ui/chrome_showcase/layout_geometry_diff.spl diff <tab-bar.html> <tab-bar.geom.txt> <out> W 760`)
+so the seed could stay under the Job cap. Differ selftest 12/12 PASS.
+
+- `W=900` (script default): `PASS — 10 element(s) compared, 3 mismatched`
+  — the only root is `path: body block-flow dw=16` (main, nav inherited);
+  **0 `flex-item` rows** (was 7/7). Chrome reports `body` 884 wide at
+  `--window-size=900`: Windows `--headless=new` here reserves 16 px of the
+  window, so this is a harness viewport artifact, not this bug.
+- `W=884` (Chrome's actual layout viewport): `PASS — 10 element(s)
+  compared, 0 mismatched` (root 0, inherited 0, missing 0/0).
+- Exact Simple boxes at 884 (`simple-geom`) vs Chrome (x, w):
+  `0/0/0` 48,74 = 48,74; `0/0/1` 130,54 = 130,54; `0/0/2` 192,89 = 192,89;
+  `0/0/3` 289,79 vs 289,80; `0/0/4` 376,109 vs 377,108; `0/0/5` 493,77 =
+  493,77; `0/0/6` 578,73 = 578,73. The two ±1 values are integer rounding of
+  fractional edges and do not accumulate (`0/0/5`/`0/0/6` x exact); before
+  the fix `dx` reached 10 at `0/0/6`.
+
+Not covered by this run: the 16px DejaVu Sans Mono `button` case
+(`width_milli` 57797 = 3699/64 px) lives in
+`test/01_unit/browser_engine/button_label_width_chrome159_spec.spl`, not in
+`tab-bar.html`, and Windows has no DejaVu Sans Mono for Chrome to resolve. It
+remains spec-verified only (7/7 above). Only `tab-bar` was run, not all
+eight catalog pages.

@@ -1,6 +1,6 @@
 # Native Huffman bitstream nested-array ABI failure
 
-Status: OPEN (P1).
+Status: CLOSED — reconciled with `bug_db.sdn` (`closed`) on 2026-12-11; header previously read: OPEN (P1).
 
 With producer 4cca9585 and the tagged source workaround, the four-control bitstream fixture compiles and manually links, but the real executable exits SIGSEGV (-11), emits no stdout, and reports rejected invalid array handle value_bits=0x0300000000000000. Receipt: `/mnt/c/Temp/simple-manual-huffman-4cca-20261011/bitstream-controls/evidence.json`. It binds exact generated object, runtime object and real Hello entry hashes.
 

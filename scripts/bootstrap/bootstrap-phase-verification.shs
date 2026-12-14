@@ -378,6 +378,8 @@ fi
 bootstrap_verification_campaign_child "$work_root" || die "invalid campaign deadline owner"
 
 server_outputs="$outputs"
+mcp_server="$outputs/simple_mcp_server"
+lsp_server="$outputs/simple_lsp_mcp_server"
 mcp_build_ready=0
 lsp_build_ready=0
 stage4_tooling_receipt=""
@@ -645,6 +647,14 @@ stage2_row_delegation_env() {
   fi
 }
 
+if [ -n "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ]; then
+  . "$source_root/scripts/bootstrap/lib/stage2-slim-cgroup.shs"
+  [ "$phase" = stage2 ] &&
+    stage2_slim_single_shape "$strategy" "$profile" "$(bootstrap_phase_c_target_platform)" "$build_threads" "$test_workers" "$tool_build_concurrency" "$stage2_test_delegate" &&
+    [ "$(stage2_slim_kernel_scope)" = "$BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE" ] ||
+    die "Stage 2 slim kernel qualification requires its original single-worker Linux cgroup and workload"
+fi
+
 # Only the delegated Stage2 slim command surface can use the focused entry.
 # An in-process or full verification still requires the complete CLI.
 bootstrap_phase_select_compiler_cli() {
@@ -677,6 +687,16 @@ bootstrap_phase_select_compiler_cli
   echo "build_threads=$build_threads"
   echo "module_workers=$module_workers"
   echo "test_workers=$test_workers"
+  if [ -n "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ]; then
+    echo 'kernel_memory_profile=stage2-linux-slim-serial-6g-v1'
+    echo 'kernel_memory_max_bytes=6442450944'
+    echo 'kernel_swap_max_bytes=0'
+    echo "kernel_verifier_profile=$profile"
+    echo "kernel_tool_build_concurrency=$tool_build_concurrency"
+    echo "kernel_std_unit_activation=${SIMPLE_LIB_UNITS_ACTIVATE:-unset}"
+    echo "kernel_scope_path=$BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE"
+    echo "kernel_scope_id=$BOOTSTRAP_STAGE2_SLIM_KERNEL_ID"
+  fi
   echo "expected_compiler_sha256=$expected_sha"
   echo "actual_compiler_sha256=$snapshot_sha"
   echo "compiler_hash_status=$hash_status"
@@ -2085,6 +2105,14 @@ run_matrix_task() {
     record_skipped_task "$task"
     return 0
   fi
+  if [ -n "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ]; then
+    if stage2_slim_measure_task "$task" "$summary" run_task "$task" "$@"; then
+      matrix_task_passed=1
+    else
+      matrix_failed=1
+    fi
+    return 0
+  fi
   if ! run_task "$task" "$@"; then
     matrix_failed=1
   else
@@ -2712,6 +2740,11 @@ else
      tool_input_identity=$runtime_cache_identity
      if [ "$phase" = stage2 ] || [ "$phase" = stage3 ]; then
        prepare_phase_c_tool_binding || die "cannot bind target C source/profile/tool inputs"
+     elif [ -n "${SIMPLE_LIB_UNITS_ACTIVATE:-}${SIMPLE_COMPILER_APP_UNITS_ACTIVATE:-}" ]; then
+       # Stage 4 has no target-C binding. Only activated runs extend its
+       # historical hosted-runtime identity for cache and output selection.
+       tool_input_identity=$(bootstrap_phase_tool_hash_inputs "$runtime_cache_identity") ||
+         die "cannot bind Stage 4 tool unit activation"
      fi
      # Only this canonical verifier may activate a transported diagnostic
      # request. The outer bootstrap, parent Hello and planner see no mode pin.
@@ -2839,12 +2872,20 @@ else
     # Short path for the same MAX_PATH reason as tool_outputs above.
     server_outputs="$outputs/tool-builds/$phase/$(printf %.16s "$snapshot_sha")/$(printf %.16s "$tool_input_identity")"
     mcp_server="$server_outputs/simple_mcp_server"
-    mkdir -p "$server_outputs"
-    rm -f "$server_outputs/simple_mcp_server" "$server_outputs/simple_lsp_mcp_server"
+    lsp_server="$server_outputs/simple_lsp_mcp_server"
+    # Each activated dynload executable owns its adjacent library inventory.
+    case "$phase:${SIMPLE_LIB_UNITS_ACTIVATE:-}" in
+      stage2:1|stage3:1|stage4:1)
+        mcp_server="$server_outputs/mcp/simple_mcp_server"
+        lsp_server="$server_outputs/lsp/simple_lsp_mcp_server"
+        ;;
+    esac
+    mkdir -p "${mcp_server%/*}" "${lsp_server%/*}"
+    rm -f "$mcp_server" "$lsp_server"
     if [ "$phase" = stage2 ] || [ "$phase" = stage3 ]; then
       run_phase_c_tool_build mcp_build src/app/mcp/main.spl "$mcp_server" "$tool_build_cache/mcp" "$build_threads"
       mcp_build_ready=$matrix_task_passed
-      run_phase_c_tool_build lsp_build src/app/simple_lsp_mcp/main.spl "$server_outputs/simple_lsp_mcp_server" "$tool_build_cache/lsp" "$build_threads"
+      run_phase_c_tool_build lsp_build src/app/simple_lsp_mcp/main.spl "$lsp_server" "$tool_build_cache/lsp" "$build_threads"
       lsp_build_ready=$matrix_task_passed
     else
     service_mcp_cache=$(bootstrap_phase_service_cache "$cache/tool_builds" "$phase" "$snapshot_sha" "$tool_input_identity" mcp) || die "cannot isolate MCP cache"
@@ -2856,12 +2897,12 @@ else
       --entry src/app/mcp/main.spl --threads "$build_threads" --cache-dir "$service_mcp_cache" \
       --output "$mcp_server"
     mcp_build_ready=$matrix_task_passed
-    run_matrix_task lsp_build --verification-expect-executable="$server_outputs/simple_lsp_mcp_server" \
+    run_matrix_task lsp_build --verification-expect-executable="$lsp_server" \
       "$compiler_snapshot" native-build \
       --timeout "$native_internal_timeout" --runtime-bundle "$tool_runtime_bundle" --runtime-path "$runtime_path" \
       --source src/compiler --source src/app --source src/lib --entry-closure \
       --entry src/app/simple_lsp_mcp/main.spl --threads "$build_threads" --cache-dir "$service_lsp_cache" \
-      --output "$server_outputs/simple_lsp_mcp_server"
+      --output "$lsp_server"
     lsp_build_ready=$matrix_task_passed
     fi
     if [ "$mcp_build_ready" -eq 1 ] && [ -x "$mcp_server" ]; then
@@ -2922,11 +2963,11 @@ else
     if [ "${compiler_cli_ready:-0}" -eq 1 ] && [ "${test_runner_ready:-0}" -eq 1 ] && \
        [ "${mcp_build_ready:-0}" -eq 1 ] && [ "${lsp_build_ready:-0}" -eq 1 ] && \
        [ -x "$compiler_cli" ] && [ -x "$test_runner" ] && \
-       [ -x "$server_outputs/simple_mcp_server" ] && [ -x "$server_outputs/simple_lsp_mcp_server" ] && \
+       [ -x "$mcp_server" ] && [ -x "$lsp_server" ] && \
        [ -n "$command_owner_receipt" ]; then
       validate_stage4_compiler_snapshot || die "Stage4 compiler snapshot changed before tooling receipt"
-      stage4_mcp_sha=$(hash_file "$server_outputs/simple_mcp_server")
-      stage4_lsp_sha=$(hash_file "$server_outputs/simple_lsp_mcp_server")
+      stage4_mcp_sha=$(hash_file "$mcp_server")
+      stage4_lsp_sha=$(hash_file "$lsp_server")
       # Derive one compact filename identity from every mutable artifact bound
       # by the frozen receipt. This avoids NAME_MAX overflow without aliasing a
       # rebuilt MCP/LSP/runtime lineage onto an incompatible existing receipt.
@@ -2935,8 +2976,8 @@ else
         hash_stream)
       stage4_tooling_receipt="$server_outputs/stage4-tooling-owners.$stage4_tooling_lineage_sha.env"
       write_stage4_tooling_receipt "$stage4_tooling_receipt" \
-        "$server_outputs/simple_mcp_server" "$stage4_mcp_sha" \
-        "$server_outputs/simple_lsp_mcp_server" "$stage4_lsp_sha" ||
+        "$mcp_server" "$stage4_mcp_sha" \
+        "$lsp_server" "$stage4_lsp_sha" ||
         die "cannot freeze Stage4 tooling receipt"
       stage4_tooling_receipt_sha=$(hash_file "$stage4_tooling_receipt")
       echo "stage4_tooling_receipt=$stage4_tooling_receipt" >>"$summary"
@@ -3133,14 +3174,14 @@ elif [ "$phase" != stage1 ] && [ "${compiler_cli_ready:-0}" -eq 1 ] && \
       run_matrix_task mcp_behavior --verification-command-owner-receipt="$command_owner_receipt" \
         --verification-stage4-tooling-receipt="$stage4_tooling_receipt" \
         env SIMPLE_LIB=src SIMPLE_BINARY="$compiler_cli" \
-        SIMPLE_MCP_TEST_BINARY="$server_outputs/simple_mcp_server" "$test_runner" \
+        SIMPLE_MCP_TEST_BINARY="$mcp_server" "$test_runner" \
         test/02_integration/app/mcp_stdio_integration_spec.spl --mode=interpreter --unstable \
         --assert-ran --no-cache --no-db --no-session-daemon \
         "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"}
       run_matrix_task mcp_behavior_compile --verification-command-owner-receipt="$command_owner_receipt" \
         --verification-stage4-tooling-receipt="$stage4_tooling_receipt" \
         env SIMPLE_LIB=src SIMPLE_BINARY="$compiler_cli" \
-        SIMPLE_MCP_TEST_BINARY="$server_outputs/simple_mcp_server" "$test_runner" \
+        SIMPLE_MCP_TEST_BINARY="$mcp_server" "$test_runner" \
         test/02_integration/app/mcp_stdio_integration_spec.spl --mode=compile --unstable \
         --assert-ran --no-cache --no-db --no-session-daemon \
         "$test_mode_flag" ${test_worker_flag:+"$test_worker_flag"}
@@ -3178,14 +3219,10 @@ fi
 
 if [ "$stage2_slim_profile" -ne 1 ]; then
   for tool in simple_mcp_server simple_lsp_mcp_server; do
-    tool_path="$outputs/$tool"
     tool_ready=0
-    if [ "$phase" != stage1 ]; then
-      tool_path="$server_outputs/$tool"
-    fi
     case "$tool" in
-      simple_mcp_server) tool_ready=${mcp_build_ready:-0} ;;
-      simple_lsp_mcp_server) tool_ready=${lsp_build_ready:-0} ;;
+      simple_mcp_server) tool_path=$mcp_server tool_ready=${mcp_build_ready:-0} ;;
+      simple_lsp_mcp_server) tool_path=$lsp_server tool_ready=${lsp_build_ready:-0} ;;
     esac
     if [ "$tool_ready" -eq 1 ] && [ -x "$tool_path" ]; then
       if [ "$phase" = stage4 ]; then
@@ -3233,6 +3270,9 @@ echo "unsupported_tasks=$matrix_unsupported" >>"$summary" || die "cannot append 
 # A rewritten/truncated evidence file cannot erase failures already observed
 # by this process. Keep unsupported state separate from execution failures,
 # so independent supported tasks still produce their normal evidence.
+if [ -n "${BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE:-}" ]; then
+  stage2_slim_verify_kernel_rows "$summary" "$BOOTSTRAP_STAGE2_SLIM_KERNEL_SCOPE" "$BOOTSTRAP_STAGE2_SLIM_KERNEL_ID" || matrix_failed=1
+fi
 if [ "$failures" -eq 0 ] && [ "$matrix_failed" -eq 0 ] && [ "$matrix_unsupported" -eq 0 ]; then
   echo "overall=$verification_success_result" >>"$summary" || die "cannot append verification summary"
   exit 0

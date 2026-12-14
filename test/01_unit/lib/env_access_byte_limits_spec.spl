@@ -1,0 +1,33 @@
+# @req REQ-SSPEC-LIB
+use std.spec.{describe, it, expect}
+use std.common.env_access.model.{EnvAccessKind, EnvAccessInstruction, env_bound_output, env_access_instruction_error}
+
+fn limits(out_cap: i64, err_cap: i64, args: [text]) -> EnvAccessInstruction:
+    EnvAccessInstruction(kind: EnvAccessKind.RunAllowedTool, resource: "tool", arguments: args,
+        timeout_ms: 100, max_stdout_bytes: out_cap, max_stderr_bytes: err_cap)
+
+describe "Environment plan UTF-8 byte limits":
+    it "drops partial scalars and counts every omitted byte from both streams":
+        val result = env_bound_output("a한z", "🙂!", limits(3, 3, []))
+        expect(result.stdout).to_equal("a")
+        expect(result.stderr).to_equal("")
+        expect(result.discarded_bytes.value).to_equal(9)
+
+    it "keeps whole scalars at exact boundaries":
+        val result = env_bound_output("a한z", "é", limits(4, 2, []))
+        expect(result.stdout).to_equal("a한")
+        expect(result.stderr).to_equal("é")
+        expect(result.discarded_bytes.value).to_equal(1)
+
+    it "respects zero and ASCII limits":
+        val result = env_bound_output("é", "test", limits(0, 2, []))
+        expect(result.stdout).to_equal("")
+        expect(result.stderr).to_equal("te")
+        expect(result.discarded_bytes.value).to_equal(4)
+
+    it "charges arguments by encoded size":
+        var chunk = "é"
+        for i in 0..9:
+            chunk = chunk + chunk
+        expect(env_access_instruction_error(limits(1, 1, [chunk, chunk, chunk, chunk]))).to_equal("")
+        expect(env_access_instruction_error(limits(1, 1, [chunk, chunk, chunk, chunk, "x"]))).to_equal("ENV-E-ARGUMENT")

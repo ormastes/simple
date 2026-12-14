@@ -1,10 +1,12 @@
-# CPU hot-loop idiom gate: red at new=158, and the number is key churn, not new debt
-## Open 2026-09-16 — needs owner triage
+# CPU hot-loop gate and baseline stability
 
-Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
-evidence found in the body. This is bookkeeping, not verification.
+**Status:** CLOSED (P3). Projected from the recorded tracker disposition.
 
-- **Status:** OPEN (P3) — gate red on merits (new=4, baselined=141, stale=0 on 2026-12-08 ARM64); renderer/compositor loop paydown pending.
+**Closed 2026-12-14.** All 20 gate scenarios passed, including the production
+file set, moved-loop keys, prose handling, and rejection of new unannotated
+loops. The shell search fixtures passed. The baseline remains unchanged.
+
+## Original report and investigation
 
 - **Date:** 2026-08-01
 - **Guard:** `scripts/check/check-cpu-hotloop-idiom.shs`
@@ -452,3 +454,144 @@ no refactor was attempted. Paydown of the residue remains owner-reserved
 - Re-ran `sh scripts/check/check-cpu-hotloop-idiom.shs`: `baselined=141 current=145 new=4 stale=0 ok=false` (`rc=1`; 4 new LOOP hits: `helpers_text.spl` x2, `compositor.spl` x2).
 - Re-ran `test/03_system/app/ui/feature/cpu_hotloop_gate_spec.spl` (`bin/local/simple --mode=interpreter`): `19 total, 18 passed, 1 failed` (REQ-CPU-HOTLOOP-018 intentionally red).
 - Status remains `OPEN (P3)` for renderer/compositor loop paydown.
+
+## Update 2026-12-12 (Linux x86_64)
+
+At release commit `650e69aa733`, the full gate reported 141 baselined, 150
+current, 11 new and 2 stale. The new findings are renderer and compositor loop
+headers. The gate remains open for loop paydown and reviewed baseline changes.
+
+Two fixture comparisons exposed and verified scanner repairs:
+
+- A quoted `# cpu-lane-loop-ok:` and a prose mention had hidden a real loop.
+  The fixture now reports the loop and retains its quoted hash in the key.
+- Adding a trailing comment to a baselined loop previously yielded one new
+  and one stale finding. The shifted-loop fixture now reports neither.
+
+The actual release gate tally is unchanged after the scanner repair.
+
+## 2026-12-13 · Tab-indented source and baseline tightening
+
+A tab before a loop produced an empty key. A tab before a substring call
+hid the call from the prose filter. Normalizing tabs before TSV encoding
+preserves both keys. The regression in
+`test/01_unit/scripts/check_cpu_hotloop_search_status_test.shs` exercises
+both cases and verifies that search failures still stop the gate.
+
+Removed the absent software pixel-count loop from the baseline and reduced
+the duplicated circle-loop allowance from two to one. The release scan now
+counts 150 findings against 139 allowed, with zero stale entries. All 11
+new findings remain visible and the issue stays open.
+
+### 2026-12-13 delimiter examples in comments
+
+A triple quote in a trailing comment caused a later executable loop to
+disappear from the report. The docstring scan now tracks quotes and comments
+on lines containing a possible delimiter. The shell fixtures verify that a
+trailing comment, a quoted example, and a comment after a closing delimiter
+all preserve live findings while a loop inside a docstring stays excluded.
+The production report is byte-identical before and after this repair, with
+150 findings, 139 baseline allowances, 11 new violations and zero stale rows.
+The renderer and compositor debt remains open.
+
+### 2026-12-14 — Corner coverage and translucent strokes
+
+The fixed 4×4 sampler computes eight axis powers per pixel and shares them
+across four rows. The emulator starts at the first subpixel inside its box.
+The software stroke starts at the lower sample bound and includes both
+radial boundaries. Translucent vertical sides now use the one-column
+rectangle path with clipping, masks and row blending.
+
+The compiler-library interpreter passed 168 scalar comparisons and boundary
+checks across three examples, two vertical stroke examples and 11 software
+primitive examples. Changing one inclusive upper bound to a strict comparison
+lost a sample and failed the boundary test. An isolated 2,048-call emulator
+probe produced 214016 for both implementations. Single concurrent runs took
+4.26 s before and 3.79 s after including startup. Native timings are unknown.
+
+Eight corner integration cases passed initially. Radius 20 failed at pixel
+657 on both the unmodified release and this branch. Its independent oracle
+used circular coverage for every radius. Sampling the fourth-power curve
+directly for radii 16 through 200 fixed the failing full-frame comparison.
+
+The unchanged gate reports 145 findings, 139 baseline entries, six new
+and zero stale. TODO 1266 tracks the remaining arc traversal, text cache
+and compositor work. Native library and MCP checks await a self-hosted CLI.
+
+### 2026-12-14 — Production gate restored
+
+The arc rasterizer tracks the inner and outer boundaries monotonically.
+The four documented geometry walks visit rows, move each boundary at most
+once across the radius, and sample only the surviving band. Three tests
+compared all pixels against a full quadrant traversal.
+
+Text bucket lookup uses the runtime hash and array search. The four cache
+examples passed in 3.75 seconds, including collision repair and eviction.
+The previous collision search timed out after 35 seconds. The new test
+chooses a collision among 129 labels before rendering any glyphs.
+
+The compositor resolves a validated source address once per surface. The
+two scalar walks remain documented exceptions because the backend owns
+clipping and the source uses 64-bit words. Two store tests and a headless
+frame test verified the handle, length, row stride and placement. All six
+content registry cases passed across the focused runs. Three originally
+failed on both branches because the fixture assumed unclamped dimensions
+and invoked methods on optional widgets.
+
+The behavioral tests used the compiler-library interpreter. TODO 1266
+retains native verification and broader occlusion coverage. The occlusion
+suite exceeded the 40-second probe budget after its first case. Some of
+its layouts compute content sizes before minimum window clamping.
+
+## Gate acceptance record
+
+Astra reviewed the shared infrastructure scope and implementation at
+`f84b7529906fbf87cfef2a5609f24d9859cfb873`. Release verification remains in TODO 1266.
+The v2 policy returned `allowed_common_global` for this gate.
+
+The Linux x86_64 compiler-library interpreter ran
+`test/03_system/app/ui/feature/cpu_hotloop_gate_spec.spl` with SIMPLE_LIB=src.
+The runner SHA-256 was `a46ddd4379e5249e9c30e37046bcdb3cb5a9a61b44454b6bf66dd57fef1c458d`.
+The following scenario verdicts omit terminal colors and debug messages.
+
+```text
+CPU-lane hot-loop enforcement gate (design §6.1 / plan W2)
+  ✓ has a gate script
+  ✓ has a checked-in designated hot-path file set covering the real CPU hot paths
+  ✓ documents the four violation classes (LOOP / BYTE / SUBSTR / CHAIN)
+  ✓ documents the recursion blind spot instead of pretending coverage
+  ✓ supports a baseline ratchet with update, file-list and baseline overrides
+  ✓ reports machine-readable key=value status lines
+  ✓ keeps a content-keyed baseline (COUNT<TAB>CLASS<TAB>file<TAB>text, no line numbers)
+  ✓ flags a fresh unannotated per-element loop (LOOP)
+  ✓ flags an idiomatic .for_each/.map/.each escape chain (CHAIN)
+  ✓ flags a multi-line parenthesized loop condition (LOOP, colon on a later line)
+  ✓ keys each multi-line loop header distinctly instead of collapsing to `while (`
+  ✓ flags byte indexing when the [u8] declaration is in the same file (BYTE)
+  ✓ does not leak a [u8] name into another designated file
+  ✓ ignores prose inside triple-quoted docstrings while still flagging real loops after them
+  ✓ passes a clean fixture (loop annotated on its header + a loop-free fn)
+  ✓ exempts a loop annotated on its HEADER line (new=0)
+  ✓ does NOT exempt a loop when the annotation sits on the def line (new=1)
+  ✓ keeps counting a loop when prose or a string mentions the waiver
+  ✓ ratchets clean when a baselined loop moves and gains an inline comment (new=0)
+  ✓ ratchets clean on the real designated file set (baseline == current, new=0)
+
+20 examples, 0 failures
+```
+
+### 2026-12-14 — Occlusion verification follow-up
+
+The compositor enforces a 160 by 120 minimum window size. The old layouts
+requested smaller windows, sized the pixel store using the requested bounds
+and ignored attachment failures. The revised tests assert actual window
+bounds and successful attachment. A 340-pixel display accommodates two
+disjoint windows. The one-row shortfall includes the full shadow width.
+
+All ten scenarios in
+`test/01_unit/os/compositor/compositor_occlusion_spec.spl` passed as
+individual cases across four compiler-library interpreter workers with
+a 7200-second timeout. The comparisons covered eleven layouts including
+the empty desktop. Three additional focused runs verified the top client
+color with culling both enabled and disabled. Native renderer and MCP
+checks remain under TODO 1266.

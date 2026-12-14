@@ -1,0 +1,533 @@
+# reason: grouped configuration leases, generation counters, and precedence locks expose integer generations and secret flags
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Grouped Configuration Schema Runtime, 7-Layer Precedence, Authority Locks,
+# Single-Flight Lazy Acquisition & Cohort Leases (`std-structural`, L4).
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
+use std.common.sdn.encode.{sdn_encode_canonical, sdn_canonical_key_order}
+use std.common.structural.cid_types_v1.{
+    CidBundleV1, CidConfigGroupSchemaV1, CidConfigItemSchemaV1, CidValuePresenceV1,
+    cid_find_concept_v1, cid_presence_kind_name_v1, cid_presence_raw_v1
+}
+
+pub enum ConfigPrecedenceLayerV1:
+    BuiltinDefault
+    InstalledAppDefault
+    SystemPolicyDefault
+    UserProfile
+    WorkspaceProject
+    PermittedEnv
+    InvocationOverride
+
+pub enum ConfigMergePolicyV1:
+    ReplaceScalar
+    KeyedMapMerge
+    AppendUniqueList
+    RejectDuplicate
+
+pub enum ConfigGroupLoadStateV1:
+    Unloaded
+    Loading
+    Ready
+    Failed
+    Retired
+
+pub enum ConfigAcquireIntentV1:
+    ShouldLoad(generation: i64)
+    JoinInFlight(generation: i64)
+    AlreadyReady(generation: i64)
+    CachedFailure(reason: text)
+
+pub struct ConfigAuthorityLockV1:
+    item_id: text
+    has_locked_value: bool
+    locked_value: text
+    has_min: bool
+    min_int: i64
+    has_max: bool
+    max_int: i64
+    forbidden_sources: [text]
+    reason: text
+
+pub struct ConfigLayerInputV1:
+    layer: ConfigPrecedenceLayerV1
+    values: Dict<text, text>
+    duplicate_keys: [text]
+
+pub struct ConfigLayerTraceV1:
+    layer_name: text
+    raw_display: text
+    redacted: bool
+    selected: bool
+
+pub struct ConfigResolvedItemV1:
+    item_id: text
+    key: text
+    presence: CidValuePresenceV1
+    effective_value: text
+    effective_display: text
+    redacted: bool
+    winning_layer: text
+    pending_restart_value: text
+    layer_trace: [ConfigLayerTraceV1]
+
+pub struct ConfigGroupSnapshotV1:
+    group_id: text
+    generation: i64
+    state: ConfigGroupLoadStateV1
+    items: [ConfigResolvedItemV1]
+    source_digest: text
+    error_detail: text
+
+pub struct ConfigGroupLeaseV1:
+    group_id: text
+    generation: i64
+    lease_id: i64
+    released: bool
+
+pub struct ConfigGroupSlotV1:
+    group_id: text
+    pinned: bool
+    active_generation: i64
+    state: ConfigGroupLoadStateV1
+    waiter_count: i64
+    physical_load_count: i64
+    last_error: text
+    snapshots: [ConfigGroupSnapshotV1]
+    active_leases: [ConfigGroupLeaseV1]
+
+pub fn config_layer_name_v1(layer: ConfigPrecedenceLayerV1) -> text:
+    match layer:
+        case ConfigPrecedenceLayerV1.BuiltinDefault: "builtin_default"
+        case ConfigPrecedenceLayerV1.InstalledAppDefault: "installed_app_default"
+        case ConfigPrecedenceLayerV1.SystemPolicyDefault: "system_policy_default"
+        case ConfigPrecedenceLayerV1.UserProfile: "user_profile"
+        case ConfigPrecedenceLayerV1.WorkspaceProject: "workspace_project"
+        case ConfigPrecedenceLayerV1.PermittedEnv: "permitted_env"
+        case ConfigPrecedenceLayerV1.InvocationOverride: "invocation_override"
+
+pub fn config_layer_rank_v1(layer: ConfigPrecedenceLayerV1) -> i64:
+    match layer:
+        case ConfigPrecedenceLayerV1.BuiltinDefault: 1
+        case ConfigPrecedenceLayerV1.InstalledAppDefault: 2
+        case ConfigPrecedenceLayerV1.SystemPolicyDefault: 3
+        case ConfigPrecedenceLayerV1.UserProfile: 4
+        case ConfigPrecedenceLayerV1.WorkspaceProject: 5
+        case ConfigPrecedenceLayerV1.PermittedEnv: 6
+        case ConfigPrecedenceLayerV1.InvocationOverride: 7
+
+pub fn config_redact_display_v1(raw: text, secret_ref_only: bool) -> (text, bool):
+    if raw == "":
+        return ("", false)
+    if secret_ref_only or raw.starts_with("secret://"):
+        return ("[REDACTED:secret_ref]", true)
+    (raw, false)
+
+fn _parse_int_strict(raw: text) -> i64?:
+    if raw == "":
+        return None
+    var i: i64 = 0
+    val n = raw.byte_len()
+    var neg = false
+    if raw.byte_at(0) == 45:
+        if n == 1:
+            return None
+        neg = true
+        i = 1
+    var acc: i64 = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        if b < 48 or b > 57:
+            return None
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    if neg:
+        return Some(-acc)
+    Some(acc)
+
+fn _validate_item_value(
+    bundle: CidBundleV1,
+    item: CidConfigItemSchemaV1,
+    raw: text,
+    locks: [ConfigAuthorityLockV1],
+    layer_name: text
+) -> Result<bool, text>:
+    if raw == "" or raw == "null":
+        return Ok(true)
+    for lk in locks:
+        if lk.item_id == item.id:
+            if lk.forbidden_sources.contains(layer_name):
+                return Err("CONFIG_AUTHORITY_LOCK_VIOLATION:" + item.id + ":source=" + layer_name)
+            if lk.has_locked_value and raw != lk.locked_value:
+                return Err("CONFIG_AUTHORITY_LOCK_VIOLATION:" + item.id + ":locked=" + lk.locked_value)
+    match cid_find_concept_v1(bundle.cid, item.concept_id):
+        case None:
+            return Ok(true)
+        case Some(c):
+            if c.constraints.secret_ref_only and not raw.starts_with("secret://"):
+                return Err("CONFIG_SECRET_LITERAL_FORBIDDEN:" + item.id)
+            if c.constraints.special_tokens.contains(raw):
+                return Ok(true)
+            if c.constraints.type_name == "int" or c.constraints.type_name == "jobs_count":
+                match _parse_int_strict(raw):
+                    case None:
+                        return Err("CONFIG_INVALID_TYPE:" + item.id + ":expected=" + c.constraints.type_name + ",got=" + raw)
+                    case Some(v):
+                        if c.constraints.has_min and v < c.constraints.min_int:
+                            return Err("CONFIG_OUT_OF_RANGE:" + item.id + ":min=" + c.constraints.min_int.to_text())
+                        if c.constraints.has_max and v > c.constraints.max_int:
+                            return Err("CONFIG_OUT_OF_RANGE:" + item.id + ":max=" + c.constraints.max_int.to_text())
+                        for lk in locks:
+                            if lk.item_id == item.id:
+                                if lk.has_min and v < lk.min_int:
+                                    return Err("CONFIG_AUTHORITY_LOCK_VIOLATION:" + item.id + ":min=" + lk.min_int.to_text())
+                                if lk.has_max and v > lk.max_int:
+                                    return Err("CONFIG_AUTHORITY_LOCK_VIOLATION:" + item.id + ":max=" + lk.max_int.to_text())
+            elif c.constraints.allowed_values.len() > 0:
+                if not c.constraints.allowed_values.contains(raw):
+                    return Err("CONFIG_INVALID_ENUM:" + item.id + ":got=" + raw)
+    Ok(true)
+
+fn _find_group_schema(bundle: CidBundleV1, gid: text) -> CidConfigGroupSchemaV1?:
+    for g in bundle.config.groups:
+        if g.id == gid:
+            return Some(g)
+    None
+
+pub fn cid_resolve_group_layers_v1(
+    bundle: CidBundleV1,
+    group_id: text,
+    layers: [ConfigLayerInputV1],
+    locks: [ConfigAuthorityLockV1],
+    generation: i64,
+    previous_snapshot: ConfigGroupSnapshotV1?
+) -> Result<ConfigGroupSnapshotV1, [text]>:
+    val g = match _find_group_schema(bundle, group_id):
+        case Some(gs): gs
+        case None: return Err(["CONFIG_UNKNOWN_GROUP:" + group_id])
+    var errors: [text] = []
+    # Sort layers ascending by precedence rank so highest rank wins cleanly.
+    var ordered: [ConfigLayerInputV1] = []
+    var rank: i64 = 1
+    while rank <= 7:
+        for l in layers:
+            if config_layer_rank_v1(l.layer) == rank:
+                ordered.push(l)
+        rank = rank + 1
+    var resolved: [ConfigResolvedItemV1] = []
+    var digest_parts: [text] = [group_id, generation.to_text()]
+    for item in g.items:
+        var winning_raw = ""
+        var winning_layer = "builtin_default"
+        var winning_presence = CidValuePresenceV1.Omitted
+        match cid_find_concept_v1(bundle.cid, item.concept_id):
+            case Some(c):
+                winning_presence = c.default_presence
+                winning_raw = cid_presence_raw_v1(c.default_presence)
+            case None: pass
+        var list_acc: [text] = []
+        var trace: [ConfigLayerTraceV1] = []
+        for l in ordered:
+            val lname = config_layer_name_v1(l.layer)
+            if l.duplicate_keys.contains(item.key) and item.merge_rule == "reject_duplicate":
+                errors.push("CONFIG_DUPLICATE_KEY:" + item.id + ":layer=" + lname)
+                continue
+            if l.values.contains_key(item.key):
+                val raw_val = l.values[item.key]
+                match _validate_item_value(bundle, item, raw_val, locks, lname):
+                    case Err(e):
+                        errors.push(e)
+                    case Ok(_):
+                        if item.merge_rule == "append_unique_list":
+                            for part in raw_val.split(","):
+                                val clean = part.trim()
+                                if clean != "" and not list_acc.contains(clean):
+                                    list_acc.push(clean)
+                            winning_raw = list_acc.join(",")
+                        else:
+                            winning_raw = raw_val
+                        winning_layer = lname
+                        winning_presence = if raw_val == "null":
+                            CidValuePresenceV1.NullValue
+                        elif raw_val == "auto":
+                            CidValuePresenceV1.AutoValue
+                        elif raw_val == "0":
+                            CidValuePresenceV1.LiteralZero
+                        else:
+                            CidValuePresenceV1.LayerValue(layer: lname, raw: raw_val)
+                        val (disp, red) = config_redact_display_v1(raw_val, item.secret_ref_only)
+                        trace.push(ConfigLayerTraceV1(layer_name: lname, raw_display: disp, redacted: red, selected: false))
+        # Mark final winner in trace.
+        var final_trace: [ConfigLayerTraceV1] = []
+        for t in trace:
+            final_trace.push(ConfigLayerTraceV1(
+                layer_name: t.layer_name,
+                raw_display: t.raw_display,
+                redacted: t.redacted,
+                selected: t.layer_name == winning_layer
+            ))
+        var active_val = winning_raw
+        var pending_restart = ""
+        if g.reload_mode == "restart_required":
+            match previous_snapshot:
+                case Some(prev):
+                    for pi in prev.items:
+                        if pi.item_id == item.id and pi.effective_value != winning_raw:
+                            active_val = pi.effective_value
+                            pending_restart = winning_raw
+                case None: pass
+        val (eff_disp, eff_red) = config_redact_display_v1(active_val, item.secret_ref_only)
+        digest_parts.push(item.id + "=" + active_val)
+        resolved.push(ConfigResolvedItemV1(
+            item_id: item.id,
+            key: item.key,
+            presence: winning_presence,
+            effective_value: active_val,
+            effective_display: eff_disp,
+            redacted: eff_red,
+            winning_layer: winning_layer,
+            pending_restart_value: pending_restart,
+            layer_trace: final_trace
+        ))
+    if errors.len() > 0:
+        return Err(errors)
+    Ok(ConfigGroupSnapshotV1(
+        group_id: group_id,
+        generation: generation,
+        state: ConfigGroupLoadStateV1.Ready,
+        items: resolved,
+        source_digest: sha256_text(digest_parts.join("|")),
+        error_detail: ""
+    ))
+
+pub class CidConfigGroupRuntimeV1:
+    bundle: CidBundleV1
+    locks: [ConfigAuthorityLockV1]
+    slots: [ConfigGroupSlotV1]
+    next_lease_id: i64
+
+    static fn new(bundle: CidBundleV1, locks: [ConfigAuthorityLockV1]) -> CidConfigGroupRuntimeV1:
+        var slots: [ConfigGroupSlotV1] = []
+        for g in bundle.config.groups:
+            slots.push(ConfigGroupSlotV1(
+                group_id: g.id,
+                pinned: g.load_mode == "pinned" or g.load_mode == "eager",
+                active_generation: 0,
+                state: ConfigGroupLoadStateV1.Unloaded,
+                waiter_count: 0,
+                physical_load_count: 0,
+                last_error: "",
+                snapshots: [],
+                active_leases: []
+            ))
+        CidConfigGroupRuntimeV1(bundle: bundle, locks: locks, slots: slots, next_lease_id: 1)
+
+    fn _slot_index(group_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.slots.len():
+            if self.slots[i].group_id == group_id:
+                return i
+            i = i + 1
+        -1
+
+    me begin_acquire_group(group_id: text) -> ConfigAcquireIntentV1:
+        val idx = self._slot_index(group_id)
+        if idx < 0:
+            return ConfigAcquireIntentV1.CachedFailure(reason: "CONFIG_UNKNOWN_GROUP:" + group_id)
+        var slot = self.slots[idx]
+        match slot.state:
+            case ConfigGroupLoadStateV1.Ready:
+                return ConfigAcquireIntentV1.AlreadyReady(generation: slot.active_generation)
+            case ConfigGroupLoadStateV1.Loading:
+                slot.waiter_count = slot.waiter_count + 1
+                self.slots[idx] = slot
+                return ConfigAcquireIntentV1.JoinInFlight(generation: slot.active_generation)
+            case ConfigGroupLoadStateV1.Failed:
+                return ConfigAcquireIntentV1.CachedFailure(reason: slot.last_error)
+            case _:
+                val next_gen = slot.active_generation + 1
+                slot.active_generation = next_gen
+                slot.state = ConfigGroupLoadStateV1.Loading
+                slot.waiter_count = 1
+                slot.physical_load_count = slot.physical_load_count + 1
+                self.slots[idx] = slot
+                return ConfigAcquireIntentV1.ShouldLoad(generation: next_gen)
+
+    me retry_failed_group(group_id: text) -> ConfigAcquireIntentV1:
+        val idx = self._slot_index(group_id)
+        if idx < 0:
+            return ConfigAcquireIntentV1.CachedFailure(reason: "CONFIG_UNKNOWN_GROUP:" + group_id)
+        var slot = self.slots[idx]
+        slot.state = ConfigGroupLoadStateV1.Unloaded
+        slot.last_error = ""
+        self.slots[idx] = slot
+        self.begin_acquire_group(group_id)
+
+    me acquire_group_with_layers(group_id: text, layers: [ConfigLayerInputV1]) -> Result<ConfigGroupLeaseV1, [text]>:
+        val intent = self.begin_acquire_group(group_id)
+        val idx = self._slot_index(group_id)
+        match intent:
+            case ConfigAcquireIntentV1.CachedFailure(reason):
+                return Err([reason])
+            case ConfigAcquireIntentV1.AlreadyReady(gen):
+                return self._issue_lease(idx, gen)
+            case ConfigAcquireIntentV1.JoinInFlight(gen):
+                return self._issue_lease(idx, gen)
+            case ConfigAcquireIntentV1.ShouldLoad(gen):
+                match cid_resolve_group_layers_v1(self.bundle, group_id, layers, self.locks, gen, None):
+                    case Err(errs):
+                        var slot = self.slots[idx]
+                        slot.state = ConfigGroupLoadStateV1.Failed
+                        slot.last_error = errs.join(";")
+                        self.slots[idx] = slot
+                        return Err(errs)
+                    case Ok(snap):
+                        var slot = self.slots[idx]
+                        slot.state = ConfigGroupLoadStateV1.Ready
+                        slot.last_error = ""
+                        slot.snapshots.push(snap)
+                        self.slots[idx] = slot
+                        return self._issue_lease(idx, gen)
+
+    me _issue_lease(slot_idx: i64, gen: i64) -> Result<ConfigGroupLeaseV1, [text]>:
+        if slot_idx < 0:
+            return Err(["CONFIG_UNKNOWN_GROUP_IDX"])
+        var slot = self.slots[slot_idx]
+        val lease = ConfigGroupLeaseV1(
+            group_id: slot.group_id,
+            generation: gen,
+            lease_id: self.next_lease_id,
+            released: false
+        )
+        self.next_lease_id = self.next_lease_id + 1
+        slot.active_leases.push(lease)
+        self.slots[slot_idx] = slot
+        Ok(lease)
+
+    me release_lease(lease: ConfigGroupLeaseV1):
+        val idx = self._slot_index(lease.group_id)
+        if idx < 0:
+            return
+        var slot = self.slots[idx]
+        var remaining: [ConfigGroupLeaseV1] = []
+        for l in slot.active_leases:
+            if l.lease_id != lease.lease_id:
+                remaining.push(l)
+        slot.active_leases = remaining
+        # Reclaim Retired snapshots whose generation no longer has active leases.
+        var kept_snaps: [ConfigGroupSnapshotV1] = []
+        for s in slot.snapshots:
+            if s.generation == slot.active_generation:
+                kept_snaps.push(s)
+            else:
+                var in_use = false
+                for l in slot.active_leases:
+                    if l.generation == s.generation:
+                        in_use = true
+                if in_use:
+                    kept_snaps.push(s)
+        slot.snapshots = kept_snaps
+        self.slots[idx] = slot
+
+    me stage_reload_group(group_id: text, layers: [ConfigLayerInputV1]) -> Result<i64, [text]>:
+        val idx = self._slot_index(group_id)
+        if idx < 0:
+            return Err(["CONFIG_UNKNOWN_GROUP:" + group_id])
+        var slot = self.slots[idx]
+        val prev_snap = self.active_snapshot(group_id)
+        val cand_gen = slot.active_generation + 1
+        val next_snap = match cid_resolve_group_layers_v1(self.bundle, group_id, layers, self.locks, cand_gen, prev_snap):
+            case Err(errs):
+                # Keep previous Ready generation active!
+                return Err(errs)
+            case Ok(s): s
+        var updated_snaps: [ConfigGroupSnapshotV1] = []
+        for s in slot.snapshots:
+            var has_lease = false
+            for l in slot.active_leases:
+                if l.generation == s.generation:
+                    has_lease = true
+            if has_lease:
+                updated_snaps.push(ConfigGroupSnapshotV1(
+                    group_id: s.group_id,
+                    generation: s.generation,
+                    state: ConfigGroupLoadStateV1.Retired,
+                    items: s.items,
+                    source_digest: s.source_digest,
+                    error_detail: s.error_detail
+                ))
+        updated_snaps.push(next_snap)
+        slot.active_generation = cand_gen
+        slot.state = ConfigGroupLoadStateV1.Ready
+        slot.physical_load_count = slot.physical_load_count + 1
+        slot.snapshots = updated_snaps
+        self.slots[idx] = slot
+        Ok(cand_gen)
+
+    me evict_idle_unpinned_groups() -> i64:
+        var evicted: i64 = 0
+        var i: i64 = 0
+        while i < self.slots.len():
+            var slot = self.slots[i]
+            if not slot.pinned and slot.active_leases.len() == 0 and slot.state == ConfigGroupLoadStateV1.Ready:
+                slot.state = ConfigGroupLoadStateV1.Unloaded
+                slot.snapshots = []
+                self.slots[i] = slot
+                evicted = evicted + 1
+            i = i + 1
+        evicted
+
+    fn active_snapshot(group_id: text) -> ConfigGroupSnapshotV1?:
+        val idx = self._slot_index(group_id)
+        if idx < 0:
+            return None
+        val slot = self.slots[idx]
+        for s in slot.snapshots:
+            if s.generation == slot.active_generation:
+                return Some(s)
+        None
+
+    fn physical_load_count(group_id: text) -> i64:
+        val idx = self._slot_index(group_id)
+        if idx < 0:
+            return 0
+        self.slots[idx].physical_load_count
+
+    fn retained_snapshot_count(group_id: text) -> i64:
+        val idx = self._slot_index(group_id)
+        if idx < 0:
+            return 0
+        self.slots[idx].snapshots.len()
+
+    fn explain_item_sdn(group_id: text, item_id: text) -> text:
+        var root: Dict<text, SdnValue> = {}
+        root["schema"] = SdnValue.String("simple.config.explain/v1")
+        root["group_id"] = SdnValue.String(group_id)
+        root["item_id"] = SdnValue.String(item_id)
+        match self.active_snapshot(group_id):
+            case None:
+                root["loaded"] = SdnValue.Bool(false)
+                return sdn_encode_canonical(SdnValue.Dict(root))
+            case Some(snap):
+                root["loaded"] = SdnValue.Bool(true)
+                root["generation"] = SdnValue.Int(snap.generation)
+                for item in snap.items:
+                    if item.item_id == item_id:
+                        root["effective_display"] = SdnValue.String(item.effective_display)
+                        root["redacted"] = SdnValue.Bool(item.redacted)
+                        root["winning_layer"] = SdnValue.String(item.winning_layer)
+                        root["pending_restart"] = SdnValue.String(item.pending_restart_value)
+                        var trace_arr: [SdnValue] = []
+                        for t in item.layer_trace:
+                            var td: Dict<text, SdnValue> = {}
+                            td["layer"] = SdnValue.String(t.layer_name)
+                            td["value"] = SdnValue.String(t.raw_display)
+                            td["redacted"] = SdnValue.Bool(t.redacted)
+                            td["selected"] = SdnValue.Bool(t.selected)
+                            trace_arr.push(SdnValue.Dict(td))
+                        root["layers"] = SdnValue.Array(trace_arr)
+                return sdn_encode_canonical(SdnValue.Dict(root))

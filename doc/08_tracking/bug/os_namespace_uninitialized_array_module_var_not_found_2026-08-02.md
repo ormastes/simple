@@ -1,4 +1,6 @@
 # `os.*` module-level uninitialized array `var` is unresolvable
+
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
 ## Source-fixed in the seed 2026-11-06; verify on next seed deploy (re-confirmed 2026-11-25)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

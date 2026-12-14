@@ -49,3 +49,58 @@ dropping it silently.
 
 The spec is not marked pending: under the seed, a runtime `pending()` inside
 an `it` body counts as passed.
+
+## 2026-12-11: Linux aarch64 capture — a different defect, not a wall kill
+
+Host: Linux aarch64, 14 cores, load ~8-10. Producer: Rust seed
+(`bin/local/simple`, 63,760,408 bytes, Dec 5), `--mode=interpreter`.
+No fix was made; the spec stays RED.
+
+Two parts of the cause section above no longer hold at this tip:
+`parse_test_args` defaults `timeout` to 900 and accepts `--timeout=N`
+(`src/app/test_runner_new/test_runner_args.spl:52,444`).
+
+What the compile child does here, captured by running the runner's own command
+on the generated positive-fixture wrapper
+(`native-build --backend <b> --refresh-source-authority --entry-closure
+--entry <wrapper>/entry.spl --runtime-bundle core-c-bootstrap --threads 1`):
+
+```
+[jit-fallback] HIR lowering error: Unsupported feature: cannot infer field
+  type while lowering compile_portable_text_fragment_v1: struct 'ANY' field
+  'message' [in src/app/cli/native_build_main.spl]: whole module dropped to
+  the interpreter (expect ~100-1000x slowdown).
+[scv] decode progress=5000/51818 ... 50000/51818      (printed twice, ~6.5 min)
+error: per-file worker pool refused (hir_workers=1 mir_workers=0, need >= 2):
+  only 1 worker was requested (--threads / SIMPLE_NATIVE_BUILD_THREADS). No
+  fallback to the two-pass or in-process whole-program build; set
+  SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 for the explicit single-process build.
+```
+
+Exit 1 after 680 s (llvm) and 676 s (cranelift), the two run side by side.
+
+1. **Deterministic refusal.** `native_test_compile_threads("")` returns 1
+   (`src/app/test_runner/nogc_sync_mut/native_compile_contract.spl:135`), and
+   `run_test_file_native` passes `""` unless the run is explicit AOT
+   (`test_runner_execute.spl:1270`), so the compile child always gets
+   `--threads 1`. `native-build` refuses a 1-worker per-file pool
+   (`src/app/cli/file_worker_pool_refusal.spl:500`). The default of 1 is pinned
+   by `native_backend_contract_spec.spl:92` and
+   `native_compile_contract_compat_spec.spl:33`, so which side yields is an
+   owner decision. With `--threads 2` the same command is admitted
+   (`[file-worker] workers=2`) after about 11 minutes; whether it then
+   completes was not established.
+2. **The refusal arrives after ~11 minutes** because the seed cannot JIT
+   `native_build_main.spl` and interprets it. Typing the two `error.message`
+   reads in `compile_portable_text_fragment_v1`
+   (`src/compiler/80.driver/driver_aot_codegen_outputs.spl:50,56`) only moves
+   the demotion to the next site (`Cannot infer field type: struct
+   'GpuBackendKernelPlan' field 'accepted_kernel_count'`); that change was not
+   kept. `SIMPLE_JIT_STRICT=1` on a hello-world `native-build` reproduces the
+   demotion in ~22 s.
+3. **The spec cannot fit its own budget.** A default `simple test` gives the
+   spec child `--timeout 898`; the spec runs up to six native compiles. The
+   in-spec run was still inside its first LLVM compile 850 s after it started.
+
+The earlier report of 0/2 after 4m42s on this host was not reproduced: this
+run was ended by an outer 900 s cap before the spec printed a verdict.

@@ -209,19 +209,30 @@ fn find_project_root_hint(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn native_single_file_project_hint(source_path: &Path) -> Option<PathBuf> {
-    let normalized = if source_path.is_absolute() {
-        source_path.to_path_buf()
-    } else {
-        std::env::current_dir().ok()?.join(source_path)
+    single_file_hint_with_lookup(source_path, find_project_root_hint)
+}
+
+fn single_file_hint_with_lookup(source_path: &Path, lookup: impl Fn(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
+    // Compare resolved paths so parent traversal cannot escape TEMP and a
+    // Windows verbatim source path matches a conventional TEMP spelling.
+    // Generated sources may not yet exist, but their directory must.
+    let temp = std::env::temp_dir().canonicalize().ok()?;
+    let normalized = match source_path.canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let parent = std::env::current_dir().ok()?.join(source_path.parent()?);
+            parent.canonicalize().ok()?.join(source_path.file_name()?)
+        }
+        Err(_) => return None,
     };
-    if !normalized.starts_with(std::env::temp_dir()) {
+    if !normalized.starts_with(temp) {
         return None;
     }
-    if find_project_root_hint(source_path).is_some() {
+    if lookup(source_path).is_some() {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    find_project_root_hint(&cwd)
+    lookup(&cwd)
 }
 
 fn runtime_bundle_env_requests_removed_hosted() -> bool {
@@ -272,6 +283,35 @@ fn single_file_prefers_runtime_only(source_path: Option<&Path>, options: &crate:
         return true;
     }
     source_path.is_some()
+}
+
+/// A capsule root is a runtime selection, not a search hint. Resolve it
+/// before the legacy filter can prepend a locally built archive. Ordinary
+/// library directories without a capsule keep the search-path behavior.
+fn bind_single_file_runtime_capsule(options: &mut crate::linker::NativeBinaryOptions) -> Result<(), CompileError> {
+    if options.capsule.is_some() || options.shared || options.target != Target::host() || !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let Some(root) = std::env::var_os("SIMPLE_RUNTIME_PATH").filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    let root = PathBuf::from(root);
+    let nested = root.join("core-c-bootstrap");
+    let present = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(CompileError::Io(format!("SIMPLE_RUNTIME_PATH {}: {e}", path.display()))),
+    };
+    let dir = if root.ends_with("core-c-bootstrap") || present(&root.join("capsule.manifest"))? {
+        root
+    } else if present(&nested)? {
+        nested
+    } else {
+        return Ok(());
+    };
+    options.select_core_c_capsule(&dir).map_err(|error| {
+        CompileError::Codegen(format!("SIMPLE_RUNTIME_PATH {}: {error}", dir.display()))
+    })
 }
 
 fn filter_single_file_runtime_bundle(
@@ -749,6 +789,7 @@ impl CompilerPipeline {
             crate::optimizations::NativeOptimizationLevel::Standard,
             None,
             simple_common::target::TargetCpu::portable_artifact_default_for_arch(Target::host().arch),
+            None,
         )?;
 
         // 10. Wrap object code in SMF format. Generic functions are lowered
@@ -920,6 +961,7 @@ impl CompilerPipeline {
             crate::optimizations::NativeOptimizationLevel::Standard,
             None,
             simple_common::target::TargetCpu::portable_artifact_default_for_arch(target.arch),
+            None,
         )?;
 
         // 10. For WASM targets, link into a complete module; otherwise wrap in SMF
@@ -1045,6 +1087,7 @@ impl CompilerPipeline {
             options.opt_level,
             options.backend,
             options.cpu.clone(),
+            None,
         )?;
 
         // Build native binary
@@ -1152,8 +1195,15 @@ impl CompilerPipeline {
         }
 
         // Get options: the target decides the lowering ABI (todo 901).
-        let options = options.unwrap_or_else(|| NativeBinaryOptions::for_native_executable().output(output));
-        let options = filter_single_file_runtime_bundle(source_path, options);
+        let mut options = options.unwrap_or_else(|| NativeBinaryOptions::for_native_executable().output(output));
+        if source_path.is_some() {
+            bind_single_file_runtime_capsule(&mut options)?;
+        }
+        let options = if options.capsule.is_some() {
+            options
+        } else {
+            filter_single_file_runtime_bundle(source_path, options)
+        };
         let target = options.target;
 
         // Produce MIR.
@@ -1174,8 +1224,7 @@ impl CompilerPipeline {
                 .map_err(|e| crate::error::factory::hir_lowering_failed(&e))?;
             let (signed_word_lane, array_push_returns_header) = crate::mir::target_lowering_abi(&target);
             crate::mir::MirLowerer::new()
-                .with_signed_word_lane(signed_word_lane)
-                .with_array_push_returns_header(array_push_returns_header)
+                .with_native_array_abi(signed_word_lane, array_push_returns_header)
                 .with_refined_types(&hir.refined_types)
                 .with_type_registry(&hir.types)
                 .with_trait_infos(&hir.trait_infos)
@@ -1297,6 +1346,7 @@ impl CompilerPipeline {
             options.opt_level,
             options.backend,
             options.cpu.clone(),
+            options.capsule.as_deref(),
         )?;
 
         // Build native binary
@@ -1308,6 +1358,8 @@ impl CompilerPipeline {
             .shared(options.shared)
             .map(options.generate_map)
             .verbose(options.verbose);
+
+        builder.options.capsule = options.capsule.clone();
 
         // Add libraries
         for lib in &options.libraries {
@@ -1342,19 +1394,45 @@ mod tests {
         runtime_bundle_env_lock_for_tests as runtime_bundle_env_lock, single_file_prefers_runtime_only,
     };
     use crate::linker::NativeBinaryOptions;
-    use simple_common::target::{Target, TargetArch, TargetOS};
+    use simple_common::target::{LinkerFlavor, Target, TargetArch, TargetOS};
+
+    #[test]
+    fn single_file_hint_rejects_parent_escape_from_temp() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        if temp.parent().is_none() {
+            return; // The filesystem root contains every absolute path on this volume.
+        }
+        let escaped = std::env::temp_dir().join("..").join("outside-temp-probe.spl");
+        let hint = super::single_file_hint_with_lookup(&escaped, |path| (path != escaped).then(|| path.to_path_buf()));
+        assert!(hint.is_none(), "an external file cannot borrow the cwd project");
+    }
+
+    #[test]
+    fn single_file_hint_accepts_canonical_temp_parent_for_unwritten_source() {
+        let source = std::env::temp_dir().canonicalize().unwrap().join("unwritten-probe.spl");
+        let hint = super::single_file_hint_with_lookup(&source, |path| (path != source).then(|| path.to_path_buf()));
+        assert_eq!(hint, Some(std::env::current_dir().unwrap()));
+    }
 
     #[test]
     fn native_single_file_project_hint_only_applies_to_temp_sources() {
         let cwd_root = find_project_root_hint(&std::env::current_dir().expect("cwd")).expect("project root hint");
-        let temp_source = std::env::temp_dir().join("simple_native_probe_hint_test.spl");
+        let fixture = tempfile::tempdir().unwrap();
+        let temp_source = fixture.path().join("probe.spl");
         let external_source = std::env::current_dir().expect("cwd").join("outside-project.spl");
 
-        let temp_hint = native_single_file_project_hint(&temp_source);
+        // TEMP may itself be inside a project. Isolate only the external
+        // source lookup while leaving the cwd project discovery intact.
+        let temp_hint = super::single_file_hint_with_lookup(&temp_source, |path| {
+            find_project_root_hint(path).filter(|root| !path.starts_with(fixture.path()) || root.starts_with(fixture.path()))
+        });
         let external_hint = native_single_file_project_hint(&external_source);
 
         assert_eq!(temp_hint.as_deref(), Some(cwd_root.as_path()));
         assert!(external_hint.is_none());
+
+        std::fs::create_dir(fixture.path().join("src")).unwrap();
+        assert!(native_single_file_project_hint(&temp_source).is_none());
     }
 
     #[test]
@@ -1632,15 +1710,44 @@ mod tests {
         assert!(format!("{err}").contains("unsupported payload version"), "{err}");
     }
 
+    // Native parity tests run the result on this machine. MSYSTEM may
+    // select GNU tools even when Cargo built the runtime for MSVC.
+    fn parity_target(mut host: Target, build_abi: LinkerFlavor) -> Target {
+        if host.os == TargetOS::Windows && host.linker_flavor() != build_abi {
+            host.linker_flavor_hint = Some(build_abi);
+        }
+        host
+    }
+
+    #[test]
+    fn native_parity_targets_follow_windows_build_abi() {
+        for (ambient, built) in [
+            (LinkerFlavor::Gnu, LinkerFlavor::Msvc),
+            (LinkerFlavor::Msvc, LinkerFlavor::Gnu),
+        ] {
+            let windows = Target {
+                os: TargetOS::Windows,
+                linker_flavor_hint: Some(ambient),
+                ..Target::host()
+            };
+            assert_eq!(parity_target(windows, built).linker_flavor(), built);
+            assert_eq!(parity_target(windows, ambient), windows);
+        }
+    }
+
     /// Build `source` as a standalone native binary, run it, return stdout.
     fn native_stdout(source: &str) -> String {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("parity.spl");
         let bin = dir.path().join("parity.bin");
         std::fs::write(&src, source).unwrap();
+        let build_abi = if cfg!(target_env = "gnu") { LinkerFlavor::Gnu } else { LinkerFlavor::Msvc };
+        let target = parity_target(Target::host(), build_abi);
+        let options = NativeBinaryOptions::for_native_executable().output(&bin);
+        let options = if target == options.target { options } else { options.target(target) };
         crate::CompilerPipeline::new()
             .unwrap()
-            .compile_file_to_native_binary(&src, &bin, None)
+            .compile_file_to_native_binary(&src, &bin, Some(options))
             .expect("native build");
         let out = std::process::Command::new(&bin).output().expect("run native binary");
         assert!(out.status.success(), "native binary failed: {:?}", out);

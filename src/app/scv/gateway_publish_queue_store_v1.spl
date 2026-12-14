@@ -1,0 +1,113 @@
+# Durable local queue owner. No external provider calls under the SJ writer.
+use app.scv.db.local_store.{db_store_read, db_store_commit_strict, db_store_commit_strict_guarded}
+use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
+use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2,
+    ScvGatewayGithubPublishRequestV2, scv_gateway_github_publish_outbox_identity_v2}
+use app.scv.gateway_publish_queue_v1.*
+use std.common.crypto.sha256.{sha256_text}
+
+val QUEUE_CHANNEL_V1 = "gateway-publish-work"
+
+pub struct ScvGatewayPublishQueueViewV1:
+    head: text
+    queue: ScvGatewayPublishQueueV1
+
+pub struct ScvGatewayPublishQueueClaimViewV1:
+    head: text
+    job: ScvGatewayPublishQueueJobV1?
+
+pub fn scv_gateway_queue_store_open_v1(root: text) -> Result<ScvGatewayPublishQueueViewV1, text>:
+    val stored = db_store_read(root, QUEUE_CHANNEL_V1)
+    if stored.code == "empty":
+        return Ok(ScvGatewayPublishQueueViewV1(head: stored.head, queue: scv_gateway_queue_empty_v1()))
+    if stored.code != "ok": return Err(stored.code)
+    Ok(ScvGatewayPublishQueueViewV1(head: stored.head, queue: scv_gateway_queue_decode_v1(stored.state)?))
+
+fn _queue_store_commit_v1(root: text, expected_head: text,
+        queue: ScvGatewayPublishQueueV1) -> Result<ScvGatewayPublishQueueViewV1, text>:
+    val encoded = scv_gateway_queue_encode_v1(queue)?
+    # The strict current-head test occurs under the SJ lease. In particular,
+    # two identical claim computations must not both receive dispatch rights
+    # through the generic store's exact-transaction replay path.
+    val committed = db_store_commit_strict(root, expected_head, sha256_text(encoded), encoded, QUEUE_CHANNEL_V1)
+    if committed.code != "ok": return Err(committed.code)
+    Ok(ScvGatewayPublishQueueViewV1(head: committed.head, queue: queue))
+
+# The authorized immutable outbox is checked by the existing gateway owner
+# before any queue acknowledgement. A worker cannot submit arbitrary jobs.
+@allow(primitive_api)  # owner-supplied epoch seconds validated before durable admission
+pub fn scv_gateway_queue_store_enqueue_v1(policy: ScvGatewayGithubPublishPolicyV2,
+        scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
+        content_sha256: text, expected_head: text, now: i64) -> Result<ScvGatewayPublishQueueViewV1, text>:
+    val prepared = scv_gateway_github_publish_outbox_identity_v2(policy, scope, request, content_sha256)?
+    val view = scv_gateway_queue_store_open_v1(policy.source_root)?
+    if view.head != expected_head: return Err("SCVDB_STORE_HEAD_ADVANCED")
+    val next = scv_gateway_queue_enqueue_v1(view.queue, prepared, now)?
+    _queue_store_commit_v1(policy.source_root, expected_head, next)
+
+# Dispatch may happen only after this committed lease is returned.
+@allow(primitive_api)  # durable scheduler receives bounded TTL, epoch seconds and repository capacity
+pub fn scv_gateway_queue_store_claim_v1(root: text, expected_head: text, now: i64,
+        ttl: i64, owner: text, repository_limit: i64) -> Result<ScvGatewayPublishQueueClaimViewV1, text>:
+    scv_gateway_queue_store_claim_scoped_v1(root, expected_head, now, ttl, owner, repository_limit, \repository, principal: true)
+
+@allow(primitive_api)  # host-owned eligibility and bounded lease policy
+pub fn scv_gateway_queue_store_claim_scoped_v1(root: text, expected_head: text, now: i64,
+        ttl: i64, owner: text, repository_limit: i64, eligible: fn(text, text) -> bool) -> Result<ScvGatewayPublishQueueClaimViewV1, text>:
+    val view = scv_gateway_queue_store_open_v1(root)?
+    if view.head != expected_head: return Err("SCVDB_STORE_HEAD_ADVANCED")
+    val claimed = scv_gateway_queue_claim_scoped_v1(view.queue, now, ttl, owner, repository_limit, eligible)?
+    if claimed.job.is_none():
+        val before = scv_gateway_queue_encode_v1(view.queue)?
+        val after = scv_gateway_queue_encode_v1(claimed.queue)?
+        if before == after:
+            # Idle polling grants no dispatch authority and need not fsync an
+            # unchanged generation. Expired-lease transitions still commit.
+            return Ok(ScvGatewayPublishQueueClaimViewV1(head: view.head, job: None))
+    val committed = _queue_store_commit_v1(root, expected_head, claimed.queue)?
+    Ok(ScvGatewayPublishQueueClaimViewV1(head: committed.head, job: claimed.job))
+
+@allow(primitive_api)  # durable completion receives fence, explicit clock and bounded retry delay
+pub fn scv_gateway_queue_store_finish_v1(root: text, expected_head: text, key: text,
+        owner: text, fence: i64, clock: fn() -> i64, outcome: text, observed_oid: text,
+        observation_digest: text, retry_delay: i64) -> Result<ScvGatewayPublishQueueViewV1, text>:
+    val view = scv_gateway_queue_store_open_v1(root)?
+    if view.head != expected_head: return Err("SCVDB_STORE_HEAD_ADVANCED")
+    val now = clock()
+    val next = scv_gateway_queue_finish_v1(view.queue, key, owner, fence, now, outcome,
+        observed_oid, observation_digest, retry_delay)?
+    var deadline: i64 = 0
+    for job in view.queue.jobs:
+        if job.key == key: deadline = job.lease_until
+    val lease_deadline = deadline
+    val encoded = scv_gateway_queue_encode_v1(next)?
+    val committed = db_store_commit_strict_guarded(root, expected_head, sha256_text(encoded),
+        encoded, QUEUE_CHANNEL_V1, \:
+            val current = clock()
+            current >= now and current < lease_deadline)
+    if committed.code == "SCVDB_STORE_PUBLICATION_GUARD": return Err("SCV_GHQ_STALE_LEASE")
+    if committed.code != "ok": return Err(committed.code)
+    Ok(ScvGatewayPublishQueueViewV1(head: committed.head, queue: next))
+
+export ScvGatewayPublishQueueViewV1, ScvGatewayPublishQueueClaimViewV1
+export scv_gateway_queue_store_open_v1, scv_gateway_queue_store_enqueue_v1
+export scv_gateway_queue_store_claim_v1, scv_gateway_queue_store_finish_v1
+
+
+# Network admission callbacks use the current durable job, never the caller's
+# old snapshot. A missing/corrupt store or expired clock denies dispatch.
+@allow(primitive_api)
+pub fn scv_gateway_queue_store_lease_current_v1(root: text, key: text, owner: text,
+        fence: i64, kind: text, now: i64) -> bool:
+    val view = match scv_gateway_queue_store_open_v1(root):
+        case Ok(value): value
+        case Err(_): return false
+    for job in view.queue.jobs:
+        if job.key == key:
+            return (kind == "lease_publish" or kind == "lease_reconcile") and job.state == kind and
+                job.lease_owner == owner and job.fence == fence and now >= job.lease_started and now < job.lease_until
+    false
+
+export scv_gateway_queue_store_lease_current_v1
+
+export scv_gateway_queue_store_claim_scoped_v1

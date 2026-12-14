@@ -86,7 +86,7 @@ fn integer_ordering(left: &Value, right: &Value) -> Option<Ordering> {
 }
 
 /// Apply modulo-2^width wrap to a u64 result and produce `Value::UInt`.
-fn wrap_uint(value: u64, width: u8) -> Value {
+pub(in crate::interpreter) fn wrap_uint(value: u64, width: u8) -> Value {
     let masked = match width {
         8 => (value as u8) as u64,
         16 => (value as u16) as u64,
@@ -202,6 +202,7 @@ pub(crate) fn static_int_width(expr: &Expr, env: &Env) -> StaticIntWidth {
                 | BinOp::Mul
                 | BinOp::Div
                 | BinOp::Mod
+                | BinOp::Pow
                 | BinOp::BitAnd
                 | BinOp::BitOr
                 | BinOp::BitXor,
@@ -360,7 +361,7 @@ fn try_dunder_unaryop(
 /// (interp_u64_above_i64_max_signed_compare_and_print_2026-11-03). Compare
 /// the bit patterns for exactly that shape, as the compiled lanes do; every
 /// other pair keeps `Value` equality.
-fn uint64_word_eq(left: &Value, right: &Value) -> Option<bool> {
+pub(crate) fn uint64_word_eq(left: &Value, right: &Value) -> Option<bool> {
     match (left, right) {
         (Value::UInt { value, width: 64 }, Value::Int(i)) | (Value::Int(i), Value::UInt { value, width: 64 })
             if *i < 0 =>
@@ -369,6 +370,20 @@ fn uint64_word_eq(left: &Value, right: &Value) -> Option<bool> {
         }
         _ => None,
     }
+}
+
+/// Mixed int/float `==` / `!=` promotes numerically exactly like `<` / `<=` /
+/// `>` / `>=` (`float_kind` + `as_float`, widening `f32` exactly to `f64`), so
+/// `Int(-5) == Float(-5.0)` and `UInt(1 << 63) == Float(9223372036854775808.0)`
+/// hold. Returns `None` unless at least one side is a float and BOTH sides are
+/// numeric scalars (`Int`, `UInt`, `Float`, `Float32`); bool/text/option
+/// equality is left to `Value` equality.
+pub(crate) fn numeric_float_equality(left: &Value, right: &Value) -> Option<bool> {
+    let is_numeric = |v: &Value| matches!(v, Value::Int(_) | Value::UInt { .. } | Value::Float(_) | Value::Float32(_));
+    if !is_numeric(left) || !is_numeric(right) || float_kind(left, right).is_none() {
+        return None;
+    }
+    Some(left.as_float().ok()? == right.as_float().ok()?)
 }
 
 /// Ordering for comparisons where at least one side is an UNSIGNED integer
@@ -473,6 +488,9 @@ pub(super) fn eval_op_expr(
             // Handle suspension boolean operators specially (lazy evaluation with await)
             // and~ : evaluate left, if truthy then await right and return logical AND
             // or~  : evaluate left, if truthy return true, else await right and return result
+            // Operands a special form already evaluated and then fell through
+            // (a `>>`/`<<` that is not a composition): never evaluated twice.
+            let mut pre_evaluated: Option<(Value, Value)> = None;
             match op {
                 BinOp::AndSuspend => {
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
@@ -533,38 +551,48 @@ pub(super) fn eval_op_expr(
                     let right_val = evaluate_expr(right, env, functions, classes, enums, impl_methods)?;
                     return Ok(Some(Value::Bool(is_condition_present(right, &right_val))));
                 }
-                BinOp::ShiftRight | BinOp::Compose => {
-                    // Compose operator: f >> g → \__c0: g(f(__c0))
-                    // Creates a lambda that chains the two functions
+                BinOp::ShiftRight | BinOp::ShiftLeft | BinOp::Compose => {
+                    // Compose operators: f >> g → \__c0..: g(f(__c0..)),
+                    // f << g → \__c0..: f(g(__c0..)). The lambda takes what the
+                    // inner function takes (todo 1126).
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
                     let right_val = evaluate_expr(right, env, functions, classes, enums, impl_methods)?;
-                    let is_func = |v: &Value| {
-                        matches!(
-                            v,
-                            Value::Function { .. } | Value::Lambda { .. } | Value::NativeFunction(_)
-                        )
+                    let arity = |v: &Value| match v {
+                        Value::Function { def, .. } => Some(def.params.len()),
+                        Value::Lambda { params, .. } => Some(params.len()),
+                        Value::NativeFunction(_) => Some(1),
+                        _ => None,
                     };
-                    if is_func(&left_val) && is_func(&right_val) {
-                        // Build AST body: __compose_g(__compose_f(__c0))
-                        let param_ident = Expr::Identifier("__c0".to_string());
+                    if let (Some(left_arity), Some(right_arity)) = (arity(&left_val), arity(&right_val)) {
+                        let backward = matches!(op, BinOp::ShiftLeft);
+                        let (inner, outer, inner_arity) = if backward {
+                            ("__compose_g", "__compose_f", right_arity)
+                        } else {
+                            ("__compose_f", "__compose_g", left_arity)
+                        };
+                        let params: Vec<String> = (0..inner_arity.max(1)).map(|i| format!("__c{i}")).collect();
                         let inner_call = Expr::Call {
-                            callee: Box::new(Expr::Identifier("__compose_f".to_string())),
-                            args: vec![simple_parser::ast::Argument::new(None, param_ident)],
+                            callee: Box::new(Expr::Identifier(inner.to_string())),
+                            args: params
+                                .iter()
+                                .map(|p| simple_parser::ast::Argument::new(None, Expr::Identifier(p.clone())))
+                                .collect(),
                         };
                         let outer_call = Expr::Call {
-                            callee: Box::new(Expr::Identifier("__compose_g".to_string())),
+                            callee: Box::new(Expr::Identifier(outer.to_string())),
                             args: vec![simple_parser::ast::Argument::new(None, inner_call)],
                         };
                         let mut captured_env: Env = Env::new();
                         captured_env.insert("__compose_f".to_string(), left_val);
                         captured_env.insert("__compose_g".to_string(), right_val);
                         return Ok(Some(Value::Lambda {
-                            params: vec!["__c0".to_string()],
+                            params,
                             body: Box::new(outer_call),
                             env: Arc::new(captured_env),
                         }));
                     }
-                    // Fall through to integer shift-right for non-function operands
+                    // Fall through to the integer shift for non-function operands
+                    pre_evaluated = Some((left_val, right_val));
                 }
                 BinOp::PipeForward => {
                     // Pipe forward: x |> f → f(x), x |> f(a) → f(x, a)
@@ -697,8 +725,56 @@ pub(super) fn eval_op_expr(
                 _ => {} // Fall through to normal handling
             }
 
-            let mut left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
-            let mut right_val = evaluate_expr(right, env, functions, classes, enums, impl_methods)?;
+            let (mut left_val, mut right_val) = match pre_evaluated {
+                Some(values) => values,
+                None if !matches!(left.as_ref(), Expr::Float(_)) && !matches!(right.as_ref(), Expr::Float(_)) => (
+                    evaluate_expr(left, env, functions, classes, enums, impl_methods)?,
+                    evaluate_expr(right, env, functions, classes, enums, impl_methods)?,
+                ),
+                None => {
+                    // An untyped float literal beside an `f32` operand takes the
+                    // `f32` width, matching HIR literal typing on the JIT/native
+                    // lanes (`acc: f32 = acc + 0.05`). An explicit `0.05f64`
+                    // stays `Expr::TypedFloat` and still widens to `f64`.
+                    let f32_expected = || Some(simple_parser::ast::Type::Simple("f32".to_string()));
+                    let expected_f32 = matches!(
+                        crate::interpreter::current_expected_target_type(),
+                        Some(simple_parser::ast::Type::Simple(ref n)) if n == "f32"
+                    );
+                    let static_f32 = |e: &Expr| match e {
+                        Expr::TypedFloat(_, simple_parser::token::NumericSuffix::F32) => true,
+                        Expr::Cast { target_type, .. } => {
+                            matches!(target_type, simple_parser::ast::Type::Simple(n) if n == "f32")
+                        }
+                        Expr::Identifier(name) => {
+                            env.is_declared_f32(name) || matches!(env.get(name), Some(Value::Float32(_)))
+                        }
+                        _ => false,
+                    };
+                    let left_is_f32 = static_f32(left);
+                    let left_val = if matches!(left.as_ref(), Expr::Float(_)) && (expected_f32 || static_f32(right)) {
+                        let _g = crate::interpreter::push_expected_target_type(f32_expected());
+                        evaluate_expr(left, env, functions, classes, enums, impl_methods)?
+                    } else {
+                        evaluate_expr(left, env, functions, classes, enums, impl_methods)?
+                    };
+                    let left_now_f32 = left_is_f32 || matches!(left_val, Value::Float32(_));
+                    let right_val = if matches!(right.as_ref(), Expr::Float(_)) && (expected_f32 || left_now_f32) {
+                        let _g = crate::interpreter::push_expected_target_type(f32_expected());
+                        evaluate_expr(right, env, functions, classes, enums, impl_methods)?
+                    } else {
+                        evaluate_expr(right, env, functions, classes, enums, impl_methods)?
+                    };
+                    (left_val, right_val)
+                }
+            };
+            if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                if let Some(equal) = crate::interpreter::numeric_array::indexed_integer_equality(
+                    (left, &left_val), (right, &right_val), env, functions, classes,
+                ) {
+                    return Ok(Some(Value::Bool(if *op == BinOp::Eq { equal } else { !equal })));
+                }
+            }
             // Cross-unit / unit-vs-bare-scalar deny (mirrors the pure-Simple matrix in
             // `compiler/30.types/units/unit_ops.spl`, code SPL-UNIT-002). Only
             // `unit`/numeric-`newtype` record classes take part; ordinary classes and
@@ -1296,9 +1372,7 @@ pub(super) fn eval_op_expr(
                         // nil/`Option::None` check above bridges absence.
                         // Unwrapping only here (not before `__eq__`) keeps a
                         // user enum's operator overload seeing the enum itself.
-                        Ok(Value::Bool(
-                            left_val.unwrap_option_payload() == right_val.unwrap_option_payload(),
-                        ))
+                        Ok(Value::Bool(left_val.nullable_eq(&right_val)))
                     }
                 }
                 BinOp::NotEq => {
@@ -1320,9 +1394,7 @@ pub(super) fn eval_op_expr(
                         result
                     } else {
                         // See BinOp::Eq above: also bridge Some(payload) vs payload.
-                        Ok(Value::Bool(
-                            left_val.unwrap_option_payload() != right_val.unwrap_option_payload(),
-                        ))
+                        Ok(Value::Bool(!left_val.nullable_eq(&right_val)))
                     }
                 }
                 // NOTE: `unsigned_ordering` (defined below) must be consulted
@@ -1528,8 +1600,10 @@ pub(super) fn eval_op_expr(
                                 "invalid operation: negative exponent not supported for integers",
                                 ctx,
                             ))
+                        } else if let Some(width) = uint_arith_wrap_width(&left_val, &right_val) {
+                            Ok(wrap_uint((base as u64).wrapping_pow(exp as u32), width))
                         } else {
-                            Ok(Value::Int(base.pow(exp as u32)))
+                            Ok(Value::Int(base.wrapping_pow(exp as u32)))
                         }
                     }
                 }
@@ -1587,7 +1661,23 @@ pub(super) fn eval_op_expr(
                     // Membership test: check if left is in right (array, tuple, dict, or string)
                     let negate = matches!(op, BinOp::NotIn);
                     let result = match right_val {
-                        Value::Array(arr) => Ok(Value::Bool(arr.contains(&left_val) ^ negate)),
+                        Value::Array(arr) => {
+                            let found = if !arr.is_empty() && matches!(left_val, Value::Int(_) | Value::UInt { .. }) {
+                                use crate::interpreter::numeric_array::{float_integer_eq, static_kind, NumericKind};
+                                let typed_lookup = static_kind(right, env, functions, classes)
+                                    .and_then(|kind| kind.float_element())
+                                    .is_some()
+                                    && static_kind(left, env, functions, classes) == Some(NumericKind::INTEGER);
+                                if typed_lookup {
+                                    arr.iter().any(|item| float_integer_eq(item, &left_val) == Some(true))
+                                } else {
+                                    arr.contains(&left_val)
+                                }
+                            } else {
+                                arr.contains(&left_val)
+                            };
+                            Ok(Value::Bool(found ^ negate))
+                        }
                         Value::Tuple(tup) => Ok(Value::Bool(tup.contains(&left_val) ^ negate)),
                         Value::Dict(dict) => {
                             let key = left_val.to_key_string();

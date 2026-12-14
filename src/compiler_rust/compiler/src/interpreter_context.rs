@@ -10,9 +10,9 @@ use simple_parser::ast::{Argument, ClassDef, Expr, FunctionDef};
 use std::collections::HashMap;
 
 // Import parent interpreter types and functions
-use super::interpreter_helpers::try_method_missing;
+use super::interpreter_helpers::{find_and_exec_method, try_method_missing};
 use super::interpreter_method::find_and_exec_method_with_self;
-use super::{evaluate_expr, Enums, ImplMethods, CONTEXT_OBJECT};
+use super::{call_callable_field, evaluate_expr, Enums, ImplMethods, CONTEXT_OBJECT};
 
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 pub(super) fn dispatch_context_method(
@@ -56,25 +56,67 @@ pub(super) fn dispatch_context_method(
         )? {
             return Ok(result);
         }
-        // E3009 - Method Not Found
-        let ctx = ErrorContext::new()
-            .with_code(codes::METHOD_NOT_FOUND)
-            .with_help("check that the method is defined for this context type")
-            .with_note("ensure the method name is spelled correctly");
-        return Err(CompileError::semantic_with_context(
-            format!("context object has no method `{}`", method),
-            ctx,
-        ));
+    } else if let Value::ClassInstance(instance) = ctx {
+        // Reference-identity `class` instances mutate behind a shared RwLock:
+        // bind `self` to the ClassInstance itself (the single-key `{"self": value}`
+        // convention honoured by `exec_function_inner`), so `self.field` reads and
+        // `me` writes keep reference semantics instead of wrapping the instance in
+        // a fresh `Value::Object`.
+        let class_name = instance.class();
+        let self_fields = Arc::new(HashMap::from([("self".to_string(), ctx.clone())]));
+        if let Some(result) = find_and_exec_method(
+            method,
+            args,
+            class_name,
+            &self_fields,
+            env,
+            functions,
+            classes,
+            enums,
+            impl_methods,
+        )? {
+            return Ok(result);
+        }
+        if let Some(field_value) = instance.field(method) {
+            if let Some(result) =
+                call_callable_field(&field_value, args, env, functions, classes, enums, impl_methods)?
+            {
+                return Ok(result);
+            }
+        }
+        if let Some(result) = try_method_missing(
+            method,
+            args,
+            class_name,
+            &self_fields,
+            env,
+            functions,
+            classes,
+            enums,
+            impl_methods,
+        )? {
+            return Ok(result);
+        }
+    } else {
+        let recv_expr = value_to_expr(ctx)?;
+        let method_call = Expr::MethodCall {
+            receiver: Box::new(recv_expr),
+            method: method.to_string(),
+            args: args.to_vec(),
+            generic_args: vec![],
+        };
+        return evaluate_expr(&method_call, env, functions, classes, enums, impl_methods);
     }
 
-    let recv_expr = value_to_expr(ctx)?;
-    let method_call = Expr::MethodCall {
-        receiver: Box::new(recv_expr),
-        method: method.to_string(),
-        args: args.to_vec(),
-        generic_args: vec![],
-    };
-    evaluate_expr(&method_call, env, functions, classes, enums, impl_methods)
+    // E3009 - Method Not Found
+    let err_ctx = ErrorContext::new()
+        .with_code(codes::METHOD_NOT_FOUND)
+        .with_help("check that the method is defined for this context type")
+        .with_note("ensure the method name is spelled correctly");
+    Err(CompileError::semantic_with_context(
+        format!("context object has no method `{}`", method),
+        err_ctx,
+    ))
 }
 
 fn value_to_expr(val: &Value) -> Result<Expr, CompileError> {

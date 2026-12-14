@@ -71,16 +71,15 @@ use std.common.crypto.sha256.{sha256_text, sha256_runtime_fallback_used}
 use std.common.encoding.utf8.{text_byte_len}
 use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_publish_noreplace, file_atomic_write, file_atomic_write_status,
     file_atomic_write_last_error_code, file_atomic_write_error_text}
-use std.nogc_sync_mut.io_runtime.{file_exists, file_read_nullable}
-use std.nogc_sync_mut.io.time_ops.{current_time_ms, sleep_ms}
+use std.io_runtime.{file_exists, file_read_nullable}
+use std.nogc_async_mut.io.time_ops.{current_time_ms, sleep_ms}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io.disk_admission.{disk_publish_admitted}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_mark_used, disk_bound_build_epoch_secs}
 use compiler.driver.cache.gc.disk_cache_bound_v1.{disk_cache_admit_v1, disk_cache_source_record_v1}
 use compiler.driver.cache.metadata.cache_limits.{cache_retention_limits_load_hir_v1}
 use compiler.driver.driver_worker_surface_closure_v1.{worker_surface_claim_allowed_v1, worker_surface_counters_v1}
-use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
-use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote, transient_array_scope_state_v1}
 use compiler.driver.driver_parse_shard_hash.{driver_parse_shard_hash}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal, hir_shard_recovery_complete, hir_shard_recovery_block, hir_shard_recovery_blocked, hir_shard_claim_reason_v1, HIR_SHARD_CLAIM_LEDGER_BLOCKED_V1}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_inventory, hir_shard_recovery_inventory_mismatch_v1}
@@ -665,7 +664,18 @@ fn hir_cache_has(key: text, parser_binding: text = "", library_mode: text = "") 
 var _hir_cache_last_parser_objectless: bool = false
 fn hir_cache_last_parser_objectless() -> bool: _hir_cache_last_parser_objectless
 var _hir_cache_interface_only_bodies_dropped: i64 = 0
-# Function bodies dropped by interface-only loads in this process.
+# The aggregate also counts freshly lowered modules. Keep decoded hits
+# separate so a successful cold build cannot mask a failed cache projection.
+var _hir_decoded_bodies_dropped: i64 = 0
+var _hir_decoded_row_misses: i64 = 0
+
+fn hir_cache_decoded_bodies_dropped_v1() -> i64: _hir_decoded_bodies_dropped
+fn hir_cache_decoded_row_misses_v1() -> i64: _hir_decoded_row_misses
+
+fn hir_cache_decoded_projection_summary_v1() -> text:
+    "decoded_bodies_dropped={_hir_decoded_bodies_dropped} decoded_row_misses={_hir_decoded_row_misses}"
+
+# Function bodies dropped by all interface-only projections in this process.
 fn hir_cache_interface_only_bodies_dropped_v1() -> i64: _hir_cache_interface_only_bodies_dropped
 fn hir_cache_note_interface_only_bodies_dropped_v1(count: i64):
     if count > 0:
@@ -715,6 +725,20 @@ fn hir_cache_rebased_hits_v1() -> i64: _hir_cache_rebased_hits
 fn _hir_cache_rebase_root_ok_v1(root: text) -> bool:
     root.starts_with("/") and root != "/" and root.ends_with("/")
 
+fn _hir_cache_snapshot_prefix_v1(path: text, rel: text) -> text:
+    # Interpreted and native substring offsets can use different units.
+    # Accept only a split that reconstructs the original path exactly.
+    val prefix = path.substring(0, path.byte_len() - rel.byte_len())
+    if prefix + rel == path: return prefix
+    var chars = 0
+    var offset = 0
+    val end_byte = path.byte_len() - rel.byte_len()
+    while offset < end_byte:
+        val b = path.byte_at(offset)
+        if b < 128 or b >= 192: chars = chars + 1
+        offset = offset + 1
+    path.substring(0, chars)
+
 fn hir_cache_snapshot_root_rebind_v1(blob: text, source_path: text) -> [text]:
     if source_path == "" or source_path.contains("\\"): return []
     val header_end = blob.index_of("\n")
@@ -728,8 +752,8 @@ fn hir_cache_snapshot_root_rebind_v1(blob: text, source_path: text) -> [text]:
     val rel = module_source_relative_path(source_path)
     if rel == "" or module_source_relative_path(stored) != rel: return []
     if not stored.ends_with(rel) or not source_path.ends_with(rel): return []
-    val old_root = stored.substring(0, stored.len() - rel.len())
-    val new_root = source_path.substring(0, source_path.len() - rel.len())
+    val old_root = _hir_cache_snapshot_prefix_v1(stored, rel)
+    val new_root = _hir_cache_snapshot_prefix_v1(source_path, rel)
     # An empty old root would match every line; a relative one (`../x/`) or
     # `/` could prefix ordinary text values. Only absolute, non-root snapshot
     # roots rebase; re-joining proves the split.
@@ -886,7 +910,11 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
         # Still inside the decode scope: only the projection is promoted by
         # the caller, every dropped body is freed at scope end.
         val (projected, stripped) = hir_module_interface_only_v1(decoded.unwrap(), keep_forwarders)
-        _hir_cache_interface_only_bodies_dropped = _hir_cache_interface_only_bodies_dropped + stripped
+        if stripped < 0:
+            _hir_decoded_row_misses = _hir_decoded_row_misses + 1
+        else:
+            _hir_decoded_bodies_dropped = _hir_decoded_bodies_dropped + stripped
+            hir_cache_note_interface_only_bodies_dropped_v1(stripped)
         # MIR shard arm only (the per-file unit arm has other readers): drop
         # the imported-callable replica rows nothing retained references.
         # Nested scopes go first, so the row prune rebuilds only the kept
@@ -1661,7 +1689,14 @@ fn hir_cache_first_difference(expected: text, got: text) -> text:
     "line=? (equal lines, different length {expected.len()} vs {got.len()})"
 
 fn _hir_cache_token(t: text) -> text:
-    if t.len() > 48: t.substring(0, 48) + "..." else: t
+    if t.byte_len() <= 48: return t
+    var preview = ""
+    var count = 0
+    for ch in t:
+        if count == 48: return preview + "..."
+        preview = preview + "{ch}"
+        count = count + 1
+    t
 
 fn hir_cache_hits() -> i64:
     _hir_cache_hits
@@ -2111,6 +2146,7 @@ export hir_unit_import_interface_fpt2_or_load_v1
 export hir_cache_parser_binding_v1, hir_cache_last_parser_objectless
 export hir_cache_load_parsed_v1
 export hir_cache_interface_only_bodies_dropped_v1
+export hir_cache_decoded_bodies_dropped_v1, hir_cache_decoded_row_misses_v1, hir_cache_decoded_projection_summary_v1
 export hir_cache_symbol_rows_pruned_v1
 export hir_cache_note_interface_only_bodies_dropped_v1
 export hir_cache_path

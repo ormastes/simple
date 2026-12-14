@@ -1,6 +1,6 @@
 # Test runner reports a failed native producer as `exit=-1, limit=infrastructure` with empty output (2026-11-12)
 
-Status: OPEN (P2) — Linux runtime_process_owned.c head-only capture drops tail diagnostics; Stage 2 native producer route pending
+Status: WAIT-VERIFY (P2) — pure-Simple + C runtime fixes landed; awaiting rebuilt toolchain binary + Stage 2 native producer recheck
 
 ## Symptom
 Four specs of `test/01_unit/lib/common/config_core` through the Stage 2-built runner (PR #8510
@@ -73,3 +73,25 @@ the runner's `Error:` line with the producer stderr file in `TMPDIR`.
   - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_child_spawn_spec.spl` (`--mode=interpreter`): **12 total, 12 passed, 0 failed** (`outcome=OK`).
   - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_failed_child_diagnostics_spec.spl` (`--mode=interpreter` against un-rebuilt Dec 5 `/home/yoon/dev/simple/bin/local/simple`): **2 total, 1 passed, 1 failed** (`outcome=ERROR`) because the prebuilt seed binary still embeds the old C `runtime_process_owned.c`.
 - **Status:** Remains `open` pending rebuild of the toolchain binary with the updated C runtime (`runtime_process_owned.c`) and re-verification of `resource_scope_failed_child_diagnostics_spec.spl` + Stage 2 native producer failure route.
+
+### Update (2026-12-09 `goal-w6-p2-win-proc-test-runner`)
+
+- **Code changes:**
+  - `src/lib/nogc_sync_mut/test_runner/native_owned_process.spl`: extracted `classify_scoped_child_scope(scoped, budget)` so real non-negative child exits (`!= 125`) are not masked as `limit_type="infrastructure"` even if `TerminationCause.InfrastructureFailure` is set alongside `lifecycle_error`, recovers `ProcessCompletionV1.exit_code` when `usage.exit_code.value < 0`, and surfaces `128 + signal` for `TerminationCause.Signal` when `usage.exit_code.value < 0`.
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/native_owned_process_classification_spec.spl`: expanded from 3 to 7 assertions covering `InfrastructureFailure` with non-negative exit + stderr, `ProcessCompletionV1` exit recovery, `TerminationCause.Signal` `128 + signal` mapping, and true infrastructure failure (`-1` / `125`).
+- **Verification (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/native_owned_process_classification_spec.spl`: **7 total, 7 passed, 0 failed**.
+  - `test/01_unit/lib/test_runner/wa_src_lane7_scoped_child_projection_spec.spl`: **3 total, 3 passed, 0 failed**.
+- **Status:** `wait-verify` pending toolchain binary rebuild (for `resource_scope_failed_child_diagnostics_spec.spl`) and Stage 2 native producer recheck.
+
+### Update (2026-12-09 ARM64 Linux `bugs-6` @ `ad8a6ed4c56`)
+
+- **Verification (`SIMPLE_LIB=<worktree>/src /home/yoon/dev/simple/bin/local/simple test ... --mode=interpreter`):**
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/native_owned_process_classification_spec.spl`: **7 total, 7 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/lib/test_runner/wa_src_lane7_scoped_child_projection_spec.spl`: **3 total, 3 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_child_spawn_spec.spl`: **12 total, 12 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/app/buildrunner/portable_process_hal_spec.spl`: **2 total, 2 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`: **4 total, 4 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/app/test/coverage_wrapper_fail_closed_spec.spl`: **19 total, 19 passed, 0 failed** (`EXIT=0`).
+  - `test/01_unit/lib/nogc_sync_mut/io/resource_scope_failed_child_diagnostics_spec.spl`: **2 total, 1 passed, 1 failed** (`EXIT=1`) against un-rebuilt Dec 5 `bin/local/simple`.
+- **Status:** Remains `wait-verify` pending toolchain binary rebuild with the updated C runtime (`runtime_process_owned.c`) and Stage 2 native producer recheck.

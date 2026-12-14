@@ -1,0 +1,76 @@
+# @req REQ-SSPEC-LIB
+# Lifecycle: doc/03_plan/sspec_modernization_plan.md
+# @cover src/lib/common/parser/parser_expr.spl 80%
+"""
+## Purpose and audience
+Prevention spec for parser_pure_gap_patterns_2026_12_11. The reproducer
+(common_parser_patterns_spec.spl) pins struct patterns in a single arm; this
+spec probes the neighbouring parse paths where the closing '}' of a struct
+pattern hands control back to the match-arm parser: an `if` guard, later arms
+after literal/constructor arms, and struct patterns as non-first arguments of
+a multi-argument constructor. Audience: maintainers of std.common.parser.
+"""
+use std.spec.step
+use std.spipe.*
+use std.common.parser.ast.{Expr, Literal, Pattern}
+use std.common.parser.parser.{parse_expr}
+
+fn arms_of(src: text) -> [Pattern]:
+    match parse_expr(src):
+        case Err(e):
+            fail("unexpected parse error for {src}: {e.message}")
+            []
+        case Ok(Expr.Match(_, arms)):
+            var out: [Pattern] = []
+            for arm in arms:
+                out.push(arm.pattern)
+            out
+        case Ok(e):
+            fail("expected Expr.Match, got {e}")
+            []
+
+fn struct_name(p: Pattern) -> text:
+    match p:
+        case Pattern.Struct(name, _): name
+        case other: "not-struct: {other}"
+
+# @manual_section: struct-pattern-arms
+describe "std.common.parser struct patterns beside guards and other arms":
+    it "keeps the guard attached to an arm whose pattern is a struct":
+        # @req REQ-SSPEC-LIB
+        step("Parse a struct-pattern arm followed by an if guard")
+        match parse_expr("match p:\n    case Point {{ x, .. }} if x > 0: x\n    case _: 0"):
+            case Ok(Expr.Match(_, arms)):
+                expect(arms.len()).to_equal(2)
+                expect(struct_name(arms[0].pattern)).to_equal("Point")
+                expect(arms[0].guard.?).to_equal(true)
+                expect(arms[1].guard.?).to_equal(false)
+            case Ok(e): fail("expected Expr.Match, got {e}")
+            case Err(e): fail("unexpected parse error: {e.message}")
+
+    it "parses a struct arm that follows literal and constructor arms":
+        # @req REQ-SSPEC-LIB
+        step("Parse literal, constructor and struct arms in one match")
+        val pats = arms_of("match p:\n    case 0: 0\n    case Some(v): v\n    case Point {{ x: 1, y }}: y\n    case _: 2")
+        expect(pats.len()).to_equal(4)
+        expect(struct_name(pats[2])).to_equal("Point")
+
+    it "parses struct patterns as every argument of a multi-argument constructor":
+        # @req REQ-SSPEC-LIB
+        step("Parse Pair(Point {{..}}, Point {{..}}) and check both payloads")
+        val pats = arms_of("match p:\n    case Pair(Point {{ x, .. }}, Point {{ y: 0, .. }}): x")
+        expect(pats.len()).to_equal(1)
+        match pats[0]:
+            case Pattern.Constructor(cname, cargs):
+                expect(cname).to_equal("Pair")
+                expect(cargs.len()).to_equal(2)
+                expect(struct_name(cargs[0])).to_equal("Point")
+                expect(struct_name(cargs[1])).to_equal("Point")
+            case other: fail("expected Pair constructor, got {other}")
+
+    it "rejects a guard keyword placed inside the struct braces":
+        # @req REQ-SSPEC-LIB
+        step("Parse a guard written before the closing brace and expect a parse error")
+        match parse_expr("match p:\n    case Point {{ x if x > 0 }}: x"):
+            case Ok(e): fail("expected a parse error, got {e}")
+            case Err(e): expect(e.message).to_equal("Expected '}'")

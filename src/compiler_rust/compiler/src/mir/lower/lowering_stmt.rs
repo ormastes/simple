@@ -41,12 +41,9 @@ fn if_merge_tail_value_ty(stmts: &[HirStmt], depth: usize) -> Option<TypeId> {
             let else_ty = else_block
                 .as_ref()
                 .and_then(|stmts| if_merge_tail_value_ty(stmts, depth + 1));
-            match (then_ty, else_ty) {
-                (Some(a), Some(b)) if a == b => Some(a),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                _ => None,
-            }
+            // A nested tail `if` yields its own merge slot type, so combine
+            // its arms with the same rule `if_merge_local_ty` uses for that slot.
+            if_merge_combine_arm_tys(then_ty, else_ty)
         }
         _ => None,
     }
@@ -73,12 +70,13 @@ fn if_merge_is_int(ty: TypeId) -> bool {
     )
 }
 
-fn if_merge_local_ty(then_block: &[HirStmt], else_block: Option<&Vec<HirStmt>>) -> TypeId {
+fn if_merge_combine_arm_tys(then_ty: Option<TypeId>, else_ty: Option<TypeId>) -> Option<TypeId> {
     let is_float = |ty: TypeId| matches!(ty, TypeId::F32 | TypeId::F64);
-    let then_ty = if_merge_tail_value_ty(then_block, 0);
-    let else_ty = else_block.and_then(|stmts| if_merge_tail_value_ty(stmts, 0));
-    let merged = match (then_ty, else_ty) {
+    match (then_ty, else_ty) {
         (Some(a), Some(b)) if a == b => Some(a),
+        // Mixed f32/f64 arms (e.g. an f32 enum payload binding beside an
+        // unsuffixed float literal, which defaults to f64): widen to f64.
+        (Some(TypeId::F32), Some(TypeId::F64)) | (Some(TypeId::F64), Some(TypeId::F32)) => Some(TypeId::F64),
         // One float arm + one plain integer arm (`1.5` vs the literal `2` in an
         // f64 fn): merge as the float; the integer arm is converted at its store.
         (Some(a), Some(b)) if is_float(a) && if_merge_is_int(b) => Some(a),
@@ -86,9 +84,14 @@ fn if_merge_local_ty(then_block: &[HirStmt], else_block: Option<&Vec<HirStmt>>) 
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         _ => None,
-    };
-    match merged {
-        Some(ty) if is_float(ty) => ty,
+    }
+}
+
+fn if_merge_local_ty(then_block: &[HirStmt], else_block: Option<&Vec<HirStmt>>) -> TypeId {
+    let then_ty = if_merge_tail_value_ty(then_block, 0);
+    let else_ty = else_block.and_then(|stmts| if_merge_tail_value_ty(stmts, 0));
+    match if_merge_combine_arm_tys(then_ty, else_ty) {
+        Some(ty) if matches!(ty, TypeId::F32 | TypeId::F64) => ty,
         _ => TypeId::I64,
     }
 }
@@ -199,7 +202,7 @@ impl<'a> MirLowerer<'a> {
     /// `match`, block tail). Used by the array-local-alias and value-struct
     /// copy guards so `var m = if cond: xs else: ys` gets a private
     /// `rt_array_copy` instead of aliasing `xs` or `ys`.
-    fn hir_expr_is_place(kind: &HirExprKind) -> bool {
+    pub(super) fn hir_expr_is_place(kind: &HirExprKind) -> bool {
         match kind {
             HirExprKind::Local(_)
             | HirExprKind::Global(_)
@@ -449,6 +452,11 @@ impl<'a> MirLowerer<'a> {
                     // `val y: f64 = 3` — the literal is a float constant.
                     let vreg = self.float_slot_from_int_literal(effective_declared_ty, val, raw_vreg)?;
                     let local_idx = *local_index;
+                    if self.slice_lambda_candidates.contains(&local_idx) && matches!(val.kind, HirExprKind::Lambda { .. })
+                        && self.closure_returns_fresh_slice(vreg)?
+                    {
+                        self.fresh_text_lambdas.insert(local_idx);
+                    }
                     let value_ty = if vreg != raw_vreg { effective_declared_ty } else { val.ty };
 
                     // Bug (seed_array_local_alias_cow_bypass_2026-07-17): `var c = arr`
@@ -526,6 +534,7 @@ impl<'a> MirLowerer<'a> {
                     } else {
                         vreg
                     };
+                    let vreg = self.own_fresh_text_write(local_idx, val, vreg)?;
                     // S1 block-end release: the register that holds a buffer
                     // no other binding can reach (a fresh literal, or the
                     // private copy just emitted). The slot is released only
@@ -548,9 +557,9 @@ impl<'a> MirLowerer<'a> {
                         || fresh_call_result
                         || matches!(val.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }))
                     .then_some(vreg);
-                    let fresh_string_vreg = (effective_declared_ty == TypeId::STRING
-                        && value_ty == TypeId::STRING
-                        && super::array_move::is_fresh_string_expr(val))
+                    let fresh_string_vreg = (matches!(effective_declared_ty, TypeId::STRING | TypeId::ANY)
+                        && matches!(value_ty, TypeId::STRING | TypeId::ANY)
+                        && self.is_owned_fresh_text(val, vreg))
                     .then_some(vreg);
                     // Object release: the register is the result of the
                     // `StructInit` just emitted (one `rt_alloc` block), not an
@@ -652,7 +661,10 @@ impl<'a> MirLowerer<'a> {
                     // results can reinterpret an aggregate return value as an
                     // aliased heap handle during staged bootstrap.
                     let pre_copy_vreg = vreg;
-                    let vreg = if Self::hir_expr_is_place(&val.kind) {
+                    let stmt_key = stmt as *const HirStmt as usize;
+                    let elide_place_copy = self.struct_copy_elided_lets.contains(&stmt_key)
+                        && !self.param_copy_binds.contains_key(&stmt_key);
+                    let vreg = if Self::hir_expr_is_place(&val.kind) && !elide_place_copy {
                         self.copy_if_value_type(vreg, effective_declared_ty)?
                     } else {
                         vreg
@@ -738,6 +750,14 @@ impl<'a> MirLowerer<'a> {
                         self.struct_release_ready.insert(local_idx);
                     }
 
+                    // The proof applies only to the box this constructor
+                    // emitted. Observe its allocation owner after the store.
+                    if vreg == raw_vreg
+                        && self.struct_return_releases.scalar_option_locals.contains(&local_idx)
+                        && self.is_fresh_option_reg(vreg)?
+                    {
+                        self.struct_release_ready.insert(local_idx);
+                    }
                     // Never two release mechanisms for one slot: a local the
                     // returned-struct pass frees is not also block-released.
                     if self.block_array_release
@@ -787,6 +807,15 @@ impl<'a> MirLowerer<'a> {
                             ty: effective_declared_ty,
                         });
                     })?;
+                    if self.array_move_sites.replaced_snapshots.contains_key(&local_idx)
+                        || self.struct_release_ready.contains(&local_idx)
+                        || self
+                            .block_release_ready
+                            .get(&local_idx)
+                            .is_some_and(|&ty| self.is_struct_object_type(ty))
+                    {
+                        self.record_object_unscoped(local_idx, vreg)?;
+                    }
                     self.record_len_local_source(*local_index, Some(val));
                     self.record_array_capacity_local_source(*local_index, Some(val));
                 } else {
@@ -1102,8 +1131,10 @@ impl<'a> MirLowerer<'a> {
 
                     // Index assignment: arr[i] = value -> rt_index_set call
                     HirExprKind::Index { receiver, index } => {
-                        let receiver_reg = self.lower_expr(receiver)?;
+                        // Key before container (Stage 2 order): a key that rebinds
+                        // the container (`g[bump()] = 1`) stores into the new array.
                         let index_reg = self.lower_expr(index)?;
+                        let receiver_reg = self.lower_expr(receiver)?;
 
                         let is_u8_array_set = matches!(
                             index.ty,
@@ -1535,6 +1566,7 @@ impl<'a> MirLowerer<'a> {
                         // Nullable scalar globals (`T?`) are tagged-value slots too,
                         // not just `Any` -- see `slot_holds_tagged_value`.
                         let stored_val = self.box_scalar_for_tagged_slot(target.ty, ty, val_reg)?;
+                        let stored_val = self.unbox_scalar_for_raw_slot(target.ty, ty, stored_val)?;
                         let stored_val = if Self::hir_expr_is_place(&value.kind) {
                             self.copy_if_value_type(stored_val, ty)?
                         } else {
@@ -1628,6 +1660,10 @@ impl<'a> MirLowerer<'a> {
                             store_val
                         };
 
+                        let store_val = match &target.kind {
+                            HirExprKind::Local(local_idx) => self.own_fresh_text_write(*local_idx, value, store_val)?,
+                            _ => store_val,
+                        };
                         let release_old_string = self.block_array_release
                             && matches!(&target.kind, HirExprKind::Local(local_idx)
                                 if self.array_move_sites.string_overwrite_locals.contains(local_idx));
@@ -1667,6 +1703,30 @@ impl<'a> MirLowerer<'a> {
                         let release_old_array = released_array_target
                             && (fresh_call.is_some()
                                 || matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }));
+                        let option_write = match &target.kind {
+                            HirExprKind::Local(local)
+                                if self.struct_release_ready.contains(local)
+                                    && self.struct_return_releases.scalar_option_locals.contains(local) =>
+                            {
+                                Some((*local, store_val == raw_val_reg && self.is_fresh_option_reg(store_val)?))
+                            }
+                            _ => None,
+                        };
+                        // The RHS may read the old payload. Release its shell
+                        // only after a distinct fresh producer is confirmed.
+                        if let Some((local, true)) = option_write {
+                            self.emit_struct_release_of_local(local)?;
+                        }
+                        // RHS evaluation is complete. Read the old fields
+                        // before the store replaces their only holder.
+                        if let HirExprKind::Local(local) = &target.kind {
+                            if let Some(fields) = self.array_move_sites.replaced_snapshots.get(local).cloned() {
+                                self.emit_if_object_unscoped(*local, |this| {
+                                    this.emit_owned_field_releases(target, &fields)
+                                })?;
+                                self.record_object_unscoped(*local, store_val)?;
+                            }
+                        }
                         let old_ty = target.ty;
                         let addr_reg = self.lower_lvalue(target)?;
                         self.with_func(|func, current_block| {
@@ -1703,6 +1763,16 @@ impl<'a> MirLowerer<'a> {
                                 }
                             }
                         })?;
+                        if let Some((local, fresh)) = option_write {
+                            let token = if fresh {
+                                self.emit_object_unscoped_answer(store_val)?
+                            } else {
+                                // An unconfirmed producer can still return the
+                                // old shell. The new store carries no proof.
+                                self.lower_expr(&HirExpr { kind: HirExprKind::Integer(0), ty: TypeId::I64 })?
+                            };
+                            self.store_object_owner_token(local, token)?;
+                        }
                     }
                 }
 
@@ -1730,6 +1800,7 @@ impl<'a> MirLowerer<'a> {
                     // `-> f64` returning `3` returns a float constant.
                     let reg = self.float_slot_from_int_literal(ret_ty, v, reg)?;
                     let reg = self.box_scalar_for_tagged_slot(ret_ty, v.ty, reg)?;
+                    let reg = self.coerce_option_for_any_return(ret_ty, v, reg)?;
                     // ...and the mirror: a RAW scalar return slot fed by a
                     // TAGGED value (`-> i64` returning an `ANY` expression, e.g.
                     // `l[i] & 0xFF` over an untyped `list`) must be untagged, or
@@ -2040,6 +2111,7 @@ impl<'a> MirLowerer<'a> {
                 // `fn tail3() -> f64: 3` — the tail literal is a float constant.
                 let vreg = self.float_slot_from_int_literal(ret_ty, expr, vreg)?;
                 let vreg = self.box_scalar_for_tagged_slot(ret_ty, expr.ty, vreg)?;
+                let vreg = self.coerce_option_for_any_return(ret_ty, expr, vreg)?;
                 let vreg = self.unbox_scalar_for_raw_slot(ret_ty, expr.ty, vreg)?;
                 self.last_expr_value = Some(vreg);
                 Ok(())
@@ -2752,7 +2824,7 @@ impl<'a> MirLowerer<'a> {
                     !body_may_change_iterable
                         && self.block_array_release
                         && iterable_is_text
-                        && super::array_move::text_loop_var_only_read(body, **idx)
+                        && super::array_move::text_loop_var_only_read(body, **idx, &|n| self.borrow_summary.shadows(n))
                 });
                 let collection_reg = entry_snapshot.unwrap_or(collection_reg);
                 if let Some(snapshot) = entry_snapshot {
@@ -2988,8 +3060,33 @@ impl<'a> MirLowerer<'a> {
                     _ => None,
                 };
 
+                // Only a loop variable that the body assigns, field-writes,
+                // or calls a method on needs the private copy (so `v.x = ...`
+                // and `v.bump()` cannot write through into the array). This
+                // also binds `for k in d.keys()` to the dict's own key block:
+                // native struct keys hash and compare by address, so copying a
+                // read-only key makes `d[k]` miss (Stage 2 SIGSEGV; see
+                // doc/08_tracking/bug/stage2_for_keys_struct_key_copy_misses_dict_2026-12-12.md).
+                // The copy is a BORROWED-FIELDS copy, like a site-G
+                // `val w = v`: it owns its outer block and the nested value
+                // blocks `deep_fields` copied, and shares every array/text
+                // word with the source element. It is never released here, so
+                // nothing frees a shared field through it (pinned by
+                // tests/for_in_struct_copy_release_jit.rs). Escape-only
+                // bindings stay uncopied for IDENTITY, not lifetime: a struct
+                // dict key hashes by address, so a copied `k` that reaches
+                // `d[k]` (directly, or returned to a caller) misses. Both
+                // Stage 2 SEGVs were that miss
+                // (doc/08_tracking/bug/seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12.md).
+                let elide_for_struct_copy = !self.copies_as_value_struct(element_ty)
+                    || !pattern_local.is_some_and(|p| {
+                        let may_be_value_struct = |ty: crate::hir::TypeId| self.may_copy_as_value_struct(ty);
+                        super::array_move::stmts_write_through_local(body, p, &may_be_value_struct)
+                            || super::array_move::stmts_call_method_on_local(body, p, &may_be_value_struct)
+                    });
+
                 // Load current index and get element
-                self.with_func(|func, current_block| {
+                let element = self.with_func(|func, current_block| {
                     // Allocate all vregs first
                     let addr = func.new_vreg();
                     let current_idx = func.new_vreg();
@@ -3009,7 +3106,6 @@ impl<'a> MirLowerer<'a> {
                     } else {
                         element
                     };
-                    let var_addr = func.new_vreg();
 
                     // Now get the block and emit instructions
                     let block = func.block_mut(current_block).unwrap();
@@ -3084,8 +3180,19 @@ impl<'a> MirLowerer<'a> {
                             value: raw_element,
                         });
                     }
+                    element
+                })?;
 
-                    // Store element to loop variable's local
+                let element = if elide_for_struct_copy {
+                    element
+                } else {
+                    self.copy_if_value_type(element, element_ty)?
+                };
+
+                // Store element to loop variable's local
+                self.with_func(|func, current_block| {
+                    let var_addr = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
                     block.instructions.push(MirInst::LocalAddr {
                         dest: var_addr,
                         local_index: pattern_local_index,
@@ -3398,6 +3505,7 @@ impl<'a> MirLowerer<'a> {
     pub(super) fn emit_block_array_releases(&mut self, stmts: &[HirStmt]) -> MirLowerResult<()> {
         self.emit_block_struct_releases(stmts)?;
         self.emit_block_string_final_drops(stmts)?;
+        self.emit_capture_snapshot_frees(stmts)?;
         if !self.block_array_release || self.block_release_ready.is_empty() {
             return Ok(());
         }
@@ -3438,54 +3546,202 @@ impl<'a> MirLowerer<'a> {
         Ok(())
     }
 
-    fn emit_array_release_of_local(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
-        let is_object = self
-            .type_registry
-            .is_some_and(|tr| matches!(tr.get(ty), Some(HirType::Struct { .. })));
-        if is_object {
-            // A struct/class literal is an `rt_alloc` block tagged with bit
-            // 0 (`compile_struct_init`, vtable header included); field access
-            // masks `!0x7`. Load the slot as a raw word, untag, `rt_free`.
-            // Todo 611 (heap fields): first the field values the literal
-            // created (`block_release_owned`), read while the block is live.
-            if let Some(owned) = self.block_release_owned.get(&local_index).cloned() {
-                let root = HirExpr {
-                    kind: HirExprKind::Local(local_index),
-                    ty,
-                };
-                self.emit_owned_field_releases(&root, &owned)?;
+    /// Todo 1139: the end of the statement list declaring an only-called
+    /// `val f = \..` releases that closure's creation snapshots.
+    fn emit_capture_snapshot_frees(&mut self, stmts: &[HirStmt]) -> MirLowerResult<()> {
+        if self.capture_snapshot_frees.is_empty() {
+            return Ok(());
+        }
+        for stmt in stmts {
+            let HirStmt::Let { value: Some(value), .. } = stmt else {
+                continue;
+            };
+            let HirExprKind::Lambda { body, .. } = &value.kind else {
+                continue;
+            };
+            let key = &**body as *const HirExpr as usize;
+            for allocation in self.capture_snapshot_frees.remove(&key).unwrap_or_default() {
+                self.emit_capture_free(allocation, None)?;
             }
-            return self.with_func(|func, current_block| {
-                let addr = func.new_vreg();
-                let value = func.new_vreg();
-                let mask = func.new_vreg();
-                let base = func.new_vreg();
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::LocalAddr {
-                    dest: addr,
-                    local_index,
-                });
-                block.instructions.push(MirInst::Load {
-                    dest: value,
-                    addr,
-                    ty: TypeId::I64,
-                });
-                block.instructions.push(MirInst::ConstInt {
-                    dest: mask,
-                    value: !0x7i64,
-                });
-                block.instructions.push(MirInst::BinOp {
-                    dest: base,
-                    op: BinOp::BitAnd,
-                    left: value,
-                    right: mask,
-                });
-                block.instructions.push(MirInst::Call {
-                    dest: None,
-                    target: CallTarget::from_name("rt_free"),
-                    args: vec![base],
-                });
+        }
+        Ok(())
+    }
+
+    /// A struct/class type, whose values are `rt_alloc` blocks the
+    /// block-end release frees with `rt_free`.
+    fn is_struct_object_type(&self, ty: TypeId) -> bool {
+        self.type_registry
+            .is_some_and(|tr| matches!(tr.get(ty), Some(HirType::Struct { .. })))
+    }
+
+    /// Todo 1149: right after a `Let` stored the fresh object `value` that a
+    /// block-end release will free, ask whether a transient scope or session
+    /// owns it (`rt_object_unscoped`) into the local's `$obj_unscoped_<l>`
+    /// companion, zeroed at function entry. A scope ended between creation
+    /// and release (even through a wrapper fn, which no analysis sees) has
+    /// already freed a scoped object, and a release-time check cannot tell
+    /// that address from a reused one. Same shape as `rt_closure_unscoped`
+    /// (todo 1124) and `rt_string_unscoped` (todo 1125).
+    fn record_object_unscoped(&mut self, local_index: usize, value: VReg) -> MirLowerResult<()> {
+        let token = self.emit_object_unscoped_answer(value)?;
+        self.store_object_owner_token(local_index, token)
+    }
+
+    fn store_object_owner_token(&mut self, local_index: usize, token: VReg) -> MirLowerResult<()> {
+        if !self.object_token_addresses.contains_key(&local_index) {
+            let addr = self.with_func(|func, _| {
+                let (zero, addr) = (func.new_vreg(), func.new_vreg());
+                let entry = func.entry_block;
+                func.block_mut(entry).unwrap().instructions.splice(
+                    0..0,
+                    [
+                        MirInst::ConstInt { dest: zero, value: 0 },
+                        MirInst::LocalAddr { dest: addr, local_index: 0 },
+                        MirInst::Store { addr, value: zero, ty: TypeId::I64 },
+                    ],
+                );
+                addr
+            })?;
+            self.object_token_addresses.entry(local_index).or_default().push(addr);
+        }
+        let addr = self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr { dest: addr, local_index: 0 });
+            block.instructions.push(MirInst::Store { addr, value: token, ty: TypeId::I64 });
+            addr
+        })?;
+        self.object_token_addresses.entry(local_index).or_default().push(addr);
+        Ok(())
+    }
+
+    fn is_fresh_option_reg(&mut self, value: VReg) -> MirLowerResult<bool> {
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).is_some_and(|block| {
+                matches!(block.instructions.last(), Some(MirInst::OptionSome { dest, .. }) if *dest == value)
+            })
+        })
+    }
+
+    /// Todo 1149: `rt_object_unscoped(value)`, asked right after `value` (a
+    /// fresh object the compiler will release) was made.
+    pub(super) fn emit_object_unscoped_answer(&mut self, value: VReg) -> MirLowerResult<VReg> {
+        self.with_func(|func, current_block| {
+            let flag = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: Some(flag),
+                target: CallTarget::from_name("rt_object_unscoped"),
+                args: vec![value],
             });
+            flag
+        })
+    }
+
+    /// Todo 1149: lower `release` (the whole release of `local_index`,
+    /// including field reads) when its creation token permits release in
+    /// the current scope. The entry token of zero skips uninitialized locals.
+    fn emit_if_object_unscoped(
+        &mut self,
+        local_index: usize,
+        release: impl FnOnce(&mut Self) -> MirLowerResult<()>,
+    ) -> MirLowerResult<()> {
+        if !self.object_token_addresses.contains_key(&local_index) {
+            return Ok(());
+        }
+        let (release_block, join, addr) = self.with_func(|func, current_block| {
+            let (addr, flag, ok) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
+            let (one, unscoped) = (func.new_vreg(), func.new_vreg());
+            let release_block = func.new_block();
+            let join = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: 0,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: flag,
+                addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(ok),
+                target: CallTarget::from_name("rt_object_release_ok"),
+                args: vec![flag],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: unscoped,
+                op: BinOp::Eq,
+                left: ok,
+                right: one,
+            });
+            block.terminator = Terminator::Branch {
+                cond: unscoped,
+                then_block: release_block,
+                else_block: join,
+            };
+            (release_block, join, addr)
+        })?;
+        self.object_token_addresses.entry(local_index).or_default().push(addr);
+        self.set_current_block(release_block)?;
+        release(self)?;
+        self.finalize_block_jump(join)?;
+        self.set_current_block(join)
+    }
+
+    /// The block-end release of a struct/class local (todo 611 heap fields
+    /// first), lowered behind [`Self::emit_if_object_unscoped`].
+    fn emit_object_release_of_local(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
+        // A struct/class literal is an `rt_alloc` block tagged with bit
+        // 0 (`compile_struct_init`, vtable header included); field access
+        // masks `!0x7`. Load the slot as a raw word, untag, `rt_free`.
+        // Todo 611 (heap fields): first the field values the literal
+        // created (`block_release_owned`), read while the block is live.
+        if let Some(owned) = self.block_release_owned.get(&local_index).cloned() {
+            let root = HirExpr {
+                kind: HirExprKind::Local(local_index),
+                ty,
+            };
+            self.emit_owned_field_releases(&root, &owned)?;
+        }
+        self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let value = func.new_vreg();
+            let mask = func.new_vreg();
+            let base = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: value,
+                addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::ConstInt {
+                dest: mask,
+                value: !0x7i64,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: base,
+                op: BinOp::BitAnd,
+                left: value,
+                right: mask,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_free"),
+                args: vec![base],
+            });
+        })
+    }
+
+    fn emit_array_release_of_local(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
+        if self.is_struct_object_type(ty) {
+            // Guard the field reads with the object's creation token.
+            return self
+                .emit_if_object_unscoped(local_index, |this| this.emit_object_release_of_local(local_index, ty));
         }
         self.with_func(|func, current_block| {
             let addr = func.new_vreg();
@@ -3508,6 +3764,25 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    /// Confirm the stored closure's outlined entry exits directly with the actual
+    /// fresh slicing call's register. Branches, coercions and other dispatches fail closed.
+    fn closure_returns_fresh_slice(&mut self, closure: VReg) -> MirLowerResult<bool> {
+        let result = self.with_func(|func, current| {
+            let entry = func.block(current)?.instructions.iter().rev().find_map(|inst| match inst {
+                MirInst::ClosureCreate { dest, body_block, .. } if *dest == closure => *body_block,
+                _ => None,
+            })?;
+            let body = func.block(entry)?;
+            let Terminator::Return(Some(returned)) = body.terminator else { return None; };
+            body.instructions.iter().find_map(|inst| match inst {
+                MirInst::Call { dest: Some(dest), target, .. }
+                    if *dest == returned && target.name() == "rt_string_slice_fresh" => Some(returned),
+                _ => None,
+            })
+        })?;
+        Ok(result.is_some_and(|reg| self.fresh_text_call_regs.contains(&reg)))
+    }
+
     /// A `return` inside a lambda body (`\:` lambda, trailing block) leaves
     /// the LAMBDA's outlined function, typed by the return type that function
     /// declares, and runs the lambda's own defers. It used to take the enclosing
@@ -3528,6 +3803,7 @@ impl<'a> MirLowerer<'a> {
                 let reg = self.lower_expr(v)?;
                 let reg = self.float_slot_from_int_literal(ret_ty, v, reg)?;
                 let reg = self.box_scalar_for_tagged_slot(ret_ty, v.ty, reg)?;
+                let reg = self.coerce_option_for_any_return(ret_ty, v, reg)?;
                 Some(self.unbox_scalar_for_raw_slot(ret_ty, v.ty, reg)?)
             }
             // A bare `return` leaves with nil (Simple's missing value) where
@@ -3701,6 +3977,46 @@ impl<'a> MirLowerer<'a> {
 
     /// `Drop { STRING }` of the value in `local` (`rt_string_free`, which
     /// leaves shared strings alone).
+    /// Todo 1125: a write of a `string_overwrite_locals` slot whose value
+    /// the proof admitted as a call to a fresh-text function
+    /// (`BorrowSummary::returns_fresh_text`) must store that plain call's
+    /// own result: the slot's value is freed on the next write and at the
+    /// list's end. Any other lowering of the call stores a private copy
+    /// instead (`rt_string_concat` with "" always allocates, or returns a
+    /// shared cached string `rt_string_free` refuses).
+    pub(super) fn own_fresh_text_write(&mut self, local: usize, val: &HirExpr, reg: VReg) -> MirLowerResult<VReg> {
+        if !self.block_array_release
+            || !self.array_move_sites.string_overwrite_locals.contains(&local)
+            || !matches!(val.kind, HirExprKind::Call { .. } | HirExprKind::MethodCall { .. })
+            || super::array_move::is_fresh_string_expr(val)
+            || self.is_owned_fresh_text(val, reg)
+        {
+            return Ok(reg);
+        }
+        // The copy must be the runtime's `rt_string_concat`, not a
+        // co-compiled function of that name.
+        if self.hir_functions_by_name.contains_key("rt_string_concat")
+            || self.function_param_types.contains_key("rt_string_concat")
+        {
+            return Err(super::lowering_core::MirLowerError::Unsupported(format!(
+                "internal: a write of text local {local} admitted as a fresh-text call (todo 1125) did not \
+                 lower to that plain call, and `rt_string_concat` is co-compiled, so no private copy can be made"
+            )));
+        }
+        let empty = self.lower_string_expr(String::new())?;
+        let copy = self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: CallTarget::from_name("rt_string_concat"),
+                args: vec![reg, empty],
+            });
+            dest
+        })?;
+        self.fresh_text_call_regs.insert(copy);
+        Ok(copy)
+    }
+
     fn emit_string_local_drop(&mut self, local: usize) -> MirLowerResult<()> {
         self.with_func(|func, current_block| {
             let addr = func.new_vreg();
@@ -3823,10 +4139,22 @@ impl<'a> MirLowerer<'a> {
     /// computed, and it is never one of these arrays.
     fn emit_exit_array_releases(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
         self.emit_exit_struct_releases(stmt)?;
+        let key = stmt as *const HirStmt as usize;
+        if !self.capture_snapshot_frees.is_empty() {
+            if let Some(bodies) = self.capture_plan.exit_bodies.get(&key) {
+                // Other paths can still reach this list's fallthrough. Only
+                // fallthrough consumes the compile-time cleanup registration.
+                let frees: Vec<_> = bodies.iter()
+                    .filter_map(|body| self.capture_snapshot_frees.get(body))
+                    .flatten().copied().collect();
+                for allocation in frees {
+                    self.emit_capture_free(allocation, None)?;
+                }
+            }
+        }
         if !self.block_array_release || self.block_release_ready.is_empty() {
             return Ok(());
         }
-        let key = stmt as *const HirStmt as usize;
         let Some(locals) = self.array_move_sites.exit_release_locals.get(&key).cloned() else {
             return Ok(());
         };
@@ -4090,7 +4418,12 @@ impl<'a> MirLowerer<'a> {
         {
             return Ok(());
         }
-        let Some(flags) = self.entry_copy_params.get(name).cloned() else {
+        let Some(flags) = self
+            .entry_copy_params
+            .get(name)
+            .or_else(|| self.call_tree_read_only_params.get(name))
+            .cloned()
+        else {
             return Ok(());
         };
         let operands = self.with_func(|func, _| {
@@ -4364,7 +4697,16 @@ impl<'a> MirLowerer<'a> {
         self.set_current_block(join)
     }
 
+    /// Returned-struct release (b) of a local, guarded by its creation
+    /// token (todo 1149): every shape below reads the block (fields,
+    /// array elements, payload) before freeing it.
     fn emit_struct_release_of_local(&mut self, local_index: usize) -> MirLowerResult<()> {
+        self.emit_if_object_unscoped(local_index, |this| {
+            this.emit_struct_release_of_local_unguarded(local_index)
+        })
+    }
+
+    fn emit_struct_release_of_local_unguarded(&mut self, local_index: usize) -> MirLowerResult<()> {
         // A literal local is released only once every planned lend of it has
         // lowered as the plain call the proof assumed (a lend not lowered yet,
         // e.g. after an early `return`, keeps the block).
@@ -4402,6 +4744,9 @@ impl<'a> MirLowerer<'a> {
             block.instructions.push(MirInst::Load { dest: value, addr, ty });
             value
         })?;
+        if self.struct_return_releases.scalar_option_locals.contains(&local_index) {
+            return self.emit_option_box_release(value);
+        }
         if let Some(owned) = self.struct_return_releases.array_locals.get(&local_index).copied() {
             let inner = self.struct_return_releases.array_inner.get(&local_index).cloned();
             return self.emit_fresh_array_release(value, owned, inner.as_ref());
@@ -4468,6 +4813,16 @@ impl<'a> MirLowerer<'a> {
             };
             self.emit_guarded_struct_free_with_inner(value, ty, &inner)
         }
+    }
+
+    pub(super) fn emit_option_box_release(&mut self, value: VReg) -> MirLowerResult<()> {
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_option_release_local"),
+                args: vec![value],
+            });
+        })
     }
 
     /// [`Self::emit_guarded_struct_free`] of an outer struct block that first
@@ -4877,8 +5232,9 @@ fn range_counter_type(start_ty: TypeId, end_ty: TypeId) -> TypeId {
     }
 }
 
-/// Convert an integer-typed tail value to the float merge slot type (see
-/// `if_merge_local_ty`); any other combination passes the vreg through.
+/// Convert an integer-typed (or f32 into an f64 slot) tail value to the float
+/// merge slot type (see `if_merge_local_ty`); any other combination passes the
+/// vreg through.
 fn if_merge_int_arm_to_float(
     func: &mut crate::mir::function::MirFunction,
     block: crate::mir::instructions::BlockId,
@@ -4887,7 +5243,10 @@ fn if_merge_int_arm_to_float(
     merge_ty: TypeId,
 ) -> VReg {
     match arm_ty {
-        Some(ty) if matches!(merge_ty, TypeId::F32 | TypeId::F64) && if_merge_is_int(ty) => {
+        Some(ty)
+            if (matches!(merge_ty, TypeId::F32 | TypeId::F64) && if_merge_is_int(ty))
+                || (merge_ty == TypeId::F64 && ty == TypeId::F32) =>
+        {
             let dest = func.new_vreg();
             func.block_mut(block).unwrap().instructions.push(MirInst::Cast {
                 dest,

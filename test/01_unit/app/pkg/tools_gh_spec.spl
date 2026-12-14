@@ -11,7 +11,9 @@ use app.pkg.tools_gh.{
     ToolsInstallResult,
     compare_tools_tags,
     compute_file_sha256,
+    default_libs_install_dir,
     default_plugins_install_dir,
+    default_simple_install_dir,
     download_and_install_github_tools,
     expand_requested_tool_names,
     is_backends_release_tag,
@@ -23,6 +25,7 @@ use app.pkg.tools_gh.{
     select_tools_release_from_entries,
     tools_archive_name,
     tools_github_download_url,
+    tools_tar_command,
     tools_version_from_tag,
     validate_gh_repo,
     validate_gh_tools_tag,
@@ -92,7 +95,7 @@ fn _make_test_archive(root: text, ver: text, platform: text, bundle: text) -> (t
     file_write(src_dir + "/lib/libsimple_editor.a.sha256", "{editor_lib_sha}  libsimple_editor.a\n")
     val archive_name = "{folder_name}.tar.gz"
     val archive_path = root + "/" + archive_name
-    val (_, _, rc) = process_run("tar", ["-czf", archive_path, "-C", root + "/src", folder_name])
+    val (_, _, rc) = process_run(tools_tar_command(), ["-czf", archive_path, "-C", root + "/src", folder_name])
     expect(rc).to_equal(0)
     val archive_sha = _unwrap_text(compute_file_sha256(archive_path))
     val sha_path = archive_path + ".sha256"
@@ -130,6 +133,10 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         expect(_unwrap_text(validate_tools_bundle("backends"))).to_equal("backends")
         expect(_unwrap_text(validate_tools_bundle("plugin"))).to_equal("backends")
         expect(_unwrap_text(validate_tools_bundle("plugins"))).to_equal("backends")
+        expect(_unwrap_text(validate_tools_bundle("simple"))).to_equal("simple")
+        expect(_unwrap_text(validate_tools_bundle("compiler"))).to_equal("simple")
+        expect(_unwrap_text(validate_tools_bundle("libs"))).to_equal("libs")
+        expect(_unwrap_text(validate_tools_bundle("stdlib"))).to_equal("libs")
         expect(_is_err(validate_tools_bundle("other"))).to_equal(true)
 
         expect(_is_ok(validate_tools_variant("release"))).to_equal(true)
@@ -151,6 +158,12 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
             .to_equal("simple-mcp-1.0.0-rc.77-darwin-arm64-debug.tar.gz")
         expect(tools_archive_name("backends", "1.0.0-rc.80", "linux-x86_64", "release"))
             .to_equal("simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz")
+        expect(tools_archive_name("simple", "1.0.0-rc.80", "windows-x86_64-msvc", "release"))
+            .to_equal("simple-bootstrap-1.0.0-rc.80-windows-x86_64-msvc.spk")
+        expect(tools_archive_name("simple", "1.0.0-rc.80", "linux-x86_64", "debug"))
+            .to_equal("simple-bootstrap-1.0.0-rc.80-linux-x86_64-debug.spk")
+        expect(tools_archive_name("libs", "1.0.0-rc.80", "noarch", "release"))
+            .to_equal("simple-libs-1.0.0-rc.80-noarch.tar.gz")
 
         expect(expand_requested_tool_names(["caret-suite", "devhub", "caret"]))
             .to_equal(["caret_suite", "cs", "devhub", "caret"])
@@ -158,6 +171,10 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
             .to_equal(["caret", "caret_suite", "cs", "smux", "ide", "editor", "svim", "devhub", "spm"])
         expect(expand_requested_tool_names(["caret-devhub"]))
             .to_equal(["caret", "caret_suite", "cs", "devhub"])
+        expect(expand_requested_tool_names(["browser", "simple_browser", "Simple-Browser"]))
+            .to_equal(["simple_browser"])
+        expect(expand_requested_tool_names(["dev-server", "dev_server", "Simple-Dev-Server"]))
+            .to_equal(["simple_dev_server"])
         expect(expand_requested_tool_names(["ide-libs"]))
             .to_equal(["libsimple_editor", "libsimple_gui", "libsimple_skia", "libsimple_tooling_kernel", "libsimple_smux"])
         expect(expand_requested_tool_names(["mcp"]))
@@ -298,7 +315,7 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         val cs_sha = _unwrap_text(compute_file_sha256(cs_root + "/bin/cs"))
         file_write(cs_root + "/bin/cs.sha256", "{cs_sha}  cs\n")
         val cs_tar = tmp + "/simple-tools-cs-only.tar.gz"
-        val (_, _, cs_tar_rc) = process_run("tar", ["-czf", cs_tar, "-C", tmp + "/cs-src", "simple-tools-1.0.0-rc.77-linux-aarch64"])
+        val (_, _, cs_tar_rc) = process_run(tools_tar_command(), ["-czf", cs_tar, "-C", tmp + "/cs-src", "simple-tools-1.0.0-rc.77-linux-aarch64"])
         expect(cs_tar_rc).to_equal(0)
         val cs_tar_sha = _unwrap_text(compute_file_sha256(cs_tar))
         val cs_tar_sha_file = cs_tar + ".sha256"
@@ -314,6 +331,78 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         expect(alias_res.installed.len()).to_equal(2)
         expect(file_exists(cs_install_dir + "/cs")).to_equal(true)
         expect(file_exists(cs_install_dir + "/caret_suite")).to_equal(true)
+
+        # 6. `browser` selects only the headless simple_browser binary; an archive
+        #    published before the browser shipped names the missing tool
+        val br_root = tmp + "/br-src/simple-tools-1.0.0-rc.77-linux-aarch64"
+        dir_create_all(br_root + "/bin")
+        file_write(br_root + "/LICENSE", "MIT\n")
+        file_write(br_root + "/bin/simple_browser", "#!/bin/sh\necho browser-ok\n")
+        file_write(br_root + "/bin/devhub", "#!/bin/sh\necho devhub-ok\n")
+        val br_tar = tmp + "/simple-tools-browser.tar.gz"
+        val (_, _, br_tar_rc) = process_run(tools_tar_command(), ["-czf", br_tar, "-C", tmp + "/br-src", "simple-tools-1.0.0-rc.77-linux-aarch64"])
+        expect(br_tar_rc).to_equal(0)
+        val br_tar_sha = _unwrap_text(compute_file_sha256(br_tar))
+        val br_tar_sha_file = br_tar + ".sha256"
+        file_write(br_tar_sha_file, "{br_tar_sha}  simple-tools-browser.tar.gz\n")
+        val br_install_dir = tmp + "/install-browser/bin"
+        val br_res = _unwrap_install(download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: ["browser"],
+            install_dir: br_install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: br_tar, local_sha256_file: br_tar_sha_file,
+            dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+        expect(br_res.installed.len()).to_equal(1)
+        expect(file_exists(br_install_dir + "/simple_browser")).to_equal(true)
+        expect(file_exists(br_install_dir + "/devhub")).to_equal(false)
+        val no_browser_res = download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: ["browser"],
+            install_dir: tmp + "/install-no-browser/bin", cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: archive_path, local_sha256_file: sha_path,
+            dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        val no_browser_msg = match no_browser_res:
+            case Ok(_): ""
+            case Err(reason): reason
+        expect(no_browser_msg).to_contain("Requested tool 'simple_browser' is not in release archive")
+
+        # 7. `dev-server` selects only the simple_dev_server binary; an archive
+        #    published before simple_dev_server shipped names the missing tool
+        val ds_root = tmp + "/ds-src/simple-tools-1.0.0-rc.77-linux-aarch64"
+        dir_create_all(ds_root + "/bin")
+        file_write(ds_root + "/LICENSE", "MIT\n")
+        file_write(ds_root + "/bin/simple_dev_server", "#!/bin/sh\necho dev-server-ok\n")
+        file_write(ds_root + "/bin/devhub", "#!/bin/sh\necho devhub-ok\n")
+        val ds_tar = tmp + "/simple-tools-dev-server.tar.gz"
+        val (_, _, ds_tar_rc) = process_run(tools_tar_command(), ["-czf", ds_tar, "-C", tmp + "/ds-src", "simple-tools-1.0.0-rc.77-linux-aarch64"])
+        expect(ds_tar_rc).to_equal(0)
+        val ds_tar_sha = _unwrap_text(compute_file_sha256(ds_tar))
+        val ds_tar_sha_file = ds_tar + ".sha256"
+        file_write(ds_tar_sha_file, "{ds_tar_sha}  simple-tools-dev-server.tar.gz\n")
+        val ds_install_dir = tmp + "/install-dev-server/bin"
+        val ds_res = _unwrap_install(download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: ["dev-server"],
+            install_dir: ds_install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: ds_tar, local_sha256_file: ds_tar_sha_file,
+            dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+        expect(ds_res.installed.len()).to_equal(1)
+        expect(file_exists(ds_install_dir + "/simple_dev_server")).to_equal(true)
+        expect(file_exists(ds_install_dir + "/devhub")).to_equal(false)
+        val no_ds_res = download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: ["dev-server"],
+            install_dir: tmp + "/install-no-dev-server/bin", cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: archive_path, local_sha256_file: sha_path,
+            dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        val no_ds_msg = match no_ds_res:
+            case Ok(_): ""
+            case Err(reason): reason
+        expect(no_ds_msg).to_contain("Requested tool 'simple_dev_server' is not in release archive")
 
         dir_remove_all(tmp)
 
@@ -442,7 +531,7 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         file_write(src_dir + "/lib/libsimple_cranelift_backend.so", "ELF\n")
         val archive_name = "simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz"
         val archive_path = tmp + "/" + archive_name
-        val (_, _, rc) = process_run("tar", ["-czf", archive_path, "-C", tmp + "/src", "simple-backends-1.0.0-rc.80-linux-x86_64"])
+        val (_, _, rc) = process_run(tools_tar_command(), ["-czf", archive_path, "-C", tmp + "/src", "simple-backends-1.0.0-rc.80-linux-x86_64"])
         expect(rc).to_equal(0)
         val archive_sha = _unwrap_text(compute_file_sha256(archive_path))
         val sha_path = archive_path + ".sha256"
@@ -493,3 +582,84 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
             dry_run: true, force: false, channel_mode: SpmPrereleaseModeV1.Disallow
         ))
         expect(_is_err(blocked_dl)).to_equal(true)
+
+    it "selects and installs verified simple (.spk) and libs (noarch + platform) bundles":
+        val simple_entries = [
+            GithubToolsReleaseEntry(tag: "rc-1.0.0-rc.75", name: "rc75", prerelease: true,
+                published_at: "2026-12-06T00:00:00Z",
+                assets: ["simple-bootstrap-1.0.0-rc.75-x86_64-pc-windows-msvc.spk"]),
+            GithubToolsReleaseEntry(tag: "rc-1.0.0-rc.76", name: "rc76", prerelease: true,
+                published_at: "2026-12-07T00:00:00Z",
+                assets: ["simple-bootstrap-1.0.0-rc.76-linux-x86_64.spk", "simple-libs-1.0.0-rc.76-noarch.tar.gz"])
+        ]
+        val picked_win_simple = _unwrap_triple(select_tools_release_from_entries(simple_entries, "", "", "simple", "windows-x86_64-msvc", "release", SpmPrereleaseModeV1.Allow))
+        expect(picked_win_simple.0).to_equal("rc-1.0.0-rc.75")
+        expect(picked_win_simple.2).to_equal("simple-bootstrap-1.0.0-rc.75-x86_64-pc-windows-msvc.spk")
+
+        val picked_noarch_libs = _unwrap_triple(select_tools_release_from_entries(simple_entries, "", "", "libs", "windows-x86_64-msvc", "release", SpmPrereleaseModeV1.Allow))
+        expect(picked_noarch_libs.0).to_equal("rc-1.0.0-rc.76")
+        expect(picked_noarch_libs.2).to_equal("simple-libs-1.0.0-rc.76-noarch.tar.gz")
+
+        expect(default_simple_install_dir()).to_end_with("simple/bin")
+        expect(default_libs_install_dir()).to_end_with("simple/libs")
+
+        dir_create_all("build/test-tmp")
+        val tmp = _unwrap_text(secure_temp_dir("build/test-tmp", "simple-libs-gh-spec-"))
+
+        # 1. Local verified .spk simple compiler install
+        val spk_folder = "simple-bootstrap-1.0.0-rc.80-linux-x86_64"
+        val spk_src = tmp + "/spk-src/" + spk_folder
+        dir_create_all(spk_src + "/bin")
+        file_write(spk_src + "/LICENSE", "MIT\n")
+        file_write(spk_src + "/bin/simple", "#!/bin/sh\necho simple-ok\n")
+        val spk_name = spk_folder + ".spk"
+        val spk_path = tmp + "/" + spk_name
+        val (_, _, rc1) = process_run(tools_tar_command(), ["-czf", spk_path, "-C", tmp + "/spk-src", spk_folder])
+        expect(rc1).to_equal(0)
+        val spk_sha = _unwrap_text(compute_file_sha256(spk_path))
+        val spk_sha_path = spk_path + ".sha256"
+        file_write(spk_sha_path, "{spk_sha}  {spk_name}\n")
+
+        val simple_dest = tmp + "/simple-install/bin"
+        val simple_res = _unwrap_install(download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "rc-1.0.0-rc.80", version: "", bundle: "simple",
+            platform: "linux-x86_64", variant: "release", tool_names: [],
+            install_dir: simple_dest, cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: spk_path, local_sha256_file: spk_sha_path,
+            dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+        expect(simple_res.bundle).to_equal("simple")
+        expect(file_exists(simple_dest + "/simple")).to_equal(true)
+        expect(file_exists(simple_dest + "/" + TOOLS_INSTALL_RECEIPT_FILE)).to_equal(true)
+
+        # 2. Local verified libs bundle install (src/lib + static archive + lib-manifest.sdn)
+        val libs_folder = "simple-libs-1.0.0-rc.80-linux-x86_64"
+        val libs_src = tmp + "/libs-src/" + libs_folder
+        dir_create_all(libs_src + "/src/lib/common")
+        dir_create_all(libs_src + "/lib")
+        file_write(libs_src + "/lib-manifest.sdn", "schema: simple-libs-bundle/1\nversion: 1.0.0-rc.80\n")
+        file_write(libs_src + "/src/lib/common/hello.spl", "pub fn hello() -> text:\n    \"ok\"\n")
+        file_write(libs_src + "/lib/libsimple_skia.a", "!<arch>\n")
+        val libs_name = libs_folder + ".tar.gz"
+        val libs_path = tmp + "/" + libs_name
+        val (_, _, rc2) = process_run(tools_tar_command(), ["-czf", libs_path, "-C", tmp + "/libs-src", libs_folder])
+        expect(rc2).to_equal(0)
+        val libs_sha = _unwrap_text(compute_file_sha256(libs_path))
+        val libs_sha_path = libs_path + ".sha256"
+        file_write(libs_sha_path, "{libs_sha}  {libs_name}\n")
+
+        val libs_dest = tmp + "/libs-install"
+        val libs_res = _unwrap_install(download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "rc-1.0.0-rc.80", version: "", bundle: "libs",
+            platform: "linux-x86_64", variant: "release", tool_names: [],
+            install_dir: libs_dest, cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: libs_path, local_sha256_file: libs_sha_path,
+            dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+        expect(libs_res.bundle).to_equal("libs")
+        expect(file_exists(libs_dest + "/lib-manifest.sdn")).to_equal(true)
+        expect(file_exists(libs_dest + "/src/lib/common/hello.spl")).to_equal(true)
+        expect(file_exists(libs_dest + "/lib/libsimple_skia.a")).to_equal(true)
+        expect(file_exists(libs_dest + "/" + TOOLS_INSTALL_RECEIPT_FILE)).to_equal(true)
+
+        dir_remove_all(tmp)

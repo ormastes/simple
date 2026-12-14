@@ -1,4 +1,6 @@
 # JIT-compile failure anywhere in the whole-program closure → interpreter fallback loses a struct's 2nd+ static method registration
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Resolved 2026-11-25 — deployed-binary verification done; `with_heap_size` resolves after JIT fallback
 
 **Verification 2026-11-25 (release/1.0.0 @ a19165ae174, Windows, pinned

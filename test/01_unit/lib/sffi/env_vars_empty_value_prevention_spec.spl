@@ -1,0 +1,81 @@
+"""
+# Prevention spec for windows_env_snapshot_drops_explicit_empty_2026_11_10
+
+The reproducer is a C selfcheck of the Windows runtime snapshot. This spec
+guards the observable CLASS from Simple, on every host: the env snapshot and
+the point lookup are two views of one environment, so they must never
+disagree about presence, empty values, or key shape. (Windows originally built
+the snapshot from `_environ` while lookups read Win32, so explicit empties and
+direct writes disappeared from the snapshot only.)
+"""
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.system_env_core.{env_vars_nilable, env_get_nilable, env_remove}
+
+extern fn rt_env_set(key: text, value: text)
+
+fn _snapshot_keys() -> [text]:
+    var keys: [text] = []
+    for (k, v) in env_vars_nilable() ?? []:
+        keys.push(k)
+    keys
+
+describe "env snapshot and point lookup are one environment":
+    it "an explicit empty value is visible to both views":
+        rt_env_set("SIMPLE_PREV_ENVEMPTY_A", "")
+        val looked_up = env_get_nilable("SIMPLE_PREV_ENVEMPTY_A")
+        expect(looked_up.is_some()).to_equal(true)
+        expect(looked_up ?? "MISSING").to_equal("")
+        expect(_snapshot_keys().contains("SIMPLE_PREV_ENVEMPTY_A")).to_equal(true)
+        val _r = env_remove("SIMPLE_PREV_ENVEMPTY_A")
+
+    it "several empty values coexist without disturbing a non-empty neighbour":
+        rt_env_set("SIMPLE_PREV_ENVEMPTY_B1", "")
+        rt_env_set("SIMPLE_PREV_ENVEMPTY_B2", "kept")
+        rt_env_set("SIMPLE_PREV_ENVEMPTY_B3", "")
+        val keys = _snapshot_keys()
+        expect(keys.contains("SIMPLE_PREV_ENVEMPTY_B1")).to_equal(true)
+        expect(keys.contains("SIMPLE_PREV_ENVEMPTY_B2")).to_equal(true)
+        expect(keys.contains("SIMPLE_PREV_ENVEMPTY_B3")).to_equal(true)
+        expect(env_get_nilable("SIMPLE_PREV_ENVEMPTY_B2") ?? "MISSING").to_equal("kept")
+        val _a = env_remove("SIMPLE_PREV_ENVEMPTY_B1")
+        val _b = env_remove("SIMPLE_PREV_ENVEMPTY_B2")
+        val _c = env_remove("SIMPLE_PREV_ENVEMPTY_B3")
+
+    it "an empty value turned non-empty and back is tracked by the snapshot":
+        rt_env_set("SIMPLE_PREV_ENVEMPTY_C", "")
+        rt_env_set("SIMPLE_PREV_ENVEMPTY_C", "filled")
+        var seen = "MISSING"
+        for (k, v) in env_vars_nilable() ?? []:
+            if k == "SIMPLE_PREV_ENVEMPTY_C":
+                seen = v
+        expect(seen).to_equal("filled")
+        rt_env_set("SIMPLE_PREV_ENVEMPTY_C", "")
+        seen = "MISSING"
+        for (k, v) in env_vars_nilable() ?? []:
+            if k == "SIMPLE_PREV_ENVEMPTY_C":
+                seen = v
+        expect(seen).to_equal("")
+        val _r = env_remove("SIMPLE_PREV_ENVEMPTY_C")
+
+    it "snapshot keys are split at the first equals sign and never hidden-drive entries":
+        rt_env_set("SIMPLE_PREV_ENVEMPTY_D", "x=y=z")
+        var bad_keys: i64 = 0
+        var total: i64 = 0
+        for key in _snapshot_keys():
+            total = total + 1
+            if key == "" or key.contains("=") or key.starts_with("="):
+                bad_keys = bad_keys + 1
+        expect(total > 0).to_equal(true)
+        expect(bad_keys).to_equal(0)
+        expect(env_get_nilable("SIMPLE_PREV_ENVEMPTY_D") ?? "MISSING").to_equal("x=y=z")
+        val _r = env_remove("SIMPLE_PREV_ENVEMPTY_D")
+
+    it "every snapshot key resolves through the point lookup":
+        rt_env_set("SIMPLE_PREV_ENVEMPTY_E", "")
+        var ghosts: i64 = 0
+        for key in _snapshot_keys():
+            if env_get_nilable(key).is_none():
+                ghosts = ghosts + 1
+        expect(ghosts).to_equal(0)
+        val _r = env_remove("SIMPLE_PREV_ENVEMPTY_E")

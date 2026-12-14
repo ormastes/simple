@@ -5,7 +5,7 @@
 # and filled circles. Shared between hosted and QEMU window managers.
 # All rendering through CompositorBackend trait — works on all backends.
 
-use os.compositor.display_backend.{CompositorBackend}
+use os.compositor.display_backend_core.{CompositorBackend}
 use os.compositor.glass_dispatch.{cap_blend_rect, cap_blur_region, cap_gradient_v, cap_read_pixel}
 
 # ============================================================================
@@ -42,9 +42,9 @@ fn rounded_rect_aa(backend: CompositorBackend, x: i32, y: i32, w: i32, h: i32,
         cap_blend_rect(backend, x, y, w, h, color, alpha)
         return
 
-    # Delegate to superellipse for radii that fit i32 (r⁴ ≤ 2.1B → r ≤ 215)
-    # Use 200 as safe limit. Covers all practical cases: dock r=14, windows r=22, splash r=28.
-    if r <= 200:
+    # Use n=4 G2 superellipse for liquid-scale radii (16 <= r <= 200);
+    # classic n=2 circular satin arc for compact radii (r < 16: aqua 12px & pills).
+    if r >= 16 and r <= 200:
         superellipse_rect(backend, x, y, w, h, color, r, alpha)
         return
 
@@ -291,3 +291,96 @@ fn _fourth_root_i32(n: i32) -> i32:
     if n == 1: return 1
     val sq = _isqrt(n)
     _isqrt(sq)
+
+fn _corner_row_inset_i32(r: i32, dy: i32, use_squircle: bool) -> i32:
+    if r <= 0 or dy <= 0:
+        return 0
+    if dy >= r:
+        return r
+    if use_squircle and r <= 200:
+        val r2 = r * r
+        val r4 = r2 * r2
+        val dy2 = dy * dy
+        val dy4 = dy2 * dy2
+        val rem = r4 - dy4
+        if rem > 0:
+            return r - _fourth_root_i32(rem)
+        return r
+    val rem2 = r * r - dy * dy
+    if rem2 > 0:
+        return r - _isqrt(rem2)
+    r
+
+fn top_rounded_rect_aa(backend: CompositorBackend, x: i32, y: i32, w: i32, h: i32,
+                       color: u32, radius: i32, alpha: u8):
+    """Fill a rectangle rounded ONLY on its top-left and top-right corners (zero top corner protrusion)."""
+    if w <= 0 or h <= 0 or alpha == 0u8:
+        return
+    var r = radius
+    if r > w / 2: r = w / 2
+    if r > h: r = h
+    if r <= 0:
+        cap_blend_rect(backend, x, y, w, h, color, alpha)
+        return
+    val use_sq = r >= 16 and r <= 200
+    var row: i32 = 0
+    while row < r:
+        val dy = r - row
+        val inset = _corner_row_inset_i32(r, dy, use_sq)
+        val rx = x + inset
+        val rw = w - inset * 2
+        if rw > 0:
+            cap_blend_rect(backend, rx, y + row, rw, 1, color, alpha)
+            if inset > 0:
+                val edge_a: u8 = alpha / 2
+                if edge_a > 0u8:
+                    cap_blend_rect(backend, rx - 1, y + row, 1, 1, color, edge_a)
+                    cap_blend_rect(backend, rx + rw, y + row, 1, 1, color, edge_a)
+        row = row + 1
+    if h > r:
+        cap_blend_rect(backend, x, y + r, w, h - r, color, alpha)
+
+fn rounded_rect_outline_aa(backend: CompositorBackend, x: i32, y: i32, w: i32, h: i32,
+                           radius: i32, color: u32, alpha: u8):
+    """Draw a continuous 1px AA border framing all 4 edges AND all 4 rounded corners."""
+    if w <= 2 or h <= 2 or alpha == 0u8:
+        return
+    var r = radius
+    if r > w / 2: r = w / 2
+    if r > h / 2: r = h / 2
+    if r <= 1:
+        cap_blend_rect(backend, x, y, w, 1, color, alpha)
+        cap_blend_rect(backend, x, y + h - 1, w, 1, color, alpha)
+        cap_blend_rect(backend, x, y + 1, 1, h - 2, color, alpha)
+        cap_blend_rect(backend, x + w - 1, y + 1, 1, h - 2, color, alpha)
+        return
+    val use_sq = r >= 16 and r <= 200
+    # Top and bottom straight segments
+    val top_in = _corner_row_inset_i32(r, r, use_sq)
+    val span_w = w - top_in * 2
+    if span_w > 0:
+        cap_blend_rect(backend, x + top_in, y, span_w, 1, color, alpha)
+        cap_blend_rect(backend, x + top_in, y + h - 1, span_w, 1, color, alpha)
+    # Left and right straight segments
+    if h > r * 2:
+        cap_blend_rect(backend, x, y + r, 1, h - r * 2, color, alpha)
+        cap_blend_rect(backend, x + w - 1, y + r, 1, h - r * 2, color, alpha)
+    # 4 continuous AA corner arcs (connecting row-by-row spans cleanly with zero gaps)
+    var prev_in: i32 = top_in
+    var row: i32 = 0
+    while row < r:
+        val dy = r - row
+        val cur_in = _corner_row_inset_i32(r, dy, use_sq)
+        val lo = if cur_in < prev_in: cur_in else: prev_in
+        val hi = if cur_in > prev_in: cur_in else: prev_in
+        val seg_w = hi - lo + 1
+        val top_y = y + row
+        val bot_y = y + h - 1 - row
+        # Top-left & top-right arc segments
+        cap_blend_rect(backend, x + lo, top_y, seg_w, 1, color, alpha)
+        cap_blend_rect(backend, x + w - 1 - hi, top_y, seg_w, 1, color, alpha)
+        # Bottom-left & bottom-right arc segments
+        cap_blend_rect(backend, x + lo, bot_y, seg_w, 1, color, alpha)
+        cap_blend_rect(backend, x + w - 1 - hi, bot_y, seg_w, 1, color, alpha)
+        prev_in = cur_in
+        row = row + 1

@@ -1,5 +1,7 @@
 # Skia path_op boolean polygon ops: 2 of 6 examples fail
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-11-25 — all 6 spec oracles pass with the current algorithm
 
 - **measured** Worktree `wt-p2w5-al` at release/1.0.0 HEAD (`ae1572aeb67`),

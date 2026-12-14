@@ -1,0 +1,86 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/10.frontend/core/_ParserDecls/fn_struct_decls.spl
+"""
+# Prevention: ordinary `pri:` field preservation and scoped class member visibility
+
+Bug: class_scoped_visibility_parser_failure_2026_10_10.
+Verifies that a class field named `pri:` is preserved as a field (not consumed
+as a visibility prefix), while `pub(package)` and `pri` visibility markers on
+fields, `fn`, `me`, and `static fn` class members parse without error and record
+exact visibility metadata.
+"""
+
+use std.spec.step
+use std.spec.*
+use compiler.core.parser.{parse_module, parser_get_errors}
+use compiler.core.ast.{decl_count, decl_get_name, decl_get_visibility_text, decl_get_fields}
+
+fn find_decl(name: text) -> i64:
+    for i in 0..decl_count():
+        if decl_get_name(i) == name:
+            return i
+    -1
+
+describe "class pri field and scoped member visibility prevention":
+    it "preserves an ordinary pri field alongside pub(package) and pri methods":
+        # @req REQ-SSPEC-COMPILER
+        step("Parse a class mixing a pri: field, pub(package) field/methods, and pri methods")
+        val src = (
+            "class ScopedItem:\n" +
+            "    pri: i64\n" +
+            "    pub(package) tag: text\n" +
+            "    pub(package) static fn create() -> i64:\n" +
+            "        1\n" +
+            "    pub(package) me bump() -> i64:\n" +
+            "        2\n" +
+            "    pri fn helper() -> i64:\n" +
+            "        3\n" +
+            "    pub fn get_pri() -> i64:\n" +
+            "        self.pri\n"
+        )
+        parse_module(src, "class_pri_field_prevention_fixture.spl")
+        expect(parser_get_errors().len()).to_equal(0)
+
+        step("Verify pri and tag fields are both preserved in declaration order")
+        val owner = find_decl("ScopedItem")
+        expect(owner).to_be_greater_than(-1)
+        expect(decl_get_fields(owner)).to_equal(["pri", "tag"])
+
+        step("Verify pub(package), pri, and pub member methods keep exact visibility")
+        val create_decl = find_decl("ScopedItem__create")
+        val bump_decl = find_decl("ScopedItem__bump")
+        val helper_decl = find_decl("ScopedItem__helper")
+        val get_pri_decl = find_decl("ScopedItem__get_pri")
+        expect(create_decl).to_be_greater_than(-1)
+        expect(bump_decl).to_be_greater_than(-1)
+        expect(helper_decl).to_be_greater_than(-1)
+        expect(get_pri_decl).to_be_greater_than(-1)
+        expect(decl_get_visibility_text(create_decl)).to_equal("package")
+        expect(decl_get_visibility_text(bump_decl)).to_equal("package")
+        expect(decl_get_visibility_text(helper_decl)).to_equal("private")
+        expect(decl_get_visibility_text(get_pri_decl)).to_equal("public")
+
+    it "keeps struct pri: fields and pub(package) struct methods intact":
+        # @req REQ-SSPEC-COMPILER
+        step("Parse a struct with pri: field and pub(package)/pri methods")
+        val src = (
+            "struct ScopedRecord:\n" +
+            "    pri: i64\n" +
+            "    pub(package) count: i64\n" +
+            "    pub(package) fn read_count() -> i64:\n" +
+            "        self.count\n" +
+            "    pri me reset() -> i64:\n" +
+            "        0\n"
+        )
+        parse_module(src, "struct_pri_field_prevention_fixture.spl")
+        expect(parser_get_errors().len()).to_equal(0)
+
+        val owner = find_decl("ScopedRecord")
+        val read_decl = find_decl("ScopedRecord__read_count")
+        val reset_decl = find_decl("ScopedRecord__reset")
+        expect(owner).to_be_greater_than(-1)
+        expect(read_decl).to_be_greater_than(-1)
+        expect(reset_decl).to_be_greater_than(-1)
+        expect(decl_get_fields(owner)).to_equal(["pri", "count"])
+        expect(decl_get_visibility_text(read_decl)).to_equal("package")
+        expect(decl_get_visibility_text(reset_decl)).to_equal("private")

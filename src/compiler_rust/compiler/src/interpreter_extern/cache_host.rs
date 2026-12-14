@@ -29,7 +29,8 @@ use crate::value::Value;
 use simple_runtime::cache_daemon_host_authority_v1 as daemon;
 use simple_runtime::cache_host_authority_v1 as host;
 use simple_runtime::file_view as view;
-use simple_runtime::value::{rt_array_get, rt_array_len_safe, rt_string_new, HeapObjectType, RuntimeValue};
+use simple_runtime::phase_cell_wait as phase_cell;
+use simple_runtime::value::{rt_array_get, rt_array_len_safe, rt_string_data, rt_string_len, rt_string_new, HeapObjectType, RuntimeValue};
 
 fn arity(name: &str, args: &[Value], expected: usize) -> Result<(), CompileError> {
     if args.len() == expected {
@@ -93,6 +94,25 @@ fn runtime_bytes_or_nil(raw: i64) -> Value {
     Value::byte_array(data)
 }
 
+/// A file view UTF-8 read returns either a runtime `String` or a small status.
+fn runtime_text_or_nil(raw: i64) -> Value {
+    let rv = RuntimeValue::from_raw(raw as u64);
+    if rv.heap_type() != Some(HeapObjectType::String) {
+        return Value::Nil;
+    }
+    let len = rt_string_len(rv) as usize;
+    let ptr = rt_string_data(rv);
+    let bytes = if len == 0 || ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Value::Str(s.to_string().into()),
+        Err(_) => Value::Nil,
+    }
+}
+
 pub fn is_supported_name(name: &str) -> bool {
     SUPPORTED.contains(&name)
 }
@@ -140,7 +160,11 @@ const SUPPORTED: &[&str] = &[
     "rt_file_view_map_ro_size_v1",
     "rt_file_view_map_ro_read_slice_v1",
     "rt_file_view_map_ro_read_u32_le_v1",
+    "rt_file_view_map_ro_read_u64_le_v1",
+    "rt_file_view_map_ro_read_utf8_v1",
     "rt_file_view_map_ro_close_v1",
+    "rt_phase_cell_wait_u32_v1",
+    "rt_phase_cell_wake_v1",
 ];
 
 pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
@@ -413,9 +437,30 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
                 arity(n, a, 2)?;
                 view::rt_file_view_map_ro_read_u32_le_v1(int(n, a, 0)?, int(n, a, 1)? as u64)
             }
+            "rt_file_view_map_ro_read_u64_le_v1" => {
+                arity(n, a, 2)?;
+                view::rt_file_view_map_ro_read_u64_le_v1(int(n, a, 0)?, int(n, a, 1)? as u64)
+            }
+            "rt_file_view_map_ro_read_utf8_v1" => {
+                arity(n, a, 3)?;
+                let raw = view::rt_file_view_map_ro_read_utf8_v1(
+                    int(n, a, 0)?,
+                    int(n, a, 1)? as u64,
+                    int(n, a, 2)? as u64,
+                );
+                return Ok(runtime_text_or_nil(raw));
+            }
             "rt_file_view_map_ro_close_v1" => {
                 arity(n, a, 1)?;
                 return Ok(Value::Bool(view::rt_file_view_map_ro_close_v1(int(n, a, 0)?) != 0));
+            }
+            "rt_phase_cell_wait_u32_v1" => {
+                arity(n, a, 3)?;
+                phase_cell::rt_phase_cell_wait_u32_v1(int(n, a, 0)?, int(n, a, 1)?, int(n, a, 2)?)
+            }
+            "rt_phase_cell_wake_v1" => {
+                arity(n, a, 2)?;
+                phase_cell::rt_phase_cell_wake_v1(int(n, a, 0)?, int(n, a, 1)?)
             }
             _ => return Err(super::common::unknown_function(name)),
         }
@@ -544,17 +589,61 @@ mod tests {
         assert!(matches!(bad, Value::Nil));
     }
 
-    /// Windows has only the ABI-complete fail-closed seam
-    /// (`windows_unsupported` in runtime/src/cache_host_authority_v1.rs): the
-    /// descriptor-anchored root cannot be opened, so even a real directory is
-    /// refused rather than emulated by pathname.
+    /// Windows ports the C cache-host root/read/temp/publish/close authority
+    /// (`cache_host_authority_v1.rs`, todo 934d): real absolute directories
+    /// open and serve sealed/read handles while relative paths fail closed.
     #[cfg(windows)]
     #[test]
     fn windows_open_root_fails_closed_even_for_a_real_directory() {
         let temp = tempfile::tempdir().unwrap();
-        let root_text = temp.path().canonicalize().unwrap().to_string_lossy().to_string();
-        let handle = dispatch("rt_cache_host_open_root_v1", &[Value::text(root_text)]).unwrap();
-        assert_eq!(handle.as_int().unwrap(), -1);
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("payload"), b"0123456789").unwrap();
+        let root_text = root.to_string_lossy().to_string();
+
+        let handle = dispatch("rt_cache_host_open_root_v1", &[Value::text(root_text)])
+            .unwrap()
+            .as_int()
+            .unwrap();
+        assert!(handle > 0, "real Windows root must open, got {handle}");
+        let missing = dispatch("rt_cache_host_open_root_v1", &[Value::text("relative/root")])
+            .unwrap()
+            .as_int()
+            .unwrap();
+        assert_eq!(missing, -1);
+
+        let read = dispatch("rt_cache_host_open_read_v1", &[Value::Int(handle), Value::text("payload")])
+            .unwrap()
+            .as_int()
+            .unwrap();
+        assert!(read > 0, "open_read beneath live root must succeed, got {read}");
+        assert_eq!(
+            dispatch("rt_cache_host_size_v1", &[Value::Int(read), Value::Int(16)])
+                .unwrap()
+                .as_int()
+                .unwrap(),
+            10
+        );
+        assert_eq!(
+            dispatch("rt_cache_host_close_v1", &[Value::Int(read)])
+                .unwrap()
+                .as_int()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            dispatch("rt_cache_host_close_v1", &[Value::Int(handle)])
+                .unwrap()
+                .as_int()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            dispatch("rt_cache_host_close_v1", &[Value::Int(handle)])
+                .unwrap()
+                .as_int()
+                .unwrap(),
+            -1
+        );
     }
 
     #[test]

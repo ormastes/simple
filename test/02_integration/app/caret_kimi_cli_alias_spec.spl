@@ -1,0 +1,46 @@
+# @tag:unix
+use std.spec.{describe, it, expect}
+use app.llm_caret.agent_plan.{AgentLaunchRequest, build_checked_agent_launch_plan_v1, build_agent_launch_plan}
+use app.llm_caret.agent_runtime.{agent_command_for_provider_with_all}
+use std.common.contracts.orchestration.agent_cli_v1.{agent_cli_capability_v1}
+use app.io.mod.{file_hash_sha256}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+val KIMI_STUB: text = "test/fixtures/caret_workbench/kimi_pane_probe.shs"
+val CLAUDE_STUB: text = "test/fixtures/caret_workbench/agent_pane_stub.shs"
+
+fn _probe_cli(provider: text, argv: [text]) -> (text, text, i64):
+    val binary = agent_command_for_provider_with_all(provider, CLAUDE_STUB, "", "", KIMI_STUB, "")
+    if binary != KIMI_STUB and binary != CLAUDE_STUB:
+        return ("", "unexpected fixture", 99)
+    # Only the fixed stdin producer is shell code. Pass the exact argv positionally.
+    val args = ["-c", "echo probe | \"$@\"", "pane-check", binary] + argv
+    process_run_bounded("/bin/sh", args, 5000, 4096)
+
+fn _request(provider: text, agent: text, task: text) -> AgentLaunchRequest:
+    AgentLaunchRequest(provider: provider, agent_md_path: "agents/{agent}.md",
+        skill_path: "skills/{task}.md", task_desc: task, model: "", session_id: "", extra_args: [])
+
+describe "Caret checked Kimi CLI process plans":
+    it "keeps the alias prompt distinct across an intervening Claude process":
+        val (version, _, rc) = process_run_bounded(KIMI_STUB, ["--version"], 5000, 4096)
+        expect(rc).to_equal(0)
+        val digest = file_hash_sha256(KIMI_STUB) ?? ""
+        val caps = agent_cli_capability_v1("kimi", version, digest).unwrap()
+        val first = build_checked_agent_launch_plan_v1(_request("kimi", "kimi", "review"), caps, "noninteractive").unwrap().plan
+        val middle = build_agent_launch_plan(_request("claude", "middle", "work"))
+        val alias = build_checked_agent_launch_plan_v1(_request("kimi_cli", "alias", "check"), caps, "noninteractive").unwrap().plan
+        expect(alias.provider).to_equal("kimi")
+        val (a, _, ra) = _probe_cli(first.provider, first.argv)
+        expect(ra).to_equal(0)
+        expect(a.trim()).to_equal("CHECKED-KIMI:probe")
+        val (b, _, rb) = _probe_cli(middle.provider, middle.argv)
+        expect(rb).to_equal(0)
+        expect(b).to_contain("AGENT:probe")
+        val (c, _, rc_alias) = _probe_cli(alias.provider, alias.argv)
+        expect(rc_alias).to_equal(0)
+        expect(c.trim()).to_equal("CHECKED-ALIAS:probe")
+        val (bad, _, rejected) = _probe_cli(alias.provider, ["--output-format", "stream-json",
+            "--prompt=Agent: agents/alias.md\nSkill: skills/review.md\nTask: review"])
+        expect(rejected).to_equal(3)
+        expect(bad).to_equal("")

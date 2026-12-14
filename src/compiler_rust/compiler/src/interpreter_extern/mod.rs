@@ -61,6 +61,7 @@ pub mod process_observation_v4;
 pub mod process_owned_v3;
 pub mod privdrop_v1;
 pub mod pty;
+pub mod memtrack;
 pub mod time;
 pub mod math;
 pub mod random;
@@ -922,6 +923,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_channel_close", concurrency::rt_channel_close);
     insert_simple!("rt_channel_is_closed", concurrency::rt_channel_is_closed);
     insert_simple!("rt_channel_new", concurrency::rt_channel_new);
+    insert_simple!("rt_channel_new_bounded", concurrency::rt_channel_new_bounded);
     insert_simple!("rt_pool_is_done", concurrency::rt_pool_is_done);
     insert_simple!("rt_pool_join", concurrency::rt_pool_join);
     insert_simple!("rt_pool_submit", concurrency::rt_pool_submit);
@@ -958,6 +960,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_pool_state_destroy_v1", concurrency::rt_pool_state_v1_unavailable);
     insert_simple!("rt_channel_recv", concurrency::rt_channel_recv);
     insert_simple!("rt_channel_send", concurrency::rt_channel_send);
+    insert_simple!("rt_channel_send_checked", concurrency::rt_channel_send_checked);
     insert_simple!("rt_channel_try_recv", concurrency::rt_channel_try_recv);
     insert_simple!("rt_native_eq", sffi_value::rt_native_eq_fn);
     insert_simple!("rt_native_neq", sffi_value::rt_native_neq_fn);
@@ -1649,6 +1652,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_mem_snapshot_open", file_io::rt_mem_snapshot_open);
     insert_simple!("rt_mem_snapshot_record", file_io::rt_mem_snapshot_record);
     insert_simple!("rt_mem_snapshot_close", file_io::rt_mem_snapshot_close);
+    insert_simple!("rt_mem_trace_append_array", file_io::rt_mem_trace_append_array);
     insert_simple!("rt_file_delete", native_sffi::rt_file_delete);
     insert_simple!("rt_file_exists", file_io::rt_file_exists);
     insert_simple!("rt_file_exists_probe_begin", file_io::rt_file_exists_probe_begin);
@@ -1837,6 +1841,16 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_get_cwd", file_io::rt_get_cwd);
     insert_simple!("rt_get_host_target_code", file_io::rt_get_host_target_code);
     insert_simple!("rt_getpid", file_io::rt_getpid);
+    insert_simple!("spl_memtrack_enable", memtrack::memtrack_enable);
+    insert_simple!("spl_memtrack_disable", memtrack::memtrack_disable);
+    insert_simple!("spl_memtrack_is_enabled", memtrack::memtrack_is_enabled);
+    insert_simple!("spl_memtrack_snapshot", memtrack::memtrack_snapshot);
+    insert_simple!("spl_memtrack_live_count", memtrack::memtrack_live_count);
+    insert_simple!("spl_memtrack_live_bytes", memtrack::memtrack_live_bytes);
+    insert_simple!("spl_memtrack_reset", memtrack::memtrack_reset);
+    insert_simple!("spl_memtrack_count_since", memtrack::memtrack_count_since);
+    insert_simple!("spl_memtrack_bytes_since", memtrack::memtrack_bytes_since);
+    insert_simple!("spl_memtrack_clear_listener", memtrack::memtrack_clear_listener);
     insert_simple!("rt_win_compare_object_handles", file_io::rt_win_compare_object_handles);
     insert_simple!("rt_windows_pipe_file_mode_v1", file_io::rt_windows_pipe_file_mode_v1);
     insert_simple!("rt_windows_pty_owner_thread_guard_v1", file_io::rt_windows_pty_owner_thread_guard_v1);
@@ -2362,6 +2376,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_process_read_stderr", system::rt_process_read_stderr);
     insert_simple!("rt_process_stderr_state_v1", system::rt_process_stderr_state_v1);
     insert_simple!("rt_process_write_stdin_bytes_some_v1", system::rt_process_write_stdin_bytes_some_v1);
+    insert_simple!("rt_process_close_stdin_v1", system::rt_process_close_stdin_v1);
     insert_simple!("rt_process_piped_pid_for_generation_v1", system::rt_process_piped_pid_for_generation_v1);
     insert_simple!("rt_process_read_stdout_ref_v1", system::rt_process_read_stdout_ref_v1);
     insert_simple!("rt_process_stdout_state_ref_v1", system::rt_process_stdout_state_ref_v1);
@@ -3841,6 +3856,20 @@ pub(crate) fn call_extern_function(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
+    let alias = crate::interpreter::extern_link_target(name);
+    call_runtime_symbol(alias.as_deref().unwrap_or(name), args, env, functions, classes, enums, impl_methods)
+}
+
+/// Invoke a resolved runtime symbol in the tree-walk lane.
+pub(crate) fn call_runtime_symbol(
+    name: &str,
+    args: &[Argument],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
     // Evaluate all arguments upfront
     crate::perf_counters::bump(&crate::perf_counters::EXTERN_CALLS, 1);
     let t = crate::perf_counters::phase_start();
@@ -3851,7 +3880,7 @@ pub(crate) fn call_extern_function(
     crate::perf_counters::phase_end(&crate::perf_counters::EXTERN_NS_ARGS, t);
 
     let t = crate::perf_counters::phase_start();
-    let result = call_extern_function_with_values(name, &evaluated, env, functions, classes, enums, impl_methods);
+    let result = call_runtime_symbol_with_values(name, &evaluated, env, functions, classes, enums, impl_methods);
     crate::perf_counters::phase_end(&crate::perf_counters::EXTERN_NS_DISPATCH, t);
     // `&mut x` on an extern argument must actually write back to `x`.
     //
@@ -3905,6 +3934,24 @@ pub(crate) fn call_extern_function_with_values(
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
     // Diagram tracing for extern function calls
+    // A body-less `@extern("runtime", "rt_x") fn alias(...)` dispatches its
+    // link symbol (todo 1138), before the sandbox check so a deny on the real
+    // symbol cannot be sidestepped through an alias.
+    let aliased = crate::interpreter::extern_link_target(name);
+    let name = aliased.as_deref().unwrap_or(name);
+    call_runtime_symbol_with_values(name, evaluated, env, functions, classes, enums, impl_methods)
+}
+
+/// Dispatch a resolved runtime symbol without resolving it as a Simple alias again.
+pub(crate) fn call_runtime_symbol_with_values(
+    name: &str,
+    evaluated: &[Value],
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
     if diagram_sffi::is_diagram_enabled() {
         diagram_sffi::trace_call(name);
     }

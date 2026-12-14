@@ -1,0 +1,74 @@
+"""
+## Purpose and Audience
+Prevention pins for the FastTrack token paths next to the first release: re-releasing an
+existing token id, and two tokens released by the same task, must each hold an independent
+release-time snapshot of the releaser's clock.
+
+Scope: std.nogc_async_mut.sanitizer.tsan_fasttrack_v1
+Requirements: REQ-SAN-015, REQ-SAN-016
+
+## Assumptions and preconditions
+Run from the repository root. No hardware, network or deployed service is needed.
+## Operator workflow
+Run `bin/simple test test/01_unit/lib/sanitizer/tsan_token_rerelease_snapshot_spec.spl`.
+## Evidence
+Each scenario asserts race verdicts and token snapshot clocks.
+## Limitations
+Interpreter-mode evidence.
+## Verification guidance and troubleshooting
+A failure means a token snapshot shares storage with a live clock or another token.
+## Generation history
+The manual under doc/06_spec is generated from this file by spipe-docgen.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_async_mut.sanitizer.tsan_fasttrack_v1.{
+    tsan_ft_new_v1, tsan_ft_check_access_v1, tsan_ft_release_v1,
+    tsan_ft_acquire_v1, tsan_ft_task_tick_v1
+}
+
+describe("FastTrack token re-release and per-token snapshot independence"):
+    it "reports a race for a write after a re-release of the same token id":
+        # @req REQ-SAN-015
+        # @req REQ-SAN-016
+        step("Task 1 writes, releases 910, writes, re-releases 910, then writes again")
+        val eng = tsan_ft_new_v1(false, false)
+        tsan_ft_check_access_v1(eng, 1, 60, 0, 4, true)
+        tsan_ft_release_v1(eng, 1, 910)
+        tsan_ft_check_access_v1(eng, 1, 60, 0, 4, true)
+        tsan_ft_release_v1(eng, 1, 910)
+        tsan_ft_check_access_v1(eng, 1, 60, 0, 4, true)
+        step("Task 2 acquires 910 and writes")
+        tsan_ft_acquire_v1(eng, 2, 910)
+        val rep = tsan_ft_check_access_v1(eng, 2, 60, 0, 4, true)
+        expect(eng.sync_tokens.len()).to_equal(1)
+        expect(rep.race_detected).to_equal(true)
+        expect(rep.conflicting_task_gen).to_equal(1)
+
+    it "keeps an earlier token's snapshot older than a later token from the same task":
+        # @req REQ-SAN-016
+        step("Task 1 releases 920 at a known clock, ticks, then releases 921")
+        val eng = tsan_ft_new_v1(false, false)
+        val first_c = tsan_ft_task_tick_v1(eng, 1)
+        tsan_ft_release_v1(eng, 1, 920)
+        val second_c = tsan_ft_task_tick_v1(eng, 1)
+        tsan_ft_release_v1(eng, 1, 921)
+        tsan_ft_task_tick_v1(eng, 1)
+        expect(eng.sync_tokens.len()).to_equal(2)
+        expect(eng.sync_tokens[0].vector_snapshot[0].clock).to_equal(first_c)
+        expect(eng.sync_tokens[1].vector_snapshot[0].clock).to_equal(second_c)
+
+    it "does not let an acquirer's later ticks change the token it acquired from":
+        # @req REQ-SAN-016
+        step("Task 2 acquires 930 from task 1, then ticks; a third task acquires 930")
+        val eng = tsan_ft_new_v1(false, false)
+        val rel_c = tsan_ft_task_tick_v1(eng, 1)
+        tsan_ft_release_v1(eng, 1, 930)
+        tsan_ft_acquire_v1(eng, 2, 930)
+        tsan_ft_task_tick_v1(eng, 2)
+        tsan_ft_task_tick_v1(eng, 2)
+        val snap = eng.sync_tokens[0].vector_snapshot
+        expect(snap.len()).to_equal(1)
+        expect(snap[0].owner_task).to_equal(1)
+        expect(snap[0].clock).to_equal(rel_c)

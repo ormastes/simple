@@ -57,3 +57,18 @@ Status: verification-pending (code-level gap closed; QEMU/native evidence outsta
   the designated kernel path but its blob source is unconnected. Kernel-target build of the
   `os.kernel -> os.port.initramfs_validate` import (and its `std.common.compress.zstd` use)
   is unverified; QEMU was down.
+
+## Lane note 2026-12-11 (rel100-ss2-lane-a) — packer module restored
+
+`17ef29d473d` (2026-11-25) deleted `src/os/port/_initramfs_pack/archive.spl` as
+an orphan, but on `release/1.0.0` `initramfs_pack.spl:34` still re-exports it
+(`export use os.port._initramfs_pack.archive.*`) and line 576 exports its
+`NewcArchiveWriter`. The packer therefore had no archive writer, cpio/zstd
+runner or inventory, and `initramfs_role_gate_spec` was 1/4
+(`function NewcArchiveWriter not found`). The file is restored byte-identical
+from `17ef29d473d~1`. Evidence (Rust seed runner; no test-capable self-hosted
+binary on this aarch64 host): `initramfs_role_gate_spec` 4/4,
+`initramfs_pack_archive_validation_spec` 22/22, `check-orphan-part-files.shs`
+PASS with the file present. Unchanged and still open: no boot-chain caller of
+`set_initramfs_blob`, kernel-target build of the validator import, QEMU/board
+evidence.

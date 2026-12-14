@@ -54,3 +54,22 @@ this Windows lane, and no Windows-side signal can advance it.
 No code change this lane; the 2026-11-11 (lane ne10) addendum stands —
 host-blocked, feature-sized macOS arm64 link-closure optimisation; not
 reproducible on this Windows lane and no Windows-side signal can advance it.
+
+## Addendum 2026-12-11 — lane sub4-linker (worktree simple-sub4-linker-bugs, base 9a02d81c797)
+
+**Verdict: BLOCKED — keep OPEN.** Not reproducible on this host; no smaller artifact exists.
+
+- Host: `uname -sm` = `Linux aarch64`. The defect is the macOS arm64 Mach-O
+  load-command closure (AppKit/Foundation/CoreServices/IOKit/... on
+  `--version`/`--help`); there is no Linux observation of it.
+- Smallest artifact needed is the **full pure-Simple CLI** (Stage 4 output) for
+  `aarch64-apple-darwin`. None is deployed here: `bin/release/*/simple` matches
+  nothing in the main checkout, and `bin/simple` resolves to
+  `bin/local/simple` (55214880 bytes, 2026-12-07 14:41:41 +0900, sha256 prefix
+  `c51f041049ac5486`), which identifies itself as the Rust bootstrap seed
+  (`WARNING: this Rust-built Simple binary is a bootstrap seed only`). Its
+  `readelf -d` NEEDED set is only `libm.so.6 libgcc_s.so.1 libc.so.6`, so it
+  says nothing about the full-CLI closure.
+- Lane rule forbids bootstrap / Stage 3-4 builds, so the artifact cannot be
+  produced here. Grant command unchanged from the 2026-11-11 addendum
+  (Apple-Silicon host + producer credentials, then the 30-sample harness).

@@ -1,0 +1,82 @@
+# Public RFC 8032 TEST 1 seed from existing jwt_rfc7519_kat_spec.
+use std.common.jwt.eddsa.{jwt_sign_eddsa_v1, jwt_verify_eddsa_v1, verify_jwt_eddsa_with_jwks_v1}
+use std.common.jwt.encode.{base64url_encode, base64url_decode_to_bytes, jwt_signing_input_bytes_v1}
+use std.common.crypto.ed25519.pure_ed25519_verify
+
+fn _same_bytes(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len(): return false
+    for i in 0..a.len():
+        if a[i] != b[i]: return false
+    true
+
+fn main() -> i64:
+    val seed: [u8] = [
+        0x9du8, 0x61u8, 0xb1u8, 0x9du8, 0xefu8, 0xfdu8, 0x5au8, 0x60u8,
+        0xbau8, 0x84u8, 0x4au8, 0xf4u8, 0x92u8, 0xecu8, 0x2cu8, 0xc4u8,
+        0x44u8, 0x49u8, 0xc5u8, 0x69u8, 0x7bu8, 0x32u8, 0x69u8, 0x19u8,
+        0x70u8, 0x3bu8, 0xacu8, 0x03u8, 0x1cu8, 0xaeu8, 0x7fu8, 0x60u8
+    ]
+    val pubkey: [u8] = [
+        0xd7u8, 0x5au8, 0x98u8, 0x01u8, 0x82u8, 0xb1u8, 0x0au8, 0xb7u8,
+        0xd5u8, 0x4bu8, 0xfeu8, 0xd3u8, 0xc9u8, 0x64u8, 0x07u8, 0x3au8,
+        0x0eu8, 0xe1u8, 0x72u8, 0xf3u8, 0xdau8, 0xa6u8, 0x23u8, 0x25u8,
+        0xafu8, 0x02u8, 0x1au8, 0x68u8, 0xf7u8, 0x07u8, 0x51u8, 0x1au8
+    ]
+    val payload = "{\"sub\":\"fixture\"}"
+    val jwks = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"kid\":\"fixture\"}]}"
+    val expected = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6ImZpeHR1cmUifQ.eyJzdWIiOiJmaXh0dXJlIn0.zghhJJpdIxUsSISwfBqaUAbO9cCWDBknbOVj7xKjS7XIbW-Hhpi6WN_ry43DNGLtmMLZTFV2zr8nINnr9wtoDg"
+    val pieces = expected.split(".")
+    val suffix = "." + pieces[1] + "." + pieces[2]
+    for alg in ["none", "RS256", "ES256", "HS256"]:
+        val disallowed = verify_jwt_eddsa_with_jwks_v1(base64url_encode("{\"alg\":\"" + alg + "\",\"kid\":\"fixture\"}") + suffix, jwks)
+        if disallowed.is_ok() or disallowed.unwrap_err() != "JWT algorithm '" + alg + "' rejected or disallowed": return 10
+    val unmatched = verify_jwt_eddsa_with_jwks_v1(base64url_encode("{\"alg\":\"EdDSA\",\"kid\":\"other\"}") + suffix, jwks)
+    if unmatched.is_ok() or unmatched.unwrap_err() != "JWT kid 'other' not found in trusted JWKS": return 11
+    val remote = verify_jwt_eddsa_with_jwks_v1(base64url_encode("{\"alg\":\"EdDSA\",\"kid\":\"fixture\",\"jku\":\"https://example.invalid/keys\"}") + suffix, jwks)
+    if remote.is_ok() or remote.unwrap_err() != "untrusted remote JWK URL claims (jku/x5u) rejected": return 12
+    val wrong_metadata = jwks.replace("\"alg\":\"EdDSA\"", "\"alg\":\"RS256\"")
+    val rejected = verify_jwt_eddsa_with_jwks_v1(expected, wrong_metadata)
+    if rejected.is_ok() or rejected.unwrap_err() != "JWK alg 'RS256' mismatches token alg 'EdDSA'": return 13
+    if jwt_sign_eddsa_v1(payload, [], "fixture").is_ok(): return 14
+    print "PASS strict EdDSA framing, algorithm, key and seed controls"
+    val token = jwt_sign_eddsa_v1(payload, seed, "fixture")
+    if token.is_err() or token.unwrap() != expected: return 15
+    print "PASS exact EdDSA JWT known answer"
+    val verified = verify_jwt_eddsa_with_jwks_v1(token.unwrap(), jwks)
+    if verified.is_err() or verified.unwrap() != payload: return 16
+    val bad_payload = pieces[0] + "." + base64url_encode("{\"sub\":\"changed\"}") + "." + pieces[2]
+    if verify_jwt_eddsa_with_jwks_v1(bad_payload, jwks).is_ok(): return 18
+    print "PASS strict EdDSA roundtrip and tampered payload refusal"
+    # Isolate the old raw helper's exact fixture key and segment-access path.
+    val decoded_pubkey = base64url_decode_to_bytes("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
+    if not _same_bytes(pubkey, decoded_pubkey):
+        print "raw diagnostic: literal RFC public key differs from decoded JWK"
+        return 19
+    val indexed_input = jwt_signing_input_bytes_v1(pieces[0] + "." + pieces[1])
+    val indexed_sig = base64url_decode_to_bytes(pieces[2])
+    if not pure_ed25519_verify(pubkey, indexed_input, indexed_sig):
+        print "raw diagnostic: direct public-key verification rejected indexed input"
+        return 20
+    print "PASS direct RFC public-key verification of indexed signing input"
+    var legacy_parts = token.unwrap().split(".")
+    val legacy_input = jwt_signing_input_bytes_v1(legacy_parts.get(0) + "." + legacy_parts.get(1))
+    val legacy_sig = base64url_decode_to_bytes(legacy_parts.get(2))
+    print "raw diagnostic: legacy signing input bytes={legacy_input.len()} match={_same_bytes(legacy_input, indexed_input)} signature bytes={legacy_sig.len()} match={_same_bytes(legacy_sig, indexed_sig)}"
+    match jwt_verify_eddsa_v1(token.unwrap(), pubkey):
+        case Err(reason):
+            print "raw diagnostic: error={reason}"
+            return 17
+        case Ok(observed):
+            if observed != payload:
+                print "raw diagnostic: unexpected payload={observed}"
+                return 17
+    val bad_count = jwt_verify_eddsa_v1(pieces[0] + "." + pieces[1], pubkey)
+    if bad_count.is_ok() or bad_count.unwrap_err() != "invalid JWT: expected 3 segments": return 21
+    val bad_key = jwt_verify_eddsa_v1(expected, [])
+    if bad_key.is_ok() or bad_key.unwrap_err() != "EdDSA public key must be 32 bytes": return 22
+    val bad_sig = jwt_verify_eddsa_v1(pieces[0] + "." + pieces[1] + ".AA", pubkey)
+    if bad_sig.is_ok() or bad_sig.unwrap_err() != "EdDSA signature must be 64 bytes": return 23
+    val raw_tamper = jwt_verify_eddsa_v1(bad_payload, pubkey)
+    if raw_tamper.is_ok() or raw_tamper.unwrap_err() != "EdDSA signature verification failed": return 24
+    print "PASS raw EdDSA roundtrip and legacy malformed/tampered denials"
+    0

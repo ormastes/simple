@@ -2589,6 +2589,21 @@ pub fn rt_process_write_stdin_bytes_some_v1(args: &[Value]) -> Result<Value, Com
     }
 }
 
+/// `rt_process_close_stdin_v1(pid: i64) -> i64`
+/// Closes the child stdin write end so EOF-driven children observe EOF; 0 on success, -1 on unknown child.
+pub fn rt_process_close_stdin_v1(args: &[Value]) -> Result<Value, CompileError> {
+    let pid = piped_arg_pid(args, "rt_process_close_stdin_v1")?;
+    if pid <= 0 {
+        return Ok(Value::Int(-1));
+    }
+    let mut map = PIPED_PROCESSES.lock().unwrap();
+    let Some(process) = map.get_mut(&pid) else {
+        return Ok(Value::Int(-1));
+    };
+    let _ = process.child.stdin.take();
+    Ok(Value::Int(0))
+}
+
 /// Read the same owned stream state consumed by process_read_stdout_result.
 pub fn rt_process_stdout_state(args: &[Value]) -> Result<Value, CompileError> {
     let pid = piped_arg_pid(args, "rt_process_stdout_state")?;

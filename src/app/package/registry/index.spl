@@ -1,6 +1,12 @@
 # Registry Index
 # Parse and query the sparse package index.
 
+use std.nogc_sync_mut.io.env_ops.{home}
+use std.io_runtime.{file_delete}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_list, dir_remove_all, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
+use std.nogc_sync_mut.package.semver.{parse_version, version_greater}
+use std.nogc_sync_mut.package.types.{Version}
 use app.package.registry.types (PackageInfo, VersionEntry, VersionDependency, IndexEntry, SearchResult)
 use app.package.registry.config (default_config, index_entry_url, listing_url, index_path_for, RegistryConfig)
 
@@ -10,11 +16,43 @@ pub fn fetch_index_entry(config: RegistryConfig, name: text) -> IndexEntry:
     IndexEntry(package: pkg, versions: [], dependencies: [])
 
 pub fn latest_version(entry: IndexEntry) -> text:
-    var best = ""
+    var best_stable = ""
+    var best_stable_ver: Version? = nil
+    var best_pre = ""
+    var best_pre_ver: Version? = nil
+
     for ver in entry.versions:
-        if not ver.yanked:
-            best = ver.version
-    best
+        if ver.yanked:
+            continue
+        val (ok, parsed_opt, _) = parse_version(ver.version)
+        if not ok:
+            continue
+        match parsed_opt:
+            Some(parsed):
+                if parsed.prerelease.is_none():
+                    match best_stable_ver:
+                        Some(cur):
+                            if version_greater(parsed, cur):
+                                best_stable_ver = Some(parsed)
+                                best_stable = ver.version
+                        nil:
+                            best_stable_ver = Some(parsed)
+                            best_stable = ver.version
+                else:
+                    match best_pre_ver:
+                        Some(cur):
+                            if version_greater(parsed, cur):
+                                best_pre_ver = Some(parsed)
+                                best_pre = ver.version
+                        nil:
+                            best_pre_ver = Some(parsed)
+                            best_pre = ver.version
+            nil:
+                pass_do_nothing("unparseable version skipped")
+
+    if best_stable != "":
+        return best_stable
+    best_pre
 
 pub fn deps_for_version(entry: IndexEntry, version: text) -> [VersionDependency]:
     var result: [VersionDependency] = []
@@ -33,6 +71,25 @@ pub fn search_packages(config: RegistryConfig, query: text) -> [SearchResult]:
     # Network search not yet implemented
     []
 
-fn clear_cache(config: RegistryConfig) -> bool:
-    # Cache clearing not yet implemented
-    false
+@allow(primitive_api) # reason: boolean cache clear status matches existing clear_cache signature
+pub fn clear_cache(config: RegistryConfig) -> bool:
+    var dir = config.cache_dir
+    if dir == "":
+        return false
+    if dir == "~":
+        dir = home()
+    elif dir.starts_with("~/"):
+        dir = home() + dir.substring(1, dir.byte_len())
+    if not is_dir(dir):
+        return true
+    if not dir_is_real_no_follow(dir):
+        return false
+    for entry in dir_list(dir):
+        val full = dir + "/" + entry
+        if is_dir(full) and dir_is_real_no_follow(full):
+            if not dir_remove_all(full):
+                return false
+        elif file_is_regular_no_follow(full):
+            if not file_delete(full):
+                return false
+    true

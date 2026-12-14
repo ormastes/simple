@@ -1,5 +1,7 @@
 # Private Windows gitlink checkout representation
 
+**Status:** FIXING — projected from `bug_db.sdn` status `fixing` on 2026-12-11; this record had no Status line.
+
 Central ID: `msvc_private_pin_gitlink_native_reparse_2026_11_30`.
 
 Run 46311727902 / Windows MSVC job 141499408484 / source `34d5e266970084f751e277195fb0d9b4c8e80d27` aborted before stage 2 with `path.unreceipted-reparse`. The source pin correctly fetched the recorded SPipe commit `d83f03160925c76a6a6617f7e52c1ebb3c557fd0` through HTTPS. The exception did not report its offending path; that original CI path remains unknown. The four outer pending-link records alone do not establish the cause.

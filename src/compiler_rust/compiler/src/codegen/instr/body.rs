@@ -384,7 +384,9 @@ pub(crate) fn build_vreg_types(
                             | "rt_is_none"
                             | "rt_is_none_variant"
                             | "rt_struct_check_type" => Some(TypeId::BOOL),
-                            "rt_string_eq" | "rt_native_eq" | "rt_native_neq" | "rt_native_cmp" => Some(TypeId::I64),
+                            "rt_string_eq" | "rt_native_eq" | "rt_native_neq" | "rt_native_cmp" | "rt_struct_type_id" => {
+                                Some(TypeId::I64)
+                            }
                             // Array/collection length returns a native i64. Recording
                             // it here types the `len()` result VReg so a CHAINED
                             // `arr.len().to_i64()` (or `.to_u32()` etc.) sees an i64
@@ -468,7 +470,7 @@ pub(crate) fn build_vreg_types(
                         // so they never reach that helper — this arm is where the
                         // Call-shaped half of the family must be typed.
                         let ty = ty.or_else(|| match base {
-                            "rt_slice" | "rt_slice_text_bytes" | "rt_take" | "rt_drop" | "rt_reverse" | "rt_concat" => {
+                            "rt_slice" | "rt_slice_text_bytes" | "rt_string_slice_fresh" | "rt_take" | "rt_drop" | "rt_reverse" | "rt_concat" => {
                                 match args.first().and_then(|a| types_map.get(a).copied()) {
                                     Some(TypeId::STRING) => Some(TypeId::STRING),
                                     _ => None,
@@ -870,6 +872,12 @@ pub fn compile_function_body<M: Module>(
     let mut var_idx = 0u32;
     let implicit_param_slots = implicit_local_param_slots(func);
     let float_closure_creates = super::closures_structs::float_closure_creates(func);
+    let closure_release_plan = super::closures_structs::closure_release_plan(func);
+    let mut closure_result_release: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
+    let mut pinned_float = super::pinned_float::FreshArguments::new(func, !func_ids.pinned_float_readers().is_empty());
+    let mut pinned_text = super::pinned_text::FreshSlices::new(func, !func_ids.pinned_text_readers().is_empty());
+    let mut reader_sources = HashMap::new();
+    let mut closure_create_unscoped: HashMap<crate::mir::VReg, cranelift_codegen::ir::Value> = HashMap::new();
 
     for i in 0..implicit_param_slots {
         let var = Variable::from_u32(var_idx);
@@ -996,6 +1004,15 @@ pub fn compile_function_body<M: Module>(
             sandbox_fuel_var = Some(fuel_var);
         }
     }
+    let aot_safepoint_var = if !jit_runtime_errors && runtime_funcs.contains_key("rt_pool_safepoint") {
+        let safepoint_var = Variable::from_u32(var_idx + 513);
+        builder.declare_var(safepoint_var, types::I64);
+        let init = builder.ins().iconst(types::I64, 1);
+        builder.def_var(safepoint_var, init);
+        Some(safepoint_var)
+    } else {
+        None
+    };
     let mut sandbox_emitted_blocks: HashSet<BlockId> = HashSet::new();
 
     // If this is an outlined lambda, hydrate captured locals from the closure struct.
@@ -1011,10 +1028,10 @@ pub fn compile_function_body<M: Module>(
             // bit-preserving — exactly the bits `rt_closure_set_capture` seated
             // in `compile_closure_create`.
             let get_capture_id = runtime_funcs["rt_closure_get_capture"];
-            let get_capture_ref = module.declare_func_in_func(get_capture_id, builder.func);
+            let get_capture = crate::codegen::closure_abi::ClosureOp::GetCapture.bind(module, &mut builder, runtime_funcs, get_capture_id);
             for (idx, local_index) in meta.lambda_capture_local_indices.iter().enumerate() {
                 let idx_val = builder.ins().iconst(types::I32, idx as i64);
-                let val = if !fam_arrays && !baremetal {
+                let val = if !fam_arrays && !baremetal && matches!(get_capture, crate::codegen::closure_abi::ClosureCall::Direct(_)) {
                     let hdr_block = builder.create_block();
                     let load_block = builder.create_block();
                     let slow_block = builder.create_block();
@@ -1049,16 +1066,14 @@ pub fn compile_function_body<M: Module>(
 
                     builder.switch_to_block(slow_block);
                     builder.seal_block(slow_block);
-                    let cap_call = adapted_call(&mut builder, get_capture_ref, &[closure_param, idx_val]);
-                    let slow_val = builder.inst_results(cap_call)[0];
+                    let slow_val = get_capture.emit(&mut builder, &[closure_param, idx_val]);
                     builder.ins().jump(done_block, &[slow_val]);
 
                     builder.switch_to_block(done_block);
                     builder.seal_block(done_block);
                     builder.block_params(done_block)[0]
                 } else {
-                    let cap_call = adapted_call(&mut builder, get_capture_ref, &[closure_param, idx_val]);
-                    builder.inst_results(cap_call)[0]
+                    get_capture.emit(&mut builder, &[closure_param, idx_val])
                 };
                 let var = if let Some(&var) = variables.get(local_index) {
                     var
@@ -1379,6 +1394,12 @@ pub fn compile_function_body<M: Module>(
                     extra_var_base,
                     implicit_param_slots,
                     float_closure_creates: &float_closure_creates,
+                    closure_release_plan: &closure_release_plan,
+                    closure_result_release: &mut closure_result_release,
+                    pinned_text: &mut pinned_text,
+                    pinned_float: &mut pinned_float,
+                    closure_create_unscoped: &mut closure_create_unscoped,
+                    reader_sources: &mut reader_sources,
                     vreg_from_local: &mut vreg_from_local,
                     func,
                     entry_block,
@@ -1396,6 +1417,7 @@ pub fn compile_function_body<M: Module>(
                     nil_tainted: &mut nil_tainted,
                     nil_tainted_locals: &mut nil_tainted_locals,
                     pool_worker_flag: &mut pool_worker_flag,
+                    aot_safepoint_var,
                     fn_arities,
                     ambiguous_names,
                     enum_defs,
@@ -1428,6 +1450,12 @@ pub fn compile_function_body<M: Module>(
                     extra_var_base,
                     implicit_param_slots,
                     float_closure_creates: &float_closure_creates,
+                    closure_release_plan: &closure_release_plan,
+                    closure_result_release: &mut closure_result_release,
+                    pinned_text: &mut pinned_text,
+                    pinned_float: &mut pinned_float,
+                    closure_create_unscoped: &mut closure_create_unscoped,
+                    reader_sources: &mut reader_sources,
                     vreg_from_local: &mut vreg_from_local,
                     func,
                     entry_block,
@@ -1445,6 +1473,7 @@ pub fn compile_function_body<M: Module>(
                     nil_tainted: &mut nil_tainted,
                     nil_tainted_locals: &mut nil_tainted_locals,
                     pool_worker_flag: &mut pool_worker_flag,
+                    aot_safepoint_var,
                     fn_arities,
                     ambiguous_names,
                     enum_defs,
@@ -1487,6 +1516,40 @@ pub fn compile_function_body<M: Module>(
         // Compile terminator
         if returned_via_yield {
             continue;
+        }
+        // Todo 1124: closures this block created and only called are dead
+        // now (`closures_structs::dead_closures_by_block`). Only one whose
+        // creation was unscoped is released: a scope end may already have
+        // freed a scoped one and its address been reused.
+        if let Some(dead) = closure_release_plan.dead_closures_at_end.get(&mir_block.id) {
+            if let Some(&release_id) = runtime_funcs.get("rt_closure_release_fresh") {
+                for v in dead {
+                    let (Some(&closure), Some(&unscoped)) = (vreg_values.get(v), closure_create_unscoped.get(v)) else {
+                        continue;
+                    };
+                    let release = builder.create_block();
+                    let cont = builder.create_block();
+                    builder.ins().brif(unscoped, release, &[], cont, &[]);
+                    builder.switch_to_block(release);
+                    builder.seal_block(release);
+                    let release_ref = module.declare_func_in_func(release_id, builder.func);
+                    let call = builder.ins().call(release_ref, &[closure]);
+                    if let (Some(&(source, accepted)), Some(&free_id)) = (reader_sources.get(v), runtime_funcs.get("rt_array_free")) {
+                        let released = builder.inst_results(call)[0];
+                        let released = builder.ins().icmp_imm(IntCC::NotEqual, released, 0);
+                        let may_free = builder.ins().band(released, accepted);
+                        let free = builder.create_block();
+                        builder.ins().brif(may_free, free, &[], cont, &[]);
+                        builder.switch_to_block(free);
+                        builder.seal_block(free);
+                        let free_ref = module.declare_func_in_func(free_id, builder.func);
+                        builder.ins().call(free_ref, &[source]);
+                    }
+                    builder.ins().jump(cont, &[]);
+                    builder.switch_to_block(cont);
+                    builder.seal_block(cont);
+                }
+            }
         }
         if skip_entry_terminator && mir_block.id == func.entry_block {
             continue;
@@ -1576,7 +1639,7 @@ pub fn compile_function_body<M: Module>(
                     } else {
                         // Use signature return type (main returns I32 for C ABI,
                         // all others use I64 to match uniform signature convention)
-                        let ret_ty = if func.name == "main" {
+                        let ret_ty = if crate::codegen::shared::returns_c_int_exit_code(&func.name) {
                             types::I32
                         } else {
                             crate::codegen::runtime_sffi::RUNTIME_FUNCS
@@ -2089,6 +2152,26 @@ mod tests {
             build_vreg_types(&func, &HashMap::new()).get(&present).copied(),
             Some(TypeId::BOOL)
         );
+    }
+
+    /// The erased-receiver owner chain compares this id inline; an untyped
+    /// dest sent every compare through an `rt_native_eq` call.
+    #[test]
+    fn build_vreg_types_stamps_rt_struct_type_id_call_i64() {
+        let mut func = MirFunction::new("test".to_string(), TypeId::I64, Visibility::Private);
+        let value = func.new_vreg();
+        let id = func.new_vreg();
+
+        let entry = func.block_mut(BlockId(0)).unwrap();
+        entry.instructions.push(MirInst::ConstInt { dest: value, value: 3 });
+        entry.instructions.push(MirInst::Call {
+            dest: Some(id),
+            target: CallTarget::from_name("rt_struct_type_id"),
+            args: vec![value],
+        });
+        entry.terminator = Terminator::Return(Some(id));
+
+        assert_eq!(build_vreg_types(&func, &HashMap::new()).get(&id).copied(), Some(TypeId::I64));
     }
 
     #[test]

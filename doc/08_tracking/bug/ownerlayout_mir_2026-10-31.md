@@ -1,5 +1,7 @@
 # ownerlayout MIR failures (stage3 self-host), 2026-10-31
 
+**Status:** FIXED — projected from `bug_db.sdn` status `verified` on 2026-12-11; this record had no Status line.
+
 ## Root bugs
 
 1. Two distinct `struct CompileError` exist (`src/compiler/10.frontend/core/backend_types.spl:429`, fields message/phase/location; `src/compiler/70.backend/backend/backend_types.spl:402`, fields message/phase/has_location/location). In an entry-closure build the bare name is flagged conflicting. When MIR cannot resolve the receiver's HIR type symbol (result of `unwrap_err()`, a `match` `Err(error)` binding, a `var x = self.method()` result), `function_lowering.spl` falls back to `struct_value_syms[local]` (bare name) and fails closed (`function_lowering.spl:1904`). Root fix: owner resolution must use the HIR-resolved symbol, not the bare name.

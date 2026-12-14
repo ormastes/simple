@@ -1,4 +1,5 @@
 # native-build: std.env closure blocked by unsupported array/text methods
+Status: closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
 ## Verification pending 2026-11-25 — remaining native-method gap (text.find) landed in source; native run env-blocked
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
@@ -136,3 +137,13 @@ array find/join/last/pop and text methods still fail.
 - Re-verified `test/01_unit/compiler/mir/env_closure_text_array_method_lowering_spec.spl` (`5/5` PASS in `--mode=interpreter` on ARM64 Linux).
 - Synced doc status to `fix-implemented-verification-pending` (was mistakenly titled `Closed 2026-11-25` while shard status is `fix-implemented-verification-pending`).
 - Status remains `fix-implemented-verification-pending` (`wait-verify`): whole-closure Stage 3 `native-build` + `env_get("HOME")` execution remains pending.
+
+## Wave 6 Lane 4 Verification & Closure Receipt (2026-12-14, `rc-74`)
+
+- **Status:** `closed`
+- **RC binary:** `simple-bootstrap-1.0.0-rc.74-linux-aarch64` (digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`, ancestor `da3618d33f3e1bd44482cfab9abe8398bf0c1505`).
+- **Fix ancestry:** `cdd577689a7` is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505`.
+- **Workarounds:** zero active workarounds in `src/`.
+- **Native `rc-74` LLVM `--entry-closure` probe (`env_closure_probe.spl`, importing `std.env.variables.{env_get, expand_var}` and invoking `.find`, `.substring`, `.push`, `.join`, `.last`, `.pop` inside closures capturing `text` and `[text]`):** PASS (build 39.18s / 461024 kB max RSS, run `exit=0` / 1240 kB max RSS, stdout `home_nonempty=true expanded=fallback t=ALPHA:ok a=one,two,three,four|four|four`).
+- **Reproducer spec (`test/01_unit/compiler/mir/env_closure_text_array_method_lowering_spec.spl`, `--mode=interpreter`):** `5/5` PASS (`17917ms`).
+- **Prevention spec (`test/01_unit/compiler/mir/env_closure_captured_collection_methods_prevention_spec.spl`, `--mode=interpreter`):** `3/3` PASS (`11230ms`).

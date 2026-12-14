@@ -106,3 +106,18 @@ on this lane.**
 ## 2026-11-13 triage (live-P3 lane l1, work/live-p3-l1-20261113, base f790f7f266e)
 
 **OPEN-BLOCKED (confirmed)** — Receipt-side fix present at this base (`last_image_source_pixels`/`last_image_examined_pixels`, 9 refs in `backend_baremetal.spl`, grep). No `qemu-system-*` on this Windows lane and native timing entrypoints are lane-forbidden, so the p50/p95 timing verdict half of "Required resolution" stays unproducible here; grant unchanged (Linux-hosted lane with the self-hosted binary).
+
+
+---
+
+## 2026-12-11 (lane H, work/rel100-ss2-lane-h-20261211, base ba39f22f819)
+
+**OPEN-BLOCKED stands.** Host: aarch64 Linux, no `qemu-system-*` installed, and
+the deployed `bin/simple` is the bootstrap CLI (`compile` / `native-build`
+only, no `test`). One native attempt was made: a 128x128 full-scan vs
+bounded-scan probe over `BaremetalBackend.draw_image`, built with
+`native-build --source src/lib --source src/os --entry-closure`. It was killed
+by its 500 s timeout while still in the frontend (`[scv] decode
+progress=15000/51776`), so no binary and no timing sample exist. The probe was
+not committed. The timing verdict still needs a host with QEMU, or a native
+build budget well beyond 500 s on a quiet machine.

@@ -955,6 +955,10 @@ bootstrap_tree_rss_cap_kill_line() {
 # price); test/01_unit/compiler/driver/native_build_pool_refusal_spec.spl pins
 # the two equal.
 BOOTSTRAP_TREE_RSS_FLOOR_MIR_WORKER_KB=26424115
+# Linux per-file unit worker price, KiB: mirror of product_policy_hir_worker
+# under SIMPLE_FILE_WORKERS=1 (scripts/bootstrap/lib/product-frontend-policy.shs,
+# measured 12004..12111 MiB). The compiler admits unit workers at this price.
+BOOTSTRAP_TREE_RSS_POSIX_FILE_WORKER_KIB=13107200
 bootstrap_tree_rss_two_worker_floor() {
   btr_tf_requested=$1 btr_tf_fit=$2 btr_tf_small=$3 btr_tf_mode=$4
   btr_tf_avail=$5 btr_tf_reserve=$6 btr_tf_ceiling=$7
@@ -1247,7 +1251,65 @@ bootstrap_tree_rss_whole_build_plan() {
 # WORKERS so a refusal (host headroom consumed by another lane, fixture hooks
 # present, ...) is reported here with the owners' own reason, before the
 # phase starts, instead of as an exit-125 receipt minutes later.
+# On Linux the shell retains its running script as an open file across cd.
+# A relative $0 cannot be resolved against the later verifier working directory.
+# Require the unique open launcher of this name to be the pinned source path.
+bootstrap_tree_rss_pinned_launcher() {
+  [ -d "/proc/$$/fd" ] || return 1
+  btr_pl_expected=$(readlink -f "$1") || return 1
+  [ "$btr_pl_expected" = "$1" ] || return 1
+  btr_pl_seen=0
+  for btr_pl_fd in /proc/$$/fd/*; do
+    btr_pl_path=$(readlink "$btr_pl_fd" 2>/dev/null) || continue
+    case "$btr_pl_path" in
+      */"${0##*/}")
+        [ "$btr_pl_path" = "$btr_pl_expected" ] || return 1
+        btr_pl_seen=1 ;;
+    esac
+  done
+  [ "$btr_pl_seen" = 1 ]
+}
+
 bootstrap_tree_rss_whole_build_export() {
+  # These two established call sites run after Stage 2 admission in the
+  # pinned source root. Generic callers retain the cold whole-build policy.
+  case "${0##*/}" in
+    bootstrap-from-scratch.sh)
+      if [ -n "${2:-}" ] && [ "${repo_root:-}" = "$2" ] &&
+         [ "$(pwd -P)" = "$2" ] &&
+         [ "${bootstrap_entry_dir:-}" = "$2/scripts/bootstrap" ] &&
+         [ "${stage2_tests_status:-}" = 0 ] && [ "${stage2_status:-}" = 0 ] &&
+         [ "${stage2_tests_build_threads:-}" = "$1" ] &&
+         [ "${stage2_tests_workers:-}" = "${BOOTSTRAP_VERIFY_TEST_WORKERS:-}" ] &&
+         [ "${stage2_tests_root:-}" = "${output_dir:-}/stage2-compiler-tests/${PLATFORM:-}" ] &&
+         [ "${stage2_tests_work:-}" = "$stage2_tests_root/verification" ] &&
+         [ "${stage2_tests_summary:-}" = "$stage2_tests_work/summary.env" ] &&
+         bootstrap_tree_rss_pinned_launcher "$2/scripts/bootstrap/bootstrap-from-scratch.sh" &&
+         [ -f "$2/scripts/bootstrap/lib/stage2-slim-cgroup.shs" ]; then
+        . "$2/scripts/bootstrap/lib/stage2-slim-cgroup.shs"
+        if stage2_slim_admitted_candidate "${stage2_admitted_absolute:-}" "${stage2_tests_sha:-}"; then
+          stage2_verification_rss_export "$1" "$2" "${stage2_tests_strategy:-}" "${stage2_tests_profile:-}" "${PLATFORM:-}"
+          return $?
+        fi
+      fi ;;
+    admit-built-stage2-compiler-tests.shs)
+      if [ -n "${2:-}" ] && [ "${src:-}" = "$2" ] && [ "$(pwd -P)" = "$2" ] &&
+         [ "${admit_threads:-}" = "$1" ] &&
+         [ "${root:-}" = "${out:-}/stage2-compiler-tests/${plat:-}" ] &&
+         [ "${work:-}" = "$root/verification" ] &&
+         bootstrap_tree_rss_pinned_launcher "$2/scripts/bootstrap/admit-built-stage2-compiler-tests.shs" &&
+         [ -f "$2/scripts/bootstrap/lib/stage2-slim-cgroup.shs" ]; then
+        . "$2/scripts/bootstrap/lib/stage2-slim-cgroup.shs"
+        if stage2_slim_admitted_candidate "${compiler:-}" "${sha:-}"; then
+          stage2_verification_rss_export "$1" "$2" "${strategy:-}" "${profile:-}" "${plat:-}"
+          return $?
+        fi
+      fi ;;
+  esac
+  bootstrap_tree_rss_whole_build_default_export "$@"
+}
+
+bootstrap_tree_rss_whole_build_default_export() {
   btr_we_requested=$(bootstrap_tree_rss_canonical_uint "${1:-}" 3)
   # Attribution is rebuilt by bootstrap_tree_rss_scaled_timeout per phase.
   BOOTSTRAP_VERIFY_TIMEOUT_SOURCE=
@@ -1306,20 +1368,29 @@ bootstrap_tree_rss_whole_build_export() {
       # worker), which Phase C then refuses when SIMPLE_FILE_WORKERS=1. Keep
       # two-pass / explicit-1 requests untouched and cap at available - reserve
       # and the two-worker default ceiling.
+      # The floor must buy two workers at the price the compiler admits them
+      # (base + 2 x BOOTSTRAP_TREE_RSS_POSIX_FILE_WORKER_KIB). Under that it
+      # only LOWERED the plan cap: 2026-12-12 Lane A (36 GiB scope, available
+      # 37252036 KiB - 24 GiB reserve) cut a 32505856 KiB one-worker plan to a
+      # "2-worker" 12086212 KiB cap; the compiler admitted 0 workers, ran 1
+      # serial unit beside a 3.5 GiB coordinator, and the guard killed it at
+      # unit 4 (rss-cap-exceeded, peak 12109924 KiB). Below the need the
+      # one-worker plan stands.
+      btr_we_need=$((BOOTSTRAP_TREE_RSS_PHASE_BASE_KIB + 2 * BOOTSTRAP_TREE_RSS_POSIX_FILE_WORKER_KIB))
       if [ "${SIMPLE_FILE_WORKERS:-1}" = 1 ] &&
          [ "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" = enforce ] &&
          [ "$btr_we_requested" -ge 2 ] && [ "$bootstrap_tree_rss_plan_workers" -eq 1 ]; then
         btr_we_reserve=$(bootstrap_tree_rss_host_reserve_kib "$bootstrap_tree_rss_host_total_kib" "${2:-}")
         if bootstrap_tree_rss_is_uint "${btr_wb_raw_avail:-}" 15 &&
            bootstrap_tree_rss_is_uint "$btr_we_reserve" 15 &&
-           [ "$bootstrap_tree_rss_plan_cap_kib" -ge 10485760 ] &&
+           [ "$bootstrap_tree_rss_plan_cap_kib" -ge "$btr_we_need" ] &&
            [ "$btr_wb_raw_avail" -gt "$btr_we_reserve" ]; then
           btr_we_headroom=$((btr_wb_raw_avail - btr_we_reserve))
           btr_we_cap=$bootstrap_tree_rss_plan_cap_kib
           [ "$btr_we_cap" -le "$btr_we_headroom" ] || btr_we_cap=$btr_we_headroom
           btr_we_def_ceil=$(bootstrap_tree_rss_ceiling_kib 2 "$bootstrap_tree_rss_host_total_kib")
           [ "$btr_we_cap" -le "$btr_we_def_ceil" ] || btr_we_cap=$btr_we_def_ceil
-          if [ "$btr_we_cap" -ge 10485760 ]; then
+          if [ "$btr_we_cap" -ge "$btr_we_need" ]; then
             bootstrap_tree_rss_plan_workers=2
             bootstrap_tree_rss_plan_cap_kib=$btr_we_cap
             bootstrap_tree_rss_plan_ceiling_kib=0
@@ -1331,6 +1402,8 @@ bootstrap_tree_rss_whole_build_export() {
             bootstrap_tree_rss_plan_summary="${bootstrap_tree_rss_plan_summary}; POSIX per-file route: 2 unit workers under ${btr_we_cap} KiB, measured available ${btr_wb_raw_avail} KiB minus reserve ${btr_we_reserve} KiB; compiler re-admission remains authoritative"
           fi
         fi
+        [ "$bootstrap_tree_rss_plan_workers" -eq 2 ] ||
+          bootstrap_tree_rss_plan_summary="${bootstrap_tree_rss_plan_summary}; POSIX per-file floor not applied: 2 unit workers need ${btr_we_need} KiB (base ${BOOTSTRAP_TREE_RSS_PHASE_BASE_KIB} + 2 x ${BOOTSTRAP_TREE_RSS_POSIX_FILE_WORKER_KIB}) within the plan cap and available ${btr_wb_raw_avail:-unknown} KiB minus reserve ${btr_we_reserve:-unknown} KiB"
       fi ;;
   esac
   SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=$bootstrap_tree_rss_plan_cap_kib

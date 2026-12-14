@@ -21,6 +21,7 @@ use compiler.backend.llvm_target.{LlvmTargetConfig}
 use compiler.backend.llvm_backend_tools.{compile_ir_to_object, extract_symbols_nm, llc_available}
 use compiler.backend.llvm_capability.{find_archive_portable, find_nm_portable, find_objcopy_portable, find_objdump_portable}
 use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
+use compiler.backend.simple_core_runtime_archive.{hosted_simple_core_archive_v1, hosted_simple_core_bundle_v1, hosted_simple_core_snapshot_v1, hosted_simple_core_family_owner_v1, HostedSimpleCoreSnapshot}
 use compiler.backend.runtime_compiler.{compile_runtime_objects, runtime_object_profile_v1, runtime_select_c_profile_v1, runtime_core_c_target_os_v1, runtime_core_c_host_targeted_link_v1, runtime_core_c_platform_link_flags_v1, runtime_core_c_openssl_headers_present_v1, runtime_host_libsystemd_link_flags_v1, runtime_host_libsystemd_present_v1, cleanup_runtime_objects, find_c_compiler, hosted_c_compiler_plan, _get_temp_dir, _obj_ext, _is_windows, _is_mingw, _is_msvc_cc}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -41,7 +42,7 @@ use compiler.backend.verify.allocator_symbol_scan.{flight_allocator_scan_for_pro
 # capsule; canonical sanity intentionally scrubs those environment variables.
 use std.nogc_sync_mut.io_runtime.{host_arch, host_os, env_get, file_copy, file_delete, file_exists, file_read, file_rename, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, process_run, dir_create_all, dir_exists, dir_list_or_empty, dir_remove_all}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time}
-use std.nogc_sync_mut.io.time_ops.{time_now_seconds}
+use std.nogc_async_mut.io.time_ops.{time_now_seconds}
 use compiler.backend.llvm_native_link_stage4_projection.{llvm_link_trace_enabled, llvm_configured_external_link_objects, llvm_external_provider_rpath_flags, llvm_external_provider_retained_symbols, llvm_stage4_final_requested_symbols, llvm_stage4_file_hash_rows, llvm_stage4_selected_archive_hash_rows, llvm_stage4_cleanup_candidate_inputs, llvm_stage4_profile_failure, llvm_stage4_receipt_failure, llvm_stage4_candidate_archive_inventory, llvm_stage4_project_selected_archives}
 use compiler.common.cache.reverse_reference_facts.{
     reverse_reference_owner_mark_known_v1,
@@ -56,7 +57,7 @@ use compiler.backend.llvm_native_link_stage4_archives.{llvm_stage4_compiler_back
 use compiler.backend.llvm_native_link_hosted_support.{NativeLinkOptions, compile_entry_point_c_with_receipt_v2, native_all_allowed_for_runtime_bundle, cleanup_entry_object_v1}
 use compiler.backend.llvm_native_link_hosted_support.{llvm_native_prefers_size_linker_v1}
 use compiler.backend.llvm_native_link_hosted_support.{llvm_apply_explicit_link_options}
-use compiler.backend.llvm_native_link_runtime_owner.{llvm_runtime_owner_v1, llvm_runtime_owner_compile_bundle_v1, llvm_runtime_owner_compile_owner_v1, llvm_runtime_owner_c_archive_v1, llvm_runtime_owner_coff_flavor_v1, llvm_runtime_owner_c_gnu_archive_v1, llvm_runtime_owner_macho_cputype_v1, llvm_runtime_owner_c_macho_archive_v1}
+use compiler.backend.llvm_native_link_runtime_owner.{llvm_runtime_owner_v1, llvm_runtime_owner_mode_v2, llvm_runtime_owner_policy_resolved_archives_v2, llvm_runtime_owner_compile_bundle_v1, llvm_runtime_owner_compile_owner_v1, llvm_runtime_owner_c_archive_v1, llvm_runtime_owner_coff_flavor_v1, llvm_runtime_owner_c_gnu_archive_v1, llvm_runtime_owner_macho_cputype_v1, llvm_runtime_owner_c_macho_archive_v1}
 use compiler.backend.simpleos_native_symbols.{is_simpleos_x86_64_link, is_simpleos_arm64_link, is_simpleos_riscv64_link, is_simpleos_riscv32_link, simpleos_user_link_arch}
 use compiler.backend.baremetal_native_link.{baremetal_link_arch_v1, link_baremetal_native_v1}
 use compiler.backend.aot_target_normalization.{backend_aot_simpleos_32bit_user_target_error}
@@ -194,7 +195,7 @@ fn _llvm_darwin_snapshot_min_age_s() -> i64:
     if parsed >= 0: parsed else: 1800
 
 fn _llvm_darwin_snapshot_link_inputs(
-    inputs: [text], cache_root: text
+    inputs: [text], cache_root: text, protected_archive: text = ""
 ) -> Result<[text], text>:
     val snapshot_root = cache_root + "/darwin_link_inputs"
     if not dir_create_all(snapshot_root):
@@ -213,7 +214,8 @@ fn _llvm_darwin_snapshot_link_inputs(
         if not dir_create_all(snapshot_dir):
             return Err("darwin-link-input-snapshot-directory-failed:" + snapshot_dir)
         val snapshot_ready = file_exists(snapshot) and
-            input_size >= 0 and file_size_raw(snapshot) == input_size
+            input_size >= 0 and file_size_raw(snapshot) == input_size and
+            (input != protected_archive or file_hash_sha256_or_shell(snapshot) == digest)
         if not snapshot_ready:
             val tmp_path = "{snapshot}.tmp.{getpid()}"
             val _del_tmp = file_delete(tmp_path)
@@ -224,6 +226,8 @@ fn _llvm_darwin_snapshot_link_inputs(
                 val _rm_tmp = file_delete(tmp_path)
                 if not file_exists(snapshot) or (input_size >= 0 and file_size_raw(snapshot) != input_size):
                     return Err("darwin-link-input-snapshot-copy-failed:" + input)
+        if input == protected_archive and file_hash_sha256_or_shell(snapshot) != digest:
+            return Err("darwin-link-input-snapshot-digest-mismatch:" + input)
         val _touch = file_write(snapshot_dir + "/.last-use", "")
         snapshots.push(snapshot)
     if snapshots.len() != inputs.len():
@@ -343,6 +347,38 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
         return native_link_without_startup_v2(
             link_baremetal_native_v1(user_objects, output, baremetal_arch, options.linker_flags))
 
+    val bundle = if options.runtime_bundle != "": options.runtime_bundle else: env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+    val use_core = not stage4_requested and hosted_simple_core_bundle_v1(bundle)
+    val archive_policy = hosted_simple_core_family_owner_v1()
+    if use_core and (env_get("SIMPLE_RUNTIME_OWNER") ?? "").lower() == "hybrid":
+        return Err("simple-core bundle cannot link a hybrid C runtime owner")
+    val pin = (env_get("SIMPLE_SIMPLE_CORE_PATH") ?? "") != "" or (env_get("SIMPLE_CORE_RUNTIME_PATH") ?? "") != ""
+    if use_core and archive_policy and pin:
+        return Err("simple-core archive pin conflicts with runtime-owner family archives")
+    if use_core and options.xray_thread_context_v1:
+        return Err("XRAY-E-CONTEXT-RUNTIME: thread hooks require a hosted source-built core-C runtime")
+    if use_core and not archive_policy and native_tool_strict_requested_v1():
+        return Err("managed native links do not admit a standalone simple-core archive")
+    val source = if use_core and not archive_policy: hosted_simple_core_archive_v1()? else: ""
+    val snapshot = hosted_simple_core_snapshot_v1(source, _get_temp_dir())?
+    val result = link_llvm_native_admitted_v2(user_objects, output, options, source, snapshot, trace, verbose, pid, stage4_requested)
+    if snapshot.path != "":
+        val retain = llvm_should_retain_link_inputs_v1(output, result.is_ok(), false)
+        val command = output + ".link-command.txt"
+        val response = output + ".link.rsp"
+        val replay = retain and ((file_exists(command) and file_read(command).contains(snapshot.path)) or
+            (file_exists(response) and file_read(response).contains(snapshot.path)))
+        if not replay:
+            dir_remove_all(snapshot.directory)
+        if result.is_ok() and file_hash_sha256_or_shell(source) != snapshot.digest:
+            if not remove_file_if_exists(result.unwrap().output_path):
+                return Err("simple-core archive changed and linked output cleanup failed: {output}")
+            return Err("simple-core runtime archive changed during link: {source}")
+    result
+
+fn link_llvm_native_admitted_v2(user_objects: [text], output: text, options: NativeLinkOptions,
+        pure_core_archive: text, pure_snapshot: HostedSimpleCoreSnapshot,
+        trace: bool, verbose: bool, pid: i64, stage4_requested: bool) -> Result<NativeLinkedArtifactV2, text>:
     val hosted_target = options.target_triple
     val hosted_os = host_os()
     val hosted_arch = host_arch()
@@ -406,7 +442,11 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
     if native_tool_strict_requested_v1() and bootstrap_native_all != "":
         val _admitted = native_runtime_strict_archives_v1(runtime_path, [bootstrap_native_all])?
     # One owner per rt_* symbol (--runtime-owner / SIMPLE_RUNTIME_OWNER).
-    val runtime_owner = llvm_runtime_owner_v1()?
+    val runtime_owner = if (env_get("SIMPLE_RUNTIME_OWNER_POLICY") ?? "") != "" or (env_get("SIMPLE_RUNTIME_OWNER") ?? "").lower() == "hybrid":
+        llvm_runtime_owner_mode_v2()?
+    else:
+        llvm_runtime_owner_v1()?
+    val pure_simple_family_archives = llvm_runtime_owner_policy_resolved_archives_v2(runtime_owner)?
     if options.startup_extensions == HostedStartupExtensionPolicy.Disabled and runtime_owner != "c":
         return Err("startup extension suppression requires the qualified C runtime owner")
     if runtime_bundle == "core-c-alloc-observer-v1" and runtime_owner != "c":
@@ -451,9 +491,13 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
         "core-c"
     else:
         runtime_bundle
-    val runtime_compile_bundle = llvm_runtime_owner_compile_bundle_v1(runtime_owner,
-        llvm_hosted_runtime_compile_bundle(effective_runtime_bundle, bootstrap_native_all, hosted_os, hosted_target, stage4_requested),
-        bootstrap_native_all, coff_native_all)
+    val effective_c_owner = if runtime_owner == "hybrid": "c" else: runtime_owner
+    val runtime_compile_bundle = if runtime_owner == "simple":
+        effective_runtime_bundle
+    else:
+        llvm_runtime_owner_compile_bundle_v1(effective_c_owner,
+            llvm_hosted_runtime_compile_bundle(effective_runtime_bundle, bootstrap_native_all, hosted_os, hosted_target, stage4_requested),
+            bootstrap_native_all, coff_native_all)
     # Lazy runtime members are qualified for ordinary native x64 MinGW executables.
     # Provider and instrumentation links retain their established eager ownership.
     val allow_mingw_archive = hosted_os == "windows" and hosted_arch == "x86_64" and
@@ -468,22 +512,31 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
     val mingw_archive_application_objects: [text]? = if allow_mingw_archive: Some(user_objects) else: None
     val rt_c_split_profile = runtime_select_c_profile_v1(
         env_get("SIMPLE_RUNTIME_C_PROFILE") ?? "", user_objects, options.libraries)
-    val rt_result = compile_runtime_objects(verbose, options.opt_level, bootstrap_native_all == "", hosted_cc, stage4_requested, runtime_compile_bundle,
-        llvm_runtime_owner_compile_owner_v1(runtime_owner, bootstrap_native_all, coff_native_all),
-        options.xray_thread_context_v1, mingw_archive_application_objects, runtime_owner_target, rt_c_split_profile)
-    if trace:
-        print "[LLVM-LINK] compile_runtime_objects returned"
-    val runtime_objects: [text] = match rt_result:
-        case Ok(paths):
-            paths
-        case Err(err):
-            return Err("Runtime compilation failed: {err}")
+    var runtime_objects: [text] = []
+    if pure_core_archive != "":
+        if trace: print "[LLVM-LINK] simple-core runtime archive: {pure_core_archive}"
+    elif runtime_owner == "simple":
+        if pure_simple_family_archives.len() == 0:
+            return Err("runtime owner 'simple' requires at least one resolved pure-Simple family archive")
+        if trace:
+            print "[LLVM-LINK] skipping C runtime compilation for runtime_owner=simple"
+    else:
+        val rt_result = compile_runtime_objects(verbose, options.opt_level, bootstrap_native_all == "", hosted_cc, stage4_requested, runtime_compile_bundle,
+            llvm_runtime_owner_compile_owner_v1(effective_c_owner, bootstrap_native_all, coff_native_all),
+            options.xray_thread_context_v1, mingw_archive_application_objects, runtime_owner_target, rt_c_split_profile)
+        if trace:
+            print "[LLVM-LINK] compile_runtime_objects returned"
+        runtime_objects = match rt_result:
+            case Ok(paths):
+                paths
+            case Err(err):
+                return Err("Runtime compilation failed: {err}")
     if trace:
         print "[LLVM-LINK] got {runtime_objects.len()} runtime objects"
     # owner=c: the Rust archive cedes every name these C objects define.
     # Bound straight-line (no nested-branch writeback), like runtime_objects.
     val linked_native_all: text = match _llvm_runtime_owner_native_all(
-            coff_flavor, macho_cputype, runtime_owner, bootstrap_native_all, runtime_objects, runtime_owner_target):
+            coff_flavor, macho_cputype, effective_c_owner, bootstrap_native_all, runtime_objects, runtime_owner_target):
         case Ok(path):
             path
         case Err(err):
@@ -510,7 +563,7 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
         hosted_target
     else:
         ""
-    val c_result = compile_entry_point_c_with_receipt_v2(user_objects, pid, verbose, options.opt_level, hosted_cc, entry_target, options.xray_thread_context_v1, options.xray_startup_consumer_v1, options.unit_init_symbols, options.startup_extensions, hosted_target)
+    val c_result = compile_entry_point_c_with_receipt_v2(user_objects, pid, verbose, options.opt_level, hosted_cc, entry_target, options.xray_thread_context_v1, options.xray_startup_consumer_v1, options.unit_init_symbols, options.startup_extensions, hosted_target, pure_core_archive != "")
     if trace:
         print "[LLVM-LINK] entry point compiled"
     val entry_result = match c_result:
@@ -791,6 +844,12 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
         val packed_mingw = allow_mingw_archive and runtime_objects.len() > 0 and
             runtime_objects[runtime_objects.len() - 1].ends_with("_core_c_mingw.a")
         if packed_mingw: all_objects = all_objects.push(entry_obj_path)
+        var pure_archive_i = 0
+        while pure_archive_i < pure_simple_family_archives.len():
+            val pure_archive: text = pure_simple_family_archives[pure_archive_i]
+            all_objects = all_objects.push(pure_archive)
+            runtime_provider_inputs = runtime_provider_inputs.push(pure_archive)
+            pure_archive_i = pure_archive_i + 1
         var runtime_object_i = 0
         while runtime_object_i < runtime_objects.len():
             val runtime_object: text = runtime_objects[runtime_object_i]
@@ -826,9 +885,11 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
     for provider in external_providers:
         all_objects = all_objects.push(provider)
         runtime_provider_inputs = runtime_provider_inputs.push(provider)
+    runtime_provider_inputs = _llvm_append_link_input_if_present(runtime_provider_inputs, pure_snapshot.path)
     if runtime_provider_inputs.len() > 0:
         val provider_bundle = runtime_provider_inputs.join("|")
-        val provider_evidence = "runtime-link-inputs:{provider_bundle}:output:{output}"
+        val core_identity = if pure_core_archive == "": "" else: ":source:{pure_core_archive}:sha256:{pure_snapshot.digest}"
+        val provider_evidence = "runtime-link-inputs:{provider_bundle}:output:{output}{core_identity}"
         for user_object in user_objects:
             llvm_native_link_orchestrator_publish_runtime_provider_v1(
                 user_object, user_object, provider_evidence)
@@ -855,7 +916,7 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
         else:
             configured_cache_root
         val snapshotted_inputs = match _llvm_darwin_snapshot_link_inputs(
-            all_objects, runtime_manifest_root):
+            _llvm_append_link_input_if_present(all_objects, pure_snapshot.path), runtime_manifest_root, pure_snapshot.path):
             case Ok(paths): paths
             case Err(error):
                 dir_create_all(runtime_manifest_root)
@@ -887,6 +948,9 @@ pub fn link_llvm_native_with_receipt_v2(user_objects: [text], output: text, opti
             cleanup_entry_object_v1(entry_obj_path)
             return Err("Darwin runtime/provider manifest publication failed")
 
+    else:
+        # Both application and generated entry objects can import archive members.
+        all_objects = _llvm_append_link_input_if_present(all_objects, pure_snapshot.path)
     val retained_symbols = match llvm_external_provider_retained_symbols(external_providers):
         case Ok(symbols): symbols
         case Err(err):

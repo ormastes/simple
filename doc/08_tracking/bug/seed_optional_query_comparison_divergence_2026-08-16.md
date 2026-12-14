@@ -264,3 +264,19 @@ open in-scope item (Part A verification) and re-confirms the pins.
 Divergence C (semantic error position) remains tracked in its split-out doc and
 is intentionally not covered here. Verdict: STALE (no new code change this
 lane).
+
+## 2026-12-09 — Plain `T? == T` half superseded
+
+The owner decided on 2026-12-09 that `T? == T` is a compile-time type error
+(E1003). See `seed_option_equality_unwraps_inconsistently_2026-12-09.md`.
+
+- **Superseded:** the non-`.?` forms in the 2026-11-09 evidence, such as
+  `ki() == 5` and `bf() == false`. They are now E1003 in every seed lane.
+- **Kept:** the `.?` form stays nil-safe as decided on 2026-11-09. This covers
+  `x.? == true/false`, `false == x.?`, and a local bound directly to `x.?`
+  (`val e = bf().?` then `e == false`).
+  - `reject_option_vs_bare_eq` exempts these forms.
+  - Pins: `exists_check_bool_compare_jit.rs` (2/2) and
+    `exists_check_eq_raw_scalar_uses_tagged_equality`.
+- **Spec change:** `exists_check_bool_payload_compare_spec.spl` example 10
+  (`int_five() == 5`) now asserts `int_five() == Some(5)`. The spec is 10/0.

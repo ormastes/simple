@@ -13,64 +13,34 @@
 
 #if defined(__APPLE__)
 
-#include "async_driver.h"
-
-#include <sys/event.h>
-#include <sys/socket.h>
-#include <sys/uio.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <errno.h>
-#include <stdlib.h>
-#include <string.h>
-#include <pthread.h>
-#include <sched.h>
-
-/* ================================================================
- * Operation Types
- * ================================================================ */
-
-#define OP_ACCEPT   1
-#define OP_CONNECT  2
-#define OP_RECV     3
-#define OP_SEND     4
-#define OP_SENDFILE 5
-#define OP_READ     6
-#define OP_WRITE    7
-#define OP_OPEN     8
-#define OP_CLOSE    9
-#define OP_FSYNC    10
-#define OP_TIMEOUT  11
+#define SPL_ASYNC_KQUEUE_PRELUDE
+#include "async_kqueue_common.h"
 
 /* ================================================================
  * Pending Operation
  * ================================================================ */
 
 typedef struct {
-    int64_t     op_id;
-    int         op_type;
-    int64_t     fd;
-    char*       buf;
-    int64_t     buf_len;
-    int64_t     offset;
-    const char* path;         /* for open: owned copy */
-    int64_t     flags;        /* for open: O_* flags */
-    int64_t     mode;         /* for open: mode_t */
-    int64_t     sock_fd;      /* for sendfile */
-    int64_t     file_fd;      /* for sendfile */
-    int64_t     timeout_ms;   /* for timeout */
-    const char* addr;         /* for connect: owned copy */
-    int64_t     port;         /* for connect */
-    int         submitted;    /* 1 if flushed to kqueue / threadpool */
-    int         completed;    /* 1 if done */
-    int64_t     result;       /* completion result */
+    SPL_KQUEUE_PENDING_OP_COMMON_FIELDS;
 } pending_op;
 
 /* ================================================================
  * Driver Structure
  * ================================================================ */
+
+typedef struct {
+    int64_t op_id;
+    int     op_type;
+    int64_t fd;
+    int64_t flags;
+    int64_t mode;
+    int64_t offset;
+    int64_t buf_len;
+    char*   buf;
+    char*   path;
+} tp_work_item;
+
+#define KQ_TP_WAKE_IDENT ((uintptr_t)0x53504c5450ULL)
 
 typedef struct {
     spl_driver      base;
@@ -85,8 +55,8 @@ typedef struct {
     pthread_t*      pool_threads;
     int             pool_size;
 
-    /* work queue: ring buffer of pending_op pointers */
-    pending_op**    work_queue;
+    /* work queue: ring buffer of value items owned cleanly by workers */
+    tp_work_item*   work_queue;
     int64_t         work_head;
     int64_t         work_tail;
     int64_t         work_cap;
@@ -103,48 +73,75 @@ typedef struct {
     volatile int    shutdown;
 } kqueue_driver;
 
+static int64_t kq_platform_sendfile(pending_op* op) {
+    off_t sent_len = (off_t)op->buf_len;
+    /* macOS sendfile: sendfile(fd, s, offset, &len, hdtr, flags) */
+    int rc = sendfile((int)op->file_fd, (int)op->sock_fd,
+                      (off_t)op->offset, &sent_len, NULL, 0);
+    if (rc == 0 || (rc == -1 && errno == EAGAIN)) {
+        return (int64_t)sent_len;
+    }
+    return -errno;
+}
+
 #include "async_kqueue_common.h"
 
 /* ================================================================
  * Threadpool Worker
  * ================================================================ */
 
-static void execute_file_op(pending_op* op) {
+static int64_t execute_file_op(tp_work_item* op) {
+    int64_t res = -ENOTSUP;
     switch (op->op_type) {
     case OP_READ: {
         op->buf = (char*)malloc((size_t)op->buf_len);
-        if (!op->buf) { op->result = -ENOMEM; break; }
+        if (!op->buf) { res = -ENOMEM; break; }
         ssize_t r = pread((int)op->fd, op->buf, (size_t)op->buf_len, (off_t)op->offset);
-        op->result = (r >= 0) ? r : -errno;
+        res = (r >= 0) ? (int64_t)r : (int64_t)(-errno);
         break;
     }
     case OP_WRITE: {
         ssize_t r = pwrite((int)op->fd, op->buf, (size_t)op->buf_len, (off_t)op->offset);
-        op->result = (r >= 0) ? r : -errno;
+        res = (r >= 0) ? (int64_t)r : (int64_t)(-errno);
         break;
     }
     case OP_OPEN: {
         int fd = open(op->path, (int)op->flags, (mode_t)op->mode);
-        op->result = (fd >= 0) ? fd : -errno;
+        res = (fd >= 0) ? (int64_t)fd : (int64_t)(-errno);
         break;
     }
     case OP_CLOSE:
-        op->result = (close((int)op->fd) == 0) ? 0 : -errno;
+        res = (close((int)op->fd) == 0) ? 0 : (int64_t)(-errno);
         break;
     case OP_FSYNC:
-        op->result = (fsync((int)op->fd) == 0) ? 0 : -errno;
+        res = (fsync((int)op->fd) == 0) ? 0 : (int64_t)(-errno);
         break;
     default:
-        op->result = -ENOTSUP;
+        res = -ENOTSUP;
         break;
     }
-    op->completed = 1;
+    return res;
+}
+
+static void kq_push_done_completion(kqueue_driver* kd, spl_completion sc) {
+    pthread_mutex_lock(&kd->done_mutex);
+    if ((kd->done_tail - kd->done_head) < kd->done_cap) {
+        kd->done_queue[kd->done_tail % kd->done_cap] = sc;
+        kd->done_tail++;
+    } else if (sc.data) {
+        free(sc.data);
+    }
+    pthread_mutex_unlock(&kd->done_mutex);
+
+    struct kevent trig;
+    EV_SET(&trig, KQ_TP_WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    (void)kevent(kd->kq_fd, &trig, 1, NULL, 0, NULL);
 }
 
 static void* threadpool_worker(void* arg) {
     kqueue_driver* kd = (kqueue_driver*)arg;
     while (!kd->shutdown) {
-        pending_op* op = NULL;
+        tp_work_item item;
 
         pthread_mutex_lock(&kd->work_mutex);
         while (kd->work_head == kd->work_tail && !kd->shutdown)
@@ -153,30 +150,30 @@ static void* threadpool_worker(void* arg) {
             pthread_mutex_unlock(&kd->work_mutex);
             break;
         }
-        op = kd->work_queue[kd->work_head % kd->work_cap];
+        item = kd->work_queue[kd->work_head % kd->work_cap];
         kd->work_head++;
         pthread_mutex_unlock(&kd->work_mutex);
 
-        if (!op) continue;
-        execute_file_op(op);
-
-        /* push completion to done queue */
-        pthread_mutex_lock(&kd->done_mutex);
-        int64_t next_tail = (kd->done_tail + 1) % kd->done_cap;
-        if (next_tail != kd->done_head % kd->done_cap) {
-            spl_completion sc_tp = {
-                .id = op->op_id, .result = op->result, .flags = 0,
-                .data = NULL, .data_len = 0
-            };
-            if (op->op_type == OP_READ && op->result > 0) {
-                sc_tp.data     = op->buf;
-                sc_tp.data_len = op->result;
-                op->buf        = NULL;
-            }
-            kd->done_queue[kd->done_tail % kd->done_cap] = sc_tp;
-            kd->done_tail++;
+        int64_t res = execute_file_op(&item);
+        if (item.path) {
+            free(item.path);
+            item.path = NULL;
         }
-        pthread_mutex_unlock(&kd->done_mutex);
+
+        spl_completion sc_tp = {
+            .id = item.op_id, .result = res, .flags = 0,
+            .data = NULL, .data_len = 0
+        };
+        if (item.op_type == OP_READ && res > 0 && item.buf) {
+            sc_tp.data = item.buf;
+            sc_tp.data_len = res;
+            item.buf = NULL;
+        } else if (item.buf) {
+            free(item.buf);
+            item.buf = NULL;
+        }
+
+        kq_push_done_completion(kd, sc_tp);
     }
     return NULL;
 }
@@ -201,6 +198,17 @@ static void kq_destroy(spl_driver* d) {
     pthread_cond_destroy(&kd->work_cond);
     pthread_mutex_destroy(&kd->done_mutex);
 
+    while (kd->work_head != kd->work_tail) {
+        tp_work_item* rem = &kd->work_queue[kd->work_head % kd->work_cap];
+        if (rem->buf) free(rem->buf);
+        if (rem->path) free(rem->path);
+        kd->work_head++;
+    }
+    while (kd->done_head != kd->done_tail) {
+        spl_completion* rem = &kd->done_queue[kd->done_head % kd->done_cap];
+        if (rem->data) free(rem->data);
+        kd->done_head++;
+    }
     free(kd->work_queue);
     free(kd->done_queue);
 
@@ -242,103 +250,74 @@ static int64_t kq_flush(spl_driver* d) {
     for (int64_t i = 0; i < kd->ops_cap; i++) {
         pending_op* op = &kd->ops[i];
         if (op->op_id == 0 || op->submitted || op->completed) continue;
+        (void)kq_flush_net_or_timer_op(kd, op, &submitted);
+    }
 
-        switch (op->op_type) {
-        case OP_ACCEPT: {
-            struct kevent ev;
-            EV_SET(&ev, (uintptr_t)op->fd, EVFILT_READ, EV_ADD | EV_ONESHOT,
-                   0, 0, (void*)(intptr_t)op->op_id);
-            kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-            op->submitted = 1;
-            submitted++;
-            break;
-        }
-        case OP_CONNECT: {
-            struct sockaddr_in sa;
-            memset(&sa, 0, sizeof(sa));
-            sa.sin_family = AF_INET;
-            sa.sin_port = htons((uint16_t)op->port);
-            inet_pton(AF_INET, op->addr, &sa.sin_addr);
-            set_nonblocking((int)op->fd);
-            int rc = connect((int)op->fd, (struct sockaddr*)&sa, sizeof(sa));
-            if (rc == 0) {
-                op->result = 0;
-                op->completed = 1;
-            } else if (errno == EINPROGRESS) {
-                struct kevent ev;
-                EV_SET(&ev, (uintptr_t)op->fd, EVFILT_WRITE,
-                       EV_ADD | EV_ONESHOT, 0, 0, (void*)(intptr_t)op->op_id);
-                kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-            } else {
-                op->result = -errno;
-                op->completed = 1;
-            }
-            op->submitted = 1;
-            submitted++;
-            break;
-        }
-        case OP_RECV: {
-            struct kevent ev;
-            EV_SET(&ev, (uintptr_t)op->fd, EVFILT_READ, EV_ADD | EV_ONESHOT,
-                   0, 0, (void*)(intptr_t)op->op_id);
-            kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-            op->submitted = 1;
-            submitted++;
-            break;
-        }
-        case OP_SEND: {
-            struct kevent ev;
-            EV_SET(&ev, (uintptr_t)op->fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT,
-                   0, 0, (void*)(intptr_t)op->op_id);
-            kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-            op->submitted = 1;
-            submitted++;
-            break;
-        }
-        case OP_SENDFILE: {
-            struct kevent ev;
-            EV_SET(&ev, (uintptr_t)op->sock_fd, EVFILT_WRITE,
-                   EV_ADD | EV_ONESHOT, 0, 0, (void*)(intptr_t)op->op_id);
-            kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-            op->submitted = 1;
-            submitted++;
-            break;
-        }
-        case OP_TIMEOUT: {
-            struct kevent ev;
-            EV_SET(&ev, (uintptr_t)op->op_id, EVFILT_TIMER,
-                   EV_ADD | EV_ONESHOT, 0, (intptr_t)op->timeout_ms,
-                   (void*)(intptr_t)op->op_id);
-            kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-            op->submitted = 1;
-            submitted++;
-            break;
-        }
-        /* File I/O goes to threadpool */
-        case OP_READ:
-        case OP_WRITE:
-        case OP_OPEN:
-        case OP_CLOSE:
-        case OP_FSYNC: {
+    for (int64_t i = 0; i < kd->ops_cap; ) {
+        pending_op* op = &kd->ops[i];
+        if (op->op_id != 0 && !op->submitted && !op->completed &&
+            (op->op_type == OP_READ || op->op_type == OP_WRITE ||
+             op->op_type == OP_OPEN || op->op_type == OP_CLOSE ||
+             op->op_type == OP_FSYNC)) {
+            tp_work_item item;
+            item.op_id = op->op_id;
+            item.op_type = op->op_type;
+            item.fd = op->fd;
+            item.flags = op->flags;
+            item.mode = op->mode;
+            item.offset = op->offset;
+            item.buf_len = op->buf_len;
+            item.buf = op->buf;
+            item.path = (char*)op->path;
+            op->buf = NULL;
+            op->path = NULL;
+            remove_op(kd, item.op_id);
+
             pthread_mutex_lock(&kd->work_mutex);
-            kd->work_queue[kd->work_tail % kd->work_cap] = op;
-            kd->work_tail++;
-            pthread_cond_signal(&kd->work_cond);
-            pthread_mutex_unlock(&kd->work_mutex);
-            op->submitted = 1;
+            if ((kd->work_tail - kd->work_head) < kd->work_cap) {
+                kd->work_queue[kd->work_tail % kd->work_cap] = item;
+                kd->work_tail++;
+                pthread_cond_signal(&kd->work_cond);
+                pthread_mutex_unlock(&kd->work_mutex);
+            } else {
+                pthread_mutex_unlock(&kd->work_mutex);
+                if (item.buf) free(item.buf);
+                if (item.path) free(item.path);
+                spl_completion err_sc = {
+                    .id = item.op_id, .result = -EAGAIN, .flags = 0,
+                    .data = NULL, .data_len = 0
+                };
+                kq_push_done_completion(kd, err_sc);
+            }
             submitted++;
-            break;
+            /* remove_op rehashes cluster entries; restart scan so shifted entries are never skipped. */
+            i = 0;
+            continue;
         }
-        default:
-            break;
-        }
+        i++;
     }
     return submitted;
+}
+
+static void kq_drain_done_queue(kqueue_driver* kd, spl_completion* out,
+                                int64_t* count, int64_t max) {
+    pthread_mutex_lock(&kd->done_mutex);
+    while (kd->done_head != kd->done_tail && *count < max) {
+        out[(*count)++] = kd->done_queue[kd->done_head % kd->done_cap];
+        kd->done_head++;
+    }
+    pthread_mutex_unlock(&kd->done_mutex);
 }
 
 /* ================================================================
  * Poll — harvest completions from kqueue + done_queue
  * ================================================================ */
+
+static int64_t kq_now_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
+}
 
 static int64_t kq_poll(spl_driver* d, spl_completion* out, int64_t max,
                         int64_t timeout_ms) {
@@ -346,123 +325,57 @@ static int64_t kq_poll(spl_driver* d, spl_completion* out, int64_t max,
     int64_t count = 0;
 
     /* 1. Drain threadpool done_queue first */
-    pthread_mutex_lock(&kd->done_mutex);
-    while (kd->done_head != kd->done_tail && count < max) {
-        out[count] = kd->done_queue[kd->done_head % kd->done_cap];
-        kd->done_head++;
-        count++;
-    }
-    pthread_mutex_unlock(&kd->done_mutex);
+    kq_drain_done_queue(kd, out, &count, max);
 
     /* 2. Also drain any already-completed ops (e.g. immediate connect) */
-    for (int64_t i = 0; i < kd->ops_cap && count < max; i++) {
-        pending_op* op = &kd->ops[i];
-        if (op->op_id != 0 && op->completed) {
-            spl_completion sc = {
-                .id = op->op_id, .result = op->result, .flags = 0,
-                .data = NULL, .data_len = 0
-            };
-            if ((op->op_type == OP_RECV || op->op_type == OP_READ) && op->result > 0) {
-                sc.data     = op->buf;
-                sc.data_len = op->result;
-                op->buf     = NULL;
-            }
-            out[count++] = sc;
-            remove_op(kd, op->op_id);
-        }
-    }
+    count = kq_drain_ready_ops(kd, out, count, max);
 
-    if (count > 0 && timeout_ms == 0) return count;
+    if (count > 0 || timeout_ms == 0) return count;
 
-    /* 3. Poll kqueue */
-    struct timespec ts;
-    struct timespec* ts_ptr = NULL;
-    if (timeout_ms == 0) {
-        ts = (struct timespec){0, 0};
-        ts_ptr = &ts;
-    } else if (timeout_ms > 0) {
-        ts.tv_sec = timeout_ms / 1000;
-        ts.tv_nsec = (timeout_ms % 1000) * 1000000L;
-        ts_ptr = &ts;
-    }
-    /* timeout_ms == -1 means block forever: ts_ptr stays NULL */
-
+    /* 3. Poll kqueue in a deadline loop so stale EVFILT_USER or EINTR never
+     * cuts timeout_ms short before an in-flight worker pushes its completion. */
     int64_t kq_max = max - count;
     if (kq_max <= 0) return count;
 
     struct kevent* events = (struct kevent*)malloc(sizeof(struct kevent) * (size_t)kq_max);
     if (!events) return count;
 
-    int n = kevent(kd->kq_fd, NULL, 0, events, (int)kq_max, ts_ptr);
+    int64_t deadline_ns = (timeout_ms > 0) ? (kq_now_ns() + timeout_ms * 1000000LL) : 0;
 
-    for (int i = 0; i < n && count < max; i++) {
-        int64_t op_id = (int64_t)(intptr_t)events[i].udata;
-        pending_op* op = find_op(kd, op_id);
-        if (!op) continue;
-
-        switch (op->op_type) {
-        case OP_ACCEPT: {
-            struct sockaddr_in client;
-            socklen_t clen = sizeof(client);
-            int client_fd = accept((int)op->fd, (struct sockaddr*)&client, &clen);
-            if (client_fd >= 0) {
-                set_nonblocking(client_fd);
-                op->result = client_fd;
+    for (;;) {
+        struct timespec ts;
+        struct timespec* ts_ptr = NULL;
+        if (timeout_ms > 0) {
+            int64_t rem_ns = deadline_ns - kq_now_ns();
+            if (rem_ns <= 0) {
+                ts.tv_sec = 0;
+                ts.tv_nsec = 0;
             } else {
-                op->result = -errno;
+                ts.tv_sec = (time_t)(rem_ns / 1000000000LL);
+                ts.tv_nsec = (long)(rem_ns % 1000000000LL);
             }
-            break;
-        }
-        case OP_CONNECT: {
-            int err = 0;
-            socklen_t elen = sizeof(err);
-            getsockopt((int)op->fd, SOL_SOCKET, SO_ERROR, &err, &elen);
-            op->result = err ? -err : 0;
-            break;
-        }
-        case OP_RECV: {
-            op->buf = (char*)malloc((size_t)op->buf_len);
-            if (!op->buf) { op->result = -ENOMEM; break; }
-            ssize_t r = recv((int)op->fd, op->buf, (size_t)op->buf_len, 0);
-            op->result = (r >= 0) ? r : -errno;
-            break;
-        }
-        case OP_SEND: {
-            ssize_t r = send((int)op->fd, op->buf, (size_t)op->buf_len, 0);
-            op->result = (r >= 0) ? r : -errno;
-            break;
-        }
-        case OP_SENDFILE: {
-            off_t sent_len = (off_t)op->buf_len;
-            /* macOS sendfile: sendfile(fd, s, offset, &len, hdtr, flags) */
-            int rc = sendfile((int)op->file_fd, (int)op->sock_fd,
-                              (off_t)op->offset, &sent_len, NULL, 0);
-            if (rc == 0 || (rc == -1 && errno == EAGAIN)) {
-                op->result = (int64_t)sent_len;
-            } else {
-                op->result = -errno;
-            }
-            break;
-        }
-        case OP_TIMEOUT:
-            op->result = 0;   /* timer fired successfully */
-            break;
-        default:
-            op->result = -ENOTSUP;
-            break;
+            ts_ptr = &ts;
         }
 
-        spl_completion sc = {
-            .id = op->op_id, .result = op->result, .flags = 0,
-            .data = NULL, .data_len = 0
-        };
-        if ((op->op_type == OP_RECV || op->op_type == OP_READ) && op->result > 0) {
-            sc.data     = op->buf;
-            sc.data_len = op->result;
-            op->buf     = NULL;
+        int n = kevent(kd->kq_fd, NULL, 0, events, (int)kq_max, ts_ptr);
+
+        for (int i = 0; i < n && count < max; i++) {
+            if (events[i].filter == EVFILT_USER && events[i].ident == KQ_TP_WAKE_IDENT) {
+                continue;
+            }
+            int64_t op_id = (int64_t)(intptr_t)events[i].udata;
+            pending_op* op = find_op(kd, op_id);
+            if (!op) continue;
+            kq_complete_net_or_timer_op(kd, op, out, &count);
         }
-        out[count++] = sc;
-        remove_op(kd, op_id);
+
+        /* 4. Harvest threadpool completions signaled via EVFILT_USER */
+        kq_drain_done_queue(kd, out, &count, max);
+
+        if (count > 0) break;
+        if (n == 0) break; /* kernel timeout expired */
+        if (n < 0 && errno != EINTR) break;
+        if (timeout_ms > 0 && kq_now_ns() >= deadline_ns) break;
     }
 
     free(events);
@@ -478,22 +391,7 @@ static bool kq_cancel(spl_driver* d, int64_t op_id) {
     pending_op* op = find_op(kd, op_id);
     if (!op) return false;
 
-    /* Remove kqueue filter if network op */
-    if (op->op_type == OP_ACCEPT || op->op_type == OP_RECV) {
-        struct kevent ev;
-        EV_SET(&ev, (uintptr_t)op->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-        kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-    } else if (op->op_type == OP_CONNECT || op->op_type == OP_SEND ||
-               op->op_type == OP_SENDFILE) {
-        struct kevent ev;
-        int cancel_fd = (op->op_type == OP_SENDFILE) ? (int)op->sock_fd : (int)op->fd;
-        EV_SET(&ev, (uintptr_t)cancel_fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-        kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-    } else if (op->op_type == OP_TIMEOUT) {
-        struct kevent ev;
-        EV_SET(&ev, (uintptr_t)op->op_id, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
-        kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
-    }
+    kq_cancel_net_or_timer_filter(kd, op);
 
     remove_op(kd, op_id);
     return true;
@@ -502,21 +400,6 @@ static bool kq_cancel(spl_driver* d, int64_t op_id) {
 /* ================================================================
  * Query
  * ================================================================ */
-
-static const char* kq_backend_name(spl_driver* d) {
-    (void)d;
-    return "kqueue";
-}
-
-static spl_backend_type kq_backend_type_fn(spl_driver* d) {
-    (void)d;
-    return SPL_BACKEND_KQUEUE;
-}
-
-static bool kq_supports_sendfile(spl_driver* d) {
-    (void)d;
-    return true;
-}
 
 static bool kq_supports_zero_copy(spl_driver* d) {
     (void)d;
@@ -528,24 +411,7 @@ static bool kq_supports_zero_copy(spl_driver* d) {
  * ================================================================ */
 
 static const spl_driver_vtable kqueue_vtable = {
-    .destroy          = kq_destroy,
-    .submit_accept    = kq_submit_accept,
-    .submit_connect   = kq_submit_connect,
-    .submit_recv      = kq_submit_recv,
-    .submit_send      = kq_submit_send,
-    .submit_sendfile  = kq_submit_sendfile,
-    .submit_read      = kq_submit_read,
-    .submit_write     = kq_submit_write,
-    .submit_open      = kq_submit_open,
-    .submit_close     = kq_submit_close,
-    .submit_fsync     = kq_submit_fsync,
-    .submit_timeout   = kq_submit_timeout,
-    .flush            = kq_flush,
-    .poll             = kq_poll,
-    .cancel           = kq_cancel,
-    .backend_name     = kq_backend_name,
-    .backend_type_fn  = kq_backend_type_fn,
-    .supports_sendfile = kq_supports_sendfile,
+    SPL_KQUEUE_VTABLE_COMMON_FIELDS,
     .supports_zero_copy = kq_supports_zero_copy,
 };
 
@@ -556,33 +422,22 @@ static const spl_driver_vtable kqueue_vtable = {
 #define DEFAULT_POOL_SIZE 4
 
 spl_driver* spl_driver_create_kqueue(int64_t queue_depth) {
-    if (queue_depth <= 0) queue_depth = 256;
-
-    int kq = kqueue();
-    if (kq < 0) return NULL;
-
-    kqueue_driver* kd = (kqueue_driver*)calloc(1, sizeof(kqueue_driver));
-    if (!kd) { close(kq); return NULL; }
-
-    kd->base.vtable = &kqueue_vtable;
-    kd->base.next_op_id = 0;
-    kd->kq_fd = kq;
-
-    /* hash table */
-    kd->ops_cap = queue_depth * 2;
-    kd->ops = (pending_op*)calloc((size_t)kd->ops_cap, sizeof(pending_op));
-    if (!kd->ops) { close(kq); free(kd); return NULL; }
-    kd->ops_count = 0;
+    kqueue_driver* kd = kq_alloc_driver_base(queue_depth, &kqueue_vtable, &queue_depth);
+    if (!kd) return NULL;
+    int kq = kd->kq_fd;
+    struct kevent wake_ev;
+    EV_SET(&wake_ev, KQ_TP_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    (void)kevent(kq, &wake_ev, 1, NULL, 0, NULL);
 
     /* work queue */
-    kd->work_cap = queue_depth;
-    kd->work_queue = (pending_op**)calloc((size_t)kd->work_cap, sizeof(pending_op*));
+    kd->work_cap = queue_depth * 2;
+    kd->work_queue = (tp_work_item*)calloc((size_t)kd->work_cap, sizeof(tp_work_item));
     if (!kd->work_queue) { free(kd->ops); close(kq); free(kd); return NULL; }
     kd->work_head = 0;
     kd->work_tail = 0;
 
     /* done queue */
-    kd->done_cap = queue_depth;
+    kd->done_cap = queue_depth * 2;
     kd->done_queue = (spl_completion*)calloc((size_t)kd->done_cap, sizeof(spl_completion));
     if (!kd->done_queue) {
         free(kd->work_queue); free(kd->ops); close(kq); free(kd);

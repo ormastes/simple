@@ -59,6 +59,34 @@ extern fn rt_file_exists(path: text) -> bool
 
 Naming convention: `rt_` prefix maps to C functions in `src/runtime/runtime.c`.
 
+### Runtime aliases and bodied functions
+
+A bodyless `@extern("runtime", "rt_x") fn alias(...) -> T` binds calls to
+`rt_x`. The `"c"`, `"C"`, and `@extern(name: "rt_x")` spellings also name
+a runtime symbol.
+
+For a declaration with a Simple body, the compiler selects its implementation.
+The Rust bootstrap seed calls the named C runtime symbol in its interpreter,
+JIT, SMF, and native builds. A missing symbol produces a diagnostic.
+The pure-Simple compiler executes the declared Simple body. Both rules apply
+to calls through the declaration's original name and through an import rename.
+Other ABI kinds, including `"bare"`, retain their own behavior.
+
+To wrap or extend a runtime symbol, declare a body-less alias (or `extern fn
+rt_x(...)`) and call it from your bodied wrapper:
+
+```simple:skip
+@extern("runtime", "rt_getpid")
+fn raw_getpid() -> i64
+
+fn my_pid() -> i64:
+    raw_getpid()
+```
+
+Pinned by `src/compiler_rust/compiler/src/pipeline/native_project/mangle_symbol_tests.rs`,
+`src/compiler_rust/driver/tests/extern_alias_run_tests.rs`, and
+`test/01_unit/compiler/backend/extern_bodied_body_wins_spec.spl`.
+
 ### Tier 2: Safe Simple Wrapper
 
 ```simple

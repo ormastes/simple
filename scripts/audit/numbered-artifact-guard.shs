@@ -164,37 +164,39 @@ self_test() {
     done
 }
 
+# Git's NUL output keeps spaces literal and reports the rename destination
+# first in porcelain status. Normalize embedded newlines/tabs to a display
+# placeholder so a filename cannot become two classifier records.
+git_records() {
+    git "$@" > "$scratch/raw" || return 1
+    LC_ALL=C tr '\n\t\000' '??\n' < "$scratch/raw"
+}
+
 list_paths() {
     case "$MODE" in
         --all)
             if [ -d .jj ] && command -v jj >/dev/null 2>&1; then
                 jj file list
             else
-                git ls-files
+                git_records ls-files -z
             fi
             ;;
         --working)
-            git status --porcelain=v1 --untracked-files=all |
-                awk '
-                    {
-                        status = substr($0, 1, 2)
-                        path = substr($0, 4)
-                        if (status ~ /R/) {
-                            sub(/^.* -> /, "", path)
-                            print path
-                        } else if (status ~ /A/ || status == "??") {
-                            print path
-                        }
-                    }
-                '
+            git_records status --porcelain=v1 -z --untracked-files=all > "$scratch/status" || return 1
+            awk '
+                {
+                    status = substr($0, 1, 2)
+                    if (status ~ /[AR]/ || status == "??") print substr($0, 4)
+                    if (status ~ /[RC]/ && getline <= 0) exit 2
+                }
+            ' "$scratch/status"
             ;;
         --staged)
-            git diff --cached --name-status --diff-filter=AR |
-                awk -F '\t' '/^R/ {print $3; next} {print $2}'
+            git_records diff --cached --name-only -z --diff-filter=AR --
             ;;
         --changed-from)
-            git diff --name-status --diff-filter=AR "$BASE_REF" HEAD |
-                awk -F '\t' '/^R/ {print $3; next} {print $2}'
+            base=$(git rev-parse --verify --end-of-options "$BASE_REF^{commit}") || return 1
+            git_records diff --name-only -z --diff-filter=AR "$base" HEAD --
             ;;
     esac
 }
@@ -278,20 +280,22 @@ if [ "$MODE" = "--self-test" ] || [ "$MODE" = "--selftest" ]; then
     exit 0
 fi
 
-tmp="${TMPDIR:-/tmp}/numbered-artifact-guard.$$"
-paths="${TMPDIR:-/tmp}/numbered-artifact-guard.paths.$$"
-trap 'rm -f "$tmp" "$paths"' EXIT
-: > "$tmp"
-
-if ! list_paths > "$paths" 2>/dev/null; then
-    echo "ERROR — nothing was checked: could not enumerate paths for $MODE"
+scan_error() {
+    echo "ERROR — nothing was checked: $1 for $MODE"
     exit 2
+}
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/numbered-artifact-guard.XXXXXX") ||
+    scan_error "could not create private workspace"
+trap 'rm -rf "$scratch"' EXIT
+paths="$scratch/paths"
+tmp="$scratch/findings"
+list_paths > "$paths" || scan_error "could not enumerate paths"
+CHECKED=$(awk 'END {print NR}' "$paths") || scan_error "could not count paths"
+if [ "$MODE" = "--all" ] && [ "$CHECKED" -eq 0 ]; then
+    scan_error "empty repository inventory"
 fi
-
-CHECKED="$(grep -c . "$paths" || true)"
-[ -n "$CHECKED" ] || CHECKED=0
-
-classify_paths_stream < "$paths" > "$tmp"
+classify_paths_stream < "$paths" > "$tmp" || scan_error "could not classify paths"
 
 if [ ! -s "$tmp" ]; then
     echo "PASS — $CHECKED path(s) classified in $MODE, 0 numbered artifacts"
@@ -305,6 +309,6 @@ done < "$tmp"
 echo
 echo "Rename the artifact to a meaningful domain/module name, or update the"
 echo "existing file instead of creating a numbered copy."
-FOUND="$(grep -c . "$tmp" || true)"
+FOUND=$(awk 'END {print NR}' "$tmp") || scan_error "could not count findings"
 echo "FAIL — $CHECKED path(s) classified in $MODE, $FOUND numbered artifact(s)"
 exit 1

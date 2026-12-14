@@ -23,10 +23,10 @@ use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build
 use app.io.process_ops.{process_run_timeout, process_run_timeout_live, process_spawn_async, process_wait, process_kill}
 use app.io.process_ops.{PROCESS_PARENT_DEATH_UNSUPPORTED, process_arm_parent_death_kill, process_exists}
 use app.io.cli_ops.{_cli_self_exe_via_pid_query, cli_kernel_executable_path}
-use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.common.fs.host_path.{host_is_windows_host}
 use app.cli.native_build_producer_binding.{bootstrap_native_build_producer_binding}
 use app.cli.bootstrap_native_worker_runtime.{native_build_select_worker_runtime, native_build_worker_preflight_code}
-use app.io.file_ops.{path_absolute, file_size_raw, file_exists, file_read, file_append}
+use app.io.file_ops.{path_absolute, file_size_raw, file_exists, file_is_regular_no_follow, file_read, file_append}
 use compiler.common.build_mode_resolver.{build_mode_resolve_with_cap_from_args_v1, build_mode_explain_sdn_v1, build_mode_default_profile_from_args_v1, build_mode_capability_with_bootstrap_args_v1}
 use compiler.backend.linker.mold.{probe_build_mode_capability_v1}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target}
@@ -36,20 +36,22 @@ use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
     compiler_source_authority_selected_scope_v1}
 use app.compiler_entrypoint.admission.{compiler_entrypoint_admit_source_authority_v1}
 use app.cli.native_build_shard_admission.{native_build_hir_shard_policy_v1,
-    native_build_capsule_hir_warmup_selected_v1,
+    native_build_capsule_hir_warmup_selected_v1, native_build_shard_admission_v1,
     native_build_shard_count_for_closure_v1, native_build_small_closure_max_v1}
-use app.cli.native_build_output_plan.{native_build_mir_output_requires_full_set_v1}
+use app.cli.native_build_output_plan.{native_build_mir_output_requires_full_set_v1,
+    native_build_emit_entry_object_requested_v1, native_build_whole_source_requested_v1}
 use app.cli.native_build_parse_closure_owner.{native_build_publish_parse_closure_v1,
     native_build_parse_closure_reuse_decision_v1, native_build_parse_closure_retire_request_v1,
     native_build_private_closure_parent_v1, native_build_private_closure_finish_v1,
     native_build_closure_transport_save_v1, native_build_closure_transport_restore_v1,
     NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1, NATIVE_BUILD_PARSE_CLOSURE_SELECTED_ENV_V1}
-use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_payload_requires_v1}
+use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_payload_requires_v1,
+    native_build_fanout_needs_published_closure_v1}
 use app.io._CliCompile.native_build_closure_request_admit.{native_build_closure_request_admit_v1}
 use compiler.common.library_mode_policy_v1.{library_mode_parse_args_v1, library_mode_closure_digest_v1}
 use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_request_open_v1,
     native_entry_closure_handoff_prepare_capsule_v1, native_entry_closure_handoff_clear_v1}
-use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1}
+use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1}
 use app.io._CliCompile.native_build_snapshot_roots.{native_build_authority_source_roots_v1,
     native_build_is_value_consuming_flag, native_build_entry_and_sources_v1}
 use app.cli.optional_tool_dispatch_v1.{optional_tool_refresh_workarounds_here_v1}
@@ -78,6 +80,7 @@ use std.io_runtime.{file_write}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.io_runtime.{getpid}
 use std.io_runtime.{time_now_monotonic_ms}
+use app.cli.file_pool_trace_v1.{file_pool_trace_v1, file_pool_sample_due_v1}
 use std.io_runtime.{dir_create_all, dir_remove_all, dir_exists, dir_walk, dir_list_or_empty}
 use app.cli.parse_shard_queue.{parse_shard_release_claims}
 use app.cli.shard_ledger_queue_v1.{shard_ledger_queue_dir_with_fallback_v1}
@@ -85,7 +88,7 @@ use app.cli.shard_worker_reap_v1.{shard_worker_confirm_kill_v1, shard_worker_rea
     shard_pool_poll_quantum_v1, shard_pool_headroom_probe_due_v1, shard_child_wait_bounded_v1}
 use app.cli.shard_pool_live_probe_v1.{shard_pool_live_probe_v1, shard_pool_live_probe_scope_begin_v1,
     shard_pool_live_probe_scope_end_v1}
-use app.cli.native_build_exit_status.{native_build_windows_status_label, native_build_posix_signal, native_build_signal_name, native_build_exit_cause_field_v1, native_build_is_dll_init_failed_v1}
+use app.cli.native_build_exit_status.{native_build_windows_status_label, native_build_posix_signal, native_build_signal_name, native_build_exit_cause_field_v1, native_build_is_dll_init_failed_v1, native_build_pool_crash_summary_v1}
 use app.cli.file_worker_pool_refusal.{file_worker_pool_refusal_v1, file_worker_pool_addressable_budget_kb_v1,
     file_worker_pool_hir_budget_kb_v1, file_worker_pool_mir_budget_kb_v1, file_worker_pool_host_pointer_bits_v1,
     file_worker_pool_serial_memory_admits_v1,
@@ -102,7 +105,7 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     SHARD_PARSE_WORKER_KB_V1, SHARD_HIR_WORKER_KB_V1,
     shard_commit_estimate_kib_v1, shard_commit_spawn_admit_v1, shard_commit_live_footprint_v1,
     shard_commit_unmeasured_estimate_kib_v1, shard_worker_exit_hint_v1,
-    shard_worker_estimate_kib_v1, shard_pool_clamp_workers,
+    shard_worker_estimate_kib_v1, shard_hir_worker_price_note_v1, shard_pool_clamp_workers,
     shard_worker_estimate_clamped_kib_v1, native_mir_shard_fallback_action_v1,
     shard_pool_live_tree_worker_budget_kib_v1, shard_pool_spawn_admit_v1,
     shard_pool_estimate_budget_cap_kib_v1, shard_pool_live_window_target_v1,
@@ -254,7 +257,7 @@ fn self_exe() -> text:
     # producing "The filename, directory name, or volume label syntax is
     # incorrect." from CreateProcess and a native-build worker spawn failure.
     # Same shape as the existing probe in
-    # src/lib/nogc_sync_mut/test_runner/test_executor_parsing.spl:119.
+    # src/app/test_runner/nogc_sync_mut/test_executor_parsing.spl:119.
     val argv = get_args() ?? []
     if argv.len() > 0:
         val argv0 = argv[0]
@@ -291,12 +294,18 @@ fn abs_path(rel: text) -> text:
     # windows_native_path).
     windows_native_path("{here}/{rel}")
 
-# A Windows drive-absolute path ("C:\..." or "C:/..."). Detected by the
-# drive-colon at index 1 so this needs no backslash literal.
+fn native_drive_letter(octet: i64) -> bool:
+    (octet >= 65 and octet <= 90) or (octet >= 97 and octet <= 122)
+
+# Only an ASCII drive letter, colon and separator form an absolute drive root.
+# C:foo is relative to the current directory on drive C.
 fn is_drive_absolute(p: text) -> bool:
-    if p.len() < 3:
+    if p.byte_len() < 3:
         return false
-    p.substring(1).starts_with(":")
+    if not native_drive_letter(p.byte_at(0)) or p.byte_at(1) != 58:
+        return false
+    val separator = p.byte_at(2)
+    separator == 47 or separator == 92
 
 # MSYS2/Git-bash hand argv[0] in POSIX form ("/c/Users/.../simple.exe").
 # CreateProcess cannot parse that — the spawn dies with "The filename,
@@ -306,11 +315,9 @@ fn is_drive_absolute(p: text) -> bool:
 # "/c/foo" never has an existing "C:/foo" twin, so this is a no-op there;
 # no env probe is involved.
 fn windows_native_path(p: text) -> text:
-    if p.len() >= 3 and p.starts_with("/") and p.substring(2).starts_with("/"):
-        val drive = p.substring(1, 2)
-        val lower = drive.lower()
-        if lower >= "a" and lower <= "z":
-            val candidate = drive.upper() + ":" + p.substring(2)
+    if p.byte_len() >= 3 and p.starts_with("/") and p.byte_at(2) == 47:
+        if native_drive_letter(p.byte_at(1)):
+            val candidate = p.substring(1, 2).upper() + ":" + p.substring(2)
             if file_exists(candidate):
                 return candidate
     p
@@ -323,6 +330,11 @@ fn abs_if_needed(p: text) -> text:
     # spawn failed.
     if p.starts_with("/") or is_drive_absolute(p):
         return windows_native_path(p)
+    # A drive-relative worker depends on Windows per-drive state. Reject
+    # it here so the caller reports an unavailable binary instead of
+    # building a path such as D:/repo/C:worker.exe.
+    if p.byte_len() >= 2 and native_drive_letter(p.byte_at(0)) and p.byte_at(1) == 58:
+        return ""
     abs_path(p)
 
 # Opt-in parent-side receipt for distinguishing a worker that was never
@@ -399,7 +411,8 @@ fn print_help():
     print "  --source <dir>       Source directory to compile (repeatable)"
     print "  --library-mode <mode> Semantic library configuration (for example nogc-sync-mut)"
     print "  -o <path>            Output binary path"
-    print "  --entry <file>       Entry file"
+    print "  --entry <file>       Entry file (reachable modules by default)"
+    print "  --whole-source       Include all source directories for an executable"
     print "  --target <triple>    Target triple (for example x86_64-unknown-simpleos)"
     print "  --cpu <policy>       CPU policy: default, native, or x86-64-v1..v4"
     print "  --backend <name>     Codegen backend: llvm-lib, llvm, cranelift"
@@ -516,7 +529,7 @@ fn output_path_arg(args: [text]) -> text:
             return args[i + 1]
         elif a.starts_with("--output="):
             return a.substring(9)
-        elif a.starts_with("-o") and a.len() > 2:
+        elif a.starts_with("-o") and a.byte_len() > 2:
             return a.substring(2)
         i = i + 1
     ""
@@ -600,8 +613,11 @@ pub fn native_build_worker_binary_host_runnable(path: text) -> bool:
         return false
     not _native_build_path_is_windows_pe(path)
 
-fn native_build_output_exists(path: text, worker_success: bool) -> bool:
-    if path == "" or not file_exists(path):
+# CLI boundary shared with the artifact spec. The path comes from argv and
+# worker success is the boolean result of the producer receipt check.
+@allow(primitive_api)
+pub fn native_build_output_exists(path: text, worker_success: bool) -> bool:
+    if path == "" or not file_is_regular_no_follow(path):
         return false
     native_build_artifact_valid(true, file_size_raw(path), worker_success)
 
@@ -651,7 +667,7 @@ pub fn native_build_frontend_cache_dir_for_v1(args: [text], lane: text) -> text:
         val a = args[i]
         if a == "--cache-dir" and i + 1 < args.len():
             return "{args[i + 1]}/{lane_name}/frontend"
-        elif a.starts_with("--cache-dir=") and a.len() > 12:
+        elif a.starts_with("--cache-dir=") and a.byte_len() > 12:
             return "{a.substring(12)}/{lane_name}/frontend"
         elif native_build_is_value_consuming_flag(a) and i + 1 < args.len():
             i = i + 1
@@ -773,7 +789,13 @@ pub fn native_build_try_preclosure_warm_v1(raw_args: [text]) -> i64:
             return -1
     val early = native_build_warm_try_early_restore_v1(
         args, simple_bin, policy.handoff.cache_identity, None, None, false)
-    if early.restored:
+    # A restore only counts as success when the artifact is really there;
+    # otherwise fall through to the worker rather than report a build that
+    # produced nothing (native_build_bootstrap_exits0_without_output_binary_2026-12-12).
+    val restored_artifact_present = early.restored and native_build_output_exists(early.state.output_path, true)
+    if early.restored and not restored_artifact_present:
+        eprint "[native-build-warm] restore reported success but no artifact at '{early.state.output_path}'; running the full build"
+    if restored_artifact_present:
         print "[native-build-warm] exact final artifact restored; worker skipped"
         native_build_env_restore_v1("SIMPLE_SCV_MODE", old_scv_mode)
         native_build_env_restore_v1("SIMPLE_FRONTEND_CACHE_DIR", old_fe_dir)
@@ -789,7 +811,11 @@ pub fn native_build_try_preclosure_warm_v1(raw_args: [text]) -> i64:
     native_build_env_restore_v1("SIMPLE_FRONTEND_CACHE_DIR", old_fe_dir)
     native_build_env_restore_v1("SIMPLE_BIN", old_simple_bin_short)
     native_build_env_restore_v1("SIMPLE_BINARY", old_simple_bin)
-    -1
+    # `return` is load-bearing: a bare same-indent `-1` continues the previous
+    # expression (owner decision 2026-11-29), so it parsed as
+    # `native_build_env_restore_v1(...) - 1` == `true - 1` == 0 == "restored",
+    # and every cold build exited 0 without running the worker.
+    return -1
 
 pub fn native_build_coordinator_cache_lease(args: [text]) -> Result<NativeCacheLease, text>:
     val requested = native_build_cache_dir_base_for_v1(args, env_get("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? "")
@@ -1082,6 +1108,13 @@ fn native_build_last_diagnostic_line(output: text) -> text:
 pub fn native_build_shard_child_env_v1(parse: text, hir: text, mir: text) -> bool:
     parse != "" or hir != "" or mir != ""
 
+fn native_build_memory_admit_shards(threads: i64) -> i64:
+    native_build_shard_admission_v1(threads,
+        env_get("SIMPLE_BOOTSTRAP_LOW_MEMORY") ?? "",
+        env_get("SIMPLE_SHARD_RSS_BUDGET_MB") ?? "",
+        env_get("SIMPLE_SHARD_ESTIMATED_RSS_MB") ?? "",
+        env_get("SIMPLE_SHARD_MAX_WORKERS") ?? "")
+
 fn native_build_parse_shard_count(args: [text]) -> i64:
     # Shard children do not install collection feedback. Their unprofiled
     # parser cache is bypassed by the real profiled build, so warming it wastes
@@ -1118,7 +1151,8 @@ fn native_build_parse_shard_count(args: [text]) -> i64:
     val configured_cap = (env_get("SIMPLE_PARSE_SHARD_MAX") ?? "").to_i64() ?? 0
     val default_cap = if (env_get("SIMPLE_EXECUTION_MODE") ?? "") == "interpret": 1 else: requested
     val cap = if configured_cap > 0: configured_cap else: default_cap
-    if requested > cap: cap else: requested
+    val threads = if requested > cap: cap else: requested
+    native_build_memory_admit_shards(threads)
 
 # live_budget_kb > 0 (parse and HIR shard pools only): with the opt-in
 # SIMPLE_NATIVE_BUILD_THREADS=auto and no --threads/--jobs, the count is the
@@ -1330,17 +1364,22 @@ fn native_build_hir_shard_count(args: [text]) -> i64:
     val parent_peak = if measured_peak > 0: measured_peak else: 0
     if parent_peak == 0:
         eprint "[hir-shard] parent peak unavailable; using unqualified phase estimate"
-    # The estimate prices a WORKER: override, else max recorded worker peak,
-    # else the default. The coordinator's parent_peak is never a worker figure.
+    # The override is a floor when a worker peak exists. Keep the exact
+    # winning record from this read so diagnostics cannot race a later update.
     val hir_default = native_build_hir_worker_budget_kb_v1()
     val hir_override = shard_mem_available_kb_from_field(env_get("SIMPLE_HIR_SHARD_WORKER_KB") ?? "")
+    val (hir_peaks, best_peak, best_record) = native_build_hir_peak_inputs_v1(args)
     val worker_budget = file_worker_pool_addressable_budget_kb_v1(
-        shard_worker_estimate_kib_v1(hir_default, native_build_recorded_worker_peaks_v1(args), hir_override),
+        shard_worker_estimate_kib_v1(hir_default, hir_peaks, hir_override),
         file_worker_pool_host_pointer_bits_v1())
+    if hir_override > 0:
+        val note = shard_hir_worker_price_note_v1(hir_override, best_peak, best_record, worker_budget)
+        eprint "[hir-shard] admission {note}"
     val requested = native_build_requested_shard_threads(args, worker_budget)
     # Serial isolation is admitted too: never revive a rejected child as N=1.
     val isolation_request = if requested > 0: requested else: 1
-    shard_threads_mem_cap(isolation_request, worker_budget, parent_peak)
+    val threads = shard_threads_mem_cap(isolation_request, worker_budget, parent_peak)
+    native_build_memory_admit_shards(threads)
 
 fn hir_shard_queue_dir(args: [text]) -> text:
     shard_ledger_queue_dir(args, "queue", "hir-shard")
@@ -1458,14 +1497,24 @@ fn native_build_live_children_peak_kib_v1(pids: [i64]) -> i64:
 # reason: reads role-filtered recorded worker KiB peaks under a ledger root
 @allow(primitive_api)
 pub fn native_build_recorded_worker_peaks_for_labels_v1(root: text, producer: text, labels: [text]) -> [i64]:
+    val inputs = native_build_peak_inputs_for_labels_v1(root, producer, labels)
+    inputs.0
+
+# reason: return the worker samples and the maximum KiB record with its path
+@allow(primitive_api)
+pub fn native_build_peak_inputs_for_labels_v1(root: text, producer: text, labels: [text]) -> ([i64], i64, text):
     var peaks: [i64] = []
-    if root == "":
-        return peaks
-    for label in labels:
-        val rec = native_build_peak_record_path_v1(root, label, producer)
-        val v = native_build_peak_record_read_v1(rec)
-        if v > 0: peaks = peaks.push(v)
-    peaks
+    var best: i64 = 0
+    var path = ""
+    if root != "":
+        for label in labels:
+            val rec = native_build_peak_record_path_v1(root, label, producer)
+            val v = native_build_peak_record_read_v1(rec)
+            if v > 0: peaks = peaks.push(v)
+            if v > best:
+                best = v
+                path = rec
+    (peaks, best, path)
 
 # Read all persisted worker peak_kib records under `root` for `producer`.
 # reason: reads recorded worker KiB peaks under a ledger root
@@ -1477,12 +1526,16 @@ pub fn native_build_recorded_worker_peaks_for_root_v1(root: text, producer: text
 # per-file admission. Excludes whole-program `mir-shard` records so a heavy MIR
 # run never inflates HIR or unit file-worker estimates.
 fn native_build_recorded_worker_peaks_v1(args: [text]) -> [i64]:
+    val inputs = native_build_hir_peak_inputs_v1(args)
+    inputs.0
+
+fn native_build_hir_peak_inputs_v1(args: [text]) -> ([i64], i64, text):
     val (root, _sel) = shard_ledger_root_v1(args)
     val producer = native_build_peak_producer_v1()
     if producer == "":
-        return []
+        return ([], 0, "")
     val labels = if native_build_unit_pool_selected_v1(): ["file-worker"] else: ["hir-shard", "file-worker"]
-    native_build_recorded_worker_peaks_for_labels_v1(root, producer, labels)
+    native_build_peak_inputs_for_labels_v1(root, producer, labels)
 
 fn native_build_recorded_mir_worker_peaks_v1(args: [text]) -> [i64]:
     val (root, _sel) = shard_ledger_root_v1(args)
@@ -1602,6 +1655,9 @@ pub struct LedgerShardRunV1:
     all_stopped: bool
     refused_before_spawn: bool
     worker_termination: text = ""
+    # First failing owner's published reason ("owner=<o> unit exit=<n> ..."),
+    # "" when none; carried into the pool's final error text.
+    first_error: text = ""
 
 # Directory holding a ledger queue ("" -> "."), where per-phase measured
 # worker peaks persist across runs. Supports both POSIX '/' and Windows '\'
@@ -1618,9 +1674,28 @@ pub fn native_build_path_parent_v1(path: text) -> text:
         return path.substring(0, 3)
     path.substring(0, sep)
 
+# One HIR pool poll round's steady-tick probe: a running worker's tick only
+# re-observes it, so the probe runs in a transient scope and only the bool
+# crosses its end (doc/08_tracking/bug/hir_pool_coordinator_unscoped_poll_growth_2026-12-08.md).
+# A failed scope begin reports "not steady", so the caller takes the ordinary
+# tick path instead of probing unscoped (ALLOC-SCOPE-001).
+@deny(alloc_scope_boundary)
+fn hir_pool_steady_probe_v1(owner: WorkerHirOwnerV1, queue_dir: text) -> bool:
+    val steady_scope = shard_pool_live_probe_scope_begin_v1()
+    if not steady_scope:
+        return false
+    val steady = not hir_shard_recovery_blocked(queue_dir) and
+        owner.tick_is_steady_v1(false, time_now_monotonic_ms())
+    val _closed = shard_pool_live_probe_scope_end_v1(steady_scope)
+    steady
+
 fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         base: [text], queue_dir: text, args: [text], count: i64, parallel: i64,
         simple_bin: text, timeout_ms: i64, spawn_limit: i64 = 0) -> LedgerShardRunV1:
+    val trace_file_pool = label == "file-worker" and (env_get("SIMPLE_PHASE_RSS") ?? "") == "1"
+    var last_coordinator_sample_ms: i64 = -1
+    if trace_file_pool:
+        file_pool_trace_v1("pool.begin")
     val old_queue = native_build_env_saved_v1(queue_env)
     val old_owner = native_build_env_saved_v1(owner_env)
     if not env_set(queue_env, queue_dir):
@@ -1690,6 +1765,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     val override_kib = shard_mem_available_kb_from_field(env_get(budget_knob) ?? "")
     val recorded_peak = if producer == "": 0 else: native_build_peak_record_read_v1(peak_record)
     var observed_peak_kib: i64 = 0
+    var log_initial_hir_price = label == "hir-shard" and override_kib > 0
     var completed_peak_kib: i64 = recorded_peak
     var persisted_peak_kib: i64 = recorded_peak
     # Commit is measured from the registered host headroom probe only (works
@@ -1731,7 +1807,6 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     # Says once per pool when the probe ran unscoped (its garbage then leaks).
     var probe_scope_noted = false
     # Same, once per pool, for the HIR steady-tick check's scope.
-    var steady_scope_noted = false
     while pending.len() > 0 and not hir_shard_recovery_blocked(queue_dir):
         var replacements: [i64] = []
         # Slot pool, not waves: a worker starts as soon as any of the
@@ -1766,6 +1841,9 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         var peers_exported: i64 = -1
         while next_pending < pending.len() or pids.len() > 0:
             val round_ms = time_now_monotonic_ms()
+            if trace_file_pool and file_pool_sample_due_v1(last_coordinator_sample_ms, round_ms):
+                last_coordinator_sample_ms = round_ms
+                file_pool_trace_v1("poll")
             if shard_pool_headroom_probe_due_v1(probe_at_ms, round_ms, probed_live, pids.len(), SHARD_POOL_HEADROOM_PROBE_MS):
                 # Scalars only cross the scope end (shard_pool_live_probe_v1.spl):
                 # the probe's ~480 KB of parse garbage is reclaimed every second.
@@ -1824,6 +1902,10 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             val host_worker_budget = if effective_headroom < 0: -1 elif effective_headroom > commit_reserve_kib: effective_headroom - commit_reserve_kib else: 0
             val est_cap_kib = shard_pool_estimate_budget_cap_kib_v1(host_worker_budget, tree_worker_budget_kib)
             val est_kib = shard_pool_live_estimate_kib_v1(static_kib, recorded_peak, completed_peak_kib, observed_peak_kib, override_kib, est_cap_kib)
+            if log_initial_hir_price:
+                log_initial_hir_price = false
+                val note = shard_hir_worker_price_note_v1(override_kib, recorded_peak, peak_record, est_kib)
+                eprint "[hir-shard] initial live pool {note} observed_kib={observed_peak_kib} cap_kib={est_cap_kib}"
             val dynamic_window = shard_pool_live_window_target_v1(window_size, live_max_threads,
                 live_eff_cpus, live_idle_cpu, pids.len(), live_avail_kib,
                 live_cg_spare_kib, commit_reserve_kib, est_kib)
@@ -1860,6 +1942,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 val _dataset_cap = env_set("SIMPLE_GLOBAL_DATASET_MAX_BYTES", "{est_kib * 1024}")
                 var shard_args = base
                 shard_args = shard_args.push("{flag}={index}/{count}")
+                if trace_file_pool:
+                    file_pool_trace_v1("spawn.begin")
                 if label == "hir-shard":
                     val profile = worker_hir_profile_for_owner_v1(hir_profiles[0], owner, est_kib * 1024)
                     val hir_owner = worker_hir_owner_start_borrowed_v1(
@@ -1869,6 +1953,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     pids.push(1)
                 else:
                     pids = pids.push(if owner_installed: process_spawn_async(simple_bin, shard_args) else: -1)
+                if trace_file_pool:
+                    file_pool_trace_v1("spawn.end")
                 owners = owners.push(owner)
                 indices = indices.push(index)
                 started_ms = started_ms.push(time_now_monotonic_ms())
@@ -1914,13 +2000,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 # string were never reclaimed: 1/4 of the pool's ~0.9 MiB/s growth.
                 var hir_steady = false
                 if label == "hir-shard" and hir_pool_cleanup_deadline == 0:
-                    val steady_scope = shard_pool_live_probe_scope_begin_v1()
-                    hir_steady = not hir_shard_recovery_blocked(queue_dir) and
-                        hir_owners[idx].tick_is_steady_v1(false, time_now_monotonic_ms())
-                    val steady_scope_closed = shard_pool_live_probe_scope_end_v1(steady_scope)
-                    if (not steady_scope or not steady_scope_closed) and not steady_scope_noted:
-                        steady_scope_noted = true
-                        eprint("[{label}] steady-tick check ran without a transient scope (begin={steady_scope} end={steady_scope_closed}); its garbage is not reclaimed")
+                    hir_steady = hir_pool_steady_probe_v1(hir_owners[idx], queue_dir)
                 if hir_steady:
                     pass
                 elif label == "hir-shard":
@@ -1975,6 +2055,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 continue
             hir_idle_rounds = 0
 
+            if trace_file_pool:
+                file_pool_trace_v1("reap.begin")
             var kept_pids: [i64] = []
             var kept_hir: [WorkerHirOwnerV1] = []
             var kept_owners: [text] = []
@@ -2148,6 +2230,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                         remaining = remaining + 1
                     break
                 b = b + 1
+            if trace_file_pool:
+                file_pool_trace_v1("reap.end")
         if fail_fast and failed_workers > 0:
             break
         if hir_shard_recovery_replacements_dispatchable(queue_dir, replacements.len()):
@@ -2156,6 +2240,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             pending = []
         generation = generation + 1
     native_build_env_restore_v1(queue_env, old_queue)
+    if trace_file_pool:
+        file_pool_trace_v1("pool.drained")
     native_build_env_restore_v1(owner_env, old_owner)
     native_build_env_restore_v1("SIMPLE_GLOBAL_DATASET_MAX_BYTES", old_dataset_cap)
     if not hir_shared_pins.is_empty():
@@ -2175,11 +2261,19 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         if producer != "" and not peak_written:
             eprint "[{label}] WARNING: failed to persist worker peak record {peak_record} ({observed_peak_kib} kB)"
         print "[{label}] measured worker peak commit={observed_peak_kib} kB (static estimate {static_kib} kB, previous run {recorded_peak} kB)"
+    if trace_file_pool:
+        file_pool_trace_v1("inventory.begin")
     val unfinished = if all_stopped: hir_shard_recovery_close_inventory(queue_dir, fail_fast) else: -1
+    if trace_file_pool:
+        file_pool_trace_v1("inventory.end")
     if unfinished != 0:
         failed_workers = failed_workers + 1
         eprint "[{label}] inventory incomplete rows={unfinished} policy_fail_fast={fail_fast}"
+    if trace_file_pool:
+        file_pool_trace_v1("failures.begin")
     val failed_modules = hir_shard_recovery_failure_count(queue_dir)
+    if trace_file_pool:
+        file_pool_trace_v1("failures.end")
     print "[{label}] completed_workers={done} failed_workers={failed_workers} failed_modules={failed_modules} unfinished={unfinished} peak_live_workers={peak_live}/{window_size} ledger={queue_dir}"
     if first_error_line != "":
         print first_error_line
@@ -2194,9 +2288,14 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     val blocked = hir_shard_recovery_blocked(queue_dir)
     val blocked_reason = if blocked: file_read("{queue_dir}/BLOCKED") else: ""
     val code = if blocked: 1 else: hir_shard_aggregate_exit(failed_workers, failed_modules)
+    val first_error_prefix = "[{label}] first-error "
+    val first_error = if first_error_line.starts_with(first_error_prefix): first_error_line.substring(first_error_prefix.byte_len()) else: first_error_line
+    if trace_file_pool:
+        file_pool_trace_v1("pool.end")
     LedgerShardRunV1(code: code, failed_modules: failed_modules,
         total_claims: total_claims, blocked_reason: blocked_reason,
-        all_stopped: all_stopped, refused_before_spawn: false, worker_termination: worker_termination)
+        all_stopped: all_stopped, refused_before_spawn: false, worker_termination: worker_termination,
+        first_error: first_error)
 
 # ===== MIR sharding =========================================================
 #
@@ -2277,7 +2376,7 @@ pub fn native_build_mir_shard_parallel(args: [text], closure_files: i64 = 0) -> 
         return -1
     # --emit-entry-object produces a single entry object and does not benefit
     # from MIR worker sharding; a 1-worker child wastes startup + re-load RSS.
-    if args.contains("--emit-entry-object") or (env_get("SIMPLE_NATIVE_BUILD_EMIT_OBJECT") ?? "") == "entry":
+    if native_build_emit_entry_object_requested_v1(args, env_get("SIMPLE_NATIVE_BUILD_EMIT_OBJECT") ?? ""):
         return 0
     # Ad-hoc lanes (hand-driven native-build outside the managed bootstrap
     # stages) default to MIR sharding: each shard worker lowers its claimed
@@ -2729,6 +2828,8 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
         return ""      # a shard child (or an externally driven link); never recurse
     if (env_get("SIMPLE_NATIVE_BUILD_CLEAN") ?? "") == "1" or args.contains("--clean"):
         return ""      # every worker would wipe the shared object scope
+    if native_build_emit_entry_object_requested_v1(args, env_get("SIMPLE_NATIVE_BUILD_EMIT_OBJECT") ?? ""):
+        return ""      # --emit-entry-object is ineligible for file-worker / MIR sharding (entry-object emit lane)
     # Workers must be the RUNNING compiler: the MIR link admits objects by the
     # source fingerprint only, so a different binary (e.g. a stale
     # SIMPLE_BINARY) must never produce them. No self path, no sharding.
@@ -3457,17 +3558,24 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     print "[file-worker] unit-dispatch total={dispatch_plan.total_dirty_units} pure={dispatch_plan.pure_ordinary_count} macro={dispatch_plan.macro_barrier_count} aop={dispatch_plan.aop_weave_count} tldr={dispatch_plan.tldr_fallback_count} remote={dispatch_plan.remote_offload_count}"
     val old_reuse = native_build_env_saved_v1(FILE_WORKER_REUSE_ENV_V1)
     env_set(FILE_WORKER_REUSE_ENV_V1, reuse_path)
+    val trace_receipts = (env_get("SIMPLE_PHASE_RSS") ?? "") == "1"
     val run = run_ledger_shards("file-worker", "--file-worker", NATIVE_FILE_WORKER_QUEUE_ENV_V1,
         NATIVE_FILE_WORKER_OWNER_ENV_V1, base, mir_queue, args, parallel, parallel,
         simple_bin, timeout_ms)
+    if trace_receipts:
+        file_pool_trace_v1("pool.returned")
     native_build_env_restore_v1(FILE_WORKER_REUSE_ENV_V1, old_reuse)
     native_build_env_restore_v1(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, old_hir_queue)
     if reuse_path != "":
         val _dropped = file_delete(reuse_path)
+    if trace_receipts:
+        file_pool_trace_v1("receipts.begin")
     var receipts = native_file_worker_receipts_in_v1(hir_queue)
     for r in native_file_worker_receipts_in_v1(mir_queue):
         receipts = receipts.push(r)
     print "[file-worker] receipts={receipts.len()} overlap_proven={file_worker_overlap_proven_v1(receipts)}"
+    if trace_receipts:
+        file_pool_trace_v1("receipts.end")
     val outcome = native_mir_shard_outcome_v1(run.code, run.failed_modules, run.total_claims, run.all_stopped)
     if outcome == "link":
         if inc_dir != "":
@@ -3481,15 +3589,18 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
                 env_set(FILE_WORKER_LINK_PLACED_ENV_V1, "1")
         if run.all_stopped and (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
             val _cleaned_hir_q = dir_remove_all(hir_queue)
+        if trace_receipts:
+            file_pool_trace_v1("link.ready")
         return mir_queue
     if run.all_stopped and (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
         val _cleaned_hir_q = dir_remove_all(hir_queue)
+    val crash = native_build_pool_crash_summary_v1(run.first_error)
     if outcome == "fail":
         eprint "[file-worker] aggregate failure exit={run.code} failed_modules={run.failed_modules} blocked={run.blocked_reason}; link blocked"
-        _shard_aggregate_fail_reason_v1 = "file-worker pool exit={run.code} failed_modules={run.failed_modules} claims={run.total_claims} blocked={run.blocked_reason}; see the [file-worker] owner= lines above"
+        _shard_aggregate_fail_reason_v1 = "file-worker pool {crash}exit={run.code} failed_modules={run.failed_modules} claims={run.total_claims} blocked={run.blocked_reason}; see the [file-worker] owner= lines above"
         return "fail"
     eprint "[file-worker] no MIR module verdict; per-file pool selected, no in-process fallback"
-    _shard_aggregate_fail_reason_v1 = "file-worker pool recorded no MIR module verdict exit={run.code} claims={run.total_claims}"
+    _shard_aggregate_fail_reason_v1 = "file-worker pool {crash}recorded no MIR module verdict exit={run.code} claims={run.total_claims}"
     "fail"
 
 # Reason behind the last "fail" from the per-file pool / capsule shard pre-pass
@@ -4214,6 +4325,11 @@ fn _run_native_build_worker_request_v1(
         native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
         return 1
     if not tldr_imports_enabled_v1():
+        # Ordering invariant: this non-forced publish_once runs BEFORE the
+        # focused capsule's ensure_published (fanout-forced) publish. A
+        # non-forced call with expected=false clears the closure env and
+        # returns Ok(false), so it must never run after the forced publish —
+        # that would silently wipe the request the fan-out children inherit.
         val _closure_reused = match native_build_closure_publish_once_v1(args, frontend_cache_dir,
                 policy.handoff.policy_digest, simple_bin, library_policy.mode, selected_compiler,
                 private_closure_parent):
@@ -4238,6 +4354,7 @@ fn _run_native_build_worker_request_v1(
     var unified_inline_skip_shards = false
     if (not shard_child and not native_build_manifest_requested(args) and
             (env_get("SIMPLE_MIR_SHARD_LINK") ?? "") == "" and
+            not native_build_whole_source_requested_v1(args) and
             native_file_worker_unified_route_admitted_v1(
                 native_build_has_entry(args),
                 env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "",
@@ -4441,7 +4558,7 @@ fn _run_native_build_worker_request_v1(
         env_unset(FILE_WORKER_LINK_PLACED_ENV_V1)
     val skip_link_worker = not shard_child_run and file_worker_link_placed and
         file_worker_inc_dir != "" and file_worker_inc_producer != "" and
-        effective_output != "" and file_exists(effective_output) and file_size_raw(effective_output) > 0
+        native_build_output_exists(effective_output, true)
     val ice_env_mode = env_get("SIMPLE_ICE_BOUNDARY") ?? ""
     val ice_env_default_or_off = ice_env_mode == "" or ice_env_mode == "off" or ice_env_mode == "0"
     val ice_retries_env = env_get("SIMPLE_ICE_CRASH_RETRIES") ?? ""
@@ -4481,8 +4598,7 @@ fn _run_native_build_worker_request_v1(
         if output_path != "" and not file_exists(output_path) and not output_path.ends_with(".exe") and
                 file_exists(output_path + ".exe"):
             effective_output = output_path + ".exe"
-        val out_present = effective_output != "" and file_exists(effective_output) and file_size_raw(effective_output) > 0
-        output_ok = native_build_output_exists(effective_output, code == 0 and out_present)
+        output_ok = native_build_output_exists(effective_output, code == 0)
     else:
         while true:
             val phase_profile_sink = env_get("SIMPLE_COMPILER_PHASE_PROFILE_FILE") ?? ""
@@ -4796,10 +4912,13 @@ fn native_build_has_entry(args: [text]) -> bool:
 # Ok(false): nothing expected, or this call published (the single walk).
 # Err: missing/mismatched inherited request or failed publication; never a
 # silent re-walk. Must run after the source-authority step.
+# reason: fanout_publish_required mirrors the pinned admission classifier's
+# boolean policy contract (see native_build_fanout_needs_published_closure_v1)
+@allow(primitive_api)
 pub fn native_build_closure_publish_once_v1(args: [text], frontend_cache_dir: text,
         policy_digest: text, simple_bin: text, library_mode: text,
         selected_compiler: NativeBuildSelectedCompilerV1? = None,
-        private_closure_parent: text = "") -> Result<bool, text>:
+        private_closure_parent: text = "", fanout_publish_required: bool = false) -> Result<bool, text>:
     # Publisher marks itself and descendants consumers; SIMPLE_*_SHARD is set
     # inside the child (compile_targets), too late to be the only signal.
     val closure_child = (env_get(NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1) ?? "") == "1" or
@@ -4812,7 +4931,8 @@ pub fn native_build_closure_publish_once_v1(args: [text], frontend_cache_dir: te
         closure_request_dir = frontend_cache_dir
     if closure_request_dir == "":
         closure_request_dir = env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
-    val closure_publication_expected = native_build_inherited_worker_payload_requires_v1(args, false)
+    val closure_publication_expected = native_build_inherited_worker_payload_requires_v1(args, false) or
+        fanout_publish_required
     if closure_publication_expected and not closure_child and closure_request_dir == "":
         return Err("private closure transport was not allocated by the coordinator")
     val inherited_request = env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""
@@ -4852,7 +4972,7 @@ pub fn native_build_closure_publish_once_v1(args: [text], frontend_cache_dir: te
         if not absolute_entry.starts_with(source_root + "/"):
             publish_error = "parse-shard closure entry outside source authority"
         elif not native_build_publish_parse_closure_v1(source_root, roots,
-                absolute_entry.substring(source_root.len() + 1),
+                absolute_entry.substring(source_root.byte_len() + 1),
                 policy_digest, simple_bin, closure_request_dir, library_mode, selected_compiler):
             publish_error = "parse-shard closure request publication failed"
     if publish_error != "":
@@ -4902,7 +5022,10 @@ pub fn native_build_closure_drop_prepublished_v1(refresh: bool, retire_installed
 # BEFORE the file-worker/HIR/MIR prepass, so its children only consume.
 # Uses the same producer binding, policy digest and library mode that
 # run_native_build_worker would, so the later in-process call reuses it.
-pub fn native_build_coordinator_prepublish_closure_v1(worker_args: [text]) -> bool:
+# reason: boolean fan-out policy passthrough matching the publish_once contract
+@allow(primitive_api)
+pub fn native_build_coordinator_prepublish_closure_v1(worker_args: [text],
+        fanout_publish_required: bool = false) -> bool:
     native_build_bind_cache_dirs_from_args_v1(worker_args)
     val library_policy = match library_mode_parse_args_v1(worker_args):
         case Ok(value): value
@@ -4923,7 +5046,7 @@ pub fn native_build_coordinator_prepublish_closure_v1(worker_args: [text]) -> bo
             return false
     match native_build_closure_publish_once_v1(worker_args,
             native_build_frontend_cache_dir_arg(worker_args), policy.handoff.policy_digest,
-            simple_bin, library_policy.mode):
+            simple_bin, library_policy.mode, None, "", fanout_publish_required):
         case Ok(_): true
         case Err(reason):
             eprint "error: " + reason
@@ -4947,15 +5070,24 @@ pub fn native_build_closure_ensure_published_for_shards_v1(args: [text]) -> bool
         env_get("SIMPLE_MIR_SHARD") ?? "")
     if shard_child or native_build_shard_worker_closure_reused_v1():
         return true
-    if tldr_imports_enabled_v1() or not args.contains("--entry-closure"):
+    val tldr_enabled = tldr_imports_enabled_v1()
+    val fanout_needs = native_build_fanout_needs_published_closure_v1(tldr_enabled,
+        native_build_hir_shard_count(args),
+        (env_get("SIMPLE_MIR_SHARDING") ?? "") != "0")
+    val publish_needed = (args.contains("--entry-closure") and not tldr_enabled) or fanout_needs
+    if not publish_needed:
         return true
     val cache_dir = if native_build_frontend_cache_dir_arg(args) != "":
         native_build_frontend_cache_dir_arg(args)
     else:
         env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
     if cache_dir == "":
+        # Unreachable via the plain CLI (the driver always binds a frontend
+        # cache dir); only an env-scrubbed embedding can arrive here. A
+        # per-file fan-out without a published closure still aborts its
+        # children, matching the pre-fix --entry-closure behavior.
         return true
-    native_build_coordinator_prepublish_closure_v1(args)
+    native_build_coordinator_prepublish_closure_v1(args, fanout_needs)
 
 # Focused Stage3/Stage4 capsule child/link admission: validate an inherited
 # `SIMPLE_PARSE_CLOSURE_REQUEST` (or leave handoff empty when none was published)
@@ -5028,7 +5160,7 @@ pub fn native_build_admission_hint_v1(args: [text], root: text, root_is_git: boo
         val absolute = compile_source_inventory_plain_checkout_v1(path_absolute(entry))
         var relative = entry
         if absolute.starts_with(root + "/"):
-            relative = absolute.substring(root.len() + 1)
+            relative = absolute.substring(root.byte_len() + 1)
         val outside = absolute != "" and not absolute.starts_with(root + "/")
         val family_ok = relative.starts_with("test/") or relative.starts_with("src/") or
             relative.starts_with("examples/10_tooling/")
@@ -5101,8 +5233,7 @@ fn _run_native_build_entry_inner_v1(raw_args: [text]) -> i64:
                 eprint "error: {arg} requires an absolute path"
                 return 2
             val value = raw_args[group_index + 1]
-            val drive_rooted = is_drive_absolute(value) and value.len() >= 3 and
-                (value[2:3] == "/" or value[2:3] == "\\")
+            val drive_rooted = is_drive_absolute(value)
             if value == "" or not (value.starts_with("/") or drive_rooted) or
                     value.contains("\0") or value.contains("\n"):
                 eprint "error: {arg} requires an absolute path"

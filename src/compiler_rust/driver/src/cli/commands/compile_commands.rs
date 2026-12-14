@@ -40,6 +40,17 @@ pub fn handle_compile(args: &[String]) -> i32 {
 
     // Parse flags
     let native = args.iter().any(|a| a == "--native");
+    let mut capsule = None;
+    for arg in args.iter().filter(|a| a.as_str() == "--c-runtime-capsule" || a.starts_with("--c-runtime-capsule=")) {
+        let Some(dir) = arg.strip_prefix("--c-runtime-capsule=").filter(|v| !v.is_empty()) else {
+            eprintln!("error: expected --c-runtime-capsule=DIR");
+            return 1;
+        };
+        if !native || capsule.replace(PathBuf::from(dir)).is_some() {
+            eprintln!("error: --c-runtime-capsule=DIR requires --native and can be specified once");
+            return 1;
+        }
+    }
     let snapshot = args.iter().any(|a| a == "--snapshot");
     let driver_mode = match parse_driver_mode_flag(args) {
         Ok(mode) => mode,
@@ -57,6 +68,14 @@ pub fn handle_compile(args: &[String]) -> i32 {
             return 1;
         }
     };
+
+    if capsule.is_some()
+        && (driver_mode.is_some()
+            || backend.as_deref().is_some_and(|name| parse_native_backend_name(name).is_err()))
+    {
+        eprintln!("error: --c-runtime-capsule requires the standalone native executable path");
+        return 1;
+    }
 
     // GPU source/assembly backends.
     if let Some(ref b) = backend {
@@ -100,6 +119,10 @@ pub fn handle_compile(args: &[String]) -> i32 {
         }
     };
 
+    if capsule.is_some() && should_compile_as_wasm(backend.as_deref(), target.as_ref()) {
+        eprintln!("error: --c-runtime-capsule requires the standalone native executable path");
+        return 1;
+    }
     if should_compile_as_wasm(backend.as_deref(), target.as_ref()) {
         let wasm_target = target.unwrap_or_else(default_browser_wasm_target);
         let out_path = output.unwrap_or_else(|| source.with_extension("wasm"));
@@ -168,6 +191,7 @@ pub fn handle_compile(args: &[String]) -> i32 {
             pie,
             shared,
             generate_map,
+            capsule.as_deref(),
         )
     } else {
         // Compile to SMF
@@ -480,6 +504,7 @@ fn print_compile_help(show_error: bool) {
     eprintln!();
     eprintln!("Options:");
     eprintln!("  -o <output>         Output file (default: source.smf or source for --native)");
+    eprintln!("  --c-runtime-capsule=DIR   Verify and pin a host Linux core-C runtime capsule for --native");
     eprintln!("  --native            Compile to standalone native binary (ELF/PE)");
     eprintln!("  --list-optimizations  Print implemented optimization groups and levels");
     eprintln!("  --driver-mode=dynamic  Package the compiled driver SMF as a loadable .lsm archive");

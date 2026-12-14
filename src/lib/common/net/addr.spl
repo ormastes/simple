@@ -5,6 +5,151 @@
 # All wire emission is big-endian via common/net/byte_cursor.
 # ============================================================================
 
+struct IpParseErr:
+    """Structured parse error shared by checked IP literals and dynamic parsers."""
+    code: text
+    reason: text
+    component: i64
+    byte_start: i64
+    byte_end: i64
+    expected: text
+
+impl IpParseErr:
+    fn fmt() -> text:
+        if self.component > 0:
+            return "{self.code}: component {self.component}: {self.reason} (expected {self.expected}) at bytes {self.byte_start}..{self.byte_end}"
+        "{self.code}: {self.reason} (expected {self.expected}) at bytes {self.byte_start}..{self.byte_end}"
+
+fn _ip_err(reason: text, component: i64, byte_start: i64, byte_end: i64, expected: text) -> IpParseErr:
+    IpParseErr(
+        code: "E_INVALID_LITERAL_FORMAT",
+        reason: reason,
+        component: component,
+        byte_start: byte_start,
+        byte_end: byte_end,
+        expected: expected
+    )
+
+fn _parse_ipv4_octet_slice(input: text, start: i64, end: i64, component: i64) -> Result<u8, IpParseErr>:
+    if end <= start:
+        return Err(_ip_err("empty IPv4 octet", component, start, end, "0..255"))
+    val seg = input.substring(start, end)
+    if end - start > 1 and (input.byte_at(start) as i64) == 48:
+        return Err(_ip_err("leading zero in IPv4 octet '{seg}'", component, start, end, "0..255 without leading zeros"))
+    var acc: i64 = 0
+    var i = start
+    while i < end:
+        val b = input.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return Err(_ip_err("invalid character in IPv4 octet '{seg}'", component, i, i + 1, "ASCII digits 0..9"))
+        acc = acc * 10 + (b - 48)
+        if acc > 255:
+            return Err(_ip_err("IPv4 octet '{seg}' out of range", component, start, end, "0..255"))
+        i = i + 1
+    Ok(acc.to_u8())
+
+fn _parse_ipv4_range(input: text, range_start: i64, range_end: i64) -> Result<Ipv4Addr, IpParseErr>:
+    if range_end <= range_start:
+        return Err(_ip_err("empty IPv4 address", 1, range_start, range_end, "4 decimal octets 0..255"))
+    var octets: [u8] = []
+    var part_idx: i64 = 1
+    var part_start = range_start
+    var i = range_start
+    while i < range_end:
+        val b = input.byte_at(i) as i64
+        if b == 46:
+            if part_idx >= 4:
+                return Err(_ip_err("too many IPv4 octets", part_idx + 1, i, range_end, "exactly 4 octets"))
+            match _parse_ipv4_octet_slice(input, part_start, i, part_idx):
+                case Ok(oct): octets.push(oct)
+                case Err(e): return Err(e)
+            part_idx = part_idx + 1
+            part_start = i + 1
+        elif b == 32 or b == 9 or b == 10 or b == 13:
+            return Err(_ip_err("whitespace is not allowed in IPv4 address", part_idx, i, i + 1, "0..255"))
+        elif b == 58:
+            return Err(_ip_err("port or colon separator is not allowed in IPv4 address", part_idx, i, range_end, "exactly 4 dotted octets"))
+        elif b < 48 or b > 57:
+            return Err(_ip_err("invalid character in IPv4 address", part_idx, i, i + 1, "ASCII digits 0..9 and '.'"))
+        i = i + 1
+    if part_idx != 4:
+        return Err(_ip_err("expected 4 IPv4 octets, found {part_idx}", part_idx, range_start, range_end, "4 decimal octets 0..255"))
+    match _parse_ipv4_octet_slice(input, part_start, range_end, part_idx):
+        case Ok(oct): octets.push(oct)
+        case Err(e): return Err(e)
+    Ok(Ipv4Addr(octets: octets))
+
+fn _hex_digit_val(b: i64) -> i64:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 65 and b <= 70:
+        return b - 55
+    if b >= 97 and b <= 102:
+        return b - 87
+    -1
+
+fn _parse_ipv6_group_slice(input: text, start: i64, end: i64, component: i64) -> Result<i64, IpParseErr>:
+    if end <= start:
+        return Err(_ip_err("empty IPv6 group", component, start, end, "1..4 hex digits"))
+    if end - start > 4:
+        return Err(_ip_err("IPv6 group exceeds 4 hex digits", component, start, end, "1..4 hex digits"))
+    var acc: i64 = 0
+    var i = start
+    while i < end:
+        val b = input.byte_at(i) as i64
+        val hd = _hex_digit_val(b)
+        if hd < 0:
+            return Err(_ip_err("invalid hex digit in IPv6 group", component, i, i + 1, "hex digits 0..9, a..f, A..F"))
+        acc = (acc << 4) | hd
+        i = i + 1
+    Ok(acc)
+
+fn _parse_ipv6_segment_list(
+    input: text,
+    seg_start: i64,
+    seg_end: i64,
+    base_comp: i64,
+    allow_ipv4_tail: bool
+) -> Result<[i64], IpParseErr>:
+    var groups: [i64] = []
+    if seg_end <= seg_start:
+        return Ok(groups)
+    var g_start = seg_start
+    var comp = base_comp
+    var i = seg_start
+    while i <= seg_end:
+        val at_end = i == seg_end
+        val is_colon = (not at_end) and ((input.byte_at(i) as i64) == 58)
+        if at_end or is_colon:
+            if i <= g_start:
+                return Err(_ip_err("empty IPv6 group", comp, g_start, i, "1..4 hex digits"))
+            var has_dot = false
+            var j = g_start
+            while j < i:
+                if (input.byte_at(j) as i64) == 46:
+                    has_dot = true
+                    break
+                j = j + 1
+            if has_dot:
+                if not (allow_ipv4_tail and at_end):
+                    return Err(_ip_err("embedded IPv4 address only allowed in trailing IPv6 group", comp, g_start, i, "1..4 hex digits"))
+                match _parse_ipv4_range(input, g_start, i):
+                    case Ok(v4):
+                        val hi16 = ((v4.octets[0].to_i64()) << 8) | (v4.octets[1].to_i64())
+                        val lo16 = ((v4.octets[2].to_i64()) << 8) | (v4.octets[3].to_i64())
+                        groups.push(hi16)
+                        groups.push(lo16)
+                    case Err(e):
+                        return Err(e)
+            else:
+                match _parse_ipv6_group_slice(input, g_start, i, comp):
+                    case Ok(v): groups.push(v)
+                    case Err(e): return Err(e)
+            comp = comp + 1
+            g_start = i + 1
+        i = i + 1
+    Ok(groups)
+
 struct Ipv4Addr:
     """IPv4 address as 4 network-order octets."""
     octets: [u8]
@@ -16,6 +161,9 @@ impl Ipv4Addr:
     static fn from_u32(v: u32) -> Ipv4Addr:
         val x = v.to_u64()
         Ipv4Addr(octets: [((x >> 24) & 0xFF).to_u8(), ((x >> 16) & 0xFF).to_u8(), ((x >> 8) & 0xFF).to_u8(), (x & 0xFF).to_u8()])
+
+    static fn parse(input: text) -> Result<Ipv4Addr, IpParseErr>:
+        _parse_ipv4_range(input, 0, input.byte_len())
 
     fn to_u32() -> u32:
         var v: u64 = 0
@@ -47,9 +195,100 @@ impl Ipv6Addr:
             i = i + 1
         Ipv6Addr(octets: out)
 
+    static fn parse(input: text) -> Result<Ipv6Addr, IpParseErr>:
+        val n = input.byte_len()
+        if n == 0:
+            return Err(_ip_err("empty IPv6 address", 1, 0, 0, "8 hex groups or '::' compression"))
+        var dbl_idx: i64 = -1
+        var i: i64 = 0
+        while i < n:
+            val b = input.byte_at(i) as i64
+            if b == 32 or b == 9 or b == 10 or b == 13:
+                return Err(_ip_err("whitespace is not allowed in IPv6 address", 0, i, i + 1, "IPv6 address without whitespace"))
+            if b == 91 or b == 93 or b == 37:
+                return Err(_ip_err("brackets or zone suffix are not allowed in IPv6 literal", 0, i, i + 1, "bare IPv6 address"))
+            if i + 1 < n and b == 58 and (input.byte_at(i + 1) as i64) == 58:
+                if i + 2 < n and (input.byte_at(i + 2) as i64) == 58:
+                    return Err(_ip_err("triple colon ':::' is invalid in IPv6 address", 0, i, i + 3, "at most '::'"))
+                if dbl_idx >= 0:
+                    return Err(_ip_err("multiple '::' compressions in IPv6 address", 0, i, i + 2, "at most one '::'"))
+                dbl_idx = i
+                i = i + 2
+                continue
+            i = i + 1
+
+        if dbl_idx < 0:
+            if (input.byte_at(0) as i64) == 58:
+                return Err(_ip_err("leading ':' without '::' in IPv6 address", 1, 0, 1, "1..4 hex digits or '::'"))
+            if (input.byte_at(n - 1) as i64) == 58:
+                return Err(_ip_err("trailing ':' without '::' in IPv6 address", 8, n - 1, n, "1..4 hex digits"))
+            match _parse_ipv6_segment_list(input, 0, n, 1, true):
+                case Err(e): return Err(e)
+                case Ok(groups):
+                    if groups.len() != 8:
+                        return Err(_ip_err("expected 8 IPv6 groups, found {groups.len()}", groups.len(), 0, n, "8 groups of 1..4 hex digits"))
+                    var octets: [u8] = []
+                    for g in groups:
+                        octets.push(((g >> 8) & 0xFF).to_u8())
+                        octets.push((g & 0xFF).to_u8())
+                    return Ok(Ipv6Addr(octets: octets))
+
+        val left_end = dbl_idx
+        val right_start = dbl_idx + 2
+        if left_end > 0 and (input.byte_at(0) as i64) == 58:
+            return Err(_ip_err("leading ':' before '::' in IPv6 address", 1, 0, 1, "1..4 hex digits"))
+        if right_start < n and (input.byte_at(n - 1) as i64) == 58:
+            return Err(_ip_err("trailing ':' after '::' in IPv6 address", 1, n - 1, n, "1..4 hex digits"))
+        var left_groups: [i64] = []
+        match _parse_ipv6_segment_list(input, 0, left_end, 1, false):
+            case Err(e): return Err(e)
+            case Ok(lg): left_groups = lg
+        var right_groups: [i64] = []
+        match _parse_ipv6_segment_list(input, right_start, n, left_groups.len() + 1, true):
+            case Err(e): return Err(e)
+            case Ok(rg): right_groups = rg
+        val total_explicit = left_groups.len() + right_groups.len()
+        if total_explicit >= 8:
+            return Err(_ip_err("too many IPv6 groups for '::' compression", total_explicit, 0, n, "fewer than 8 explicit groups with '::'"))
+        val zero_fill = 8 - total_explicit
+        var octets: [u8] = []
+        for g in left_groups:
+            octets.push(((g >> 8) & 0xFF).to_u8())
+            octets.push((g & 0xFF).to_u8())
+        var zi: i64 = 0
+        while zi < zero_fill:
+            octets.push(0u8)
+            octets.push(0u8)
+            zi = zi + 1
+        for g in right_groups:
+            octets.push(((g >> 8) & 0xFF).to_u8())
+            octets.push((g & 0xFF).to_u8())
+        Ok(Ipv6Addr(octets: octets))
+
 enum IpAddr:
     V4(Ipv4Addr)
     V6(Ipv6Addr)
+
+impl IpAddr:
+    static fn parse(input: text) -> Result<IpAddr, IpParseErr>:
+        if input.contains(":"):
+            match Ipv6Addr.parse(input):
+                case Ok(v6): return Ok(IpAddr.V6(v6))
+                case Err(e): return Err(e)
+        if input.contains("."):
+            match Ipv4Addr.parse(input):
+                case Ok(v4): return Ok(IpAddr.V4(v4))
+                case Err(e): return Err(e)
+        Err(_ip_err("expected IPv4 dotted quad or IPv6 colon-hex address", 0, 0, input.byte_len(), "IPv4 or IPv6 address"))
+
+fn ipv4_addr_parse(input: text) -> Result<Ipv4Addr, IpParseErr>:
+    Ipv4Addr.parse(input)
+
+fn ipv6_addr_parse(input: text) -> Result<Ipv6Addr, IpParseErr>:
+    Ipv6Addr.parse(input)
+
+fn ip_addr_parse(input: text) -> Result<IpAddr, IpParseErr>:
+    IpAddr.parse(input)
 
 fn ip_addr_v4(a: Ipv4Addr) -> IpAddr:
     IpAddr.V4(a)
@@ -70,5 +309,5 @@ impl AsNumber:
     static fn new(v: u32) -> AsNumber:
         AsNumber(value: v)
 
-export Ipv4Addr, Ipv6Addr, IpAddr, AsNumber
-export ip_addr_v4, ip_addr_v6, ip_addr_to_bytes
+export Ipv4Addr, Ipv6Addr, IpAddr, IpParseErr, AsNumber
+export ip_addr_v4, ip_addr_v6, ip_addr_to_bytes, ipv4_addr_parse, ipv6_addr_parse, ip_addr_parse

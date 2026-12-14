@@ -16,7 +16,7 @@ use compiler.common.diagnostics.span.Span
 use compiler.traits.traits.*
 use compiler.traits.trait_impl.{ImplBlock}
 use type_infer_types.*
-use compiler.types.type_infer_types.{HmInferContext, TypeInferError, FunctionBoundContext, FunctionBoundsMap, FunctionTypeParametersMap}
+use compiler.types.type_infer_types.{HmInferContext, TypeInferError, FunctionBoundContext}
 use compiler.types.type_infer.context.*
 use compiler.hir.hir_owner_name.hir_symbol_owner_module
 use compiler.hir.hir_types.{HirModule, HirType, HirSymbol, SymbolId, SymbolKind}  # explicit: a glob is not an import-origin for surface projection
@@ -72,6 +72,26 @@ fn hm_validate_function_bound_metadata(context: FunctionBoundContext, module: Hi
                 match hm_bound_symbols(context, bound, parameter.span):
                     case Err(error): return Err(error)
                     case _: ()
+            var seen_members: Dict<text, bool> = {}
+            for binding in parameter.associated_bindings:
+                var owns = false
+                for bound_type in parameter.bounds:
+                    match bound_type.kind:
+                        case Named(owner, _):
+                            if owner.id == binding.trait_symbol.id: owns = true
+                        case _: ()
+                if not owns or not module.traits.has(binding.trait_symbol):
+                    return Err(TypeInferError.Other("associated equality has no declared trait bound", parameter.span))
+                val declaration = module.traits[binding.trait_symbol]
+                var declared = false
+                for associated in declaration.assoc_types:
+                    if associated.name == binding.member: declared = true
+                if not declared:
+                    return Err(TypeInferError.Other("unknown associated type " + binding.member, parameter.span))
+                val key = "{binding.trait_symbol.id}:" + binding.member
+                if seen_members.has(key):
+                    return Err(TypeInferError.Other("duplicate associated equality " + binding.member, parameter.span))
+                seen_members[key] = true
     Ok(())
 
 impl HmInferContext:
@@ -93,8 +113,8 @@ impl HmInferContext:
             if previous.module_name != owner:
                 self.error(TypeInferError.Other("function bound module owner mismatch", Span.empty()))
                 return
-        var collected: FunctionBoundsMap = {}
-        var parameters: FunctionTypeParametersMap = {}
+        var collected: Dict<i64, [HirTraitBound]> = {}
+        var parameters: Dict<i64, [SymbolId]> = {}
         var signatures: Dict<i64, HmGenericSignature> = {}
         val fn_keys: [SymbolId] = module.functions.keys()
         var fn_idx = 0
@@ -131,7 +151,7 @@ impl HmInferContext:
     # Obligation Generation (Phase B.2)
     # =========================================================================
 
-    me generate_obligation_for_bound(ty: HirType, bound: HirTraitBound, span: Span):
+    me generate_obligation_for_bound(ty: HirType, bound: HirTraitBound, span: Span, equalities: Dict<text, HirType> = {}):
         """Resolve actual declaration symbols before invoking the existing solver."""
         if self.function_bound_context.is_none():
             self.error(TypeInferError.Other("function bound has missing declaration context", span))
@@ -140,8 +160,11 @@ impl HmInferContext:
         match hm_bound_symbols(context, bound, span):
             case Err(error): self.error(error)
             case Ok(symbols):
-                self.trait_solver.add_obligation(ty, symbols.1,
-                    ObligationCause.SolverTraitBound(symbols.0), span)
+                val cause = ObligationCause.SolverTraitBound(symbols.0)
+                if equalities.len() > 0:
+                    self.trait_solver.add_obligation_with_assoc(ty, symbols.1, cause, span, equalities)
+                else:
+                    self.trait_solver.add_obligation(ty, symbols.1, cause, span)
 
     me generate_obligations_for_function_call(func_symbol: SymbolId, type_args: [HirType], span: Span):
         """Instantiate bounds using the declaration's complete binder order.
@@ -161,6 +184,11 @@ impl HmInferContext:
         if parameters.len() != type_args.len():
             self.error(TypeInferError.Other("function bound type argument count does not match declaration", span))
             return
+        if context.signatures.has(func_symbol.id):
+            for parameter in context.signatures[func_symbol.id].parameters:
+                if parameter.associated_bindings.len() > 0:
+                    self.error(TypeInferError.Other("associated equalities require direct call inference", span))
+                    return
         val bounds: [HirTraitBound] = self.function_bounds[func_symbol.id]
         for bound in bounds:
             self.generate_obligation_for_bound_with_args(bound, type_args, span, parameters)
@@ -239,9 +267,17 @@ impl HmInferContext:
                 Ok(())
             case Err(trait_errors):
                 # Convert trait errors to type inference errors
+                var reported: Dict<text, bool> = {}
                 for trait_err in trait_errors:
                     match trait_err:
                         case Unsatisfied(obligation):
+                            # Tail calls may be visited twice. Solve every obligation,
+                            # but emit the same associated failure once per source site.
+                            val site = obligation.span
+                            if obligation.assoc_type_constraints.len() > 0 and site.end > site.start:
+                                val key = "{site.file}:{site.start}:{site.end}:{obligation.trait_.name}:{obligation.type_.kind}"
+                                if reported.has(key): continue
+                                reported[key] = true
                             val type_err = TypeInferError.TraitNotImplemented(
                                 ty: obligation.type_,
                                 trait_name: obligation.trait_.name,

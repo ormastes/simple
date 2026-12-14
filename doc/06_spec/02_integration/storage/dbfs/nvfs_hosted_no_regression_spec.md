@@ -20,7 +20,7 @@ NVFS Hosted Seam Specification
 | Category | Other |
 | Status | Active |
 | Source | `test/02_integration/storage/dbfs/nvfs_hosted_no_regression_spec.spl` |
-| Updated | 2026-08-26 |
+| Updated | 2026-12-13 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 NVFS Hosted Seam Specification
@@ -30,22 +30,14 @@ filesystem regression seam used by FAT32 and DBFS.
 
 ## Scenarios
 
+The canonical mount root is a directory. A trailing slash on a non-root path returns InvalidArg. Each file case checks the initial miss before creating and reopening the empty file.
+
 ### NVFS hosted seam — mount and stat
 
 #### NVFS volume mounts without error
 
-**Manual warnings:**
-- invalid manual visibility metadata: # @manual scenario evidence (expected show, folded, detail, or skip)
-
-
-- NVFS volume mounts without error
-
-
 <details>
-<summary>Executable SPipe</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
+<summary>Executable SSpec</summary>
 
 ```simple
 # @req REQ-SSPEC-INTEGRATION
@@ -57,88 +49,68 @@ assert_mount_root_is_dir(mt, "/nvfs")
 
 </details>
 
-#### stat on NVFS root returns is_dir=true
-
-- stat on NVFS root returns is_dir=true
-
+#### stat accepts the canonical NVFS root and rejects a trailing slash
 
 <details>
-<summary>Executable SPipe</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
+<summary>Executable SSpec</summary>
 
 ```simple
 # @req REQ-SSPEC-INTEGRATION
-step("stat on NVFS root returns is_dir=true")
+step("stat accepts the canonical NVFS root and rejects a trailing slash")
 # evidence(protocol_json): asserted result fields below are the complete typed oracle
 val mt = make_nvfs_mounted()
-assert_mount_root_slash_is_dir(mt, "/nvfs")
+assert_mount_root_spelling(mt, "/nvfs")
 ```
 
 </details>
 
 ### NVFS hosted seam — readdir and open
 
-#### readdir on NVFS root returns a stable empty-or-better listing
-
-- readdir on NVFS root returns a stable empty-or-better listing
-
+#### a fresh NVFS root has no directory entries
 
 <details>
-<summary>Executable SPipe</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
+<summary>Executable SSpec</summary>
 
 ```simple
 # @req REQ-SSPEC-INTEGRATION
-step("readdir on NVFS root returns a stable empty-or-better listing")
+step("a fresh NVFS root has no directory entries")
 # evidence(protocol_json): asserted result fields below are the complete typed oracle
 val mt = make_nvfs_mounted()
-assert_readdir_on_root_is_stable(mt, "/nvfs")
+assert_empty_mount_root(mt, "/nvfs")
 ```
 
 </details>
 
 #### open on an NVFS path returns a valid handle
 
-- open on an NVFS path returns a valid handle
-
-
 <details>
-<summary>Executable SPipe</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
+<summary>Executable SSpec</summary>
 
 ```simple
 # @req REQ-SSPEC-INTEGRATION
 step("open on an NVFS path returns a valid handle")
 # evidence(protocol_json): asserted result fields below are the complete typed oracle
-val mt = make_nvfs_mounted()
-assert_open_returns_handle(mt, "/nvfs/README.TXT")
+var mt = create_empty_readme(make_nvfs_mounted(), "/nvfs/README.TXT")
+val handle = mt.open("/nvfs/README.TXT", OpenFlags.read_only()).unwrap()
+expect(handle.id > 0).to_equal(true)
+mt.close(handle).unwrap()
 ```
 
 </details>
 
 #### read on NVFS returns empty content rather than erroring
 
-- read on NVFS returns empty content rather than erroring
-
-
 <details>
-<summary>Executable SPipe</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
+<summary>Executable SSpec</summary>
 
 ```simple
 # @req REQ-SSPEC-INTEGRATION
 step("read on NVFS returns empty content rather than erroring")
 # evidence(protocol_json): asserted result fields below are the complete typed oracle
-val mt = make_nvfs_mounted()
-assert_read_returns_empty_or_better(mt, "/nvfs/README.TXT")
+var mt = create_empty_readme(make_nvfs_mounted(), "/nvfs/README.TXT")
+val handle = mt.open("/nvfs/README.TXT", OpenFlags.read_only()).unwrap()
+expect(mt.read(handle, 13).unwrap()).to_equal("")
+mt.close(handle).unwrap()
 ```
 
 </details>
@@ -166,6 +138,8 @@ Requirements covered by the scenarios in this manual:
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
+
+The historical generation receipt below predates the hosted fixture update.
 
 - Canonical SPipe generation for source `c483fd1a7fdb65af28b6ed53f7b5b4beab0e9313f6b03fdb2bc1a35717f33993`; maintenance tool `1`, rules `ssdoc-rules/1`.
 

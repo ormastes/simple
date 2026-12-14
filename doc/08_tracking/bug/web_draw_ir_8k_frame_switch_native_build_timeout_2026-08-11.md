@@ -202,3 +202,9 @@ JIT-heavy closure compilation sit in the known-live Windows native-build hang
 class — not retried. The `sffi_vulkan.spl` env_get JIT-demotion blocker is
 tracked separately. No in-lane change.
 
+
+## Triage 2026-12-11 (subsystem plan 4 bootstrap-gated, a10fa9d4/sub4, base release/1.0.0 9646b50035e)
+
+Verdict: **blocked:native-8k-evidence**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
+
+Artifact needed to settle this record: a self-hosted native build of the Engine2dCompositorBackend 8K benchmark, from an admitted compiler.

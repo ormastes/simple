@@ -68,7 +68,8 @@ check_file() {
   _f="$1"
   [ -s "$_f" ] || { echo "target '$_f' is missing or empty"; return 1; }
 
-  _body=$(extract_fn "$_f" "$FN" | strip_comments)
+  _raw=$(extract_fn "$_f" "$FN") || oops "cannot read $_f"
+  _body=$(printf '%s\n' "$_raw" | strip_comments) || oops "cannot strip comments"
   if [ -z "$_body" ]; then
     echo "could not locate '$FN' in '$_f' — the guard's anchor is gone (renamed or deleted); refusing to pass vacuously"
     return 1
@@ -156,24 +157,31 @@ selftest
 TARGET="${1:-$TARGET_DEFAULT}"
 [ -f "$TARGET" ] || oops "target '$TARGET' not found — run from the repo root of a real clone (cwd: $(pwd))"
 
-reason=$(check_file "$TARGET") || fail "$reason"
-files_checked=1
-
-# Repo-wide: no struct-style MethodResolution construction anywhere in the
-# compiler. A sibling call site would be the same defect in a new home.
-if [ -d src/compiler ]; then
-  offenders=$(/usr/bin/grep -rn --include=*.spl 'MethodResolution(' src/compiler 2>/dev/null \
-                | sed 's/#.*//' \
-                | /usr/bin/grep -a 'MethodResolution(' \
-                | /usr/bin/grep -av 'enum MethodResolution' || true)
-  if [ -n "$offenders" ]; then
-    fail "struct-style 'MethodResolution(...)' construction found under src/compiler (MethodResolution is an enum):
-$offenders"
-  fi
-  scanned=$(/usr/bin/grep -rl --include=*.spl 'MethodResolution' src/compiler 2>/dev/null | wc -l | tr -d ' ')
-  [ "${scanned:-0}" -gt 0 ] || oops "repo-wide scan matched 0 files mentioning MethodResolution — the scan is not looking where it thinks it is"
-  files_checked=$scanned
+reason=$(check_file "$TARGET") || { rc=$?; [ "$rc" -eq 1 ] || { echo "$reason" >&2; exit "$rc"; }; fail "$reason"; }
+# A standalone fixture can establish the local property only.
+if [ ! -d src/compiler ]; then
+  [ "$#" -gt 0 ] || oops "missing src/compiler"
+  echo "PASS — standalone target $TARGET checked for $FN (no compiler tree)"
+  exit 0
 fi
 
-printf 'PASS — %d file(s) checked (selftest: 3 fixtures) — %s returns a MethodResolution enum VARIANT, and no struct-style MethodResolution(...) field bag exists under src/compiler\n' "$files_checked" "$FN"
-exit 0
+# Count actual nonempty inputs separately from files mentioning the enum.
+# With -exec ... +, a failed awk batch makes find fail even after partial output.
+report=$(mktemp) || oops "cannot create scan report"
+trap 'rm -f "$report"' EXIT
+find src/compiler -type f -name '*.spl' -exec awk '
+  FNR == 1 { print "source"; seen=0 }
+  {
+    sub(/#.*/, "")
+    if (!seen && /MethodResolution/) { print "reference"; seen=1 }
+    if (/MethodResolution[[:space:]]*[(]/ && !/enum MethodResolution/)
+      print "offender " FILENAME ":" FNR ":" $0
+  }
+' {} + >"$report" || oops "incomplete compiler inventory"
+files_checked=$(awk '$0 == "source" {n++} END {print n+0}' "$report") || oops "cannot count inputs"
+[ "$files_checked" -gt 0 ] || oops "empty compiler inventory"
+grep -qx reference "$report" || oops "no compiler sources mention MethodResolution"
+offenders=$(sed -n 's/^offender //p' "$report") || oops "cannot read scan results"
+[ -z "$offenders" ] || fail "struct-style MethodResolution construction under src/compiler:
+$offenders"
+printf 'PASS — %d file(s) checked (selftest: 3 fixtures) — %s returns a MethodResolution enum variant and no field bag was found\n' "$files_checked" "$FN"

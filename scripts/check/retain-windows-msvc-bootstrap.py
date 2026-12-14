@@ -119,7 +119,7 @@ class Collector:
         self.rows += 1
         self.fields.update({prefix + key: value for key, value in values.items()})
 
-    def copy(self, source, relative, ancestry=(), file_limit=None):
+    def copy(self, source, relative, ancestry=(), file_limit=None, *, skip_children=(), file_only=False):
         written = 0
         digest = None
         dest = None
@@ -142,6 +142,8 @@ class Collector:
             resolved_info = resolved.stat()
             identity = (resolved_info.st_dev, resolved_info.st_ino)
             if resolved.is_dir():
+                if file_only:
+                    raise ValueError("expected a diagnostic file")
                 if identity in ancestry:
                     raise ValueError("directory cycle")
                 # Do not materialize/sort an entire directory: empty directories
@@ -155,6 +157,8 @@ class Collector:
                             self.record(state="BOUND_OMISSION", logical=str(source), reason="depth budget")
                     else:
                         for child in children:
+                            if Path(child.name) in skip_children:
+                                continue
                             if self.counts["visited"] >= self.max_entries:
                                 self.counts["omissions"] += 1
                                 self.record(state="BOUND_OMISSION", logical=str(source), reason="visited-entry budget; remaining directory entries unvisited")
@@ -228,7 +232,12 @@ class Collector:
         write_sdn(self.destination / "retention.sdn", self.fields, self.workspace)
         # Upload-artifact must never be allowed to traverse an output link, even
         # when a copy error has left useful partial evidence elsewhere.
-        for directory, children, files in os.walk(self.destination, followlinks=False):
+        # os.walk otherwise skips unreadable subtrees, allowing collect() to
+        # signal safe=true without checking every staged directory.
+        def fail_scan(error):
+            raise error
+
+        for directory, children, files in os.walk(self.destination, followlinks=False, onerror=fail_scan):
             output_parent(Path(directory), self.workspace)
             for name in children + files:
                 path = Path(directory) / name
@@ -280,11 +289,18 @@ def collect(args):
     critical = args.mode == "critical"
     collector = Collector(Path(args.workspace), desc, args.mode,
                           max_bytes=256 * 1024**2 if critical else 32 * 1024**3)
+    controller = Path(args.workspace) / "build" / "msvc-producer-controller"
+    priority = () if early else (Path("retention-roots.sdn"), Path("projection.env"))
+    file_limit = 64 * 1024**2 if critical else None
     if critical and not early:
-        roots = [(Path(desc["matrix_root"]), Path("matrix")),
-                 (Path(desc["matrix_log"]), Path("stage2-compiler-tests.log")),
+        # Copy bounded individual diagnostics before a recursive matrix walk
+        # can consume the entire entry or byte budget.
+        diagnostics = [(Path(desc["matrix_log"]), Path("stage2-compiler-tests.log")),
                  (Path(desc["build_root"]) / "bootstrap-progress.state", Path("bootstrap-progress.state")),
                  (Path(desc["build_root"]) / "bootstrap-build-progress.events", Path("bootstrap-build-progress.events"))]
+        for source, relative in diagnostics:
+            collector.copy(source, relative, file_limit=file_limit, file_only=True)
+        roots = [(Path(desc["matrix_root"]), Path("matrix"))]
     elif not critical and not early:
         roots = [(Path(desc[key]), Path(key)) for key in ("build_root", "evidence_root")]
         roots += [(pinned / "build" / "phase_snapshots", Path("phase_snapshots"))]
@@ -292,12 +308,17 @@ def collect(args):
         roots = []
         collector.counts["missing"] += 1
         collector.record(state="UNAVAILABLE", reason="canonical pin/storage prepare descriptor was not published; workspace Cargo scope only")
-    roots += [(Path(args.workspace) / "build" / "msvc-producer-controller", Path("controller"))]
+    # Retain the storage mapping before matrix or payload recursion consumes
+    # the shared budget. Skip only those direct children on the later walk.
+    for name in priority:
+        collector.copy(controller / name, Path("controller") / name, file_limit=file_limit, file_only=True)
+    roots += [(controller, Path("controller"))]
     if not critical:
         if not early:
             roots += [(Path(args.workspace) / "build" / name, Path(name)) for name in ("msvc-producer", "msvc-producer-hello-cache")]
     for source, relative in roots:
-        collector.copy(source, relative, file_limit=64 * 1024**2 if critical else None)
+        collector.copy(source, relative, file_limit=file_limit,
+                       skip_children=priority if source == controller else ())
     if not critical:
         collector.selected_cargo(Path(desc["cargo_target_root"]) / TARGET / "bootstrap")
     collector.finish()

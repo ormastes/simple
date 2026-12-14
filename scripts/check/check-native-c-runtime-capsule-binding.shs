@@ -1,0 +1,173 @@
+#!/bin/sh
+# Exercise explicit single-file seed binding against the actual C capsule.
+# The optional older capsule must predate the seed closure ABI descriptor.
+set -eu
+[ "$#" -eq 2 ] || [ "$#" -eq 3 ] || { echo "usage: $0 SEED CAPSULE_DIR [OLDER_CAPSULE_DIR]" >&2; exit 2; }
+seed=$(realpath "$1")
+capsule=$(realpath "$2")
+older=
+[ "$#" -lt 3 ] || older=$(realpath "$3")
+root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$root/scripts/lib/host.shs"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+mkdir -p build/simple-core tmp
+cp "$capsule/libsimple_runtime.a" build/simple-core/
+# A usable legacy candidate is present for every rejection test.
+cat >entry.spl <<'SPL'
+extern fn rt_seed_closure_abi_v1() -> i64
+extern fn rt_heap_registry_count() -> i64
+extern fn rt_string_slice_fresh(value: text, start: i64, end: i64, step: i64) -> text
+extern fn rt_string_unscoped(value: text) -> i64
+extern fn rt_string_release_fresh(value: text, token: i64) -> i64
+
+fn reader(offset: i64, flip: bool) -> fn(text) -> i64:
+    if flip:
+        val first: fn(text) -> i64 = \s: s.len() + offset
+        return first
+    val second: fn(text) -> i64 = \s: s.len() - offset
+    second
+
+fn main() -> i64:
+    val source = "authority"
+    val callback = reader(-3, rt_seed_closure_abi_v1() != 0)
+    val before = rt_heap_registry_count()
+    val copy = rt_string_slice_fresh(source, 0, 9, 1)
+    val token = rt_string_unscoped(copy)
+    val result = callback(copy)
+    val released = rt_string_release_fresh(copy, token)
+    val growth = rt_heap_registry_count() - before
+    print("result={result} token={token} released={released} growth={growth}")
+    if result != 6 or token != 1 or released != 1 or growth != 0:
+        return 1
+    0
+SPL
+export SIMPLE_LIB="$root/src" TMPDIR="$work/tmp"
+compile() {
+    "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$1" -o "$2" entry.spl
+}
+SIMPLE_KEEP_TEMP=1 compile "$capsule" native >positive.log 2>&1 || { cat positive.log >&2; exit 1; }
+./native | grep -Fx 'result=6 token=1 released=1 growth=0'
+link_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' positive.log)
+cmp "$link_dir/verified-core-c.a" "$capsule/libsimple_runtime.a"
+# Authored Simple closure calls, with no explicit descriptor access in the source.
+fixture="$root/test/fixtures/native/pinned_c_closure/captured.spl"
+SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o captured "$fixture" >captured.log 2>&1 || { cat captured.log >&2; exit 1; }
+./captured | grep -Fx 'read=6000 kept=24 count=2'
+captured_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' captured.log)
+readelf -Wr "$captured_dir/main.o" >captured.relocs
+grep -w rt_seed_closure_abi_v1 captured.relocs >/dev/null
+if grep -Eq '[[:space:]]rt_closure_(new|new_text_borrow|set_capture|get_capture)([[:space:]]|$)' captured.relocs; then
+    echo 'generated closure operation bypassed the capsule descriptor' >&2
+    exit 1
+fi
+# Normal source substring arguments, including an RC-promoting keeper, an aliased
+# argument and shared empty/one-byte values. Only the compiler emits the cleanup.
+fixture="$root/test/fixtures/native/pinned_c_closure/text_ownership.spl"
+SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o ownership "$fixture" >ownership.log 2>&1 || { cat ownership.log >&2; exit 1; }
+./ownership >ownership.out
+for result in 'result=6000 during=0 after=0' 'result=24 during=2 after=2' 'result=18 during=3 after=0' 'retained=18 promoted=2 borrowed=13 shared=-5 count=2'; do
+    grep -Fx "$result" ownership.out
+done
+ownership_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' ownership.log)
+readelf -Wr "$ownership_dir/main.o" >ownership.relocs
+for helper in rt_string_slice_fresh rt_string_unscoped rt_string_release_fresh; do
+    grep -w "$helper" ownership.relocs >/dev/null
+done
+if grep -w rt_closure_borrows_text ownership.relocs; then
+    echo 'pinned cleanup consulted a public closure borrow word' >&2
+    exit 1
+fi
+# The reader uses a private local Any copy. Sixty-four sums remain live and
+# the caller recovers sixty-four fresh argument boxes. The keeper retains them.
+fixture="$root/test/fixtures/native/pinned_c_closure/float_ownership.spl"
+SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o float-reader "$fixture" >float.log 2>&1 || { cat float.log >&2; exit 1; }
+./float-reader >float.out
+for result in 'direct=5.0 growth=1' 'growth=64 sum=192.0' 'growth=2 sum=3.0' 'growth=8 sum=18.0' 'kept=1.5 original=2.5 doubled=5.0' \
+    'immediate=192.0 during=0 after=0' 'immediate=18.0 during=8 after=8' \
+    'immediate=3.0 during=2 after=2' 'immediate=9.0 during=6 after=0'; do
+    grep -Fx "$result" float.out
+done
+float_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' float.log)
+readelf -Wr "$float_dir/main.o" >float.relocs
+for helper in rt_seed_closure_abi_v1 rt_any_add rt_float_unscoped_token rt_float_release_fresh_unless_returned; do
+    grep -w "$helper" float.relocs >/dev/null
+done
+# Source overrides keep the existing duplicate-owner diagnostic. The object
+# must not use the capsule-only cleanup even though a matching reader exists.
+cat "$fixture" >float-shadow.spl
+cat >>float-shadow.spl <<'SPL'
+
+fn rt_any_add(left: any, right: any) -> any:
+    retained = right
+    left
+SPL
+if SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o float-shadow float-shadow.spl >float-shadow.log 2>&1; then
+    echo 'conflicting arithmetic providers unexpectedly linked' >&2
+    exit 1
+fi
+grep 'rt_any_add' float-shadow.log >/dev/null
+shadow_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' float-shadow.log)
+if readelf -Wr "$shadow_dir/main.o" | grep -w rt_float_release_fresh_unless_returned; then
+    echo 'arithmetic override admitted the capsule float cleanup' >&2
+    exit 1
+fi
+# An authored reader with the decoder's name can retain its input. This
+# source also keeps its original linker refusal and never receives the proof.
+sed '/^extern fn rt_value_as_float(/d' "$fixture" >float-decoder-shadow.spl
+cat >>float-decoder-shadow.spl <<'SPL'
+
+fn rt_value_as_float(value: any) -> f64:
+    retained = value
+    2.0
+SPL
+if SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o float-decoder-shadow float-decoder-shadow.spl >float-decoder-shadow.log 2>&1; then
+    echo 'conflicting float decoders unexpectedly linked' >&2
+    exit 1
+fi
+grep -w rt_value_as_float float-decoder-shadow.log >/dev/null
+decoder_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' float-decoder-shadow.log)
+readelf -Wr "$decoder_dir/main.o" >decoder-shadow.relocs
+if grep -w rt_float_release_fresh_unless_returned decoder-shadow.relocs; then
+    echo 'decoder override admitted the capsule float cleanup' >&2
+    exit 1
+fi
+# An authored extern and a generated read coexist without renaming the extern.
+fixture="$root/test/fixtures/native/pinned_c_closure/authored.spl"
+SIMPLE_KEEP_TEMP=1 "$seed" compile --native --backend=cranelift --no-strip "--c-runtime-capsule=$capsule" -o authored "$fixture" >authored.log 2>&1 || { cat authored.log >&2; exit 1; }
+./authored | grep -Fx 'capture=-3 result=6'
+authored_dir=$(sed -n 's/^SIMPLE_KEEP_TEMP=1: keeping temp objects in //p' authored.log)
+readelf -Wr "$authored_dir/main.o" >authored.relocs
+grep -w rt_seed_closure_abi_v1 authored.relocs >/dev/null
+grep -w rt_closure_get_capture authored.relocs >/dev/null
+reject() {
+    if compile "$1" refused >refused.log 2>&1 || [ -e refused ]; then
+        echo "capsule unexpectedly admitted: $1" >&2
+        exit 1
+    fi
+    grep -F "$2" refused.log
+}
+reject absent 'core-C capsule'
+for backend in cuda ptx hip opencl vhdl wasm; do
+    if "$seed" compile --native "--backend=$backend" "--c-runtime-capsule=$capsule" -o alternate entry.spl >alternate.log 2>&1 || [ -e alternate ]; then
+        echo "unexpected capsule output for $backend" >&2
+        exit 1
+    fi
+    grep -F 'requires the standalone native executable path' alternate.log
+done
+SIMPLE_LINK_OBJECTS="$work/build/simple-core/libsimple_runtime.a" reject "$capsule" 'SIMPLE_LINK_OBJECTS conflicts'
+mkdir damaged
+cp "$capsule/capsule.manifest" damaged/
+printf damaged >damaged/libsimple_runtime.a
+reject damaged 'checksum mismatch'
+# Preserve a correct digest while omitting the provider object.
+cp "$capsule/libsimple_runtime.a" damaged/
+ar d damaged/libsimple_runtime.a runtime_native.o
+hash=$(host_sha256_file damaged/libsimple_runtime.a)
+host_sed_inplace "s/^archive_sha256=.*/archive_sha256=$hash/;s/^repeat_archive_sha256=.*/repeat_archive_sha256=$hash/" damaged/capsule.manifest
+reject damaged 'missing capsule provider'
+if [ -n "$older" ]; then
+    reject "$older" 'missing capsule provider for rt_seed_closure_abi_v1'
+fi
+echo 'STATUS: PASS native C capsule binding'

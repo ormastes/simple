@@ -388,8 +388,9 @@ fn entry_counters_are_per_function_and_per_module() {
 
 // --- native results against an independent oracle ---------------------------
 
-const BINARY_OPS: [u8; 13] = [
+const BINARY_OPS: [u8; 15] = [
     OP_ADD, OP_SUB, OP_MUL, OP_DIV_S, OP_DIV_U, OP_REM_S, OP_REM_U, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_SHR_S, OP_SHR_U,
+    OP_ROTL, OP_ROTR,
 ];
 const COMPARE_OPS: [u8; 10] = [
     OP_EQ, OP_NE, OP_LT_S, OP_LT_U, OP_LE_S, OP_LE_U, OP_GT_S, OP_GT_U, OP_GE_S, OP_GE_U,
@@ -452,6 +453,8 @@ fn oracle_binary(op: u8, a: i64, b: i64) -> Result<i64, i64> {
         OP_SHL => ((a as u64) << (b as u64 & 63)) as i64,
         OP_SHR_S => a >> (b as u64 & 63),
         OP_SHR_U => ((a as u64) >> (b as u64 & 63)) as i64,
+        OP_ROTL => (a as u64).rotate_left((b as u64 & 63) as u32) as i64,
+        OP_ROTR => (a as u64).rotate_right((b as u64 & 63) as u32) as i64,
         _ => unreachable!("not a binary opcode"),
     })
 }
@@ -513,7 +516,7 @@ fn binary_operations_match_the_oracle_on_boundary_inputs() {
             }
         }
     }
-    assert_eq!(checked, 13 * 15 * 15);
+    assert_eq!(checked, 15 * 15 * 15);
     jit_native::cleanup_handle(handle);
 }
 
@@ -914,18 +917,50 @@ fn instruction_rules_each_have_a_rejecting_fixture() {
         code_of(&one_block(I64_TO_I64, i64_local(), vec![vec![0x00]], ret(0))),
         E_OPCODE
     );
-    for reserved in [
-        OP_CONST_F32,
-        OP_ROTL,
-        OP_ROTR,
-        OP_CLZ,
-        OP_CTZ,
-        OP_POPCNT,
-    ] {
+    for reserved in [OP_CONST_F32] {
         assert_eq!(
             code_of(&one_block(I64_TO_I64, i64_local(), vec![vec![reserved]], ret(0))),
             E_NOT_LOWERED,
             "opcode 0x{reserved:02X}"
+        );
+    }
+    // Bit-count and rotate ops require matching i32 or i64 registers.
+    for bit_unary in [OP_CLZ, OP_CTZ, OP_POPCNT] {
+        assert_eq!(
+            code_of(&one_block(
+                (&[TYPE_BOOL], TYPE_BOOL),
+                vec![TYPE_BOOL],
+                vec![op2(bit_unary, 1, 0)],
+                ret(1),
+            )),
+            E_OPERAND_TYPE,
+            "unary op 0x{bit_unary:02X} rejects bool"
+        );
+        assert_eq!(
+            code_of(&one_block(I64_TO_I64, vec![TYPE_I64], vec![op2(bit_unary, 0, 1)], ret(0))),
+            E_UNDEFINED_REGISTER
+        );
+        assert_eq!(
+            code_of(&one_block(
+                I64_TO_I64,
+                vec![TYPE_I32],
+                vec![const_i32(1, 7), op2(bit_unary, 0, 1)],
+                ret(0),
+            )),
+            E_OPERAND_TYPE,
+            "unary op 0x{bit_unary:02X} rejects i32 -> i64 mismatch"
+        );
+    }
+    for rot_op in [OP_ROTL, OP_ROTR] {
+        assert_eq!(
+            code_of(&one_block(
+                I64_TO_I64,
+                vec![TYPE_I32],
+                vec![const_i32(1, 3), op3(rot_op, 0, 0, 1)],
+                ret(0),
+            )),
+            E_OPERAND_TYPE,
+            "rotate op 0x{rot_op:02X} rejects mixed i64/i32"
         );
     }
     // Register index out of range: destination, operand, terminator.
@@ -2422,6 +2457,127 @@ fn i32_div_and_rem_signed_and_unsigned_operands_and_traps() {
 
         // Local ConstI32 / I32WrapI64 / Select operands
         assert_eq!(call(handle, 1, 4, &[TYPE_I32], &[]), (0, -4));
+    };
+
+    let sandbox = new_sandbox_handle("");
+    check_handle(sandbox);
+    close_sandbox(sandbox);
+
+    let raw = new_handle();
+    check_handle(raw);
+    jit_native::cleanup_handle(raw);
+}
+
+#[test]
+fn bitwise_rotates_and_bit_counts_match_oracle_for_i64_and_i32() {
+    let i32_fn = |inst: Vec<u8>| Func {
+        signature: 0,
+        locals: vec![TYPE_I32],
+        blocks: vec![block(vec![inst], ret(1))],
+    };
+    let i32_bin_fn = |op: u8| Func {
+        signature: 1,
+        locals: vec![TYPE_I32],
+        blocks: vec![block(vec![op3(op, 2, 0, 1)], ret(2))],
+    };
+    let i64_fn = |op: u8| Func {
+        signature: 2,
+        locals: vec![TYPE_I64],
+        blocks: vec![block(vec![op2(op, 1, 0)], ret(1))],
+    };
+
+    let sigs = [
+        (&[TYPE_I32][..], TYPE_I32),
+        (&[TYPE_I32, TYPE_I32][..], TYPE_I32),
+        I64_TO_I64,
+    ];
+    let functions = vec![
+        i32_fn(op2(OP_CLZ, 1, 0)),     // 0
+        i32_fn(op2(OP_CTZ, 1, 0)),     // 1
+        i32_fn(op2(OP_POPCNT, 1, 0)),  // 2
+        i32_bin_fn(OP_ROTL),                 // 3
+        i32_bin_fn(OP_ROTR),                 // 4
+        i64_fn(OP_CLZ),                      // 5
+        i64_fn(OP_CTZ),                      // 6
+        i64_fn(OP_POPCNT),                   // 7
+    ];
+    let bytes = module(&sigs, &functions, None);
+
+    let i32_samples: &[i32] = &[
+        0,
+        1,
+        -1,
+        2,
+        -2,
+        0x1234_5678,
+        -0x1234_5678,
+        i32::MIN,
+        i32::MAX,
+        0x5555_5555,
+        0x00FF_0000,
+        0x0000_0080,
+    ];
+    let i32_shifts: &[i32] = &[0, 1, 4, 13, 31, 32, 33, -1, -7, i32::MIN];
+
+    let check_handle = |handle: i64| {
+        assert_eq!(compile(handle, 1, &bytes), Ok(()));
+        let d_i32_1 = [TYPE_I32, TYPE_I32];
+        let d_i32_2 = [TYPE_I32, TYPE_I32, TYPE_I32];
+        let d_i64_1 = [TYPE_I64, TYPE_I64];
+
+        for &x in i32_samples {
+            let ux = x as u32;
+            let raw_u32_bits = i64::from(ux);
+            for arg in [x as i64, raw_u32_bits] {
+                assert_eq!(
+                    call(handle, 1, 0, &d_i32_1, &[arg]),
+                    (0, i64::from(ux.leading_zeros())),
+                    "i32 clz({x:#x}, raw={arg:#x})"
+                );
+                assert_eq!(
+                    call(handle, 1, 1, &d_i32_1, &[arg]),
+                    (0, i64::from(ux.trailing_zeros())),
+                    "i32 ctz({x:#x}, raw={arg:#x})"
+                );
+                assert_eq!(
+                    call(handle, 1, 2, &d_i32_1, &[arg]),
+                    (0, i64::from(ux.count_ones())),
+                    "i32 popcnt({x:#x}, raw={arg:#x})"
+                );
+            }
+            for &s in i32_shifts {
+                let k = (s as u32) & 31;
+                assert_eq!(
+                    call(handle, 1, 3, &d_i32_2, &[x as i64, s as i64]),
+                    (0, (ux.rotate_left(k) as i32) as i64),
+                    "i32 rotl({x:#x}, {s})"
+                );
+                assert_eq!(
+                    call(handle, 1, 4, &d_i32_2, &[x as i64, s as i64]),
+                    (0, (ux.rotate_right(k) as i32) as i64),
+                    "i32 rotr({x:#x}, {s})"
+                );
+            }
+        }
+
+        for &x in &BOUNDARY {
+            let ux = x as u64;
+            assert_eq!(
+                call(handle, 1, 5, &d_i64_1, &[x]),
+                (0, i64::from(ux.leading_zeros())),
+                "i64 clz({x:#x})"
+            );
+            assert_eq!(
+                call(handle, 1, 6, &d_i64_1, &[x]),
+                (0, i64::from(ux.trailing_zeros())),
+                "i64 ctz({x:#x})"
+            );
+            assert_eq!(
+                call(handle, 1, 7, &d_i64_1, &[x]),
+                (0, i64::from(ux.count_ones())),
+                "i64 popcnt({x:#x})"
+            );
+        }
     };
 
     let sandbox = new_sandbox_handle("");

@@ -1,5 +1,7 @@
 # Logical aliases retain inventory rows; physical MIR work has one owner.
 use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
+use compiler.driver.driver_build.native_full_inventory_sources.{native_cold_snapshot_identity_v1}
+use std.nogc_async_mut.sosix.environment.{sosix_cwd, sosix_env_get_nullable}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 
 pub fn driver_mir_feed_is_identity_v1(indices: [i64], inventory_owners: [text],
@@ -207,3 +209,29 @@ pub fn driver_mir_unit_provider_keys_v1(scoped: bool, feed_owners: [text], held_
             extra = extra.push(held_keys[index])
         index = index + 1
     extra
+
+# Compare canonical workspace identities in both HIR and MIR. A filename
+# suffix alone cannot distinguish a root module from a nested skeleton.
+pub struct LibraryUnitOwnScopeV1:
+    paths: Dict<text, bool>
+    snapshot_root: text
+    checkout_root: text
+
+    static fn create(rels: [text], snapshot_root: text, checkout_root: text) -> LibraryUnitOwnScopeV1:
+        var paths: Dict<text, bool> = {}
+        for rel in rels:
+            paths[rel] = true
+        LibraryUnitOwnScopeV1(paths, if snapshot_root == "": checkout_root else: snapshot_root, checkout_root)
+
+    static fn for_build(rels: [text]) -> LibraryUnitOwnScopeV1:
+        if rels.len() == 0:
+            return LibraryUnitOwnScopeV1.create([], "", "")
+        val checkout = sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_SOURCE_ROOT") ?? ""
+        LibraryUnitOwnScopeV1.create(rels, sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "",
+            if checkout == "": sosix_cwd() else: checkout)
+
+    fn owned_identity(path: text) -> text:
+        val source = native_cold_snapshot_identity_v1(self.snapshot_root, self.checkout_root, path.replace("\\", "/"))
+        if source.is_ok() and self.paths.has(source.unwrap()):
+            return source.unwrap()
+        ""

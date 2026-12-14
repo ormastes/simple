@@ -12,6 +12,16 @@ use super::memory_warning::MemoryWarningCollector;
 use crate::module_resolver::ModuleResolver;
 use crate::type_inference_config::TypeInferenceConfig;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ScopedExternDecl {
+    pub owner: Option<String>,
+    pub target: String,
+    pub aliased: bool,
+    pub public: bool,
+    pub params: Vec<TypeId>,
+    pub ret: TypeId,
+}
+
 type GlobalStructDefs = std::sync::Arc<HashMap<String, Vec<(String, Type)>>>;
 type GlobalStructFieldDefaults = std::sync::Arc<HashMap<String, HashMap<String, Expr>>>;
 type UniqueStructOwners = std::sync::Arc<HashMap<String, String>>;
@@ -54,6 +64,13 @@ pub(crate) struct WordArraySlot {
     pub name: String,
     pub depth: usize,
     pub leaf: TypeId,
+}
+
+/// The values a literal-only unannotated result spans (`unannotated_body_result`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LiteralRange {
+    Int(i64, i64),
+    Float(f64, f64),
 }
 
 pub struct Lowerer {
@@ -100,12 +117,28 @@ pub struct Lowerer {
     /// `option_pattern_shape_diag` can name a source location instead of only
     /// the run. `Pattern` itself carries no span; `MatchArm` and `IfStmt` do.
     pub(super) current_pattern_span: Option<(usize, usize)>,
+    /// Line of the statement being lowered, for diagnostics raised below
+    /// statement level (the E1003 Optional-vs-bare equality).
+    pub(super) current_stmt_line: Option<usize>,
     /// Address of the AST node that is the implicit tail of the function body
     /// being lowered, when that tail is a `match` and the function declares a
     /// non-void return: its value is the return value, so a fall-through must
     /// fail closed like a `val`-position match. Compared by address only.
     /// doc/08_tracking/bug/seed_value_match_no_arm_yields_nil_2026-11-02.md
     pub(super) value_tail_match: Option<usize>,
+    /// Addresses of the bare-name expression statements that are the implicit
+    /// return value of the function being lowered (its tail, through tail
+    /// `if`/`elif`/`else` and `match` arms), when the declared return type is
+    /// a typed non-optional slot. A presence-narrowed name there is returned
+    /// as its payload, not as the Option. Compared by address only.
+    /// doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md
+    pub(super) fn_tail_value_names: std::collections::HashSet<usize>,
+    /// Set while lowering a function declared `-> T` with `T` one of its
+    /// (or its impl's) generic parameters: the addresses of its implicit
+    /// return-value expression statements (tail, through `if`/`elif`/`else`
+    /// and `match` arms). `T` erases to `any`, so the declared-return check
+    /// admits a `T?`; `reject_generic_option_return` closes that.
+    pub(super) fn_generic_return_tails: Option<std::collections::HashSet<usize>>,
     /// Module resolver for loading types from imports (optional for backward compatibility)
     pub(super) module_resolver: Option<ModuleResolver>,
     /// Current file being compiled (for resolving relative imports)
@@ -317,6 +350,27 @@ pub struct Lowerer {
     /// by its own module's declaration, not the last one registered. See
     /// `doc/08_tracking/bug/seed_jit_extern_return_type_last_wins_2026-11-27.md`.
     pub(super) flatten_extern_owner_returns: HashMap<String, Vec<(Option<String>, TypeId)>>,
+    /// Link symbols reserved by explicit runtime declarations. A same-named
+    /// Simple function gets an owner-qualified implementation symbol, so an
+    /// explicit call of the C target cannot bind the Simple definition.
+    runtime_link_symbols: HashSet<String>,
+    /// Extern name -> (declaring owner, link symbol) for every `extern`
+    /// declaration of that name; the symbol is the name itself unless a
+    /// body-less `@extern("runtime", "rt_x")` aliases it. Calls resolve an
+    /// alias through the CALLER's module (`owner_scoped_extern_alias`), so two
+    /// modules' private `q` aliases each bind their own target (todo 1138).
+    pub(super) flatten_extern_owner_links: HashMap<String, Vec<ScopedExternDecl>>,
+    pub(super) flattened_extern_reexports: crate::value::ExternReexports,
+    pub(super) has_extern_aliases: bool,
+    /// Runtime aliases the current unit has seen but cannot reach by its
+    /// imports. Keep an unresolved reference from becoming a native stub.
+    pub(super) hidden_private_extern_aliases: HashSet<String>,
+    /// Source names selectively imported by the current visible import path.
+    pub(super) private_extern_selection: Vec<String>,
+    /// Bumped for each private alias skipped while walking import metadata.
+    pub(super) skipped_private_extern_declarations: usize,
+    /// Imports that need an exact selective replay after a public-only load.
+    pub(super) private_extern_replay_imports: HashSet<(PathBuf, String)>,
     /// Flattened unit only: importer owner -> local name -> (source owner,
     /// source name), decoded from every `__simple_flatten_import_binding__`
     /// marker. Keyed by importer, unlike `import_alias_bindings`.
@@ -339,6 +393,7 @@ pub struct Lowerer {
     pub(super) flatten_global_owners: HashMap<String, Vec<Option<String>>>,
     /// Owner-exact symbol of each colliding flattened global -> its owner.
     pub(super) flatten_global_symbol_owners: HashMap<String, Option<String>>,
+    pub(super) extern_alias_global_collisions: HashSet<String>,
     /// `(owner, name)` of every module global -> its scalar literal when it is
     /// a literal `const`, else `None`. Lets an omitted `param = CONST` default
     /// be inlined as its literal (`call_site_defaults`).
@@ -375,6 +430,29 @@ pub struct Lowerer {
     /// at registration so a module-level `val G = f` (lowered before any body)
     /// is typed as a function value rather than ANY.
     pub(super) declared_function_value_types: HashMap<String, TypeId>,
+    /// Free function names with more than one declared signature in this unit
+    /// (`expect(value: bool)` vs `expect(value)`). `declared_function_value_types`
+    /// is last-wins for these, so inference must not treat it as authoritative.
+    pub(super) overloaded_function_names: HashSet<String>,
+    /// `HirType::Function` of a lowered function used as a call argument or
+    /// callee, registered once per symbol by `global_fn_value_type`: the type
+    /// registry does not intern, so registering per call grew RSS.
+    pub(super) global_fn_value_type_memo: HashMap<String, TypeId>,
+    /// The value types (registered at declaration, and once lowered) of a
+    /// function with no annotated result, mapped to its symbol. The registry
+    /// does not intern, so a TypeId names the function it was registered for,
+    /// also through a local bound to it (`val f = label`).
+    pub(super) unannotated_fn_value_owner: HashMap<TypeId, String>,
+    /// Fresh array literal type IDs whose first element does not establish
+    /// the type of every member. Aliases carry the same type ID.
+    pub(super) unproven_array_literals: HashSet<TypeId>,
+    /// Each lambda gets a fresh function TypeId. Record unreliable scalar
+    /// results here, never against the shared primitive TypeIds.
+    pub(super) unproven_lambda_results: HashSet<TypeId>,
+    /// Every return path of each named function with an inferred result.
+    /// A missing value or unresolved path prevents a concrete result proof.
+    pub(super) unannotated_fn_results: HashMap<String, Option<Vec<(TypeId, Option<LiteralRange>)>>>,
+    pub(super) pending_fn_result_checks: Vec<(String, TypeId, String)>,
     /// Generic free functions `fn f<T>(.., x: T, ..) -> T`: name -> parameter
     /// index/name and generic parameter index of the returned type param.
     /// Erased generics type the call as Any; a struct/class argument (or
@@ -552,7 +630,10 @@ impl Lowerer {
             guessed_float_in_function: std::cell::Cell::new(false),
             current_function_line: None,
             current_pattern_span: None,
+            current_stmt_line: None,
             value_tail_match: None,
+            fn_tail_value_names: std::collections::HashSet::new(),
+            fn_generic_return_tails: None,
             module_resolver: None,
             current_file: None,
             loaded_modules: HashSet::new(),
@@ -585,6 +666,14 @@ impl Lowerer {
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
             flatten_extern_owner_returns: HashMap::new(),
+            runtime_link_symbols: HashSet::new(),
+            flatten_extern_owner_links: HashMap::new(),
+            flattened_extern_reexports: crate::value::ExternReexports::default(),
+            has_extern_aliases: false,
+            hidden_private_extern_aliases: HashSet::new(),
+            private_extern_selection: Vec::new(),
+            skipped_private_extern_declarations: 0,
+            private_extern_replay_imports: HashSet::new(),
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
@@ -593,6 +682,7 @@ impl Lowerer {
             flatten_struct_owners: HashMap::new(),
             flatten_struct_scopes: HashMap::new(),
             flatten_global_symbol_owners: HashMap::new(),
+            extern_alias_global_collisions: HashSet::new(),
             flatten_const_literals: HashMap::new(),
             type_aliases_reverse: HashMap::new(),
             function_aliases_reverse: HashMap::new(),
@@ -626,6 +716,13 @@ impl Lowerer {
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
+            overloaded_function_names: HashSet::new(),
+            global_fn_value_type_memo: HashMap::new(),
+            unannotated_fn_value_owner: HashMap::new(),
+            unproven_array_literals: HashSet::new(),
+            unproven_lambda_results: HashSet::new(),
+            unannotated_fn_results: HashMap::new(),
+            pending_fn_result_checks: Vec::new(),
             generic_identity_param: HashMap::new(),
             unannotated_return_fns: HashMap::new(),
             pending_uninferred_uses: Vec::new(),
@@ -674,7 +771,10 @@ impl Lowerer {
             guessed_float_in_function: std::cell::Cell::new(false),
             current_function_line: None,
             current_pattern_span: None,
+            current_stmt_line: None,
             value_tail_match: None,
+            fn_tail_value_names: std::collections::HashSet::new(),
+            fn_generic_return_tails: None,
             module_resolver: Some(module_resolver),
             current_file: Some(current_file),
             loaded_modules: HashSet::new(),
@@ -707,6 +807,14 @@ impl Lowerer {
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
             flatten_extern_owner_returns: HashMap::new(),
+            runtime_link_symbols: HashSet::new(),
+            flatten_extern_owner_links: HashMap::new(),
+            flattened_extern_reexports: crate::value::ExternReexports::default(),
+            has_extern_aliases: false,
+            hidden_private_extern_aliases: HashSet::new(),
+            private_extern_selection: Vec::new(),
+            skipped_private_extern_declarations: 0,
+            private_extern_replay_imports: HashSet::new(),
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
@@ -715,6 +823,7 @@ impl Lowerer {
             flatten_struct_owners: HashMap::new(),
             flatten_struct_scopes: HashMap::new(),
             flatten_global_symbol_owners: HashMap::new(),
+            extern_alias_global_collisions: HashSet::new(),
             flatten_const_literals: HashMap::new(),
             type_aliases_reverse: HashMap::new(),
             function_aliases_reverse: HashMap::new(),
@@ -748,6 +857,13 @@ impl Lowerer {
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
+            overloaded_function_names: HashSet::new(),
+            global_fn_value_type_memo: HashMap::new(),
+            unannotated_fn_value_owner: HashMap::new(),
+            unproven_array_literals: HashSet::new(),
+            unproven_lambda_results: HashSet::new(),
+            unannotated_fn_results: HashMap::new(),
+            pending_fn_result_checks: Vec::new(),
             generic_identity_param: HashMap::new(),
             unannotated_return_fns: HashMap::new(),
             pending_uninferred_uses: Vec::new(),
@@ -819,7 +935,10 @@ impl Lowerer {
             guessed_float_in_function: std::cell::Cell::new(false),
             current_function_line: None,
             current_pattern_span: None,
+            current_stmt_line: None,
             value_tail_match: None,
+            fn_tail_value_names: std::collections::HashSet::new(),
+            fn_generic_return_tails: None,
             module_resolver: None,
             current_file: None,
             loaded_modules: HashSet::new(),
@@ -852,6 +971,14 @@ impl Lowerer {
             import_alias_bindings: HashMap::new(),
             flatten_fn_owners: HashMap::new(),
             flatten_extern_owner_returns: HashMap::new(),
+            runtime_link_symbols: HashSet::new(),
+            flatten_extern_owner_links: HashMap::new(),
+            flattened_extern_reexports: crate::value::ExternReexports::default(),
+            has_extern_aliases: false,
+            hidden_private_extern_aliases: HashSet::new(),
+            private_extern_selection: Vec::new(),
+            skipped_private_extern_declarations: 0,
+            private_extern_replay_imports: HashSet::new(),
             flatten_owner_import_bindings: HashMap::new(),
             flatten_owner_glob_sources: HashMap::new(),
             flatten_owner_module_namespaces: HashMap::new(),
@@ -860,6 +987,7 @@ impl Lowerer {
             flatten_struct_owners: HashMap::new(),
             flatten_struct_scopes: HashMap::new(),
             flatten_global_symbol_owners: HashMap::new(),
+            extern_alias_global_collisions: HashSet::new(),
             flatten_const_literals: HashMap::new(),
             type_aliases_reverse: HashMap::new(),
             function_aliases_reverse: HashMap::new(),
@@ -893,6 +1021,13 @@ impl Lowerer {
             imported_function_value_types: HashMap::new(),
             imported_method_param_collisions: HashSet::new(),
             declared_function_value_types: HashMap::new(),
+            overloaded_function_names: HashSet::new(),
+            global_fn_value_type_memo: HashMap::new(),
+            unannotated_fn_value_owner: HashMap::new(),
+            unproven_array_literals: HashSet::new(),
+            unproven_lambda_results: HashSet::new(),
+            unannotated_fn_results: HashMap::new(),
+            pending_fn_result_checks: Vec::new(),
             generic_identity_param: HashMap::new(),
             unannotated_return_fns: HashMap::new(),
             pending_uninferred_uses: Vec::new(),
@@ -1329,6 +1464,11 @@ impl Lowerer {
         // `doc/08_tracking/bug/flattened_lane_does_not_mangle_duplicate_function_names_2026-08-10.md`.
         self.flatten_fn_owners.clear();
         self.flatten_extern_owner_returns.clear();
+        self.runtime_link_symbols.clear();
+        self.flatten_extern_owner_links.clear();
+        self.flattened_extern_reexports = crate::value::ExternReexports::default();
+        self.has_extern_aliases = false;
+        self.hidden_private_extern_aliases.clear();
         self.flatten_owner_import_bindings.clear();
         self.flatten_owner_glob_sources.clear();
         self.flatten_owner_module_namespaces.clear();
@@ -1344,6 +1484,11 @@ impl Lowerer {
         for item in &ast_module.items {
             match item {
                 simple_parser::Node::Function(f) => {
+                    if !f.body.statements.is_empty() {
+                        if let Some(target) = super::module_lowering::ast_extern_runtime_target(f) {
+                            self.runtime_link_symbols.insert(target);
+                        }
+                    }
                     *definition_counts.entry(f.name.as_str()).or_insert(0) += 1;
                     declared_names.insert(f.name.as_str());
                     let owner = Self::flatten_owner_of(f.attributes.iter().map(|a| a.name.as_str()));
@@ -1407,6 +1552,9 @@ impl Lowerer {
             else {
                 continue;
             };
+            if marker.visibility.is_public() {
+                self.flattened_extern_reexports.record(importer, local_name, source_owner, source_name);
+            }
             if local_name == "*" && source_name == "*" {
                 let sources = self.flatten_owner_glob_sources.entry(importer.to_string()).or_default();
                 if !sources.iter().any(|known| known == source_owner) {
@@ -1511,6 +1659,103 @@ impl Lowerer {
             .iter()
             .find(|(owner, _)| *owner == self.current_function_owner)
             .map(|(_, ty)| *ty)
+    }
+
+    /// Resolve an explicit C alias from the module that wrote the reference.
+    /// A selective import can bind a private declaration; a glob can only
+    /// bind public declarations. Missing and conflicting aliases are errors so
+    /// a flattened global or the MIR link map cannot bind an invisible alias.
+    pub(super) fn owner_scoped_extern_alias<'a>(
+        &'a self,
+        name: &str,
+    ) -> super::error::LowerResult<Option<&'a ScopedExternDecl>> {
+        use super::error::LowerError;
+
+        if !self.has_extern_aliases {
+            return Ok(None);
+        }
+        let owner = self.current_function_owner.as_deref();
+        let importer = owner.unwrap_or("<entry>");
+        let binding = self.flatten_owner_import_bindings.get(importer).and_then(|bindings| bindings.get(name));
+        let aliases = self.flatten_extern_owner_links.get(name).into_iter().flatten();
+        if !aliases.clone().any(|decl| decl.aliased) && binding.is_none() {
+            return Ok(None);
+        }
+        let declares_global = |owner: Option<&str>, name: &str| {
+            self.flatten_global_owners
+                .get(name)
+                .is_some_and(|owners| owners.iter().any(|candidate| candidate.as_deref() == owner))
+        };
+        if self.flatten_owner_defines(owner, name) || declares_global(owner, name) {
+            return Ok(None);
+        }
+        let mut resolved: Option<&ScopedExternDecl> = None;
+        let mut select = |decl: &'a ScopedExternDecl| -> super::error::LowerResult<()> {
+            if let Some(previous) = resolved {
+                if previous.target != decl.target || previous.params != decl.params || previous.ret != decl.ret {
+                    return Err(LowerError::AmbiguousCallable(format!(
+                        "extern alias '{name}' has conflicting declarations in scope"
+                    )));
+                }
+            } else {
+                resolved = Some(decl);
+            }
+            Ok(())
+        };
+        let own = aliases.clone().filter(|decl| decl.owner.as_deref() == owner);
+        if own.clone().next().is_some() {
+            for decl in own {
+                select(decl)?;
+            }
+            return Ok(resolved.filter(|decl| decl.aliased));
+        }
+        let mut pending = Vec::new();
+        if let Some((source_owner, source_name)) = binding {
+            if declares_global(Some(source_owner), source_name)
+                || self.flatten_reexport_definer(importer, source_owner, source_name).is_some()
+            {
+                return Ok(None);
+            }
+            pending.push((source_owner.as_str(), source_name.as_str(), false));
+        } else {
+            if self.flatten_fn_owners.contains_key(name) && !self.flatten_free_fn_out_of_scope(name) {
+                return Ok(None);
+            }
+            if let Some(globs) = self.flatten_owner_glob_sources.get(importer) {
+                pending.extend(globs.iter().map(|owner| (owner.as_str(), name, true)));
+            }
+        }
+        let mut seen = HashSet::new();
+        while let Some((source_owner, source_name, public_only)) = pending.pop() {
+            if source_owner == importer || !seen.insert((source_owner, source_name, public_only)) {
+                continue;
+            }
+            if seen.len() > 64 {
+                return Err(LowerError::AmbiguousCallable(format!("extern alias '{name}' import chain exceeds 64 bindings")));
+            }
+            let declarations = self.flatten_extern_owner_links.get(source_name).into_iter().flatten()
+                .filter(|decl| decl.owner.as_deref() == Some(source_owner));
+            if declarations.clone().next().is_some() {
+                for decl in declarations.filter(|decl| !public_only || decl.public) {
+                    select(decl)?;
+                }
+                continue;
+            }
+            for reexport in self.flattened_extern_reexports.forwards(source_owner, source_name) {
+                if reexport.local == "*" {
+                    pending.push((&reexport.owner, source_name, true));
+                } else {
+                    pending.push((&reexport.owner, &reexport.source, public_only));
+                }
+            }
+        }
+        if let Some(decl) = resolved {
+            return Ok(decl.aliased.then_some(decl));
+        }
+        if aliases.clone().any(|decl| decl.aliased) {
+            return Err(LowerError::UnknownVariable(format!("extern alias '{name}' is outside this module's scope")));
+        }
+        Ok(None)
     }
 
     fn flatten_is_collision(&self, name: &str) -> bool {
@@ -1648,14 +1893,19 @@ impl Lowerer {
 
     /// Symbol the free function `name` defined by `owner` is lowered under.
     ///
-    /// Unchanged (bare) unless several modules of the flattened unit define
-    /// `name`. Then every owner-tagged definition gets its owner-mangled symbol
-    /// (the scheme already shared by flattening and alias resolution), except
-    /// that one definition keeps the bare name for references nothing can
-    /// attribute to an owner (indirect uses, the entry module's own calls): the
-    /// entry module's definition when it has one, else the last definition --
-    /// exactly the definition bare-name last-write-wins picked before.
+    /// A Simple definition whose name is also an explicit runtime target always
+    /// gets its owner-mangled symbol, leaving the bare name to the C import.
+    /// Otherwise the name stays bare unless several modules define it. Then
+    /// every owner-tagged definition gets its owner-mangled symbol (the scheme
+    /// already shared by flattening and alias resolution), except that one
+    /// definition keeps the bare name for references nothing can attribute to
+    /// an owner (indirect uses, the entry module's own calls): the entry
+    /// module's definition when it has one, else the last definition -- exactly
+    /// the definition bare-name last-write-wins picked before.
     pub(super) fn flatten_emitted_symbol(&self, owner: Option<&str>, name: &str) -> String {
+        if self.runtime_link_symbols.contains(name) {
+            return crate::interpreter::flatten_owner_mangled_name(owner.unwrap_or("<entry>"), name);
+        }
         let Some(owner) = owner else {
             return name.to_string();
         };
@@ -1778,7 +2028,8 @@ impl Lowerer {
         // Untagged (entry-module) callers record their imports under the
         // `<entry>` importer, exactly like `resolve_flatten_owned_global`.
         let importer = current.unwrap_or("<entry>");
-        if self.flatten_is_collision(name) && self.flatten_owner_defines(current, name) {
+        let needs_owner = self.flatten_is_collision(name) || self.runtime_link_symbols.contains(name);
+        if needs_owner && self.flatten_owner_defines(current, name) {
             return FlattenCallable::Resolved(self.flatten_emitted_symbol(current, name));
         }
         if let Some((source_owner, source_name)) = self
@@ -1791,10 +2042,13 @@ impl Lowerer {
         {
             return FlattenCallable::Resolved(self.flatten_emitted_symbol(Some(&source_owner), &source_name));
         }
-        if self.flatten_is_collision(name) {
+        if needs_owner {
             let declarers = self.flatten_glob_declarers(importer, name);
             if let [(owner, source_name)] = declarers.as_slice() {
                 return FlattenCallable::Resolved(self.flatten_emitted_symbol(Some(owner), source_name));
+            }
+            if !self.flatten_is_collision(name) {
+                return FlattenCallable::NotCollision;
             }
             let mut owners: Vec<String> = self.flatten_fn_owners[name]
                 .iter()
@@ -1841,7 +2095,7 @@ impl Lowerer {
             .get(name)
             .filter(|owners| owners.iter().any(|owner| owner.as_deref() == current))
         {
-            flattened_global_symbol(owners, current, name)
+            flattened_global_symbol(owners, current, name, self.extern_alias_global_collisions.contains(name))
         } else {
             let (source_owner, source_name) = self
                 .flatten_owner_import_bindings
@@ -1852,7 +2106,7 @@ impl Lowerer {
                     .iter()
                     .any(|owner| owner.as_deref() == Some(source_owner.as_str()))
             })?;
-            flattened_global_symbol(owners, Some(source_owner), source_name)
+            flattened_global_symbol(owners, Some(source_owner), source_name, self.extern_alias_global_collisions.contains(source_name))
         };
         (resolved != name).then_some(resolved)
     }
@@ -1987,7 +2241,7 @@ impl Lowerer {
             return None;
         }
         Some(match self.flatten_global_owners.get(member) {
-            Some(owners) => flattened_global_symbol(owners, Some(source_owner), member),
+            Some(owners) => flattened_global_symbol(owners, Some(source_owner), member, self.extern_alias_global_collisions.contains(member)),
             None => member.to_string(),
         })
     }

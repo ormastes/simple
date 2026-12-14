@@ -3,6 +3,8 @@
 Concurrent agents must not fix the same bug. A bug being fixed is marked
 `status=fixing` in `doc/08_tracking/bug/bug_db.sdn` and has a row in the
 `bug_fix_claims` side table. Helper: `sh scripts/check/bug-claim.shs`.
+For TODO items, use the matching side table `todo_work_claims` and helper
+`sh scripts/check/todo-claim.shs` (see `doc/07_guide/infra/tracking/todo_work_claims.md`).
 
 ## Rules for every agent
 
@@ -48,9 +50,23 @@ Full schema, exit codes and caveats: `doc/08_tracking/bug/README.md`.
 | Main status | Meaning | Linked details |
 |---|---|---|
 | `open` | Available for investigation; no fix acceptance claimed | Historical claims remain available |
-| `fixing` | An agent is actively implementing or verifying | Current `bug_fix_claims` row: `session_id` identifies who, `claimed_at` records start, `heartbeat_at` records liveness |
-| `fix-implemented-verification-pending` | Implementation exists; required verification is waiting | `waiting_verify` event records submitting `session_id`, transition time in `claimed_at`, and the required check in `note`; preceding fixing event preserves original work start |
+| `in_progress` (legacy `fixing`) | An agent is actively implementing or verifying | Current `bug_fix_claims` row: `session_id` identifies who, `claimed_at` records start, `heartbeat_at` records liveness |
+| `verification_pending` (legacy `fix-implemented-verification-pending`) | Implementation exists; required verification is waiting | `waiting_verify` event records submitting `session_id`, transition time in `claimed_at`, and the required check in `note`; preceding fixing event preserves original work start |
 | `fixed` | Reviewed fix landed through a merged PR | `done` event records session, completion time and PR number |
+
+**Canonical spellings (2026-12-11).** Readers also accept the canonical
+lifecycle spellings from `src/lib/common/database/tracking_lifecycle.spl`:
+`in_progress` is treated exactly like `fixing`, and `verification_pending`
+exactly like `fix-implemented-verification-pending` (by `claim`, `check`,
+`reap`, the bug library and `bug-gen`). `bug-claim.shs` now writes the
+canonical spellings (`claim` -> `in_progress`; `done`/`wait-verify` ->
+`verification_pending`; `release`/`reap` canonicalize the restored status).
+A released legacy `investigating`/`confirmed` row returns to `open` without
+claiming active work; its original spelling remains in the claim event history.
+The claim-table `state` column keeps its own vocabulary (`fixing`,
+`waiting_verify`, `done`, `released`). The full legacy-to-canonical map,
+including closure reasons, is that module's `tracking_status_parse` and
+`tracking_closure_reason`.
 
 Run `status <bug_id>` to see both main status and owner details. Run
 `check <bug_id>` for a read-only owner/start/check consistency check (exit 1 on
@@ -95,4 +111,4 @@ then close via `simple tracking close bug <bug_id> --disposition=fixed --decisio
 - `unknown` applicability or `unreviewed`/`candidate` scope refuses fix closure (`needs_triage` / `refused_unreviewed_scope`).
 - Any reproducible `fail` receipt blocks closure (`refused_contradictory_failure`) until fixed or split.
 - Reviewed `common` closes globally on one eligible passing lane (`allowed_common_global`), while keeping other-OS release qualification gates independent (`release_qualification_independent=true`).
-- See [tracking_acceptance_policy.md](tracking_acceptance_policy.md) and [tracking_db_v2.md](../../../05_design/infra/tracking/tracking_db_v2.md).
+- See [tracking_acceptance_policy.md](tracking_acceptance_policy.md) and [tracking_db.md](../../../05_design/infra/tracking/tracking_db.md).

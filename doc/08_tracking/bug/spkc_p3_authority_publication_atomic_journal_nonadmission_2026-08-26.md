@@ -185,3 +185,8 @@ Cross-links: [W5A publisher gates](../../03_plan/sys_test/spipe_knowledge_compil
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 OPEN P1 per in-file status; SPKC authority-publication admission work for the owning lane (atomic journal non-admission needs the SPKC broker authority this lane lacks).
+## Triage 2026-12-11 (subsystem plan 4 bootstrap-gated, a10fa9d4/sub4, base release/1.0.0 9646b50035e)
+
+Verdict: **blocked:spkc-owner-lane**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
+
+Artifact needed to settle this record: the SPKC P3 candidate itself. `stageAndPublishV1` has no hits outside this record at this base, so the four blockers are owner-lane design work, not bootstrap-gated.

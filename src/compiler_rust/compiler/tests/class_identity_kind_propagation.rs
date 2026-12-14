@@ -275,6 +275,11 @@ fn ident(x: i64) -> i64:
 fn take_struct(a: SCell) -> i64:
     return ident(a.n)
 
+fn take_struct_mut(a: SCell) -> i64:
+    var b = a
+    b.n = b.n + 1
+    return b.n + a.n
+
 fn take_class(a: BCell) -> i64:
     return a.n
 
@@ -288,13 +293,17 @@ fn struct_parameter_binding_emits_aggregate_copy() {
     let hir = parse_and_lower(PARAM_SITE_SOURCE);
     let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
 
-    let copies = aggregate_copies_in(&mir, "take_struct");
+    let copies = aggregate_copies_in(&mir, "take_struct_mut");
     assert!(
         copies.iter().any(|n| n.as_deref() == Some("SCell")),
-        "binding a declared `struct` PARAMETER must emit an AggregateCopy \
-         before the body runs — without one, the parameter aliases the \
-         caller's storage (corpus case J). Emitted copies: {:?}",
+        "mutating a declared `struct` PARAMETER's local copy must emit an \
+         AggregateCopy before the body runs — without one, the parameter \
+         aliases the caller's storage (corpus case J). Emitted copies: {:?}",
         copies
+    );
+    assert!(
+        aggregate_copies_in(&mir, "take_struct").is_empty(),
+        "store-free `ident(a.n)` is call-tree read-only and elides the entry copy"
     );
 }
 
@@ -351,7 +360,7 @@ fn struct_and_class_parameter_binding_diverge_in_emitted_mir() {
     let hir = parse_and_lower(PARAM_SITE_SOURCE);
     let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
 
-    let struct_copies = aggregate_copies_in(&mir, "take_struct").len();
+    let struct_copies = aggregate_copies_in(&mir, "take_struct_mut").len();
     let class_copies = aggregate_copies_in(&mir, "take_class").len();
     assert!(
         struct_copies > class_copies,
@@ -416,6 +425,13 @@ fn passes_param(m: Memo) -> i64:
 
 fn calls_user_fn(m: Memo) -> i64:
     helper(m.length)
+
+fn storing_helper(x: i64) -> i64:
+    G = x
+    x
+
+fn calls_storing_fn(m: Memo) -> i64:
+    storing_helper(m.length) + m.inner.v
 
 fn captures_param(m: Memo) -> i64:
     val f = \x: x + m.length
@@ -482,9 +498,14 @@ fn struct_param_passed_to_call_keeps_copy() {
 
 #[test]
 fn struct_param_with_user_call_in_body_keeps_copy() {
+    assert_eq!(
+        elide_copies("calls_user_fn"),
+        0,
+        "store-free `helper` cannot mutate the caller's original, so `calls_user_fn` elides its copy"
+    );
     assert!(
-        elide_copies("calls_user_fn") > 0,
-        "user code may mutate the caller's original while the callee still reads it"
+        elide_copies("calls_storing_fn") > 0,
+        "a callee that stores to a global may mutate an aliased original while the callee still reads it"
     );
 }
 
@@ -624,10 +645,10 @@ fn frees_in(func_name: &str) -> usize {
 
 #[test]
 fn non_escaping_struct_param_copy_is_freed() {
-    // Two return paths (early `return` and the implicit tail): on each, the
-    // guarded free of the copy's outer block and of its deep-copied inner
-    // block (every mention is a scalar field read; `struct_param_copy_exit_free`).
-    assert_eq!(frees_in("non_escaping"), 4, "every return path must free the entry copy");
+    // `non_escaping` calls only store-free `helper` on both return paths, so
+    // the call-tree read-only proof elides its entry copy entirely (no alloc,
+    // no exit free). Copying callees such as `escapes_by_arg` still free on exit.
+    assert_eq!(frees_in("non_escaping"), 0, "store-free call tree must elide the entry copy");
 }
 
 #[test]

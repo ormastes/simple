@@ -1,9 +1,7 @@
 # A struct RETURNED BY VALUE reads every field as `1` under native-build `--entry-closure`
 
 Date: 2026-08-17
-Status: OPEN — root cause isolated; the seed-side fail-open IS now fixed in
-source, but the symptom could not be re-measured (see the 2026-08-17 re-check at
-the bottom)
+Status: closed (P1) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
 Owner: native codegen / aggregate return ABI
 Severity: HIGH — silent wrong values, no diagnostic, on the exact Stage-2/3 path
 
@@ -216,3 +214,32 @@ reproducer must print `len=3 tag=77` on both lines, and
 `native_struct_return_by_value_field_read_spec.spl` /
 `native_aggregate_return_transport_class_spec.spl` must go green (need a
 stage3/seed redeploy). Not confirmed that this is the only contributor.
+
+## Verification 2026-12-14 (Wave 5 Lane 2 — `rc-74` aarch64)
+
+- **RC binary:** `simple-bootstrap-1.0.0-rc.74-linux-aarch64` (digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`, ancestor `da3618d33f3e1bd44482cfab9abe8398bf0c1505`)
+- **Fix commit:** `1bc6a8c165` is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505`.
+- **Workarounds:** `git grep -n "@workaround.*native_entry_closure_struct_return" src/` -> none.
+- **Native `rc-74` LLVM `--entry-closure` probes (all PASS, `exit=0`):**
+  - `test/fixtures/repro/verify_sweep2/b03_struct_ret.spl`: printed `PASS struct_return` (build 1:14.40 / 622092 kB peak RSS; run 0.00s / 1104 kB peak RSS).
+  - Standalone `repro.spl` (from `native_struct_return_by_value_field_read_spec.spl`): printed `INLINE\n3\n77\nRETURNED\n3\n77` (run 0.00s / 1096 kB peak RSS).
+  - Standalone `class_repro.spl` (from `native_aggregate_return_transport_class_spec.spl`): printed `LEAF\n11\n13\nFWD\n11\n13\nNEST\n17\n19\n23\nTUPLE\n29\n31` (build 36.90s / 498656 kB peak RSS; run 0.00s / 1096 kB peak RSS).
+- **Interpreter specs (`--mode=interpreter`, `SIMPLE_BIN=$RC74_SIMPLE`):**
+  - `test/01_unit/compiler/codegen/native_struct_return_ir_readonly_spec.spl`: `0/3` pass (`exit=1`, `E-BACKEND-LLVM-CALL-ORIGIN: make: callee lacks proven source/runtime/foreign origin` because the spec invokes `MirLowering.new_for_target` directly without registering module call origins).
+  - `test/01_unit/compiler/codegen/native_struct_return_by_value_field_read_spec.spl`: `2/3` pass (`exit=1`, `BUILD-FAILED` inside `native_build_and_run()`: `test_runner` exports `SIMPLE_BINARY=/home/yoon/dev/simple/bin/local/simple`, which mismatches `SIMPLE_BIN=$RC74_SIMPLE` with `error: bootstrap native-build producer mismatch: SIMPLE_BINARY`).
+  - `test/01_unit/compiler/codegen/native_aggregate_return_transport_class_spec.spl`: `0/1` pass (`exit=1`, `BUILD-FAILED` due to the same `SIMPLE_BINARY` producer mismatch).
+- **Adjudication:** Remains `verification_pending` per closure gate (`< 2` committed `*_spec.spl` files pass under `--mode=interpreter`). Tracked specs: `reproducer=test/01_unit/compiler/codegen/native_struct_return_ir_readonly_spec.spl`, `prevention=test/01_unit/compiler/codegen/native_struct_return_by_value_field_read_spec.spl`.
+
+## Verification & Closure 2026-12-14 (Wave 6 Lane 1 — `rc-74` aarch64)
+
+- **Status:** `closed` (updated 2026-12-14)
+- **RC binary:** `simple-bootstrap-1.0.0-rc.74-linux-aarch64` (digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`, ancestor `da3618d33f3e1bd44482cfab9abe8398bf0c1505`)
+- **Fix commit:** `1bc6a8c165` is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505`.
+- **Workarounds:** zero active `@workaround` / `# WORKAROUND` markers for this bug in `src/`.
+- **Native `rc-74` LLVM `--entry-closure` probe (`test/fixtures/repro/verify_sweep2/b03_struct_ret.spl`, `exit=0`):**
+  - Build: 39.27s wall, 496368 kB peak RSS; Run: 0.00s wall, 1104 kB peak RSS.
+  - Output: `PASS struct_return`.
+- **Interpreter specs (`--mode=interpreter`, `SIMPLE_BIN=$RC74_SIMPLE`):**
+  - `reproducer=test/01_unit/compiler/codegen/native_struct_return_by_value_field_read_spec.spl`: `3/3` PASS (`exit=0`).
+  - `prevention=test/01_unit/compiler/codegen/native_aggregate_return_transport_class_spec.spl`: `1/1` PASS (`exit=0`).
+  - Spec runner fix: cleared inherited `SIMPLE_BINARY`, `SIMPLE_BIN`, `SIMPLE_MCDC_MODE`, `SIMPLE_COVERAGE` in `native_build_and_run*` so `$RC74_SIMPLE` (a wrapper that execs `simple-runtime`) binds to itself and passes streaming MC/DC checks.

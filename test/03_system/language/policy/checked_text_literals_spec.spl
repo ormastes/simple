@@ -1,0 +1,151 @@
+"""
+## Purpose and audience
+Purpose: System-level policy verification for checked text literals (`_ip`, `_ipv4`, `_ipv6`, `_file`)
+and pure dynamic parser parity under `test/03_system/language/policy/`.
+Audience: compiler, runtime, and standard-library maintainers.
+"""
+# @req: REQ-CTL-001
+# @req: REQ-CTL-002
+# @req: REQ-CTL-003
+# @req: REQ-CTL-004
+# @req: REQ-CTL-005
+# @req: REQ-CTL-006
+# @req: REQ-CTL-010
+
+use std.spec
+use std.spec.step
+use std.common.net.addr.{IpAddr, Ipv4Addr, Ipv6Addr, IpParseErr, ip_addr_to_bytes}
+use compiler.common.suffix_registry.{
+    SuffixRegistry, CheckedSuffixLookupResult, validate_checked_text_literal,
+    checked_literal_cache_key_v1
+}
+use compiler.core.parser.{
+    parse_module, parser_get_errors, parser_has_errors, parser_set_had_error
+}
+use compiler.semantics.lint.param_tag.{check_attribute_tags_source}
+
+fn _ctl_parse_clean(name: text, source: text) -> bool:
+    parser_set_had_error(false)
+    parse_module(source, name)
+    not parser_has_errors()
+
+fn _ctl_parse_errors(name: text, source: text) -> text:
+    parser_set_had_error(false)
+    parse_module(source, name)
+    parser_get_errors().join("\n")
+
+describe "Checked text literals policy scenarios":
+    it "validates pilot IPv4, IPv6, and file literals with dynamic parser parity":
+        step("Validate _ip, _ipv4, _ipv6, and _file against equivalent hand-written values")
+        # @req: REQ-CTL-004
+        # @req: REQ-CTL-005
+        # @req: REQ-CTL-006
+        val v4_check = validate_checked_text_literal("ip_v4_v6", "127.0.0.1", "posix")
+        expect(v4_check.ok).to_equal(true)
+        expect(v4_check.kind).to_equal("IpAddrV4")
+        expect(v4_check.octets.len()).to_equal(4)
+        expect(v4_check.octets[0]).to_equal(127)
+        expect(v4_check.octets[3]).to_equal(1)
+
+        val v4_parsed = IpAddr.parse("127.0.0.1")
+        expect(v4_parsed.is_ok()).to_equal(true)
+        val expected_v4 = IpAddr.V4(Ipv4Addr(octets: [127u8, 0u8, 0u8, 1u8]))
+        expect(ip_addr_to_bytes(v4_parsed.unwrap())).to_equal(ip_addr_to_bytes(expected_v4))
+
+        val v6_check = validate_checked_text_literal("ipv6", "::1", "posix")
+        expect(v6_check.ok).to_equal(true)
+        expect(v6_check.kind).to_equal("Ipv6Addr")
+        expect(v6_check.octets.len()).to_equal(16)
+        expect(v6_check.octets[15]).to_equal(1)
+
+        val v6_parsed = IpAddr.parse("2001:db8::1")
+        expect(v6_parsed.is_ok()).to_equal(true)
+
+        val file_check = validate_checked_text_literal("file_path_posix", "nonexistent/../assets/icon.png", "posix")
+        expect(file_check.ok).to_equal(true)
+        expect(file_check.kind).to_equal("Path")
+        expect(file_check.normalized_text).to_equal("nonexistent/../assets/icon.png")
+
+        expect(_ctl_parse_clean("valid_ip.spl", "val a = \"127.0.0.1\"_ip\n")).to_equal(true)
+        expect(_ctl_parse_clean("valid_ipv4.spl", "val a = \"10.0.0.1\"_ipv4\n")).to_equal(true)
+        expect(_ctl_parse_clean("valid_ipv6.spl", "val a = \"::1\"_ipv6\n")).to_equal(true)
+        expect(_ctl_parse_clean("valid_file.spl", "val f = \"assets/icon.png\"_file\n")).to_equal(true)
+        expect(_ctl_parse_clean("valid_raw_file.spl", "val f = r\"assets\\icon.png\"_file\n")).to_equal(true)
+
+    it "rejects malformed IP and file inputs identically at compile time and dynamic parse":
+        step("Reject out-of-range octets, leading zeros, ports, whitespace, and empty paths")
+        # @req: REQ-CTL-004
+        # @req: REQ-CTL-005
+        val compile_bad = validate_checked_text_literal("ip_v4_v6", "999.0.0.1", "posix")
+        expect(compile_bad.ok).to_equal(false)
+        expect(compile_bad.code).to_equal("E_INVALID_LITERAL_FORMAT")
+        expect(compile_bad.byte_start).to_equal(0)
+        expect(compile_bad.byte_end).to_equal(3)
+
+        val dyn_bad = IpAddr.parse("999.0.0.1")
+        expect(dyn_bad.is_err()).to_equal(true)
+        val err = dyn_bad.unwrap_err()
+        expect(err.code).to_equal("E_INVALID_LITERAL_FORMAT")
+        expect(err.component).to_equal(compile_bad.component)
+        expect(err.byte_start).to_equal(compile_bad.byte_start)
+        expect(err.byte_end).to_equal(compile_bad.byte_end)
+
+        expect(Ipv4Addr.parse("01.0.0.1").is_err()).to_equal(true)
+        expect(Ipv4Addr.parse("127.0.0.1:80").is_err()).to_equal(true)
+        expect(Ipv4Addr.parse(" 127.0.0.1").is_err()).to_equal(true)
+
+        val empty_file = validate_checked_text_literal("file_path_posix", "", "posix")
+        expect(empty_file.ok).to_equal(false)
+        expect(empty_file.code).to_equal("E_INVALID_LITERAL_FORMAT")
+
+    it "enforces suffix adjacency, non-interpolation, multibyte spans, and competing owner ambiguity":
+        step("Verify lexical adjacency, no interpolation, multibyte offset fidelity, and suffix ambiguity")
+        # @req: REQ-CTL-001
+        # @req: REQ-CTL-002
+        # @req: REQ-CTL-003
+        expect(_ctl_parse_clean("spaced_ip.spl", "val a = \"127.0.0.1\" _ip\n")).to_equal(false)
+
+        val interp_src = 'val x = "1"' + "\n" + 'val a = "127.0.0.{x}"_ip' + "\n"
+        expect(_ctl_parse_errors("interp_ip.spl", interp_src)).to_contain("does not support interpolated strings")
+
+        val triple_src = "val a = \"\"\"127.0.0.1\"\"\"_ip\n"
+        expect(_ctl_parse_errors("triple_ip.spl", triple_src)).to_contain("does not support triple-quoted strings")
+
+        val mb_bad = validate_checked_text_literal("file_path_posix", "한글/bad\0name", "posix")
+        expect(mb_bad.ok).to_equal(false)
+        expect(mb_bad.code).to_equal("E_INVALID_LITERAL_FORMAT")
+        expect(mb_bad.byte_start).to_equal(10)
+        expect(mb_bad.byte_end).to_equal(11)
+
+        var reg = SuffixRegistry.with_checked_text_pilots()
+        reg.register_checked_text("ip", "CustomIp", "custom.net", true, false, false, "1", "ip_v4_v6", "CustomIp")
+        val ambig = reg.resolve_checked_visible("ip", "text", "app.main")
+        match ambig:
+            case CheckedSuffixLookupResult.Ambiguous(sfx, owners):
+                expect(sfx).to_equal("ip")
+                expect(owners.len()).to_equal(2)
+            case _:
+                expect("expected ambiguous result").to_equal("got non-ambiguous")
+
+    it "validates active literals before dead-code elimination":
+        step("Reject invalid checked literal inside untaken if-false branch pre-DCE")
+        # @req: REQ-CTL-004
+        # @req: REQ-CTL-010
+        val dead_branch_src = "fn check_dead():\n    if false:\n        val bad = \"999.0.0.1\"_ip\n"
+        val errs = _ctl_parse_errors("dead_branch_ip.spl", dead_branch_src)
+        expect(errs).to_contain("E_INVALID_LITERAL_FORMAT")
+
+        val lint_hits = check_attribute_tags_source(dead_branch_src.split("\n"), "dead_branch_ip.spl")
+        expect(lint_hits.len()).to_be_greater_than(0)
+        expect(lint_hits[0].code).to_equal("E_INVALID_LITERAL_FORMAT")
+
+    it "computes deterministic target-aware cache keys without runtime parser dependency":
+        step("Verify cache keys invalidate on literal, validator, grammar, or target ABI changes")
+        # @req: REQ-CTL-004
+        val k1 = checked_literal_cache_key_v1("ip", "IpAddr", "fp1", "1", "1", "127.0.0.1", "x86_64-unknown-linux-gnu", "sysv")
+        val k2 = checked_literal_cache_key_v1("ip", "IpAddr", "fp1", "1", "1", "127.0.0.1", "x86_64-unknown-linux-gnu", "sysv")
+        val k_lit = checked_literal_cache_key_v1("ip", "IpAddr", "fp1", "1", "1", "127.0.0.2", "x86_64-unknown-linux-gnu", "sysv")
+        val k_abi = checked_literal_cache_key_v1("ip", "IpAddr", "fp1", "1", "1", "127.0.0.1", "aarch64-unknown-linux-gnu", "aapcs64")
+        expect(k1).to_equal(k2)
+        expect(k1 == k_lit).to_equal(false)
+        expect(k1 == k_abi).to_equal(false)

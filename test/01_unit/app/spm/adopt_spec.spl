@@ -1,0 +1,75 @@
+# spm adopt / spm doctor: preview by default, write only missing files, idempotent.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_read, file_write, dir_exists, dir_create_all, dir_remove_all}
+use app.spm.cmd_adopt.{adopt_plan, adopt_apply, adopt_run, doctor_lines, AdoptItem}
+
+val ROOT = "build/spm_adopt_spec"
+
+fn fresh(name: text) -> text:
+    val d = "{ROOT}/{name}"
+    val _rm = dir_remove_all(d)
+    val _mk = dir_create_all(d)
+    d
+
+fn count_kind(items: [AdoptItem], kind: text) -> i64:
+    var n = 0
+    for it in items:
+        if it.kind == kind:
+            n = n + 1
+    n
+
+describe "spm adopt preview":
+    it "lists all missing infra and writes nothing without --apply":
+        val d = fresh("preview")
+        val plan = adopt_plan(d)
+        expect(count_kind(plan, "create")).to_equal(4)
+        expect(adopt_run(["--dir", d])).to_equal(0)
+        expect(file_exists("{d}/package.sdn")).to_equal(false)
+        expect(file_exists("{d}/AGENTS.md")).to_equal(false)
+
+    it "reports an existing file at a directory path as a collision":
+        val d = fresh("collide")
+        val _w = file_write("{d}/test", "not a dir")
+        val plan = adopt_plan(d)
+        expect(count_kind(plan, "collision")).to_equal(1)
+        expect(count_kind(plan, "create")).to_equal(3)
+
+describe "spm adopt --apply":
+    it "creates missing files and never overwrites existing ones":
+        val d = fresh("apply")
+        val _w = file_write("{d}/README.md", "mine")
+        expect(adopt_run(["--dir", d, "--apply"])).to_equal(0)
+        expect(file_read("{d}/README.md")).to_equal("mine")
+        expect(file_exists("{d}/package.sdn")).to_equal(true)
+        expect(file_exists("{d}/AGENTS.md")).to_equal(true)
+        expect(dir_exists("{d}/test")).to_equal(true)
+
+    it "is idempotent: a second apply has an empty change list":
+        val d = fresh("idem")
+        expect(adopt_run(["--dir", d, "--apply"])).to_equal(0)
+        val again = adopt_plan(d)
+        expect(count_kind(again, "create")).to_equal(0)
+        val before = file_read("{d}/package.sdn")
+        expect(adopt_run(["--dir", d, "--apply"])).to_equal(0)
+        expect(file_read("{d}/package.sdn")).to_equal(before)
+
+    it "returns non-zero when a write fails":
+        val d = fresh("werr")
+        val _w = file_write("{d}/blocker", "file")
+        val bad = [AdoptItem(path: "{d}/blocker/x.md", kind: "create", is_dir: false, content: "x")]
+        expect(adopt_apply(bad) != 0).to_equal(true)
+
+describe "spm doctor":
+    it "reports distinct messages for missing executable and missing import root":
+        val d = fresh("doctor")
+        val lines = doctor_lines(d, "{d}/no_such_simple")
+        val text_out = lines.join("\n")
+        expect(text_out.contains("compiler: MISSING executable")).to_equal(true)
+        expect(text_out.contains("import root: MISSING")).to_equal(true)
+        expect(text_out.contains("manifest: MISSING")).to_equal(true)
+        expect(text_out.contains("test command:")).to_equal(true)
+
+    it "is read-only":
+        val d = fresh("doctor_ro")
+        val _l = doctor_lines(d, "{d}/x")
+        expect(file_exists("{d}/package.sdn")).to_equal(false)

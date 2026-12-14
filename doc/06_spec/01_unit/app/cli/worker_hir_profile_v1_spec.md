@@ -20,3 +20,5 @@ No native-provider, branch-coverage, latency or generic-tool guarantee is implie
 Additional controls verify prelaunch remaining-budget rejection when the clock
 is unavailable and canonical sorting without changing the captured environment
 values or input order. These are production helper tests, not provider evidence.
+
+The library-unit activation case checks the captured worker environment with empty text and `1`. Both inputs must be admitted as one environment entry. It requires an error for `0`, `true`, `1 `.

@@ -90,31 +90,20 @@ fn untyped_hir_expression_constructors_do_not_invent_type_metadata() {
     )
         .expect("HIR expression lowering source must exist");
 
-    for (variant, constructor) in [
-        (
-            "Call",
-            "HirExprKind.Call(self.lower_hir_expr(call_callee_t), hir_args, [])",
-        ),
-        ("NamedVar", "HirExprKind.NamedVar(resolved_callable, callable_name)"),
-        ("StringLit", "case ExprKind.StringLit(value, interps):"),
+    // Since 87aaaa999c7 the type field is a required HirType. Untyped
+    // expressions use a Unit placeholder and an explicit false presence flag.
+    // Match both fields on the same constructor so another expression cannot
+    // accidentally satisfy either half of the invariant.
+    assert!(source.contains("HirExprKind.NamedVar(symbol, name)"));
+    assert!(source.contains("HirExprKind.StringLit(value, hir_interps)"));
+    for (variant, kind) in [
+        ("Call", "HirExprKind.Call(lowered_call_callee, hir_args, hir_type_args)"),
+        ("NamedVar", "_hir_callable_named_var_payload(resolved_callable, callable_name)"),
+        ("StringLit", "kind"),
     ] {
-        let start = source
-            .find(constructor)
-            .unwrap_or_else(|| panic!("HIR {variant} constructor disappeared"));
-        let window = &source[start..source.len().min(start + 320)];
-        let (has_type, type_value) = if variant == "StringLit" {
-            // String literals use the shared final HIR wrapper after the
-            // variant-specific lowering match, rather than an inline return.
-            (
-                source.contains("HirExpr(kind: kind, has_type_: false"),
-                source.contains("type_: nil, span: e.span"),
-            )
-        } else {
-            (window.contains("has_type_: false"), window.contains("type_: nil"))
-        };
-        assert!(
-            has_type && type_value,
-            "untyped HIR {variant} must explicitly carry has_type_: false and type_: nil; window={window:?}"
+        let constructor = format!(
+            "HirExpr(kind: {kind}, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)"
         );
+        assert!(source.contains(&constructor), "untyped HIR {variant} must use {constructor}");
     }
 }

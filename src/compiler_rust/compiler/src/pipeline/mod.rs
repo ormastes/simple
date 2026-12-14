@@ -23,6 +23,7 @@ pub mod script_detection;
 mod codegen;
 mod core;
 mod execution;
+mod inexact_array_literal;
 mod lowering;
 mod parsing;
 

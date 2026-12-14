@@ -61,3 +61,12 @@ Remote landing remains subject to the user's Phase 3 buildability gate.
 ## Resolution (2026-11-04, opus-n88b)
 
 Status: fix-implemented-verification-pending. Landed in 3a16118c603 (array range slices via lower_runtime_array_slice in text_index_ranges.spl; Result unwrap/unwrap_err admit Enum payloads in method_calls_literals.spl lower_result_unwrap_core). Pass-level spec: `bin/simple.exe test test/01_unit/compiler/50.mir/array_range_unwrap_enum_lowering_spec.spl` (2/2 pass). Native verify (stage3): rebuild with a native producer and compile a[1..].join / Result<_, Enum>.unwrap_err() fixtures; then remove the source workarounds.
+
+## Wave 5 Lane 4 Verification Receipt (2026-12-14, rc-74)
+
+- Status: `closed`.
+- Fix & retirement ancestor check: `3a16118c603` and workaround-retirement `bf688be9aca` are both ancestors of `da3618d33f` (`rc-74` digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`).
+- Source `@workaround` check: zero markers remain in `src/` (`src/compiler/00.common/dependency/member_visibility.spl` line 57 uses `val tail = parts[tail_start:]`, retired in `bf688be9aca`).
+- Native `rc-74` LLVM `--entry-closure` probe (`array_suffix_probe.spl`): PASS (`exit=0`, `ARRAY_SUFFIX_PROBE_PASS cases=13`, build 38.00s / peak RSS 634456 KiB, run 0.00s / peak RSS 1232 KiB).
+- Reproducer spec (`test/01_unit/compiler/50.mir/array_range_unwrap_enum_lowering_spec.spl`, `--mode=interpreter` with `SIMPLE_BIN=$RC74_SIMPLE`): PASS (`2/2`).
+- Prevention spec (`test/01_unit/compiler/dependency/member_visibility_array_suffix_spec.spl`, `--mode=interpreter` with `SIMPLE_BIN=$RC74_SIMPLE`): PASS (`18/18`).

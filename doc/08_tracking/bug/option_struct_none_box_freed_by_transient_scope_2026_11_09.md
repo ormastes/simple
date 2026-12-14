@@ -1,5 +1,7 @@
 # Option<struct> `nil` built inside a transient scope is freed at scope end (general class)
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 Severity: P1. Status: fix-implemented-verification-pending (this PR).
 Found 2026-11-09 as the general class behind
 `stage3_native_build_heap_corruption_c0000374_2026_11_08` (PR #7872, which

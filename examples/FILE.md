@@ -17,6 +17,7 @@ Example projects demonstrating Simple language features, applications, and integ
 | `09_embedded` | Embedded/OS: SimpleOS, FPGA, QEMU, baremetal, RISC-V |
 | `10_tooling` | Developer tools: MCP servers, debuggers, build systems, IDE |
 | `11_advanced` | Advanced projects: browser engine, game2d, databases |
+| `consumer` | External-consumer fixtures for extract-candidate libraries (payment) |
 | `FILE.md` | This manifest |
 
 ## Submodules

@@ -1,4 +1,6 @@
 # RV64 host-GPU runtime needs a real QEMU exit facade
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — Resolved for RV64 via sbi_shutdown(); remaining TODO is x86/ARM64 follow-up
 
 Verification note 2026-11-25 (worktree wt-p3-bas, Windows x86_64, inspection

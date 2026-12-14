@@ -1295,11 +1295,11 @@ Format: module path → file, consumers, expected symbols
 **`std.js.types.pair`**
 - File: `src/lib/js/types/pair.spl`
 - Imported by 27 file(s):
-  - `src/app/snpm/cmd_init.spl`
-  - `src/app/snpm/cmd_install.spl`
-  - `src/app/snpm/cmd_uninstall.spl`
-  - `src/app/snpm/cmd_update.spl`
-  - `src/app/snpm/manifest.spl`
+  - `src/app/spm/cmd_init.spl`
+  - `src/app/spm/cmd_install.spl`
+  - `src/app/spm/cmd_uninstall.spl`
+  - `src/app/spm/cmd_update.spl`
+  - `src/app/spm/manifest.spl`
   - ... and 22 more
 - Symbols: (inline/qualified usage — check consumer files)
 

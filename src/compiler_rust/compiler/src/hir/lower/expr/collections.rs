@@ -23,21 +23,45 @@ impl Lowerer {
     ///
     /// Creates a tuple type from the types of all elements.
     pub(super) fn lower_tuple(&mut self, exprs: &[Expr], ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
-        let mut hir_exprs = Vec::new();
-        let mut types = Vec::new();
-        for e in exprs {
-            let hir = self.lower_expr(e, ctx)?;
-            // A lambda element is function-typed (todo 1109/1110).
-            types.push(hir.ty);
-            hir_exprs.push(hir);
-        }
+        let saved_target = self.expected_target_type.take();
+        let elem_targets = saved_target.and_then(|ty| match self.module.types.get(ty) {
+            Some(HirType::Tuple(ts)) if ts.len() == exprs.len() => Some(ts.clone()),
+            _ => None,
+        });
 
-        let tuple_ty = self.module.types.register(HirType::Tuple(types));
+        let result = (|| -> LowerResult<HirExpr> {
+            let mut hir_exprs = Vec::with_capacity(exprs.len());
+            let mut types = Vec::with_capacity(exprs.len());
+            for (i, e) in exprs.iter().enumerate() {
+                let elem_target = elem_targets
+                    .as_ref()
+                    .map(|ts| ts[i])
+                    .filter(|t| *t != TypeId::ANY && *t != TypeId::VOID);
+                self.expected_target_type = elem_target;
+                let hir = self.lower_expr(e, ctx)?;
+                let hir = match elem_target {
+                    Some(slot) => self.narrowed_value_for_slot(hir, slot, ctx),
+                    None => hir,
+                };
+                // A lambda element is function-typed (todo 1109/1110).
+                types.push(hir.ty);
+                hir_exprs.push(hir);
+            }
+            self.expected_target_type = None;
 
-        Ok(HirExpr {
-            kind: HirExprKind::Tuple(hir_exprs),
-            ty: tuple_ty,
-        })
+            let tuple_ty = self.module.types.register(HirType::Tuple(types));
+            if hir_exprs.iter().any(|item| self.value_has_unproven_array(item, ctx)) {
+                self.unproven_array_literals.insert(tuple_ty);
+            }
+
+            Ok(HirExpr {
+                kind: HirExprKind::Tuple(hir_exprs),
+                ty: tuple_ty,
+            })
+        })();
+
+        self.expected_target_type = saved_target;
+        result
     }
 
     /// Lower a labeled tuple literal to HIR.
@@ -58,6 +82,9 @@ impl Lowerer {
         }
 
         let tuple_ty = self.module.types.register(HirType::LabeledTuple(hir_fields));
+        if hir_exprs.iter().any(|item| self.value_has_unproven_array(item, ctx)) {
+            self.unproven_array_literals.insert(tuple_ty);
+        }
 
         Ok(HirExpr {
             kind: HirExprKind::Tuple(hir_exprs),
@@ -87,13 +114,25 @@ impl Lowerer {
             let mut hir_exprs = Vec::with_capacity(exprs.len());
             for e in exprs {
                 self.expected_target_type = elem_target;
-                hir_exprs.push(self.lower_expr(e, ctx)?);
+                let element = self.lower_expr(e, ctx)?;
+                hir_exprs.push(match elem_target {
+                    Some(slot) => self.narrowed_value_for_slot(element, slot, ctx),
+                    None => element,
+                });
             }
             self.expected_target_type = None;
 
+            let declared = saved_target.and_then(|t| match self.module.types.get(t) {
+                Some(HirType::Array { element, .. }) => Some(*element),
+                _ => None,
+            });
             let elem_ty = if let Some(first) = hir_exprs.first() {
-                first.ty
-            } else if let Some(element) = elem_target {
+                match declared {
+                    Some(t @ (TypeId::F32 | TypeId::F64 | TypeId::ANY)) => t,
+                    Some(_) => first.ty,
+                    None => super::numeric_array::inferred_element(first.ty, hir_exprs[1..].iter().map(|h| h.ty)),
+                }
+            } else if let Some(element) = declared {
                 element
             } else {
                 // Empty array - use configured default or error if strict mode
@@ -103,10 +142,37 @@ impl Lowerer {
                 self.type_inference_config.empty_array_default
             };
 
+            if declared.is_none() && elem_ty == TypeId::ANY && self.strict_any
+                && hir_exprs.iter().any(|h| matches!(h.ty, TypeId::F32 | TypeId::F64))
+            {
+                for h in &hir_exprs {
+                    self.reject_uninferred(h, "a numeric array with an uninferred element", ctx)?;
+                }
+            }
+            // Converting an `any` element into a floating slot changes its
+            // representation, not its evidence: the literal stays unproven
+            // for fn-slot judgments (E1003), as it was before the conversion.
+            let open_before_conversion = hir_exprs.iter().any(|h| self.fn_position_is_open(h.ty));
+            if matches!(elem_ty, TypeId::F32 | TypeId::F64)
+                && (declared.is_some() || hir_exprs.iter().all(|h| is_integer_type(h.ty) || matches!(h.ty, TypeId::F32 | TypeId::F64)))
+            {
+                hir_exprs = hir_exprs.into_iter().map(|h| self.float_array_input(h, elem_ty, ctx)).collect::<LowerResult<_>>()?;
+            }
+
             let arr_ty = self.module.types.register(HirType::Array {
                 element: elem_ty,
                 size: Some(exprs.len()),
             });
+
+            if open_before_conversion || hir_exprs.iter().any(|item| {
+                self.fn_position_is_open(item.ty)
+                    || item.ty == TypeId::NIL
+                    || item.ty == TypeId::VOID
+                    || self.value_has_unproven_array(item, ctx)
+                    || (item.ty != elem_ty && !self.literal_result_fits(elem_ty, item.ty))
+            }) {
+                self.unproven_array_literals.insert(arr_ty);
+            }
 
             Ok(HirExpr {
                 kind: HirExprKind::Array(hir_exprs),
@@ -138,10 +204,17 @@ impl Lowerer {
             let inferred_ty = self.infer_type(value, ctx)?;
             self.expected_target_type = elem_target;
             let hir_value = self.lower_expr(value, ctx)?;
+            // As in `lower_array`: a floating conversion of an `any` value
+            // does not prove it, so the repeat stays unproven.
+            let open_before_conversion = self.fn_position_is_open(hir_value.ty);
+            let hir_value = match elem_target {
+                Some(t @ (TypeId::F32 | TypeId::F64)) => self.float_array_input(hir_value, t, ctx)?,
+                _ => hir_value,
+            };
             self.expected_target_type = None;
 
             let elem_ty = match inferred_ty {
-                TypeId::VOID if elem_target.is_some() => hir_value.ty,
+                _ if elem_target.is_some() && (inferred_ty == TypeId::VOID || elem_target == Some(hir_value.ty)) => hir_value.ty,
                 ty => ty,
             };
 
@@ -153,6 +226,11 @@ impl Lowerer {
             };
 
             let arr_ty = self.module.types.register(HirType::Array { element: elem_ty, size });
+            if size != Some(0)
+                && (open_before_conversion || self.value_has_unproven_array(&hir_value, ctx) || self.fn_position_is_open(elem_ty))
+            {
+                self.unproven_array_literals.insert(arr_ty);
+            }
 
             // A large repeat of a pure scalar stays a runtime fill instead of
             // being unrolled: `[_KERN_EMPTY; 72200]` (a module global in
@@ -614,6 +692,7 @@ impl Lowerer {
             None => None,
             Some(base_expr) => {
                 let base_hir = self.lower_expr(base_expr, ctx)?;
+                let base_hir = Self::narrowed_payload_read(base_hir, ctx);
                 let local_idx = ctx.add_local(
                     "$struct_spread_base".to_string(),
                     struct_ty,
@@ -692,9 +771,12 @@ impl Lowerer {
             if let Some(expr) = provided_expr {
                 let value = self.lower_expr(expr, ctx)?;
                 if let Some(field_ty) = trusted_field_types.as_ref().and_then(|t| t.get(field_index)) {
-                    self.reject_callable_for_enum_slot(*field_ty, &value, &format!("field `{name}.{field_name}`"))?;
-                    self.reject_float_join_for_int_slot(*field_ty, &value, &format!("field `{name}.{field_name}`"))?;
-                    self.reject_array_element_mismatch(*field_ty, &value, &format!("field `{name}.{field_name}`"))?;
+                    let slot = format!("field `{name}.{field_name}`");
+                    self.reject_callable_for_enum_slot(*field_ty, &value, &slot)?;
+                    self.reject_float_join_for_int_slot(*field_ty, &value, &slot)?;
+                    self.reject_out_of_range_literal(*field_ty, &value, &slot)?;
+                    self.reject_array_element_mismatch(*field_ty, &value, &slot)?;
+                    self.reject_closure_early_return_mismatch(*field_ty, &value, &slot, ctx)?;
                 }
                 out.push(value);
             } else if let Some(binding) = &spread_binding {
@@ -840,10 +922,8 @@ impl Lowerer {
     ) -> LowerResult<HirExpr> {
         // Lower the receiver (the collection being sliced)
         let receiver_hir = self.lower_expr(receiver, ctx)?;
+        let receiver_hir = self.guarded_sequence_read(receiver_hir, ctx);
         let receiver_ty = receiver_hir.ty;
-
-        // Determine result type (same as input for arrays/strings)
-        let result_ty = receiver_ty;
 
         // Lower start (default: 0)
         let start_hir = if let Some(s) = start {
@@ -880,6 +960,8 @@ impl Lowerer {
         self.require_integer_index_operand(receiver_ty, end_hir.ty)?;
         self.require_integer_index_operand(receiver_ty, step_hir.ty)?;
 
+        let result_ty = self.slice_result_type(receiver_ty, &start_hir, &end_hir, &step_hir);
+
         // Generate a builtin call to rt_slice
         Ok(HirExpr {
             kind: HirExprKind::BuiltinCall {
@@ -888,6 +970,58 @@ impl Lowerer {
             },
             ty: result_ty,
         })
+    }
+
+    fn eval_const_slice_i64(expr: &HirExpr) -> Option<i64> {
+        match &expr.kind {
+            HirExprKind::Integer(n) => Some(*n),
+            HirExprKind::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            } => Self::eval_const_slice_i64(operand).and_then(|n| n.checked_neg()),
+            HirExprKind::Binary { op, left, right } => {
+                let l = Self::eval_const_slice_i64(left)?;
+                let r = Self::eval_const_slice_i64(right)?;
+                match op {
+                    BinOp::Add => l.checked_add(r),
+                    BinOp::Sub => l.checked_sub(r),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn slice_result_type(&mut self, receiver_ty: TypeId, start: &HirExpr, end: &HirExpr, step: &HirExpr) -> TypeId {
+        let elem_types: Vec<TypeId> = match self.module.types.get(receiver_ty) {
+            Some(HirType::Tuple(elems)) if !elems.is_empty() => elems.clone(),
+            Some(HirType::LabeledTuple(fields)) if !fields.is_empty() => {
+                fields.iter().map(|(_, ty)| *ty).collect()
+            }
+            _ => return receiver_ty,
+        };
+        if let (Some(s), Some(e), Some(st)) = (
+            Self::eval_const_slice_i64(start),
+            Self::eval_const_slice_i64(end),
+            Self::eval_const_slice_i64(step),
+        ) {
+            if st > 0 {
+                let len = elem_types.len() as i64;
+                let begin = if s < 0 { (len + s).max(0) } else { s.min(len) };
+                let finish = if e < 0 { (len + e).max(0) } else { e.min(len) };
+                let mut sliced = Vec::new();
+                let mut idx = begin;
+                while idx < finish {
+                    sliced.push(elem_types[idx as usize]);
+                    idx = match idx.checked_add(st) {
+                        Some(next) => next,
+                        None => break,
+                    };
+                }
+                return self.module.types.register(HirType::Tuple(sliced));
+            }
+        }
+        self.module.types.register(HirType::Tuple(Vec::new()))
     }
 }
 

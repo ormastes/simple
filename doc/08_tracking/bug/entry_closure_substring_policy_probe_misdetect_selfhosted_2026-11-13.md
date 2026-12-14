@@ -156,3 +156,8 @@ missing-module-surface family).
 - `test/01_unit/compiler/driver/entry_scan_multibyte_cursor_spec.spl`: 2/2 PASS (seed interpreter).
 - Stage-3 ARM64 Linux LLVM `native-build` (`bin/simple` `f900ca27a8`, post-`8c4c44c4cc0`) on an entry file with multi-byte UTF-8 (`—`, `é`) before and between `use` imports: `BUILD_EXIT=0`, `SUM=42`, `RUN_EXIT=0`.
 - Remaining `wait-verify`: full Stage-2 compiler-test matrix rerun via `scripts/bootstrap/lib/verify-stage2-compiler-tests.shs` (`compiler_cli_build` and `test_runner_build` rows on darwin/linux).
+
+## Verification Addendum (2026-12-09 ARM64 Linux `bugs-6` @ `ad8a6ed4c56`)
+- `test/01_unit/compiler/driver/entry_scan_multibyte_cursor_spec.spl` (`bin/local/simple --mode=interpreter`): **2 total, 2 passed, 0 failed** (`EXIT=0`).
+- Stage-3 ARM64 Linux LLVM `native-build` (`bin/simple` `f900ca27a82`) on an entry file with multi-byte UTF-8 (`—`, `é`) before a `use` import: `LLVM_BUILD_RC=0`, `hs=17`, `LLVM_RUN_RC=0`.
+- Remains `fix-implemented-verification-pending`: full Stage-2 compiler-test matrix rerun via `scripts/bootstrap/lib/verify-stage2-compiler-tests.shs` requires a Stage-2 admitted candidate not present in this worktree.

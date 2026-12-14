@@ -1,4 +1,6 @@
 # Bug: no genuine self-hosted `simple` binary deployed in this environment — scenario runner can never find a runnable compiler
+
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

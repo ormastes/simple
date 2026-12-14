@@ -9,7 +9,7 @@ use common.ui.builder.{build_tree_with_title, with_flex}
 use common.ui.theme_registry.{ThemeId, theme_id_key}
 use app.office.sheets.spreadsheet.{Workbook, Sheet}
 use app.office.sheets.cell.{Cell, CellValue, CellRef, CellStyle, cell_ref_to_string, col_to_letter, cell_display_text, parse_cell_ref}
-use app.office.sheets.formula.{evaluate_formula}
+use app.office.file_formats.{recalculate_formula_cells}
 
 # =========================================================================
 # Application State
@@ -244,8 +244,11 @@ impl SheetsApp:
         me.editing = false
         val ref_str = cell_ref_to_string(me.active_cell)
         me.workbook.active().set_value(ref_str, me.formula_text)
-        # Recalculate formulas in the active sheet
-        _recalculate_formulas(me.workbook.active())
+        # Recalculate formulas in the active sheet. Use the returned sheet:
+        # the interpreter may pass aggregates by copy.
+        var sheets = me.workbook.sheets
+        sheets[me.workbook.active_sheet] = recalculate_formula_cells(me.workbook.active())
+        me.workbook.sheets = sheets
         me.modified = true
 
     me cancel_edit():
@@ -286,35 +289,3 @@ fn _formula_bar_text(app: SheetsApp) -> text:
     if app.formula_text != "":
         return app.formula_text
     "Enter value or formula..."
-
-fn _recalculate_formulas(sheet: Sheet):
-    """Recalculate all formula cells in the sheet, updating their cached display."""
-    for key in sheet.cells.keys():
-        val cell = sheet.get_cell(key)
-        match cell.value:
-            CellValue.FormulaVal(expr, cached_display):
-                val result = evaluate_formula(expr, sheet)
-                var display = ""
-                match result:
-                    CellValue.NumberVal(value):
-                        val int_val = value.to_i64()
-                        val diff = value - int_val.to_f64()
-                        if diff == 0.0:
-                            display = "{int_val}"
-                        else:
-                            display = "{value}"
-                    CellValue.BoolVal(value):
-                        display = if value: "TRUE" else: "FALSE"
-                    CellValue.TextVal(value):
-                        display = value
-                    CellValue.ErrorVal(message):
-                        display = "#ERR: {message}"
-                    _:
-                        display = ""
-                val updated_cell = Cell(
-                    value: CellValue.FormulaVal(expr: expr, cached_display: display),
-                    style: cell.style
-                )
-                sheet.set_cell(key, updated_cell)
-            _:
-                pass_do_nothing("non-formula cells do not need cached formula display updates")

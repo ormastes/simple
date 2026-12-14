@@ -46,3 +46,28 @@ Unblock paths, either:
    transcript on any Windows host; or
 2. run the transcript through a native-built binary on a Windows host with a
    visible D3D11 adapter (DXVK or hardware).
+
+## 2026-12-09 — live qualification on Linux ARM64 GB10 DXVK-native (CLOSED)
+
+Qualified on `aarch64-unknown-linux-gnu` (NVIDIA GB10, driver `580.173.2`) via
+`dxvk-native` 3.2.1 (`build/dx/prefix/lib/libdxvk_d3d11.so`, `libdxvk_dxgi.so`)
+and the Zero-SDK SFFI wrapper `src/runtime/spl_directx/spl_directx_linux_dxvk.c`
+(`build/sffi/libspl_directx.so`), compiled and executed with `SIMPLE_JIT_SPEC_ENTRY=1`:
+
+```
+LD_LIBRARY_PATH="$PWD/build/dx/prefix/lib:$PWD/build/sffi" SIMPLE_GPU_TEST=1 SIMPLE_JIT_SPEC_ENTRY=1 SIMPLE_LIB=src bin/local/simple test test/02_integration/gpu/engine2d/directx_dxvk_provider_probe_live_spec.spl
+```
+
+Transcript (verbatim from JIT run):
+
+```
+[dxvk-probe] provider=directx api_level=d3d11-dxvk available=true device_name=adapter:22926468402682733 device_type=d3d11_hardware_adapter driver_identity=dxvk-adapter-22926468402682733 capabilities=1 probe_error=''
+SPEC FILE VERDICT: test/02_integration/gpu/engine2d/directx_dxvk_provider_probe_live_spec.spl outcome=OK declared>=3 executed=3 passed=3 failed=0 skipped=0 blocked=0 dropped=0
+```
+
+Also verified live D3D11-over-Vulkan RW buffer allocation (`dx_sffi_alloc_rw_buffer`),
+H2D bulk + offset uploads (`dx_sffi_upload_u32s`, `dx_sffi_upload_u32s_offset`),
+GPU-to-GPU buffer copy (`dx_sffi_copy_buffer`), D2H checksum readback (`1067`)
+and region readback, and `D3D11_QUERY_EVENT` submission wait/poll/retire
+(`3` COMPLETED -> `4` RETIRED) in both JIT and `--mode=interpreter` (`3/3 PASS`),
+plus `gpu_provider_probes_spec.spl` (`6/6 PASS`).

@@ -181,7 +181,7 @@ Backed by attempted runs:
   `check-arm64-virtio-input-preflight.shs` reports `qemu_launched=false`.
 - **macOS lanes**: `check-macos-metal-2d-live-evidence.shs` exits 1 with
   `FAIL (requires-macos)` in 0s — the reason is exactly right.
-- **Container lane**: `check-docker-memory-cap.shs` needs docker/podman.
+- **Correction 2026-12-14** — `check-docker-memory-cap.shs` scans source on Linux without Docker or Podman. Repository hygiene now runs it and its isolated fixtures.
 
 ### UNKNOWN — not determined (7)
 
@@ -664,3 +664,86 @@ One further note for whoever owns the CI job: `require_report_key` uses `rg`
 (ripgrep). If a runner lacks it the gate fails loudly (`rg` exits 127, the
 negated test adds a failure) rather than silently passing, so this is a visible
 red, not a new fail-open.
+
+## 2026-12-13 GUI widget rendering fixture coverage
+
+Required CI now checks widget coverage and includes the referenced inputs
+in its sparse checkout. Previously an empty widget inventory reported a
+pass with zero widget kinds. The guard now compares declared variants with
+their wire mappings. An empty inventory is an error, and incomplete or
+duplicate mappings fail. The workflow commands checked 43 real widgets and
+four negative controls in an isolated fixture tree. This covers static HTML
+and rendering fixtures. Other exemptions remain open.
+
+## 2026-12-13 Resume ownership self-test
+
+Required CI now invokes the fake-process driver for codex-run-guard.shs.
+Removed the exemptions for the driver and the guard it exercises. A fixed
+test ID previously collided with other processes on the host, even when
+temporary storage directories differed. With a separate fake peer the old
+driver exited 4. Per-process test IDs let that case and two concurrent runs
+pass while still checking same-session refusal and lock release. A focused
+wiring fixture found both scripts reachable and both orphaned when the
+workflow command was removed. Other exemptions remain open.
+
+## 2026-12-13 Core library purity
+
+Required CI now runs `check-core-lib-purity.shs` and installs ripgrep when
+needed. The guard found one new violation in `common/fs/host_path.spl`.
+That module now uses the shared `std.sffi.system_env_core` provider, which
+preserves TEMP precedence and TMP fallback for empty or missing TEMP.
+
+The workflow command ran eight fixtures and scanned 1,798 core files with
+zero new violations and zero stale entries. The 11-entry baseline is unchanged.
+A focused wiring fixture detected the guard as orphaned when the workflow
+command was removed. Other exemptions remain open.
+
+## Browser pin and ledger contract
+
+Removed the obsolete browser exemption. The checker now rejects empty
+inventories with exit 2 and validates retained source hashes and evidence
+bindings. Required CI includes both fixture and spec paths in sparse checkout.
+The workflow command verified one pinned case in an isolated checkout with
+zero executed cases. Browser execution remains outside this contract.
+Other exemptions remain open.
+
+## Linux bootstrap regression wiring
+
+The disk image object test now runs immediately after Stage 2 on Linux LLVM.
+With stub fallback disabled, the self-hosted compiler emitted all four
+required definitions. A workflow fixture confirmed failure propagation and
+excluded the Cranelift and macOS jobs.
+
+The Linux seed job builds the core C capsule and checks the newly built
+seed against it. The local capsule passed 77 self-checks. The source-matched
+development-profile seed passed the binding test, including rejection of a
+damaged archive and a missing provider. CI builds the bootstrap profile.
+The optional legacy capsule comparison requires a separate older artifact.
+Removed the capsule builder exemption now that CI invokes it directly.
+All 142 observed capsule inputs are covered by the workflow path filters.
+This addresses two newly unwired tests. Historical exemptions still need review.
+
+## 2026-12-13 NVMe boot wrapper checks
+
+The boot scripts use simulated QEMU in self-test mode. The required Linux job
+now checks both wrappers and their spec coverage without attached hardware.
+Running the workflow commands with only the five required files passed both
+architectures. Removing the RV64 spec produced exit 1 and `rv64_nvme_spec`.
+The wiring audit passed 45 fixtures and recognized this invocation. Its full
+scan still reported `check-orphan-extractions.shs` as unwired.
+
+## 2026-12-13 orphan extraction wiring
+
+The Linux self-hosted runtime smoke job checks out the tracked tree and
+provisions `bin/simple` before running the orphan extraction gate. Changes
+to its implementation, wrapper, allowlist and specs now match the push and
+pull request path filters. Existing branch, label, schedule and manual
+trigger policies still apply.
+
+A bounded wiring fixture reached the guard and lost that edge when the step
+was removed. A temporary Git repository ran the workflow shell with the real
+wrapper and entry through an interpreter library adapter. It passed with a
+tracked importer, failed with only an untracked importer, failed on a stale
+entry, and returned an error with no candidates. The workflow regression
+test also checks propagation of all three statuses with a CLI double.
+A full CI bootstrap and tree audit were not run for this change.

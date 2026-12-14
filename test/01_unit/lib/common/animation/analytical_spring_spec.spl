@@ -1,0 +1,161 @@
+# @cover src/lib/common/animation/spring.spl 90%
+# @cover src/lib/common/animation/timing.spl 85%
+# @cover src/lib/common/ui/liquid_motion.spl 90%
+
+use std.spec.{describe, context, it, expect}
+use common.animation.spring.{
+    SpringConfig, SpringAnimation, spring_step, spring_step_with_motion_policy,
+    spring_retarget, spring_is_at_rest, spring_progress,
+    spring_exp_f64, spring_sin_f64, spring_cos_f64, spring_sqrt_f64
+}
+use common.animation.timing.{
+    TimingFunction, parse_timing_function, evaluate_timing
+}
+use common.ui.liquid_motion.{
+    LIQUID_MAX_TILT_RAD, LIQUID_PRESS_SCALE_TARGET,
+    LiquidRippleWave, liquid_ripple_start, liquid_ripple_step, liquid_ripple_displacement_milli,
+    LiquidInteractionState, liquid_interaction_new, liquid_interaction_set_hover, liquid_interaction_set_tilt,
+    liquid_interaction_set_pressed, liquid_interaction_trigger_ripple, liquid_interaction_step,
+    LiquidPillIndicator, liquid_pill_new, liquid_pill_retarget, liquid_pill_step, liquid_pill_is_settled
+}
+
+fn _abs(x: f64) -> f64:
+    if x < 0.0: 0.0 - x else: x
+
+describe "Pure-Simple range-reduced transcendentals":
+    it "computes exp, sin, cos, and sqrt within 1e-9 accuracy":
+        expect(_abs(spring_exp_f64(0.0) - 1.0)).to_be_less_than(1.0e-9)
+        expect(_abs(spring_exp_f64(1.0) - 2.718281828459045)).to_be_less_than(1.0e-9)
+        expect(_abs(spring_exp_f64(-10.0) - 0.00004539992976248485)).to_be_less_than(1.0e-9)
+        expect(_abs(spring_exp_f64(25.0) - 72004899337.38588) / 72004899337.38588).to_be_less_than(1.0e-9)
+
+        expect(_abs(spring_sin_f64(0.0))).to_be_less_than(1.0e-9)
+        expect(_abs(spring_sin_f64(1.5707963267948966) - 1.0)).to_be_less_than(1.0e-9)
+        expect(_abs(spring_sin_f64(100.0) - (-0.5063656411097588))).to_be_less_than(1.0e-9)
+        expect(_abs(spring_cos_f64(3.141592653589793) - (-1.0))).to_be_less_than(1.0e-9)
+        expect(_abs(spring_cos_f64(100.0) - 0.8623188722876839)).to_be_less_than(1.0e-9)
+
+        val s100 = spring_sin_f64(100.0)
+        val c100 = spring_cos_f64(100.0)
+        expect(_abs(s100 * s100 + c100 * c100 - 1.0)).to_be_less_than(1.0e-9)
+
+        expect(_abs(spring_sqrt_f64(2.0) - 1.4142135623730951)).to_be_less_than(1.0e-9)
+        expect(_abs(spring_sqrt_f64(1.0e-12) - 1.0e-6)).to_be_less_than(1.0e-12)
+        expect(_abs(spring_sqrt_f64(1.0e12) - 1.0e6)).to_be_less_than(1.0e-4)
+
+describe "Analytical spring damped harmonic oscillator":
+    it "is dt-invariant across under-damped, critically-damped, and over-damped regimes":
+        val cfgs = [
+            SpringConfig(stiffness: 300.0, damping: 10.0, mass: 1.0),
+            SpringConfig(stiffness: 100.0, damping: 20.0, mass: 1.0),
+            SpringConfig(stiffness: 100.0, damping: 45.0, mass: 1.0)
+        ]
+        for cfg in cfgs:
+            val one_step = spring_step(SpringAnimation.create(cfg, 0.0, 100.0), 0.1)
+            var hundred_steps = SpringAnimation.create(cfg, 0.0, 100.0)
+            var i = 0
+            while i < 100:
+                hundred_steps = spring_step(hundred_steps, 0.001)
+                i = i + 1
+            expect(_abs(one_step.current - hundred_steps.current)).to_be_less_than(1.0e-5)
+            expect(_abs(one_step.velocity - hundred_steps.velocity)).to_be_less_than(1.0e-5)
+
+    it "provides liquid presets and from_response physics":
+        val crisp = SpringConfig.liquid_crisp()
+        val morph = SpringConfig.liquid_morph()
+        val press = SpringConfig.liquid_press()
+        val rm = SpringConfig.reduced_motion()
+        expect(crisp.stiffness).to_be_greater_than(morph.stiffness)
+        expect(press.stiffness).to_be_greater_than(crisp.stiffness)
+        val rm_zeta = rm.damping / (2.0 * spring_sqrt_f64(rm.stiffness * rm.mass))
+        expect(_abs(rm_zeta - 1.0)).to_be_less_than(1.0e-6)
+
+    it "retargets mid-flight preserving position and velocity and honors reduced motion":
+        val a1 = spring_step(SpringAnimation.create(SpringConfig.liquid_crisp(), 0.0, 100.0), 0.05)
+        expect(a1.velocity).to_be_greater_than(0.0)
+        val a2 = spring_retarget(a1, 200.0)
+        expect(a2.current).to_equal(a1.current)
+        expect(a2.velocity).to_equal(a1.velocity)
+        expect(a2.to_value).to_equal(200.0)
+        expect(a2.is_complete).to_equal(false)
+
+        val snapped = spring_step_with_motion_policy(
+            SpringAnimation.create(SpringConfig.bouncy(), 10.0, 90.0),
+            0.016,
+            true
+        )
+        expect(snapped.current).to_equal(90.0)
+        expect(snapped.velocity).to_equal(0.0)
+        expect(snapped.is_complete).to_equal(true)
+
+    it "parses and evaluates CSS spring() timing functions":
+        if val parsed = parse_timing_function("spring(240, 0.84)"):
+            expect(evaluate_timing(parsed, 0.0)).to_equal(0.0)
+            expect(evaluate_timing(parsed, 1.0)).to_equal(1.0)
+            val mid = evaluate_timing(parsed, 0.5)
+            expect(mid).to_be_greater_than(0.85)
+        else:
+            expect("parse spring(240, 0.84)").to_equal("parsed")
+
+        if val bouncy_timing = parse_timing_function("spring(240, 0.45)"):
+            expect(evaluate_timing(bouncy_timing, 0.25)).to_be_greater_than(1.0)
+        else:
+            expect("parse spring(240, 0.45)").to_equal("parsed")
+
+        expect(parse_timing_function("spring(0, 0.84)")).to_be_nil()
+        expect(parse_timing_function("spring(240, -0.2)")).to_be_nil()
+        expect(parse_timing_function("spring(240, nan)")).to_be_nil()
+
+describe "Interactive Liquid Glass motion engine":
+    it "simulates symmetric decaying radial ripples":
+        var wave = liquid_ripple_start(20, 20, 400, 1000)
+        wave = liquid_ripple_step(wave, 80)
+        val dx = liquid_ripple_displacement_milli(wave, 26, 20)
+        val dy = liquid_ripple_displacement_milli(wave, 20, 26)
+        val dfar = liquid_ripple_displacement_milli(wave, 240, 20)
+        expect(dx).to_equal(dy)
+        val abs_near = if dx < 0: 0 - dx else: dx
+        val abs_far = if dfar < 0: 0 - dfar else: dfar
+        expect(abs_far < abs_near).to_equal(true)
+        wave = liquid_ripple_step(wave, 400)
+        expect(wave.active).to_equal(false)
+        expect(liquid_ripple_displacement_milli(wave, 26, 20)).to_equal(0)
+
+    it "tracks hover elevation, press scale, calm tilt clamping, and reduced motion":
+        var state = liquid_interaction_new()
+        state = liquid_interaction_set_hover(state, true, 4.0, -4.0)
+        state = liquid_interaction_set_pressed(state, true)
+        var step_i = 0
+        while step_i < 80:
+            state = liquid_interaction_step(state, 0.016)
+            step_i = step_i + 1
+        expect(_abs(state.hover_elevation.current - 1.0)).to_be_less_than(0.01)
+        expect(_abs(state.press_scale.current - LIQUID_PRESS_SCALE_TARGET)).to_be_less_than(0.002)
+        expect(_abs(state.tilt_x.current - LIQUID_MAX_TILT_RAD)).to_be_less_than(0.002)
+        expect(_abs(state.tilt_y.current + LIQUID_MAX_TILT_RAD)).to_be_less_than(0.002)
+
+        var rm_state = liquid_interaction_new(true)
+        rm_state = liquid_interaction_set_hover(rm_state, true, 1.0, 1.0)
+        rm_state = liquid_interaction_trigger_ripple(rm_state, 10, 10)
+        rm_state = liquid_interaction_step(rm_state, 0.016)
+        expect(rm_state.hover_elevation.current).to_equal(1.0)
+        expect(rm_state.tilt_x.current).to_equal(0.0)
+        expect(rm_state.ripple.active).to_equal(false)
+
+    it "slides and settles LiquidPillIndicator with velocity preservation":
+        var pill = liquid_pill_new(10.0, 20.0, 80.0, 32.0)
+        expect(liquid_pill_is_settled(pill)).to_equal(true)
+        pill = liquid_pill_retarget(pill, 110.0, 20.0, 120.0, 32.0)
+        pill = liquid_pill_step(pill, 0.05)
+        val cur_x = pill.x.current
+        val vel_x = pill.x.velocity
+        pill = liquid_pill_retarget(pill, 210.0, 20.0, 96.0, 32.0)
+        expect(pill.x.current).to_equal(cur_x)
+        expect(pill.x.velocity).to_equal(vel_x)
+        var s = 0
+        while s < 160:
+            pill = liquid_pill_step(pill, 0.016)
+            s = s + 1
+        expect(liquid_pill_is_settled(pill)).to_equal(true)
+        expect(pill.x.current).to_equal(210.0)
+        expect(pill.width.current).to_equal(96.0)

@@ -1,4 +1,6 @@
 # Native dynload build drops static initializers on module-level `var` globals
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Open 2026-09-16 — needs owner triage
 
 ## Triage 2026-11-25 (p2w4-ac lane, release/1.0.0)

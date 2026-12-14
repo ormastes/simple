@@ -1,0 +1,95 @@
+# @jit_spec_entry
+# Bugs:
+# - BUG-CRANELIFT-TRAIT-F32-ARG-WRONG-20261209 (prevention: sibling trait-dispatch float ABI paths)
+"""
+# Trait dispatch float ABI family on the Cranelift JIT
+
+## Purpose and audience
+
+Prevention spec for BUG-CRANELIFT-TRAIT-F32-ARG-WRONG-20261209, for compiler
+maintainers touching Cranelift `MethodCallVirtual` signatures. The
+`# @jit_spec_entry` header runs the body on the seed JIT. The fix made the
+indirect-call signature use the uniform I64 ABI for params and return; these
+cases cover the neighbouring shapes: an f64 argument, several f32 arguments,
+mixed i64 and f32 arguments, an f32 result reused in arithmetic, and a second
+implementation behind the same trait. All expectations are exact binary
+fractions, so f32 rounding cannot blur them.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.step
+
+trait Scaler:
+    fn by64(k: f64) -> f64
+    fn by2(a: f32, b: f32) -> f32
+    fn mixed(n: i64, k: f32) -> f32
+
+struct Box1:
+    w: f32
+
+struct Box2:
+    w: f32
+
+impl Scaler for Box1:
+    fn by64(k: f64) -> f64:
+        (self.w as f64) * k
+    fn by2(a: f32, b: f32) -> f32:
+        self.w * a + b
+    fn mixed(n: i64, k: f32) -> f32:
+        self.w * k + (n as f32)
+
+impl Scaler for Box2:
+    fn by64(k: f64) -> f64:
+        (self.w as f64) + k
+    fn by2(a: f32, b: f32) -> f32:
+        self.w - a * b
+    fn mixed(n: i64, k: f32) -> f32:
+        (n as f32) * k - self.w
+
+fn call64(s: Scaler, k: f64) -> f64:
+    s.by64(k)
+
+fn call2(s: Scaler, a: f32, b: f32) -> f32:
+    s.by2(a, b)
+
+fn callmixed(s: Scaler, n: i64, k: f32) -> f32:
+    s.mixed(n, k)
+
+describe "trait dispatch float ABI family on the JIT":
+    it "passes an f64 argument through the trait to get 3.75":
+        step("dispatch by64(2.5) on Box1(w: 1.5)")
+        # @req REQ-SSPEC-UNIT
+        val b = Box1(w: 1.5)
+        expect(call64(b, 2.5)).to_equal(3.75)
+
+    it "passes two f32 arguments through the trait to get 2.375":
+        step("dispatch by2(1.25, 0.5) on Box1(w: 1.5)")
+        # @req REQ-SSPEC-UNIT
+        val a: f32 = 1.25
+        val c: f32 = 0.5
+        val b = Box1(w: 1.5)
+        expect(call2(b, a, c) as f64).to_equal(2.375)
+
+    it "passes mixed i64 and f32 arguments through the trait to get 6.75":
+        step("dispatch mixed(3, 2.5) on Box1(w: 1.5)")
+        # @req REQ-SSPEC-UNIT
+        val k: f32 = 2.5
+        val b = Box1(w: 1.5)
+        expect(callmixed(b, 3, k) as f64).to_equal(6.75)
+
+    it "reuses an f32 trait result in arithmetic to get 4.75":
+        step("add 2.375 to the dispatched by2 result")
+        # @req REQ-SSPEC-UNIT
+        val a: f32 = 1.25
+        val c: f32 = 0.5
+        val b = Box1(w: 1.5)
+        val r: f32 = call2(b, a, c) + 2.375
+        expect(r as f64).to_equal(4.75)
+
+    it "dispatches the second implementation to get 0.875 and 4.0":
+        step("dispatch by2 and by64 on Box2(w: 1.5)")
+        # @req REQ-SSPEC-UNIT
+        val a: f32 = 1.25
+        val c: f32 = 0.5
+        val b = Box2(w: 1.5)
+        expect(call2(b, a, c) as f64).to_equal(0.875)
+        expect(call64(b, 2.5)).to_equal(4.0)

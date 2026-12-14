@@ -1,5 +1,7 @@
 # Early Let repeats the staged aggregate metadata transport defect
 
+**Status:** FIXED — projected from `bug_db.sdn` status `verified` on 2026-12-11; this record had no Status line.
+
 Related: phase2_subsystem_helper_mir_failures_2026-10-05.
 The ten focused e37658 attempts all failed compilation with producer 2b831559;
 typed lexer receivers still reported CoreLexer methods, text byte_at and HashMap

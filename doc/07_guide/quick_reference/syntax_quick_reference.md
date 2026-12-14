@@ -377,6 +377,10 @@ print "{count:?}"                   # non-Optional: same as {count}
 interpolations: they stay literal text with warning W-STR-BRACE-001. Use
 `{{`/`}}` for literal braces. The Rust bootstrap seed does not accept `:?`
 yet and still prints a typed `T?` in the Option form.
+A `{{`/`}}` escape in a plain `"..."` literal still works but now warns
+W-STR-BRACE-002 (warning only, once per literal, with line/column): for literal
+brace payloads such as JSON or CSS, prefer `r"..."` or `"""..."""`, where braces
+are never collapsed.
 
 ### Raw Strings (No Interpolation)
 
@@ -800,6 +804,33 @@ val city = user?.address?.city ?? "N/A"
 val display = user?.profile?.display_name ?? user?.name ?? "Anonymous"
 ```
 
+### Optional Equality — `T? == T` Is a Type Error (2026-12-09)
+
+An Optional is not its payload. Comparing a `T?` value with a bare `T`, with
+`==` / `!=` or the `to_equal` / `to_be` / `to_not_equal` matchers, is a
+compile-time type error (E1003). This is the owner decision of 2026-12-09.
+
+```text
+fn port() -> i64?: Some(80)
+
+port() == 80                  # error[E1003]: cannot compare an optional `i64?` with a bare `i64`
+port() == Some(80)            # ok: Optional vs Optional
+port() == None                # ok
+(port() ?? -1) == 80          # ok: unwrapped first
+port().is_some()              # ok: presence
+
+expect(port()).to_equal(80)        # error[E1003]
+expect(port()).to_equal(Some(80))  # ok
+expect(port() ?? -1).to_equal(80)  # ok
+```
+
+**Carve-out: `.?` comparisons.** `x.? == true` / `x.? == false` (and a local
+bound directly to `x.?`) keep the 2026-11-09 nil-safe meaning: an absent `x`
+is never equal to either literal. See the next section. The other side must
+be a bool: `x.? == 3`, `x.? == name` (`name: text`) and
+`expect(x.?).to_equal(3)` are E1003 too, because `.?` on a `T?` passes the
+Optional through.
+
 ### Existence Check (`.?`) — Returns `T?`
 
 The `.?` operator checks if a value is **present** (not None AND not empty).
@@ -1016,8 +1047,14 @@ code use `ch.char_code_at(0)`, not `ch.to_int()`.
 
 ```text
 # Short form
+val zero = \: 7
 val double = \x: x * 2
 val add = \a, b: a + b
+
+# Parenthesized parameter list (accepted by both seed and pure-Simple parsers)
+val zero_paren = \(): 7
+val single_paren = \(frame): frame
+val pair_paren = \(a, b): a + b
 
 # With type annotations
 val parse = \s: text: s.to_int() ?? 0   # text.to_int() is i64?
@@ -1027,6 +1064,10 @@ val process = \x:
     val result = compute(x)
     result * 2
 ```
+
+`\(): expr` and `\: expr` both declare a zero-parameter lambda. Each captures
+the outer locals referenced by its body. The Rust bootstrap seed also accepts
+`\ *: expr` to request capture of all outer locals.
 
 ### Trailing Lambda
 
@@ -1162,6 +1203,23 @@ match point:
         print "on y-axis at {y}"
     case (x, y):
         print "at ({x}, {y})"
+
+# Mutable bindings inside constructor and tuple patterns (`match`, `if val`, `while val`)
+match opt:
+    case Some(mut x):
+        x = x + 1
+    case None:
+        pass
+
+if val Ok(mut stream) = listener.accept():
+    stream.close()
+
+while val Some(mut item) = queue.pop():
+    item.process()
+
+match pair:
+    case Pair(mut a, b):
+        a = a + b
 
 # Struct destructuring
 match person:

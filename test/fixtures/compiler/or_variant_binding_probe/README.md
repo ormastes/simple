@@ -18,3 +18,12 @@ Source base: `a487584ced2f4000fdc9c7ce7be1b441fa6150a5`. Fixtures are frozen as 
 | `binding_name_collision` | Bare `Deref` against an `i64` subject, checks binding-name collision handling | Intended observation is `17\n`; actual acceptance/output or diagnostic is recorded without presupposing behavior |
 
 If a positive mixed-arm case fails before execution, record the actual diagnostic; the target first-loss signature is `or-pattern alternatives must bind the same variables`. Do not classify failures as compiler regressions unless the direct control establishes the same bare pattern is accepted. The existing six-case validation already covers genuine `x`/`y` or-pattern binding mismatch rejection. No probe has been compiled or run.
+
+## Release 1.0.0 prescan regression
+
+`prescan_symbolkind` extends the original frozen matrix. It uses the field and
+optional unwrap from `declaration_providers_v1.spl` with an imported symbol
+record reduced to the two fields this branch reads. A second enum declares the
+same unit names at different ordinals. Only the class and struct cases should
+return layout names. The function, field, enum and absent cases each print
+`none`. The system spec checks exact native stdout, stderr and exit status.

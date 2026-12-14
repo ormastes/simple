@@ -10,7 +10,7 @@ fn check_limits(limits: IsaLimits) -> Result<(), RegistryError>:
     Ok(())
 
 fn check_text(value: text, path: text, empty: bool, limits: IsaLimits) -> Result<(), RegistryError>:
-    if value.len() > limits.max_text_bytes:
+    if value.byte_len() > limits.max_text_bytes:
         return Err(problem("text_limit", path))
     if not empty and value == "":
         return Err(problem("invalid_text", path))
@@ -18,18 +18,20 @@ fn check_text(value: text, path: text, empty: bool, limits: IsaLimits) -> Result
 
 fn check_id(value: text, path: text, limits: IsaLimits) -> Result<(), RegistryError>:
     check_text(value, path, false, limits)?
-    val alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
-    for i in 0..value.len():
-        if not alphabet.contains(value.substring(i, i + 1)):
+    for i in 0..value.byte_len():
+        val b = value.byte_at(i)
+        val ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 46 or b == 95 or b == 58 or b == 45
+        if not ok:
             return Err(problem("invalid_text", path))
     Ok(())
 
 fn check_digest(value: text, path: text, limits: IsaLimits) -> Result<(), RegistryError>:
     check_text(value, path, false, limits)?
-    if value.len() != 64:
+    if value.byte_len() != 64:
         return Err(problem("invalid_digest", path))
-    for i in 0..value.len():
-        if not "0123456789abcdef".contains(value.substring(i, i + 1)):
+    for i in 0..value.byte_len():
+        val b = value.byte_at(i)
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)):
             return Err(problem("invalid_digest", path))
     Ok(())
 
@@ -114,34 +116,48 @@ class RegistryReader:
     limits: IsaLimits
 
     fn peek() -> text:
-        if self.offset >= self.source.len():
+        val s_bytes = self.source.byte_len()
+        if self.offset >= s_bytes:
             return ""
-        self.source.substring(self.offset, self.offset + 1)
+        val b = self.source.byte_at(self.offset)
+        val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+        val end_pos = if self.offset + cw <= s_bytes: self.offset + cw else: s_bytes
+        self.source.substring(self.offset, end_pos)
 
     me whitespace():
-        while self.offset < self.source.len() and [" ", "\t", "\r", "\n"].contains(self.peek()):
+        val s_bytes = self.source.byte_len()
+        while self.offset < s_bytes:
+            val b = self.source.byte_at(self.offset)
+            if b != 32 and b != 9 and b != 13 and b != 10:
+                break
             self.offset = self.offset + 1
 
     me token(expected: text, path: text) -> Result<(), RegistryError>:
         self.whitespace()
-        if expected.len() > self.source.len() - self.offset:
+        val exp_bytes = expected.byte_len()
+        if exp_bytes > self.source.byte_len() - self.offset:
             return Err(problem("syntax", path))
-        if self.source.substring(self.offset, self.offset + expected.len()) != expected:
+        if self.source.substring(self.offset, self.offset + exp_bytes) != expected:
             return Err(problem("syntax", path))
-        self.offset = self.offset + expected.len()
+        self.offset = self.offset + exp_bytes
         Ok(())
 
     me field_gap(path: text) -> Result<(), RegistryError>:
-        if self.peek() != ")" and not [" ", "\t", "\r", "\n"].contains(self.peek()):
+        if self.offset >= self.source.byte_len():
+            return Err(problem("syntax", path))
+        val b = self.source.byte_at(self.offset)
+        if b != 41 and b != 32 and b != 9 and b != 13 and b != 10:
             return Err(problem("syntax", path))
         Ok(())
 
     me word(path: text) -> Result<text, RegistryError>:
         self.whitespace()
+        val s_bytes = self.source.byte_len()
         val start = self.offset
-        while self.offset < self.source.len():
-            val ch = self.peek()
-            if not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(ch):
+        while self.offset < s_bytes:
+            val b = self.source.byte_at(self.offset)
+            val ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+            if not ok:
                 break
             if self.offset - start >= self.limits.max_text_bytes:
                 return Err(problem("text_limit", path))
@@ -152,35 +168,58 @@ class RegistryReader:
 
     me string(path: text) -> Result<text, RegistryError>:
         self.whitespace()
-        if self.peek() != "\"":
+        val s_bytes = self.source.byte_len()
+        if self.offset >= s_bytes or self.source.byte_at(self.offset) != 34:
             return Err(problem("field_type", path))
         self.offset = self.offset + 1
         var parts: [text] = []
         var decoded_bytes: i64 = 0
-        while self.offset < self.source.len():
-            var ch = self.peek()
-            self.offset = self.offset + 1
-            if ch == "\"":
-                return Ok(parts.join(""))
-            if ch == "\\":
-                if self.offset >= self.source.len():
-                    return Err(problem("syntax", path))
-                ch = self.peek()
+        var seg_start = self.offset
+        while self.offset < s_bytes:
+            val b = self.source.byte_at(self.offset)
+            if b == 34:
+                if self.offset > seg_start:
+                    val seg_len = self.offset - seg_start
+                    if seg_len > self.limits.max_text_bytes - decoded_bytes:
+                        return Err(problem("text_limit", path))
+                    decoded_bytes = decoded_bytes + seg_len
+                    parts.push(self.source.substring(seg_start, self.offset))
                 self.offset = self.offset + 1
-                match ch:
-                    "n": ch = "\n"
-                    "r": ch = "\r"
-                    "t": ch = "\t"
-                    "\"": ch = "\""
-                    "\\": ch = "\\"
-                    _: return Err(problem("syntax", path))
-            else:
-                if ch.byte_at(0) < 32 or ch.byte_at(0) == 127:
+                return Ok(parts.join(""))
+            if b == 92:
+                if self.offset > seg_start:
+                    val seg_len = self.offset - seg_start
+                    if seg_len > self.limits.max_text_bytes - decoded_bytes:
+                        return Err(problem("text_limit", path))
+                    decoded_bytes = decoded_bytes + seg_len
+                    parts.push(self.source.substring(seg_start, self.offset))
+                self.offset = self.offset + 1
+                if self.offset >= s_bytes:
                     return Err(problem("syntax", path))
-            if ch.len() > self.limits.max_text_bytes - decoded_bytes:
+                val esc_b = self.source.byte_at(self.offset)
+                self.offset = self.offset + 1
+                var decoded = ""
+                match esc_b:
+                    110: decoded = "\n"
+                    114: decoded = "\r"
+                    116: decoded = "\t"
+                    34: decoded = "\""
+                    92: decoded = "\\"
+                    _: return Err(problem("syntax", path))
+                if 1 > self.limits.max_text_bytes - decoded_bytes:
+                    return Err(problem("text_limit", path))
+                decoded_bytes = decoded_bytes + 1
+                parts.push(decoded)
+                seg_start = self.offset
+                continue
+            if b < 32 or b == 127:
+                return Err(problem("syntax", path))
+            val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+            if self.offset + cw > s_bytes:
+                return Err(problem("syntax", path))
+            if (self.offset + cw - seg_start) > self.limits.max_text_bytes - decoded_bytes:
                 return Err(problem("text_limit", path))
-            decoded_bytes = decoded_bytes + ch.len()
-            parts.push(ch)
+            self.offset = self.offset + cw
         Err(problem("syntax", path))
 
     me strings(path: text) -> Result<[text], RegistryError>:
@@ -297,7 +336,7 @@ class RegistryReader:
                 fields[key] = self.string(key)?
             self.field_gap("registry")?
         self.whitespace()
-        if self.offset != self.source.len():
+        if self.offset != self.source.byte_len():
             return Err(problem("syntax", "registry"))
         for key in names:
             if not seen.contains_key(key):
@@ -306,7 +345,7 @@ class RegistryReader:
 
 pub fn parse_registry(source: text, authority: IsaAuthority, limits: IsaLimits) -> Result<IsaRegistry, RegistryError>:
     check_limits(limits)?
-    if source.len() > limits.max_source_bytes:
+    if source.byte_len() > limits.max_source_bytes:
         return Err(problem("source_limit", "registry"))
     var reader = RegistryReader(source: source, offset: 0, limits: limits)
     val registry = reader.registry()?

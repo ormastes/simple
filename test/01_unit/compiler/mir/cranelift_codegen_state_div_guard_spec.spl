@@ -1,0 +1,66 @@
+# @cover src/compiler/70.backend/codegen.spl
+"""
+# Signed divide guard in the Cranelift codegen state
+
+`CraneliftCodegenState` emitted a bare `sdiv`/`srem`, so `MIN / -1` trapped in
+native code. The guard must be built at the operand width: a guard constant of
+another width is rejected by the Cranelift verifier, so each width is built,
+verified, and executed here.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.sffi.codegen.*
+use compiler.backend.codegen.{CraneliftCodegenState, CraneliftTarget, CodegenMode}
+use compiler.backend.codegen.{CL_TYPE_I8, CL_TYPE_I16, CL_TYPE_I32, CL_TYPE_I64, CL_CC_PLATFORM}
+use compiler.mir.mir_instructions.{MirBinOp}
+
+# @step: JIT a no-argument function returning lhs op rhs at one width and call it
+fn run_signed(width: i64, op: MirBinOp, lhs: i64, rhs: i64) -> i64:
+    # A JIT module is refused for a non-host architecture, so take the one that opens.
+    var state = CraneliftCodegenState.new(CraneliftTarget.X86_64, CodegenMode.Jit)
+    if not state.init_module("div_guard"):
+        state = CraneliftCodegenState.new(CraneliftTarget.Aarch64, CodegenMode.Jit)
+        if not state.init_module("div_guard"):
+            return -999
+    val sig = cranelift_new_signature(CL_CC_PLATFORM)
+    cranelift_sig_set_return(sig, width)
+    state.current_ctx = cranelift_begin_function(state.module_handle, "f", sig)
+    val entry = cranelift_create_block(state.current_ctx)
+    cranelift_switch_to_block(state.current_ctx, entry)
+    val a = cranelift_iconst(state.current_ctx, width, lhs)
+    val b = cranelift_iconst(state.current_ctx, width, rhs)
+    val result = state.compile_cranelift_binop(op, a, b, false, false)
+    cranelift_return(state.current_ctx, result)
+    cranelift_seal_all_blocks(state.current_ctx)
+    val func_id = cranelift_end_function(state.current_ctx)
+    if not cranelift_define_function(state.module_handle, func_id, state.current_ctx):
+        return -998
+    if not state.finalize_module():
+        return -997
+    cranelift_call_function_ptr(cranelift_get_function_ptr(state.module_handle, "f"), 0, 0)
+
+describe "Cranelift codegen state signed divide":
+    it "wraps the I8 minimum divided by -1":
+        step("JIT a no-argument function returning lhs op rhs at one width and call it")
+        expect(run_signed(CL_TYPE_I8, MirBinOp.Div, -128, -1) & 255).to_equal(128)
+        expect(run_signed(CL_TYPE_I8, MirBinOp.Rem, -128, -1) & 255).to_equal(0)
+
+    it "wraps the I16 minimum divided by -1":
+        expect(run_signed(CL_TYPE_I16, MirBinOp.Div, -32768, -1) & 65535).to_equal(32768)
+        expect(run_signed(CL_TYPE_I16, MirBinOp.Rem, -32768, -1) & 65535).to_equal(0)
+
+    it "wraps the I32 minimum divided by -1":
+        expect(run_signed(CL_TYPE_I32, MirBinOp.Div, -2147483648, -1) & 4294967295).to_equal(2147483648)
+        expect(run_signed(CL_TYPE_I32, MirBinOp.Rem, -2147483648, -1) & 4294967295).to_equal(0)
+
+    it "wraps the I64 minimum divided by -1":
+        val min64 = -9223372036854775807 - 1
+        expect(run_signed(CL_TYPE_I64, MirBinOp.Div, min64, -1)).to_equal(min64)
+        expect(run_signed(CL_TYPE_I64, MirBinOp.Rem, min64, -1)).to_equal(0)
+
+    it "still divides normally at every width":
+        expect(run_signed(CL_TYPE_I8, MirBinOp.Div, 7, 2) & 255).to_equal(3)
+        expect(run_signed(CL_TYPE_I16, MirBinOp.Rem, 7, 2) & 65535).to_equal(1)
+        expect(run_signed(CL_TYPE_I32, MirBinOp.Div, 8, -1) & 4294967295).to_equal(4294967288)
+        expect(run_signed(CL_TYPE_I64, MirBinOp.Div, -9, 2)).to_equal(-4)

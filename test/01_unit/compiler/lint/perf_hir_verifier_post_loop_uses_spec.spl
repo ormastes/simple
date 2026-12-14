@@ -1,0 +1,57 @@
+"""
+# Builder uses after the loop, as the lint-time lowering shapes them
+
+Reproducer and prevention for part A of
+doc/08_tracking/bug/perf_lint_verifier_post_loop_misses_and_c10_accumulator_gap_2026-11-28.md:
+the verifier behind the perf map rewrite did not see the builder inside an
+`if` arm (`IfChain`), an index store, an assignment from the builder, or a
+lambda body, and did not bind locals declared inside an `if` arm.
+"""
+
+use std.spec.*
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirModule}
+use compiler.tools.lint.rules.perf_hir_lint_verifier_v1.{
+    HirFnPerfContextV1, build_hir_fn_perf_context_v1,
+    fn_ctx_has_linear_seq_binding_v1, verify_hir_builder_in_block_v1
+}
+
+fn context_of(source: text) -> HirFnPerfContextV1:
+    var lowering = HirLowering.new()
+    val module = lowering.lower_module(parse_and_build_module(source, "post_loop"))
+    for f in module.functions.values():
+        if f.name == "f":
+            return build_hir_fn_perf_context_v1(module, f, false)
+    fail("function f was not lowered")
+
+fn mutated_after(after: [text]) -> bool:
+    var lines = ["fn f(items: [i64], flag: bool) -> [i64]:", "    var other: [i64] = []",
+        "    var out: [i64] = []", "    for x in items:", "        out.push(x)"]
+    for line in after:
+        lines.push("    " + line)
+    lines.push("    other")
+    lines.push("")
+    val source = lines.join("\n")
+    val ctx = context_of(source)
+    verify_hir_builder_in_block_v1(ctx.function.body, ctx, "out", "x", "items", 4).unwrap().post_or_other_mutation
+
+describe "builder uses after the loop":
+    it "reports a mutation inside if, elif and else arms":
+        expect(mutated_after(["if flag:", "    out.push(1)"])).to_equal(true)
+        expect(mutated_after(["if flag:", "    other.push(1)", "elif flag:", "    out.push(1)"])).to_equal(true)
+        expect(mutated_after(["if flag:", "    other.push(1)", "else:", "    out.push(1)"])).to_equal(true)
+
+    it "reports an index store into the builder":
+        expect(mutated_after(["out[0] = 9"])).to_equal(true)
+
+    it "reports an assignment that takes the builder":
+        expect(mutated_after(["other = out"])).to_equal(true)
+
+    it "reports a builder used inside a lambda body":
+        expect(mutated_after(["val drop = \\: out.pop()", "drop()"])).to_equal(true)
+
+    it "binds a local declared inside an if arm":
+        val ctx = context_of("fn f(flag: bool) -> i64:\n    if flag:\n        val inner: [i64] = []\n        return inner.len()\n    0\n")
+        expect(fn_ctx_has_linear_seq_binding_v1(Some(ctx), "inner")).to_equal(true)

@@ -1,0 +1,401 @@
+# reason: traceability reports, lint rule codes, and honest coverage denominators expose integer counters and flags
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Unified 8-State Verification Rollup, 11-Edge Conceptual Interface Graph,
+# IFTR001..IFTR010 Evaluator, and Scoped Suppression Validator (`std-structural`, L4).
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.structural.cid_types_v1.{
+    CidBundleV1, cid_find_concept_v1, cid_concept_exempts_surface_v1
+}
+use std.common.structural.cid_help_catalog_v1.{
+    HelpCatalogV1, CidVerificationReceiptV1, help_catalog_find_topic_v1
+}
+
+pub enum CidVerificationStateV1:
+    LinkedOnly
+    Planned
+    NeverRun
+    Pending
+    Skipped
+    Stale
+    Failed
+    Verified
+
+pub enum CidTraceEdgeKindV1:
+    DefinedBy
+    Implements
+    Exposes
+    MapsTo
+    Reads
+    Writes
+    DocumentedBy
+    TestedBy
+    GeneratedFrom
+    VerifiedBy
+    Requires
+
+pub struct CidTraceSuppressionV1:
+    rule: text
+    subject: text
+    edge: text
+    target: text
+    reason: text
+    issue: text
+    owner: text
+    until_date: text
+    source_loc: text
+
+pub struct CidTraceDiagnosticV1:
+    code: text
+    rule_name: text
+    subject: text
+    missing_edge: text
+    target: text
+    message: text
+    source_loc: text
+    suppressed: bool
+    suppression_reason: text
+
+pub struct CidTraceReportV1:
+    namespace: text
+    rollup_state: CidVerificationStateV1
+    verified_count: i64
+    unverified_count: i64
+    not_applicable_count: i64
+    suppressed_count: i64
+    structural_error_count: i64
+    diagnostics: [CidTraceDiagnosticV1]
+
+pub fn cid_verification_state_name_v1(state: CidVerificationStateV1) -> text:
+    match state:
+        case CidVerificationStateV1.LinkedOnly: "linked_only"
+        case CidVerificationStateV1.Planned: "planned"
+        case CidVerificationStateV1.NeverRun: "never_run"
+        case CidVerificationStateV1.Pending: "pending"
+        case CidVerificationStateV1.Skipped: "skipped"
+        case CidVerificationStateV1.Stale: "stale"
+        case CidVerificationStateV1.Failed: "failed"
+        case CidVerificationStateV1.Verified: "verified"
+
+pub fn cid_rollup_state_names_v1(state_names: [text]) -> CidVerificationStateV1:
+    if state_names.len() == 0:
+        return CidVerificationStateV1.NeverRun
+    var has_failed = false
+    var has_stale = false
+    var has_planned = false
+    var has_never_run = false
+    var has_pending = false
+    var has_skipped = false
+    var has_linked = false
+    for name in state_names:
+        if name == "failed":
+            has_failed = true
+        elif name == "stale":
+            has_stale = true
+        elif name == "planned":
+            has_planned = true
+        elif name == "never_run":
+            has_never_run = true
+        elif name == "pending":
+            has_pending = true
+        elif name == "skipped":
+            has_skipped = true
+        elif name == "linked_only":
+            has_linked = true
+    if has_failed: return CidVerificationStateV1.Failed
+    if has_stale: return CidVerificationStateV1.Stale
+    if has_planned: return CidVerificationStateV1.Planned
+    if has_never_run: return CidVerificationStateV1.NeverRun
+    if has_pending: return CidVerificationStateV1.Pending
+    if has_skipped: return CidVerificationStateV1.Skipped
+    if has_linked: return CidVerificationStateV1.LinkedOnly
+    CidVerificationStateV1.Verified
+
+pub fn cid_rollup_verification_states_v1(states: [CidVerificationStateV1]) -> CidVerificationStateV1:
+    var names: [text] = []
+    for st in states:
+        names.push(cid_verification_state_name_v1(st))
+    cid_rollup_state_names_v1(names)
+
+pub fn cid_iftr_rule_name_v1(code: text) -> text:
+    if code == "IFTR001": return "interface_missing_concept"
+    if code == "IFTR002": return "interface_dangling_link"
+    if code == "IFTR003": return "interface_missing_help"
+    if code == "IFTR004": return "interface_missing_scenario"
+    if code == "IFTR005": return "interface_stale_artifact"
+    if code == "IFTR006": return "interface_orphan_topic"
+    if code == "IFTR007": return "interface_unverified_claim"
+    if code == "IFTR008": return "interface_mapping_drift"
+    if code == "IFTR009": return "interface_missing_binding"
+    if code == "IFTR010": return "interface_invalid_suppression"
+    "unknown"
+
+fn _extract_kv_token(text_line: text, key: text) -> text:
+    val needle = key + "="
+    val at = text_line.index_of(needle)
+    if at < 0:
+        return ""
+    val rest = text_line.substring(at + needle.byte_len(), text_line.byte_len())
+    if rest.starts_with("\""):
+        val inner = rest.substring(1, rest.byte_len())
+        val close = inner.index_of("\"")
+        if close >= 0:
+            return inner.substring(0, close)
+    var end_i: i64 = 0
+    while end_i < rest.byte_len():
+        val b = rest.byte_at(end_i)
+        if b == 32 or b == 9 or b == 41:
+            break
+        end_i = end_i + 1
+    rest.substring(0, end_i)
+
+pub fn cid_parse_allow_line_v1(line: text, source_loc: text) -> CidTraceSuppressionV1?:
+    val trimmed = line.trim()
+    val has_attr = trimmed.starts_with("@allow(") or trimmed.starts_with("# @allow(")
+    if not has_attr:
+        return None
+    val open_at = trimmed.index_of("(")
+    val close_at = trimmed.index_of(")")
+    if open_at < 0 or close_at <= open_at:
+        return None
+    val rule_raw = trimmed.substring(open_at + 1, close_at).trim()
+    val rule_name = if rule_raw.starts_with("IFTR"): cid_iftr_rule_name_v1(rule_raw) else: rule_raw
+    if not rule_name.starts_with("interface_"):
+        return None
+    val tail = trimmed.substring(close_at + 1, trimmed.byte_len())
+    var reason = _extract_kv_token(tail, "reason")
+    if reason == "":
+        val r_at = tail.index_of("# reason:")
+        if r_at >= 0:
+            reason = tail.substring(r_at + 9, tail.byte_len()).trim()
+    Some(CidTraceSuppressionV1(
+        rule: rule_name,
+        subject: _extract_kv_token(tail, "subject"),
+        edge: _extract_kv_token(tail, "edge"),
+        target: _extract_kv_token(tail, "target"),
+        reason: reason,
+        issue: _extract_kv_token(tail, "issue"),
+        owner: _extract_kv_token(tail, "owner"),
+        until_date: _extract_kv_token(tail, "until"),
+        source_loc: source_loc
+    ))
+
+fn _is_suppression_valid(sup: CidTraceSuppressionV1, current_date: text) -> (bool, text):
+    if sup.subject == "" or sup.subject == "*":
+        return (false, "wildcard or missing subject is forbidden")
+    if sup.reason == "":
+        return (false, "suppression missing mandatory reason")
+    if sup.owner == "":
+        return (false, "suppression missing owner")
+    if sup.until_date != "" and current_date != "" and sup.until_date < current_date:
+        return (false, "suppression expired on " + sup.until_date)
+    (true, "")
+
+fn _find_matching_suppression(
+    suppressions: [CidTraceSuppressionV1],
+    rule_name: text,
+    subject: text,
+    edge: text,
+    target: text,
+    current_date: text
+) -> CidTraceSuppressionV1?:
+    for sup in suppressions:
+        val rule_ok = sup.rule == rule_name or cid_iftr_rule_name_v1(sup.rule) == rule_name
+        val subj_ok = sup.subject == subject
+        val edge_ok = sup.edge == "" or sup.edge == edge
+        val tgt_ok = sup.target == "" or sup.target == target
+        if rule_ok and subj_ok and edge_ok and tgt_ok:
+            val (ok, _) = _is_suppression_valid(sup, current_date)
+            if ok:
+                return Some(sup)
+    None
+
+pub fn cid_evaluate_traceability_v1(
+    bundle: CidBundleV1,
+    catalog: HelpCatalogV1,
+    receipts: [CidVerificationReceiptV1],
+    suppressions: [CidTraceSuppressionV1],
+    current_date: text,
+    structural_error_count: i64
+) -> CidTraceReportV1:
+    var diags: [CidTraceDiagnosticV1] = []
+    var matched_sup_keys: [text] = []
+    var state_names: [text] = []
+    var verified_count: i64 = 0
+    var unverified_count: i64 = 0
+    var not_applicable_count: i64 = 0
+    var suppressed_count: i64 = 0
+
+    for c in bundle.cid.concepts:
+        not_applicable_count = not_applicable_count + c.not_applicable.len()
+        for cl in c.cli_links:
+            var found = false
+            for ci in bundle.cli.items:
+                if ci.id == cl:
+                    found = true
+            if not found:
+                val rule = "interface_dangling_link"
+                match _find_matching_suppression(suppressions, rule, c.id, "exposes", "cli", current_date):
+                    case Some(s):
+                        matched_sup_keys.push(s.rule + ":" + s.subject)
+                        suppressed_count = suppressed_count + 1
+                        diags.push(CidTraceDiagnosticV1(code: "IFTR002", rule_name: rule, subject: c.id, missing_edge: "exposes", target: cl, message: "Dangling CLI link", source_loc: bundle.cid.namespace, suppressed: true, suppression_reason: s.reason))
+                    case None:
+                        unverified_count = unverified_count + 1
+                        state_names.push("failed")
+                        diags.push(CidTraceDiagnosticV1(code: "IFTR002", rule_name: rule, subject: c.id, missing_edge: "exposes", target: cl, message: "Dangling CLI link '" + cl + "'", source_loc: bundle.cid.namespace, suppressed: false, suppression_reason: ""))
+        if c.cli_links.len() == 0 and c.ui_links.len() == 0 and c.config_links.len() == 0 and cid_concept_exempts_surface_v1(c, "cli") == "" and cid_concept_exempts_surface_v1(c, "ui") == "" and cid_concept_exempts_surface_v1(c, "config") == "":
+            val rule = "interface_missing_binding"
+            match _find_matching_suppression(suppressions, rule, c.id, "exposes", "", current_date):
+                case Some(s):
+                    matched_sup_keys.push(s.rule + ":" + s.subject)
+                    suppressed_count = suppressed_count + 1
+                    diags.push(CidTraceDiagnosticV1(code: "IFTR009", rule_name: rule, subject: c.id, missing_edge: "exposes", target: "", message: "Concept lacks surface binding", source_loc: bundle.cid.namespace, suppressed: true, suppression_reason: s.reason))
+                case None:
+                    unverified_count = unverified_count + 1
+                    state_names.push("linked_only")
+                    diags.push(CidTraceDiagnosticV1(code: "IFTR009", rule_name: rule, subject: c.id, missing_edge: "exposes", target: "", message: "Concept lacks any surface binding or not_applicable reason", source_loc: bundle.cid.namespace, suppressed: false, suppression_reason: ""))
+
+    # Evaluate every concrete CLI, UI, and Config item.
+    for ci in bundle.cli.items:
+        if ci.concept_id == "":
+            val rule = "interface_missing_concept"
+            unverified_count = unverified_count + 1
+            state_names.push("linked_only")
+            diags.push(CidTraceDiagnosticV1(code: "IFTR001", rule_name: rule, subject: ci.id, missing_edge: "defined_by", target: "cli", message: "CLI item lacks concept link", source_loc: "cli.interface.sdn", suppressed: false, suppression_reason: ""))
+        if ci.help_spec == "":
+            val rule = "interface_missing_help"
+            unverified_count = unverified_count + 1
+            state_names.push("linked_only")
+            diags.push(CidTraceDiagnosticV1(code: "IFTR003", rule_name: rule, subject: ci.id, missing_edge: "documented_by", target: "cli", message: "CLI item lacks help SSpec link", source_loc: "cli.interface.sdn", suppressed: false, suppression_reason: ""))
+        else:
+            match help_catalog_find_topic_v1(catalog, ci.help_spec):
+                case None:
+                    unverified_count = unverified_count + 1
+                    state_names.push("planned")
+                    diags.push(CidTraceDiagnosticV1(code: "IFTR004", rule_name: "interface_missing_scenario", subject: ci.id, missing_edge: "tested_by", target: "cli", message: "No executable help scenario for " + ci.help_spec, source_loc: "cli.interface.sdn", suppressed: false, suppression_reason: ""))
+                case Some(t):
+                    if t.verified_any_target:
+                        verified_count = verified_count + 1
+                        state_names.push("verified")
+                    else:
+                        unverified_count = unverified_count + 1
+                        state_names.push("stale")
+                        diags.push(CidTraceDiagnosticV1(code: "IFTR007", rule_name: "interface_unverified_claim", subject: ci.help_spec, missing_edge: "verified_by", target: "cli", message: "Target CLI receipt missing or stale", source_loc: "cli.interface.sdn", suppressed: false, suppression_reason: ""))
+
+    for ui in bundle.ui.items:
+        if ui.concept_id == "":
+            unverified_count = unverified_count + 1
+            state_names.push("linked_only")
+            diags.push(CidTraceDiagnosticV1(code: "IFTR001", rule_name: "interface_missing_concept", subject: ui.id, missing_edge: "defined_by", target: "ui", message: "UI item lacks concept link", source_loc: "ui.interface.sdn", suppressed: false, suppression_reason: ""))
+        if ui.help_spec == "":
+            val rule = "interface_missing_help"
+            match _find_matching_suppression(suppressions, rule, ui.id, "documented_by", "ui", current_date):
+                case Some(s):
+                    matched_sup_keys.push(s.rule + ":" + s.subject)
+                    suppressed_count = suppressed_count + 1
+                    diags.push(CidTraceDiagnosticV1(code: "IFTR003", rule_name: rule, subject: ui.id, missing_edge: "documented_by", target: "ui", message: "Public UI action lacks help SSpec", source_loc: "ui.interface.sdn", suppressed: true, suppression_reason: s.reason))
+                case None:
+                    unverified_count = unverified_count + 1
+                    state_names.push("linked_only")
+                    diags.push(CidTraceDiagnosticV1(code: "IFTR003", rule_name: rule, subject: ui.id, missing_edge: "documented_by", target: "ui", message: "Public UI action lacks help SSpec", source_loc: "ui.interface.sdn", suppressed: false, suppression_reason: ""))
+        else:
+            match help_catalog_find_topic_v1(catalog, ui.help_spec):
+                case Some(t):
+                    for ts in t.target_statuses:
+                        if ts.status == "verified":
+                            verified_count = verified_count + 1
+                            state_names.push("verified")
+                        else:
+                            val rule = "interface_unverified_claim"
+                            match _find_matching_suppression(suppressions, rule, ui.help_spec, "verified_by", ts.target, current_date):
+                                case Some(s):
+                                    matched_sup_keys.push(s.rule + ":" + s.subject)
+                                    suppressed_count = suppressed_count + 1
+                                    diags.push(CidTraceDiagnosticV1(code: "IFTR007", rule_name: rule, subject: ui.help_spec, missing_edge: "verified_by", target: ts.target, message: "Target not verified", source_loc: "ui.interface.sdn", suppressed: true, suppression_reason: s.reason))
+                                case None:
+                                    unverified_count = unverified_count + 1
+                                    val st = if ts.status == "stale": "stale" elif ts.status == "skipped": "skipped" else: "planned"
+                                    state_names.push(st)
+                                    diags.push(CidTraceDiagnosticV1(code: "IFTR007", rule_name: rule, subject: ui.help_spec, missing_edge: "verified_by", target: ts.target, message: "Target '" + ts.target + "' status=" + ts.status, source_loc: "ui.interface.sdn", suppressed: false, suppression_reason: ""))
+                case None:
+                    unverified_count = unverified_count + 1
+                    state_names.push("planned")
+                    diags.push(CidTraceDiagnosticV1(code: "IFTR004", rule_name: "interface_missing_scenario", subject: ui.id, missing_edge: "tested_by", target: "ui", message: "Missing UI help scenario " + ui.help_spec, source_loc: "ui.interface.sdn", suppressed: false, suppression_reason: ""))
+
+    for g in bundle.config.groups:
+        for cfg in g.items:
+            if cfg.concept_id == "":
+                unverified_count = unverified_count + 1
+                diags.push(CidTraceDiagnosticV1(code: "IFTR001", rule_name: "interface_missing_concept", subject: cfg.id, missing_edge: "defined_by", target: "config", message: "Config item lacks concept link", source_loc: "config.schema.sdn", suppressed: false, suppression_reason: ""))
+            if cfg.help_spec == "":
+                unverified_count = unverified_count + 1
+                diags.push(CidTraceDiagnosticV1(code: "IFTR003", rule_name: "interface_missing_help", subject: cfg.id, missing_edge: "documented_by", target: "config", message: "Config item lacks help SSpec", source_loc: "config.schema.sdn", suppressed: false, suppression_reason: ""))
+            else:
+                match help_catalog_find_topic_v1(catalog, cfg.help_spec):
+                    case Some(t):
+                        if t.verified_any_target:
+                            verified_count = verified_count + 1
+                            state_names.push("verified")
+                        else:
+                            unverified_count = unverified_count + 1
+                            state_names.push("planned")
+                            diags.push(CidTraceDiagnosticV1(code: "IFTR007", rule_name: "interface_unverified_claim", subject: cfg.help_spec, missing_edge: "verified_by", target: "config", message: "Config help scenario unverified", source_loc: "config.schema.sdn", suppressed: false, suppression_reason: ""))
+                    case None:
+                        unverified_count = unverified_count + 1
+                        state_names.push("planned")
+                        diags.push(CidTraceDiagnosticV1(code: "IFTR004", rule_name: "interface_missing_scenario", subject: cfg.id, missing_edge: "tested_by", target: "config", message: "Missing config help scenario " + cfg.help_spec, source_loc: "config.schema.sdn", suppressed: false, suppression_reason: ""))
+
+    # Check orphan topics & stale artifact hashes in receipts.
+    for r in receipts:
+        if r.contract_sha256 != "" and r.contract_sha256 != catalog.contract_sha256:
+            unverified_count = unverified_count + 1
+            state_names.push("stale")
+            diags.push(CidTraceDiagnosticV1(code: "IFTR005", rule_name: "interface_stale_artifact", subject: r.topic_id, missing_edge: "generated_from", target: r.target, message: "Receipt contract hash mismatches live bundle", source_loc: r.spec_path, suppressed: false, suppression_reason: ""))
+
+    # Validate suppressions (IFTR010 on invalid, expired, wildcard, or unmatched).
+    for sup in suppressions:
+        val (valid_ok, why) = _is_suppression_valid(sup, current_date)
+        val key = sup.rule + ":" + sup.subject
+        if not valid_ok:
+            diags.push(CidTraceDiagnosticV1(code: "IFTR010", rule_name: "interface_invalid_suppression", subject: sup.subject, missing_edge: sup.edge, target: sup.target, message: why, source_loc: sup.source_loc, suppressed: false, suppression_reason: ""))
+        elif not matched_sup_keys.contains(key):
+            diags.push(CidTraceDiagnosticV1(code: "IFTR010", rule_name: "interface_invalid_suppression", subject: sup.subject, missing_edge: sup.edge, target: sup.target, message: "Unmatched suppression (no diagnostic triggered)", source_loc: sup.source_loc, suppressed: false, suppression_reason: ""))
+
+    CidTraceReportV1(
+        namespace: bundle.cid.namespace,
+        rollup_state: cid_rollup_state_names_v1(state_names),
+        verified_count: verified_count,
+        unverified_count: unverified_count,
+        not_applicable_count: not_applicable_count,
+        suppressed_count: suppressed_count,
+        structural_error_count: structural_error_count,
+        diagnostics: diags
+    )
+
+pub fn cid_encode_trace_report_sdn_v1(report: CidTraceReportV1) -> text:
+    var root: Dict<text, SdnValue> = {}
+    root["schema"] = SdnValue.String("simple.interface.trace-report/v1")
+    root["namespace"] = SdnValue.String(report.namespace)
+    root["rollup_state"] = SdnValue.String(cid_verification_state_name_v1(report.rollup_state))
+    root["verified_count"] = SdnValue.Int(report.verified_count)
+    root["unverified_count"] = SdnValue.Int(report.unverified_count)
+    root["not_applicable_count"] = SdnValue.Int(report.not_applicable_count)
+    root["suppressed_count"] = SdnValue.Int(report.suppressed_count)
+    root["structural_error_count"] = SdnValue.Int(report.structural_error_count)
+    var d_arr: [SdnValue] = []
+    for d in report.diagnostics:
+        var dd: Dict<text, SdnValue> = {}
+        dd["code"] = SdnValue.String(d.code)
+        dd["rule"] = SdnValue.String(d.rule_name)
+        dd["subject"] = SdnValue.String(d.subject)
+        dd["edge"] = SdnValue.String(d.missing_edge)
+        dd["target"] = SdnValue.String(d.target)
+        dd["message"] = SdnValue.String(d.message)
+        dd["suppressed"] = SdnValue.Bool(d.suppressed)
+        dd["suppression_reason"] = SdnValue.String(d.suppression_reason)
+        d_arr.push(SdnValue.Dict(dd))
+    root["diagnostics"] = SdnValue.Array(d_arr)
+    sdn_encode_canonical(SdnValue.Dict(root))

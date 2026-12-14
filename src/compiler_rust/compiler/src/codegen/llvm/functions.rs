@@ -17,6 +17,7 @@ use inkwell::InlineAsmDialect;
 
 mod calls;
 mod casts;
+pub(in crate::codegen::llvm) use casts::{float_receiver_owner, int_cast_method_target};
 mod collections;
 mod consts;
 mod memory;
@@ -52,10 +53,46 @@ fn unit_bits_to_type_id(bits: u8, signed: bool) -> Option<crate::hir::TypeId> {
 }
 
 #[cfg(feature = "llvm")]
-fn binop_result_type(op: crate::hir::BinOp, lhs_ty: Option<crate::hir::TypeId>) -> Option<crate::hir::TypeId> {
+/// Result type of a MIR `BinOp` for the vreg type map. HIR types a binop as its
+/// LEFT operand, so `k * 0.5` (int left, float right) came out I64 although
+/// `compile_binop` promotes that mix to a float op: the f64 result was then
+/// stored as bits in an i64 slot, and the next binop reloaded it and `sitofp`'d
+/// the bits (`w * s + 1.0` = 4609434218613702656.0). An arithmetic op whose
+/// left operand is an integer and right operand a float has the float type, the
+/// type `compile_binop`'s mixed arm produces.
+/// doc/08_tracking/bug/llvm_f64_to_int_returns_ieee_bits_2026-12-09.md
+fn binop_result_type(
+    op: crate::hir::BinOp,
+    lhs_ty: Option<crate::hir::TypeId>,
+    rhs_ty: Option<crate::hir::TypeId>,
+) -> Option<crate::hir::TypeId> {
     use crate::hir::{BinOp, TypeId};
 
+    let is_int = |ty: Option<TypeId>| {
+        matches!(
+            ty,
+            Some(
+                TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
+            )
+        )
+    };
     match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow
+            if is_int(lhs_ty) && matches!(rhs_ty, Some(TypeId::F32 | TypeId::F64)) =>
+        {
+            rhs_ty
+        }
+        // `compile_binop` widens an f32 x f64 pair to f64 (`fmix_ext_*`), so
+        // the result is F64 in either operand order, never the left's F32.
+        // BUG-NATIVE-F32-MIXED-ARITH-PRECISION-20261210.
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow
+            if matches!(
+                (lhs_ty, rhs_ty),
+                (Some(TypeId::F32), Some(TypeId::F64)) | (Some(TypeId::F64), Some(TypeId::F32))
+            ) =>
+        {
+            Some(TypeId::F64)
+        }
         BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => Some(TypeId::BOOL),
         BinOp::Is | BinOp::In | BinOp::NotIn => Some(TypeId::BOOL),
         BinOp::And | BinOp::Or | BinOp::AndSuspend | BinOp::OrSuspend => Some(TypeId::BOOL),
@@ -156,8 +193,10 @@ fn build_vreg_types(
                         types_map.insert(*dest, ty);
                     }
                 }
-                MirInst::BinOp { dest, op, left, .. } => {
-                    if let Some(ty) = binop_result_type(*op, types_map.get(left).copied()) {
+                MirInst::BinOp { dest, op, left, right } => {
+                    if let Some(ty) =
+                        binop_result_type(*op, types_map.get(left).copied(), types_map.get(right).copied())
+                    {
                         types_map.insert(*dest, ty);
                     }
                 }
@@ -195,6 +234,10 @@ fn build_vreg_types(
                     } else if target.name() == "rt_typed_f64_at" {
                         // Raw double from the packed `[f64]` accessor.
                         types_map.insert(*dest, TypeId::F64);
+                    } else if target.name() == "rt_struct_type_id" {
+                        // Raw i64 type id: the erased-receiver owner compares
+                        // must stay inline icmps, not rt_native_eq calls.
+                        types_map.insert(*dest, TypeId::I64);
                     }
                 }
                 MirInst::Call { dest: None, .. } => {}
@@ -234,12 +277,27 @@ fn build_vreg_types(
                         match dotted.rsplit('.').next() {
                             Some("to_float" | "to_f64") => { types_map.insert(*dest, TypeId::F64); }
                             Some("to_f32") => { types_map.insert(*dest, TypeId::F32); }
+                            Some("to_u64") => { types_map.insert(*dest, TypeId::U64); }
                             _ => {}
                         }
-                        if dotted.rsplit('.').next().is_some_and(|m| super::super::scalar_float_methods::is_native_unary(m) || super::super::scalar_float_methods::rt_math_unary(m).is_some() || super::super::scalar_float_methods::rt_math_binary(m).is_some()) {
+                        if dotted.rsplit('.').next().is_some_and(|m| {
+                            super::super::scalar_float_methods::is_native_unary(m)
+                                || super::super::scalar_float_methods::rt_math_unary(m).is_some()
+                        }) {
                             if let Some(ty @ (TypeId::F32 | TypeId::F64)) = types_map.get(receiver).copied() {
                                 types_map.insert(*dest, ty);
                             }
+                        }
+                    } else if args.len() == 1
+                        && dotted.rsplit('.').next().is_some_and(|m| {
+                            super::super::scalar_float_methods::rt_math_binary(m).is_some()
+                        })
+                    {
+                        // The receiver is separate from the single RHS. Keep the
+                        // result in a float slot so a typed store never converts
+                        // the runtime word's bits as a signed integer.
+                        if let Some(ty @ (TypeId::F32 | TypeId::F64)) = types_map.get(receiver).copied() {
+                            types_map.insert(*dest, ty);
                         }
                     }
                 }
@@ -269,10 +327,23 @@ fn build_vreg_types(
                 MirInst::UnitSaturate { dest, .. } => {
                     types_map.insert(*dest, TypeId::I64);
                 }
-                MirInst::BoxInt { dest, .. } | MirInst::UnboxInt { dest, .. } => {
+                MirInst::BoxInt { dest, .. } => {
+                    // BoxInt produces a tagged RuntimeValue, not a raw i64
+                    // (mirrors instr/body.rs), so erased-index / membership
+                    // boxing helpers and nested BoxInt never double-box it.
+                    types_map.insert(*dest, TypeId::ANY);
+                }
+                MirInst::UnboxInt { dest, .. } => {
                     types_map.insert(*dest, TypeId::I64);
                 }
-                MirInst::BoxFloat { dest, .. } | MirInst::UnboxFloat { dest, .. } => {
+                // BoxFloat produces a tagged RuntimeValue (a heap float box),
+                // exactly like BoxInt above. Typing it F64 spilled the box
+                // pointer as a `double`, and an ANY closure argument then
+                // boxed that "float" a second time (`conv_cast(-8.7)` = 0).
+                MirInst::BoxFloat { dest, .. } => {
+                    types_map.insert(*dest, TypeId::ANY);
+                }
+                MirInst::UnboxFloat { dest, .. } => {
                     types_map.insert(*dest, TypeId::F64);
                 }
                 _ => {}
@@ -424,42 +495,24 @@ impl LlvmBackend {
         let rv_type = self.runtime_int_type();
         let rv_width = rv_type.get_bit_width();
 
-        if rv_width == 64 {
-            let bits = if val.is_float_value() {
-                // f32 values (e.g. struct fields typed f32) must be widened
-                // first: bitcasting f32 straight to i64 is a size mismatch.
-                let f64_type = self.context_ref().f64_type();
-                let fv = val.into_float_value();
-                let fv = if fv.get_type() == f64_type {
-                    fv
-                } else {
-                    builder
-                        .build_float_ext(fv, f64_type, "box_fext")
-                        .map_err(|e| crate::error::factory::llvm_build_failed("float_ext", &e))?
-                };
-                builder
-                    .build_bit_cast(fv, rv_type, "f2i")
-                    .map_err(|e| crate::error::factory::llvm_build_failed("bitcast", &e))?
-                    .into_int_value()
-            } else {
-                self.coerce_value_to_type(val, Some(rv_type.into()), builder)?
-                    .into_int_value()
-            };
-            let three = rv_type.const_int(3, false);
-            let tag_float = rv_type.const_int(2, false);
-            let shifted = builder
-                .build_right_shift(bits, three, false, "ushr")
-                .map_err(|e| crate::error::factory::llvm_build_failed("ushr", &e))?;
-            let payload = builder
-                .build_left_shift(shifted, three, "shl")
-                .map_err(|e| crate::error::factory::llvm_build_failed("shl", &e))?;
-            return builder
-                .build_or(payload, tag_float, "box_float")
-                .map_err(|e| crate::error::factory::llvm_build_failed("or", &e));
-        }
-
+        // 64-bit RuntimeValue: heap-box through `rt_value_float`, like
+        // Cranelift's BoxFloat. The old inline `(bits >> 3) << 3 | TAG_FLOAT`
+        // zeroed the low 3 mantissa bits, so every float that crossed into a
+        // RuntimeValue (an interpolated `{x}`, a container element) lost
+        // precision: `0.1 + 0.2` printed 0.2999999999999998, `2 ** 0.5`
+        // 1.414213562373094. An integer word here is the f64's bits.
+        // doc/08_tracking/bug/llvm_integer_pow_returns_base_2026-12-09.md
         let f64_type = self.context_ref().f64_type();
         let f64_val = match val {
+            _ if rv_width == 64 && !val.is_float_value() => {
+                let bits = self
+                    .coerce_value_to_type(val, Some(rv_type.into()), builder)?
+                    .into_int_value();
+                builder
+                    .build_bit_cast(bits, f64_type, "box_bits")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("bitcast", &e))?
+                    .into_float_value()
+            }
             inkwell::values::BasicValueEnum::FloatValue(fv) if fv.get_type() == f64_type => fv,
             inkwell::values::BasicValueEnum::FloatValue(fv) => builder
                 .build_float_ext(fv, f64_type, "box_fext")
@@ -478,8 +531,6 @@ impl LlvmBackend {
             _ => f64_type.const_zero(),
         };
 
-        // Freestanding 32-bit RuntimeValue (`i32`) cannot inline-tag a 64-bit
-        // IEEE double; delegate to `rt_value_float` (`rt_box_float` never existed).
         let fn_type = rv_type.fn_type(&[f64_type.into()], false);
         let func = module
             .get_function("rt_value_float")
@@ -662,22 +713,9 @@ impl LlvmBackend {
         let int_val = self
             .coerce_value_to_type(val, Some(rv_type.into()), builder)?
             .into_int_value();
-        if rv_type.get_bit_width() == 64 {
-            let three = rv_type.const_int(3, false);
-            let shifted = builder
-                .build_right_shift(int_val, three, false, "ushr")
-                .map_err(|e| crate::error::factory::llvm_build_failed("ushr", &e))?;
-            let bits = builder
-                .build_left_shift(shifted, three, "shl")
-                .map_err(|e| crate::error::factory::llvm_build_failed("shl", &e))?;
-            return Ok(builder
-                .build_bit_cast(bits, f64_type, "i2f")
-                .map_err(|e| crate::error::factory::llvm_build_failed("bitcast", &e))?
-                .into_float_value());
-        }
-
-        // Freestanding 32-bit RuntimeValue (`i32`) delegates float untagging to
-        // `rt_value_as_float` (`rt_unbox_float` never existed).
+        // `rt_value_as_float` reads both the heap box `build_box_float_value`
+        // makes and a legacy inline TAG_FLOAT word, losslessly (Cranelift's
+        // UnboxFloat). `rt_unbox_float` never existed.
         let fn_type = f64_type.fn_type(&[rv_type.into()], false);
         let func = module
             .get_function("rt_value_as_float")
@@ -1018,9 +1056,16 @@ impl LlvmBackend {
                     }
                 }
             }
-            for (i, _param) in func.params.iter().enumerate() {
+            for (i, param) in func.params.iter().enumerate() {
                 let llvm_index = implicit_slots + i;
                 if let Some(llvm_param) = function.get_nth_param(llvm_index as u32) {
+                    // An `f32` parameter arrives as a 64-bit word holding the
+                    // f64-widened bits; its slots are read back as `float`.
+                    let llvm_param = if param.ty == TypeId::F32 {
+                        self.f32_word_to_float(llvm_param, builder)?
+                    } else {
+                        llvm_param
+                    };
                     if let Some(&alloca) = local_allocas.get(&llvm_index) {
                         builder
                             .build_store(alloca, llvm_param)
@@ -1058,6 +1103,22 @@ impl LlvmBackend {
                                 &"rt_closure_get_capture returned void",
                             )
                         })?;
+                        // An `f32` local is read back as `float`; its capture
+                        // word holds the f64-widened bits.
+                        let declared_slots = implicit_local_param_slots(func) + func.params.len();
+                        let local_ty = if *local_index >= declared_slots {
+                            func.locals.get(*local_index - declared_slots).map(|l| l.ty)
+                        } else {
+                            local_index
+                                .checked_sub(implicit_local_param_slots(func))
+                                .and_then(|i| func.params.get(i))
+                                .map(|p| p.ty)
+                        };
+                        let loaded = if local_ty == Some(TypeId::F32) {
+                            self.f32_word_to_float(loaded, builder)?
+                        } else {
+                            loaded
+                        };
                         builder
                             .build_store(alloca, loaded)
                             .map_err(|e| crate::error::factory::llvm_build_failed("store lambda capture", &e))?;
@@ -1169,9 +1230,14 @@ impl LlvmBackend {
                 for d in inst.defs() {
                     if let (Some(&alloca), Some(&val)) = (vreg_allocas.get(&d), vreg_map.get(&d)) {
                         let slot_type = self.native_slot_type(&vreg_types, &d);
-                        let slot_val = self
-                            .coerce_value_to_type(val, Some(slot_type), builder)
-                            .unwrap_or(val);
+                        // An `f32` vreg defined by a runtime word (a call
+                        // result) decodes the word's f64-widened bits.
+                        let slot_val = if vreg_types.get(&d) == Some(&TypeId::F32) {
+                            self.f32_word_to_float(val, builder).unwrap_or(val)
+                        } else {
+                            self.coerce_value_to_type(val, Some(slot_type), builder)
+                                .unwrap_or(val)
+                        };
                         let _ = builder.build_store(alloca, slot_val);
                     }
                 }
@@ -2089,29 +2155,59 @@ impl LlvmBackend {
             MirInst::OptionSome { dest, value } => {
                 let i64_t = self.runtime_int_type();
                 let i32_t = self.context_ref().i32_type();
-                let disc = {
-                    simple_runtime::value::hash_variant_discriminant("Some") as u32
+                let raw_val = self.get_vreg(value, vreg_map)?;
+                let result = if raw_val.is_float_value() {
+                    let f64_t = self.context_ref().f64_type();
+                    let fval = raw_val.into_float_value();
+                    let f64_val = if fval.get_type() != f64_t {
+                        builder
+                            .build_float_ext(fval, f64_t, "opt_fext")
+                            .map_err(|e| CompileError::Semantic(format!("option float ext: {e}")))?
+                    } else {
+                        fval
+                    };
+                    let pack_fn = module.get_function("rt_option_float_pack").unwrap_or_else(|| {
+                        let fn_type = i64_t.fn_type(&[i64_t.into(), i64_t.into(), f64_t.into()], false);
+                        module.add_function("rt_option_float_pack", fn_type, None)
+                    });
+                    builder
+                        .build_call(
+                            pack_fn,
+                            &[
+                                i64_t.const_zero().into(),
+                                i64_t.const_int(1, false).into(),
+                                f64_val.into(),
+                            ],
+                            "opt_some_f64",
+                        )
+                        .map_err(|e| CompileError::Semantic(format!("option some f64: {e}")))?
+                        .try_as_basic_value()
+                        .basic()
+                        .unwrap_or_else(|| i64_t.const_int(0, false).into())
+                } else {
+                    let disc = {
+                        simple_runtime::value::hash_variant_discriminant("Some") as u32
+                    };
+                    let rt_fn = module.get_function("rt_enum_new").unwrap_or_else(|| {
+                        let fn_type = i64_t.fn_type(&[i32_t.into(), i32_t.into(), i64_t.into()], false);
+                        module.add_function("rt_enum_new", fn_type, None)
+                    });
+                    let val = self.coerce_value_to_type(raw_val, Some(i64_t.into()), builder)?;
+                    builder
+                        .build_call(
+                            rt_fn,
+                            &[
+                                i32_t.const_int(1, false).into(),
+                                i32_t.const_int(disc as u64, false).into(),
+                                val.into(),
+                            ],
+                            "opt_some",
+                        )
+                        .map_err(|e| CompileError::Semantic(format!("option some: {e}")))?
+                        .try_as_basic_value()
+                        .basic()
+                        .unwrap_or_else(|| i64_t.const_int(0, false).into())
                 };
-                let rt_fn = module.get_function("rt_enum_new").unwrap_or_else(|| {
-                    let fn_type = i64_t.fn_type(&[i32_t.into(), i32_t.into(), i64_t.into()], false);
-                    module.add_function("rt_enum_new", fn_type, None)
-                });
-                let val = self.get_vreg(value, vreg_map)?;
-                let val = self.coerce_value_to_type(val, Some(i64_t.into()), builder)?;
-                let result = builder
-                    .build_call(
-                        rt_fn,
-                        &[
-                            i32_t.const_int(1, false).into(),
-                            i32_t.const_int(disc as u64, false).into(),
-                            val.into(),
-                        ],
-                        "opt_some",
-                    )
-                    .map_err(|e| CompileError::Semantic(format!("option some: {e}")))?
-                    .try_as_basic_value()
-                    .basic()
-                    .unwrap_or_else(|| i64_t.const_int(0, false).into());
                 vreg_map.insert(*dest, result);
             }
             MirInst::OptionNone { dest } => {
@@ -2822,12 +2918,54 @@ impl LlvmBackend {
                     "to_u8" | "to_i8" | "to_u16" | "to_i16" | "to_u32" | "to_i32" | "to_u64" | "to_i64" | "to_int"
                 ) {
                     let recv_val = self.get_vreg(receiver, vreg_map)?;
+                    // A float receiver converts its VALUE. MIR names the
+                    // receiver's HIR type in the method owner (`f64.to_int`);
+                    // a FloatValue is a real float whatever the name says.
+                    // The arms below only reshape integers: `to_int` on an f64
+                    // took the `rt_to_int_dynamic` identity (an i64 carrier) or
+                    // the ABI bitcast (a FloatValue), both the IEEE bits.
+                    // doc/08_tracking/bug/llvm_f64_to_int_returns_ieee_bits_2026-12-09.md
+                    let float_from = casts::float_receiver_owner(func_name).or(match recv_val {
+                        inkwell::values::BasicValueEnum::FloatValue(value) => {
+                            Some(if value.get_type() == self.context_ref().f32_type() {
+                                crate::hir::TypeId::F32
+                            } else {
+                                crate::hir::TypeId::F64
+                            })
+                        }
+                        _ => None,
+                    });
+                    if let (Some(float_from), Some(to_type)) = (float_from, casts::int_cast_method_target(method)) {
+                        let converted = self.compile_float_to_int(recv_val, float_from, to_type, builder, module)?;
+                        if let Some(d) = dest {
+                            vreg_map.insert(*d, converted);
+                        }
+                        return Ok(());
+                    }
                     let int_type = match method {
                         "to_u8" | "to_i8" => self.context_ref().i8_type(),
                         "to_u16" | "to_i16" => self.context_ref().i16_type(),
                         "to_u32" | "to_i32" => self.context_ref().i32_type(),
                         _ => self.context_ref().i64_type(),
                     };
+                    // Fallback from the parallel fix e9065b77679: a receiver
+                    // whose name carries no float owner (bare `to_int`) but
+                    // whose vreg type is F32/F64 holds that float's bits in an
+                    // integer carrier. Same saturating conversion as above.
+                    let recv_hir_ty = vreg_types.get(receiver).copied();
+                    if let (Some(float_from @ (crate::hir::TypeId::F32 | crate::hir::TypeId::F64)), Some(to_type)) =
+                        (recv_hir_ty, casts::int_cast_method_target(method))
+                    {
+                        if recv_val.is_int_value()
+                            && matches!(recv_val.into_int_value().get_type().get_bit_width(), 32 | 64)
+                        {
+                            let converted = self.compile_float_to_int(recv_val, float_from, to_type, builder, module)?;
+                            if let Some(d) = dest {
+                                vreg_map.insert(*d, converted);
+                            }
+                            return Ok(());
+                        }
+                    }
                     // See the twin block in emitter.rs (`emit_method_call_static`)
                     // for the measured incident: `to_i64`/`to_int` on an
                     // already-i64-wide value coerces to itself, and a `text`
@@ -4398,6 +4536,30 @@ mod tests {
     use simple_common::target::{Target, TargetArch, TargetOS};
     use std::collections::HashMap;
 
+    /// BUG-NATIVE-F32-MIXED-ARITH-PRECISION-20261210: `compile_binop` widens an
+    /// f32 x f64 pair to f64 (`fmix_ext_*`), so the vreg type map must record
+    /// F64 for either operand order, not the LEFT operand's F32. Same-width and
+    /// float x int pairs keep their existing types.
+    #[test]
+    fn llvm_binop_result_type_mixed_float_width_is_f64() {
+        use crate::hir::{BinOp, TypeId};
+        let cases = [
+            (TypeId::F32, TypeId::F64, TypeId::F64),
+            (TypeId::F64, TypeId::F32, TypeId::F64),
+            (TypeId::F32, TypeId::F32, TypeId::F32),
+            (TypeId::F32, TypeId::I64, TypeId::F32),
+            (TypeId::I64, TypeId::F32, TypeId::F32),
+        ];
+        for op in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Mod, BinOp::Pow] {
+            for (lhs, rhs, want) in cases {
+                let got = binop_result_type(op, Some(lhs), Some(rhs));
+                assert_eq!(got, Some(want), "{op:?} {lhs:?},{rhs:?}");
+            }
+        }
+        let cmp = binop_result_type(BinOp::Lt, Some(TypeId::F32), Some(TypeId::F64));
+        assert_eq!(cmp, Some(TypeId::BOOL));
+    }
+
     /// MIR callers must not silently discard Yield when they bypass fallback selection.
     #[test]
     fn llvm_yield_refusal_errors_on_x86_and_x64() {
@@ -5964,10 +6126,11 @@ mod tests {
     }
 
     /// Hosted 32-bit targets (such as `i686-pc-windows-gnu`) link the standard
-    /// C runtime where `RuntimeValue` is `uint64_t` (`i64`), so float boxing is
-    /// inline `i64` bitcast/shift/or with no runtime call.
+    /// C runtime where `RuntimeValue` is `uint64_t` (`i64`), so float boxing
+    /// heap-boxes through `rt_value_float(double) -> i64` and unboxes through
+    /// `rt_value_as_float(i64)`, never the lossy inline shift/or.
     #[test]
-    fn test_i686_hosted_float_boxing_is_inline_i64() {
+    fn test_i686_hosted_float_boxing_is_lossless_i64() {
         let target = Target::parse("i686-pc-windows-gnu").unwrap();
         let backend = LlvmBackend::new(target).unwrap();
         backend.create_module("i686_float_boxing").unwrap();
@@ -5991,31 +6154,22 @@ mod tests {
         }
 
         let ir = backend.get_ir().unwrap();
-        assert!(
-            ir.contains("%f2i = bitcast double %0 to i64"),
-            "hosted 32-bit float boxing must bitcast to the i64 RuntimeValue; IR was:\n{}",
-            ir
-        );
-        assert!(ir.contains("%box_float = or i64 %shl, 2"), "IR was:\n{}", ir);
-        assert!(
-            ir.contains("%i2f = bitcast i64 %shl") && ir.contains(" to double"),
-            "hosted 32-bit float unboxing must bitcast from the i64 RuntimeValue; IR was:\n{}",
-            ir
-        );
-        assert!(!ir.contains("rt_value_float"), "boxing must stay inline; IR was:\n{}", ir);
-        assert!(!ir.contains("rt_value_as_float"), "unboxing must stay inline; IR was:\n{}", ir);
+        assert!(ir.contains("call i64 @rt_value_float(double %0)"), "IR was:\n{}", ir);
+        assert!(ir.contains("call double @rt_value_as_float(i64"), "IR was:\n{}", ir);
+        assert!(!ir.contains("box_float = or"), "lossy inline box; IR was:\n{}", ir);
+        assert!(!ir.contains(" lshr "), "lossy inline mantissa clear; IR was:\n{}", ir);
         assert!(!ir.contains("rt_box_float"), "rt_box_float does not exist in any runtime");
         assert!(!ir.contains("rt_unbox_float"), "rt_unbox_float does not exist in any runtime");
         assert!(!ir.contains("bitcast i32"));
         backend.verify().unwrap();
     }
 
-    /// 64-bit sibling of the test above: on a 64-bit target the float
-    /// boxing path is INLINE (shift/or + bitcast) and must emit no runtime call
-    /// at all. Without this control, "no rt_box_float in the IR" could be
-    /// satisfied by the boxing path going silent rather than by it being fixed.
+    /// 64-bit sibling of the test above: the float box keeps all 64 bits.
+    /// The old inline `(bits >> 3) << 3 | TAG_FLOAT` zeroed the low mantissa
+    /// bits (`0.1 + 0.2` printed 0.2999999999999998 on the LLVM lane).
+    /// doc/08_tracking/bug/llvm_integer_pow_returns_base_2026-12-09.md
     #[test]
-    fn test_x86_64_float_boxing_is_inline_not_a_runtime_call() {
+    fn test_x86_64_float_boxing_is_lossless_runtime_call() {
         let target = Target::new(TargetArch::X86_64, TargetOS::Linux);
         let backend = LlvmBackend::new(target).unwrap();
         backend.create_module("x64_float_boxing").unwrap();
@@ -6040,7 +6194,9 @@ mod tests {
         }
 
         let ir = backend.get_ir().unwrap();
-        assert!(!ir.contains("rt_value_float"), "64-bit boxing must stay inline");
+        assert!(ir.contains("call i64 @rt_value_float(double 1.500000e+00)"), "{ir}");
+        assert!(ir.contains("call double @rt_value_as_float(i64"), "{ir}");
+        assert!(!ir.contains(" lshr "), "lossy inline mantissa clear: {ir}");
         assert!(!ir.contains("rt_box_float"));
         assert!(!ir.contains("rt_unbox_float"));
         backend.verify().unwrap();
@@ -6550,5 +6706,147 @@ mod tests {
         );
         assert!(ir.contains("declare i64 @lanen_user_extern_takes_f64(i64, i64, i64)"), "{ir}");
         assert!(!ir.contains("double"), "{ir}");
+    }
+
+    fn mir_param(name: &str, ty: crate::hir::TypeId) -> MirLocal {
+        MirLocal { name: name.to_string(), ty, kind: LocalKind::Parameter, is_ghost: false }
+    }
+
+    /// Integer `**` is exponentiation by squaring, wrapping like the
+    /// interpreter's `wrapping_pow`; `exp == 0` gives 1, and a negative
+    /// exponent traps through `rt_trap_negative_exponent` (covered by the
+    /// cross-lane subprocess specs). It used to return the base (`3 ** 2` = 3).
+    /// doc/08_tracking/bug/llvm_integer_pow_returns_base_2026-12-09.md
+    #[test]
+    fn llvm_integer_pow_squares_and_wraps() {
+        use crate::hir::TypeId;
+        let backend = LlvmBackend::new(Target::host()).unwrap();
+        backend.create_module("int_pow").unwrap();
+        let mut func = MirFunction::new("ipow".to_string(), TypeId::I64, simple_parser::ast::Visibility::Public);
+        func.params.push(mir_param("b", TypeId::I64));
+        func.params.push(mir_param("e", TypeId::I64));
+        func.blocks[0].instructions.push(MirInst::BinOp {
+            dest: VReg(2),
+            op: crate::hir::BinOp::Pow,
+            left: VReg(0),
+            right: VReg(1),
+        });
+        func.blocks[0].terminator = Terminator::Return(Some(VReg(2)));
+        backend.compile_function(&func).unwrap();
+        backend.verify().unwrap();
+        let module = backend.take_module().unwrap();
+        let engine = module.create_jit_execution_engine(inkwell::OptimizationLevel::None).unwrap();
+        let addr = engine.get_function_address("ipow").unwrap();
+        let ipow: unsafe extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr) };
+        let cases: [(i64, i64); 14] = [
+            (3, 2), (-7, 2), (-2, 3), (5, 0), (0, 0), (0, 5), (1, 100), (10, 18),
+            (2, 62), (2, 63), (2, 64), (3, 41), (-3, 41), (7, 99),
+        ];
+        let mut wrong = Vec::new();
+        for (b, e) in cases {
+            let got = unsafe { ipow(b, e) };
+            if got != b.wrapping_pow(e as u32) {
+                wrong.push(format!("{b} ** {e} = {got}, want {}", b.wrapping_pow(e as u32)));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// An `f32` crosses a call as a word holding its f64-widened bits: the
+    /// caller encodes, the callee decodes its `f32` parameter, the return is
+    /// encoded and the caller's `f32` call result decodes it. The caller used
+    /// to `fptosi` the argument and `sitofp` the result, and the callee read
+    /// the low 32 bits of the word, so `twice(1.25)` gave 0.0.
+    /// doc/08_tracking/bug/llvm_f32_param_field_garbage_2026-12-09.md
+    #[test]
+    fn llvm_f32_param_and_return_carry_the_value() {
+        use crate::hir::TypeId;
+        let mut backend = LlvmBackend::new(Target::host()).unwrap();
+        let mut twice = MirFunction::new("twice32".to_string(), TypeId::F32, simple_parser::ast::Visibility::Public);
+        twice.params.push(mir_param("g", TypeId::F32));
+        twice.blocks[0].instructions.push(MirInst::BinOp {
+            dest: VReg(1),
+            op: crate::hir::BinOp::Add,
+            left: VReg(0),
+            right: VReg(0),
+        });
+        twice.blocks[0].terminator = Terminator::Return(Some(VReg(1)));
+
+        // drive(x: f64) -> f64 = twice32(x as f32) as f64
+        let mut drive = MirFunction::new("drive32".to_string(), TypeId::F64, simple_parser::ast::Visibility::Public);
+        drive.params.push(mir_param("x", TypeId::F64));
+        let insts = &mut drive.blocks[0].instructions;
+        insts.push(MirInst::Cast { dest: VReg(1), source: VReg(0), from_ty: TypeId::F64, to_ty: TypeId::F32 });
+        insts.push(MirInst::Call { dest: Some(VReg(2)), target: CallTarget::from_name("twice32"), args: vec![VReg(1)] });
+        insts.push(MirInst::Cast { dest: VReg(3), source: VReg(2), from_ty: TypeId::F32, to_ty: TypeId::F64 });
+        drive.blocks[0].terminator = Terminator::Return(Some(VReg(3)));
+
+        let mut mir = crate::mir::MirModule::new();
+        mir.name = Some("f32_abi".to_string());
+        mir.functions = vec![twice, drive];
+        backend.compile(&mir).unwrap();
+        let ir = backend.get_ir().unwrap();
+        assert!(!ir.contains("fptosi float"), "an f32 word must keep the value, not truncate it:\n{ir}");
+        backend.verify().unwrap();
+        let module = backend.take_module().unwrap();
+        let engine = module.create_jit_execution_engine(inkwell::OptimizationLevel::None).unwrap();
+        let addr = engine.get_function_address("drive32").unwrap();
+        let drive: unsafe extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr) };
+        let mut wrong = Vec::new();
+        for x in [1.25f64, 2.5, -0.125, 1.5, 3.0e10] {
+            let got = f64::from_bits(unsafe { drive(x.to_bits() as i64) } as u64);
+            let want = (x as f32 + x as f32) as f64;
+            if got != want {
+                wrong.push(format!("drive32({x}) = {got}, want {want}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}\n{ir}", wrong.join("\n"));
+    }
+
+    /// `StructInit`/`FieldSet` store an `f32` field as a `float`, the width
+    /// `FieldGet` loads. They stored the f64 word (8 bytes) and the 4-byte load
+    /// read its low half: `P(f: 1.5).f` was 0.0.
+    /// doc/08_tracking/bug/llvm_f32_param_field_garbage_2026-12-09.md
+    #[test]
+    fn llvm_f32_field_store_matches_its_load_width() {
+        use crate::hir::TypeId;
+        let backend = LlvmBackend::new(Target::host()).unwrap();
+        backend.create_module("f32_field").unwrap();
+        let mut func = MirFunction::new("field32".to_string(), TypeId::F32, simple_parser::ast::Visibility::Public);
+        func.params.push(mir_param("x", TypeId::F64));
+        let insts = &mut func.blocks[0].instructions;
+        insts.push(MirInst::StructInit {
+            dest: VReg(1),
+            type_id: TypeId::I64,
+            struct_name: None,
+            vtable_symbol: None,
+            struct_size: 16,
+            field_offsets: vec![0, 8],
+            field_types: vec![TypeId::I64, TypeId::F32],
+            field_values: vec![VReg(0), VReg(0)],
+        });
+        insts.push(MirInst::FieldSet {
+            object: VReg(1),
+            byte_offset: 8,
+            field_type: TypeId::F32,
+            value: VReg(0),
+            owner_name: None,
+            owner_has_vtable: None,
+        });
+        insts.push(MirInst::FieldGet {
+            dest: VReg(2),
+            object: VReg(1),
+            byte_offset: 8,
+            field_type: TypeId::F32,
+            owner_name: None,
+            owner_has_vtable: None,
+        });
+        func.blocks[0].terminator = Terminator::Return(Some(VReg(2)));
+        backend.compile_function(&func).unwrap();
+        let ir = backend.get_ir().unwrap();
+        assert_eq!(ir.matches("fptrunc double").count(), 2, "both f32 field stores narrow to float:\n{ir}");
+        assert_eq!(ir.matches("store float %ftrunc").count(), 2, "an f32 field must not be stored as an f64 word:\n{ir}");
+        assert!(ir.contains("load float"), "{ir}");
+        backend.verify().unwrap();
     }
 }

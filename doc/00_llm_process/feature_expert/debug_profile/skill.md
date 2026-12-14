@@ -92,7 +92,7 @@ these point at the real skills.)
 | Area | Path |
 |---|---|
 | Traits + reference impls | `src/lib/common/debug/` |
-| GPU wrappers | `src/lib/gc_async_mut/gpu_lane/{cuda,vulkan,metal}_debug_session.spl` |
+| GPU wrappers | `src/app/gpu_lane/{cuda,vulkan,metal}_debug_session.spl` |
 | DAP session | `src/app/dap/target_session.spl` |
 | Lab endpoints + `%profile` | `src/app/simple_lab/lab_debug.spl`, `lab_server.spl` |
 | Resolver + doctor | `src/app/debug_doctor/main.spl`, `src/lib/nogc_sync_mut/debug_doctor/matrix.spl` |

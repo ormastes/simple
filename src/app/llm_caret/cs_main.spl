@@ -10,10 +10,10 @@
 # directly — see doc/02_requirements/nfr/cs_caret_suite.md NFR-1.
 
 @allow(extern_simple_name_collision) # reason: pre-existing extern/Simple print_raw collision in this unit, tracked as todo_db ids 600-606; drop when renamed
-use app.llm_caret.tui_io.{CaretIo, CaretLoopResult, CaretTerminalResult, caret_terminal_ok, caret_pty_read}
+use app.llm_caret.tui_io.{CaretIo, CaretLoopResult, CaretTerminalResult, caret_terminal_ok}
 use std.nogc_sync_mut.io.pipe.{Stdin}
 use std.nogc_sync_mut.tui.terminal.{TerminalSize, terminal_stdin_is_tty,
-    terminal_stdout_is_tty, terminal_enter_raw_mode, terminal_exit_raw_mode,
+    terminal_stdout_is_tty, terminal_enter_raw_mode, terminal_exit_raw_mode, terminal_read_stdin_timeout,
     terminal_get_size, terminal_install_recovery}
 use std.common.layout.text_metrics.{text_cell_width}
 use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_print_raw as print_raw}
@@ -111,14 +111,18 @@ const _CS_MAX_CONSECUTIVE_EMPTY_READS: i64 = 50
 
 # A non-tty (piped stdin, CI) reports 0x0. Clamp rather than rendering a
 # zero-row frame, so the dashboard is still readable when piped.
+fn cs_effective_cols(cols: i64) -> i64:
+    if cols < _CS_MIN_COLS:
+        return _CS_MIN_COLS
+    cols
+
+fn cs_effective_rows(rows: i64) -> i64:
+    if rows < _CS_MIN_ROWS:
+        return _CS_MIN_ROWS
+    rows
+
 fn cs_effective_size(cols: i64, rows: i64) -> (i64, i64):
-    var c = cols
-    var r = rows
-    if c < _CS_MIN_COLS:
-        c = _CS_MIN_COLS
-    if r < _CS_MIN_ROWS:
-        r = _CS_MIN_ROWS
-    (c, r)
+    (cs_effective_cols(cols), cs_effective_rows(rows))
 
 fn cs_wants_help(args: [text]) -> bool:
     for a in args:
@@ -230,7 +234,9 @@ fn _cs_resolve_sub_store_path() -> text:
     val from_env = env_get("CARET_SUB_STORE_PATH") ?? ""
     if from_env != "":
         return from_env
-    val home = env_get("HOME") ?? ""
+    var home = env_get("HOME") ?? ""
+    if home == "":
+        home = env_get("USERPROFILE") ?? ""
     if home != "":
         return home + "/.caret/subscriptions.sdn"
     "/tmp/caret-subscriptions.sdn"
@@ -1073,7 +1079,8 @@ fn cs_run(io: CaretIo, session: text) -> CaretLoopResult:
     var consecutive_empty_reads = 0
     while running:
         val size = io.terminal_size()
-        val (cols, rows) = cs_effective_size(size.cols, size.rows)
+        val cols = cs_effective_cols(size.cols)
+        val rows = cs_effective_rows(size.rows)
         io.emit(cs_render(d, cols, rows, cs_orchestrator_pane_surface_v1(session) ?? []))
         val read_result = io.read_line()
         val got_line = read_result.0
@@ -1133,8 +1140,7 @@ fn _two(n: i64) -> text:
         return "0" + n.to_text()
     n.to_text()
 
-fn _clock() -> text:
-    val day = (time_now_unix_micros() / 1000000) % 86400
+fn _clock(day: i64) -> text:
     _two(day / 3600) + ":" + _two((day / 60) % 60) + ":" + _two(day % 60) + " UTC"
 
 fn _live_size() -> TerminalSize:
@@ -1416,6 +1422,8 @@ fn cs_native_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
                             running = false
                 elif ch == "\x7f" or ch == "\x08":
                     d = _with_input(d, _drop_last_char(d.input), d.log)
+                elif ch == "\x15":
+                    d = _with_input(d, "", d.log)
                 elif ch >= " ":
                     d = _with_input(d, d.input + ch, d.log)
     CsNativeStep(dashboard: d, state: state, focus: focus, running: running,
@@ -1436,7 +1444,8 @@ fn cs_run_live(session: text) -> CaretLoopResult:
     var last_rows = -1
     var last_poll = time_now_monotonic_ms()
     var last_refresh = last_poll
-    var last_clock = ""
+    var last_clock_second = -86400
+    var clock = ""
     var dirty = true
     var instant_empty = 0
     var reason = "quit"
@@ -1451,7 +1460,8 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             carry = []
         publish_live_focus(focus)
         val size = _live_size()
-        val (cols, rows) = cs_effective_size(size.cols, size.rows)
+        val cols = cs_effective_cols(size.cols)
+        val rows = cs_effective_rows(size.rows)
         var full = false
         if cols != last_cols or rows != last_rows:
             last_cols = cols
@@ -1485,9 +1495,10 @@ fn cs_run_live(session: text) -> CaretLoopResult:
                     dirty = true
                 d = polled
             last_poll = now
-        val clock = _clock()
-        if clock != last_clock:
-            last_clock = clock
+        val clock_second = (time_now_unix_micros() / 1000000) % 86400
+        if clock_second != last_clock_second:
+            last_clock_second = clock_second
+            clock = _clock(clock_second)
             dirty = true
         if dirty or full:
             val frame = cs_frame_rows(_cs_show_focus(cs_a2ui_status_dashboard(d), focus), cols, rows, clock, true,
@@ -1501,11 +1512,11 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             prev = frame
             dirty = false
         val before = time_now_monotonic_ms()
-        var chunk = replay
+        var chunk = replay.bytes()
         replay = ""
-        if chunk == "":
-            chunk = caret_pty_read(0, 50)
-        if chunk == "":
+        if chunk.len() == 0:
+            chunk = terminal_read_stdin_timeout(4096, 50)
+        if chunk.len() == 0:
             if carry.len() > 0:
                 # Idle: nothing completed the carried tail (e.g. a lone Esc).
                 val flushed = flush_carry(carry)
@@ -1536,7 +1547,7 @@ fn cs_run_live(session: text) -> CaretLoopResult:
         dirty = true
         # Tokenize both TerminalSurface and NativeView byte-safely so coalesced
         # ESC sequences and trailing UTF-8 / ESC prefixes never drop or corrupt input.
-        val (keys, rest) = split_complete_keys(carry, chunk.bytes())
+        val (keys, rest) = split_complete_keys(carry, chunk)
         carry = rest
         if focus == KeyFocus.TerminalSurface:
             val (td, ts, tf, tr) = _cs_terminal_keys(d, leader_state, focus, keys, session)

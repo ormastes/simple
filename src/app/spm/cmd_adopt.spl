@@ -1,0 +1,189 @@
+# spm adopt / spm doctor — add missing SPipe/SPM infra to an existing project
+# (preview by default, never overwrites) and report the resolved toolchain.
+
+use std.io_runtime.{cwd, file_exists, file_read, file_write, dir_exists, dir_create_all, shell_output_trimmed}
+use app.io.minimal_runtime_ops.{env_get}
+
+struct AdoptItem:
+    path: text
+    kind: text       # "create" | "exists" | "collision"
+    is_dir: bool
+    content: text
+
+fn _basename(path: text) -> text:
+    val parts = path.replace("\\", "/").split("/")
+    var i = parts.len() - 1
+    while i >= 0:
+        if parts[i] != "":
+            return parts[i]
+        i = i - 1
+    "project"
+
+fn _classify(path: text, is_dir: bool, content: text) -> AdoptItem:
+    val present = file_exists(path) or dir_exists(path)
+    if not present:
+        return AdoptItem(path: path, kind: "create", is_dir: is_dir, content: content)
+    val is_actual_dir = dir_exists(path)
+    val kind = if is_actual_dir == is_dir: "exists" else: "collision"
+    AdoptItem(path: path, kind: kind, is_dir: is_dir, content: content)
+
+fn adopt_plan(dir: text) -> [AdoptItem]:
+    val name = _basename(if dir == "" or dir == ".": cwd() else: dir)
+    val manifest = "package:\n    name: \"{name}\"\n    version: \"0.1.0\"\n\nscripts:\n    test: \"simple test\"\n"
+    val agents = "# Agents\n\nThis project uses SPipe: see .spipe/spipe for the process, and run `simple test` to verify.\n"
+    val readme = "# {name}\n\n## First task\n\nRun `simple test` and confirm it passes before changing anything.\n"
+    [
+        _classify("{dir}/package.sdn", false, manifest),
+        _classify("{dir}/test", true, ""),
+        _classify("{dir}/AGENTS.md", false, agents),
+        _classify("{dir}/README.md", false, readme)
+    ]
+
+# Writes only "create" items. Returns the number of failed writes.
+fn adopt_apply(items: [AdoptItem]) -> i64:
+    var failures = 0
+    for item in items:
+        if item.kind != "create":
+            continue
+        if item.is_dir:
+            if not dir_create_all(item.path):
+                print "spm adopt: failed to create directory {item.path}"
+                failures = failures + 1
+        else:
+            if file_exists(item.path):
+                continue
+            if not file_write(item.path, item.content):
+                print "spm adopt: failed to write {item.path}"
+                failures = failures + 1
+                continue
+            print "  wrote {item.path}"
+    failures
+
+fn adopt_run(args: [text]) -> i64:
+    var dir = "."
+    var apply = false
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--help" or a == "-h":
+            print "Usage: simple spm adopt --dir <path> [--apply]"
+            return 0
+        elif a == "--apply":
+            apply = true
+        elif a == "--dir" and i + 1 < args.len():
+            i = i + 1
+            dir = args[i]
+        elif a.starts_with("--dir="):
+            dir = a.substring(6)
+        else:
+            print "spm adopt: unknown option '{a}'"
+            return 1
+        i = i + 1
+    if not dir_exists(dir):
+        print "spm adopt: directory not found: {dir}"
+        return 1
+    val plan = adopt_plan(dir)
+    var changes = 0
+    var collisions = 0
+    for item in plan:
+        if item.kind == "create":
+            changes = changes + 1
+            print "  missing   {item.path}"
+        elif item.kind == "collision":
+            collisions = collisions + 1
+            print "  collision {item.path} (exists with a different type; left untouched)"
+        else:
+            print "  ok        {item.path}"
+    if not apply:
+        print "spm adopt: {changes} change(s) pending, {collisions} collision(s); re-run with --apply to write"
+        return 0
+    val failures = adopt_apply(plan)
+    print "spm adopt: applied {changes - failures} change(s), {failures} failure(s), {collisions} collision(s)"
+    if failures > 0:
+        return 1
+    0
+
+fn _manifest_test_command(manifest_text: text) -> text:
+    for line in manifest_text.split("\n"):
+        val t = line.trim()
+        if t.starts_with("test:"):
+            return t.substring(5).trim().replace("\"", "")
+    "simple test"
+
+# Read-only report lines. A non-empty `compiler_override` pins the compiler path
+# and skips environment lookups (SIMPLE_BINARY / SIMPLE_LIB).
+fn doctor_lines(dir: text, compiler_override: text) -> [text]:
+    var out: [text] = []
+    val pinned = compiler_override != ""
+    var compiler = compiler_override
+    if compiler == "" and not pinned:
+        compiler = env_get("SIMPLE_BINARY") ?? ""
+    if compiler == "" and not pinned:
+        for c in ["{dir}/bin/simple", "{dir}/bin/simple.exe"]:
+            if file_exists(c):
+                compiler = c
+                break
+    if compiler == "":
+        out.push("compiler: MISSING executable (set SIMPLE_BINARY or install bin/simple under {dir})")
+    elif file_exists(compiler):
+        out.push("compiler: {compiler}")
+    else:
+        out.push("compiler: MISSING executable (not found at {compiler})")
+
+    var root = "{dir}/src"
+    if not pinned and not dir_exists(root):
+        val lib = env_get("SIMPLE_LIB") ?? ""
+        if lib != "":
+            root = lib
+    if dir_exists(root):
+        out.push("import root: {root}")
+    else:
+        out.push("import root: MISSING (no directory at {root})")
+
+    val manifest_path = "{dir}/package.sdn"
+    var test_cmd = "simple test"
+    if file_exists(manifest_path):
+        out.push("manifest: {manifest_path}")
+        test_cmd = _manifest_test_command(file_read(manifest_path))
+    else:
+        out.push("manifest: MISSING (no package.sdn at {dir}; run 'spm adopt --dir {dir}')")
+
+    if dir_exists("{dir}/.spipe/spipe"):
+        val rev = shell_output_trimmed("git -C \"{dir}\" ls-tree HEAD .spipe/spipe", "")
+        val parts = rev.split(" ")
+        if parts.len() >= 3:
+            val sha = parts[2].split("\t")[0]
+            out.push("spipe revision: {sha}")
+        else:
+            out.push("spipe revision: unknown (.spipe/spipe present, revision not readable)")
+    else:
+        out.push("spipe revision: MISSING (.spipe/spipe not present)")
+    out.push("test command: {test_cmd}")
+    out
+
+fn doctor_run(args: [text]) -> i64:
+    var dir = "."
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--dir" and i + 1 < args.len():
+            i = i + 1
+            dir = args[i]
+        elif a.starts_with("--dir="):
+            dir = a.substring(6)
+        elif a == "--help" or a == "-h":
+            print "Usage: simple spm doctor [--dir <path>]"
+            return 0
+        else:
+            print "spm doctor: unknown option '{a}'"
+            return 1
+        i = i + 1
+    val lines = doctor_lines(dir, "")
+    var bad = 0
+    for l in lines:
+        print l
+        if l.contains("MISSING executable") or l.contains("import root: MISSING"):
+            bad = bad + 1
+    if bad > 0:
+        return 1
+    0

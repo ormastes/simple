@@ -1,0 +1,70 @@
+"""
+## Purpose and audience
+
+Purpose: prevent a regression of
+textarea_4x_device_height_not_in_ancestor_2026-11-27 through a path the
+original reproducer does not take. At device scale 4 a textarea's device
+height exceeds 4x its CSS height (Chrome 159: wrapper bottom at device row
+634, not 604). That delta must climb through EVERY auto-height ancestor, not
+only the direct parent, and must move the block that follows the outermost
+ancestor. Here the textarea sits two auto-height blocks deep (a plain `<div>`
+inside the `overflow:hidden` wrapper), and a 2px blue block follows the
+wrapper.
+
+Chrome 159 (Chrome for Testing 159.0.8154.6, `--force-device-scale-factor=4
+--hide-scrollbars`, 400x300) puts the wrapper's 1px bottom padding strip at
+device rows 630-633 for this textarea (record evidence); an unstyled
+intermediate block changes no geometry, so the strip stays at 630-633 and
+the following 2px block fills rows 634-641. Before the fix the strip sat at
+600-603 and the blue block began at 604.
+
+Audience: browser-engine layout maintainers.
+"""
+
+"""
+Traceability: textarea_4x_device_height_not_in_ancestor_2026-11-27.
+"""
+# @tag: unit, browser_engine, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+
+val NESTED_PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;color:#000;font:16px/1.5 'Liberation Sans'}}</style></head><body><div id=\"w\" style=\"overflow:hidden;padding-bottom:1px;background:#ff0\"><div id=\"mid\"><textarea rows=\"10\" style=\"display:block;margin:0;padding:0;border:0\">\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll\nlllll</textarea></div></div><div id=\"after\" style=\"height:2px;background:#00f\"></div></body></html>"
+
+fn _row_class(px: [u32], stride: i32, y: i32) -> text:
+    # Classify a full device row (columns 0..639) as one colour letter, or "mix".
+    var first = ""
+    var x = 0
+    while x < 640:
+        val p = px[y * stride + x]
+        val r = ((p >> 16u32) & 0xFFu32) as i32
+        val g = ((p >> 8u32) & 0xFFu32) as i32
+        val b = (p & 0xFFu32) as i32
+        var c = "o"
+        if r > 240 and g > 240 and b < 30:
+            c = "Y"
+        elif r < 30 and g < 30 and b > 200:
+            c = "B"
+        elif r > 240 and g > 240 and b > 240:
+            c = "W"
+        if first == "":
+            first = c
+        elif first != c:
+            return "mix"
+        x = x + 1
+    first
+
+describe "A 4x textarea's device height reaches every auto-height ancestor (Chrome 159)":
+    it "places the following block at device row 634 when the textarea is two blocks deep":
+        # @req REQ-BROWSER-ENGINE-FORMS-003
+        step("render the nested page at device scale 4 and read the rows around the wrapper's bottom edge")
+        val k = 4
+        val stride = CSS_W * k
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(NESTED_PAGE, CSS_W, 400, k, "cpu_simd")
+        var rows: [text] = []
+        for y in [630, 633, 634, 641, 642]:
+            rows.push("{y}:" + _row_class(px, stride, y))
+        expect(rows).to_equal(["630:Y", "633:Y", "634:B", "641:B", "642:W"])

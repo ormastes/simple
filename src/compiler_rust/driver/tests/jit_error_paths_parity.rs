@@ -1611,3 +1611,64 @@ main()
         assert_success_parity(name, program, expected);
     }
 }
+
+#[test]
+fn narrow_integer_literal_range_parity_1147() {
+    for mode in ["interpret", "jit"] {
+        for (name, source) in [
+            ("local.spl", "fn main() -> i32:\n    val n: u8 = 300\n    print n\n    0\n"),
+            ("call.spl", "fn take(n: u8) -> i64:\n    7\nfn main() -> i32:\n    print take(300)\n    0\n"),
+            ("array.spl", "fn main() -> i32:\n    val a: [u8] = [300]\n    print a[0]\n    0\n"),
+        ] {
+            let outcome = run(mode, name, source);
+            assert_eq!(outcome.code, Some(1), "{mode} {name}: {}", outcome.stderr);
+            assert!(outcome.stderr.contains("E1003") && outcome.stderr.contains("out of range for"),
+                "{mode} {name}: {}", outcome.stderr);
+            assert!(outcome.stdout.is_empty(), "{mode} {name} continued after the invalid literal");
+        }
+    }
+    assert_success_parity("bounds.spl",
+        "fn take(n: u8) -> i64:\n    n as i64\nfn main() -> i32:\n    print take(255)\n    0\n",
+        "255\n");
+}
+
+#[test]
+fn concrete_callback_results_are_checked_before_interpreting() {
+    let named = "fn wrong(x: f64):\n    \"text\"\n\nfn main() -> i64:\n    val g: fn(f64) -> f64 = wrong\n    print(g(3.0))\n    0\n";
+    let mixed = "fn apply(g: fn(f64) -> [f64], x: f64) -> f64:\n    g(x)[0]\n\nfn main() -> i64:\n    print(apply(\\x: [x, \"text\"], 2.5))\n    0\n";
+    let projected = "fn main() -> i64:\n    val g: fn(f64) -> f64 = \\x: [x, \"bad\"][1]\n    print(g(3.0))\n    0\n";
+    for (name, source, detail) in [
+        ("projected.spl", projected, "projected from an array with unproven element types"),
+        ("named.spl", named, "does not return `f64` on every value path"),
+        ("mixed.spl", mixed, "not every element of the returned array fits"),
+    ] {
+        for mode in ["interpret", "jit"] {
+            let result = run(mode, name, source);
+            assert_eq!(result.code, Some(1), "{mode} {name}: {}", result.stderr);
+            assert!(result.stdout.is_empty(), "{mode} {name}: {}", result.stdout);
+            assert!(
+                result.stderr.contains("error[E1003]") && result.stderr.contains(detail),
+                "{mode} {name}: {}", result.stderr
+            );
+        }
+    }
+}
+
+#[test]
+fn named_function_with_unconstrained_result_remains_callable() {
+    assert_success_parity(
+        "unconstrained.spl",
+        "fn identity(value):\n    value\n\nfn main() -> i64:\n    val alias = identity\n    print(alias(\"ctx\"))\n    0\n",
+        "ctx\n",
+    );
+}
+
+#[test]
+fn callable_result_errors_are_collected_across_functions() {
+    let source = "fn wrong(x: f64):\n    \"text\"\n\nfn first():\n    val a: fn(f64) -> f64 = wrong\n\nfn second():\n    val b: fn(f64) -> f64 = wrong\n\nfn main() -> i64:\n    0\n";
+    let result = run("jit", "multiple.spl", source);
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    for binding in ["`a` holds a function", "`b` holds a function"] {
+        assert!(result.stderr.contains(binding), "{}", result.stderr);
+    }
+}

@@ -1,0 +1,137 @@
+# Prevention: bug native_dict_get_text_if_val_double_decode_2026-11-06.
+# Verifies MIR lowering of Dict<i64, text>.get(k) + if-val:
+# 1. decoded_text_option_locals propagates through val/var bindings and
+#    Dict.get reassignments so the present edge skips the second decode.
+# 2. Reassigning the local from an ordinary Option<text> clears the marker so
+#    the present edge still decodes the Option handle.
+# 3. decoded_text_option_locals is reset per function so LocalId reuse in a
+#    subsequent function never inherits a prior function's marker.
+use std.spec
+use compiler.common.config.Logger
+use compiler.common.driver_core_types.driver_core_compile_options_default
+use compiler.driver.driver_mir_target.driver_mir_target_context
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.MirLowering
+use compiler.mir.mir_json.{serialize_mir_function}
+
+fn count_substr(haystack: text, needle: text) -> i64:
+    if needle == "":
+        return 0
+    var count = 0
+    var pos = 0
+    while pos <= haystack.len() - needle.len():
+        val tail = haystack.substring(pos, haystack.len())
+        val found = tail.index_of(needle) ?? -1
+        if found < 0:
+            return count
+        count = count + 1
+        pos = pos + found + needle.len()
+    count
+
+fn lower_dict_ifval_mir(source: text) -> (Dict<text, text>, [text], i64):
+    val parsed = parse_full_frontend(source, "dict_ifval_prevention.spl", "dict_ifval_prevention", Logger(level: 0))
+    var hir_owner = HirLowering.with_filename("dict_ifval_prevention.spl")
+    val hir = hir_owner.lower_module(parsed)
+    var mir_owner = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = mir_owner.lower_module(hir)
+    var errs: [text] = []
+    for err in hir_owner.errors:
+        errs.push("HIR: " + err.message)
+    for err in mir_owner.errors:
+        errs.push("MIR: " + err.message)
+    var mir_by_fn: Dict<text, text> = {}
+    for function in mir.functions.values():
+        mir_by_fn[function.name] = serialize_mir_function(function)
+    (mir_by_fn, errs, mir_owner.decoded_text_option_locals.len())
+
+fn find_fn_mir(mir_by_fn: Dict<text, text>, target: text) -> text:
+    for name in mir_by_fn.keys():
+        if name == target or name.ends_with("." + target):
+            return mir_by_fn[name]
+    ""
+
+class ProbeNotes:
+    syms: Dict<i64, text>
+
+fn plain_text_opt(flag: bool) -> text?:
+    if flag:
+        return Some("Plain")
+    nil
+
+fn run_reassigned_to_plain(n: ProbeNotes, flag: bool) -> text:
+    var r = n.syms.get(7)
+    r = plain_text_opt(flag)
+    if val sn = r:
+        return "reassigned:" + sn
+    "miss"
+
+fn run_reassigned_to_dict(n: ProbeNotes, id: i64) -> text:
+    var r = plain_text_opt(true)
+    r = n.syms.get(id)
+    if val sn = r:
+        return "dict:" + sn
+    "miss"
+
+describe "Dict.get text if-val MIR lowering prevention":
+    it "avoids double-decode across direct and bound val/var Dict.get locals":
+        val src = "class N:\n    syms: Dict<i64, text>\n\nfn direct_case(n: N) -> text:\n    if val sn = n.syms.get(7):\n        return \"hit:\" + sn\n    \"miss\"\n\nfn bound_val_case(n: N) -> text:\n    val opt = n.syms.get(7)\n    if val sn = opt:\n        return \"hit:\" + sn\n    \"miss\"\n\nfn bound_var_case(n: N) -> text:\n    var opt = n.syms.get(7)\n    if val sn = opt:\n        return \"hit:\" + sn\n    \"miss\"\n"
+        val res = lower_dict_ifval_mir(src)
+        val mir_by_fn = res.0
+        val errs = res.1
+        expect(errs).to_equal([])
+
+        val direct_mir = find_fn_mir(mir_by_fn, "direct_case")
+        expect(direct_mir.len()).to_be_greater_than(0)
+        expect(count_substr(direct_mir, "\"value\":\"rt_dict_get\"")).to_equal(1)
+        expect(count_substr(direct_mir, "\"value\":\"rt_interp_cstr\"")).to_equal(1)
+        expect(count_substr(direct_mir, "\"value\":\"rt_unwrap_or_self\"")).to_equal(0)
+
+        val bound_val_mir = find_fn_mir(mir_by_fn, "bound_val_case")
+        expect(bound_val_mir.len()).to_be_greater_than(0)
+        expect(count_substr(bound_val_mir, "\"value\":\"rt_dict_get\"")).to_equal(1)
+        expect(count_substr(bound_val_mir, "\"value\":\"rt_interp_cstr\"")).to_equal(1)
+        expect(count_substr(bound_val_mir, "\"value\":\"rt_unwrap_or_self\"")).to_equal(0)
+
+        val bound_var_mir = find_fn_mir(mir_by_fn, "bound_var_case")
+        expect(bound_var_mir.len()).to_be_greater_than(0)
+        expect(count_substr(bound_var_mir, "\"value\":\"rt_dict_get\"")).to_equal(1)
+        expect(count_substr(bound_var_mir, "\"value\":\"rt_interp_cstr\"")).to_equal(1)
+        expect(count_substr(bound_var_mir, "\"value\":\"rt_unwrap_or_self\"")).to_equal(0)
+
+    it "clears decoded_text_option_locals when reassigned from an ordinary Option<text>":
+        val src = "class N:\n    syms: Dict<i64, text>\n\nfn plain_opt(flag: bool) -> text?:\n    if flag:\n        return Some(\"Plain\")\n    nil\n\nfn reassigned_plain_case(n: N, flag: bool) -> text:\n    var r = n.syms.get(7)\n    r = plain_opt(flag)\n    if val sn = r:\n        return \"hit:\" + sn\n    \"miss\"\n"
+        val res = lower_dict_ifval_mir(src)
+        val mir_by_fn = res.0
+        val errs = res.1
+        expect(errs).to_equal([])
+
+        val fn_mir = find_fn_mir(mir_by_fn, "reassigned_plain_case")
+        expect(fn_mir.len()).to_be_greater_than(0)
+        expect(count_substr(fn_mir, "\"value\":\"rt_dict_get\"")).to_equal(1)
+        expect(count_substr(fn_mir, "\"value\":\"rt_unwrap_or_self\"")).to_be_greater_than(0)
+        expect(count_substr(fn_mir, "\"value\":\"rt_interp_cstr\"")).to_be_greater_than(1)
+
+    it "resets decoded_text_option_locals per function so LocalId reuse does not leak":
+        val src = "class N:\n    syms: Dict<i64, text>\n\nfn plain_opt(flag: bool) -> text?:\n    if flag:\n        return Some(\"Plain\")\n    nil\n\nfn first_dict_fn(n: N) -> text:\n    val opt = n.syms.get(7)\n    if val sn = opt:\n        return sn\n    \"miss\"\n\nfn second_plain_fn(flag: bool) -> text:\n    val opt = plain_opt(flag)\n    if val sn = opt:\n        return sn\n    \"miss\"\n"
+        val res = lower_dict_ifval_mir(src)
+        val mir_by_fn = res.0
+        val errs = res.1
+        val trailing_marks = res.2
+        expect(errs).to_equal([])
+        expect(trailing_marks).to_equal(0)
+
+        val second_mir = find_fn_mir(mir_by_fn, "second_plain_fn")
+        expect(second_mir.len()).to_be_greater_than(0)
+        expect(count_substr(second_mir, "\"value\":\"rt_dict_get\"")).to_equal(0)
+        expect(count_substr(second_mir, "\"value\":\"rt_unwrap_or_self\"")).to_be_greater_than(0)
+        expect(count_substr(second_mir, "\"value\":\"rt_interp_cstr\"")).to_be_greater_than(0)
+
+    it "evaluates dict.get reassigned to Some(\"Plain\") and back to dict.get at runtime":
+        val n = ProbeNotes(syms: {})
+        n.syms[7] = "Point"
+        expect(run_reassigned_to_plain(n, true)).to_equal("reassigned:Plain")
+        expect(run_reassigned_to_plain(n, false)).to_equal("miss")
+        expect(run_reassigned_to_dict(n, 7)).to_equal("dict:Point")
+        expect(run_reassigned_to_dict(n, 99)).to_equal("miss")

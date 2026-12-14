@@ -1,4 +1,6 @@
 # Full bootstrap blocked: Rust inputs changed mid-build (concurrent sessions)
+
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
 ## Obsolete 2026-09-16 — one-off 2026-08-15 shared-worktree concurrent-session environment; guard correct, no code defect
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass. Kept for history;

@@ -325,11 +325,17 @@ vkCreateDevice returns VK_ERROR_INITIALIZATION_FAILED after its 5 attempts while
 
 Record: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
 
+2026-12-09 GB10 Linux Wave 1 receipt: `test/01_unit/lib/gpu/engine2d/vulkan_create_device_retry_spec.spl` ran 7/8 PASS (`--mode=interpreter`); the 48-attempt / 10s wall-ceiling unit bounds passed, while `explicit-name viability probe retries 12 injected -3s past the old 8-attempt cap and comes up` observed `retries=12 ok=false reason=init_failed: fell back to cpu` because `cuda_vulkan` external memory/semaphore FD interop is unavailable in interpreter on this seed.
+
 ## 802
 
 vulkan_readback_large_frame_perf_spec time gates fail 23 of 50 runs at 0 px on the shared host; vulkan readback at 1920x1080 is slower than software in 8 of 50 runs. Owner lane: unassigned
 
 Record: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
+
+2026-12-09 GB10 Linux Wave 1 receipt (`SIMPLE_JIT_SPEC_ENTRY=1` on NVIDIA GB10, `vulkan_single_pass_readback_checksum_spec.spl` 2/2 PASS + 5 consecutive runs of `test/05_perf/graphics_2d/vulkan_readback_large_frame_perf_spec.spl`):
+- Correctness: `0 mismatches` and `0 not_device` across all 5 runs (both 1920x1080 and 3840x2160).
+- Time gates: 4/5 full PASS (Run 1: 1080p 7119us/444 permille, 4K 18215us/565 permille; Run 2: 1080p 6964us/819 permille, 4K 20819us/642 permille; Run 3: 4K 648 permille PASS; Run 4: 1080p 10788us/1228 permille FAIL under concurrent host load, 4K 20405us/651 permille; Run 5: 1080p 6087us/794 permille, 4K 17670us/593 permille). Remains open pending uncontended host 50/50 pass.
 
 ## 803
 
@@ -466,6 +472,23 @@ Steps and pass criteria:
 9. Re-run the specs once with the rows committed. Every metal cell must pass
    its row. Then close 871. Device readback evidence stays with todos 316
    and 325.
+
+### 2026-12-09 Apple M4 Native Measurements & Ratchet Update
+
+- **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`, load `6.68 7.85 9.03`).
+- **Artifacts:** `build/sffi/libspl_metal.dylib` (`07215bfe5ea95898ecfe81261936b17ab1af1b790797f36d44f2021fba2f264a`), `tmp/w3_metal_native_verify` (`4c1a0fd5df769b6cb17c01320f69906fa0632643fc8910aed9a923612036f680`), prebuilt `simple` (`bc6068dd8e4f4866c314325dcef9c1d40d5e4d87a0cb2e4f2ab81f621107d4ec`).
+- **Specs run:**
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/metal_unavailable_reason_spec.spl`: `3/3 ok` (`EXIT=0` direct interpret; `simple_test_runner` hit 512 KiB stderr capture cap). Note `_metal_is_interpreter_mode()` disables `metal_sffi` in HIR interpreter, so live Metal initialization ran in native `tmp/w3_metal_native_verify` (`available=true device=Apple M4`).
+  - `test/05_perf/gui/offload_4k/gpu_offload_metal_lane_spec.spl`: `3/3 PASS` (`simple_test_runner`).
+  - `test/05_perf/gui/offload_4k/gpu_offload_lane_verdict_spec.spl`: `5/5 PASS` (`simple_test_runner`).
+  - `test/05_perf/gui/offload_4k/gpu_offload_budget_mode_spec.spl`: `3/3 PASS` (`simple_test_runner`).
+- **Measured Apple M4 native Metal vs CPU (3 runs, `0` mismatches, `device_readback`):**
+  - `engine2d (640x480)`: `metal_med = 17646 / 18380 / 17845 us`, `sw_med = 383 / 375 / 469 us` (median `46073 permille` -> `engine2d_metal_permille: 92146`, `engine2d_metal_abs_us: 35690`)
+  - `web (800x600)`: `metal_med = 28700 / 29642 / 27956 us`, `sw_med = 588 / 576 / 765 us` (median `48809 permille` -> `web_metal_permille: 97618`)
+  - `gui (1024x768)`: `metal_med = 49553 / 47872 / 47115 us`, `sw_med = 1006 / 953 / 1128 us` (median `49257 permille` -> `gui_metal_permille: 98514`, `gui_metal_abs_us: 95744`)
+  - `ide (1120x720)`: `metal_med = 48354 / 48635 / 47114 us`, `sw_med = 1055 / 978 / 1950 us` (median `45833 permille` -> `ide_metal_permille: 91666`, `ide_metal_abs_us: 96708`)
+  - `4k (3840x2160)`: `metal_med = 544843 / 512605 / 506418 us`, `sw_med = 11566 / 11119 / 18815 us` (median `46101 permille` -> `ide4k_metal_permille: 92202`)
+- **Gap:** macOS self-hosted `simple` lacks Cranelift JIT (`*_jit_permille` unexercised until macOS JIT lands).
 
 ## Further evidence
 

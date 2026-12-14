@@ -1000,14 +1000,7 @@ fn resolve_module_path_uncached_with(
                             return Ok(stdlib_init_path);
                         }
 
-                        for subdir in &[
-                            "nogc_async_mut",
-                            "nogc_sync_mut",
-                            "nogc_async_immut",
-                            "common",
-                            "gc_async_mut",
-                            "nogc_async_mut_noalloc",
-                        ] {
+                        for subdir in crate::module_resolver::STDLIB_FAMILY_SEARCH_ORDER.iter() {
                             // File wins over a same-named package directory
                             // (see the matching precedence note in
                             // try_variant_stdlib_root above). Checking
@@ -1171,14 +1164,7 @@ fn resolve_module_path_uncached_with(
                     }
 
                     // Search lib subdirectories for the original parts
-                    for subdir in &[
-                        "nogc_async_mut",
-                        "nogc_sync_mut",
-                        "nogc_async_immut",
-                        "common",
-                        "gc_async_mut",
-                        "nogc_async_mut_noalloc",
-                    ] {
+                    for subdir in crate::module_resolver::STDLIB_FAMILY_SEARCH_ORDER.iter() {
                         let non_std_relative: PathBuf = parts.iter().collect();
                         let mut sub_path = stdlib_candidate.join(subdir).join(&non_std_relative);
                         sub_path.set_extension("spl");

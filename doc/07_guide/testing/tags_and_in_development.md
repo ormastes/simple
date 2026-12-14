@@ -16,7 +16,7 @@ A tag is a line in the file's docstring header or a comment directive:
 ```
 
 All of `@tag: a, b`, `# @tag: a`, `@tag:a` and `tag: "a"` are accepted — the
-parser is `std.test_runner.extract_tags`, and `std.tag_query` reuses it rather
+parser is `std.test_runner.extract_tags`, and `app.tag_query.nogc_sync_mut` reuses it rather
 than growing a second one that could drift.
 
 Tag names are normalised (lowercased, `_` folded to `-`), so `in_development`

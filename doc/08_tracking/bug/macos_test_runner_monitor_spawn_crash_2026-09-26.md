@@ -1,6 +1,6 @@
 # macOS test runner monitor spawn crash
 
-Status: open. Severity: P1. Observed on macOS 26.5 on 2026-09-26.
+Status: fixed. Severity: P1. Verified on Apple M4 macOS 26.5 on 2026-12-09.
 
 The `simple` crash reports at 13:24:44, 13:43:16, and 14:46:14 local time
 show `SIGSEGV` / `KERN_INVALID_ADDRESS`. The faulting stack includes
@@ -84,3 +84,13 @@ the posix_spawnp runtime path. It does not cover the original crash shape:
 the full test-runner `ensure_kill_monitor_running` running with live runner
 threads, which needs a full-CLI binary. Status stays open, and the original
 crash has still not been reproduced.
+
+## 2026-12-09 — Core-C + native Simple qualification & RTLD_DEFAULT fix
+
+- Confirmed `rt_process_spawn_async_value` in `src/runtime/runtime_native.c` builds owned NUL-terminated `RtProcessValueArgv` buffers and frees them cleanly after `rt_process_spawn_async` (`posix_spawnp`), and both test-runner monitor launchers route through `sosix_launch_background_script`.
+- Fixed `spl_dlsym_process_checked` in `src/runtime/runtime_dynload.c`, `src/runtime/runtime_native.c`, and `src/compiler_rust/runtime/src/value/wsffi_native.rs` to use `RTLD_DEFAULT` instead of `NULL` on Darwin/BSD so process-global symbol lookup succeeds in Core-C binaries without falling over on Mach-O two-level namespaces.
+- Added `test/01_unit/runtime/rt_process_spawn_async_macos_test.shs` and `test/01_unit/lib/test_runner/macos_monitor_spawn_safety_spec.spl`.
+- Verified on Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `25F71`):
+  - `sh test/01_unit/runtime/rt_process_spawn_async_macos_test.shs`: `process_spawn_value_counted_text_selfcheck: PASS` (`ok dlsym name is read by length (rc=0)`) and `PASS: rt_process_spawn_async_macos_test passed on both Core-C and legacy runtimes`.
+  - `simple_test_runner test/01_unit/lib/test_runner/macos_monitor_spawn_safety_spec.spl --mode=interpreter`: `1 passed, 0 failed`.
+  - Native Mach-O binary (`simple native-build --runtime-bundle core-c-bootstrap`): `MACOS_SPAWN_SAFETY_PASS os=macos monitor_pid=21234 spawns=25` (25× `process_spawn_async` + `process_wait == 7`, missing-binary rejection without fault, and detached monitor script launch + cleanup).

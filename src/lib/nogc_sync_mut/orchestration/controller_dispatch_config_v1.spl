@@ -11,6 +11,7 @@ use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
 use std.common.build_manager.contracts.{builder_identifier_valid_v1, builder_digest_valid_v1}
 use std.common.crypto.sha256.sha256_text
 use std.common.string_core.str_len
+use std.common.fs.host_path.{host_path_local_root_valid, host_path_local_root_prefixes}
 use std.common.sdn.value.SdnValue
 use std.common.sdn.strict_v1.sdn_parse_strict_v1
 use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
@@ -29,27 +30,19 @@ pub struct ControllerDispatchContextV1:
     config: ControllerDispatchConfigV1
     policy: LocalAuthorityPolicyV1
 
+# POSIX `/a/b`, or on a Windows host only the canonical drive form `X:/a/b`
+# (no UNC/device/drive-relative spelling): std.common.fs.host_path.
 fn dispatch_config_path_v1(path: text) -> bool:
-    if str_len(path) == 0 or str_len(path) > 4096 or not path.starts_with("/") or
-            path == "/" or path.ends_with("/") or path.contains("\0") or
-            path.contains("\n") or path.contains("\r"): return false
-    val parts = path.split("/")
-    var index = 1
-    while index < parts.len():
-        if parts[index] == "" or parts[index] == "." or parts[index] == "..": return false
-        index = index + 1
-    true
+    host_path_local_root_valid(path)
 
 fn dispatch_config_root_v1(root: text, controller: text) -> Result<bool, text>:
     if not dispatch_config_path_v1(root) or not builder_identifier_valid_v1(controller):
         return Err("dispatch-root-identity-invalid")
-    var prefix = ""
-    val parts = root.split("/")
-    var index = 1
-    while index < parts.len():
-        prefix = prefix + "/" + parts[index]
+    for prefix in host_path_local_root_prefixes(root):
         if not dir_is_real_no_follow(prefix): return Err("dispatch-root-not-real")
-        index = index + 1
+    # Owner-only is proven by POSIX mode bits; a Windows stat reports no ACL, so a
+    # Windows root fails closed here (Windows private state belongs to
+    # io.windows_private_file_v1, which does not admit a path-mode root).
     if file_mode_bits(root) != 0o700: return Err("dispatch-root-not-private")
     val marker = file_read_regular_no_follow_bounded(root + "/controller.sdn", 1024)?
     val expected = "version: 1\nkind: orchestrator-local-state\ncontrollerId: \"{controller}\"\n"

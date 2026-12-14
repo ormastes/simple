@@ -1,5 +1,7 @@
 # `compile_remote_binary` lacks a target compiler (blocks Notebook RemoteExec cross-cell VALUE state)
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 **Mitigation 2026-09-27:** The two mirrored bridges now fail closed for Arm32
 and RiscV32 instead of returning fixed return-zero instructions. This removes
 the false-success and false remote-test PASS path, but does not satisfy the

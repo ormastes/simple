@@ -1,0 +1,23 @@
+# Opt-in progress evidence for the coordinator, independent of worker stdout.
+use app.io.sysinfo_ops.{getpid, process_rss_kb, process_peak_rss_kb}
+use app.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+
+@allow(primitive_api) # reason: monotonic milliseconds and the result of a clock comparison
+pub fn file_pool_sample_due_v1(previous_ms: i64, now_ms: i64) -> bool:
+    previous_ms < 0 or now_ms < previous_ms or now_ms - previous_ms >= 30000
+
+@allow(primitive_api) # reason: process id, wall timestamp and KiB observations from the OS
+pub fn file_pool_trace_line_v1(stage: text, pid: i64, unix_us: i64, rss: i64, peak: i64) -> text:
+    "[file-worker-coordinator] pid={pid} unix_us={unix_us} stage={stage} rss_kib={rss} peak_kib={peak}\n"
+
+pub fn file_pool_trace_v1(stage: text):
+    # Only the flushed bytes escape. Long native builds do not reclaim
+    # diagnostic formatting allocations outside a transient scope.
+    val opened = transient_scope_begin()
+    val line = file_pool_trace_line_v1(stage, getpid(), time_now_unix_micros(), process_rss_kb(), process_peak_rss_kb())
+    stderr_write(line)
+    stderr_flush()
+    if opened:
+        val _closed = transient_scope_end()

@@ -1,6 +1,6 @@
 # Tracing Usage treats an invalid optional context as a trace
 
-- **Status:** OPEN (P3) — fixing
+- **Status:** FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P3) — fixing
 
 The frozen Windows whole source-doctest campaign reports zero passes and one failure for `src/lib/nogc_sync_mut/web_framework/tracing.spl`. Its Usage passes an ellipsis placeholder header to `TraceContext.from_traceparent`, receives `None`, and then calls `child_span` on that optional value.
 

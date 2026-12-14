@@ -39,6 +39,8 @@ use simple_runtime::debug;
 ///   0..=255, becomes packed `Value::ByteArray` storage, so the binding has
 ///   the contiguous bytes `rt_array_data_ptr` needs. Element reads yield `u8`,
 ///   which is the declared element type.
+/// - `f32` / `f64`: integers widen to the declared float width, and an `f32`
+///   slot narrows a `Value::Float` to `Value::Float32`.
 ///
 /// Every interpreter binding site with a declared type uses this: local and
 /// module-level `val`/`var`, `const`, `static`, and declared function returns
@@ -69,14 +71,15 @@ pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value 
             Value::Enum { enum_name, variant, .. } if enum_name == "Option" => Value::Bool(variant == "Some"),
             _ => value,
         },
-        // Integer -> float widening for a float-declared binding/parameter
+        // Integer -> float widening and f64 -> f32 narrowing for a
+        // float-declared binding/parameter
         // (bug: seed_constructor_static_method_no_literal_coercion_2026-07-20).
-        Some(Type::Simple(name)) if name == "f64" && matches!(value, Value::Int(_)) => match value {
-            Value::Int(i) => Value::Float(i as f64),
-            other => other,
-        },
-        Some(Type::Simple(name)) if name == "f32" && matches!(value, Value::Int(_)) => match value {
-            Value::Int(i) => Value::Float32(i as f32),
+        Some(Type::Simple(name)) if name == "f64" || name == "f32" => coerce_to_declared_float(value, ty),
+        // A `:symbol` bound into a `text` slot becomes its bare text (the same
+        // spelling `.to_text()` produces), so `method_missing(name: text, ...)`
+        // interpolates `name` without a leading `:`.
+        Some(Type::Simple(name)) if name == "text" && matches!(value, Value::Symbol(_)) => match value {
+            Value::Symbol(s) => Value::text(s),
             other => other,
         },
         Some(Type::Simple(name)) if matches!(name.as_str(), "i8" | "i16" | "i32" | "i64") => {
@@ -113,15 +116,27 @@ fn plain_binding_name(pattern: &simple_parser::ast::Pattern) -> Option<&str> {
 /// any other re-declaration of the name clears the entry. Every Let executor
 /// must call this — there are two (`exec_node` and the block-body path in
 /// `interpreter_call/block_execution.rs`).
-pub(crate) fn record_let_declared_width(let_stmt: &simple_parser::ast::LetStmt, env: &mut Env) {
+pub(crate) fn record_let_declared_width(let_stmt: &simple_parser::ast::LetStmt, env: &mut Env, functions: &HashMap<String, Arc<FunctionDef>>, classes: &HashMap<String, Arc<ClassDef>>) {
+    record_let_binding(let_stmt, env, functions, classes, |env, name, mark| env.set_declared_int_width(name, mark));
+}
+
+/// A block let also declares its name local. Resolve the initializer in the
+/// enclosing scope before installing the new binding, including for shadows.
+pub(crate) fn mark_local_let(let_stmt: &simple_parser::ast::LetStmt, env: &mut Env, functions: &HashMap<String, Arc<FunctionDef>>, classes: &HashMap<String, Arc<ClassDef>>) {
+    record_let_binding(let_stmt, env, functions, classes, |env, name, mark| env.mark_local_with_width(name, mark));
+}
+
+fn record_let_binding(
+    let_stmt: &simple_parser::ast::LetStmt,
+    env: &mut Env,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    store: impl Fn(&mut Env, &str, Option<u8>),
+) {
     let Some(name) = plain_binding_name(&let_stmt.pattern) else {
         // A destructuring Let (`val (q, r) = ..`, `val [q, r] = ..`) rebinds
         // every name it binds without a declared mark of its own: clear them.
-        let mut names: Vec<&str> = Vec::new();
-        visit_pattern_binding_names(&let_stmt.pattern, &mut |n| names.push(n));
-        for n in names {
-            env.set_declared_int_width(n, None);
-        }
+        visit_pattern_binding_names(&let_stmt.pattern, &mut |n| store(env, n, None));
         return;
     };
     let annotation: Option<&Type> = match &let_stmt.ty {
@@ -135,13 +150,24 @@ pub(crate) fn record_let_declared_width(let_stmt: &simple_parser::ast::LetStmt, 
     // `val n = m + 1` with `m: i32`), so later arithmetic on `w`/`n` wraps
     // at the same width the pure-Simple compiler types it with.
     let width = match annotation {
+        Some(_) if !env.track_array_provenance => Env::declared_scalar_mark_of(annotation),
         Some(_) => Env::declared_binding_mark_of(annotation),
         None => match let_stmt.value.as_ref().map(|v| super::expr::static_int_width(v, env)) {
             Some(super::expr::StaticIntWidth::Narrow(w)) => Some(w),
-            _ => None,
+            _ if !env.track_array_provenance => None,
+            _ => let_stmt.value.as_ref().and_then(|v| super::numeric_array::static_kind(v, env, functions, classes)).map(|kind| kind.mark()),
         },
     };
-    env.set_declared_int_width(name, width);
+    // Resolve before publishing the new mark so an alias sees its source.
+    let nominal = if !env.track_array_provenance || width.is_some() { None } else {
+        match annotation {
+            Some(Type::Simple(name)) => classes.get(name).cloned(),
+            Some(_) => None,
+            None => let_stmt.value.as_ref().and_then(|expr| super::numeric_array::static_class(expr, env, functions, classes)),
+        }
+    };
+    store(env, name, width);
+    if let Some(class) = nominal { env.record_binding_class(name, &class); }
 }
 
 /// Scalar half of [`coerce_to_declared_type`]: only the unsigned widths.
@@ -183,6 +209,25 @@ pub(crate) fn coerce_to_declared_signed(value: Value, type_name: &str) -> Value 
     })
 }
 
+/// Float half of [`coerce_to_declared_type`]: an `f32`-declared slot narrows a
+/// `Value::Float` (e.g. an untyped literal or an `f64` intermediate) to
+/// `Value::Float32`, and an `f64`-declared slot widens `Value::Float32`.
+pub(crate) fn coerce_to_declared_float(value: Value, ty: Option<&Type>) -> Value {
+    match ty {
+        Some(Type::Simple(name)) if name == "f32" => match value {
+            Value::Int(i) => Value::Float32(i as f32),
+            Value::Float(f) => Value::Float32(f as f32),
+            other => other,
+        },
+        Some(Type::Simple(name)) if name == "f64" => match value {
+            Value::Int(i) => Value::Float(i as f64),
+            Value::Float32(f) => Value::Float(f as f64),
+            other => other,
+        },
+        _ => value,
+    }
+}
+
 pub(crate) fn coerce_to_declared_unsigned(value: Value, ty: Option<&Type>) -> Value {
     let Some(Type::Simple(type_name)) = ty else {
         return value;
@@ -195,22 +240,14 @@ pub(crate) fn coerce_to_declared_unsigned(value: Value, ty: Option<&Type>) -> Va
         _ => return value,
     };
     match value {
-        Value::Int(i) => {
-            let masked: u64 = match width {
-                8 => (i as u8) as u64,
-                16 => (i as u16) as u64,
-                32 => (i as u32) as u64,
-                _ => i as u64,
-            };
-            Value::UInt { value: masked, width }
-        }
+        Value::Int(i) => super::expr::wrap_uint(i as u64, width),
+        Value::UInt { value, .. } => super::expr::wrap_uint(value, width),
         // f64/f32 initialisers honour the declared width exactly like the
         // explicit `as uN` cast (and the JIT path); see the note on
         // [`coerce_to_declared_signed`].
         Value::Float(f) => float_to_declared_unsigned(f, width),
         Value::Float32(f) => float_to_declared_unsigned(f as f64, width),
-        // Already-typed UInt (literal-suffix path) and non-integers (e.g.
-        // object newtypes around u32) pass through.
+        // Non-integers (e.g. object newtypes around u32) pass through.
         other => other,
     }
 }
@@ -266,7 +303,10 @@ pub(crate) fn coerce_to_declared_field(
 /// (construction, where the picked `ClassDef` may be a same-name overload).
 pub(crate) fn coerce_to_declared_field_of(class_def: &ClassDef, field: &str, value: Value) -> Value {
     match class_def.fields.iter().find(|f| f.name == field) {
-        Some(decl) => coerce_to_declared_unsigned(value, Some(&decl.ty)),
+        Some(decl) => {
+            let value = coerce_to_declared_unsigned(value, Some(&decl.ty));
+            coerce_to_declared_float(value, Some(&decl.ty))
+        }
         None => value,
     }
 }
@@ -321,7 +361,10 @@ fn coerce_store_at_field_place(
         return value;
     };
     match class_def.fields.iter().find(|f| &f.name == field).map(|f| &f.ty) {
-        Some(Type::Array { element: elem, .. }) => coerce_to_declared_unsigned(value, Some(elem.as_ref())),
+        Some(Type::Array { element: elem, .. }) => {
+            let value = coerce_to_declared_unsigned(value, Some(elem.as_ref()));
+            coerce_to_declared_float(value, Some(elem.as_ref()))
+        }
         _ => value,
     }
 }
@@ -487,16 +530,15 @@ pub(crate) const BLOCK_ENUMS: &str = "\u{1}block_enums";
 /// table: under the bare `Enum__m` they clobbered a module-level enum's
 /// statics and another scope's same-named enum, and outlived the scope.
 /// `Enum.m(..)` and `Enum__m(..)` resolve them with one env lookup and run
-/// them like a module static, in a frame that carries only this table
-/// ([`block_enum_frame`]); see [`block_enum_static`].
+/// them like a module static, in a frame that carries only the declaring
+/// scope's lexical block-enum table ([`block_enum_frame`]); see
+/// [`block_enum_static`].
 ///
 /// An enum without statics is bound with an empty group: an explicit shadow
 /// entry, so lookup stops at the innermost declaration instead of reaching an
 /// outer block enum or the module enum of the same name ([`block_enum_visible`]).
 pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut Env) {
     let first = e.methods.iter().find(|m| is_enum_static(m));
-    // The block's pre-scan already bound this declaration: the statement
-    // itself must not clone and rebuild the table a second time.
     if env.is_local(BLOCK_ENUMS) {
         if let Some(Value::Dict(table)) = env.get(BLOCK_ENUMS) {
             if let Some(Value::Dict(group)) = table.get(&e.name) {
@@ -506,12 +548,32 @@ pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut
                     }
                     None => group.is_empty(),
                 };
-                if bound {
+                if bound && env.block_enum_def(&e.name).is_some_and(|d| d.span == e.span) {
                     return;
                 }
             }
         }
     }
+    let mut outer_table = match env.get(BLOCK_ENUMS) {
+        Some(Value::Dict(table)) => (**table).clone(),
+        _ => crate::value::DictMap::default(),
+    };
+    outer_table.shift_remove(&e.name);
+    let outer_defs = env
+        .block_enum_defs_snapshot()
+        .map(|defs| {
+            let mut m = (*defs).clone();
+            m.remove(&e.name);
+            Arc::new(m)
+        })
+        .filter(|m| !m.is_empty());
+    let outer_env = if outer_table.is_empty() && outer_defs.is_none() {
+        Env::shared_empty()
+    } else {
+        let mut frame = block_enum_frame(&Arc::new(outer_table.clone()));
+        frame.set_block_enum_defs(outer_defs.clone());
+        Arc::new(frame)
+    };
     let group: crate::value::DictMap = e
         .methods
         .iter()
@@ -520,18 +582,43 @@ pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut
             let member = Value::Function {
                 name: format!("{}__{}", e.name, method.name),
                 def: Arc::new(FunctionDef { is_static: true, ..method.clone() }),
-                captured_env: Env::shared_empty(),
+                captured_env: Arc::clone(&outer_env),
             };
             (method.name.clone(), member)
         })
         .collect();
-    let mut table = match env.get(BLOCK_ENUMS) {
-        Some(Value::Dict(table)) => (**table).clone(),
-        _ => crate::value::DictMap::default(),
-    };
-    table.insert(e.name.clone(), Value::Dict(Arc::new(group)));
+    let group_arc = Arc::new(group);
+    let mut table = outer_table.clone();
+    table.insert(e.name.clone(), Value::Dict(Arc::clone(&group_arc)));
     env.mark_local(BLOCK_ENUMS);
     env.insert_str(BLOCK_ENUMS, Value::Dict(Arc::new(table)));
+    let def_arc = Arc::new(e.clone());
+    env.insert_block_enum_def(e.name.clone(), Arc::clone(&def_arc));
+    if let Some(cell) = env.block_enum_cell().cloned() {
+        let outer_table_opt = (!outer_table.is_empty()).then(|| Arc::new(outer_table));
+        if let Ok(mut guard) = cell.write() {
+            guard.ready.insert(e.name.clone(), (def_arc, group_arc, outer_table_opt, outer_defs));
+        }
+    }
+}
+
+/// Execute a block-local `enum` declaration statement: registers variants in
+/// thread-local `BLOCK_SCOPED_ENUMS` (and `GLOBAL_ENUMS` when `register_global`
+/// is set for block-closure `it` bodies), binds `EnumName` in `env`, and binds
+/// its lexical statics / ready state.
+pub(crate) fn exec_block_enum_decl(e: &simple_parser::ast::EnumDef, env: &mut Env, register_global: bool) {
+    let def_arc = Arc::new(e.clone());
+    crate::interpreter::insert_block_scoped_enum(e.name.clone(), Arc::clone(&def_arc));
+    if register_global {
+        crate::interpreter::insert_block_global_enum(e.name.clone(), def_arc);
+    }
+    env.insert(
+        e.name.clone(),
+        Value::EnumType {
+            enum_name: e.name.clone(),
+        },
+    );
+    bind_block_enum_statics(e, env);
 }
 
 /// A method of an enum that is called on the enum, not on a value.
@@ -539,9 +626,9 @@ pub(crate) fn is_enum_static(method: &FunctionDef) -> bool {
     method.is_static || !method.params.iter().any(|p| p.name == "self")
 }
 
-/// The callee frame seed of a block-enum static: the block-enum table of the
-/// scope it was reached from, and nothing else (a module static's frame
-/// starts empty).
+/// The callee frame seed of a block-enum static: the block-enum table of its
+/// declaring lexical scope, and nothing else (a module static's frame starts
+/// empty).
 pub(crate) fn block_enum_frame(table: &Arc<crate::value::DictMap>) -> Env {
     let mut frame = Env::new();
     frame.mark_local(BLOCK_ENUMS);
@@ -549,41 +636,157 @@ pub(crate) fn block_enum_frame(table: &Arc<crate::value::DictMap>) -> Env {
     frame
 }
 
-/// Whether `env` sees a block-local enum named `name`, with or without statics
-/// (an enum without statics is an empty shadow entry).
+type ReadyBlockEnumEntry = (
+    Arc<simple_parser::ast::EnumDef>,
+    Arc<crate::value::DictMap>,
+    Option<Arc<crate::value::DictMap>>,
+    Option<Arc<HashMap<String, Arc<simple_parser::ast::EnumDef>>>>,
+);
+
+fn block_enum_ready_in_cell(env: &Env, name: &str) -> Option<ReadyBlockEnumEntry> {
+    let mut cur = env.block_enum_cell().cloned();
+    while let Some(cell_arc) = cur {
+        let Ok(cell) = cell_arc.read() else {
+            break;
+        };
+        if cell.declared.contains(name) {
+            return cell.ready.get(name).cloned();
+        }
+        cur = cell.parent.clone();
+    }
+    None
+}
+
+/// True when `name` is a block-local enum declared in the active lexical
+/// block chain whose `enum` statement has not yet executed (TDZ).
+pub(crate) fn block_enum_uninitialized(env: &Env, name: &str) -> bool {
+    let mut cur = env.block_enum_cell().cloned();
+    while let Some(cell_arc) = cur {
+        let Ok(cell) = cell_arc.read() else {
+            break;
+        };
+        if cell.declared.contains(name) {
+            return !cell.ready.contains_key(name);
+        }
+        cur = cell.parent.clone();
+    }
+    false
+}
+
+/// Error raised when a block-local enum is referenced before its declaration
+/// statement has executed.
+pub(crate) fn block_enum_uninitialized_error(name: &str) -> CompileError {
+    CompileError::semantic(format!("block-local enum `{name}` used before its declaration"))
+}
+
+/// For a mangled `Enum__m` name, returns `Some(Enum)` if `Enum` is an
+/// uninitialized block-local enum in `env`.
+pub(crate) fn block_enum_uninitialized_named<'a>(env: &Env, name: &'a str) -> Option<&'a str> {
+    if env.block_enum_cell().is_none() {
+        return None;
+    }
+    name.match_indices("__")
+        .map(|(at, _)| &name[..at])
+        .find(|enum_name| block_enum_uninitialized(env, enum_name))
+}
+
+/// The lexical `EnumDef` of a visible block-local enum `name` in `env`.
+pub(crate) fn block_enum_def_in_scope(env: &Env, name: &str) -> Option<Arc<simple_parser::ast::EnumDef>> {
+    if block_enum_uninitialized(env, name) {
+        return None;
+    }
+    env.block_enum_def(name)
+        .or_else(|| block_enum_ready_in_cell(env, name).map(|(def, _, _, _)| def))
+}
+
+/// Whether `env` sees an initialized block-local enum named `name`, with or
+/// without statics (an enum without statics is an empty shadow entry).
 pub(crate) fn block_enum_visible(env: &Env, name: &str) -> bool {
-    env.is_local(BLOCK_ENUMS) && matches!(env.get(BLOCK_ENUMS), Some(Value::Dict(table)) if table.contains_key(name))
+    if block_enum_uninitialized(env, name) {
+        return false;
+    }
+    (env.is_local(BLOCK_ENUMS) && matches!(env.get(BLOCK_ENUMS), Some(Value::Dict(table)) if table.contains_key(name)))
+        || block_enum_ready_in_cell(env, name).is_some()
+}
+
+fn block_enum_static_with_defs(
+    env: &Env,
+    enum_name: &str,
+    method: &str,
+) -> Option<(
+    Arc<FunctionDef>,
+    Arc<crate::value::DictMap>,
+    Option<Arc<HashMap<String, Arc<simple_parser::ast::EnumDef>>>>,
+)> {
+    if block_enum_uninitialized(env, enum_name) {
+        return None;
+    }
+    if env.is_local(BLOCK_ENUMS) {
+        if let Some(Value::Dict(table)) = env.get(BLOCK_ENUMS) {
+            if let Some(Value::Dict(group)) = table.get(enum_name) {
+                if let Some(Value::Function { def, captured_env, .. }) = group.get(method) {
+                    let lexical_table = match captured_env.get(BLOCK_ENUMS) {
+                        Some(Value::Dict(outer)) if !outer.is_empty() => {
+                            let mut merged = (**outer).clone();
+                            merged.insert(enum_name.to_string(), Value::Dict(Arc::clone(group)));
+                            Arc::new(merged)
+                        }
+                        _ if table.len() == 1 => Arc::clone(table),
+                        _ => {
+                            let mut only_self = crate::value::DictMap::default();
+                            only_self.insert(enum_name.to_string(), Value::Dict(Arc::clone(group)));
+                            Arc::new(only_self)
+                        }
+                    };
+                    let mut lexical_defs = captured_env
+                        .block_enum_defs_snapshot()
+                        .map(|m| (*m).clone())
+                        .unwrap_or_default();
+                    if let Some(self_def) = block_enum_def_in_scope(env, enum_name) {
+                        lexical_defs.insert(enum_name.to_string(), self_def);
+                    }
+                    let defs_opt = (!lexical_defs.is_empty()).then(|| Arc::new(lexical_defs));
+                    return Some((Arc::clone(def), lexical_table, defs_opt));
+                }
+                return None;
+            }
+        }
+    }
+    let (self_def, group, outer_table_opt, outer_defs_opt) = block_enum_ready_in_cell(env, enum_name)?;
+    let Value::Function { def, .. } = group.get(method)? else {
+        return None;
+    };
+    let mut merged = outer_table_opt.as_deref().cloned().unwrap_or_default();
+    merged.insert(enum_name.to_string(), Value::Dict(Arc::clone(&group)));
+    let mut lexical_defs = outer_defs_opt.as_deref().cloned().unwrap_or_default();
+    lexical_defs.insert(enum_name.to_string(), self_def);
+    Some((Arc::clone(def), Arc::new(merged), Some(Arc::new(lexical_defs))))
 }
 
 /// The static `method` of the block-local enum `enum_name` visible from `env`,
-/// with the block-enum table its frame starts from.
+/// with the declaring scope's block-enum table its frame starts from.
 pub(crate) fn block_enum_static(
     env: &Env,
     enum_name: &str,
     method: &str,
 ) -> Option<(Arc<FunctionDef>, Arc<crate::value::DictMap>)> {
-    // Every frame that sees the table holds it as a local (the declaring
-    // scope, frames copied from it, a static's frame): the cheap test
-    // answers a miss for every module enum dispatch.
-    if !env.is_local(BLOCK_ENUMS) {
-        return None;
-    }
-    let Some(Value::Dict(table)) = env.get(BLOCK_ENUMS) else {
-        return None;
-    };
-    let Some(Value::Dict(group)) = table.get(enum_name) else {
-        return None;
-    };
-    match group.get(method)? {
-        Value::Function { def, .. } => Some((Arc::clone(def), Arc::clone(table))),
-        _ => None,
-    }
+    block_enum_static_with_defs(env, enum_name, method).map(|(def, table, _)| (def, table))
+}
+
+/// [`block_enum_static`] paired with a ready-to-run lexical callee frame
+/// carrying both the declaring scope's `BLOCK_ENUMS` table and its
+/// `block_enum_defs`.
+pub(crate) fn block_enum_static_frame(env: &Env, enum_name: &str, method: &str) -> Option<(Arc<FunctionDef>, Env)> {
+    let (def, table, defs) = block_enum_static_with_defs(env, enum_name, method)?;
+    let mut frame = block_enum_frame(&table);
+    frame.set_block_enum_defs(defs);
+    Some((def, frame))
 }
 
 /// The enum of a mangled `Enum__m` name whose block-local declaration is
 /// visible from `env`: the name is masked, so it must not reach a module `Enum__m`.
 pub(crate) fn block_enum_masked_named<'a>(env: &Env, name: &'a str) -> Option<(&'a str, &'a str)> {
-    if !env.is_local(BLOCK_ENUMS) {
+    if !env.is_local(BLOCK_ENUMS) && env.block_enum_cell().is_none() {
         return None;
     }
     name.match_indices("__")
@@ -594,11 +797,58 @@ pub(crate) fn block_enum_masked_named<'a>(env: &Env, name: &'a str) -> Option<(&
 /// [`block_enum_static`] for a mangled `Enum__m` name. Every `__` is tried as
 /// the separator, so an enum or static whose own name contains `__` resolves.
 pub(crate) fn block_enum_static_named(env: &Env, name: &str) -> Option<(Arc<FunctionDef>, Arc<crate::value::DictMap>)> {
-    if !env.is_local(BLOCK_ENUMS) {
+    if !env.is_local(BLOCK_ENUMS) && env.block_enum_cell().is_none() {
         return None;
     }
     name.match_indices("__")
         .find_map(|(at, _)| block_enum_static(env, &name[..at], &name[at + 2..]))
+}
+
+/// [`block_enum_static_frame`] for a mangled `Enum__m` name.
+pub(crate) fn block_enum_static_frame_named(env: &Env, name: &str) -> Option<(Arc<FunctionDef>, Env)> {
+    if !env.is_local(BLOCK_ENUMS) && env.block_enum_cell().is_none() {
+        return None;
+    }
+    name.match_indices("__")
+        .find_map(|(at, _)| block_enum_static_frame(env, &name[..at], &name[at + 2..]))
+}
+
+/// Fail if `pattern` qualifies an enum variant (`Enum.Variant`) with a
+/// block-local enum declared in the current block whose declaration has not yet
+/// run.
+pub(crate) fn check_pattern_uninitialized_block_enum(
+    pattern: &simple_parser::ast::Pattern,
+    env: &Env,
+) -> Result<(), CompileError> {
+    if env.block_enum_cell().is_none() {
+        return Ok(());
+    }
+    use simple_parser::ast::Pattern;
+    match pattern {
+        Pattern::Enum { name, payload, .. } => {
+            if name != "_" && block_enum_uninitialized(env, name) {
+                return Err(block_enum_uninitialized_error(name));
+            }
+            if let Some(sub) = payload {
+                for p in sub {
+                    check_pattern_uninitialized_block_enum(p, env)?;
+                }
+            }
+        }
+        Pattern::Or(alts) | Pattern::Tuple(alts) | Pattern::Array(alts) => {
+            for p in alts {
+                check_pattern_uninitialized_block_enum(p, env)?;
+            }
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, p) in fields {
+                check_pattern_uninitialized_block_enum(p, env)?;
+            }
+        }
+        Pattern::Typed { pattern: inner, .. } => check_pattern_uninitialized_block_enum(inner, env)?,
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(crate) fn exec_node(
@@ -644,6 +894,9 @@ pub(crate) fn exec_node(
             Ok(Control::Next)
         }
         Node::Let(let_stmt) => {
+            if let Some(message) = crate::impl_duplicate_check::interpreted_let_literal_mismatch(let_stmt) {
+                return Err(CompileError::semantic(message));
+            }
             if let Some(value_expr) = &let_stmt.value {
                 // Validate unit type annotation if present
                 // Type can come from either let_stmt.ty OR from a typed pattern (x: Type)
@@ -694,10 +947,6 @@ pub(crate) fn exec_node(
                         _ => "<pattern>".to_string(),
                     }
                 };
-
-                if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
-                    return Err(CompileError::semantic(message));
-                }
                 // A function/type value can never be an enum value: twin of
                 // the HIR typed-`val` check (reject_callable_for_enum_slot).
                 // Bug: match_on_callable_scrutinee_silently_takes_first_arm_2026-11-14
@@ -714,7 +963,7 @@ pub(crate) fn exec_node(
                 // Validate and constrain value based on type annotation
                 let value = match type_annotation {
                     // `bool` locals take `.?` presence (see `coerce_to_declared_type`).
-                    Some(ty @ Type::Simple(type_name)) if type_name == "bool" => {
+                    Some(ty @ Type::Simple(type_name)) if matches!(type_name.as_str(), "bool" | "f64" | "f32") => {
                         coerce_let_value(value, Some(ty), let_stmt.value.as_ref())
                     }
                     // Coerce to Value::UInt when the annotation is an unsigned integer type
@@ -789,7 +1038,7 @@ pub(crate) fn exec_node(
                             }
                         }
                     }
-                    _ => value,
+                    _ => coerce_let_value(value, type_annotation, let_stmt.value.as_ref()),
                 };
 
                 // Coerce to TraitObject if type annotation is `dyn Trait`
@@ -807,7 +1056,7 @@ pub(crate) fn exec_node(
                 // type exactly as the pure-Simple resolver does
                 // (`CowEnv::declared_int_widths`). A `val w = x as i32` takes the
                 // cast's target; any other re-declaration clears the entry.
-                record_let_declared_width(let_stmt, env);
+                record_let_declared_width(let_stmt, env, functions, classes);
                 let is_mutable = let_stmt.mutability.is_mutable();
                 bind_pattern_value(&let_stmt.pattern, value, is_mutable, env);
             } else {
@@ -842,11 +1091,13 @@ pub(crate) fn exec_node(
                         env.mark_uninit(name);
                     });
                 }
-                record_let_declared_width(let_stmt, env);
+                record_let_declared_width(let_stmt, env, functions, classes);
             }
             Ok(Control::Next)
         }
         Node::Const(const_stmt) => {
+            crate::impl_duplicate_check::check_declared_integer_literal(const_stmt.ty.as_ref(), &const_stmt.value)
+                .map_err(CompileError::semantic)?;
             // E1024 - Const Eval Failed
             let value =
                 evaluate_expr(&const_stmt.value, env, functions, classes, enums, impl_methods).map_err(|e| {
@@ -869,6 +1120,8 @@ pub(crate) fn exec_node(
             Ok(Control::Next)
         }
         Node::Static(static_stmt) => {
+            crate::impl_duplicate_check::check_declared_integer_literal(static_stmt.ty.as_ref(), &static_stmt.value)
+                .map_err(CompileError::semantic)?;
             let value = evaluate_expr(&static_stmt.value, env, functions, classes, enums, impl_methods)?;
             let value = coerce_to_declared_type(value, static_stmt.ty.as_ref());
             env.insert(static_stmt.name.clone(), value);
@@ -1183,15 +1436,8 @@ pub(crate) fn exec_node(
             Ok(Control::Next)
         }
         Node::Enum(e) => {
-            // Register enum type in local scope via thread-local (restored on block/match exit)
-            crate::interpreter::insert_block_scoped_enum(e.name.clone(), Arc::new(e.clone()));
-            env.insert(
-                e.name.clone(),
-                Value::EnumType {
-                    enum_name: e.name.clone(),
-                },
-            );
-            bind_block_enum_statics(e, env);
+            // Register enum type in local scope via thread-local and env (restored on block/match exit)
+            exec_block_enum_decl(e, env, false);
             Ok(Control::Next)
         }
         // A `use` written inside a function body or any block. Without this arm
@@ -1566,6 +1812,13 @@ pub(crate) fn exec_assignment(
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
     lazy_assign_target(&assign.target, env, functions, classes)?;
+    let _array_target = if matches!(&assign.value, Expr::Array(_) | Expr::ArrayRepeat { .. }) {
+        super::numeric_array::static_kind(&assign.target, env, functions, classes)
+            .and_then(|kind| kind.float_or_erased_array_type())
+            .map(|ty| super::push_expected_target_type(Some(ty)))
+    } else {
+        None
+    };
     if let Expr::Identifier(name) = &assign.target {
         // Check if this is a first-time assignment (implicit declaration)
         let is_first_assignment = !env.contains_key(name);
@@ -1737,8 +1990,14 @@ pub(crate) fn exec_assignment(
         }
 
         // Handle method calls on objects - need to persist mutations to self
-        let (value, update) =
-            handle_method_call_with_self_update(&assign.value, env, functions, classes, enums, impl_methods)?;
+        let declared_f32_ty = env
+            .is_declared_f32(name)
+            .then(|| Type::Simple("f32".to_string()));
+        let (value, update) = {
+            let _expected_guard = super::push_expected_target_type(declared_f32_ty.clone());
+            handle_method_call_with_self_update(&assign.value, env, functions, classes, enums, impl_methods)?
+        };
+        let value = coerce_to_declared_float(value, declared_f32_ty.as_ref());
         // Apply side effects from 'me' methods to the receiver object
         // But always do the explicit assignment - the user's assignment takes precedence
         if let Some((ref obj_name, ref new_self)) = update {
@@ -2192,6 +2451,9 @@ pub(crate) fn exec_assignment(
     } else if let Expr::Index { receiver, index } = &assign.target {
         // Handle index assignment: arr[i] = value or dict["key"] = value or self.dict[key] = value
         let mut value = evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?;
+        if let Some(elem) = super::numeric_array::static_kind(receiver, env, functions, classes).and_then(|kind| kind.element()) {
+            value = elem.checked_element(value)?;
+        }
         // A call-result root (`get()[i()] = v`): evaluate the call once after
         // the RHS, then the indices, and write through the bound result.
         if let Some((target, binding)) =
@@ -3248,6 +3510,7 @@ fn augmented_through_place(
         }
         None => rhs_value,
     };
+    let new_value = coerce_store_at_place(env, &place, new_value, classes);
     if super::place::write_place(env, &place, new_value) {
         return Ok(Some(Control::Next));
     }
@@ -3338,9 +3601,15 @@ pub(crate) fn exec_augmented_assignment(
         }
 
         // Evaluate the RHS (unless the string fast path already did it)
+        let declared_f32_ty = env
+            .is_declared_f32(name)
+            .then(|| Type::Simple("f32".to_string()));
         let mut rhs_value = match pre_evaluated_rhs {
             Some(v) => v,
-            None => evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?,
+            None => {
+                let _expected_guard = super::push_expected_target_type(declared_f32_ty.clone());
+                evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?
+            }
         };
 
         // If suspension, await the value
@@ -3379,6 +3648,7 @@ pub(crate) fn exec_augmented_assignment(
             // Simple ~= assignment
             rhs_value
         };
+        let new_value = coerce_to_declared_float(new_value, declared_f32_ty.as_ref());
 
         // A non-local name that lives in MODULE_GLOBALS (every top-level `var`)
         // is read back from there (expr/literals.rs), so sync it like the plain
@@ -3441,6 +3711,7 @@ pub(crate) fn exec_augmented_assignment(
                             rhs_value
                         };
 
+                        let new_value = coerce_to_declared_field(&class, field, new_value, classes);
                         Arc::make_mut(&mut fields).insert(field.clone(), new_value);
                         env.insert(obj_name.clone(), Value::Object { class, fields });
                         Ok(Control::Next)
@@ -3466,6 +3737,7 @@ pub(crate) fn exec_augmented_assignment(
                         } else {
                             rhs_value
                         };
+                        let new_value = coerce_to_declared_field(instance.class(), field, new_value, classes);
                         instance.set_field(field.clone(), new_value);
                         env.insert(obj_name.clone(), Value::ClassInstance(instance));
                         Ok(Control::Next)
@@ -3508,6 +3780,7 @@ pub(crate) fn exec_augmented_assignment(
                                 rhs_value
                             };
 
+                            let new_value = coerce_to_declared_field(&class, field, new_value, classes);
                             Arc::make_mut(&mut fields).insert(field.clone(), new_value);
                             MODULE_GLOBALS.with(|cell| {
                                 cell.borrow_mut()
@@ -3536,6 +3809,7 @@ pub(crate) fn exec_augmented_assignment(
                             } else {
                                 rhs_value
                             };
+                            let new_value = coerce_to_declared_field(instance.class(), field, new_value, classes);
                             instance.set_field(field.clone(), new_value);
                             MODULE_GLOBALS.with(|cell| {
                                 cell.borrow_mut()
@@ -4731,11 +5005,30 @@ mod declared_signed_binding_tests {
 
     #[test]
     fn out_of_range_value_bound_to_declared_i32_wraps() {
-        // Divide in-program: `main`'s own i32 truncation would hide the width.
-        let local = "fn probe() -> i64:\n    val x: i32 = 3000000000\n    x / 1000\nmain = probe()\n";
-        assert_eq!(run(local), -1294967);
-        let param = "fn echo32(x: i32) -> i64:\n    x / 1000\nmain = echo32(3000000000)\n";
-        assert_eq!(run(param), -1294967);
+        // REQ-1147 rejects literals before evaluation. Use a computed i64
+        // to test runtime narrowing, then divide before main truncates.
+        let local = "fn probe() -> i64:\n    val x: i32 = wide()\n    x / 1000\nmain = probe()\n";
+        let param = "fn echo32(x: i32) -> i64:\n    x / 1000\nmain = echo32(wide())\n";
+        for source in [local, param] {
+            crate::interpreter::clear_interpreter_state();
+            assert_eq!(run(&format!("fn wide() -> i64:\n    3000000000\n{source}")), -1294967);
+        }
+    }
+
+    #[test]
+    fn out_of_range_i32_literals_are_rejected_before_narrowing() {
+        for literal in ["3000000000", "-2147483649"] {
+            for source in [
+                format!("fn probe() -> i64:\n    val x: i32 = {literal}\n    x\nmain = probe()\n"),
+                format!("fn echo32(x: i32) -> i64:\n    x\nmain = echo32({literal})\n"),
+            ] {
+                crate::interpreter::clear_interpreter_state();
+                let module = Parser::new(&source).parse().expect("parse");
+                let error = evaluate_module(&module.items).expect_err("out-of-range i32 literal").to_string();
+                assert!(error.contains("E1003"), "{error}");
+                assert!(error.contains(&format!("literal {literal} is out of range for i32")), "{error}");
+            }
+        }
     }
 
     #[test]

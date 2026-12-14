@@ -13,14 +13,15 @@ use app.compiler_entrypoint.source_authority.{compiler_source_authority_acquire_
     compiler_source_authority_inherit_v1, compiler_source_authority_publish_v1,
     compiler_source_authority_clear_v1}
 use app.compiler_entrypoint.derived_composition.{compiler_cuda_composition_root_v1, compiler_cuda_composition_selector_v1}
-use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1,
+use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1,
     compile_source_inventory_checkout_cache_root_v1}
 use app.io.time_ops (time_now_unix_micros)
 use compiler.driver.driver_library_mode_resolution_v1.{driver_library_mode_resolve_v1,
     driver_library_mode_native_owner_v1}
+use compiler.driver.driver_library_unit_scope_v1.{driver_library_unit_scope_prepare_v1, driver_library_unit_import_check_v1}
 use app.io._CliCompile.native_build_snapshot_roots.{native_build_snapshot_source_roots_v1,
     native_build_scv_inherited_snapshot_action_v1}
-use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_async_mut.io.file_meta.{file_exists, file_size_raw}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.driver.driver_entry_closure_core.{
     _driver_text_bucket_set_new,
@@ -28,15 +29,19 @@ use compiler.driver.driver_entry_closure_core.{
     _driver_entry_import_dirname, _driver_physical_source_key,
     driver_resolve_closure_import_v1, driver_closure_native_owner_v1,
     driver_closure_import_specs_v1, driver_closure_importer_module_v1,
+    driver_closure_original_sources_v2,
+    driver_required_bare_imports_v1, driver_missing_bare_import_error_v1,
     driver_entry_scan_cache_release
 }
+use compiler.driver.driver_preclosed_alias_authority_v2.{PreclosedAliasOriginalV2,
+    PreclosedAliasEdgeV2, preclosed_alias_import_v2, preclosed_alias_capture_originals_v2}
 use compiler.common.source_root_resolution.{SourceRootResolutionV1}
 use app.io._CliCompile.native_build_mcdc_closure.{native_build_mcdc_closure_spec_v1}
 use app.cli.native_build_parse_closure_scratch.{native_build_parse_closure_stage_end_v1}
-use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
     transient_scope_end}
-use std.nogc_sync_mut.fs.host_path.{host_path_release_cached_platform_v1}
-use std.scv.compile_snapshot.{
+use std.common.fs.host_path.{host_path_release_cached_platform_v1}
+use compiler.driver.scv.compile_snapshot.{
     scv_compile_snapshot_open_v1
 }
 @unsafe(reason: "raw path expansion; empty text is the invalid-or-expansion-failure sentinel", capabilities: [ffi])
@@ -121,7 +126,7 @@ pub fn native_build_closure_source_roots_v1(entry: text, source_dirs: [text]) ->
         val mapped = _nb_scv_snapshot_path_v1(root)
         if mapped == "" or not mapped.starts_with(prefix):
             return Err("SOURCE_ROOT_MAPPING_MISSING: " + root)
-        selectors = selectors.push(mapped.substring(prefix.len()))
+        selectors = selectors.push(mapped.substring(prefix.byte_len()))
     Ok(selectors)
 
 pub fn native_build_closure_release_snapshot_memo_v1():
@@ -150,7 +155,7 @@ fn _nb_scv_relative_path_v1(path: text) -> text:
     val prefix = root + "/"
     if not absolute.starts_with(prefix):
         return ""
-    absolute.substring(prefix.len(), absolute.byte_len())
+    absolute.substring(prefix.byte_len(), absolute.byte_len())
 
 fn _nb_scv_snapshot_build_path_v1(checkout: text, snapshot_root: text, path: text, relative: text) -> text:
     # Ordinary generated sources are admitted verbatim. Only CUDA composition
@@ -286,12 +291,16 @@ fn _nb_scv_freeze_v1(entry: text, source_dirs: [text]) -> (bool, text, [text]):
                 _cli_eprint("SCV-W-DRIFT: frozen revision retained; schedule a new build")
     val frozen_entry = _nb_scv_snapshot_path_v1(entry)
     if frozen_entry == "" or not _nb_file_exists_raw(frozen_entry):
+        _nb_scv_snapshot_root_v1 = ""
+        compiler_source_authority_clear_v1()
         _cli_eprint("SCV-E-ENTRY: entry absent from frozen inventory")
         return (false, "", [])
     var frozen_dirs: [text] = []
     for source_dir in effective_roots:
         val frozen = _nb_scv_snapshot_path_v1(source_dir)
         if frozen == "":
+            _nb_scv_snapshot_root_v1 = ""
+            compiler_source_authority_clear_v1()
             _cli_eprint("SCV-E-SOURCE: source root absent from frozen inventory")
             return (false, "", [])
         frozen_dirs = frozen_dirs.push(frozen)
@@ -317,11 +326,18 @@ fn _nb_normalize_source_dirs(source_dirs: [text]) -> [text]:
 
 # Live state carried between bounded coordinator walk stages. Source text,
 # resolver answers, and visibility observations deliberately stay outside.
+pub struct NativeBuildClosureAliasWalkV2:
+    paths: [text]
+    originals: [PreclosedAliasOriginalV2]
+    edges: [PreclosedAliasEdgeV2]
+
 struct NativeBuildClosureChunkV1:
     queue: [text]
     discovered: Dict<text, bool>
     result: [text]
     resolve_cache: Dict<text, text>
+    alias_originals: [PreclosedAliasOriginalV2]
+    alias_edges: [PreclosedAliasEdgeV2]
     frozen: bool
     frozen_entry: text
     frozen_source_dirs: [text]
@@ -384,24 +400,68 @@ fn _nb_closure_chunk_checkpoint_v1(mut state: NativeBuildClosureChunkV1) -> bool
     state.result = _nb_closure_text_array_copy_v1(state.result)
     state.discovered = _nb_closure_bool_dict_copy_v1(state.discovered)
     state.resolve_cache = _nb_closure_text_dict_copy_v1(state.resolve_cache)
+    var originals: [PreclosedAliasOriginalV2] = []
+    for row in state.alias_originals: originals.push(row)
+    state.alias_originals = originals
+    var edges: [PreclosedAliasEdgeV2] = []
+    for row in state.alias_edges: edges.push(row)
+    state.alias_edges = edges
     true
+
+const NATIVE_BUILD_CLOSURE_MAX_SOURCES: i64 = 8192
+const NATIVE_BUILD_CLOSURE_MAX_SOURCE_BYTES: i64 = 8 * 1024 * 1024
+const NATIVE_BUILD_CLOSURE_MAX_TOTAL_BYTES: i64 = 256 * 1024 * 1024
+
+# The queue retains visited paths, including the entry, across chunk checkpoints.
+fn _nb_closure_queue_full_v1(queue: [text]) -> bool:
+    if queue.len() >= NATIVE_BUILD_CLOSURE_MAX_SOURCES:
+        return true
+    false
+
+fn _nb_closure_size_error_v1(source_bytes: i64, total_bytes: i64) -> text:
+    if source_bytes < 0:
+        return "cannot determine source size"
+    if source_bytes > NATIVE_BUILD_CLOSURE_MAX_SOURCE_BYTES:
+        return "source exceeds 8 MiB"
+    if total_bytes > NATIVE_BUILD_CLOSURE_MAX_TOTAL_BYTES - source_bytes:
+        return "sources exceed 256 MiB in total"
+    ""
+
+# A coordinator receipt carries verified byte counts. Apply the same
+# limits without opening the snapshot files again in every worker.
+pub fn native_build_preclosed_limit_error_v1(byte_counts: [i64]) -> text:
+    if byte_counts.len() > NATIVE_BUILD_CLOSURE_MAX_SOURCES:
+        return "entry closure exceeds 8192 sources"
+    var total: i64 = 0
+    for size in byte_counts:
+        val reason = _nb_closure_size_error_v1(size, total)
+        if reason != "":
+            return reason
+        total = total + size
+    ""
 
 pub fn _native_build_entry_closure(entry: text, source_dirs: [text], library_mode: text = "") -> [text]:
     _native_build_entry_closure_chunked_v1(entry, source_dirs, library_mode, 0)
 
 pub fn _native_build_entry_closure_chunked_v1(entry: text, source_dirs: [text],
         library_mode: text = "", checkpoint_every: i64 = 0) -> [text]:
+    _native_build_entry_closure_capture_v2(entry, source_dirs, library_mode,
+        checkpoint_every, false).paths
+
+# reason: capture is the existing closure walk's bounded wire option, not a second scan
+@allow(primitive_api)
+pub fn _native_build_entry_closure_capture_v2(entry: text, source_dirs: [text],
+        library_mode: text, checkpoint_every: i64, capture_aliases: bool) -> NativeBuildClosureAliasWalkV2:
     # BFS the entry's import closure so --entry-closure compiles only reachable
-    # modules (one `main`), not every file in the --source dirs. Over-approximates
-    # safely: an unresolved `use` is skipped; a genuinely missing import still
-    # errors in the compile phase.
+    # modules (one `main`), not every file in the --source dirs. A missing
+    # selective bare import must be diagnosed before freezing the alias graph.
     # SCV freeze is an optional consistency/caching layer (a frozen,
     # content-addressed snapshot of the source tree). `_nb_scv_freeze_v1`
     # fails closed whenever there is no admitted source inventory to freeze
     # against (`compile_source_inventory_read_current_v1`), which is the case
     # in EVERY worktree on this host: the inventory is maintained purely by
     # explicit event submission from a git/filesystem watcher adapter
-    # (src/lib/scv/compile_source_inventory.spl: "this module never
+    # (src/compiler/80.driver/scv/compile_source_inventory.spl: "this module never
     # discovers files"), and nothing here ever ran one.
     #
     # Before this fix, a failed freeze made this function return `[]`
@@ -422,6 +482,10 @@ pub fn _native_build_entry_closure_chunked_v1(entry: text, source_dirs: [text],
     # is not guaranteed to be seen atomically) is available ONLY as an
     # explicit opt-in via `SIMPLE_SCV_FREEZE_FALLBACK=1`, which prints its own
     # one-line notice when it takes effect.
+    val unit_scope_error = driver_library_unit_scope_prepare_v1(entry)
+    if unit_scope_error != "":
+        _cli_eprint(unit_scope_error)
+        return NativeBuildClosureAliasWalkV2([], [], [])
     val frozen = _nb_scv_freeze_v1(entry, source_dirs)
     val freeze_fallback_enabled = (env_get("SIMPLE_SCV_FREEZE_FALLBACK") ?? "") == "1"
     # A user entry outside every admitted root (`native-build /tmp/hello.spl`)
@@ -439,9 +503,9 @@ pub fn _native_build_entry_closure_chunked_v1(entry: text, source_dirs: [text],
             "SIMPLE_SCV_FREEZE_FALLBACK=1 to opt into an unfrozen direct " +
             "filesystem scan instead (weaker consistency guarantee), or " +
             "populate an admitted source inventory first (see " +
-            "src/lib/scv/compile_source_inventory.spl).")
+            "src/compiler/80.driver/scv/compile_source_inventory.spl).")
         _nb_scv_unfrozen_closure_v1 = false
-        return []
+        return NativeBuildClosureAliasWalkV2([], [], [])
     if not frozen.0 and user_entry_unfrozen and not freeze_fallback_enabled:
         _cli_eprint(
             "SCV-W-USER-ENTRY: entry is outside the admitted source roots; " +
@@ -462,16 +526,16 @@ pub fn _native_build_entry_closure_chunked_v1(entry: text, source_dirs: [text],
     var manifest_snapshot_id = ""
     if frozen_snapshot:
         val checkout = _nb_path_absolute_raw(".")
-        if checkout.is_none(): return []
+        if checkout.is_none(): return NativeBuildClosureAliasWalkV2([], [], [])
         val authority_root = compile_source_inventory_plain_checkout_v1(checkout.unwrap())
         val authority = compiler_source_authority_open_published_v1(authority_root)
         if not authority.valid or authority.snapshot.snapshot_root != _nb_scv_snapshot_root_v1:
             _cli_eprint("visibility manifest snapshot authority mismatch")
-            return []
+            return NativeBuildClosureAliasWalkV2([], [], [])
         val maps = compiler_source_authority_visibility_maps_v1(authority_root, authority)
         if maps.is_err():
             _cli_eprint(maps.unwrap_err())
-            return []
+            return NativeBuildClosureAliasWalkV2([], [], [])
         manifest_inventory = maps.unwrap().0
         manifest_selected = maps.unwrap().1
         manifest_snapshot_id = authority.snapshot.revision_id + ":" + authority.snapshot.inventory_digest
@@ -487,28 +551,33 @@ pub fn _native_build_entry_closure_chunked_v1(entry: text, source_dirs: [text],
     discovered[_driver_physical_source_key(frozen_entry)] = true
     var result: [text] = []
     var resolve_cache: Dict<text, text> = {}
+    var alias_originals: [PreclosedAliasOriginalV2] = []
+    var alias_edges: [PreclosedAliasEdgeV2] = []
     var closure_source_dirs = _nb_normalize_source_dirs(frozen_source_dirs)
     var walk_library_mode = library_mode
     val visibility_roots_prevalidated = frozen_snapshot and
         visibility_manifest_roots_valid_v1(_nb_scv_snapshot_root_v1, frozen_source_dirs) == ""
     var qi = 0
+    var total_source_bytes: i64 = 0
     var timing_file_start_us: i64 = 0
     while qi < queue.len():
         if checkpoint_every > 0 and result.len() > 0 and
                 result.len() % checkpoint_every == 0 and qi < queue.len():
             var chunk = NativeBuildClosureChunkV1(queue, discovered, result, resolve_cache,
-                frozen_snapshot, frozen_entry, frozen_source_dirs, closure_source_dirs,
+                alias_originals, alias_edges, frozen_snapshot, frozen_entry, frozen_source_dirs, closure_source_dirs,
                 manifest_inventory, manifest_selected, manifest_snapshot_id, walk_library_mode, qi,
                 _nb_scv_snapshot_key_v1, _nb_scv_snapshot_root_v1,
                 _nb_scv_snapshot_revision_v1, _nb_scv_snapshot_commit_v1,
                 _nb_scv_snapshot_tree_v1, _nb_scv_snapshot_inventory_v1)
             if not _nb_closure_chunk_checkpoint_v1(chunk):
                 _cli_eprint("native-build: closure chunk scratch retirement failed")
-                return []
+                return NativeBuildClosureAliasWalkV2([], [], [])
             queue = chunk.queue
             discovered = chunk.discovered
             result = chunk.result
             resolve_cache = chunk.resolve_cache
+            alias_originals = chunk.alias_originals
+            alias_edges = chunk.alias_edges
             frozen_snapshot = chunk.frozen
             frozen_entry = chunk.frozen_entry
             frozen_source_dirs = chunk.frozen_source_dirs
@@ -522,6 +591,13 @@ pub fn _native_build_entry_closure_chunked_v1(entry: text, source_dirs: [text],
         qi = qi + 1
         if trace_timing:
             timing_file_start_us = time_now_unix_micros()
+        # Preflight before visibility analysis or the cached source scan reads f.
+        val source_bytes = file_size_raw(f)
+        val size_error = _nb_closure_size_error_v1(source_bytes, total_source_bytes)
+        if size_error != "":
+            _cli_eprint("native-build: entry closure {size_error}: {f}")
+            return NativeBuildClosureAliasWalkV2([], [], [])
+        total_source_bytes = total_source_bytes + source_bytes
         result.append(f)
         if frozen_snapshot:
             # Validate policy inputs in the same frozen snapshot, but do not
@@ -535,7 +611,7 @@ pub fn _native_build_entry_closure_chunked_v1(entry: text, source_dirs: [text],
                     frozen_source_dirs, manifest_snapshot_id, manifest_inventory, manifest_selected)
             if observations.is_err():
                 _cli_eprint(observations.unwrap_err())
-                return []
+                return NativeBuildClosureAliasWalkV2([], [], [])
         # A start marker must precede the cached scan: completion-only timing
         # cannot identify the physical source when that scan itself times out.
         driver_closure_scan_phase_trace("closure_node:start", f)
@@ -556,15 +632,32 @@ pub fn _native_build_entry_closure_chunked_v1(entry: text, source_dirs: [text],
         # driver worker walk's own functions (driver_resolve_closure_import_v1):
         # the two walks must bind every spelling to the same physical file.
         var module_paths = driver_closure_import_specs_v1(f)
+        val authored_count = module_paths.len()
         driver_closure_scan_phase_trace("closure_node:scanned", f)
         if f == frozen_entry:
             val mcdc_spec = native_build_mcdc_closure_spec_v1(env_get("SIMPLE_MCDC_MODE") ?? "")
             if mcdc_spec != "": module_paths.push(mcdc_spec)
         val importer_dir = _driver_entry_import_dirname(f)
-        val importer_module = driver_closure_importer_module_v1(f)
+        # The old importer helper already loads this cached source and picks
+        # its first canonical module name. Keep that row, and capture all
+        # original logical names without retaining the source body.
+        val originals = driver_closure_original_sources_v2(f)
+        val importer_module = if originals.is_empty():
+            driver_closure_importer_module_v1(f)
+        else: originals[0].module_name
+        val importer_key = _driver_physical_source_key(f)
+        if capture_aliases:
+            val captured = preclosed_alias_capture_originals_v2(_nb_scv_snapshot_root_v1, importer_key, originals)
+            if captured.is_err():
+                _cli_eprint(captured.unwrap_err())
+                return NativeBuildClosureAliasWalkV2([], [], [])
+            for row in captured.unwrap(): alias_originals.push(row)
+        var import_index = 0
+        var bare_imports_checked = false
+        var required_bare_imports: [text] = []
         for mp in module_paths:
-            # Bare spellings bind importer-relative, so cache per directory.
-            val cache_key = importer_dir + "|" + mp
+            val context = preclosed_alias_import_v2(importer_dir, importer_module, mp, walk_library_mode)
+            val cache_key = context.cache_key
             var rp = ""
             if resolve_cache.has(cache_key):
                 rp = resolve_cache[cache_key]
@@ -573,25 +666,48 @@ pub fn _native_build_entry_closure_chunked_v1(entry: text, source_dirs: [text],
                     case Ok(value): value
                     case Err(reason):
                         _cli_eprint(reason)
-                        return []
+                        return NativeBuildClosureAliasWalkV2([], [], [])
                 match selected:
                     case SourceRootResolutionV1.Found(path):
-                        val spelling = if mp.starts_with(".") and not mp.starts_with(".."): importer_module + mp else: mp
-                        rp = driver_library_mode_native_owner_v1(path, spelling, importer_dir, walk_library_mode, importer_module)
+                        rp = driver_library_mode_native_owner_v1(path, context.authored, importer_dir, walk_library_mode, importer_module)
                     case SourceRootResolutionV1.Missing: ()
                     case SourceRootResolutionV1.Ambiguous(directory):
                         _cli_eprint("SOURCE_ROOT_AMBIGUOUS: import '{mp}' has competing numbered directories under '{directory}'")
-                        return []
+                        return NativeBuildClosureAliasWalkV2([], [], [])
                 resolve_cache[cache_key] = rp
+            # Cached misses are directory-relative. A declaration belongs to
+            # this file, even when another file used the same spelling.
+            if rp == "" and import_index < authored_count and not mp.contains(".") and not originals.is_empty():
+                if not bare_imports_checked:
+                    required_bare_imports = driver_required_bare_imports_v1(originals[0].content)
+                    bare_imports_checked = true
+                val missing_error = driver_missing_bare_import_error_v1(required_bare_imports, mp, f)
+                if missing_error != "":
+                    _cli_eprint(missing_error)
+                    return NativeBuildClosureAliasWalkV2([], [], [])
+            # Unit-aware admission (semantic_library_units.md §5 item 5): checked
+            # on cache hits too, since the cache is keyed by importer DIRECTORY.
+            if rp != "":
+                val unit_error = driver_library_unit_import_check_v1(f, rp, mp)
+                if unit_error != "":
+                    _cli_eprint(unit_error)
+                    return NativeBuildClosureAliasWalkV2([], [], [])
             if trace_closure and f == frozen_entry:
                 _cli_eprint("[native-build] closure import {mp} -> {rp}")
+            if capture_aliases and import_index < authored_count:
+                val target_key = if rp == "": "" else: _driver_physical_source_key(rp)
+                alias_edges.push(PreclosedAliasEdgeV2(importer_key, context.authored, target_key, context.logical))
+            import_index = import_index + 1
             if rp != "":
                 val rp_key = _driver_physical_source_key(rp)
                 if not discovered.contains_key(rp_key):
+                    if _nb_closure_queue_full_v1(queue):
+                        _cli_eprint("native-build: entry closure exceeds 8192 sources: {rp}")
+                        return NativeBuildClosureAliasWalkV2([], [], [])
                     queue.append(rp)
                     discovered[rp_key] = true
         if trace_timing:
             val elapsed_us = time_now_unix_micros() - timing_file_start_us
             val len_suffix = if trace_content_len >= 0: " content_len={trace_content_len}" else: ""
             _cli_eprint("[native-build] closure timing n={result.len()} queued={queue.len()} elapsed_us={elapsed_us} imports={module_paths.len()}{len_suffix} file={f}")
-    result
+    NativeBuildClosureAliasWalkV2(result, alias_originals, alias_edges)

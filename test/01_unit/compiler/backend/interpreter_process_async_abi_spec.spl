@@ -1,0 +1,65 @@
+# @req REQ-01
+use std.spec.{describe, it, expect}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+fn _call_abi(name: text, args: [Value]) -> text:
+    if val response = interpreter_run_abi(name, "std.nogc_sync_mut.io.process_ops", true, args, []):
+        match response:
+            case Err(error): return "error:" + error.message
+            case Ok(value):
+                match value:
+                    case Value.Int(n): return "int:" + n.to_text()
+                    case Value.Bool(b): return if b: "bool:true" else: "bool:false"
+                    case _: return "other"
+    "unhandled"
+
+fn _int_of(res: text) -> i64:
+    if not res.starts_with("int:"):
+        return -999999
+    res.substring(4).to_i64() ?? -999999
+
+describe "async and session process externs in HIR interpreter ABI":
+    it "spawns and waits an async child via rt_process_spawn_async_value and rt_process_wait":
+        val pid_res = _call_abi("rt_process_spawn_async_value", [
+            Value.String("/usr/bin/true"),
+            Value.Array([])
+        ])
+        val pid = _int_of(pid_res)
+        expect(pid > 0).to_equal(true)
+        expect(_call_abi("rt_process_wait", [Value.Int(pid), Value.Int(5000)])).to_equal("int:0")
+
+    it "spawns with environment via rt_process_spawn_async_env_v1":
+        val pid_res = _call_abi("rt_process_spawn_async_env_v1", [
+            Value.String("/bin/sh"),
+            Value.Array([Value.String("-c"), Value.String("test \"$SB_ABI_ENV\" = ok")]),
+            Value.Array([Value.String("SB_ABI_ENV=ok")]),
+            Value.Int(0)
+        ])
+        val pid = _int_of(pid_res)
+        expect(pid > 0).to_equal(true)
+        expect(_call_abi("rt_process_wait", [Value.Int(pid), Value.Int(5000)])).to_equal("int:0")
+
+    it "handles session tree spawn, poll, wait, and kill when supported":
+        val sup = _int_of(_call_abi("rt_process_tree_support", []))
+        if sup == 0:
+            val pid_res = _call_abi("rt_process_spawn_session_value", [
+                Value.String("/bin/sleep"),
+                Value.Array([Value.String("10")])
+            ])
+            val pid = _int_of(pid_res)
+            expect(pid > 0).to_equal(true)
+            expect(_call_abi("rt_process_session_is_running", [Value.Int(pid)])).to_equal("int:1")
+            expect(_call_abi("rt_process_kill_tree", [Value.Int(pid)])).to_equal("int:0")
+            val waited = _int_of(_call_abi("rt_process_session_wait", [Value.Int(pid), Value.Int(5000)]))
+            expect(waited != -2).to_equal(true)
+        else:
+            expect(sup < 0).to_equal(true)
+
+    it "rejects malformed arguments cleanly before touching process APIs":
+        expect(_call_abi("rt_process_spawn_async_value", [Value.String("/usr/bin/true")])).to_start_with("error:")
+        expect(_call_abi("rt_process_spawn_async_value", [Value.Int(1), Value.Array([])])).to_start_with("error:")
+        expect(_call_abi("rt_process_spawn_async_env_v1", [
+            Value.String("/usr/bin/true"), Value.Array([]), Value.Int(0), Value.Int(0)
+        ])).to_start_with("error:")
+        expect(_call_abi("rt_process_wait", [Value.Int(1)])).to_start_with("error:")

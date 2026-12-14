@@ -73,3 +73,22 @@ inside an `it` body counts as passed, which would hide the gap.
 - The spec hard-codes `$REPO/bin/simple` instead of honouring `SIMPLE_BINARY`,
   which `test_runner_child_exec_spec` honours. That makes it unrunnable in
   worktrees.
+
+## Resolution 2026-12-11 (owner decision: retire)
+
+Owner decision taken on release/1.0.0 @ ba39f22f819: option 2 — RETIRE the spec.
+The planner surface was deliberately removed by 34c8e300340 (2026-06-27); the spec
+has been knowingly RED since June; and option 1 (adopting the shared log options on
+the real runner) is a production runner CLI feature change for the test-runner lane,
+not a testing-lane repair.
+
+Actions:
+- Deleted test/02_integration/app/test_runner_new_log_modes_spec.spl (7 examples
+  pinning the retired planner/JSON surface).
+- Deleted its generated manual doc/06_spec/02_integration/app/test_runner_new_log_modes_spec.md
+  (generated from the retired spec; leaving it would dangle).
+- REQ-TEST-RUNNER-LOGMODE-001 pin retired with the spec; the live machine-readable
+  runner contract remains --format=sdn per test_runner_args.spl:166-167,242-245.
+
+This is a retirement of a dead spec, not a counter-green deletion: the pinned
+product surface no longer exists in any build.

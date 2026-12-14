@@ -1,0 +1,132 @@
+# Value semantics of the parse-fibers child's per-file scopes
+# (CompilerDriver.parse_tldr_companion_scoped_v1 /
+# warm_skeleton_frontend_cache_scoped_v1,
+# doc/08_tracking/bug/parse_fiber_child_unscoped_tldr_render_2026-12-09.md):
+# the scoped route returns and publishes the same TLDR text the retained route
+# rendered, a parse error yields the error and publishes nothing, the skeleton
+# warm agrees with the retained route, and every call closes its scope.
+use std.spec.*
+use app.io.mod.{cwd, secure_temp_dir, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_source_parse_selected.*
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_types.{CompileMode}
+use compiler.driver.cache.module_artifacts_v1.{module_artifact_module_id_v1,
+    module_tldr_companion_render_sections_v1, module_tldr_companion_view_sections_v1}
+use compiler.driver.driver_hir_worker_surface_v1.{driver_hir_worker_skeleton_text_v1}
+use compiler.core.parser.{par_had_error_get, par_had_error_clear_v1}
+use compiler.core.types.{reset_all_pools}
+
+val GOOD_PATH = "test/fixtures/parse_fiber/alpha.spl"
+val GOOD_SOURCE = "pub struct Point:\n    x: i64\n    y: i64\n\npub fn alpha(beta: i64) -> i64:\n    beta + 41\n"
+val OTHER_PATH = "test/fixtures/parse_fiber/delta.spl"
+val OTHER_SOURCE = "pub fn delta(name: text) -> text:\n    name\n"
+val BROKEN_PATH = "test/fixtures/parse_fiber/broken.spl"
+val BROKEN_SOURCE = "pub fn broken(:\n    )\n"
+val DECL_ONLY_PATH = "test/fixtures/parse_fiber/decl_only.spl"
+val DECL_ONLY_SOURCE = "pub struct Size:\n    w: i64\n"
+
+fn fiber_driver_v1() -> CompilerDriver:
+    var options = driver_core_compile_options_default()
+    options.mode = CompileMode.Aot
+    options.cli_mode_text = "aot"
+    CompilerDriver(ctx: CompileContext.create(options))
+
+# The retained route the child used before: promote the whole module, then
+# render the TLDR outside any scope.
+fn retained_tldr_v1(path: text, source: text) -> text:
+    var driver = fiber_driver_v1()
+    val module_id = module_artifact_module_id_v1(path)
+    val selected = driver.parse_full_frontend_selected_v1(source, path, "fixture")
+    if selected.is_err() or par_had_error_get():
+        par_had_error_clear_v1()
+        return "<error>"
+    reset_all_pools()
+    val (sections, _refusal) = module_tldr_companion_view_sections_v1(selected.unwrap(),
+        path, source, module_id)
+    module_tldr_companion_render_sections_v1(module_id, source, sections)
+
+# The retained route's skeleton warm verdict.
+fn retained_skeleton_warm_v1(path: text, source: text) -> bool:
+    var driver = fiber_driver_v1()
+    val selected = driver.parse_full_frontend_selected_v1(
+        driver_hir_worker_skeleton_text_v1(source), path, "fixture")
+    val ok = selected.is_ok() and not par_had_error_get()
+    par_had_error_clear_v1()
+    ok
+
+fn scoped_tldr_v1(path: text, source: text, tldr_path: text) -> Result<text, text>:
+    var driver = fiber_driver_v1()
+    val result = driver.parse_tldr_companion_scoped_v1(source, path, "fixture",
+        module_artifact_module_id_v1(path), tldr_path)
+    par_had_error_clear_v1()
+    result
+
+fn scoped_skeleton_warm_v1(path: text, source: text) -> bool?:
+    var driver = fiber_driver_v1()
+    val result = driver.warm_skeleton_frontend_cache_scoped_v1(source, path, "fixture")
+    par_had_error_clear_v1()
+    result
+
+describe "parse-fibers child per-file scope":
+    it "returns the TLDR text the retained route rendered":
+        val expected = retained_tldr_v1(GOOD_PATH, GOOD_SOURCE)
+        expect(expected != "<error>").to_equal(true)
+        val scoped = scoped_tldr_v1(GOOD_PATH, GOOD_SOURCE, "")
+        expect(scoped.is_ok()).to_equal(true)
+        expect(scoped.unwrap()).to_equal(expected)
+        expect(scoped.unwrap().contains("alpha")).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+    it "publishes exactly the returned TLDR text, and nothing for a parse error":
+        val dir = secure_temp_dir(cwd(), "parse-fiber-tldr-").unwrap()
+        val good_tldr = dir + "/alpha.tldr"
+        val broken_tldr = dir + "/broken.tldr"
+        val scoped = scoped_tldr_v1(GOOD_PATH, GOOD_SOURCE, good_tldr)
+        expect(scoped.is_ok()).to_equal(true)
+        expect(file_exists(good_tldr)).to_equal(true)
+        expect(file_read(good_tldr)).to_equal(scoped.unwrap())
+        val broken = scoped_tldr_v1(BROKEN_PATH, BROKEN_SOURCE, broken_tldr)
+        expect(broken.is_err()).to_equal(true)
+        expect(file_exists(broken_tldr)).to_equal(false)
+        val _removed = dir_remove_all(dir)
+
+    it "renders each file on its own, with nothing left from the previous one":
+        val first = scoped_tldr_v1(GOOD_PATH, GOOD_SOURCE, "").unwrap()
+        val other = scoped_tldr_v1(OTHER_PATH, OTHER_SOURCE, "").unwrap()
+        val again = scoped_tldr_v1(GOOD_PATH, GOOD_SOURCE, "").unwrap()
+        expect(other).to_equal(retained_tldr_v1(OTHER_PATH, OTHER_SOURCE))
+        expect(other.contains("delta")).to_equal(true)
+        expect(other.contains("alpha")).to_equal(false)
+        expect(first != other).to_equal(true)
+        expect(again).to_equal(first)
+
+    it "returns the parse error and no TLDR for a broken source":
+        val scoped = scoped_tldr_v1(BROKEN_PATH, BROKEN_SOURCE, "")
+        expect(scoped.is_err()).to_equal(true)
+        expect(scoped.unwrap_err().contains(BROKEN_PATH)).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        # The next file still parses and renders normally.
+        val after = scoped_tldr_v1(GOOD_PATH, GOOD_SOURCE, "")
+        expect(after.is_ok()).to_equal(true)
+        expect(after.unwrap()).to_equal(retained_tldr_v1(GOOD_PATH, GOOD_SOURCE))
+
+    it "warms the skeleton exactly when and as the retained route did":
+        expect(driver_hir_worker_skeleton_text_v1(GOOD_SOURCE) != GOOD_SOURCE).to_equal(true)
+        val good = scoped_skeleton_warm_v1(GOOD_PATH, GOOD_SOURCE)
+        expect(good.is_some()).to_equal(true)
+        expect(good.unwrap()).to_equal(retained_skeleton_warm_v1(GOOD_PATH, GOOD_SOURCE))
+        expect(good.unwrap()).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        for (path, source) in [(BROKEN_PATH, BROKEN_SOURCE), (DECL_ONLY_PATH, DECL_ONLY_SOURCE)]:
+            val warmed = scoped_skeleton_warm_v1(path, source)
+            if driver_hir_worker_skeleton_text_v1(source) == source:
+                expect(warmed.is_none()).to_equal(true)
+            else:
+                expect(warmed.is_some()).to_equal(true)
+                expect(warmed.unwrap()).to_equal(retained_skeleton_warm_v1(path, source))
+            expect(transient_array_scope_state_v1()).to_equal(0)

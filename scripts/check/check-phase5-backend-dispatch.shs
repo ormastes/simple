@@ -71,15 +71,18 @@ check_tree() {
   if grep -E 'match[[:space:]]+kind|[A-Za-z]+Backend\.create\(' "$create_specific" >/dev/null 2>&1; then
     fail "BackendFactory.create_specific directly dispatches a backend constructor"
   fi
-  require "$factory" 'match select_static_backend_v1(kind.to_text())'
+  grep -Eq '^[[:space:]]*match select_static_backend_v1\(kind\.to_text\(\), active_static_backend_table_v1\(\)\):[[:space:]]*$' "$root/$factory" ||
+    fail "BackendFactory missing active-table selector"
   require "$factory" 'for entry in active_static_backend_table_v1()'
 
   # The native bootstrap cannot materialize this dynamic default argument.
   # Require executable statements for both the active table and its explicit
   # selector argument; comments mentioning the call must not satisfy the gate.
+  grep -Eq '^[[:space:]]*match CodegenFactory\.try_create_with_table\(kind, options, table\):[[:space:]]*$' "$root/$codegen" ||
+    fail "CodegenFactory.create missing explicit-table selector dispatch"
   grep -Eq '^[[:space:]]*val table = active_static_backend_table_v1\(\)[[:space:]]*$' "$root/$codegen" ||
     fail "CodegenFactory.create missing active backend table binding"
-  grep -Eq '^[[:space:]]*val selected = match select_static_backend_v1\(kind\.to_text\(\), table\):[[:space:]]*$' "$root/$codegen" ||
+  grep -Eq '^[[:space:]]*val selected: StaticBackendEntryV1 = match select_static_backend_v1\(kind\.to_text\(\), table\):[[:space:]]*$' "$root/$codegen" ||
     fail "CodegenFactory.create missing explicit-table selector dispatch"
   reject "$registry" 'use[[:space:]]+compiler\.backend\.(llvm|cranelift)_codegen_adapter'
   require "$registry" 'install_k1_static_backend_table_v1'
@@ -132,10 +135,17 @@ check_tree() {
   require "$receipt" 'selected_composition_sha256=$selected_sha256'
   require "$receipt" 'SIMPLE_K1_COMPOSITION_SHA256_BEFORE'
 
-  forbidden_import=$(find "$root/src/compiler" \
+  # Read all batches before accepting a clean result. Use the existing
+  # scratch file now that the factory checks have finished.
+  find "$root/src/compiler" \
       -path "$root/src/compiler/70.backend/backend" -prune -o \
-      -type f -name '*.spl' -exec grep -El \
-      '^[[:space:]]*(export[[:space:]]+)?use[[:space:]]+plugins\.backend_' {} + | head -1 || true)
+      -type f -name '*.spl' -exec awk '
+        FNR == 1 { print "source" }
+        /^[[:space:]]*(export[[:space:]]+)?use[[:space:]]+plugins\.backend_/ { print "import " FILENAME }
+      ' {} + >"$create_specific" || { echo "ERROR — nothing was checked reliably (compiler scan failed)" >&2; exit 2; }
+  source_count=$(awk '$0 == "source" {n++} END {print n+0}' "$create_specific")
+  [ "$source_count" -gt 0 ] || { echo "ERROR — nothing was checked (empty compiler scan)" >&2; exit 2; }
+  forbidden_import=$(sed -n '/^import /{s/^import //;p;q;}' "$create_specific")
   if [ -n "$forbidden_import" ]; then
     relative_import=${forbidden_import#"$root/"}
     echo "KPM_PHASE5_COMPILER_PLUGIN_IMPORT_RECEIPT case=kernel-source state=FAIL reason=plugin-import path=$relative_import" >&2
@@ -147,7 +157,7 @@ check_tree() {
   echo "KPM_PHASE5_BACKEND_RELOCATION_RECEIPT case=canonical-map state=PASS count=$relocation_count"
   echo 'KPM_PHASE5_COMPILER_PLUGIN_IMPORT_RECEIPT case=kernel-source state=PASS'
   echo 'KPM_PHASE5_POLICY_DISPATCH_RECEIPT case=llvm-cranelift state=PASS'
-  echo "PASS — Phase 5 backends are relocated, composition-selected, policy-bound, and table-routed"
+  echo "PASS — $source_count compiler sources checked. Phase 5 backends are relocated, composition-selected, policy-bound, and table-routed"
 }
 
 selftest() {
@@ -166,11 +176,25 @@ selftest() {
 
   PHASE5_DISPATCH_ROOT="$fixture" "$0" >/dev/null
 
+  mkdir "$fixture/bin"
+  for mode in empty partial; do
+    printf '#!/bin/sh\nexit 0\n' >"$fixture/bin/find"
+    if [ "$mode" = partial ]; then
+      printf '#!/bin/sh\necho source\nexit 1\n' >"$fixture/bin/find"
+    fi
+    chmod +x "$fixture/bin/find"
+    rc=0
+    PATH="$fixture/bin:$PATH" PHASE5_DISPATCH_ROOT="$fixture" "$0" >"$fixture/scan.log" 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] && grep -q 'nothing was checked' "$fixture/scan.log" ||
+      fail "selftest expected discovery error for $mode compiler scan"
+  done
+
   cp "$fixture/$codegen" "$fixture/$codegen.clean"
-  for dispatch_mutation in missing commented implicit-table; do
+  for dispatch_mutation in missing commented implicit-table disconnected; do
     case "$dispatch_mutation" in
-      missing) sed '/val selected = match select_static_backend_v1/d' "$fixture/$codegen.clean" >"$fixture/$codegen" ;;
-      commented) sed 's/val selected = match select_static_backend_v1/# val selected = match select_static_backend_v1/' "$fixture/$codegen.clean" >"$fixture/$codegen" ;;
+      missing) sed '/val selected: StaticBackendEntryV1 = match select_static_backend_v1/d' "$fixture/$codegen.clean" >"$fixture/$codegen" ;;
+      commented) sed 's/val selected: StaticBackendEntryV1 = match select_static_backend_v1/# val selected: StaticBackendEntryV1 = match select_static_backend_v1/' "$fixture/$codegen.clean" >"$fixture/$codegen" ;;
+      disconnected) sed '/match CodegenFactory.try_create_with_table/d' "$fixture/$codegen.clean" >"$fixture/$codegen" ;;
       implicit-table) sed 's/kind.to_text(), table/kind.to_text()/' "$fixture/$codegen.clean" >"$fixture/$codegen" ;;
     esac
     dispatch_output=$fixture/dispatch-mutant.out
@@ -273,7 +297,7 @@ selftest() {
   fi
   mv "$fixture/$compatibility.clean" "$fixture/$compatibility"
 
-  echo "PASS — Phase 5 dispatch checker rejected 13/13 relocation, boundary, and dispatch mutations"
+  echo "PASS — Phase 5 dispatch checker rejected 14/14 relocation, boundary, and dispatch mutations"
 }
 
 factory=src/compiler/70.backend/backend/backend_factory_full.spl

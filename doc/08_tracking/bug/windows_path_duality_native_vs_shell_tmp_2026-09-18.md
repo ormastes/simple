@@ -292,3 +292,45 @@ Status stays OPEN: the seed runtime has no central path normaliser for raw `rt_f
 
 - Verified `test/01_unit/lib/nogc_sync_mut/fs/host_path_spec.spl`: `9/9 PASS` (`outcome=OK`) via `bin/local/simple test --mode=interpreter`.
 - Status stays `open` (Windows-specific + seed `rt_file_*` normaliser).
+
+## 2026-12-12 TODO #1156: seed normaliser implemented, verification-pending
+
+`src/compiler_rust/compiler/src/interpreter_extern/file_io.rs`:
+`msys_to_windows_path` + `normalize_host_path` (Windows-only) applied in
+`extract_path`, so raw `rt_file_*` interpreter externs map `/c/x` -> `C:/x` and
+`/tmp[/x]` -> `%TEMP%[/x]` (the Git-Bash usertemp mount), leaving native,
+relative, UNC and other POSIX paths untouched. The pure mapper was compiled and
+unit-tested standalone with rustc (1 test, all asserts pass); the in-tree
+`cargo test -p simple-compiler` could not link on this host (lld-link
+`/alternatename` conflict in simple-runtime, unrelated), and the seed was not
+rebuilt. Transfer to Lane A: rebuild the seed, run the `msys_path_*` tests, and
+confirm raw `/tmp` write+read agree with the shell. Only the interpreter
+externs are covered; the C/native-lane `rt_file_*` (src/runtime) is not.
+
+## 2026-12-13 TODO #1156: in-tree Rust tests pass on Windows
+
+`cargo test -p simple-compiler --lib msys_path` on a Windows host (CC=clang-cl,
+private CARGO_TARGET_DIR, 11m21s cold) links and passes 2/2:
+`msys_path_maps_drive_and_tmp`, `msys_path_leaves_other_paths_alone`. The
+earlier lld-link `/alternatename` blocker did not reproduce. Row 1156 moves to
+`fix-implemented-verification-pending`; remaining native evidence is a rebuilt
+seed plus a raw `/tmp` write + shell read probe. The C/native-lane `rt_file_*`
+(src/runtime) is still not covered.
+
+## 2026-12-13 Native C path audit after PR #16596
+
+The original native fix covered bounded path arguments and direct writes.
+Heap-owned descriptor, canonicalization, line, byte, and tagged-string paths
+still bypassed the mount. The path-specific heap adapter now maps them, while
+environment keys and values retain literal text. Directory listing still uses
+the public string ABI. Mapping also applies to file-backed mmap, snapshot,
+exclusive create, copy and link paths, absolute paths and current-directory
+changes. The Unix-only glob, readdir and mkdir branches need no Windows map.
+
+Linux evidence uses production C bodies with Windows path mapping enabled.
+`test/01_unit/scripts/windows_native_tmp_test.shs` checks both adapters,
+exclusive creation, append, descriptor read, tagged stat and shell visibility.
+`test/01_unit/scripts/windows_native_tmp_bytes_test.shs` reads a shell-created
+binary containing a zero byte with a length-delimited path. All three runtime
+translation units passed Linux syntax checks. Keep this open for Windows
+self-hosted verification, including a non-ASCII TEMP directory and long paths.

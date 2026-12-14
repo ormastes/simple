@@ -53,3 +53,17 @@ stage3 compiling the 15.blocks modules. The baked-producer omission of trait
 default slots itself is not fixed in the producer; only worked around in source.
 
 Repro/prevention (added 2026-11-05): native fixture test/fixtures/compiler/outline_block_trait_default_slots/main.spl (stage3 repro in its header; UNRUN natively), interpreter spec test/01_unit/compiler/bootstrap_regressions/outline_block_trait_default_slots_spec.spl (passes on bin/simple.exe).
+
+## 2026-12-13 root cause and fix (W3-2): `fix-implemented-verification-pending`
+
+`test/fixtures/compiler/outline_block_trait_default_slots/main.spl` failed on `rc-1.0.0-rc.74` with:
+`MIR lowering error: incompatible native trait object signature: ...::Block for ...::Plain: method policy: trait receiver expected=...::Block actual=` (and identically for `...::Custom`).
+
+Root cause: in `src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl`, when an `impl` omitted a trait default method, `lower_impl` read `var retyped_param = concrete_default.params[retyped_i]` and assigned `retyped_param.type_ = type_` (alongside `var concrete_default = default_fn` and in-place field writes). On the compiled native lane, array element reads from `[HirParam]` / `[HirFunction]` alias the backing struct pointer instead of value-copying, so retyping `self` for `Plain` mutated `trait_hir.defaults[0].params[0].type_` in place from `Block` (`SymbolKind.Trait`) to `Plain` (`SymbolKind.Struct`). `MirLowering.register_native_trait_declarations` then recorded `Plain` as the trait slot's declared receiver type, and `native_trait_implementation_rejection` rejected every `impl Block` with `actual=`.
+
+Fix: `clone_trait_default_for_impl` in `src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl` constructs fresh `HirParam` and `HirFunction` records without mutating `default_fn` or its `params`, keeping `HirTrait.defaults` receiver types intact across multiple omitting impls and overrides, and registers `mutable_method_symbols` / `mutable_method_keys` for mutable `me` defaults.
+
+Verification on `HEAD` (interpreter-driven HIR/MIR/LLVM + native `opt -passes=verify` / `llc` / `clang` execution):
+- `test/fixtures/compiler/outline_block_trait_default_slots/main.spl` lowered cleanly (`0` HIR errors, `0` MIR errors) and executed natively printing `outline_block_trait_default_slots ok` (exit `0`).
+- `test/01_unit/compiler/50.mir/native_trait_default_slot_dispatch_spec.spl` (`3/3`), `test/01_unit/compiler/50.mir/trait_typed_receiver_dispatch_spec.spl` (`27/27`), and `test/01_unit/compiler/bootstrap_regressions/outline_block_trait_default_slots_spec.spl` (`2/2`) pass on `--mode=interpreter`, plus native LLVM verification/execution of omitted defaults with args, `self.kind()` calls, `me` receivers, `Option` returns, and cross-module builds.
+- Status remains `fix-implemented-verification-pending` (not `closed`) because `rc-1.0.0-rc.74` predates the fix and full P3/P4 Stage 3 `15.blocks` closure still requires a rebuilt native compiler binary.

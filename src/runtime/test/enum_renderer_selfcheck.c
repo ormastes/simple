@@ -1,6 +1,6 @@
 /* rt_enum_register_renderer: the write-once render-function table that lets
  * rt_to_string print a user enum's variant WITH its payload (TODO 1007).
- * Build (from the repo root; same units and flags as check_enum_mixed_owner.sh):
+ * Build (from the repo root; same units and flags as check_enum_mixed_owner.shs):
  *   F="-std=c11 -O1 -ffunction-sections -fdata-sections -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -Isrc/runtime"
  *   for u in runtime runtime_native; do clang $F -c src/runtime/$u.c -o $OUT/$u.o; done
  *   for u in runtime_memory runtime_memtrack; do clang $F -D_GNU_SOURCE -c src/runtime/$u.c -o $OUT/$u.o; done

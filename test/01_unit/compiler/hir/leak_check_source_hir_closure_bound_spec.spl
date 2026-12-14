@@ -1,0 +1,56 @@
+"""
+Prevention spec for leak_check_source_hir_spec closure queue deduplication
+and single-parse-per-file argument ordering.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable}
+use compiler.driver.driver_source_loading.{_driver_entry_import_module_paths, _driver_entry_import_dirname, _driver_resolve_entry_import, _driver_module_aliases, _driver_module_name_from_path}
+
+describe "leak_check source HIR closure bound":
+    it "deduplicates queued paths and passes (path, module_name) in canonical order":
+        val spec_src = file_read_nullable("test/01_unit/compiler/hir/leak_check_source_hir_spec.spl") ?? ""
+        expect(spec_src).to_contain("queued.has(")
+        expect(spec_src).to_contain("parse_full_frontend(source.content, source.path, source.module_name")
+        expect(spec_src.contains("parse_full_frontend(source.content, source.module_name, source.path")).to_equal(false)
+
+    it "walks direct real leak_check imports with zero duplicate queued paths":
+        val names = ["main", "config", "internal_runner", "external_runner", "reporter", "parser"]
+        var queue: [text] = []
+        var queued: Dict<text, bool> = {}
+        for name in names:
+            val p = "src/compiler/90.tools/leak_check/" + name + ".spl"
+            if not queued.has(p):
+                queued[p] = true
+                queue.push(p)
+        var resolve_cache: Dict<text, text> = {}
+        var resolve_hits: i64 = 0
+        var alias_count: i64 = 0
+        var cursor: i64 = 0
+        while cursor < queue.len():
+            val path = queue[cursor]
+            cursor = cursor + 1
+            val content = file_read_nullable(path) ?? ""
+            expect(content.len()).to_be_greater_than(0)
+            val aliases = _driver_module_aliases(path, content, _driver_module_name_from_path(path))
+            expect(aliases.len()).to_be_greater_than(0)
+            alias_count = alias_count + aliases.len()
+            if path.starts_with("src/compiler/90.tools/leak_check/"):
+                val dir = _driver_entry_import_dirname(path)
+                val imports = _driver_entry_import_module_paths(content)
+                for provider in imports:
+                    val key = if provider.starts_with("."): dir + "|" + provider else: provider
+                    var resolved = ""
+                    if resolve_cache.has(key):
+                        resolved = resolve_cache[key]
+                        resolve_hits = resolve_hits + 1
+                    else:
+                        resolved = _driver_resolve_entry_import(provider, dir)
+                        resolve_cache[key] = resolved
+                    expect(resolved == "").to_equal(false)
+                    if not queued.has(resolved):
+                        queued[resolved] = true
+                        queue.push(resolved)
+        expect(queue.len()).to_equal(queued.keys().len())
+        expect(queue.len()).to_be_less_than(64)
+        expect(alias_count).to_equal(queue.len())
+        expect(resolve_hits).to_be_greater_than(0)

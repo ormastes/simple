@@ -139,19 +139,34 @@ impl HmInferContext:
             if not self.function_bounds.has(call.function.id): continue
             var by_id: Dict<i64, HirType> = {}
             val parameters = context.signatures[call.function.id].parameters
+            var by_name: Dict<text, HirType> = {}
             var index = 0
             for parameter in parameters:
                 by_id[parameter.symbol.id] = self.resolve(call.arguments[index])
+                by_name[parameter.name] = by_id[parameter.symbol.id]
                 index = index + 1
             for bound in self.function_bounds[call.function.id]:
                 if not by_id.has(bound.type_param.id):
                     self.error(TypeInferError.Other("function bound parameter is absent from declaration", call.span))
                     continue
                 val argument = self.resolve(by_id[bound.type_param.id])
-                if self.caller_assumes_bound(call.caller, argument, bound): continue
+                var equalities: Dict<text, HirType> = {}
+                for parameter in parameters:
+                    if parameter.symbol.id != bound.type_param.id: continue
+                    for binding in parameter.associated_bindings:
+                        match bound.trait_.kind:
+                            case Named(owner, _):
+                                if owner.id != binding.trait_symbol.id: continue
+                            case _: continue
+                        val expected = self.resolve(self.instantiate_type(binding.target, {}, by_id, by_name))
+                        if not self.bound_argument_is_concrete(expected):
+                            self.error(TypeInferError.Other("unresolved associated equality " + binding.member, call.span))
+                        equalities[binding.member] = expected
+                # A plain caller bound cannot prove an associated equality.
+                if equalities.len() == 0 and self.caller_assumes_bound(call.caller, argument, bound): continue
                 if not self.bound_argument_is_concrete(argument):
                     self.error(TypeInferError.Other("function bound requires a resolved argument or matching caller bound", call.span))
                     continue
-                self.generate_obligation_for_bound(argument, bound, call.span)
+                self.generate_obligation_for_bound(argument, bound, call.span, equalities)
         val solved = self.solve_trait_obligations()
         self.trait_solver.obligations = unrelated

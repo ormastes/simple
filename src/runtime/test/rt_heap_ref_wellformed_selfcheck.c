@@ -53,6 +53,13 @@ int main(void) {
         "tagged-integer scalar payload is malformed by design");
     check(rt_heap_ref_wellformed(2048 | 1) == 0,
         "heap-tagged zero-page address is malformed");
+    /* Formation ignores the three tag bits. Neither endpoint is dereferenced. */
+    for (int64_t tag = 0; tag < 8; ++tag) {
+        check(rt_heap_ref_wellformed(4088 | tag) == 0,
+            "last aligned word on the zero page rejects every tag");
+        check(rt_heap_ref_wellformed(4096 | tag) == 1,
+            "first aligned word beyond the zero page accepts every tag");
+    }
     check(rt_heap_ref_wellformed(heap_tagged) == 1,
         "heap-tagged real address is wellformed without a registry probe");
 

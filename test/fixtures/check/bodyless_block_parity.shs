@@ -1,0 +1,58 @@
+#!/bin/sh
+# Exercise guard classification only. No compiler parity claim.
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export SIMPLE_BIN="$tmp/runner"
+unset SIMPLE_NATIVE_BUILD_ARGS
+cat >"$SIMPLE_BIN" <<'RUN'
+#!/bin/sh
+set -eu
+case "$2" in "$PWD"/test/bodyless-parity.*/?/shape?.spl) ;; *) exit 90 ;; esac
+[ -s "$2" ] || exit 91
+if [ "$1" = native-build ] && [ "$FAULT" = admission ]; then
+    echo SCV-E-ADMISSION
+    exit 1
+fi
+case "$2" in
+    */A/shapeA.spl|*/C/shapeC.spl)
+        if [ "$FAULT" = unrelated ]; then echo 'cannot open parser cache'; exit 1; fi
+        echo 'Unexpected token: expected Indent'
+        [ "$1" = run ] && exit 0
+        exit 1 ;;
+    */B/shapeB.spl) value=7 ;;
+    */D/shapeD.spl) value=2 ;;
+    *) exit 92 ;;
+esac
+if [ "$1" = run ]; then
+    [ "$FAULT" != substring ] || value=27
+    echo "$value"
+    [ "$FAULT" != run_failed ]
+    exit 0
+fi
+[ "$1" = native-build ] && [ "$3" = -o ] || exit 93
+code=0
+[ "$FAULT" != binary_failed ] || code=1
+printf '#!/bin/sh\necho %s\nexit %s\n' "$value" "$code" >"$4"
+chmod +x "$4"
+RUN
+chmod +x "$SIMPLE_BIN"
+cases=0
+check() {
+    rc=0
+    FAULT=$1 sh scripts/check/check-bodyless-block-parity.shs >"$tmp/log" 2>&1 || rc=$?
+    if [ "$rc" -ne "$2" ] || ! grep -F "$3" "$tmp/log" >/dev/null; then
+        cat "$tmp/log" >&2
+        echo "FAIL control $1 expected $2 got $rc" >&2
+        exit 1
+    fi
+    cases=$((cases + 1))
+}
+check clean 0 'PASS — 8 case(s) checked, 0 divergent'
+check admission 1 'divergent: native-build/shapeA native-build/shapeB native-build/shapeC native-build/shapeD'
+check unrelated 1 'divergent: run/shapeA run/shapeC native-build/shapeA native-build/shapeC'
+check substring 1 'divergent: run/shapeB run/shapeD'
+check run_failed 1 'divergent: run/shapeB run/shapeD'
+check binary_failed 1 'divergent: native-build/shapeB native-build/shapeD'
+echo "PASS — $cases guard controls checked (simulated runner)"

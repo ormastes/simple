@@ -1,5 +1,7 @@
 # Runtime dual-lane ratchet counts Rust test entrypoints as primitives
 
+**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+
 - Severity: P2; status: open pending reviewed PR landing.
 - Owner: `scripts/check/check-rt-dual-implementation-ratchet.shs`.
 - Session: `01a1afac/rt-dual-tests`; target: `release/1.0.0`.

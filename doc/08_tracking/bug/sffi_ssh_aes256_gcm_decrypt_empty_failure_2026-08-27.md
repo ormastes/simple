@@ -120,3 +120,10 @@ throughput or peak-RSS claim.
   `test/02_integration/os/crypto/sffi_crypto_typed_failure_spec.spl`,
   `test/03_system/os/crypto/sffi_crypto_typed_failure_acceptance_spec.spl`.
 - Still open (todo 905): native/JIT/sealed-dynload parity evidence, benchmark.
+
+## Update 2026-12-09 (Wave 6 / TODO #905)
+
+- Restored `src/os/apps/sshd/ssh_cipher_live.spl` `rt_ssh_aes256_gcm_decrypt_packet_v2` `@unsafe` contract note (`tagged [u8] carrier ([0x00] invalid, [0x01] auth failed, [payload..., 0x02] ok)`) and updated `scripts/audit/ssh-gcm-sffi-v2-authority.shs` and `scripts/audit/ssh-cipher-live-sffi-contract.shs` so both authority/contract audits PASS (`21/21` assertions).
+- Fixed error-path empty-array allocation in `src/runtime/runtime_crypto_sffi_v2_impl.h` (`rt_tls13_aes256_gcm_encrypt` / `rt_tls13_aes256_gcm_decrypt`) to use `spl_crypto_make_bytes(NULL, 0)` consistently with tagged `[u8]` runtime arrays.
+- Added Rust runtime symbol-table resolution test `runtime_symbol_table_crypto_v2_contracts_resolve_exact_providers` (`src/compiler_rust/runtime/src/lib.rs`) and JIT/AOT codegen ABI parity test `crypto_v2_sffi_abis_are_registered_exactly` (`src/compiler_rust/compiler/src/codegen/runtime_sffi.rs`).
+- Verified `test/02_integration/runtime/sffi_crypto_v2_c_runtime_test.c` (`SFFI_CRYPTO_V2_C_RUNTIME_TEST PASSED (0 failures)`), `ssh_aes256_gcm_v2_typed_failure_spec.spl` (4/4), `ssh_aes256_gcm_v2_bench_spec.spl` (5/5), `sffi_crypto_typed_failure_spec.spl` (4/4), and `sffi_crypto_typed_failure_acceptance_spec.spl` (3/3).

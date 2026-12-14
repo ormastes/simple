@@ -1,5 +1,7 @@
 # brace_import_parse_errors_silent_2026-11-09 (P2)
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 **Report:** `parse_module_silent_checked` returned `false` (no error) for any
 source starting with a brace import such as `use foo.{X}`, even when a syntax
 error followed.

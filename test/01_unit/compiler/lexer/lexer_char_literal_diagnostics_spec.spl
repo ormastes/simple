@@ -1,0 +1,94 @@
+# Focused CoreLexer unit tests for ADR-005 char-literal staged gate & recovery
+# Bug: doc/08_tracking/bug/char_literal_lexer_switch_staged_2026-11-03.md
+
+use std.spec.*
+use std.spec.step
+use compiler.frontend.core.lexer_struct.{
+    CoreLexer,
+    make_core_lexer,
+    make_core_lexer_char_mode,
+    core_lexer_next_token,
+    core_lexer_token_text
+}
+use compiler.frontend.core.tokens.{TOK_EOF, TOK_NEWLINE}
+
+fn lex_all_kinds_and_texts(source: text, char_mode: bool) -> [[text]]:
+    var lx: CoreLexer = make_core_lexer_char_mode(source, char_mode)
+    var out: [[text]] = []
+    for _i in 0..32:
+        val r = core_lexer_next_token(lx)
+        lx = r.0
+        val k: i64 = r.1
+        if k == 0 or k == TOK_EOF:
+            break
+        out.push(["{k}", core_lexer_token_text(lx)])
+    out
+
+describe "CoreLexer char-literal staged switch and error recovery":
+    it "keeps default gate OFF as legacy single-quoted string":
+        step("default make_core_lexer has char_literal_mode=false")
+        val lx = make_core_lexer("'a'")
+        expect(lx.char_literal_mode).to_equal(false)
+        val toks = lex_all_kinds_and_texts("'ab'", false)
+        expect(toks.len()).to_equal(1)
+        expect(toks[0]).to_equal(["3", "ab"])
+
+    it "lexes single scalars and escapes as kind 9 when gate ON":
+        step("single scalar and unicode escape emit CharLit kind 9")
+        val t1 = lex_all_kinds_and_texts("'a'", true)
+        expect(t1[0]).to_equal(["9", "a"])
+        val t2 = lex_all_kinds_and_texts(r"'\u{1F600}'", true)
+        expect(t2[0]).to_equal(["9", "😀"])
+        val t3 = lex_all_kinds_and_texts(r"'\''", true)
+        expect(t3[0]).to_equal(["9", "'"])
+
+    it "treats backslash before newline in char literal as unterminated without swallowing newline":
+        step("unterminated trailing backslash before newline preserves TOK_NEWLINE and next line tokens")
+        val src = "val c = '\\\nval ok = 1"
+        val toks = lex_all_kinds_and_texts(src, true)
+        expect(toks.len()).to_equal(9)
+        expect(toks[0][1]).to_equal("val")
+        expect(toks[1][1]).to_equal("c")
+        expect(toks[2][1]).to_equal("=")
+        expect(toks[3][0]).to_equal("191")
+        expect(toks[3][1].contains("unterminated char literal")).to_equal(true)
+        expect(toks[3][1].contains("r\"...\"")).to_equal(true)
+        expect(toks[4][0]).to_equal("{TOK_NEWLINE}")
+        expect(toks[5][1]).to_equal("val")
+        expect(toks[6][1]).to_equal("ok")
+        expect(toks[7][1]).to_equal("=")
+        expect(toks[8][1]).to_equal("1")
+
+    it "recovers cleanly at closing quote after invalid char escapes":
+        step("invalid \\x, \\u, and unknown escapes emit one 191 error and resume at next token")
+        val bad_inputs = [
+            r"val c = '\x'" + "\nval ok = 1",
+            r"val c = '\xZZ'" + "\nval ok = 1",
+            r"val c = '\u{D800}'" + "\nval ok = 1",
+            r"val c = '\u0041'" + "\nval ok = 1",
+            r"val c = '\q'" + "\nval ok = 1"
+        ]
+        for src in bad_inputs:
+            val toks = lex_all_kinds_and_texts(src, true)
+            expect(toks.len()).to_equal(9)
+            expect(toks[3][0]).to_equal("191")
+            expect(toks[3][1].contains("r\"...\"")).to_equal(true)
+            expect(toks[4][0]).to_equal("{TOK_NEWLINE}")
+            expect(toks[5][1]).to_equal("val")
+            expect(toks[8][1]).to_equal("1")
+
+        step("same-line tokens after invalid char literal keep scanning")
+        val inline_toks = lex_all_kinds_and_texts(r"'\xZZ' + 'a'", true)
+        expect(inline_toks.len()).to_equal(3)
+        expect(inline_toks[0][0]).to_equal("191")
+        expect(inline_toks[1][1]).to_equal("+")
+        expect(inline_toks[2]).to_equal(["9", "a"])
+
+    it "never emits CharLit for unclosed label-like 'ident in either gate mode":
+        step("break 'outer keeps legacy path without emitting kind 9")
+        val on_toks = lex_all_kinds_and_texts("break 'outer", true)
+        expect(on_toks[0][1]).to_equal("break")
+        expect(on_toks[1][0]).to_not_equal("9")
+        val off_toks = lex_all_kinds_and_texts("break 'outer", false)
+        expect(off_toks[0][1]).to_equal("break")
+        expect(off_toks[1][0]).to_not_equal("9")

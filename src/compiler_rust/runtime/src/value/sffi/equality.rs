@@ -3,7 +3,7 @@
 use crate::value::core::RuntimeValue;
 use crate::value::collections::{RuntimeArray, RuntimeTuple};
 use crate::value::heap::{get_typed_ptr, registered_heap_type, HeapInt, HeapObjectType, HeapUInt};
-use crate::value::objects::{RuntimeEnum, RuntimeObject};
+use crate::value::objects::{RuntimeEnum, RuntimeObject, OPTION_ENUM_ID};
 use crate::value::{tags, RuntimeString};
 
 #[no_mangle]
@@ -287,6 +287,10 @@ fn value_eq_inner(a: RuntimeValue, b: RuntimeValue, visited: &mut Vec<(usize, us
     }
 }
 
+fn payload_is_float(v: RuntimeValue) -> bool {
+    v.tag() == tags::TAG_FLOAT || v.as_heap_float_ptr().is_some()
+}
+
 /// Typed view of a heap value whose type was read under the registry lock.
 fn typed<T>(v: RuntimeValue) -> *const T {
     v.as_heap_ptr() as *const T
@@ -317,9 +321,24 @@ unsafe fn heap_value_eq(
         (Some(HeapObjectType::Enum), Some(HeapObjectType::Enum)) => {
             let ea = typed::<RuntimeEnum>(a);
             let eb = typed::<RuntimeEnum>(b);
-            (*ea).enum_id == (*eb).enum_id
-                && (*ea).discriminant == (*eb).discriminant
-                && value_eq_inner((*ea).payload, (*eb).payload, visited)
+            if (*ea).enum_id != (*eb).enum_id || (*ea).discriminant != (*eb).discriminant {
+                return false;
+            }
+            // A canonical `Option::Some` holding a tagged float (generic or
+            // untyped producer) may meet one holding raw IEEE bits (explicit
+            // typed `Some(x)`): compare both payloads as floats so `-0.0 ==
+            // 0.0` is true and `NaN == NaN` is false, as on the interpreter.
+            if (*ea).enum_id == OPTION_ENUM_ID
+                && (*ea).discriminant == 0
+                && (payload_is_float((*ea).payload) || payload_is_float((*eb).payload))
+            {
+                let payload_f64 = |v: RuntimeValue| {
+                    v.as_heap_float_ptr()
+                        .map_or_else(|| f64::from_bits(v.to_raw()), |f| unsafe { (*f).value })
+                };
+                return payload_f64((*ea).payload) == payload_f64((*eb).payload);
+            }
+            value_eq_inner((*ea).payload, (*eb).payload, visited)
         }
         (Some(HeapObjectType::Array), Some(HeapObjectType::Array)) => {
             crate::sandbox_exit::charge((*typed::<RuntimeArray>(a)).len as usize);

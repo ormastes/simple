@@ -1,4 +1,6 @@
 # base58_decode reversed-polarity engine bug — root cause (2026-07-29)
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ...tions, independent of any rebind). ## Fix (base58-side workaround, both engines proven) `s
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

@@ -5,6 +5,7 @@ use compiler.common.cache.visibility_manifest_policy_v1.{VisibilityManifestPolic
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use compiler.driver.driver_entry_closure_core.{DriverEntryResolverIndexV1,
     DriverEntryResolverOutcomeV1, DriverEntryResolverSelectionKindV1,
+    driver_required_bare_imports_v1, driver_missing_bare_import_error_v1,
     driver_entry_resolver_index_prepare_v1, driver_resolve_relative_entry_import_indexed_v1}
 use compiler.common.cache.visibility_manifest_read_v1.{VisibilityManifestReadV1,
     VisibilityManifestEvidenceV1, visibility_manifest_reads_v1,
@@ -57,12 +58,14 @@ use compiler.driver.driver_source_loading.{
     _driver_text_bucket_set_new,
     _driver_unique_physical_sources
 }
-use compiler.driver.driver_preclosed_alias_index_v1.{driver_preclosed_source_aliases_indexed_v1,
+use compiler.driver.driver_preclosed_alias_authority_v2.{PreclosedAliasMapV2, preclosed_alias_map_open_v2, preclosed_alias_project_owner_v2, preclosed_alias_mapping_digest_v2}
+use compiler.driver.driver_preclosed_alias_index_v1.{driver_preclosed_source_aliases_authenticated_v2, driver_preclosed_source_aliases_indexed_v1,
     preclosed_alias_index_enabled_v1, preclosed_alias_index_queue_v1, PRECLOSED_ALIAS_INDEX_ENV_V1}
 use compiler.common.library_mode_policy_v1.{library_mode_closure_digest_v1,
     library_mode_options_error_v1, library_mode_import_key_v1}
 use compiler.driver.driver_library_mode_resolution_v1.{driver_library_mode_selected_v1, driver_library_mode_resolve_v1,
     driver_library_mode_native_owner_v1}
+use compiler.driver.driver_library_unit_scope_v1.{driver_library_unit_scope_prepare_v1, driver_library_unit_import_check_v1}
 use compiler.driver.driver_phase_gates.{driver_explicit_source_entry, driver_streaming_surface_enabled}
 use compiler.driver.driver_build.native_group_request.{native_group_request_path_v1,
     native_group_request_v1, native_group_source_paths_v1}
@@ -80,7 +83,7 @@ use compiler.driver.driver_build.native_entry_closure_owner.{
     native_entry_closure_request_snapshot_id_v1}
 use compiler.driver.driver_build.native_entry_closure_receipt.{
     NativeEntryClosureBindingV1, NativeEntryClosureSelectionV1}
-use std.scv.compile_snapshot.{ScvCompileSnapshotV1}
+use compiler.driver.scv.compile_snapshot.{ScvCompileSnapshotV1}
 use compiler.common.cache.phase_compatibility_path_io.{
     phase_compatibility_existing_artifact_io_v1}
 use compiler.driver.driver_log_helpers.{log_phase, log_build_progress}
@@ -306,6 +309,7 @@ impl CompilerDriver:
         self.ctx.native_post_mir_reuse_authority_owner_v2 = []
         self.ctx.native_ordinary_scv_source_admission_owner_v1 = []
         self.ctx.native_ordinary_scv_authority_owner_v1 = []
+        self.ctx.native_ordinary_scv_alias_owner_v2 = []
         val post_mir_reuse_requested = (sosix_env_get_nullable("SIMPLE_NATIVE_POST_MIR_REUSE_V2") ?? "") == "1"
         val post_mir_source_proof_requested = post_mir_reuse_requested or
             (sosix_env_get_nullable("SIMPLE_NATIVE_POST_MIR_SOURCE_PROOF") ?? "") == "1"
@@ -398,6 +402,7 @@ impl CompilerDriver:
                     driver_entry_scan_cache_release()
                     return (self.ctx, false)
         var admitted_preclosed: NativeEntryClosureSelectionV1? = None
+        var admitted_alias_map: PreclosedAliasMapV2? = None
         var preclosed_snapshot_root = ""
         var visibility_inventory: Dict<text, text> = {}
         var visibility_snapshot_selected: Dict<text, text> = {}
@@ -1043,7 +1048,7 @@ impl CompilerDriver:
             # API admits the exact authored source graph without those filters.
             val loaded = if admitted_preclosed.is_some():
                 val selected = admitted_preclosed.unwrap()
-                val identity = input_path.substring(preclosed_snapshot_root.len() + 1)
+                val identity = input_path.substring(preclosed_snapshot_root.byte_len() + 1)
                 if not preclosed_row_by_identity.has(identity):
                     self.ctx.add_error("preclosed source identity missing")
                     return (self.ctx, false)
@@ -1222,6 +1227,13 @@ impl CompilerDriver:
                 "phase1:load_sources:closure:start logical={all_sources.len()} physical={closure_scan_sources.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
             log_build_progress("source_closure", "files", 0,
                 closure_scan_sources.len(), "pending", 0, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            if closure_scan_sources.len() > 0:
+                val closure_unit_scope_error = driver_library_unit_scope_prepare_v1(closure_scan_sources[0].path)
+                if closure_unit_scope_error != "":
+                    self.ctx.add_error(closure_unit_scope_error)
+                    log_phase(closure_unit_scope_error, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
             while closure_idx < closure_scan_sources.len():
                 if closure_idx % 64 == 0:
                     log_phase(
@@ -1274,6 +1286,8 @@ impl CompilerDriver:
                     "phase1:load_sources:closure:scan path={closure_src.path} imports={closure_imports.len()} content_len={closure_src.content.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                 if source_trace:
                     log_compiler_message_v1("[load_sources] entry-closure scan {closure_src.path} imports {closure_imports.len()}", self.ctx.options.diagnostics_to_stderr)
+                var bare_imports_checked = false
+                var required_bare_imports: [text] = []
                 for closure_mp_input in closure_imports:
                     val authored_mp = if closure_mp_input.starts_with(".") and
                         not closure_mp_input.starts_with(".."):
@@ -1292,7 +1306,6 @@ impl CompilerDriver:
                     val closure_seen_key = closure_dir + "|" + closure_mp
                     if closure_seen_mods.contains_key(closure_seen_key):
                         continue
-                    closure_seen_mods[closure_seen_key] = true
                     val selected_source = match driver_library_mode_selected_v1(
                             closure_mp_input, closure_source_roots, closure_dir,
                             self.ctx.options.library_mode, closure_src.module_name):
@@ -1332,11 +1345,18 @@ impl CompilerDriver:
                             driver_entry_scan_cache_release()
                             return (self.ctx, false)
                     if closure_file == "":
-                        # LOUD error naming the module path. Single-segment
-                        # unresolved names are skipped: they are more likely
-                        # prose/scoped pseudo-imports than real module files.
+                        # A missing bare spelling can be scoped in one file but
+                        # required in its sibling. Cache only resolved lookups.
                         if closure_mp.contains("."):
                             self.ctx.add_error("unresolved import '{closure_mp}' (used in {closure_src.path}): no source file found for this module path relative to the working directory, src/, src/lib/, or '{closure_dir}'")
+                        elif loaded_path == "":
+                            if not bare_imports_checked:
+                                required_bare_imports = driver_required_bare_imports_v1(closure_src.content)
+                                bare_imports_checked = true
+                            val missing_error = driver_missing_bare_import_error_v1(
+                                required_bare_imports, closure_mp_input, closure_src.path)
+                            if missing_error != "":
+                                self.ctx.add_error(missing_error)
                         # add_error alone is not observable from a staged
                         # bootstrap: the Stage-3 native-build worker does not
                         # forward phase-1 ctx errors, so a run that dropped a
@@ -1347,8 +1367,16 @@ impl CompilerDriver:
                         log_phase(
                             "phase1:load_sources:closure:unresolved module={closure_mp} used_in={closure_src.path} dir={closure_dir}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                         continue
+                    closure_seen_mods[closure_seen_key] = true
                     closure_file = driver_library_mode_native_owner_v1(closure_file, closure_mp_input, closure_dir,
                         self.ctx.options.library_mode, closure_src.module_name)
+                    # Unit-aware admission (semantic_library_units.md §5 item 5).
+                    val closure_unit_error = driver_library_unit_import_check_v1(closure_src.path, closure_file, closure_mp_input)
+                    if closure_unit_error != "":
+                        self.ctx.add_error(closure_unit_error)
+                        log_phase(closure_unit_error, diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                        driver_entry_scan_cache_release()
+                        return (self.ctx, false)
                     val closure_edge_exempt = driver_closure_synthetic_spec_v1(closure_mp_input) or
                         driver_closure_parity_exempt_v1(closure_parity_exempt, closure_src.path)
                     # Dedup by physical file, never by spelling: a spelling
@@ -1444,11 +1472,24 @@ impl CompilerDriver:
             # later unit children replay the first walk's rows from the HIR queue,
             # later MIR shard children from the MIR shard queue
             # (driver_preclosed_alias_index_v1.spl).
-            match driver_preclosed_source_aliases_indexed_v1(all_sources,
-                    closure_source_roots, preclosed_snapshot_root, self.ctx.options.library_mode,
-                    preclosed_alias_index_enabled_v1(sosix_env_get_nullable(PRECLOSED_ALIAS_INDEX_ENV_V1) ?? ""),
-                    preclosed_alias_index_queue_v1(sosix_env_get_nullable("SIMPLE_HIR_SHARD_QUEUE") ?? "",
-                        sosix_env_get_nullable("SIMPLE_MIR_SHARD_QUEUE") ?? "")):
+            val request = handoff_list[0]
+            val alias_enabled = preclosed_alias_index_enabled_v1(sosix_env_get_nullable(PRECLOSED_ALIAS_INDEX_ENV_V1) ?? "")
+            val alias_queue = preclosed_alias_index_queue_v1(sosix_env_get_nullable("SIMPLE_HIR_SHARD_QUEUE") ?? "",
+                sosix_env_get_nullable("SIMPLE_MIR_SHARD_QUEUE") ?? "")
+            val aliased = if request.alias_map_path != "":
+                val decoded = preclosed_alias_map_open_v2(request.alias_map_path, request.alias_map_digest,
+                    request.alias_physical_count, request.alias_original_count, request.alias_logical_count)
+                if decoded.is_err():
+                    self.ctx.add_error(decoded.unwrap_err())
+                    driver_entry_scan_cache_release()
+                    return (self.ctx, false)
+                admitted_alias_map = Some(decoded.unwrap())
+                driver_preclosed_source_aliases_authenticated_v2(all_sources, preclosed_snapshot_root,
+                    decoded.unwrap(), request.alias_map_digest, alias_enabled, alias_queue)
+            else:
+                driver_preclosed_source_aliases_indexed_v1(all_sources, closure_source_roots,
+                    preclosed_snapshot_root, self.ctx.options.library_mode, alias_enabled, alias_queue)
+            match aliased:
                 case Ok(sources): all_sources = sources
                 case Err(reason):
                     self.ctx.add_error(reason)
@@ -1697,7 +1738,18 @@ impl CompilerDriver:
                 self.ctx.add_error("post-MIR source proof requires authenticated preclosed request")
                 return (self.ctx, false)
             val request = handoff_list[0]
-            val checked = if ordinary_preclosed_candidate:
+            val checked = if ordinary_preclosed_candidate and admitted_alias_map.is_some():
+                val projected = preclosed_alias_project_owner_v2(preclosed_snapshot_root, admitted_alias_map.unwrap(),
+                    owned_paths, owned_authored_paths, owned_module_names, owned_identities, owned_byte_lengths)
+                if projected.is_err():
+                    self.ctx.add_error(projected.unwrap_err())
+                    return (self.ctx, false)
+                val physical = projected.unwrap()
+                native_source_admission_from_loaded_or_subset_v1(
+                    preclosed_snapshot_root, request.source_digest, request.generation,
+                    admitted_preclosed.unwrap(), request.receipt_digest,
+                    physical.paths, physical.digests, physical.byte_counts, false)
+            elif ordinary_preclosed_candidate:
                 native_ordinary_source_admission_from_logical_v1(
                     preclosed_snapshot_root, request.source_digest, request.generation,
                     admitted_preclosed.unwrap(), request.receipt_digest,
@@ -1730,6 +1782,14 @@ impl CompilerDriver:
                     else:
                         self.ctx.native_ordinary_scv_source_admission_owner_v1 = owner_rows
                         self.ctx.native_ordinary_scv_authority_owner_v1 = authority_rows
+                        if admitted_alias_map.is_some():
+                            val mapping_digest = preclosed_alias_mapping_digest_v2(admitted_alias_map.unwrap())
+                            if mapping_digest.is_err():
+                                self.ctx.add_error(mapping_digest.unwrap_err())
+                                return (self.ctx, false)
+                            self.ctx.native_ordinary_scv_alias_owner_v2 = [request.alias_map_digest,
+                                request.alias_physical_count.to_text(), request.alias_original_count.to_text(),
+                                mapping_digest.unwrap()]
 
         # Keep the scalar error verdict in this aggregate's owning frame.  The
         # self-hosted Stage2 ABI cannot safely pass the freshly copied

@@ -51,7 +51,7 @@ question, not the silent-corruption defect this entry tracked; house style
 (`.claude/rules/language.md`) prefers named constructors over `.new()` anyway.
 
 Date: 2026-07-02
-Status: OPEN (P1) — CLOSED 2026-09-13 (see top section)
+Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P1) — CLOSED 2026-09-13 (see top section)
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 2026-08-08 RESOLVED verdict was WRONG on its central claim. Field-named
 construction is fixed, but the report's own *worst* case — an argument name

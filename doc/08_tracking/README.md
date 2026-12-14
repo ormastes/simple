@@ -69,4 +69,4 @@ bin/simple tracking stats --include-estimates --format=sdn
 bin/simple tracking migration --tracker=bug --dry-run
 ```
 
-See [tracking_db_v2.md](../05_design/infra/tracking/tracking_db_v2.md) for the authoritative 16-section specification and [tracking_acceptance_policy.md](../07_guide/infra/tracking/tracking_acceptance_policy.md) for the §9 closure matrix.
+See [tracking_db.md](../05_design/infra/tracking/tracking_db.md) for the authoritative 16-section specification and [tracking_acceptance_policy.md](../07_guide/infra/tracking/tracking_acceptance_policy.md) for the §9 closure matrix.

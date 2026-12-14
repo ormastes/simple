@@ -182,3 +182,38 @@ describe "Caret workbench production wiring launches real agents into real panes
         expect(live_sessions().len()).to_equal(0)  # oracle: registry empty before publish / after teardown
         expect(caret_gui_html()).to_contain("No agents yet")
         smux_reset_for_test()
+
+    it "starts a Kimi task through the checked CLI and refuses extra flags before launch":
+        step("Reject extra flags before probing a missing executable")
+        val bad = AgentLaunchRequest(provider: "kimi_cli", agent_md_path: "agents/kimi.md",
+            skill_path: "skills/review.md", task_desc: "review", model: "",
+            session_id: "", extra_args: ["--output-format"])
+        val refused = launch_pane_team("caret-kimi-refused", [bad], 1,
+            "", "", "", "test/fixtures/caret_workbench/missing-kimi", "")
+        expect(refused.error).to_equal("agent-cli-extra-args-unsupported")
+        expect(refused.session_id).to_equal("")
+
+        step("Verify the pane receives exactly the versioned stream-json task arguments")
+        clear_live_sessions()
+        clear_pane_output()
+        smux_reset_for_test()
+        val req = AgentLaunchRequest(provider: "kimi", agent_md_path: "agents/kimi.md",
+            skill_path: "skills/review.md", task_desc: "review", model: "",
+            session_id: "", extra_args: [])
+        var team = launch_pane_team("caret-kimi-checked", [req], 1,
+            "", "", "", "test/fixtures/caret_workbench/kimi_pane_probe.shs", "")
+        expect(team.ok).to_equal(true)
+        expect(send_to_agent(team, req.agent_md_path, NONCE)).to_equal(true)
+        var frames = 0
+        var grid = ""
+        while frames < 60 and not grid.contains("CHECKED-KIMI:" + NONCE):
+            thread_sleep_ms(50)
+            team = poll_pane_team(team)
+            val _published = publish_pane_team(team)
+            grid = _join_lines(render_live_workbench(120, 40, CompactView.Session))
+            frames = frames + 1
+        team = stop_pane_team(team)
+        clear_live_sessions()
+        clear_pane_output()
+        smux_reset_for_test()
+        expect(grid).to_contain("CHECKED-KIMI:" + NONCE)

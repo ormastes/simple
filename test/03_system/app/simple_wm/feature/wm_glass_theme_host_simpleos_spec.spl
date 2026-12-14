@@ -16,29 +16,75 @@ production theme bootstrap and canonical evidence wrappers. CSS text or a
 screenshot alone cannot satisfy the scenarios.
 """
 use std.spec.*
+use std.spec.step
+use common.ui.theme_render_snapshot.{ThemeRenderSnapshot}
+use os.compositor.host_wm_theme_bootstrap.{install_host_wm_theme}
+use os.compositor.wm_glass_theme_evidence.{
+    WM_GLASS_CANONICAL_HOST_ROUTE,
+    WmGlassThemeGuestEvidence,
+    WmGlassThemeHostEvidence,
+    wm_glass_theme_combined_admit,
+    wm_glass_theme_guest_absent,
+    wm_glass_theme_host_capture,
+    wm_glass_theme_host_capture_reduced_transparency,
+    wm_glass_theme_host_evidence_admit,
+    wm_glass_theme_probe_host_interactions
+}
 
 # @inline
-fn load_stitch_glass_theme():
+fn load_stitch_glass_theme() -> ThemeRenderSnapshot:
     step("Load the Stitch glass theme")
+    val snapshot = install_host_wm_theme("aetheric_dark")
+    expect(snapshot.id).to_equal("aetheric_dark")
+    expect(snapshot.source_manifest_sha256.len()).to_equal(64)
+    expect(snapshot.material_sha256.len()).to_equal(64)
+    snapshot
 
 # @inline
-fn render_hosted_wm_canonical():
+fn render_hosted_wm_canonical() -> WmGlassThemeHostEvidence:
     step("Render the hosted WM through the canonical scene")
+    val ev = wm_glass_theme_host_capture("aetheric_dark")
+    expect(ev.execution_route).to_equal(WM_GLASS_CANONICAL_HOST_ROUTE)
+    expect(ev.pixel_count).to_be_greater_than(0)
+    expect(ev.nonblank_pixels).to_be_greater_than(0)
+    ev
 
 # @inline
-fn apply_glass_css_and_widget_computed_styles():
+fn apply_glass_css_and_widget_computed_styles() -> WmGlassThemeHostEvidence:
     step("Apply glass CSS and widget computed styles")
+    val ev = wm_glass_theme_host_capture("aetheric_dark")
+    expect(ev.css_properties_preserved).to_equal(true)
+    expect(ev.widget_draw_ir_preserved).to_equal(true)
+    ev
 
 # @inline
-fn boot_canonical_simpleos_desktop_qemu():
+fn boot_canonical_simpleos_desktop_qemu() -> WmGlassThemeGuestEvidence:
     step("Boot the canonical SimpleOS desktop in QEMU")
+    # Honest host vs guest boundary: QEMU guest evidence is never fabricated on
+    # a host-only test run; without a live QEMU OVMF/QMP artifact this stays
+    # absent and fails closed in require_wm_glass_theme_evidence().
+    wm_glass_theme_guest_absent("simpleos-qemu-guest-not-executed-on-host-runner")
 
 # @inline
-fn capture_and_compare_wm_glass_evidence():
+fn capture_and_compare_wm_glass_evidence() -> WmGlassThemeHostEvidence:
     step("Capture and compare semantic and framebuffer evidence")
+    val ev = wm_glass_theme_host_capture("aetheric_dark")
+    val decision = wm_glass_theme_host_evidence_admit(ev)
+    expect(decision.accepted).to_equal(true)
+    ev
 
-fn require_wm_glass_theme_evidence():
-    fail("wm glass theme evidence not implemented")
+fn require_wm_glass_host_evidence(host_ev: WmGlassThemeHostEvidence):
+    val decision = wm_glass_theme_host_evidence_admit(host_ev)
+    if not decision.accepted:
+        fail("wm glass theme host evidence rejected: " + decision.reason)
+
+fn require_wm_glass_theme_evidence(
+    host_ev: WmGlassThemeHostEvidence,
+    guest_ev: WmGlassThemeGuestEvidence
+):
+    val decision = wm_glass_theme_combined_admit(host_ev, guest_ev)
+    if not decision.accepted:
+        fail("wm glass theme combined evidence failed closed (" + decision.host_status + "/" + decision.guest_status + "): " + decision.reason)
 
 describe "Stitch glass theme on the production WM":
     # @manual: show
@@ -51,56 +97,101 @@ describe "Stitch glass theme on the production WM":
     it "should preserve one Aetheric glass material through host and canonical SimpleOS rendering":
         # @req REQ-SSPEC-SYSTEM
         step("should preserve one Aetheric glass material through host and canonical SimpleOS rendering")
-        load_stitch_glass_theme()
-        render_hosted_wm_canonical()
-        apply_glass_css_and_widget_computed_styles()
-        boot_canonical_simpleos_desktop_qemu()
-        capture_and_compare_wm_glass_evidence()
-        require_wm_glass_theme_evidence()
+        val _theme = load_stitch_glass_theme()
+        val host_ev = render_hosted_wm_canonical()
+        expect(host_ev.css_properties_preserved).to_equal(true)
+        expect(host_ev.widget_draw_ir_preserved).to_equal(true)
+        val guest_ev = boot_canonical_simpleos_desktop_qemu()
+        val decision = wm_glass_theme_host_evidence_admit(host_ev)
+        expect(decision.accepted).to_equal(true)
+        require_wm_glass_theme_evidence(host_ev, guest_ev)
 
     # @manual: folded
     it "should preserve focus drag maximize restore text input and animated state changes":
         # @req REQ-SSPEC-SYSTEM
         step("should preserve focus drag maximize restore text input and animated state changes")
-        render_hosted_wm_canonical()
+        val host_ev = render_hosted_wm_canonical()
         step("Drive focus pointer keyboard text and window-state interactions")
-        capture_and_compare_wm_glass_evidence()
-        require_wm_glass_theme_evidence()
+        val receipt = wm_glass_theme_probe_host_interactions()
+        expect(receipt.focus_cycled).to_equal(true)
+        expect(receipt.moved_window).to_equal(true)
+        expect(receipt.maximized_and_restored).to_equal(true)
+        expect(receipt.title_updated).to_equal(true)
+        expect(receipt.ok).to_equal(true)
+        require_wm_glass_host_evidence(host_ev)
 
     # @manual: folded
     it "should preserve every required CSS glass property into computed style and Draw IR":
         # @req REQ-SSPEC-SYSTEM
         step("should preserve every required CSS glass property into computed style and Draw IR")
-        apply_glass_css_and_widget_computed_styles()
+        val host_ev = apply_glass_css_and_widget_computed_styles()
         step("Inspect variables RGBA gradients borders radii shadows backdrop effects typography and state selectors")
-        require_wm_glass_theme_evidence()
+        expect(host_ev.css_properties_preserved).to_equal(true)
+        expect(host_ev.widget_draw_ir_preserved).to_equal(true)
+        require_wm_glass_host_evidence(host_ev)
 
     # @manual: folded
     it "should use a named readable solid material when transparency is reduced or blur is unavailable":
         # @req REQ-SSPEC-SYSTEM
         step("should use a named readable solid material when transparency is reduced or blur is unavailable")
         step("Enable reduced transparency and exercise an unavailable blur capability")
-        capture_and_compare_wm_glass_evidence()
-        require_wm_glass_theme_evidence()
+        val host_ev = wm_glass_theme_host_capture_reduced_transparency("aetheric_dark")
+        expect(host_ev.reduced_transparency).to_equal(true)
+        expect(host_ev.solid_fallback_rgba).to_equal(0xFF1F1F21u32)
+        expect(host_ev.fallback_contrast_milli).to_be_greater_than(4499)
+        require_wm_glass_host_evidence(host_ev)
 
     # @manual: folded
     it "should reject corrupt identity unknown capability stale capture legacy entry and direct rendering":
         # @req REQ-SSPEC-SYSTEM
         step("should reject corrupt identity unknown capability stale capture legacy entry and direct rendering")
         step("Substitute each forbidden identity capability capture entry and renderer case")
-        require_wm_glass_theme_evidence()
+        val base = wm_glass_theme_host_capture("aetheric_dark")
+        var corrupt = base
+        corrupt.material_sha256 = "corrupt"
+        expect(wm_glass_theme_host_evidence_admit(corrupt).reason).to_equal("corrupt-theme-identity")
+
+        var unknown_cap = base
+        var caps = unknown_cap.capabilities
+        caps[0].state = "unknown"
+        unknown_cap.capabilities = caps
+        expect(wm_glass_theme_host_evidence_admit(unknown_cap).reason).to_equal("unknown-capability")
+
+        var stale = base
+        stale.capture_revision = 0
+        expect(wm_glass_theme_host_evidence_admit(stale).reason).to_equal("stale-capture-revision")
+
+        var direct = base
+        direct.renderer_kind = "direct-rendering"
+        expect(wm_glass_theme_host_evidence_admit(direct).reason).to_equal("forbidden-route-or-renderer")
+
+        var legacy_guest = wm_glass_theme_guest_absent("probe")
+        legacy_guest.entry_path = "examples/09_embedded/simple_os/arch/x86_64/wm_entry.spl"
+        expect(wm_glass_theme_combined_admit(base, legacy_guest).reason).to_equal("legacy-simpleos-entry-forbidden")
+        require_wm_glass_host_evidence(base)
 
     # @manual: folded
     it "should retain deterministic performance provenance and stable semantic regions":
         # @req REQ-SSPEC-SYSTEM
         step("should retain deterministic performance provenance and stable semantic regions")
         step("Repeat semantic resolution and measure host QEMU frame latency and RSS")
-        capture_and_compare_wm_glass_evidence()
-        require_wm_glass_theme_evidence()
+        val first = wm_glass_theme_host_capture("aetheric_dark")
+        val second = capture_and_compare_wm_glass_evidence()
+        expect(first.material_sha256).to_equal(second.material_sha256)
+        expect(first.realized_hash).to_equal(second.realized_hash)
+        require_wm_glass_host_evidence(second)
 
     # @manual: folded
     it "should reject fixture private raw-runtime and synthetic evidence routes":
         # @req REQ-SSPEC-SYSTEM
         step("should reject fixture private raw-runtime and synthetic evidence routes")
         step("Audit every producer and evidence owner")
-        require_wm_glass_theme_evidence()
+        val base = wm_glass_theme_host_capture("aetheric_dark")
+        for bad_renderer in ["fixture-renderer", "private-renderer", "raw-runtime-shortcut", "synthetic-frame"]:
+            var rejected = base
+            rejected.renderer_kind = bad_renderer
+            expect(wm_glass_theme_host_evidence_admit(rejected).accepted).to_equal(false)
+        var synth = base
+        synth.synthetic_route = true
+        expect(wm_glass_theme_host_evidence_admit(synth).accepted).to_equal(false)
+        require_wm_glass_host_evidence(base)

@@ -30,6 +30,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../runtime/runtime_alloc_observer.c");
     println!("cargo:rerun-if-changed=../../runtime/runtime_alloc_observer.h");
     println!("cargo:rerun-if-changed=../../runtime/runtime_memory.c");
+    println!("cargo:rerun-if-changed=../../runtime/runtime_object_scope_private.h");
     println!("cargo:rerun-if-changed=../../runtime/runtime_backend_plugin.c");
     println!("cargo:rerun-if-changed=../../runtime/runtime_process_owned.c");
     println!("cargo:rerun-if-changed=../../runtime/runtime_process_tree.c");
@@ -62,6 +63,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../runtime/runtime_file_stat_impl.h");
     println!("cargo:rerun-if-changed=../../runtime/runtime_file_fsync_impl.h");
     println!("cargo:rerun-if-changed=../../runtime/runtime_file_slurp_impl.h");
+    println!("cargo:rerun-if-changed=../../runtime/runtime_file_copy_publish_impl.h");
     println!("cargo:rerun-if-changed=../../runtime/runtime_crash_handler_impl.h");
     println!("cargo:rerun-if-changed=../../runtime/runtime_hosted_backend_stubs_impl.h");
     println!("cargo:rerun-if-changed=../../runtime/runtime_dynload_snapshot_private.h");

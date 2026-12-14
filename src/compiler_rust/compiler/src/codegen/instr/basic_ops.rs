@@ -208,10 +208,21 @@ pub fn compile_cast<M: Module>(
         }
     } else if !is_from_float && is_to_float {
         // Int to float conversion
-        if from_signed {
-            builder.ins().fcvt_from_sint(types::F64, src_val)
+        let src_ty = builder.func.dfg.value_type(src_val);
+        let wide = if src_ty.is_int() && src_ty.bits() < 64 {
+            if from_signed {
+                builder.ins().sextend(types::I64, src_val)
+            } else {
+                builder.ins().uextend(types::I64, src_val)
+            }
         } else {
-            builder.ins().fcvt_from_uint(types::F64, src_val)
+            src_val
+        };
+        let target = if to_ty == TypeId::F32 { types::F32 } else { types::F64 };
+        if from_signed {
+            builder.ins().fcvt_from_sint(target, wide)
+        } else {
+            builder.ins().fcvt_from_uint(target, wide)
         }
     } else if is_from_float && is_to_float {
         // Float to float (F32 <-> F64). Dispatch on the ACTUAL cranelift value

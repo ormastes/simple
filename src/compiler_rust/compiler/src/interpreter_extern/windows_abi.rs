@@ -101,6 +101,27 @@ unsafe extern "system" {
     fn GetFileType(file: Handle) -> u32;
     fn WriteFile(file: Handle, buffer: *const c_void, count: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
     fn FlushFileBuffers(file: Handle) -> i32;
+    // Named-pipe server surface (debug broker pipe transport, todo 1132).
+    fn CreateNamedPipeW(
+        name: *const u16,
+        open_mode: u32,
+        pipe_mode: u32,
+        instances: u32,
+        out_size: u32,
+        in_size: u32,
+        timeout: u32,
+        security: *mut c_void,
+    ) -> Handle;
+    fn ConnectNamedPipe(pipe: Handle, overlapped: *mut c_void) -> i32;
+    fn DisconnectNamedPipe(pipe: Handle) -> i32;
+    fn PeekNamedPipe(
+        pipe: Handle,
+        buffer: *mut c_void,
+        size: u32,
+        read: *mut u32,
+        available: *mut u32,
+        remaining: *mut u32,
+    ) -> i32;
     fn SetFilePointerEx(file: Handle, distance: i64, position: *mut i64, method: u32) -> i32;
     fn GetCurrentProcess() -> Handle;
     fn GetCurrentProcessId() -> u32;
@@ -286,6 +307,11 @@ const NAMES: &[&str] = &[
     "WriteFile",
     "FlushFileBuffers",
     "SetFilePointerEx",
+    // Named-pipe server surface (debug broker pipe transport, todo 1132).
+    "CreateNamedPipeW",
+    "ConnectNamedPipe",
+    "DisconnectNamedPipe",
+    "PeekNamedPipe",
     // Windows identity / ACL surface (container lane P1): kernel32 helpers plus
     // advapi32 token, SID and security-descriptor APIs.
     "GetCurrentProcess",
@@ -600,6 +626,39 @@ fn dispatch_inner(name: &str, args: &[Value]) -> Result<Value, CompileError> {
             let written = opt_ptr(arg_i64(args, 3, name)?);
             let overlapped = opt_ptr(arg_i64(args, 4, name)?);
             Ok(Value::Int(unsafe { WriteFile(file, buffer, count, written.cast(), overlapped) } as i64))
+        }
+        "CreateNamedPipeW" => {
+            let pipe_name = opt_ptr(arg_i64(args, 0, name)?);
+            let open_mode = arg_i64(args, 1, name)? as u32;
+            let pipe_mode = arg_i64(args, 2, name)? as u32;
+            let instances = arg_i64(args, 3, name)? as u32;
+            let out_size = arg_i64(args, 4, name)? as u32;
+            let in_size = arg_i64(args, 5, name)? as u32;
+            let timeout = arg_i64(args, 6, name)? as u32;
+            let security = opt_ptr(arg_i64(args, 7, name)?);
+            Ok(Value::Int(unsafe {
+                CreateNamedPipeW(pipe_name.cast(), open_mode, pipe_mode, instances, out_size, in_size, timeout, security)
+            } as i64))
+        }
+        "ConnectNamedPipe" => {
+            let pipe = opt_ptr(arg_i64(args, 0, name)?);
+            let overlapped = opt_ptr(arg_i64(args, 1, name)?);
+            Ok(Value::Int(unsafe { ConnectNamedPipe(pipe, overlapped) } as i64))
+        }
+        "DisconnectNamedPipe" => {
+            let pipe = opt_ptr(arg_i64(args, 0, name)?);
+            Ok(Value::Int(unsafe { DisconnectNamedPipe(pipe) } as i64))
+        }
+        "PeekNamedPipe" => {
+            let pipe = opt_ptr(arg_i64(args, 0, name)?);
+            let buffer = opt_ptr(arg_i64(args, 1, name)?);
+            let size = arg_i64(args, 2, name)? as u32;
+            let read = opt_ptr(arg_i64(args, 3, name)?);
+            let available = opt_ptr(arg_i64(args, 4, name)?);
+            let remaining = opt_ptr(arg_i64(args, 5, name)?);
+            Ok(Value::Int(unsafe {
+                PeekNamedPipe(pipe, buffer, size, read.cast(), available.cast(), remaining.cast())
+            } as i64))
         }
         "FlushFileBuffers" => {
             let file = opt_ptr(arg_i64(args, 0, name)?);

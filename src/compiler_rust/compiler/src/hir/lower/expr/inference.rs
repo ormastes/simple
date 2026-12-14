@@ -135,8 +135,11 @@ impl Lowerer {
             }
             Expr::Array(exprs) => {
                 if let Some(first) = exprs.first() {
-                    // Infer array type from first element
-                    let elem_ty = self.infer_type(first, ctx)?;
+                    let first_ty = self.infer_type(first, ctx)?;
+                    let elem_ty = super::numeric_array::inferred_element(
+                        first_ty,
+                        exprs[1..].iter().map(|element| self.infer_type(element, ctx).unwrap_or(TypeId::ANY)),
+                    );
                     Ok(self.module.types.register(HirType::Array {
                         element: elem_ty,
                         size: Some(exprs.len()),

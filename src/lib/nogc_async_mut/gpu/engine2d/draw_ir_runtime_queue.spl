@@ -63,6 +63,7 @@ use std.nogc_async_mut.gpu.engine2d.host_gpu_event_queue.{
     engine2d_host_gpu_runtime_drain,
     engine2d_host_gpu_runtime_dispatch_draw_ir
 }
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_wait_fence}
 use std.diag.{dbg_stage, dbg_stage_on, dbg_event_hop, dbg_events_on, dbg_count, dbg_provenance}
 
 struct Engine2dDrawIrPayloadSummary:
@@ -287,7 +288,8 @@ fn engine2d_draw_ir_runtime_queue_submit_deferred(batch: DrawIrBatch, gpu_availa
 
 # --- Registered packed payload ownership (no SDN text on this path) ----------
 
-fn engine2d_draw_ir_epoch_request_from_batch(batch: DrawIrBatch, profile: text, queue: Engine2dHostGpuRuntimeQueue, arena_handle: u64, queue_generation: u64, operation_generation: u64, scene_generation: u64, surface_generation: u64, arena_generation: u64) -> Engine2dGpuEpochRequest:
+# @allow(primitive_api): public packed epoch builder with generation/handle tags
+pub fn engine2d_draw_ir_epoch_request_from_batch(batch: DrawIrBatch, profile: text, queue: Engine2dHostGpuRuntimeQueue, arena_handle: u64, queue_generation: u64, operation_generation: u64, scene_generation: u64, surface_generation: u64, arena_generation: u64) -> Engine2dGpuEpochRequest:
     """Freeze one DrawIR batch into a bounded epoch request with a registered payload lease.
 
     The lease names the arena the packed rows already live in; the request
@@ -321,7 +323,8 @@ fn _engine2d_packed_refuse(request: Engine2dGpuEpochRequest, device_available: b
     refused.diagnostic = diagnostic
     refused
 
-fn engine2d_draw_ir_runtime_queue_submit_packed(request: Engine2dGpuEpochRequest, queue: Engine2dHostGpuRuntimeQueue, device_available: bool, available_capabilities: u32) -> Engine2dGpuEpochReceipt:
+# @allow(primitive_api): public packed submission entrypoint taking device capability bitmask
+pub fn engine2d_draw_ir_runtime_queue_submit_packed(request: Engine2dGpuEpochRequest, queue: Engine2dHostGpuRuntimeQueue, device_available: bool, available_capabilities: u32) -> Engine2dGpuEpochReceipt:
     """Submit a registered packed payload as one bounded epoch; no text is serialized.
 
     Policy admission runs BEFORE the packet is emitted, so a refused profile
@@ -355,11 +358,13 @@ fn engine2d_draw_ir_runtime_queue_submit_packed(request: Engine2dGpuEpochRequest
 fn engine2d_draw_ir_runtime_queue_complete_packed(receipt: Engine2dGpuEpochReceipt, queue: Engine2dHostGpuRuntimeQueue) -> Engine2dGpuEpochReceipt:
     """Advance one queued packed epoch through the compatibility provider phases.
 
-    Routing evidence only: the provider exposes no queue-scoped fence or device
-    timestamp, so the epoch advances with `engine2d_gpu_device_evidence_none()`
-    and never claims device execution.
+    Routing evidence only: the compatibility provider exposes no queue-scoped
+    fence or device timestamp, so this route advances with
+    `engine2d_gpu_device_evidence_none()` and never claims device execution.
+    Live device-backed lanes use `engine2d_draw_ir_runtime_queue_complete_packed_with_authority`
+    below, passing verified owner evidence and advancing through
+    `ENGINE2D_GPU_PHASE_GPU_FINISHED`.
     """
-    # TODO: [gpu][P2] with a real device attached, replace engine2d_gpu_device_evidence_none() here with provider evidence (binary identity, device name, driver identity, monotonic host submit/complete ns, negative control) and advance through ENGINE2D_GPU_PHASE_GPU_FINISHED so device_execution_proven can legitimately flip true
     val submitted = engine2d_host_gpu_runtime_submit_pending(queue, 1)
     if submitted.count <= 0:
         return receipt
@@ -369,7 +374,7 @@ fn engine2d_draw_ir_runtime_queue_complete_packed(receipt: Engine2dGpuEpochRecei
         return advanced
     engine2d_gpu_epoch_advance(advanced, ENGINE2D_GPU_PHASE_COMPLETED, engine2d_gpu_device_evidence_none(), engine2d_gpu_truth_none())
 
-fn engine2d_draw_ir_runtime_queue_complete_packed_with_authority(receipt: Engine2dGpuEpochReceipt, queue: Engine2dHostGpuRuntimeQueue, ledger: Engine2dPackedCompletionLedgerV1, authority: Engine2dPackedCompletionAuthorityV1?) -> Engine2dPackedCompletionOutcomeV1:
+pub fn engine2d_draw_ir_runtime_queue_complete_packed_with_authority(receipt: Engine2dGpuEpochReceipt, queue: Engine2dHostGpuRuntimeQueue, ledger: Engine2dPackedCompletionLedgerV1, authority: Engine2dPackedCompletionAuthorityV1?) -> Engine2dPackedCompletionOutcomeV1:
     """Complete one queued packed epoch against a backend owner's callback authority.
 
     This is the authority route; `engine2d_draw_ir_runtime_queue_complete_packed`
@@ -413,9 +418,29 @@ fn engine2d_draw_ir_runtime_queue_retire_packed(receipt: Engine2dGpuEpochReceipt
     The compatibility provider retires a packet during completion, so the drain
     legitimately reports 0 here. Retirement is therefore gated on the completed
     phase and on the queue still being available, never on a drained count.
+    Fence-backed device callers must use
+    `engine2d_draw_ir_runtime_queue_retire_packed_after_fence` so payload-lease
+    retirement waits for the device fence signal.
     """
-    # TODO: [gpu][P2] with a real device attached, verify the arena named by the payload lease is only released after the device has signalled it is done with it; the compatibility provider has no fence, so this drain cannot prove that today
     if receipt.phase != ENGINE2D_GPU_PHASE_COMPLETED:
+        return receipt
+    val drained = engine2d_host_gpu_runtime_drain(queue, 1)
+    if drained.status == "runtime_unavailable":
+        return receipt
+    engine2d_gpu_epoch_advance(receipt, ENGINE2D_GPU_PHASE_RETIRED, engine2d_gpu_device_evidence_none(), engine2d_gpu_truth_none())
+
+# @allow(primitive_api): opaque native Vulkan fence handle (i64) gating packed payload-lease retirement
+pub fn engine2d_draw_ir_runtime_queue_retire_packed_after_fence(receipt: Engine2dGpuEpochReceipt, queue: Engine2dHostGpuRuntimeQueue, fence_handle: i64) -> Engine2dGpuEpochReceipt:
+    """Retire a completed packed epoch only after the native Vulkan fence signals.
+
+    Refuses to release the queue storage lease while `fence_handle <= 0` or
+    `vulkan_sffi_wait_fence(fence_handle, 0)` reports unsignaled/unknown.
+    """
+    if receipt.phase != ENGINE2D_GPU_PHASE_COMPLETED:
+        return receipt
+    if fence_handle <= 0:
+        return receipt
+    if not vulkan_sffi_wait_fence(fence_handle, 0):
         return receipt
     val drained = engine2d_host_gpu_runtime_drain(queue, 1)
     if drained.status == "runtime_unavailable":
@@ -435,3 +460,4 @@ export engine2d_draw_ir_runtime_queue_submit_packed
 export engine2d_draw_ir_runtime_queue_complete_packed
 export engine2d_draw_ir_runtime_queue_complete_packed_with_authority
 export engine2d_draw_ir_runtime_queue_retire_packed
+export engine2d_draw_ir_runtime_queue_retire_packed_after_fence

@@ -1,0 +1,199 @@
+# reason: canonical SDN/HTTP/protocol schemas and service health reports expose bounded i64 counters, timestamps, and readiness bools
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Shared core types, enums, invocation envelopes, health & SDN helpers for Simple Developer Server.
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+pub enum DeploymentProfileKindV1:
+    LocalDev
+    SingleTeam
+    TeamHa
+    LargeCollab
+
+pub enum PackageShapeKindV1:
+    WebSwa
+    ServiceSpk
+    CliSpk
+    CompositionSpk
+
+pub enum ComponentKindV1:
+    StatelessRequest
+    PartitionSession
+    ScopedSingleton
+    MessageDriven
+    ScheduledTimer
+    ExternalProcess
+
+pub enum SingletonScopeV1:
+    ProcessScope
+    TenantScope
+    ClusterScope
+
+pub enum TransactionModeV1:
+    JoinOrStart
+    RequireExisting
+    Independent
+    NoTransaction
+
+pub fn profile_code_v1(profile: DeploymentProfileKindV1) -> text:
+    match profile:
+        case DeploymentProfileKindV1.LocalDev: "local_dev"
+        case DeploymentProfileKindV1.SingleTeam: "single_team"
+        case DeploymentProfileKindV1.TeamHa: "team_ha"
+        case DeploymentProfileKindV1.LargeCollab: "large_collab_1m2"
+
+pub fn parse_profile_kind_v1(raw: text) -> Result<DeploymentProfileKindV1, text>:
+    if raw == "local_dev":
+        return Ok(DeploymentProfileKindV1.LocalDev)
+    if raw == "single_team":
+        return Ok(DeploymentProfileKindV1.SingleTeam)
+    if raw == "team_ha":
+        return Ok(DeploymentProfileKindV1.TeamHa)
+    if raw == "large_collab_1m2":
+        return Ok(DeploymentProfileKindV1.LargeCollab)
+    Err("INVALID_DEPLOYMENT_PROFILE:" + raw)
+
+pub fn package_shape_code_v1(shape: PackageShapeKindV1) -> text:
+    match shape:
+        case PackageShapeKindV1.WebSwa: "web"
+        case PackageShapeKindV1.ServiceSpk: "service"
+        case PackageShapeKindV1.CliSpk: "cli"
+        case PackageShapeKindV1.CompositionSpk: "composition"
+
+pub fn component_kind_code_v1(kind: ComponentKindV1) -> text:
+    match kind:
+        case ComponentKindV1.StatelessRequest: "stateless"
+        case ComponentKindV1.PartitionSession: "partition_session"
+        case ComponentKindV1.ScopedSingleton: "singleton"
+        case ComponentKindV1.MessageDriven: "message_driven"
+        case ComponentKindV1.ScheduledTimer: "scheduled"
+        case ComponentKindV1.ExternalProcess: "external_process"
+
+pub fn singleton_scope_code_v1(scope: SingletonScopeV1) -> text:
+    match scope:
+        case SingletonScopeV1.ProcessScope: "process"
+        case SingletonScopeV1.TenantScope: "tenant"
+        case SingletonScopeV1.ClusterScope: "cluster"
+
+pub fn tx_mode_code_v1(mode: TransactionModeV1) -> text:
+    match mode:
+        case TransactionModeV1.JoinOrStart: "join_or_start"
+        case TransactionModeV1.RequireExisting: "require_existing"
+        case TransactionModeV1.Independent: "independent"
+        case TransactionModeV1.NoTransaction: "none"
+
+@allow(primitive_api)
+pub struct InvocationEnvelopeV1:
+    transport: text
+    caller_principal: text
+    realm: text
+    project_id: text
+    tenant_id: text
+    interface_version: text
+    operation_id: text
+    component_id: text
+    partition_key: text
+    occurrence_id: text
+    idempotency_key: text
+    correlation_id: text
+    deadline_ms: i64
+    now_ms: i64
+    expected_revision: i64
+    cancelled: bool
+    existing_tx_owner: text
+    lease_generation: i64
+    payload: text
+
+@allow(primitive_api)
+pub struct OutboxEventV1:
+    event_id: text
+    schema_version: text
+    tenant_id: text
+    source_owner: text
+    sequence: i64
+    operation_id: text
+    payload_digest: text
+    dispatched: bool
+
+@allow(primitive_api)
+pub struct AuditRecordV1:
+    correlation_id: text
+    principal: text
+    operation_id: text
+    component_id: text
+    generation: i64
+    outcome: text
+    reason_code: text
+    redacted_detail: text
+
+@allow(primitive_api)
+pub struct InvocationOutcomeV1:
+    ok: bool
+    status_code: i64
+    error_code: text
+    operation_id: text
+    generation: i64
+    committed_revision: i64
+    interceptors_executed: [text]
+    result_body: text
+    outbox_event: OutboxEventV1?
+    audit: AuditRecordV1
+
+@allow(primitive_api)
+pub struct ServiceHealthReportV1:
+    service_id: text
+    profile: text
+    generation: i64
+    process_alive: bool
+    migrations_complete: bool
+    writer_lease_held: bool
+    dependencies_available: bool
+    ready_for_traffic: bool
+    detail: text
+
+pub fn compute_service_ready_v1(report: ServiceHealthReportV1) -> bool:
+    report.process_alive and report.migrations_complete and report.writer_lease_held and report.dependencies_available
+
+pub fn render_service_health_sdn_v1(report: ServiceHealthReportV1) -> text:
+    val fields: Dict<text, SdnValue> = {
+        "schema": SdnValue.String("simple.dev-server-health/v1"),
+        "serviceId": SdnValue.String(report.service_id),
+        "profile": SdnValue.String(report.profile),
+        "generation": SdnValue.Int(report.generation),
+        "processAlive": SdnValue.Bool(report.process_alive),
+        "migrationsComplete": SdnValue.Bool(report.migrations_complete),
+        "writerLeaseHeld": SdnValue.Bool(report.writer_lease_held),
+        "dependenciesAvailable": SdnValue.Bool(report.dependencies_available),
+        "readyForTraffic": SdnValue.Bool(report.ready_for_traffic),
+        "detail": SdnValue.String(report.detail)
+    }
+    sdn_encode_canonical(SdnValue.Dict(fields))
+
+fn _json_esc_v1(raw: text) -> text:
+    raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+
+pub fn render_service_health_json_v1(report: ServiceHealthReportV1) -> text:
+    val ready = if report.ready_for_traffic: "true" else: "false"
+    val alive = if report.process_alive: "true" else: "false"
+    val mig = if report.migrations_complete: "true" else: "false"
+    val lease = if report.writer_lease_held: "true" else: "false"
+    val deps = if report.dependencies_available: "true" else: "false"
+    val sid = _json_esc_v1(report.service_id)
+    val prof = _json_esc_v1(report.profile)
+    val det = _json_esc_v1(report.detail)
+    "{" + "\"schema\":\"simple.dev-server-health/v1\",\"serviceId\":\"{sid}\",\"profile\":\"{prof}\",\"generation\":{report.generation},\"processAlive\":{alive},\"migrationsComplete\":{mig},\"writerLeaseHeld\":{lease},\"dependenciesAvailable\":{deps},\"readyForTraffic\":{ready},\"detail\":\"{det}\"" + "}"
+
+pub fn valid_safe_token_v1(value: text, max_bytes: i64) -> bool:
+    val blen = value.byte_len()
+    if blen < 1 or blen > max_bytes:
+        return false
+    var i: i64 = 0
+    while i < blen:
+        val b = value.byte_at(i)
+        val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 46 or b == 95 or b == 58 or b == 47
+        if not ok:
+            return false
+        i = i + 1
+    true

@@ -332,3 +332,136 @@ guard) still rejected.
 ## Lane disposition 2026-11-13 (live-p3-l4, work/live-p3-l4-20261113, base f790f7f266e)
 
 Concurs with the 2026-11-13 gpu-lane addendum: the §2 refutation stands (0 referenced POSIX-gated-only symbols; the 90 was the census counting POSIX halves of if/else pairs), and the Step 1 static guard enhancement (`--target` + `c_source_target_excluded` tier + per-target baseline for `extern-backing-census.shs`) was NOT attempted here for the same reason the gpu lane gave — the ratchet's oracle today is `nm --defined-only` on the deployed Linux binary with hardcoded glibc paths, so on this Windows host any guard change would be unverifiable end-to-end ("does not run on Windows" is not evidence of a fix). The committed awk evaluator remains available. No in-lane change. Owner: guard lane with a Linux artifact to validate against; explicitly-rejected path (§4 census heuristic as guard) still rejected.
+
+---
+
+## 2026-12-11 addendum — Step 1 landed (rel100-ss2-p2a, Linux aarch64 host)
+
+§6 Step 1 is implemented as a static tier that needs no binary and no `nm`:
+
+```sh
+sh scripts/check/extern-backing-census.shs --target <triple> [out.tsv]
+sh scripts/check/check-unbacked-extern-ratchet.shs --target <triple>
+```
+
+Measured on `origin/release/1.0.0` @ `84876d22ff4`:
+
+| target model | definition sites | non-static names | `c_source_target_excluded` | not actionable |
+|---|---|---|---|---|
+| windows | 4,994 | 2,538 | **11** | 34 |
+| linux | 4,994 | 2,538 | 0 | 7 |
+| macos | 4,994 | 2,538 | 0 | 12 |
+| freebsd | 4,994 | 2,538 | 0 | 12 |
+
+The Windows 11 are exactly the `rt_win32_*` names of §3, all by `file_list`
+(`hosted_win32.c`), reproduced from the tree rather than seeded by hand; they
+are frozen in `scripts/check/unbacked_extern_baseline.target-windows.txt`
+(`PASS — 11 unbacked extern symbol(s) checked, 0 new, 0 stale`). No symbol is
+actionable by `gate` on any model, which agrees with §2.
+
+Differences from the §6 sketch, and what is still open:
+
+- The baseline is keyed by target **OS** (`target-windows`), not by triple: the
+  model has no axis that separates `-gnu` from `-msvc`.
+- Only the Windows baseline exists. A target without a baseline file is
+  `ERROR — nothing was checked`, as is a triple the model does not know.
+- The committed evaluator (`data/posix_gate_availability_2026-08-31.awk`)
+  treats `"%s/*"` inside a string literal as a comment opener and skips
+  `runtime_core_host_services.c:405-474`, `#else` included. It cannot change
+  the Windows figures of §2 (the skipped region only hides POSIX branches) but
+  it reported 22 false exclusions under the Linux model. The census copy blanks
+  string and char literals first; the selftest pins it.
+- Headers are scanned as well: `rt_linux_group_*` keep their Linux definitions
+  in `runtime_linux_group_owner_impl.h`, and a `.c`-only scan read their
+  non-Linux stubs as "excluded on Linux" (22 names).
+- The Rust source lists are read with a line model of three idioms (target
+  `if` blocks, `else`, `*source == "x.c" && <cond> { continue; }` filters).
+  Anything it does not understand, and a file no list names, counts as
+  possibly present — the tier can miss, it cannot invent.
+- Not wired into `config/check/must_check_gates.sdn`; Step 2 (the `nm` oracle
+  on a Windows link artifact) is untouched and still blocked on that artifact.
+
+## 2026-12-12 Windows link artifact census for TODO #1155
+
+The retained Windows GNU Phase 2 capsule
+`0020b9a9614ec010df0d518297c33185de15b3f43dafad733067e155f6449184`
+has an AMD64 COFF executable dated 2026-10-29 with a retained symbol table.
+Both file digests matched its frozen `phase2-runtime-capsule.env` receipt.
+LLVM 23.1.2 `llvm-nm --defined-only --extern-only --format=posix` exited
+zero with empty stderr for both files.
+
+| Artifact | SHA-256 | Distinct defined external names | Windows baseline present |
+|---|---|---:|---:|
+| `libsimple_native_all.a` | `89ee448aa058001e5f8c17b2e919a0a49744594103d11987e436eb4a95af28a7` | 85,422 | 11/11 |
+| `simple.exe` | `8c7bd2903e73cac9db14248ae4e8805f2584156ab5cf5a5d5c851936fbcf5694` | 123,121 | 11/11 |
+
+Compared against `scripts/check/unbacked_extern_baseline.target-windows.txt`
+at release `b7f50bf6430dc28b720483c5dc33273752affe21`. Every baseline
+symbol was externally defined in both artifacts. The control symbols
+`rt_print`, `rt_file_exists`, and `rt_win32_dib_blend_rect` were also
+present. The archive member names attribute the Win32 definitions to
+`spl_hosted_runtime`. Raw symbol lists and comparison inputs are under
+`build/rel100-windows-nm-1155/` in the isolated checkout.
+
+At the release pin, all 11 names have matching Rust C-ABI definitions in
+`src/runtime/hosted/win32.rs`. The static census looks for Rust definitions
+only under `src/compiler_rust`, so its `file_list` exclusions for the C
+provider miss the hosted Rust provider. Treat the 11 rows as a discrepancy
+between static provider coverage and the inspected GNU artifacts. A COFF
+symbol table establishes definition presence. Export-table visibility,
+calls through the runtime ABI, MSVC, and current-source linking need their
+own evidence.
+
+The Windows artifact census and baseline reconciliation complete TODO #1155.
+The broader bug remains open for correcting the static provider model,
+qualifying a current release artifact, and deciding whether to add the
+link-artifact comparison to the existing static Windows ratchet.
+Astra reviewed the artifact and evidence scope.
+
+### Static census follow-up
+
+The target census now checks the hosted Rust runtime modules alongside the
+seed's Rust sources. The 11 Win32 entries retain their C `file_list`
+exclusion and report `target_excluded_not_actionable` with reason
+`file_list:rust_definition`. The Windows scan found 5,004 C definition sites,
+45 non-actionable exclusions and zero actionable exclusions. The ratchet's
+empty Windows baseline requires evidence from a successful source scan.
+
+Current-release GNU link qualification remains open. At release pin
+`fbf2060792ba36ec25d3c136d6fc89a2e911d5de`, the Windows GNU build stopped
+during LLVM-MinGW extraction after the checksum step. It produced neither
+the executable nor its matching native runtime archive. [Windows GNU CI job](https://github.com/ormastes/simple/actions/runs/48892086882/job/150360968959)
+
+### Current-release link results
+
+At `57d54051af48b63631480da10e4752f4c989b3f6`, the Windows toolchain setup
+and Stage 2 CLI link succeeded. The source-matched native-all archive defined
+all 11 Win32 functions. The linked CLI exposed 0/11 in its external text
+symbol table. The CI link trace showed three forced runtime roots, none
+from the Win32 surface. The linker drops unused optional backends from the
+CLI through lazy archive extraction and section garbage collection.
+[Stage 2 CI job](https://github.com/ormastes/simple/actions/runs/48912597117/job/150438082759)
+
+A separate AMD64 COFF link probe used that same archive, a no-op C entry
+point, and explicit linker roots for the 11 names. LLVM-MinGW 23.1.2 linked
+the probe with section garbage collection enabled. `llvm-nm` found all 11
+external text definitions in the probe. The archive SHA-256 was
+`7ea393d01e473399ddb3a24a0e9c7ca5951b8e48a4a87604267b0af517e3c43c` and the
+probe SHA-256 was
+`33f32a9bad715f2c147a05722829f9423c9a48025e8f0cb72ed1ee79d2460ea4`.
+
+The probe establishes linkability when a consumer needs the functions.
+Stage 2 CI records an incomplete symbol receipt when the ordinary CLI
+omits any of them. Qualification for retention of the surface in that CLI
+remains open.
+
+### Release qualification follow-up (TODO #1220)
+
+TODO #1155 is closed by PR #16234. PR #16263 corrected the static census,
+and PR #16387 records the ordinary CLI result as incomplete while retaining
+the CLI and receipt. TODO #1220 tracks whether the ordinary release CLI
+needs to expose the 11 Win32 functions. If the release requires them, the
+exit criterion is a source-matched Windows GNU Stage 2 CLI and native-all
+archive with a digest-bound receipt showing 11/11 in both. The explicitly
+rooted probe verifies linkability for a consumer and cannot qualify the
+ordinary CLI for that requirement.

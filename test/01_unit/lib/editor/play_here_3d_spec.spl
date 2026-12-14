@@ -1,0 +1,202 @@
+"""
+## Purpose and audience
+Play-Here for 3D scenes (studio closure gap 3). The editor's Play-Here entry
+`play_here_start_at` branches on the manifest's scene dimension: a 2D scene
+keeps the existing Coin Garden `GameTest` path unchanged, a 3D scene starts the
+existing headless `GameTest3D` host with the player and camera rig placed at a
+chosen entity (or point), and any other dimension is refused by name.
+Audience: game-studio and editor owners who need to know what "Play Here"
+does on a 3D scene and which guarantees the headless fixed-step tick gives.
+## Operator workflow
+bin/simple test test/01_unit/lib/editor/play_here_3d_spec.spl
+## Compatibility and limitations
+Headless only: no renderer is created. Play-Here still plays the saved scene
+file (unsaved edits are not simulated), and 2D Play-Here cannot start at a
+chosen entity yet (GAME-PLAYHERE-004). See
+doc/08_tracking/bug/studio_game_closure_gaps_2026-12-09.md.
+## Verification guidance and troubleshooting
+If the start transform is off, `_start_3d_at` in
+`src/lib/nogc_sync_mut/editor/play_here_dispatch.spl` no longer resets the
+motor / camera rig. If the free-fall oracle drifts, the 3D motor's
+semi-implicit Euler step in
+`src/lib/nogc_async_mut/game3d/character_camera3d.spl` changed.
+"""
+# @manual_section: studio-play-here-3d
+
+use std.spec
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.common.math.{math_abs}
+use std.game.{InputContext, action_frame_from_controller}
+use std.common.game.actions.{ActionFrame}
+use std.nogc_sync_mut.editor.scene_authoring.{EditorSceneDocument}
+use std.nogc_sync_mut.editor.play_here_dispatch.{PlayHereAt, play_here_start_at, play_here_start_at_point, play_here_stop_at}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.io_runtime.{dir_create_all, getpid, time_now_unix_micros, env_get_or}
+
+val GAP20_COIN_GARDEN: text = "examples/11_advanced/game2d/coin_garden/data/game.sdn"
+# Motor constants of std.nogc_async_mut.game3d.character_camera3d.
+val GAP20_G: f64 = -20.0
+val GAP20_DT: f64 = 1.0 / 60.0
+
+fn gap20_project(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val dir = "{base}/gap20_play3d_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all("{dir}/data")
+    val game_lines: [text] = [
+        "game:",
+        "  schema_version: 1",
+        "  title: \"Play Here 3D\"",
+        "  dimension: 3",
+        "  startup_scene: \"data/scene.sdn\"",
+        "  fixed_step_hz: 60",
+        "  fall_below: -500.0"
+    ]
+    val scene_lines: [text] = [
+        "scene:",
+        "  schema_version: 1",
+        "  objects:",
+        "    floor: {{ prefab: \"Platform3D\", position: [0.0, -0.5, 0.0], size: [6.0, 1.0, 5.0] }}",
+        "    start: {{ prefab: \"Spawn3D\", position: [0.0, 0.1, 0.0] }}",
+        "    sky_marker: {{ prefab: \"Checkpoint3D\", position: [2.0, 40.0, -3.0] }}",
+        "    beacon: {{ prefab: \"Pickup3D\", position: [-4.0, 25.0, 7.0] }}"
+    ]
+    val ok_game = file_atomic_write("{dir}/data/game.sdn", game_lines.join("\n") + "\n")
+    val ok_scene = file_atomic_write("{dir}/data/scene.sdn", scene_lines.join("\n") + "\n")
+    expect(ok_game and ok_scene).to_equal(true)
+    "{dir}/data/game.sdn"
+
+fn gap20_near(a: f64, b: f64) -> bool:
+    math_abs(a - b) < 0.000000001
+
+# oracle: semi-implicit Euler from rest, v_k = k*g*dt, y_k = y_{k-1} + v_k*dt,
+# so y_N = y0 + g*dt^2 * N(N+1)/2 (closed form, hand-derived, not the loop).
+fn gap20_free_fall_y(y0: f64, n: i64) -> f64:
+    y0 + GAP20_G * GAP20_DT * GAP20_DT * ((n * (n + 1)) as f64) / 2.0
+
+fn gap20_run_neutral(sess: PlayHereAt, n: i64):
+    var t: i64 = 0
+    while t < n:
+        sess.step(ActionFrame.neutral())
+        t = t + 1
+
+describe "Play-Here on 3D scenes":
+    it "starts a 3D scene with the player and camera at the chosen entity":
+        # @req REQ-GAP20-001
+        step("Open the 3D document and Play-Here at sky_marker")
+        val manifest = gap20_project("start")
+        var doc = EditorSceneDocument.open(manifest).unwrap()
+        var sess = play_here_start_at(doc, "sky_marker").unwrap()
+        # @capture(dimension, player, camera)
+        # oracle: player transform == authored sky_marker position (2, 40, -3), exactly
+        expect(sess.dimension).to_equal(3)
+        expect(sess.tick()).to_equal(0)
+        expect(sess.player_x()).to_equal(2.0)
+        expect(sess.player_y()).to_equal(40.0)
+        expect(sess.player_z()).to_equal(-3.0)
+        # oracle: third_person_orbit rig with no occluder sits at
+        # target + (0, offset_y 1.2 + up 1.8, back 5.0) = (2, 43, 2)
+        expect(gap20_near(sess.camera_x(), 2.0)).to_equal(true)
+        expect(gap20_near(sess.camera_y(), 43.0)).to_equal(true)
+        expect(gap20_near(sess.camera_z(), 2.0)).to_equal(true)
+        play_here_stop_at(doc, sess)
+        expect(sess.active).to_equal(false)
+        expect(doc.dirty).to_equal(false)
+
+    it "advances N fixed ticks deterministically under gravity":
+        # @req REQ-GAP20-002
+        step("Run 30 neutral fixed ticks from sky_marker, twice")
+        val manifest = gap20_project("tick")
+        var doc = EditorSceneDocument.open(manifest).unwrap()
+        var a = play_here_start_at(doc, "sky_marker").unwrap()
+        var b = play_here_start_at(doc, "sky_marker").unwrap()
+        gap20_run_neutral(a, 30)
+        gap20_run_neutral(b, 30)
+        # @capture(tick, player_y)
+        expect(a.tick()).to_equal(30)
+        # oracle: y_30 = 40 - 20/3600 * 465 = 37.41666..., x and z unchanged
+        expect(gap20_near(a.player_y(), gap20_free_fall_y(40.0, 30))).to_equal(true)
+        expect(gap20_near(a.player_y(), 40.0 - 20.0 * 465.0 / 3600.0)).to_equal(true)
+        expect(a.player_x()).to_equal(2.0)
+        expect(a.player_z()).to_equal(-3.0)
+        # oracle: same start + same frames => bit-identical state
+        expect(b.player_y()).to_equal(a.player_y())
+        expect(b.camera_y()).to_equal(a.camera_y())
+        play_here_stop_at(doc, a)
+        play_here_stop_at(doc, b)
+
+    it "generalizes to another entity, a point start, horizontal input and tick count":
+        # @req REQ-GAP20-003
+        step("Play-Here at beacon for 45 ticks")
+        val manifest = gap20_project("general")
+        var doc = EditorSceneDocument.open(manifest).unwrap()
+        var s1 = play_here_start_at(doc, "beacon").unwrap()
+        expect(s1.player_x()).to_equal(-4.0)
+        expect(s1.player_y()).to_equal(25.0)
+        expect(s1.player_z()).to_equal(7.0)
+        gap20_run_neutral(s1, 45)
+        # oracle: y_45 = 25 - 20/3600 * 1035 = 19.25
+        expect(gap20_near(s1.player_y(), gap20_free_fall_y(25.0, 45))).to_equal(true)
+        expect(gap20_near(s1.player_y(), 19.25)).to_equal(true)
+        # oracle: camera follows the player: (x, y + 3, z + 5)
+        expect(gap20_near(s1.camera_y(), s1.player_y() + 3.0)).to_equal(true)
+        expect(gap20_near(s1.camera_z(), 12.0)).to_equal(true)
+        play_here_stop_at(doc, s1)
+
+        step("Play-Here at an explicit point holding move-right for 12 ticks")
+        var s2 = play_here_start_at_point(doc, 7.5, 60.0, -11.0).unwrap()
+        expect(s2.player_x()).to_equal(7.5)
+        var t: i64 = 0
+        while t < 12:
+            s2.step(action_frame_from_controller(1.0, 0.0, false, false, false, false, InputContext.Gameplay))
+            t = t + 1
+        # oracle: x_N = x0 + N * (move 1.0 * CHAR_SPEED 6.0) * dt = 7.5 + 12 * 0.1 = 8.7
+        expect(gap20_near(s2.player_x(), 8.7)).to_equal(true)
+        # oracle: y_12 = 60 - 20/3600 * 78
+        expect(gap20_near(s2.player_y(), gap20_free_fall_y(60.0, 12))).to_equal(true)
+        play_here_stop_at(doc, s2)
+
+    it "keeps 2D Play-Here unchanged":
+        # @req REQ-GAP20-004
+        step("Dispatcher 2D session matches the direct 2D session over 60 ticks")
+        var doc = EditorSceneDocument.open(GAP20_COIN_GARDEN).unwrap()
+        var via = play_here_start_at(doc, "").unwrap()
+        var direct = doc.play_here_start().unwrap()
+        expect(via.dimension).to_equal(2)
+        var t: i64 = 0
+        while t < 60:
+            val f = action_frame_from_controller(1.0, 0.0, t == 22, t == 22, false, false, InputContext.Gameplay)
+            via.step(f)
+            direct.step(f)
+            t = t + 1
+        # oracle: identical owner, identical frames => identical tick, position, framebuffer hash
+        expect(via.tick()).to_equal(60)
+        expect(via.player_x()).to_equal(direct.player_x())
+        expect(via.player_y()).to_equal(direct.player_y())
+        expect(via.frame_hash_str()).to_equal(direct.frame_hash_str())
+        play_here_stop_at(doc, via)
+        doc.play_here_stop(direct)
+        expect(doc.dirty).to_equal(false)
+
+    it "refuses unknown entities, unsupported dimensions and non-finite starts by name":
+        # @req REQ-GAP20-005
+        step("Unknown entity in a 3D scene")
+        val manifest = gap20_project("refuse")
+        var doc = EditorSceneDocument.open(manifest).unwrap()
+        match play_here_start_at(doc, "no_such_thing"):
+            case Ok(_): expect("Ok").to_equal("GAME-PLAYHERE-002")
+            case Err(e): expect(e.code).to_equal("GAME-PLAYHERE-002")
+        step("Non-finite point")
+        match play_here_start_at_point(doc, 0.0 / 0.0, 1.0, 1.0):
+            case Ok(_): expect("Ok").to_equal("GAME-PLAYHERE-003")
+            case Err(e): expect(e.code).to_equal("GAME-PLAYHERE-003")
+        step("Unsupported scene dimension")
+        doc.manifest.dimension = 4
+        match play_here_start_at(doc, "sky_marker"):
+            case Ok(_): expect("Ok").to_equal("GAME-PLAYHERE-001")
+            case Err(e): expect(e.code).to_equal("GAME-PLAYHERE-001")
+        step("2D scene asked to start at an entity")
+        var doc2 = EditorSceneDocument.open(GAP20_COIN_GARDEN).unwrap()
+        match play_here_start_at(doc2, "coin_1"):
+            case Ok(_): expect("Ok").to_equal("GAME-PLAYHERE-004")
+            case Err(e): expect(e.code).to_equal("GAME-PLAYHERE-004")

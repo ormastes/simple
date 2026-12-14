@@ -8,7 +8,7 @@ use app.ui.render.ansi.{RESET, BOLD, DIM, CYAN, WHITE, BLUE, YELLOW, GREEN, RED,
     BRIGHT_WHITE, BRIGHT_CYAN, BRIGHT_BLUE}
 use common.ui.widget.{WidgetNode, WidgetRect, UIState}
 use app.ui.tui.screen.{Screen}
-use app.ui.render.colors.{get_theme_color}
+use app.ui.render.colors.{TuiLiquidPalette, tui_liquid_palette, tui_combine_bg_fg, tui_liquid_progress_cell_style, get_theme_color}
 use app.ui.render._TuiWidgets.extended_widgets.{expand_template, text_contains}
 
 fn resolve_theme(state: UIState) -> text:
@@ -43,6 +43,21 @@ fn tui_int_or(value: text, default_value: i64) -> i64:
 # TUI Widget Rendering
 # =========================================================================
 
+fn _put_themed_text(screen: Screen, row: i32, col: i32, content: text, style: text) -> Screen:
+    if style == "":
+        return screen.put_text(row, col, content)
+    return screen.put_styled(row, col, content, style)
+
+fn _eighth_block_char(rem: i64) -> text:
+    if rem == 1: return "\u{258f}"
+    if rem == 2: return "\u{258e}"
+    if rem == 3: return "\u{258d}"
+    if rem == 4: return "\u{258c}"
+    if rem == 5: return "\u{258b}"
+    if rem == 6: return "\u{258a}"
+    if rem == 7: return "\u{2589}"
+    return "\u{2588}"
+
 fn render_tui_core_widget(screen: Screen, node: WidgetNode, rect: WidgetRect, state: UIState) -> Screen:
     """Render a single widget to the TUI screen buffer."""
     val is_focused = node.id == state.focused_id
@@ -58,7 +73,11 @@ fn render_tui_core_widget(screen: Screen, node: WidgetNode, rect: WidgetRect, st
         "table" =>
             return render_tui_table(screen, node, rect, is_focused, theme)
         "progress" =>
-            return render_tui_progress(screen, node, rect, theme)
+            val phase_tok = state.tree.resolve_token("tui_shimmer_phase")
+            val phase_prop = node.get_prop("shimmer_phase")
+            val phase_raw = if phase_tok != "": phase_tok else: phase_prop
+            val phase = if phase_raw != "": tui_int_or(phase_raw, -1) else: -1
+            return render_tui_progress_with_phase(screen, node, rect, theme, phase)
         "menubar" =>
             return render_tui_menubar(screen, node, rect, theme)
         "statusbar" =>
@@ -162,11 +181,16 @@ fn render_tui_tree_node(screen: Screen, node: WidgetNode, rect: WidgetRect, focu
 
 fn render_tui_panel(screen: Screen, node: WidgetNode, rect: WidgetRect, focused: bool, theme: text) -> Screen:
     val title = node.get_prop("title")
-    var s = screen
-    val border_style = if focused: get_theme_color(theme, "border_focused") else: get_theme_color(theme, "border")
-    # Draw box border
-    s = s.draw_box(rect.y, rect.x, rect.w, rect.h, title)
-    return s
+    val pal = tui_liquid_palette(theme)
+    val border_tl = if focused: pal.border_focus else: pal.border_specular
+    val border_br = if focused: pal.border_focus else: pal.border_shadow
+    val title_style = if focused:
+        pal.accent_pill
+    elif pal.color_tier == "no_color":
+        ""
+    else:
+        tui_combine_bg_fg(pal.z3_elevated, "{BOLD}{pal.fg_primary}")
+    return screen.draw_glass_box(rect.y, rect.x, rect.w, rect.h, title, border_tl, border_br, pal.z2_surface, title_style, "")
 
 fn render_tui_text(screen: Screen, node: WidgetNode, rect: WidgetRect, focused: bool, theme: text) -> Screen:
     val content = node.get_prop("content")
@@ -296,7 +320,7 @@ fn render_tui_table(screen: Screen, node: WidgetNode, rect: WidgetRect, focused:
 
     return s
 
-fn render_tui_progress(screen: Screen, node: WidgetNode, rect: WidgetRect, theme: text) -> Screen:
+fn render_tui_progress_with_phase(screen: Screen, node: WidgetNode, rect: WidgetRect, theme: text, phase: i64) -> Screen:
     val value_str = node.get_prop("value")
     var raw_val = tui_int_or(value_str, 0)
     val value = if raw_val < 0: 0 elif raw_val > 100: 100 else: raw_val
@@ -307,71 +331,116 @@ fn render_tui_progress(screen: Screen, node: WidgetNode, rect: WidgetRect, theme
     if bar_width <= 0:
         return screen
     var s = screen
+    val pal = tui_liquid_palette(theme)
+    val no_color = pal.color_tier == "no_color"
+
     # Label prefix
     if label != "":
-        s = s.put_styled(rect.y, rect.x, "{label} ", get_theme_color(theme, "text"))
+        val label_style = tui_combine_bg_fg(pal.z2_surface, pal.fg_primary)
+        s = _put_themed_text(s, rect.y, rect.x, "{label} ", label_style)
 
-    # Build bar with Unicode block chars
-    val filled = (value * bar_width) / 100
-    val fill_style = get_theme_color(theme, "progress_fill")
-    val empty_style = get_theme_color(theme, "progress_empty")
-    var chars: [text] = []
-    var i = 0
-    while i < bar_width:
-        if i < filled:
-            chars.push("\u{2588}")
+    # Sub-cell eighth-block resolution with smooth gradient and optional shimmer crest
+    val bw_i64: i64 = bar_width as i64
+    val total_eighths = ((value as i64) * bw_i64 * 8 + 50) / 100
+    val full_cells = total_eighths / 8
+    val rem_eighths = total_eighths % 8
+    val has_fill = full_cells > 0 or rem_eighths > 0
+    val empty_style = tui_combine_bg_fg(pal.z1_well, pal.progress_track)
+
+    var bar_chunks: [text] = []
+    var wrote_empty_style = false
+    var i: i64 = 0
+    while i < bw_i64:
+        val is_full = i < full_cells
+        val is_partial = (i == full_cells) and (rem_eighths > 0)
+        if is_full or is_partial:
+            val ch = if is_full: "\u{2588}" else: _eighth_block_char(rem_eighths)
+            if no_color:
+                bar_chunks.push(ch)
+            else:
+                val t_milli = if bw_i64 > 1: (i * 1000) / (bw_i64 - 1) else: 1000
+                var shimmer_milli: i64 = 0
+                if phase >= 0 and has_fill:
+                    val span = bw_i64 + 4
+                    val crest = phase % span
+                    val dist = if i >= crest: i - crest else: crest - i
+                    shimmer_milli = if dist == 0: 850 elif dist == 1: 450 elif dist == 2: 180 else: 0
+                val fg_cell = tui_liquid_progress_cell_style(theme, t_milli, shimmer_milli)
+                val cell_style = tui_combine_bg_fg(pal.z1_well, fg_cell)
+                bar_chunks.push("{cell_style}{ch}")
         else:
-            chars.push("\u{2591}")
+            if not no_color and not wrote_empty_style:
+                bar_chunks.push(empty_style)
+                wrote_empty_style = true
+            bar_chunks.push("\u{2500}")
         i = i + 1
-    val bar = chars.join("")
-    s = s.put_styled(rect.y, rect.x + label_w, bar, fill_style)
-    s = s.put_styled(rect.y, rect.x + label_w + bar_width, pct_text, get_theme_color(theme, "text"))
+    if not no_color:
+        bar_chunks.push(RESET)
+    val bar = bar_chunks.join("")
+    s = s.put_text(rect.y, rect.x + label_w, bar)
+    val pct_style = tui_combine_bg_fg(pal.z2_surface, pal.fg_primary)
+    s = _put_themed_text(s, rect.y, rect.x + label_w + bar_width, pct_text, pct_style)
     return s
+
+fn render_tui_progress(screen: Screen, node: WidgetNode, rect: WidgetRect, theme: text) -> Screen:
+    val prop_phase_str = node.get_prop("shimmer_phase")
+    val alt_phase_str = node.get_prop("phase")
+    val raw_phase = if prop_phase_str != "": prop_phase_str else: alt_phase_str
+    val phase = if raw_phase != "": tui_int_or(raw_phase, -1) else: -1
+    return render_tui_progress_with_phase(screen, node, rect, theme, phase)
 
 fn render_tui_menubar(screen: Screen, node: WidgetNode, rect: WidgetRect, theme: text) -> Screen:
     var s = screen
-    # Fill background
-    s = s.fill_row(rect.y, " ")
+    val pal = tui_liquid_palette(theme)
+    if pal.z3_elevated != "" and rect.w > 0:
+        s = s.put_bg(rect.y, rect.x, rect.w, pal.z3_elevated)
+    else:
+        s = s.fill_row(rect.y, " ")
     var col = rect.x
-    val menu_style = get_theme_color(theme, "title")
-    val sep_style = get_theme_color(theme, "text_dim")
+    val bold_prefix = if pal.color_tier == "no_color": "" else: BOLD
+    val menu_style = tui_combine_bg_fg(pal.z3_elevated, "{bold_prefix}{pal.fg_primary}")
+    val sep_style = tui_combine_bg_fg(pal.z3_elevated, pal.fg_secondary)
     for child in node.children():
         val is_separator = child.get_prop("is_separator")
         val has_submenu = child.get_prop("has_submenu")
         val label = child.get_prop("label")
         if is_separator == "true":
             val sep_text = " | "
-            s = s.put_styled(rect.y, col, sep_text, sep_style)
+            s = _put_themed_text(s, rect.y, col, sep_text, sep_style)
             col = col + sep_text.len()
         elif has_submenu == "true":
             if label != "":
                 val menu_text = " {label} \u{25be} "
-                s = s.put_styled(rect.y, col, menu_text, menu_style)
+                s = _put_themed_text(s, rect.y, col, menu_text, menu_style)
                 col = col + menu_text.len() + 1
         elif label != "":
             val menu_text = " {label} "
-            s = s.put_styled(rect.y, col, menu_text, menu_style)
+            s = _put_themed_text(s, rect.y, col, menu_text, menu_style)
             col = col + menu_text.len() + 1
     return s
 
 fn render_tui_statusbar(screen: Screen, node: WidgetNode, rect: WidgetRect, state: UIState) -> Screen:
     var s = screen
     val theme = resolve_theme(state)
+    val pal = tui_liquid_palette(theme)
     val left_template = node.get_prop("left")
     val right_template = node.get_prop("right")
 
     val left_text = expand_template(left_template, state)
     val right_text = expand_template(right_template, state)
 
-    val left_style = get_theme_color(theme, "title")
-    val right_style = get_theme_color(theme, "text_dim")
+    val left_style = pal.accent_pill
+    val right_style = tui_combine_bg_fg(pal.z3_elevated, pal.fg_secondary)
 
-    s = s.fill_row(rect.y, " ")
-    s = s.put_styled(rect.y, rect.x, left_text, left_style)
+    if pal.z3_elevated != "" and rect.w > 0:
+        s = s.put_bg(rect.y, rect.x, rect.w, pal.z3_elevated)
+    else:
+        s = s.fill_row(rect.y, " ")
+    s = _put_themed_text(s, rect.y, rect.x, left_text, left_style)
 
     val right_col = rect.x + rect.w - right_text.len() - 1
     if right_col > 0:
-        s = s.put_styled(rect.y, right_col, right_text, right_style)
+        s = _put_themed_text(s, rect.y, right_col, right_text, right_style)
 
     return s
 
@@ -419,29 +488,33 @@ fn render_tui_input(screen: Screen, node: WidgetNode, rect: WidgetRect, focused:
 
 fn render_tui_tabs(screen: Screen, node: WidgetNode, rect: WidgetRect, focused: bool, theme: text) -> Screen:
     var s = screen
+    val pal = tui_liquid_palette(theme)
+    if pal.z2_surface != "" and rect.w > 0:
+        s = s.put_bg(rect.y, rect.x, rect.w, pal.z2_surface)
     var col = rect.x
     var idx = 0
     val active_idx_str = node.get_prop("active_index")
     val active_idx = tui_int_or(active_idx_str, 0)
-    val active_style = get_theme_color(theme, "tab_active")
-    val inactive_style = get_theme_color(theme, "tab_inactive")
-    val sep_style = get_theme_color(theme, "border")
+    val active_style = pal.accent_pill
+    val inactive_style = tui_combine_bg_fg(pal.z2_surface, pal.fg_secondary)
+    val sep_style = tui_combine_bg_fg(pal.z2_surface, pal.border_shadow)
     for child in node.children():
         val label = child.get_prop("label")
         if label != "":
             val is_active = idx == active_idx
             val style = if is_active: active_style else: inactive_style
             val tab_text = " {label} "
-            s = s.put_styled(rect.y, col, tab_text, style)
+            s = _put_themed_text(s, rect.y, col, tab_text, style)
             col = col + tab_text.len()
             # Separator between tabs
-            s = s.put_styled(rect.y, col, "\u{2502}", sep_style)
+            s = _put_themed_text(s, rect.y, col, "\u{2502}", sep_style)
             col = col + 1
         idx = idx + 1
     # Underline for active tab indicator (on second row if space)
     if rect.h > 1:
         var ul_col = rect.x
         var ui = 0
+        val ul_style = if focused: pal.border_focus else: pal.accent
         for child in node.children():
             val label = child.get_prop("label")
             if label != "":
@@ -453,7 +526,7 @@ fn render_tui_tabs(screen: Screen, node: WidgetNode, rect: WidgetRect, focused: 
                         chars.push("\u{2501}")
                         uli = uli + 1
                     val underline = chars.join("")
-                    s = s.put_styled(rect.y + 1, ul_col, underline, get_theme_color(theme, "accent"))
+                    s = _put_themed_text(s, rect.y + 1, ul_col, underline, ul_style)
                 ul_col = ul_col + tab_w + 1
             ui = ui + 1
     return s
@@ -466,13 +539,14 @@ fn render_tui_button(screen: Screen, node: WidgetNode, rect: WidgetRect, focused
     val label = node.get_prop("label")
     val icon_id = node.get_prop("icon-id")
     val is_disabled = node.get_prop("disabled") == "true"
+    val pal = tui_liquid_palette(theme)
     val style = if is_disabled:
-        get_theme_color(theme, "disabled")
+        tui_combine_bg_fg(pal.z1_well, pal.fg_secondary)
     elif focused:
-        get_theme_color(theme, "button_focused")
+        pal.accent_pill
     else:
-        get_theme_color(theme, "button")
-        
+        tui_combine_bg_fg(pal.z3_elevated, pal.accent)
+
     var display = label
     if icon_id != "":
         val icon_char = match icon_id:
@@ -486,9 +560,9 @@ fn render_tui_button(screen: Screen, node: WidgetNode, rect: WidgetRect, focused
             _ => "\u{25CF}"
         display = "{icon_char} {label}"
 
-    # Use Unicode rounded brackets for polished button look
+    # Preserve contiguous Unicode bracket button shape
     val btn_text = if focused: "\u{2523} {display} \u{252b}" else: "\u{2503} {display} \u{2503}"
-    return screen.put_styled(rect.y, rect.x, btn_text, style)
+    return _put_themed_text(screen, rect.y, rect.x, btn_text, style)
 
 fn render_tui_checkbox(screen: Screen, node: WidgetNode, rect: WidgetRect, focused: bool, theme: text) -> Screen:
     val label = node.get_prop("label")
@@ -610,27 +684,27 @@ fn render_tui_divider(screen: Screen, node: WidgetNode, rect: WidgetRect, theme:
     return s
 
 fn render_tui_dialog(screen: Screen, node: WidgetNode, rect: WidgetRect, focused: bool, theme: text) -> Screen:
-    """Render a dialog with double-line border for visual distinction."""
+    """Render a modal dialog with elevated Z4 Liquid Glass chrome and drop-shadow."""
     val title = node.get_prop("title")
-    val border_style = get_theme_color(theme, "dialog_border")
-    var s = screen
-    # Use double-line border to visually distinguish dialogs from panels
-    s = s.draw_box_double(rect.y, rect.x, rect.w, rect.h, title)
-    return s
+    val pal = tui_liquid_palette(theme)
+    val top_left = if focused: pal.border_focus else: pal.border_specular
+    val bot_right = pal.border_shadow
+    return screen.draw_glass_box(rect.y, rect.x, rect.w, rect.h, title, top_left, bot_right, pal.z4_overlay, pal.accent_pill, pal.shadow_cell)
 
 fn render_tui_tooltip(screen: Screen, node: WidgetNode, rect: WidgetRect, theme: text) -> Screen:
-    """Render a tooltip with rounded border box."""
+    """Render a tooltip with elevated Z4 rounded Liquid Glass box or compact badge."""
     val content = node.get_prop("content")
+    val pal = tui_liquid_palette(theme)
     var s = screen
     if rect.h >= 3 and rect.w >= 4:
-        s = s.draw_box_rounded(rect.y, rect.x, rect.w, rect.h, "")
-        val style = get_theme_color(theme, "text_dim")
+        s = s.draw_glass_box(rect.y, rect.x, rect.w, rect.h, "", pal.border_specular, pal.border_shadow, pal.z4_overlay, pal.accent_pill, pal.shadow_cell)
+        val style = tui_combine_bg_fg(pal.z4_overlay, pal.fg_primary)
         val max_text_w = rect.w - 4
         val display = if content.len() > max_text_w: content.slice(0, max_text_w) else: content
-        s = s.put_styled(rect.y + 1, rect.x + 2, display, style)
+        s = _put_themed_text(s, rect.y + 1, rect.x + 2, display, style)
     else:
-        val style = get_theme_color(theme, "text_dim")
-        s = s.put_styled(rect.y, rect.x, "[?] {content}", style)
+        val style = tui_combine_bg_fg(pal.z4_overlay, pal.fg_primary)
+        s = _put_themed_text(s, rect.y, rect.x, "[?] {content}", style)
     return s
 
 fn render_tui_scroll(screen: Screen, node: WidgetNode, rect: WidgetRect, state: UIState) -> Screen:

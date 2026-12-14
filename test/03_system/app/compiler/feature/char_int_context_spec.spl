@@ -1,0 +1,104 @@
+"""
+# Char Integer-Context Diagnostic Acceptance Specification
+
+## Purpose and audience
+Acceptance slice of the ADR-005 char integer-context diagnostic
+(`W-CHAR-INT-CONTEXT` / `E-CHAR-INT-CONTEXT`) for compiler maintainers and
+library authors. `text[i]` yields a `char`; a char has no implicit integer
+value. Scenarios CI-ACC-01 to CI-ACC-05 lower small programs through the real
+frontend and HIR lowering and inspect the reported diagnostics: the
+silent-zero shapes (`s[i].to_i64()`, `h * 31 + s[i]`) are reported, the
+explicit forms (`.ord()`, `as i64`, `char_code_at`, `byte_at`) are not, the
+error mode is fatal, and the default mode is `error` following the ADR-005
+Phase 3 promotion (`TODO 1236`), while `SIMPLE_CHAR_INT_CONTEXT=warn` remains
+available as an explicit opt-out outside critical/verified safety profiles.
+
+## Operator workflow
+Run: bin/simple test test/03_system/app/compiler/feature/char_int_context_spec.spl
+Each scenario writes a one-function program, lowers it with the mode set via
+`SIMPLE_CHAR_INT_CONTEXT`, and counts diagnostics that carry the code.
+
+## Compatibility and limitations
+The default mode is `error` (promoted in `ci_default_mode()` after the Phase 3
+receipt passed with zero stage3 hits; bug
+text_index_char_int_context_warning_to_error_2026-11-03 / TODO 1236). Callers
+migrating legacy code can explicitly set `SIMPLE_CHAR_INT_CONTEXT=warn` unless
+a `critical` or `verified` safety profile is active. CI-ACC-05 pins the
+promoted `error` default and explicit `warn` override. Arithmetic `+` is
+reported only against a known integer, because `+` is also text concatenation.
+
+## Verification guidance and troubleshooting
+A count of 0 where 1 is expected means the operand was not recognised as a
+char (check that the index base resolves to `text` and the index is not a
+range). A warning where an error is expected means the mode environment
+variable was not honoured.
+"""
+# @req text_index_char_int_context_warning_to_error_2026-11-03
+# @cover src/compiler/20.hir/exhaustiveness/char_int_context.spl 80%
+# @manual_section: char-int-context
+# @manual: show
+
+use std.spec.*
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.exhaustiveness.char_int_context.{ci_default_mode, ci_mode_resolve, ci_message}
+
+fn char_int_report_count(body: text, mode: text, fatal: bool) -> i64:
+    val src = "fn f(s: text, i: i64, h: i64) -> i64:\n" + body + "    0\n"
+    val saved_mode = env_get("SIMPLE_CHAR_INT_CONTEXT")
+    val saved_profile = env_get("SIMPLE_SAFETY_PROFILE")
+    val _a = env_set("SIMPLE_CHAR_INT_CONTEXT", mode)
+    val _b = env_set("SIMPLE_SAFETY_PROFILE", "")
+    val parsed = parse_full_frontend(src, "testdata/char_int_acceptance.spl", "char_int_acceptance", Logger(level: 0))
+    var lowering = HirLowering.with_filename("testdata/char_int_acceptance.spl")
+    val _hir = lowering.lower_module(parsed)
+    var n = 0
+    if fatal:
+        for e in lowering.errors:
+            if e.message.contains("E-CHAR-INT-CONTEXT"):
+                n = n + 1
+    else:
+        for m in lowering.diagnostic_messages:
+            if m.contains("W-CHAR-INT-CONTEXT"):
+                n = n + 1
+    val _c = env_set("SIMPLE_CHAR_INT_CONTEXT", saved_mode)
+    val _d = env_set("SIMPLE_SAFETY_PROFILE", saved_profile)
+    n
+
+describe "char integer-context diagnostic":
+    it "CI-ACC-01 reports an integer parse of an indexed char":
+        step("lower s[0].to_i64() in warn mode")
+        expect(char_int_report_count("    val x = s[0].to_i64()\n", "warn", false)).to_equal(1)
+        step("lower s[0].to_u8() in warn mode")
+        expect(char_int_report_count("    val x = s[0].to_u8()\n", "warn", false)).to_equal(1)
+
+    it "CI-ACC-02 reports the checksum shape h * 31 + s[i]":
+        step("lower the checksum accumulation")
+        expect(char_int_report_count("    val x = h * 31 + s[i]\n", "warn", false)).to_equal(1)
+
+    it "CI-ACC-03 accepts explicit code-point and byte accessors":
+        step("lower the replacement forms in error mode")
+        expect(char_int_report_count("    val x = s[i].ord()\n", "error", true)).to_equal(0)
+        expect(char_int_report_count("    val x = s[i] as i64\n", "error", true)).to_equal(0)
+        expect(char_int_report_count("    val x = s.char_code_at(0)\n", "error", true)).to_equal(0)
+        expect(char_int_report_count("    val x = h ^ s.byte_at(i).to_u64()\n", "error", true)).to_equal(0)
+        expect(char_int_report_count("    val x = s[0..2] + \"x\"\n", "error", true)).to_equal(0)
+
+    it "CI-ACC-04 is fatal in error mode":
+        step("lower s[i].to_i64() with SIMPLE_CHAR_INT_CONTEXT=error")
+        expect(char_int_report_count("    val x = s[i].to_i64()\n", "error", true)).to_equal(1)
+        expect(char_int_report_count("    val x = s[i].to_i64()\n", "error", false)).to_equal(0)
+        step("check the message carries the fix-it hint")
+        expect(ci_message("error", 2, 13, "to_i64")).to_contain("help: use `.ord()`")
+
+    it "CI-ACC-05 enforces error by default after ADR-005 Phase 3 promotion":
+        step("lower with the mode unset")
+        expect(char_int_report_count("    val x = s[i].to_i64()\n", "", true)).to_equal(1)
+        expect(char_int_report_count("    val x = s[i].to_i64()\n", "", false)).to_equal(0)
+        step("check the single switch point and overrides")
+        expect(ci_default_mode()).to_equal("error")
+        expect(ci_mode_resolve("warn", "")).to_equal("warn")
+        expect(ci_mode_resolve("warn", "critical")).to_equal("error")

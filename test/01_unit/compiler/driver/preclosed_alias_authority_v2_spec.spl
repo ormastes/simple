@@ -1,0 +1,151 @@
+# Parent-bound alias mappings cannot be silently replaced by index rows.
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_async_mut.sosix.environment.{sosix_cwd}
+use std.io_runtime.{file_write}
+use compiler.common.source_root_resolution.{SourceRootResolutionV1}
+use compiler.driver.driver_library_mode_resolution_v1.{driver_library_mode_resolve_v1}
+use compiler.driver.driver_source_loading.{driver_entry_resolver_cache_release_v1}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.driver.driver_build.native_entry_closure_receipt.{NativeEntryClosureSelectionV1}
+use compiler.driver.driver_preclosed_alias_authority_v2.{PreclosedAliasEdgeV2, PreclosedAliasMapV2,
+    preclosed_alias_import_v2, preclosed_alias_capture_originals_v2, preclosed_alias_finalize_v2,
+    preclosed_alias_semantic_digest_v2, preclosed_alias_mapping_digest_v2, preclosed_alias_map_publish_v2,
+    preclosed_alias_map_open_v2, preclosed_alias_owner_revalidate_v2}
+use compiler.driver.driver_preclosed_alias_index_v1.{driver_preclosed_source_aliases_authenticated_v2,
+    preclosed_alias_index_path_v1, preclosed_alias_index_encode_v1, PreclosedAliasIndexRowsV1}
+
+extern fn rt_getpid() -> i64
+extern fn rt_time_now_unix_micros() -> i64
+extern fn rt_dir_create(path: text, recursive: bool) -> bool
+
+fn source(root: text, name: text, body: text) -> SourceFile:
+    SourceFile(path: root + "/" + name + ".spl", authored_path: "", module_name: name, content: body)
+
+fn fixture(root: text, body: text) -> [SourceFile]:
+    [source(root, "a", body), source(root, "b", "second")]
+
+fn selection(sources: [SourceFile]) -> NativeEntryClosureSelectionV1:
+    NativeEntryClosureSelectionV1(sha256_text("binding"), ["a.spl", "b.spl"],
+        [sha256_text(sources[0].content), sha256_text(sources[1].content)],
+        [sources[0].content.byte_len(), sources[1].content.byte_len()])
+
+fn map_for(root: text, sources: [SourceFile], target: text) -> Result<PreclosedAliasMapV2, text>:
+    val a = preclosed_alias_capture_originals_v2(root, "a", [sources[0]])?
+    val b = preclosed_alias_capture_originals_v2(root, "b", [sources[1]])?
+    preclosed_alias_finalize_v2(selection(sources), a + b,
+        [PreclosedAliasEdgeV2("a", "pkg.x", target, "pkg.x"),
+         PreclosedAliasEdgeV2("b", "pkg.x", target, "pkg.x"),
+         PreclosedAliasEdgeV2("a", "pkg.y", target, "pkg.y")])
+
+describe("parent authenticated alias authority v2"):
+    it("preserves ordered multiple spellings and exact owner copies"):
+        val root = "C:/snapshot"
+        val input = fixture(root, "first")
+        val map = map_for(root, input, "b").unwrap()
+        expect(map.names).to_equal(["a", "b", "pkg.x", "pkg.y"])
+        val actual = driver_preclosed_source_aliases_authenticated_v2(input, root, map,
+            preclosed_alias_semantic_digest_v2(map).unwrap(), false, "").unwrap()
+        expect(actual[2].path).to_equal(input[1].path)
+        expect(actual[3].content).to_equal(input[1].content)
+        expect(actual[3].module_name).to_equal("pkg.y")
+    it("keeps generation and byte transport separate from alias mapping"):
+        val first = map_for("C:/snapshot-a", fixture("C:/snapshot-a", "first"), "b").unwrap()
+        val relocated = map_for("D:/snapshot-b", fixture("D:/snapshot-b", "first"), "b").unwrap()
+        val changed = map_for("D:/snapshot-b", fixture("D:/snapshot-b", "edited"), "b").unwrap()
+        val swapped = map_for("D:/snapshot-b", fixture("D:/snapshot-b", "first"), "a").unwrap()
+        expect(preclosed_alias_semantic_digest_v2(first)).to_equal(preclosed_alias_semantic_digest_v2(relocated))
+        expect(preclosed_alias_semantic_digest_v2(first) == preclosed_alias_semantic_digest_v2(changed)).to_equal(false)
+        expect(preclosed_alias_mapping_digest_v2(first)).to_equal(preclosed_alias_mapping_digest_v2(changed))
+        expect(preclosed_alias_mapping_digest_v2(first) == preclosed_alias_mapping_digest_v2(swapped)).to_equal(false)
+    it("rejects conflicting raw duplicate bytes and logical owners"):
+        val root = "C:/snapshot"
+        val input = fixture(root, "first")
+        val raw_conflict = SourceFile(path: input[0].path, authored_path: "", module_name: "alias", content: "other")
+        expect(preclosed_alias_capture_originals_v2(root, "a", [input[0], raw_conflict]).is_err()).to_equal(true)
+        val originals = preclosed_alias_capture_originals_v2(root, "a", [input[0]]).unwrap() +
+            preclosed_alias_capture_originals_v2(root, "b", [input[1]]).unwrap()
+        expect(preclosed_alias_finalize_v2(selection(input), originals,
+            [PreclosedAliasEdgeV2("a", "a", "b", "a")]).is_err()).to_equal(true)
+    it("rejects swapped target under an unchanged index input stamp"):
+        val root = sosix_cwd() + "/build/test_tmp/alias-parent-v2-{rt_getpid()}-{rt_time_now_unix_micros()}"
+        val queue = root + "/queue"
+        expect(rt_dir_create(queue, true)).to_equal(true)
+        val input = fixture(root, "first")
+        val map = map_for(root, input, "b").unwrap()
+        val digest = preclosed_alias_map_publish_v2(root + "/map", map).unwrap()
+        expect(preclosed_alias_map_open_v2(root + "/map", digest, 2, 2, 4).is_ok()).to_equal(true)
+        expect(driver_preclosed_source_aliases_authenticated_v2(input, root, map, digest, true, queue).is_ok()).to_equal(true)
+        val swapped = preclosed_alias_index_encode_v1(2, "parent-v2:{digest}",
+            PreclosedAliasIndexRowsV1(rows: [0, 1], names: ["pkg.x", "pkg.y"]))
+        expect(file_write(preclosed_alias_index_path_v1(queue), swapped)).to_equal(true)
+        expect(driver_preclosed_source_aliases_authenticated_v2(input, root, map, digest, true, queue).is_err()).to_equal(true)
+    it("revalidates AOT rows against loader-owned transport and mapping identities"):
+        val root = "C:/snapshot"
+        val input = fixture(root, "first")
+        val map = map_for(root, input, "b").unwrap()
+        val owner = [preclosed_alias_semantic_digest_v2(map).unwrap(), "2", "2",
+            preclosed_alias_mapping_digest_v2(map).unwrap()]
+        val paths = [input[0].path, input[1].path, input[1].path, input[1].path]
+        val physical = preclosed_alias_owner_revalidate_v2(root, owner, paths, paths,
+            map.names, map.digests, map.byte_counts).unwrap()
+        expect(physical.paths).to_equal([input[0].path, input[1].path])
+        val wrong = [input[0].path, input[1].path, input[0].path, input[1].path]
+        expect(preclosed_alias_owner_revalidate_v2(root, owner, wrong, wrong,
+            map.names, map.digests, map.byte_counts).is_err()).to_equal(true)
+    it("uses the same relative spelling and importer family cache context"):
+        val relative = preclosed_alias_import_v2("/root/pkg", "pkg.__init__", ".sibling", "")
+        expect(relative.authored).to_equal("pkg.sibling")
+        expect(relative.logical).to_equal("pkg.sibling")
+        val first = preclosed_alias_import_v2("/root/pkg", "std.nogc_async_mut.pkg", "std.file_system.types", "nogc-async-mut")
+        val second = preclosed_alias_import_v2("/root/pkg", "std.gc_sync_mut.pkg", "std.file_system.types", "nogc-async-mut")
+        expect(first.cache_key == second.cache_key).to_equal(false)
+
+fn actual_target(spec: text, roots: [text], importer_dir: text, owner: text) -> text:
+    val resolved = driver_library_mode_resolve_v1(spec, roots, importer_dir, "", owner)
+    if resolved.is_err(): return ""
+    match resolved.unwrap():
+        case SourceRootResolutionV1.Found(path): path
+        case _: ""
+
+describe("raw relative and absolute aliases retain separate resolver keys"):
+    it("matches actual uncached competing local and source-root resolutions in both orders"):
+        val root = sosix_cwd() + "/build/test_tmp/alias-resolver-v2-{rt_getpid()}-{rt_time_now_unix_micros()}"
+        val local = root + "/local"
+        val source_root = root + "/source"
+        expect(rt_dir_create(local, true)).to_equal(true)
+        expect(rt_dir_create(source_root + "/pkg", true)).to_equal(true)
+        expect(file_write(local + "/part.spl", "pub fn local_value() -> i64: 1\n")).to_equal(true)
+        expect(file_write(source_root + "/pkg/part.spl", "pub fn root_value() -> i64: 2\n")).to_equal(true)
+        val owner = "pkg.__init__"
+        val roots = [source_root]
+        driver_entry_resolver_cache_release_v1()
+        val relative = actual_target(".part", roots, local, owner)
+        driver_entry_resolver_cache_release_v1()
+        val absolute = actual_target("pkg.part", roots, local, owner)
+        expect(relative.ends_with("/local/part.spl")).to_equal(true)
+        expect(absolute.ends_with("/source/pkg/part.spl")).to_equal(true)
+        expect(relative == absolute).to_equal(false)
+        val importer = source(root, "importer", "imports")
+        val local_source = SourceFile(path: relative, authored_path: "", module_name: "local.part", content: "pub fn local_value() -> i64: 1\n")
+        val root_source = SourceFile(path: absolute, authored_path: "", module_name: "source.pkg.part", content: "pub fn root_value() -> i64: 2\n")
+        val chosen = NativeEntryClosureSelectionV1(sha256_text("binding"),
+            ["importer.spl", "local/part.spl", "source/pkg/part.spl"],
+            [sha256_text(importer.content), sha256_text(local_source.content), sha256_text(root_source.content)],
+            [importer.content.byte_len(), local_source.content.byte_len(), root_source.content.byte_len()])
+        val originals = preclosed_alias_capture_originals_v2(root, "importer", [importer]).unwrap() +
+            preclosed_alias_capture_originals_v2(root, relative, [local_source]).unwrap() +
+            preclosed_alias_capture_originals_v2(root, absolute, [root_source]).unwrap()
+        for specs in [[".part", "pkg.part"], ["pkg.part", ".part"]]:
+            driver_entry_resolver_cache_release_v1()
+            var memo: {text: text} = {}
+            var edges: [PreclosedAliasEdgeV2] = []
+            for spec in specs:
+                val context = preclosed_alias_import_v2(local, owner, spec, "")
+                expect(context.logical).to_equal("pkg.part")
+                if not memo.has(context.cache_key):
+                    memo[context.cache_key] = actual_target(spec, roots, local, owner)
+                expect(memo[context.cache_key]).to_equal(if spec.starts_with("."): relative else: absolute)
+                edges.push(PreclosedAliasEdgeV2("importer", spec, memo[context.cache_key], context.logical))
+            expect(memo.len()).to_equal(2)
+            expect(preclosed_alias_finalize_v2(chosen, originals, edges).is_err()).to_equal(true)

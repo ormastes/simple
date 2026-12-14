@@ -43,6 +43,20 @@
 #            already track are left to those codes, so one site never gets
 #            two findings.
 #
+# Plain-parameter mutation -- OFF in `run_hir_frontend_diagnostics` (the
+# driver typecheck pass would print ~16k pre-migration findings), on through
+# `run_hir_check_diagnostics`, which `simple check` uses:
+#   W1006    plain_param_mutation  a bare parameter `x: T` is read-only for
+#            every type (owner decision 2026-12-12, memory_model_implementation.md);
+#            only `mut x: T` is in/out. Flags, on a non-`mut` parameter of a
+#            non-scalar, non-enum type: a field write or index assignment
+#            through it, a call of a `me` method that this module declares on
+#            the parameter's type, or a container mutator (push/pop/insert/
+#            remove/clear/extend/sort/reverse/...) in any position -- push,
+#            sort and reverse mutate in place AND return the receiver, so
+#            `val c = p.push(v)` mutates too. WARNING only until the tree is migrated; the
+#            whole-tree twin is scripts/check/check-plain-param-mutation-ratchet.shs.
+#
 # Registry: families and code->family mapping live in
 # src/compiler/90.tools/lint/_LintMain/config_and_model.spl; the default level
 # for every code here is `warn` and the driver typecheck pass never raises a
@@ -85,6 +99,8 @@ pub fn hir_frontend_family_for_code(code: text) -> text:
         return "any_fallback_use"
     if code == "W-ANY-USE-001" or code == "W-ANY-USE-002":
         return "any_receiver_use"
+    if code == "W1006":
+        return "plain_param_mutation"
     ""
 
 pub fn hir_frontend_rule_codes() -> [text]:
@@ -234,6 +250,32 @@ fn hir_any_binop_use(op: HirBinOp) -> text:
         case GtEq: "a comparison operand"
         case _: ""
 
+fn hir_plain_is_container_mutator(method: text) -> bool:
+    method == "push" or method == "insert" or method == "remove" or method == "clear" or
+        method == "extend" or method == "append" or method == "push_front" or
+        method == "push_back" or method == "sort" or method == "reverse" or
+        method == "truncate" or method == "retain" or method == "put" or
+        method == "set" or method == "add" or method == "delete" or method == "swap" or
+        method == "fill" or method == "resize" or method == "unshift" or
+        method == "pop" or method == "pop_front" or method == "pop_back" or
+        method == "remove_at" or method == "drain" or method == "shift"
+
+# Value-like parameter types W1006 never charges (text is immutable).
+fn hir_plain_type_is_scalar(t: HirType) -> bool:
+    match t.kind:
+        case Int(_, _): true
+        case Float(_): true
+        case Bool: true
+        case Char: true
+        case Str: true
+        case Unit: true
+        case _: false
+
+fn hir_plain_named_type_id(t: HirType) -> i64:
+    match t.kind:
+        case Named(sym, _): sym.id
+        case _: -1
+
 fn hir_any_is_nil_lit(e: HirExpr) -> bool:
     match e.kind:
         case NilLit: true
@@ -273,6 +315,16 @@ class HirFrontendWalker:
     fn_ret_text: text
     ret_want: bool
     ret_types: [text]
+    # ---- W1006 plain-parameter mutation; untouched while `plain_rules` is false ----
+    plain_rules: bool
+    # param symbol id -> name, for this function's non-`mut` non-scalar params
+    plain_params: Dict<i64, text>
+    # param symbol id -> declared Named type symbol id (-1 when not Named)
+    plain_param_type: Dict<i64, i64>
+    # "<type symbol id>.<method>" -> "me" | "fn", for this module's classes/impls
+    plain_method_kind: Dict<text, text>
+    # enum symbol ids: enum-typed params are values and never charged
+    plain_enum_ids: Dict<i64, bool>
 
     static fn create(hir: HirModule) -> HirFrontendWalker:
         # Deterministic: enum names are sorted before the owner strings are
@@ -312,6 +364,10 @@ class HirFrontendWalker:
         val empty_seen: Dict<text, bool> = {}
         val empty_suggestions: Dict<text, text> = {}
         val empty_ret_types: [text] = []
+        val empty_plain: Dict<i64, text> = {}
+        val empty_plain_type: Dict<i64, i64> = {}
+        val empty_method_kind: Dict<text, text> = {}
+        val empty_enum_ids: Dict<i64, bool> = {}
         HirFrontendWalker(
             hir: hir,
             unit_variants: variants,
@@ -335,7 +391,12 @@ class HirFrontendWalker:
             fn_ret_concrete: false,
             fn_ret_text: "",
             ret_want: false,
-            ret_types: empty_ret_types)
+            ret_types: empty_ret_types,
+            plain_rules: false,
+            plain_params: empty_plain,
+            plain_param_type: empty_plain_type,
+            plain_method_kind: empty_method_kind,
+            plain_enum_ids: empty_enum_ids)
 
     fn symbol_name(sym: SymbolId) -> text:
         val s = self.hir.symbols.get_symbol(sym)
@@ -803,6 +864,100 @@ class HirFrontendWalker:
                 "`{self.fn_ret_text}`", at)
 
     # ------------------------------------------------------------------
+    # W1006: mutation of a plain (non-`mut`) parameter
+    # ------------------------------------------------------------------
+    me plain_enable():
+        """Turn W1006 on and index this module's `me`/`fn` methods per type."""
+        self.plain_rules = true
+        var me_fns: Dict<i64, bool> = {}
+        for f in self.hir.functions.values():
+            if f.is_mutable:
+                me_fns[f.symbol.id] = true
+        var kinds: Dict<text, text> = {}
+        for c in self.hir.classes.values():
+            for name in c.methods.keys():
+                val sid = c.methods[name].id
+                kinds["{c.symbol.id}.{name}"] = if me_fns.contains_key(sid): "me" else: "fn"
+        for imp in self.hir.impls:
+            val tid = hir_plain_named_type_id(imp.type_)
+            if tid < 0:
+                continue
+            for name in imp.methods.keys():
+                val sid = imp.methods[name].id
+                val key = "{tid}.{name}"
+                if me_fns.contains_key(sid):
+                    kinds[key] = "me"
+                elif not kinds.contains_key(key):
+                    kinds[key] = "fn"
+        self.plain_method_kind = kinds
+        var enum_ids: Dict<i64, bool> = {}
+        for en in self.hir.enums.values():
+            enum_ids[en.symbol.id] = true
+        self.plain_enum_ids = enum_ids
+
+    me plain_begin_function(f: HirFunction):
+        var params: Dict<i64, text> = {}
+        var types: Dict<i64, i64> = {}
+        for p in f.params:
+            if p.is_mutable or p.name == "self" or hir_plain_type_is_scalar(p.type_):
+                continue
+            val tid = hir_plain_named_type_id(p.type_)
+            if tid >= 0 and self.plain_enum_ids.contains_key(tid):
+                continue
+            params[p.symbol.id] = p.name
+            types[p.symbol.id] = tid
+        self.plain_params = params
+        self.plain_param_type = types
+
+    fn plain_root(e: HirExpr) -> i64:
+        """Symbol id of the variable a Field/Index chain starts at, else -1."""
+        match e.kind:
+            case Var(s): s.id
+            case NamedVar(s, _): s.id
+            case Field(base, _, _): self.plain_root(base)
+            case Index(base, _): self.plain_root(base)
+            case _: -1
+
+    me plain_emit(sym: i64, what: text, anchor: Span):
+        val name = self.plain_params[sym]
+        self.emit("W1006",
+            "mutation of read-only parameter `{name}`: {what} (declare it `mut {name}` or copy it)",
+            anchor)
+
+    me plain_note_assign(target: HirExpr, anchor: Span):
+        var what = ""
+        match target.kind:
+            case Field(_, field, _): what = "field write `.{field} = ...`"
+            case Index(_, _): what = "index assignment `[...] = ...`"
+            case _: return
+        val root = self.plain_root(target)
+        if root >= 0 and self.plain_params.contains_key(root):
+            self.plain_emit(root, what, first_set_span(target.span, anchor))
+
+    me plain_note_call(e: HirExpr):
+        """Any position: push/sort/reverse mutate the receiver in place and also
+        return it (measured on the seed), so `val c = p.push(v)` mutates too."""
+        match e.kind:
+            case MethodCall(receiver, method, _, _):
+                val root = self.plain_root(receiver)
+                if root < 0 or not self.plain_params.contains_key(root):
+                    return
+                var direct = false
+                match receiver.kind:
+                    case Var(_): direct = true
+                    case NamedVar(_, _): direct = true
+                    case _: ()
+                if direct:
+                    val key = "{self.plain_param_type[root]}.{method}"
+                    if self.plain_method_kind.contains_key(key):
+                        if self.plain_method_kind[key] == "me":
+                            self.plain_emit(root, "call of `me` method `.{method}()`", e.span)
+                        return
+                if hir_plain_is_container_mutator(method):
+                    self.plain_emit(root, "container mutation `.{method}()`", e.span)
+            case _: ()
+
+    # ------------------------------------------------------------------
     # Walk
     # ------------------------------------------------------------------
     me walk_block(b: HirBlock):
@@ -822,6 +977,8 @@ class HirFrontendWalker:
                     self.any_note_let(sym, type_, init)
                 self.walk_expr(init)
             case Assign(target, _, value):
+                if self.plain_rules:
+                    self.plain_note_assign(target, st.span)
                 self.walk_expr(target)
                 self.walk_expr(value)
             case Block(block):
@@ -890,6 +1047,8 @@ class HirFrontendWalker:
                 if self.any_rules:
                     self.any_note_receiver_use(receiver, "W-ANY-USE-002", "method `.{method}()` is called on", e.span)
                 self.note_use(receiver, "a method-call receiver", e.span)
+                if self.plain_rules:
+                    self.plain_note_call(e)
                 self.walk_expr(receiver)
                 self.walk_args(args)
             case StaticCall(_, _, args, _):
@@ -1018,6 +1177,8 @@ class HirFrontendWalker:
             return
         if self.any_rules:
             self.any_begin_function(f)
+        if self.plain_rules:
+            self.plain_begin_function(f)
         self.walk_block(f.body)
         if self.any_rules:
             self.any_end_function(f)
@@ -1054,6 +1215,16 @@ pub fn hir_frontend_sort_findings(findings: [HirFrontendFinding]) -> [HirFronten
 
 pub fn run_hir_frontend_diagnostics(hir: HirModule) -> [HirFrontendFinding]:
     var walker = HirFrontendWalker.create(hir)
+    for f in hir.functions.values():
+        walker.walk_function(f)
+    hir_frontend_sort_findings(walker.findings)
+
+pub fn run_hir_check_diagnostics(hir: HirModule) -> [HirFrontendFinding]:
+    """`simple check` set: the frontend rules above plus W1006 (plain-parameter
+    mutation, warning). Kept out of the driver typecheck pass until the tree is
+    migrated (scripts/check/plain_param_mutation_baseline.txt)."""
+    var walker = HirFrontendWalker.create(hir)
+    walker.plain_enable()
     for f in hir.functions.values():
         walker.walk_function(f)
     hir_frontend_sort_findings(walker.findings)

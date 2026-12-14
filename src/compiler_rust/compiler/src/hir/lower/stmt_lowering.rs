@@ -16,8 +16,73 @@ use super::lowerer::Lowerer;
 /// this must move with it.
 const OPTION_ENUM_ID: i64 = 1;
 
-/// Subject name of a statement-level `if x.is_none():` / `if not x.?:` guard
-/// with no `elif`/`else` whose body ends by leaving the block.
+/// Subject name of an absence test (`x.is_none()`, `not x.?`, `x == nil`,
+/// `nil == x`).
+fn absence_guard_subject_expr(expr: &Expr) -> Option<&str> {
+    let subject = match expr {
+        Expr::MethodCall { receiver, method, args, .. } if method == "is_none" && args.is_empty() => receiver.as_ref(),
+        Expr::Unary { op: ast::UnaryOp::Not, operand } => match operand.as_ref() {
+            Expr::ExistsCheck(inner) => inner.as_ref(),
+            _ => return None,
+        },
+        Expr::Binary { op: ast::BinOp::Eq, left, right } => match (left.as_ref(), right.as_ref()) {
+            (Expr::Identifier(_), Expr::Nil) => left.as_ref(),
+            (Expr::Nil, Expr::Identifier(_)) => right.as_ref(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match subject {
+        Expr::Identifier(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+/// Subject names proven present by a condition (`x != nil`, `nil != x`,
+/// `x.is_some()`, `x.?`, `not (absence)`, or conjunctions via `and`).
+fn collect_presence_guard_subjects<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Binary { op: ast::BinOp::And, left, right } => {
+            collect_presence_guard_subjects(left, out);
+            collect_presence_guard_subjects(right, out);
+        }
+        Expr::Binary { op: ast::BinOp::NotEq, left, right } => {
+            let name = match (left.as_ref(), right.as_ref()) {
+                (Expr::Identifier(name), Expr::Nil) | (Expr::Nil, Expr::Identifier(name)) => Some(name.as_str()),
+                _ => None,
+            };
+            if let Some(name) = name.filter(|n| !out.contains(n)) {
+                out.push(name);
+            }
+        }
+        Expr::MethodCall { receiver, method, args, .. } if method == "is_some" && args.is_empty() => {
+            if let Expr::Identifier(name) = receiver.as_ref() {
+                if !out.contains(&name.as_str()) {
+                    out.push(name.as_str());
+                }
+            }
+        }
+        Expr::ExistsCheck(inner) => {
+            if let Expr::Identifier(name) = inner.as_ref() {
+                if !out.contains(&name.as_str()) {
+                    out.push(name.as_str());
+                }
+            }
+        }
+        Expr::Unary { op: ast::UnaryOp::Not, operand } => {
+            if let Some(name) = absence_guard_subject_expr(operand) {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Subject name of a statement-level `if x.is_none():` / `if not x.?:` /
+/// `if x == nil:` guard with no `elif`/`else` whose body ends by leaving the
+/// block.
 fn diverging_absence_guard_subject(node: &Node) -> Option<&str> {
     let Node::If(if_stmt) = node else { return None };
     if if_stmt.let_pattern.is_some() || !if_stmt.elif_branches.is_empty() || if_stmt.else_block.is_some() {
@@ -29,25 +94,209 @@ fn diverging_absence_guard_subject(node: &Node) -> Option<&str> {
     ) {
         return None;
     }
-    let subject = match &if_stmt.condition {
-        Expr::MethodCall { receiver, method, args, .. } if method == "is_none" && args.is_empty() => receiver.as_ref(),
-        Expr::Unary { op: ast::UnaryOp::Not, operand } => match operand.as_ref() {
-            Expr::ExistsCheck(inner) => inner.as_ref(),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    match subject {
-        Expr::Identifier(name) => Some(name.as_str()),
-        _ => None,
+    absence_guard_subject_expr(&if_stmt.condition)
+}
+
+/// A call that never returns: `panic(..)` / `exit(..)` lower to
+/// `rt_panic` / `rt_exit` and are prelude-unshadowable
+/// (`PRELUDE_UNSHADOWABLE`), so a user function cannot take the name.
+fn is_diverging_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call { callee, .. }
+        if matches!(callee.as_ref(), Expr::Identifier(name) if name == "panic" || name == "exit"))
+}
+
+/// True when control never falls out of the end of `block`: it ends in
+/// `return`/`break`/`continue`, a diverging call, or an `if`/`elif`/`else`
+/// (an `else` is required) whose every branch diverges.
+fn block_diverges(block: &ast::Block) -> bool {
+    match block.statements.last() {
+        Some(Node::Return(_) | Node::Break(_) | Node::Continue(_)) => true,
+        Some(Node::Expression(expr)) => is_diverging_call(expr),
+        Some(Node::If(stmt)) => {
+            stmt.else_block.as_ref().is_some_and(block_diverges)
+                && block_diverges(&stmt.then_block)
+                && stmt.elif_branches.iter().all(|(_, _, body)| block_diverges(body))
+        }
+        _ => false,
     }
+}
+
+/// Subjects proven present for the rest of the enclosing block by a
+/// statement-level `if` -- generic E1003 path (`presence_guarded`) only; the
+/// payload rebinding keeps `diverging_absence_guard_subject`. Control reaches
+/// the next statement only through a branch whose earlier conditions were all
+/// false, so every absence test heading a leading run of diverging branches
+/// (`if x.is_none(): panic(..)`, `elif y == nil: return d`) proves its
+/// subject present. The run stops at the first non-diverging or `elif val`
+/// branch.
+fn presence_after_if_subjects(node: &Node) -> Vec<&str> {
+    let mut out = Vec::new();
+    let Node::If(if_stmt) = node else { return out };
+    if if_stmt.let_pattern.is_some() || !block_diverges(&if_stmt.then_block) {
+        return out;
+    }
+    out.extend(absence_guard_subject_expr(&if_stmt.condition));
+    for (pattern, condition, body) in &if_stmt.elif_branches {
+        if pattern.is_some() || !block_diverges(body) {
+            break;
+        }
+        out.extend(absence_guard_subject_expr(condition));
+    }
+    out
+}
+
+/// Presence guards of each `elif` body and of the final `else`: a branch runs
+/// only when every earlier condition was false, so each earlier absence test
+/// proves its subject present there, and an `elif`'s own presence test guards
+/// its own body. An `elif val` branch adds nothing for later branches.
+type ElifGuards<'a> = (Vec<Vec<&'a str>>, Vec<&'a str>);
+fn elif_chain_guards<'a>(main: Option<&'a Expr>, branches: &'a [(Option<Pattern>, Expr, ast::Block)]) -> ElifGuards<'a> {
+    let mut negated: Vec<&str> = main.and_then(absence_guard_subject_expr).into_iter().collect();
+    let mut per_branch = Vec::with_capacity(branches.len());
+    for (pattern, condition, _) in branches {
+        let mut guards = negated.clone();
+        if pattern.is_none() {
+            collect_presence_guard_subjects(condition, &mut guards);
+            if let Some(name) = absence_guard_subject_expr(condition).filter(|n| !negated.contains(n)) {
+                negated.push(name);
+            }
+        }
+        per_branch.push(guards);
+    }
+    (per_branch, negated)
+}
+
+/// Bare names an assignment target writes: `x`, or every name of a tuple
+/// target `(x, (y, z)) = ..`.
+fn assignment_target_names(target: &Expr) -> Vec<&str> {
+    let mut out = Vec::new();
+    fn walk<'a>(target: &'a Expr, out: &mut Vec<&'a str>) {
+        match target {
+            Expr::Identifier(name) => out.push(name.as_str()),
+            Expr::Tuple(items) => items.iter().for_each(|item| walk(item, out)),
+            _ => {}
+        }
+    }
+    walk(target, &mut out);
+    out
+}
+
+/// Bare names assigned anywhere in `nodes` (nested blocks included).
+fn assigned_names(nodes: &[Node]) -> Vec<String> {
+    let names = std::cell::RefCell::new(Vec::new());
+    let node_probe = |node: &Node| {
+        if let Node::Assignment(stmt) = node {
+            names
+                .borrow_mut()
+                .extend(assignment_target_names(&stmt.target).into_iter().map(str::to_string));
+        }
+        false
+    };
+    let probe = super::module_lowering::AstProbe { expr: &|_| false, node: &node_probe };
+    nodes.iter().for_each(|node| {
+        super::module_lowering::node_any(node, &probe);
+    });
+    names.into_inner()
+}
+
+/// True when the value of a statement list -- its last statement, looking
+/// through a tail `if`/`elif`/`else` or `match` -- is the bare name itself.
+/// Such a block hands the Option on to whatever joins it (`if x.?: x else:
+/// other()` as a match-arm or `val` value), so the name is still an Option
+/// view there.
+fn tail_value_is_name(stmts: &[Node], is_name: &dyn Fn(&Expr) -> bool, slotted: &std::collections::HashSet<usize>) -> bool {
+    match stmts.last() {
+        // A tail that is the function's typed non-optional return value
+        // (`Lowerer::fn_tail_value_names`) is a slot write, not an Option use.
+        Some(node @ Node::Expression(expr)) => is_name(expr) && !slotted.contains(&(node as *const Node as usize)),
+        Some(Node::If(stmt)) => {
+            tail_value_is_name(&stmt.then_block.statements, is_name, slotted)
+                || stmt
+                    .elif_branches
+                    .iter()
+                    .any(|(_, _, block)| tail_value_is_name(&block.statements, is_name, slotted))
+                || stmt
+                    .else_block
+                    .as_ref()
+                    .is_some_and(|block| tail_value_is_name(&block.statements, is_name, slotted))
+        }
+        Some(Node::Match(stmt)) => stmt
+            .arms
+            .iter()
+            .any(|arm| tail_value_is_name(&arm.body.statements, is_name, slotted)),
+        _ => false,
+    }
+}
+
+/// Collects the addresses of the bare-name expression statements that are the
+/// value of `stmts` -- its last statement, through a tail `if`/`elif`/`else`
+/// or `match`. See `Lowerer::fn_tail_value_names`.
+pub(super) fn collect_tail_value_names(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
+    match stmts.last() {
+        Some(node @ Node::Expression(Expr::Identifier(_))) => {
+            out.insert(node as *const Node as usize);
+        }
+        Some(Node::If(stmt)) => {
+            collect_tail_value_names(&stmt.then_block.statements, out);
+            for (_, _, block) in &stmt.elif_branches {
+                collect_tail_value_names(&block.statements, out);
+            }
+            if let Some(block) = &stmt.else_block {
+                collect_tail_value_names(&block.statements, out);
+            }
+        }
+        Some(Node::Match(stmt)) => {
+            for arm in &stmt.arms {
+                collect_tail_value_names(&arm.body.statements, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects the addresses of every expression statement that is the value of
+/// `stmts`, through a tail `if`/`elif`/`else` or `match`. See
+/// `Lowerer::fn_generic_return_tails`.
+pub(super) fn collect_tail_value_exprs(stmts: &[Node], out: &mut std::collections::HashSet<usize>) {
+    match stmts.last() {
+        Some(node @ Node::Expression(_)) => {
+            out.insert(node as *const Node as usize);
+        }
+        Some(Node::If(stmt)) => {
+            collect_tail_value_exprs(&stmt.then_block.statements, out);
+            for (_, _, block) in &stmt.elif_branches {
+                collect_tail_value_exprs(&block.statements, out);
+            }
+            if let Some(block) = &stmt.else_block {
+                collect_tail_value_exprs(&block.statements, out);
+            }
+        }
+        Some(Node::Match(stmt)) => {
+            for arm in &stmt.arms {
+                collect_tail_value_exprs(&arm.body.statements, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn keeps_option_receiver(method: &str) -> bool {
+    matches!(
+        method,
+        "is_some" | "is_none" | "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
+            | "map" | "and_then" | "or_else" | "or" | "ok_or" | "filter" | "flat_map" | "flatten" | "take" | "replace"
+            | "is_ok" | "is_err" | "unwrap_err" | "get_or_insert"
+    )
 }
 
 /// True when any later statement still uses `name` -- or a bare alias of it
 /// (`val a = name`, transitively), which inherits the narrowed type -- as an
 /// Option or assigns it, so narrowing to the payload would change that
-/// statement's meaning.
-fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
+/// statement's meaning. The tail's own value counts as such a use: narrowing
+/// `x` in `if x.?: x else: other()` typed the join as the payload while the
+/// sibling arm still produced `T?`
+/// (doc/08_tracking/bug/seed_presence_guard_narrows_block_tail_value_2026-12-11.md).
+fn tail_keeps_optional_view(name: &str, tail: &[Node], slotted: &std::collections::HashSet<usize>) -> bool {
     let names = std::cell::RefCell::new(vec![name.to_string()]);
     loop {
         let before = names.borrow().len();
@@ -75,15 +324,7 @@ fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
     let names = names.into_inner();
     let is_name = |expr: &Expr| matches!(expr, Expr::Identifier(n) if names.iter().any(|known| known == n));
     let expr_probe = |expr: &Expr| match expr {
-        Expr::MethodCall { receiver, method, .. } => {
-            is_name(receiver)
-                && matches!(
-                    method.as_str(),
-                    "is_some" | "is_none" | "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
-                        | "map" | "and_then" | "or_else" | "or" | "ok_or" | "filter" | "flat_map" | "take" | "replace"
-                        | "is_ok" | "is_err" | "unwrap_err" | "get_or_insert"
-                )
-        }
+        Expr::MethodCall { receiver, method, .. } => is_name(receiver) && keeps_option_receiver(method),
         Expr::OptionalMethodCall { receiver, .. } => is_name(receiver),
         Expr::ExistsCheck(inner) | Expr::Try(inner) | Expr::ForceUnwrap(inner) => is_name(inner),
         Expr::OptionalChain { expr, .. }
@@ -106,7 +347,7 @@ fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
         other => is_name(other),
     };
     let node_probe = |node: &Node| match node {
-        Node::Assignment(stmt) => is_name(&stmt.target),
+        Node::Assignment(stmt) => assignment_target_names(&stmt.target).into_iter().any(|n| names.iter().any(|known| known == n)),
         Node::If(stmt) => {
             (stmt.let_pattern.is_some() && pattern_on_name(&stmt.condition))
                 || stmt
@@ -118,6 +359,9 @@ fn tail_keeps_optional_view(name: &str, tail: &[Node]) -> bool {
         Node::Match(stmt) => is_name(&stmt.subject),
         _ => false,
     };
+    if tail_value_is_name(tail, &is_name, slotted) {
+        return true;
+    }
     let probe = super::module_lowering::AstProbe { expr: &expr_probe, node: &node_probe };
     tail.iter().any(|node| super::module_lowering::node_any(node, &probe))
 }
@@ -390,6 +634,29 @@ impl Lowerer {
         }
     }
 
+    /// Unannotated `val x = self.trait_opt` / `val x = other_trait_opt`:
+    /// carry the source's optional-trait identity in the side map without
+    /// granting `trait_dispatch_owner` to the Option wrapper itself.
+    fn record_optional_trait_payload_from_init(
+        &self, init: Option<&Expr>, local_index: usize, ctx: &mut FunctionContext,
+    ) {
+        let dispatch = match init {
+            Some(Expr::Identifier(name)) => {
+                ctx.lookup(name).and_then(|idx| ctx.optional_trait_payloads.get(&idx)).cloned()
+            }
+            Some(Expr::FieldAccess { receiver, field }) => {
+                match self.receiver_field_declared_type(receiver, field, ctx) {
+                    Some((owner, ast::Type::Optional(inner))) => self.declared_trait_dispatch_in_owner(inner, owner),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(dispatch) = dispatch {
+            ctx.optional_trait_payloads.insert(local_index, dispatch);
+        }
+    }
+
     /// The subject temp inherits only its Optional payload's exact trait
     /// identity. A field uses its authored type, never a method-name guess.
     pub(super) fn carry_optional_trait_subject(&self, subject: &Expr, subject_idx: usize, ctx: &mut FunctionContext) {
@@ -598,12 +865,34 @@ impl Lowerer {
         self.lifetime_context.enter_scope(ScopeKind::Block, span);
 
         let mut stmts = Vec::new();
+        // `(position, view slot)` of each narrowing done after an absence
+        // guard: its view `let` goes there once the tail is known to use it.
+        let mut views = Vec::new();
+        let guarded_depth = ctx.presence_guarded.len();
         for (index, node) in block.statements.iter().enumerate() {
             stmts.extend(self.lower_node(node, ctx)?);
-            let narrowed = self.narrow_after_absence_guard(node, &block.statements[index + 1..], ctx);
-            stmts.extend(narrowed);
+            let guards = presence_after_if_subjects(node);
+            if !guards.is_empty() {
+                // A name the `if` itself reassigns (in any branch) is not proven.
+                let assigned = assigned_names(std::slice::from_ref(node));
+                for name in guards {
+                    if let Some(subject) = ctx.lookup(name).filter(|_| !assigned.iter().any(|a| a == name)) {
+                        ctx.presence_guarded.push(subject);
+                    }
+                }
+            }
+            if let Some((stmt, view_idx)) = self.narrow_after_absence_guard(node, &block.statements[index + 1..], ctx) {
+                stmts.push(stmt);
+                views.push((stmts.len(), view_idx));
+            }
+        }
+        for (position, view_idx) in views.into_iter().rev() {
+            if let Some(stmt) = Self::narrowed_view_let(view_idx, ctx) {
+                stmts.insert(position, stmt);
+            }
         }
 
+        ctx.presence_guarded.truncate(guarded_depth);
         // Exit block scope
         self.lifetime_context.exit_scope();
         ctx.local_map = saved_local_map;
@@ -611,40 +900,71 @@ impl Lowerer {
         Ok(stmts)
     }
 
-    /// `if x.is_none(): return` (or `if not x.?:`) with no `elif`/`else` and
-    /// a then-block that ends in `return`/`break`/`continue` proves `x`
-    /// present for the rest of the enclosing block. Rebind `x` there to its
-    /// unwrapped struct/class payload so a struct- or trait-typed slot (call
-    /// argument, field init, field store, `val p = x`) receives the object and
-    /// not the Option word: the JIT read the `Some` box (`b.id` gave 1 for 42)
-    /// and trait dispatch missed the vtable (exit 70). The rebinding is
-    /// skipped when the tail still treats `x` as an Option (Option methods,
-    /// `??`, `.?`, `if val`/`match`/comparison on it) or reassigns it.
-    fn narrow_after_absence_guard(&mut self, node: &Node, tail: &[Node], ctx: &mut FunctionContext) -> Vec<HirStmt> {
-        let Some(name) = diverging_absence_guard_subject(node) else {
-            return Vec::new();
-        };
-        let Some(subject_idx) = ctx.lookup(name) else {
-            return Vec::new();
-        };
-        let Some((subject_ty, mutability)) = ctx.locals.get(subject_idx).map(|local| (local.ty, local.mutability))
-        else {
-            return Vec::new();
-        };
-        let Some(payload_ty) = self
-            .optional_reference_payload_inner(subject_ty)
-            .or_else(|| self.optional_enum_payload_inner(subject_ty))
-        else {
-            return Vec::new();
-        };
-        if !matches!(self.module.types.get(payload_ty), Some(HirType::Struct { .. })) {
-            return Vec::new();
+    /// `let <view>: T? = rt_unwrap_or_self(<subject>)` for a narrowed name
+    /// whose `T?` view is used as a value; `None` when nothing uses it.
+    fn narrowed_view_let(view_idx: usize, ctx: &FunctionContext) -> Option<HirStmt> {
+        if ctx.narrowed_view_uses.get(&view_idx).copied().unwrap_or(0) == 0 {
+            return None;
         }
-        if tail_keeps_optional_view(name, tail) {
-            return Vec::new();
+        let narrowed_idx = *ctx.narrowed_view_payloads.get(&view_idx)?;
+        let &(_, subject_idx) = ctx.narrowed_option_views.get(&narrowed_idx)?;
+        let subject_ty = ctx.locals[subject_idx].ty;
+        Some(HirStmt::Let {
+            local_index: view_idx,
+            ty: subject_ty,
+            value: Some(HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![HirExpr {
+                        kind: HirExprKind::Local(subject_idx),
+                        ty: subject_ty,
+                    }],
+                },
+                ty: subject_ty,
+            }),
+        })
+    }
+
+    /// Returns the payload shadow's `let` and the slot of its `T?` view.
+    fn narrow_optional_local(&mut self, name: &str, tail: &[Node], ctx: &mut FunctionContext) -> Option<(HirStmt, usize)> {
+        let subject_idx = ctx.lookup(name)?;
+        let (subject_ty, mutability) = ctx.locals.get(subject_idx).map(|local| (local.ty, local.mutability))?;
+        let trait_dispatch = ctx.optional_trait_payloads.get(&subject_idx).cloned();
+        let payload_ty = if trait_dispatch.is_some() {
+            TypeId::ANY
+        } else {
+            // A tuple payload (`(i64, i64)?`) is a heap tuple behind the
+            // Option box like a struct, so it narrows the same way; without
+            // it `return l` from `-> (i64, i64)` handed over the box.
+            let inner = self
+                .optional_reference_payload_inner(subject_ty)
+                .or_else(|| self.optional_enum_payload_inner(subject_ty))
+                .or_else(|| {
+                    self.module
+                        .types
+                        .optional_inner(subject_ty)
+                        .filter(|inner| matches!(self.module.types.get(*inner), Some(HirType::Tuple(_))))
+                })?;
+            match self.module.types.get(inner) {
+                Some(HirType::Struct { .. } | HirType::Tuple(_)) => inner,
+                Some(HirType::Enum { name, .. }) if name != "Option" => inner,
+                _ => return None,
+            }
+        };
+        if tail_keeps_optional_view(name, tail, &self.fn_tail_value_names) {
+            return None;
         }
         let narrowed_idx = ctx.add_local(name.to_string(), payload_ty, mutability);
-        vec![HirStmt::Let {
+        // The `T?` view of the narrowed name (see `narrowed_value_use`). It is
+        // not bound to a name; `$` keeps it out of the unguarded-assign check.
+        let view_idx = ctx.add_local(format!("${name}.option_view"), subject_ty, Mutability::Immutable);
+        if let Some(dispatch) = trait_dispatch {
+            ctx.optional_trait_payloads.insert(view_idx, dispatch.clone());
+            ctx.locals[narrowed_idx].trait_dispatch_owner = Some(dispatch);
+        }
+        ctx.narrowed_option_views.insert(narrowed_idx, (view_idx, subject_idx));
+        ctx.narrowed_view_payloads.insert(view_idx, narrowed_idx);
+        let narrowed_let = HirStmt::Let {
             local_index: narrowed_idx,
             ty: payload_ty,
             value: Some(HirExpr {
@@ -657,16 +977,215 @@ impl Lowerer {
                 },
                 ty: payload_ty,
             }),
-        }]
+        };
+        Some((narrowed_let, view_idx))
+    }
+
+    fn lower_guarded_block(
+        &mut self,
+        block: &ast::Block,
+        guard_names: &[&str],
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<Vec<HirStmt>> {
+        if guard_names.is_empty() {
+            return self.lower_block(block, ctx);
+        }
+        let saved_local_map = ctx.local_map.clone();
+        let guarded_depth = ctx.presence_guarded.len();
+        let mut prefix = Vec::new();
+        let mut views = Vec::new();
+        for &name in guard_names {
+            if let Some(subject) = ctx.lookup(name) {
+                ctx.presence_guarded.push(subject);
+            }
+            if let Some((stmt, view_idx)) = self.narrow_optional_local(name, &block.statements, ctx) {
+                prefix.push(stmt);
+                views.push(view_idx);
+            }
+        }
+        let stmts = self.lower_block(block, ctx);
+        ctx.presence_guarded.truncate(guarded_depth);
+        let mut stmts = stmts?;
+        ctx.local_map = saved_local_map;
+        prefix.extend(views.into_iter().filter_map(|view_idx| Self::narrowed_view_let(view_idx, ctx)));
+        if prefix.is_empty() {
+            return Ok(stmts);
+        }
+        prefix.append(&mut stmts);
+        Ok(prefix)
+    }
+
+    /// Lower `block` with `guards` (already-resolved locals) recorded in
+    /// `presence_guarded` only -- no payload rebinding, so the concrete
+    /// struct/enum narrowing and `E-OPTION-UNGUARDED-ASSIGN` are unchanged.
+    fn lower_presence_only_block(
+        &mut self,
+        block: &ast::Block,
+        guards: &[usize],
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<Vec<HirStmt>> {
+        let guarded_depth = ctx.presence_guarded.len();
+        ctx.presence_guarded.extend_from_slice(guards);
+        let stmts = self.lower_block(block, ctx);
+        ctx.presence_guarded.truncate(guarded_depth);
+        stmts
+    }
+
+    fn resolve_guard_names(names: &[&str], ctx: &FunctionContext) -> Vec<usize> {
+        names.iter().filter_map(|name| ctx.lookup(name)).collect()
+    }
+
+    /// An assignment to `name` ends every presence guard on its local. The
+    /// entry is overwritten, not removed, so the enclosing regions' truncate
+    /// depths stay valid; the invalidation outlives the assigning block.
+    fn clear_presence_guard(name: &str, ctx: &mut FunctionContext) {
+        if let Some(idx) = ctx.lookup(name) {
+            for entry in ctx.presence_guarded.iter_mut().filter(|entry| **entry == idx) {
+                *entry = usize::MAX;
+            }
+        }
+    }
+
+    /// A loop body runs again after its own later statements, so a name it
+    /// assigns anywhere is not proven present by a guard from before the loop.
+    fn clear_presence_guards_assigned_in(body: &ast::Block, ctx: &mut FunctionContext) {
+        for name in assigned_names(&body.statements) {
+            Self::clear_presence_guard(&name, ctx);
+        }
+    }
+
+    /// Reject `slot = opt` where `opt` is an unnarrowed immutable `T?` local
+    /// (`T` is a struct, non-Option enum, or trait) and `slot` is a non-optional
+    /// struct, non-Option enum, or trait slot. Mirrors
+    /// `E-OPTION-UNGUARDED-ASSIGN` in `src/compiler/30.types/type_infer/inference_control.spl`
+    /// (#907 item 1).
+    fn check_unguarded_option_assign(
+        &self,
+        assign_target: &ast::ast::Expr,
+        target: &HirExpr,
+        value: &HirExpr,
+        line: usize,
+        ctx: &FunctionContext,
+    ) -> LowerResult<()> {
+        let HirExprKind::Local(val_idx) = value.kind else {
+            return Ok(());
+        };
+        let Some(val_local) = ctx.locals.get(val_idx) else {
+            return Ok(());
+        };
+        if val_local.mutability != Mutability::Immutable || val_local.name.starts_with('$') {
+            return Ok(());
+        }
+        let val_name = if let Some(dispatch) = ctx.optional_trait_payloads.get(&val_idx) {
+            format!("{}?", dispatch.info.name)
+        } else if let Some(inner) = self
+            .optional_reference_payload_inner(value.ty)
+            .or_else(|| self.optional_enum_payload_inner(value.ty))
+        {
+            match self.module.types.get(inner) {
+                Some(HirType::Struct { name, .. }) => format!("{name}?"),
+                Some(HirType::Enum { name, .. }) if name != "Option" => format!("{name}?"),
+                _ => return Ok(()),
+            }
+        } else {
+            return Ok(());
+        };
+
+        let named_type_name = |ty: TypeId| -> Option<String> {
+            match self.module.types.get(ty) {
+                Some(HirType::Struct { name, .. }) => Some(name.clone()),
+                Some(HirType::Enum { name, .. }) if name != "Option" => Some(name.clone()),
+                _ => None,
+            }
+        };
+
+        let target_name = if let HirExprKind::Local(t_idx) = target.kind {
+            if ctx.optional_trait_payloads.contains_key(&t_idx) {
+                None
+            } else if let Some(dispatch) = ctx.locals.get(t_idx).and_then(|l| l.trait_dispatch_owner.as_ref()) {
+                Some(dispatch.info.name.clone())
+            } else {
+                named_type_name(target.ty)
+            }
+        } else if let ast::ast::Expr::FieldAccess { receiver, field } = assign_target {
+            if let Some((owner, declared)) = self.receiver_field_declared_type(receiver, field, ctx) {
+                if matches!(declared, ast::Type::Optional(_)) {
+                    None
+                } else if let Some(dispatch) = self.declared_trait_dispatch_in_owner(declared, owner) {
+                    Some(dispatch.info.name.clone())
+                } else {
+                    named_type_name(target.ty)
+                }
+            } else {
+                named_type_name(target.ty)
+            }
+        } else {
+            named_type_name(target.ty)
+        };
+
+        let Some(target_name) = target_name else {
+            return Ok(());
+        };
+        Err(LowerError::Unsupported(format!(
+            "{} E-OPTION-UNGUARDED-ASSIGN: optional value of type `{val_name}` assigned to the non-optional type `{target_name}` without a presence guard; check `!= nil` / `.is_none()` first or call `.unwrap()` ({}, line {line})",
+            super::error::LOWERING_TYPE_ERROR_TAG,
+            self.body_diagnostic_file(),
+        )))
+    }
+
+    /// A `T?` returned from a function declared `-> T`, `T` a generic
+    /// parameter. `T` erases to `any`, which every type is compatible with, so
+    /// `validate_declared_return_type` never sees the optional-into-payload
+    /// conversion that it rejects for a concrete `-> i64`. An optional is
+    /// used as its payload only when explicitly unwrapped (`.unwrap()`,
+    /// `?? d`, `if val`/`match`) or presence-guarded (`if x.?:`, `elif x.?:`,
+    /// `while x.?:`, or after a diverging `if x.is_none(): return ..`/`panic(..)`)
+    /// and not reassigned since. Field places (`self.v`) are never guarded: a
+    /// method call between guard and use can reset the field. Owner rule 2026-12-12.
+    pub(super) fn reject_generic_option_return(&self, value: &HirExpr, ctx: &FunctionContext) -> LowerResult<()> {
+        if self.fn_generic_return_tails.is_none() || ctx.unsafe_depth != 0 || !self.is_option_type(value.ty) {
+            return Ok(());
+        }
+        if let HirExprKind::Local(idx) = value.kind {
+            if ctx.presence_guarded.contains(&idx) || ctx.narrowed_view_payloads.contains_key(&idx) {
+                return Ok(());
+            }
+        }
+        let func = self.current_function_name.clone().unwrap_or_default();
+        Err(LowerError::Unsupported(format!(
+            "{} type mismatch: `{func}` is declared to return its generic parameter but returns an optional (`T?`); \
+             unwrap it (`.unwrap()`, `?? <default>`, `if val v = ..`), guard it (`if x.?:`), or declare `-> T?`",
+            super::error::LOWERING_TYPE_ERROR_TAG,
+        )))
+    }
+
+    /// `if x.is_none(): return` (or `if not x.?:` / `if x == nil:`) with no
+    /// `elif`/`else` and a then-block that ends in `return`/`break`/`continue`
+    /// proves `x` present for the rest of the enclosing block. Rebind `x`
+    /// there to its unwrapped struct/enum/trait payload so a struct- or
+    /// trait-typed slot receives the object and not the Option word. The
+    /// rebinding is skipped when the tail still treats `x` as an Option or
+    /// reassigns it.
+    fn narrow_after_absence_guard(
+        &mut self,
+        node: &Node,
+        tail: &[Node],
+        ctx: &mut FunctionContext,
+    ) -> Option<(HirStmt, usize)> {
+        let name = diverging_absence_guard_subject(node)?;
+        self.narrow_optional_local(name, tail, ctx)
     }
 
     fn lower_elif_chain(
         &mut self,
         branches: &[(Option<Pattern>, Expr, ast::Block)],
         mut else_block: Option<Vec<HirStmt>>,
+        branch_guards: &[Vec<&str>],
         ctx: &mut FunctionContext,
     ) -> LowerResult<Option<Vec<HirStmt>>> {
-        for (pattern, condition, body) in branches.iter().rev() {
+        for (index, (pattern, condition, body)) in branches.iter().enumerate().rev() {
+            // Resolved before the branch's own bindings can shadow a name.
+            let guards = Self::resolve_guard_names(branch_guards.get(index).map_or(&[][..], |g| &g[..]), ctx);
             if let Some(pattern) = pattern {
                 // `elif val v = expr.?:` has the same ExistsCheck-unwrap
                 // requirement as the main `if val v = expr.?:` path above (S70
@@ -703,7 +1222,7 @@ impl Lowerer {
                 }
                 self.propagate_pattern_binding_type_name_hint(condition_expr, &bindings, ctx);
                 let mut then_block = self.build_if_let_binding_stmts(pattern, subject_idx, subject_ty, &bindings, ctx);
-                then_block.extend(self.lower_block(body, ctx)?);
+                then_block.extend(self.lower_presence_only_block(body, &guards, ctx)?);
                 for (name, previous) in previous_bindings {
                     ctx.restore_name_binding(&name, previous);
                 }
@@ -720,7 +1239,7 @@ impl Lowerer {
                 ]);
             } else {
                 let condition = self.lower_condition(condition, ctx)?;
-                let then_block = self.lower_block(body, ctx)?;
+                let then_block = self.lower_presence_only_block(body, &guards, ctx)?;
                 else_block = Some(vec![HirStmt::If {
                     condition,
                     then_block,
@@ -733,6 +1252,9 @@ impl Lowerer {
     }
 
     pub(super) fn lower_node(&mut self, node: &Node, ctx: &mut FunctionContext) -> LowerResult<Vec<HirStmt>> {
+        if let Some(span) = node.span() {
+            self.current_stmt_line = Some(span.line);
+        }
         match node {
             Node::Let(let_stmt) => {
                 if let Some(message) = crate::impl_duplicate_check::let_literal_mismatch(let_stmt) {
@@ -760,17 +1282,34 @@ impl Lowerer {
                     None
                 };
 
+                // Todo 1121: an unannotated lambda local whose uses in this
+                // function all agree on one concrete signature lowers its
+                // lambda with that signature as the expected type.
+                let inferred_lambda_ty = if explicit_target_ty.is_none() && matches!(let_stmt.value, Some(Expr::Lambda { .. })) {
+                    ctx.inferred_lambda_sigs.get(&(let_stmt as *const ast::LetStmt as usize)).copied()
+                } else {
+                    None
+                };
+
                 // Lower the value first (if present) to get the actual TypeId
                 // This avoids the issue where infer_type and lower_expr create
                 // different TypeIds for the same type (e.g., array types)
                 let mut value = if let Some(v) = &let_stmt.value {
                     let prev_expected = std::mem::replace(
                         &mut self.expected_target_type,
-                        explicit_target_ty.filter(|ty| *ty != TypeId::ANY && *ty != TypeId::VOID),
+                        explicit_target_ty
+                            .or(inferred_lambda_ty)
+                            .filter(|ty| *ty != TypeId::ANY && *ty != TypeId::VOID),
                     );
                     let lowered = self.lower_expr(v, ctx);
                     self.expected_target_type = prev_expected;
-                    Some(lowered?)
+                    // `val a = x` under a presence guard binds the payload
+                    // (the alias inherits the narrowing); `val a: T? = x`
+                    // keeps the Option.
+                    Some(match explicit_target_ty {
+                        Some(slot) if self.is_optional_source_type(slot) => self.narrowed_value_for_slot(lowered?, slot, ctx),
+                        _ => Self::narrowed_payload_read(lowered?, ctx),
+                    })
                 } else {
                     None
                 };
@@ -781,6 +1320,23 @@ impl Lowerer {
                 // Use explicit type annotation if provided, otherwise use the
                 // type from the lowered value to ensure TypeId consistency
                 let has_explicit_type = let_stmt.ty.is_some() || pattern_type.is_some();
+                if !has_explicit_type {
+                    if let (Some(sig), Some(v)) = (inferred_lambda_ty, value.as_mut()) {
+                        // Validate the lowered result before retagging it with
+                        // the signature inferred from later assignments.
+                        self.check_callable_slot_evidence(sig, v.ty, v, ctx)?;
+                        if self.unify_fn_types(sig, v.ty).is_none() {
+                            let name = Self::extract_pattern_name(&let_stmt.pattern).unwrap_or_default();
+                            return Err(LowerError::Unsupported(format!(
+                                "{} type mismatch: unannotated lambda `{name}` infers `{}` from its uses in this function, but its body has type `{}`; give the local its function type (`var {name}: fn(..) -> .. = ..`)",
+                                super::error::LOWERING_TYPE_ERROR_TAG,
+                                self.signature_type_name(sig),
+                                self.signature_type_name(v.ty)
+                            )));
+                        }
+                        v.ty = sig;
+                    }
+                }
                 let mut ty = if let Some(t) = &let_stmt.ty {
                     // Type on the let statement itself
                     self.resolve_type(t)?
@@ -788,8 +1344,7 @@ impl Lowerer {
                     // Type annotation on the pattern (var x: T = v)
                     self.resolve_type(pt)?
                 } else if let Some(ref v) = value {
-                    // Infer from value
-                    v.ty
+                    self.global_fn_value_type(v).unwrap_or(v.ty)
                 } else if self.lenient_types {
                     TypeId::ANY
                 } else {
@@ -803,7 +1358,9 @@ impl Lowerer {
                         );
                         self.reject_callable_for_enum_slot(ty, v, &slot)?;
                         self.reject_float_join_for_int_slot(ty, v, &slot)?;
+                        self.reject_out_of_range_literal(ty, v, &slot)?;
                         self.reject_array_element_mismatch_at(ty, v, &slot, let_stmt.span.line)?;
+                        self.reject_closure_early_return_mismatch(ty, v, &slot, ctx)?;
                     }
                 }
 
@@ -979,20 +1536,78 @@ impl Lowerer {
                 };
                 ctx.bind_local_unit_facts(&name, unit_kind, type_name, lambda_sig);
                 let local_index = ctx.add_local(name, ty, let_stmt.mutability);
+                if value.as_ref().is_some_and(|v| self.value_has_unproven_array(v, ctx)) {
+                    ctx.unproven_value_locals.insert(local_index);
+                }
+                if !let_stmt.mutability.is_mutable() {
+                    if let (Some(owner), Some(init)) = (self.unannotated_fn_value_owner.get(&ty), value.as_ref()) {
+                        if Self::stable_named_function(init, owner, ctx) {
+                            ctx.stable_named_fn_locals.insert(local_index);
+                        }
+                    }
+                }
+                if has_explicit_type && matches!(self.module.types.get(ty), Some(HirType::Function { .. })) {
+                    if let Some(init) = value.as_ref() {
+                        let target = HirExpr { ty, kind: HirExprKind::Local(local_index) };
+                        self.reject_scalar_into_function_local(&target, init, ctx)?;
+                    }
+                }
                 if let_stmt.ty.is_none() && pattern_type.is_none() {
                     self.bind_uninferred_local(local_index, value.as_ref(), ctx);
                 }
                 ctx.locals[local_index].trait_dispatch_owner = trait_dispatch_owner;
+                // Record closure early-return types on every local bound to a
+                // closure (immutable or mutable), propagating through aliases
+                // so later fn-slot writes and call-argument checks judge every
+                // early `return` against the slot's declared result type.
+                if let Some(early_returns) = value
+                    .as_ref()
+                    .map(|v| self.closure_early_return_types(v, ctx))
+                    .filter(|rets| !rets.is_empty())
+                {
+                    ctx.fn_local_early_returns.insert(local_index, early_returns);
+                }
                 // An immutable local bound to a lambda, or to another such
                 // local, is known to hold a lambda closure (todo 1110).
                 if matches!(let_stmt.mutability, ast::Mutability::Immutable) {
-                    if let Some(sig) = value.as_ref().and_then(|v| self.lambda_closure_signature(v, ctx)) {
-                        ctx.fn_local_resolved_sigs.insert(local_index, sig);
+                    if let Some(v) = value.as_ref() {
+                        if let Some(sig) = self.lambda_closure_signature(v, ctx) {
+                            let origin = match v.kind {
+                                HirExprKind::Local(src) => {
+                                    let orig = ctx.canonical_fn_local(src);
+                                    ctx.fn_local_origins.insert(local_index, orig);
+                                    orig
+                                }
+                                _ => local_index,
+                            };
+                            ctx.fn_local_resolved_sigs.entry(origin).or_insert(sig);
+                            if origin == local_index {
+                                if let HirExprKind::Lambda { params, .. } = &v.kind {
+                                    ctx.fn_local_param_names.insert(origin, params.iter().map(|(name, _)| name.clone()).collect());
+                                }
+                                if let Some(proof) = self.lambda_array_proof(v, ctx) {
+                                    ctx.fn_local_array_proofs.insert(local_index, proof);
+                                }
+                            }
+                            // Scanned only for the rare closure whose result
+                            // holds an array literal.
+                            if self.fn_result_holds_array_literal(sig) && self.closure_result_is_tail_only(v, ctx) {
+                                ctx.fn_locals_literal_tail_only.insert(origin);
+                            }
+                        }
                     }
                 }
                 self.record_optional_trait_payload(let_stmt.ty.as_ref().or(pattern_type), local_index, ctx);
+                if let_stmt.ty.is_none() && pattern_type.is_none() {
+                    self.record_optional_trait_payload_from_init(let_stmt.value.as_ref(), local_index, ctx);
+                }
                 if let Some(result_payload_types) = result_projection_type {
                     ctx.result_projection_types.insert(local_index, result_payload_types);
+                }
+                if matches!(let_stmt.mutability, ast::Mutability::Immutable)
+                    && matches!(let_stmt.value, Some(Expr::ExistsCheck(_)))
+                {
+                    ctx.exists_check_locals.insert(local_index);
                 }
                 if is_untyped_empty_array_binding {
                     self.untyped_empty_array_locals.insert(local_index);
@@ -1055,6 +1670,9 @@ impl Lowerer {
                 // fresh local that shadows the receiver's field and swallows the
                 // write. Checking afterwards would inspect the already-created
                 // local and see nothing wrong.
+                for name in assignment_target_names(assign_target) {
+                    Self::clear_presence_guard(name, ctx);
+                }
                 if let ast::ast::Expr::Identifier(name) = assign_target {
                     self.check_implicit_self_field_assignment(name, ctx)?;
 
@@ -1146,13 +1764,13 @@ impl Lowerer {
                 // from the local, as a `let` with an annotation does (todo 1110).
                 let fn_target = matches!(target.kind, HirExprKind::Local(_))
                     && matches!(self.module.types.get(target.ty), Some(HirType::Function { .. }));
-                // (An operand lambda of `>>` would itself pick up the slot's
-                // type, which is only right for the left one: keep those as
-                // they are.)
+                // (An operand lambda of `>>` / `<<` would itself pick up the
+                // slot's type, which is only right for the inner one: keep
+                // those as they are.)
                 let takes_slot_type = match &assign.value {
                     ast::ast::Expr::Lambda { .. } => true,
                     ast::ast::Expr::Binary {
-                        op: ast::ast::BinOp::ShiftRight | ast::ast::BinOp::Compose,
+                        op: ast::ast::BinOp::ShiftRight | ast::ast::BinOp::ShiftLeft | ast::ast::BinOp::Compose,
                         left,
                         right,
                     } => {
@@ -1161,8 +1779,10 @@ impl Lowerer {
                     }
                     _ => false,
                 };
-                let lambda_expected = (fn_target && takes_slot_type).then_some(target.ty);
-                let value = match lambda_expected {
+                let array_literal = matches!(assign.value, Expr::Array(_) | Expr::ArrayRepeat { .. })
+                    && matches!(self.module.types.get(target.ty), Some(HirType::Array { .. }));
+                let expected = ((fn_target && takes_slot_type) || array_literal).then_some(target.ty);
+                let value = match expected {
                     Some(fn_ty) => {
                         let prev_expected = std::mem::replace(&mut self.expected_target_type, Some(fn_ty));
                         let lowered = self.lower_expr(&assign.value, ctx);
@@ -1171,13 +1791,52 @@ impl Lowerer {
                     }
                     None => self.lower_expr(&assign.value, ctx)?,
                 };
+                let value = if self.is_optional_source_type(target.ty) {
+                    self.narrowed_value_for_slot(value, target.ty, ctx)
+                } else {
+                    Self::narrowed_payload_read(value, ctx)
+                };
+                let value = if compound_assign_binop(assign.op).is_none() {
+                    self.coerce_array_store(&target, value, ctx)?
+                } else {
+                    value
+                };
                 self.reject_float_join_for_int_slot(target.ty, &value, "the assignment target")?;
+                // A compound assignment's right operand is not the stored
+                // value (`x -= 200` on an i8 holding 100 stores -100).
+                if compound_assign_binop(assign.op).is_none() {
+                    self.reject_out_of_range_literal(target.ty, &value, "the assignment target")?;
+                }
                 self.reject_scalar_into_function_local(&target, &value, ctx)?;
+                if let HirExprKind::Local(index) = target.kind {
+                    if self.value_has_unproven_array(&value, ctx) {
+                        ctx.unproven_value_locals.insert(index);
+                    }
+                }
+                // Field/index fn-typed slots also reject closures with
+                // incompatible early returns; local targets are already checked
+                // above and record any reassigned closure's early returns.
+                if !matches!(target.kind, HirExprKind::Local(_)) {
+                    self.reject_closure_early_return_mismatch(target.ty, &value, "the assignment target", ctx)?;
+                } else if let HirExprKind::Local(idx) = target.kind {
+                    let early_returns = self.closure_early_return_types(&value, ctx);
+                    if !early_returns.is_empty() {
+                        let entry = ctx.fn_local_early_returns.entry(idx).or_default();
+                        for ret_ty in early_returns {
+                            if !entry.contains(&ret_ty) {
+                                entry.push(ret_ty);
+                            }
+                        }
+                    }
+                }
                 // An untyped `var w = []` has no declared element type yet:
                 // its default element is not a word-array declaration.
                 let untyped_empty = matches!(target.kind, HirExprKind::Local(i) if self.untyped_empty_array_locals.contains(&i));
                 if !untyped_empty {
                     self.reject_array_element_mismatch_at(target.ty, &value, "the assignment target", assign.span.line)?;
+                }
+                if compound_assign_binop(assign.op).is_none() {
+                    self.check_unguarded_option_assign(assign_target, &target, &value, assign.span.line, ctx)?;
                 }
 
                 // E1052: Check for self mutation in immutable fn method
@@ -1282,8 +1941,19 @@ impl Lowerer {
                         } else {
                             target
                         };
+                        // `x op v` with a numeric `x` and an `any` `v` is a
+                        // TAGGED value (MIR dispatches it through `rt_any_*`),
+                        // so it is typed `any`, exactly as the written-out
+                        // `x = x op v` is. Typing it as the slot made the
+                        // store skip the decode and keep `v << 3` arithmetic
+                        // (doc/08_tracking/bug/compiled_compound_add_assign_untyped_rhs_tagged_2026-12-09.md).
+                        let combined_ty = if Self::numeric_op_any_right_is_any(target.ty, value.ty) {
+                            TypeId::ANY
+                        } else {
+                            target.ty
+                        };
                         let combined = HirExpr {
-                            ty: target.ty,
+                            ty: combined_ty,
                             kind: HirExprKind::Binary {
                                 op,
                                 left: Box::new(target.clone()),
@@ -1300,6 +1970,36 @@ impl Lowerer {
             }
 
             Node::Return(ret) => {
+                // Inside a lambda body, `return` returns from the lambda — NOT
+                // the enclosing function. Use `lambda_return_expected` (when a
+                // contextual `fn(...) -> R` slot is known) rather than
+                // `ctx.return_type`, and immediately reject incompatible early
+                // returns with E1003.
+                if let Some(lambda_expected) = ctx.lambda_return_expected {
+                    let value = if let Some(v) = &ret.value {
+                        let prev_expected = std::mem::replace(
+                            &mut self.expected_target_type,
+                            lambda_expected.filter(|ty| *ty != TypeId::ANY && *ty != TypeId::VOID),
+                        );
+                        let expr = if lambda_expected == Some(TypeId::BOOL) && matches!(v, Expr::ExistsCheck(_)) {
+                            self.lower_condition(v, ctx)
+                        } else {
+                            self.lower_expr(v, ctx)
+                        };
+                        self.expected_target_type = prev_expected;
+                        let expr = expr?;
+                        if let Some(expected_ret) = lambda_expected {
+                            self.reject_lambda_early_return_mismatch(expected_ret, expr.ty, Some(ret.span.line))?;
+                        }
+                        Some(expr)
+                    } else {
+                        if let Some(expected_ret) = lambda_expected {
+                            self.reject_lambda_early_return_mismatch(expected_ret, TypeId::NIL, Some(ret.span.line))?;
+                        }
+                        None
+                    };
+                    return Ok(vec![HirStmt::Return(value)]);
+                }
                 let value = if let Some(v) = &ret.value {
                     // `fn has(..) -> bool: return opt.?` is bool-return
                     // position: the declared return type demands the presence
@@ -1316,14 +2016,17 @@ impl Lowerer {
                     );
                     let expr = self.lower_bool_return_expr(v, ctx);
                     self.expected_target_type = prev_expected;
-                    let expr = expr?;
+                    let expr = self.narrowed_value_for_slot(expr?, ctx.return_type, ctx);
                     // The verdict names the function; name the DEFINING module
                     // too (`body_diagnostic_file`): imported modules lower
                     // under the entry file's path, so a bare line number
                     // pointed at the wrong file.
                     // seed_lowering_error_names_entry_file_not_defining_module_2026-11-26
                     self.reject_array_element_mismatch(ctx.return_type, &expr, "the return value")
+                        .and_then(|()| self.reject_closure_early_return_mismatch(ctx.return_type, &expr, "the return value", ctx))
                         .and_then(|()| self.validate_declared_return_type(ctx.return_type, expr.ty))
+                        .and_then(|()| self.reject_generic_option_return(&expr, ctx))
+                        .and_then(|()| self.reject_out_of_range_return_literal(ctx.return_type, &expr))
                         .map_err(|error| match error {
                             LowerError::Unsupported(message) => LowerError::Unsupported(format!(
                                 "{message} ({}, return at line {})",
@@ -1441,7 +2144,8 @@ impl Lowerer {
                     // (`elif_branches` is `(Option<Pattern>, Expr, Block)`), so the
                     // enclosing `if` statement is the finest location available.
                     self.current_pattern_span = Some((if_stmt.span.line, if_stmt.span.column));
-                    let else_block = self.lower_elif_chain(&if_stmt.elif_branches, else_block, ctx)?;
+                    let (elif_guards, _) = elif_chain_guards(None, &if_stmt.elif_branches);
+                    let else_block = self.lower_elif_chain(&if_stmt.elif_branches, else_block, &elif_guards, ctx)?;
 
                     let mut result = vec![store_stmt];
                     result.push(HirStmt::If {
@@ -1454,10 +2158,21 @@ impl Lowerer {
                 } else {
                     // Regular if (no pattern)
                     let condition = self.lower_condition(&if_stmt.condition, ctx)?;
-                    let then_block = self.lower_block(&if_stmt.then_block, ctx)?;
+                    let mut then_guards = Vec::new();
+                    collect_presence_guard_subjects(&if_stmt.condition, &mut then_guards);
+                    let then_block = self.lower_guarded_block(&if_stmt.then_block, &then_guards, ctx)?;
 
+                    let (elif_guards, chain_else_guards) =
+                        elif_chain_guards(Some(&if_stmt.condition), &if_stmt.elif_branches);
                     let else_block = if let Some(eb) = &if_stmt.else_block {
-                        Some(self.lower_block(eb, ctx)?)
+                        if if_stmt.elif_branches.is_empty() {
+                            let else_guards: Vec<&str> = absence_guard_subject_expr(&if_stmt.condition).into_iter().collect();
+                            Some(self.lower_guarded_block(eb, &else_guards, ctx)?)
+                        } else {
+                            // Generic E1003 path only: no payload rebinding after an `elif`.
+                            let guards = Self::resolve_guard_names(&chain_else_guards, ctx);
+                            Some(self.lower_presence_only_block(eb, &guards, ctx)?)
+                        }
                     } else {
                         None
                     };
@@ -1466,7 +2181,7 @@ impl Lowerer {
                     // (`elif_branches` is `(Option<Pattern>, Expr, Block)`), so the
                     // enclosing `if` statement is the finest location available.
                     self.current_pattern_span = Some((if_stmt.span.line, if_stmt.span.column));
-                    let else_block = self.lower_elif_chain(&if_stmt.elif_branches, else_block, ctx)?;
+                    let else_block = self.lower_elif_chain(&if_stmt.elif_branches, else_block, &elif_guards, ctx)?;
 
                     Ok(vec![HirStmt::If {
                         condition,
@@ -1478,6 +2193,7 @@ impl Lowerer {
             }
 
             Node::While(while_stmt) => {
+                Self::clear_presence_guards_assigned_in(&while_stmt.body, ctx);
                 if let Some(pattern) = &while_stmt.let_pattern {
                     // `while val Some(w) = expr:` / `while var Ok(v) = expr:`
                     //
@@ -1579,7 +2295,12 @@ impl Lowerer {
                 }
 
                 let condition = self.lower_condition(&while_stmt.condition, ctx)?;
-                let body = self.lower_block(&while_stmt.body, ctx)?;
+                // The condition is re-tested before every iteration, so its
+                // presence subjects are guarded in the body (up to an assignment).
+                let mut while_guards = Vec::new();
+                collect_presence_guard_subjects(&while_stmt.condition, &mut while_guards);
+                let while_guards = Self::resolve_guard_names(&while_guards, ctx);
+                let body = self.lower_presence_only_block(&while_stmt.body, &while_guards, ctx)?;
                 let invariants = self.lower_contract_clauses(&while_stmt.invariants, ctx)?;
                 Ok(vec![HirStmt::While {
                     condition,
@@ -1591,6 +2312,7 @@ impl Lowerer {
             }
 
             Node::For(for_stmt) => {
+                Self::clear_presence_guards_assigned_in(&for_stmt.body, ctx);
                 let iterable = self.lower_expr(&for_stmt.iterable, ctx)?;
 
                 // Infer the element type from the iterable type
@@ -1709,6 +2431,7 @@ impl Lowerer {
             }
 
             Node::Loop(loop_stmt) => {
+                Self::clear_presence_guards_assigned_in(&loop_stmt.body, ctx);
                 let body = self.lower_block(&loop_stmt.body, ctx)?;
                 Ok(vec![HirStmt::Loop {
                     body,
@@ -1845,6 +2568,27 @@ impl Lowerer {
                 } else {
                     self.lower_expr(expr, ctx)?
                 };
+                // The function's implicit return value: a narrowed name goes
+                // into the declared return slot as its payload.
+                let hir_expr = if self.fn_tail_value_names.contains(&(node as *const Node as usize)) {
+                    self.narrowed_value_for_slot(hir_expr, ctx.return_type, ctx)
+                } else {
+                    hir_expr
+                };
+                if self
+                    .fn_generic_return_tails
+                    .as_ref()
+                    .is_some_and(|tails| tails.contains(&(node as *const Node as usize)))
+                {
+                    self.reject_generic_option_return(&hir_expr, ctx).map_err(|error| match error {
+                        LowerError::Unsupported(message) => LowerError::Unsupported(format!(
+                            "{message} ({}, function at line {})",
+                            self.body_diagnostic_file(),
+                            self.current_function_line.unwrap_or(0)
+                        )),
+                        other => other,
+                    })?;
+                }
                 Ok(vec![HirStmt::Expr(hir_expr)])
             }
 
@@ -1961,7 +2705,13 @@ impl Lowerer {
                     is_ghost: false,
                     is_suspend: false,
                 };
-                self.lower_node(&Node::Let(binding), ctx)
+                let statements = self.lower_node(&Node::Let(binding), ctx)?;
+                if !f.generic_params.is_empty() {
+                    if let Some(slot) = ctx.lookup(&f.name) {
+                        ctx.generic_function_slots.insert(slot);
+                    }
+                }
+                Ok(statements)
             }
 
             // Module-level imports are resolved in module_pass.rs. Function-scope
@@ -2206,6 +2956,7 @@ impl Lowerer {
                 self.module
                     .record_extern_system_abi(&e.name, &e.attributes, &param_types, ret_ty);
                 self.module.extern_param_types.insert(e.name.clone(), param_types);
+                self.register_extern_link_alias(e, None);
                 Ok(vec![])
             }
 
@@ -2580,6 +3331,23 @@ impl Lowerer {
             other => other,
         };
         let mut binding_stmts = Vec::new();
+        if let Pattern::Typed { pattern, ty } = binding_pattern {
+            if let Some((_, member_ty)) = self.union_member(subject_ty, ty) {
+                let payload = HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_enum_payload".to_string(),
+                        args: vec![HirExpr {
+                            kind: HirExprKind::Local(subject_idx),
+                            ty: subject_ty,
+                        }],
+                    },
+                    ty: member_ty,
+                };
+                let types = bindings.iter().cloned().collect();
+                self.bind_subpattern(&payload, pattern, &types, ctx, &mut binding_stmts);
+                return binding_stmts;
+            }
+        }
         if let Pattern::Identifier(name) | Pattern::MutIdentifier(name) = binding_pattern {
             if bindings.iter().any(|(binding, _)| binding == name) {
                 let Some(&local_index) = ctx.local_map.get(name) else {
@@ -3677,6 +4445,7 @@ impl Lowerer {
         }
 
         // Generate the condition for this pattern
+        self.check_enum_pattern_arity(&arm.pattern, subject_ty)?;
         self.current_pattern_span = Some((arm.span.line, arm.span.column));
         let condition = self.lower_pattern_condition_stmt(subject_idx, subject_ty, &arm.pattern, ctx)?;
 
@@ -3751,6 +4520,7 @@ impl Lowerer {
         pattern: &Pattern,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
+        self.check_enum_pattern_arity(pattern, subject_ty)?;
         if matches!(pattern, Pattern::Identifier(_) | Pattern::MutIdentifier(_)) {
             return Ok(HirExpr {
                 kind: HirExprKind::BuiltinCall {
@@ -3989,7 +4759,12 @@ impl Lowerer {
                 kind: HirExprKind::Bool(true),
                 ty: TypeId::BOOL,
             }),
-            Pattern::Typed { pattern, .. } => self.lower_pattern_condition_stmt(subject_idx, subject_ty, pattern, ctx),
+            Pattern::Typed { pattern, ty } => {
+                if let Some((index, _)) = self.union_member(subject_ty, ty) {
+                    return Ok(Self::union_member_test(&subject_ref, index));
+                }
+                self.lower_pattern_condition_stmt(subject_idx, subject_ty, pattern, ctx)
+            }
             // Array patterns get a real length discriminator; tuple patterns do
             // not (arity is fixed by the type, and `rt_array_len` returns -1 on
             // a Tuple heap object). Both get element tests. See
@@ -4242,9 +5017,10 @@ impl Lowerer {
     /// unifies with a concrete signature in ONE direction: the open lambda may
     /// be written into a concretely typed local, which binds it to that
     /// signature (`fn_local_resolved_sigs`), so writing it into a local of
-    /// another signature afterwards is the mismatch. A local whose own type
-    /// is still open takes no concrete function: that needs function-wide
-    /// inference, which this single-pass lowering does not have.
+    /// another signature afterwards is the mismatch. Top-level lambda locals
+    /// whose same-function uses agree on one signature are already concrete
+    /// via `infer_open_lambda_locals` (todo 1121); a local still open here
+    /// (conflicting, unknown, or escaping uses) takes no concrete function.
     fn reject_scalar_into_function_local(
         &mut self,
         target: &HirExpr,
@@ -4258,10 +5034,21 @@ impl Lowerer {
         if self.known_fn_signature(target).is_none() {
             return Ok(());
         }
-        if self.known_fn_signature(value).is_some() {
+        // A named function is judged by its declared or lowered function
+        // type, as for a fn-typed argument (`global_fn_value_type`): one
+        // declared after the use is typed by its RESULT in `globals`, and
+        // one with no annotated result is judged by its body's result below.
+        let global_ty = match value.kind {
+            HirExprKind::Global(_) => self.global_fn_value_type(value),
+            _ => None,
+        };
+        if global_ty.is_some() || self.known_fn_signature(value).is_some() {
             let slot_ty = target.ty;
             let closure_sig = self.lambda_closure_signature(value, ctx);
-            let value_ty = closure_sig.unwrap_or(value.ty);
+            let value_ty = closure_sig.or(global_ty).unwrap_or(value.ty);
+            let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
+            self.check_callable_slot_evidence(slot_ty, value_ty, value, ctx)?;
+            self.reject_closure_early_return_mismatch(slot_ty, value, &format!("`{name}`"), ctx)?;
             if self.fn_types_equal(slot_ty, value_ty) {
                 return Ok(());
             }
@@ -4273,14 +5060,67 @@ impl Lowerer {
             // known to be a lambda closure: it may sit in a concretely typed
             // slot, and is bound to that signature from here on.
             let fills_open = self.fn_type_fills_open_position(slot_ty, value_ty);
+            // todo 1145: a named function with no annotated result (`fn mk(x:
+            // f64): x * 2.0`, typed `fn(f64) -> any`) is judged by the result
+            // its body produces, as when it is passed to a fn-typed parameter
+            // (`check_fn_value_call_args`). Its parameters must unify with the
+            // local's; a local whose own result is open takes it no more than
+            // any other concrete function (see above).
+            if let Some(symbol) = self.unannotated_fn_value_owner.get(&value_ty).cloned() {
+                let slot_ret = match self.module.types.get(slot_ty) {
+                    Some(HirType::Function { ret, .. }) => *ret,
+                    _ => TypeId::ANY,
+                };
+                let params_fit = !fills_open
+                    && !self.fn_position_is_open(slot_ret)
+                    && match self.open_fn_results(slot_ty, value_ty) {
+                        Some((s, v)) => self.fn_types_equal(s, v) || self.unify_fn_types(s, v).is_some(),
+                        None => false,
+                    };
+                if params_fit {
+                    if slot_ret != TypeId::VOID {
+                        let prefix = format!(
+                            "{} type mismatch: `{name}` holds a function `{}` but is assigned the function",
+                            super::error::LOWERING_TYPE_ERROR_TAG,
+                            self.signature_type_name(slot_ty)
+                        );
+                        self.judge_unannotated_fn_result(symbol, slot_ret, prefix)?;
+                    }
+                    return Ok(());
+                }
+            }
             let unifies = self.unify_fn_types(slot_ty, value_ty).is_some();
             if unifies && !fills_open && closure_sig.is_some() {
                 if let HirExprKind::Local(source) = value.kind {
-                    ctx.fn_local_resolved_sigs.insert(source, slot_ty);
+                    let origin = ctx.canonical_fn_local(source);
+                    ctx.fn_local_resolved_sigs.insert(origin, slot_ty);
                 }
                 return Ok(());
             }
-            let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
+            if !fills_open
+                && closure_sig.is_some()
+                && self.closure_result_is_tail_only(value, ctx)
+                && self.closure_literal_result_fits(slot_ty, value_ty)
+            {
+                if let HirExprKind::Local(source) = value.kind {
+                    let origin = ctx.canonical_fn_local(source);
+                    ctx.fn_local_resolved_sigs.insert(origin, slot_ty);
+                }
+                return Ok(());
+            }
+            if !fills_open
+                && closure_sig.is_some()
+                && (self.closure_literal_result_fits(slot_ty, value_ty)
+                    || self
+                        .array_elem_proof(value, ctx)
+                        .is_some_and(|proof| self.closure_open_array_result_fits(slot_ty, value_ty, &proof)))
+            {
+                if let HirExprKind::Local(source) = value.kind {
+                    let origin = ctx.canonical_fn_local(source);
+                    ctx.fn_local_resolved_sigs.insert(origin, slot_ty);
+                }
+                return Ok(());
+            }
             let advice = if unifies && fills_open {
                 format!(
                     "the unannotated lambda `{name}` was bound to keeps its open parameter and result types; \
@@ -4289,11 +5129,15 @@ impl Lowerer {
             } else {
                 "a function-valued local keeps one signature".to_string()
             };
+            let detail = self
+                .fn_signature_difference(slot_ty, value_ty)
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default();
             return Err(LowerError::Unsupported(format!(
-                "{} type mismatch: `{name}` holds a function `{}` but is assigned a function `{}`; {advice}",
+                "{} type mismatch: `{name}` holds a function `{}` but is assigned a function `{}`{detail}; {advice}",
                 super::error::LOWERING_TYPE_ERROR_TAG,
-                self.join_type_name(slot_ty),
-                self.join_type_name(value_ty)
+                self.signature_type_name(slot_ty),
+                self.signature_type_name(value_ty)
             )));
         }
         let name = ctx.locals.get(idx).map(|l| l.name.as_str()).unwrap_or("<local>");
@@ -4656,8 +5500,34 @@ impl Lowerer {
             ("to_be_less_than", Some(e)) => Pred::Cmp(BinOp::Lt, e.clone()),
             ("to_be_greater_than_or_equal" | "to_be_gte", Some(e)) => Pred::Cmp(BinOp::GtEq, e.clone()),
             ("to_be_less_than_or_equal" | "to_be_lte", Some(e)) => Pred::Cmp(BinOp::LtEq, e.clone()),
-            // `expect(x).to_be_nil` / `.to_be_none` — arg-less property form.
-            ("to_be_nil" | "to_be_none", None) => Pred::Cmp(BinOp::Eq, Expr::Nil),
+            // `expect(x).to_be_nil` — arg-less property form. The raw-nil
+            // matcher keeps its nil comparison; the `nil` here is synthesized
+            // by the compiler, never written in the spec's safe source.
+            ("to_be_nil", None) => Pred::Cmp(BinOp::Eq, Expr::Nil),
+            // `to_be_none` / `to_be_some` ask whether an Optional is present:
+            // `.is_none()` / `.is_some()`, never a nil comparison (in
+            // compiled code `None == nil` is false).
+            // Bug: doc/08_tracking/bug/seed_to_be_none_lowered_to_nil_compare_2026-12-09.md
+            // Lowered straight to the presence builtins (what `.is_some()` /
+            // `.is_none()` lower to), so a non-Optional subject asks the same
+            // question instead of tripping the Option-receiver shape check.
+            ("to_be_none" | "to_be_some", None) => {
+                let present = (method == "to_be_some") != negated;
+                let subject_hir = self.lower_expr(subject, ctx)?;
+                return Ok(Some(vec![HirStmt::Expr(HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_bdd_expect_truthy_rv".to_string(),
+                        args: vec![HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: if present { "rt_is_some" } else { "rt_is_none" }.to_string(),
+                                args: vec![subject_hir],
+                            },
+                            ty: TypeId::BOOL,
+                        }],
+                    },
+                    ty: TypeId::NIL,
+                })]));
+            }
             // `expect(xs).to_contain(y)` lowers through the builtin `contains`
             // method, which is registered for String/Array/Dict and returns
             // bool (`method_registry/builtins.rs`).
@@ -4731,6 +5601,17 @@ impl Lowerer {
             };
             let left_hir = lower_operand(self, subject)?;
             let right_hir = lower_operand(self, expected)?;
+            // Same rule as the `==` operator: `expect(opt).to_equal(bare)`
+            // is a type error, not an implicit unwrap.
+            self.reject_option_vs_bare_eq(&left_hir, &right_hir, [subject, expected], ctx)?;
+            // That bool is only a presence test against `true`/`false`
+            // (2026-11-09); `expect(x.?).to_equal(3)` gets the `.?` E1003.
+            if matches!(subject, Expr::ExistsCheck(_)) {
+                self.reject_exists_check_vs_non_bool(&right_hir)?;
+            }
+            if matches!(expected, Expr::ExistsCheck(_)) {
+                self.reject_exists_check_vs_non_bool(&left_hir)?;
+            }
             return Ok(Some(vec![HirStmt::Expr(HirExpr {
                 kind: HirExprKind::BuiltinCall {
                     name: "rt_bdd_expect_eq_rv".to_string(),
@@ -4824,9 +5705,9 @@ impl Lowerer {
                     ty: TypeId::NIL,
                 }));
 
-                // Lower body (second arg: Lambda { body: DoBlock([...]) })
-                if args.len() > 1 {
-                    self.lower_bdd_body(&args[1].value, &mut stmts, ctx)?;
+                // Group metadata may precede the trailing block.
+                if let Some(body) = args.iter().skip(1).rev().find(|a| a.name.is_none() && a.label.is_none()) {
+                    self.lower_bdd_body(&body.value, &mut stmts, ctx)?;
                 }
 
                 // Emit rt_bdd_describe_end()
@@ -4896,6 +5777,15 @@ impl Lowerer {
                     }
                 };
 
+                if simple_parser::test_analyzer::has_skip_tag(args) {
+                    return Ok(Some(vec![HirStmt::Expr(HirExpr {
+                        kind: HirExprKind::BuiltinCall {
+                            name: "rt_bdd_skip_tag_rv".to_string(),
+                            args: vec![name_hir],
+                        },
+                        ty: TypeId::NIL,
+                    })]));
+                }
                 // Emit rt_bdd_it_start_rv(name)
                 stmts.push(HirStmt::Expr(HirExpr {
                     kind: HirExprKind::BuiltinCall {
@@ -4905,9 +5795,9 @@ impl Lowerer {
                     ty: TypeId::NIL,
                 }));
 
-                // Lower body
-                if args.len() > 1 {
-                    self.lower_bdd_body(&args[1].value, &mut stmts, ctx)?;
+                // Named metadata precedes the trailing example block.
+                if let Some(body) = args.iter().skip(1).rev().find(|a| a.name.is_none() && a.label.is_none()) {
+                    self.lower_bdd_body(&body.value, &mut stmts, ctx)?;
                 }
 
                 // Emit rt_bdd_it_end(1) - passed=1, failure is detected by expect

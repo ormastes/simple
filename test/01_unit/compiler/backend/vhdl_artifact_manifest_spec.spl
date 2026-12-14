@@ -89,6 +89,7 @@ fn artifact_input(sources: [VhdlArtifactSource], ports: [VhdlArtifactPort], outp
         riscv_capability_scope: "", riscv_admitted_instruction_ids: [], riscv_capability_sha256: "",
         riscv_target_evidence_complete: false,
         hwir_aspect_lock_sha256: "", hwir_aspects: [],
+        assurance_policy: None,
         generated_items: [VhdlArtifactGeneratedItem(kind: "entity",
             name: "core32_protected_product_entry", location: artifact_location())],
         ports: ports, aop_advices_requested: 0, aop_weave_count: 0)
@@ -140,10 +141,14 @@ describe "VHDL production artifact manifest":
     it "routes every artifact writer error to CompileResult failure":
         val source = rt_file_read_text(
             "src/plugins/backend_vhdl/driver/driver_aot_vhdl_output.spl") ?? ""
-        expect(source).to_contain("if not vhdl_remove_production_artifacts(output)")
-        expect(source).to_contain("match vhdl_write_production_artifacts(output, all_vhdl, rendered)")
+        expect(source).to_contain("match vhdl_publish_catalog_artifacts_v1(artifact_input, all_vhdl)")
         expect(source).to_contain("case Err(err):")
         expect(source).to_contain("return CompileResult.CodegenError(err)")
+        val pub_source = rt_file_read_text(
+            "src/compiler/80.driver/driver_vhdl_catalog_artifact_input_v1.spl") ?? ""
+        expect(pub_source).to_contain("if not vhdl_remove_production_artifacts(output)")
+        expect(pub_source).to_contain("match vhdl_write_production_artifacts(output, vhdl, rendered)")
+        expect(pub_source).to_contain("case Err(reason): Err(reason)")
 
     it "preserves a prior Gen2 bundle until the authorized receipt write boundary":
         step("Verify: preserves a prior Gen2 bundle until the authorized receipt write boundary")
@@ -210,7 +215,7 @@ describe "VHDL production artifact manifest":
                 content_hash: artifact_sha())])).unwrap()
         expect(vhdl_validate_production_artifact_input(input).is_ok()).to_equal(true)
         val rendered = vhdl_render_production_artifacts(input, "entity rtl is\n")
-        expect(rendered.manifest).to_contain("\"hwir_aspects\":{\"lock_sha256\":\"" + artifact_sha() + "\"")
+        expect(rendered.manifest).to_contain("\"hwir_aspects\":{\"lock_sha256\":\"" + input.hwir_aspect_lock_sha256 + "\"")
         expect(rendered.manifest).to_contain("\"id\":\"debug.rvfi\",\"version\":\"1.0.0\",\"sha256\":\"" + artifact_sha() + "\"")
         input.hwir_aspects = [VhdlArtifactAspect(id: "debug.rvfi", version: "1.0.0",
             content_hash: artifact_sha()), VhdlArtifactAspect(id: "debug.rvfi",
@@ -275,10 +280,13 @@ describe "VHDL production artifact manifest":
         product.generation_route = "hwir-gen2-stateful-product-v2"
         product.hwir_module_node_id = "stateful:module"
         product.hwir_config_profile = "riscv-gen2-rv32-zca-critical"
+        product.profile = "riscv-gen2-rv32-zca-critical"
         product.riscv_isa_profile = "rv32i"
         product.riscv_compressed_decode_profile = "zca-common-critical"
         expect(vhdl_validate_production_artifact_input(product).is_err()).to_equal(true)
         product.hwir_graph_sha256 = artifact_sha()
+        product.assurance_policy = vhdl_artifact_assurance_policy_snapshot(
+            policy_for_profile_name("critical"))
         product.hwir_aspect_lock_sha256 = hwir_aspect_lock_sha256(
             HwAspectLock(entries: [])).unwrap()
         expect(vhdl_validate_production_artifact_input(product).unwrap_err()).to_equal(
@@ -400,7 +408,10 @@ describe "VHDL production artifact manifest":
             product.generation_route, entity).unwrap()
         product.riscv_capability_sha256 = vhdl_gen2_capability_sha256(
             product.riscv_admitted_instruction_ids).unwrap()
+        product.assurance_policy = vhdl_artifact_assurance_policy_snapshot(
+            policy_for_profile_name("critical"))
         product.hwir_aspect_lock_sha256 = hwir_aspect_lock_sha256(HwAspectLock(entries: [])).unwrap()
+        product.module_count = 1
         product.generated_items = [VhdlArtifactGeneratedItem(kind: "compiler_product_entity",
             name: entity, location: artifact_port_location())]
         expect(vhdl_validate_production_artifact_input(product).is_ok()).to_equal(true)
@@ -432,13 +443,16 @@ describe "VHDL production artifact manifest":
             product.generation_route, entity).unwrap()
         product.riscv_capability_sha256 = vhdl_gen2_capability_sha256(
             product.riscv_admitted_instruction_ids).unwrap()
+        product.assurance_policy = vhdl_artifact_assurance_policy_snapshot(
+            policy_for_profile_name("critical"))
         product.hwir_aspect_lock_sha256 = hwir_aspect_lock_sha256(HwAspectLock(entries: [])).unwrap()
+        product.module_count = 1
         product.generated_items = [VhdlArtifactGeneratedItem(kind: "compiler_product_entity",
             name: entity, location: artifact_port_location())]
         expect(vhdl_validate_production_artifact_input(product).is_ok()).to_equal(true)
         product.riscv_isa_profile = "rv64i"
         expect(vhdl_validate_production_artifact_input(product).unwrap_err()).to_equal(
-            "VHDL Gen2 product provenance requires the concrete critical ISA profile")
+            "VHDL Gen2 product provenance requires the concrete critical XLEN/profile closure")
 
     it "admits specialized stateful frontend manifests only with their matching decoder closure":
         step("Verify: admits specialized stateful frontend manifests only with their matching decoder closure")
@@ -465,6 +479,8 @@ describe "VHDL production artifact manifest":
             product.generation_route, entity).unwrap()
         product.riscv_capability_sha256 = vhdl_gen2_capability_sha256(
             product.riscv_admitted_instruction_ids).unwrap()
+        product.assurance_policy = vhdl_artifact_assurance_policy_snapshot(
+            policy_for_profile_name("critical"))
         product.hwir_aspect_lock_sha256 = hwir_aspect_lock_sha256(HwAspectLock(entries: [])).unwrap()
         product.module_count = 2
         product.entity_count = 2
@@ -502,6 +518,8 @@ describe "VHDL production artifact manifest":
             product.generation_route, entity).unwrap()
         product.riscv_capability_sha256 = vhdl_gen2_capability_sha256(
             product.riscv_admitted_instruction_ids).unwrap()
+        product.assurance_policy = vhdl_artifact_assurance_policy_snapshot(
+            policy_for_profile_name("critical"))
         product.hwir_aspect_lock_sha256 = hwir_aspect_lock_sha256(HwAspectLock(entries: [])).unwrap()
         product.module_count = 2
         product.entity_count = 2

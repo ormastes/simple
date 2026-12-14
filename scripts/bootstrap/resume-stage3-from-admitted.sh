@@ -711,9 +711,35 @@ bootstrap_release_resume_cleanup() {
 }
 trap bootstrap_release_resume_cleanup EXIT
 
+# The writer publishes its map before the manifest. A terminated writer may
+# therefore leave a complete map with no manifest. Identify that map by its
+# sealed vector and the current candidate before moving it into this attempt.
+prior_map="$manifest.authority-map.env"
+if [ -e "$prior_map" ] || [ -L "$prior_map" ]; then
+  [ -f "$prior_map" ] && [ ! -L "$prior_map" ] &&
+    [ -f "$candidate" ] && [ ! -L "$candidate" ] &&
+    prior_candidate_sha=$(bootstrap_stage3_hash_file "$candidate") &&
+    prior_vector_sha=$(tail -n +5 "$prior_map" | bootstrap_stage3_hash_stream) &&
+    [ "${#prior_candidate_sha}" = 64 ] && [ "${#prior_vector_sha}" = 64 ] &&
+    [ "$(bootstrap_stage3_manifest_value schema "$prior_map")" = simple-stage3-bound-artifact-authority-map-v2 ] &&
+    [ "$(bootstrap_stage3_manifest_value status "$prior_map")" = ready ] &&
+    [ "$(bootstrap_stage3_manifest_value output_display "$prior_map")" = "$candidate" ] &&
+    [ "$(bootstrap_stage3_manifest_value output_sha256 "$prior_map")" = "$prior_candidate_sha" ] &&
+    [ "$(bootstrap_stage3_manifest_value map_vector_sha256 "$prior_map")" = "$prior_vector_sha" ] ||
+    bootstrap_stage3_error "unclaimed prior Stage 3 authority map: $prior_map"
+fi
+
+bootstrap_stage3_prepare_unit_output "$candidate" "$stage3" "$archive" "${SIMPLE_LIB_UNITS_ACTIVATE:-0}" ||
+  bootstrap_stage3_error "cannot prepare Stage 3 unit output: $stage3"
+
 for old in "$candidate" "$stage3_transcript" "$stage3_log" "$stage3_status" "$stage3_sanity" "$manifest"; do
   if [ -e "$old" ]; then cp -p "$old" "$archive/$(basename "$old").before-resume"; fi
 done
+if [ -f "$prior_map" ]; then
+  [ ! -e "$archive/prior-authority-map.env" ] && [ ! -L "$archive/prior-authority-map.env" ] ||
+    bootstrap_stage3_error 'prior authority map archive destination exists'
+  mv -- "$prior_map" "$archive/prior-authority-map.env" || bootstrap_stage3_error 'cannot archive prior authority map'
+fi
 rm -f "$candidate" "$stage3_transcript" "$stage3_log" "$stage3_status" "$stage3_sanity" "$manifest"
 # Matching retries retain objects; explicit cleanup is guarded by lineage ownership.
 bootstrap_cache_new_path_validate "$stage3_cache" || bootstrap_stage3_error 'noncanonical stage3 cache selection'
@@ -1020,6 +1046,17 @@ case "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-}" in
      stage3_whole_program_env=SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 ;;
   *) echo "error: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM must be unset or exactly 1" >&2; exit 1 ;;
 esac
+# Library-unit activation opt-in (semantic_library_units.md §6): only the
+# value 1 is forwarded (as the raw value, like SIMPLE_MIR_SHARDING) to
+# lib/stage3-native-build-worker.sh, which re-validates it and puts
+# SIMPLE_LIB_UNITS_ACTIVATE=1 on its env -i child; the word is hashed into the
+# Stage 3 args receipt. Unset adds nothing.
+stage3_lib_units_env=
+case "${SIMPLE_LIB_UNITS_ACTIVATE:-}" in
+  '') ;;
+  1) stage3_lib_units_env=SIMPLE_LIB_UNITS_ACTIVATE=1 ;;
+  *) echo "error: SIMPLE_LIB_UNITS_ACTIVATE must be unset or exactly 1" >&2; exit 1 ;;
+esac
 # Per-file pipeline knob (P-F): SIMPLE_FILE_WORKERS env > config/bootstrap.sdn
 # stage3_file_workers > unset (compiler default NATIVE_PER_FILE_PIPELINE_DEFAULT_V1
 # in native_file_worker_v1.spl); bootstrap_select_stage3_file_workers in
@@ -1139,9 +1176,37 @@ elif [ "$stage3_guard_watch" = linux-proc-memavailable ]; then
   fi
   echo "Stage 3 compiler tree RSS cap: ${stage3_compiler_cap%%:*} KiB (${stage3_compiler_cap_source})"
 fi
+# Activated units need the same Stage 3 selector as the inline build. Bind
+# it to the resume receipt only for that opt-in, alongside the worker vector.
+BSTAGE3_INVOCATION_CONTRACT=resume-stage3-v1
+resume_mir_count=${stage3_mir_shard_count:-}
+if [ -n "$stage3_whole_program_env" ]; then resume_mir_count=${stage3_mir_shard_count_env#*=}; fi
+resume_shard_budget=$(bootstrap_stage3_resume_shard_budget "$root" "$stage3_threads" "$stage3_compiler_cap" "$stage3_rss_cap_mode") || exit 1
+BSTAGE3_RESUME_SOURCE_ROOTS=$(printf '%s\n' "$stage3_source_policy" | awk '$0=="--source" { getline; printf "%s%s",sep,$0; sep=":" }')
+BSTAGE3_RESUME_LIB_UNITS_ACTIVATE=${SIMPLE_LIB_UNITS_ACTIVATE:-0}
+BSTAGE3_RESUME_POLICY="resume_whole_program=${stage3_bootstrap_flag:-0}
+resume_lib_units_activate=${SIMPLE_LIB_UNITS_ACTIVATE:-0}
+resume_file_workers=${stage3_file_workers:-}
+resume_go_to_end=$stage3_go_to_end
+resume_mir_shard_count=$resume_mir_count
+resume_streaming=$stage3_streaming_surfaces
+resume_file_worker_batch=${SIMPLE_FILE_WORKER_BATCH:-}
+resume_mir_sharding=${SIMPLE_MIR_SHARDING:-}
+resume_requested_route=$stage3_requested_route
+resume_frontend_cache=$stage3_frontend_cache
+resume_mission_critical=${SIMPLE_STAGE3_MISSION_CRITICAL:-0}
+resume_reserve_bytes=${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-}
+resume_cold_init=${SIMPLE_SCV_INVENTORY_COLD_INIT:-0}
+resume_attempt_nonce=$stage3_attempt_nonce
+resume_shard_budget=$resume_shard_budget
+resume_rss_mode=$stage3_rss_cap_mode
+resume_timeout=${SIMPLE_NATIVE_FILE_TIMEOUT:-}
+resume_compiler_ceiling=${stage3_compiler_ceiling_env#*=}
+resume_diagnostics=$(printf "%s" "$stage3_diagnostic_env" | tr "\n" " ")"
 stage3_args=$(bootstrap_stage3_args_sha256 \
   "RUST_LOG=error" "LIBRARY_PATH=" "SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent" \
-  "SIMPLE_BOOTSTRAP=$stage3_bootstrap_flag" ${stage3_whole_program_env} ${stage3_per_file_env} \
+  "SIMPLE_BOOTSTRAP=$stage3_bootstrap_flag" ${stage3_whole_program_env} ${stage3_lib_units_env} ${stage3_per_file_env} \
+  ${stage3_lib_units_env:+SIMPLE_BOOTSTRAP_STAGE3=1} \
   "SIMPLE_ABI_POLICY=$resume_abi_policy" \
   "SIMPLE_ABI_ADMISSION_RECEIPT=$stage2_admission" \
   "SIMPLE_NO_DEPRECATED_WARNINGS=1" \
@@ -1187,7 +1252,7 @@ if [ "$stage3_guard_watch" = linux-proc-memavailable ] &&
     --group "$stage3_guard_unit" \
     --high "$SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB" \
     --maximum "$SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB" -- \
-    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
+    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
     "$path" "$admitted" "$platform" "$stage2_backend" "$stage3_threads" \
     "$stage3_timeout_seconds" "$stage3_cache" "$runtime" "$candidate" \
     "$progress" "$phase_profile" "$memory_snapshot" "$evidence_run_id" \
@@ -1200,7 +1265,7 @@ elif [ "$stage3_guard_watch" = linux-proc-memavailable ]; then
     --property=KillMode=control-group \
     --property="MemoryHigh=${SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB}M" \
     --property="MemoryMax=${SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB}M" \
-    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
+    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
     "$path" "$admitted" "$platform" "$stage2_backend" "$stage3_threads" \
     "$stage3_timeout_seconds" "$stage3_cache" "$runtime" "$candidate" \
     "$progress" "$phase_profile" "$memory_snapshot" "$evidence_run_id" \
@@ -1231,7 +1296,7 @@ elif case "$platform" in *-apple-darwin*) true ;; *) false ;; esac; then
     --max-rss-kib="$stage3_darwin_rss_cap_kib" \
     --interval-ms="${SIMPLE_PROCESS_TREE_RSS_INTERVAL_MS:-100}" \
     --receipt="$stage3_log.rss.env" -- \
-    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
+    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
     "$path" "$admitted" "$platform" "$stage2_backend" "$stage3_threads" \
     "$stage3_timeout_seconds" "$stage3_cache" "$runtime" "$candidate" \
     "$progress" "$phase_profile" "$memory_snapshot" "$evidence_run_id" \
@@ -1240,7 +1305,7 @@ elif case "$platform" in *-apple-darwin*) true ;; *) false ;; esac; then
     "$SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB" \
     "$resume_abi_policy" "$stage2_admission" "$resume_abi_receipt_sha" "$stage3_compiler_ceiling_env" "$stage3_compiler_cap" "$stage3_observation_budget_ms" "$stage3_lowering_lane" "$stage3_rss_cap_mode" --stage3-source-policy-v1 "$@" &
 else
-  env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
+  env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-8}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
     "$path" "$admitted" "$platform" "$stage2_backend" "$stage3_threads" \
     "$stage3_timeout_seconds" "$stage3_cache" "$runtime" "$candidate" \
     "$progress" "$phase_profile" "$memory_snapshot" "$evidence_run_id" \
@@ -1614,7 +1679,15 @@ export BSTAGE3_ROOT BSTAGE3_MANIFEST BSTAGE3_PLATFORM BSTAGE3_BACKEND BSTAGE3_MO
   BSTAGE3_STAGE2_RECEIVER_LOG BSTAGE3_STAGE2_RECEIVER_LOG_DISPLAY \
   BSTAGE3_STAGE3_SANITY BSTAGE3_LOCK BSTAGE3_RUST_LOG
 bootstrap_resume_stage=manifest-verify
-bootstrap_stage3_write_manifest
-bootstrap_stage3_verify_manifest "$manifest" "$manifest" "$root" "$candidate" \
-  "$candidate" "${manifest}.authority-map.env"
+# Only publish the admission after the complete candidate and bundle pass.
+BSTAGE3_MANIFEST="$archive/${manifest##*/}"
+bootstrap_stage3_write_manifest || exit 1
+bootstrap_stage3_verify_manifest "$BSTAGE3_MANIFEST" "$manifest" "$root" "$candidate" \
+  "$candidate" "${BSTAGE3_MANIFEST}.authority-map.env" || exit 1
+ln "${BSTAGE3_MANIFEST}.authority-map.env" "${manifest}.authority-map.env" || exit 1
+if ! ln "$BSTAGE3_MANIFEST" "$manifest"; then
+  # The lock is held and the preceding exclusive link succeeded.
+  rm -f -- "${manifest}.authority-map.env"
+  exit 1
+fi
 bootstrap_resume_verdict "ADMITTED: stage=complete exit=0 signal=none reason=manifest-verified"

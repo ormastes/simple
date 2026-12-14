@@ -455,6 +455,7 @@ void*    rt_alloc_ptrmap(int64_t size, int64_t ptrmap);
 void*    rt_struct_alloc(int64_t size);
 void*    rt_struct_alloc_typed(int64_t size, int64_t type_id);
 int8_t   rt_struct_check_type(int64_t value, int64_t expected_type_id);
+int64_t  rt_struct_type_id(int64_t value);
 int8_t   rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width);
 void*    rt_realloc(void* ptr, int64_t size);
 void     rt_free(void* ptr);
@@ -632,6 +633,10 @@ void     simple_contract_check_msg(
 int64_t  rt_string_new(const uint8_t* bytes, uint64_t len);
 int64_t  rt_cstring_to_text(const char* cstr);
 int64_t  rt_string_free(int64_t value);
+int64_t  rt_string_unscoped(int64_t value);
+int64_t  rt_object_unscoped(int64_t value);   /* Todo 1149: release token (1 unowned, -scope id, 0 never) */
+int64_t  rt_object_release_ok(int64_t token);
+int64_t  rt_string_release_fresh(int64_t value, int64_t unscoped);
 /* Interned literal boxing: same ABI as rt_string_new but caches by the
  * literal's stable rodata (ptr, len). Static literal data ONLY. */
 int64_t  rt_string_new_literal(const uint8_t* bytes, uint64_t len);
@@ -835,6 +840,7 @@ int64_t  rt_array_get_i64_raw(SplArray* array, int64_t index);
  * closure, matching the interpreter's `reduce(init, func)`. */
 int64_t  rt_array_map(SplArray* array, int64_t closure);
 int64_t  rt_array_each(SplArray* array, int64_t closure);
+int8_t   rt_seed_can_wrap_float_fold_v1(SplArray* array, int64_t init);
 int64_t  rt_array_reduce(SplArray* array, int64_t init, int64_t closure);
 /* Predicate-driven collection ops. `any`/`all` take the predicate as a REAL
  * operand -- the Rust runtime once declared them (array)-only and discarded it
@@ -944,10 +950,13 @@ int8_t   rt_typed_words_i64_set(SplArray* array, int64_t idx, int64_t value);
 void     rt_typed_words_byte_write_trap(void);
 void     rt_trap_index_oob(int64_t array, int64_t index);
 void     rt_trap_div_zero(int64_t is_modulo);
+void     rt_trap_negative_exponent(void);
 /* Packed [f64] lane (raw doubles in `data`); see runtime_native.c. */
 double   rt_typed_f64_at(SplArray* array, int64_t idx);
 int8_t   rt_typed_f64_set(SplArray* array, int64_t idx, double value);
 int8_t   rt_typed_f64_push(SplArray* array, double value);
+int8_t   rt_float_array_extend(SplArray* dst, SplArray* src, int64_t bits, int64_t word_hint);
+double   rt_float_array_numeric_input(int64_t value, int64_t bits);
 void     rt_typed_f64_store_type_trap(void);
 int64_t  rt_typed_words_u64_raw_data_at(int64_t data_ptr, int64_t idx);
 int8_t   rt_typed_words_u64_store_known_data_at(
@@ -1031,8 +1040,11 @@ int64_t  rt_enum_release_fresh(int64_t value);
 /* Free a caller-owned enum box (never its payload), session/scope-owned too;
  * refuses (0) unit singletons, interned boxes and non-enums. */
 int64_t  rt_enum_box_free(int64_t value);
+int64_t  rt_option_release_local(int64_t value);
 /* Free a compiler-proven dropped HeapFloat box; refuses (0) non-float/scoped boxes. */
 int64_t  rt_float_release_fresh(int64_t value);
+int64_t  rt_float_release_fresh_unless_returned(int64_t token, int64_t result);
+int64_t  rt_float_unscoped_token(int64_t value);
 /* Formation probe for heap-typed enum/Option payloads at fail-closed
  * handoffs: 1 for a tagged or raw/untagged class reference outside the zero
  * page. This is a FORMATION check, not liveness -- see runtime_native.c. */
@@ -1049,6 +1061,23 @@ int64_t  rt_closure_returns_native_i64_0_v1(int64_t closure);
 int64_t  rt_closure_set_capture(int64_t closure, int64_t index, int64_t value);
 int64_t  rt_closure_get_capture(int64_t closure, int64_t index);
 int64_t  rt_closure_func_ptr(int64_t closure);
+int64_t  rt_closure_set_boundary_facts(int64_t closure, int64_t facts);
+int64_t  rt_closure_release_fresh(int64_t closure);
+int64_t  rt_closure_unscoped(int64_t closure);
+int64_t  rt_closure_boundary_facts(int64_t closure);
+int64_t  rt_closure_new_text_borrow(int64_t func_ptr, int64_t capture_count, int64_t word);
+/* Seed Cranelift width adapters for the four legacy closure calls whose public
+ * C signatures differ. V1 is immutable. This table describes closure calls
+ * only; it does not admit a runtime provider or establish ownership of text. */
+typedef struct {
+    int64_t (*create)(int64_t func_ptr, uint32_t capture_count);
+    int64_t (*create_text_borrow)(int64_t func_ptr, uint32_t capture_count, int64_t word);
+    uint8_t (*set_capture)(int64_t closure, uint32_t index, int64_t value);
+    int64_t (*get_capture)(int64_t closure, uint32_t index);
+} RtSeedClosureAbiV1;
+const RtSeedClosureAbiV1* rt_seed_closure_abi_v1(void);
+
+int64_t  rt_closure_borrows_text(int64_t closure, int64_t requested);
 int64_t  rt_closure_retain(int64_t closure);
 int64_t  rt_closure_release(int64_t closure);
 int8_t   rt_enum_check_discriminant(int64_t value, int64_t expected);
@@ -1080,6 +1109,8 @@ int64_t  spl_collection_capture_abort(void);
 int64_t  rt_text_eq_any(int64_t left, int64_t right);
 int64_t  rt_slice(int64_t value, int64_t start, int64_t end, int64_t step);
 int64_t  rt_slice_text_bytes(int64_t value, int64_t start, int64_t end, int64_t step);
+int64_t  rt_string_slice_fresh(int64_t value, int64_t start, int64_t end, int64_t step);
+int64_t  rt_string_count(int64_t value, int64_t delimiter);
 int64_t  rt_string_starts_with(int64_t value, int64_t prefix);
 int64_t  rt_string_ends_with(int64_t value, int64_t suffix);
 int64_t  rt_string_find(int64_t value, int64_t needle);
@@ -1096,8 +1127,14 @@ int64_t  rt_string_join(int64_t array, int64_t separator);
 int8_t   rt_contains(int64_t collection, int64_t value);
 int64_t  rt_unwrap_or_self(int64_t value);
 int64_t  rt_option_float_bits(int64_t value);
+int64_t  rt_option_float_tagged(int64_t value);
 int64_t  rt_option_float_tag(int64_t value);
 int64_t  rt_option_float_pack(int64_t cached, int64_t tag, double value);
+int64_t  rt_float_option_release_word(int64_t value);
+int64_t  rt_box_flat_i64_option_for_any(int64_t raw);
+int64_t  rt_box_flat_bool_option_for_any(int64_t raw);
+int64_t  rt_box_flat_f64_option_for_any(int64_t raw);
+int64_t  rt_box_tagged_option_for_any(int64_t v);
 int64_t  rt_unwrap_or_value(int64_t value, int64_t default_val);
 int64_t  rt_unwrap_or_trap(int64_t value);
 
@@ -1763,6 +1800,7 @@ SplArray*   rt_process_read_stderr_bytes_v1(int64_t pid, int64_t max_bytes);
 const char* rt_process_read_stderr(int64_t pid);
 int64_t     rt_process_stderr_state_v1(int64_t pid);
 int64_t     rt_process_write_stdin_bytes_some_v1(int64_t pid, SplArray* data, int64_t offset, int64_t max_bytes);
+int64_t     rt_process_close_stdin_v1(int64_t pid);
 /* Additive v1 receipt [version=1, state=-1/0/1, actual_exit_code, native_error].
  * Query only before close; success requires drained stdout and observed/reaped
  * leader status. No status is fabricated from ECHILD or close success. */
@@ -1950,6 +1988,7 @@ int64_t  rt_bdd_executed_total(void);
 int64_t  rt_bdd_failed_total(void);
 int64_t  rt_bdd_has_failure(void);
 void     rt_bdd_note_skip(void);
+void     rt_bdd_skip_tag_rv(int64_t name_rv);
 void     rt_bdd_expect_fail(int64_t msg_ptr, int64_t msg_len);
 void     rt_bdd_fail_rv(int64_t msg_rv);
 void     rt_bdd_expect_eq_rv(int64_t actual, int64_t expected);
@@ -2098,6 +2137,7 @@ int         rt_file_clone_extents(
                     const char* destination, int64_t destination_len);
 int64_t     rt_mem_snapshot_open(const char* path, int64_t path_len);
 int         rt_mem_snapshot_append_flush(int64_t fd, const char* record, int64_t record_len);
+int         rt_mem_trace_append_bytes(int64_t fd, const uint8_t* data, int64_t len);
 int         rt_mem_snapshot_record(int64_t fd, int64_t seq,
                     const char* event, int64_t event_len,
                     const char* phase, int64_t phase_len, int64_t source_index,
@@ -2599,10 +2639,13 @@ int64_t  rt_sdl2_get_display_usable_h(int64_t index);
  * definition owns its name, but a WEAK one silently loses to the Rust strong
  * copy whenever that archive member is pulled in for any other symbol, while
  * the C allocator / string / array owners stay C (builder3, 2026-12-08: 26
- * weak C rt_* names lost; PR #15521). It is the only hosted ELF composer that
- * passes SIMPLE_RUNTIME_MEMORY_OWNER without SIMPLE_CORE_C_STANDALONE
- * (runtime_compiler.spl); Stage4, core-C, alloc-observer, dynload and the
- * cargo-built runtime_sffi_c all differ, and SimpleOS (__simpleos__) and
+ * weak C rt_* names lost; PR #15521). Among the runtime composers in
+ * runtime_compiler.spl it is the only hosted ELF one that passes
+ * SIMPLE_RUNTIME_MEMORY_OWNER without SIMPLE_CORE_C_STANDALONE; Stage4,
+ * core-C, alloc-observer, dynload and the cargo-built runtime_sffi_c all
+ * differ. Some C-only check scripts under scripts/check/ also pass that pair,
+ * so they get strong definitions too; they link no Rust peer, and a strong
+ * definition is harmless there. SimpleOS (__simpleos__) and
  * non-hosted builds keep their pure-Simple owners. Mach-O/COFF are not ELF:
  * they cede strong C names from the Rust archive at link time instead.
  * SPL_RUST_PEER_WEAK: weak everywhere it was weak before, strong in exactly

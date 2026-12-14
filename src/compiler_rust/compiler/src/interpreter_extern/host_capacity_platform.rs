@@ -84,7 +84,57 @@ mod windows {
 #[cfg(windows)]
 pub use windows::{memory_headroom, commit_headroom, disk_headroom};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod macos {
+    pub fn memory_headroom() -> i64 {
+        let mut total_mem: u64 = 0;
+        let mut total_len: libc::size_t = std::mem::size_of::<u64>();
+        let name = c"hw.memsize";
+        let sysctl_ok = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                &mut total_mem as *mut u64 as *mut libc::c_void,
+                &mut total_len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0
+            && total_len == std::mem::size_of::<u64>()
+            && total_mem > 0;
+
+        let host = unsafe { libc::mach_host_self() };
+        let mut vmstat: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        let stat_kr = unsafe {
+            libc::host_statistics64(
+                host,
+                libc::HOST_VM_INFO64,
+                &mut vmstat as *mut libc::vm_statistics64 as libc::host_info64_t,
+                &mut count,
+            )
+        };
+        let page_size = unsafe { libc::vm_page_size } as u64;
+        if stat_kr != libc::KERN_SUCCESS || page_size == 0 {
+            return 0;
+        }
+        let avail_pages = (vmstat.free_count as u64)
+            .saturating_add(vmstat.inactive_count as u64)
+            .saturating_add(vmstat.speculative_count as u64)
+            .saturating_add(vmstat.purgeable_count as u64);
+        let Some(mut headroom) = avail_pages.checked_mul(page_size) else {
+            return 0;
+        };
+        if sysctl_ok && headroom > total_mem {
+            headroom = total_mem;
+        }
+        i64::try_from(headroom).unwrap_or(0)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos::memory_headroom;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn memory_headroom() -> i64 {
     0
 }
@@ -154,7 +204,13 @@ mod tests {
         assert!(available > 0);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_memory_headroom_reports_real_capacity() {
+        assert!(memory_headroom() > 0);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
     fn unsupported_platform_returns_unavailable() {
         assert_eq!(memory_headroom(), 0);

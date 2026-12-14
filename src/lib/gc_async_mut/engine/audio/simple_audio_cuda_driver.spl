@@ -1,8 +1,20 @@
 """Pure-Simple owner for the narrow hosted CUDA audio SFFI boundary."""
 
 use std.sffi.dynamic.{DynLib}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free, rt_ptr_write_u8}
 
-extern fn rt_string_data(value: text) -> i64
+fn _alloc_cstr(value: text) -> i64:
+    val bytes = value.bytes()
+    val n = bytes.len().to_i64()
+    val ptr = rt_alloc(n + 1)
+    if ptr == 0:
+        return 0
+    var i: i64 = 0
+    while i < n:
+        rt_ptr_write_u8(ptr, i, bytes[i] as i64)
+        i = i + 1
+    rt_ptr_write_u8(ptr, n, 0)
+    ptr
 
 class SimpleAudioCudaDriver:
     lib: DynLib?
@@ -19,7 +31,10 @@ class SimpleAudioCudaDriver:
 
     me load(ptx: text) -> bool:
         if not self.available(): return false
-        self.module = self.lib.call2("simple_audio_cuda_module_load", self.handle, rt_string_data(ptx))
+        val cstr = _alloc_cstr(ptx)
+        if cstr == 0: return false
+        self.module = self.lib.call2("simple_audio_cuda_module_load", self.handle, cstr)
+        rt_free(cstr)
         self.module > 0
 
     fn alloc(size: i64) -> i64:
@@ -38,7 +53,11 @@ class SimpleAudioCudaDriver:
 
     fn launch(name: text, grid_x: i64, block_x: i64, args: i64) -> bool:
         if not self.available() or self.module <= 0: return false
-        self.lib.call_n("simple_audio_cuda_launch", [self.handle, self.module, rt_string_data(name), grid_x, block_x, args]) == 0
+        val cstr = _alloc_cstr(name)
+        if cstr == 0: return false
+        val rc = self.lib.call_n("simple_audio_cuda_launch", [self.handle, self.module, cstr, grid_x, block_x, args])
+        rt_free(cstr)
+        rc == 0
 
     fn sync() -> bool:
         self.available() and self.lib.call1("simple_audio_cuda_sync", self.handle) == 0

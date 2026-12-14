@@ -10,7 +10,7 @@ use std.editor.services.md_diagnostics.*
 use std.editor.services.md_diagnostics.{md_diagnose}
 use std.editor.services.file_watcher.*
 use std.editor.services.command_palette.*
-use std.editor.services.diagnostics.{diagnostics_store_with_publish}
+use std.editor.services.diagnostics.{diagnostics_store_with_publish, ProblemNavState, problem_nav_new}
 use std.editor.services.debug_session_registry.{
     editor_debug_first_session, editor_debug_session_id,
     editor_debug_launch_config_debug_type, editor_debug_launch_config_name,
@@ -67,6 +67,7 @@ use std.io_runtime.{file_exists, time_now_monotonic_ms}
 extern fn rt_file_read_text(path: text) -> text?
 use std.io_runtime.{read_file_text}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write_existing_parent}
+use std.nogc_sync_mut.io.process_ops.{OwnedProcessLease}
 @unsafe(reason: "Editor Controller; contract: the result array, empty when the operation failed", capabilities: [ffi])
 extern fn rt_file_read_bytes(path: text) -> [u8]?
 use std.io_runtime.{file_write_bytes}
@@ -90,6 +91,20 @@ class EditorController:
     extension_host: ExtensionHost
     diagnostic_store: DiagnosticStore
     diagnostics_panel: DiagnosticsPanel
+    problem_nav: ProblemNavState
+    # `:build` command: argv list (never a shell string) and its deadline.
+    build_argv: [text]
+    build_timeout_ms: i64
+    # Directory the build runs in ("" = workspace root found from the active
+    # file, else the cwd). The running build: its owned process lease (None
+    # when idle), the root it runs in, and the output drained so far.
+    build_root: text
+    build_lease: OwnedProcessLease?
+    build_run_root: text
+    build_out: [u8]
+    build_err: [u8]
+    # Cancelled builds not yet reaped; each editor tick reaps them.
+    build_stopping: [OwnedProcessLease]
     diagnostics_view_mode: text
     diagnostics_view_payload: text
     file_watcher: FileWatcher
@@ -166,6 +181,15 @@ impl EditorController:
             extension_host: host,
             diagnostic_store: DiagnosticStore.new(),
             diagnostics_panel: diagnostics_panel_new(),
+            problem_nav: problem_nav_new([]),
+            build_argv: ["bin/simple", "check"],
+            build_timeout_ms: 300000,
+            build_root: "",
+            build_lease: None,
+            build_run_root: "",
+            build_out: [],
+            build_err: [],
+            build_stopping: [],
             diagnostics_view_mode: "all",
             diagnostics_view_payload: "",
             file_watcher: FileWatcher.new(),
@@ -249,6 +273,8 @@ impl EditorController:
             return me._request_completion_action()
         if key_text.len() == 1 and key_text.char_at(0) == "K":
             return me._request_hover_action()
+        if key_text == "F8":
+            return ctrl_next_problem(me)
         if key_text.len() == 3 and key_text.starts_with("F12"):
             return me._request_definition_action()
         if key_text.len() == 15 and key_text.starts_with("Shift+Alt+Right"):
@@ -387,6 +413,12 @@ impl EditorController:
     me _execute_palette_command(command_name: text, command_payload: text) -> EditorAction:
         if command_name == "markdown.toggle_bold":
             return me._markdown_toggle_bold()
+        if command_name == "next-problem":
+            return ctrl_next_problem(me)
+        if command_name == "build":
+            return ctrl_run_build(me)
+        if command_name == "build-cancel":
+            return ctrl_cancel_build(me)
         if command_name == "problems":
             return me._show_diagnostics_panel()
         if command_name == "diagnostics-filter":
@@ -1288,6 +1320,14 @@ impl EditorController:
         me.status_msg = "no debug messages"
         EditorAction(redraw: false, quit: false, status_msg: me.status_msg)
 
+    # Event-loop tick for a running `:build` (never blocks; idle = no redraw).
+    me _poll_build() -> EditorAction:
+        ctrl_poll_build(me)
+
+    # Editor exit hook: kill and reap any build (see ctrl_shutdown_build).
+    me _shutdown_build() -> bool:
+        ctrl_shutdown_build(me)
+
     me _poll_debug_dap_client() -> EditorAction:
         var messages: [EditorDebugDapInboundMessage] = []
         if me.debug_dap_client.running:
@@ -1768,7 +1808,7 @@ impl EditorController:
                     allowed_match = true
             if not allowed_match:
                 diags.push(EditorDiagnostic(path: doc.path(), line: line_index, col: 0, end_line: line_index, end_col: lines[line_index].len(), severity: "warning", message: "Invalid frontmatter value for " + schema_key + ": " + value, source: "markdown-properties"))
-        me.diagnostic_store.set_diagnostics(doc.path(), diags)
+        me.diagnostic_store.set_source_diagnostics(doc.path(), "markdown-properties", diags)
         me.diagnostics_panel = diagnostics_panel_from_store(me.diagnostic_store)
         me._show_right_dock("problems")
         me.status_msg = "property diagnostics: " + diags.len().to_text()
@@ -1822,95 +1862,23 @@ impl EditorController:
             me.lsp_result_panel = lsp_result_panel_pending(kind, response.id)
             return
         if response.ok and response.result_json == "" and _editor_lsp_kind_has_panel(kind):
+            val title = lsp_result_title(kind)
+            if (kind == "call-hierarchy" or kind == "call-hierarchy-incoming" or kind == "call-hierarchy-outgoing") and me.lsp_result_panel.title == title and not me.lsp_result_panel.pending:
+                me.lsp_call_hierarchy_state = lsp_result_panel_call_state(me.lsp_result_panel)
+                me.lsp_call_hierarchy_state_title = title
             me.lsp_result_panel = lsp_result_panel_pending(kind, response.id)
             return
         var panel = lsp_result_panel_from_response(kind, response)
         if kind == "call-hierarchy" or kind == "call-hierarchy-incoming" or kind == "call-hierarchy-outgoing":
             val title = lsp_result_title(kind)
-            if panel.pending:
-                if me.lsp_result_panel.title == title:
-                    me.lsp_call_hierarchy_state = lsp_result_panel_call_state(me.lsp_result_panel)
-                    me.lsp_call_hierarchy_state_title = title
-            else:
-                if me.lsp_result_panel.title == title and me.lsp_call_hierarchy_state_title == title:
-                    panel = lsp_result_panel_restore_call_state(panel, me.lsp_call_hierarchy_state)
-                if (kind == "call-hierarchy-incoming" or kind == "call-hierarchy-outgoing") and me.lsp_call_hierarchy_merge_index >= 0 and me.lsp_call_hierarchy_merge_panel.title == "Call Hierarchy":
-                    val merge_panel = me.lsp_call_hierarchy_merge_panel
-                    val merge_index = me.lsp_call_hierarchy_merge_index
-                    if merge_index >= 0 and merge_index < merge_panel.rows.len():
-                        var merged_rows: [LspResultRow] = []
-                        var merge_row_index = 0
-                        while merge_row_index < merge_panel.rows.len():
-                            val parent = merge_panel.rows[merge_row_index]
-                            if merge_row_index == merge_index:
-                                merged_rows.push(LspResultRow(
-                                    icon: parent.icon,
-                                    label: parent.label,
-                                    detail: parent.detail,
-                                    path: parent.path,
-                                    line: parent.line,
-                                    col: parent.col,
-                                    command_name: parent.command_name,
-                                    command_payload: parent.command_payload,
-                                    depth: parent.depth,
-                                    expanded: true
-                                ))
-                                var child_index = 0
-                                while child_index < panel.rows.len():
-                                    val child = panel.rows[child_index]
-                                    merged_rows.push(LspResultRow(
-                                        icon: child.icon,
-                                        label: child.label,
-                                        detail: child.detail,
-                                        path: child.path,
-                                        line: child.line,
-                                        col: child.col,
-                                        command_name: child.command_name,
-                                        command_payload: child.command_payload,
-                                        depth: parent.depth + 1,
-                                        expanded: if child.icon == "call" then true else: child.expanded
-                                    ))
-                                    child_index = child_index + 1
-                            else:
-                                merged_rows.push(parent)
-                            merge_row_index = merge_row_index + 1
-                        panel = LspResultPanel(
-                            title: merge_panel.title,
-                            rows: merged_rows,
-                            selected: merge_panel.selected,
-                            scroll_offset: merge_panel.scroll_offset,
-                            visible: merge_panel.visible,
-                            pending: false,
-                            request_id: response.id
-                        )
-                    me.lsp_call_hierarchy_merge_index = -1
-                    me.lsp_call_hierarchy_merge_panel = lsp_result_panel_new("")
-                    me.lsp_call_hierarchy_state = lsp_result_panel_call_state(panel)
-                    me.lsp_call_hierarchy_state_title = panel.title
-                elif kind == "call-hierarchy-incoming" or kind == "call-hierarchy-outgoing":
-                    var expanded_rows: [LspResultRow] = []
-                    for row in panel.rows:
-                        expanded_rows.push(LspResultRow(
-                            icon: row.icon,
-                            label: row.label,
-                            detail: row.detail,
-                            path: row.path,
-                            line: row.line,
-                            col: row.col,
-                            command_name: row.command_name,
-                            command_payload: row.command_payload,
-                            depth: row.depth,
-                            expanded: if row.icon == "call" then true else: row.expanded
-                        ))
-                    panel = LspResultPanel(
-                        title: panel.title,
-                        rows: expanded_rows,
-                        selected: panel.selected,
-                        scroll_offset: panel.scroll_offset,
-                        visible: panel.visible,
-                        pending: panel.pending,
-                        request_id: panel.request_id
-                    )
+            if me.lsp_result_panel.title == title and me.lsp_call_hierarchy_state_title == title:
+                panel = lsp_result_panel_restore_call_state(panel, me.lsp_call_hierarchy_state)
+            if (kind == "call-hierarchy-incoming" or kind == "call-hierarchy-outgoing") and me.lsp_call_hierarchy_merge_index >= 0 and me.lsp_call_hierarchy_merge_panel.title == "Call Hierarchy":
+                panel = lsp_result_panel_with_call_children(me.lsp_call_hierarchy_merge_panel, me.lsp_call_hierarchy_merge_index, panel)
+                me.lsp_call_hierarchy_merge_index = -1
+                me.lsp_call_hierarchy_merge_panel = lsp_result_panel_new("")
+            me.lsp_call_hierarchy_state = lsp_result_panel_call_state(panel)
+            me.lsp_call_hierarchy_state_title = panel.title
         me.lsp_result_panel = panel
 
     me _request_active_lsp_action(kind: text) -> EditorAction:
@@ -2916,7 +2884,7 @@ impl EditorController:
         buffer.clear_semantic_tokens()
         buffer.clear_code_lenses()
         me.session.update_active_buffer(buffer)
-        me.diagnostic_store.clear_live_diagnostics(doc.path())
+        me.diagnostic_store.note_edit(doc.path(), content)
         if me.session.dock_layout.active_right_panel() == "problems":
             me._refresh_diagnostics_panel_view()
         if doc.language_id == "markdown" and me.md_lsp_state.running:

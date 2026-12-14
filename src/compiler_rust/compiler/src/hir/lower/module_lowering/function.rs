@@ -32,6 +32,44 @@ fn extract_string_lit_expr(expr: &ast::Expr) -> Option<String> {
     }
 }
 
+/// Link target named by an `@extern(...)` attribute: `@extern("runtime", "sym")`
+/// or `@extern(name: "sym")` (ABI kind absent or runtime/c/C). Shared by the
+/// bodied stub form (`FunctionDef`) and the body-less declaration form
+/// (`ExternDef`, todo 1128 part 2). `None` for a plain `@extern`, a non-runtime
+/// ABI kind such as `"bare"`/`"browser"`, or a non-literal target.
+pub(crate) fn extern_attribute_link_target(attributes: &[ast::Attribute]) -> Option<String> {
+    // `extern` is a known attribute name, so source `@extern(...)` is parsed
+    // through `parse_at_as_attribute` into the item attributes, never decorators
+    // (todo 1128): positional args are flat exprs, and `name: "sym"` lands in
+    // `named_args` with only an Identifier placeholder in `args`.
+    for attr in attributes.iter().filter(|a| a.name == "extern") {
+        // Same acceptance as the decorator path: a leading ABI kind other than
+        // runtime/c/C (e.g. "bare", "browser") is not a runtime binding, even
+        // with `name:`. A bare `name:` placeholder Identifier yields None.
+        let kind = attr.args.as_deref().and_then(|a| a.first()).and_then(extract_string_lit_expr);
+        if !matches!(kind.as_deref(), None | Some("runtime" | "c" | "C")) {
+            continue;
+        }
+        if let Some(target) = attr
+            .named_args
+            .iter()
+            .flatten()
+            .find(|(k, _)| k == "name")
+            .and_then(|(_, v)| extract_string_lit_expr(v))
+        {
+            return Some(target);
+        }
+        if let Some([kind, target, ..]) = attr.args.as_deref() {
+            if matches!(extract_string_lit_expr(kind).as_deref(), Some("runtime" | "c" | "C")) {
+                if let Some(target) = extract_string_lit_expr(target) {
+                    return Some(target);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn ast_extern_runtime_target(f: &ast::FunctionDef) -> Option<String> {
     for dec in &f.decorators {
         if let ast::Expr::Identifier(name) = &dec.name {
@@ -54,6 +92,12 @@ pub(crate) fn ast_extern_runtime_target(f: &ast::FunctionDef) -> Option<String> 
                 }
             }
         }
+    }
+    // `extern` is a known attribute name, so source `@extern(...)` is parsed
+    // through `parse_at_as_attribute` into `f.attributes`, never `f.decorators`
+    // (todo 1128).
+    if let Some(target) = extern_attribute_link_target(&f.attributes) {
+        return Some(target);
     }
     None
 }
@@ -113,6 +157,9 @@ fn collect_fn_abi_attributes(f: &ast::FunctionDef, attributes: &mut Vec<String>)
                 }
             }
             AstFnAbiOverride::ExternRuntime(sym) => {
+                if !f.body.statements.is_empty() {
+                    attributes.push("extern_runtime_bodied".to_string());
+                }
                 let entry = format!("extern_runtime_name={sym}");
                 if !attributes.contains(&entry) {
                     attributes.push(entry);
@@ -589,6 +636,10 @@ impl Lowerer {
     /// literal holding one. An optional value (`[u8]?` in either spelling)
     /// is looked at through its payload. A flat literal is not: its
     /// elements take the slot's type.
+    pub(crate) fn array_argument_needs_slot_check(&self, value: &HirExpr) -> bool {
+        matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }) || self.is_u8_array_value(value)
+    }
+
     pub(crate) fn is_u8_array_value(&self, value: &HirExpr) -> bool {
         if is_numeric_type(value.ty) || value.ty == TypeId::ANY {
             return false;
@@ -605,18 +656,32 @@ impl Lowerer {
     /// a slot known only from its AST spelling (a callee declared later in the
     /// file, a method or trait row).
     pub(crate) fn reject_u8_array_into(&self, want: &WordArraySlot, value: &HirExpr, slot: &str) -> LowerResult<()> {
-        if want.depth == 0 || want.leaf == TypeId::U8 || !is_numeric_type(want.leaf) {
+        if want.depth == 0 || !is_numeric_type(want.leaf) {
             return Ok(());
         }
-        if let HirExprKind::Array(items) = &value.kind {
-            // A literal's scalar elements take the slot's type; its rows do not.
+        let narrow = matches!(want.leaf, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32);
+        // The literal's scalar elements take the slot's type. Nested arrays
+        // must also retain the declared element representation.
+        let check_element = |item: &HirExpr| {
             if want.depth > 1 {
                 let row = WordArraySlot { name: String::new(), depth: want.depth - 1, leaf: want.leaf };
-                for item in items {
-                    self.reject_u8_array_into(&row, item, slot)?;
-                }
+                self.reject_u8_array_into(&row, item, slot)
+            } else {
+                self.reject_out_of_range_literal(want.leaf, item, slot)
             }
-            return Ok(());
+        };
+        match &value.kind {
+            HirExprKind::Array(items) => {
+                if narrow || want.depth > 1 {
+                    for item in items {
+                        check_element(item)?;
+                    }
+                }
+                return Ok(());
+            }
+            HirExprKind::ArrayRepeat { value, .. } => return check_element(value),
+            _ if want.leaf == TypeId::U8 => return Ok(()),
+            _ => {}
         }
         let value_ty = self.option_payload(value.ty).unwrap_or(value.ty);
         if self.array_shape(value_ty) != (want.depth, TypeId::U8) {
@@ -738,7 +803,7 @@ impl Lowerer {
     }
 
     /// Payload of a `T?` (shared-pointer form) or an `Option<T>` enum.
-    fn option_payload(&self, ty: TypeId) -> Option<TypeId> {
+    pub(in crate::hir::lower) fn option_payload(&self, ty: TypeId) -> Option<TypeId> {
         if let Some(inner) = self.module.types.optional_inner(ty) {
             return Some(inner);
         }
@@ -748,7 +813,7 @@ impl Lowerer {
         }
     }
 
-    fn scalar_type_name(&self, ty: TypeId) -> String {
+    pub(in crate::hir::lower) fn scalar_type_name(&self, ty: TypeId) -> String {
         match self.module.types.get(ty) {
             _ if ty == TypeId::ANY => "any".to_string(),
             Some(HirType::Bool) => "bool".to_string(),
@@ -823,19 +888,21 @@ impl Lowerer {
         Err(LowerError::TypeMismatch { expected, found })
     }
 
-    fn validate_implicit_return_type(&self, body: &[HirStmt], expected: TypeId) -> LowerResult<()> {
+    fn validate_implicit_return_type(&self, body: &[HirStmt], expected: TypeId, ctx: &FunctionContext) -> LowerResult<()> {
         match body.last() {
             Some(HirStmt::Expr(expr)) => {
                 self.reject_array_element_mismatch(expected, expr, "the return value")?;
-                self.validate_declared_return_type(expected, expr.ty)
+                self.reject_closure_early_return_mismatch(expected, expr, "the return value", ctx)?;
+                self.validate_declared_return_type(expected, expr.ty)?;
+                self.reject_out_of_range_return_literal(expected, expr)
             }
             Some(HirStmt::If {
                 then_block,
                 else_block: Some(else_block),
                 ..
             }) => {
-                self.validate_implicit_return_type(then_block, expected)?;
-                self.validate_implicit_return_type(else_block, expected)
+                self.validate_implicit_return_type(then_block, expected, ctx)?;
+                self.validate_implicit_return_type(else_block, expected, ctx)
             }
             _ => Ok(()),
         }
@@ -1630,6 +1697,7 @@ impl Lowerer {
         // `Expr::Identifier` has no span, so the enclosing function's
         // declaration line is the tightest source location available.
         self.current_function_line = Some(f.span.line);
+        self.current_stmt_line = Some(f.span.line);
         let previous_guessed_float = self.guessed_float_in_function.replace(false);
         self.lifetime_context.set_function(&func_name);
 
@@ -1808,7 +1876,39 @@ impl Lowerer {
                 self.value_tail_match = Some(tail as *const ast::Node as usize);
             }
         }
+        // A bare name that is the implicit return value of a function whose
+        // declared return is a narrowable payload type (struct, tuple, or a
+        // non-Option enum — the same kinds `narrow_optional_local` narrows to) is a slot
+        // write, not an Option use: a presence guard still narrows it and the
+        // tail returns the payload. Any other return type (scalars included)
+        // keeps the Option view, so `validate_declared_return_type` still
+        // rejects e.g. a guarded `P?` returned through `-> i64` (E1003).
+        let mut tail_value_names = std::collections::HashSet::new();
+        if declared_return_type.is_some_and(|ty| {
+            !self.is_optional_source_type(ty)
+                && match self.module.types.get(ty) {
+                    Some(HirType::Struct { .. } | HirType::Tuple(_)) => true,
+                    Some(HirType::Enum { name, .. }) => name != "Option",
+                    _ => false,
+                }
+        }) {
+            super::super::stmt_lowering::collect_tail_value_names(&effective_body.statements, &mut tail_value_names);
+        }
+        let saved_tail_value_names = std::mem::replace(&mut self.fn_tail_value_names, tail_value_names);
+        // `-> T` with `T` a generic parameter: see `reject_generic_option_return`.
+        let generic_return_tails = match f.return_type.as_ref() {
+            Some(ast::Type::Simple(name)) if active_generics.contains(name) => {
+                let mut tails = std::collections::HashSet::new();
+                super::super::stmt_lowering::collect_tail_value_exprs(&effective_body.statements, &mut tails);
+                Some(tails)
+            }
+            _ => None,
+        };
+        let saved_generic_return_tails = std::mem::replace(&mut self.fn_generic_return_tails, generic_return_tails);
+        self.infer_open_lambda_locals(effective_body, declared_return_type, params_len, &mut ctx);
         let lowered_body = self.lower_block(effective_body, &mut ctx);
+        self.fn_generic_return_tails = saved_generic_return_tails;
+        self.fn_tail_value_names = saved_tail_value_names;
         self.value_tail_match = saved_value_tail_match;
         let mut body = match lowered_body {
             Ok(body) => body,
@@ -1834,6 +1934,21 @@ impl Lowerer {
         self.method_return_types.insert(func_name.clone(), return_type);
         if let Some(verdict) = self.unannotated_return_fns.get_mut(&func_name) {
             *verdict = Some(return_type != TypeId::VOID && !Self::body_ends_in_unit(&body));
+        }
+        if declared_return_type.is_none() {
+            // Keyed by the emitted symbol (`K.h` for a method); the bare name
+            // only for a free, non-flatten-owned function, which is what
+            // `declared_function_value_types` keys. A same-named method must
+            // not replace a free function's result.
+            let result = self.unannotated_body_result(&body, &ctx);
+            let emitted = match owner_type {
+                Some(_) => func_name.clone(),
+                None => self.flatten_emitted_symbol(fn_flatten_owner.as_deref(), &f.name),
+            };
+            if owner_type.is_none() && fn_flatten_owner.is_none() && emitted != f.name {
+                self.unannotated_fn_results.insert(f.name.clone(), result.clone());
+            }
+            self.unannotated_fn_results.insert(emitted, result);
         }
 
         // Implicit-return counterpart of the `Node::Return` bool coercion in
@@ -1861,7 +1976,7 @@ impl Lowerer {
             Lowerer::coerce_exists_tail_in_place(&mut body);
         }
         if declared_return_type.is_some() {
-            if let Err(error) = self.validate_implicit_return_type(&body, return_type) {
+            if let Err(error) = self.validate_implicit_return_type(&body, return_type, &ctx) {
                 // The HIR tail carries no span: point at the function instead.
                 // Name the DEFINING module, not the entry file, when the
                 // function reached this unit through import flattening.

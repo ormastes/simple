@@ -5,8 +5,11 @@ use std.nogc_sync_mut.sffi.collection_capture.{
 }
 use app.optimize.sprof_collection_profile.{
     sprof_source_module_identity_from_text, sprof_serialize_collection_profile,
-    sprof_load_collection_profile_text, sprof_merge_collection_profile_text,
-    sprof_load_collection_profile_file, sprof_build_collection_set_index
+    sprof_load_collection_profile_text, sprof_load_collection_profile_file,
+    sprof_build_collection_set_index
+}
+use app.optimize.sprof_collection_publication.{
+    sprof_publication_new_cohort, sprof_publication_publish
 }
 use std.nogc_sync_mut.src.collections.adaptive_text_set.{AdaptiveSetWorkloadProfile}
 use compiler.frontend.core.collection_feedback.{
@@ -14,7 +17,7 @@ use compiler.frontend.core.collection_feedback.{
     parser_collection_feedback_active
 }
 use compiler.driver.driver_api_interpret.{interpret_file_with_options}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_atomic_write, file_read}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_identity_same}
 use app.io._CliCommands.run_commands.{cli_report_interpret_result}
 use app.io.cli_ops.{_cli_eprint, cli_execution_intent_rejected_v1}
@@ -50,7 +53,7 @@ fn collection_run_options(args: [text]) -> CollectionRunOptions:
                     value = args[i]
                 elif arg.starts_with("{candidate}="):
                     name = candidate
-                    value = arg.substring(candidate.len() + 1)
+                    value = arg.substring(candidate.byte_len() + 1)
         if name != "":
             if value == "":
                 result.error = "missing value for {name}"
@@ -114,11 +117,19 @@ fn collection_run_publish(options: CollectionRunOptions, module_identity: text, 
     for sample in loaded.metrics:
         if sample.metric.target_profile_id != options.target:
             return false
-    if options.append and file_exists(options.output):
-        body = sprof_merge_collection_profile_text(file_read(options.output), body, module_identity, options.workload)
-        if body == "":
-            return false
-    file_atomic_write(options.output, body)
+    # One cohort identity per run: a retry after a lost publication race
+    # re-merges against the new head but can never land this capture twice.
+    val cohort = sprof_publication_new_cohort()
+    if cohort == "":
+        return false
+    val published = sprof_publication_publish(
+        options.output, module_identity, options.workload, cohort, body, options.append, 16)
+    if published.status != "published":
+        _cli_eprint("Error: collection profile publication {published.status}: {published.reason}")
+        return false
+    if published.reason != "":
+        _cli_eprint("Warning: collection profile committed, {published.reason}")
+    true
 
 fn collection_run_finish(options: CollectionRunOptions, module_identity: text, exit_code: i64) -> i64:
     if exit_code != 0:

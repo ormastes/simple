@@ -1,0 +1,277 @@
+# reason: interface CLI entrypoint exposes exit code and bounded scan/check/sync summaries
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+# Standalone `simple_interface` CLI (`app-tools`): scan, check, sync, generate,
+# explain, help, config-help, and config-explain over CID + CLI/UI/Config SDN.
+
+use std.sffi.cli_args.{cli_get_args}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.structural.cid_types_v1.{CidBundleV1, cid_find_concept_v1, cid_concept_kind_name_v1}
+use std.common.structural.cid_sdn_codec_v1.{
+    cid_decode_bundle_sdn_v1, cid_validate_bundle_v1, cid_encode_summary_sdn_v1
+}
+use std.common.structural.cid_sync_v1.{
+    CidSyncDirectionV1, cid_plan_sync_v1, cid_encode_sync_plan_sdn_v1
+}
+use std.common.structural.cid_config_runtime_v1.{
+    CidConfigGroupRuntimeV1, ConfigAuthorityLockV1, ConfigLayerInputV1,
+    ConfigPrecedenceLayerV1
+}
+use std.common.structural.cid_help_catalog_v1.{
+    HelpScenarioEntryV1, CidVerificationReceiptV1,
+    cid_bundle_digest_v1, cid_build_help_catalog_v1,
+    help_render_cli_short_v1, help_render_f1_context_v1,
+    help_render_config_schema_help_v1, help_render_catalog_sdn_v1,
+    help_catalog_search_v1
+}
+use std.common.structural.cid_trace_verify_v1.{
+    cid_evaluate_traceability_v1, cid_encode_trace_report_sdn_v1
+}
+
+fn _usage() -> text:
+    "Usage: simple_interface <scan|check|sync|generate|explain|help|config-help|config-explain> --app <dir> [options]"
+
+fn _flag_val(args: [text], name: text, fallback: text) -> text:
+    val prefix = "--" + name + "="
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a.starts_with(prefix):
+            return a.slice(prefix.byte_len(), a.byte_len())
+        if a == "--" + name and i + 1 < args.len():
+            return args[i + 1]
+        i = i + 1
+    fallback
+
+fn _has_flag(args: [text], name: text) -> bool:
+    for a in args:
+        if a == "--" + name:
+            return true
+    false
+
+fn _read_if_present(path: text) -> text:
+    if not file_exists(path):
+        return ""
+    file_read(path)
+
+fn _pilot_dir(app_name: text) -> text:
+    if app_name.contains("/"):
+        return app_name
+    "config/interface/pilots/" + app_name
+
+fn _load_app_files(dir: text) -> Result<(CidBundleV1, Dict<text, text>), text>:
+    val cid_path = dir + "/app.interface.sdn"
+    if not file_exists(cid_path):
+        return Err("INTERFACE_CID_NOT_FOUND:" + cid_path)
+    val cid_s = file_read(cid_path)
+    val cli_s = _read_if_present(dir + "/cli.interface.sdn")
+    val ui_s = _read_if_present(dir + "/ui.interface.sdn")
+    val cfg_s = _read_if_present(dir + "/config.schema.sdn")
+    val bundle = cid_decode_bundle_sdn_v1(cid_s, cli_s, ui_s, cfg_s)?
+    var hashes: Dict<text, text> = {}
+    hashes["cid"] = sha256_text(cid_s)
+    if cli_s != "": hashes["cli"] = sha256_text(cli_s)
+    if ui_s != "": hashes["ui"] = sha256_text(ui_s)
+    if cfg_s != "": hashes["config"] = sha256_text(cfg_s)
+    Ok((bundle, hashes))
+
+fn _pilot_scenarios(bundle: CidBundleV1) -> [HelpScenarioEntryV1]:
+    val contract_sha = cid_bundle_digest_v1(bundle)
+    var out: [HelpScenarioEntryV1] = []
+    for cli in bundle.cli.items:
+        val tid = if cli.help_spec != "": cli.help_spec else: "help.cli." + cli.id
+        out.push(HelpScenarioEntryV1(
+            topic_id: tid,
+            interface_id: cli.id,
+            targets: ["cli"],
+            req_ids: ["REQ-CID-014"],
+            manual_section: bundle.cid.namespace,
+            title: "CLI binding " + cli.id,
+            steps: ["Run CLI with " + cli.spellings.join(" / ")],
+            captures: ["exec"],
+            public_example: true,
+            spec_path: "test/03_system/app/interface/feature/conceptual_interface_sspec_verification_e2e_spec.spl",
+            spec_sha256: contract_sha
+        ))
+    for ui in bundle.ui.items:
+        val tid = if ui.help_spec != "": ui.help_spec else: "help.ui." + ui.id
+        out.push(HelpScenarioEntryV1(
+            topic_id: tid,
+            interface_id: ui.id,
+            targets: ["gui", "tui"],
+            req_ids: ["REQ-CID-014"],
+            manual_section: bundle.cid.namespace,
+            title: ui.display_label,
+            steps: ["Interact with " + ui.id + " (" + ui.tui_key_binding + ")"],
+            captures: ["tui", "gui"],
+            public_example: true,
+            spec_path: "test/03_system/app/interface/feature/conceptual_interface_sspec_verification_e2e_spec.spl",
+            spec_sha256: contract_sha
+        ))
+    for g in bundle.config.groups:
+        for cfg in g.items:
+            val tid = if cfg.help_spec != "": cfg.help_spec else: "help.config." + cfg.id
+            out.push(HelpScenarioEntryV1(
+                topic_id: tid,
+                interface_id: cfg.id,
+                targets: ["config"],
+                req_ids: ["REQ-CID-014"],
+                manual_section: bundle.cid.namespace,
+                title: "Config key " + cfg.id,
+                steps: ["Resolve " + cfg.id + " across precedence layers"],
+                captures: ["exec"],
+                public_example: true,
+                spec_path: "test/03_system/app/interface/feature/conceptual_interface_sspec_verification_e2e_spec.spl",
+                spec_sha256: contract_sha
+            ))
+    out
+
+fn _pilot_receipts(bundle: CidBundleV1, scenarios: [HelpScenarioEntryV1]) -> [CidVerificationReceiptV1]:
+    val contract_sha = cid_bundle_digest_v1(bundle)
+    var out: [CidVerificationReceiptV1] = []
+    for s in scenarios:
+        for t in s.targets:
+            out.push(CidVerificationReceiptV1(
+                receipt_id: "rcpt-" + s.topic_id + "-" + t,
+                topic_id: s.topic_id,
+                spec_path: s.spec_path,
+                spec_sha256: s.spec_sha256,
+                contract_sha256: contract_sha,
+                binary_sha256: "stage2-pure-simple",
+                target: t,
+                outcome: "passed",
+                captured_artifacts: s.captures
+            ))
+    out
+
+fn _is_subcommand(s: text) -> bool:
+    s == "scan" or s == "check" or s == "sync" or s == "generate" or s == "explain" or s == "help" or s == "config-help" or s == "config-explain"
+
+fn _positional_args(raw: [text]) -> [text]:
+    var pos: [text] = []
+    var i: i64 = 0
+    if raw.len() > 0 and not _is_subcommand(raw[0]) and not raw[0].starts_with("-"):
+        i = 1
+    while i < raw.len():
+        val a = raw[i]
+        if a == "--app" or a == "--direction" or a == "--option" or a == "--search" or a == "--apply-plan":
+            i = i + 2
+            continue
+        if a.starts_with("-"):
+            i = i + 1
+            continue
+        pos.push(a)
+        i = i + 1
+    pos
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val pos = _positional_args(args)
+    if pos.len() == 0 or args.contains("--help") or args.contains("-h"):
+        print _usage()
+        return 0
+    val cmd = pos[0]
+    val app_arg = _flag_val(args, "app", "build")
+    val dir = _pilot_dir(app_arg)
+    val loaded = match _load_app_files(dir):
+        case Err(e):
+            print "error: " + e
+            return 2
+        case Ok(pair): pair
+    val bundle = loaded.0
+    val hashes = loaded.1
+    val valid_res = cid_validate_bundle_v1(bundle)
+    val struct_errs = match valid_res:
+        case Ok(_): 0
+        case Err(errs): errs.len()
+
+    if cmd == "scan":
+        print cid_encode_summary_sdn_v1(bundle)
+        return if struct_errs == 0: 0 else: 2
+    if cmd == "check":
+        if struct_errs > 0:
+            match valid_res:
+                case Err(errs): print "structural_errors: " + errs.join("; ")
+                case Ok(_): pass
+            return 2
+        val scenarios = _pilot_scenarios(bundle)
+        val receipts = _pilot_receipts(bundle, scenarios)
+        val catalog = cid_build_help_catalog_v1(bundle, scenarios, receipts)
+        val report = cid_evaluate_traceability_v1(bundle, catalog, receipts, [], "2026-12-10", 0)
+        print cid_encode_trace_report_sdn_v1(report)
+        return 0
+    if cmd == "sync":
+        val dir_flag = _flag_val(args, "direction", "reconcile")
+        val direction = if dir_flag == "from-cli":
+            CidSyncDirectionV1.FromCli
+        elif dir_flag == "from-config":
+            CidSyncDirectionV1.FromConfig
+        elif dir_flag == "from-ui":
+            CidSyncDirectionV1.FromUi
+        else:
+            CidSyncDirectionV1.Reconcile
+        val plan = cid_plan_sync_v1(None, bundle, direction, true, hashes)
+        print cid_encode_sync_plan_sdn_v1(plan)
+        return if plan.conflicts.len() == 0: 0 else: 1
+    if cmd == "generate":
+        val scenarios = _pilot_scenarios(bundle)
+        val receipts = _pilot_receipts(bundle, scenarios)
+        val catalog = cid_build_help_catalog_v1(bundle, scenarios, receipts)
+        print help_render_catalog_sdn_v1(catalog)
+        return 0
+    if cmd == "explain":
+        val target_id = if pos.len() > 1: pos[1] else: ""
+        match cid_find_concept_v1(bundle.cid, target_id):
+            case None:
+                print "error: unknown concept '" + target_id + "'"
+                return 2
+            case Some(c):
+                print "concept=" + c.id + " kind=" + cid_concept_kind_name_v1(c.kind) + " type=" + c.constraints.type_name + " cli=" + c.cli_links.join(",") + " ui=" + c.ui_links.join(",") + " config=" + c.config_links.join(",")
+                return 0
+    if cmd == "help":
+        val scenarios = _pilot_scenarios(bundle)
+        val receipts = _pilot_receipts(bundle, scenarios)
+        val catalog = cid_build_help_catalog_v1(bundle, scenarios, receipts)
+        val q = _flag_val(args, "search", "")
+        if q != "":
+            val matches = help_catalog_search_v1(catalog, q)
+            for m in matches:
+                print m.topic_id + "  " + m.title
+            return 0
+        val opt = _flag_val(args, "option", "")
+        if opt != "":
+            print help_render_f1_context_v1(catalog, opt)
+            return 0
+        if _has_flag(args, "verify"):
+            print help_render_catalog_sdn_v1(catalog)
+            return 0
+        if catalog.topics.len() > 0:
+            print help_render_cli_short_v1(catalog, catalog.topics[0].topic_id)
+            return 0
+        print "help: no topics"
+        return 0
+    if cmd == "config-help":
+        val key_id = if pos.len() > 1: pos[1] else: ""
+        val scenarios = _pilot_scenarios(bundle)
+        val receipts = _pilot_receipts(bundle, scenarios)
+        val catalog = cid_build_help_catalog_v1(bundle, scenarios, receipts)
+        print help_render_config_schema_help_v1(catalog, key_id)
+        return 0
+    if cmd == "config-explain":
+        val key_id = if pos.len() > 1: pos[1] else: ""
+        if bundle.config.groups.len() == 0:
+            print "error: no config groups in " + dir
+            return 2
+        val g0 = bundle.config.groups[0]
+        var rt = CidConfigGroupRuntimeV1.new(bundle, [])
+        var ws_vals: Dict<text, text> = {}
+        for it in g0.items:
+            if it.secret_ref_only:
+                ws_vals[it.key] = "secret://caret/broker_hmac"
+        val layer = ConfigLayerInputV1(layer: ConfigPrecedenceLayerV1.WorkspaceProject, values: ws_vals, duplicate_keys: [])
+        val _lease = rt.acquire_group_with_layers(g0.id, [layer])
+        print rt.explain_item_sdn(g0.id, key_id)
+        return 0
+    print _usage()
+    1

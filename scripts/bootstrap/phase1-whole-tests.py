@@ -132,16 +132,16 @@ def main():
               'src/app/test_runner_new/main.spl',
               'src/app/test_runner_new/test_runner_main.spl',
               'src/app/test_daemon/light_protocol.spl',
-              'src/lib/nogc_sync_mut/test_runner/test_runner_execute.spl',
-              'src/lib/nogc_sync_mut/test_runner/test_executor_parsing.spl',
+              'src/app/test_runner/nogc_sync_mut/test_runner_execute.spl',
+              'src/app/test_runner/nogc_sync_mut/test_executor_parsing.spl',
               'src/lib/nogc_sync_mut/spec.spl',
-              'src/lib/nogc_sync_mut/test_runner/test_runner_output.spl',
-              'src/lib/nogc_sync_mut/test_runner/sdoctest/runner.spl',
+              'src/app/test_runner/nogc_sync_mut/test_runner_output.spl',
+              'src/app/test_runner/nogc_sync_mut/sdoctest/runner.spl',
               'src/lib/nogc_sync_mut/test_runner/test_runner_files.spl',
-              'src/lib/nogc_sync_mut/test_runner/test_runner_args.spl',
+              'src/app/test_runner/nogc_sync_mut/test_runner_args.spl',
               'src/lib/nogc_sync_mut/test_runner/test_runner_types.spl',
-              'src/lib/nogc_sync_mut/test_runner/test_runner_async.spl',
-              'src/lib/nogc_sync_mut/test_runner/worker_memory.spl',
+              'src/app/test_runner/nogc_sync_mut/test_runner_async.spl',
+              'src/app/test_runner/nogc_sync_mut/worker_memory.spl',
               'src/lib/common/convert.spl']
     pins = {name: digest(source / name) for name in inputs}
     if not args.resume_prepared:

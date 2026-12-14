@@ -111,12 +111,24 @@ pub fn evaluate_block(kind: &str, payload: &str) -> BlockResult {
 /// variables defined in Simple code (e.g., `val x = 5; m{ 2x }`) are
 /// visible inside the math evaluator. Other block types ignore the env.
 pub fn evaluate_block_with_env(kind: &str, payload: &str, env: &Env) -> BlockResult {
+    if math_reads_environment(kind) {
+        return MathBlock.evaluate_with_env(payload, env);
+    }
     match kind {
-        "m" | "loss" | "nograd" => MathBlock.evaluate_with_env(payload, env),
         // Other blocks don't need env access
         "sh" => ShellBlock.evaluate(payload),
         "sql" => SqlBlock.evaluate(payload),
         "re" => RegexBlock.evaluate(payload),
         _ => Err(crate::error::factory::unknown_block_type(kind)),
+    }
+}
+
+fn math_reads_environment(kind: &str) -> bool {
+    matches!(kind, "m" | "loss" | "nograd")
+}
+
+pub(crate) fn visit_block_free_names(kind: &str, payload: &str, visit: impl FnMut(&str)) {
+    if math_reads_environment(kind) {
+        math::visit_free_names(payload, visit);
     }
 }

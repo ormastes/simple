@@ -45,6 +45,7 @@ const volatile int rt_alloc_observer_native_owner_v1 = 1;
 #endif
 #include "rt_sve_vl.h"
 #include "runtime_memory_guard.h"
+#include "runtime_object_scope_private.h"
 #include "rt_ptrmap.h"
 #include "runtime_bounds_panic_private.h"
 #include "runtime_env_owned.h"
@@ -584,6 +585,9 @@ SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_vulkan_dependency_quarantine_unlock(void)
 /* Optional hosted backends are unavailable in the core C runtime: the oneAPI
  * and OpenGL fixed-value stubs are shared with runtime_native_gpu_stub.c. */
 #include "runtime_hosted_backend_stubs_impl.h"
+/* rt_file_copy / rt_file_copy_create_excl_no_follow / rt_file_publish_noreplace
+ * bodies shared with runtime.c's weak twins. */
+#include "runtime_file_copy_publish_impl.h"
 
 /* Intel Engine2D */
 bool rt_intel_engine2d_set_args_blit(int64_t fb, int64_t src, int64_t x,
@@ -1572,6 +1576,7 @@ typedef struct RtCoreRwLock {
 /* RtCoreEnum.reserved2 flag: a variant NAMED `None` of an enum other than the
  * builtin Option (set by rt_enum_new_none, read by rt_is_none_variant). */
 #define RT_ENUM_FLAG_NONE_VARIANT 1u
+#define RT_ENUM_FLAG_RAW_F64_PAYLOAD 2u
 typedef struct RtCoreEnum {
     uint8_t kind;
     uint8_t reserved[3];
@@ -1764,6 +1769,8 @@ extern int64_t spl_transient_raw_words_ptrmap_v1(
     int64_t value, const uintptr_t** words, uintptr_t* canonical_ptr,
     uint64_t* ptrmap);
 extern int32_t rt_transient_raw_promote(uintptr_t ptr);
+extern int32_t spl_persistent_raw_stored_v1(uintptr_t ptr, uint64_t* stored_out);
+extern int32_t spl_persistent_raw_unregister_v1(uintptr_t ptr);
 extern int32_t rt_transient_raw_scope_end(void);
 extern void spl_free_batch_v1(uint8_t** ptrs, size_t count);
 #endif
@@ -5445,6 +5452,24 @@ int64_t rt_float_release_fresh(int64_t value) {
     return 1;
 }
 
+/* An empty fold returns its initializer. Keep ownership with that result. */
+int64_t rt_float_release_fresh_unless_returned(int64_t token, int64_t result) {
+    return token == result ? 0 : rt_float_release_fresh(token);
+}
+
+/* Todo 1124: the ownership token of a float box, taken right after the box
+ * is made: the value itself when it is a HeapFloat owned by no transient
+ * scope (scope id 0), else 0, which rt_float_release_fresh refuses. A scope
+ * end may free a scoped box mid-block and its address be reused, which a
+ * release-time check cannot tell apart. Twin of Rust's
+ * rt_float_unscoped_token. */
+int64_t rt_float_unscoped_token(int64_t value) {
+    if (!rt_core_is_heap(value)) return 0;
+    void* p = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    RtCoreFloat* f = core_float_slab_live(p) ? (RtCoreFloat*)p : rt_core_as_heap_float(value);
+    return f && f->transient_scope_id == 0 ? value : 0;
+}
+
 /* Detect a float (heap-boxed or legacy inline TAG_FLOAT). */
 int8_t rt_value_is_float(int64_t value) {
     return rt_core_is_float(value) ? 1 : 0;
@@ -6041,6 +6066,27 @@ static uint64_t rt_str_first_non_ascii(const uint8_t* data, uint64_t len) {
  * runtime_simd_dispatch.h now keeps them disjoint (count in bits [29:4], valid
  * at bit 30, ASCII memo at bit 3), but this fast path has no count to write.
  * See doc/08_tracking/bug/rt_text_slice_cp_index_quadratic_scv_prime_hang_2026-11-12.md. */
+typedef struct {
+    const RtCoreString* str;
+    const uint8_t* data;
+    uint64_t len;
+    uint64_t sig;
+    uint64_t char_index;
+    uint64_t byte_index;
+} RtStringCharCursor;
+
+static _Thread_local RtStringCharCursor rt_string_char_cursors[4];
+static _Thread_local uint32_t rt_string_char_cursor_next = 0;
+
+static inline uint64_t rt_string_cursor_sig(const uint8_t* data, uint64_t len) {
+    return (((uint64_t)data[0])
+        | ((uint64_t)data[len >> 1] << 8)
+        | ((uint64_t)data[len - 1] << 16)
+        | ((uint64_t)data[len >> 2] << 24)
+        | ((uint64_t)data[(len * 3) >> 2] << 32))
+        ^ (len * 0x9e3779b97f4a7c15ULL);
+}
+
 int64_t rt_string_char_code_at(int64_t string, int64_t index) {
     RtCoreString* s = rt_core_as_string_or_data(string);
     const uint8_t* data;
@@ -6056,11 +6102,10 @@ int64_t rt_string_char_code_at(int64_t string, int64_t index) {
         if (!data) return 0;
         len = strlen((const char*)data);
     }
-    if ((uint64_t)index >= len) {
+    if (len == 0 || (uint64_t)index >= len) {
         /* Byte length bounds the character count, so an index at or past it can
-         * only resolve inside a multi-byte string; let the walk decide (it
-         * returns 0 when the index is genuinely out of range). */
-        if (s && (s->reserved & SIMD_CACHE_FLAG_IS_ASCII)) return 0;
+         * never resolve even inside a multi-byte string. */
+        return 0;
     } else if (s && (s->reserved & SIMD_CACHE_FLAG_IS_ASCII)) {
         return data[index];
     } else {
@@ -6074,7 +6119,25 @@ int64_t rt_string_char_code_at(int64_t string, int64_t index) {
             /* `index` lies strictly inside the ASCII prefix. */
             return data[index];
         }
-        /* Multi-byte content at or before `index`: fall through to the walk. */
+        /* Skip the proven ASCII prefix before resuming from cursor or walking. */
+        byte_index = first_hi;
+        char_index = first_hi;
+    }
+    int hit_slot = -1;
+    uint64_t sig = 0;
+    if (s && data) {
+        sig = rt_string_cursor_sig(data, len);
+        for (int slot = 0; slot < 4; ++slot) {
+            const RtStringCharCursor* c = &rt_string_char_cursors[slot];
+            if (c->str == s && c->data == data && c->len == len && c->sig == sig) {
+                hit_slot = slot;
+                if (c->byte_index <= len && (uint64_t)index >= c->char_index && c->char_index >= char_index) {
+                    char_index = c->char_index;
+                    byte_index = c->byte_index;
+                }
+                break;
+            }
+        }
     }
     while (byte_index < len) {
         uint8_t b0 = data[byte_index];
@@ -6090,9 +6153,19 @@ int64_t rt_string_char_code_at(int64_t string, int64_t index) {
             width = 4;
             code = ((int64_t)(b0 & 7) << 18) | ((int64_t)(data[byte_index + 1] & 63) << 12) | ((int64_t)(data[byte_index + 2] & 63) << 6) | (data[byte_index + 3] & 63);
         }
-        if (char_index == (uint64_t)index) return code;
+        if (char_index == (uint64_t)index) {
+            if (s && data) {
+                int dst = (hit_slot >= 0) ? hit_slot : (int)(rt_string_char_cursor_next++ & 3U);
+                rt_string_char_cursors[dst] = (RtStringCharCursor){ s, data, len, sig, char_index, byte_index };
+            }
+            return code;
+        }
         byte_index += width;
         char_index += 1;
+    }
+    if (s && data) {
+        int dst = (hit_slot >= 0) ? hit_slot : (int)(rt_string_char_cursor_next++ & 3U);
+        rt_string_char_cursors[dst] = (RtStringCharCursor){ s, data, len, sig, char_index, byte_index };
     }
     return 0;
 }
@@ -6472,6 +6545,7 @@ typedef struct RtEnumNameSlot {
     _Atomic(const uint8_t*) name;
     int64_t len;
     int64_t arity;
+    _Atomic int raw_f64;           /* non-generic single-f64 payload holds raw IEEE-754 bits */
 } RtEnumNameSlot;
 SPL_BSS_SECTION("spl_enum_names") static RtEnumNameSlot rt_enum_name_slots[RT_ENUM_NAME_SLOTS];
 
@@ -6506,6 +6580,15 @@ void rt_enum_register_name(int32_t enum_id, int32_t discriminant, const uint8_t*
     slot->arity = arity;
     atomic_compare_exchange_strong_explicit(&slot->name, &expected, name,
         memory_order_release, memory_order_relaxed);
+}
+
+/* Twin of rt_enum_register_raw_f64_payload in
+ * src/compiler_rust/runtime/src/value/objects.rs: non-generic single-f64
+ * variants store verbatim IEEE-754 bits rather than a tagged RuntimeValue. */
+void rt_enum_register_raw_f64_payload(int32_t enum_id, int32_t discriminant) {
+    uint64_t key = (((uint64_t)(uint32_t)enum_id << 32) | (uint32_t)discriminant) + 1;
+    RtEnumNameSlot* slot = rt_enum_name_find(key, 1);
+    if (slot) atomic_store_explicit(&slot->raw_f64, 1, memory_order_relaxed);
 }
 
 /* User-enum render functions, registered by codegen at the cold render
@@ -6563,43 +6646,82 @@ static RtEnumRenderFn rt_enum_renderer_of(int64_t enum_id) {
     return slot ? atomic_load_explicit(&slot->render, memory_order_acquire) : NULL;
 }
 
+#define RT_DISC_OK   2405352012u
+#define RT_DISC_ERR  4200179024u
+#define RT_DISC_SOME 4053299545u
+#define RT_DISC_NONE 2371748697u
+#define RT_RESULT_ENUM_ID 0u
+#define RT_OPTION_ENUM_ID 1u
+/* Result is id 0 from compiled code and id 2 from rt_result_ok/err, with
+ * positional Ok=0/Err=1 (legacy hashed tags still accepted). A user enum's
+ * declared index is 0/1 for its first variants (#6953), so Ok/Err may only be
+ * read under these ids. */
+static inline int rt_is_result_enum_id(uint32_t id) { return id == 0u || id == 2u; }
+static inline int rt_result_disc_is_ok(uint32_t d) { return d == 0u || d == RT_DISC_OK; }
+static inline int rt_result_disc_is_err(uint32_t d) { return d == 1u || d == RT_DISC_ERR; }
+int8_t rt_is_none(int64_t value);
+int64_t rt_option_some(int64_t payload);
+int64_t rt_option_none(void);
+
 static int64_t rt_core_format_enum(RtCoreEnum* e, int64_t value) {
     int64_t id = (int64_t)e->enum_id;
     int64_t disc = (int64_t)e->discriminant;
     if (id == 1) {
-        /* Option: discriminant 0 = Some(payload), 1 = None (see
-         * ensure_option_handle in switch_operators_calls.spl). */
-        if (disc == 1) return rt_string_new((const uint8_t*)"Option::None", 12);
+        /* Option: discriminant 0/RT_DISC_SOME = Some(payload), 1/RT_DISC_NONE = None. */
+        if (rt_is_none(value) || (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_NONE_VARIANT)) {
+            return rt_string_new((const uint8_t*)"Option::None", 12);
+        }
         int64_t sb = rt_string_builder_new();
         rt_string_builder_push(sb, rt_string_new((const uint8_t*)"Option::Some(", 13));
-        rt_string_builder_push(sb, rt_to_string(e->payload));
+        uint64_t key = (((uint64_t)(uint32_t)id << 32) | (uint32_t)disc) + 1;
+        RtEnumNameSlot* slot = rt_enum_name_find(key, 0);
+        if ((__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD)
+            || (slot && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed))) {
+            uint64_t bits = (uint64_t)e->payload;
+            double f;
+            memcpy(&f, &bits, sizeof(f));
+            rt_string_builder_push(sb, rt_raw_f64_to_string(f));
+        } else if (e->payload == rt_core_nil()) {
+            rt_string_builder_push(sb, rt_string_new((const uint8_t*)"nil", 3));
+        } else {
+            rt_string_builder_push(sb, rt_to_string(e->payload));
+        }
         rt_string_builder_push(sb, rt_string_new((const uint8_t*)")", 1));
         return rt_string_builder_finish(sb);
     }
-    if (id == 0) {
-        /* Result: discriminant 0 = Ok(payload), 1 = Err(payload) (see
-         * lower_try_expr's docstring in switch_operators_calls.spl). */
+    uint64_t key = (((uint64_t)(uint32_t)id << 32) | (uint32_t)disc) + 1;
+    RtEnumNameSlot* slot = rt_enum_name_find(key, 0);
+    RtEnumRenderFn render = rt_enum_renderer_of(id);
+    if (rt_is_result_enum_id((uint32_t)id) && (id == 0 || (!render && !(slot && atomic_load_explicit(&slot->name, memory_order_acquire))))) {
+        /* Result: discriminant 0/RT_DISC_OK = Ok(payload), 1/RT_DISC_ERR = Err(payload). */
         int64_t sb = rt_string_builder_new();
-        if (disc == 1) {
+        if (rt_result_disc_is_err((uint32_t)disc)) {
             rt_string_builder_push(sb, rt_string_new((const uint8_t*)"Result::Err(", 12));
         } else {
             rt_string_builder_push(sb, rt_string_new((const uint8_t*)"Result::Ok(", 11));
         }
-        rt_string_builder_push(sb, rt_to_string(e->payload));
+        if ((__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD)
+            || (slot && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed))) {
+            uint64_t bits = (uint64_t)e->payload;
+            double f;
+            memcpy(&f, &bits, sizeof(f));
+            rt_string_builder_push(sb, rt_raw_f64_to_string(f));
+        } else if (e->payload == rt_core_nil()) {
+            rt_string_builder_push(sb, rt_string_new((const uint8_t*)"nil", 3));
+        } else {
+            rt_string_builder_push(sb, rt_to_string(e->payload));
+        }
         rt_string_builder_push(sb, rt_string_new((const uint8_t*)")", 1));
         return rt_string_builder_finish(sb);
     }
     /* Custom user enum: the codegen-registered render function renders the
      * variant with its payload; a result that is not text falls back. */
-    RtEnumRenderFn render = rt_enum_renderer_of(id);
     if (render) {
         int64_t rendered = render(value);
         if (rt_core_as_string(rendered)) return rendered;
     }
     /* Else the codegen-registered name when present, otherwise fall through
      * (caller treats rt_core_nil() as "not handled"). */
-    uint64_t key = (((uint64_t)(uint32_t)id << 32) | (uint32_t)disc) + 1;
-    RtEnumNameSlot* slot = rt_enum_name_find(key, 0);
     const uint8_t* name = slot ? atomic_load_explicit(&slot->name, memory_order_acquire) : NULL;
     if (!name) return rt_core_nil();
     int64_t name_str = rt_string_new(name, (uint64_t)slot->len);
@@ -6610,6 +6732,12 @@ static int64_t rt_core_format_enum(RtCoreEnum* e, int64_t value) {
     RtCoreArray* items = slot->arity > 1 ? rt_core_array_ptr((SplArray*)(uintptr_t)e->payload) : NULL;
     if (items) {
         rt_core_push_array_elements(sb, items);
+    } else if (slot->arity == 1 && (atomic_load_explicit(&slot->raw_f64, memory_order_relaxed)
+        || (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD))) {
+        uint64_t bits = (uint64_t)e->payload;
+        double f;
+        memcpy(&f, &bits, sizeof(f));
+        rt_string_builder_push(sb, rt_raw_f64_to_string(f));
     } else {
         rt_string_builder_push(sb, rt_to_string(e->payload));
     }
@@ -6677,8 +6805,16 @@ static int64_t rt_opt_wrap_some(int64_t inner) {
 int64_t rt_value_to_string(int64_t v);
 /* Tagged flat-optional value (string-interpolation sink). */
 int64_t rt_opt_value_to_string(int64_t v) {
-    if (v == rt_core_nil()) return rt_string_new((const uint8_t*)"Option::None", 12);
-    return rt_opt_wrap_some(rt_value_to_string(v));
+    if (rt_is_none(v)) return rt_string_new((const uint8_t*)"Option::None", 12);
+    RtCoreEnum* e = rt_core_as_enum(v);
+    if (e && (uint32_t)e->enum_id == 1u
+        && (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD)) {
+        uint64_t bits = (uint64_t)e->payload;
+        double f;
+        memcpy(&f, &bits, sizeof(f));
+        return rt_opt_wrap_some(rt_raw_f64_to_string(f));
+    }
+    return rt_opt_wrap_some(rt_value_to_string(rt_unwrap_or_self(v)));
 }
 
 int64_t rt_opt_i64_to_string(int64_t raw) {
@@ -7049,9 +7185,33 @@ static int rt_core_enum_eq(
     RtCoreEnum* right,
     RtCoreEqPair* visited,
     size_t visited_len) {
-    return left && right && left->enum_id == right->enum_id &&
-        left->discriminant == right->discriminant &&
-        rt_core_value_eq_inner(left->payload, right->payload, visited, visited_len);
+    if (!left || !right || left->enum_id != right->enum_id ||
+        left->discriminant != right->discriminant) {
+        return 0;
+    }
+    /* Canonical Option (enum_id 1), positional Some = 0: a generic/untyped
+     * producer stores a tagged float payload while an explicit typed `Some(x)`
+     * stores raw IEEE-754 bits. Compare both as floats (IEEE `==`) so
+     * `-0.0 == 0.0` is true and `NaN == NaN` is false. Rust twin:
+     * value/sffi/equality.rs heap_value_eq. */
+    if (left->enum_id == 1u && left->discriminant == 0 &&
+        (rt_core_is_float(left->payload) || rt_core_is_float(right->payload))) {
+        RtCoreFloat* lf = rt_core_as_heap_float(left->payload);
+        RtCoreFloat* rf = rt_core_as_heap_float(right->payload);
+        double l, r;
+        if (lf) {
+            l = lf->value;
+        } else {
+            memcpy(&l, &left->payload, sizeof(l));
+        }
+        if (rf) {
+            r = rf->value;
+        } else {
+            memcpy(&r, &right->payload, sizeof(r));
+        }
+        return l == r;
+    }
+    return rt_core_value_eq_inner(left->payload, right->payload, visited, visited_len);
 }
 
 /* Equality for everything that is not an array/enum (identity, float, wide
@@ -7552,6 +7712,50 @@ int64_t rt_slice_text_bytes(int64_t value, int64_t start, int64_t end, int64_t s
     return rt_string_new((const uint8_t*)s->data + begin, (uint64_t)(finish - begin));
 }
 
+/* Todo 1125: rt_slice_text_bytes twin that never returns its string receiver
+ * (not even for a whole-string substring(0)), so the JIT release lane can own
+ * and release the result. Twin of Rust rt_string_slice_fresh. */
+int64_t rt_string_slice_fresh(int64_t value, int64_t start, int64_t end, int64_t step) {
+    RtCoreString* s = rt_core_as_string_or_data(value);
+    if (!s || step != 1) return rt_slice_text_bytes(value, start, end, step);
+    int64_t len = (int64_t)s->len;
+    int64_t finish = end < 0 ? 0 : (end > len ? len : end);
+    int64_t begin = start < 0 ? 0 : (start > finish ? finish : start);
+    if (begin >= finish) return rt_string_new((const uint8_t*)s->data, 0);
+    if (rt_text_slice_audit_level() != 0) {
+        rt_text_slice_audit_note(RT_TEXT_SLICE_SITE_RT_SLICE_C, "rt_string_slice_fresh_c",
+                                 begin, finish,
+                                 (const uint8_t*)s->data, (uint64_t)len,
+                                 (const uint8_t*)s->data + begin,
+                                 (uint64_t)(finish - begin));
+    }
+    return rt_string_new((const uint8_t*)s->data + begin, (uint64_t)(finish - begin));
+}
+
+/* Todo 1125: non-overlapping occurrence count of delimiter in value without
+ * allocating rt_string_split's parts array. Twin of Rust rt_string_count. */
+int64_t rt_string_count(int64_t value, int64_t delimiter) {
+    const char* s_data;
+    size_t s_len;
+    const char* d_data;
+    size_t d_len;
+    if (!rt_string_bytes_fast(value, &s_data, &s_len) ||
+            !rt_string_bytes_fast(delimiter, &d_data, &d_len)) {
+        return 0;
+    }
+    if (d_len == 0) return rt_string_char_count(value);
+    int64_t count = 0;
+    for (uint64_t i = 0; i + (uint64_t)d_len <= (uint64_t)s_len;) {
+        if (memcmp(s_data + i, d_data, d_len) == 0) {
+            count++;
+            i += (uint64_t)d_len;
+        } else {
+            i++;
+        }
+    }
+    return count;
+}
+
 int64_t rt_string_starts_with(int64_t value, int64_t prefix) {
     const char* p;
     size_t prefix_len;
@@ -7690,7 +7894,13 @@ int64_t rt_text_find(int64_t value, int64_t needle, int64_t start) {
     return -1;
 }
 
+static int64_t rt_array_search_index(RtCoreArray* packed, int64_t value, int reverse);
+
 int64_t rt_string_rfind(int64_t value, int64_t needle) {
+    /* Existing seed objects use this symbol for both text rfind and array
+     * last_index_of. Select the receiver before interpreting the needle. */
+    RtCoreArray* array = rt_core_as_registered_array(value);
+    if (array) return rt_array_search_index(array, needle, 1);
     const char* s_data;
     size_t s_len;
     const char* n_data;
@@ -7983,16 +8193,13 @@ int64_t rt_text_to_upper_ascii(int64_t value) {
  * never decode a handle privately. In a pure core-C binary the same calls
  * resolve to this file's own accessors, so both compositions agree.
  * See doc/08_tracking/bug/stage2_windows_mixed_runtime_owner_array_handle_2026-11-12.md */
+static char* rt_core_path_arg_to_cstr(const uint8_t* ptr, uint64_t len);
 static char* core_text_dup_abi(int64_t value) {
     int64_t len = rt_string_len(value);
     if (len < 0) return NULL;
     const uint8_t* data = rt_string_data(value);
     if (!data && len != 0) return NULL;
-    char* out = (char*)rt_observed_malloc_v1((size_t)len + 1);
-    if (!out) return NULL;
-    if (len > 0) memcpy(out, data, (size_t)len);
-    out[len] = '\0';
-    return out;
+    return rt_core_path_arg_to_cstr(data, (uint64_t)len);
 }
 
 int64_t rt_text_is_ascii(int64_t value) {
@@ -8116,9 +8323,35 @@ int64_t rt_string_split_limit(int64_t value, int64_t delimiter, int64_t limit) {
         SplArray* parts = rt_array_new(limit);
         if (!parts) return rt_core_nil();
         uint64_t start = 0;
-        while (start < (uint64_t)s_len && parts->len < limit - 1) {
-            rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, 1));
-            start++;
+        int64_t taken = 0;
+        while (start < (uint64_t)s_len && taken < limit - 1) {
+            uint8_t lead = (uint8_t)s_data[start];
+            uint64_t width = 1;
+            if (lead >= 0xc2 && lead <= 0xdf && start + 2 <= (uint64_t)s_len) {
+                uint8_t b1 = (uint8_t)s_data[start + 1];
+                if (b1 >= 0x80 && b1 <= 0xbf) {
+                    width = 2;
+                }
+            } else if (lead >= 0xe0 && lead <= 0xef && start + 3 <= (uint64_t)s_len) {
+                uint8_t b1 = (uint8_t)s_data[start + 1];
+                uint8_t b2 = (uint8_t)s_data[start + 2];
+                if (b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf &&
+                        !(lead == 0xe0 && b1 < 0xa0) && !(lead == 0xed && b1 > 0x9f)) {
+                    width = 3;
+                }
+            } else if (lead >= 0xf0 && lead <= 0xf4 && start + 4 <= (uint64_t)s_len) {
+                uint8_t b1 = (uint8_t)s_data[start + 1];
+                uint8_t b2 = (uint8_t)s_data[start + 2];
+                uint8_t b3 = (uint8_t)s_data[start + 3];
+                if (b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf &&
+                        b3 >= 0x80 && b3 <= 0xbf &&
+                        !(lead == 0xf0 && b1 < 0x90) && !(lead == 0xf4 && b1 > 0x8f)) {
+                    width = 4;
+                }
+            }
+            rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, width));
+            start += width;
+            taken++;
         }
         rt_array_push(parts, rt_string_new((const uint8_t*)s_data + start, (uint64_t)s_len - start));
         return (int64_t)(uintptr_t)parts;
@@ -8360,19 +8593,7 @@ int64_t rt_unwrap_or_self(int64_t value) {
  * `std::collections::hash_map::DefaultHasher` values over the variant name,
  * masked to 32 bits -- fixed/deterministic, precomputed here to avoid
  * reimplementing SipHash in C. */
-#define RT_DISC_OK   2405352012u
-#define RT_DISC_ERR  4200179024u
-#define RT_DISC_SOME 4053299545u
-#define RT_DISC_NONE 2371748697u
-#define RT_RESULT_ENUM_ID 0u
-#define RT_OPTION_ENUM_ID 1u
-/* Result is id 0 from compiled code and id 2 from rt_result_ok/err, with
- * positional Ok=0/Err=1 (legacy hashed tags still accepted). A user enum's
- * declared index is 0/1 for its first variants (#6953), so Ok/Err may only be
- * read under these ids. */
-static inline int rt_is_result_enum_id(uint32_t id) { return id == 0u || id == 2u; }
-static inline int rt_result_disc_is_ok(uint32_t d) { return d == 0u || d == RT_DISC_OK; }
-static inline int rt_result_disc_is_err(uint32_t d) { return d == 1u || d == RT_DISC_ERR; }
+/* Enum IDs / discriminant macros moved above rt_core_format_enum. */
 
 /* Exact IEEE-754 bits of the payload of a PRESENT typed float optional, in one
  * enum lookup. The Option enum holds the RAW float bits (explicit typed
@@ -8384,6 +8605,9 @@ int64_t rt_option_float_bits(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     double out;
     if (e && e->enum_id == RT_OPTION_ENUM_ID) {
+        if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) {
+            return e->payload;
+        }
         RtCoreFloat* f = rt_core_as_heap_float(e->payload);
         if (!f) return e->payload;
         out = f->value;
@@ -8395,6 +8619,50 @@ int64_t rt_option_float_bits(int64_t value) {
     return bits;
 }
 
+/* Normalize a PRESENT float optional (`f64?` / `f32?` / `Option<f64>`) or an
+ * erased numeric operand to a tagged float RuntimeValue for equality: an
+ * explicit typed `Some(x)` holds raw IEEE-754 bits, while a flat optional is
+ * already a tagged float. Callers must have checked presence (`!rt_is_none`).
+ * Twin of rt_option_float_tagged in the Rust runtime (value/objects.rs).
+ * jit_f64_list_get_some_compare_false_2026-12-09 */
+int64_t rt_option_float_tagged(int64_t value) {
+    if (rt_core_is_float(value)) return value;
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (e) {
+        if (e->enum_id != RT_OPTION_ENUM_ID) return value;
+        if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) {
+            double d;
+            memcpy(&d, &e->payload, sizeof(d));
+            return rt_value_float(d);
+        }
+        /* Only a registered HeapFloat is a boxed payload: raw IEEE bits (e.g.
+         * 0.1) can carry TAG_FLOAT in their low 3 bits and must be re-boxed
+         * losslessly, never read through the inline float mask. */
+        if (rt_core_as_heap_float(e->payload)) return e->payload;
+        uint32_t ik = spl_core_heap_int_kind(e->payload);
+        if (ik) {
+            uint64_t bits;
+            int is_u64;
+            if (spl_core_int_operand(e->payload, ik, &bits, &is_u64)) {
+                return rt_value_float(is_u64 ? (double)bits : (double)(int64_t)bits);
+            }
+        }
+        double d;
+        memcpy(&d, &e->payload, sizeof(d));
+        return rt_value_float(d);
+    }
+    uint32_t ik = spl_core_heap_int_kind(value);
+    if (ik) {
+        uint64_t bits;
+        int is_u64;
+        if (spl_core_int_operand(value, ik, &bits, &is_u64)) {
+            return rt_value_float(is_u64 ? (double)bits : (double)(int64_t)bits);
+        }
+    }
+    if (rt_core_is_int(value)) return rt_value_float((double)rt_core_as_int(value));
+    return value;
+}
+
 int8_t rt_is_none(int64_t value);
 int64_t rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload);
 
@@ -8404,14 +8672,31 @@ int64_t rt_enum_new(int32_t enum_id, int32_t discriminant, int64_t payload);
  * Presence is (tag & 3) != 0. Never allocates. Twin of rt_option_float_tag in
  * the Rust runtime (value/objects.rs).
  * seed_typed_f64_option_some_heap_allocates_per_some_never_released_2026-11-27 */
+static int rt_core_register_enum(RtCoreEnum* e);
 int64_t rt_option_float_tag(int64_t value) {
     if (value == rt_core_nil()) return 0;
     RtCoreEnum* e = rt_core_as_enum(value);
     if (e && e->enum_id == RT_OPTION_ENUM_ID) {
         if (rt_is_none(value)) return 4;
+        if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) return 1;
         return rt_core_as_heap_float(e->payload) ? 3 : 1;
     }
     return 2;
+}
+
+static int64_t rt_enum_new_raw_f64_option(int64_t bits) {
+    RtCoreEnum* value = (RtCoreEnum*)rt_observed_calloc_v1(1, sizeof(RtCoreEnum));
+    if (!value) return rt_core_nil();
+    value->kind = RT_VALUE_HEAP_ENUM;
+    value->enum_id = (uint32_t)RT_OPTION_ENUM_ID;
+    value->discriminant = 0;
+    value->reserved2 = RT_ENUM_FLAG_RAW_F64_PAYLOAD;
+    value->payload = bits;
+    if (!rt_core_register_enum(value)) {
+        free(value);
+        return rt_core_nil();
+    }
+    return (int64_t)(((uint64_t)(uintptr_t)value) | RT_VALUE_TAG_HEAP);
 }
 
 /* One-word form of an inline typed `f64?`: the box built where the pair
@@ -8426,7 +8711,7 @@ int64_t rt_option_float_pack(int64_t cached, int64_t tag, double value) {
     int64_t bits;
     memcpy(&bits, &value, sizeof(bits));
     switch (tag) {
-        case 1: return rt_enum_new((int32_t)RT_OPTION_ENUM_ID, 0, bits);
+        case 1: return rt_enum_new_raw_f64_option(bits);
         case 2: return rt_value_float(value);
         case 3: return rt_enum_new((int32_t)RT_OPTION_ENUM_ID, 0, rt_value_float(value));
         case 4: return rt_enum_new((int32_t)RT_OPTION_ENUM_ID, 1, rt_core_nil());
@@ -8464,6 +8749,53 @@ int8_t rt_is_none(int64_t value) {
     if (!e || (int64_t)e->enum_id != RT_OPTION_ENUM_ID) return 0;
     int64_t discriminant = (int64_t)e->discriminant;
     return discriminant == 1 || discriminant == RT_DISC_NONE;
+}
+
+int64_t rt_box_flat_i64_option_for_any(int64_t raw) {
+    if (raw == rt_core_nil()) return rt_option_none();
+    return rt_option_some(rt_value_int(raw));
+}
+
+int64_t rt_box_flat_bool_option_for_any(int64_t raw) {
+    if (raw == rt_core_nil()) return rt_option_none();
+    return rt_option_some(rt_value_bool(raw != 0));
+}
+
+int64_t rt_box_flat_f64_option_for_any(int64_t raw) {
+    if (raw == rt_core_nil()) return rt_option_none();
+    RtCoreEnum* e = rt_core_as_enum(raw);
+    if (e && (uint32_t)e->enum_id == RT_OPTION_ENUM_ID) {
+        if (rt_is_none(raw)) return rt_option_none();
+        if (rt_core_as_heap_float(e->payload)) return raw;
+        double f;
+        uint64_t bits = (uint64_t)e->payload;
+        memcpy(&f, &bits, sizeof(f));
+        return rt_option_some(rt_value_float(f));
+    }
+    if (rt_core_as_heap_float(raw)) return rt_option_some(raw);
+    double f;
+    uint64_t bits = (uint64_t)raw;
+    memcpy(&f, &bits, sizeof(f));
+    return rt_option_some(rt_value_float(f));
+}
+
+int64_t rt_box_tagged_option_for_any(int64_t v) {
+    if (rt_is_none(v)) return rt_option_none();
+    RtCoreEnum* e = rt_core_as_enum(v);
+    if (e && (uint32_t)e->enum_id == RT_OPTION_ENUM_ID) {
+        uint64_t key = (((uint64_t)(uint32_t)e->enum_id << 32) | (uint32_t)e->discriminant) + 1;
+        RtEnumNameSlot* slot = rt_enum_name_find(key, 0);
+        int raw_f64 = ((__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0)
+            || (slot && atomic_load_explicit(&slot->raw_f64, memory_order_relaxed));
+        if (raw_f64 && !rt_core_as_heap_float(e->payload)) {
+            double f;
+            uint64_t bits = (uint64_t)e->payload;
+            memcpy(&f, &bits, sizeof(f));
+            return rt_option_some(rt_value_float(f));
+        }
+        return v;
+    }
+    return rt_option_some(v);
 }
 
 /* Tagged flat-optional float (string-interpolation sink), C twin of
@@ -10627,6 +10959,18 @@ int8_t rt_struct_check_type(int64_t value, int64_t expected_type_id) {
     return actual_type_id == (uint64_t)expected_type_id ? 1 : 0;
 }
 
+/* The runtime type id a typed allocation registered for `value`, or 0 when
+ * it is not a typed struct. An erased-receiver method call reads it once and
+ * compares it with each candidate owner inline. */
+int64_t rt_struct_type_id(int64_t value) {
+    if ((((uintptr_t)value) & (uintptr_t)7) != 1) return 0;
+    uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
+    if (ptr < 4096) return 0;
+    uint64_t type_id = 0;
+    if (!rt_struct_type_lookup_ptr((void*)ptr, &type_id)) return 0;
+    return (int64_t)type_id;
+}
+
 int8_t rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width) {
     if (receiver == 0 || byte_offset < 0 || access_width <= 0) return 0;
     if ((((uint64_t)receiver) & RT_VALUE_TAG_MASK) > 1) return 0;
@@ -11925,6 +12269,22 @@ int64_t rt_string_free(int64_t value) {
     return 1;
 }
 
+/* Todo 1125: 1 when the string -- asked right after the instruction that made
+ * it -- is owned by no transient scope or session, so only the compiler's
+ * rt_string_release_fresh can free it. A scope end may free a scope-owned
+ * string mid-block and its address be reused, which a release-time check
+ * cannot tell apart. Twin of Rust's rt_string_unscoped. */
+int64_t rt_string_unscoped(int64_t value) {
+    RtCoreString* s = rt_core_as_string(value);
+    return s && (s->reserved & (RT_CORE_STRING_FLAG_TRANSIENT | RT_CORE_STRING_FLAG_SESSION)) == 0 ? 1 : 0;
+}
+
+/* Todo 1125: free a string the compiler proved dead only when its creation
+ * answered rt_string_unscoped 1; then exactly rt_string_free. */
+int64_t rt_string_release_fresh(int64_t value, int64_t unscoped) {
+    return unscoped == 1 ? rt_string_free(value) : 0;
+}
+
 /* ============================================================================
  * Object-graph refcount (Build Session Memory Model v1 section 2 "RC shared",
  * section 3 I5/I6/I8, section 4 refcount surface; package P4). Rust twin:
@@ -12033,7 +12393,46 @@ static void core_rc_set_free(RtCoreRcSet* set) {
 typedef struct RtCoreRcNode {
     void* ptr;
     uint32_t kind;
+    size_t bytes; /* RT_CORE_RC_RAW only: walk size word (rt_ptrmap.h) */
 } RtCoreRcNode;
+
+/* A persistent raw block (struct) reached as a CHILD of an rc graph.  Never
+ * an rc root.  Walked only with SIMPLE_RC_RAW_GRAPH=1: without it the walk
+ * stops at raw structs and every container behind one (a MirModule's
+ * function bodies) leaks on release.
+ * Known limits (why it is opt-in; see the bug doc, Follow-up 3):
+ *  (a) a raw word is an edge when its tag is 0 or 1 and it equals a
+ *      registered persistent-raw address.  Tag 0 is also RT_VALUE_TAG_INT, so
+ *      an i64 equal to such an address could be followed and that block
+ *      FREED.  Narrowed (Follow-up 4): only MAPPED raw blocks are walked, and
+ *      their recorded map is always honoured, so a declared-scalar raw word
+ *      is never an edge and unmapped blocks are left live (leak).  Still
+ *      open: array/dict/enum/closure slots have no map, so an integer there
+ *      equal to a mapped raw address is still followed.
+ *  (b) raw blocks carry no refcount.  A block reachable from two rc roots is
+ *      freed by the first release; the second is saved only by the registry
+ *      miss, and if the address is reused in between it frees a live block.
+ *  (c) OWNER lane: a release on a thread that may not free owner blocks keeps
+ *      them registered and live; counted in core_rc_raw_release_skipped.
+ * See doc/08_tracking/bug/mir_shard_staged_batch_rss_growth_2026-12-07.md */
+#define RT_CORE_RC_RAW 0xFFFFu
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+static uint64_t core_rc_raw_release_skipped = 0; /* lifecycle lock held */
+/* Owner raw blocks an rc release left live (limit (c)); diagnostic. */
+int64_t spl_rc_raw_release_skipped_v1(void) {
+    rt_core_heap_lifecycle_acquire();
+    int64_t n = (int64_t)core_rc_raw_release_skipped;
+    rt_core_heap_lifecycle_release();
+    return n;
+}
+#endif
+static int core_rc_raw_walk = 0; /* lifecycle lock held; set per rc API call */
+
+static void core_rc_raw_walk_load(void) {
+    char* e = rt_env_owned("SIMPLE_RC_RAW_GRAPH");
+    core_rc_raw_walk = e && e[0] == '1';
+    free(e);
+}
 
 /* 1 = registered graph node; 0 = immediate, unregistered, or unknown kind.
  * Membership is checked before any dereference. */
@@ -12057,6 +12456,33 @@ static int core_rc_node(int64_t value, RtCoreRcNode* node) {
         default:
             return 0;
     }
+}
+
+/* Child edge: a registered heap node, or (raw walk on) a persistent raw
+ * block.  Scope-owned transient raw blocks are left to their scope. */
+static int core_rc_child_node(int64_t value, RtCoreRcNode* node) {
+    if (core_rc_node(value, node)) return 1;
+    if (!core_rc_raw_walk) return 0;
+    uintptr_t raw = (uintptr_t)value;
+    if ((raw & RT_VALUE_TAG_MASK) > 1) return 0;
+    uintptr_t ptr = raw & ~(uintptr_t)RT_VALUE_TAG_MASK;
+    if (!ptr) return 0;
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    uint64_t stored = 0;
+    if (!spl_persistent_raw_stored_v1(ptr, &stored)) return 0;
+#else
+    size_t stored = 0;
+    if (!rt_persistent_raw_lookup_stored((void*)ptr, &stored)) return 0;
+#endif
+    /* Limit (a): release FREES what it walks, so leak rather than guess.  An
+     * unmapped block (plain rt_alloc, all-reference, > RT_PTRMAP_MAX_WORDS)
+     * cannot prove its words are references: left live.  A mapped block's
+     * recorded map is honoured whatever SIMPLE_TRANSIENT_PTRMAP says. */
+    if (!rt_ptrmap_is_mapped((size_t)stored)) return 0;
+    node->ptr = (void*)ptr;
+    node->kind = RT_CORE_RC_RAW;
+    node->bytes = rt_ptrmap_pack(rt_ptrmap_size((size_t)stored), rt_ptrmap_bits((size_t)stored));
+    return 1;
 }
 
 /* Root form for the rt_rc_* entry points: also accepts a string's interior
@@ -12140,6 +12566,7 @@ static int64_t core_rc_child_count(const RtCoreRcNode* n) {
         }
         case RT_VALUE_HEAP_ENUM: return 1;
         case RT_VALUE_HEAP_CLOSURE: return ((RtCoreClosure*)n->ptr)->capture_count;
+        case RT_CORE_RC_RAW: return (int64_t)(rt_ptrmap_size(n->bytes) / sizeof(int64_t));
         default: return 0;
     }
 }
@@ -12160,6 +12587,10 @@ static int core_rc_child_at(const RtCoreRcNode* n, int64_t i, int64_t* out) {
             return 1;
         case RT_VALUE_HEAP_CLOSURE:
             *out = ((RtCoreClosure*)n->ptr)->captures[i];
+            return 1;
+        case RT_CORE_RC_RAW:
+            if (!rt_ptrmap_word_walked(rt_ptrmap_bits(n->bytes), (size_t)i)) return 0;
+            memcpy(out, (const uint8_t*)n->ptr + (size_t)i * sizeof(int64_t), sizeof(*out));
             return 1;
         default:
             return 0;
@@ -12184,6 +12615,7 @@ static int64_t core_rc_node_bytes(const RtCoreRcNode* n) {
         case RT_VALUE_HEAP_CLOSURE:
             return (int64_t)sizeof(RtCoreClosure) +
                 ((RtCoreClosure*)n->ptr)->capture_count * (int64_t)sizeof(int64_t);
+        case RT_CORE_RC_RAW: return (int64_t)rt_ptrmap_size(n->bytes);
         default: return (int64_t)sizeof(RtCoreFloat);
     }
 }
@@ -12243,7 +12675,7 @@ static int core_rc_collect(RtCoreRcNode root, uint32_t allowed_scope,
         for (int64_t j = 0; j < count; j++) {
             int64_t value;
             RtCoreRcNode child;
-            if (!core_rc_child_at(&n, j, &value) || !core_rc_node(value, &child)) continue;
+            if (!core_rc_child_at(&n, j, &value) || !core_rc_child_node(value, &child)) continue;
             if (core_rc_set_find(&rt_core_rc_table, (uintptr_t)child.ptr)) {
                 if (rc_children && !core_rc_walk_push(rc_children, child)) return 0;
                 continue;
@@ -12283,7 +12715,7 @@ static int core_rc_has_cycle(RtCoreRcNode root) {
         int64_t value;
         RtCoreRcNode child;
         int64_t j = f->next++;
-        if (!core_rc_child_at(&f->n, j, &value) || !core_rc_node(value, &child)) continue;
+        if (!core_rc_child_at(&f->n, j, &value) || !core_rc_child_node(value, &child)) continue;
         uint32_t* c = core_rc_set_find(&color, (uintptr_t)child.ptr);
         if (c) {
             if (*c == 1) { result = 1; break; }
@@ -12330,6 +12762,7 @@ int8_t rt_rc_share(int64_t value) {
     RtCoreRcWalk owned = {0};
     int8_t ok = 0;
     rt_core_heap_lifecycle_acquire();
+    core_rc_raw_walk_load();
     if (!core_rc_root_node(value, &root)) goto out;
     if (core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr)) { ok = 1; goto out; }
     if (root.kind == RT_VALUE_HEAP_STRING &&
@@ -12375,6 +12808,7 @@ int8_t rt_rc_retain(int64_t value) {
 int8_t rt_rc_release(int64_t value) {
     RtCoreRcNode root;
     rt_core_heap_lifecycle_acquire();
+    core_rc_raw_walk_load();
     uint32_t* rc = core_rc_root_node(value, &root)
         ? core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr) : NULL;
     if (!rc) { rt_core_heap_lifecycle_release(); return 0; }
@@ -12400,10 +12834,31 @@ int8_t rt_rc_release(int64_t value) {
         }
         core_rc_walk_free(&kids);
     }
-    for (size_t i = 0; i < dead.len; i++) core_rc_free_node(dead.nodes[i]);
-    core_rc_walk_free(&dead);
+    /* Raw blocks are unregistered under the lifecycle lock (so no concurrent
+     * release can claim them again) and rt_free'd after it: rt_free takes the
+     * struct / raw registry locks.  Their slots in `dead` are reused. */
+    size_t raw_dead = 0;
+    for (size_t i = 0; i < dead.len; i++) {
+        if (dead.nodes[i].kind == RT_CORE_RC_RAW) {
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+            /* A foreign thread may not free owner blocks (rt_free no-ops):
+             * keep the block registered and live, and count it. */
+            if (!spl_persistent_raw_unregister_v1((uintptr_t)dead.nodes[i].ptr)) {
+                core_rc_raw_release_skipped++;
+                continue;
+            }
+#else
+            rt_persistent_raw_unregister(dead.nodes[i].ptr);
+#endif
+            dead.nodes[raw_dead++] = dead.nodes[i];
+        } else {
+            core_rc_free_node(dead.nodes[i]);
+        }
+    }
     core_rc_walk_free(&zero_roots);
     rt_core_heap_lifecycle_release();
+    for (size_t i = 0; i < raw_dead; i++) rt_free(dead.nodes[i].ptr);
+    core_rc_walk_free(&dead);
     return 1;
 }
 
@@ -12484,6 +12939,7 @@ int64_t rt_heap_graph_bytes(int64_t value) {
     RtCoreRcNode root;
     int64_t total = -1;
     rt_core_heap_lifecycle_acquire();
+    core_rc_raw_walk_load();
     if (core_rc_root_node(value, &root)) {
         RtCoreRcWalk owned = {0};
         if (core_rc_collect(root, core_rc_active_scope(), &owned, NULL)) {
@@ -13477,6 +13933,24 @@ void rt_typed_f64_store_type_trap(void) {
     exit(70);
 }
 
+/* Convert a tagged input at a statically floating assignment boundary.
+ * Keep the signedness of wide boxes and round directly to the target width. */
+double rt_float_array_numeric_input(int64_t value, int64_t bits) {
+    if (rt_core_is_float(value)) {
+        double f = rt_core_as_float(value);
+        return bits == 32 ? (double)(float)f : f;
+    }
+    RtCoreUInt* u = rt_core_as_heap_uint(value);
+    if (u) return bits == 32 ? (double)(float)u->value : (double)u->value;
+    RtCoreWideInt* wide = rt_core_as_heap_int(value);
+    if (wide || rt_core_is_int(value)) {
+        int64_t i = wide ? wide->value : rt_core_as_int(value);
+        return bits == 32 ? (double)(float)i : (double)i;
+    }
+    fprintf(stderr, "Runtime error: expected a numeric value for a floating array element.\n");
+    exit(70);
+}
+
 /* A packed [f64] source extended into a [u64] destination (reachable only
  * through any/unsafe): a float is not converted into an integer word, so this
  * is a type error, reported before the destination changes. Twin of the Rust
@@ -13978,22 +14452,10 @@ int64_t spl_dlopen(int64_t path_value) {
 }
 
 int64_t spl_dlopen_checked(int64_t path_value, int64_t* out_handle) {
-    if (!out_handle) return 1;
-    *out_handle = 0;
     char* path = rt_text_cstr_dup(path_value);
-    if (!path || !path[0]) { free(path); return 1; }
-#ifdef _WIN32
-    HMODULE handle = runtime_dynload_open_utf8(path);
+    int64_t status = simple_dynload_open_checked_v1(path, out_handle);
     free(path);
-    if (!handle) return 2;
-    *out_handle = (int64_t)(intptr_t)handle;
-#else
-    void* handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    free(path);
-    if (!handle) return 2;
-    *out_handle = (int64_t)(intptr_t)handle;
-#endif
-    return 0;
+    return status;
 }
 
 int64_t spl_dlsym(int64_t handle, int64_t name_value) {
@@ -14002,52 +14464,21 @@ int64_t spl_dlsym(int64_t handle, int64_t name_value) {
 }
 
 int64_t spl_dlsym_checked(int64_t handle, int64_t name_value, int64_t* out_symbol) {
-    if (!out_symbol) return 1;
-    *out_symbol = 0;
     char* name = rt_text_cstr_dup(name_value);
-    if (!handle || !name || !name[0]) { free(name); return 1; }
-#ifdef _WIN32
-    FARPROC symbol = GetProcAddress((HMODULE)(intptr_t)handle, name);
+    int64_t status = simple_dynload_sym_checked_v1(handle, name, out_symbol);
     free(name);
-    if (!symbol) return 3;
-    *out_symbol = (int64_t)(intptr_t)symbol;
-#else
-    void* symbol = dlsym((void*)(intptr_t)handle, name);
-    free(name);
-    if (!symbol) return 3;
-    *out_symbol = (int64_t)(intptr_t)symbol;
-#endif
-    return 0;
+    return status;
 }
 
 int64_t spl_dlsym_process_checked(int64_t name_value, int64_t* out_symbol) {
-    if (!out_symbol) return 1;
-    *out_symbol = 0;
     char* name = rt_text_cstr_dup(name_value);
-    if (!name || !name[0]) { free(name); return 1; }
-#ifdef _WIN32
-    HMODULE process = GetModuleHandleA(NULL);
-    if (!process) { free(name); return 3; }
-    FARPROC symbol = GetProcAddress(process, name);
+    int64_t status = simple_dynload_process_sym_checked_v1(name, out_symbol);
     free(name);
-    if (!symbol) return 3;
-    *out_symbol = (int64_t)(intptr_t)symbol;
-#else
-    void* symbol = dlsym(NULL, name);
-    free(name);
-    if (!symbol) return 3;
-    *out_symbol = (int64_t)(intptr_t)symbol;
-#endif
-    return 0;
+    return status;
 }
 
 int64_t spl_dlclose(int64_t handle) {
-    if (!handle) return -1;
-#ifdef _WIN32
-    return FreeLibrary((HMODULE)(intptr_t)handle) ? 0 : -1;
-#else
-    return (int64_t)dlclose((void*)(intptr_t)handle);
-#endif
+    return simple_dynload_close_v1(handle);
 }
 #endif /* !SIMPLE_RUNTIME_DYNLOAD_OWNER */
 
@@ -14487,6 +14918,14 @@ void rt_trap_div_zero(int64_t is_modulo) {
     } else {
         fprintf(stderr, "error[E2001]: division by zero\n  = help: check the divisor before dividing\n");
     }
+    exit(1);
+}
+
+/* Cold-branch entry for integer `**` with a negative exponent: same report and
+ * exit status as the interpreter and the Rust twin (value/collections.rs).
+ * Bug: doc/08_tracking/bug/int_pow_negative_exponent_lanes_differ_2026-12-09.md */
+void rt_trap_negative_exponent(void) {
+    fprintf(stderr, "error: semantic: invalid operation: negative exponent not supported for integers\n");
     exit(1);
 }
 
@@ -15068,6 +15507,50 @@ int64_t rt_enum_box_free(int64_t value) {
     return 1;
 }
 
+/* A compiler-proven private canonical Some. The generic C cleanup keeps
+ * unit singletons and any interned boxes alive; non-interned raw-f64 boxes
+ * are owned by this constructor and always safe to free, and freed scalar
+ * Some boxes also reclaim a direct wide HeapInt/HeapUInt payload box. */
+int64_t rt_option_release_local(int64_t value) {
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (!e || e->enum_id != 1 || !(e->discriminant == 0 || e->discriminant == RT_DISC_SOME)) return 0;
+    if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) {
+        if (!rt_core_unregister_immortal_ptr(e)) return 0;
+        free(e);
+        return 1;
+    }
+    int64_t payload = e->payload;
+    if (rt_enum_box_free(value) != 1) return 0;
+    void* wide = rt_core_as_heap_int(payload);
+    if (!wide) wide = rt_core_as_heap_uint(payload);
+    if (wide && rt_core_unregister_immortal_ptr(wide)) {
+        free(wide);
+    }
+    return 1;
+}
+
+/* Reclaim the cached $word or fresh call-returned box of an inline f64?/f32?
+ * value. Fail-closed twin of Rust's rt_float_option_release_word. */
+int64_t rt_float_option_release_word(int64_t value) {
+    if (!rt_core_is_heap(value)) return 0;
+    if (rt_core_transient_scope_for_new_object() != 0) return 0;
+    if (rt_core_as_heap_float(value)) return rt_float_release_fresh(value);
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (!e || (uint32_t)e->enum_id != RT_OPTION_ENUM_ID || rt_is_none(value)) return 0;
+    if ((__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0) {
+        if (e->transient_scope_id != 0) return 0;
+        if (!rt_core_unregister_immortal_ptr(e)) return 0;
+        free(e);
+        return 1;
+    }
+    int64_t payload = e->payload;
+    int64_t freed = rt_enum_release_fresh(value);
+    if (freed == 1 && rt_core_as_heap_float(payload)) {
+        rt_float_release_fresh(payload);
+    }
+    return freed;
+}
+
 int64_t rt_enum_discriminant(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     return e ? (int64_t)e->discriminant : -1;
@@ -15207,15 +15690,20 @@ int64_t rt_at(int64_t receiver, int64_t index) {
     return rt_string_char_at(receiver, index);
 }
 
-static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, uint8_t returns_native_i64) {
+static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, uint8_t flags, uint16_t text_word) {
     if (!func_ptr || capture_count < 0) return rt_core_nil();
     size_t count = (size_t)capture_count;
-    if (count > (SIZE_MAX - sizeof(RtCoreClosure)) / sizeof(int64_t)) return rt_core_nil();
+    size_t extra = text_word ? sizeof(text_word) : 0;
+    if (count > (SIZE_MAX - sizeof(RtCoreClosure) - extra) / sizeof(int64_t)) return rt_core_nil();
     RtCoreClosure* closure =
-        (RtCoreClosure*)rt_observed_calloc_v1(1, sizeof(RtCoreClosure) + count * sizeof(int64_t));
+        (RtCoreClosure*)rt_observed_calloc_v1(1, sizeof(RtCoreClosure) + count * sizeof(int64_t) + extra);
     if (!closure) return rt_core_nil();
     closure->kind = RT_VALUE_HEAP_CLOSURE;
-    closure->returns_native_i64_v1 = returns_native_i64;
+    closure->returns_native_i64_v1 = flags;
+    if (text_word) {
+        closure->returns_native_i64_v1 |= 2;
+        memcpy(&closure->captures[count], &text_word, sizeof(text_word));
+    }
     closure->func_ptr = func_ptr;
     closure->capture_count = capture_count;
     if (!rt_core_register_closure(closure)) {
@@ -15226,13 +15714,27 @@ static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, u
 }
 
 int64_t rt_closure_new(int64_t func_ptr, int64_t capture_count) {
-    return rt_core_closure_create(func_ptr, capture_count, 0);
+    return rt_core_closure_create(func_ptr, capture_count, 0, 0);
+}
+
+/* Keep existing closure and capture offsets. Only closures carrying a proof
+ * allocate the trailing word, which is never enumerated as a capture. */
+int64_t rt_closure_new_text_borrow(int64_t func_ptr, int64_t capture_count, int64_t word) {
+    return rt_core_closure_create(func_ptr, capture_count, 0, (uint16_t)word);
+}
+
+int64_t rt_closure_borrows_text(int64_t value, int64_t requested) {
+    RtCoreClosure* closure = rt_core_as_closure(value);
+    if (!closure || !(closure->returns_native_i64_v1 & 2)) return 0;
+    uint16_t word;
+    memcpy(&word, &closure->captures[closure->capture_count], sizeof(word));
+    return (word & ~0x7ff) == (requested & ~0x7ff) && (word & requested & 0x7ff) != 0;
 }
 
 /* Only a producer that emits (original_closure) -> raw i64 may opt in. */
 int64_t rt_core_closure_new_native_i64_0_v1(int64_t func_ptr, int64_t capture_count, int64_t pool_abi) {
     if (pool_abi != 1) return rt_core_nil();
-    return rt_core_closure_create(func_ptr, capture_count, 1);
+    return rt_core_closure_create(func_ptr, capture_count, 1, 0);
 }
 
 int64_t rt_closure_returns_native_i64_0_v1(int64_t closure_value) {
@@ -15253,9 +15755,142 @@ int64_t rt_closure_get_capture(int64_t closure_value, int64_t index) {
     return closure->captures[index];
 }
 
+static int64_t rt_seed_closure_create_v1(int64_t entry, uint32_t count) {
+    return rt_closure_new(entry, (int64_t)count);
+}
+
+static int64_t rt_seed_closure_create_text_borrow_v1(int64_t entry, uint32_t count, int64_t word) {
+    return rt_closure_new_text_borrow(entry, (int64_t)count, word);
+}
+
+static uint8_t rt_seed_closure_set_capture_v1(int64_t closure, uint32_t index, int64_t value) {
+    return rt_closure_set_capture(closure, (int64_t)index, value) != 0;
+}
+
+static int64_t rt_seed_closure_get_capture_v1(int64_t closure, uint32_t index) {
+    return rt_closure_get_capture(closure, (int64_t)index);
+}
+
+const RtSeedClosureAbiV1* rt_seed_closure_abi_v1(void) {
+    static const RtSeedClosureAbiV1 abi = {
+        .create = rt_seed_closure_create_v1,
+        .create_text_borrow = rt_seed_closure_create_text_borrow_v1,
+        .set_capture = rt_seed_closure_set_capture_v1,
+        .get_capture = rt_seed_closure_get_capture_v1
+    };
+    return &abi;
+}
+
+
 int64_t rt_closure_func_ptr(int64_t closure_value) {
     RtCoreClosure* closure = rt_core_as_closure(closure_value);
     return closure ? closure->func_ptr : 0;
+}
+
+/* Todo 1124: the 16-bit boundary-facts word the compiler stamps on a closure
+ * at creation (what its entry does with the f64 boxes crossing it). Twin of
+ * Rust rt_closure_set_boundary_facts / rt_closure_boundary_facts; stored in
+ * the otherwise unused reserved[2]. 0 = nothing known. */
+int64_t rt_closure_set_boundary_facts(int64_t closure_value, int64_t facts) {
+    RtCoreClosure* closure = rt_core_as_closure(closure_value);
+    if (!closure) return 0;
+    uint16_t word = (uint16_t)((uint64_t)facts & 0xFFFFu);
+    memcpy(closure->reserved, &word, sizeof(word));
+    return 1;
+}
+
+int64_t rt_closure_boundary_facts(int64_t closure_value) {
+    RtCoreClosure* closure = rt_core_as_closure(closure_value);
+    if (!closure) return 0;
+    uint16_t word;
+    memcpy(&word, closure->reserved, sizeof(word));
+    return (int64_t)word;
+}
+
+/* Todo 1124: 1 when the closure -- asked right after rt_closure_new -- is
+ * owned by no transient scope or session (scope id 0), so only the compiler's
+ * block-end rt_closure_release_fresh can free it. The compiler releases only
+ * a closure whose creation answered 1: a scope end may free a scoped closure
+ * mid-block and its address be reused, which a release-time check cannot
+ * tell apart. Twin of Rust's rt_closure_unscoped. */
+int64_t rt_closure_unscoped(int64_t closure_value) {
+    RtCoreClosure* closure = rt_core_as_closure(closure_value);
+    return closure && closure->transient_scope_id == 0 ? 1 : 0;
+}
+
+/* Todo 1149: the release token of the object a local's `Let` just stored (a
+ * raw struct block, or a heap array/enum/dict holding struct blocks), taken
+ * right after it was made: 1 = no transient scope or session owns it; -id =
+ * the live transient scope `id` owns it; 0 = a session owns it (or not a heap
+ * value). The compiler releases it only when rt_object_release_ok accepts the
+ * token: a scope end between creation and release already freed a scoped
+ * object and its address may be reused, but scope ids are never reused. A
+ * raw block answers from the transient owner table (a paused scope's block is
+ * unowned) or the persistent registry; a container from its
+ * transient_scope_id. Twin of Rust's rt_object_unscoped. */
+static int64_t rt_core_object_scope_token(void) {
+    return rt_core_transient_array_scope_active ? -(int64_t)rt_core_transient_array_scope_id : 0;
+}
+
+static int64_t rt_core_object_container_token(uint32_t scope_id) {
+    if (scope_id == 0) return 1;
+    return rt_core_transient_array_scope_active && scope_id == rt_core_transient_array_scope_id
+               ? rt_core_object_scope_token()
+               : 0;
+}
+
+int64_t rt_object_unscoped(int64_t value) {
+    if (!rt_core_is_heap(value)) return 0;
+    /* No scope or session live: nothing can own it (the common case). */
+    if (!rt_core_transient_array_scope_active && !rt_core_session_heap_live_id) return 1;
+    void* ptr = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    int8_t owned = 0;
+    if (rt_transient_raw_owner_query(ptr, NULL, &owned)) return owned ? rt_core_object_scope_token() : 1;
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    uint64_t stored = 0;
+    if (spl_persistent_raw_stored_v1((uintptr_t)ptr, &stored)) return 1;
+#else
+    size_t stored = 0;
+    if (rt_persistent_raw_lookup_stored(ptr, &stored)) return 1;
+#endif
+    RtCoreArray* array = rt_core_as_registered_array(value);
+    if (array) return rt_core_object_container_token(array->transient_scope_id);
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (e) return rt_core_object_container_token(e->transient_scope_id);
+    RtCoreDict* d = rt_core_as_dict(value);
+    if (d) return rt_core_object_container_token(d->transient_scope_id);
+    return 1; /* untracked by any scope or session (as Rust answers) */
+}
+
+/* Todo 1149: 1 when an object whose creation answered `token` may be
+ * released now: it was unowned, or its owning scope is still this thread's
+ * live scope. Twin of Rust's rt_object_release_ok. */
+int64_t rt_object_release_ok(int64_t token) {
+    return spl_object_release_allowed(token, token < 0 ? rt_transient_array_scope_identity_v1() : 0);
+}
+
+
+/* Todo 1124: free a closure the compiler proved dead (created and only
+ * called in one block) whose creation rt_closure_unscoped answered 1.
+ * Refuses (0) a non-closure, a closure owned by a transient scope and a
+ * pinned closure (its last rt_closure_release frees it). Captures are not
+ * freed. Twin of Rust's rt_closure_release_fresh. */
+int64_t rt_closure_release_fresh(int64_t closure_value) {
+    RtCoreClosure* closure = rt_core_as_closure(closure_value);
+    if (!closure || closure->transient_scope_id != 0) return 0;
+    rt_core_heap_lifecycle_acquire();
+    int erased = 0;
+    if (!spl_closure_pin_find_locked(closure)) {
+        erased = rt_core_immortal_registry_erase((uintptr_t)closure);
+        if (erased) {
+            atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
+            core_transient_share_forget((uintptr_t)closure);
+        }
+    }
+    rt_core_heap_lifecycle_release();
+    if (!erased) return 0;
+    core_registered_object_free(closure);
+    return 1;
 }
 
 /* Pin a closure for a deferred consumer (see RtCoreClosurePin). Returns 1 when
@@ -15350,14 +15985,37 @@ void spl_closure_pin_stats(int64_t* retains, int64_t* releases, int64_t* live) {
 typedef int64_t (*RtArrayElemFn)(int64_t, int64_t);
 typedef int64_t (*RtArrayFoldFn)(int64_t, int64_t, int64_t);
 
+/* Callback parameter facts encode arity + 1 in bits 11..14. */
+static int spl_core_callback_consumes(int64_t closure, int arity, int parameter) {
+    int64_t facts = rt_closure_boundary_facts(closure);
+    return ((facts >> 11) & 15) == arity + 1 && (facts & (1 << parameter));
+}
+
+/* A packed read creates a float box. Only a consumed parameter gives
+ * this loop ownership; capture the token before entering the callback. */
+static int64_t spl_core_callback_item_at(SplArray* array, int64_t i, int consumes, int64_t* token) {
+    RtCoreArray* a = rt_core_array_ptr(array);
+    *token = 0;
+    if (!a || i < 0 || i >= a->len) return rt_core_nil();
+    int64_t item = spl_core_slot_value(a, i);
+    if (consumes && (a->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)) {
+        *token = rt_float_unscoped_token(item);
+    }
+    return item;
+}
+
 int64_t rt_array_map(SplArray* array, int64_t closure_value) {
     SplArray* result = rt_array_new(rt_array_len(array));
     if (!result) return rt_core_nil();
     int64_t func_ptr = rt_closure_func_ptr(closure_value);
     if (!func_ptr) return (int64_t)(uintptr_t)result;
     RtArrayElemFn func = (RtArrayElemFn)(uintptr_t)func_ptr;
+    int consumes = spl_core_callback_consumes(closure_value, 1, 0);
     for (int64_t i = 0; i < rt_array_len(array); i++) {
-        rt_array_push(result, func(closure_value, spl_core_array_value_at(array, i)));
+        int64_t token;
+        int64_t item = spl_core_callback_item_at(array, i, consumes, &token);
+        rt_array_push(result, func(closure_value, item));
+        if (token) rt_float_release_fresh(token);
     }
     return (int64_t)(uintptr_t)result;
 }
@@ -15376,6 +16034,14 @@ int64_t rt_array_each(SplArray* array, int64_t closure_value) {
     return receiver;
 }
 
+/* The seed may use an owned scratch closure only for a nonempty permanent
+ * packed fold. This query grants no ownership and changes no array state. */
+int8_t rt_seed_can_wrap_float_fold_v1(SplArray* value, int64_t init) {
+    RtCoreArray* array = rt_core_array_ptr(value);
+    return array && (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) && array->len > 0
+        && rt_core_transient_scope_for_new_object() == 0 && rt_value_is_float(init);
+}
+
 /* Left fold. `init` comes FIRST, matching the interpreter's `reduce(init,
  * func)` (interpreter_method/collections.rs) which invokes the function as
  * `(acc, item)` (interpreter_helpers/collections.rs). Reversing either order
@@ -15386,8 +16052,12 @@ int64_t rt_array_reduce(SplArray* array, int64_t init, int64_t closure_value) {
     if (!func_ptr) return init;
     RtArrayFoldFn func = (RtArrayFoldFn)(uintptr_t)func_ptr;
     int64_t acc = init;
+    int consumes_item = spl_core_callback_consumes(closure_value, 2, 1);
     for (int64_t i = 0; i < rt_array_len(array); i++) {
-        acc = func(closure_value, acc, spl_core_array_value_at(array, i));
+        int64_t item_token;
+        int64_t item = spl_core_callback_item_at(array, i, consumes_item, &item_token);
+        acc = func(closure_value, acc, item);
+        if (item_token) rt_float_release_fresh(item_token);
     }
     return acc;
 }
@@ -15472,10 +16142,14 @@ int64_t rt_array_filter(SplArray* array, int64_t closure_value) {
     int64_t func_ptr = rt_closure_func_ptr(closure_value);
     if (!func_ptr) return (int64_t)(uintptr_t)result;
     RtArrayElemFn func = (RtArrayElemFn)(uintptr_t)func_ptr;
+    int consumes_item = spl_core_callback_consumes(closure_value, 1, 0);
     for (int64_t i = 0; i < rt_array_len(array); i++) {
-        int64_t item = spl_core_array_value_at(array, i);
+        int64_t token;
+        int64_t item = spl_core_callback_item_at(array, i, consumes_item, &token);
         if (rt_core_value_truthy(func(closure_value, item))) {
             rt_array_push(result, item);
+        } else if (token) {
+            rt_float_release_fresh(token);
         }
     }
     return (int64_t)(uintptr_t)result;
@@ -15561,15 +16235,15 @@ int64_t rt_array_any(SplArray* array, int64_t closure_value) {
  * rt_array_index_of, whose -1 doubles as the receiver-mismatch sentinel. This
  * had a runtime_sffi spec and a Rust definition but no definition here at all,
  * so `arr.index_of(v)` was an unresolved symbol on the C lane. */
-int64_t rt_array_index_of(SplArray* array, int64_t value) {
-    RtCoreArray* packed = rt_core_array_ptr(array);
-    if (!packed) return -1;
+static int64_t rt_array_search_index(RtCoreArray* packed, int64_t value, int reverse) {
+    const int64_t len = packed->len;
     if (packed->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         /* rt_native_eq of two floats is `==` (NaN never matches, -0.0
          * matches 0.0); a float never equals a non-float needle. */
         if (!rt_core_is_float(value)) return -1;
         double want = rt_core_as_float(value);
-        for (int64_t i = 0; i < packed->len; i++) {
+        for (int64_t offset = 0; offset < len; offset++) {
+            const int64_t i = reverse ? len - 1 - offset : offset;
             if (((const double*)packed->data)[i] == want) return i;
         }
         return -1;
@@ -15597,17 +16271,29 @@ int64_t rt_array_index_of(SplArray* array, int64_t value) {
         } else {
             return -1;
         }
-        for (int64_t i = 0; i < packed->len; i++) {
+        for (int64_t offset = 0; offset < len; offset++) {
+            const int64_t i = reverse ? len - 1 - offset : offset;
             uint64_t slot = is_bytes ? (uint64_t)((uint8_t*)packed->data)[i]
                                      : ((uint64_t*)packed->data)[i];
             if (slot == want) return i;
         }
         return -1;
     }
-    for (int64_t i = 0; i < rt_array_len(array); i++) {
-        if (rt_native_eq(rt_array_get(array, i), value)) return i;
+    for (int64_t offset = 0; offset < len; offset++) {
+        const int64_t i = reverse ? len - 1 - offset : offset;
+        if (rt_native_eq(rt_array_get((SplArray*)packed, i), value)) return i;
     }
     return -1;
+}
+
+int64_t rt_array_index_of(SplArray* array, int64_t value) {
+    RtCoreArray* packed = rt_core_array_ptr(array);
+    return packed ? rt_array_search_index(packed, value, 0) : -1;
+}
+
+int64_t rt_array_last_index_of(SplArray* array, int64_t value) {
+    RtCoreArray* packed = rt_core_array_ptr(array);
+    return packed ? rt_array_search_index(packed, value, 1) : -1;
 }
 
 /* Receiver-polymorphic index_of: array first, then text. Dispatch is by trial
@@ -15736,6 +16422,37 @@ int64_t rt_bdd_has_failure(void) {
 
 void rt_bdd_note_skip(void) {
     rt_bdd_skipped += 1;
+}
+
+/* Legacy literal skip tags carry no tracked justification. Match the
+ * interpreter and JIT policy at execution time, including cached builds. */
+static int rt_bdd_skip_tag_rejected(void) {
+    const char* raw = spl_env_get("SIMPLE_SAFETY_PROFILE");
+    if (!raw) return 0;
+    while (*raw && (unsigned char)*raw <= ' ') raw++;
+    char profile[32];
+    size_t n = 0;
+    while (*raw && (unsigned char)*raw > ' ') {
+        if (n + 1 == sizeof(profile)) return 0;
+        profile[n++] = rt_ascii_lower((unsigned char)*raw++);
+    }
+    while (*raw && (unsigned char)*raw <= ' ') raw++;
+    if (*raw) return 0;
+    profile[n] = 0;
+    return !strcmp(profile, "critical") || !strcmp(profile, "verified") ||
+           !strcmp(profile, "mission-critical") || !strcmp(profile, "mission_critical");
+}
+
+void rt_bdd_skip_tag_rv(int64_t name_rv) {
+    if (rt_bdd_skip_tag_rejected()) {
+        rt_bdd_it_start_rv(name_rv);
+        fputs(" (skip tag requires a tracked reason under critical)", stdout);
+        rt_bdd_it_end(0);
+    } else {
+        rt_bdd_note_skip();
+        rt_bdd_print_text(name_rv);
+        fputs(" (skipped)\n", stdout);
+    }
 }
 
 /* std.spec fail(msg) twin of the Rust rt_bdd_fail_rv. */
@@ -16349,6 +17066,12 @@ int64_t rt_index_get(int64_t collection, int64_t idx) {
 int64_t rt_get(int64_t collection, int64_t idx) {
     RtCoreArray* a = rt_core_as_array(collection);
     if (a) {
+        if (a->flags & RT_CORE_ARRAY_FLAG_TUPLE) {
+            if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_core_nil();
+            int64_t raw_idx = idx >> 3;
+            if (raw_idx < 0 || raw_idx >= a->len) return rt_core_nil();
+            return rt_tuple_get(collection, raw_idx);
+        }
         if ((idx & RT_VALUE_TAG_MASK) != RT_VALUE_TAG_INT) return rt_enum_new(1, 1, rt_core_nil());
         return rt_array_at((SplArray*)a, idx >> 3);
     }
@@ -16545,6 +17268,16 @@ static uint64_t rt_core_dict_hash(RtCoreDict* d, int64_t k, int inserting) {
             return rt_core_dict_array_hash(a, 0);
         }
     }
+    /* Struct AND class values reach here as raw rt_alloc blocks tagged
+     * TAG_HEAP, and nothing the runtime records tells them apart: codegen
+     * allocates both through the same path, rt_struct_alloc_typed's type id is
+     * a name hash with no struct/class kind, and a struct copy is an untyped
+     * rt_alloc block. Hashing by value would merge distinct field-equal class
+     * objects (visited sets, memo tables), so these keys stay IDENTITY-keyed,
+     * consistent with rt_core_dict_key_eq. A copied struct key therefore
+     * misses; value semantics needs a codegen-recorded struct-only marker.
+     * See dict_struct_key_identity_keyed_copied_key_misses_2026-09-13 and
+     * src/runtime/test/rt_dict_struct_key_hash_selfcheck.c. */
     return rt_core_dict_mix((uint64_t)k);
 }
 
@@ -17098,10 +17831,17 @@ static char* rt_core_string_to_cpath(int64_t value);
  * That is the rt_file_is_char_device defect (fixed 81fca37cdd4); every rt_*
  * path entry point must copy through this helper before calling libc.
  * ------------------------------------------------------------------------- */
+#if defined(_WIN32)
+#include "platform/runtime_win_long_path.h"
+#endif
 #define RT_TEXT_PATH_MAX 4096
 static int rt_text_arg_to_path(const uint8_t* ptr, uint64_t len, char* buf, size_t buf_size) {
     if (!ptr && len != 0) return 0;
     if (len >= (uint64_t)buf_size) return 0;
+#if defined(_WIN32)
+    int mapped = rt_win_map_tmp((const char*)ptr, (size_t)len, buf, buf_size);
+    if (mapped != 0) return mapped > 0;
+#endif
     if (len != 0) memcpy(buf, ptr, (size_t)len);
     buf[(size_t)len] = '\0';
     return 1;
@@ -17146,9 +17886,6 @@ SPL_CORE_C_WEAK double rt_time_now_seconds_f64(void) {
 }
 #endif /* !SIMPLE_RUNTIME_TIMESTAMP_OWNER */
 
-#if defined(_WIN32)
-#include "platform/runtime_win_long_path.h"
-#endif
 
 /* Same POSIX file-deletion semantics as runtime.c's rt_remove, but NOT its
  * `const char* path` signature: `extern fn rt_remove(path: text) -> i64`
@@ -17487,9 +18224,8 @@ int64_t rt_mmap(int64_t path_value, int64_t size, int64_t offset, int64_t readon
     int64_t len = rt_string_len(path_value);
     char path[4096];
     if (!bytes || len <= 0 || len >= (int64_t)sizeof(path)) return 0;
-    memcpy(path, bytes, (size_t)len);
-    path[len] = '\0';
-    if (strlen(path) != (size_t)len) return 0;
+    if (memchr(bytes, '\0', (size_t)len) ||
+        !rt_text_arg_to_path(bytes, (uint64_t)len, path, sizeof(path))) return 0;
     uint64_t end = (uint64_t)offset + (uint64_t)size;
     if (end < (uint64_t)offset) return 0;
 #if defined(_WIN32)
@@ -17553,9 +18289,8 @@ int64_t rt_mmap_create(int64_t path_value, int64_t size) {
     int64_t len = rt_string_len(path_value);
     char path[4096];
     if (!bytes || len <= 0 || len >= (int64_t)sizeof(path)) return 0;
-    memcpy(path, bytes, (size_t)len);
-    path[len] = '\0';
-    if (strlen(path) != (size_t)len) return 0;
+    if (memchr(bytes, '\0', (size_t)len) ||
+        !rt_text_arg_to_path(bytes, (uint64_t)len, path, sizeof(path))) return 0;
 #if defined(_WIN32)
     HANDLE file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -18704,11 +19439,11 @@ int64_t rt_path_absolute(const uint8_t* path_ptr, uint64_t path_len) {
     if (!path_ptr || path_len > (uint64_t)SIZE_MAX - 1) {
         return rt_string_new(NULL, 0);
     }
-    char* path = (char*)rt_observed_malloc_v1((size_t)path_len + 1);
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
     if (!path) return rt_string_new(NULL, 0);
-    memcpy(path, path_ptr, (size_t)path_len);
-    path[(size_t)path_len] = '\0';
-
+#if defined(_WIN32)
+    path_len = strlen(path);
+#endif
 #if defined(__linux__) && defined(SYS_openat2) && defined(O_PATH) && defined(RESOLVE_NO_SYMLINKS)
     if (rt_linux_absolute_path_is_canonical(path, (size_t)path_len)) {
         int64_t result = rt_string_new((const uint8_t*)path, path_len);
@@ -20103,6 +20838,19 @@ static char* rt_core_text_arg_to_cstr(const uint8_t* ptr, uint64_t len) {
     return out;
 }
 
+/* Only file paths inherit the Windows /tmp mount. Environment keys and
+ * values use rt_core_text_arg_to_cstr directly and must remain literal. */
+static char* rt_core_path_arg_to_cstr(const uint8_t* ptr, uint64_t len) {
+#if defined(_WIN32)
+    if ((!ptr && len != 0) || len > SIZE_MAX - 1) return NULL;
+    char mapped[RT_TEXT_PATH_MAX];
+    int status = rt_win_map_tmp((const char*)ptr, (size_t)len, mapped, sizeof(mapped));
+    if (status < 0) return NULL;
+    if (status > 0) return rt_core_text_arg_to_cstr((const uint8_t*)mapped, strlen(mapped));
+#endif
+    return rt_core_text_arg_to_cstr(ptr, len);
+}
+
 int64_t rt_path_join(
     const uint8_t* left,
     uint64_t left_len,
@@ -20409,11 +21157,7 @@ int8_t rt_env_remove(const uint8_t* key_ptr, uint64_t key_len) {
 static char* rt_core_string_to_cpath(int64_t value) {
     RtCoreString* s = rt_core_as_string_or_data(value);
     if (!s) return NULL;
-    char* out = (char*)rt_observed_malloc_v1((size_t)s->len + 1);
-    if (!out) return NULL;
-    if (s->len > 0) memcpy(out, s->data, (size_t)s->len);
-    out[s->len] = '\0';
-    return out;
+    return rt_core_path_arg_to_cstr((const uint8_t*)s->data, s->len);
 }
 
 static const uint8_t* rt_core_string_bytes(int64_t value, uint64_t* len_out) {
@@ -20573,7 +21317,7 @@ failed:
  * RuntimeFuncSpec's declared 4-I64-param shape -- see the file-header note
  * above; the real call site only ever sets up these 3 words. */
 int32_t rt_file_open(const uint8_t* path_ptr, uint64_t path_len, int32_t mode) {
-    char* path = rt_core_text_arg_to_cstr(path_ptr, path_len);
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
     if (!path) return -1;
     int fd = -1;
 #if defined(_WIN32)
@@ -20665,7 +21409,7 @@ static int64_t native_win_final_path_text(const wchar_t* final_path, DWORD lengt
 #endif
 
 int64_t rt_file_canonicalize(const uint8_t* path_ptr, uint64_t path_len) {
-    char* path = rt_core_text_arg_to_cstr(path_ptr, path_len);
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
     if (!path) return rt_core_nil();
     if (path[0] == '\0') { free(path); return rt_core_nil(); }
 #if defined(_WIN32)
@@ -20710,7 +21454,7 @@ int64_t rt_file_canonicalize(const uint8_t* path_ptr, uint64_t path_len) {
  * on '\n', a trailing '\r' is stripped from each line, and a final trailing
  * newline does NOT produce a spurious empty trailing element. */
 int64_t rt_file_read_lines(const uint8_t* path_ptr, uint64_t path_len) {
-    char* path = rt_core_text_arg_to_cstr(path_ptr, path_len);
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
     if (!path) return rt_core_nil();
     FILE* f = RT_FOPEN_READ_SHARED(path);
     free(path);
@@ -20749,7 +21493,7 @@ int64_t rt_file_read_lines(const uint8_t* path_ptr, uint64_t path_len) {
  * files >= 4 KiB on POSIX hosts, falling back to fopen/fread for smaller or
  * non-regular files (or if mmap is unsupported by the underlying filesystem). */
 int64_t rt_file_mmap_read_bytes(const uint8_t* path_ptr, uint64_t path_len) {
-    char* path = rt_core_text_arg_to_cstr(path_ptr, path_len);
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
     if (!path) return rt_core_nil();
 #if !defined(_WIN32) && !defined(__simpleos__)
     int fd = open(path, O_RDONLY);
@@ -22218,6 +22962,10 @@ int64_t rt_platform_name(void) {
     const char* name = "linux";
 #elif defined(__illumos__)
     const char* name = "illumos";
+#elif defined(__OpenBSD__)
+    const char* name = "openbsd";
+#elif defined(__NetBSD__)
+    const char* name = "netbsd";
 #elif defined(__sun) && defined(__SVR4)
     const char* name = "solaris";
 #else
@@ -22272,7 +23020,7 @@ static int rt_core_file_write_data(
     const char* mode
 ) {
     if (!path_ptr || (!data && data_len != 0) || path_len > SIZE_MAX - 1) return 0;
-    char* path = rt_core_text_arg_to_cstr(path_ptr, path_len);
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
     if (!path) return 0;
     FILE* f = rt_crt_fopen(path, mode);
     free(path);
@@ -22856,11 +23604,8 @@ int64_t rt_file_read_bytes(const uint8_t* path_ptr, uint64_t path_len) {
      * raw 0: the declared type is `[u8]?` and a 0 word is not nil, so a missing
      * file read back as an empty success. */
     if (!path_ptr || path_len > SIZE_MAX - 1) return rt_core_nil();
-    char* path = (char*)rt_observed_malloc_v1((size_t)path_len + 1);
+    char* path = rt_core_path_arg_to_cstr(path_ptr, path_len);
     if (!path) return rt_core_nil();
-    memcpy(path, path_ptr, (size_t)path_len);
-    path[path_len] = '\0';
-
     FILE* f = RT_FOPEN_READ_SHARED(path);
     free(path);
     if (!f) return rt_core_nil();
@@ -23353,45 +24098,13 @@ int64_t rt_file_publish_noreplace(const uint8_t* staged_ptr, uint64_t staged_len
      * routinely exceeds it, failing with ERROR_PATH_NOT_FOUND (3), which
      * collapsed four layers up into the opaque "AOT object publication
      * failed". Prefer the wide, extended-length-prefixed call so both
-     * endpoints can exceed MAX_PATH. */
-    {
-        wchar_t* wide_staged = spl_widen_long_path(staged);
-        wchar_t* wide_dest = wide_staged ? spl_widen_long_path(destination) : NULL;
-        if (wide_staged && wide_dest) {
-            BOOL ok = MoveFileExW(wide_staged, wide_dest, MOVEFILE_WRITE_THROUGH);
-            DWORD werror = ok ? 0 : GetLastError();
-            free(wide_staged); free(wide_dest);
-            if (ok) return 1;
-            if (werror == ERROR_ALREADY_EXISTS || werror == ERROR_FILE_EXISTS) return 0;
-            rt_secure_temp_dir_diag("rt_file_publish_noreplace MoveFileExW", destination);
-            return -1;
-        }
-        free(wide_staged); free(wide_dest);
-    }
-    if (MoveFileExA(staged, destination, MOVEFILE_WRITE_THROUGH)) return 1;
-    {
-        DWORD error = GetLastError();
-        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) return 0;
-        rt_secure_temp_dir_diag("rt_file_publish_noreplace MoveFileExA", destination);
-        return -1;
-    }
+     * endpoints can exceed MAX_PATH. The body is shared with runtime.c's weak
+     * twin in runtime_file_copy_publish_impl.h; this file keeps its own
+     * spl_widen_long_path and diagnostic hook. */
+    return spl_file_publish_noreplace_win(staged, destination,
+        spl_widen_long_path, rt_secure_temp_dir_diag);
 #else
-#if defined(__linux__) && defined(SYS_renameat2)
-    if (syscall(SYS_renameat2, AT_FDCWD, staged, AT_FDCWD, destination, 1) == 0) return 1;
-    if (errno == EEXIST) return 0;
-    if (errno != ENOSYS && errno != EINVAL) return -1;
-#endif
-#if defined(__APPLE__)
-    /* Preserve no-replace semantics for both files and directories. */
-    if (renamex_np(staged, destination, RENAME_EXCL) == 0) return 1;
-    if (errno == EEXIST) return 0;
-    if (errno != ENOTSUP && errno != EOPNOTSUPP && errno != EINVAL) return -1;
-#endif
-    struct stat source_stat;
-    if (lstat(staged, &source_stat) != 0 || !S_ISREG(source_stat.st_mode)) return -1;
-    if (link(staged, destination) != 0) return errno == EEXIST ? 0 : -1;
-    (void)unlink(staged);
-    return 1;
+    return spl_file_publish_noreplace_posix(staged, destination);
 #endif
 }
 
@@ -23404,29 +24117,15 @@ int rt_file_copy(const uint8_t* src_ptr, uint64_t src_len,
     if (!rt_text_arg_to_path(dst_ptr, dst_len, dst, sizeof(dst))) return 0;
     FILE* in = rt_crt_fopen(src, "rb");
     if (!in) return 0;
+    unsigned int source_mode = 0;
 #if !defined(_WIN32)
     struct stat source_stat;
     if (fstat(fileno(in), &source_stat) != 0) { fclose(in); return 0; }
+    source_mode = (unsigned int)source_stat.st_mode;
 #endif
     FILE* out = rt_crt_fopen(dst, "wb");
     if (!out) { fclose(in); return 0; }
-    uint8_t buf[65536];
-    int ok = 1;
-    size_t got;
-    while ((got = fread(buf, 1, sizeof(buf), in)) > 0) {
-        if (fwrite(buf, 1, got, out) != got) { ok = 0; break; }
-    }
-    if (ferror(in) || fflush(out) != 0) ok = 0;
-#if !defined(_WIN32)
-    /* BuildRunner publishes this copy as the executable artifact. Preserve
-     * ordinary permissions from the opened source, independent of umask or
-     * an existing destination's mode; never propagate privilege bits. Apply
-     * only after the bytes are flushed, through the already-open destination. */
-    if (ok && fchmod(fileno(out), source_stat.st_mode & 0777) != 0) ok = 0;
-#endif
-    if (fclose(out) != 0) ok = 0;
-    if (fclose(in) != 0) ok = 0;
-    return ok;
+    return spl_file_copy_streams_close(in, out, source_mode);
 }
 
 int rt_file_copy_create_excl_no_follow(
@@ -23463,28 +24162,7 @@ int rt_file_copy_create_excl_no_follow(
     int output = open(dst,
         O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (output < 0) { close(input); return 0; }
-    int ok = 1;
-    unsigned char buffer[65536];
-    for (;;) {
-        ssize_t count = read(input, buffer, sizeof(buffer));
-        if (count == 0) break;
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            ok = 0; break;
-        }
-        ssize_t offset = 0;
-        while (offset < count) {
-            ssize_t written = write(output, buffer + offset,
-                (size_t)(count - offset));
-            if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) { ok = 0; break; }
-            offset += written;
-        }
-        if (!ok) break;
-    }
-    if (ok && fsync(output) != 0) ok = 0;
-    if (close(output) != 0) ok = 0;
-    if (close(input) != 0) ok = 0;
+    int ok = spl_file_copy_fds_close(input, output);
     if (!ok) unlink(dst);
     return ok;
 #endif
@@ -24119,9 +24797,11 @@ bool rt_set_current_dir(const uint8_t* path_ptr, uint64_t path_len) {
     if (!path_ptr || path_len == 0 || path_len >= 4096) return false;
     if (memchr(path_ptr, '\0', (size_t)path_len)) return false;
 #if defined(_WIN32)
+    char path[4096];
+    if (!rt_text_arg_to_path(path_ptr, path_len, path, sizeof(path))) return false;
     wchar_t wide[4096];
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)path_ptr,
-                                (int)path_len, wide, 4095);
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path,
+                                (int)strlen(path), wide, 4095);
     if (n <= 0) return false;
     wide[n] = L'\0';
     return SetCurrentDirectoryW(wide) != 0;
@@ -24166,11 +24846,13 @@ int64_t rt_time_now_unix_micros(void) {
 #if defined(_WIN32)
     /* Same cause as rt_time_now_ns: `clock_gettime` becomes the unresolved
        `clock_gettime64` and is stubbed, so this returned -1 and rt_time_ms
-       with it. GetSystemTimeAsFileTime is 100 ns ticks since 1601-01-01;
+       with it. GetSystemTimePreciseAsFileTime is 100 ns ticks since
+       1601-01-01 (unlike GetSystemTimeAsFileTime's ~1 ms system tick, which
+       collapses sub-millisecond benchmarks to 0 elapsed micros);
        11644473600 seconds separate that epoch from the Unix one. */
     FILETIME ft;
     ULARGE_INTEGER u;
-    GetSystemTimeAsFileTime(&ft);
+    GetSystemTimePreciseAsFileTime(&ft);
     u.LowPart = ft.dwLowDateTime;
     u.HighPart = ft.dwHighDateTime;
     /* 100 ns ticks -> microseconds, then rebase onto the Unix epoch. */
@@ -26862,13 +27544,30 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
         int d_bytes = da && (da->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
         int s_bytes = sa && (sa->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
         if (d_bytes || s_bytes) {
-            if (!d_bytes || !s_bytes) return 0;
+            if (!da || !sa) return 0;
+            if (d_bytes && s_bytes) {
+                if (n <= 0) return 1;
+                if (!rt_core_array_reserve(d, da->len + n)) return 0;
+                da = rt_core_array_ptr(d);
+                sa = rt_core_array_ptr(s); /* s may be d: reserve can move data */
+                memmove((uint8_t*)da->data + da->len, sa->data, (size_t)n);
+                da->len += n;
+                return 1;
+            }
+            /* Convert [u8] <-> generic tagged array element-wise, mirroring
+             * [u64] <-> generic below, while still refusing [u8] <-> [u64]/[f64]/tuple. */
+            if ((da->flags & (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_F64_PACKED | RT_CORE_ARRAY_FLAG_TUPLE)) ||
+                (sa->flags & (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_F64_PACKED | RT_CORE_ARRAY_FLAG_TUPLE))) {
+                return 0;
+            }
             if (n <= 0) return 1;
             if (!rt_core_array_reserve(d, da->len + n)) return 0;
             da = rt_core_array_ptr(d);
-            sa = rt_core_array_ptr(s); /* s may be d: reserve can move data */
-            memmove((uint8_t*)da->data + da->len, sa->data, (size_t)n);
-            da->len += n;
+            sa = rt_core_array_ptr(s);
+            for (i = 0; i < n; i++) {
+                spl_core_store_element(da, da->len, spl_core_slot_value(sa, i));
+                da->len++;
+            }
             return 1;
         }
         /* [u64] arrays hold RAW int64 words in host byte order; generic arrays
@@ -26924,6 +27623,59 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
     for (i = 0; i < n; i++) {
         if (!rt_array_push(d, rt_array_get(s, i))) return 0;
     }
+    return 1;
+}
+
+/* Checked floating destination for source-level extend; the generic bulk ABI
+ * above also serves raw-copy callers and has no destination precision. */
+int8_t rt_float_array_extend(SplArray* dst, SplArray* src, int64_t bits, int64_t word_hint) {
+    RtCoreArray* d = rt_core_array_ptr(dst);
+    RtCoreArray* s = rt_core_array_ptr(src);
+    if (!d || !s || (bits != 32 && bits != 64) ||
+        (d->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_TUPLE)) ||
+        ((d->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) && !(d->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)) ||
+        (s->flags & RT_CORE_ARRAY_FLAG_TUPLE)) {
+        fprintf(stderr, "Runtime error: floating array extend expects an array argument and a floating destination.\n");
+        exit(70);
+    }
+    int64_t n = s->len, first = d->len;
+    if (first < 0 || n < 0 || first > PTRDIFF_MAX / 8 || n > PTRDIFF_MAX / 8 - first) return 0;
+    if (!n) return 1;
+    int src_floats = (s->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
+    int src_words = (s->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
+    int src_bytes = (s->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
+    if (!src_floats && !src_words && !src_bytes) {
+        for (int64_t i = 0; i < n; i++)
+            (void)rt_float_array_numeric_input(((const int64_t*)s->data)[i], bits);
+    }
+    if (!rt_core_array_reserve(dst, first + n)) return 0;
+    int dst_floats = (d->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
+    if (src_floats && dst_floats && bits == 64) {
+        memmove((double*)d->data + first, s->data, (size_t)n * sizeof(double));
+    } else {
+        for (int64_t i = 0; i < n; i++) {
+            double value;
+            if (src_floats) {
+                value = ((const double*)s->data)[i];
+                if (bits == 32) value = (double)(float)value;
+            } else if (src_bytes) {
+                value = ((const uint8_t*)s->data)[i];
+            } else if (src_words && word_hint < 0) {
+                int64_t word = ((const int64_t*)s->data)[i];
+                value = bits == 32 ? (double)(float)word : (double)word;
+            } else if (src_words) {
+                /* Native signed-word arrays keep tagged signed boxes. A
+                 * physically packed source without a static hint is u64. */
+                uint64_t word = ((const uint64_t*)s->data)[i];
+                value = bits == 32 ? (double)(float)word : (double)word;
+            } else {
+                value = rt_float_array_numeric_input(((const int64_t*)s->data)[i], bits);
+            }
+            if (dst_floats) ((double*)d->data)[first + i] = value;
+            else ((int64_t*)d->data)[first + i] = rt_value_float(value);
+        }
+    }
+    d->len = first + n;
     return 1;
 }
 
@@ -27276,6 +28028,30 @@ int8_t rt_file_write_bytes_array(int64_t path, int64_t data) {
     }
     free(buf);
     return ok;
+}
+
+/* Array-valued entry for compiled Simple `[u8]` (runtime array value, not a
+ * ptr/len pair): decode like rt_file_write_bytes_array, then append the record
+ * to a claimed trace fd with rt_mem_trace_append_bytes. Rust twin:
+ * rt_mem_trace_append_array in compiler_rust/runtime/src/value/sffi/file_io/file_ops.rs. */
+int8_t rt_mem_trace_append_array(int64_t fd, int64_t data) {
+    SplArray* a = (SplArray*)(intptr_t)data;
+    int64_t n, i;
+    unsigned char buf[4096];
+    int packed;
+    if (a == NULL) return 0;
+    n = rt_array_len(a);
+    if (n <= 0 || n > (int64_t)sizeof(buf)) return 0;
+    packed = rt_array_is_byte_packed(a);
+    for (i = 0; i < n; i++) {
+        int64_t v = rt_array_get(a, i);
+        if (!packed) {
+            if (!rt_core_is_int(v)) return 0;
+            v = rt_core_as_int(v);
+        }
+        buf[i] = (unsigned char)(v & 0xFF);
+    }
+    return (int8_t)(rt_mem_trace_append_bytes(fd, buf, n) != 0);
 }
 
 /* Erased collection receivers use a tagged key/index, unlike the raw index

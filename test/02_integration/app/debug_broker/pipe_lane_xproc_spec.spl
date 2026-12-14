@@ -1,0 +1,65 @@
+# @req REQ-SSPEC-APP
+# R27 cross-process: an owner started with --lane=socket serves a Windows named pipe (unix
+# socket on POSIX) next to its file spool; two concurrent client processes reach it over the
+# pipe, and no request ever touches the file spool. Real processes, no fakes.
+# Needs a seed that dispatches the named-pipe externs (windows_abi.rs, todo 1132): run with
+# SIMPLE_BIN pointing at it; the owner and clients are started from the same binary.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, cwd, file_write, file_exists, read_file_text, dir_remove_all, process_spawn_async, thread_sleep, env_get, getpid, dir_list_or_empty}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.process_ops.{process_wait}
+use std.daemon_sdk.lock.{is_daemon_running}
+use app.debug_broker.transport.{broker_config, broker_dir}
+use app.debug_broker.lane.{ipc_lane_owner_endpoint}
+use app.debug_broker.owner_loop.{broker_request_stop}
+
+val ROOT: text = "build/tmp/broker_pipe_lane_xproc_{getpid()}"
+
+fn simple_bin() -> text:
+    val e = env_get("SIMPLE_BIN") ?? ""
+    if e != "":
+        return e
+    self_exe_path() ?? "bin/simple"
+
+fn wait_file(p: text, polls: i64) -> bool:
+    var w = 0
+    while w < polls and not file_exists(p):
+        thread_sleep(100)
+        w = w + 1
+    file_exists(p)
+
+describe "debug broker socket lane across processes":
+    it "two clients reach a --lane=socket owner over the pipe without the file spool":
+        if host_os() == "windows":
+            dir_remove_all(ROOT)
+            val cfg = broker_config(ROOT, "pl")
+            val owner = process_spawn_async(simple_bin(), ["run", "src/app/cli_debug/debug_owner_main_v1.spl", ROOT, "pl", "--lane=socket"])
+            expect(owner > 0).to_equal(true)
+            var w = 0
+            while w < 1200 and ipc_lane_owner_endpoint(broker_dir(ROOT, "pl")) == "":
+                thread_sleep(100)
+                w = w + 1
+            val ep = ipc_lane_owner_endpoint(broker_dir(ROOT, "pl"))
+            expect(ep.contains("pipe")).to_equal(true)
+            val fx = "test/02_integration/app/debug_broker/fixtures/pipe_lane_client.spl"
+            val c1 = process_spawn_async(simple_bin(), ["run", fx, ROOT, "pl", "a"])
+            val c2 = process_spawn_async(simple_bin(), ["run", fx, ROOT, "pl", "b"])
+            process_wait(c1, 600000)
+            process_wait(c2, 600000)
+            val got_a = wait_file("{ROOT}/client-a.out", 50)
+            val got_b = wait_file("{ROOT}/client-b.out", 50)
+            val out_a = if got_a: read_file_text("{ROOT}/client-a.out") else: "missing"
+            val out_b = if got_b: read_file_text("{ROOT}/client-b.out") else: "missing"
+            # nothing went through the spool: no response file was ever written
+            val spool = dir_list_or_empty(cfg.response_dir).len()
+            broker_request_stop(ROOT, "pl")
+            w = 0
+            while w < 300 and is_daemon_running(cfg.lock_path):
+                thread_sleep(100)
+                w = w + 1
+            expect(out_a).to_equal("PIPE OK 3 RAW xp-a-raw")
+            expect(out_b).to_equal("PIPE OK 3 RAW xp-b-raw")
+            expect(spool).to_equal(0)
+            expect(is_daemon_running(cfg.lock_path)).to_equal(false)
+            # a stopped owner withdraws the lane: clients fall back to file IPC
+            expect(ipc_lane_owner_endpoint(broker_dir(ROOT, "pl"))).to_equal("")

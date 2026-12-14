@@ -21,9 +21,7 @@ macro_rules! parse_binary_single {
                     self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
                 } else if self.peek_through_newlines_and_indents_is(&TokenKind::$token) {
                     // Case 2: operator on next line (leading continuation)
-                    self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
-                    self.advance(); // consume the operator
-                    self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
+                    self.consume_leading_binary_operator()?;
                 } else {
                     break;
                 }
@@ -98,9 +96,7 @@ macro_rules! parse_binary_multi {
                         if starts_next_arm {
                             break;
                         }
-                        self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
-                        self.advance(); // consume the operator
-                        self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
+                        self.consume_leading_binary_operator()?;
                         let right = self.$next_fn()?;
                         left = Expr::Binary {
                             op,
@@ -118,6 +114,32 @@ macro_rules! parse_binary_multi {
 }
 
 impl<'a> Parser<'a> {
+    /// Called only after parsing a left operand and recognizing a leading
+    /// continuation. At the same indent, an attached unary operand could
+    /// instead be the next statement. Require the author to disambiguate.
+    fn consume_leading_binary_operator(&mut self) -> Result<(), ParseError> {
+        let indents = self.skip_newlines_and_indents_for_method_chain();
+        self.binary_indent_count += indents;
+        let operator = self.current.span;
+        let ambiguous = indents == 0
+            && matches!(
+                self.current.kind,
+                TokenKind::Minus | TokenKind::Plus | TokenKind::Star | TokenKind::Ampersand
+            );
+        self.advance();
+        if ambiguous
+            && operator.end == self.current.span.start
+            && !matches!(self.current.kind, TokenKind::Newline | TokenKind::Eof)
+        {
+            return Err(ParseError::syntax_error_with_span(
+                "ambiguous leading operator: use an explicit return or parentheses for a new statement, or add a space after the operator to continue",
+                operator,
+            ));
+        }
+        self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
+        Ok(())
+    }
+
     // Binary expression parsing with precedence (using macros to reduce duplication)
     // Precedence (lowest to highest): pipe, compose/layer_connect, parallel, or, and, equality, comparison, bitwise_or, bitwise_xor, bitwise_and, shift, term, factor, power
 
@@ -485,19 +507,12 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    // Additive operators: `+` and `-`. A line starting with either continues the
-    // previous expression even at the SAME indent (owner decision 2026-11-29,
-    // parser_same_indent_leading_operator_continuation_2026-08-17). A unary
-    // `-1` intended as a standalone/implicit-return line must be written
-    // `return -1`.
+    // Leading signs and '*' at the same indent must be spaced from the operand.
     parse_binary_multi!(parse_term, parse_factor,
         Plus => BinOp::Add,
         Minus => BinOp::Sub,
     );
 
-    // Multiplicative operators: `*`, `/`, `%`. Per owner decision 2026-11-29
-    // (`parser_same_indent_leading_operator_continuation_2026-08-17`), all binary
-    // operators continue at the same indent as the previous expression line.
     parse_binary_multi!(parse_factor, parse_power,
         Star => BinOp::Mul,
         Slash => BinOp::Div,

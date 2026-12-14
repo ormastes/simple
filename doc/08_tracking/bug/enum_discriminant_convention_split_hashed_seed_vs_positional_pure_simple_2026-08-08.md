@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - **Filed:** 2026-08-08
-- Status: OPEN (P2)
+- Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P2)
 - Status re-verified 2026-08-17 by source inspection (triage shard 01).
   is established at *source* level and confirmed on the one stage artifact
   available; artifact-level coverage of the seed-emitted leg is INCOMPLETE (see

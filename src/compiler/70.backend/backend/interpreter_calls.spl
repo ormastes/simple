@@ -87,6 +87,84 @@ enum BuiltinTag:
     Panic
     Unknown
 
+# ============================================================================
+# `mut` container parameter copy-out (seed parity: write_back_mutable_arguments
+# in src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs).
+# A callee binds its arguments by value, so an indexed/field store into a
+# `mut name: [T]` / Dict / Struct / Tuple parameter builds a new value in the
+# callee's own binding. `call_hir_function` publishes the final value of each
+# such parameter here, tagged with the callee's frame depth (the caller's
+# `scope_depth()` at dispatch, since every EvalContext shares one Environment).
+# A consuming call site clears the slot before dispatch and applies it only
+# when the tag matches its own depth, so a publication left by a deeper call or
+# by a non-consuming dispatch path can never be applied to unrelated arguments.
+# bug: doc/08_tracking/bug/backend_interp_mut_array_param_index_store_lost_2026-12-12.md
+# ============================================================================
+
+var _interp_copyout_depth: i64 = -1
+var _interp_copyout_idx: [i64] = []
+var _interp_copyout_vals: [Value] = []
+
+fn interp_copyout_clear():
+    if _interp_copyout_depth >= 0:
+        _interp_copyout_depth = -1
+        _interp_copyout_idx = []
+        _interp_copyout_vals = []
+
+fn interp_copyout_publish(depth: i64, idx: [i64], vals: [Value]):
+    _interp_copyout_depth = depth
+    _interp_copyout_idx = idx
+    _interp_copyout_vals = vals
+
+fn interp_copyout_is_container(v: Value) -> bool:
+    match v:
+        case Value.Array(_): true
+        case Value.Dict(_): true
+        case Value.Struct(_, _): true
+        case Value.Tuple(_): true
+        case _: false
+
+fn interp_copyout_copy_values(xs: [Value]) -> [Value]:
+    var out: [Value] = []
+    for v in xs:
+        out.push(v)
+    out
+
+fn interp_copyout_pin_candidate(e: HirExpr) -> bool:
+    """Only a Field/Index chain can carry a module-level index to pin; every
+    other argument shape costs this one match."""
+    match e.kind:
+        case HirExprKind.Index(_, _): true
+        case HirExprKind.Field(_, _, _): true
+        case _: false
+
+fn interp_copyout_struct_receiver(mutable_method: bool, name: text, value: Value) -> bool:
+    # HIR carries the me flag on the function, not the implicit self parameter.
+    if not mutable_method or (name != "self" and name != "me"):
+        return false
+    match value:
+        case Value.Struct(_, _): true
+        case _: false
+
+fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
+    if fn_.is_method and fn_.is_mutable and not fn_.is_static:
+        return true
+    for p in fn_.params:
+        if p.is_mutable and interp_copyout_param_eligible(p):
+            return true
+    false
+
+fn interp_copyout_param_eligible(param: HirParam) -> bool:
+    """`mut name: T` only. `x: mut T` lowers to Ref(T, true) and keeps its own
+    by-reference semantics; struct receivers use the method gate instead."""
+    if not param.is_mutable:
+        return false
+    if param.name == "self" or param.name == "me":
+        return false
+    match param.type_.kind:
+        case HirTypeKind.Ref(_, _): false
+        case _: true
+
 fn interp_binop_disc(op: HirBinOp) -> i64:
     match op:
         case HirBinOp.Add: 0
@@ -638,7 +716,9 @@ impl InterpreterBackendImpl:
             match fn_.return_type.kind:
                 case HirTypeKind.Optional(_): optional_return = true
                 case _: ()
-            if val result = self.try_owned_run_abi_typed(fn_.name, owner, true, args, optional_return):
+            # Todo 1138: a body-less `@extern("runtime", "rt_x")` alias binds `rt_x`.
+            val abi_name = if fn_.extern_link_name != "": fn_.extern_link_name else: fn_.name
+            if val result = self.try_owned_run_abi_typed(abi_name, owner, true, args, optional_return):
                 if has_aop:
                     match result:
                         case Ok(value): self.interp_aop_run_after(fn_, ctx, value)
@@ -651,35 +731,47 @@ impl InterpreterBackendImpl:
             # Owner decision 2026-12-04: an extern has no Simple body, so a
             # missing runtime binding is an error, never a silent nil.
             decrement_recursion_depth()
-            return Err(BackendError.runtime_error("unbound extern function: {fn_.name} (no runtime binding)", Some(fn_.span)))
+            return Err(BackendError.runtime_error("unbound extern function: {abi_name} (no runtime binding)", Some(fn_.span)))
         # AOP hook (task #31): weave declarative `on pc{...} use ... before`
         # advice for interpreted calls. See interpreter_aop_weave.spl.
         val frame_depth = ctx.env.scope_depth()
-        ctx.env.push_scope()
+        val caller_base = ctx.env.enter_frame()
 
         # Bind parameters
         val n_params = fn_.params.len()
         val n_args = args.len()
+        # Copy-out gate, computed in the bind loop so ordinary calls pay one
+        # bool read per parameter and nothing after the body.
+        var has_mut_param = false
+        var copy_receiver = false
         var i = 0
         while i < n_params:
             val param = fn_.params[i]
+            if param.is_mutable and i < n_args and not has_mut_param:
+                has_mut_param = interp_copyout_param_eligible(param)
             val value = if i < n_args:
                 args[i]
             elif param.has_default:
                 match self.eval_expr(param.default, ctx):
                     case Ok(dv): dv
                     case Err(e):
-                        ctx.env.truncate_scopes(frame_depth)
+                        ctx.env.leave_frame(frame_depth, caller_base)
                         decrement_recursion_depth()
                         return Err(e)
             else:
-                ctx.env.truncate_scopes(frame_depth)
+                ctx.env.leave_frame(frame_depth, caller_base)
                 decrement_recursion_depth()
                 return Err(BackendError.runtime_error("missing argument for parameter {param.name}", Some(fn_.span)))
 
             # Env is name-keyed (iteration 21, target (a)); HirParam.name is
             # reliable while param.symbol is a corrupt looked-up handle.
             ctx.env.define(param.name, value)
+            if i == 0 and i < n_args and fn_.is_method and not fn_.is_static:
+                copy_receiver = interp_copyout_struct_receiver(fn_.is_mutable, param.name, value)
+                if copy_receiver:
+                    # A non-source binding scoped to this frame authorizes self stores.
+                    ctx.env.define("<me:struct>", Value.Bool(true))
+                    has_mut_param = true
             i = i + 1
 
         # Execute body directly in the parameter frame scope (no redundant second scope).
@@ -691,18 +783,179 @@ impl InterpreterBackendImpl:
                 if e.kind == BackendErrorKind.ControlFlow and e.message == "return":
                     result = e.ctl_value ?? Value.Nil
                 else:
-                    ctx.env.truncate_scopes(frame_depth)
+                    ctx.env.leave_frame(frame_depth, caller_base)
                     decrement_recursion_depth()
                     return Err(e)
 
         if ctx.env.scope_depth() != frame_depth + 1:
             ctx.env.truncate_scopes(frame_depth + 1)
-        ctx.env.pop_scope()
+        # Read `mut` container params from the parameter frame itself (after
+        # unwinding any early-return blocks, before the frame is popped), so a
+        # shadowing inner local is never mistaken for the parameter.
+        var out_idx: [i64] = []
+        var out_vals: [Value] = []
+        if has_mut_param:
+            var j = 0
+            while j < n_params and j < n_args:
+                val mp = fn_.params[j]
+                if (j == 0 and copy_receiver) or interp_copyout_param_eligible(mp):
+                    if val final_v = ctx.env.resolve_binding(mp.name).value:
+                        if interp_copyout_is_container(final_v):
+                            out_idx.push(j)
+                            out_vals.push(final_v)
+                j = j + 1
+        ctx.env.leave_frame(frame_depth, caller_base)
         decrement_recursion_depth()
         # AOP hook (task #31): weave after_success/after_error advice.
         if has_aop:
             self.interp_aop_run_after(fn_, ctx, result)
+        # Published last: advice above may itself run calls that use the slot.
+        if out_idx.len() > 0:
+            interp_copyout_publish(frame_depth, out_idx, out_vals)
         Ok(result)
+
+    fn copyout_begin(ctx: EvalContext) -> i64:
+        """Call-site half of `mut` param copy-out: drop any stale publication
+        and return the depth tag the immediate callee will publish under."""
+        interp_copyout_clear()
+        ctx.env.scope_depth()
+
+    fn copyout_finish(result: Result<Value, BackendError>, has_recv: bool, recv: HirExpr, call_args: [HirCallArg], depth: i64, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        """Store each `mut` container param the immediate callee published back
+        into the caller's argument place (best-effort: never fails the call). Parameter 0 maps to `recv` when the
+        call has a receiver (instance method / UFCS), else to `call_args[0]`.
+        Non-place arguments (literals, calls) are skipped."""
+        if _interp_copyout_depth != depth:
+            return result
+        val idx = _interp_copyout_idx
+        val vals = _interp_copyout_vals
+        interp_copyout_clear()
+        if result.is_err():
+            return result
+        val shift = if has_recv: 1 else: 0
+        var targets: [HirExpr] = []
+        var has_target: [bool] = []
+        var k = 0
+        while k < idx.len():
+            val pi = idx[k]
+            if has_recv and pi == 0:
+                targets.push(recv)
+                has_target.push(true)
+            elif pi - shift < call_args.len():
+                val ca: HirCallArg = call_args[pi - shift]
+                targets.push(ca.value)
+                has_target.push(true)
+            else:
+                targets.push(recv)
+                has_target.push(false)
+            k = k + 1
+        # Aliased `mut` array params (`two(z, z)`): each fork is merged against
+        # the caller's pristine value and ONE reconciled value is stored.
+        var merged_into: [bool] = []
+        if idx.len() > 1:
+            merged_into = self.copyout_merge_aliases(targets, has_target, vals, has_recv, recv, call_args, ctx, span)
+        k = 0
+        while k < idx.len():
+            val skip = merged_into.len() > k and merged_into[k]
+            # Best-effort, like the seed's write_back_mutable_arguments: a
+            # place that cannot take the store never changes the call result.
+            if not skip and has_target[k] and self.copyout_place_kind(targets[k], ctx) != 0:
+                match self.write_back(targets[k], vals[k], ctx, span):
+                    case Ok(_): ()
+                    case Err(_): ()
+            k = k + 1
+        result
+
+    fn copyout_merge_aliases(targets: [HirExpr], has_target: [bool], vals: [Value], has_recv: bool, recv: HirExpr, call_args: [HirCallArg], ctx: EvalContext, span: Span) -> [bool]:
+        """Seed parity (merge_aliased_mut_array_group, function_exec.rs): when
+        the SAME bare caller variable reaches two or more `mut` params and every
+        argument naming it is such a param, merge the published array forks
+        against the caller's still-unwritten value -- a fork that extends the
+        base appends its tail, a same-length fork overrides the indices it
+        changed (a later param wins a shared index), any other fork replaces
+        the merge so far -- and store the result once. Returns, per published
+        param, whether it was consumed by a merge. A group whose caller value
+        is not an array, or that also feeds a non-`mut` param, keeps the
+        per-param last-wins store (the seed does the same)."""
+        val n = targets.len()
+        var consumed: [bool] = []
+        var k = 0
+        while k < n:
+            consumed.push(false)
+            k = k + 1
+        var gi = 0
+        while gi < n:
+            val name = if has_target[gi]: self.copyout_bare_name(targets[gi], ctx) else: ""
+            if name == "" or consumed[gi]:
+                gi = gi + 1
+                continue
+            var members: [i64] = [gi]
+            var gj = gi + 1
+            while gj < n:
+                if has_target[gj] and self.copyout_bare_name(targets[gj], ctx) == name:
+                    members.push(gj)
+                gj = gj + 1
+            if members.len() < 2:
+                gi = gi + 1
+                continue
+            # Every argument naming `name` must be one of the published params.
+            var arg_uses = 0
+            if has_recv and self.copyout_bare_name(recv, ctx) == name:
+                arg_uses = arg_uses + 1
+            for ca in call_args:
+                if self.copyout_bare_name(ca.value, ctx) == name:
+                    arg_uses = arg_uses + 1
+            if arg_uses != members.len():
+                gi = gi + 1
+                continue
+            val base_opt = ctx.env.resolve_binding(name).value
+            var base: [Value] = []
+            var base_ok = false
+            if val bv = base_opt:
+                match bv:
+                    case Value.Array(be):
+                        base = be
+                        base_ok = true
+                    case _: ()
+            if not base_ok:
+                gi = gi + 1
+                continue
+            val base_len = base.len()
+            # Explicit copies: the merge must never write through to `base` or a fork.
+            var merged: [Value] = interp_copyout_copy_values(base)
+            var changed = false
+            for m in members:
+                match vals[m]:
+                    case Value.Array(fe):
+                        var prefix_same = fe.len() >= base_len
+                        var t = 0
+                        while prefix_same and t < base_len:
+                            if not self.values_equal(fe[t], base[t]):
+                                prefix_same = false
+                            t = t + 1
+                        if prefix_same:
+                            var u = base_len
+                            while u < fe.len():
+                                merged.push(fe[u])
+                                u = u + 1
+                        elif fe.len() == base_len:
+                            var u = 0
+                            while u < base_len:
+                                if not self.values_equal(fe[u], base[u]):
+                                    merged[u] = fe[u]
+                                u = u + 1
+                        else:
+                            merged = interp_copyout_copy_values(fe)
+                        changed = true
+                    case _: ()
+            if changed:
+                match self.write_back(targets[gi], Value.Array(merged), ctx, span):
+                    case Ok(_): ()
+                    case Err(_): ()
+            for m in members:
+                consumed[m] = true
+            gi = gi + 1
+        consumed
 
     fn call_function_by_id(method_id: SymbolId, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Look up function by symbol ID and call it."""
@@ -779,7 +1032,7 @@ impl InterpreterBackendImpl:
         if args.len() < n_params:
             return Err(BackendError.runtime_error("missing argument for parameter", None))
         val frame_depth = ctx.env.scope_depth()
-        ctx.env.push_scope()
+        val caller_base = ctx.env.enter_frame()
 
         # Captures already use the environment's stable text keys.
         if closure.captures.len() > 0:
@@ -802,12 +1055,10 @@ impl InterpreterBackendImpl:
                 if e.kind == BackendErrorKind.ControlFlow and e.message == "return":
                     result = e.ctl_value ?? Value.Nil
                 else:
-                    ctx.env.truncate_scopes(frame_depth)
+                    ctx.env.leave_frame(frame_depth, caller_base)
                     return Err(e)
 
-        if ctx.env.scope_depth() != frame_depth + 1:
-            ctx.env.truncate_scopes(frame_depth + 1)
-        ctx.env.pop_scope()
+        ctx.env.leave_frame(frame_depth, caller_base)
         Ok(result)
 
     fn call_spec_catch_panic(args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
@@ -830,11 +1081,30 @@ impl InterpreterBackendImpl:
                     return Ok(backend_value_option_v1(some_v))
                 Err(e)
 
-    fn apply_assign_op(op: HirAssignOp, left: Value, right: Value, span: Span) -> Result<Value, BackendError>:
+    fn apply_assign_op(op: HirAssignOp, left: Value, right: Value, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
         # Compound-assign operands arrive as bare Values with no static type, so
         # unsigned-ness is unknown here; pass signed (false/false) — matches the
         # pre-existing behavior. Mixed u64/float compound assignment is not part
         # of the u64_to_f64 comparison bug's scope.
+        # A struct/class left operand dispatches its user dunder (`v += a` ->
+        # `V::__add__`), like the binary operator does; a dunder never copies
+        # out its `mut` params (seed parity, see interpreter_mut_param_copyout_spec).
+        # Scalar compound assigns (`i += 1`) pay only this one match.
+        val user_left = match left:
+            case Value.Struct(_, _): true
+            case Value.Object(_): true
+            case _: false
+        if user_left:
+            val bin_op: HirBinOp? = match op:
+                case HirAssignOp.Add: Some(HirBinOp.Add)
+                case HirAssignOp.Sub: Some(HirBinOp.Sub)
+                case HirAssignOp.Mul: Some(HirBinOp.Mul)
+                case HirAssignOp.Div: Some(HirBinOp.Div)
+                case HirAssignOp.Mod: Some(HirBinOp.Mod)
+                case _: None
+            if val bop = bin_op:
+                if val dunder_res = self.eval_binop_dunder(bop, left, right, ctx):
+                    return dunder_res
         match op:
             case HirAssignOp.Add: self.eval_binop(HirBinOp.Add, left, right, span, false, false)
             case HirAssignOp.Sub: self.eval_binop(HirBinOp.Sub, left, right, span, false, false)

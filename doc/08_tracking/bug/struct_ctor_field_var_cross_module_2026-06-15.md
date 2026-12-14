@@ -1,5 +1,7 @@
 # Bug: struct constructor Type(field: var) fails "unknown argument" in cross-module spec context
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — does not reproduce: `Type(field: var)` resolves cross-module
 - **measured** — module `modA.spl` defines `struct Pt` and `fn mk(v: i64) -> Pt` returning
   `Pt(a: v, b: v * 2)`; the importer calls `mk(5)` then builds `Pt(a: p.a, b: 9)`. Under

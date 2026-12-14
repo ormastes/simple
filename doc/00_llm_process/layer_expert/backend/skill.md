@@ -777,8 +777,74 @@ Traps:
   0.2 * bits(0.5) = 9.2e17. Lambdas whose body reads a capture as f32/f64
   are therefore not inlined; they stay a direct call.
 - An unannotated lambda local (`var f = \x: x - k`) is `any`. MIR itself boxes
-  three floats per call, and nothing at the ABI fixes that. See
+  three floats per call: the argument, the `k` operand box for `rt_any_sub`,
+  and the `rt_any_*` result. See
   `doc/08_tracking/bug/jit_open_lambda_local_f64_boxes_per_call_2026-12-09.md`.
+  Todo 1124 (2026-12-09) now frees all three without a raw path:
+  - lambda lowering records `mir::LambdaBoundaryFacts` per lambda in
+    `MirFunction::lambda_boundary_facts`: an f64 parameter, or an `any`
+    parameter whose every mention is a direct operand of `+ - * / %` or
+    `< > <= >=` against a number/`any`, is "consumed"; an f64 result, or an
+    `any` body whose every result leaf is such arithmetic, is "fresh".
+  - the facts travel WITH the closure: `compile_closure_create` stamps
+    `LambdaBoundaryFacts::encode()` (16 bits: consumed mask bits 0..10,
+    arity+1 in bits 11..14, fresh result bit 15; 0 = nothing known) via
+    `rt_closure_set_boundary_facts`, only for a closure over `L$boxed`. A
+    named fn value (`GlobalLoad` of `F$boxed`) gets the thunk's own facts
+    (f32/f64 param consumed, f32/f64 result fresh), recorded by
+    `closure_boxed_entry::record_named_fn_value_facts`. Rust keeps the word in
+    `RuntimeClosure.reserved`, C in `RtCoreClosure.reserved[2]`.
+  - the boxed door (`compile_indirect_call`) frees a box it owns (its own
+    `rt_value_float`, or a MIR `BoxFloat` read only by this call in this block)
+    via `rt_float_release_fresh` when the callee closure's word
+    (`rt_closure_boundary_facts`) has the call's arity and the position's
+    consumed bit -- whoever created the closure (param, struct field,
+    factory). A fresh `any` result read only by the next `UnboxFloat` is
+    freed by that decode (`InstrContext::closure_result_release`). Gated by
+    `MirFunction::closure_box_releases` (off in the JIT sandbox, whose
+    allow-list has neither helper).
+  - `lower_binary_expr` frees the `BoxFloat` of the concrete f64 side right
+    after the mixed `rt_any_*` helper; no `rt_any_*` keeps an operand.
+  - (2026-12-10) module-level `val G = F` closures get the thunk's facts in
+    `generate_module_init` (`global_init_function_facts`), and imported fn
+    values get them from their value type (`fn_value_thunk_facts`).
+  - (2026-12-10) runtime callers read the facts too: `rt_array_map` /
+    `filter` / `find` / `each` / `reduce` / `any` / `all` free the element
+    box `rt_array_get` made for a packed `[f64]` (decided PER element: a
+    tagged array hands out its own boxes), a fresh verdict, a fresh mapped
+    value pushed into a packed result, and a fresh intermediate `reduce`
+    accumulator (never `init`, never the answer). Layout constants live in
+    the runtime (`objects::CLOSURE_FACTS_*`); `LambdaBoundaryFacts` reuses
+    them. `ClosureCallFacts` is the runtime reader.
+  - (2026-12-10) closure OBJECTS: `closures_structs::dead_closures_by_block`
+    proves a `ClosureCreate` dead at the end of its block (value only called
+    -- `IndirectCall` callee or the body's own direct `Call` with it as ctx
+    -- directly or through one local slot whose every access is in that
+    block, every load after a store). `body.rs` then emits
+    `rt_closure_release_fresh` (refuses pinned closures and live
+    transient/session scopes; C twin in `runtime_native.c`), guarded by
+    `rt_closure_unscoped` taken RIGHT AFTER creation. Trap: a scope-owned
+    closure can be freed by a scope end mid-block and its address reused by
+    an escaping closure; a release-time check sees a valid unscoped closure
+    and frees the wrong object. Ownership must be decided at creation.
+  - (2026-12-11, todo 1125) STRINGS, same trap: `mir::string_release_owner`
+    (last MIR pass of the JIT lane) rewrites every `Drop { STRING }` into
+    `rt_string_release_fresh(v, rt_string_unscoped(v))`, the answer asked
+    right after `v` is made and carried through a companion `i64` local for
+    local reads. MIR tests that count string releases must use
+    `string_release_owner::released_string`, not `Drop { STRING }`.
+  - Still leaking: an untyped lambda reached by its body's direct `Call`
+    (`val f = \x: x + k; f(1.0)`: the `BoxFloat` argument, the `any` result
+    and the `rt_any_add` result -- the direct-Call path applies no facts),
+    an LLVM-built closure, >11 params, a closure passed to a
+    runtime helper (`a.any(\x: ..)` in a loop: the closure object itself),
+    and the raw fast-path direct blocks of `compile_indirect_call` (a
+    call-owned MIR `BoxFloat` argument). `rt_float_release_fresh`,
+    `rt_closure_set_boundary_facts`, `rt_closure_boundary_facts` and
+    `rt_closure_release_fresh` must be codegen roots
+    (`common_backend::runtime_symbol_is_codegen_root`) or the JIT drops the
+    module with "missing runtime fn". Pinned by
+    `compiler/tests/closure_boundary_box_release.rs`.
 
 Pinned by `compiler/tests/f64_lambda_call_no_box.rs`
 (`rt_heap_live_count_by_kind(Float)` delta, plus interpreter/JIT parity over
@@ -799,3 +865,200 @@ NaN, -0.0, inf and 0.1).
   undefined `@Owner.method`.
 - Evidence and the remaining erased-receiver gap:
   `doc/08_tracking/bug/seed_native_text_array_get_index1_none_2026-12-09.md`.
+
+## Array / erased `get` index: raw vs tagged is decided in MIR, not by vreg maps (2026-12-09)
+
+- `rt_get` reads a TAGGED index and `rt_at` a RAW one. A raw 8 sent to
+  `rt_get` reads element 1, 1..7 answer None, and 16 reads element 2. A
+  tagged 8 sent to `rt_at` reads 64, which is None.
+- **Trap: backend vreg maps are lossy.** `build_vreg_types` in Cranelift
+  (`codegen/instr/body.rs`) and LLVM (`codegen/llvm/functions.rs`) leaves
+  many raw-int producers untyped: user and trait method returns, imported
+  function returns, and runtime-call results. Also, an untyped value is not
+  always tagged, and a raw value is not always typed. Each attempt to gate
+  `rt_at`/`rt_get` or the index box on those maps found another hole
+  (`ts.get(c.at())`, `lib_eight()`, `n.max(3)`).
+- **Rule:** decide in MIR lowering from the HIR type
+  (`lower_method_call_expr_with_generics`, `mir/lower/lowering_expr_method.rs`):
+  - array receiver with an int index: `Call rt_at`;
+  - array receiver with any other index: `Call rt_get`, index as-is;
+  - array `contains` with an int needle: `Call rt_contains`, needle boxed;
+  - erased (`ANY`) receiver: `Call rt_get`, with the index boxed by
+    `box_runtime_key_by_hir_type` (int boxed, float raw). This happens ONLY in
+    the dynamic-dispatch fallback: a trait-bounded generic or a trait-typed
+    param also lowers to `ANY`, and deciding before trait dispatch broke them.
+
+  The backends map those calls as-is. Test at MIR level:
+  `mir/lower/tests/get_index_decided_in_mir.rs`.
+- Integer `n.max(k)` / `min` / `clamp` decode an untyped argument
+  (`coerce_args_for_param_slots`) before the raw compare.
+- The default `run` lane is the Cranelift JIT. Check
+  `SIMPLE_ENGINE_RECEIPT=1` (`engine=cranelift-jit ... demoted=no`) before you
+  blame the interpreter; `SIMPLE_EXECUTION_MODE=interpret` is the real
+  interpreter.
+- Records: `doc/08_tracking/bug/cranelift_inline_text_len_array_get_raw_index_2026-12-09.md`,
+  `doc/08_tracking/bug/llvm_array_get_untyped_index_tagged_into_rt_at_2026-12-09.md`.
+
+
+## 2026-12-09 — seed LLVM float -> int converts the value (saturating)
+
+Closes the "LLVM backend still emits `fptosi`/`fptoui`" item of 2026-11-24.
+On a seed built `--features llvm`, `8.7.to_int()`, `8.7 as i64`, `as i32` and
+`as u8` all returned the IEEE bits (4621087282649523814): the method arm
+(`llvm/functions.rs` `MethodCallStatic`, and its `emitter.rs` twin) reshaped a
+float through `rt_to_int_dynamic` (identity) or `coerce_value_to_type`'s
+f64 -> i64 ABI bitcast, and `compile_cast` had no float -> int arm at all.
+
+- One helper, `LlvmBackend::compile_float_to_int` (`llvm/functions/casts.rs`):
+  `llvm.fpto{s,u}i.sat.iN.fM` at the target width, then sext/zext to the
+  runtime int width. Never plain `fptosi` (poison on NaN/out-of-range; aarch64
+  `fcvtzs` hides it, x86_64 does not), never `coerce_value_to_type` (its
+  f64 <-> i64 arms are deliberate ABI bitcasts).
+- The decision is MIR's HIR fact: `Cast.from_ty` F32/F64, or the `f64.`/`f32.`
+  owner MIR writes into `func_name` (`float_receiver_owner`). A FloatValue
+  receiver is also a real float. An i64 carrier of an F64 value is its bits and
+  is bitcast back first.
+- Test: `casts.rs` `llvm_f64_to_int_cast_and_methods_convert_the_value` (JIT,
+  9 forms x 11 inputs vs Rust `as`); native matrix
+  `test/fixtures/native/f64_to_int_matrix/` + `compiler/tests/f64_to_int_matrix_engines.rs`.
+- Still open on LLVM (not casts): an `f32` parameter arrives as garbage
+  (fixed 2026-12-09, below); an
+  untyped param holding a float reads garbage; `\y: y.to_int()` links to a
+  missing `to_int_any_opt`; `(-8).to_i32()` on an INT receiver prints
+  4294967288 (zero-extended i32).
+- Record: `doc/08_tracking/bug/llvm_f64_to_int_returns_ieee_bits_2026-12-09.md`.
+- Follow-up (same lane): `compile_binop`'s mixed int/float arm did integer
+  math (`5 * 2.5` = 10) and left an int word in an f64 slot. It now promotes
+  the int operand (sitofp, uitofp when unsigned/bool, bitcast when MIR types it
+  f32/f64) for `+ - * / % **` and orderings; `==`/`!=` stay on `rt_native_eq`
+  (lanes disagree on `5 == 5.0`). Test:
+  `llvm_mixed_int_float_binop_promotes_before_conversion`.
+- Trap: the LLVM vreg type map (`build_vreg_types` -> `binop_result_type`,
+  `llvm/functions.rs`) types a binop as its LEFT operand, like HIR. Any op the
+  emitter computes in a different type than the left operand must be typed
+  there too, or its result is stored in the wrong slot type and the next op
+  misreads it. Int-left mixed `+ - * / % **` now types as the float operand
+  (`w * s + 1.0` was 4609434218613702656.0). Test:
+  `llvm_int_left_mixed_binop_result_feeds_the_next_float_op`.
+- Fixed 2026-12-09 (section below): integer `a ** b` on LLVM returned `a`.
+
+## 2026-12-09 — seed LLVM integer `**`, lossless float box, f32 word ABI
+
+- Integer `**`: `LlvmBackend::build_int_pow` (`llvm/instructions.rs`) inlines
+  exponentiation by squaring (phi loop, wrapping `mul`). Matches the
+  interpreter's `wrapping_pow` and Cranelift's `imul` loop modulo 2^64; an
+  exponent <= 0 gives 1 like Cranelift (interpreter errors,
+  `semantics::int_pow` gives 0 — recorded, not unified). No narrowing: no lane
+  narrows `**` on i32. Test: `llvm_integer_pow_squares_and_wraps` (JIT).
+- Float box: the 64-bit `build_box_float_value` inlined
+  `(bits >> 3) << 3 | TAG_FLOAT` (lossy: `0.1 + 0.2` printed
+  0.2999999999999998, `2 ** 0.5` 1.414213562373094 — float pow itself was
+  right). Box/unbox now call `rt_value_float` / `rt_value_as_float` like
+  Cranelift. Trap: `build_vreg_types` typed the `BoxFloat` dest F64, so the
+  box word spilled as a double and an `any` closure argument boxed it again;
+  it is ANY now, like `BoxInt`.
+- f32 word ABI: every LLVM param/return is a 64-bit word; a float in a word is
+  the f64-widened bits. `coerce_value_to_type` f32 -> i64 = fpext + bitcast;
+  decoding needs the MIR type, so `f32_word_to_float` runs at the f32 param
+  entry, the f32-typed vreg spill (call results) and an f32 lambda capture.
+  Do not change the generic int -> f32 `sitofp` arm: `val g: f32 = 2` and
+  `P(f: 2)` use it. `field_slot_type` (`functions/objects.rs`) is the one
+  store/load type for StructInit, FieldSet and FieldGet.
+  Tests: `llvm_f32_param_and_return_carry_the_value` (JIT),
+  `llvm_f32_field_store_matches_its_load_width`.
+  Trap: every producer of an f32 vreg must yield a float, never an integer
+  value — `compile_cast` int -> F32 now emits sitofp/uitofp to `float`
+  (it returned the integer and the f32 spill read it as bits: `7 as f32` = 0).
+- Native matrix `test/fixtures/native/pow_f32_matrix/` +
+  `compiler/tests/pow_f32_matrix_engines.rs`: 4 lanes byte-identical.
+- Open (both native backends): an f32-RETURNING lambda is declared I64 by
+  `lambda_outlined_return_type` (closure ABI carries only I64/F64).
+- Records: `doc/08_tracking/bug/llvm_integer_pow_returns_base_2026-12-09.md`,
+  `doc/08_tracking/bug/llvm_f32_param_field_garbage_2026-12-09.md`.
+
+## 2026-12-12 — compat SMF loader: Local relocation targets keyed by symbol index
+
+`src/compiler/99.loader/module_loader_compat.spl` resolves a relocation by the
+symbol-table index it names, never by name alone:
+
+- A **Local** target resolves only through `local_addrs` (keyed by table index;
+  segment-mapper bind key `{path}#local:{index}:{name}`). Two same-named Locals
+  each get their own address; GotRel32 slots for Locals live in
+  `got_slot_by_index`, separate from `got_slot_by_name`, so no Global name can
+  collide with a Local slot key.
+- Mapped: referenced Local `Function`/`Data` with `size > 0` in a **Code**
+  section (`smf_section_kind` in `smf_segment_load.spl` must be
+  `SMF_SECTION_KIND_CODE`). Refused: a Local in a non-Code section, a referenced
+  Local sharing a Global/Weak name; size-0 or other-type Locals fail
+  "Unresolved".
+- **Trap:** the SMF reader's symbol dict (`_SmfReaderMemory`) is name-keyed
+  last-wins, so a later Local silently hides a same-named Global from
+  `exported_symbols()`. A non-Local target whose name any Local of the module
+  carries therefore NEVER falls back to `global_symbols` (that bound another
+  module's symbol). Keep `local_binding_names` on both the reloc and GOT paths.
+- Spec: `test/01_unit/compiler/loader/compat_loader_local_reloc_target_spec.spl`
+  (13 cases). The lazy loader (`loader/module_loader.spl` `moduleloader_load`) is
+  index-keyed too (`{path}#local:{index}:{name}`); the old name-keyed
+  `moduleloader_apply_relocations` had no product caller and was deleted
+  2026-12-12 (its v1.3 Code + Note acceptance case now runs through
+  `moduleloader_load` in `hot_swap_identity_accept_spec.spl`)
+  (spec `lazy_loader_local_reloc_target_index_spec.spl`; closed bug
+  `doc/08_tracking/bug/lazy_loader_local_reloc_targets_keyed_by_name_2026-12-12.md`).
+
+## 2026-12-12 — HIR interpreter `mut` container param copy-out
+
+- **Defect.** `call_hir_function` binds args by value, and an indexed/field
+  store into a `mut name: [T]` param rebuilds the value in the callee's own
+  binding, so the caller never saw it (self-hosted `run` differed from the
+  seed). Fixed with the seed's copy-out (`write_back_mutable_arguments`,
+  `function_exec.rs`): after the body, `call_hir_function` reads each
+  eligible `mut` param still holding Array/Dict/Struct/Tuple and publishes
+  `(param_index, value)` in module vars in `interpreter_calls.spl`, tagged
+  with the callee's `frame_depth`.
+- **Consumers.** `copyout_begin` (clear + record `scope_depth()`) and
+  `copyout_finish` (apply only when the tag matches, via `write_back`) wrap the
+  Call arm (name fast path, import alias, `call_function` fallback incl. owner
+  / provider dispatch), StaticMethod, InstanceMethod, UFCS FreeFunction
+  (param 0 = receiver), StaticCall, `call_trait_method` and the user-method
+  fallback of `eval_builtin_method`. The JIT detour never runs a container
+  arg natively (`try_jit_execute` returns None for Array/Dict/Struct), so it
+  falls back to `call_hir_function` and publishes normally.
+- **Places.** `copyout_place_kind`: only Var/NamedVar roots through
+  Field/Index chains whose indices are literals or caller-LOCAL variables
+  (`write_back` re-evaluates them after the call, and the callee may change a
+  module var). Every store is best-effort: copy-out never changes the call
+  result, matching the seed. A module-level index variable is pinned to its
+  value at that argument's own evaluation (`copyout_pin_arg_at` /
+  `copyout_pin_place` run inside each arg-eval loop and rewrite it to a
+  literal; nothing is allocated when no argument needs it), so
+  `set0(rows[g], bump())` stores into `rows[old g]` like the seed. Pinning
+  after all arguments was wrong (Fable F1: 19 vs 93). The unresolved
+  user-method site pins only all-pure argument lists (fail closed). Tuple-field
+  places (`TupleIndex`) stay unwritten, as in the seed interpreter. Interim
+  Mach-O workaround removal: todo 1214.
+- **Excluded, on purpose.** `x: mut T` (lowers to `Ref(T, true)`), `self`/`me`
+  params, closure params (HIR lambdas never carry `is_mutable`), and builtin
+  collection callbacks (a stale publication is dropped by the depth tag). Aliasing: only `mut` params write
+  back, so `f(mut a, a)` keeps `a`'s write; two `mut` params naming the same bare caller
+  ARRAY variable (and no other argument naming it) are merged against the
+  caller value by `copyout_merge_aliases` (seed `merge_aliased_mut_array_group`:
+  append tail / per-index diff, later param wins / replace); struct, dict and
+  field-place aliases stay last-wins, as in the seed. Closure captures are not
+  written back and `__add__` (from `+` or `+=`) never copies out (seed
+  interpreter parity).
+- **Oracle trap.** The seed `run` lane does NOT reach
+  `write_back_mutable_arguments` (`SIMPLE_DEBUG_WBMA=1` prints nothing) and
+  disagrees on struct aliases, tuple fields and closures; measure seed parity
+  through `simple test` with top-level probe fns (an `it` body is itself a
+  lambda). Parity target is the seed interpreter; the remaining `run`-lane
+  differences and the lambda-forwarding case (both seed lanes write back, the
+  backend keeps "only `mut` params") are listed in the bug doc.
+- **Trap.** `EvalContext`/`InterpreterBackendImpl` are value structs, and
+  `fn` methods cannot mutate them, so per-call state must live in a module
+  `var` or on the shared `Environment`.
+- Spec: `test/01_unit/compiler/backend/interpreter_mut_param_copyout_spec.spl`
+  (seed-run, parses source -> HIR -> `InterpreterBackendImpl`). Bug:
+  `doc/08_tracking/bug/backend_interp_mut_array_param_index_store_lost_2026-12-12.md`
+  (verification pending a Stage 2 rebuild). Interim inline: Mach-O
+  `_macho_trie_insert` returns the node array; dead-strip marks `live` in the
+  caller.

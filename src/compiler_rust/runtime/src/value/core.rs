@@ -363,6 +363,9 @@ impl RuntimeValue {
                 return Self::from_tag_payload(tags::TAG_FLOAT, bits >> 3);
             }
             (*ptr).header = super::heap::HeapHeader::new(HeapObjectType::Float, size as u32);
+            if super::collections::rt_allocation_owner_identity_v1() == 0 {
+                (*ptr).header.reserved |= super::heap::HeapFloat::FRESH_RELEASE_ALLOWED;
+            }
             (*ptr).value = f;
             super::collections::track_transient_heap(Self::from_heap_ptr(ptr as *mut HeapHeader))
         }

@@ -196,10 +196,22 @@ impl<'a> MirLowerer<'a> {
         // (`StructReturnReleases::arg_temp_sources`).
         let arg_temp = !self.struct_return_releases.arg_temp_sources.is_empty()
             && self.struct_return_releases.arg_temp_sources.contains(&key);
-        if !pending && !temp && !arg_temp {
+        // Todo 1125: the fresh-text receiver of the method call being lowered.
+        let text_receiver = matches!(self.fresh_text_receiver, Some((k, None)) if k == key);
+        // An array local stored into a container or rebound, whose source or
+        // new holder may be written in place afterwards (`stored_array_copy.rs`).
+        if !self.stored_array_copies.is_empty() && self.stored_array_copies.contains(&key) {
+            let reg = self.lower_expr_kind(expr)?;
+            return self.copy_stored_array(reg);
+        }
+        if !pending && !temp && !arg_temp && !text_receiver {
             return self.lower_expr_kind(expr);
         }
         let reg = self.lower_expr_kind(expr)?;
+        if text_receiver {
+            let block = self.with_func(|_, current_block| current_block)?;
+            self.fresh_text_receiver = Some((key, Some((reg, block))));
+        }
         if arg_temp {
             self.record_struct_arg_temp(expr, reg);
         }
@@ -281,18 +293,84 @@ impl<'a> MirLowerer<'a> {
                 if track {
                     self.last_plain_method = None;
                 }
+                // Todo 1125: a fresh-text receiver no name holds dies with
+                // a builtin text query whose scalar result cannot alias it.
+                let text_temp = self.is_fresh_text_temp_receiver(receiver, method, args.len(), expr_ty);
+                let outer_capture = if text_temp {
+                    self.fresh_text_receiver
+                        .replace((&**receiver as *const HirExpr as usize, None))
+                } else {
+                    None
+                };
                 let reg = match self.try_lower_dict_stored_fn_call(receiver, method, args, expr_ty)? {
                     Some(reg) => reg,
-                    None => {
-                        self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, generic_args)?
-                    }
+                    None => self.lower_method_call_expr_with_generics(
+                        receiver,
+                        method,
+                        args,
+                        dispatch,
+                        generic_args,
+                        expr_ty,
+                    )?,
                 };
+                if text_temp {
+                    let captured = std::mem::replace(&mut self.fresh_text_receiver, outer_capture);
+                    if let Some((_, Some((recv, recv_block)))) = captured {
+                        // A text result must be the confirmed runtime call
+                        // (never the receiver); a scalar one cannot alias it.
+                        if self.is_owned_fresh_text(receiver, recv)
+                            && (expr_ty != TypeId::STRING || self.fresh_text_call_regs.contains(&reg))
+                        {
+                            self.with_func(|func, current_block| {
+                                // Only in straight-line code: the receiver's
+                                // block must still be current so the drop
+                                // follows the call on every path.
+                                if current_block == recv_block {
+                                    func.block_mut(current_block).unwrap().instructions.push(crate::mir::instructions::MirInst::Drop {
+                                        value: recv,
+                                        ty: TypeId::STRING,
+                                    });
+                                }
+                            })?;
+                        }
+                    }
+                }
+                // Todo 1125, fail closed: the release analysis reads a text
+                // local through this method as a pure read
+                // (`scan_pure_string_consumer`) on the premise that it
+                // lowers to its runtime function, whose result is never the
+                // receiver; that emission confirms the result register.
+                if self.block_array_release
+                    && super::array_move::is_fresh_text_method(expr)
+                    && !self.borrow_summary.shadows_fresh_text_method(method)
+                    && !self.fresh_text_call_regs.contains(&reg)
+                {
+                    return Err(MirLowerError::Unsupported(format!(
+                        "internal: text method `.{method}` did not lower to its runtime function although the \
+                         string release analysis read its receiver as a pure read"
+                    )));
+                }
                 let plain = if track {
                     self.last_plain_method.take()
                 } else {
                     None
                 };
                 self.last_method_result = plain.clone().filter(|(_, r)| *r == reg);
+                // Todo 1125: the `MethodCallStatic` of a `T.m` summarized as
+                // returning fresh text (`BorrowSummary::returns_fresh_text`).
+                if self.block_array_release
+                    && expr_ty == TypeId::STRING
+                    && self.last_method_result.as_ref().is_some_and(|(n, _)| {
+                        self.borrow_summary.returns_fresh_text(n)
+                            && self
+                                .type_registry
+                                .and_then(|r| super::object_borrow::method_factory_key(r, expr))
+                                .as_deref()
+                                == Some(n.as_str())
+                    })
+                {
+                    self.fresh_text_call_regs.insert(reg);
+                }
                 if let Some(lent) = lent {
                     self.check_object_lend(
                         &format!("method call `.{method}`"),

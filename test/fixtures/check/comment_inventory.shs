@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/scripts/check" "$tmp/src/demo" "$tmp/bin"
+guard=scripts/check/check-comment-policy.shs
+cp "$guard" "$tmp/$guard"
+cd "$tmp"
+git init -q
+export REAL_GIT=$(command -v git)
+cat >bin/git <<'GIT'
+#!/bin/sh
+for arg do
+    if [ "$arg" = ls-files ]; then
+        echo "src/demo/a file.spl"
+        touch hit
+        exit 9
+    fi
+done
+exec "$REAL_GIT" "$@"
+GIT
+chmod +x bin/git
+cases=0
+check() {
+    code=$1
+    pattern=$2
+    shift 2
+    rc=0
+    sh "$guard" --strict "$@" >report 2>&1 || rc=$?
+    if [ "$rc" -ne "$code" ] || ! grep -F "$pattern" report >/dev/null; then
+        cat report >&2
+        echo "FAIL case $cases expected $code $pattern got $rc" >&2
+        exit 1
+    fi
+    cases=$((cases + 1))
+}
+echo 'val n = 1' >'src/demo/a file.spl'
+PATH="$tmp/bin:$PATH" check 2 'nothing was checked'
+[ -e hit ]
+git add src
+check 0 'files=1 added_code=1'
+git -c user.name=fixture -c user.email=fixture@example.org commit -qm base
+check 0 'SKIP'
+check 2 'nothing was checked' --changed no-such-ref
+echo '# workaround()' >'src/demo/雪.spl'
+check 1 'src/demo/雪.spl:1'
+git add src
+echo '# workaround()' >>'src/demo/a file.spl'
+git config diff.noprefix true
+check 1 'files=2 added_code=0 added_comments=2'
+check 1 'src/demo/a file.spl:2' --changed HEAD
+echo 'val x = 0' >'src/demo/odd"name.spl'
+check 2 'nothing was checked'
+git add src
+check 2 'nothing was checked' --changed HEAD
+echo "PASS — $cases comment inventory cases checked"

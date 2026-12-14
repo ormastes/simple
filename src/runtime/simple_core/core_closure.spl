@@ -51,64 +51,246 @@ fn _sffi_core_closure_transient_note(ptr: i64, kind: i64) -> i64:
         rt_simple_core_transient_note(ptr, kind)
 
 var closure_registry_head: i64 = 0
+var managed_closure_registry_items: i64 = 0
+var managed_closure_registry_len: i64 = 0
+var managed_closure_registry_cap: i64 = 0
 
-fn closure_ptr(value: i64) -> i64:
+fn closure_ptr_in_registry(head: i64, value: i64) -> i64:
     if value < 4096 or (value & 7) != 1:
         return 0
     val candidate = value & -8
     # Compare membership before dereferencing candidate: a raw function
     # pointer or integer may share the heap tag bits.
-    var current = closure_registry_head
+    var current = head
     while current != 0:
         if current == candidate:
             return current
         current = _sffi_core_closure_load_i64(current, 24)
     0
 
-pub fn rt_closure_new(func_ptr: i64, capture_count: i64) -> i64:
-    if func_ptr == 0 or capture_count < 0 or capture_count > 1152921504606846971:
+@always_inline
+fn managed_closure_hash(ptr: i64) -> i64:
+    (ptr >> 3) ^ (ptr >> 17) ^ (ptr >> 31)
+
+# A candidate is only dereferenced after a live table entry matches it.
+fn managed_closure_index(value: i64) -> i64:
+    val cap = managed_closure_registry_cap
+    if cap == 0 or value < 4096 or (value & 7) != 1:
+        return -1
+    val ptr = value & -8
+    val items = managed_closure_registry_items
+    val mask = cap - 1
+    var index = managed_closure_hash(ptr) & mask
+    var probes = 0
+    while probes < cap:
+        val slot = _sffi_core_closure_load_i64(items, index * 8)
+        if slot == ptr:
+            return index
+        if slot == 0:
+            return -1
+        index = (index + 1) & mask
+        probes = probes + 1
+    -1
+
+fn managed_closure_insert(items: i64, cap: i64, ptr: i64) -> bool:
+    val mask = cap - 1
+    var index = managed_closure_hash(ptr) & mask
+    var probes = 0
+    while probes < cap:
+        if _sffi_core_closure_load_i64(items, index * 8) == 0:
+            _sffi_core_closure_store_i64(items, index * 8, ptr)
+            return true
+        index = (index + 1) & mask
+        probes = probes + 1
+    false
+
+fn managed_closure_rebuild(next_cap: i64) -> bool:
+    if next_cap > 576460752303423488:
+        return false
+    val new_items = _sffi_core_closure_calloc(next_cap, 8)
+    if new_items == 0:
+        return false
+    val old_items = managed_closure_registry_items
+    val old_cap = managed_closure_registry_cap
+    var copied = 0
+    var index = 0
+    while index < old_cap:
+        val ptr = _sffi_core_closure_load_i64(old_items, index * 8)
+        if ptr != 0:
+            if not managed_closure_insert(new_items, next_cap, ptr):
+                _sffi_core_closure_free(new_items)
+                return false
+            copied = copied + 1
+        index = index + 1
+    if copied != managed_closure_registry_len:
+        _sffi_core_closure_free(new_items)
+        return false
+    managed_closure_registry_items = new_items
+    managed_closure_registry_cap = next_cap
+    if old_items != 0:
+        _sffi_core_closure_free(old_items)
+    true
+
+fn managed_closure_register(ptr: i64) -> bool:
+    val cap = managed_closure_registry_cap
+    if managed_closure_registry_len >= cap / 2:
+        val next_cap = if cap == 0: 16 else: cap * 2
+        if not managed_closure_rebuild(next_cap):
+            return false
+    if not managed_closure_insert(managed_closure_registry_items, managed_closure_registry_cap, ptr):
+        return false
+    managed_closure_registry_len = managed_closure_registry_len + 1
+    true
+
+fn managed_closure_erase(index: i64):
+    val items = managed_closure_registry_items
+    val mask = managed_closure_registry_cap - 1
+    # Backshift deletion keeps every probe chain intact, including wraparound.
+    var hole = index
+    var scan = (hole + 1) & mask
+    var ptr = _sffi_core_closure_load_i64(items, scan * 8)
+    while ptr != 0:
+        val home = managed_closure_hash(ptr) & mask
+        if ((hole - home) & mask) < ((scan - home) & mask):
+            _sffi_core_closure_store_i64(items, hole * 8, ptr)
+            hole = scan
+        scan = (scan + 1) & mask
+        ptr = _sffi_core_closure_load_i64(items, scan * 8)
+    _sffi_core_closure_store_i64(items, hole * 8, 0)
+    managed_closure_registry_len = managed_closure_registry_len - 1
+    # Retain only the small table for repeated create/drop workloads.
+    if managed_closure_registry_len == 0 and managed_closure_registry_cap > 16:
+        _sffi_core_closure_free(items)
+        managed_closure_registry_items = 0
+        managed_closure_registry_cap = 0
+
+fn closure_ptr(value: i64) -> i64:
+    if managed_closure_index(value) >= 0:
+        return value & -8
+    return closure_ptr_in_registry(closure_registry_head, value)
+
+# The capture offset is shared with core_memory's graph traversal. Managed
+# closures store inline words there and place the reference count after them.
+@always_inline
+fn closure_word_end(capture_count: i64) -> i64:
+    32 + capture_count * 8
+
+fn closure_allocate(func_ptr: i64, capture_count: i64, managed: bool) -> i64:
+    val overhead = if managed: 40 else: 32
+    if func_ptr == 0 or capture_count < 0 or capture_count > (9223372036854775807 - overhead) / 8:
         return 3
-    val closure = _sffi_core_closure_calloc(1, 32 + capture_count * 8)
+    val closure = _sffi_core_closure_calloc(1, overhead + capture_count * 8)
     if closure == 0:
         _sffi_core_closure_abort()
         return 3
     _sffi_core_closure_store_u8(closure, 0, 3)
     _sffi_core_closure_store_i64(closure, 8, func_ptr)
     _sffi_core_closure_store_i64(closure, 16, capture_count)
-    _sffi_core_closure_store_i64(closure, 24, closure_registry_head)
-    closure_registry_head = closure
-    if _sffi_core_closure_transient_note(closure, 6) < 0:
-        closure_registry_head = _sffi_core_closure_load_i64(closure, 24)
-        _sffi_core_closure_free(closure)
-        return 3
+    if managed:
+        _sffi_core_closure_store_i64(closure, closure_word_end(capture_count), 1)
+        if not managed_closure_register(closure):
+            _sffi_core_closure_free(closure)
+            return 3
+    else:
+        if _sffi_core_closure_transient_note(closure, 6) < 0:
+            _sffi_core_closure_free(closure)
+            return 3
+        _sffi_core_closure_store_i64(closure, 24, closure_registry_head)
+        closure_registry_head = closure
     closure | 1
 
-# Membership test for the transient machinery (core_memory.spl).
+pub fn rt_closure_new(func_ptr: i64, capture_count: i64) -> i64:
+    closure_allocate(func_ptr, capture_count, false)
+
+# The caller receives one reference. Explicit reference ownership excludes
+# this allocation from the transient sweep, even in an active scope.
+@allow(primitive_api)
+pub fn rt_closure_new_managed_v1(func_ptr: i64, capture_count: i64) -> i64:
+    closure_allocate(func_ptr, capture_count, true)
+
+# Graph traversal visits captures on legacy kind 6 only. Managed kind 8
+# participates as a persistent leaf and never enters promotion accounting.
+@allow(primitive_api)
+pub fn closure_promotion_kind(value: i64) -> i64:
+    if managed_closure_index(value) >= 0:
+        return 8
+    if closure_ptr_in_registry(closure_registry_head, value) > 0:
+        return 6
+    return 0
+
 pub fn closure_is_valid(value: i64) -> i64:
     return if closure_ptr(value) > 0: 1 else: 0
 
-fn closure_unregister(ptr: i64):
-    var previous: i64 = 0
-    var current = closure_registry_head
+# Return the replacement head, or -1 when this registry does not own ptr.
+fn closure_unlink(head: i64, ptr: i64) -> i64:
+    var previous = 0
+    var current = head
     while current > 0:
         val next = _sffi_core_closure_load_i64(current, 24)
         if current == ptr:
             if previous < 1:
-                closure_registry_head = next
-            else:
-                _sffi_core_closure_store_i64(previous, 24, next)
-            return
+                return next
+            _sffi_core_closure_store_i64(previous, 24, next)
+            return head
         previous = current
         current = next
+    return -1
 
 # Scope-end reclamation of an unpromoted transient closure (raw header ptr).
 pub fn closure_reclaim_transient(ptr: i64):
-    closure_unregister(ptr)
-    _sffi_core_closure_free(ptr)
+    val head = closure_unlink(closure_registry_head, ptr)
+    if head >= 0:
+        closure_registry_head = head
+        _sffi_core_closure_free(ptr)
+
+# Managed-only operations accept a live tagged closure. The reference count
+# is private to its allocation and is never visible through capture access.
+@allow(primitive_api)
+pub fn rt_closure_retain_managed_v1(closure: i64) -> i64:
+    val index = managed_closure_index(closure)
+    if index < 0:
+        return 0
+    val ptr = closure & -8
+    val offset = closure_word_end(_sffi_core_closure_load_i64(ptr, 16))
+    val refs = _sffi_core_closure_load_i64(ptr, offset)
+    if refs < 1 or refs == 9223372036854775807:
+        return 0
+    _sffi_core_closure_store_i64(ptr, offset, refs + 1)
+    1
+
+@allow(primitive_api)
+pub fn rt_closure_release_managed_v1(closure: i64) -> i64:
+    val index = managed_closure_index(closure)
+    if index < 0:
+        return 0
+    val ptr = closure & -8
+    val offset = closure_word_end(_sffi_core_closure_load_i64(ptr, 16))
+    val refs = _sffi_core_closure_load_i64(ptr, offset)
+    if refs < 1:
+        return 0
+    if refs == 1:
+        managed_closure_erase(index)
+        _sffi_core_closure_free(ptr)
+    else:
+        _sffi_core_closure_store_i64(ptr, offset, refs - 1)
+    1
 
 pub fn rt_closure_set_capture(closure: i64, index: i64, value: i64) -> i64:
-    val ptr = closure_ptr(closure)
+    val ptr = closure_ptr_in_registry(closure_registry_head, closure)
     if ptr == 0 or index < 0 or index >= _sffi_core_closure_load_i64(ptr, 16):
+        return 0
+    _sffi_core_closure_store_i64(ptr, 32 + index * 8, value)
+    1
+
+# Initialize inline scalar data before publishing the closure. The caller
+# must have the sole reference and no outstanding borrow.
+@allow(primitive_api)
+pub fn rt_closure_set_managed_word_v1(closure: i64, index: i64, value: i64) -> i64:
+    if index < 0 or managed_closure_index(closure) < 0:
+        return 0
+    val ptr = closure & -8
+    val count = _sffi_core_closure_load_i64(ptr, 16)
+    if index >= count or _sffi_core_closure_load_i64(ptr, closure_word_end(count)) != 1:
         return 0
     _sffi_core_closure_store_i64(ptr, 32 + index * 8, value)
     1
@@ -118,6 +300,21 @@ pub fn rt_closure_get_capture(closure: i64, index: i64) -> i64:
     if ptr == 0 or index < 0 or index >= _sffi_core_closure_load_i64(ptr, 16):
         return 3
     _sffi_core_closure_load_i64(ptr, 32 + index * 8)
+
+# The snapshot codec borrows a checked span of inline words synchronously.
+# Write access requires the unpublished closure's sole owner.
+# reason: internal native ABI returns a raw span address or zero
+@allow(primitive_api)
+pub fn snapshot_managed_span(closure: i64, offset: i64, words: i64, write: bool) -> i64:
+    if offset < 0 or words <= 0 or managed_closure_index(closure) < 0:
+        return 0
+    val ptr = closure & -8
+    val count = _sffi_core_closure_load_i64(ptr, 16)
+    if offset > count or words > count - offset:
+        return 0
+    if write and _sffi_core_closure_load_i64(ptr, closure_word_end(count)) != 1:
+        return 0
+    ptr + 32 + offset * 8
 
 pub fn rt_closure_func_ptr(closure: i64) -> i64:
     val ptr = closure_ptr(closure)

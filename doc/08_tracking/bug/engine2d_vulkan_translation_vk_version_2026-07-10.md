@@ -1,4 +1,6 @@
 # Engine2D Vulkan Translation Requires Missing `vk_version` Argument
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — ...lkanBackend.create()` to be mis-resolved to `compiler.backend.vulkan_backend.VulkanBackend
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

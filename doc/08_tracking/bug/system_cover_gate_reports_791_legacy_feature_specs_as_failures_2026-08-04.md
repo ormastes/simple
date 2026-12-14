@@ -193,3 +193,32 @@ claimed.
 Item 1 (791 missing `# @cover` annotations) remains an owner-by-owner content
 migration program, out of scope for a single lane; nothing here fabricates
 annotations.
+
+## Resume refusal follow-up
+
+A legacy parallel checkpoint refusal returned before attaching current
+coverage rejections. The runner now preserves the refusal and each rejected
+file in discovery order. The resume fixture now checks that stable and
+unstable runs preserve valid checkpoint counts, reject missing coverage
+with status 2, and preserve an unbound checkpoint with status 5. Neither
+case adds assertion failures.
+
+Direct Cranelift probes of the production refusal branch, combiner and
+classifier with reduced request and checkpoint types passed with zero and
+two rejections. The full isolated runner fixture remains unrun. No cover
+annotations, exemption entries or gate criteria changed.
+
+## Test database follow-up
+
+The runner preserved admission failures separately, but the database
+projection converted rejected rows to failed test executions. It now
+excludes unexecuted coverage rows and counts only retained database rows.
+A fully rejected selection skips ordinary database publication. Explicit
+trace requests still require validation. The gate and exemption list are
+unchanged. Admission helpers are public so the independent fixture can
+import them.
+
+Direct compiler-library evaluation reproduced the private import error
+and the extra database row. With the fix, a mixed record round-tripped
+with the real failures intact and a rejected selection produced zero
+database rows and exit status 2. The full runner fixture remains unrun.

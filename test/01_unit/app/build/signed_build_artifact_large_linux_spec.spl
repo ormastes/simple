@@ -1,0 +1,28 @@
+# @platform: linux
+# The Linux facade hashes the retained descriptor through /proc/self/fd/<n>
+# with the native file hash; pin that it equals a direct hash of the bytes
+# for an artifact at or above the non-Linux 1 MiB chunked-hash cap.
+#
+# @cover src/app/build/signed_build_artifact_snapshot.spl
+use app.build.signed_build_artifact_snapshot.{
+    snapshot_signed_build_artifact_v2, signed_build_snapshot_release_v1}
+use app.io.mod.{cwd, dir_create_all, file_write_bytes, getpid,
+    time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_u8_hex}
+
+describe "large signed-build snapshot on Linux":
+    it "digests a 1 MiB + 3 byte artifact through the retained descriptor":
+        val root = cwd() + "/build/test/signed-build-large-" +
+            getpid().to_text() + "-" + time_now_unix_micros().to_text()
+        expect(dir_create_all(root)).to_be(true)
+        var bytes: [u8] = [90u8; 1048579]
+        bytes[0] = 0u8
+        bytes[524288] = 255u8
+        bytes[1048578] = 7u8
+        val source = root + "/downloaded"
+        expect(file_write_bytes(source, bytes)).to_be(true)
+        val copied = snapshot_signed_build_artifact_v2(source, root, 2097152)
+        expect(copied.ready).to_be(true)
+        expect(copied.length).to_equal(1048579)
+        expect(copied.digest).to_equal(sha256_u8_hex(bytes))
+        expect(signed_build_snapshot_release_v1(copied.handle.unwrap())).to_be(true)

@@ -1,5 +1,7 @@
 # Bug: `text.find` returns a BYTE offset but `text.slice`/`text.len` use CHAR offsets
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-09-13 — `find` and `slice` agree on units in the reported case
 
 - **Re-verified 2026-11-25** (release/1.0.0 @ a19165ae174, Windows, pinned

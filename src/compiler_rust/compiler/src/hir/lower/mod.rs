@@ -1,6 +1,7 @@
 mod context;
 pub mod deprecation_warning;
 mod error;
+mod lambda_local_inference;
 pub(crate) mod implicit_generic;
 pub(crate) mod expr;
 pub(crate) mod import_loader;
@@ -16,7 +17,10 @@ mod type_registration;
 mod type_resolver;
 
 pub use deprecation_warning::{DeprecationWarning, DeprecationWarningCollector};
-pub use error::{LowerError, LowerResult, LOWERING_TYPE_ERROR_TAG};
+pub use error::{
+    explicit_type_args_on_value_message, type_arg_names_value_message, value_named_type_arg, LowerError, LowerResult,
+    LOWERING_TYPE_ERROR_TAG, OPTION_VS_BARE_EQ_MARKER,
+};
 pub use memory_warning::{MemoryWarning, MemoryWarningCode, MemoryWarningCollector, WarningSummary};
 pub use lowerer::{set_entry_script_mode, take_private_ref_violations, Lowerer, PrivateRefViolation};
 pub use module_lowering::module_with_hoisted_defs;

@@ -1,14 +1,16 @@
-//! A value struct handed to a closure (`val f = \x: ...; f(b)`) is snapshotted
-//! at the call site (`copy_if_value_type`, indirect-call arm). The copy is
-//! freed right after the call only when it provably does not outlive it:
+//! A value struct handed to an erased closure (`any` / unannotated slot) is
+//! snapshotted at the call site (`copy_if_value_type`, indirect-call arm).
+//! Once open lambda locals infer a concrete signature (`fn(Memo) -> R`), the
+//! caller skips the call-site snapshot and the by-value contract is enforced
+//! by the lambda itself (`lower_lambda_expr`):
 //!
-//! * the callee is a local lambda bound once by `val`/`var` whose every other
-//!   mention is the callee of a call (never reassigned, passed or captured),
-//! * the lambda's parameter is only read through scalar field chains
-//!   (`x.length`), never returned, stored, captured or passed, and
-//! * the call result is a raw scalar.
-//!
-//! Anything else keeps the documented +1-block-per-call leak.
+//! * a read-only leaf parameter (`x.length`, `x.inner.v + x.length`) borrows
+//!   the incoming block without copying or freeing it, so only the caller's
+//!   own `b` is released at exit;
+//! * a parameter that escapes or hands out a value field (`\x: x`,
+//!   `Memo(..., inner: x.inner)`) is copied at lambda entry; an escaping copy
+//!   is owned by the result and freed once by the caller, while a non-escaping
+//!   copy is freed by the outlined lambda itself.
 //!
 //! Counts are `rt_free` calls in the named function.
 //!
@@ -235,17 +237,15 @@ fn outlined_lambda_counts(parent_prefix: &str) -> (usize, usize) {
     (copies, frees)
 }
 
-// Each positive case counts the call-site snapshot (outer block + deep inner)
-// plus `b` itself: a bare argument at a read-only position, or of an owned
-// `\x: x` result, does not escape, so `b` (from `mk`, a fresh call) is
-// released too (outer block only: the argument is not a scalar read).
+// A read-only leaf lambda with an inferred concrete `fn(Memo) -> i64`
+// signature needs no call-site snapshot and no lambda entry copy: only `b`
+// itself is freed (1 block from `mk`, whose `Inner` field is inline).
 
 #[test]
 fn snapshot_read_only_by_a_local_lambda_is_freed_with_its_inner_block() {
-    assert_eq!(frees_in("pos_scalar"), 3);
-    assert_eq!(frees_in("pos_inner_scalar"), 3);
-    // one free site in the loop body, executed per iteration
-    assert_eq!(frees_in("pos_loop"), 3);
+    assert_eq!(frees_in("pos_scalar"), 1);
+    assert_eq!(frees_in("pos_inner_scalar"), 1);
+    assert_eq!(frees_in("pos_loop"), 1);
 }
 
 #[test]
@@ -256,28 +256,32 @@ fn snapshot_is_kept_when_the_closure_may_hold_or_hand_out_the_argument() {
         "neg_returns_param_stored",
         "neg_returns_param_reassigned",
         "neg_returns_param_callee_passed",
-        "neg_nonscalar_hands_out_inner",
-        "neg_nonscalar_reads_text",
         "neg_nonscalar_captured",
         "neg_stores_global",
         "neg_captured",
         "neg_reassigned",
         "neg_callee_passed",
-        "neg_inner_handed_out",
     ] {
         assert_eq!(frees_in(name), 0, "{name}");
     }
+    // These three take `Memo` by value under a concrete inferred signature:
+    // the outlined lambda copies `x` at entry and frees its own non-escaping
+    // copy, so the caller no longer leaks a call-site snapshot and instead
+    // frees `b` itself once at exit (`Inner` is all-scalar and inline).
+    for name in ["neg_nonscalar_hands_out_inner", "neg_nonscalar_reads_text", "neg_inner_handed_out"] {
+        assert_eq!(frees_in(name), 1, "{name}");
+    }
 }
 
-// `\x: x`: the call result IS the snapshot, so the caller's release of the
-// result (a `val` read only through scalar field chains, or a discarded call)
-// frees it, with its deep-copied inner block. It is never also freed after the
-// call.
+// `\x: x` has an inferred concrete `fn(Memo) -> Memo` signature: the outlined
+// lambda deep-copies `x` at entry and transfers that fresh copy to the call
+// result, which the caller releases once (`b` itself is exempt, never aliased
+// or double-freed; in the loop only the final `c` is released at loop exit).
 #[test]
 fn closure_returning_its_param_hands_the_snapshot_to_the_result_release() {
-    assert_eq!(frees_in("pos_returns_param_bound"), 3);
-    assert_eq!(frees_in("pos_returns_param_discarded"), 3);
-    assert_eq!(frees_in("pos_returns_param_loop"), 3);
+    assert_eq!(frees_in("pos_returns_param_bound"), 1);
+    assert_eq!(frees_in("pos_returns_param_discarded"), 1);
+    assert_eq!(frees_in("pos_returns_param_loop"), 1);
 }
 
 // A non-scalar result that cannot hold the parameter: the snapshot is freed
@@ -288,22 +292,19 @@ fn snapshot_is_freed_when_the_result_is_non_scalar_but_never_holds_the_param() {
 }
 
 // A struct-literal local handed to a read-only closure stays the caller's:
-// its outer and inner blocks are released with it, besides the snapshot.
+// with no call-site snapshot, its own outer and inner blocks are freed (2).
 #[test]
 fn literal_local_passed_to_a_read_only_closure_is_released_with_its_inner_block() {
-    assert_eq!(frees_in("pos_literal_arg"), 4);
+    assert_eq!(frees_in("pos_literal_arg"), 2);
 }
 
-// A by-value parameter handed to such a closure: its entry copy is no longer
-// kept by the closure argument, so the exit free releases it (with its inner
-// block, the argument being exempt) besides the call-site snapshot.
+// A by-value parameter handed to a concrete-signature closure needs no
+// call-site snapshot; only the parameter's entry copy (outer + inner block)
+// is released at exit (2).
 #[test]
 fn param_entry_copy_passed_to_an_owned_closure_call_is_freed_at_exit() {
-    // 4, not 6: the lambda body is lowered inline and outlined later, so its
-    // `Return` is not an exit of this frame and gets no exit free (it would
-    // free through this frame's registers inside the outlined lambda).
-    assert_eq!(frees_in("pos_param_read_only"), 4);
-    assert_eq!(frees_in("pos_param_returns_param"), 4);
+    assert_eq!(frees_in("pos_param_read_only"), 2);
+    assert_eq!(frees_in("pos_param_returns_param"), 2);
 }
 
 #[test]

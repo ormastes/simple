@@ -389,3 +389,33 @@ describe "rt_migrate: rewrite":
         expect(second.changed).to_equal(false)
         expect(second.output).to_equal(first.output)
         expect(residual_reasons(second).join(",")).to_equal(RT + "port_outb:provider")
+
+describe "rt_migrate: UTF-8 source offsets":
+    it "keeps the byte position of a direct call after a quoted runtime name":
+        val prefix = "    log(\"😀日本 " + RT + "ignore()\", "
+        val line = prefix + RT + "file_exists(p)) # é " + RT + "ignore()"
+        val masked = mask_code(line)
+        expect(masked.byte_len()).to_equal(line.byte_len())
+        val sites = call_sites(masked)
+        expect(sites.len()).to_equal(1)
+        val (pos, name) = sites[0]
+        expect(pos).to_equal(prefix.byte_len())
+        expect(name).to_equal(RT + "file_exists")
+
+    it "recognizes a direct call after an unquoted multilingual identifier":
+        val prefix = "    val 日本語 = "
+        val sites = call_sites(mask_code(prefix + RT + "read(p)"))
+        expect(sites.len()).to_equal(1)
+        val (pos, name) = sites[0]
+        expect(pos).to_equal(prefix.byte_len())
+        expect(name).to_equal(RT + "read")
+
+    it "rewrites both calls without overwriting their UTF-8 arguments or the comment":
+        val line = "    " + RT + "file_exists(\"café\") and " + RT + "file_exists(\"東京\") # 日本"
+        val result = run("src/app/demo/example.spl", joined(["fn f() -> bool:", line]))
+        expect(result.rewritten).to_equal(2)
+        expect(result.output).to_contain("    file_exists(\"café\") and file_exists(\"東京\") # 日本")
+
+    it "leaves a runtime-looking suffix of a Unicode identifier alone":
+        val line = "    名前" + RT + "file_exists(p)"
+        expect(call_sites(mask_code(line)).len()).to_equal(0)

@@ -1,0 +1,63 @@
+# Arrays are values: an array stored into a container (struct field, array
+# element, dict value, `Some(..)`), rebound by assignment (`last = a`), or
+# written into an element (`w[j] = r`) keeps the value it had at the store;
+# a later write through the source binding must not show through.
+#
+# The seed's JIT lane (the default for `run`) shared the runtime array buffer
+# at each of these stores; the seed interpreter and Stage 2 already copied.
+#
+# `bin/simple test` runs a spec body on the interpreter, so this spec SHELLS
+# OUT and runs one probe program on both engines, asserting each line.
+#
+# @cover src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs
+#
+# doc/08_tracking/bug/seed_shares_stored_arrays_value_semantics_2026-12-13.md
+
+use std.spec.*
+
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+
+val PROBE: text = "test/fixtures/engine_differential_probe/stored_array_value_semantics.spl"
+
+fn stored_run_lane(engine: text) -> text:
+    val cmd = "SIMPLE_EXECUTION_MODE=" + engine + " ${SIMPLE_BIN:-bin/simple} run " + PROBE + " 2>/dev/null"
+    val (stdout, _stderr, _code) = rt_process_run("/bin/sh", ["-c", cmd])
+    stdout.trim()
+
+fn stored_line(transcript: text, key: text) -> text:
+    for line in transcript.split("\n"):
+        val cleaned = line.trim()
+        if cleaned.starts_with(key + "="):
+            return cleaned
+    "<missing {key}>"
+
+fn stored_expect_lane(engine: text):
+    val out = stored_run_lane(engine)
+    expect(stored_line(out, "a")).to_equal("a=[10, 20, 3]")
+    expect(stored_line(out, "some")).to_equal("some=[10, 2, 3]")
+    expect(stored_line(out, "key_order")).to_equal("key_order=[1, 7, 7]")
+    expect(stored_line(out, "p")).to_equal("p=[10, 2, 3]")
+    expect(stored_line(out, "outer")).to_equal("outer=[10, 2, 3]")
+    expect(stored_line(out, "d")).to_equal("d=[10, 2, 3]")
+    expect(stored_line(out, "last")).to_equal("last=[10, 2, 3]")
+    expect(stored_line(out, "w")).to_equal("w=[[5, 0]]")
+    expect(stored_line(out, "src")).to_equal("src=[1, 2, 55]")
+    expect(stored_line(out, "dst")).to_equal("dst=[1, 77, 3]")
+    expect(stored_line(out, "some_direct")).to_equal("some_direct=[1, 2, 3]")
+    expect(stored_line(out, "if_store")).to_equal("if_store=[1, 2, 3]")
+    expect(stored_line(out, "holder_field")).to_equal("holder_field=[1, 2, 3]")
+    expect(stored_line(out, "holder_outer")).to_equal("holder_outer=[1, 2, 3]")
+    expect(stored_line(out, "assign_chain")).to_equal("assign_chain=[1, 2, 3]")
+    expect(stored_line(out, "loop_seen")).to_equal("loop_seen=[0, 0, 10]")
+    expect(stored_line(out, "rebound_holder")).to_equal("rebound_holder=[1, 2, 3]")
+    expect(stored_line(out, "alias_chain")).to_equal("alias_chain=[1, 2, 3]")
+    expect(stored_line(out, "field_holder")).to_equal("field_holder=[1, 2, 3]")
+    expect(stored_line(out, "field_then_alias")).to_equal("field_then_alias=[1, 2, 3]")
+    expect(stored_line(out, "fn_struct_holder")).to_equal("fn_struct_holder=[1, 2, 3]")
+
+describe "stored arrays keep value semantics (subprocess, both engines)":
+    it "keeps every stored copy on the JIT lane":
+        stored_expect_lane("jit")
+
+    it "keeps every stored copy on the interpreter lane":
+        stored_expect_lane("interpreter")

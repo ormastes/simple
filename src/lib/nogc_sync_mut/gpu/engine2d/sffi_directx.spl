@@ -7,6 +7,7 @@ use std.nogc_sync_mut.ptr.raw.{
     rt_write_u32s_to_raw
 }
 use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.sffi.concurrent.{atomic_int_new, atomic_int_free}
 use std.common.gpu.engine2d.directx_submission_receipt.{DirectXSubmissionReceipt, directx_submission_receipt_submitted, directx_submission_receipt_native_failure, directx_submission_receipt_reconcile_native_phase}
 
 # ============================================================================
@@ -41,6 +42,8 @@ extern fn rt_text_to_bytes(s: text) -> [u8]
 extern fn rt_bytes_to_text(bytes: [u8]) -> text?
 @unsafe(reason: "constructs runtime-owned packed byte array from host slice", capabilities: [ffi, raw_ptr])
 extern fn rt_bytes_from_raw(ptr: i64, len: i64) -> [u8]
+@unsafe(reason: "raw runtime-engine identity ABI; contract: true means the interpreter runtime", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
 
 # ============================================================================
 # Cached SFFI Provider Table (spl_directx.dll)
@@ -122,6 +125,10 @@ fn _dx_lib_candidates() -> [text]:
     val env_path = env_get("SIMPLE_SPL_DIRECTX_PATH")
     if env_path != "":
         candidates.push(env_path)
+    candidates.push("build/sffi/libspl_directx.so")
+    candidates.push("lib/simple/aarch64-unknown-linux-gnu/libspl_directx.so")
+    candidates.push("lib/simple/x86_64-unknown-linux-gnu/libspl_directx.so")
+    candidates.push("libspl_directx.so")
     candidates.push("build/sffi/spl_directx.dll")
     candidates.push("lib/simple/x86_64-pc-windows-gnu/spl_directx.dll")
     candidates.push("lib/simple/x86_64-pc-windows-msvc/spl_directx.dll")
@@ -140,6 +147,16 @@ fn _dx_ensure_loaded() -> bool:
     if _dx_probe_attempted:
         return false
     _dx_probe_attempted = true
+    val probe = atomic_int_new(0)
+    val is_pure_hir = probe >= 2097152 and probe < 3145728
+    if probe != 0:
+        atomic_int_free(probe)
+    if is_pure_hir:
+        return false
+    val in_interp = unsafe(capabilities: [ffi]):
+        rt_is_interpreter_runtime()
+    if in_interp:
+        return false
     val candidates = _dx_lib_candidates()
     var handle: i64 = 0
     for path in candidates:

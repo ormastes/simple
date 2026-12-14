@@ -1,5 +1,7 @@
 # Native SDN group counters remain zero after indexed assignment
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 A native `test_run_result_sdn` result retains correct per-file and run totals,
 but every derived group reports zero for passed, failed, skipped and pending.
 The retained phase2 compiler drops the update for self-referential indexed assignment in

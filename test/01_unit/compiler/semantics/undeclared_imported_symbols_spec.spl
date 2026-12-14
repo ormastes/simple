@@ -1,0 +1,191 @@
+"""
+# Undeclared Imported Symbols Semantic Resolution Spec
+
+Verifies that `35.semantics/resolve.spl` (`resolve_methods`,
+`resolve_methods_strict_imports`, `check_undeclared_imports`) resolves valid
+imports/re-exports/globs/preludes/builtins while catching genuinely
+undeclared `use foo.{missing_sym}` imports with staged `[W-SEM-UNDECL-IMPORT-001]`
+warnings by default and `[E-SEM-UNDECL-IMPORT-001]` errors under strict mode.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{env_set_process}
+
+use compiler.common.config.{Logger}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_definitions.{HirFunction}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{
+    HirBlock, HirImport, HirImportItem, HirModule, SymbolId, SymbolKind, SymbolTable
+}
+use compiler.semantics.resolve.{
+    ImportResolutionPolicy, check_undeclared_imports, resolve_methods,
+    resolve_methods_module_owner, resolve_methods_quiet,
+    resolve_methods_strict_imports, resolve_methods_warnings_owner
+}
+
+fn empty_hir_module(name: text, path: text, symbols: SymbolTable, imports: [HirImport]) -> HirModule:
+    HirModule(
+        name: name,
+        path: path,
+        imports: imports,
+        exports: [],
+        domain_blocks: [],
+        symbols: symbols,
+        functions: {},
+        gpu_function_targets: {},
+        gpu_function_backend_orders: {},
+        classes: {},
+        structs: {},
+        enums: {},
+        bitfields: {},
+        traits: {},
+        impls: [],
+        constants: {},
+        static_asserts: [],
+        aop_advices: [],
+        di_bindings: [],
+        arch_rules: [],
+        mock_decls: [],
+        types: []
+    )
+
+describe "35.semantics undeclared imported symbol resolution":
+    it "resolves valid direct, aliased, and re-exported imports cleanly":
+        step("given a module with valid direct, aliased, and re-exported imports in symbols")
+        var symbols = SymbolTable.new()
+        val direct_id = symbols.define("present", SymbolKind.Function, nil, Span.empty(), Visibility.Public, false, Some("provider.mod"))
+        val alias_id = symbols.define("local_alias", SymbolKind.Function, nil, Span.empty(), Visibility.Public, false, Some("provider.mod"))
+        val reexport_id = symbols.define("reexported", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, Some("origin.mod"))
+        val imports = [
+            HirImport(
+                module_path: "provider.mod",
+                items: [
+                    HirImportItem(name: "present", alias: None, resolved: None),
+                    HirImportItem(name: "orig_fn", alias: Some("local_alias"), resolved: None)
+                ],
+                is_lazy: false,
+                span: Span.empty()
+            ),
+            HirImport(
+                module_path: "facade.mod",
+                items: [HirImportItem(name: "reexported", alias: None, resolved: None)],
+                is_lazy: false,
+                span: Span.empty()
+            )
+        ]
+        val hir = empty_hir_module("consumer.mod", "consumer/mod.spl", symbols, imports)
+
+        val (resolved, errors) = resolve_methods_strict_imports(hir)
+        expect(errors.len()).to_equal(0)
+        expect(resolve_methods_warnings_owner.len()).to_equal(0)
+        val out_hir = resolve_methods_module_owner ?? resolved
+        expect(out_hir.imports[0].items[0].resolved.?.id).to_equal(direct_id.id)
+        expect(out_hir.imports[0].items[1].resolved.?.id).to_equal(alias_id.id)
+        expect(out_hir.imports[1].items[0].resolved.?.id).to_equal(reexport_id.id)
+
+    it "preserves glob, whole-module, module-alias, prelude, and builtin imports":
+        step("given glob, whole-module, module-alias, prelude, and builtin imports")
+        var symbols = SymbolTable.new()
+        val mod_alias_id = symbols.define("alias_ns", SymbolKind.Module, nil, Span.empty(), Visibility.Private, false, Some("pkg.ns"))
+        val imports = [
+            HirImport(module_path: "pkg.glob_mod", items: [], is_lazy: false, span: Span.empty()),
+            HirImport(module_path: "pkg.wild", items: [HirImportItem(name: "*", alias: None, resolved: None)], is_lazy: false, span: Span.empty()),
+            HirImport(module_path: "pkg.ns", items: [HirImportItem(name: "pkg.ns", alias: Some("alias_ns"), resolved: None)], is_lazy: false, span: Span.empty()),
+            HirImport(module_path: "std.prelude", items: [HirImportItem(name: "SomeBuiltin", alias: None, resolved: None)], is_lazy: false, span: Span.empty()),
+            HirImport(module_path: "std.core", items: [HirImportItem(name: "Option", alias: None, resolved: None), HirImportItem(name: "text", alias: None, resolved: None)], is_lazy: false, span: Span.empty())
+        ]
+        val hir = empty_hir_module("consumer.mod", "consumer/mod.spl", symbols, imports)
+
+        val (resolved, errors) = resolve_methods_strict_imports(hir)
+        expect(errors.len()).to_equal(0)
+        expect(resolve_methods_warnings_owner.len()).to_equal(0)
+        val out_hir = resolve_methods_module_owner ?? resolved
+        expect(out_hir.imports[2].items[0].resolved.?.id).to_equal(mod_alias_id.id)
+
+    it "warns by default and hard-errors under strict mode on undeclared import":
+        step("given an undeclared import use foo braced missing_sym")
+        env_set_process("SIMPLE_STRICT_IMPORTS", "")
+        var symbols = SymbolTable.new()
+        val imports = [
+            HirImport(
+                module_path: "foo",
+                items: [HirImportItem(name: "missing_sym", alias: None, resolved: None)],
+                is_lazy: false,
+                span: Span.empty()
+            )
+        ]
+        val hir = empty_hir_module("consumer.mod", "consumer/mod.spl", symbols, imports)
+
+        val (_warn_hir, warn_errors) = resolve_methods(hir)
+        expect(warn_errors.len()).to_equal(0)
+        expect(resolve_methods_warnings_owner.len()).to_equal(1)
+        expect(resolve_methods_warnings_owner[0].message).to_contain("[W-SEM-UNDECL-IMPORT-001]")
+        expect(resolve_methods_warnings_owner[0].message).to_contain("missing_sym")
+        expect(resolve_methods_warnings_owner[0].message).to_contain("foo")
+
+        val (_strict_hir, strict_errors) = resolve_methods_strict_imports(hir)
+        expect(strict_errors.len()).to_equal(1)
+        expect(strict_errors[0].message).to_contain("[E-SEM-UNDECL-IMPORT-001]")
+        expect(strict_errors[0].message).to_contain("missing_sym")
+        expect(strict_errors[0].message).to_contain("foo")
+
+        env_set_process("SIMPLE_STRICT_IMPORTS", "1")
+        val (_env_hir, env_errors) = resolve_methods(hir)
+        env_set_process("SIMPLE_STRICT_IMPORTS", "")
+        expect(env_errors.len()).to_equal(1)
+        expect(env_errors[0].message).to_contain("[E-SEM-UNDECL-IMPORT-001]")
+
+    it "flags an undeclared import even when shadowed by a local declaration":
+        step("given use foo braced missing_sym and a local fn missing_sym defined in consumer")
+        var symbols = SymbolTable.new()
+        val local_id = symbols.define("missing_sym", SymbolKind.Function, nil, Span.empty(), Visibility.Private, false, Some("consumer.mod"))
+        val imports = [
+            HirImport(
+                module_path: "foo",
+                items: [HirImportItem(name: "missing_sym", alias: None, resolved: None)],
+                is_lazy: false,
+                span: Span.empty()
+            )
+        ]
+        val hir = empty_hir_module("consumer.mod", "consumer/mod.spl", symbols, imports)
+        expect(local_id.is_valid()).to_equal(true)
+
+        val strict_findings = check_undeclared_imports(hir, ImportResolutionPolicy.StrictError)
+        expect(strict_findings.len()).to_equal(1)
+        expect(strict_findings[0].message).to_contain("[E-SEM-UNDECL-IMPORT-001]")
+        expect(strict_findings[0].message).to_contain("missing_sym")
+
+        val warn_findings = check_undeclared_imports(hir, ImportResolutionPolicy.Warn)
+        expect(warn_findings.len()).to_equal(1)
+        expect(warn_findings[0].message).to_contain("[W-SEM-UNDECL-IMPORT-001]")
+
+    it "keeps resolve_methods_quiet error-free even when SIMPLE_STRICT_IMPORTS=1":
+        step("given an undeclared import when resolve_methods_quiet runs with SIMPLE_STRICT_IMPORTS=1")
+        env_set_process("SIMPLE_STRICT_IMPORTS", "1")
+        var symbols = SymbolTable.new()
+        val imports = [
+            HirImport(
+                module_path: "foo",
+                items: [HirImportItem(name: "missing_sym", alias: None, resolved: None)],
+                is_lazy: false,
+                span: Span.empty()
+            )
+        ]
+        val hir = empty_hir_module("consumer.mod", "consumer/mod.spl", symbols, imports)
+        val (_quiet_hir, quiet_errors) = resolve_methods_quiet(hir)
+        env_set_process("SIMPLE_STRICT_IMPORTS", "")
+        expect(quiet_errors.len()).to_equal(0)
+
+    it "flags parsed and HIR-lowered undeclared import end-to-end in strict mode":
+        step("given parsed source containing use foo braced missing_sym lowered to HIR")
+        val src = "use foo.\{missing_sym\}\nfn main() -> i64:\n    0\n"
+        val parsed = parse_full_frontend(src, "e2e_undecl.spl", "e2e_undecl", Logger(level: 0))
+        val hir = HirLowering.with_filename("e2e_undecl.spl").lower_module(parsed)
+        val (_resolved, strict_errors) = resolve_methods_strict_imports(hir)
+        expect(strict_errors.len()).to_equal(1)
+        expect(strict_errors[0].message).to_contain("[E-SEM-UNDECL-IMPORT-001]")
+        expect(strict_errors[0].message).to_contain("missing_sym")

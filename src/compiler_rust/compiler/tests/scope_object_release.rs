@@ -1,0 +1,440 @@
+//! Todo 1149. Verify block-local values and the lifetime of creation tokens.
+
+use std::collections::HashSet;
+use std::fs;
+use std::sync::Mutex;
+
+use simple_compiler::codegen::JitCompiler;
+use simple_compiler::{hir, interpreter, mir};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn compile(src: &str, jit_lane: bool, instrument: impl FnOnce(&mut mir::MirModule)) -> Result<JitCompiler, String> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let main_path = dir.path().join("main.spl");
+    fs::write(&main_path, src).unwrap();
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    let module = simple_compiler::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new())
+        .map_err(|e| e.to_string())?;
+    let hir_module = hir::lower(&module).map_err(|e| e.to_string())?;
+    let mut mir_module = if jit_lane {
+        mir::lower_to_mir_jit(&hir_module)
+    } else {
+        mir::lower_to_mir(&hir_module)
+    }
+    .map_err(|e| e.to_string())?;
+    instrument(&mut mir_module);
+    let mut jit = JitCompiler::new_static().map_err(|e| e.to_string())?;
+    jit.compile_module(&mir_module).map_err(|e| e.to_string())?;
+    Ok(jit)
+}
+
+#[test]
+fn block_local_objects_and_release_tokens_follow_the_live_scope() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_identity_v1() -> i64
+extern fn rt_transient_array_scope_end() -> bool
+extern fn rt_object_release_ok(token: i64) -> i64
+
+class Sample:
+    value: i64
+    weight: i64
+
+fn score(i: i64) -> i64:
+    val sample = Sample(value: i, weight: 1)
+    sample.value + sample.weight
+
+fn close_scope() -> bool:
+    rt_transient_array_scope_end()
+
+fn main() -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    val token = 0 - rt_transient_array_scope_identity_v1()
+    val live = rt_object_release_ok(token)
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 256:
+        total = total + score(i)
+        i = i + 1
+    if not close_scope():
+        return -2
+    if not rt_transient_array_scope_begin():
+        return -3
+    val retired = rt_object_release_ok(token)
+    if not close_scope():
+        return -4
+    if live != 1 or retired != 0:
+        return -5
+    total
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |_| {}).unwrap();
+        assert_eq!(
+            unsafe { jit.call_i64_void("main") }.unwrap(),
+            32896,
+            "jit_lane={jit_lane}"
+        );
+    }
+}
+
+/// Linux exposes current process RSS. Sample after JIT compilation and before
+/// scope end so bulk cleanup cannot hide retention inside the allocation loop.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_scope_reclaims_completed_block_locals() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"class Sample:
+    value: i64
+    weight: i64
+
+fn score(i: i64) -> i64:
+    val sample = Sample(value: i, weight: 1)
+    sample.value + sample.weight
+
+fn main() -> i64:
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < 1000000:
+        total = total + score(i)
+        i = i + 1
+    if total != 500000500000:
+        return 1
+    0
+"#;
+    let jit = compile(source, true, |_| {}).unwrap();
+    assert!(simple_runtime::value::rt_transient_array_scope_begin());
+    let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    let checksum = unsafe { jit.call_i64_void("main") };
+    let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    assert!(simple_runtime::value::rt_transient_array_scope_end());
+    assert_eq!(checksum.unwrap(), 0);
+    assert!(before > 0 && after > 0);
+    // Deferring one million objects to scope end retained about 96 MiB.
+    assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
+}
+
+/// Observe the compiler-generated release branch without accessing expired
+/// storage. The test supplies the token and uses a scope pause as its marker.
+/// The object belongs to the live scope and is reclaimed when the test ends it.
+#[test]
+fn generated_release_branch_skips_a_retired_token() {
+    let _guard = SERIAL.lock().unwrap();
+    assert!(simple_runtime::value::rt_transient_array_scope_begin());
+    let retired = -simple_runtime::value::rt_transient_array_scope_identity_v1();
+    assert!(simple_runtime::value::rt_transient_array_scope_end());
+
+    let source = r#"struct Sample:
+    value: i64
+    weight: i64
+
+fn make_sample(i: i64) -> Sample:
+    Sample(value: i, weight: 1)
+
+fn main() -> i64:
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 1:
+        val sample = make_sample(i)
+        total = total + sample.value + sample.weight
+        i = i + 1
+    total
+"#;
+
+    for jit_lane in [true, false] {
+        for (token, expected_state) in [(retired, 1), (1, 2)] {
+            let jit = compile(source, jit_lane, |module| {
+                let f = module.functions.iter_mut().find(|f| f.name == "main").unwrap();
+                let mut recorded = 0;
+                let mut releases = 0;
+                for inst in f.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+                    match inst {
+                        mir::MirInst::Call {
+                            target,
+                            dest: Some(dest),
+                            ..
+                        } if target.name() == "rt_object_unscoped" => {
+                            *inst = mir::MirInst::ConstInt {
+                                dest: *dest,
+                                value: token,
+                            };
+                            recorded += 1;
+                        }
+                        mir::MirInst::Call { target, args, .. } if target.name() == "rt_free" => {
+                            *target = mir::CallTarget::from_name("rt_transient_array_scope_pause");
+                            args.clear();
+                            releases += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!((recorded, releases), (1, 1), "jit_lane={jit_lane}");
+            })
+            .unwrap();
+            assert!(simple_runtime::value::rt_transient_array_scope_begin());
+            let checksum = unsafe { jit.call_i64_void("main") };
+            let state = simple_runtime::value::rt_transient_array_scope_state_v1();
+            assert!(simple_runtime::value::rt_transient_array_scope_end());
+            assert_eq!(checksum.unwrap(), 1);
+            assert_eq!(state, expected_state, "jit_lane={jit_lane} token={token}");
+        }
+    }
+}
+
+#[test]
+fn scalar_option_locals_release_wide_i64_and_u64_some_boxes() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn wide_i64(i: i64) -> i64:
+    var opt: Option<i64> = Some((1 << 62) + i)
+    opt.unwrap() - (1 << 62)
+
+fn wide_u64(i: i64) -> u64:
+    var opt: Option<u64> = Some((i as u64) + 1u64)
+    opt.unwrap()
+
+fn temp_u64(i: i64) -> u64:
+    (Some((i as u64) + 2u64) as Option<u64>).unwrap()
+
+fn sum_wide_i64() -> i64:
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < 10:
+        s = s + wide_i64(i)
+        i = i + 1
+    s
+
+fn sum_wide_u64() -> i64:
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < 10:
+        s = s + (wide_u64(i) as i64)
+        i = i + 1
+    s
+
+fn sum_temp_u64() -> i64:
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < 10:
+        s = s + (temp_u64(i) as i64)
+        i = i + 1
+    s
+
+fn main() -> i64:
+    sum_wide_i64() + sum_wide_u64() + sum_temp_u64()
+"#;
+
+    for jit_lane in [false, true] {
+        let mut counts = std::collections::HashMap::<String, usize>::new();
+        let jit = compile(source, jit_lane, |mir| {
+            for func in &mir.functions {
+                let releases = func
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| {
+                        matches!(
+                            inst,
+                            mir::MirInst::Call { target, .. } if target.name() == "rt_option_release_local"
+                        )
+                    })
+                    .count();
+                counts.insert(func.name.clone(), releases);
+            }
+        })
+        .unwrap_or_else(|e| panic!("jit_lane={jit_lane}: {e}"));
+        let releases = |name: &str| {
+            counts
+                .iter()
+                .find_map(|(k, v)| (k == name || k.ends_with(&format!("::{name}"))).then_some(*v))
+                .unwrap_or(0)
+        };
+        assert_eq!(releases("wide_i64"), usize::from(jit_lane), "jit_lane={jit_lane}");
+        assert_eq!(releases("wide_u64"), usize::from(jit_lane), "jit_lane={jit_lane}");
+        assert_eq!(releases("temp_u64"), usize::from(jit_lane), "jit_lane={jit_lane}");
+        assert_eq!(unsafe { jit.call_i64_void("sum_wide_i64") }.unwrap(), 45, "jit_lane={jit_lane}");
+        assert_eq!(unsafe { jit.call_i64_void("sum_wide_u64") }.unwrap(), 55, "jit_lane={jit_lane}");
+        assert_eq!(unsafe { jit.call_i64_void("sum_temp_u64") }.unwrap(), 65, "jit_lane={jit_lane}");
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 165, "jit_lane={jit_lane}");
+    }
+}
+
+#[test]
+fn scalar_option_locals_release_only_private_boxes() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn keep(i: i64) -> Option<i64>:
+    val saved: Option<i64> = Option.Some(i)
+    return saved
+
+fn qualified(i: i64) -> i64:
+    val item: Option<i64> = Option.Some(i)
+    item.unwrap()
+
+fn reassign(i: i64) -> i64:
+    var item: Option<i64> = Some(i)
+    item = Some(i + 1)
+    item.unwrap()
+
+fn main() -> i64:
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 8:
+        val item: Option<i64> = Some(i)
+        i = i + 1
+        if i == 2:
+            continue
+        if i == 7:
+            break
+        if item.is_some():
+            total = total + item.unwrap()
+    total + keep(26).unwrap() + reassign(0) + qualified(1)
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |module| {
+            let releases = |name: &str| {
+                module.functions.iter().find(|f| f.name == name).unwrap().blocks.iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_option_release_local"))
+                    .count()
+            };
+            assert_eq!(releases("main"), if jit_lane { 3 } else { 0 });
+            assert_eq!(releases("qualified"), usize::from(jit_lane));
+            assert_eq!(releases("keep"), 0);
+            assert_eq!(releases("reassign"), if jit_lane { 2 } else { 0 });
+        })
+        .unwrap();
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 42);
+    }
+}
+
+#[test]
+fn typed_temporary_some_releases_after_checked_unwrap_only() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn unwrap(item: Option<i64>) -> i64:
+    0
+
+fn checked(i: i64) -> i64:
+    (Some(i) as Option<i64>).unwrap()
+
+fn uncast(i: i64) -> i64:
+    Some(i).unwrap()
+
+fn main() -> i64:
+    checked(9) + uncast(7)
+"#;
+    for (shadow, expected) in [
+        ("", 9),
+        ("fn rt_unwrap_or_trap(item: Option<i64>) -> i64:\n    0\n\n", 0),
+    ] {
+        for jit_lane in [true, false] {
+            let jit = compile(&format!("{shadow}{source}"), jit_lane, |module| {
+                let count_releases = |name: &str| {
+                    module.functions.iter().find(|f| f.name == name).unwrap().blocks.iter()
+                        .flat_map(|b| &b.instructions)
+                        .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_option_release_local"))
+                        .count()
+                };
+                assert_eq!(count_releases("checked"), usize::from(jit_lane && shadow.is_empty()));
+                assert_eq!(count_releases("uncast"), 0);
+            }).unwrap();
+            assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn scalar_option_overwrites_preserve_old_reads_and_exclude_escapes() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn conditional(i: i64) -> i64:
+    var item: Option<i64> = Some(i)
+    if i < 0:
+        return item.unwrap()
+    var j: i64 = 0
+    while j < 4:
+        j = j + 1
+        if j == 2:
+            continue
+        item = Option.Some(item.unwrap() + j)
+        if j == 3:
+            break
+    item.unwrap()
+
+fn retained(i: i64) -> Option<i64>:
+    var item: Option<i64> = Some(i)
+    val old = item
+    item = Some(i + 1)
+    old
+
+fn assigned_to_self(i: i64) -> i64:
+    var item: Option<i64> = Some(i)
+    item = item
+    item.unwrap()
+
+fn reset(i: i64) -> i64:
+    var item: Option<i64> = Some(i)
+    item = None
+    if item.is_none():
+        return 1
+    0
+
+fn captured(i: i64) -> i64:
+    var item: Option<i64> = Some(i)
+    val read_old = \: item.unwrap()
+    item = Some(i + 1)
+    read_old()
+
+fn flat(i: i64) -> i64:
+    var item: i64? = Some(i)
+    item = i + 1
+    item.unwrap()
+
+fn main() -> i64:
+    val c = captured(9)
+    val f = flat(1)
+    conditional(5) + conditional(-1) + retained(5).unwrap() + assigned_to_self(7) + reset(1) + c + f
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |module| {
+            let releases = |name: &str| {
+                module.functions.iter().find(|f| f.name == name).unwrap().blocks.iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_option_release_local"))
+                    .count()
+            };
+            assert_eq!(releases("conditional"), if jit_lane { 3 } else { 0 });
+            for name in ["retained", "assigned_to_self", "reset", "captured", "flat"] {
+                assert_eq!(releases(name), 0, "{name}");
+            }
+        })
+        .unwrap();
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 32);
+    }
+}
+
+#[test]
+fn raw_f64_option_displays_directly_in_containers_and_across_any() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn erased_text(x: any) -> text:
+    "{x}"
+
+fn main() -> i64:
+    val o_f64: Option<f64> = Some(1.5)
+    val q_f64: f64? = Some(2.5)
+    val opt_none: Option<f64> = None
+    val arr_f64 = [Some(1.5)]
+    val tup_f64 = (Some(1.5),)
+    if "{o_f64}" != "Option::Some(1.5)" or "{q_f64}" != "Option::Some(2.5)" or "{opt_none}" != "Option::None":
+        return 1
+    if "{arr_f64}" != "[Option::Some(1.5)]" or "{tup_f64}" != "(Option::Some(1.5))":
+        return 2
+    val erased_o: any = o_f64
+    if erased_text(o_f64) != "Option::Some(1.5)" or "{erased_o}" != "Option::Some(1.5)":
+        return 3
+    if not o_f64.is_some() or o_f64.unwrap() != 1.5 or (q_f64 ?? 0.0) != 2.5:
+        return 4
+    0
+"#;
+    let jit = compile(source, true, |_| {}).unwrap();
+    assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 0);
+}

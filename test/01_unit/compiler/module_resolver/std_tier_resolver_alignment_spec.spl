@@ -9,34 +9,19 @@ the exact same precedence order as `source_root_std_family_order_v1()`:
 use std.spec.*
 use std.spec.step
 use std.io_runtime.{file_read}
-use compiler.common.source_root_resolution.{source_root_std_family_order_v1}
-use compiler.core.interpreter.module_loader_resolve.{_LIB_FAMILIES, resolve_module_path}
+use compiler.common.source_root_resolution.{source_root_std_family_order_v1,
+    SOURCE_ROOT_STD_FAMILY_ORDER_V1, SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1}
+use compiler.core.interpreter.module_loader_resolve.{resolve_module_path}
 use compiler.loader.module_resolver.types.{ModulePath, moduleresolver_new}
-use compiler.loader.module_resolver.resolution.{TIER_PRECEDENCE}
+use compiler.loader.module_resolver.resolution.{tier_ordered_subdirs}
 
 extern fn rt_env_set(key: text, value_str: text) -> bool
 
-fn _follows_canonical_order(source: text, anchor: text, from: i64, expected: [text]) -> bool:
-    val remainder = source.substring(from)
-    val rel_start = remainder.index_of(anchor)
-    if rel_start < 0:
-        return false
-    val start = from + rel_start
-    val tail = source.substring(start)
-    val rel_end = tail.index_of("]")
-    if rel_end < 0:
-        return false
-    val block = tail.substring(0, rel_end)
-    var prev = -1
-    for tier in expected:
-        val pos = block.index_of("\"" + tier + "\"")
-        if pos <= prev:
-            return false
-        prev = pos
-    true
-
 describe "pure-Simple std tier resolver alignment":
-    it "aligns TIER_PRECEDENCE and _LIB_FAMILIES prefix to source_root_std_family_order_v1":
+    # 2026-12-10 (semantic_library_units.md §5 item 5): the 99.loader
+    # TIER_PRECEDENCE and the interpreter _LIB_FAMILIES copies were removed;
+    # every site reads SOURCE_ROOT_STD_FAMILY_ORDER_V1 (or its _ALL_V1 extension).
+    it "aligns the loader and interpreter tables to source_root_std_family_order_v1":
         step("compare canonical 6-tier list across 00.common, 10.frontend, and 99.loader")
         val canonical = source_root_std_family_order_v1()
         expect(canonical).to_equal([
@@ -47,25 +32,24 @@ describe "pure-Simple std tier resolver alignment":
             "gc_async_mut",
             "nogc_async_mut_noalloc"
         ])
-        expect(TIER_PRECEDENCE).to_equal(canonical)
-        expect(_LIB_FAMILIES.slice(0, canonical.len())).to_equal(canonical)
+        expect(SOURCE_ROOT_STD_FAMILY_ORDER_V1).to_equal(canonical)
+        expect(tier_ordered_subdirs(["gc_async_mut", "common", "nogc_async_mut_noalloc", "nogc_sync_mut", "nogc_async_immut", "nogc_async_mut"])).to_equal(canonical)
+        expect(SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1.slice(0, canonical.len())).to_equal(canonical)
 
     it "keeps all pure-Simple resolver tables and lazy candidates in the canonical order":
         step("verify source lists in 10.frontend lazy loader, 20.hir, and 99.loader")
-        val canonical = source_root_std_family_order_v1()
         val lazy_loader = file_read("src/compiler/10.frontend/core/interpreter/module_loader_lazy.spl")
         val hir_import = file_read("src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl")
         val surface_idx = file_read("src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl")
-        val second_surface = surface_idx.index_of("for tier in [") + 1
         val resolution_src = file_read("src/compiler/99.loader/module_resolver/resolution.spl")
 
-        expect(lazy_loader).to_contain("for fam in _LIB_FAMILIES:")
-        expect(_follows_canonical_order(hir_import, "for tier in [", 0, canonical)).to_equal(true)
-        expect(_follows_canonical_order(surface_idx, "for tier in [", 0, canonical)).to_equal(true)
-        expect(_follows_canonical_order(surface_idx, "for tier in [", second_surface, canonical)).to_equal(true)
-        val tier_prec_at = resolution_src.index_of("val TIER_PRECEDENCE: [text] = [")
-        expect(tier_prec_at).to_be_greater_than(-1)
-        expect(_follows_canonical_order(resolution_src, "= [", tier_prec_at, canonical)).to_equal(true)
+        expect(lazy_loader).to_contain("for fam in SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1:")
+        expect(hir_import).to_contain("for tier in SOURCE_ROOT_STD_FAMILY_ORDER_V1:")
+        expect(hir_import.contains("for tier in [")).to_equal(false)
+        expect(surface_idx).to_contain("for tier in SOURCE_ROOT_STD_FAMILY_ORDER_V1:")
+        expect(surface_idx.contains("for tier in [")).to_equal(false)
+        expect(resolution_src).to_contain("for tier in SOURCE_ROOT_STD_FAMILY_ORDER_V1:")
+        expect(resolution_src.contains("val TIER_PRECEDENCE")).to_equal(false)
 
     it "resolves overlapping tier-less std imports identically in frontend and loader resolvers":
         step("resolve std.async.poll in both ModuleResolver and resolve_module_path")

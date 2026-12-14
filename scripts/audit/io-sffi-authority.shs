@@ -37,9 +37,6 @@ ckeq() { # ckeq <desc> <actual> <expected>
     A_CHECKED=$((A_CHECKED+1))
     [ "$(_trim "$2")" = "$(_trim "$3")" ] || _fail "$1 (expected $3, actual $2)"
 }
-# grep -c prints 0 and exits 1 on no match; the count is what we want, not the status.
-cnt() { grep -c "$1" "$2" 2>/dev/null; }
-cnte() { grep -Ec "$1" "$2" 2>/dev/null; }
 need_file() { [ -f "$1" ] || { echo "$2: ERROR — nothing was checked (missing $1)"; exit 2; } }
 verdict() {
     [ "$A_CHECKED" -gt 0 ] || { echo "$1: ERROR — nothing was checked"; exit 2; }
@@ -50,26 +47,38 @@ verdict() {
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 module="$root/src/lib/nogc_sync_mut/sffi/io.spl"
+absolute="$root/src/lib/nogc_sync_mut/sffi/path_absolute.spl"
 registry="$root/src/compiler_rust/compiler/src/codegen/runtime_sffi.rs"
 interpreter="$root/src/compiler_rust/compiler/src/interpreter_extern/mod.rs"
 L='I/O SFFI authority audit'
 need_file "$module" "$L"
+need_file "$absolute" "$L"
 need_file "$registry" "$L"
 need_file "$interpreter" "$L"
 
-# Counts updated after consolidating `file_read`/`file_read_bytes` into
-# `std.io_runtime` and retiring `extern fn rt_path_parent` for pure-Simple
-# `path_parent` (35->34 externs, 36->37 @always_inline, 27 lexical unsafe
-# blocks, 18->19 unsafe facades) with provider counts 31/3/0.
-ckeq 'extern declarations' "$(cnt '^extern fn ' "$module")" 34
-ckeq 'mandatory-inline wrappers' "$(cnt '^@always_inline$' "$module")" 37
-ckeq 'lexically scoped unsafe blocks' "$(cnt 'unsafe(capabilities: \[ffi\]):' "$module")" 27
-ckeq 'unsafe facades (@unsafe minus externs)' "$(( $(cnt '^@unsafe(' "$module") - 34 ))" 19
-
-# Every extern must carry its own capability annotation — a count alone would
-# let an unannotated declaration hide inside the total.
-unannotated=$(awk '!/^[[:space:]]*#/ && /^extern fn /{ if (prev !~ /^@unsafe\(reason: .*capabilities: \[ffi\]\)$/ && prev !~ /^@always_inline$/) print $3 } !/^[[:space:]]*#/ { prev=$0 }' "$module" | sed 's/(.*//' | tr '\n' ' ')
-ckeq 'externs missing an @unsafe(capabilities: [ffi]) annotation' "$(printf '%s' "$unannotated" | wc -w)" 0
+# path_absolute moved into a leaf to avoid an io_runtime import cycle.
+# Retain all facade-wide totals and reset annotation state at each file.
+ck 'absolute path API re-export' grep -Fxq 'export use std.nogc_sync_mut.sffi.path_absolute.{path_absolute, path_absolute_nullable}' "$module"
+ck 'absolute path runtime declaration' grep -Fxq 'extern fn rt_path_absolute(path: text) -> text?' "$absolute"
+counts=$(awk '
+    FNR == 1 { prev="" }
+    /^[[:space:]]*#/ { next }
+    /^extern fn / {
+        declarations++
+        if (prev !~ /^@unsafe\(reason: .*capabilities: \[ffi\]\)$/ && prev !~ /^@always_inline$/) missing++
+    }
+    /^@always_inline$/ { inline_count++ }
+    /unsafe\(capabilities: \[ffi\]\):/ { lexical++ }
+    /^@unsafe\(/ { annotated++ }
+    { prev=$0 }
+    END { printf "%d %d %d %d %d\n", declarations, inline_count, lexical, annotated-declarations, missing }
+' "$module" "$absolute") || { echo "$L: ERROR — nothing was checked (cannot read facade sources)"; exit 2; }
+set -- $counts
+ckeq 'extern declarations' "$1" 34
+ckeq 'mandatory-inline wrappers' "$2" 37
+ckeq 'lexically scoped unsafe blocks' "$3" 27
+ckeq 'unsafe facades (@unsafe minus externs)' "$4" 19
+ckeq 'externs missing an @unsafe(capabilities: [ffi]) annotation' "$5" 0
 ck 'rt_file_read_text annotated' grep -Fq '@unsafe(reason: "raw nullable text-read ABI; nil means read failure, distinct from an empty file", capabilities: [ffi])' "$module"
 ck 'rt_path_basename annotated' grep -Fq '@unsafe(reason: "raw path text and runtime-owned basename ABI", capabilities: [ffi])' "$module"
 
@@ -100,7 +109,10 @@ provider_counts=$(awk '
         else none++
     }
     END { printf "%d %d %d\n", both+0, one+0, none+0 }
-' "$registry" "$interpreter" "$module")
+' "$registry" "$interpreter" "$module" "$absolute") || {
+    echo "$L: ERROR — nothing was checked (cannot inspect providers)"
+    exit 2
+}
 set -- $provider_counts
 both=${1:-0}; one=${2:-0}; none=${3:-0}
 ckeq 'symbols with native+interpreter providers' "$both" 31

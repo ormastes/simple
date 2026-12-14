@@ -1,0 +1,122 @@
+# capture_receipt_driver.spl — drive a real app, write the frame and its SDN
+# capture receipt (plan D4, doc/03_plan/infra/ecosystem_presentation/).
+#
+# Usage: bin/simple run src/app/test/capture_receipt_driver.spl \
+#          <product> <out_dir> <app_commit> <sdk_build> <platform>
+#   product: ide | browser | simpleos | ego
+#
+# Prints key=value lines. Exit 0 = image + receipt written and the receipt
+# validated; exit 1 = capture attempted and failed; exit 2 = product has no
+# runnable capture path on this host (BLOCKED, nothing written — an image or
+# receipt is never synthesized).
+#
+# Reuses: app.editor.ide_gui_frame (IDE Engine2D frame),
+#         app.browser.render_adapter (chrome + page HTML) +
+#         app.browser.render_lane (HTML -> pixels),
+#         common.image.ppm_decode (PPM writer, same as the other capture tools).
+
+use app.test.capture_receipt.{CaptureReceipt, capture_receipt_validate, capture_receipt_to_sdn, capture_receipt_pixels_sha256}
+use app.editor.ide_gui_frame.{ide_render_gui_frame}
+use std.editor.core.session.{EditSession}
+use app.ui.render.types.{RenderConfig}
+use app.browser.render_adapter.{render_browser}
+use app.browser.render_lane.{browser_render_html_to_pixel_array}
+use app.browser.gui_theme_v1.{resolve_browser_gui_theme_v1}
+use app.browser.browser_types.{BrowserFlag}
+use common.image.ppm_decode.{encode_ppm_p6}
+use std.nogc_sync_mut.sffi.io.{file_write_bytes, file_write_text}
+use std.sffi.cli.{cli_get_args}
+
+val VIEW_W: i64 = 960
+val VIEW_H: i64 = 600
+
+# Pixels are only evidence when the buffer is exactly viewport-sized and has
+# more than one distinct value (an all-one-colour buffer is a blank frame).
+fn _frame_is_real(pixels: [u32], w: i64, h: i64) -> bool:
+    if pixels.len() != w * h:
+        return false
+    val first = pixels[0]
+    for p in pixels:
+        if p != first:
+            return true
+    false
+
+fn _write_and_receipt(r0: CaptureReceipt, pixels: [u32], out_dir: text) -> i64:
+    val img = "{out_dir}/{r0.product}_{r0.scenario}.ppm"
+    if not file_write_bytes(img, encode_ppm_p6(VIEW_W as u32, VIEW_H as u32, pixels)):
+        print "capture_status=failed reason=cannot-write-image path={img}"
+        return 1
+    var r = r0
+    r.image_path = img
+    r.image_sha256 = capture_receipt_pixels_sha256(pixels, VIEW_W, VIEW_H)
+    val problems = capture_receipt_validate(r)
+    if problems.len() > 0:
+        print "capture_status=failed reason=invalid-receipt problems={problems}"
+        return 1
+    val rpath = "{out_dir}/{r.product}_{r.scenario}.receipt.sdn"
+    if not file_write_text(rpath, capture_receipt_to_sdn(r)):
+        print "capture_status=failed reason=cannot-write-receipt path={rpath}"
+        return 1
+    print "capture_status=ok product={r.product} image={img} receipt={rpath} sha256={r.image_sha256}"
+    0
+
+fn _base(product: text, scenario: text, fixture: text, renderer: text, commit: text, sdk: text, platform: text, alt: text) -> CaptureReceipt:
+    CaptureReceipt(
+        kind: "gui", product: product, app_commit: commit, sdk_build: sdk,
+        platform: platform, renderer: renderer, fixture: fixture,
+        scenario: scenario, viewport_w: VIEW_W, viewport_h: VIEW_H,
+        theme_id: "", theme_rev: "", icon_pack_id: "none", icon_pack_rev: "none",
+        image_path: "", image_sha256: "", alt_text: alt)
+
+fn capture_ide(out_dir: text, commit: text, sdk: text, platform: text) -> i64:
+    val fixture = "src/app/test/capture_receipt.spl"
+    var session = EditSession.new()
+    session.open_file(fixture)
+    val frame = ide_render_gui_frame(session, "editor", VIEW_W as i32, VIEW_H as i32, "software")
+    if not _frame_is_real(frame.pixels, VIEW_W, VIEW_H):
+        print "capture_status=failed reason=blank-or-misized-frame"
+        return 1
+    var r = _base("ide", "edit_open_file", fixture, frame.resolved_backend, commit, sdk, platform,
+        "Simple IDE editor frame with {fixture} open in the active pane")
+    r.theme_id = "ide-builtin-editor-profile"
+    r.theme_rev = "app_commit:" + commit
+    _write_and_receipt(r, frame.pixels, out_dir)
+
+fn capture_browser(out_dir: text, commit: text, sdk: text, platform: text) -> i64:
+    val theme = resolve_browser_gui_theme_v1("fluid_light", BrowserFlag.Off)
+    var config = RenderConfig.default()
+    config.adapter_name = "browser"
+    config.asset_path = "simple://home"
+    config.theme = theme.theme_id
+    config.format = "html"
+    val result = render_browser(config)
+    val pixels = browser_render_html_to_pixel_array(result.html_output, VIEW_W as i32, VIEW_H as i32)
+    if not _frame_is_real(pixels, VIEW_W, VIEW_H):
+        print "capture_status=failed reason=blank-or-misized-frame"
+        return 1
+    var r = _base("browser", "home_with_chrome", "simple://home", "browser_render_lane", commit, sdk, platform,
+        "Simple Browser home page inside the browser chrome (address bar, tab strip)")
+    r.theme_id = theme.theme_id
+    r.theme_rev = theme.source_manifest_sha256
+    _write_and_receipt(r, pixels, out_dir)
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.len() < 5:
+        print "usage: capture_receipt_driver <product> <out_dir> <app_commit> <sdk_build> <platform>"
+        return 1
+    val product = args[0]
+    if product == "ide":
+        return capture_ide(args[1], args[2], args[3], args[4])
+    if product == "browser":
+        return capture_browser(args[1], args[2], args[3], args[4])
+    if product == "simpleos":
+        print "capture_status=blocked product=simpleos reason=needs-qemu-or-board-framebuffer-run (OVMF/real-firmware lane); no host capture path"
+        return 2
+    if product == "ego":
+        print "capture_status=blocked product=ego reason=no-ego-app-source-in-this-tree-and-no-headless-textual-session-driver; a terminal receipt needs a recorded tty session"
+        return 2
+    print "capture_status=failed reason=unknown-product {product}"
+    1
+
+main()

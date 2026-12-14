@@ -60,6 +60,7 @@ use super::array_move::{
     borrow_summary_def_ok, borrow_summary_def_ok_with, borrow_summary_name_ok, child_stmt_lists, count_mentions_stmt, expr_children,
     is_bdd_example_start, local_escapes_except, return_leaves, stmt_direct_exprs, EscapeExempt,
 };
+use super::lowering_core::MirLowerer;
 
 /// Per-function release plan (see the module doc).
 #[derive(Debug, Default, Clone)]
@@ -76,6 +77,8 @@ pub(crate) struct StructReturnReleases {
     /// The `release_locals` that hold a `Result`/`Option` from a
     /// `compute_fresh_wrapped_returns` callee (released as a wrapper).
     pub wrapped_locals: HashSet<usize>,
+    /// Direct Some constructors whose scalar payload is separate from the box.
+    pub scalar_option_locals: HashSet<usize>,
     /// `release_locals` whose callee has `fresh_inner_fields` and whose every
     /// mention is a field chain ending in a primitive scalar: the listed inner
     /// blocks are freed with the outer one (see `compute_fresh_inner_fields`).
@@ -700,6 +703,152 @@ fn wrapper_ctor(e: &HirExpr) -> Option<(&str, &[HirExpr])> {
     matches!(name.as_str(), "Ok" | "Some" | "Err").then_some((name.as_str(), args.as_slice()))
 }
 
+pub(super) fn is_direct_scalar_some(e: &HirExpr) -> bool {
+    let HirExprKind::Call { func, args } = &e.kind else {
+        return false;
+    };
+    let HirExprKind::Global(name) = &func.kind else {
+        return false;
+    };
+    (name == "Some" || MirLowerer::split_enum_qualified_name(name) == Some(("Option", "Some")))
+        && matches!(args.as_slice(), [arg] if is_direct_scalar_option_payload(arg.ty))
+}
+
+pub(super) fn is_direct_float_some(e: &HirExpr) -> bool {
+    let HirExprKind::Call { func, args } = &e.kind else {
+        return false;
+    };
+    let HirExprKind::Global(name) = &func.kind else {
+        return false;
+    };
+    (name == "Some" || MirLowerer::split_enum_qualified_name(name) == Some(("Option", "Some")))
+        && matches!(args.as_slice(), [arg] if matches!(arg.ty, TypeId::F32 | TypeId::F64))
+}
+
+/// Functions returning `f64?` / `f32?` / `Option<f64>` / `Option<f32>` whose
+/// every return leaf allocates a fresh optional box (or `None`/`nil`) that no
+/// other holder retains, so `float_option_inline` can release the returned box
+/// immediately after unpacking `(tag, bits)`.
+pub(crate) fn compute_fresh_float_option_returns(
+    functions: &[HirFunction],
+    registry: &crate::hir::TypeRegistry,
+    excluded: &dyn Fn(&str) -> bool,
+) -> HashSet<String> {
+    fn is_fresh_leaf(
+        e: &HirExpr,
+        def: &HirFunction,
+        registry: &crate::hir::TypeRegistry,
+        fresh: &HashSet<String>,
+        visited_locals: &mut HashSet<usize>,
+    ) -> bool {
+        match &e.kind {
+            HirExprKind::Nil => true,
+            HirExprKind::Cast { expr, target } => {
+                crate::mir::float_option_inline::is_float_option_type(registry, *target)
+                    && is_fresh_leaf(expr, def, registry, fresh, visited_locals)
+            }
+            HirExprKind::Call { func, .. } => {
+                if let HirExprKind::Global(name) = &func.kind {
+                    if name == "Some"
+                        || name == "None"
+                        || matches!(
+                            MirLowerer::split_enum_qualified_name(name),
+                            Some(("Option", "Some" | "None" | "some" | "none"))
+                        )
+                    {
+                        return true;
+                    }
+                    if fresh.contains(name.as_str()) {
+                        return true;
+                    }
+                }
+                matches!(e.ty, TypeId::F32 | TypeId::F64)
+            }
+            HirExprKind::Local(idx) if *idx >= def.params.len() => {
+                if !visited_locals.insert(*idx) {
+                    return false;
+                }
+                let mut has_write = false;
+                let mut all_ok = true;
+                visit_lists(&def.body, &mut |list| {
+                    for stmt in list {
+                        match stmt {
+                            HirStmt::Let {
+                                local_index,
+                                value,
+                                ..
+                            } if *local_index == *idx => {
+                                has_write = true;
+                                if let Some(v) = value {
+                                    all_ok &= is_fresh_leaf(v, def, registry, fresh, visited_locals);
+                                } else {
+                                    all_ok = false;
+                                }
+                            }
+                            HirStmt::Assign { target, value }
+                                if matches!(target.kind, HirExprKind::Local(l) if l == *idx) =>
+                            {
+                                has_write = true;
+                                all_ok &= is_fresh_leaf(value, def, registry, fresh, visited_locals);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                visited_locals.remove(idx);
+                has_write && all_ok
+            }
+            _ => matches!(e.ty, TypeId::F32 | TypeId::F64),
+        }
+    }
+
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut candidates: Vec<&str> = Vec::new();
+    for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let ret = defs[0].return_type;
+        if !crate::mir::float_option_inline::is_float_option_type(registry, ret) {
+            continue;
+        }
+        if defs.iter().all(|d| {
+            d.return_type == ret && borrow_summary_def_ok_with(d, &|a| a == "representation_boundary")
+        }) {
+            candidates.push(*name);
+        }
+    }
+    let mut fresh = HashSet::new();
+    loop {
+        let mut changed = false;
+        for &name in &candidates {
+            if fresh.contains(name) {
+                continue;
+            }
+            let defs = &by_name[name];
+            let ok = defs.iter().all(|def| {
+                super::array_move::return_leaves_with_tail_if(&def.body).is_some_and(|leaves| {
+                    !leaves.is_empty()
+                        && leaves.iter().all(|leaf| {
+                            let mut visited = HashSet::new();
+                            is_fresh_leaf(leaf, def, registry, &fresh, &mut visited)
+                        })
+                })
+            });
+            if ok {
+                fresh.insert(name.to_string());
+                changed = true;
+            }
+        }
+        if !changed {
+            return fresh;
+        }
+    }
+}
+
 /// Payload types whose boxed form is never a heap handle (`BoxInt` shifts,
 /// `bool` is a special), so a heap-tag check on the payload word can only
 /// match an `Ok`/`Some` struct block.
@@ -708,6 +857,10 @@ pub(super) fn scalar_payload(ty: TypeId) -> bool {
         ty,
         TypeId::BOOL | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::U8 | TypeId::U16 | TypeId::U32
     )
+}
+
+pub(super) fn is_direct_scalar_option_payload(ty: TypeId) -> bool {
+    scalar_payload(ty) || ty == TypeId::U64
 }
 
 /// Functions whose every result is a freshly built `Result`/`Option` whose
@@ -1072,6 +1225,7 @@ pub(super) fn param_copy_exit_plan(
     def: &HirFunction,
     i: usize,
     entry_copy: &HashMap<String, Vec<Option<TypeId>>>,
+    readonly_borrow: &HashMap<String, Vec<Option<TypeId>>>,
     closure_args: &HashSet<usize>,
 ) -> Option<ParamCopyExitPlan> {
     let ty = def.params.get(i)?.ty;
@@ -1084,7 +1238,11 @@ pub(super) fn param_copy_exit_plan(
         let HirExprKind::Global(callee) = &func.kind else {
             return;
         };
-        let Some(flags) = entry_copy.get(callee.as_str()).filter(|f| f.len() == args.len()) else {
+        let Some(flags) = entry_copy
+            .get(callee.as_str())
+            .or_else(|| readonly_borrow.get(callee.as_str()))
+            .filter(|f| f.len() == args.len())
+        else {
             return;
         };
         for (pos, a) in args.iter().enumerate() {
@@ -1200,7 +1358,7 @@ pub(super) fn find_let(stmts: &[HirStmt], idx: usize) -> Option<&HirStmt> {
 /// Call `f` on `stmts` and on every statement list nested in it, through
 /// statement children and block expressions. Lambda, generator, future and
 /// actor bodies are not entered.
-fn visit_lists<'a>(stmts: &'a [HirStmt], f: &mut dyn FnMut(&'a [HirStmt])) {
+pub(super) fn visit_lists<'a>(stmts: &'a [HirStmt], f: &mut dyn FnMut(&'a [HirStmt])) {
     f(stmts);
     for stmt in stmts {
         for list in child_stmt_lists(stmt) {
@@ -1410,12 +1568,14 @@ pub(crate) fn compute_struct_return_releases(
     wrapped: &HashMap<String, TypeId>,
     inner: &HashMap<String, Vec<InnerFree>>,
     entry_copy_params: &HashMap<String, Vec<Option<TypeId>>>,
+    readonly_borrow_params: &HashMap<String, Vec<Option<TypeId>>>,
     literal_value_struct: &dyn Fn(TypeId) -> bool,
     lend_params: &HashMap<String, Vec<Option<TypeId>>>,
     fresh_arrays: &HashMap<String, TypeId>,
     array_elem: ArrayElemInfo<'_>,
     wrapped_arrays: &HashMap<String, TypeId>,
     push_chains: bool,
+    scalar_options: bool,
 ) -> StructReturnReleases {
     let mut plan = StructReturnReleases::default();
     let nparams = func.params.len();
@@ -1449,10 +1609,15 @@ pub(crate) fn compute_struct_return_releases(
         );
     }
     // Fresh call-argument temporaries: `f(g(x))` with `g` fresh and `f`'s
-    // parameter an entry copy the callee never keeps. The free runs right
-    // after the consuming call, so `defer` does not matter; suspension and
-    // transient-scope control are excluded like every other release here.
-    if !entry_copy_params.is_empty() && !func.has_suspension && !has_transient_scope_control(&func.body) {
+    // parameter either an entry copy the callee never keeps or a call-tree
+    // read-only borrow that never keeps, returns, binds, or captures the
+    // incoming block. The free runs right after the consuming call, so
+    // `defer` does not matter; suspension and transient-scope control are
+    // excluded like every other release here.
+    if (!entry_copy_params.is_empty() || !readonly_borrow_params.is_empty())
+        && !func.has_suspension
+        && !has_transient_scope_control(&func.body)
+    {
         visit_exprs(&func.body, &mut |e| {
             let HirExprKind::Call { func: callee, args } = &e.kind else {
                 return;
@@ -1460,7 +1625,11 @@ pub(crate) fn compute_struct_return_releases(
             let HirExprKind::Global(name) = &callee.kind else {
                 return;
             };
-            let Some(flags) = entry_copy_params.get(name.as_str()).filter(|f| f.len() == args.len()) else {
+            let Some(flags) = entry_copy_params
+                .get(name.as_str())
+                .or_else(|| readonly_borrow_params.get(name.as_str()))
+                .filter(|f| f.len() == args.len())
+            else {
                 return;
             };
             let temps: Vec<(usize, usize)> = args
@@ -1583,6 +1752,20 @@ pub(crate) fn compute_struct_return_releases(
                     let Some(local) = func.locals.get(l - nparams) else {
                         continue;
                     };
+                    if scalar_options
+                        && !super::array_move::is_module_init_function(&func.name)
+                        && is_direct_scalar_some(v)
+                        && scalar_option_local_is_private(&func.body, &list[i + 1..], l)
+                    {
+                        plan.scalar_option_locals.insert(l);
+                        let mut exits = Vec::new();
+                        collect_returns(&list[i + 1..], &mut exits);
+                        collect_loop_exits(&list[i + 1..], &mut exits);
+                        for exit in exits {
+                            plan.exit_releases.entry(exit).or_default().push(l);
+                        }
+                        continue;
+                    }
                     // A fresh array of structs: a non-empty array literal, or a
                     // direct call to a `fresh_arrays` function. The flag says
                     // whether the elements are the array's alone.
@@ -1883,6 +2066,36 @@ pub(crate) fn compute_leaf_borrow_params(
 /// Builtins that only test which variant `args[0]` holds
 /// (`is_ok`/`is_err`/`is_some`/`is_none`).
 pub(crate) const VARIANT_TESTS: &[&str] = &["rt_enum_check_variant", "rt_is_some", "rt_is_none"];
+
+/// Count every slot mention, including writes, captures, and bindings.
+/// After the declaring Let, allow direct variant/unwrap reads and writes of
+/// a fresh scalar Some. A write through another place cannot pass this count.
+fn scalar_option_local_is_private(body: &[HirStmt], after_binding: &[HirStmt], local: usize) -> bool {
+    let mut reads = 0;
+    visit_exprs(after_binding, &mut |expr| {
+        if let HirExprKind::BuiltinCall { name, args } = &expr.kind {
+            let reads_option = VARIANT_TESTS.contains(&name.as_str())
+                || (name == "rt_unwrap_or_trap"
+                    && args.len() == 1
+                    && (is_direct_scalar_option_payload(expr.ty)
+                        || matches!(expr.ty, TypeId::F64 | TypeId::F32)));
+            if reads_option && matches!(args.first().map(|arg| &arg.kind), Some(HirExprKind::Local(i)) if *i == local) {
+                reads += 1;
+            }
+        }
+    });
+    let mut writes = 0;
+    visit_lists(after_binding, &mut |list| {
+        for stmt in list {
+            if let HirStmt::Assign { target, value } = stmt {
+                if matches!(target.kind, HirExprKind::Local(i) if i == local) && is_direct_scalar_some(value) {
+                    writes += 1;
+                }
+            }
+        }
+    });
+    body.iter().map(|stmt| count_mentions_stmt(stmt, local)).sum::<usize>() == reads + writes + 1
+}
 
 /// True when the module defines a BODY for one of [`VARIANT_TESTS`].
 ///

@@ -63,6 +63,18 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "${root}"
 
+incomplete() {
+  echo "extern_registration_ok=false"
+  echo "ERROR: nothing was checked reliably ($1)" >&2
+  exit 2
+}
+
+# No matches is a valid result for one registration surface. Never allow
+# partial grep output to become evidence when a traversal failed.
+scan_grep() {
+  grep -a "$@" || [ "$?" -eq 1 ] || incomplete "grep $1"
+}
+
 STRICT=0
 [ "${1:-}" = "--strict" ] && STRICT=1
 
@@ -82,9 +94,9 @@ decls="$work/decls.tsv"; cand="$work/cand.txt"; reg="$work/reg.txt"
 # always held to the registration requirement.
 # Emits: abi<TAB>symbol<TAB>file:line
 # ---------------------------------------------------------------------------
-grep -rnE --include='*.spl' --exclude-dir=vendor \
-     '@extern|^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]' src test 2>/dev/null \
-| perl -ne '
+scan_grep -rnE --include='*.spl' --exclude-dir=vendor \
+     '@extern|^[[:space:]]*(pub[[:space:]]+)?extern[[:space:]]+fn[[:space:]]' src test > "$work/sites"
+perl -ne '
     chomp;
     next unless /^([^:]+):(\d+):(.*)$/;
     my ($f,$l,$t)=($1,$2,$3);
@@ -95,9 +107,10 @@ grep -rnE --include='*.spl' --exclude-dir=vendor \
     elsif ($t =~ /\@extern\s+fn\s+([A-Za-z_]\w*)/)              { $sym=$1; }
     elsif ($t =~ /^\s*(?:pub\s+)?extern\s+fn\s+([A-Za-z_]\w*)/) { $sym=$1; }
     print "$abi\t$sym\t$f:$l\n" if $sym ne "";
-' | sort -u > "$decls"
-
-cut -f2 "$decls" | sort -u > "$cand"
+' < "$work/sites" > "$work/parsed" || incomplete "declaration extraction"
+sort -u "$work/parsed" > "$decls" || incomplete "declaration sort"
+cut -f2 "$decls" > "$work/symbols" || incomplete "candidate extraction"
+sort -u "$work/symbols" > "$cand" || incomplete "candidate sort"
 
 # VACUITY GUARD. A parser regression that silently matches nothing would make
 # this script report "all clean" forever -- the exact failure mode it exists to
@@ -108,7 +121,8 @@ cut -f2 "$decls" | sort -u > "$cand"
 # original 100 was low enough that dropping the entire bare-keyword form (~97%
 # of declarations) still sailed past it. That is exactly how rt_smf_reader_open
 # stayed invisible. Raise this bound as the tree grows; never lower it.
-decl_n=$(wc -l < "$decls" | tr -d ' ')
+decl_n=$(awk 'END {print NR}' "$decls") || incomplete "declaration count"
+[ "$decl_n" -gt 0 ] || incomplete "empty declaration inventory"
 if [ "$decl_n" -lt 5000 ]; then
   echo "extern_registration_ok=false"
   echo "VACUITY GUARD TRIPPED: only $decl_n extern declarations found (expected ~9700)."
@@ -140,17 +154,19 @@ fi
 #     module-scoped, so `fn _cos` in engine3d/types3d.spl does not resolve
 #     game2d/transform.spl's `@extern fn _cos`.
 # ---------------------------------------------------------------------------
-{
-  grep -rhFf "$cand" --include='*.c' --include='*.h' --include='*.rs' \
-       --exclude-dir=vendor --exclude-dir=target src 2>/dev/null \
-    | sed -e 's://.*::' | grep -v '^[[:space:]]*[*/]' \
-    | grep -oE '[A-Za-z_][A-Za-z0-9_]*\(|"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*[[:space:]]*:[[:space:]]*\(' \
-    | sed 's/[[:space:]]*:[[:space:]]*($//' \
-    | tr -d '"('
-  grep -rhFf "$cand" --include='*.spl' --exclude-dir=vendor src test 2>/dev/null \
-    | grep -v -e '@extern' -e '^[[:space:]]*#' \
-    | grep -oE '"[A-Za-z_][A-Za-z0-9_]*"' | tr -d '"'
-} | sort -u | grep -xFf "$cand" > "$reg" || :
+scan_grep -rhFf "$cand" --include='*.c' --include='*.h' --include='*.rs' \
+    --exclude-dir=vendor --exclude-dir=target src > "$work/native"
+sed -e 's://.*::' "$work/native" > "$work/stripped" || incomplete "native comment removal"
+scan_grep -v '^[[:space:]]*[*/]' "$work/stripped" > "$work/code"
+scan_grep -oE '[A-Za-z_][A-Za-z0-9_]*\(|"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*[[:space:]]*:[[:space:]]*\(' \
+    "$work/code" > "$work/tokens"
+sed 's/[[:space:]]*:[[:space:]]*($//' "$work/tokens" > "$work/keys" || incomplete "native dispatch keys"
+scan_grep -rhFf "$cand" --include='*.spl' --exclude-dir=vendor src test > "$work/simple"
+scan_grep -v -e '@extern' -e '^[[:space:]]*#' "$work/simple" > "$work/simple_code"
+scan_grep -oE '"[A-Za-z_][A-Za-z0-9_]*"' "$work/simple_code" >> "$work/keys"
+tr -d '"(' < "$work/keys" > "$work/names" || incomplete "registration normalization"
+sort -u "$work/names" > "$work/unique" || incomplete "registration sort"
+scan_grep -xFf "$cand" "$work/unique" > "$reg"
 
 # SELF-TEST. Fixed controls keep the registration detector honest: a symbol that
 # is definitely registered must be found, and the scan must not be empty.
@@ -195,9 +211,11 @@ fi
 # 3. Diff.
 # ---------------------------------------------------------------------------
 awk -F'\t' 'NR==FNR{r[$0];next} !($2 in r)' "$reg" "$decls" > "$work/unreg.tsv"
-bare_n=$(awk -F'\t' '$1=="bare"' "$work/unreg.tsv" | wc -l | tr -d ' ')
-awk -F'\t' '$1!="bare"' "$work/unreg.tsv" | sort -t"$(printf '\t')" -k2,2 > "$work/bad.tsv"
-bad_n=$(wc -l < "$work/bad.tsv" | tr -d ' ')
+bare_n=$(awk -F'\t' '$1=="bare"{n++} END{print n+0}' "$work/unreg.tsv") || incomplete "bare count"
+awk -F'\t' '$1!="bare"' "$work/unreg.tsv" > "$work/bad.raw" || incomplete "unregistered extraction"
+sort -t"$(printf '\t')" -k2,2 "$work/bad.raw" > "$work/bad.tsv" || incomplete "unregistered sort"
+bad_n=$(awk 'END{print NR}' "$work/bad.tsv") || incomplete "unregistered count"
+reg_n=$(awk 'END{print NR}' "$reg") || incomplete "registered count"
 
 echo "== unregistered extern symbols (non-bare ABI) =="
 while IFS="$(printf '\t')" read -r abi sym loc; do
@@ -205,7 +223,7 @@ while IFS="$(printf '\t')" read -r abi sym loc; do
 done < "$work/bad.tsv"
 
 echo "extern_decl_total=$decl_n"
-echo "extern_registered=$(wc -l < "$reg" | tr -d ' ')"
+echo "extern_registered=$reg_n"
 echo "extern_bare_exempt=$bare_n"
 echo "extern_unregistered=$bad_n"
 
@@ -217,5 +235,6 @@ if [ "$bad_n" -gt 0 ] && [ "$STRICT" -eq 1 ]; then
   echo "weak/nil stub and do NOT add it to a fabricated-stub baseline."
   exit 1
 fi
+echo "OK: scanned $decl_n declaration sites ($bad_n non-bare sites unregistered)"
 echo "extern_registration_ok=true"
 exit 0

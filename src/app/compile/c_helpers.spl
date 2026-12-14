@@ -68,14 +68,14 @@ fn simple_type_to_c(stype: text) -> text:
     # Struct array: [StructName] -> SimpleStructArray
     if s.starts_with("[") and s.ends_with("]"):
         val sa_inner = s.substring(1, s.byte_len() - 1).trim()
-        if sa_inner.len() > 0:
-            val sa_first = sa_inner[0]
-            if sa_first >= "A" and sa_first <= "Z":
+        if sa_inner.byte_len() > 0:
+            val sa_first = sa_inner.byte_at(0)
+            if sa_first >= 65 and sa_first <= 90:
                 return "SimpleStructArray"
     # Struct/class type name -> use as-is (locally defined or cross-module forward decl)
-    if s.len() > 0:
-        val first_char = s[0]
-        val is_upper = first_char >= "A" and first_char <= "Z"
+    if s.byte_len() > 0:
+        val first_b = s.byte_at(0)
+        val is_upper = first_b >= 65 and first_b <= 90
         if is_upper:
             return s
     "long long"
@@ -88,15 +88,16 @@ fn split_params_toplevel(params_str: text) -> [text]:
     var i = 0
     val slen = params_str.byte_len()
     while i < slen:
-        val ch = params_str.substring(i, i + 1)
-        if ch == "<":
+        val b = params_str.byte_at(i)
+        if b == 60:
             depth = depth + 1
-        if ch == ">":
+        if b == 62:
             depth = depth - 1
-        if ch == "," and depth == 0:
+        if b == 44 and depth == 0:
             parts.push(params_str.substring(start, i).trim())
             start = i + 1
-        i = i + 1
+        val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+        i = i + cw
     val last = params_str.substring(start, slen).trim()
     if last.len() > 0:
         parts.push(last)
@@ -121,7 +122,7 @@ fn translate_params(params_str: text) -> text:
 # Parse a Simple function signature into [name, c_signature_body, forward_decl]
 fn parse_fn_signature(trimmed: text) -> [text]:
     val without_fn = trimmed.substring(3)  # remove "fn "
-    val colon_pos = without_fn.len() - 1  # trailing colon
+    val colon_pos = without_fn.byte_len() - 1  # trailing colon
     val sig = without_fn.substring(0, colon_pos).trim()
 
     # Find function name (up to first paren)
@@ -175,27 +176,30 @@ fn find_close_paren(expr: text, open_pos: i64) -> i64:
     var i = open_pos + 1
     val elen = expr.byte_len()
     while i < elen:
-        val ch = expr.substring(i, i + 1)
+        val b = expr.byte_at(i)
         if in_str:
-            if ch == "\\" and i + 1 < elen:
-                # Skip escaped character (handles \" inside strings)
-                i = i + 2
+            if b == 92 and i + 1 < elen:
+                val nb = expr.byte_at(i + 1)
+                val nw = if nb < 128: 1 elif nb < 224: 2 elif nb < 240: 3 else: 4
+                i = i + 1 + nw
                 continue
-            if ch == "\"":
+            if b == 34:
                 in_str = false
-            i = i + 1
+            val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+            i = i + cw
             continue
-        if ch == "\"":
+        if b == 34:
             in_str = true
             i = i + 1
             continue
-        if ch == "(":
+        if b == 40:
             depth = depth + 1
-        elif ch == ")":
+        elif b == 41:
             depth = depth - 1
             if depth == 0:
                 return i
-        i = i + 1
+        val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+        i = i + cw
     return -1
 
 # Find top-level " + " operator position, skipping strings and parens
@@ -205,31 +209,33 @@ fn find_top_level_plus(expr: text) -> i64:
     var i = 0
     val elen = expr.byte_len()
     while i < elen:
-        val ch = expr.substring(i, i + 1)
+        val b = expr.byte_at(i)
         if in_str:
-            if ch == "\\" and i + 1 < elen:
-                i = i + 2
+            if b == 92 and i + 1 < elen:
+                val nb = expr.byte_at(i + 1)
+                val nw = if nb < 128: 1 elif nb < 224: 2 elif nb < 240: 3 else: 4
+                i = i + 1 + nw
                 continue
-            if ch == "\"":
+            if b == 34:
                 in_str = false
-            i = i + 1
+            val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+            i = i + cw
             continue
-        if ch == "\"":
+        if b == 34:
             in_str = true
             i = i + 1
             continue
-        if ch == "(":
+        if b == 40:
             depth = depth + 1
-        elif ch == ")":
+        elif b == 41:
             depth = depth - 1
-        elif ch == "+" and depth == 0:
+        elif b == 43 and depth == 0:
             # Check for " + " pattern (space before and after)
             if i >= 1 and i + 1 < elen:
-                val before = expr.substring(i - 1, i)
-                val after = expr.substring(i + 1, i + 2)
-                if before == " " and after == " ":
+                if expr.byte_at(i - 1) == 32 and expr.byte_at(i + 1) == 32:
                     return i - 1
-        i = i + 1
+        val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+        i = i + cw
     return -1
 
 # Find a keyword/substring only outside of string literals
@@ -238,18 +244,21 @@ fn find_outside_strings(expr: text, needle: text) -> i64:
     var in_str = false
     var i = 0
     val elen = expr.byte_len()
-    val nlen = needle.len()
+    val nlen = needle.byte_len()
     while i < elen:
-        val ch = expr.substring(i, i + 1)
+        val b = expr.byte_at(i)
         if in_str:
-            if ch == "\\" and i + 1 < elen:
-                i = i + 2
+            if b == 92 and i + 1 < elen:
+                val nb = expr.byte_at(i + 1)
+                val nw = if nb < 128: 1 elif nb < 224: 2 elif nb < 240: 3 else: 4
+                i = i + 1 + nw
                 continue
-            if ch == "\"":
+            if b == 34:
                 in_str = false
-            i = i + 1
+            val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+            i = i + cw
             continue
-        if ch == "\"":
+        if b == 34:
             in_str = true
             i = i + 1
             continue
@@ -257,7 +266,8 @@ fn find_outside_strings(expr: text, needle: text) -> i64:
             val candidate = expr.substring(i, i + nlen)
             if candidate == needle:
                 return i
-        i = i + 1
+        val cw = if b < 128: 1 elif b < 224: 2 elif b < 240: 3 else: 4
+        i = i + cw
     return -1
 
 # --- Type Registry Functions ---
@@ -297,7 +307,7 @@ fn is_fn_returning_struct(name: text, types: text) -> text:
     val pos = types.index_of(marker) ?? -1
     if pos < 0:
         return ""
-    val after = types.substring(pos + marker.len())
+    val after = types.substring(pos + marker.byte_len())
     val end_pos = after.index_of(";") ?? -1
     if end_pos < 0:
         return ""
@@ -309,7 +319,7 @@ fn is_struct_type_var(name: text, types: text) -> text:
     val pos = types.index_of(marker) ?? -1
     if pos < 0:
         return ""
-    val after = types.substring(pos + marker.len())
+    val after = types.substring(pos + marker.byte_len())
     val end_pos = after.index_of(";") ?? -1
     if end_pos < 0:
         return ""
@@ -419,7 +429,7 @@ fn parse_method_signature(trimmed: text, class_name: text, is_me: bool) -> [text
     else:
         without_prefix = trimmed.substring(3)
     # Remove trailing colon
-    val colon_pos = without_prefix.len() - 1
+    val colon_pos = without_prefix.byte_len() - 1
     val sig = without_prefix.substring(0, colon_pos).trim()
 
     val paren_idx = sig.index_of("(") ?? -1
@@ -493,7 +503,7 @@ fn is_struct_array_var(name: text, types: text) -> text:
     val pos = types.index_of(marker) ?? -1
     if pos < 0:
         return ""
-    val after = types.substring(pos + marker.len())
+    val after = types.substring(pos + marker.byte_len())
     val end_pos = after.index_of(";") ?? -1
     if end_pos < 0:
         return ""
@@ -513,7 +523,7 @@ fn is_struct_field_struct_array(dotted: text, types: text) -> text:
     val pos = types.index_of(marker) ?? -1
     if pos < 0:
         return ""
-    val after = types.substring(pos + marker.len())
+    val after = types.substring(pos + marker.byte_len())
     val end_pos = after.index_of(";") ?? -1
     if end_pos < 0:
         return ""
@@ -525,7 +535,7 @@ fn is_fn_returning_struct_arr(name: text, types: text) -> text:
     val pos = types.index_of(marker) ?? -1
     if pos < 0:
         return ""
-    val after = types.substring(pos + marker.len())
+    val after = types.substring(pos + marker.byte_len())
     val end_pos = after.index_of(";") ?? -1
     if end_pos < 0:
         return ""

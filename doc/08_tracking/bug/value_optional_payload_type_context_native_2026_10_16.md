@@ -1,5 +1,7 @@
 # Nested Some loses declared Value optional payload context
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 2026-10-16. Source annotation candidate only; native verification UNRUN; DB
 reconciliation pending. Recovery base67ba74d9acbaa998d5efcb3c162bf61a63f839d0.
 

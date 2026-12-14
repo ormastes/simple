@@ -129,6 +129,7 @@ unsafe extern "C" {
     fn simple_piped_owner_stream_state_v1(pid: i64, stream: i64) -> i64;
     fn simple_piped_owner_read_stderr_text_v1(pid: i64) -> *const u8;
     fn simple_piped_owner_write_v1(pid: i64, data: *const u8, data_len: i64, offset: i64, max_bytes: i64) -> i64;
+    fn simple_piped_owner_close_stdin_v1(pid: i64) -> i64;
     fn simple_piped_bytes_new_v1(data: *const u8, len: i64) -> *mut c_void;
     fn rt_array_bytes_basis_len(array: *mut c_void) -> i64;
     fn rt_array_bytes_basis_ptr(array: *mut c_void) -> i64;
@@ -214,4 +215,10 @@ pub extern "C" fn rt_process_write_stdin_bytes_some_v1(
         index += 1;
     }
     unsafe { simple_piped_owner_write_v1(pid, chunk.as_ptr(), want, 0, want) }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_process_close_stdin_v1(pid: i64) -> i64 {
+    if pid <= 0 { return -1; }
+    unsafe { simple_piped_owner_close_stdin_v1(pid) }
 }

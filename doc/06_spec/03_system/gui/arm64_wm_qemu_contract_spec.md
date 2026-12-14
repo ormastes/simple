@@ -249,16 +249,30 @@ expect(scenario_test_timeout_ms(scenario)).to_equal(120000)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 7 lines folded for reproduction.
+Runnable source: 21 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val cli = rt_file_read_text(_cli_path())
+step("keeps SimpleOS CLI scenario dispatch wired to the ARM64 WM scenario")
+val dispatch = file_read_text("src/app/cli/full_tools_dispatch.spl")
+expect(dispatch).to_contain("case \"os\" | \"simpleos\":\n            handle_os_inline(tail)")
+val commands = file_read_text("src/app/cli/_CliMain/os_commands.spl")
+expect(commands).to_contain("return handle_os_build_inline(")
+expect(commands).to_contain("if not scenario_exists(scenario_name):")
+expect(commands).to_contain("build_scenario(scenario_by_name_direct(scenario_name))")
+expect(commands).to_contain("handle_os(args)")
+
+val cli = file_read_text("src/os/cli.spl")
+expect(cli).to_contain("\"run\":\n            handle_os_run(rest)")
+expect(cli).to_contain("\"test\":\n            handle_os_test(rest)")
 expect(cli).to_contain("os_parse_scenario_arg(args)")
-expect(cli).to_contain("get_scenario(scenario_name)")
+expect(cli).to_contain("if not scenario_exists(scenario_name):")
+expect(cli).to_contain("val scenario = scenario_by_name_direct(scenario_name)")
 expect(cli).to_contain("val ok = build_scenario(scenario)")
 expect(cli).to_contain("val built = build_scenario(scenario)")
-expect(cli).to_contain("val ok = run_scenario(scenario)")
+expect(cli).to_contain("val ok = if scenario_sealed_run_supported_v1(scenario):")
+expect(cli).to_contain("run_scenario_sealed_v1(scenario)")
+expect(cli).to_contain("run_scenario(scenario)")
 expect(cli).to_contain("val ok = test_scenario(scenario, scenario_test_timeout_ms(scenario))")
 ```
 

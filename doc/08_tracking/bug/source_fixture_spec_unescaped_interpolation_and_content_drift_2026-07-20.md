@@ -1,17 +1,22 @@
-# Bug: "source content" guard-specs use unescaped `{ident}` in literal
-## Open 2026-09-16 — needs owner triage
+# Source fixtures interpolated literal braces and tracked obsolete HIR expressions
 
-Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
-evidence found in the body. This is bookkeeping, not verification.
-substring checks, AND (where verified) the guarded content itself no longer
-matches current product source
+**Status:** FIXED on 2026-12-13 for the two HIR source guards.
 
-**Status:** RESOLVED 2026-11-25 — layer 1 fixed in all named/candidate specs;
-layer 2 product migration landed (see verification note at end). Prior
-status: OPEN — filed, not fixed (fix requires either a product source
-migration or an explicit decision to relax the guard, both out of scope for
-this triage pass; the HARD RULE against weakening assertions blocks a
-mechanical spec-only fix)
+The November verification predates the current guard mismatch. Commit
+`b4a07b71d00` removed the frozen Stage 2 scalar-transport workaround. The
+symbol-table guard still required it. The updated spec checks the stored
+symbol lookup, fallback name, valid ID and upper bound, named variable
+construction, and unresolved branch. The dictionary traversal guard now
+requires positive evidence that the module lowering file was read.
+
+The Rust interpreter library executed both SSpec files directly on Linux.
+The original symbol-table spec reported three failing examples out of five.
+After the change, the symbol-table spec passed all five examples and the
+traversal spec passed its one example. The verdict comes from the SSpec
+summaries because direct module evaluation returned zero for the failing
+baseline too.
+
+## Original report
 
 **Date:** 2026-07-20
 **Campaign:** whole-suite 01_unit triage (fix_guide.md)

@@ -27,7 +27,7 @@ task_daemon_collector_spec -> app
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 11 | 11 | 0 | 0 |
+| 12 | 12 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -53,6 +53,12 @@ expect(task.id).to_equal("abc-123")
 ```
 
 </details>
+
+#### keeps the UTF-8 filename stem when the id field is absent
+
+Without an explicit ID, strip only the final `.task` suffix. For example,
+`日本🌟-1.task` yields `日本🌟-1` and `café.task` yields `café`. A stored
+`id=override` takes precedence over the filename.
 
 #### parses command field
 
@@ -235,8 +241,8 @@ Tests covering:
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 11 |
-| Active scenarios | 11 |
+| Total scenarios | 12 |
+| Active scenarios | 12 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

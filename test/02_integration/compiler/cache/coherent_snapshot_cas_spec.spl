@@ -43,7 +43,8 @@ use compiler.frontend.snapshot.compile_snapshot_freezer (
     freeze_compile_snapshot_v1
 )
 use compiler.driver.cache.cas.verified_cas_store (
-    verified_cas_put_v1, verified_cas_get_v1, verified_cas_object_path_v1
+    verified_cas_put_v1, verified_cas_get_v1, verified_cas_object_path_v1,
+    verified_cas_quarantine_decision_v1
 )
 
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
@@ -224,6 +225,38 @@ describe "verified immutable CAS":
         expect(file_write(path, "00")).to_equal(true)
         expect(verified_cas_get_v1(base, "source_blob", digest, 1024).is_err()).to_equal(true)
         expect(file_exists(path)).to_equal(false)
+        dir_remove_all(base)
+        expect(file_delete(base + ".claim")).to_equal(true)
+
+    it "quarantines only on a verified content mismatch":
+        step("Decide quarantine from complete bytes, never from an indeterminate read")
+        val want = "a".repeat(64)
+        # Incomplete/failed/changed reads are indeterminate whatever else is known.
+        expect(verified_cas_quarantine_decision_v1(false, true, "", want)).to_equal(false)
+        expect(verified_cas_quarantine_decision_v1(false, false, "b".repeat(64), want)).to_equal(false)
+        # Complete bytes: malformed hex or a recomputed digest mismatch is corruption.
+        expect(verified_cas_quarantine_decision_v1(true, true, "", want)).to_equal(true)
+        expect(verified_cas_quarantine_decision_v1(true, false, "b".repeat(64), want)).to_equal(true)
+        # Complete bytes that hash to the expected digest, or no digest, are kept.
+        expect(verified_cas_quarantine_decision_v1(true, false, want, want)).to_equal(false)
+        expect(verified_cas_quarantine_decision_v1(true, false, "", want)).to_equal(false)
+
+    it "keeps the CAS object when the read state is indeterminate":
+        step("Leave valid or unreadable objects in place and report retryable")
+        val base = coherent_cas_owned_root("indeterminate").unwrap()
+        val envelope = canonical_cache_encode_envelope_v1(canonical_cache_kind_source_blob_v1(), 1, [1, 2, 3, 4, 5, 6, 7, 8])
+        val digest = verified_cas_put_v1(base, "source_blob", envelope).unwrap()
+        val path = verified_cas_object_path_v1(base, "source_blob", digest).unwrap()
+        # A valid object over this caller's bound is not corruption.
+        expect(verified_cas_get_v1(base, "source_blob", digest, 1).is_err()).to_equal(true)
+        expect(file_exists(path)).to_equal(true)
+        expect(verified_cas_get_v1(base, "source_blob", digest, 1024).unwrap().present).to_equal(true)
+        # A non-regular leaf cannot be sized: indeterminate, never removed.
+        expect(file_delete(path)).to_equal(true)
+        expect(dir_create_all(path)).to_equal(true)
+        expect(verified_cas_get_v1(base, "source_blob", digest, 1024).is_err()).to_equal(true)
+        expect(is_dir(path)).to_equal(true)
+        expect(file_exists(base + "/quarantine/" + digest)).to_equal(false)
         dir_remove_all(base)
         expect(file_delete(base + ".claim")).to_equal(true)
 

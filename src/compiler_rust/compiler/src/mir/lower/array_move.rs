@@ -14,7 +14,8 @@
 //! `Let { o, value: Local(s) | FieldAccess { Local(s), .. } }` of array type
 //! lowers with no `rt_array_copy`.
 //!
-//! Struct literals never copy (base behaviour). A `var` array argument whose
+//! Struct literals never copy here (base behaviour; `stored_array_copy.rs`
+//! adds a copy only when a stored local is written afterwards). A `var` array argument whose
 //! every struct-literal use is proven dead is "handed over" and keeps the
 //! struct uniquely owned; any other array argument shares its buffer, so the
 //! struct is not unique (`struct_arg_gets_private_buffer`).
@@ -47,6 +48,8 @@ pub(crate) struct ArrayMoveSites {
     /// replaced buffer (bug seed_jit_array_copy_never_freed_2026-10-19).
     /// See `Analysis::release_bad` for the proof obligations.
     pub field_release_structs: HashSet<usize>,
+    /// Private scalar array fields to retire when a local gets a new literal.
+    pub replaced_snapshots: HashMap<usize, Vec<super::object_borrow::OwnedField>>,
     /// S1 block-end release: scalar-element array locals whose declaring
     /// statement list may `rt_array_free` them when it falls through. See
     /// `Analysis::block_release_locals`; lowering additionally requires
@@ -131,7 +134,7 @@ pub(super) fn is_fresh_string_expr(e: &HirExpr) -> bool {
             "rt_value_to_string" | "rt_value_format_string" => {
                 args.first().is_some_and(|a| is_scalar_text_source(a.ty))
             }
-            "rt_raw_i64_to_string" | "rt_raw_u64_to_string" | "rt_string_concat" => true,
+            "rt_raw_i64_to_string" | "rt_raw_u64_to_string" | "rt_raw_f32_to_string" | "rt_string_concat" => true,
             _ => false,
         },
         HirExprKind::MethodCall { receiver, method, args, .. } => {
@@ -177,7 +180,8 @@ pub(super) fn expr_mentions_local(e: &HirExpr, target_idx: usize) -> bool {
 
 /// The local a storage place is rooted at: `xs` for `xs`, `self` for
 /// `self.a.items`. None for a global-rooted path or anything that is not a
-/// place (a call result, a literal).
+/// place (a call result, a literal). This is the one root walker for a chain
+/// made only of `FieldAccess` nodes; it never walks through `Index`.
 fn place_root_local(e: &HirExpr) -> Option<usize> {
     match &e.kind {
         HirExprKind::Local(idx) => Some(*idx),
@@ -611,6 +615,11 @@ struct Analysis<'a> {
     /// method receiver, capture, ...). Under those rules the field's buffer is
     /// reachable from the field alone, so freeing it on overwrite is exact.
     release_bad: HashSet<usize>,
+    /// Exact HIR expression addresses that lowering will snapshot.
+    copies: Option<&'a HashSet<usize>>,
+    snapshot_holders: HashSet<usize>,
+    /// A direct field write needs the separate field-store ownership proof.
+    field_mutations: HashSet<usize>,
     poisoned: bool,
     /// S2: which free-function parameters only borrow their array argument.
     /// `None` (every lane but the JIT) disqualifies any call argument.
@@ -618,6 +627,9 @@ struct Analysis<'a> {
     /// Todo 878: `BorrowSummary::span_source_lend` of the unit; `false` on
     /// every lane but the JIT.
     span_lend: bool,
+    /// Todo 1125: lambda locals whose every call returns a fresh string
+    /// (`fresh_text_lambda_locals`); release mode only, else empty.
+    text_lambdas: HashSet<usize>,
 }
 
 /// Names under which a co-compiled function would share an array receiver's
@@ -655,6 +667,27 @@ pub(crate) struct BorrowSummary {
     /// that no other name can reach, or the result of another such function.
     /// The caller is the buffer's only holder. Same eligibility as `params`.
     fresh_returns: HashMap<String, TypeId>,
+    /// Todo 1125: free functions declared `-> text` whose every result is a
+    /// string the caller is the only holder of (`compute_fresh_texts`): a
+    /// fresh string (`is_fresh_string_expr`), an interned literal (shared,
+    /// so `rt_string_free` refuses it), a uniquely held accumulator local
+    /// (`string_overwrite_locals`), or the result of another such function.
+    /// Same eligibility as `fresh_returns`. Lowering confirms each call came
+    /// out of the plain `MirInst::Call` arm (`fresh_text_call_regs`).
+    fresh_texts: HashSet<String>,
+    /// Todo 1125: free functions whose `text` parameter at a position is
+    /// only READ by every co-compiled definition (`compute_text_borrows`):
+    /// no binding, field, container, closure, result or keeping callee can
+    /// hold the string once the call returns, so a caller may free a fresh
+    /// argument right after it.
+    text_params: HashMap<String, Vec<bool>>,
+    /// The `m` of every `T.m` in `fresh_texts`: a cheap pre-check before a
+    /// receiver's `T.m` key is built (`is_fresh_text_expr`).
+    fresh_text_methods: HashSet<String>,
+    /// Todo 1125: names a co-compiled function may take over from a builtin
+    /// (`shadows`). Set for every module, whatever the lane.
+    co_compiled: HashSet<String>,
+    erased_operator_shadow: bool,
     /// Todo 611: functions and `T.m` methods whose struct/class parameter
     /// at a position is only borrowed (`object_borrow::compute_object_borrows`).
     /// Kept apart from `params`: no array verdict and no `contains` answer
@@ -668,6 +701,10 @@ pub(crate) struct BorrowSummary {
     /// never to escape, so a fresh `BoxFloat` created solely for that argument
     /// may be released via `rt_float_release_fresh` right after the call.
     non_escaping_any_params: HashMap<String, Vec<bool>>,
+    /// Functions whose typed `f64?`/`f32?` (or `ANY`) parameter at `pos` is
+    /// proven never to escape, so an inline local's hidden `$word` box may be
+    /// reclaimed via `rt_float_option_release_word` on overwrite/exit.
+    non_escaping_float_opt_params: HashMap<String, Vec<bool>>,
     /// Which borrowed array parameters (`params`) the body only reads
     /// (`compute_read_only_params`). Empty until `set_read_only_params`.
     read_only: HashMap<String, Vec<bool>>,
@@ -704,6 +741,54 @@ impl BorrowSummary {
         self.fresh_returns.get(name).copied()
     }
 
+    /// Todo 1125: every call to `name` returns a string only the caller holds.
+    pub(crate) fn returns_fresh_text(&self, name: &str) -> bool {
+        self.fresh_texts.contains(name)
+    }
+
+    /// Todo 1125: record the names co-compiled functions could take over:
+    /// every free function's name (HIR lowers `dprint(s)` to a BuiltinCall
+    /// even when the module defines `dprint`, and the JIT then binds the
+    /// user body) and the `m` of every `text.m` / `str.m` / `String.m` /
+    /// `string.m` (a text receiver's `s.m()` may bind to it).
+    pub(crate) fn set_co_compiled(&mut self, functions: &[HirFunction]) {
+        self.co_compiled = co_compiled_names(functions);
+        self.erased_operator_shadow = crate::mir::ERASED_FLOAT_OPERATORS.iter().any(|name| self.shadows(name));
+    }
+
+    pub(crate) fn erased_operators_unshadowed(&self) -> bool {
+        !self.erased_operator_shadow
+    }
+
+    /// Todo 1125: a builtin or text-method `name` some co-compiled function
+    /// could be what a call binds to, so the call is not a known pure read.
+    pub(crate) fn shadows(&self, name: &str) -> bool {
+        self.co_compiled.contains(name)
+    }
+
+    /// Todo 1125: a co-compiled function could take over a fresh-text builtin
+    /// method, its runtime function, or (for `substring`) the
+    /// `rt_slice_text_bytes` entry it replaces in the JIT release lane.
+    pub(crate) fn shadows_fresh_text_method(&self, method: &str) -> bool {
+        self.shadows(method)
+            || fresh_text_method_runtime(method).is_some_and(|rt| self.shadows(rt))
+            || (method == "substring" && self.shadows("rt_slice_text_bytes"))
+    }
+
+    /// Todo 1125: every definition of the free function `name` takes `nargs`
+    /// arguments and only reads the text it is given at `pos`.
+    pub(crate) fn text_param_borrows(&self, name: &str, pos: usize, nargs: usize) -> bool {
+        self.text_params
+            .get(name)
+            .is_some_and(|marks| marks.len() == nargs && marks.get(pos).copied().unwrap_or(false))
+    }
+
+    /// Todo 1125: some text parameter of `name` was summarized as borrowed,
+    /// so a call must reach `name`'s own body.
+    pub(crate) fn has_text_borrows(&self, name: &str) -> bool {
+        self.text_params.contains_key(name)
+    }
+
     /// Todo 611: parameter `pos` of every definition of `name` (a function, or
     /// a `T.m` method with `self` at 0) is a struct/class of exactly `ty` that
     /// the body only borrows.
@@ -736,6 +821,16 @@ impl BorrowSummary {
 
     pub(crate) fn set_non_escaping_any_params(&mut self, table: HashMap<String, Vec<bool>>) {
         self.non_escaping_any_params = table;
+    }
+
+    pub(crate) fn float_opt_param_non_escaping(&self, name: &str, pos: usize, nargs: usize) -> bool {
+        self.non_escaping_float_opt_params
+            .get(name)
+            .is_some_and(|marks| marks.len() == nargs && marks.get(pos).copied().unwrap_or(false))
+    }
+
+    pub(crate) fn set_non_escaping_float_opt_params(&mut self, table: HashMap<String, Vec<bool>>) {
+        self.non_escaping_float_opt_params = table;
     }
 
     pub(crate) fn set_fresh_objects(&mut self, fresh: HashMap<String, TypeId>) {
@@ -847,6 +942,7 @@ pub(crate) fn compute_borrow_summary(
     };
     let span_lend = !functions.iter().any(|f| user_array_write_span(&f.name));
     summary.span_source_lend = span_lend;
+    summary.set_co_compiled(functions);
     let mut order: Vec<&str> = Vec::new();
     let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
     for func in functions {
@@ -916,9 +1012,13 @@ pub(crate) fn compute_borrow_summary(
                 closure_locals: HashSet::new(),
                 handed_over: HashSet::new(),
                 release_bad: HashSet::new(),
+                copies: None,
+                snapshot_holders: HashSet::new(),
+                field_mutations: HashSet::new(),
                 poisoned: false,
                 borrow: None,
                 span_lend,
+                text_lambdas: HashSet::new(),
             };
             // `poisoned`: defer, generator, future, actor, yield, await.
             a.scan_stmts(&def.body);
@@ -990,6 +1090,35 @@ pub(crate) fn compute_borrow_summary(
     summary.method_params.retain(|_, params| params.iter().any(Option::is_some));
     summary.fresh_returns =
         compute_fresh_returns(functions, registry, type_value_kinds, inject_functions, excluded, &summary);
+    summary.text_params = compute_text_borrows(functions, excluded);
+    // Todo 1125: a result local bound to a fresh-text call (`val t =
+    // bang(w)` then `t`) is owned only once that callee is summarized, so
+    // rerun with the proven set while some local leaf was refused and the
+    // set still grows. Each round assumes only proven names (a least
+    // fixpoint over rounds), so every round's result is sound; bounded.
+    for _round in 0..4 {
+        let mut local_refused = false;
+        let next = compute_fresh_texts(
+            functions,
+            registry,
+            type_value_kinds,
+            inject_functions,
+            excluded,
+            &summary,
+            method_static,
+            &mut local_refused,
+        );
+        let grew = next.len() > summary.fresh_texts.len();
+        summary.fresh_texts = next;
+        summary.fresh_text_methods = summary
+            .fresh_texts
+            .iter()
+            .filter_map(|name| name.split_once('.').map(|(_, m)| m.to_string()))
+            .collect();
+        if !local_refused || !grew {
+            break;
+        }
+    }
     // A class handle: one `rt_alloc` block stored by reference, never a
     // value struct (copied on store) and no `@inject` constructor.
     let class_ok = |ty: TypeId| {
@@ -1016,8 +1145,18 @@ fn is_non_escaping_runtime_call(name: &str) -> bool {
             | "rt_enum_check_variant"
             | "rt_enum_check_discriminant"
             | "rt_struct_check_type"
+            | "rt_struct_type_id"
             | "rt_try_is_absent"
+            | "rt_option_float_bits"
+            | "rt_option_float_tag"
+            | "rt_option_float_tagged"
+            | "rt_opt_f64_to_string"
+            | "rt_opt_f64_value_to_string"
+            | "rt_opt_value_to_string"
+            | "rt_opt_i64_to_string"
+            | "rt_opt_bool_to_string"
             | "rt_value_as_float"
+            | "rt_float_array_numeric_input"
             | "rt_value_as_int"
             | "rt_value_as_bool"
             | "rt_value_is_float"
@@ -1183,7 +1322,24 @@ fn expr_uses_tracked_safely(
             expr_uses_tracked_safely(expr, inner_escapes, tracked, table, excluded)
         }
         HirExprKind::BuiltinCall { name, args } => {
-            let arg_escapes = !is_non_escaping_runtime_call(name);
+            let unboxed_reader = matches!(
+                name.as_str(),
+                "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_expect_or_trap"
+            ) && matches!(
+                e.ty,
+                TypeId::F32 | TypeId::F64 | TypeId::I64 | TypeId::I32 | TypeId::BOOL
+            );
+            let forwarding_reader = matches!(
+                name.as_str(),
+                "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_expect_or_trap" | "rt_enum_payload"
+            );
+            let arg_escapes = if is_non_escaping_runtime_call(name) || unboxed_reader {
+                false
+            } else if forwarding_reader {
+                value_escapes
+            } else {
+                true
+            };
             args.iter()
                 .all(|a| expr_uses_tracked_safely(a, arg_escapes, tracked, table, excluded))
         }
@@ -1310,6 +1466,27 @@ pub(super) fn compute_non_escaping_any_params(
     functions: &[HirFunction],
     excluded: &dyn Fn(&str) -> bool,
 ) -> HashMap<String, Vec<bool>> {
+    compute_non_escaping_params_matching(functions, excluded, &|f, pos| f.params[pos].ty == TypeId::ANY)
+}
+
+/// Compute per-function masks of typed `f64?`/`f32?` (and `TypeId::ANY`)
+/// parameters whose value never escapes across ANY co-compiled definition.
+pub(crate) fn compute_non_escaping_float_opt_params(
+    functions: &[HirFunction],
+    registry: &crate::hir::TypeRegistry,
+    excluded: &dyn Fn(&str) -> bool,
+) -> HashMap<String, Vec<bool>> {
+    compute_non_escaping_params_matching(functions, excluded, &|f, pos| {
+        let ty = f.params[pos].ty;
+        ty == TypeId::ANY || crate::mir::float_option_inline::is_float_option_type(registry, ty)
+    })
+}
+
+fn compute_non_escaping_params_matching(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    param_matches: &dyn Fn(&HirFunction, usize) -> bool,
+) -> HashMap<String, Vec<bool>> {
     let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
     for func in functions {
         by_name.entry(func.name.as_str()).or_default().push(func);
@@ -1327,7 +1504,7 @@ pub(super) fn compute_non_escaping_any_params(
             continue;
         }
         let marks: Vec<bool> = (0..arity)
-            .map(|pos| defs.iter().all(|f| f.params[pos].ty == TypeId::ANY))
+            .map(|pos| defs.iter().all(|f| param_matches(f, pos)))
             .collect();
         if marks.iter().any(|&m| m) {
             table.insert((*name).to_string(), marks);
@@ -1387,6 +1564,20 @@ pub(super) fn compute_non_escaping_any_params(
 /// when a result cannot be enumerated (no trailing value, a bare `return`,
 /// an `if` without `else`).
 pub(super) fn return_leaves(body: &[HirStmt]) -> Option<Vec<&HirExpr>> {
+    return_leaves_impl(body, false)
+}
+
+/// Todo 1125: [`return_leaves`], and also a body that ends in an `if`
+/// STATEMENT with an `else`, whose merged value is the result: the leaves
+/// of each arm, recursively. An arm must itself end in a value expression
+/// (or such an `if`) -- any other tail leaves the merge slot holding an
+/// earlier value -- so the shape is refused. Text summary only
+/// (`compute_fresh_texts`); the other summaries keep `return_leaves`.
+pub(super) fn return_leaves_with_tail_if(body: &[HirStmt]) -> Option<Vec<&HirExpr>> {
+    return_leaves_impl(body, true)
+}
+
+fn return_leaves_impl(body: &[HirStmt], tail_if: bool) -> Option<Vec<&HirExpr>> {
     fn split<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) -> bool {
         match &e.kind {
             HirExprKind::If {
@@ -1424,19 +1615,42 @@ pub(super) fn return_leaves(body: &[HirStmt]) -> Option<Vec<&HirExpr>> {
             }
         }
     }
+    // A tail list whose last statement leaves the value: an expression, or
+    // (with `tail_if`) an `if`/`else` statement whose arms both do.
+    fn in_tail<'e>(stmts: &'e [HirStmt], tail_if: bool, depth: usize, out: &mut Vec<&'e HirExpr>) -> bool {
+        match stmts.split_last() {
+            Some((HirStmt::Expr(tail), rest)) => {
+                in_stmts(rest, out) && in_expr(tail, out) && split(tail, out)
+            }
+            Some((
+                HirStmt::If {
+                    condition,
+                    then_block,
+                    else_block: Some(else_block),
+                    ..
+                },
+                rest,
+            )) if tail_if && depth < 64 => {
+                in_stmts(rest, out)
+                    && in_expr(condition, out)
+                    && in_tail(then_block, tail_if, depth + 1, out)
+                    && in_tail(else_block, tail_if, depth + 1, out)
+            }
+            _ => false,
+        }
+    }
     let mut out = Vec::new();
     match body.split_last()? {
-        (HirStmt::Expr(tail), rest) => {
-            if !(in_stmts(rest, &mut out) && in_expr(tail, &mut out) && split(tail, &mut out)) {
-                return None;
-            }
-        }
         (HirStmt::Return(Some(_)), _) => {
             if !in_stmts(body, &mut out) {
                 return None;
             }
         }
-        _ => return None,
+        _ => {
+            if !in_tail(body, tail_if, 0, &mut out) {
+                return None;
+            }
+        }
     }
     Some(out)
 }
@@ -1491,9 +1705,13 @@ fn compute_fresh_returns(
                 closure_locals: HashSet::new(),
                 handed_over: HashSet::new(),
                 release_bad: HashSet::new(),
+                copies: None,
+                snapshot_holders: HashSet::new(),
+                field_mutations: HashSet::new(),
                 poisoned: false,
                 borrow: Some(borrow),
                 span_lend: borrow.span_source_lend,
+                text_lambdas: HashSet::new(),
             };
             a.scan_stmts(&def.body);
             if a.poisoned {
@@ -1574,11 +1792,635 @@ fn compute_fresh_returns(
     fresh
 }
 
+/// Todo 1125 "borrows its text parameter" summary (see
+/// `BorrowSummary::text_params`). A text parameter qualifies when every
+/// definition of the name (same arity, `borrow_summary_def_ok`, no `defer`)
+/// only reads it (`text_locals_only_read`: scalar text queries no user
+/// function shadows, comparisons, `+`, print), never writes it, and passes
+/// it bare only to parameters that are borrowed too (greatest fixpoint, so
+/// recursion is admitted and any chain to a keeping use is not).
+fn compute_text_borrows(functions: &[HirFunction], excluded: &dyn Fn(&str) -> bool) -> HashMap<String, Vec<bool>> {
+    // A free `len` or a `text.len` may be what `s.len()` binds to, and it
+    // may keep `s` (the lowering-side `is_fresh_text_temp_receiver` gate).
+    let shadow_names = co_compiled_names(functions);
+    let shadowed = |m: &str| shadow_names.contains(m);
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut table: HashMap<String, Vec<bool>> = HashMap::new();
+    let mut deps: HashMap<(String, usize), Vec<(String, usize, usize)>> = HashMap::new();
+    for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let arity = defs[0].params.len();
+        if !defs.iter().all(|f| f.params.len() == arity && borrow_summary_def_ok(f)) {
+            continue;
+        }
+        let mut marks: Vec<bool> = (0..arity)
+            .map(|pos| defs.iter().all(|f| f.params[pos].ty == TypeId::STRING))
+            .collect();
+        let vars: Vec<usize> = (0..arity).filter(|pos| marks[*pos]).collect();
+        if vars.is_empty() {
+            continue;
+        }
+        let mut calls = Vec::new();
+        for f in defs {
+            for (k, ok) in text_locals_only_read(&f.body, &vars, &shadowed, Some(&mut calls))
+                .into_iter()
+                .enumerate()
+            {
+                if !ok {
+                    marks[vars[k]] = false;
+                }
+            }
+        }
+        for (k, callee, pos, n) in calls {
+            if marks[vars[k]] {
+                deps.entry((name.to_string(), vars[k])).or_default().push((callee, pos, n));
+            }
+        }
+        if marks.iter().any(|&m| m) {
+            table.insert(name.to_string(), marks);
+        }
+    }
+    loop {
+        let dropped: Vec<(String, usize)> = deps
+            .iter()
+            .filter(|((name, pos), calls)| {
+                table.get(name).is_some_and(|m| m[*pos])
+                    && calls.iter().any(|(callee, j, n)| {
+                        !table
+                            .get(callee)
+                            .is_some_and(|m| m.len() == *n && m.get(*j).copied().unwrap_or(false))
+                    })
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        if dropped.is_empty() {
+            break;
+        }
+        for (name, pos) in dropped {
+            if let Some(m) = table.get_mut(&name) {
+                m[pos] = false;
+            }
+        }
+    }
+    table.retain(|_, m| m.iter().any(|&b| b));
+    table
+}
+
+/// See `BorrowSummary::set_co_compiled`.
+fn co_compiled_names(functions: &[HirFunction]) -> HashSet<String> {
+    functions
+        .iter()
+        .filter_map(|f| match f.name.split_once('.') {
+            None => Some(f.name.clone()),
+            Some((owner, m)) if matches!(owner, "text" | "str" | "String" | "string") => Some(m.to_string()),
+            Some(_) => None,
+        })
+        .collect()
+}
+
+/// Todo 1125 "returns a fresh text" summary (see `BorrowSummary::fresh_texts`).
+///
+/// Soundness: a function is admitted only when NO result can alias a value
+/// some other holder keeps. A parameter, global, field, element, method
+/// result (some hand back their receiver: `rt_slice_text_bytes` for the
+/// whole string, `rt_string_trim_start_matches` on a non-text pattern; the
+/// confirmed `trim` / `lower` / `upper` results are admitted only at a
+/// caller, `is_fresh_text_method`) or generic conversion of a string is
+/// never a leaf, so `fn id(s: text) -> text: s` and `fn name(o) -> text:
+/// o.name` stay out. A `T.m` method is admitted under the fresh-object
+/// method gates. Literals are admitted because
+/// every literal evaluation is an interned, shared-flagged string that
+/// `rt_string_free` refuses (a no-op drop, never a free).
+fn compute_fresh_texts(
+    functions: &[HirFunction],
+    registry: &TypeRegistry,
+    type_value_kinds: &HashMap<String, bool>,
+    inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
+    excluded: &dyn Fn(&str) -> bool,
+    borrow: &BorrowSummary,
+    method_static: &dyn Fn(&str, &str, usize) -> bool,
+    local_refused: &mut bool,
+) -> HashSet<String> {
+    use super::object_borrow::{fresh_factory_name_ok, object_type_name, receiver_method_key};
+    let tails = super::object_borrow::QualifiedTails::new(functions);
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut fresh: HashSet<String> = HashSet::new();
+    let mut deps: HashMap<String, Vec<String>> = HashMap::new();
+    'names: for (name, defs) in &by_name {
+        if !fresh_factory_name_ok(name) || excluded(name) || (name.contains('.') && tails.conflicts(name)) {
+            continue;
+        }
+        // `T.m` (todo 1125, as for `object_borrow::compute_fresh_objects`):
+        // `T` names an object type; an instance method takes `self` of
+        // exactly `T`, keyed the way a caller keys its receiver, and is
+        // bound statically by lowering (no trait vtable). Lowering confirms
+        // each call is the `MethodCallStatic` of that name.
+        if let Some((owner, method)) = name.split_once('.') {
+            if !registry.lookup(owner).is_some_and(|ty| object_type_name(registry, ty) == Some(owner)) {
+                continue;
+            }
+            let has_self = |def: &HirFunction| def.params.first().is_some_and(|p| p.name == "self");
+            let instance = has_self(defs[0]);
+            for def in defs {
+                if has_self(def) != instance
+                    || super::returned_struct_free::has_transient_scope_control(&def.body)
+                {
+                    continue 'names;
+                }
+                if instance {
+                    let self_ty = def.params[0].ty;
+                    if object_type_name(registry, self_ty) != Some(owner)
+                        || receiver_method_key(registry, self_ty, method).as_deref() != Some(*name)
+                        || !method_static(owner, method, def.params.len() - 1)
+                    {
+                        continue 'names;
+                    }
+                }
+            }
+        }
+        let mut calls: Vec<String> = Vec::new();
+        for def in defs {
+            if !borrow_summary_def_ok(def) || def.return_type != TypeId::STRING {
+                continue 'names;
+            }
+            let Some(leaves) = return_leaves_with_tail_if(&def.body) else {
+                continue 'names;
+            };
+            // Accumulator locals: computed only when a leaf needs them.
+            let mut owned_locals: Option<HashSet<usize>> = None;
+            for leaf in leaves {
+                if leaf.ty != TypeId::STRING {
+                    continue 'names;
+                }
+                match &leaf.kind {
+                    HirExprKind::String(_) => {}
+                    _ if is_fresh_string_expr(leaf) => {}
+                    _ if is_fresh_text_method(leaf) => {
+                        // `trim` / `lower` / `upper` / `replace` / `substring`
+                        // lower to a runtime call whose result is never its
+                        // receiver (confirmed at the call site via
+                        // `fresh_text_call_regs`), unless shadowed.
+                        let HirExprKind::MethodCall { method, .. } = &leaf.kind else {
+                            unreachable!()
+                        };
+                        if borrow.shadows_fresh_text_method(method) {
+                            continue 'names;
+                        }
+                    }
+                    HirExprKind::Call { func, .. } => match &func.kind {
+                        HirExprKind::Global(callee) => calls.push(callee.clone()),
+                        _ => continue 'names,
+                    },
+                    HirExprKind::Local(idx) => {
+                        let owned = owned_locals.get_or_insert_with(|| {
+                            let mut a = Analysis {
+                                registry,
+                                inject_functions,
+                                type_value_kinds,
+                                nparams: def.params.len(),
+                                local_tys: def.params.iter().chain(def.locals.iter()).map(|l| l.ty).collect(),
+                                disqualified: HashSet::new(),
+                                let_counts: HashMap::new(),
+                                struct_arg_counts: HashMap::new(),
+                                field_store_counts: HashMap::new(),
+                                closure_locals: HashSet::new(),
+                                handed_over: HashSet::new(),
+                                release_bad: HashSet::new(),
+                                copies: None,
+                                snapshot_holders: HashSet::new(),
+                                field_mutations: HashSet::new(),
+                                poisoned: false,
+                                borrow: Some(borrow),
+                                span_lend: borrow.span_source_lend,
+                text_lambdas: HashSet::new(),
+                            };
+                            a.scan_stmts(&def.body);
+                            // Every value such a local holds is a literal or a
+                            // fresh string, and no other name ever reads it
+                            // as a value: returning it hands the only holder
+                            // over.
+                            a.string_overwrite_locals(def).0
+                        });
+                        if !owned.contains(idx) {
+                            *local_refused = true;
+                            continue 'names;
+                        }
+                    }
+                    _ => continue 'names,
+                }
+            }
+        }
+        fresh.insert(name.to_string());
+        deps.insert(name.to_string(), calls);
+    }
+    // Greatest fixpoint, as in `compute_fresh_returns`.
+    loop {
+        let dropped: Vec<String> = fresh
+            .iter()
+            .filter(|name| deps[*name].iter().any(|callee| !fresh.contains(callee)))
+            .cloned()
+            .collect();
+        if dropped.is_empty() {
+            break;
+        }
+        for name in dropped {
+            fresh.remove(&name);
+        }
+    }
+    fresh
+}
+
+#[derive(Default)]
+pub(super) struct FreshTextLambdas {
+    pub results: HashSet<usize>,
+    /// Prospective results until lowering checks the actual outlined slice call.
+    pub slice_candidates: HashSet<usize>,
+    pub borrowed: HashMap<usize, Vec<bool>>,
+}
+
+/// Todo 1125: locals bound exactly once, by `val f = \x: ...`, to a lambda
+/// whose every result is a fresh string or an interned literal, and only
+/// ever called afterwards (never reassigned, rebound or read as a value, so
+/// every call `f(..)` runs that body). An untyped body `x + "!"` (typed `any`)
+/// qualifies when an operand is statically text: `rt_any_add` then always
+/// concatenates into a new string.
+pub(super) fn fresh_text_lambda_locals(
+    func: &HirFunction,
+    borrow: Option<&BorrowSummary>,
+) -> FreshTextLambdas {
+    fn leaves<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) -> bool {
+        match &e.kind {
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => leaves(then_branch, out) && leaves(else_branch, out),
+            HirExprKind::If { else_branch: None, .. } => false,
+            _ => {
+                out.push(e);
+                true
+            }
+        }
+    }
+    let leaf_fresh = |e: &HirExpr| match &e.kind {
+        HirExprKind::String(_) => true,
+        HirExprKind::Binary { op: crate::hir::BinOp::Add, left, right } if e.ty == TypeId::ANY => {
+            left.ty == TypeId::STRING || right.ty == TypeId::STRING
+        }
+        // Not a text method: the lambda's caller cannot confirm how its
+        // body dispatched one.
+        _ => e.ty == TypeId::STRING && !is_fresh_text_method(e) && is_fresh_text_expr(e, borrow, None),
+    };
+    // Writes (`Let`, `Assign`, `for`, `LetIn`) and value reads of each local;
+    // a callee position `f(..)` is neither.
+    #[derive(Default)]
+    struct Uses<'e> {
+        writes: HashMap<usize, usize>,
+        reads: HashSet<usize>,
+        lambdas: Vec<(usize, &'e HirExpr)>,
+    }
+    fn walk_stmts<'e>(stmts: &'e [HirStmt], u: &mut Uses<'e>) {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Let { local_index, value, .. } => {
+                    *u.writes.entry(*local_index).or_default() += 1;
+                    if let Some(v) = value {
+                        if matches!(v.kind, HirExprKind::Lambda { .. }) {
+                            u.lambdas.push((*local_index, v));
+                        }
+                    }
+                }
+                HirStmt::Assign { target, value } => {
+                    // A local target is a write, not a read.
+                    if let HirExprKind::Local(idx) = &target.kind {
+                        *u.writes.entry(*idx).or_default() += 1;
+                    } else {
+                        walk_expr(target, u);
+                    }
+                    walk_expr(value, u);
+                    continue;
+                }
+                HirStmt::For { pattern_local: Some(idx), .. } => {
+                    *u.writes.entry(*idx).or_default() += 1;
+                }
+                _ => {}
+            }
+            for list in child_stmt_lists(stmt) {
+                walk_stmts(list, u);
+            }
+            for e in stmt_direct_exprs(stmt) {
+                walk_expr(e, u);
+            }
+        }
+    }
+    fn walk_expr<'e>(e: &'e HirExpr, u: &mut Uses<'e>) {
+        match &e.kind {
+            HirExprKind::Local(idx) => {
+                u.reads.insert(*idx);
+            }
+            HirExprKind::Call { func, args } if matches!(func.kind, HirExprKind::Local(_)) => {
+                for a in args {
+                    walk_expr(a, u);
+                }
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => walk_stmts(stmts, u),
+            HirExprKind::LetIn { local_idx, value, body } => {
+                *u.writes.entry(*local_idx).or_default() += 1;
+                walk_expr(value, u);
+                walk_expr(body, u);
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                for c in children {
+                    walk_expr(c, u);
+                }
+            }
+        }
+    }
+    let mut u = Uses::default();
+    walk_stmts(&func.body, &mut u);
+    let nparams = func.params.len();
+    let mut facts = FreshTextLambdas::default();
+    for (idx, lambda) in &u.lambdas {
+        let HirExprKind::Lambda {
+            body,
+            param_local_indices,
+            ..
+        } = &lambda.kind
+        else {
+            continue;
+        };
+        if *idx < nparams || u.writes.get(idx) != Some(&1) || u.reads.contains(idx) {
+            continue;
+        }
+        let fresh_result = match &body.kind {
+            HirExprKind::Block(stmts) if matches!(stmts.as_slice(), [HirStmt::Return(Some(_))]) => {
+                // An explicit return can itself contain a branch or nested early return.
+                // Every possible value must pass the same ownership test as an expression body.
+                return_leaves(stmts).is_some_and(|ls| !ls.is_empty() && ls.into_iter().all(leaf_fresh))
+            }
+            _ => {
+                let mut ls = Vec::new();
+                leaves(body, &mut ls) && ls.into_iter().all(leaf_fresh)
+            }
+        };
+        if fresh_result {
+            facts.results.insert(*idx);
+        } else if let HirExprKind::Block(stmts) = &body.kind {
+            if let [HirStmt::Return(Some(slice))] = stmts.as_slice() {
+                if matches!(&slice.kind, HirExprKind::MethodCall { receiver, method, args, .. }
+                    if method == "substring" && receiver.ty == TypeId::STRING
+                        && matches!(receiver.kind, HirExprKind::Local(_))
+                        && !args.is_empty() && args.len() <= 2
+                        && args.iter().all(|arg| matches!(arg.kind, HirExprKind::Integer(_))))
+                    && slice.ty == TypeId::STRING
+                    && borrow.is_some_and(|b| !b.shadows_fresh_text_method("substring"))
+                {
+                    facts.slice_candidates.insert(*idx);
+                }
+            }
+        }
+        if let Some(borrow) = borrow {
+            let marks: Vec<bool> = param_local_indices
+                .iter()
+                .map(|&p| lambda_param_only_read(body, p, true, borrow))
+                .collect();
+            if marks.iter().any(|&m| m) {
+                facts.borrowed.insert(*idx, marks);
+            }
+        }
+    }
+    facts
+}
+
+/// Todo 1125: for each once-bound, only-called lambda local, which of its
+/// parameters are only READ by the lambda body (never written, aliased into a
+/// local, returned, captured, stored, or passed to a keeping call), so a fresh
+/// text argument in that position (`f(bang(x))`) dies with the call. On an
+/// erased (`any`) parameter, a method receiver is admitted only for the
+/// queries `is_bare_builtin_collection_method` routes to a tag-dispatching
+/// runtime builtin before any name-suffix scan.
+fn lambda_param_only_read(e: &HirExpr, p: usize, is_tail: bool, borrow: &BorrowSummary) -> bool {
+    let read_or_visit = |e: &HirExpr| {
+        matches!(&e.kind, HirExprKind::Local(idx) if *idx == p) || lambda_param_only_read(e, p, false, borrow)
+    };
+    match &e.kind {
+        HirExprKind::Local(idx) => *idx != p,
+        HirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            lambda_param_only_read(condition, p, false, borrow)
+                && lambda_param_only_read(then_branch, p, is_tail, borrow)
+                && else_branch
+                    .as_ref()
+                    .map_or(true, |b| lambda_param_only_read(b, p, is_tail, borrow))
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            let last = stmts.len().saturating_sub(1);
+            stmts.iter().enumerate().all(|(i, s)| match s {
+                HirStmt::Expr(ex) if is_tail && i == last => lambda_param_only_read(ex, p, true, borrow),
+                _ => lambda_stmt_only_read(s, p, borrow),
+            })
+        }
+        HirExprKind::LetIn {
+            local_idx,
+            value,
+            body,
+        } => {
+            *local_idx != p
+                && lambda_param_only_read(value, p, false, borrow)
+                && lambda_param_only_read(body, p, is_tail, borrow)
+        }
+        HirExprKind::Binary { op, left, right } => {
+            matches!(
+                op,
+                crate::hir::BinOp::Add
+                    | crate::hir::BinOp::Sub
+                    | crate::hir::BinOp::Mul
+                    | crate::hir::BinOp::Div
+                    | crate::hir::BinOp::Mod
+                    | crate::hir::BinOp::Eq
+                    | crate::hir::BinOp::NotEq
+                    | crate::hir::BinOp::Lt
+                    | crate::hir::BinOp::LtEq
+                    | crate::hir::BinOp::Gt
+                    | crate::hir::BinOp::GtEq
+            ) && read_or_visit(left)
+                && read_or_visit(right)
+        }
+        HirExprKind::Unary { operand, .. } => read_or_visit(operand),
+        HirExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            let recv_ok = if matches!(&receiver.kind, HirExprKind::Local(idx) if *idx == p) {
+                !borrow.shadows(method)
+                    && matches!(
+                        (method.as_str(), args.len()),
+                        ("len" | "length" | "is_empty" | "byte_len" | "char_count", 0)
+                            | ("starts_with" | "ends_with" | "contains" | "index_of", 1)
+                            | ("lower" | "upper", 0)
+                    )
+            } else {
+                lambda_param_only_read(receiver, p, false, borrow)
+            };
+            recv_ok && args.iter().all(|a| lambda_param_only_read(a, p, false, borrow))
+        }
+        HirExprKind::Call { func, args } => {
+            if let HirExprKind::Global(name) = &func.kind {
+                args.iter().enumerate().all(|(pos, a)| {
+                    if matches!(&a.kind, HirExprKind::Local(idx) if *idx == p) {
+                        borrow.text_param_borrows(name, pos, args.len())
+                    } else {
+                        lambda_param_only_read(a, p, false, borrow)
+                    }
+                })
+            } else {
+                !expr_mentions_local(e, p)
+            }
+        }
+        HirExprKind::BuiltinCall { name, args } => {
+            let pure_read = matches!(
+                name.as_str(),
+                "print"
+                    | "println"
+                    | "eprint"
+                    | "eprintln"
+                    | "print_raw"
+                    | "eprint_raw"
+                    | "dprint"
+                    | "rt_print_value"
+                    | "rt_println_value"
+                    | "rt_string_concat"
+            );
+            (pure_read && !borrow.shadows(name) && args.iter().all(read_or_visit))
+                || !expr_mentions_local(e, p)
+        }
+        _ => !expr_mentions_local(e, p),
+    }
+}
+
+fn lambda_stmt_only_read(stmt: &HirStmt, p: usize, borrow: &BorrowSummary) -> bool {
+    match stmt {
+        HirStmt::Let { value, .. } => value
+            .as_ref()
+            .map_or(true, |v| lambda_param_only_read(v, p, false, borrow)),
+        HirStmt::Assign { target, value } => {
+            !expr_mentions_local(target, p) && lambda_param_only_read(value, p, false, borrow)
+        }
+        HirStmt::Return(ret) => ret.as_ref().map_or(true, |e| !expr_mentions_local(e, p)),
+        HirStmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            lambda_param_only_read(condition, p, false, borrow)
+                && then_block.iter().all(|s| lambda_stmt_only_read(s, p, borrow))
+                && else_block
+                    .as_ref()
+                    .map_or(true, |b| b.iter().all(|s| lambda_stmt_only_read(s, p, borrow)))
+        }
+        HirStmt::While { condition, body, .. } => {
+            lambda_param_only_read(condition, p, false, borrow)
+                && body.iter().all(|s| lambda_stmt_only_read(s, p, borrow))
+        }
+        HirStmt::For {
+            pattern_local,
+            iterable,
+            body,
+            ..
+        } => {
+            *pattern_local != Some(p)
+                && lambda_param_only_read(iterable, p, false, borrow)
+                && body.iter().all(|s| lambda_stmt_only_read(s, p, borrow))
+        }
+        _ => !stmt_direct_exprs(stmt).into_iter().any(|e| expr_mentions_local(e, p)),
+    }
+}
+
+/// Todo 1125: `s.trim()`, `s.lower()` / `to_lower()`, `s.upper()` /
+/// `to_upper()` and `s.replace(a, b)` (text `a`, `b`) on a text receiver.
+/// The MIR lowering sends these to `rt_string_trim` / `_to_lower` /
+/// `_to_upper` / `rt_string_replace`,
+/// which never return a heap string they were given (an empty one yields the
+/// shared cached ""), and records that call's result
+/// (`fresh_text_call_regs`); any other dispatch is not confirmed and so
+/// never freed.
+pub(super) fn is_fresh_text_method(e: &HirExpr) -> bool {
+    matches!(&e.kind, HirExprKind::MethodCall { receiver, method, args, .. }
+        if e.ty == TypeId::STRING
+            && receiver.ty == TypeId::STRING
+            && is_fresh_text_method_name(method.as_str(), args.len())
+            && (method != "replace" || args.iter().all(|a| a.ty == TypeId::STRING)))
+}
+
+/// Todo 1125: the runtime function the MIR emits for a text-producing
+/// builtin method (see [`is_fresh_text_method_name`]).
+pub(super) fn fresh_text_method_runtime(method: &str) -> Option<&'static str> {
+    match method {
+        "trim" => Some("rt_string_trim"),
+        "lower" | "to_lower" => Some("rt_string_to_lower"),
+        "upper" | "to_upper" => Some("rt_string_to_upper"),
+        "replace" => Some("rt_string_replace"),
+        "substring" => Some("rt_string_slice_fresh"),
+        _ => None,
+    }
+}
+
+/// Todo 1125: the text-producing builtins whose runtime function never
+/// returns a heap string it was given: `trim` / `lower` / `upper`
+/// (`rt_string_trim` / `_to_lower` / `_to_upper`), `replace(a, b)`
+/// (`rt_string_replace`, a copy even when nothing matches) and `substring`
+/// (`rt_string_slice_fresh`, emitted in the JIT release lane because
+/// `rt_slice_text_bytes` returns the receiver itself for the whole string).
+/// The MIR records a result only where it emits that function.
+pub(super) fn is_fresh_text_method_name(method: &str, arg_count: usize) -> bool {
+    match method {
+        "trim" | "lower" | "to_lower" | "upper" | "to_upper" => arg_count == 0,
+        "replace" => arg_count == 2,
+        "substring" => matches!(arg_count, 1 | 2),
+        _ => false,
+    }
+}
+
+/// Todo 1125: [`is_fresh_string_expr`], or a direct call to a function whose
+/// every result only the caller holds (`BorrowSummary::returns_fresh_text`).
+/// Analysis only: lowering must also confirm the call lowered plain
+/// (`MirLowerer::is_owned_fresh_text`).
+pub(super) fn is_fresh_text_expr(e: &HirExpr, borrow: Option<&BorrowSummary>, registry: Option<&TypeRegistry>) -> bool {
+    is_fresh_string_expr(e)
+        || is_fresh_text_method(e)
+        || (e.ty == TypeId::STRING
+            && matches!(&e.kind, HirExprKind::Call { func, .. }
+                if matches!(&func.kind, HirExprKind::Global(name) if borrow.is_some_and(|b| b.returns_fresh_text(name)))))
+        || (e.ty == TypeId::STRING
+            && matches!(&e.kind, HirExprKind::MethodCall { method, .. }
+                if borrow.is_some_and(|b| b.fresh_text_methods.contains(method.as_str())))
+            && registry
+                .and_then(|r| super::object_borrow::method_factory_key(r, e))
+                .is_some_and(|key| borrow.is_some_and(|b| b.returns_fresh_text(&key))))
+}
+
 pub(crate) fn compute_array_move_sites(
     func: &HirFunction,
     registry: Option<&TypeRegistry>,
     type_value_kinds: &HashMap<String, bool>,
     inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
+    copies: Option<&HashSet<usize>>,
     borrow: Option<&BorrowSummary>,
 ) -> ArrayMoveSites {
     let Some(registry) = registry else {
@@ -1589,6 +2431,11 @@ pub(crate) fn compute_array_move_sites(
     // analysis -- a dropped local shares its buffer, which can disqualify
     // more. The candidate set only shrinks, so this terminates.
     let mut handed_over = var_locals_of(func);
+    // Todo 1125: `val t = f(x)` of a text-typed fresh-text lambda; lowering
+    // confirms the call's own register (`fresh_text_call_regs`).
+    let lambda_facts = borrow.map(|b| fresh_text_lambda_locals(func, Some(b))).unwrap_or_default();
+    let mut text_lambdas = lambda_facts.results;
+    text_lambdas.extend(lambda_facts.slice_candidates);
     loop {
         let mut a = Analysis {
             registry,
@@ -1603,9 +2450,13 @@ pub(crate) fn compute_array_move_sites(
             closure_locals: HashSet::new(),
             handed_over: handed_over.clone(),
             release_bad: HashSet::new(),
+            copies,
+            snapshot_holders: HashSet::new(),
+            field_mutations: HashSet::new(),
             poisoned: false,
             borrow,
             span_lend: borrow.is_some_and(|b| b.span_source_lend),
+            text_lambdas: text_lambdas.clone(),
         };
         // The body's trailing expression statement is the implicit return value.
         match func.body.split_last() {
@@ -1643,6 +2494,32 @@ pub(crate) fn compute_array_move_sites(
                         && a.release_struct_fields(a.local_ty(*idx)).is_some()
                 })
                 .collect();
+            // Require the existing whole-function escape proof for every
+            // write, including the initializer. Only release array payloads;
+            // the object shell follows its own ownership protocol.
+            for &idx in a.snapshot_holders.intersection(&sites.field_release_structs) {
+                if !a.is_value_struct(a.local_ty(idx)) || a.let_counts[&idx] != 1 || a.field_mutations.contains(&idx) {
+                    continue;
+                }
+                if let Some(fields) = a.release_struct_fields(a.local_ty(idx)) {
+                    let mut owned = Vec::new();
+                    for (index, (_, ty)) in fields.iter().enumerate() {
+                        if matches!(registry.get(*ty), Some(HirType::Array { element, .. }) if is_release_scalar(*element)) {
+                            owned.push(super::object_borrow::OwnedField {
+                                index,
+                                ty: *ty,
+                                kind: super::object_borrow::OwnedKind::Array,
+                            });
+                        }
+                    }
+                    if !owned.is_empty() {
+                        sites.replaced_snapshots.insert(idx, owned);
+                    }
+                }
+            }
+            // Snapshot evidence authorizes only a guarded whole-local
+            // replacement. Do not extend the direct field-store free path.
+            sites.field_release_structs.retain(|idx| !a.snapshot_holders.contains(idx));
             collect_take_sites(&a, &func.body, &mut sites);
             (
                 sites.block_release_locals,
@@ -2037,7 +2914,7 @@ impl<'a> Analysis<'a> {
 
     /// Rule (1): a write to a field-release candidate must be a full struct
     /// literal of its own type whose array-typed fields all get private buffers.
-    fn release_write_ok(&self, idx: usize, value: Option<&HirExpr>) -> bool {
+    fn release_write_ok(&mut self, idx: usize, value: Option<&HirExpr>) -> bool {
         let Some(value) = value else { return false };
         let Some(decl) = self.release_struct_fields(self.local_ty(idx)) else {
             return false;
@@ -2048,7 +2925,17 @@ impl<'a> Analysis<'a> {
                     && !self.has_inject_ctor(*ty)
                     && fields.len() == decl.len()
                     && fields.iter().zip(decl).all(|(f, (_, fty))| {
-                        !self.is_array(*fty) || struct_arg_gets_private_buffer(&f.kind, true, &self.handed_over)
+                        if !self.is_array(*fty) || struct_arg_gets_private_buffer(&f.kind, true, &self.handed_over) {
+                            return true;
+                        }
+                        if matches!(f.kind, HirExprKind::Local(_))
+                            && matches!(self.registry.get(*fty), Some(HirType::Array { element, .. }) if is_release_scalar(*element))
+                            && self.copies.is_some_and(|sites| sites.contains(&(f as *const HirExpr as usize)))
+                        {
+                            self.snapshot_holders.insert(idx);
+                            return true;
+                        }
+                        false
                     })
             }
             _ => false,
@@ -2137,6 +3024,7 @@ impl<'a> Analysis<'a> {
                         if !is_primitive(value.ty) {
                             if let Some(root) = root_local(receiver) {
                                 self.disqualify_move_only(root);
+                                self.field_mutations.insert(root);
                                 let direct = matches!(receiver.kind, HirExprKind::Local(r) if r == root);
                                 if direct && self.is_array(target.ty) && !self.release_field_store_ok(target, value) {
                                     self.release_bad.insert(root);
@@ -2467,6 +3355,10 @@ trait StringReadScan {
     fn local_ty(&self, idx: usize) -> TypeId;
     fn mark_bad(&mut self, idx: usize);
     fn visit_expr(&mut self, e: &HirExpr);
+    /// Todo 1125: a co-compiled function could be what a builtin or text
+    /// method `name` binds to (`BorrowSummary::shadows`), so a call of it
+    /// may keep its argument and is not a pure read. No summary: assume so.
+    fn shadowed(&self, name: &str) -> bool;
 }
 
 fn is_pure_string_scalar_method(method: &str, arg_count: usize) -> bool {
@@ -2475,7 +3367,7 @@ fn is_pure_string_scalar_method(method: &str, arg_count: usize) -> bool {
         | "parse_i64" | "parse_float" | "parse_f64" | "to_int" | "to_i64" | "to_f64"
         | "is_digit" | "is_numeric" => arg_count == 0,
         "starts_with" | "ends_with" | "contains" | "find" | "index_of" | "rfind"
-        | "last_index_of" | "char_code_at" | "byte_at" => arg_count == 1,
+        | "last_index_of" | "char_code_at" | "byte_at" | "count" => arg_count == 1,
         _ => false,
     }
 }
@@ -2515,12 +3407,41 @@ fn allow_typed_string_local<S: StringReadScan>(scan: &mut S, e: &HirExpr) {
 
 fn scan_pure_string_consumer<S: StringReadScan>(scan: &mut S, e: &HirExpr) -> bool {
     match &e.kind {
+        // Todo 1125: a text-producing builtin only reads its receiver and
+        // text arguments; its result is a string of its own (see
+        // `is_fresh_text_method_name`). Not when a co-compiled function could
+        // be what the method or its runtime function binds to.
         HirExprKind::MethodCall {
             receiver,
             method,
             args,
             ..
-        } if receiver.ty == TypeId::STRING && is_pure_string_scalar_method(method.as_str(), args.len()) => {
+        } if is_fresh_text_method(e)
+            && !scan.shadowed(method)
+            && fresh_text_method_runtime(method.as_str()).is_some_and(|rt| !scan.shadowed(rt))
+            && !(method == "substring" && scan.shadowed("rt_slice_text_bytes")) =>
+        {
+            if let HirExprKind::Local(idx) = &receiver.kind {
+                if scan.local_ty(*idx) != TypeId::STRING {
+                    scan.mark_bad(*idx);
+                }
+            } else {
+                scan.visit_expr(receiver);
+            }
+            for arg in args {
+                allow_typed_string_local(scan, arg);
+            }
+            true
+        }
+        HirExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } if receiver.ty == TypeId::STRING
+            && is_pure_string_scalar_method(method.as_str(), args.len())
+            && !scan.shadowed(method) =>
+        {
             if let HirExprKind::Local(idx) = &receiver.kind {
                 if scan.local_ty(*idx) != TypeId::STRING {
                     scan.mark_bad(*idx);
@@ -2550,13 +3471,15 @@ fn scan_pure_string_consumer<S: StringReadScan>(scan: &mut S, e: &HirExpr) -> bo
             allow_typed_string_local(scan, right);
             true
         }
-        HirExprKind::BuiltinCall { name, args } if is_pure_string_read_builtin(name.as_str()) => {
+        HirExprKind::BuiltinCall { name, args } if is_pure_string_read_builtin(name.as_str()) && !scan.shadowed(name) => {
             for arg in args {
                 allow_typed_string_local(scan, arg);
             }
             true
         }
-        HirExprKind::BuiltinCall { name, args } if name == "rt_value_format_string" && !args.is_empty() => {
+        HirExprKind::BuiltinCall { name, args }
+            if name == "rt_value_format_string" && !args.is_empty() && !scan.shadowed(name) =>
+        {
             allow_typed_string_local(scan, &args[0]);
             for arg in &args[1..] {
                 scan.visit_expr(arg);
@@ -2575,34 +3498,81 @@ fn scan_pure_string_consumer<S: StringReadScan>(scan: &mut S, e: &HirExpr) -> bo
 /// body is replayed after the iteration (the seed's defer stack is
 /// function-wide), so any `defer` makes the answer false. `seen == total`
 /// rejects a mention the statement walk does not reach.
-pub(super) fn text_loop_var_only_read(body: &[HirStmt], var: usize) -> bool {
+pub(super) fn text_loop_var_only_read(body: &[HirStmt], var: usize, shadowed: &dyn Fn(&str) -> bool) -> bool {
+    text_locals_only_read(body, &[var], shadowed, None)[0]
+}
+
+/// [`text_loop_var_only_read`] for each text local in `vars` (one walk of
+/// `body` for all of them). A method `shadowed` names may bind to a user
+/// body that keeps its receiver, so it is not a pure read. With `deps`
+/// (todo 1125, `compute_text_borrows`), `vars[k]` passed bare as a text
+/// argument of a direct call is allowed and recorded as `(k, callee,
+/// position, argument count)`: the caller drops the verdict unless that
+/// parameter is borrowed too.
+fn text_locals_only_read(
+    body: &[HirStmt],
+    vars: &[usize],
+    shadowed: &dyn Fn(&str) -> bool,
+    deps: Option<&mut Vec<(usize, String, usize, usize)>>,
+) -> Vec<bool> {
     if stmts_have_defer(body) {
-        return false;
+        return vec![false; vars.len()];
     }
-    struct Scan {
-        var: usize,
-        bad: bool,
-        seen: usize,
+    struct Scan<'v, 's, 'd> {
+        vars: &'v [usize],
+        bad: Vec<bool>,
+        seen: Vec<usize>,
+        shadowed: &'s dyn Fn(&str) -> bool,
+        deps: Option<&'d mut Vec<(usize, String, usize, usize)>>,
     }
-    impl StringReadScan for Scan {
+    impl StringReadScan for Scan<'_, '_, '_> {
         fn local_ty(&self, idx: usize) -> TypeId {
-            if idx == self.var {
+            if self.vars.contains(&idx) {
                 TypeId::STRING
             } else {
                 TypeId::ANY
             }
         }
         fn mark_bad(&mut self, idx: usize) {
-            if idx == self.var {
-                self.bad = true;
+            if let Some(k) = self.vars.iter().position(|v| *v == idx) {
+                self.bad[k] = true;
             }
         }
         fn visit_expr(&mut self, e: &HirExpr) {
             self.expr(e);
         }
+        fn shadowed(&self, name: &str) -> bool {
+            (self.shadowed)(name)
+        }
     }
-    impl Scan {
+    impl Scan<'_, '_, '_> {
+        /// `vars` slot of a bare text-typed mention of one of them.
+        fn lent(&self, a: &HirExpr) -> Option<usize> {
+            match a.kind {
+                HirExprKind::Local(i) if a.ty == TypeId::STRING => self.vars.iter().position(|v| *v == i),
+                _ => None,
+            }
+        }
         fn expr(&mut self, e: &HirExpr) {
+            if self.deps.is_some() {
+                if let HirExprKind::Call { func, args } = &e.kind {
+                    if let HirExprKind::Global(callee) = &func.kind {
+                        if args.iter().any(|a| self.lent(a).is_some()) {
+                            for (pos, a) in args.iter().enumerate() {
+                                match self.lent(a) {
+                                    Some(k) => {
+                                        if let Some(deps) = self.deps.as_deref_mut() {
+                                            deps.push((k, callee.clone(), pos, args.len()));
+                                        }
+                                    }
+                                    None => self.expr(a),
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
             // `rt_value_to_string` hands a string argument back unchanged.
             let identity = matches!(&e.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_value_to_string");
             if !identity && scan_pure_string_consumer(self, e) {
@@ -2614,8 +3584,10 @@ pub(super) fn text_loop_var_only_read(body: &[HirStmt], var: usize) -> bool {
                 | HirExprKind::GeneratorCreate { .. }
                 | HirExprKind::FutureCreate { .. }
                 | HirExprKind::ActorSpawn { .. } => {
-                    if count_mentions_expr(e, self.var) > 0 {
-                        self.bad = true;
+                    let mut locals = Vec::new();
+                    collect_local_uses_expr(e, &mut locals);
+                    for l in locals {
+                        self.mark_bad(l);
                     }
                 }
                 HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => self.stmts(stmts, false),
@@ -2634,7 +3606,13 @@ pub(super) fn text_loop_var_only_read(body: &[HirStmt], var: usize) -> bool {
             for stmt in stmts {
                 for e in stmt_direct_exprs(stmt) {
                     if count {
-                        self.seen += count_mentions_expr(e, self.var);
+                        let mut locals = Vec::new();
+                        collect_local_uses_expr(e, &mut locals);
+                        for l in locals {
+                            if let Some(k) = self.vars.iter().position(|v| *v == l) {
+                                self.seen[k] += 1;
+                            }
+                        }
                     }
                     self.expr(e);
                 }
@@ -2645,13 +3623,24 @@ pub(super) fn text_loop_var_only_read(body: &[HirStmt], var: usize) -> bool {
         }
     }
     let mut scan = Scan {
-        var,
-        bad: false,
-        seen: 0,
+        vars,
+        bad: vec![false; vars.len()],
+        seen: vec![0; vars.len()],
+        shadowed,
+        deps,
     };
     scan.stmts(body, true);
-    let total: usize = body.iter().map(|s| count_mentions_stmt(s, var)).sum();
-    !scan.bad && scan.seen == total
+    let mut total = vec![0usize; vars.len()];
+    let mut locals = Vec::new();
+    for stmt in body {
+        collect_local_uses_stmt(stmt, &mut locals);
+    }
+    for l in locals {
+        if let Some(k) = vars.iter().position(|v| *v == l) {
+            total[k] += 1;
+        }
+    }
+    (0..vars.len()).map(|k| !scan.bad[k] && scan.seen[k] == total[k]).collect()
 }
 
 fn stmts_have_defer(stmts: &[HirStmt]) -> bool {
@@ -2716,6 +3705,9 @@ struct FreshScan {
 impl StringReadScan for ReleaseScan<'_, '_> {
     fn local_ty(&self, idx: usize) -> TypeId {
         self.a.local_ty(idx)
+    }
+    fn shadowed(&self, name: &str) -> bool {
+        self.a.borrow.map_or(true, |b| b.shadows(name))
     }
     fn mark_bad(&mut self, idx: usize) {
         self.bad.insert(idx);
@@ -3090,7 +4082,9 @@ impl ReleaseScan<'_, '_> {
                 };
                 let fresh_string = slot_ty == TypeId::STRING
                     && value.ty == TypeId::STRING
-                    && is_fresh_string_expr(value);
+                    && (is_fresh_text_expr(value, self.a.borrow, Some(self.a.registry))
+                        || matches!(&value.kind, HirExprKind::Call { func, .. }
+                            if matches!(&func.kind, HirExprKind::Local(idx) if self.a.text_lambdas.contains(idx))));
                 // S3: the result of a function that returns a fresh array of
                 // the slot's element type. Slot and result are both plain
                 // arrays, so nothing wraps the buffer on the way in.
@@ -3442,6 +4436,31 @@ struct ExitReleaseWalk<'x> {
     denied: HashSet<usize>,
 }
 
+/// Locals declared before each exit in precisely the lists it leaves.
+pub(super) fn exit_release_sites(
+    body: &[HirStmt],
+    released: &HashSet<usize>,
+    exit_ok: &HashSet<usize>,
+    moves: &HashMap<usize, usize>,
+) -> (HashMap<usize, Vec<usize>>, HashSet<usize>) {
+    let mut walk = ExitReleaseWalk {
+        released,
+        exit_ok,
+        moves,
+        scopes: Vec::new(),
+        exits: HashMap::new(),
+        denied: HashSet::new(),
+    };
+    walk.list(body, false);
+    if !walk.denied.is_empty() {
+        for locals in walk.exits.values_mut() {
+            locals.retain(|idx| !walk.denied.contains(idx));
+        }
+        walk.exits.retain(|_, locals| !locals.is_empty());
+    }
+    (walk.exits, walk.denied)
+}
+
 impl ExitReleaseWalk<'_> {
     fn list(&mut self, stmts: &[HirStmt], loop_body: bool) {
         // An inlined sspec example (`rt_bdd_it_start_rv` .. `rt_bdd_it_end`
@@ -3560,7 +4579,9 @@ impl ExitReleaseWalk<'_> {
     fn expr(&mut self, e: &HirExpr) {
         match &e.kind {
             HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => self.list(stmts, false),
-            HirExprKind::Lambda { .. } => {}
+            HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. } => {}
             _ => {
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
@@ -3720,27 +4741,8 @@ impl Analysis<'_> {
         }
         let mut moves = HashMap::new();
         field_store_moves_in_stmts(&func.body, &out, &exit_ok, &mut moves);
-        let mut exits = ExitReleaseWalk {
-            released: &out,
-            exit_ok: &exit_ok,
-            moves: &moves,
-            scopes: Vec::new(),
-            exits: HashMap::new(),
-            denied: HashSet::new(),
-        };
-        exits.list(&func.body, false);
-        let ExitReleaseWalk {
-            exits: mut exit_sites,
-            denied,
-            ..
-        } = exits;
-        if !denied.is_empty() {
-            out.retain(|idx| !denied.contains(idx));
-            for locals in exit_sites.values_mut() {
-                locals.retain(|idx| !denied.contains(idx));
-            }
-        }
-        exit_sites.retain(|_, locals| !locals.is_empty());
+        let (exit_sites, denied) = exit_release_sites(&func.body, &out, &exit_ok, &moves);
+        out.retain(|idx| !denied.contains(idx));
         moves.retain(|_, idx| out.contains(idx));
         let push_copy_lets = scan
             .push_copies
@@ -3771,6 +4773,9 @@ impl Analysis<'_> {
             fn local_ty(&self, idx: usize) -> TypeId {
                 self.a.local_ty(idx)
             }
+            fn shadowed(&self, name: &str) -> bool {
+                self.a.borrow.map_or(true, |b| b.shadows(name))
+            }
             fn mark_bad(&mut self, idx: usize) {
                 self.bad.insert(idx);
             }
@@ -3779,8 +4784,21 @@ impl Analysis<'_> {
             }
         }
         impl StringOverwriteScan<'_> {
-            fn is_fresh_or_lit(e: &HirExpr) -> bool {
-                e.ty == TypeId::STRING && (matches!(e.kind, HirExprKind::String(_)) || is_fresh_string_expr(e))
+            /// Todo 1125: or a direct call to a fresh-text function; lowering
+            /// stores that call's own result or a private copy of it
+            /// (`MirLowerer::own_fresh_text_write`).
+            fn is_fresh_or_lit(&self, e: &HirExpr) -> bool {
+                if e.ty == TypeId::STRING {
+                    return matches!(e.kind, HirExprKind::String(_))
+                        || is_fresh_text_expr(e, self.a.borrow, Some(self.a.registry));
+                }
+                // An untyped fresh-text lambda's `any` result is a fresh
+                // string or a non-heap scalar (`fresh_text_lambda_locals`);
+                // `Drop STRING` (`rt_string_release_fresh`) frees only a
+                // registered heap string.
+                e.ty == TypeId::ANY
+                    && matches!(&e.kind, HirExprKind::Call { func, .. }
+                        if matches!(&func.kind, HirExprKind::Local(idx) if self.a.text_lambdas.contains(idx)))
             }
             fn allow_direct_read(&mut self, e: &HirExpr) {
                 if matches!(e.kind, HirExprKind::Local(_)) {
@@ -3799,7 +4817,9 @@ impl Analysis<'_> {
                     HirStmt::Let { local_index, value, .. } => {
                         let slot_ty = self.a.local_ty(*local_index);
                         if let Some(v) = value {
-                            if slot_ty == TypeId::STRING && Self::is_fresh_or_lit(v) {
+                            let slot_ok = slot_ty == TypeId::STRING
+                                || (slot_ty == TypeId::ANY && v.ty == TypeId::ANY);
+                            if slot_ok && self.is_fresh_or_lit(v) {
                                 self.init_ok.insert(*local_index);
                             } else {
                                 self.bad.insert(*local_index);
@@ -3811,9 +4831,11 @@ impl Analysis<'_> {
                     }
                     HirStmt::Assign { target, value } => {
                         if let HirExprKind::Local(idx) = &target.kind {
-                            if self.a.local_ty(*idx) == TypeId::STRING
-                                && target.ty == TypeId::STRING
-                                && Self::is_fresh_or_lit(value)
+                            let slot_ty = self.a.local_ty(*idx);
+                            let slot_ok = (slot_ty == TypeId::STRING && target.ty == TypeId::STRING)
+                                || (slot_ty == TypeId::ANY && value.ty == TypeId::ANY);
+                            if slot_ok
+                                && self.is_fresh_or_lit(value)
                                 && !expr_has_block(value)
                             {
                                 // Safe overwriting assignment (including self-concats like `s = s + x`).
@@ -3904,15 +4926,42 @@ impl Analysis<'_> {
                     HirExprKind::Local(idx) => {
                         self.bad.insert(*idx);
                     }
+                    // Todo 1125: a text local passed bare to a parameter every
+                    // definition of the callee only reads is not kept by the
+                    // call (`BorrowSummary::text_param_borrows`).
+                    HirExprKind::Call { func, args }
+                        if matches!(&func.kind, HirExprKind::Global(callee)
+                            if self.a.borrow.is_some_and(|b| b.has_text_borrows(callee))) =>
+                    {
+                        let HirExprKind::Global(callee) = &func.kind else {
+                            unreachable!()
+                        };
+                        let borrow = self.a.borrow.expect("checked above");
+                        for (pos, a) in args.iter().enumerate() {
+                            let lent = a.ty == TypeId::STRING
+                                && matches!(a.kind, HirExprKind::Local(idx) if self.a.local_ty(idx) == TypeId::STRING)
+                                && borrow.text_param_borrows(callee, pos, args.len());
+                            if !lent {
+                                self.expr(a);
+                            }
+                        }
+                    }
                     HirExprKind::MethodCall {
                         receiver, method, args, ..
                     } => {
                         if let HirExprKind::Local(idx) = &receiver.kind {
-                            let ok = args.is_empty()
+                            let local_ty = self.a.local_ty(*idx);
+                            let typed_read = args.is_empty()
                                 && matches!(method.as_str(), "len" | "char_count" | "byte_len" | "is_empty")
                                 && receiver.ty == TypeId::STRING
-                                && self.a.local_ty(*idx) == TypeId::STRING;
-                            if !ok {
+                                && local_ty == TypeId::STRING;
+                            let erased_builtin_read = local_ty == TypeId::ANY
+                                && matches!(
+                                    (method.as_str(), args.len()),
+                                    ("len" | "length" | "is_empty", 0) | ("starts_with" | "ends_with" | "index_of", 1)
+                                )
+                                && !self.shadowed(method);
+                            if !typed_read && !erased_builtin_read {
                                 self.bad.insert(*idx);
                             }
                         } else {
@@ -4256,11 +5305,26 @@ fn collect_locals_expr(e: &HirExpr, out: &mut HashSet<usize>) {
 
 /// Every local mentioned (read, written, captured, bound) by `stmt`.
 pub(super) fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
+    uses_stmt(stmt, out, true);
+}
+
+pub(super) fn collect_local_uses_expr(e: &HirExpr, out: &mut Vec<usize>) {
+    uses_expr(e, out, true);
+}
+
+/// Like `collect_local_uses_stmt`, but a lambda's capture list does not
+/// count: only what its body names. A capture-all lambda (`\: ..`) lists
+/// every local in scope, yet its body can reach a local only by naming it.
+pub(super) fn collect_local_mentions_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
+    uses_stmt(stmt, out, false);
+}
+
+fn uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>, captures_count: bool) {
     match stmt {
         HirStmt::Let { local_index, value, .. } => {
             out.push(*local_index);
             if let Some(v) = value {
-                collect_local_uses_expr(v, out);
+                uses_expr(v, out, captures_count);
             }
         }
         HirStmt::If {
@@ -4269,13 +5333,13 @@ pub(super) fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
             else_block,
             ..
         } => {
-            collect_local_uses_expr(condition, out);
+            uses_expr(condition, out, captures_count);
             for s in then_block {
-                collect_local_uses_stmt(s, out);
+                uses_stmt(s, out, captures_count);
             }
             if let Some(b) = else_block {
                 for s in b {
-                    collect_local_uses_stmt(s, out);
+                    uses_stmt(s, out, captures_count);
                 }
             }
         }
@@ -4285,17 +5349,17 @@ pub(super) fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
             body,
             ..
         } => {
-            collect_local_uses_expr(condition, out);
+            uses_expr(condition, out, captures_count);
             for c in invariants {
-                collect_local_uses_expr(&c.condition, out);
+                uses_expr(&c.condition, out, captures_count);
             }
             for s in body {
-                collect_local_uses_stmt(s, out);
+                uses_stmt(s, out, captures_count);
             }
         }
         HirStmt::Loop { body, .. } | HirStmt::Defer { body } => {
             for s in body {
-                collect_local_uses_stmt(s, out);
+                uses_stmt(s, out, captures_count);
             }
         }
         HirStmt::For {
@@ -4308,23 +5372,23 @@ pub(super) fn collect_local_uses_stmt(stmt: &HirStmt, out: &mut Vec<usize>) {
             if let Some(idx) = pattern_local {
                 out.push(*idx);
             }
-            collect_local_uses_expr(iterable, out);
+            uses_expr(iterable, out, captures_count);
             for c in invariants {
-                collect_local_uses_expr(&c.condition, out);
+                uses_expr(&c.condition, out, captures_count);
             }
             for s in body {
-                collect_local_uses_stmt(s, out);
+                uses_stmt(s, out, captures_count);
             }
         }
         _ => {
             for e in stmt_direct_exprs(stmt) {
-                collect_local_uses_expr(e, out);
+                uses_expr(e, out, captures_count);
             }
         }
     }
 }
 
-fn collect_local_uses_expr(e: &HirExpr, out: &mut Vec<usize>) {
+fn uses_expr(e: &HirExpr, out: &mut Vec<usize>, captures_count: bool) {
     match &e.kind {
         HirExprKind::Local(idx) => out.push(*idx),
         HirExprKind::Lambda {
@@ -4333,25 +5397,27 @@ fn collect_local_uses_expr(e: &HirExpr, out: &mut Vec<usize>) {
             param_local_indices,
             ..
         } => {
-            out.extend(captures.iter().copied());
+            if captures_count {
+                out.extend(captures.iter().copied());
+            }
             out.extend(param_local_indices.iter().copied());
-            collect_local_uses_expr(body, out);
+            uses_expr(body, out, captures_count);
         }
         HirExprKind::LetIn { local_idx, value, body } => {
             out.push(*local_idx);
-            collect_local_uses_expr(value, out);
-            collect_local_uses_expr(body, out);
+            uses_expr(value, out, captures_count);
+            uses_expr(body, out, captures_count);
         }
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
             for s in stmts {
-                collect_local_uses_stmt(s, out);
+                uses_stmt(s, out, captures_count);
             }
         }
         _ => {
             let mut children = Vec::new();
             expr_children(e, &mut children);
             for child in children {
-                collect_local_uses_expr(child, out);
+                uses_expr(child, out, captures_count);
             }
         }
     }
@@ -4519,7 +5585,7 @@ fn expr_param_escapes(e: &HirExpr, p: usize, ex: &EscapeExempt) -> bool {
         return false;
     }
     match &e.kind {
-        HirExprKind::FieldAccess { .. } if field_chain_root(e) == Some(p) => false,
+        HirExprKind::FieldAccess { .. } if place_root_local(e) == Some(p) => false,
         HirExprKind::Local(idx) => *idx == p,
         HirExprKind::Yield(_) | HirExprKind::Await(_) => true,
         // An address, raw pointer or cast may point INTO the outer block; a
@@ -4546,11 +5612,154 @@ fn expr_param_escapes(e: &HirExpr, p: usize, ex: &EscapeExempt) -> bool {
     }
 }
 
-/// The local at the root of a chain made only of `FieldAccess` nodes.
-fn field_chain_root(e: &HirExpr) -> Option<usize> {
+/// Copy-elision gate: `p` is never mutated and never escapes in `body`.
+///
+/// Stricter than the scope-exit release gate ([`local_escapes_except`]): a
+/// write through a field chain rooted at `p` (`p.x = 1`, `p.inner.x = 1`)
+/// does not let `p` escape, so the release gate allows it, but without a
+/// private copy that write would land in the aliased source slot (an array
+/// element or tuple slot). Any `defer`, bare mention (return, call argument,
+/// binding, method receiver, capture, `Ref`/`Cast`), suspension point or
+/// rebinding also keeps the copy.
+/// Bug: doc/08_tracking/bug/for_loop_struct_copy_per_iteration_alloc_2026-11-05.md
+pub(super) fn local_never_mutated_or_escaping(body: &[HirStmt], p: usize, ex: &EscapeExempt) -> bool {
+    if stmts_have_defer(body) || local_escapes_except(body, p, ex) {
+        return false;
+    }
+    !stmts_assign_local(body, p)
+}
+
+pub(super) fn stmts_assign_local(stmts: &[HirStmt], p: usize) -> bool {
+    stmts.iter().any(|stmt| {
+        if let HirStmt::Assign { target, .. } = stmt {
+            if expr_mentions_local(target, p) {
+                return true;
+            }
+        }
+        child_stmt_lists(stmt)
+            .into_iter()
+            .any(|list| stmts_assign_local(list, p))
+            || stmt_direct_exprs(stmt).into_iter().any(|e| expr_assigns_local(e, p))
+    })
+}
+
+fn expr_assigns_local(e: &HirExpr, p: usize) -> bool {
     match &e.kind {
-        HirExprKind::Local(idx) => Some(*idx),
-        HirExprKind::FieldAccess { receiver, .. } => field_chain_root(receiver),
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => stmts_assign_local(stmts, p),
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(|c| expr_assigns_local(c, p))
+        }
+    }
+}
+
+/// True when any statement in `stmts` writes through the local `p`: an
+/// assignment whose target is a `FieldAccess` chain rooted at `p` (`v = ...`,
+/// `v.x = ...`, `v.inner.x = ...`; compound forms desugar to these). A mere
+/// mention of `p` inside another place's target, such as `m[v] = x` using `v`
+/// as a key, does not write `p`.
+///
+/// An `Index` target (`v.arr[i] = x`, `v.pts[i].x = 1`) does not write `p`:
+/// the per-iteration copy is shallow, so it shares the indexed buffer with
+/// the source element and protects nothing. The one exception is an `Index`
+/// whose receiver `may_be_value_struct` (a value struct with an index-set
+/// operator, or an unknown type): that is a write into the receiver's own
+/// storage, so the walk continues through it.
+pub(super) fn stmts_write_through_local(
+    stmts: &[HirStmt],
+    p: usize,
+    may_be_value_struct: &dyn Fn(TypeId) -> bool,
+) -> bool {
+    stmts.iter().any(|stmt| {
+        if let HirStmt::Assign { target, .. } = stmt {
+            if write_root_local(target, may_be_value_struct) == Some(p) {
+                return true;
+            }
+        }
+        child_stmt_lists(stmt)
+            .into_iter()
+            .any(|list| stmts_write_through_local(list, p, may_be_value_struct))
+            || stmt_direct_exprs(stmt)
+                .into_iter()
+                .any(|e| expr_writes_through_local(e, p, may_be_value_struct))
+    })
+}
+
+fn expr_writes_through_local(e: &HirExpr, p: usize, may_be_value_struct: &dyn Fn(TypeId) -> bool) -> bool {
+    match &e.kind {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_write_through_local(stmts, p, may_be_value_struct)
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children
+                .into_iter()
+                .any(|c| expr_writes_through_local(c, p, may_be_value_struct))
+        }
+    }
+}
+
+/// Root local of an assignment target: [`place_root_local`], extended through
+/// an `Index` only when the indexed receiver may be a value struct.
+fn write_root_local(e: &HirExpr, may_be_value_struct: &dyn Fn(TypeId) -> bool) -> Option<usize> {
+    match &e.kind {
+        HirExprKind::Index { receiver, .. } if may_be_value_struct(receiver.ty) => {
+            write_root_local(receiver, may_be_value_struct)
+        }
+        HirExprKind::FieldAccess { receiver, .. } => write_root_local(receiver, may_be_value_struct),
+        _ => place_root_local(e),
+    }
+}
+
+/// True when any statement in `stmts` calls a method on local `p` itself or on
+/// a field chain of it whose type `is_value_struct` (`v.bump()`,
+/// `v.inner.bump()`). The caller passes a conservative predicate that also
+/// answers true for `ANY`, erased generic and unresolved types. The seed has no `me`/read-only marker on a method at MIR
+/// time, so every such call counts as a possible write through the receiver.
+/// A call on an array/text/dict field (`v.items.len()`) does not count: the
+/// shallow per-iteration copy would share that field anyway.
+pub(super) fn stmts_call_method_on_local(stmts: &[HirStmt], p: usize, is_value_struct: &dyn Fn(TypeId) -> bool) -> bool {
+    stmts.iter().any(|stmt| {
+        child_stmt_lists(stmt)
+            .into_iter()
+            .any(|list| stmts_call_method_on_local(list, p, is_value_struct))
+            || stmt_direct_exprs(stmt)
+                .into_iter()
+                .any(|e| expr_calls_method_on_local(e, p, is_value_struct))
+    })
+}
+
+fn expr_calls_method_on_local(e: &HirExpr, p: usize, is_value_struct: &dyn Fn(TypeId) -> bool) -> bool {
+    match &e.kind {
+        HirExprKind::MethodCall { receiver, .. }
+            if matches!(receiver.kind, HirExprKind::Local(i) if i == p)
+                || (place_root_local(receiver) == Some(p) && is_value_struct(receiver.ty)) =>
+        {
+            true
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_call_method_on_local(stmts, p, is_value_struct)
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children
+                .into_iter()
+                .any(|c| expr_calls_method_on_local(c, p, is_value_struct))
+        }
+    }
+}
+
+/// The storage place whose mutation could change the struct block a place
+/// read (`arr[i]`, `s.f`, `arr[i].f`, or a bare `s`) loaded: the outermost
+/// `Local` / `Global` / `FieldAccess` chain. `None` for computed shapes
+/// (`if`, `let`, block), which keep their copy.
+pub(super) fn place_storage_root(e: &HirExpr) -> Option<&HirExpr> {
+    match &e.kind {
+        HirExprKind::Local(_) | HirExprKind::Global(_) => Some(e),
+        HirExprKind::FieldAccess { receiver, .. } | HirExprKind::Index { receiver, .. } => place_storage_root(receiver),
         _ => None,
     }
 }
@@ -4562,7 +5771,7 @@ pub(super) fn is_bdd_example_start(stmt: &HirStmt) -> bool {
 
 /// Some statement list in `stmts` (nested ones and expression blocks
 /// included) opens an inlined sspec example (`is_bdd_example_start`).
-fn stmts_have_bdd_example(stmts: &[HirStmt]) -> bool {
+pub(super) fn stmts_have_bdd_example(stmts: &[HirStmt]) -> bool {
     stmts.iter().any(|s| {
         is_bdd_example_start(s)
             || child_stmt_lists(s).into_iter().any(stmts_have_bdd_example)

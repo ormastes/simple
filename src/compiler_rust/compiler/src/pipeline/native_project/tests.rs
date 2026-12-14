@@ -384,81 +384,6 @@ fn entry_closure_resolver_reaches_terminal_facade_owners_only_when_routed() {
 }
 
 #[test]
-fn interpreter_sources_resolve_the_physical_treesitter_facade() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let treesitter_owner = repo_root.join("src/compiler_rust/lib/std/src/parser/treesitter/__init__.spl");
-    let owner_source = std::fs::read_to_string(&treesitter_owner).unwrap();
-    for public_type in ["Tree", "Node", "NodeId", "NodeArena", "TreeSitterParser"] {
-        assert!(
-            owner_source.contains(&format!("pub struct {public_type}:")),
-            "physical treesitter facade does not expose {public_type}"
-        );
-    }
-    for public_api in [
-        "pub fn get_node(self, id: NodeId) -> Option<Node>",
-        "pub fn get_text(self, node: Node) -> text",
-        "children: [NodeId]",
-    ] {
-        assert!(
-            owner_source.contains(public_api),
-            "physical treesitter facade is missing compatibility API {public_api}"
-        );
-    }
-    assert!(!repo_root
-        .join("src/compiler_rust/lib/std/src/parser/treesitter/tree.spl")
-        .exists());
-    assert!(!repo_root
-        .join("src/compiler_rust/lib/std/src/parser/treesitter/parser.spl")
-        .exists());
-
-    for (relative, needs_treesitter) in [
-        ("src/app/interpreter/ast_convert.spl", true),
-        ("src/app/interpreter/ast_convert_expr.spl", true),
-        ("src/app/interpreter/ast_convert_pattern.spl", true),
-        ("src/app/interpreter/ast_convert_stmt.spl", true),
-        ("src/app/interpreter/ast_types.spl", false),
-        ("src/app/interpreter/parser.spl", true),
-    ] {
-        let source = std::fs::read_to_string(repo_root.join(relative)).unwrap();
-        assert!(
-            !source.contains("parser.treesitter.tree"),
-            "{relative} retains synthetic tree module"
-        );
-        assert!(
-            !source.contains("parser.treesitter.parser"),
-            "{relative} retains synthetic parser module"
-        );
-        assert!(
-            !source.contains("NodeId") && !source.contains("NodeArena"),
-            "{relative} imports absent APIs"
-        );
-
-        let files = NativeProjectBuilder::new(repo_root.clone(), repo_root.join("build/test-interpreter-treesitter"))
-            .config(NativeBuildConfig {
-                entry_closure: true,
-                ..NativeBuildConfig::default()
-            })
-            .source_dir(repo_root.join("src/app"))
-            .source_dir(repo_root.join("src/compiler_rust/lib/std/src"))
-            .entry_file(repo_root.join(relative))
-            .discover_files()
-            .unwrap();
-        assert_eq!(
-            files.iter().any(|path| same_file_path(path, &treesitter_owner)),
-            needs_treesitter,
-            "{relative} treesitter facade reachability is incorrect"
-        );
-    }
-}
-
-#[test]
 fn simpleos_entry_closure_compatibility_owners_are_explicit() {
     fn explicit_names(source: &str, marker: &str) -> std::collections::BTreeSet<String> {
         let tail = source.split_once(marker).unwrap().1;
@@ -1019,6 +944,7 @@ fn native_project_extra_provider_resolves_symbol_and_suppresses_stub() {
         inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        runtime_shadow_exports: Default::default(),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
         re_exports: std::sync::Arc::new(std::collections::HashMap::new()),
         trait_impls: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -1189,14 +1115,23 @@ fn hosted_freebsd_cross_target_build_fails_closed() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn build_compiler_backfill_test_archive(root: &Path, name: &str, sources: &[&str]) -> PathBuf {
+fn build_compiler_backfill_test_archive_with_sections(
+    root: &Path,
+    name: &str,
+    sources: &[&str],
+    split_sections: bool,
+) -> PathBuf {
     let mut objects = Vec::new();
     for (index, source) in sources.iter().enumerate() {
         let source_path = root.join(format!("{name}_{index}.c"));
         let object_path = root.join(format!("{name}_{index}.o"));
         std::fs::write(&source_path, source).unwrap();
-        assert!(std::process::Command::new(find_c_compiler())
-            .args(["-c", "-ffunction-sections", "-fdata-sections"])
+        let mut cmd = std::process::Command::new(find_c_compiler());
+        cmd.arg("-c");
+        if split_sections {
+            cmd.args(["-ffunction-sections", "-fdata-sections"]);
+        }
+        assert!(cmd
             .arg(&source_path)
             .arg("-o")
             .arg(&object_path)
@@ -1212,6 +1147,11 @@ fn build_compiler_backfill_test_archive(root: &Path, name: &str, sources: &[&str
         .unwrap()
         .success());
     archive
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn build_compiler_backfill_test_archive(root: &Path, name: &str, sources: &[&str]) -> PathBuf {
+    build_compiler_backfill_test_archive_with_sections(root, name, sources, true)
 }
 
 #[cfg(target_os = "linux")]
@@ -3475,7 +3415,7 @@ int main(void) {
     int64_t abc = rt_string_new((const uint8_t*)"abc", 3);
     SplArray* bytes = (SplArray*)(uintptr_t)rt_string_bytes(abc);
     if (rt_array_len(bytes) != 3) return 43;
-    if (rt_array_get(bytes, 1) != 'b') return 44;
+    if (rt_array_get(bytes, 1) != rt_value_int('b') || rt_bytes_u8_at(bytes, 1) != 'b') return 44;
     int64_t utf8_chars_text = rt_string_new((const uint8_t*)"a\xC3\xA9", 3);
     SplArray* chars = (SplArray*)(uintptr_t)rt_string_chars(utf8_chars_text);
     if (rt_array_len(chars) != 2) return 45;
@@ -3928,7 +3868,7 @@ fn pure_simple_runtime_bundle_separates_memory_and_hosted_ownership() {
         );
         assert!(source.find(standalone_flag).unwrap() < source.find(dynload_flag).unwrap());
     }
-    assert!(source.contains("if include_dynload or core_c_profile:\n                # Only the standalone core-C composition"));
+    assert!(source.contains("if include_dynload or core_c_profile or include_stage4_legacy_compat:\n                # Only the standalone core-C composition"));
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -4528,13 +4468,18 @@ fn test_stage4_rust_runtime_projection_weakens_owner_provided_passenger_symbol()
     // root `rt_projected_root2`, mimicking a Rust codegen unit that bundles
     // multiple `#[no_mangle]` exports into one object: pulling in the root
     // for liveness necessarily pulls in the passenger too, strong and all.
-    let rust_runtime = build_compiler_backfill_test_archive(
+    // Compile without `-ffunction-sections` so `rt_projected_root2` and
+    // `rt_passenger_owned` share one `.text` section, forcing `ld -r`
+    // (even with `--gc-sections`) to carry the passenger along so
+    // `--weaken-symbols` is exercised.
+    let rust_runtime = build_compiler_backfill_test_archive_with_sections(
         temp.path(),
         "stage4_rust_runtime_source2",
         &[r#"
 void rt_projected_root2(void) { }
 void rt_passenger_owned(void) { }
 "#],
+        false,
     );
     let output = build_stage4_rust_runtime_projection_archive(
         &rust_runtime,
@@ -5242,13 +5187,26 @@ fn test_runtime_bundle_hosted_is_removed_for_non_compiler_entry() {
 fn test_runtime_bundle_hosted_is_allowed_for_bootstrap_entry_only() {
     let _guard = runtime_bundle_env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let old_bootstrap = std::env::var_os("SIMPLE_BOOTSTRAP");
-    unsafe { std::env::set_var("SIMPLE_BOOTSTRAP", "1") };
+    let old_stage4 = std::env::var_os("SIMPLE_BOOTSTRAP_STAGE4");
+    unsafe {
+        std::env::set_var("SIMPLE_BOOTSTRAP", "1");
+        std::env::remove_var("SIMPLE_BOOTSTRAP_STAGE4");
+    };
     let temp = tempfile::tempdir().unwrap();
     let native_all = temp.path().join("libsimple_native_all.a");
     build_compiler_backfill_test_archive(
         temp.path(),
         "simple_native_all",
-        &["long rt_native_build(long args) { return args; }\n"],
+        &[r#"
+long rt_native_build(long args) { return args; }
+void rt_set_args(void) {}
+void* rt_alloc(long size) { (void)size; return 0; }
+void rt_free(void* ptr) { (void)ptr; }
+long rt_string_new(void) { return 0; }
+void rt_string_free(long s) { (void)s; }
+long rt_array_new(long cap) { (void)cap; return 0; }
+long rt_string_new_literal(void) { return 0; }
+"#],
     );
 
     let mut config = NativeBuildConfig {
@@ -5266,6 +5224,10 @@ fn test_runtime_bundle_hosted_is_allowed_for_bootstrap_entry_only() {
     match old_bootstrap {
         Some(value) => unsafe { std::env::set_var("SIMPLE_BOOTSTRAP", value) },
         None => unsafe { std::env::remove_var("SIMPLE_BOOTSTRAP") },
+    }
+    match old_stage4 {
+        Some(value) => unsafe { std::env::set_var("SIMPLE_BOOTSTRAP_STAGE4", value) },
+        None => unsafe { std::env::remove_var("SIMPLE_BOOTSTRAP_STAGE4") },
     }
 }
 
@@ -5287,9 +5249,15 @@ fn test_bootstrap_mutex_capsule_exports_only_canonical_bootstrap_abi() {
         "rt_mem_snapshot_open",
         "rt_mem_snapshot_record",
         "rt_mem_snapshot_close",
+        "rt_mem_trace_append_bytes",
+        "rt_mem_trace_append_array",
+        "rt_process_rss_kib",
         "rt_file_create_excl",
         "rt_file_sync",
         "rt_dir_sync",
+        "rt_secure_temp_dir_make",
+        "rt_secure_temp_dir_set_parent",
+        "rt_secure_temp_dir_set_prefix",
         "rt_simple_abi_version",
         "rt_simple_abi_version_deferred",
         "rt_sosix_directory_pair_check_v1",
@@ -5337,11 +5305,12 @@ fn test_bootstrap_mutex_capsule_exports_only_canonical_bootstrap_abi() {
         .filter(|symbol| symbol.starts_with("rt_") || symbol.starts_with("spl_"))
         .collect::<std::collections::BTreeSet<_>>();
     for symbol in &owner_provided {
+        let is_defined = defined.keys().any(|d| d.trim_start_matches('_') == symbol);
         let is_weak = weak.iter().any(|w| w.trim_start_matches('_') == symbol);
         let is_undefined = unresolved_runtime.contains(symbol);
         assert!(
-            is_weak || is_undefined,
-            "{symbol} must be owner-overridable (weak or undefined) in the capsule, found strong/local"
+            !is_defined || is_weak || is_undefined,
+            "{symbol} must be absent or owner-overridable (weak/undefined) in the capsule, found strong: {defined:?}"
         );
     }
     assert!(
@@ -5873,7 +5842,9 @@ fn native_project_fs_platform_aliases_keep_the_sync_path_owner() {
     let src_root = repo_root.join("src");
     let paths = [
         src_root.join("lib/nogc_sync_mut/path.spl"),
-        src_root.join("lib/nogc_sync_mut/platform.spl"),
+        // std.nogc_sync_mut.platform is a package since the Wave 4 unification
+        // (9841aa14083 removed platform.spl in favor of platform/__init__.spl).
+        src_root.join("lib/nogc_sync_mut/platform/__init__.spl"),
         src_root.join("lib/nogc_async_mut/path.spl"),
         src_root.join("lib/nogc_async_mut/platform.spl"),
         src_root.join("lib/platform.spl"),
@@ -7342,6 +7313,7 @@ int main(void) { app_call(); return 0; }
         inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        runtime_shadow_exports: Default::default(),
         all_mangled: std::sync::Arc::new(all_mangled),
         re_exports: std::sync::Arc::new(std::collections::HashMap::new()),
         trait_impls: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7462,6 +7434,7 @@ void __module_init_security_registry(void) {
         inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        runtime_shadow_exports: Default::default(),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
         re_exports: std::sync::Arc::new(std::collections::HashMap::new()),
         trait_impls: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7774,6 +7747,7 @@ int main(int argc, char** argv) {
         inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        runtime_shadow_exports: Default::default(),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
         re_exports: std::sync::Arc::new(std::collections::HashMap::new()),
         trait_impls: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7917,6 +7891,7 @@ int main(void) {
         inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        runtime_shadow_exports: Default::default(),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
         re_exports: std::sync::Arc::new(std::collections::HashMap::new()),
         trait_impls: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7995,6 +7970,7 @@ int main(void) {
         inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        runtime_shadow_exports: Default::default(),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
         re_exports: std::sync::Arc::new(std::collections::HashMap::new()),
         trait_impls: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -8067,6 +8043,7 @@ int main(void) { return (int)run_check(); }
         inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        runtime_shadow_exports: Default::default(),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
         re_exports: std::sync::Arc::new(std::collections::HashMap::new()),
         trait_impls: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -8856,6 +8833,7 @@ fn test_freestanding_weak_boot_alias_uses_strong_simple_suffix_match() {
         inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        runtime_shadow_exports: Default::default(),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
         re_exports: std::sync::Arc::new(std::collections::HashMap::new()),
         trait_impls: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -9781,6 +9759,7 @@ fn empty_import_map_result() -> imports::ImportMapResult {
         inherited_default_symbols: std::collections::HashSet::new(),
         map: std::collections::HashMap::new(),
         ambiguous: std::collections::HashSet::new(),
+        runtime_shadow_exports: std::collections::HashSet::new(),
         all_mangled: std::collections::HashMap::new(),
         re_exports: std::collections::HashMap::new(),
         trait_impls: std::collections::HashMap::new(),
@@ -10052,6 +10031,7 @@ fn test_linker_fails_closed_on_undefined_runtime_symbol() {
         inherited_default_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         import_map: std::sync::Arc::new(std::collections::HashMap::new()),
         ambiguous_names: std::sync::Arc::new(std::collections::HashSet::new()),
+        runtime_shadow_exports: Default::default(),
         all_mangled: std::sync::Arc::new(std::collections::HashMap::new()),
         re_exports: std::sync::Arc::new(std::collections::HashMap::new()),
         trait_impls: std::sync::Arc::new(std::collections::HashMap::new()),

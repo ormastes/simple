@@ -264,27 +264,34 @@ census() {
     _work=$(mktemp -d "${TMPDIR:-/tmp}/unsafe-call-site.XXXXXX") || return 2
     (
         cd "$_root" || exit 2
-        find src -name '*.spl' -not -path '*/vendor/*' 2>/dev/null | LC_ALL=C sort > "$_work/files"
-        [ -s "$_work/files" ] || exit 3
+        find src -type f -name '*.spl' -not -path '*/vendor/*' > "$_work/found" || exit 2
+        [ -s "$_work/found" ] || exit 2
+        LC_ALL=C sort "$_work/found" > "$_work/files" || exit 2
+        [ -s "$_work/files" ] || exit 2
+        # Preserve spaces and shell metacharacters in paths across xargs batches.
+        tr '\n' '\000' < "$_work/files" > "$_work/paths" || exit 2
         # Index only files that declare anything unsafe; scan only files that
         # mention a declared name (a call or an aliasing import needs the
         # text). grep exits 1 on no match, which is not an error here.
-        xargs sh -c 'grep -l -E "@unsafe|unsafe extern" "$@"; [ $? -le 1 ]' sh < "$_work/files" > "$_work/decl_files" || exit 2
+        xargs -0 sh -c 'grep -l -E "@unsafe|unsafe extern" "$@"; [ $? -le 1 ]' sh < "$_work/paths" > "$_work/decl_files" || exit 2
         : > "$_work/index"
         if [ -s "$_work/decl_files" ]; then
-            xargs awk "$COMMON_AWK$INDEX_AWK" < "$_work/decl_files" > "$_work/index" || exit 2
+            tr '\n' '\000' < "$_work/decl_files" > "$_work/batch" || exit 2
+            xargs -0 awk "$COMMON_AWK$INDEX_AWK" < "$_work/batch" > "$_work/index" || exit 2
         fi
-        awk -F'\t' 'NF >= 3 && $3 != "" { print $3 }' "$_work/index" | LC_ALL=C sort -u > "$_work/names"
+        awk -F'\t' 'NF >= 3 && $3 != "" { print $3 }' "$_work/index" > "$_work/index_names" || exit 2
+        LC_ALL=C sort -u "$_work/index_names" > "$_work/names" || exit 2
         : > "$_work/scan_files"
         if [ -s "$_work/names" ]; then
-            xargs sh -c 'grep -l -w -F -f "$0" "$@"; [ $? -le 1 ]' "$_work/names" < "$_work/files" > "$_work/scan_files" || exit 2
+            xargs -0 sh -c 'grep -l -w -F -f "$0" "$@"; [ $? -le 1 ]' "$_work/names" < "$_work/paths" > "$_work/scan_files" || exit 2
         fi
         : > "$_work/counts"
         if [ -s "$_work/scan_files" ]; then
-            xargs awk "$COMMON_AWK$SCAN_AWK" "$_work/index" < "$_work/scan_files" > "$_work/counts" || exit 2
+            tr '\n' '\000' < "$_work/scan_files" > "$_work/batch" || exit 2
+            xargs -0 awk "$COMMON_AWK$SCAN_AWK" "$_work/index" < "$_work/batch" > "$_work/counts" || exit 2
         fi
         # Unscanned files have 0 sites; list them so the census is complete.
-        awk 'NR == FNR { seen[$2] = 1; print; next } !($0 in seen) { print 0, $0 }' "$_work/counts" "$_work/files"
+        awk 'FILENAME == ARGV[1] { seen[substr($0, index($0, " ") + 1)] = 1; print; next } !($0 in seen) { print 0, $0 }' "$_work/counts" "$_work/files"
     )
     _rc=$?
     rm -rf "$_work"
@@ -297,14 +304,14 @@ run_check() {
     census "$_root" > "$_out"
     _rc=$?
     if [ "$_rc" -ne 0 ]; then rm -f "$_out"; echo "ERROR — nothing was checked (census exit $_rc)"; return 2; fi
-    _files=$(wc -l < "$_out" | tr -d ' ')
+    _files=$(awk 'END {print NR}' "$_out") || _files=0
     if [ "${_files:-0}" -eq 0 ]; then rm -f "$_out"; echo "ERROR — nothing was checked (0 files)"; return 2; fi
     _base="$_root/$BASELINE_REL"
     if [ ! -f "$_base" ]; then rm -f "$_out"; echo "ERROR — nothing was checked (missing $BASELINE_REL)"; return 2; fi
     awk -v files="$_files" '
-        NR == FNR { if ($0 !~ /^#/ && NF == 2) B[$2] = $1 + 0; next }
-        { c = $1 + 0; total += c; b = ($2 in B) ? B[$2] : 0
-          if (c > b) { bad = bad " " $2 "(" b "->" c ")"; nbad++ }
+        FILENAME == ARGV[1] { if ($0 ~ /^[0-9]+[[:space:]]/) { count = $1; sub(/^[0-9]+[[:space:]]+/, ""); B[$0] = count + 0 }; next }
+        { c = $1 + 0; sub(/^[0-9]+[[:space:]]+/, ""); total += c; b = ($0 in B) ? B[$0] : 0
+          if (c > b) { bad = bad " " $0 "(" b "->" c ")"; nbad++ }
           else if (c < b) { low++ } }
         END {
           if (low > 0) printf "NOTE — %d file(s) below baseline; regenerate to tighten\n", low > "/dev/stderr"
@@ -391,13 +398,22 @@ done
 if ! selftest; then echo "ERROR — nothing was checked (selftest failed)"; exit 2; fi
 case "$MODE" in
     selftest) echo "PASS — selftest (census, at-baseline, new-site fixtures)"; exit 0 ;;
-    census) census "$ROOT" | awk '$1 > 0' | LC_ALL=C sort -k2; exit 0 ;;
-    generate)
-        _tmp=$(mktemp "${TMPDIR:-/tmp}/unsafe-call-site-gen.XXXXXX") || exit 2
-        census "$ROOT" > "$_tmp" || { rm -f "$_tmp"; echo "ERROR — nothing was checked (census failed)"; exit 2; }
-        { echo "# UNSAFE-CALL-001 ratchet baseline: <count> <path>; regenerate only for reviewed decreases."
-          awk '$1 > 0' "$_tmp" | LC_ALL=C sort -k2; } > "$ROOT/$BASELINE_REL"
-        rm -f "$_tmp"
-        echo "PASS — baseline written: $(grep -vc '^#' "$ROOT/$BASELINE_REL") file(s)"; exit 0 ;;
+    census|generate)
+        fail_census() { echo "ERROR — nothing was checked ($1)" >&2; exit 2; }
+        _gen=$(mktemp -d "${TMPDIR:-/tmp}/unsafe-call-site-gen.XXXXXX") || fail_census "mktemp failed"
+        trap 'rm -rf "$_gen"' EXIT
+        census "$ROOT" > "$_gen/all" || fail_census "census failed"
+        [ -s "$_gen/all" ] || fail_census "empty census"
+        awk '$1 > 0' "$_gen/all" > "$_gen/sites" || fail_census "filter failed"
+        LC_ALL=C sort -k2 "$_gen/sites" > "$_gen/ordered" || fail_census "sort failed"
+        if [ "$MODE" = census ]; then
+            cat "$_gen/ordered" || fail_census "output failed"
+            exit 0
+        fi
+        _checked=$(awk 'END {print NR}' "$_gen/all") || fail_census "count failed"
+        echo "# UNSAFE-CALL-001 ratchet baseline: <count> <path>; regenerate only for reviewed decreases." > "$_gen/base" || fail_census "header failed"
+        cat "$_gen/ordered" >> "$_gen/base" || fail_census "output failed"
+        cp "$_gen/base" "$ROOT/$BASELINE_REL" || fail_census "baseline write failed"
+        echo "PASS — $_checked file(s) checked, baseline written"; exit 0 ;;
     *) run_check "$ROOT"; exit $? ;;
 esac

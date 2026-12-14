@@ -1,0 +1,75 @@
+# @req bug p4p2_flat_parser_noinit_module_var_struct_and_fn_types_2026-10-20
+# Prevention spec for p4p2_flat_parser_noinit_module_var_struct_and_fn_types_2026-10-20:
+# Pins the flat parser's owner-decided contract across non-robust, kernel/noalloc,
+# and robust modes:
+#   - Non-kernel, non-robust: struct vars and [Struct; N] synthesize zero struct literals.
+#   - Fn-typed vars and [fn(...); N] are rejected in every mode unless initialized.
+#   - Kernel/noalloc mode requires explicit initializers for struct/struct-array vars.
+#   - Robust mode requires explicit initializers for all module vars.
+#   - Production src/os/kernel/interrupts/idt.spl parses cleanly in kernel mode.
+use std.spec
+use std.io_runtime.{file_read}
+use compiler.core.parser.{parse_module_silent_checked}
+use compiler.core.ast.{module_decl_count_get, module_decl_at, decl_get_name, decl_get_body}
+use compiler.core.ast_expr.{expr_get_tag, expr_get_args, EXPR_STRUCT_LIT, EXPR_ARRAY_LIT}
+use compiler.frontend.core.parser_stmts.{set_noinit_robust_mode_v1, set_noinit_kernel_module_v1}
+
+fn _find_decl_body_tag(name: text) -> i64:
+    var i = 0
+    while i < module_decl_count_get():
+        val d = module_decl_at(i)
+        if decl_get_name(d) == name:
+            val b = decl_get_body(d)
+            if b.len() == 1:
+                return expr_get_tag(b[0])
+        i = i + 1
+    -1
+
+fn _find_decl_first_elem_tag(name: text) -> i64:
+    var i = 0
+    while i < module_decl_count_get():
+        val d = module_decl_at(i)
+        if decl_get_name(d) == name:
+            val b = decl_get_body(d)
+            if b.len() == 1:
+                val args = expr_get_args(b[0])
+                if args.len() > 0:
+                    return expr_get_tag(args[0])
+        i = i + 1
+    -1
+
+describe "flat parser module var no-init prevention":
+    it "parses production idt.spl cleanly under kernel mode with explicit initializers":
+        val idt_src = file_read("src/os/kernel/interrupts/idt.spl")
+        expect(idt_src).to_contain("var idt_entries: [IdtEntry; 256] =")
+        expect(idt_src).to_contain("var idt_pointer: IdtPtr =")
+        expect(idt_src).to_contain("var handler_table: [fn(TaskContext); 256] =")
+        set_noinit_kernel_module_v1(true)
+        val has_err = parse_module_silent_checked(idt_src, "src/os/kernel/interrupts/idt.spl")
+        set_noinit_kernel_module_v1(false)
+        expect(has_err).to_equal(false)
+
+    it "synthesizes zero struct literals for non-kernel struct and fixed-array module vars":
+        val src = "struct IdtPtr:\n    limit: u16\n    base: u64\nvar ptr: IdtPtr\nvar tbl: [IdtPtr; 4]\n"
+        expect(parse_module_silent_checked(src, "nonkernel_struct.spl")).to_equal(false)
+        expect(_find_decl_body_tag("ptr")).to_equal(EXPR_STRUCT_LIT)
+        expect(_find_decl_body_tag("tbl")).to_equal(EXPR_ARRAY_LIT)
+        expect(_find_decl_first_elem_tag("tbl")).to_equal(EXPR_STRUCT_LIT)
+
+    it "rejects uninitialized fn-typed module vars and fn-element fixed arrays":
+        expect(parse_module_silent_checked("var cb: fn(i64)\n", "fn_var.spl")).to_equal(true)
+        expect(parse_module_silent_checked("var handlers: [fn(i64); 4]\n", "fn_arr.spl")).to_equal(true)
+        val init_src = "fn _noop(x: i64):\n    ()\nvar handlers: [fn(i64); 4] = [_noop; 4]\n"
+        expect(parse_module_silent_checked(init_src, "fn_arr_init.spl")).to_equal(false)
+
+    it "enforces explicit initializers in kernel and robust modes":
+        val src = "struct IdtEntry:\n    offset_low: u16\nvar idt_entries: [IdtEntry; 4]\n"
+        set_noinit_kernel_module_v1(true)
+        val kernel_err = parse_module_silent_checked(src, "kernel_noinit.spl")
+        set_noinit_kernel_module_v1(false)
+        expect(kernel_err).to_equal(true)
+
+        set_noinit_robust_mode_v1(true)
+        val robust_err = parse_module_silent_checked("var count: i64\n", "robust_noinit.spl")
+        set_noinit_robust_mode_v1(false)
+        expect(robust_err).to_equal(true)

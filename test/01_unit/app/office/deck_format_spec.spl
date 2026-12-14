@@ -31,8 +31,8 @@ Verifies parsing and serialization of deck text format:
 use std.spec.step
 
 use std.spec
-use app.office.slides.slide.{Slide, SlideElementKind, slide_layout_short_name}
-use app.office.slides.deck_format.{parse_deck, deck_to_text}
+use app.office.slides.slide.{Slide, SlideElement, SlideElementKind, SlideLayout, slide_layout_short_name}
+use app.office.slides.deck_format.{parse_deck, deck_to_text, deck_geometry_lossless}
 
 use std.spec.step
 
@@ -416,3 +416,62 @@ describe "Deck Format: @layout directive":
         expect(slides.len()).to_equal(3)  # oracle: 3 — named expected value from the requirement
         val serialized = deck_to_text(slides)
         expect(serialized).to_equal(src)
+
+describe "Deck Format: exact notes and empty slides":
+    """Speaker notes with line breaks or edge whitespace, and slides with no
+    title/body content, must survive a save/reload unchanged; geometry is
+    keyed to the slot the parser rebuilds, and an untitled slide is declared."""
+    # @manual_section: deck-notes-empty-slides
+
+    it "round-trips multi-line untrimmed notes and keeps an element-less slide":
+        # @req REQ-WP15-022
+        # oracle: identity — parse_deck(deck_to_text(d)) reproduces d's slide
+        # count, notes and elements exactly.
+        step("Build three slides: titled with multi-line notes, element-less, titled")
+        val s1 = Slide(id: "slide1", layout: SlideLayout.Blank, elements: parse_deck("One\nBody")[0].elements, notes: "  n1\nn2 \\ \"q\"\r\n\tend ", background: "#FFFFFF", transition: "")
+        val s2 = Slide(id: "slide2", layout: SlideLayout.Blank, elements: [], notes: "", background: "#FFFFFF", transition: "")
+        val s3 = Slide(id: "slide3", layout: SlideLayout.Blank, elements: parse_deck("Three")[0].elements, notes: "plain", background: "#FFFFFF", transition: "")
+        step("Serialize and reload the deck")
+        val back = parse_deck(deck_to_text([s1, s2, s3]))
+        # @capture(text): slide count and notes after reload
+        step("Verify three slides, exact notes, and an empty middle slide")
+        expect(back.len()).to_equal(3)  # oracle: 3 slides written
+        expect(back[0].notes).to_equal("  n1\nn2 \\ \"q\"\r\n\tend ")
+        expect(back[0].elements.len()).to_equal(2)  # oracle: title + one body, no notes box
+        expect(back[1].elements.len()).to_equal(0)  # oracle: element-less slide stays empty
+        expect(back[2].notes).to_equal("plain")
+
+    it "still reads a legacy plain @notes: line and skips a markerless empty section":
+        # @req REQ-WP15-023
+        # oracle: backward compatibility — older files load unchanged.
+        step("Parse an old-format deck with a trailing separator")
+        val back = parse_deck("T\n@notes:  old note  \n---\n")
+        expect(back.len()).to_equal(1)  # oracle: the empty trailing section is not a slide
+        expect(back[0].notes).to_equal("old note")
+
+    it "keys a moved box after an unmatched multi-line box to its rebuilt slot":
+        # @req REQ-WP15-024
+        # oracle: lines T, a, b, a rebuild as [title, a, b, a]; the moved "a"
+        # is the 4th element (slot 3), never the "a" split out of "a\nb".
+        step("Build title, multi-line box a-newline-b, and a moved box a")
+        val t = SlideElement(id: "title", kind: SlideElementKind.TextBox(content: "T"), x: 60, y: 60, width: 840, height: 120)
+        val ml = SlideElement(id: "body1", kind: SlideElementKind.TextBox(content: "a\nb"), x: 60, y: 220, width: 840, height: 80)
+        val mv = SlideElement(id: "body2", kind: SlideElementKind.TextBox(content: "a"), x: 5, y: 6, width: 70, height: 80)
+        val s = Slide(id: "slide1", layout: SlideLayout.Blank, elements: [t, ml, mv], notes: "", background: "#FFFFFF", transition: "")
+        val back = parse_deck(deck_to_text([s]))
+        # @capture(text): reloaded elements and geometry
+        step("Verify the moved geometry lands on slot 3 and slot 1 keeps its default")
+        expect(back[0].elements.len()).to_equal(4)  # oracle: T, a, b, a
+        val e3 = back[0].elements[3]
+        val e1 = back[0].elements[1]
+        expect("{e3.x},{e3.y},{e3.width}").to_equal("5,6,70")
+        expect("{e1.x},{e1.y}").to_equal("60,220")
+
+    it "declares a slide without a title element as not lossless":
+        # @req REQ-WP15-025
+        # oracle: reload promotes the first body to id "title", so the
+        # element identity changes.
+        step("Build a slide holding only a body box")
+        val b = SlideElement(id: "body1", kind: SlideElementKind.TextBox(content: "x"), x: 60, y: 220, width: 840, height: 80)
+        val s = Slide(id: "slide1", layout: SlideLayout.Blank, elements: [b], notes: "", background: "#FFFFFF", transition: "")
+        expect(deck_geometry_lossless(s)).to_equal(false)

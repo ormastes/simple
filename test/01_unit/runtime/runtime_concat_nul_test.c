@@ -17,6 +17,8 @@ extern const uint8_t* rt_string_data(int64_t);
 extern int64_t rt_strcat_tagged(int64_t, int64_t);
 extern int64_t rt_value_nil(void);
 
+static int checks;
+
 static int check(const char* label, int64_t left, int64_t right,
                  const uint8_t* expected, size_t length) {
     int64_t result = rt_strcat_tagged(left, right);
@@ -28,6 +30,7 @@ static int check(const char* label, int64_t left, int64_t right,
                 label, (long long)actual_length, length);
         return 1;
     }
+    ++checks;
     return 0;
 }
 
@@ -57,6 +60,6 @@ int main(void) {
     failures += check("nil right", tagged, rt_value_nil(), with_nul, sizeof(with_nul));
     failures += check("null and low-value fallback", 0, 7, empty, 0);
     if (failures) return 1;
-    puts("RUNTIME_CONCAT_NUL_PASS checks=10");
+    printf("RUNTIME_CONCAT_NUL_PASS checks=%d\n", checks);
     return 0;
 }

@@ -1,0 +1,41 @@
+#!/bin/sh
+# Reproduce disk_image_builder_unbuildable_regression through LLVM codegen.
+# No linker, runtime archive or disk image is required.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+cd "$root"
+compiler=${SIMPLE_BIN:-bin/simple}
+case "$compiler" in
+    /*) ;;
+    *) compiler=$root/$compiler ;;
+esac
+if [ ! -x "$compiler" ]; then
+    echo "Set SIMPLE_BIN to an executable self-hosted compiler" >&2
+    exit 2
+fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# Keep the inventory bounded while compiling the actual builder and its
+# transitive encoding modules. Admission requires a committed checkout.
+for path in src/os/port/disk_image.spl src/lib/common/encoding/utf8.spl \
+        src/lib/common/encoding/utf16.spl src/lib/common/encoding/simd_text_ffi.spl \
+        src/lib/common/text/utf8_decode.spl; do
+    mkdir -p "$work/${path%/*}"
+    cp "$path" "$work/$path"
+done
+cp test/fixtures/compiler/disk_image_native_entry.spl "$work/main.spl"
+cd "$work"
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+git init -q
+git add src main.spl
+git -c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgSign=false commit -qm fixture
+SIMPLE_LIB="$work/src" "$compiler" native-build --backend llvm --emit-object \
+    --threads 1 --source src --entry-closure --entry main.spl --output probe.o
+"${NM:-nm}" -g probe.o >symbols
+for symbol in __simple_main os.port.disk_image.build os.port.disk_image._push_str8 os.port.disk_image._push_str11; do
+    if ! awk -v name="$symbol" '$2 == "T" && ($3 == name || $3 == "_" name) { found=1 } END { exit !found }' symbols; then
+        echo "FAIL missing native definition $symbol" >&2
+        exit 1
+    fi
+done
+echo "PASS disk image entry, builder and FAT string helpers emitted by LLVM"

@@ -40,6 +40,65 @@
 #include <wchar.h>
 #include <windows.h>
 
+/* Match the Git Bash /tmp mount before CRT or Win32 file operations.
+ * Input is length-delimited. Return 0 for a different mount, 1 for a
+ * complete rewrite, -1 on conversion or capacity failure. */
+static inline int rt_win_map_tmp(const char* path, size_t len, char* out, size_t cap) {
+    if (len < 4 || memcmp(path, "/tmp", 4) || (len > 4 && path[4] != '/')) return 0;
+    /* Narrow getenv uses the CRT code page, while the file adapters expect
+     * UTF-8. Read the Windows environment directly, including long paths. */
+    wchar_t local[260];
+    wchar_t* temp = local;
+    DWORD n = GetEnvironmentVariableW(L"TEMP", local, 260);
+    if (!n) return 0;
+    if (n >= 260) {
+        DWORD size = n; /* Required wide characters, including the terminator. */
+        temp = (wchar_t*)malloc((size_t)size * sizeof(wchar_t));
+        if (!temp) return -1;
+        n = GetEnvironmentVariableW(L"TEMP", temp, size);
+        if (!n || n >= size) {
+            free(temp);
+            return -1;
+        }
+    }
+    DWORD end = n;
+    while (end && (temp[end - 1] == L'/' || temp[end - 1] == L'\\')) --end;
+    if (!end) {
+        if (temp != local) free(temp);
+        return 0;
+    }
+    /* C: alone denotes the drive's current directory, not its root. */
+    if (len == 4 && end == 2 && temp[1] == L':' && n > end) temp[end++] = L'\\';
+    temp[end] = 0;
+    size_t tail = len - 4;
+    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, temp, -1, NULL, 0, NULL, NULL);
+    int ok = bytes > 0 && (size_t)bytes <= cap && tail <= cap - (size_t)bytes &&
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, temp, -1, out, bytes, NULL, NULL) == bytes;
+    if (temp != local) free(temp);
+    if (!ok) return -1;
+    size_t base = (size_t)bytes - 1;
+    memcpy(out + base, path + 4, tail);
+    out[base + tail] = '\0';
+    return 1;
+}
+
+/* Exclusive-create and copy/link callers validate nonempty, NUL-free
+ * input before requesting a private, NUL-terminated path. */
+static inline char* rt_win_dup_file_path(const char* path, size_t len) {
+    char mapped[4096];
+    int status = rt_win_map_tmp(path, len, mapped, sizeof(mapped));
+    if (status < 0) return NULL;
+    if (status > 0) {
+        path = mapped;
+        len = strlen(mapped);
+    }
+    char* owned = (char*)malloc(len + 1);
+    if (!owned) return NULL;
+    memcpy(owned, path, len);
+    owned[len] = '\0';
+    return owned;
+}
+
 static inline wchar_t* rt_win_long_path_widen(const char* path) {
     static const wchar_t sep = (wchar_t)92;
     int wide_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);

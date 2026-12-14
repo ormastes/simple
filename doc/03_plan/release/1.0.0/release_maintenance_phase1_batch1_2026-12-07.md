@@ -38,3 +38,34 @@ Handle high-priority identities first, then reviewed batches of exact document r
 
 - TODO 985: `push-bug-close-evidence` timed out at 300-second Windows push budget despite zero bug changes in the plan range. The guard runs 14 fixtures before each range scan; host CPU was 100%. Diagnose fixture cost and cache only with exact content binding; retain fail-closed checks and negative fixtures.
 - TODO 986: WSL `ubuntu-p2` is Linux x86-64, Clang 18.1.3, QEMU x86-64 and AArch64 8.2.2. A native Clang ELF executable ran successfully using a workspace `TMPDIR`; actual `/tmp` write failed and root mount reported `emergency_ro`. Do not qualify the Simple release or start guest build matrices until filesystem health and source-matched admitted compiler are proven. Keep platform TODOs 958–962 blocked until their individual prerequisites pass.
+
+## TODO #985 — Windows implicit fixture-cost repair (2026-12-11)
+
+Candidate base: `ec760a98cc3b3754350c59cb7f73d9d84d6ca2ea`. Independent
+Astra review accepted the final guard source (SHA-256
+`0d409b97ac59cf213cdf39e337f89dbb07573cf7839952062896b9212d89c733`).
+The actual range scanner and all original 14 fixture expectations remain
+unchanged. The fixture harness alone uses isolated Git configuration,
+attributes, object storage and tar environment; inherited Git variables are
+cleared only in that subprocess. The content key independently verifies
+every dependency/tool read; cache failure or disabled caching runs fixtures.
+Explicit --selftest still executes the full fixture harness. A positive marker
+can only cache the fixture run, not a real revision-range verdict.
+
+Windows X64 loaded-host evidence using Git Bash, dedicated initially absent
+marker directory, actual tracker candidate range
+`8ac7f4678e47..0490734485a0`:
+
+| Control | Observed result |
+|---|---|
+| Cold implicit fixture + range (2400 s cap) | 14 original controls passed; genuine marker created; actual range PASS, exit 0, 1848.923 s |
+| Warm actual range (900 s cap) | Exact-content/toolchain marker hit; actual range PASS, exit 0, 314.946 s |
+| Warm invalid revision range (120 s cap) | Marker hit, then ERROR resolving range, exit 2 as expected |
+
+Observed warm elapsed time was about 17% of the cold sample; these are
+loaded-host observations, not controlled comparative performance claims.
+The original unmodified push reached 922.839 s and was killed by its
+900-second budget; that verdict remains UNKNOWN, not retroactively green.
+No marker was fabricated or copied; the actual range is always evaluated.
+No release product qualification is claimed. Keep the tracker transition
+pending until the repair integrates, and retain the original guards.

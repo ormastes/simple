@@ -1,5 +1,7 @@
 # JIT Method-Dispatch Worklist — remaining gaps after 2026-07-29 sweeps
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Closed as fix target 2026-11-25 (release/1.0.0, worktree wt-p3-baf) — SUPERSEDED per the 2026-11-11 section below
 
 The "Open 2026-09-16 — needs owner triage" banner under the title was a stale

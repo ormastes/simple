@@ -3,6 +3,7 @@ use compiler.frontend.core._AstExpr.nodes.{asm_arm_owner_abi, asm_arm_owner_arch
 use compiler.frontend.parser_types_expr.{Expr, ExprKind, Interpolation}
 use compiler.frontend.parser_types_utils.{parse_float_literal}
 use compiler.frontend.core.ast_expr.{expr_get_call_type_args}
+use compiler.common.suffix_registry.{SuffixRegistry, CheckedSuffixLookupResult, validate_checked_text_literal}
 use compiler.core.unit_scope.{unit_suffix_scope_error}
 use compiler.core.ast_stmt.{STMT_USE_IMPORT}
 # Flat AST Bridge: flat expr/stmt/type/decl conversion helpers.
@@ -18,7 +19,9 @@ use compiler.core.parser.{parser_error, parser_error_at, parser_parse_type, pars
 use compiler.core.parser_expr.{expr_is_arrow_update}
 use compiler.frontend.core.lexer.{lex_init_with_path, lex_source_byte_offset, lex_source_char_offset, lexer_state_take,
     lexer_state_install}
-use compiler.core.tokens.{TOK_EOF}
+use compiler.core.tokens.{TOK_EOF, TOK_IDENT, TOK_LT, TOK_LT_GENERIC, TOK_GT, TOK_ASSIGN, TOK_COMMA}
+use compiler.core.parser.{par_text_get, parser_tok_save, parser_tok_restore}
+use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_rollback}
 use compiler.core.parser_decls.{parse_module_body, parser_unsafe_annotation_present, parser_unsafe_annotation_caps, parser_unsafe_annotation_reason}
 use compiler.frontend.core.string_interpolation_expand.{
     parse_interpolation_fragment, parse_interpolation_fragment_at, parse_interpolation_fragment_formatted_at, interpolation_region_debug_flags, interpolation_literalize_region, interpolation_note_malformed_region,
@@ -26,6 +29,7 @@ use compiler.frontend.core.string_interpolation_expand.{
 }
 use compiler.core.ast.*
 use compiler.core.ast.{decl_get_body, decl_get_field_bits, decl_get_field_defaults, decl_get_field_types, decl_get_fields}
+use compiler.core.ast.{TYPE_PARAM_CONST_MARKER}
 use compiler.core.ast.{decl_get_imports, decl_get_is_comptime, decl_get_is_lazy, decl_get_name, decl_get_param_names}
 use compiler.core.ast.{decl_get_is_async, decl_get_is_gpu_kernel, decl_get_rt_hal_flags, decl_get_asm_placement}
 use compiler.core.ast.{decl_get_param_types, decl_get_ret_type, decl_get_visibility_text, module_decl_at, module_decl_count_get}
@@ -60,7 +64,7 @@ use compiler.frontend.parser_types_expr.*
 use compiler.frontend.parser_types_expr.{ComprehensionClause, ComprehensionKind, GpuLaunchConfig}
 use compiler.blocks.value.{BlockValue}
 use std.nogc_sync_mut.io.process_ops.{eprint}
-use std.nogc_sync_mut.io_runtime.{env_get_nullable}
+use std.nogc_async_mut.io.env_ops.{env_get_nullable}
 
 # Iteration 17 probe plumbing (UNGATED, Trap D): trace ExprKind discs at
 # construction time to find where the stage4 flat-bridge Expr goes bad.
@@ -1490,12 +1494,47 @@ pub fn convert_flat_expr(idx: i64) -> Expr:
         # equivalent `<lit> as <suffix>` cast, which the pipeline handles.
         if expr_get_extra(idx) == 2:
             val string_suffix = expr_get_float(idx)
-            val string_value = Expr(kind: ExprKind.StringLit(expr_get_str(idx), None), span: span)
+            val decoded_str = expr_get_str(idx)
+            val string_value = Expr(kind: ExprKind.StringLit(decoded_str, None), span: span)
             if string_suffix == "path":
                 val path_type = Expr(kind: ExprKind.Ident("LazyPathTemplate"), span: span)
                 val path_ctor = Expr(kind: ExprKind.Field(path_type, "new"), span: span)
                 val path_arg = CallArg(has_name: false, name: "", value: string_value, span: span)
                 return Expr(kind: ExprKind.Call(path_ctor, [path_arg]), span: span)
+            val checked_reg = SuffixRegistry.with_checked_text_pilots()
+            match checked_reg.resolve_checked_visible(string_suffix, "text", module_get_path()):
+                case Resolved(entry):
+                    val check_res = validate_checked_text_literal(entry.validator_id, decoded_str, "posix")
+                    if not check_res.ok:
+                        parser_error_at(span.line, span.col, "{check_res.code}: _{string_suffix} {check_res.reason} (expected {check_res.expected}) at bytes {check_res.byte_start}..{check_res.byte_end}")
+                        return string_value
+                    if check_res.kind == "Path":
+                        val p_ctor = Expr(kind: ExprKind.Ident("Path"), span: span)
+                        val p_arg = CallArg(has_name: false, name: "path", value: Expr(kind: ExprKind.StringLit(check_res.normalized_text, None), span: span), span: span)
+                        return Expr(kind: ExprKind.Call(p_ctor, [p_arg]), span: span)
+                    var oct_exprs: [Expr] = []
+                    for oct in check_res.octets:
+                        oct_exprs.push(Expr(kind: ExprKind.Cast(Expr(kind: ExprKind.IntLit(oct), span: span), Type(kind: TypeKind.Named("u8", []), span: span)), span: span))
+                    val arr_expr = Expr(kind: ExprKind.ArrayLit(oct_exprs), span: span)
+                    if check_res.kind == "IpAddrV4":
+                        val v4 = Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("Ipv4Addr"), span: span), [CallArg(has_name: true, name: "octets", value: arr_expr, span: span)]), span: span)
+                        return Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Field(Expr(kind: ExprKind.Ident("IpAddr"), span: span), "V4"), span: span), [CallArg(has_name: false, name: "", value: v4, span: span)]), span: span)
+                    if check_res.kind == "IpAddrV6":
+                        val v6 = Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("Ipv6Addr"), span: span), [CallArg(has_name: true, name: "octets", value: arr_expr, span: span)]), span: span)
+                        return Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Field(Expr(kind: ExprKind.Ident("IpAddr"), span: span), "V6"), span: span), [CallArg(has_name: false, name: "", value: v6, span: span)]), span: span)
+                    if check_res.kind == "Ipv4Addr":
+                        return Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("Ipv4Addr"), span: span), [CallArg(has_name: true, name: "octets", value: arr_expr, span: span)]), span: span)
+                    if check_res.kind == "Ipv6Addr":
+                        return Expr(kind: ExprKind.Call(Expr(kind: ExprKind.Ident("Ipv6Addr"), span: span), [CallArg(has_name: true, name: "octets", value: arr_expr, span: span)]), span: span)
+                case Ambiguous(_, owners):
+                    var owner_names: [text] = []
+                    for o in owners:
+                        owner_names.push(o.module_path + "." + o.type_name)
+                    parser_error_at(span.line, span.col, "E_AMBIGUOUS_LITERAL_SUFFIX: ambiguous suffix '_{string_suffix}' across " + owner_names.join(", "))
+                    return string_value
+                case Unbound(_, _):
+                    parser_error_at(span.line, span.col, "E_UNKNOWN_LITERAL_SUFFIX: unbound checked text literal suffix '_{string_suffix}'")
+                    return string_value
             val string_type = Type(kind: TypeKind.Named(string_suffix, []), span: span)
             return Expr(kind: ExprKind.Cast(string_value, string_type), span: span)
         val suf_scope_err = unit_suffix_scope_error(expr_get_str(idx))
@@ -1798,6 +1837,14 @@ fn convert_flat_pattern(pat_eid: i64) -> Pattern:
                 if bare_variant == "__complete_region":
                     return Pattern(kind: PatternKind.CompleteRegion(region_binder), span: pspan)
                 return Pattern(kind: PatternKind.DynRegion(region_binder), span: pspan)
+            if bare_variant == "__mut_pattern":
+                var mut_binder = ""
+                for m_eid in expr_get_args(pat_eid):
+                    if expr_get_tag(m_eid) == EXPR_IDENT:
+                        mut_binder = expr_get_str(m_eid)
+                if mut_binder != "":
+                    return Pattern(kind: PatternKind.Binding(mut_binder, true), span: pspan)
+                return Pattern(kind: PatternKind.Wildcard, span: pspan)
             var bsub: [Pattern] = []
             for b_eid in expr_get_args(pat_eid):
                 if expr_get_tag(b_eid) == EXPR_IDENT:
@@ -2276,14 +2323,9 @@ fn convert_flat_stmt(idx: i64) -> Stmt:
         # instead of its payload -- `p.tag` read the enum header, and the
         # garbage propagated onward as a `T?`.
         #
-        # Carry value-or-nil evaluation as SEMANTICS. Stmt also retains the
-        # marker for HIR binding type selection; ordinary `val x = opt.?`
-        # must keep its Optional type rather than acquire the payload type:
-        # `ExistsCheck` ("`.?` -- value if present, nil if absent") is exactly
-        # `eval_option_binding_value`'s contract and is already lowered on every
-        # lane, so the desugared `x != nil` test stays correct for a boxed
-        # `None` too. Deliberately NOT a blanket unwrap at the MIR seam: there
-        # `if val v = e:` and a hand-written `if v != nil:` are indistinguishable.
+        # Both forms unwrap a present payload. Preserve the source spelling
+        # through HIR so only explicit .? filters empty collections and text.
+        # Ordinary val x = opt.? also keeps its Optional type.
         # See doc/08_tracking/bug/native_if_val_binds_option_handle_not_payload_2026-08-24.md
         val explicit_presence = match init_expr.kind:
             case ExprKind.ExistsCheck(_): true
@@ -2658,6 +2700,9 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
         error_binding: contract_error_binding,
         proof_uses: contract_proof_uses
     )
+    var extern_link_target = ""
+    var extern_seen = false
+    var bare_extern = false
     var fn_attributes: [Attribute] = []
     # Asm-embedding contract (design A.2): rebuild the placement attributes
     # the parser recorded as raw spellings ("naked|section(.text.boot)|align(16)|global").
@@ -2668,10 +2713,20 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
                 continue
             val paren = spelling.index_of("(")
             if paren < 0:
+                if spelling == "extern" and not extern_seen:
+                    extern_seen = true
+                    bare_extern = true
                 fn_attributes.push(Attribute(name: spelling, args: [], span: span))
                 continue
             val attr_name = spelling[0:paren]
             val raw_arg = spelling[paren + 1:spelling.len() - 1]
+            if attr_name == "extern":
+                # The FIRST `@extern` decides, as in the seed's
+                # `extern_attribute_link_target`.
+                if not extern_seen:
+                    extern_seen = true
+                    extern_link_target = flat_extern_link_target_v1(raw_arg)
+                continue
             if attr_name == "simd":
                 fn_attributes.push(flat_simd_attribute_v1(raw_arg, span))
             elif attr_name == "align":
@@ -2701,6 +2756,34 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
                         val value = Expr(kind: ExprKind.StringLit(piece[colon + 1:piece.len()], None), span: span)
                         export_args.push(Expr(kind: ExprKind.Assign(key, None, value), span: span))
                 fn_attributes.push(Attribute(name: attr_name, args: export_args, span: span))
+            elif attr_name == "target" or attr_name == "must" or attr_name == "prefer" or attr_name == "error_not" or attr_name == "warn_not" or attr_name == "plugin_meta" or attr_name == "metadata":
+                var tag_args: [Expr] = []
+                for piece in raw_arg.split(","):
+                    val cleaned = piece.trim()
+                    if cleaned != "":
+                        tag_args.push(Expr(kind: ExprKind.Ident(cleaned), span: span))
+                fn_attributes.push(Attribute(name: attr_name, args: tag_args, span: span))
+            elif attr_name == "layout":
+                # `@layout(phase="cold")` is recorded as `layout(phase=cold)`
+                # (quotes may survive); parse_function_attrs wants each kwarg
+                # as `Assign(Ident, StringLit)`.
+                var layout_args: [Expr] = []
+                for piece in raw_arg.split(","):
+                    val cleaned = piece.trim()
+                    var sep = cleaned.index_of("=")
+                    if sep < 0:
+                        sep = cleaned.index_of(":")
+                    if sep > 0:
+                        val key = cleaned.substring(0, sep).trim()
+                        var value = cleaned.substring(sep + 1, cleaned.byte_len()).trim()
+                        if value.byte_len() >= 2 and value.starts_with("\"") and value.ends_with("\""):
+                            value = value.substring(1, value.byte_len() - 1)
+                        layout_args.push(Expr(kind: ExprKind.Assign(Expr(kind: ExprKind.Ident(key), span: span), None,
+                            Expr(kind: ExprKind.StringLit(value, None), span: span)), span: span))
+                    elif cleaned != "":
+                        # Kept so parse_function_attrs can reject `@layout(cold)`.
+                        layout_args.push(Expr(kind: ExprKind.Ident(cleaned), span: span))
+                fn_attributes.push(Attribute(name: attr_name, args: layout_args, span: span))
             elif attr_name == "requires_ready":
                 var rr_args: [Expr] = []
                 for piece in raw_arg.split(","):
@@ -2767,6 +2850,15 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
             for clocked_name in clocked_names:
                 clocked_args.push(Expr(kind: ExprKind.Ident(clocked_name), span: span))
             fn_attributes.push(Attribute(name: "clocked", args: clocked_args, span: span))
+    # Todo 1138: a body-less `@extern("runtime", "rt_x") fn alias(...)` is an
+    # extern whose calls bind `rt_x` (the Rust seed rule, todo 1128). A bodied
+    # `@extern` keeps its body here. Body-less is the PARSED body (no `:` and
+    # no indented block), not the converted statements, which can be empty
+    # for a bodied declaration.
+    # A bare @extern binds the declared name. Only aliases need link metadata.
+    val is_extern_declaration = body_len == 0 and (bare_extern or extern_link_target != "")
+    if is_extern_declaration and extern_link_target != "":
+        fn_attributes.push(Attribute(name: "extern_link", args: [Expr(kind: ExprKind.StringLit(extern_link_target, None), span: span)], span: span))
     val converted: ParserFunction = parser_function_new(
         name,
         fn_type_params,
@@ -2782,7 +2874,7 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
         false,
         decl_get_is_comptime(idx),
         decl_get_is_gpu_kernel(idx) != 0,
-        false,
+        is_extern_declaration,
         fn_attributes,
         false,
         "",
@@ -2792,6 +2884,49 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
     if flat_bridge_bootstrap_enabled() and flat_bridge_trace_enabled():
         eprint("[flat-bridge] fn:done {name}")
     converted
+
+# Todo 1138: the link symbol a recorded `extern(...)` spelling names, or "".
+# The parser records string tokens unquoted (`extern(runtime,rt_x)`,
+# `extern(name:rt_x)`). Same rule as the Rust seed extern_attribute_link_target:
+# a leading ABI kind other than runtime/c/C is not a runtime binding; `name:`
+# wins, else the second positional argument after a runtime/c/C kind.
+fn flat_extern_link_target_v1(raw: text) -> text:
+    var pieces: [text] = []
+    for piece in raw.split(","):
+        var cleaned = piece.trim()
+        if cleaned.byte_len() >= 2:
+            val first_ch = cleaned.substring(0, 1)
+            val last_ch = cleaned.substring(cleaned.byte_len() - 1, cleaned.byte_len())
+            if first_ch == "\"" and last_ch == "\"":
+                cleaned = cleaned.substring(1, cleaned.byte_len() - 1)
+        pieces.push(cleaned)
+    if pieces.len() == 0:
+        return ""
+    val kind = if pieces[0].index_of(":") >= 0: "" else: pieces[0]
+    if kind != "" and kind != "runtime" and kind != "c" and kind != "C":
+        return ""
+    for piece in pieces:
+        if piece.starts_with("name:"):
+            return piece.substring(5, piece.byte_len()).trim()
+    if kind != "" and pieces.len() >= 2 and pieces[1].index_of(":") < 0:
+        return pieces[1]
+    ""
+
+# Todo 1138: `@extern("runtime", "rt_x") extern fn alias(...)` carries its link
+# symbol as an `extern_link` attribute, as the body-less `fn` form does.
+fn flat_extern_link_attributes_v1(idx: i64, span: Span) -> [Attribute]:
+    var out: [Attribute] = []
+    val placement = decl_get_asm_placement(idx)
+    if placement == "":
+        return out
+    for spelling in placement.split("|"):
+        if spelling.starts_with("extern(") and spelling.ends_with(")"):
+            val target = flat_extern_link_target_v1(spelling[7:spelling.len() - 1])
+            if target != "":
+                out.push(Attribute(name: "extern_link", args: [Expr(kind: ExprKind.StringLit(target, None), span: span)], span: span))
+            # First `@extern` decides, as in the seed.
+            return out
+    out
 
 # Decode modes in the same argument representation used by parse_function_attrs.
 fn flat_simd_attribute_v1(raw: text, span: Span) -> Attribute:
@@ -2811,7 +2946,7 @@ fn convert_decl_method_fn(idx: i64, target_name: text) -> ParserFunction:
     val method_mode = decl_get_is_async(idx)
     val prefix = target_name + "__"
     val method_name = if base.name.starts_with(prefix):
-        base.name.substring(prefix.len(), base.name.byte_len())
+        base.name.substring(prefix.byte_len(), base.name.byte_len())
     else:
         base.name
     parser_function_new(
@@ -2837,6 +2972,55 @@ fn convert_decl_method_fn(idx: i64, target_name: text) -> ParserFunction:
         base.span
     )
 
+fn bound_member_follows_v1() -> bool:
+    if par_kind_get() != TOK_IDENT: return false
+    val saved = lex_snapshot_save()
+    val (nums, txt) = parser_tok_save()
+    parser_advance()
+    val named = par_kind_get() == TOK_ASSIGN
+    lex_snapshot_rollback(saved)
+    parser_tok_restore(nums, txt)
+    named
+
+fn convert_equality_bound_v1(index: i64, span: Span) -> (Type, [ParserAssociatedBinding]):
+    var bindings: [ParserAssociatedBinding] = []
+    var positional: [Type] = []
+    val invalid = Type(kind: TypeKind.Error, span: span)
+    val owner = par_text_get()
+    if par_kind_get() != TOK_IDENT:
+        parser_error_at(span.line, span.col, "expected trait name before associated equality")
+        return (invalid, bindings)
+    parser_advance()
+    if par_kind_get() != TOK_LT and par_kind_get() != TOK_LT_GENERIC:
+        parser_error_at(span.line, span.col, "expected trait argument list")
+        return (invalid, bindings)
+    parser_advance()
+    while true:
+        val named = bound_member_follows_v1()
+        val member = par_text_get()
+        if named:
+            for prior in bindings:
+                if prior.member == member:
+                    parser_error_at(span.line, span.col, "duplicate associated type " + member)
+                    return (invalid, bindings)
+            parser_advance()
+            parser_advance()
+        if par_kind_get() == TOK_GT or par_kind_get() == TOK_EOF or par_kind_get() == TOK_COMMA or par_kind_get() == TOK_ASSIGN:
+            parser_error_at(span.line, span.col, "missing trait argument type")
+            return (invalid, bindings)
+        val target = convert_flat_type(parser_parse_type())
+        if named:
+            bindings.push(ParserAssociatedBinding(bound_index: index, member: member, target: target))
+        else:
+            positional.push(target)
+        if par_kind_get() != TOK_COMMA: break
+        parser_advance()
+    if par_kind_get() != TOK_GT or bindings.len() == 0:
+        parser_error_at(span.line, span.col, "invalid associated type equality")
+        return (invalid, bindings)
+    parser_advance()
+    (Type(kind: TypeKind.Named(owner, positional), span: span), bindings)
+
 fn convert_decl_function_type_params(idx: i64, span: Span) -> [ParserTypeParam]:
     val tp_names = decl_get_type_params(idx)
     val bound_rows = decl_get_type_param_constraints(idx)
@@ -2844,10 +3028,18 @@ fn convert_decl_function_type_params(idx: i64, span: Span) -> [ParserTypeParam]:
     var tpi = 0
     while tpi < tp_names.len():
         var bounds: [Type] = []
+        var associated_bindings: [ParserAssociatedBinding] = []
+        var const_type: text? = None
         var has_default = false
         var default_type = Type(kind: TypeKind.Infer, span: span)
         if tpi < bound_rows.len():
             for bound in bound_rows[tpi]:
+                # "#const:<type>" marks a const generic parameter. It is not a
+                # trait bound: carry its type text in const_type so HIR lowering
+                # can reject it instead of treating N as a type parameter.
+                if bound.starts_with(TYPE_PARAM_CONST_MARKER):
+                    const_type = Some(bound[TYPE_PARAM_CONST_MARKER.byte_len():])
+                    continue
                 # "=<type>" is the parser's default-type transport entry.
                 val is_default = bound.starts_with("=")
                 val type_text = if is_default: bound[1:] else: bound
@@ -2858,10 +3050,16 @@ fn convert_decl_function_type_params(idx: i64, span: Span) -> [ParserTypeParam]:
                 val module_lexer = lexer_state_take()
                 lex_init_with_path(type_text, "")
                 parser_advance()
-                val bound_tag = parser_parse_type()
+                var converted_bound = Type(kind: TypeKind.Error, span: span)
+                if not is_default and bound.contains("="):
+                    val (owner, bindings) = convert_equality_bound_v1(bounds.len(), span)
+                    converted_bound = owner
+                    for binding in bindings:
+                        associated_bindings.push(binding)
+                else:
+                    converted_bound = convert_flat_type(parser_parse_type())
                 if par_kind_get() != TOK_EOF:
                     parser_error_at(span.line, span.col, "invalid generic trait bound: " + type_text)
-                var converted_bound = convert_flat_type(bound_tag)
                 lexer_state_install(module_lexer)
                 converted_bound.span = span
                 if is_default:
@@ -2874,7 +3072,9 @@ fn convert_decl_function_type_params(idx: i64, span: Span) -> [ParserTypeParam]:
             bounds: bounds,
             has_default: has_default,
             default: default_type,
-            span: span
+            span: span,
+            const_type: const_type,
+            associated_bindings: associated_bindings
         ))
         tpi = tpi + 1
     fn_type_params
@@ -2937,7 +3137,7 @@ fn convert_decl_extern_fn(idx: i64) -> ParserFunction:
         false,
         false,
         true,
-        [],
+        flat_extern_link_attributes_v1(idx, span),
         false,
         "",
         contract_block_empty(),

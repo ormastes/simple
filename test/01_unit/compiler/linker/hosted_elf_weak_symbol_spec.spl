@@ -1,0 +1,129 @@
+# Hosted linkers must distinguish a clean scan from an unreadable table.
+use std.spec.*
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_write_bytes, file_delete, getpid}
+use compiler.backend.simpleos_native_guards.{simpleos_elf_weak_empty_names_v1}
+
+# ELF64 with four section headers, two symbol slots and a four-byte string
+# table. Symbol 1 names the weak function fn in section 1.
+fn weak_object() -> [u8]:
+    var data: [u8] = [127, 69, 76, 70, 2, 1, 1]
+    while data.len() < 373:
+        data.push(0)
+    data[16] = 1
+    data[18] = 62
+    data[20] = 1
+    data[40] = 64
+    data[52] = 64
+    data[58] = 64
+    data[60] = 4
+    data[132] = 1
+    data[136] = 6
+    data[152] = 116
+    data[153] = 1
+    data[160] = 1
+    data[196] = 2
+    data[216] = 64
+    data[217] = 1
+    data[224] = 48
+    data[232] = 3
+    data[236] = 1
+    data[248] = 24
+    data[260] = 3
+    data[280] = 112
+    data[281] = 1
+    data[288] = 4
+    data[344] = 1
+    data[348] = 34
+    data[350] = 1
+    data[369] = 102
+    data[370] = 110
+    data[372] = 195
+    data
+
+fn scan_fixture(data: [u8]) -> [text]?:
+    val path = get_temp_dir() + "/hosted-weak-{getpid()}.o"
+    expect(file_write_bytes(path, data)).to_equal(true)
+    val result = simpleos_elf_weak_empty_names_v1(path)
+    file_delete(path)
+    result
+
+# Some([]) is a successful clean scan. Written .? would discard the empty list.
+fn inspection_missing(data: [u8]) -> bool:
+    match scan_fixture(data):
+        case Some(_): false
+        case None: true
+
+describe "ELF weak function inspection":
+    it "reports only definitions with no body":
+        var data = weak_object()
+        expect(scan_fixture(data).unwrap()).to_equal(["fn"])
+        data[360] = 1
+        expect(scan_fixture(data).unwrap()).to_equal([])
+        data[360] = 0
+        data[350] = 0
+        expect(scan_fixture(data).unwrap()).to_equal([])
+
+    it "does not certify unreadable symbol or string tables as clean":
+        var data = weak_object()
+        data[232] = 4
+        expect(inspection_missing(data)).to_equal(true)
+        data[232] = 3
+        data[224] = 47
+        expect(inspection_missing(data)).to_equal(true)
+        data[224] = 48
+        data[288] = 10
+        expect(inspection_missing(data)).to_equal(true)
+        data[288] = 4
+        data[344] = 4
+        expect(inspection_missing(data)).to_equal(true)
+
+    it "requires a valid entry stride, string section and terminating NUL":
+        var data = weak_object()
+        data[248] = 8
+        expect(inspection_missing(data)).to_equal(true)
+        data[248] = 24
+        data[260] = 1
+        expect(inspection_missing(data)).to_equal(true)
+        data[260] = 3
+        data[371] = 120
+        expect(inspection_missing(data)).to_equal(true)
+
+describe "ELF section references":
+    it "rejects an ELF64 section header stride that disagrees with the layout":
+        var data = weak_object()
+        data[58] = 32
+        expect(inspection_missing(data)).to_equal(true)
+
+    it "rejects an ELF32 section header stride read at the class-specific offset":
+        # ELF32 header and one null section. e_shentsize must be 40.
+        var data: [u8] = [127, 69, 76, 70, 1, 1, 1]
+        while data.len() < 92:
+            data.push(0)
+        data[16] = 1
+        data[18] = 3
+        data[20] = 1
+        data[32] = 52
+        data[40] = 52
+        data[46] = 64
+        data[48] = 1
+        expect(inspection_missing(data)).to_equal(true)
+
+    it "rejects a section count without a section table offset":
+        var data = weak_object()
+        data[40] = 0
+        # Restrict the count to one so stray symbol bytes cannot trigger an unrelated rejection.
+        data[60] = 1
+        expect(inspection_missing(data)).to_equal(true)
+
+    it "rejects an ordinary section index past the last section":
+        var data = weak_object()
+        data[350] = 4
+        expect(inspection_missing(data)).to_equal(true)
+
+    it "keeps reporting weak absolute definitions outside the section index range":
+        var data = weak_object()
+        # SHN_ABS = 0xfff1
+        data[350] = 241
+        data[351] = 255
+        expect(scan_fixture(data).unwrap()).to_equal(["fn"])

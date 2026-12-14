@@ -116,7 +116,7 @@ describe "SCV Gateway v2 publish client CLI and TLS proxy policy":
 
         val routed = scv_gateway_command_v1(["publish", "--help"])
         expect(routed.exit_code).to_equal(0)
-        expect(routed.output).to_contain("prepare|reconcile|topic|landing-reconcile|commit")
+        expect(routed.output).to_contain("prepare|reconcile|topic|enqueue|landing-reconcile|commit")
 
         val commit_missing_head = scv_gateway_publish_client_command_v2([
             "commit", "--url", "http://127.0.0.1:24321", "--repository", "repo-42",
@@ -135,6 +135,35 @@ describe "SCV Gateway v2 publish client CLI and TLS proxy policy":
         ])
         expect(commit_with_oid.exit_code).to_equal(1)
         expect(commit_with_oid.output).to_contain("invalid_request")
+
+    it "routes host queue status and an idle tick without contacting a provider":
+        val tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+        val root = secure_temp_dir_raw(tmp, "gateway-queue-host-")
+        expect(dir_create(root + "/source", true)).to_equal(true)
+        expect(dir_create(root + "/scratch", true)).to_equal(true)
+        expect(dir_create(root + "/outbox", true)).to_equal(true)
+        val config = "version: 2\nrepository: repo-42\nlisten_host: 127.0.0.1\nlisten_port: 24321\n" +
+            "bearer_token_env: SCV_GATEWAY_TOKEN\ngithub_host: github.com\ngithub_owner: simple-org\n" +
+            "github_repository: simple-repo\ngithub_repository_id: \"4242\"\n" +
+            "remote: \"https://github.com/simple-org/simple-repo\"\n" +
+            "source_root: " + root + "/source\nscratch_parent: " + root + "/scratch\noutbox_root: " + root + "/outbox\n" +
+            "principal_id: scv-service\nbase_ref: refs/heads/main\nallow_prepare: true\nallow_reconcile: true\nallow_topic_publish: false\n"
+        val path = root + "/gateway.sdn"
+        expect(file_write_bytes(path, config.bytes())).to_equal(true)
+        val status = scv_gateway_command_v1(["publish", "queue-status", "--config", path])
+        expect(status.exit_code).to_equal(0)
+        expect(status.output).to_contain("oldest_pending_age_seconds")
+        val denied = scv_gateway_command_v1(["publish", "queue-tick", "--config", path, "--worker-id", "worker-a"])
+        expect(denied.exit_code).to_equal(1)
+        expect(denied.output).to_contain("gateway_queue_grant_denied")
+        expect(file_write_bytes(path, config.replace("allow_topic_publish: false", "allow_topic_publish: true").bytes())).to_equal(true)
+        val idle = scv_gateway_command_v1(["publish", "queue-tick", "--config", path, "--worker-id", "worker-a"])
+        expect(idle.exit_code).to_equal(0)
+        expect(idle.output).to_contain("idle")
+        expect(idle.output).to_contain("not_acceptance")
+        val invalid = scv_gateway_command_v1(["publish", "queue-tick", "--config", path, "--worker-id", "worker-a", "--lease-seconds", "3601"])
+        expect(invalid.exit_code).to_equal(1)
+        val _ = dir_remove_all(root)
 
     it "builds Git SHA-1 commit bytes and OID matching git write-tree and hash-object":
         val files = [

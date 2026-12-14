@@ -1,9 +1,18 @@
 # Pure mapping from the authoritative runner options into a trace snapshot.
 # @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
-use std.test_runner.test_runner_types.{TestExecutionMode, TestOptions, TestLevel}
+use app.test_runner.nogc_async_mut.test_runner_types.{TestExecutionMode, TestOptions, TestLevel}
+use app.test_runner_new.spec_timeout.{SpecTimeoutSecs, spec_timeout_from_source, spec_declared_exec_limit, spec_has_jit_entry}
+use std.spec.requires_feature.{spec_required_features}
+use std.nogc_sync_mut.test_runner.test_runner_files.{file_get_platform_tags}
+use std.common.crypto.sha256.{sha256_u8_hex}
 use std.common.traceability.execution_config.{TraceExecutionConfiguration}
 use std.common.traceability.execution_config_codec.{trace_execution_configuration_id}
 use std.common.traceability.envelope_types_v1.*
+
+pub struct TraceSpecSource:
+    path: text
+    content: text
+    source_sha256: text
 
 pub struct TraceExecutionConfigCapture:
     configuration: TraceExecutionConfiguration
@@ -17,23 +26,28 @@ fn _trace_mode_name(mode: TestExecutionMode) -> text:
         case TestExecutionMode.Compile: "compile"
         case TestExecutionMode.Composite(spec): "composite:" + spec
 
-fn _trace_cache_policy() -> text:
-    # Result-cache replay and discovery-cache behavior are not both bound by
-    # TestOptions. Preserve that uncertainty instead of inferring a default.
+fn _trace_cache_policy(options: TestOptions) -> text:
+    # no_cache bypasses discovery and requests a clean daemon run.
+    # Direct workers already run without result replay.
+    if options.no_cache: return "disabled"
     "unresolved"
 
-fn _trace_unresolved_fields(options: TestOptions) -> [text]:
-    var fields = [
-        "effective_timeout_per_file",
-        "slow_file_timeout_adjustment",
-        "spec_timeout_header_directive",
-        "worker_environment",
-        "feature_gate_disposition",
-        "effective_cache_policy"
-    ]
+fn _trace_unresolved_fields(options: TestOptions, fixed_timeout: bool, gate_unresolved: bool) -> [text]:
+    var fields: [text] = []
+    if not fixed_timeout:
+        fields.push("effective_timeout_per_file")
+        fields.push("slow_file_timeout_adjustment")
+        fields.push("spec_timeout_header_directive")
+    fields.push("worker_environment")
+    if gate_unresolved:
+        fields.push("feature_gate_disposition")
+    if not options.no_cache:
+        fields.push("effective_cache_policy")
     if options.native_backend == "":
         fields.push("native_backend_default_resolution")
-    if options.parallel and not options.sequential and options.max_workers <= 0:
+    # Even explicit requests can be capped by host max_threads at admission.
+    # Keep the requested count in the digest until the admitted count is bound.
+    if options.parallel and not options.sequential and options.max_workers != 1:
         fields.push("effective_worker_count")
     fields
 
@@ -44,6 +58,15 @@ fn _trace_unsupported_fields(options: TestOptions) -> [text]:
     if options.tag != "": fields.push("tag_filter")
     if options.level != TestLevel.All: fields.push("test_level_filter")
     if options.only_skipped: fields.push("only_skipped_filter")
+    # The worker can run a different executable, target or GC policy. Keep
+    # these overrides unsupported until the effective values are bound.
+    if options.compiler != "" or options.compiler_binary != "":
+        fields.push("worker_compiler")
+    if options.arch != "": fields.push("worker_architecture")
+    if options.gc_log: fields.push("gc_log")
+    if options.gc_off: fields.push("gc_off")
+    # A checkpoint can skip the entire inventory and supply prior results.
+    if options.resume: fields.push("checkpoint_resume")
     if options.safe_mode: fields.push("safe_mode")
     if options.fuzz_mode: fields.push("fuzz_mode")
     if options.chaos_mode: fields.push("chaos_mode")
@@ -60,30 +83,63 @@ pub fn capture_trace_execution_configuration(
     lane_id: text,
     shard_id: text,
     shard_index: i64,
-    shard_count: i64
+    shard_count: i64,
+    sources: [TraceSpecSource] = []
 ) -> Result<TraceExecutionConfigCapture, text>:
     if selected_paths.len() == 0:
         return Err("trace configuration capture requires selected paths")
+    # v1 has one timeout per shard. Never silently raise a shorter member's budget.
+    val fixed_timeout = sources.len() > 0
+    var gate_unresolved = sources.len() == 0
+    var unsupported = _trace_unsupported_fields(options)
+    var timeout = options.timeout
+    if fixed_timeout:
+        if sources.len() != selected_paths.len():
+            return Err("trace source count differs from selected paths")
+        if options.fuzz_mode or options.chaos_mode:
+            return Err("trace source timeout cannot bind fuzz or chaos budgets")
+        for i in 0..sources.len():
+            val snapshot = sources[i]
+            if snapshot.path != selected_paths[i]:
+                return Err("trace source path differs from selected path")
+            if snapshot.source_sha256 != "sha256:" + sha256_u8_hex(snapshot.content.to_bytes()):
+                return Err("trace source digest mismatch")
+            # Only a complete ungated shard is independent of host policy.
+            # Reuse the runner parsers without reading live files or the environment.
+            if not gate_unresolved:
+                if snapshot.content == "" or spec_required_features(snapshot.content).len() > 0:
+                    gate_unresolved = true
+                elif file_get_platform_tags(snapshot.content).len() > 0:
+                    gate_unresolved = true
+            # The v1 shard configuration cannot represent per-file worker overrides.
+            if not unsupported.contains("jit_spec_entry") and spec_has_jit_entry(snapshot.content):
+                unsupported.push("jit_spec_entry")
+            if not unsupported.contains("exec_limit") and spec_declared_exec_limit(snapshot.content).value > 0:
+                unsupported.push("exec_limit")
+            val effective = spec_timeout_from_source(snapshot.content, SpecTimeoutSecs(value: options.timeout))
+            if i > 0 and timeout != effective.value:
+                return Err("trace shard needs separate per-file timeouts")
+            timeout = effective.value
     val parallel = options.parallel and not options.sequential
     val workers = if parallel and options.max_workers > 0: options.max_workers else: if parallel: 0 else: 1
     val config = TraceExecutionConfiguration(
         execution_mode: _trace_mode_name(options.mode),
         backend: if options.native_backend == "": "default" else: options.native_backend,
         lane_id: lane_id,
-        timeout_secs: TraceTimeoutSecsV1(value: options.timeout),
-        timeout_binding: "per_file_unresolved",
+        timeout_secs: TraceTimeoutSecsV1(value: timeout),
+        timeout_binding: if fixed_timeout: "fixed" else: "per_file_unresolved",
         slow_policy: if options.only_slow: "only_slow" else: "include_slow",
         seed: TraceSeedV1(value: options.seed),
         seed_set: (if options.seed_set: TraceSeedStateV1.Set else: TraceSeedStateV1.Unset),
         fail_fast: (if options.fail_fast: TraceFailFastV1.FailFast else: TraceFailFastV1.Continue),
-        cache_policy: _trace_cache_policy(),
+        cache_policy: _trace_cache_policy(options),
         parallel: (if parallel: TraceParallelismV1.Parallel else: TraceParallelismV1.Serial),
         worker_count: TraceWorkerCountV1(value: workers),
         shard_id: shard_id,
         shard_index: TraceShardIndexV1(value: shard_index),
         shard_count: TraceShardCountV1(value: shard_count),
         shard_membership: selected_paths,
-        unresolved_fields: _trace_unresolved_fields(options),
-        unsupported_fields: _trace_unsupported_fields(options))
+        unresolved_fields: _trace_unresolved_fields(options, fixed_timeout, gate_unresolved),
+        unsupported_fields: unsupported)
     val config_id = trace_execution_configuration_id(config)?
     Ok(TraceExecutionConfigCapture(configuration: config, configuration_id: config_id))

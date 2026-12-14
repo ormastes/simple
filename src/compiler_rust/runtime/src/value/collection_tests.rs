@@ -150,6 +150,42 @@ fn with_simd_tier_override<T>(value: &str, test: impl FnOnce() -> T) -> T {
 // ============================================================================
 
 #[test]
+fn float_array_numeric_input_preserves_signedness_and_target_rounding() {
+    use super::rt_float_array_numeric_input;
+
+    let signed = RuntimeValue::from_int(i64::MIN);
+    let unsigned = RuntimeValue::from_u64(u64::MAX);
+    // Just above an f32 halfway point; first converting through f64 would
+    // lose the low bit and round to the other f32.
+    let midpoint_plus_one = (1_u64 << 62) + (1_u64 << 38) + 1;
+    let precise = RuntimeValue::from_u64(midpoint_plus_one);
+    assert_eq!(rt_float_array_numeric_input(signed, 64), i64::MIN as f64);
+    assert_eq!(rt_float_array_numeric_input(unsigned, 64), u64::MAX as f64);
+    assert_eq!(rt_float_array_numeric_input(precise, 32), f64::from(midpoint_plus_one as f32));
+}
+
+#[test]
+fn float_array_extend_preserves_erased_word_provenance_and_target_precision() {
+    use super::{rt_array_new_with_cap_f64, rt_float_array_extend, rt_typed_f64_at, rt_typed_words_i64_push};
+
+    let signed = rt_array_new(1);
+    assert!(rt_typed_words_i64_push(signed, i64::MIN));
+    let unsigned = rt_array_new_with_cap_u64(2);
+    let above_halfway = (1_u64 << 62) + (1_u64 << 38) + 1;
+    assert!(rt_typed_words_u64_push(unsigned, above_halfway as i64));
+    assert!(rt_typed_words_u64_push(unsigned, -1));
+    let packed = rt_array_new_with_cap_f64(1);
+    assert!(rt_float_array_extend(packed, signed, 64, 0));
+    assert_eq!(rt_typed_f64_at(packed, 0), i64::MIN as f64);
+    assert!(rt_float_array_extend(packed, packed, 64, 0));
+    assert_eq!(rt_typed_f64_at(packed, 1), i64::MIN as f64);
+    let boxed = rt_array_new(1);
+    assert!(rt_float_array_extend(boxed, unsigned, 32, 0));
+    assert_eq!(rt_typed_f64_at(boxed, 0), f64::from(above_halfway as f32));
+    assert_eq!(rt_typed_f64_at(boxed, 1), f64::from(u64::MAX as f32));
+}
+
+#[test]
 fn test_array_new() {
     let array = rt_array_new(10);
     assert!(array.is_heap());
@@ -1878,6 +1914,24 @@ fn test_text_find_respects_start_and_empty_needle() {
     assert_eq!(rt_text_find(haystack, empty, 5), 5);
     // Empty needle past the end returns len (min(start, len)).
     assert_eq!(rt_text_find(haystack, empty, 99), 20);
+}
+
+#[test]
+fn test_reverse_lookup_abi_dispatches_arrays_and_text() {
+    use super::{rt_array_new_with_cap_f64, rt_typed_f64_push};
+
+    let ints = rt_array_new(3);
+    let floats = rt_array_new_with_cap_f64(3);
+    for n in [1, 2, 1] {
+        assert!(rt_array_push(ints, RuntimeValue::from_int(n)));
+        assert!(rt_typed_f64_push(floats, n as f64 + 0.25));
+    }
+    assert_eq!(rt_string_rfind(ints, RuntimeValue::from_int(1)), 2);
+    assert_eq!(rt_string_rfind(ints, RuntimeValue::from_int(3)), -1);
+    assert_eq!(rt_string_rfind(floats, RuntimeValue::from_float(1.25)), 2);
+    assert_eq!(rt_string_rfind(floats, RuntimeValue::from_float(1.0)), -1);
+    let text = rt_string_new("雪雪".as_ptr(), 6);
+    assert_eq!(rt_string_rfind(text, rt_string_new("雪".as_ptr(), 3)), 3);
 }
 
 #[test]
@@ -5184,4 +5238,43 @@ fn rt_any_to_int_opt_text_is_option_and_numbers_convert() {
     assert!(super::rt_any_to_int_opt(bad).is_nil());
     assert_eq!(super::rt_any_to_int_opt(RuntimeValue::from_float(5.9)), RuntimeValue::from_int(5));
     assert_eq!(super::rt_any_to_int_opt(RuntimeValue::from_int(-7)), RuntimeValue::from_int(-7));
+}
+
+#[test]
+fn object_unscoped_answers_the_creation_owner() {
+    // The release decision follows the specific scope that created the value.
+    extern "C" {
+        fn rt_alloc(size: i64) -> *mut u8;
+        fn rt_free(ptr: *mut u8);
+    }
+    let raw = |p: *mut u8| RuntimeValue((p as u64) | 1);
+    let free_block = unsafe { rt_alloc(16) };
+    assert_eq!(super::rt_object_unscoped(raw(free_block)), 1);
+    assert!(super::rt_transient_array_scope_begin());
+    let scoped_block = unsafe { rt_alloc(16) };
+    let scoped_array = super::rt_array_new(1);
+    let token = -super::rt_transient_array_scope_identity_v1();
+    assert!(token < 0);
+    assert_eq!(super::rt_object_unscoped(raw(scoped_block)), token);
+    assert_eq!(super::rt_object_unscoped(scoped_array), token);
+    assert_eq!(super::rt_object_release_ok(token), 1);
+    // Made before the scope began: still unowned while it is live.
+    assert_eq!(super::rt_object_unscoped(raw(free_block)), 1);
+    assert!(super::rt_transient_array_scope_pause());
+    let paused_block = unsafe { rt_alloc(16) };
+    assert_eq!(super::rt_object_unscoped(raw(paused_block)), 1);
+    assert_eq!(super::rt_object_release_ok(token), 1);
+    assert!(super::rt_transient_array_scope_end());
+    assert_eq!(super::rt_object_release_ok(token), 0);
+    assert!(super::rt_transient_array_scope_begin());
+    assert_eq!(super::rt_object_release_ok(token), 0);
+    assert!(super::rt_transient_array_scope_end());
+    assert_eq!(super::rt_object_release_ok(1), 1);
+    assert_eq!(super::rt_object_release_ok(0), 0);
+    assert_eq!(super::rt_object_unscoped(RuntimeValue::from_int(3)), 0);
+    assert_eq!(super::rt_object_unscoped(RuntimeValue::NIL), 0);
+    unsafe {
+        rt_free(paused_block);
+        rt_free(free_block);
+    }
 }

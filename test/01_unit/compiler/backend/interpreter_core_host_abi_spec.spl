@@ -8,6 +8,7 @@
 use std.spec.{describe, it, expect, fail, step}
 use compiler.backend.backend_types.{Value, BackendError}
 use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use std.io.{file_read}
 
 fn core_abi_error(result: Result<Value, BackendError>?) -> text:
     match result:
@@ -56,6 +57,21 @@ describe "Interpreter core host externs (spl_thread_current_id, rt_string_len, r
     it "raises a type error for a non-text rt_stderr_write argument":
         val r = interpreter_run_abi("rt_stderr_write", "lib.nogc_sync_mut.log", true, [Value.Int(1)], [])
         expect(core_abi_error(r)).to_contain("must be text")
+
+    it "refuses stdin reads with arguments":
+        expect(core_abi_error(interpreter_run_abi("stdin_read_char", "app.spipe_mcp.main", true, [Value.Int(1)], []))).to_contain("no arguments")
+        expect(core_abi_error(interpreter_run_abi("rt_stdin_read_byte", "lib.nogc_sync_mut.sffi.diag", true, [Value.Int(1)], []))).to_contain("no arguments")
+
+    it "preserves the native one-byte stdin_read_char ABI for Content-Length framing":
+        # PR #16286 initially assembled a whole UTF-8 scalar. SPipe and other
+        # transports call stdin_read_char once per declared body byte, so that
+        # read-ahead consumes the next frame for every multibyte payload.
+        val abi_source = file_read("src/compiler/70.backend/backend/interpreter_run_abi.spl")
+        val diag_source = file_read("src/lib/nogc_sync_mut/sffi/diag.spl")
+        expect(abi_source).to_contain("Value.String(diag_stdin_read_char())")
+        expect(abi_source.contains("fn interpreter_stdin_read_char()")).to_equal(false)
+        expect(diag_source).to_contain("extern fn stdin_read_char() -> text")
+        expect(diag_source).to_contain("pub fn stdin_read_char_raw() -> text")
 
 # pipe.spl declares `rt_stderr_write(data: [u8])` (Stderr.write / write_all);
 # stderr_ops declares it with text. Both shapes reach the same arm.

@@ -131,6 +131,18 @@ SPL_VK_EXPORT int64_t rt_vulkan_last_present_copy_bytes(int64_t sc);
 SPL_VK_EXPORT int64_t rt_vulkan_last_present_copy_rects(int64_t sc);
 SPL_VK_EXPORT int64_t rt_vulkan_destroy_swapchain(int64_t sc);
 
+/* Timestamp query pool extension (provider-owned VkQueryPool ABI) */
+SPL_VK_EXPORT int64_t spl_vk_timestamp_queries_supported(void);
+SPL_VK_EXPORT int64_t spl_vk_timestamp_valid_bits(void);
+SPL_VK_EXPORT int64_t spl_vk_timestamp_period_fs(void);
+SPL_VK_EXPORT int64_t spl_vk_create_timestamp_pool(int64_t query_count);
+SPL_VK_EXPORT int64_t spl_vk_destroy_timestamp_pool(int64_t pool_handle);
+SPL_VK_EXPORT int64_t spl_vk_cmd_reset_timestamp_pool(
+    int64_t cmd_handle, int64_t pool_handle, int64_t first_query, int64_t query_count);
+SPL_VK_EXPORT int64_t spl_vk_cmd_write_timestamp(
+    int64_t cmd_handle, int64_t stage_is_bottom, int64_t pool_handle, int64_t query_index);
+SPL_VK_EXPORT int64_t spl_vk_read_timestamp_tick(int64_t pool_handle, int64_t query_index);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,0 +1,897 @@
+# JavaScript RegExp — backtracking regex engine with capture groups,
+# lookahead/lookbehind, backreferences, hex/unicode escapes, and flags.
+# Supports: . \d \D \w \W \s \S \b \B \n \t \r \f \v \0 \xHH \uHHHH \u{H+}
+#           \1..\9 backreferences, [abc] [a-z] [^abc] * + ? {n} {n,} {n,m}
+#           lazy quantifiers (*? +? ?? {n,m}?), ^ $ | (...) (?:...) (?<n>...)
+#           (?=...) (?!...) (?<=...) (?<!...)
+# Flags: g (global), i (case-insensitive), m (multiline), s (dotAll),
+#        y (sticky), u (unicode)
+
+use std.common.encoding.utf8.{char_from_codepoint}
+
+fn _text_codepoint(ch: text) -> i64:
+    val b = ch.byte_len()
+    if b == 0:
+        return -1
+    val b0 = ch.byte_at(0)
+    if b == 1:
+        return b0
+    if b == 2:
+        return ((b0 & 0x1F) << 6) | (ch.byte_at(1) & 0x3F)
+    if b == 3:
+        return ((b0 & 0x0F) << 12) | ((ch.byte_at(1) & 0x3F) << 6) | (ch.byte_at(2) & 0x3F)
+    ((b0 & 0x07) << 18) | ((ch.byte_at(1) & 0x3F) << 12) | ((ch.byte_at(2) & 0x3F) << 6) | (ch.byte_at(3) & 0x3F)
+
+fn _split_chars_and_cps(s: text, out_chars: [text], out_cps: [i64]):
+    val n = s.len()
+    var i = 0
+    while i < n:
+        val ch = s[i]
+        out_chars.push(ch)
+        out_cps.push(_text_codepoint(ch))
+        i = i + 1
+
+fn _slice_chars(chars: [text], start: i64, end_idx: i64) -> text:
+    var out = ""
+    var i = start
+    val n = chars.len()
+    while i < end_idx and i < n:
+        out = out + chars[i]
+        i = i + 1
+    out
+
+fn _hex_val(ch: text) -> i64:
+    if ch.byte_len() != 1:
+        return -1
+    val b = ch.byte_at(0)
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 65 and b <= 70:
+        return b - 55
+    if b >= 97 and b <= 102:
+        return b - 87
+    -1
+
+# ── RegExp types ───────────────────────────────────────────────────────
+
+class RegExpObj:
+    source: text
+    flags: text
+    global: bool
+    ignore_case: bool
+    multiline: bool
+    dot_all: bool
+    sticky: bool
+    unicode: bool
+    last_index: i64
+
+    static fn create(source: text, flags: text) -> RegExpObj:
+        var g = false
+        var ic = false
+        var ml = false
+        var da = false
+        var st = false
+        var uc = false
+        for ch in flags:
+            if ch == "g": g = true
+            if ch == "i": ic = true
+            if ch == "m": ml = true
+            if ch == "s": da = true
+            if ch == "y": st = true
+            if ch == "u": uc = true
+        RegExpObj(
+            source: source,
+            flags: flags,
+            global: g,
+            ignore_case: ic,
+            multiline: ml,
+            dot_all: da,
+            sticky: st,
+            unicode: uc,
+            last_index: 0
+        )
+
+class MatchResult:
+    matched: bool
+    value: text
+    index: i64
+    groups: [text]
+    group_set: [bool]
+
+    static fn no_match() -> MatchResult:
+        MatchResult(matched: false, value: "", index: -1, groups: [], group_set: [])
+
+    static fn found_with_groups(value: text, index: i64, groups: [text], group_set: [bool]) -> MatchResult:
+        MatchResult(matched: true, value: value, index: index, groups: groups, group_set: group_set)
+
+# ── Public API ─────────────────────────────────────────────────────────
+
+fn regexp_test(re: RegExpObj, input: text) -> bool:
+    """RegExp.prototype.test — returns true if pattern matches."""
+    val result = regexp_exec(re, input)
+    result.matched
+
+fn regexp_exec(re: RegExpObj, input: text) -> MatchResult:
+    """RegExp.prototype.exec — first match at or after `last_index` (global/sticky) or 0."""
+    var start = 0
+    if re.global or re.sticky:
+        start = re.last_index
+    val prog = rx_compile(re.source, re.ignore_case, re.multiline, re.dot_all, re.sticky)
+    rx_search(prog, input, start)
+
+fn regexp_exec_from(re: RegExpObj, input: text, start: i64) -> MatchResult:
+    """Match starting at `start` regardless of global/sticky flags (for String.split/match/replace)."""
+    val prog = rx_compile(re.source, re.ignore_case, re.multiline, re.dot_all, re.sticky)
+    rx_search(prog, input, start)
+
+fn string_match(input: text, pattern: text, flags: text) -> [text]:
+    """String.prototype.match — all match texts (g) or first match plus its groups."""
+    val re = RegExpObj.create(pattern, flags)
+    val prog = rx_compile(re.source, re.ignore_case, re.multiline, re.dot_all, re.sticky)
+    var chars: [text] = []
+    var cps: [i64] = []
+    _split_chars_and_cps(input, chars, cps)
+    var results: [text] = []
+    if re.global:
+        var i = 0
+        while i <= chars.len():
+            val m = rx_search_pre(prog, chars, cps, i)
+            if not m.matched:
+                break
+            results.push(m.value)
+            i = m.index + (if m.value.len() == 0: 1 else: m.value.len())
+        return results
+    val m = rx_search_pre(prog, chars, cps, 0)
+    if m.matched:
+        results.push(m.value)
+        for g in m.groups:
+            results.push(g)
+    results
+
+fn string_replace(input: text, pattern: text, replacement: text, flags: text) -> text:
+    """String.prototype.replace with regex pattern (literal replacement text)."""
+    val re = RegExpObj.create(pattern, flags)
+    val prog = rx_compile(re.source, re.ignore_case, re.multiline, re.dot_all, re.sticky)
+    var chars: [text] = []
+    var cps: [i64] = []
+    _split_chars_and_cps(input, chars, cps)
+    var result = ""
+    var last = 0
+    var pos = 0
+    val n = chars.len()
+    while pos <= n:
+        val m = rx_search_pre(prog, chars, cps, pos)
+        if not m.matched:
+            break
+        result = result + _slice_chars(chars, last, m.index) + replacement
+        last = m.index + m.value.len()
+        if not re.global:
+            break
+        pos = if m.value.len() == 0: last + 1 else: last
+    result + _slice_chars(chars, last, n)
+
+fn string_split_regex(input: text, pattern: text) -> [text]:
+    """String.prototype.split with regex pattern."""
+    val prog = rx_compile(pattern, false, false, false, false)
+    var chars: [text] = []
+    var cps: [i64] = []
+    _split_chars_and_cps(input, chars, cps)
+    var results: [text] = []
+    var last = 0
+    var pos = 0
+    val n = chars.len()
+    while pos < n:
+        val m = rx_search_pre(prog, chars, cps, pos)
+        if not m.matched:
+            break
+        if m.value.len() == 0:
+            pos = m.index + 1
+            continue
+        results.push(_slice_chars(chars, last, m.index))
+        last = m.index + m.value.len()
+        pos = last
+    results.push(_slice_chars(chars, last, n))
+    results
+
+# ── Compiled program ───────────────────────────────────────────────────
+
+val RX_CHAR: i64 = 0
+val RX_ANY: i64 = 1
+val RX_CLASS: i64 = 2
+val RX_BOL: i64 = 3
+val RX_EOL: i64 = 4
+val RX_GROUP: i64 = 5
+val RX_ESCAPE: i64 = 6
+val RX_WORDB: i64 = 7
+val RX_LOOKAHEAD: i64 = 8
+val RX_LOOKBEHIND: i64 = 9
+val RX_BACKREF: i64 = 10
+val RX_MANY: i64 = 100000
+
+class RxNode:
+    kind: i64
+    ch: text          # RX_CHAR literal; RX_ESCAPE class letter (d/w/s/...); RX_WORDB "b"/"B"
+    cp: i64           # RX_CHAR code point
+    cls_lo: [i64]     # RX_CLASS codepoint range starts (-1 if shorthand escape)
+    cls_hi: [i64]     # RX_CLASS codepoint range ends
+    cls_esc: [text]   # RX_CLASS shorthand escape ("d"/"w"/"s"/...) or ""
+    negate: bool      # RX_CLASS / RX_LOOKAHEAD / RX_LOOKBEHIND
+    alts: [i64]       # RX_GROUP / RX_LOOKAHEAD / RX_LOOKBEHIND alternative sequence ids
+    cap: i64          # RX_GROUP capture index (0-based) or -1; RX_BACKREF 0-based group
+    min: i64
+    max: i64
+    greedy: bool
+
+class RxProgram:
+    nodes: [RxNode]
+    seqs: [[i64]]
+    root: i64
+    ncap: i64
+    ignore_case: bool
+    multiline: bool
+    dot_all: bool
+    sticky: bool
+
+class RxFrame:
+    kind: i64         # 0 = continue seq, 1 = after one repetition, 2 = group end, 3 = exact end_pos
+    seq: i64
+    idx: i64
+    node: i64
+    count: i64
+    start_pos: i64
+
+class RxOutcome:
+    ok: bool
+    end_pos: i64
+    caps: [i64]
+
+# ── Parser ─────────────────────────────────────────────────────────────
+
+class RxParser:
+    pchars: [text]
+    pcps: [i64]
+    pos: i64
+    nodes: [RxNode]
+    seqs: [[i64]]
+    ncap: i64
+
+    me peek() -> text:
+        if self.pos < self.pchars.len():
+            return self.pchars[self.pos]
+        ""
+
+    me peek_at(offset: i64) -> text:
+        val idx = self.pos + offset
+        if idx >= 0 and idx < self.pchars.len():
+            return self.pchars[idx]
+        ""
+
+    me add_node(node: RxNode) -> i64:
+        self.nodes.push(node)
+        self.nodes.len() - 1
+
+    me add_seq(seq: [i64]) -> i64:
+        self.seqs.push(seq)
+        self.seqs.len() - 1
+
+    me simple_node(kind: i64, ch: text, cp: i64) -> RxNode:
+        RxNode(
+            kind: kind, ch: ch, cp: cp,
+            cls_lo: [], cls_hi: [], cls_esc: [],
+            negate: false, alts: [], cap: -1, min: 1, max: 1, greedy: true
+        )
+
+    me parse_hex_n(count: i64) -> i64:
+        if self.pos + count > self.pchars.len():
+            return -1
+        var acc = 0
+        var i = 0
+        while i < count:
+            val d = _hex_val(self.pchars[self.pos + i])
+            if d < 0:
+                return -1
+            acc = (acc << 4) | d
+            i = i + 1
+        self.pos = self.pos + count
+        acc
+
+    me parse_braced_hex() -> i64:
+        if self.peek() != "{":
+            return -1
+        var j = self.pos + 1
+        var acc = 0
+        var digits = 0
+        while j < self.pchars.len() and self.pchars[j] != "}":
+            val d = _hex_val(self.pchars[j])
+            if d < 0:
+                return -1
+            acc = (acc << 4) | d
+            digits = digits + 1
+            j = j + 1
+        if digits > 0 and j < self.pchars.len() and self.pchars[j] == "}":
+            self.pos = j + 1
+            return acc
+        -1
+
+    me parse_escape_cp(in_class: bool) -> i64:
+        if self.pos >= self.pchars.len():
+            return -1
+        val e = self.pchars[self.pos]
+        self.pos = self.pos + 1
+        if e == "n": return 10
+        if e == "t": return 9
+        if e == "r": return 13
+        if e == "f": return 12
+        if e == "v": return 11
+        if e == "0": return 0
+        if e == "b" and in_class: return 8
+        if e == "c" and self.pos < self.pchars.len():
+            val c_cp = self.pcps[self.pos]
+            if (c_cp >= 65 and c_cp <= 90) or (c_cp >= 97 and c_cp <= 122):
+                self.pos = self.pos + 1
+                return c_cp & 31
+        if e == "x":
+            val xcp = self.parse_hex_n(2)
+            if xcp >= 0:
+                return xcp
+            return 120
+        if e == "u":
+            if self.peek() == "{":
+                val bcp = self.parse_braced_hex()
+                if bcp >= 0:
+                    return bcp
+            val ucp = self.parse_hex_n(4)
+            if ucp >= 0:
+                if not in_class and ucp >= 0xD800 and ucp <= 0xDBFF and self.peek() == "\\" and self.peek_at(1) == "u":
+                    val saved_pos = self.pos
+                    self.pos = self.pos + 2
+                    val low_cp = self.parse_hex_n(4)
+                    if low_cp >= 0xDC00 and low_cp <= 0xDFFF:
+                        return 0x10000 + ((ucp - 0xD800) << 10) + (low_cp - 0xDC00)
+                    self.pos = saved_pos
+                return ucp
+            return 117
+        _text_codepoint(e)
+
+    me parse_alternatives() -> [i64]:
+        var alts: [i64] = []
+        alts.push(self.parse_sequence())
+        while self.peek() == "|":
+            self.pos = self.pos + 1
+            alts.push(self.parse_sequence())
+        alts
+
+    me parse_sequence() -> i64:
+        var seq: [i64] = []
+        while self.pos < self.pchars.len():
+            val c = self.peek()
+            if c == "|" or c == ")":
+                break
+            val node = self.parse_quantifier(self.parse_atom())
+            seq.push(self.add_node(node))
+        self.add_seq(seq)
+
+    me parse_char_class() -> RxNode:
+        var negate = false
+        if self.peek() == "^":
+            negate = true
+            self.pos = self.pos + 1
+        var cls_lo: [i64] = []
+        var cls_hi: [i64] = []
+        var cls_esc: [text] = []
+        var first = true
+        while self.pos < self.pchars.len():
+            val c = self.peek()
+            if c == "]" and not first:
+                self.pos = self.pos + 1
+                break
+            first = false
+            var is_shorthand = false
+            var lo_cp = -1
+            var esc_name = ""
+            if c == "\\" and self.pos + 1 < self.pchars.len():
+                val nx = self.peek_at(1)
+                if nx == "d" or nx == "D" or nx == "w" or nx == "W" or nx == "s" or nx == "S":
+                    is_shorthand = true
+                    esc_name = nx
+                    self.pos = self.pos + 2
+                else:
+                    self.pos = self.pos + 1
+                    lo_cp = self.parse_escape_cp(true)
+            else:
+                lo_cp = self.pcps[self.pos]
+                self.pos = self.pos + 1
+            if is_shorthand:
+                cls_lo.push(-1)
+                cls_hi.push(-1)
+                cls_esc.push(esc_name)
+                continue
+            # Check for range `lo-hi` (only when '-' is not followed by ']')
+            if self.peek() == "-" and self.pos + 1 < self.pchars.len() and self.peek_at(1) != "]":
+                val dash_pos = self.pos
+                self.pos = self.pos + 1
+                var hi_shorthand = false
+                var hi_cp = -1
+                if self.peek() == "\\" and self.pos + 1 < self.pchars.len():
+                    val hnx = self.peek_at(1)
+                    if hnx == "d" or hnx == "D" or hnx == "w" or hnx == "W" or hnx == "s" or hnx == "S":
+                        hi_shorthand = true
+                    else:
+                        self.pos = self.pos + 1
+                        hi_cp = self.parse_escape_cp(true)
+                else:
+                    hi_cp = self.pcps[self.pos]
+                    self.pos = self.pos + 1
+                if not hi_shorthand and hi_cp >= 0:
+                    cls_lo.push(lo_cp)
+                    cls_hi.push(hi_cp)
+                    cls_esc.push("")
+                    continue
+                # Fallback: restore '-' as literal
+                self.pos = dash_pos
+            cls_lo.push(lo_cp)
+            cls_hi.push(lo_cp)
+            cls_esc.push("")
+        RxNode(
+            kind: RX_CLASS, ch: "", cp: -1,
+            cls_lo: cls_lo, cls_hi: cls_hi, cls_esc: cls_esc,
+            negate: negate, alts: [], cap: -1, min: 1, max: 1, greedy: true
+        )
+
+    me parse_atom() -> RxNode:
+        val c = self.peek()
+        self.pos = self.pos + 1
+        if c == "(":
+            if self.peek() == "?":
+                val p1 = self.peek_at(1)
+                if p1 == ":":
+                    self.pos = self.pos + 2
+                    val alts = self.parse_alternatives()
+                    if self.peek() == ")":
+                        self.pos = self.pos + 1
+                    return RxNode(kind: RX_GROUP, ch: "", cp: -1, cls_lo: [], cls_hi: [], cls_esc: [], negate: false, alts: alts, cap: -1, min: 1, max: 1, greedy: true)
+                if p1 == "=" or p1 == "!":
+                    val neg = p1 == "!"
+                    self.pos = self.pos + 2
+                    val alts = self.parse_alternatives()
+                    if self.peek() == ")":
+                        self.pos = self.pos + 1
+                    return RxNode(kind: RX_LOOKAHEAD, ch: "", cp: -1, cls_lo: [], cls_hi: [], cls_esc: [], negate: neg, alts: alts, cap: -1, min: 1, max: 1, greedy: true)
+                if p1 == "<":
+                    val p2 = self.peek_at(2)
+                    if p2 == "=" or p2 == "!":
+                        val neg = p2 == "!"
+                        self.pos = self.pos + 3
+                        val alts = self.parse_alternatives()
+                        if self.peek() == ")":
+                            self.pos = self.pos + 1
+                        return RxNode(kind: RX_LOOKBEHIND, ch: "", cp: -1, cls_lo: [], cls_hi: [], cls_esc: [], negate: neg, alts: alts, cap: -1, min: 1, max: 1, greedy: true)
+                    # Named capture group (?<name>...)
+                    var close_gt = self.pos + 2
+                    while close_gt < self.pchars.len() and self.pchars[close_gt] != ">":
+                        close_gt = close_gt + 1
+                    if close_gt < self.pchars.len():
+                        self.pos = close_gt + 1
+            val cap = self.ncap
+            self.ncap = self.ncap + 1
+            val alts = self.parse_alternatives()
+            if self.peek() == ")":
+                self.pos = self.pos + 1
+            return RxNode(kind: RX_GROUP, ch: "", cp: -1, cls_lo: [], cls_hi: [], cls_esc: [], negate: false, alts: alts, cap: cap, min: 1, max: 1, greedy: true)
+        if c == ".":
+            return self.simple_node(RX_ANY, "", -1)
+        if c == "^":
+            return self.simple_node(RX_BOL, "", -1)
+        if c == "$":
+            return self.simple_node(RX_EOL, "", -1)
+        if c == "[":
+            return self.parse_char_class()
+        if c == "\\":
+            if self.pos >= self.pchars.len():
+                return self.simple_node(RX_CHAR, "\\", 92)
+            val e = self.peek()
+            if e == "d" or e == "D" or e == "w" or e == "W" or e == "s" or e == "S":
+                self.pos = self.pos + 1
+                return self.simple_node(RX_ESCAPE, e, -1)
+            if e == "b" or e == "B":
+                self.pos = self.pos + 1
+                return self.simple_node(RX_WORDB, e, -1)
+            if e >= "1" and e <= "9":
+                var ref_num = 0
+                while self.pos < self.pchars.len() and _is_digit(self.peek()):
+                    ref_num = ref_num * 10 + _digit_value(self.peek())
+                    self.pos = self.pos + 1
+                var rnode = self.simple_node(RX_BACKREF, "", -1)
+                rnode.cap = ref_num - 1
+                return rnode
+            val cp = self.parse_escape_cp(false)
+            val uch = if cp >= 0 and (cp < 0xD800 or cp > 0xDFFF): char_from_codepoint(cp) else: ""
+            return self.simple_node(RX_CHAR, uch, cp)
+        self.simple_node(RX_CHAR, c, _text_codepoint(c))
+
+    me parse_quantifier(node: RxNode) -> RxNode:
+        val q = self.peek()
+        var min_rep = 1
+        var max_rep = 1
+        if q == "*":
+            min_rep = 0
+            max_rep = RX_MANY
+            self.pos = self.pos + 1
+        elif q == "+":
+            min_rep = 1
+            max_rep = RX_MANY
+            self.pos = self.pos + 1
+        elif q == "?":
+            min_rep = 0
+            max_rep = 1
+            self.pos = self.pos + 1
+        elif q == "{":
+            val close = self.find_brace_end()
+            if close < 0:
+                return node
+            var lo = ""
+            var hi = ""
+            var seen_comma = false
+            var bi = self.pos + 1
+            while bi < close:
+                val ch = self.pchars[bi]
+                if ch == ",":
+                    seen_comma = true
+                elif seen_comma:
+                    hi = hi + ch
+                else:
+                    lo = lo + ch
+                bi = bi + 1
+            if lo.len() == 0:
+                return node
+            min_rep = _parse_int(lo)
+            if not seen_comma:
+                max_rep = min_rep
+            elif hi.len() == 0:
+                max_rep = RX_MANY
+            else:
+                max_rep = _parse_int(hi)
+            self.pos = close + 1
+        else:
+            return node
+        var greedy = true
+        if self.peek() == "?":
+            greedy = false
+            self.pos = self.pos + 1
+        RxNode(
+            kind: node.kind, ch: node.ch, cp: node.cp,
+            cls_lo: node.cls_lo, cls_hi: node.cls_hi, cls_esc: node.cls_esc,
+            negate: node.negate, alts: node.alts, cap: node.cap,
+            min: min_rep, max: max_rep, greedy: greedy
+        )
+
+    me find_brace_end() -> i64:
+        var i = self.pos + 1
+        var digits = 0
+        while i < self.pchars.len():
+            val ch = self.pchars[i]
+            if ch == "}":
+                return if digits > 0: i else: -1
+            if _is_digit(ch):
+                digits = digits + 1
+            elif ch != ",":
+                return -1
+            i = i + 1
+        -1
+
+fn _digit_value(ch: text) -> i64:
+    if ch.byte_len() != 1:
+        return 0
+    val b = ch.byte_at(0)
+    if b >= 48 and b <= 57:
+        return b - 48
+    0
+
+fn _parse_int(s: text) -> i64:
+    var n = 0
+    for ch in s:
+        if _is_digit(ch):
+            n = n * 10 + _digit_value(ch)
+    n
+
+fn rx_compile(source: text, ignore_case: bool, multiline: bool, dot_all: bool = false, sticky: bool = false) -> RxProgram:
+    var pchars: [text] = []
+    var pcps: [i64] = []
+    _split_chars_and_cps(source, pchars, pcps)
+    var parser = RxParser(pchars: pchars, pcps: pcps, pos: 0, nodes: [], seqs: [], ncap: 0)
+    val alts = parser.parse_alternatives()
+    var root = parser.simple_node(RX_GROUP, "", -1)
+    root.alts = alts
+    val root_id = parser.add_node(root)
+    RxProgram(
+        nodes: parser.nodes, seqs: parser.seqs, root: root_id, ncap: parser.ncap,
+        ignore_case: ignore_case, multiline: multiline, dot_all: dot_all, sticky: sticky
+    )
+
+# ── Matcher ────────────────────────────────────────────────────────────
+
+fn rx_search(prog: RxProgram, input: text, start: i64) -> MatchResult:
+    var chars: [text] = []
+    var cps: [i64] = []
+    _split_chars_and_cps(input, chars, cps)
+    rx_search_pre(prog, chars, cps, start)
+
+fn rx_search_pre(prog: RxProgram, chars: [text], cps: [i64], start: i64) -> MatchResult:
+    var i = start
+    val n = chars.len()
+    if i < 0:
+        i = 0
+    while i <= n:
+        val outcome = rx_match_at_pre(prog, chars, cps, i)
+        if outcome.ok:
+            var groups: [text] = []
+            var group_set: [bool] = []
+            var g = 0
+            while g < prog.ncap:
+                val gs = outcome.caps[2 * g]
+                val ge = outcome.caps[2 * g + 1]
+                if gs >= 0 and ge >= 0:
+                    groups.push(_slice_chars(chars, gs, ge))
+                    group_set.push(true)
+                else:
+                    groups.push("")
+                    group_set.push(false)
+                g = g + 1
+            return MatchResult.found_with_groups(_slice_chars(chars, i, outcome.end_pos), i, groups, group_set)
+        if prog.sticky:
+            break
+        i = i + 1
+    MatchResult.no_match()
+
+fn rx_match_at_pre(prog: RxProgram, chars: [text], cps: [i64], pos: i64) -> RxOutcome:
+    var caps: [i64] = []
+    var k = 0
+    while k < 2 * prog.ncap:
+        caps.push(-1)
+        k = k + 1
+    val empty_cont: [RxFrame] = []
+    _rx_rep(prog, prog.root, 0, chars, cps, pos, caps, empty_cont)
+
+fn _rx_fail() -> RxOutcome:
+    RxOutcome(ok: false, end_pos: -1, caps: [])
+
+fn _rx_frame(kind: i64, seq: i64, idx: i64, node: i64, count: i64, start_pos: i64) -> RxFrame:
+    RxFrame(kind: kind, seq: seq, idx: idx, node: node, count: count, start_pos: start_pos)
+
+fn _rx_push(cont: [RxFrame], frame: RxFrame) -> [RxFrame]:
+    var out: [RxFrame] = []
+    for f in cont:
+        out.push(f)
+    out.push(frame)
+    out
+
+fn _rx_pop(cont: [RxFrame]) -> [RxFrame]:
+    var out: [RxFrame] = []
+    var i = 0
+    while i < cont.len() - 1:
+        out.push(cont[i])
+        i = i + 1
+    out
+
+fn _rx_cont(prog: RxProgram, chars: [text], cps: [i64], pos: i64, caps: [i64], cont: [RxFrame]) -> RxOutcome:
+    if cont.len() == 0:
+        return RxOutcome(ok: true, end_pos: pos, caps: caps)
+    val frame = cont[cont.len() - 1]
+    val rest = _rx_pop(cont)
+    if frame.kind == 0:
+        return _rx_seq(prog, frame.seq, frame.idx, chars, cps, pos, caps, rest)
+    if frame.kind == 1:
+        if pos == frame.start_pos:
+            return _rx_cont(prog, chars, cps, pos, caps, rest)
+        return _rx_rep(prog, frame.node, frame.count + 1, chars, cps, pos, caps, rest)
+    if frame.kind == 3:
+        if pos == frame.start_pos:
+            return _rx_cont(prog, chars, cps, pos, caps, rest)
+        return _rx_fail()
+    var new_caps: [i64] = []
+    for c in caps:
+        new_caps.push(c)
+    new_caps[2 * frame.node] = frame.start_pos
+    new_caps[2 * frame.node + 1] = pos
+    _rx_cont(prog, chars, cps, pos, new_caps, rest)
+
+fn _rx_seq(prog: RxProgram, seq: i64, idx: i64, chars: [text], cps: [i64], pos: i64, caps: [i64], cont: [RxFrame]) -> RxOutcome:
+    val items = prog.seqs[seq]
+    if idx >= items.len():
+        return _rx_cont(prog, chars, cps, pos, caps, cont)
+    val next_cont = _rx_push(cont, _rx_frame(0, seq, idx + 1, -1, 0, pos))
+    _rx_rep(prog, items[idx], 0, chars, cps, pos, caps, next_cont)
+
+fn _rx_rep(prog: RxProgram, node_id: i64, count: i64, chars: [text], cps: [i64], pos: i64, caps: [i64], cont: [RxFrame]) -> RxOutcome:
+    val node = prog.nodes[node_id]
+    if count == 0 and _rx_is_single(node.kind):
+        return _rx_rep_single(prog, node, chars, cps, pos, caps, cont)
+    if count < node.min:
+        return _rx_once(prog, node_id, chars, cps, pos, caps, _rx_push(cont, _rx_frame(1, -1, 0, node_id, count, pos)))
+    if node.greedy:
+        if count < node.max:
+            val r = _rx_once(prog, node_id, chars, cps, pos, caps, _rx_push(cont, _rx_frame(1, -1, 0, node_id, count, pos)))
+            if r.ok:
+                return r
+        return _rx_cont(prog, chars, cps, pos, caps, cont)
+    val lazy = _rx_cont(prog, chars, cps, pos, caps, cont)
+    if lazy.ok:
+        return lazy
+    if count < node.max:
+        return _rx_once(prog, node_id, chars, cps, pos, caps, _rx_push(cont, _rx_frame(1, -1, 0, node_id, count, pos)))
+    _rx_fail()
+
+fn _rx_once(prog: RxProgram, node_id: i64, chars: [text], cps: [i64], pos: i64, caps: [i64], cont: [RxFrame]) -> RxOutcome:
+    val node = prog.nodes[node_id]
+    val n = chars.len()
+    if node.kind == RX_GROUP:
+        var group_cont = cont
+        if node.cap >= 0:
+            group_cont = _rx_push(cont, _rx_frame(2, -1, 0, node.cap, 0, pos))
+        for alt in node.alts:
+            val r = _rx_seq(prog, alt, 0, chars, cps, pos, caps, group_cont)
+            if r.ok:
+                return r
+        return _rx_fail()
+    if node.kind == RX_LOOKAHEAD:
+        val empty_c: [RxFrame] = []
+        var matched = false
+        var out_caps = caps
+        for alt in node.alts:
+            val r = _rx_seq(prog, alt, 0, chars, cps, pos, caps, empty_c)
+            if r.ok:
+                matched = true
+                out_caps = r.caps
+                break
+        if matched != node.negate:
+            return _rx_cont(prog, chars, cps, pos, if node.negate: caps else: out_caps, cont)
+        return _rx_fail()
+    if node.kind == RX_LOOKBEHIND:
+        val exact_c: [RxFrame] = [_rx_frame(3, -1, 0, -1, 0, pos)]
+        var matched = false
+        var out_caps = caps
+        var s = pos
+        while s >= 0 and not matched:
+            for alt in node.alts:
+                val r = _rx_seq(prog, alt, 0, chars, cps, s, caps, exact_c)
+                if r.ok:
+                    matched = true
+                    out_caps = r.caps
+                    break
+            s = s - 1
+        if matched != node.negate:
+            return _rx_cont(prog, chars, cps, pos, if node.negate: caps else: out_caps, cont)
+        return _rx_fail()
+    if node.kind == RX_BACKREF:
+        if node.cap < 0 or node.cap >= prog.ncap:
+            return _rx_fail()
+        val gs = caps[2 * node.cap]
+        val ge = caps[2 * node.cap + 1]
+        if gs < 0 or ge < 0:
+            return _rx_cont(prog, chars, cps, pos, caps, cont)
+        val glen = ge - gs
+        if pos + glen > n:
+            return _rx_fail()
+        var bi = 0
+        while bi < glen:
+            if not _char_eq(chars[pos + bi], cps[pos + bi], chars[gs + bi], cps[gs + bi], prog.ignore_case):
+                return _rx_fail()
+            bi = bi + 1
+        return _rx_cont(prog, chars, cps, pos + glen, caps, cont)
+    if node.kind == RX_BOL:
+        if pos == 0 or (prog.multiline and chars[pos - 1] == "\n"):
+            return _rx_cont(prog, chars, cps, pos, caps, cont)
+        return _rx_fail()
+    if node.kind == RX_EOL:
+        if pos == n or (prog.multiline and chars[pos] == "\n"):
+            return _rx_cont(prog, chars, cps, pos, caps, cont)
+        return _rx_fail()
+    if node.kind == RX_WORDB:
+        val before = pos > 0 and _is_word(chars[pos - 1])
+        val after = pos < n and _is_word(chars[pos])
+        val at_boundary = before != after
+        if at_boundary == (node.ch == "b"):
+            return _rx_cont(prog, chars, cps, pos, caps, cont)
+        return _rx_fail()
+    if pos >= n or not _rx_single_hit(prog, node, chars[pos], cps[pos]):
+        return _rx_fail()
+    _rx_cont(prog, chars, cps, pos + 1, caps, cont)
+
+fn _rx_single_hit(prog: RxProgram, node: RxNode, ich: text, icp: i64) -> bool:
+    if node.kind == RX_ANY:
+        if prog.dot_all:
+            return true
+        return icp != 10 and icp != 13 and icp != 0x2028 and icp != 0x2029
+    if node.kind == RX_CHAR:
+        return _char_eq(ich, icp, node.ch, node.cp, prog.ignore_case)
+    if node.kind == RX_ESCAPE:
+        return _match_escape(node.ch, ich, icp)
+    _match_char_class_compiled(node, ich, icp, prog.ignore_case)
+
+fn _rx_is_single(kind: i64) -> bool:
+    kind == RX_CHAR or kind == RX_ANY or kind == RX_CLASS or kind == RX_ESCAPE
+
+fn _rx_rep_single(prog: RxProgram, node: RxNode, chars: [text], cps: [i64], pos: i64, caps: [i64], cont: [RxFrame]) -> RxOutcome:
+    val n = chars.len()
+    var count = 0
+    while count < node.max and pos + count < n and _rx_single_hit(prog, node, chars[pos + count], cps[pos + count]):
+        count = count + 1
+    if count < node.min:
+        return _rx_fail()
+    if node.greedy:
+        var k = count
+        while k >= node.min:
+            val r = _rx_cont(prog, chars, cps, pos + k, caps, cont)
+            if r.ok:
+                return r
+            k = k - 1
+        return _rx_fail()
+    var k = node.min
+    while k <= count:
+        val r = _rx_cont(prog, chars, cps, pos + k, caps, cont)
+        if r.ok:
+            return r
+        k = k + 1
+    _rx_fail()
+
+fn _flip_ascii_case(cp: i64) -> i64:
+    if cp >= 65 and cp <= 90:
+        return cp + 32
+    if cp >= 97 and cp <= 122:
+        return cp - 32
+    cp
+
+fn _char_eq(ach: text, acp: i64, bch: text, bcp: i64, ignore_case: bool) -> bool:
+    if acp == bcp:
+        return true
+    if ignore_case:
+        if acp >= 0 and acp < 128 and bcp >= 0 and bcp < 128:
+            return acp == _flip_ascii_case(bcp)
+        return ach.lower() == bch.lower()
+    false
+
+fn _match_escape(e: text, ich: text, icp: i64) -> bool:
+    if e == "d": return _is_digit(ich)
+    if e == "D": return not _is_digit(ich)
+    if e == "w": return _is_word(ich)
+    if e == "W": return not _is_word(ich)
+    if e == "s": return _is_space_cp(icp)
+    if e == "S": return not _is_space_cp(icp)
+    false
+
+fn _match_char_class_compiled(node: RxNode, ich: text, icp: i64, ignore_case: bool) -> bool:
+    var matched = false
+    var i = 0
+    val len = node.cls_esc.len()
+    val alt_cp = if ignore_case: _flip_ascii_case(icp) else: icp
+    while i < len and not matched:
+        val esc = node.cls_esc[i]
+        if esc != "":
+            if _match_escape(esc, ich, icp):
+                matched = true
+        else:
+            val lo = node.cls_lo[i]
+            val hi = node.cls_hi[i]
+            if (icp >= lo and icp <= hi) or (ignore_case and alt_cp >= lo and alt_cp <= hi):
+                matched = true
+        i = i + 1
+    if node.negate:
+        return not matched
+    matched
+
+# ── Character class helpers ────────────────────────────────────────────
+
+fn _is_digit(ch: text) -> bool:
+    ch >= "0" and ch <= "9"
+
+fn _is_word(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
+    (ch >= "0" and ch <= "9") or ch == "_"
+
+fn _is_space_cp(cp: i64) -> bool:
+    cp == 32 or cp == 9 or cp == 10 or cp == 13 or cp == 11 or cp == 12 or
+    cp == 0xA0 or cp == 0x1680 or (cp >= 0x2000 and cp <= 0x200A) or
+    cp == 0x2028 or cp == 0x2029 or cp == 0x202F or cp == 0x205F or
+    cp == 0x3000 or cp == 0xFEFF
+
+export RegExpObj, MatchResult, regexp_test, regexp_exec, regexp_exec_from, string_match, string_replace, string_split_regex

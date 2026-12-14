@@ -4,28 +4,37 @@
 # Identity = file:symbol:count (no line numbers). New or grown entries FAIL; entries
 # in scripts/check/torch_dyn_facade_lexical_owner_baseline.txt are grandfathered, and
 # a baseline entry that no longer occurs is STALE and also FAILs.
-# Verdict is the last stdout line: PASS (0) / FAIL (1) / ERROR - nothing was checked (2).
+# Verdict is the last stdout line: PASS (0) / FAIL (1) / ERROR — nothing was checked (2).
 set -u
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+export LC_ALL=C
+
+scan_error() {
+    echo "ERROR — nothing was checked ($1)"
+    exit 2
+}
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd) || scan_error "cannot resolve repository"
 ROOT=$repo_root
 BASELINE="$repo_root/scripts/check/torch_dyn_facade_lexical_owner_baseline.txt"
 MODE=scan
 SKIP_SELFTEST=0
-W=$(mktemp -d)
+W=$(mktemp -d) || scan_error "cannot create workspace"
 trap 'rm -rf "$W"' EXIT INT TERM
 while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root|--baseline) [ "$#" -ge 2 ] || scan_error "missing argument for $1" ;;
+    esac
     case "$1" in
         --root) shift; ROOT=${1:-} ;;
         --baseline) shift; BASELINE=${1:-} ;;
         --selftest) MODE=selftest ;;
         --no-selftest) SKIP_SELFTEST=1 ;;
-        *) echo "ERROR - nothing was checked (unknown argument: $1)"; exit 2 ;;
+        *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
     esac
     shift
 done
 
 # One awk process for all files (process spawn is the dominant cost on Windows hosts).
-cat > "$W/scan.awk" <<'AWK'
+cat > "$W/scan.awk" <<'AWK' || scan_error "cannot prepare scanner"
 function flush(   i,l,s,n,t,c,w,ind,indoc,inimp,key) {
  if (cur == "") return
  delete syms; delete imp; delete decl
@@ -47,33 +56,43 @@ function flush(   i,l,s,n,t,c,w,ind,indoc,inimp,key) {
  }
  for(key in hit) print cur ":" key ":" hit[key]
 }
-FNR==1 { flush(); cur=FILENAME; cnt=0; print "FILE " FILENAME > "/dev/stderr" }
+FNR==1 { flush(); cur=FILENAME; cnt=0 }
 { line[++cnt]=$0 }
 END { flush() }
 AWK
 
-# scan ROOT -> "file:symbol:count" on stdout; file list on stderr as "FILE <path>"
-scan_root() {
-    ( cd "$1" && list=""; for p in src/lib/*/torch/dyn_sffi*.spl src/lib/*/torch/dyn_ffi.spl src/lib/common/torch/*.spl; do [ -f "$p" ] && case " $list " in *" $p "*) ;; *) list="$list $p";; esac; done; [ -n "$list" ] || exit 0
-      awk -f "$W/scan.awk" $list ) 2> "$W/files.raw" | sort
-    grep '^FILE ' "$W/files.raw" | sort -u | sed 's/^FILE //' > "$W/files"
-}
+# Avoid pipelines here: POSIX sh returns only the last command's status.
+scan_root() (
+    CDPATH= cd -- "$1" || exit 1
+    set --
+    # common/torch/*.spl also covers the two dynamic globs for common.
+    for p in src/lib/*/torch/dyn_sffi*.spl src/lib/*/torch/dyn_ffi.spl; do
+        case "$p" in src/lib/common/torch/*) continue ;; esac
+        if [ -f "$p" ] && [ -s "$p" ]; then set -- "$@" "$p"; fi
+    done
+    for p in src/lib/common/torch/*.spl; do
+        if [ -f "$p" ] && [ -s "$p" ]; then set -- "$@" "$p"; fi
+    done
+    [ "$#" -gt 0 ] || exit 1
+    awk -f "$W/scan.awk" "$@" > "$W/raw" || exit 1
+    echo "$#"
+)
 
 run_scan() {
-    : > "$W/files"
-    scan_root "$ROOT" > "$W/found"
-    nfiles=$(wc -l < "$W/files" | tr -d ' ')
-    if [ "$nfiles" -eq 0 ]; then echo "ERROR - nothing was checked (no facade files under $ROOT)"; return 2; fi
-    grep -v '^#' "$BASELINE" 2>/dev/null | grep -v '^$' | sort > "$W/base" || true
-    new=$(comm -23 "$W/found" "$W/base")
-    stale=$(comm -13 "$W/found" "$W/base")
-    if [ -n "$new" ] || [ -n "$stale" ]; then
-        if [ -n "$new" ]; then echo "unowned raw call(s):"; echo "$new" | sed "s/^/  /"; fi
-        [ -z "$stale" ] || { echo "stale baseline entries:"; echo "$stale" | sed 's/^/  /'; }
-        echo "FAIL - $nfiles file(s) checked, $(printf '%s\n' "$new" | grep -c . || true) new, $(printf '%s\n' "$stale" | grep -c . || true) stale"
+    [ -f "$BASELINE" ] || scan_error "missing baseline: $BASELINE"
+    nfiles=$(scan_root "$ROOT") || scan_error "cannot scan facade files under $ROOT"
+    sort "$W/raw" > "$W/found" || scan_error "cannot sort findings"
+    sed '/^#/d; /^$/d' < "$BASELINE" > "$W/entries" || scan_error "cannot read baseline"
+    sort "$W/entries" > "$W/base" || scan_error "cannot sort baseline"
+    comm -23 "$W/found" "$W/base" > "$W/new" || scan_error "cannot compare findings"
+    comm -13 "$W/found" "$W/base" > "$W/stale" || scan_error "cannot compare baseline"
+    if [ -s "$W/new" ] || [ -s "$W/stale" ]; then
+        if [ -s "$W/new" ]; then echo "unowned raw call(s):"; sed 's/^/  /' "$W/new"; fi
+        if [ -s "$W/stale" ]; then echo "stale baseline entries:"; sed 's/^/  /' "$W/stale"; fi
+        echo "FAIL — $nfiles file(s) checked, $(wc -l < "$W/new") new, $(wc -l < "$W/stale") stale"
         return 1
     fi
-    echo "PASS - $nfiles file(s) checked, $(wc -l < "$W/found" | tr -d ' ') baselined raw call site group(s), 0 new, 0 stale"
+    echo "PASS — $nfiles file(s) checked, $(wc -l < "$W/found") baselined raw call site group(s), 0 new, 0 stale"
 }
 
 if [ "$MODE" = selftest ]; then
@@ -81,10 +100,10 @@ if [ "$MODE" = selftest ]; then
     T="$W/fx"; mkdir -p "$T"
     printf 'extern fn rt_x_one(a: i64) -> i64\n\nfn bad(h: i64) -> i64:\n    rt_x_one(h)\n' > "$T/bad.spl"
     printf 'extern fn rt_x_one(a: i64) -> i64\n\nfn ok(h: i64) -> i64:\n    unsafe(capabilities: [ffi]):\n        rt_x_one(h)\n' > "$T/good.spl"
-    got=$(awk -f "$W/scan.awk" "$T/bad.spl" "$T/good.spl" 2>/dev/null)
-    [ "$got" = "$T/bad.spl:rt_x_one:1" ] || { echo "ERROR - nothing was checked (selftest: expected only the unowned call, got: $got)"; exit 2; }
-    echo "selftest ok"; exit 0
+    got=$(awk -f "$W/scan.awk" "$T/bad.spl" "$T/good.spl" 2>/dev/null) || scan_error "selftest scanner failed"
+    [ "$got" = "$T/bad.spl:rt_x_one:1" ] || { echo "ERROR — nothing was checked (selftest: expected only the unowned call, got: $got)"; exit 2; }
+    echo "PASS — 2 selftest fixtures checked"; exit 0
 fi
 
-[ "$SKIP_SELFTEST" -eq 1 ] || sh "$0" --selftest > /dev/null || { echo "ERROR - nothing was checked (selftest failed)"; exit 2; }
+[ "$SKIP_SELFTEST" -eq 1 ] || sh "$0" --selftest > /dev/null || { echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
 run_scan

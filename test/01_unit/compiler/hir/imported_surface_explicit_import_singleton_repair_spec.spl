@@ -1,0 +1,134 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+
+"""
+## Imported surface type whose owner only reaches it by explicit import
+
+Regression for bug
+`native_build_cold_source_load_transitive_interface_type_unresolved_2026_12_11`
+(2026-12-11): a cold-cache `native-build` of `src/app/mcp/main.spl` died with
+
+    HIR lowering error in .../src/lib/nogc_sync_mut/sffi/<unit>.spl:
+    unresolved type: SignatureVerifiedExactArtifactDynLib
+
+blamed on importer units that never spell the type. Shape: the imported module
+(`sffi_signature`) declares a callable whose signature names a type it reaches
+only through its own explicit `use dynamic_signed.{SignatureVerified...}`; the
+defining module is in the compilation (the unit plan's frontier walks every
+visited module's imports), but the transitive qualified binding was never
+materialized into the importer's symbol table on the cold unit-load route.
+
+`imported_surface_type` used to check "the imported surface explicitly
+named-imports this type" and raise the hard `unresolved type` error BEFORE the
+singleton-declarer repair could lazily register the unique declaring surface.
+The repair must run first: when exactly one loaded surface declares the name,
+resolve through it; the hard error stays for the genuinely-missing case.
+"""
+
+use std.spec.{describe, it, expect}
+
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module, Type, TypeKind}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+
+fn isr_spec_logger() -> Logger:
+    Logger(level: 0)
+
+# defs declares the type; mid explicitly named-imports it and declares a
+# callable naming it; cons imports the callable from mid.
+fn isr_spec_sources() -> (text, text, text):
+    ("pub class SharedPayload:\n    message: text\n\npub fn payload_tag() -> text:\n    \"defs\"\n",
+     "use probe.defs.\{SharedPayload\}\n\npub fn describe(p: SharedPayload) -> text:\n    p.message\n",
+     "use probe.mid.\{describe\}\n\nfn go() -> i64:\n    1\n")
+
+fn isr_spec_surfaces(include_defs: bool) -> ModuleSurfacesByName:
+    val log = isr_spec_logger()
+    val (defs_source, mid_source, _cons) = isr_spec_sources()
+    val defs = parse_full_frontend(defs_source, "probe/defs.spl", "probe.defs", log)
+    val mid = parse_full_frontend(mid_source, "probe/mid.spl", "probe.mid", log)
+    var modules: Dict<text, Module> = {}
+    var sources: [SourceFile] = []
+    if include_defs:
+        modules["probe.defs"] = defs
+        sources.push(SourceFile(path: "probe/defs.spl", content: defs_source, module_name: "probe.defs"))
+    modules["probe.mid"] = mid
+    sources.push(SourceFile(path: "probe/mid.spl", content: mid_source, module_name: "probe.mid"))
+    match module_surfaces_from_modules(modules, sources):
+        case Ok(value): value
+        case Err(error):
+            assert_true(false)
+            ModuleSurfacesByName.empty()
+
+fn isr_spec_named(name: text) -> Type:
+    Type(kind: TypeKind.Named(name, []), span: Span.empty())
+
+fn isr_spec_lowering(include_defs: bool) -> HirLowering:
+    hirlowering_for_module("probe/cons.spl", isr_spec_surfaces(include_defs))
+
+fn isr_spec_lower(include_defs: bool) -> (HirLowering, i64):
+    val (_defs, _mid, cons_source) = isr_spec_sources()
+    val cons = parse_full_frontend(cons_source, "probe/cons.spl", "probe.cons", isr_spec_logger())
+    var lowering = isr_spec_lowering(include_defs)
+    val hir = lowering.lower_module(cons)
+    (lowering, hir.functions.len())
+
+describe "imported surface type reached by the owner's explicit import":
+    it "resolves through the unique declaring surface instead of a hard error":
+        # Pre-fix: `unresolved type: SharedPayload` attributed to probe.cons,
+        # even though probe.defs (the unique declarer) is loaded. Called before
+        # any registration so the transitive qualified binding is absent, which
+        # is exactly the cold unit-load shape.
+        var lowering = isr_spec_lowering(true)
+        val errors_before = lowering.errors.len()
+        val resolved = lowering.imported_surface_type(isr_spec_named("SharedPayload"), "probe.mid")
+        expect(lowering.errors.len()).to_equal(errors_before)
+        match resolved.kind:
+            case HirTypeKind.Named(id, _args):
+                val owner_raw = lowering.symbols.lookup_qualified_type_raw("probe.defs", "SharedPayload")
+                expect(owner_raw >= 0).to_equal(true)
+                expect(id.id).to_equal(owner_raw)
+            case _:
+                expect("resolved kind is Named").to_equal("not Named")
+
+    it "lowers the importer module with no unresolved-type error":
+        val (lowering, fn_count) = isr_spec_lower(true)
+        expect(fn_count).to_be_greater_than(0)
+        var unresolved = 0
+        for error in lowering.errors:
+            if error.message.starts_with("unresolved type:"):
+                unresolved = unresolved + 1
+        expect(unresolved).to_equal(0)
+
+    it "the projected variant resolves the same transitive shape":
+        # imported_surface_type_projected carried the same hard error without
+        # the repair (review follow-up on this PR).
+        var lowering = isr_spec_lowering(true)
+        val errors_before = lowering.errors.len()
+        val resolved = lowering.imported_surface_type_projected(
+            isr_spec_named("SharedPayload"), "SharedPayload", "", "probe.mid")
+        expect(lowering.errors.len()).to_equal(errors_before)
+        match resolved.kind:
+            case HirTypeKind.Named(id, _args):
+                val owner_raw = lowering.symbols.lookup_qualified_type_raw("probe.defs", "SharedPayload")
+                expect(owner_raw >= 0).to_equal(true)
+                expect(id.id).to_equal(owner_raw)
+            case _:
+                expect("resolved kind is Named").to_equal("not Named")
+
+    it "keeps the hard error when the declaring surface is not loaded":
+        # Diagnostic control: without probe.defs there is no unique declarer,
+        # so the explicit-named-import hard error must still fire.
+        var lowering = isr_spec_lowering(false)
+        val errors_before = lowering.errors.len()
+        val _resolved = lowering.imported_surface_type(isr_spec_named("SharedPayload"), "probe.mid")
+        expect(lowering.errors.len()).to_be_greater_than(errors_before)
+        var saw_unresolved = false
+        for error in lowering.errors:
+            if error.message.starts_with("unresolved type: SharedPayload"):
+                saw_unresolved = true
+        expect(saw_unresolved).to_equal(true)

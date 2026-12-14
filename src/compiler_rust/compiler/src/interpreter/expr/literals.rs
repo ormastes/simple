@@ -85,7 +85,10 @@ pub(super) fn eval_literal_expr(
             },
             _ => Value::Int(*value),
         })),
-        Expr::Float(value) => Ok(Some(Value::Float(*value))),
+        Expr::Float(value) => Ok(Some(match super::super::current_expected_target_type() {
+            Some(simple_parser::ast::Type::Simple(ref name)) if name == "f32" => Value::Float32(*value as f32),
+            _ => Value::Float(*value),
+        })),
         Expr::TypedFloat(value, suffix) => Ok(Some(match suffix {
             NumericSuffix::Unit(unit_name) => {
                 // Create a Unit value for unit-suffixed floats, with SI prefix support
@@ -311,6 +314,9 @@ pub(super) fn eval_literal_expr(
             if crate::value::strict_mem_enabled() && env.is_uninit(name) {
                 return Err(CompileError::semantic(format!("strict-mem: read of uninitialized {name}")));
             }
+            // A pending `use lazy` of THIS module that binds `name` loads now,
+            // before any same-named definition can answer (lazy_imports.rs).
+            crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)?;
             // A class renamed to its owner-exact symbol (same-named classes of
             // several flattened modules) is named here by the local name its
             // module sees -- its own declaration, or an import / alias of it.
@@ -319,9 +325,15 @@ pub(super) fn eval_literal_expr(
                     return Ok(Some(Value::Constructor { class_name }));
                 }
             }
-            // A pending `use lazy` of THIS module that binds `name` loads now,
-            // before any same-named definition can answer (lazy_imports.rs).
-            crate::interpreter::interpreter_module::force_lazy_import_bound_here(name, env, functions, classes)?;
+            // A block-local enum declared in this block whose `enum` statement
+            // has not yet executed cannot be referenced (nor fall back to an
+            // outer/module namesake).
+            if crate::interpreter::block_enum_uninitialized(env, name) {
+                return Err(crate::interpreter::block_enum_uninitialized_error(name));
+            }
+            if let Some(enum_name) = crate::interpreter::block_enum_uninitialized_named(env, name) {
+                return Err(crate::interpreter::block_enum_uninitialized_error(enum_name));
+            }
             // Imported globals can change during a nested call, so refresh only
             // bindings with exact owner provenance at the point of each read.
             if let Some(val) = env.get(name) {
@@ -399,32 +411,37 @@ pub(super) fn eval_literal_expr(
                 }));
             }
             // `Opt__m` of a visible block-local enum `Opt`, as a value: it closes
-            // over the block-enum table only, as its calls do.
-            if let Some((def, table)) = crate::interpreter::block_enum_static_named(env, name) {
+            // over the declaring scope's block-enum table, as its calls do.
+            if let Some((def, frame)) = crate::interpreter::block_enum_static_frame_named(env, name) {
                 return Ok(Some(Value::Function {
                     name: name.clone(),
                     def,
-                    captured_env: Arc::new(crate::interpreter::block_enum_frame(&table)),
+                    captured_env: Arc::new(frame),
                 }));
             }
-            // Then check functions for top-level function definitions
-            // Return as Value::Function for first-class function usage
-            if let Some(func) = crate::interpreter::interpreter_call::caller_bound_function(name, functions) {
-                crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
-                return Ok(Some(Value::Function {
-                    name: name.clone(),
-                    def: func,
-                    captured_env: Arc::new(Env::new()), // Top-level functions don't capture
-                }));
+            let scoped_link = crate::interpreter::extern_link_target(name);
+            if scoped_link.is_none() {
+                if let Some(func) = crate::interpreter::interpreter_call::caller_bound_function(name, functions) {
+                    crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
+                    return Ok(Some(Value::Function {
+                        name: name.clone(),
+                        def: func,
+                        captured_env: Arc::new(Env::new()),
+                    }));
+                }
             }
-            // A declared extern fn used as a first-class value (`f(rt_foo)`):
-            // yield a callable that dispatches through the extern table.
-            if crate::interpreter::EXTERN_FUNCTIONS.with(|cell| cell.borrow().contains(name.as_str())) {
-                let ext_name = name.clone();
+            // Capture the runtime symbol where the value is taken. A
+            // caller in another module can declare the same alias name.
+            let link = scoped_link.or_else(|| crate::interpreter::interpreter_call::aliased_extern_target(name));
+            if link.is_none() && crate::interpreter::is_extern_alias(name) {
+                return Err(CompileError::semantic(format!("extern alias '{name}' is outside this module's scope")));
+            }
+            if link.is_some() || crate::interpreter::EXTERN_FUNCTIONS.with(|cell| cell.borrow().contains(name.as_str())) {
+                let ext_name = link.unwrap_or_else(|| name.clone());
                 return Ok(Some(Value::NativeFunction(crate::value::NativeFunction {
                     name: name.clone(),
                     func: Arc::new(move |args| {
-                        crate::interpreter::interpreter_extern::call_extern_function_with_values(
+                        crate::interpreter::interpreter_extern::call_runtime_symbol_with_values(
                             &ext_name,
                             args,
                             &mut Env::new(),

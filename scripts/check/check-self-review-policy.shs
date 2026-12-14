@@ -14,9 +14,25 @@ test -f test/01_unit/app/release/self_review_policy_evaluator_test.mjs || fail "
 test -f test/01_unit/app/release/self_review_changed_manifest_test.mjs || fail "focused manifest producer regression is missing"
 test -f .spipe/policy/self-review-policy.sdn || fail "checked-in policy projection is missing"
 
-if find .spipe -type f -name '*self-review*.jsonl' -print | grep . >/dev/null; then
-  fail "operator-owned JSONL policy database must not be committed in the PR worktree"
-fi
+check_policy_files() {
+  inventory=$(mktemp) || exit 2
+  trap 'rm -f "$inventory"' EXIT
+  find .spipe -type f -exec sh -c '
+    for path do
+      case "${path##*/}" in
+        *self-review*.jsonl) echo forbidden ;;
+        self-review-policy.sdn) echo policy ;;
+        *) echo file ;;
+      esac || exit 1
+    done
+  ' sh {} + >"$inventory" || { echo "ERROR: nothing was checked reliably (.spipe traversal failed)" >&2; exit 2; }
+  files=$(awk '$0 == "policy" { policy++ } $0 == "forbidden" { bad++ }
+    END { if (!policy) exit 2; print NR, bad+0 }' "$inventory") ||
+    { echo "ERROR: nothing was checked (missing policy from inventory)" >&2; exit 2; }
+  policy_files=${files% *}
+  [ "${files#* }" -eq 0 ] || fail "operator-owned JSONL policy database must not be committed in the PR worktree"
+}
+check_policy_files
 
 for token in \
   'schema: spipe-self-review-policy-projection/1' \
@@ -151,4 +167,4 @@ fi
 
 sh scripts/check/check-self-review-guidance.shs
 
-echo "check-self-review-policy: PASS — explicit self-attestation, exact protected target/head/base/diff, alias denial, expiry reset, and non-approval projection"
+echo "check-self-review-policy: PASS — $policy_files files checked, explicit self-attestation, exact protected target/head/base/diff, alias denial, expiry reset, and non-approval projection"

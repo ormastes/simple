@@ -247,6 +247,11 @@ pub fn boxed_return_functions(items: &[Node]) -> HashSet<String> {
         if let Some(ret) = ret {
             if return_type_keeps_boxed(ret) {
                 names.insert(name.clone());
+                if let Node::Function(f) = item {
+                    if let Some(target) = crate::hir::lower::module_lowering::ast_extern_runtime_target(f) {
+                        names.insert(target);
+                    }
+                }
             }
         }
     }

@@ -1,7 +1,7 @@
 # Four blink specs RED: they import blink modules that do not exist
 
 Date: 2026-08-10
-Status: OPEN (P2)
+Status: FIXED — reconciled with `bug_db.sdn` (`fixed`) on 2026-12-11; header previously read: OPEN (P2)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 Status: CLOSED 2026-08-17 (all four missing owners implemented and verified)
 

@@ -641,10 +641,15 @@ int rt_file_create_excl(const char* path, int64_t path_len,
     if (!path || path_len <= 0 || (uint64_t)path_len >= SIZE_MAX ||
         memchr(path, '\0', (size_t)path_len) != NULL || content_len < 0 ||
         (content_len > 0 && !content)) return 0;
+#if defined(_WIN32)
+    char* path_copy = rt_win_dup_file_path(path, (size_t)path_len);
+    if (!path_copy) return 0;
+#else
     char* path_copy = (char*)malloc((size_t)path_len + 1);
     if (!path_copy) return 0;
     memcpy(path_copy, path, (size_t)path_len);
     path_copy[path_len] = '\0';
+#endif
     /* "b": text mode on Windows turned every LF into CRLF, so a content-
      * addressed file (SCV inventory generations) no longer hashed to its own
      * name and every cold init failed inventory-generation-invalid
@@ -710,6 +715,7 @@ int64_t rt_mem_snapshot_open(const char* path_ptr, int64_t path_len) {
             memchr(path_ptr, '\0', (size_t)path_len)) return -1;
     memcpy(path, path_ptr, (size_t)path_len); path[path_len] = '\0';
 #if defined(_WIN32)
+    if (rt_win_map_tmp(path_ptr, (size_t)path_len, path, sizeof(path)) < 0) return -1;
     wchar_t* wide = rt_win_long_path_widen(path);
     if (!wide) return -1;
     int valid_parent = rt_win_profile_path_parents_are_real(wide);
@@ -771,6 +777,38 @@ static int rt_mem_snapshot_append_flush_raw(int64_t fd64, const char* record, in
 
 int rt_mem_snapshot_append_flush(int64_t fd, const char* record, int64_t len) {
     return rt_mem_snapshot_append_flush_raw(fd, record, len);
+}
+
+/* Binary-safe append of one record to a claimed trace fd (Spy phase markers).
+ * Written through to the OS per record (no fsync: a marker survives a process
+ * crash, and the snapshot sink already fsyncs per sample); retries EINTR. Unlike
+ * rt_mem_snapshot_append_flush it
+ * accepts NUL bytes and records not ending in a newline. TRUST BOUNDARY: like
+ * rt_mem_snapshot_record, fd is trusted -- pass only the fd claimed by
+ * rt_mem_snapshot_open (fd 1 would write to stdout). Rust twin:
+ * compiler_rust/runtime/src/mem_snapshot.rs rt_mem_trace_append_bytes. */
+int rt_mem_trace_append_bytes(int64_t fd64, const uint8_t* data, int64_t len) {
+#if defined(_WIN32)
+    if (fd64 <= 0 || !data || len <= 0 || len > 4096) return 0;
+    HANDLE file = (HANDLE)(intptr_t)fd64;
+    int64_t off = 0;
+    while (off < len) {
+        DWORD written = 0;
+        if (!WriteFile(file, data + off, (DWORD)(len - off), &written, NULL) || written == 0) return 0;
+        off += (int64_t)written;
+    }
+    return 1;
+#else
+    if (fd64 < 0 || fd64 > INT_MAX || !data || len <= 0 || len > 4096) return 0;
+    int64_t off = 0;
+    while (off < len) {
+        ssize_t n = write((int)fd64, data + off, (size_t)(len - off));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 0;
+        off += n;
+    }
+    return 1;
+#endif
 }
 
 static int rt_mem_snapshot_token(char* out, size_t cap, const char* in, int64_t len) {

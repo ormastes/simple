@@ -28,6 +28,18 @@ use compiler.semantics.narrowing.*
 use compiler.types.type_infer.inference_expr_calls.*
 use compiler.types.type_infer.inference_expr_ops.*
 
+# Range check for an unsuffixed integer literal adopting a concrete integer
+# slot's width (val annotation, call argument, or match pattern arm). 64-bit
+# slots accept every i64 bit pattern (u64 literals above i64::MAX wrap, as in
+# the seed); unknown widths are left to ordinary unification.
+fn int_literal_fits_width(value: i64, bits: i64, signed: bool) -> bool:
+    if bits <= 0 or bits >= 64:
+        return true
+    if signed:
+        val half = 1 << (bits - 1)
+        return value >= 0 - half and value <= half - 1
+    value >= 0 and value <= (1 << bits) - 1
+
 impl HmInferContext:
     # =========================================================================
     # Bidirectional Type Checking
@@ -276,9 +288,19 @@ impl HmInferContext:
                                 case Ok(arm_type):
                                     if not arm_terminates:
                                         has_value_arm = true
-                                        match self.subsume(arm_type, expected):
-                                            case Ok(_): pass
-                                            case Err(e): return Err(e)
+                                        var checked_tail = false
+                                        if typed_arm.body.has:
+                                            match self.resolve(expected).kind:
+                                                case HirTypeKind.Int(_, _):
+                                                    checked_tail = true
+                                                    match self.check_expr(typed_arm.body.value, expected):
+                                                        case Err(e): return Err(e)
+                                                        case _: pass
+                                                case _: pass
+                                        if not checked_tail:
+                                            match self.subsume(arm_type, expected):
+                                                case Ok(_): pass
+                                                case Err(e): return Err(e)
                                 case Err(e): return Err(e)
                         if has_value_arm:
                             return Ok(())
@@ -318,9 +340,72 @@ impl HmInferContext:
                     case _:
                         self._subsume_fallback(expr, expected)
 
+            # Unsuffixed integer literal in a known integer slot: adopt the
+            # expected width/signedness when the value fits instead of
+            # defaulting to i64 and failing unification against i32/u8/... .
+            # A literal that already carries a concrete type (e.g. a suffixed
+            # `22i64` or a typed constant pattern) keeps strict unification.
+            case IntLit(value, None):
+                if expr.has_type_:
+                    match expr.type_.kind:
+                        case HirTypeKind.Int(_, _):
+                            return self.subsume(expr.type_, expected)
+                        case _: pass
+                val resolved_int_expected = self.resolve(expected)
+                match resolved_int_expected.kind:
+                    case HirTypeKind.Int(bits, signed):
+                        if not int_literal_fits_width(value, bits, signed):
+                            return Err(TypeInferError.Other(
+                                message: "integer literal {value} is out of range for '{resolved_int_expected.kind}'",
+                                span: span))
+                        Ok(())
+                    case _:
+                        self._subsume_fallback(expr, expected)
+
+            # Negated integer literal (`-1` arm body or `-> i32` tail): judge
+            # the negated value against the expected width so i32::MIN fits.
+            case Unary(HirUnaryOp.Neg, operand):
+                match operand.kind:
+                    case IntLit(magnitude, None):
+                        if not operand.has_type_ and magnitude != -9223372036854775808:
+                            match self.resolve(expected).kind:
+                                case HirTypeKind.Int(bits, signed):
+                                    if not int_literal_fits_width(0 - magnitude, bits, signed):
+                                        return Err(TypeInferError.Other(
+                                            message: "integer literal {0 - magnitude} is out of range for '{expected.kind}'",
+                                            span: span))
+                                    return Ok(())
+                                case _: pass
+                    case _: pass
+                self._subsume_fallback(expr, expected)
+
             # For all other expressions, synthesize and subsume
             case _:
                 self._subsume_fallback(expr, expected)
+
+    me _subsume_inferred(expr: HirExpr, inferred: HirType, expected: HirType) -> Result<(), TypeInferError>:
+        """Validate an already-synthesized expression type against `expected`."""
+        val expected_resolved: HirType = self.resolve(expected)
+        val expected_is_scalar = match expected_resolved.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
+            case _: false
+        if expected_is_scalar:
+            val inferred_resolved = self.resolve(inferred)
+            val is_nil_literal = match expr.kind:
+                case NilLit: true
+                case _: false
+            val inferred_is_optional = match inferred_resolved.kind:
+                case Optional(_): true
+                case _: false
+            if is_nil_literal or inferred_is_optional:
+                val what = if is_nil_literal: "nil" else: "optional value of type '{inferred_resolved.kind}'"
+                self.error(TypeInferError.Other(
+                    "{what} cannot flow into the non-optional scalar type '{expected_resolved.kind}' (a non-optional scalar never compares equal to nil); declare the parameter/binding/field as '{expected_resolved.kind}?' to keep nil as a distinct value",
+                    expr.span))
+                # Yield the declared type so the enclosing check stays
+                # silent after this diagnostic (same as infer_return).
+                return Ok(())
+        self.subsume(inferred, expected)
 
     me _subsume_fallback(expr: HirExpr, expected: HirType) -> Result<(), TypeInferError>:
         """Fallback for check mode: synthesize and then subsume against expected."""
@@ -341,27 +426,7 @@ impl HmInferContext:
                 # (driver_hir_pipeline_passes.spl, SIMPLE_TYPECHECK_PROFILE),
                 # so this is warn-first and promotes with that profile.
                 # doc/08_tracking/bug/native_scalar_nil_compare_payload_bits_2026-10-10.md
-                val expected_resolved: HirType = self.resolve(expected)
-                val expected_is_scalar = match expected_resolved.kind:
-                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
-                    case _: false
-                if expected_is_scalar:
-                    val inferred_resolved = self.resolve(inferred)
-                    val is_nil_literal = match expr.kind:
-                        case NilLit: true
-                        case _: false
-                    val inferred_is_optional = match inferred_resolved.kind:
-                        case Optional(_): true
-                        case _: false
-                    if is_nil_literal or inferred_is_optional:
-                        val what = if is_nil_literal: "nil" else: "optional value of type '{inferred_resolved.kind}'"
-                        self.error(TypeInferError.Other(
-                            "{what} cannot flow into the non-optional scalar type '{expected_resolved.kind}' (a non-optional scalar never compares equal to nil); declare the parameter/binding/field as '{expected_resolved.kind}?' to keep nil as a distinct value",
-                            expr.span))
-                        # Yield the declared type so the enclosing check stays
-                        # silent after this diagnostic (same as infer_return).
-                        return Ok(())
-                self.subsume(inferred, expected)
+                self._subsume_inferred(expr, inferred, expected)
             case Err(e): Err(e)
 
     me infer_expr(expr: HirExpr, mode: InferMode) -> Result<HirType, TypeInferError>:
@@ -400,6 +465,17 @@ impl HmInferContext:
             case HirTypeKind.Never:
                 return Ok(())
             case _: ()
+        # A statically bare value boxes into an Optional slot (`val o: i64? = 3`,
+        # `return 3` from `-> i64?`), never the reverse: `Optional(T)` into `T`
+        # still falls through to unify and fails with Mismatch.
+        match self.resolve(expected).kind:
+            case HirTypeKind.Optional(inner):
+                match resolved_inferred.kind:
+                    case HirTypeKind.Optional(_) | HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any:
+                        pass
+                    case _:
+                        return self.unify(resolved_inferred, inner)
+            case _: pass
         match self.unify(inferred, expected):
             case Ok(_): Ok(())
             # Unification reports its left operand first. Subsumption passes
@@ -475,7 +551,7 @@ impl HmInferContext:
             case Result(_, _): true
             case _: false
 
-    fn nil_compare_anchor(span: Span, left: HirExpr, right: HirExpr) -> Span:
+    fn compare_anchor(span: Span, left: HirExpr, right: HirExpr) -> Span:
         if span.line > 0:
             return span
         if left.span.line > 0:
@@ -564,7 +640,15 @@ impl HmInferContext:
     # Type Inference (Algorithm W) - Synthesis Implementation
     # =========================================================================
 
-    me _infer_expr_synth(expr: HirExpr) -> Result<HirType, TypeInferError>:
+    fn requires_direct_call(id: i64) -> bool:
+        if self.function_bound_context.is_none(): return false
+        val context: FunctionBoundContext = self.function_bound_context.unwrap()
+        if not context.signatures.has(id): return false
+        for parameter in context.signatures[id].parameters:
+            if parameter.associated_bindings.len() > 0: return true
+        false
+
+    me _infer_expr_synth(expr: HirExpr, direct_callee: bool = false) -> Result<HirType, TypeInferError>:
         """Synthesize the type of an expression using Algorithm W.
 
         This is the internal synthesis implementation. External callers
@@ -630,10 +714,14 @@ impl HmInferContext:
             # Variables - lookup with narrowing support
             case Var(symbol):
                 val name = symbol.id.to_text()  # Get symbol name from ID
+                if not direct_callee and self.requires_direct_call(symbol.id):
+                    return Err(TypeInferError.Other("associated equalities require a direct call", span))
                 self.lookup_with_narrowing(symbol.id, name, span)
 
             # Named variables: identical to Var, the name is already resolved
             case NamedVar(symbol, name):
+                if not direct_callee and self.requires_direct_call(symbol.id):
+                    return Err(TypeInferError.Other("associated equalities require a direct call", span))
                 self.lookup_with_narrowing(symbol.id, name, span)
 
             # Array literals
@@ -743,7 +831,9 @@ impl HmInferContext:
                                 # carried span 0:0 and named neither rule nor type.
                                 val nil_diag = self.nil_compare_diagnostic(op, left, right, left_ty, right_ty, span)
                                 if nil_diag.?:
-                                    self.error(TypeInferError.Other(nil_diag.unwrap(), self.nil_compare_anchor(span, left, right)))
+                                    self.error(TypeInferError.Other(nil_diag.unwrap(), self.compare_anchor(span, left, right)))
+                                    Ok(HirType(kind: HirTypeKind.Bool, span: span))
+                                elif self.option_vs_bare_eq_check(op, left, right, left_ty, right_ty, span):
                                     Ok(HirType(kind: HirTypeKind.Bool, span: span))
                                 else:
                                     self.infer_binary_op(op, left_ty, right_ty, span)
@@ -763,13 +853,59 @@ impl HmInferContext:
 
             # Method calls
             case MethodCall(receiver, method, args, resolution):
-                self.infer_method_call(receiver, method, args, resolution, span)
+                # `expect(actual).to_equal(expected)` / `.to_be` / `.to_not_equal`
+                # compare actual with expected just like `actual == expected`, so
+                # same-class `T?` vs `T` gets the canonical E1003 diagnostic.
+                var matcher_err_mark = -1
+                var matcher_handled = false
+                if args.len() == 1 and (method == "to_equal" or method == "to_be" or method == "to_not_equal"):
+                    match receiver.kind:
+                        case HirExprKind.Call(callee, cargs, _):
+                            if cargs.len() == 1:
+                                var is_expect = false
+                                match callee.kind:
+                                    case HirExprKind.NamedVar(_, cname): is_expect = cname == "expect"
+                                    case _: pass
+                                if is_expect:
+                                    val actual_arg: HirCallArg = cargs[0]
+                                    val expected_arg: HirCallArg = args[0]
+                                    matcher_err_mark = self.errors.len()
+                                    match self.synthesize_expr(actual_arg.value):
+                                        case Ok(actual_ty):
+                                            match self.synthesize_expr(expected_arg.value):
+                                                case Ok(expected_ty):
+                                                    if self.option_vs_bare_eq_check(HirBinOp.Eq, actual_arg.value, expected_arg.value, actual_ty, expected_ty, span):
+                                                        matcher_handled = true
+                                                case Err(e): return Err(e)
+                                        case Err(e): return Err(e)
+                        case _: pass
+                if matcher_handled:
+                    Ok(self.fresh_var(span))
+                else:
+                    # Re-synthesized inside infer_method_call; drop any
+                    # provisional diagnostics so they are not reported twice.
+                    while matcher_err_mark >= 0 and self.errors.len() > matcher_err_mark:
+                        val _ = self.errors.pop()
+                    self.infer_method_call(receiver, method, args, resolution, span)
 
             # Field access
-            case Field(base, _, _):
+            case Field(base, field, _):
                 match self.synthesize_expr(base):
-                    case Ok(_):
-                        # Field resolution requires struct/class type info
+                    case Ok(base_ty):
+                        val resolved_base = self.resolve(base_ty)
+                        match resolved_base.kind:
+                            case Named(sym, type_args):
+                                if type_args.len() == 0:
+                                    val sym_key = "{sym.id}::{field}"
+                                    if self.declared_type_fields.contains_key(sym_key):
+                                        return Ok(self.declared_type_fields[sym_key])
+                                    val owner = if self.symbol_owners.contains_key(sym.id): self.symbol_owners[sym.id] else: ""
+                                    val name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
+                                    if owner != "" and name != "":
+                                        val owner_key = "{owner}::{name}::{field}"
+                                        if self.declared_type_fields.contains_key(owner_key):
+                                            return Ok(self.declared_type_fields[owner_key])
+                            case _: pass
                         Ok(self.fresh_var(span))
                     case Err(e): Err(e)
 

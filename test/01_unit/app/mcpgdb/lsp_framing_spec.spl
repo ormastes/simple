@@ -1,0 +1,37 @@
+# mcpgdb Content-Length framing is delegated to std.editor.services.lsp_transport
+# (bug unwired_extractions_audit_2026-08-11, instance 2).
+# @cover src/app/mcpgdb/backend_common.spl
+use std.spec
+use std.io_runtime.{file_read}
+use std.editor.services.lsp_transport.{lsp_frame_message, lsp_parse_content_length_header}
+use app.mcpgdb.backend_common.{find_lsp_message_for_id}
+
+describe "mcpgdb LSP framing over the shared transport":
+    it "finds the response for a request id across several framed messages":
+        val note = "{{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\"}}"
+        val other = "{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}}"
+        val want = "{{\"jsonrpc\":\"2.0\",\"id\": 7,\"result\":{{\"ok\":true}}}}"
+        val buf = lsp_frame_message(note) + lsp_frame_message(other) + lsp_frame_message(want)
+        expect(find_lsp_message_for_id(buf, "7")).to_equal(want)
+        expect(find_lsp_message_for_id(buf, "3")).to_equal(other)
+
+    it "returns empty for a missing id or a truncated frame":
+        val msg = "{{\"id\":1,\"result\":1}}"
+        expect(find_lsp_message_for_id(lsp_frame_message(msg), "2")).to_equal("")
+        val framed = lsp_frame_message(msg)
+        expect(find_lsp_message_for_id(framed.slice(0, framed.byte_len() - 3), "1")).to_equal("")
+        expect(find_lsp_message_for_id("", "1")).to_equal("")
+
+    it "parses a Content-Length header line the way the stdio reader needs":
+        expect(lsp_parse_content_length_header("Content-Length: 42")).to_equal(42)
+        expect(lsp_parse_content_length_header("Content-Length:7")).to_equal(7)
+        expect(lsp_parse_content_length_header("Content-Type: x")).to_equal(0)
+        expect(lsp_frame_message("{{}}")).to_equal("Content-Length: 2\r\n\r\n{{}}")
+
+    it "keeps no private Content-Length framing in mcpgdb sources":
+        val backend = file_read("src/app/mcpgdb/backend_common.spl")
+        val helpers = file_read("src/app/mcpgdb/json_helpers.spl")
+        expect(backend.contains("\"Content-Length: \" +")).to_equal(false)
+        expect(helpers.contains("\"Content-Length: \" +")).to_equal(false)
+        expect(backend).to_contain("lsp_parse_frame(")
+        expect(helpers).to_contain("lsp_frame_message(body)")

@@ -1,0 +1,212 @@
+# @cover src/lib/nogc_async_mut/gpu/engine2d/draw_ir_runtime_queue.spl 60%
+# @tag: integration, gpu, engine2d, vulkan, draw_ir
+"""
+## Purpose and audience
+Verifies the live Vulkan device-backed DrawIR packed epoch path:
+1. Submitting a packed epoch request (`submit_packed`),
+2. Executing a real Vulkan compute dispatch bracketed by hardware `VkQueryPool`
+   timestamps and non-blocking submission (`vulkan_sffi_submit_no_wait`),
+3. Constructing an owner-backed `Engine2dPackedCompletionAuthorityV1` from the
+   signaled fence and timestamps and redeeming it through
+   `engine2d_draw_ir_runtime_queue_complete_packed_with_authority` so
+   `device_execution_proven` flips true cleanly,
+4. Verifying `engine2d_draw_ir_runtime_queue_retire_packed_after_fence` refuses
+   to retire the payload lease without a valid signaled fence and retires to
+   `RETIRED` once the native Vulkan fence has signaled.
+"""
+
+use std.spec.*
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_GPU,
+    draw_ir_batch,
+    draw_ir_embedding_config,
+    draw_ir_rect
+}
+use common.ui.draw_ir_v3_ports.{
+    DRAW_IR_V3_CAP_COMPUTE_PASSES,
+    DRAW_IR_V3_CAP_INDIRECT_DISPATCH
+}
+use common.gpu.engine2d.gpu_epoch.{
+    ENGINE2D_GPU_PHASE_COMPLETED,
+    ENGINE2D_GPU_PHASE_QUEUED,
+    ENGINE2D_GPU_PHASE_RETIRED,
+    ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL,
+    Engine2dGpuDeviceEvidence
+}
+use std.common.binary_io.{u32_to_bytes_le, u64_to_bytes_le}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{vulkan_available}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_spirv.{spirv_resident_scene_consume}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession}
+use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
+    vulkan_sffi_alloc_buffer,
+    vulkan_sffi_begin_compute,
+    vulkan_sffi_bind_buffer,
+    vulkan_sffi_bind_descriptors,
+    vulkan_sffi_bind_pipeline,
+    vulkan_sffi_cmd_reset_timestamp_pool,
+    vulkan_sffi_cmd_write_timestamp,
+    vulkan_sffi_compile_spirv,
+    vulkan_sffi_copy_to_buffer,
+    vulkan_sffi_create_compute_pipeline,
+    vulkan_sffi_create_descriptor_set,
+    vulkan_sffi_create_timestamp_pool,
+    vulkan_sffi_destroy_descriptor_set,
+    vulkan_sffi_destroy_fence,
+    vulkan_sffi_destroy_pipeline,
+    vulkan_sffi_destroy_shader,
+    vulkan_sffi_destroy_timestamp_pool,
+    vulkan_sffi_dispatch,
+    vulkan_sffi_end_compute,
+    vulkan_sffi_free_buffer,
+    vulkan_sffi_push_constants,
+    vulkan_sffi_read_buffer_bytes,
+    vulkan_sffi_read_timestamp_tick,
+    vulkan_sffi_submit_no_wait,
+    vulkan_sffi_timestamp_queries_supported,
+    vulkan_sffi_wait_fence
+}
+use std.nogc_async_mut.gpu.engine2d.draw_ir_runtime_queue.{
+    engine2d_draw_ir_epoch_request_from_batch,
+    engine2d_draw_ir_runtime_queue_complete_packed_with_authority,
+    engine2d_draw_ir_runtime_queue_retire_packed_after_fence,
+    engine2d_draw_ir_runtime_queue_submit_packed
+}
+use std.nogc_async_mut.gpu.engine2d.host_gpu_event_queue.{
+    engine2d_host_gpu_runtime_queue_with_backend_handle,
+    engine2d_host_gpu_runtime_reset
+}
+use std.nogc_async_mut.gpu.engine2d.packed_completion_authority_v1.{
+    Engine2dPackedCompletionAuthorityV1,
+    engine2d_packed_completion_ledger_new
+}
+
+fn _vk_authority_device_absent() -> bool:
+    if not vulkan_available():
+        return true
+    val session = VulkanSession.create()
+    val rc = session.init()
+    val ready = rc == 0 and session.is_valid()
+    if ready or rc == 0:
+        session.release()
+    not ready
+
+describe "DrawIR Vulkan authority completion and fence-gated lease retirement":
+    skip_if(fn(): _vk_authority_device_absent(), "requires an initialisable live Vulkan compute device")(
+        "redeems authority with real VkQueryPool timestamps and gates lease retirement on the native fence",
+        fn():
+            # @req REQ-GPU-SCHED-PROOF-001
+            engine2d_host_gpu_runtime_reset()
+            val session = VulkanSession.create()
+            val rc = session.init()
+            expect(rc).to_equal(0)
+            expect(session.is_valid()).to_be(true)
+            expect(vulkan_sffi_timestamp_queries_supported()).to_be(true)
+
+            val batch = draw_ir_batch("vulkan-authority", DRAW_IR_BACKEND_GPU, draw_ir_embedding_config("surf1", "win1", 0, 0, 20, 16, 10, 1000, false), [
+                draw_ir_rect("body", 2, 3, 6, 5, 0xff00ff00u32)
+            ])
+            val queue = engine2d_host_gpu_runtime_queue_with_backend_handle("vulkan", 1, 7, true, 4096)
+            val caps = DRAW_IR_V3_CAP_COMPUTE_PASSES + DRAW_IR_V3_CAP_INDIRECT_DISPATCH
+            val req = engine2d_draw_ir_epoch_request_from_batch(batch, ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, queue, 0xCAFEu64, 1u64, 2u64, 3u64, 4u64, 5u64)
+            val queued = engine2d_draw_ir_runtime_queue_submit_packed(req, queue, true, caps)
+            expect(queued.phase).to_equal(ENGINE2D_GPU_PHASE_QUEUED)
+
+            var scene_payload: [u8] = []
+            for row in [11u64, 22u64, 33u64, 44u64]:
+                for b in u64_to_bytes_le(row):
+                    scene_payload.push(b)
+            val scene_buf = vulkan_sffi_alloc_buffer(32, 0x80)
+            val proof_buf = vulkan_sffi_alloc_buffer(4, 0x80)
+            expect(scene_buf > 0).to_be(true)
+            expect(proof_buf > 0).to_be(true)
+            expect(vulkan_sffi_copy_to_buffer(scene_buf, scene_payload, 0)).to_be(true)
+            expect(vulkan_sffi_copy_to_buffer(proof_buf, [0u8, 0u8, 0u8, 0u8], 0)).to_be(true)
+
+            val shader = vulkan_sffi_compile_spirv(spirv_resident_scene_consume())
+            val pipe = vulkan_sffi_create_compute_pipeline(shader, "main", 4)
+            val desc = vulkan_sffi_create_descriptor_set(pipe)
+            val qpool = vulkan_sffi_create_timestamp_pool(2)
+            expect(shader > 0).to_be(true)
+            expect(pipe > 0).to_be(true)
+            expect(desc > 0).to_be(true)
+            expect(qpool > 0).to_be(true)
+            expect(vulkan_sffi_bind_buffer(desc, 0, scene_buf)).to_be(true)
+            expect(vulkan_sffi_bind_buffer(desc, 1, proof_buf)).to_be(true)
+
+            val submit_ns = time_now_unix_micros() * 1000
+            val cmd = vulkan_sffi_begin_compute()
+            expect(cmd > 0).to_be(true)
+            expect(vulkan_sffi_bind_pipeline(cmd, pipe)).to_be(true)
+            expect(vulkan_sffi_bind_descriptors(cmd, desc)).to_be(true)
+            expect(vulkan_sffi_push_constants(cmd, pipe, u32_to_bytes_le(8u32))).to_be(true)
+            expect(vulkan_sffi_cmd_reset_timestamp_pool(cmd, qpool, 0, 2)).to_be(true)
+            expect(vulkan_sffi_cmd_write_timestamp(cmd, false, qpool, 0)).to_be(true)
+            expect(vulkan_sffi_dispatch(cmd, 1, 1, 1)).to_be(true)
+            expect(vulkan_sffi_cmd_write_timestamp(cmd, true, qpool, 1)).to_be(true)
+            expect(vulkan_sffi_end_compute(cmd)).to_be(true)
+
+            val fence = vulkan_sffi_submit_no_wait(cmd)
+            expect(fence > 0).to_be(true)
+            expect(vulkan_sffi_wait_fence(fence, 1000000000)).to_be(true)
+            val complete_ns = time_now_unix_micros() * 1000
+
+            val t0 = vulkan_sffi_read_timestamp_tick(qpool, 0)
+            val t1 = vulkan_sffi_read_timestamp_tick(qpool, 1)
+            expect(t0 >= 0).to_be(true)
+            expect(t1 >= t0).to_be(true)
+
+            val proof = vulkan_sffi_read_buffer_bytes(proof_buf, 4, 0)
+            expect(proof).to_equal([0xE5u8, 0x46u8, 0x5Du8, 0x87u8])
+
+            val evidence = Engine2dGpuDeviceEvidence(
+                binary_identity: "simple-gb10-jit",
+                device_name: session.device_name,
+                device_type: session.device_type,
+                driver_identity: session.driver_identity,
+                host_submit_ns: submit_ns,
+                host_complete_ns: complete_ns,
+                device_timestamp_available: true,
+                device_begin_ticks: t0,
+                device_end_ticks: t1,
+                transfer_bytes: 32,
+                negative_control_passed: true
+            )
+            val authority = Engine2dPackedCompletionAuthorityV1(
+                completion_handle: fence as u64,
+                owner_identity: 0x564B31u64,
+                queue_handle: req.queue_handle,
+                backend_handle: req.backend_handle,
+                queue_generation: req.queue_generation,
+                operation_generation: req.operation_generation,
+                scene_generation: req.scene_generation,
+                surface_generation: req.surface_generation,
+                arena_generation: req.arena_generation,
+                evidence: evidence
+            )
+            val outcome = engine2d_draw_ir_runtime_queue_complete_packed_with_authority(
+                queued, queue, engine2d_packed_completion_ledger_new(), Some(authority)
+            )
+            expect(outcome.admitted).to_be(true)
+            expect(outcome.receipt.phase).to_equal(ENGINE2D_GPU_PHASE_COMPLETED)
+            expect(outcome.receipt.device_execution_proven).to_be(true)
+            expect(outcome.receipt.routing_evidence_only).to_be(false)
+
+            step("Fence-gated retirement refuses zero/unknown fences and retires once signaled")
+            val blocked = engine2d_draw_ir_runtime_queue_retire_packed_after_fence(outcome.receipt, queue, 0)
+            expect(blocked.phase).to_equal(ENGINE2D_GPU_PHASE_COMPLETED)
+            val unknown_fence = engine2d_draw_ir_runtime_queue_retire_packed_after_fence(outcome.receipt, queue, fence + 99999)
+            expect(unknown_fence.phase).to_equal(ENGINE2D_GPU_PHASE_COMPLETED)
+            val retired = engine2d_draw_ir_runtime_queue_retire_packed_after_fence(outcome.receipt, queue, fence)
+            expect(retired.phase).to_equal(ENGINE2D_GPU_PHASE_RETIRED)
+
+            expect(vulkan_sffi_destroy_fence(fence)).to_be(true)
+            expect(vulkan_sffi_destroy_timestamp_pool(qpool)).to_be(true)
+            expect(vulkan_sffi_destroy_descriptor_set(desc)).to_be(true)
+            expect(vulkan_sffi_destroy_pipeline(pipe)).to_be(true)
+            expect(vulkan_sffi_destroy_shader(shader)).to_be(true)
+            expect(vulkan_sffi_free_buffer(proof_buf)).to_be(true)
+            expect(vulkan_sffi_free_buffer(scene_buf)).to_be(true)
+            session.release()
+            engine2d_host_gpu_runtime_reset()
+    )

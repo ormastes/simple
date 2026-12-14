@@ -11,6 +11,7 @@
 # macro, so adding/removing users cannot change it (plan §6.3).
 
 use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache.canonical_identity.{canonical_frame_end_v1}
 use compiler.common.cache_contract.hash_algorithm_registry_v1.{DigestV1, HASH_ALGO_SHA256_V1,
     digest_v1_new, digest_v1_text, digest_v1_parse, digest_v1_identity_ok}
 use compiler.common.cache_contract.semantic_query_read_manifest_v1.{SemanticCoverageV1,
@@ -286,16 +287,17 @@ class _CursorV1:
     pos: i64
     ok: bool
 
-fn _cursor_read_v1(cur: _CursorV1) -> text:
+fn _cursor_read_v1(mut cur: _CursorV1) -> text:
     if not cur.ok: return ""
     var colon = -1
     var i = cur.pos
-    while i < cur.data.len() and i < cur.pos + 12:
-        if cur.data.substring(i, i + 1) == ":":
+    val size = cur.data.byte_len()
+    while i < size and i < cur.pos + 12:
+        val ch = cur.data.byte_at(i)
+        if ch == 58:
             colon = i
             break
-        val ch = cur.data.substring(i, i + 1)
-        if ch < "0" or ch > "9":
+        if ch < 48 or ch > 57:
             cur.ok = false
             return ""
         i = i + 1
@@ -303,13 +305,18 @@ fn _cursor_read_v1(cur: _CursorV1) -> text:
         cur.ok = false
         return ""
     val n = cur.data.substring(cur.pos, colon).to_i64()
-    if n < 0 or n > macro_reference_max_text_v1() or colon + 1 + n > cur.data.len():
+    if n < 0 or n > macro_reference_max_text_v1():
         cur.ok = false
         return ""
-    cur.pos = colon + 1 + n
-    cur.data.substring(colon + 1, colon + 1 + n)
+    # Frame lengths count scalars, but the cursor addresses UTF-8 bytes.
+    val end_byte = canonical_frame_end_v1(cur.data, colon + 1, n)
+    if end_byte < 0:
+        cur.ok = false
+        return ""
+    cur.pos = end_byte
+    cur.data.substring(colon + 1, end_byte)
 
-fn _cursor_count_v1(cur: _CursorV1) -> i64:
+fn _cursor_count_v1(mut cur: _CursorV1) -> i64:
     val t = _cursor_read_v1(cur)
     if not cur.ok: return 0
     for ch in t.chars():
@@ -325,7 +332,7 @@ fn _cursor_count_v1(cur: _CursorV1) -> i64:
         return 0
     n
 
-fn _cursor_list_v1(cur: _CursorV1) -> [text]:
+fn _cursor_list_v1(mut cur: _CursorV1) -> [text]:
     val n = _cursor_count_v1(cur)
     var out: [text] = []
     var i = 0
@@ -348,11 +355,11 @@ fn _seal_v1(magic: text, payload: text) -> text:
 
 fn _unseal_v1(magic: text, data: text) -> text:
     # Returns the payload, or "\0" sentinel on failure.
-    if data.len() < magic.len() + 67: return "\0"
-    if data.substring(0, magic.len() + 1) != magic + "\n": return "\0"
-    val seal_at = data.len() - 66
+    if data.byte_len() < magic.byte_len() + 67: return "\0"
+    if data.substring(0, magic.byte_len() + 1) != magic + "\n": return "\0"
+    val seal_at = data.byte_len() - 66
     if data.substring(seal_at, seal_at + 2) != "\n#": return "\0"
-    val payload = data.substring(magic.len() + 1, seal_at)
+    val payload = data.substring(magic.byte_len() + 1, seal_at)
     if sha256_text(magic + payload) != data.substring(seal_at + 2, data.byte_len()): return "\0"
     payload
 
@@ -365,7 +372,7 @@ fn _entry_put_v1(e: MacroDefinitionEntryV1) -> text:
         _put_list_v1(e.generated_member_names) + _frame_v1(e.generated_member_root) +
         _frame_v1(e.exported_surface_digest)
 
-fn _entry_read_v1(cur: _CursorV1) -> MacroDefinitionEntryV1:
+fn _entry_read_v1(mut cur: _CursorV1) -> MacroDefinitionEntryV1:
     val id = MacroDefIdV1(package: _cursor_read_v1(cur), module: _cursor_read_v1(cur),
         namespace: _cursor_read_v1(cur), binder: _cursor_read_v1(cur))
     val name = _cursor_read_v1(cur)
@@ -414,7 +421,7 @@ pub fn macro_definition_table_decode_v1(data: text) -> MacroDefinitionTableDecod
         entries.push(_entry_read_v1(cur))
         i = i + 1
     val table = MacroDefinitionTableV1(schema: schema, module_id: module_id, entries: entries)
-    if not cur.ok or cur.pos != payload.len() or not macro_definition_table_valid_v1(table):
+    if not cur.ok or cur.pos != payload.byte_len() or not macro_definition_table_valid_v1(table):
         return MacroDefinitionTableDecodeV1(ok: false, value: _empty_def_table_v1(), error: "payload")
     MacroDefinitionTableDecodeV1(ok: true, value: table, error: "")
 
@@ -428,7 +435,7 @@ fn _use_put_v1(u: MacroUseV1) -> text:
         _frame_v1(u.absence_witness) + _frame_v1(u.expand_key) +
         _frame_v1(macro_use_status_tag_v1(u.status)) + _frame_v1(u.coverage)
 
-fn _use_read_v1(cur: _CursorV1) -> MacroUseV1:
+fn _use_read_v1(mut cur: _CursorV1) -> MacroUseV1:
     val src = _cursor_read_v1(cur)
     val region = _cursor_read_v1(cur)
     val stable = _cursor_read_v1(cur)
@@ -476,7 +483,7 @@ pub fn macro_use_table_decode_v1(data: text) -> MacroUseTableDecodeV1:
         uses.push(_use_read_v1(cur))
         i = i + 1
     val table = MacroUseTableV1(schema: schema, module_id: module_id, uses: uses)
-    if not cur.ok or cur.pos != payload.len() or not macro_use_table_valid_v1(table):
+    if not cur.ok or cur.pos != payload.byte_len() or not macro_use_table_valid_v1(table):
         return MacroUseTableDecodeV1(ok: false, value: _empty_use_table_v1(), error: "payload")
     MacroUseTableDecodeV1(ok: true, value: table, error: "")
 

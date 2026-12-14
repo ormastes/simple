@@ -1,5 +1,7 @@
 # Stage 4 delayed explicit-import facade origin loses precedence
 
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
+
 ## Closed 2026-11-25 — fix and regression spec confirmed in-tree
 
 Verified at release/1.0.0 HEAD (`ae1572aeb67`, worktree `wt-p2w5-al`) by

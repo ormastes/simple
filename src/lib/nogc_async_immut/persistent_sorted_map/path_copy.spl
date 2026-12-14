@@ -13,7 +13,7 @@
 # is never modified.
 #
 # Insert is O(log n) with at most 2 rotations + 1 color flip per level.
-# Delete uses a simplified rebuild approach for correctness.
+# Delete rebuilds the remaining entries through rb_insert.
 
 use std.persistent_sorted_map.rb_node.{RB_RED, RB_BLACK, RbNode, rb_is_red, rb_is_black}
 
@@ -176,11 +176,13 @@ pub fn rb_remove<K, V>(node: RbNode<K, V>?, key: K, compare: fn(K, K) -> i64) ->
     if not has_key:
         return node
     val entries = rb_collect_except(node, key, compare)
-    val n = entries.len()
-    if n == 0:
-        return None
-    # Rebuild a balanced tree from the sorted entries
-    rb_build_from_sorted(entries, lo: 0, hi: n - 1)
+    # ponytail: O(n log n) rebuild through rb_insert, which keeps every LLRB
+    # invariant (an all-black median split broke black-height unless n+1 is a
+    # power of two). Upgrade path: true LLRB delete (move-red-left/right).
+    var out: RbNode<K, V>? = None
+    for pair in entries:
+        out = rb_insert(out, pair.0, pair.1, compare)
+    out
 
 # Check if a key exists in the tree. Iterative for efficiency.
 fn rb_has_key<K, V>(node: RbNode<K, V>?, key: K, compare: fn(K, K) -> i64) -> bool:
@@ -209,19 +211,3 @@ fn rb_collect_except_into<K, V>(node: RbNode<K, V>?, exclude_key: K, compare: fn
     if cmp != 0:
         acc.push((node.key, node.value))
     rb_collect_except_into(node.right, exclude_key, compare, acc)
-
-# Build a balanced black-height-uniform tree from a sorted array of (key, value) pairs.
-# Uses a median-split approach to create a perfectly balanced BST, then colors it
-# as a valid red-black tree (all black nodes for simplicity - valid RB tree).
-# @tag(lo=range_start, hi=range_end)
-pub fn rb_build_from_sorted<K, V>(entries: [(K, V)], lo: i64, hi: i64) -> RbNode<K, V>?:
-    if lo > hi:
-        return None
-    if lo == hi:
-        val pair = entries[lo]
-        return RbNode(color: RB_BLACK, key: pair.0, value: pair.1, left: None, right: None)
-    val mid = lo + ((hi - lo) / 2)
-    val pair = entries[mid]
-    val left = rb_build_from_sorted(entries, lo: lo, hi: mid - 1)
-    val right = rb_build_from_sorted(entries, lo: mid + 1, hi: hi)
-    RbNode(color: RB_BLACK, key: pair.0, value: pair.1, left: left, right: right)

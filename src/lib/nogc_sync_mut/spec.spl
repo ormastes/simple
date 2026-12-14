@@ -66,6 +66,12 @@ fn _bdd_record_result(passed: i64):
         val _ = atomic_int_fetch_add(_bdd_hir_exec_cell, 1)
         if passed == 0:
             val _ = atomic_int_fetch_add(_bdd_hir_fail_cell, 1)
+        # Also feed the interpreter's own counters: the pure-Simple `run`
+        # lane reads them for its end-of-file verdict
+        # (cli_report_interpret_result, src/app/io/_CliCommands/run_commands.spl).
+        # Not in aggregate mode, whose ledger owner reports the results.
+        if not _aggregate_active():
+            rt_bdd_record_result(passed)
     else:
         rt_bdd_record_result(passed)
 
@@ -203,8 +209,17 @@ fn _expect_compare_num(sa: text, sb: text) -> i64:
         return 1
     0
 
+# The expect value is erased (`ExpectHelper.value: any`), so the matcher
+# helpers that inspect it are unsafe-scoped: `any` and `nil` are unsafe-only.
+# `to_be_nil` is the raw-nil matcher; `to_be_none` / `to_be_some` ask for
+# Optional presence with `.is_some()`, never a nil comparison.
+@unsafe(reason: "raw-nil matcher over an erased expect value", capabilities: [type_erasure])
 fn _expect_is_nil(candidate: any?) -> bool:
     candidate.is_none()
+
+@unsafe(reason: "Optional presence of an erased expect value", capabilities: [type_erasure])
+fn _expect_is_present(candidate: any?) -> bool:
+    candidate.is_some()
 
 fn _expect_array_contains(arr: [any], item) -> bool:
     if arr.len() <= 0:
@@ -1690,6 +1705,17 @@ impl ExpectScalarMatcher for i64:
         helper.to_match(pattern)
         _expect_helper_slots = [helper]
 
+# Erased matcher boundary (doc/08_tracking/bug/seed_to_be_none_lowered_to_nil_compare_2026-12-09.md):
+# `expect(value)` returns an `i64` token dispatched through
+# `impl ExpectScalarMatcher for i64` over the single module-global
+# `_expect_helper_slots: [ExpectHelper]` slot, so one slot serves every subject
+# type (scalars, text, collections, objects, Optionals, raw nil). Simple
+# generics are erased today (`doc/07_guide/language/type_system.md`), so a
+# generic `ExpectHelper<T>` in `[ExpectHelper<any>]` would still erase `value`
+# to `any` while breaking the non-generic `ExpectHelper__<matcher>` symbol
+# contract used by the self-hosted interpreter. `any` stays confined to this
+# field and the `@unsafe(capabilities: [type_erasure])` leaf predicates
+# `_expect_is_nil` / `_expect_is_present` called inside `unsafe(...)` blocks.
 pub class ExpectHelper:
     value: any
     negated: bool
@@ -1743,7 +1769,8 @@ pub class ExpectHelper:
 
     fn to_be_nil():
         _expect_begin_matcher(self.implicit_error)
-        val is_nil = _expect_is_nil(self.value)
+        val is_nil = unsafe(capabilities: [type_erasure]):
+            _expect_is_nil(self.value)
         if self.negated:
             if is_nil:
                 fail_assertion("Expected value to NOT be nil")
@@ -1754,7 +1781,8 @@ pub class ExpectHelper:
 
     fn to_be_none():
         _expect_begin_matcher(self.implicit_error)
-        val is_none = _expect_is_nil(self.value)
+        val is_none = unsafe(capabilities: [type_erasure]):
+            not _expect_is_present(self.value)
         if self.negated:
             if is_none:
                 fail_assertion("Expected value to NOT be None")
@@ -1765,12 +1793,13 @@ pub class ExpectHelper:
 
     fn to_be_some():
         _expect_begin_matcher(self.implicit_error)
-        val is_none = _expect_is_nil(self.value)
+        val is_some = unsafe(capabilities: [type_erasure]):
+            _expect_is_present(self.value)
         if self.negated:
-            if not is_none:
+            if is_some:
                 fail_assertion("Expected value to NOT be Some")
         else:
-            if is_none:
+            if not is_some:
                 fail_assertion("Expected Some, got None")
         ()
 

@@ -20,6 +20,9 @@ use std.spec.{describe, it, expect}
 use std.spec.step
 use compiler.interp.execution.tiered_jit.{TieredJitConfig, JitTier}
 use compiler.interp.execution.tiered_jit_manager.{TieredJitManager}
+use compiler.interp.execution.jit_cache_witness_v1.{
+    JitEngineKindV1, JitAdmissionStatusV1
+}
 use std.jit.tiered_jit.{HotFunction, std_tiered_jit_manager_create}
 use compiler.driver.driver_pipeline_execution.{ordered_jit_mir_modules_v1}
 use compiler.mir.mir_instructions.{MirModule}
@@ -320,3 +323,66 @@ describe "Wave B5 tiered JIT negative cache, honest Tier-2, and entry order":
         m.cleanup()
         expect(m.jit_handle).to_equal(0)
         expect(m.jit_created()).to_equal(false)
+
+describe "TieredJitManager cache witness validation and generation ledger":
+    it "records a cache witness on promotion and invalidates native cache on source or context mismatch":
+        # @req: REQ-COMPILER-JIT-WITNESS-V1
+        step("Promote function, verify matching witness admits call, then invalidate on mismatched source")
+        var m = TieredJitManager.create(quiet_tiered_config())
+        val src = valid_minus_one_src()
+        m.register_function("jit_dec_one", src)
+        var i = 0
+        while i < 4:
+            m.record_call("jit_dec_one")
+            i = i + 1
+
+        val cached_opt = m.get_cache_witness("jit_dec_one")
+        expect(cached_opt.is_some()).to_equal(true)
+        val cached = cached_opt.unwrap()
+        expect(cached.opt_tier).to_equal(JitEngineKindV1.FastJit)
+        expect(m.get_generation_ledger().live_count.value).to_equal(1)
+        expect(m.get_generation_ledger().active_generation.value).to_equal(1)
+
+        expect(m.validate_cached_source("jit_dec_one", src, JitTier.Fast)).to_equal(JitAdmissionStatusV1.Admitted)
+        val ok_res = m.call_i64_checked_witness("jit_dec_one", 11, cached)
+        expect(ok_res.is_ok()).to_equal(true)
+        expect(ok_res.unwrap()).to_equal(10)
+
+        # Mismatched source invalidates cache, retires generation, and rejects native call
+        val altered_src = "fn jit_dec_one(x: i64) -> i64:\n    x - 2\n"
+        expect(m.validate_cached_source("jit_dec_one", altered_src, JitTier.Fast)).to_equal(JitAdmissionStatusV1.RejectedWitnessMismatch)
+        expect(m.is_native("jit_dec_one")).to_equal(false)
+        expect(m.get_tier("jit_dec_one")).to_equal(JitTier.Interpreted)
+        expect(m.get_cache_witness("jit_dec_one").is_none()).to_equal(true)
+        expect(m.get_generation_ledger().live_count.value).to_equal(0)
+        expect(m.witness_invalidation_count()).to_equal(1)
+        expect(m.call_i64_checked_witness("jit_dec_one", 11, cached).is_err()).to_equal(true)
+        m.cleanup()
+
+    it "invalidates cached entries when witness context changes and enforces generation cap":
+        # @req: REQ-COMPILER-JIT-WITNESS-V1
+        step("Verify generation cap blocks second promotion and context change invalidates live cache")
+        var m = TieredJitManager.create(quiet_tiered_config())
+        m.set_max_live_generations(1)
+        m.register_function("jit_dec_one", valid_minus_one_src())
+        m.register_function("jit_add_two", "fn jit_add_two(x: i64) -> i64:\n    x + 2\n")
+        var i = 0
+        while i < 4:
+            m.record_call("jit_dec_one")
+            i = i + 1
+        expect(m.is_native("jit_dec_one")).to_equal(true)
+        expect(m.get_generation_ledger().live_count.value).to_equal(1)
+
+        var j = 0
+        while j < 4:
+            m.record_call("jit_add_two")
+            j = j + 1
+        expect(m.is_native("jit_add_two")).to_equal(false)
+        expect(m.compile_failure_error("jit_add_two")).to_contain("E-JIT-GENERATION-CAP")
+
+        # Changing ABI/build context invalidates cached native entry and retires its generation
+        m.configure_witness_context("build-2", "host-native", "abi-v2")
+        expect(m.is_native("jit_dec_one")).to_equal(false)
+        expect(m.get_generation_ledger().live_count.value).to_equal(0)
+        expect(m.witness_invalidation_count()).to_equal(1)
+        m.cleanup()

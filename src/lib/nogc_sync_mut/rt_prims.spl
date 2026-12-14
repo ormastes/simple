@@ -1,0 +1,45 @@
+# Runtime primitives with no path, file, or process argument: clocks, thread
+# sleep, and environment reads (unit rt-base). Each wrapper is one direct
+# runtime call. Moved out of std.nogc_sync_mut.io_runtime (lib-split stage 1,
+# semantic_library_units.md) so low units can use them without depending on the
+# I/O unit; io_runtime re-exports every name here, so its importers are
+# unchanged. Text hashing lives in the core leaf std.nogc_sync_mut.hash_prim and
+# the clock/sleep wrappers in the core leaf std.nogc_sync_mut.time_prim, both
+# re-exported here; those two leaves are the only imports.
+
+use std.nogc_sync_mut.hash_prim.{hash_text, rt_hash_text}
+use std.nogc_sync_mut.time_prim.{time_now_unix_micros, thread_sleep, time_now_monotonic_ms, rt_time_now_unix_micros, rt_thread_sleep, rt_time_now_monotonic_ms}
+
+@unsafe(reason: "raw nullable environment lookup; wrapper normalizes absence", capabilities: [ffi])
+extern fn rt_env_get(key: text) -> text?
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in env_get", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn env_get(key: text) -> text:
+    val value = unsafe(capabilities: [ffi]):
+        rt_env_get(key)
+    value ?? ""
+
+# NOTE (env_get_nil_coalesce_dead_fallback_2026-07-25): `env_get` above returns
+# a NON-nullable `text`, so the extremely common `env_get(k) ?? default` idiom is
+# a DEAD fallback -- `??` never fires on `""` and the caller silently gets the
+# empty string instead of its default. `env_get` itself cannot change return type
+# without touching ~680 call sites whose imports must each be checked, so the
+# correct-by-construction sibling lives here instead. Prefer it at every new site
+# that wants a default, and migrate old `?? default` sites to it.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in env_get_opt", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+pub fn env_get_opt(key: text) -> text?:
+    """Environment lookup that is nil (not "") when the variable is unset.
+
+    `env_get_opt(k) ?? default` actually takes the default; `env_get(k) ?? default`
+    does not. An explicitly-empty variable also reports nil here, because the two
+    are indistinguishable through `rt_env_get`.
+    """
+    val value = unsafe(capabilities: [ffi]):
+        rt_env_get(key)
+    if (value ?? "") == "":
+        return None
+    value
+
+export env_get, env_get_opt, time_now_unix_micros, thread_sleep, time_now_monotonic_ms, hash_text
+export rt_env_get, rt_time_now_unix_micros, rt_thread_sleep, rt_hash_text, rt_time_now_monotonic_ms

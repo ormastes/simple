@@ -3281,6 +3281,7 @@ pub extern "C" fn rt_cuda_get_error_string(error_code: i64) -> *const c_char {
         -500 => c"CUDA_ERROR_NOT_FOUND".as_ptr(),
         -700 => c"CUDA_ERROR_ILLEGAL_ADDRESS".as_ptr(),
         -701 => c"CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES".as_ptr(),
+        -716 => c"CUDA_ERROR_MISALIGNED_ADDRESS".as_ptr(),
         _ => c"CUDA_ERROR_UNKNOWN".as_ptr(),
     }
 }

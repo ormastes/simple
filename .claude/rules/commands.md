@@ -25,6 +25,7 @@ bin/simple todo-scan                # Update TODO tracking
 bin/simple bug-add --id=X           # Add bug
 bin/simple bug-gen                  # Generate bug report
 bin/simple-free claim helper: sh scripts/check/bug-claim.shs claim|heartbeat|release|done|status|list-active|reap|show --intent ...   # see doc/07_guide/infra/tracking/bug_fix_claims.md
+bin/simple-free todo claim helper: sh scripts/check/todo-claim.shs claim|claim-many|heartbeat|heartbeat-session|release|release-many|done|status|list-active|reap|show --intent ...   # see doc/07_guide/infra/tracking/todo_work_claims.md
 ```
 
 ## A `src/lib/**` change needs NO build (measured 2026-08-09)
@@ -59,8 +60,11 @@ path containing a `build/` component, and `git add` on it is a silent no-op.)
 
 **The mechanism is partly wired; recursive target traversal is still missing:**
 - `src/lib/simple.sdn` already declares `name/version/type: library/dependencies:`
-  — real target edges. Read only by `src/app/info/main.spl:116` (display) and a
-  lint-profile reader. **No build path traverses `dependencies:`.**
+  — real target edges. They ARE walked recursively (cycle/missing = error) by
+  `library_unit_manifest_closure_v1` (`driver_build/library_unit_manifest_v1.spl`),
+  which feeds `simple build units`, `simple build doctor` and
+  `scripts/check/check-library-unit-drift.shs`; `simple info` displays them.
+  **No compile/link path traverses `dependencies:` yet** (see the gap below).
 - `action_key.spl:250` implements `interface_digest_of` canonically
   (`simple/interface/v1`), with `ActionDep.iface_digest` and dependency sorting
   on `(module_id, iface_digest)`. SIF, SMF, incremental producer identity, and

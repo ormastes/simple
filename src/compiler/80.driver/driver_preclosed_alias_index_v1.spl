@@ -1,3 +1,5 @@
+use compiler.driver.driver_preclosed_alias_authority_v2.{PreclosedAliasMapV2, preclosed_alias_map_originals_v2, preclosed_alias_semantic_digest_v2}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 # Shared preclosed alias index (bug
 # unit_child_replays_preclosed_alias_walk_2026-11-28).
 #
@@ -222,3 +224,30 @@ pub fn driver_preclosed_source_aliases_indexed_v1(sources: [SourceFile], source_
             published = preclosed_alias_index_publish_v1(queue, sources.len(), stamp, encodable.unwrap())
         print "[preclosed-alias] index miss reason={hit.unwrap_err()} rows={sources.len()} aliases={computed.unwrap().len() - sources.len()} published={published}"
     computed
+
+# The parent map is independently request-bound; an index hit never grants
+# authority to change a physical target even when its input stamp is intact.
+@allow(primitive_api) # reason: existing alias index rollback switch
+pub fn driver_preclosed_source_aliases_authenticated_v2(sources: [SourceFile],
+        root: text, map: PreclosedAliasMapV2, map_digest: text, enabled: bool,
+        queue: text) -> Result<[SourceFile], text>:
+    if preclosed_alias_semantic_digest_v2(map)? != map_digest:
+        return Err("preclosed alias parent map digest mismatch")
+    val expected_rows = preclosed_alias_map_originals_v2(root, map, sources)?
+    var names: [text] = []
+    for i in map.original_count..map.names.len():
+        names = names.push(map.names[i])
+    val expected = PreclosedAliasIndexRowsV1(rows: expected_rows, names: names)
+    val stamp = "parent-v2:{map_digest}"
+    if enabled and queue != "":
+        val path = preclosed_alias_index_path_v1(queue)
+        if not file_exists(path):
+            val _published = preclosed_alias_index_publish_v1(queue, sources.len(), stamp, expected)
+        if file_exists(path):
+            val wire = file_read_regular_no_follow_bounded(path, 32 * 1024 * 1024)?
+            val actual = preclosed_alias_index_decode_v1(sources.len(), stamp, wire)?
+            if actual.rows != expected.rows or actual.names != expected.names:
+                return Err("preclosed alias index differs from authenticated parent map")
+    driver_entry_resolver_cache_release_v1()
+    driver_entry_sync_resolver_cwd_v1()
+    Ok(preclosed_alias_index_apply_v1(sources, expected))

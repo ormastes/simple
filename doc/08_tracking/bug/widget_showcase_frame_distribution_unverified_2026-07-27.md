@@ -1,5 +1,7 @@
 # Widget Showcase Frame Distribution Is Not Yet Verified
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 ## Partially resolved 2026-11-25 (release/1.0.0, worktree wt-p3-baf) — spec realigned to the landed p50/p95 fix; one example remains environment-blocked
 
 Runner limitation stated up front: the only runnable binary here is the

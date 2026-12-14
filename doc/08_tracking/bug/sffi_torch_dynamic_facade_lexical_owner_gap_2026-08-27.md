@@ -70,3 +70,19 @@ always-inline `_raw` lexical owners (PR #13948). The only unowned raw calls left
 Static audit: `sh scripts/check/check-torch-dyn-facade-lexical-owner.shs` (fail-closed, selftest,
 empty baseline, stale-entry detection). Remaining acceptance items (benchmark, JIT/native parity,
 sealed admission) are tracked in todo 911. Not natively executed (needs a native binary).
+
+---
+
+## 2026-12-09 Verification & Cleanup (w7-5 bugs-3, branch `work/goal-w7-p2-sffi-895-910-911-20261209`)
+
+- Cleanup: removed redundant local `extern fn rt_ptr_read_i32` declaration in `src/lib/common/torch/dyn_sffi_tensor_ops.spl` (already imported from `std.nogc_sync_mut.ptr.raw`).
+- Static gates:
+  - `sh scripts/check/check-torch-dyn-facade-lexical-owner.shs`: PASS (`9 file(s) checked, 0 baselined raw call site group(s), 0 new, 0 stale`).
+  - `sh scripts/audit/torch-dyn-sffi-authority.shs`: PASS (`owner_raw_calls=37 local_extern_decls=0 wrapper_unsafe_blocks=0 legacy_abi=fail_closed explicit_alloc_lookup_lock_loop=none`).
+  - `sh scripts/check/check-torch-dyn-facade-registration-parity.shs`: PASS (`68 facade symbol(s) x 3 lanes checked, 96 baselined gap(s), 0 new, 0 stale`).
+- Unit specs (`--mode=interpreter`):
+  - `test/01_unit/lib/common/torch/dyn_sffi_lexical_owner_spec.spl`: 7/7 PASS
+  - `test/01_unit/lib/common/torch/dyn_sffi_ops_readiness_spec.spl`: 20/20 PASS
+  - `test/01_unit/lib/common/torch/dyn_sffi_registration_parity_spec.spl`: 2/2 PASS
+  - `test/01_unit/lib/common/torch/dyn_sffi_tensor_ops_status_spec.spl`: 7/7 PASS
+- Pre-existing residuals confirmed (other lanes): `torch_device_placement_status_spec.spl` (5/7 PASS, 2 FAIL), `torch_training_seed_status_spec.spl` (1/3 PASS, 2 FAIL). Native libtorch execution/benchmark and sealed-complete admission remain open.

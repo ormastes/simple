@@ -463,6 +463,10 @@ val cubed = 2 ** 3       # 8
 
     The exponentiation operator raises a number to a power.
     Right-associative: 2 ** 3 ** 2 means 2 ** (3 ** 2).
+    Integer `**` wraps at the operands' declared width (`u8`: `2 ** 8 == 0`)
+    and rejects a negative exponent with a runtime error
+    (`negative exponent not supported for integers`); use a float base for
+    negative exponents (`2.0 ** -1.0 == 0.5`).
 
 ### Scenario: with integers
 

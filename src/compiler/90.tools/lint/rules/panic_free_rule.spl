@@ -33,14 +33,20 @@ struct PanicFact:
     owner: text
     scope_indent: i64
 
-fn pf_is_digit(ch: text) -> bool:
-    ch >= "0" and ch <= "9"
+# Only ASCII punctuation separates tokens. Keep every byte of a UTF-8
+# identifier together and slice the original text only at token boundaries.
+fn pf_word_at(code: text, offset: i64) -> bool:
+    if code.byte_at(offset) >= 128: return true
+    nil_lint_is_word_char(code.substring(offset, offset + 1))
+
+fn pf_is_digit(ch: i64) -> bool:
+    ch >= 48 and ch <= 57
 
 
 fn pf_strip_header(trimmed: text, keyword: text) -> text:
     # `if cond:` -> `cond`; returns "" when the line is not that header.
     if not trimmed.starts_with(keyword + " "): return ""
-    var body = trimmed.substring(keyword.len() + 1, trimmed.byte_len()).trim()
+    var body = trimmed.substring(keyword.byte_len() + 1, trimmed.byte_len()).trim()
     val colon = pf_header_colon(body)
     if colon < 0: return ""
     body.substring(0, colon).trim()
@@ -49,11 +55,11 @@ fn pf_header_colon(body: text) -> i64:
     # First `:` at bracket depth 0 (the header terminator).
     var depth = 0
     var i = 0
-    while i < body.len():
-        val ch = body.substring(i, i + 1)
-        if ch == "(" or ch == "[" or ch == "{{": depth = depth + 1
-        elif ch == ")" or ch == "]" or ch == "}": depth = depth - 1
-        elif ch == ":" and depth == 0: return i
+    while i < body.byte_len():
+        val ch = body.byte_at(i)
+        if ch == 40 or ch == 91 or ch == 123: depth = depth + 1
+        elif ch == 41 or ch == 93 or ch == 125: depth = depth - 1
+        elif ch == 58 and depth == 0: return i
         i = i + 1
     -1
 
@@ -158,16 +164,15 @@ fn pf_receiver_before(code: text, end: i64) -> text:
     # Identifier/field chain ending just before `end` (e.g. `self.items`).
     var start = end
     while start > 0:
-        val ch = code.substring(start - 1, start)
-        if nil_lint_is_word_char(ch) or ch == ".": start = start - 1
+        if pf_word_at(code, start - 1) or code.byte_at(start - 1) == 46: start = start - 1
         else: break
     code.substring(start, end)
 
-fn pf_match_close(code: text, open_at: i64, open_ch: text, close_ch: text) -> i64:
+fn pf_match_close(code: text, open_at: i64, open_ch: i64, close_ch: i64) -> i64:
     var depth = 0
     var i = open_at
-    while i < code.len():
-        val ch = code.substring(i, i + 1)
+    while i < code.byte_len():
+        val ch = code.byte_at(i)
         if ch == open_ch: depth = depth + 1
         elif ch == close_ch:
             depth = depth - 1
@@ -188,18 +193,18 @@ fn pf_finding(code: text, message: text, fix: text, line_num: i64, col: i64) -> 
 fn pf_index_findings(code: text, facts: [PanicFact], line_num: i64) -> [StaticLintFinding]:
     var out: [StaticLintFinding] = []
     var i = 1
-    while i < code.len():
-        if code.substring(i, i + 1) != "[":
+    while i < code.byte_len():
+        if code.byte_at(i) != 91:
             i = i + 1
             continue
-        val prev = code.substring(i - 1, i)
-        if not (nil_lint_is_word_char(prev) or prev == ")" or prev == "]"):
+        val prev = code.byte_at(i - 1)
+        if not (pf_word_at(code, i - 1) or prev == 41 or prev == 93):
             i = i + 1
             continue
-        val close = pf_match_close(code, i, "[", "]")
+        val close = pf_match_close(code, i, 91, 93)
         if close < 0: break
         val idx = code.substring(i + 1, close).trim()
-        val recv = if prev == ")" or prev == "]": "" else: pf_receiver_before(code, i)
+        val recv = if prev == 41 or prev == 93: "" else: pf_receiver_before(code, i)
         # A slice `xs[a:b]` clamps; a type position (`fn f(a: [T])`) never has a word before `[`.
         if idx != "" and not idx.contains(":") and not pf_index_is_proven(facts, recv, idx) and not (recv != "" and pf_has_fact(facts, "dict", recv, "")):
             val shown = if recv == "": "expr" else: recv
@@ -217,10 +222,10 @@ fn pf_unwrap_findings(code: text, facts: [PanicFact], line_num: i64) -> [StaticL
     var out: [StaticLintFinding] = []
     for kw in [".unwrap()", ".expect("]:
         var start = 0
-        while start < code.len():
+        while start < code.byte_len():
             val at = code.index_of(kw, start)
             if at < 0: break
-            start = at + kw.len()
+            start = at + kw.byte_len()
             val recv = pf_receiver_before(code, at)
             if recv != "" and pf_has_fact(facts, "some", recv, ""): continue
             val shown = if recv == "": "expr" else: recv
@@ -230,37 +235,36 @@ fn pf_unwrap_findings(code: text, facts: [PanicFact], line_num: i64) -> [StaticL
 
 fn pf_divisor_at(code: text, from: i64) -> text:
     var i = from
-    while i < code.len() and code.substring(i, i + 1) == " ": i = i + 1
-    if i >= code.len(): return ""
-    val first = code.substring(i, i + 1)
-    if first == "(":
-        val close = pf_match_close(code, i, "(", ")")
+    while i < code.byte_len() and code.byte_at(i) == 32: i = i + 1
+    if i >= code.byte_len(): return ""
+    if code.byte_at(i) == 40:
+        val close = pf_match_close(code, i, 40, 41)
         if close < 0: return ""
         return code.substring(i, close + 1)
     var j = i
-    while j < code.len():
-        val ch = code.substring(j, j + 1)
-        if nil_lint_is_word_char(ch) or ch == ".": j = j + 1
-        elif ch == "(":
-            val close = pf_match_close(code, j, "(", ")")
+    while j < code.byte_len():
+        val ch = code.byte_at(j)
+        if pf_word_at(code, j) or ch == 46: j = j + 1
+        elif ch == 40:
+            val close = pf_match_close(code, j, 40, 41)
             if close < 0: return code.substring(i, j)
             j = close + 1
         else: break
     code.substring(i, j)
 
 fn pf_is_nonzero_literal(tok: text) -> bool:
-    if tok == "" or not pf_is_digit(tok.substring(0, 1)): return false
+    if tok == "" or not pf_is_digit(tok.byte_at(0)): return false
     if tok.contains("."): return true
     var i = 0
-    while i < tok.len():
-        val ch = tok.substring(i, i + 1)
-        if ch != "0" and ch != "_" and ch != "x" and pf_is_digit(ch): return true
-        if not (pf_is_digit(ch) or ch == "_" or ch == "x"): return true
+    while i < tok.byte_len():
+        val ch = tok.byte_at(i)
+        if ch != 48 and ch != 95 and ch != 120 and pf_is_digit(ch): return true
+        if not (pf_is_digit(ch) or ch == 95 or ch == 120): return true
         i = i + 1
     false
 
 fn pf_is_float_literal(tok: text) -> bool:
-    tok != "" and pf_is_digit(tok.substring(0, 1)) and tok.contains(".") and not tok.contains("..")
+    tok != "" and pf_is_digit(tok.byte_at(0)) and tok.contains(".") and not tok.contains("..")
 
 fn pf_is_float_operand(facts: [PanicFact], tok: text) -> bool:
     tok != "" and (pf_is_float_literal(tok) or pf_has_fact(facts, "float", tok, ""))
@@ -275,11 +279,11 @@ fn pf_type_facts(code: text, trimmed: text, indent: i64, ambiguous: [text]) -> [
     val scope = if is_fn: indent + 1 else: indent
     for pat in [": f64", ": f32", ": Dict<"]:
         var start = 0
-        while start < code.len():
+        while start < code.byte_len():
             val at = code.index_of(pat, start)
             if at < 0: break
-            start = at + pat.len()
-            val after_ok = pat == ": Dict<" or start >= code.len() or not nil_lint_is_word_char(code.substring(start, start + 1))
+            start = at + pat.byte_len()
+            val after_ok = pat == ": Dict<" or start >= code.byte_len() or not pf_word_at(code, start)
             val name = pf_receiver_before(code, at)
             if after_ok and name != "" and not ambiguous.contains(name): facts.push(PanicFact(if pat == ": Dict<": "dict" else: "float", name, "", scope))
     if trimmed.starts_with("val ") or trimmed.starts_with("var "):
@@ -303,7 +307,7 @@ fn pf_line_decls(code: text, trimmed: text) -> [text]:
     # Every name this line declares or annotates: `NAME: T`, `val/var NAME`, `for NAME in`.
     var names: [text] = []
     var start = 0
-    while start < code.len():
+    while start < code.byte_len():
         val at = code.index_of(": ", start)
         if at < 0: break
         start = at + 2
@@ -341,26 +345,27 @@ fn pf_ambiguous_names(codes: [text], first: i64, fn_indent: i64) -> [text]:
 fn pf_div_findings(code: text, facts: [PanicFact], line_num: i64) -> [StaticLintFinding]:
     var out: [StaticLintFinding] = []
     var i = 1
-    while i < code.len():
-        val ch = code.substring(i, i + 1)
-        if ch != "/" and ch != "%":
+    while i < code.byte_len():
+        val ch = code.byte_at(i)
+        if ch != 47 and ch != 37:
             i = i + 1
             continue
-        val prev = code.substring(i - 1, i)
-        val next = if i + 1 < code.len(): code.substring(i + 1, i + 2) else: ""
+        val prev = code.byte_at(i - 1)
+        val next = if i + 1 < code.byte_len(): code.byte_at(i + 1) else: -1
         # Binary operator only: `a / b`, `a % b`, `a /= b`; a left operand must exist.
-        if prev != " " or (next != " " and next != "="):
+        if prev != 32 or (next != 32 and next != 61):
             i = i + 1
             continue
         val op_at = i
-        val from = if next == "=": i + 2 else: i + 1
+        val from = if next == 61: i + 2 else: i + 1
         val divisor = pf_divisor_at(code, from)
         i = from
         if divisor == "" or pf_is_nonzero_literal(divisor): continue
         if pf_has_fact(facts, "nonzero", divisor, ""): continue
         # Float division never panics (IEEE inf/nan): skip when either operand is known float.
         if pf_is_float_operand(facts, divisor) or pf_is_float_operand(facts, pf_receiver_before(code, op_at - 1)): continue
-        out.push(pf_finding("PANIC-W-DIV", "`{ch}` by `{divisor}` may panic: divisor not proven non-zero (upper bound: operand types not fully known)",
+        val operator = code.substring(op_at, op_at + 1)
+        out.push(pf_finding("PANIC-W-DIV", "`{operator}` by `{divisor}` may panic: divisor not proven non-zero (upper bound: operand types not fully known)",
             "`checked_div(<lhs>, {divisor}) ?? <default>`, or guard with `if {divisor} != 0:`", line_num, op_at))
     out
 

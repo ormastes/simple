@@ -21,6 +21,8 @@
 # ============================================================================
 
 use std.io_runtime
+use compiler.common.attributes.{attr_closed_domain_members, attr_suggest_domain_member}
+use compiler.common.suffix_registry.{validate_checked_text_literal}
 
 # ============================================================================
 # Constants
@@ -400,6 +402,388 @@ pub fn check_param_tag(lines: [text], file: text) -> [ParamTagWarning]:
 
         li = li + 1
     warnings
+
+# ============================================================================
+# Typed Attribute Tag Lint (SPL-TAG-001 / E_UNKNOWN_TAG) & Checked Text Literals
+# ============================================================================
+
+# @allow(primitive_api) lint finding carries line number, column, and safe fix flag
+pub struct AttributeTagLintFinding:
+    code: text
+    severity: text       # "WARNING" | "ERROR"
+    domain: text
+    member: text
+    message: text
+    hint: text
+    line_num: i64
+    col: i64
+    file_path: text
+    replacement_line: text
+    has_fix: bool
+
+fn _is_tag_member_known(domain: text, member: text) -> bool:
+    for m in attr_closed_domain_members(domain):
+        if m == member:
+            return true
+    false
+
+fn _find_matching_paren_in_line(line: text, open_idx: i64) -> i64:
+    var depth: i64 = 0
+    var in_quote = ""
+    var i = open_idx
+    val n = line.byte_len()
+    while i < n:
+        val ch = line.slice(i, i + 1)
+        if in_quote != "":
+            if ch == "\\" and i + 1 < n:
+                i = i + 2
+                continue
+            if ch == in_quote:
+                in_quote = ""
+        else:
+            if ch == "\"" or ch == "'":
+                in_quote = ch
+            elif ch == "(":
+                depth = depth + 1
+            elif ch == ")":
+                depth = depth - 1
+                if depth == 0:
+                    return i
+        i = i + 1
+    -1
+
+fn _split_top_args_ranges(inner: text) -> [(i64, i64)]:
+    var out: [(i64, i64)] = []
+    val n = inner.byte_len()
+    var in_quote = ""
+    var pd: i64 = 0
+    var bd: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val ch = inner.slice(i, i + 1)
+        if in_quote != "":
+            if ch == "\\" and i + 1 < n:
+                i = i + 2
+                continue
+            if ch == in_quote:
+                in_quote = ""
+        else:
+            if ch == "\"" or ch == "'":
+                in_quote = ch
+            elif ch == "(":
+                pd = pd + 1
+            elif ch == ")" and pd > 0:
+                pd = pd - 1
+            elif ch == "[":
+                bd = bd + 1
+            elif ch == "]" and bd > 0:
+                bd = bd - 1
+            elif ch == "," and pd == 0 and bd == 0:
+                out.push((start, i))
+                start = i + 1
+        i = i + 1
+    if start < n:
+        out.push((start, n))
+    out
+
+fn _find_top_sep(arg_text: text) -> i64:
+    val n = arg_text.byte_len()
+    var in_quote = ""
+    var i: i64 = 0
+    while i < n:
+        val ch = arg_text.slice(i, i + 1)
+        if in_quote != "":
+            if ch == "\\" and i + 1 < n:
+                i = i + 2
+                continue
+            if ch == in_quote:
+                in_quote = ""
+        else:
+            if ch == "\"" or ch == "'":
+                in_quote = ch
+            elif ch == ":" or ch == "=":
+                return i
+        i = i + 1
+    -1
+
+fn _strip_single_double_quotes(s: text) -> (text, bool):
+    val t = s.trim()
+    val n = t.byte_len()
+    if n >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        val inner = t.slice(1, n - 1)
+        if not inner.contains("\"") and not inner.contains("\\"):
+            return (inner, true)
+    (t, false)
+
+fn _tag_attr_prefix(trimmed: text) -> text:
+    if trimmed.starts_with("@repr("): return "repr"
+    if trimmed.starts_with("@export("): return "export"
+    if trimmed.starts_with("@target("): return "target"
+    if trimmed.starts_with("@must("): return "must"
+    if trimmed.starts_with("@prefer("): return "prefer"
+    if trimmed.starts_with("@error_not("): return "error_not"
+    if trimmed.starts_with("@warn_not("): return "warn_not"
+    if trimmed.starts_with("@task("): return "task"
+    ""
+
+fn _is_checked_suffix_ident_char(b: i64) -> bool:
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+
+fn _scan_checked_literals_on_line(
+    line: text,
+    line_num: i64,
+    file: text,
+    out: [AttributeTagLintFinding]
+) -> [AttributeTagLintFinding]:
+    var findings = out
+    val n = line.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = line.byte_at(i) as i64
+        if b == 35:
+            # '#' comment starts here
+            break
+        if b == 39:
+            # skip single-quoted string
+            i = i + 1
+            while i < n:
+                val sb = line.byte_at(i) as i64
+                if sb == 92 and i + 1 < n:
+                    i = i + 2
+                    continue
+                if sb == 39:
+                    i = i + 1
+                    break
+                i = i + 1
+            continue
+        if b == 34:
+            val is_raw = i > 0 and (line.byte_at(i - 1) as i64) == 114 and (i == 1 or not _is_checked_suffix_ident_char(line.byte_at(i - 2) as i64))
+            val content_start = i + 1
+            var j = content_start
+            var closed = false
+            while j < n:
+                val cb = line.byte_at(j) as i64
+                if not is_raw and cb == 92 and j + 1 < n:
+                    j = j + 2
+                    continue
+                if cb == 34:
+                    closed = true
+                    break
+                j = j + 1
+            if not closed:
+                break
+            val raw_content = line.slice(content_start, j)
+            val after_quote = j + 1
+            if after_quote < n and (line.byte_at(after_quote) as i64) == 95:
+                var k = after_quote + 1
+                while k < n and _is_checked_suffix_ident_char(line.byte_at(k) as i64):
+                    k = k + 1
+                val sfx = line.slice(after_quote + 1, k)
+                var validator_id = ""
+                if sfx == "ip": validator_id = "ip_v4_v6"
+                elif sfx == "ipv4": validator_id = "ipv4"
+                elif sfx == "ipv6": validator_id = "ipv6"
+                elif sfx == "file": validator_id = "file_path_posix"
+                if validator_id != "":
+                    if is_raw and sfx != "file":
+                        findings.push(AttributeTagLintFinding(
+                            code: "E_INVALID_LITERAL_FORMAT",
+                            severity: "ERROR",
+                            domain: "checked_literal",
+                            member: sfx,
+                            message: "_{sfx} does not support raw strings",
+                            hint: "use a plain double-quoted static string literal",
+                            line_num: line_num,
+                            col: i + 1,
+                            file_path: file,
+                            replacement_line: "",
+                            has_fix: false
+                        ))
+                    elif not is_raw and raw_content.contains("{") and raw_content.contains("}"):
+                        findings.push(AttributeTagLintFinding(
+                            code: "E_INVALID_LITERAL_FORMAT",
+                            severity: "ERROR",
+                            domain: "checked_literal",
+                            member: sfx,
+                            message: "_{sfx} does not support interpolated strings",
+                            hint: "use a fallible runtime parser for dynamic strings",
+                            line_num: line_num,
+                            col: i + 1,
+                            file_path: file,
+                            replacement_line: "",
+                            has_fix: false
+                        ))
+                    else:
+                        val res = validate_checked_text_literal(validator_id, raw_content, "posix")
+                        if not res.ok:
+                            findings.push(AttributeTagLintFinding(
+                                code: res.code,
+                                severity: "ERROR",
+                                domain: "checked_literal",
+                                member: sfx,
+                                message: "_{sfx} {res.reason} (expected {res.expected})",
+                                hint: "fix literal at bytes {res.byte_start}..{res.byte_end}",
+                                line_num: line_num,
+                                col: content_start + res.byte_start + 1,
+                                file_path: file,
+                                replacement_line: "",
+                                has_fix: false
+                            ))
+            i = after_quote
+            continue
+        i = i + 1
+    findings
+
+pub fn check_attribute_tags_source(lines: [text], file: text) -> [AttributeTagLintFinding]:
+    """Scan Simple source lines for quoted attribute tags (SPL-TAG-001), unknown closed tags (E_UNKNOWN_TAG), and malformed checked text literals (E_INVALID_LITERAL_FORMAT)."""
+    var findings: [AttributeTagLintFinding] = []
+    var in_docstring = false
+    var docstring_delim = ""
+    var li: i64 = 0
+    while li < lines.len():
+        val line = lines[li]
+        val line_num = li + 1
+        val trimmed = line.trim()
+        # Track triple-quoted docstrings accurately
+        if in_docstring:
+            if line.contains(docstring_delim):
+                in_docstring = false
+                docstring_delim = ""
+            li = li + 1
+            continue
+        if trimmed.starts_with("\"\"\""):
+            val rest = trimmed.slice(3, trimmed.byte_len())
+            if not rest.contains("\"\"\""):
+                in_docstring = true
+                docstring_delim = "\"\"\""
+            li = li + 1
+            continue
+        if trimmed.starts_with("'''"):
+            val rest = trimmed.slice(3, trimmed.byte_len())
+            if not rest.contains("'''"):
+                in_docstring = true
+                docstring_delim = "'''"
+            li = li + 1
+            continue
+        if trimmed == "" or trimmed.starts_with("#"):
+            li = li + 1
+            continue
+
+        val attr_name = _tag_attr_prefix(trimmed)
+        if attr_name != "":
+            val open_paren = line.index_of("(")
+            val close_paren = if open_paren >= 0: _find_matching_paren_in_line(line, open_paren) else: -1
+            if open_paren >= 0 and close_paren > open_paren:
+                val inner = line.slice(open_paren + 1, close_paren)
+                val ranges = _split_top_args_ranges(inner)
+                var new_inner_parts: [text] = []
+                var last_copied: i64 = 0
+                var line_has_fix = false
+                var arg_idx: i64 = 0
+                while arg_idx < ranges.len():
+                    val r = ranges[arg_idx]
+                    val raw_arg = inner.slice(r.0, r.1)
+                    val trimmed_arg = raw_arg.trim()
+                    val sep = _find_top_sep(raw_arg)
+                    var target_domain = ""
+                    var val_rel_start: i64 = 0
+                    var val_raw = raw_arg
+                    if attr_name == "task":
+                        if sep > 0:
+                            val key_name = raw_arg.slice(0, sep).trim()
+                            if key_name == "policy":
+                                target_domain = "task.policy"
+                                val_rel_start = sep + 1
+                                val_raw = raw_arg.slice(sep + 1, raw_arg.byte_len())
+                            elif key_name == "latency_hint":
+                                target_domain = "task.latency_hint"
+                                val_rel_start = sep + 1
+                                val_raw = raw_arg.slice(sep + 1, raw_arg.byte_len())
+                    elif attr_name == "export":
+                        if sep < 0 and arg_idx == 0:
+                            target_domain = "export"
+                    else:
+                        if sep < 0:
+                            target_domain = attr_name
+
+                    if target_domain != "" and trimmed_arg != "":
+                        val (unquoted, was_quoted) = _strip_single_double_quotes(val_raw)
+                        if _is_tag_member_known(target_domain, unquoted):
+                            if was_quoted:
+                                val val_trim = val_raw.trim()
+                                val lead_ws_len = val_raw.index_of(val_trim)
+                                val val_abs_start = r.0 + val_rel_start + lead_ws_len
+                                val val_abs_end = val_abs_start + val_trim.byte_len()
+                                new_inner_parts.push(inner.slice(last_copied, val_abs_start))
+                                new_inner_parts.push(unquoted)
+                                last_copied = val_abs_end
+                                line_has_fix = true
+                                val new_line = line.slice(0, open_paren + 1) + new_inner_parts.join("") + inner.slice(last_copied, inner.byte_len()) + line.slice(close_paren, line.byte_len())
+                                findings.push(AttributeTagLintFinding(
+                                    code: "SPL-TAG-001",
+                                    severity: "WARNING",
+                                    domain: target_domain,
+                                    member: unquoted,
+                                    message: "quoted attribute tag '\"{unquoted}\"' in @{attr_name}; prefer bare '{unquoted}'",
+                                    hint: "replace '\"{unquoted}\"' with bare '{unquoted}'",
+                                    line_num: line_num,
+                                    col: open_paren + 1 + val_abs_start + 1,
+                                    file_path: file,
+                                    replacement_line: new_line,
+                                    has_fix: true
+                                ))
+                        else:
+                            val near = attr_suggest_domain_member(target_domain, unquoted)
+                            val hint_msg = if near != "": "did you mean '{near}'?" else: "expected one of: " + attr_closed_domain_members(target_domain).join(", ")
+                            findings.push(AttributeTagLintFinding(
+                                code: "E_UNKNOWN_TAG",
+                                severity: "ERROR",
+                                domain: target_domain,
+                                member: unquoted,
+                                message: "unknown tag '{unquoted}' in closed domain '{target_domain}'",
+                                hint: hint_msg,
+                                line_num: line_num,
+                                col: open_paren + 1 + r.0 + 1,
+                                file_path: file,
+                                replacement_line: "",
+                                has_fix: false
+                            ))
+                    arg_idx = arg_idx + 1
+                if line_has_fix:
+                    val final_new_line = line.slice(0, open_paren + 1) + new_inner_parts.join("") + inner.slice(last_copied, inner.byte_len()) + line.slice(close_paren, line.byte_len())
+                    var fi: i64 = findings.len() - 1
+                    while fi >= 0:
+                        if findings[fi].file_path == file and findings[fi].line_num == line_num and findings[fi].code == "SPL-TAG-001":
+                            findings[fi].replacement_line = final_new_line
+                        else:
+                            break
+                        fi = fi - 1
+
+        findings = _scan_checked_literals_on_line(line, line_num, file, findings)
+        li = li + 1
+    findings
+
+pub fn apply_attribute_tag_easyfix_source(source: text, file: text) -> text:
+    """Apply all safe SPL-TAG-001 bare-tag rewrites across `source`."""
+    val lines = source.split("\n")
+    val findings = check_attribute_tags_source(lines, file)
+    var line_rewrites: Dict<i64, text> = {}
+    for f in findings:
+        if f.has_fix and f.code == "SPL-TAG-001" and f.replacement_line != "":
+            line_rewrites[f.line_num] = f.replacement_line
+    if line_rewrites.len() == 0:
+        return source
+    var out_lines: [text] = []
+    var li: i64 = 0
+    while li < lines.len():
+        val ln = li + 1
+        if line_rewrites.contains_key(ln):
+            out_lines.push(line_rewrites[ln])
+        else:
+            out_lines.push(lines[li])
+        li = li + 1
+    out_lines.join("\n")
 
 # ============================================================================
 # Exports

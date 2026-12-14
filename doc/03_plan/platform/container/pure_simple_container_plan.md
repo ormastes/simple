@@ -419,6 +419,9 @@ Each default is what the lanes assume. Default, owner may override.
   - Seed alias fix and strict braced-`use` check, opt-in via `SIMPLE_STRICT_USE=1` (#12067), plus 5 census sites fixed (#12085).
   - Variant gate counts export lists (#12068).
   - Same-id race fixed: a view-exists loser keeps the winner's view (#12069), and the view dir is claimed with an exclusive mkdir (#12070).
+- **2026-12-09 Apple Silicon (M4) N3 macOS Seatbelt Live Verification:**
+  - Host: `Darwin Yoons-MacBook-Air.local 25.5.0` (`macOS 26.5` `25F71`, Apple M4 `aarch64-apple-darwin`).
+  - N3 macOS (`pure_macos_seatbelt_runtime_v1`, `seatbelt_provider_v1`, `api_v2` `simple_container_open_macos_seatbelt_v2`) moved from review-only to live host PASS in `tmp/w2_darwin_live_verify_bin` (`49154ca306c61eda1b3c8f6837bd3f07664cd6677c366cb3d0cfc3702c895878`, `1m9s`, `FAILURES=0`): `SECTION_1_C_23_CANARY_LEAF: PASS` (`tmp/sosix_darwin_sandbox_v1_selfcheck` `d71415befc8d0d88dff168d431bb2171aa0495310c2a5c79eafa67628b106c95`), `SECTION_2_PROTOCOL_PROFILE_PROVIDER: PASS`, `SECTION_3_N3_SEATBELT_LIVE: PASS`.
 - Open:
   - N4 run on QEMU real firmware, then the board. This host has no QEMU.
   - Docker through `api_v2` needs a native host identity; the seed refuses it.

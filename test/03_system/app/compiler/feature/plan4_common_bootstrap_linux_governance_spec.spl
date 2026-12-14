@@ -1,0 +1,93 @@
+# Purpose and audience: executable SPipe specification verifying Plan 4 (Common bootstrap on Linux) 76-row register completeness, bootstrap.shs 7-phase dry-run/path-check contracts, and fail-closed Rust-seed rejection.
+# @req REQ-P4L-001
+# @req REQ-P4L-003
+# @req REQ-P4L-010
+# @req REQ-P4L-015
+# @tag:unix
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_read, process_run}
+
+fn _count_plan4_register_rows(plan_src: text) -> (i64, i64):
+    var todo_count = 0
+    var bug_count = 0
+    var in_register = false
+    for raw_line in plan_src.split("\n"):
+        val line = raw_line.trim()
+        if line == "## Complete work register":
+            in_register = true
+            continue
+        if in_register:
+            if line.starts_with("Sources:"):
+                break
+            if line.starts_with("| TODO |"):
+                todo_count = todo_count + 1
+            elif line.starts_with("| Bug |"):
+                bug_count = bug_count + 1
+    (todo_count, bug_count)
+
+fn _extract_plan4_ids(plan_src: text) -> [text]:
+    var ids: [text] = []
+    var in_register = false
+    for raw_line in plan_src.split("\n"):
+        val line = raw_line.trim()
+        if line == "## Complete work register":
+            in_register = true
+            continue
+        if in_register:
+            if line.starts_with("Sources:"):
+                break
+            if line.starts_with("| TODO |") or line.starts_with("| Bug |"):
+                val parts = line.split("|")
+                if parts.len() >= 4:
+                    val raw_id = parts[2].trim().replace("`", "")
+                    if raw_id != "":
+                        ids.push(raw_id)
+    ids
+
+describe "Plan 4 — Common bootstrap on Linux Carbon governance & 7-phase CLI":
+    it "REQ-P4L-001 & REQ-P4L-010: accounts for all 76 Plan 4 records (26 TODOs + 50 Bugs) in both verbatim plan and detail design with zero omissions":
+        step("Load the verbatim Plan 4 decision snapshot and Carbon Detail Design register")
+        val plan_path = "doc/03_plan/release/1.0.0/plan4_common_bootstrap_linux_plan_2026-12-11.md"
+        val design_path = "doc/05_design/infra/plan4_common_bootstrap_linux_carbon_design_2026-12-11.md"
+        expect(file_exists(plan_path)).to_equal(true)
+        expect(file_exists(design_path)).to_equal(true)
+
+        val plan_src = file_read(plan_path)
+        val design_src = file_read(design_path)
+        val (todo_count, bug_count) = _count_plan4_register_rows(plan_src)
+        expect(todo_count).to_equal(26)
+        expect(bug_count).to_equal(50)
+
+        step("Verify every one of the 76 Plan 4 IDs is uniquely mapped in the Carbon Detail Design register")
+        val ids = _extract_plan4_ids(plan_src)
+        expect(ids.len()).to_equal(76)
+        var missing = 0
+        for row_id in ids:
+            if not design_src.contains("`" + row_id + "`"):
+                missing = missing + 1
+        expect(missing).to_equal(0)
+
+    it "REQ-P4L-003: verifies bootstrap.shs 7-phase dry-run, path-check ALIVE matrix, and invalid-flag refusal":
+        step("Run scripts/bootstrap/bootstrap.shs --from=1 --to=7 --with-p6 --with-p7 --dry-run")
+        val (dry_out, dry_err, dry_code) = process_run("sh", ["scripts/bootstrap/bootstrap.shs", "--from=1", "--to=7", "--with-p6", "--with-p7", "--dry-run"])
+        expect(dry_code).to_equal(0)
+        expect(dry_out).to_contain("PHASE_PLAN|phase=1|")
+        expect(dry_out).to_contain("PHASE_PLAN|phase=4|")
+        expect(dry_out).to_contain("PHASE_PLAN|phase=7|")
+
+        step("Verify --path-check reports PASS across all 7 Linux x86-64 phases and invalid flags fail closed with exit 2")
+        val (pc_out, pc_err, pc_code) = process_run("sh", ["scripts/bootstrap/bootstrap.shs", "--from=1", "--to=7", "--with-p6", "--with-p7", "--path-check"])
+        expect(pc_code).to_equal(0)
+        expect(pc_out).to_contain("PATH_SUMMARY|script=bootstrap.shs|platform=linux|cpu=x86_64|")
+        expect(pc_out).to_contain("|status=PASS")
+
+        val (_, bad_err, bad_code) = process_run("sh", ["scripts/bootstrap/bootstrap.shs", "--definitely-unknown-plan4-flag"])
+        expect(bad_code).to_equal(2)
+
+    it "REQ-P4L-015: ensures require-self-hosted.shs refuses a Rust seed banner binary with exit 2":
+        step("Invoke require_self_hosted against a synthetic mock binary emitting the Rust seed warning banner")
+        val sh_cmd = "d=$(mktemp -d); trap 'rm -rf \"$d\"' 0; printf '#!/bin/sh\\necho \"WARNING: this Rust-built Simple binary is a bootstrap seed only\" >&2\\necho \"Simple v1.0.0-rc.1\"\\n' > \"$d/seed\"; chmod +x \"$d/seed\"; . ./scripts/check/lib/require-self-hosted.shs; require_self_hosted \"$d/seed\" mock_seed"
+        val (out, err, code) = process_run("sh", ["-c", sh_cmd])
+        expect(code).to_equal(2)
+        expect(out).to_contain("ERROR — nothing was checked")

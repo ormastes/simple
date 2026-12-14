@@ -26,7 +26,13 @@ and is close enough to matter for cost estimation:
    (:404), applies relocations via `apply_smf_relocations` (:412), then
    `native_make_executable(addr, size)` (:417) and
    `native_flush_icache(addr, size)` (:421). This is real, executed code, not
-   a stub — it is how `moduleloader_reload`/hot-replace already works. The
+   a stub — it is how `moduleloader_reload`/hot-replace already works.
+   **Superseded 2026-12-12:** `moduleloader_replace_live` now refuses live
+   replacement (`SMF-E-LIFETIME-UNQUALIFIED`) and never called this pass;
+   `moduleloader_apply_relocations` had no product caller and was deleted.
+   The live RW->patch->RX sequences are `SegmentMapper` (`moduleloader_load`,
+   `seal_owner`) and `native_group_batch_apply_relocations`
+   (`smf_group_batch_load.spl`). The
    primitives it calls (`native_make_rw`, `native_make_executable`,
    `native_flush_icache`, `rt_mprotect`) live in
    `src/compiler/99.loader/loader/smf_mmap_native.spl:23-227` (also duplicated

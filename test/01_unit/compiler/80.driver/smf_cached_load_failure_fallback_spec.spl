@@ -1,0 +1,35 @@
+# A cached SMF that passes admission but fails before its program runs
+# (SMF load failure, JIT lane unavailable) must fall back to interpreting the
+# source instead of failing the run. Measured 2026-12-11 on the self-hosted
+# stage2-admitted binary: an admitted row whose .smf failed to load made
+# `simple <f>` / `simple run <f>` exit 1 with
+# "SMF execution failed: Failed to load SMF: ..." instead of running the source.
+# The in-process seed cannot drive compiler_driver_run_compile (bug
+# seed_lacks_rt_file_view_map_ro_open_v1_in_process_driver_2026-12-11), so the
+# decision is pinned through its seam.
+use std.spec.step
+
+use compiler.driver.driver_api_interpret.{smf_cached_result_falls_back_v1}
+use compiler.common.driver_core_types.{CompileResult}
+
+describe "cached SMF pre-execution failure falls back to interpret":
+    it "falls back when the SMF fails to load":
+        step("RuntimeError from the SMF executor's load phase")
+        val r = CompileResult.RuntimeError("SMF execution failed: Failed to load SMF: build/smf/x.smf")
+        expect(smf_cached_result_falls_back_v1(r)).to_equal(true)
+
+    it "falls back when the SMF has no main symbol":
+        val r = CompileResult.RuntimeError("SMF execution failed: main symbol not found in SMF")
+        expect(smf_cached_result_falls_back_v1(r)).to_equal(true)
+
+    it "falls back when no JIT lane can execute the SMF":
+        val r = CompileResult.CodegenError("JIT lane unavailable for SMF execution")
+        expect(smf_cached_result_falls_back_v1(r)).to_equal(true)
+
+    it "keeps a successful cached run":
+        expect(smf_cached_result_falls_back_v1(CompileResult.Success(Some("0")))).to_equal(false)
+
+    it "keeps a runtime error raised by the program itself":
+        step("not a load-phase failure: re-running would repeat side effects")
+        val r = CompileResult.RuntimeError("division by zero")
+        expect(smf_cached_result_falls_back_v1(r)).to_equal(false)

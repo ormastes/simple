@@ -375,7 +375,9 @@ echo "== host config: /etc/simple-host [$CFG_DIR] host.sdn [$CFG_FILE]"; cat /et
     || { echo "FAIL: host config is not root:root 0644 in a root:root 0755 directory"; exit 1; }
 echo "masked: podman.socket=$(systemctl is-enabled podman.socket 2>&1) user@950=$(systemctl is-enabled user@950.service 2>&1)"
 echo "== stores"; stat -c '%n %U:%G %a' /srv/simple-fixture/key-store /srv/simple-fixture/output-store/journal
-echo "== podman"; podman --version; podman run --rm docker.io/library/busybox:1.36 true && echo "podman run --rm busybox:1.36 true: rc=0"
+echo "== podman"; podman --version
+probe_memory="${2}m"
+podman run --rm --memory="$probe_memory" docker.io/library/busybox:1.36 true && echo "podman run --rm busybox:1.36 true: rc=0"
 echo "== podman-live env"; cat /etc/simple/podman-live-spec.env
 echo "template: $(ls -l /etc/simple/podman-live-launch-template.sdn 2>&1)"
 GUEST
@@ -429,12 +431,29 @@ systemctl daemon-reload
 systemctl reset-failed "$UNIT" 2>/dev/null || true
 note() { printf '# unit-route: %s\n' "$*" >> "$LOG.route"; }
 : > "$LOG.route"
-systemctl start "$UNIT" || note "systemctl start failed"
-cg=/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$UNIT")
+sample_error=0
+systemctl start "$UNIT" || { note "systemctl start failed"; sample_error=1; }
+# Scope telemetry to the service. An empty ControlGroup must never cause
+# a guest-wide walk, and a partial sample cannot prove MainPID identity.
+sample_unit_pids() {
+    group=$(systemctl show -p ControlGroup --value "$UNIT") || return 1
+    case "$group" in
+        */../*|*//*|*/./*) return 1 ;;
+        /*/"$UNIT") ;;
+        *) return 1 ;;
+    esac
+    find "/sys/fs/cgroup$group" -name cgroup.procs -exec cat {} +
+}
+set -f
 pids=""; end=$(( $(date +%s) + TMO )); rc=""
 while systemctl is-active -q "$UNIT"; do
     if [ "$(date +%s)" -ge "$end" ]; then systemctl stop "$UNIT"; rc=124; break; fi
-    for p in $(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null); do
+    if ! sample=$(sample_unit_pids); then
+        sample_error=1
+        sample=""
+    fi
+    for p in $sample; do
+        case "$p" in *[!0-9]*|0) sample_error=1; continue ;; esac
         case " $pids " in *" $p "*) ;; *) pids="$pids $p";; esac
     done
     sleep 1
@@ -443,8 +462,15 @@ main=$(systemctl show -p ExecMainPID --value "$UNIT")
 [ -n "$rc" ] || rc=$(systemctl show -p ExecMainStatus --value "$UNIT")
 note "unit=$UNIT ExecStart=bin/simple run $SPEC user=$(systemctl show -p User --value "$UNIT")"
 note "ExecMainPID=$main ExecMainCode=$(systemctl show -p ExecMainCode --value "$UNIT") ExecMainStatus=$rc cgroup-pids-sampled=${pids# } (simple run exits 6 for a BLOCKED spec)"
-if [ -n "$pids" ] && [ "${pids# }" = "$main" ]; then note "MAINPID-ONLY: every sampled unit process was ExecMainPID $main"
-else note "MAINPID-MISMATCH: sampled unit processes {${pids# }} vs ExecMainPID $main"; fi
+case "$main" in ""|0|*[!0-9]*) sample_error=1 ;; esac
+if [ "$sample_error" -ne 0 ]; then note "MAINPID-INCOMPLETE: cgroup sampling failed"
+elif [ -n "$pids" ] && [ "${pids# }" = "$main" ]; then note "MAINPID-ONLY: every sampled unit process was ExecMainPID $main"
+else
+    case " $pids " in
+        *" $main "*) note "MAINPID-PRESENT: sampled ExecMainPID $main and child processes" ;;
+        *) note "MAINPID-MISMATCH: sampled unit processes {${pids# }} vs ExecMainPID $main" ;;
+    esac
+fi
 cat "$LOG.route" >> "$LOG"; rm -f "$LOG.route" "$D/spec-main.conf"
 systemctl daemon-reload
 echo "rc=$rc" >> "$LOG"
@@ -489,9 +515,11 @@ do_provision() {
 }
 
 do_prove() {
+    probe_mb=${ORCH_BUSYBOX_MEMORY_MB:-64}
+    case "$probe_mb" in 0*|*[!0-9]*) die "ORCH_BUSYBOX_MEMORY_MB must be a positive integer";; esac
     started=0
     vm_running || { do_start "$PROVISIONED"; started=1; }
-    prove_rc=0; guest_prove_script | ssh_vm "sudo sh -s -- '$MARKER'" || prove_rc=$?
+    prove_rc=0; guest_prove_script | ssh_vm "sudo sh -s -- '$MARKER' '$probe_mb'" || prove_rc=$?
     [ "$started" -eq 0 ] || do_stop
     [ "$prove_rc" -eq 0 ] || die "guest proof failed (rc=$prove_rc)"
 }
@@ -507,17 +535,20 @@ test/03_system/tools/linux_service_native_identity_v3_spec.spl"
 # prints `it BLOCKED: ... ... pending`; a missing verdict line, a dropped or
 # inconclusive file, a timeout (rc=124) or zero passes is ERROR.
 classify_spec_log() {
-    awk '
+    awk -v require_unit="${1:-0}" '
+        /^# unit-route: MAINPID-(ONLY|PRESENT):/ { main_seen = 1 }
+        { last_line = $0 }
         /SPEC FILE VERDICT:/ { seen = 1; delete v
             for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] } }
         /BLOCKED:/ { blocked = 1 }
+        /^# unit-route: MAINPID-(MISMATCH|INCOMPLETE):/ { bad_sample = 1 }
         /^rc=124$/ { timedout = 1 }
         END {
             if (timedout) { print "ERROR"; exit }
             if (!seen) { print (blocked ? "BLOCKED" : "ERROR"); exit }
             if (v["failed"] + 0 > 0) print "FAIL"
             else if (blocked || v["blocked"] + 0 > 0) print "BLOCKED"
-            else if (v["dropped"] + 0 > 0 || v["inconclusive"] + 0 > 0 || v["passed"] + 0 == 0) print "ERROR"
+            else if (bad_sample || (require_unit && (!main_seen || last_line != "rc=0")) || v["dropped"] + 0 > 0 || v["inconclusive"] + 0 > 0 || v["passed"] + 0 == 0) print "ERROR"
             else print "PASS"
         }'
 }
@@ -676,10 +707,15 @@ do_run_specs() {
         if ! git -C "$ROOT_DIR" cat-file -e "${src_sha}:$spec" 2>/dev/null; then
             printf 'ERROR %s NOT IN SOURCE %s\n' "$spec" "$src_sha" | tee -a "$RUN_OUT"; nerr=$((nerr+1)); continue
         fi
+        require_unit=0
         case "$spec" in
             */host_linux_provision_startup_v3_spec.spl)
+                require_unit=1
                 # Installed-unit route (see the header): the spec must be the unit's MainPID.
-                guest_unit_spec_script | ssh_vm "sudo sh -s -- $spec $glog ${ORCH_SPEC_TIMEOUT:-3600}" || true ;;
+                guest_unit_spec_script | ssh_vm "sudo sh -s -- $spec $glog ${ORCH_SPEC_TIMEOUT:-3600}" || {
+                    printf 'ERROR %s unit command failed\n' "$spec" | tee -a "$RUN_OUT"
+                    nerr=$((nerr+1)); continue
+                } ;;
             */podman_shared_api_live_spec.spl)
                 # Machine-policy gate refuses uid 0 and requires /var/lib/simple/container owned
                 # 0700 by the calling non-root service principal (`simple-host`). Keep broker-compatible
@@ -694,7 +730,7 @@ do_run_specs() {
                     timeout ${ORCH_SPEC_TIMEOUT:-3600} bin/simple test $spec --verbose $cover_flag > $glog 2>&1; echo rc=\$? >> $glog'" || true ;;
         esac
         ssh_vm "sudo cat $glog" > "${logs}/${name}.log" 2>/dev/null || true
-        status=$(classify_spec_log < "${logs}/${name}.log")
+        status=$(classify_spec_log "$require_unit" < "${logs}/${name}.log")
         verdict=$(grep -h 'SPEC FILE VERDICT' "${logs}/${name}.log" | tail -1 || true)
         case "$status" in PASS) npass=$((npass+1));; FAIL) nfail=$((nfail+1));; BLOCKED) nblock=$((nblock+1));; *) nerr=$((nerr+1));; esac
         printf '%s %s %s\n' "$status" "$spec" "${verdict:-NO SPEC FILE VERDICT LINE ($(tail -1 "${logs}/${name}.log"))}" | tee -a "$RUN_OUT"
@@ -705,7 +741,8 @@ do_run_specs() {
     say "verdicts in $RUN_OUT; full logs in $logs"
     [ "$nfail" -eq 0 ] || { printf 'FAIL — %s\n' "$summary"; exit 1; }
     [ "$nerr" -eq 0 ] || { printf 'ERROR — %s\n' "$summary"; exit 2; }
-    printf 'PASS — %s (BLOCKED specs are not failures)\n' "$summary"
+    [ "$npass" -gt 0 ] || { echo "ERROR — nothing was checked successfully ($summary)"; exit 2; }
+    echo "PASS — $npass passing spec(s), $summary (BLOCKED specs are not failures)"
 }
 
 case "${1:-}" in

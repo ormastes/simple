@@ -271,12 +271,13 @@ worktree you own, never in a shared checkout.
 * Typed/native compilation of instrumented copies is not a target; probes are
   declared with `bool` parameters, and truthy non-bool operands only work in
   the interpreter.
-* Seed-runtime caveat: on the Rust bootstrap seed, file reads issued from a
-  runtime-auto-invoked `main` fail with `file text input allocation failed`
-  while the same reads succeed from top-level script statements. The CLI
-  therefore runs as top-level script code (`mcdc_cli_main()` called at module
-  level, no `main`). Tracked in
-  `doc/08_tracking/bug/seed_main_entry_file_text_allocation_failed_2026-11-01.md`.
+* The coverage CLI uses automatic `main`. The shell wrapper passes program
+  arguments after `--` and supplies a private temporary status file through
+  `SIMPLE_MCDC_CLI_STATUS_FILE`. The repository script interpreter ignores
+  integer results, so the wrapper reads the command status after a successful
+  interpreter run. Missing or invalid status fails the command. The wrapper
+  propagates interpreter failures and removes the file on exit.
+  See [the entry-point regression](../08_tracking/bug/seed_main_entry_file_text_allocation_failed_2026-11-01.md).
 
 ## 11. Performance
 

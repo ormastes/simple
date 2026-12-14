@@ -1,0 +1,57 @@
+# Regression test for Option::None in desugared HIR value-struct slots and
+# struct-copy None sentinel protection.
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl 80%
+"""
+# Value-Struct Option::None Sentinel & Desugared HIR Struct Safety
+
+Ensures:
+1. `mir_lowering_stmts.spl`, `expr_dispatch.spl`, `module_lowering.spl`, and
+   `switch_operators_calls.spl` never construct desugared non-optional HIR
+   struct fields (`HirExpr.type_`, `HirType.span`, `HirBlock.value`) with `None`.
+2. `copy_struct_value_recursive_tracked_v1` guards `TAG_HEAP` candidates with
+   `rt_is_none` (`structcopy_nonecheck`) before field loads.
+3. Reassigning a slice/collection or optional record local succeeds cleanly.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+
+struct BoxedCoordV1:
+    x: i64
+    y: i64
+
+fn trim_last_entry(items: [text]) -> [text]:
+    var resolved: [text] = items
+    resolved = resolved[0:resolved.len() - 1]
+    resolved
+
+fn reassign_coord(c: BoxedCoordV1) -> BoxedCoordV1:
+    var cur: BoxedCoordV1 = BoxedCoordV1(x: 0, y: 0)
+    cur = c
+    cur
+
+describe "MIR desugared HIR struct None-sentinel safety":
+    it "eliminates Option::None in HirExpr.type_, HirType.span, and HirBlock.value":
+        val stmts_src = file_read("src/compiler/50.mir/mir_lowering_stmts.spl")
+        expect(stmts_src.contains("type_: None")).to_equal(false)
+        expect(stmts_src.contains("structcopy_nonecheck")).to_equal(true)
+        expect(stmts_src.contains("\"rt_is_none\"")).to_equal(true)
+
+        val expr_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl")
+        expect(expr_src.contains("HirTypeKind.Bool, span: None)")).to_equal(false)
+        expect(expr_src.contains("Optional(bool_payload_type), span: None)")).to_equal(false)
+        expect(expr_src.contains("value: None, span:")).to_equal(false)
+
+        val mod_src = file_read("src/compiler/50.mir/_MirLowering/module_lowering.spl")
+        expect(mod_src.contains("value: None, span:")).to_equal(false)
+
+        val sw_src = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl")
+        expect(sw_src.contains("value: None, span:")).to_equal(false)
+
+    it "executes slice and value-struct reassignments without corrupting type metadata":
+        val trimmed = trim_last_entry(["a", "b"])
+        expect(trimmed.len()).to_equal(1)
+        expect(trimmed[0]).to_equal("a")
+        val p = reassign_coord(BoxedCoordV1(x: 7, y: 9))
+        expect(p.x).to_equal(7)
+        expect(p.y).to_equal(9)

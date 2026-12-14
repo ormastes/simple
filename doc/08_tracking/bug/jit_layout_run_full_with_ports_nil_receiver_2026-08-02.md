@@ -1,4 +1,6 @@
 # JIT: layout_run_full_with_ports dies with nil-receiver field access (core dump)
+
+**Status:** FIXED — projected from `bug_db.sdn` status `fixed` on 2026-12-11; this record had no Status line.
 ## FIXED 2026-11-04; re-confirmed 2026-11-25 on the release/1.0.0 pinned seed (see bottom sections)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

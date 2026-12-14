@@ -32,6 +32,109 @@ class RetentionTests(unittest.TestCase):
     def collector(self, **kwargs):
         return OWNER.Collector(self.workspace, self.desc, "payload", **kwargs)
 
+    def test_critical_log_survives_matrix_entry_exhaustion(self):
+        build = Path(self.desc["build_root"])
+        matrix = build / "stage2-compiler-tests" / OWNER.TARGET
+        matrix.mkdir(parents=True)
+        for index in range(6):
+            (matrix / str(index)).mkdir()
+        log = build / "stage2-compiler-tests.log"
+        log.write_bytes(b"failing task")
+        sha = self.desc["source"]
+        (Path(self.desc["pinned_root"]) / ".bootstrap-pinned-sha").write_text(sha)
+        self.desc.update(schema="msvc-retention-roots-v1", target=OWNER.TARGET,
+                         matrix_root=str(matrix), matrix_log=str(log))
+        descriptor = self.workspace / "roots.sdn"
+        OWNER.write_sdn(descriptor, self.desc, self.workspace)
+        args = SimpleNamespace(workspace=self.workspace, descriptor=descriptor,
+                               source=sha, mode="critical", github_output=None)
+        collector = OWNER.Collector(self.workspace, self.desc, "critical", max_entries=5)
+        with mock.patch.object(OWNER.subprocess, "check_output", return_value=sha), \
+                mock.patch.object(OWNER, "Collector", return_value=collector):
+            OWNER.collect(args)
+        self.assertGreater(collector.counts["omissions"], 0)
+        self.assertEqual((collector.destination / log.name).read_bytes(), b"failing task")
+        self.assertEqual(OWNER.read_sdn(collector.destination / "retention.sdn")["status"], "PARTIAL")
+
+    def collect_controller_fixture(self, mode, max_entries):
+        build = Path(self.desc["build_root"])
+        matrix = build / "stage2-compiler-tests" / OWNER.TARGET
+        matrix.mkdir(parents=True, exist_ok=True)
+        for index in range(9):
+            (matrix / str(index)).mkdir(exist_ok=True)
+        log = build / "stage2-compiler-tests.log"
+        diagnostics = [log, build / "bootstrap-progress.state", build / "bootstrap-build-progress.events"]
+        for path in diagnostics:
+            path.write_text(path.name)
+        controller = self.workspace / "build" / "msvc-producer-controller"
+        controller.mkdir(parents=True, exist_ok=True)
+        descriptor = controller / "retention-roots.sdn"
+        projection = controller / "projection.env"
+        projection.write_text("build_root=" + str(build))
+        (controller / "nested").mkdir()
+        (controller / "nested" / "projection.env").write_bytes(b"other")
+        sha = self.desc["source"]
+        (Path(self.desc["pinned_root"]) / ".bootstrap-pinned-sha").write_text(sha)
+        self.desc.update(schema="msvc-retention-roots-v1", target=OWNER.TARGET,
+                         matrix_root=str(matrix), matrix_log=str(log))
+        OWNER.write_sdn(descriptor, self.desc, self.workspace)
+        args = SimpleNamespace(workspace=self.workspace, descriptor=descriptor,
+                               source=sha, mode=mode, github_output=None)
+        collector = OWNER.Collector(self.workspace, self.desc, mode, max_entries=max_entries)
+        with mock.patch.object(OWNER.subprocess, "check_output", return_value=sha), \
+                mock.patch.object(OWNER, "Collector", return_value=collector):
+            OWNER.collect(args)
+        if mode == "critical":
+            for path in diagnostics:
+                self.assertEqual((collector.destination / path.name).read_bytes(), path.read_bytes())
+        for path in (descriptor, projection):
+            self.assertEqual((collector.destination / "controller" / path.name).read_bytes(), path.read_bytes())
+        return collector
+
+    def assert_controller_survives_exhaustion(self, mode):
+        collector = self.collect_controller_fixture(mode, 5)
+        self.assertEqual(collector.counts["visited"], 5)
+        self.assertGreater(collector.counts["omissions"], 0)
+        self.assertEqual(OWNER.read_sdn(collector.destination / "retention.sdn")["status"], "PARTIAL")
+
+    def test_critical_controller_survives_matrix_exhaustion(self):
+        self.assert_controller_survives_exhaustion("critical")
+
+    def test_payload_controller_survives_tree_exhaustion(self):
+        self.assert_controller_survives_exhaustion("payload")
+
+    def test_controller_files_are_copied_once(self):
+        collector = self.collect_controller_fixture("critical", 100)
+        self.assertEqual((collector.destination / "controller" / "nested" / "projection.env").read_bytes(), b"other")
+        self.assertEqual(collector.counts["files"], 6)
+        self.assertEqual(OWNER.read_sdn(collector.destination / "retention.sdn")["status"], "COMPLETE")
+
+    def test_unreadable_staged_controller_does_not_authorize_upload(self):
+        controller = self.workspace / "build" / "msvc-producer-controller"
+        controller.mkdir(parents=True)
+        descriptor = controller / "cargo-retention-roots.sdn"
+        sha = self.desc["source"]
+        OWNER.write_sdn(descriptor, dict(schema="msvc-retention-roots-v1",
+                        scope="workspace-cargo-only", target=OWNER.TARGET, source=sha,
+                        cargo_target_root=self.desc["cargo_target_root"]), self.workspace)
+        output = self.workspace / "github-output"
+        args = SimpleNamespace(workspace=self.workspace, descriptor=descriptor,
+                               source=sha, mode="critical", github_output=output)
+        staged = self.workspace / ".msvc-retention" / "critical" / "controller"
+        scan = os.scandir
+
+        def denied(path):
+            if Path(path) == staged:
+                raise PermissionError("cannot verify staged controller")
+            return scan(path)
+
+        with mock.patch.object(OWNER.subprocess, "check_output", return_value=sha), \
+                mock.patch.object(OWNER.os, "scandir", denied):
+            with self.assertRaisesRegex(PermissionError, "cannot verify staged controller"):
+                OWNER.collect(args)
+        self.assertTrue((staged / descriptor.name).is_file())
+        self.assertFalse(output.exists())
+
     def test_regular_bytes_and_hash_preserve_source(self):
         source = Path(self.desc["build_root"]) / "object.obj"
         source.write_bytes(b"real produced bytes")
@@ -239,7 +342,11 @@ class RetentionTests(unittest.TestCase):
         self.assertIn('actions/cache/save@v4', workflow)
         self.assertIn('${{ env.CARGO_HOME }}/registry', workflow)
         self.assertIn('${{ env.CARGO_TARGET_DIR }}', workflow)
-        self.assertEqual(workflow.count('include-hidden-files: true'), 2)
+        steps = workflow.split("\n      - name: ")
+        for mode in ("critical", "payload"):
+            uploads = [step for step in steps if f"path: .msvc-retention/{mode}/" in step]
+            self.assertEqual(len(uploads), 1, mode)
+            self.assertIn("include-hidden-files: true", uploads[0])
         self.assertLess(workflow.index('Upload critical canonical MSVC evidence independently'), workflow.index('Package declared canonical MSVC bytes'))
 
     def test_empty_directories_consume_streamed_entry_budget(self):

@@ -2,6 +2,8 @@
 # One timing function is accepted at a time. List-valued and keyframe-local
 # timing functions remain outside the bounded Simple Web profile.
 
+use common.animation.spring.{SpringConfig, SpringAnimation, spring_step}
+
 enum TimingFunction:
     """CSS timing function variants."""
     Linear
@@ -11,6 +13,7 @@ enum TimingFunction:
     EaseInOut
     CubicBezier(x1: f64, y1: f64, x2: f64, y2: f64)
     Steps(steps: i64, jump_type: text)
+    Spring(response_ms: f64, damping_ratio: f64)
 
 val CSS_TIMING_MAX_SOURCE_BYTES: i32 = 256
 val CSS_TIMING_MAX_F64: f64 = 1.7976931348623157e308
@@ -135,6 +138,19 @@ fn _parse_steps(value: text) -> TimingFunction?:
                 return Some(TimingFunction.Steps(steps, position))
     None
 
+fn _parse_spring(value: text) -> TimingFunction?:
+    if val inner = _timing_function_inner(value, "spring"):
+        val parts = inner.split(",")
+        if parts.len() != 2:
+            return None
+        if val response_ms = _timing_f64(parts[0]):
+            if val damping_ratio = _timing_f64(parts[1]):
+                if response_ms > 0.0 and damping_ratio > 0.0:
+                    return Some(TimingFunction.Spring(
+                        response_ms, damping_ratio
+                    ))
+    None
+
 fn parse_timing_function(timing_str: text) -> TimingFunction?:
     """Strictly parse one CSS timing function; invalid input returns nil."""
     if timing_str.len() > CSS_TIMING_MAX_SOURCE_BYTES:
@@ -154,6 +170,8 @@ fn parse_timing_function(timing_str: text) -> TimingFunction?:
         return _parse_cubic_bezier(value)
     if value.starts_with("steps(") or value == "step-start" or value == "step-end":
         return _parse_steps(value)
+    if value.starts_with("spring("):
+        return _parse_spring(value)
     None
 
 fn evaluate_timing(timing: TimingFunction, t: f64, before: bool = false) -> f64:
@@ -173,6 +191,25 @@ fn evaluate_timing(timing: TimingFunction, t: f64, before: bool = false) -> f64:
             cubic_bezier_at(t, x1, y1, x2, y2)
         TimingFunction.Steps(steps, jump_type):
             evaluate_steps(t, steps, jump_type, before)
+        TimingFunction.Spring(response_ms, damping_ratio):
+            _evaluate_spring_timing(t, response_ms, damping_ratio)
+
+fn _evaluate_spring_timing(t: f64, response_ms: f64, damping_ratio: f64) -> f64:
+    if t <= 0.0:
+        return 0.0
+    if t >= 1.0:
+        return 1.0
+    val safe_ms = if response_ms < 1.0: 1.0 else: response_ms
+    val safe_zeta = if damping_ratio < 0.01: 0.01 else: damping_ratio
+    val response_sec = safe_ms / 1000.0
+    val horizon_sec = if safe_zeta <= 1.0:
+        val scaled = response_sec * (6.5 / (6.283185307179586 * safe_zeta))
+        if scaled < response_sec * 1.5: response_sec * 1.5 else: scaled
+    else:
+        response_sec * 1.5 * safe_zeta
+    val cfg = SpringConfig.from_response(safe_ms, safe_zeta)
+    val anim = SpringAnimation.create(cfg, 0.0, 1.0)
+    spring_step(anim, t * horizon_sec).current
 
 fn _cubic_start_gradient(x1: f64, y1: f64, x2: f64, y2: f64) -> f64:
     if x1 > 0.0:
@@ -260,3 +297,8 @@ fn evaluate_steps(
     if t <= 1.0 and current_step > jump_count:
         current_step = jump_count
     current_step / jump_count
+
+export TimingFunction
+export CSS_TIMING_MAX_SOURCE_BYTES, CSS_TIMING_MAX_F64
+export parse_timing_function, evaluate_timing
+export cubic_bezier_at, cubic_bezier_component, cubic_bezier_derivative, evaluate_steps

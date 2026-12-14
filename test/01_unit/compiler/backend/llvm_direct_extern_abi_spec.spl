@@ -221,3 +221,31 @@ describe "fixed direct LLVM-C ABI prerequisites":
     it "preserves void result and unsigned C version output pointers":
         val output = MirType.ptr(MirType(kind: MirTypeKind.U32), true)
         exact_extern_check("extern fn LLVMGetVersion(major: *mut u32, minor: *mut u32, patch: *mut u32)\nfn probe(major: *mut u32, minor: *mut u32, patch: *mut u32):\n    LLVMGetVersion(major, minor, patch)\n", "LLVMGetVersion", [output, output, output], MirType.unit(), "declare void @LLVMGetVersion(ptr, ptr, ptr)", "call void @LLVMGetVersion(ptr ")
+
+    it "requires the exact fixed extern ABI for an LLVM float bitcast":
+        var translator = MirToLlvm.create("float_bitcast_abi", CodegenTarget.X86_64, nil)
+        val name = "spl_f64_to_bits"
+        translator.remember_function_return_type(name, "i64")
+        expect(translator.external_declare_line(name)).to_equal("declare i64 @spl_f64_to_bits(...)")
+        translator.remember_external_call_signature(name, mir_signature([MirType.f64()], MirType.i64(), true))
+        expect(translator.external_declare_line(name)).to_equal("declare i64 @spl_f64_to_bits(...)")
+        translator.remember_external_call_signature(name, mir_signature([MirType.f64()], MirType.i64(), false))
+        expect(translator.external_declare_line(name)).to_contain("bitcast double %value to i64")
+        translator.remember_function_return_type(name, "double")
+        expect(translator.external_declare_line(name)).to_equal("declare double @spl_f64_to_bits(double)")
+        val reverse = "spl_bits_to_f64"
+        translator.remember_function_return_type(reverse, "double")
+        translator.remember_function_param_types(reverse, ["double"])
+        expect(translator.external_declare_line(reverse)).to_equal("declare double @spl_bits_to_f64(double)")
+        translator.remember_function_param_types(reverse, ["i64"])
+        expect(translator.external_declare_line(reverse)).to_contain("bitcast i64 %bits to double")
+
+    it "emits the compiler-owned CRT indirect void call as an LLVM body":
+        var translator = MirToLlvm.create("crt_indirect_call", CodegenTarget.X86_64, nil)
+        val body = translator.external_declare_line("spl_call_void0_v1")
+        expect(body).to_contain("define internal void @spl_call_void0_v1(i64 %fn_ptr)")
+        expect(body).to_contain("%callee = inttoptr i64 %fn_ptr to ptr")
+        expect(body).to_contain("call void %callee()")
+        expect(body).to_contain("ret void")
+        expect(body.contains("declare ")).to_equal(false)
+        expect(body.contains("rt_closure_func_ptr")).to_equal(false)

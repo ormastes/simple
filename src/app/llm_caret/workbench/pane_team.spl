@@ -31,7 +31,9 @@
 # piped pid, and is what the oracle asserts teardown against.
 
 use app.io.process_ops.{process_pid_exists}
-use app.llm_caret.agent_plan.{AgentLaunchRequest, build_agent_launch_plan, agent_plan_launch_error_v1}
+use app.llm_caret.agent_plan.{AgentLaunchRequest, AgentLaunchPlan, build_agent_launch_plan,
+    build_checked_agent_launch_plan_v1, agent_plan_launch_error_v1}
+use std.common.contracts.orchestration.agent_cli_v1.{agent_cli_capability_v1}
 use app.llm_caret.agent_runtime.{AgentProcess, AgentTeamProcess,
     is_known_agent_provider, agent_command_for_provider_with_all,
     summarize_agent_team}
@@ -41,8 +43,8 @@ use app.llm_caret.multi_caret_manager.{MultiCaretManager,
 use app.llm_caret.workbench.session_source.{publish_manager_sessions,
     live_selected, select_live_session, live_sessions, declare_agent_provider,
     clear_pane_output, publish_fleet_sessions, export_fleet_snapshot}
-use app.io.mod.{env_get}
-use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_which}
+use app.io.mod.{env_get, file_hash_sha256}
+use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_which, sosix_which_checked, sosix_run_bounded_checked}
 use app.llm_caret.workbench.fleet_transport.{fleet_is_remote, fleet_send}
 use app.llm_caret.workbench.session_contract.{new_session_id}
 use app.llm_caret.workbench.pane_source.{refresh_bound_pane}
@@ -106,15 +108,56 @@ pub fn launch_pane_team(manager_id: text, requests: [AgentLaunchRequest],
     if requests.len() > capacity:
         return _failed(manager_id, capacity, "capacity_exceeded")
 
-    # Validate the whole batch before smux registry or process effects. An
-    # unsupported later member must not launch an earlier valid member.
+    # Reject unsupported requests before probing a CLI or opening any panes.
+    var needs_kimi = false
     for req in requests:
-        val plan = build_agent_launch_plan(req)
-        if not is_known_agent_provider(plan.provider):
-            return _failed(manager_id, capacity, "unknown_provider:" + plan.provider)
-        val plan_error = agent_plan_launch_error_v1(plan)
-        if plan_error != "":
-            return _failed(manager_id, capacity, plan_error)
+        if req.provider == "kimi" or req.provider == "kimi_cli":
+            if req.extra_args.len() != 0:
+                return _failed(manager_id, capacity, "agent-cli-extra-args-unsupported")
+            needs_kimi = true
+        else:
+            val plan = build_agent_launch_plan(req)
+            if not is_known_agent_provider(plan.provider):
+                return _failed(manager_id, capacity, "unknown_provider:" + plan.provider)
+            val plan_error = agent_plan_launch_error_v1(plan)
+            if plan_error != "":
+                return _failed(manager_id, capacity, plan_error)
+
+    # Probe one explicit executable per team. Kimi's prompt flag runs a
+    # noninteractive task whose stream-json output is visible in the pane.
+    var kimi_executable = kimi_path
+    var kimi_plans: [AgentLaunchPlan] = []
+    if needs_kimi:
+        if kimi_executable == "": kimi_executable = "kimi"
+        if not kimi_executable.contains("/") and not kimi_executable.contains("\\"):
+            match sosix_which_checked(kimi_executable):
+                case Ok(hit): kimi_executable = hit ?? ""
+                case Err(_): return _failed(manager_id, capacity, "agent-cli-resolution-failed")
+        if kimi_executable == "" or kimi_executable.contains("\0"):
+            return _failed(manager_id, capacity, "agent-cli-executable-missing")
+        if sosix_platform() == "windows" and not kimi_executable.lower().ends_with(".exe"):
+            return _failed(manager_id, capacity, "agent-cli-direct-executable-required")
+        val digest = file_hash_sha256(kimi_executable) ?? ""
+        if digest == "":
+            return _failed(manager_id, capacity, "agent-cli-executable-digest-invalid")
+        val probe = sosix_run_bounded_checked(kimi_executable, ["--version"], 5000, 4096)
+        if probe.is_err():
+            return _failed(manager_id, capacity, "agent-cli-version-probe-failed")
+        val version = probe.unwrap()
+        if version.exit_code != 0:
+            return _failed(manager_id, capacity, "agent-cli-version-probe-failed")
+        val capability = agent_cli_capability_v1("kimi", version.stdout, digest)
+        if capability.is_err():
+            return _failed(manager_id, capacity, capability.unwrap_err())
+        val caps = capability.unwrap()
+        for req in requests:
+            if req.provider == "kimi" or req.provider == "kimi_cli":
+                val checked = build_checked_agent_launch_plan_v1(req, caps, "noninteractive")
+                if checked.is_err():
+                    return _failed(manager_id, capacity, checked.unwrap_err())
+                kimi_plans.push(checked.unwrap().plan)
+        if (file_hash_sha256(kimi_executable) ?? "") != digest:
+            return _failed(manager_id, capacity, "agent-cli-executable-changed")
 
     val session = smux_create_session(manager_id)
     if session.id == "":
@@ -128,6 +171,7 @@ pub fn launch_pane_team(manager_id: text, requests: [AgentLaunchRequest],
     var agents: [PaneAgent] = []
     var seen_ids: [text] = []
     var idx = 0
+    var kimi_idx = 0
     var failure = ""
     for req in requests:
         if failure == "":
@@ -139,7 +183,12 @@ pub fn launch_pane_team(manager_id: text, requests: [AgentLaunchRequest],
                     aid = req.agent_md_path + "#" + idx.to_text()
             seen_ids = seen_ids + [req.agent_md_path]
 
-            val plan = build_agent_launch_plan(req)
+            val plan = if req.provider == "kimi" or req.provider == "kimi_cli":
+                val prepared = kimi_plans[kimi_idx]
+                kimi_idx = kimi_idx + 1
+                prepared
+            else:
+                build_agent_launch_plan(req)
             if plan.provider == "team":
                 failure = "team_plan_not_executable"
             elif not is_known_agent_provider(plan.provider):
@@ -161,7 +210,7 @@ pub fn launch_pane_team(manager_id: text, requests: [AgentLaunchRequest],
                         pane_id = split.unwrap().id
                 if failure == "":
                     val raw_cmd = agent_command_for_provider_with_all(plan.provider,
-                        claude_path, codex_path, gemini_path, kimi_path,
+                        claude_path, codex_path, gemini_path, kimi_executable,
                         opencode_path)
                     var resolved_cmd = raw_cmd
                     var resolved_argv = plan.argv

@@ -1,4 +1,6 @@
 # BUG: native path — `.push()` on untyped arrays fatal + `[""; N]` fill-literal emits invalid IR
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Closed 2026-09-16 — in-body 'Resolved in source' for all three facets; concat-forwarding execution pending
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; classification is

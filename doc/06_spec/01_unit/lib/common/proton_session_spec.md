@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 5 | 5 | 0 | 0 |
+| 6 | 6 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -63,7 +63,7 @@ expect(proton_session_request_gate(unsupported)).to_equal("unsupported-executabl
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 14 lines folded for reproduction.
+Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -80,6 +80,7 @@ val evidence = proton_non_wine_runtime_evidence_new(
 val plan = proton_session_plan(request, evidence)
 expect(plan.ok).to_equal(false)
 expect(plan.error).to_equal("missing-vkd3d-proton")
+expect(plan.runtime_features.contains("vkd3d-proton")).to_equal(false)
 expect(plan.status).to_equal("blocked")
 ```
 
@@ -197,6 +198,19 @@ expect(handoff.container_profile).to_contain("pressure-vessel")
 
 </details>
 
+#### blocks container-only evidence without a Steam runtime
+
+Container checks alone cannot establish Steam or graphics availability.
+The plan must reject the request and omit DXVK.
+
+```simple
+val request = proton_session_request_new("480", "steamapps/compatdata/480/pfx", "hl2.exe", ["-novid"])
+val plan = proton_session_plan(request, ProtonNonWineRuntimeEvidence.all_verified("8.0"))
+expect(plan.ok).to_equal(false)
+expect(plan.error).to_equal("missing-steam-runtime")
+expect(plan.runtime_features.contains("dxvk")).to_equal(false)
+```
+
 ## At a Glance
 
 | Field | Value |
@@ -216,8 +230,8 @@ Tests covering Non-Wine Proton session planning.
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 5 |
-| Active scenarios | 5 |
+| Total scenarios | 6 |
+| Active scenarios | 6 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

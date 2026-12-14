@@ -1,0 +1,1056 @@
+# Test Runner Argument Parsing
+#
+# Parses command-line arguments and creates TestOptions.
+#
+# Flag reference (this file is the parser, not a help renderer -- the rendered
+# `simple test --help` / `simple help test` text lives in
+# `src/compiler_rust/driver/src/cli/help.rs`, `src/app/cli/cli_helpers.spl` and
+# `src/compiler_rust/lib/std/src/tooling/help.spl`, and must stay in sync with
+# what is parsed below):
+#
+#   --unstable      Run each unit in its own process for BOTH the build and the
+#                   test, run to the END of the source list and the test list
+#                   rather than stopping at the first bad unit, and classify
+#                   every unit into one of six outcomes:
+#                   OK / ERROR / CRASHED / TERMINATED / TIMEOUT / NOT_RUN.
+#                   TERMINATED (signal, e.g. rc 143) and TIMEOUT are UNVERIFIED
+#                   -- they are never counted as failures.
+#   --no-unstable   Force unstable mode off.
+#
+# Default when NEITHER flag is given (`unstable_mode_set` stays false, and
+# `src/app/test_runner_new/test_runner_main.spl` applies the default):
+# ON for the bootstrap path (`SIMPLE_BOOTSTRAP=1`), OFF for ordinary
+# interactive runs. Either flag overrides the default in both directions.
+
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestExecutionMode, TestLevel, TestOptions}
+use app.test_runner.nogc_sync_mut.test_config.{TestConfig}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use compiler.common.assurance.policy_names.{normalize_profile_name, valid_profile_names_help}
+
+use std.io_runtime.{file_exists}
+use std.common.convert.{try_parse_in_range}
+use app.test_runner.nogc_sync_mut.resource_policy.{test_default_max_procs, test_max_procs_value_valid}
+use app.test_runner.nogc_sync_mut.native_compile_contract.{native_test_source_roots_error}
+use app.test_runner.nogc_sync_mut.native_compile_contract.{native_test_library_mode_error, native_test_library_lanes_error, native_test_library_resume_error}
+use compiler.common.library_mode_policy_v1.{library_mode_parse_args_v1}
+use std.common.float_class_pure.{is_inf_f64}
+
+# =========================================================================
+# Mode String Parsing
+# =========================================================================
+
+# =========================================================================
+# Profile Name Resolution (REQ-MC-012 profile-aware execution)
+# =========================================================================
+#
+# WP-3 (2026-08-07): `normalize_profile_name` and `valid_profile_names_help`
+# are no longer defined here — they are IMPORTED (see the `use` at the top of
+# this file) from compiler.common.assurance.policy_names, the canonical table.
+# The names are unchanged, so every call site in this file is untouched; the
+# copy is simply gone.
+#
+# Still does NOT import compiler.tools.lint.main or its config_and_model.spl:
+# executing that module's parse_lint_profile in the SAME interpreter session as
+# the frontend parsing `run`/`test` also drive was reported to poison the later
+# frontend call with "semantic: type mismatch: cannot convert dict to int" —
+# doc/08_tracking/bug/interp_lint_main_then_frontend_dict_to_int_2026-07-28.md.
+# policy_names.spl is safe where lint-main was not: zero `use` lines and zero
+# module-level state (the bug record names module-level Dict state as the
+# likely trigger), covered by
+# test/01_unit/compiler/assurance/policy_graph_contamination_probe_spec.spl.
+
+pub fn parse_mode_str(m: text) -> TestExecutionMode:
+    if m == "native" or m == "binary":
+        return TestExecutionMode.Native
+    if m == "compile":
+        return TestExecutionMode.Compile
+    if m == "smf" or m == "loader":
+        return TestExecutionMode.Smf
+    if m == "jit":
+        return TestExecutionMode.Composite("jit")
+    # Support composite platform specs like "baremetal(riscv32)",
+    # "interpreter(baremetal(riscv32))", "jit(remote(baremetal(stm32h7)))", etc.
+    if m.contains("baremetal") or m.contains("remote") or m.contains("container") or m.contains("jit("):
+        # Normalize: if no base runtime prefix, add "interpreter("
+        if not m.starts_with("interpreter(") and not m.starts_with("smf(") and not m.starts_with("native(") and not m.starts_with("jit("):
+            return TestExecutionMode.Composite("interpreter(" + m + ")")
+        return TestExecutionMode.Composite(m)
+    TestExecutionMode.Interpreter
+
+# =========================================================================
+# Argument Parsing
+# =========================================================================
+
+fn _test_arg_is_numeric_option(arg: text) -> bool:
+    (
+        arg == "--max-mem" or arg == "--worker-memory-mb" or arg == "--max-procs" or arg == "--cpu-threshold" or arg == "--mem-threshold" or
+        arg == "--resource-limit" or arg == "--max-workers" or arg == "--threads" or arg == "-j" or
+        arg == "--parallel-timeout" or arg == "--fuzz-time" or
+        arg == "--chaos-trials" or arg == "--chaos-fault-rate" or
+        arg == "--batch-size" or arg == "--max-sessions" or arg == "--timeout" or
+        arg == "--seed"
+    )
+
+fn _test_arg_is_signed_number(value: text) -> bool:
+    value.len() > 1 and ((value[1:2] >= "0" and value[1:2] <= "9") or value[1:2] == ".")
+
+fn _test_arg_is_decimal_number(value: text) -> bool:
+    if value == "": return false
+    var i = 0
+    if value.starts_with("-"): i = 1
+    if i >= value.len(): return false
+    var seen_dot = false
+    var seen_digit = false
+    while i < value.len():
+        val ch = value[i:i + 1]
+        if ch == ".":
+            if seen_dot: return false
+            seen_dot = true
+        elif ch >= "0" and ch <= "9":
+            seen_digit = true
+        else:
+            return false
+        i = i + 1
+    seen_digit
+
+fn _test_arg_has_empty_equals_value(arg: text) -> bool:
+    (
+        arg == "--max-mem=" or arg == "--worker-memory-mb=" or arg == "--max-procs=" or arg == "--execution-mode=" or
+        arg == "--cpu-threshold=" or arg == "--mem-threshold=" or
+        arg == "--resource-limit=" or arg == "--max-workers=" or arg == "--threads=" or
+        arg == "--parallel-timeout=" or arg == "--fuzz-time=" or
+        arg == "--fuzz-corpus=" or arg == "--chaos-trials=" or
+        arg == "--chaos-fault-rate=" or arg == "--deploy-platform=" or
+        arg == "--batch-size=" or arg == "--batch-manifest=" or
+        arg == "--batch-result=" or arg == "--session-kind=" or
+        arg == "--max-sessions=" or arg == "--session-reset=" or
+        arg == "--sdoctest-env=" or arg == "--mode=" or
+        arg == "--native-backend=" or arg == "--native-source=" or
+        arg == "--timeout=" or arg == "--seed=" or arg == "--format=" or
+        arg == "--compiler=" or arg == "--arch="
+    )
+
+fn _is_valid_test_arch(value: text) -> bool:
+    if value == "x86_64" or value == "x86_32" or value == "i686":
+        return true
+    if value == "arm64" or value == "aarch64" or value == "arm32" or value == "armv7":
+        return true
+    if value == "riscv64" or value == "riscv64gc" or value == "riscv32" or value == "riscv32imac":
+        return true
+    if value == "all":
+        return true
+    if value.starts_with("simpleos-") or value.ends_with("-simpleos") or value.ends_with("-unknown-simpleos"):
+        return true
+    false
+
+pub fn test_args_validation_error(args: [text]) -> text:
+    val library_policy = library_mode_parse_args_v1(args)
+    if library_policy.is_err(): return library_policy.unwrap_err()
+    val library_mode = library_policy.unwrap().mode
+    var i = 0
+    var native_source_roots: [text] = []
+    while i < args.len():
+        val arg = args[i]
+        val needs_value = (
+            arg == "--max-mem" or arg == "--worker-memory-mb" or arg == "--max-procs" or arg == "--execution-mode" or
+            arg == "--cpu-threshold" or arg == "--mem-threshold" or
+            arg == "--resource-limit" or arg == "--max-workers" or arg == "--threads" or arg == "-j" or
+            arg == "--parallel-timeout" or arg == "--fuzz-time" or
+            arg == "--fuzz-corpus" or arg == "--chaos-trials" or
+            arg == "--chaos-fault-rate" or arg == "--deploy-platform" or
+            arg == "--batch-size" or arg == "--session-kind" or
+            arg == "--max-sessions" or arg == "--session-reset" or
+            arg == "--sdoctest-env" or arg == "--tag" or arg == "--format" or
+            arg == "--mode" or arg == "--native-backend" or arg == "--native-source" or arg == "--library-mode" or
+            arg == "--timeout" or arg == "--seed" or
+            arg == "--profile" or arg == "--compiler" or arg == "--arch"
+        )
+        if needs_value:
+            if i + 1 >= args.len():
+                return "missing value for {arg}"
+            val value = args[i + 1]
+            if library_mode != "" and arg == "--mode" and value != "native" and value != "binary":
+                return native_test_library_mode_error(library_mode, "", false)
+            if value == "" or (value.starts_with("-") and
+                (not _test_arg_is_numeric_option(arg) or not _test_arg_is_signed_number(value))):
+                return "missing value for {arg}"
+            if (arg == "--cpu-threshold" or arg == "--mem-threshold") and not _test_arg_is_decimal_number(value):
+                return "invalid value for {arg}: {value}"
+            if (arg == "--cpu-threshold" or arg == "--mem-threshold") and is_inf_f64(parse_f64(value)):
+                return "invalid value for {arg}: {value} (outside finite f64 range)"
+            if arg == "--format" and value == "json":
+                return "JSON test output is retired; use --format sdn"
+            if arg == "--format" and value != "text" and value != "sdn" and value != "doc":
+                return "invalid value for --format: {value}"
+            if arg == "--worker-memory-mb" and (try_parse_in_range(value, 1, 1048576).is_none()):
+                return "invalid value for --worker-memory-mb: {value} (expected 1..1048576 MiB)"
+            if arg == "--max-procs" and not test_max_procs_value_valid(value):
+                return "invalid value for --max-procs: {value} (expected a nonnegative integer)"
+            if arg == "--profile" and normalize_profile_name(value) == "":
+                return "invalid value for --profile: {value} (valid: {valid_profile_names_help()})"
+            if arg == "--native-backend" and value != "llvm" and value != "cranelift":
+                return "invalid value for --native-backend: {value} (expected llvm or cranelift)"
+            if arg == "--arch" and not _is_valid_test_arch(value):
+                return "invalid value for --arch: {value}"
+            if arg == "--native-source":
+                native_source_roots.push(value)
+            i = i + 2
+            continue
+
+        if arg.starts_with("--arch=") and arg != "--arch=":
+            val arch_value = arg.substring(7)
+            if not _is_valid_test_arch(arch_value):
+                return "invalid value for --arch: {arch_value}"
+            i = i + 1
+            continue
+
+        if library_mode != "" and arg.starts_with("--mode=") and arg != "--mode=native" and arg != "--mode=binary":
+            return native_test_library_mode_error(library_mode, "", false)
+        if arg.starts_with("--library-mode="):
+            i = i + 1
+            continue
+
+        if arg.starts_with("--worker-memory-mb="):
+            val value = arg.substring(19)
+            if try_parse_in_range(value, 1, 1048576).is_none():
+                return "invalid value for --worker-memory-mb: {value} (expected 1..1048576 MiB)"
+            i = i + 1
+            continue
+
+        if arg.starts_with("--max-procs="):
+            val value = arg.substring(12)
+            if not test_max_procs_value_valid(value):
+                return "invalid value for --max-procs: {value} (expected a nonnegative integer)"
+            i = i + 1
+            continue
+
+        if arg.starts_with("--cpu-threshold="):
+            val value = arg.substring(16)
+            if value == "": return "missing value for --cpu-threshold"
+            if not _test_arg_is_decimal_number(value):
+                return "invalid value for --cpu-threshold: {value}"
+            if is_inf_f64(parse_f64(value)):
+                return "invalid value for --cpu-threshold: {value} (outside finite f64 range)"
+            i = i + 1
+            continue
+
+        if arg.starts_with("--mem-threshold="):
+            val value = arg.substring(16)
+            if value == "": return "missing value for --mem-threshold"
+            if not _test_arg_is_decimal_number(value):
+                return "invalid value for --mem-threshold: {value}"
+            if is_inf_f64(parse_f64(value)):
+                return "invalid value for --mem-threshold: {value} (outside finite f64 range)"
+            i = i + 1
+            continue
+
+        if arg.starts_with("--profile="):
+            val value = arg.substring(10)
+            if value == "" or normalize_profile_name(value) == "":
+                return "invalid value for --profile: {value} (valid: {valid_profile_names_help()})"
+            i = i + 1
+            continue
+
+        if arg.starts_with("--native-backend=") and arg != "--native-backend=":
+            val value = arg.substring(17)
+            if value != "llvm" and value != "cranelift":
+                return "invalid value for --native-backend: {value} (expected llvm or cranelift)"
+            i = i + 1
+            continue
+
+        if arg.starts_with("--native-source=") and arg != "--native-source=":
+            native_source_roots.push(arg.substring(16))
+            i = i + 1
+            continue
+
+        if arg.starts_with("--format=") and arg != "--format=":
+            val fmt_value = arg.substring(9)
+            if fmt_value == "json":
+                return "JSON test output is retired; use --format=sdn"
+            if fmt_value != "text" and fmt_value != "sdn" and fmt_value != "doc":
+                return "invalid value for --format: {fmt_value}"
+            i = i + 1
+            continue
+
+        val known = (
+            arg == "--unit" or arg == "--integration" or arg == "--system" or arg == "--smoke" or
+            arg == "--fail-fast" or arg == "--list" or arg == "--list-ignored" or
+            arg == "--only-slow" or arg == "--only-skipped" or arg == "--show-tags" or
+            arg == "--gc-log" or arg == "--gc=off" or arg == "--gc=OFF" or
+            arg == "--safe-mode" or arg == "--safe" or arg == "--force-rebuild" or
+            arg == "--keep-artifacts" or arg == "--all" or arg == "--whole" or
+            arg == "--unstable" or arg == "--no-unstable" or
+            arg == "--list-skip-features" or arg == "--skip-features" or
+            arg == "--planned-only" or arg == "--pending" or arg == "--no-limits" or
+            arg == "--no-db" or arg == "--verbose" or arg == "-v" or
+            arg == "--quick" or arg == "-q" or arg == "--coverage" or
+            arg == "--assert-ran" or arg == "--container-sequential" or
+            arg == "--container-seq" or arg == "--self-protect" or
+            arg == "--no-self-protect" or arg == "--resume" or
+            arg == "--parallel" or arg == "-p" or arg == "--sequential" or arg == "-s" or arg == "--no-parallel" or
+            arg == "--closure-warnings" or arg == "--ci" or arg == "--fuzz" or
+            arg == "--fuzz-differential" or arg == "--no-shrink" or arg == "--chaos" or
+            arg == "--deploy" or arg == "--deploy-upgrade" or arg == "--security" or
+            arg == "--security-scan" or arg == "--security-supply-chain" or
+            arg == "--spl-doctest" or arg == "--mem-check" or arg == "--fork-mode" or
+            arg == "--fork" or arg == "--no-fork" or arg == "--no-cache" or
+            arg == "--refresh-manifest" or arg == "--manifest-status" or arg == "--clean" or
+            arg == "--no-cover-check" or arg == "--session-share" or
+            arg == "--no-session-share" or arg == "--session-daemon" or
+            arg == "--no-session-daemon" or arg == "--session-debug" or
+            arg == "--sdoctest" or arg == "--sdoctest-force" or arg == "--doc" or
+            arg.starts_with("--compiler=") or
+            arg == "--compile" or arg.starts_with("--compile=") or arg.starts_with("--max-mem=") or
+            arg.starts_with("--native-backend=") or arg.starts_with("--native-source=") or
+            arg.starts_with("--execution-mode=") or arg.starts_with("--cpu-threshold=") or
+            arg.starts_with("--mem-threshold=") or arg.starts_with("--resource-limit=") or
+            arg.starts_with("--max-workers=") or arg.starts_with("--threads=") or
+            arg.starts_with("--parallel-timeout=") or
+            arg.starts_with("--fuzz-time=") or arg.starts_with("--fuzz-corpus=") or
+            arg.starts_with("--chaos-trials=") or arg.starts_with("--chaos-fault-rate=") or
+            arg.starts_with("--deploy-platform=") or arg.starts_with("--batch-size=") or
+            arg.starts_with("--batch-manifest=") or arg.starts_with("--batch-result=") or
+            arg.starts_with("--session-kind=") or arg.starts_with("--max-sessions=") or
+            arg.starts_with("--session-reset=") or arg.starts_with("--sdoctest-env=") or
+            arg.starts_with("--mode=") or arg.starts_with("--timeout=") or
+            arg.starts_with("--seed=") or arg.starts_with("--format=") or
+            arg.starts_with("--arch=")
+        )
+        if not known and arg.starts_with("-"):
+            return "unknown option: {arg}"
+        if _test_arg_has_empty_equals_value(arg):
+            return "missing value for {arg.substring(0, arg.byte_len() - 1)}"
+        i = i + 1
+    val roots_error = native_test_source_roots_error(native_source_roots)
+    if roots_error != "": return roots_error
+    if library_mode != "":
+        val options = parse_test_args(args)
+        val resume_error = native_test_library_resume_error(options.library_mode, options.resume)
+        if resume_error != "": return resume_error
+        val route_error = native_test_library_mode_error(library_mode, options.native_backend,
+            not options.safe_mode and options.execution_mode == "" and not options.container_sequential)
+        if route_error != "": return route_error
+        return native_test_library_lanes_error(library_mode,
+            options.sdoctest or options.path.ends_with(".md"), options.spl_doctest or options.whole)
+    ""
+
+# Parse arguments after validating them with `test_args_validation_error`.
+# Runtime entrypoints must keep that gate ahead of this low-level conversion.
+pub fn parse_test_args(args: [text]) -> TestOptions:
+    var path = ""
+    # Every positional target, in order. `path` keeps the first one for the
+    # many call sites that still reason about a single base path; `paths`
+    # carries the full set so nothing requested is silently discarded.
+    var paths: [text] = []
+    var path_explicit = false
+    var level = TestLevel.All
+    var tag = ""
+    var fail_fast = false
+    var mode = TestExecutionMode.Interpreter
+    var native_backend = ""
+    var library_mode = ""
+    var native_source_roots: [text] = []
+    # 2026-11-05: default raised 120 -> 900 (matches CLIENT_DEFAULT_TIMEOUT_SECS
+    # in app.test_runner_new.timeout_budget and KILL_SIMPLE_MIN_AGE_SECS in
+    # scripts/resource/kill_simple_monitor.shs). The 2026-08-17 raise covered the
+    # client path only; this direct-dispatch default still killed honest specs
+    # whose interpreter run exceeds 120s (browser_session_fetch_wasm_chain_spec
+    # needs ~590s under the seed) as a deterministic premature child
+    # termination. Bug: doc/08_tracking/bug/fetch_wasm_chain_spec_runner_premature_child_termination_2026-06-30.md
+    var timeout = 900
+    var list = false
+    var list_ignored = false
+    var only_slow = false
+    var only_skipped = false
+    var show_tags = false
+    var gc_log = false
+    var gc_off = false
+    var seed = 0
+    var seed_set = false
+    var safe_mode = false
+    var force_rebuild = false
+    var keep_artifacts = false
+    var run_all = false
+    var whole = false
+    # --unstable / --no-unstable: run each unit in its own process and continue
+    # to the end of the list, classifying outcomes (OK/ERROR/CRASHED/
+    # TERMINATED/TIMEOUT/NOT_RUN). Default: ON for the bootstrap path, OFF for
+    # interactive runs; the default only applies when unstable_mode_set is false.
+    var unstable_mode = false
+    var unstable_mode_set = false
+    var format = "text"
+    var list_skip_features = false
+    var planned_only = false
+    var no_limits = false
+    var sdoctest = false
+    var sdoctest_env = ""
+    var sdoctest_force = false
+    var no_db = false
+    var verbose = false
+    var coverage = false
+    var execution_mode = ""
+    var container_sequential = false
+    var self_protect = true   # Enabled by default — stops when free drops below 25%
+    var resume = false
+    var cpu_threshold = 75.0  # Stop at 75% CPU usage (= less than 25% free)
+    var mem_threshold = 75.0  # Stop at 75% RAM usage (= less than 25% free)
+    var parallel = false
+    var sequential = true
+    var sequential_explicit = false
+    var parallel_explicit = false
+    var max_workers = 0
+    var parallel_timeout = 300
+    var closure_warnings = false
+    var ci_mode = false
+    # Advanced testing modes
+    var fuzz_mode = false
+    var fuzz_time_secs = 60
+    var fuzz_corpus_dir = "test/03_system/feature/language/fuzz/corpus"
+    var fuzz_differential = false
+    var fuzz_shrink = true
+    var chaos_mode = false
+    var chaos_trials = 100
+    var chaos_fault_rate = 10
+    var deploy_mode = false
+    var deploy_platform = ""
+    var deploy_upgrade = false
+    var security_mode = false
+    var security_scan = false
+    var security_supply_chain = false
+    var spl_doctest = false
+    var max_mem_gb = 16
+    # A macOS workstation inherits its existing per-UID process limit.
+    # --max-procs is an explicit total UID cap, not a test-subtree budget.
+    var max_procs = test_default_max_procs(file_exists("/System/Library/CoreServices/SystemVersion.plist"))
+    var mem_check = false
+    var fork_mode = false
+    var resource_limit_pct = 75
+    var worker_memory_mb = 0
+    var no_cache = false
+    var refresh_manifest = false
+    var manifest_status = false
+    var clean = false
+    var no_cover_check = false
+    var compiler = ""
+    # Session sharing options
+    var session_share = true
+    var session_daemon = true
+    var session_kind = ""
+    var max_sessions = 0
+    var session_debug = false
+    var session_reset = ""
+    var assert_ran = false
+    var batch_size = 0
+    var batch_manifest = ""
+    var batch_result = ""
+    var profile = ""
+    var arch = ""
+
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--unit":
+            level = TestLevel.Unit
+        elif arg == "--integration":
+            level = TestLevel.Integration
+        elif arg == "--system":
+            level = TestLevel.System
+        elif arg == "--smoke":
+            level = TestLevel.Smoke
+        elif arg == "--fail-fast":
+            fail_fast = true
+        elif arg == "--list":
+            list = true
+        elif arg == "--list-ignored":
+            list = true
+            list_ignored = true
+        elif arg == "--only-slow":
+            only_slow = true
+        elif arg == "--only-skipped":
+            only_skipped = true
+        elif arg == "--show-tags":
+            show_tags = true
+        elif arg == "--gc-log":
+            gc_log = true
+        elif arg == "--gc=off" or arg == "--gc=OFF":
+            gc_off = true
+        elif arg == "--safe-mode" or arg == "--safe":
+            safe_mode = true
+        elif arg == "--force-rebuild":
+            force_rebuild = true
+        elif arg == "--keep-artifacts":
+            keep_artifacts = true
+        elif arg == "--all":
+            run_all = true
+        elif arg == "--unstable":
+            unstable_mode = true
+            unstable_mode_set = true
+        elif arg == "--no-unstable":
+            unstable_mode = false
+            unstable_mode_set = true
+        elif arg == "--whole":
+            whole = true
+            run_all = true
+            sdoctest = true
+            spl_doctest = true
+        elif arg == "--list-skip-features" or arg == "--skip-features":
+            list_skip_features = true
+            only_skipped = true
+            list = true
+        elif arg == "--planned-only" or arg == "--pending":
+            planned_only = true
+        elif arg == "--no-limits":
+            no_limits = true
+        elif arg == "--worker-memory-mb":
+            i = i + 1
+            if i < args.len(): worker_memory_mb = try_parse_in_range(args[i], 1, 1048576) ?? 0
+        elif arg.starts_with("--worker-memory-mb="):
+            val memory_value = arg.substring(19)
+            worker_memory_mb = try_parse_in_range(memory_value, 1, 1048576) ?? 0
+        elif arg == "--max-mem":
+            i = i + 1
+            if i < args.len():
+                max_mem_gb = args[i].to_int() ?? 0
+        elif arg.starts_with("--max-mem="):
+            max_mem_gb = arg[10:].to_int() ?? 0
+        elif arg == "--max-procs":
+            i = i + 1
+            if i < args.len():
+                max_procs = args[i].to_i64() ?? 0
+        elif arg.starts_with("--max-procs="):
+            max_procs = arg[12:].to_i64() ?? 0
+        elif arg == "--no-db":
+            no_db = true
+        elif arg == "--verbose" or arg == "-v":
+            verbose = true
+        elif arg == "--quick" or arg == "-q":
+            no_db = true
+        elif arg == "--coverage":
+            coverage = true
+        elif arg == "--assert-ran":
+            assert_ran = true
+        elif arg == "--execution-mode":
+            i = i + 1
+            if i < args.len():
+                execution_mode = args[i]
+        elif arg.starts_with("--execution-mode="):
+            execution_mode = arg[17:]
+        elif arg == "--container-sequential" or arg == "--container-seq":
+            container_sequential = true
+            execution_mode = "container-seq"
+        elif arg == "--self-protect":
+            self_protect = true
+        elif arg == "--no-self-protect":
+            self_protect = false
+        elif arg == "--resume":
+            resume = true
+        elif arg == "--cpu-threshold":
+            i = i + 1
+            if i < args.len():
+                cpu_threshold = parse_f64(args[i])
+        elif arg.starts_with("--cpu-threshold="):
+            cpu_threshold = parse_f64(arg[16:])
+        elif arg == "--mem-threshold":
+            i = i + 1
+            if i < args.len():
+                mem_threshold = parse_f64(args[i])
+        elif arg.starts_with("--mem-threshold="):
+            mem_threshold = parse_f64(arg[16:])
+        elif arg == "--parallel" or arg == "-p":
+            parallel = true
+            sequential = false
+            parallel_explicit = true
+            sequential_explicit = false
+        elif arg == "--sequential" or arg == "-s" or arg == "--no-parallel":
+            sequential = true
+            parallel = false
+            sequential_explicit = true
+            parallel_explicit = false
+        elif arg == "--resource-limit":
+            i = i + 1
+            if i < args.len():
+                resource_limit_pct = args[i].to_int() ?? 0
+        elif arg.starts_with("--resource-limit="):
+            resource_limit_pct = arg[17:].to_int() ?? 0
+        elif arg == "--max-workers":
+            i = i + 1
+            if i < args.len():
+                max_workers = args[i].to_int() ?? 0
+                if max_workers == 1:
+                    sequential = true
+                    parallel = false
+                    sequential_explicit = true
+                    parallel_explicit = false
+                elif max_workers > 1 and not sequential_explicit:
+                    parallel = true
+                    sequential = false
+                    parallel_explicit = true
+        elif arg.starts_with("--max-workers="):
+            max_workers = arg[14:].to_int() ?? 0
+            if max_workers == 1:
+                sequential = true
+                parallel = false
+                sequential_explicit = true
+                parallel_explicit = false
+            elif max_workers > 1 and not sequential_explicit:
+                parallel = true
+                sequential = false
+                parallel_explicit = true
+        elif arg == "--threads" or arg == "-j":
+            i = i + 1
+            if i < args.len():
+                max_workers = args[i].to_int() ?? 0
+                if max_workers == 1:
+                    sequential = true
+                    parallel = false
+                    sequential_explicit = true
+                    parallel_explicit = false
+                elif max_workers > 1 and not sequential_explicit:
+                    parallel = true
+                    sequential = false
+                    parallel_explicit = true
+        elif arg.starts_with("--threads="):
+            max_workers = arg[10:].to_int() ?? 0
+            if max_workers == 1:
+                sequential = true
+                parallel = false
+                sequential_explicit = true
+                parallel_explicit = false
+            elif max_workers > 1 and not sequential_explicit:
+                parallel = true
+                sequential = false
+                parallel_explicit = true
+        elif arg == "--parallel-timeout":
+            i = i + 1
+            if i < args.len():
+                parallel_timeout = args[i].to_int() ?? 0
+        elif arg.starts_with("--parallel-timeout="):
+            parallel_timeout = arg[19:].to_int() ?? 0
+        elif arg == "--closure-warnings":
+            closure_warnings = true
+        elif arg == "--ci":
+            ci_mode = true
+            run_all = true
+            fail_fast = false
+        elif arg == "--fuzz":
+            fuzz_mode = true
+        elif arg == "--fuzz-time":
+            i = i + 1
+            if i < args.len():
+                fuzz_time_secs = args[i].to_int() ?? 0
+        elif arg.starts_with("--fuzz-time="):
+            fuzz_time_secs = arg[12:].to_int() ?? 0
+        elif arg == "--fuzz-corpus":
+            i = i + 1
+            if i < args.len():
+                fuzz_corpus_dir = args[i]
+        elif arg.starts_with("--fuzz-corpus="):
+            fuzz_corpus_dir = arg[14:]
+        elif arg == "--fuzz-differential":
+            fuzz_differential = true
+        elif arg == "--no-shrink":
+            fuzz_shrink = false
+        elif arg == "--chaos":
+            chaos_mode = true
+        elif arg == "--chaos-trials":
+            i = i + 1
+            if i < args.len():
+                chaos_trials = args[i].to_int() ?? 0
+        elif arg.starts_with("--chaos-trials="):
+            chaos_trials = arg[15:].to_int() ?? 0
+        elif arg == "--chaos-fault-rate":
+            i = i + 1
+            if i < args.len():
+                chaos_fault_rate = args[i].to_int() ?? 0
+        elif arg.starts_with("--chaos-fault-rate="):
+            chaos_fault_rate = arg[19:].to_int() ?? 0
+        elif arg == "--deploy":
+            deploy_mode = true
+        elif arg == "--deploy-platform":
+            i = i + 1
+            if i < args.len():
+                deploy_platform = args[i]
+        elif arg.starts_with("--deploy-platform="):
+            deploy_platform = arg[18:]
+        elif arg == "--deploy-upgrade":
+            deploy_upgrade = true
+        elif arg == "--security":
+            security_mode = true
+        elif arg == "--security-scan":
+            security_scan = true
+        elif arg == "--security-supply-chain":
+            security_supply_chain = true
+        elif arg == "--spl-doctest":
+            spl_doctest = true
+        elif arg == "--mem-check":
+            mem_check = true
+        elif arg == "--fork-mode" or arg == "--fork":
+            fork_mode = true
+        elif arg == "--no-fork":
+            fork_mode = false
+        elif arg == "--no-cache":
+            no_cache = true
+        elif arg == "--refresh-manifest":
+            refresh_manifest = true
+        elif arg == "--manifest-status":
+            manifest_status = true
+        elif arg == "--clean":
+            clean = true
+        elif arg == "--no-cover-check":
+            no_cover_check = true
+        elif arg == "--batch-size":
+            i = i + 1
+            if i < args.len():
+                batch_size = args[i].to_int() ?? 0
+        elif arg.starts_with("--batch-size="):
+            batch_size = arg[13:].to_int() ?? 0
+        elif arg.starts_with("--batch-manifest="):
+            batch_manifest = arg[17:]
+        elif arg.starts_with("--batch-result="):
+            batch_result = arg[15:]
+        elif arg == "--session-share":
+            session_share = true
+        elif arg == "--no-session-share":
+            session_share = false
+        elif arg == "--session-daemon":
+            session_daemon = true
+            session_share = true
+        elif arg == "--no-session-daemon":
+            session_daemon = false
+            session_share = false
+        elif arg == "--session-kind":
+            i = i + 1
+            if i < args.len():
+                session_kind = args[i]
+        elif arg.starts_with("--session-kind="):
+            session_kind = arg[15:]
+        elif arg == "--max-sessions":
+            i = i + 1
+            if i < args.len():
+                max_sessions = args[i].to_int() ?? 0
+        elif arg.starts_with("--max-sessions="):
+            max_sessions = arg[15:].to_int() ?? 0
+        elif arg == "--session-debug":
+            session_debug = true
+        elif arg == "--session-reset":
+            i = i + 1
+            if i < args.len():
+                session_reset = args[i]
+        elif arg.starts_with("--session-reset="):
+            session_reset = arg[16:]
+        elif arg == "--sdoctest":
+            sdoctest = true
+        elif arg == "--sdoctest-force":
+            sdoctest_force = true
+        elif arg.starts_with("--sdoctest-env="):
+            sdoctest_env = arg[15:]
+        elif arg == "--sdoctest-env":
+            i = i + 1
+            if i < args.len():
+                sdoctest_env = args[i]
+        elif arg == "--tag":
+            i = i + 1
+            if i < args.len():
+                tag = args[i]
+        elif arg == "--doc":
+            format = "doc"
+        elif arg == "--format":
+            i = i + 1
+            if i < args.len():
+                if args[i] == "text" or args[i] == "sdn" or args[i] == "doc":
+                    format = args[i]
+        elif arg.starts_with("--format="):
+            val fmt = arg.substring(9)
+            if fmt == "text" or fmt == "sdn" or fmt == "doc":
+                format = fmt
+        elif arg == "--compile":
+            mode = TestExecutionMode.Compile
+        elif arg == "--mode":
+            i = i + 1
+            if i < args.len():
+                mode = parse_mode_str(args[i])
+        elif arg.starts_with("--mode="):
+            val m = arg.replace("--mode=", "")
+            mode = parse_mode_str(m)
+        elif arg == "--native-backend":
+            i = i + 1
+            if i < args.len():
+                native_backend = args[i]
+        elif arg.starts_with("--native-backend="):
+            native_backend = arg.substring(17)
+        elif arg == "--library-mode":
+            i = i + 1
+            if i < args.len(): library_mode = args[i]
+        elif arg.starts_with("--library-mode="):
+            library_mode = arg.substring(15)
+        elif arg == "--native-source":
+            i = i + 1
+            if i < args.len(): native_source_roots.push(args[i])
+        elif arg.starts_with("--native-source="):
+            native_source_roots.push(arg.substring(16))
+        elif arg == "--compiler":
+            i = i + 1
+            if i < args.len(): compiler = args[i]
+        elif arg.starts_with("--compiler="):
+            compiler = arg.substring(11)
+        elif arg == "--timeout":
+            i = i + 1
+            if i < args.len():
+                timeout = args[i].to_int() ?? 0
+        elif arg.starts_with("--timeout="):
+            # `--timeout=N` was accepted by the single-file runner
+            # (test_runner_single.spl) but rejected here as "unknown option",
+            # so `simple test --timeout=800 <dir>` aborted with exit 2 while the
+            # same flag worked on a single spec. Both spellings now parse.
+            # The intermediate `val` is load-bearing: `arg.substring(10).to_int()`
+            # chained directly returns a raw pointer under the JIT (see
+            # doc/08_tracking/bug/jit_substring_chained_to_int_returns_pointer_2026-08-04.md).
+            val timeout_value: text = arg.substring(10)
+            timeout = timeout_value.to_int() ?? 0
+        elif arg == "--seed":
+            i = i + 1
+            if i < args.len():
+                seed = args[i].to_int() ?? 0
+                seed_set = true
+        elif arg.starts_with("--seed="):
+            val seed_value: text = arg.substring(7)
+            seed = seed_value.to_int() ?? 0
+            seed_set = true
+        elif arg == "--profile":
+            i = i + 1
+            if i < args.len():
+                profile = normalize_profile_name(args[i])
+        elif arg.starts_with("--profile="):
+            profile = normalize_profile_name(arg.substring(10))
+        elif arg == "--arch":
+            i = i + 1
+            if i < args.len():
+                arch = args[i]
+        elif arg.starts_with("--arch="):
+            arch = arg.substring(7)
+        elif not arg.starts_with("-"):
+            # Accumulate every positional target. Previously this arm was
+            # guarded by `and not path_explicit`, so the second and later
+            # targets matched no branch at all and vanished with no
+            # diagnostic — `simple test a.spl b.spl` silently ran only a.spl.
+            paths.push(arg)
+            if not path_explicit:
+                path = arg
+                path_explicit = true
+        i = i + 1
+
+    if native_source_roots.len() > 0 and native_backend == "":
+        native_backend = "llvm"
+    if native_backend != "":
+        mode = TestExecutionMode.Native
+        # Legacy cache entries do not bind the selected producer. The native
+        # daemon transport has its own pinned profile and bypasses that cache.
+        no_cache = true
+        assert_ran = true
+    if compiler != "" and native_backend == "":
+        # Daemon and cache entries do not bind the selected compiler either.
+        no_cache = true
+        assert_ran = true
+        session_daemon = false
+        session_share = false
+
+    if path == "":
+        path = "test/"
+    if paths.len() == 0:
+        paths = [path]
+
+    if no_limits:
+        max_mem_gb = 0
+        max_procs = 0
+
+    TestOptions(
+        path: path,
+        paths: paths,
+        path_explicit: path_explicit,
+        level: level,
+        tag: tag,
+        fail_fast: fail_fast,
+        mode: mode,
+        native_backend: native_backend,
+        library_mode: library_mode,
+        native_source_roots: native_source_roots,
+        timeout: timeout,
+        list: list,
+        list_ignored: list_ignored,
+        only_slow: only_slow,
+        only_skipped: only_skipped,
+        show_tags: show_tags,
+        gc_log: gc_log,
+        gc_off: gc_off,
+        seed: seed,
+        seed_set: seed_set,
+        safe_mode: safe_mode,
+        force_rebuild: force_rebuild,
+        keep_artifacts: keep_artifacts,
+        run_all: run_all,
+        whole: whole,
+        unstable_mode: unstable_mode,
+        unstable_mode_set: unstable_mode_set,
+        format: format,
+        list_skip_features: list_skip_features,
+        planned_only: planned_only,
+        no_limits: no_limits,
+        sdoctest: sdoctest,
+        sdoctest_env: sdoctest_env,
+        sdoctest_force: sdoctest_force,
+        no_db: no_db,
+        verbose: verbose,
+        coverage: coverage,
+        execution_mode: execution_mode,
+        container_sequential: container_sequential,
+        self_protect: self_protect,
+        resume: resume,
+        cpu_threshold: cpu_threshold,
+        mem_threshold: mem_threshold,
+        parallel: parallel,
+        sequential: sequential,
+        max_workers: max_workers,
+        sequential_explicit: sequential_explicit,
+        parallel_explicit: parallel_explicit,
+        parallel_timeout: parallel_timeout,
+        closure_warnings: closure_warnings,
+        ci_mode: ci_mode,
+        fuzz_mode: fuzz_mode,
+        fuzz_time_secs: fuzz_time_secs,
+        fuzz_corpus_dir: fuzz_corpus_dir,
+        fuzz_differential: fuzz_differential,
+        fuzz_shrink: fuzz_shrink,
+        chaos_mode: chaos_mode,
+        chaos_trials: chaos_trials,
+        chaos_fault_rate: chaos_fault_rate,
+        deploy_mode: deploy_mode,
+        deploy_platform: deploy_platform,
+        deploy_upgrade: deploy_upgrade,
+        security_mode: security_mode,
+        security_scan: security_scan,
+        security_supply_chain: security_supply_chain,
+        spl_doctest: spl_doctest,
+        max_mem_gb: max_mem_gb,
+        max_procs: max_procs,
+        mem_check: mem_check,
+        fork_mode: fork_mode,
+        resource_limit_pct: resource_limit_pct,
+        worker_memory_mb: worker_memory_mb,
+        no_cache: no_cache,
+        refresh_manifest: refresh_manifest,
+        manifest_status: manifest_status,
+        clean: clean,
+        session_share: session_share,
+        session_daemon: session_daemon,
+        session_kind: session_kind,
+        max_sessions: max_sessions,
+        session_debug: session_debug,
+        session_reset: session_reset,
+        assert_ran: assert_ran,
+        no_cover_check: no_cover_check,
+        compiler: compiler,
+        batch_size: batch_size,
+        batch_manifest: batch_manifest,
+        batch_result: batch_result,
+        profile: profile,
+        arch: arch
+    )
+
+# =========================================================================
+# Helper Functions
+# =========================================================================
+
+pub fn parse_f64(s: text) -> f64:
+    """Parse a validated decimal threshold without losing sign or digit place."""
+    var result = 0.0
+    var seen_dot = false
+    var decimal_divisor = 1.0
+    var negative = false
+    var i = 0
+    if s.starts_with("-"):
+        negative = true
+        i = 1
+    while i < s.len():
+        val ch = s[i:i + 1]
+        if ch == ".":
+            seen_dot = true
+        else:
+            val digit = (ch.char_code_at(0) - 48) as f64
+            if seen_dot:
+                decimal_divisor = decimal_divisor * 10.0
+                result = result + (digit / decimal_divisor)
+            else:
+                result = result * 10.0 + digit
+        i = i + 1
+
+    if negative: -result else: result
+
+# reason: file count integer selects direct single-file vs multi-file parallel execution
+@allow(primitive_api)
+pub fn resolve_parallel_execution_options(options: TestOptions, file_count: i64) -> TestOptions:
+    """Resolve effective parallel vs serial execution mode for a test invocation.
+
+    Multi-file runs execute in parallel by default unless explicitly serialized via
+    --sequential, -s, --no-parallel, --container-sequential, or 1-worker limits.
+    Single-file runs (file_count <= 1) execute directly without pool spawn overhead.
+    """
+    var resolved = options
+    val explicit_serial = options.sequential_explicit or
+        options.container_sequential or options.max_workers == 1
+    if explicit_serial:
+        resolved.parallel = false
+        resolved.sequential = true
+        resolved.max_workers = 1
+        return resolved
+    if file_count <= 1:
+        resolved.parallel = false
+        resolved.sequential = true
+        return resolved
+    resolved.parallel = true
+    resolved.sequential = false
+    resolved
+
+pub fn _is_fork_available() -> bool:
+    """Auto-detect fork availability. fork() is Linux-only.
+    Uses /proc/stat existence check instead of spawning uname subprocess."""
+    file_exists("/proc/stat")
+
+fn _args_has_flag(args: [text], name: text) -> bool:
+    for arg in args:
+        if arg == name or arg.starts_with(name + "="):
+            return true
+    false
+
+# Merge config/simple.test.sdn thresholds and env worker hints onto parsed
+# TestOptions without overriding explicit CLI flags or breaking parse_test_args([]) defaults.
+pub fn apply_test_host_config_defaults(options: TestOptions, config: TestConfig, args: [text]) -> TestOptions:
+    var updated = options
+    if not _args_has_flag(args, "--cpu-threshold") and config.cpu_threshold > 0.0:
+        updated.cpu_threshold = config.cpu_threshold
+    if not _args_has_flag(args, "--mem-threshold") and config.memory_threshold > 0.0:
+        updated.mem_threshold = config.memory_threshold
+    if not _args_has_flag(args, "--max-workers") and not _args_has_flag(args, "--threads") and not _args_has_flag(args, "-j"):
+        val env_w = (env_get("SIMPLE_TEST_MAX_WORKERS") ?? "").to_i64() ?? 0
+        if env_w > 0:
+            updated.max_workers = env_w
+            if env_w == 1:
+                updated.sequential = true
+                updated.parallel = false
+                updated.sequential_explicit = true
+                updated.parallel_explicit = false
+    if not _args_has_flag(args, "--resource-limit"):
+        val env_pct = (env_get("SIMPLE_TEST_RESOURCE_LIMIT_PCT") ?? "").to_i64() ?? 0
+        if env_pct > 0 and env_pct <= 100:
+            updated.resource_limit_pct = env_pct
+    if not updated.sequential_explicit and not _args_has_flag(args, "--sequential") and not _args_has_flag(args, "-s") and not _args_has_flag(args, "--no-parallel") and not _args_has_flag(args, "--parallel") and not _args_has_flag(args, "-p"):
+        if (env_get("SIMPLE_TEST_PARALLEL") ?? "") == "1":
+            updated.parallel = true
+            updated.sequential = false
+            updated.parallel_explicit = true
+    updated
+
+# =========================================================================
+# Exports
+# =========================================================================
+
+export normalize_profile_name, valid_profile_names_help

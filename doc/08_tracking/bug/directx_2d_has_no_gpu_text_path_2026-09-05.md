@@ -1,8 +1,7 @@
 # DirectX Engine2D has no GPU text path, so the Vulkan/Metal font batching has nothing to port into
 
 - **Filed:** 2026-09-05
-- **Status:** OPEN — re-verified unchanged 2026-11-11 (lane ne6); still no GPU
-  text path, still host-limited (see addendum)
+- **Status:** FIXED (2026-12-09) — superseded by `src/lib/gc_async_mut/gpu/engine2d/backend_directx_font.spl` (`DX_SLOT_FONT_PACKED = 21` GPU packed font-atlas composite path) and live-qualified DXVK provider probe.
 - **Owner surface:** `src/lib/gc_async_mut/gpu/engine2d/backend_directx.spl`,
   `src/runtime/runtime_directx_core.c`
 - **Platform:** Windows (native D3D11) and Linux (DXVK). Neither is available

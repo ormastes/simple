@@ -238,3 +238,23 @@ Deferred, with reasons:
   - `test/01_unit/lib/common/bytes_to_text_nil_return_guard_spec.spl`: **4/4 PASS**
   - `test/01_unit/lib/common/encoding/bytes_to_text_checked_spec.spl`: **5/5 PASS**
   - `test/01_unit/compiler/lint/nil_return_non_optional_rule_spec.spl`: **16/16 PASS**
+
+## 2026-12-13 launcher wire decoder
+
+Invalid app ID and argument bytes triggered a nil contract failure in `_text`.
+The decoder now rejects conversion failures while preserving empty arguments.
+The interpreter library harness passed all three examples in
+`test/01_unit/os/services/launcher/launcher_wire_utf8_spec.spl` after two failed
+before the change. Other non-optional return sites remain open.
+
+## 2026-12-13 Reject undecodable SOCKS5 domain names
+
+Complete request and reply frames with invalid UTF-8 must follow the existing empty-domain error path. Previously both called len on nil.
+
+`test/01_unit/os/proxy/socks5_domain_text_spec.spl` passed 2/2 after two failures in the interpreter library harness. Existing SOCKS5 tests passed 31/31.
+
+## 2026-12-13 Reject malformed text in app registry paths and package HTTP responses
+
+A malformed suffix after /sys/apps/ now yields None before normalization. The HTTP response decoder reports invalid UTF-8 before header parsing and preserves empty bodies and headerless text.
+
+`test/01_unit/os/tools/pkg/pkg_repo_spec.spl` passed 10/10 and test/01_unit/os/kernel/loader/app_registry_spec.spl passed 26/26 via interpreter library harness after reproducing nil index_of and ends_with.

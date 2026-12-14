@@ -881,6 +881,13 @@ simple test --all           # entire test/
 
 The test database (`doc/08_tracking/test/test_db.sdn` + `test_db_runs.sdn`) provides persistent storage for test execution data, timing statistics, and run history.
 
+A full SPipe sweep may write feature observations and generated feature evidence
+under `build/tracking/spipe/`. Neither the pure-Simple nor bootstrap test
+runner rewrites `doc/08_tracking/feature/feature_db.sdn` or its canonical
+workflow pages. A test failure, a missing spec, and a test pass are not
+feature lifecycle transitions. Regenerate workflow pages explicitly with
+`bin/simple feature-gen` after a reviewed tracker update.
+
 ### Key Operations
 
 ```text

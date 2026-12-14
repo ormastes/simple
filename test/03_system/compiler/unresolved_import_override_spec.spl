@@ -1,0 +1,37 @@
+# @req REQ-SSPEC-SYSTEM
+# @tag:system,compiler,unix
+use std.spec.{describe, it, expect, step}
+use std.io.{env_get, process_run}
+use std.io_runtime.{dir_create_all, file_exists, getpid, remove_file_if_exists, write_file}
+
+fn check_missing_import(module_name: text):
+    step("Create a program with an unused missing import")
+    val configured = env_get("SIMPLE_BIN")
+    val compiler = if configured == "": "bin/simple" else: configured
+    dir_create_all("build")
+    val output = "build/unresolved-import-{getpid()}"
+    val source_dir = "build/unresolved_import_{getpid()}"
+    dir_create_all(source_dir)
+    val source = source_dir + "/main.spl"
+    remove_file_if_exists(output)
+    expect(file_exists(output)).to_equal(false)
+    expect(write_file(source, "use " + module_name + ".{{foo}}\nfn main() -> i64:\n    1\n")).to_equal(true)
+    step("Require a diagnostic naming the module and no executable")
+    val (log, errors, status) = process_run("env", [
+        "-u", "SIMPLE_BOOTSTRAP", "SIMPLE_ALLOW_UNRESOLVED_IMPORTS=0",
+        "SIMPLE_NO_DEPRECATED_WARNINGS=1", compiler, "native-build",
+        "--backend=llvm", "--threads", "1", "--entry", source, "--output", output
+    ])
+    val produced = file_exists(output)
+    remove_file_if_exists(source)
+    remove_file_if_exists(output)
+    expect(status).to_be_greater_than(0)
+    expect(log + errors).to_contain("unresolved import '{module_name}'")
+    expect(produced).to_equal(false)
+
+describe "native import resolution":
+    it "rejects a missing dotted import even when warnings are suppressed and the override is zero":
+        check_missing_import("missing_r100_import.sub")
+
+    it "rejects a missing bare selective import without emitting an artifact":
+        check_missing_import("missing_r100_import")

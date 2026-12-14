@@ -1,4 +1,6 @@
 # Web layout/paint engine has no device-pixel-ratio / DPI scaling hook
+
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
 ## Open (feature gap) — triage corrected 2026-11-25; the "Closed 2026-09-16" header was wrong
 
 Triage 2026-11-25: the 2026-09-16 normalization pass stamped this entry

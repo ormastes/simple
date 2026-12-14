@@ -711,3 +711,24 @@ use in the expansion function; source review confirms the guard precedes the
 split loop. The existing MIR regression remains the
 behavioral oracle once the admitted Phase 4 test runner is available. The five
 release-closure receipts above remain required.
+
+## 2026-12-13 Stage 2 verification
+
+Commit `65c0ab53757` removed the tracked compiler binaries. The historical
+`release/x86_64-unknown-linux-gnu/simple` and
+`bin/release/x86_64-unknown-linux-gnu/simple` paths were absent from the
+release checkout used for this investigation.
+
+The source gate now checks that the interpreter forwards both semantic text
+arguments and that the separate raw SFFI bridge takes four words. Negative
+controls rejected a swapped argument order and a missing fourth bridge word.
+The gate passed with the admitted Stage 2 binary, SHA-256
+`bccfa45a5d8914cb2d7213ac44c2316c340f5411b0fbfd78dbb989fa3791e9d8`.
+Stage 2 also built the same fixture with the LLVM backend. The standalone
+executable passed the write and readback of an ASCII value followed by an
+overwrite and readback of a multibyte value.
+
+The Stage 2 `check` smoke reached HIR and failed with
+`cold-hir-module-source-mismatch`. The slim Stage 2 binary reported that the
+optional test tool was absent for `test --help`. The five release-closure
+receipts above remain outstanding.

@@ -1,5 +1,7 @@
 # p3-manual-link-stage3.shs omits -lwinhttp (2026-11-05, P2)
 
+**Status:** CLOSED — projected from `bug_db.sdn` status `closed` on 2026-12-11; this record had no Status line.
+
 Symptom (W1 probe, C:/dev/wt/w1_probe/out_rp3/nb.log.err, stage3 s3_fable44):
 hosted Windows link with the full runtime fails with `ld.lld: undefined symbol:
 __declspec(dllimport) WinHttpOpen` (+ WinHttpCrackUrl/Connect/OpenRequest/
