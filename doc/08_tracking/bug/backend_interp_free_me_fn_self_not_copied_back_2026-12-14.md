@@ -119,3 +119,18 @@ the HIR spec no longer reports the 18 `E_ATTR_REQUIRED_UNINIT` errors on its `Hi
 literal, but stops at runtime with `unbound extern function: rt_enum_discriminant` at
 `:35:8`, tracked as `stage2_run_lane_unbound_rt_enum_discriminant_2026-12-15`. The direct spec needs a Stage 2
 rebuilt from this fix.
+
+## Review round 2 (Fable NO-GO at 530aa98a9bb)
+
+- `FREE_ME` was missing from `decl_mirror_fields` (`core/_Ast/decl_nodes.spl`), so
+  `ast_decl_env_mirror_clear` left it set: under the env-mirrored decl lane
+  (`SIMPLE_BOOTSTRAP=1`, `SIMPLE_NATIVE_ARENA_DECLS=0`) a plain `fn` in file B at the
+  decl index of file A's free `me` converted with `is_mutable=true`. Fixed; pinned by
+  `test/01_unit/compiler/frontend/free_me_fn_env_mirror_spec.spl` (red before, green after).
+- Module-level `static me` is pinned as `me` (`is_mutable=true`, `is_static=false`), the
+  same rule as module-level `static fn` == `fn`.
+- The stale private `parse_fn_decl` in `core/parser_decls_fn.spl` (no caller; every route
+  imports the `_ParserDecls/fn_struct_decls.spl` one through `core.parser_decls`) is deleted.
+- Gaps filed separately: `backend_interp_free_me_receiver_not_named_self_2026-12-15`,
+  `parser_pub_me_module_level_rejected_2026-12-15`,
+  `seed_toplevel_me_no_writeback_under_interpreter_2026-12-15`.

@@ -1,0 +1,33 @@
+# The per-index decl env mirror (SIMPLE_BOOTSTRAP=1, env-mirrored decls,
+# legacy env bridge) must not carry a free `me` flag from one parsed file to
+# the next file's declaration at the same index.
+# @cover src/compiler/10.frontend/core/_Ast/decl_nodes.spl
+# doc/08_tracking/bug/backend_interp_free_me_fn_self_not_copied_back_2026-12-14.md
+
+use std.spec.*
+use compiler.core.ast.{ast_reset}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+
+extern fn rt_env_get(key: text) -> text?
+extern fn rt_env_set(key: text, value: text) -> bool
+
+describe "free me flag across sequential parses (env-mirrored decls)":
+    it "does not mark a plain fn mutable at the index of an earlier file's free me":
+        val old_bootstrap = rt_env_get("SIMPLE_BOOTSTRAP") ?? ""
+        val old_native_arena = rt_env_get("SIMPLE_NATIVE_ARENA_DECLS") ?? ""
+        val old_bridge_scope = rt_env_get("SIMPLE_FLAT_BRIDGE_ARENA_SCOPE") ?? ""
+        defer:
+            ast_reset()
+            rt_env_set("SIMPLE_BOOTSTRAP", old_bootstrap)
+            rt_env_set("SIMPLE_NATIVE_ARENA_DECLS", old_native_arena)
+            rt_env_set("SIMPLE_FLAT_BRIDGE_ARENA_SCOPE", old_bridge_scope)
+        expect(rt_env_set("SIMPLE_BOOTSTRAP", "1")).to_equal(true)
+        expect(rt_env_set("SIMPLE_NATIVE_ARENA_DECLS", "0")).to_equal(true)
+        expect(rt_env_set("SIMPLE_FLAT_BRIDGE_ARENA_SCOPE", "0")).to_equal(true)
+        # Entry-shaped paths: bootstrap mode bridges only entry-closure modules.
+        val first = parse_and_build_module("struct C:\n    n: i64\n\nme bump(self: C):\n    self.n = 1\n", "a/bootstrap_main.spl")
+        expect(first.functions.contains_key("bump")).to_equal(true)
+        expect(first.functions["bump"].is_mutable).to_equal(true)
+        val second = parse_and_build_module("struct C:\n    n: i64\n\nfn peek(self: C) -> i64:\n    self.n\n", "b/bootstrap_main.spl")
+        expect(second.functions.contains_key("peek")).to_equal(true)
+        expect(second.functions["peek"].is_mutable).to_equal(false)
