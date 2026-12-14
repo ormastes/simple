@@ -77,3 +77,21 @@ the whole-closure HIR; the retention driver is still a hypothesis in
 module's HIR/MIR once its object is written. Done when the `compiler_cli_build`
 row and the Stage 3 full-CLI build each finish inside `MemoryMax=6G` with
 `--jobs=1`.
+
+## 2026-12-13..15: release Cycle A cannot run on hosted ARM runners
+
+`platform-wide-rc.yml` (linux-aarch64, release/1.0.0) cannot produce a
+compiler on `ubuntu-24.04-arm` (about 14.5 GB free) with any input set:
+
+| Run | Inputs | Result |
+|---|---|---|
+| 49064860821 attempt 1 | `build_host_from_commit=true whole_program=1` | host build hit the 280 min step budget |
+| 49064860821 attempt 2 | same, resumed from cache | runner lost communication during HIR (memory starvation) |
+| 49293942258 | `build_host_from_commit=false whole_program=0` (rc.74 host) | host prepared; cross-compile refused: `per-file worker pool refused (hir_workers=0 ...): HIR sharding is disabled` |
+
+The workflow hard-codes `SIMPLE_HIR_SHARDING: "0"` because rc.74, the only
+published linux-aarch64 host, has the HIR shard pool io-write abort fixed in
+`26393ba3b19`. HIR sharding off forces the single-process whole-program build,
+which reached 22.7 GB in WSL (row above); sharded MIR workers need about 14 GB
+each plus the coordinator. Cycle A and Cycle B are parked until the build fits
+a hosted runner or a larger runner is provided.
